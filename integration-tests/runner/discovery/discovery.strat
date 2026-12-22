@@ -1,0 +1,315 @@
+use packages.project
+use standard.files
+use standard.ordering
+use support.diagnostic
+use support.format
+
+internal type TestMode =
+  | Check
+  | Run
+
+internal type TestSource =
+  | SingleFile(path: files.Path)
+  | ProjectDirectory(directory: files.Path)
+
+internal type IntegrationTest(
+  name: String,
+  mode: TestMode,
+  expected_codes: List[diagnostic.Code],
+  source: TestSource,
+)
+
+type DiscoveryError(path: files.Path, message: String)
+
+internal type Share(index: UInt64, total: UInt64)
+
+fn is_valid_test_name_character(character: Character) -> Bool {
+  (character >= Character"a" && character <= Character"z")
+    || (character >= Character"0" && character <= Character"9")
+    || character == Character"_"
+}
+
+fn is_valid_test_name(name: String) -> Bool {
+  if name.is_empty() {
+    return false
+  }
+  for character in name.characters() {
+    if !is_valid_test_name_character(character) {
+      return false
+    }
+  }
+  true
+}
+
+internal fn parse_test_stem(stem: String, mode: TestMode) -> Result[(String, List[diagnostic.Code]), String] {
+  if stem.is_empty() {
+    return Err(copy "empty integration test name")
+  }
+  let segments = stem.split("-")
+  let last_index = segments.length() - 1
+  let test_name = copy segments[last_index]
+  if !is_valid_test_name(test_name) {
+    return Err("invalid test name `${test_name}`; expected lowercase ASCII letters, digits, or underscores")
+  }
+  var expected_codes: List[diagnostic.Code] = []
+  var segment_index: UInt64 = 0
+  while segment_index < last_index
+    decreases last_index - segment_index
+  {
+    let segment = segments[segment_index]
+    let Some(code) = diagnostic.parse_code(segment) else {
+      return Err("unknown diagnostic code `${segment}` in test prefix")
+    }
+    if expected_codes.contains(code) {
+      return Err("duplicate diagnostic code `${segment}` in test prefix")
+    }
+    mut expected_codes.push(code)
+    segment_index += 1
+  }
+  if mode is Run && !expected_codes.is_empty() {
+    return Err(copy "codegen tests must expect success without diagnostic code prefixes")
+  }
+  Ok((own test_name, own expected_codes))
+}
+
+fn is_skipped_directory(relative_directory: String, name: String) -> Bool {
+  name.starts_with(".") || name == "_build" || (relative_directory.is_empty() && (name == "runner" || name == "known-defects"))
+}
+
+fn mode_for_relative_path(relative_path: String) -> TestMode {
+  if relative_path == "codegen" || relative_path.starts_with("codegen/") {
+    TestMode.Run
+  } else {
+    TestMode.Check
+  }
+}
+
+fn join_relative_path(directory: String, entry_name: String) -> String {
+  if directory.is_empty() {
+    copy entry_name
+  } else {
+    "${directory}/${entry_name}"
+  }
+}
+
+internal fn resolve_real_path(file_path: files.Path) -> files.Path
+  uses FileRead
+{
+  FileRead.resolve(file_path).unwrap_or_else(fn(_) { file_path.normalized() })
+}
+
+fn relative_path_under(root: files.Path, target: files.Path) -> Option[String] {
+  let root_text = root.text()?
+  let target_text = target.text()?
+  if target_text == root_text {
+    return Some(copy "")
+  }
+  let prefix = if root_text.ends_with("/") { copy root_text } else { "${root_text}/" }
+  target_text.strip_prefix(prefix).map(fn(rest) { copy rest })
+}
+
+fn register_single_file_test(
+  file_path: files.Path,
+  relative_path: String,
+  file_name: String,
+  cases: mut List[IntegrationTest],
+  errors: mut List[DiscoveryError],
+) {
+  let Some(stem) = file_name.strip_suffix(".strat") else {
+    return
+  }
+  let mode = mode_for_relative_path(relative_path)
+  match parse_test_stem(copy stem, mode) {
+    Ok((_, expected_codes)) => {
+      let test_name = copy relative_path.strip_suffix(".strat").unwrap_or(relative_path)
+      mut cases.push(IntegrationTest(
+        name: own test_name,
+        mode,
+        own expected_codes,
+        source: TestSource.SingleFile(path: copy file_path),
+      ))
+    }
+    Err(message) => mut errors.push(DiscoveryError(path: copy file_path, own message))
+  }
+}
+
+fn register_directory_test(
+  directory_path: files.Path,
+  relative_path: String,
+  directory_name: String,
+  cases: mut List[IntegrationTest],
+  errors: mut List[DiscoveryError],
+) {
+  let mode = mode_for_relative_path(relative_path)
+  match parse_test_stem(directory_name, mode) {
+    Ok((_, expected_codes)) => mut cases.push(IntegrationTest(
+      name: copy relative_path,
+      mode,
+      own expected_codes,
+      source: TestSource.ProjectDirectory(directory: copy directory_path),
+    ))
+    Err(message) => mut errors.push(DiscoveryError(path: copy directory_path, own message))
+  }
+}
+
+fn collect_tests_under(
+  root: files.Path,
+  start_relative: String,
+  cases: mut List[IntegrationTest],
+  errors: mut List[DiscoveryError],
+)
+  uses FileRead, RunForever
+{
+  var pending: List[String] = [copy start_relative]
+  while mut pending.try_pop() is Some(relative_directory) {
+    let directory_path = if relative_directory.is_empty() {
+      copy root
+    } else {
+      root.join(relative_directory)
+    }
+    if !relative_directory.is_empty() && files.is_present(directory_path.join(project.manifest_file())) {
+      let directory_name = copy directory_path.file_name().unwrap_or(relative_directory)
+      register_directory_test(directory_path, relative_directory, directory_name, mut cases, mut errors)
+      continue
+    }
+    let entries = match FileRead.list(directory_path) {
+      Ok(listed) => own listed
+      Err(error) => {
+        mut errors.push(DiscoveryError(path: own directory_path, message: "could not list directory: ${format.system_error(error)}"))
+        continue
+      }
+    }
+    var sorted_entries = own entries
+    mut sorted_entries.sort_by_stable(fn(left, right) { ordering.compare(left.name, right.name) })
+    var subdirectories: List[String] = []
+    for entry in sorted_entries {
+      let entry_relative = join_relative_path(relative_directory, entry.name)
+      let entry_path = directory_path.join(entry.name)
+      match entry.kind {
+        Directory => {
+          if is_skipped_directory(relative_directory, entry.name) {
+            continue
+          }
+          if files.is_present(entry_path.join(project.manifest_file())) {
+            register_directory_test(entry_path, entry_relative, entry.name, mut cases, mut errors)
+          } else {
+            mut subdirectories.push(own entry_relative)
+          }
+        }
+        File => register_single_file_test(entry_path, entry_relative, entry.name, mut cases, mut errors)
+        _ => {}
+      }
+    }
+    mut subdirectories.reverse()
+    mut pending.append(own subdirectories)
+  }
+}
+
+internal fn discover_tests(
+  root: files.Path,
+  selected_paths: List[files.Path],
+) -> Result[List[IntegrationTest], List[DiscoveryError]]
+  uses FileRead, RunForever
+{
+  let resolved_root = resolve_real_path(root)
+  var cases: List[IntegrationTest] = []
+  var errors: List[DiscoveryError] = []
+  if selected_paths.is_empty() {
+    collect_tests_under(resolved_root, start_relative: copy "", mut cases, mut errors)
+  } else {
+    for selected in selected_paths {
+      let resolved_target = resolve_real_path(selected)
+      let Some(relative) = relative_path_under(resolved_root, resolved_target) else {
+        mut errors.push(DiscoveryError(
+          path: copy selected,
+          message: "selected path is outside integration test root ${format.path(resolved_root)}",
+        ))
+        continue
+      }
+      match FileRead.metadata(resolved_target) {
+        Ok(metadata) => match metadata.kind {
+          File => {
+            let file_name = copy resolved_target.file_name().unwrap_or(relative)
+            if !file_name.ends_with(".strat") {
+              mut errors.push(DiscoveryError(
+                path: copy selected,
+                message: copy "selected file does not end with .strat",
+              ))
+            } else {
+              register_single_file_test(resolved_target, relative, file_name, mut cases, mut errors)
+            }
+          }
+          Directory => collect_tests_under(resolved_root, start_relative: relative, mut cases, mut errors)
+          _ => mut errors.push(DiscoveryError(path: copy selected, message: copy "unsupported file kind"))
+        }
+        Err(error) => mut errors.push(DiscoveryError(path: copy selected, message: "could not inspect path: ${format.system_error(error)}"))
+      }
+    }
+  }
+  if !errors.is_empty() {
+    return Err(own errors)
+  }
+  mut cases.sort_by_stable(fn(left, right) { ordering.compare(left.name, right.name) })
+  var deduplicated: List[IntegrationTest] = List.with_capacity(cases.length())
+  for entry in own cases {
+    let is_duplicate = match deduplicated.last() {
+      Some(previous) => previous.name == entry.name
+      None => false
+    }
+    if !is_duplicate {
+      mut deduplicated.push(own entry)
+    }
+  }
+  Ok(own deduplicated)
+}
+
+internal fn parse_share(written: String) -> Result[Share, String] {
+  let Some(parts) = written.split_once("/") else {
+    return Err("invalid `--share` value `${written}`; expected INDEX/TOTAL")
+  }
+  let index = match UInt64.parse(parts.first) {
+    Ok(parsed) => parsed
+    Err(_) => return Err("invalid `--share` index `${parts.first}`")
+  }
+  let total = match UInt64.parse(parts.second) {
+    Ok(parsed) if parsed > 0 => parsed
+    _ => return Err("invalid `--share` total `${parts.second}`; expected a positive integer")
+  }
+  if index >= total {
+    return Err("`--share` index ${index} must be less than total ${total}")
+  }
+  Ok(Share(index, total))
+}
+
+internal fn select_tests(
+  cases: List[IntegrationTest],
+  name_filter: Option[String],
+  share: Option[Share],
+) -> List[IntegrationTest] {
+  var filtered: List[IntegrationTest] = []
+  for entry in cases {
+    let matches_filter = match name_filter {
+      Some(substring) => entry.name.contains(substring)
+      None => true
+    }
+    if matches_filter {
+      mut filtered.push(copy entry)
+    }
+  }
+  let Some(selected_share) = share else {
+    return filtered
+  }
+  var sharded: List[IntegrationTest] = []
+  for index, entry in filtered.enumerate() {
+    if selected_share.total > 0 && index % selected_share.total == selected_share.index {
+      mut sharded.push(copy entry)
+    }
+  }
+  sharded
+}
+
+internal fn unique_sorted_code_names(codes: List[diagnostic.Code]) -> List[String] {
+  var names: List[String] = codes.map(fn(code) { code.name() })
+  mut names.sort_unique()
+  names
+}

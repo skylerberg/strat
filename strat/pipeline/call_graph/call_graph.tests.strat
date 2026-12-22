@@ -1,0 +1,204 @@
+use compilation
+use core.identity
+use core.types
+use mir.callee
+use pipeline.codegen_database
+use pipeline.frontend as frontend_module
+use pipeline.mir_proof_database
+use pipeline.operation_contracts
+use pipeline.runtime_behavior
+use prover
+use specialization
+use support.format
+use support.language
+use support.testing
+
+fn find_referenced(checked: mir_proof_database.MirCheckResult, definition: identity.DefinitionId) -> List[identity.DefinitionId]
+  uses Panic, RunForever
+{
+  prover.list_node_targets(
+    checked.frontend.stages.definitions, checked.frontend.stages.type_facts,
+    definition,
+  )
+}
+
+fn expect_references(checked: mir_proof_database.MirCheckResult, definition: identity.DefinitionId, expected: List[String])
+  uses Panic, RunForever
+{
+  var shown: List[String] = find_referenced(checked, definition).map(fn(referenced) {
+    checked.frontend.prepared.declaration_table.program.show(referenced)
+  })
+  mut shown.sort_unique()
+  testing.expect_strings("references", expected: expected.sorted(), actual: shown)
+}
+
+fn lower_app(text: String) -> mir_proof_database.MirCheckResult
+  uses Panic, RunForever
+{
+  let checked = frontend_module.check_and_lower_target(
+    [codegen_database.make_minimal_runnable_standard_package(), frontend_module.make_source_package("app", text)],
+    target: "app",
+  )
+  testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(checked.frontend.reported, package: "app"))
+  testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(checked.lowered.diagnostics, package: "app"))
+  checked
+}
+
+fn expect_code_references(text: String, name: String, expected: List[String])
+  uses Panic, RunForever
+{
+  let checked = lower_app(text)
+  expect_references(checked, definition: mir_proof_database.find_definition_by_path(checked.frontend, shown: name), expected: expected)
+}
+
+test "call graph: a pattern references the constant that it names" uses Panic, RunForever {
+  let match_on_a_constant = """
+    use app
+
+    let limit: UInt64 = 10
+
+    fn is_limit(value: UInt64) -> Bool {
+      match value {
+        app.limit => true
+        _ => false
+      }
+    }
+
+    """
+  expect_code_references(match_on_a_constant, name: "app.is_limit", expected: ["app.limit"])
+}
+
+test "call graph: a constant references the functions and constants of its initializer" uses Panic, RunForever {
+  let constant_computed_from_another = """
+    let limit: UInt64 = 10
+
+    fn pass_limit() -> UInt64 {
+      limit
+    }
+
+    fn choose(first: UInt64, second: UInt64) -> UInt64 {
+      first
+    }
+
+    let chosen: UInt64 = choose(pass_limit(), limit)
+
+    """
+  expect_code_references(
+    constant_computed_from_another,
+    name: "app.chosen",
+    expected: ["app.choose", "app.limit", "app.pass_limit"],
+  )
+}
+
+test "call graph: a theorem references the function that it evaluates" uses Panic, RunForever {
+  let theorem_by_evaluation = """
+    fn is_tiny(value: UInt64) -> Bool {
+      value < 2
+    }
+
+    theorem tiny() {
+      assert is_tiny(1) by evaluation
+    }
+
+    """
+  expect_code_references(theorem_by_evaluation, name: "app.tiny", expected: ["app.is_tiny"])
+}
+
+test "calling core.max on Int64 leaves other integer types unreferenced" uses Panic, RunForever {
+  var standard_package = codegen_database.make_minimal_runnable_standard_package()
+  mut standard_package.files.push(
+    codegen_database.make_standard_file(
+      modules: ["core"],
+      name: "max",
+      text: """
+        public fn max[T: Ordered](first: own T, other: own T) -> T {
+          if first < other { other } else { first }
+        }
+
+        """,
+    ),
+  )
+  let app_source = """
+    use standard.core
+
+    fn larger(first: Int64, second: Int64) -> Int64 {
+      core.max(first, second)
+    }
+
+    """
+  let checked = frontend_module.check_and_lower_target([own standard_package, frontend_module.make_source_package("app", app_source)], target: "app")
+  testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(checked.frontend.reported, package: "app"))
+  testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(checked.lowered.diagnostics, package: "app"))
+  let larger = mir_proof_database.find_definition_by_path(checked.frontend, shown: "app.larger")
+  let references = find_referenced(checked, larger).map(fn(referenced) {
+    checked.frontend.prepared.declaration_table.program.show(referenced)
+  })
+  if !references.any(fn(name) { name == "standard.core.max" }) {
+    Panic.crash("expected app.larger to reference standard.core.max, got ${format.list_strings(references)}")
+  }
+  if references.any(fn(name) { name.contains("UInt8") || name.contains("Int32") || name.contains("UInt64") }) {
+    Panic.crash("app.larger referenced another integer type's method: ${format.list_strings(references)}")
+  }
+}
+
+test "MIR reaches the ordinary generic function called by another generic function" uses Panic, RunForever {
+  var standard = codegen_database.make_minimal_runnable_standard_package()
+  mut standard.files.push(codegen_database.make_standard_file(
+    modules: ["numbers", "integers"], name: "integers",
+    text: """
+      public fn maximum_value[T: FixedWidthInteger]() -> T { 7 }
+      public fn limit[T: FixedWidthInteger](value: T) -> T { maximum_value[T]() }
+
+      """,
+  ))
+  let app = frontend_module.make_source_package("app", text: "use standard.numbers.integers\nfn limit(value: UInt64) -> UInt64 { integers.limit(value) }\n")
+  let checked = frontend_module.check_and_lower_target([own standard, own app], target: "app")
+  let id = mir_proof_database.find_definition_by_path(checked.frontend, "app.limit")
+  let stages = checked.frontend.stages
+  var signatures: List[identity.DefinitionId] = []
+  let references = callee.list_graph_references(
+    stages.definitions, stages.type_facts,
+    checked.lowered.mir_table, specialization.root(id), includes_evaluated_asserts: false, mut signatures,
+  )
+  let maximum = operation_contracts.integer_function("maximum_value")
+  let limit = operation_contracts.integer_function("limit")
+  if references.length() != 1 || references[0].definition != limit {
+    Panic.crash("Expected only the generic call to limit, got ${references.length()} references")
+  }
+  let targets = callee.list_graph_references(
+    stages.definitions, stages.type_facts,
+    checked.lowered.mir_table, references[0], includes_evaluated_asserts: false, mut signatures,
+  )
+  if targets != [specialization.Instance(definition: maximum, arguments: [types.Argument.Type(types.make_primitive(language.Primitive.UInt64))])] {
+    Panic.crash("Expected only integers.maximum_value[UInt64] in limit[UInt64], got ${targets.length()} references")
+  }
+}
+
+test "a reflected list reaches only the selected call with the concrete element type" uses Panic, RunForever {
+  let text = """
+    fn element[T]() -> Bool { true }
+    fn other() -> Bool { false }
+    fn inspect[T]() -> Bool {
+      reflect T {
+        List[Element] => element[Element]()
+        _ => other()
+      }
+    }
+    """
+  let app = frontend_module.make_source_package("app", text)
+  let checked = frontend_module.check_and_lower_target([runtime_behavior.make_runtime_standard_package(), own app], target: "app")
+  testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(checked.frontend.reported, package: "app"))
+  let stages = checked.frontend.stages
+  let inspect = mir_proof_database.find_definition_by_path(checked.frontend, "app.inspect")
+  let element = mir_proof_database.find_definition_by_path(checked.frontend, "app.element")
+  let instance = specialization.Instance(definition: inspect, arguments: [types.Argument.Type(types.Type.list(types.bool_type()))])
+  var mir_table = copy checked.lowered.mir_table
+  compilation.expand_instance(stages.definitions, stages.type_facts, mut mir_table, instance)
+  var signatures: List[identity.DefinitionId] = []
+  let references = callee.list_graph_references(
+    stages.definitions, stages.type_facts,
+    mir_table, instance, includes_evaluated_asserts: false, mut signatures,
+  )
+  let expected = specialization.Instance(definition: element, arguments: [types.Argument.Type(types.bool_type())])
+  if references != [own expected] { Panic.crash("Expected only element[Bool], got ${references.length()} references") }
+}

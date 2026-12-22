@@ -1,0 +1,1086 @@
+use core.identity
+use database as database_module
+use database.archive
+use database.schema
+use database.statements
+use database.writes
+use standard.files
+use standard.numbers.integers
+use standard.sqlite
+use support.format
+
+let create_batch_tables_sql: String =
+  """
+  CREATE TEMP TABLE affected_declaration (
+    invalidates_lowered INTEGER NOT NULL DEFAULT 0,
+    invalid INTEGER NOT NULL DEFAULT 0,
+    clears_proof INTEGER NOT NULL DEFAULT 1,
+    package_id INTEGER NOT NULL,
+    def_id BLOB NOT NULL,
+    PRIMARY KEY (package_id, def_id)
+  ) WITHOUT ROWID;
+  CREATE TEMP TABLE changed_declaration (
+    body_changed INTEGER NOT NULL DEFAULT 0,
+    contract_changed INTEGER NOT NULL DEFAULT 0,
+    cost_changed INTEGER NOT NULL DEFAULT 0,
+    package_id INTEGER NOT NULL,
+    def_id BLOB NOT NULL,
+    PRIMARY KEY (package_id, def_id)
+  ) WITHOUT ROWID;
+  CREATE TEMP TABLE written_declaration (
+    package_id INTEGER NOT NULL,
+    def_id BLOB NOT NULL,
+    PRIMARY KEY (package_id, def_id)
+  ) WITHOUT ROWID;
+  CREATE TEMP TABLE retained_file (
+    package_id INTEGER NOT NULL,
+    file_id BLOB NOT NULL,
+    PRIMARY KEY (package_id, file_id)
+  ) WITHOUT ROWID;
+  """
+
+internal fn prepare_store_database(database: mut sqlite.Database) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  schema.initialize_schema(mut database)?
+  mut database.execute_script(create_batch_tables_sql)
+}
+
+let seconds_per_day: Int64 = 86400
+
+let gc_retention_days: Int64 = 30
+
+internal let gc_retention_seconds: Int64 = gc_retention_days * seconds_per_day
+
+internal let gc_interval_seconds: Int64 = seconds_per_day
+
+internal fn remove_database_files(path: files.Path)
+  uses FileWrite
+{
+  for suffix in ["", "-wal", "-shm"] {
+    let _ = FileWrite.remove(files.Path.new("${format.path(path)}${suffix}"))
+  }
+}
+
+internal fn package_dependent_ctes_sql(seed_packages_sql: String) -> String {
+  """
+  reachable_package(id) AS (
+    ${seed_packages_sql}
+    UNION
+    SELECT pd.package_id
+    FROM package_dependency pd
+    JOIN reachable_package rp ON pd.dependency_id = rp.id
+  ),
+  package_dependent(source_package_id, package_id) AS (
+    SELECT id, id FROM reachable_package
+    UNION
+    SELECT dep.source_package_id, pd.package_id
+    FROM package_dependency pd
+    JOIN package_dependent dep ON pd.dependency_id = dep.package_id
+  )
+  """
+}
+
+internal fn reaches_by_edges_sql(closure: String, seeds: String, kinds: List[schema.DependencyKind]) -> String {
+  """
+  ${closure}(package_id, def_id) AS (
+    SELECT package_id, def_id FROM ${seeds}
+    UNION
+    SELECT edge.dependent_package_id, edge.dependent_def_id
+    FROM ${closure} reached
+    CROSS JOIN package_dependent pd ON pd.source_package_id = reached.package_id
+    CROSS JOIN reverse_dependency edge
+      ON edge.target_def_id = reached.def_id
+      AND edge.dependent_package_id = pd.package_id
+    WHERE edge.input_kind IN (${schema.dependency_codes(kinds)})
+  )
+  """
+}
+
+internal fn dependents_through_sql(targets: String, kinds: List[schema.DependencyKind]) -> String {
+  """
+  SELECT edge.dependent_package_id, edge.dependent_def_id
+  FROM ${targets} target
+  CROSS JOIN package_dependent pd ON pd.source_package_id = target.package_id
+  CROSS JOIN reverse_dependency edge
+    ON edge.target_def_id = target.def_id
+    AND edge.dependent_package_id = pd.package_id
+  WHERE edge.input_kind IN (${schema.dependency_codes(kinds)})
+  """
+}
+
+internal let changed_package_ctes_sql: String =
+  package_dependent_ctes_sql(seed_packages_sql: "SELECT DISTINCT package_id FROM temp.changed_declaration")
+
+internal let reaches_changed_by_reference_sql: String =
+  reaches_by_edges_sql(
+    closure: "reaches_by_reference",
+    seeds: "temp.changed_declaration",
+    kinds: [schema.DependencyKind.Reference],
+  )
+
+internal let mark_stale_evaluations_sql: String =
+  """
+  WITH RECURSIVE
+    ${changed_package_ctes_sql},
+    changed_body(package_id, def_id) AS (
+      SELECT package_id, def_id FROM temp.changed_declaration WHERE body_changed
+    ),
+    ${reaches_by_edges_sql(closure: "evaluated", seeds: "changed_body", kinds: [schema.DependencyKind.Evaluation])}
+  UPDATE declaration SET analysis_status = max(analysis_status, ${schema.stale_analysis})
+  WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM evaluated EXCEPT SELECT package_id, def_id FROM changed_body)
+  """
+
+internal let reaches_changed_by_run_sql: String =
+  reaches_by_edges_sql(
+    closure: "reaches_by_run",
+    seeds: "temp.changed_declaration",
+    kinds: [schema.DependencyKind.NonAbortingRun],
+  )
+
+internal let non_aborting_closure_dependents_sql: String =
+  dependents_through_sql(targets: "reaches_by_run", kinds: [schema.DependencyKind.NonAbortingClosure])
+
+internal let select_proof_dependents_sql: String =
+  """
+  WITH RECURSIVE
+    ${changed_package_ctes_sql},
+    affected(package_id, def_id, body_changed, cost_changed) AS (
+      SELECT package_id, def_id, body_changed, cost_changed FROM temp.changed_declaration
+      UNION
+      SELECT edge.dependent_package_id, edge.dependent_def_id, affected.body_changed, affected.cost_changed
+      FROM affected
+      CROSS JOIN package_dependent pd ON pd.source_package_id = affected.package_id
+      CROSS JOIN reverse_dependency edge ON edge.target_def_id = affected.def_id
+        AND edge.dependent_package_id = pd.package_id
+      WHERE edge.input_kind = ${schema.DependencyKind.Reference.code()}
+    ),
+    inputs(package_id, def_id, kind, invalidates_lowered) AS (
+      SELECT package_id, def_id, ${schema.DependencyKind.Contract.code()}, 0 FROM temp.changed_declaration WHERE contract_changed
+      UNION ALL
+      SELECT package_id, def_id, ${schema.DependencyKind.Body.code()}, body_changed FROM temp.changed_declaration
+      UNION ALL
+      SELECT package_id, def_id, ${schema.DependencyKind.ReferenceClosure.code()}, 1 FROM affected WHERE body_changed
+      UNION ALL
+      SELECT package_id, def_id, ${schema.DependencyKind.Cost.code()}, 0 FROM affected WHERE cost_changed
+    )
+  INSERT INTO temp.affected_declaration (package_id, def_id, invalidates_lowered)
+  SELECT edge.dependent_package_id, edge.dependent_def_id, MAX(inputs.invalidates_lowered)
+  FROM inputs
+  CROSS JOIN package_dependent pd ON pd.source_package_id = inputs.package_id
+  CROSS JOIN reverse_dependency edge
+    ON edge.target_def_id = inputs.def_id
+    AND edge.dependent_package_id = pd.package_id AND edge.input_kind = inputs.kind
+  GROUP BY edge.dependent_package_id, edge.dependent_def_id
+  """
+
+internal let select_run_dependents_sql: String =
+  """
+  WITH RECURSIVE
+    ${changed_package_ctes_sql},
+    ${reaches_changed_by_run_sql}
+  INSERT OR IGNORE INTO temp.affected_declaration (package_id, def_id)
+  ${non_aborting_closure_dependents_sql}
+  """
+
+let select_relinked_dependents_sql: String =
+  """
+    WITH RECURSIVE affected(package_id, dependency_id) AS (
+      SELECT c0, c1 FROM strat_rows(?1)
+      UNION
+      SELECT pd.package_id, a.dependency_id FROM affected a
+      JOIN package_dependency pd ON pd.dependency_id = a.package_id
+      JOIN package p ON p.id = pd.package_id WHERE p.workspace_root IS NOT NULL
+    )
+    INSERT INTO temp.affected_declaration (package_id, def_id, invalid)
+    SELECT DISTINCT a.package_id, edge.dependent_def_id, 1
+    FROM affected a CROSS JOIN declaration target ON target.package_id = a.dependency_id
+    CROSS JOIN reverse_dependency edge ON edge.target_def_id = target.def_id AND edge.dependent_package_id = a.package_id
+  """
+
+internal fn package_ids_value(package_ids: List[UInt64]) -> sqlite.Value {
+  var rows = sqlite.Rows.new()
+  for id in package_ids {
+    mut rows.integer(id.to_signed_bits())
+    mut rows.end_row()
+  }
+  own rows.argument()
+}
+
+internal fn strings_value(strings: List[String]) -> sqlite.Value {
+  var rows = sqlite.Rows.new()
+  for text in strings {
+    mut rows.blob(text.bytes())
+    mut rows.end_row()
+  }
+  own rows.argument()
+}
+
+internal fn remove_edges_of_changed(kind: schema.DependencyKind) -> Result[Unit, sqlite.Error]
+  uses statements.Sql
+  cost calls(statements.Sql) <= 1
+{
+  let _ = statements.Sql.execute(
+    """
+    DELETE FROM declaration_dependency WHERE input_kind = ${kind.code()}
+      AND (dependent_package_id, dependent_def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration)
+    """,
+    [],
+  )?
+  Ok(Unit)
+}
+
+let expected_dependencies_sql: String =
+  """
+  expected(dependency_id, grants) AS (
+    SELECT c0, c1 FROM strat_rows(?1)
+  )
+  """
+
+fn dependency_arguments(dependencies: List[database_module.PackageDependency]) -> List[sqlite.Value] {
+  var batch = sqlite.Rows.new()
+  for dependency in dependencies {
+    mut batch.integer(dependency.dependency_id.to_signed_bits())
+    mut batch.blob(dependency.grants)
+    mut batch.end_row()
+  }
+  [own batch.argument()]
+}
+
+internal fn insert_package_dependencies(
+  package_id: UInt64,
+  dependencies: List[database_module.PackageDependency],
+) -> Result[Unit, sqlite.Error]
+  uses statements.Sql
+  cost calls(statements.Sql) <= 1
+{
+  if dependencies.is_empty() {
+    return Ok(Unit)
+  }
+  var arguments = dependency_arguments(dependencies)
+  mut arguments.push(sqlite.Value.Integer(value: package_id.to_signed_bits()))
+  let _ = statements.Sql.execute(
+    """
+    WITH ${expected_dependencies_sql}
+    INSERT INTO package_dependency (package_id, dependency_id, grants)
+    SELECT ?2, dependency_id, grants FROM expected
+    """,
+    arguments,
+  )?
+  Ok(Unit)
+}
+
+internal fn needs_last_used_update(stored_last_used_at: Int64, now: Int64) -> Bool
+  cost time O(1)
+{
+  match integers.checked_subtract(now, stored_last_used_at) {
+    Some(elapsed) => elapsed >= seconds_per_day
+    None => now > stored_last_used_at
+  }
+}
+
+internal fn list_package_dependencies_in_tx(
+  transaction: mut sqlite.Database,
+  package_id: UInt64,
+) -> Result[List[database_module.PackageDependency], sqlite.Error]
+  uses RunForever
+{
+  schema.query_all_checked(
+    mut transaction,
+    sql: "SELECT dependency_id, grants FROM package_dependency WHERE package_id = ?1 ORDER BY dependency_id ASC",
+    arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+    read: fn(row) {
+      let dependency_id = schema.row_uint64(row, column: 0)?
+      let grants = schema.row_blob(row, column: 1)?
+      Ok(database_module.PackageDependency(dependency_id, own grants))
+    },
+  )
+}
+
+internal fn find_package_by_content_key_in_tx(
+  transaction: mut sqlite.Database,
+  content_key: List[UInt8],
+) -> Result[Option[(UInt64, Option[String], Int64)], sqlite.Error]
+  uses RunForever
+{
+  schema.query_one_checked(
+    mut transaction,
+    sql: "SELECT id, workspace_root, last_used_at FROM package WHERE content_key = ?1",
+    arguments: [sqlite.Value.Blob(value: copy content_key)],
+    read: fn(row) {
+      let id = schema.row_uint64(row, column: 0)?
+      let workspace_root = archive.row_optional_text(row, column: 1)?
+      let last_used_at = schema.row_int64(row, column: 2)?
+      Ok((id, own workspace_root, last_used_at))
+    },
+  )
+}
+
+internal fn touch_package_last_used_in_tx(
+  transaction: mut sqlite.Database,
+  package_id: UInt64,
+  stored_last_used_at: Int64,
+  now: Int64,
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  if needs_last_used_update(stored_last_used_at, now) {
+    let _ = mut transaction.execute(
+      "UPDATE package SET last_used_at = ?1 WHERE id = ?2",
+      arguments: [
+        sqlite.Value.Integer(value: now),
+        sqlite.Value.Integer(value: package_id.to_signed_bits()),
+      ],
+    )?
+  }
+  Ok(Unit)
+}
+
+internal type PackageVersion(
+  id: UInt64,
+  name: String,
+  workspace: Option[String],
+  last_used: Int64,
+  key: Option[List[UInt8]],
+  source: Option[List[UInt8]],
+  dependencies: List[database_module.PackageDependency],
+)
+
+internal fn read_package_versions(
+  database: mut sqlite.Database,
+  sql: String,
+  arguments: List[sqlite.Value],
+) -> Result[Map[String, List[PackageVersion]], sqlite.Error]
+  uses RunForever
+{
+  let rows: List[(PackageVersion, Option[database_module.PackageDependency])] = schema.query_all_checked(mut database, sql, arguments, fn(row) {
+    let version = PackageVersion(
+      id: schema.row_uint64(row, column: 0)?,
+      name: schema.row_text(row, column: 1)?,
+      workspace: archive.row_optional_text(row, column: 2)?,
+      last_used: schema.row_int64(row, column: 3)?,
+      key: schema.row_optional_blob(row, column: 4)?,
+      source: schema.row_optional_blob(row, column: 5)?,
+      dependencies: [],
+    )
+    let dependency = match schema.row_optional_blob(row, column: 7)? {
+      Some(grants) => Some(database_module.PackageDependency(dependency_id: schema.row_uint64(row, column: 6)?, own grants))
+      None => None
+    }
+    Ok((own version, own dependency))
+  })?
+  var by_name: Map[String, List[PackageVersion]] = [:]
+  for row in own rows {
+    var version, dependency = own row
+    let versions = mut by_name.get_or_insert(copy version.name, default: [])
+    if versions.last() is Some(previous) && previous.id == version.id {
+      version = mut versions.pop()
+    }
+    if own dependency is Some(required) {
+      mut version.dependencies.push(own required)
+    }
+    mut versions.push(own version)
+  }
+  Ok(own by_name)
+}
+
+let selected_packages_sql: String =
+  """
+  WITH wanted(name, hash) AS MATERIALIZED (SELECT CAST(c0 AS TEXT), c1 FROM strat_rows(?1)),
+  selected(id) AS (
+    SELECT p.id FROM wanted w CROSS JOIN package p
+    WHERE p.compiler_version = ?2 AND p.name = w.name AND p.workspace_root = ?3
+    UNION
+    SELECT p.id FROM wanted w CROSS JOIN package p
+    WHERE p.compiler_version = ?2 AND p.name = w.name AND p.source_hash = w.hash AND p.content_key IS NOT NULL
+  )
+  SELECT p.id, p.name, p.workspace_root, p.last_used_at, p.content_key, p.source_hash, dep.dependency_id, dep.grants
+  FROM selected s CROSS JOIN package p ON p.id = s.id
+  LEFT JOIN package_dependency dep ON dep.package_id = s.id AND p.workspace_root = ?3
+  ORDER BY s.id, dep.dependency_id
+  """
+
+let fork_sources_sql: String =
+  """
+  WITH matches(id, overlap) AS (
+    SELECT p.id, count(*) FROM strat_rows(?1) w
+    CROSS JOIN file f ON f.path = CAST(w.c1 AS TEXT) AND f.source_hash = w.c2
+    CROSS JOIN package p ON p.id = f.package_id
+    WHERE p.name = CAST(w.c0 AS TEXT) AND p.compiler_version = ?2 GROUP BY p.id
+  )
+  SELECT p.id, p.name, p.workspace_root, p.last_used_at, p.content_key, p.source_hash, dep.dependency_id, dep.grants
+  FROM matches m CROSS JOIN package p ON p.id = m.id
+  LEFT JOIN package_dependency dep ON dep.package_id = p.id
+  ORDER BY m.overlap DESC, p.last_used_at DESC, p.id DESC, dep.dependency_id
+  """
+
+fn copy_package_rows(forks: own sqlite.Rows, tables: List[String]) -> Result[Unit, sqlite.Error]
+  uses statements.Sql
+  cost calls(statements.Sql) <= 2 * tables.length()
+{
+  let arguments = [own forks.argument()]
+  for table in tables
+    cost calls(statements.Sql) <= 2 * visited.length()
+  {
+    copy_package_table(arguments, table)?
+  }
+  Ok(Unit)
+}
+
+fn copy_package_table(arguments: List[sqlite.Value], table: String) -> Result[Unit, sqlite.Error]
+  uses statements.Sql
+  cost calls(statements.Sql) <= 2
+{
+  let columns = statements.Sql.columns(table)?
+  let selected = columns.map(fn(column) {
+    if column == "package_id" { "f.c1" } else { "source.${column}" }
+  })
+  let _ = statements.Sql.execute(
+    """
+    INSERT INTO ${table} (${format.join(columns, separator: ", ")})
+    SELECT ${format.join(selected, separator: ", ")} FROM strat_rows(?1) f
+    CROSS JOIN ${table} source ON source.package_id = f.c0
+    """,
+    arguments,
+  )?
+  Ok(Unit)
+}
+
+type PackageEdit(result: database_module.PackageSyncResult, name: String, previous: List[database_module.PackageDependency], required: List[database_module.PackageDependency])
+
+fn publish_package_edits(
+  compiler_version: String,
+  workspace_root: String,
+  now: Int64,
+  edits: List[PackageEdit],
+  sources: own sqlite.Rows,
+) -> Result[Unit, sqlite.Error]
+  uses statements.Sql
+  cost calls(statements.Sql) <= 10 + 2 * schema.package_tables.length()
+{
+  var candidates: Map[String, List[PackageVersion]] = if sources.is_empty() { [:] } else {
+    statements.Sql.versions(fork_sources_sql, [own sources.argument(), sqlite.Value.Text(value: copy compiler_version)])?
+  }
+  var original: Map[UInt64, UInt64] = [:]
+  var created = sqlite.Rows.new()
+  var forks = sqlite.Rows.new()
+  var dependencies = sqlite.Rows.new()
+  var relinked: List[UInt64] = []
+  var changed = sqlite.Rows.new()
+  for edit in edits {
+    let id = edit.result.package_id
+    var expected = copy edit.required
+    for required in mut expected {
+      if original.get(required.dependency_id) is Some(source) {
+        required.dependency_id = source
+      }
+    }
+    mut expected.sort_by_key(fn(required) { required.dependency_id })
+    if edit.result.link is Created {
+      mut created.integer(id.to_signed_bits())
+      mut created.blob(edit.name.bytes())
+      let versions = mut candidates.take(edit.name).unwrap_or([])
+      let source = versions.find(fn(candidate) {
+        candidate.dependencies == expected
+          && !(candidate.source is Some(hash) && candidate.key is Some(key)
+            && key == schema.compute_content_key(schema.PackageOrigin.ImportedArchive, compiler_version, edit.name, hash, expected))
+      })
+      if source is Some(base) {
+        mut original.insert(id, base.id)
+        mut created.integer(base.id.to_signed_bits())
+        mut forks.integer(base.id.to_signed_bits())
+        mut forks.integer(id.to_signed_bits())
+        mut forks.end_row()
+      } else {
+        mut created.null()
+      }
+      mut created.end_row()
+    } else {
+      mut relinked.push(id)
+      var previous: Map[UInt64, List[UInt8]] = [:]
+      for prior in edit.previous {
+        mut previous.insert(prior.dependency_id, copy prior.grants)
+      }
+      for required in expected {
+        if mut previous.take(required.dependency_id) is Some(grants) && grants == required.grants {
+          continue
+        }
+        mut changed.integer(id.to_signed_bits())
+        mut changed.integer(required.dependency_id.to_signed_bits())
+        mut changed.end_row()
+      }
+      for removed in previous.keys() {
+        mut changed.integer(id.to_signed_bits())
+        mut changed.integer(removed.to_signed_bits())
+        mut changed.end_row()
+      }
+    }
+    for required in edit.required {
+      mut dependencies.integer(id.to_signed_bits())
+      mut dependencies.integer(required.dependency_id.to_signed_bits())
+      mut dependencies.blob(required.grants)
+      mut dependencies.end_row()
+    }
+  }
+  if !created.is_empty() {
+    let _ = statements.Sql.execute(
+      """
+      INSERT INTO package (id, name, compiler_version, workspace_root, last_used_at, version, source_hash)
+      SELECT c0, CAST(c1 AS TEXT), ?2, ?3, ?4, p.version, p.source_hash
+      FROM strat_rows(?1) LEFT JOIN package p ON p.id = c2
+      """,
+      [own created.argument(), sqlite.Value.Text(value: copy compiler_version),
+        sqlite.Value.Text(value: copy workspace_root), sqlite.Value.Integer(value: now)],
+    )?
+  }
+  if !relinked.is_empty() {
+    let arguments = [package_ids_value(relinked)]
+    let _ = statements.Sql.execute("DELETE FROM package_dependency WHERE package_id IN (SELECT c0 FROM strat_rows(?1))", arguments)?
+    let _ = statements.Sql.execute("UPDATE package SET content_key = NULL WHERE id IN (SELECT c0 FROM strat_rows(?1))", arguments)?
+  }
+  if !dependencies.is_empty() {
+    let _ = statements.Sql.execute(
+      "INSERT INTO package_dependency (package_id, dependency_id, grants) SELECT c0, c1, c2 FROM strat_rows(?1)",
+      [own dependencies.argument()],
+    )?
+  }
+  if !forks.is_empty() {
+    copy_package_rows(own forks, schema.package_tables)?
+  }
+  if !changed.is_empty() && statements.Sql.execute(select_relinked_dependents_sql, [own changed.argument()])? != 0 {
+    writes.invalidate_users()?
+  }
+  Ok(Unit)
+}
+
+internal fn link_packages(
+  compiler_version: String,
+  workspace_root: String,
+  packages: List[database_module.PackageSource],
+  now: Int64,
+) -> Result[List[database_module.PackageSyncResult], sqlite.Error]
+  uses statements.Sql
+  cost calls(statements.Sql) <= 13 + 2 * schema.package_tables.length()
+{
+  var wanted = sqlite.Rows.new()
+  for package in packages {
+    mut wanted.blob(package.name.bytes())
+    mut wanted.blob(package.source_hash)
+    mut wanted.end_row()
+  }
+  var by_name = statements.Sql.versions(selected_packages_sql, [
+    own wanted.argument(), sqlite.Value.Text(value: copy compiler_version), sqlite.Value.Text(value: copy workspace_root),
+  ])?
+  var sequence = statements.Sql.package_sequence()?
+  var linked: Map[String, UInt64] = [:]
+  var edits: List[PackageEdit] = []
+  var sources = sqlite.Rows.new()
+  var updates = sqlite.Rows.new()
+  var results: List[database_module.PackageSyncResult] = []
+  for package in packages {
+    var required: List[database_module.PackageDependency] = []
+    for dependency in package.dependencies {
+      let id = match dependency.package {
+        Stored(package_id) => package_id
+        Synced(name) => match linked.get(name) {
+          Some(package_id) => package_id
+          None => return Err(schema.mismatch_error("package ${package.name} depends on ${name}, which the sync has not linked before it"))
+        }
+      }
+      mut required.push(database_module.PackageDependency(dependency_id: id, grants: copy dependency.grants))
+    }
+    mut required.sort_by_key(fn(dependency) { dependency.dependency_id })
+    let content_key = schema.compute_content_key(schema.PackageOrigin.CheckedSource, compiler_version, package.name, package.source_hash, required)
+    let versions = mut by_name.take(package.name).unwrap_or([])
+    let local = versions.find(fn(candidate) { candidate.workspace is Some(root) && root == workspace_root })
+    let exact = versions.find(fn(candidate) { candidate.key is Some(key) && key == content_key })
+    let selected = if exact is Some(_) { exact } else { local }
+    let id, link = if exact is Some(version) {
+      (version.id, if version.workspace is Some(root) && root == workspace_root { database_module.PackageLink.Reused } else { database_module.PackageLink.Shared })
+    } else if local is Some(version) {
+      (version.id, if version.dependencies == required { database_module.PackageLink.Kept(has_content_key: version.key is Some(_)) } else { database_module.PackageLink.Relinked })
+    } else {
+      let Some(next) = integers.checked_add(sequence, 1) else { return Err(schema.mismatch_error("package identifiers exhausted")) }
+      sequence = next
+      (next.to_unsigned_bits(), database_module.PackageLink.Created)
+    }
+    if link is Created {
+      for entry in package.source_hash_by_path {
+        mut sources.blob(package.name.bytes())
+        mut sources.blob(entry.key.bytes())
+        mut sources.blob(entry.value)
+        mut sources.end_row()
+      }
+    } else if selected is Some(version) {
+      let share = link is Shared && version.workspace is Some(_)
+      let touch = needs_last_used_update(version.last_used, now)
+      if share || touch {
+        mut updates.integer(id.to_signed_bits())
+        mut updates.integer(if share { 1 } else { 0 })
+        mut updates.integer(if touch { now } else { version.last_used })
+        mut updates.end_row()
+      }
+    }
+    let result = database_module.PackageSyncResult(package_id: id, own content_key, link)
+    if link is Created | Relinked {
+      let previous = match local {
+        Some(version) => copy version.dependencies
+        None => []
+      }
+      mut edits.push(PackageEdit(result: copy result, name: copy package.name, own previous, own required))
+    }
+    mut linked.insert(copy package.name, id)
+    mut results.push(own result)
+  }
+  if !updates.is_empty() {
+    let _ = statements.Sql.execute(
+      """
+      UPDATE package SET workspace_root = CASE WHEN c1 THEN NULL ELSE workspace_root END, last_used_at = c2
+      FROM strat_rows(?1) WHERE id = c0
+      """,
+      [own updates.argument()],
+    )?
+  }
+  if !edits.is_empty() {
+    publish_package_edits(compiler_version, workspace_root, now, edits, own sources)?
+  }
+  Ok(own results)
+}
+
+internal fn file_ids_value(file_ids: List[identity.FileId]) -> sqlite.Value {
+  var rows = sqlite.Rows.new()
+  for file_id in file_ids {
+    mut rows.blob(schema.encode_id_pair(file_id.high, file_id.low))
+    mut rows.end_row()
+  }
+  own rows.argument()
+}
+
+internal let file_sources_sql: String = """
+  WITH seed AS (SELECT DISTINCT c0 AS file_id FROM strat_rows(?1))
+  SELECT file.file_id, file.path, content.source, content.source_index
+  FROM seed
+  CROSS JOIN file INDEXED BY index_file_id ON file.file_id = seed.file_id
+  CROSS JOIN file_content content ON content.id = file.content_id
+  WHERE file.package_id IN (SELECT c0 FROM strat_rows(?2))
+  ORDER BY file.file_id ASC
+  """
+
+internal fn read_file_source(row: sqlite.Row) -> Result[database_module.FileSourceRow, sqlite.Error] {
+  let file_id = schema.row_file_id(row, column: 0)?
+  let path = schema.row_text(row, column: 1)?
+  let source = schema.row_text(row, column: 2)?
+  Ok(database_module.FileSourceRow(file_id, own path, own source, source_index: schema.row_blob(row, column: 3)?))
+}
+
+internal fn read_file_stamp(row: sqlite.Row) -> Result[(UInt64, database_module.FileStamp), sqlite.Error] {
+  let package_id = schema.row_uint64(row, column: 0)?
+  let file_id = schema.row_file_id(row, column: 1)?
+  let source_hash = schema.row_blob(row, column: 2)?
+  Ok((package_id, database_module.FileStamp(file_id, own source_hash, complete: schema.row_uint64(row, column: 3)? == 1)))
+}
+
+internal let pending_proofs_sql: String =
+  """
+  WITH RECURSIVE
+    requested(id) AS (SELECT DISTINCT c0 FROM strat_rows(?1)),
+    dependency_package(id) AS (
+      SELECT id FROM requested
+      UNION
+      SELECT package_dependency.dependency_id
+      FROM package_dependency
+      JOIN dependency_package ON package_dependency.package_id = dependency_package.id
+    ),
+    package_dependent(source_package_id, package_id) AS (
+      SELECT id, id FROM dependency_package
+      UNION
+      SELECT pd.dependency_id, dep.package_id
+      FROM package_dependent dep
+      JOIN package_dependency pd ON pd.package_id = dep.source_package_id
+    ),
+    stale_core_declaration(package_id, def_id) AS (
+      SELECT declaration.package_id, declaration.def_id
+      FROM declaration
+      JOIN dependency_package ON declaration.package_id = dependency_package.id
+      WHERE declaration.analysis_status = ${schema.stale_analysis}
+    ),
+    stale_run_sites_declaration(package_id, def_id) AS (
+      SELECT declaration.package_id, declaration.def_id
+      FROM declaration
+      JOIN dependency_package ON declaration.package_id = dependency_package.id
+      WHERE declaration.may_change_run_sites = 1 AND declaration.run_sites_hash IS NOT NULL
+    ),
+    ${reaches_by_edges_sql(closure: "reaches_by_reference", seeds: "stale_core_declaration", kinds: [schema.DependencyKind.Reference])},
+    ${reaches_by_edges_sql(closure: "reaches_by_run", seeds: "stale_run_sites_declaration", kinds: [schema.DependencyKind.NonAbortingRun])},
+    dependent_of_stale(package_id, def_id) AS (
+      ${dependents_through_sql(targets: "stale_core_declaration", kinds: [schema.DependencyKind.Body, schema.DependencyKind.Contract])}
+      UNION
+      ${dependents_through_sql(targets: "reaches_by_reference", kinds: [schema.DependencyKind.ReferenceClosure, schema.DependencyKind.Cost])}
+      UNION
+      ${non_aborting_closure_dependents_sql}
+    )
+  SELECT declaration.package_id, declaration.def_id
+  FROM requested
+  CROSS JOIN declaration ON declaration.package_id = requested.id
+  WHERE declaration.needs_proof = 1
+  UNION
+  SELECT declaration.package_id, declaration.def_id
+  FROM requested
+  CROSS JOIN declaration ON declaration.package_id = requested.id
+  WHERE declaration.analysis_status = ${schema.stale_analysis} OR declaration.analysis_status = ${schema.unbuilt_analysis}
+  UNION
+  SELECT package_id, def_id FROM dependent_of_stale WHERE package_id IN (SELECT id FROM requested)
+  """
+
+internal let proof_reports_sql: String =
+  """
+  WITH pending AS (${pending_proofs_sql})
+  SELECT d.def_id, report.proof
+  FROM (SELECT DISTINCT c0 AS id FROM strat_rows(?1)) requested
+  CROSS JOIN declaration d ON d.package_id = requested.id
+  LEFT JOIN pending ON pending.package_id = d.package_id AND pending.def_id = d.def_id
+  LEFT JOIN declaration_proof report ON pending.def_id IS NULL
+    AND report.package_id = d.package_id AND report.def_id = d.def_id
+  ORDER BY d.def_id ASC
+  """
+
+internal let invalid_definitions_sql: String =
+  """
+  SELECT declaration.def_id
+  FROM (SELECT DISTINCT c0 AS id FROM strat_rows(?1)) ap
+  CROSS JOIN declaration INDEXED BY index_invalid_definitions ON declaration.package_id = ap.id
+  WHERE declaration.invalid = 1
+  ORDER BY declaration.package_id, declaration.file_id, declaration.def_id
+  """
+
+internal fn load_interface_edges(
+  package_ids: List[UInt64],
+  roots: List[identity.DefinitionId],
+) -> Result[(List[(identity.DefinitionId, identity.DefinitionId)], List[database_module.StageBlob]), sqlite.Error]
+  uses statements.Sql
+  cost calls(statements.Sql) <= 2
+{
+  let paths = statements.Sql.dependency_pairs(
+    sql: """
+      WITH RECURSIVE
+      roots(def_id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?1)),
+      active(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?2)),
+      dependents(def_id) AS (
+        SELECT def_id FROM roots
+        UNION
+        SELECT edge.dependent_def_id
+        FROM dependents
+        CROSS JOIN reverse_dependency edge ON edge.target_def_id = dependents.def_id
+        WHERE edge.input_kind IN (${schema.dependency_codes(schema.interface_inputs)})
+          AND edge.dependent_package_id IN (SELECT id FROM active)
+      ),
+      interface_edge(dependent_def_id, target_def_id) AS (
+        SELECT edge.dependent_def_id, edge.target_def_id
+        FROM dependents
+        CROSS JOIN reverse_dependency edge ON edge.target_def_id = dependents.def_id
+        WHERE edge.input_kind IN (${schema.dependency_codes(schema.interface_inputs)})
+          AND edge.dependent_package_id IN (SELECT id FROM active)
+      )
+      SELECT dependent_def_id, target_def_id FROM interface_edge
+      WHERE EXISTS (SELECT def_id FROM dependents EXCEPT SELECT def_id FROM roots)
+      """,
+    arguments: [definition_ids_value(roots), package_ids_value(package_ids)],
+  )?
+  var candidates = copy roots
+  for path in paths {
+    let dependent, target = path
+    mut candidates.push(dependent)
+    mut candidates.push(target)
+  }
+  mut candidates.sort_unique()
+  let hashes = load_blobs(package_ids, candidates, selected_blobs_sql("core", ["interface_hash"], condition: ""))?
+  Ok((own paths, own hashes))
+}
+
+internal fn declarations_value(requested: List[database_module.PackageDeclaration]) -> sqlite.Value {
+  var rows = sqlite.Rows.new()
+  for entry in requested {
+    mut rows.integer(entry.package_id.to_signed_bits())
+    mut rows.blob(schema.encode_id_pair(entry.definition_id.high, entry.definition_id.low))
+    mut rows.end_row()
+  }
+  own rows.argument()
+}
+
+internal fn read_stage_blob(row: sqlite.Row) -> Result[database_module.StageBlob, sqlite.Error] {
+  let definition_id = schema.row_definition_id(row, column: 0)?
+  let blob = schema.row_blob(row, column: 1)?
+  Ok(database_module.StageBlob(definition_id, own blob))
+}
+
+internal fn read_analysis_record(row: sqlite.Row) -> Result[database_module.AnalysisRecord, sqlite.Error] {
+  let definition_id = schema.row_definition_id(row, column: 0)?
+  let body_hash = schema.row_blob(row, column: 1)?
+  let contract = schema.row_blob(row, column: 2)?
+  Ok(database_module.AnalysisRecord(definition_id, own body_hash, own contract))
+}
+
+internal type AnalysisTarget =
+  | Root(definition_id: identity.DefinitionId)
+  | Body(definition_id: identity.DefinitionId, checked: Bool)
+
+internal fn read_analysis_target(row: sqlite.Row) -> Result[AnalysisTarget, sqlite.Error] {
+  let definition_id = schema.row_definition_id(row, column: 0)?
+  if row.column_count() > 1 && row.is_null(1) {
+    return Ok(AnalysisTarget.Root(definition_id))
+  }
+  let checked = schema.row_int64(row, column: 1)?
+  Ok(AnalysisTarget.Body(definition_id, checked: checked != 0))
+}
+
+internal let unchecked_sql: String =
+  """
+  WITH RECURSIVE active(id) AS MATERIALIZED (
+    SELECT DISTINCT c0 FROM strat_rows(?1)
+  ),
+  checked(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?2)),
+  affected(package_id, def_id) AS (
+    SELECT package_id, def_id FROM declaration
+    WHERE package_id IN active AND analysis_status = ${schema.stale_analysis}
+    UNION
+    SELECT edge.dependent_package_id, edge.dependent_def_id
+    FROM affected
+    CROSS JOIN reverse_dependency edge ON edge.target_def_id = affected.def_id
+    WHERE edge.dependent_package_id IN active AND edge.input_kind = ${schema.DependencyKind.Evaluation.code()}
+  ),
+  pending(package_id, def_id) AS MATERIALIZED (
+    SELECT package_id, def_id FROM affected
+    UNION
+    SELECT package_id, def_id FROM declaration
+    WHERE package_id IN active AND analysis_status = ${schema.unbuilt_analysis}
+      AND (package_id IN checked OR EXISTS (
+        SELECT 1 FROM reverse_dependency edge WHERE edge.target_def_id = declaration.def_id
+          AND edge.dependent_package_id IN active AND edge.input_kind IN (${schema.dependency_codes([schema.DependencyKind.Reference, schema.DependencyKind.Cost])})
+      ))
+    UNION
+    SELECT package_id, def_id FROM analysis_result INDEXED BY index_unchecked_analysis
+    CROSS JOIN declaration ON analysis_id = id
+    WHERE package_id IN active AND is_checked = 0
+  ),
+  external(id) AS MATERIALIZED (SELECT id FROM active EXCEPT SELECT id FROM checked),
+  consumers(def_id) AS (
+    SELECT def_id FROM pending WHERE package_id IN external
+    UNION
+    SELECT edge.dependent_def_id
+    FROM consumers
+    CROSS JOIN reverse_dependency edge ON edge.target_def_id = consumers.def_id
+    WHERE edge.dependent_package_id IN external AND edge.input_kind IN (${schema.dependency_codes([schema.DependencyKind.BodyReference, schema.DependencyKind.Reference])})
+  ),
+  roots(def_id) AS (
+    SELECT consumers.def_id FROM consumers
+    WHERE EXISTS (
+      SELECT 1 FROM reverse_dependency edge
+      WHERE edge.target_def_id = consumers.def_id AND edge.dependent_package_id IN checked
+        AND edge.input_kind IN (${schema.dependency_codes([schema.DependencyKind.BodyReference, schema.DependencyKind.Reference, schema.DependencyKind.Cost])})
+        AND edge.dependent_def_id NOT IN (SELECT def_id FROM pending)
+    )
+  ),
+  required_packages(id) AS (
+    SELECT package_id FROM pending
+    UNION
+    SELECT package_id FROM declaration
+    WHERE package_id IN external AND analysis_status = ${schema.unbuilt_analysis} AND def_id IN (SELECT c0 FROM strat_rows(?3))
+    UNION
+    SELECT link.dependency_id FROM required_packages
+    CROSS JOIN package_dependency link ON link.package_id = required_packages.id
+  )
+  SELECT pending.def_id, pending.package_id IN checked FROM pending
+  UNION ALL
+  SELECT def_id, 0 FROM declaration
+  WHERE package_id IN (SELECT id FROM required_packages INTERSECT SELECT id FROM external) AND analysis_status = ${schema.unbuilt_analysis}
+    AND def_id NOT IN (SELECT def_id FROM pending)
+  UNION ALL
+  SELECT def_id, NULL FROM roots
+  """
+
+internal fn definition_ids_value(ids: List[identity.DefinitionId]) -> sqlite.Value {
+  var rows = sqlite.Rows.new()
+  for id in ids {
+    mut rows.blob(schema.encode_id_pair(id.high, id.low))
+    mut rows.end_row()
+  }
+  own rows.argument()
+}
+
+internal let selected_definitions: String =
+  """
+  WITH seed AS (SELECT DISTINCT c0 AS def_id FROM strat_rows(?1))
+  """
+
+fn selected_blobs_sql(stage: String, columns: List[String], condition: String) -> String {
+  let selected = columns.map(fn(column) { "stored.${column}" })
+  """
+  ${selected_definitions}
+  SELECT seed.def_id, ${format.join(selected, separator: ", ")}
+  FROM seed
+  CROSS JOIN declaration d INDEXED BY index_declaration_def ON d.def_id = seed.def_id
+  CROSS JOIN ${stage}_result stored ON stored.id = d.${stage}_id
+  WHERE d.package_id IN (SELECT c0 FROM strat_rows(?2)) ${condition}
+  ORDER BY seed.def_id ASC
+  """
+}
+
+internal let positions_sql: String = selected_blobs_sql("positions", ["positions"], condition: "")
+
+internal let evaluations_sql: String = selected_blobs_sql(
+  "analysis",
+  ["evaluations"],
+  condition: "AND d.analysis_status = 0 AND stored.is_checked = 1 AND stored.evaluations IS NOT NULL",
+)
+
+internal let definitions_sql: String = selected_blobs_sql("core", ["definition"], "AND d.invalid = 0")
+
+internal let instantiations_sql: String = selected_blobs_sql(
+  "analysis", ["instantiations"],
+  condition: "AND stored.is_checked = 1 AND stored.instantiations IS NOT NULL",
+)
+
+internal let ownership_sql: String = selected_blobs_sql(
+  "analysis", ["ownership_facts"],
+  condition: "AND d.analysis_status = 0 AND stored.is_checked = 1 AND stored.ownership_facts IS NOT NULL",
+)
+
+internal let analysis_sql: String = selected_blobs_sql(
+  "analysis",
+  ["body_hash", "contract"],
+  condition: "AND d.analysis_status = 0",
+)
+
+internal fn load_blobs(
+  package_ids: List[UInt64],
+  ids: List[identity.DefinitionId],
+  sql: String,
+) -> Result[List[database_module.StageBlob], sqlite.Error]
+  uses statements.Sql
+  cost calls(statements.Sql) <= 1
+{
+  if package_ids.is_empty() || ids.is_empty() {
+    return Ok([])
+  }
+  statements.Sql.blobs(sql, [definition_ids_value(ids), package_ids_value(package_ids)])
+}
+
+internal let declaration_sources_sql: String = selected_blobs_sql(
+  "core", ["definition"], condition: "AND d.file_id NOT IN (SELECT c0 FROM strat_rows(?3))",
+)
+
+internal fn read_stamp(row: sqlite.Row) -> Result[database_module.DeclarationStampRecord, sqlite.Error] {
+  let definition_id = schema.row_definition_id(row, column: 0)?
+  let interface_hash = schema.row_optional_blob(row, column: 1)?
+  let text_hash = schema.row_blob(row, column: 2)?
+  Ok(database_module.DeclarationStampRecord(definition_id, own interface_hash, own text_hash))
+}
+
+internal fn read_lowered_payload(
+  row: sqlite.Row,
+  accepts: fn(List[UInt8]) -> Bool,
+) -> Result[Option[List[UInt8]], sqlite.Error] {
+  if !accepts(schema.row_blob(row, column: 0)?) {
+    return Ok(None)
+  }
+  Ok(Some(schema.row_blob(row, column: 1)?))
+}
+
+internal fn query_page_count(database: mut sqlite.Database, pragma: String) -> Result[Int64, sqlite.Error]
+  uses RunForever
+{
+  match schema.query_one_checked(mut database, sql: "PRAGMA ${pragma}", arguments: [], read: fn(row) { schema.row_int64(row, column: 0) })? {
+    Some(count) => Ok(count)
+    None => Err(database_module.corrupt_row_error("PRAGMA ${pragma} returned no row"))
+  }
+}
+
+internal fn exceeds_vacuum_threshold(page_count: Int64, free_page_count: Int64) -> Bool
+  cost time O(1)
+{
+  free_page_count > page_count / 4
+}
+
+internal fn delete_workspace_packages(compiler_version: String, workspace_root: String) -> Result[UInt64, sqlite.Error]
+  uses statements.Sql
+  cost calls(statements.Sql) <= 2
+{
+  let workspace = "compiler_version = ?1 AND workspace_root = ?2"
+  let arguments = [sqlite.Value.Text(value: copy compiler_version), sqlite.Value.Text(value: copy workspace_root)]
+  let _ = statements.Sql.execute(
+    "DELETE FROM package_dependency WHERE dependency_id IN (SELECT id FROM package WHERE ${workspace})",
+    arguments,
+  )?
+  statements.Sql.execute("DELETE FROM package WHERE ${workspace}", arguments)
+}
+
+internal fn read_module(row: sqlite.Row) -> Result[(UInt64, String, UInt64), sqlite.Error] {
+  Ok((schema.row_uint64(row, column: 0)?, schema.row_text(row, column: 1)?, schema.row_uint64(row, column: 2)?))
+}
+
+internal fn read_file_metadata(row: sqlite.Row) -> Result[database_module.FileMetaRow, sqlite.Error] {
+  let file_id = schema.row_file_id(row, column: 0)?
+  let path = schema.row_text(row, column: 1)?
+  Ok(database_module.FileMetaRow(file_id, own path, source_index: schema.row_blob(row, column: 2)?))
+}
+
+internal let declaration_files_sql: String =
+  """
+  ${selected_definitions},
+  wanted AS (
+    SELECT DISTINCT d.package_id, d.file_id
+    FROM seed
+    CROSS JOIN declaration d ON d.def_id = seed.def_id
+    WHERE d.package_id IN (SELECT c0 FROM strat_rows(?2))
+      AND d.file_id NOT IN (SELECT c0 FROM strat_rows(?3))
+  )
+  SELECT f.file_id, f.path, f.source_index
+  FROM wanted
+  CROSS JOIN stored_file f USING (package_id, file_id)
+  ORDER BY f.file_id ASC
+  """
+
+let declaration_requirement: String =
+  "edge.input_kind BETWEEN ${schema.DependencyKind.Interface.code()} AND ${schema.DependencyKind.BodyReference.code()}"
+
+internal fn declaration_closure_sql(includes_body_edges: Bool) -> String {
+  let edge_filter = if includes_body_edges {
+    copy declaration_requirement
+  } else {
+    "edge.input_kind = ${schema.DependencyKind.Interface.code()}"
+  }
+  """
+  WITH RECURSIVE active(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?1)),
+  reached(def_id) AS (
+    SELECT c0 FROM strat_rows(?2)
+    UNION
+    SELECT edge.target_def_id
+    FROM reached
+    CROSS JOIN active
+    CROSS JOIN declaration_dependency edge
+      ON edge.dependent_package_id = active.id AND edge.dependent_def_id = reached.def_id
+    WHERE ${edge_filter} AND edge.target_def_id NOT IN (SELECT c0 FROM strat_rows(?3))
+  )
+  SELECT def_id FROM reached ORDER BY def_id
+  """
+}
+
+internal let body_requirements_sql: String =
+  """
+  WITH RECURSIVE active(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?1)),
+  reached(def_id) AS (
+    SELECT c0 FROM strat_rows(?2)
+    UNION
+    SELECT edge.target_def_id
+    FROM strat_rows(?2) CROSS JOIN active
+    CROSS JOIN declaration_dependency edge ON edge.dependent_package_id = active.id AND edge.dependent_def_id = c0
+    WHERE ${declaration_requirement}
+    UNION
+    SELECT edge.target_def_id
+    FROM reached CROSS JOIN active
+    CROSS JOIN declaration_dependency edge
+      ON edge.dependent_package_id = active.id AND edge.dependent_def_id = reached.def_id
+    WHERE edge.input_kind = ${schema.DependencyKind.Interface.code()}
+  )
+  SELECT def_id FROM reached ORDER BY def_id
+  """

@@ -1,0 +1,270 @@
+use core.identity
+use database
+use mir.mir
+use ownership
+use packages.project
+use pipeline
+use standard.numbers.integers
+use strat_lint.lints
+use strat_lint.lints.large_frame
+use support.path
+use support.source
+use type_checker.parsed
+use workspace
+
+let largest_greedy_round_count: UInt64 = 3
+
+internal type CopyCandidate(definition: identity.DefinitionId, finding: lints.Finding)
+
+fn list_candidate_definitions(candidates: List[CopyCandidate]) -> List[identity.DefinitionId] {
+  var definitions: List[identity.DefinitionId] = []
+  for candidate in candidates {
+    if !definitions.contains(candidate.definition) {
+      mut definitions.push(candidate.definition)
+    }
+  }
+  definitions
+}
+
+fn list_definition_candidates(candidates: List[CopyCandidate], definition: identity.DefinitionId) -> List[CopyCandidate] {
+  var definition_candidates: List[CopyCandidate] = []
+  for candidate in candidates {
+    if candidate.definition == definition {
+      mut definition_candidates.push(copy candidate)
+    }
+  }
+  definition_candidates
+}
+
+fn rewrite_packages(
+  packages: List[project.Package],
+  file_table: parsed.Files,
+  trials: List[CopyCandidate],
+) -> List[project.Package]
+  uses Panic
+{
+  var source_paths: List[String] = []
+  for trial in trials {
+    if !source_paths.contains(trial.finding.source_path) {
+      mut source_paths.push(copy trial.finding.source_path)
+    }
+  }
+  var rewritten = copy packages
+  for source_path in source_paths {
+    var edits: List[lints.Edit] = []
+    for trial in trials {
+      if trial.finding.source_path == source_path {
+        mut edits.append_items(trial.finding.edits)
+      }
+    }
+    let Some(file_source) = lints.find_file_source(file_table, manifests: [], source_path: source_path) else {
+      Panic.crash("a copy in `${source_path}`, which is not a source file of the program")
+    }
+    if !lints.replace_package_file(mut rewritten, source_path, text: lints.apply_edits(file_source.text, edits)) {
+      Panic.crash("a copy in `${source_path}`, which no package holds")
+    }
+  }
+  rewritten
+}
+
+fn locate_in_original(edits: List[lints.Edit], rewritten: source.Span) -> source.Span
+  uses Panic
+{
+  var sorted = copy edits
+  mut sorted.sort_by_key_stable(fn(edit) { edit.span.start })
+  var start = rewritten.start
+  var stop = rewritten.stop
+  for edit in sorted {
+    let removed = (edit.span.stop - edit.span.start) - edit.replacement.length()
+    if edit.span.start <= start { start += removed }
+    if edit.span.start < stop { stop += removed }
+  }
+  source.make_span(start, stop)
+}
+
+fn list_rejected_definitions(
+  frontend: pipeline.AnalyzedSources,
+  trials: List[CopyCandidate],
+  reported: List[workspace.Reported],
+) -> List[identity.DefinitionId]
+  uses Panic
+{
+  list_candidate_definitions(trials).filter(fn(definition) {
+    let program_file = frontend.file_table.sources.read_file_of(frontend.declaration_table.program, definition)
+    let edits = trials.flat_map(fn(trial) {
+      if trial.finding.source_path == program_file.file_source.path { copy trial.finding.edits } else { [] }
+    })
+    let definition_span = frontend.file_table.sources.locate_definition(definition)
+    reported.any(fn(item) {
+      let reported_start = locate_in_original(edits, item.diagnostic.span).start
+      item.file == program_file.file_path && definition_span.start <= reported_start && reported_start < definition_span.stop
+    })
+  })
+}
+
+type AcceptedTrials(sources: pipeline.AnalyzedSources, definitions: List[identity.DefinitionId])
+
+fn analyze_accepted_trials(
+  frontend: pipeline.AnalyzedSources,
+  packages: List[project.Package],
+  target_packages: List[path.Package],
+  trials: List[CopyCandidate],
+  store: mut database.Store,
+  database_context: pipeline.DatabaseContext,
+  report_progress: (fn(workspace.Progress) uses generic Granted),
+) -> Option[AcceptedTrials]
+  uses Panic, RunForever, generic Granted
+{
+  var remaining = copy trials
+  while !remaining.is_empty() {
+    match pipeline.analyze_sources(
+      rewrite_packages(packages, frontend.file_table, remaining), target_packages, mut store, database_context, report_progress,
+    ) {
+      Analyzed(sources) => return Some(AcceptedTrials(own sources, definitions: list_candidate_definitions(remaining)))
+      AnalysisFailed(errors) => {
+        let rejected = list_rejected_definitions(frontend, remaining, errors.diagnostics)
+        if rejected.is_empty() { return None }
+        mut remaining.retain(fn(trial) { !rejected.contains(trial.definition) })
+      }
+      AnalysisStoreError(_) => return None
+    }
+  }
+  None
+}
+
+fn passes_checks(
+  frontend: pipeline.AnalyzedSources,
+  rewritten: pipeline.AnalyzedSources,
+  definition: identity.DefinitionId,
+  baseline: Map[identity.DefinitionId, ownership.OwnershipResult],
+  results: Map[identity.DefinitionId, ownership.OwnershipResult],
+) -> Bool
+  
+{
+  if rewritten.declaration_table.program.find_path(definition) != frontend.declaration_table.program.find_path(definition) {
+    return false
+  }
+  let Some(original_result) = baseline.get(definition) else {
+    return false
+  }
+  let Some(result) = results.get(definition) else {
+    return false
+  }
+  if !result.diagnostics.is_empty() {
+    return false
+  }
+  result.facts.disjoint_pairs.length() <= original_result.facts.disjoint_pairs.length()
+}
+
+type GreedyTrial(definition: identity.DefinitionId, accepted: List[CopyCandidate], next_index: UInt64)
+
+fn list_findings_of(candidates: List[CopyCandidate]) -> List[lints.Finding] {
+  var findings: List[lints.Finding] = []
+  for candidate in candidates {
+    mut findings.push(copy candidate.finding)
+  }
+  findings
+}
+
+fn list_greedy_trials(greedy: List[GreedyTrial], candidates: List[CopyCandidate]) -> List[CopyCandidate] {
+  var trials: List[CopyCandidate] = []
+  for entry in greedy {
+    mut trials.append_items(entry.accepted)
+    let definition_candidates = list_definition_candidates(candidates, entry.definition)
+    if definition_candidates.get(entry.next_index) is Some(next) {
+      mut trials.push(copy next)
+    }
+  }
+  trials
+}
+
+fn check_ownership_of(
+  frontend: pipeline.AnalyzedSources,
+  mir_table: mut mir.MirTable,
+  definition_ids: List[identity.DefinitionId],
+) -> Map[identity.DefinitionId, ownership.OwnershipResult]
+  uses Panic, RunForever
+{
+  large_frame.lower_definitions(frontend, mut mir_table, definition_ids)
+  var results: Map[identity.DefinitionId, ownership.OwnershipResult] = Map.with_capacity(definition_ids.length())
+  for definition_id in definition_ids {
+    if mir_table.find_body_part(definition_id) is Some(part) {
+      let result = ownership.check(frontend.definitions, frontend.type_facts, part, definition_id)
+      mut results.insert(definition_id, own result)
+    }
+  }
+  results
+}
+
+internal fn confirm_copies(
+  frontend: pipeline.AnalyzedSources,
+  mir_table: mut mir.MirTable,
+  packages: List[project.Package],
+  target_packages: List[path.Package],
+  candidates: List[CopyCandidate],
+  report_progress: (fn(workspace.Progress) uses generic Granted),
+) -> List[lints.Finding]
+  uses Panic, RunForever, generic Granted
+{
+  if candidates.is_empty() {
+    return []
+  }
+  let baseline = check_ownership_of(frontend, mut mir_table, list_candidate_definitions(candidates))
+  var trial_store = match database.Store.open_memory() {
+    Ok(opened) => own opened
+    Err(_) => return []
+  }
+  let trial_context = pipeline.DatabaseContext(
+    workspace_root: "/strat-lint-trials",
+    compiler_version: "strat-lint",
+    prebuilt_packages: [:],
+    now: 0,
+  )
+  var trials = copy candidates
+  var greedy: List[GreedyTrial] = []
+  var confirmed: List[lints.Finding] = []
+  for round in 0..integers.saturating_add(largest_greedy_round_count, 1) {
+    if trials.is_empty() {
+      break
+    }
+    let trial_definitions = list_candidate_definitions(trials)
+    let Some((sources: rewritten, definitions: accepted_definitions)) = analyze_accepted_trials(
+      frontend, packages, target_packages, trials, mut trial_store, trial_context, report_progress,
+    ) else {
+      break
+    }
+    var rewritten_mir_table = mir.MirTable.default()
+    let results = check_ownership_of(rewritten, mut rewritten_mir_table, accepted_definitions)
+    if round == 0 {
+      for definition in trial_definitions {
+        if passes_checks(frontend, rewritten, definition, baseline, results) {
+          mut confirmed.append(list_findings_of(list_definition_candidates(trials, definition)))
+        } else if list_definition_candidates(candidates, definition).length() > 1 {
+          mut greedy.push(GreedyTrial(definition, accepted: [], next_index: 0))
+        }
+      }
+    } else {
+      var next_greedy: List[GreedyTrial] = []
+      for entry in greedy {
+        let accepted = if passes_checks(frontend, rewritten, entry.definition, baseline, results) {
+          list_definition_candidates(trials, entry.definition)
+        } else {
+          copy entry.accepted
+        }
+        let next_index = integers.saturating_add(entry.next_index, 1)
+        if next_index < list_definition_candidates(candidates, entry.definition).length() {
+          mut next_greedy.push(GreedyTrial(definition: entry.definition, own accepted, next_index))
+        } else {
+          mut confirmed.append(list_findings_of(accepted))
+        }
+      }
+      greedy = own next_greedy
+    }
+    trials = list_greedy_trials(greedy, candidates)
+  }
+  for entry in greedy {
+    mut confirmed.append(list_findings_of(entry.accepted))
+  }
+  let _ = own trial_store.close()
+  confirmed
+}

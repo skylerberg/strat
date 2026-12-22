@@ -1,0 +1,263 @@
+use declarations.names
+use standard_library.well_known
+use support.language
+use support.path
+use support.source
+use syntax
+use type_checker.parsed as parsed_files
+use type_checker.resolve
+use type_checker.resolve.lookup
+
+internal type NamespaceScope(file: view path.FilePath, imports: lookup.ImportTable)
+
+internal fn find_top_level(definition: syntax.Node[syntax.Definition]) -> Option[(String, language.DefinitionKind)] {
+  Some(match definition.syntax {
+    Function(definition: function_definition, ..) => match function_definition.signature.name {
+      PlainName(name) => (copy name.syntax.text, language.DefinitionKind.Function)
+      MemberName(..) => return None
+    }
+    TypeDefinition(name, ..) => (copy name.syntax.text, language.DefinitionKind.Type)
+    Capability(name, ..) => (copy name.syntax.text, language.DefinitionKind.Capability)
+    Constant(name: PlainName(name), ..) => (copy name.syntax.text, language.DefinitionKind.Constant)
+    Theorem(name, ..) => (copy name.syntax.text, language.DefinitionKind.Theorem)
+    Constant(name: MemberName(..), ..) | MethodDeclaration(..) | CapabilityImpl(..) | Test(..) | TestProvide(..) =>
+      return None
+  })
+}
+
+fn find_qualified_type(
+  symbols: resolve.SymbolTable,
+  scope: NamespaceScope,
+  modules: List[syntax.Node[syntax.Name]],
+  prelude_key: String,
+  symbol_name: String,
+) -> Option[path.ItemPath] {
+  let from = copy scope.file.module_path
+  if modules.is_empty() {
+    symbols.find_bare_type(from, prelude_key, symbol_name).map(fn(entry_match) { own entry_match.item_path })
+  } else if modules.length() == 1 {
+    let imported = (copy scope.imports.find(modules[0].syntax.text))?
+    let entry = symbols.find_entry(imported.module_path, symbol_name)
+    if !imported.is_visible || lookup.is_restricted_module(from, module_path: imported.module_path) {
+      return None
+    }
+    match resolve.lookup_in(entry, from, imported.module_path, is_kind: fn(kind) { names.is_type_kind(kind) }) {
+      Visible(entry_match) => Some(own entry_match.item_path)
+      Hidden(..) | Absent => None
+    }
+  } else {
+    None
+  }
+}
+
+fn unresolved_path(file: path.FilePath, type_path: syntax.TypePath) -> path.ItemPath {
+  var segments = type_path.modules.map(fn(module_name) { copy module_name.syntax.text })
+  mut segments.push(type_path.symbol_name())
+  path.ItemPath.Unresolved(file: copy file, names: own segments)
+}
+
+fn resolve_type_path(symbols: resolve.SymbolTable, scope: NamespaceScope, type_path: syntax.TypePath) -> path.ItemPath {
+  match find_qualified_type(symbols, scope, type_path.modules, prelude_key: type_path.prelude_key(), symbol_name: type_path.symbol_name()) {
+    Some(resolved) => own resolved
+    None => unresolved_path(scope.file, type_path)
+  }
+}
+
+fn resolve_qualified_name(
+  symbols: resolve.SymbolTable,
+  scope: NamespaceScope,
+  qualified: syntax.QualifiedName,
+) -> path.ItemPath {
+  let name = qualified.name.syntax.text
+  match find_qualified_type(symbols, scope, qualified.modules, prelude_key: name, symbol_name: name) {
+    Some(item_path) => own item_path
+    None => {
+      var segments = qualified.modules.map(fn(segment) { copy segment.syntax.text })
+      mut segments.push(copy name)
+      path.ItemPath.Unresolved(file: copy scope.file, names: own segments)
+    }
+  }
+}
+
+fn restrict_visibility(
+  left: language.Visibility,
+  right: language.Visibility,
+) -> language.Visibility
+  cost time O(1)
+{
+  match left, right {
+    Private, _ => language.Visibility.Private
+    _, Private => language.Visibility.Private
+    Internal, _ => language.Visibility.Internal
+    _, Internal => language.Visibility.Internal
+    Public | PublicOpaque, Public | PublicOpaque => language.Visibility.Public
+  }
+}
+
+fn restrict_item_visibility(
+  symbols: resolve.SymbolTable,
+  visibility: language.Visibility,
+  item_path: path.ItemPath,
+) -> language.Visibility {
+  match item_path {
+    Top(module_path, name) => match symbols.find_entry(module_path, name) {
+      Some(entry) => restrict_visibility(visibility, right: entry.visibility)
+      None => visibility
+    }
+    _ => visibility
+  }
+}
+
+fn derive_header_visibility(
+  symbols: resolve.SymbolTable,
+  capability: path.ItemPath,
+  for_type: path.ItemPath,
+) -> language.Visibility {
+  let type_visibility = restrict_item_visibility(symbols, language.Visibility.Public, for_type)
+  restrict_item_visibility(symbols, type_visibility, capability)
+}
+
+fn make_declaration(
+  span: source.Span,
+  visibility: language.Visibility,
+  item_path: own path.ItemPath,
+  kind: language.DefinitionKind,
+) -> parsed_files.FileDeclaration
+  cost time O(1)
+{
+  parsed_files.FileDeclaration(own item_path, kind, visibility, span, is_member: false, ordinal: 0)
+}
+
+fn declare_top_level(
+  symbols: resolve.SymbolTable,
+  scope: NamespaceScope,
+  span: source.Span,
+  definition: syntax.Node[syntax.Definition],
+) -> Option[parsed_files.FileDeclaration]
+  uses Panic
+{
+  let module_path = copy scope.file.module_path
+  let visibility = definition.syntax.visibility()
+  match definition.syntax {
+    Function(definition: (signature, ..), ..) | MethodDeclaration(signature, ..) if signature.name is MemberName(head, name) => {
+      let owner = resolve_type_path(symbols, scope, head.syntax.path)
+      Some(
+        make_declaration(
+          span,
+          visibility,
+          item_path: path.ItemPath.Member(own owner, name: copy name.syntax.text),
+          kind: language.DefinitionKind.Method,
+        ),
+      )
+    }
+    Constant(name: MemberName(head, name), ..) =>
+      Some(
+        make_declaration(
+          span,
+          visibility,
+          item_path: path.ItemPath.Member(
+            owner: resolve_type_path(symbols, scope, head.syntax.path),
+            name: copy name.syntax.text,
+          ),
+          kind: language.DefinitionKind.MemberConstant,
+        ),
+      )
+    CapabilityImpl(capability, type, ..) => {
+      let target = resolve_type_path(symbols, scope, type.syntax.path)
+      let for_type = if well_known.locate_home_module(target) == module_path {
+        own target
+      } else {
+        unresolved_path(scope.file, type.syntax.path)
+      }
+      let capability_path = resolve_qualified_name(symbols, scope, capability.syntax)
+      Some(
+        make_declaration(
+          span,
+          visibility: derive_header_visibility(symbols, capability_path, for_type),
+          item_path: path.ItemPath.CapabilityImpl(capability: own capability_path, own for_type),
+          kind: language.DefinitionKind.CapabilityImpl,
+        ),
+      )
+    }
+    Test(name, ..) => {
+      Some(
+        make_declaration(
+          span,
+          visibility,
+          item_path: path.ItemPath.Test(module_path: copy module_path, name: copy name.syntax.first.syntax),
+          kind: language.DefinitionKind.Test,
+        ),
+      )
+    }
+    TestProvide(provided, ..) => {
+      var capabilities: List[path.ItemPath] = List.with_capacity(provided.length())
+      for capability_path in provided {
+        mut capabilities.push(resolve_qualified_name(symbols, scope, capability_path.syntax))
+      }
+      Some(
+        make_declaration(
+          span,
+          visibility,
+          item_path: path.ItemPath.TestProvide(module_path: copy module_path, own capabilities),
+          kind: language.DefinitionKind.TestProvide,
+        ),
+      )
+    }
+    _ => {
+      let name, kind = find_top_level(definition)?
+      Some(make_declaration(
+        span,
+        visibility,
+        item_path: path.ItemPath.Top(own module_path, own name),
+        kind,
+      ))
+    }
+  }
+}
+
+fn declare_method(
+  container: parsed_files.FileDeclaration,
+  signature: syntax.Signature,
+  span: source.Span,
+) -> parsed_files.FileDeclaration {
+  parsed_files.FileDeclaration(
+    item_path: path.ItemPath.Member(
+      owner: copy container.item_path,
+      name: copy parsed_files.extract_signature_name(signature).syntax.text,
+    ),
+    visibility: container.visibility,
+    kind: language.DefinitionKind.Method,
+    span,
+    is_member: true,
+    ordinal: 0,
+  )
+}
+
+internal fn list_file_declarations(
+  symbols: resolve.SymbolTable,
+  scope: NamespaceScope,
+  file: resolve.ParsedFile,
+) -> List[parsed_files.FileDeclaration]
+  uses Panic
+{
+  var declarations: List[parsed_files.FileDeclaration] = []
+  for index, definition in file.syntax_file.definitions.enumerate() {
+    let positions = file.positions.definitions[index]
+    let span = positions.definition.locate(definition.id)
+    let Some(container) = declare_top_level(symbols, scope, span, definition) else { continue }
+    let owner = declarations.length()
+    mut declarations.push(own container)
+    match definition.syntax {
+      CapabilityImpl(methods, ..) => for i, method in methods.enumerate() {
+        let member = declare_method(declarations[owner], method.syntax.signature, positions.methods[i].locate(method.id))
+        mut declarations.push(own member)
+      }
+      Capability(methods, ..) => for i, method in methods.enumerate() {
+        let member = declare_method(declarations[owner], method.syntax, positions.methods[i].locate(method.id))
+        mut declarations.push(own member)
+      }
+      _ => {}
+    }
+  }
+  declarations
+}

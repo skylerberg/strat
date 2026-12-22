@@ -1,0 +1,411 @@
+use core
+use core.core_walk
+use core.identity
+use core.program
+use core.types
+use declarations.names
+use standard.numbers.integers
+use standard_library.well_known
+use strat_lint.lints.failures
+use strat_lint.lints.needless_binding
+use strat_lint.lints.needless_copy
+use type_checker.parsed
+use type_properties
+
+type LookupCandidate(first: core.Local, second: core.Local, result_type: types.Type, is_element: Bool, origin: core.Origin)
+
+type FunctionRisks(may_panic: Bool, may_run_forever: Bool)
+
+type EffectFinder(risks: FunctionRisks, has_effect: Bool)
+
+fn EffectFinder.visit(mut self, node: core_walk.Part) {
+  match node {
+    Callee(callee, origin) => {
+      if !types.list_uses(callee.uses).is_empty() {
+        self.has_effect = true
+      }
+    }
+    Expression(expression) => {
+      let may_fail = match expression.kind {
+        Operator(operator) => failures.may_crash(operator.operation(), expression.expression_type)
+        _ => false
+      }
+      if expression.kind is Todo || (may_fail && self.risks.may_panic) {
+        self.has_effect = true
+      }
+    }
+    Place(place) => {
+      if self.risks.may_panic && place.projections.any(fn(projection) { failures.may_go_out_of_bounds(projection) }) {
+        self.has_effect = true
+      }
+    }
+    Statement(statement) => {
+      if self.risks.may_run_forever && statement.kind is While(..) | For(..) {
+        self.has_effect = true
+      }
+    }
+    _ => {}
+  }
+}
+
+fn FunctionRisks.is_effectful_expression(self, expression: core.Expression) -> Bool {
+  var finder = EffectFinder(risks: self, has_effect: false)
+  core_walk.walk_expression(core_walk.Reach.Everything, fn(node) modifies finder { mut finder.visit(node) }, expression)
+  finder.has_effect
+}
+
+fn FunctionRisks.is_effectful_place(self, place: core.Place) -> Bool {
+  var finder = EffectFinder(risks: self, has_effect: false)
+  core_walk.walk_place(core_walk.Reach.Everything, fn(node) modifies finder { mut finder.visit(node) }, place)
+  finder.has_effect
+}
+
+fn FunctionRisks.is_effectful_statement(self, statement: core.Statement) -> Bool {
+  var finder = EffectFinder(risks: self, has_effect: false)
+  core_walk.walk_block(core_walk.Reach.Everything, fn(node) modifies finder { mut finder.visit(node) }, core.Block(statements: [copy statement], value: None))
+  finder.has_effect
+}
+
+internal fn read_function_risks(definitions: program.Program.Typed, function: identity.DefinitionId) -> FunctionRisks {
+  let Some(signature) = definitions.find_signature(function) else {
+    return FunctionRisks(may_panic: true, may_run_forever: true)
+  }
+  let declared = types.list_uses(signature.uses)
+  FunctionRisks(
+    may_panic: declared.any(fn(item) { item.base is BuiltIn(builtin: Panic) }),
+    may_run_forever: declared.any(fn(item) { item.base is BuiltIn(builtin: RunForever) }),
+  )
+}
+
+fn may_callee_panic(callee: core.Callee) -> Bool {
+  types.list_uses(callee.uses).any(fn(item) { item.base is BuiltIn(builtin: Panic) })
+}
+
+internal type LookupCollector(parameters: List[core.Local], candidates: List[LookupCandidate], risks: FunctionRisks, follows_effect: Bool)
+
+fn LookupCollector.add_candidate(mut self, candidate: own LookupCandidate, may_fail: Bool) {
+  if !(may_fail && self.follows_effect) {
+    mut self.candidates.push(own candidate)
+  }
+}
+
+type LocalUseCounter(use_counts: Map[core.Local, UInt64])
+
+fn LocalUseCounter.visit(mut self, node: core_walk.Part) {
+  match node {
+    Place(place) => {
+      if place.root is Local(local, ..) {
+        let count = match self.use_counts.get(local) {
+          Some(previous) => previous
+          None => 0
+        }
+        mut self.use_counts.insert(copy local, integers.saturating_add(count, 1))
+      }
+    }
+    _ => {}
+  }
+}
+
+fn may_return(statement: core.Statement) -> Bool {
+  var has_return: Bool = false
+  core_walk.walk_block(core_walk.Reach.Everything, fn(node) modifies has_return {
+    match node {
+      Expression(expression) => {
+        if expression.kind is Return(_) {
+          has_return = true
+        }
+      }
+      _ => {}
+    }
+  }, core.Block(statements: [copy statement], value: None))
+  has_return
+}
+
+fn find_place_local(place: core.Place) -> Option[core.Local] {
+  if place.projections.is_empty() && place.root is Local(local, ..) { Some(copy local) } else { None }
+}
+
+internal fn find_operand_local(operand: core.Operand) -> Option[core.Local] {
+  find_place_local(needless_binding.find_operand_place(operand)?)
+}
+
+fn LookupCollector.find_parameter(self, operand: core.Operand) -> Option[core.Local] {
+  match find_operand_local(operand) {
+    Some(local) if self.parameters.contains(local) => Some(own local)
+    _ => None
+  }
+}
+
+fn LookupCollector.add_call(mut self, callee: core.Callee, arguments: List[core.Argument], expression: core.Expression) {
+  let Some(first_argument) = arguments.get(0) else {
+    return
+  }
+  let Some(second_argument) = arguments.get(1) else {
+    return
+  }
+  if arguments.length() != 2 || !(first_argument.mode is Read) || !(second_argument.mode is Read) {
+    return
+  }
+  let Some(first) = self.find_parameter(first_argument.value) else {
+    return
+  }
+  let Some(second) = self.find_parameter(second_argument.value) else {
+    return
+  }
+  if first != second {
+    mut self.add_candidate(
+      LookupCandidate(
+        first: own first,
+        second: own second,
+        result_type: copy expression.expression_type,
+        is_element: false,
+        origin: copy expression.origin,
+      ),
+      may_fail: may_callee_panic(callee),
+    )
+  }
+}
+
+fn LookupCollector.collect_place(mut self, place: core.Place)
+  uses RunForever
+{
+  if place.root is Temporary(expression) {
+    mut self.collect_expression(expression)
+  }
+  if place.root is Local(local: table, ..)
+    && place.projections.get(0) is Some(Element(index, value_type, origin, ..))
+    && self.parameters.contains(table)
+    && index.kind is Use(key_place)
+    && find_place_local(key_place) is Some(key)
+  {
+    if self.parameters.contains(key) && table != key {
+      let may_fail = self.risks.may_panic
+      mut self.add_candidate(
+        LookupCandidate(first: copy table, second: own key, result_type: copy value_type, is_element: true, origin: copy origin),
+        may_fail,
+      )
+    }
+  }
+  for projection in place.projections {
+    match projection {
+      Element(index, ..) => mut self.collect_expression(index)
+      Range(start, stop, ..) => {
+        mut self.collect_expression(start)
+        if stop is Some(stop_expression) {
+          mut self.collect_expression(stop_expression)
+        }
+      }
+      Reflected(..) | Field(..) | Deref(..) => {}
+    }
+  }
+  if self.risks.is_effectful_place(place) {
+    self.follows_effect = true
+  }
+}
+
+fn LookupCollector.collect_operand(mut self, operand: core.Operand)
+  uses RunForever
+{
+  match operand {
+    Place(place) => mut self.collect_place(place)
+    Value(expression) => mut self.collect_expression(expression)
+  }
+}
+
+fn LookupCollector.collect_expression(mut self, expression: core.Expression)
+  uses RunForever
+{
+  match expression.kind {
+    Call(callee, arguments, ..) => {
+      mut self.add_call(callee, arguments, expression)
+      for argument in arguments {
+        mut self.collect_operand(argument.value)
+      }
+    }
+    Use(place) => mut self.collect_place(place)
+    Copy(operand, ..) | Matches(value: operand, ..) => mut self.collect_operand(operand)
+    Convert(value, ..) | Not(value) => mut self.collect_expression(value)
+    Operator(operator) => for index in 0..operator.count() { mut self.collect_operand(operator.element(index)) }
+    Tuple(elements: arguments) | SequenceLiteral(elements: arguments) =>
+      for argument in arguments {
+        mut self.collect_expression(argument)
+      }
+    Compare(left, right, ..) => {
+      mut self.collect_expression(left)
+      mut self.collect_expression(right)
+    }
+    Connective(left, ..) => mut self.collect_expression(left)
+    If(condition, ..) => mut self.collect_expression(condition)
+    Match(scrutinees, ..) =>
+      for scrutinee in scrutinees {
+        mut self.collect_operand(scrutinee)
+      }
+    Construct(fields, ..) =>
+      for field in fields {
+        mut self.collect_expression(field.value)
+      }
+    RecordUpdate(base, updates) => {
+      mut self.collect_expression(base)
+      for update in updates {
+        mut self.collect_expression(update.value)
+      }
+    }
+    Block(block) => mut self.collect_block(block)
+    _ => {}
+  }
+  if self.risks.is_effectful_expression(expression) {
+    self.follows_effect = true
+  }
+}
+
+fn LookupCollector.collect_statement(mut self, statement: core.Statement)
+  uses RunForever
+{
+  match statement.kind {
+    Let(value, ..) => mut self.collect_operand(value)
+    Evaluate(expression) => mut self.collect_expression(expression)
+    Assign(target, value) => {
+      mut self.collect_expression(value)
+      mut self.collect_place(target)
+    }
+    While(condition, ..) => mut self.collect_expression(condition)
+    For(iteration: IntegerRange(start, stop, ..), ..) => {
+      mut self.collect_expression(start)
+      mut self.collect_expression(stop)
+    }
+    _ => {}
+  }
+}
+
+fn LookupCollector.collect_block(mut self, block: core.Block)
+  uses RunForever
+{
+  for statement in block.statements {
+    if may_return(statement) {
+      return
+    }
+    mut self.collect_statement(statement)
+    if self.risks.is_effectful_statement(statement) {
+      self.follows_effect = true
+    }
+  }
+  if block.value is Some(value) {
+    mut self.collect_expression(value)
+  }
+}
+
+internal fn count_local_uses(form: core.Definition) -> Map[core.Local, UInt64] {
+  var counter = LocalUseCounter(use_counts: Map.with_capacity(8))
+  core_walk.walk_definition(core_walk.Reach.Everything, fn(node) modifies counter { mut counter.visit(node) }, form)
+  own counter.use_counts
+}
+
+internal fn read_use_count(use_counts: Map[core.Local, UInt64], local: core.Local) -> UInt64 {
+  match use_counts.get(local) {
+    Some(count) => count
+    None => 0
+  }
+}
+
+fn find_parameter_type(parameters: List[core.Parameter], local: core.Local) -> Option[view types.Type] {
+  for parameter in parameters {
+    if parameter.local == local {
+      return Some(parameter.type)
+    }
+  }
+  None
+}
+
+type TableLookup(table: core.Local, key: core.Local, origin: core.Origin)
+
+internal fn classify_lookup(
+  type_facts: type_properties.Facts,
+  bounds: type_properties.Bounds,
+  parameters: List[core.Parameter],
+  candidate: LookupCandidate,
+) -> Option[TableLookup]
+  uses Panic, RunForever
+{
+  let is_view_result = candidate.is_element || type_properties.is_view(type_facts, bounds, candidate.result_type)
+  if !is_view_result {
+    return None
+  }
+  for ordering in [[copy candidate.first, copy candidate.second], [copy candidate.second, copy candidate.first]] {
+    let Some(table) = ordering.get(0) else {
+      continue
+    }
+    let Some(key) = ordering.get(1) else {
+      continue
+    }
+    let Some(table_type) = find_parameter_type(parameters, table) else {
+      continue
+    }
+    let Some(key_type) = find_parameter_type(parameters, key) else {
+      continue
+    }
+    if !needless_copy.is_plain_type(type_facts, bounds, table_type)
+      && needless_copy.is_plain_type(type_facts, bounds, key_type)
+    {
+      return Some(TableLookup(table: copy table, key: copy key, origin: copy candidate.origin))
+    }
+  }
+  None
+}
+
+internal fn find_accessed_type(type_value: types.Type) -> types.Type
+  uses RunForever
+{
+  match types.find_viewed(type_value) {
+    Some(viewed) => find_accessed_type(viewed)
+    None => match type_value {
+      Declared(definition, arguments, ..) if identity.is_well_known(well_known.Item.Option, definition) =>
+        match arguments.get(0) {
+          Some(inner) => find_accessed_type(inner)
+          _ => copy type_value
+        }
+      _ => copy type_value
+    }
+  }
+}
+
+internal fn read_output_type(
+  definitions: program.Program.Typed,
+  function: identity.DefinitionId,
+) -> types.Type
+  uses Panic
+{
+  let signature = definitions.read_signature(function)
+  copy types.strip_mut(signature.output)
+}
+
+internal fn show_local_name(local: core.Local) -> String {
+  match local {
+    Declared(name, ..) => copy name
+    SelfLocal => "self"
+    Synthetic(_) => "a parameter"
+  }
+}
+
+internal fn describe_lookup(
+  file_table: parsed.Files,
+  declaration_table: names.DeclarationTable,
+  function: identity.DefinitionId,
+  lookup: TableLookup,
+  is_key_used_elsewhere: Bool,
+) -> String
+  uses Panic
+{
+  let file_source = file_table.sources.read_file_of(declaration_table.program, function).file_source
+  let shown_lookup = match file_source.slice(file_table.sources.locate(function, node: lookup.origin.node())) {
+    Some(written) => "`${written}`"
+    None => "one lookup"
+  }
+  let shown_function = declaration_table.program.show(function)
+  let table = show_local_name(lookup.table)
+  let key = show_local_name(lookup.key)
+  if is_key_used_elsewhere {
+    "`${shown_function}` takes `${table}` only for ${shown_lookup}, so it can take that value in place of `${table}`"
+  } else {
+    "`${shown_function}` takes `${table}` and `${key}` only for ${shown_lookup}, so it can take that value in place of both"
+  }
+}

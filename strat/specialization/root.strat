@@ -1,0 +1,562 @@
+use core
+use core.identity
+use core.program
+use core.types
+use standard.math
+use standard_library.well_known
+use support.language
+use support.source
+use type_properties
+
+type Member =
+  | Variant(tag: types.VariantIndex, name: String, field_count: UInt64)
+  | Field(selection: core.FieldSelection, type: types.Type)
+
+fn Member.property(self, property: core.MemberProperty) -> core.ExpressionKind
+  uses Panic
+{
+  if property is Name {
+    let name = match self {
+      Variant(name, ..) => copy name
+      Field(selection, ..) => copy selection.name
+    }
+    return core.ExpressionKind.Literal(language.Literal.Text(own name))
+  }
+  let index = match self {
+    Variant(tag, field_count, ..) => if property is FieldCount { field_count } else { tag.index }
+    Field(selection, ..) => selection.field.index
+  }
+  core.ExpressionKind.Integer(math.BigInteger.from_integer(index))
+}
+
+fn Expansion.tag(self, binding: source.NodeId) -> types.VariantIndex
+  uses Panic
+{
+  let Some(Variant(tag, ..)) = self.members.get(binding) else { Panic.crash("Unbound variant") }
+  tag
+}
+
+fn Expansion.expand_members(
+  mut self, expression: core.Expression, subject: types.Type, binding: source.NodeId, action: core.MemberAction,
+) -> core.ExpressionKind
+  uses Panic, RunForever
+{
+  let Declared(definition, arguments) | VariantUnion(definition, arguments, ..) = subject else {
+    Panic.crash("Expected a concrete record or sum")
+  }
+  let declaration = self.definitions.read_type_interface(definition)
+  var statements: List[core.Statement] = []
+  var values: List[core.FieldValue] = []
+  let origin = expression.origin
+  let variant: Option[types.VariantIndex] = if action is Fields(variant: Some(node), ..) | Initialize(variant: Some(node), ..) { Some(self.tag(node)) } else { None }
+  let fields = if action is Fields(..) | Initialize(..) {
+    types.instantiate_fields(declaration.shape, declaration.type_generics, arguments, variant)
+  } else { None }
+  let count = match action {
+    Variants(_) => {
+      let Sum(variants) = declaration.shape else { Panic.crash("Expected a sum") }
+      variants.length()
+    }
+    Fields(..) | Initialize(..) => if fields is Some(items) { items.length() } else { 0 }
+  }
+  for index in 0..count {
+    let outer = copy self.bindings
+    let member = match action {
+      Variants(_) => {
+        let Sum(variants) = declaration.shape else { Panic.crash("Expected a sum") }
+        let tag = types.VariantIndex(index)
+        if subject is VariantUnion(variants: permitted, ..) && !permitted.contains(tag) { continue }
+        let item = variants[index]
+        let field_count = if item.fields is Some(payload) { payload.filter(fn(field) { !field.is_proof }).length() } else { 0 }
+        Member.Variant(tag, name: copy item.variant_name, field_count)
+      }
+      Fields(parameter, ..) | Initialize(parameter, ..) => {
+        let Some(items) = fields else { Panic.crash("Missing fields") }
+        let field = items[index]
+        if field.is_proof { continue }
+        let field_type = self.substitute(field.type)
+        self.bindings = types.bind_argument(parameter, types.Argument.Type(copy field_type), copy outer)
+        let selection = core.FieldSelection(name: copy field.field_name, origin: binding, variant, field: types.FieldIndex(index))
+        Member.Field(own selection, type: copy field_type)
+      }
+    }
+    mut self.members.insert(binding, own member)
+    match action {
+      Variants(body) | Fields(body, ..) => {
+        var step = copy body
+        mut self.block(mut step)
+        let value = core.Expression(id: expression.id, origin, expression_type: types.unit_type(), kind: core.ExpressionKind.Block(own step))
+        mut statements.push(core.Statement(id: expression.id, origin, kind: core.StatementKind.Evaluate(own value)))
+      }
+      Initialize(value, ..) => {
+        var initializer = copy value
+        mut self.expression(mut initializer)
+        mut values.push(core.FieldValue(
+          field: types.FieldIndex(index), binding: core.ArgumentBinding.Positional, value: own initializer, is_proof: false,
+        ))
+      }
+    }
+    let _ = mut self.members.remove(binding)
+    self.bindings = own outer
+  }
+  if !(action is Initialize(..)) { return core.ExpressionKind.Block(core.Block(own statements, value: None)) }
+  if declaration.invariants is Runtime(signature) {
+    return core.ExpressionKind.CheckedConstruct(variant, fields: own values, predicate: invariant_predicate(definition, arguments, signature))
+  }
+  let constructed = core.Expression(
+    id: expression.id, origin, expression_type: copy subject,
+    kind: core.ExpressionKind.Construct(explicit: [], variant, fields: own values),
+  )
+  construct_some(own constructed)
+}
+
+fn invariant_predicate(definition: identity.DefinitionId, arguments: List[types.Type], signature: types.Signature) -> core.Callee {
+  core.Callee(
+    target: core.Target.Function(callee: definition, instantiation: arguments.map(fn(argument) { types.Argument.Type(copy argument) })),
+    uses: copy signature.uses,
+  )
+}
+
+fn construct_some(value: own core.Expression) -> core.ExpressionKind {
+  core.ExpressionKind.Construct(
+    explicit: [], variant: Some(types.well_known_variant_index(well_known.Variant.OptionSome)),
+    fields: [core.FieldValue(
+      binding: core.ArgumentBinding.Positional, field: types.well_known_field_index(well_known.Field.OptionSomeValue),
+      own value, is_proof: false,
+    )],
+  )
+}
+
+fn Expansion.expand_refinement(self, expression: core.Expression, base: own core.Expression) -> core.ExpressionKind
+  uses Panic
+{
+  let Declared(arguments: outputs, ..) = expression.expression_type else { Panic.crash("Expected Option") }
+  let subject = outputs[0]
+  if subject is GenericParameter(_) { return core.ExpressionKind.CheckedRefine(value: own base, predicate: None) }
+  let Declared(definition, arguments) = subject else { Panic.crash("Expected a refinement") }
+  match self.definitions.read_type_interface(definition).invariants {
+    Runtime(signature) => core.ExpressionKind.CheckedRefine(
+      value: own base, predicate: Some(invariant_predicate(definition, arguments, signature)),
+    )
+    NoInvariants => construct_some(core.Expression(
+      id: expression.id, origin: expression.origin, expression_type: copy subject,
+      kind: core.ExpressionKind.Convert(conversion: core.Conversion.Refine, value: own base),
+    ))
+    Specification => Panic.crash("Expected a constructible refinement")
+  }
+}
+
+type Expansion(proof_parameters: view List[types.Generic], members: Map[source.NodeId, Member], definitions: view program.Program.Typed, type_facts: view type_properties.Facts, bindings: types.Substitution, dependencies: List[identity.DefinitionId])
+
+fn Expansion.substitute(self, type_value: types.Type) -> types.Type
+  uses Panic
+{
+  substitute_type(self.type_facts, self.bindings, type_value)
+}
+
+fn Expansion.pattern(self, pattern: mut core.Pattern)
+  uses Panic, RunForever
+{
+  pattern.pattern_type = self.substitute(pattern.pattern_type)
+  if mut pattern.annotation is Adjusted(declared, ..) { declared = self.substitute(declared) }
+  match mut pattern.kind {
+    VariantBinding(binding_type, ..) => binding_type = self.substitute(binding_type)
+    Record(fields) | Variant(fields, ..) => for field in mut fields { self.pattern(mut field.pattern) }
+    Tuple(elements: patterns) | Alternatives(patterns) => for part in mut patterns { self.pattern(mut part) }
+    Wildcard | Bind(..) | Literal(_) | EqualTo(_) | Range(..) => {}
+  }
+}
+
+fn Expansion.place(mut self, place: mut core.Place)
+  uses Panic, RunForever
+{
+  match mut place.root {
+    Local(value_type, ..) | Literal(value_type, ..) | Constant(value_type, ..) =>
+      value_type = self.substitute(value_type)
+    Temporary(expression) => mut self.expression(mut expression)
+  }
+  for projection in mut place.projections {
+    match mut projection {
+      Reflected(binding, origin, ..) => {
+        let Some(Field(selection, type)) = self.members.get(binding) else { Panic.crash("Unbound field") }
+        projection = core.PlaceProjection.Field(selection: copy selection, value_type: copy type, origin)
+      }
+      Field(value_type, ..) | Deref(value_type, ..) => value_type = self.substitute(value_type)
+      Element(index, value_type, ..) => {
+        mut self.expression(mut index)
+        value_type = self.substitute(value_type)
+      }
+      Range(start, stop, value_type, ..) => {
+        mut self.expression(mut start)
+        if mut stop is Some(end) { mut self.expression(mut end) }
+        value_type = self.substitute(value_type)
+      }
+    }
+  }
+}
+
+fn Expansion.operand(mut self, operand: mut core.Operand)
+  uses Panic, RunForever
+{
+  match mut operand {
+    Place(place) => mut self.place(mut place)
+    Value(value) => mut self.expression(mut value)
+  }
+}
+
+fn Expansion.callee(mut self, callee: mut core.Callee)
+  ensures old(callee.target) is Function(..) ==> callee.target is Function(..)
+  uses Panic, RunForever
+{
+  match mut callee.target {
+    Function(instantiation, ..) | CapabilityMethod(instantiation, ..) =>
+      instantiation = instantiation.map(fn(argument) { substitute_argument(self.type_facts, self.bindings, argument) })
+    Intrinsic(type_arguments, ..) =>
+      type_arguments = type_arguments.map(fn(argument) { self.substitute(argument) })
+    Operation(call) => call.subject = self.substitute(call.subject)
+    Indirect(value) => mut self.operand(mut value)
+  }
+}
+
+fn Expansion.expression(mut self, expression: mut core.Expression)
+  uses Panic, RunForever
+{
+  expression.expression_type = self.substitute(expression.expression_type)
+  if expression.kind is Reflect(subject, arms) {
+    let concrete = copy types.strip_view(self.substitute(subject))
+    if select_arm(self.definitions, self.type_facts, self.bindings, concrete, arms) is Some((index, bindings)) {
+      var body = copy arms[index].body
+      if types.find_head(concrete) is Some(owner) { mut self.dependencies.push(owner) }
+      let outer = copy self.bindings
+      self.bindings = copy bindings
+      mut self.block(mut body)
+      self.bindings = own outer
+      expression.kind = core.ExpressionKind.Block(own body)
+      return
+    }
+  }
+  if expression.kind is TypeName(subject) && self.definitions.reflected_name(self.substitute(subject)) is Some(name) {
+    expression.kind = core.ExpressionKind.Literal(language.Literal.Text(copy name))
+    return
+  }
+  if expression.kind is MemberCount(subject) && self.definitions.reflected_count(self.substitute(subject)) is Some(count) {
+    expression.kind = core.ExpressionKind.Integer(math.BigInteger.from_integer(count))
+    return
+  }
+  if expression.kind is CheckedRefine(value, ..) {
+    var base = copy value
+    mut self.expression(mut base)
+    expression.kind = self.expand_refinement(expression, own base)
+    return
+  }
+  match expression.kind {
+    ForMembers(subject, binding, action, ..) => {
+      let concrete = copy types.strip_view(self.substitute(subject))
+      if !(concrete is GenericParameter(_)) {
+        expression.kind = mut self.expand_members(expression, concrete, binding, action)
+      }
+      return
+    }
+    Member(binding, property) => {
+      expression.kind = self.members.get(binding).expect("Unbound member").property(property)
+      return
+    }
+    VariantMatches(binding, value) => {
+      var operand = copy value
+      mut self.operand(mut operand)
+      let pattern = core.Pattern.inferred(
+        origin: expression.origin, pattern_type: copy operand.value_type(),
+        kind: core.PatternKind.Variant(variant: self.tag(binding), fields: [], selection: core.VariantSelection.ByPattern),
+      )
+      expression.kind = core.ExpressionKind.Matches(value: own operand, own pattern)
+      return
+    }
+    _ => {}
+  }
+  match mut expression.kind {
+    Use(place) | BorrowMut(place) => mut self.place(mut place)
+    Copy(operand, ..) => mut self.operand(mut operand)
+    FunctionValue(instantiation, ..) =>
+      instantiation = instantiation.map(fn(argument) { substitute_argument(self.type_facts, self.bindings, argument) })
+    Lambda(parameters, captures, body) => {
+      for parameter in mut parameters { self.pattern(mut parameter) }
+      for capture in mut captures { capture.value_type = self.substitute(capture.value_type) }
+      mut self.block(mut body)
+    }
+    Construct(fields, ..) | CheckedConstruct(fields, ..) => {
+      for field in mut fields { mut self.expression(mut field.value) }
+      if mut expression.kind is CheckedConstruct(predicate, ..) { mut self.callee(mut predicate) }
+    }
+    Tuple(elements) | SequenceLiteral(elements) => for element in mut elements { mut self.expression(mut element) }
+    RecordUpdate(base, updates) => {
+      mut self.expression(mut base)
+      for update in mut updates { mut self.expression(mut update.value) }
+    }
+    Call(callee, arguments, ..) => {
+      mut self.callee(mut callee)
+      for argument in mut arguments { mut self.operand(mut argument.value) }
+    }
+    Operator(operator) => {
+      let count = operator.count()
+      for index in 0..count
+        invariant operator.count() == count
+      { mut self.operand(mut operator.element_mut(index)) }
+      if mut operator is Fits(target, ..) { target = self.substitute(target) }
+    }
+    Compare(left, right, ..) | Connective(left, right, ..) => {
+      mut self.expression(mut left)
+      mut self.expression(mut right)
+    }
+    Not(value) | Convert(value, ..) | Echo(value) => mut self.expression(mut value)
+    Matches(value, pattern) => {
+      mut self.operand(mut value)
+      self.pattern(mut pattern)
+    }
+    If(condition, then_branch, else_branch) => {
+      mut self.expression(mut condition)
+      mut self.block(mut then_branch)
+      if mut else_branch is Some(other) { mut self.block(mut other) }
+    }
+    Reflect(subject, arms) => {
+      if subject is GenericParameter(parameter) && self.proof_parameters.any(fn(generic) { generic.generic == parameter }) {
+        mut arms.retain(fn(arm) { !(arm.shape is Some(shape) && shape.refinement(arm.parameters) is Some(_)) })
+      }
+      for arm in mut arms { mut self.block(mut arm.body) }
+    }
+    Match(scrutinees, arms) => {
+      for scrutinee in mut scrutinees { mut self.operand(mut scrutinee) }
+      for arm in mut arms {
+        for pattern in mut arm.patterns { self.pattern(mut pattern) }
+        if mut arm.guard is Some(guard) { mut self.expression(mut guard) }
+        mut self.block(mut arm.body)
+      }
+    }
+    Block(block) => mut self.block(mut block)
+    Provide(implementations, body) => {
+      for implementation in mut implementations {
+        mut self.operand(mut implementation.value)
+        implementation.value_type = self.substitute(implementation.value_type)
+        for entry in mut implementation.provides {
+          entry.arguments = types.fold_substitution(
+            self.bindings, fn(viewed) { type_properties.normalize_view(self.type_facts, type_properties.Bounds.none(), viewed) }, entry.arguments,
+          )
+        }
+      }
+      mut self.block(mut body)
+    }
+    Return(value) => if mut value is Some(returned) { mut self.expression(mut returned) }
+    TypeName(subject) => subject = self.substitute(subject)
+    ForMembers(..) | Member(..) | VariantMatches(..) | CheckedRefine(..)
+    | MemberCount(_) | Integer(_) | Float(_) | Boolean(_) | Literal(_) | Break | Continue | Todo | Unreachable
+    | Quantified(..) | Specification(_) => {}
+  }
+}
+
+fn Expansion.statement(mut self, statement: mut core.Statement)
+  uses Panic, RunForever
+{
+  match mut statement.kind {
+    Let(pattern, value, else_branch, ..) => {
+      self.pattern(mut pattern)
+      mut self.operand(mut value)
+      if mut else_branch is Some(other) { mut self.block(mut other) }
+    }
+    Evaluate(expression) => mut self.expression(mut expression)
+    Assign(target, value) => {
+      mut self.place(mut target)
+      mut self.expression(mut value)
+    }
+    For(pattern, iteration, body, ..) => {
+      self.pattern(mut pattern)
+      match mut iteration {
+        IntegerRange(start, stop, ..) => {
+          mut self.expression(mut start)
+          mut self.expression(mut stop)
+        }
+        Elements(elements) => {
+          mut self.expression(mut elements.count)
+          self.pattern(mut elements.position)
+          mut self.place(mut elements.element)
+          mut self.place(mut elements.collection)
+        }
+        Cursor(cursor, next, ..) => {
+          mut self.place(mut cursor)
+          mut self.callee(mut next)
+        }
+      }
+      mut self.block(mut body)
+    }
+    While(condition, body, ..) => {
+      mut self.expression(mut condition)
+      mut self.block(mut body)
+    }
+    Concurrent(statements) => for child in mut statements { mut self.statement(mut child) }
+    Proof(_) => {}
+    Assert(assertion) => match mut assertion {
+      Compiled(condition, ..) | Evaluated(condition) => mut self.expression(mut condition)
+      Proof(..) => {}
+    }
+  }
+}
+
+fn Expansion.block(mut self, block: mut core.Block)
+  uses Panic, RunForever
+{
+  for statement in mut block.statements { mut self.statement(mut statement) }
+  if mut block.value is Some(value) { mut self.expression(mut value) }
+}
+
+public fn expand_block(definitions: program.Program.Typed, type_facts: type_properties.Facts, body: core.Block, bindings: types.Substitution, generics: List[types.Generic]) -> core.Block
+  uses Panic, RunForever
+{
+  var expansion = Expansion(proof_parameters: generics, members: Map.default(), definitions, type_facts, bindings: copy bindings, dependencies: [])
+  var block = copy body
+  mut expansion.block(mut block)
+  own block
+}
+
+public fn expand(definitions: program.Program.Typed, type_facts: type_properties.Facts, bindings: types.Substitution, definition: mut core.Definition) -> List[identity.DefinitionId]
+  uses Panic, RunForever
+{
+  var expansion = Expansion(proof_parameters: [], members: Map.default(), definitions, type_facts, bindings: copy bindings, dependencies: [])
+  match mut definition.content {
+    Function(specification, body: Some(body), ..) => {
+      for parameter in mut specification.parameters {
+        parameter.type = expansion.substitute(parameter.type)
+      }
+      mut expansion.block(mut body)
+    }
+    Test(body, ..) => mut expansion.block(mut body)
+    Constant(value, ..) => mut expansion.expression(mut value)
+    Type(clauses, ..) => for invariant_expression in mut clauses.invariants { mut expansion.expression(mut invariant_expression) }
+    Function(body: None, ..) | Capability(_) | Provider(_) => {}
+  }
+  own expansion.dependencies
+}
+
+public type Instance(definition: identity.DefinitionId, arguments: List[types.Argument])
+
+public fn root(definition: identity.DefinitionId) -> Instance {
+  Instance(definition, arguments: [])
+}
+
+public fn Instance.has_concrete_arguments(self) -> Bool {
+  var is_concrete = !self.arguments.is_empty()
+  for argument in self.arguments {
+    types.walk_argument(argument, fn(part) modifies is_concrete {
+      if part is Type(GenericParameter(_)) | Capability(CapabilityParameter(_)) { is_concrete = false }
+      types.Descent.VisitParts
+    })
+  }
+  is_concrete
+}
+
+fn erase_function_contract(function_type: types.FunctionType) -> types.FunctionType {
+  types.FunctionType(
+    parameters: function_type.parameters.map(fn(parameter) {
+      types.FunctionParameter(mode: parameter.mode, type: erase_contracts(parameter.type), is_proof: parameter.is_proof)
+    }),
+    return_type: erase_contracts(function_type.return_type),
+    uses: erase_capability_conditions(function_type.uses),
+    costs: [],
+    modifies: [],
+    views: None,
+    may_modify_captures: false,
+  )
+}
+
+fn erase_contracts(type_value: types.Type) -> types.Type {
+  match type_value {
+    Declared(definition, arguments) => types.Type.Declared(definition, arguments: arguments.map(erase_contracts))
+    VariantUnion(definition, arguments, variants) =>
+      types.Type.VariantUnion(definition, arguments: arguments.map(erase_contracts), variants: copy variants)
+    Array(element, count) => types.Type.Array(element: erase_contracts(element), count)
+    Storage(element) => types.Type.Storage(element: erase_contracts(element))
+    Shared(element) => types.Type.Shared(element: erase_contracts(element))
+    View(inner) => types.Type.View(inner: erase_contracts(inner))
+    Mut(inner) => types.Type.Mut(inner: erase_contracts(inner))
+    AnonymousTuple(elements) => types.Type.AnonymousTuple(elements: elements.map(erase_contracts))
+    Function(function_type) => types.Type.Function(function_type: erase_function_contract(function_type))
+    Primitive(_) | GenericParameter(_) | Never | Integer | Hole => copy type_value
+  }
+}
+
+fn erase_capability_conditions(capabilities: types.CapabilitySet) -> types.CapabilitySet {
+  types.make_capability_set(
+    types.list_uses(capabilities).filter(fn(item) { !(item.base is BuiltIn(RunForever | System)) }).map(fn(item) { item.base }),
+  )
+}
+
+public fn canonicalize_type(type_facts: type_properties.Facts, type_value: types.Type) -> types.Type
+  uses Panic
+{
+  erase_contracts(type_properties.normalize(type_facts, bounds: type_properties.Bounds.none(), type_value))
+}
+
+public fn canonicalize(type_facts: type_properties.Facts, instance: Instance) -> Instance
+  uses Panic
+{
+  Instance(definition: instance.definition, arguments: instance.arguments.map(fn(argument) {
+    match argument {
+      Type(type_value) => types.Argument.Type(canonicalize_type(type_facts, type_value))
+      Capability(capabilities) => types.Argument.Capability(erase_capability_conditions(capabilities))
+    }
+  }))
+}
+
+public fn substitute_type(
+  type_facts: type_properties.Facts,
+  instance: types.Substitution,
+  type_value: types.Type,
+) -> types.Type
+  uses Panic
+{
+  type_properties.normalize(type_facts, bounds: type_properties.Bounds.none(), type_value: types.substitute(instance, type_value))
+}
+
+public fn substitute_argument(
+  type_facts: type_properties.Facts,
+  instance: types.Substitution,
+  argument: types.Argument,
+) -> types.Argument
+  uses Panic
+{
+  match types.substitute_argument(instance, argument) {
+    Type(type_value) => types.Argument.Type(
+      value: type_properties.normalize(type_facts, bounds: type_properties.Bounds.none(), type_value: type_value),
+    )
+    Capability(capabilities) => types.Argument.Capability(value: own capabilities)
+  }
+}
+
+public fn select_arm(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  substitution: types.Substitution,
+  subject: types.Type,
+  arms: List[core.ReflectionArm],
+) -> Option[(UInt64, types.Substitution)]
+  uses Panic
+{
+  let concrete = types.strip_view(subject)
+  if concrete is GenericParameter(_) { return None }
+  let declaration = if types.find_head(concrete) is Some(owner) {
+    definitions.find_type_interface(owner)
+  } else { None }
+  let shape = types.reflection_shape(concrete, declaration)
+  let index = arms.find_index(fn(arm) { arm.shape is None || arm.shape == Some(shape) }).expect("Nonexhaustive reflection")
+  let parameters = arms[index].parameters
+  var refined = copy substitution
+  if arms[index].shape is Some(Refinement) {
+    let base = type_properties.refinement_base(definitions, concrete).expect("Expected a refinement")
+    let normalized = type_properties.normalize(type_facts, type_properties.Bounds.none(), base)
+    refined = types.bind_argument(parameters[0], types.Argument.Type(own normalized), own refined)
+  } else if !parameters.is_empty() {
+    let Declared(arguments, ..) = concrete else { Panic.crash("Expected a collection") }
+    if arguments.length() != parameters.length() { Panic.crash("Reflection arity mismatch") }
+    for parameter, argument in parameters.zip(arguments) {
+      refined = types.bind_argument(parameter, types.Argument.Type(copy argument), own refined)
+    }
+  }
+  Some((index, own refined))
+}

@@ -1,0 +1,292 @@
+use core
+use core.identity
+use core.types
+use prover.encoding
+use prover.logic
+use prover.lowering
+use prover.lowering.analysis
+use prover.lowering.contracts as contracts_module
+use prover.lowering.path as path_module
+use prover.lowering.spec
+use prover.lowering.store
+use prover.lowering.symbols as symbols_module
+use prover.lowering.terms
+use prover.lowering.verify
+use prover.lowering.verify_calls
+use prover.size_change
+
+internal fn list_parameter_size_variables(model: lowering.ProgramModel, definition: identity.DefinitionId) -> List[size_change.ParameterVariable] {
+  let Some(body_part) = model.core_definitions.find_body_part(definition) else {
+    return []
+  }
+  match body_part {
+    Function(parameters, ..) => size_change.list_parameter_variables(parameters)
+    Initializer(..) | NoBody => []
+  }
+}
+
+internal fn list_measures(model: lowering.ProgramModel, definition: identity.DefinitionId) -> List[size_change.ValueSize] {
+  let Some(function_contract) = model.core_definitions.find_function_contract(definition) else {
+    return []
+  }
+  var measures: List[size_change.ValueSize] = []
+  for index in 0..function_contract.contract.decreases.length() {
+    mut measures.push(size_change.Variable.Measure(index))
+  }
+  measures
+}
+
+internal fn list_size_variables(model: lowering.ProgramModel, definition: identity.DefinitionId) -> List[size_change.ValueSize] {
+  let measures = list_measures(model, definition)
+  if measures.is_empty() {
+    list_parameter_size_variables(model, definition).map(fn(variable) {
+      let widened: size_change.ValueSize = variable
+      widened
+    })
+  } else {
+    own measures
+  }
+}
+
+internal fn list_slice_rank_axioms(symbols: mut symbols_module.SymbolTable, symbol: logic.Symbol) -> List[logic.Term]
+  uses Panic
+{
+  let ForType(kind: Rank, value_type) = symbols.arena.read_symbol(symbol) else {
+    return []
+  }
+  let base_type = copy symbols.arena.read_type(value_type)
+  let Some(slice_type) = types.find_slice_type(base_type) else {
+    return []
+  }
+  let Some(base_model) = terms.SequenceModel.of_builtin(base_type) else {
+    return []
+  }
+  let base_symbol = logic.make_variable_symbol(mut symbols.arena, "sliced.base")
+  let start_symbol = logic.make_variable_symbol(mut symbols.arena, "sliced.start")
+  let stop_symbol = logic.make_variable_symbol(mut symbols.arena, "sliced.stop")
+  let base = mut symbols.arena.symbol_term(base_symbol)
+  let start = mut symbols.arena.symbol_term(start_symbol)
+  let stop = mut symbols.arena.symbol_term(stop_symbol)
+  let base_sequence = base_model.declare_model_term(mut symbols, base)
+  let length = encoding.sequence_length_term(mut symbols.arena, element_type: base_model.element_type, seq_term: base_sequence)
+  let slice = terms.read_range_projection(
+    mut symbols,
+    base: encoding.TypedTerm(value_type: copy base_type, term: base),
+    base_model: base_model,
+    start: start,
+    stop: Some(stop),
+    result_type: slice_type,
+  )
+  let base_rank = mut symbols.arena.apply(symbol, arguments: [base])
+  let slice_rank = contracts_module.rank_term(mut symbols.arena, slice_type, slice.term)
+  let is_slice = logic.conjunction(
+    mut symbols.arena,
+    [
+      logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: start),
+      logic.less_equal(mut symbols.arena, left: start, right: stop),
+      logic.less_equal(mut symbols.arena, left: stop, right: length),
+    ],
+  )
+  let slice_length = logic.subtract(mut symbols.arena, left: stop, right: start)
+  let is_shorter = logic.less(mut symbols.arena, left: slice_length, right: length)
+  let rank_bounds = logic.and(
+    mut symbols.arena,
+    left: logic.less_equal(mut symbols.arena, left: slice_rank, right: base_rank),
+    right: logic.implies(mut symbols.arena, premise: is_shorter, conclusion: logic.less(mut symbols.arena, left: slice_rank, right: base_rank)),
+  )
+  let base_sort = encoding.sort_of(mut symbols.arena, base_type)
+  [
+    logic.make_forall(
+      mut symbols.arena,
+      variables: [
+        logic.BoundVariable(symbol: base_symbol, sort: base_sort),
+        logic.BoundVariable(symbol: start_symbol, sort: logic.int_sort()),
+        logic.BoundVariable(symbol: stop_symbol, sort: logic.int_sort()),
+      ],
+      body: logic.implies(mut symbols.arena, premise: is_slice, conclusion: rank_bounds),
+      trigger: [base_rank, slice.term],
+    ),
+  ]
+}
+
+fn evaluate_parameter_size(
+  arena: mut logic.Arena,
+  variable: size_change.ParameterVariable,
+  parameter_terms: List[encoding.TypedTerm],
+) -> Option[logic.Term] {
+  match variable {
+    ParameterRank(position) => {
+      let parameter = parameter_terms.get(position)?
+      Some(contracts_module.rank_term(mut arena, parameter.value_type, parameter.term))
+    }
+    ParameterValue(position) => {
+      let parameter = parameter_terms.get(position)?
+      let range = types.find_integer_range(types.erase_views(parameter.value_type))?
+      let minimum = mut arena.integer(copy range.low)
+      Some(logic.subtract(mut arena, left: parameter.term, right: minimum))
+    }
+  }
+}
+
+internal fn find_largest_parameter_size(
+  arena: mut logic.Arena,
+  variables: List[size_change.ParameterVariable],
+  parameter_terms: List[encoding.TypedTerm],
+) -> Option[logic.Term] {
+  var largest: Option[logic.Term] = None
+  for variable in variables {
+    if evaluate_parameter_size(mut arena, variable, parameter_terms) is Some(size) {
+      largest = match largest {
+        Some(previous) => Some(logic.larger(mut arena, left: previous, right: size))
+        None => Some(size)
+      }
+    }
+  }
+  largest
+}
+
+internal fn is_integer_measure_type(value_type: types.Type) -> Bool
+  cost time O(1)
+{
+  let stripped = types.strip_view(value_type)
+  stripped is Integer || types.is_integer_type(stripped)
+}
+
+internal fn denote_measure_term(
+  symbols: mut symbols_module.SymbolTable,
+  path: mut path_module.Path,
+  model: lowering.ProgramModel,
+  env: spec.SpecEnv,
+  expression: core.Expression,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let raw_term = spec.denote_spec_expr(mut symbols, model, env, expression).emit(mut symbols, mut path)
+  let resolved_type = types.substitute_erased(env.scope.substitution, expression.expression_type)
+  if is_integer_measure_type(resolved_type) {
+    raw_term
+  } else {
+    contracts_module.rank_term(mut symbols.arena, value_type: resolved_type, term: raw_term)
+  }
+}
+
+internal fn uses_structural_rank(model: lowering.ProgramModel, definition: identity.DefinitionId) -> Bool {
+  let measures = list_measures(model, definition)
+  if measures.is_empty() {
+    return list_parameter_size_variables(model, definition).any(fn(variable) { variable is ParameterRank(_) })
+  }
+  let Some(function_contract) = model.core_definitions.find_function_contract(definition) else {
+    return false
+  }
+  measures.any(fn(variable) {
+    variable is Measure(index)
+      && function_contract.contract.decreases.get(index) is Some(measure)
+      && !is_integer_measure_type(measure.expression_type)
+  })
+}
+
+internal fn evaluate_sizes_on_path(
+  symbols: mut symbols_module.SymbolTable,
+  path: mut path_module.Path,
+  model: lowering.ProgramModel,
+  variables: List[size_change.ValueSize],
+  parameter_terms: List[encoding.TypedTerm],
+  measures: List[core.Expression],
+  measure_env: spec.SpecEnv,
+) -> List[verify.SizeValue]
+  uses Panic, RunForever
+{
+  var sizes: List[verify.SizeValue] = []
+  for variable in variables {
+    let size: size_change.Variable = variable
+    let term = match variable {
+      Measure(index) => match measures.get(index) {
+        Some(measure) =>
+          Some(denote_measure_term(mut symbols, mut path, model, env: measure_env, expression: measure))
+        None => None
+      }
+      ParameterRank(_) | ParameterValue(_) => evaluate_parameter_size(mut symbols.arena, size, parameter_terms)
+    }
+    if term is Some(value) {
+      mut sizes.push(verify.SizeValue(variable, term: value))
+    }
+  }
+  sizes
+}
+
+fn compare_sizes(
+  path: mut path_module.Path,
+  arena: mut logic.Arena,
+  origin: core.Origin,
+  callee: identity.DefinitionId,
+  occurrence: UInt64,
+  caller_sizes: List[verify.SizeValue],
+  callee_sizes: List[verify.SizeValue],
+) {
+  for caller_size in caller_sizes {
+    for callee_size in callee_sizes {
+      if size_change.is_comparable_to(caller_size.variable, other: callee_size.variable) {
+        let is_bounded_below = logic.less_equal(mut arena, left: logic.zero_term(), right: callee_size.term)
+        let is_smaller = logic.less(mut arena, left: callee_size.term, right: caller_size.term)
+        let strict_goal = logic.and(mut arena, left: is_bounded_below, right: is_smaller)
+        let weak_goal = logic.less_equal(mut arena, left: callee_size.term, right: caller_size.term)
+        let strict_arc = size_change.Arc(source: caller_size.variable, target: callee_size.variable, is_strict: true)
+        let weak_arc = size_change.Arc(source: caller_size.variable, target: callee_size.variable, is_strict: false)
+        mut path.compare(comparison: size_change.Comparison(origin, callee, occurrence, arc: strict_arc), goal: strict_goal)
+        mut path.compare(comparison: size_change.Comparison(origin, callee, occurrence, arc: weak_arc), goal: weak_goal)
+      }
+    }
+  }
+}
+
+internal fn compares_recursive_sizes(model: lowering.ProgramModel, recursion: verify.RecursionSpec, callee: identity.DefinitionId) -> Bool
+  uses Panic
+{
+  !recursion.entry_sizes.is_empty()
+    && model.recursion.cyclic_groups.same_component(recursion.home, callee)
+}
+
+internal fn compare_recursive_sizes(
+  symbols: mut symbols_module.SymbolTable,
+  path: mut path_module.Path,
+  model: lowering.ProgramModel,
+  caller_scope: analysis.TypeScope,
+  recursion: verify.RecursionSpec,
+  origin: core.Origin,
+  contracts: analysis.CallContracts,
+  parameter_terms: List[encoding.TypedTerm],
+)
+  uses Panic, RunForever
+{
+  let callee = contracts.callee
+  if !compares_recursive_sizes(model, recursion, callee) {
+    return
+  }
+  let written_contract: (List[core.Expression], List[core.Parameter]) = match model.core_definitions.find_contract_part(callee) {
+    Some(Function(fc)) => (copy fc.contract.decreases, copy fc.parameters)
+    _ => ([], [])
+  }
+  let (measures, parameters) = own written_contract
+  let clause_terms = terms.widen_call_operands(mut symbols.arena, model.core_definitions, callee, contracts.substitution, parameter_terms)
+  let measure_env = spec.SpecEnv.at(
+    scope: verify_calls.make_clause_scope(caller_scope, callee, contracts.substitution),
+    valuation: contracts_module.bind_matching_locals(store.Valuation.empty(), parameters, clause_terms),
+  )
+  let callee_sizes = evaluate_sizes_on_path(
+    mut symbols, mut path, model,
+    variables: list_size_variables(model, definition: callee),
+    parameter_terms: parameter_terms,
+    measures: measures,
+    measure_env: measure_env,
+  )
+  let occurrence = mut symbols.allocate_occurrence()
+  compare_sizes(
+    mut path,
+    mut symbols.arena,
+    origin: origin,
+    callee: callee,
+    occurrence: occurrence,
+    caller_sizes: recursion.entry_sizes,
+    callee_sizes: callee_sizes,
+  )
+}

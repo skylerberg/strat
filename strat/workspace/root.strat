@@ -1,0 +1,369 @@
+use core
+use core.identity
+use core.program
+use database
+use diagnostics.front_diagnostics
+use diagnostics.locations
+use standard.binary
+use standard.cryptography
+use standard.sqlite
+use standard_library.well_known
+use support.diagnostic
+use support.format
+use support.language
+use support.path
+use support.source
+use type_properties
+
+public fn load_missing_definitions(
+  store: mut database.Store,
+  session: DatabaseSession,
+  definition_ids: List[identity.DefinitionId],
+  definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  let needed_ids = definition_ids.filter(fn(id) { !definitions.is_declared(id) })
+  if needed_ids.is_empty() { return Ok(Unit) }
+  let entries = load_definitions(mut store, session.active_package_ids, needed_ids)?
+  install_definitions(own entries, mut definitions, mut type_facts)
+  Ok(Unit)
+}
+
+public fn install_definitions(
+  entries: own List[core.Definition],
+  definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+)
+  uses Panic, RunForever
+{
+  var type_ids: List[identity.DefinitionId] = []
+  for entry in own entries {
+    if entry.content is Type(..) { mut type_ids.push(entry.declaration.id) }
+    program.insert(mut definitions, definition: own entry)
+  }
+  type_properties.compute_type_facts(definitions, mut type_facts, type_ids, report_progress: fn(_, _, _) {})
+}
+
+public fn load_root_definitions(
+  store: mut database.Store,
+  session: DatabaseSession,
+  seeds: List[identity.DefinitionId],
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  let ids = mut store.list_declaration_closure(seeds, session.active_package_ids, includes_body_edges: false)?
+  load_missing_definitions(mut store, session, ids, mut core_definitions, mut type_facts)
+}
+
+public fn load_reachable_definitions(
+  store: mut database.Store,
+  session: DatabaseSession,
+  definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  expanded_definitions: mut Set[identity.DefinitionId],
+  seeds: List[identity.DefinitionId],
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  let seed_ids = seeds.filter(fn(id) { !expanded_definitions.contains(id) })
+  if seed_ids.is_empty() {
+    return Ok(Unit)
+  }
+  let reachable = mut store.extend_declaration_closure(
+    mut expanded_definitions,
+    seed_ids,
+    session.active_package_ids,
+    includes_body_edges: true,
+  )?
+  load_missing_definitions(
+    mut store,
+    session,
+    definition_ids: reachable,
+    mut definitions, mut type_facts,
+  )
+}
+
+public fn load_body_requirements(
+  store: mut database.Store,
+  session: DatabaseSession,
+  bodies: List[identity.DefinitionId],
+  definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  let required = mut store.list_body_requirements(bodies, session.active_package_ids)?
+  load_missing_definitions(mut store, session, required, mut definitions, mut type_facts)
+}
+
+public fn decode_header(row: database.StageBlob) -> Result[core.Declaration, sqlite.Error] {
+  var source = binary.Decoder.new(row.blob)
+  let Ok(declaration) = binary.read_value[core.Declaration](mut source) else {
+    return Err(database.corrupt_row_error("Invalid Core header for ${row.definition_id.to_string()}"))
+  }
+  if declaration.id != row.definition_id {
+    return Err(database.corrupt_row_error("Mismatched Core declaration"))
+  }
+  Ok(own declaration)
+}
+
+public fn load_definitions(
+  store: mut database.Store,
+  package_ids: List[UInt64],
+  definition_ids: List[identity.DefinitionId],
+) -> Result[List[core.Definition], sqlite.Error]
+  uses RunForever
+{
+  let rows = mut store.load_definitions(package_ids, definition_ids)?
+  var definitions: List[core.Definition] = List.with_capacity(rows.length())
+  for row in rows {
+    mut definitions.push(decode_definition(row)?)
+  }
+  Ok(own definitions)
+}
+
+public fn decode_definition(row: database.StageBlob) -> Result[core.Definition, sqlite.Error] {
+  let Ok(definition) = binary.decode[core.Definition](row.blob) else {
+    return Err(database.corrupt_row_error("Invalid Core definition for ${row.definition_id.to_string()}"))
+  }
+  if definition.declaration.id != row.definition_id {
+    return Err(database.corrupt_row_error("Mismatched Core definition"))
+  }
+  Ok(own definition)
+}
+
+public type Pass =
+  | Lexing
+  | Parsing
+  | Resolution
+  | Imports
+  | Interfaces
+  | Inference
+  | InstantiationCycles
+  | Ownership
+  | Evaluation
+  | Patterns
+  | Proving
+
+public type Reported(pass: Pass, file: path.FilePath, diagnostic: diagnostic.Diagnostic[source.Span])
+
+public type SourceFile(file: path.FilePath, file_source: source.Source)
+
+public type Progress =
+  | Step(activity: String, completed: UInt64, total: UInt64, stored: Option[UInt64])
+  | Activity(text: String)
+  | StageEnded
+
+fn locate_node_offset(
+  file_table: locations.SourceMap,
+  definition_id: identity.DefinitionId,
+  node: front_diagnostics.Node,
+) -> diagnostic.OffsetRange
+  uses Panic
+{
+  let span = match node {
+    Node(origin) => file_table.locate(definition_id, node: origin)
+    Definition => file_table.locate_first_node(definition_id)
+    DefinitionHeader => file_table.locate_header(definition_id)
+    InDefinition(definition_id: other, origin) => file_table.locate(other, node: origin)
+  }
+  diagnostic.OffsetRange(start: span.start, stop: span.stop)
+}
+
+fn render_description(
+  file_table: locations.SourceMap,
+  definitions: program.Program,
+  definition_id: identity.DefinitionId,
+  description: diagnostic.Description[front_diagnostics.Node],
+) -> diagnostic.Diagnostic[source.Span]
+  uses Panic
+{
+  diagnostic.render_with(
+    description,
+    file_table.read_file_of(definitions, definition_id).file_source.text,
+    locate: fn(node) { locate_node_offset(file_table, definition_id, node) },
+    quote: fn(node) {
+      let owner = match node {
+        InDefinition(definition_id: other, ..) => other
+        _ => definition_id
+      }
+      let text = file_table.read_file_of(definitions, owner).file_source.text
+      diagnostic.quote_source(text, locate_node_offset(file_table, definition_id, node))
+    },
+  )
+}
+
+public fn report_description(
+  reported: mut List[Reported],
+  file_table: locations.SourceMap,
+  definitions: program.Program,
+  definition_id: identity.DefinitionId,
+  description: diagnostic.Description[front_diagnostics.Node],
+  pass: Pass,
+)
+  uses Panic
+{
+  mut reported.push(
+    Reported(
+      pass: pass,
+      file: copy file_table.read_file_of(definitions, definition_id).file_path,
+      diagnostic: render_description(file_table, definitions, definition_id, description),
+    ),
+  )
+}
+
+public fn list_reported_sources(file_table: locations.SourceMap, reported: List[Reported]) -> List[SourceFile] {
+  var reported_files: Set[path.FilePath] = Set.with_capacity(reported.length())
+  for item in reported {
+    mut reported_files.insert(copy item.file)
+  }
+  var sources: List[SourceFile] = []
+  for file_id in file_table.file_order {
+    if file_table.files.get(file_id) is Some(program_file) {
+      if reported_files.contains(program_file.file_path) {
+        mut sources.push(SourceFile(file: copy program_file.file_path, file_source: copy program_file.file_source))
+      }
+    }
+  }
+  sources
+}
+
+public type DatabaseSession(
+  package_ids: Map[path.Package, UInt64],
+  active_package_ids: List[UInt64],
+  checked_package_ids: List[UInt64],
+)
+
+public fn DatabaseSession.checks(self, definitions: program.Program, id: identity.DefinitionId) -> Bool {
+  if self.find_declaration_package_id(definitions, id) is Some(package_id) {
+    self.checked_package_ids.contains(package_id)
+  } else {
+    false
+  }
+}
+
+public fn DatabaseSession.find_declaration_package_id(
+  self,
+  definitions: program.Program,
+  definition_id: identity.DefinitionId,
+) -> Option[UInt64] {
+  if definitions.find_declaration(definition_id) is Some(declaration) {
+    self.package_ids.get(declaration.module_path.package)
+  } else {
+    None
+  }
+}
+
+public fn sha256_bytes(bytes: List[UInt8]) -> List[UInt8] {
+  let digest = cryptography.sha256(bytes)
+  copy digest[..]
+}
+
+public fn write_length_prefixed_bytes(encoder: mut binary.Encoder, bytes: List[UInt8]) {
+  mut encoder.variable_uint64(bytes.length())
+  mut encoder.bytes(bytes)
+}
+
+fn make_synthesized_definitions() -> List[identity.DefinitionId] {
+  var definitions = language.BuiltinType.all().map(fn(builtin) { identity.make_builtin_type_id(builtin) })
+  mut definitions.append(well_known.list_synthesized_items().map(fn(item) { identity.make_well_known_id(item) }))
+  definitions
+}
+
+public let synthesized_definitions: List[identity.DefinitionId] = make_synthesized_definitions()
+
+public type SourceIndex(
+  imports: List[path.ModulePath],
+  file_path: path.FilePath,
+  definitions: Map[identity.DefinitionId, locations.DefinitionLocation],
+)
+
+public fn decode_source_index(bytes: List[UInt8]) -> Result[SourceIndex, sqlite.Error] {
+  match binary.decode[SourceIndex](bytes) {
+    Ok(index) => Ok(own index)
+    Err(error) => Err(database.corrupt_row_error("Invalid source index: ${format.decode_error(error)}"))
+  }
+}
+
+fn load_positions_for_definitions(
+  store: mut database.Store,
+  session: DatabaseSession,
+  file_table: mut locations.SourceMap,
+  definition_ids: List[identity.DefinitionId],
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  var query_ids: List[identity.DefinitionId] = []
+  var seen_ids: Set[identity.DefinitionId] = Set.with_capacity(definition_ids.length())
+  for definition_id in definition_ids {
+    if file_table.find_positions(definition_id) is None && mut seen_ids.insert_new(definition_id) {
+      mut query_ids.push(definition_id)
+    }
+  }
+  if query_ids.is_empty() {
+    return Ok(Unit)
+  }
+  let records = mut store.list_positions_for_ids(session.active_package_ids, query_ids)?
+  for record in own records {
+    if source.Positions.decode_bytes(record.blob) is Ok(positions) {
+      mut file_table.insert_positions(record.definition_id, own positions)
+    }
+  }
+  Ok(Unit)
+}
+
+public fn load_file_sources_for_files(
+  store: mut database.Store,
+  session: DatabaseSession,
+  file_table: mut locations.SourceMap,
+  file_ids: List[identity.FileId],
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  var query_file_ids: List[identity.FileId] = []
+  var seen_file_ids: Set[identity.FileId] = Set.with_capacity(file_ids.length())
+  for file_id in file_ids {
+    if !file_table.has_source_text(file_id) && mut seen_file_ids.insert_new(file_id) {
+      mut query_file_ids.push(file_id)
+    }
+  }
+  if query_file_ids.is_empty() {
+    return Ok(Unit)
+  }
+  let rows = mut store.read_file_sources(session.active_package_ids, query_file_ids)?
+  for row in own rows {
+    let file = decode_source_index(row.source_index)?
+    if identity.make_file_id(file.file_path) != row.file_id {
+      return Err(database.corrupt_row_error("Stored file path does not match its identity"))
+    }
+    let _ = mut file_table.ensure_file(
+      file.file_path,
+      source.Source.create(file_table.show_file(file.file_path), text: own row.source),
+      has_source_text: true,
+    )
+    for id, location in file.definitions {
+      mut file_table.definition_locations.insert(id, location)
+    }
+  }
+  Ok(Unit)
+}
+
+public fn load_diagnostic_sources(
+  store: mut database.Store,
+  session: DatabaseSession,
+  file_table: mut locations.SourceMap,
+  definitions: program.Program,
+  definition_ids: List[identity.DefinitionId],
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  let file_ids: List[identity.FileId] = definition_ids.filter_map(fn(id) {
+    Some(definitions.find_declaration(id)?.file)
+  })
+  load_file_sources_for_files(mut store, session, mut file_table, file_ids)?
+  load_positions_for_definitions(mut store, session, mut file_table, definition_ids)
+}

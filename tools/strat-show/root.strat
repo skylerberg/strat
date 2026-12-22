@@ -1,0 +1,1021 @@
+use core
+use core.identity
+use core.program
+use declarations.names
+use packages.project
+use packages.standard_sources
+use parser
+use standard.arguments
+use standard.files
+use standard.graph
+use standard.json
+use standard.ordering
+use standard_library.well_known
+use support.format
+use support.language
+use support.path
+use support.source
+use syntax
+use type_checker.parsed
+use type_checker.resolve
+use type_checker.visibility
+
+type DeclaredProgram(
+  symbol_table: resolve.SymbolTable,
+  package_graph: visibility.PackageGraph,
+  file_table: parsed.Files,
+  declaration_table: names.DeclarationTable,
+)
+
+fn make_package_graph(packages: List[project.Package]) -> visibility.PackageGraph {
+  var package_graph = visibility.PackageGraph.default()
+  for package in packages {
+    mut package_graph.add_known_package(copy package.name)
+    let dependency_names = package.dependencies.filter_map(fn(dependency) {
+      match dependency {
+        Runtime(package: dep_package, ..) => Some(copy dep_package)
+        TestOnly(..) => None
+      }
+    })
+    mut package_graph.insert_dependencies(copy package.name, own dependency_names, test_only: [])
+  }
+  package_graph
+}
+
+fn parse_package_files(
+  packages: List[project.Package],
+  symbol_table: mut resolve.SymbolTable,
+) -> Map[path.FilePath, resolve.ParsedFile]
+  uses Panic
+{
+  var parsed_by_file: Map[path.FilePath, resolve.ParsedFile] = Map.with_capacity(64)
+  for package in packages {
+    for package_file in package.files {
+      mut symbol_table.add_module(copy package_file.file.module_path)
+      let parsed_source = parser.parse_source(source.Source.decode(package_file.path, package_file.bytes))
+      let file_source, syntax_file, positions = match own parsed_source {
+        Parsed(source: parsed_text, file, positions) => (own parsed_text, own file, own positions)
+        Rejected(..) => continue
+      }
+      for entry in resolve.list_entries(syntax_file) {
+        if symbol_table.find_entry(package_file.file.module_path, entry.name) is None {
+          mut symbol_table.insert_entry(package_file.file.module_path, entry.name, copy entry)
+        }
+      }
+      mut parsed_by_file.insert(
+        copy package_file.file,
+        resolve.ParsedFile(file_path: copy package_file.file, own file_source, own syntax_file, own positions),
+      )
+    }
+  }
+  parsed_by_file
+}
+
+fn declare_program(packages: List[project.Package]) -> DeclaredProgram
+  uses Panic
+{
+  let package_graph = make_package_graph(packages)
+  var symbol_table = resolve.builtin_symbols()
+  var parsed_by_file = parse_package_files(packages, mut symbol_table)
+  var file_table = parsed.Files.default()
+  var declaration_table = names.DeclarationTable.create()
+  for package in packages {
+    let visible_packages = visibility.list_visible_packages(package_graph, package.name)
+    for module_sources in project.list_module_files(package.files) {
+      var ordinals = resolve.Ordinals.default()
+      for package_file in module_sources.files {
+        let Some(parsed) = mut parsed_by_file.take(package_file.file) else { continue }
+        resolve.install_file(symbol_table, visible_packages, mut file_table, mut declaration_table, mut ordinals, own parsed)
+      }
+    }
+  }
+  DeclaredProgram(own symbol_table, own package_graph, own file_table, own declaration_table)
+}
+
+let exit_cannot_run: ExitCode = ExitCode(2)
+
+type Options(directory: Option[String], is_json: Bool, is_body_shown: Bool, written_paths: List[String])
+
+type DeclaredProject(
+  program: DeclaredProgram,
+  target_packages: List[path.Package],
+  problems: List[project.Problem],
+)
+
+fn build_parser() -> arguments.Parser {
+  arguments.Parser.new(
+    name: "strat-show",
+    about: "Print the signatures of a package, module, type, or definition, as the packages of a directory see them.",
+  ).with_option(
+    arguments.OptionSpec.new(
+      name: "directory",
+      help: "Show what the packages in this directory see instead of what those in the current one see.",
+    ).short(Character"C"),
+  ).flag(
+    name: "json",
+    help: "Write one JSON document to standard output.",
+  ).flag(
+    name: "body",
+    help: "Print whole definitions.",
+  ).rest(
+    name: "paths",
+    help: "Packages, modules, or definitions: a full path, such as weather.forecast or weather.forecast.Forecast.summary; a name in scope in every module, such as Int64; or a suffix of a definition's path, such as Forecast.summary.",
+  )
+}
+
+fn list_user_arguments(arguments: List[String]) -> List[String] {
+  var user_arguments: List[String] = []
+  for index, argument in arguments.enumerate() {
+    if index > 0 {
+      mut user_arguments.push(copy argument)
+    }
+  }
+  user_arguments
+}
+
+fn report_usage_error(parser: arguments.Parser, message: String) -> ExitCode
+  uses Console
+{
+  Console.print_error("error: ${message}\n${parser.usage()}\n")
+  exit_cannot_run
+}
+
+fn parse_options(arguments: List[String]) -> Result[Options, ExitCode]
+  uses Console
+{
+  let parser = build_parser()
+  let parsed = match parser.parse(list_user_arguments(arguments)) {
+    Ok(value) => own value
+    Err(HelpRequested) => {
+      Console.print(parser.help())
+      return Err(ExitCode.success)
+    }
+    Err(error) => return Err(report_usage_error(parser, message: "${String.build(fn(output) { error.display(mut output) })}"))
+  }
+  let written_paths = copy parsed.values("paths")
+  if written_paths.is_empty() {
+    return Err(report_usage_error(parser, message: "name a path to show"))
+  }
+  Ok(Options(
+    directory: copy parsed.value("directory"),
+    is_json: parsed.flag("json"),
+    is_body_shown: parsed.flag("body"),
+    own written_paths,
+  ))
+}
+
+fn resolve_real_path(file_path: files.Path) -> files.Path
+  uses FileRead
+{
+  match FileRead.resolve(file_path) {
+    Ok(resolved) => own resolved
+    Err(_) => file_path.normalized()
+  }
+}
+
+fn list_target_packages(loaded: project.Project, root: files.Path, directory: files.Path) -> List[path.Package]
+  uses RunForever
+{
+  let relative_directory = match directory.relative_to(root) {
+    Some(relative) => match relative.text() {
+      Some(text) if text != "." => copy text
+      _ => ""
+    }
+    None => ""
+  }
+  project.list_target_packages(loaded, relative_directory).map(fn(manifest_entry) { copy manifest_entry.package.name })
+}
+
+fn declare_project(directory: files.Path) -> Result[DeclaredProject, String]
+  uses Environment, FileRead, Panic, RunForever
+{
+  let loaded = match project.discover_project(directory) {
+    Ok(Some(discovered)) => own discovered
+    Ok(None) => return Err("no `strat.toml` found in this directory or any parent")
+    Err(error) => return Err("could not load the project: ${String.build(fn(output) { error.display(mut output) })}")
+  }
+  let root = copy loaded.root
+  let standard_package = standard_sources.load_standard_package()?
+  var all_packages = [own standard_package]
+  mut all_packages.append_items(loaded.packages)
+  Ok(DeclaredProject(
+    program: declare_program(all_packages),
+    target_packages: list_target_packages(loaded, root, directory),
+    problems: copy loaded.problems,
+  ))
+}
+
+fn main(arguments: List[String]) -> ExitCode
+  uses Console, Environment, FileRead, Panic, RunForever
+{
+  let options = match parse_options(arguments) {
+    Ok(parsed) => own parsed
+    Err(code) => return code
+  }
+  let working_directory = match Environment.current_directory() {
+    Ok(current) => resolve_real_path(current)
+    Err(error) => {
+      Console.print_error("error: could not determine the current directory: ${String.build(fn(output) { error.display(mut output) })}\n")
+      return exit_cannot_run
+    }
+  }
+  let directory = match options.directory {
+    Some(written) => resolve_real_path(working_directory.join(written))
+    None => own working_directory
+  }
+  let declared = match declare_project(directory) {
+    Ok(project_declared) => own project_declared
+    Err(message) => {
+      Console.print_error("error: ${message}\n")
+      return exit_cannot_run
+    }
+  }
+  for problem in declared.problems {
+    Console.print_error("${project.show_problem(problem)}\n")
+  }
+  let report = show_paths(
+    declared.program.symbol_table,
+    declared.program.package_graph,
+    declared.program.file_table,
+    declared.program.declaration_table,
+    declared.target_packages,
+    options.written_paths,
+    is_body_shown: options.is_body_shown,
+    is_json: options.is_json,
+  )
+  Console.print(report.output)
+  Console.print_error(report.error_output)
+  report.code
+}
+
+type PathArgument(prefix: List[String], last: String, member: Option[String])
+
+type ShowTarget =
+  | Package(package: path.Package)
+  | Module(module_path: path.ModulePath)
+  | Definition(item_path: path.ItemPath)
+
+fn is_type_name(name: String) -> Bool {
+  !name.is_empty() && !name.byte(0).is_ascii_lowercase()
+}
+
+fn parse_path_argument(text: String) -> Result[PathArgument, String]
+  uses Panic
+{
+  let refusal = "`${text}` is not a path, such as `weather.forecast.parse` or `weather.forecast.Forecast.summary`."
+  let Some(written) = path.parse_names(text) else {
+    return Err(own refusal)
+  }
+  let count = written.length()
+  if count >= 2 && is_type_name(written[count - 2]) {
+    Ok(PathArgument(
+      prefix: copy written[0..count - 2],
+      last: copy written[count - 2],
+      member: Some(copy written[count - 1]),
+    ))
+  } else {
+    Ok(PathArgument(prefix: copy written[0..count - 1], last: copy written[count - 1], member: None))
+  }
+}
+
+fn PathArgument.list_owner_names(self) -> List[String] {
+  var written = copy self.prefix
+  mut written.push(copy self.last)
+  written
+}
+
+fn is_visible_to_any(
+  packages: List[path.Package],
+  module_path: path.ModulePath,
+  access: language.Visibility,
+) -> Bool {
+  visibility.is_public(access)
+    || packages.any(fn(package) { visibility.is_visible_to_package(package, module_path, access) })
+}
+
+fn is_shown(packages: List[path.Package], declaration: core.Declaration) -> Bool {
+  !declaration.test_only && is_visible_to_any(packages, declaration.module_path, declaration.visibility)
+}
+
+fn list_transitive_dependencies(
+  package_graph: visibility.PackageGraph,
+  package: path.Package,
+) -> List[path.Package] {
+  var roots: List[path.Package] = []
+  let standard = path.standard_package()
+  if package != standard {
+    mut roots.push(copy standard)
+  }
+  mut roots.append_items(package_graph.list_dependency_names(package))
+  let reached = graph.Graph.from_successors(package_graph.dependencies_by_package).reachable(roots)
+  var dependencies: List[path.Package] = List.with_capacity(reached.length())
+  for candidate in reached {
+    if candidate != package {
+      mut dependencies.push(copy candidate)
+    }
+  }
+  dependencies
+}
+
+fn list_shown_packages(package_graph: visibility.PackageGraph, packages: List[path.Package]) -> List[path.Package] {
+  var shown = copy packages
+  for package in packages {
+    mut shown.append(list_transitive_dependencies(package_graph, package))
+  }
+  mut shown.sort_unique()
+  shown
+}
+
+fn compare_declarations(left: core.Declaration, right: core.Declaration) -> Ordering {
+  ordering.compare(left.module_path, right.module_path)
+    .then(ordering.compare(left.item_path, right.item_path))
+    .then(ordering.compare(left.id, right.id))
+}
+
+fn list_sorted_declarations(
+  declarations: program.Program,
+  ids: List[identity.DefinitionId],
+) -> List[core.Declaration]
+  uses Panic
+{
+  var sorted = ids.map(fn(definition_id) { copy declarations.read_declaration(definition_id) })
+  mut sorted.sort_by_stable(fn(left, right) { compare_declarations(left, right) })
+  sorted
+}
+
+fn list_shown_declarations(
+  package_graph: visibility.PackageGraph,
+  declaration_table: names.DeclarationTable,
+  packages: List[path.Package],
+) -> List[core.Declaration]
+  uses Panic
+{
+  var shown: List[core.Declaration] = []
+  for package in list_shown_packages(package_graph, packages) {
+    var sorted = list_sorted_declarations(
+      declaration_table.program,
+      declaration_table.list_package_definitions(package),
+    )
+    mut sorted.retain(fn(declaration) { !names.is_duplicate(declaration) && is_shown(packages, declaration) })
+    mut shown.append(own sorted)
+  }
+  shown
+}
+
+fn find_module(
+  symbol_table: resolve.SymbolTable,
+  package_graph: visibility.PackageGraph,
+  written: List[String],
+) -> Option[path.ModulePath] {
+  match package_graph.split_module(written) {
+    Some(module_path) if symbol_table.module_exists(module_path) => Some(own module_path)
+    _ => None
+  }
+}
+
+fn list_bare_name_modules(
+  symbol_table: resolve.SymbolTable,
+  packages: List[path.Package],
+  name: String,
+) -> List[path.ModulePath] {
+  var roots: List[path.ModulePath] = []
+  for package in packages {
+    let root = path.ModulePath(package: copy package, modules: [])
+    if symbol_table.find_entry(root, name) is Some(_) {
+      mut roots.push(own root)
+    }
+  }
+  if !roots.is_empty() {
+    return roots
+  }
+  match resolve.find_prelude_type(name) {
+    Some(module_path) => [copy module_path]
+    None => []
+  }
+}
+
+fn resolve_exactly(
+  symbol_table: resolve.SymbolTable,
+  package_graph: visibility.PackageGraph,
+  packages: List[path.Package],
+  written: List[String],
+) -> List[ShowTarget]
+  uses Panic
+{
+  if package_graph.split_module(written) is Some(module_path) && module_path.modules.is_empty() {
+    return [ShowTarget.Package(copy module_path.package)]
+  }
+  if find_module(symbol_table, package_graph, written) is Some(module_path) {
+    return [ShowTarget.Module(own module_path)]
+  }
+  let count = written.length()
+  if count == 0 {
+    return []
+  }
+  let name = written[count - 1]
+  let prefix = written[0..count - 1]
+  let modules = if prefix.is_empty() {
+    list_bare_name_modules(symbol_table, packages, name)
+  } else {
+    match find_module(symbol_table, package_graph, prefix) {
+      Some(module_path) => [own module_path]
+      None => []
+    }
+  }
+  var targets: List[ShowTarget] = []
+  for module_path in modules {
+    match symbol_table.find_entry(module_path, name) {
+      Some(entry) if is_visible_to_any(packages, module_path, entry.visibility) =>
+        mut targets.push(
+          ShowTarget.Definition(path.ItemPath.Top(module_path: copy module_path, name: copy name)),
+        )
+      _ => {}
+    }
+  }
+  targets
+}
+
+fn is_top_named(written: List[String], item_path: path.ItemPath) -> Bool {
+  match item_path {
+    Top(module_path, name) => {
+      var parts = module_path.parts()
+      mut parts.push(copy name)
+      parts.ends_with(written)
+    }
+    _ => false
+  }
+}
+
+fn find_member_owner(item_path: path.ItemPath) -> Option[view path.ItemPath] {
+  match item_path {
+    Member(owner, ..) => Some(owner)
+    _ => None
+  }
+}
+
+fn is_member_named(item_path: path.ItemPath, member: String) -> Bool {
+  match item_path {
+    Member(name, ..) => name == member
+    _ => false
+  }
+}
+
+fn resolve_by_suffix(declarations: List[core.Declaration], written: List[String]) -> List[ShowTarget] {
+  var targets: List[ShowTarget] = []
+  for declaration in declarations {
+    let is_named = is_top_named(written, declaration.item_path)
+      || (written.length() == 1 && is_member_named(declaration.item_path, member: written[0]))
+    if is_named {
+      mut targets.push(ShowTarget.Definition(copy declaration.item_path))
+    }
+  }
+  targets
+}
+
+fn is_member_of(type_path: path.ItemPath, item_path: path.ItemPath) -> Bool {
+  match find_member_owner(item_path) {
+    Some(CapabilityImpl(for_type, ..)) => for_type == type_path
+    Some(owner) => owner == type_path
+    None => false
+  }
+}
+
+fn is_forwarded_to_array(file_table: parsed.Files, definition_id: identity.DefinitionId) -> Bool
+  uses Panic
+{
+  let Function(definition: method, ..) = file_table.read_definition(definition_id).syntax else { return false }
+  method.signature.parameters.get(0) is Some(parameter)
+    && parameter.syntax is SelfParameter(mode: Read | Mut, ..)
+}
+
+fn list_forwarded_methods(
+  file_table: parsed.Files,
+  declarations: List[core.Declaration],
+  type_path: path.ItemPath,
+) -> List[core.Declaration]
+  uses Panic
+{
+  let Some(builtin) = well_known.find_builtin_type(type_path) else { return [] }
+  if !(builtin is Array) { return [] }
+  declarations.filter(fn(declaration) {
+    declaration.item_path is Member(owner, ..)
+      && well_known.is_item(well_known.Item.List, owner)
+      && is_forwarded_to_array(file_table, declaration.id)
+  })
+}
+
+fn list_type_members(
+  file_table: parsed.Files,
+  candidates: List[core.Declaration],
+  type_path: path.ItemPath,
+) -> List[ShowTarget]
+  uses Panic
+{
+  var targets: List[ShowTarget] = candidates.filter_map(fn(declaration) {
+    if is_member_of(type_path, declaration.item_path) {
+      Some(ShowTarget.Definition(copy declaration.item_path))
+    } else {
+      None
+    }
+  })
+  if targets.is_empty() {
+    for candidate in list_forwarded_methods(file_table, candidates, type_path) {
+      mut targets.push(ShowTarget.Definition(copy candidate.item_path))
+    }
+  }
+  targets
+}
+
+fn list_owners(
+  symbol_table: resolve.SymbolTable,
+  package_graph: visibility.PackageGraph,
+  packages: List[path.Package],
+  declarations: List[core.Declaration],
+  argument: PathArgument,
+) -> List[path.ItemPath]
+  uses Panic
+{
+  let written = argument.list_owner_names()
+  var owners: List[path.ItemPath] = []
+  for target in resolve_exactly(symbol_table, package_graph, packages, written) {
+    if target is Definition(item_path) {
+      mut owners.push(copy item_path)
+    }
+  }
+  if owners.is_empty() {
+    for declaration in declarations {
+      if is_top_named(written, declaration.item_path) {
+        mut owners.push(copy declaration.item_path)
+      }
+    }
+  }
+  owners
+}
+
+fn resolve_path_argument(
+  symbol_table: resolve.SymbolTable,
+  package_graph: visibility.PackageGraph,
+  file_table: parsed.Files,
+  packages: List[path.Package],
+  declarations: List[core.Declaration],
+  argument: PathArgument,
+) -> List[ShowTarget]
+  uses Panic
+{
+  match argument.member {
+    None => {
+      let written = argument.list_owner_names()
+      let exact = resolve_exactly(symbol_table, package_graph, packages, written)
+      if exact.is_empty() {
+        resolve_by_suffix(declarations, written)
+      } else {
+        exact
+      }
+    }
+    Some(member) => {
+      let candidates = declarations.filter(fn(declaration) { is_member_named(declaration.item_path, member) })
+      list_owners(symbol_table, package_graph, packages, declarations, argument).flat_map(fn(owner) {
+        list_type_members(
+          file_table,
+          candidates,
+          type_path: owner,
+        )
+      })
+    }
+  }
+}
+
+fn is_related(type_path: path.ItemPath, other: path.ItemPath) -> Bool {
+  let name = type_path.show_name()
+  let other_name = other.show_name()
+  type_path != other && (other_name.contains(name) || name.contains(other_name))
+}
+
+fn show_list(items: List[String]) -> String
+  uses Panic
+{
+  let count = items.length()
+  if count == 0 {
+    copy ""
+  } else if count == 1 {
+    copy items[0]
+  } else if count == 2 {
+    "${items[0]} and ${items[1]}"
+  } else {
+    "${format.join(items[0..count - 1], separator: ", ")}, and ${items[count - 1]}"
+  }
+}
+
+fn explain_missing(
+  symbol_table: resolve.SymbolTable,
+  package_graph: visibility.PackageGraph,
+  file_table: parsed.Files,
+  packages: List[path.Package],
+  declarations: List[core.Declaration],
+  argument: PathArgument,
+  text: String,
+) -> String
+  uses Panic
+{
+  let nothing_visible = "Nothing named `${text}` is visible here."
+  let Some(member) = argument.member else {
+    return nothing_visible
+  }
+  let owners = list_owners(symbol_table, package_graph, packages, declarations, argument)
+  if owners.is_empty() {
+    return nothing_visible
+  }
+  let candidates = declarations.filter(fn(declaration) { is_member_named(declaration.item_path, member) })
+  var related_types: List[path.ItemPath] = declarations.filter_map(fn(declaration) {
+    if declaration.kind is Type
+      && owners.any(fn(owner) { is_related(type_path: owner, other: declaration.item_path) }) {
+      Some(copy declaration.item_path)
+    } else {
+      None
+    }
+  })
+  mut related_types.sort_unique()
+  var related: List[String] = related_types.filter_map(fn(related_type) {
+    if !list_type_members(
+      file_table,
+      candidates,
+      type_path: related_type,
+    ).is_empty() {
+      Some("`${related_type.show_name()}.${member}`")
+    } else {
+      None
+    }
+  })
+  mut related.sort_unique()
+  let existing = if related.is_empty() {
+    copy ""
+  } else if related.length() == 1 {
+    " ${related[0]} exists."
+  } else {
+    " ${show_list(related)} exist."
+  }
+  "`${argument.last}` has no member `${member}`.${existing} `strat-show ${format.join(argument.list_owner_names(), separator: ".")}` lists its methods and capability implementations."
+}
+
+type ShownDefinition(
+  declaration: core.Declaration,
+  file: String,
+  line: UInt64,
+  text: String,
+)
+
+type ParsedPath(written: String, argument: PathArgument)
+
+type ShowReport(output: String, error_output: String, code: ExitCode)
+
+fn is_top_level(declaration: core.Declaration) -> Bool {
+  !names.is_duplicate(declaration) && declaration.container() is None
+}
+
+fn list_type_parts(
+  file_table: parsed.Files,
+  declarations: List[core.Declaration],
+  type_path: path.ItemPath,
+) -> List[core.Declaration]
+  uses Panic
+{
+  var members: List[core.Declaration] = []
+  var impls: List[core.Declaration] = []
+  for declaration in declarations {
+    match declaration.item_path {
+      Member(owner, ..) if owner == type_path => mut members.push(copy declaration)
+      CapabilityImpl(for_type, ..) if for_type == type_path => mut impls.push(copy declaration)
+      _ => {}
+    }
+  }
+  mut members.append(list_forwarded_methods(file_table, declarations, type_path))
+  mut members.append(own impls)
+  members
+}
+
+fn find_declaration(declarations: program.Program, item_path: path.ItemPath) -> List[core.Declaration] {
+  let Some(definition_id) = names.find_id(declarations, item_path) else {
+    return []
+  }
+  match declarations.find_declaration(definition_id) {
+    Some(declaration) => [copy declaration]
+    None => []
+  }
+}
+
+fn list_target_declarations(
+  symbol_table: resolve.SymbolTable,
+  file_table: parsed.Files,
+  declaration_table: names.DeclarationTable,
+  packages: List[path.Package],
+  shown_declarations: List[core.Declaration],
+  target: ShowTarget,
+) -> List[core.Declaration]
+  uses Panic
+{
+  match target {
+    Package(package) => {
+      var public_declarations = list_sorted_declarations(
+        declaration_table.program,
+        declaration_table.list_package_definitions(package),
+      )
+      mut public_declarations.retain(fn(declaration) {
+        is_top_level(declaration) && visibility.is_public(declaration.visibility)
+      })
+      public_declarations
+    }
+    Module(module_path) => {
+      var module_declarations = list_sorted_declarations(
+        declaration_table.program,
+        declaration_table.list_module_definitions(module_path),
+      )
+      mut module_declarations.retain(fn(declaration) {
+        is_top_level(declaration) && is_shown(packages, declaration)
+      })
+      module_declarations
+    }
+    Definition(item_path) => {
+      var declared = find_declaration(declaration_table.program, item_path)
+      if resolve.find_kind(symbol_table, item_path) is Some(Type | Builtin) {
+        mut declared.append(list_type_parts(
+          file_table,
+          declarations: shown_declarations,
+          type_path: item_path,
+        ))
+      }
+      declared
+    }
+  }
+}
+
+fn show_definition(
+  file_table: parsed.Files,
+  declarations: program.Program,
+  packages: List[path.Package],
+  is_body_shown: Bool,
+  declaration: own core.Declaration,
+) -> ShownDefinition
+  uses Panic
+{
+  let is_opaque = declaration.visibility is PublicOpaque
+    && !packages.contains(declaration.module_path.package)
+  let file_source = file_table.sources.read_file(declaration.file).file_source
+  let start = file_table.sources.locate_definition(declaration.id).start
+  let text = render_signature(file_table, declarations, declaration.id, is_body_shown, is_opaque)
+  ShownDefinition(
+    declaration: own declaration,
+    file: copy file_source.path,
+    line: file_source.compute_line_column(start).line,
+    text: own text,
+  )
+}
+
+fn find_shown(
+  symbol_table: resolve.SymbolTable,
+  package_graph: visibility.PackageGraph,
+  file_table: parsed.Files,
+  declaration_table: names.DeclarationTable,
+  packages: List[path.Package],
+  shown_declarations: List[core.Declaration],
+  argument: PathArgument,
+  is_body_shown: Bool,
+) -> Option[List[ShownDefinition]]
+  uses Panic
+{
+  let targets = resolve_path_argument(
+    symbol_table,
+    package_graph,
+    file_table,
+    packages,
+    declarations: shown_declarations,
+    argument: argument,
+  )
+  if targets.is_empty() {
+    return None
+  }
+  var shown: List[ShownDefinition] = []
+  for target in targets {
+    let target_declarations = list_target_declarations(
+      symbol_table,
+      file_table,
+      declaration_table,
+      packages,
+      shown_declarations,
+      target,
+    )
+    for declaration in own target_declarations {
+      mut shown.push(show_definition(file_table, declaration_table.program, packages, is_body_shown, own declaration))
+    }
+  }
+  Some(own shown)
+}
+
+fn write_shown_definition_json(definition: ShownDefinition, output: mut String) {
+  mut output.push("{\"path\":")
+  mut output.push(json.quote(definition.declaration.item_path.to_string()))
+  mut output.push(",\"kind\":")
+  mut output.push(json.quote(show_kind(definition.declaration.kind)))
+  mut output.push(",\"file\":")
+  mut output.push(json.quote(definition.file))
+  mut output.push(",\"line\":")
+  definition.line.display(mut output)
+  mut output.push(",\"text\":")
+  mut output.push(json.quote(definition.text))
+  mut output.push("}")
+}
+
+fn show_paths(
+  symbol_table: resolve.SymbolTable,
+  package_graph: visibility.PackageGraph,
+  file_table: parsed.Files,
+  declaration_table: names.DeclarationTable,
+  packages: List[path.Package],
+  written_paths: List[String],
+  is_body_shown: Bool,
+  is_json: Bool,
+) -> ShowReport
+  uses Panic
+{
+  var parsed_paths: List[ParsedPath] = []
+  for written in written_paths {
+    match parse_path_argument(written) {
+      Ok(argument) => mut parsed_paths.push(ParsedPath(written: copy written, own argument))
+      Err(message) => return ShowReport(output: "", error_output: "error: ${message}\n", code: exit_cannot_run)
+    }
+  }
+  let shown_declarations = list_shown_declarations(package_graph, declaration_table, packages)
+  var definitions: List[ShownDefinition] = []
+  var missing: List[String] = []
+  var error_output = ""
+  for parsed_path in own parsed_paths {
+    match
+      find_shown(
+        symbol_table,
+        package_graph,
+        file_table,
+        declaration_table,
+        packages,
+        shown_declarations,
+        parsed_path.argument,
+        is_body_shown,
+      )
+    {
+      Some(shown) => {
+        if !is_json && shown.is_empty() {
+          mut error_output.push("`${parsed_path.written}` is visible here but has no definition to show.\n")
+        }
+        mut definitions.append(own shown)
+      }
+      None => {
+        if !is_json {
+          let explanation = explain_missing(
+            symbol_table,
+            package_graph,
+            file_table,
+            packages,
+            declarations: shown_declarations,
+            argument: parsed_path.argument,
+            text: parsed_path.written,
+          )
+          mut error_output.push("${explanation}\n")
+        }
+        mut missing.push(own parsed_path.written)
+      }
+    }
+  }
+  let code = if missing.is_empty() { ExitCode.success } else { exit_cannot_run }
+  if is_json {
+    var output = if missing.is_empty() {
+      "{\"ok\":true,\"diagnostics\":[],\"definitions\":["
+    } else {
+      "{\"ok\":false,\"diagnostics\":[],\"definitions\":["
+    }
+    for index, definition in definitions.enumerate() {
+      if index > 0 {
+        mut output.push(",")
+      }
+      write_shown_definition_json(definition, mut output)
+    }
+    mut output.push("],\"not_found\":[")
+    for index, written in missing.enumerate() {
+      if index > 0 {
+        mut output.push(",")
+      }
+      mut output.push(json.quote(written))
+    }
+    mut output.push("]}\n")
+    return ShowReport(output: own output, error_output: "", code: code)
+  }
+  var output = ""
+  for index, definition in definitions.enumerate() {
+    if index > 0 {
+      mut output.push("\n")
+    }
+    mut output.push("${definition.file}:${definition.line}\n${definition.text}\n")
+  }
+  ShowReport(own output, own error_output, code: code)
+}
+
+fn list_bodies(definition: syntax.Node[syntax.Definition], positions: source.Positions) -> List[source.Span]
+  uses Panic
+{
+  match definition.syntax {
+    Function(definition: function_definition, ..) => [positions.locate(function_definition.body.id)]
+    Theorem(body, ..) | Test(body, ..) | TestProvide(body, ..) => [positions.locate(body.id)]
+    _ => []
+  }
+}
+
+fn list_representation(text: String, definition: syntax.Node[syntax.Definition], positions: source.Positions) -> List[source.Span]
+  uses Panic
+{
+  let TypeDefinition(name, generics, ..) = definition.syntax else {
+    return []
+  }
+  let definition_span = positions.locate(definition.id)
+  let head_stop = match generics.last() {
+    Some(last_generic) => {
+      let generics_stop = positions.locate(last_generic.id).stop
+      match text.find_byte(UInt8"]", from: ordering.min(generics_stop, text.length())) {
+        Some(closer) if closer < definition_span.stop => closer + 1
+        _ => generics_stop
+      }
+    }
+    None => positions.locate(name.id).stop
+  }
+  [source.make_span(head_stop, definition_span.stop)]
+}
+
+fn cut_spans(text: String, definition_span: source.Span, removed: List[source.Span]) -> String {
+  var sorted = copy removed
+  mut sorted.sort_by_stable(fn(left, right) { ordering.compare(left.start, right.start) })
+  var kept = ""
+  var position = definition_span.start
+  for span in sorted {
+    if span.start >= position && span.stop <= definition_span.stop {
+      if text.get_substring(position, to: span.start) is Some(piece) {
+        mut kept.push(piece)
+      }
+      position = span.stop
+    }
+  }
+  if text.get_substring(position, to: definition_span.stop) is Some(piece) {
+    mut kept.push(piece)
+  }
+  var lines: List[String] = []
+  for line in kept.split("\n") {
+    let trimmed = line.trim_end()
+    if !trimmed.is_empty() {
+      mut lines.push(copy trimmed)
+    }
+  }
+  format.join(lines, separator: "\n")
+}
+
+fn render_signature(
+  file_table: parsed.Files,
+  declarations: program.Program,
+  definition_id: identity.DefinitionId,
+  is_body_shown: Bool,
+  is_opaque: Bool,
+) -> String
+  uses Panic
+{
+  let file = file_table.sources.read_file_of(declarations, definition_id)
+  let text = file.file_source.text
+  let definition = file_table.read_definition(definition_id)
+  let positions = file_table.sources.read_positions(definition_id)
+  let definition_span = positions.locate(definition.id)
+  if is_body_shown {
+    return match text.get_substring(definition_span.start, to: definition_span.stop) {
+      Some(whole) => copy whole.trim()
+      None => copy ""
+    }
+  }
+  var removed = list_bodies(definition, positions)
+  if is_opaque {
+    mut removed.append(list_representation(text, definition, positions))
+  }
+  if definition.syntax is CapabilityImpl(..) {
+    for method_id in file.definitions {
+      if declarations.read_declaration(method_id).container() == Some(definition_id) {
+        mut removed.append(list_bodies(file_table.read_definition(method_id), file_table.sources.read_positions(method_id)))
+      }
+    }
+  }
+  cut_spans(text, definition_span, removed)
+}
+
+fn show_kind(kind: language.DefinitionKind) -> view String {
+  match kind {
+    Function => "function"
+    Type => "type"
+    Capability => "capability"
+    Constant | MemberConstant => "constant"
+    Theorem => "theorem"
+    Method => "method"
+    CapabilityImpl => "impl capability"
+    Test => "test"
+    TestProvide => "test provide"
+  }
+}

@@ -1,6 +1,6 @@
-use support.format
-use standard_library.libc
 use codegen.emit_c
+use standard_library.libc
+use support.format
 
 let runtime_line_control: String = "#line 1 \"<runtime>\"\n"
 
@@ -594,4 +594,645 @@ internal fn render_program_start(entry: String, seed_initializer: String) -> Str
     entry_runtime: "strat_runtime_main(strat_program_run, &program, 0)",
     seed_initializer: seed_initializer,
   )
+}
+
+fn runtime_coroutines() -> String {
+  """
+
+  static size_t strat_stack_size(void) {
+    struct rlimit limit;
+    size_t stack = (size_t)8 << 20;
+    if (getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY &&
+        limit.rlim_cur >= ((rlim_t)1 << 16) && limit.rlim_cur <= ((rlim_t)1 << 30))
+      stack = (size_t)limit.rlim_cur;
+    return stack;
+  }
+
+  #if defined(__has_feature)
+  #if __has_feature(address_sanitizer)
+  #define STRAT_ADDRESS_SANITIZER 1
+  #endif
+  #if __has_feature(thread_sanitizer)
+  #define STRAT_THREAD_SANITIZER 1
+  #endif
+  #endif
+  #if defined(__SANITIZE_ADDRESS__) && !defined(STRAT_ADDRESS_SANITIZER)
+  #define STRAT_ADDRESS_SANITIZER 1
+  #endif
+  #if defined(__SANITIZE_THREAD__) && !defined(STRAT_THREAD_SANITIZER)
+  #define STRAT_THREAD_SANITIZER 1
+  #endif
+
+  #ifdef STRAT_ADDRESS_SANITIZER
+  void __sanitizer_start_switch_fiber(void **fake_stack_save, const void *bottom, size_t size);
+  void __sanitizer_finish_switch_fiber(void *fake_stack_save, const void **bottom_old,
+                                       size_t *size_old);
+  void __asan_unpoison_memory_region(void const volatile *address, size_t size);
+  #endif
+  #ifdef STRAT_THREAD_SANITIZER
+  void *__tsan_get_current_fiber(void);
+  void *__tsan_create_fiber(unsigned flags);
+  void __tsan_destroy_fiber(void *fiber);
+  void __tsan_switch_to_fiber(void *fiber, unsigned flags);
+  const char *__tsan_default_options(void);
+  __attribute__((visibility("default"), used)) const char *__tsan_default_options(void) {
+    return "halt_on_error=1";
+  }
+  #endif
+
+  #define STRAT_STACK_CACHE 64
+
+  static pthread_mutex_t strat_stack_lock = PTHREAD_MUTEX_INITIALIZER;
+  static void *strat_stack_cache[STRAT_STACK_CACHE];
+  static size_t strat_stack_cached;
+  static size_t strat_stack_bytes;
+  static size_t strat_stack_guard;
+
+  static void *strat_stack_acquire(void) {
+    pthread_mutex_lock(&strat_stack_lock);
+    if (strat_stack_bytes == 0) {
+      size_t page = (size_t)sysconf(_SC_PAGESIZE);
+      strat_stack_guard = page;
+      strat_stack_bytes = (strat_stack_size() + page - 1) / page * page;
+    }
+    void *low = strat_stack_cached > 0 ? strat_stack_cache[--strat_stack_cached] : NULL;
+    pthread_mutex_unlock(&strat_stack_lock);
+    if (low != NULL) return low;
+    int flags = MAP_PRIVATE | MAP_ANON;
+  #ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+  #endif
+  #ifdef MAP_STACK
+    flags |= MAP_STACK;
+  #endif
+    char *mapping = mmap(NULL, strat_stack_guard + strat_stack_bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (mapping == MAP_FAILED) strat_out_of_memory();
+    if (mprotect(mapping, strat_stack_guard, PROT_NONE) != 0) strat_out_of_memory();
+    return mapping + strat_stack_guard;
+  }
+
+  static void strat_stack_release(void *low) {
+  #ifdef STRAT_ADDRESS_SANITIZER
+    __asan_unpoison_memory_region(low, strat_stack_bytes);
+  #endif
+    pthread_mutex_lock(&strat_stack_lock);
+    if (strat_stack_cached < STRAT_STACK_CACHE) {
+      strat_stack_cache[strat_stack_cached++] = low;
+      low = NULL;
+    }
+    pthread_mutex_unlock(&strat_stack_lock);
+    if (low != NULL) munmap((char *)low - strat_stack_guard, strat_stack_guard + strat_stack_bytes);
+  }
+
+  struct strat_context {
+    void *stack_pointer;
+  };
+
+  void strat_context_switch(struct strat_context *from, const struct strat_context *to);
+
+  #ifdef __APPLE__
+  #define STRAT_ASSEMBLY_NAME(name) "_" name
+  #else
+  #define STRAT_ASSEMBLY_NAME(name) name
+  #endif
+
+  #if defined(__x86_64__)
+  __asm__(".text\n"
+          ".globl " STRAT_ASSEMBLY_NAME("strat_context_switch") "\n"
+          ".p2align 4\n"
+          STRAT_ASSEMBLY_NAME("strat_context_switch") ":\n"
+          "  pushq %rbp\n"
+          "  pushq %rbx\n"
+          "  pushq %r12\n"
+          "  pushq %r13\n"
+          "  pushq %r14\n"
+          "  pushq %r15\n"
+          "  movq %rsp, (%rdi)\n"
+          "  movq (%rsi), %rsp\n"
+          "  popq %r15\n"
+          "  popq %r14\n"
+          "  popq %r13\n"
+          "  popq %r12\n"
+          "  popq %rbx\n"
+          "  popq %rbp\n"
+          "  retq\n");
+
+  static void strat_context_start(struct strat_context *context, void *low, size_t size, void (*entry)(void)) {
+    uint64_t *top = (uint64_t *)(((uintptr_t)low + size) & ~(uintptr_t)15);
+    *--top = 0;
+    *--top = (uint64_t)(uintptr_t)entry;
+    for (int saved = 0; saved < 6; saved++) *--top = 0;
+    context->stack_pointer = top;
+  }
+  #elif defined(__aarch64__)
+  __asm__(".text\n"
+          ".globl " STRAT_ASSEMBLY_NAME("strat_context_switch") "\n"
+          ".p2align 2\n"
+          STRAT_ASSEMBLY_NAME("strat_context_switch") ":\n"
+          "  sub sp, sp, #160\n"
+          "  stp x19, x20, [sp, #0]\n"
+          "  stp x21, x22, [sp, #16]\n"
+          "  stp x23, x24, [sp, #32]\n"
+          "  stp x25, x26, [sp, #48]\n"
+          "  stp x27, x28, [sp, #64]\n"
+          "  stp x29, x30, [sp, #80]\n"
+          "  stp d8, d9, [sp, #96]\n"
+          "  stp d10, d11, [sp, #112]\n"
+          "  stp d12, d13, [sp, #128]\n"
+          "  stp d14, d15, [sp, #144]\n"
+          "  mov x9, sp\n"
+          "  str x9, [x0]\n"
+          "  ldr x9, [x1]\n"
+          "  mov sp, x9\n"
+          "  ldp x19, x20, [sp, #0]\n"
+          "  ldp x21, x22, [sp, #16]\n"
+          "  ldp x23, x24, [sp, #32]\n"
+          "  ldp x25, x26, [sp, #48]\n"
+          "  ldp x27, x28, [sp, #64]\n"
+          "  ldp x29, x30, [sp, #80]\n"
+          "  ldp d8, d9, [sp, #96]\n"
+          "  ldp d10, d11, [sp, #112]\n"
+          "  ldp d12, d13, [sp, #128]\n"
+          "  ldp d14, d15, [sp, #144]\n"
+          "  add sp, sp, #160\n"
+          "  ret\n");
+
+  static void strat_context_start(struct strat_context *context, void *low, size_t size, void (*entry)(void)) {
+    uint64_t *top = (uint64_t *)(((uintptr_t)low + size) & ~(uintptr_t)15);
+    uint64_t *saved = top - 20;
+    memset(saved, 0, 160);
+    saved[11] = (uint64_t)(uintptr_t)entry;
+    context->stack_pointer = saved;
+  }
+  #else
+  #error "the runtime has no context switch for this processor"
+  #endif
+
+  struct strat_coroutine {
+    struct strat_context context;
+    struct strat_context resumer;
+    void *stack;
+    int finished;
+    void (*code)(void *environment, uint64_t item, void *capabilities);
+    void *environment;
+    uint64_t item;
+  #ifdef STRAT_ADDRESS_SANITIZER
+    const void *resumer_stack;
+    size_t resumer_stack_size;
+  #endif
+  #ifdef STRAT_THREAD_SANITIZER
+    void *fiber;
+    void *resumer_fiber;
+  #endif
+  };
+
+  static _Thread_local struct strat_coroutine *strat_coroutine_self;
+
+  __attribute__((noinline)) static struct strat_coroutine *strat_coroutine_current(void) {
+    __asm__ __volatile__("");
+    return strat_coroutine_self;
+  }
+
+  __attribute__((noinline)) static void strat_coroutine_current_set(struct strat_coroutine *coroutine) {
+    __asm__ __volatile__("");
+    strat_coroutine_self = coroutine;
+  }
+
+  static void strat_coroutine_leave(struct strat_coroutine *coroutine) {
+  #ifdef STRAT_ADDRESS_SANITIZER
+    void *fake = NULL;
+    __sanitizer_start_switch_fiber(coroutine->finished ? NULL : &fake, coroutine->resumer_stack,
+                                   coroutine->resumer_stack_size);
+  #endif
+  #ifdef STRAT_THREAD_SANITIZER
+    __tsan_switch_to_fiber(coroutine->resumer_fiber, 0);
+  #endif
+    strat_context_switch(&coroutine->context, &coroutine->resumer);
+  #ifdef STRAT_ADDRESS_SANITIZER
+    __sanitizer_finish_switch_fiber(fake, &coroutine->resumer_stack,
+                                    &coroutine->resumer_stack_size);
+  #endif
+  }
+
+  static void strat_coroutine_entry(void) {
+    struct strat_coroutine *coroutine = strat_coroutine_current();
+  #ifdef STRAT_ADDRESS_SANITIZER
+    __sanitizer_finish_switch_fiber(NULL, &coroutine->resumer_stack,
+                                    &coroutine->resumer_stack_size);
+  #endif
+    coroutine->code(coroutine->environment, coroutine->item, 0);
+    coroutine->finished = 1;
+    strat_coroutine_leave(coroutine);
+    strat_runtime_compiler_bug();
+  }
+
+  uint64_t strat_runtime_coroutine_start(void (*code)(void *environment, uint64_t item, void *capabilities), void *environment,
+                                    uint64_t item) {
+    struct strat_coroutine *coroutine = malloc(sizeof *coroutine);
+    if (coroutine == NULL) strat_out_of_memory();
+    coroutine->stack = strat_stack_acquire();
+    coroutine->finished = 0;
+    coroutine->code = code;
+    coroutine->environment = environment;
+    coroutine->item = item;
+    strat_context_start(&coroutine->context, coroutine->stack, strat_stack_bytes, strat_coroutine_entry);
+  #ifdef STRAT_THREAD_SANITIZER
+    coroutine->fiber = __tsan_create_fiber(0);
+  #endif
+    return (uint64_t)coroutine;
+  }
+
+  uint8_t strat_runtime_coroutine_resume(uint64_t handle) {
+    struct strat_coroutine *coroutine = (struct strat_coroutine *)handle;
+    struct strat_coroutine *resumer = strat_coroutine_current();
+    strat_coroutine_current_set(coroutine);
+  #ifdef STRAT_ADDRESS_SANITIZER
+    void *fake = NULL;
+    __sanitizer_start_switch_fiber(&fake, coroutine->stack, strat_stack_bytes);
+  #endif
+  #ifdef STRAT_THREAD_SANITIZER
+    coroutine->resumer_fiber = __tsan_get_current_fiber();
+    __tsan_switch_to_fiber(coroutine->fiber, 0);
+  #endif
+    strat_context_switch(&coroutine->resumer, &coroutine->context);
+  #ifdef STRAT_ADDRESS_SANITIZER
+    __sanitizer_finish_switch_fiber(fake, NULL, NULL);
+  #endif
+    strat_coroutine_current_set(resumer);
+    if (!coroutine->finished) return 1;
+  #ifdef STRAT_THREAD_SANITIZER
+    __tsan_destroy_fiber(coroutine->fiber);
+  #endif
+    strat_stack_release(coroutine->stack);
+    free(coroutine);
+    return 0;
+  }
+
+  void strat_runtime_coroutine_suspend(void) {
+    struct strat_coroutine *coroutine = strat_coroutine_current();
+    if (coroutine == NULL) strat_runtime_compiler_bug();
+    strat_coroutine_leave(coroutine);
+  }
+
+  struct strat_shared {
+    void *block;
+    atomic_size_t count;
+    pthread_mutex_t mutex;
+  };
+
+  static struct strat_shared *strat_shared_header(void *value) { return (struct strat_shared *)value - 1; }
+
+  void *strat_runtime_shared_allocate(uint64_t size, uint64_t alignment) {
+    if (alignment < _Alignof(struct strat_shared)) alignment = _Alignof(struct strat_shared);
+    uint64_t offset = (sizeof(struct strat_shared) + alignment - 1) / alignment * alignment;
+    char *block = strat_runtime_allocate(offset + size, alignment);
+    struct strat_shared *shared = strat_shared_header(block + offset);
+    shared->block = block;
+    atomic_init(&shared->count, 1);
+    pthread_mutex_init(&shared->mutex, NULL);
+    return block + offset;
+  }
+
+  void strat_runtime_shared_retain(void *value) {
+    atomic_fetch_add_explicit(&strat_shared_header(value)->count, 1, memory_order_relaxed);
+  }
+
+  uint8_t strat_runtime_shared_release(void *value) {
+    if (atomic_fetch_sub_explicit(&strat_shared_header(value)->count, 1, memory_order_release) != 1)
+      return 0;
+    atomic_thread_fence(memory_order_acquire);
+    return 1;
+  }
+
+  void strat_runtime_shared_free(void *value) {
+    struct strat_shared *shared = strat_shared_header(value);
+    pthread_mutex_destroy(&shared->mutex);
+    strat_runtime_free(shared->block);
+  }
+
+  void strat_runtime_shared_lock(void *value) { pthread_mutex_lock(&strat_shared_header(value)->mutex); }
+
+  void strat_runtime_shared_unlock(void *value) { pthread_mutex_unlock(&strat_shared_header(value)->mutex); }
+
+  """
+}
+
+fn runtime_pool() -> String {
+  """
+  static _Atomic(const struct strat_hooks *) strat_hooks;
+  void strat_runtime_install_hooks(const struct strat_hooks *hooks) { atomic_store(&strat_hooks, hooks); }
+
+  static uint64_t strat_testing;
+  void strat_run_scheduler(uint64_t done, uint64_t initial);
+  static pthread_mutex_t strat_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+  static pthread_cond_t strat_pool_wake = PTHREAD_COND_INITIALIZER;
+  static uint64_t strat_pool_started, strat_pool_workers = 1, strat_threads = 1, strat_active = 1;
+  static uint64_t strat_blocked, strat_first, strat_last, strat_runnable;
+  static pthread_mutex_t strat_thread_lock = PTHREAD_MUTEX_INITIALIZER;
+  static pthread_t strat_created_thread;
+
+  static void *strat_thread_main(void *code) {
+    pthread_detach(pthread_self());
+    sigset_t blocked;
+    sigfillset(&blocked);
+    sigdelset(&blocked, SIGSEGV);
+    sigdelset(&blocked, SIGBUS);
+    sigdelset(&blocked, SIGFPE);
+    sigdelset(&blocked, SIGILL);
+    sigdelset(&blocked, SIGURG);
+    pthread_sigmask(SIG_SETMASK, &blocked, NULL);
+    strat_thread_signal_stack_install();
+    ((void (*)(void))code)();
+    return NULL;
+  }
+
+  uint64_t strat_runtime_thread_entry(void) { return (uint64_t)(uintptr_t)strat_thread_main; }
+  uint64_t strat_runtime_worker_code(void) { return (uint64_t)(uintptr_t)atomic_load(&strat_hooks)->worker; }
+  uint64_t strat_runtime_monitor_code(void) { return (uint64_t)(uintptr_t)atomic_load(&strat_hooks)->monitor; }
+  uint64_t strat_runtime_poller_code(void) { return (uint64_t)(uintptr_t)atomic_load(&strat_hooks)->poller; }
+
+  """
+}
+
+fn runtime_tasks() -> String {
+  """
+  struct strat_wait_slot;
+
+  struct strat_task {
+    struct strat_context context;
+    void *stack;
+    struct strat_group *group;
+    void (*code)(void *environment, uint64_t item, void *capabilities);
+    void *environment;
+    uint64_t item;
+    struct strat_task *next;
+    _Atomic(struct strat_wait_slot *) cancellable;
+    struct strat_task *sibling;
+    _Atomic(pthread_t) thread;
+    uint64_t blocking, timer_position;
+    uint64_t state;
+    int finished;
+    struct strat_coroutine *coroutine;
+  #ifdef STRAT_ADDRESS_SANITIZER
+    const void *suspended_stack;
+    size_t suspended_stack_size;
+    const void *thread_stack;
+    size_t thread_stack_size;
+  #endif
+  #ifdef STRAT_THREAD_SANITIZER
+    void *fiber;
+    void *suspended_fiber;
+    void *thread_fiber;
+  #endif
+  };
+
+  struct strat_group {
+    _Atomic uint64_t cancelled;
+    pthread_mutex_t lock;
+    _Atomic uint64_t ended;
+    struct strat_group *parent;
+    struct strat_task *tasks;
+    struct strat_group *children;
+    struct strat_group *next;
+    struct strat_task *joiner;
+    struct strat_group *interrupted;
+    uint64_t stopped;
+  };
+
+  static _Thread_local struct strat_task *strat_task_running;
+  static _Thread_local struct strat_context strat_thread_context;
+
+  __attribute__((noinline)) static struct strat_task *strat_task_self(void) {
+    __asm__ __volatile__("");
+    return strat_task_running;
+  }
+
+  __attribute__((noinline)) static struct strat_context *strat_thread_context_self(void) {
+    __asm__ __volatile__("");
+    return &strat_thread_context;
+  }
+
+  static int strat_overflows_current_stack(uintptr_t address) {
+    struct strat_coroutine *coroutine = strat_coroutine_current();
+    struct strat_task *task = strat_task_self();
+    void *stack = coroutine != NULL ? coroutine->stack : task != NULL ? task->stack : NULL;
+    uintptr_t low = (uintptr_t)stack;
+    return stack != NULL && address < low && low - address <= strat_stack_guard;
+  }
+
+  uint64_t strat_runtime_resume_task(uint64_t handle) {
+    struct strat_task *task = (struct strat_task *)(uintptr_t)handle;
+    strat_task_running = task;
+    strat_coroutine_self = task->coroutine;
+    atomic_store(&task->thread, pthread_self());
+  #ifdef STRAT_ADDRESS_SANITIZER
+    void *fake = NULL;
+    __sanitizer_start_switch_fiber(&fake, task->suspended_stack, task->suspended_stack_size);
+  #endif
+  #ifdef STRAT_THREAD_SANITIZER
+    task->thread_fiber = __tsan_get_current_fiber();
+    __tsan_switch_to_fiber(task->suspended_fiber, 0);
+  #endif
+    strat_context_switch(&strat_thread_context, &task->context);
+  #ifdef STRAT_ADDRESS_SANITIZER
+    __sanitizer_finish_switch_fiber(fake, &task->suspended_stack, &task->suspended_stack_size);
+  #endif
+    strat_task_running = NULL;
+    task->coroutine = strat_coroutine_self;
+    strat_coroutine_self = NULL;
+    if (task->finished) {
+  #ifdef STRAT_THREAD_SANITIZER
+      __tsan_destroy_fiber(task->fiber);
+  #endif
+      strat_stack_release(task->stack);
+      free(task);
+      return 0;
+    }
+    return 1;
+  }
+
+  static void strat_task_switch(struct strat_task *task) {
+  #ifdef STRAT_ADDRESS_SANITIZER
+    void *fake = NULL;
+    __sanitizer_start_switch_fiber(task->finished ? NULL : &fake, task->thread_stack,
+                                   task->thread_stack_size);
+  #endif
+  #ifdef STRAT_THREAD_SANITIZER
+    task->suspended_fiber = __tsan_get_current_fiber();
+    __tsan_switch_to_fiber(task->thread_fiber, 0);
+  #endif
+    strat_context_switch(&task->context, strat_thread_context_self());
+  #ifdef STRAT_ADDRESS_SANITIZER
+    __sanitizer_finish_switch_fiber(fake, &task->thread_stack, &task->thread_stack_size);
+  #endif
+  }
+
+  void strat_runtime_switch_task(uint64_t task) { strat_task_switch((struct strat_task *)(uintptr_t)task); }
+
+  static uint64_t strat_monitor_started, strat_monitor_asleep = 1;
+  struct strat_caller {
+    uint64_t since;
+    struct strat_caller *next;
+    uint64_t listed;
+  };
+
+  static _Thread_local struct strat_caller strat_thread_caller;
+  static pthread_mutex_t strat_monitor_lock = PTHREAD_MUTEX_INITIALIZER;
+  static pthread_cond_t strat_monitor_wake = PTHREAD_COND_INITIALIZER;
+  static struct strat_caller *strat_callers;
+  static uint64_t strat_tick = 1;
+
+  __attribute__((noinline)) uint64_t strat_runtime_thread_caller(void) {
+    __asm__ __volatile__("");
+    return (uint64_t)(uintptr_t)&strat_thread_caller;
+  }
+
+  static pthread_mutex_t strat_interrupter_lock = PTHREAD_MUTEX_INITIALIZER;
+  static struct strat_group *strat_interrupter_groups;
+  static uint64_t strat_interrupt_pending;
+
+  static void strat_interrupt_handler(int signal) { (void)signal; }
+
+  uint64_t strat_runtime_interrupt_handler(void) { return (uint64_t)(uintptr_t)strat_interrupt_handler; }
+
+  void strat_runtime_blocking_begin(void) {
+    const struct strat_hooks *hooks = atomic_load(&strat_hooks);
+    if (hooks && strat_task_self()) hooks->blocking_begin();
+  }
+
+  void strat_runtime_blocking_end(void) {
+    const struct strat_hooks *hooks = atomic_load(&strat_hooks);
+    if (hooks && strat_task_self()) hooks->blocking_end();
+  }
+
+  #define STRAT_WAIT_SLOTS 1024
+
+  void strat_runtime_exchange_storage(uint64_t address, void *buffer, uint64_t *length, uint64_t *capacity) {
+    struct strat_storage *slot = (struct strat_storage *)(uintptr_t)address;
+    struct strat_storage previous = *slot;
+    memcpy(&slot->buffer, buffer, sizeof slot->buffer);
+    slot->length = *length;
+    slot->capacity = *capacity;
+    if (previous.buffer == NULL) previous.buffer = (void *)"";
+    memcpy(buffer, &previous.buffer, sizeof previous.buffer);
+    *length = previous.length;
+    *capacity = previous.capacity;
+  }
+
+  struct strat_wait_slot {
+    pthread_mutex_t lock;
+    uint64_t wakes;
+    struct strat_storage parked;
+  };
+
+  static struct strat_wait_slot strat_wait_slots[STRAT_WAIT_SLOTS] = {
+      [0 ... STRAT_WAIT_SLOTS - 1] = {.lock = PTHREAD_MUTEX_INITIALIZER}};
+
+  static pthread_mutex_t strat_timer_lock = PTHREAD_MUTEX_INITIALIZER;
+  static struct strat_storage strat_timers;
+
+  static pthread_mutex_t strat_poller_lock = PTHREAD_MUTEX_INITIALIZER;
+  static uint64_t strat_poller_started, strat_poller_descriptor, strat_timer_descriptor;
+  static uint64_t strat_poller_events[256];
+
+  int32_t strat_read_monotonic(uint64_t *nanoseconds) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+    *nanoseconds = (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+    return 1;
+  }
+
+  uint64_t strat_runtime_task_key(void) { return (uint64_t)(uintptr_t)strat_task_self(); }
+
+  static void strat_task_entry(void) {
+    struct strat_task *task = strat_task_self();
+  #ifdef STRAT_ADDRESS_SANITIZER
+    __sanitizer_finish_switch_fiber(NULL, &task->thread_stack, &task->thread_stack_size);
+  #endif
+    task->code(task->environment, task->item, 0);
+    struct strat_group *group = task->group;
+    if (!group->parent) {
+      pthread_mutex_lock(&strat_pool_lock);
+      atomic_store(&group->ended, 1);
+      pthread_cond_broadcast(&strat_pool_wake);
+      pthread_mutex_unlock(&strat_pool_lock);
+    } else atomic_load(&strat_hooks)->finish_task();
+    task->finished = 1;
+    strat_task_switch(task);
+    strat_runtime_compiler_bug();
+  }
+
+  static struct strat_task *strat_task_new(struct strat_group *group, void (*code)(void *environment, uint64_t item, void *capabilities),
+                                   void *environment, uint64_t item) {
+    struct strat_task *task = calloc(1, sizeof *task);
+    if (task == NULL) strat_out_of_memory();
+    task->stack = strat_stack_acquire();
+    strat_context_start(&task->context, task->stack, strat_stack_bytes, strat_task_entry);
+    task->group = group;
+    task->code = code;
+    task->environment = environment;
+    task->item = item;
+  #ifdef STRAT_ADDRESS_SANITIZER
+    task->suspended_stack = task->stack;
+    task->suspended_stack_size = strat_stack_bytes;
+  #endif
+  #ifdef STRAT_THREAD_SANITIZER
+    task->fiber = __tsan_create_fiber(0);
+    task->suspended_fiber = task->fiber;
+  #endif
+    return task;
+  }
+
+  uint64_t strat_runtime_tasks_spawn(uint64_t handle, void (*code)(void *environment, uint64_t item, void *capabilities),
+                                void *environment, uint64_t item) {
+    struct strat_group *group = (struct strat_group *)(uintptr_t)handle;
+    if (atomic_load_explicit(&group->cancelled, memory_order_acquire)) return 0;
+    return (uint64_t)(uintptr_t)strat_task_new(group, code, environment, item);
+  }
+
+  void strat_runtime_run_root(void (*code)(void *environment, uint64_t item, void *capabilities), void *environment,
+                              uint64_t item) {
+    struct strat_group root = {.lock = PTHREAD_MUTEX_INITIALIZER};
+    uint64_t task = (uint64_t)(uintptr_t)strat_task_new(&root, code, environment, item);
+    strat_run_scheduler((uint64_t)(uintptr_t)&root.ended, task);
+    pthread_mutex_destroy(&root.lock);
+  }
+
+  void strat_runtime_main(void (*code)(void *environment, uint64_t item, void *capabilities), void *environment,
+                          int32_t testing) {
+    strat_install_signal_dispositions();
+    strat_testing = testing;
+    if (testing) code(environment, 0, 0);
+    else strat_runtime_run_root(code, environment, 0);
+  }
+
+  uint64_t strat_runtime_atomic_load(uint64_t address) {
+    return __atomic_load_n((uint64_t *)(uintptr_t)address, __ATOMIC_SEQ_CST);
+  }
+
+  int32_t strat_runtime_atomic_compare_exchange(uint64_t address, uint64_t expected, uint64_t desired) {
+    return __atomic_compare_exchange_n((uint64_t *)(uintptr_t)address, &expected, desired, 0,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+  }
+
+  uint64_t strat_runtime_atomic_exchange(uint64_t address, uint64_t desired) {
+    return __atomic_exchange_n((uint64_t *)(uintptr_t)address, desired, __ATOMIC_SEQ_CST);
+  }
+
+  static _Atomic uint64_t strat_signals_pending;
+  static uint64_t strat_signals_handled, strat_signals_started, strat_signals_reader, strat_signals_writer;
+  static uint64_t strat_signals_mask[16];
+  static pthread_mutex_t strat_signals_lock = PTHREAD_MUTEX_INITIALIZER;
+
+  static void strat_signals_handler(int signal) {
+    int saved = errno;
+    atomic_fetch_or(&strat_signals_pending, (uint_fast64_t)1 << signal);
+    ssize_t written = write((int)strat_signals_writer, "", 1);
+    (void)written;
+    errno = saved;
+  }
+
+  uint64_t strat_runtime_signals_handler(void) { return (uint64_t)(uintptr_t)strat_signals_handler; }
+
+  """
 }

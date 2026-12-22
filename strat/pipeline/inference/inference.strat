@@ -1,0 +1,125 @@
+use core.identity
+use core.program
+use database
+use declarations.names
+use pipeline.declaration_database
+use pipeline.frontend_database
+use standard.sqlite
+use type_checker.checking
+use type_checker.elaborator
+use type_checker.grant_check
+use type_checker.infer
+use type_checker.inference_diagnostics
+use type_checker.interface_diagnostics
+use type_checker.parsed
+use type_checker.resolve
+use type_checker.visibility
+use type_properties
+use workspace
+
+internal type InferenceDiagnostics(
+  definition_id: identity.DefinitionId,
+  diagnostics: List[inference_diagnostics.InferenceDiagnostic],
+)
+
+fn inference_errors(errors: own List[interface_diagnostics.InterfaceDiagnostic]) -> List[inference_diagnostics.InferenceDiagnostic] {
+  var diagnostics: List[inference_diagnostics.InferenceDiagnostic] = []
+  for error in own errors {
+    mut diagnostics.push(inference_diagnostics.InferenceDiagnostic.Interface(interface_diagnostic: own error))
+  }
+  own diagnostics
+}
+
+type BodyFailure = Diagnostics(errors: List[InferenceDiagnostics]) | Store(error: sqlite.Error)
+
+internal fn check_bodies(
+  store: mut database.Store,
+  prefetched: mut declaration_database.PrefetchedCore,
+  session: workspace.DatabaseSession,
+  inferences: mut infer.InferenceTable,
+  grants: checking.Grants,
+  package_graph: visibility.PackageGraph,
+  file_table: mut parsed.Files,
+  declaration_table: mut names.DeclarationTable,
+  resolutions: resolve.ResolutionTable,
+  definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  definition_ids: List[identity.DefinitionId],
+  report_progress: (fn(String, UInt64, UInt64) uses generic Granted),
+) -> Result[Unit, BodyFailure]
+  uses Panic, RunForever, generic Granted
+{
+  var failures: List[InferenceDiagnostics] = []
+  let missing = definition_ids.filter(fn(id) { inferences.find_annotations(id) is None })
+  if !missing.is_empty() {
+    if elaborator.build_interfaces_into(
+      mut inferences,
+      mut definitions, mut type_facts,
+      file_table, declaration_table, resolutions,
+      definition_ids: missing, checked_ids: [], report_progress: fn(_, _, _) {},
+    ) is Err(errors) {
+      for failure in own errors {
+        mut failures.push(InferenceDiagnostics(
+          definition_id: failure.definition_id,
+          diagnostics: inference_errors(own failure.diagnostics),
+        ))
+      }
+      return Err(BodyFailure.Diagnostics(own failures))
+    }
+  }
+  var scopes: Map[(identity.FileId, Bool), checking.LookupScope] = [:]
+  for index, id in definition_ids.enumerate() {
+    report_progress("checking bodies", index, definition_ids.length())
+    if inferences.find_checked(id) is Some(_) { continue }
+    while true {
+      let declaration = declaration_table.program.read_declaration(id)
+      let key = (declaration.file, declaration.test_only)
+      if !scopes.contains(key) {
+        mut scopes.insert(key, checking.LookupScope.of_file(package_graph, file_table.sources.read_file(declaration.file), declaration.test_only))
+      }
+      var diagnostics: List[inference_diagnostics.InferenceDiagnostic] = []
+      match infer.infer(inferences.read_annotations(id), declaration_table, definitions, type_facts, file_table, resolutions.read_resolved(id), declaration, scopes[key]) {
+        Err(Diagnostics(errors)) => diagnostics = own errors
+        Err(MemberLookup(member)) => {
+          if declaration_database.load_stored_declarations(
+            mut store, mut prefetched, session, mut file_table, mut declaration_table, definition_ids: [member], replaced: [],
+          ) is Err(error) { return Err(BodyFailure.Store(own error)) }
+          if !declaration_table.program.is_declared(member) {
+            mut declaration_table.members.absent.insert(member)
+          }
+          continue
+        }
+        Err(MissingInterfaces(requested)) => {
+          var members: List[identity.DefinitionId] = []
+          for member in requested { mut members.push(member) }
+          if frontend_database.load_dependency_definitions(
+            mut store, mut prefetched, session, mut file_table, mut declaration_table, members, checking_ids: [], mut definitions, mut type_facts,
+          ) is Err(error) {
+            return Err(BodyFailure.Store(own error))
+          }
+          for member in members {
+            if !definitions.is_declared(member) {
+              return Err(BodyFailure.Store(database.corrupt_row_error("Missing interface for resolved declaration")))
+            }
+          }
+          continue
+        }
+        Ok(checked) => {
+          let requirements = grant_check.list_body_grant_requirements(definitions, id, checked.definition)
+          diagnostics = inference_errors(checking.list_missing_grant_diagnostics(grants, declaration_table.program, declaration, requirements))
+          if diagnostics.is_empty() && failures.is_empty() {
+            mut inferences.insert(id, own checked)
+          }
+        }
+      }
+      if !diagnostics.is_empty() {
+        mut failures.push(InferenceDiagnostics(definition_id: id, own diagnostics))
+      }
+      break
+    }
+  }
+  if !definition_ids.is_empty() {
+    report_progress("checking bodies", definition_ids.length(), definition_ids.length())
+  }
+  if failures.is_empty() { Ok(Unit) } else { Err(BodyFailure.Diagnostics(own failures)) }
+}

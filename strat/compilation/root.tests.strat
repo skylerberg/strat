@@ -1,0 +1,169 @@
+use codegen.c_compiler
+use compilation.codegen_database
+use compilation.instantiation_database
+use compilation.proof_database
+use compilation.prover_pass
+use core.identity
+use core.program
+use database
+use diagnostics.locations
+use mir.mir
+use prover
+use prover.ghost
+use prover.solver
+use specialization.instantiation
+use standard.binary
+use standard.files
+use standard.sqlite
+use standard_library.libc
+use support.profile
+use support.x86_64_level
+use type_properties
+use workspace
+
+fn make_fingerprinted_compiler(x86_64: x86_64_level.Level, added_flags: List[String]) -> c_compiler.Compiler {
+  c_compiler.Compiler(
+    command: "clang",
+    identity: "clang version 20.1.0",
+    system: libc.System(os: libc.Os.Linux, architecture: libc.Architecture.X8664),
+    x86_64_level: x86_64,
+    added_flags: copy added_flags,
+    objects_directory: files.Path.new("/cache/objects"),
+    touch_time: None,
+    uses_lld: false,
+  )
+}
+
+test "a compiler's fingerprint changes with its added flags" {
+  let plain = codegen_database.make_compiler_fingerprint(make_fingerprinted_compiler(x86_64: x86_64_level.default, added_flags: []), build_profile: profile.Profile.Development)
+  let flagged = codegen_database.make_compiler_fingerprint(
+    make_fingerprinted_compiler(x86_64: x86_64_level.default, added_flags: ["-DSTRAT_DATABASE_TEST_FLAG=1"]),
+    build_profile: profile.Profile.Development,
+  )
+  assert plain != flagged
+}
+
+test "a compiler's fingerprint changes with its x86-64 level" {
+  let first_level = codegen_database.make_compiler_fingerprint(make_fingerprinted_compiler(x86_64: x86_64_level.Level.V1, added_flags: []), build_profile: profile.Profile.Development)
+  let third_level = codegen_database.make_compiler_fingerprint(make_fingerprinted_compiler(x86_64: x86_64_level.Level.V3, added_flags: []), build_profile: profile.Profile.Development)
+  assert first_level != third_level
+}
+
+test "a stored instantiation closes a cycle through a fresh definition" uses Panic, RunForever {
+  let caller = identity.DefinitionId(high: 0, low: 1)
+  let callee = identity.DefinitionId(high: 0, low: 2)
+  let call = instantiation.Edge(target: callee, grows: false)
+  let recursive = instantiation.Edge(target: caller, grows: true)
+  let graph = instantiation_database.instantiation_closure(
+    stored: [callee: binary.encode([recursive])],
+    roots: [caller],
+    fresh: [caller: [call]],
+  ).expect("load cycle")
+  assert graph.get(caller) == Some([call])
+  assert graph.get(callee) == Some([recursive])
+}
+
+test "an empty fresh instantiation list masks the stored edges" uses Panic, RunForever {
+  let caller = identity.DefinitionId(high: 0, low: 1)
+  let callee = identity.DefinitionId(high: 0, low: 2)
+  let call = instantiation.Edge(target: callee, grows: false)
+  let recursive = instantiation.Edge(target: caller, grows: true)
+  let graph = instantiation_database.instantiation_closure(
+    stored: [callee: binary.encode([recursive])],
+    roots: [caller],
+    fresh: [caller: [call], callee: []],
+  ).expect("load instantiations")
+  assert graph.get(callee) is None
+}
+
+public type PreparedProof(
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  file_table: locations.SourceMap,
+  mir_table: mir.MirTable,
+  closure: ProofClosure,
+  definition_ids: List[identity.DefinitionId],
+)
+
+public fn prepare_proof(
+  core_definitions: own program.Program.Typed,
+  type_facts: own type_properties.Facts,
+  file_table: own locations.SourceMap,
+  mir_table: own mir.MirTable,
+  ownership_facts: own Map[identity.DefinitionId, mir.OwnershipFacts],
+  checked_evaluations: own Evaluations,
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  definition_ids: List[identity.DefinitionId],
+) -> Result[PreparedProof, sqlite.Error]
+  uses Panic, RunForever
+{
+  var proof_core_definitions = own core_definitions
+  var proof_type_facts = own type_facts
+  var proof_file_table = own file_table
+  var proof_mir_table = own mir_table
+  var evaluations = own checked_evaluations
+  let closure = proof_database.prepare_proof_closure_in_database(
+    mut proof_core_definitions, mut proof_type_facts,
+    mut proof_file_table,
+    mut proof_mir_table,
+    own ownership_facts,
+    mut evaluations,
+    mut store,
+    session,
+    root_ids: definition_ids,
+  )?
+  Ok(
+    PreparedProof(
+      core_definitions: own proof_core_definitions, type_facts: own proof_type_facts,
+      file_table: own proof_file_table,
+      mir_table: own proof_mir_table,
+      own closure,
+      definition_ids: copy definition_ids,
+    ),
+  )
+}
+
+public fn prove_prepared(
+  prepared: own PreparedProof,
+  report_progress: (fn(workspace.Progress) uses generic Granted),
+  ghost_programs: own Map[identity.DefinitionId, ghost.GhostProgram],
+) -> Result[Proved, String]
+  uses solver.SolveProof, Panic, RunForever, Tasks, generic Granted
+{
+  var proof_graph = ProofGraph.default()
+  let analysis = prover_pass.prepare_prover(
+    prepared.core_definitions, prepared.type_facts,
+    prepared.mir_table,
+    prepared.closure,
+    prepared.definition_ids,
+    report_progress,
+    ghost_programs: own ghost_programs,
+  )
+  let output = prover_pass.run_prover_pass(
+    own analysis, prepared.core_definitions, prepared.file_table,
+    stored_comparisons: [:],
+    proof_graph: mut proof_graph,
+    needs_reliance: true,
+    stored: None,
+    report_progress: report_progress,
+  )?
+  Ok(Proved(reported: own output.reported, own proof_graph))
+}
+
+public fn analyze_prepared_proof(
+  prepared: view PreparedProof,
+  report_progress: (fn(workspace.Progress) uses generic Granted),
+) -> prover.Session
+  uses Panic, RunForever, generic Granted
+  views prepared
+{
+  prover_pass.prepare_prover(
+    prepared.core_definitions, prepared.type_facts,
+    prepared.mir_table,
+    prepared.closure,
+    prepared.definition_ids,
+    report_progress,
+    ghost_programs: [:],
+  )
+}

@@ -1,0 +1,1535 @@
+use core.identity
+use core.program
+use core.types
+use standard.graph
+use support.language
+
+public fn compute_type_facts(
+  definitions: program.Program.Typed,
+  table: mut Facts,
+  type_ids: List[identity.DefinitionId],
+  report_progress: (fn(String, UInt64, UInt64) uses generic Granted),
+)
+  uses Panic, RunForever, generic Granted
+{
+  if type_ids.is_empty() { return }
+  var type_graph: graph.Graph[identity.DefinitionId] = graph.Graph.new()
+  for definition_id, entry in definitions.definitions {
+    if entry.type_shape() is Some(type_interface) {
+      for field_type_id in list_field_type_definitions(type_interface.shape) {
+        mut type_graph.add_edge(from: definition_id, to: field_type_id)
+      }
+    }
+  }
+  let components = type_graph.strongly_connected_components(type_ids)
+  var unknown_components: List[List[identity.DefinitionId]] = []
+  for component in own components {
+    if component.any(fn(id) { table.find_type_facts(id) is None && definitions.find_type_interface(id) is Some(_) }) {
+      mut unknown_components.push(own component)
+    }
+  }
+  for index, component in unknown_components.enumerate() {
+    let component_interfaces = component.filter_map[TypeInterfaceEntry](fn(id) {
+      let type_interface = definitions.find_type_interface(id)?
+      Some(TypeInterfaceEntry(type_definition: id, type_interface: copy type_interface))
+    })
+    report_progress("computing type facts", index, unknown_components.length())
+    for facts_entry in compute_component_facts(definitions, table, component_interfaces) {
+      mut table.insert_type_facts(facts_entry.type_definition, own facts_entry.facts)
+    }
+  }
+  if !unknown_components.is_empty() {
+    report_progress("computing type facts", unknown_components.length(), unknown_components.length())
+  }
+}
+
+public fn derive(definitions: program.Program.Typed) -> Facts
+  uses Panic, RunForever
+{
+  var type_ids: List[identity.DefinitionId] = []
+  for id, entry in definitions.definitions {
+    if entry.type_shape() is Some(_) { mut type_ids.push(id) }
+  }
+  var facts = Facts.empty()
+  compute_type_facts(definitions, mut facts, type_ids, report_progress: fn(_, _, _) {})
+  own facts
+}
+
+public type Occurrence =
+  | InPlace
+  | Indirect
+  | FunctionParameter
+
+public type Requirement =
+  | Never
+  | Requires(parameters: List[UInt64])
+
+public type Exposure =
+  | Always
+  | IfAny(parameters: List[UInt64])
+
+public type ParameterOccurrence(parameter: UInt64, occurrence: Occurrence)
+
+public type TypeOccurrence(type: types.Type, occurrence: Occurrence)
+
+public type ViewLayout =
+  | Pointer
+  | Header
+  | Wrapper(held: List[Bool])
+
+public type Dependence = Independent | Shared | Exclusive
+
+public type Carrier =
+  | Reference
+  | Function(parameters: List[language.Mode], modifies: Bool, result: Dependence)
+  | Parameter(parameter: identity.GenericParameter)
+  | Unknown
+
+public type Carriers(fixed: List[Carrier], parameters: List[UInt64])
+
+public type FieldProperties(
+  copyable: Requirement,
+  plain: Requirement,
+  carriers: Carriers,
+  holds_mut: Exposure,
+  holds_array: Exposure,
+)
+
+public type TypeFacts(
+  view_layout: ViewLayout,
+  properties: FieldProperties,
+  variants: List[FieldProperties],
+  contains: List[ParameterOccurrence],
+)
+
+fn empty_type_facts() -> TypeFacts
+  cost time O(1)
+{
+  TypeFacts(
+    view_layout: ViewLayout.Pointer,
+    properties: FieldProperties(
+      copyable: Requirement.Requires([]),
+      plain: Requirement.Requires([]),
+      carriers: Carriers(fixed: [], parameters: []),
+      holds_mut: Exposure.IfAny([]),
+      holds_array: Exposure.IfAny([]),
+    ),
+    variants: [],
+    contains: [],
+  )
+}
+
+public type Facts(entries: Map[identity.DefinitionId, TypeFacts])
+
+public fn Facts.empty() -> Facts {
+  Facts(entries: [:])
+}
+
+fn Facts.insert_type_facts(
+  mut self,
+  type_definition: identity.DefinitionId,
+  facts: own TypeFacts,
+)
+  cost time O(1)
+{
+  mut self.entries.insert(type_definition, own facts)
+}
+
+public fn Facts.find_type_facts(self, type_definition: identity.DefinitionId) -> Option[view TypeFacts]
+  cost time O(1)
+{
+  self.entries.get(type_definition)
+}
+
+public fn Facts.read_type_facts(self, type_definition: identity.DefinitionId) -> view TypeFacts
+  uses Panic
+  cost time O(1)
+{
+  self.entries[type_definition]
+}
+
+public fn refinement_base(definitions: program.Program.Typed, value_type: types.Type) -> Option[types.Type]
+  uses Panic
+{
+  if value_type is Declared(definition, arguments, ..)
+    && definitions.find_type_interface(definition) is Some(declared)
+    && declared.shape is Refinement(base)
+  {
+    return Some(types.substitute(types.make_type_substitution(declared.type_generics, arguments), base))
+  }
+  None
+}
+
+public fn project_field(
+  definitions: program.Program.Typed,
+  current: types.Type,
+  field: types.FieldIndex,
+) -> Option[types.Field]
+  uses Panic
+{
+  let receiver = types.strip_view(current)
+  let Declared(definition, arguments) | VariantUnion(definition, arguments, ..) = receiver else { return None }
+  let declared = definitions.find_type_interface(definition)?
+  let member = declared.shape.fields_for(receiver.singleton_variant())?.get(field.index)?
+  let substitution = types.make_type_substitution(declared.type_generics, arguments)
+  Some((copy member) with (type: types.substitute(substitution, member.type)))
+}
+
+public fn list_field_path_names(
+  definitions: program.Program.Typed,
+  root_type: types.Type,
+  field_path: List[types.FieldIndex],
+) -> List[String]
+  uses Panic
+{
+  var current = copy root_type
+  var names_out: List[String] = List.with_capacity(field_path.length())
+  for field in field_path {
+    match project_field(definitions, current, field) {
+      Some(field_info) => {
+        mut names_out.push(own field_info.field_name)
+        current = own field_info.type
+      }
+      None => {
+        mut names_out.push("${field.to_string()}")
+        current = types.Type.Hole
+      }
+    }
+  }
+  names_out
+}
+
+public fn find_fields(
+  definitions: program.Program.Typed,
+  definition: identity.DefinitionId,
+  arguments: List[types.Type],
+  variant: Option[types.VariantIndex],
+) -> Option[List[types.Field]]
+  uses Panic
+{
+  let type_interface = definitions.find_type_interface(definition)?
+  types.instantiate_fields(type_interface.shape, type_interface.type_generics, arguments, variant)
+}
+
+public fn find_variants(
+  definitions: program.Program.Typed,
+  definition: identity.DefinitionId,
+  arguments: List[types.Type],
+) -> Option[List[types.Variant]]
+  uses Panic
+{
+  let type_interface = definitions.find_type_interface(definition)?
+  types.instantiate_variants(type_interface.shape, type_interface.type_generics, arguments)
+}
+
+public fn unwrap_to_non_refinement(
+  definitions: program.Program.Typed,
+  value_type: types.Type,
+) -> types.Type
+  uses Panic, RunForever
+{
+  let has_view = value_type is View(_)
+  let has_mut = value_type is Mut(_)
+  var current = copy types.strip_wrappers(value_type)
+  while true {
+    match refinement_base(definitions, current) {
+      Some(base) => {
+        current = own base
+      }
+      None => break
+    }
+  }
+  if has_mut {
+    types.make_mut(current)
+  } else if has_view {
+    types.make_view(current)
+  } else {
+    current
+  }
+}
+
+public type Bounds(
+  by_parameter: Map[identity.GenericParameter, List[language.Bound]],
+  refinements: types.Substitution,
+)
+
+public fn Bounds.refine(mut self, parameter: identity.GenericParameter, value: types.Type) {
+  self.refinements = types.bind_argument(parameter, types.Argument.Type(copy value), copy self.refinements)
+}
+
+public type Decision =
+  | Holds
+  | Fails
+  | DependsOn(open_type: types.Type)
+
+type TypeInterfaceEntry(
+  type_definition: identity.DefinitionId,
+  type_interface: types.TypeInterface,
+)
+
+type TypeFactsEntry(
+  type_definition: identity.DefinitionId,
+  facts: TypeFacts,
+)
+
+type LeafCondition[Item] =
+  | Satisfied
+  | Unsatisfied
+  | Depends(item: Item)
+
+public fn list_implied_bounds(bound: language.Bound) -> List[language.Bound] {
+  match bound {
+    Ordered | Hash => [copy bound, language.Bound.Equal]
+    Constructible => [copy bound, language.Bound.Decomposable]
+    Plain => [copy bound, language.Bound.Copyable]
+    FixedWidthInteger | SignedInteger | UnsignedInteger | FloatingPoint => {
+      var implied = [copy bound]
+      if bound is SignedInteger | UnsignedInteger {
+        mut implied.push(language.Bound.FixedWidthInteger)
+      }
+      mut implied.append([
+        language.Bound.Ordered,
+        language.Bound.Equal,
+        language.Bound.Hash,
+        language.Bound.Plain,
+        language.Bound.Copyable,
+      ])
+      if !(bound is FloatingPoint) {
+        mut implied.push(language.Bound.Storable)
+      }
+      own implied
+    }
+    _ => [copy bound]
+  }
+}
+
+public fn Bounds.none() -> Bounds
+  cost time O(1)
+{
+  Bounds(by_parameter: Map.with_capacity(0), refinements: types.Substitution.default())
+}
+
+public fn effective_bounds(definitions: program.Program.Typed, definition: identity.DefinitionId) -> Bounds
+  uses Panic
+{
+  var constraints = Bounds.none()
+  if definitions.find_type_interface(definition) is Some(record) {
+    mut constraints.declare(record.type_generics)
+  } else if definitions.find_signature(definition) is Some(signature) {
+    mut constraints.declare(signature.generics)
+  } else if definitions.find_provider_interface(definition) is Some(provider) {
+    mut constraints.declare(provider.provider_generics)
+  }
+  own constraints
+}
+
+internal fn Bounds.declare(mut self, generics: List[types.Generic]) {
+  for generic in generics {
+    for bound in generic.bounds {
+      mut self.include(generic.generic, bound)
+    }
+  }
+}
+
+internal fn Bounds.include(mut self, parameter: identity.GenericParameter, bound: language.Bound) {
+  mut self.by_parameter.get_or_insert(parameter, default: []).append(list_implied_bounds(bound))
+}
+
+public fn Bounds.close(generics: List[types.Generic]) -> Bounds {
+  var declared = Bounds.none()
+  mut declared.declare(generics)
+  own declared
+}
+
+public fn Bounds.with_fallback(self, fallback: Bounds) -> Bounds {
+  var combined = copy fallback.by_parameter
+  for parameter, bounds in self.by_parameter {
+    mut combined.insert(parameter, copy bounds)
+  }
+  Bounds(by_parameter: own combined, refinements: types.combine_substitutions(self.refinements, fallback.refinements))
+}
+
+public fn Bounds.list(self, parameter: identity.GenericParameter) -> view List[language.Bound] {
+  match self.by_parameter.get(parameter) {
+    Some(bounds) => bounds
+    None => []
+  }
+}
+
+public fn compose_occurrences(outer: Occurrence, inner: Occurrence) -> Occurrence
+  cost time O(1)
+{
+  match outer, inner {
+    FunctionParameter, _ => Occurrence.FunctionParameter
+    _, FunctionParameter => Occurrence.FunctionParameter
+    InPlace, InPlace => Occurrence.InPlace
+    _, _ => Occurrence.Indirect
+  }
+}
+
+fn to_requirement(parameters_option: Option[List[UInt64]]) -> Requirement {
+  match parameters_option {
+    None => Requirement.Never
+    Some(parameters) => Requirement.Requires(parameters: copy parameters)
+  }
+}
+
+fn to_exposure(parameters_option: Option[List[UInt64]]) -> Exposure {
+  match parameters_option {
+    None => Exposure.Always
+    Some(parameters) => Exposure.IfAny(parameters: copy parameters)
+  }
+}
+
+fn read_facts(
+  table: view Facts,
+  assumed: view Map[identity.DefinitionId, TypeFacts],
+  definition: identity.DefinitionId,
+) -> view TypeFacts
+  uses Panic
+  cost time O(1)
+{
+  match assumed.get(definition) {
+    Some(facts) => facts
+    None => table.read_type_facts(definition)
+  }
+}
+
+fn find_stored_conditions(facts: view FieldProperties, property: types.Property) -> Option[view List[UInt64]]
+  views facts
+  cost time O(1)
+{
+  match property {
+    Copyable => match facts.copyable {
+      Never => None
+      Requires(parameters) => Some(parameters)
+    }
+    Plain => match facts.plain {
+      Never => None
+      Requires(parameters) => Some(parameters)
+    }
+    View => if facts.carriers.fixed.is_empty() { Some(facts.carriers.parameters) } else { None }
+    HoldsMut => match facts.holds_mut {
+      Always => None
+      IfAny(parameters) => Some(parameters)
+    }
+    HoldsArray => match facts.holds_array {
+      Always => None
+      IfAny(parameters) => Some(parameters)
+    }
+  }
+}
+
+fn find_generic_index(type_generics: List[types.Generic], parameter: identity.GenericParameter) -> UInt64
+  uses Panic
+{
+  for index in 0..type_generics.length() {
+    if type_generics[index].generic == parameter {
+      return index
+    }
+  }
+  Panic.crash("generic parameter is missing from its type generics")
+}
+
+fn visit_property_conditions[Item: Storable](
+  table: Facts,
+  assumed: Map[identity.DefinitionId, TypeFacts],
+  on_open: (fn(types.Type) -> LeafCondition[Item] uses generic Granted),
+  on_parameter: (fn(identity.GenericParameter) -> LeafCondition[Item] uses generic Granted),
+  property: types.Property,
+  type_value: types.Type,
+  collected: mut List[Item],
+) -> Bool
+  uses Panic, generic Granted
+{
+  match type_value {
+    Never | Integer => true
+    Hole => match on_open(type_value) {
+      Satisfied => true
+      Unsatisfied => false
+      Depends(item) => {
+        mut collected.push(own item)
+        true
+      }
+    }
+    Function(_) => match property {
+      View => false
+      Copyable | Plain | HoldsMut | HoldsArray => true
+    }
+    AnonymousTuple(elements) => {
+      for element in elements {
+        if !visit_property_conditions(
+          table,
+          assumed,
+          on_open,
+          on_parameter,
+          property,
+          type_value: element,
+          collected: mut collected,
+        ) {
+          return false
+        }
+      }
+      true
+    }
+    GenericParameter(parameter) => match on_parameter(parameter) {
+      Satisfied => true
+      Unsatisfied => false
+      Depends(item) => {
+        mut collected.push(own item)
+        true
+      }
+    }
+    Primitive(Handle) => match property {
+      Copyable | Plain => false
+      View | HoldsMut | HoldsArray => true
+    }
+    Primitive(_) => true
+    Storage(element) => match property {
+      Plain => false
+      HoldsArray => true
+      Copyable | View | HoldsMut =>
+        visit_property_conditions(
+          table,
+          assumed,
+          on_open,
+          on_parameter,
+          property,
+          type_value: element,
+          collected: mut collected,
+        )
+    }
+    Array(element, ..) => match property {
+      HoldsArray => false
+      Copyable | Plain | View | HoldsMut =>
+        visit_property_conditions(
+          table,
+          assumed,
+          on_open,
+          on_parameter,
+          property,
+          type_value: element,
+          collected: mut collected,
+        )
+    }
+    Shared(element) => match property {
+      Copyable | HoldsArray => true
+      Plain => false
+      View | HoldsMut =>
+        visit_property_conditions(
+          table,
+          assumed,
+          on_open,
+          on_parameter,
+          property,
+          type_value: element,
+          collected: mut collected,
+        )
+    }
+    View(_) => match property {
+      View => false
+      Copyable | Plain | HoldsMut | HoldsArray => true
+    }
+    Mut(inner) => match property {
+      Copyable | Plain | HoldsMut => false
+      HoldsArray => true
+      View =>
+        visit_property_conditions(
+          table,
+          assumed,
+          on_open,
+          on_parameter,
+          property,
+          type_value: inner,
+          collected: mut collected,
+        )
+    }
+    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
+      let facts = read_facts(table, assumed, definition)
+      let properties = facts.fields_of(type_value)
+      let Some(parameters) = find_stored_conditions(properties, property) else {
+        return false
+      }
+      for parameter_index in parameters {
+        if parameter_index >= arguments.length() {
+          Panic.crash(
+            "type facts parameter index ${parameter_index} is out of bounds for ${arguments.length()} arguments",
+          )
+        }
+        if !visit_property_conditions(
+          table,
+          assumed,
+          on_open,
+          on_parameter,
+          property,
+          type_value: arguments[parameter_index],
+          collected: mut collected,
+        ) {
+          return false
+        }
+      }
+      true
+    }
+  }
+}
+
+fn visit_contents(
+  definitions: program.Program.Typed,
+  table: Facts,
+  assumed: Map[identity.DefinitionId, TypeFacts],
+  occurrence: Occurrence,
+  type_value: types.Type,
+  contained: mut List[TypeOccurrence],
+)
+  uses Panic
+{
+  match type_value {
+    GenericParameter(_) =>
+      mut contained.push(TypeOccurrence(type: copy type_value, occurrence))
+    AnonymousTuple(elements) => {
+      for element in elements {
+        visit_contents(
+          definitions, table,
+          assumed,
+          compose_occurrences(occurrence, Occurrence.InPlace),
+          element,
+          mut contained,
+        )
+      }
+    }
+    Function(function_type) => {
+      let parameter_step = if types.terminates(function_type.uses) {
+        Occurrence.FunctionParameter
+      } else {
+        Occurrence.Indirect
+      }
+      for parameter in function_type.parameters {
+        visit_contents(
+          definitions, table,
+          assumed,
+          compose_occurrences(occurrence, parameter_step),
+          parameter.type,
+          mut contained,
+        )
+      }
+      visit_contents(
+        definitions, table,
+        assumed,
+        compose_occurrences(occurrence, Occurrence.Indirect),
+        function_type.return_type,
+        mut contained,
+      )
+    }
+    Array(element, ..) => {
+      visit_contents(
+        definitions, table,
+        assumed,
+        compose_occurrences(occurrence, Occurrence.InPlace),
+        element,
+        mut contained,
+      )
+    }
+    Storage(element) | Shared(element) | View(inner: element) | Mut(inner: element) => {
+      visit_contents(
+        definitions, table,
+        assumed,
+        compose_occurrences(occurrence, Occurrence.Indirect),
+        element,
+        mut contained,
+      )
+    }
+    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
+      mut contained.push(TypeOccurrence(type: copy type_value, occurrence))
+      match definitions.find_type_interface(definition) {
+        Some(type_interface) => match type_interface.shape {
+          Record(..) | Refinement(_) | Sum(_) => {
+            let facts = read_facts(table, assumed, definition)
+            for entry in facts.contains {
+              if entry.parameter >= arguments.length() {
+                Panic.crash(
+                  "type facts parameter index ${entry.parameter} is out of bounds for ${arguments.length()} arguments",
+                )
+              }
+              visit_contents(
+                definitions, table,
+                assumed,
+                compose_occurrences(occurrence, entry.occurrence),
+                arguments[entry.parameter],
+                mut contained,
+              )
+            }
+          }
+          TodoType => {
+            for argument in arguments {
+              visit_contents(
+                definitions, table,
+                assumed,
+                compose_occurrences(occurrence, Occurrence.Indirect),
+                argument,
+                mut contained,
+              )
+            }
+          }
+        }
+        None => {}
+      }
+    }
+    Primitive(_) | Never | Integer => {}
+    Hole =>
+      Panic.crash("Cannot enumerate the contents of an inference variable")
+  }
+}
+
+fn walk_contents(
+  definitions: program.Program.Typed,
+  table: Facts,
+  assumed: Map[identity.DefinitionId, TypeFacts],
+  type_value: types.Type,
+) -> List[TypeOccurrence]
+  uses Panic
+{
+  var contained: List[TypeOccurrence] = []
+  visit_contents(
+    definitions, table,
+    assumed,
+    occurrence: Occurrence.InPlace,
+    type_value: type_value,
+    contained: mut contained,
+  )
+  contained
+}
+
+fn find_property_conditions(
+  table: Facts,
+  assumed: Map[identity.DefinitionId, TypeFacts],
+  type_generics: List[types.Generic],
+  property: types.Property,
+  type_list: List[types.Type],
+) -> Option[List[UInt64]]
+  uses Panic
+{
+  var collected: List[UInt64] = []
+  for item in type_list {
+    if !visit_property_conditions[UInt64](
+      table,
+      assumed,
+      on_open: fn(_) {
+        Panic.crash("Unexpected open type in a type definition")
+      },
+      on_parameter: fn(parameter) {
+        LeafCondition.Depends(item: find_generic_index(type_generics, parameter))
+      },
+      property: property,
+      type_value: item,
+      collected: mut collected,
+    ) {
+      return None
+    }
+  }
+  mut collected.sort_unique()
+  Some(own collected)
+}
+
+fn collect_contained_parameters(
+  definitions: program.Program.Typed,
+  table: Facts,
+  assumed: Map[identity.DefinitionId, TypeFacts],
+  type_generics: List[types.Generic],
+  field_type: types.Type,
+  field_step: Occurrence,
+  contains: mut List[ParameterOccurrence],
+)
+  uses Panic
+{
+  for entry in walk_contents(definitions, table, assumed, type_value: field_type) {
+    if entry.type is GenericParameter(parameter) {
+      mut contains.push(
+        ParameterOccurrence(
+          parameter: find_generic_index(type_generics, parameter),
+          occurrence: compose_occurrences(field_step, entry.occurrence),
+        ),
+      )
+    }
+  }
+}
+
+fn matches_view_layout(
+  table: Facts,
+  assumed: Map[identity.DefinitionId, TypeFacts],
+  field: types.Type,
+) -> Bool
+  uses Panic
+{
+  if field is Storage(_) | View(_) { return true }
+  if field is Declared(definition, arguments) | VariantUnion(definition, arguments, ..) {
+    match read_facts(table, assumed, definition).view_layout {
+      Header => return true
+      Wrapper(held) => {
+        if held.length() != arguments.length() { return false }
+        for index in 0..arguments.length() {
+          if held[index] && !matches_view_layout(table, assumed, arguments[index]) {
+            return false
+          }
+        }
+        return true
+      }
+      Pointer => {}
+    }
+  }
+  var ignored: List[Unit] = []
+  for property in [types.Property.Plain, types.Property.HoldsArray] {
+    if !visit_property_conditions[Unit](
+      table, assumed,
+      on_open: fn(_) { LeafCondition.Unsatisfied },
+      on_parameter: fn(_) { LeafCondition.Unsatisfied },
+      property, type_value: field, collected: mut ignored,
+    ) {
+      return false
+    }
+  }
+  true
+}
+
+fn infer_view_layout(
+  table: Facts,
+  assumed: Map[identity.DefinitionId, TypeFacts],
+  declaration: types.TypeInterface,
+  fields: List[types.Type],
+  plain: Requirement,
+  holds_array: Exposure,
+  allocates: Bool,
+) -> ViewLayout
+  uses Panic
+{
+  if allocates || holds_array is Always { return ViewLayout.Pointer }
+  if fields.any(fn(field) { field is GenericParameter(_) }) {
+    if plain is Never || fields.any(fn(field) {
+      !(field is GenericParameter(_)) && types.type_exists(fn(part) { part is GenericParameter(_) }, field)
+    }) {
+      return ViewLayout.Pointer
+    }
+    let held = declaration.type_generics.map(fn(parameter) {
+      fields.contains(types.Type.GenericParameter(parameter.generic))
+    })
+    return ViewLayout.Wrapper(own held)
+  }
+  if plain is Never && fields.all(fn(field) { matches_view_layout(table, assumed, field) }) {
+    return ViewLayout.Header
+  }
+  ViewLayout.Pointer
+}
+
+fn TypeFacts.fields_of(self, value: types.Type) -> view FieldProperties
+  views self
+{
+  if value.singleton_variant() is Some(member) && member.index < self.variants.length() {
+    self.variants[member.index]
+  } else { self.properties }
+}
+
+fn capture_result(table: Facts, assumed: Map[identity.DefinitionId, TypeFacts], signature: types.FunctionType) -> Dependence
+  uses Panic
+{
+  if signature.views is Some(_) { return Dependence.Independent }
+  for property in [types.Property.HoldsMut, types.Property.View] {
+    var ignored: List[Unit] = []
+    if !visit_property_conditions[Unit](
+      table, assumed,
+      on_open: fn(_) { LeafCondition.Unsatisfied },
+      on_parameter: fn(_) { LeafCondition.Unsatisfied },
+      property, type_value: signature.return_type, collected: mut ignored,
+    ) {
+      return if property is HoldsMut { Dependence.Exclusive } else { Dependence.Shared }
+    }
+  }
+  Dependence.Independent
+}
+
+fn collect_carriers(
+  table: Facts, assumed: Map[identity.DefinitionId, TypeFacts], value: types.Type, carriers: mut List[Carrier],
+) uses Panic {
+  match value {
+    Primitive(_) | Integer | Never => {}
+    Hole => mut carriers.push(Carrier.Unknown)
+    GenericParameter(parameter) => mut carriers.push(Carrier.Parameter(parameter))
+    Function(signature) => mut carriers.push(Carrier.Function(
+      parameters: signature.parameters.map(fn(parameter) { parameter.mode }),
+      modifies: signature.may_modify_captures, result: capture_result(table, assumed, signature),
+    ))
+    View(inner) => {
+      mut carriers.push(Carrier.Reference)
+      collect_carriers(table, assumed, inner, mut carriers)
+    }
+    Array(element, ..) | Storage(element) | Shared(element) | Mut(inner: element) =>
+      collect_carriers(table, assumed, element, mut carriers)
+    AnonymousTuple(elements) => for element in elements {
+      collect_carriers(table, assumed, element, mut carriers)
+    }
+    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
+      let members = read_facts(table, assumed, definition).fields_of(value).carriers
+      mut carriers.append_items(members.fixed)
+      for index in members.parameters {
+        let Some(argument) = arguments.get(index) else {
+          mut carriers.push(Carrier.Unknown)
+          continue
+        }
+        collect_carriers(table, assumed, argument, mut carriers)
+      }
+    }
+  }
+}
+
+fn field_carriers(
+  table: Facts, assumed: Map[identity.DefinitionId, TypeFacts], generics: List[types.Generic], fields: List[types.Type],
+) -> Carriers uses Panic {
+  var dependencies: List[Carrier] = []
+  for field in fields { collect_carriers(table, assumed, field, mut dependencies) }
+  mut dependencies.sort_unique()
+  var fixed: List[Carrier] = []
+  var parameters: List[UInt64] = []
+  for dependency in own dependencies {
+    if dependency is Parameter(parameter) { mut parameters.push(find_generic_index(generics, parameter)) }
+    else { mut fixed.push(own dependency) }
+  }
+  mut parameters.sort_unique()
+  Carriers(own fixed, own parameters)
+}
+
+public fn may_be_slice(inner: types.Type) -> Bool {
+  (inner.collection() is Some(List(..))) || inner is GenericParameter(_) | Hole
+}
+
+public fn carriers(table: Facts, value: types.Type) -> List[Carrier] uses Panic {
+  var dependencies: List[Carrier] = []
+  collect_carriers(table, [:], value, mut dependencies)
+  mut dependencies.sort_unique()
+  own dependencies
+}
+
+public fn may_transfer(destination: List[Carrier], source: Carrier) -> Bool {
+  match source {
+    Unknown | Reference | Parameter(_) | Function(result: Shared | Exclusive, ..) => !destination.is_empty()
+    Function(parameters, ..) => destination.any(fn(target) {
+      target is Unknown || (target is Function(parameters: modes, ..) && modes == parameters)
+    })
+  }
+}
+
+public fn mutation(carriers: List[Carrier]) -> Option[Dependence] {
+  var dependence: Option[Dependence] = None
+  for carrier in carriers {
+    match carrier {
+      Unknown | Function(modifies: true, result: Exclusive, ..) => return Some(Dependence.Exclusive)
+      Function(modifies: true, result: Shared, ..) => dependence = Some(Dependence.Shared)
+      Function(modifies: true, ..) if dependence is None => dependence = Some(Dependence.Independent)
+      _ => {}
+    }
+  }
+  dependence
+}
+
+public fn may_invoke_mut(carriers: List[Carrier]) -> Bool {
+  mutation(carriers) is Some(_)
+}
+
+fn field_properties(
+  table: Facts,
+  assumed: Map[identity.DefinitionId, TypeFacts],
+  type_generics: List[types.Generic],
+  field_types: List[types.Type],
+  requires_ownership: Bool,
+) -> FieldProperties
+  uses Panic
+{
+  let copyable = to_requirement(find_property_conditions(table, assumed, type_generics, types.Property.Copyable, field_types))
+  let plain = if requires_ownership {
+    Requirement.Never
+  } else {
+    to_requirement(find_property_conditions(table, assumed, type_generics, types.Property.Plain, field_types))
+  }
+  let carriers = field_carriers(table, assumed, type_generics, field_types)
+  let holds_mut = to_exposure(
+    find_property_conditions(table, assumed, type_generics, property: types.Property.HoldsMut, type_list: field_types),
+  )
+  let holds_array = to_exposure(
+    find_property_conditions(
+      table,
+      assumed,
+      type_generics,
+      property: types.Property.HoldsArray,
+      type_list: field_types,
+    ),
+  )
+  FieldProperties(own copyable, own plain, own carriers, own holds_mut, own holds_array)
+}
+
+fn compute_facts(
+  definitions: program.Program.Typed,
+  table: Facts,
+  assumed: Map[identity.DefinitionId, TypeFacts],
+  type_interface: types.TypeInterface,
+) -> TypeFacts
+  uses Panic
+{
+  let allocates = type_interface.shape is Sum(variants) && variants.any(fn(variant) { variant.allocates() })
+  let field_types = types.list_field_types(type_interface.shape, runtime_only: true)
+  let type_generics = type_interface.type_generics
+  match type_interface.shape {
+    TodoType =>
+      TypeFacts(
+        view_layout: ViewLayout.Pointer,
+        properties: FieldProperties(
+          copyable: Requirement.Never,
+          plain: Requirement.Never,
+          carriers: Carriers(fixed: [Carrier.Unknown], parameters: []),
+          holds_mut: Exposure.IfAny([]),
+          holds_array: Exposure.IfAny([]),
+        ),
+        variants: [],
+        contains: [],
+      )
+    Record(..) | Refinement(_) | Sum(_) => {
+      let properties = field_properties(table, assumed, type_generics, field_types, allocates || type_interface.declares_potential)
+      var variants: List[FieldProperties] = []
+      if type_interface.shape is Sum(members) {
+        for member in members {
+          var payload: List[types.Type] = []
+          if member.fields is Some(fields) {
+            for field in fields {
+              if !field.is_proof { mut payload.push(copy field.type) }
+            }
+          }
+          mut variants.push(field_properties(table, assumed, type_generics, payload, member.allocates() || type_interface.declares_potential))
+        }
+      }
+      var contains: List[ParameterOccurrence] = []
+      match type_interface.shape {
+        Refinement(base) => collect_contained_parameters(definitions, table, assumed, type_generics, base, Occurrence.InPlace, mut contains)
+        Record(..) | Sum(_) => for field in type_interface.shape.list_fields(runtime_only: true) {
+          let field_step = if field.variant is Some(variant) && variant.is_indirect {
+            Occurrence.Indirect
+          } else {
+            Occurrence.InPlace
+          }
+          collect_contained_parameters(definitions, table, assumed, type_generics, field.field.type, field_step, mut contains)
+        }
+        TodoType => {}
+      }
+      mut contains.sort_unique()
+      TypeFacts(
+        view_layout: infer_view_layout(table, assumed, declaration: type_interface, fields: field_types, plain: properties.plain, holds_array: properties.holds_array, allocates),
+        properties: own properties,
+        variants: own variants,
+        contains: own contains,
+      )
+    }
+  }
+}
+
+public fn list_named_definitions(type_value: types.Type) -> List[identity.DefinitionId] {
+  var definitions: List[identity.DefinitionId] = []
+  collect_mentioned_definitions(type_value, mut definitions)
+  own definitions
+}
+
+public fn list_field_type_definitions(shape: types.Shape) -> List[identity.DefinitionId] {
+  var definitions: List[identity.DefinitionId] = []
+  for field_type in types.list_field_types(shape, runtime_only: false) {
+    collect_mentioned_definitions(field_type, mut definitions)
+  }
+  own definitions
+}
+
+fn compute_component_facts(
+  definitions: program.Program.Typed,
+  table: Facts,
+  interfaces: List[TypeInterfaceEntry],
+) -> List[TypeFactsEntry]
+  uses Panic, RunForever
+{
+  var assumed: Map[identity.DefinitionId, TypeFacts] = Map.with_capacity(interfaces.length())
+  for entry in interfaces {
+    mut assumed.insert(
+      entry.type_definition,
+      empty_type_facts(),
+    )
+  }
+  while true {
+    var next: Map[identity.DefinitionId, TypeFacts] = Map.with_capacity(interfaces.length())
+    var changed = false
+    for entry in interfaces {
+      let computed = compute_facts(
+        definitions, table,
+        assumed,
+        type_interface: entry.type_interface,
+      )
+      match assumed.get(entry.type_definition) {
+        Some(previous) => if previous != computed {
+          changed = true
+        }
+        None => changed = true
+      }
+      mut next.insert(entry.type_definition, own computed)
+    }
+    assumed = own next
+    if !changed {
+      break
+    }
+  }
+  interfaces.map(fn(entry) {
+    TypeFactsEntry(type_definition: entry.type_definition, facts: copy assumed[entry.type_definition])
+  })
+}
+
+fn compute_decision(is_conjunction: Bool, is_conditional: Bool, open_types: List[types.Type]) -> Decision {
+  if !is_conditional {
+    if is_conjunction {
+      Decision.Fails
+    } else {
+      Decision.Holds
+    }
+  } else if open_types.is_empty() {
+    if is_conjunction {
+      Decision.Holds
+    } else {
+      Decision.Fails
+    }
+  } else {
+    Decision.DependsOn(open_type: copy open_types[0])
+  }
+}
+
+fn normalize_for_property(
+  property: types.Property,
+  table: Facts,
+  bounds: Bounds,
+  type_value: types.Type,
+) -> types.Type
+  uses Panic
+{
+  match property {
+    View => normalize(table, bounds, type_value)
+    Copyable | Plain | HoldsMut | HoldsArray => copy type_value
+  }
+}
+
+fn decide_property_normalized(
+  property: types.Property,
+  table: Facts,
+  bounds: Bounds,
+  type_value: types.Type,
+) -> Decision
+  uses Panic
+{
+  var open_types: List[types.Type] = []
+  let is_conditional = visit_property_conditions(
+    table,
+    assumed: [:],
+    on_open: fn(open_type) { LeafCondition.Depends(item: copy open_type) },
+    on_parameter: fn(parameter) {
+      let adds_nothing = match property {
+        Copyable =>
+          bounds.list(parameter).contains(language.Bound.Copyable)
+            || bounds.list(parameter).contains(language.Bound.Plain)
+        Plain =>
+          bounds.list(parameter).contains(language.Bound.Plain)
+        View | HoldsMut => true
+        HoldsArray => false
+      }
+      if adds_nothing {
+        LeafCondition.Satisfied
+      } else {
+        LeafCondition.Unsatisfied
+      }
+    },
+    property: property,
+    type_value: type_value,
+    collected: mut open_types,
+  )
+  let is_conjunction = match property {
+    Copyable | Plain => true
+    View | HoldsMut | HoldsArray => false
+  }
+  compute_decision(is_conjunction, is_conditional, open_types)
+}
+
+public fn decide_property(
+  property: types.Property,
+  table: Facts,
+  bounds: Bounds,
+  type_value: types.Type,
+) -> Decision
+  uses Panic
+{
+  let normalized = normalize_for_property(property, table, bounds, type_value)
+  decide_property_normalized(property, table, bounds, type_value: normalized)
+}
+
+fn decide_storable_property(
+  property: types.Property,
+  table: Facts,
+  bounds: Bounds,
+  type_value: types.Type,
+) -> Decision
+  uses Panic
+{
+  let normalized = normalize_for_property(property, table, bounds, type_value)
+  var open_types: List[types.Type] = []
+  let is_conditional = visit_property_conditions(
+    table,
+    assumed: [:],
+    on_open: fn(open_type) { LeafCondition.Depends(item: copy open_type) },
+    on_parameter: fn(parameter) {
+      if bounds.list(parameter).contains(language.Bound.Storable) {
+        LeafCondition.Satisfied
+      } else {
+        LeafCondition.Unsatisfied
+      }
+    },
+    property: property,
+    type_value: normalized,
+    collected: mut open_types,
+  )
+  compute_decision(is_conjunction: true, is_conditional, open_types)
+}
+
+public fn decide_storable(
+  table: Facts,
+  bounds: Bounds,
+  type_value: types.Type,
+) -> Decision
+  uses Panic
+{
+  match decide_storable_property(types.Property.View, table, bounds, type_value) {
+    Holds => decide_storable_property(types.Property.HoldsMut, table, bounds, type_value)
+    Fails => Decision.Fails
+    DependsOn(open_type) => Decision.DependsOn(own open_type)
+  }
+}
+
+fn has_property(
+  property: types.Property,
+  table: Facts,
+  bounds: Bounds,
+  type_value: types.Type,
+) -> Bool
+  uses Panic
+{
+  match decide_property(property, table, bounds, type_value) {
+    Holds => true
+    Fails => false
+    DependsOn(_) => Panic.crash("A type property depends on an unresolved type")
+  }
+}
+
+public fn is_copyable(
+  table: Facts,
+  bounds: Bounds,
+  type_value: types.Type,
+) -> Bool
+  uses Panic
+{
+  has_property(types.Property.Copyable, table, bounds, type_value)
+}
+
+public fn is_plain(
+  table: Facts,
+  bounds: Bounds,
+  type_value: types.Type,
+) -> Bool
+  uses Panic
+{
+  has_property(types.Property.Plain, table, bounds, type_value)
+}
+
+public fn is_view(
+  table: Facts,
+  bounds: Bounds,
+  type_value: types.Type,
+) -> Bool
+  uses Panic
+{
+  has_property(types.Property.View, table, bounds, type_value)
+}
+
+public fn may_be_view(
+  table: Facts,
+  bounds: Bounds,
+  type_value: types.Type,
+) -> Bool
+  uses Panic
+{
+  decide_storable_property(types.Property.View, table, bounds, type_value) is Fails
+}
+
+public fn holds_mut(
+  table: Facts,
+  bounds: Bounds,
+  type_value: types.Type,
+) -> Bool
+  uses Panic
+{
+  decide_property(types.Property.HoldsMut, table, bounds, type_value) is Holds
+}
+
+fn visit_invalid_mut_container(
+  definitions: program.Program.Typed,
+  table: Facts,
+  bounds: Bounds,
+  visited: mut Set[types.Type],
+  raw_type: types.Type,
+) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  let type_value = normalize(table, bounds, raw_type)
+  if !(decide_property(types.Property.HoldsMut, table, bounds, type_value) is Holds) {
+    return None
+  }
+  match type_value {
+    AnonymousTuple(elements) => {
+      for element in elements {
+        if visit_invalid_mut_container(definitions, table, bounds, mut visited, element) is Some(invalid) {
+          return Some(own invalid)
+        }
+      }
+      None
+    }
+    Storage(element) | Array(element, ..) | Shared(element) =>
+      if decide_property(types.Property.HoldsMut, table, bounds, element) is Holds {
+        Some(copy type_value)
+      } else {
+        None
+      }
+    View(inner) | Mut(inner) =>
+      visit_invalid_mut_container(definitions, table, bounds, mut visited, inner)
+    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
+      if visited.contains(type_value) {
+        return None
+      }
+      mut visited.insert(copy type_value)
+      let facts = table.read_type_facts(definition)
+      for entry in facts.contains {
+        if entry.occurrence is Indirect {
+          if entry.parameter >= arguments.length() {
+            Panic.crash(
+              "type facts parameter index ${entry.parameter} is out of bounds for ${arguments.length()} arguments",
+            )
+          }
+          if decide_property(types.Property.HoldsMut, table, bounds, arguments[entry.parameter]) is Holds {
+            return Some(copy type_value)
+          }
+        }
+      }
+      for argument in arguments {
+        if visit_invalid_mut_container(definitions, table, bounds, mut visited, argument) is Some(invalid) {
+          return Some(own invalid)
+        }
+      }
+      match definitions.find_type_interface(definition) {
+        Some(type_interface) if type_interface.shape is Record(..) | Refinement(_) | Sum(_) => {
+          for field_type in types.list_instance_field_types(type_interface, arguments) {
+            if visit_invalid_mut_container(definitions, table, bounds, mut visited, field_type) is Some(invalid) {
+              return Some(own invalid)
+            }
+          }
+          None
+        }
+        _ => None
+      }
+    }
+    Primitive(_) | Function(_) | GenericParameter(_) | Never | Integer | Hole => None
+  }
+}
+
+public fn find_invalid_mut_container(
+  definitions: program.Program.Typed,
+  table: Facts,
+  bounds: Bounds,
+  type_value: types.Type,
+) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  if !holds_mut(table, bounds, type_value) {
+    return None
+  }
+  var visited: Set[types.Type] = Set.with_capacity(4)
+  visit_invalid_mut_container(definitions, table, bounds, mut visited, raw_type: type_value)
+}
+
+public fn holds_array(table: Facts, type_value: types.Type) -> Bool
+  uses Panic
+{
+  var ignored: List[Unit] = []
+  !visit_property_conditions[Unit](
+    table,
+    assumed: [:],
+    on_open: fn(_) { LeafCondition.Satisfied },
+    on_parameter: fn(_) { LeafCondition.Unsatisfied },
+    property: types.Property.HoldsArray,
+    type_value: type_value,
+    collected: mut ignored,
+  )
+}
+
+public fn collect_contents(
+  definitions: program.Program.Typed,
+  table: Facts,
+  bounds: Bounds,
+  type_value: types.Type,
+) -> List[TypeOccurrence]
+  uses Panic
+{
+  let normalized = normalize(table, bounds, type_value)
+  walk_contents(
+    definitions, table,
+    assumed: [:],
+    type_value: normalized,
+  )
+}
+
+public fn collect_mentioned_definitions(type_value: types.Type, collected: mut List[identity.DefinitionId]) {
+  types.walk_type(type_value, fn(part) modifies collected {
+    if part is Type(Declared(definition, ..) | VariantUnion(definition, ..)) {
+      mut collected.push(definition)
+    }
+    types.Descent.VisitParts
+  })
+}
+
+fn find_wrapper_held_arguments(
+  table: Facts,
+  definition: identity.DefinitionId,
+  arguments: List[types.Type],
+) -> Option[view List[Bool]]
+  views table
+  ensures match result {
+    Some(held) => held.length() == arguments.length()
+    None => true
+  }
+{
+  let Wrapper(held) = table.find_type_facts(definition)?.view_layout else { return None }
+  if held.length() == arguments.length() { Some(held) } else { None }
+}
+
+public fn find_owned_of_view(table: Facts, value_type: types.Type) -> types.Type {
+  match value_type {
+    View(inner) => copy inner
+    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
+      let Some(held) = find_wrapper_held_arguments(table, definition, arguments) else { return copy value_type }
+      var owned_arguments: List[types.Type] = List.with_capacity(arguments.length())
+      for index in 0..arguments.length() {
+        mut owned_arguments.push(
+          if held[index] { find_owned_of_view(table, arguments[index]) } else { copy arguments[index] },
+        )
+      }
+      if value_type is VariantUnion(variants, ..) {
+        types.Type.VariantUnion(definition, arguments: own owned_arguments, variants: copy variants)
+      } else {
+        types.Type.Declared(definition, arguments: own owned_arguments)
+      }
+    }
+    AnonymousTuple(elements) => {
+      var owned_elements: List[types.Type] = List.with_capacity(elements.length())
+      for element in elements {
+        mut owned_elements.push(find_owned_of_view(table, element))
+      }
+      types.Type.AnonymousTuple(elements: own owned_elements)
+    }
+    _ => copy value_type
+  }
+}
+
+public fn is_header(table: Facts, type_value: types.Type) -> Bool {
+  match type_value {
+    Storage(_) => true
+    Declared(definition, ..) | VariantUnion(definition, ..) =>
+      table.find_type_facts(definition) is Some(facts) && facts.view_layout is Header
+    _ => false
+  }
+}
+
+public type ReadEffect = Copy | Borrow | Reborrow
+
+public fn read_effect(table: Facts, bounds: Bounds, value: types.Type) -> ReadEffect
+  ensures value is Mut(_) ==> result is Reborrow
+  ensures value is View(_) ==> result is Copy
+  ensures result is Copy ==> !(value is Mut(_))
+  uses Panic
+{
+  match value {
+    Mut(_) => ReadEffect.Reborrow
+    View(_) => ReadEffect.Copy
+    _ => if decide_property_normalized(types.Property.Plain, table, bounds, value) is Holds && !holds_array(table, value) {
+      ReadEffect.Copy
+    } else { ReadEffect.Borrow }
+  }
+}
+
+public fn normalize_view(
+  table: Facts,
+  bounds: Bounds,
+  viewed: types.Type,
+) -> types.Type
+  uses Panic
+{
+  match viewed {
+    View(_) => copy viewed
+    Mut(inner) => normalize_view(table, bounds, viewed: inner)
+    Hole | Never | Integer | Function(_) => copy viewed
+    GenericParameter(_) =>
+      if decide_property_normalized(types.Property.Plain, table, bounds, viewed) is Holds {
+        copy viewed
+      } else {
+        types.make_view(viewed)
+      }
+    Primitive(Handle) | Array(..) | Storage(_) | Shared(_) =>
+      types.make_view(viewed)
+    Primitive(_) => copy viewed
+    AnonymousTuple(elements) => {
+      var viewed_elements: List[types.Type] = List.with_capacity(elements.length())
+      for element in elements {
+        mut viewed_elements.push(normalize_view(table, bounds, viewed: element))
+      }
+      types.Type.AnonymousTuple(elements: own viewed_elements)
+    }
+    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
+      if read_effect(table, bounds, viewed) is Copy { return copy viewed }
+      let Some(held) = find_wrapper_held_arguments(table, definition, arguments) else { return types.make_view(viewed) }
+      var viewed_arguments: List[types.Type] = List.with_capacity(arguments.length())
+      for index in 0..arguments.length() {
+        mut viewed_arguments.push(
+          if held[index] { normalize_view(table, bounds, viewed: arguments[index]) } else { copy arguments[index] },
+        )
+      }
+      if viewed is VariantUnion(variants, ..) {
+        types.Type.VariantUnion(definition, arguments: own viewed_arguments, variants: copy variants)
+      } else {
+        types.Type.Declared(definition, arguments: own viewed_arguments)
+      }
+    }
+  }
+}
+
+public fn Facts.views_by_value(self, definition: identity.DefinitionId) -> Bool {
+  self.find_type_facts(definition) is Some(facts) && !(facts.view_layout is Pointer)
+}
+
+public fn normalize(
+  table: Facts,
+  bounds: Bounds,
+  type_value: types.Type,
+) -> types.Type
+  uses Panic
+{
+  types.fold_type(bounds.refinements, fn(inner) { normalize_view(table, bounds, inner) }, type_value)
+}
+
+public fn normalize_signature(
+  table: Facts,
+  bounds: Bounds,
+  signature: types.Signature,
+) -> types.Signature
+  uses Panic
+{
+  types.fold_signature(types.Substitution.default(), fn(inner) { normalize_view(table, bounds, inner) }, signature)
+}

@@ -1,0 +1,1163 @@
+use core
+use core.core_walk
+use core.identity
+use core.types
+use declarations.names
+use standard.numbers.integers
+use standard_library.well_known
+use strat_lint.lints
+use strat_lint.lints.node_facts as node_facts_module
+use strat_lint.lints.pattern_test
+use support.language
+use support.path
+use support.source
+use syntax
+use syntax.walk
+
+fn PlacePath.last_name(self) -> String {
+  match self.fields.last() {
+    Some(field) => copy field
+    None => match self.root {
+      SelfRoot(..) => "self"
+      LocalRoot(name, ..) | BindingRoot(name, ..) => copy name
+    }
+  }
+}
+
+fn PlacePath.qualifier_name(self) -> Option[String] {
+  if self.fields.is_empty() {
+    return None
+  }
+  let split = self.fields.split_last()?
+  match split.rest.last() {
+    Some(parent) => Some(copy parent)
+    None => match self.root {
+      SelfRoot(..) => None
+      LocalRoot(name, ..) | BindingRoot(name, ..) => Some(copy name)
+    }
+  }
+}
+
+type ElementLoop(
+  loop_id: source.NodeId,
+  element: syntax.Node[syntax.Name],
+  iterable: syntax.Node[syntax.Expression],
+  body_statement: syntax.Node[syntax.Statement],
+)
+
+type BlockRole = DefinitionBody | LambdaBody | InnerBlock
+
+type StatementAfterLoop(statement: syntax.Node[syntax.Statement], is_block_value: Bool, is_definition_result: Bool)
+
+type Accumulation(declaration: syntax.Node[syntax.Statement], element_loop: ElementLoop, after_loop: Option[StatementAfterLoop])
+
+fn Accumulation.is_flag(self) -> Bool {
+  self.declaration.syntax is Let(value, ..) && read_boolean(value) is Some(_)
+}
+
+type LoopShape =
+  | Accumulated(accumulation: Accumulation)
+  | Returned(element_loop: ElementLoop, following: syntax.Node[syntax.Statement], is_tail: Bool)
+
+type MethodCall(call: source.NodeId, receiver: syntax.Node[syntax.Expression], name: String, argument: syntax.Node[syntax.Expression])
+
+internal fn find_method_call(expression: syntax.Node[syntax.Expression]) -> Option[MethodCall] {
+  let Call(callee, arguments) = expression.syntax else {
+    return None
+  }
+  let Member(base, name) = callee.syntax else {
+    return None
+  }
+  if arguments.length() != 1 {
+    return None
+  }
+  match arguments.first() {
+    Some(argument) => Some(
+      MethodCall(call: expression.id, receiver: copy base, name: copy name.syntax.text, argument: copy argument.value),
+    )
+    None => None
+  }
+}
+
+internal fn find_mut_method_call(statement: syntax.Node[syntax.Statement]) -> Option[MethodCall] {
+  let Expression(value) = statement.syntax else {
+    return None
+  }
+  let Mode(mode: Mut, inner) = value.syntax else {
+    return None
+  }
+  find_method_call(inner)
+}
+
+fn find_guard(statement: syntax.Node[syntax.Statement]) -> Option[view syntax.Expression.If] {
+  let Expression(value) = statement.syntax else {
+    return None
+  }
+  match value.syntax {
+    If as guard => if guard.else_branch is None { Some(guard) } else { None }
+    _ => None
+  }
+}
+
+fn read_boolean(expression: syntax.Node[syntax.Expression]) -> Option[Bool] {
+  match expression.syntax {
+    True => Some(true)
+    False => Some(false)
+    _ => None
+  }
+}
+
+fn is_break(statement: syntax.Node[syntax.Statement]) -> Bool {
+  statement.syntax is Expression(value) && value.syntax is Break
+}
+
+fn is_boolean_exit(statement: syntax.Node[syntax.Statement]) -> Bool {
+  let Expression(value) = statement.syntax else {
+    return false
+  }
+  match value.syntax {
+    Return(value: Some(returned)) => read_boolean(returned) is Some(_)
+    True | False => true
+    _ => false
+  }
+}
+
+fn match_element_loop(statement: syntax.Node[syntax.Statement]) -> Option[ElementLoop] {
+  let For(mode, pattern, annotation: None, iterable, clauses, body) = statement.syntax else {
+    return None
+  }
+  if !(mode is Sequential) || !clauses.is_empty() || iterable.syntax is Mode(..) || body.syntax.statements.length() != 1 {
+    return None
+  }
+  let Binding(name) = pattern.syntax else {
+    return None
+  }
+  let Some(body_statement) = body.syntax.statements.first() else {
+    return None
+  }
+  Some(ElementLoop(loop_id: statement.id, element: copy name, iterable: copy iterable, body_statement: copy body_statement))
+}
+
+internal fn visit_definition_body(visit: (fn(syntax.Node[syntax.Block], BlockRole) modifies captures), definition: syntax.Node[syntax.Definition]) {
+  match definition.syntax {
+    Function(definition: function_definition, ..) => visit(function_definition.body, BlockRole.DefinitionBody)
+    Test(body, ..) => visit(body, BlockRole.DefinitionBody)
+    _ => {}
+  }
+}
+
+internal fn visit_expression_blocks(visit: (fn(syntax.Node[syntax.Block], BlockRole) modifies captures), expression: syntax.Node[syntax.Expression]) {
+  match expression.syntax {
+    If(then_block, ..) => visit(then_block, BlockRole.InnerBlock)
+    Block(block) | Provide(body: block, ..) => visit(block, BlockRole.InnerBlock)
+    Lambda(body, ..) => visit(body, BlockRole.LambdaBody)
+    _ => {}
+  }
+}
+
+internal fn visit_statement_blocks(visit: (fn(syntax.Node[syntax.Block], BlockRole) modifies captures), statement: syntax.Node[syntax.Statement]) {
+  match statement.syntax {
+    For(body, ..) | While(body, ..) | Concurrent(body) | Proof(body) => visit(body, BlockRole.InnerBlock)
+    Let(else_block: Some(else_body), ..) => visit(else_body, BlockRole.InnerBlock)
+    _ => {}
+  }
+}
+
+type LoopShapeCollector(shapes: List[LoopShape])
+
+fn find_statement_after_loop(statements: List[syntax.Node[syntax.Statement]], role: BlockRole, position: UInt64) -> Option[StatementAfterLoop] {
+  let statement = statements.get(position)?
+  let is_block_value = integers.saturating_add(position, 1) == statements.length()
+  Some(
+    StatementAfterLoop(
+      statement: copy statement,
+      is_block_value,
+      is_definition_result: is_block_value && role is DefinitionBody,
+    ),
+  )
+}
+
+fn LoopShapeCollector.visit_block(mut self, block: syntax.Node[syntax.Block], role: BlockRole) {
+  let statements = block.syntax.statements
+  let is_function_body = !(role is InnerBlock)
+  for index, statement in statements.enumerate() {
+    let Some(next) = statements.get(integers.saturating_add(index, 1)) else {
+      continue
+    }
+    if statement.syntax is Let(is_var: true, ..) && match_element_loop(next) is Some(element_loop) {
+      let accumulation = Accumulation(
+        declaration: copy statement,
+        own element_loop,
+        after_loop: find_statement_after_loop(statements, role, position: integers.saturating_add(index, 2)),
+      )
+      mut self.shapes.push(LoopShape.Accumulated(own accumulation))
+    }
+    if is_boolean_exit(next) && match_element_loop(statement) is Some(element_loop) {
+      let is_tail = is_function_body && integers.saturating_add(index, 2) == statements.length()
+      mut self.shapes.push(LoopShape.Returned(own element_loop, following: copy next, is_tail))
+    }
+  }
+}
+
+fn LoopShapeCollector.visit(mut self, node: walk.Part) {
+  match node {
+    Expression(expression) => {
+      visit_expression_blocks(fn(block, role) modifies self { mut self.visit_block(block, role) }, expression)
+    }
+    Statement(statement) => {
+      visit_statement_blocks(fn(block, role) modifies self { mut self.visit_block(block, role) }, statement)
+    }
+    _ => {}
+  }
+}
+
+internal fn list_loop_shapes(definition: syntax.Node[syntax.Definition]) -> List[LoopShape] {
+  var collector = LoopShapeCollector(shapes: [])
+  visit_definition_body(fn(block, role) modifies collector { mut collector.visit_block(block, role) }, definition)
+  walk.walk_definition(fn(node) modifies collector { mut collector.visit(node) }, definition)
+  own collector.shapes
+}
+
+internal type PlaceRoot =
+  | SelfRoot(origin: source.NodeId)
+  | LocalRoot(origin: source.NodeId, name: String)
+  | BindingRoot(binding: source.NodeId, name: String)
+
+fn PlaceRoot.origin(self) -> source.NodeId {
+  match self {
+    SelfRoot(origin) | LocalRoot(origin, ..) | BindingRoot(binding: origin, ..) => origin
+  }
+}
+
+internal type PlacePath(root: PlaceRoot, fields: List[String])
+
+internal fn read_place_path(expression: syntax.Node[syntax.Expression]) -> Option[PlacePath] {
+  match expression.syntax {
+    SelfValue => Some(PlacePath(root: PlaceRoot.SelfRoot(origin: expression.id), fields: []))
+    ValueName(name) => Some(PlacePath(root: PlaceRoot.LocalRoot(origin: expression.id, name: copy name.syntax.text), fields: []))
+    Member(base, name) => {
+      let base_path = read_place_path(base)?
+      var fields = copy base_path.fields
+      mut fields.push(copy name.syntax.text)
+      Some(PlacePath(root: copy base_path.root, own fields))
+    }
+    Parenthesized(inner) => read_place_path(inner)
+    _ => None
+  }
+}
+
+fn find_accessed_place(expression: syntax.Node[syntax.Expression]) -> Option[PlacePath] {
+  match expression.syntax {
+    Bracket(base, ..) | Parenthesized(inner: base) => find_accessed_place(base)
+    Member(base, ..) => match read_place_path(expression) {
+      Some(place) => Some(copy place)
+      None => find_accessed_place(base)
+    }
+    Call(callee, ..) => match callee.syntax {
+      Member(base, ..) => find_accessed_place(base)
+      _ => None
+    }
+    _ => read_place_path(expression)
+  }
+}
+
+type ModifiedCapture(name: String, origin: source.NodeId)
+
+type MutationCollector(places: List[PlacePath], captures: List[ModifiedCapture])
+
+fn MutationCollector.visit(mut self, node: walk.Part) {
+  match node {
+    Statement(statement) => {
+      if statement.syntax is Assignment(target, ..) && find_accessed_place(target) is Some(place) {
+        mut self.places.push(copy place)
+      }
+    }
+    Expression(expression) => {
+      match expression.syntax {
+        Mode(mode: Mut, inner) =>
+          if find_accessed_place(inner) is Some(place) {
+            mut self.places.push(copy place)
+          }
+        Lambda(modified_captures, ..) =>
+          for capture in modified_captures {
+            if capture.syntax is CaptureName(name) {
+              mut self.captures.push(ModifiedCapture(name: copy name.syntax.text, origin: capture.id))
+            }
+          }
+        _ => {}
+      }
+    }
+    _ => {}
+  }
+}
+
+type LambdaBodyScan(names: List[source.NodeId], is_lambda_legal: Bool)
+
+fn LambdaBodyScan.visit(mut self, node: walk.Part) {
+  match node {
+    Expression(expression) => {
+      match expression.syntax {
+        ValueName(_) => mut self.names.push(expression.id)
+        Try(_) | Return(_) | Break | Continue | Mode(..) => self.is_lambda_legal = false
+        Lambda(modified_captures, ..) =>
+          if !modified_captures.is_empty() {
+            self.is_lambda_legal = false
+          }
+        _ => {}
+      }
+    }
+    Statement(statement) => {
+      if statement.syntax is Assignment(..) {
+        self.is_lambda_legal = false
+      }
+    }
+    _ => {}
+  }
+}
+
+fn scan_lambda_body(expression: syntax.Node[syntax.Expression]) -> LambdaBodyScan {
+  var scan = LambdaBodyScan(names: [], is_lambda_legal: true)
+  walk.walk_expression(fn(node) modifies scan { mut scan.visit(node) }, expression)
+  own scan
+}
+
+type ViewLoopCollector(effect_free_by_loop: Map[UInt64, Bool])
+
+fn ViewLoopCollector.visit(mut self, node: core_walk.Part) {
+  match node {
+    Statement(statement) => {
+      let Written(node_id) = statement.origin else {
+        return
+      }
+      let For(iteration: Elements(elements), clauses, body, mode, ..) = statement.kind else {
+        return
+      }
+      if elements.mode is Read && clauses.is_empty() && mode is Sequential {
+        var has_effect: Bool = false
+        core_walk.walk_block(core_walk.Reach.Everything, fn(node) modifies has_effect {
+          match node {
+            Callee(callee, origin) => {
+              if !types.list_uses(callee.uses).is_empty() {
+                has_effect = true
+              }
+            }
+            Expression(expression) => {
+              if expression.kind is Operator(..) | Todo {
+                has_effect = true
+              }
+            }
+            _ => {}
+          }
+        }, body)
+        mut self.effect_free_by_loop.insert(node_id.number(), !has_effect)
+      }
+    }
+    _ => {}
+  }
+}
+
+internal fn list_view_loops(form: core.Definition) -> Map[UInt64, Bool] {
+  var collector = ViewLoopCollector(effect_free_by_loop: Map.with_capacity(4))
+  core_walk.walk_definition(core_walk.Reach.Everything, fn(node) modifies collector { mut collector.visit(node) }, form)
+  own collector.effect_free_by_loop
+}
+
+internal fn resolves_to(node_facts: node_facts_module.NodeFacts, node: source.NodeId, binding: source.NodeId) -> Bool {
+  node_facts.find_binding(node) == Some(binding)
+}
+
+fn find_root_binding(node_facts: node_facts_module.NodeFacts, root: PlaceRoot) -> Option[source.NodeId] {
+  match root {
+    SelfRoot(..) => None
+    LocalRoot(origin, ..) => node_facts.find_binding(origin)
+    BindingRoot(binding, ..) => Some(binding)
+  }
+}
+
+fn is_same_root(node_facts: node_facts_module.NodeFacts, first: PlaceRoot, second: PlaceRoot) -> Bool {
+  match first, second {
+    SelfRoot(..), SelfRoot(..) => true
+    _, _ => find_root_binding(node_facts, first) is Some(binding) && find_root_binding(node_facts, second) == Some(binding)
+  }
+}
+
+internal fn is_same_place(node_facts: node_facts_module.NodeFacts, first: PlacePath, second: PlacePath) -> Bool {
+  is_same_root(node_facts, first.root, second.root) && first.fields == second.fields
+}
+
+internal fn is_overlapping(node_facts: node_facts_module.NodeFacts, first: PlacePath, second: PlacePath) -> Bool {
+  is_same_root(node_facts, first.root, second.root) && (first.fields.starts_with(second.fields) || second.fields.starts_with(first.fields))
+}
+
+internal fn refers_to(node_facts: node_facts_module.NodeFacts, expression: syntax.Node[syntax.Expression], binding: source.NodeId) -> Bool {
+  expression.syntax is ValueName(_) && resolves_to(node_facts, expression.id, binding)
+}
+
+fn mentions(node_facts: node_facts_module.NodeFacts, scan: LambdaBodyScan, binding: source.NodeId) -> Bool {
+  scan.names.any(fn(name) { resolves_to(node_facts, name, binding) })
+}
+
+internal fn read_node_type(node_facts: node_facts_module.NodeFacts, node: source.NodeId) -> Option[view types.Type] {
+  match node_facts.types.get(node) {
+    Some(node_type) => Some(types.strip_view(node_type))
+    None => None
+  }
+}
+
+internal fn find_list_element(collection_type: view types.Type) -> Option[view types.Type] {
+  match collection_type {
+    Declared(definition, arguments, ..) if identity.is_well_known(well_known.Item.List, definition) => match arguments.get(0) {
+      Some(element) => Some(types.strip_view(element))
+      _ => None
+    }
+    _ => None
+  }
+}
+
+internal fn is_method_of(
+  declaration_table: names.DeclarationTable,
+  node_facts: node_facts_module.NodeFacts,
+  call: source.NodeId,
+  owner: well_known.Item,
+  name: String,
+) -> Bool {
+  match node_facts.find_global(call) {
+    Some(callee) => declaration_table.program.find_path(callee) == Some(path.ItemPath.Member(owner: well_known.make_path(owner), name: copy name))
+    _ => false
+  }
+}
+
+internal fn is_pure_place(expression: syntax.Node[syntax.Expression]) -> Bool {
+  match expression.syntax {
+    ValueName(_) | TypeName(_) | SelfValue | Integer(_) | True | False => true
+    Member(base, ..) | TypeMember(base, ..) | Parenthesized(inner: base) => is_pure_place(base)
+    _ => false
+  }
+}
+
+fn is_postfix_operand(expression: syntax.Node[syntax.Expression]) -> Bool {
+  match expression.syntax {
+    ValueName(_)
+    | TypeName(_)
+    | SelfValue
+    | Member(..)
+    | TypeMember(..)
+    | Bracket(..)
+    | Call(..)
+    | Parenthesized(_)
+    | List(_)
+    | True
+    | False => true
+    _ => false
+  }
+}
+
+internal type WrittenCode(file_source: source.Source, positions: source.Positions)
+
+fn WrittenCode.locate(self, node: source.NodeId) -> source.Span
+  uses Panic
+{
+  self.positions.locate(node)
+}
+
+fn WrittenCode.read(self, node: source.NodeId) -> Option[String]
+  uses Panic
+{
+  self.file_source.slice(self.positions.locate(node))
+}
+
+fn WrittenCode.read_operand(self, expression: syntax.Node[syntax.Expression]) -> Option[String]
+  uses Panic
+{
+  let written = self.read(expression.id)?
+  if is_postfix_operand(expression) {
+    Some(own written)
+  } else {
+    Some("(${written})")
+  }
+}
+
+fn WrittenCode.read_indentation(self, node: source.NodeId) -> Option[String]
+  uses Panic
+{
+  let node_start = self.locate(node).start
+  let before = self.file_source.text.get_substring(from: self.file_source.compute_line_start(node_start), to: node_start)?
+  let indentation = before.strip_suffix(before.trim_start())?
+  Some(copy indentation)
+}
+
+type ConditionText(text: String, connective: Option[language.Connective])
+
+fn ConditionText.show_as_operand_of(self, connective: language.Connective) -> String {
+  match self.connective {
+    Some(inner) if inner != connective => "(${self.text})"
+    _ => copy self.text
+  }
+}
+
+fn join_conditions(first: ConditionText, connective: language.Connective, second: ConditionText) -> ConditionText {
+  let operator = if connective is And {
+    "&&"
+  } else {
+    "||"
+  }
+  ConditionText(
+    text: "${first.show_as_operand_of(connective)} ${operator} ${second.show_as_operand_of(connective)}",
+    connective: Some(connective),
+  )
+}
+
+fn find_connective(expression: syntax.Node[syntax.Expression]) -> Option[language.Connective] {
+  match expression.syntax {
+    Binary(operator: Connective(connective), ..) => Some(connective)
+    _ => None
+  }
+}
+
+fn is_option(node_facts: node_facts_module.NodeFacts, value: syntax.Node[syntax.Expression]) -> Bool {
+  match read_node_type(node_facts, value.id) {
+    Some(Declared(definition, ..)) => identity.is_well_known(well_known.Item.Option, definition)
+    _ => false
+  }
+}
+
+fn is_ignored_field(field: syntax.Node[syntax.PatternField]) -> Bool {
+  match field.syntax {
+    Field(pattern) => pattern.syntax is Wildcard
+    Rest => true
+    NamedField(..) => false
+  }
+}
+
+fn find_opposite_option_pattern(pattern: syntax.Node[syntax.Pattern]) -> Option[String] {
+  let Variant(name, fields) = pattern.syntax else {
+    return None
+  }
+  let is_none = name.syntax.text == "None" && fields is None
+  let is_any_some = name.syntax.text == "Some"
+    && fields is Some(written_fields)
+    && written_fields.length() == 1
+    && written_fields.all(fn(field) { is_ignored_field(field) })
+  if is_none {
+    Some("Some(_)")
+  } else if is_any_some {
+    Some("None")
+  } else {
+    None
+  }
+}
+
+fn WrittenCode.read_condition(self, condition: syntax.Node[syntax.Expression]) -> Option[ConditionText]
+  uses Panic
+{
+  match condition.syntax {
+    Parenthesized(inner) => self.read_condition(inner)
+    _ => Some(ConditionText(text: self.read(condition.id)?, connective: find_connective(condition)))
+  }
+}
+
+fn WrittenCode.compare(self, left: syntax.Node[syntax.Expression], right: syntax.Node[syntax.Expression], operator: String) -> Option[ConditionText]
+  uses Panic
+{
+  let left_text = self.read(left.id)?
+  let right_text = self.read(right.id)?
+  Some(ConditionText(text: "${left_text} ${operator} ${right_text}", connective: None))
+}
+
+fn WrittenCode.prefix_not(self, condition: syntax.Node[syntax.Expression]) -> Option[ConditionText]
+  uses Panic
+{
+  let written = self.read(condition.id)?
+  if is_postfix_operand(condition) {
+    Some(ConditionText(text: "!${written}", connective: None))
+  } else {
+    Some(ConditionText(text: "!(${written})", connective: None))
+  }
+}
+
+fn binds_pattern_names(expression: syntax.Node[syntax.Expression]) -> Bool {
+  var has_binding: Bool = false
+  walk.walk_expression(fn(node) modifies has_binding {
+    match node {
+      Expression(expression) => {
+        if expression.syntax is Is(pattern, ..) && pattern_test.binds_names(pattern) {
+          has_binding = true
+        }
+      }
+      _ => {}
+    }
+  }, expression)
+  has_binding
+}
+
+fn WrittenCode.negate(self, node_facts: node_facts_module.NodeFacts, condition: syntax.Node[syntax.Expression]) -> Option[ConditionText]
+  uses Panic
+{
+  match condition.syntax {
+    Parenthesized(inner) => self.negate(node_facts, inner)
+    Prefix(operator: Not, operand) => self.read_condition(operand)
+    Binary(operator: Comparison(comparison: Equal), left, right) => self.compare(left, right, operator: "!=")
+    Binary(operator: Comparison(comparison: NotEqual), left, right) => self.compare(left, right, operator: "==")
+    Binary(operator: Connective(_), left, right) if binds_pattern_names(left) || binds_pattern_names(right) =>
+      self.prefix_not(condition)
+    Binary(operator: Connective(connective: And), left, right) =>
+      Some(join_conditions(self.negate(node_facts, left)?, connective: language.Connective.Or, second: self.negate(node_facts, right)?))
+    Binary(operator: Connective(connective: Or), left, right) =>
+      Some(join_conditions(self.negate(node_facts, left)?, connective: language.Connective.And, second: self.negate(node_facts, right)?))
+    Is(value, pattern) if is_option(node_facts, value) => match find_opposite_option_pattern(pattern) {
+      Some(opposite) => {
+        let value_text = self.read(value.id)?
+        Some(ConditionText(text: "${value_text} is ${opposite}", connective: None))
+      }
+      None => self.prefix_not(condition)
+    }
+    _ => self.prefix_not(condition)
+  }
+}
+
+type Search(is_any: Bool, condition: syntax.Node[syntax.Expression])
+
+type Rewrite(function_name: String, replacement: String, is_exact: Bool)
+
+fn find_compared_value(
+  node_facts: node_facts_module.NodeFacts,
+  condition: syntax.Node[syntax.Expression],
+  element: source.NodeId,
+) -> Option[view syntax.Node[syntax.Expression]] {
+  let Binary(operator: Comparison(comparison: Equal), left, right) = condition.syntax else {
+    return None
+  }
+  let left_type = read_node_type(node_facts, left.id)
+  if left_type is None || left_type != read_node_type(node_facts, right.id) {
+    return None
+  }
+  if refers_to(node_facts, left, element) && is_independent_value(node_facts, right, element) {
+    return Some(right)
+  }
+  if refers_to(node_facts, right, element) && is_independent_value(node_facts, left, element) {
+    return Some(left)
+  }
+  None
+}
+
+fn is_independent_value(node_facts: node_facts_module.NodeFacts, value: syntax.Node[syntax.Expression], element: source.NodeId) -> Bool {
+  is_pure_place(value) && !mentions(node_facts, scan_lambda_body(value), element)
+}
+
+fn has_collection_method(declaration_table: names.DeclarationTable, node_facts: node_facts_module.NodeFacts, iterable: syntax.Node[syntax.Expression], method_name: String) -> Bool {
+  let Some(Declared(definition, ..)) = read_node_type(node_facts, iterable.id) else {
+    return false
+  }
+  let is_collection = identity.is_well_known(well_known.Item.List, definition) || identity.is_well_known(well_known.Item.Set, definition)
+  is_collection && declaration_table.program.find_method_owner(identity.member_id(definition, method_name)) is Some(_)
+}
+
+fn rewrite_search(
+  code: WrittenCode,
+  declaration_table: names.DeclarationTable,
+  node_facts: node_facts_module.NodeFacts,
+  element_loop: ElementLoop,
+  search: Search,
+) -> Option[Rewrite]
+  uses Panic
+{
+  let collection = code.read_operand(element_loop.iterable)?
+  let is_list = read_node_type(node_facts, element_loop.iterable.id) is Some(collection_type) && find_list_element(collection_type) is Some(_)
+  if is_list && find_compared_value(node_facts, search.condition, element_loop.element.id) is Some(compared) {
+    let compared_text = code.read(compared.id)?
+    let replacement = if search.is_any {
+      "${collection}.contains(${compared_text})"
+    } else {
+      "!${collection}.contains(${compared_text})"
+    }
+    return Some(Rewrite(function_name: "contains", own replacement, is_exact: true))
+  }
+  let function_name = if search.is_any {
+    "any"
+  } else {
+    "all"
+  }
+  if !has_collection_method(declaration_table, node_facts, element_loop.iterable, function_name) {
+    return None
+  }
+  let predicate = if search.is_any {
+    code.read(search.condition.id)?
+  } else {
+    let negation = code.negate(node_facts, search.condition)?
+    copy negation.text
+  }
+  let replacement = "${collection}.${function_name}(fn(${element_loop.element.syntax.text}) { ${predicate} })"
+  Some(Rewrite(function_name: copy function_name, own replacement, is_exact: true))
+}
+
+type Accumulator(binding: source.NodeId, name: String, annotation: Option[String], declaration_start: UInt64, loop_stop: UInt64)
+
+internal type Mutations(places: List[PlacePath], captures: List[ModifiedCapture])
+
+internal fn list_mutations(definition: syntax.Node[syntax.Definition]) -> Mutations {
+  var collector = MutationCollector(places: [], captures: [])
+  walk.walk_definition(fn(node) modifies collector { mut collector.visit(node) }, definition)
+  Mutations(places: own collector.places, captures: own collector.captures)
+}
+
+fn is_mutated_after(code: WrittenCode, node_facts: node_facts_module.NodeFacts, mutations: Mutations, accumulator: Accumulator) -> Bool
+  uses Panic
+{
+  let is_root_mutated = mutations.places.any(fn(place) {
+    place.root is LocalRoot(origin, ..) && resolves_to(node_facts, origin, accumulator.binding) && code.locate(origin).start >= accumulator.loop_stop
+  })
+  let is_captured = mutations.captures.any(fn(capture) {
+    capture.name == accumulator.name && code.locate(capture.origin).start >= accumulator.loop_stop
+  })
+  is_root_mutated || is_captured
+}
+
+fn declare_accumulator(code: WrittenCode, node_facts: node_facts_module.NodeFacts, mutations: Mutations, accumulator: Accumulator, value: String) -> String
+  uses Panic
+{
+  let keyword = if is_mutated_after(code, node_facts, mutations, accumulator) {
+    "var"
+  } else {
+    "let"
+  }
+  match accumulator.annotation {
+    Some(annotation) => "${keyword} ${accumulator.name}: ${annotation} = ${value}"
+    None => "${keyword} ${accumulator.name} = ${value}"
+  }
+}
+
+internal fn list_value_names(definition: syntax.Node[syntax.Definition]) -> List[source.NodeId] {
+  var scan = LambdaBodyScan(names: [], is_lambda_legal: true)
+  walk.walk_definition(fn(node) modifies scan { mut scan.visit(node) }, definition)
+  own scan.names
+}
+
+fn count_reads_after_loop(code: WrittenCode, node_facts: node_facts_module.NodeFacts, value_names: List[source.NodeId], accumulator: Accumulator) -> UInt64
+  uses Panic
+{
+  value_names.count_where(fn(name) {
+    resolves_to(node_facts, name, binding: accumulator.binding) && code.locate(name).start >= accumulator.loop_stop
+  })
+}
+
+fn negate_call(call: String) -> String {
+  match call.strip_prefix("!") {
+    Some(positive) => copy positive
+    None => "!${call}"
+  }
+}
+
+fn find_single_use_edit(
+  code: WrittenCode,
+  node_facts: node_facts_module.NodeFacts,
+  value_names: List[source.NodeId],
+  accumulator: Accumulator,
+  after_loop: StatementAfterLoop,
+  call: String,
+  is_flag: Bool,
+) -> Option[lints.Edit]
+  uses Panic
+{
+  let Expression(value: used) = after_loop.statement.syntax else {
+    return None
+  }
+  let is_result_replaceable = if is_flag {
+    after_loop.is_block_value
+  } else {
+    after_loop.is_definition_result
+  }
+  match used.syntax {
+    ValueName(_) if is_result_replaceable && refers_to(node_facts, used, accumulator.binding) =>
+      Some(lints.Edit(span: source.make_span(accumulator.declaration_start, stop: code.locate(used.id).stop), replacement: copy call))
+    Return(value: Some(returned)) if (is_flag || after_loop.is_definition_result) && refers_to(node_facts, returned, accumulator.binding) =>
+      Some(lints.Edit(span: source.make_span(accumulator.declaration_start, stop: code.locate(used.id).stop), replacement: "return ${call}"))
+    If(condition, ..) if is_flag && count_reads_after_loop(code, node_facts, value_names, accumulator) == 1 => {
+      let tested = match condition.syntax {
+        ValueName(_) if refers_to(node_facts, condition, accumulator.binding) => copy call
+        Prefix(operator: Not, operand) if refers_to(node_facts, operand, accumulator.binding) => negate_call(call)
+        _ => return None
+      }
+      Some(lints.Edit(span: source.make_span(accumulator.declaration_start, stop: code.locate(condition.id).stop), replacement: "if ${tested}"))
+    }
+    _ => None
+  }
+}
+
+fn replace_accumulator(
+  code: WrittenCode,
+  node_facts: node_facts_module.NodeFacts,
+  mutations: Mutations,
+  value_names: List[source.NodeId],
+  accumulation: Accumulation,
+  accumulator: Accumulator,
+  call: String,
+) -> lints.Edit
+  uses Panic
+{
+  let single_use_edit = match accumulation.after_loop {
+    Some(after_loop) if !is_mutated_after(code, node_facts, mutations, accumulator) =>
+      find_single_use_edit(code, node_facts, value_names, accumulator, after_loop, call, is_flag: accumulation.is_flag())
+    _ => None
+  }
+  match own single_use_edit {
+    Some(edit) => own edit
+    None => lints.Edit(
+      span: source.make_span(accumulator.declaration_start, stop: accumulator.loop_stop),
+      replacement: declare_accumulator(code, node_facts, mutations, accumulator, value: call),
+    )
+  }
+}
+
+type FlagLoop(search: Search, has_break: Bool)
+
+fn find_flag_loop(node_facts: node_facts_module.NodeFacts, element_loop: ElementLoop, flag: source.NodeId, initial: Bool) -> Option[FlagLoop] {
+  let guard = find_guard(element_loop.body_statement)?
+  let assignments = guard.then_block.syntax.statements
+  let Some(assignment) = assignments.first() else {
+    return None
+  }
+  let has_break = match assignments.get(1) {
+    Some(second) if is_break(second) && assignments.length() == 2 => true
+    Some(_) => return None
+    None => false
+  }
+  let Assignment(target, operator: Assign, value) = assignment.syntax else {
+    return None
+  }
+  let scan = scan_lambda_body(guard.condition)
+  if !refers_to(node_facts, target, flag) || read_boolean(value) != Some(!initial) || !scan.is_lambda_legal || mentions(node_facts, scan, flag) {
+    return None
+  }
+  Some(FlagLoop(search: Search(is_any: !initial, condition: copy guard.condition), has_break))
+}
+
+type Collection(push: MethodCall, condition: Option[syntax.Node[syntax.Expression]])
+
+fn find_collection(
+  declaration_table: names.DeclarationTable,
+  node_facts: node_facts_module.NodeFacts,
+  element_loop: ElementLoop,
+  accumulator: source.NodeId,
+) -> Option[Collection] {
+  let guard = find_guard(element_loop.body_statement)
+  let pushed_statement = match guard {
+    Some(guarded) => {
+      if guarded.then_block.syntax.statements.length() != 1 {
+        return None
+      }
+      guarded.then_block.syntax.statements[0]
+    }
+    None => element_loop.body_statement
+  }
+  let push = find_mut_method_call(pushed_statement)?
+  if push.name != "push" || !refers_to(node_facts, push.receiver, accumulator) || !is_method_of(declaration_table, node_facts, push.call, well_known.Item.List, "push") {
+    return None
+  }
+  let item_scan = scan_lambda_body(push.argument)
+  if !item_scan.is_lambda_legal || mentions(node_facts, item_scan, accumulator) {
+    return None
+  }
+  let condition = match guard {
+    Some(guarded) => {
+      let condition_scan = scan_lambda_body(guarded.condition)
+      if !condition_scan.is_lambda_legal || mentions(node_facts, condition_scan, accumulator) {
+        return None
+      }
+      Some(copy guarded.condition)
+    }
+    None => None
+  }
+  Some(Collection(own push, own condition))
+}
+
+fn is_element_itself(node_facts: node_facts_module.NodeFacts, item: syntax.Node[syntax.Expression], element: source.NodeId) -> Bool {
+  if refers_to(node_facts, item, element) {
+    return true
+  }
+  item.syntax is Prefix(operator: Copy, operand) && refers_to(node_facts, operand, element)
+}
+
+fn is_copied_element(
+  node_facts: node_facts_module.NodeFacts,
+  element_loop: ElementLoop,
+  accumulator: source.NodeId,
+  item: syntax.Node[syntax.Expression],
+) -> Bool {
+  let collection_element = match read_node_type(node_facts, element_loop.iterable.id) {
+    Some(collection_type) => find_list_element(collection_type)
+    None => None
+  }
+  let accumulated_element = match node_facts.local_types.get(accumulator) {
+    Some(accumulated_type) => find_list_element(types.strip_view(accumulated_type))
+    _ => None
+  }
+  collection_element is Some(_) && accumulated_element == collection_element && is_element_itself(node_facts, item, element_loop.element.id)
+}
+
+fn rewrite_collection(
+  code: WrittenCode,
+  declaration_table: names.DeclarationTable,
+  node_facts: node_facts_module.NodeFacts,
+  element_loop: ElementLoop,
+  collection: Collection,
+  accumulator: source.NodeId,
+) -> Option[Rewrite]
+  uses Panic
+{
+  let collection_text = code.read_operand(element_loop.iterable)?
+  let element_name = element_loop.element.syntax.text
+  let item_text = code.read(collection.push.argument.id)?
+  let Some(condition) = collection.condition else {
+    if !has_collection_method(declaration_table, node_facts, element_loop.iterable, "map") {
+      return None
+    }
+    return Some(Rewrite(function_name: "map", replacement: "${collection_text}.map(fn(${element_name}) { ${item_text} })", is_exact: true))
+  }
+  let condition_text = code.read(condition.id)?
+  if is_copied_element(node_facts, element_loop, accumulator, item: collection.push.argument) {
+    return Some(Rewrite(function_name: "filter", replacement: "${collection_text}.filter(fn(${element_name}) { ${condition_text} })", is_exact: true))
+  }
+  if !has_collection_method(declaration_table, node_facts, element_loop.iterable, "filter_map") {
+    return None
+  }
+  let indentation = code.read_indentation(element_loop.loop_id)?
+  let replacement = """
+    ${collection_text}.filter_map(fn(${element_name}) {
+    ${indentation}  if ${condition_text} {
+    ${indentation}    Some(${item_text})
+    ${indentation}  } else {
+    ${indentation}    None
+    ${indentation}  }
+    ${indentation}})
+    """
+  Some(Rewrite(function_name: "filter_map", own replacement, is_exact: true))
+}
+
+fn find_option_assignment(node_facts: node_facts_module.NodeFacts, element_loop: ElementLoop, option_variable: source.NodeId) -> Option[syntax.Node[syntax.Expression]] {
+  let guard = find_guard(element_loop.body_statement)?
+  let condition = guard.condition
+  let statements = guard.then_block.syntax.statements
+  let Some(assignment) = statements.first() else {
+    return None
+  }
+  let Some(last) = statements.get(1) else {
+    return None
+  }
+  if statements.length() != 2 || !is_break(last) {
+    return None
+  }
+  let Assignment(target, operator: Assign, value) = assignment.syntax else {
+    return None
+  }
+  let Call(callee, arguments) = value.syntax else {
+    return None
+  }
+  let is_some = callee.syntax is TypeName(name) && name.syntax.text == "Some"
+  let is_element_found = arguments.length() == 1
+    && arguments.first() is Some(argument)
+    && is_element_itself(node_facts, argument.value, element_loop.element.id)
+  let scan = scan_lambda_body(condition)
+  if !is_some || !is_element_found || !refers_to(node_facts, target, option_variable) || !scan.is_lambda_legal || mentions(node_facts, scan, option_variable) {
+    return None
+  }
+  Some(copy condition)
+}
+
+internal type ShapeFinding(span: source.Span, message: String, edits: List[lints.Edit])
+
+fn ShapeFinding.to_finding(self, lint: lints.Lint, source_path: String) -> lints.Finding {
+  lints.Finding(
+    lint,
+    source_path: copy source_path,
+    message: copy self.message,
+    primary: lints.Label(span: self.span, text: ""),
+    secondary: [],
+    edits: copy self.edits,
+  )
+}
+
+fn locate_loop_keyword(code: WrittenCode, element_loop: ElementLoop) -> source.Span
+  uses Panic
+{
+  let loop_start = code.locate(element_loop.loop_id).start
+  source.make_span(loop_start, stop: integers.saturating_add(loop_start, 3))
+}
+
+fn report_loop(code: WrittenCode, element_loop: ElementLoop, rewrite: Rewrite, edit: own lints.Edit) -> Option[ShapeFinding]
+  uses Panic
+{
+  let collection = code.read(element_loop.iterable.id)?
+  let edits = if rewrite.is_exact {
+    [own edit]
+  } else {
+    []
+  }
+  let one_line_call = if rewrite.replacement.contains("\n") {
+    ""
+  } else {
+    ": `${rewrite.replacement}`"
+  }
+  Some(
+    ShapeFinding(
+      span: locate_loop_keyword(code, element_loop),
+      message: "this loop over `${collection}` reimplements `${rewrite.function_name}`${one_line_call}",
+      own edits,
+    ),
+  )
+}
+
+fn report_copy(code: WrittenCode, element_loop: ElementLoop, accumulator: Accumulator) -> Option[ShapeFinding]
+  uses Panic
+{
+  let collection = code.read(element_loop.iterable.id)?
+  let collection_operand = code.read_operand(element_loop.iterable)?
+  Some(
+    ShapeFinding(
+      span: locate_loop_keyword(code, element_loop),
+      message: "this loop copies `${collection}` element by element: view `${collection}` where `${accumulator.name}` is only read, and write `copy ${collection_operand}` where a copy is needed",
+      edits: [],
+    ),
+  )
+}
+
+internal fn check_accumulation(
+  code: WrittenCode,
+  declaration_table: names.DeclarationTable,
+  node_facts: node_facts_module.NodeFacts,
+  effect_free_by_loop: Map[UInt64, Bool],
+  mutations: Mutations,
+  value_names: List[source.NodeId],
+  accumulation: Accumulation,
+) -> Option[ShapeFinding]
+  uses Panic
+{
+  let element_loop = accumulation.element_loop
+  let Let(is_proof: false, is_var: true, pattern, annotation, value, else_block: None) = accumulation.declaration.syntax else {
+    return None
+  }
+  let Binding(name) = pattern.syntax else {
+    return None
+  }
+  let is_effect_free = effect_free_by_loop.get(element_loop.loop_id.number())?
+  let annotation_text = match annotation {
+    Some(written) => Some(code.read(written.id)?)
+    None => None
+  }
+  let accumulator = Accumulator(
+    binding: name.id,
+    name: copy name.syntax.text,
+    annotation: own annotation_text,
+    declaration_start: code.locate(accumulation.declaration.id).start,
+    loop_stop: code.locate(element_loop.loop_id).stop,
+  )
+  if read_boolean(value) is Some(initial) {
+    let flag_loop = find_flag_loop(node_facts, element_loop, name.id, initial)?
+    let search_rewrite = rewrite_search(code, declaration_table, node_facts, element_loop, flag_loop.search)?
+    let rewrite = Rewrite(
+      function_name: own search_rewrite.function_name,
+      replacement: own search_rewrite.replacement,
+      is_exact: flag_loop.has_break || is_effect_free,
+    )
+    let edit = replace_accumulator(code, node_facts, mutations, value_names, accumulation, accumulator, call: rewrite.replacement)
+    return report_loop(code, element_loop, rewrite, own edit)
+  }
+  if value.syntax is List(items) && items.is_empty() && annotation is Some(_) {
+    let collection = find_collection(declaration_table, node_facts, element_loop, accumulator: name.id)?
+    if collection.condition is None && is_element_itself(node_facts, collection.push.argument, element_loop.element.id) {
+      if is_copied_element(node_facts, element_loop, accumulator: name.id, item: collection.push.argument) {
+        return report_copy(code, element_loop, accumulator)
+      }
+      return None
+    }
+    let rewrite = rewrite_collection(code, declaration_table, node_facts, element_loop, collection, accumulator: name.id)?
+    let edit = replace_accumulator(code, node_facts, mutations, value_names, accumulation, accumulator, call: rewrite.replacement)
+    return report_loop(code, element_loop, rewrite, own edit)
+  }
+  if value.syntax is TypeName(none_name) && none_name.syntax.text == "None" {
+    let condition = find_option_assignment(node_facts, element_loop, option_variable: name.id)?
+    if !has_collection_method(declaration_table, node_facts, element_loop.iterable, "find") {
+      return None
+    }
+    let collection = code.read_operand(element_loop.iterable)?
+    let condition_text = code.read(condition.id)?
+    let rewrite = Rewrite(
+      function_name: "find",
+      replacement: "${collection}.find(fn(${element_loop.element.syntax.text}) { ${condition_text} })",
+      is_exact: false,
+    )
+    let edit = lints.Edit(span: source.make_span(accumulator.declaration_start, stop: accumulator.loop_stop), replacement: "")
+    return report_loop(code, element_loop, rewrite, own edit)
+  }
+  None
+}
+
+internal fn check_early_return(
+  code: WrittenCode,
+  declaration_table: names.DeclarationTable,
+  node_facts: node_facts_module.NodeFacts,
+  effect_free_by_loop: Map[UInt64, Bool],
+  element_loop: ElementLoop,
+  following: syntax.Node[syntax.Statement],
+  is_tail: Bool,
+) -> Option[ShapeFinding]
+  uses Panic
+{
+  if effect_free_by_loop.get(element_loop.loop_id.number()) is None {
+    return None
+  }
+  let guard = find_guard(element_loop.body_statement)?
+  let condition = guard.condition
+  let then_block = guard.then_block
+  if then_block.syntax.statements.length() != 1 {
+    return None
+  }
+  let Some(returning) = then_block.syntax.statements.first() else {
+    return None
+  }
+  let Expression(value: returned) = returning.syntax else {
+    return None
+  }
+  let Return(value: Some(returned_value)) = returned.syntax else {
+    return None
+  }
+  let returned_early = read_boolean(returned_value)?
+  let Expression(value: following_value) = following.syntax else {
+    return None
+  }
+  let is_return = match following_value.syntax {
+    Return(value: Some(final_value)) if read_boolean(final_value) == Some(!returned_early) => true
+    _ if is_tail && read_boolean(following_value) == Some(!returned_early) => false
+    _ => return None
+  }
+  let scan = scan_lambda_body(condition)
+  if !scan.is_lambda_legal {
+    return None
+  }
+  let rewrite = rewrite_search(code, declaration_table, node_facts, element_loop, Search(is_any: returned_early, condition: copy condition))?
+  let replacement = if is_return {
+    "return ${rewrite.replacement}"
+  } else {
+    copy rewrite.replacement
+  }
+  let replaced = source.make_span(code.locate(element_loop.loop_id).start, stop: code.locate(following.id).stop)
+  report_loop(code, element_loop, rewrite, edit: lints.Edit(span: replaced, own replacement))
+}
+
+internal fn delete_line_holding(file_source: source.Source, span: source.Span) -> Option[lints.Edit]
+  uses Panic
+{
+  let line_start = file_source.compute_line_start(span.start)
+  let line_end = file_source.compute_line_end(span.start)
+  let before = file_source.text.get_substring(from: line_start, to: span.start)?
+  let after = file_source.text.get_substring(from: span.stop, to: line_end)?
+  if !before.trim().is_empty() || !after.trim().is_empty() || line_end >= file_source.text.length() {
+    return None
+  }
+  Some(lints.Edit(span: source.make_span(line_start, stop: integers.saturating_add(line_end, 1)), replacement: ""))
+}
+
+internal fn delete_line(code: WrittenCode, statement: syntax.Node[syntax.Statement]) -> Option[lints.Edit]
+  uses Panic
+{
+  delete_line_holding(code.file_source, span: code.locate(statement.id))
+}

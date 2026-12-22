@@ -1,0 +1,2360 @@
+use codegen.backend
+use codegen.c_compiler
+use codegen.lowered
+use compilation
+use core.identity
+use core.program
+use database
+use diagnostics.locations
+use mir.mir
+use packages.manifest
+use packages.project
+use pipeline
+use pipeline.frontend as frontend_module
+use pipeline.frontend_database
+use standard.binary
+use standard.environment
+use standard.files
+use standard_library.libc
+use support.format
+use support.path
+use support.profile
+use support.testing
+use support.x86_64_level
+use type_properties
+use workspace as build
+
+internal fn make_standard_file(modules: List[String], name: String, text: String) -> project.PackageFile {
+  let file = path.FilePath(
+    module_path: path.ModulePath(package: copy path.standard_package(), modules: copy modules),
+    name: copy name,
+  )
+  project.PackageFile(file: copy file, path: "${file.to_string()}", bytes: copy text.bytes())
+}
+
+internal fn make_minimal_runnable_standard_package() -> project.Package {
+  let core_source = """
+    use standard.intrinsic
+
+    public type Ordering = Less | Equal | Greater
+
+    public type ExitCode(code: UInt8)
+
+    public type Hasher(state: UInt64)
+
+    public fn Hasher.write(self, value: UInt64) -> Hasher {
+      Hasher(intrinsic.wrapping_add(self.state, right: value))
+    }
+
+    """
+  let list_source = """
+    use standard.intrinsic
+
+    public opaque type List[Element](storage: intrinsic.Storage[Element])
+
+    """
+  let result_source = """
+    public type Result[Value, Error] =
+      | Ok(value: Value)
+      | Err(error: Error)
+
+    """
+  let text_source = """
+    use standard.intrinsic
+
+    public opaque type String(storage: intrinsic.Storage[UInt8])
+
+    """
+  let capabilities_source = """
+    public capability Panic {
+      fn crash(message: String) -> Never
+    }
+
+    public capability RunForever {
+    }
+
+    public capability Clock {
+      fn tick() -> Int64
+    }
+
+    internal capability System {
+    }
+
+    """
+  let writing_source = """
+    use standard.intrinsic
+
+    internal fn push_byte(output: mut intrinsic.Storage[UInt8], value: UInt8) {
+      let count = intrinsic.storage_length(output)
+      if count == intrinsic.storage_capacity(output) {
+        let next_capacity: UInt64 = if count == 0 { 16 } else { count * 2 }
+        intrinsic.storage_set_capacity(mut output, capacity: next_capacity)
+      }
+      intrinsic.storage_push(mut output, value: value)
+    }
+
+    internal fn append(output: mut intrinsic.Storage[UInt8], bytes: intrinsic.Storage[UInt8]) {
+      let count = intrinsic.storage_length(bytes)
+      for index in 0..count {
+        push_byte(mut output, value: intrinsic.storage_at(bytes, index: index))
+      }
+    }
+
+    internal fn unsigned(output: mut intrinsic.Storage[UInt8], value: UInt64)
+      decreases value
+    {
+      if value >= 10 {
+        unsigned(mut output, value: value / 10)
+      }
+      let digit: UInt8 = intrinsic.convert(value % 10)
+      push_byte(mut output, value: digit + 48)
+    }
+
+    internal fn signed(output: mut intrinsic.Storage[UInt8], value: Int64) {
+      if value < 0 {
+        push_byte(mut output, value: 45)
+        let magnitude: UInt64 = intrinsic.convert(-(value + 1))
+        unsigned(mut output, value: magnitude + 1)
+      } else {
+        unsigned(mut output, value: intrinsic.convert(value))
+      }
+    }
+
+    internal fn boolean(output: mut intrinsic.Storage[UInt8], value: Bool) {
+      if value {
+        append(mut output, bytes: "true".storage)
+      } else {
+        append(mut output, bytes: "false".storage)
+      }
+    }
+
+    internal fn quoted_character(output: mut intrinsic.Storage[UInt8], value: Character) {
+      let _ = value
+      append(mut output, bytes: "Character".storage)
+    }
+
+    internal fn quoted_text(output: mut intrinsic.Storage[UInt8], text: intrinsic.Storage[UInt8]) {
+      push_byte(mut output, value: 34)
+      append(mut output, bytes: text)
+      push_byte(mut output, value: 34)
+    }
+
+    """
+  let float_text_source = """
+    use standard.intrinsic
+
+    internal fn write_shortest_float32(output: mut intrinsic.Storage[UInt8], value: Float32) {
+      let _ = output
+      let _ = value
+    }
+
+    internal fn write_shortest_float64(output: mut intrinsic.Storage[UInt8], value: Float64) {
+      let _ = output
+      let _ = value
+    }
+
+    """
+  let calls_source = """
+    use standard.capabilities
+    use standard.intrinsic
+    use standard.text
+
+    internal fn write_fully(descriptor: Int32, bytes: intrinsic.Storage[UInt8]) -> Result[Unit, Int32]
+      uses RunForever, capabilities.System
+    {
+      let length = intrinsic.storage_length(bytes)
+      var written: UInt64 = 0
+      while written < length {
+        let wrote = intrinsic.libc_write(
+          descriptor,
+          bytes: intrinsic.storage_range(bytes, start: written, stop: length),
+          count: length - written,
+        )
+        if wrote > 0 {
+          let count: UInt64 = intrinsic.convert(wrote)
+          written += count
+        } else {
+          return Err(1)
+        }
+      }
+      Ok(Unit)
+    }
+
+    internal fn text_copied_from(bytes: intrinsic.Storage[UInt8]) -> text.String {
+      var copied: intrinsic.Storage[UInt8] = intrinsic.storage_with_capacity(intrinsic.storage_length(bytes))
+      let count = intrinsic.storage_length(bytes)
+      for index in 0..count {
+        intrinsic.storage_push(mut copied, value: intrinsic.storage_at(bytes, index: index))
+      }
+      text.String(storage: own copied)
+    }
+
+    """
+  let random_source = """
+    internal fn initialize_seed(point: mut UInt64, scale: mut UInt64, shift: mut UInt64) {
+      point = 2
+      scale = 3
+      shift = 5
+    }
+    """
+  let scheduler_source = """
+    use standard.capabilities
+    use standard.intrinsic
+
+    internal fn run_scheduler(done: UInt64, initial: UInt64)
+      uses capabilities.System, RunForever
+    {
+      if initial == 0 || intrinsic.runtime_resume_task(initial) != 0 || intrinsic.runtime_atomic_load(done) == 0 {
+        intrinsic.crash("the test requires more than one dispatch")
+      }
+    }
+    """
+  let clock_source = """
+    use standard.capabilities
+
+    public type SystemClock()
+
+    impl capability capabilities.Clock for SystemClock {
+      fn tick(self) -> Int64 {
+        1
+      }
+    }
+    """
+  let test_runner_source = """
+    use standard.capabilities
+    use standard.core
+    use standard.intrinsic
+    use standard.system.calls
+    use standard.writing
+
+    fn push_u32_le(buffer: mut intrinsic.Storage[UInt8], number: UInt64) {
+      writing.push_byte(mut buffer, value: intrinsic.convert(number & 255))
+      writing.push_byte(mut buffer, value: intrinsic.convert((number >> 8) & 255))
+      writing.push_byte(mut buffer, value: intrinsic.convert((number >> 16) & 255))
+      writing.push_byte(mut buffer, value: intrinsic.convert((number >> 24) & 255))
+    }
+
+    fn read_u32_le(bytes: intrinsic.Storage[UInt8], offset: UInt64) -> UInt64
+      requires offset + 4 <= intrinsic.storage_length(bytes)
+    {
+      let b0: UInt64 = intrinsic.convert(intrinsic.storage_at(bytes, index: offset))
+      let b1: UInt64 = intrinsic.convert(intrinsic.storage_at(bytes, index: offset + 1))
+      let b2: UInt64 = intrinsic.convert(intrinsic.storage_at(bytes, index: offset + 2))
+      let b3: UInt64 = intrinsic.convert(intrinsic.storage_at(bytes, index: offset + 3))
+      b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+
+    fn push_counted(buffer: mut intrinsic.Storage[UInt8], content: intrinsic.Storage[UInt8]) {
+      push_u32_le(mut buffer, number: intrinsic.storage_length(content))
+      writing.append(mut buffer, bytes: content)
+    }
+
+    fn emit_record(descriptor: Int32, kind: UInt8, content: intrinsic.Storage[UInt8])
+      uses RunForever, capabilities.System
+    {
+      var packet: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
+      writing.push_byte(mut packet, value: kind)
+      push_counted(mut packet, content: content)
+      let _ = calls.write_fully(descriptor, bytes: packet)
+    }
+
+    fn read_all_pipe(descriptor: Int32) -> intrinsic.Storage[UInt8]
+      uses RunForever, capabilities.System
+    {
+      var buffer: intrinsic.Storage[UInt8] = intrinsic.storage_with_capacity(256)
+      while true {
+        let current_len = intrinsic.storage_length(buffer)
+        let current_cap = intrinsic.storage_capacity(buffer)
+        if current_cap - current_len < 256 {
+          intrinsic.storage_set_capacity(mut buffer, capacity: current_len + 256)
+        }
+        let got = intrinsic.libc_read(
+          descriptor,
+          buffer: mut buffer,
+          count: 256,
+        )
+        if got > 0 {
+          let read_count: UInt64 = intrinsic.convert(got)
+          intrinsic.storage_lengthen(mut buffer, by: read_count)
+        } else {
+          break
+        }
+      }
+      buffer
+    }
+
+    fn run_group(group: UInt32, test_number: UInt32)
+      uses RunForever, capabilities.System
+    {
+      var is_served = false
+      intrinsic.run_test_group(group, serve: fn(evidence) modifies is_served {
+        if is_served {
+          intrinsic.crash("the group is served twice")
+        }
+        is_served = true
+        intrinsic.run_test(test_number, evidence: evidence)
+      })
+      if !is_served {
+        intrinsic.crash("the group is not served")
+      }
+    }
+
+    internal fn run(arguments: List[String]) -> ExitCode
+      uses RunForever, capabilities.System
+    {
+      let _ = arguments
+      let total: UInt64 = intrinsic.convert(intrinsic.runtime_test_count())
+      var any_failed = false
+      var index: UInt64 = 0
+      while index < total {
+        var start_payload: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
+        push_u32_le(mut start_payload, number: index)
+        emit_record(1, kind: 0, content: start_payload)
+
+        var report_read: Int32 = -1
+        var report_write: Int32 = -1
+        let _ = intrinsic.libc_pipe(mut report_read, write_end: mut report_write)
+        let child = intrinsic.libc_fork()
+        if child == 0 {
+          let _ = intrinsic.libc_close(report_read)
+          intrinsic.report_tests_to(report_write)
+          let test_number: UInt32 = intrinsic.convert(index)
+          let group = intrinsic.test_group(test_number)
+          let group_number: UInt64 = intrinsic.convert(group)
+          if group_number != 0 {
+            intrinsic.run_root(work: fn(_) { run_group(group, test_number: test_number) }, item: 0)
+          } else {
+            intrinsic.run_root(work: fn(_) { intrinsic.run_test(test_number, evidence: 0) }, item: 0)
+          }
+          emit_record(report_write, kind: 0, content: "".storage)
+          intrinsic.libc_exit_at_once(0)
+        }
+        let _ = intrinsic.libc_close(report_write)
+        let raw_report = read_all_pipe(report_read)
+        let _ = intrinsic.libc_close(report_read)
+        var status: Int32 = 0
+        let _ = intrinsic.libc_waitpid(child, status: mut status, options: 0)
+
+        var outcome: UInt8 = 6
+        var message: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
+        var echoed: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
+        var cursor: UInt64 = 0
+        let raw_len = intrinsic.storage_length(raw_report)
+        while cursor + 5 <= raw_len {
+          let kind = intrinsic.storage_at(raw_report, index: cursor)
+          let payload_len = read_u32_le(raw_report, offset: cursor + 1)
+          if cursor + 5 + payload_len > raw_len {
+            break
+          }
+          let slice = intrinsic.storage_range(raw_report, start: cursor + 5, stop: cursor + 5 + payload_len)
+          if kind == 4 {
+            writing.append(mut echoed, bytes: slice)
+            writing.push_byte(mut echoed, value: 10)
+          } else {
+            outcome = kind
+            message = intrinsic.storage_empty()
+            writing.append(mut message, bytes: slice)
+          }
+          cursor = cursor + 5 + payload_len
+        }
+        if outcome != 0 {
+          any_failed = true
+        }
+        var end_payload: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
+        push_u32_le(mut end_payload, number: index)
+        writing.push_byte(mut end_payload, value: outcome)
+        push_u32_le(mut end_payload, number: 0)
+        push_u32_le(mut end_payload, number: 0)
+        push_counted(mut end_payload, content: message)
+        push_counted(mut end_payload, content: echoed)
+        push_counted(mut end_payload, content: "".storage)
+        emit_record(1, kind: 1, content: end_payload)
+        index += 1
+      }
+      ExitCode(code: if any_failed { 1 } else { 0 })
+    }
+
+    """
+  project.Package(
+    name: copy path.standard_package(),
+    directory: "standard",
+    strat: Some(copy manifest.strat_version()),
+    dependencies: [],
+    files: [
+      make_standard_file(["core"], name: "core", text: core_source),
+      make_standard_file(["hashing"], name: "hashing", text: """
+        use standard.intrinsic
+        public transparent proof fn encoding[T: Hash](value: T) -> Sequence[UInt64] {
+          intrinsic.encoding(value)
+        }
+        public fn hash[T: Hash](value: T, state: Hasher) -> Hasher
+          ensures identical(result, intrinsic.hash(value, state))
+          cost time O(intrinsic.hash_time(value))
+          cost allocations == 0
+        {
+          intrinsic.hash(value, state)
+        }
+
+        """),
+      make_standard_file(["specification"], name: "sequence", text: """
+        public opaque type Sequence[Element] = todo
+
+        """),
+      make_standard_file(["list"], name: "list", text: list_source),
+      make_standard_file(["result"], name: "result", text: result_source),
+      make_standard_file(["text"], name: "text", text: text_source),
+      make_standard_file(["capabilities"], name: "capabilities", text: capabilities_source),
+      make_standard_file(["writing"], name: "writing", text: writing_source),
+      make_standard_file(["numbers", "float_text"], name: "float_text", text: float_text_source),
+      make_standard_file(["system", "clock"], name: "clock", text: clock_source),
+      make_standard_file(["system", "calls"], name: "calls", text: calls_source),
+      make_standard_file(["system", "random"], name: "random", text: random_source),
+      make_standard_file(["system", "tasks"], name: "scheduler", text: scheduler_source),
+      make_standard_file(["system", "test_runner"], name: "test_runner", text: test_runner_source),
+    ],
+  )
+}
+
+internal fn create_test_workspace(tag: String) -> files.Path
+  uses Environment, FileRead, FileWrite, Panic, RunForever
+{
+  let base = match Environment.location(environment.Location.Temporary) {
+    Some(temp) => own temp
+    None => files.Path.new("/tmp")
+  }
+  let process_id = Environment.platform().process_identifier
+  let workspace = base.join("strat-codegen-db-${tag}-${process_id}")
+  let _ = files.remove_all(workspace)
+  if files.create_directories(workspace) is Err(error) {
+    Panic.crash("could not create test workspace ${format.path(workspace)}: ${format.system_error(error)}")
+  }
+  workspace
+}
+
+internal type CheckedCodegenState(
+  entries: pipeline.EntryPoints,
+  core_definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  sources: locations.SourceMap,
+  session: build.DatabaseSession,
+  mir_table: mir.MirTable,
+  evaluations: compilation.Evaluations,
+)
+
+internal fn check_and_lower_for_codegen(
+  store: mut database.Store,
+  packages: List[project.Package],
+  database_context: pipeline.DatabaseContext,
+) -> CheckedCodegenState
+  uses Panic, RunForever
+{
+  var core_definitions, sources, entries, session, checked_count = match pipeline.check_program(
+    packages,
+    [path.Package(parts: ["app"])],
+    mut store,
+    database_context,
+    report_progress: fn(_) {},
+  ) {
+    Checked(definitions, sources, entries, session, checked_count, ..) => (own definitions, own sources, own entries, own session, checked_count)
+    Failed(errors) => {
+      let details = errors.diagnostics.map(fn(item) { "${item.diagnostic.code.name()}: ${item.diagnostic.message}" })
+      Panic.crash("unexpected frontend errors: ${format.join(details, separator: "; ")}")
+    }
+    StoreError(error) => Panic.crash("unexpected frontend store error: ${format.sqlite_error(error)}")
+  }
+  var type_facts = type_properties.derive(core_definitions)
+  var run_entries = copy entries.mains
+  mut run_entries.append_items(entries.tests)
+  let lowered = match compilation.lower_and_check(
+    mut core_definitions, mut type_facts,
+    mut sources, true,
+    libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
+    checked_count, proves: false, run: Some(compilation.RunTarget(entries: own run_entries, includes_tests: true)),
+    mut store,
+    session,
+    report_progress: fn(_) {},
+  ) {
+    LoweredInDatabase(lowered) => own lowered
+    MirStoreError(error) => Panic.crash("unexpected MIR store error: ${format.sqlite_error(error)}")
+  }
+  testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(lowered.diagnostics, package: "app"))
+  CheckedCodegenState(own entries, own core_definitions, own type_facts, own sources, own session, mir_table: own lowered.mir_table, evaluations: own lowered.evaluations)
+}
+
+internal fn find_app_tests(checked: CheckedCodegenState) -> List[identity.DefinitionId]
+  uses Panic
+{
+  var test_ids = copy checked.entries.tests
+  mut test_ids.sort_by_key_stable(fn(definition_id) { checked.core_definitions.show(definition_id) })
+  test_ids
+}
+
+fn encode_lowered_snapshot(
+  lowerer: backend.Lowerer,
+  definitions: program.Program,
+) -> Map[String, List[UInt8]] {
+  var snapshot: Map[String, List[UInt8]] = Map.with_capacity(lowerer.lowered_entries().length())
+  for entry in lowerer.lowered_entries() {
+    let key = lowered.show_item(definitions, entry.key)
+    let encoded = binary.encode(entry.value)
+    mut snapshot.insert(own key, value: own encoded)
+  }
+  snapshot
+}
+
+type LoweredSnapshot(
+  stats: compilation.LoweredDatabaseStats,
+  fragments: Map[String, List[UInt8]],
+)
+
+internal fn lower_checked_entries(
+  store: mut database.Store,
+  checked: mut CheckedCodegenState,
+  entries: List[identity.DefinitionId],
+) -> compilation.RunClosure
+  uses Panic, RunForever
+{
+  match compilation.load_run_closure(
+    mut checked.core_definitions, mut checked.type_facts,
+    mut checked.sources,
+    copy checked.mir_table,
+    mut checked.evaluations,
+    libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
+    mut store,
+    checked.session,
+    entries,
+    includes_tests: true,
+  ) {
+    Ok(closure) => own closure
+    Err(error) => Panic.crash("unexpected store error in compilation.load_run_closure: ${format.sqlite_error(error)}")
+  }
+}
+
+internal fn find_test_compiler(workspace: files.Path) -> c_compiler.Compiler
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+{
+  match c_compiler.find(workspace, x86_64_level.default, touch_time: None) {
+    Ok(compiler) => own compiler
+    Err(message) => Panic.crash("backend setup failed: ${message}")
+  }
+}
+
+fn lower_main_with_database(
+  store: mut database.Store,
+  packages: List[project.Package],
+  database_context: pipeline.DatabaseContext,
+  build_profile: profile.Profile,
+) -> LoweredSnapshot
+  uses Panic, RunForever
+{
+  var checked = check_and_lower_for_codegen(mut store, packages, database_context: database_context)
+  let main_id = checked.entries.mains.first().expect("expected app.main")
+  let closure = lower_checked_entries(mut store, mut checked, [main_id])
+  let system = libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64)
+  let stored = compilation.load_stored_code(
+    mut store, checked.session, system, closure.definitions, closure.todo_constants, build_profile,
+    x86_64_level.default, report_progress: fn(_) {},
+  ).expect("stored code")
+  let compiled = own closure.check(checked.core_definitions, checked.type_facts, mut store, checked.session, stored.fragments)
+    .expect("a checked closure")
+  let constants = own checked.evaluations.into_constants(checked.core_definitions)
+  var lowerer = backend.Lowerer.create(
+    system,
+    checked.core_definitions, checked.type_facts,
+    compiled.mir_table,
+    compiled.wrappers,
+    constants: constants,
+    stored: own stored.fragments,
+  )
+  let _ = mut lowerer.link_program(main_id, fn(_) {}).expect("a linked program")
+  let stats = match compilation.persist_lowered(
+    mut store,
+    checked.session,
+    checked.core_definitions,
+    compiled.mir_table,
+    lowerer,
+    stored.state,
+    report_progress: fn(_) {},
+  ) {
+    Ok(persisted_stats) => persisted_stats
+    Err(error) => Panic.crash("persist lowered store error: ${format.sqlite_error(error)}")
+  }
+  let fragments = encode_lowered_snapshot(lowerer, checked.core_definitions)
+  LoweredSnapshot(stats, own fragments)
+}
+
+type TestDatabaseRun(
+  records: List[backend.TestRecord],
+  stats: compilation.CodegenDatabaseStats,
+)
+
+fn run_tests_with_database(
+  store: mut database.Store,
+  workspace: files.Path,
+  packages: List[project.Package],
+  database_context: pipeline.DatabaseContext,
+) -> TestDatabaseRun
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let run, _, _ = run_tests_with_database_and_progress(mut store, workspace, packages, database_context)
+  own run
+}
+
+fn list_as_computed(records: List[backend.TestRecord]) -> List[backend.TestRecord] {
+  records.map(fn(record) { (copy record) with (cached: false) })
+}
+
+test "cold to warm lowered artifacts store Development and Release profiles side by side"
+  uses Panic, RunForever
+{
+  var store = frontend_database.open_memory_store()
+  let app_source = """
+    public type Pair(left: Int64, right: Int64)
+
+    public fn sum_pair(pair: Pair) -> Int64 {
+      pair.left + pair.right
+    }
+
+    fn main(arguments: List[String]) -> ExitCode {
+      let _ = arguments
+      let total = sum_pair(Pair(left: 20, right: 22))
+      if total == 42 {
+        ExitCode(code: 0)
+      } else {
+        ExitCode(code: 1)
+      }
+    }
+
+    """
+  let packages = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: app_source),
+  ]
+  let database_context = frontend_database.make_database_context("/workspace/codegen-profiles")
+
+  let cold_dev = lower_main_with_database(
+    mut store,
+    packages,
+    database_context,
+    build_profile: profile.Profile.Development,
+  )
+  assert cold_dev.stats.lowered_loaded == 0
+  assert cold_dev.stats.lowered_computed > 0
+
+  let cold_rel = lower_main_with_database(
+    mut store,
+    packages,
+    database_context,
+    build_profile: profile.Profile.Release,
+  )
+  assert cold_rel.stats.lowered_loaded == 0
+  assert cold_rel.stats.lowered_computed > 0
+
+  let warm_dev = lower_main_with_database(
+    mut store,
+    packages,
+    database_context,
+    build_profile: profile.Profile.Development,
+  )
+  assert warm_dev.stats.lowered_loaded == cold_dev.stats.lowered_computed
+  assert warm_dev.stats.lowered_computed == 0
+  assert warm_dev.fragments == cold_dev.fragments
+
+  let warm_rel = lower_main_with_database(
+    mut store,
+    packages,
+    database_context,
+    build_profile: profile.Profile.Release,
+  )
+  assert warm_rel.stats.lowered_loaded == cold_rel.stats.lowered_computed
+  assert warm_rel.stats.lowered_computed == 0
+  assert warm_rel.fragments == cold_rel.fragments
+
+  let _ = own store.close()
+}
+
+test "deterministic test stores result including echoed output and skips execution on warm run"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "det-test-warm")
+  var store = frontend_database.open_memory_store()
+  let app_source = """
+    test "adds and echoes" {
+      let total = echo (20 + 22)
+      assert total == 42
+    }
+
+    """
+  let packages = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: app_source),
+  ]
+  let database_context = frontend_database.make_database_context("/workspace/det-test")
+
+  let first = run_tests_with_database(mut store, workspace, packages, database_context)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 1
+  assert first.records.length() == 1
+  assert first.records[0].outcome is Passed
+  assert first.records[0].echoed is Some(echoed) && echoed.contains("42")
+
+  let second = run_tests_with_database(mut store, workspace, packages, database_context)
+  assert second.stats.tests_loaded == 1
+  assert second.stats.tests_computed == 0
+  assert second.stats.lowered_computed == 0
+  assert list_as_computed(second.records) == first.records
+
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+test "a test result loaded from the code database is reported as cached"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "cached-flag")
+  var store = frontend_database.open_memory_store()
+  let app_source = """
+    test "adds" {
+      assert 20 + 22 == 42
+    }
+
+    """
+  let packages = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: app_source),
+  ]
+  let database_context = frontend_database.make_database_context("/workspace/cached-flag")
+  let first = run_tests_with_database(mut store, workspace, packages, database_context)
+  assert first.records.length() == 1
+  assert !first.records[0].cached
+  let second = run_tests_with_database(mut store, workspace, packages, database_context)
+  assert second.stats.tests_loaded == 1
+  assert second.records.length() == 1
+  if !second.records[0].cached {
+    Panic.crash("the test result loaded from the code database is reported as computed")
+  }
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+test "editing a transitive callee reruns only the dependent test"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "helper-invalidation")
+  var store = frontend_database.open_memory_store()
+  let source_v1 = """
+    fn helper() -> Int64 {
+      10
+    }
+
+    fn forward() -> Int64 {
+      helper()
+    }
+
+    test "alpha uses helper" {
+      assert forward() == 10
+    }
+
+    test "beta is independent" {
+      assert 2 + 2 == 4
+    }
+
+    """
+  let source_v2 = """
+    fn helper() -> Int64 {
+      20
+    }
+
+    fn forward() -> Int64 {
+      helper()
+    }
+
+    test "alpha uses helper" {
+      assert forward() == 10
+    }
+
+    test "beta is independent" {
+      assert 2 + 2 == 4
+    }
+
+    """
+  let database_context = frontend_database.make_database_context("/workspace/helper-edit")
+  let packages_v1 = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: source_v1),
+  ]
+  let first = run_tests_with_database(mut store, workspace, packages_v1, database_context)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 2
+  assert first.records.length() == 2
+  assert first.records[0].outcome is Passed
+  assert first.records[1].outcome is Passed
+
+  let packages_v2 = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: source_v2),
+  ]
+  let second = run_tests_with_database(mut store, workspace, packages_v2, database_context)
+  assert second.stats.tests_loaded == 1
+  assert second.stats.tests_computed == 1
+  assert second.records.length() == 2
+  assert second.records[0].outcome is Failed
+  assert second.records[1].outcome is Passed
+
+  let third = run_tests_with_database(mut store, workspace, packages_v2, database_context)
+  assert third.stats.tests_loaded == 2
+  assert third.stats.tests_computed == 0
+  assert list_as_computed(third.records) == list_as_computed(second.records)
+
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+test "non-deterministic test using Clock is never stored and always executes"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "nondet-clock")
+  var store = frontend_database.open_memory_store()
+  let app_source = """
+    use standard.capabilities
+
+    test "reads clock capability" uses capabilities.Clock {
+      assert capabilities.Clock.tick() == 1
+    }
+
+    """
+  let packages = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: app_source),
+  ]
+  let database_context = frontend_database.make_database_context("/workspace/nondet-clock")
+
+  let first = run_tests_with_database(mut store, workspace, packages, database_context)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 1
+  assert first.records.length() == 1
+  assert first.records[0].outcome is Passed
+
+  let second = run_tests_with_database(mut store, workspace, packages, database_context)
+  assert second.stats.tests_loaded == 0
+  assert second.stats.tests_computed == 1
+  assert second.records.length() == 1
+  assert second.records[0].outcome is Passed
+
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+test "blank lines inserted above a failing test keep lowered items cached and update line number"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "site-line-shift")
+  var store = frontend_database.open_memory_store()
+  let source_v1 = """
+    test "panics with location" uses Panic {
+      Panic.crash("boom")
+    }
+
+    """
+  let source_v2 = "\n\n\n${source_v1}"
+  let database_context = frontend_database.make_database_context("/workspace/site-lines")
+
+  let packages_v1 = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: source_v1),
+  ]
+  let first = run_tests_with_database(mut store, workspace, packages_v1, database_context)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 1
+  assert first.records.length() == 1
+  assert first.records[0].outcome is Panicked
+  let Some(first_message) = first.records[0].message else {
+    Panic.crash("expected panic message on first run")
+  }
+  assert first_message.contains(":2:")
+
+  let packages_v2 = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: source_v2),
+  ]
+  let second = run_tests_with_database(mut store, workspace, packages_v2, database_context)
+  assert second.stats.lowered_computed == 0
+  assert second.stats.tests_loaded == 0
+  assert second.stats.tests_computed == 1
+  assert second.records.length() == 1
+  assert second.records[0].outcome is Panicked
+  let Some(second_message) = second.records[0].message else {
+    Panic.crash("expected panic message on second run")
+  }
+  assert second_message.contains(":5:")
+
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+test "nested struct layout change invalidates downstream lowered artifact"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "nested-layout")
+  var store = frontend_database.open_memory_store()
+  let source_v1 = """
+    public type Inner(first: Int64, second: Bool)
+
+    public type Outer(inner: Inner)
+
+    public fn pass_outer(value: Outer) -> Outer {
+      value
+    }
+
+    test "reads nested outer" {
+      let outer = pass_outer(Outer(inner: Inner(first: 11, second: true)))
+      assert outer.inner.first == 11
+    }
+
+    """
+  let source_v2 = """
+    public type Inner(first: Int64, second: Int64, third: Int64)
+
+    public type Outer(inner: Inner)
+
+    public fn pass_outer(value: Outer) -> Outer {
+      value
+    }
+
+    test "reads nested outer" {
+      let outer = pass_outer(Outer(inner: Inner(first: 11, second: 22, third: 33)))
+      assert outer.inner.first == 11
+    }
+
+    """
+  let database_context = frontend_database.make_database_context("/workspace/nested-layout")
+
+  let packages_v1 = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: source_v1),
+  ]
+  let first = run_tests_with_database(mut store, workspace, packages_v1, database_context)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 1
+  assert first.records.length() == 1
+  assert first.records[0].outcome is Passed
+
+  let packages_v2 = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: source_v2),
+  ]
+  let second = run_tests_with_database(mut store, workspace, packages_v2, database_context)
+  assert second.stats.lowered_computed > 0
+  assert second.stats.tests_loaded == 0
+  assert second.stats.tests_computed == 1
+  assert second.records.length() == 1
+  assert second.records[0].outcome is Passed
+
+  let third = run_tests_with_database(mut store, workspace, packages_v2, database_context)
+  assert third.stats.lowered_computed == 0
+  assert third.stats.tests_loaded == 1
+  assert third.stats.tests_computed == 0
+  assert third.records.length() == 1
+  assert third.records[0].outcome is Passed
+
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+fn add_source_file(package: own project.Package, name: String, text: String) -> project.Package {
+  var extended = own package
+  let file = path.FilePath(module_path: path.ModulePath(package: copy extended.name, modules: []), name: copy name)
+  mut extended.files.push(project.PackageFile(file: copy file, path: "${file.to_string()}", bytes: copy text.bytes()))
+  extended
+}
+
+test "distinct monomorphizations of a generic function accumulate in profile_artifact"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "mono-merge")
+  var store = frontend_database.open_memory_store()
+  let app_source = """
+    public fn identity[Value](value: own Value) -> Value {
+      own value
+    }
+
+    test "alpha int" {
+      assert identity(42) == 42
+    }
+
+    test "beta bool" {
+      assert identity(true)
+    }
+
+    """
+  let packages = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: app_source),
+  ]
+  let database_context = frontend_database.make_database_context("/workspace/mono-merge")
+
+  var checked_first = check_and_lower_for_codegen(mut store, packages, database_context: database_context)
+  let all_tests_first = find_app_tests(checked_first)
+  assert all_tests_first.length() == 2
+  let compiler_first = find_test_compiler(workspace)
+  match compilation.run_tests(
+    mut store,
+    checked_first.session,
+    mut checked_first.core_definitions, mut checked_first.type_facts,
+    mut checked_first.sources,
+    own checked_first.mir_table,
+    own checked_first.evaluations,
+    compiler_first,
+    build_profile: profile.Profile.Development,
+    program_path: workspace.join("tests-first"),
+    time_limit_ms: 10000,
+    tests: [all_tests_first[0]],
+    report_progress: fn(_) {},
+    report_building: fn(_) {},
+  ) {
+    RanTestsInDatabase(records, stats) => {
+      assert records.length() == 1 && records[0].outcome is Passed
+      assert stats.tests_computed == 1
+    }
+    _ => Panic.crash("expected first single test run to succeed")
+  }
+
+  var checked_second = check_and_lower_for_codegen(mut store, packages, database_context: database_context)
+  let all_tests_second = find_app_tests(checked_second)
+  assert all_tests_second.length() == 2
+  let compiler_second = find_test_compiler(workspace)
+  match compilation.run_tests(
+    mut store,
+    checked_second.session,
+    mut checked_second.core_definitions, mut checked_second.type_facts,
+    mut checked_second.sources,
+    own checked_second.mir_table,
+    own checked_second.evaluations,
+    compiler_second,
+    build_profile: profile.Profile.Development,
+    program_path: workspace.join("tests-second"),
+    time_limit_ms: 10000,
+    tests: [all_tests_second[1]],
+    report_progress: fn(_) {},
+    report_building: fn(_) {},
+  ) {
+    RanTestsInDatabase(records, stats) => {
+      assert records.length() == 1 && records[0].outcome is Passed
+      assert stats.tests_computed == 1
+    }
+    _ => Panic.crash("expected second single test run to succeed")
+  }
+
+  let combined = run_tests_with_database(mut store, workspace, packages, database_context)
+  assert combined.stats.lowered_computed == 0
+  assert combined.stats.tests_loaded == 2
+  assert combined.stats.tests_computed == 0
+  assert combined.records.length() == 2
+  assert combined.records[0].outcome is Passed
+  assert combined.records[1].outcome is Passed
+
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+test "editing a helper folded into a constant invalidates dependent test and sees updated value"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "folded-const")
+  var store = frontend_database.open_memory_store()
+  let source_v1 = """
+    fn compute() -> Int64 {
+      10
+    }
+
+    let limit: Int64 = compute()
+
+    test "uses folded constant" {
+      assert limit == 10
+    }
+
+    """
+  let source_v2 = """
+    fn compute() -> Int64 {
+      20
+    }
+
+    let limit: Int64 = compute()
+
+    test "uses folded constant" {
+      assert limit == 10
+    }
+
+    """
+  let database_context = frontend_database.make_database_context("/workspace/folded-const")
+
+  let packages_v1 = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: source_v1),
+  ]
+  let first = run_tests_with_database(mut store, workspace, packages_v1, database_context)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 1
+  assert first.records.length() == 1
+  assert first.records[0].outcome is Passed
+
+  let second = run_tests_with_database(mut store, workspace, packages_v1, database_context)
+  assert second.stats.lowered_computed == 0
+  assert second.stats.tests_loaded == 1
+  assert second.stats.tests_computed == 0
+  assert second.records.length() == 1
+  assert second.records[0].outcome is Passed
+
+  let packages_v2 = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: source_v2),
+  ]
+  let third = run_tests_with_database(mut store, workspace, packages_v2, database_context)
+  assert third.stats.tests_loaded == 0
+  assert third.stats.tests_computed == 1
+  assert third.records.length() == 1
+  assert third.records[0].outcome is Failed
+
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+type RecordedLowering(lowered: UInt64, reused: UInt64)
+
+capability RecordedBuilding {
+  fn record_building(progress: backend.Progress)
+}
+
+type BuildingLog(
+  lowerings: List[RecordedLowering],
+  optimized: UInt64,
+)
+
+fn BuildingLog.empty() -> BuildingLog {
+  BuildingLog(lowerings: [], optimized: 0)
+}
+
+impl capability RecordedBuilding for BuildingLog
+  uses Panic
+{
+  fn record_building(mut self, progress: backend.Progress) {
+    match progress {
+      Generating(Optimizing) => self.optimized += 1
+      Lowered(lowered, reused) => mut self.lowerings.push(RecordedLowering(lowered, reused))
+      _ => {}
+    }
+  }
+}
+
+fn find_last_lowering(log: BuildingLog) -> Option[RecordedLowering] {
+  log.lowerings.last()
+}
+
+fn run_tests_with_database_and_progress(
+  store: mut database.Store,
+  workspace: files.Path,
+  packages: List[project.Package],
+  database_context: pipeline.DatabaseContext,
+) -> (TestDatabaseRun, frontend_database.ProgressLog, BuildingLog)
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  run_tests_with_limit(mut store, workspace, packages, database_context, time_limit_ms: 10000)
+}
+
+fn run_tests_with_limit(
+  store: mut database.Store,
+  workspace: files.Path,
+  packages: List[project.Package],
+  database_context: pipeline.DatabaseContext,
+  time_limit_ms: UInt64,
+) -> (TestDatabaseRun, frontend_database.ProgressLog, BuildingLog)
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  var checked = check_and_lower_for_codegen(mut store, packages, database_context: database_context)
+  let tests = find_app_tests(checked)
+  let compiler = find_test_compiler(workspace)
+  var log = frontend_database.ProgressLog.empty()
+  var building_log = BuildingLog.empty()
+  let run = provide frontend_database.RecordedProgress from mut log, RecordedBuilding from mut building_log {
+    match compilation.run_tests(
+      mut store,
+      checked.session,
+      mut checked.core_definitions, mut checked.type_facts,
+      mut checked.sources,
+      own checked.mir_table,
+      own checked.evaluations,
+      compiler,
+      build_profile: profile.Profile.Development,
+      program_path: workspace.join("tests"),
+      time_limit_ms,
+      tests: tests,
+      report_progress: fn(progress) { frontend_database.RecordedProgress.record(progress) },
+      report_building: fn(progress) { RecordedBuilding.record_building(progress) },
+    ) {
+      RanTestsInDatabase(records, stats) => TestDatabaseRun(own records, stats)
+      TestBackendFailed(message) => Panic.crash("test backend failed: ${message}")
+      TestStoreError(error) => Panic.crash("test store error: ${format.sqlite_error(error)}")
+    }
+  }
+  (own run, own log, own building_log)
+}
+
+test "a changed time limit requires a fresh test result"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "time-limit")
+  var store = frontend_database.open_memory_store()
+  let packages = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: "test \"sum\" { assert 1 + 2 == 3 }"),
+  ]
+  let database_context = frontend_database.make_database_context("/workspace/time-limit")
+  let _ = run_tests_with_database(mut store, workspace, packages, database_context)
+  let _, log, _ = run_tests_with_limit(mut store, workspace, packages, database_context, time_limit_ms: 5000)
+  frontend_database.expect_last_step(log, activity: "running tests", expected: "1/1, 0 stored")
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+test "running tests in database reports computed and stored counts for lowering and running tests"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "test-progress")
+  var store = frontend_database.open_memory_store()
+  let source_v1 = """
+    fn double(value: Int64) -> Int64 {
+      value * 2
+    }
+
+    test "first test" {
+      assert double(2) == 4
+    }
+
+    test "second test" {
+      assert double(3) == 6
+    }
+
+    """
+  let source_v2 = """
+    fn double(value: Int64) -> Int64 {
+      value * 2
+    }
+
+    test "first test" {
+      assert double(2) == 4
+    }
+
+    test "second test" {
+      assert double(4) == 8
+    }
+
+    """
+  let database_context = frontend_database.make_database_context("/workspace/codegen-progress")
+  let packages_v1 = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: source_v1),
+  ]
+
+  let cold_run, cold_log, cold_building = run_tests_with_database_and_progress(mut store, workspace, packages_v1, database_context)
+  assert cold_run.stats.tests_loaded == 0 && cold_run.stats.tests_computed == 2
+  let Some(cold_lowering) = find_last_lowering(cold_building) else {
+    Panic.crash("missing lowering progress on cold run")
+  }
+  assert cold_lowering.lowered > 0
+  assert cold_lowering.reused == 0
+  assert frontend_database.find_last_step(cold_log, activity: "running tests")
+    == Some(frontend_database.RecordedStep(activity: "running tests", completed: 2, total: 2, stored: Some(0)))
+
+  let warm_run, warm_log, warm_building = run_tests_with_database_and_progress(mut store, workspace, packages_v1, database_context)
+  assert warm_run.stats.lowered_loaded == 0 && warm_run.stats.lowered_computed == 0
+  assert warm_run.stats.tests_loaded == 2 && warm_run.stats.tests_computed == 0
+  assert find_last_lowering(warm_building) is None
+  assert frontend_database.find_last_step(warm_log, activity: "running tests")
+    == Some(frontend_database.RecordedStep(activity: "running tests", completed: 0, total: 0, stored: Some(2)))
+
+  let packages_v2 = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: source_v2),
+  ]
+  let partial_run, partial_log, partial_building = run_tests_with_database_and_progress(mut store, workspace, packages_v2, database_context)
+  assert partial_run.stats.lowered_loaded > 0 && partial_run.stats.lowered_computed > 0
+  assert partial_run.stats.tests_loaded == 1 && partial_run.stats.tests_computed == 1
+  let Some(partial_lowering) = find_last_lowering(partial_building) else {
+    Panic.crash("missing lowering progress on partial run")
+  }
+  assert partial_lowering.lowered >= partial_run.stats.lowered_computed
+  assert partial_lowering.reused == partial_run.stats.lowered_loaded
+  testing.expect_strings(
+    "only newly lowered definitions enter optimization",
+    expected: ["${cold_lowering.lowered}", "0", "${partial_lowering.lowered}"],
+    actual: ["${cold_building.optimized}", "${warm_building.optimized}", "${partial_building.optimized}"],
+  )
+  assert frontend_database.find_last_step(partial_log, activity: "running tests")
+    == Some(frontend_database.RecordedStep(activity: "running tests", completed: 1, total: 1, stored: Some(1)))
+
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+test "only a test that uses an unfinished constant is incomplete"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "unfinished-constant")
+  var store = frontend_database.open_memory_store()
+  let source = """
+    let limit: Int64 = todo
+
+    fn increment(value: Int64) -> Int64 {
+      value + 1
+    }
+
+    fn read_limit() -> Int64 {
+      increment(limit)
+    }
+
+    test "first reader" {
+      assert read_limit() == 1
+    }
+
+    test "second reader" {
+      assert read_limit() == 2
+    }
+
+    test "counts" {
+      assert increment(1) == 2
+    }
+
+    test "third count" {
+      assert increment(2) == 3
+    }
+
+    """
+  let packages = [make_minimal_runnable_standard_package(), frontend_module.make_source_package("app", text: source)]
+  let database_context = frontend_database.make_database_context("/workspace/unfinished-constant")
+  let run, _, _ = run_tests_with_database_and_progress(mut store, workspace, packages, database_context)
+  testing.expect_strings(
+    "outcomes",
+    expected: ["passed", "incomplete", "incomplete", "passed"],
+    actual: run.records.map(fn(record) { copy backend.show_outcome(record.outcome) }),
+  )
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+test "stored code of a reader follows its constant into and out of a todo"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "constant-into-todo")
+  var store = frontend_database.open_memory_store()
+  let database_context = frontend_database.make_database_context("/workspace/constant-into-todo")
+  var outcomes: List[String] = []
+  for (limit, marker) in [("1", "Marker()"), ("todo", "todo"), ("1", "Marker()")] {
+    let source = """
+      type Marker()
+
+      let limit: Int64 = ${limit}
+
+      let marker: Marker = ${marker}
+
+      fn read_limit() -> Int64 {
+        limit
+      }
+
+      fn read_marker() -> Marker {
+        copy marker
+      }
+
+      test "limit" {
+        assert read_limit() == 1
+      }
+
+      test "marker" {
+        let _ = read_marker()
+      }
+
+      """
+    let packages = [make_minimal_runnable_standard_package(), frontend_module.make_source_package("app", text: source)]
+    let run, _, _ = run_tests_with_database_and_progress(mut store, workspace, packages, database_context)
+    mut outcomes.append(run.records.map(fn(record) { copy backend.show_outcome(record.outcome) }))
+  }
+  testing.expect_strings(
+    "outcomes",
+    expected: ["passed", "passed", "incomplete", "incomplete", "passed", "passed"],
+    actual: outcomes,
+  )
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+test "lowering skips stored functions unreachable from pending tests"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "reached-lowering")
+  var store = frontend_database.open_memory_store()
+  let source_v1 = """
+    fn double(value: Int64) -> Int64 {
+      value * 2
+    }
+
+    fn triple(value: Int64) -> Int64 {
+      value * 3
+    }
+
+    test "doubles" {
+      assert double(2) == 4
+    }
+
+    test "triples" {
+      assert triple(2) == 6
+    }
+
+    """
+  let source_v2 = """
+    fn double(value: Int64) -> Int64 {
+      value * 2
+    }
+
+    fn triple(value: Int64) -> Int64 {
+      value * 3
+    }
+
+    test "doubles" {
+      assert double(2) == 4
+    }
+
+    test "triples" {
+      assert 2 * 3 == 6
+    }
+
+    """
+  let database_context = frontend_database.make_database_context("/workspace/reached-lowering")
+  let packages_v1 = [make_minimal_runnable_standard_package(), frontend_module.make_source_package("app", text: source_v1)]
+  let _ = run_tests_with_database_and_progress(mut store, workspace, packages_v1, database_context)
+  let packages_v2 = [make_minimal_runnable_standard_package(), frontend_module.make_source_package("app", text: source_v2)]
+  let second_run, _, second_building = run_tests_with_database_and_progress(mut store, workspace, packages_v2, database_context)
+  let Some(lowering) = find_last_lowering(second_building) else {
+    Panic.crash("missing lowering progress on the second run")
+  }
+  if lowering.reused != second_run.stats.lowered_loaded {
+    let loaded = second_run.stats.lowered_loaded
+    Panic.crash("expected all ${loaded} loaded items to be reused, got ${lowering.reused}")
+  }
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+test "running tests in database reports each read and write of the code database as a stage"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "test-database-stages")
+  var store = frontend_database.open_memory_store()
+  let source = """
+    test "answer" {
+      assert 6 * 7 == 42
+    }
+
+    """
+  let database_context = frontend_database.make_database_context("/workspace/codegen-database-stages")
+  let packages = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: source),
+  ]
+
+  let _, cold_log, _ = run_tests_with_database_and_progress(mut store, workspace, packages, database_context)
+  testing.expect_strings(
+    "cold run stages",
+    expected: ["loading test results", "loading lowered code", "storing lowered code", "storing test results"],
+    actual: cold_log.activities,
+  )
+
+  let _, warm_log, _ = run_tests_with_database_and_progress(mut store, workspace, packages, database_context)
+  testing.expect_strings(
+    "warm run stages",
+    expected: ["loading test results"],
+    actual: warm_log.activities,
+  )
+
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+test "a warm build loads MIR only for the called method of a type"
+  uses Panic, RunForever
+{
+  var store = frontend_database.open_memory_store()
+  let source = """
+    type Counter(value: UInt8)
+
+    fn Counter.read(self) -> UInt8 { self.value }
+
+    fn Counter.unused(self) -> UInt8 { self.value }
+
+    fn main(arguments: List[String]) -> ExitCode {
+      let counter = Counter(value: 0)
+      ExitCode(code: counter.read())
+    }
+    """
+  let packages = [make_minimal_runnable_standard_package(), frontend_module.make_source_package("app", text: source)]
+  let database_context = frontend_database.make_database_context("/workspace/method-mir")
+  let _ = check_and_lower_for_codegen(mut store, packages, database_context: database_context)
+  var warm = check_and_lower_for_codegen(mut store, packages, database_context: database_context)
+  let main_id = warm.entries.mains.first().expect("expected app.main")
+  let closure = lower_checked_entries(mut store, mut warm, [main_id])
+  let methods = loaded_bodies(warm, closure, ["app.Counter.read", "app.Counter.unused"])
+  testing.expect_strings("methods with MIR", expected: ["app.Counter.read"], actual: methods)
+  let _ = own store.close()
+}
+
+test "warm generic dependency loads stored positions from the database"
+  uses Panic, RunForever
+{
+  var store = frontend_database.open_memory_store()
+  var standard_package = make_minimal_runnable_standard_package()
+  mut standard_package.files.push(
+    make_standard_file(
+      modules: ["helper"],
+      name: "helper",
+      text: """
+        public fn identity[T](value: own T) -> T {
+          let result = own value
+          own result
+        }
+
+        """,
+    ),
+  )
+  let app_v1 = """
+    use standard.helper
+
+    fn main(arguments: List[String]) -> ExitCode {
+      let _ = arguments
+      let value = helper.identity(42)
+      if value == 42 {
+        ExitCode(code: 0)
+      } else {
+        ExitCode(code: 1)
+      }
+    }
+
+    """
+  let app_v2 = """
+    use standard.helper
+
+    type Boxed(value: Int64)
+
+    fn main(arguments: List[String]) -> ExitCode {
+      let _ = arguments
+      let boxed = helper.identity(Boxed(value: 42))
+      if boxed.value == 42 {
+        ExitCode(code: 0)
+      } else {
+        ExitCode(code: 1)
+      }
+    }
+
+    """
+  let database_context = frontend_database.make_database_context("/workspace/warm-generic-instantiation")
+  let packages_v1 = [
+    copy standard_package,
+    frontend_module.make_source_package("app", text: app_v1),
+  ]
+  let cold = lower_main_with_database(
+    mut store,
+    packages_v1,
+    database_context,
+    build_profile: profile.Profile.Development,
+  )
+  assert cold.stats.lowered_computed > 0
+
+  let packages_v2 = [
+    own standard_package,
+    frontend_module.make_source_package("app", text: app_v2),
+  ]
+  var checked_v2 = check_and_lower_for_codegen(mut store, packages_v2, database_context: database_context)
+  let main_id = checked_v2.entries.mains.first().expect("expected app.main")
+  let helper_identity_id = identity.make_definition_id(path.ItemPath.Top(
+    module_path: path.ModulePath(package: copy path.standard_package(), modules: ["helper"]),
+    name: "identity",
+  ))
+  assert checked_v2.sources.find_positions(helper_identity_id) is None
+  let _ = lower_checked_entries(mut store, mut checked_v2, [main_id])
+  assert checked_v2.sources.find_positions(helper_identity_id) is Some(_)
+
+  let warm = lower_main_with_database(
+    mut store,
+    packages_v2,
+    database_context,
+    build_profile: profile.Profile.Development,
+  )
+  assert warm.stats.lowered_loaded > 0
+  assert warm.stats.lowered_computed > 0
+
+  let _ = own store.close()
+}
+
+test "code generation follows newly reachable transitive dependencies"
+  uses Panic, RunForever
+{
+  var store = frontend_database.open_memory_store()
+  let chain_source = """
+    public fn outer() -> Int64 {
+      inner()
+    }
+
+    fn inner() -> Int64 {
+      leaf()
+    }
+
+    fn leaf() -> Int64 {
+      42
+    }
+
+    public fn unused_helper() -> Int64 {
+      99
+    }
+
+    """
+  var standard_package = make_minimal_runnable_standard_package()
+  mut standard_package.files.push(
+    make_standard_file(
+      modules: ["chain"],
+      name: "chain",
+      text: chain_source,
+    ),
+  )
+  let app_v1 = """
+    fn main(arguments: List[String]) -> ExitCode {
+      let _ = arguments
+      ExitCode(code: 0)
+    }
+
+    """
+  let app_v2 = """
+    use standard.chain
+
+    fn main(arguments: List[String]) -> ExitCode {
+      let _ = arguments
+      if chain.outer() == 42 {
+        ExitCode(code: 0)
+      } else {
+        ExitCode(code: 1)
+      }
+    }
+
+    """
+  let database_context = frontend_database.make_database_context("/workspace/multi-hop-codegen-waves")
+  let _ = check_and_lower_for_codegen(
+    mut store,
+    [copy standard_package, frontend_module.make_source_package("app", text: app_v1)],
+    database_context: database_context,
+  )
+
+  let snapshot = lower_main_with_database(
+    mut store,
+    [own standard_package, frontend_module.make_source_package("app", text: app_v2)],
+    database_context,
+    build_profile: profile.Profile.Development,
+  )
+  assert snapshot.stats.lowered_computed > 0
+
+  let _ = own store.close()
+}
+
+fn count_definitions_lowered_for_call(tag: String, standard_files: List[project.PackageFile], call: String) -> UInt64
+  uses Panic, RunForever
+{
+  var store = frontend_database.open_memory_store()
+  var standard_package = make_minimal_runnable_standard_package()
+  mut standard_package.files.append_items(standard_files)
+  let database_context = frontend_database.make_database_context("/workspace/${tag}")
+  let app_without_call = """
+    fn main(arguments: List[String]) -> ExitCode {
+      let _ = arguments
+      ExitCode(code: 0)
+    }
+
+    """
+  let _ = check_and_lower_for_codegen(
+    mut store,
+    [copy standard_package, frontend_module.make_source_package("app", text: app_without_call)],
+    database_context: database_context,
+  )
+  let app_with_call = """
+    use standard.measure
+
+    fn main(arguments: List[String]) -> ExitCode {
+      let _ = arguments
+      let _ = ${call}
+      ExitCode(code: 0)
+    }
+
+    """
+  let snapshot = lower_main_with_database(
+    mut store,
+    [own standard_package, frontend_module.make_source_package("app", text: app_with_call)],
+    database_context,
+    build_profile: profile.Profile.Development,
+  )
+  let _ = own store.close()
+  snapshot.stats.lowered_computed
+}
+
+test "lowering a program infers a stored body that calls a prelude method"
+  uses Panic, RunForever
+{
+  let floats = """
+    public fn Float64.absolute(self) -> Float64 { self }
+
+    """
+  let measure = """
+    fn read_sample() -> Float64 { 1.5 }
+
+    public fn measure_sample() {
+      let _ = read_sample().absolute()
+    }
+
+    """
+  let lowered_count = count_definitions_lowered_for_call(
+    tag: "stored-body-prelude-method",
+    standard_files: [
+      make_standard_file(modules: ["numbers", "floats"], name: "floats", text: floats),
+      make_standard_file(modules: ["measure"], name: "measure", text: measure),
+    ],
+    call: "measure.measure_sample()",
+  )
+  assert lowered_count > 0
+}
+
+test "lowering a program infers a stored body that calls a method on a type that only its file imports"
+  uses Panic, RunForever
+{
+  let scaling = """
+    public type Value(n: Int64)
+
+    public fn Value.scale(self) -> Int64 { self.n }
+
+    """
+  let measure = """
+    use standard.scaling
+
+    public fn magnitude(value: Int64) -> Int64 { scaling.Value(value).scale() }
+
+    """
+  let lowered_count = count_definitions_lowered_for_call(
+    tag: "stored-body-imported-method",
+    standard_files: [
+      make_standard_file(modules: ["scaling"], name: "scaling", text: scaling),
+      make_standard_file(modules: ["measure"], name: "measure", text: measure),
+    ],
+    call: "measure.magnitude(2)",
+  )
+  assert lowered_count > 0
+}
+
+test "pure test provide caches test result and invalidates when provider body changes"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "test-provide-cache")
+  var store = frontend_database.open_memory_store()
+  let source_v1 = """
+    capability Value {
+      fn read() -> Int64
+    }
+
+    type FixedValue(number: Int64)
+
+    impl capability Value for FixedValue {
+      fn read(self) -> Int64 {
+        self.number
+      }
+    }
+
+    test provide Value(run) {
+      let provider = FixedValue(number: 10)
+      provide Value from provider {
+        run()
+      }
+    }
+
+    test "reads provided value" uses Value {
+      assert Value.read() == 10
+    }
+
+    """
+  let source_v2 = """
+    capability Value {
+      fn read() -> Int64
+    }
+
+    type FixedValue(number: Int64)
+
+    impl capability Value for FixedValue {
+      fn read(self) -> Int64 {
+        self.number
+      }
+    }
+
+    test provide Value(run) {
+      let provider = FixedValue(number: 99)
+      provide Value from provider {
+        run()
+      }
+    }
+
+    test "reads provided value" uses Value {
+      assert Value.read() == 10
+    }
+
+    """
+  let database_context = frontend_database.make_database_context("/workspace/test-provide-cache")
+  let packages_v1 = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: source_v1),
+  ]
+
+  let first = run_tests_with_database(mut store, workspace, packages_v1, database_context)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 1
+  assert first.records.length() == 1
+  assert first.records[0].outcome is Passed
+
+  let second = run_tests_with_database(mut store, workspace, packages_v1, database_context)
+  assert second.stats.tests_loaded == 1
+  assert second.stats.tests_computed == 0
+  assert list_as_computed(second.records) == first.records
+
+  let packages_v2 = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: source_v2),
+  ]
+  let third = run_tests_with_database(mut store, workspace, packages_v2, database_context)
+  assert third.stats.tests_loaded == 0
+  assert third.stats.tests_computed == 1
+  assert third.records.length() == 1
+  assert third.records[0].outcome is Failed
+
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+test "test provide using Clock marks dependent test non-deterministic"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "test-provide-nondet")
+  var store = frontend_database.open_memory_store()
+  let app_source = """
+    use standard.capabilities
+
+    capability Ticked {
+      fn read() -> Int64
+    }
+
+    type TickedValue(number: Int64)
+
+    impl capability Ticked for TickedValue {
+      fn read(self) -> Int64 {
+        self.number
+      }
+    }
+
+    test provide Ticked(run) uses capabilities.Clock {
+      let provider = TickedValue(number: capabilities.Clock.tick())
+      provide Ticked from provider {
+        run()
+      }
+    }
+
+    test "reads clock-backed provider" uses Ticked {
+      assert Ticked.read() == 1
+    }
+
+    """
+  let packages = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: app_source),
+  ]
+  let database_context = frontend_database.make_database_context("/workspace/test-provide-nondet")
+
+  let first = run_tests_with_database(mut store, workspace, packages, database_context)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 1
+  assert first.records.length() == 1
+  assert first.records[0].outcome is Passed
+
+  let second = run_tests_with_database(mut store, workspace, packages, database_context)
+  assert second.stats.tests_loaded == 0
+  assert second.stats.tests_computed == 1
+  assert second.records.length() == 1
+  assert second.records[0].outcome is Passed
+
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+test "tests with the same name in distinct modules both execute and cache independently"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "test-names-across-modules")
+  var store = frontend_database.open_memory_store()
+  let alpha_source = """
+    test "adds" {
+      assert 1 + 1 == 2
+    }
+
+    """
+  let beta_source = """
+    test "adds" {
+      assert 2 + 2 == 5
+    }
+
+    """
+  let packages = [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_multi_file_package(
+      "app",
+      files: [
+        frontend_module.mod_file("alpha", alpha_source),
+        frontend_module.mod_file("beta", beta_source),
+      ],
+    ),
+  ]
+  let database_context = frontend_database.make_database_context("/workspace/test-names-across-modules")
+
+  let first = run_tests_with_database(mut store, workspace, packages, database_context)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 2
+  assert first.records.length() == 2
+  assert first.records.any(fn(record) { record.outcome is Passed })
+  assert first.records.any(fn(record) { record.outcome is Failed })
+
+  let second = run_tests_with_database(mut store, workspace, packages, database_context)
+  assert second.stats.tests_loaded == 2
+  assert second.stats.tests_computed == 0
+  assert list_as_computed(second.records) == first.records
+
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+}
+
+test "warm load_run_closure computes method signatures on lazy interface loads"
+  uses Panic, RunForever
+{
+  var store = frontend_database.open_memory_store()
+  let speaker_source = """
+    public type Speaker(value: UInt8)
+
+    public fn Speaker.greeting(self) -> UInt8 { self.base() }
+
+    public fn Speaker.base(self) -> UInt8 {
+      self.value
+    }
+
+    """
+  var standard_package = make_minimal_runnable_standard_package()
+  mut standard_package.files.push(
+    make_standard_file(
+      modules: ["greet"],
+      name: "greet",
+      text: speaker_source,
+    ),
+  )
+  let app_source = """
+    use standard.greet
+
+    fn main(arguments: List[String]) -> ExitCode {
+      let _ = arguments
+      let speaker = greet.Speaker(value: 0)
+      ExitCode(code: speaker.greeting())
+    }
+
+    """
+  let packages = [
+    own standard_package,
+    frontend_module.make_source_package("app", text: app_source),
+  ]
+  let database_context = frontend_database.make_database_context("/workspace/warm-method")
+
+  let cold = lower_main_with_database(
+    mut store,
+    packages,
+    database_context,
+    build_profile: profile.Profile.Development,
+  )
+  assert cold.stats.lowered_computed > 0
+
+  let warm = lower_main_with_database(
+    mut store,
+    packages,
+    database_context,
+    build_profile: profile.Profile.Development,
+  )
+  assert warm.stats.lowered_loaded > 0
+
+  let _ = own store.close()
+}
+
+test "a warm build restores the computed constant reachable from main"
+  uses Panic, RunForever
+{
+  var store = frontend_database.open_memory_store()
+  let source = """
+    fn status() -> UInt8 { 7 }
+    let code: UInt8 = status()
+    let unused: UInt8 = 9
+
+    fn main(arguments: List[String]) -> ExitCode {
+      ExitCode(code: code)
+    }
+    """
+  let packages = [make_minimal_runnable_standard_package(), frontend_module.make_source_package("app", text: source)]
+  let context = frontend_database.make_database_context("/workspace/build-constant")
+  let _ = check_and_lower_for_codegen(mut store, packages, database_context: context)
+  var warm = check_and_lower_for_codegen(mut store, packages, database_context: context)
+  let main_id = warm.entries.mains.first().expect("expected app.main")
+  let _ = lower_checked_entries(mut store, mut warm, [main_id])
+  let constants = own warm.evaluations.into_constants(warm.core_definitions)
+  var values: List[String] = []
+  for constant, value in constants {
+    if value is Evaluated(Integer(value: number, ..)) {
+      mut values.push("${warm.core_definitions.show(constant)} = ${format.big_integer(number)}")
+    }
+  }
+  testing.expect_strings("constants for codegen", expected: ["app.code = 7"], actual: values)
+  let _ = own store.close()
+}
+
+fn loaded_bodies(checked: CheckedCodegenState, closure: compilation.RunClosure, paths: List[String]) -> List[String]
+  uses Panic
+{
+  var loaded: Set[String] = []
+  for instance in closure.instances {
+    if closure.mir_table.find_body(instance.definition) is Some(_) {
+      mut loaded.insert(checked.core_definitions.show(instance.definition))
+    }
+  }
+  paths.filter(fn(name) { loaded.contains(name) })
+}
+
+test "a warm build loads the function stored in a record without loading its initializer"
+  uses Panic, RunForever
+{
+  var store = frontend_database.open_memory_store()
+  let source = """
+    type Handler(run: fn() -> UInt8)
+    fn status() -> UInt8 { 7 }
+    fn select() -> Handler { Handler(run: status) }
+    let handler: Handler = select()
+
+    fn main(arguments: List[String]) -> ExitCode {
+      let run = handler.run
+      ExitCode(code: run())
+    }
+    """
+  let packages = [make_minimal_runnable_standard_package(), frontend_module.make_source_package("app", text: source)]
+  let context = frontend_database.make_database_context("/workspace/handler-constant")
+  let _ = check_and_lower_for_codegen(mut store, packages, database_context: context)
+  var warm = check_and_lower_for_codegen(mut store, packages, database_context: context)
+  let main_id = warm.entries.mains.first().expect("expected app.main")
+  let closure = lower_checked_entries(mut store, mut warm, [main_id])
+  let bodies = loaded_bodies(warm, closure, ["app.handler", "app.select", "app.status"])
+  testing.expect_strings("runtime MIR", expected: ["app.status"], actual: bodies)
+  let _ = own store.close()
+}
+
+test "a fresh evaluation supplies the runtime value without loading the initializer again"
+  uses Panic, RunForever
+{
+  var store = frontend_database.open_memory_store()
+  let source = """
+    fn status() -> UInt8 { 7 }
+    let code: UInt8 = status()
+
+    fn main(arguments: List[String]) -> ExitCode {
+      ExitCode(code: code)
+    }
+    """
+  var checked = check_and_lower_for_codegen(
+    mut store,
+    [make_minimal_runnable_standard_package(), frontend_module.make_source_package("app", text: source)],
+    database_context: frontend_database.make_database_context("/workspace/fresh-constant"),
+  )
+  let main_id = checked.entries.mains.first().expect("expected app.main")
+  checked.mir_table = mir.MirTable.default()
+  let closure = lower_checked_entries(mut store, mut checked, [main_id])
+  testing.expect_strings("runtime MIR", expected: ["app.main"], actual: loaded_bodies(checked, closure, ["app.code", "app.main", "app.status"]))
+  let _ = own store.close()
+}
+
+test "editing an inlined generic constructor invalidates the cached caller"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = create_test_workspace(tag: "inlined-constructor")
+  var store = frontend_database.open_memory_store()
+  let database_context = frontend_database.make_database_context("/workspace/inlined-constructor")
+  let caller = """
+    type Triple(x: Int64, y: Int64, z: Int64)
+    type Box[T](value: T)
+
+    test "construct" uses Panic {
+      let box = wrap(Triple(x: 1, y: 2, z: 3))
+      assert box.value.x == 1
+    }
+
+    """
+  let original = """
+    fn wrap[T](value: own T) -> Box[T] uses Panic { Box(value: own value) }
+    """
+  let edited = """
+    fn wrap[T](value: own T) -> Box[T] uses Panic { Panic.crash("edited") }
+    """
+  let first = run_tests_with_database(mut store, workspace, [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: "${caller}${original}"),
+  ], database_context)
+  let second = run_tests_with_database(mut store, workspace, [
+    make_minimal_runnable_standard_package(),
+    frontend_module.make_source_package("app", text: "${caller}${edited}"),
+  ], database_context)
+  let _ = own store.close()
+  let _ = files.remove_all(workspace)
+  testing.expect_strings(
+    "constructor results",
+    expected: ["passed", "panicked"],
+    actual: [copy backend.show_outcome(first.records[0].outcome), copy backend.show_outcome(second.records[0].outcome)],
+  )
+}
+
+test "a method named default on SystemClock is not a runtime root" uses Panic, RunForever {
+  var store = frontend_database.open_memory_store()
+  var standard = make_minimal_runnable_standard_package()
+  mut standard.files.push(make_standard_file(["system", "clock"], name: "extra", text: """
+    public fn SystemClock.default() -> SystemClock { SystemClock() }
+    """))
+  let app = frontend_module.make_source_package("app", text: """
+    use standard.capabilities
+
+    test "read" uses capabilities.Clock { assert capabilities.Clock.tick() == 1 }
+    """)
+  var program = check_and_lower_for_codegen(mut store, [own standard, own app], frontend_database.make_database_context("/workspace/clock-default"))
+  let tests = find_app_tests(program)
+  let closure = lower_checked_entries(mut store, mut program, tests)
+  let clock = identity.make_definition_id(path.make_standard_path(["system", "clock"], name: "SystemClock"))
+  if closure.definitions.contains(identity.member_id(clock, "default")) {
+    Panic.crash("Expected a stateless Clock provider, got SystemClock.default in the run closure")
+  }
+  own store.close().expect("close store")
+}
+
+test "a prebuilt test runner loads the system provider for its own capability" uses Panic, RunForever {
+  var store = frontend_database.open_memory_store()
+  let standard = frontend_module.make_multi_file_package("standard", files: [
+    frontend_module.mod_file("capabilities", """
+      public capability Clock {
+        fn tick() -> UInt64
+      }
+
+      """),
+    frontend_module.ModuleFileSource(modules: ["system", "clock"], name: "clock", text: """
+      use standard.capabilities
+      public type SystemClock()
+      impl capability capabilities.Clock for SystemClock {
+        fn tick(self) -> UInt64 { 1 }
+      }
+
+      """),
+    frontend_module.ModuleFileSource(modules: ["system", "test_runner"], name: "runner", text: """
+      use standard.capabilities
+      internal fn run() -> UInt64 uses capabilities.Clock { capabilities.Clock.tick() }
+
+      """),
+  ])
+  let producer = frontend_database.make_database_context("/workspace/clock")
+  let checked = frontend_database.check_in_database(mut store, [standard], target: "standard", database_context: producer)
+  var consumer = frontend_database.make_database_context("/workspace/runner")
+  mut consumer.prebuilt_packages.insert(copy path.standard_package(), value: checked.package_ids[path.standard_package()])
+  let app = frontend_module.make_source_package("app", text: "test \"empty\" {}\n")
+  var program = check_and_lower_for_codegen(mut store, [own standard with (files: []), own app], consumer)
+  let tests = find_app_tests(program)
+  let _ = lower_checked_entries(mut store, mut program, tests)
+  let clock = identity.make_definition_id(path.make_standard_path(["capabilities"], name: "Clock"))
+  let Some(provider) = program.core_definitions.read_capability_interface(clock).system_provider else {
+    Panic.crash("Expected the system Clock provider")
+  }
+  if program.core_definitions.find_provider_interface(provider.implementation) is None {
+    Panic.crash("The test runner did not load its system Clock provider")
+  }
+  own store.close().expect("close store")
+}
+
+fn list_compiled_bodies(store: mut database.Store, source: String) -> List[String]
+  uses Panic, RunForever
+{
+  let packages = [make_minimal_runnable_standard_package(), frontend_module.make_source_package("app", text: source)]
+  var checked = check_and_lower_for_codegen(mut store, packages, frontend_database.make_database_context("/workspace/compiled-bodies"))
+  let main_id = checked.entries.mains.first().expect("expected app.main")
+  let closure = lower_checked_entries(mut store, mut checked, [main_id])
+  let stored = compilation.load_stored_code(
+    mut store, checked.session, libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64), closure.definitions,
+    closure.todo_constants, profile.Profile.Development,
+    x86_64_level.default, report_progress: fn(_) {},
+  ).expect("stored code")
+  let compiled = own closure.check(checked.core_definitions, checked.type_facts, mut store, checked.session, stored.fragments)
+    .expect("a checked closure")
+  var names: List[String] = []
+  for id, _ in compiled.mir_table.bodies {
+    let name = checked.core_definitions.show(id)
+    if name.starts_with("app.") { mut names.push(own name) }
+  }
+  mut names.sort()
+  own names
+}
+
+test "a body whose code is stored is left out of the compiled bodies" uses Panic, RunForever {
+  var store = frontend_database.open_memory_store()
+  let original = """
+    fn status() -> UInt8 { 7 }
+    fn main(arguments: List[String]) -> ExitCode { ExitCode(code: status()) }
+    """
+  let edited = """
+    fn status() -> UInt8 { 7 }
+    fn main(arguments: List[String]) -> ExitCode { ExitCode(code: status() + 1) }
+    """
+  let packages = [make_minimal_runnable_standard_package(), frontend_module.make_source_package("app", text: original)]
+  let _ = lower_main_with_database(
+    mut store, packages, frontend_database.make_database_context("/workspace/compiled-bodies"), build_profile: profile.Profile.Development,
+  )
+  testing.expect_strings("bodies after no edit", expected: [], actual: list_compiled_bodies(mut store, original))
+  testing.expect_strings("bodies after an edit of main", expected: ["app.main"], actual: list_compiled_bodies(mut store, edited))
+  let _ = own store.close()
+}
+
+internal fn make_standard_with_helper(inner: String) -> project.Package {
+  var standard = make_minimal_runnable_standard_package()
+  mut standard.files.push(make_standard_file(
+    modules: ["helper"], name: "helper",
+    text: """
+      public fn outer() -> UInt8 { inner() }
+
+      fn inner() -> UInt8 { ${inner} }
+
+      """,
+  ))
+  own standard
+}
+
+fn compiles_helper(store: mut database.Store, standard: own project.Package) -> Bool
+  uses Panic, RunForever
+{
+  let app = frontend_module.make_source_package("app", text: """
+    use standard.helper
+
+    fn main(arguments: List[String]) -> ExitCode { ExitCode(code: helper.outer()) }
+    """)
+  var checked = check_and_lower_for_codegen(mut store, [own standard, own app], frontend_database.make_database_context("/workspace/reached-by-main"))
+  let main_id = checked.entries.mains.first().expect("expected app.main")
+  let inner = identity.make_definition_id(path.make_standard_path(["helper"], name: "inner"))
+  let closure = lower_checked_entries(mut store, mut checked, [main_id])
+  let compiled = own closure.check(checked.core_definitions, checked.type_facts, mut store, checked.session, stored: [:])
+    .expect("ownership facts for every reached body")
+  compiled.mir_table.bodies.contains(inner)
+}
+
+test "a body of another package that only main reaches has ownership facts" uses Panic, RunForever {
+  var store = frontend_database.open_memory_store()
+  assert compiles_helper(mut store, make_standard_with_helper("1"))
+  let _ = own store.close()
+}
+
+test "an edited body of another package that only an unchanged main reaches has ownership facts" uses Panic, RunForever {
+  var store = frontend_database.open_memory_store()
+  assert compiles_helper(mut store, make_standard_with_helper("1"))
+  assert compiles_helper(mut store, make_standard_with_helper("2"))
+  let _ = own store.close()
+}
+
+fn compiles_on_a_fresh_store(standard: own project.Package, text: String) -> Bool
+  uses Panic, RunForever
+{
+  var store = frontend_database.open_memory_store()
+  let packages = [own standard, frontend_module.make_source_package("app", text)]
+  var checked = check_and_lower_for_codegen(mut store, packages, frontend_database.make_database_context("/workspace/fresh-store"))
+  let main_id = checked.entries.mains.first().expect("expected app.main")
+  let closure = lower_checked_entries(mut store, mut checked, [main_id])
+  let compiled = own closure.check(checked.core_definitions, checked.type_facts, mut store, checked.session, stored: [:])
+  let _ = own store.close()
+  compiled is Ok(_)
+}
+
+test "an uncalled method of a provided capability has ownership facts" uses Panic, RunForever {
+  var standard = make_minimal_runnable_standard_package()
+  mut standard.files.push(make_standard_file(
+    modules: ["meter"], name: "meter",
+    text: """
+      public capability Meter {
+        fn read() -> UInt8
+        fn limit() -> UInt8
+      }
+
+      public type Fixed(value: UInt8)
+
+      impl capability Meter for Fixed {
+        fn read(self) -> UInt8 { self.value }
+        fn limit(self) -> UInt8 { 9 }
+      }
+
+      """,
+  ))
+  assert compiles_on_a_fresh_store(own standard, """
+    use standard.meter
+
+    fn measure() -> UInt8 uses meter.Meter { meter.Meter.read() }
+
+    fn main(arguments: List[String]) -> ExitCode {
+      let fixed = meter.Fixed(value: 0)
+      ExitCode(code: provide meter.Meter from fixed { measure() })
+    }
+    """)
+}
+
+test "the write of a word that a generic hash instantiates has ownership facts" uses Panic, RunForever {
+  assert compiles_on_a_fresh_store(make_minimal_runnable_standard_package(), """
+    use standard.hashing
+    fn digest[Value: Hash](value: Value, state: Hasher) -> Hasher { hashing.hash(value, state) }
+
+    fn main(arguments: List[String]) -> ExitCode {
+      let number: UInt64 = 5
+      let _ = digest(number, Hasher(state: 1))
+      ExitCode(code: 0)
+    }
+    """)
+}
+
+test "a body without stored ownership facts cannot be compiled" uses Panic, RunForever {
+  var store = frontend_database.open_memory_store()
+  let source = """
+    fn main(arguments: List[String]) -> ExitCode {
+      let _ = arguments
+      ExitCode(code: 0)
+    }
+    """
+  var core_definitions, sources, entries, session = match pipeline.check_program(
+    [make_minimal_runnable_standard_package(), frontend_module.make_source_package("app", text: source)],
+    [path.Package(parts: ["app"])],
+    mut store,
+    frontend_database.make_database_context("/workspace/unchecked-body"),
+    report_progress: fn(_) {},
+  ) {
+    Checked(definitions, sources, entries, session, ..) => (own definitions, own sources, own entries, own session)
+    Failed(_) | StoreError(_) => Panic.crash("the frontend rejected the program")
+  }
+  var type_facts = type_properties.derive(core_definitions)
+  let system = libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64)
+  var evaluations = compilation.Evaluations.empty(system)
+  let main_id = entries.mains.first().expect("expected app.main")
+  let closure = compilation.load_run_closure(
+    mut core_definitions, mut type_facts, mut sources, mir.MirTable.default(), mut evaluations, system,
+    mut store, session, [main_id], includes_tests: false,
+  ).expect("a run closure")
+  assert own closure.check(core_definitions, type_facts, mut store, session, stored: [:]) is Err(_)
+  let _ = own store.close()
+}
