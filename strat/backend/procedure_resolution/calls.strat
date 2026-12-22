@@ -2,6 +2,7 @@ use backend.convention
 use backend.instances
 use backend.procedure
 use backend.representation
+use core.identity
 use mir.mir
 
 type Callable(
@@ -30,6 +31,38 @@ fn read_as(
   }
 }
 
+fn read_operand(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  operand: mir.Operand,
+  expected: instances.Type,
+) -> Result[procedure.Operand, ResolutionError] {
+  match operand {
+    Immediate(..) => consume_operand(mut typing, scope, mut output, operand, expected)
+    Use(place, ..) | Borrow(place, ..) => {
+      let located = locate(mut typing, scope, mut output, place)?
+      match read_as(mut typing, mut output, located, expected)? {
+        Passed(value) => Ok(value.copy())
+        InPlace(read) => Ok(procedure.Operand.Copy(read.copy()))
+      }
+    }
+  }
+}
+
+fn pass_place(
+  typing: mut representation.Types,
+  output: mut Output,
+  located: Located,
+  parameter: instances.Parameter,
+) -> Result[procedure.Argument, ResolutionError] {
+  match parameter.mode {
+    Own => Ok(procedure.Argument.Passed(consume_as(mut typing, mut output, located, parameter.type)?))
+    Mut => Ok(procedure.Argument.InPlace(adapt(mut typing, mut output, located, parameter.type)?.place.copy()))
+    Read => read_as(mut typing, mut output, located, parameter.type)
+  }
+}
+
 fn pass_operand(
   typing: mut representation.Types,
   scope: Scope,
@@ -37,17 +70,34 @@ fn pass_operand(
   operand: mir.Operand,
   parameter: instances.Parameter,
 ) -> Result[procedure.Argument, ResolutionError] {
-  if operand is Immediate(..) || parameter.mode is Own {
-    return Ok(procedure.Argument.Passed(consume_operand(mut typing, scope, mut output, operand, parameter.type)?))
+  match operand {
+    Immediate(..) =>
+      Ok(procedure.Argument.Passed(consume_operand(mut typing, scope, mut output, operand, parameter.type)?))
+    Use(place, ..) | Borrow(place, ..) => {
+      let located = locate(mut typing, scope, mut output, place)?
+      pass_place(mut typing, mut output, located, parameter)
+    }
   }
-  let Use(place, ..) | Borrow(place, ..) = operand else {
-    return Err(ResolutionError.MismatchedOperands)
-  }
-  let located = locate(mut typing, scope, mut output, place)?
-  match parameter.mode {
-    Mut => Ok(procedure.Argument.InPlace(adapt(mut typing, mut output, located, parameter.type)?.place.copy()))
-    Read | Own => read_as(mut typing, mut output, located, parameter.type)
-  }
+}
+
+fn Callable.arrange(
+  self,
+  output: Output,
+  declared: List[procedure.Argument],
+) -> Result[procedure.Call, ResolutionError] {
+  var arguments = self.leading.copy()
+  mut arguments.append_items(declared)
+  mut arguments.append_items(self.trailing)
+  let callee = procedure.Callee(target: self.target.copy(), interface: self.interface.copy())
+  accept(procedure.create_call(own callee, own arguments, output.site()))
+}
+
+fn Callable.call(
+  self,
+  output: mut Output,
+  declared: List[procedure.Argument],
+) -> Result[procedure.Value, ResolutionError] {
+  accept(mut output.writer.invoke(self.arrange(output, declared)?))
 }
 
 fn invoke(
@@ -62,17 +112,14 @@ fn invoke(
   if signature.parameters.length() != operands.length() {
     return Err(ResolutionError.MismatchedOperands)
   }
-  var arguments = callable.leading.copy()
+  var declared: List[procedure.Argument] = []
   for parameter, operand in signature.parameters.zip(operands) {
-    mut arguments.push(pass_operand(mut typing, scope, mut output, operand, parameter)?)
+    mut declared.push(pass_operand(mut typing, scope, mut output, operand, parameter)?)
   }
-  mut arguments.append_items(callable.trailing)
-  let callee = procedure.Callee(target: callable.target.copy(), interface: callable.interface.copy())
-  let call = accept(procedure.create_call(own callee, own arguments, output.site()))?
   if !signature.returns() {
-    return accept(mut output.writer.diverge_here(own call))
+    return accept(mut output.writer.diverge_here(callable.arrange(output, declared)?))
   }
-  let returned = accept(mut output.writer.invoke(own call))?
+  let returned = callable.call(mut output, declared)?
   if destination is Some(target) && target.place.layout().size > 0 {
     let held = Located(place: returned.place(), type: signature.result.copy())
     let value = consume_as(mut typing, mut output, held, target.type)?
@@ -83,16 +130,15 @@ fn invoke(
 
 fn open_function(
   typing: mut representation.Types,
+  scope: Scope,
   output: mut Output,
   function: own instances.FunctionInstance,
 ) -> Result[Callable, ResolutionError] {
   let signature = accept_type(mut typing.describe_function(function))?
-  if !signature.capabilities.is_empty() {
-    return Err(ResolutionError.Unhandled(Construct.Closure))
-  }
+  let trailing = scope.pass_evidence(signature.capabilities)?
   let interface = accept_type(mut typing.describe_interface(signature))?
   let name = mut output.name(instances.Instance.Function(own function))
-  Ok(Callable(target: procedure.Target.Defined(name), own interface, leading: [], own signature, trailing: []))
+  Ok(Callable(target: procedure.Target.Defined(name), own interface, leading: [], own signature, own trailing))
 }
 
 fn resolve_call(
@@ -102,11 +148,25 @@ fn resolve_call(
   call: mir.Call,
   destination: Option[Located],
 ) -> Result[Unit, ResolutionError] {
-  let Function(callee: definition, instantiation) = call.callee.target else {
-    return Err(ResolutionError.Unhandled(Construct.OperationCall))
-  }
   let operands = mir.list_parameter_arguments(call).map(fn(argument) { argument.value.copy() })
-  let arguments = accept_type(mut typing.instantiate_arguments(scope.substitution, instantiation))?
-  let callable = open_function(mut typing, mut output, instances.FunctionInstance(definition, own arguments))?
+  let callable = match call.callee.target {
+    Function(callee: definition, instantiation) => {
+      let arguments = accept_type(mut typing.instantiate_arguments(scope.substitution, instantiation))?
+      open_function(mut typing, scope, mut output, instances.FunctionInstance(definition, own arguments))?
+    }
+    Operation(called) => {
+      let subject = called.subject
+      return resolve_operation_call(mut typing, scope, mut output, called.operation, subject, operands, destination)
+    }
+    CapabilityMethod(capability, slot, ..) => {
+      if identity.find_builtin_capability(capability) is Some(Panic) {
+        return resolve_crash(mut typing, scope, mut output, operands)
+      }
+      open_method(mut typing, scope, mut output, capability, slot)?
+    }
+    Indirect(value) => open_closure(mut typing, scope, mut output, value)?
+    Intrinsic(operation: Runtime(Crash), ..) => return resolve_crash(mut typing, scope, mut output, operands)
+    Intrinsic(..) => return Err(ResolutionError.Unhandled(Construct.OperationCall))
+  }
   invoke(mut typing, scope, mut output, callable, operands, destination)
 }
