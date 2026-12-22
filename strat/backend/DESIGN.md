@@ -117,6 +117,10 @@ out, and where evidence and captured values are stored. `translation` answers ho
   partition puts the memory and the owner of an `Adopt` into one region. After an
   `Adopt`, a use of the same name counts as well, until a step establishes the
   memory. No step therefore reads the empty contents of memory that has another name.
+- **Who adopts memory adopts what lies beneath it.** `relate_adopted` relates each
+  pointer in the adopted memory that the body uses to the same pointer in the owner.
+  Without that relation the memory behind it has no name of the caller, and the
+  return discards its contents.
 - **Each region is searched for such a name by itself.** `list_events` goes over the
   steps once and gives each region the steps that touch it. The search starts at the
   steps that end the region and visits only blocks from which its last access can be
