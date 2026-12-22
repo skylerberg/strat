@@ -1,0 +1,198 @@
+use compilation
+use compilation.codegen_database
+use core.identity
+use core.program
+use database
+use prover
+use specialization
+use standard.binary
+use standard.sqlite
+use support.profile
+use workspace
+
+type DefinitionHash(definition: identity.DefinitionId, hash: List[UInt8])
+
+type ConstantStatus(constant: identity.DefinitionId, is_todo: Bool)
+
+type NativeEntryMetadata(
+  body_definition: Option[DefinitionHash],
+  constant_value: Option[DefinitionHash],
+  dependency_definitions: List[identity.DefinitionId],
+  dependencies_interface_hash: List[UInt8],
+  constants: List[ConstantStatus],
+)
+
+public type NativeCache(
+  cached: Map[specialization.Named, List[UInt8]],
+  missing: List[compilation.ListedName],
+  target: List[UInt8],
+  build_profile: profile.Profile,
+  interface_hashes: Map[identity.DefinitionId, List[UInt8]],
+  body_hashes: Map[identity.DefinitionId, List[UInt8]],
+  constant_hashes: Map[identity.DefinitionId, List[UInt8]],
+  todo_constants: Set[identity.DefinitionId],
+)
+
+fn encode_entry_key(named: specialization.Named) -> List[UInt8] {
+  workspace.sha256_bytes(binary.encode(named))
+}
+
+public fn load_native_entries(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  evaluations: compilation.Evaluations,
+  target: List[UInt8],
+  build_profile: profile.Profile,
+  listed: List[compilation.ListedName],
+) -> Result[NativeCache, sqlite.Error]
+  uses RunForever
+{
+  var interface_hashes: Map[identity.DefinitionId, List[UInt8]] = Map.with_capacity(256)
+  for stamp in mut store.list_declaration_stamps(session.active_package_ids)? {
+    if own stamp.interface_hash is Some(hash) {
+      mut interface_hashes.insert(stamp.definition_id, value: own hash)
+    }
+  }
+  let body_hashes = mut store.list_body_hashes(session.active_package_ids)?
+  var constant_hashes: Map[identity.DefinitionId, List[UInt8]] = Map.with_capacity(32)
+  var todo_constants: Set[identity.DefinitionId] = Set.with_capacity(8)
+  for evaluation, outcome in evaluations.outcomes {
+    if evaluation is ConstantValue(constant) {
+      mut constant_hashes.insert(constant, workspace.sha256_bytes(binary.encode(outcome)))
+      if outcome is Unfinished(TodoReached(..)) {
+        mut todo_constants.insert(constant)
+      }
+    }
+  }
+  var keys: List[List[UInt8]] = List.with_capacity(listed.length())
+  var key_by_name: Map[specialization.Named, List[UInt8]] = Map.with_capacity(listed.length())
+  for entry in listed {
+    if !(entry.named is TestTable) {
+      let key = encode_entry_key(entry.named)
+      mut keys.push(copy key)
+      mut key_by_name.insert(copy entry.named, own key)
+    }
+  }
+  let stored = mut store.list_native_entries(
+    target,
+    profile: build_profile,
+    entry_keys: keys,
+    accepts: fn(bytes) {
+      let Ok(metadata) = binary.decode[NativeEntryMetadata](bytes) else {
+        return false
+      }
+      if metadata.body_definition is Some((definition, hash: expected_hash)) {
+        if body_hashes.get(definition) != Some(expected_hash) {
+          return false
+        }
+      }
+      if metadata.constant_value is Some((definition: constant, hash: expected_hash)) {
+        if constant_hashes.get(constant) != Some(expected_hash) {
+          return false
+        }
+      }
+      if codegen_database.compute_dependencies_interface_hash(metadata.dependency_definitions, interface_hashes)
+        != Some(own metadata.dependencies_interface_hash)
+      {
+        return false
+      }
+      for status in metadata.constants {
+        if todo_constants.contains(status.constant) != status.is_todo {
+          return false
+        }
+      }
+      true
+    },
+  )?
+  var cached: Map[specialization.Named, List[UInt8]] = Map.with_capacity(stored.length())
+  var missing: List[compilation.ListedName] = []
+  for entry in listed {
+    if key_by_name.get(entry.named) is Some(key) && stored.get(key) is Some(payload) {
+      mut cached.insert(copy entry.named, copy payload)
+    } else {
+      mut missing.push(copy entry)
+    }
+  }
+  Ok(
+    NativeCache(
+      own cached,
+      own missing,
+      target: copy target,
+      build_profile,
+      own interface_hashes,
+      own body_hashes,
+      own constant_hashes,
+      own todo_constants,
+    ),
+  )
+}
+
+public fn store_native_entries(
+  store: mut database.Store,
+  core_definitions: program.Program.Typed,
+  cache: NativeCache,
+  compiled: List[(compilation.ListedName, List[UInt8])],
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  if compiled.is_empty() {
+    return Ok(Unit)
+  }
+  let type_graph = codegen_database.build_type_field_graph(core_definitions)
+  var entries: List[database.NativeEntry] = List.with_capacity(compiled.length())
+  for (listed_name, payload) in compiled {
+    if listed_name.named is TestTable {
+      continue
+    }
+    let body_definition: Option[DefinitionHash] = match listed_name.named {
+      Function(function) => match cache.body_hashes.get(function.instance.definition) {
+        Some(hash) => Some(DefinitionHash(definition: function.instance.definition, hash: copy hash))
+        None => continue
+      }
+      _ => None
+    }
+    let constant_value: Option[DefinitionHash] = match listed_name.named {
+      Constant(constant) => match cache.constant_hashes.get(constant) {
+        Some(hash) => Some(DefinitionHash(definition: constant, hash: copy hash))
+        None => continue
+      }
+      _ => None
+    }
+    let seeds = Set.from_elements(copy listed_name.declarations)
+    let expanded = codegen_database.expand_transitive_type_definitions(type_graph, seeds)
+    var dependency_definitions: List[identity.DefinitionId] = List.with_capacity(expanded.length())
+    for definition in expanded {
+      if cache.interface_hashes.contains(definition) {
+        mut dependency_definitions.push(definition)
+      }
+    }
+    mut dependency_definitions.sort_unique()
+    let Some(dependencies_interface_hash) = codegen_database.compute_dependencies_interface_hash(
+      dependency_definitions,
+      cache.interface_hashes,
+    ) else {
+      continue
+    }
+    var constants: List[ConstantStatus] = []
+    for name in listed_name.names {
+      if name is Constant(constant) {
+        mut constants.push(ConstantStatus(constant, is_todo: cache.todo_constants.contains(constant)))
+      }
+    }
+    let metadata = NativeEntryMetadata(
+      own body_definition,
+      own constant_value,
+      own dependency_definitions,
+      own dependencies_interface_hash,
+      own constants,
+    )
+    mut entries.push(
+      database.NativeEntry(
+        entry_key: encode_entry_key(listed_name.named),
+        metadata: binary.encode(metadata),
+        payload: copy payload,
+      ),
+    )
+  }
+  mut store.write_native_entries(cache.target, profile: cache.build_profile, entries)
+}
