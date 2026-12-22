@@ -1993,6 +1993,13 @@ test "cost bounds" {
   no runtime memory, are ignored by `Plain`, `Copyable`, `Equal`, `Hash`,
   `Ordered`, and `Decomposable`, may be omitted in patterns without
   `..`, and may be read or mutated only in specifications and `proof` blocks.
+- **`proof` parameters**: erased parameters on functions, function types, and
+  lambdas (for example `fn step(x: UInt64, proof witness: Integer, proof log: mut Sequence[Integer])`).
+  Arguments are evaluated in specification context (may hold proof-only types
+  and cannot use capabilities). A `proof mut` parameter accepts a `proof var`
+  or `proof` field of a mutable place and obeys the same non-aliasing rules as
+  runtime `mut` parameters. `proof` parameters cannot be `own` and are omitted
+  from compiled code.
 - **`assert cond by bit_vector`**: proves bitwise integer and boolean assertions
   with Z3's bit-vector theory, using the assumptions from the surrounding path.
 - **`assert cond by evaluation`**: evaluates a pure compile-time constant
