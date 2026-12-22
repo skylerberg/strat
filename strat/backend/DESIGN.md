@@ -429,6 +429,9 @@ The form decides what the types hold:
 - **A task ends with an exit, not with its group.** The winner's local and the methods
   of `Tasks` that run the group are written once, at the group. Exits are numbered from 1, and 0 means that
   no task left early. The switch after a group is an ordinary switch.
+- **A block stands after its predecessors.** Only `repeat` leads back, to the head of its
+  loop. A region is opaque and is made only from blocks in this order, so one pass
+  sees each block after every block that leads forward to it.
 - **A step holds a source position only if it is checked.** A step that is proven in
   range cannot fail there.
 
