@@ -1524,8 +1524,8 @@ format themselves through ordinary methods.
 | `Equal` | `==`, `!=` | Structural equality |
 | `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | Structural ordering |
 | `Hash` | `hash`, map keys and set elements | Structural hashing |
-| `Decomposable` | Inspect a value with `reflect` | Each runtime field is decomposable |
-| `Constructible` | Initialize fields with `construct` | Each field is constructible and construction can check the invariants |
+| `Decomposable` | Inspect a value with `reflect` | Each runtime field, or the base of a refinement, is decomposable |
+| `Constructible` | Initialize fields or a base with `construct` | Each field, or the base, is constructible and construction can check the invariants |
 
 Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
 `-`) apply to numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`,
@@ -1538,6 +1538,43 @@ Reflection visits the runtime fields of opaque types across package boundaries.
 Opacity does not keep field names or values secret. Reflected construction
 checks the declared runtime invariants in every package.
 
+A named refinement has an arm of its own, `Refinement(base)`. Neither the arm of
+its base nor the arm of a union selects it. `base.Type` is the type that the
+refinement refines, and `base.get(value)` widens a value to it. `construct`
+initializes the base, checks the runtime invariant, and yields `None` when the
+invariant fails. The base of a refinement of a refinement is the inner
+refinement, so each layer checks its own invariant. A type that only names a
+variant union is a refinement of that union without an invariant.
+
+```strat
+type Percent: UInt8
+  invariant self <= 100
+
+fn describe[T: Decomposable](value: T) -> String {
+  reflect T {
+    UInt8 => "${value}"
+    Refinement(base) => "${T.name} ${describe(base.get(value))}"
+    _ => "other"
+  }
+}
+
+fn percent(value: UInt8) -> Option[Percent] {
+  reflect Percent {
+    Refinement(base) => construct Percent { base = value }
+  }
+}
+
+test "a refinement is reflected through its base" {
+  let half: Percent = 50
+  assert describe(half) == "Percent 50"
+  assert percent(100) is Some(_) && percent(101) is None
+}
+```
+
+A `reflect` over a type parameter that covers every shape without `_` needs the
+`Refinement` arm. A numeric bound such as `SignedInteger` excludes refinements.
+
+Codecs write a refinement as its base and check its invariant when they read it.
 Binary, JSON, and TOML codecs use reflection. They visit record fields in
 declaration order. A binary sum tag is a variant index. A tree format uses
 the variant name. JSON and TOML readers interpret a missing `Option` field
