@@ -154,7 +154,9 @@ Strat has no mutable globals: `var` is local to functions.
 ### Primitive types and conversions
 
 Integer literals default to `Int64` unless given an expected type, as in
-`let small: UInt8 = 3`. An empty collection requires an expected type, as in
+`let small: UInt8 = 3`. At an expected float type, as in
+`let half_turn: Float64 = 180`, the literal must have an exact value in that
+type. An empty collection requires an expected type, as in
 `var names: List[String] = []`.
 
 | Type | Notes |
@@ -1745,6 +1747,9 @@ test "cent amounts support addition and structural ordering" {
 - Clauses on function types go inside parentheses; a function type with no
   `uses` accepts only pure terminating functions. Named functions pass as
   values wherever their signature fits.
+- A function type may name its parameters, as in `fn(index: UInt64) -> Bool`.
+  Its clauses refer to parameters by name, and the names are not part of the
+  type.
 
 | Function type | Accepts |
 |---|---|
@@ -2101,6 +2106,12 @@ test "cost bounds" {
   Top-level `proof let` defines a specification constant; local `proof let` and
   `proof var` are readable by subsequent `proof` blocks and loop invariants in
   the same scope. Runtime code cannot read them.
+- **`choose` / `proof choose`**: existential elimination in `theorem` bodies,
+  `proof` blocks, and (with the `proof` prefix) function bodies.
+  `choose x: T where P(x)` or `choose x in domain where P(x)` proves
+  `exists ... => P(x)` and introduces an erased binding `x` satisfying the
+  domain and `P(x)` for the rest of the block. Runtime code cannot read the
+  chosen binding.
 - **`proof` fields**: erased fields on records and sum-type variants (for
   example `type Counter(value: Int64, proof steps: Integer)`). They occupy
   no runtime memory, are ignored by `Plain`, `Copyable`, `Equal`, `Hash`,
