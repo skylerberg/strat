@@ -3,34 +3,9 @@ use backend.layout
 use backend.meaning
 use backend.procedure
 use backend.scalar
+use standard_library.libc
 
 type Prepared(operand: procedure.Operand, slot: Option[procedure.Place])
-
-fn argument_at(arguments: List[procedure.Argument], position: UInt64) -> Result[procedure.Argument, ExpansionError] {
-  arguments.get(position).copy().ok_or(ExpansionError.MissingOperand(position))
-}
-
-fn operand_at(arguments: List[procedure.Argument], position: UInt64) -> Result[procedure.Operand, ExpansionError] {
-  match argument_at(arguments, position)? {
-    Passed(operand) => Ok(own operand)
-    InPlace(place) => Ok(procedure.Operand.Copy(own place))
-  }
-}
-
-fn place_at(arguments: List[procedure.Argument], position: UInt64) -> Result[procedure.Place, ExpansionError] {
-  match argument_at(arguments, position)? {
-    InPlace(place) => Ok(own place)
-    Passed(_) => Err(ExpansionError.MismatchedOperand(position))
-  }
-}
-
-fn buffer_at(arguments: List[procedure.Argument], position: UInt64) -> Result[procedure.Place, ExpansionError] {
-  let place = place_at(arguments, position)?
-  if !(place.layout().form is Buffer(..)) {
-    return Err(ExpansionError.MismatchedOperand(position))
-  }
-  Ok(own place)
-}
 
 fn scalar_of(operand: procedure.Operand) -> Option[scalar.Scalar] {
   match operand {
@@ -66,15 +41,14 @@ fn pass_scalar(
   writer: mut procedure.Writer,
   parameter: foreign.Parameter,
   operand: procedure.Operand,
-  position: UInt64,
 ) -> Result[procedure.Operand, ExpansionError] {
-  let supplied = scalar_of(operand).ok_or(ExpansionError.MismatchedOperand(position))?
+  let supplied = scalar_of(operand).ok_or(ExpansionError.MismatchedCall)?
   match parameter.scalar, supplied {
     Integer(target), Integer(source) => truncate_integer(mut writer, operand, source, target)
     Pointer, Integer(Bits64) => to_pointer(mut writer, address: operand, raw_layout)
     Float32, Float32 => hold(mut writer, operand, scalar.Scalar.Float32)
     Float64, Float64 => hold(mut writer, operand, scalar.Scalar.Float64)
-    _, _ => Err(ExpansionError.MismatchedOperand(position))
+    _, _ => Err(ExpansionError.MismatchedCall)
   }
 }
 
@@ -97,17 +71,16 @@ fn as_word(type: scalar.Scalar) -> layout.Layout {
 
 fn prepare_outputs(
   writer: mut procedure.Writer,
-  outputs: foreign.Argument.Outputs,
-  arguments: List[procedure.Argument],
+  outputs: foreign.Argument.Outputs[procedure.Operand, procedure.Place],
 ) -> Result[Prepared, ExpansionError] {
-  let written = layout.lay_out_record(List.filled(as_word(outputs.scalar), outputs.count), bits64).map_error(
+  let written = layout.lay_out_record(List.filled(as_word(outputs.scalar), outputs.targets.length()), bits64).map_error(
     ExpansionError.InvalidLayout,
   )?
   let slot = add_local(mut writer, procedure.Home.Memory, written)
-  for index in 0..outputs.count {
+  for index, target in outputs.targets.enumerate() {
     let initial = match outputs.initial {
       Zero => constant(outputs.scalar, bits: 0)
-      Current => operand_at(arguments, outputs.first.wrapping_add(index))?
+      Current => copy_of(target)
     }
     store(mut writer, accept(slot.field(index))?, value: initial)?
   }
@@ -128,54 +101,48 @@ fn view_text(writer: mut procedure.Writer, text: String) -> Result[procedure.Pla
 
 fn prepare_argument(
   writer: mut procedure.Writer,
-  passed: foreign.PassedArgument,
-  arguments: List[procedure.Argument],
+  passed: foreign.PassedArgument[procedure.Operand, procedure.Place],
   item_of_callback: fn(foreign.Callback) -> procedure.Item,
-  table: Option[procedure.Item],
+  item_of_table: fn(libc.Binding) -> procedure.Item,
 ) -> Result[Prepared, ExpansionError] {
   let parameter = passed.parameter
   let source = passed.source
   let operand = match source {
-    Parameter(position) => pass_scalar(mut writer, parameter, operand_at(arguments, position)?, position)?
-    BufferAddress(position, ..) => start_of(buffer_at(arguments, position)?)?
-    BufferEnd(position, element) => {
-      let buffer = buffer_at(arguments, position)?
-      define(mut writer, procedure.Definition.SpareAddress(own buffer, element: as_word(element)), raw_layout)?
+    Parameter(supplied) => pass_scalar(mut writer, parameter, supplied)?
+    BufferAddress(buffer, ..) => start_of(buffer)?
+    BufferEnd(buffer, element) => {
+      let end = procedure.Definition.SpareAddress(buffer: buffer.copy(), element: as_word(element))
+      define(mut writer, own end, raw_layout)?
     }
-    BufferLength(position) => pass_scalar(mut writer, parameter, length_of(buffer_at(arguments, position)?)?, position)?
-    Outputs(..) => return prepare_outputs(mut writer, source, arguments)
+    BufferLength(buffer) => pass_scalar(mut writer, parameter, length_of(buffer)?)?
+    Outputs(..) => return prepare_outputs(mut writer, source)
     OffsetWithin(..) => return prepare_offset(mut writer)
     Constant(value) => pass_constant(parameter, value)
     Text(text) => start_of(view_text(mut writer, text)?)?
     CallbackAddress(callback) =>
       define(mut writer, procedure.Definition.CodeAddress(item_of_callback(callback)), code_layout)?
-    TableAddress(_) => {
-      let item = table.copy().ok_or(ExpansionError.Undescribed)?
-      address_of(mut writer, procedure.constant_place(own item, byte_layout), viewed_layout)?
-    }
+    TableAddress(binding, ..) =>
+      address_of(mut writer, procedure.constant_place(item_of_table(binding), byte_layout), viewed_layout)?
   }
   Ok(Prepared(own operand, slot: None))
 }
 
 fn read_outputs(
   writer: mut procedure.Writer,
-  source: foreign.Argument,
+  source: foreign.Argument[procedure.Operand, procedure.Place],
   slot: procedure.Place,
-  arguments: List[procedure.Argument],
 ) -> Result[Unit, ExpansionError] {
   match source {
-    Outputs(first, count, ..) => for index in 0..count {
-      let target = place_at(arguments, first.wrapping_add(index))?
+    Outputs(targets, ..) => for index, target in targets.enumerate() {
       store(mut writer, target, value: copy_of(accept(slot.field(index))?))?
     }
-    OffsetWithin(position, buffer) => {
-      let text = buffer_at(arguments, buffer)?
+    OffsetWithin(target, buffer: text) => {
       let reached = copy_of(slot)
       let is_unset = is_equal(mut writer, scalar.Width.Bits64, left: reached, right: word_constant(0))?
       let start = to_word(mut writer, start_of(text)?)?
       let distance = subtract_words(mut writer, left: reached, right: start)?
       let offset = select(mut writer, word_layout, is_unset, yes: length_of(text)?, no: distance)?
-      store(mut writer, place_at(arguments, position)?, value: offset)?
+      store(mut writer, target, value: offset)?
     }
     _ => {}
   }
