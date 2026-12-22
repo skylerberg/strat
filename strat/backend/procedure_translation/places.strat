@@ -1,0 +1,175 @@
+use backend.emission
+use backend.layout
+use backend.meaning
+use backend.procedure
+use backend.scalar
+use backend.ssa
+use backend.symbol
+
+fn field_offset(container: layout.Layout, field: UInt64) -> Result[UInt64, TranslationError] {
+  match container.form {
+    Record(fields) if field < fields.length() => Ok(fields[field].offset)
+    _ => Err(TranslationError.MismatchedPlace)
+  }
+}
+
+fn payload_offset(container: layout.Layout, variant: UInt64, field: UInt64) -> Result[UInt64, TranslationError] {
+  let Sum(payloads, ..) = container.form else {
+    return Err(TranslationError.MismatchedPlace)
+  }
+  match payloads.get(variant) {
+    Some(Inline(fields)) if field < fields.length() => Ok(fields[field].offset)
+    Some(Boxed(boxed)) if field == 0 => Ok(boxed.offset)
+    _ => Err(TranslationError.MismatchedPlace)
+  }
+}
+
+fn find_header(container: layout.Layout) -> Result[layout.Header, TranslationError] {
+  match container.form {
+    Buffer(pointer_width, ..) => Ok(layout.header_of(pointer_width))
+    _ => Err(TranslationError.MismatchedPlace)
+  }
+}
+
+fn header_offset(container: layout.Layout, field: procedure.HeaderField) -> Result[UInt64, TranslationError] {
+  let header = find_header(container)?
+  Ok(match field {
+    Address => header.address
+    Length => header.length
+    Capacity => header.capacity
+  })
+}
+
+fn locate_root(
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  root: procedure.Root,
+) -> Result[Location, TranslationError] {
+  let (referent, place) = match root {
+    Constant(item) => (symbol.Referent.Defined(item), static_memory.copy())
+    Global(item) => (symbol.Referent.Defined(item), external_memory.copy())
+    Imported(item) => (symbol.Referent.Imported(item.copy()), external_memory.copy())
+    Held(value) => match bindings.read(value)? {
+      Stored(location, ..) => return Ok(location.copy())
+      Nothing | Scalar(..) => return Err(TranslationError.MismatchedPlace)
+    }
+    Variable(local) | Storage(local) =>
+      return bindings.storage.get(local).copy().ok_or(TranslationError.UnassignedLocal(local))
+    Target(pointer: value) => match bindings.read(value)? {
+      Scalar(held, ..) => return held.follow()
+      Nothing | Stored(..) => return Err(TranslationError.MismatchedPlace)
+    }
+  }
+  Ok(locate_memory(emission.Memory(address: symbol_address(mut writer, referent), own place)))
+}
+
+fn read_index(bindings: Bindings, index: procedure.Value) -> Result[ssa.ValueId, TranslationError] {
+  match bindings.read(index)? {
+    Scalar(held, ..) => Ok(held.value)
+    Nothing | Stored(..) => Err(TranslationError.MismatchedPlace)
+  }
+}
+
+fn find_start(
+  writer: mut emission.Writer,
+  container: Location,
+  sequence: layout.Layout,
+) -> Result[Held, TranslationError] {
+  if sequence.form is Array(..) {
+    let value = container.address(mut writer)
+    return Ok(Held(value, referent: Some(container.position.name(sequence.size))))
+  }
+  container.field(find_header(sequence)?.address)?.load(mut writer, pointer)
+}
+
+fn locate_element(
+  writer: mut emission.Writer,
+  container: Location,
+  sequence: layout.Layout,
+  index: ssa.ValueId,
+  element: layout.Layout,
+) -> Result[Location, TranslationError] {
+  let start = find_start(mut writer, container, sequence)?
+  start.step_to(mut writer, index, element.size).follow_elements()
+}
+
+fn locate_place(
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  place: procedure.Place,
+) -> Result[Location, TranslationError] {
+  var location = locate_root(mut writer, bindings, place.root())?
+  let steps = place.steps()
+  for position, step in steps.enumerate() {
+    let container = step.container
+    location = match step.selector {
+      Field(field) => location.field(field_offset(container, field)?)?
+      Payload(variant, field, ..) => location.field(payload_offset(container, variant, field)?)?
+      Header(field) => location.field(header_offset(container, field)?)?
+      Element(index) => {
+        let element = match steps[position + 1..].first() {
+          Some(next) => next.container.copy()
+          None => place.layout().copy()
+        }
+        locate_element(mut writer, location, container, read_index(bindings, index)?, element)?
+      }
+    }
+  }
+  Ok(own location)
+}
+
+fn find_register(bindings: Bindings, place: procedure.Place) -> Option[procedure.LocalId] {
+  let Variable(local) | Storage(local) = place.root() else {
+    return None
+  }
+  let is_register = place.steps().is_empty()
+    && place.layout().scalar() is Some(_)
+    && !bindings.storage.contains_key(local)
+  if is_register { Some(local) } else { None }
+}
+
+fn read_place(
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  registers: Registers,
+  place: procedure.Place,
+) -> Result[Source, TranslationError] {
+  let value = place.layout()
+  if value.size == 0 {
+    return Ok(Source.Nothing)
+  }
+  if place.root() is Held(held) && place.steps().is_empty() {
+    return Ok(bindings.read(held)?.copy())
+  }
+  let Some(type) = value.scalar() else {
+    return Ok(Source.Stored(location: locate_place(mut writer, bindings, place)?, layout: value.copy()))
+  }
+  let held = match find_register(bindings, place) {
+    Some(local) => registers.read(local)?
+    None => locate_place(mut writer, bindings, place)?.load(mut writer, type)?
+  }
+  Ok(Source.Scalar(own held, type))
+}
+
+fn root_layout(place: procedure.Place) -> view layout.Layout
+  views place
+{
+  match place.steps().first() {
+    Some(step) => step.container
+    None => place.layout()
+  }
+}
+
+fn address_of(
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  place: procedure.Place,
+) -> Result[Held, TranslationError] {
+  if place.root() is Held(_) | Variable(_) | Storage(_) && root_layout(place).size == 0 {
+    let address = make_constant(mut writer, pointer, bits: place.layout().alignment)
+    return Ok(Held(value: address, referent: Some(static_memory.copy())))
+  }
+  let location = locate_place(mut writer, bindings, place)?
+  let referent = location.position.name(place.layout().size)
+  Ok(Held(value: location.address(mut writer), referent: Some(own referent)))
+}
