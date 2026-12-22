@@ -314,6 +314,10 @@ A graph has a printed form, one line for each statement. The head of a function
 names what several lines use: types, evidence, callees, and locals. What a line does
 not say, its statement does not hold.
 
+`backend.description` makes the graph from checked MIR, in front of the compilation of a
+function. The graph and the declarations of its types in `backend.compilation_input` are
+all that the later passes read. They see neither MIR nor the program.
+
 ```text
 fn measure(message: Message, path: Path) -> Result[UInt64, SystemError]
   uses Tasks, FileRead
@@ -338,17 +342,18 @@ fn measure (l0: read t3, l1: read t4) -> t5
             e1 = received 1: FileRead
   callees   c0 = method e1.2 (read t4) -> t6
             c1 = String.length (read t1) -> t0
+            c2 to c5 = open, spawn, join, and cancel of e0
   locals    l2: t6
-            l3: t1
-            l4: t0
+            l3: t1  borrowed
+            l4: t0  borrowed
             l5: t5
             l6: t7
-            l7: bound t1  holds l0.v0.0
+            l7: bound t1  viewed  holds l0.v0.0
             l8: t0
             l9: t5
 b0:
-  group g0 using e0, winner l6                              @1
-    task 0: owns l2, captures l1, exports l3, evidence e1
+  group g0 using c2, c3, c4, c5, winner l6                  @1
+    task 0: owns l2, environment [group, e1, l1, l3, l5]
     b0:
       l2 = call c0 (view l1)                                @2
       match l2 [0: b1, 1: b2]                               @2
@@ -357,8 +362,8 @@ b0:
       finish                                                @2
     b2:
       l5 = variant 1 (move l2.v1.0)                         @2
-      cancel to exit 0                                      @2
-    task 1: owns l7, captures l0, exports l4
+      cancel to 1                                           @2
+    task 1: owns l7, environment [group, l0, l4]
     b0:
       match l0 [0: b1, 1: b2, 2: b3]                        @4
     b1:
@@ -371,14 +376,16 @@ b0:
     b3:
       l4 = 0                                                @8
       finish                                                @4
-  join b1, exits [b2]
+  then b1
 b1:
+  switch l6 [1: b3], rest b2                                @1
+b2:
   l8 = call c1 (view l3)                                    @9
   l8 = wrapping_add (copy l8, copy l4)                      @9
   l9 = variant 0 (copy l8)                                  @10
   drop l3                                                   @1
   return move l9                                            @10
-b2:
+b3:
   return move l5                                            @2
 ```
 
@@ -388,7 +395,7 @@ b2:
 | `l2.*` | What the pointer in `l2` points at |
 | `l2[l4]`, `l2[l4]!@12` | An element whose index is proven in range, and one whose index is checked at node 12 |
 | `copy l1`, `move l1` | An operand of the type of its place |
-| `copy l1 as t8` | An operand whose type is interchangeable with the type of its place |
+| `convert view l1 as t8` | A view of a wrapper, stored as a wrapper of views |
 | `view l1`, `mut l1` | An argument that is passed in place, or a borrow |
 | `s0` | A literal, which the head lists |
 | `@12` | The node of the source that the statement comes from |
@@ -398,15 +405,22 @@ The form decides what the types hold:
 - **A place is an entry of its body.** `Body.places` holds each place once, as a root or
   as a step from an earlier place, with the id of its type. A statement holds the id of
   the place, and the printed form writes the path out.
-- **An operand holds no type.** It has the type of its place. A conversion is a case of
+- **An operand holds no type.** It has the type of its place. A conversion is a value of
   its own, because it is rare.
+- **A local says whether its address is needed.** `viewed` means that it is only read in
+  place, and `borrowed` that something keeps or changes it by address.
+- **A path of a dependency is a list of steps.** It ends at the box of a boxed variant,
+  because the value holds only a pointer there.
+- **An environment is one ordered list,** the same for whoever builds it and for the body
+  that reads it.
 - **An argument holds only how it is passed.** Its mode and its type are those of the
   callee's parameter.
-- **A callee is an entry of the graph.** It holds the instance, the signature, and the
+- **A callee is an entry of its body.** It holds the symbol, the signature, and the
   evidence that it receives. A call holds the callee's id and the arguments.
 - **Evidence is an entry of its body.** A callee, a provision, and a task hold its id.
-- **A task ends with an exit, not with its group.** The winner's local and the evidence
-  of `Tasks` are written once, at the group.
+- **A task ends with an exit, not with its group.** The winner's local and the methods
+  of `Tasks` that run the group are written once, at the group. Exits are numbered from 1, and 0 means that
+  no task left early. The switch after a group is an ordinary switch.
 - **A step holds a source position only if it is checked.** A step that is proven in
   range cannot fail there.
 
