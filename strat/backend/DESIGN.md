@@ -431,7 +431,9 @@ Each row is a defect to remove.
 ## Memory in SSA
 
 A function partitions the memory that it accesses into regions. Two distinct
-regions of a function are disjoint. The contents of a region are an SSA value
+regions of a function are disjoint, unless the function writes neither: `f(x, x)`
+passes one value as two parameters that `f` reads through two regions. An order
+of reads is never observable, so no pass needs an alias for them. The contents of a region are an SSA value
 of type `Contents(region)`, so memory needs no separate analysis.
 
 | Step | Contents |
