@@ -117,6 +117,14 @@ out, and where evidence and captured values are stored. `translation` answers ho
   partition puts the memory and the owner of an `Adopt` into one region. After an
   `Adopt`, a use of the same name counts as well, until a step establishes the
   memory. No step therefore reads the empty contents of memory that has another name.
+- **Each region is searched for such a name by itself.** `list_events` goes over the
+  steps once and gives each region the steps that touch it. The search starts at the
+  steps that end the region and visits only blocks from which its last access can be
+  reached, so its cost is the part of the graph in which the region is live.
+- **Moves join regions in a disjoint set.** A move whose memory or owner cannot stay
+  a region of its own joins the two. Only the joined region is searched again, and
+  only its moves are decided again. A join leaves one region less, so the worklist
+  ends.
 - **Inlining is substitution, and it cannot fail.** `inline` works on bodies, before
   memory has regions. It renames values, slots, and blocks, replaces a place under a
   parameter by the places that the argument may point to, and replaces a place under
@@ -314,6 +322,10 @@ A graph has a printed form, one line for each statement. The head of a function
 names what several lines use: types, evidence, callees, and locals. What a line does
 not say, its statement does not hold.
 
+`backend.description` makes the graph from checked MIR, in front of the compilation of a
+function. The graph and the declarations of its types in `backend.compilation_input` are
+all that the later passes read. They see neither MIR nor the program.
+
 ```text
 fn measure(message: Message, path: Path) -> Result[UInt64, SystemError]
   uses Tasks, FileRead
@@ -338,17 +350,18 @@ fn measure (l0: read t3, l1: read t4) -> t5
             e1 = received 1: FileRead
   callees   c0 = method e1.2 (read t4) -> t6
             c1 = String.length (read t1) -> t0
+            c2 to c5 = open, spawn, join, and cancel of e0
   locals    l2: t6
-            l3: t1
-            l4: t0
+            l3: t1  borrowed
+            l4: t0  borrowed
             l5: t5
             l6: t7
-            l7: bound t1  holds l0.v0.0
+            l7: bound t1  viewed  holds l0.v0.0
             l8: t0
             l9: t5
 b0:
-  group g0 using e0, winner l6                              @1
-    task 0: owns l2, captures l1, exports l3, evidence e1
+  group g0 using c2, c3, c4, c5, winner l6                  @1
+    task 0: owns l2, environment [group, e1, l1, l3, l5]
     b0:
       l2 = call c0 (view l1)                                @2
       match l2 [0: b1, 1: b2]                               @2
@@ -357,8 +370,8 @@ b0:
       finish                                                @2
     b2:
       l5 = variant 1 (move l2.v1.0)                         @2
-      cancel to exit 0                                      @2
-    task 1: owns l7, captures l0, exports l4
+      cancel to 1                                           @2
+    task 1: owns l7, environment [group, l0, l4]
     b0:
       match l0 [0: b1, 1: b2, 2: b3]                        @4
     b1:
@@ -371,14 +384,16 @@ b0:
     b3:
       l4 = 0                                                @8
       finish                                                @4
-  join b1, exits [b2]
+  then b1
 b1:
+  switch l6 [1: b3], rest b2                                @1
+b2:
   l8 = call c1 (view l3)                                    @9
   l8 = wrapping_add (copy l8, copy l4)                      @9
   l9 = variant 0 (copy l8)                                  @10
   drop l3                                                   @1
   return move l9                                            @10
-b2:
+b3:
   return move l5                                            @2
 ```
 
@@ -388,7 +403,7 @@ b2:
 | `l2.*` | What the pointer in `l2` points at |
 | `l2[l4]`, `l2[l4]!@12` | An element whose index is proven in range, and one whose index is checked at node 12 |
 | `copy l1`, `move l1` | An operand of the type of its place |
-| `copy l1 as t8` | An operand whose type is interchangeable with the type of its place |
+| `convert view l1 as t8` | A view of a wrapper, stored as a wrapper of views |
 | `view l1`, `mut l1` | An argument that is passed in place, or a borrow |
 | `s0` | A literal, which the head lists |
 | `@12` | The node of the source that the statement comes from |
@@ -398,15 +413,25 @@ The form decides what the types hold:
 - **A place is an entry of its body.** `Body.places` holds each place once, as a root or
   as a step from an earlier place, with the id of its type. A statement holds the id of
   the place, and the printed form writes the path out.
-- **An operand holds no type.** It has the type of its place. A conversion is a case of
+- **An operand holds no type.** It has the type of its place. A conversion is a value of
   its own, because it is rare.
+- **A local says whether its address is needed.** `viewed` means that it is only read in
+  place, and `borrowed` that something keeps or changes it by address.
+- **A path of a dependency is a list of steps.** It ends at the box of a boxed variant,
+  because the value holds only a pointer there.
+- **An environment is one ordered list,** the same for whoever builds it and for the body
+  that reads it.
 - **An argument holds only how it is passed.** Its mode and its type are those of the
   callee's parameter.
-- **A callee is an entry of the graph.** It holds the instance, the signature, and the
+- **A callee is an entry of its body.** It holds the symbol, the signature, and the
   evidence that it receives. A call holds the callee's id and the arguments.
 - **Evidence is an entry of its body.** A callee, a provision, and a task hold its id.
-- **A task ends with an exit, not with its group.** The winner's local and the evidence
-  of `Tasks` are written once, at the group.
+- **A task ends with an exit, not with its group.** The winner's local and the methods
+  of `Tasks` that run the group are written once, at the group. Exits are numbered from 1, and 0 means that
+  no task left early. The switch after a group is an ordinary switch.
+- **A block stands after its predecessors.** Only `repeat` leads back, to the head of its
+  loop. A region is opaque and is made only from blocks in this order, so one pass
+  sees each block after every block that leads forward to it.
 - **A step holds a source position only if it is checked.** A step that is proven in
   range cannot fail there.
 
@@ -457,11 +482,24 @@ of type `Contents(region)`, so memory needs no separate analysis.
   the memory behind the pointers in them. A region lists every place that was
   merged into it, so a footprint derived from it omits none. A footprint also
   consists of places.
-- **Regions come from ownership.** `regions.partition` receives the access
-  paths of a function. A path steps through fields, owned pointees, and
+- **Regions come from ownership.** `regions.divide` receives the places that a
+  function uses. A path steps through fields, owned pointees, and
   elements, so memory reached through one `mut` parameter is disjoint from
   memory reached through another at every depth. When a returned view can
   borrow from two places, the partition merges their regions.
+- **A partition has three steps, and each place takes part in each step once.**
+  `divide` compares the places of one root with each other and gives cells that do
+  not overlap; places of two roots are never compared. `relate` joins two cells in a
+  disjoint set and compares nothing. `number_regions` goes over the cells once and
+  gives each class a number. A place keeps its cell, so its region is one lookup.
+- **Disjointness follows from the cells.** The cells are pairwise apart, and a
+  region is a set of cells, so two regions never overlap, whatever is joined.
+  `ssa.check` tests the regions of a draft the same way, one root at a time.
+- **A join takes the contents that a later step can use.** Its state starts from the
+  nearest common dominator of its predecessors. A region that has no contents there
+  and no later use is discarded at the end of each predecessor that defined it. The
+  number of parameters therefore does not grow with the memory that each arm of a
+  match uses by itself.
 - **`External` is a region.** Input and output, a panic, and divergence write
   its contents. No instruction carries an effect flag.
 - **One rule decides liveness.** A step is dead when nothing uses its outputs
@@ -572,9 +610,62 @@ The form decides what the types hold:
   copies no list of sites.
 - **A rare and wide step is `indirect`.** A step is as large as its largest inline
   variant, which is `Store` with four ids.
-- **An optimization returns `Code`,** which is the values and the blocks.
-  `Function.rewrite` checks it against the head that the function owns, and
-  returns the function unchanged when the check fails.
+- **An optimization owns its function.** It moves the blocks into the new
+  function and returns that or an `ssa.Violation`. `optimize` stops at the first
+  violation and reports the pass and the function as a `Defect`. The build then
+  starts from the stored function again without that pass.
+
+## The body before threading
+
+An `emission.Body` has the same header, values, and blocks as SSA. Its steps are a
+type of their own, because a step before threading names places and one after it
+names contents:
+
+```text
+  q0 = p0..
+  q1 = s0
+  v5: i64 = load v4 at q0
+  store v6, v5 at q1
+  call c1 (v7 -> q1, v5) @1
+```
+
+- **Each distinct place stands once in the table of places,** and a step holds its
+  id. An access that names one place is an address and an id. An access of one of
+  several objects, which only inlining makes, holds a list behind an indirection.
+- **The analysis asks for the regions of a place once,** not for each step.
+  `OwnedRegions.overlapping` lists them for each id.
+
+## Changes that keep a function well formed
+
+These methods of `ssa.Function` are planned. Each takes the function as `own` and
+returns a function, not a `Result`, because its contract keeps every fact of
+`ssa.check`. A pass that is built only from them needs no check and no retry.
+None of them changes the header or the regions.
+
+| Method | Requires | Ensures | Used by |
+|---|---|---|---|
+| `add_value(operation)` | Each operand has the type that the operation takes. The operands are available together at one point. A division or a conversion is guarded | The value exists and nothing uses it. An equal operation gives the value that is there | Expressions, strength, slots |
+| `replace_value(value, by)` | Both have the same scalar type. `by` is available where `value` is defined. Each division and conversion that `value` guards accepts `by` | Each use of `value` names `by` | Expressions, loads, slots |
+| `remove_step(point)` | Nothing uses its scalar outputs or the contents that it creates. It consumes no contents | Each contents value that it replaced takes the place of its output | Unused steps, slots |
+| `move_load(point, block)` | `block` dominates the load. The address is available at its end, and the region of the load has contents there | The load is the last step of `block` and names those contents | Hoisting |
+| `add_parameter(block, type, arguments)` | `block` is not the entry. There is one argument for each edge to it, of that type and available at the end of its source | `block` has a new parameter without a use | Slots, strength |
+| `change_edges(block, change)` | `change` keeps one of the edges, skips an empty block, or appends the only successor whose only predecessor is `block` | No other block changes. Blocks that are no longer reachable are gone | Control flow, switches |
+| `copy_blocks(loop)` | The blocks have one entry. No value that they define is used outside, except as an argument of an edge that leaves | A second copy, with definitions of its own, that the back edges of the first enter | Unrolling |
+
+- **They keep a function well formed, not its meaning.** `replace_value` accepts
+  any value of the right type that is available. That it is an equal value is
+  what the rule in the pass states, and the interpreter checks it in tests.
+- **One call holds many changes,** and its contract bounds its time. A pass gives
+  `replace_value` a renaming and `remove_step` a set of points. The time of a call
+  is linear in the size of the function, which is its values, steps, edges, and
+  arguments, plus the number of changes. A bound names nothing else, so a cost that grows with
+  the program cannot enter unseen. `copy_blocks` is linear in the size of the copy too.
+- **No pass removes an allocation together with its free.** `Free`, `Adopt`, and
+  `Discard` consume contents, so `remove_step` rejects them, and an `Allocate` whose
+  contents one of them consumes has a use. An `Allocate` goes only when nothing names
+  its contents, as in a block that ends in a panic.
+- **The dominator tree is the hard part.** `change_edges` and `copy_blocks` change
+  it. The others keep it, and so keep every home that they do not name.
 
 ## Choosing optimizations
 
@@ -801,10 +892,13 @@ one. The digest of a type covers its type facts. The front end reports a type as
 changed when its facts change, also when only the type of a field was edited. The
 expansion of the MIR belongs to the front end and lists its own reads.
 
-A function is lowered together with its lambdas and tasks, from one elaboration. One
-job lowers a chunk of functions with a cache of the types that it describes. The
-cache is a memo and does not change the dependencies that a function records, so the
-results do not depend on the schedule.
+A function is lowered together with its lambdas and tasks, from one elaboration. A
+stage runs workers that take one function at a time from a queue, so no function waits
+for others that a worker holds. A worker of the lowering keeps a cache of the types
+that it describes. The cache is a memo and does not change the dependencies that a
+function records, and a stage returns its results in the order of its input, so the
+results do not depend on the schedule. A worker also settles what it lowers: it makes
+the record of the unit, its key, and its sites.
 
 In development the same job threads, optimizes, and generates each function, and
 stores only its machine code. In a release the job stores the lowered body. A walk
@@ -822,55 +916,65 @@ A build that misses a stored body of an unchanged function reports `EvictedCode`
 leaves the state as it was. The caller then builds with `Changes.Unknown`, which
 examines every unit and lowers what the store lacks.
 
-`stored_program` keeps what the next build needs in one file for each program:
-the linked program with its units and references, the placements with the
-addresses, and the baseline. The baseline names the revision of the code database
-that the program was built from. The backend stores its bytes and does not read
-them. The next build passes the baseline to the front end, which answers with the
-changed and the relocated definitions.
+`stored_program` keeps what the next build needs in one SQLite file beside the
+program: a row for each placed fragment, a row for each referrer of a fragment, the
+rows of the function table, the layout of the regions, the parts of `build`, and the
+baseline. The baseline names the revision of the code database that the program was
+built from. The backend stores its bytes and does not read them. The next build
+passes the baseline to the front end, which answers with the changed and the
+relocated definitions.
 
-The linked program and the placements are two sections, and each package defines
-its own format with `records`. `records` keeps sorted keys and records in the
-bytes of a section and decodes a record when it is looked up. A small edit extends
-a section by a checked segment, and a section that has grown by an eighth is
-encoded again.
+`rows` holds the types of a row, of an edge, and of the changes to a table. A package
+that owns rows defines their keys and values and does not query. The linker names the
+fragments that a change needs, takes their rows, names the fragments that move, takes
+the rows of their referrers, and links. A referrer of a fragment that moved relinks
+only its sites of that fragment, so an edit reads the rows of what it changes and of
+the referrers of what it moves.
 
-The image carries a stamp, and the file has the stamp in its name and in the digest
-of its format. The image alone therefore selects the program that describes it. A
-build goes through these steps:
+The image carries a stamp, and the file names the stamp and the compiler that its rows
+belong to. A build goes through these steps:
 
-1. It reads the stamp of the image and loads the program stored for it.
-2. It compiles the change and links it, which yields an update of the image and the
-   new placements.
-3. It writes the new image to a temporary file. The old image does not change.
-4. `replace_program` writes the program for the new stamp, renames the new image
-   over the old one, and removes the programs of other stamps.
+1. It opens a transaction that holds the write lock of the file until the end.
+2. It reads the stamp of the image. The rows count only if they name this stamp.
+3. It compiles the change, links it, and writes the changed rows.
+4. It writes the new image to a temporary file. The old image does not change.
+5. It writes the new stamp, renames the new image over the old one, and commits.
 
-The rename of the image is the only commit point. Before it, the old image names
-the old program, which still exists. After it, the new image names the new
-program. A build that changes no byte of the image keeps the stamp and replaces
-the program by a rename.
+A build that stops before the rename leaves the old image and, since the transaction
+rolls back, the old rows. A build that stops between the rename and the commit leaves
+the new image with the old rows. Their stamps differ, so the next build is a full one.
+The same holds after a loss of power, because SQLite does not sync each commit.
 
-The program is written without a sync. A loss of power can lose its bytes, and the
-checksums of the header and the sections then reject the file, so the next build is
-a full one.
+A second build of the same program waits for the lock and then reads the rows that
+the first build stored. If SQLite cannot open or write the file, the build publishes
+its image without rows, and the next build is a full one.
 
-If the image has no stamp, or no intact program of the same compiler is stored for
-it, the build starts from an empty program. It reuses the artifacts of `store` and
-links the whole image.
+If the image has no stamp, or the rows do not belong to it, the build starts from an
+empty program. It reuses the artifacts of `store`, links the whole image, and replaces
+every row.
 
 `publish_build` does these steps. It takes the compilation as a function, which it
 calls again with an empty program when the linked program, the placements, or the
 image is damaged. The compilation returns the new
 baseline with the change, so the baseline names the revision that was compiled.
 
-The linked program has five indexes: the units of a definition's body, its readers,
-the units with positions in it, the referrers of a symbol, and its callers. The
-callers of a release are the units that call the symbol in their written body or in
-their threaded code. A runtime routine calls program functions that it does not
-reference, so the callers are not a part of the referrers. An edit records the added and the removed units of an entry without
-reading it. A lookup and the store of the program combine the stored entry with
-that record.
+The linked program has four indexes: the units of a definition's body, its readers,
+the units with positions in it, and the callers of a symbol. The callers of a release
+are the units that call the symbol in their written body or in their threaded code. An
+edit rewrites an entry only when a unit enters or leaves it.
+
+Of the units that reference a symbol, and of the units that own a fragment, the
+program holds only the number. The edges of a unit before and after an edit say how
+the number changes, so an edit costs work proportional to the edges of the edited
+units and not to the number of units that share a symbol or a fragment. A runtime
+routine calls program functions that it does not reference, so a caller does not
+count as a referrer.
+
+A count finds every unreachable function except one that a cycle of unreachable
+functions references. An incremental development image can hold such functions. They
+cost space, an edit selects them like any other unit, and a new reference to one
+therefore finds current code. A release lists the whole program and holds none. A test
+that compares an incremental image with a clean one compares what is reachable.
 
 A development build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
@@ -930,8 +1034,8 @@ length, and its start is the sum of the lengths before it, so regions cannot ove
   of each region and no address. The first region is code by its type, and begins
   with the stub of the entry. `image` derives the addresses, the file offsets, and the
   entry from it.
-- **Damaged placements are `None`.** The caller links the whole program again from an
-  empty `LinkedProgram`.
+- **Damaged rows are `DamagedPlacements`.** The caller links the whole program again
+  from an empty `ProgramState`.
 
 ## The image of a development build
 
