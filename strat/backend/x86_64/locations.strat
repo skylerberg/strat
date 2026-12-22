@@ -4,29 +4,6 @@ use backend.x86_64.encoding
 
 let largest_memory_offset: Int32 = 0x6000_0000
 
-type LocationReader(locations: view List[registers.Location], next: UInt64)
-
-fn LocationReader.take(mut self) -> Option[registers.Location] {
-  let location = self.locations.get(self.next).copy()?
-  self.next = self.next.checked_add(1)?
-  Some(location)
-}
-
-fn LocationReader.take_register(mut self) -> Option[encoding.Register] {
-  match mut self.take()? {
-    InRegister(physical) => Some(register_from(physical))
-    InSpillSlot(_) => None
-  }
-}
-
-fn LocationReader.skip_rest(mut self) {
-  self.next = self.locations.length()
-}
-
-fn LocationReader.is_finished(self) -> Bool {
-  self.next == self.locations.length()
-}
-
 fn on_stack(offset: UInt64) -> Option[encoding.Memory] {
   Some(encoding.Memory.Based(base: encoding.rsp, index: None, displacement: Int32.try_from_integer(offset).ok()?))
 }
@@ -35,19 +12,14 @@ fn Frame.spill_memory(self, slot: UInt64) -> Option[encoding.Memory] {
   on_stack(self.first_spill.checked_add(slot.checked_multiply(8)?)?)
 }
 
-fn Frame.place(self, location: registers.Location) -> Option[encoding.Place] {
+fn Frame.place(self, location: registers.Location) -> Result[encoding.Place, LocationError] {
   match location {
-    InRegister(physical) => Some(encoding.Place.InRegister(register_from(physical)))
-    InSpillSlot(slot) => Some(encoding.Place.InMemory(self.spill_memory(slot)?))
+    InRegister(physical) => Ok(encoding.Place.InRegister(register_from(physical)))
+    InSpillSlot(slot) => match self.spill_memory(slot) {
+      Some(memory) => Ok(encoding.Place.InMemory(own memory))
+      None => Err(LocationError.UnknownSpillSlot(slot))
+    }
   }
-}
-
-fn take_index(reader: mut LocationReader, scale: Option[encoding.Scale]) -> Option[Option[encoding.Index]] {
-  let Some(factor) = scale else {
-    return Some(None)
-  }
-  let register = mut reader.take_register()?
-  if register.code == 4 { None } else { Some(Some(encoding.Index(register, scale: factor))) }
 }
 
 fn memory_offset(memory: encoding.Memory) -> Int32 {
@@ -57,52 +29,101 @@ fn memory_offset(memory: encoding.Memory) -> Int32 {
   }
 }
 
-fn resolve_address(frame: Frame, reader: mut LocationReader, address: Address) -> Option[encoding.Memory]
-  ensures result is Some(memory) ==> memory_offset(memory) <= largest_memory_offset
-{
+type BoundedMemory: encoding.Memory
+  invariant memory_offset(self) <= largest_memory_offset
+
+type LocationError =
+  | MissingLocation
+  | SpilledRegister
+  | StackPointerIndex
+  | UnknownSlot(slot: UInt64)
+  | UnknownSpillSlot(slot: UInt64)
+
+fn encode_index(index: Option[AddressIndex[encoding.Register]]) -> Result[Option[encoding.Index], LocationError] {
+  match index {
+    Some(index) => {
+      if index.register.code == 4 {
+        return Err(LocationError.StackPointerIndex)
+      }
+      Ok(Some(encoding.Index(register: index.register, scale: index.scale)))
+    }
+    None => Ok(None)
+  }
+}
+
+fn Frame.resolve(self, address: Address[encoding.Register]) -> Result[BoundedMemory, LocationError] {
   let displacement = address.displacement.bytes
   match address.base {
-    BaseRegister => {
-      let base = mut reader.take_register()?
-      Some(encoding.Memory.Based(base, index: take_index(mut reader, address.scale)?, displacement))
-    }
-    SlotBase(slot) => {
-      let start = frame.slots.get(slot)?
-      Some(
+    InRegister(register: base, index) => Ok(encoding.Memory.Based(base, index: encode_index(index)?, displacement))
+    SlotBase(slot, index) => {
+      let start = self.slots.get(slot).ok_or(LocationError.UnknownSlot(slot))?
+      Ok(
         encoding.Memory.Based(
           base: encoding.rsp,
-          index: take_index(mut reader, address.scale)?,
+          index: encode_index(index)?,
           displacement: Int32.from_integer(start.bytes) + displacement,
         ),
       )
     }
-    SymbolBase(item) => Some(encoding.Memory.AtSymbol(referent: symbol.Referent.Defined(item), offset: displacement))
-    IncomingArguments => Some(encoding.Memory.Based(base: encoding.rbp, index: None, displacement: displacement + 16))
-    OutgoingArguments => Some(encoding.Memory.Based(base: encoding.rsp, index: None, displacement))
+    SymbolBase(item) => Ok(encoding.Memory.AtSymbol(referent: symbol.Referent.Defined(item), offset: displacement))
+    IncomingArguments => Ok(encoding.Memory.Based(base: encoding.rbp, index: None, displacement: displacement + 16))
+    OutgoingArguments => Ok(encoding.Memory.Based(base: encoding.rsp, index: None, displacement))
   }
 }
 
-type ResolvedSource =
-  | At(place: encoding.Place)
-  | Constant(value: Int32)
+fn take_location(locations: List[registers.Location], next: mut UInt64) -> Result[registers.Location, LocationError] {
+  if next >= locations.length() {
+    return Err(LocationError.MissingLocation)
+  }
+  next += 1
+  Ok(locations[next - 1])
+}
 
-fn resolve_source(frame: Frame, reader: mut LocationReader, source: Source) -> Option[ResolvedSource] {
-  match source {
-    Located => Some(ResolvedSource.At(frame.place(mut reader.take()?)?))
-    Immediate(value) => Some(ResolvedSource.Constant(value))
-    Loaded(address) => Some(ResolvedSource.At(encoding.Place.InMemory(resolve_address(frame, mut reader, address)?)))
+fn take_register(locations: List[registers.Location], next: mut UInt64) -> Result[encoding.Register, LocationError] {
+  match take_location(locations, mut next)? {
+    InRegister(physical) => Ok(register_from(physical))
+    InSpillSlot(_) => Err(LocationError.SpilledRegister)
   }
 }
 
-fn resolve_place(frame: Frame, reader: mut LocationReader, source: Source) -> Option[encoding.Place] {
-  match resolve_source(frame, mut reader, source)? {
-    At(place) => Some(place.copy())
-    Constant(_) => None
-  }
+fn take_memory(
+  frame: Frame,
+  locations: List[registers.Location],
+  next: mut UInt64,
+  address: Address[registers.VirtualRegister],
+) -> Result[BoundedMemory, LocationError] {
+  frame.resolve(address.map(fn(_) modifies next { take_register(locations, mut next) })?)
 }
 
-fn advance(memory: encoding.Memory, bytes: UInt64) -> encoding.Memory
-  requires memory_offset(memory) <= largest_memory_offset && bytes <= largest_inline_copy
+fn locate(
+  frame: Frame,
+  instruction: Instruction[registers.VirtualRegister, Operand, Address[registers.VirtualRegister], TiedRegisters],
+  locations: List[registers.Location],
+) -> Result[Instruction[encoding.Register, encoding.Place, BoundedMemory, encoding.Register], LocationError] {
+  var next: UInt64 = 0
+  map_operands(
+    instruction,
+    map_register: fn(_, _) modifies next { take_register(locations, mut next) },
+    map_place: fn(place) modifies next {
+      match place {
+        Located(_) => {
+          let location = take_location(locations, mut next)?
+          frame.place(location)
+        }
+        Loaded(address) => Ok(encoding.Place.InMemory(take_memory(frame, locations, mut next, address)?))
+      }
+    },
+    map_memory: fn(address) modifies next { take_memory(frame, locations, mut next, address) },
+    map_tied: fn(_) modifies next {
+      let register = take_register(locations, mut next)?
+      let _ = take_location(locations, mut next)?
+      Ok(register)
+    },
+  )
+}
+
+fn advance(memory: BoundedMemory, bytes: UInt64) -> encoding.Memory
+  requires bytes <= largest_inline_copy
 {
   let distance = Int32.from_integer(bytes)
   match memory {
