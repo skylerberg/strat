@@ -54,11 +54,16 @@ stored. `translation` answers how the machine does it.
 - **Hidden parameters have fixed positions.** The environment of a closure and the
   evidence record of a method come first. The evidence of a direct call and the
   capability table of a closure come after the declared parameters.
-- **`emission.Writer` builds SSA for every function but the routines.**
-  `translation` and `structural` use it, and see no region, contents value, or
-  block under construction. `runtime` uses `ssa.Builder`, so `finish` does not
-  compare a routine with its signature. The tests of `runtime` do, through
-  `interpreter.run_checking_effects`.
+- **`emission.Writer` builds every function but `Panic`.**
+  `translation`, `structural`, and `runtime` use it, and see no region, contents
+  value, or block under construction. `runtime` builds `Panic` with
+  `ssa.Builder`, because a call of `ReadFramePointer` must stay in the function
+  that makes it.
+- **A routine names memory of the runtime `External`.** The records of threads,
+  tasks, and coroutines, and the slots whose addresses C receives, are one
+  region. An access through a parameter names the parameter, so `finish`
+  compares it with the signature. `RunRoot` never accesses its environment
+  itself, and relates it to `External`, because the task that it runs does.
 - **An access is described once.** An operation of the writer names the place
   that it touches. `thread` partitions the places that were used into regions
   and gives each region its contents along every path. `relate` states that two
@@ -118,7 +123,8 @@ stored. `translation` answers how the machine does it.
   without a loop or recursion, with at most 40 instructions, to its callers. The
   offered body has its own calls inlined, unless it then has more than 80
   instructions. The inlined bodies of one caller have at most 1000.
-- **A runtime routine is not inlined.** It is built as SSA, so it has no body.
+- **A runtime routine is inlined by the same policy.** Only `Panic` has no body
+  and always remains a call.
 - **Only `finish` can fail.** It reports a block without an end, heap memory that
   is neither freed nor reached from the result, an access to memory that `adopt`
   moved, an effect without a place, and an undeclared effect.
@@ -396,7 +402,7 @@ divides into three parts:
   that C headers define for each target. A test compares them with the headers,
   and it is the only use of a C compiler.
 - **Operations that Strat cannot express** are the routines of `runtime`,
-  which it builds as SSA. A signal handler, a thread's entry point, and `main`
+  which it writes with `emission.Writer`. A signal handler, a thread's entry point, and `main`
   have the foreign calling convention.
 - **Machine routines** switch stacks, start a stack, and check the features of
   the processor. Each native generator emits its own.
@@ -438,8 +444,11 @@ looks up each return address, so only a panic pays for its trace.
   never returns, so its call can be the last instruction: a return address can
   equal the end of its function, and an entry's offset can equal its length. An update patches only
   the rows of the functions that it places. A panic scans the rows.
-- A routine that calls `ReadFramePointer` has no body to inline, and its call is
-  never a tail call, because the walk would lose a caller.
+- `Panic` is the only caller of `ReadFramePointer`. It has no body to inline, and
+  its call is never a tail call, because the walk would lose a caller.
+- `ResizeBuffer` calls `Panic` when a size overflows. The routine has no row, so
+  a walk passes over an innermost frame without a row. Any other frame without a
+  row is foreign and ends the walk, because its frame pointer can hold any value.
 - A walk ends at a zero frame pointer. It can end early at a foreign frame that
   keeps no frame pointer.
 
