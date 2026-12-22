@@ -1,0 +1,237 @@
+use core
+use core.definition_names
+use core.identity
+use core.program
+use core.types
+use database
+use operations
+use specialization
+use standard.binary
+use standard.sqlite
+use standard_library.libc
+use support.format
+use type_properties
+use workspace
+
+type NameReader(definitions: view program.Program.Typed, type_facts: view type_properties.Facts)
+
+fn NameReader.list_field_types(self, subject: types.Type) -> List[types.Type]
+  uses Panic
+{
+  let Declared(definition, arguments) | VariantUnion(definition, arguments, ..) = subject else {
+    return []
+  }
+  let declaration = self.definitions.read_type_interface(definition)
+  var variants: List[Option[types.VariantIndex]] = [None]
+  if declaration.shape is Sum(declared) {
+    variants = []
+    for index in 0..declared.length() {
+      let variant = types.VariantIndex(index)
+      if !(subject is VariantUnion(variants: permitted, ..) && !permitted.contains(variant)) {
+        mut variants.push(Some(variant))
+      }
+    }
+  }
+  var fields: List[types.Type] = []
+  for variant in variants {
+    if types.instantiate_fields(declaration.shape, declaration.type_generics, arguments, variant) is Some(items) {
+      for item in items {
+        if !item.is_proof {
+          mut fields.push(copy item.type)
+        }
+      }
+    }
+  }
+  fields
+}
+
+fn NameReader.enter_scope(
+  self,
+  scope: definition_names.Scope,
+  substitution: types.Substitution,
+) -> List[types.Substitution]
+  uses Panic
+{
+  match scope {
+    Arm(subject, preceding, shape, parameters) => {
+      let concrete = types.strip_view(specialization.substitute_type(self.type_facts, substitution, subject))
+      let declaration = match types.find_head(concrete) {
+        Some(owner) => self.definitions.find_type_interface(owner)
+        None => None
+      }
+      let actual = types.reflection_shape(concrete, declaration)
+      if preceding.contains(actual) || (shape is Some(expected) && expected != actual) {
+        return []
+      }
+      [specialization.bind_shape(self.definitions, self.type_facts, substitution, concrete, shape, parameters)]
+    }
+    Fields(subject, parameter) => {
+      let concrete = types.strip_view(specialization.substitute_type(self.type_facts, substitution, subject))
+      self.list_field_types(concrete).map(fn(field) {
+        let type = specialization.substitute_type(self.type_facts, substitution, field)
+        types.bind_argument(parameter, types.Argument.Type(own type), copy substitution)
+      })
+    }
+  }
+}
+
+fn NameReader.list_operation_functions(self, call: core.OperationCall) -> List[specialization.Instance]
+  uses Panic, RunForever
+{
+  var functions: List[specialization.Instance] = []
+  for target in operations.calls(self.definitions, call) {
+    if target is Function(callee, instantiation) {
+      mut functions.push(specialization.Instance(definition: callee, arguments: copy instantiation))
+    }
+  }
+  functions
+}
+
+fn NameReader.list_functions(
+  self,
+  name: definition_names.Name,
+  substitution: types.Substitution,
+) -> List[specialization.Instance]
+  uses Panic, RunForever
+{
+  match name {
+    Call(function, arguments) | FunctionValue(function, arguments) => [
+      specialization.Instance(definition: function, arguments: arguments.map(fn(argument) {
+        specialization.substitute_argument(self.type_facts, substitution, argument)
+      })),
+    ]
+    Constant(constant) => [specialization.root(constant)]
+    Operation(operation, subject) => self.list_operation_functions(
+      core.OperationCall(operation, subject: specialization.substitute_type(self.type_facts, substitution, subject)),
+    )
+    Provide(implementation, arguments, ..) => {
+      let provider = self.definitions.read_provider_interface(implementation)
+      let bound = types.list_bound_types(provider.provider_generics, arguments).map(fn(argument) {
+        types.Argument.Type(specialization.substitute_type(self.type_facts, substitution, argument))
+      })
+      provider.slots.map(fn(method) { specialization.Instance(definition: method, arguments: copy bound) })
+    }
+    Invariant(subject) => {
+      let concrete = types.strip_view(specialization.substitute_type(self.type_facts, substitution, subject))
+      if concrete is Declared(definition, arguments)
+        && self.definitions.read_type_interface(definition).invariants is Runtime(_)
+      {
+        [
+          specialization.Instance(definition, arguments: arguments.map(fn(argument) {
+            types.Argument.Type(copy argument)
+          })),
+        ]
+      } else {
+        []
+      }
+    }
+    Foreign((runtime: Native(binding))) => libc.describe_binding(binding).callbacks().map(fn(callback) {
+      specialization.root(identity.make_definition_id(callback.location()))
+    })
+    Foreign(_) | Type(_) => []
+  }
+}
+
+fn NameReader.list_named_instances(
+  self,
+  instance: specialization.Instance,
+  names: List[definition_names.ScopedName],
+) -> List[specialization.Instance]
+  uses Panic, RunForever
+{
+  let substitution = if instance.arguments.is_empty() {
+    types.Substitution.default()
+  } else {
+    self.definitions.read_signature(instance.definition).make_substitution(instance.arguments)
+  }
+  var named: List[specialization.Instance] = []
+  for scoped in names {
+    if scoped.is_proof {
+      continue
+    }
+    var substitutions = [copy substitution]
+    for scope in scoped.scopes {
+      substitutions = substitutions.flat_map(fn(outer) { self.enter_scope(scope, outer) })
+    }
+    for inner in substitutions {
+      for function in own (self.list_functions(scoped.name, inner)) {
+        mut named.push(specialization.canonicalize(self.type_facts, function))
+      }
+    }
+  }
+  named.distinct()
+}
+
+fn load_names(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  definitions: List[identity.DefinitionId],
+) -> Result[Map[identity.DefinitionId, List[definition_names.ScopedName]], sqlite.Error]
+  uses RunForever
+{
+  var names: Map[identity.DefinitionId, List[definition_names.ScopedName]] = [:]
+  for row in own (mut store.list_names(session.active_package_ids, definitions)?) {
+    match binary.decode[definition_names.ScopedName](row.blob) {
+      Ok(name) => mut names.get_or_insert(row.definition_id, default: []).push(own name)
+      Err(error) => return Err(
+        database.corrupt_row_error("Invalid name in ${row.definition_id.to_string()}: ${format.decode_error(error)}"),
+      )
+    }
+  }
+  Ok(own names)
+}
+
+fn list_declarations(names: List[definition_names.ScopedName]) -> List[identity.DefinitionId] {
+  names.filter_map(fn(scoped) { if scoped.is_proof { None } else { scoped.name.target() } })
+}
+
+public fn list_new_instances(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  selected: List[specialization.Instance],
+  known: Set[specialization.Instance],
+) -> Result[List[specialization.Instance], sqlite.Error]
+  uses Panic, RunForever
+{
+  var listed: Set[specialization.Instance] = []
+  var frontier: List[specialization.Instance] = []
+  for instance in selected {
+    let canonical = specialization.canonicalize(type_facts, instance)
+    if mut listed.insert_new(copy canonical) {
+      mut frontier.push(own canonical)
+    }
+  }
+  while !frontier.is_empty() {
+    let definitions = frontier.map(fn(instance) { instance.definition }).sorted_unique()
+    let names = load_names(mut store, session, definitions)?
+    var declared = copy definitions
+    for instance in frontier {
+      mut declared.append(list_argument_definitions(instance.arguments))
+    }
+    for scoped in names.values() {
+      mut declared.append(list_declarations(scoped))
+    }
+    workspace.load_root_signatures(
+      mut store,
+      session,
+      declared.sorted_unique(),
+      mut core_definitions,
+      mut type_facts,
+    )?
+    let reader = NameReader(definitions: core_definitions, type_facts)
+    var next: List[specialization.Instance] = []
+    for instance in frontier {
+      if names.get(instance.definition) is Some(scoped) {
+        for named in own (reader.list_named_instances(instance, scoped)) {
+          if !known.contains(named) && mut listed.insert_new(copy named) {
+            mut next.push(own named)
+          }
+        }
+      }
+    }
+    frontier = own next
+  }
+  Ok(listed.map(fn(instance) { copy instance }))
+}
