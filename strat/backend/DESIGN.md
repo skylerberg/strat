@@ -6,25 +6,25 @@ Each package's types and public functions are final enough to implement
 against. A body that is `todo` is unimplemented.
 
 ```text
-MIR ─► elaboration ─► resolution ─► procedure ─► translation ─► ssa ─► optimization ─► ssa
-            instances ─┘   │  glue ───┘              │                                  │
-                           ├─► expansion             │                           ┌──────┼──────┐
-                           └─► evidence              │                         arm64  x86_64  wasm
-                                structural, runtime ─┴─► emission                └──┬───┘
-                                                                                 object ─► linker ─► image
+MIR ─► elaboration ─► executable ─► resolution ─► procedure ─► translation ─► ssa ─► optimization ─► ssa
+            instances ─┘                 │  glue ───┘              │                                  │
+                                         ├─► expansion             │                           ┌──────┼──────┐
+                                         └─► evidence              │                         arm64  x86_64  wasm
+                                              structural, runtime ─┴─► emission                └──┬───┘
+                                                                                               object ─► linker ─► image
 ```
 
 ## From MIR to SSA
 
 `procedure` is a program format of its own: values with layouts, places, and
 operations that name their failures, with no type of the front end. It separates
-two questions. `resolution` answers what a program means: which function a call
-reaches, how a type is laid out, and where evidence and captured values are
-stored. `translation` answers how the machine does it.
+two questions. `elaboration` states in an `ExecutableGraph` which function a call
+reaches and which evidence it passes. `resolution` answers how each type is laid
+out, and where evidence and captured values are stored. `translation` answers how the machine does it.
 
 | Package | Input | Output | Never imports |
 |---|---|---|---|
-| `resolution` | An elaborated MIR graph and an instance | `procedure.Procedure` | `ssa`, `emission`, `regions` |
+| `resolution` | An `ExecutableGraph`, and the body of it to resolve | `procedure.Procedure` | `ssa`, `emission`, `regions` |
 | `glue` | An instance without a MIR body | `procedure.Procedure`, or a `Datum` for a table | `mir`, `ssa`, `emission` |
 | `expansion` | One foreign or runtime operation | Operations of `procedure` | `core`, `mir`, `type_properties`, `ssa`, `emission` |
 | `evidence` | The parts of an evidence record or a capability table | Operations of `procedure` | `core`, `mir`, `type_properties`, `ssa`, `emission` |

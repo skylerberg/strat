@@ -1,110 +1,42 @@
+use backend.convention
+use backend.executable
 use backend.instances
 use backend.layout
 use backend.procedure
 use backend.representation
 use mir.mir
 
-type LocalNumbers(numbers: Map[UInt64, procedure.LocalId], outer: Set[UInt64])
+type CapturedLocal(home: procedure.Home, is_pointer: Bool)
 
-fn is_runtime(info: mir.LocalInfo) -> Bool {
-  !(info.kind is Source(storage: Proof, ..))
+type ProcedureLocals(parameters: Map[UInt64, UInt64], captured: Map[UInt64, CapturedLocal], named: Set[UInt64])
+
+type LocalNumbers(numbers: Map[UInt64, procedure.LocalId], named: Set[UInt64])
+
+fn ProcedureLocals.is_pointer(self, index: UInt64, local: executable.Local) -> Bool {
+  match self.captured.get(index) {
+    Some(captured) => captured.is_pointer
+    None => local.kind is Rebound(..)
+  }
 }
 
-fn LocalNumbers.create(
-  body: mir.GraphBody,
-  bindings: Bindings,
-  first_parameter: UInt64,
-) -> Result[LocalNumbers, ResolutionError] {
+fn ProcedureLocals.has_storage(self, index: UInt64, local: executable.Local) -> Bool {
+  self.named.contains(index) && (self.captured.contains_key(index) || !(local.kind is Bound))
+}
+
+fn ProcedureLocals.number(self, locals: List[executable.Local]) -> LocalNumbers {
   var numbers: Map[UInt64, procedure.LocalId] = [:]
-  for position, local in body.parameters.enumerate() {
-    let index = first_parameter.checked_add(position).ok_or(ResolutionError.UnknownLocal(local))?
-    mut numbers.insert(local, procedure.LocalId.Parameter(index))
-  }
   var count: UInt64 = 0
-  for local, info in body.locals.enumerate() {
-    let has_slot = info.has_several_bindings || !bindings.by_local.contains_key(local)
-    if is_runtime(info) && has_slot && !numbers.contains_key(local) {
-      mut numbers.insert(local, procedure.LocalId.Local(count))
-      count = count.checked_add(1).ok_or(ResolutionError.UnknownLocal(local))?
+  for index, local in locals.enumerate()
+    invariant count <= visited.length()
+  {
+    if self.parameters.get(index) is Some(position) {
+      mut numbers.insert(index, procedure.LocalId.Parameter(position))
+    } else if self.has_storage(index, local) {
+      mut numbers.insert(index, procedure.LocalId.Local(count))
+      count += 1
     }
   }
-  Ok(LocalNumbers(own numbers, outer: []))
-}
-
-fn find_direct_root(place: mir.Place) -> Option[UInt64] {
-  let Local(local) = place.root else {
-    return None
-  }
-  if place.projections.any(fn(projection) { projection is DerefMut | DerefView }) { None } else { Some(local) }
-}
-
-type Borrows(borrowed: Set[UInt64], viewed: Set[UInt64])
-
-fn Borrows.note_place(mut self, place: mir.Place) {
-  if find_direct_root(place) is Some(local) {
-    mut self.borrowed.insert(local)
-  }
-}
-
-fn Borrows.note_operand(mut self, operand: mir.Operand) {
-  if operand is Borrow(place, mode, ..) && find_direct_root(place) is Some(local) {
-    if mode is Mut {
-      mut self.borrowed.insert(local)
-    } else {
-      mut self.viewed.insert(local)
-    }
-  }
-}
-
-fn Borrows.note_statement(mut self, statement: mir.GraphStatement) {
-  match statement.kind {
-    Basic(Assign(value, ..)) => {
-      value.visit_operands(fn(operand, _) modifies self { mut self.note_operand(operand) })
-      if value is Lambda(captures, ..) {
-        for capture in captures {
-          mut self.note_place(capture.place)
-        }
-      }
-    }
-    Basic(Call(call, ..)) => for argument in call.arguments {
-      mut self.note_operand(argument.value)
-    }
-    Basic(Bind(source, ..)) => mut self.note_place(source)
-    Basic(Echo(operand)) => mut self.note_operand(operand)
-    ProvideStart(provided, ..) => for provider in provided {
-      if provider.value is Use(place, ..) | Borrow(place, ..) {
-        mut self.note_place(place)
-      }
-    }
-    Drop(_) | DropVariantStorage(..) | ProvideEnd | ProofWrite(..) => {}
-    Basic(Live(_) | Dead(_) | Assert(..) | LoanStart(..) | LoanEnd(_)) => {}
-  }
-}
-
-fn list_borrows(body: mir.GraphBody, addressed: List[UInt64]) -> Borrows {
-  var borrows = Borrows(borrowed: [], viewed: [])
-  for local in addressed {
-    mut borrows.borrowed.insert(local)
-  }
-  for block in body.blocks {
-    for statement in block.statements {
-      mut borrows.note_statement(statement)
-    }
-    if block.terminator is For(head) && head.iteration is Pull(cursor, ..) {
-      mut borrows.note_place(cursor)
-    }
-    if block.terminator is Return(Some(operand)) {
-      mut borrows.note_operand(operand)
-    }
-  }
-  borrows
-}
-
-fn Borrows.choose_home(self, local: UInt64, value: layout.Layout) -> procedure.Home {
-  let is_addressed = self.borrowed.contains(local)
-    || value.holds_elements()
-    || (self.viewed.contains(local) && value.scalar() is None)
-  if is_addressed { procedure.Home.Memory } else { procedure.Home.Register }
+  LocalNumbers(own numbers, named: self.named.copy())
 }
 
 fn path_to_elements(value: layout.Layout) -> List[procedure.Part] {
@@ -165,81 +97,186 @@ fn map_path(
     } else {
       mut parts.push(procedure.Part.Field(field))
     }
-    current = members.fields.get(field).ok_or(ResolutionError.MismatchedType)?.type.copy()
+    current = require(members.fields.get(field))?.type.copy()
   }
   Ok(own parts)
 }
 
-fn LocalNumbers.find_origin(self, root: mir.SourceRoot) -> Result[Option[procedure.Origin], ResolutionError] {
+fn LocalNumbers.find_origin(self, root: mir.SourceRoot) -> Result[procedure.Origin, ResolutionError] {
   match root {
-    Static => Ok(Some(procedure.Origin.StaticData))
-    External => Ok(Some(procedure.Origin.External))
-    Storage(local) | Incoming(local) if self.outer.contains(local) => Ok(Some(procedure.Origin.External))
-    Storage(local) => match self.numbers.get(local) {
-      Some(number) => Ok(Some(procedure.Origin.Stored(number)))
-      None => Ok(None)
-    }
-    Incoming(local) => {
-      let number = self.numbers.get(local).ok_or(ResolutionError.UnknownLocal(local))?
-      Ok(Some(procedure.Origin.Incoming(number)))
-    }
+    Static => Ok(procedure.Origin.StaticData)
+    External => Ok(procedure.Origin.External)
+    Storage(local) | Incoming(local) if !self.named.contains(local) => Ok(procedure.Origin.External)
+    Storage(local) => Ok(procedure.Origin.Stored(require(self.numbers.get(local).copy())?))
+    Incoming(local) => Ok(procedure.Origin.Incoming(require(self.numbers.get(local).copy())?))
   }
-}
-
-fn map_origin_path(
-  typing: mut representation.Types,
-  scope: Scope,
-  body: mir.GraphBody,
-  source: mir.Source,
-) -> Result[List[procedure.Part], ResolutionError] {
-  let Storage(local) = source.root else {
-    return Ok([])
-  }
-  let info = body.locals.get(local).ok_or(ResolutionError.UnknownLocal(local))?
-  map_path(mut typing, scope.instantiate(mut typing, info.local_type)?, source.path)
 }
 
 fn LocalNumbers.map_dependencies(
   self,
   typing: mut representation.Types,
-  scope: Scope,
-  body: mir.GraphBody,
-  bindings: Bindings,
-  recorded: mir.BodyDependencies,
+  locals: List[executable.Local],
   holder: instances.Type,
   dependencies: List[mir.Dependency],
 ) -> Result[List[procedure.Dependency], ResolutionError] {
   var mapped: List[procedure.Dependency] = []
   for dependency in dependencies {
     let source = dependency.source
-    let path = map_path(mut typing, holder, dependency.path)?
-    let access = if dependency.access is Mut { procedure.SourceAccess.Change } else { procedure.SourceAccess.Read }
-    for root in bindings.list_storage(recorded, source.root) {
-      if self.find_origin(root)? is Some(origin) {
-        let origin_path = if root == source.root && !(origin is External) {
-          map_origin_path(mut typing, scope, body, source)?
-        } else {
-          []
-        }
-        mut mapped.push(procedure.Dependency(path: path.copy(), origin, own origin_path, access))
-      }
+    let origin = self.find_origin(source.root)?
+    let origin_path = if source.root is Storage(local) && origin is Stored(_) {
+      map_path(mut typing, require(locals.get(local))?.type, source.path)?
+    } else {
+      []
     }
+    let access = if dependency.access is Mut { procedure.SourceAccess.Change } else { procedure.SourceAccess.Read }
+    mut mapped.push(
+      procedure.Dependency(path: map_path(mut typing, holder, dependency.path)?, origin, own origin_path, access),
+    )
   }
   Ok(own mapped)
 }
 
-fn LocalNumbers.list_bound_origins(
-  self,
-  bindings: Bindings,
-  recorded: mir.BodyDependencies,
-  local: UInt64,
-) -> Result[List[procedure.Dependency], ResolutionError] {
-  var mapped: List[procedure.Dependency] = []
-  for root in bindings.list_storage(recorded, mir.SourceRoot.Storage(local)) {
-    if self.find_origin(root)? is Some(origin) {
-      let access = procedure.SourceAccess.Change
-      mut mapped.push(procedure.Dependency(path: [], origin, origin_path: [], access))
+fn lay_out_bound_pointer(kind: executable.LocalKind) -> layout.Layout {
+  let is_mutable = kind is Rebound(mode: Mut, ..)
+  lay_out_pointer(
+    if is_mutable {
+      layout.PointerKind.Mutable(layout.anything_beneath)
+    } else {
+      layout.PointerKind.View(layout.anything_beneath)
+    },
+  )
+}
+
+type DeclaredLocals(
+  numbers: LocalNumbers,
+  parameters: Map[UInt64, procedure.Declaration],
+  locals: List[procedure.Declaration],
+)
+
+fn declare_locals(
+  typing: mut representation.Types,
+  locals: List[executable.Local],
+  described: ProcedureLocals,
+  addressed: AddressedLocals,
+  mutable_parameters: Set[UInt64],
+) -> Result[DeclaredLocals, ResolutionError] {
+  let numbers = described.number(locals)
+  var parameters: Map[UInt64, procedure.Declaration] = [:]
+  var declarations: List[procedure.Declaration] = []
+  for index, local in locals.enumerate() {
+    let Some(number) = numbers.numbers.get(index) else {
+      continue
+    }
+    let captured_home: Option[procedure.Home] = match described.captured.get(index) {
+      Some(captured) => Some(captured.home)
+      None => None
+    }
+    let declaration = if described.is_pointer(index, local) {
+      let origins: List[mir.Dependency] = match local.kind {
+        Rebound(origins: bound, ..) => bound.copy()
+        Stored | Bound => []
+      }
+      let chosen = if addressed.borrowed.contains(index) { procedure.Home.Memory } else { procedure.Home.Register }
+      procedure.Declaration(
+        home: captured_home.unwrap_or(chosen),
+        layout: lay_out_bound_pointer(local.kind),
+        dependencies: procedure.Dependencies(
+          held: numbers.map_dependencies(mut typing, locals, local.type, origins)?,
+          behind: [],
+        ),
+      )
+    } else {
+      let value = accept_type(mut typing.lay_out(local.type))?
+      let is_changed_parameter = number is Parameter(position) && mutable_parameters.contains(position)
+      let chosen = if is_changed_parameter { procedure.Home.Memory } else { addressed.choose_home(index, value) }
+      procedure.Declaration(
+        home: captured_home.unwrap_or(chosen),
+        layout: own value,
+        dependencies: procedure.Dependencies(
+          held: numbers.map_dependencies(mut typing, locals, local.type, local.dependencies.held)?,
+          behind: numbers.map_dependencies(mut typing, locals, local.type, local.dependencies.behind)?,
+        ),
+      )
+    }
+    match number {
+      Parameter(position) => mut parameters.insert(position, own declaration)
+      Local(_) => mut declarations.push(own declaration)
     }
   }
-  Ok(own mapped)
+  Ok(DeclaredLocals(own numbers, own parameters, locals: own declarations))
+}
+
+fn declare_hidden(value: layout.Layout, index: UInt64) -> procedure.Declaration {
+  let received = procedure.Dependency(
+    path: [],
+    origin: procedure.Origin.Incoming(procedure.LocalId.Parameter(index)),
+    origin_path: [],
+    access: procedure.SourceAccess.Change,
+  )
+  procedure.Declaration(
+    home: procedure.Home.Register,
+    layout: value.copy(),
+    dependencies: procedure.Dependencies(held: [own received], behind: []),
+  )
+}
+
+fn DeclaredLocals.add_hidden_parameter(mut self, value: layout.Layout) -> UInt64 {
+  let index = self.parameters.length()
+  mut self.parameters.insert(index, declare_hidden(value, index))
+  index
+}
+
+fn DeclaredLocals.create_writer(
+  self,
+  instance: instances.Instance,
+  interface: convention.Interface,
+) -> Result[procedure.Writer, ResolutionError] {
+  var parameters: List[procedure.Declaration] = []
+  for index in 0..self.parameters.length() {
+    mut parameters.push(require(self.parameters.get(index).copy())?)
+  }
+  accept(procedure.Writer.create(instances.symbol_of(instance), interface, parameters, self.locals))
+}
+
+fn DeclaredLocals.create_scope(
+  self,
+  typing: mut representation.Types,
+  output: Output,
+  locals: List[executable.Local],
+  described: ProcedureLocals,
+) -> Result[Scope, ResolutionError] {
+  var places: Map[UInt64, LocalPlace] = [:]
+  for index, number in self.numbers.numbers {
+    let local = require(locals.get(index))?
+    let place = require(output.writer.local_place(number))?
+    let located = if described.is_pointer(index, local) {
+      let contents = accept_type(mut typing.lay_out(local.type))?
+      LocalPlace.Pointed(pointer: own place, own contents, type: local.type.copy())
+    } else {
+      LocalPlace.Direct(Located(own place, type: local.type.copy()))
+    }
+    mut places.insert(index, own located)
+  }
+  Ok(Scope(locals: own places, received: [], provided: [:], joined_group: None))
+}
+
+fn place_captured_locals(
+  environment: layout.Layout,
+  first_field: UInt64,
+  parameter: UInt64,
+  captures: List[executable.TaskCapture],
+) -> Result[Map[UInt64, CapturedLocal], ResolutionError] {
+  let Record(fields) = environment.form else {
+    return Err(ResolutionError.Malformed)
+  }
+  var captured: Map[UInt64, CapturedLocal] = [:]
+  for index, field in fields.enumerate() {
+    if index < first_field {
+      continue
+    }
+    let capture = require(captures.get(index - first_field))?
+    let home = procedure.Home.Captured(parameter, offset: field.offset)
+    mut captured.insert(capture.local.index, CapturedLocal(own home, is_pointer: capture.is_exported_binding))
+  }
+  Ok(own captured)
 }

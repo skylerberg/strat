@@ -1,0 +1,184 @@
+use backend.executable
+use backend.layout
+use backend.procedure
+
+type AddressedLocals(borrowed: Set[UInt64], viewed: Set[UInt64])
+
+fn find_direct_root(place: executable.Place) -> Option[UInt64]
+  decreases place
+{
+  match place.source {
+    Root(Local(local)) => Some(local.index)
+    Root(Constant(_) | Literal(_)) => None
+    Selected(step: DereferenceMutable | DereferenceView, ..) => None
+    Selected(base, ..) => find_direct_root(base)
+  }
+}
+
+fn AddressedLocals.borrow(mut self, place: executable.Place) {
+  if find_direct_root(place) is Some(local) {
+    mut self.borrowed.insert(local)
+  }
+}
+
+fn AddressedLocals.view_place(mut self, place: executable.Place) {
+  if find_direct_root(place) is Some(local) {
+    mut self.viewed.insert(local)
+  }
+}
+
+fn AddressedLocals.note_operand(mut self, operand: executable.Operand) {
+  match operand {
+    Borrow(place, ..) => mut self.borrow(place)
+    View(place, ..) => mut self.view_place(place)
+    Empty | Constant(_) | Copy(..) | Move(..) => {}
+  }
+}
+
+fn AddressedLocals.note_fields(mut self, fields: List[executable.FieldValue]) {
+  for field in fields {
+    mut self.note_operand(field.value)
+  }
+}
+
+fn AddressedLocals.note_value(mut self, value: executable.Value) {
+  match value {
+    Use(operand) => mut self.note_operand(operand)
+    Record(fields, ..) | Variant(fields, ..) => mut self.note_fields(fields)
+    Array(elements, ..) => for element in elements {
+      mut self.note_operand(element)
+    }
+    Clone(place) => mut self.view_place(place)
+    Lambda(captures, ..) => for capture in captures {
+      mut self.borrow(capture.place)
+    }
+    Scalar(_) | Function(..) | Order(..) => {}
+  }
+}
+
+fn AddressedLocals.note_buffer_value(mut self, value: executable.BufferValue) {
+  match value {
+    FillArray(source: Repeated(operand), ..) => mut self.note_operand(operand)
+    FillArray(source: Cloned(place), ..) => mut self.view_place(place)
+    FromArray(array, ..) => mut self.borrow(array)
+    CompareBytes(..)
+    | FindByte(..)
+    | Create(..)
+    | Length(_)
+    | Capacity(_)
+    | Address(_)
+    | Pop(..)
+    | Remove(..)
+    | Slice(..)
+    | Reinterpret(..)
+    | ViewElement(..) => {}
+  }
+}
+
+fn AddressedLocals.note_foreign_call(mut self, call: executable.ForeignCall) {
+  for supplied in call.arguments {
+    if supplied is Output(place, ..) | Presence(place) {
+      mut self.borrow(place)
+    }
+  }
+}
+
+fn AddressedLocals.note_runtime_value(mut self, value: executable.RuntimeValue) {
+  match value {
+    HandleRelease(handle: operand) | Share(value: operand, ..) | UpdateShared(input: operand, ..) =>
+      mut self.note_operand(operand)
+    EnvironmentEntry(is_present, ..) => mut self.borrow(is_present)
+    CallForeign(call) => mut self.note_foreign_call(call)
+    HandleFrom(_)
+    | HandleDescriptor(_)
+    | SharedKey(_)
+    | StartCoroutine(..)
+    | ResumeCoroutine(_)
+    | SpawnTask(..)
+    | SeedPart(_)
+    | LiveBlocks
+    | TestGroup(_)
+    | LibcNumber(..) => {}
+  }
+}
+
+fn AddressedLocals.note_call(mut self, call: executable.Call) {
+  for argument in call.arguments {
+    match argument.passing {
+      Passed(operand) => mut self.note_operand(operand)
+      Viewed(place) => mut self.view_place(place)
+      Mutable(place) => mut self.borrow(place)
+    }
+  }
+}
+
+fn AddressedLocals.note_statement(
+  mut self,
+  statement: executable.StatementKind,
+  provisions: List[executable.Provision],
+) {
+  match statement {
+    Assign(value, ..) => mut self.note_value(value)
+    Operate(operation: Buffer(value), ..) => mut self.note_buffer_value(value)
+    Operate(operation: Runtime(value), ..) => mut self.note_runtime_value(value)
+    Call(call, ..) => mut self.note_call(call)
+    Bind(source, ..) => mut self.borrow(source)
+    ChangeBuffer(Push(value, ..) | Insert(value, ..)) => mut self.note_operand(value)
+    Provide(provision) => if provisions.get(provision.index) is Some(provided) && provided.value is Some(place) {
+      mut self.borrow(place)
+    }
+    Echo(operand) => mut self.note_operand(operand)
+    ChangeBuffer(_) | ChangeRuntime(_) | Assert(..) | Drop(_) | FreeBox(..) => {}
+  }
+}
+
+fn AddressedLocals.note_iteration(mut self, iteration: executable.Iteration) {
+  if iteration is Pull(pulling) {
+    mut self.borrow(pulling.cursor)
+    mut self.note_call(pulling.next)
+  }
+}
+
+fn AddressedLocals.note_group(mut self, group: executable.Group) {
+  let tasks = match group.work {
+    Branches(tasks: branches) => branches.copy()
+    Iterations(task, iteration, ..) => {
+      mut self.note_iteration(iteration)
+      [task.copy()]
+    }
+  }
+  for task in tasks {
+    for capture in task.captures {
+      mut self.borrowed.insert(capture.local.index)
+    }
+  }
+}
+
+fn list_addressed_locals(
+  region: executable.Region[RegionEnd],
+  declarations: executable.Declarations,
+) -> AddressedLocals {
+  var addressed = AddressedLocals(borrowed: [], viewed: [])
+  for block in region.blocks {
+    for statement in block.statements {
+      mut addressed.note_statement(statement.kind, declarations.provisions)
+    }
+    match block.terminator {
+      Loop(iteration, ..) => mut addressed.note_iteration(iteration)
+      RunGroup(group, ..) => if declarations.groups.get(group.index) is Some(described) {
+        mut addressed.note_group(described)
+      }
+      CallWithoutReturn(call) => mut addressed.note_call(call)
+      Leave(Returned(value) | Cancelled(value: Some(value), ..)) => mut addressed.note_operand(value)
+      _ => {}
+    }
+  }
+  addressed
+}
+
+fn AddressedLocals.choose_home(self, local: UInt64, value: layout.Layout) -> procedure.Home {
+  let is_addressed = self.borrowed.contains(local)
+    || value.holds_elements()
+    || (self.viewed.contains(local) && value.scalar() is None)
+  if is_addressed { procedure.Home.Memory } else { procedure.Home.Register }
+}

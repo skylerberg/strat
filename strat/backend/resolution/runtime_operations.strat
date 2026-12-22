@@ -1,0 +1,225 @@
+use backend.executable
+use backend.expansion
+use backend.foreign
+use backend.instances
+use backend.layout
+use backend.meaning
+use backend.procedure
+use backend.representation
+use backend.routines
+use core.identity
+use standard_library.intrinsic
+use standard_library.libc
+use support.path
+
+fn identify_callback(callback: foreign.Callback) -> procedure.Item {
+  let modules = callback.module_name.split(".").map(fn(part) { part.copy() })
+  let item = path.make_standard_path(own modules, name: callback.name.copy())
+  procedure.Item.Instance(instances.Instance.Callback(identity.make_definition_id(item)))
+}
+
+fn identify_method_table(binding: libc.Binding) -> procedure.Item {
+  procedure.Item.Instance(instances.Instance.MethodTable(binding))
+}
+
+fn expand_operation(
+  output: mut Output,
+  system: libc.System,
+  operation: expansion.RuntimeOperation,
+  arguments: List[procedure.Argument],
+  produced: layout.Layout,
+) -> Result[procedure.Operand, ResolutionError] {
+  let site = output.site()
+  accept_expansion(
+    expansion.expand_runtime(
+      mut output.writer,
+      operation,
+      system,
+      arguments,
+      identify_callback,
+      identify_method_table,
+      produced,
+      site,
+    ),
+  )
+}
+
+fn read_function(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  function: executable.RuntimeFunction,
+) -> Result[expansion.Function, ResolutionError] {
+  let place = locate(mut typing, scope, mut output, function.place)?.place.copy()
+  let code = procedure.Operand.Copy(accept(place.field(0))?)
+  let environment = procedure.Operand.Copy(accept(place.field(1))?)
+  Ok(expansion.Function(own code, own environment))
+}
+
+fn pass_integer(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  operand: executable.IntegerOperand,
+) -> Result[procedure.Argument, ResolutionError] {
+  Ok(procedure.Argument.Passed(read_scalar(mut typing, scope, mut output, operand.value)?))
+}
+
+fn call_foreign(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  system: libc.System,
+  call: executable.ForeignCall,
+  produced: layout.Layout,
+) -> Result[procedure.Operand, ResolutionError] {
+  var arguments: List[procedure.Argument] = []
+  for supplied in call.arguments {
+    mut arguments.push(match supplied {
+      Value(operand, ..) => procedure.Argument.Passed(read_scalar(mut typing, scope, mut output, operand)?)
+      Elements(buffer: place, ..) | Output(place, ..) | Presence(place) =>
+        procedure.Argument.InPlace(locate(mut typing, scope, mut output, place)?.place.copy())
+    })
+  }
+  match call.function {
+    Libc(function) => expand_operation(mut output, system, intrinsic.Runtime.Libc(function), arguments, produced)
+    Native(binding) => expand_operation(mut output, system, intrinsic.Runtime.Native(binding), arguments, produced)
+  }
+}
+
+fn fail_for_missing_function(output: mut Output, function: libc.Function) -> Result[Unit, ResolutionError] {
+  let message = "this system's C library has no ${libc.show_function(function)}"
+  let site = output.site()
+  let unreachable_label = mut output.writer.reserve(output.writer.innermost())
+  let failing = mut output.fail(routines.Routine.Panic, message, site)?
+  accept(mut output.writer.continue_at(own failing, own unreachable_label))
+}
+
+fn update_shared(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  shared: executable.Place,
+  input: executable.Operand,
+  change: executable.Place,
+  interface: executable.CallInterface,
+) -> Result[Option[procedure.Operand], ResolutionError] {
+  let updated = locate(mut typing, scope, mut output, shared)?
+  let Shared(state) = updated.type else {
+    return Err(ResolutionError.Malformed)
+  }
+  let handle = procedure.Operand.Copy(updated.place.copy())
+  let callable = open_closure(mut typing, scope, mut output, change, interface)?
+  let contents = accept(mut output.writer.follow(handle, accept_type(mut typing.lay_out(state))?))?
+  let argument = procedure.Argument.Passed(consume_operand(mut typing, scope, mut output, input)?)
+  let call = callable.arrange(output, [procedure.Argument.InPlace(own contents), own argument])?
+  let site = output.site()
+  accept_expansion(expansion.update_shared(mut output.writer, handle, call, site))
+}
+
+fn evaluate_runtime(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  system: libc.System,
+  destination: Option[Located],
+  value: executable.RuntimeValue,
+) -> Result[Unit, ResolutionError] {
+  if value is CallForeign(call) && call.function is Libc(function) && !libc.is_available(system, function) {
+    return fail_for_missing_function(mut output, function)
+  }
+  let site = output.site()
+  let returned_type = value.type()
+  let produced = if returned_type is Never {
+    layout.lay_out_nothing()
+  } else {
+    accept_type(mut typing.lay_out(returned_type))?
+  }
+  let result = match value {
+    HandleFrom(descriptor) => read_scalar(mut typing, scope, mut output, descriptor.value)?
+    HandleDescriptor(handle) => read_scalar(mut typing, scope, mut output, handle)?
+    HandleRelease(handle) => consume_operand(mut typing, scope, mut output, handle)?
+    Share(contents, value: shared) => {
+      let held = accept_type(mut typing.lay_out(contents))?
+      let operand = consume_operand(mut typing, scope, mut output, shared)?
+      accept_expansion(expansion.share(mut output.writer, operand, held, produced, site))?
+    }
+    SharedKey(shared) => {
+      let handle = procedure.Operand.Copy(locate(mut typing, scope, mut output, shared)?.place.copy())
+      mut output.convert(meaning.Conversion.PointerToInteger, handle)?
+    }
+    UpdateShared(shared, input, change, interface) => {
+      match update_shared(mut typing, scope, mut output, shared, input, change, interface)? {
+        Some(returned) => returned.copy()
+        None => return Ok(Unit)
+      }
+    }
+    StartCoroutine(work, item) => {
+      let started = read_function(mut typing, scope, mut output, work)?
+      let index = read_scalar(mut typing, scope, mut output, item.value)?
+      accept_expansion(expansion.start_coroutine(mut output.writer, started, index, site))?
+    }
+    SpawnTask(group, work, item) => {
+      let joined = read_scalar(mut typing, scope, mut output, group.value)?
+      let started = read_function(mut typing, scope, mut output, work)?
+      let index = read_scalar(mut typing, scope, mut output, item.value)?
+      accept_expansion(expansion.start_task(mut output.writer, joined, started, index, site))?
+    }
+    ResumeCoroutine(coroutine) => {
+      let arguments = [pass_integer(mut typing, scope, mut output, coroutine)?]
+      expand_operation(mut output, system, intrinsic.Runtime.CoroutineResume, arguments, produced)?
+    }
+    EnvironmentEntry(index, is_present) => {
+      let requested = pass_integer(mut typing, scope, mut output, index)?
+      let presence = locate(mut typing, scope, mut output, is_present)?.place.copy()
+      let arguments = [own requested, procedure.Argument.InPlace(own presence)]
+      expand_operation(mut output, system, intrinsic.Runtime.EnvironmentEntry, arguments, produced)?
+    }
+    SeedPart(part) => {
+      let arguments = [pass_integer(mut typing, scope, mut output, part)?]
+      expand_operation(mut output, system, intrinsic.Runtime.SeedPart, arguments, produced)?
+    }
+    TestGroup(index) => {
+      let arguments = [pass_integer(mut typing, scope, mut output, index)?]
+      expand_operation(mut output, system, intrinsic.Runtime.TestGroup, arguments, produced)?
+    }
+    LiveBlocks => expand_operation(mut output, system, intrinsic.Runtime.LiveBlocks, [], produced)?
+    LibcNumber(number, ..) => expand_operation(mut output, system, intrinsic.Runtime.LibcNumber(number), [], produced)?
+    CallForeign(call) => call_foreign(mut typing, scope, mut output, system, call, produced)?
+  }
+  store_result(mut output, destination, own result)
+}
+
+fn change_runtime(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  system: libc.System,
+  effect: executable.RuntimeEffect,
+) -> Result[Unit, ResolutionError] {
+  let site = output.site()
+  let nothing = layout.lay_out_nothing()
+  let _ = match effect {
+    SuspendCoroutine => expand_operation(mut output, system, intrinsic.Runtime.CoroutineSuspend, [], nothing)?
+    RunRoot(work, item) => {
+      let started = read_function(mut typing, scope, mut output, work)?
+      let index = read_scalar(mut typing, scope, mut output, item.value)?
+      return accept_expansion(expansion.run_root(mut output.writer, started, index, site))
+    }
+    RunTest(index, evidence) => {
+      let test = pass_integer(mut typing, scope, mut output, index)?
+      let entered = pass_integer(mut typing, scope, mut output, evidence)?
+      expand_operation(mut output, system, intrinsic.Runtime.RunTest, [own test, own entered], nothing)?
+    }
+    RunTestGroup(group, serve) => {
+      let index = read_scalar(mut typing, scope, mut output, group.value)?
+      let served = read_function(mut typing, scope, mut output, serve)?
+      return accept_expansion(expansion.run_test_group(mut output.writer, index, served, site))
+    }
+    ReportTestsTo(descriptor) => {
+      let arguments = [pass_integer(mut typing, scope, mut output, descriptor)?]
+      expand_operation(mut output, system, intrinsic.Runtime.ReportTestsTo, arguments, nothing)?
+    }
+  }
+  Ok(Unit)
+}
