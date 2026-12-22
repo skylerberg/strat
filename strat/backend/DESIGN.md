@@ -506,7 +506,10 @@ read. A key needs no elaboration.
 
 A function is lowered together with its lambdas and tasks, from one elaboration.
 Discovery works in rounds. A round reads the stored records of its units, lowers
-the stale ones, and records the results in the order of the units.
+the stale ones in parallel, and records the results in the order of the units. A
+round has at most 64 tasks. Each task lowers a chunk of functions with a cache of
+the types that it describes. The cache is a memo and does not change the
+dependencies that a function records, so the results do not depend on the schedule.
 
 Lowering stores the body that `emission` returns. A release then
 works from the callees upwards. For each group of functions that call each other it
