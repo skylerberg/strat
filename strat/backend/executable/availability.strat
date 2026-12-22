@@ -1,0 +1,241 @@
+use core.identity
+
+type Available(bound: Set[UInt64], provided: Set[UInt64])
+
+fn Available.meet(self, other: Available) -> Available {
+  Available(
+    bound: self.bound.intersection(other.bound),
+    provided: self.provided.intersection(other.provided),
+  )
+}
+
+type Nameable = EveryLocal | Only(locals: Set[UInt64])
+
+type Surroundings(declarations: Declarations, received: List[identity.DefinitionId], nameable: Nameable)
+
+fn Surroundings.may_name(self, available: Available, local: LocalId) -> Bool {
+  let is_nameable = match self.nameable {
+    EveryLocal => true
+    Only(locals) => locals.contains(local.index)
+  }
+  is_nameable
+    && self.declarations.locals.get(local.index) is Some(declared)
+    && (declared.kind is Stored || available.bound.contains(local.index))
+}
+
+fn Surroundings.holds(self, available: Available, evidence: Evidence) -> Bool {
+  match evidence.source {
+    Received(position) => self.received.get(position).copy() == Some(evidence.capability)
+    Provided(provision, binding) => available.provided.contains(provision.index)
+      && self.declarations.provisions.get(provision.index) is Some(provided)
+      && provided.bindings.get(binding) is Some(bound)
+      && bound.capability == evidence.capability
+  }
+}
+
+fn Surroundings.holds_each(self, available: Available, evidence: List[Evidence]) -> Bool {
+  evidence.all(fn(passed) { self.holds(available, passed) })
+}
+
+fn Surroundings.covers_call(self, available: Available, call: Call) -> Bool {
+  self.holds_each(available, call.interface.evidence) && match call.callee {
+    Method(receiver, ..) => self.holds(available, receiver)
+    Function(_) | Closure(_) | Structural(..) => true
+  }
+}
+
+fn Surroundings.covers_iteration(self, available: Available, iteration: Iteration) -> Bool {
+  match iteration {
+    Pull(pulling) => self.covers_call(available, pulling.next)
+    Range(_) => true
+  }
+}
+
+fn Surroundings.covers_provision(self, available: Available, provision: Provision) -> Bool {
+  provision.bindings.all(fn(binding) { self.holds_each(available, binding.captured) })
+    && match provision.lock {
+      Some(evidence) => self.holds(available, evidence)
+      None => true
+    }
+}
+
+fn Surroundings.enter_statement(self, available: mut Available, statement: Statement) -> Bool {
+  var is_covered = true
+  let before = available.copy()
+  visit_statement(statement, fn(local) modifies is_covered {
+    is_covered = is_covered && self.may_name(before, local)
+  })
+  match statement.kind {
+    Call(call, ..) => is_covered = is_covered && self.covers_call(before, call)
+    Operate(operation: Runtime(UpdateShared(interface, ..)), ..) =>
+      is_covered = is_covered && self.holds_each(before, interface.evidence)
+    Bind(local, ..) => mut available.bound.insert(local.index)
+    Provide(id) => {
+      let Some(provision) = self.declarations.provisions.get(id.index) else {
+        return false
+      }
+      is_covered = is_covered && self.covers_provision(before, provision)
+      if provision.value is Some(place) {
+        visit_place(place, fn(local) modifies is_covered {
+          is_covered = is_covered && self.may_name(before, local)
+        })
+      }
+      mut available.provided.insert(id.index)
+    }
+    _ => {}
+  }
+  is_covered
+}
+
+fn list_task_names(task: Task) -> Set[UInt64] {
+  var names: Set[UInt64] = []
+  for local in task.locals {
+    mut names.insert(local.index)
+  }
+  for capture in task.captures {
+    mut names.insert(capture.local.index)
+  }
+  names
+}
+
+fn Surroundings.covers_task(self, available: Available, task: Task) -> Bool {
+  var bound: Set[UInt64] = []
+  for capture in task.captures {
+    let local = capture.local
+    if available.bound.contains(local.index) {
+      mut bound.insert(local.index)
+    }
+    if !capture.is_exported_binding && !self.may_name(available, local) {
+      return false
+    }
+  }
+  let inside = Surroundings(
+    declarations: self.declarations.copy(),
+    received: task.captured.map(fn(evidence) { evidence.capability }),
+    nameable: Nameable.Only(list_task_names(task)),
+  )
+  self.holds_each(available, task.captured)
+    && inside.covers_region(Available(own bound, provided: []), task.region, fn(reached, end) {
+      inside.covers_task_end(reached, end)
+    })
+}
+
+fn Surroundings.covers_task_end(self, available: Available, end: TaskEnd) -> Bool {
+  match end {
+    Finish => true
+    Cancel(value, tasks, ..) => {
+      var is_covered = self.holds(available, tasks)
+      if value is Some(operand) {
+        visit_operand(operand, fn(local) modifies is_covered {
+          is_covered = is_covered && self.may_name(available, local)
+        })
+      }
+      is_covered
+    }
+  }
+}
+
+fn list_group_locals(group: Group) -> List[LocalId] {
+  let Some(cancellation) = group.cancellation else {
+    return []
+  }
+  var locals = [cancellation.winner]
+  for slot in cancellation.exits {
+    if slot is Some(local) {
+      mut locals.push(local)
+    }
+  }
+  locals
+}
+
+fn Surroundings.enter_group(self, available: mut Available, group: Group) -> Bool {
+  let before = available.copy()
+  var is_covered = self.holds(before, group.tasks)
+    && list_group_locals(group).all(fn(local) { self.may_name(before, local) })
+    && list_group_tasks(group.work).all(fn(task) { self.covers_task(before, task) })
+  if group.work is Iterations(iteration, ..) {
+    is_covered = is_covered && self.covers_iteration(before, iteration)
+    visit_iteration(iteration, fn(local) modifies is_covered {
+      is_covered = is_covered && self.may_name(before, local)
+    })
+  }
+  for task in list_group_tasks(group.work) {
+    for capture in task.captures {
+      if capture.is_exported_binding {
+        mut available.bound.insert(capture.local.index)
+      }
+    }
+  }
+  is_covered
+}
+
+fn Surroundings.enter_terminator[End](
+  self,
+  available: mut Available,
+  terminator: Terminator[End],
+  covers_end: fn(Available, End) -> Bool,
+) -> Bool {
+  var is_covered = true
+  let before = available.copy()
+  visit_terminator(terminator, fn(local) modifies is_covered {
+    is_covered = is_covered && self.may_name(before, local)
+  })
+  is_covered && match terminator {
+    CallWithoutReturn(call) => self.covers_call(before, call)
+    Loop(iteration, ..) => self.covers_iteration(before, iteration)
+    RunGroup(group: id, ..) =>
+      self.declarations.groups.get(id.index) is Some(group) && self.enter_group(mut available, group)
+    Leave(end) => covers_end(before, end)
+    _ => true
+  }
+}
+
+fn Surroundings.covers_region[End](
+  self,
+  entering: Available,
+  region: Region[End],
+  covers_end: fn(Available, End) -> Bool,
+) -> Bool {
+  var by_block: Map[UInt64, Available] = [0: entering.copy()]
+  for index, block in region.blocks.enumerate() {
+    let Some(reached) = by_block.get(index).copy() else {
+      return false
+    }
+    var available = own reached
+    for statement in block.statements {
+      if !self.enter_statement(mut available, statement) {
+        return false
+      }
+    }
+    if !self.enter_terminator(mut available, block.terminator, covers_end) {
+      return false
+    }
+    for target in block.terminator.list_targets() {
+      let joined = match by_block.get(target.index) {
+        Some(known) => known.meet(available)
+        None => available.copy()
+      }
+      mut by_block.insert(target.index, own joined)
+    }
+  }
+  true
+}
+
+fn are_names_available(region: Region[FunctionEnd], declarations: Declarations) -> Bool {
+  let outside = Surroundings(
+    declarations: declarations.copy(),
+    received: declarations.received.copy(),
+    nameable: Nameable.EveryLocal,
+  )
+  outside.covers_region(Available(bound: [], provided: []), region, fn(available, end) {
+    match end {
+      Return(value) => {
+        var is_covered = true
+        visit_operand(value, fn(local) modifies is_covered {
+          is_covered = is_covered && outside.may_name(available, local)
+        })
+        is_covered
+      }
+    }
+  })
+}
