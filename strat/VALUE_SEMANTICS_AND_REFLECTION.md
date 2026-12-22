@@ -161,6 +161,9 @@ reflect T {
    and indices are static. The discriminant of a runtime value determines
    which payload may be accessed. A variant union permits only its declared
    subset and preserves the parent sum's tag numbers.
+   A named refinement is a shape of its own. Its base is a member that a
+   value widens to and that checked construction initializes. An instance
+   keeps the refinements in its type arguments, and only layouts erase them.
 5. Preserve resolved binders and typed operations in Core. Specialization
    selects the arm and substitutes each field type in its own scope. Ownership and proof analysis
    treat a symbolic traversal as a finite loop. Executable MIR contains the
