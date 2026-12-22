@@ -67,8 +67,17 @@ stored. `translation` answers how the machine does it.
   `relate`. Only a run after the release passes finds those.
 - **`adopt` and `discard` move ownership.** After `adopt`, only the owner's place
   names the memory. `discard` ends memory that the function did not allocate.
-- **Only `finish` can fail.** It reports heap memory that is neither freed nor
-  reached from the result, an effect without a place, and an undeclared effect.
+- **A step names its places and nothing else about memory.** The writer records a
+  body without regions and contents. A call keeps its arguments, the places that
+  each may point to, and the places of its results. Its effects are derived from
+  them and from the callee's signature, and are not stored.
+- **`finish` checks the body and then threads it.** The checks are of ownership
+  and of the declared effects. Threading gives every region its contents along
+  every path. The ownership check computes no contents, and threading reports no
+  mistake of the producer.
+- **Only `finish` can fail.** It reports a block without an end, heap memory that
+  is neither freed nor reached from the result, an access to memory that `adopt`
+  moved, an effect without a place, and an undeclared effect.
 
 ### Rules of `body`
 
@@ -197,8 +206,16 @@ of type `Contents(region)`, so memory needs no separate analysis.
   any point that its address and contents dominate, which needs no alias
   analysis. Loop-invariant loads follow from the same rule.
 - **Locks and tasks need no construct.** A lock creates the contents of the
-  shared region and an unlock consumes them. Opening a task group consumes
-  the contents that its tasks write, and the join creates them.
+  shared region and an unlock consumes them. A task is a procedure, and its
+  group is a series of calls that write `External`. The callee is reached
+  through evidence, so its signature cannot name the captured locals.
+- **A consumed function value may be kept.** Whatever keeps it can run it
+  later, so an entry alias relates what its environment reaches to `External`.
+  The locals that a task captures therefore share a region with `External` in
+  the whole enclosing function.
+- **An alias states when it holds.** An entry alias of a `Signature` holds
+  while the body runs, and a return alias holds once the function has returned.
+  A body begins with its entry aliases, and a call relates both.
 - **Calls cross partitions by signature.** A `Signature` states its effects and
   aliases over parameters and results. `emission` replaces each parameter by the
   places that the argument may point to, and expands them to the caller's regions
