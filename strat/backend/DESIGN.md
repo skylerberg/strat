@@ -42,6 +42,11 @@ out, and where evidence and captured values are stored. `translation` answers ho
   what it does not reference.
 - **A check belongs to its operation.** `Checked` holds an operation with the block
   that it continues at when it fails, or states that it is proven not to fail.
+- **A signature itemizes a parameter when each pointer in it has an effect.** A
+  value that is passed by address has one effect for each pointer that it holds, so
+  that a caller keeps the memory behind them apart. A callee that takes a view of
+  the same value reads everything that the value reaches, as one place. That read is
+  declared when the place is in `itemized`.
 - **A local declares what it depends on.** `Dependencies` lists the origins of the
   memory that the local's pointers reach. The writer rejects a store of a pointer
   whose origin the local does not declare.
