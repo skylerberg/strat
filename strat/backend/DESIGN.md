@@ -372,8 +372,9 @@ The form decides what the types hold:
   loop. A region is opaque and is made only from blocks in this order, so one pass
   sees each block after every block that leads forward to it.
 - **A step of a place never fails.** A bounds check is a statement of its own, with its
-  own source position. It stands where MIR evaluates the place: before the statement that
-  uses it, the target's checks before those of the value, and in the order of the operands.
+  own source position. It stands before the statement that uses the place. The checks
+  follow the order of the operands, and those of an assignment's target come last, so a
+  program reports the same first failure as in the C backend.
   Two reads of one element are one place, and each has its own check.
 
 ## Information between layers
