@@ -191,10 +191,10 @@ beside it unless `STRAT_STANDARD` names another, so each command names the
 standard library that CI gives it:
 
 1. For a change under `standard/`, `strat test --standard --skip-proofs`
-   with the directories of the modules that the change edits, and the
+   with the test files of the modules that the change edits, and the
    checkout's standard library:
-   `STRAT_STANDARD=standard strat test --standard --skip-proofs standard/json`
-   for a change in `standard/json`. It checks the standard library and runs
+   `STRAT_STANDARD=standard strat test --standard --skip-proofs standard/json.tests.strat`
+   for a change in `standard/json.strat`. It checks the standard library and runs
    the tests of those modules. The compiler proves the standard library only
    as a whole, so CI proves it.
 2. For a change under `strat/`, `strat test` of each package that the change
@@ -208,9 +208,9 @@ standard library that CI gives it:
 4. For a change to a `strat` block of a document,
    `strat run -C tools/strat-doctest -- *.md site/*.md` and then
    `STRAT_STANDARD=standard strat test -C _build/doctest`. The first writes
-   each block as the `main.strat` of a package named after its document and
+   each block as the `root.strat` of a package named after its document and
    the line of its opening fence. A diagnostic at line N of
-   `guide_line_129/main.strat` is at line 129 + N of GUIDE.md.
+   `guide_line_129/root.strat` is at line 129 + N of GUIDE.md.
 
 If the change needs a feature that the release lacks, build the compiler
 as [README.md](README.md) describes and run its tests with that compiler.

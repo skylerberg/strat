@@ -62,7 +62,7 @@ $ curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh 
 $ strat new hello && cd hello
 ```
 
-`strat new` creates a manifest `strat.toml` and `main.strat`:
+`strat new` creates a manifest `strat.toml` and `root.strat`:
 
 ```toml
 [package]
@@ -98,7 +98,7 @@ checks, builds, and runs the file directly, and `check`, `build`, `test`, and
 ### Diagnostics
 
 ```text
-main.strat:3:3: error[capabilities.not_available]: This call uses `Console`, which is not available here. Declare it with `uses Console`, or `provide` an implementation.
+root.strat:3:3: error[capabilities.not_available]: This call uses `Console`, which is not available here. Declare it with `uses Console`, or `provide` an implementation.
   |   Console.print_line("Hello, world!")
   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -196,7 +196,7 @@ The compiler proves that no integer operation overflows, divides by zero, or
 shifts past the type's bit width. An unbounded `left + right` on `UInt8` fails:
 
 ```text
-main.strat:2:3: error[prover.overflow]: `left + right` may overflow `UInt8`. It can also be checked first with an `if`, or done with the checked operation.
+root.strat:2:3: error[prover.overflow]: `left + right` may overflow `UInt8`. It can also be checked first with an `if`, or done with the checked operation.
   |   left + right
   |   ^^^^^^^^^^^^
 
@@ -989,14 +989,14 @@ checking because `power` could be `0`.
 
 ### Testing, `todo`, and `echo`
 
-- `test "name" { ... }` defines a test in any file of a module. `strat check`
+- `test "name" { ... }` defines a test in a production file or test file. `strat check`
   type-checks and proves tests like ordinary functions; tests calling panicking
   or diverging code declare `uses Panic` / `uses RunForever`.
-- **Test files:** place a module's tests in `.tests.strat` files in the
-  module's directory (such as `json/json.tests.strat` beside `json/json.strat`,
-  or `http/csrf.tests.strat` per topic). Test files belong to the module, so
-  they can call private definitions while keeping test-only imports out of
-  production files.
+- A companion such as `json.tests.strat` can use private declarations in
+  `json.strat`. It declares its own imports. Production code cannot see its
+  declarations. The companion cannot add members or implementations to
+  production types. An unpaired `.tests.strat` file defines a test-only
+  module. A `test provide` applies to tests in its module.
 - `assert condition` fails the test when false (only valid in tests and proofs);
   subsequent lines in the test may rely on the asserted fact.
 - **Deterministic caching:** A test whose `uses` names at most `Panic` and
@@ -1266,11 +1266,15 @@ test "custom and narrowing capability" {
 
 ### Modules, paths, and visibility
 
-- **Modules:** every directory containing `.strat` files is a module, and all
-  files in a directory share one namespace. The directory containing
-  `strat.toml` is the package's root module (`geometry`), and subdirectories
-  extend the path (`geometry.measure`). Multi-part package names work the same
-  way (`acme.geometry.measure`).
+- Each production file defines one module. In package `geometry`,
+  `root.strat` defines `geometry`, `measure.strat` defines `geometry.measure`,
+  and `plane/line.strat` defines `geometry.plane.line`. Directories organize
+  paths. A child module can exist without a parent source file. Define
+  `main` in the package root. A standalone file is its own program.
+- Define a type's methods, associated constants and capability
+  implementations in the file that declares the type. Methods on variants
+  and refinements belong to the carrier's file. A separate file can declare
+  a refinement, but only the carrier's file can add methods.
 - **Imports (`use`)** apply to one file. `use geometry.measure` introduces
   `measure` as a module name. `use geometry.measure as distance` introduces
   `distance` instead. In `distance.manhattan()`, the import takes precedence
@@ -1288,7 +1292,7 @@ test "custom and narrowing capability" {
 
 | Keyword | Visible to |
 |---|---|
-| *(none)* | Current module (all files in directory); unused private definitions warn |
+| *(none)* | Defining file and its test companion |
 | `internal` | Entire package |
 | `public` | All packages |
 | `public opaque` | All packages can name the type. Only its package can use ordinary field access, constructors and patterns |
