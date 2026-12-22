@@ -166,7 +166,9 @@ A program that the C backend compiles and this one does not is a defect.
   do not fit into memory ends as any function does whose frame is too large:
   the stack is exhausted.
 - The distance of a call is the linker's matter. It reaches a far target
-  through a stub. An image holds at most 2 GiB, since the rows of the function
+  through a stub. An arm64 function longer than `object.longest_branching_fragment`
+  has no `Arm64Branch26`: its calls go through a register that holds the address,
+  and so do its jumps that a branch does not reach. An image holds at most 2 GiB, since the rows of the function
   table hold signed distances of 32 bits.
 - Only the edges can fail: the store, and writing the image, when the disk or
   the system refuses.
