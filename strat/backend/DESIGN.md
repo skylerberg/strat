@@ -6,32 +6,32 @@ Each package's types and public functions are final enough to implement
 against. A body that is `todo` is unimplemented.
 
 ```text
-MIR ─► elaboration ─► procedure_resolution ─► procedure ─► procedure_translation ─► ssa ─► optimization ─► ssa
-            instances ─┘   │  procedure_glue ───┘             │                                             │
-                           │         evidence                 │                                      ┌──────┼──────┐
-                           └─► procedure_expansion            │                                    arm64  x86_64  wasm
-                                       structural, runtime ───┴─► emission                           └──┬───┘
-                                                                                                     object ─► linker ─► image
+MIR ─► elaboration ─► resolution ─► procedure ─► translation ─► ssa ─► optimization ─► ssa
+            instances ─┘   │  glue ───┘              │                                  │
+                           ├─► expansion             │                           ┌──────┼──────┐
+                           └─► evidence              │                         arm64  x86_64  wasm
+                                structural, runtime ─┴─► emission                └──┬───┘
+                                                                                 object ─► linker ─► image
 ```
 
 ## From MIR to SSA
 
 `procedure` is a program format of its own: values with layouts, places, and
 operations that name their failures, with no type of the front end. It separates
-two questions. `procedure_resolution` answers what a program means: which function a call
+two questions. `resolution` answers what a program means: which function a call
 reaches, how a type is laid out, and where evidence and captured values are
-stored. `procedure_translation` answers how the machine does it.
+stored. `translation` answers how the machine does it.
 
 | Package | Input | Output | Never imports |
 |---|---|---|---|
-| `procedure_resolution` | An elaborated MIR graph and an instance | `procedure.Procedure` | `ssa`, `emission`, `regions` |
-| `procedure_glue` | An instance without a MIR body | `procedure.Procedure`, or a `Datum` for a table | `mir`, `ssa`, `emission` |
-| `procedure_expansion` | One foreign or runtime operation | Operations of `procedure` | `core`, `mir`, `type_properties`, `ssa`, `emission` |
+| `resolution` | An elaborated MIR graph and an instance | `procedure.Procedure` | `ssa`, `emission`, `regions` |
+| `glue` | An instance without a MIR body | `procedure.Procedure`, or a `Datum` for a table | `mir`, `ssa`, `emission` |
+| `expansion` | One foreign or runtime operation | Operations of `procedure` | `core`, `mir`, `type_properties`, `ssa`, `emission` |
 | `evidence` | The parts of an evidence record or a capability table | Operations of `procedure` | `core`, `mir`, `type_properties`, `ssa`, `emission` |
-| `procedure_translation` | `procedure.Procedure` | `emission.Body` | `core`, `mir`, `type_properties`, `instances` |
+| `translation` | `procedure.Procedure` | `emission.Body` | `core`, `mir`, `type_properties`, `instances` |
 | `emission` | Calls of `Writer` | `emission.Body`, and an `ssa.Draft` for a body | Every package except `scalar`, `symbol`, `meaning`, `ssa`, and `regions` |
 
-- **Capabilities and closures are not special after `procedure_resolution`.** Evidence is
+- **Capabilities and closures are not special after `resolution`.** Evidence is
   a record in a local, a closure is a record of a code address and an
   environment, and a call through either is a `procedure.Callee`.
 - **Decisions are in the program.** No table beside a `Procedure` says what an
@@ -45,17 +45,17 @@ stored. `procedure_translation` answers how the machine does it.
 - **A local declares what it depends on.** `Dependencies` lists the origins of the
   memory that the local's pointers reach. The writer rejects a store of a pointer
   whose origin the local does not declare.
-- **An operation on a buffer is one effect.** `procedure_translation` writes a push,
-  for example, as a resize when the buffer is full and a store. `procedure_expansion`
+- **An operation on a buffer is one effect.** `translation` writes a push,
+  for example, as a resize when the buffer is full and a store. `expansion`
   writes the operations that call C or the runtime.
-- **An address converted to an integer is exposed.** `procedure_translation` relates the
+- **An address converted to an integer is exposed.** `translation` relates the
   memory that it reaches to `External`, and an access through an integer address
   is an access to `External`.
 - **Hidden parameters have fixed positions.** The environment of a closure and the
   evidence record of a method come first. The evidence of a direct call and the
   capability table of a closure come after the declared parameters.
 - **`emission.Writer` builds SSA for every function but the routines.**
-  `procedure_translation` and `structural` use it, and see no region, contents value, or
+  `translation` and `structural` use it, and see no region, contents value, or
   block under construction. `runtime` uses `ssa.Builder`, so `finish` does not
   compare a routine with its signature. The tests of `runtime` do, through
   `interpreter.run_checking_effects`.
@@ -122,7 +122,7 @@ stored. `procedure_translation` answers how the machine does it.
 
 ## Rules
 
-1. Only `instances`, `elaboration`, `procedure_resolution`, `procedure_glue`, `foreign`, `runtime`,
+1. Only `instances`, `elaboration`, `resolution`, `glue`, `foreign`, `runtime`,
    and `build` import a package of the compiler. `strat.toml` enforces this and
    the table above. Every other package depends on `standard` and on `backend`
    packages.
@@ -306,7 +306,7 @@ the refined value. A division takes a refined divisor, and an indexed access
 takes a refined address. `Refine` is pinned below the branch that justifies
 it, so no dependent operation can move above that branch.
 
-`procedure_translation` must therefore refine every address that is valid only under a
+`translation` must therefore refine every address that is valid only under a
 condition, because a pass can move a load out of a loop whose body never runs.
 An address that is valid whenever its operands are defined, such as a field of
 a parameter, needs no refinement.
@@ -350,13 +350,13 @@ places each pure operation at its uses.
 
 - **Every part of a value that travels in registers is written.** A variant
   without a payload has zeros in the parts that it does not use, so SSA has no
-  undefined value. This applies wherever a sum is constructed: in `procedure_translation`,
+  undefined value. This applies wherever a sum is constructed: in `translation`,
   `structural`, and `data`.
 - **`structural.Component`** depends on the operation. Drop ignores `Trivial`,
   `Bytes`, and `Scalar`. Copy moves the bytes of `Bytes` and `Scalar`.
   Equality, order, and hash accept `Scalar` for a scalar and reject `Bytes`,
   so a nested aggregate is `Calls`. A view, a shared value, and a handle have
-  no `Subject`, and `procedure_glue` writes their operations.
+  no `Subject`, and `glue` writes their operations.
 
 ## Control flow
 
