@@ -26,6 +26,7 @@ use specialization
 use standard.binary
 use standard.files
 use standard.json
+use standard.numbers.integers
 use standard.sqlite
 use standard_library.libc
 use standard_library.well_known
@@ -43,13 +44,51 @@ public type CompiledEntry(
   sites: List[PartSites],
 )
 
-fn generate_body(target: build.Target, name: String, body: own emission.Body) -> object.Fragment
+let inline_callee_step_limit: UInt64 = 24
+let inline_callee_block_limit: UInt64 = 6
+let inline_caller_growth_limit: UInt64 = 256
+
+fn generate_body(target: build.Target, name: String, body: own emission.Body, is_release: Bool) -> object.Fragment
   uses Panic
 {
   match ssa.check(emission.thread(own body)) {
-    Ok(checked) => target.generate(name, own checked)
+    Ok(checked) => target.generate(name, own checked, is_release)
     Err(violation) => Panic.crash("compiler bug: the code of ${name} is invalid: ${violation.print()}")
   }
+}
+
+fn is_inline_candidate(function_symbol: symbol.Symbol, body: emission.Body) -> Bool {
+  if body.calls_symbol(function_symbol) || body.block_count() > inline_callee_block_limit {
+    return false
+  }
+  match body.step_count() {
+    Some(steps) => steps <= inline_callee_step_limit
+    None => false
+  }
+}
+
+fn inline_body(
+  body: own emission.Body,
+  offers: Map[symbol.Symbol, view emission.Body],
+) -> emission.Body {
+  let caller_symbol = body.function().symbol
+  var added_steps: UInt64 = 0
+  emission.inline(own body, offers, accepts: fn(callee) modifies added_steps {
+    if callee.function().symbol == caller_symbol {
+      return false
+    }
+    let Some(callee_steps) = callee.step_count() else {
+      return false
+    }
+    let Some(next) = integers.checked_add(added_steps, callee_steps) else {
+      return false
+    }
+    if next > inline_caller_growth_limit {
+      return false
+    }
+    added_steps = next
+    true
+  })
 }
 
 fn append_data(
@@ -92,6 +131,7 @@ fn compile_part(
   described: description.Description,
   graph: executable.Graph,
   part: executable.Part,
+  is_release: Bool,
 ) -> CompiledEntry
   uses Panic
 {
@@ -100,7 +140,7 @@ fn compile_part(
     Ok(accepted) => own accepted
     Err(error) => Panic.crash("compiler bug: ${name} cannot be lowered: ${json.encode(error)}")
   }
-  let code = generate_body(target, name, own body)
+  let code = generate_body(target, name, own body, is_release)
   var owned = [if is_written { own code } else { own code with (lines: []) }]
   var shared: List[object.Fragment] = []
   render_literals(function, name, types, graph, part, mut owned, mut shared)
@@ -144,6 +184,7 @@ public fn compile_entry(
   definitions: program.Program.Typed,
   named: specialization.Named,
   described: description.Description,
+  is_release: Bool,
 ) -> CompiledEntry
   uses Panic
 {
@@ -166,6 +207,7 @@ public fn compile_entry(
           described,
           graph,
           part,
+          is_release,
         )
         mut compiled.owned.append(own owned)
         mut compiled.shared.append(own shared)
@@ -174,7 +216,7 @@ public fn compile_entry(
       compiled
     }
     Routine(routine) => match lowering.lower_routine(types, routine) {
-      Ok(body) => CompiledEntry(owned: [generate_body(target, name, own body)], shared: [], sites: [])
+      Ok(body) => CompiledEntry(owned: [generate_body(target, name, own body, is_release)], shared: [], sites: [])
       Err(error) => Panic.crash("compiler bug: ${name} cannot be lowered: ${json.encode(error)}")
     }
     Data(entry) => {
@@ -184,6 +226,113 @@ public fn compile_entry(
       CompiledEntry(own owned, own shared, sites: [])
     }
   }
+}
+
+type LoweredCode(name: String, is_written: Bool, body: emission.Body)
+
+type LoweredEntry(
+  codes: List[LoweredCode],
+  owned: List[object.Fragment],
+  shared: List[object.Fragment],
+  sites: List[PartSites],
+)
+
+fn record_offer(offers: mut Map[symbol.Symbol, emission.Body], body: emission.Body) {
+  let function_symbol = body.function().symbol
+  if is_inline_candidate(function_symbol, body) {
+    mut offers.insert(function_symbol, copy body)
+  }
+}
+
+fn lower_entry_for_release(
+  target: build.Target,
+  definitions: program.Program.Typed,
+  named: specialization.Named,
+  described: description.Description,
+  offer_bodies: mut Map[symbol.Symbol, emission.Body],
+) -> LoweredEntry
+  uses Panic
+{
+  let function = description.symbol_of(named)
+  let name = name_entry(definitions, named)
+  let types = match type_layouts.Types.create(described.types) {
+    Ok(created) => own created
+    Err(_) => Panic.crash("compiler bug: the types of ${name} have no layout")
+  }
+  match described.content {
+    Graph(graph) => {
+      var codes: List[LoweredCode] = []
+      var owned: List[object.Fragment] = []
+      var shared: List[object.Fragment] = []
+      var sites: List[PartSites] = []
+      for (part, name: part_name) in name_parts(name, graph.list_parts()) {
+        let lowered_part = lowering.lower_part(types, described.data, graph, function, part, target.system())
+        let (body, texts, positions) = match own lowered_part {
+          Ok(accepted) => own accepted
+          Err(error) => Panic.crash("compiler bug: ${part_name} cannot be lowered: ${json.encode(error)}")
+        }
+        record_offer(mut offer_bodies, body)
+        mut codes.push(LoweredCode(name: copy part_name, is_written: named is Function(_), own body))
+        render_literals(function, part_name, types, graph, part, mut owned, mut shared)
+        for text in texts.contents() {
+          mut shared.push(data.render_text(text))
+        }
+        mut sites.push(PartSites(part: lowering.part_symbol(function, part), nodes: own positions))
+      }
+      LoweredEntry(own codes, own owned, own shared, own sites)
+    }
+    Routine(routine) => match lowering.lower_routine(types, routine) {
+      Ok(body) => {
+        record_offer(mut offer_bodies, body)
+        LoweredEntry(codes: [LoweredCode(own name, is_written: true, own body)], owned: [], shared: [], sites: [])
+      }
+      Err(error) => Panic.crash("compiler bug: ${name} cannot be lowered: ${json.encode(error)}")
+    }
+    Data(entry) => {
+      var owned: List[object.Fragment] = []
+      var shared: List[object.Fragment] = []
+      append_data(mut owned, mut shared, function, name, render_data_entry(types, function, name, entry))
+      LoweredEntry(codes: [], own owned, own shared, sites: [])
+    }
+  }
+}
+
+fn compile_release_batch(
+  target: build.Target,
+  goal: Goal,
+  definitions: program.Program.Typed,
+  items: List[DescribedItem],
+) -> List[CompiledEntry]
+  uses Panic
+{
+  var offer_bodies: Map[symbol.Symbol, emission.Body] = [:]
+  for function_symbol, body in build.lower_runtime_bodies(target, goal.describe_build()) {
+    if is_inline_candidate(function_symbol, body) {
+      mut offer_bodies.insert(function_symbol, copy body)
+    }
+  }
+  var lowered: List[LoweredEntry] = List.with_capacity(items.length())
+  for item in items {
+    mut lowered.push(
+      lower_entry_for_release(target, definitions, item.listed.named, item.description, mut offer_bodies),
+    )
+  }
+  var offers: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(offer_bodies.length())
+  for function_symbol, body in offer_bodies {
+    mut offers.insert(function_symbol, body)
+  }
+  var compiled: List[CompiledEntry] = List.with_capacity(lowered.length())
+  for entry in own lowered {
+    var owned: List[object.Fragment] = List.with_capacity(entry.codes.length() + entry.owned.length())
+    for (name, is_written, body) in own entry.codes {
+      let inlined = inline_body(own body, offers)
+      let code = generate_body(target, name, own inlined, is_release: true)
+      mut owned.push(if is_written { own code } else { own code with (lines: []) })
+    }
+    mut owned.append(own entry.owned)
+    mut compiled.push(CompiledEntry(own owned, shared: own entry.shared, sites: own entry.sites))
+  }
+  own compiled
 }
 
 public type TestSelection(tests: List[identity.DefinitionId], time_limit: UInt32)
@@ -691,7 +840,13 @@ fn list_removed(
   removed
 }
 
-public fn compile_program(
+type DescribedItem(
+  listed: compilation.ListedName,
+  description: description.Description,
+  origin: Option[identity.DefinitionId],
+)
+
+fn compile_program_batch(
   store: mut database.Store,
   session: workspace.DatabaseSession,
   core_definitions: mut program.Program.Typed,
@@ -702,7 +857,8 @@ public fn compile_program(
   goal: Goal,
   previous: Option[List[UInt8]],
   stored: mut stored_program.StoredProgram,
-  compile: (fn(program.Program.Typed, specialization.Named, description.Description) -> CompiledEntry
+  is_release: Bool,
+  compile_batch: (fn(program.Program.Typed, List[DescribedItem]) -> List[CompiledEntry]
     uses generic Compiling
     modifies captures),
 ) -> Result[Option[build.CompiledChange], sqlite.Error]
@@ -747,6 +903,21 @@ public fn compile_program(
     mut selected.append(list_unknown_roots(roots, known))
     Edit(own selected, own moved)
   }
+  if !is_whole && is_release {
+    if !edit.selected.is_empty() || !edit.moved.is_empty() {
+      return Ok(None)
+    }
+    return Ok(
+      Some(
+        build.CompiledChange(
+          placed: [],
+          removed: [],
+          entries: stored_program.EntryChanges(written: [:], erased: []),
+          baseline: binary.encode(ProgramBaseline(own code, main)),
+        ),
+      ),
+    )
+  }
   var search = compilation.ProgramSearch.start(edit.selected)
   while !search.is_finished() {
     mut search.expand(mut store, session, mut core_definitions, mut type_facts, mut evaluations)?
@@ -771,19 +942,22 @@ public fn compile_program(
     system,
     listed,
   )?
+  var items: List[DescribedItem] = []
+  for entry in own listed {
+    if describe_entry(core_definitions, type_facts, bodies, evaluations, system, goal, entry.named) is Some(described) {
+      mut items.push(DescribedItem(listed: own entry, description: own described.description, origin: described.origin))
+    }
+  }
+  let compiled_entries = compile_batch(core_definitions, items)
   var placed: List[object.Fragment] = []
   var written: Map[stored_program.EntryKey, stored_program.StoredEntry] = [:]
-  for entry in listed {
-    let named = entry.named
-    if describe_entry(core_definitions, type_facts, bodies, evaluations, system, goal, named) is Some(described) {
-      let compiled = compile(core_definitions, named, described.description)
-      mut written.insert(encode_name(named), describe_stored(entry, described.origin, compiled))
-      if described.origin is Some(definition) {
-        mut placed.append(render_positions(core_definitions, file_table, definition, compiled.sites))
-      }
-      mut placed.append(own compiled.owned)
-      mut placed.append(own compiled.shared)
+  for item, compiled in items.zip(compiled_entries) {
+    mut written.insert(encode_name(item.listed.named), describe_stored(item.listed, item.origin, compiled))
+    if item.origin is Some(definition) {
+      mut placed.append(render_positions(core_definitions, file_table, definition, compiled.sites))
     }
+    mut placed.append_items(compiled.owned)
+    mut placed.append_items(compiled.shared)
   }
   let erased = remove.map(encode_name)
   var removed: List[symbol.Symbol] = []
@@ -819,6 +993,45 @@ public fn compile_program(
   )
 }
 
+public fn compile_program(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  core_definitions: mut program.Program.Typed,
+  type_facts: mut type_properties.Facts,
+  file_table: mut locations.SourceMap,
+  evaluations: mut compilation.Evaluations,
+  system: libc.System,
+  goal: Goal,
+  previous: Option[List[UInt8]],
+  stored: mut stored_program.StoredProgram,
+  compile: (fn(program.Program.Typed, specialization.Named, description.Description) -> CompiledEntry
+    uses generic Compiling
+    modifies captures),
+) -> Result[Option[build.CompiledChange], sqlite.Error]
+  uses Panic, RunForever, generic Compiling
+{
+  compile_program_batch(
+    mut store,
+    session,
+    mut core_definitions,
+    mut type_facts,
+    mut file_table,
+    mut evaluations,
+    system,
+    goal,
+    previous,
+    mut stored,
+    is_release: false,
+    compile_batch: fn(definitions, items) modifies compile {
+      var compiled: List[CompiledEntry] = List.with_capacity(items.length())
+      for item in items {
+        mut compiled.push(compile(definitions, item.listed.named, item.description))
+      }
+      own compiled
+    },
+  )
+}
+
 fn render_positions(
   definitions: program.Program,
   file_table: locations.SourceMap,
@@ -849,6 +1062,7 @@ public fn build_program(
   file_table: mut locations.SourceMap,
   evaluations: mut compilation.Evaluations,
   goal: Goal,
+  is_release: Bool,
   clone: (fn(files.Path, files.Path) -> Result[Unit, image_file.ImageFileError] uses generic Cloning),
 ) -> Result[stored_program.Publication, stored_program.BuildFailure[sqlite.Error]]
   uses FileRead, FileWrite, Handles, Panic, Random, RunForever, generic Cloning
@@ -859,8 +1073,9 @@ public fn build_program(
     compiler_version,
     target,
     goal.describe_build(),
+    is_release,
     compile_incremental: fn(previous, stored) modifies core_definitions, type_facts, file_table, evaluations, store {
-      compile_program(
+      compile_program_batch(
         mut store,
         session,
         mut core_definitions,
@@ -871,11 +1086,14 @@ public fn build_program(
         goal,
         Some(copy previous),
         mut stored,
-        compile: fn(definitions, named, described) { compile_entry(target, definitions, named, described) },
+        is_release,
+        compile_batch: fn(definitions, items) {
+          items.map(fn(item) { compile_entry(target, definitions, item.listed.named, item.description, is_release) })
+        },
       )
     },
     compile_whole: fn(stored) modifies core_definitions, type_facts, file_table, evaluations, store {
-      let outcome = compile_program(
+      let outcome = compile_program_batch(
         mut store,
         session,
         mut core_definitions,
@@ -886,7 +1104,14 @@ public fn build_program(
         goal,
         None,
         mut stored,
-        compile: fn(definitions, named, described) { compile_entry(target, definitions, named, described) },
+        is_release,
+        compile_batch: fn(definitions, items) {
+          if is_release {
+            compile_release_batch(target, goal, definitions, items)
+          } else {
+            items.map(fn(item) { compile_entry(target, definitions, item.listed.named, item.description, is_release: false) })
+          }
+        },
       )?
       match own outcome {
         Some(change) => Ok(own change)
