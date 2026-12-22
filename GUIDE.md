@@ -699,7 +699,14 @@ test "patterns, is, and let else" {
 
 Each variant of a sum also declares its own type (such as `Message.Move` or
 `Option.Some[Int64]`), inheriting the sum's visibility, generic parameters, and
-runtime layout. A variant can declare its own methods and field invariants.
+runtime layout. A variant can declare field invariants.
+
+All variants share the sum's method namespace. A method can restrict its
+receiver to a variant (`self: Self.Move`) or a union
+(`self: Self.Move | Self.Stop`). The restriction also works with `mut self`
+and `own self`. The compiler selects the method by name before checking
+the receiver against its parameter type. A qualified call uses the sum's
+name, as in `Message.at_origin(movement)`.
 
 - **Widening and narrowing:** a variant widens freely to its sum type (except
   for `mut` parameters, which require the exact type). Conversely, an expected
@@ -709,7 +716,7 @@ runtime layout. A variant can declare its own methods and field invariants.
   variants of the same sum; a `match` on a union needs to cover only those
   variants.
 - **Binding a variant in `match`:** `Move as movement` binds the matched
-  variant value directly so you can pass it or call variant methods on it.
+  variant value directly so you can pass it or call methods that require that variant.
 
 ```strat
 type Message =
@@ -717,7 +724,7 @@ type Message =
   | Stop
   | Pause
 
-fn Message.Move.at_origin(self) -> Bool {
+fn Message.at_origin(self: Self.Move) -> Bool {
   self.x == 0 && self.y == 0
 }
 
