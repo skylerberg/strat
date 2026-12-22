@@ -1,0 +1,222 @@
+use backend.compilation_input
+use backend.layout
+use backend.scalar
+use support.language
+
+let bits64: scalar.PointerWidth = scalar.PointerWidth.Bits64
+
+type BoxedVariant(type: UInt64, variant: UInt64)
+
+public opaque type Types(
+  layouts: layout.Layouts,
+  declarations: view compilation_input.TypeDeclarations,
+  laid_out: Map[UInt64, layout.Layout],
+  boxes: Map[BoxedVariant, layout.Layout],
+)
+
+fn describe_beneath(facts: compilation_input.TypeFacts) -> layout.Beneath {
+  let owned = if facts.is_plain {
+    layout.OwnedBeneath.Nothing
+  } else if facts.holds_shared {
+    layout.OwnedBeneath.Counted
+  } else {
+    layout.OwnedBeneath.Exclusive
+  }
+  let borrowed = if facts.holds_mut || facts.holds_function {
+    layout.BorrowedBeneath.Mutable
+  } else if facts.carries_borrow {
+    layout.BorrowedBeneath.Readable
+  } else {
+    layout.BorrowedBeneath.Nothing
+  }
+  layout.Beneath(owned, borrowed)
+}
+
+fn lay_out_integer(width: scalar.Width) -> layout.Layout {
+  layout.lay_out_scalar(scalar.Scalar.Integer(width))
+}
+
+fn lay_out_primitive(primitive: language.Primitive) -> layout.Layout {
+  match primitive {
+    Int8 | UInt8 => lay_out_integer(scalar.Width.Bits8)
+    Int16 | UInt16 => lay_out_integer(scalar.Width.Bits16)
+    Int32 | UInt32 => lay_out_integer(scalar.Width.Bits32)
+    Int64 | UInt64 => lay_out_integer(scalar.Width.Bits64)
+    Handle => layout.lay_out_handle(layout.Hold.Owned)
+    Float32 => layout.lay_out_scalar(scalar.Scalar.Float32)
+    Float64 => layout.lay_out_scalar(scalar.Scalar.Float64)
+    Bool => layout.lay_out_truth()
+    Character => layout.lay_out_character()
+    Unit => layout.lay_out_nothing()
+  }
+}
+
+fn lay_out_pointer(kind: layout.PointerKind) -> layout.Layout {
+  layout.lay_out_pointer(kind, bits64)
+}
+
+fn lay_out_fields(layouts: mut layout.Layouts, fields: List[layout.Layout]) -> Result[layout.Layout, LoweringError] {
+  if !layouts.holds_each(fields) {
+    return Err(LoweringError.UnknownType)
+  }
+  mut layouts.lay_out_record(fields).map_error(LoweringError.InvalidLayout)
+}
+
+type LayoutDraft(
+  layouts: layout.Layouts,
+  declarations: view compilation_input.TypeDeclarations,
+  laid_out: Map[UInt64, layout.Layout],
+)
+
+fn LayoutDraft.find_beneath(self, type: compilation_input.TypeId) -> Result[layout.Beneath, LoweringError] {
+  Ok(describe_beneath(self.declarations.find(type).ok_or(LoweringError.UnknownType)?.facts))
+}
+
+fn LayoutDraft.find(self, type: compilation_input.TypeId) -> Result[layout.Layout, LoweringError] {
+  (copy self.laid_out.get(type.index)).ok_or(LoweringError.UnknownType)
+}
+
+fn LayoutDraft.find_each(self, types: List[compilation_input.TypeId]) -> Result[List[layout.Layout], LoweringError] {
+  var stored: List[layout.Layout] = List.with_capacity(types.length())
+  for type in types {
+    mut stored.push(self.find(type)?)
+  }
+  Ok(own stored)
+}
+
+fn LayoutDraft.lay_out_buffer(mut self, element: compilation_input.TypeId) -> Result[layout.Layout, LoweringError] {
+  let declared = self.declarations.find(element).ok_or(LoweringError.UnknownType)?
+  let named = if declared.form is Some(Primitive(UInt8)) {
+    layout.byte_element()
+  } else {
+    mut self.layouts.name_element(describe_beneath(declared.facts), unowned: None)
+  }
+  Ok(layout.lay_out_buffer(layout.Hold.Owned, named, bits64))
+}
+
+fn LayoutDraft.lay_out_sum(
+  mut self,
+  variants: List[compilation_input.Variant],
+) -> Result[layout.Layout, LoweringError] {
+  var payloads: List[layout.VariantFields] = List.with_capacity(variants.length())
+  for variant in variants {
+    mut payloads.push(if variant.is_boxed {
+      var beneath = layout.nothing_beneath
+      for field in variant.fields {
+        beneath = beneath.join(self.find_beneath(field)?)
+      }
+      layout.VariantFields.Boxed(beneath)
+    } else {
+      layout.VariantFields.Inline(self.find_each(variant.fields)?)
+    })
+  }
+  if !self.layouts.holds_variants(payloads) {
+    return Err(LoweringError.UnknownType)
+  }
+  mut self.layouts.lay_out_sum(payloads).map_error(LoweringError.InvalidLayout)
+}
+
+fn LayoutDraft.lay_out(mut self, form: compilation_input.Form) -> Result[layout.Layout, LoweringError] {
+  match form {
+    Primitive(primitive) => Ok(lay_out_primitive(primitive))
+    Never => mut self.lay_out_sum([])
+    Record(fields) => {
+      let stored = self.find_each(fields)?
+      lay_out_fields(mut self.layouts, stored)
+    }
+    Sum(variants) => mut self.lay_out_sum(variants)
+    Array(element, count) => {
+      let item = self.find(element)?
+      if !self.layouts.holds(item) {
+        return Err(LoweringError.UnknownType)
+      }
+      mut self.layouts.lay_out_array(item, count).map_error(LoweringError.InvalidLayout)
+    }
+    Buffer(element) => mut self.lay_out_buffer(element)
+    Shared(element) => {
+      let beneath = self.find_beneath(element)?
+      Ok(lay_out_pointer(layout.PointerKind.Shared(hold: layout.Hold.Owned, beneath)))
+    }
+    View(viewed, copies_header: true) => {
+      let header = self.find(viewed)?
+      if self.layouts.holds(header) { Ok(self.layouts.borrowed(header)) } else { Err(LoweringError.UnknownType) }
+    }
+    View(viewed, ..) => Ok(lay_out_pointer(layout.PointerKind.View(self.find_beneath(viewed)?)))
+    Mutable(target) => Ok(lay_out_pointer(layout.PointerKind.Mutable(self.find_beneath(target)?)))
+    Function(_) => {
+      let words = [lay_out_pointer(layout.PointerKind.Code), lay_out_pointer(layout.PointerKind.Environment)]
+      lay_out_fields(mut self.layouts, words)
+    }
+  }
+}
+
+fn LayoutDraft.lay_out_boxes(
+  mut self,
+  ordered: List[compilation_input.TypeId],
+) -> Result[Map[BoxedVariant, layout.Layout], LoweringError] {
+  var boxes: Map[BoxedVariant, layout.Layout] = [:]
+  for type in ordered {
+    let Some((form: Some(Sum(variants)), ..)) = self.declarations.find(type) else {
+      continue
+    }
+    for index, variant in variants.enumerate() {
+      if variant.is_boxed && variant.fields.all(fn(field) { self.laid_out.contains_key(field.index) }) {
+        let stored = self.find_each(variant.fields)?
+        let contents = lay_out_fields(mut self.layouts, stored)?
+        mut boxes.insert(BoxedVariant(type: type.index, variant: index), contents)
+      }
+    }
+  }
+  Ok(own boxes)
+}
+
+public fn Types.create(declarations: view compilation_input.TypeDeclarations) -> Result[Types, LoweringError]
+  views declarations
+{
+  var draft = LayoutDraft(layouts: layout.Layouts.create(bits64), declarations, laid_out: [:])
+  let ordered = declarations.list_by_depth()
+  for type in ordered {
+    if declarations.find(type) is Some((form: Some(form), ..)) {
+      let laid_out = mut draft.lay_out(form)?
+      mut draft.laid_out.insert(type.index, laid_out)
+    }
+  }
+  let boxes = mut draft.lay_out_boxes(ordered)?
+  Ok(Types(layouts: own draft.layouts, declarations, laid_out: own draft.laid_out, own boxes))
+}
+
+public fn Types.layouts(self) -> view layout.Layouts
+  views self
+{
+  self.layouts
+}
+
+fn Types.find(self, type: compilation_input.TypeId) -> Result[layout.Layout, LoweringError] {
+  (copy self.laid_out.get(type.index)).ok_or(LoweringError.UnknownType)
+}
+
+fn Types.find_form(self, type: compilation_input.TypeId) -> Result[view compilation_input.Form, LoweringError]
+  views self
+{
+  match self.declarations.find(type).ok_or(LoweringError.UnknownType)?.form {
+    Some(form) => Ok(form)
+    None => Err(LoweringError.UnknownType)
+  }
+}
+
+fn Types.find_box(self, sum: compilation_input.TypeId, variant: UInt64) -> Result[layout.Layout, LoweringError] {
+  (copy self.boxes.get(BoxedVariant(type: sum.index, variant))).ok_or(LoweringError.UnknownType)
+}
+
+fn Types.find_variant(
+  self,
+  sum: compilation_input.TypeId,
+  variant: UInt64,
+) -> Result[view compilation_input.Variant, LoweringError]
+  views self
+{
+  let Sum(variants) = self.find_form(sum)? else {
+    return Err(LoweringError.MismatchedForm)
+  }
+  variants.get(variant).ok_or(LoweringError.MismatchedForm)
+}
