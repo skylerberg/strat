@@ -1,0 +1,357 @@
+use backend.instances
+use backend.layout
+use backend.meaning
+use backend.procedure
+use backend.representation
+use backend.scalar
+use core.identity
+use mir.mir
+use standard_library.well_known
+
+let box_layout: layout.Layout = lay_out_pointer(
+  layout.PointerKind.Box(hold: layout.Hold.Owned, beneath: layout.anything_beneath),
+)
+
+fn call_tasks(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  method: well_known.Method,
+  operands: List[procedure.Operand],
+) -> Result[procedure.Operand, ResolutionError] {
+  let arguments = operands.map(fn(operand) { procedure.Argument.Passed(operand.copy()) })
+  Ok(call_method(mut typing, scope, mut output, well_known.Item.Tasks, method, arguments)?.take())
+}
+
+fn describe_work(typing: mut representation.Types) -> Result[instances.Type, ResolutionError] {
+  let tasks = identity.make_well_known_id(well_known.Item.Tasks)
+  let spawn = identity.make_well_known_method_id(well_known.Method.TasksSpawn)
+  let slot = accept_type(mut typing.find_method_slot(tasks, spawn))?
+  let signature = accept_type(mut typing.describe_method(tasks, slot))?
+  Ok(signature.parameters.get(1).ok_or(ResolutionError.MismatchedOperands)?.type.copy())
+}
+
+fn TaskRegion.list_words(self) -> List[layout.Layout] {
+  var words = [word_layout.copy()]
+  for _ in self.capabilities {
+    mut words.push(environment_layout.copy())
+  }
+  for _ in self.captures {
+    mut words.push(environment_layout.copy())
+  }
+  words
+}
+
+fn capture_task(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  group: procedure.Operand,
+  task: TaskRegion,
+) -> Result[procedure.Operand, ResolutionError] {
+  var words = [Word(layout: word_layout.copy(), value: group.copy())]
+  for capability in task.capabilities {
+    mut words.push(environment_word(scope.find_evidence(capability)?))
+  }
+  for local in task.captures {
+    let captured = find_bound(mut typing, scope, mut output, local)?
+    mut words.push(environment_word(address_of(mut output, captured.place)?))
+  }
+  let environment = write_environment(mut output, words)?
+  let instance = instances.Instance.Task(enclosing: scope.enclosing.copy(), index: task.index)
+  let function = accept_type(mut typing.lay_out(describe_work(mut typing)?))?
+  construct_function(mut output, function, code: mut output.name(own instance), own environment)
+}
+
+fn run_branches(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  tasks: List[TaskRegion],
+  branches: List[mir.RegionId],
+) -> Result[Unit, ResolutionError] {
+  let group = call_tasks(mut typing, scope, mut output, well_known.Method.TasksOpen, [])?
+  for branch in branches {
+    let work = capture_task(mut typing, scope, mut output, group, find_task(tasks, branch.entry)?)?
+    let operands = [group.copy(), own work, word_constant(0)]
+    let _ = call_tasks(mut typing, scope, mut output, well_known.Method.TasksSpawn, operands)?
+  }
+  let _ = call_tasks(mut typing, scope, mut output, well_known.Method.TasksJoin, [group.copy()])?
+  Ok(Unit)
+}
+
+fn leave_group(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  blocks: BlockLabels,
+  next: Option[UInt64],
+  resumption: Option[mir.Resumption],
+) -> Result[procedure.Terminator, ResolutionError] {
+  let following: Option[procedure.BlockId] = match next {
+    Some(block) => Some(blocks.id(block)?)
+    None => None
+  }
+  let Some(resumed) = resumption else {
+    return Ok(match following {
+      Some(block) => procedure.Terminator.Jump(block)
+      None => procedure.Terminator.Unreachable
+    })
+  }
+  var cases: Map[UInt64, procedure.BlockId] = [:]
+  var rest = following
+  for position, exit in resumed.exits.enumerate() {
+    let target = blocks.id(exit.resume)?
+    if rest is None {
+      rest = Some(target)
+    } else {
+      mut cases.insert(position.checked_add(1).ok_or(ResolutionError.MismatchedOperands)?, target)
+    }
+  }
+  let Some(otherwise) = rest else {
+    return Ok(procedure.Terminator.Unreachable)
+  }
+  let width = scalar.Width.Bits32
+  let winner = find_bound(mut typing, scope, mut output, resumed.winner)?
+  let subject = mut output.read(winner.place, scalar.Scalar.Integer(width))?
+  accept(procedure.switch_integer(subject, width, own cases, otherwise))
+}
+
+fn find_dropped(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  value: mir.Operand,
+) -> Result[Option[Located], ResolutionError] {
+  let Use(place, ..) = value else {
+    return Ok(None)
+  }
+  let located = locate(mut typing, scope, mut output, place)?
+  if accept_type(mut typing.describe(located.type))?.needs_drop { Ok(Some(own located)) } else { Ok(None) }
+}
+
+fn store_returned(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  returned: mir.CancelReturn,
+) -> Result[Unit, ResolutionError] {
+  let slot = find_bound(mut typing, scope, mut output, returned.local)?
+  let value = consume_operand(mut typing, scope, mut output, returned.value, slot.type)?
+  if slot.place.layout().size == 0 { Ok(Unit) } else { mut output.store(slot.place, own value) }
+}
+
+fn cancel_group(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  group: procedure.Operand,
+  winner: UInt64,
+  number: UInt64,
+  returned: Option[mir.CancelReturn],
+) -> Result[Unit, ResolutionError] {
+  let is_first = call_tasks(mut typing, scope, mut output, well_known.Method.TasksCancel, [group.copy()])?
+  let dropped = match returned {
+    Some(payload) => find_dropped(mut typing, scope, mut output, payload.value)?
+    None => None
+  }
+  let innermost = output.writer.innermost()
+  let won = mut output.writer.reserve(innermost)
+  let lost = mut output.writer.reserve(innermost)
+  let after = mut output.writer.reserve(innermost)
+  let ending = after.id()
+  let choice = procedure.Terminator.Branch(condition: own is_first, yes: won.id(), no: lost.id())
+  accept(mut output.writer.continue_at(own choice, own won))?
+  let target = find_bound(mut typing, scope, mut output, winner)?
+  mut output.store(target.place, constant(scalar.Scalar.Integer(scalar.Width.Bits32), bits: number))?
+  if returned is Some(payload) {
+    store_returned(mut typing, scope, mut output, payload)?
+  }
+  accept(mut output.writer.continue_at(procedure.Terminator.Jump(ending), own lost))?
+  if dropped is Some(value) {
+    drop_place(mut typing, mut output, value)?
+  }
+  accept(mut output.writer.continue_at(procedure.Terminator.Jump(ending), own after))
+}
+
+fn resize_unsigned(
+  output: mut Output,
+  value: procedure.Operand,
+  source: scalar.Width,
+  target: scalar.Width,
+) -> Result[procedure.Operand, ResolutionError] {
+  if source == target {
+    return Ok(value.copy())
+  }
+  let conversion: procedure.TotalConversion = if source.bytes() > target.bytes() {
+    meaning.Conversion.TruncateInteger(source, target)
+  } else {
+    meaning.Conversion.ZeroExtend(source, target)
+  }
+  mut output.convert(conversion, value)
+}
+
+fn box_element(
+  typing: mut representation.Types,
+  output: mut Output,
+  element: Located,
+  type: instances.Type,
+) -> Result[procedure.Operand, ResolutionError] {
+  let contents = accept_type(mut typing.lay_out(type))?
+  if contents.size == 0 {
+    return Ok(word_constant(0))
+  }
+  let allocation = procedure.Definition.Allocate(contents: contents.copy(), site: output.site())
+  let box = accept(mut output.writer.define(own allocation, box_layout))?
+  let value = consume_as(mut typing, mut output, element, type)?
+  mut output.store(accept(box.target(contents))?, own value)?
+  let address = mut output.convert(meaning.Conversion.PointerToInteger, procedure.Operand.Copy(box.place()))?
+  mut output.perform(procedure.Effect.Expose(box.take()))?
+  Ok(own address)
+}
+
+type BoxedElement(box: procedure.Value, contents: Located)
+
+fn open_box(
+  typing: mut representation.Types,
+  output: mut Output,
+  item: procedure.Operand,
+  type: instances.Type,
+) -> Result[Option[BoxedElement], ResolutionError] {
+  let contents = accept_type(mut typing.lay_out(type))?
+  if contents.size == 0 {
+    return Ok(None)
+  }
+  let conversion = procedure.Definition.Convert(conversion: meaning.Conversion.IntegerToPointer, operand: item.copy())
+  let box = accept(mut output.writer.define(own conversion, box_layout))?
+  let place = accept(box.target(contents))?
+  Ok(Some(BoxedElement(own box, contents: Located(own place, type: type.copy()))))
+}
+
+fn receive_element(
+  typing: mut representation.Types,
+  output: mut Output,
+  item: procedure.Operand,
+  part: Located,
+) -> Result[Unit, ResolutionError] {
+  let Some(boxed) = open_box(mut typing, mut output, item, part.type)? else {
+    return Ok(Unit)
+  }
+  mut output.store(part.place, consume_as(mut typing, mut output, boxed.contents, part.type)?)?
+  mut output.perform(procedure.Effect.Free(boxed.box.take()))
+}
+
+fn drop_element(
+  typing: mut representation.Types,
+  output: mut Output,
+  item: procedure.Operand,
+  type: instances.Type,
+) -> Result[Unit, ResolutionError] {
+  let Some(boxed) = open_box(mut typing, mut output, item, type)? else {
+    return Ok(Unit)
+  }
+  drop_place(mut typing, mut output, boxed.contents)?
+  mut output.perform(procedure.Effect.Free(boxed.box.take()))
+}
+
+fn count_iterations(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  loop: procedure.LoopId,
+  counted: CountedLoop,
+  group: procedure.Operand,
+  work: procedure.Operand,
+  left: procedure.BlockId,
+) -> Result[procedure.Terminator, ResolutionError] {
+  let width = require_integer(counted.kind)?.width
+  let position = mut output.read(counted.index, counted.kind.scalar())?
+  let item = resize_unsigned(mut output, position, source: width, target: scalar.Width.Bits64)?
+  let operands = [group.copy(), work.copy(), own item]
+  let is_spawned = call_tasks(mut typing, scope, mut output, well_known.Method.TasksSpawn, operands)?
+  let next = mut output.writer.reserve(Some(loop))
+  let choice = procedure.Terminator.Branch(condition: own is_spawned, yes: next.id(), no: left)
+  accept(mut output.writer.continue_at(own choice, own next))?
+  end_iteration(mut output, counted)
+}
+
+fn pull_iterations(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  loop: procedure.LoopId,
+  head: procedure.BlockId,
+  element: Located,
+  type: instances.Type,
+  group: procedure.Operand,
+  work: procedure.Operand,
+  left: procedure.BlockId,
+) -> Result[procedure.Terminator, ResolutionError] {
+  let item = box_element(mut typing, mut output, element, type)?
+  let operands = [group.copy(), work.copy(), item.copy()]
+  let is_spawned = call_tasks(mut typing, scope, mut output, well_known.Method.TasksSpawn, operands)?
+  let next = mut output.writer.reserve(Some(loop))
+  let refused = mut output.writer.reserve(Some(loop))
+  let choice = procedure.Terminator.Branch(condition: own is_spawned, yes: next.id(), no: refused.id())
+  accept(mut output.writer.continue_at(own choice, own next))?
+  accept(mut output.writer.continue_at(procedure.Terminator.Jump(head), own refused))?
+  drop_element(mut typing, mut output, item, type)?
+  Ok(procedure.Terminator.Jump(left))
+}
+
+fn run_concurrent_loop(
+  typing: mut representation.Types,
+  scope: mut Scope,
+  output: mut Output,
+  locals: List[mir.LocalInfo],
+  task: TaskRegion,
+  head: mir.LoopHead,
+) -> Result[Unit, ResolutionError] {
+  let group = call_tasks(mut typing, scope, mut output, well_known.Method.TasksOpen, [])?
+  let work = capture_task(mut typing, scope, mut output, group, task)?
+  let outer = output.writer.innermost()
+  let opened = mut output.writer.open_loop(outer)
+  let loop = opened.loop
+  let inside = mut output.writer.reserve(Some(loop))
+  let after = mut output.writer.reserve(outer)
+  let left = after.id()
+  let label = own opened.head
+  let started = match head.iteration {
+    Range(start, stop, is_inclusive) => start_counting(
+      mut typing,
+      scope,
+      mut output,
+      own label,
+      head.part,
+      start,
+      stop,
+      is_inclusive,
+      inside: inside.id(),
+      after: left,
+    )?
+    Pull(cursor, next, ..) => start_pulling(
+      mut typing,
+      mut scope,
+      mut output,
+      own label,
+      head.part,
+      cursor,
+      next,
+      inside: inside.id(),
+      after: left,
+    )?
+  }
+  accept(mut output.writer.continue_at(started.terminator.copy(), own inside))?
+  let ending = match started.open {
+    Counting(counted) => count_iterations(mut typing, scope, mut output, loop, counted, group, work, left)?
+    Pulling(resumed) => {
+      let info = locals.get(head.part).ok_or(ResolutionError.UnknownLocal(head.part))?
+      let type = scope.instantiate(mut typing, info.local_type)?
+      let element = scope.find_local(head.part)?
+      pull_iterations(mut typing, scope, mut output, loop, resumed, element, type, group, work, left)?
+    }
+  }
+  accept(mut output.writer.continue_at(own ending, own after))?
+  let _ = call_tasks(mut typing, scope, mut output, well_known.Method.TasksJoin, [group.copy()])?
+  Ok(Unit)
+}

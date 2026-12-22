@@ -213,6 +213,13 @@ of type `Contents(region)`, so memory needs no separate analysis.
   later, so an entry alias relates what its environment reaches to `External`.
   The locals that a task captures therefore share a region with `External` in
   the whole enclosing function.
+  The function can also have captured the evidence through which its receiver is
+  called, so every environment that the callee receives gets the same alias.
+- **A task's environment needs no alias with `External`.** Ownership compares the
+  effects of sibling tasks, so no other task writes what a task captures by
+  borrow. Other tasks do change a shared value, but a function reaches its
+  contents only between the calls that lock and unlock it, and both relate them
+  to `External`.
 - **An alias states when it holds.** An entry alias of a `Signature` holds
   while the body runs, and a return alias holds once the function has returned.
   A body begins with its entry aliases, and a call relates both.
