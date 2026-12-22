@@ -53,21 +53,17 @@ lists what a checked definition names, written over its own type parameters:
 
 | Kind | Holds |
 |---|---|
-| Call | The function and its arguments |
-| Function value | The function, its arguments and its type as a value |
+| Call, function value | The function and its arguments |
 | Constant | The constant |
-| Operation | The comparison, hash, encoding or copy, and its operand type |
-| Provide | The implementation, its capability, its arguments, and whether tasks can use it |
+| Operation | The operation and its operand type |
+| Provide | The implementation, its capability and its arguments |
 | Foreign | The operation of the C library or another native library |
 | Invariant | The type whose invariant a reflected construction checks |
 | Type | A declared type of a local or an expression |
 | Mention | A declaration that the typed definition does not show, such as a capability method |
 
 A name belongs to the compiled code or only to contracts and proofs. A name
-inside a `provide` holds the capabilities that it provides, and a name inside a
-lambda holds the capabilities of the lambda's type, which hide those around it.
-They decide which conditional capabilities a call passes. A name inside a
-`reflect` holds the arms and the field loops around it. An arm binds
+inside a `reflect` holds the arms and the field loops around it. An arm binds
 the parts of the type as type parameters, and a loop over fields binds the type
 of the field as one, so the arguments of a name refer to them. The shape of a
 concrete type then selects the names without a look at the body.
