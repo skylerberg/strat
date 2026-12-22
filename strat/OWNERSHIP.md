@@ -26,6 +26,8 @@ Interpret typed MIR exhaustively. Use resolved modes, types, liveness and move p
 
 Use the same compatibility law for simultaneous arguments, scoped loans and structured tasks. Compare siblings, distinct iterations and the cursor producer. Include accesses through values and captures. Join and cancellation must restore authority and account for outstanding resources.
 
+The checker records the dependencies of each local of a body, joined over the body. Code generation accepts a body only together with these dependencies. A dependency names a source place and grants read or mutable access. A borrow through a view records the whole viewed place as its source, because the checker admits the borrow against that coarser place. Recording the borrowed field path as well requires a second path in the kernel's dependency. In a generic body, a source of type `T` can itself hold views. `follow_views` adds the places that those views point into once the instantiation is known.
+
 ## Construction and evaluation
 
 1. Build the independent semantic model and safety predicates.
