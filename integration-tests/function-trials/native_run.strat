@@ -1,0 +1,142 @@
+use backend.build
+use backend.image_file
+use backend.stored_program
+use standard.binary
+use standard.files
+use standard.processes
+
+type NativeError =
+  | Unbuilt(error: stored_program.BuildFailure[ProgramError])
+  | Unstarted(error: SystemError)
+  | Unpiped
+  | Unnamed
+  | TimedOut
+  | Ended(status: processes.ExitStatus, errors: String)
+  | Deviating(expected: List[UInt64], results: List[UInt64])
+
+type Streams(output: processes.ChildOutput, errors: processes.ChildOutput)
+
+type FinishedProgram(status: processes.ExitStatus, results: List[UInt64], errors: String)
+
+type Captured(output: List[UInt8], errors: List[UInt8])
+
+let run_limit: Duration = Duration.seconds(20)
+
+fn capture_streams(streams: mut Streams, captured: mut Captured)
+  uses Handles, RunForever, Tasks
+{
+  concurrent {
+    let _ = mut streams.output.read_to_end(mut captured.output)
+    let _ = mut streams.errors.read_to_end(mut captured.errors)
+  }
+}
+
+fn capture_until_limit(streams: mut Streams, captured: mut Captured) -> Bool
+  uses Clock, Handles, RunForever, Tasks
+{
+  concurrent {
+    {
+      capture_streams(mut streams, mut captured)
+      return true
+    }
+    {
+      Clock.sleep(run_limit)
+      return false
+    }
+  }
+}
+
+fn run_program(executable: files.Path) -> Result[FinishedProgram, NativeError]
+  uses Clock, Handles, Processes, RunForever, Tasks
+{
+  let command = processes.Command.new(executable.text().ok_or(NativeError.Unnamed)?).output(
+    processes.Redirect.Pipe,
+  ).error_output(processes.Redirect.Pipe)
+  var child = Processes.spawn(command).map_error(fn(error) { NativeError.Unstarted(error) })?
+  let output = mut child.take_output().ok_or(NativeError.Unpiped)?
+  let errors = mut child.take_error_output().ok_or(NativeError.Unpiped)?
+  var streams = Streams(own output, own errors)
+  var captured = Captured(output: [], errors: [])
+  let is_finished = capture_until_limit(mut streams, mut captured)
+  if !is_finished {
+    let _ = mut child.signal(processes.Signal.Kill)
+  }
+  let status = mut child.wait().map_error(fn(error) { NativeError.Unstarted(error) })?
+  if !is_finished {
+    return Err(NativeError.TimedOut)
+  }
+  Ok(FinishedProgram(status, results: read_words(captured.output), errors: String.from_utf8_lossy(captured.errors)))
+}
+
+fn read_words(output: List[UInt8]) -> List[UInt64]
+  uses RunForever
+{
+  var decoder = binary.Decoder.new(output)
+  var words: List[UInt64] = []
+  while mut decoder.uint64(binary.ByteOrder.LittleEndian) is Ok(word) {
+    mut words.push(word)
+  }
+  words
+}
+
+fn LoweredTrial.run_calls(
+  self,
+  trial: Trial,
+  calls: List[Call],
+  target: build.Target,
+  executable: files.Path,
+) -> Result[FinishedProgram, NativeError]
+  uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks
+{
+  let directory = executable.parent().ok_or(NativeError.Unnamed)?
+  let published = build.build[ProgramError](
+    directory,
+    name: executable.file_name().ok_or(NativeError.Unnamed)?,
+    compiler_version: "trial",
+    target,
+    build.Goal.Program,
+    compile: fn(_) {
+      Ok(build.CompiledChange(placed: self.generate(trial, calls, target)?, removed: [], baseline: []))
+    },
+    clone: image_file.clone_file,
+  )
+  match own published {
+    Ok(_) => run_program(executable)
+    Err(error) => Err(NativeError.Unbuilt(own error))
+  }
+}
+
+fn LoweredTrial.run_natively(
+  self,
+  trial: Trial,
+  target: build.Target,
+  directory: files.Path,
+) -> Result[Unit, NativeError]
+  uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks
+{
+  var returning: List[Call] = []
+  var expected: List[UInt64] = []
+  for index, call in trial.calls.enumerate() {
+    let message = match call.ending {
+      Panics(message) => message
+      Returns(value) => {
+        mut expected.push(value)
+        mut returning.push(copy call)
+        continue
+      }
+    }
+    let finished = self.run_calls(trial, [copy call], target, directory.join("panic_${index}"))?
+    if finished.status.is_success() || !finished.errors.starts_with("panic: ${message}\n") {
+      return Err(NativeError.Ended(status: finished.status, errors: copy finished.errors))
+    }
+  }
+  let finished = self.run_calls(trial, returning, target, directory.join("returning"))?
+  if !finished.status.is_success() {
+    return Err(NativeError.Ended(status: finished.status, errors: copy finished.errors))
+  }
+  if finished.results == expected {
+    Ok(Unit)
+  } else {
+    Err(NativeError.Deviating(own expected, results: copy finished.results))
+  }
+}
