@@ -54,13 +54,15 @@ grants, bound solving and exhaustiveness checking. The declarations package
 indexes headers by identity. Each header pairs a Core declaration with the
 definition kind needed for resolution. The database stores this kind in the
 declaration row so resolution can load a header without decoding the body.
-The frontend derives the same kind from a completed definition's content
+The frontend derives the same kind from a completed definition's variant
 and member relationship. Diagnostics use the source positions
 and declaration names. Specialization applies type arguments to checked
 signatures and contracts.
 
 The frontend publishes a [Core program](core/program.strat)
-keyed by definition ID. A checked definition has one variant for its kind.
+keyed by definition ID. Each variant of `core.Definition` starts
+with its declaration. Resolution reads the variant tag and declaration
+without decoding the remaining fields.
 A function owns its parameters, contract and optional body. A type owns its
 shape and invariants. A capability declares its operations. The compiler
 projects the signature, body and contract from the definition. A parameter
