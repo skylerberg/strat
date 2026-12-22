@@ -565,9 +565,35 @@ The form decides what the types hold:
   copies no list of sites.
 - **A rare and wide step is `indirect`.** A step is as large as its largest inline
   variant, which is `Store` with four ids.
-- **An optimization returns `Code`,** which is the values and the blocks.
-  `Function.rewrite` checks it against the head that the function owns, and
-  returns the function unchanged when the check fails.
+- **An optimization owns its function.** It moves the blocks into the new
+  function and returns that or an `ssa.Violation`. `optimize` stops at the first
+  violation and reports the pass and the function as a `Defect`. The build then
+  starts from the stored function again without that pass.
+
+## Changes that keep a function well formed
+
+These methods of `ssa.Function` are planned. Each takes the function as `own` and
+returns a function, not a `Result`, because its contract keeps every fact of
+`ssa.check`. A pass that is built only from them needs no check and no retry.
+None of them changes the header or the regions.
+
+| Method | Requires | Ensures | Used by |
+|---|---|---|---|
+| `replace_value(value, by)` | Both have the same scalar type. `by` is available where `value` is defined. Each division and conversion that `value` guards accepts `by` | Each use of `value` names `by` | Expressions, loads, slots |
+| `remove_step(point)` | Its scalar outputs have no use, and it neither creates nor consumes contents | Each contents value that it replaced takes the place of its output | Unused steps, slots |
+| `move_load(point, block)` | `block` dominates the load. The address is available at its end, and the region of the load has contents there | The load is the last step of `block` and names those contents | Hoisting |
+| `add_parameter(block, type, arguments)` | `block` is not the entry. There is one argument for each edge to it, of that type and available at the end of its source | `block` has a new parameter without a use | Slots, strength |
+| `change_edges(block, change)` | `change` keeps one of the edges, skips an empty block, or appends the only successor whose only predecessor is `block` | No other block changes. Blocks that are no longer reachable are gone | Control flow, switches |
+| `copy_blocks(loop)` | The blocks have one entry. No value that they define is used outside, except as an argument of an edge that leaves | A second copy, with definitions of its own, that the back edges of the first enter | Unrolling |
+
+- **They keep a function well formed, not its meaning.** `replace_value` accepts
+  any value of the right type that is available. That it is an equal value is
+  what the rule in the pass states, and the interpreter checks it in tests.
+- **One call holds many changes.** A pass gives `replace_value` a renaming and
+  `remove_step` a set of points. Otherwise each change would visit the whole
+  function.
+- **The dominator tree is the hard part.** `change_edges` and `copy_blocks` change
+  it. The others keep it, and so keep every home that they do not name.
 
 ## Choosing optimizations
 
