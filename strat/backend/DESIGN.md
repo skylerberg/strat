@@ -830,10 +830,13 @@ one. The digest of a type covers its type facts. The front end reports a type as
 changed when its facts change, also when only the type of a field was edited. The
 expansion of the MIR belongs to the front end and lists its own reads.
 
-A function is lowered together with its lambdas and tasks, from one elaboration. One
-job lowers a chunk of functions with a cache of the types that it describes. The
-cache is a memo and does not change the dependencies that a function records, so the
-results do not depend on the schedule.
+A function is lowered together with its lambdas and tasks, from one elaboration. A
+stage runs workers that take one function at a time from a queue, so no function waits
+for others that a worker holds. A worker of the lowering keeps a cache of the types
+that it describes. The cache is a memo and does not change the dependencies that a
+function records, and a stage returns its results in the order of its input, so the
+results do not depend on the schedule. A worker also settles what it lowers: it makes
+the record of the unit, its key, and its sites.
 
 In development the same job threads, optimizes, and generates each function, and
 stores only its machine code. In a release the job stores the lowered body. A walk
