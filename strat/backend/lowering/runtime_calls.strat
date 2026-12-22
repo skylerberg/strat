@@ -1,0 +1,271 @@
+use backend.compilation_input
+use backend.emission
+use backend.executable
+use backend.expansion
+use backend.layout
+use backend.meaning
+use backend.routines
+use backend.scalar
+use backend.ssa
+use backend.values
+use standard_library.libc
+
+type RuntimeOutcome =
+  | Produces(value: values.Component)
+  | Diverges
+
+fn update_shared(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  shared: executable.PlaceId,
+  input: executable.Operand,
+  change: executable.CalleeId,
+  origin: ssa.Origin,
+) -> Result[values.Value, LoweringError] {
+  let layouts = names.types.layouts()
+  let Shared(contents) = typed(names.types.find_form(names.find_place(shared)?.type))? else {
+    return Err(LoweringError.MismatchedForm)
+  }
+  let parameters = names.head.find_callee(change).ok_or(LoweringError.UnknownName)?.signature.parameters
+  let expected = known(copy parameters.get(1))?.type
+  let located = locate_stored(names, mut writer, bindings, mut failures, mut sites, shared)?
+  let cell = accept(located.location.load(mut writer, scalar.Scalar.Pointer))?
+  let supplied = consume(names, mut writer, bindings, mut failures, mut sites, input, expected)?
+  let changed = accept(expansion.lock_shared(layouts, mut writer, cell, origin))?
+  let arguments = [
+    values.Value.Stored(location: own changed, layout: typed(names.types.find(contents))?),
+    own supplied.value,
+  ]
+  let returned = call_with(names, mut writer, bindings, mut failures, mut sites, change, own arguments, origin)?
+  accept(expansion.unlock_shared(layouts, mut writer, cell, origin))?
+  Ok(own returned)
+}
+
+fn supply(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  argument: libc.Supplied[executable.ScalarOperand, executable.PlaceId],
+) -> Result[libc.Supplied[expansion.Operand, expansion.Place], LoweringError] {
+  Ok(match argument {
+    Value(operand, scalar) => {
+      let value = read_number(names, mut writer, bindings, mut failures, mut sites, operand)?
+      let held = values.hold_number(value)
+      libc.Supplied.Value(operand: values.Value.Scalar(own held, type: find_scalar(operand.type)), scalar)
+    }
+    Elements(buffer, scalar, is_changed) => {
+      let located = locate_stored(names, mut writer, bindings, mut failures, mut sites, buffer)?
+      libc.Supplied.Elements(buffer: own located, scalar, is_changed)
+    }
+    Output(place, scalar) => {
+      let located = locate_stored(names, mut writer, bindings, mut failures, mut sites, place)?
+      libc.Supplied.Output(place: own located, scalar)
+    }
+    Presence(place) =>
+      libc.Supplied.Presence(locate_stored(names, mut writer, bindings, mut failures, mut sites, place)?)
+  })
+}
+
+fn evaluate_foreign_call(
+  names: Names,
+  writer: mut emission.Writer,
+  texts: mut expansion.Texts,
+  bindings: Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  system: libc.System,
+  call: executable.ForeignCall,
+  produced: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[RuntimeOutcome, LoweringError] {
+  var arguments: List[libc.Supplied[expansion.Operand, expansion.Place]] = List.with_capacity(call.arguments.length())
+  for argument in call.arguments {
+    mut arguments.push(supply(names, mut writer, bindings, mut failures, mut sites, argument)?)
+  }
+  let supplied = libc.ForeignCall.create(call.function, own arguments).ok_or(LoweringError.MismatchedForm)?
+  let returned = expansion.call_foreign(
+    names.types.layouts(),
+    mut writer,
+    mut texts,
+    supplied,
+    system,
+    fn(callback) { compilation_input.native_callback_symbol(callback) },
+    fn(binding) { compilation_input.method_table_symbol(binding) },
+    produced,
+    origin,
+  )
+  match own accept(own returned)? {
+    Some(value) => Ok(RuntimeOutcome.Produces(move_value(own value)))
+    None => Ok(RuntimeOutcome.Diverges)
+  }
+}
+
+fn evaluate_runtime(
+  names: Names,
+  writer: mut emission.Writer,
+  texts: mut expansion.Texts,
+  bindings: Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  system: libc.System,
+  value: executable.RuntimeValue,
+  produced: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[RuntimeOutcome, LoweringError] {
+  let layouts = names.types.layouts()
+  let evaluated = match value {
+    HandleFrom(descriptor) => {
+      let number = read_number(names, mut writer, bindings, mut failures, mut sites, descriptor.value)?
+      values.Value.Scalar(held: values.hold_number(number), type: find_scalar(descriptor.value.type))
+    }
+    HandleDescriptor(handle) => {
+      let number = read_number(names, mut writer, bindings, mut failures, mut sites, handle)?
+      values.Value.Scalar(held: values.hold_number(number), type: scalar.Scalar.Integer(scalar.Width.Bits32))
+    }
+    HandleRelease(handle) => {
+      let released = consume_untyped(names, mut writer, bindings, mut failures, mut sites, handle)?
+      own released.value
+    }
+    Share(contents, value: operand) => {
+      let shared = consume(names, mut writer, bindings, mut failures, mut sites, operand, expected: contents)?
+      let stored = typed(names.types.find(contents))?
+      hold_pointer(accept(expansion.share(layouts, mut writer, shared, stored, origin))?)
+    }
+    SharedKey(shared) => {
+      let located = locate_stored(names, mut writer, bindings, mut failures, mut sites, shared)?
+      let cell = accept(located.location.load(mut writer, scalar.Scalar.Pointer))?
+      hold_word(accept(values.convert(mut writer, meaning.Conversion.PointerToInteger, cell))?.value)
+    }
+    UpdateShared(shared, input, change) =>
+      update_shared(names, mut writer, bindings, mut failures, mut sites, shared, input, change, origin)?
+    StartCoroutine(work, item) => {
+      let started = open_closure(names, mut writer, bindings, mut failures, mut sites, work)?
+      let number = read_number(names, mut writer, bindings, mut failures, mut sites, item.value)?
+      accept(expansion.start_coroutine(layouts, mut writer, started, number, origin))?
+    }
+    ResumeCoroutine(coroutine) => {
+      let resumed = read_number(names, mut writer, bindings, mut failures, mut sites, coroutine.value)?
+      let routine = routines.Routine.ResumeCoroutine
+      accept(expansion.call_fitting(layouts, mut writer, routine, [hold_word(resumed)], produced, origin))?
+    }
+    SpawnTask(group, work, item) => {
+      let owner = read_number(names, mut writer, bindings, mut failures, mut sites, group.value)?
+      let started = open_closure(names, mut writer, bindings, mut failures, mut sites, work)?
+      let number = read_number(names, mut writer, bindings, mut failures, mut sites, item.value)?
+      accept(expansion.start_task(layouts, mut writer, group: owner, work: started, item: number, origin))?
+    }
+    EnvironmentEntry(index, is_present) => {
+      let requested = read_number(names, mut writer, bindings, mut failures, mut sites, index.value)?
+      let presence = locate_stored(names, mut writer, bindings, mut failures, mut sites, is_present)?
+      let entry = expansion.find_environment_entry(
+        layouts,
+        mut writer,
+        mut texts,
+        requested,
+        presence,
+        produced,
+        origin,
+      )
+      accept(own entry)?
+    }
+    ReceiverKey => {
+      let implementation = accept(expansion.read_implementation(mut writer, bindings.own_record()?))?
+      let key = accept(values.convert(mut writer, meaning.Conversion.PointerToInteger, implementation))?
+      hold_word(key.value)
+    }
+    ProgramArgument(vector, index) => {
+      let start = read_number(names, mut writer, bindings, mut failures, mut sites, vector.value)?
+      let position = read_number(names, mut writer, bindings, mut failures, mut sites, index.value)?
+      let argument = expansion.read_program_argument(
+        layouts,
+        mut writer,
+        mut texts,
+        vector: start,
+        index: position,
+        produced,
+        origin,
+      )
+      accept(own argument)?
+    }
+    SeedPart(part) => {
+      let index = read_number(names, mut writer, bindings, mut failures, mut sites, part.value)?
+      accept(expansion.read_seed_part(mut writer, index, produced))?
+    }
+    LiveBlocks => accept(expansion.read_live_blocks(mut writer, produced))?
+    TestGroup(index) => {
+      let test = read_number(names, mut writer, bindings, mut failures, mut sites, index.value)?
+      accept(expansion.find_test_group(mut writer, test, produced))?
+    }
+    LibcNumber(number, ..) =>
+      accept(expansion.state_number(mut writer, libc.evaluate_number(system, number), produced))?
+    CallForeign(call) => return evaluate_foreign_call(
+      names,
+      mut writer,
+      mut texts,
+      bindings,
+      mut failures,
+      mut sites,
+      system,
+      call,
+      produced,
+      origin,
+    )
+  }
+  Ok(RuntimeOutcome.Produces(move_value(own evaluated)))
+}
+
+fn change_runtime(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  effect: executable.RuntimeEffect,
+  origin: ssa.Origin,
+) -> Result[Unit, LoweringError] {
+  let layouts = names.types.layouts()
+  match effect {
+    SuspendCoroutine => {
+      let routine = routines.Routine.SuspendCoroutine
+      let nothing = layout.lay_out_nothing()
+      let _ = accept(expansion.call_fitting(layouts, mut writer, routine, [], produced: nothing, origin))?
+      Ok(Unit)
+    }
+    RunRoot(work, item) => {
+      let started = open_closure(names, mut writer, bindings, mut failures, mut sites, work)?
+      let number = read_number(names, mut writer, bindings, mut failures, mut sites, item.value)?
+      accept(expansion.run_root(layouts, mut writer, started, number, origin))
+    }
+    RunTest(index, evidence) => {
+      let test = read_number(names, mut writer, bindings, mut failures, mut sites, index.value)?
+      let passed = read_number(names, mut writer, bindings, mut failures, mut sites, evidence.value)?
+      accept(expansion.run_test(layouts, mut writer, test, evidence: passed, origin))
+    }
+    RunTestGroup(group, serve) => {
+      let number = read_number(names, mut writer, bindings, mut failures, mut sites, group.value)?
+      let served = open_closure(names, mut writer, bindings, mut failures, mut sites, serve)?
+      accept(expansion.run_test_group(layouts, mut writer, number, served, origin))
+    }
+    ReportTestsTo(descriptor) => {
+      let number = read_number(names, mut writer, bindings, mut failures, mut sites, descriptor.value)?
+      accept(expansion.report_tests_to(mut writer, number))
+    }
+  }
+}
+
+fn consume_untyped(
+  names: Names,
+  writer: mut emission.Writer,
+  bindings: Bindings,
+  failures: mut expansion.Failures,
+  sites: mut Sites,
+  operand: executable.Operand,
+) -> Result[values.Component, LoweringError] {
+  let place = operand.place().ok_or(LoweringError.MismatchedForm)?
+  consume(names, mut writer, bindings, mut failures, mut sites, operand, expected: names.find_place(place)?.type)
+}
