@@ -1,0 +1,394 @@
+use support.format
+use compilation
+use core.identity
+use core.program
+use core.types
+use database
+use mir.mir
+use ownership
+use packages.project
+use specialization
+use standard_library.libc
+use support.testing
+
+fn show_part(part: mir.PlacePart) -> String {
+  match part {
+    Field(field) => ".${field.index}"
+    TupleElement(index) => ".${index}"
+    VariantField(variant, field) => ".${variant.index}:${field.index}"
+    Elements => "[]"
+  }
+}
+
+fn show_place(root: String, parts: List[mir.PlacePart]) -> String {
+  "${root}${format.join(parts.map(show_part), separator: "")}"
+}
+
+fn show_local(body: mir.GraphBody, local: UInt64) -> String
+  uses Panic
+{
+  match body.locals[local].kind {
+    Source(local: source, ..) => source.name().unwrap_or("_".copy())
+    Temporary | Alias(_) => "_".copy()
+  }
+}
+
+fn show_dependencies(
+  definition: identity.DefinitionId,
+  lowered: compilation.Lowered,
+  local_name: String,
+) -> List[String]
+  uses Panic
+{
+  let graph = lowered.mir_table.find_body_graph(definition).expect("a body")
+  let dependencies = lowered.ownership_facts[definition].dependencies.copy().expect("recorded dependencies")
+  show_graph_dependencies(graph, dependencies, local_name)
+}
+
+fn show_graph_dependencies(graph: mir.Graph, dependencies: mir.GraphDependencies, local_name: String) -> List[String]
+  uses Panic
+{
+  var shown: List[String] = []
+  for index, local in dependencies.root.locals.enumerate() {
+    if show_local(graph.root, index) != local_name { continue }
+    for holder, held in [(local_name.copy(), local.held.copy()), ("*${local_name}", local.behind.copy())] {
+      for dependency in held {
+        let source = match dependency.source.root {
+          Storage(root) => show_place(show_local(graph.root, root), dependency.source.path)
+          Incoming(root) => show_place("*${show_local(graph.root, root)}", dependency.source.path)
+          Static => "static".copy()
+        }
+        let access = if dependency.access is Mut { "mut " } else { "" }
+        mut shown.push("${show_place(holder, dependency.path)} -> ${access}${source}")
+      }
+    }
+  }
+  mut shown.sort()
+  shown
+}
+
+fn check_app(store: mut database.Store, source: String) -> MirCheckResult
+  uses Panic, RunForever
+{
+  let packages = [make_runtime_standard_package(), make_source_package("app", text: "type Chain = End | indirect Link(rest: Chain)\ntype Box(value: Int64, chain: Chain)\n${source}")]
+  let checked = run_mir_database_check(
+    mut store, packages, target: "app", database_context: make_database_context("/workspace/dependencies"),
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(checked.lowered.diagnostics, package: "app"))
+  checked
+}
+
+fn expect_dependencies(source: String, local: String, expected: List[String])
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let checked = check_app(mut store, source)
+  let definition = find_definition_by_path(checked.frontend, shown: "app.subject")
+  testing.expect_strings("dependencies of ${local}", expected, actual: show_dependencies(definition, checked.lowered, local))
+  let _ = own store.close()
+}
+
+test "each view in a record records its own source" uses Panic, RunForever {
+  expect_dependencies(
+    """
+    type Pair(first: view Box, second: view Box)
+
+    fn subject(x: Box, y: Box) -> Int64 {
+      let pair = Pair(first: x, second: y)
+      pair.first.value + pair.second.value
+    }
+    """,
+    local: "pair",
+    expected: ["pair.0 -> x", "pair.1 -> y"],
+  )
+}
+
+test "a view chosen by a branch records the sources of both arms" uses Panic, RunForever {
+  expect_dependencies(
+    """
+    fn subject(flag: Bool, x: Box, y: Box) -> Int64 {
+      let chosen: view Box = if flag { x } else { y }
+      chosen.value
+    }
+    """,
+    local: "chosen",
+    expected: ["chosen -> x", "chosen -> y"],
+  )
+}
+
+test "a view stored through a mutable parameter joins the views that the parameter came with" uses Panic, RunForever {
+  expect_dependencies(
+    """
+    type Cursor(items: view Box)
+
+    fn subject(cursor: mut Cursor, replacement: own Cursor) {
+      cursor.items = replacement.items
+    }
+    """,
+    local: "cursor",
+    expected: ["cursor -> *cursor", "cursor.0 -> *replacement"],
+  )
+}
+
+test "a view that a callee stores through its mutable parameter joins the views of the caller's argument" uses Panic, RunForever {
+  expect_dependencies(
+    """
+    type Cursor(items: view Box)
+
+    fn replace(cursor: mut Cursor, items: own view Box) {
+      cursor.items = items
+    }
+
+    fn subject(x: Box, y: Box) -> Int64 {
+      var cursor = Cursor(items: x)
+      replace(mut cursor, y)
+      cursor.items.value
+    }
+    """,
+    local: "cursor",
+    expected: ["cursor -> x", "cursor -> y"],
+  )
+}
+
+test "a view that a callee pushes onto a list joins the views of the caller's list" uses Panic, RunForever {
+  expect_dependencies(
+    """
+    fn add(names: mut List[view Box], name: own view Box) {
+      mut names.push(name)
+    }
+
+    fn subject(x: Box, y: Box) -> UInt64 {
+      var names: List[view Box] = List.with_capacity(2)
+      add(mut names, x)
+      add(mut names, y)
+      names.length()
+    }
+    """,
+    local: "names",
+    expected: ["names -> static", "names -> x", "names -> y"],
+  )
+}
+
+test "a view that a generic callee stores as its type parameter joins the views of the caller's argument" uses Panic, RunForever {
+  expect_dependencies(
+    """
+    type Slot[Value](value: Value)
+
+    fn put[Value](slot: mut Slot[Value], value: own Value) {
+      slot.value = own value
+    }
+
+    fn subject(x: Box, y: Box) -> Int64 {
+      var slot: Slot[view Box] = Slot(value: x)
+      put(mut slot, y)
+      slot.value.value
+    }
+    """,
+    local: "slot",
+    expected: ["slot -> x", "slot -> y"],
+  )
+}
+
+test "a generic caller records what a value of its type parameter carries into a mutable argument" uses Panic, RunForever {
+  expect_dependencies(
+    """
+    type Slot[Value](value: Value)
+
+    fn put[Value](slot: mut Slot[Value], value: own Value) {
+      slot.value = own value
+    }
+
+    fn subject[Value](slot: mut Slot[Value], value: own Value) {
+      put(mut slot, own value)
+    }
+    """,
+    local: "slot",
+    expected: ["slot -> *slot", "slot -> *value"],
+  )
+}
+
+test "a view that a callee stores into one field may be in any field of the caller's argument" uses Panic, RunForever {
+  expect_dependencies(
+    """
+    type Pair(first: view Box, second: view Box)
+
+    fn replace_second(pair: mut Pair, second: own view Box) {
+      pair.second = second
+    }
+
+    fn subject(x: Box, y: Box, z: Box) -> Int64 {
+      var pair = Pair(first: x, second: y)
+      replace_second(mut pair, z)
+      pair.first.value + pair.second.value
+    }
+    """,
+    local: "pair",
+    expected: ["pair -> x", "pair -> y", "pair -> z"],
+  )
+}
+
+test "a call that receives one field of a local stores its views in that field" uses Panic, RunForever {
+  expect_dependencies(
+    """
+    type Cursor(items: view Box)
+
+    type Holder(count: Int64, cursor: Cursor)
+
+    fn replace(cursor: mut Cursor, items: own view Box) {
+      cursor.items = items
+    }
+
+    fn subject(x: Box, y: Box) -> Int64 {
+      var holder = Holder(count: 0, cursor: Cursor(items: x))
+      replace(mut holder.cursor, y)
+      holder.cursor.items.value
+    }
+    """,
+    local: "holder",
+    expected: ["holder.1 -> x", "holder.1 -> y"],
+  )
+}
+
+test "a view that a callee passes on to another callee joins the views of the caller's argument" uses Panic, RunForever {
+  expect_dependencies(
+    """
+    type Cursor(items: view Box)
+
+    fn replace(cursor: mut Cursor, items: own view Box) {
+      cursor.items = items
+    }
+
+    fn forward(cursor: mut Cursor, items: own view Box) {
+      replace(mut cursor, items)
+    }
+
+    fn subject(x: Box, y: Box) -> Int64 {
+      var cursor = Cursor(items: x)
+      forward(mut cursor, y)
+      cursor.items.value
+    }
+    """,
+    local: "cursor",
+    expected: ["cursor -> x", "cursor -> y"],
+  )
+}
+
+test "a function value records the locals that it captures" uses Panic, RunForever {
+  expect_dependencies(
+    """
+    fn apply(run: fn() -> Int64) -> Int64 { run() }
+
+    fn subject(x: Box) -> Int64 {
+      let run = fn() { x.value }
+      apply(run)
+    }
+    """,
+    local: "run",
+    expected: ["run -> x"],
+  )
+}
+
+let caller_of_first: String = """
+  fn subject(x: Box, y: Box) -> Int64 {
+    let chosen = select(x, y)
+    chosen.value
+  }
+
+  """
+
+fn load_dependencies(store: mut database.Store, checked: MirCheckResult) -> mir.GraphDependencies
+  uses Panic, RunForever
+{
+  let definition = find_definition_by_path(checked.frontend, shown: "app.subject")
+  var facts: Map[identity.DefinitionId, mir.OwnershipFacts] = [:]
+  compilation.load_ownership_facts(mut store, checked.session.active_package_ids, [definition], mut facts).expect("stored facts")
+  facts[definition].dependencies.copy().expect("recorded dependencies")
+}
+
+test "an edit of a callee's body leaves its caller's stored dependencies" uses Panic, RunForever {
+  var store = open_memory_store()
+  let first = check_app(mut store, """
+    ${caller_of_first}
+    fn select(x: Box, y: Box) -> view Box
+      views x
+    {
+      x
+    }
+    """)
+  let before = load_dependencies(mut store, first)
+  let second = check_app(mut store, """
+    ${caller_of_first}
+    fn select(x: Box, y: Box) -> view Box
+      views x
+    {
+      let _ = y.value
+      x
+    }
+    """)
+  let caller = find_definition_by_path(second.frontend, shown: "app.subject")
+  assert second.lowered.ownership_facts.get(caller) is None
+  assert load_dependencies(mut store, second) == before
+  let _ = own store.close()
+}
+
+test "an edit of a callee's views clause replaces its caller's stored dependencies" uses Panic, RunForever {
+  var store = open_memory_store()
+  let _ = check_app(mut store, """
+    ${caller_of_first}
+    fn select(x: Box, y: Box) -> view Box
+      views x
+    {
+      x
+    }
+    """)
+  let second = check_app(mut store, """
+    ${caller_of_first}
+    fn select(x: Box, y: Box) -> view Box
+      views x, y
+    {
+      x
+    }
+    """)
+  let caller = find_definition_by_path(second.frontend, shown: "app.subject")
+  testing.expect_strings(
+    "dependencies of chosen",
+    expected: ["chosen -> static", "chosen -> x", "chosen -> y"],
+    actual: show_dependencies(caller, second.lowered, "chosen"),
+  )
+  assert load_dependencies(mut store, second) == second.lowered.ownership_facts[caller].dependencies.copy().expect("recorded dependencies")
+  let _ = own store.close()
+}
+
+test "an expanded body records a source for each reflected field" uses Panic, RunForever {
+  var store = open_memory_store()
+  let checked = check_app(mut store, """
+    type Pair(first: Box, second: Box)
+
+    fn subject[T](value: T) {
+      reflect T {
+        Record(fields) => {
+          for field in fields { let item = field.get(value) }
+        }
+        _ => {}
+      }
+    }
+    """)
+  let pair = find_definition_by_path(checked.frontend, shown: "app.Pair")
+  let instance = specialization.Instance(
+    definition: find_definition_by_path(checked.frontend, shown: "app.subject"),
+    arguments: [types.Argument.Type(types.Type.Declared(definition: pair, arguments: []))],
+  )
+  var mir_table = checked.lowered.mir_table.copy()
+  compilation.expand_instance(checked.frontend.stages.definitions, checked.frontend.stages.type_facts, mut mir_table, instance)
+  let expanded = mir_table.instances[instance].copy()
+  let checked_body = ownership.check_instance(
+    checked.frontend.stages.definitions, checked.frontend.stages.type_facts, instance, own expanded.graph,
+  )
+  testing.expect_strings(
+    "dependencies of item",
+    expected: ["item -> value.0", "item -> value.1"],
+    actual: show_graph_dependencies(checked_body.graph(), checked_body.dependencies(), "item"),
+  )
+  assert expanded.dependencies == [pair]
+  let _ = own store.close()
+}
