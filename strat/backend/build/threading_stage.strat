@@ -1,12 +1,7 @@
-use backend.emission
 use backend.ssa
 use backend.store
 use backend.symbol
 use standard.binary
-
-type ThreadingInputs(content: store.Digest, offers: List[SymbolDigest])
-
-type ThreadingJob(body: Body, offered: Map[symbol.Symbol, Option[emission.Body]])
 
 type Threading(
   relations: Map[symbol.Symbol, LinkedRelation],
@@ -14,69 +9,8 @@ type Threading(
   functions: Map[symbol.Symbol, ssa.Function],
 )
 
-type ThreadedCode =
-  | Accepted(function: ssa.Function)
-  | Rejected(violation: ssa.Violation)
-  | WithoutCode
-
-fn thread_job(job: ThreadingJob) -> ThreadedCode {
-  let draft = match job.body {
-    Written(body) => emission.thread(inline_offered(body, job.offered))
-    Routine(draft) => draft.copy()
-    Data(_) => return ThreadedCode.WithoutCode
-  }
-  match ssa.check(own draft) {
-    Ok(function) => ThreadedCode.Accepted(own function)
-    Err(violation) => ThreadedCode.Rejected(own violation)
-  }
-}
-
-fn encode_threaded(code: ThreadedCode) -> List[UInt8] {
-  match code {
-    Accepted(function) => binary.encode(function.draft())
-    Rejected(_) | WithoutCode => []
-  }
-}
-
-fn decode_threaded(payload: List[UInt8]) -> Option[ThreadedCode] {
-  let draft = binary.decode[ssa.Draft](payload).ok()?
-  Some(ThreadedCode.Accepted(ssa.check(own draft).ok()?))
-}
-
-fn load_threading_jobs(
-  symbols: List[symbol.Symbol],
-  region: Map[symbol.Symbol, RegionUnit],
-  offers: Offers,
-  fresh_bodies: Map[symbol.Symbol, Body],
-  configurations: ConfigurationDigests,
-) -> Result[List[ThreadingJob], Interruption]
-  uses store.ArtifactStore
-  ensures result is Ok(jobs) ==> jobs.length() == symbols.length()
-{
-  var contents: Map[symbol.Symbol, store.Digest] = [:]
-  var called: List[symbol.Symbol] = []
-  for symbol in symbols {
-    if region.get(symbol) is Some(unit) {
-      mut contents.insert(symbol, unit.content)
-      mut called.append_items(unit.callees)
-    }
-  }
-  let bodies = load_bodies(symbols, contents, fresh_bodies, configurations)?
-  let offered = load_relation_values(StageKind.InlineStage, called, offers.table, offers.previous, configurations)?
-  var jobs: List[ThreadingJob] = []
-  for symbol in symbols
-    invariant jobs.length() == visited.length()
-  {
-    let Some(body) = bodies.get(symbol) else {
-      return Err(Interruption.Evicted([symbol]))
-    }
-    let callees = match region.get(symbol) {
-      Some(unit) => unit.callees.copy()
-      None => []
-    }
-    mut jobs.push(ThreadingJob(body: body.copy(), offered: select_values(offered, callees)))
-  }
-  Ok(own jobs)
+fn Threading.empty() -> Threading {
+  Threading(relations: [:], callees: [:], functions: [:])
 }
 
 fn Threading.retain(mut self, symbol: symbol.Symbol, relations: LinkedRelations) {
@@ -84,63 +18,89 @@ fn Threading.retain(mut self, symbol: symbol.Symbol, relations: LinkedRelations)
   mut self.callees.insert(symbol, relations.threaded_callees.copy())
 }
 
-fn thread_region(
+fn Threading.include(mut self, symbol: symbol.Symbol, relation: LinkedRelation, function: ssa.Function) {
+  mut self.relations.insert(symbol, relation)
+  mut self.callees.insert(symbol, list_direct_callees(function.draft()))
+  mut self.functions.insert(symbol, function.copy())
+}
+
+fn decode_function(payload: List[UInt8]) -> Option[ssa.Function] {
+  ssa.check(binary.decode[ssa.Draft](payload).ok()?).ok()
+}
+
+type ThreadedCode =
+  | Accepted(function: ssa.Function)
+  | Rejected(rejection: RejectedFunction)
+
+fn thread_separately(
   region: Map[symbol.Symbol, RegionUnit],
-  offers: Offers,
-  linked: LinkedProgram,
-  evicted: Set[symbol.Symbol],
   fresh_bodies: Map[symbol.Symbol, Body],
   configurations: ConfigurationDigests,
 ) -> Result[Threading, Interruption]
   uses store.ArtifactStore, Tasks, Panic
 {
-  var threading = Threading(relations: [:], callees: [:], functions: [:])
-  var inputs_by_symbol: Map[symbol.Symbol, store.Digest] = [:]
+  let calls = arrange_calls(region)
   var tasks: List[StageTask] = []
   for symbol, unit in region {
-    let inputs = digest_of(
-      ThreadingInputs(
-        content: unit.content,
-        offers: unit.callees.sorted_unique().map(fn(callee) {
-          SymbolDigest(symbol: callee, digest: offers.table.find_digest(callee, offers.previous))
-        }),
-      ),
-    )
-    if !evicted.contains(symbol)
-      && linked.find_unit(symbol)? is Some(previous)
-      && previous.relations is Some(relations)
-      && relations.threaded.inputs == inputs
-    {
-      mut threading.retain(symbol, relations)
-      continue
-    }
-    mut inputs_by_symbol.insert(symbol, inputs)
     for key in make_keys([symbol], StageKind.ThreadedStage, configurations) {
-      mut tasks.push(StageTask(key, inputs))
+      mut tasks.push(StageTask(key, inputs: unit.content))
     }
   }
   let results = run_cached(
     tasks,
-    load: fn(stale) { load_threading_jobs(stale, region, offers, fresh_bodies, configurations) },
-    run: fn(job: ThreadingJob) { thread_job(job) },
-    encode: encode_threaded,
-    decode: decode_threaded,
+    load: fn(stale) { load_codes(stale, calls.contents, fresh_bodies, configurations) },
+    run: fn(code: Code) {
+      match accept_code(code, footprints: [:]) {
+        Ok(function) => ThreadedCode.Accepted(own function)
+        Err(rejection) => ThreadedCode.Rejected(own rejection)
+      }
+    },
+    encode: fn(threaded) {
+      match threaded {
+        Accepted(function) => binary.encode(function.draft())
+        Rejected(_) => []
+      }
+    },
+    decode: fn(payload) { Some(ThreadedCode.Accepted(decode_function(payload)?)) },
   )?
+  var threading = Threading.empty()
   for result in results {
     match result.produced.output {
-      Accepted(function) => {
-        if inputs_by_symbol.get(result.symbol) is Some(inputs) {
-          mut threading.relations.insert(result.symbol, LinkedRelation(inputs, output: result.produced.digest))
-        }
-        mut threading.callees.insert(result.symbol, list_direct_callees(function.draft()))
-        mut threading.functions.insert(result.symbol, function.copy())
+      Accepted(function) => if region.get(result.symbol) is Some(unit) {
+        let relation = LinkedRelation(inputs: unit.content, output: result.produced.digest)
+        mut threading.include(result.symbol, relation, function)
       }
-      Rejected(violation) =>
-        return Err(Interruption.Failed(BuildError.InvalidLowering(symbol: result.symbol, violation: violation.copy())))
-      WithoutCode => return Err(Interruption.Evicted([result.symbol]))
+      Rejected(rejection) => return Err(reject_function(rejection))
     }
   }
   Ok(own threading)
+}
+
+fn reject_function(rejected: RejectedFunction) -> Interruption {
+  Interruption.Failed(BuildError.InvalidLowering(symbol: rejected.symbol, violation: rejected.violation.copy()))
+}
+
+fn load_codes(
+  symbols: List[symbol.Symbol],
+  contents: Map[symbol.Symbol, store.Digest],
+  fresh_bodies: Map[symbol.Symbol, Body],
+  configurations: ConfigurationDigests,
+) -> Result[List[Code], Interruption]
+  uses store.ArtifactStore
+  ensures result is Ok(codes) ==> codes.length() == symbols.length()
+{
+  let bodies = load_bodies(symbols, contents, fresh_bodies, configurations)?
+  var codes: List[Code] = []
+  for symbol in symbols
+    invariant codes.length() == visited.length()
+  {
+    mut codes.push(match bodies.get(symbol) {
+      Some(Written(body)) => Code.Written(body.copy())
+      Some(Routine(draft)) => Code.Routine(draft.copy())
+      Some(Data(_)) | None => return Err(Interruption.Evicted([symbol]))
+    })
+  }
+  Ok(own codes)
 }
 
 fn Threading.describe_region(self, region: Map[symbol.Symbol, RegionUnit]) -> Map[symbol.Symbol, RegionUnit] {
@@ -154,13 +114,6 @@ fn Threading.describe_region(self, region: Map[symbol.Symbol, RegionUnit]) -> Ma
     }
   }
   described
-}
-
-fn restore_function(stored: store.Artifact, relation: LinkedRelation) -> Option[ssa.Function] {
-  if stored.output != relation.output {
-    return None
-  }
-  ssa.check(binary.decode[ssa.Draft](stored.payload).ok()?).ok()
 }
 
 fn Threading.load_functions(
@@ -181,7 +134,7 @@ fn Threading.load_functions(
     let function = match self.functions.get(symbol) {
       Some(present) => Some(present.copy())
       None => match artifacts.get(symbol), self.relations.get(symbol) {
-        Some(artifact), Some(relation) => restore_function(artifact, relation)
+        Some(artifact), Some(relation) if artifact.output == relation.output => decode_function(artifact.payload)
         _, _ => None
       }
     }

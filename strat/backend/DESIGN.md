@@ -55,6 +55,12 @@ stored. `translation` answers how the machine does it.
 - **A call takes its effects from the callee's signature.** `Writer.call` takes
   the callee, the arguments, and the places that each argument may point to, and
   no effects. An effect through an argument without a place is an error.
+- **An inferred footprint narrows the declared effects.** `thread` takes the
+  footprints of the callees. It cuts each declared effect down to the places that the
+  callee's footprint names, in the callee's own names, and then replaces them by the
+  places of the arguments. An effect that ends or creates memory stays as declared,
+  except a partial free of a callee that frees nothing. No address is analyzed to
+  find where an argument points.
 - **`finish` compares the body with its signature.** The two are written by
   different code. An access through a parameter's own place must lie inside a
   place whose declared access permits it, and otherwise `finish` returns
@@ -464,20 +470,47 @@ rejects their incorrect variants, and the interpreter executes them.
 A stage whose inputs have an unchanged digest is skipped, and a stage whose
 output has an unchanged digest does not invalidate its consumers.
 
-Lowering stores the body that `emission` returns. A release then decides, from the
-callees upwards, which body each function offers to its callers. The next stage
-inlines the offered bodies, threads the result, and stores the draft for the
-relations and the passes. Its inputs are the body and the offers of the callees, so
-a changed offer threads the callers again. A
-draft that `ssa.check` rejects is a defect of the compiler and ends the build with
-its symbol and the violation.
+Lowering stores the body that `emission` returns. A release then
+works from the callees upwards. For each group of functions that call each other it
+inlines the bodies that the callees offer, threads the result with the callees'
+footprints, and infers the group's own footprints. A recursive group is threaded a
+second time with them. The summary of a function is the body that it offers and its
+footprint. A caller depends on the summary and on nothing else, so an edit that
+leaves the summary unchanged does not thread the callers again. A development build
+threads each body by itself.
 
-The driver stores the linked program, with its references and placements, in one
-compact file that each command loads. `records` keeps sorted
-keys and records in the bytes of the file and decodes a record when it is looked
-up. An edit appends a checked segment, and a file that has grown by an eighth is
-rewritten. For 25,000 units, to load, edit one function, link, and write takes 4
-to 7 ms.
+`stored_program` keeps what the next build needs in one file for each program:
+the linked program with its units and references, the placements with the
+addresses, and the baseline. The baseline names the revision of the code database
+that the program was built from. The backend stores its bytes and does not read
+them. The next build passes the baseline to the front end, which answers with the
+changed and the relocated definitions.
+
+The linked program and the placements are two sections, and each package defines
+its own format with `records`. `records` keeps sorted keys and records in the
+bytes of a section and decodes a record when it is looked up. A small edit extends
+a section by a checked segment, and a section that has grown by an eighth is
+encoded again.
+
+The image carries a stamp, and the file has the stamp in its name and in the digest
+of its format. The image alone therefore selects the program that describes it. A
+build goes through these steps:
+
+1. It reads the stamp of the image and loads the program stored for it.
+2. It compiles the change and links it, which yields an update of the image and the
+   new placements.
+3. It writes the new image to a temporary file. The old image does not change.
+4. `replace_program` writes the program for the new stamp, renames the new image
+   over the old one, and removes the programs of other stamps.
+
+The rename of the image is the only commit point. Before it, the old image names
+the old program, which still exists. After it, the new image names the new
+program. A build that changes no byte of the image keeps the stamp and replaces
+the program by a rename.
+
+If the image has no stamp, or no intact program of the same compiler is stored for
+it, the build starts from an empty program. It reuses the artifacts of `store` and
+links the whole image.
 
 A build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
@@ -486,8 +519,9 @@ unchanged instance is neither read nor visited.
 Declared effects come from a signature. An inferred footprint comes from a body
 and only narrows them. A development build uses only declared effects, so an
 edit of a body recompiles the instances of that function and nothing else. A release build
-also uses the four relations of `relations`. Each is stored separately, so a
-changed escape does not invalidate a consumer of a range.
+also uses the summary of each callee and the two other relations of `relations`.
+Each is stored separately, so a changed escape does not invalidate a consumer of a
+range.
 
 ## The image of a development build
 
