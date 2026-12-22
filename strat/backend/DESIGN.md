@@ -852,6 +852,7 @@ looks up each return address, so only a panic pays for its trace.
   row is foreign and ends the walk, because its frame pointer can hold any value.
 - A walk ends at a zero frame pointer. It can end early at a foreign frame that
   keeps no frame pointer.
+- A walk inside a task or a coroutine ends at the first frame of its own stack.
 
 ## Evidence
 
@@ -995,3 +996,7 @@ A copy costs work proportional to the image. On ext4, only this step of a patch 
   carry that proof, and the interpreter tests the rest.
 - **`strip`.** It refuses a Mach-O image and breaks an ELF image, because the header page,
   the map, and the reserves lie in no section.
+- **Backtraces across tasks.** The C backend passes a trace to the code of a task,
+  so its backtrace continues with the calls of the function that started the
+  group. A walk of frame pointers does not reach that stack. The native
+  backtrace of a task therefore lacks these calls.
