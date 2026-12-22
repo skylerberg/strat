@@ -117,6 +117,14 @@ out, and where evidence and captured values are stored. `translation` answers ho
   partition puts the memory and the owner of an `Adopt` into one region. After an
   `Adopt`, a use of the same name counts as well, until a step establishes the
   memory. No step therefore reads the empty contents of memory that has another name.
+- **Each region is searched for such a name by itself.** `list_events` goes over the
+  steps once and gives each region the steps that touch it. The search starts at the
+  steps that end the region and visits only blocks from which its last access can be
+  reached, so its cost is the part of the graph in which the region is live.
+- **Moves join regions in a disjoint set.** A move whose memory or owner cannot stay
+  a region of its own joins the two. Only the joined region is searched again, and
+  only its moves are decided again. A join leaves one region less, so the worklist
+  ends.
 - **Inlining is substitution, and it cannot fail.** `inline` works on bodies, before
   memory has regions. It renames values, slots, and blocks, replaces a place under a
   parameter by the places that the argument may point to, and replaces a place under
@@ -453,11 +461,24 @@ of type `Contents(region)`, so memory needs no separate analysis.
   the memory behind the pointers in them. A region lists every place that was
   merged into it, so a footprint derived from it omits none. A footprint also
   consists of places.
-- **Regions come from ownership.** `regions.partition` receives the access
-  paths of a function. A path steps through fields, owned pointees, and
+- **Regions come from ownership.** `regions.divide` receives the places that a
+  function uses. A path steps through fields, owned pointees, and
   elements, so memory reached through one `mut` parameter is disjoint from
   memory reached through another at every depth. When a returned view can
   borrow from two places, the partition merges their regions.
+- **A partition has three steps, and each place takes part in each step once.**
+  `divide` compares the places of one root with each other and gives cells that do
+  not overlap; places of two roots are never compared. `relate` joins two cells in a
+  disjoint set and compares nothing. `number_regions` goes over the cells once and
+  gives each class a number. A place keeps its cell, so its region is one lookup.
+- **Disjointness follows from the cells.** The cells are pairwise apart, and a
+  region is a set of cells, so two regions never overlap, whatever is joined.
+  `ssa.check` tests the regions of a draft the same way, one root at a time.
+- **A join takes the contents that a later step can use.** Its state starts from the
+  nearest common dominator of its predecessors. A region that has no contents there
+  and no later use is discarded at the end of each predecessor that defined it. The
+  number of parameters therefore does not grow with the memory that each arm of a
+  match uses by itself.
 - **`External` is a region.** Input and output, a panic, and divergence write
   its contents. No instruction carries an effect flag.
 - **One rule decides liveness.** A step is dead when nothing uses its outputs
@@ -572,6 +593,26 @@ The form decides what the types hold:
   function and returns that or an `ssa.Violation`. `optimize` stops at the first
   violation and reports the pass and the function as a `Defect`. The build then
   starts from the stored function again without that pass.
+
+## The body before threading
+
+An `emission.Body` has the same header, values, and blocks as SSA. Its steps are a
+type of their own, because a step before threading names places and one after it
+names contents:
+
+```text
+  q0 = p0..
+  q1 = s0
+  v5: i64 = load v4 at q0
+  store v6, v5 at q1
+  call c1 (v7 -> q1, v5) @1
+```
+
+- **Each distinct place stands once in the table of places,** and a step holds its
+  id. An access that names one place is an address and an id. An access of one of
+  several objects, which only inlining makes, holds a list behind an indirection.
+- **The analysis asks for the regions of a place once,** not for each step.
+  `OwnedRegions.overlapping` lists them for each id.
 
 ## Changes that keep a function well formed
 
