@@ -102,15 +102,9 @@ One pass over the graph will write `emission` directly. It replaces `procedure`,
   no effects. It requires `emission.accepts`: if the signature names memory behind a
   parameter, in an effect, an alias, or the source of a result, then the argument
   names memory too.
-- **An inferred footprint narrows the declared effects.** `thread` takes the
-  footprints of the callees. It cuts each declared effect down to the places that the
-  callee's footprint names, in the callee's own names, and then replaces them by the
-  places of the arguments. The access is the weaker of the declared and the inferred
-  one. A footprint records one access for a whole region, so a place that the callee
-  only reads is listed as written if the callee writes other memory of its region.
-  An effect that ends or creates memory stays as declared,
-  except a partial free of a callee that frees nothing. No address is analyzed to
-  find where an argument points.
+- **A call has the effects that its signature declares.** No fact about the body of a
+  callee enters the function that calls it, except by inlining the body. No address is
+  analyzed to find where an argument points.
 - **`finish` compares the body with its signature.** The two are written by
   different code. An access through a parameter's own place must lie inside a
   place whose declared access permits it, and otherwise `finish` returns
@@ -146,6 +140,10 @@ One pass over the graph will write `emission` directly. It replaces `procedure`,
   partition puts the memory and the owner of an `Adopt` into one region. After an
   `Adopt`, a use of the same name counts as well, until a step establishes the
   memory. No step therefore reads the empty contents of memory that has another name.
+- **Who adopts memory adopts what lies beneath it.** `relate_adopted` relates each
+  pointer in the adopted memory that the body uses to the same pointer in the owner.
+  Without that relation the memory behind it has no name of the caller, and the
+  return discards its contents.
 - **Each region is searched for such a name by itself.** `list_events` goes over the
   steps once and gives each region the steps that touch it. The search starts at the
   steps that end the region and visits only blocks from which its last access can be
@@ -305,8 +303,8 @@ layout, items stand in the operations, and a wide statement has no indirection.
 6. A search is untrusted and its checker is trusted. A pass returns an
    `ssa.Draft`, and only `ssa.check` constructs an `ssa.Function`. The register
    allocator returns a `Proposal`, and only `registers.check` constructs an
-   `Allocation`. A rejected result is replaced by a correct slower one and
-   reported as a `Defect`.
+   `Allocation`. A rejected result is a defect of the compiler, which crashes with
+   the function and the violation.
 
 ## Total compilation
 
@@ -470,8 +468,8 @@ type between the two layers is wrong, and the type is what changes.
 
 | Fact | Known in | Lost in | Reconstructed by |
 |---|---|---|---|
-| Which operation a check guards | `procedure` | `ssa` | The check patterns of `SimplifyExpressions` |
-| Proven ranges, orders, and disjointness | The prover | The prover's stored result | `SimplifyExpressions`, in part |
+| Which operation a check guards | `procedure` | `ssa` | Nothing |
+| Proven ranges, orders, and disjointness | The prover | The prover's stored result | Nothing |
 
 Each row is a defect to remove.
 
@@ -628,9 +626,9 @@ The form decides what the types hold:
 - **A rare and wide step is `indirect`.** A step is as large as its largest inline
   variant, which is `Store` with four ids.
 - **An optimization owns its function.** It moves the blocks into the new
-  function and returns that or an `ssa.Violation`. `optimize` stops at the first
-  violation and reports the pass and the function as a `Defect`. The build then
-  starts from the stored function again without that pass.
+  function and returns that or an `ssa.Violation`. `optimize` crashes with
+  the pass, the function, and the violation: a rejected result is a defect of the
+  pass, and a second way to compile the function would hide it.
 
 ## The body before threading
 
@@ -696,14 +694,31 @@ An optimization answers a cause of slow code, not a slow program.
    the six programs of the first measurements are never held out.
 3. A profitability decision uses the cost model: the target's costs, the number
    of live values, block frequency, and code size. A constant that a pass picks
-   for itself is a defect. The budgets of `UnrollLoops`, the three bounds of inlining, and the
-   free strides of `ReduceStrength` are such defects.
+   for itself is a defect. The three bounds of inlining are such defects.
 4. A legality decision uses no chosen number, except a search limit that can
    only keep code as it was.
 
 Executed instructions, counted by cause, are the evidence. Times only confirm it:
 the order of functions alone changes the time of a program by up to 9%, so a
 time is a median over random orders.
+
+Each pass removes something that a reader of the machine code would call bad:
+
+| Pass | Without it |
+|---|---|
+| `PromoteSlots` | Each local variable is stored and loaded at every use |
+| `SimplifyExpressions` | Constants are computed at run time, and a division by a power of two divides |
+| `ForwardLoads` | A field is loaded again right after it was loaded or stored |
+| `RemoveUnusedSteps` | The stores of values that nothing reads remain |
+| `HoistInvariants` | A loop loads the length and the buffer of its list in each iteration |
+| `SimplifyControlFlow` | An inlined body keeps its jumps and its branches on constants |
+
+These are not in the list, because the source or the generator already does the work:
+
+- **No range analysis.** A bound or an overflow that the prover discharged has no
+  check. A check that it did not discharge is one that the program asked for.
+- **No unrolling, no strength reduction of induction variables, no jump table formed
+  from branches.** A `match` is a `Switch` from the start.
 
 ## Proven facts in SSA
 
@@ -726,6 +741,19 @@ a parameter, needs no refinement.
 
 `DivisorOf` names the dividend because the quotient of the least integer by
 minus one traps on x86-64, and only the pair of operands excludes that case.
+
+A generator reads no refinement. `ssa.lower` turns a function into a
+`LoweredFunction`, whose steps cannot be a `Refine`, and keeps what a generator needs
+in another form:
+
+- **Each use names the refined value.** Values are numbered in the order of their
+  homes, so the operands of an operation come before it, through refinements as well.
+- **An operation that needs a claim is a step.** A division, a remainder, or a
+  conversion to an integer becomes `Compute` where its operands are first available,
+  because a generator may move any other pure operation above a branch. A constant
+  operand needs no claim, so its operation stays a pure one.
+- **`is_inbounds` states that an address does not wrap.** It holds for a constant
+  displacement within the extent of its base.
 
 Every operator names the type of its operands, and `meaning` defines its
 result. Arithmetic wraps, and a shift counts its amount modulo the width. An
@@ -775,7 +803,7 @@ therefore follow from one pass, and `ssa.check` rejects any other graph.
 `ssa.check` establishes that each value has one definition that dominates its
 uses, that types match, that guarded operands are proven, and that contents
 are linear. `Function.draft` states that every reference is in range, so a pass
-can index a checked function without `Panic`. `Function.homes` gives the point
+can index a checked function without `Panic`. `Function.homes` is a proof function that gives the point
 where each value becomes available. The theorem `uses_are_available` states for a
 block that the home of each scalar operand precedes its use in a step, a
 terminator, or an edge. A proof names it where it needs the fact, so the
