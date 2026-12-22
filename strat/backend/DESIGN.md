@@ -64,10 +64,11 @@ that it mentions, and `type_properties`.
 
 ## Generated functions
 
-Some functions of a program are declared nowhere: the entry of the program, a method of
-a provider as a table calls it, the same method under a lock, a function as the value of
-a function type, and a function that C calls. `describe_generated` writes each as an
-executable graph, with the operations that `description` uses for MIR.
+Some functions of a program are declared nowhere: the entry of the program, of a test,
+and of a group of tests, a method of a provider as a table calls it, the same method
+under a lock, a function as the value of a function type, and a function that C calls.
+`describe_generated` writes each as an executable graph, with the operations that
+`description` uses for MIR.
 
 - **`compile` knows no generated function.** It receives a graph and compiles it like any
   other. The copy, drop, comparison, or hash of a type is the exception: it is a
@@ -79,6 +80,38 @@ executable graph, with the operations that `description` uses for MIR.
   `lowering` compare each declaration with the interface of the function.
 - **The definition and the reference take a symbol from one function.** So
   `compilation_input` names routines, callbacks, and tables of methods for both.
+- **An entry creates the capabilities that nothing around it provides.** The entry of the
+  program, of a test, and of a step of a group take them from the system's providers and
+  drop those after the call (`describe_system_callee`).
+
+### Tests
+
+A group is the list of `test provide` functions around a test. The runner calls a test by
+its index and a group by its number: `Target.Test` and `Target.TestGroup` load the
+address from the table of tests.
+
+- **The entry of a test has the signature of a closure.** It receives evidence of the
+  capabilities that its group provides, so tests with other capabilities have one
+  calling convention.
+- **The entry of a group nests its providers.** The root calls the first provider with
+  lambda 0. Lambda `k` calls the next provider with lambda `k + 1`, the one after the
+  last provider calls the library's `serve_group`, and the last lambda calls a test by
+  its index.
+- **Evidence arrives through signatures.** The type of a provider's function parameter
+  lists what the provider gives and what is around it. A lambda therefore captures no
+  evidence, only the arguments that `serve_group` takes.
+- **A new test does not change its group.** The group knows tests only by index, so a
+  build compiles the test, its entry, and the table.
+
+### Constants without a value
+
+A constant whose value reaches a `todo` is a function that reports the `todo` where it is
+written. MIR ends a block before its first read of such a constant, and the graph ends
+that block with a call that does not return.
+
+An edit can turn a constant from data into this function or back. The symbol stays the
+same and is used differently, so the build compiles the readers of a turned constant
+again.
 
 ## The data of a program
 

@@ -17,13 +17,31 @@ use standard_library.libc
 use type_properties
 use workspace
 
-fn list_functions(listed: List[compilation.ListedName]) -> List[compilation.CodeRequest] {
-  listed.filter_map(fn(entry) {
-    match entry.named {
-      Function(function) => Some(compilation.CodeRequest.Body(copy function.instance))
+fn list_constants(names: List[specialization.Named]) -> List[identity.DefinitionId] {
+  names.filter_map(fn(named) {
+    match named {
+      Constant(constant) => Some(constant)
       _ => None
     }
   })
+}
+
+fn list_requests(listed: List[compilation.ListedName]) -> List[compilation.CodeRequest] {
+  var requests: List[compilation.CodeRequest] = []
+  var constants: Set[identity.DefinitionId] = []
+  for entry in listed {
+    if entry.named is Function(function) {
+      mut requests.push(compilation.CodeRequest.Body(copy function.instance))
+    }
+    var named = copy entry.names
+    mut named.push(copy entry.named)
+    for constant in list_constants(named) {
+      if mut constants.insert_new(constant) {
+        mut requests.push(compilation.CodeRequest.Constant(constant))
+      }
+    }
+  }
+  requests
 }
 
 fn load_bodies(
@@ -47,7 +65,7 @@ fn load_bodies(
     system,
     mut store,
     session,
-    list_functions(listed),
+    list_requests(listed),
     is_known: fn(_) { true },
   )?
   (own closure).check_except(core_definitions, type_facts, mut store, session, compiled: [])
@@ -69,18 +87,36 @@ fn describe_function(
   description.describe_function(core_definitions, type_facts, function, checked, system)
 }
 
+type DescribedEntry(description: description.Description, origin: Option[identity.DefinitionId])
+
 fn describe_constant(
   core_definitions: program.Program.Typed,
   type_facts: type_properties.Facts,
   evaluations: compilation.Evaluations,
   constant: identity.DefinitionId,
-) -> description.Description
+) -> DescribedEntry
   uses Panic, RunForever
 {
   match evaluations.outcomes.get(prover.Evaluation.ConstantValue(constant)) {
-    Some(Evaluated(value)) => description.describe_constant(core_definitions, type_facts, constant, value)
-    _ =>
-      Panic.crash("the native backend has no code yet for the unfinished constant ${core_definitions.show(constant)}")
+    Some(Evaluated(value)) => {
+      let described = description.describe_constant(core_definitions, type_facts, constant, value)
+      DescribedEntry(description: own described, origin: None)
+    }
+    Some(Unfinished(TodoReached(message, site))) => {
+      let described = description.describe_unfinished_constant(core_definitions, type_facts, message, site.node)
+      DescribedEntry(description: own described, origin: Some(site.definition))
+    }
+    _ => Panic.crash("compiler bug: the program lists ${core_definitions.show(constant)}, which has no value")
+  }
+}
+
+fn find_owner(generated: description.Generated) -> Option[identity.DefinitionId] {
+  match generated {
+    Adapter(function, ..) => Some(function.instance.definition)
+    ProviderEntry(provider, ..) => Some(provider.implementation)
+    LockedEntry(capability: owner, ..) | Callback(owner) | ProgramEntry(owner) | TestEntry(owner) => Some(owner)
+    TestGroup(providers) => copy providers.first()
+    Routine(..) | MethodTable(_) | ProviderTable(_) | LockedTable(_) => None
   }
 }
 
@@ -92,15 +128,21 @@ fn describe_entry(
   system: libc.System,
   goal: Goal,
   named: specialization.Named,
-) -> Option[description.Description]
+) -> Option[DescribedEntry]
   uses Panic, RunForever
 {
   let generated: description.Generated = match named {
     Part(..) => return None
-    Function(function) => return Some(describe_function(core_definitions, type_facts, bodies, system, function))
+    Function(function) => {
+      let described = describe_function(core_definitions, type_facts, bodies, system, function)
+      return Some(DescribedEntry(description: own described, origin: Some(function.instance.definition)))
+    }
     Constant(constant) => return Some(describe_constant(core_definitions, type_facts, evaluations, constant))
     TestTable => match goal {
-      Tests(selection) => return Some(selection.describe_table(core_definitions))
+      Tests(selection) => {
+        let table = selection.describe_table(core_definitions)
+        return Some(DescribedEntry(description: own table, origin: None))
+      }
       Program(_) => Panic.crash("compiler bug: a program without tests has a table of tests")
     }
     Routine as routine => copy routine
@@ -115,7 +157,8 @@ fn describe_entry(
     TestEntry as test_entry => copy test_entry
     TestGroup as test_group => copy test_group
   }
-  Some(description.describe_generated(core_definitions, type_facts, generated, system))
+  let described = description.describe_generated(core_definitions, type_facts, generated, system)
+  Some(DescribedEntry(description: own described, origin: find_owner(generated)))
 }
 
 type ProgramBaseline(code: database.CodeBaseline, main: identity.DefinitionId)
@@ -175,14 +218,31 @@ fn find_edit(
   }
 }
 
-fn find_origin(named: specialization.Named) -> Option[identity.DefinitionId] {
-  match named {
-    Function(function) | Adapter(function, ..) => Some(function.instance.definition)
-    ProviderEntry(provider, ..) => Some(provider.implementation)
-    LockedEntry(capability: origin, ..) | Callback(origin) | ProgramEntry(origin) | TestEntry(origin) => Some(origin)
-    TestGroup(providers) => copy providers.first()
-    _ => None
+fn decode_origin(entry: stored_program.StoredEntry) -> Result[Option[identity.DefinitionId], sqlite.Error] {
+  let Some(key) = entry.origins.first() else {
+    return Ok(None)
   }
+  match binary.decode[identity.DefinitionId](key.bytes) {
+    Ok(definition) => Ok(Some(definition))
+    Err(_) => Err(database.corrupt_row_error("Invalid origin in the stored program"))
+  }
+}
+
+type MovedEntry(origin: identity.DefinitionId, parts: List[PartSites])
+
+fn decode_moved(
+  entries: Map[stored_program.EntryKey, stored_program.StoredEntry],
+) -> Result[List[MovedEntry], sqlite.Error] {
+  var moved: List[MovedEntry] = []
+  for entry in entries.values() {
+    if decode_origin(entry)? is Some(origin) {
+      match binary.decode[List[PartSites]](entry.positions) {
+        Ok(parts) => mut moved.push(MovedEntry(origin, own parts))
+        Err(_) => return Err(database.corrupt_row_error("Invalid positions in the stored program"))
+      }
+    }
+  }
+  Ok(own moved)
 }
 
 fn render_moved(
@@ -191,24 +251,34 @@ fn render_moved(
   core_definitions: mut program.Program.Typed,
   type_facts: mut type_properties.Facts,
   file_table: mut locations.SourceMap,
-  moved: List[specialization.Named],
-  entries: Map[stored_program.EntryKey, stored_program.StoredEntry],
+  moved: List[MovedEntry],
 ) -> Result[List[object.Fragment], sqlite.Error]
   uses Panic, RunForever
 {
-  let definitions = moved.filter_map(find_origin).sorted_unique()
+  let definitions = moved.map(fn(entry) { entry.origin }).sorted_unique()
   workspace.load_root_definitions(mut store, session, definitions, mut core_definitions, mut type_facts)?
   workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, definitions)?
-  var fragments: List[object.Fragment] = []
-  for named in moved {
-    if find_origin(named) is Some(definition) && entries.get(encode_name(named)) is Some(entry) {
-      match binary.decode[List[PartSites]](entry.positions) {
-        Ok(parts) => mut fragments.append(render_positions(core_definitions, file_table, definition, parts))
-        Err(_) => return Err(database.corrupt_row_error("Invalid positions in the stored program"))
-      }
+  Ok(moved.flat_map(fn(entry) { render_positions(core_definitions, file_table, entry.origin, entry.parts) }))
+}
+
+fn find_readers_of_turned(
+  stored: mut stored_program.StoredProgram,
+  constants: List[identity.DefinitionId],
+  unfinished: Set[identity.DefinitionId],
+) -> Option[List[stored_program.EntryKey]]
+  uses RunForever
+{
+  let encode_constant = fn(constant: identity.DefinitionId) { encode_name(specialization.Named.Constant(constant)) }
+  let entries = mut stored.find_entries(constants.map(encode_constant))?
+  let turned = constants.filter(fn(constant) {
+    match entries.get(encode_constant(constant)) {
+      Some(entry) => entry.origins.is_empty() == unfinished.contains(constant)
+      None => false
     }
-  }
-  Ok(own fragments)
+  })
+  mut stored.find_edited(
+    stored_program.Edited(bodies: [], interfaces: turned.map(encode_definition), origins: []),
+  )
 }
 
 fn list_unknown_roots(
@@ -231,6 +301,7 @@ fn list_known(
 fn describe_stored(
   listed: compilation.ListedName,
   function: symbol.Symbol,
+  origin: Option[identity.DefinitionId],
   compiled: CompiledEntry,
 ) -> stored_program.StoredEntry {
   let bodies = match listed.named {
@@ -245,8 +316,8 @@ fn describe_stored(
     symbols: owned.map(fn(fragment) { fragment.symbol }),
     own bodies,
     interfaces: handed.sorted_unique().map(encode_definition),
-    origins: match find_origin(listed.named) {
-      Some(origin) => [encode_definition(origin)]
+    origins: match origin {
+      Some(definition) => [encode_definition(definition)]
       None => []
     },
     positions: binary.encode(compiled.sites),
@@ -300,7 +371,24 @@ public fn compile_program(
     let Some(known) = list_known(mut stored, roots) else {
       return Ok(None)
     }
+    let constants = list_constants(edited)
+    let evaluated = compilation.load_unknown_code(
+      mut core_definitions,
+      mut type_facts,
+      mut file_table,
+      mir.MirTable.default(),
+      mut evaluations,
+      system,
+      mut store,
+      session,
+      constants.map(fn(constant) { compilation.CodeRequest.Constant(constant) }),
+      is_known: fn(_) { true },
+    )?
+    let Some(readers) = find_readers_of_turned(mut stored, constants, evaluated.todo_constants) else {
+      return Ok(None)
+    }
     var selected = own edited
+    mut selected.append(decode_names(readers)?)
     mut selected.append(list_unknown_roots(roots, known))
     Edit(own selected, own moved)
   }
@@ -333,9 +421,10 @@ public fn compile_program(
   for entry in listed {
     let named = entry.named
     if describe_entry(core_definitions, type_facts, bodies, evaluations, system, goal, named) is Some(described) {
-      let compiled = compile(core_definitions, named, described)
-      mut written.insert(encode_name(named), describe_stored(entry, description.symbol_of(named), compiled))
-      if find_origin(named) is Some(definition) {
+      let compiled = compile(core_definitions, named, described.description)
+      let function = description.symbol_of(named)
+      mut written.insert(encode_name(named), describe_stored(entry, function, described.origin, compiled))
+      if described.origin is Some(definition) {
         mut placed.append(render_positions(core_definitions, file_table, definition, compiled.sites))
       }
       mut placed.append(own compiled.fragments)
@@ -356,7 +445,10 @@ public fn compile_program(
       return Ok(None)
     }
     mut placed.append(
-      render_moved(mut store, session, mut core_definitions, mut type_facts, mut file_table, moved, moved_entries)?,
+      render_moved(
+        mut store, session, mut core_definitions, mut type_facts, mut file_table,
+        decode_moved(moved_entries)?,
+      )?,
     )
     removed = list_removed(replaced, placed)
   }
