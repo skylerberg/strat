@@ -591,7 +591,7 @@ test "records, tuple types, and invariants" {
 Methods are named `Type.method` in the type's module. A method taking `self`,
 `mut self`, or `own self` is called with dot syntax (`frame.area()`) or
 qualified (`Rectangle.area(frame)`). A method without `self` is an associated
-function such as `Rectangle.square(10)`. Each method on a type has a unique name.
+function such as `Rectangle.square(10)`. Methods and member constants share one namespace on their type.
 
 ```strat
 use standard.numbers.integers
@@ -1265,12 +1265,12 @@ test "custom and narrowing capability" {
   `strat.toml` is the package's root module (`geometry`), and subdirectories
   extend the path (`geometry.measure`). Multi-part package names work the same
   way (`acme.geometry.measure`).
-- **Imports (`use`):** `use geometry.measure` imports the module (never
-  individual names), and calls stay qualified (`measure.manhattan`). All paths
-  start from a package name, with no relative imports or aliases; full paths
-  also work without `use`. Importing two modules with the same final segment is
-  an error, local variables shadow imported module names, and modules within a
-  package may import cyclically.
+- **Imports (`use`)** apply to one file. `use geometry.measure` introduces
+  `measure` as a module name. `use geometry.measure as distance` introduces
+  `distance` instead. In `distance.manhattan()`, the import takes precedence
+  over a module-level value named `distance`. A bare `distance()` still calls
+  the function. Local variables shadow imports. Two imports in one file
+  cannot introduce the same name. Modules in a package may import cyclically.
 - **Prelude:** built-in types, `Option`, `Result`, `List`, `Map`, `Set`,
   `String`, `ExitCode`, core bounds (`Equal`, `Ordered`, `Hash`,
   `Copyable`, `Plain`), and standard capabilities are always
