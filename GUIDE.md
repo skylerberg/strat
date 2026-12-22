@@ -313,8 +313,7 @@ can require `Plain` or `Copyable` when it needs to copy a value.
 
 The prefix in `copy item.name` copies the field. Use `(copy item).name` to
 copy the record first. A call such as `copy(item)` with no intervening space
-calls a function named `copy`. The compiler still accepts the implicit
-`.copy()` method during the bootstrap transition.
+calls a function named `copy`.
 
 Use `==` and `!=` for equality. Use `Ordered.compare(a, b)` for three-way
 comparison, `Ordered.min(a, b)`, `Ordered.max(a, b)`, and
@@ -1098,9 +1097,6 @@ evaluates the implementation once and borrows it once. Separate groups with
 commas. Only the selected implementations determine the required access and
 the capabilities the enclosing scope must supply through their `uses` clauses.
 Implementing `Tasks` on the same type does not grant a method access to `Tasks`.
-
-The compiler still accepts `provide clock { body }` during the transition.
-This form selects every capability implemented by the value.
 
 A `provide` block holds each implementation for the entire block. A named
 implementation is borrowed for reading, `mut` borrows it exclusively, and
