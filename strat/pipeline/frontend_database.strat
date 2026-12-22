@@ -151,28 +151,6 @@ type ProjectFileEntry(
   source_hash: List[UInt8],
 )
 
-internal type Prepared(
-  symbol_table: resolve.SymbolTable,
-  package_graph: visibility.PackageGraph,
-  file_table: parsed.Files,
-  declaration_table: names.DeclarationTable,
-  package_grants: List[checking.PackageGrantEntry],
-  session: workspace.DatabaseSession,
-  synced_ids: List[UInt64],
-  pending: List[identity.DefinitionId],
-)
-
-internal type CheckedStages(
-  resolutions: resolve.ResolutionTable,
-  checked: Map[identity.DefinitionId, Set[identity.DefinitionId]],
-  definitions: program.Program,
-)
-
-internal type Ready(
-  stages: CheckedStages,
-  inputs: List[SignatureInputs],
-)
-
 fn write_grants(encoder: mut binary.Encoder, capabilities: List[grant.Capability]) {
   var ordered = copy capabilities
   mut ordered.sort_unique()
@@ -570,7 +548,7 @@ internal fn prepare_and_sync_frontend(
   store: mut database.Store,
   database_context: pipeline.DatabaseContext,
   report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> Result[(Prepared, program.Program), pipeline.Failure]
+) -> Result[(pipeline.AnalyzedSources, List[identity.DefinitionId]), pipeline.Failure]
   uses Panic, RunForever, generic Granted
 {
   let package_graph = frontend.make_package_graph(all_packages)
@@ -590,7 +568,6 @@ internal fn prepare_and_sync_frontend(
   var file_table = parsed.Files.default()
   var declaration_table = names.DeclarationTable.create()
 
-  var package_grants: List[checking.PackageGrantEntry] = []
   var updates: List[database.PackageUpdate] = []
   var rejection: Option[List[workspace.Reported]] = None
   var unparsed_sources: List[workspace.SourceFile] = []
@@ -602,33 +579,6 @@ internal fn prepare_and_sync_frontend(
   )
 
   for package in own active_packages {
-    for dependency in package.dependencies {
-      match dependency {
-        Runtime(package: dep_package, capabilities, test_capabilities) => {
-          mut package_grants.push(
-            checking.PackageGrantEntry(
-              package: copy package.name,
-              dependency: copy dep_package,
-              capabilities: copy capabilities,
-              test_only: false,
-              test_capabilities: copy test_capabilities,
-            ),
-          )
-        }
-        TestOnly(package: dep_package, capabilities) => {
-          mut package_grants.push(
-            checking.PackageGrantEntry(
-              package: copy package.name,
-              dependency: copy dep_package,
-              capabilities: [],
-              test_only: true,
-              test_capabilities: copy capabilities,
-            ),
-          )
-        }
-      }
-    }
-
     mut packages.insert(copy package.name, own package)
   }
   var grouped_components: List[List[project.Package]] = List.with_capacity(components.length())
@@ -934,17 +884,11 @@ internal fn prepare_and_sync_frontend(
     }
     for id in pending { mut definitions.definitions.remove(id) }
   }
-  let prepared = Prepared(
-    own symbol_table,
-    own package_graph,
-    own file_table,
-    own declaration_table,
-    own package_grants,
-    own session,
-    own synced_ids,
-    own pending,
+  let analysis = pipeline.AnalyzedSources(
+    own symbol_table, own package_graph, own file_table, own declaration_table,
+    resolutions: resolve.ResolutionTable.empty(), own definitions, own session,
   )
-  Ok((own prepared, own definitions))
+  Ok((own analysis, own pending))
 }
 
 type TypeReferences(definitions: Set[identity.DefinitionId])
@@ -953,7 +897,7 @@ fn TypeReferences.default() -> TypeReferences {
   TypeReferences(definitions: Set.default())
 }
 
-internal fn body_dependencies(
+fn body_dependencies(
   definitions: program.Program, definition: core.Definition,
 ) -> Set[identity.DefinitionId] uses Panic {
   var references = TypeReferences.default()
@@ -1054,7 +998,10 @@ fn TypeReferences.collect_interface(mut self, definition_interface: interface_ta
       }
       mut self.collect_signature(signature)
     }
-    Test(signature, ..) => mut self.collect_signature(signature)
+    Test(signature, providers) => {
+      mut self.collect_signature(signature)
+      for provider in providers { mut self.definitions.insert(provider) }
+    }
     Type as type_interface => {
       mut self.collect_generics(type_interface.generics)
       match type_interface.shape {
@@ -1077,21 +1024,6 @@ fn TypeReferences.collect_interface(mut self, definition_interface: interface_ta
   }
 }
 
-fn TypeReferences.collect_signature_inputs(
-  mut self,
-  annotations: elaborator.PendingDefinition,
-  signature: interface_table.Interface,
-) {
-  mut self.collect_applications(annotations.applications)
-  for entry in annotations.written_capabilities {
-    mut self.visit_capability(entry.value)
-  }
-  mut self.collect_interface(signature)
-  if annotations.self_type is Some(self_type) {
-    mut self.collect_type(self_type)
-  }
-}
-
 fn TypeReferences.collect_equality(mut self, definition_id: identity.DefinitionId) {
   if identity.is_well_known(well_known.Item.Map, definition_id) {
     mut self.definitions.insert(identity.make_well_known_method_id(well_known.Method.MapHasEqualEntries))
@@ -1101,70 +1033,91 @@ fn TypeReferences.collect_equality(mut self, definition_id: identity.DefinitionI
   }
 }
 
-type SignatureInputs(
-  definition_id: identity.DefinitionId,
-  interface_hash: List[UInt8],
-  dependencies: Set[identity.DefinitionId],
-)
+fn signature_dependencies(
+  interfaces: interface_table.Interfaces,
+  declaration_table: names.DeclarationTable,
+  signature: interface_table.Interface,
+  resolution: resolve.ResolvedDefinition,
+  validated: own validation.ValidatedSignature,
+) -> Set[identity.DefinitionId]
+  uses Panic, RunForever
+{
+  let annotations = validated.annotations
+  let definition_id = annotations.definition_id
+  let declaration = declaration_table.read_declaration(definition_id)
+  var references = TypeReferences(own validated.dependencies)
+  mut references.collect_applications(annotations.applications)
+  for entry in annotations.written_capabilities {
+    mut references.visit_capability(entry.value)
+  }
+  if annotations.self_type is Some(self_type) { mut references.collect_type(self_type) }
+  mut references.collect_interface(signature)
+  mut references.collect_equality(definition_id)
+  var dependencies = own references.definitions
+  if declaration.container() is Some(container) { mut dependencies.insert(container) }
+  if signature is Function(signature: provider, kind: TestProvider(..)) {
+    for id in checking.list_test_provider_chain(interfaces, declaration_table, declaration.module_path, provider.uses) {
+      mut dependencies.insert(id)
+    }
+  }
+  if declaration.item_path.is_entry_point() || declaration.item_path is Test(..) | TestProvide(..) {
+    if interfaces.find_signature(definition_id) is Some(entry) {
+      for usage in types.list_uses(entry.uses) {
+        if usage.base is Capability(id) && interfaces.find_capability(id) is Some(capability)
+          && capability.system_provider is Some(provider) {
+          mut dependencies.insert(provider.implementation)
+          if provider.constructor is Some(constructor) { mut dependencies.insert(constructor) }
+        }
+      }
+    }
+  }
+  for id in resolution.signature_dependencies { mut dependencies.insert(id) }
+  mut dependencies.retain(fn(id) { id != definition_id && declaration_table.has_definition(id) })
+  own dependencies
+}
 
-fn signature_inputs(
+fn encode_core(
+  session: workspace.DatabaseSession,
   interfaces: interface_table.Interfaces,
   resolutions: resolve.ResolutionTable,
   declaration_table: names.DeclarationTable,
+  definitions: program.Program,
+  monitor_dependencies: Map[identity.DefinitionId, Set[identity.DefinitionId]],
   validated: own List[validation.ValidatedSignature],
-) -> List[SignatureInputs]
+) -> Result[List[database.CoreWrite], sqlite.Error]
   uses Panic, RunForever
 {
-  var inputs: List[SignatureInputs] = List.with_capacity(validated.length())
+  var writes: List[database.CoreWrite] = List.with_capacity(validated.length())
   for item in own validated {
     let definition_id = item.annotations.definition_id
+    let Some(definition) = definitions.find_definition(definition_id) else {
+      return Err(database.corrupt_row_error("Missing Core for ${definition_id.to_string()}"))
+    }
+    let Some(package_id) = session.find_declaration_package_id(definitions, definition_id) else {
+      return Err(database.corrupt_row_error("Missing package for inferred definition ${definition_id.to_string()}"))
+    }
     let signature = interfaces.entries[definition_id]
-    var references = TypeReferences(own item.dependencies)
-    mut references.collect_signature_inputs(item.annotations, signature)
-    mut references.collect_equality(definition_id)
-    var dependency_targets = own references.definitions
-    let declaration = declaration_table.read_declaration(definition_id)
-    if declaration.container() is Some(container_id) && container_id != definition_id {
-      mut dependency_targets.insert(container_id)
+    let resolution = resolutions.read(definition_id)
+    var signature_inputs = signature_dependencies(interfaces, declaration_table, signature, resolution, own item)
+    var references = body_dependencies(definitions, definition)
+    for dependency in resolution.body_dependencies {
+      if declaration_table.has_definition(dependency) { mut references.insert(dependency) }
     }
-    match signature {
-      Test(providers, ..) => for provider in providers { mut dependency_targets.insert(provider) }
-      Function(signature, kind: TestProvider(..)) => {
-        for provider_id in checking.list_test_provider_chain(
-          interfaces, declaration_table,
-          declaration.module_path,
-          signature.uses,
-        ) {
-          if provider_id != definition_id {
-            mut dependency_targets.insert(provider_id)
-          }
-        }
-      }
-      _ => Unit
+    if monitor_dependencies.get(definition_id) is Some(monitors) {
+      for dependency in monitors { mut references.insert(dependency) }
     }
-
-    if declaration.item_path.is_entry_point() || declaration.item_path is Test(..) | TestProvide(..) {
-      if interfaces.find_signature(definition_id) is Some(entry) {
-        for usage in types.list_uses(entry.uses) {
-          if usage.base is Capability(id) && interfaces.find_capability(id) is Some(capability)
-            && capability.system_provider is Some(provider) {
-            mut dependency_targets.insert(provider.implementation)
-            if provider.constructor is Some(constructor) { mut dependency_targets.insert(constructor) }
-          }
-        }
-      }
+    mut references.remove(definition_id)
+    if definition is Type(..) {
+      for reference in references { mut signature_inputs.insert(reference) }
     }
-    for input in resolutions.read(definition_id).signature_dependencies {
-      mut dependency_targets.insert(input)
-    }
-    mut dependency_targets.retain(fn(id) { id != definition_id && declaration_table.has_definition(id) })
-    mut inputs.push(SignatureInputs(
-      definition_id,
+    mut writes.push(database.CoreWrite(
+      package_id, definition_id,
+      definition: binary.encode(definition),
       interface_hash: workspace.sha256_bytes(binary.encode(signature)),
-      dependencies: own dependency_targets,
+      own signature_inputs, own references,
     ))
   }
-  own inputs
+  Ok(own writes)
 }
 
 fn render_interface_failure(
@@ -1197,7 +1150,8 @@ fn render_interface_failure(
   pipeline.Failure.Rejected(errors: workspace.render_errors(file_table.sources, own reported), definitions: own ids)
 }
 
-internal fn run_resolve_and_interfaces_in_database(
+internal fn check_pending(
+  all_packages: List[project.Package],
   pending: List[identity.DefinitionId],
   store: mut database.Store,
   session: workspace.DatabaseSession,
@@ -1205,29 +1159,22 @@ internal fn run_resolve_and_interfaces_in_database(
   package_graph: visibility.PackageGraph,
   file_table: mut parsed.Files,
   declaration_table: names.DeclarationTable,
-  stored: own program.Program,
-  package_grants: List[checking.PackageGrantEntry],
+  resolutions: mut resolve.ResolutionTable,
+  definitions: mut program.Program,
   report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> Result[Ready, pipeline.Failure]
+) -> Result[Unit, pipeline.Failure]
   uses Panic, RunForever, generic Granted
 {
-  var definitions = own stored
   if pending.is_empty() {
     report_progress(workspace.Progress.Step(activity: "resolving names", completed: 0, total: 0, stored: None))
     report_progress(workspace.Progress.Step(activity: "elaborating interfaces", completed: 0, total: 0, stored: None))
-    return Ok(Ready(
-      stages: CheckedStages(
-        resolutions: resolve.ResolutionTable.empty(),
-        checked: [:],
-        own definitions,
-      ),
-      inputs: [],
-    ))
+    report_progress(workspace.Progress.Step(activity: "checking bodies", completed: 0, total: 0, stored: None))
+    report_progress(workspace.Progress.StageEnded)
+    return Ok(Unit)
   }
   load_pending_syntax(
     mut store, session, mut file_table, pending, package_graph, declaration_table,
   ).map_error(fn(error) { pipeline.Failure.Store(own error) })?
-  var resolutions = resolve.ResolutionTable.empty()
   if resolve.resolve_into(
     mut resolutions, symbol_table, package_graph, file_table, declaration_table, pending,
     report_progress: fn(activity, completed, total) {
@@ -1244,14 +1191,7 @@ internal fn run_resolve_and_interfaces_in_database(
       definitions: failures.map(fn(failure) { failure.definition_id }),
     ))
   }
-  var grants = checking.Grants.empty()
-  for grant in package_grants {
-    let resolved = resolve.resolve_grant(
-      symbol_table, package_graph, declaration_table, grant.package, grant.capabilities,
-      grant.test_only, grant.test_capabilities,
-    )
-    mut grants.insert_grant(grant.package, grant.dependency, own resolved)
-  }
+  let grants = frontend.resolve_grants(all_packages, session.package_ids, symbol_table, package_graph, declaration_table)
   var interfaces = interface_table.from_program(definitions)
   let fresh = match elaborator.build_interfaces_into(
     mut interfaces, file_table, declaration_table, resolutions, definition_ids: pending,
@@ -1262,7 +1202,7 @@ internal fn run_resolve_and_interfaces_in_database(
     Ok(items) => own items
     Err(failures) => return Err(render_interface_failure(mut store, session, mut file_table, declaration_table, failures, report_progress))
   }
-  var checked: Map[identity.DefinitionId, Set[identity.DefinitionId]] = [:]
+  var monitor_dependencies: Map[identity.DefinitionId, Set[identity.DefinitionId]] = [:]
   var invariants: List[view elaborator.PendingDefinition] = []
   var bodies: List[view elaborator.PendingDefinition] = List.with_capacity(fresh.length())
   for item in fresh {
@@ -1277,7 +1217,7 @@ internal fn run_resolve_and_interfaces_in_database(
   if !invariants.is_empty() {
     report_progress(workspace.Progress.Activity(text: "checking type invariants"))
     inference.check_bodies(
-      interfaces, mut checked, grants, package_graph, file_table, declaration_table, resolutions,
+      interfaces, mut monitor_dependencies, grants, package_graph, file_table, declaration_table, resolutions,
       mut definitions, invariants,
       report_progress: fn(progress) { if progress is StageEnded { report_progress(progress) } },
     )?
@@ -1299,12 +1239,18 @@ internal fn run_resolve_and_interfaces_in_database(
     Ok(inputs) => own inputs
   }
   inference.check_bodies(
-    interfaces, mut checked, grants, package_graph, file_table, declaration_table, resolutions,
+    interfaces, mut monitor_dependencies, grants, package_graph, file_table, declaration_table, resolutions,
     mut definitions, bodies, report_progress,
   )?
-  let inputs = signature_inputs(interfaces, resolutions, declaration_table, own validated)
-  Ok(Ready(
-    stages: CheckedStages(own resolutions, own checked, own definitions),
-    own inputs,
-  ))
+  report_progress(workspace.Progress.Activity(text: "encoding core"))
+  let writes = encode_core(
+    session, interfaces, resolutions, declaration_table, definitions, monitor_dependencies, own validated,
+  ).map_error(fn(error) { pipeline.Failure.Store(own error) })?
+  report_progress(workspace.Progress.StageEnded)
+  if !writes.is_empty() {
+    report_progress(workspace.Progress.Activity(text: "storing core"))
+    mut store.write_core(writes).map_error(fn(error) { pipeline.Failure.Store(own error) })?
+    report_progress(workspace.Progress.StageEnded)
+  }
+  Ok(Unit)
 }
