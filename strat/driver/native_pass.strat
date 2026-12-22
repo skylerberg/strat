@@ -2,7 +2,6 @@ use backend.arm64
 use backend.build
 use backend.image
 use backend.image_file
-use backend.instances
 use backend.registers
 use backend.routines
 use backend.store
@@ -13,8 +12,6 @@ use compilation
 use core.identity
 use core.program
 use database
-use diagnostics.locations
-use mir.mir
 use native_compilation
 use standard.environment
 use standard.files
@@ -115,9 +112,9 @@ fn describe_build_error(
       reached.map(fn(entry) { describe_unevaluated_constant(definitions, constants, entry.constant) })
     FailedLowering(units) => units.map(fn(unit) { "the compiler cannot generate code for `${unit.name}`" })
     Storing(_) => ["the compiler cannot use its artifact store"]
-    Unrecoverable(_) => ["the artifact store lost a result while the compiler used it"]
+    EvictedCode(_) => ["the artifact store lost a result while the compiler used it"]
     InvalidLowering(..) | Allocating(..) => ["the compiler generated invalid code"]
-    UnloadedCode(_) => ["the code database lacks code that the program reaches"]
+    MissingCode(units) => units.map(fn(unit) { "the code database lacks the code of `${unit}`" })
     DamagedProgram => ["the stored state of the program is damaged"]
   }
 }
@@ -135,7 +132,6 @@ fn report_native_errors(messages: List[String])
 fn list_native_refusals(
   core_definitions: mut program.Program.Typed,
   type_facts: mut type_properties.Facts,
-  file_table: mut locations.SourceMap,
   code_database: mut database.Store,
   session: workspace.DatabaseSession,
   trace: build.ProgramTrace,
@@ -146,7 +142,6 @@ fn list_native_refusals(
   let located = native_compilation.locate_trace(
     mut core_definitions,
     mut type_facts,
-    mut file_table,
     mut code_database,
     session,
     trace,
@@ -157,16 +152,13 @@ fn list_native_refusals(
 fn compile_natively(
   core_definitions: mut program.Program.Typed,
   type_facts: mut type_properties.Facts,
-  file_table: mut locations.SourceMap,
-  mir_table: mir.MirTable,
-  evaluations: mut compilation.Evaluations,
   code_database: mut database.Store,
   session: workspace.DatabaseSession,
   artifacts: mut store.SqliteArtifacts,
   main: identity.DefinitionId,
   proof_graph: compilation.ProofGraph,
   configuration: build.Configuration,
-  linked: mut build.LinkedProgram,
+  state: mut build.ProgramState,
   previous: Option[List[UInt8]],
 ) -> Result[stored_program.Compilation, NativeFailure]
   uses Panic, RunForever, Tasks
@@ -178,20 +170,17 @@ fn compile_natively(
     native_compilation.compile_program(
       mut core_definitions,
       mut type_facts,
-      mut file_table,
-      mir_table,
-      mut evaluations,
-      mut code_database,
+        mut code_database,
       session,
-      roots: [instances.Instance.ProgramEntry(main)],
+      roots: [build.Root.Main(main)],
       changes,
-      mut linked,
+      mut state,
       configuration,
     )
   }
   let traced: Option[build.ProgramTrace] = match outcome {
     Ok(_) => Some(
-      linked.trace().map_error(fn(error) {
+      state.trace().map_error(fn(error) {
         NativeFailure.Uncompiled(native_compilation.CompilationError.Unbuilt(copy error))
       })?,
     )
@@ -202,8 +191,7 @@ fn compile_natively(
     let refusals = list_native_refusals(
       mut core_definitions,
       mut type_facts,
-      mut file_table,
-      mut code_database,
+        mut code_database,
       session,
       trace,
       proof_graph,
@@ -214,7 +202,7 @@ fn compile_natively(
   }
   match own outcome {
     Ok(compiled) =>
-      Ok(stored_program.Compilation(change: copy compiled.change, defects: copy compiled.defects, own baseline))
+      Ok(stored_program.Compilation(change: own compiled.change, defects: own compiled.defects, own baseline))
     Err(error) => Err(NativeFailure.Uncompiled(own error))
   }
 }
@@ -233,6 +221,14 @@ fn describe_publish_error(program_path: files.Path, error: stored_program.Publis
     FailedStage(_) => "cannot write ${format.path(program_path)}"
     FailedEncoding(_) => "the compiler cannot store the state of the program"
     FailedLink(_) => "the compiler cannot link the program"
+  }
+}
+
+fn list_unevaluated(failure: stored_program.BuildFailure[NativeFailure]) -> List[identity.DefinitionId] {
+  match failure {
+    Uncompiled(Uncompiled(Unbuilt(UnevaluatedConstants(constants, ..)))) =>
+      constants.map(fn(reached) { reached.constant })
+    _ => []
   }
 }
 
@@ -271,9 +267,6 @@ fn build_main_natively(
   compiler_version: String,
   core_definitions: mut program.Program.Typed,
   type_facts: mut type_properties.Facts,
-  file_table: mut locations.SourceMap,
-  mir_table: mir.MirTable,
-  evaluations: mut compilation.Evaluations,
   code_database: mut database.Store,
   session: workspace.DatabaseSession,
   main: identity.DefinitionId,
@@ -315,23 +308,17 @@ fn build_main_natively(
     image.describe_addresses(format),
     entry: routines.routine_symbol(routines.Routine.StartProgram),
     configuration.compiler,
-    compile: fn(
-      linked,
-      previous,
-    ) modifies core_definitions, type_facts, file_table, evaluations, code_database, artifacts {
+    compile: fn(state, previous) modifies core_definitions, type_facts, code_database, artifacts {
       let compiled: Result[stored_program.Compilation, NativeFailure] = compile_natively(
         mut core_definitions,
         mut type_facts,
-        mut file_table,
-        mir_table,
-        mut evaluations,
-        mut code_database,
+                mut code_database,
         session,
         mut artifacts,
         main,
         proof_graph,
         configuration,
-        mut linked,
+        mut state,
         previous,
       )
       (own compiled).map_error[stored_program.CompilationFailure[NativeFailure]](classify_native_failure)
@@ -349,8 +336,18 @@ fn build_main_natively(
       Ok(Unit)
     }
     Err(failure) => {
-      let known_evaluations = copy evaluations
-      let constants = own known_evaluations.into_constants(core_definitions)
+      let evaluated = native_compilation.evaluate_constants(
+        mut core_definitions,
+        mut type_facts,
+        system,
+        mut code_database,
+        session,
+        list_unevaluated(failure),
+      )
+      let constants = match own evaluated {
+        Ok(evaluated_constants) => own evaluated_constants
+        Err(error) => return Err(report_database_error(error))
+      }
       Err(report_build_failure(core_definitions, constants, program_path, failure))
     }
   }
