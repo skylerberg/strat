@@ -13,40 +13,55 @@ public type ImageFileError =
   | NotPatchable
   | ReplacedMeanwhile
 
-type Unpublished(temporary: files.Path, executable: files.Path)
+public opaque type StagedImage =
+  | Unchanged(stamp: image.Digest)
+  | Staged(stamp: image.Digest, temporary: files.Path, executable: files.Path)
 
-public opaque type StagedImage(stamp: image.Digest, unpublished: Option[Unpublished])
-
-public fn StagedImage.stamp(self) -> image.Digest {
-  self.stamp
-}
-
-public fn StagedImage.publish(self) -> Result[Unit, SystemError]
-  uses FileWrite
+public fn StagedImage.stamp(self) -> image.Digest
+  cost time O(1)
+  cost allocations == 0
 {
-  match self.unpublished {
-    Some(staged) => FileWrite.rename(staged.temporary, to: staged.executable)
-    None => Ok(Unit)
+  match self {
+    Unchanged(stamp) | Staged(stamp, ..) => stamp
   }
 }
 
-public fn StagedImage.discard(self) -> Result[Unit, SystemError]
+public fn StagedImage.publish(own self) -> Result[Unit, SystemError]
   uses FileWrite
 {
-  match self.unpublished {
-    Some(staged) => FileWrite.remove(staged.temporary)
-    None => Ok(Unit)
+  match own self {
+    Staged(temporary, executable, ..) => match FileWrite.rename(temporary, to: executable) {
+      Ok(_) => Ok(Unit)
+      Err(error) => {
+        let _ = FileWrite.remove(temporary)
+        Err(error)
+      }
+    }
+    Unchanged(_) => Ok(Unit)
   }
 }
 
-fn accept_access[Value](outcome: own Result[Value, SystemError]) -> Result[Value, ImageFileError] {
+public fn StagedImage.discard(own self) -> Result[Unit, SystemError]
+  uses FileWrite
+{
+  match own self {
+    Staged(temporary, ..) => FileWrite.remove(temporary)
+    Unchanged(_) => Ok(Unit)
+  }
+}
+
+fn accept_access[Value](outcome: own Result[Value, SystemError]) -> Result[Value, ImageFileError]
+  cost time O(1)
+{
   match own outcome {
     Ok(value) => Ok(own value)
     Err(error) => Err(ImageFileError.FailedAccess(error))
   }
 }
 
-fn accept_rendering[Value](outcome: own Result[Value, image.RenderError]) -> Result[Value, ImageFileError] {
+fn accept_rendering[Value](outcome: own Result[Value, image.RenderError]) -> Result[Value, ImageFileError]
+  cost time O(1)
+{
   match own outcome {
     Ok(value) => Ok(own value)
     Err(error) => Err(ImageFileError.FailedRendering(own error))
@@ -150,7 +165,8 @@ fn patch_image(temporary: files.Path, writes: List[image.Write]) -> Result[Unit,
   let outcome = write_ranges(mut file, writes)
   let closed = own file.close()
   outcome?
-  closed
+  closed?
+  FileWrite.set_permissions(temporary, files.Permissions.from_mode(0o755))
 }
 
 fn write_image(temporary: files.Path, bytes: List[UInt8]) -> Result[Unit, SystemError]
@@ -172,8 +188,7 @@ fn stage(
 {
   let temporary = accept_access(name_temporary(executable))?
   match write(temporary) {
-    Ok(stamp) =>
-      Ok(StagedImage(stamp, unpublished: Some(Unpublished(temporary: copy temporary, executable: copy executable))))
+    Ok(stamp) => Ok(StagedImage.Staged(stamp, temporary: copy temporary, executable: copy executable))
     Err(error) => {
       let _ = FileWrite.remove(temporary)
       Err(copy error)
@@ -188,11 +203,10 @@ public fn stage_image(
 ) -> Result[StagedImage, ImageFileError]
   uses FileWrite, Handles, Random
 {
-  let bytes = accept_rendering(image.render(format, contents))?
-  let header = image.read_header(bytes).ok_or(ImageFileError.NotPatchable)?
+  let rendered = accept_rendering(image.render(format, contents))?
   stage(executable, write: fn(temporary) {
-    accept_access(write_image(temporary, bytes))?
-    Ok(header.stamp)
+    accept_access(write_image(temporary, rendered.bytes))?
+    Ok(rendered.stamp)
   })
 }
 
@@ -213,22 +227,47 @@ fn plan_patch(
   Ok(PlannedPatch(stamp: header.stamp, plan: accept_rendering((own opened).plan(regions, update))?))
 }
 
+fn read_range_list(
+  reader: mut files.FileReader,
+  ranges: List[image.ByteRange],
+) -> Result[List[List[UInt8]], ImageFileError]
+  uses Handles
+{
+  var contents: List[List[UInt8]] = List.with_capacity(ranges.length())
+  for range in ranges {
+    mut contents.push(accept_access(read_range(mut reader, range))?)
+  }
+  Ok(own contents)
+}
+
+fn read_optional_range(
+  reader: mut files.FileReader,
+  range: Option[image.ByteRange],
+) -> Result[Option[List[UInt8]], ImageFileError]
+  uses Handles
+{
+  match range {
+    Some(present) => Ok(Some(accept_access(read_range(mut reader, present))?))
+    None => Ok(None)
+  }
+}
+
 fn read_ranges(
   reader: mut files.FileReader,
   stamp: image.Digest,
-  ranges: List[image.ByteRange],
-) -> Result[List[List[UInt8]], ImageFileError]
+  ranges: image.PatchRanges,
+) -> Result[image.PatchContents, ImageFileError]
   uses Handles
 {
   let header = accept_access(read_image_header(mut reader))?
   if !(header is Some(present) && present.stamp == stamp) {
     return Err(ImageFileError.ReplacedMeanwhile)
   }
-  var contents: List[List[UInt8]] = List.with_capacity(ranges.length())
-  for range in ranges {
-    mut contents.push(accept_access(read_range(mut reader, range))?)
-  }
-  Ok(own contents)
+  let symbols = read_range_list(mut reader, ranges.symbols)?
+  let fixups = read_optional_range(mut reader, ranges.fixups)?
+  let hashes = read_optional_range(mut reader, ranges.hashes)?
+  let pages = read_range_list(mut reader, ranges.pages)?
+  Ok(image.PatchContents(own symbols, own fixups, own hashes, own pages))
 }
 
 fn write_revision(
@@ -263,7 +302,7 @@ public fn stage_patch(
   let planned = outcome?
   closed?
   let Some(plan) = planned.plan else {
-    return Ok(StagedImage(stamp: planned.stamp, unpublished: None))
+    return Ok(StagedImage.Unchanged(stamp: planned.stamp))
   }
   stage(executable, write: fn(temporary) {
     clone(executable, temporary)?
@@ -271,7 +310,9 @@ public fn stage_patch(
   })
 }
 
-fn choose_clone_option(system: environment.OperatingSystem) -> Option[String] {
+fn choose_clone_option(system: environment.OperatingSystem) -> Option[String]
+  cost time O(1)
+{
   match system {
     MacOs => Some("-c")
     Linux => Some("--reflink=auto")
@@ -279,20 +320,33 @@ fn choose_clone_option(system: environment.OperatingSystem) -> Option[String] {
   }
 }
 
+fn run_copy(from: String, to: String, option: Option[String]) -> Result[processes.Output, ImageFileError]
+  uses Processes
+{
+  var command = processes.Command.new("/bin/cp").argument("-p")
+  if option is Some(flag) {
+    command = own command.argument(flag)
+  }
+  command = own command.arguments(["--", copy from, copy to]).error_output(processes.Redirect.Capture)
+  accept_access(Processes.run(command))
+}
+
 public fn clone_file(from: files.Path, to: files.Path) -> Result[Unit, ImageFileError]
   uses Environment, Processes
 {
   let source = from.text().ok_or(ImageFileError.FailedAccess(SystemError.InvalidInput))?
   let destination = to.text().ok_or(ImageFileError.FailedAccess(SystemError.InvalidInput))?
-  var command = processes.Command.new("/bin/cp")
-  if choose_clone_option(Environment.platform().operating_system) is Some(option) {
-    command = own command.argument(option)
+  let system = Environment.platform().operating_system
+  let first = run_copy(source, destination, choose_clone_option(system))?
+  if first.status.is_success() {
+    return Ok(Unit)
   }
-  command = own command.arguments(["--", copy source, copy destination]).error_output(processes.Redirect.Capture)
-  let finished = accept_access(Processes.run(command))?
-  if finished.status.is_success() {
-    Ok(Unit)
-  } else {
-    Err(ImageFileError.FailedClone(String.from_utf8_lossy(finished.error_output)))
+  if system is MacOs {
+    let fallback = run_copy(source, destination, option: None)?
+    if fallback.status.is_success() {
+      return Ok(Unit)
+    }
+    return Err(ImageFileError.FailedClone(String.from_utf8_lossy(fallback.error_output)))
   }
+  Err(ImageFileError.FailedClone(String.from_utf8_lossy(first.error_output)))
 }
