@@ -11,11 +11,14 @@ type HeldValue(value: ssa.ValueId, cell: CellId)
 
 type Passing(source: ssa.BlockId, parameter: ssa.ValueId)
 
+type BoundaryStore(offset: UInt64, value: ssa.ValueId)
+
 type CellFlow(
   parameters: List[List[HeldValue]],
   arguments: Map[Passing, ssa.ValueId],
   loads: List[HeldValue],
   sources: Map[ssa.ValueId, List[ssa.ValueId]],
+  boundary_stores: Map[ssa.ValueId, List[BoundaryStore]],
 )
 
 fn add_value(values: mut List[ssa.Value], value: own ssa.Value) -> ssa.ValueId {
@@ -99,13 +102,30 @@ fn CellFlow.trace_step(
     Store(value, ..) => if accessed is Some(cell) {
       mut held.set(cell.index, Some(value))
     }
-    Copy(contents, ..) => for (target, source) in cells.list_copied(contents.output)
-      invariant held.block_count() == old(held.block_count())
-    {
-      mut held.set(target.index, match source {
-        Some(cell) => held.get(cell.index)
-        None => None
-      })
+    Copy(contents, ..) => {
+      if cells.boundary_copies.get(contents.output) is Some(boundary)
+        && cells.partition_boundary_copy(boundary) is Some(partition)
+      {
+        var stores: List[BoundaryStore] = []
+        for part in partition
+          invariant held.block_count() == old(held.block_count())
+        {
+          if resolve_cell(mut values, mut zeros, cells, held, part.cell) is Some(source) {
+            mut stores.push(BoundaryStore(offset: part.offset, value: source))
+          }
+        }
+        if stores.length() == partition.length() {
+          mut self.boundary_stores.insert(contents.output, own stores)
+        }
+      }
+      for (target, source) in cells.list_copied(contents.output)
+        invariant held.block_count() == old(held.block_count())
+      {
+        mut held.set(target.index, match source {
+          Some(cell) => held.get(cell.index)
+          None => None
+        })
+      }
     }
     _ => {}
   }
@@ -118,7 +138,7 @@ fn trace_cells(
   values: mut List[ssa.Value],
 ) -> CellFlow {
   let draft = function.draft()
-  var flow = CellFlow(parameters: [], arguments: [:], loads: [], sources: [:])
+  var flow = CellFlow(parameters: [], arguments: [:], loads: [], sources: [:], boundary_stores: [:])
   var zeros: Map[scalar.Scalar, ssa.ValueId] = [:]
   for placed in place_parameters(function, list_definitions(draft, refined, cells)) {
     var parameters: List[HeldValue] = []
@@ -200,9 +220,20 @@ fn CellTable.find_crossing(self, slot: ssa.SlotId, offset: UInt64) -> Option[ssa
   if offset - entry.key < cell.type.bytes(scalar.PointerWidth.Bits64) { Some(cell.region) } else { None }
 }
 
+let max_decomposed_copy_bytes: UInt64 = 32
+
 type SlotCopy(region: ssa.RegionId, target: Place, end: UInt64, source_region: ssa.RegionId, source: Place)
 
-type SlotCells(table: CellTable, copies: Map[ssa.ValueId, SlotCopy], stays_in_memory: List[Bool])
+type BoundaryCopy(target_region: ssa.RegionId, source_region: ssa.RegionId, source: Place, end: UInt64)
+
+type PartitionCell(offset: UInt64, cell: CellId)
+
+type SlotCells(
+  table: CellTable,
+  copies: Map[ssa.ValueId, SlotCopy],
+  boundary_copies: Map[ssa.ValueId, BoundaryCopy],
+  stays_in_memory: List[Bool],
+)
 
 fn SlotCells.is_promoted(self, region: ssa.RegionId) -> Bool {
   self.stays_in_memory.get(region.index) == Some(false)
@@ -286,6 +317,64 @@ fn describe_copy(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address],
   Some(SlotCopy(region, target: place, end, source_region, source: locate_place(draft, refined, address: source)?))
 }
 
+fn describe_boundary_copy(
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  step: ssa.Step,
+) -> Option[BoundaryCopy] {
+  let Copy(source, bytes, contents, source_contents, ..) = step else {
+    return None
+  }
+  let byte_count = addresses.constant_of(draft.values, bytes)?
+  if byte_count == 0 || byte_count > max_decomposed_copy_bytes {
+    return None
+  }
+  let target_region = ssa.find_region(draft.values, contents.output)?
+  let source_region = ssa.find_region(draft.values, source_contents)?
+  if target_region == source_region {
+    return None
+  }
+  let source_place = locate_place(draft, refined, address: source)?
+  let end = integers.checked_add(source_place.offset, byte_count)?
+  let slot_info = draft.header.slots.get(source_place.slot.index)?
+  if end > slot_info.bytes {
+    return None
+  }
+  Some(BoundaryCopy(target_region, source_region, source: source_place, end))
+}
+
+fn SlotCells.partition_boundary_copy(self, boundary: BoundaryCopy) -> Option[List[PartitionCell]] {
+  if !self.is_promoted(boundary.source_region) {
+    return None
+  }
+  if self.table.find_crossing(boundary.source.slot, boundary.source.offset) is Some(_) {
+    return None
+  }
+  let slot_cells = self.table.by_slot.get(boundary.source.slot)?
+  var cursor = boundary.source.offset
+  var partition: List[PartitionCell] = []
+  for entry in slot_cells.in_range(boundary.source.offset..boundary.end)
+    invariant cursor >= boundary.source.offset
+  {
+    let described = self.table.cells.get(entry.value.index)?
+    if described.region != boundary.source_region || entry.key != cursor {
+      return None
+    }
+    let size = described.type.bytes(scalar.PointerWidth.Bits64)
+    let next = integers.checked_add(cursor, size)?
+    if next > boundary.end {
+      return None
+    }
+    mut partition.push(PartitionCell(offset: cursor - boundary.source.offset, cell: entry.value))
+    cursor = next
+  }
+  if cursor == boundary.end && !partition.is_empty() {
+    Some(own partition)
+  } else {
+    None
+  }
+}
+
 fn is_private_slot(place: ssa.Place, escaped: Set[ssa.SlotId]) -> Bool {
   place.root is SlotMemory(slot) && !escaped.contains(slot) && !place.path.contains(signature.PathStep.Pointee)
 }
@@ -314,8 +403,14 @@ fn SlotCells.include(mut self, draft: ssa.Draft, refined: Map[ssa.ValueId, addre
         mut self.leave_in_memory(ssa.find_region(draft.values, contents))
       }
     }
-    Copy(contents, ..) if describe_copy(draft, refined, step) is Some(copied) =>
+    Copy(contents, ..) if describe_copy(draft, refined, step) is Some(copied) && self.is_promoted(copied.region) =>
       mut self.copies.insert(contents.output, copied)
+    Copy(contents, ..) if describe_boundary_copy(draft, refined, step) is Some(boundary)
+      && self.is_promoted(boundary.source_region) =>
+    {
+      mut self.leave_in_memory(Some(boundary.target_region))
+      mut self.boundary_copies.insert(contents.output, boundary)
+    }
     _ => for contents in list_named_contents(step) {
       mut self.leave_in_memory(ssa.find_region(draft.values, contents))
     }
@@ -385,6 +480,7 @@ fn find_slot_cells(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address
   var cells = SlotCells(
     table: CellTable(cells: [], by_slot: [:], vacant_places),
     copies: [:],
+    boundary_copies: [:],
     stays_in_memory: draft.regions.map(fn(region) {
       region.places.any(fn(place) { !is_private_slot(place, escaped) })
     }),
@@ -401,6 +497,15 @@ fn find_slot_cells(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address
   for region in cells.list_split_regions() {
     mut cells.leave_in_memory(Some(region))
   }
+  var unpartitioned: List[ssa.RegionId] = []
+  for _, boundary in cells.boundary_copies {
+    if cells.partition_boundary_copy(boundary) is None {
+      mut unpartitioned.push(boundary.source_region)
+    }
+  }
+  for region in unpartitioned {
+    mut cells.leave_in_memory(Some(region))
+  }
   Some(own cells)
 }
 
@@ -409,11 +514,82 @@ type Predecessor =
   | Copied(
       target: addresses.Address,
       source: addresses.Address,
+      source_value: ssa.ValueId,
       bytes: UInt64,
       input: ssa.ValueId,
       source_contents: ssa.ValueId,
     )
   | Moved(input: ssa.ValueId)
+
+type CopyOrigin(source: addresses.Address, source_value: ssa.ValueId, source_contents: ssa.ValueId)
+
+fn ranges_are_disjoint(
+  first_address: addresses.Address,
+  first_bytes: UInt64,
+  second_address: addresses.Address,
+  second_bytes: UInt64,
+) -> Bool {
+  if first_bytes == 0 || second_bytes == 0 {
+    return true
+  }
+  if first_address.root != second_address.root || first_address.indices != second_address.indices {
+    return false
+  }
+  let distance = meaning.wrapping_difference(second_address.offset, first_address.offset)
+  let opposite_distance = meaning.wrapping_difference(first_address.offset, second_address.offset)
+  distance >= first_bytes && opposite_distance >= second_bytes
+}
+
+fn find_copy_origin(
+  predecessors: Map[ssa.ValueId, Predecessor],
+  address: addresses.Address,
+  bytes: UInt64,
+  contents: ssa.ValueId,
+) -> Option[CopyOrigin]
+  decreases contents.index
+{
+  match predecessors.get(contents) {
+    Some(Copied(target, source, source_value, bytes: copied_bytes, input, source_contents)) => {
+      if address == target && bytes <= copied_bytes {
+        return Some(CopyOrigin(source: copy source, source_value, source_contents))
+      }
+      if input.index < contents.index && ranges_are_disjoint(address, bytes, target, copied_bytes) {
+        return find_copy_origin(predecessors, address, bytes, contents: input)
+      }
+      None
+    }
+    Some(Stored(access, input, ..)) => {
+      if input.index < contents.index
+        && ranges_are_disjoint(address, bytes, access.address, access.largest_size())
+      {
+        return find_copy_origin(predecessors, address, bytes, contents: input)
+      }
+      None
+    }
+    Some(Moved(input)) if input.index < contents.index =>
+      find_copy_origin(predecessors, address, bytes, contents: input)
+    _ => None
+  }
+}
+
+fn record_live_contents(live_contents: mut ssa.BlockStates, values: List[ssa.Value], step: ssa.Step)
+  ensures live_contents.block_count() == old(live_contents.block_count())
+{
+  for consumed in step.consumed_contents()
+    invariant live_contents.block_count() == old(live_contents.block_count())
+  {
+    if ssa.find_region(values, consumed) is Some(region) {
+      mut live_contents.set(region.index, None)
+    }
+  }
+  for defined in step.definitions()
+    invariant live_contents.block_count() == old(live_contents.block_count())
+  {
+    if ssa.find_region(values, defined) is Some(region) {
+      mut live_contents.set(region.index, Some(defined))
+    }
+  }
+}
 
 type Read(access: addresses.Access, contents: ssa.ValueId)
 
@@ -438,7 +614,7 @@ fn find_loaded_value(
       }
       LoadedValue.HeldBy(Read(own access, contents))
     }
-    Some(Copied(target, source, bytes, input, source_contents)) => {
+    Some(Copied(target, source, bytes, input, source_contents, ..)) => {
       if access.address.root == target.root && access.address.indices == target.indices {
         let offset = meaning.wrapping_difference(access.address.offset, target.offset)
         let size = access.largest_size()
@@ -531,16 +707,30 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
   var refined: Map[ssa.ValueId, addresses.Address] = [:]
   var predecessors: Map[ssa.ValueId, Predecessor] = [:]
   var available: Map[Read, List[AvailableLoad]] = [:]
+  var live_contents = ssa.BlockStates.create(draft.regions.length())
   var blocks: List[ssa.Block] = []
-  for block_index, block in draft.blocks.enumerate() {
+  for block_index, block in draft.blocks.enumerate()
+    invariant live_contents.block_count() == visited.length()
+  {
     let user = ssa.BlockId(block_index)
-    for parameter in block.parameters {
+    if block_index > 0 {
+      mut live_contents.revisit(function.dominators().immediate_dominator(user).index)
+    }
+    for parameter in block.parameters
+      invariant live_contents.block_count() == block_index
+    {
       let representative = replacements.rename(parameter)
       number_all(mut numbering, values, [representative])
-      mut numbering.substitute(parameter, numbering.rename(representative))
+      let renamed = numbering.rename(representative)
+      mut numbering.substitute(parameter, renamed)
+      if ssa.find_region(numbering.values(), renamed) is Some(region) {
+        mut live_contents.set(region.index, Some(renamed))
+      }
     }
     var steps: List[ssa.Step] = []
-    for step in block.steps {
+    for step in block.steps
+      invariant live_contents.block_count() == block_index
+    {
       if step is Load(output, address, contents) && ssa.find_scalar_type(values, output) is Some(type) {
         number_all(mut numbering, values, [address, contents])
         let location = numbering.rename(address)
@@ -564,6 +754,71 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
         mut steps.push(ssa.Step.Load(output: renamed, address: location, contents: current))
         continue
       }
+      if step is Copy(target, source, bytes, contents, source_contents) {
+        number_all(mut numbering, values, [target, source, bytes, contents.input, source_contents])
+        let target_value = numbering.rename(target)
+        var source_value = numbering.rename(source)
+        let bytes_value = numbering.rename(bytes)
+        let target_input = numbering.rename(contents.input)
+        var current_source_contents = numbering.rename(source_contents)
+        let target_address = addresses.locate(numbering.values(), refined, address: target_value)
+        var source_address = addresses.locate(numbering.values(), refined, address: source_value)
+        let byte_count = addresses.constant_of(numbering.values(), bytes_value)
+        if (target_address == source_address && target_input == current_source_contents) || byte_count == Some(0) {
+          mut numbering.substitute(contents.output, target_input)
+          continue
+        }
+        if byte_count is Some(count) {
+          if find_copy_origin(predecessors, address: target_address, bytes: count, contents: target_input)
+            is Some(existing)
+            && existing.source == source_address
+            && existing.source_contents == current_source_contents
+          {
+            mut numbering.substitute(contents.output, target_input)
+            continue
+          }
+          if find_copy_origin(predecessors, address: source_address, bytes: count, contents: current_source_contents)
+            is Some(origin)
+          {
+            if origin.source == target_address && origin.source_contents == target_input {
+              mut numbering.substitute(contents.output, target_input)
+              continue
+            }
+            if ssa.find_region(numbering.values(), origin.source_contents) is Some(origin_region)
+              && live_contents.get(origin_region.index) == Some(origin.source_contents)
+            {
+              source_value = origin.source_value
+              source_address = own origin.source
+              current_source_contents = origin.source_contents
+            }
+          }
+        }
+        number_all(mut numbering, values, [contents.output])
+        let target_output = numbering.rename(contents.output)
+        let emitted = ssa.Step.Copy(
+          target: target_value,
+          source: source_value,
+          bytes: bytes_value,
+          contents: ssa.Write(input: target_input, output: target_output),
+          source_contents: current_source_contents,
+        )
+        if byte_count is Some(count) {
+          mut predecessors.insert(
+            target_output,
+            Predecessor.Copied(
+              target: own target_address,
+              source: own source_address,
+              source_value,
+              bytes: count,
+              input: target_input,
+              source_contents: current_source_contents,
+            ),
+          )
+        }
+        record_live_contents(mut live_contents, numbering.values(), emitted)
+        mut steps.push(own emitted)
+        continue
+      }
       let numbered = number_step(mut numbering, values, step)
       match numbered {
         Refine(output, value, ..) =>
@@ -574,25 +829,13 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
             mut predecessors.insert(contents.output, Predecessor.Stored(own access, value, input: contents.input))
           }
         }
-        Copy(target, source, bytes, contents, source_contents) => {
-          if addresses.constant_of(numbering.values(), bytes) is Some(count) {
-            mut predecessors.insert(
-              contents.output,
-              Predecessor.Copied(
-                target: addresses.locate(numbering.values(), refined, address: target),
-                source: addresses.locate(numbering.values(), refined, address: source),
-                bytes: count,
-                input: contents.input,
-                source_contents,
-              ),
-            )
-          }
-        }
         Adopt(output, contents) => mut predecessors.insert(output, Predecessor.Moved(input: contents))
         _ => {}
       }
+      record_live_contents(mut live_contents, numbering.values(), numbered)
       mut steps.push(own numbered)
     }
+    mut live_contents.leave()
     mut blocks.push(
       ssa.Block(
         parameters: retained[block_index].parameters.map(fn(parameter) { numbering.rename(parameter) }),
@@ -858,6 +1101,47 @@ fn Promoted.removes(self, values: List[ssa.Value], step: ssa.Step) -> Bool {
   }
 }
 
+fn emit_boundary_stores(
+  values: mut List[ssa.Value],
+  zeros: mut Map[scalar.Scalar, ssa.ValueId],
+  steps: mut List[ssa.Step],
+  target: ssa.ValueId,
+  target_region: ssa.RegionId,
+  contents: ssa.Write,
+  boundary_stores: List[BoundaryStore],
+)
+  requires !boundary_stores.is_empty()
+{
+  var current_contents = contents.input
+  let last_index = boundary_stores.length() - 1
+  for index, entry in boundary_stores.enumerate() {
+    let store_address = if entry.offset == 0 {
+      target
+    } else {
+      let zero = zero_for(mut values, mut zeros, meaning.word)
+      add_value(
+        mut values,
+        ssa.Value.Computed(
+          ssa.Operation.ElementAddress(base: target, index: zero, stride: 1, offset: entry.offset.to_signed_bits()),
+        ),
+      )
+    }
+    let next_contents = if index < last_index {
+      add_value(mut values, ssa.Value.Output(ssa.ValueType.Contents(target_region)))
+    } else {
+      contents.output
+    }
+    mut steps.push(
+      ssa.Step.Store(
+        address: store_address,
+        value: entry.value,
+        contents: ssa.Write(input: current_contents, output: next_contents),
+      ),
+    )
+    current_contents = next_contents
+  }
+}
+
 internal fn promote_slots(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
   let draft = function.draft()
   let refined = addresses.locate_refinements(draft)
@@ -867,7 +1151,13 @@ internal fn promote_slots(function: own ssa.Function) -> Result[ssa.Function, ss
   }
   var values = copy draft.values
   let flow = trace_cells(function, refined, cells, mut values)
-  let needed = ssa.reach(flow.loads.map(fn(load) { load.value }), flow.sources)
+  var roots = flow.loads.map(fn(load) { load.value })
+  for _, stores in flow.boundary_stores {
+    for entry in stores {
+      mut roots.push(entry.value)
+    }
+  }
+  let needed = ssa.reach(roots, flow.sources)
   for region in find_regions_in_memory(cells) {
     mut cells.leave_in_memory(Some(region))
   }
@@ -881,12 +1171,36 @@ internal fn promote_slots(function: own ssa.Function) -> Result[ssa.Function, ss
   let retained = ssa.drop_parameters(draft.blocks, is_dropped: fn(value) {
     ssa.find_region(draft.values, value) is Some(region) && promoted.cells.is_promoted(region)
   })
+  var zeros: Map[scalar.Scalar, ssa.ValueId] = [:]
   var blocks: List[ssa.Block] = []
   for index, block in retained.enumerate() {
     let source = ssa.BlockId(index)
     var parameters = copy block.parameters
     mut parameters.append(list_added(source).map(fn(added) { added.value }))
-    let steps = block.steps.filter(fn(step) { !promoted.removes(draft.values, step) })
+    var steps: List[ssa.Step] = []
+    for step in block.steps {
+      if promoted.removes(draft.values, step) {
+        continue
+      }
+      if step is Copy(target, contents, ..)
+        && promoted.cells.boundary_copies.get(contents.output) is Some(boundary)
+        && promoted.cells.is_promoted(boundary.source_region)
+        && promoted.flow.boundary_stores.get(contents.output) is Some(boundary_stores)
+        && !boundary_stores.is_empty()
+      {
+        emit_boundary_stores(
+          mut values,
+          mut zeros,
+          mut steps,
+          target,
+          target_region: boundary.target_region,
+          contents,
+          boundary_stores,
+        )
+        continue
+      }
+      mut steps.push(copy step)
+    }
     let terminator = ssa.map_edges(block.terminator, change: fn(edge) {
       var arguments = copy edge.arguments
       for added in list_added(edge.target) {
