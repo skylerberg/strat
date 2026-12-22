@@ -1,0 +1,1447 @@
+use backend.convention
+use backend.emission
+use backend.layout
+use backend.meaning
+use backend.numbers
+use backend.routines
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.symbol
+use standard.numbers.integers
+
+public type Component(value: Value, is_moved: Bool)
+
+fn locate_fields(target: Location, fields: List[layout.Field]) -> Result[List[Location], ValueError] {
+  var locations: List[Location] = []
+  for field in fields {
+    mut locations.push(target.field(field.offset)?)
+  }
+  Ok(own locations)
+}
+
+fn locate_elements(
+  writer: mut emission.Writer,
+  target: Location,
+  array: layout.Layout,
+  element: layout.Layout,
+  count: UInt64,
+) -> Result[List[Location], ValueError] {
+  let position = target.position.inline_element(mut writer, array.size)
+  var locations: List[Location] = []
+  var offset = target.offset
+  for _ in 0..count {
+    mut locations.push(Location(base: target.base, offset, position, is_conditional: target.is_conditional))
+    offset = integers.checked_add(offset, element.size).ok_or(ValueError.TooLarge)?
+  }
+  Ok(own locations)
+}
+
+fn locate_payload(
+  layouts: layout.Layouts,
+  target: Location,
+  sum: layout.Layout,
+  variant: UInt64,
+) -> Result[List[Location], ValueError] {
+  let Sum(payloads, ..) = read_parts(layouts, sum)? else {
+    return Err(ValueError.MismatchedValue)
+  }
+  match payloads.get(variant) {
+    Some(Inline(fields)) => locate_fields(target, fields)
+    Some(Boxed(boxed)) => Ok([target.field(boxed.offset)?])
+    None => Err(ValueError.MismatchedValue)
+  }
+}
+
+fn clear_gaps(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: layout.Layout,
+  target: Location,
+  variant: Option[UInt64],
+) -> Result[Unit, ValueError] {
+  if !layouts.holds(value) {
+    return Err(ValueError.UnknownLayout)
+  }
+  let gaps = layouts.gaps(value, variant).ok_or(ValueError.MismatchedValue)?
+  if convention.pass_result(layouts, value) is InRegisters(parts) {
+    for part in parts {
+      let bytes = part.scalar.bytes(scalar.PointerWidth.Bits64)
+      let end = integers.checked_add(part.offset, bytes).ok_or(ValueError.TooLarge)?
+      if gaps.any(fn(gap) { gap.start < end && part.offset < gap.end }) {
+        let zero = numbers.make_constant(mut writer, part.scalar, bits: 0)
+        target.field(part.offset)?.store(mut writer, part.scalar, hold_number(zero))?
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn write_components(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  targets: List[Location],
+  components: List[Component],
+) -> Result[Unit, ValueError] {
+  if targets.length() != components.length() {
+    return Err(ValueError.MismatchedValue)
+  }
+  for target, component in targets.zip(components) {
+    write_value(layouts, mut writer, target, component.value, is_move: component.is_moved)?
+  }
+  Ok(Unit)
+}
+
+public fn construct_record(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  produced: layout.Layout,
+  components: List[Component],
+) -> Result[Value, ValueError] {
+  build_value(mut writer, produced, fn(writer, target) {
+    let targets = match read_parts(layouts, produced)? {
+      Record(fields) => locate_fields(target, fields)?
+      Array(element, count) => locate_elements(mut writer, target, produced, element, count)?
+      _ => return Err(ValueError.MismatchedValue)
+    }
+    clear_gaps(layouts, mut writer, produced, target, variant: None)?
+    write_components(layouts, mut writer, targets, components)
+  })
+}
+
+public fn construct_variant(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  produced: layout.Layout,
+  variant: UInt64,
+  components: List[Component],
+) -> Result[Value, ValueError] {
+  build_value(mut writer, produced, fn(writer, target) {
+    let targets = locate_payload(layouts, target, produced, variant)?
+    clear_gaps(layouts, mut writer, produced, target, Some(variant))?
+    write_components(layouts, mut writer, targets, components)?
+    if find_discriminant(read_encoding(layouts, produced)?, variant)? is Some(discriminant) {
+      let bits = numbers.make_integer(mut writer, discriminant.width, discriminant.value)
+      let type = scalar.Scalar.Integer(discriminant.width)
+      target.field(discriminant.offset)?.store(mut writer, type, hold_number(bits))?
+    }
+    Ok(Unit)
+  })
+}
+
+public type HeaderWords(address: Held, length: Held, capacity: Held)
+
+public fn HeaderWords.write(
+  self,
+  writer: mut emission.Writer,
+  target: Location,
+  produced: layout.Layout,
+) -> Result[Unit, ValueError] {
+  let header = find_header(produced)?
+  target.field(header.address)?.store(mut writer, pointer, self.address)?
+  target.field(header.length)?.store(mut writer, meaning.word, self.length)?
+  target.field(header.capacity)?.store(mut writer, meaning.word, self.capacity)
+}
+
+public fn HeaderWords.construct(
+  self,
+  writer: mut emission.Writer,
+  produced: layout.Layout,
+) -> Result[Value, ValueError] {
+  build_value(mut writer, produced, fn(writer, target) { self.write(mut writer, target, produced) })
+}
+
+fn start_each(places: List[emission.PlaceId]) -> List[emission.Referent] {
+  places.map(fn(place) { emission.Referent.Start(place) })
+}
+
+fn pass_pointer(held: Held) -> emission.Argument {
+  match held.referent {
+    Some(referent) => emission.Argument.Pointing(value: held.value, referents: start_each([referent]))
+    None => emission.Argument.Plain(held.value)
+  }
+}
+
+fn pass_address(
+  writer: mut emission.Writer,
+  location: Location,
+  value: layout.Layout,
+) -> Result[emission.Argument, ValueError] {
+  let memory = location.access(mut writer, value.size)?
+  Ok(emission.Argument.Pointing(value: memory.address(), referents: start_each([memory.place()])))
+}
+
+fn pass_parts(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: Value,
+  parts: List[layout.RegisterPart],
+) -> Result[List[emission.Argument], ValueError] {
+  let values = split_parts(mut writer, value, parts)?
+  var arguments: List[emission.Argument] = []
+  for index, part in parts.enumerate() {
+    let scalar = (copy values.get(index)).ok_or(ValueError.MismatchedValue)?
+    mut arguments.push(
+      if part.pointers.is_empty() {
+        emission.Argument.Plain(scalar)
+      } else {
+        emission.Argument.Pointing(
+          value: scalar,
+          referents: start_each(list_part_referents(layouts, mut writer, value, part)?),
+        )
+      },
+    )
+  }
+  Ok(own arguments)
+}
+
+fn pass_value(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: own Value,
+  parameter: convention.Parameter,
+  passing: convention.Passing,
+) -> Result[List[emission.Argument], ValueError] {
+  match passing {
+    Erased => Ok([])
+    InRegisters(parts) => pass_parts(layouts, mut writer, value, parts)
+    ByAddress => {
+      let passed = if parameter is Value(access: Consume, ..) {
+        copy_value(layouts, mut writer, own value)?
+      } else {
+        own value
+      }
+      match passed {
+        Nothing | Scalar(..) => Err(ValueError.MismatchedValue)
+        Stored(location, layout: contents) => Ok([pass_address(mut writer, location, contents)?])
+        Built(temporary, layout: contents) => Ok([pass_address(mut writer, temporary.location, contents)?])
+      }
+    }
+  }
+}
+
+fn emit_call(
+  writer: mut emission.Writer,
+  callee: own emission.Callee,
+  arguments: own List[emission.Argument],
+  results: own List[List[emission.PlaceId]],
+  origin: Option[ssa.Origin],
+) -> Result[List[ssa.ValueId], ValueError] {
+  if !emission.accepts(callee, arguments, result_count: results.length()) {
+    return Err(ValueError.MismatchedValue)
+  }
+  Ok(mut writer.call(own callee, own arguments, own results, origin))
+}
+
+fn name_results(
+  writer: mut emission.Writer,
+  parts: List[layout.RegisterPart],
+  target: Location,
+) -> Result[List[List[emission.PlaceId]], ValueError] {
+  var named: List[List[emission.PlaceId]] = []
+  for part in parts {
+    var pointed: List[emission.PlaceId] = []
+    for held in part.pointers {
+      mut pointed.push(locate_pointee(mut writer, held, target.position)?)
+    }
+    mut named.push(own pointed)
+  }
+  Ok(own named)
+}
+
+public fn return_value(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  returned: layout.Layout,
+  result_address: Option[ssa.ValueId],
+  value: Value,
+) -> Result[Unit, ValueError] {
+  match pass_result(layouts, returned)? {
+    Erased => mut writer.return_values([])
+    ByAddress => {
+      let address = result_address.ok_or(ValueError.MismatchedValue)?
+      let target = locate_memory(mut writer.enter_memory(ssa.RegionRoot.ParameterMemory(0), address))
+      write_value(layouts, mut writer, target, value, is_move: false)?
+      mut writer.return_values([])
+    }
+    InRegisters(parts) => {
+      for index, part in parts.enumerate() {
+        for referent in list_part_referents(layouts, mut writer, value, part)? {
+          relate_reached(mut writer, mut writer.name_root(ssa.RegionRoot.ResultMemory(index)), referent)
+        }
+      }
+      let values = split_parts(mut writer, value, parts)?
+      mut writer.return_values(values)
+    }
+  }
+  Ok(Unit)
+}
+
+public type CallTarget =
+  | Defined(symbol: symbol.Symbol)
+  | Imported(symbol: symbol.Import)
+  | Address(code: ssa.ValueId)
+
+type ArrangedCall(
+  target: CallTarget,
+  signature: signature.Signature,
+  arguments: List[List[emission.Argument]],
+  origin: ssa.Origin,
+)
+
+fn arrange_call(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  target: own CallTarget,
+  interface: convention.Interface,
+  arguments: own List[Value],
+  origin: ssa.Origin,
+) -> Result[ArrangedCall, ValueError] {
+  if !interface.is_in(layouts) {
+    return Err(ValueError.UnknownLayout)
+  }
+  let lowered = convention.lower(layouts, interface)
+  let parameters = interface.parameters
+  if arguments.length() != parameters.length() {
+    return Err(ValueError.MismatchedValue)
+  }
+  var passed: List[List[emission.Argument]] = []
+  var index: UInt64 = 0
+  for argument in own arguments {
+    let parameter = parameters.get(index).ok_or(ValueError.MismatchedValue)?
+    let arranged = lowered.arrangement.parameters.get(index).ok_or(ValueError.MismatchedValue)?
+    mut passed.push(pass_value(layouts, mut writer, own argument, parameter, arranged.passing)?)
+    index = integers.checked_add(index, 1).ok_or(ValueError.TooLarge)?
+  }
+  Ok(ArrangedCall(own target, signature: copy lowered.signature, arguments: own passed, origin))
+}
+
+fn ArrangedCall.emit(
+  self,
+  writer: mut emission.Writer,
+  result_address: own Option[emission.Argument],
+  results: own List[List[emission.PlaceId]],
+) -> Result[List[ssa.ValueId], ValueError] {
+  let called = copy self.signature
+  let callee = match self.target {
+    Defined(symbol) => emission.Callee.Declared(signature.Function.Defined(symbol, signature: own called))
+    Imported(symbol) =>
+      emission.Callee.Declared(signature.Function.Imported(symbol: copy symbol, signature: own called))
+    Address(code) => emission.Callee.Address(address: code, signature: own called)
+  }
+  let ordered = convention.order_arguments(result_address, self.arguments)
+  emit_call(mut writer, own callee, own ordered, own results, Some(self.origin))
+}
+
+fn ArrangedCall.write_result(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  produced: layout.Layout,
+  target: Location,
+) -> Result[Unit, ValueError] {
+  match pass_result(layouts, produced)? {
+    Erased => {
+      let _ = self.emit(mut writer, result_address: None, results: [])?
+    }
+    ByAddress => {
+      let address = pass_address(mut writer, target, produced)?
+      let _ = self.emit(mut writer, Some(own address), results: [])?
+    }
+    InRegisters(parts) => {
+      let named = name_results(mut writer, parts, target)?
+      let results = self.emit(mut writer, result_address: None, own named)?
+      for index, part in parts.enumerate() {
+        let value = (copy results.get(index)).ok_or(ValueError.MismatchedValue)?
+        target.field(part.offset)?.store(mut writer, part.scalar, hold_number(value))?
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+public fn call_described(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  target: own CallTarget,
+  interface: convention.Interface,
+  arguments: own List[Value],
+  origin: ssa.Origin,
+) -> Result[Value, ValueError] {
+  let call = arrange_call(layouts, mut writer, own target, interface, own arguments, origin)?
+  let Returns(layout: produced, ..) = interface.produced else {
+    let _ = call.emit(mut writer, result_address: None, results: [])?
+    mut writer.end_unreachable()
+    return Ok(Value.Nothing)
+  }
+  if produced.size == 0 {
+    let _ = call.emit(mut writer, result_address: None, results: [])?
+    return Ok(Value.Nothing)
+  }
+  if produced.scalar() is Some(type) && !(type is Pointer) {
+    let results = call.emit(mut writer, result_address: None, results: [[]])?
+    let value = (copy results.get(0)).ok_or(ValueError.MismatchedValue)?
+    return Ok(Value.Scalar(held: hold_number(value), type))
+  }
+  let built = build_value(mut writer, produced, fn(writer, target) {
+    call.write_result(layouts, mut writer, produced, target)
+  })?
+  read_value(mut writer, own built)
+}
+
+public fn call_into(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  target: own CallTarget,
+  interface: convention.Interface,
+  arguments: own List[Value],
+  origin: ssa.Origin,
+  destination: Location,
+) -> Result[Unit, ValueError] {
+  let call = arrange_call(layouts, mut writer, own target, interface, own arguments, origin)?
+  let Returns(layout: produced, ..) = interface.produced else {
+    return Err(ValueError.MismatchedValue)
+  }
+  call.write_result(layouts, mut writer, produced, destination)
+}
+
+type SumEncoding(encoding: layout.Encoding, variant_count: UInt64)
+  invariant layout.numbers_variants(encoding, variant_count)
+
+fn read_encoding(layouts: layout.Layouts, sum: layout.Layout) -> Result[SumEncoding, ValueError] {
+  match read_parts(layouts, sum)? {
+    Sum(encoding, payloads) => Ok(SumEncoding(encoding, variant_count: payloads.length()))
+    _ => Err(ValueError.MismatchedValue)
+  }
+}
+
+fn find_discriminant(sum: SumEncoding, variant: UInt64) -> Result[Option[layout.Discriminant], ValueError] {
+  if variant >= sum.variant_count {
+    return Err(ValueError.MismatchedValue)
+  }
+  proof {
+    layout.numbered_variant_has_discriminant(sum.encoding, sum.variant_count, variant)
+  }
+  Ok(layout.discriminant_of(sum.encoding, variant))
+}
+
+fn unsigned(width: scalar.Width) -> scalar.IntegerType {
+  scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width)
+}
+
+fn load_stored_discriminant(
+  writer: mut emission.Writer,
+  sum: Location,
+  offset: UInt64,
+  width: scalar.Width,
+) -> Result[ssa.ValueId, ValueError] {
+  Ok(sum.field(offset)?.load(mut writer, scalar.Scalar.Integer(width))?.value)
+}
+
+fn number_niche_variant(
+  writer: mut emission.Writer,
+  stored: ssa.ValueId,
+  width: scalar.Width,
+  first_value: UInt64,
+  dataful: UInt64,
+  dataless_count: UInt64,
+) -> ssa.ValueId {
+  let below = meaning.IntegerComparison.Less(scalar.Signedness.Unsigned)
+  let first = numbers.make_integer(mut writer, width, first_value)
+  let rank = numbers.combine_integers(mut writer, meaning.IntegerBinary.Subtract, width, left: stored, right: first)
+  let count = numbers.make_integer(mut writer, width, dataless_count)
+  let is_dataless = numbers.compare_integers(mut writer, below, width, left: rank, right: count)
+  let word_width = scalar.Width.Bits64
+  let position = numbers.resize_integer(mut writer, rank, unsigned(width), target: word_width)
+  let dataful_variant = numbers.make_integer(mut writer, word_width, dataful)
+  let is_before = numbers.compare_integers(mut writer, below, word_width, left: position, right: dataful_variant)
+  let one = numbers.make_integer(mut writer, word_width, bits: 1)
+  let following = numbers.combine_integers(
+    mut writer,
+    meaning.IntegerBinary.Add,
+    word_width,
+    left: position,
+    right: one,
+  )
+  let dataless = mut writer.compute(
+    ssa.Operation.Select(type: meaning.word, condition: is_before, yes: position, no: following),
+  )
+  mut writer.compute(
+    ssa.Operation.Select(type: meaning.word, condition: is_dataless, yes: dataless, no: dataful_variant),
+  )
+}
+
+public fn read_variant(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  location: Location,
+  sum_layout: layout.Layout,
+) -> Result[ssa.ValueId, ValueError] {
+  let sum = read_encoding(layouts, sum_layout)?
+  match sum.encoding {
+    Single => Ok(numbers.make_constant(mut writer, meaning.word, bits: 0))
+    Tag(offset, width) => {
+      let stored = load_stored_discriminant(mut writer, location, offset, width)?
+      Ok(numbers.resize_integer(mut writer, stored, unsigned(width), target: scalar.Width.Bits64))
+    }
+    Niche(dataful, offset, width, first_value) => {
+      let stored = load_stored_discriminant(mut writer, location, offset, width)?
+      let dataless_count = sum.variant_count - 1
+      Ok(number_niche_variant(mut writer, stored, width, first_value, dataful, dataless_count))
+    }
+  }
+}
+
+public type SelectedArm[Target](point: emission.Point, target: Option[Target])
+
+type VariantCases[Target](numbered: Map[UInt64, Target], otherwise: Option[Target])
+
+fn find_target[Target: Copyable + Equal + Hash](targets: List[Option[Target]], variant: UInt64) -> Option[Target] {
+  match targets.get(variant) {
+    Some(target) => copy target
+    None => None
+  }
+}
+
+fn find_commonest[Target: Copyable + Equal + Hash](
+  targets: List[Option[Target]],
+) -> Result[Option[Target], ValueError] {
+  var counts: Map[Target, UInt64] = [:]
+  var commonest: Option[Target] = None
+  var highest: UInt64 = 0
+  for target in targets {
+    if target is Some(chosen) {
+      let count = integers.checked_add(counts.get(chosen).unwrap_or(0), 1).ok_or(ValueError.TooLarge)?
+      mut counts.insert(copy chosen, count)
+      if count > highest {
+        highest = count
+        commonest = Some(copy chosen)
+      }
+    }
+  }
+  Ok(own commonest)
+}
+
+fn number_cases[Target: Copyable + Equal + Hash](
+  sum: SumEncoding,
+  targets: List[Option[Target]],
+) -> Result[VariantCases[Target], ValueError] {
+  let unnumbered = if sum.encoding is Niche(dataful, ..) { find_target(targets, dataful) } else { None }
+  let otherwise = (own unnumbered).or(find_commonest(targets)?)
+  var numbered: Map[UInt64, Target] = [:]
+  for variant, target in targets.enumerate() {
+    if target is Some(chosen)
+      && !(otherwise is Some(default) && default == chosen)
+      && find_discriminant(sum, variant)? is Some(discriminant)
+    {
+      mut numbered.insert(discriminant.value, copy chosen)
+    }
+  }
+  Ok(VariantCases(own numbered, own otherwise))
+}
+
+public fn switch_variant[Target: Copyable + Equal + Hash](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  location: Location,
+  sum_layout: layout.Layout,
+  targets: List[Option[Target]],
+) -> Result[List[SelectedArm[Target]], ValueError] {
+  let sum = read_encoding(layouts, sum_layout)?
+  let (offset, width) = match sum.encoding {
+    Single => return Ok([SelectedArm(point: writer.leave([]).point, target: find_target(targets, variant: 0))])
+    Tag(offset, width) | Niche(offset, width, ..) => (offset, width)
+  }
+  let stored = load_stored_discriminant(mut writer, location, offset, width)?
+  let cases = number_cases(sum, targets)?
+  var bits: List[UInt64] = []
+  var chosen: List[Target] = []
+  for number, target in cases.numbered
+    invariant bits.length() == chosen.length()
+  {
+    mut bits.push(number)
+    mut chosen.push(copy target)
+  }
+  let selection = mut writer.switch(stored, bits)
+  var arms: List[SelectedArm[Target]] = []
+  for point, target in selection.cases.zip(chosen) {
+    mut arms.push(SelectedArm(point, target: Some(copy target)))
+  }
+  mut arms.push(SelectedArm(point: selection.otherwise, target: own cases.otherwise))
+  Ok(own arms)
+}
+
+public type OpenFunction(
+  writer: emission.Writer,
+  parameters: List[Value],
+  returned: Option[layout.Layout],
+  result_address: Option[ssa.ValueId],
+)
+
+fn receive_registers(
+  writer: mut emission.Writer,
+  contents: layout.Layout,
+  parts: List[layout.RegisterPart],
+  scalars: List[ssa.ValueId],
+  first: UInt64,
+) -> Result[Value, ValueError] {
+  if contents.scalar() is Some(type) {
+    let value = (copy scalars.get(first)).ok_or(ValueError.MismatchedValue)?
+    let referent = if type is Pointer { Some(parameter_memory(mut writer, first)) } else { None }
+    return Ok(Value.Scalar(held: Held(value, referent), type))
+  }
+  let target = reserve_storage(mut writer, contents)
+  for index, part in parts.enumerate() {
+    let position = integers.checked_add(first, index).ok_or(ValueError.TooLarge)?
+    let value = (copy scalars.get(position)).ok_or(ValueError.MismatchedValue)?
+    let memory = parameter_memory(mut writer, position)
+    for held in part.pointers {
+      relate_reached(mut writer, locate_pointee(mut writer, held, target.position)?, memory)
+    }
+    target.field(part.offset)?.store(mut writer, part.scalar, hold_number(value))?
+  }
+  Ok(Value.Stored(location: own target, layout: contents))
+}
+
+fn receive_parameter(
+  writer: mut emission.Writer,
+  parameter: convention.Parameter,
+  arranged: convention.ArrangedParameter,
+  scalars: List[ssa.ValueId],
+) -> Result[Value, ValueError] {
+  let first = arranged.first
+  let Value(layout: contents, ..) = parameter else {
+    let value = (copy scalars.get(first)).ok_or(ValueError.MismatchedValue)?
+    return Ok(Value.Scalar(held: Held(value, referent: Some(parameter_memory(mut writer, first))), type: pointer))
+  }
+  match arranged.passing {
+    Erased => Ok(Value.Nothing)
+    InRegisters(parts) => receive_registers(mut writer, contents, parts, scalars, first)
+    ByAddress => {
+      let address = (copy scalars.get(first)).ok_or(ValueError.MismatchedValue)?
+      let memory = mut writer.enter_memory(ssa.RegionRoot.ParameterMemory(first), address)
+      Ok(Value.Stored(location: locate_memory(memory), layout: contents))
+    }
+  }
+}
+
+public fn open_function(
+  layouts: layout.Layouts,
+  symbol: symbol.Symbol,
+  interface: convention.Interface,
+) -> Result[OpenFunction, ValueError] {
+  if !interface.is_in(layouts) {
+    return Err(ValueError.UnknownLayout)
+  }
+  let lowered = convention.lower(layouts, interface)
+  let entry = emission.enter(signature.Function.Defined(symbol, signature: copy lowered.signature))
+  let scalars = own entry.parameters
+  var writer = own entry.writer
+  var parameters: List[Value] = []
+  for index, parameter in interface.parameters.enumerate() {
+    let arranged = lowered.arrangement.parameters.get(index).ok_or(ValueError.MismatchedValue)?
+    mut parameters.push(receive_parameter(mut writer, parameter, arranged, scalars)?)
+  }
+  let returned = match interface.produced {
+    Returns(layout: produced, ..) => Some(produced)
+    Diverges => None
+  }
+  let result_address = lowered.arrangement.result_address.and_then(fn(index) { copy scalars.get(index) })
+  Ok(OpenFunction(own writer, own parameters, returned, result_address))
+}
+
+public type ValueError = UnknownLayout | UnnamedReferent | MismatchedValue | TooLarge
+
+public fn read_parts(layouts: layout.Layouts, value: layout.Layout) -> Result[view layout.Parts, ValueError]
+  views layouts
+  ensures result is Ok(parts) ==> layout.are_parts_inside(parts, value.size)
+{
+  if layouts.holds(value) { Ok(layouts.parts(value)) } else { Err(ValueError.UnknownLayout) }
+}
+
+fn pass_result(layouts: layout.Layouts, value: layout.Layout) -> Result[convention.Passing, ValueError] {
+  if layouts.holds(value) { Ok(convention.pass_result(layouts, value)) } else { Err(ValueError.UnknownLayout) }
+}
+
+let pointer: scalar.Scalar = scalar.Scalar.Pointer
+let pointer_bytes: UInt64 = 8
+
+public opaque type Held(value: ssa.ValueId, referent: Option[emission.PlaceId])
+
+public type Value =
+  | Nothing
+  | Scalar(held: Held, type: scalar.Scalar)
+  | Stored(location: Location, layout: layout.Layout)
+  | Built(temporary: Temporary, layout: layout.Layout)
+
+public opaque type Location(base: ssa.ValueId, offset: UInt64, position: Position, is_conditional: Bool)
+
+public opaque type Temporary(location: Location)
+
+public fn hold_number(value: ssa.ValueId) -> Held
+  cost time O(1)
+  cost allocations == 0
+{
+  Held(value, referent: None)
+}
+
+public fn hold_memory(memory: emission.Memory) -> Held
+  cost time O(1)
+  cost allocations == 0
+{
+  Held(value: memory.address(), referent: Some(memory.place()))
+}
+
+public fn hold_external(writer: mut emission.Writer, address: ssa.ValueId) -> Held {
+  hold_memory(mut writer.enter_memory(ssa.RegionRoot.External, address))
+}
+
+public fn Held.value(self) -> ssa.ValueId
+  cost time O(1)
+  cost allocations == 0
+{
+  self.value
+}
+
+public fn Held.point(self) -> Result[emission.Memory, ValueError] {
+  Ok(emission.follow_pointer(self.value, self.referent.ok_or(ValueError.UnnamedReferent)?))
+}
+
+public fn locate_memory(memory: emission.Memory) -> Location
+  cost time O(1)
+  cost allocations == 0
+{
+  Location(base: memory.address(), offset: 0, position: Position.start(memory.place()), is_conditional: false)
+}
+
+public fn reserve_storage(writer: mut emission.Writer, contents: layout.Layout) -> Location {
+  let slot = ssa.Slot(bytes: contents.size, alignment: contents.alignment)
+  locate_memory(mut writer.reserve(slot))
+}
+
+public fn build_value[Failure](
+  writer: mut emission.Writer,
+  contents: layout.Layout,
+  fill: fn(mut emission.Writer, Location) -> Result[Unit, Failure],
+) -> Result[Value, Failure] {
+  let slot = ssa.Slot(bytes: contents.size, alignment: contents.alignment)
+  let location = locate_memory(mut writer.reserve_for_statement(slot))
+  fill(mut writer, location)?
+  Ok(Value.Built(temporary: Temporary(own location), layout: contents))
+}
+
+public fn enter_static(writer: mut emission.Writer, item: symbol.Symbol) -> emission.Memory {
+  let address = mut writer.address_of(symbol.Referent.Defined(item), offset: 0)
+  mut writer.enter_memory(ssa.RegionRoot.StaticData, address)
+}
+
+public fn address_static(writer: mut emission.Writer, item: symbol.Symbol) -> Held {
+  hold_memory(enter_static(mut writer, item))
+}
+
+public fn Location.position(self) -> Position {
+  copy self.position
+}
+
+public fn Location.field(self, offset: UInt64) -> Result[Location, ValueError]
+  cost time O(1)
+  cost allocations == 0
+{
+  let Some(total) = integers.checked_add(self.offset, offset) else {
+    return Err(ValueError.TooLarge)
+  }
+  Ok(Location(base: self.base, offset: total, position: self.position.field(offset)?, is_conditional: self.is_conditional))
+}
+
+public fn Location.address(self, writer: mut emission.Writer) -> ssa.ValueId {
+  mut writer.compute_offset(self.base, self.offset)
+}
+
+public fn Location.access(self, writer: mut emission.Writer, bytes: UInt64) -> Result[emission.Memory, ValueError] {
+  let place = self.position.name(mut writer, bytes)
+  if !self.is_conditional {
+    return Ok(emission.follow_pointer(self.address(mut writer), place))
+  }
+  let end = integers.checked_add(self.offset, bytes).ok_or(ValueError.TooLarge)?
+  let base = mut writer.refine(self.base, pointer, ssa.Claim.Dereferenceable(end))
+  Ok(emission.follow_pointer(mut writer.compute_offset(base, self.offset), place))
+}
+
+public fn Location.load(self, writer: mut emission.Writer, type: scalar.Scalar) -> Result[Held, ValueError] {
+  let memory = self.access(mut writer, type.bytes(scalar.PointerWidth.Bits64))?
+  let value = mut writer.load(type, memory)
+  Ok(Held(value, referent: if type is Pointer { Some(self.position.pointee(mut writer)) } else { None }))
+}
+
+public fn Location.store(
+  self,
+  writer: mut emission.Writer,
+  type: scalar.Scalar,
+  held: Held,
+) -> Result[Unit, ValueError] {
+  let memory = self.access(mut writer, type.bytes(scalar.PointerWidth.Bits64))?
+  mut writer.store(memory, held.value)
+  if type is Pointer && held.referent is Some(referent) {
+    relate_reached(mut writer, self.position.pointee(mut writer), referent)
+  }
+  Ok(Unit)
+}
+
+public fn Held.follow(self) -> Result[Location, ValueError]
+  cost time O(1)
+  cost allocations == 0
+{
+  let Some(referent) = self.referent else {
+    return Err(ValueError.UnnamedReferent)
+  }
+  Ok(Location(base: self.value, offset: 0, position: Position.start(referent), is_conditional: true))
+}
+
+fn Held.follow_elements(self, writer: mut emission.Writer) -> Result[Location, ValueError] {
+  let start = self.follow()?
+  let elements = Position.start(elements_of(mut writer, start.position.object))
+  Ok(start with (position: elements))
+}
+
+public fn Held.step_to(self, writer: mut emission.Writer, index: ssa.ValueId, stride: UInt64) -> Held {
+  Held(value: mut writer.compute_element(self.value, index, stride), referent: self.referent)
+}
+
+fn find_header(buffer: layout.Layout) -> Result[layout.Header, ValueError] {
+  match buffer.form {
+    Buffer(pointer_width, ..) => Ok(layout.header_of(pointer_width))
+    _ => Err(ValueError.MismatchedValue)
+  }
+}
+
+public fn find_field_offset(
+  layouts: layout.Layouts,
+  record: layout.Layout,
+  index: UInt64,
+) -> Result[UInt64, ValueError] {
+  match read_parts(layouts, record)? {
+    Record(fields) if index < fields.length() => Ok(fields[index].offset)
+    _ => Err(ValueError.MismatchedValue)
+  }
+}
+
+public fn find_payload_offset(
+  layouts: layout.Layouts,
+  sum: layout.Layout,
+  variant: UInt64,
+  index: UInt64,
+) -> Result[UInt64, ValueError] {
+  let Sum(payloads, ..) = read_parts(layouts, sum)? else {
+    return Err(ValueError.MismatchedValue)
+  }
+  match payloads.get(variant) {
+    Some(Inline(fields)) if index < fields.length() => Ok(fields[index].offset)
+    Some(Boxed(pointer)) => Ok(pointer.offset)
+    _ => Err(ValueError.MismatchedValue)
+  }
+}
+
+type Container =
+  | Buffer(header: layout.Header)
+  | Array(count: UInt64, size: UInt64)
+
+public opaque type ElementSequence(location: Location, container: Container)
+
+public fn open_sequence(
+  layouts: layout.Layouts,
+  location: own Location,
+  contents: layout.Layout,
+) -> Result[ElementSequence, ValueError] {
+  if contents.form is Buffer(pointer_width, ..) {
+    return Ok(ElementSequence(own location, container: Container.Buffer(layout.header_of(pointer_width))))
+  }
+  match read_parts(layouts, contents)? {
+    Array(count, ..) => Ok(ElementSequence(own location, container: Container.Array(count, size: contents.size)))
+    _ => Err(ValueError.MismatchedValue)
+  }
+}
+
+public fn ElementSequence.start(self, writer: mut emission.Writer) -> Result[Held, ValueError] {
+  match self.container {
+    Array(size, ..) => Ok(address_of(mut writer, self.location, size))
+    Buffer(header) => self.location.field(header.address)?.load(mut writer, pointer)
+  }
+}
+
+public fn ElementSequence.element(
+  self,
+  writer: mut emission.Writer,
+  index: ssa.ValueId,
+  element: layout.Layout,
+) -> Result[Location, ValueError] {
+  self.start(mut writer)?.step_to(mut writer, index, stride: element.size).follow_elements(mut writer)
+}
+
+public type Position(object: emission.PlaceId, offset: UInt64)
+
+public fn name_external(writer: mut emission.Writer) -> emission.PlaceId {
+  mut writer.name_root(ssa.RegionRoot.External)
+}
+
+fn parameter_memory(writer: mut emission.Writer, index: UInt64) -> emission.PlaceId {
+  mut writer.name_root(ssa.RegionRoot.ParameterMemory(index))
+}
+
+public fn relate_reached(writer: mut emission.Writer, first: emission.PlaceId, second: emission.PlaceId) {
+  let reached = mut writer.reach(first)
+  mut writer.relate(reached, mut writer.reach(second))
+}
+
+fn elements_of(writer: mut emission.Writer, object: emission.PlaceId) -> emission.PlaceId {
+  mut writer.extend(object, [signature.PathStep.Elements])
+}
+
+public fn Position.start(object: emission.PlaceId) -> Position
+  cost time O(1)
+  cost allocations == 0
+{
+  Position(object, offset: 0)
+}
+
+public fn Position.field(self, offset: UInt64) -> Result[Position, ValueError]
+  cost time O(1)
+  cost allocations == 0
+{
+  let Some(total) = integers.checked_add(self.offset, offset) else {
+    return Err(ValueError.TooLarge)
+  }
+  Ok(Position(object: self.object, offset: total))
+}
+
+public fn Position.name(self, writer: mut emission.Writer, bytes: UInt64) -> emission.PlaceId {
+  mut writer.extend(self.object, [signature.PathStep.Bytes(offset: self.offset, length: bytes)])
+}
+
+fn Position.pointee(self, writer: mut emission.Writer) -> emission.PlaceId {
+  let pointer_steps = [signature.PathStep.Bytes(offset: self.offset, length: pointer_bytes), signature.PathStep.Pointee]
+  mut writer.extend(self.object, pointer_steps)
+}
+
+public fn Position.inline_element(self, writer: mut emission.Writer, array_bytes: UInt64) -> Position {
+  let array_steps = [signature.PathStep.Bytes(offset: self.offset, length: array_bytes), signature.PathStep.Elements]
+  Position.start(mut writer.extend(self.object, array_steps))
+}
+
+public type Pointee(target: layout.PointerKind, object: emission.PlaceId)
+
+fn locate_pointee(
+  writer: mut emission.Writer,
+  pointer: layout.HeldPointer,
+  position: Position,
+) -> Result[emission.PlaceId, ValueError] {
+  var container = position
+  for array in pointer.arrays {
+    container = container.field(array.offset)?.inline_element(mut writer, array.size)
+  }
+  Ok(container.field(pointer.offset)?.pointee(mut writer))
+}
+
+public fn list_pointees(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: layout.Layout,
+  position: Position,
+) -> Result[List[Pointee], ValueError] {
+  if !layouts.holds(value) {
+    return Err(ValueError.UnknownLayout)
+  }
+  var pointees: List[Pointee] = []
+  var failure: Option[ValueError] = None
+  layouts.visit_pointers(value, fn(pointer) modifies writer, pointees, failure {
+    match locate_pointee(mut writer, pointer, position) {
+      Ok(object) => mut pointees.push(Pointee(target: pointer.target, object))
+      Err(error) => failure = Some(own error)
+    }
+  })
+  if own failure is Some(error) { Err(own error) } else { Ok(own pointees) }
+}
+
+fn ElementSequence.header(self) -> Result[layout.Header, ValueError] {
+  match self.container {
+    Buffer(header) => Ok(header)
+    Array(..) => Err(ValueError.MismatchedValue)
+  }
+}
+
+public fn ElementSequence.length(self, writer: mut emission.Writer) -> Result[ssa.ValueId, ValueError] {
+  if self.container is Array(count, ..) {
+    return Ok(numbers.make_constant(mut writer, meaning.word, bits: count))
+  }
+  Ok(self.location.field(self.header()?.length)?.load(mut writer, meaning.word)?.value)
+}
+
+public fn ElementSequence.capacity(self, writer: mut emission.Writer) -> Result[ssa.ValueId, ValueError] {
+  Ok(self.location.field(self.header()?.capacity)?.load(mut writer, meaning.word)?.value)
+}
+
+public fn ElementSequence.set_length(
+  self,
+  writer: mut emission.Writer,
+  length: ssa.ValueId,
+) -> Result[Unit, ValueError] {
+  self.location.field(self.header()?.length)?.store(mut writer, meaning.word, hold_number(length))
+}
+
+fn move_elements(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  target: Location,
+  source: Location,
+  element: layout.Layout,
+  count: ssa.ValueId,
+) -> Result[Unit, ValueError] {
+  if element.size == 0 {
+    return Ok(Unit)
+  }
+  let size = numbers.make_constant(mut writer, meaning.word, bits: element.size)
+  let multiply = meaning.IntegerBinary.Multiply
+  let bytes = numbers.combine_integers(mut writer, multiply, scalar.Width.Bits64, left: count, right: size)
+  let written = address_of(mut writer, target, element.size).point()?
+  let read = address_of(mut writer, source, element.size).point()?
+  mut writer.copy_bytes(written, read, bytes)
+  relate_pointees(
+    mut writer,
+    list_pointees(layouts, mut writer, element, target.position)?,
+    list_pointees(layouts, mut writer, element, source.position)?,
+  )
+  Ok(Unit)
+}
+
+public fn take_last(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  sequence: ElementSequence,
+  element: layout.Layout,
+) -> Result[Value, ValueError] {
+  let length = sequence.length(mut writer)?
+  let one = numbers.make_constant(mut writer, meaning.word, bits: 1)
+  let last = numbers.subtract_words(mut writer, left: length, right: one)
+  let taken = load_value(layouts, mut writer, sequence.element(mut writer, last, element)?, element)?
+  sequence.set_length(mut writer, last)?
+  Ok(own taken)
+}
+
+public fn take_at(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  sequence: ElementSequence,
+  element: layout.Layout,
+  index: ssa.ValueId,
+) -> Result[Value, ValueError] {
+  let length = sequence.length(mut writer)?
+  let one = numbers.make_constant(mut writer, meaning.word, bits: 1)
+  let after = numbers.add_words(mut writer, left: index, right: one)
+  let target = sequence.element(mut writer, index, element)?
+  let taken = load_value(layouts, mut writer, target, element)?
+  let count = numbers.subtract_words(mut writer, left: length, right: after)
+  let following = sequence.element(mut writer, after, element)?
+  move_elements(layouts, mut writer, target, following, element, count)?
+  sequence.set_length(mut writer, numbers.subtract_words(mut writer, left: length, right: one))?
+  Ok(own taken)
+}
+
+public fn put_last(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  sequence: ElementSequence,
+  element: layout.Layout,
+  value: Value,
+  is_move: Bool,
+) -> Result[Unit, ValueError] {
+  let length = sequence.length(mut writer)?
+  write_value(layouts, mut writer, sequence.element(mut writer, length, element)?, value, is_move)?
+  let one = numbers.make_constant(mut writer, meaning.word, bits: 1)
+  sequence.set_length(mut writer, numbers.add_words(mut writer, left: length, right: one))
+}
+
+public fn put_at(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  sequence: ElementSequence,
+  element: layout.Layout,
+  index: ssa.ValueId,
+  value: Value,
+  is_move: Bool,
+) -> Result[Unit, ValueError] {
+  let length = sequence.length(mut writer)?
+  let one = numbers.make_constant(mut writer, meaning.word, bits: 1)
+  let after = numbers.add_words(mut writer, left: index, right: one)
+  let count = numbers.subtract_words(mut writer, left: length, right: index)
+  let target = sequence.element(mut writer, index, element)?
+  let inserted = copy_value(layouts, mut writer, copy value)?
+  move_elements(layouts, mut writer, sequence.element(mut writer, after, element)?, target, element, count)?
+  write_value(layouts, mut writer, target, inserted, is_move)?
+  sequence.set_length(mut writer, numbers.add_words(mut writer, left: length, right: one))
+}
+
+public fn append_elements(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  target: ElementSequence,
+  source: ElementSequence,
+  element: layout.Layout,
+) -> Result[Unit, ValueError] {
+  let length = target.length(mut writer)?
+  let added = source.length(mut writer)?
+  let end = target.element(mut writer, length, element)?
+  let start = source.start(mut writer)?.follow_elements(mut writer)?
+  move_elements(layouts, mut writer, end, start, element, count: added)?
+  target.set_length(mut writer, numbers.add_words(mut writer, left: length, right: added))
+}
+
+public fn append_run(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  target: ElementSequence,
+  first: Held,
+  added: ssa.ValueId,
+  element: layout.Layout,
+) -> Result[Unit, ValueError] {
+  let length = target.length(mut writer)?
+  let end = target.element(mut writer, length, element)?
+  move_elements(layouts, mut writer, end, first.follow_elements(mut writer)?, element, count: added)?
+  target.set_length(mut writer, numbers.add_words(mut writer, left: length, right: added))
+}
+
+fn describe_moved_elements(
+  layouts: layout.Layouts,
+  element: layout.Layout,
+  declared: convention.Produced,
+) -> Option[convention.Produced] {
+  if !layouts.holds(element) {
+    return None
+  }
+  if !layouts.is_borrowed(element) {
+    return Some(copy declared)
+  }
+  let block = layout.PointerKind.Box(hold: layout.Hold.Owned, beneath: layout.nothing_beneath)
+  let returned = layout.lay_out_pointer(block, scalar.PointerWidth.Bits64)
+  Some(convention.return_from(returned, convention.Provenance.Fresh))
+}
+
+fn declare_resize(layouts: layout.Layouts, element: layout.Layout) -> Result[signature.Function.Defined, ValueError] {
+  let declared = routines.describe_routine(routines.Routine.ResizeBuffer)
+  let produced = describe_moved_elements(layouts, element, declared.produced).ok_or(ValueError.MismatchedValue)?
+  if !convention.parameters_are_known(declared.parameters, produced) {
+    return Err(ValueError.MismatchedValue)
+  }
+  let interface = own declared with (produced: own produced)
+  if !interface.is_in(layouts) {
+    return Err(ValueError.UnknownLayout)
+  }
+  let lowered = convention.lower(layouts, interface)
+  Ok(
+    signature.Function.Defined(
+      symbol: routines.routine_symbol(routines.Routine.ResizeBuffer),
+      signature: copy lowered.signature,
+    ),
+  )
+}
+
+public fn reallocate(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  sequence: ElementSequence,
+  element: layout.Layout,
+  capacity: ssa.ValueId,
+  site: Held,
+  origin: ssa.Origin,
+) -> Result[Unit, ValueError] {
+  let header = sequence.header()?
+  let address = sequence.location.field(header.address)?
+  let elements = address.position.pointee(mut writer)
+  let arguments = [
+    pass_pointer(sequence.start(mut writer)?),
+    emission.Argument.Plain(sequence.capacity(mut writer)?),
+    emission.Argument.Plain(capacity),
+    emission.Argument.Plain(numbers.make_constant(mut writer, meaning.word, bits: element.size)),
+    emission.Argument.Plain(numbers.make_constant(mut writer, meaning.word, bits: element.alignment)),
+    pass_pointer(site),
+  ]
+  let routine = emission.Callee.Declared(declare_resize(layouts, element)?)
+  let results = emit_call(mut writer, own routine, own arguments, [[elements]], Some(own origin))?
+  let resized = (copy results.first()).ok_or(ValueError.MismatchedValue)?
+  address.store(mut writer, pointer, Held(value: resized, referent: Some(elements)))?
+  sequence.location.field(header.capacity)?.store(mut writer, meaning.word, hold_number(capacity))
+}
+
+fn relate_pointees(writer: mut emission.Writer, first: List[Pointee], second: List[Pointee]) {
+  for index, held in first.enumerate() {
+    if second.get(index) is Some(other) {
+      relate_reached(mut writer, held.object, other.object)
+    }
+  }
+}
+
+fn list_objects(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  location: Location,
+  stored: layout.Layout,
+) -> Result[List[emission.PlaceId], ValueError] {
+  Ok(list_pointees(layouts, mut writer, stored, location.position)?.map(fn(pointee) { pointee.object }))
+}
+
+fn list_referents(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: Value,
+) -> Result[List[emission.PlaceId], ValueError] {
+  match value {
+    Nothing => Ok([])
+    Scalar(held, ..) => match held.referent {
+      Some(referent) => Ok([referent])
+      None => Ok([])
+    }
+    Stored(location, layout: stored) => list_objects(layouts, mut writer, location, stored)
+    Built(temporary, layout: stored) => list_objects(layouts, mut writer, temporary.location, stored)
+  }
+}
+
+fn relate_to_external(writer: mut emission.Writer, referent: emission.PlaceId) {
+  let reached = mut writer.reach(referent)
+  mut writer.relate(reached, name_external(mut writer))
+}
+
+public fn expose(layouts: layout.Layouts, writer: mut emission.Writer, value: Value) -> Result[Unit, ValueError] {
+  for referent in list_referents(layouts, mut writer, value)? {
+    relate_to_external(mut writer, referent)
+  }
+  Ok(Unit)
+}
+
+fn find_moved_allocation(writer: emission.Writer, held: Held, is_move: Bool) -> Option[emission.PlaceId] {
+  let referent = held.referent?
+  let place = writer.find_place(referent)?
+  if is_move && place.root is Allocated(_) && place.path.is_empty() { Some(referent) } else { None }
+}
+
+public fn write_value(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  target: Location,
+  value: Value,
+  is_move: Bool,
+) -> Result[Unit, ValueError] {
+  match value {
+    Nothing => Ok(Unit)
+    Scalar(held, type) => {
+      if find_moved_allocation(writer, held, is_move) is Some(allocation) {
+        target.store(mut writer, type, hold_number(held.value))?
+        mut writer.adopt(allocation, target.position.pointee(mut writer))
+        return Ok(Unit)
+      }
+      target.store(mut writer, type, held)
+    }
+    Stored(location, layout: stored) => copy_memory(layouts, mut writer, target, location, stored)
+    Built(temporary, layout: stored) => copy_memory(layouts, mut writer, target, temporary.location, stored)
+  }
+}
+
+fn copy_memory(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  target: Location,
+  source: Location,
+  stored: layout.Layout,
+) -> Result[Unit, ValueError] {
+  let bytes = numbers.make_constant(mut writer, meaning.word, bits: stored.size)
+  let read = source.access(mut writer, stored.size)?
+  let overwritten = target.access(mut writer, stored.size)?
+  mut writer.copy_bytes(overwritten, read, bytes)
+  relate_pointees(
+    mut writer,
+    list_pointees(layouts, mut writer, stored, target.position)?,
+    list_pointees(layouts, mut writer, stored, source.position)?,
+  )
+  Ok(Unit)
+}
+
+fn find_layout(value: Value) -> Option[layout.Layout] {
+  match value {
+    Nothing | Scalar(..) => None
+    Stored(layout: stored, ..) | Built(layout: stored, ..) => Some(stored)
+  }
+}
+
+fn copy_value(layouts: layout.Layouts, writer: mut emission.Writer, value: own Value) -> Result[Value, ValueError] {
+  let Some(stored) = find_layout(value) else {
+    return Ok(own value)
+  }
+  build_value(mut writer, stored, fn(writer, target) {
+    write_value(layouts, mut writer, target, value, is_move: false)
+  })
+}
+
+fn load_scalar(
+  writer: mut emission.Writer,
+  location: Location,
+  stored: layout.Layout,
+) -> Result[Option[Value], ValueError] {
+  if stored.size == 0 {
+    return Ok(Some(Value.Nothing))
+  }
+  match stored.scalar() {
+    Some(type) => Ok(Some(Value.Scalar(held: location.load(mut writer, type)?, type)))
+    None => Ok(None)
+  }
+}
+
+public fn read_value(writer: mut emission.Writer, value: own Value) -> Result[Value, ValueError] {
+  let scalar: Option[Value] = match value {
+    Nothing | Scalar(..) => None
+    Stored(location, layout: stored) => load_scalar(mut writer, location, stored)?
+    Built(temporary, layout: stored) => load_scalar(mut writer, temporary.location, stored)?
+  }
+  Ok((own scalar).unwrap_or(own value))
+}
+
+public fn load_value(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  location: Location,
+  contents: layout.Layout,
+) -> Result[Value, ValueError] {
+  let read = read_value(mut writer, Value.Stored(location: copy location, layout: contents))?
+  copy_value(layouts, mut writer, own read)
+}
+
+public fn lend_value[Failure](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: Value,
+  contents: layout.Layout,
+  use_memory: fn(mut emission.Writer, Location) -> Result[Unit, Failure],
+) -> Result[Result[Unit, Failure], ValueError] {
+  match value {
+    Stored(location, ..) => Ok(use_memory(mut writer, location))
+    Built(temporary, ..) => Ok(use_memory(mut writer, temporary.location))
+    Nothing | Scalar(..) => {
+      let slot = ssa.Slot(bytes: contents.size, alignment: contents.alignment)
+      let location = locate_memory(mut writer.reserve_for_statement(slot))
+      write_value(layouts, mut writer, location, value, is_move: true)?
+      Ok(use_memory(mut writer, location))
+    }
+  }
+}
+
+fn join_referents(
+  writer: mut emission.Writer,
+  first: Option[emission.PlaceId],
+  second: Option[emission.PlaceId],
+) -> Option[emission.PlaceId] {
+  if first is Some(place) && second is Some(other) {
+    if place != other {
+      relate_reached(mut writer, place, other)
+    }
+    return Some(place)
+  }
+  if first is Some(_) { first } else { second }
+}
+
+public fn hold_choice(writer: mut emission.Writer, chosen: ssa.ValueId, first: Held, second: Held) -> Held {
+  Held(value: chosen, referent: join_referents(mut writer, first.referent, second.referent))
+}
+
+public fn select(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  condition: ssa.ValueId,
+  yes: Value,
+  no: Value,
+) -> Result[Value, ValueError] {
+  if find_layout(yes) is Some(stored) && find_layout(no) is Some(_) {
+    return build_value(mut writer, stored, fn(writer, target) {
+      let arms = mut writer.branch(condition)
+      mut writer.resume(arms.yes)
+      write_value(layouts, mut writer, target, yes, is_move: false)?
+      let chosen = writer.leave([])
+      mut writer.resume(arms.no)
+      write_value(layouts, mut writer, target, no, is_move: false)?
+      let _ = mut writer.join([own chosen, writer.leave([])], types: [])
+      Ok(Unit)
+    })
+  }
+  match yes, no {
+    Nothing, Nothing => Ok(Value.Nothing)
+    Scalar(held: first, type), Scalar(held: second, ..) => {
+      let value = mut writer.compute(ssa.Operation.Select(type, condition, yes: first.value, no: second.value))
+      Ok(Value.Scalar(held: hold_choice(mut writer, value, first, second), type))
+    }
+    _, _ => Err(ValueError.MismatchedValue)
+  }
+}
+
+public fn convert(
+  writer: mut emission.Writer,
+  conversion: meaning.Conversion,
+  operand: Held,
+) -> Result[Held, ValueError] {
+  let value = mut writer.compute(ssa.Operation.Convert(conversion, value: operand.value))
+  match conversion {
+    PointerToInteger => {
+      let exposed = operand.referent.ok_or(ValueError.UnnamedReferent)?
+      relate_to_external(mut writer, exposed)
+      Ok(hold_number(value))
+    }
+    IntegerToPointer => Ok(hold_external(mut writer, value))
+    _ => Ok(hold_number(value))
+  }
+}
+
+fn split_parts(
+  writer: mut emission.Writer,
+  value: Value,
+  parts: List[layout.RegisterPart],
+) -> Result[List[ssa.ValueId], ValueError] {
+  match value {
+    Nothing => Err(ValueError.MismatchedValue)
+    Scalar(held, type) => {
+      if parts.length() != 1 || parts[0].scalar != type {
+        return Err(ValueError.MismatchedValue)
+      }
+      Ok([held.value])
+    }
+    Stored(location, ..) => load_parts(mut writer, location, parts)
+    Built(temporary, ..) => load_parts(mut writer, temporary.location, parts)
+  }
+}
+
+fn load_parts(
+  writer: mut emission.Writer,
+  location: Location,
+  parts: List[layout.RegisterPart],
+) -> Result[List[ssa.ValueId], ValueError] {
+  var values: List[ssa.ValueId] = []
+  for part in parts {
+    mut values.push(location.field(part.offset)?.load(mut writer, part.scalar)?.value)
+  }
+  Ok(own values)
+}
+
+fn list_part_referents(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: Value,
+  part: layout.RegisterPart,
+) -> Result[List[emission.PlaceId], ValueError] {
+  let position = match value {
+    Nothing | Scalar(..) => return list_referents(layouts, mut writer, value)
+    Stored(location, ..) => location.position
+    Built(temporary, ..) => temporary.location.position
+  }
+  var referents: List[emission.PlaceId] = []
+  for held in part.pointers {
+    mut referents.push(locate_pointee(mut writer, held, position)?)
+  }
+  Ok(own referents)
+}
+
+public fn address_of(writer: mut emission.Writer, location: Location, bytes: UInt64) -> Held {
+  Held(value: location.address(mut writer), referent: Some(location.position.name(mut writer, bytes)))
+}

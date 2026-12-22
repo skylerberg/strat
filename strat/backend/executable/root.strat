@@ -1,0 +1,899 @@
+use backend.compilation_input
+use backend.scalar
+use backend.symbol
+use core
+use core.identity
+use standard.collections
+use standard_library.libc
+use support.language
+
+public type PathStep =
+  | Field(field: UInt64)
+  | VariantField(variant: UInt64, field: UInt64)
+  | Box(variant: UInt64)
+  | Elements
+
+public type Root =
+  | Storage(local: LocalId)
+  | Incoming(local: LocalId)
+  | Static
+  | External
+
+public type Origin(root: Root, path: List[PathStep])
+
+public type SourceAccess = Read | Change
+
+public type Dependency(path: List[PathStep], origin: Origin, access: SourceAccess)
+
+public type Dependencies(held: List[Dependency], behind: List[Dependency])
+
+public type EnclosingBody = Root | Lambda(index: UInt64)
+
+public type Part =
+  | Root
+  | Lambda(index: UInt64)
+  | Task(body: EnclosingBody, group: GroupId, index: UInt64)
+
+public type EnclosedTask(
+  body: view Body,
+  signature: view compilation_input.Signature,
+  group: view Group,
+  task: view Task,
+)
+
+public type Entry =
+  | Root(body: view Body, signature: view compilation_input.Signature)
+  | Lambda(lambda: view Lambda)
+  | Task(enclosed: EnclosedTask)
+
+fn list_group_ids[End](region: Region[End]) -> List[GroupId]
+  decreases region
+{
+  var ids: List[GroupId] = []
+  for block in region.blocks {
+    if block.terminator is RunGroup(id, group, ..) {
+      mut ids.push(id)
+      match group.work {
+        Branches(tasks) => for task in tasks {
+          mut ids.append(list_group_ids(task.region))
+        }
+        Iterations(task, ..) => mut ids.append(list_group_ids(task.region))
+      }
+    }
+  }
+  ids
+}
+
+fn Group.find_nested(self, wanted: GroupId) -> Option[view Group]
+  views self
+  decreases self
+{
+  match self.work {
+    Branches(tasks) => {
+      for task in tasks {
+        if find_group(task.region, wanted) is Some(group) {
+          return Some(group)
+        }
+      }
+      None
+    }
+    Iterations(task, ..) => find_group(task.region, wanted)
+  }
+}
+
+fn find_group[End](region: view Region[End], wanted: GroupId) -> Option[view Group]
+  views region
+  decreases region
+{
+  for block in region.blocks {
+    if block.terminator is RunGroup(id, group, ..) {
+      if id == wanted {
+        return Some(group)
+      }
+      if group.find_nested(wanted) is Some(nested) {
+        return Some(nested)
+      }
+    }
+  }
+  None
+}
+
+public fn Work.count_tasks(self) -> UInt64 {
+  match self {
+    Branches(tasks) => tasks.length()
+    Iterations(..) => 1
+  }
+}
+
+public fn Work.find_task(self, position: UInt64) -> Option[view Task]
+  views self
+{
+  match self {
+    Branches(tasks) => tasks.get(position)
+    Iterations(task, ..) => if position == 0 { Some(task) } else { None }
+  }
+}
+
+fn append_task_parts[End](enclosing: EnclosingBody, region: Region[End], parts: mut List[Part])
+  decreases region
+{
+  for block in region.blocks {
+    if block.terminator is RunGroup(id, group, ..) {
+      match group.work {
+        Branches(tasks) => {
+          for index in 0..tasks.length() {
+            mut parts.push(Part.Task(body: enclosing, group: id, index))
+          }
+          for task in tasks {
+            append_task_parts(enclosing, task.region, mut parts)
+          }
+        }
+        Iterations(task, ..) => {
+          mut parts.push(Part.Task(body: enclosing, group: id, index: 0))
+          append_task_parts(enclosing, task.region, mut parts)
+        }
+      }
+    }
+  }
+}
+
+fn list_task_parts(enclosing: EnclosingBody, body: Body) -> List[Part] {
+  var parts: List[Part] = []
+  append_task_parts(enclosing, body.region, mut parts)
+  parts
+}
+
+public fn Graph.list_parts(self) -> List[Part] {
+  var parts = [Part.Root]
+  mut parts.append(list_task_parts(EnclosingBody.Root, self.root))
+  for index, lambda in self.lambdas.enumerate() {
+    mut parts.push(Part.Lambda(index))
+    mut parts.append(list_task_parts(EnclosingBody.Lambda(index), lambda.body))
+  }
+  parts
+}
+
+fn find_task(
+  body: view Body,
+  signature: view compilation_input.Signature,
+  id: GroupId,
+  index: UInt64,
+) -> Option[Entry]
+  views body, signature
+{
+  let group = find_group(body.region, id)?
+  let task = group.work.find_task(index)?
+  Some(Entry.Task(EnclosedTask(body, signature, group, task)))
+}
+
+public fn Graph.find_entry(self, part: Part) -> Option[Entry]
+  views self
+{
+  match part {
+    Root => Some(Entry.Root(body: self.root, signature: self.signature))
+    Lambda(index) => Some(Entry.Lambda(self.lambdas.get(index)?))
+    Task(body: Root, group, index) => find_task(self.root, self.signature, group, index)
+    Task(body: Lambda(enclosing), group, index) => {
+      let lambda = self.lambdas.get(enclosing)?
+      find_task(lambda.body, lambda.signature, group, index)
+    }
+  }
+}
+
+public type BlockId(index: UInt64)
+
+public type LambdaId(index: UInt64)
+
+public type GroupId(index: UInt64)
+
+public type Counting(start: IntegerOperand, stop: IntegerOperand, is_inclusive: Bool)
+  invariant start.type == stop.type
+
+public type Iteration =
+  | Range(counting: Counting)
+  | Pull(cursor: PlaceId, next: CalleeId)
+
+public type VariantSwitch(sum: PlaceId, targets: List[Option[BlockId]])
+
+public type IntegerSwitch(subject: IntegerOperand, cases: Map[UInt64, BlockId], default: BlockId)
+
+public type Terminator[End] =
+  | Goto(target: BlockId)
+  | EnterLoop(header: BlockId)
+  | Branch(condition: Condition, yes: BlockId, no: BlockId)
+  | SwitchVariant(choice: VariantSwitch)
+  | SwitchInteger(choice: IntegerSwitch)
+  | Loop(part: LocalId, iteration: Iteration, body: BlockId, after: BlockId)
+  | ContinueLoop(head: BlockId)
+  | RunGroup(id: GroupId, group: Group, after: Option[BlockId])
+  | CallWithoutReturn(callee: CalleeId, arguments: List[Passing])
+  | Panic(message: PlaceId)
+  | Todo(message: String)
+  | Unreachable
+  | Leave(end: End)
+
+public type FunctionEnd = Return(value: Operand)
+
+public type Payload(slot: LocalId, value: Operand)
+
+public type TaskEnd =
+  | Finish
+  | Cancel(exit: UInt64, payload: Option[Payload])
+
+public type Block[End](
+  loop: Option[BlockId],
+  statements: List[Statement],
+  terminator: Terminator[End],
+  terminator_origin: core.Origin,
+)
+
+public fn Terminator[End].list_targets(self) -> List[BlockId] {
+  match self {
+    Goto(target) | EnterLoop(header: target) => [target]
+    Branch(yes, no, ..) => [yes, no]
+    SwitchVariant(choice) => choice.targets.filter_map(fn(target) { target })
+    SwitchInteger(choice) => {
+      var targets = [choice.default]
+      for _, target in choice.cases {
+        mut targets.push(target)
+      }
+      targets
+    }
+    Loop(body, after, ..) => [body, after]
+    RunGroup(after, ..) => match after {
+      Some(target) => [target]
+      None => []
+    }
+    ContinueLoop(_) | CallWithoutReturn(..) | Panic(_) | Todo(_) | Unreachable | Leave(_) => []
+  }
+}
+
+fn are_cases_forward(cases: Map[UInt64, BlockId], index: UInt64, count: UInt64) -> Bool {
+  for _, target in cases {
+    if !(index < target.index && target.index < count) {
+      return false
+    }
+  }
+  true
+}
+
+fn is_forward_block[End](block: Block[End], index: UInt64, count: UInt64) -> Bool
+  ensures result == (
+    match block.loop {
+      Some(head) => head.index <= index
+      None => true
+    }
+      && match block.terminator {
+        Goto(target) | EnterLoop(header: target) => index < target.index && target.index < count
+        Branch(yes, no, ..) => index < yes.index && yes.index < count && index < no.index && no.index < count
+        SwitchVariant(choice) =>
+          forall j in 0..choice.targets.length() => match choice.targets[j] {
+            Some(target) => index < target.index && target.index < count
+            None => true
+          }
+        SwitchInteger(choice) => index < choice.default.index && choice.default.index < count
+          && are_cases_forward(choice.cases, index, count)
+        Loop(body, after, ..) => index < body.index && body.index < count && index < after.index && after.index < count
+        ContinueLoop(head) => head.index <= index
+        RunGroup(after: Some(target), ..) => index < target.index && target.index < count
+        RunGroup(after: None, ..) | CallWithoutReturn(..) | Panic(_) | Todo(_) | Unreachable | Leave(_) => true
+      }
+  )
+{
+  let loop_valid = match block.loop {
+    Some(head) => head.index <= index
+    None => true
+  }
+  let terminator_valid = match block.terminator {
+    Goto(target) | EnterLoop(header: target) => index < target.index && target.index < count
+    Branch(yes, no, ..) => index < yes.index && yes.index < count && index < no.index && no.index < count
+    SwitchVariant(choice) => {
+      var all_forward = true
+      for j in 0..choice.targets.length()
+        invariant all_forward == (
+          forall k in 0..j => match choice.targets[k] {
+            Some(target) => index < target.index && target.index < count
+            None => true
+          }
+        )
+      {
+        if choice.targets[j] is Some(target) && !(index < target.index && target.index < count) {
+          all_forward = false
+        }
+      }
+      all_forward
+    }
+    SwitchInteger(choice) => index < choice.default.index && choice.default.index < count
+      && are_cases_forward(choice.cases, index, count)
+    Loop(body, after, ..) => index < body.index && body.index < count && index < after.index && after.index < count
+    ContinueLoop(head) => head.index <= index
+    RunGroup(after: Some(target), ..) => index < target.index && target.index < count
+    RunGroup(after: None, ..) | CallWithoutReturn(..) | Panic(_) | Todo(_) | Unreachable | Leave(_) => true
+  }
+  loop_valid && terminator_valid
+}
+
+public opaque type Region[End](blocks: List[Block[End]])
+  invariant !blocks.is_empty()
+  invariant forall i in 0..blocks.length() =>
+    match blocks[i].loop {
+      Some(head) => head.index <= i
+      None => true
+    }
+      && match blocks[i].terminator {
+        Goto(target) | EnterLoop(header: target) => i < target.index && target.index < blocks.length()
+        Branch(yes, no, ..) =>
+          i < yes.index && yes.index < blocks.length() && i < no.index && no.index < blocks.length()
+        SwitchVariant(choice) =>
+          forall j in 0..choice.targets.length() => match choice.targets[j] {
+            Some(target) => i < target.index && target.index < blocks.length()
+            None => true
+          }
+        SwitchInteger(choice) => i < choice.default.index && choice.default.index < blocks.length()
+          && are_cases_forward(choice.cases, i, blocks.length())
+        Loop(body, after, ..) =>
+          i < body.index && body.index < blocks.length() && i < after.index && after.index < blocks.length()
+        ContinueLoop(head) => head.index <= i
+        RunGroup(after: Some(target), ..) => i < target.index && target.index < blocks.length()
+        RunGroup(after: None, ..) | CallWithoutReturn(..) | Panic(_) | Todo(_) | Unreachable | Leave(_) => true
+      }
+
+public fn Region[End].create(blocks: own List[Block[End]]) -> Option[Region[End]] {
+  for index, block in blocks.enumerate()
+    invariant forall i in 0..visited.length() => is_forward_block(blocks[i], i, blocks.length())
+  {
+    if !is_forward_block(block, index, blocks.length()) {
+      return None
+    }
+  }
+  if blocks.is_empty() { None } else { Some(Region(own blocks)) }
+}
+
+public fn Region[End].single(block: own Block[End]) -> Region[End]
+  requires block.loop is None
+  requires block.terminator is Leave(_) | Todo(_) | Unreachable | Panic(_) | CallWithoutReturn(..)
+{
+  Region(blocks: [own block])
+}
+
+public fn Region[End].blocks(self) -> view List[Block[End]]
+  views self
+{
+  self.blocks
+}
+
+public type EnvironmentSlot =
+  | Group
+  | Evidence(evidence: EvidenceId)
+  | Local(local: LocalId)
+
+public type Task(
+  region: Region[TaskEnd],
+  locals: List[LocalId],
+  environment: List[EnvironmentSlot],
+)
+
+public type Work =
+  | Branches(tasks: List[Task])
+  | Iterations(task: Task, item: LocalId, iteration: Iteration)
+
+public type Scheduling(open: CalleeId, spawn: CalleeId, join: CalleeId, cancel: CalleeId)
+
+public type Group(work: Work, scheduling: Scheduling, winner: Option[LocalId])
+
+public type LocalKind = Stored | Bound
+
+public type Addressing = Unaddressed | Viewed | Borrowed
+
+public type Local(
+  kind: LocalKind,
+  addressing: Addressing,
+  type: compilation_input.TypeId,
+  dependencies: Dependencies,
+)
+
+public type Body(
+  parameters: List[LocalId],
+  locals: List[Local],
+  head: Head,
+  region: Region[FunctionEnd],
+)
+
+public type Lambda(body: Body, environment: List[LocalId], signature: compilation_input.Signature)
+
+public type Graph(
+  signature: compilation_input.Signature,
+  root: Body,
+  lambdas: List[Lambda],
+)
+
+public type ProvisionId(index: UInt64)
+
+public type SequenceType(
+  type: compilation_input.TypeId,
+  records: List[compilation_input.TypeId],
+  buffer: compilation_input.TypeId,
+  element: compilation_input.TypeId,
+)
+  invariant if records.is_empty() { type == buffer } else { type == records[0] }
+
+public type EvidenceSource =
+  | Received(position: UInt64)
+  | Provided(provision: ProvisionId, binding: UInt64)
+  | Captured(position: UInt64)
+  | Own
+
+public type Evidence(capability: identity.DefinitionId, source: EvidenceSource)
+
+public opaque type EvidenceId(index: UInt64)
+
+public type Target =
+  | Instance(symbol: symbol.Symbol)
+  | Method(receiver: EvidenceId, slot: UInt64)
+  | Closure(function: PlaceId)
+  | Test(index: IntegerOperand)
+  | TestGroup(number: IntegerOperand)
+
+public type Callee(target: Target, signature: compilation_input.Signature, evidence: List[EvidenceId])
+  invariant evidence.length() == signature.capabilities.length()
+
+public opaque type CalleeId(index: UInt64)
+
+public opaque type Head(
+  places: Places,
+  evidence: collections.Interner[Evidence],
+  callees: collections.Interner[Callee],
+  sequences: collections.Interner[SequenceType],
+  literals: collections.Interner[compilation_input.Constant],
+)
+
+public fn Head.empty() -> Head {
+  Head(
+    places: Places.empty(),
+    evidence: collections.Interner.default(),
+    callees: collections.Interner.default(),
+    sequences: collections.Interner.default(),
+    literals: collections.Interner.default(),
+  )
+}
+
+public fn Head.places(self) -> view Places
+  views self
+{
+  self.places
+}
+
+public fn Head.add_place(mut self, place: own Place) -> Option[PlaceId] {
+  let is_known = match place.source {
+    Root(Literal(literal)) => literal.index < self.literals.count()
+    Selected(step: Range(slice, ..), ..) => slice.index < self.sequences.count()
+    Root(_) | Selected(..) => true
+  }
+  if is_known { mut self.places.add(own place) } else { None }
+}
+
+public fn Head.add_evidence(mut self, evidence: Evidence) -> EvidenceId {
+  EvidenceId(mut self.evidence.intern(evidence))
+}
+
+public fn Head.find_evidence(self, evidence: EvidenceId) -> Option[view Evidence]
+  views self
+{
+  if evidence.index < self.evidence.count() { Some(self.evidence.element(evidence.index)) } else { None }
+}
+
+public fn Head.add_callee(mut self, callee: own Callee) -> Option[CalleeId] {
+  let has_target = match callee.target {
+    Instance(_) => true
+    Method(receiver, ..) => receiver.index < self.evidence.count()
+    Closure(function) => self.places.holds(function)
+    Test(index: operand) | TestGroup(number: operand) => match operand.value.source {
+      Constant(_) => true
+      Read(place) => self.places.holds(place)
+    }
+  }
+  if has_target && callee.evidence.all(fn(passed) { passed.index < self.evidence.count() }) {
+    Some(CalleeId(mut self.callees.intern(own callee)))
+  } else {
+    None
+  }
+}
+
+public fn Head.find_callee(self, callee: CalleeId) -> Option[view Callee]
+  views self
+{
+  if callee.index < self.callees.count() { Some(self.callees.element(callee.index)) } else { None }
+}
+
+public fn Head.add_sequence(mut self, sequence: own SequenceType) -> SequenceId {
+  SequenceId(mut self.sequences.intern(own sequence))
+}
+
+public fn Head.find_sequence(self, sequence: SequenceId) -> Option[view SequenceType]
+  views self
+{
+  if sequence.index < self.sequences.count() { Some(self.sequences.element(sequence.index)) } else { None }
+}
+
+public fn Head.add_literal(mut self, literal: own compilation_input.Constant) -> LiteralId {
+  LiteralId(mut self.literals.intern(own literal))
+}
+
+public fn Head.literal_count(self) -> UInt64 {
+  self.literals.count()
+}
+
+public fn Head.find_literal(self, literal: LiteralId) -> Option[view compilation_input.Constant]
+  views self
+{
+  if literal.index < self.literals.count() { Some(self.literals.element(literal.index)) } else { None }
+}
+
+public type LocalId(index: UInt64)
+
+public type LiteralId(index: UInt64)
+
+public type SequenceId(index: UInt64)
+
+public opaque type PlaceId(index: UInt64)
+
+public type RootSource =
+  | Local(local: LocalId)
+  | Constant(constant: compilation_input.DataId)
+  | Literal(literal: LiteralId)
+
+public type VariantAccess = Fixed | Selected
+
+public type SequenceBase =
+  | Array(count: UInt64)
+  | Buffer
+
+public type Step =
+  | Field(field: UInt64)
+  | VariantField(access: VariantAccess, variant: UInt64, field: UInt64)
+  | DereferenceMutable
+  | DereferenceView
+  | Element(sequence: SequenceBase, index: IntegerOperand)
+  | Range(sequence: SequenceBase, start: IntegerOperand, stop: Option[IntegerOperand], slice: SequenceId)
+
+public type PlaceSource =
+  | Root(root: RootSource)
+  | Selected(base: PlaceId, step: Step)
+
+public type Place(source: PlaceSource, type: compilation_input.TypeId)
+
+fn ScalarOperand.reads_before(self, limit: UInt64) -> Bool {
+  match self.source {
+    Constant(_) => true
+    Read(place) => place.index < limit
+  }
+}
+
+fn Step.reads_before(self, limit: UInt64) -> Bool {
+  match self {
+    Element(index, ..) => index.value.reads_before(limit)
+    Range(start, stop, ..) => start.value.reads_before(limit)
+      && match stop {
+        Some(bound) => bound.value.reads_before(limit)
+        None => true
+      }
+    Field(_) | VariantField(..) | DereferenceMutable | DereferenceView => true
+  }
+}
+
+public fn PlaceId.order(self) -> UInt64
+  ensures result == self.index
+{
+  self.index
+}
+
+fn Place.follows_earlier(self, limit: UInt64) -> Bool
+  ensures result && self.source is Selected(base, ..) ==> base.order() < limit
+{
+  match self.source {
+    Root(_) => true
+    Selected(base, step) => base.index < limit && step.reads_before(limit)
+  }
+}
+
+public opaque type Places(entries: collections.Interner[Place])
+  invariant forall i in 0..entries.count() => entries.element(i).follows_earlier(i)
+
+public fn Places.empty() -> Places {
+  Places(collections.Interner.default())
+}
+
+public fn Places.holds(self, place: PlaceId) -> Bool {
+  place.index < self.entries.count()
+}
+
+public fn Places.find(self, place: PlaceId) -> Option[view Place]
+  views self
+  ensures result is Some(entry) && entry.source is Selected(base, ..) ==> base.order() < place.order()
+{
+  if place.index < self.entries.count() { Some(self.entries.element(place.index)) } else { None }
+}
+
+public fn Places.add(mut self, place: own Place) -> Option[PlaceId] {
+  if place.follows_earlier(self.entries.count()) { Some(PlaceId(mut self.entries.intern(own place))) } else { None }
+}
+
+public type Precision = Single | Double
+
+public type IntegerType(signedness: scalar.Signedness, width: scalar.Width)
+
+public type ScalarType =
+  | Integer(type: IntegerType)
+  | Float(precision: Precision)
+  | Truth
+  | Character
+  | Handle
+
+let byte: IntegerType = IntegerType(signedness: scalar.Signedness.Unsigned, width: scalar.Width.Bits8)
+let code_point: IntegerType = IntegerType(signedness: scalar.Signedness.Unsigned, width: scalar.Width.Bits32)
+
+public let word: IntegerType = IntegerType(signedness: scalar.Signedness.Unsigned, width: scalar.Width.Bits64)
+
+public fn ScalarType.integer(self) -> Option[IntegerType]
+  ensures self is Integer(type) ==> result == Some(type)
+{
+  match self {
+    Integer(type) => Some(type)
+    Truth => Some(byte)
+    Character | Handle => Some(code_point)
+    Float(_) => None
+  }
+}
+
+public type ScalarSource = Constant(bits: UInt64) | Read(place: PlaceId)
+
+public type ScalarOperand(source: ScalarSource, type: ScalarType)
+
+public type IntegerOperand(value: ScalarOperand, type: IntegerType)
+  invariant value.type.integer() == Some(type)
+
+public type FloatOperand(value: ScalarOperand, precision: Precision)
+  invariant value.type == ScalarType.Float(precision)
+
+public type Condition(value: ScalarOperand)
+  invariant value.type is Truth
+
+public fn find_scalar(primitive: language.Primitive) -> Option[ScalarType] {
+  let signed = fn(width: scalar.Width) { Some(ScalarType.Integer(IntegerType(signedness: scalar.Signedness.Signed, width))) }
+  let unsigned = fn(width: scalar.Width) { Some(ScalarType.Integer(IntegerType(signedness: scalar.Signedness.Unsigned, width))) }
+  match primitive {
+    Int8 => signed(scalar.Width.Bits8)
+    Int16 => signed(scalar.Width.Bits16)
+    Int32 => signed(scalar.Width.Bits32)
+    Int64 => signed(scalar.Width.Bits64)
+    UInt8 => unsigned(scalar.Width.Bits8)
+    UInt16 => unsigned(scalar.Width.Bits16)
+    UInt32 => unsigned(scalar.Width.Bits32)
+    UInt64 => unsigned(scalar.Width.Bits64)
+    Float32 => Some(ScalarType.Float(Precision.Single))
+    Float64 => Some(ScalarType.Float(Precision.Double))
+    Bool => Some(ScalarType.Truth)
+    Character => Some(ScalarType.Character)
+    Handle => Some(ScalarType.Handle)
+    Unit => None
+  }
+}
+
+public type Binding(capability: identity.DefinitionId, table: compilation_input.DataId, captured: List[EvidenceId])
+
+public type LockedBinding(binding: Binding, table: compilation_input.DataId)
+
+public type Bindings =
+  | Direct(bindings: List[Binding])
+  | Locked(tasks: EvidenceId, bindings: List[LockedBinding])
+
+public fn Bindings.list_capabilities(self) -> List[identity.DefinitionId] {
+  match self {
+    Direct(bindings) => bindings.map(fn(binding) { binding.capability })
+    Locked(bindings, ..) => bindings.map(fn(locked) { locked.binding.capability })
+  }
+}
+
+public type Provision(value: Option[PlaceId], bindings: Bindings)
+
+public type Operation =
+  | Buffer(value: BufferValue)
+  | Runtime(value: RuntimeValue)
+
+public type StatementKind =
+  | Assign(target: PlaceId, value: Value)
+  | Operate(target: Option[PlaceId], operation: Operation)
+  | Call(target: Option[PlaceId], callee: CalleeId, arguments: List[Passing])
+  | Bind(local: LocalId, source: PlaceId)
+  | BindReceiver(local: LocalId)
+  | CheckIndex(sequence: PlaceId, index: IntegerOperand)
+  | CheckRange(sequence: PlaceId, start: IntegerOperand, stop: Option[IntegerOperand])
+  | ChangeBuffer(effect: BufferEffect)
+  | ChangeRuntime(effect: RuntimeEffect)
+  | Provide(id: ProvisionId, provision: Provision)
+  | Assert(condition: Condition, message: String)
+  | Echo(text: PlaceId)
+  | Drop(place: PlaceId)
+  | FreeBox(sum: PlaceId, variant: UInt64)
+  | EndStorage(locals: List[LocalId])
+
+public type Statement(kind: StatementKind, origin: core.Origin)
+
+public type ScalarConstant(type: ScalarType, bits: UInt64)
+
+public type Operand =
+  | Empty
+  | Constant(value: ScalarConstant)
+  | Copy(place: PlaceId)
+  | Move(place: PlaceId)
+  | View(place: PlaceId)
+  | Borrow(place: PlaceId)
+
+public fn Operand.place(self) -> Option[PlaceId] {
+  match self {
+    Empty | Constant(_) => None
+    Copy(place) | Move(place) | View(place) | Borrow(place) => Some(place)
+  }
+}
+
+public type IntegerUnary = Negate | Complement | SwapBytes
+
+public type BitCount = LeadingZeros | TrailingZeros | Ones
+
+public type IntegerBinary =
+  | Add
+  | Subtract
+  | Multiply
+  | Divide
+  | Remainder
+  | WrappingAdd
+  | WrappingSubtract
+  | WrappingMultiply
+  | MultiplyHigh
+  | And
+  | Or
+  | ExclusiveOr
+
+public type IntegerShift = Left | Right | RotateLeft | RotateRight
+
+public type IntegerTest =
+  | AddOverflows
+  | SubtractOverflows
+  | MultiplyOverflows
+  | Equal
+  | NotEqual
+  | Less
+  | LessOrEqual
+  | Greater
+  | GreaterOrEqual
+
+public type FloatUnary = Negate | SquareRoot | Floor | Ceiling | Truncate | RoundToEven
+
+public type FloatBinary = Add | Subtract | Multiply | Divide | Remainder | CopySign
+
+public type FloatTest = Equal | NotEqual | Less | LessOrEqual | Greater | GreaterOrEqual | IeeeEqual | IeeeLess
+
+public type ScalarExpression =
+  | IntegerUnary(operation: IntegerUnary, operand: IntegerOperand)
+  | CountBits(count: BitCount, operand: IntegerOperand)
+  | IntegerBinary(operation: IntegerBinary, left: IntegerOperand, right: IntegerOperand)
+  | Shift(operation: IntegerShift, value: IntegerOperand, amount: IntegerOperand)
+  | TestIntegers(test: IntegerTest, left: IntegerOperand, right: IntegerOperand)
+  | FloatUnary(operation: FloatUnary, operand: FloatOperand)
+  | FloatBinary(operation: FloatBinary, left: FloatOperand, right: FloatOperand)
+  | TestFloats(test: FloatTest, left: FloatOperand, right: FloatOperand)
+  | IsNan(operand: FloatOperand)
+  | FusedMultiplyAdd(value: FloatOperand, multiplier: FloatOperand, addend: FloatOperand)
+  | FloatBits(operand: FloatOperand)
+  | FloatFromBits(operand: IntegerOperand, precision: Precision)
+  | Convert(operand: ScalarOperand, target: ScalarType)
+  | Fits(operand: ScalarOperand, target: IntegerType)
+  | Not(condition: Condition)
+  | Discriminant(sum: PlaceId)
+  invariant match self {
+    IntegerBinary(left, right, ..) | TestIntegers(left, right, ..) => left.type == right.type
+    FloatBinary(left, right, ..) | TestFloats(left, right, ..) => left.precision == right.precision
+    FusedMultiplyAdd(value, multiplier, addend) =>
+      value.precision == multiplier.precision && value.precision == addend.precision
+    FloatFromBits(operand, precision) => match precision {
+      Single => operand.type.width is Bits32
+      Double => operand.type.width is Bits64
+    }
+    _ => true
+  }
+
+let word_scalar: ScalarType = ScalarType.Integer(word)
+
+public fn ScalarExpression.type(self) -> ScalarType {
+  match self {
+    IntegerUnary(operand, ..) => operand.value.type
+    IntegerBinary(left: operand, ..) | Shift(value: operand, ..) => operand.value.type
+    FloatUnary(operand, ..) | FloatBinary(left: operand, ..) | FusedMultiplyAdd(value: operand, ..) =>
+      ScalarType.Float(operand.precision)
+    FloatFromBits(precision, ..) => ScalarType.Float(precision)
+    FloatBits(operand) => ScalarType.Integer(
+      IntegerType(signedness: scalar.Signedness.Unsigned, width: match operand.precision {
+        Single => scalar.Width.Bits32
+        Double => scalar.Width.Bits64
+      }),
+    )
+    CountBits(..) | Discriminant(_) => word_scalar
+    Convert(target, ..) => target
+    TestIntegers(..) | TestFloats(..) | IsNan(_) | Fits(..) | Not(_) => ScalarType.Truth
+  }
+}
+
+public type FieldValue(field: UInt64, value: Operand)
+
+public type Value =
+  | Use(operand: Operand)
+  | Scalar(expression: ScalarExpression)
+  | Record(type: compilation_input.TypeId, fields: List[FieldValue])
+  | Variant(type: compilation_input.TypeId, variant: UInt64, fields: List[FieldValue])
+  | Array(element: compilation_input.TypeId, elements: List[Operand])
+  | Clone(place: PlaceId)
+  | ConvertView(place: PlaceId, type: compilation_input.TypeId)
+  | ConvertClone(place: PlaceId, type: compilation_input.TypeId)
+  | Function(adapter: compilation_input.DataId)
+  | Lambda(lambda: LambdaId, captures: List[PlaceId])
+  | Order(type: compilation_input.TypeId, left: ScalarOperand, right: ScalarOperand)
+  | EqualValues(left: PlaceId, right: PlaceId)
+  | OrderValues(type: compilation_input.TypeId, left: PlaceId, right: PlaceId)
+  | HashValue(place: PlaceId, hasher: PlaceId, writer: CalleeId)
+
+public type Passing =
+  | Passed(operand: Operand)
+  | Viewed(place: PlaceId)
+  | Mutable(place: PlaceId)
+
+public type FillSource = Repeated(operand: Operand) | Cloned(place: PlaceId)
+
+public type BufferValue =
+  | CompareBytes(left: PlaceId, right: PlaceId)
+  | FindByte(bytes: PlaceId, byte: IntegerOperand)
+  | Create(element: compilation_input.TypeId, capacity: Option[IntegerOperand])
+  | Length(buffer: PlaceId)
+  | Capacity(buffer: PlaceId)
+  | Address(buffer: PlaceId)
+  | Pop(buffer: PlaceId)
+  | Remove(buffer: PlaceId, index: IntegerOperand)
+  | FromArray(array: PlaceId)
+  | FillArray(element: compilation_input.TypeId, count: UInt64, source: FillSource)
+  | Slice(buffer: PlaceId, start: IntegerOperand, stop: IntegerOperand)
+  | Reinterpret(buffer: PlaceId, sequence: SequenceId)
+  | ViewElement(buffer: PlaceId, index: IntegerOperand)
+
+public type BufferEffect =
+  | SetCapacity(buffer: PlaceId, capacity: IntegerOperand)
+  | Lengthen(buffer: PlaceId, by: IntegerOperand)
+  | Shorten(buffer: PlaceId, length: IntegerOperand)
+  | Push(buffer: PlaceId, value: Operand)
+  | Insert(buffer: PlaceId, index: IntegerOperand, value: Operand)
+  | Swap(buffer: PlaceId, first: IntegerOperand, second: IntegerOperand)
+  | Exchange(buffer: PlaceId, slot: IntegerOperand)
+
+public type ForeignCall: libc.ForeignCall[ScalarOperand, PlaceId]
+
+public type RuntimeValue =
+  | HandleFrom(descriptor: IntegerOperand)
+  | HandleDescriptor(handle: ScalarOperand)
+  | HandleRelease(handle: Operand)
+  | Share(contents: compilation_input.TypeId, value: Operand)
+  | SharedKey(shared: PlaceId)
+  | UpdateShared(shared: PlaceId, input: Operand, change: CalleeId)
+  | StartCoroutine(work: PlaceId, item: IntegerOperand)
+  | ResumeCoroutine(coroutine: IntegerOperand)
+  | SpawnTask(group: IntegerOperand, work: PlaceId, item: IntegerOperand)
+  | EnvironmentEntry(index: IntegerOperand, is_present: PlaceId)
+  | ReceiverKey
+  | ProgramArgument(vector: IntegerOperand, index: IntegerOperand)
+  | SeedPart(part: IntegerOperand)
+  | LiveBlocks
+  | TestGroup(index: IntegerOperand)
+  | LibcNumber(number: libc.Number, type: ScalarType)
+  | CallForeign(call: ForeignCall)
+
+public type RuntimeEffect =
+  | SuspendCoroutine
+  | RunRoot(work: PlaceId, item: IntegerOperand)
+  | ReportTestsTo(descriptor: IntegerOperand)

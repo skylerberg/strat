@@ -1,0 +1,2026 @@
+use backend.convention
+use backend.data
+use backend.emission
+use backend.foreign
+use backend.layout
+use backend.meaning
+use backend.numbers
+use backend.routines
+use backend.scalar
+use backend.sites
+use backend.ssa
+use backend.symbol
+use backend.values
+use core.identity
+use standard.numbers.integers
+use standard_library.libc
+
+type WrittenWord(word: values.Location, target: Place)
+
+type WrittenSlot =
+  | Outputs(words: List[WrittenWord], type: scalar.Scalar)
+  | Offset(word: values.Location, target: Place, buffer: Place)
+
+type Prepared(operand: values.Value, written: Option[WrittenSlot])
+
+fn pass_scalar(
+  writer: mut emission.Writer,
+  parameter: foreign.Parameter,
+  operand: Operand,
+) -> Result[values.Value, values.ValueError] {
+  match parameter.scalar, operand.type {
+    Integer(target), Integer(source) if source.bytes() >= target.bytes() => {
+      let supplied = scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width: source)
+      let resized = numbers.resize_integer(mut writer, operand.held.value(), source: supplied, target)
+      Ok(hold_scalar(resized, parameter.scalar))
+    }
+    Pointer, Integer(Bits64) =>
+      Ok(hold_pointer(values.convert(mut writer, meaning.Conversion.IntegerToPointer, operand.held)?))
+    Float32, Float32 => Ok(copy operand)
+    Float64, Float64 => Ok(copy operand)
+    _, _ => Err(values.ValueError.MismatchedValue)
+  }
+}
+
+fn pass_constant(writer: mut emission.Writer, type: scalar.Scalar, value: Int64) -> Operand {
+  let bits = value.to_unsigned_bits()
+  let truncated = if type is Integer(width) { meaning.truncate(width, bits) } else { bits }
+  hold_scalar(numbers.make_constant(mut writer, type, bits: truncated), type)
+}
+
+fn as_word(type: scalar.Scalar) -> scalar.Scalar {
+  if type is Pointer { word } else { type }
+}
+
+fn prepare_outputs(
+  writer: mut emission.Writer,
+  outputs: foreign.Argument.Outputs[Operand, Place],
+) -> Result[Prepared, values.ValueError] {
+  let type = as_word(outputs.scalar)
+  let size = type.bytes(bits64)
+  let bytes = integers.checked_multiply(outputs.targets.length(), size).ok_or(values.ValueError.TooLarge)?
+  let memory = mut writer.reserve(ssa.Slot(bytes, alignment: size))
+  let start = values.locate_memory(memory)
+  var words: List[WrittenWord] = []
+  for index, target in outputs.targets.enumerate() {
+    let written = start.field(integers.checked_multiply(index, size).ok_or(values.ValueError.TooLarge)?)?
+    let initial = match outputs.initial {
+      Zero => values.hold_number(numbers.make_constant(mut writer, type, bits: 0))
+      Current => target.location.load(mut writer, type)?
+    }
+    written.store(mut writer, type, initial)?
+    mut words.push(WrittenWord(word: own written, target: copy target))
+  }
+  let address = values.hold_memory(memory)
+  Ok(Prepared(operand: hold_pointer(own address), written: Some(WrittenSlot.Outputs(own words, type))))
+}
+
+fn prepare_offset(
+  writer: mut emission.Writer,
+  offset: foreign.Argument.OffsetWithin[Operand, Place],
+) -> Result[Prepared, values.ValueError] {
+  let memory = mut writer.reserve(ssa.Slot(bytes: word_bytes, alignment: word_bytes))
+  let written = values.locate_memory(memory)
+  written.store(mut writer, word, values.hold_number(make_word(mut writer, 0)))?
+  let address = values.hold_memory(memory)
+  let slot = WrittenSlot.Offset(word: own written, target: copy offset.target, buffer: copy offset.buffer)
+  Ok(Prepared(operand: hold_pointer(own address), written: Some(own slot)))
+}
+
+fn prepare_argument(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  passed: own foreign.PassedArgument[Operand, Place],
+  find_callback: fn(libc.NativeCallback) -> symbol.Symbol,
+  find_table: fn(libc.Binding) -> symbol.Symbol,
+) -> Result[Prepared, values.ValueError] {
+  let parameter = passed.parameter
+  let operand = match own passed.source {
+    Parameter(supplied) => pass_scalar(mut writer, parameter, supplied)?
+    BufferAddress(buffer, ..) => hold_pointer(read_text(layouts, mut writer, buffer)?.start)
+    BufferEnd(buffer, element) => {
+      let elements = read_text(layouts, mut writer, buffer)?
+      let stride = element.bytes(bits64)
+      hold_pointer(elements.start.step_to(mut writer, index: elements.length, stride))
+    }
+    BufferLength(buffer) => {
+      let length = read_text(layouts, mut writer, buffer)?.length
+      pass_scalar(mut writer, parameter, hold_scalar(length, word))?
+    }
+    Outputs as outputs => return prepare_outputs(mut writer, outputs)
+    OffsetWithin as offset => return prepare_offset(mut writer, offset)
+    Constant(value) => pass_constant(mut writer, parameter.scalar, value)
+    Text(text) => hold_pointer(define_text(mut writer, mut texts, "${text}${terminator}").start)
+    CallbackAddress(callback) => hold_pointer(values.address_static(mut writer, find_callback(callback)))
+    TableAddress(binding) => hold_pointer(values.address_static(mut writer, find_table(binding)))
+  }
+  Ok(Prepared(own operand, written: None))
+}
+
+fn read_outputs(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  written: WrittenSlot,
+) -> Result[Unit, values.ValueError] {
+  match written {
+    Outputs(words, type) => for output in words {
+      let value = output.word.load(mut writer, type)?
+      output.target.location.store(mut writer, type, value)?
+    }
+    Offset(word: slot, target, buffer) => {
+      let end = slot.load(mut writer, word)?.value()
+      let zero = make_word(mut writer, 0)
+      let is_unset = numbers.compare_words(mut writer, meaning.IntegerComparison.Equal, left: end, right: zero)
+      let text = read_text(layouts, mut writer, buffer)?
+      let start = values.convert(mut writer, meaning.Conversion.PointerToInteger, text.start)?.value()
+      let distance = numbers.subtract_words(mut writer, left: end, right: start)
+      let offset = numbers.select(mut writer, word, is_unset, yes: text.length, no: distance)
+      target.location.store(mut writer, word, values.hold_number(offset))?
+    }
+  }
+  Ok(Unit)
+}
+
+public fn compute_checked(
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  operator: numbers.WrappingOperator,
+  type: scalar.IntegerType,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  origin: ssa.Origin,
+) -> ssa.ValueId {
+  if failures.is_checked() {
+    let overflows = numbers.detect_overflow(mut writer, operator, type, left, right)
+    mut failures.fail_when(mut writer, overflows, Failure.ArithmeticOverflow, origin)
+  }
+  numbers.combine_integers(mut writer, operator, type.width, left, right)
+}
+
+public fn divide_checked(
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  produced: numbers.DivisionResult,
+  type: scalar.IntegerType,
+  dividend: ssa.ValueId,
+  divisor: ssa.ValueId,
+  origin: ssa.Origin,
+) -> ssa.ValueId {
+  if failures.is_checked() {
+    let is_undefined = numbers.is_zero(mut writer, type.width, divisor)
+    mut failures.fail_when(mut writer, is_undefined, Failure.DivisionByZero, origin)
+    if type.signedness is Signed {
+      let overflows = numbers.detect_quotient_overflow(mut writer, type.width, dividend, divisor)
+      mut failures.fail_when(mut writer, overflows, Failure.ArithmeticOverflow, origin)
+    }
+  }
+  numbers.divide(mut writer, produced, type, dividend, divisor)
+}
+
+public fn shift_checked(
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  direction: numbers.ShiftDirection,
+  type: scalar.IntegerType,
+  value: ssa.ValueId,
+  amount: ssa.ValueId,
+  amount_width: scalar.Width,
+  origin: ssa.Origin,
+) -> ssa.ValueId {
+  if failures.is_checked() {
+    let is_outside = numbers.is_past_width(mut writer, type.width, amount, amount_width)
+    mut failures.fail_when(mut writer, is_outside, Failure.ShiftOutOfRange, origin)
+  }
+  numbers.shift(mut writer, direction, type, value, amount, amount_width)
+}
+
+public fn negate_checked(
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  type: scalar.IntegerType,
+  value: ssa.ValueId,
+  origin: ssa.Origin,
+) -> ssa.ValueId {
+  let zero = numbers.make_integer(mut writer, type.width, bits: 0)
+  let subtract = meaning.IntegerBinary.Subtract
+  match type.signedness {
+    Unsigned => numbers.combine_integers(mut writer, subtract, type.width, left: zero, right: value)
+    Signed => compute_checked(mut writer, mut failures, subtract, type, left: zero, right: value, origin)
+  }
+}
+
+public fn test_fits(
+  writer: mut emission.Writer,
+  value: ssa.ValueId,
+  source: numbers.Numeric,
+  target: scalar.IntegerType,
+) -> ssa.ValueId {
+  let is_outside = match source {
+    Float(precision) => numbers.is_float_outside(mut writer, value, source: precision, target)
+    Integer(type) => numbers.is_integer_outside(mut writer, value, source: type, target)
+  }
+  numbers.negate_truth(mut writer, is_outside)
+}
+
+public fn convert_checked(
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  value: ssa.ValueId,
+  source: numbers.Numeric,
+  target: numbers.Numeric,
+  origin: ssa.Origin,
+) -> ssa.ValueId {
+  let conversion = match source, target {
+    Integer(type), Integer(to) => return numbers.resize_integer(mut writer, value, source: type, target: to.width)
+    Float(from), Integer(type) => {
+      if failures.is_checked() {
+        let is_outside = numbers.is_float_outside(mut writer, value, source: from, target: type)
+        mut failures.fail_when(mut writer, is_outside, Failure.ConversionOutOfRange, origin)
+      }
+      return numbers.convert_float(mut writer, value, source: from, target: type)
+    }
+    Integer(type), Float(to) =>
+      meaning.Conversion.IntegerToFloat(signedness: type.signedness, source: type.width, target: to)
+    Float(from), Float(to) =>
+      if from == to { return value } else { meaning.Conversion.FloatToFloat(source: from, target: to) }
+  }
+  mut writer.compute(ssa.Operation.Convert(own conversion, value))
+}
+
+public type Buffer(sequence: values.ElementSequence, element: layout.Layout)
+
+public fn open_buffer(
+  layouts: layout.Layouts,
+  place: Place,
+  element: layout.Layout,
+) -> Result[Buffer, values.ValueError] {
+  Ok(Buffer(sequence: values.open_sequence(layouts, copy place.location, place.layout)?, element))
+}
+
+public fn make_empty(
+  writer: mut emission.Writer,
+  element: layout.Layout,
+  produced: layout.Layout,
+) -> Result[values.Value, values.ValueError] {
+  let unallocated = values.hold_number(numbers.make_constant(mut writer, pointer, bits: element.alignment))
+  let zero = values.hold_number(make_word(mut writer, 0))
+  values.HeaderWords(address: unallocated, length: copy zero, capacity: zero).construct(mut writer, produced)
+}
+
+public fn allocate_buffer(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  target: Place,
+  element: layout.Layout,
+  capacity: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[Buffer, values.ValueError] {
+  let empty = make_empty(mut writer, element, target.layout)?
+  values.write_value(layouts, mut writer, target.location, empty, is_move: true)?
+  let buffer = open_buffer(layouts, target, element)?
+  buffer.reallocate(layouts, mut writer, capacity, origin)?
+  Ok(own buffer)
+}
+
+fn Buffer.reallocate(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  capacity: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  let site = address_site(mut writer, origin)
+  values.reallocate(layouts, mut writer, self.sequence, self.element, capacity, site, origin)
+}
+
+public fn Buffer.set_capacity(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  capacity: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  if failures.is_checked() {
+    let length = self.sequence.length(mut writer)?
+    mut failures.require_ordered(mut writer, lower: length, upper: capacity, Failure.CapacityBelowLength, origin)
+  }
+  self.reallocate(layouts, mut writer, capacity, origin)
+}
+
+public fn lengthen(
+  sequence: values.ElementSequence,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  amount: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  let length = sequence.length(mut writer)?
+  if failures.is_checked() {
+    let capacity = sequence.capacity(mut writer)?
+    let room = numbers.subtract_words(mut writer, left: capacity, right: length)
+    mut failures.require_ordered(mut writer, lower: amount, upper: room, Failure.LengthAboveCapacity, origin)
+  }
+  sequence.set_length(mut writer, numbers.add_words(mut writer, left: length, right: amount))
+}
+
+public fn shorten(
+  sequence: values.ElementSequence,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  length: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  if failures.is_checked() {
+    let current = sequence.length(mut writer)?
+    mut failures.require_ordered(mut writer, lower: length, upper: current, Failure.ShortenedPastLength, origin)
+  }
+  sequence.set_length(mut writer, length)
+}
+
+public fn Buffer.push(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  value: values.Component,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  if failures.is_checked() {
+    let length = self.sequence.length(mut writer)?
+    let capacity = self.sequence.capacity(mut writer)?
+    mut failures.require_below(mut writer, value: length, limit: capacity, Failure.NoRoomToPush, origin)
+  }
+  values.put_last(layouts, mut writer, self.sequence, self.element, value.value, is_move: value.is_moved)
+}
+
+public fn Buffer.insert(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  index: ssa.ValueId,
+  value: values.Component,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  if failures.is_checked() {
+    let length = self.sequence.length(mut writer)?
+    let capacity = self.sequence.capacity(mut writer)?
+    mut failures.require_ordered(mut writer, lower: index, upper: length, Failure.IndexOutOfBounds, origin)
+    mut failures.require_below(mut writer, value: length, limit: capacity, Failure.NoRoomToInsert, origin)
+  }
+  values.put_at(layouts, mut writer, self.sequence, self.element, index, value.value, is_move: value.is_moved)
+}
+
+public fn Buffer.pop(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  if failures.is_checked() {
+    let length = self.sequence.length(mut writer)?
+    let zero = make_word(mut writer, 0)
+    mut failures.require_below(mut writer, value: zero, limit: length, Failure.PoppedFromEmpty, origin)
+  }
+  values.take_last(layouts, mut writer, self.sequence, self.element)
+}
+
+public fn Buffer.remove(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  index: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  if failures.is_checked() {
+    let length = self.sequence.length(mut writer)?
+    mut failures.require_below(mut writer, value: index, limit: length, Failure.IndexOutOfBounds, origin)
+  }
+  values.take_at(layouts, mut writer, self.sequence, self.element, index)
+}
+
+public fn Buffer.check_index(
+  self,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  index: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  if failures.is_checked() {
+    let length = self.sequence.length(mut writer)?
+    mut failures.require_below(mut writer, value: index, limit: length, Failure.IndexOutOfBounds, origin)
+  }
+  Ok(Unit)
+}
+
+public fn Buffer.check_range(
+  self,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  start: ssa.ValueId,
+  stop: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  if failures.is_checked() {
+    let length = self.sequence.length(mut writer)?
+    mut failures.require_ordered(mut writer, lower: start, upper: stop, Failure.RangeOutOfBounds, origin)
+    mut failures.require_ordered(mut writer, lower: stop, upper: length, Failure.RangeOutOfBounds, origin)
+  }
+  Ok(Unit)
+}
+
+public fn Buffer.locate(
+  self,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  index: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[values.Location, values.ValueError] {
+  self.check_index(mut writer, mut failures, index, origin)?
+  self.sequence.element(mut writer, index, self.element)
+}
+
+public fn Buffer.swap(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  first: ssa.ValueId,
+  second: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  let left = self.locate(mut writer, mut failures, index: first, origin)?
+  let right = self.locate(mut writer, mut failures, index: second, origin)?
+  let held = values.load_value(layouts, mut writer, left, self.element)?
+  let moved = values.load_value(layouts, mut writer, right, self.element)?
+  values.write_value(layouts, mut writer, left, moved, is_move: true)?
+  values.write_value(layouts, mut writer, right, held, is_move: true)
+}
+
+public fn Buffer.slice(
+  self,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  start: ssa.ValueId,
+  stop: ssa.ValueId,
+  produced: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  self.check_range(mut writer, mut failures, start, stop, origin)?
+  self.view_range(mut writer, start, stop)?.construct(mut writer, produced)
+}
+
+public fn Buffer.view_range(
+  self,
+  writer: mut emission.Writer,
+  start: ssa.ValueId,
+  stop: ssa.ValueId,
+) -> Result[values.HeaderWords, values.ValueError] {
+  let address = self.sequence.start(mut writer)?.step_to(mut writer, index: start, stride: self.element.size)
+  let count = values.hold_number(numbers.subtract_words(mut writer, left: stop, right: start))
+  Ok(values.HeaderWords(address, length: copy count, capacity: count))
+}
+
+public fn collect_array(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  target: Place,
+  array: Place,
+  element: layout.Layout,
+  count: UInt64,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  let capacity = make_word(mut writer, count)
+  let buffer = allocate_buffer(layouts, mut writer, target, element, capacity, origin)?
+  if array.layout.size == 0 {
+    return buffer.sequence.set_length(mut writer, capacity)
+  }
+  let collected = open_buffer(layouts, array, element)?
+  values.append_elements(layouts, mut writer, buffer.sequence, collected.sequence, element)
+}
+
+public type Filling(target: values.Location, loop: emission.Loop, position: ssa.ValueId, done: emission.Point)
+
+public fn start_filling(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  array: Place,
+  element: layout.Layout,
+  count: UInt64,
+) -> Result[Filling, values.ValueError] {
+  let filled = open_buffer(layouts, array, element)?
+  let limit = make_word(mut writer, count)
+  let entry = mut writer.start_loop([make_word(mut writer, 0)], types: [meaning.word])
+  let position = entry.parameters[0]
+  let arms = mut writer.branch(numbers.compare_words(mut writer, is_below, left: position, right: limit))
+  mut writer.resume(arms.yes)
+  let target = filled.sequence.element(mut writer, position, element)?
+  Ok(Filling(own target, loop: entry.loop, position, done: arms.no))
+}
+
+public fn Filling.fill(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: values.Value,
+) -> Result[Unit, values.ValueError] {
+  values.write_value(layouts, mut writer, self.target, value, is_move: true)?
+  let one = make_word(mut writer, 1)
+  mut writer.repeat(self.loop, [numbers.add_words(mut writer, left: self.position, right: one)])
+  mut writer.resume(self.done)
+  Ok(Unit)
+}
+
+public fn exchange_header(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  buffer: Place,
+  slot: ssa.ValueId,
+) -> Result[Unit, values.ValueError] {
+  let parked = at_address(mut writer, address: slot, offset: 0)?
+  values.expose(layouts, mut writer, buffer)?
+  let held = values.load_value(layouts, mut writer, buffer.location, buffer.layout)?
+  let received = values.load_value(layouts, mut writer, parked, buffer.layout)?
+  values.write_value(layouts, mut writer, parked, held, is_move: true)?
+  values.write_value(layouts, mut writer, buffer.location, received, is_move: true)
+}
+
+public fn compare_bytes(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  left: Place,
+  right: Place,
+  origin: ssa.Origin,
+) -> Result[ssa.ValueId, values.ValueError] {
+  let first = read_text(layouts, mut writer, left)?
+  let second = read_text(layouts, mut writer, right)?
+  let is_shorter = numbers.compare_words(mut writer, is_below, left: first.length, right: second.length)
+  let is_longer = numbers.compare_words(mut writer, is_below, left: second.length, right: first.length)
+  let common = numbers.select(mut writer, meaning.word, is_shorter, yes: first.length, no: second.length)
+  let operands = [hold_pointer(own first.start), hold_pointer(own second.start), hold_word(common)]
+  let difference = call_import(layouts, mut writer, foreign.memcmp(), own operands, origin)?
+  let compared = read_scalar(difference)?.held.value()
+  let zero = numbers.make_constant(mut writer, int, bits: 0)
+  let is_less = meaning.IntegerComparison.Less(scalar.Signedness.Signed)
+  let is_same = numbers.compare_integers(
+    mut writer,
+    meaning.IntegerComparison.Equal,
+    scalar.Width.Bits32,
+    compared,
+    zero,
+  )
+  let is_before = numbers.compare_integers(mut writer, is_less, scalar.Width.Bits32, left: compared, right: zero)
+  let is_after = numbers.compare_integers(mut writer, is_less, scalar.Width.Bits32, left: zero, right: compared)
+  let precedes = numbers.select(mut writer, meaning.truth, is_same, yes: is_shorter, no: is_before)
+  let follows = numbers.select(mut writer, meaning.truth, is_same, yes: is_longer, no: is_after)
+  let minus_one = numbers.make_constant(mut writer, byte, bits: meaning.maximum_of(scalar.Width.Bits8))
+  Ok(numbers.select(mut writer, byte, precedes, yes: minus_one, no: follows))
+}
+
+public fn find_byte(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  bytes: Place,
+  sought: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[ssa.ValueId, values.ValueError] {
+  let extended = numbers.resize_integer(mut writer, sought, source: unsigned_byte, target: scalar.Width.Bits32)
+  let searched = read_text(layouts, mut writer, bytes)?
+  let start = searched.start.value()
+  let operands = [hold_pointer(own searched.start), hold_scalar(extended, int), hold_word(searched.length)]
+  let reached = call_import(layouts, mut writer, foreign.memchr(), own operands, origin)?
+  let position = read_scalar(reached)?.held.value()
+  let to_integer = meaning.Conversion.PointerToInteger
+  let last = mut writer.compute(ssa.Operation.Convert(conversion: to_integer, value: position))
+  let first = mut writer.compute(ssa.Operation.Convert(conversion: to_integer, value: start))
+  let distance = numbers.subtract_words(mut writer, left: last, right: first)
+  let is_found = is_present(mut writer, position)
+  Ok(numbers.select(mut writer, meaning.word, is_found, yes: distance, no: searched.length))
+}
+
+public type Function(code: values.Held, environment: values.Held)
+
+fn address_site(writer: mut emission.Writer, origin: ssa.Origin) -> values.Held {
+  let table = values.address_static(mut writer, origin.sites)
+  let index = make_word(mut writer, origin.index)
+  table.step_to(mut writer, index, stride: sites.site_size)
+}
+
+fn call_routine(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  routine: routines.Routine,
+  arguments: own List[values.Value],
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  let target = values.CallTarget.Defined(routines.routine_symbol(routine))
+  values.call_described(layouts, mut writer, own target, routines.describe_routine(routine), own arguments, origin)
+}
+
+fn call_import(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  function: own foreign.Function,
+  arguments: own List[values.Value],
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  let interface = foreign.describe_import(function)
+  values.call_described(
+    layouts,
+    mut writer,
+    values.CallTarget.Imported(own function.symbol),
+    interface,
+    own arguments,
+    origin,
+  )
+}
+
+fn call_pointer_routine(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  routine: routines.Routine.AllocateShared | routines.Routine.FindThread | routines.Routine.FindCapability,
+  arguments: own List[values.Value],
+  origin: ssa.Origin,
+) -> Result[values.Held, values.ValueError] {
+  let returned = call_routine(layouts, mut writer, routine, own arguments, origin)?
+  Ok(copy read_scalar(returned)?.held)
+}
+
+fn notify_scheduler(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  notified: routines.ProgramFunction.BeginBlocking | routines.ProgramFunction.EndBlocking,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  let target = values.CallTarget.Defined(routines.program_function_symbol(notified))
+  let _ = values.call_described(
+    layouts,
+    mut writer,
+    own target,
+    routines.describe_program_function(notified),
+    [],
+    origin,
+  )?
+  Ok(Unit)
+}
+
+fn pass_text(writer: mut emission.Writer, text: own Text, origin: ssa.Origin) -> List[values.Value] {
+  let length = hold_word(text.length)
+  [hold_pointer(own text.start), own length, hold_pointer(address_site(mut writer, origin))]
+}
+
+public fn echo_text(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  text: Place,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  let passed = pass_text(mut writer, read_text(layouts, mut writer, text)?, origin)
+  let _ = call_routine(layouts, mut writer, routines.Routine.Echo, own passed, origin)?
+  Ok(Unit)
+}
+
+public fn report(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  routine: routines.Routine.Panic | routines.Routine.FailAssertion | routines.Routine.ReachTodo,
+  message: own Text,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  let passed = pass_text(mut writer, own message, origin)
+  let _ = call_routine(layouts, mut writer, routine, own passed, origin)?
+  Ok(Unit)
+}
+
+public fn report_text(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  message: Place,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  report(layouts, mut writer, routines.Routine.Panic, read_text(layouts, mut writer, message)?, origin)
+}
+
+let first_surrogate: UInt64 = 0xD800
+let after_surrogates: UInt64 = 0xE000
+
+public type Counting(stop: ssa.ValueId, type: scalar.IntegerType, is_inclusive: Bool, skips_surrogates: Bool)
+
+public type Counter(position: ssa.ValueId, is_finished: Option[ssa.ValueId])
+
+public fn Counter.arguments(self) -> List[ssa.ValueId] {
+  match self.is_finished {
+    Some(flag) => [self.position, flag]
+    None => [self.position]
+  }
+}
+
+public fn Counting.types(self) -> List[scalar.Scalar] {
+  let position = scalar.Scalar.Integer(self.type.width)
+  if self.is_inclusive { [position, meaning.truth] } else { [position] }
+}
+
+public fn Counting.start(self, writer: mut emission.Writer, first: ssa.ValueId) -> Counter {
+  let is_finished = if self.is_inclusive {
+    Some(numbers.make_constant(mut writer, meaning.truth, bits: 0))
+  } else {
+    None
+  }
+  Counter(position: first, is_finished)
+}
+
+public fn Counting.receive(self, parameters: List[ssa.ValueId]) -> Option[Counter] {
+  let position = (copy parameters.get(0))?
+  Some(Counter(position, is_finished: if self.is_inclusive { Some((copy parameters.get(1))?) } else { None }))
+}
+
+public fn Counting.has_next(self, writer: mut emission.Writer, counter: Counter) -> ssa.ValueId {
+  let comparison = if self.is_inclusive {
+    meaning.IntegerComparison.LessOrEqual(self.type.signedness)
+  } else {
+    meaning.IntegerComparison.Less(self.type.signedness)
+  }
+  let is_inside = numbers.compare_integers(
+    mut writer,
+    comparison,
+    self.type.width,
+    left: counter.position,
+    right: self.stop,
+  )
+  match counter.is_finished {
+    Some(flag) => {
+      let is_unfinished = numbers.negate_truth(mut writer, flag)
+      numbers.conjoin(mut writer, left: is_inside, right: is_unfinished)
+    }
+    None => is_inside
+  }
+}
+
+public fn Counting.advance(self, writer: mut emission.Writer, counter: Counter) -> Counter {
+  let width = self.type.width
+  let equal = meaning.IntegerComparison.Equal
+  let is_finished = if self.is_inclusive {
+    Some(numbers.compare_integers(mut writer, equal, width, left: counter.position, right: self.stop))
+  } else {
+    None
+  }
+  let one = numbers.make_integer(mut writer, width, bits: 1)
+  let add = meaning.IntegerBinary.Add
+  let successor = numbers.combine_integers(mut writer, add, width, left: counter.position, right: one)
+  if !self.skips_surrogates {
+    return Counter(position: successor, is_finished)
+  }
+  let surrogate = numbers.make_integer(mut writer, width, bits: first_surrogate)
+  let is_surrogate = numbers.compare_integers(mut writer, equal, width, left: successor, right: surrogate)
+  let skipped = numbers.make_integer(mut writer, width, bits: after_surrogates)
+  let type = scalar.Scalar.Integer(width)
+  Counter(position: numbers.select(mut writer, type, is_surrogate, yes: skipped, no: successor), is_finished)
+}
+
+let word_bytes: UInt64 = 8
+let implementation_word: UInt64 = 0
+let table_word: UInt64 = 1
+let first_captured_word: UInt64 = 2
+
+public type Lock(mutex: values.Held, tasks: values.Held)
+
+public type CapabilityEntry(capability: identity.DefinitionId, record: values.Held)
+
+fn measure_words(count: UInt64) -> Result[UInt64, values.ValueError] {
+  integers.checked_multiply(count, word_bytes).ok_or(values.ValueError.TooLarge)
+}
+
+fn write_words(writer: mut emission.Writer, words: List[Operand]) -> Result[values.Held, values.ValueError] {
+  let memory = mut writer.reserve(ssa.Slot(bytes: measure_words(words.length())?, alignment: word_bytes))
+  let start = values.locate_memory(memory)
+  for index, word in words.enumerate() {
+    start.field(measure_words(index)?)?.store(mut writer, word.type, word.held)?
+  }
+  Ok(values.hold_memory(memory))
+}
+
+public fn write_environment(
+  writer: mut emission.Writer,
+  words: List[Operand],
+) -> Result[values.Held, values.ValueError] {
+  if words.is_empty() { Ok(make_null(mut writer)) } else { write_words(mut writer, words) }
+}
+
+public fn read_word(
+  writer: mut emission.Writer,
+  record: values.Held,
+  index: UInt64,
+  type: scalar.Scalar,
+) -> Result[values.Held, values.ValueError] {
+  record.follow()?.field(measure_words(index)?)?.load(mut writer, type)
+}
+
+public fn bind_capability(
+  writer: mut emission.Writer,
+  provider: values.Held,
+  methods: symbol.Symbol,
+  captured: List[values.Held],
+) -> Result[values.Held, values.ValueError] {
+  var words: List[Operand] = [
+    values.Value.Scalar(held: copy provider, type: pointer),
+    values.Value.Scalar(held: values.address_static(mut writer, methods), type: pointer),
+  ]
+  for record in captured {
+    mut words.push(values.Value.Scalar(held: copy record, type: pointer))
+  }
+  write_words(mut writer, words)
+}
+
+public fn bind_locked(
+  writer: mut emission.Writer,
+  lock: Lock,
+  methods: symbol.Symbol,
+  record: values.Held,
+) -> Result[values.Held, values.ValueError] {
+  bind_capability(mut writer, lock.mutex, methods, captured: [copy record, copy lock.tasks])
+}
+
+public fn create_lock(writer: mut emission.Writer, tasks: own values.Held) -> Result[Lock, values.ValueError] {
+  let mutex = write_words(mut writer, [hold_scalar(make_word(mut writer, 0), word)])?
+  Ok(Lock(own mutex, own tasks))
+}
+
+public fn address_provider(
+  writer: mut emission.Writer,
+  provider: Option[Place],
+) -> Result[values.Held, values.ValueError] {
+  match provider {
+    Some(place) if place.layout.size > 0 => Ok(values.address_of(mut writer, place.location, place.layout.size))
+    _ => Ok(values.hold_number(numbers.make_constant(mut writer, pointer, bits: word_bytes)))
+  }
+}
+
+public fn read_implementation(
+  writer: mut emission.Writer,
+  record: values.Held,
+) -> Result[values.Held, values.ValueError] {
+  read_word(mut writer, record, implementation_word, pointer)
+}
+
+public fn read_captured(
+  writer: mut emission.Writer,
+  record: values.Held,
+  position: UInt64,
+) -> Result[values.Held, values.ValueError] {
+  let index = integers.checked_add(position, first_captured_word).ok_or(values.ValueError.TooLarge)?
+  read_word(mut writer, record, index, pointer)
+}
+
+public fn load_method(
+  writer: mut emission.Writer,
+  record: values.Held,
+  slot: UInt64,
+) -> Result[ssa.ValueId, values.ValueError] {
+  let table = read_word(mut writer, record, table_word, pointer)?
+  Ok(read_word(mut writer, table, slot, pointer)?.value())
+}
+
+public fn write_capability_table(
+  writer: mut emission.Writer,
+  entries: List[CapabilityEntry],
+) -> Result[values.Held, values.ValueError] {
+  if entries.is_empty() {
+    return Ok(make_null(mut writer))
+  }
+  var words: List[Operand] = []
+  for entry in entries {
+    mut words.push(values.Value.Scalar(held: copy entry.record, type: pointer))
+    mut words.push(hold_scalar(make_word(mut writer, entry.capability.high), word))
+    mut words.push(hold_scalar(make_word(mut writer, entry.capability.low), word))
+  }
+  mut words.push(values.Value.Scalar(held: make_null(mut writer), type: pointer))
+  write_words(mut writer, words)
+}
+
+public fn find_capability(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  table: own values.Held,
+  capability: identity.DefinitionId,
+  origin: ssa.Origin,
+) -> Result[values.Held, values.ValueError] {
+  let high = hold_scalar(make_word(mut writer, capability.high), word)
+  let low = hold_scalar(make_word(mut writer, capability.low), word)
+  let arguments = [hold_pointer(own table), own high, own low]
+  call_pointer_routine(layouts, mut writer, routines.Routine.FindCapability, own arguments, origin)
+}
+
+type Failure =
+  | ArithmeticOverflow
+  | DivisionByZero
+  | ShiftOutOfRange
+  | ConversionOutOfRange
+  | IndexOutOfBounds
+  | RangeOutOfBounds
+  | CapacityBelowLength
+  | LengthAboveCapacity
+  | ShortenedPastLength
+  | NoRoomToPush
+  | NoRoomToInsert
+  | PoppedFromEmpty
+
+fn Failure.message(self) -> String {
+  match self {
+    ArithmeticOverflow => "arithmetic overflow"
+    DivisionByZero => "division by zero"
+    ShiftOutOfRange => "shift amount out of range"
+    ConversionOutOfRange => "conversion out of range"
+    IndexOutOfBounds => "index out of bounds"
+    RangeOutOfBounds => "range out of bounds"
+    CapacityBelowLength => "a storage's capacity set to less than its length"
+    LengthAboveCapacity => "a storage lengthened to more than its capacity"
+    ShortenedPastLength => "a storage shortened to more than its length"
+    NoRoomToPush => "an element pushed to a storage that has no room"
+    NoRoomToInsert => "an element inserted into a storage that has no room"
+    PoppedFromEmpty => "an element popped from an empty storage"
+  }
+}
+
+type Cause =
+  | Checked(failure: Failure)
+  | Asserted(message: String)
+
+type FailureBlock(cause: Cause, origin: ssa.Origin, arrivals: List[emission.Arrival])
+
+type FailureState =
+  | Unchecked
+  | Checked(blocks: List[FailureBlock])
+
+public opaque type Failures(state: FailureState)
+
+public fn Failures.create(are_checked: Bool) -> Failures
+  ensures result.is_checked() == are_checked
+{
+  Failures(state: if are_checked { FailureState.Checked(blocks: []) } else { FailureState.Unchecked })
+}
+
+fn Failures.is_checked(self) -> Bool
+  ensures result == (self.state is Checked(_))
+  cost time O(1)
+  cost allocations == 0
+{
+  self.state is Checked(_)
+}
+
+fn Failures.add(mut self, cause: own Cause, origin: ssa.Origin, arrival: own emission.Arrival)
+  requires self.is_checked()
+  ensures self.is_checked()
+{
+  if mut self.state is Checked(blocks) {
+    if !blocks.is_empty() {
+      let last = blocks.length() - 1
+      if blocks[last].origin == origin && blocks[last].cause == cause {
+        mut blocks[last].arrivals.push(own arrival)
+        return
+      }
+    }
+    mut blocks.push(FailureBlock(own cause, origin, arrivals: [own arrival]))
+  }
+}
+
+fn Failures.fail_when(mut self, writer: mut emission.Writer, fails: ssa.ValueId, failure: Failure, origin: ssa.Origin)
+  requires self.is_checked()
+  ensures self.is_checked()
+{
+  let arms = mut writer.branch(fails)
+  mut writer.resume(arms.yes)
+  mut self.add(Cause.Checked(failure), origin, writer.leave([]))
+  mut writer.resume(arms.no)
+}
+
+fn Failures.require_below(
+  mut self,
+  writer: mut emission.Writer,
+  value: ssa.ValueId,
+  limit: ssa.ValueId,
+  failure: Failure,
+  origin: ssa.Origin,
+) {
+  if self.is_checked() {
+    let at_most = numbers.compare_words(mut writer, numbers.is_at_most, left: limit, right: value)
+    mut self.fail_when(mut writer, at_most, failure, origin)
+  }
+}
+
+fn Failures.require_ordered(
+  mut self,
+  writer: mut emission.Writer,
+  lower: ssa.ValueId,
+  upper: ssa.ValueId,
+  failure: Failure,
+  origin: ssa.Origin,
+) {
+  if self.is_checked() {
+    let is_reversed = numbers.compare_words(mut writer, is_below, left: upper, right: lower)
+    mut self.fail_when(mut writer, is_reversed, failure, origin)
+  }
+}
+
+public fn check_assertion(
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  condition: ssa.ValueId,
+  message: own String,
+  origin: ssa.Origin,
+) {
+  if failures.is_checked() {
+    let arms = mut writer.branch(condition)
+    mut writer.resume(arms.no)
+    mut failures.add(Cause.Asserted(own message), origin, writer.leave([]))
+    mut writer.resume(arms.yes)
+  }
+}
+
+public fn write_failures(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  failures: own Failures,
+) -> Result[Unit, values.ValueError] {
+  let Checked(blocks) = own failures.state else {
+    return Ok(Unit)
+  }
+  for block in own blocks {
+    let _ = mut writer.join(block.arrivals, types: [])
+    let (routine, message) = match own block.cause {
+      Checked(failure) => (routines.Routine.Panic, failure.message())
+      Asserted(message) => (routines.Routine.FailAssertion, own message)
+    }
+    let text = define_text(mut writer, mut texts, own message)
+    report(layouts, mut writer, routine, own text, block.origin)?
+  }
+  Ok(Unit)
+}
+
+fn invoke_until_uninterrupted(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  interruption: foreign.Interruption,
+  origin: ssa.Origin,
+  attempt: fn(mut emission.Writer) -> Result[values.Value, values.ValueError],
+) -> Result[values.Value, values.ValueError] {
+  let entry = mut writer.start_loop([], types: [])
+  let outcome = attempt(mut writer)?
+  let returned = copy read_scalar(outcome)?
+  let Integer(width) = returned.type else {
+    return Err(values.ValueError.MismatchedValue)
+  }
+  let zero = numbers.make_integer(mut writer, width, bits: 0)
+  let is_less = meaning.IntegerComparison.Less(scalar.Signedness.Signed)
+  let has_failed = numbers.compare_integers(mut writer, is_less, width, left: returned.held.value(), right: zero)
+  let failed = mut writer.branch(has_failed)
+  mut writer.resume(failed.yes)
+  let address = call_import(layouts, mut writer, copy interruption.errno, [], origin)?
+  let code = read_scalar(address)?.held.follow()?.load(mut writer, int)?
+  let interrupted = numbers.make_constant(mut writer, int, bits: interruption.code)
+  let equal = meaning.IntegerComparison.Equal
+  let repeats = numbers.compare_integers(mut writer, equal, scalar.Width.Bits32, left: code.value(), right: interrupted)
+  let arms = mut writer.branch(repeats)
+  mut writer.resume(arms.yes)
+  mut writer.repeat(entry.loop, [])
+  mut writer.resume(arms.no)
+  let reported = writer.leave([])
+  mut writer.resume(failed.no)
+  let _ = mut writer.join([own reported, writer.leave([])], types: [])
+  Ok(own outcome)
+}
+
+type MeasuredBytes(text: Text, is_present: ssa.ValueId)
+
+fn choose_start(
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  presence: ssa.ValueId,
+  bytes: values.Held,
+) -> values.Held {
+  let empty = define_text(mut writer, mut texts, copy terminator).start
+  let value = numbers.select(mut writer, pointer, presence, yes: bytes.value(), no: empty.value())
+  values.hold_choice(mut writer, value, bytes, empty)
+}
+
+fn measure_text(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  text: values.Held,
+  origin: ssa.Origin,
+) -> Result[MeasuredBytes, values.ValueError] {
+  let presence = is_present(mut writer, text.value())
+  let start = choose_start(mut writer, mut texts, presence, text)
+  let measured = call_import(layouts, mut writer, foreign.strlen(), [hold_pointer(copy start)], origin)?
+  let length = read_scalar(measured)?.held.value()
+  Ok(MeasuredBytes(text: Text(own start, length), is_present: presence))
+}
+
+fn measure_bytes(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  measuring: own foreign.Function,
+  operands: own List[values.Value],
+  bytes: values.Held,
+  origin: ssa.Origin,
+) -> Result[MeasuredBytes, values.ValueError] {
+  let presence = is_present(mut writer, bytes.value())
+  let measured = call_import(layouts, mut writer, own measuring, own operands, origin)?
+  let count = read_scalar(measured)?.held.value()
+  let extended = numbers.resize_integer(mut writer, count, source: signed_int, target: scalar.Width.Bits64)
+  let zero = make_word(mut writer, 0)
+  let length = numbers.select(mut writer, word, presence, yes: extended, no: zero)
+  let start = choose_start(mut writer, mut texts, presence, bytes)
+  Ok(MeasuredBytes(text: Text(own start, length), is_present: presence))
+}
+
+fn view_text(
+  writer: mut emission.Writer,
+  text: Text,
+  produced: layout.Layout,
+) -> Result[values.Value, values.ValueError] {
+  let length = values.hold_number(text.length)
+  values.HeaderWords(address: copy text.start, length: copy length, capacity: length).construct(mut writer, produced)
+}
+
+fn copy_text(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  text: Text,
+  produced: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  values.build_value(mut writer, produced, fn(writer, location) {
+    let target = values.Value.Stored(location: copy location, layout: produced)
+    let buffer = allocate_buffer(layouts, mut writer, target, byte_layout, capacity: text.length, origin)?
+    values.append_run(layouts, mut writer, buffer.sequence, text.start, added: text.length, byte_layout)
+  })
+}
+
+fn fit_scalar(
+  writer: mut emission.Writer,
+  value: Operand,
+  produced: layout.Layout,
+) -> Result[values.Value, values.ValueError] {
+  let expected = produced.scalar().ok_or(values.ValueError.MismatchedValue)?
+  if value.type == expected {
+    return Ok(copy value)
+  }
+  if value.type is Pointer && expected == word {
+    let exposed = values.convert(mut writer, meaning.Conversion.PointerToInteger, value.held)?
+    return Ok(hold_word(exposed.value()))
+  }
+  Err(values.ValueError.MismatchedValue)
+}
+
+fn store_truth(writer: mut emission.Writer, target: Place, truth: ssa.ValueId) -> Result[Unit, values.ValueError] {
+  target.location.store(mut writer, byte, values.hold_number(truth))
+}
+
+fn read_result(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  output: own foreign.CallOutput[Place],
+  callee: foreign.Function,
+  operands: own List[values.Value],
+  outcome: values.Value,
+  produced: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  match own output {
+    Nothing | Never => Ok(values.Value.Nothing)
+    Returned(..) => fit_scalar(mut writer, read_scalar(outcome)?, produced)
+    Dereferenced(type) => {
+      let loaded = read_scalar(outcome)?.held.follow()?.load(mut writer, as_word(type))?
+      fit_scalar(mut writer, values.Value.Scalar(held: own loaded, type: as_word(type)), produced)
+    }
+    ViewedText(is_present: target, ..) => {
+      let measured = measure_text(layouts, mut writer, mut texts, read_scalar(outcome)?.held, origin)?
+      store_truth(mut writer, target, measured.is_present)?
+      view_text(mut writer, measured.text, produced)
+    }
+    CopiedText => {
+      let measured = measure_text(layouts, mut writer, mut texts, read_scalar(outcome)?.held, origin)?
+      copy_text(layouts, mut writer, measured.text, produced, origin)
+    }
+    CopiedBytes(length) => {
+      let measuring = foreign.measure_call(callee, length)
+      let bytes = read_scalar(outcome)?.held
+      let measured = measure_bytes(layouts, mut writer, mut texts, own measuring, own operands, bytes, origin)?
+      copy_text(layouts, mut writer, measured.text, produced, origin)
+    }
+  }
+}
+
+fn expand_call(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  call: own foreign.Operation.Call[Operand, Place],
+  find_callback: fn(libc.NativeCallback) -> symbol.Symbol,
+  find_table: fn(libc.Binding) -> symbol.Symbol,
+  produced: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[Option[values.Value], values.ValueError] {
+  let interface = foreign.describe_call(call)
+  let callee = foreign.describe_callee(call)
+  let (symbol: imported, arguments, variable_arguments, output, is_blocking, ..) = own call
+  var passed = own arguments
+  mut passed.append(own variable_arguments)
+  var operands: List[values.Value] = []
+  var written: List[WrittenSlot] = []
+  for argument in own passed {
+    let prepared = prepare_argument(layouts, mut writer, mut texts, own argument, find_callback, find_table)?
+    if own prepared.written is Some(slot) {
+      mut written.push(own slot)
+    }
+    mut operands.push(own prepared.operand)
+  }
+  if is_blocking {
+    notify_scheduler(layouts, mut writer, routines.ProgramFunction.BeginBlocking, origin)?
+  }
+  let attempt = fn(writer: mut emission.Writer) {
+    values.call_described(
+      layouts,
+      mut writer,
+      values.CallTarget.Imported(copy imported),
+      interface,
+      copy operands,
+      origin,
+    )
+  }
+  let outcome = match output {
+    Never => {
+      let _ = attempt(mut writer)?
+      return Ok(None)
+    }
+    Returned(interruption: Some(interruption), ..) =>
+      invoke_until_uninterrupted(layouts, mut writer, interruption, origin, attempt)?
+    _ => attempt(mut writer)?
+  }
+  if is_blocking {
+    notify_scheduler(layouts, mut writer, routines.ProgramFunction.EndBlocking, origin)?
+  }
+  for slot in written {
+    read_outputs(layouts, mut writer, slot)?
+  }
+  Ok(Some(read_result(layouts, mut writer, mut texts, own output, callee, own operands, outcome, produced, origin)?))
+}
+
+fn locate_native(
+  writer: mut emission.Writer,
+  location: foreign.Location[Operand],
+) -> Result[values.Location, values.ValueError] {
+  match location {
+    Field(record, offset) => at_address(mut writer, address: record.held.value(), offset)
+    Element(record, index: supplied, array, stride, offset) => {
+      let elements = at_address(mut writer, address: record.held.value(), offset: array)?.load(mut writer, word)?.value()
+      let target = scalar.Width.Bits64
+      let index = numbers.resize_integer(mut writer, supplied.held.value(), source: signed_int, target)
+      let size = make_word(mut writer, stride)
+      let distance = numbers.combine_integers(mut writer, meaning.IntegerBinary.Multiply, target, index, size)
+      at_address(mut writer, address: numbers.add_words(mut writer, left: elements, right: distance), offset)
+    }
+  }
+}
+
+fn load_native(
+  writer: mut emission.Writer,
+  load: foreign.Operation.Load[Operand, Place],
+  produced: layout.Layout,
+) -> Result[values.Value, values.ValueError] {
+  let type = as_word(load.scalar)
+  let loaded = locate_native(mut writer, load.location)?.load(mut writer, type)?
+  match load.conversion, load.scalar {
+    Unconverted, _ => fit_scalar(mut writer, values.Value.Scalar(held: own loaded, type), produced)
+    Extended(signedness), Integer(width) => {
+      let source = scalar.IntegerType(signedness, width)
+      let extended = numbers.resize_integer(mut writer, loaded.value(), source, target: scalar.Width.Bits32)
+      fit_scalar(mut writer, hold_scalar(extended, int), produced)
+    }
+    _, _ => Err(values.ValueError.MismatchedValue)
+  }
+}
+
+fn store_native(
+  writer: mut emission.Writer,
+  stored: foreign.Operation.Store[Operand, Place],
+) -> Result[Unit, values.ValueError] {
+  let Integer(held) = stored.value.type else {
+    return Err(values.ValueError.MismatchedValue)
+  }
+  let supplied = stored.value.held.value()
+  let converted = match stored.conversion, stored.scalar {
+    Unconverted | Truncated, Integer(width) => {
+      let source = scalar.IntegerType(signedness: scalar.Signedness.Signed, width: held)
+      numbers.resize_integer(mut writer, supplied, source, target: width)
+    }
+    Unconverted, Pointer if held is Bits64 => supplied
+    FromSignedInteger, Float64 => {
+      let to_double = meaning.Conversion.IntegerToFloat(
+        signedness: scalar.Signedness.Signed,
+        source: held,
+        target: meaning.Precision.Double,
+      )
+      mut writer.compute(ssa.Operation.Convert(conversion: own to_double, value: supplied))
+    }
+    _, _ => return Err(values.ValueError.MismatchedValue)
+  }
+  let target = locate_native(mut writer, stored.location)?
+  target.store(mut writer, as_word(stored.scalar), values.hold_number(converted))
+}
+
+fn access_atomically(
+  writer: mut emission.Writer,
+  address: Operand,
+  operation: emission.AtomicOperation,
+  produced: layout.Layout,
+) -> Result[values.Value, values.ValueError] {
+  let memory = at_address(mut writer, address: address.held.value(), offset: 0)?.access(mut writer, word_bytes)?
+  let previous = mut writer.access_atomically(memory, operation)
+  fit_scalar(mut writer, hold_scalar(previous, word), produced)
+}
+
+fn exchange_when_equal(
+  writer: mut emission.Writer,
+  address: Operand,
+  expected: Operand,
+  desired: Operand,
+  produced: layout.Layout,
+) -> Result[values.Value, values.ValueError] {
+  let sought = expected.held.value()
+  let exchange = emission.AtomicOperation.CompareExchange(expected: sought, desired: desired.held.value())
+  let found = access_atomically(mut writer, address, exchange, word_layout)?
+  let previous = read_scalar(found)?.held.value()
+  let is_exchanged = numbers.compare_words(mut writer, meaning.IntegerComparison.Equal, left: previous, right: sought)
+  let status = numbers.resize_integer(mut writer, is_exchanged, source: unsigned_byte, target: scalar.Width.Bits32)
+  fit_scalar(mut writer, hold_scalar(status, int), produced)
+}
+
+fn address_item(
+  writer: mut emission.Writer,
+  item: symbol.Symbol,
+  produced: layout.Layout,
+) -> Result[values.Value, values.ValueError] {
+  fit_scalar(mut writer, values.Value.Scalar(held: values.address_static(mut writer, item), type: pointer), produced)
+}
+
+fn expand_access(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  operation: foreign.Operation[Operand, Place],
+  find_callback: fn(libc.NativeCallback) -> symbol.Symbol,
+  produced: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  match operation {
+    Call(..) => Err(values.ValueError.MismatchedValue)
+    Load as load => load_native(mut writer, load, produced)
+    Store as stored => {
+      store_native(mut writer, stored)?
+      Ok(values.Value.Nothing)
+    }
+    NoOperation => Ok(values.Value.Nothing)
+    CallbackAddress(callback) => address_item(mut writer, find_callback(callback), produced)
+    Constant(value, scalar) => fit_scalar(mut writer, pass_constant(mut writer, scalar, value), produced)
+    FieldAddress(record, offset) => {
+      let distance = make_word(mut writer, offset)
+      let address = numbers.add_words(mut writer, left: record.held.value(), right: distance)
+      fit_scalar(mut writer, hold_scalar(address, word), produced)
+    }
+    AtomicLoad(address) => access_atomically(mut writer, address, emission.AtomicOperation.Load, produced)
+    AtomicExchange(address, value) => {
+      let exchange = emission.AtomicOperation.Update(operator: ssa.AtomicOperator.Exchange, value: value.held.value())
+      access_atomically(mut writer, address, exchange, produced)
+    }
+    AtomicCompareExchange(address, expected, desired) =>
+      exchange_when_equal(mut writer, address, expected, desired, produced)
+    RunningTask => fit_scalar(mut writer, hold_scalar(find_task_key(layouts, mut writer, origin)?, word), produced)
+    ThreadCaller =>
+      fit_scalar(mut writer, hold_scalar(find_thread_caller(layouts, mut writer, origin)?, word), produced)
+  }
+}
+
+public type Operand: values.Value.Scalar
+
+public type Place: values.Value.Stored
+
+let bits64: scalar.PointerWidth = scalar.PointerWidth.Bits64
+let pointer: scalar.Scalar = scalar.Scalar.Pointer
+let byte: scalar.Scalar.Integer = scalar.Scalar.Integer(scalar.Width.Bits8)
+let int: scalar.Scalar.Integer = scalar.Scalar.Integer(scalar.Width.Bits32)
+let word: scalar.Scalar.Integer = scalar.Scalar.Integer(scalar.Width.Bits64)
+let byte_layout: layout.Layout = layout.lay_out_scalar(byte)
+let int_layout: layout.Layout = layout.lay_out_scalar(int)
+let word_layout: layout.Layout = layout.lay_out_scalar(word)
+let viewed_bytes: layout.Layout = layout.lay_out_text(bits64)
+let unsigned_byte: scalar.IntegerType = scalar.IntegerType(
+  signedness: scalar.Signedness.Unsigned,
+  width: scalar.Width.Bits8,
+)
+let unsigned_int: scalar.IntegerType = scalar.IntegerType(
+  signedness: scalar.Signedness.Unsigned,
+  width: scalar.Width.Bits32,
+)
+let signed_int: scalar.IntegerType = scalar.IntegerType(
+  signedness: scalar.Signedness.Signed,
+  width: scalar.Width.Bits32,
+)
+let is_below: meaning.IntegerComparison = meaning.IntegerComparison.Less(scalar.Signedness.Unsigned)
+let terminator: String = "\0"
+
+public opaque type Texts(contents: Set[String])
+
+public fn Texts.empty() -> Texts {
+  Texts([])
+}
+
+public fn Texts.contents(self) -> view Set[String]
+  views self
+{
+  self.contents
+}
+
+public type Text(start: values.Held, length: ssa.ValueId)
+
+fn make_word(writer: mut emission.Writer, bits: UInt64) -> ssa.ValueId {
+  numbers.make_constant(mut writer, meaning.word, bits)
+}
+
+fn make_null(writer: mut emission.Writer) -> values.Held {
+  values.hold_number(numbers.make_constant(mut writer, pointer, bits: 0))
+}
+
+fn hold_scalar(value: ssa.ValueId, type: scalar.Scalar) -> Operand {
+  values.Value.Scalar(held: values.hold_number(value), type)
+}
+
+fn hold_word(value: ssa.ValueId) -> values.Value {
+  hold_scalar(value, meaning.word)
+}
+
+fn hold_pointer(held: own values.Held) -> values.Value {
+  values.Value.Scalar(own held, type: pointer)
+}
+
+fn read_scalar(value: values.Value) -> Result[view Operand, values.ValueError]
+  views value
+{
+  match value {
+    Scalar as scalar => Ok(scalar)
+    Nothing | Stored(..) | Built(..) => Err(values.ValueError.MismatchedValue)
+  }
+}
+
+fn at_address(
+  writer: mut emission.Writer,
+  address: ssa.ValueId,
+  offset: UInt64,
+) -> Result[values.Location, values.ValueError] {
+  let distance = make_word(mut writer, offset)
+  let start = numbers.add_words(mut writer, left: address, right: distance)
+  values.convert(mut writer, meaning.Conversion.IntegerToPointer, values.hold_number(start))?.follow()
+}
+
+fn locate_static(writer: mut emission.Writer, item: symbol.Symbol, root: emission.OutsideRoot) -> values.Location {
+  let address = mut writer.address_of(symbol.Referent.Defined(item), offset: 0)
+  values.locate_memory(mut writer.enter_memory(root, address))
+}
+
+public fn define_text(writer: mut emission.Writer, texts: mut Texts, text: own String) -> Text {
+  let start = values.address_static(mut writer, data.text_symbol(text))
+  let length = make_word(mut writer, text.bytes().length())
+  mut texts.contents.insert(own text)
+  Text(own start, length)
+}
+
+fn read_text(layouts: layout.Layouts, writer: mut emission.Writer, text: Place) -> Result[Text, values.ValueError] {
+  let bytes = values.open_sequence(layouts, copy text.location, text.layout)?
+  Ok(Text(start: bytes.start(mut writer)?, length: bytes.length(mut writer)?))
+}
+
+fn is_present(writer: mut emission.Writer, address: ssa.ValueId) -> ssa.ValueId {
+  let absent = numbers.make_constant(mut writer, pointer, bits: 0)
+  let comparison = meaning.Comparison.OfPointers(is_equal: false)
+  mut writer.compute(ssa.Operation.Compare(own comparison, left: address, right: absent))
+}
+
+let seed_part_count: UInt64 = 3
+let nanoseconds_per_second: UInt64 = 1_000_000_000
+
+public fn state_number(
+  writer: mut emission.Writer,
+  value: Int64,
+  produced: layout.Layout,
+) -> Result[values.Value, values.ValueError] {
+  match produced.scalar() {
+    Some(Integer(width)) => Ok(pass_constant(mut writer, scalar.Scalar.Integer(width), value))
+    _ => Err(values.ValueError.MismatchedValue)
+  }
+}
+
+public fn call_fitting(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  routine: routines.Routine.ResumeCoroutine | routines.Routine.SuspendCoroutine | routines.Routine.ResumeTask | routines.Routine.SwitchTask,
+  arguments: own List[values.Value],
+  produced: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  match call_routine(layouts, mut writer, routine, own arguments, origin)? {
+    Scalar as returned => fit_scalar(mut writer, returned, produced)
+    other => Ok(copy other)
+  }
+}
+
+public fn find_environment_entry(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  requested: ssa.ValueId,
+  presence: Place,
+  produced: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  let variable = mut writer.address_of(symbol.Referent.Imported(foreign.environment_variable()), offset: 0)
+  let environment = values.locate_memory(mut writer.enter_memory(ssa.RegionRoot.External, variable))
+  let entries = environment.load(mut writer, word)?.value()
+  let first = make_word(mut writer, 0)
+  let entry = mut writer.start_loop([first], types: [word])
+  let index = entry.parameters[0]
+  let size = make_word(mut writer, word_bytes)
+  let distance = numbers.combine_integers(
+    mut writer,
+    meaning.IntegerBinary.Multiply,
+    scalar.Width.Bits64,
+    left: index,
+    right: size,
+  )
+  let start = numbers.add_words(mut writer, left: entries, right: distance)
+  let held = at_address(mut writer, address: start, offset: 0)?.load(mut writer, pointer)?
+  let has_entry = is_present(mut writer, held.value())
+  let is_before = numbers.compare_words(mut writer, is_below, left: index, right: requested)
+  let arms = mut writer.branch(numbers.conjoin(mut writer, left: has_entry, right: is_before))
+  mut writer.resume(arms.yes)
+  let one = make_word(mut writer, 1)
+  mut writer.repeat(entry.loop, [numbers.add_words(mut writer, left: index, right: one)])
+  mut writer.resume(arms.no)
+  let measured = measure_text(layouts, mut writer, mut texts, held, origin)?
+  store_truth(mut writer, presence, measured.is_present)?
+  view_text(mut writer, measured.text, produced)
+}
+
+public fn read_seed_part(
+  writer: mut emission.Writer,
+  part: ssa.ValueId,
+  produced: layout.Layout,
+) -> Result[values.Value, values.ValueError] {
+  let count = make_word(mut writer, seed_part_count)
+  let index = numbers.divide(mut writer, numbers.DivisionResult.Remainder, numbers.unsigned_word, part, count)
+  let seed = mut writer.address_of(
+    symbol.Referent.Defined(routines.static_symbol(routines.StaticObject.SeedParts)),
+    offset: 0,
+  )
+  let held = values.hold_external(mut writer, seed)
+  let read = held.step_to(mut writer, index, stride: word_bytes).follow()?.load(mut writer, word)?
+  fit_scalar(mut writer, hold_scalar(read.value(), word), produced)
+}
+
+public fn read_live_blocks(
+  writer: mut emission.Writer,
+  produced: layout.Layout,
+) -> Result[values.Value, values.ValueError] {
+  let counter = locate_static(
+    mut writer,
+    routines.static_symbol(routines.StaticObject.LiveBlocks),
+    ssa.RegionRoot.External,
+  )
+  fit_scalar(mut writer, hold_scalar(counter.load(mut writer, word)?.value(), word), produced)
+}
+
+public fn report_tests_to(writer: mut emission.Writer, descriptor: ssa.ValueId) -> Result[Unit, values.ValueError] {
+  let item = routines.static_symbol(routines.StaticObject.ReportDescriptor)
+  locate_static(mut writer, item, ssa.RegionRoot.External).store(mut writer, int, values.hold_number(descriptor))
+}
+
+fn panic_for_missing_function(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  function: libc.ForeignFunction,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  let name = match function {
+    Libc(called) => libc.show_function(called)
+    Native(binding) => copy libc.describe_binding(binding).name
+  }
+  let message = define_text(mut writer, mut texts, "this system's C library has no ${name}")
+  report(layouts, mut writer, routines.Routine.Panic, own message, origin)
+}
+
+public fn call_foreign(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  call: libc.ForeignCall[Operand, Place],
+  system: libc.System,
+  find_callback: fn(libc.NativeCallback) -> symbol.Symbol,
+  find_table: fn(libc.Binding) -> symbol.Symbol,
+  produced: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[Option[values.Value], values.ValueError] {
+  let described = foreign.describe_foreign_call(call, system).ok_or(values.ValueError.MismatchedValue)?
+  let value = match own described {
+    Operation(operation) => if operation is Call(..) {
+      return expand_call(layouts, mut writer, mut texts, own operation, find_callback, find_table, produced, origin)
+    } else {
+      expand_access(layouts, mut writer, operation, find_callback, produced, origin)?
+    }
+    RuntimeRoutine(routine, operands) => {
+      var arguments: List[values.Value] = []
+      for operand in own operands {
+        mut arguments.push(own operand)
+      }
+      call_fitting(layouts, mut writer, routine, own arguments, produced, origin)?
+    }
+    RoutineAddress(routine) => address_item(mut writer, routines.routine_symbol(routine), produced)?
+    RuntimeVariable(object) => {
+      let address = mut writer.address_of(symbol.Referent.Defined(routines.static_symbol(object)), offset: 0)
+      let held = values.hold_external(mut writer, address)
+      fit_scalar(mut writer, values.Value.Scalar(held: own held, type: pointer), produced)?
+    }
+    MonotonicTime(target) =>
+      read_monotonic_time(layouts, mut writer, mut texts, target, system, find_callback, find_table, produced, origin)?
+    WholeWrite(descriptor, buffer) => write_buffer(layouts, mut writer, own descriptor, buffer, produced, origin)?
+    TestCount => read_test_count(mut writer, produced)?
+    TestTimeLimit => read_time_limit(mut writer, produced)?
+    TestName(index, is_present) => read_test_name(mut writer, mut texts, index.held.value(), is_present, produced)?
+    Undescribed => return Err(values.ValueError.MismatchedValue)
+    Unavailable => {
+      panic_for_missing_function(layouts, mut writer, mut texts, call.function, origin)?
+      return Ok(None)
+    }
+  }
+  Ok(Some(own value))
+}
+
+fn reserve_word(writer: mut emission.Writer) -> Result[Place, values.ValueError] {
+  let location = values.reserve_storage(mut writer, word_layout)
+  location.store(mut writer, word, values.hold_number(make_word(mut writer, 0)))?
+  Ok(values.Value.Stored(own location, layout: word_layout))
+}
+
+fn read_monotonic_time(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  target: Place,
+  system: libc.System,
+  find_callback: fn(libc.NativeCallback) -> symbol.Symbol,
+  find_table: fn(libc.Binding) -> symbol.Symbol,
+  produced: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  let seconds = reserve_word(mut writer)?
+  let nanoseconds = reserve_word(mut writer)?
+  let clock = pass_constant(mut writer, int, libc.evaluate_number(system, libc.Number.ClockMonotonic))
+  let supplied: List[libc.Supplied[Operand, Place]] = [
+    libc.Supplied.Value(operand: own clock, scalar: libc.Scalar.Int32),
+    libc.Supplied.Output(place: copy seconds, scalar: libc.Scalar.Int64),
+    libc.Supplied.Output(place: copy nanoseconds, scalar: libc.Scalar.Int64),
+  ]
+  let function = libc.ForeignFunction.Libc(libc.Function.ClockGettime)
+  let call = libc.ForeignCall.create(function, own supplied).ok_or(values.ValueError.MismatchedValue)?
+  let described = foreign.describe_foreign_call(call, system).ok_or(values.ValueError.MismatchedValue)?
+  let Operation(operation) = own described else {
+    return Err(values.ValueError.MismatchedValue)
+  }
+  if !(operation is Call(..)) {
+    return Err(values.ValueError.MismatchedValue)
+  }
+  let status = expand_call(
+    layouts,
+    mut writer,
+    mut texts,
+    own operation,
+    find_callback,
+    find_table,
+    int_layout,
+    origin,
+  )?.ok_or(values.ValueError.MismatchedValue)?
+  let returned = read_scalar(status)?.held.value()
+  let zero = numbers.make_constant(mut writer, int, bits: 0)
+  let equal = meaning.IntegerComparison.Equal
+  let is_read = numbers.compare_integers(mut writer, equal, scalar.Width.Bits32, left: returned, right: zero)
+  let rate = make_word(mut writer, nanoseconds_per_second)
+  let whole = numbers.combine_integers(
+    mut writer,
+    meaning.IntegerBinary.Multiply,
+    scalar.Width.Bits64,
+    left: seconds.location.load(mut writer, word)?.value(),
+    right: rate,
+  )
+  let rest = nanoseconds.location.load(mut writer, word)?.value()
+  let time = numbers.add_words(mut writer, left: whole, right: rest)
+  let previous = target.location.load(mut writer, word)?.value()
+  let current = numbers.select(mut writer, word, is_read, yes: time, no: previous)
+  target.location.store(mut writer, word, values.hold_number(current))?
+  let number = numbers.resize_integer(mut writer, is_read, source: unsigned_byte, target: scalar.Width.Bits32)
+  fit_scalar(mut writer, hold_scalar(number, int), produced)
+}
+
+fn write_buffer(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  descriptor: own Operand,
+  buffer: Place,
+  produced: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  notify_scheduler(layouts, mut writer, routines.ProgramFunction.BeginBlocking, origin)?
+  let text = read_text(layouts, mut writer, buffer)?
+  let length = hold_word(text.length)
+  let arguments: List[values.Value] = [own descriptor, hold_pointer(own text.start), own length]
+  let is_complete = call_routine(layouts, mut writer, routines.Routine.WriteText, own arguments, origin)?
+  notify_scheduler(layouts, mut writer, routines.ProgramFunction.EndBlocking, origin)?
+  let status = read_scalar(is_complete)?.held.value()
+  let extended = numbers.resize_integer(mut writer, status, source: unsigned_byte, target: scalar.Width.Bits32)
+  fit_scalar(mut writer, hold_scalar(extended, int), produced)
+}
+
+public fn read_program_argument(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  vector: ssa.ValueId,
+  index: ssa.ValueId,
+  produced: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  let start = at_address(mut writer, address: vector, offset: 0)?.address(mut writer)
+  let arguments = values.hold_external(mut writer, start)
+  let argument = arguments.step_to(mut writer, index, stride: word_bytes).follow()?.load(mut writer, pointer)?
+  let measured = measure_text(layouts, mut writer, mut texts, argument, origin)?
+  view_text(mut writer, measured.text, produced)
+}
+
+public fn box_element(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  element: values.Component,
+  contents: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[ssa.ValueId, values.ValueError] {
+  if contents.size == 0 {
+    return Ok(make_word(mut writer, 0))
+  }
+  let box = allocate_box(layouts, mut writer, element, contents, origin)?
+  Ok(values.convert(mut writer, meaning.Conversion.PointerToInteger, box)?.value())
+}
+
+public fn open_box(
+  writer: mut emission.Writer,
+  item: ssa.ValueId,
+  contents: layout.Layout,
+) -> Result[Option[values.Held], values.ValueError] {
+  if contents.size == 0 {
+    return Ok(None)
+  }
+  Ok(Some(values.convert(mut writer, meaning.Conversion.IntegerToPointer, values.hold_number(item))?))
+}
+
+public fn receive_element(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  item: ssa.ValueId,
+  contents: layout.Layout,
+) -> Result[values.Value, values.ValueError] {
+  let Some(box) = open_box(mut writer, item, contents)? else {
+    return Ok(values.Value.Nothing)
+  }
+  let received = values.load_value(layouts, mut writer, box.follow()?, contents)?
+  free_box(mut writer, box)?
+  Ok(own received)
+}
+
+fn pass_function(function: Function) -> List[values.Value] {
+  [hold_pointer(copy function.code), hold_pointer(copy function.environment)]
+}
+
+public fn start_coroutine(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  work: Function,
+  item: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  var arguments = pass_function(work)
+  mut arguments.push(hold_word(item))
+  call_routine(layouts, mut writer, routines.Routine.StartCoroutine, own arguments, origin)
+}
+
+public fn start_task(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  group: ssa.ValueId,
+  work: Function,
+  item: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  var arguments = [hold_word(group)]
+  mut arguments.append(pass_function(work))
+  mut arguments.push(hold_word(item))
+  call_routine(layouts, mut writer, routines.Routine.StartTask, own arguments, origin)
+}
+
+public fn run_root(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  work: Function,
+  item: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  var arguments = pass_function(work)
+  mut arguments.push(hold_word(item))
+  let _ = call_routine(layouts, mut writer, routines.Routine.RunRoot, own arguments, origin)?
+  Ok(Unit)
+}
+
+public fn lock_shared(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  shared: values.Held,
+  origin: ssa.Origin,
+) -> Result[values.Location, values.ValueError] {
+  let _ = call_routine(layouts, mut writer, routines.Routine.LockShared, [hold_pointer(copy shared)], origin)?
+  shared.follow()
+}
+
+public fn unlock_shared(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  shared: values.Held,
+  origin: ssa.Origin,
+) -> Result[Unit, values.ValueError] {
+  let _ = call_routine(layouts, mut writer, routines.Routine.UnlockShared, [hold_pointer(copy shared)], origin)?
+  Ok(Unit)
+}
+
+public fn share(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: values.Component,
+  contents: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[values.Held, values.ValueError] {
+  let size = hold_word(make_word(mut writer, contents.size))
+  let alignment = hold_word(make_word(mut writer, contents.alignment))
+  let routine = routines.Routine.AllocateShared
+  let allocated = call_pointer_routine(layouts, mut writer, routine, [own size, own alignment], origin)?
+  values.expose(layouts, mut writer, value.value)?
+  values.write_value(layouts, mut writer, allocated.follow()?, value.value, is_move: value.is_moved)?
+  let exposed = values.convert(mut writer, meaning.Conversion.PointerToInteger, allocated)?
+  values.convert(mut writer, meaning.Conversion.IntegerToPointer, exposed)
+}
+
+public fn allocate_box(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: values.Component,
+  contents: layout.Layout,
+  origin: ssa.Origin,
+) -> Result[values.Held, values.ValueError] {
+  let bytes = make_word(mut writer, contents.size)
+  let memory = mut writer.allocate(bytes, contents.alignment, Some(origin))
+  values.write_value(layouts, mut writer, values.locate_memory(memory), value.value, is_move: value.is_moved)?
+  Ok(values.hold_memory(memory))
+}
+
+public fn free_box(writer: mut emission.Writer, box: values.Held) -> Result[Unit, values.ValueError] {
+  mut writer.free(box.point()?, origin: None)
+  Ok(Unit)
+}
+
+fn find_task_key(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  origin: ssa.Origin,
+) -> Result[ssa.ValueId, values.ValueError] {
+  let thread = call_pointer_routine(layouts, mut writer, routines.Routine.FindThread, [], origin)?
+  let no_task = make_word(mut writer, 0)
+  let arms = mut writer.branch(is_present(mut writer, thread.value()))
+  mut writer.resume(arms.yes)
+  let record = values.convert(mut writer, meaning.Conversion.PointerToInteger, thread)?.value()
+  let running = at_address(mut writer, address: record, offset: routines.thread_task)?.load(mut writer, word)?
+  let adopted = writer.leave([running.value()])
+  mut writer.resume(arms.no)
+  let joined = mut writer.join([own adopted, writer.leave([no_task])], types: [meaning.word])
+  Ok(joined[0])
+}
+
+fn find_thread_caller(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  origin: ssa.Origin,
+) -> Result[ssa.ValueId, values.ValueError] {
+  let thread = call_pointer_routine(layouts, mut writer, routines.Routine.FindThread, [], origin)?
+  let record = values.convert(mut writer, meaning.Conversion.PointerToInteger, thread)?.value()
+  let distance = make_word(mut writer, routines.thread_caller)
+  Ok(numbers.add_words(mut writer, left: record, right: distance))
+}
+
+let header: layout.Header = layout.header_of(bits64)
+
+type TableList(start: values.Held, length: ssa.ValueId)
+
+fn read_header(writer: mut emission.Writer, location: values.Location) -> Result[TableList, values.ValueError] {
+  let start = location.field(header.address)?.load(mut writer, pointer)?
+  Ok(TableList(own start, length: location.field(header.length)?.load(mut writer, word)?.value()))
+}
+
+fn locate_table(writer: mut emission.Writer) -> values.Location {
+  locate_static(mut writer, routines.test_table_symbol(), ssa.RegionRoot.StaticData)
+}
+
+fn read_list(writer: mut emission.Writer, offset: UInt64) -> Result[TableList, values.ValueError] {
+  read_header(mut writer, locate_table(mut writer).field(offset)?)
+}
+
+fn locate_test(
+  writer: mut emission.Writer,
+  tests: TableList,
+  index: ssa.ValueId,
+) -> Result[values.Location, values.ValueError] {
+  tests.start.step_to(mut writer, index, stride: routines.test_size).follow()
+}
+
+fn widen(writer: mut emission.Writer, number: ssa.ValueId) -> ssa.ValueId {
+  numbers.resize_integer(mut writer, number, source: unsigned_int, target: scalar.Width.Bits64)
+}
+
+fn read_test_name(
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  number: ssa.ValueId,
+  presence: Place,
+  produced: layout.Layout,
+) -> Result[values.Value, values.ValueError] {
+  let index = widen(mut writer, number)
+  let tests = read_list(mut writer, routines.tests_offset)?
+  let is_known = numbers.compare_words(mut writer, is_below, left: index, right: tests.length)
+  store_truth(mut writer, presence, is_known)?
+  let nothing = define_text(mut writer, mut texts, "")
+  let arms = mut writer.branch(is_known)
+  mut writer.resume(arms.yes)
+  let name = read_header(mut writer, locate_test(mut writer, tests, index)?.field(routines.test_name_offset)?)?
+  let known = writer.leave([name.start.value(), name.length])
+  mut writer.resume(arms.no)
+  let unknown = writer.leave([nothing.start.value(), nothing.length])
+  let joined = mut writer.join([own known, own unknown], types: [pointer, word])
+  let start = values.hold_choice(mut writer, joined[0], name.start, nothing.start)
+  view_text(mut writer, Text(own start, length: joined[1]), produced)
+}
+
+fn read_test_count(writer: mut emission.Writer, produced: layout.Layout) -> Result[values.Value, values.ValueError] {
+  let count = read_list(mut writer, routines.tests_offset)?.length
+  let narrowed = numbers.resize_integer(mut writer, count, numbers.unsigned_word, target: scalar.Width.Bits32)
+  fit_scalar(mut writer, hold_scalar(narrowed, int), produced)
+}
+
+fn read_time_limit(writer: mut emission.Writer, produced: layout.Layout) -> Result[values.Value, values.ValueError] {
+  let limit = locate_table(mut writer).field(routines.time_limit_offset)?.load(mut writer, int)?.value()
+  fit_scalar(mut writer, hold_scalar(limit, int), produced)
+}
+
+public fn find_test_group(
+  writer: mut emission.Writer,
+  test: ssa.ValueId,
+  produced: layout.Layout,
+) -> Result[values.Value, values.ValueError] {
+  let index = widen(mut writer, test)
+  let tests = read_list(mut writer, routines.tests_offset)?
+  let group = locate_test(mut writer, tests, index)?.field(routines.test_group_offset)?.load(mut writer, int)?.value()
+  fit_scalar(mut writer, hold_scalar(group, int), produced)
+}
+
+public fn load_test_entry(writer: mut emission.Writer, test: ssa.ValueId) -> Result[values.Held, values.ValueError] {
+  let index = widen(mut writer, test)
+  let tests = read_list(mut writer, routines.tests_offset)?
+  let row = locate_test(mut writer, tests, index)?
+  row.field(routines.test_entry_offset)?.load(mut writer, pointer)
+}
+
+public fn load_group_entry(writer: mut emission.Writer, group: ssa.ValueId) -> Result[values.Held, values.ValueError] {
+  let number = widen(mut writer, group)
+  let one = make_word(mut writer, 1)
+  let index = numbers.subtract_words(mut writer, left: number, right: one)
+  let groups = read_list(mut writer, routines.groups_offset)?
+  groups.start.step_to(mut writer, index, stride: word_bytes).follow()?.load(mut writer, pointer)
+}

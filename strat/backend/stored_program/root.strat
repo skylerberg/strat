@@ -1,0 +1,991 @@
+use backend.image
+use backend.image_file
+use backend.linker
+use backend.object
+use backend.rows
+use backend.symbol
+use standard.binary
+use standard.files
+use standard.sqlite
+
+let entry_table: rows.Table = rows.Table("program_entry")
+
+let body_users: rows.EdgeTable = rows.EdgeTable("body_user")
+
+let origin_users: rows.EdgeTable = rows.EdgeTable("origin_user")
+
+let interface_users: rows.EdgeTable = rows.EdgeTable("interface_user")
+
+public type EntryKey(bytes: List[UInt8])
+
+public type DefinitionKey(bytes: List[UInt8])
+
+public type StoredEntry(
+  symbols: List[symbol.Symbol],
+  bodies: List[DefinitionKey],
+  interfaces: List[DefinitionKey],
+  origins: List[DefinitionKey],
+  positions: List[UInt8],
+)
+
+public type EntryChanges(written: Map[EntryKey, StoredEntry], erased: List[EntryKey])
+
+public type Edited(bodies: List[DefinitionKey], interfaces: List[DefinitionKey], origins: List[DefinitionKey])
+
+fn describe_users(entry: StoredEntry) -> List[(rows.EdgeTable, DefinitionKey)] {
+  var users: List[(rows.EdgeTable, DefinitionKey)] = []
+  for definition in entry.bodies {
+    mut users.push((copy body_users, copy definition))
+  }
+  for definition in entry.interfaces {
+    mut users.push((copy interface_users, copy definition))
+  }
+  for definition in entry.origins {
+    mut users.push((copy origin_users, copy definition))
+  }
+  users
+}
+
+fn collect_users(entry: Option[StoredEntry]) -> Set[(rows.EdgeTable, DefinitionKey)] {
+  match entry {
+    Some(present) => Set.from_elements(describe_users(present))
+    None => []
+  }
+}
+
+fn describe_entries(changes: own EntryChanges, stored: Map[EntryKey, StoredEntry]) -> rows.RowChanges {
+  let (written, erased) = own changes
+  var described = rows.RowChanges.empty()
+  for key in erased {
+    if !written.contains_key(key) {
+      for (table, definition) in collect_users(stored.get(key)) {
+        mut described.disconnect(table, rows.Edge(target: copy definition.bytes, source: copy key.bytes))
+      }
+      mut described.erase(entry_table, copy key.bytes)
+    }
+  }
+  for key, entry in own written {
+    let before = collect_users(stored.get(key))
+    let after = Set.from_elements(describe_users(entry))
+    for (table, definition) in after.difference(before) {
+      mut described.connect(table, rows.Edge(target: copy definition.bytes, source: copy key.bytes))
+    }
+    for (table, definition) in before.difference(after) {
+      mut described.disconnect(table, rows.Edge(target: copy definition.bytes, source: copy key.bytes))
+    }
+    mut described.write(entry_table, copy key.bytes, binary.encode(entry))
+  }
+  described
+}
+
+public fn ProgramRows.find_entries(mut self, keys: List[EntryKey]) -> Result[Map[EntryKey, StoredEntry], sqlite.Error]
+  uses RunForever
+{
+  let listed = find_rows(mut self.database, entry_table, keys.map(fn(key) { copy key.bytes }))?
+  var entries: Map[EntryKey, StoredEntry] = [:]
+  for (key, value) in own listed {
+    match binary.decode[StoredEntry](value) {
+      Ok(entry) => mut entries.insert(EntryKey(own key), own entry)
+      Err(_) => return Err(sqlite.Error(kind: sqlite.ErrorKind.Corrupt, code: 0, message: "an entry cannot be read"))
+    }
+  }
+  Ok(own entries)
+}
+
+public fn ProgramRows.find_edited(mut self, edited: Edited) -> Result[List[EntryKey], sqlite.Error]
+  uses RunForever
+{
+  var keys: Set[EntryKey] = []
+  for (table, definitions) in [
+    (body_users, edited.bodies),
+    (interface_users, edited.interfaces),
+    (origin_users, edited.origins),
+  ] {
+    let targets = definitions.map(fn(definition) { copy definition.bytes })
+    for edge in own (list_edges(mut self.database, table, targets)?) {
+      mut keys.insert(EntryKey(own edge.source))
+    }
+  }
+  var result: List[EntryKey] = List.with_capacity(keys.length())
+  for key in own keys {
+    mut result.push(own key)
+  }
+  Ok(own result)
+}
+
+public fn ProgramRows.write_entries(mut self, changes: own EntryChanges) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  var touched = copy changes.erased
+  for key in changes.written.keys() {
+    mut touched.push(copy key)
+  }
+  let stored = mut self.find_entries(touched)?
+  mut self.write(describe_entries(own changes, stored))
+}
+
+let longest_wait_ms: UInt64 = 2_147_483_647
+let rows_per_statement: UInt64 = 8192
+let sqlite_not_a_database: Int32 = 26
+let sqlite_mismatch: Int32 = 20
+
+fn list_row_tables() -> List[rows.Table] {
+  [copy linker.fragment_table, copy linker.function_row_table, copy linker.layout_table, copy entry_table]
+}
+
+fn list_edge_tables() -> List[rows.EdgeTable] {
+  [copy linker.direct_referrers, copy linker.slot_referrers, copy body_users, copy interface_users, copy origin_users]
+}
+
+public opaque type ProgramRows(database: sqlite.Database)
+
+type Statement(sql: String, arguments: List[sqlite.Value])
+
+type IdentityInputs(name: String, compiler: image.Digest, stamp: image.Digest)
+
+type Identity(bytes: List[UInt8])
+
+fn identify(compiler: image.Digest, stamp: image.Digest) -> Identity {
+  let digest = image.Digest.of(binary.encode(IdentityInputs(name: "program rows", compiler, stamp)))
+  Identity(binary.encode(digest))
+}
+
+fn list_schema() -> List[String] {
+  var statements = [
+    "CREATE TABLE IF NOT EXISTS program (id INTEGER PRIMARY KEY CHECK (id = 0), identity BLOB, baseline BLOB);",
+  ]
+  for table in list_row_tables() {
+    mut statements.push(
+      "CREATE TABLE IF NOT EXISTS ${table.name} (key BLOB PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;",
+    )
+  }
+  for table in list_edge_tables() {
+    mut statements.push(
+      "CREATE TABLE IF NOT EXISTS ${table.name} (target BLOB, source BLOB, PRIMARY KEY (target, source)) WITHOUT ROWID;",
+    )
+  }
+  statements
+}
+
+fn ProgramRows.from_database(database: own sqlite.Database) -> Result[ProgramRows, sqlite.Error]
+  uses RunForever
+{
+  var opened = own database
+  mut opened.write_transaction[Unit](fn(transaction) {
+    for statement in list_schema() {
+      mut transaction.execute_script(statement)?
+    }
+    Ok(Unit)
+  })?
+  Ok(ProgramRows(own opened))
+}
+
+public fn ProgramRows.open_memory() -> Option[ProgramRows]
+  uses RunForever
+{
+  let opened = sqlite.Database.open_memory()
+  match own opened {
+    Ok(database) => ProgramRows.from_database(own database).ok()
+    Err(_) => None
+  }
+}
+
+fn open_file(path: files.Path, busy_timeout_ms: UInt64) -> Result[ProgramRows, sqlite.Error]
+  uses FileRead, FileWrite, RunForever
+{
+  ProgramRows.from_database(sqlite.Database.open(path, busy_timeout_ms)?)
+}
+
+fn is_unusable(error: sqlite.Error) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  error.kind == sqlite.ErrorKind.Corrupt || (error.code & 255) == sqlite_not_a_database
+}
+
+public type OpenedRows =
+  | Opened(rows: ProgramRows)
+  | Recovered(rows: ProgramRows, failure: sqlite.Error)
+  | Failed(failure: sqlite.Error)
+
+public fn ProgramRows.open(directory: files.Path, name: String) -> OpenedRows
+  uses FileRead, FileWrite, RunForever
+{
+  let file = directory.join(name)
+  let outcome = open_file(file, longest_wait_ms)
+  match own outcome {
+    Ok(opened) => OpenedRows.Opened(own opened)
+    Err(error) => {
+      if !is_unusable(error) {
+        return OpenedRows.Failed(own error)
+      }
+      for suffix in ["-wal", "-shm", ""] {
+        let _ = FileWrite.remove(directory.join("${name}${suffix}"))
+      }
+      match open_file(file, longest_wait_ms) {
+        Ok(reopened) => OpenedRows.Recovered(rows: own reopened, failure: own error)
+        Err(_) => OpenedRows.Failed(own error)
+      }
+    }
+  }
+}
+
+public fn ProgramRows.begin(mut self) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  mut self.database.execute_script("BEGIN IMMEDIATE")
+}
+
+public fn ProgramRows.abandon(mut self)
+  uses RunForever
+{
+  let _ = mut self.database.execute_script("ROLLBACK")
+}
+
+public fn ProgramRows.close(own self)
+  uses RunForever
+{
+  let _ = own self.database.close()
+}
+
+fn read_row(row: sqlite.Row) -> Option[rows.Row] {
+  if row.column_count() == 2 { Some(rows.Row(key: row.blob(0), value: row.blob(1))) } else { None }
+}
+
+fn read_baseline_column(row: sqlite.Row) -> Option[List[UInt8]] {
+  if row.column_count() == 1 { Some(row.blob(0)) } else { None }
+}
+
+fn read_edge(row: sqlite.Row) -> Option[rows.Edge] {
+  if row.column_count() == 2 { Some(rows.Edge(target: row.blob(0), source: row.blob(1))) } else { None }
+}
+
+fn require_columns[Item: Storable](listed: own List[Option[Item]]) -> Result[List[Item], sqlite.Error] {
+  var items: List[Item] = []
+  for entry in own listed {
+    match own entry {
+      Some(item) => mut items.push(own item)
+      None => return Err(
+        sqlite.Error(
+          kind: sqlite.ErrorKind.Mismatch,
+          code: sqlite_mismatch,
+          message: "a query returned an unexpected column count",
+        ),
+      )
+    }
+  }
+  Ok(own items)
+}
+
+fn list_keys(keys: List[List[UInt8]]) -> sqlite.Value {
+  var listed = sqlite.Rows.new()
+  for key in keys {
+    mut listed.blob(key)
+    mut listed.end_row()
+  }
+  own listed.argument()
+}
+
+fn find_rows(
+  database: mut sqlite.Database,
+  table: rows.Table,
+  keys: List[List[UInt8]],
+) -> Result[List[rows.Row], sqlite.Error]
+  uses RunForever
+{
+  if keys.is_empty() {
+    return Ok([])
+  }
+  let listed = mut database.query_all[Option[rows.Row]](
+    """
+      SELECT stored.key, stored.value
+      FROM strat_rows(?1) AS requested CROSS JOIN ${table.name} AS stored ON stored.key = requested.c0
+      """,
+    [list_keys(keys)],
+    read_row,
+  )?
+  require_columns(own listed)
+}
+
+fn list_rows(database: mut sqlite.Database, table: rows.Table) -> Result[List[rows.Row], sqlite.Error]
+  uses RunForever
+{
+  let listed = mut database.query_all[Option[rows.Row]]("SELECT key, value FROM ${table.name}", [], read_row)?
+  require_columns(own listed)
+}
+
+fn list_edges(
+  database: mut sqlite.Database,
+  table: rows.EdgeTable,
+  targets: List[List[UInt8]],
+) -> Result[List[rows.Edge], sqlite.Error]
+  uses RunForever
+{
+  if targets.is_empty() {
+    return Ok([])
+  }
+  let listed = mut database.query_all[Option[rows.Edge]](
+    """
+      SELECT stored.target, stored.source
+      FROM strat_rows(?1) AS requested CROSS JOIN ${table.name} AS stored ON stored.target = requested.c0
+      """,
+    [list_keys(targets)],
+    read_edge,
+  )?
+  require_columns(own listed)
+}
+
+public fn ProgramRows.read_baseline(
+  mut self,
+  compiler: image.Digest,
+  stamp: image.Digest,
+) -> Result[Option[List[UInt8]], sqlite.Error]
+  uses RunForever
+{
+  let selected = mut self.database.query_one[Option[List[UInt8]]](
+    "SELECT baseline FROM program WHERE identity = ?1",
+    [sqlite.Value.Blob(identify(compiler, stamp).bytes)],
+    read_baseline_column,
+  )?
+  Ok((own selected).unwrap_or(None))
+}
+
+fn select_named(database: mut sqlite.Database, keys: List[List[UInt8]]) -> Result[linker.NamedRows, sqlite.Error]
+  uses RunForever
+{
+  Ok(
+    linker.NamedRows(
+      layout: list_rows(mut database, linker.layout_table)?,
+      fragments: find_rows(mut database, linker.fragment_table, keys)?,
+      function_rows: find_rows(mut database, linker.function_row_table, keys)?,
+    ),
+  )
+}
+
+fn select_referring(
+  database: mut sqlite.Database,
+  displaced: List[List[UInt8]],
+  moves_function_rows: Bool,
+) -> Result[linker.ReferringRows, sqlite.Error]
+  uses RunForever
+{
+  let direct = list_edges(mut database, linker.direct_referrers, displaced)?
+  let through_slots = list_edges(mut database, linker.slot_referrers, displaced)?
+  var seen: Set[List[UInt8]] = []
+  var referrers: List[List[UInt8]] = []
+  for edge in direct {
+    if mut seen.insert_new(copy edge.source) {
+      mut referrers.push(copy edge.source)
+    }
+  }
+  for edge in through_slots {
+    if mut seen.insert_new(copy edge.source) {
+      mut referrers.push(copy edge.source)
+    }
+  }
+  let function_rows: List[rows.Row] = if moves_function_rows {
+    list_rows(mut database, linker.function_row_table)?
+  } else {
+    []
+  }
+  Ok(
+    linker.ReferringRows(
+      own direct,
+      own through_slots,
+      fragments: find_rows(mut database, linker.fragment_table, referrers)?,
+      own function_rows,
+    ),
+  )
+}
+
+public type StoredLinkError =
+  | Unread(error: sqlite.Error)
+  | Unlinked(error: linker.LinkError)
+
+fn accept_rows[Value: Storable](outcome: own Result[Value, sqlite.Error]) -> Result[Value, StoredLinkError]
+  cost time O(1)
+{
+  match own outcome {
+    Ok(value) => Ok(own value)
+    Err(error) => Err(StoredLinkError.Unread(own error))
+  }
+}
+
+fn accept_stage[Value](outcome: own Result[Value, linker.LinkError]) -> Result[Value, StoredLinkError]
+  cost time O(1)
+{
+  match own outcome {
+    Ok(value) => Ok(own value)
+    Err(error) => Err(StoredLinkError.Unlinked(own error))
+  }
+}
+
+public fn ProgramRows.link_change(
+  mut self,
+  change: own linker.Change,
+  entry: symbol.Symbol,
+) -> Result[linker.StoredUpdate, StoredLinkError]
+  uses RunForever
+{
+  let start = linker.StoredLink.start(own change, entry)
+  let named = accept_rows(select_named(mut self.database, start.list_named()))?
+  let displacing = accept_stage((own start).include_named(named))?
+  let displaced = displacing.list_displaced()
+  let referring = accept_rows(select_referring(mut self.database, displaced, displacing.moves_function_rows()))?
+  accept_stage((own displacing).link(referring))
+}
+
+fn push_statement(statements: mut List[Statement], sql: own String, listed: own sqlite.Rows) {
+  if !listed.is_empty() {
+    mut statements.push(Statement(own sql, arguments: [own listed.argument()]))
+  }
+}
+
+fn describe_rows(statements: mut List[Statement], table: rows.Table, changes: List[rows.RowChange]) {
+  for chunk in changes.chunks(rows_per_statement) {
+    var written = sqlite.Rows.new()
+    var erased = sqlite.Rows.new()
+    for change in chunk {
+      match change.value {
+        Some(value) => {
+          mut written.blob(change.key)
+          mut written.blob(value)
+          mut written.end_row()
+        }
+        None => {
+          mut erased.blob(change.key)
+          mut erased.end_row()
+        }
+      }
+    }
+    push_statement(
+      mut statements,
+      """
+        INSERT INTO ${table.name} (key, value) SELECT c0, c1 FROM strat_rows(?1) WHERE true
+        ON CONFLICT (key) DO UPDATE SET value = excluded.value
+        """,
+      own written,
+    )
+    push_statement(mut statements, "DELETE FROM ${table.name} WHERE key IN (SELECT c0 FROM strat_rows(?1))", own erased)
+  }
+}
+
+fn describe_edges(statements: mut List[Statement], table: rows.EdgeTable, changes: List[rows.EdgeChange]) {
+  for chunk in changes.chunks(rows_per_statement) {
+    var added = sqlite.Rows.new()
+    var removed = sqlite.Rows.new()
+    for change in chunk {
+      if change.is_present {
+        mut added.blob(change.edge.target)
+        mut added.blob(change.edge.source)
+        mut added.end_row()
+      } else {
+        mut removed.blob(change.edge.target)
+        mut removed.blob(change.edge.source)
+        mut removed.end_row()
+      }
+    }
+    push_statement(
+      mut statements,
+      """
+        INSERT INTO ${table.name} (target, source) SELECT c0, c1 FROM strat_rows(?1) WHERE true
+        ON CONFLICT DO NOTHING
+        """,
+      own added,
+    )
+    push_statement(
+      mut statements,
+      "DELETE FROM ${table.name} WHERE (target, source) IN (SELECT c0, c1 FROM strat_rows(?1))",
+      own removed,
+    )
+  }
+}
+
+fn describe_changes(changes: own rows.RowChanges) -> List[Statement] {
+  var remaining = own changes
+  var statements: List[Statement] = []
+  for table in list_row_tables() {
+    describe_rows(mut statements, table, mut remaining.take_rows(table))
+  }
+  for table in list_edge_tables() {
+    describe_edges(mut statements, table, mut remaining.take_edges(table))
+  }
+  statements
+}
+
+fn describe_removal() -> List[Statement] {
+  var statements: List[Statement] = []
+  for table in list_row_tables() {
+    mut statements.push(Statement(sql: "DELETE FROM ${table.name}", arguments: []))
+  }
+  for table in list_edge_tables() {
+    mut statements.push(Statement(sql: "DELETE FROM ${table.name}", arguments: []))
+  }
+  statements
+}
+
+fn ProgramRows.run(mut self, statements: List[Statement]) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  for statement in statements {
+    let _ = mut self.database.execute(statement.sql, statement.arguments)?
+  }
+  Ok(Unit)
+}
+
+public fn ProgramRows.erase(mut self) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  mut self.run(describe_removal())
+}
+
+public fn ProgramRows.write(mut self, changes: own rows.RowChanges) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  mut self.run(describe_changes(own changes))
+}
+
+public type Finished =
+  | Stored
+  | Unstored(error: sqlite.Error)
+
+public fn ProgramRows.finish(
+  mut self,
+  compiler: image.Digest,
+  stamp: image.Digest,
+  baseline: own List[UInt8],
+  publish: (fn() -> Result[Unit, SystemError] uses generic Granted modifies captures),
+) -> Result[Finished, SystemError]
+  uses RunForever, generic Granted
+{
+  let (bytes: identity) = identify(compiler, stamp)
+  let statement = Statement(
+    sql: "INSERT OR REPLACE INTO program (id, identity, baseline) VALUES (0, ?1, ?2)",
+    arguments: [sqlite.Value.Blob(own identity), sqlite.Value.Blob(own baseline)],
+  )
+  let identified = mut self.run([own statement])
+  if publish() is Err(error) {
+    mut self.abandon()
+    return Err(error)
+  }
+  let committed = match own identified {
+    Ok(_) => mut self.database.execute_script("COMMIT")
+    Err(error) => Err(own error)
+  }
+  match own committed {
+    Ok(_) => Ok(Finished.Stored)
+    Err(error) => {
+      mut self.abandon()
+      Ok(Finished.Unstored(own error))
+    }
+  }
+}
+
+let program_suffix: String = ".program"
+
+public type PublishError =
+  | FailedAccess(error: SystemError)
+  | FailedLink(error: linker.LinkError)
+  | FailedStage(error: image_file.ImageFileError)
+
+public type BuildFailure[Failure] =
+  | Uncompiled(error: Failure)
+  | Unpublished(error: PublishError)
+
+public type Method = Patched | Rendered
+
+public type StateFailure =
+  | UnusableDatabase(error: sqlite.Error)
+  | DamagedRows
+  | DamagedImage
+
+public fn StateFailure.describe(self) -> String {
+  match self {
+    UnusableDatabase(error) => "SQLite cannot use the stored program: ${error.message}"
+    DamagedRows => "the stored program is damaged"
+    DamagedImage => "the executable does not hold a map of its contents"
+  }
+}
+
+public type Publication(method: Method, stamp: image.Digest, state_failure: Option[StateFailure])
+
+public opaque type StoredProgram(rows: Option[ProgramRows], failure: Option[StateFailure])
+
+public fn StoredProgram.hold(rows: own ProgramRows) -> StoredProgram
+  cost time O(1)
+{
+  StoredProgram(rows: Some(own rows), failure: None)
+}
+
+fn StoredProgram.record(mut self, failure: own StateFailure)
+  cost time O(1)
+{
+  if self.failure is None {
+    self.failure = Some(own failure)
+  }
+}
+
+fn StoredProgram.abandon_database(mut self, error: own sqlite.Error)
+  uses RunForever
+{
+  mut self.record(StateFailure.UnusableDatabase(own error))
+  let unusable = own self.rows
+  self.rows = None
+  if own unusable is Some(rows) {
+    var closing = own rows
+    mut closing.abandon()
+    own closing.close()
+  }
+}
+
+fn StoredProgram.require[Value](mut self, outcome: own Result[Value, sqlite.Error]) -> Option[Value]
+  uses RunForever
+{
+  match own outcome {
+    Ok(value) => Some(own value)
+    Err(error) => {
+      mut self.abandon_database(own error)
+      None
+    }
+  }
+}
+
+fn StoredProgram.begin(mut self)
+  uses RunForever
+{
+  if mut self.rows is Some(opened) {
+    let begun = mut opened.begin()
+    let _ = mut self.require(own begun)
+  }
+}
+
+fn StoredProgram.read_baseline(mut self, compiler: image.Digest, stamp: Option[image.Digest]) -> Option[List[UInt8]]
+  uses RunForever
+{
+  let present = stamp?
+  let selected = match mut self.rows {
+    Some(opened) => mut opened.read_baseline(compiler, present)
+    None => return None
+  }
+  mut self.require(own selected)?
+}
+
+public fn StoredProgram.find_edited(mut self, edited: Edited) -> Option[List[EntryKey]]
+  uses RunForever
+{
+  let selected = match mut self.rows {
+    Some(opened) => mut opened.find_edited(edited)
+    None => return None
+  }
+  mut self.require(own selected)
+}
+
+public fn StoredProgram.find_entries(mut self, keys: List[EntryKey]) -> Option[Map[EntryKey, StoredEntry]]
+  uses RunForever
+{
+  let selected = match mut self.rows {
+    Some(opened) => mut opened.find_entries(keys)
+    None => return None
+  }
+  mut self.require(own selected)
+}
+
+public fn StoredProgram.write_entries(mut self, changes: own EntryChanges)
+  uses RunForever
+{
+  if mut self.rows is Some(opened) {
+    let written = mut opened.write_entries(own changes)
+    let _ = mut self.require(own written)
+  }
+}
+
+fn StoredProgram.erase(mut self)
+  uses RunForever
+{
+  if mut self.rows is Some(opened) {
+    let erased = mut opened.erase()
+    let _ = mut self.require(own erased)
+  }
+}
+
+fn StoredProgram.write(mut self, changes: own rows.RowChanges)
+  uses RunForever
+{
+  if mut self.rows is Some(opened) {
+    let written = mut opened.write(own changes)
+    let _ = mut self.require(own written)
+  }
+}
+
+fn accept_link[Value](outcome: own Result[Value, linker.LinkError]) -> Result[Value, PublishError]
+  cost time O(1)
+{
+  match own outcome {
+    Ok(value) => Ok(own value)
+    Err(error) => Err(PublishError.FailedLink(own error))
+  }
+}
+
+fn publish_staged(
+  staged: own image_file.StagedImage,
+  stored: mut StoredProgram,
+  baseline: own List[UInt8],
+  compiler: image.Digest,
+) -> Result[Unit, PublishError]
+  uses FileWrite, RunForever
+{
+  let stamp = staged.stamp()
+  let published = match mut stored.rows {
+    Some(opened) => {
+      var pending: Option[image_file.StagedImage] = Some(own staged)
+      let outcome = mut opened.finish(compiler, stamp, own baseline, publish: fn() modifies pending {
+        let ready = own pending
+        pending = None
+        match own ready {
+          Some(image) => own image.publish()
+          None => Ok(Unit)
+        }
+      })
+      if own pending is Some(leftover) {
+        let _ = own leftover.discard()
+      }
+      outcome
+    }
+    None => own staged.publish().map(fn(_) { Finished.Stored })
+  }
+  match own published {
+    Ok(Stored) => Ok(Unit)
+    Ok(Unstored(error)) => {
+      mut stored.record(StateFailure.UnusableDatabase(own error))
+      Ok(Unit)
+    }
+    Err(error) => Err(PublishError.FailedAccess(error))
+  }
+}
+
+public type Compilation(change: linker.Change, entries: EntryChanges, baseline: List[UInt8])
+
+fn link_patch(
+  stored: mut StoredProgram,
+  change: own linker.Change,
+  entry: symbol.Symbol,
+) -> Result[Option[linker.StoredUpdate], PublishError]
+  uses RunForever
+{
+  let linked = match mut stored.rows {
+    Some(opened) => mut opened.link_change(own change, entry)
+    None => return Ok(None)
+  }
+  match own linked {
+    Ok(update) => Ok(Some(own update))
+    Err(Unread(error)) => {
+      mut stored.abandon_database(own error)
+      Ok(None)
+    }
+    Err(Unlinked(DamagedPlacements)) => {
+      mut stored.record(StateFailure.DamagedRows)
+      Ok(None)
+    }
+    Err(Unlinked(error)) => Err(PublishError.FailedLink(own error))
+  }
+}
+
+fn publish_patch(
+  executable: files.Path,
+  stored: mut StoredProgram,
+  baseline: own List[UInt8],
+  entries: own EntryChanges,
+  change: own linker.Change,
+  entry: symbol.Symbol,
+  compiler: image.Digest,
+  clone: (fn(files.Path, files.Path) -> Result[Unit, image_file.ImageFileError] uses generic Granted),
+) -> Result[Option[image.Digest], PublishError]
+  uses FileRead, FileWrite, Handles, Random, RunForever, generic Granted
+{
+  let relinked = link_patch(mut stored, own change, entry)?
+  let Some(update) = own relinked else {
+    return Ok(None)
+  }
+  let (linked, changes: linked_changes) = own update
+  let outcome = image_file.stage_patch(executable, linked.regions, linked.update, clone)
+  match own outcome {
+    Ok(staged) => {
+      mut stored.write(own linked_changes)
+      mut stored.write_entries(own entries)
+      let stamp = staged.stamp()
+      publish_staged(own staged, mut stored, own baseline, compiler)?
+      Ok(Some(stamp))
+    }
+    Err(ReplacedMeanwhile) => Ok(None)
+    Err(NotPatchable | FailedRendering(DamagedImage)) => {
+      mut stored.record(StateFailure.DamagedImage)
+      Ok(None)
+    }
+    Err(error) => Err(PublishError.FailedStage(own error))
+  }
+}
+
+fn publish_rendering(
+  executable: files.Path,
+  format: image.Format,
+  space: linker.AddressSpace,
+  stored: mut StoredProgram,
+  baseline: own List[UInt8],
+  entries: own EntryChanges,
+  fragments: own List[object.Fragment],
+  entry: symbol.Symbol,
+  compiler: image.Digest,
+) -> Result[image.Digest, PublishError]
+  uses FileWrite, Handles, Random, RunForever
+{
+  let (placements, linked) = accept_link(linker.arrange(space, own fragments, entry))?
+  let (update, regions, ..) = own linked
+  let contents = image.Contents(own regions, own update)
+  let outcome = image_file.stage_image(executable, format, contents)
+  let staged = match own outcome {
+    Ok(image) => own image
+    Err(error) => return Err(PublishError.FailedStage(own error))
+  }
+  let changes = accept_link(placements.store())?
+  mut stored.erase()
+  mut stored.write(own changes)
+  mut stored.write_entries(own entries)
+  let stamp = staged.stamp()
+  publish_staged(own staged, mut stored, own baseline, compiler)?
+  Ok(stamp)
+}
+
+fn publish_with_rows[Failure: Storable](
+  stored: mut StoredProgram,
+  executable: files.Path,
+  format: image.Format,
+  space: linker.AddressSpace,
+  entry: symbol.Symbol,
+  compiler: image.Digest,
+  compile_incremental: (fn(List[UInt8], mut StoredProgram) -> Result[Option[Compilation], Failure]
+    uses generic Compiling
+    modifies captures),
+  compile_whole: (fn(mut StoredProgram) -> Result[Compilation, Failure] uses generic Compiling modifies captures),
+  clone: (fn(files.Path, files.Path) -> Result[Unit, image_file.ImageFileError] uses generic Cloning),
+) -> Result[Publication, BuildFailure[Failure]]
+  uses FileRead, FileWrite, Handles, Random, RunForever, generic Compiling, generic Cloning
+{
+  mut stored.begin()
+  let outcome = build_in_transaction(
+    mut stored,
+    executable,
+    format,
+    space,
+    entry,
+    compiler,
+    compile_incremental,
+    compile_whole,
+    clone,
+  )
+  if outcome is Err(_) && mut stored.rows is Some(opened) {
+    mut opened.abandon()
+  }
+  outcome
+}
+
+fn accept_compilation[Value, Failure](
+  compiled: own Result[Value, Failure],
+) -> Result[Value, BuildFailure[Failure]]
+  cost time O(1)
+{
+  match own compiled {
+    Ok(value) => Ok(own value)
+    Err(error) => Err(BuildFailure.Uncompiled(own error))
+  }
+}
+
+fn build_in_transaction[Failure: Storable](
+  stored: mut StoredProgram,
+  executable: files.Path,
+  format: image.Format,
+  space: linker.AddressSpace,
+  entry: symbol.Symbol,
+  compiler: image.Digest,
+  compile_incremental: (fn(List[UInt8], mut StoredProgram) -> Result[Option[Compilation], Failure]
+    uses generic Compiling
+    modifies captures),
+  compile_whole: (fn(mut StoredProgram) -> Result[Compilation, Failure] uses generic Compiling modifies captures),
+  clone: (fn(files.Path, files.Path) -> Result[Unit, image_file.ImageFileError] uses generic Cloning),
+) -> Result[Publication, BuildFailure[Failure]]
+  uses FileRead, FileWrite, Handles, Random, RunForever, generic Compiling, generic Cloning
+{
+  let stamp = image_file.read_stamp(executable).map_error[BuildFailure[Failure]](fn(error) {
+    BuildFailure.Unpublished(PublishError.FailedAccess(error))
+  })?
+  let previous = mut stored.read_baseline(compiler, stamp)
+  let changed = match previous {
+    Some(baseline) => accept_compilation(compile_incremental(baseline, mut stored))?
+    None => None
+  }
+  if own changed is Some(compilation) {
+    let (change, entries, baseline) = own compilation
+    let patched = publish_patch(executable, mut stored, own baseline, own entries, own change, entry, compiler, clone)
+    match own patched {
+      Ok(Some(stamp)) => return Ok(Publication(method: Method.Patched, stamp, state_failure: copy stored.failure))
+      Ok(None) => {}
+      Err(error) => return Err(BuildFailure.Unpublished(own error))
+    }
+  }
+  let whole = accept_compilation(compile_whole(mut stored))?
+  let (change, entries, baseline) = own whole
+  let rendered = publish_rendering(
+    executable,
+    format,
+    space,
+    mut stored,
+    own baseline,
+    own entries,
+    own change.placed,
+    entry,
+    compiler,
+  )
+  match own rendered {
+    Ok(stamp) => Ok(Publication(method: Method.Rendered, stamp, state_failure: copy stored.failure))
+    Err(error) => Err(BuildFailure.Unpublished(own error))
+  }
+}
+
+public fn publish_build[Failure: Storable](
+  directory: files.Path,
+  name: String,
+  format: image.Format,
+  space: linker.AddressSpace,
+  entry: symbol.Symbol,
+  compiler: image.Digest,
+  compile_incremental: (fn(List[UInt8], mut StoredProgram) -> Result[Option[Compilation], Failure]
+    uses generic Compiling
+    modifies captures),
+  compile_whole: (fn(mut StoredProgram) -> Result[Compilation, Failure] uses generic Compiling modifies captures),
+  clone: (fn(files.Path, files.Path) -> Result[Unit, image_file.ImageFileError] uses generic Cloning),
+) -> Result[Publication, BuildFailure[Failure]]
+  uses FileRead, FileWrite, Handles, Random, RunForever, generic Compiling, generic Cloning
+{
+  var stored = match ProgramRows.open(directory, name: "${name}${program_suffix}") {
+    Opened(rows) => StoredProgram(rows: Some(own rows), failure: None)
+    Recovered(rows, failure) =>
+      StoredProgram(rows: Some(own rows), failure: Some(StateFailure.UnusableDatabase(own failure)))
+    Failed(failure) => StoredProgram(rows: None, failure: Some(StateFailure.UnusableDatabase(own failure)))
+  }
+  let executable = directory.join(name)
+  let outcome = publish_with_rows(
+    mut stored,
+    executable,
+    format,
+    space,
+    entry,
+    compiler,
+    compile_incremental,
+    compile_whole,
+    clone,
+  )
+  let (rows: finished, ..) = own stored
+  if own finished is Some(closing) {
+    own closing.close()
+  }
+  outcome
+}

@@ -1,0 +1,1429 @@
+use backend.convention
+use backend.emission
+use backend.layout
+use backend.meaning
+use backend.scalar
+use backend.signature
+use backend.ssa
+use standard.numbers.integers
+use standard.ordering
+
+fn list_pointees(
+  writer: mut emission.Writer,
+  memory: emission.Memory,
+  pointers: List[layout.HeldPointer],
+) -> List[emission.PlaceId] {
+  var pointees: List[emission.PlaceId] = []
+  for pointer in pointers {
+    mut pointees.push(pointee_of(mut writer, memory, pointer))
+  }
+  own pointees
+}
+
+fn pass_address(memory: emission.Memory) -> emission.Argument {
+  emission.Argument.Pointing(value: memory.address(), referents: [emission.Referent.Start(memory.place())])
+}
+
+fn pass_part(writer: mut emission.Writer, part: layout.RegisterPart, memory: emission.Memory) -> emission.Argument {
+  let value = load_at(mut writer, part.scalar, memory, part.offset)
+  if part.pointers.is_empty() {
+    return emission.Argument.Plain(value)
+  }
+  var referents: List[emission.Referent] = []
+  for pointee in list_pointees(mut writer, memory, part.pointers) {
+    mut referents.push(emission.Referent.Start(pointee))
+  }
+  emission.Argument.Pointing(value, own referents)
+}
+
+fn pass(writer: mut emission.Writer, passing: convention.Passing, memory: emission.Memory) -> List[emission.Argument] {
+  match passing {
+    Erased => []
+    ByAddress => [pass_address(memory)]
+    InRegisters(parts) => {
+      var arguments: List[emission.Argument] = []
+      for part in parts {
+        mut arguments.push(pass_part(mut writer, part, memory))
+      }
+      arguments
+    }
+  }
+}
+
+fn call_declared(
+  writer: mut emission.Writer,
+  callee: signature.Function.Defined,
+  arguments: own List[emission.Argument],
+  results: own List[List[emission.PlaceId]],
+) -> Result[List[ssa.ValueId], StructuralError]
+  ensures result is Ok(values) ==> values.length() == old(results).length()
+{
+  let declared = emission.Callee.Declared(copy callee)
+  if !emission.accepts(declared, arguments, result_count: results.length()) {
+    return Err(StructuralError.MismatchedCall)
+  }
+  Ok(mut writer.call(own declared, own arguments, own results, origin: None))
+}
+
+fn call_for_scalar(
+  writer: mut emission.Writer,
+  callee: signature.Function.Defined,
+  arguments: own List[emission.Argument],
+) -> Result[ssa.ValueId, StructuralError] {
+  let values = call_declared(mut writer, callee, own arguments, results: [[]])?
+  Ok(values[0])
+}
+
+fn finish_writing(writer: own emission.Writer) -> Result[emission.Body, StructuralError] {
+  match own writer.finish() {
+    Ok(written) => Ok(own written)
+    Err(error) => Err(StructuralError.Emission(own error))
+  }
+}
+
+let no_parts: List[layout.RegisterPart] = []
+
+fn call_copy[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  callee: Callee,
+  value: layout.Layout,
+  source: emission.Memory,
+  target: emission.Memory,
+) -> Result[Unit, StructuralError]
+  requires layouts.holds(value)
+{
+  let declared = find(callee).ok_or(StructuralError.MismatchedCall)?
+  let returned = convention.pass_result(layouts, value)
+  var arguments: List[emission.Argument] = []
+  let parts = match returned {
+    InRegisters(parts) => parts
+    Erased | ByAddress => no_parts
+  }
+  if returned is ByAddress {
+    mut arguments.push(pass_address(target))
+  }
+  mut arguments.append(pass(mut writer, find_parameter(declared.arrangement, index: 0)?.passing, source))
+  var results: List[List[emission.PlaceId]] = []
+  for part in parts
+    invariant results.length() == visited.length()
+  {
+    mut results.push(list_pointees(mut writer, target, part.pointers))
+  }
+  let values = call_declared(mut writer, declared.function, own arguments, own results)?
+  for part, held in parts.zip(values) {
+    store_at(mut writer, target, part.offset, held)
+  }
+  Ok(Unit)
+}
+
+fn copy_range(
+  writer: mut emission.Writer,
+  source: emission.Memory,
+  target: emission.Memory,
+  start: UInt64,
+  end: UInt64,
+) {
+  if start < end {
+    let from = mut writer.skip(source, start)
+    let to = mut writer.skip(target, start)
+    let length = word_constant(mut writer, end - start)
+    mut writer.copy_bytes(target: to, source: from, length)
+  }
+}
+
+fn copy_except(
+  writer: mut emission.Writer,
+  source: emission.Memory,
+  target: emission.Memory,
+  excluded: own List[ByteRange],
+  size: UInt64,
+) {
+  var position: UInt64 = 0
+  var ordered = own excluded
+  mut ordered.sort_by_key(fn(range) { range.start })
+  for range in ordered {
+    copy_range(mut writer, source, target, start: position, end: range.start)
+    position = ordering.max(position, range.end)
+  }
+  copy_range(mut writer, source, target, start: position, end: size)
+}
+
+fn copy_fields[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  components: List[Component[Callee]],
+  fields: List[layout.Field],
+  size: UInt64,
+  source: emission.Memory,
+  target: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  if components.length() != fields.length() {
+    return Err(StructuralError.MismatchedLayout)
+  }
+  var written: List[ByteRange] = []
+  for index in 0..components.length() {
+    if !is_bitwise(components[index]) {
+      mut written.push(find_range(fields[index])?)
+    }
+  }
+  copy_except(mut writer, source, target, own written, size)
+  for index in 0..components.length() {
+    if !is_bitwise(components[index]) {
+      let bytes = find_range(fields[index])?
+      let from = member_of(mut writer, source, bytes)
+      let to = member_of(mut writer, target, bytes)
+      copy_component(layouts, mut writer, find, components[index], fields[index].layout, from, to)?
+    }
+  }
+  Ok(Unit)
+}
+
+fn copy_component[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  component: Component[Callee],
+  value: layout.Layout,
+  source: emission.Memory,
+  target: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  if !layouts.holds(value) {
+    return Err(StructuralError.MismatchedLayout)
+  }
+  let size = value.size
+  match component, layouts.parts(value) {
+    Plain | Scalar(_), _ => {
+      copy_range(mut writer, source, target, start: 0, end: size)
+      Ok(Unit)
+    }
+    Calls(callee), _ => call_copy(layouts, mut writer, find, callee, value, source, target)
+    Retains(retain), _ => {
+      copy_range(mut writer, source, target, start: 0, end: size)
+      retain_shared(mut writer, find, retain, layouts.pointer_width(), target)
+    }
+    Fields(components), Record(fields) =>
+      copy_fields(layouts, mut writer, find, components, fields, size, source, target)
+    Elements(element), Array(element: item, count) => {
+      let limit = word_constant(mut writer, count)
+      let counted = count_to(mut writer, limit, initial: None)
+      let from = mut writer.step(inline_elements(mut writer, source, size), counted.index, item.size)
+      let to = mut writer.step(inline_elements(mut writer, target, size), counted.index, item.size)
+      copy_component(layouts, mut writer, find, element, item, from, to)?
+      continue_counting(mut writer, counted, carried: None)
+      Ok(Unit)
+    }
+    Variants(variants), Sum(encoding, payloads) if variants.length() == payloads.length() => {
+      let points = switch_variant(mut writer, encoding, variants.length(), source)
+      var arrivals: List[emission.Arrival] = []
+      for index in 0..variants.length() {
+        mut writer.resume(points[index])
+        match variants[index], payloads[index] {
+          Inline(components), Inline(fields) =>
+            copy_fields(layouts, mut writer, find, components, fields, size, source, target)?
+          Boxed(callee), Boxed(pointer) => {
+            let bytes = find_range(pointer)?
+            copy_except(mut writer, source, target, excluded: [bytes], size)
+            let from = member_of(mut writer, source, bytes)
+            let to = member_of(mut writer, target, bytes)
+            call_copy(layouts, mut writer, find, callee, pointer.layout, from, to)?
+          }
+          _, _ => return Err(StructuralError.MismatchedLayout)
+        }
+        mut arrivals.push(writer.leave([]))
+      }
+      let _ = mut writer.join(arrivals, types: [])
+      Ok(Unit)
+    }
+    _, _ => Err(StructuralError.MismatchedLayout)
+  }
+}
+
+public fn write_copy[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  plan: Component[Callee],
+  value: layout.Layout,
+  source: emission.Memory,
+  target: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  copy_component(layouts, mut writer, find, plan, value, source, target)
+}
+
+fn variant_index(
+  writer: mut emission.Writer,
+  encoding: layout.Encoding,
+  variant_count: UInt64,
+  sum: emission.Memory,
+) -> ssa.ValueId
+  requires layout.numbers_variants(encoding, variant_count)
+{
+  match encoding {
+    Single => word_constant(mut writer, 0)
+    Tag(offset, width) => {
+      let tag = load_at(mut writer, scalar.Scalar.Integer(width), sum, offset)
+      extend(mut writer, scalar.Signedness.Unsigned, width, tag)
+    }
+    Niche(dataful, offset, width, first_value) => {
+      let type = scalar.Scalar.Integer(width)
+      let stored = load_at(mut writer, type, sum, offset)
+      let first = scalar_constant(mut writer, type, bits: meaning.truncate(width, first_value))
+      let distance = combine(mut writer, meaning.IntegerBinary.Subtract, width, stored, right: first)
+      let position = extend(mut writer, scalar.Signedness.Unsigned, width, distance)
+      let niche_count = word_constant(mut writer, variant_count - 1)
+      let is_niche = is_less(mut writer, position, right: niche_count)
+      let dataful_index = word_constant(mut writer, dataful)
+      let precedes_dataful = is_less(mut writer, position, right: dataful_index)
+      let one = word_constant(mut writer, 1)
+      let after = combine_words(mut writer, meaning.IntegerBinary.Add, position, right: one)
+      let niche_index = choose(mut writer, meaning.word, precedes_dataful, yes: position, no: after)
+      choose(mut writer, meaning.word, is_niche, yes: niche_index, no: dataful_index)
+    }
+  }
+}
+
+fn switch_variant(
+  writer: mut emission.Writer,
+  encoding: layout.Encoding,
+  variant_count: UInt64,
+  sum: emission.Memory,
+) -> List[emission.Point]
+  requires layout.numbers_variants(encoding, variant_count)
+  ensures result.length() == variant_count
+{
+  if variant_count == 0 {
+    mut writer.end_unreachable()
+    return []
+  }
+  if variant_count == 1 {
+    return [copy writer.leave([]).point]
+  }
+  let (offset, width, default) = match encoding {
+    Tag(offset, width) => (offset, width, variant_count - 1)
+    Niche(dataful, offset, width, ..) => (offset, width, dataful)
+    Single => unreachable
+  }
+  var values: List[UInt64] = []
+  for variant in 0..variant_count
+    invariant values.length() == (if variant <= default { variant } else { variant - 1 })
+  {
+    if variant != default {
+      proof {
+        layout.numbered_variant_has_discriminant(encoding, variant_count, variant)
+      }
+      match layout.discriminant_of(encoding, variant) {
+        Some(discriminant) => mut values.push(discriminant.value)
+        None => unreachable
+      }
+    }
+  }
+  let stored = load_at(mut writer, scalar.Scalar.Integer(width), sum, offset)
+  let selection = mut writer.switch(stored, values)
+  let otherwise = own selection.otherwise
+  var points = own selection.cases
+  mut points.insert_at(default, own otherwise)
+  points
+}
+
+fn call_drop[Callee](
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  callee: Callee,
+  subject: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  let declared = find(callee).ok_or(StructuralError.MismatchedCall)?
+  let arguments = pass(mut writer, find_parameter(declared.arrangement, index: 0)?.passing, subject)
+  let _ = call_declared(mut writer, declared.function, own arguments, results: [])?
+  Ok(Unit)
+}
+
+fn drop_fields[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  components: List[Component[Callee]],
+  fields: List[layout.Field],
+  subject: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  if components.length() != fields.length() {
+    return Err(StructuralError.MismatchedLayout)
+  }
+  for index in 0..components.length() {
+    let field = fields[index]
+    if !is_bitwise(components[index]) {
+      let member = member_of(mut writer, subject, find_range(field)?)
+      drop_component(layouts, mut writer, find, components[index], field.layout, member)?
+    }
+  }
+  Ok(Unit)
+}
+
+fn drop_component[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  component: Component[Callee],
+  value: layout.Layout,
+  subject: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  if !layouts.holds(value) {
+    return Err(StructuralError.MismatchedLayout)
+  }
+  match component, layouts.parts(value) {
+    Plain | Scalar(_), _ => Ok(Unit)
+    Calls(callee), _ => call_drop(mut writer, find, callee, subject)
+    Releases(release, last), _ => release_shared(mut writer, find, release, last, layouts.pointer_width(), subject)
+    Fields(components), Record(fields) => drop_fields(layouts, mut writer, find, components, fields, subject)
+    Elements(element), Array(element: item, count) => {
+      let elements = inline_elements(mut writer, subject, value.size)
+      let limit = word_constant(mut writer, count)
+      let counted = count_to(mut writer, limit, initial: None)
+      let part = mut writer.step(elements, counted.index, item.size)
+      drop_component(layouts, mut writer, find, element, item, part)?
+      continue_counting(mut writer, counted, carried: None)
+      Ok(Unit)
+    }
+    Variants(variants), Sum(encoding, payloads) if variants.length() == payloads.length() => {
+      let points = switch_variant(mut writer, encoding, variants.length(), subject)
+      var arrivals: List[emission.Arrival] = []
+      for index in 0..variants.length() {
+        mut writer.resume(points[index])
+        match variants[index], payloads[index] {
+          Inline(components), Inline(fields) => drop_fields(layouts, mut writer, find, components, fields, subject)?
+          Boxed(callee), Boxed(pointer) => {
+            let member = member_of(mut writer, subject, find_range(pointer)?)
+            call_drop(mut writer, find, callee, member)?
+          }
+          _, _ => return Err(StructuralError.MismatchedLayout)
+        }
+        mut arrivals.push(writer.leave([]))
+      }
+      let _ = mut writer.join(arrivals, types: [])
+      Ok(Unit)
+    }
+    _, _ => Err(StructuralError.MismatchedLayout)
+  }
+}
+
+public fn write_drop[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  plan: Component[Callee],
+  value: layout.Layout,
+  subject: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  drop_component(layouts, mut writer, find, plan, value, subject)
+}
+
+fn write_word[Callee](
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  word_writer: Option[Callee],
+  state: ssa.ValueId,
+  word: ssa.ValueId,
+) -> Result[ssa.ValueId, StructuralError] {
+  let Some(callee) = word_writer else {
+    return Err(StructuralError.MissingWriter)
+  }
+  let declared = find(callee).ok_or(StructuralError.MismatchedCall)?
+  let arguments = [emission.Argument.Plain(state), emission.Argument.Plain(word)]
+  call_for_scalar(mut writer, declared.function, own arguments)
+}
+
+fn hash_through_callee[Callee](
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  callee: Callee,
+  subject: emission.Memory,
+  state: ssa.ValueId,
+) -> Result[ssa.ValueId, StructuralError] {
+  let declared = find(callee).ok_or(StructuralError.MismatchedCall)?
+  var arguments = pass(mut writer, find_parameter(declared.arrangement, index: 0)?.passing, subject)
+  mut arguments.push(emission.Argument.Plain(state))
+  call_for_scalar(mut writer, declared.function, own arguments)
+}
+
+fn hash_fields[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  word_writer: Option[Callee],
+  components: List[Component[Callee]],
+  fields: List[layout.Field],
+  subject: emission.Memory,
+  initial: ssa.ValueId,
+) -> Result[ssa.ValueId, StructuralError] {
+  if components.length() != fields.length() {
+    return Err(StructuralError.MismatchedLayout)
+  }
+  var state = initial
+  for index in 0..components.length() {
+    let member = member_of(mut writer, subject, find_range(fields[index])?)
+    state = hash_component(
+      layouts,
+      mut writer,
+      find,
+      word_writer,
+      components[index],
+      fields[index].layout,
+      member,
+      state,
+    )?
+  }
+  Ok(state)
+}
+
+fn hash_component[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  word_writer: Option[Callee],
+  component: Component[Callee],
+  value: layout.Layout,
+  subject: emission.Memory,
+  state: ssa.ValueId,
+) -> Result[ssa.ValueId, StructuralError] {
+  if !layouts.holds(value) {
+    return Err(StructuralError.MismatchedLayout)
+  }
+  match component, layouts.parts(value) {
+    Plain, _ => if value.size == 0 { Ok(state) } else { Err(StructuralError.Incomparable) }
+    Scalar(signedness), _ => {
+      let type = find_comparable(value)?
+      let loaded = mut writer.load(type, subject)
+      let word = canonical_word(mut writer, type, signedness, loaded)
+      write_word(mut writer, find, word_writer, state, word)
+    }
+    Calls(callee), _ => hash_through_callee(mut writer, find, callee, subject, state)
+    Fields(components), Record(fields) =>
+      hash_fields(layouts, mut writer, find, word_writer, components, fields, subject, state)
+    Elements(element), Array(element: item, count) => {
+      let limit = word_constant(mut writer, count)
+      let counted = count_to(mut writer, limit, initial: Some(state))
+      let accumulated = counted.carried.ok_or(StructuralError.MismatchedLayout)?
+      let part = mut writer.step(inline_elements(mut writer, subject, value.size), counted.index, item.size)
+      let extended = hash_component(layouts, mut writer, find, word_writer, element, item, part, accumulated)?
+      continue_counting(mut writer, counted, carried: Some(extended))
+      Ok(accumulated)
+    }
+    Variants(variants), Sum(encoding, payloads) if variants.length() == payloads.length() => {
+      let position = variant_index(mut writer, encoding, variants.length(), subject)
+      let with_index = write_word(mut writer, find, word_writer, state, position)?
+      let points = switch_variant(mut writer, encoding, variants.length(), subject)
+      var arrivals: List[emission.Arrival] = []
+      for index in 0..variants.length() {
+        mut writer.resume(points[index])
+        let extended = match variants[index], payloads[index] {
+          Inline(components), Inline(fields) =>
+            hash_fields(layouts, mut writer, find, word_writer, components, fields, subject, with_index)?
+          Boxed(callee), Boxed(pointer) => {
+            let member = member_of(mut writer, subject, find_range(pointer)?)
+            hash_through_callee(mut writer, find, callee, member, with_index)?
+          }
+          _, _ => return Err(StructuralError.MismatchedLayout)
+        }
+        mut arrivals.push(writer.leave([extended]))
+      }
+      let joined = mut writer.join(arrivals, types: [meaning.word])
+      Ok(joined[0])
+    }
+    _, _ => Err(StructuralError.MismatchedLayout)
+  }
+}
+
+public fn write_hash[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  word_writer: Option[Callee],
+  plan: Component[Callee],
+  value: layout.Layout,
+  subject: emission.Memory,
+  state: ssa.ValueId,
+) -> Result[ssa.ValueId, StructuralError] {
+  hash_component(layouts, mut writer, find, word_writer, plan, value, subject, state)
+}
+
+fn scalar_constant(writer: mut emission.Writer, type: scalar.Scalar, bits: UInt64) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Constant(type, bits))
+}
+
+fn word_constant(writer: mut emission.Writer, bits: UInt64) -> ssa.ValueId {
+  scalar_constant(mut writer, meaning.word, bits)
+}
+
+fn combine(
+  writer: mut emission.Writer,
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width), left, right))
+}
+
+fn combine_words(
+  writer: mut emission.Writer,
+  operator: meaning.IntegerBinary,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  combine(mut writer, operator, scalar.Width.Bits64, left, right)
+}
+
+fn compare_integers(
+  writer: mut emission.Writer,
+  comparison: meaning.IntegerComparison,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Compare(comparison: meaning.Comparison.OfIntegers(comparison, width), left, right))
+}
+
+fn is_less(writer: mut emission.Writer, left: ssa.ValueId, right: ssa.ValueId) -> ssa.ValueId {
+  compare_integers(
+    mut writer,
+    meaning.IntegerComparison.Less(scalar.Signedness.Unsigned),
+    scalar.Width.Bits64,
+    left,
+    right,
+  )
+}
+
+fn choose(
+  writer: mut emission.Writer,
+  type: scalar.Scalar,
+  condition: ssa.ValueId,
+  yes: ssa.ValueId,
+  no: ssa.ValueId,
+) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Select(type, condition, yes, no))
+}
+
+fn extend(
+  writer: mut emission.Writer,
+  signedness: scalar.Signedness,
+  width: scalar.Width,
+  value: ssa.ValueId,
+) -> ssa.ValueId {
+  if width is Bits64 {
+    return value
+  }
+  let conversion = match signedness {
+    Signed => meaning.Conversion.SignExtend(source: width, target: scalar.Width.Bits64)
+    Unsigned => meaning.Conversion.ZeroExtend(source: width, target: scalar.Width.Bits64)
+  }
+  mut writer.compute(ssa.Operation.Convert(conversion, value))
+}
+
+type Counted(loop: emission.Loop, index: ssa.ValueId, carried: Option[ssa.ValueId], done: emission.Point)
+
+fn count_to(writer: mut emission.Writer, limit: ssa.ValueId, initial: Option[ssa.ValueId]) -> Counted {
+  let zero = word_constant(mut writer, 0)
+  var arguments = [zero]
+  if initial is Some(value) {
+    mut arguments.push(value)
+  }
+  let entry = mut writer.start_loop(arguments, types: arguments.map(fn(_) { meaning.word }))
+  let index = entry.parameters[0]
+  let continues = is_less(mut writer, index, right: limit)
+  let arms = mut writer.branch(continues)
+  mut writer.resume(arms.yes)
+  Counted(loop: entry.loop, index, carried: copy entry.parameters.get(1), done: arms.no)
+}
+
+fn continue_counting(writer: mut emission.Writer, counted: Counted, carried: Option[ssa.ValueId]) {
+  let one = word_constant(mut writer, 1)
+  let next = combine_words(mut writer, meaning.IntegerBinary.Add, counted.index, right: one)
+  var arguments = [next]
+  if carried is Some(value) {
+    mut arguments.push(value)
+  }
+  mut writer.repeat(counted.loop, arguments)
+  mut writer.resume(counted.done)
+}
+
+type ByteRange(start: UInt64, end: UInt64)
+  invariant start <= end
+
+fn bytes_step(bytes: ByteRange) -> signature.PathStep {
+  signature.PathStep.Bytes(offset: bytes.start, length: bytes.end - bytes.start)
+}
+
+fn member_of(writer: mut emission.Writer, memory: emission.Memory, bytes: ByteRange) -> emission.Memory {
+  let start = mut writer.skip(memory, bytes.start)
+  mut writer.narrow(start, [bytes_step(bytes)])
+}
+
+fn inline_elements(writer: mut emission.Writer, memory: emission.Memory, size: UInt64) -> emission.Memory {
+  let whole = ByteRange(start: 0, end: size)
+  mut writer.narrow(memory, [bytes_step(whole), signature.PathStep.Elements])
+}
+
+fn pointee_of(writer: mut emission.Writer, memory: emission.Memory, pointer: layout.HeldPointer) -> emission.PlaceId {
+  mut writer.extend(memory.place(), convention.path_in_value(pointer))
+}
+
+fn load_at(writer: mut emission.Writer, type: scalar.Scalar, memory: emission.Memory, offset: UInt64) -> ssa.ValueId {
+  let source = mut writer.skip(memory, offset)
+  mut writer.load(type, source)
+}
+
+fn store_at(writer: mut emission.Writer, memory: emission.Memory, offset: UInt64, value: ssa.ValueId) {
+  let target = mut writer.skip(memory, offset)
+  mut writer.store(target, value)
+}
+
+fn find_range(field: layout.Field) -> Result[ByteRange, StructuralError] {
+  match integers.checked_add(field.offset, field.layout.size) {
+    Some(end) => Ok(ByteRange(start: field.offset, end))
+    None => Err(StructuralError.TooLarge)
+  }
+}
+
+type Pair(left: emission.Memory, right: emission.Memory)
+
+fn Pair.member(self, writer: mut emission.Writer, bytes: ByteRange) -> Pair {
+  let left = member_of(mut writer, self.left, bytes)
+  Pair(own left, right: member_of(mut writer, self.right, bytes))
+}
+
+fn Pair.element(self, writer: mut emission.Writer, index: ssa.ValueId, stride: UInt64) -> Pair {
+  let left = mut writer.step(self.left, index, stride)
+  Pair(own left, right: mut writer.step(self.right, index, stride))
+}
+
+type Exits(arrivals: List[emission.Arrival])
+
+fn Exits.leave_unless_same(mut self, writer: mut emission.Writer, verdict: Verdict) {
+  let arms = mut writer.branch(verdict.is_same)
+  mut writer.resume(arms.no)
+  mut self.arrivals.push(writer.leave([verdict.value]))
+  mut writer.resume(arms.yes)
+}
+
+fn Exits.join(mut self, writer: mut emission.Writer, relation: Relation) -> Result[ssa.ValueId, StructuralError] {
+  let same = truth_constant(mut writer, match relation {
+    Equality => 1
+    Order => equal_index
+  })
+  mut self.arrivals.push(writer.leave([same]))
+  let joined = mut writer.join(self.arrivals, types: [meaning.truth])
+  Ok(joined[0])
+}
+
+fn compare_words(
+  writer: mut emission.Writer,
+  relation: Relation,
+  exits: mut Exits,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) {
+  let word = scalar.Scalar.Integer(scalar.Width.Bits64)
+  let verdict = relate_scalars(mut writer, relation, word, scalar.Signedness.Unsigned, left, right)
+  mut exits.leave_unless_same(mut writer, verdict)
+}
+
+fn compare_through_callee[Callee](
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  relation: Relation,
+  callee: Callee,
+  exits: mut Exits,
+  operands: Pair,
+) -> Result[Unit, StructuralError] {
+  let declared = find(callee).ok_or(StructuralError.MismatchedCall)?
+  var arguments = pass(mut writer, find_parameter(declared.arrangement, index: 0)?.passing, operands.left)
+  mut arguments.append(pass(mut writer, find_parameter(declared.arrangement, index: 1)?.passing, operands.right))
+  let value = call_for_scalar(mut writer, declared.function, own arguments)?
+  let is_same = match relation {
+    Equality => value
+    Order => {
+      let equal = truth_constant(mut writer, equal_index)
+      compare_integers(mut writer, meaning.IntegerComparison.Equal, scalar.Width.Bits8, value, right: equal)
+    }
+  }
+  mut exits.leave_unless_same(mut writer, Verdict(value, is_same))
+  Ok(Unit)
+}
+
+fn find_comparable(value: layout.Layout) -> Result[ComparableScalar, StructuralError] {
+  match value.scalar() {
+    Some(Integer(width)) => Ok(scalar.Scalar.Integer(width))
+    Some(Float32) => Ok(scalar.Scalar.Float32)
+    Some(Float64) => Ok(scalar.Scalar.Float64)
+    Some(Pointer) | None => Err(StructuralError.Incomparable)
+  }
+}
+
+fn compare_fields[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  relation: Relation,
+  components: List[Component[Callee]],
+  fields: List[layout.Field],
+  exits: mut Exits,
+  operands: Pair,
+) -> Result[Unit, StructuralError] {
+  if components.length() != fields.length() {
+    return Err(StructuralError.MismatchedLayout)
+  }
+  for index in 0..components.length() {
+    let members = operands.member(mut writer, find_range(fields[index])?)
+    compare(layouts, mut writer, find, relation, components[index], fields[index].layout, mut exits, members)?
+  }
+  Ok(Unit)
+}
+
+fn compare[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  relation: Relation,
+  component: Component[Callee],
+  value: layout.Layout,
+  exits: mut Exits,
+  operands: Pair,
+) -> Result[Unit, StructuralError] {
+  if !layouts.holds(value) {
+    return Err(StructuralError.MismatchedLayout)
+  }
+  match component, layouts.parts(value) {
+    Plain, _ => if value.size == 0 { Ok(Unit) } else { Err(StructuralError.Incomparable) }
+    Scalar(signedness), _ => {
+      let type = find_comparable(value)?
+      let first = mut writer.load(type, operands.left)
+      let second = mut writer.load(type, operands.right)
+      let verdict = relate_scalars(mut writer, relation, type, signedness, first, second)
+      mut exits.leave_unless_same(mut writer, verdict)
+      Ok(Unit)
+    }
+    Calls(callee), _ => compare_through_callee(mut writer, find, relation, callee, mut exits, operands)
+    Fields(components), Record(fields) =>
+      compare_fields(layouts, mut writer, find, relation, components, fields, mut exits, operands)
+    Elements(element), Array(element: item, count) => {
+      let limit = word_constant(mut writer, count)
+      let counted = count_to(mut writer, limit, initial: None)
+      let arrays = Pair(
+        left: inline_elements(mut writer, operands.left, value.size),
+        right: inline_elements(mut writer, operands.right, value.size),
+      )
+      let items = arrays.element(mut writer, counted.index, item.size)
+      compare(layouts, mut writer, find, relation, element, item, mut exits, items)?
+      continue_counting(mut writer, counted, carried: None)
+      Ok(Unit)
+    }
+    Variants(variants), Sum(encoding, payloads) if variants.length() == payloads.length() => {
+      let left_index = variant_index(mut writer, encoding, variants.length(), operands.left)
+      let right_index = variant_index(mut writer, encoding, variants.length(), operands.right)
+      compare_words(mut writer, relation, mut exits, left_index, right_index)
+      let points = switch_variant(mut writer, encoding, variants.length(), operands.left)
+      var arrivals: List[emission.Arrival] = []
+      for index in 0..variants.length() {
+        mut writer.resume(points[index])
+        match variants[index], payloads[index] {
+          Inline(components), Inline(fields) =>
+            compare_fields(layouts, mut writer, find, relation, components, fields, mut exits, operands)?
+          Boxed(callee), Boxed(pointer) => {
+            let boxes = operands.member(mut writer, find_range(pointer)?)
+            compare_through_callee(mut writer, find, relation, callee, mut exits, boxes)?
+          }
+          _, _ => return Err(StructuralError.MismatchedLayout)
+        }
+        mut arrivals.push(writer.leave([]))
+      }
+      let _ = mut writer.join(arrivals, types: [])
+      Ok(Unit)
+    }
+    _, _ => Err(StructuralError.MismatchedLayout)
+  }
+}
+
+public fn write_relation[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  relation: Relation,
+  plan: Component[Callee],
+  value: layout.Layout,
+  left: own emission.Memory,
+  right: own emission.Memory,
+) -> Result[ssa.ValueId, StructuralError] {
+  var exits = Exits(arrivals: [])
+  compare(layouts, mut writer, find, relation, plan, value, mut exits, Pair(own left, own right))?
+  mut exits.join(mut writer, relation)
+}
+
+public type HeapPart[Callee] =
+  | Buffer(element: Component[Callee], contents: layout.Layout)
+  | Box(component: Component[Callee], contents: layout.Layout)
+
+public type Algorithm[Callee] =
+  | Drop
+  | Copy
+  | Equal
+  | Compare
+  | Hash(word_writer: Option[Callee])
+
+public type Routine[Callee](declaration: Declaration, algorithm: Algorithm[Callee], part: HeapPart[Callee])
+
+let header_size: UInt64 = 24
+
+type OpenBuffer(
+  header: emission.Memory,
+  block: emission.Memory,
+  elements: emission.Memory,
+  length: ssa.ValueId,
+  capacity: ssa.ValueId,
+)
+
+fn address_range(pointer_width: scalar.PointerWidth) -> ByteRange {
+  let start = layout.header_of(pointer_width).address
+  ByteRange(start, end: start + scalar.Scalar.Pointer.bytes(pointer_width))
+}
+
+fn elements_of(writer: mut emission.Writer, block: emission.Memory) -> emission.Memory {
+  mut writer.narrow(block, [signature.PathStep.Elements])
+}
+
+fn enter_pointee(
+  writer: mut emission.Writer,
+  parameter: UInt64,
+  address: ssa.ValueId,
+  path: List[signature.PathStep],
+) -> emission.Memory {
+  let whole = mut writer.enter_memory(ssa.RegionRoot.ParameterMemory(parameter), address)
+  mut writer.narrow(whole, path)
+}
+
+fn receive_pointee(
+  writer: mut emission.Writer,
+  parameters: List[ssa.ValueId],
+  arrangement: convention.Arrangement,
+  index: UInt64,
+  path: List[signature.PathStep],
+) -> Result[emission.Memory, StructuralError] {
+  let first = find_parameter(arrangement, index)?.first
+  match parameters.get(first) {
+    Some(address) => Ok(enter_pointee(mut writer, first, address, path))
+    None => Err(StructuralError.MismatchedCall)
+  }
+}
+
+fn HeapPart[Callee].path(self) -> List[signature.PathStep] {
+  match self {
+    Buffer(..) => [signature.PathStep.Bytes(offset: 0, length: header_size)]
+    Box(..) => []
+  }
+}
+
+fn HeapPart[Callee].receive(
+  self,
+  writer: mut emission.Writer,
+  parameters: List[ssa.ValueId],
+  arrangement: convention.Arrangement,
+  index: UInt64,
+) -> Result[emission.Memory, StructuralError] {
+  receive_pointee(mut writer, parameters, arrangement, index, self.path())
+}
+
+fn open_buffer(
+  writer: mut emission.Writer,
+  header: own emission.Memory,
+  pointer_width: scalar.PointerWidth,
+) -> OpenBuffer {
+  let fields = layout.header_of(pointer_width)
+  let held = [bytes_step(address_range(pointer_width)), signature.PathStep.Pointee]
+  let block = mut writer.load_pointee(header, fields.address, held)
+  let length = load_at(mut writer, meaning.word, header, fields.length)
+  let capacity = load_at(mut writer, meaning.word, header, fields.capacity)
+  let elements = elements_of(mut writer, block)
+  OpenBuffer(own header, own block, own elements, length, capacity)
+}
+
+fn branch_if_allocated(writer: mut emission.Writer, capacity: ssa.ValueId) -> emission.Arms {
+  let zero = word_constant(mut writer, 0)
+  let different = meaning.IntegerComparison.NotEqual
+  let has_buffer = compare_integers(mut writer, different, scalar.Width.Bits64, capacity, right: zero)
+  mut writer.branch(has_buffer)
+}
+
+fn return_dropped(writer: mut emission.Writer, consumed: List[emission.PlaceId]) {
+  for place in consumed {
+    mut writer.discard(place)
+  }
+  mut writer.return_values([])
+}
+
+fn write_drop_of_part[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  part: HeapPart[Callee],
+  subject: own emission.Memory,
+  consumed: List[emission.PlaceId],
+) -> Result[Unit, StructuralError] {
+  match part {
+    Box(component, contents) => {
+      drop_component(layouts, mut writer, find, component, contents, subject)?
+      mut writer.free(subject, origin: None)
+      return_dropped(mut writer, consumed)
+    }
+    Buffer(element, contents) => {
+      let buffer = open_buffer(mut writer, own subject, layouts.pointer_width())
+      if !is_bitwise(element) {
+        let counted = count_to(mut writer, limit: buffer.length, initial: None)
+        let item = mut writer.step(buffer.elements, counted.index, contents.size)
+        drop_component(layouts, mut writer, find, element, contents, item)?
+        continue_counting(mut writer, counted, carried: None)
+      }
+      let arms = branch_if_allocated(mut writer, buffer.capacity)
+      mut writer.resume(arms.yes)
+      mut writer.free(buffer.block, origin: None)
+      return_dropped(mut writer, consumed)
+      mut writer.resume(arms.no)
+      return_dropped(mut writer, consumed)
+    }
+  }
+  Ok(Unit)
+}
+
+fn copy_elements[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  element: Component[Callee],
+  contents: layout.Layout,
+  source: OpenBuffer,
+  target: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  if is_bitwise(element) {
+    let stride = word_constant(mut writer, contents.size)
+    let bytes = combine_words(mut writer, meaning.IntegerBinary.Multiply, source.length, right: stride)
+    mut writer.copy_bytes(target, source.elements, bytes)
+    return Ok(Unit)
+  }
+  let counted = count_to(mut writer, limit: source.length, initial: None)
+  let from = mut writer.step(source.elements, counted.index, contents.size)
+  let to = mut writer.step(target, counted.index, contents.size)
+  copy_component(layouts, mut writer, find, element, contents, from, to)?
+  continue_counting(mut writer, counted, carried: None)
+  Ok(Unit)
+}
+
+fn write_copy_of_buffer[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  element: Component[Callee],
+  contents: layout.Layout,
+  subject: own emission.Memory,
+  target: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  let pointer = address_range(layouts.pointer_width())
+  let owner = mut writer.extend(target.place(), [bytes_step(pointer), signature.PathStep.Pointee])
+  let source = open_buffer(mut writer, own subject, layouts.pointer_width())
+  copy_except(mut writer, source.header, target, excluded: [pointer], size: header_size)
+  let arms = branch_if_allocated(mut writer, source.capacity)
+  mut writer.resume(arms.no)
+  store_at(mut writer, target, pointer.start, source.block.address())
+  mut writer.return_values([])
+  mut writer.resume(arms.yes)
+  let stride = word_constant(mut writer, contents.size)
+  let bytes = combine_words(mut writer, meaning.IntegerBinary.Multiply, source.capacity, right: stride)
+  let block = mut writer.allocate(bytes, contents.alignment, origin: None)
+  let fresh = elements_of(mut writer, block)
+  copy_elements(layouts, mut writer, find, element, contents, source, fresh)?
+  store_at(mut writer, target, pointer.start, block.address())
+  mut writer.adopt(block.place(), owner)
+  mut writer.return_values([])
+  Ok(Unit)
+}
+
+fn write_copy_of_box[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  component: Component[Callee],
+  contents: layout.Layout,
+  subject: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  let bytes = word_constant(mut writer, contents.size)
+  let fresh = mut writer.allocate(bytes, contents.alignment, origin: None)
+  copy_component(layouts, mut writer, find, component, contents, subject, fresh)?
+  mut writer.adopt(fresh.place(), owner: mut writer.name_root(ssa.RegionRoot.ResultMemory(0)))
+  mut writer.return_values([fresh.address()])
+  Ok(Unit)
+}
+
+fn write_relation_of_part[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  relation: Relation,
+  part: HeapPart[Callee],
+  left: own emission.Memory,
+  right: own emission.Memory,
+) -> Result[Unit, StructuralError] {
+  var exits = Exits(arrivals: [])
+  match part {
+    Box(component, contents) =>
+      compare(layouts, mut writer, find, relation, component, contents, mut exits, Pair(own left, own right))?
+    Buffer(element, contents) => {
+      let first = open_buffer(mut writer, own left, layouts.pointer_width())
+      let second = open_buffer(mut writer, own right, layouts.pointer_width())
+      if relation is Equality {
+        compare_words(mut writer, relation, mut exits, first.length, second.length)
+      }
+      let is_shorter = is_less(mut writer, first.length, second.length)
+      let common = choose(mut writer, meaning.word, is_shorter, yes: first.length, no: second.length)
+      let counted = count_to(mut writer, limit: common, initial: None)
+      let buffers = Pair(left: own first.elements, right: own second.elements)
+      let items = buffers.element(mut writer, counted.index, contents.size)
+      compare(layouts, mut writer, find, relation, element, contents, mut exits, items)?
+      continue_counting(mut writer, counted, carried: None)
+      if relation is Order {
+        compare_words(mut writer, relation, mut exits, first.length, second.length)
+      }
+    }
+  }
+  let value = mut exits.join(mut writer, relation)?
+  mut writer.return_values([value])
+  Ok(Unit)
+}
+
+fn write_hash_of_part[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  word_writer: Option[Callee],
+  part: HeapPart[Callee],
+  subject: own emission.Memory,
+  state: ssa.ValueId,
+) -> Result[Unit, StructuralError] {
+  let hashed = match part {
+    Box(component, contents) =>
+      hash_component(layouts, mut writer, find, word_writer, component, contents, subject, state)?
+    Buffer(element, contents) => {
+      let buffer = open_buffer(mut writer, own subject, layouts.pointer_width())
+      let with_length = write_word(mut writer, find, word_writer, state, buffer.length)?
+      let counted = count_to(mut writer, limit: buffer.length, initial: Some(with_length))
+      let accumulated = counted.carried.ok_or(StructuralError.MismatchedLayout)?
+      let item = mut writer.step(buffer.elements, counted.index, contents.size)
+      let extended = hash_component(layouts, mut writer, find, word_writer, element, contents, item, accumulated)?
+      continue_counting(mut writer, counted, carried: Some(extended))
+      accumulated
+    }
+  }
+  mut writer.return_values([hashed])
+  Ok(Unit)
+}
+
+public fn lower_routine[Callee](
+  layouts: layout.Layouts,
+  find: fn(Callee) -> Option[view Declaration],
+  routine: own Routine[Callee],
+) -> Result[emission.Body, StructuralError] {
+  let (declaration, algorithm, part) = own routine
+  let (function, arrangement) = own declaration
+  let described = copy function.signature
+  let entry = emission.enter(own function)
+  let parameters = own entry.parameters
+  var writer = own entry.writer
+  let consumed = name_consumed(mut writer, described)
+  let subject = part.receive(mut writer, parameters, arrangement, index: 0)?
+  match algorithm {
+    Drop => write_drop_of_part(layouts, mut writer, find, part, own subject, consumed)?
+    Copy => match part {
+      Box(component, contents) => write_copy_of_box(layouts, mut writer, find, component, contents, subject)?
+      Buffer(element, contents) => {
+        let position = arrangement.result_address.ok_or(StructuralError.MismatchedCall)?
+        let Some(address) = parameters.get(position) else {
+          return Err(StructuralError.MismatchedCall)
+        }
+        let target = enter_pointee(mut writer, position, address, part.path())
+        write_copy_of_buffer(layouts, mut writer, find, element, contents, own subject, target)?
+      }
+    }
+    Equal | Compare => {
+      let relation = if algorithm is Equal { Relation.Equality } else { Relation.Order }
+      let other = part.receive(mut writer, parameters, arrangement, index: 1)?
+      write_relation_of_part(layouts, mut writer, find, relation, part, own subject, own other)?
+    }
+    Hash(word_writer) => {
+      let state = (copy parameters.last()).ok_or(StructuralError.MismatchedCall)?
+      write_hash_of_part(layouts, mut writer, find, word_writer, part, own subject, state)?
+    }
+  }
+  finish_writing(own writer)
+}
+
+public fn lower_byte_hash[Callee](
+  find: fn(Callee) -> Option[view Declaration],
+  declaration: own Declaration,
+  bytes_writer: Callee,
+) -> Result[emission.Body, StructuralError] {
+  let (function, arrangement) = own declaration
+  let entry = emission.enter(own function)
+  let parameters = own entry.parameters
+  var writer = own entry.writer
+  let header = [signature.PathStep.Bytes(offset: 0, length: header_size)]
+  let subject = receive_pointee(mut writer, parameters, arrangement, index: 0, path: header)?
+  let state = (copy parameters.last()).ok_or(StructuralError.MismatchedCall)?
+  let called = find(bytes_writer).ok_or(StructuralError.MismatchedCall)?
+  var arguments = [emission.Argument.Plain(state)]
+  mut arguments.append(pass(mut writer, find_parameter(called.arrangement, index: 1)?.passing, subject))
+  let hashed = call_for_scalar(mut writer, called.function, own arguments)?
+  mut writer.return_values([hashed])
+  finish_writing(own writer)
+}
+
+public type Relation = Equality | Order
+
+type Verdict(value: ssa.ValueId, is_same: ssa.ValueId)
+
+type ComparableScalar: scalar.Scalar.Integer | scalar.Scalar.Float32 | scalar.Scalar.Float64
+
+public let less_index: UInt64 = 0
+public let equal_index: UInt64 = 1
+let greater_index: UInt64 = 2
+
+fn truth_constant(writer: mut emission.Writer, bits: UInt64) -> ssa.ValueId {
+  scalar_constant(mut writer, meaning.truth, bits)
+}
+
+fn combine_truths(
+  writer: mut emission.Writer,
+  operator: meaning.IntegerBinary,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  combine(mut writer, operator, scalar.Width.Bits8, left, right)
+}
+
+fn compare_floats(
+  writer: mut emission.Writer,
+  comparison: meaning.FloatComparison,
+  precision: meaning.Precision,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Compare(comparison: meaning.Comparison.OfFloats(comparison, precision), left, right))
+}
+
+fn is_not_a_number(writer: mut emission.Writer, precision: meaning.Precision, value: ssa.ValueId) -> ssa.ValueId {
+  let is_number = compare_floats(mut writer, meaning.FloatComparison.Equal, precision, left: value, right: value)
+  let no = truth_constant(mut writer, 0)
+  compare_integers(mut writer, meaning.IntegerComparison.Equal, scalar.Width.Bits8, is_number, right: no)
+}
+
+fn are_equal_floats(
+  writer: mut emission.Writer,
+  precision: meaning.Precision,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  let are_equal_numbers = compare_floats(mut writer, meaning.FloatComparison.Equal, precision, left, right)
+  let left_is_nan = is_not_a_number(mut writer, precision, left)
+  let right_is_nan = is_not_a_number(mut writer, precision, right)
+  let are_nan = combine_truths(mut writer, meaning.IntegerBinary.And, left_is_nan, right_is_nan)
+  combine_truths(mut writer, meaning.IntegerBinary.Or, are_equal_numbers, are_nan)
+}
+
+fn are_equal(
+  writer: mut emission.Writer,
+  type: ComparableScalar,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  match type {
+    Integer(width) => compare_integers(mut writer, meaning.IntegerComparison.Equal, width, left, right)
+    Float32 => are_equal_floats(mut writer, meaning.Precision.Single, left, right)
+    Float64 => are_equal_floats(mut writer, meaning.Precision.Double, left, right)
+  }
+}
+
+fn precedes_float(
+  writer: mut emission.Writer,
+  precision: meaning.Precision,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  let is_less = compare_floats(mut writer, meaning.FloatComparison.Less, precision, left, right)
+  let left_is_number = compare_floats(mut writer, meaning.FloatComparison.Equal, precision, left, right: left)
+  let right_is_nan = is_not_a_number(mut writer, precision, right)
+  let only_right_is_nan = combine_truths(mut writer, meaning.IntegerBinary.And, left_is_number, right_is_nan)
+  combine_truths(mut writer, meaning.IntegerBinary.Or, is_less, only_right_is_nan)
+}
+
+fn relate_scalars(
+  writer: mut emission.Writer,
+  relation: Relation,
+  type: ComparableScalar,
+  signedness: scalar.Signedness,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> Verdict {
+  let is_same = are_equal(mut writer, type, left, right)
+  if relation is Equality {
+    return Verdict(value: is_same, is_same)
+  }
+  let precedes = match type {
+    Integer(width) => compare_integers(mut writer, meaning.IntegerComparison.Less(signedness), width, left, right)
+    Float32 => precedes_float(mut writer, meaning.Precision.Single, left, right)
+    Float64 => precedes_float(mut writer, meaning.Precision.Double, left, right)
+  }
+  let less = truth_constant(mut writer, less_index)
+  let equal = truth_constant(mut writer, equal_index)
+  let greater = truth_constant(mut writer, greater_index)
+  let unequal = choose(mut writer, meaning.truth, precedes, yes: less, no: greater)
+  let order = choose(mut writer, meaning.truth, is_same, yes: equal, no: unequal)
+  Verdict(value: order, is_same)
+}
+
+fn canonical_float(writer: mut emission.Writer, precision: meaning.Precision, value: ssa.ValueId) -> ssa.ValueId {
+  let stored = mut writer.compute(ssa.Operation.Convert(conversion: meaning.Conversion.FloatToBits(precision), value))
+  let bits = extend(mut writer, scalar.Signedness.Unsigned, precision.width(), stored)
+  let zero = scalar_constant(mut writer, precision.scalar(), bits: 0)
+  let is_zero = compare_floats(mut writer, meaning.FloatComparison.Equal, precision, value, right: zero)
+  let zero_word = word_constant(mut writer, 0)
+  let unsigned_zero = choose(mut writer, meaning.word, is_zero, yes: zero_word, no: bits)
+  let is_nan = is_not_a_number(mut writer, precision, value)
+  let nan = word_constant(mut writer, precision.not_a_number())
+  choose(mut writer, meaning.word, is_nan, yes: nan, no: unsigned_zero)
+}
+
+fn canonical_word(
+  writer: mut emission.Writer,
+  type: ComparableScalar,
+  signedness: scalar.Signedness,
+  value: ssa.ValueId,
+) -> ssa.ValueId {
+  match type {
+    Integer(width) => extend(mut writer, signedness, width, value)
+    Float32 => canonical_float(mut writer, meaning.Precision.Single, value)
+    Float64 => canonical_float(mut writer, meaning.Precision.Double, value)
+  }
+}
+
+fn pass_shared(
+  writer: mut emission.Writer,
+  pointer_width: scalar.PointerWidth,
+  holder: emission.Memory,
+) -> emission.Argument {
+  let address = load_at(mut writer, scalar.Scalar.Pointer, holder, offset: 0)
+  let pointer = ByteRange(start: 0, end: scalar.Scalar.Pointer.bytes(pointer_width))
+  let owned = mut writer.extend(holder.place(), [bytes_step(pointer), signature.PathStep.Pointee])
+  emission.Argument.Pointing(value: address, referents: [emission.Referent.Start(owned)])
+}
+
+fn retain_shared[Callee](
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  retain: Callee,
+  pointer_width: scalar.PointerWidth,
+  target: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  let declared = find(retain).ok_or(StructuralError.MismatchedCall)?
+  let shared = pass_shared(mut writer, pointer_width, target)
+  let _ = call_declared(mut writer, declared.function, [own shared], results: [])?
+  Ok(Unit)
+}
+
+fn release_shared[Callee](
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  release: Callee,
+  last: Callee,
+  pointer_width: scalar.PointerWidth,
+  subject: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  let declared = find(release).ok_or(StructuralError.MismatchedCall)?
+  let shared = pass_shared(mut writer, pointer_width, subject)
+  let was_last = call_for_scalar(mut writer, declared.function, [own shared])?
+  let byte = scalar.Width.Bits8
+  let zero = scalar_constant(mut writer, scalar.Scalar.Integer(byte), bits: 0)
+  let has_no_owner = compare_integers(mut writer, meaning.IntegerComparison.NotEqual, byte, left: was_last, right: zero)
+  let arms = mut writer.branch(has_no_owner)
+  mut writer.resume(arms.yes)
+  call_drop(mut writer, find, last, subject)?
+  let dropped = writer.leave([])
+  mut writer.resume(arms.no)
+  let _ = mut writer.join([own dropped, writer.leave([])], types: [])
+  Ok(Unit)
+}
+
+public fn lower_last_drop[Callee](
+  layouts: layout.Layouts,
+  find: fn(Callee) -> Option[view Declaration],
+  declaration: own Declaration,
+  component: Component[Callee],
+  contents: layout.Layout,
+  free: Callee,
+) -> Result[emission.Body, StructuralError] {
+  let (function, arrangement) = own declaration
+  let described = copy function.signature
+  let entry = emission.enter(own function)
+  let parameters = own entry.parameters
+  var writer = own entry.writer
+  let consumed = name_consumed(mut writer, described)
+  let subject = receive_pointee(mut writer, parameters, arrangement, index: 0, path: [])?
+  drop_component(layouts, mut writer, find, component, contents, subject)?
+  let released = find(free).ok_or(StructuralError.MismatchedCall)?
+  let _ = call_declared(mut writer, released.function, [pass_address(subject)], results: [])?
+  return_dropped(mut writer, consumed)
+  finish_writing(own writer)
+}
+
+public type Component[Callee] =
+  | Plain
+  | Scalar(signedness: scalar.Signedness)
+  | Fields(components: List[Component[Callee]])
+  | Variants(variants: List[Variant[Callee]])
+  | indirect Elements(element: Component[Callee])
+  | Calls(callee: Callee)
+  | Retains(retain: Callee)
+  | Releases(release: Callee, last: Callee)
+
+public type Variant[Callee] =
+  | Inline(components: List[Component[Callee]])
+  | Boxed(callee: Callee)
+
+public type StructuralError =
+  | Incomparable
+  | MismatchedLayout
+  | MismatchedCall
+  | MissingWriter
+  | TooLarge
+  | Emission(error: emission.EmissionError)
+
+public type Declaration(function: signature.Function.Defined, arrangement: convention.Arrangement)
+
+fn find_parameter(
+  arrangement: convention.Arrangement,
+  index: UInt64,
+) -> Result[view convention.ArrangedParameter, StructuralError]
+  views arrangement
+{
+  arrangement.parameters.get(index).ok_or(StructuralError.MismatchedCall)
+}
+
+fn is_bitwise[Callee](component: Component[Callee]) -> Bool {
+  component is Plain | Scalar(_)
+}
+
+fn name_consumed(writer: mut emission.Writer, described: signature.Signature) -> List[emission.PlaceId] {
+  var consumed: List[emission.PlaceId] = []
+  for effect in described.effects() {
+    if effect.access is Consume {
+      mut consumed.push(mut writer.name_declared(effect.place))
+    }
+  }
+  own consumed
+}

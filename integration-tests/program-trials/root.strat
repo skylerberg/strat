@@ -1,0 +1,397 @@
+use standard.arguments
+use standard.files
+use standard.json
+use standard.processes
+use standard.regex
+use support.format
+
+let test_header_pattern: String = "((?:^|\\n)test \"(?:[^\"\\\\]|\\\\.)*\")(\\s*uses\\s+[^{]*)?\\s*\\{"
+
+fn add_panic(source: String) -> Result[String, String] {
+  let test_header = regex.Regex.parse(test_header_pattern).map_error(fn(error) {
+    "the pattern of a test is invalid: ${json.encode(error)}"
+  })?
+  let written_count = source.lines().filter(fn(line) { line.starts_with("test \"") }).length()
+  if test_header.find_all(source).length() != written_count {
+    return Err("the header of a test has a form that the pattern does not match")
+  }
+  Ok(
+    test_header.replace_all_with(source, fn(captures) {
+      let declaration = match captures.get(1) {
+        Some(declared) => declared.value(source)
+        None => ""
+      }
+      match captures.get(2) {
+        Some(uses) if uses.value(source).contains("Panic") => copy captures.whole().value(source)
+        Some(uses) => "${declaration}${uses.value(source).trim_end()}, Panic {"
+        None => "${declaration} uses Panic {"
+      }
+    }),
+  )
+}
+
+fn describe_copy_error(error: SystemError) -> String {
+  "cannot copy the program: ${format.system_error(error)}"
+}
+
+fn copy_with_checks(location: files.Path, target: files.Path) -> Result[Unit, String]
+  uses FileRead, FileWrite, RunForever
+{
+  if target.parent() is Some(directory) {
+    files.create_directories(directory).map_error(fn(error) { describe_copy_error(error) })?
+  }
+  var pending = [(copy location, copy target)]
+  while mut pending.try_pop() is Some((source_path, target_path)) {
+    if FileRead.list(source_path) is Ok(entries) {
+      files.create_directories(target_path).map_error(fn(error) { describe_copy_error(error) })?
+      for entry in entries {
+        mut pending.push((source_path.join(entry.name), target_path.join(entry.name)))
+      }
+    } else if source_path.text() is Some(written) && written.ends_with(".strat") {
+      let source = FileRead.read_text(source_path).map_error(fn(error) { describe_copy_error(error) })?
+      let checked = add_panic(source)?
+      FileWrite.write_text(target_path, checked).map_error(fn(error) { describe_copy_error(error) })?
+    } else {
+      let bytes = FileRead.read(source_path).map_error(fn(error) { describe_copy_error(error) })?
+      FileWrite.write(target_path, bytes).map_error(fn(error) { describe_copy_error(error) })?
+    }
+  }
+  Ok(Unit)
+}
+
+fn build_parser() -> arguments.Parser {
+  arguments.Parser.new(
+    name: "program-trials",
+    about: "Build and run the codegen integration tests with the native backend of a compiler and with its C backend, and compare them.",
+  )
+    .with_option(arguments.OptionSpec.new(name: "strat", help: "The compiler. It keeps its results where STRAT_DATABASE says."))
+    .with_option(arguments.OptionSpec.new(name: "match", help: "Run only the programs whose name contains this text."))
+    .rest(name: "directories", help: "The directories of the programs (default: integration-tests/codegen).")
+}
+
+fn run_trials(strat: files.Path, directories: List[files.Path], name_filter: view String) -> Result[Bool, String]
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Processes, Random, RunForever, Tasks
+{
+  let trials = list_programs(directories)?.filter(fn(trial) { trial.name.contains(name_filter) })
+  var passed_count: UInt64 = 0
+  for trial in trials
+    invariant passed_count <= visited.length()
+  {
+    let verdict = run_trial(strat, trial)?
+    Console.print_line(verdict.show(trial.name))
+    if verdict is Agrees {
+      passed_count += 1
+    }
+  }
+  Console.print_line("${passed_count} of ${trials.length()} programs agree")
+  Ok(passed_count == trials.length())
+}
+
+fn main(written_arguments: List[String]) -> ExitCode
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Processes, Random, RunForever, Tasks
+{
+  let parser = build_parser()
+  let parsed = match parser.parse(copy written_arguments[1..]) {
+    Ok(parsed) => own parsed
+    Err(HelpRequested) => {
+      Console.print(parser.help())
+      return ExitCode.success
+    }
+    Err(error) => {
+      Console.print_error("error: ${format.arguments_error(error)}\n")
+      return ExitCode(2)
+    }
+  }
+  let Some(strat) = parsed.value("strat") else {
+    Console.print_error("error: `--strat` is missing\n")
+    return ExitCode(2)
+  }
+  var directories = parsed.values("directories").map(fn(written) { files.Path.new(written) })
+  if directories.is_empty() {
+    directories = [files.Path.new("integration-tests").join("codegen")]
+  }
+  match run_trials(files.Path.new(strat), directories, parsed.value("match").unwrap_or("")) {
+    Ok(true) => ExitCode.success
+    Ok(false) => ExitCode.failure
+    Err(message) => {
+      Console.print_error("error: ${message}\n")
+      ExitCode(2)
+    }
+  }
+}
+
+type ProcessRun(status: processes.ExitStatus, output: String, errors: String)
+
+type Streams(output: processes.ChildOutput, errors: processes.ChildOutput)
+
+type Captured(output: List[UInt8], errors: List[UInt8])
+
+fn capture_streams(streams: mut Streams, captured: mut Captured)
+  uses Handles, RunForever, Tasks
+{
+  concurrent {
+    let _ = mut streams.output.read_to_end(mut captured.output)
+    let _ = mut streams.errors.read_to_end(mut captured.errors)
+  }
+}
+
+fn capture_until(limit: Duration, streams: mut Streams, captured: mut Captured) -> Bool
+  uses Clock, Handles, RunForever, Tasks
+{
+  concurrent {
+    {
+      capture_streams(mut streams, mut captured)
+      return true
+    }
+    {
+      Clock.sleep(limit)
+      return false
+    }
+  }
+}
+
+fn run_process(executable: files.Path, arguments: List[String], limit: Duration) -> Result[ProcessRun, String]
+  uses Clock, Handles, Processes, RunForever, Tasks
+{
+  let command = processes.Command.new(executable.text().ok_or("the path of the executable is not text")?)
+    .arguments(copy arguments)
+    .input(processes.Redirect.Discard)
+    .output(processes.Redirect.Pipe)
+    .error_output(processes.Redirect.Pipe)
+  var child = Processes.spawn(command).map_error(fn(error) { format.system_error(error) })?
+  let output = mut child.take_output().ok_or("the output has no pipe")?
+  let errors = mut child.take_error_output().ok_or("the error output has no pipe")?
+  var streams = Streams(own output, own errors)
+  var captured = Captured(output: [], errors: [])
+  let is_finished = capture_until(limit, mut streams, mut captured)
+  if !is_finished {
+    let _ = mut child.signal(processes.Signal.Kill)
+  }
+  let status = mut child.wait().map_error(fn(error) { format.system_error(error) })?
+  if !is_finished {
+    return Err("the process does not end within its time")
+  }
+  Ok(
+    ProcessRun(
+      status,
+      output: String.from_utf8_lossy(captured.output),
+      errors: String.from_utf8_lossy(captured.errors),
+    ),
+  )
+}
+
+let build_limit: Duration = Duration.seconds(300)
+let run_limit: Duration = Duration.seconds(20)
+
+type ProgramTrial(name: String, location: files.Path, has_tests: Bool)
+
+type Verdict =
+  | Agrees
+  | Differs(differences: List[String])
+  | Unfinished(cause: String)
+
+fn describe_listing_error(error: SystemError) -> String {
+  "cannot list the programs: ${format.system_error(error)}"
+}
+
+fn read_sources(location: files.Path) -> Result[List[String], String]
+  uses FileRead, RunForever
+{
+  var sources: List[String] = []
+  var pending = [copy location]
+  while mut pending.try_pop() is Some(current) {
+    if FileRead.list(current) is Ok(entries) {
+      for entry in entries {
+        mut pending.push(current.join(entry.name))
+      }
+    } else if current.text() is Some(written) && written.ends_with(".strat") {
+      mut sources.push(FileRead.read_text(current).map_error(fn(error) { describe_listing_error(error) })?)
+    }
+  }
+  Ok(own sources)
+}
+
+fn has_line(sources: List[String], beginnings: List[String]) -> Bool {
+  sources.any(fn(source) {
+    source.lines().any(fn(line) { beginnings.any(fn(beginning) { line.starts_with(beginning) }) })
+  })
+}
+
+fn list_programs(directories: List[files.Path]) -> Result[List[ProgramTrial], String]
+  uses FileRead, RunForever
+{
+  var trials: List[ProgramTrial] = []
+  var pending = directories.map(fn(directory) { (copy directory, "") })
+  while mut pending.try_pop() is Some((current, current_name)) {
+    for entry in FileRead.list(current).map_error(fn(error) { describe_listing_error(error) })? {
+      let location = current.join(entry.name)
+      let name = "${current_name}${entry.name}"
+      let is_project = files.is_present(location.join("strat.toml"))
+      if entry.kind is Directory && !is_project {
+        mut pending.push((own location, "${name}/"))
+      } else if is_project || name.ends_with(".strat") {
+        let sources = read_sources(location)?
+        let has_tests = has_line(sources, ["test \""])
+        if has_tests || has_line(sources, ["fn main(", "public fn main("]) {
+          mut trials.push(ProgramTrial(own name, own location, has_tests))
+        }
+      }
+    }
+  }
+  mut trials.sort_by_key(fn(trial) { copy trial.name })
+  Ok(own trials)
+}
+
+type Backend = C | Native
+
+fn Backend.list_options(self) -> List[String] {
+  match self {
+    C => ["--skip-proofs"]
+    Native => ["--skip-proofs", "--native"]
+  }
+}
+
+fn list_target_arguments(location: files.Path) -> List[String]
+  uses FileRead
+{
+  let written = format.path(location)
+  if files.is_present(location.join("strat.toml")) { ["-C", own written] } else { [own written] }
+}
+
+fn run_strat(strat: files.Path, command: List[String], backend: Backend) -> Result[ProcessRun, String]
+  uses Clock, Handles, Processes, RunForever, Tasks
+{
+  var arguments = copy command
+  mut arguments.append(backend.list_options())
+  run_process(strat, arguments, build_limit)
+}
+
+fn build_and_run(
+  strat: files.Path,
+  location: files.Path,
+  executable: files.Path,
+  backend: Backend,
+) -> Result[ProcessRun, String]
+  uses Clock, FileRead, Handles, Processes, RunForever, Tasks
+{
+  var command = ["build", "--dev", "--output", format.path(executable)]
+  mut command.append(list_target_arguments(location))
+  let built = run_strat(strat, command, backend)?
+  if !built.status.is_success() {
+    return Err("not built: ${built.errors}")
+  }
+  run_process(executable, [], run_limit)
+}
+
+fn run_tests(strat: files.Path, location: files.Path, backend: Backend) -> Result[List[TestResult], String]
+  uses Clock, FileRead, Handles, Processes, RunForever, Tasks
+{
+  var command = ["test", "--json"]
+  mut command.append(list_target_arguments(location))
+  let run = run_strat(strat, command, backend)?
+  read_results(run.output).ok_or("no report of the tests: ${run.output}${run.errors}")
+}
+
+fn list_program_differences(native: ProcessRun, reference: ProcessRun) -> List[String] {
+  var differences: List[String] = []
+  if native.status != reference.status {
+    mut differences.push("it ends with ${json.encode(native.status)}, and with C ${json.encode(reference.status)}")
+  }
+  if native.output != reference.output {
+    mut differences.push("it prints ${json.encode(native.output)}, and with C ${json.encode(reference.output)}")
+  }
+  if !reference.errors.contains(native.errors) {
+    mut differences.push("it reports ${json.encode(native.errors)}, and with C ${json.encode(reference.errors)}")
+  }
+  differences
+}
+
+fn compare_backends(
+  strat: files.Path,
+  trial: ProgramTrial,
+  location: files.Path,
+  directory: files.Path,
+) -> Result[List[String], String]
+  uses Clock, FileRead, Handles, Processes, RunForever, Tasks
+{
+  if trial.has_tests {
+    let native = run_tests(strat, location, Backend.Native)?
+    return Ok(list_differences(native, run_tests(strat, location, Backend.C)?))
+  }
+  let native = build_and_run(strat, location, directory.join("native"), Backend.Native)?
+  Ok(list_program_differences(native, build_and_run(strat, location, directory.join("c"), Backend.C)?))
+}
+
+fn run_trial(strat: files.Path, trial: ProgramTrial) -> Result[Verdict, String]
+  uses Clock, Environment, FileRead, FileWrite, Handles, Processes, Random, RunForever, Tasks
+{
+  let directory = files.create_temporary_directory(files.temporary_root(), prefix: "program-trial-").map_error(
+    fn(error) { "cannot create a directory: ${format.system_error(error)}" },
+  )?
+  let name = trial.location.file_name().ok_or("the program at ${format.path(trial.location)} has no name")?
+  let location = directory.join("source").join(name)
+  copy_with_checks(trial.location, location)?
+  let verdict = match compare_backends(strat, trial, location, directory) {
+    Ok(differences) if differences.is_empty() => Verdict.Agrees
+    Ok(differences) => Verdict.Differs(own differences)
+    Err(cause) => Verdict.Unfinished(own cause)
+  }
+  let _ = files.remove_all(directory)
+  Ok(own verdict)
+}
+
+fn Verdict.show(self, name: String) -> String {
+  match self {
+    Agrees => "pass ${name}"
+    Differs(differences) => "FAIL ${name}: ${format.join(differences, separator: "\n  ")}"
+    Unfinished(cause) => "FAIL ${name}: ${cause}"
+  }
+}
+
+type TestResult(name: String, outcome: String, message: String, output: String, echoed: String)
+
+fn read_text(value: json.Value, name: String) -> String {
+  match value.get(name) {
+    Some(present) => copy present.as_text().unwrap_or("")
+    None => ""
+  }
+}
+
+fn read_results(written: String) -> Option[List[TestResult]] {
+  let document = json.parse(written).ok()?
+  let tests = document.get("tests")?.as_items()?
+  Some(
+    tests.map(fn(test_value) {
+      TestResult(
+        name: read_text(test_value, "name"),
+        outcome: read_text(test_value, "outcome"),
+        message: read_text(test_value, "message"),
+        output: read_text(test_value, "output"),
+        echoed: read_text(test_value, "echoed"),
+      )
+    }),
+  )
+}
+
+fn TestResult.show(self) -> String {
+  "${self.outcome} ${json.encode(self.message)} output ${json.encode(self.output)} echoed ${json.encode(self.echoed)}"
+}
+
+fn list_differences(native: List[TestResult], reference: List[TestResult]) -> List[String] {
+  var expected: Map[String, TestResult] = [:]
+  for result in reference {
+    mut expected.insert(copy result.name, copy result)
+  }
+  var differences: List[String] = []
+  if native.length() != reference.length() {
+    mut differences.push("${native.length()} tests, and ${reference.length()} with the reference")
+  }
+  for result in native {
+    match expected.get(result.name) {
+      Some(known) if known == result => {}
+      Some(known) => mut differences.push("${result.name}: ${result.show()}; the reference: ${known.show()}")
+      None => mut differences.push("${result.name}: unknown to the reference")
+    }
+  }
+  differences
+}

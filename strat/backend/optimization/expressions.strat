@@ -1,0 +1,383 @@
+use backend.meaning
+use backend.rules
+use backend.scalar
+use backend.ssa
+
+fn Numbering.compare_integers(
+  mut self,
+  comparison: meaning.IntegerComparison,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  let operands = if rules.is_symmetric(comparison) { self.order_operands(left, right) } else { Operands(left, right) }
+  mut self.compute(
+    ssa.Operation.Compare(
+      comparison: meaning.Comparison.OfIntegers(comparison, width),
+      left: operands.left,
+      right: operands.right,
+    ),
+  )
+}
+
+fn Numbering.negate(mut self, condition: ssa.ValueId) -> Option[ssa.ValueId] {
+  let Compare(comparison: OfIntegers(comparison, width), left, right) = self.definition_of(condition)? else {
+    return None
+  }
+  let negation = rules.negate_comparison(comparison)
+  if negation.is_swapped {
+    Some(mut self.compare_integers(negation.comparison, width, left: right, right: left))
+  } else {
+    Some(mut self.compare_integers(negation.comparison, width, left, right))
+  }
+}
+
+fn Numbering.compare(mut self, comparison: meaning.Comparison, left: ssa.ValueId, right: ssa.ValueId) -> ssa.ValueId {
+  if rules.simplify_comparison(comparison, left: self.operand(left), right: self.operand(right)) is Some(outcome) {
+    return mut self.truth(outcome)
+  }
+  match comparison {
+    OfIntegers(comparison: integer_comparison, width) => {
+      let ordered = self.order_operands(left, right)
+      if integer_comparison is Equal
+        && width is Bits8
+        && self.constant_of(ordered.right) == Some(0)
+        && mut self.negate(ordered.left) is Some(negated)
+      {
+        return negated
+      }
+      mut self.compare_integers(integer_comparison, width, left, right)
+    }
+    OfFloats(..) | OfPointers(_) => mut self.compute(ssa.Operation.Compare(comparison, left, right))
+  }
+}
+
+fn is_not_a_number(precision: meaning.Precision, bits: UInt64) -> Bool {
+  match precision {
+    Single => (bits & 0x7FFF_FFFF) > 0x7F80_0000
+    Double => (bits & 0x7FFF_FFFF_FFFF_FFFF) > 0x7FF0_0000_0000_0000
+  }
+}
+
+fn Numbering.fold_float(
+  mut self,
+  precision: meaning.Precision,
+  bits: UInt64,
+  operation: own ssa.Operation,
+) -> ssa.ValueId {
+  if is_not_a_number(precision, bits) {
+    mut self.compute(operation)
+  } else {
+    mut self.constant(precision.scalar(), bits)
+  }
+}
+
+fn Numbering.fold_conversion(mut self, conversion: meaning.Conversion, bits: UInt64) -> Option[ssa.ValueId] {
+  let converted = match conversion {
+    FloatToInteger(signedness, source, target) => meaning.convert_to_integer(signedness, source, target, bits)?
+    _ => meaning.evaluate_conversion(conversion, bits)
+  }
+  if conversion is IntegerToFloat(target, ..) | FloatToFloat(target, ..) && is_not_a_number(target, converted) {
+    return None
+  }
+  Some(mut self.constant(conversion.target(), converted))
+}
+
+fn Numbering.convert(mut self, conversion: meaning.Conversion, value: ssa.ValueId) -> ssa.ValueId {
+  if self.constant_of(value) is Some(bits) && mut self.fold_conversion(conversion, bits) is Some(folded) {
+    return folded
+  }
+  if conversion is IntegerToPointer
+    && self.definition_of(value) is Some(Convert(conversion: PointerToInteger, value: original))
+  {
+    return original
+  }
+  mut self.compute(ssa.Operation.Convert(conversion, value))
+}
+
+type Renaming(uses: List[ssa.ValueId], definitions: List[ssa.ValueId])
+
+fn find_renamed(renamed: List[ssa.ValueId], value: ssa.ValueId) -> ssa.ValueId {
+  match renamed.get(value.index) {
+    Some(identifier) => identifier
+    None => value
+  }
+}
+
+fn Renaming.use_of(self, value: ssa.ValueId) -> ssa.ValueId {
+  find_renamed(self.uses, value)
+}
+
+fn Renaming.definition_of(self, value: ssa.ValueId) -> ssa.ValueId {
+  find_renamed(self.definitions, value)
+}
+
+fn Renaming.rename_operation(self, operation: ssa.Operation) -> ssa.Operation {
+  let renamed = ssa.rename_operation(operation, fn(value) { self.use_of(value) })
+  match operation, renamed {
+    Binary(operator: OnIntegers(operator: Divide(_) | Remainder(_), ..), right, ..), Binary(operator, left, ..) =>
+      ssa.Operation.Binary(operator, left, right: self.definition_of(right))
+    Convert(conversion: FloatToInteger(..), value), Convert(conversion, ..) =>
+      ssa.Operation.Convert(conversion, value: self.definition_of(value))
+    _, _ => renamed
+  }
+}
+
+fn Renaming.rename_block(self, block: ssa.Block) -> ssa.Block {
+  ssa.rename_block(
+    block,
+    rename_use: fn(value) { self.use_of(value) },
+    rename_definition: fn(value) { self.definition_of(value) },
+  )
+}
+
+fn map_refined_inputs(blocks: List[ssa.Block]) -> Map[ssa.ValueId, ssa.ValueId] {
+  var inputs: Map[ssa.ValueId, ssa.ValueId] = [:]
+  for block in blocks {
+    for step in block.steps {
+      if step is Refine(output, value, ..) {
+        mut inputs.insert(output, value)
+      }
+    }
+  }
+  own inputs
+}
+
+internal fn simplify_expressions(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
+  let draft = function.draft()
+  let inputs = map_refined_inputs(draft.blocks)
+  var numbering = Numbering.empty()
+  var renaming = Renaming(uses: [], definitions: [])
+  for index, value in draft.values.enumerate() {
+    if value is Computed(operation) {
+      let simplified = mut numbering.simplify(renaming.rename_operation(operation))
+      mut renaming.uses.push(simplified)
+      mut renaming.definitions.push(simplified)
+      continue
+    }
+    let pinned = mut numbering.add(copy value)
+    let used = match inputs.get(ssa.ValueId(index)) {
+      Some(input) if input.index < index && numbering.constant_of(renaming.use_of(input)) is Some(_) =>
+        renaming.use_of(input)
+      _ => pinned
+    }
+    mut renaming.uses.push(used)
+    mut renaming.definitions.push(pinned)
+  }
+  let blocks = draft.blocks.map(fn(block) { renaming.rename_block(block) })
+  (own function).rewrite(ssa.Code(values: (own numbering).into_values(), own blocks))
+}
+
+type Operands(left: ssa.ValueId, right: ssa.ValueId)
+
+fn Numbering.order_operands(self, left: ssa.ValueId, right: ssa.ValueId) -> Operands {
+  let is_ordered = match self.constant_of(left), self.constant_of(right) {
+    _, Some(_) => true
+    Some(_), None => false
+    None, None => left.index <= right.index
+  }
+  if is_ordered { Operands(left, right) } else { Operands(left: right, right: left) }
+}
+
+fn Numbering.reassociate(
+  mut self,
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  operands: Operands,
+) -> Operands {
+  if self.constant_of(operands.right) is Some(outer)
+    && self.definition_of(
+      operands.left,
+    ) is Some(Binary(operator: OnIntegers(operator: nested, width: nested_width), left, right))
+    && nested == operator
+    && nested_width == width
+    && self.constant_of(right) is Some(inner)
+    && rules.combine_constants(operator, width, inner, outer) is Some(combined)
+  {
+    return Operands(left, right: mut self.constant(scalar.Scalar.Integer(width), combined))
+  }
+  operands
+}
+
+fn Numbering.simplify_integers(
+  mut self,
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  operands: Operands,
+) -> ssa.ValueId {
+  let (left, right) = operands
+  match rules.simplify_binary(operator, width, left: self.operand(left), right: self.operand(right)) {
+    Some(LeftOperand) => left
+    Some(Constant(bits)) => mut self.constant(scalar.Scalar.Integer(width), bits)
+    Some(LeftShift(amount)) => {
+      let shift = mut self.constant(scalar.Scalar.Integer(width), bits: amount)
+      mut self.integer(meaning.IntegerBinary.ShiftLeft, width, left, right: shift)
+    }
+    None => mut self.integer(operator, width, left, right)
+  }
+}
+
+fn Numbering.combine_integers(
+  mut self,
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  if !rules.is_commutative(operator) {
+    return mut self.simplify_integers(operator, width, Operands(left, right))
+  }
+  let ordered = self.order_operands(left, right)
+  if operator is ExclusiveOr
+    && width is Bits8
+    && self.constant_of(ordered.right) == Some(1)
+    && mut self.negate(ordered.left) is Some(negated)
+  {
+    return negated
+  }
+  mut self.simplify_integers(operator, width, mut self.reassociate(operator, width, ordered))
+}
+
+type Numbering(values: List[ssa.Value], computed: Map[ssa.Operation, ssa.ValueId])
+
+fn Numbering.empty() -> Numbering {
+  Numbering(values: [], computed: [:])
+}
+
+fn Numbering.add(mut self, value: own ssa.Value) -> ssa.ValueId {
+  let index = self.values.length()
+  mut self.values.push(own value)
+  ssa.ValueId(index)
+}
+
+fn Numbering.compute(mut self, operation: ssa.Operation) -> ssa.ValueId {
+  if self.computed.get(operation) is Some(existing) {
+    return existing
+  }
+  let identifier = mut self.add(ssa.Value.Computed(copy operation))
+  mut self.computed.insert(copy operation, identifier)
+  identifier
+}
+
+fn Numbering.constant(mut self, type: scalar.Scalar, bits: UInt64) -> ssa.ValueId {
+  mut self.compute(ssa.Operation.Constant(type, bits))
+}
+
+fn Numbering.truth(mut self, is_true: Bool) -> ssa.ValueId {
+  mut self.constant(meaning.truth, bits: if is_true { 1 } else { 0 })
+}
+
+fn Numbering.integer(
+  mut self,
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut self.compute(ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width), left, right))
+}
+
+fn Numbering.constant_of(self, value: ssa.ValueId) -> Option[UInt64] {
+  match self.values.get(value.index)? {
+    Computed(Constant(bits, ..)) => Some(bits)
+    _ => None
+  }
+}
+
+fn Numbering.operand(self, value: ssa.ValueId) -> rules.Operand {
+  rules.Operand(value, constant: self.constant_of(value))
+}
+
+fn Numbering.definition_of(self, value: ssa.ValueId) -> Option[ssa.Operation] {
+  match self.values.get(value.index)? {
+    Computed(operation) => Some(copy operation)
+    Parameter(_) | Output(_) => None
+  }
+}
+
+fn Numbering.into_values(own self) -> List[ssa.Value] {
+  own self.values
+}
+
+fn Numbering.simplify_unary(mut self, operator: meaning.Unary, value: ssa.ValueId) -> ssa.ValueId {
+  let operation = ssa.Operation.Unary(operator, value)
+  if operator is OnFloat(precision, ..) && self.constant_of(value) is Some(bits) {
+    mut self.fold_float(precision, bits: meaning.evaluate_unary(operator, bits), own operation)
+  } else {
+    mut self.compute(operation)
+  }
+}
+
+fn Numbering.combine_floats(
+  mut self,
+  operator: meaning.FloatBinary,
+  precision: meaning.Precision,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  let binary = meaning.Binary.OnFloats(operator, precision)
+  let operation = ssa.Operation.Binary(operator: binary, left, right)
+  match self.constant_of(left), self.constant_of(right) {
+    Some(first), Some(second) =>
+      mut self.fold_float(precision, bits: meaning.evaluate_binary(binary, first, second), own operation)
+    _, _ => mut self.compute(operation)
+  }
+}
+
+fn Numbering.select(
+  mut self,
+  type: scalar.Scalar,
+  condition: ssa.ValueId,
+  yes: ssa.ValueId,
+  no: ssa.ValueId,
+) -> ssa.ValueId {
+  if yes == no {
+    return yes
+  }
+  if self.constant_of(condition) is Some(bits) {
+    return if bits != 0 { yes } else { no }
+  }
+  if self.definition_of(
+    condition,
+  ) is Some(Compare(comparison: OfIntegers(comparison: Equal, width: Bits8), left: tested, right: zero))
+    && self.constant_of(zero) == Some(0)
+  {
+    return mut self.compute(ssa.Operation.Select(type, condition: tested, yes: no, no: yes))
+  }
+  mut self.compute(ssa.Operation.Select(type, condition, yes, no))
+}
+
+fn Numbering.locate(mut self, base: ssa.ValueId, index: ssa.ValueId, stride: UInt64, offset: Int64) -> ssa.ValueId {
+  let operation = ssa.Operation.ElementAddress(base, index, stride, offset)
+  let Some(position) = self.constant_of(index) else {
+    return mut self.compute(operation)
+  }
+  let Some(displacement) = rules.fold_constant_index(position, stride, offset) else {
+    return mut self.compute(operation)
+  }
+  if displacement == 0 {
+    return base
+  }
+  if self.definition_of(base) is Some(ElementAddress(base: root, index: variable, stride: scale, offset: inner))
+    && rules.combine_offsets(inner, outer: displacement) is Some(combined)
+  {
+    return mut self.compute(ssa.Operation.ElementAddress(base: root, index: variable, stride: scale, offset: combined))
+  }
+  let zero = mut self.constant(meaning.word, bits: 0)
+  mut self.compute(ssa.Operation.ElementAddress(base, index: zero, stride: 1, offset: displacement))
+}
+
+fn Numbering.simplify(mut self, operation: ssa.Operation) -> ssa.ValueId {
+  match operation {
+    Constant(..) | SymbolAddress(..) | SlotAddress(_) | FusedMultiplyAdd(..) => mut self.compute(operation)
+    Unary(operator, value) => mut self.simplify_unary(operator, value)
+    Binary(operator: OnIntegers(operator, width), left, right) =>
+      mut self.combine_integers(operator, width, left, right)
+    Binary(operator: OnFloats(operator, precision), left, right) =>
+      mut self.combine_floats(operator, precision, left, right)
+    Compare(comparison, left, right) => mut self.compare(comparison, left, right)
+    Convert(conversion, value) => mut self.convert(conversion, value)
+    Select(type, condition, yes, no) => mut self.select(type, condition, yes, no)
+    ElementAddress(base, index, stride, offset) => mut self.locate(base, index, stride, offset)
+  }
+}
