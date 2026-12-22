@@ -240,12 +240,13 @@ The form decides what the types hold:
   function's id, or the address and the id of its interface.
 - **An item is an entry of the procedure.** What a unit references is the list in the
   head, and no walk over the statements finds it.
-- **A list of operands belongs to the procedure**, not to its statement, which holds
-  where its operands start and how many there are. A record of ten fields does not set
-  the size of an addition.
+- **A wide statement stands behind one indirection**, with its operands. A record of ten
+  fields does not set the size of an addition.
 
-This is the form that the types change to. Callees have it. Today a place, a value,
-and an element hold a whole layout, and a step holds an offset.
+This is the form that the types change to. Callees and places have it. A place that a
+statement holds is the id of its entry and its layout, and an operand that moves a value
+names the value, not a place. Today a place, a value, and an element hold a whole
+layout, items stand in the operations, and a wide statement has no indirection.
 
 ## Rules
 
@@ -431,7 +432,9 @@ Each row is a defect to remove.
 ## Memory in SSA
 
 A function partitions the memory that it accesses into regions. Two distinct
-regions of a function are disjoint. The contents of a region are an SSA value
+regions of a function are disjoint, unless the function writes neither: `f(x, x)`
+passes one value as two parameters that `f` reads through two regions. An order
+of reads is never observable, so no pass needs an alias for them. The contents of a region are an SSA value
 of type `Contents(region)`, so memory needs no separate analysis.
 
 | Step | Contents |
@@ -772,9 +775,12 @@ rejects their incorrect variants, and the interpreter executes them.
 
 ## Incremental builds
 
-`build` stores the result of each stage by symbol, stage, and configuration.
-A stage whose inputs have an unchanged digest is skipped, and a stage whose
-output has an unchanged digest does not invalidate its consumers.
+The caller drives a build in batches. `Discovery.start` finds the units to examine,
+`next_request` names the code of the next batch, and `lower` compiles or stores each
+function of the batch and finds the units that it references. The caller drops the
+batch before it loads the next one. `compile_change` then needs nothing of the front
+end. No table of the program's code exists: a function is in memory while one job
+works on it, and in the artifact store otherwise.
 
 The key of a lowered unit is the digest of the unit, of the checked MIR of its
 enclosing function, and of the declarations that its lowering read. A key needs no
@@ -791,21 +797,26 @@ one. The digest of a type covers its type facts. The front end reports a type as
 changed when its facts change, also when only the type of a field was edited. The
 expansion of the MIR belongs to the front end and lists its own reads.
 
-A function is lowered together with its lambdas and tasks, from one elaboration.
-Discovery works in rounds. A round reads the stored records of its units, lowers
-the stale ones in parallel, and records the results in the order of the units. A
-round has at most 64 tasks. Each task lowers a chunk of functions with a cache of
-the types that it describes. The cache is a memo and does not change the
-dependencies that a function records, so the results do not depend on the schedule.
+A function is lowered together with its lambdas and tasks, from one elaboration. One
+job lowers a chunk of functions with a cache of the types that it describes. The
+cache is a memo and does not change the dependencies that a function records, so the
+results do not depend on the schedule.
 
-Lowering stores the body that `emission` returns. A release then
-works from the callees upwards. For each group of functions that call each other it
+In development the same job threads, optimizes, and generates each function, and
+stores only its machine code. In a release the job stores the lowered body. A walk
+from the callees upwards then visits each group of functions that call each other: it
 inlines the bodies that the callees offer, threads the result with the callees'
-footprints, and infers the group's own footprints. A recursive group is threaded a
-second time with them. The summary of a function is the body that it offers and its
-footprint. A caller depends on the summary and on nothing else, so an edit that
-leaves the summary unchanged does not thread the callers again. A development build
-threads each body by itself.
+footprints, and infers the footprints, escapes, and result ranges of the group. A
+recursive group is threaded a second time with its own footprints. The published
+relations of a function are these three and the body that it offers, with the
+relations of the functions that this body calls. A caller depends on the published
+relations of its callees and on nothing else, so an edit that leaves them unchanged
+does not visit the callers. At the end each function whose code or callees changed is
+optimized and generated by itself.
+
+A build that misses a stored body of an unchanged function reports `EvictedCode` and
+leaves the state as it was. The caller then builds with `Changes.Unknown`, which
+examines every unit and lowers what the store lacks.
 
 `stored_program` keeps what the next build needs in one file for each program:
 the linked program with its units and references, the placements with the
