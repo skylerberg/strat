@@ -148,8 +148,12 @@ A program that the C backend compiles and this one does not is a defect.
 - Where a type cannot say it, an invariant does, and the prover shows the
   other case unreachable. A crash that names a compiler bug marks a proof
   that is missing.
-- A program that has no machine code, such as one with a type too large for a
-  layout, gets a diagnostic from the front end.
+- The front end knows nothing of sizes, layouts, or limits of a target. A type
+  can have more elements than memory has bytes, by the length of an array.
+  Such a program compiles, and a function that needs a value of the type ends
+  as it does for any value that does not fit: the stack is exhausted.
+- The distance of a call is the linker's matter. It reaches a far target
+  through a stub.
 - Only the edges can fail: the store, and writing the image, when the disk or
   the system refuses.
 
