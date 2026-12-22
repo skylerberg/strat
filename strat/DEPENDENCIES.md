@@ -25,7 +25,7 @@ cannot introduce a dependency.
 | Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. |
 | Interfaces | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
 | Interfaces | Capability implementations | Each implementation publishes the head of its implementing type. |
-| Inference | References | The typed definition and its evidence refer to these declarations. |
+| Inference | Names | What the typed definition names, with its type arguments. See [Names](#names). |
 | Inference | Body lookups | A `provide` expression depends on the implementations for its type. Monitor checks depend on the capability and its methods. |
 | Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. |
 | Proof analysis | References and non-aborting calls | These direct graph edges support recursion, evaluation, cost and abort analysis. |
@@ -45,6 +45,32 @@ substitutions, patterns and places. Inference supplies the resulting
 references to the scheduler and passes them to lowering for publication.
 The evaluator receives the pattern constants from the same walk.
 Code generation supplies the inputs of each emitted fragment separately.
+
+## Names
+
+`list_names` in [definition_names](core/definition_names/definition_names.strat)
+lists what a checked definition names, written over its own type parameters:
+
+| Kind | Holds |
+|---|---|
+| Call, function value | The function and its arguments |
+| Constant | The constant |
+| Operation | The operation and its operand type |
+| Provide | The implementation, its capability and its arguments |
+| Foreign | The operation of the C library or another native library |
+| Type | A declared type of a local or an expression |
+| Mention | A declaration that the typed definition does not show, such as a capability method |
+
+A name belongs to the compiled code or only to contracts and proofs. A name
+inside a `reflect` holds the arms and the field loops around it. An arm binds
+the parts of the type as type parameters, and a loop over fields binds the type
+of the field as one, so the arguments of a name refer to them. The shape of a
+concrete type then selects the names without a look at the body.
+
+The database stores each name as an edge with a detail. An operation on a type
+parameter and a foreign operation have no declaration of their own, so their
+target is the definition itself. `reverse_dependency` leaves out the names of a
+definition for itself.
 
 ## Core
 
