@@ -11,10 +11,12 @@ use backend.runtime
 use backend.ssa
 use backend.structural
 use backend.translation
+use codegen.monomorphic
 use constant_value
 use core.identity
 use core.program
 use mir.mir
+use specialization
 use standard_library.libc
 use type_properties
 
@@ -32,13 +34,30 @@ type LoweredUnit(
   positions: List[SourcePosition],
 )
 
-fn find_body(mir_table: mir.MirTable, unit: CodeUnit) -> Option[view mir.Graph]
+public type CheckedBody(graph: view mir.CheckedGraph, expansion_dependencies: view List[identity.DefinitionId])
+
+let no_dependencies: List[identity.DefinitionId] = []
+
+public fn find_body(
+  definitions: program.Program.Typed,
+  type_facts: type_properties.Facts,
+  mir_table: mir.CheckedTable,
+  function: instances.FunctionInstance,
+) -> Option[CheckedBody]
   views mir_table
+  uses Panic, RunForever
 {
-  match unit {
-    Instance(Function(function) | Lambda(enclosing: function, ..)) => mir_table.find_body_graph(function.definition)
-    _ => None
+  let written = specialization.Instance(
+    definition: function.definition,
+    arguments: instances.to_core_arguments(function.arguments),
+  )
+  let key = monomorphic.erase_instance(definitions, type_facts, written)
+  let graph = mir_table.find_instance_body(key)?
+  let expansion_dependencies: view List[identity.DefinitionId] = match mir_table.instances.get(key) {
+    Some(expanded) => expanded.dependencies
+    None => no_dependencies
   }
+  Some(CheckedBody(graph, expansion_dependencies))
 }
 
 fn find_owner(instance: instances.Instance.Function | instances.Instance.Lambda) -> identity.DefinitionId {
@@ -90,23 +109,11 @@ fn lower_structure(
   instance: instances.Instance.Structural,
 ) -> Result[Option[LoweredUnit], Refusal] {
   let _ = mut typing.take_dependencies()
-  let described = mut typing.describe_structural(instance.operation, instance.subject).map_error(fn(error) {
-    Refusal.Typing(error.copy())
-  })?
+  let described = mut typing.describe_structural(instance).map_error(fn(error) { Refusal.Typing(error.copy()) })?
   let Some(structure) = described else {
     return Ok(None)
   }
-  let name = instances.symbol_of(instance)
-  let lowered = match instance.operation {
-    Hash => structural.lower_hash(
-      name,
-      structure.subject,
-      hash_writer: instances.symbol_of(representation.hash_writer),
-      native_pointer_width,
-    )
-    Drop | Copy | Equal | Compare =>
-      structural.lower_structural(name, instance.operation, structure.subject, native_pointer_width)
-  }
+  let lowered = structural.lower_structural(structure.definition, native_pointer_width)
   match own lowered {
     Ok(draft) => Ok(
       Some(
@@ -132,7 +139,7 @@ fn lower_glue(
     return Ok(structure.copy())
   }
   match glue.resolve_glue(definitions, mut typing, instance, system) {
-    Ok(resolved) => translate_resolved(resolved, owner: None)
+    Ok(resolved) => translate_resolved(resolved, owner: if instance is ProgramEntry(main) { Some(main) } else { None })
     Err(error) => Err(Refusal.Gluing(own error))
   }
 }
@@ -189,18 +196,23 @@ fn lower_function(
   definitions: program.Program.Typed,
   type_facts: type_properties.Facts,
   typing: mut representation.Types,
-  graph: mir.Graph,
+  graph: mir.CheckedGraph,
+  expansion_dependencies: List[identity.DefinitionId],
   instance: instances.Instance.Function | instances.Instance.Lambda,
   system: libc.System,
 ) -> Result[LoweredUnit, Refusal]
   uses Panic, RunForever
 {
   let elaborated = match elaboration.elaborate(definitions, type_facts, graph, instance) {
-    Ok(specialized) => own specialized
+    Ok(completed) => own completed
     Err(error) => return Err(Refusal.Elaborating(own error))
   }
-  match resolution.resolve(mut typing, elaborated.graph, elaborated.substitution, instance, system) {
-    Ok(resolved) => translate_resolved(resolved, owner: Some(find_owner(instance)))
+  match resolution.resolve(mut typing, elaborated.graph.graph(), elaborated.substitution, instance, system) {
+    Ok(resolved) => {
+      var unit = translate_resolved(resolved, owner: Some(find_owner(instance)))?
+      mut unit.dependencies.append_items(expansion_dependencies)
+      Ok(own unit)
+    }
     Err(error) => Err(Refusal.Resolving(own error))
   }
 }
@@ -208,7 +220,7 @@ fn lower_function(
 fn lower_unit(
   definitions: program.Program.Typed,
   type_facts: type_properties.Facts,
-  mir_table: mir.MirTable,
+  mir_table: mir.CheckedTable,
   constants: Map[identity.DefinitionId, constant_value.ConstantValue],
   typing: mut representation.Types,
   unit: CodeUnit,
@@ -236,9 +248,19 @@ fn lower_unit(
     EndBlocking => lower_program_function(mut typing, routines.ProgramFunction.EndBlocking)
     Instance(instance) => Ok(
       Some(match instance {
-        Function(..) | Lambda(..) => match find_body(mir_table, unit) {
-          Some(graph) => lower_function(definitions, type_facts, mut typing, graph, instance, system)?
-          None => return Err(Refusal.MissingBody(find_owner(instance)))
+        Function(function) | Lambda(enclosing: function, ..) => {
+          let Some(body) = find_body(definitions, type_facts, mir_table, function) else {
+            return Err(Refusal.MissingBody(function.definition))
+          }
+          lower_function(
+            definitions,
+            type_facts,
+            mut typing,
+            body.graph,
+            body.expansion_dependencies,
+            instance,
+            system,
+          )?
         }
         FunctionAdapter(..)
         | ProviderEntry(..)

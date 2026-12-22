@@ -43,18 +43,32 @@ stored. `translation` answers how the machine does it.
   memory that it reaches to `External`, and an access through an integer address
   is an access to `External`.
 - **An environment or provider is the first entry of `Body.parameters`.**
-- **`emission.Writer` is the only code that builds SSA.** `translation`,
-  `structural`, and `runtime` use it. No other package sees a
-  region, a contents value, or a block under construction.
+- **`emission.Writer` builds SSA for every function but the routines.**
+  `translation` and `structural` use it, and see no region, contents value, or
+  block under construction. `runtime` uses `ssa.Builder`, so `finish` does not
+  compare a routine with its signature. The tests of `runtime` do, through
+  `interpreter.run_checking_effects`.
 - **An access is described once.** An operation of the writer names the place
-  that it touches. `finish` partitions the places that were used into regions,
-  gives each region its contents along every path, and derives the function's
-  footprint. Nothing predicts an access before it is written. `relate` states
-  that two places can name the same memory, as for the sources of a loan.
+  that it touches. `finish` partitions the places that were used into regions
+  and gives each region its contents along every path. `relate` states that two
+  places can name the same memory, as for the sources of a loan.
+- **A call takes its effects from the callee's signature.** `Writer.call` takes
+  the callee, the arguments, and the places that each argument may point to, and
+  no effects. An effect through an argument without a place is an error.
+- **`finish` compares the body with its signature.** The two are written by
+  different code. An access through a parameter's own place must lie inside a
+  place whose declared access permits it, and otherwise `finish` returns
+  `UndeclaredEffect`.
+- **The comparison is incomplete.** For a pointer that the function loaded from
+  its own memory, `finish` knows only the region that it reaches. If the function
+  also put memory of its own into that region, an access counts as an access to
+  that memory, and an undeclared write to a parameter is not reported. `finish`
+  cannot detect a false signature that the body does not contradict, or a missing
+  `relate`. Only a run after the release passes finds those.
 - **`adopt` and `discard` move ownership.** After `adopt`, only the owner's place
   names the memory. `discard` ends memory that the function did not allocate.
 - **Only `finish` can fail.** It reports heap memory that is neither freed nor
-  reached from the result.
+  reached from the result, an effect without a place, and an undeclared effect.
 
 ### Rules of `body`
 
@@ -142,7 +156,7 @@ of type `Contents(region)`, so memory needs no separate analysis.
 | `Load` | Reads one contents value |
 | `Store`, `Copy` | Consumes the contents and defines the next |
 | `Allocate` | Defines the first contents of a fresh region |
-| `Adopt` | Moves contents to another region, when an owner stores an owned pointer |
+| `Adopt` | Consumes contents, defines contents of other regions, and emits no code. The memory that the consumed contents described belongs to the defined ones, as when an owner stores an owned pointer. |
 | `Free` | Consumes contents and defines none. The address is always that of an allocated block, so a caller tests the capacity of a buffer first. |
 | `Absent`, `Discard` | Defines or consumes contents and emits no code, so that paths agree where they join |
 | `AtomicLoad`, `AtomicUpdate`, `AtomicCompareExchange` | Consumes the contents and defines the next, with sequential consistency |
@@ -169,8 +183,8 @@ of type `Contents(region)`, so memory needs no separate analysis.
   merge memory of several owners, and a callee can free some of it. The call then
   lists the region under both `consumes` and `creates` and not under `writes`,
   because a step that only writes is dead when nothing reads the result.
-- **A function states a partial free the same way.** Its signature lists a region
-  that it frees in part under `consumes` and `creates`, for the same reason.
+- **A signature states a partial free as one access.** `FreePart` in a signature
+  becomes `consumes` and `creates` of the region in a call.
 - **Joining paths agree.** A block without a parameter for a region requires
   every predecessor to leave the same contents in it.
 - **Heap memory is freed or returned.** At a `Return`, the contents of memory
@@ -185,9 +199,16 @@ of type `Contents(region)`, so memory needs no separate analysis.
 - **Locks and tasks need no construct.** A lock creates the contents of the
   shared region and an unlock consumes them. Opening a task group consumes
   the contents that its tasks write, and the join creates them.
-- **Calls cross partitions by footprint.** A `Signature` states its footprint
-  over parameters. The caller expands it to its own regions with
-  `Partition.list_overlapping`, because the two partitions can differ.
+- **Calls cross partitions by signature.** A `Signature` states its effects and
+  aliases over parameters and results. `emission` replaces each parameter by the
+  places that the argument may point to, and expands them to the caller's regions
+  with `Partition.list_overlapping`, because the two partitions can differ.
+- **An effect is a permission.** A callee that may change its argument has an
+  effect of a read on static data, which never changes. A callee that consumes
+  static data is an error.
+- **Every drop writes `External`.** A drop can close a file handle, which is an
+  integer and names no memory. Without the effect, the call is dead and is
+  deleted.
 
 ## Choosing optimizations
 
@@ -284,6 +305,15 @@ are linear. The checker is tested for these properties and does not state them
 as postconditions. `Function.draft` does state that every reference is in
 range, so a pass can index a checked function without `Panic`.
 
+`ssa.check` cannot see that two regions name the same memory, because an
+address carries no region. Disjointness is a claim of the partition, and each
+pass that adds or relates regions must preserve it. The interpreter checks the
+claim as it runs: it records the region through which each byte is reached, and
+faults when another live region reaches it, when a callee reaches memory of a
+region that the call does not list, or when anything reaches memory whose
+contents a `Free` of another block consumed. `Adopt` and a call that changes or
+consumes a region end the record.
+
 ## Runtime
 
 The backend contains no C and no assembly source. The C runtime of `codegen`
@@ -371,9 +401,9 @@ A build costs work proportional to the change. Discovery starts at the changed
 instances and explores a reference only when no earlier build reached it, so an
 unchanged instance is neither read nor visited.
 
-A declared footprint comes from a signature. An inferred relation comes from a
-body. A development build uses only declared footprints, so an edit of a body
-recompiles the instances of that function and nothing else. A release build
+Declared effects come from a signature. An inferred footprint comes from a body
+and only narrows them. A development build uses only declared effects, so an
+edit of a body recompiles the instances of that function and nothing else. A release build
 also uses the four relations of `relations`. Each is stored separately, so a
 changed escape does not invalidate a consumer of a range.
 

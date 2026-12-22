@@ -7,6 +7,9 @@ public type Fault =
   | StaleContents(value: ssa.ValueId)
   | UndefinedValue(value: ssa.ValueId)
   | FalseClaim(value: ssa.ValueId)
+  | AliasedRegions(address: UInt64, first: ssa.RegionId, second: ssa.RegionId)
+  | AbandonedMemory(address: UInt64)
+  | UnlistedRegion(address: UInt64, region: ssa.RegionId)
   | UnwrittenAddress(address: UInt64)
   | UnallocatedAddress(address: UInt64)
   | ReadOnlyAddress(address: UInt64)
@@ -68,7 +71,7 @@ fn activate(
   for slot in function.slots {
     mut slots.push(mut memory.reserve(slot.bytes, slot.alignment, AllocationKind.Slot))
   }
-  var frame = Frame(words: [:], current: [:])
+  var frame = Frame(words: [:], current: [:], owners: Owners.empty())
   var next_argument: UInt64 = 0
   for parameter in function.blocks[0].parameters {
     if region_of(function, parameter) is Some(_) {
@@ -92,6 +95,12 @@ fn scalar_of(function: ssa.Draft, value: ssa.ValueId) -> Result[scalar.Scalar, F
   }
 }
 
+fn size_of(function: ssa.Draft, value: ssa.ValueId) -> Result[UInt64, Fault]
+  uses Panic
+{
+  Ok(scalar_of(function, value)?.bytes(scalar.PointerWidth.Bits64))
+}
+
 fn run_atomic(
   frame: mut Frame,
   function: ssa.Draft,
@@ -105,6 +114,7 @@ fn run_atomic(
   mut frame.replace_contents(function, contents)?
   let location = frame.word(address)?
   let previous = memory.load(meaning.word, location)?
+  mut frame.claim(function, memory, contents.input, location, count: meaning.word.bytes(scalar.PointerWidth.Bits64))?
   mut frame.words.insert(output, previous)
   Ok((location, previous))
 }
@@ -131,16 +141,23 @@ fn run_step(
     }
     Load(output, address, contents) => {
       let _ = frame.require_current(function, contents)?
-      mut frame.words.insert(output, memory.load(scalar_of(function, output)?, frame.word(address)?)?)
+      let location = frame.word(address)?
+      mut frame.words.insert(output, memory.load(scalar_of(function, output)?, location)?)
+      mut frame.claim(function, memory, contents, location, count: size_of(function, output)?)?
     }
     Store(address, value, contents) => {
       mut frame.replace_contents(function, contents)?
-      mut memory.store(scalar_of(function, value)?, frame.word(address)?, bits: frame.word(value)?)?
+      let location = frame.word(address)?
+      mut memory.store(scalar_of(function, value)?, location, bits: frame.word(value)?)?
+      mut frame.claim(function, memory, contents.input, location, count: size_of(function, value)?)?
     }
     Copy(target, source, bytes, contents, source_contents) => {
       let _ = frame.require_current(function, source_contents)?
       mut frame.replace_contents(function, contents)?
-      mut memory.move_bytes(frame.word(target)?, frame.word(source)?, count: frame.word(bytes)?)?
+      let count = frame.word(bytes)?
+      mut memory.move_bytes(frame.word(target)?, frame.word(source)?, count)?
+      mut frame.claim(function, memory, source_contents, frame.word(source)?, count)?
+      mut frame.claim(function, memory, contents.input, frame.word(target)?, count)?
     }
     Allocate(address, bytes, alignment, contents) => {
       let location = mut memory.allocate_aligned(frame.word(bytes)?, alignment)
@@ -148,15 +165,22 @@ fn run_step(
       mut frame.define_contents(function, contents)?
     }
     Free(address, contents) => {
-      mut frame.consume_contents(function, contents)?
+      for value in contents {
+        mut frame.discard_contents(function, value)?
+        if region_of(function, value) is Some(region) {
+          mut frame.owners.abandon(region)
+        }
+      }
       mut memory.free(frame.word(address)?)?
     }
-    Adopt(output, contents) => {
-      mut frame.consume_contents(function, [contents])?
-      mut frame.define_contents(function, output)?
+    Adopt(outputs, contents) => {
+      mut frame.consume_contents(function, contents)?
+      for output in outputs {
+        mut frame.define_contents(function, output)?
+      }
     }
     Absent(contents) => mut frame.define_contents(function, contents)?
-    Discard(contents) => mut frame.consume_contents(function, [contents])?
+    Discard(contents) => mut frame.discard_contents(function, contents)?
     AtomicLoad(output, address, contents) => {
       let _ = run_atomic(mut frame, function, mut memory, output, address, contents)?
     }
@@ -275,6 +299,23 @@ fn Stack.finish_call(
   mut self.activations[top].finish_call(function, memory, returned)
 }
 
+fn Stack.include_callee(
+  mut self,
+  functions: Map[symbol.Symbol, ssa.Draft],
+  touched: Owners,
+  memory: Memory,
+) -> Result[Unit, Fault]
+  uses Panic
+{
+  let top = self.activations.length() - 1
+  let caller = self.activations[top]
+  let function = functions[caller.symbol]
+  let Call(effects, ..) = function.blocks[caller.block.index].steps[caller.position].step else {
+    Panic.crash("the activation does not wait for a call")
+  }
+  mut self.activations[top].frame.include_callee(function, effects, touched, memory)
+}
+
 fn suspend(memory: mut Memory, suspension: own Suspension) -> UInt64
   uses Panic
 {
@@ -363,8 +404,10 @@ fn run_with(
         for slot in stack.activations[top].slots {
           mut memory.release_slot(slot)
         }
+        let touched = stack.activations[top].frame.owners.copy()
         mut stack.activations.truncate(top)
         if top > 0 {
+          mut stack.include_callee(functions, touched, memory)?
           mut stack.finish_call(functions, memory, returned: values)?
         } else if stack.belongs_to_host {
           return Ok(values.copy())

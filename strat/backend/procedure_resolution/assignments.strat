@@ -1,0 +1,155 @@
+use backend.instances
+use backend.procedure
+use backend.representation
+use core.types
+use mir.mir
+use standard_library.intrinsic
+
+fn resolve_operation(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  expression: intrinsic.ScalarExpression[mir.Operand, types.Type],
+  target: instances.Type,
+) -> Result[procedure.Operand, ResolutionError] {
+  if expression is Unary(operation: Discriminant, operand) {
+    let Use(place, ..) | Borrow(place, ..) = operand else {
+      return Err(ResolutionError.MismatchedOperands)
+    }
+    let located = locate(mut typing, scope, mut output, place)?
+    let sum = adapt(mut typing, mut output, located, strip_borrows(located.type))?
+    return mut output.define(procedure.Definition.Discriminant(sum.place.copy()), word_layout)
+  }
+  let first = read_scalar(mut typing, scope, mut output, expression.element(0))?
+  match expression {
+    Unary(operation, ..) => resolve_unary(mut output, operation, first, target: kind_of(target)?)
+    Binary(operation, right, ..) => {
+      let second = read_scalar(mut typing, scope, mut output, right)?
+      resolve_binary(mut output, operation, left: first, right: second)
+    }
+    Fits(target: fitted, ..) => {
+      let kind = kind_of(scope.instantiate(mut typing, fitted)?)?
+      resolve_fits(mut output, first, target: kind)
+    }
+    FusedMultiplyAdd(multiplier, addend, ..) => {
+      let second = read_scalar(mut typing, scope, mut output, multiplier)?
+      let third = read_scalar(mut typing, scope, mut output, addend)?
+      resolve_fused_multiply_add(mut output, value: first, multiplier: second, addend: third)
+    }
+  }
+}
+
+fn resolve_fields(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  type: instances.Type,
+  variant: Option[UInt64],
+  fields: List[mir.ConstructField],
+) -> Result[List[FieldValue], ResolutionError] {
+  let members = accept_type(mut typing.list_members(type, variant))?
+  var values: List[FieldValue] = []
+  for field in fields {
+    let member = members.fields.get(field.field.index).ok_or(ResolutionError.MismatchedType)?
+    let value = consume_operand(mut typing, scope, mut output, field.value, member.type)?
+    mut values.push(FieldValue(index: field.field.index, own value))
+  }
+  Ok(own values)
+}
+
+fn resolve_record(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  type: instances.Type,
+  fields: List[mir.ConstructField],
+) -> Result[procedure.Operand, ResolutionError] {
+  let values = resolve_fields(mut typing, scope, mut output, type, variant: None, fields)?
+  construct_record(mut output, accept_type(mut typing.lay_out(type))?, own values)
+}
+
+fn number_fields(elements: List[mir.Operand]) -> List[mir.ConstructField] {
+  var fields: List[mir.ConstructField] = []
+  for index, element in elements.enumerate() {
+    mut fields.push(mir.ConstructField(field: types.FieldIndex(index), value: element.copy()))
+  }
+  fields
+}
+
+fn resolve_value(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  type: instances.Type,
+  value: mir.Rvalue,
+) -> Result[procedure.Operand, ResolutionError] {
+  match value {
+    Operand(operand) | ToView(value: operand) => consume_operand(mut typing, scope, mut output, operand, type)
+    Operation(expression) => resolve_operation(mut typing, scope, mut output, expression, type)
+    Compare(comparison, left, right) => {
+      let first = read_scalar(mut typing, scope, mut output, left)?
+      let second = read_scalar(mut typing, scope, mut output, right)?
+      resolve_comparison(mut output, comparison, left: first, right: second)
+    }
+    Not(operand) => {
+      let condition = read_condition(mut typing, scope, mut output, operand)?
+      mut output.negate_truth(condition)
+    }
+    Construct(variant: Some(chosen), fields, ..) => {
+      let values = resolve_fields(mut typing, scope, mut output, type, Some(chosen.index), fields)?
+      construct_variant(mut typing, mut output, type, chosen.index, own values)
+    }
+    Construct(variant: None, fields, ..) => resolve_record(mut typing, scope, mut output, type, fields)
+    Tuple(elements) => resolve_record(mut typing, scope, mut output, type, number_fields(elements))
+    Array(elements) => {
+      let Array(element, ..) = type else {
+        return Err(ResolutionError.MismatchedType)
+      }
+      var operands: List[procedure.Operand] = []
+      for held in elements {
+        mut operands.push(consume_operand(mut typing, scope, mut output, held, element)?)
+      }
+      construct_array(mut output, accept_type(mut typing.lay_out(type))?, own operands)
+    }
+    Copy(operand) => {
+      if accept_type(mut typing.describe(type))?.needs_drop {
+        return Err(ResolutionError.Unhandled(Construct.OperationCall))
+      }
+      consume_operand(mut typing, scope, mut output, operand, type)
+    }
+    FunctionValue(..) | Lambda(..) => Err(ResolutionError.Unhandled(Construct.Closure))
+  }
+}
+
+fn resolve_statement(
+  typing: mut representation.Types,
+  scope: Scope,
+  output: mut Output,
+  statement: mir.GraphStatement,
+) -> Result[Unit, ResolutionError] {
+  match statement.kind {
+    Basic(Assign(target, value, ..)) => {
+      let located = locate(mut typing, scope, mut output, target)?
+      let assigned = resolve_value(mut typing, scope, mut output, located.type, value)?
+      if located.place.layout().size == 0 {
+        return Ok(Unit)
+      }
+      mut output.store(located.place, own assigned)
+    }
+    Basic(Live(_) | Dead(_) | LoanStart(..) | LoanEnd(_)) | ProofWrite(..) => Ok(Unit)
+    Basic(Call(destination, call)) => {
+      let target: Option[Located] = match destination {
+        Some(place) => Some(locate(mut typing, scope, mut output, place)?)
+        None => None
+      }
+      resolve_call(mut typing, scope, mut output, call, target)
+    }
+    Basic(Assert(condition, message)) => {
+      let holds = read_condition(mut typing, scope, mut output, condition)?
+      resolve_assertion(mut output, holds, message)
+    }
+    Basic(Echo(operand)) => resolve_echo(mut typing, scope, mut output, operand)
+    Basic(Bind(..)) | Drop(_) | DropVariantStorage(..) => Err(ResolutionError.Unhandled(Construct.OperationCall))
+    ProvideStart(..) | ProvideEnd => Err(ResolutionError.Unhandled(Construct.Closure))
+  }
+}

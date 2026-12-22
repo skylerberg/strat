@@ -5,10 +5,10 @@ fn import_values(
   callee: ssa.Draft,
   arguments: List[ssa.ValueId],
   first_slot: UInt64,
-) -> Option[ssa.Renaming] {
+) -> Result[ssa.Renaming, InlineFailure] {
   let parameters = list_scalar_parameters(callee)
   if parameters.length() != arguments.length() {
-    return None
+    return Err(InlineFailure.MalformedCall)
   }
   var renaming = ssa.Renaming.empty()
   for parameter, argument in parameters.zip(arguments) {
@@ -20,13 +20,16 @@ fn import_values(
       continue
     }
     let imported = match value {
-      Computed(SlotAddress(slot)) =>
-        ssa.Value.Computed(ssa.Operation.SlotAddress(ssa.SlotId(index: first_slot.checked_add(slot.index)?)))
+      Computed(SlotAddress(slot)) => ssa.Value.Computed(
+        ssa.Operation.SlotAddress(
+          ssa.SlotId(index: first_slot.checked_add(slot.index).ok_or(InlineFailure.IndexOverflow)?),
+        ),
+      )
       _ => ssa.rename_value(value, rename: fn(operand) { renaming.rename(operand) })
     }
     mut renaming.insert(identifier, define_value(mut values, own imported))
   }
-  Some(own renaming)
+  Ok(own renaming)
 }
 
 type Continuation(
@@ -39,31 +42,38 @@ type Continuation(
 fn leave_body(
   continuation: Continuation,
   returned_values: own List[ssa.ValueId],
+  exchanges: List[List[ssa.RegionId]],
   steps: mut List[ssa.LocatedStep],
-  chain: ContentsChain,
-) -> Option[ssa.Terminator] {
+  values: mut List[ssa.Value],
+  chain: mut ContentsChain,
+) -> Result[ssa.Terminator, InlineFailure] {
   if returned_values.length() != continuation.results.length() {
-    return None
+    return Err(InlineFailure.MalformedCall)
+  }
+  for exchanged in exchanges {
+    if mut chain.exchange(mut values, exchanged, leaving: continuation.returned) is Some(step) {
+      mut steps.push(ssa.LocatedStep(step: step.copy(), origins: []))
+    }
   }
   var arguments = own returned_values
   mut arguments.append(chain.pass(continuation.returned)?)
   for region in continuation.ended {
-    if chain.read(region) is Some(contents) {
+    if chain.read(region) is Ok(contents) {
       mut steps.push(ssa.LocatedStep(step: ssa.Step.Discard(contents), origins: []))
     }
   }
-  Some(ssa.Terminator.Jump(ssa.Edge(target: continuation.block, own arguments)))
+  Ok(ssa.Terminator.Jump(ssa.Edge(target: continuation.block, own arguments)))
 }
 
 fn agree_on_entry(
   entries: mut Map[ssa.BlockId, List[ssa.RegionId]],
   target: ssa.BlockId,
   chain: ContentsChain,
-) -> Option[List[ssa.ValueId]] {
+) -> Result[List[ssa.ValueId], InlineFailure] {
   let leaving = chain.list_threaded_regions()
   let entering = mut entries.get_or_insert(target, default: leaving.copy())
   if entering.length() != leaving.length() {
-    return None
+    return Err(InlineFailure.MismatchedLiveIns)
   }
   chain.pass(entering)
 }
@@ -75,7 +85,7 @@ fn translate_edge(
   renaming: ssa.Renaming,
   entries: mut Map[ssa.BlockId, List[ssa.RegionId]],
   chain: ContentsChain,
-) -> Option[ssa.Edge] {
+) -> Result[ssa.Edge, InlineFailure] {
   var arguments: List[ssa.ValueId] = []
   for argument in edge.arguments {
     if ssa.find_region(callee.values, argument) is None {
@@ -83,7 +93,12 @@ fn translate_edge(
     }
   }
   mut arguments.append(agree_on_entry(mut entries, edge.target, chain)?)
-  Some(ssa.Edge(target: ssa.BlockId(index: host.index.checked_add(edge.target.index)?), own arguments))
+  Ok(
+    ssa.Edge(
+      target: ssa.BlockId(index: host.index.checked_add(edge.target.index).ok_or(InlineFailure.IndexOverflow)?),
+      own arguments,
+    ),
+  )
 }
 
 fn translate_edges(
@@ -93,13 +108,13 @@ fn translate_edges(
   renaming: ssa.Renaming,
   entries: mut Map[ssa.BlockId, List[ssa.RegionId]],
   chain: ContentsChain,
-) -> Option[ssa.Terminator] {
+) -> Result[ssa.Terminator, InlineFailure] {
   match terminator {
-    Jump(edge) => Some(ssa.Terminator.Jump(translate_edge(callee, edge, host, renaming, mut entries, chain)?))
+    Jump(edge) => Ok(ssa.Terminator.Jump(translate_edge(callee, edge, host, renaming, mut entries, chain)?))
     Branch(condition, yes, no) => {
       let translated_yes = translate_edge(callee, yes, host, renaming, mut entries, chain)?
       let translated_no = translate_edge(callee, no, host, renaming, mut entries, chain)?
-      Some(ssa.Terminator.Branch(condition: renaming.rename(condition), yes: own translated_yes, no: own translated_no))
+      Ok(ssa.Terminator.Branch(condition: renaming.rename(condition), yes: own translated_yes, no: own translated_no))
     }
     Switch(value, cases, otherwise) => {
       var translated: List[ssa.SwitchCase] = []
@@ -112,7 +127,7 @@ fn translate_edges(
         )
       }
       let translated_otherwise = translate_edge(callee, otherwise, host, renaming, mut entries, chain)?
-      Some(
+      Ok(
         ssa.Terminator.Switch(
           value: renaming.rename(value),
           cases: own translated,
@@ -120,7 +135,7 @@ fn translate_edges(
         ),
       )
     }
-    Return(..) | Unreachable(_) => None
+    Return(..) | Unreachable(_) => Err(InlineFailure.MalformedCall)
   }
 }
 
@@ -158,7 +173,7 @@ fn translate_blocks(
   untouched_external: List[ssa.ValueId],
   call_origins: List[ssa.Origin],
   values: mut List[ssa.Value],
-) -> Option[List[ssa.Block]] {
+) -> Result[List[ssa.Block], InlineFailure] {
   var chain = own entry_chain
   var entries: Map[ssa.BlockId, List[ssa.RegionId]] = [:]
   var translated: List[ssa.Block] = []
@@ -170,7 +185,7 @@ fn translate_blocks(
           mut parameters.push(renaming.rename(parameter))
         }
       }
-      let entering = entries.get(ssa.BlockId(index))?
+      let entering = entries.get(ssa.BlockId(index)).copy().ok_or(InlineFailure.MalformedCall)?
       chain = chain.enter(mut values, entering)
       mut parameters.append(chain.pass(entering)?)
     }
@@ -197,7 +212,7 @@ fn translate_blocks(
     let terminator = match block.terminator {
       Return(values: returned, ..) => {
         let renamed = returned.map(fn(value) { renaming.rename(value) })
-        leave_body(continuation, own renamed, mut steps, chain)?
+        leave_body(continuation, own renamed, correspondence.exchanges, mut steps, mut values, mut chain)?
       }
       Unreachable(_) => {
         var contents = list_external(correspondence.regions, chain)
@@ -208,7 +223,7 @@ fn translate_blocks(
     }
     mut translated.push(ssa.Block(own parameters, own steps, own terminator))
   }
-  Some(own translated)
+  Ok(own translated)
 }
 
 fn turn_into_parameters(values: mut List[ssa.Value], outputs: List[ssa.ValueId]) {
@@ -271,11 +286,15 @@ fn assemble_blocks(
   Some(own blocks)
 }
 
-fn splice_call(caller: ssa.Draft, site: CallSite, callee: ssa.Draft) -> Option[ssa.Draft] {
-  let host = caller.blocks.get(site.block)?
-  let located = host.steps.get(site.position)?
+fn splice_call(caller: ssa.Draft, site: CallSite, callee: ssa.Draft) -> Result[ssa.Draft, InlineFailure] {
+  let Some(host) = caller.blocks.get(site.block) else {
+    return Err(InlineFailure.MalformedCall)
+  }
+  let Some(located) = host.steps.get(site.position) else {
+    return Err(InlineFailure.MalformedCall)
+  }
   let Call(arguments, results, effects, ..) = located.step else {
-    return None
+    return Err(InlineFailure.MalformedCall)
   }
   let boundary = describe_boundary(caller.values, effects)?
   let current = find_contents_before(caller, ssa.map_predecessors(caller.blocks), site)
@@ -286,7 +305,7 @@ fn splice_call(caller: ssa.Draft, site: CallSite, callee: ssa.Draft) -> Option[s
   mut changed.append_items(effects.creates)
   var returned: List[ssa.RegionId] = []
   for contents in changed {
-    mut returned.push(ssa.find_region(caller.values, contents)?)
+    mut returned.push(ssa.find_region(caller.values, contents).ok_or(InlineFailure.MalformedCall)?)
   }
   var ended: List[ssa.RegionId] = []
   for region in boundary.entering.keys() {
@@ -296,7 +315,7 @@ fn splice_call(caller: ssa.Draft, site: CallSite, callee: ssa.Draft) -> Option[s
   }
   mut ended.append_items(correspondence.fresh)
   let continuation = Continuation(
-    block: ssa.BlockId(index: site.block.checked_add(callee.blocks.length())?),
+    block: ssa.BlockId(index: site.block.checked_add(callee.blocks.length()).ok_or(InlineFailure.IndexOverflow)?),
     results: results.copy(),
     own returned,
     own ended,
@@ -317,12 +336,12 @@ fn splice_call(caller: ssa.Draft, site: CallSite, callee: ssa.Draft) -> Option[s
     call_origins: located.origins,
     mut values,
   )?
-  let rest = host.steps.split_at(site.position).second.split_first()?.rest
+  let rest = host.steps[site.position + 1..]
   let resumed = continue_block(continuation, changed, rest, host.terminator, mut values)
-  let blocks = assemble_blocks(caller.blocks, site, body, own resumed)?
+  let blocks = assemble_blocks(caller.blocks, site, body, own resumed).ok_or(InlineFailure.MalformedCall)?
   var slots = caller.slots.copy()
   mut slots.append_items(callee.slots)
-  Some(
+  Ok(
     ssa.Draft(
       function: caller.function.copy(),
       own slots,
