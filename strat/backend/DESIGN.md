@@ -58,7 +58,10 @@ stored. `translation` answers how the machine does it.
 - **An inferred footprint narrows the declared effects.** `thread` takes the
   footprints of the callees. It cuts each declared effect down to the places that the
   callee's footprint names, in the callee's own names, and then replaces them by the
-  places of the arguments. An effect that ends or creates memory stays as declared,
+  places of the arguments. The access is the weaker of the declared and the inferred
+  one. A footprint records one access for a whole region, so a place that the callee
+  only reads is listed as written if the callee writes other memory of its region.
+  An effect that ends or creates memory stays as declared,
   except a partial free of a callee that frees nothing. No address is analyzed to
   find where an argument points.
 - **`finish` compares the body with its signature.** The two are written by
