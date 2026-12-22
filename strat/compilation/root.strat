@@ -4,7 +4,6 @@ use codegen.emit_c
 use codegen.lowered
 use codegen.monomorphic
 use codegen.optimization
-use compilation.code_loader
 use compilation.codegen_database
 use compilation.evaluation_pass
 use compilation.exhaustiveness
@@ -36,29 +35,12 @@ use standard.sqlite
 use standard_library.libc
 use support.profile
 use support.x86_64_level
-use type_properties
 use workspace
 
 public type CodeRequest =
   | Body(instance: specialization.Instance)
   | Operation(call: core.OperationCall)
   | Provider(implementation: identity.DefinitionId, arguments: List[types.Argument])
-
-fn CodeRequest.list_definitions(self) -> List[identity.DefinitionId] {
-  match self {
-    Body(instance) => {
-      var definitions = code_loader.list_argument_definitions(instance.arguments)
-      mut definitions.push(instance.definition)
-      definitions
-    }
-    Operation(call) => type_properties.list_named_definitions(call.subject)
-    Provider(implementation, arguments) => {
-      var definitions = code_loader.list_argument_definitions(arguments)
-      mut definitions.push(implementation)
-      definitions
-    }
-  }
-}
 
 fn CodeRequest.list_instances(self, definitions: program.Program) -> List[specialization.Instance]
   uses Panic, RunForever
@@ -96,25 +78,18 @@ public fn load_unknown_code(
   if evaluations.system != system {
     evaluations = Evaluations.empty(system)
   }
-  let named = requests.flat_map(fn(request) { request.list_definitions() }).sorted_unique()
-  workspace.load_root_definitions(mut store, session, named, mut core_definitions)?
+  workspace.ensure_program(mut store, session, mut core_definitions)?
   var requested = requests.flat_map(fn(request) { request.list_instances(core_definitions) })
   var loaded: Set[specialization.Instance] = []
   var definitions: List[identity.DefinitionId] = []
   var positioned: List[identity.DefinitionId] = []
   var todo_constants: Set[identity.DefinitionId] = []
   while !requested.is_empty() {
-    let reached = code_loader.load_unknown_instances(
-      mut core_definitions,
-      mut reached_table,
-      mut store,
-      session,
-      requested,
-      mut loaded,
-      is_known,
-    )?
+    let reached = lower_mir_closure(
+      core_definitions, mut reached_table, requested, mut loaded, for_evaluation: false, is_known,
+    )
     requested = codegen_database.evaluate_constants(
-      mut core_definitions,
+      core_definitions,
       mut reached_table,
       mut evaluations,
       mut store,
@@ -189,34 +164,27 @@ public fn load_run_closure(
   uses Panic, RunForever
 {
   var reached_table = own mir_table
-  var run_roots = codegen_database.load_run_roots(mut store, session, mut core_definitions, entries, includes_tests)?
+  workspace.ensure_program(mut store, session, mut core_definitions)?
+  var run_roots = codegen_database.list_run_roots(core_definitions, entries, includes_tests)
   if evaluations.system != system {
     evaluations = Evaluations.empty(system)
   }
   var visited: Set[specialization.Instance] = Set.with_capacity(run_roots.length())
   var position_targets: List[identity.DefinitionId] = []
-  var expanded_definitions: Set[identity.DefinitionId] = Set.with_capacity(run_roots.length())
   var todo_constants: Set[identity.DefinitionId] = []
   while !run_roots.is_empty() {
-    let reached = load_mir_closure(
-      mut core_definitions,
-      mut reached_table,
-      mut store, session, seeds: run_roots, seen_closure: mut visited,
-      mut expanded_definitions, for_evaluation: false,
-    )?
+    let reached = lower_mir_closure(
+      core_definitions, mut reached_table, run_roots, mut visited, for_evaluation: false, is_known: fn(_) { false },
+    )
     run_roots = codegen_database.evaluate_constants(
-      mut core_definitions, mut reached_table, mut evaluations,
+      core_definitions, mut reached_table, mut evaluations,
       mut store, session, reached, mut position_targets, mut todo_constants,
     )?
     mut position_targets.append(own reached)
   }
-  var position_sources = copy position_targets
-  mut position_sources.sort_unique()
-  workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, position_sources)?
-  var definitions: List[identity.DefinitionId] = []
-  for id in own expanded_definitions {
-    mut definitions.push(id)
-  }
+  mut position_targets.sort_unique()
+  workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, position_targets)?
+  let definitions = mut store.list_declaration_closure(position_targets, session.active_package_ids)?
   Ok(RunClosure.create(own definitions, own visited, own reached_table, own todo_constants))
 }
 
@@ -738,9 +706,8 @@ public fn lower_and_check(
 {
   var roots: List[identity.DefinitionId] = if proves { proof_database.list_prover_roots() } else { [] }
   if run is Some(target) {
-    mut roots.append(codegen_database.load_analysis_roots(
-      mut store, session, mut core_definitions, target.entries, target.includes_tests,
-    )?)
+    workspace.ensure_program(mut store, session, mut core_definitions)?
+    mut roots.append(codegen_database.list_analysis_roots(session, core_definitions, target.entries, target.includes_tests))
   }
   mut roots.append_items(workspace.synthesized_definitions)
   let work = mut store.pending_analysis(session.active_package_ids, session.checked_package_ids, roots)?
@@ -748,17 +715,13 @@ public fn lower_and_check(
   if !work.external.is_empty() {
     mut roots.append(own work.roots)
     mut roots.append_items(unchecked_ids)
-    let reachable = mut store.list_declaration_closure(roots, session.active_package_ids, includes_body_edges: true)?
+    let reachable = mut store.list_declaration_closure(roots, session.active_package_ids)?
     for id in reachable {
       if work.external.contains(id) { mut unchecked_ids.push(id) }
     }
   }
   if !unchecked_ids.is_empty() {
-    var expanded: Set[identity.DefinitionId] = []
-    workspace.load_reachable_definitions(
-      mut store, session, mut core_definitions,
-      mut expanded, seeds: unchecked_ids,
-    )?
+    workspace.ensure_program(mut store, session, mut core_definitions)?
     workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, unchecked_ids)?
   }
   var mir_table = mir.MirTable.default()
@@ -772,9 +735,9 @@ public fn lower_and_check(
     return Ok(Lowered(own mir_table, own ownership_facts, status: Ok(Unit), evaluations: Evaluations.empty(system)))
   }
 
-  let instantiations = instantiation_database.load_instantiations(mut store, session, mut core_definitions, unchecked_ids)?
+  let instantiations = instantiation_database.collect_instantiations(core_definitions, unchecked_ids)
   if instantiation_database.check_instantiation_cycles(
-    mut store, session, mut core_definitions, mut file_table,
+    mut store, session, core_definitions, mut file_table,
     instantiations, report_progress,
   )? is Some(diagnostics) {
     return Ok(Lowered(own mir_table, own ownership_facts, status: Err(own diagnostics), evaluations: Evaluations.empty(system)))
@@ -800,7 +763,7 @@ public fn lower_and_check(
 
   var evaluations = Evaluations.empty(system)
   let evaluation_dependencies, evaluation_diagnostics = evaluation_pass.evaluate_and_check_patterns(
-    mut file_table, mut core_definitions,
+    mut file_table, core_definitions,
     mut mir_table, unchecked_ids,
     mut store, session, mut evaluations,
     mut failed, report_progress,
@@ -839,49 +802,35 @@ public fn expand_instance(
   mut mir_table.instances.insert(copy instance, mir.ExpandedBody(own graph, own dependencies))
 }
 
-public fn load_mir_closure(
-  core_definitions: mut program.Program,
+public fn lower_mir_closure(
+  core_definitions: program.Program,
   mir_table: mut mir.MirTable,
-  store: mut database.Store,
-  session: workspace.DatabaseSession,
   seeds: List[specialization.Instance],
   seen_closure: mut Set[specialization.Instance],
-  expanded_definitions: mut Set[identity.DefinitionId],
   for_evaluation: Bool,
-) -> Result[List[identity.DefinitionId], sqlite.Error]
+  is_known: fn(specialization.Instance) -> Bool,
+) -> List[identity.DefinitionId]
   uses Panic, RunForever
 {
-  var signatures: List[identity.DefinitionId] = []
   var frontier = copy seeds
-  var position_targets: List[identity.DefinitionId] = []
+  var reached: List[identity.DefinitionId] = []
+  var is_requested = true
   while !frontier.is_empty() {
     var instances: List[specialization.Instance] = []
-    var wave_ids: List[identity.DefinitionId] = []
-    for reached in own frontier {
-      let instance = if for_evaluation { own reached } else {
-        specialization.canonicalize(core_definitions, reached)
+    for target in own frontier {
+      let instance = if for_evaluation { own target } else {
+        specialization.canonicalize(core_definitions, target)
       }
-      if mut seen_closure.insert_new(copy instance) {
-        mut wave_ids.push(instance.definition)
+      if (is_requested || !is_known(instance)) && mut seen_closure.insert_new(copy instance) {
+        mut reached.push(instance.definition)
         mut instances.push(own instance)
       }
     }
-    mut wave_ids.sort_unique()
-    workspace.load_reachable_definitions(
-      mut store, session, mut core_definitions,
-      mut expanded_definitions, seeds: wave_ids,
-    )?
-    mut position_targets.append_items(wave_ids)
-    frontier = mir_database.lower_instances(
-      core_definitions, mut mir_table, instances, for_evaluation, mut signatures,
-    )
+    is_requested = false
+    frontier = mir_database.lower_instances(core_definitions, mut mir_table, instances, for_evaluation)
   }
-  if !for_evaluation && !signatures.is_empty() {
-    mut signatures.sort_unique()
-    workspace.load_missing_definitions(mut store, session, signatures, mut core_definitions)?
-  }
-  mut position_targets.sort_unique()
-  Ok(own position_targets)
+  mut reached.sort_unique()
+  own reached
 }
 
 public type Lowered(
@@ -949,7 +898,7 @@ public fn prove(
     Err(error) => return Err(ProofFailure.Store(own error))
   }
 
-  if workspace.load_root_definitions(mut store, session, unproved_ids, mut core_definitions) is Err(error) {
+  if !unproved_ids.is_empty() && workspace.ensure_program(mut store, session, mut core_definitions) is Err(error) {
     return Err(ProofFailure.Store(own error))
   }
   mut unproved_ids.retain(fn(id) { includes(core_definitions, id) })
@@ -960,7 +909,7 @@ public fn prove(
   }
 
   let proof_closure = match proof_database.prepare_proof_closure_in_database(
-    mut core_definitions,
+    core_definitions,
     mut file_table,
     mut mir_table,
     own ownership_facts,
