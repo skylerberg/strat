@@ -440,12 +440,11 @@ These paths have no `end`: one that stops the program, and any path for a parame
 captured local, a drop flag, or a temporary that `description` adds. Their storage lasts as
 long as the function, which costs bytes and is never wrong.
 
-A slot that is no local of the graph states its lifetime where it is reserved.
-`Lifetime.Statement` is for a value that one statement builds in memory and consumes:
-`Writer.end_statement` ends it. `Lifetime.Function` is for what outlives the statement: an
-environment, a record of evidence, the storage of a parameter, the element that the head
-of a loop pulls, and the header of a range that `locate` builds. `Lifetime.Local` is for a
-local, which `end` names.
+A slot that is no local of the graph is reserved for the statement or for the function.
+`Writer.end_statement` ends what `Writer.reserve_for_statement` reserved, and only
+`values.build_value` calls that. Every other slot outlives the statement: an environment, a
+record of evidence, the storage of a parameter, the element that the head of a loop pulls,
+the header of a range that `locate` writes, and the words that a C call fills.
 
 **A value that a statement built is not a location.** A statement consumes a value, but a
 caller can keep a location: `Bind` stores the one that `locate` returns. The types keep
