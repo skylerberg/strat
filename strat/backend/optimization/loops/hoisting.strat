@@ -1,5 +1,7 @@
 use backend.optimization.addresses
+use backend.scalar
 use backend.ssa
+use standard.numbers.integers
 
 type Placement(block: ssa.BlockId, contents: ssa.ValueId)
 
@@ -8,9 +10,143 @@ type Overwrites(
   stored: Map[ssa.ValueId, addresses.Access],
 )
 
-fn find_overwrites(function: ssa.Function) -> Overwrites {
+type KnownDereferenceable(block: ssa.BlockId, address: addresses.Address, bytes: UInt64)
+
+type KnownLoad(block: ssa.BlockId, address: addresses.Address, contents: ssa.ValueId, bytes: UInt64)
+
+type LoadSafety(
+  dereferenceable: Map[ssa.ValueId, List[KnownDereferenceable]],
+  loads: Map[ssa.ValueId, List[KnownLoad]],
+)
+
+fn find_load_safety(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address]) -> LoadSafety {
+  var dereferenceable: Map[ssa.ValueId, List[KnownDereferenceable]] = [:]
+  var loads: Map[ssa.ValueId, List[KnownLoad]] = [:]
+  for index, block in draft.blocks.enumerate() {
+    let home = ssa.BlockId(index)
+    for step in block.steps {
+      match step {
+        Refine(output, claim: Dereferenceable(bytes), ..) => {
+          let address = addresses.locate(draft.values, refined, output)
+          mut dereferenceable
+            .get_or_insert(address.root, default: [])
+            .push(KnownDereferenceable(block: home, own address, bytes))
+        }
+        Load(output, address, contents) if ssa.find_scalar_type(draft.values, output) is Some(type) => {
+          let located = addresses.locate(draft.values, refined, address)
+          let bytes = type.bytes(scalar.PointerWidth.Bits64)
+          mut loads
+            .get_or_insert(located.root, default: [])
+            .push(KnownLoad(block: home, address: own located, contents, bytes))
+        }
+        _ => {}
+      }
+    }
+  }
+  LoadSafety(own dereferenceable, own loads)
+}
+
+fn covers_access(claimed: addresses.Address, bytes: UInt64, access: addresses.Access) -> Bool {
+  if access.address.root != claimed.root || access.address.indices != claimed.indices {
+    return false
+  }
+  if access.address.offset < claimed.offset {
+    return false
+  }
+  let relative = access.address.offset - claimed.offset
+  integers.checked_add(relative, access.largest_size()) is Some(end) && end <= bytes
+}
+
+fn LoadSafety.is_dereferenceable_at(
+  self,
+  dominators: ssa.Dominators,
+  access: addresses.Access,
+  contents: ssa.ValueId,
+  target: ssa.BlockId,
+) -> Bool
+  requires target.index < dominators.block_count()
+{
+  if self.dereferenceable.get(access.address.root) is Some(claims) {
+    for claim in claims {
+      if dominators.dominates(claim.block, block: target) && covers_access(claim.address, claim.bytes, access) {
+        return true
+      }
+    }
+  }
+  if self.loads.get(access.address.root) is Some(known_loads) {
+    for known in known_loads {
+      if known.contents == contents
+        && dominators.dominates(known.block, block: target)
+        && covers_access(known.address, known.bytes, access)
+      {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn has_diverging_call(draft: ssa.Draft, block: ssa.Block) -> Bool {
+  block.steps.any(fn(step) {
+    step is Call(callee, ..) && (!draft.header.knows(callee) || draft.header.signature(callee).outcome() is Diverges)
+  })
+}
+
+fn is_guaranteed_to_reach(draft: ssa.Draft, start: ssa.BlockId, goal: ssa.BlockId) -> Bool
+  requires start.index < draft.blocks.length() && goal.index < draft.blocks.length()
+{
+  if start == goal {
+    return true
+  }
+  let count = draft.blocks.length()
+  var reachable = List.filled(false, count)
+  reachable[start.index] = true
+  for index in start.index..count
+    invariant reachable.length() == count
+  {
+    if !reachable[index] || index == goal.index {
+      continue
+    }
+    let current = draft.blocks[index]
+    if index != start.index && has_diverging_call(draft, current) {
+      return false
+    }
+    let edges = current.terminator.edges()
+    if edges.is_empty() {
+      return false
+    }
+    for edge in edges
+      invariant reachable.length() == count
+    {
+      if edge.target == goal {
+        continue
+      }
+      if edge.target.index <= index || edge.target.index >= count {
+        return false
+      }
+      reachable[edge.target.index] = true
+    }
+  }
+  true
+}
+
+fn is_safe_to_hoist(
+  function: ssa.Function,
+  safety: LoadSafety,
+  access: addresses.Access,
+  contents: ssa.ValueId,
+  target: ssa.BlockId,
+  source: ssa.BlockId,
+) -> Bool
+  requires target.index < function.draft().blocks.length()
+  requires source.index < function.draft().blocks.length()
+{
+  safety.is_dereferenceable_at(function.dominators(), access, contents, target)
+    || is_guaranteed_to_reach(function.draft(), start: target, goal: source)
+}
+
+fn find_overwrites(function: ssa.Function, refined: Map[ssa.ValueId, addresses.Address]) -> Overwrites {
   let draft = function.draft()
-  let refined = addresses.locate_refinements(draft)
   var sources: Map[ssa.RegionId, Map[ssa.ValueId, List[ssa.ValueId]]] = [:]
   var stored: Map[ssa.ValueId, addresses.Access] = [:]
   for parameter, incoming in ssa.map_incoming_arguments(draft.blocks) {
@@ -127,15 +263,21 @@ fn find_loop_entrance(
 }
 
 fn choose_shallowest_dominator(
-  dominators: ssa.Dominators,
+  function: ssa.Function,
+  safety: LoadSafety,
   depths: List[UInt64],
+  access: addresses.Access,
+  contents: ssa.ValueId,
+  source: ssa.BlockId,
   block: ssa.BlockId,
   limit: ssa.BlockId,
 ) -> ssa.BlockId
-  requires block.index < dominators.block_count()
-  requires depths.length() == dominators.block_count()
+  requires block.index < function.draft().blocks.length()
+  requires source.index < function.draft().blocks.length()
+  requires depths.length() == function.draft().blocks.length()
   ensures result.index <= block.index
 {
+  let dominators = function.dominators()
   var shallowest = block
   var candidate = block
   while candidate.index > limit.index
@@ -143,7 +285,9 @@ fn choose_shallowest_dominator(
     decreases candidate.index
   {
     candidate = dominators.immediate_dominator(candidate)
-    if depths[candidate.index] < depths[shallowest.index] {
+    if depths[candidate.index] < depths[shallowest.index]
+      && is_safe_to_hoist(function, safety, access, contents, target: candidate, source)
+    {
       shallowest = candidate
     }
   }
@@ -153,15 +297,18 @@ fn choose_shallowest_dominator(
 fn place_load(
   function: ssa.Function,
   overwrites: Overwrites,
+  safety: LoadSafety,
   loops: Loops,
   repeated: mut Map[ssa.ValueId, RepeatedStores],
   homes: mut Homes,
   access: addresses.Access,
   address_home: ssa.BlockId,
   region: ssa.RegionId,
+  source: ssa.BlockId,
   current: Placement,
 ) -> Placement
   requires current.block.index < function.draft().blocks.length()
+  requires source.index < function.draft().blocks.length()
   requires loops.nest.depths().length() == function.draft().blocks.length()
   ensures result.block.index <= current.block.index
   decreases current.block.index
@@ -172,7 +319,16 @@ fn place_load(
   }
   let limit = if contents_home.index > address_home.index { contents_home } else { address_home }
   let moved = Placement(
-    block: choose_shallowest_dominator(function.dominators(), loops.nest.depths(), current.block, limit),
+    block: choose_shallowest_dominator(
+      function,
+      safety,
+      loops.nest.depths(),
+      access,
+      current.contents,
+      source,
+      current.block,
+      limit,
+    ),
     contents: current.contents,
   )
   let earlier = overwrites.skip_stores(access, contents: current.contents, region)
@@ -186,16 +342,20 @@ fn place_load(
     region,
     user: current.block,
   ) {
-    Some(entrance) if address_home.index <= entrance.block.index && entrance.block.index < current.block.index =>
+    Some(entrance) if address_home.index <= entrance.block.index
+      && entrance.block.index < current.block.index
+      && is_safe_to_hoist(function, safety, access, contents: entrance.argument, target: entrance.block, source) =>
       place_load(
         function,
         overwrites,
+        safety,
         loops,
         mut repeated,
         mut homes,
         access,
         address_home,
         region,
+        source,
         current: Placement(block: entrance.block, contents: entrance.argument),
       )
     _ => moved
