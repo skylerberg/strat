@@ -388,9 +388,14 @@ quantifiers stay out of the context of every other proof.
 `computed_values_follow_their_operands` states that a computed value is available
 no earlier than its operands, and `definitions_are_homes` that the home of a
 parameter is the start of its block and the home of an output the point after its
-step. The order of homes is transitive. A computed value
-that nothing uses can have no home. The checker is tested for the other
-properties and does not state them as postconditions.
+step. The order of homes is transitive. `edges_follow_the_dominator_tree` states
+that the immediate dominator of an edge's target dominates its source. A computed value
+that nothing uses can have no home. `blocks_are_typed`,
+`computed_values_are_typed`, and `entry_takes_the_parameters` state that types
+match: every operand of `Step.operands` is a scalar, every contents operand names
+a region, and the arguments of an edge, a call, and a `Return` agree in number and
+type with what receives them. The checker is tested for guarded operands and the
+linearity of contents, and does not state them as postconditions.
 
 `ssa.check` cannot see that two regions name the same memory, because an
 address carries no region. Disjointness is a claim of the partition, and each
