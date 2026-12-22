@@ -1,219 +1,225 @@
+use backend.emission
 use backend.foreign
 use backend.layout
-use backend.procedure
+use backend.meaning
+use backend.numbers
 use backend.routines
 use backend.scalar
+use backend.ssa
+use backend.symbol
+use backend.values
 use standard_library.libc
-
-type ResultSource =
-  | Nothing
-  | Returned
-  | Referent(scalar: scalar.Scalar)
-  | ViewedText(is_present: procedure.Place)
-  | CopiedText
-  | CopiedBytes(measuring: foreign.Function)
-
-fn describe_result(output: own foreign.CallOutput[procedure.Place], callee: foreign.Function) -> ResultSource {
-  match own output {
-    Nothing | Never => ResultSource.Nothing
-    Returned(..) => ResultSource.Returned
-    Dereferenced(type) => ResultSource.Referent(type)
-    ViewedText(is_present, ..) => ResultSource.ViewedText(is_present)
-    CopiedText => ResultSource.CopiedText
-    CopiedBytes(length) => ResultSource.CopiedBytes(foreign.measure_call(callee, length))
-  }
-}
 
 fn invoke_until_uninterrupted(
   layouts: layout.Layouts,
-  writer: mut procedure.Writer,
-  call: own procedure.Call,
-  interruption: own foreign.Interruption,
-  site: procedure.SiteId,
-) -> Result[procedure.Operand, ExpansionError] {
-  let enclosing = writer.innermost()
-  let opened = mut writer.open_loop(parent: enclosing)
-  let after = mut writer.reserve(enclosing)
-  let attempt = opened.head.id()
-  accept(mut writer.continue_at(layouts, procedure.Terminator.Jump(attempt), own opened.head))?
-  let outcome = invoke(layouts, mut writer, own call)?
-  let Some(Integer(width)) = scalar_of(outcome) else {
-    return Err(ExpansionError.MismatchedResult)
+  writer: mut emission.Writer,
+  interruption: foreign.Interruption,
+  origin: ssa.Origin,
+  attempt: fn(mut emission.Writer) -> Result[values.Value, values.ValueError],
+) -> Result[values.Value, values.ValueError] {
+  let entry = mut writer.start_loop([], types: [])
+  let outcome = attempt(mut writer)?
+  let returned = copy read_scalar(outcome)?
+  let Integer(width) = returned.type else {
+    return Err(values.ValueError.MismatchedValue)
   }
-  let location = call_import(layouts, mut writer, own interruption.errno, [], site)?
-  let code = copy_of(accept(mut writer.follow(layouts, location, int_layout))?)
-  let interrupted = constant(int, bits: interruption.code)
-  let is_interruption = is_equal(layouts, mut writer, scalar.Width.Bits32, left: code, right: interrupted)?
-  let signed = scalar.IntegerType(signedness: scalar.Signedness.Signed, width)
-  let zero = constant(scalar.Scalar.Integer(width), bits: 0)
-  let has_failed = is_less(layouts, mut writer, signed, left: outcome, right: zero)?
-  let repeats = select(layouts, mut writer, byte_layout, has_failed, yes: is_interruption, no: decide(false))?
-  let choice = procedure.Terminator.Branch(condition: repeats, yes: attempt, no: after.id())
-  accept(mut writer.continue_at(layouts, own choice, own after))?
-  Ok(outcome)
+  let zero = numbers.make_integer(mut writer, width, bits: 0)
+  let is_less = meaning.IntegerComparison.Less(scalar.Signedness.Signed)
+  let has_failed = numbers.compare_integers(mut writer, is_less, width, left: returned.held.value, right: zero)
+  let failed = mut writer.branch(has_failed)
+  mut writer.resume(failed.yes)
+  let address = call_import(layouts, mut writer, copy interruption.errno, [], origin)?
+  let code = read_scalar(address)?.held.follow()?.load(mut writer, int)?
+  let interrupted = numbers.make_constant(mut writer, int, bits: interruption.code)
+  let equal = meaning.IntegerComparison.Equal
+  let repeats = numbers.compare_integers(mut writer, equal, scalar.Width.Bits32, left: code.value, right: interrupted)
+  let arms = mut writer.branch(repeats)
+  mut writer.resume(arms.yes)
+  mut writer.repeat(entry.loop, [])
+  mut writer.resume(arms.no)
+  let reported = writer.leave([])
+  mut writer.resume(failed.no)
+  let _ = mut writer.join([own reported, writer.leave([])], types: [])
+  Ok(own outcome)
 }
 
-type MeasuredBytes(start: procedure.Operand, length: procedure.Operand, is_present: procedure.Operand)
+type MeasuredBytes(text: Text, is_present: ssa.ValueId)
 
-fn choose_bytes(
-  layouts: layout.Layouts,
-  writer: mut procedure.Writer,
-  presence: procedure.Operand,
-  bytes: procedure.Operand,
-) -> Result[procedure.Operand, ExpansionError] {
-  let empty = header_field(mut writer, view_text(layouts, mut writer, "")?, procedure.HeaderField.Address, raw_layout)?
-  select(layouts, mut writer, raw_layout, condition: presence, yes: bytes, no: empty)
+fn choose_start(
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  presence: ssa.ValueId,
+  bytes: values.Held,
+) -> values.Held {
+  let empty = define_text(mut writer, mut texts, copy terminator).start
+  let value = numbers.select(mut writer, pointer, presence, yes: bytes.value, no: empty.value)
+  values.Held(value, referent: values.join_referents(mut writer, bytes.referent, empty.referent))
 }
 
 fn measure_text(
   layouts: layout.Layouts,
-  writer: mut procedure.Writer,
-  text: procedure.Operand,
-  site: procedure.SiteId,
-) -> Result[MeasuredBytes, ExpansionError] {
-  let presence = is_present(layouts, mut writer, text)?
-  let start = choose_bytes(layouts, mut writer, presence, bytes: text)?
-  let length = call_import(layouts, mut writer, foreign.strlen(), [start], site)?
-  Ok(MeasuredBytes(start, length, is_present: presence))
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  text: values.Held,
+  origin: ssa.Origin,
+) -> Result[MeasuredBytes, values.ValueError] {
+  let presence = is_present(mut writer, text.value)
+  let start = choose_start(mut writer, mut texts, presence, text)
+  let measured = call_import(layouts, mut writer, foreign.strlen(), [hold_pointer(copy start)], origin)?
+  let length = read_scalar(measured)?.held.value
+  Ok(MeasuredBytes(text: Text(own start, length), is_present: presence))
 }
 
 fn measure_bytes(
   layouts: layout.Layouts,
-  writer: mut procedure.Writer,
+  writer: mut emission.Writer,
+  texts: mut Texts,
   measuring: own foreign.Function,
-  operands: List[procedure.Operand],
-  bytes: procedure.Operand,
-  site: procedure.SiteId,
-) -> Result[MeasuredBytes, ExpansionError] {
-  let presence = is_present(layouts, mut writer, bytes)?
-  let measured = call_import(layouts, mut writer, own measuring, operands, site)?
-  let extended = resize_integer(layouts, mut writer, measured, source: signed_int, target: scalar.Width.Bits64)?
-  let length = select(layouts, mut writer, word_layout, presence, yes: extended, no: word_constant(0))?
-  let start = choose_bytes(layouts, mut writer, presence, bytes)?
-  Ok(MeasuredBytes(start, length, is_present: presence))
+  operands: own List[values.Value],
+  bytes: values.Held,
+  origin: ssa.Origin,
+) -> Result[MeasuredBytes, values.ValueError] {
+  let presence = is_present(mut writer, bytes.value)
+  let measured = call_import(layouts, mut writer, own measuring, own operands, origin)?
+  let count = read_scalar(measured)?.held.value
+  let extended = numbers.resize_integer(mut writer, count, source: signed_int, target: scalar.Width.Bits64)
+  let zero = make_word(mut writer, 0)
+  let length = numbers.select(mut writer, word, presence, yes: extended, no: zero)
+  let start = choose_start(mut writer, mut texts, presence, bytes)
+  Ok(MeasuredBytes(text: Text(own start, length), is_present: presence))
 }
 
-fn view_measured(
-  layouts: layout.Layouts,
-  writer: mut procedure.Writer,
-  measured: MeasuredBytes,
+fn view_text(
+  writer: mut emission.Writer,
+  text: Text,
   produced: layout.Layout,
-) -> Result[procedure.Value, ExpansionError] {
-  let header = procedure.Definition.Header(address: measured.start, length: measured.length, capacity: measured.length)
-  define_value(layouts, mut writer, own header, produced)
+) -> Result[values.Value, values.ValueError] {
+  let length = values.hold_number(text.length)
+  values.construct_header(mut writer, produced, text.start, length, length)
 }
 
-fn copy_measured(
+fn copy_text(
   layouts: layout.Layouts,
-  writer: mut procedure.Writer,
-  measured: MeasuredBytes,
+  writer: mut emission.Writer,
+  text: Text,
   produced: layout.Layout,
-  site: procedure.SiteId,
-) -> Result[procedure.Operand, ExpansionError] {
-  let target = add_local(mut writer, procedure.Home.Memory, produced)
-  allocate_buffer(layouts, mut writer, target, byte_layout, capacity: measured.length, site)?
-  let viewed = view_measured(layouts, mut writer, measured, viewed_bytes)?
-  let source = mut writer.value_place(viewed)
-  append_elements(layouts, mut writer, target, source, byte_layout)?
-  Ok(procedure.Operand.Move(target))
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  let target = values.Value.Stored(location: values.reserve_storage(mut writer, produced), layout: produced)
+  let buffer = allocate_buffer(layouts, mut writer, target, byte_layout, capacity: text.length, origin)?
+  let viewed = view_text(mut writer, text, viewed_bytes)?
+  let source = open_buffer(layouts, read_place(viewed)?, byte_layout)?
+  values.append_elements(layouts, mut writer, buffer.sequence, source.sequence, byte_layout)?
+  Ok(own target)
 }
 
 fn fit_scalar(
-  layouts: layout.Layouts,
-  writer: mut procedure.Writer,
-  value: procedure.Operand,
+  writer: mut emission.Writer,
+  value: Operand,
   produced: layout.Layout,
-) -> Result[procedure.Operand, ExpansionError] {
-  let held = scalar_of(value).ok_or(ExpansionError.MismatchedResult)?
-  let expected = produced.scalar().ok_or(ExpansionError.MismatchedResult)?
-  if held is Pointer && expected == word {
-    return to_word(layouts, mut writer, value)
+) -> Result[values.Value, values.ValueError] {
+  let expected = produced.scalar().ok_or(values.ValueError.MismatchedValue)?
+  if value.type == expected {
+    return Ok(copy value)
   }
-  if held != expected {
-    return Err(ExpansionError.MismatchedResult)
+  if value.type is Pointer && expected == word {
+    let exposed = values.convert(mut writer, meaning.Conversion.PointerToInteger, value.held)?
+    return Ok(hold_word(exposed.value))
   }
-  define(layouts, mut writer, procedure.Definition.Use(value), produced)
+  Err(values.ValueError.MismatchedValue)
+}
+
+fn store_truth(writer: mut emission.Writer, target: Place, truth: ssa.ValueId) -> Result[Unit, values.ValueError] {
+  target.location.store(mut writer, byte, values.hold_number(truth))
 }
 
 fn read_result(
   layouts: layout.Layouts,
-  writer: mut procedure.Writer,
-  source: own ResultSource,
-  operands: List[procedure.Operand],
-  outcome: procedure.Operand,
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  output: own foreign.CallOutput[Place],
+  callee: foreign.Function,
+  operands: own List[values.Value],
+  outcome: values.Value,
   produced: layout.Layout,
-  site: procedure.SiteId,
-) -> Result[procedure.Operand, ExpansionError] {
-  match own source {
-    Nothing => Ok(procedure.Operand.Empty)
-    Returned => fit_scalar(layouts, mut writer, value: outcome, produced)
-    Referent(type) => {
-      let referent = accept(mut writer.follow(layouts, outcome, as_word(type)))?
-      fit_scalar(layouts, mut writer, value: procedure.Operand.Copy(referent), produced)
+  origin: ssa.Origin,
+) -> Result[values.Value, values.ValueError] {
+  match own output {
+    Nothing | Never => Ok(values.Value.Nothing)
+    Returned(..) => fit_scalar(mut writer, read_scalar(outcome)?, produced)
+    Dereferenced(type) => {
+      let loaded = read_scalar(outcome)?.held.follow()?.load(mut writer, as_word(type))?
+      fit_scalar(mut writer, values.Value.Scalar(held: own loaded, type: as_word(type)), produced)
     }
-    ViewedText(is_present: target) => {
-      let measured = measure_text(layouts, mut writer, outcome, site)?
-      store(layouts, mut writer, target, value: measured.is_present)?
-      Ok(view_measured(layouts, mut writer, measured, produced)?.take())
+    ViewedText(is_present: target, ..) => {
+      let measured = measure_text(layouts, mut writer, mut texts, read_scalar(outcome)?.held, origin)?
+      store_truth(mut writer, target, measured.is_present)?
+      view_text(mut writer, measured.text, produced)
     }
     CopiedText => {
-      let measured = measure_text(layouts, mut writer, outcome, site)?
-      copy_measured(layouts, mut writer, measured, produced, site)
+      let measured = measure_text(layouts, mut writer, mut texts, read_scalar(outcome)?.held, origin)?
+      copy_text(layouts, mut writer, measured.text, produced, origin)
     }
-    CopiedBytes(measuring) => {
-      let measured = measure_bytes(layouts, mut writer, own measuring, operands, bytes: outcome, site)?
-      copy_measured(layouts, mut writer, measured, produced, site)
+    CopiedBytes(length) => {
+      let measuring = foreign.measure_call(callee, length)
+      let bytes = read_scalar(outcome)?.held
+      let measured = measure_bytes(layouts, mut writer, mut texts, own measuring, own operands, bytes, origin)?
+      copy_text(layouts, mut writer, measured.text, produced, origin)
     }
   }
 }
 
 fn expand_call(
   layouts: layout.Layouts,
-  writer: mut procedure.Writer,
-  call: own foreign.Operation.Call[procedure.Operand, procedure.Place],
-  item_of_callback: fn(libc.NativeCallback) -> procedure.Item,
-  item_of_table: fn(libc.Binding) -> procedure.Item,
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  call: own foreign.Operation.Call[Operand, Place],
+  find_callback: fn(libc.NativeCallback) -> symbol.Symbol,
+  find_table: fn(libc.Binding) -> symbol.Symbol,
   produced: layout.Layout,
-  site: procedure.SiteId,
-) -> Result[procedure.Operand, ExpansionError] {
+  origin: ssa.Origin,
+) -> Result[Option[values.Value], values.ValueError] {
   let interface = foreign.describe_call(call)
-  let called = foreign.describe_callee(call)
-  let diverges = call.output is Never
-  let interruption: Option[foreign.Interruption] = match call.output {
-    Returned(interruption, ..) => copy interruption
-    _ => None
-  }
+  let callee = foreign.describe_callee(call)
   let (symbol: imported, arguments, variable_arguments, output, is_blocking, ..) = own call
   var passed = own arguments
   mut passed.append(own variable_arguments)
-  var operands: List[procedure.Operand] = []
+  var operands: List[values.Value] = []
   var written: List[WrittenSlot] = []
   for argument in own passed {
-    let prepared = prepare_argument(layouts, mut writer, own argument, item_of_callback, item_of_table)?
+    let prepared = prepare_argument(layouts, mut writer, mut texts, own argument, find_callback, find_table)?
     if own prepared.written is Some(slot) {
       mut written.push(own slot)
     }
-    mut operands.push(prepared.operand)
-  }
-  let source = describe_result(own output, called)
-  let callee = mut writer.declare_import(own imported, own interface)
-  let declared = declare_call(layouts, writer, callee, pass_all(operands), site)?
-  if diverges {
-    accept(mut writer.diverge_here(layouts, own declared))?
-    return Ok(procedure.Operand.Empty)
+    mut operands.push(own prepared.operand)
   }
   if is_blocking {
-    notify_scheduler(layouts, mut writer, routines.ProgramFunction.BeginBlocking, site)?
+    notify_scheduler(layouts, mut writer, routines.ProgramFunction.BeginBlocking, origin)?
   }
-  let outcome = match own interruption {
-    Some(interrupted) => invoke_until_uninterrupted(layouts, mut writer, own declared, own interrupted, site)?
-    None => invoke(layouts, mut writer, own declared)?
+  let attempt = fn(writer: mut emission.Writer) {
+    values.call_described(
+      layouts,
+      mut writer,
+      values.CallTarget.Imported(copy imported),
+      interface,
+      copy operands,
+      origin,
+    )
+  }
+  let outcome = match output {
+    Never => {
+      let _ = attempt(mut writer)?
+      return Ok(None)
+    }
+    Returned(interruption: Some(interruption), ..) =>
+      invoke_until_uninterrupted(layouts, mut writer, interruption, origin, attempt)?
+    _ => attempt(mut writer)?
   }
   if is_blocking {
-    notify_scheduler(layouts, mut writer, routines.ProgramFunction.EndBlocking, site)?
+    notify_scheduler(layouts, mut writer, routines.ProgramFunction.EndBlocking, origin)?
   }
-  for slot in own written {
+  for slot in written {
     read_outputs(layouts, mut writer, slot)?
   }
-  read_result(layouts, mut writer, own source, operands, outcome, produced, site)
+  Ok(Some(read_result(layouts, mut writer, mut texts, own output, callee, own operands, outcome, produced, origin)?))
 }

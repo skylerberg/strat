@@ -6,8 +6,12 @@ code with `codegen`, so either tree can be deleted without editing the other.
 A function is compiled on its own:
 
 ```text
-checked MIR ─► description ─► compilation_input, executable ─► emission ─► ssa ─► optimization ─► arm64, x86_64 ─► object ─► linker ─► image
-   program ───────┘
+MIR ─► description ─► executable ─► lowering ─► emission ─► ssa ─► optimization ─► ssa
+                                       │            ▲                       ┌──────┴──────┐
+                                       ├─► expansion┤                     arm64         x86_64
+                                       ├─► values ──┤                       └──────┬──────┘
+                                       └─► structural                  object ─► linker ─► image
+                                           runtime ─┘
 ```
 
 - `description` runs in front of compilation. It alone reads the program, and it writes
@@ -60,39 +64,50 @@ that it mentions, and `type_properties`.
 
 ## From a graph to SSA
 
-One pass over the graph will write `emission` directly. It replaces `procedure`,
-`translation`, `expansion`, and `evidence`, and the points about them below go with them.
+A function is lowered in one pass. `lowering` reads the executable graph of the
+function and writes `emission.Writer`, and no form is between the two. The other
+packages of this table are the parts of that pass.
 
-| Package | Input | Output | Never imports |
-|---|---|---|---|
-| `emission` | Calls of `Writer` | `emission.Body`, and an `ssa.Draft` for a body | Every package except `scalar`, `symbol`, `meaning`, `ssa`, and `regions` |
+| Package | What it writes | Never imports |
+|---|---|---|
+| `lowering` | One body of an `executable.Graph` | `mir`, `type_properties`, `core.program` |
+| `expansion` | One operation of the graph: a buffer, a check, a foreign call, a task, or evidence | `executable`, `mir`, `type_properties` |
+| `values` | A value of a layout: its reads, writes, parts, and passing in a call | `executable`, `routines` except the growth of a buffer |
+| `numbers` | An operation on integers or floats | `layout` |
+| `structural` | The copy, drop, comparison, or hash of a type's stored parts | `executable` |
+| `emission` | `emission.Body`, and an `ssa.Draft` for a body | Every package except `scalar`, `symbol`, `meaning`, `ssa`, and `regions` |
 
-- **Decisions are in the program.** No table beside a `Procedure` says what an
-  operation means.
-- **A check belongs to its operation.** `Checked` holds an operation with the block
-  that it continues at when it fails, or states that it is proven not to fail.
-- **A local declares what it depends on.** `Dependencies` lists the origins of the
-  memory that the local's pointers reach. The writer rejects a store of a pointer
-  whose origin the local does not declare.
-- **An operation on a buffer is one effect.** `translation` writes a push,
-  for example, as a resize when the buffer is full and a store. `expansion`
-  writes the operations that call C or the runtime.
-- **An address converted to an integer is exposed.** `translation` relates the
+- **A value is nothing, a scalar, or a location.** `values.Value` holds a scalar with
+  its referent, the place that it points to if it is a pointer. An SSA value does not
+  say what it points to, and a store of a pointer has to relate the two.
+- **A check is written by the operation that needs it.** `expansion` branches to the
+  failure and continues where the check passes. `Failures` holds the branches of each
+  failure at each origin, and `write_failures` writes one block for them after the body.
+  A function that cannot panic has no `Failures` and no checks.
+- **A loop carries its own state.** The index of a counting loop is a parameter of its
+  head and never a local.
+- **Capabilities and closures are not special below `expansion`.** Evidence is a record
+  of words in a slot, a closure is a record of a code address and an environment, and a
+  call through either is a call of an address.
+- **A record of words that no type of the program names is a slot, not a layout.** An
+  environment, a record of evidence, and the outputs of a foreign call have no value
+  that could be copied or passed.
+- **An address converted to an integer is exposed.** `values.convert` relates the
   memory that it reaches to `External`, and an access through an integer address
   is an access to `External`.
 - **Hidden parameters have fixed positions.** The environment of a closure and the
   evidence record of a method come first. The evidence of a direct call and the
   capability table of a closure come after the declared parameters.
-- **`emission.Writer` builds every function but `Panic`.**
-  `translation`, `structural`, and `runtime` use it, and see no region, contents
-  value, or block under construction. `runtime` builds `Panic` with
+- **`emission.Writer` builds every function but `Panic`.** `runtime` builds `Panic` with
   `ssa.Builder`, because a call of `ReadFramePointer` must stay in the function
   that makes it.
 - **A routine names memory of the runtime `External`.** The records of threads,
   tasks, and coroutines, and the slots whose addresses C receives, are one
-  region. An access through a parameter names the parameter, so `finish`
-  compares it with the signature. `RunRoot` never accesses its environment
+  region. An access through a parameter names the parameter. `RunRoot` never accesses its environment
   itself, and relates it to `External`, because the task that it runs does.
+- **The writer owns the places.** `name_root`, `extend`, and `reach` return the id of
+  a place, and `reserve` and `allocate` a memory with one. Code above `emission` holds
+  ids and copies no path. An id belongs to its writer; `finish` reports an unknown one.
 - **An access is described once.** An operation of the writer names the place
   that it touches. `thread` partitions the places that were used into regions
   and gives each region its contents along every path. `relate` states that two
@@ -102,29 +117,16 @@ One pass over the graph will write `emission` directly. It replaces `procedure`,
   no effects. It requires `emission.accepts`: if the signature names memory behind a
   parameter, in an effect, an alias, or the source of a result, then the argument
   names memory too.
-- **An inferred footprint narrows the declared effects.** `thread` takes the
-  footprints of the callees. It cuts each declared effect down to the places that the
-  callee's footprint names, in the callee's own names, and then replaces them by the
-  places of the arguments. The access is the weaker of the declared and the inferred
-  one. A footprint records one access for a whole region, so a place that the callee
-  only reads is listed as written if the callee writes other memory of its region.
-  An effect that ends or creates memory stays as declared,
-  except a partial free of a callee that frees nothing. No address is analyzed to
-  find where an argument points.
-- **`finish` compares the body with its signature.** The two are written by
-  different code. An access through a parameter's own place must lie inside a
-  place whose declared access permits it, and otherwise `finish` returns
-  `UndeclaredEffect`. The effects describe a value that passes by address
-  in pieces: its bytes, and the memory behind each pointer. `Signature.readable`
-  states that the pieces add up to all that the parameter reaches, so the function
-  can pass it to a callee that reads everything. It is not an effect, because an
-  effect on everything would join the value and its heap memory in each caller.
-- **The comparison is incomplete.** For a pointer that the function loaded from
-  its own memory, `finish` knows only the region that it reaches. If the function
-  also put memory of its own into that region, an access counts as an access to
-  that memory, and an undeclared write to a parameter is not reported. `finish`
-  cannot detect a false signature that the body does not contradict, or a missing
-  `relate`. Only a run after the release passes finds those.
+- **A call has the effects that its signature declares.** No fact about the body of a
+  callee enters the function that calls it, except by inlining the body. No address is
+  analyzed to find where an argument points.
+- **Nothing here compares a body with its signature.** Ownership and effects come
+  from the executable graph, for which the front end proved them. The interpreter
+  compares each access with the declared effects as it runs, and finds what a
+  comparison of the body cannot, such as a missing `relate`.
+- **A signature describes a value that passes by address in pieces:** its bytes, and
+  the memory behind each pointer. An effect on everything would join the value and
+  its heap memory in each caller.
 - **`adopt` and `discard` move ownership.** After `adopt`, only the owner's place
   names the memory. `discard` ends memory that the function did not allocate.
 - **A step names its places and nothing else about memory.** The writer records a
@@ -132,8 +134,7 @@ One pass over the graph will write `emission` directly. It replaces `procedure`,
   each may point to, and the places of its results. Its effects are derived from
   them and from the callee's signature, and are not stored.
 - **`finish` returns a body, and `thread` turns it into SSA with memory.** `finish`
-  checks the ownership of memory and the declared effects. `thread` divides the
-  memory into regions and gives every region its contents along every path. It is a
+  closes the blocks and analyzes nothing. `thread` divides the memory into regions and gives every region its contents along every path. It is a
   total function: a doubt about an alias makes a region larger and is never an
   error.
 - **An access can name several places.** They are the alternatives that it may
@@ -146,6 +147,10 @@ One pass over the graph will write `emission` directly. It replaces `procedure`,
   partition puts the memory and the owner of an `Adopt` into one region. After an
   `Adopt`, a use of the same name counts as well, until a step establishes the
   memory. No step therefore reads the empty contents of memory that has another name.
+- **Who adopts memory adopts what lies beneath it.** `relate_adopted` relates each
+  pointer in the adopted memory that the body uses to the same pointer in the owner.
+  Without that relation the memory behind it has no name of the caller, and the
+  return discards its contents.
 - **Each region is searched for such a name by itself.** `list_events` goes over the
   steps once and gives each region the steps that touch it. The search starts at the
   steps that end the region and visits only blocks from which its last access can be
@@ -174,120 +179,7 @@ One pass over the graph will write `emission` directly. It replaces `procedure`,
   2.04 times as large before optimization.
 - **A runtime routine is inlined by the same policy.** Only `Panic` has no body
   and always remains a call.
-- **Only `finish` can fail.** It reports a block without an end, heap memory that
-  is neither freed nor reached from the result, an access to memory that `adopt`
-  moved, and an undeclared effect.
-
-## The printed form of a procedure
-
-A procedure is written like an executable graph, one line for each statement. The
-head names what several lines use: layouts, items, callees, places, and locals. What a
-line does not say, its statement does not hold.
-
-```text
-fn sum_lengths(texts: List[String]) -> UInt64 {
-  var total: UInt64 = 0
-  for index in 0..texts.length() {
-    total = total + texts[index].length()
-  }
-  total
-}
-```
-
-```text
-fn i0 (p0: read %1) -> %0
-  layouts   %0 = i64
-            %1 = {%2}
-            %2 = view buffer of %3
-            %3 = {%4}
-            %4 = owned buffer of %5
-            %5 = i8
-            %6 = ptr to nothing
-            %7 = view buffer of %5
-  items     i0 = sum_lengths
-            i1 = List[String].length
-            i2 = String.length
-            i3 = routine Panic
-            i4 = "index out of bounds"
-            i5 = "arithmetic overflow"
-  callees   c0 = i1 (read %1) -> %0
-            c1 = i2 (read %3) -> %0
-            c2 = i3 (%6, %0, %6) -> never
-  locals    p0: %1 in register   holds incoming p0
-            l0: %0 in register
-            l1: %0 in register
-  loops     w0 at b1
-b0:
-  l0 = 0                                                    @2
-  v0: %0 = call c0 (copy p0)                                @3
-  l1 = 0                                                    @3
-  jump b1                                                   @3
-b1 in w0:
-  v1: %0 = copy l1                                          @3
-  v2: %5 = less.u64 v1, v0                                  @3
-  branch v2, b2, b5                                         @3
-b2 in w0:
-  v3: %0 = index p0.0, v1 else b3                           @4
-  v4: %0 = call c1 (in p0.0[v3])                            @4
-  v5: %0 = add.u64 copy l0, v4 else b4                      @4
-  l0 = v5                                                   @4
-  v6: %0 = wrapping_add.64 v1, 1                            @3
-  l1 = v6                                                   @3
-  jump b1                                                   @3
-b3:
-  v7: %7 = text i4                                          @4
-  v8: %6 = copy v7.address                                  @4
-  v9: %0 = copy v7.length                                   @4
-  v10: %6 = site @4                                         @4
-  diverge c2 (v8, v9, v10)                                  @4
-b4:
-  v11: %7 = text i5                                         @4
-  v12: %6 = copy v11.address                                @4
-  v13: %0 = copy v11.length                                 @4
-  v14: %6 = site @4                                         @4
-  diverge c2 (v12, v13, v14)                                @4
-b5:
-  return copy l0                                            @6
-```
-
-| Written | Meaning |
-|---|---|
-| `v3: %0 = ...` | The definition of a value. Its layout stands here and nowhere else |
-| `p0.0`, `l2.v1.0`, `l2.*` | A field, a field of a variant, and what a pointer points at |
-| `p0.0[v3]` | An element. `v3` is the result of an `index`, so the place needs no check |
-| `v7.address`, `v7.length` | A field of the header of a buffer |
-| `copy l0`, `move l0`, `v4`, `1` | An operand |
-| `in p0.0[v3]` | An argument that is passed in place |
-| `else b3` | The block that a failed check goes to. A check that is proven has no `else` |
-| `call v5 as c1 (...)` | A call of a computed address with the interface of `c1` |
-| `holds l1`, `behind external` | The origins of the pointers in a local, and of those behind them |
-
-The form decides what the types hold:
-
-- **A layout is an entry of the table of layouts.** A place, a value, a parameter, and
-  an element hold its id. A comparison of two layouts is a comparison of two ids.
-- **A step holds no offset and no size.** `.0` is field 0 of the layout of its base,
-  and that layout states the offset. Whoever needs the offset has the table.
-- **A place is an entry of the procedure**, a root or a step from an earlier place. A
-  statement holds its id, and the printed form writes the path out.
-- **A value is a number.** Its layout is an entry of the procedure, which its
-  definition writes. An operand holds the number only.
-- **A callee is an entry of the procedure:** a function, with its name and its
-  interface, or the interface alone if the address is computed. A call holds the
-  function's id, or the address and the id of its interface.
-- **An item is an entry of the procedure.** What a unit references is the list in the
-  head, and no walk over the statements finds it.
-- **A record of words that no type of the program names is a slot, not a layout.** An
-  environment, a record of evidence, and the outputs of a foreign call are written as
-  `v1: ptr = slot 24 bytes`. Its words are `v1.* + 8`: a pointer, an offset, and a scalar
-  or a pointer. There is no place for the whole slot, so nothing copies or passes it.
-- **A wide statement stands behind one indirection**, with its operands. A record of ten
-  fields does not set the size of an addition.
-
-This is the form that the types change to. Callees and places have it. A place that a
-statement holds is the id of its entry and its layout, and an operand that moves a value
-names the value, not a place. Today a place, a value, and an element hold a whole
-layout, items stand in the operations, and a wide statement has no indirection.
+- **Only `finish` can fail,** when a block has no end or a place is unknown.
 
 ## Rules
 
@@ -305,8 +197,8 @@ layout, items stand in the operations, and a wide statement has no indirection.
 6. A search is untrusted and its checker is trusted. A pass returns an
    `ssa.Draft`, and only `ssa.check` constructs an `ssa.Function`. The register
    allocator returns a `Proposal`, and only `registers.check` constructs an
-   `Allocation`. A rejected result is replaced by a correct slower one and
-   reported as a `Defect`.
+   `Allocation`. A rejected result is a defect of the compiler, which crashes
+   with the name of the function.
 
 ## Total compilation
 
@@ -470,7 +362,7 @@ type between the two layers is wrong, and the type is what changes.
 
 | Fact | Known in | Lost in | Reconstructed by |
 |---|---|---|---|
-| Which operation a check guards | `procedure` | `ssa` | The check patterns of `SimplifyExpressions` |
+| Which operation a check guards | `expansion` | `ssa` | The check patterns of `SimplifyExpressions` |
 | Proven ranges, orders, and disjointness | The prover | The prover's stored result | `SimplifyExpressions`, in part |
 
 Each row is a defect to remove.
@@ -542,7 +434,7 @@ of type `Contents(region)`, so memory needs no separate analysis.
   any point that its address and contents dominate, which needs no alias
   analysis. Loop-invariant loads follow from the same rule.
 - **Locks and tasks need no construct.** A lock creates the contents of the
-  shared region and an unlock consumes them. A task is a procedure, and its
+  shared region and an unlock consumes them. A task is a function, and its
   group is a series of calls that write `External`. The callee is reached
   through evidence, so its signature cannot name the captured locals.
 - **A consumed function value may be kept.** Whatever keeps it can run it
@@ -628,9 +520,9 @@ The form decides what the types hold:
 - **A rare and wide step is `indirect`.** A step is as large as its largest inline
   variant, which is `Store` with four ids.
 - **An optimization owns its function.** It moves the blocks into the new
-  function and returns that or an `ssa.Violation`. `optimize` stops at the first
-  violation and reports the pass and the function as a `Defect`. The build then
-  starts from the stored function again without that pass.
+  function and returns that or an `ssa.Violation`. `optimize` crashes with
+  the pass, the function, and the violation: a rejected result is a defect of the
+  pass, and a second way to compile the function would hide it.
 
 ## The body before threading
 
@@ -696,14 +588,31 @@ An optimization answers a cause of slow code, not a slow program.
    the six programs of the first measurements are never held out.
 3. A profitability decision uses the cost model: the target's costs, the number
    of live values, block frequency, and code size. A constant that a pass picks
-   for itself is a defect. The budgets of `UnrollLoops`, the three bounds of inlining, and the
-   free strides of `ReduceStrength` are such defects.
+   for itself is a defect. The three bounds of inlining are such defects.
 4. A legality decision uses no chosen number, except a search limit that can
    only keep code as it was.
 
 Executed instructions, counted by cause, are the evidence. Times only confirm it:
 the order of functions alone changes the time of a program by up to 9%, so a
 time is a median over random orders.
+
+Each pass removes something that a reader of the machine code would call bad:
+
+| Pass | Without it |
+|---|---|
+| `PromoteSlots` | Each local variable is stored and loaded at every use |
+| `SimplifyExpressions` | Constants are computed at run time, and a division by a power of two divides |
+| `ForwardLoads` | A field is loaded again right after it was loaded or stored |
+| `RemoveUnusedSteps` | The stores of values that nothing reads remain |
+| `HoistInvariants` | A loop loads the length and the buffer of its list in each iteration |
+| `SimplifyControlFlow` | An inlined body keeps its jumps and its branches on constants |
+
+These are not in the list, because the source or the generator already does the work:
+
+- **No range analysis.** A bound or an overflow that the prover discharged has no
+  check. A check that it did not discharge is one that the program asked for.
+- **No unrolling, no strength reduction of induction variables, no jump table formed
+  from branches.** A `match` is a `Switch` from the start.
 
 ## Proven facts in SSA
 
@@ -713,7 +622,7 @@ the refined value. A division takes a refined divisor, and an indexed access
 takes a refined address. `Refine` is pinned below the branch that justifies
 it, so no dependent operation can move above that branch.
 
-`translation` must therefore refine every address that is valid only under a
+`values` must therefore refine every address that is valid only under a
 condition, because a pass can move a load out of a loop whose body never runs.
 An address that is valid whenever its operands are defined, such as a field of
 a parameter, needs no refinement.
@@ -726,6 +635,19 @@ a parameter, needs no refinement.
 
 `DivisorOf` names the dividend because the quotient of the least integer by
 minus one traps on x86-64, and only the pair of operands excludes that case.
+
+A generator reads no refinement. `ssa.lower` turns a function into a
+`LoweredFunction`, whose steps cannot be a `Refine`, and keeps what a generator needs
+in another form:
+
+- **Each use names the refined value.** Values are numbered in the order of their
+  homes, so the operands of an operation come before it, through refinements as well.
+- **An operation that needs a claim is a step.** A division, a remainder, or a
+  conversion to an integer becomes `Compute` where its operands are first available,
+  because a generator may move any other pure operation above a branch. A constant
+  operand needs no claim, so its operation stays a pure one.
+- **`is_inbounds` states that an address does not wrap.** It holds for a constant
+  displacement within the extent of its base.
 
 Every operator names the type of its operands, and `meaning` defines its
 result. Arithmetic wraps, and a shift counts its amount modulo the width. An
@@ -757,7 +679,7 @@ places each pure operation at its uses.
 
 - **Every part of a value that travels in registers is written.** A variant
   without a payload has zeros in the parts that it does not use, so SSA has no
-  undefined value. This applies wherever a sum is constructed: in `translation`,
+  undefined value. This applies wherever a sum is constructed: in `values`,
   `structural`, and `data`.
 - **`structural.Component`** depends on the operation. Drop ignores `Trivial`,
   `Bytes`, and `Scalar`. Copy moves the bytes of `Bytes` and `Scalar`.
@@ -775,7 +697,7 @@ therefore follow from one pass, and `ssa.check` rejects any other graph.
 `ssa.check` establishes that each value has one definition that dominates its
 uses, that types match, that guarded operands are proven, and that contents
 are linear. `Function.draft` states that every reference is in range, so a pass
-can index a checked function without `Panic`. `Function.homes` gives the point
+can index a checked function without `Panic`. `Function.homes` is a proof function that gives the point
 where each value becomes available. The theorem `uses_are_available` states for a
 block that the home of each scalar operand precedes its use in a step, a
 terminator, or an edge. A proof names it where it needs the fact, so the
@@ -836,10 +758,8 @@ divides into three parts:
 Native code keeps a frame pointer in every function that makes a call, so that a
 panic can walk the stack.
 
-A frame can begin after the entry, but always before the first call.
-`registers.place_frames` decides where, from an accepted allocation, and proves
-that every block that uses a spill slot or a preserved register has one. A
-generator names only the blocks that call or address the stack.
+A function has a frame from its entry if it calls, addresses its stack, spills a
+value, or saves a register. No other function has one.
 
 A generator implements `Allocate` and `Free` as calls of
 `symbol.buffer_routine_symbol`, with the size and alignment or with the address.
@@ -923,65 +843,13 @@ A second build of the same program waits for the lock and then reads the rows th
 the first build stored. If SQLite cannot open or write the file, the build publishes
 its image without rows, and the next build is a full one.
 
-If the image has no stamp, or the rows do not belong to it, the build starts from an
-empty program. It reuses the artifacts of `store`, links the whole image, and replaces
-every row.
+If the image has no stamp, or the rows do not belong to it, the build compiles the
+whole program, links the whole image, and replaces every row.
 
-`publish_build` does these steps. It takes the compilation as a function, which it
-calls again with an empty program when the linked program, the placements, or the
-image is damaged. The compilation returns the new
-baseline with the change, so the baseline names the revision that was compiled.
-
-The linked program has four indexes: the units of a definition's body, its readers,
-the units with positions in it, and the callers of a symbol. The callers of a release
-are the units that call the symbol in their written body or in their threaded code. An
-edit rewrites an entry only when a unit enters or leaves it.
-
-Of the units that reference a symbol, and of the units that own a fragment, the
-program holds only the number. The edges of a unit before and after an edit say how
-the number changes, so an edit costs work proportional to the edges of the edited
-units and not to the number of units that share a symbol or a fragment. A runtime
-routine calls program functions that it does not reference, so a caller does not
-count as a referrer.
-
-A count finds every unreachable function except one that a cycle of unreachable
-functions references. An incremental development image can hold such functions. They
-cost space, an edit selects them like any other unit, and a new reference to one
-therefore finds current code. A release lists the whole program and holds none. A test
-that compares an incremental image with a clean one compares what is reachable.
-
-A development build costs work proportional to the change, because the list holds only the
-functions that the change affects.
-
-A relocated definition moves in its file and keeps its body. The linked unit names
-the record of its lowering by digest. The build reads the positions from that
-record and renders the sites of the unit again. It computes no key and lowers
-nothing. If the store holds another record, the build settles the unit as a changed
-one.
-
-Declared effects come from a signature. An inferred footprint comes from a body
-and only narrows them. A development build uses only declared effects, so an
-edit of a body recompiles the instances of that function and nothing else. A release build
-also uses the summary of each callee and the two other relations of `relations`.
-Each is stored separately, so a changed escape does not invalidate a consumer of a
-range.
-
-A release starts at the changed functions and works towards their callers. A caller
-enters when the output digest of a callee's relation changes, and not before. The
-summaries propagate first, along the calls of the written bodies. The escapes and
-the result ranges follow, along the calls of the threaded code, because an inlined
-body brings calls into a function that its source does not contain. The index of
-callers holds the calls of both.
-
-A function enters together with its recursive group, which the linked unit records.
-An added call can create a group. The build then searches from the callee downwards
-and from the caller upwards in turn, and stops when one side is exhausted. If the two
-meet, all transitive callers of the caller enter.
-
-A release refuses a program that reaches a `todo`, an `echo`, or an unfinished
-proof. `LinkedProgram.trace` lists what the program reaches, so the compiler
-knows it only after it has generated the changed units. A refused release
-therefore costs a compilation. It leaves the previous executable in place.
+`publish_build` does these steps. It takes the compilation as a function of the
+stored baseline, and calls it without a baseline when the rows or the image cannot
+be read or patched. The compilation returns the new baseline with the change, so the
+baseline names the revision that was compiled.
 
 ## The address space
 
@@ -989,15 +857,12 @@ therefore costs a compilation. It leaves the previous executable in place.
 length, and its start is the sum of the lengths before it, so regions cannot overlap.
 `AddressSpace` states the origin, the page size, and the limit of a target.
 
-- **A release has exact regions.** `arrange_release` reserves every block before it
-  computes an address, so a region is as long as its blocks.
-- **A development image has reserved regions.** `arrange` adds a quarter of the length
-  and 64 KiB. A later link appends a region when no region has room, and no address
-  moves.
+- **Each region has reserved space.** `arrange` adds a quarter of the length and
+  64 KiB. A later link appends a region when no region has room, and no address moves.
 - **A stub serves the callers of its own region.** An arm64 code region is shorter
   than the reach of `Arm64Branch26`, so each call reaches its stub. The stub reaches
   every address of the image. x86-64 calls reach the whole image without a stub.
-- **A development image has a stub for each region and callee from the start.** Its calls are
+- **An image has a stub for each region and callee from the start.** Its calls are
   direct until the callee moves. The link then writes the stub again and
   relinks the direct callers. A changed caller whose region has no room for its new stubs
   moves to another region.
@@ -1007,15 +872,14 @@ length, and its start is the sum of the lengths before it, so regions cannot ove
   of each region and no address. The first region is code by its type, and begins
   with the stub of the entry. `image` derives the addresses, the file offsets, and the
   entry from it.
-- **Damaged rows are `DamagedPlacements`.** The caller links the whole program again
-  from an empty `ProgramState`.
+- **Rows that cannot be read are `DamagedPlacements`.** `stored_program` then asks for
+  the code of the whole program and links it without the rows.
 
-## The image of a development build
+## The image
 
 Each region of the linker is one segment of the file, and the file holds the whole
-region. `image.render` writes a release, whose regions have no reserved space.
-`image.render_patchable` writes a development image, which a later build changes
-in place of its copy:
+region. `image.render` writes the first image of a program, and a later build changes
+a copy of it in place:
 
 | Part of the file | Contents | Written by a patch |
 |---|---|---|
@@ -1036,8 +900,8 @@ in place of its copy:
   patch reads the hashes of the old file and hashes only the pages that it writes.
 - **The fixup chains of Mach-O are read from the pages.** Bytes that a patch
   replaces leave their chain, and new pointers enter it.
-- **A development image has no symbol table.** Its names would be stale after a
-  patch.
+- **An image has no symbol table and no section table.** The names would be stale
+  after a patch, and no loader reads the sections.
 
 `image` reads and writes no file. A `PatchPlan` lists the ranges of the old file that
 it needs and returns the writes. `image_file` reads the ranges, clones the file,

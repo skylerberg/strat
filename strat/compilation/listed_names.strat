@@ -1,0 +1,711 @@
+use constant_value
+use core
+use core.definition_names
+use core.identity
+use core.program
+use core.types
+use operations
+use prover
+use specialization
+use standard_library.libc
+use standard_library.well_known
+use support.language
+use support.path
+use type_properties
+
+public type ListedName(
+  named: specialization.Named,
+  names: List[specialization.Named],
+  declarations: List[identity.DefinitionId],
+)
+
+type NameReader(definitions: view program.Program.Typed, type_facts: view type_properties.Facts)
+
+type Reached(visible: Set[identity.DefinitionId], is_in_lambda: Bool)
+
+type OwnProvider(capability: identity.DefinitionId, provider: specialization.Provider)
+
+type Caller(
+  function: specialization.FunctionName,
+  received: List[identity.DefinitionId],
+  own_provider: Option[OwnProvider],
+)
+
+type NameSet(names: Set[specialization.Named], declarations: Set[identity.DefinitionId], types: Set[types.Type])
+
+fn NameSet.start(declarations: List[identity.DefinitionId]) -> NameSet {
+  NameSet(names: [], declarations: Set.from_elements(copy declarations), types: [])
+}
+
+fn NameSet.add(mut self, named: own specialization.Named) {
+  mut self.names.insert(own named)
+}
+
+fn NameSet.finish(own self, named: specialization.Named) -> ListedName {
+  ListedName(
+    named: copy named,
+    names: self.names.map(fn(name) { copy name }),
+    declarations: self.declarations.map(fn(declaration) { declaration }).sorted_unique(),
+  )
+}
+
+fn list_evidence(uses: types.CapabilitySet, is_conditional: Bool) -> List[identity.DefinitionId] {
+  types.list_uses(uses).filter_map(fn(item) {
+    if item.base is Capability(definition) && (item.condition is UnlessValues) == is_conditional {
+      Some(definition)
+    } else {
+      None
+    }
+  })
+}
+
+fn list_every_evidence(uses: types.CapabilitySet) -> List[identity.DefinitionId] {
+  var capabilities = list_evidence(uses, is_conditional: false)
+  mut capabilities.append(list_evidence(uses, is_conditional: true))
+  capabilities.sorted_unique()
+}
+
+fn NameReader.substitute(self, substitution: types.Substitution, type: types.Type) -> types.Type
+  uses Panic
+{
+  specialization.canonicalize_type(
+    self.type_facts,
+    specialization.substitute_type(self.type_facts, substitution, type),
+  )
+}
+
+fn NameReader.erase(self, type: types.Type) -> types.Type
+  uses Panic, RunForever
+{
+  specialization.erase_refinements(self.definitions, self.type_facts, type)
+}
+
+fn NameReader.substitute_arguments(
+  self,
+  substitution: types.Substitution,
+  arguments: List[types.Argument],
+) -> List[types.Argument]
+  uses Panic
+{
+  arguments.map(fn(argument) { specialization.substitute_argument(self.type_facts, substitution, argument) })
+}
+
+fn NameReader.name_provider(
+  self,
+  implementation: identity.DefinitionId,
+  arguments: List[types.Argument],
+) -> specialization.Provider
+  uses Panic, RunForever
+{
+  specialization.Provider(implementation, arguments: arguments.map(fn(argument) {
+    match argument {
+      Type(value) => types.Argument.Type(self.erase(value))
+      Capability(_) => copy argument
+    }
+  }))
+}
+
+fn NameReader.read_function_signature(self, definition: identity.DefinitionId) -> types.Signature
+  uses Panic
+{
+  if self.definitions.find_type_interface(definition) is Some(declared) && declared.invariants is Runtime(signature) {
+    copy signature
+  } else {
+    copy self.definitions.read_signature(definition)
+  }
+}
+
+fn list_type_arguments(arguments: List[types.Argument]) -> List[types.Type] {
+  arguments.filter_map(fn(argument) {
+    match argument {
+      Type(value) => Some(copy value)
+      Capability(_) => None
+    }
+  })
+}
+
+fn NameReader.make_substitution(self, instance: specialization.Instance) -> types.Substitution
+  uses Panic
+{
+  if instance.arguments.is_empty() {
+    types.Substitution.default()
+  } else if self.definitions.find_type_interface(instance.definition) is Some(declared) {
+    types.make_type_substitution(declared.type_generics, list_type_arguments(instance.arguments))
+  } else {
+    self.definitions.read_signature(instance.definition).make_substitution(instance.arguments)
+  }
+}
+
+fn NameReader.read_uses(self, instance: specialization.Instance) -> types.CapabilitySet
+  uses Panic
+{
+  types.substitute_capabilities(
+    self.make_substitution(instance),
+    self.read_function_signature(instance.definition).uses,
+  )
+}
+
+fn NameReader.name_function(
+  self,
+  definition: identity.DefinitionId,
+  arguments: own List[types.Argument],
+  passed: Set[identity.DefinitionId],
+) -> specialization.FunctionName
+  uses Panic
+{
+  let instance = specialization.canonicalize(
+    self.type_facts,
+    specialization.Instance(definition, own arguments),
+  )
+  let absent = list_evidence(self.read_uses(instance), is_conditional: true).filter(fn(capability) {
+    !passed.contains(capability)
+  })
+  specialization.FunctionName(own instance, absent: absent.sorted_unique())
+}
+
+fn NameReader.name_plain_function(self, definition: identity.DefinitionId) -> specialization.Named
+  uses Panic
+{
+  specialization.Named.Function(self.name_function(definition, [], passed: []))
+}
+
+fn NameReader.list_variant_fields(
+  self,
+  definition: identity.DefinitionId,
+  arguments: List[types.Type],
+  variant: Option[types.VariantIndex],
+) -> List[types.Type]
+  uses Panic
+{
+  let declaration = self.definitions.read_type_interface(definition)
+  match types.instantiate_fields(declaration.shape, declaration.type_generics, arguments, variant) {
+    Some(fields) => fields.filter(fn(field) { !field.is_proof }).map(fn(field) { copy field.type })
+    None => []
+  }
+}
+
+fn list_variants(type: types.Type, shape: types.Shape) -> List[types.VariantIndex] {
+  let Sum(declared) = shape else {
+    return []
+  }
+  var variants: List[types.VariantIndex] = []
+  for index in 0..declared.length() {
+    let variant = types.VariantIndex(index)
+    if !(type is VariantUnion(variants: permitted, ..) && !permitted.contains(variant)) {
+      mut variants.push(variant)
+    }
+  }
+  variants
+}
+
+fn NameReader.list_field_types(self, type: types.Type) -> List[types.Type]
+  uses Panic
+{
+  let Declared(definition, arguments) | VariantUnion(definition, arguments, ..) = type else {
+    return []
+  }
+  let shape = self.definitions.read_type_interface(definition).shape
+  match shape {
+    Sum(_) => list_variants(type, shape).flat_map(fn(variant) {
+      self.list_variant_fields(definition, arguments, Some(variant))
+    })
+    _ => self.list_variant_fields(definition, arguments, variant: None)
+  }
+}
+
+fn NameReader.list_parts(self, type: types.Type) -> List[types.Type]
+  uses Panic
+{
+  if type_properties.refinement_base(self.definitions, type) is Some(base) {
+    return [own base]
+  }
+  match type {
+    Declared(..) | VariantUnion(..) => self.list_field_types(type)
+    AnonymousTuple(elements) => copy elements
+    Array(element, ..) | Storage(element) | Shared(element) | View(inner: element) | Mut(inner: element) => [copy element]
+    Function(_) | Primitive(_) | GenericParameter(_) | Never | Integer | Hole => []
+  }
+}
+
+fn NameReader.add_type_declarations(self, type: types.Type, listed: mut NameSet)
+  uses Panic, RunForever
+{
+  var pending = [specialization.canonicalize_type(self.type_facts, type)]
+  while mut pending.try_pop() is Some(part) {
+    if !mut listed.types.insert_new(copy part) {
+      continue
+    }
+    if types.find_head(part) is Some(owner) {
+      mut listed.declarations.insert(owner)
+    }
+    for held in own (self.list_parts(part)) {
+      mut pending.push(specialization.canonicalize_type(self.type_facts, held))
+    }
+  }
+}
+
+fn NameReader.list_heap_parts(
+  self,
+  type: types.Type,
+  operation: specialization.RoutineOperation,
+) -> List[specialization.HeapPart]
+  uses Panic, RunForever
+{
+  var parts: List[specialization.HeapPart] = []
+  var visited: Set[types.Type] = []
+  var pending = [self.erase(type)]
+  while mut pending.try_pop() is Some(stored) {
+    if !mut visited.insert_new(copy stored) {
+      continue
+    }
+    match stored {
+      Storage(element) => mut parts.push(specialization.HeapPart.Buffer(element: copy element))
+      Shared(contents) => if operation is Drop {
+        mut parts.push(specialization.HeapPart.Shared(contents: copy contents))
+      }
+      View(inner) => if operation is Equal | Compare | Hash {
+        mut pending.push(copy inner)
+      }
+      Mut(_) => {}
+      Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
+        let shape = self.definitions.read_type_interface(definition).shape
+        if shape is Sum(declared) {
+          for variant in list_variants(stored, shape) {
+            if variant.index < declared.length() && declared[variant.index].allocates() {
+              mut parts.push(specialization.HeapPart.Box(sum: copy stored, variant))
+            } else {
+              for field in own (self.list_variant_fields(definition, arguments, Some(variant))) {
+                mut pending.push(self.erase(field))
+              }
+            }
+          }
+        } else {
+          for field in own (self.list_field_types(stored)) {
+            mut pending.push(self.erase(field))
+          }
+        }
+      }
+      _ => for part in own (self.list_parts(stored)) {
+        mut pending.push(self.erase(part))
+      }
+    }
+  }
+  parts
+}
+
+fn NameReader.add_routines(
+  self,
+  operation: specialization.RoutineOperation,
+  type: types.Type,
+  listed: mut NameSet,
+)
+  uses Panic, RunForever
+{
+  for part in own (self.list_heap_parts(type, operation)) {
+    mut listed.add(specialization.Named.Routine(operation, own part))
+  }
+}
+
+fn NameReader.add_held_type(self, type: types.Type, listed: mut NameSet)
+  uses Panic, RunForever
+{
+  self.add_type_declarations(type, mut listed)
+  self.add_routines(specialization.RoutineOperation.Drop, type, mut listed)
+}
+
+fn find_routine(operation: language.StructuralOperation) -> Option[specialization.RoutineOperation] {
+  match operation {
+    Equal => Some(specialization.RoutineOperation.Equal)
+    Ordered => Some(specialization.RoutineOperation.Compare)
+    Hash => Some(specialization.RoutineOperation.Hash)
+    Encode => None
+  }
+}
+
+fn NameReader.add_operation(self, call: core.OperationCall, listed: mut NameSet)
+  uses Panic, RunForever
+{
+  for target in operations.calls(self.definitions, call) {
+    if target is Function(callee, instantiation) {
+      mut listed.add(specialization.Named.Function(self.name_function(callee, copy instantiation, passed: [])))
+    }
+  }
+  if find_routine(call.operation) is Some(operation) {
+    self.add_routines(operation, call.subject, mut listed)
+  }
+}
+
+fn NameReader.enter_scope(
+  self,
+  scope: definition_names.Scope,
+  substitution: types.Substitution,
+) -> List[types.Substitution]
+  uses Panic
+{
+  match scope {
+    Arm(subject, preceding, shape, parameters) => {
+      let concrete = types.strip_view(specialization.substitute_type(self.type_facts, substitution, subject))
+      let declaration = match types.find_head(concrete) {
+        Some(owner) => self.definitions.find_type_interface(owner)
+        None => None
+      }
+      let actual = types.reflection_shape(concrete, declaration)
+      if preceding.contains(actual) || (shape is Some(expected) && expected != actual) {
+        return []
+      }
+      [specialization.bind_shape(self.definitions, self.type_facts, substitution, concrete, shape, parameters)]
+    }
+    Fields(subject, parameter) => {
+      let concrete = types.strip_view(specialization.substitute_type(self.type_facts, substitution, subject))
+      self.list_field_types(concrete).map(fn(field) {
+        let type = specialization.substitute_type(self.type_facts, substitution, field)
+        types.bind_argument(parameter, types.Argument.Type(own type), copy substitution)
+      })
+    }
+    Provided(_) | Lambda(_) => [copy substitution]
+  }
+}
+
+fn Caller.reach(self, scopes: List[definition_names.Scope], substitution: types.Substitution) -> Reached {
+  var reached = Reached(visible: Set.from_elements(copy self.received), is_in_lambda: false)
+  for scope in scopes {
+    match scope {
+      Provided(capabilities) => for capability in capabilities {
+        mut reached.visible.insert(capability)
+      }
+      Lambda(uses) => {
+        let received = list_every_evidence(types.substitute_capabilities(substitution, uses))
+        reached = Reached(visible: Set.from_elements(own received), is_in_lambda: true)
+      }
+      Arm(..) | Fields(..) => {}
+    }
+  }
+  reached
+}
+
+fn NameReader.add_call(
+  self,
+  caller: Caller,
+  reached: Reached,
+  definition: identity.DefinitionId,
+  arguments: own List[types.Argument],
+  listed: mut NameSet,
+)
+  uses Panic, RunForever
+{
+  var passed = copy reached.visible
+  let uses = self.read_uses(specialization.Instance(definition, arguments: copy arguments))
+  if !reached.is_in_lambda
+    && caller.own_provider is Some(own_provider)
+    && !passed.contains(own_provider.capability)
+    && list_every_evidence(uses).contains(own_provider.capability)
+  {
+    mut passed.insert(own_provider.capability)
+    mut listed.add(specialization.Named.ProviderTable(copy own_provider.provider))
+  }
+  let missing = list_evidence(uses, is_conditional: false).filter(fn(capability) { !passed.contains(capability) })
+  if !missing.is_empty() {
+    if missing.all(fn(capability) { caller.function.absent.contains(capability) }) {
+      return
+    }
+    Panic.crash("compiler bug: a call in ${caller.function.instance.definition.to_string()} lacks a capability")
+  }
+  mut listed.add(specialization.Named.Function(self.name_function(definition, own arguments, passed)))
+}
+
+fn NameReader.add_adapter(
+  self,
+  definition: identity.DefinitionId,
+  arguments: own List[types.Argument],
+  type: types.Type,
+  listed: mut NameSet,
+)
+  uses Panic, RunForever
+{
+  let Function(function_type) = types.strip_view(self.erase(type)) else {
+    Panic.crash("compiler bug: the function value ${definition.to_string()} has no function type")
+  }
+  let passed = Set.from_elements(list_every_evidence(function_type.uses))
+  let function = self.name_function(definition, own arguments, passed)
+  mut listed.add(specialization.Named.Adapter(own function, type: copy function_type))
+}
+
+fn NameReader.add_foreign(self, binding: libc.Binding, listed: mut NameSet)
+  uses Panic
+{
+  for parameter in libc.describe_binding(binding).parameters {
+    match parameter {
+      Callback(callback) => mut listed.add(
+        specialization.Named.Callback(identity.make_definition_id(callback.location())),
+      )
+      Table(..) => mut listed.add(specialization.Named.MethodTable(binding))
+      _ => {}
+    }
+  }
+}
+
+fn NameReader.add_name(
+  self,
+  caller: Caller,
+  scoped: definition_names.ScopedName,
+  substitution: types.Substitution,
+  listed: mut NameSet,
+)
+  uses Panic, RunForever
+{
+  let reached = caller.reach(scoped.scopes, substitution)
+  match scoped.name {
+    Call(function, arguments) =>
+      self.add_call(caller, reached, function, self.substitute_arguments(substitution, arguments), mut listed)
+    FunctionValue(function, arguments, type) => self.add_adapter(
+      function,
+      self.substitute_arguments(substitution, arguments),
+      self.substitute(substitution, type),
+      mut listed,
+    )
+    Constant(constant) => mut listed.add(specialization.Named.Constant(constant))
+    Operation(operation, subject) =>
+      self.add_operation(core.OperationCall(operation, subject: self.substitute(substitution, subject)), mut listed)
+    Copy(subject) =>
+      self.add_routines(specialization.RoutineOperation.Copy, self.substitute(substitution, subject), mut listed)
+    Type(type) => self.add_held_type(self.substitute(substitution, type), mut listed)
+    Provide(capability, implementation, arguments, is_locked) => {
+      let provider = self.definitions.read_provider_interface(implementation)
+      let bound = types.list_bound_types(provider.provider_generics, arguments).map(fn(argument) {
+        types.Argument.Type(self.substitute(substitution, argument))
+      })
+      mut listed.add(specialization.Named.ProviderTable(self.name_provider(implementation, bound)))
+      if is_locked {
+        mut listed.add(specialization.Named.LockedTable(capability))
+      }
+    }
+    Invariant(subject) => {
+      let concrete = types.strip_view(self.substitute(substitution, subject))
+      if concrete is Declared(definition, arguments)
+        && self.definitions.read_type_interface(definition).invariants is Runtime(_)
+      {
+        let type_arguments = arguments.map(fn(argument) { types.Argument.Type(copy argument) })
+        self.add_call(caller, reached, definition, own type_arguments, mut listed)
+      }
+    }
+    Foreign((runtime: Native(binding))) => self.add_foreign(binding, mut listed)
+    Foreign(_) => {}
+  }
+}
+
+fn NameReader.find_own_provider(self, instance: specialization.Instance) -> Option[OwnProvider]
+  uses Panic, RunForever
+{
+  let container = self.definitions.read_declaration(instance.definition).container()?
+  let interface = self.definitions.find_provider_interface(container)?
+  var arguments: List[types.Argument] = []
+  for index, argument in instance.arguments.enumerate() {
+    if index < interface.provider_generics.length() {
+      mut arguments.push(copy argument)
+    }
+  }
+  Some(OwnProvider(capability: interface.capability, provider: self.name_provider(container, arguments)))
+}
+
+fn NameReader.list_function(
+  self,
+  function: specialization.FunctionName,
+  names: List[definition_names.ScopedName],
+) -> ListedName
+  uses Panic, RunForever
+{
+  let instance = function.instance
+  let received = list_every_evidence(self.read_uses(instance)).filter(fn(capability) {
+    !function.absent.contains(capability)
+  })
+  let caller = Caller(
+    function: copy function,
+    own received,
+    own_provider: self.find_own_provider(instance),
+  )
+  let substitution = self.make_substitution(instance)
+  var listed = NameSet.start([instance.definition])
+  let signature = self.read_function_signature(instance.definition)
+  for parameter in signature.parameters {
+    if !parameter.is_proof {
+      self.add_held_type(self.substitute(substitution, parameter.type), mut listed)
+    }
+  }
+  self.add_held_type(self.substitute(substitution, signature.output), mut listed)
+  for scoped in names {
+    if scoped.is_proof {
+      continue
+    }
+    if scoped.name.target() is Some(target) {
+      mut listed.declarations.insert(target)
+    }
+    var substitutions = [copy substitution]
+    for scope in scoped.scopes {
+      substitutions = substitutions.flat_map(fn(outer) { self.enter_scope(scope, outer) })
+    }
+    for inner in substitutions {
+      self.add_name(caller, scoped, inner, mut listed)
+    }
+  }
+  (own listed).finish(specialization.Named.Function(copy function))
+}
+
+fn NameReader.find_held_type(
+  self,
+  type: types.Type,
+  variant: Option[types.VariantIndex],
+  field: types.FieldIndex,
+) -> Option[types.Type]
+  uses Panic
+{
+  match type {
+    AnonymousTuple(elements) => copy elements.get(field.index)
+    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
+      let declaration = self.definitions.read_type_interface(definition)
+      let fields = types.instantiate_fields(declaration.shape, declaration.type_generics, arguments, variant)?
+      match fields.get(field.index) {
+        Some(declared) => Some(copy declared.type)
+        None => None
+      }
+    }
+    _ => None
+  }
+}
+
+fn NameReader.add_value(self, type: types.Type, value: constant_value.ConstantValue, listed: mut NameSet)
+  uses Panic, RunForever
+{
+  let held = types.strip_view(self.erase(type))
+  match value {
+    Function(definition, instantiation) => self.add_adapter(definition, copy instantiation, held, mut listed)
+    Array(elements) | Storage(elements, ..) => {
+      let Array(element, ..) | Storage(element) = held else {
+        Panic.crash("compiler bug: a constant holds elements in a type without elements")
+      }
+      for member in elements {
+        self.add_value(element, member, mut listed)
+      }
+    }
+    Construct(variant, fields) => for field in fields {
+      let Some(field_type) = self.find_held_type(held, variant, field.field) else {
+        Panic.crash("compiler bug: a constant holds a field that its type lacks")
+      }
+      self.add_value(field_type, field.value, mut listed)
+    }
+    Unit | Bool(_) | Integer(..) | Float32(_) | Float64(_) | Character(_) => {}
+  }
+}
+
+fn NameReader.list_constant(self, constant: identity.DefinitionId, evaluations: Evaluations) -> ListedName
+  uses Panic, RunForever
+{
+  var listed = NameSet.start([constant])
+  if evaluations.outcomes.get(prover.Evaluation.ConstantValue(constant)) is Some(Evaluated(value))
+    && self.definitions.find_interface(constant) is Some(ConstantInterface(declared))
+  {
+    self.add_type_declarations(declared.type, mut listed)
+    self.add_value(declared.type, value, mut listed)
+  }
+  (own listed).finish(specialization.Named.Constant(constant))
+}
+
+fn NameReader.list_contents(self, part: specialization.HeapPart) -> List[types.Type]
+  uses Panic
+{
+  match part {
+    Buffer(element) => [copy element]
+    Shared(contents) => [copy contents]
+    Box(sum, variant) => match sum {
+      Declared(definition, arguments) | VariantUnion(definition, arguments, ..) =>
+        self.list_variant_fields(definition, arguments, Some(variant))
+      _ => Panic.crash("compiler bug: a boxed variant belongs to no sum")
+    }
+  }
+}
+
+fn list_runtime_functions() -> List[identity.DefinitionId] {
+  var functions = [
+    identity.make_well_known_id(well_known.Item.InitializeSeed),
+    identity.make_well_known_id(well_known.Item.RunScheduler),
+  ]
+  for name in ["finish_task", "blocking_begin", "blocking_end"] {
+    mut functions.push(identity.make_definition_id(path.make_standard_path(["system", "tasks"], name: copy name)))
+  }
+  functions
+}
+
+fn NameReader.add_entry(self, entered: identity.DefinitionId, listed: mut NameSet)
+  uses Panic, RunForever
+{
+  let signature = self.definitions.read_signature(entered)
+  let capabilities = list_every_evidence(signature.uses)
+  let function = self.name_function(entered, [], passed: Set.from_elements(copy capabilities))
+  mut listed.add(specialization.Named.Function(own function))
+  for capability in capabilities {
+    mut listed.declarations.insert(capability)
+    if self.definitions.read_capability_interface(capability).system_provider is Some(system) {
+      let provided = self.definitions.read_provider_interface(system.implementation).for_type
+      mut listed.add(specialization.Named.ProviderTable(self.name_provider(system.implementation, arguments: [])))
+      if system.constructor is Some(constructor) {
+        mut listed.add(self.name_plain_function(constructor))
+      }
+      self.add_held_type(provided, mut listed)
+    }
+  }
+  if signature.parameters.first() is Some(parameter) {
+    mut listed.add(self.name_plain_function(identity.make_well_known_id(well_known.Item.TextCopiedFrom)))
+    self.add_held_type(parameter.type, mut listed)
+  }
+}
+
+fn NameReader.list_generated(self, named: specialization.Named) -> ListedName
+  uses Panic, RunForever
+{
+  var listed = NameSet.start([])
+  match named {
+    Function(_) | Part(..) | Constant(_) | CapabilityKey(_) | TestTable =>
+      Panic.crash("compiler bug: the list holds a name that is no generated function or table")
+    Routine(operation, part) => for held in own (self.list_contents(part)) {
+      self.add_type_declarations(held, mut listed)
+      self.add_routines(operation, held, mut listed)
+    }
+    ProviderTable(provider) => {
+      mut listed.declarations.insert(provider.implementation)
+      for slot in 0..self.definitions.read_provider_interface(provider.implementation).slots.length() {
+        mut listed.add(specialization.Named.ProviderEntry(provider: copy provider, slot))
+      }
+    }
+    ProviderEntry(provider, slot) => {
+      mut listed.declarations.insert(provider.implementation)
+      let interface = self.definitions.read_provider_interface(provider.implementation)
+      let Some(method) = interface.slots.get(slot) else {
+        Panic.crash("compiler bug: a provider has no method in slot ${slot}")
+      }
+      let passed = Set.from_elements(list_every_evidence(interface.uses))
+      mut listed.add(specialization.Named.Function(self.name_function(method, copy provider.arguments, passed)))
+    }
+    LockedTable(capability) => {
+      mut listed.declarations.insert(capability)
+      for slot in 0..self.definitions.read_capability_interface(capability).methods.length() {
+        mut listed.add(specialization.Named.LockedEntry(capability, slot))
+      }
+    }
+    LockedEntry(capability, ..) => mut listed.declarations.insert(capability)
+    Callback(function) => mut listed.add(self.name_plain_function(function))
+    MethodTable(binding) => for callback in own (libc.describe_binding(binding).callbacks()) {
+      mut listed.add(specialization.Named.Callback(identity.make_definition_id(callback.location())))
+    }
+    Adapter(function, type) => {
+      self.add_type_declarations(types.Type.Function(copy type), mut listed)
+      mut listed.add(specialization.Named.Function(copy function))
+    }
+    ProgramEntry(main) => {
+      self.add_entry(main, mut listed)
+      for function in own (list_runtime_functions()) {
+        mut listed.add(self.name_plain_function(function))
+      }
+    }
+    TestEntry(test_definition) => self.add_entry(test_definition, mut listed)
+  }
+  (own listed).finish(named)
+}
