@@ -396,8 +396,11 @@ that nothing uses can have no home. `blocks_are_typed`,
 `computed_values_are_typed`, and `entry_takes_the_parameters` state that types
 match: every operand of `Step.operands` is a scalar, every contents operand names
 a region, and the arguments of an edge, a call, and a `Return` agree in number and
-type with what receives them. The checker is tested for guarded operands and the
-linearity of contents, and does not state them as postconditions.
+type with what receives them. `computed_values_are_guarded` states that a divisor is
+a constant or has the claim of a `Refine` step that excludes zero, and the same for
+a conversion to an integer; the claim is found at the home of the value.
+`regions_are_separate` states that no two regions name overlapping places. The
+checker is tested for the linearity of contents, and does not state it yet.
 
 `ssa.check` cannot see that two regions name the same memory, because an
 address carries no region. Disjointness is a claim of the partition, and each
