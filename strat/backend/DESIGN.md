@@ -454,6 +454,14 @@ open. A `Location` comes from a slot of a local or of the function, from another
 or from an address by `locate_memory`. `lend_value` lends the memory of a value to a closure
 in the same way. A closure could still copy the location that it is lent.
 
+**An address and its memory are one value.** An `emission.Memory` holds an address and the
+place that it lies in, and only `emission` makes one: from a slot, an allocation, a root
+outside of the function, or another `Memory` of which it is a part. A `values.Held` is a
+pointer with the place that it points to, and only `values` makes one. `emission.follow_pointer`
+is the one function that takes an address and a place apart from each other. It is for a
+pointer whose place no construction knows: one that a call returned, one that `values` holds,
+and one that a loop of `runtime` moves through a list. Its caller vouches for the pair.
+
 ## Information between layers
 
 A layer never reconstructs what an earlier layer knew. A reconstruction can
