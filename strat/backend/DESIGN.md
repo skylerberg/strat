@@ -384,7 +384,11 @@ can index a checked function without `Panic`. `Function.homes` gives the point
 where each value becomes available. The theorem `uses_are_available` states for a
 block that the home of each scalar operand precedes its use in a step, a
 terminator, or an edge. A proof names it where it needs the fact, so the
-quantifiers stay out of the context of every other proof. A computed value
+quantifiers stay out of the context of every other proof.
+`computed_values_follow_their_operands` states that a computed value is available
+no earlier than its operands, and `definitions_are_homes` that the home of a
+parameter is the start of its block and the home of an output the point after its
+step. The order of homes is transitive. A computed value
 that nothing uses can have no home. The checker is tested for the other
 properties and does not state them as postconditions.
 
