@@ -440,6 +440,12 @@ These paths have no `end`: one that stops the program, and any path for a parame
 captured local, a drop flag, or a temporary that `description` adds. Their storage lasts as
 long as the function, which costs bytes and is never wrong.
 
+A slot that is no local of the graph states its lifetime where `lowering` reserves it.
+`Lifetime.Statement` is for a value that one statement builds in memory and consumes:
+`Writer.end_statement` ends it. `Lifetime.Function` is for what outlives the statement: an
+environment, a record of evidence, the storage of a parameter, and the element that the
+head of a loop pulls. `Lifetime.Local` is for a local, which `end` names.
+
 ## Information between layers
 
 A layer never reconstructs what an earlier layer knew. A reconstruction can
