@@ -2198,15 +2198,20 @@ test "theorems, bit_vector, and evaluation" {
 |---|---|
 | `strat new NAME` | Create package `NAME` in a new directory |
 | `strat check [FILE]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
-| `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`) |
-| `strat run [--release] [FILE] [ARG...]` | Build and run (use `--` before args starting with `-` or ending in `.strat`) |
-| `strat build [-o PATH] [--dev] [FILE]` | Release build; rejects reachable `todo` or `echo` |
+| `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`, `--native`) |
+| `strat run [--release \| --native] [FILE] [ARG...]` | Build and run (use `--` before args starting with `-` or ending in `.strat`) |
+| `strat build [-o PATH] [--dev [--native]] [FILE]` | Release build; rejects reachable `todo` or `echo` |
 | `strat install [DIRECTORY \| FILE]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
 
 - **Single-file mode:** passing a `.strat` file runs the command on that file
   as a standalone package depending only on `standard` (no manifest needed).
   For `strat test`, a `.strat` file inside the current project selects that
   file's tests instead.
+- **Native backend:** `--native` compiles with the compiler's own backend, which
+  needs no C compiler and after an edit compiles only what the edit changes. It
+  runs on arm64 macOS and x86-64 Linux and has only development builds, so
+  `strat build` takes it together with `--dev`. `strat test --native` runs every
+  selected test, since it caches no results.
 - **Common flags and exit codes:** every command accepts `-C DIRECTORY`, and
   every command except `new` accepts `--json` and `--skip-proofs`. Exit codes
   are `0` (ok), `1` (code error), and `2` (invocation/tool error).
