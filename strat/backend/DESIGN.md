@@ -165,11 +165,13 @@ A program that the C backend compiles and this one does not is a defect.
   other case unreachable. A crash that names a compiler bug marks a proof
   that is missing.
 - The front end knows nothing of sizes, layouts, or limits of a target. A type
-  can have more elements than memory has bytes, by the length of an array.
-  Such a program compiles, and a function that needs a value of the type ends
-  as it does for any value that does not fit: the stack is exhausted.
+  can have more elements than memory has bytes, by the length of an array or
+  by records that nest. Such a program compiles, and a function whose locals
+  do not fit into memory ends as any function does whose frame is too large:
+  the stack is exhausted.
 - The distance of a call is the linker's matter. It reaches a far target
-  through a stub.
+  through a stub. An image holds at most 2 GiB, since the rows of the function
+  table hold signed distances of 32 bits.
 - Only the edges can fail: the store, and writing the image, when the disk or
   the system refuses.
 
