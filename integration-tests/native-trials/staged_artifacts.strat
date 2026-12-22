@@ -1,0 +1,112 @@
+use backend.store
+use standard.files
+
+type MemoryUse(resident_kilobytes: UInt64, peak_kilobytes: UInt64)
+
+type StageUse(name: String, elapsed: Duration, memory: Option[MemoryUse], artifact_count: UInt64, payload_bytes: UInt64)
+
+type StagedArtifacts(held: store.SqliteArtifacts, stages: List[StageUse], started: Duration)
+
+fn read_kilobytes(status: String, field: String) -> Option[UInt64] {
+  for line in status.lines() {
+    if line.strip_prefix(field) is Some(written) {
+      return UInt64.parse(written.trim().split(" ").first()?).ok()
+    }
+  }
+  None
+}
+
+fn read_memory_use(status: String) -> Option[MemoryUse] {
+  Some(
+    MemoryUse(resident_kilobytes: read_kilobytes(status, "VmRSS:")?, peak_kilobytes: read_kilobytes(status, "VmHWM:")?),
+  )
+}
+
+fn take_memory_use() -> Option[MemoryUse]
+  uses FileRead, FileWrite
+{
+  let status = FileRead.read_text(files.Path.new("/proc/self/status")).ok()?
+  let _ = FileWrite.write_text(files.Path.new("/proc/self/clear_refs"), contents: "5")
+  read_memory_use(status)
+}
+
+fn join_memory(first: Option[MemoryUse], second: Option[MemoryUse]) -> Option[MemoryUse] {
+  match first, second {
+    Some(earlier), Some(later) => Some(
+      MemoryUse(
+        resident_kilobytes: later.resident_kilobytes,
+        peak_kilobytes: Ordered.max(earlier.peak_kilobytes, later.peak_kilobytes),
+      ),
+    )
+    _, _ => None
+  }
+}
+
+fn StageUse.show(self) -> String {
+  let memory = match self.memory {
+    Some(used) => "${used.resident_kilobytes / 1024} MB at its end, ${used.peak_kilobytes / 1024} MB at its peak"
+    None => "memory unknown"
+  }
+  "${self.name}\t${self.elapsed.total_milliseconds()} ms\t${memory}\t${self.artifact_count} artifacts, ${self.payload_bytes} bytes"
+}
+
+fn StagedArtifacts.create(held: own store.SqliteArtifacts) -> StagedArtifacts
+  uses Clock
+{
+  StagedArtifacts(own held, stages: [], started: Clock.monotonic())
+}
+
+fn StagedArtifacts.record(mut self, name: String, artifact_count: UInt64, payload_bytes: UInt64)
+  uses Clock, FileRead, FileWrite
+{
+  let elapsed = Clock.monotonic().subtract(self.started)
+  let memory = take_memory_use()
+  self.started = Clock.monotonic()
+  let last = self.stages.length().checked_subtract(1)
+  if last is Some(index) && self.stages[index].name == name {
+    let previous = self.stages[index]
+    self.stages[index] = StageUse(
+      name: name.copy(),
+      elapsed: previous.elapsed.add(elapsed),
+      memory: join_memory(previous.memory, memory),
+      artifact_count: previous.artifact_count.wrapping_add(artifact_count),
+      payload_bytes: previous.payload_bytes.wrapping_add(payload_bytes),
+    )
+  } else {
+    mut self.stages.push(StageUse(name: name.copy(), elapsed, memory, artifact_count, payload_bytes))
+  }
+}
+
+impl capability store.ArtifactStore for StagedArtifacts uses Clock, FileRead, FileWrite, RunForever {
+  fn read(mut self, keys: List[store.Key]) -> Result[List[Option[store.Artifact]], store.StoreError] {
+    let artifacts = provide mut self.held {
+      store.ArtifactStore.read(keys)
+    }?
+    if keys.first() is Some(key) {
+      var artifact_count: UInt64 = 0
+      var payload_bytes: UInt64 = 0
+      for artifact in artifacts {
+        if artifact is Some(present) {
+          artifact_count = artifact_count.wrapping_add(1)
+          payload_bytes = payload_bytes.wrapping_add(present.payload.length())
+        }
+      }
+      mut self.record("until read ${name_variants(key.stage)}", artifact_count, payload_bytes)
+    }
+    Ok(own artifacts)
+  }
+
+  fn write(mut self, entries: List[(store.Key, store.Artifact)]) -> Result[Unit, store.StoreError] {
+    provide mut self.held {
+      store.ArtifactStore.write(entries)
+    }?
+    if entries.first() is Some((key, _)) {
+      var payload_bytes: UInt64 = 0
+      for (_, artifact) in entries {
+        payload_bytes = payload_bytes.wrapping_add(artifact.payload.length())
+      }
+      mut self.record("until written ${name_variants(key.stage)}", entries.length(), payload_bytes)
+    }
+    Ok(Unit)
+  }
+}
