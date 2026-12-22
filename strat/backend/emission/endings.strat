@@ -1,186 +1,179 @@
-use backend.regions
+use backend.signature
 use backend.ssa
 use standard.collections
 
-type EndedMemory(region: ssa.RegionId, places: List[PlaceId], is_moved: Bool)
+type StepPosition(block: UInt64, step: UInt64)
 
-fn reaches_again(places: collections.Interner[ssa.Place], ended: EndedMemory, place: PlaceId) -> Bool {
-  ended.is_moved || !ended.places.any(fn(name) { place_covers(places, name, place) })
+type EndedMemory(names: List[PlaceId], is_moved: Bool)
+
+type EndingCondition =
+  | HoldsOnly(extent: signature.Extent)
+  | HasSingleOwner
+  | IsNotWritten
+
+type PossibleEnding(memory: EndedMemory, condition: EndingCondition)
+
+type RegionEvent(
+  position: StepPosition,
+  accessed: List[PlaceId],
+  is_created: Bool,
+  is_written: Bool,
+  endings: List[PossibleEnding],
+)
+
+fn RegionEvent.absorb(mut self, later: own RegionEvent) {
+  mut self.accessed.append(own later.accessed)
+  self.is_created = self.is_created || later.is_created
+  self.is_written = self.is_written || later.is_written
+  mut self.endings.append(own later.endings)
 }
 
-type Accesses(places: Map[ssa.RegionId, Set[PlaceId]])
-
-fn OwnedRegions.find_accesses(self, accessed: List[PlaceId]) -> Accesses {
-  var places: Map[ssa.RegionId, Set[PlaceId]] = [:]
-  for place in accessed {
-    for region in self.list_overlapping([place]) {
-      mut places.get_or_insert(region, default: []).insert(place)
-    }
-  }
-  Accesses(own places)
-}
-
-fn OwnedRegions.reach(self, accesses: Accesses, ended: EndedMemory) -> Bool {
-  if accesses.places.get(ended.region) is Some(accessed) {
-    for place in accessed {
-      if reaches_again(self.places, ended, place) {
-        return true
-      }
-    }
-  }
-  false
-}
-
-fn OwnedRegions.find_block_accesses(self, blocks: List[TracedBlock]) -> List[List[Accesses]] {
-  blocks.map(fn(block) { block.steps.map(fn(traced) { self.find_accesses(list_accessed_places(traced)) }) })
-}
-
-fn merge_accesses(blocks: List[List[Accesses]]) -> Accesses {
-  var places: Map[ssa.RegionId, Set[PlaceId]] = [:]
-  for steps in blocks {
-    for accesses in steps {
-      for region, accessed in accesses.places {
-        let known = mut places.get_or_insert(region, default: [])
-        for place in accessed {
-          mut known.insert(place)
-        }
-      }
-    }
-  }
-  Accesses(own places)
-}
-
-fn list_accessed_places(traced: TracedStep) -> List[PlaceId] {
-  if traced.step is Discard(_) {
-    return []
-  }
-  var places = copy traced.footprint.reads
-  mut places.append_items(traced.footprint.writes)
-  mut places.append_items(traced.footprint.consumes)
-  own places
-}
-
-fn OwnedRegions.end_memory(self, memory: Location, is_moved: Bool) -> List[EndedMemory] {
-  match self.locate(memory.first()) {
-    Some(region) if self.owns_alone(region, memory) => [EndedMemory(region, places: memory.places(), is_moved)]
-    _ => []
+fn RegionEvent.permits(self, condition: EndingCondition, facts: RegionFacts) -> Bool {
+  match condition {
+    HoldsOnly(extent) => facts.holds_only(extent)
+    HasSingleOwner => facts.has_single_owner()
+    IsNotWritten => facts.has_single_owner() && !self.is_written && !self.is_created
   }
 }
 
-fn OwnedRegions.list_endings(self, traced: TracedStep) -> List[EndedMemory] {
-  match traced.step {
-    Free(memory, ..) => self.end_memory(memory.location, is_moved: false)
-    Adopt(memory, owner) => {
-      var endings = self.end_memory(owner, is_moved: false)
-      mut endings.append(self.end_memory(memory, is_moved: true))
-      endings
-    }
-    Discard(memory) =>
-      self.list_ended(memory).map(fn(region) { EndedMemory(region, places: memory.places(), is_moved: false) })
-    Call(..) => self.list_consumed(traced.footprint).map(fn(region) {
-      EndedMemory(region, places: copy traced.footprint.consumes, is_moved: false)
-    })
-    _ => []
+type EventLog(by_region: List[List[RegionEvent]])
+
+fn EventLog.open(mut self, region: ssa.RegionId, position: StepPosition) -> Option[mut RegionEvent]
+  ensures self.by_region.length() == old(self).by_region.length()
+{
+  let events = mut self.by_region.get_mut(region.index)?
+  let is_open = events.last() is Some(event) && event.position == position
+  if !is_open {
+    mut events.push(RegionEvent(position, accessed: [], is_created: false, is_written: false, endings: []))
   }
+  let last = events.length() - 1
+  mut events.get_mut(last)
 }
 
-type BlockEndings(steps: List[List[EndedMemory]])
-
-fn list_block_endings(owned: OwnedRegions, blocks: List[TracedBlock], accesses: Accesses) -> List[BlockEndings] {
-  blocks.map(fn(block) {
-    BlockEndings(
-      steps: block.steps.map(fn(traced) {
-        owned.list_endings(traced).filter(fn(ended) { owned.reach(accesses, ended) })
-      }),
-    )
-  })
-}
-
-fn enter_with_endings(
-  flow: BlockFlow,
-  endings: List[BlockEndings],
-  leaving: List[Set[EndedMemory]],
-) -> Set[EndedMemory] {
-  var pending: Set[EndedMemory] = []
-  for source in flow.sources {
-    if leaving.get(source) is Some(left) {
-      for ended in left {
-        mut pending.insert(copy ended)
-      }
-    }
-  }
-  for index in flow.loop {
-    if endings.get(index) is Some(block) {
-      for ended_by_step in block.steps {
-        for ended in ended_by_step {
-          mut pending.insert(copy ended)
-        }
-      }
-    }
-  }
-  pending
-}
-
-fn establish(pending: own Set[EndedMemory], owned: OwnedRegions, established: List[PlaceId]) -> Set[EndedMemory] {
-  if pending.is_empty() || established.is_empty() {
-    return own pending
-  }
-  let regions = owned.list_overlapping(established)
-  var remaining: Set[EndedMemory] = []
-  for ended in pending {
-    mut remaining.insert(
-      EndedMemory(
-        region: ended.region,
-        places: copy ended.places,
-        is_moved: ended.is_moved && !regions.contains(ended.region),
+fn EventLog.end_object(mut self, owned: OwnedRegions, position: StepPosition, location: Location, is_moved: Bool)
+  ensures self.by_region.length() == old(self).by_region.length()
+{
+  if location is One(place)
+    && find_place(owned.places, place) is Some(object)
+    && is_owned_object(object)
+    && owned.locate(place) is Some(region)
+    && mut self.open(region, position) is Some(event)
+  {
+    mut event.endings.push(
+      PossibleEnding(
+        memory: EndedMemory(names: [place], is_moved),
+        condition: EndingCondition.HoldsOnly(object.extent),
       ),
     )
   }
-  remaining
 }
 
-fn find_reused_regions(owned: OwnedRegions, blocks: List[TracedBlock], flow: List[BlockFlow]) -> Set[ssa.RegionId]
-  requires flow.length() == blocks.length()
+fn EventLog.discard(mut self, owned: OwnedRegions, position: StepPosition, location: Location)
+  ensures self.by_region.length() == old(self).by_region.length()
 {
-  let accesses = owned.find_block_accesses(blocks)
-  let endings = list_block_endings(owned, blocks, merge_accesses(accesses))
-  var reused: Set[ssa.RegionId] = []
-  var leaving: List[Set[EndedMemory]] = []
-  for index, block in blocks.enumerate() {
-    var pending = enter_with_endings(flow[index], endings, leaving)
-    for step_index, traced in block.steps.enumerate() {
-      if !pending.is_empty() && accesses.get(index) is Some(steps) && steps.get(step_index) is Some(accessed) {
-        for ended in pending {
-          if owned.reach(accessed, ended) {
-            mut reused.insert(ended.region)
-          }
-        }
-      }
-      pending = establish(own pending, owned, traced.footprint.creates)
-      if endings.get(index) is Some(listed) && listed.steps.get(step_index) is Some(ended_by_step) {
-        for ended in ended_by_step {
-          mut pending.insert(copy ended)
+  let One(place) = location else {
+    return
+  }
+  for region in owned.list_overlapping([place])
+    invariant self.by_region.length() == old(self).by_region.length()
+  {
+    if find_place(owned.places, place) is Some(object)
+      && owned.regions().get(region.index) is Some(held)
+      && contains_object(held, object)
+      && mut self.open(region, position) is Some(event)
+    {
+      mut event.endings.push(
+        PossibleEnding(memory: EndedMemory(names: [place], is_moved: false), condition: EndingCondition.HasSingleOwner),
+      )
+    }
+  }
+}
+
+fn EventLog.consume(mut self, owned: OwnedRegions, position: StepPosition, consumes: List[PlaceId])
+  ensures self.by_region.length() == old(self).by_region.length()
+{
+  let objects = consumes.filter_map(fn(place) { copy find_place(owned.places, place) })
+  for region in owned.list_overlapping(consumes)
+    invariant self.by_region.length() == old(self).by_region.length()
+  {
+    if owned.regions().get(region.index) is Some(held)
+      && contains_consumed_object(held, objects)
+      && mut self.open(region, position) is Some(event)
+    {
+      mut event.endings.push(
+        PossibleEnding(
+          memory: EndedMemory(names: copy consumes, is_moved: false),
+          condition: EndingCondition.IsNotWritten,
+        ),
+      )
+    }
+  }
+}
+
+fn EventLog.record_accesses(mut self, owned: OwnedRegions, position: StepPosition, footprint: NamedFootprint)
+  ensures self.by_region.length() == old(self).by_region.length()
+{
+  for places in [footprint.reads, footprint.writes, footprint.consumes]
+    invariant self.by_region.length() == old(self).by_region.length()
+  {
+    for place in places
+      invariant self.by_region.length() == old(self).by_region.length()
+    {
+      for region in owned.list_overlapping([place])
+        invariant self.by_region.length() == old(self).by_region.length()
+      {
+        if mut self.open(region, position) is Some(event) {
+          mut event.accessed.push(place)
         }
       }
     }
-    mut leaving.push(own pending)
   }
-  reused
+  for region in owned.list_overlapping(footprint.writes)
+    invariant self.by_region.length() == old(self).by_region.length()
+  {
+    if mut self.open(region, position) is Some(event) {
+      event.is_written = true
+    }
+  }
 }
 
-fn own_regions(
-  places: collections.Interner[ssa.Place],
-  partition: own regions.Partition,
-  outputs: Set[UInt64],
-  blocks: List[TracedBlock],
-  flow: List[BlockFlow],
-) -> OwnedRegions
-  views places
-  requires flow.length() == blocks.length()
-  ensures identical(result.partition, old(partition)) && identical(result.places, places)
+fn EventLog.record(mut self, owned: OwnedRegions, position: StepPosition, traced: TracedStep)
+  ensures self.by_region.length() == old(self).by_region.length()
 {
-  let overlapping = list_overlapping_regions(places, partition)
-  var owned = OwnedRegions(places, own partition, own overlapping, outputs: copy outputs, reused: [])
-  owned.reused = find_reused_regions(owned, blocks, flow)
-  own owned
+  if !(traced.step is Discard(_)) {
+    mut self.record_accesses(owned, position, traced.footprint)
+  }
+  for region in owned.list_overlapping(traced.footprint.creates)
+    invariant self.by_region.length() == old(self).by_region.length()
+  {
+    if mut self.open(region, position) is Some(event) {
+      event.is_created = true
+    }
+  }
+  match traced.step {
+    Free(memory, ..) => mut self.end_object(owned, position, memory.location, is_moved: false)
+    Adopt(memory, owner) => {
+      mut self.end_object(owned, position, owner, is_moved: false)
+      mut self.end_object(owned, position, memory, is_moved: true)
+    }
+    Discard(memory) => mut self.discard(owned, position, memory)
+    Call(..) => mut self.consume(owned, position, traced.footprint.consumes)
+    _ => {}
+  }
+}
+
+fn list_events(owned: OwnedRegions, blocks: List[TracedBlock]) -> List[List[RegionEvent]]
+  ensures result.length() == owned.regions().length()
+{
+  var log = EventLog(by_region: owned.regions().map(fn(_) { [] }))
+  for block_index, block in blocks.enumerate()
+    invariant log.by_region.length() == owned.regions().length()
+  {
+    for step_index, traced in block.steps.enumerate()
+      invariant log.by_region.length() == owned.regions().length()
+    {
+      mut log.record(owned, position: StepPosition(block: block_index, step: step_index), traced)
+    }
+  }
+  own log.by_region
 }

@@ -117,6 +117,14 @@ out, and where evidence and captured values are stored. `translation` answers ho
   partition puts the memory and the owner of an `Adopt` into one region. After an
   `Adopt`, a use of the same name counts as well, until a step establishes the
   memory. No step therefore reads the empty contents of memory that has another name.
+- **Each region is searched for such a name by itself.** `list_events` goes over the
+  steps once and gives each region the steps that touch it. The search starts at the
+  steps that end the region and visits only blocks from which its last access can be
+  reached, so its cost is the part of the graph in which the region is live.
+- **Moves join regions in a disjoint set.** A move whose memory or owner cannot stay
+  a region of its own joins the two. Only the joined region is searched again, and
+  only its moves are decided again. A join leaves one region less, so the worklist
+  ends.
 - **Inlining is substitution, and it cannot fail.** `inline` works on bodies, before
   memory has regions. It renames values, slots, and blocks, replaces a place under a
   parameter by the places that the argument may point to, and replaces a place under
