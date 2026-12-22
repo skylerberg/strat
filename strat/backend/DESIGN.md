@@ -62,6 +62,24 @@ that it mentions, and `type_properties`.
 - **A name stands for the same thing on both sides.** The list and the graph make a symbol
   from the same `specialization.Named`.
 
+## Generated functions
+
+Some functions of a program are declared nowhere: the entry of the program, a method of
+a provider as a table calls it, the same method under a lock, a function as the value of
+a function type, and a function that C calls. `describe_generated` writes each as an
+executable graph, with the operations that `description` uses for MIR.
+
+- **`compile` knows no generated function.** It receives a graph and compiles it like any
+  other. The copy, drop, comparison, or hash of a type is the exception: it is a
+  `Routine`, and `structural` writes it from the layout of the type.
+- **The front end lists each of them.** A generated function is a `specialization.Named`,
+  and the list holds what it calls.
+- **The six functions that the runtime calls have the runtime's symbols.** `symbol_of`
+  takes them from `routines`, which declares how the runtime calls them. The tests of
+  `lowering` compare each declaration with the interface of the function.
+- **The definition and the reference take a symbol from one function.** So
+  `compilation_input` names routines, callbacks, and tables of methods for both.
+
 ## The data of a program
 
 `compilation_input.StaticData` states what a program stores in read-only memory: a
