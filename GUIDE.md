@@ -1464,7 +1464,9 @@ test "tagged templates" {
   `keys()` and `values()` iterate one side.
 - **Sets and other collections:** set literals use `[1, 2]` when a `Set` type
   is expected. `standard.collections` also provides `Deque`, `Heap`,
-  `SortedMap`, `SortedSet`, `BitSet`, and `LruCache`.
+  `SortedMap`, `SortedSet`, `BitSet`, and `LruCache`. Compare the elements of
+  two `Deque`s with `has_same_elements`, and those of two `Heap`s through
+  `to_sorted_list`, not with `==`.
 
 ```strat
 use standard.collections
@@ -1550,6 +1552,26 @@ in declaration order and stops at the first difference. Sums compare variant
 tags in declaration order before comparing fields of the same variant.
 Equal values always compare as `Ordering.Equal` and hash identically. To sort
 by a particular field, use `sort_by_key`.
+
+`==` compares the runtime fields of every record, including the fields of an
+opaque type, and no type can replace it. Two maps are equal when they have the
+same keys with equal values, and two sets when they have the same elements.
+Insertion order does not count.
+
+Some types of the standard library have several representations of one value.
+For them, `==` compares the representations, and a method compares the values:
+
+| Type | Fields that differ for one value | Comparison of the values |
+|---|---|---|
+| `math.Decimal` | The scale: `1.0` and `1.00` | `is_same_number`, `compare` |
+| `math.BigInteger` | None, so `==` compares the numbers. The order of the fields is not the order of the numbers | `compare` |
+| `collections.Deque` | The split into two halves | `has_same_elements` |
+| `collections.Heap` | The arrangement of the elements | `==` on the lists of `to_sorted_list`, for two heaps with the same order |
+
+Do not use `<`, `sort`, or `SortedMap` on `Decimal` or `BigInteger` where the
+numerical order matters. Pass `compare` to `sort_by` instead.
+A `Decimal`, a `Deque`, or a `Heap` is a poor key of a map, because two keys with
+the same value can be unequal.
 
 Both `Ordered` and `Hash` imply `Equal`, so either bound lets generic code
 use `==`. A bound permits an operation. A generic function can use `==` on a
