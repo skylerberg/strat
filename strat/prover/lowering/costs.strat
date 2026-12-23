@@ -1100,19 +1100,31 @@ fn charge_provided_capability_uses(
 
 fn recursive_callback(
   arena: logic.Arena, store: store_module.Store, model: lowering.ProgramModel, scope: analysis.TypeScope, term: logic.Term,
-) -> Option[identity.DefinitionId]
+) -> Option[(identity.DefinitionId, List[logic.TypeId])]
   uses Panic
 {
   if arena.read_term(store.resolve_defined(term)) is Symbol(symbol)
-    && arena.read_symbol(symbol) is ForCallee(kind: FunctionValue, callee, ..)
+    && arena.read_symbol(symbol) is ForCallee(kind: FunctionValue, callee, type_arguments)
     && model.recursion.cyclic_groups.same_component(scope.home, callee)
   {
-    return Some(callee)
+    return Some((callee, copy type_arguments))
   }
   None
 }
 
-fn recursive_callback_time(
+fn recursive_time_units(
+  arena: mut logic.Arena, model: lowering.ProgramModel, function: identity.DefinitionId,
+  bound: core.Bound, limit: logic.Term, amortized: Bool,
+) -> logic.Term
+  uses Panic
+{
+  if !(bound is OrderOf(_)) { return logic.at_least_zero(mut arena, limit) }
+  let units = recursive_units(mut arena, core.Resource.Metric(language.Metric.Time), CostSummary.Call, bound_term: limit)
+  let phase = recursion_phase(mut arena, model, function, amortized)
+  logic.add(mut arena, left: units, right: phase)
+}
+
+fn static_callback_time(
   symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, scope: analysis.TypeScope, function: identity.DefinitionId,
 ) -> Option[logic.Term]
   uses Panic, RunForever
@@ -1121,13 +1133,71 @@ fn recursive_callback_time(
   for cost in signature.contract.costs {
     if cost.is_expected || !(cost.resource is Metric(Time)) { continue }
     if eval_static_cost_bound(mut symbols, model, scope, cost.bound.expression(), active: []) is Some(limit) {
-      if !(cost.bound is OrderOf(_)) { return Some(limit) }
-      let units = recursive_units(mut symbols.arena, cost.resource, CostSummary.Call, bound_term: limit)
-      let phase = recursion_phase(mut symbols.arena, model, function, amortized: cost.is_amortized)
-      return Some(logic.add(mut symbols.arena, left: units, right: phase))
+      return Some(recursive_time_units(mut symbols.arena, model, function, cost.bound, limit, amortized: cost.is_amortized))
     }
   }
   None
+}
+
+fn charge_recursive_callback(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, count: Option[logic.Term], time: Option[logic.Term],
+)
+  uses Panic
+{
+  let resource = core.Resource.Metric(language.Metric.Time)
+  if cost_product(mut symbols.arena, count, time) is Some(amount) {
+    mut path.add_asymptotic_cost(
+      mut symbols.arena, resource, exact_delta: logic.zero_term(), unit_delta: amount,
+      upper_bound: Some(logic.zero_term()), unit_upper_bound: Some(amount),
+    )
+  } else {
+    charge_resource(mut symbols, mut path, resource, amount: None)
+  }
+}
+
+fn charge_callback_invocations(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
+  scope: analysis.TypeScope, function: identity.DefinitionId, type_arguments: List[logic.TypeId], count: Option[logic.Term],
+  clauses: List[(identity.DefinitionId, view types.Substitution)], inputs: List[encoding.TypedTerm], index: UInt64,
+)
+  uses Panic, RunForever
+{
+  let fixed = static_callback_time(mut symbols, model, scope, function)
+  if fixed is Some(_) || count is None {
+    charge_recursive_callback(mut symbols, mut path, count, time: fixed)
+    return
+  }
+  let signature = model.core_definitions.find_signature(function)
+  let expected = verify_calls.find_expected_callback(model.core_definitions, scope, clauses, position: index, param_typed: inputs)
+  let (Some(declaration), Some(callback)) = (signature, own expected) else {
+    charge_recursive_callback(mut symbols, mut path, count, time: None)
+    return
+  }
+  if declaration.generics.length() != type_arguments.length() || !declaration.capability_parameters.is_empty() {
+    charge_recursive_callback(mut symbols, mut path, count, time: None)
+    return
+  }
+  let types_supplied = type_arguments.map(fn(id) { copy symbols.arena.read_type(id) })
+  let substitution = types.make_type_substitution(declaration.generics, types_supplied)
+  let result_type = types.substitute_erased(substitution, declaration.output)
+  let contracts = analysis.function_contracts(model.core_definitions, function, own substitution)
+  let Some(invoked) = path.fork_branch() else { return }
+  let Some(skipped) = path.fork_branch() else { return }
+  var branch = own invoked
+  let guard = mut symbols.declare_fresh("callback.invoked", sort: logic.bool_sort())
+  let arguments = callback.assume_inputs(mut symbols, mut branch, model)
+  let outputs, returned = callback.assume_outputs(mut symbols, mut branch, model, arguments, Some(copy declaration.modifies), result_type)
+  let call = contracts_module.CallTransition(inputs: arguments, outputs, returned: Some(own returned))
+  verify_calls.assume_call_postconditions(mut symbols, mut branch, model, scope, contracts.clauses(), transition: call)
+  let time = match select_and_denote_contract_cost(
+    mut symbols, mut branch, model, scope, contracts.clauses(), transition: call,
+    fn(_, resource) { resource is Metric(Time) }, prefer_amortized: false,
+  ) {
+    Some((bound, term, false)) => Some(recursive_time_units(mut symbols.arena, model, function, bound, limit: term, amortized: false))
+    _ => None
+  }
+  charge_recursive_callback(mut symbols, mut branch, count, time)
+  mut path.join_branches(mut symbols, condition: guard, then_path: own branch, else_path: own skipped)
 }
 
 internal fn charge_direct_call(
@@ -1330,17 +1400,10 @@ internal fn charge_direct_call(
         }
       }
       charge_invocations(mut symbols, mut path, model, calls, count, is_recursive)
-      if callback is Some(function) {
-        let time = recursive_callback_time(mut symbols, model, scope, function)
-        let units = cost_product(mut symbols.arena, count.upper, time)
-        if units is Some(amount) {
-          mut path.add_asymptotic_cost(
-            mut symbols.arena, core.Resource.Metric(language.Metric.Time), exact_delta: logic.zero_term(),
-            unit_delta: amount, upper_bound: Some(logic.zero_term()), unit_upper_bound: Some(amount),
-          )
-        } else {
-          charge_resource(mut symbols, mut path, core.Resource.Metric(language.Metric.Time), amount: None)
-        }
+      if callback is Some((function, type_arguments)) {
+        charge_callback_invocations(
+          mut symbols, mut path, model, scope, function, type_arguments, count: count.upper, clauses, inputs: transition.inputs, index,
+        )
       }
     }
   }
