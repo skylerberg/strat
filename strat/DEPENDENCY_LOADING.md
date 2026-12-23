@@ -175,6 +175,29 @@ For `(if p { f() } else { g() }).baz()`, if `f` returns `Never` and
 `g` returns `Widget`, the lookup is `Widget.baz`. If both branches
 return `Never`, there is no receiver to look up.
 
+The syntax identifies possible sources of a result. It cannot in general
+identify the first source whose type differs from `Never`. The loader only
+needs to select a receiver when a later lookup depends on the result.
+Consider two expressions without an expected type.
+
+| Expression | When the result becomes known |
+|---|---|
+| `if p { f().g().h() } else { k() }` | Start with `f` and `k` independently. Follow the receiver chain to `g` and then `h`. If the call to `h` has type `Never`, use the result of `k`. |
+| `if p { if q { f() } else { g() } } else { h() }` | All three calls are named directly. Join `f` and `g` first. The inner conditional has type `Never` only if both branches have type `Never`. Then the outer join takes the type of `h`. |
+
+For the second expression, if the only choice is skipping `Never`, the
+possible sources in order are `f`, `g`, `h`. This shortcut does not
+replace the two joins during inference. Each join can report its own error.
+
+An unresolved result is distinct from `Never`. If an intermediate receiver
+is `Never`, ordinary method lookup stops there. The checker produces a hole
+for that call. The loader cannot treat a missing lookup as evidence that
+the whole branch has type `Never`.
+
+Can a single query follow a member selection after either conditional
+without waiting for inference or following that selection from every
+possible result?
+
 Different branch types can have the same method owner. For example,
 [`Shape.Circle` and `Shape`](../integration-tests/inference/a_conditional_joins_a_branch_of_a_sum_with_a_branch_of_its_variant.strat)
 join to `Shape`. Either branch identifies the owner for an immediate
