@@ -792,3 +792,19 @@ retain tests of operations on typed holes. In the
 [literal regression test](../integration-tests/codegen/feature/a_literal_joined_with_an_unreached_todo_keeps_its_integer_type.strat),
 use `same(n, todo)` so the first argument supplies the expected type.
 Keep the check that the other branch returns the original integer.
+
+### Type declarations
+
+Remove `type Foo = todo` and the corresponding `TypeTodo` syntax and
+`TodoType` shape. An API can start with `type Foo()` or an opaque
+empty record to keep construction private to its module. An empty
+record is a complete type. Its presence alone permits a release build.
+
+The [standard library](../standard/specification.strat) currently uses
+type holes for `Sequence`, `FiniteSet` and `FiniteMap`. Preserve their
+mathematical semantics through their existing well-known identities.
+Before changing their declarations, verify that distinct logical values
+remain distinguishable and that type arguments retain their role in
+strict positivity. The [type property analysis](type_properties/root.strat)
+currently treats each argument of a type hole as an indirect occurrence.
+An empty record has no fields from which to derive that fact.
