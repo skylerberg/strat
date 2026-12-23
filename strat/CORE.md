@@ -230,6 +230,7 @@ Use composition to share the rules for parameters.
 ```text
 ParameterType(mode, type, is_proof)
 Parameter(binding, parameter_type)
+LambdaParameter(pattern, parameter_type)
 FunctionType(parameters: List[ParameterType], result, effects)
 ```
 
@@ -245,10 +246,13 @@ Indirect calls take it from the function type. Both pass the same
 against the binding without constructing a function type. A call
 argument supplies an expression.
 
-[Lambda parameters](syntax/root.strat) introduce patterns. One parameter
-can bind several locals or use a wildcard. Check the whole pattern
-against one `ParameterType`. Should named functions use a simple binding
-pattern too, or should each form retain its own binding representation?
+A named function parameter introduces a single binding. Only a
+`LambdaParameter` accepts a pattern. Check the whole pattern against
+one `ParameterType`. The [exhaustiveness check](compilation/exhaustiveness.strat)
+must establish that every possible input matches. For example,
+[`Circle(size) | Square(size)`](../integration-tests/codegen/runs/lambda_parameter_or_pattern_binds_payload_across_variants.strat)
+covers every input of a sum with exactly those two variants. Adding
+another variant requires checking the pattern again.
 
 Canonicalize the sets of modified and viewed paths once. Preserve the
 distinction between an omitted `views` clause and `views nothing`.
