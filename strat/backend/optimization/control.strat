@@ -1826,11 +1826,291 @@ fn recognize_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
   if changed { Some(ssa.Code(values: copy draft.values, blocks: own rewritten)) } else { None }
 }
 
+fn find_tail_call_region_value(
+  values: List[ssa.Value],
+  contents: List[ssa.ValueId],
+  region: ssa.RegionId,
+) -> Option[ssa.ValueId] {
+  var selected: Option[ssa.ValueId] = None
+  for value in contents {
+    if ssa.find_region(values, value) == Some(region) {
+      if selected is Some(_) {
+        return None
+      }
+      selected = Some(value)
+    }
+  }
+  selected
+}
+
+fn match_self_tail_call_arguments(
+  draft: ssa.Draft,
+  entry_parameters: List[ssa.ValueId],
+  callee: ssa.Callee,
+  arguments: List[ssa.ValueId],
+  contents: List[ssa.ValueId],
+) -> Option[List[ssa.ValueId]] {
+  if draft.header.find_defined(callee) != Some(draft.header.function.symbol) {
+    return None
+  }
+  if arguments.length() != draft.signature().parameters().length() {
+    return None
+  }
+  var loop_arguments: List[ssa.ValueId] = List.with_capacity(entry_parameters.length())
+  var entry_regions: Set[ssa.RegionId] = []
+  var scalar_index: UInt64 = 0
+  var matched_contents: UInt64 = 0
+  for parameter in entry_parameters {
+    let Some(value) = draft.values.get(parameter.index) else {
+      return None
+    }
+    match value {
+      Parameter(Scalar(_)) => {
+        if scalar_index >= arguments.length() {
+          return None
+        }
+        mut loop_arguments.push(arguments[scalar_index])
+        scalar_index += 1
+      }
+      Parameter(Contents(region)) => {
+        if !mut entry_regions.insert_new(region) {
+          return None
+        }
+        let Some(region_value) = find_tail_call_region_value(draft.values, contents, region) else {
+          return None
+        }
+        if matched_contents >= contents.length() {
+          return None
+        }
+        mut loop_arguments.push(region_value)
+        matched_contents += 1
+      }
+      Output(_) | Computed(_) => return None
+    }
+  }
+  if scalar_index != arguments.length() || matched_contents != contents.length() {
+    return None
+  }
+  Some(own loop_arguments)
+}
+
+fn shift_block_targets(terminator: ssa.Terminator, block_count: UInt64) -> Option[ssa.Terminator] {
+  if block_count == UInt64.maximum || !ssa.edges_target_below(terminator, block_count) {
+    return None
+  }
+  Some(ssa.map_edges(terminator, change: fn(edge) {
+    let next_index = if edge.target.index < UInt64.maximum { edge.target.index + 1 } else { edge.target.index }
+    ssa.Edge(target: ssa.BlockId(next_index), arguments: copy edge.arguments)
+  }))
+}
+
+fn set_region_contents(
+  values: List[ssa.Value],
+  current: mut List[Option[ssa.ValueId]],
+  value: ssa.ValueId,
+  replacement: Option[ssa.ValueId],
+) {
+  if ssa.find_region(values, value) is Some(region) && region.index < current.length() {
+    current[region.index] = replacement
+  }
+}
+
+fn apply_step_contents(
+  values: List[ssa.Value],
+  current: mut List[Option[ssa.ValueId]],
+  step: ssa.Step,
+) {
+  match step {
+    Store(contents, ..)
+    | Copy(contents, ..)
+    | AtomicLoad(contents, ..)
+    | AtomicUpdate(contents, ..)
+    | AtomicCompareExchange(contents, ..) => {
+      set_region_contents(values, mut current, contents.output, Some(contents.output))
+    }
+    Allocate(contents, ..) => {
+      set_region_contents(values, mut current, contents, Some(contents))
+    }
+    Adopt(output, ..) => {
+      set_region_contents(values, mut current, output, Some(output))
+    }
+    Free(contents, ..) | Absent(contents) | Discard(contents) => {
+      set_region_contents(values, mut current, contents, None)
+    }
+    Call(effects, ..) => {
+      for consumed in effects.consumes {
+        set_region_contents(values, mut current, consumed, None)
+      }
+      for write in effects.writes {
+        set_region_contents(values, mut current, write.output, Some(write.output))
+      }
+      for created in effects.creates {
+        set_region_contents(values, mut current, created, Some(created))
+      }
+    }
+    Refine(..) | Load(..) => {}
+  }
+}
+
+fn trace_exit_contents(function: ssa.Function) -> List[List[Option[ssa.ValueId]]]
+  ensures result.length() == function.draft().blocks.length()
+{
+  let draft = function.draft()
+  let dominators = function.dominators()
+  let block_count = draft.blocks.length()
+  let region_count = draft.regions.length()
+  let empty: List[Option[ssa.ValueId]] = List.filled(None, count: region_count)
+  var exits: List[List[Option[ssa.ValueId]]] = List.filled(copy empty, count: block_count)
+  var ready: List[Bool] = List.filled(false, count: block_count)
+  for depth in 0..block_count {
+    for index in 0..block_count
+      invariant exits.length() == block_count
+      invariant ready.length() == block_count
+    {
+      if !ready[index] && dominators.depth(ssa.BlockId(index)) == depth {
+        var current = if index == 0 {
+          copy empty
+        } else {
+          let parent = dominators.immediate_dominator(ssa.BlockId(index)).index
+          if parent < block_count && ready[parent] { copy exits[parent] } else { copy empty }
+        }
+        let block = draft.blocks[index]
+        for parameter in block.parameters {
+          set_region_contents(draft.values, mut current, parameter, Some(parameter))
+        }
+        for step in block.steps {
+          apply_step_contents(draft.values, mut current, step)
+        }
+        exits[index] = own current
+        ready[index] = true
+      }
+    }
+  }
+  own exits
+}
+
+fn append_shifted_entry_contents(
+  regions: List[ssa.Region],
+  entry_contents: List[Option[ssa.ValueId]],
+  block_current: List[Option[ssa.ValueId]],
+  listed: List[ssa.ValueId],
+  returns: Bool,
+) -> List[ssa.ValueId] {
+  var updated = copy listed
+  let count = regions.length()
+  if entry_contents.length() != count || block_current.length() != count {
+    return own updated
+  }
+  for region in 0..count {
+    if entry_contents[region] is Some(initial)
+      && block_current[region] == Some(initial)
+      && ssa.survives(regions[region], returns)
+      && !updated.contains(initial)
+    {
+      mut updated.push(initial)
+    }
+  }
+  own updated
+}
+
+fn loopify_self_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
+  let draft = function.draft()
+  let Some(entry) = draft.blocks.first() else {
+    return None
+  }
+  let block_count = draft.blocks.length()
+  if block_count == UInt64.maximum {
+    return None
+  }
+  if !draft.blocks.any(fn(block) {
+    block.terminator is TailCall(callee, ..)
+      && draft.header.find_defined(callee) == Some(draft.header.function.symbol)
+  }) {
+    return None
+  }
+  var changed = false
+  var rewritten: List[ssa.Block] = List.with_capacity(block_count + 1)
+  var values = copy draft.values
+  var entry_contents: List[Option[ssa.ValueId]] = List.filled(None, count: draft.regions.length())
+  var preheader_parameters: List[ssa.ValueId] = List.with_capacity(entry.parameters.length())
+  var preheader_arguments: List[ssa.ValueId] = List.with_capacity(entry.parameters.length())
+  for parameter in entry.parameters {
+    let Some(Parameter(value_type)) = draft.values.get(parameter.index) else {
+      return None
+    }
+    if value_type is Contents(region) && region.index < entry_contents.length() {
+      entry_contents[region.index] = Some(parameter)
+    }
+    let fresh = ssa.ValueId(values.length())
+    mut values.push(ssa.Value.Parameter(copy value_type))
+    mut preheader_parameters.push(fresh)
+    mut preheader_arguments.push(fresh)
+  }
+  let preheader = ssa.Block(
+    parameters: own preheader_parameters,
+    steps: [],
+    terminator: ssa.Terminator.Jump(ssa.Edge(target: ssa.BlockId(1), arguments: own preheader_arguments)),
+  )
+  mut rewritten.push(own preheader)
+  let exit_contents = trace_exit_contents(function)
+  for index in 0..block_count {
+    let block = draft.blocks[index]
+    let block_current = exit_contents[index]
+    let terminator = match block.terminator {
+      TailCall(callee, arguments, contents) => {
+        match match_self_tail_call_arguments(draft, entry.parameters, callee, arguments, contents) {
+          Some(loop_arguments) => {
+            changed = true
+            ssa.Terminator.Jump(ssa.Edge(target: ssa.BlockId(1), arguments: own loop_arguments))
+          }
+          None => ssa.Terminator.TailCall(
+            callee,
+            arguments: copy arguments,
+            contents: append_shifted_entry_contents(
+              draft.regions,
+              entry_contents,
+              block_current,
+              contents,
+              returns: true,
+            ),
+          )
+        }
+      }
+      Return(values: returned, contents) => ssa.Terminator.Return(
+        values: copy returned,
+        contents: append_shifted_entry_contents(
+          draft.regions,
+          entry_contents,
+          block_current,
+          contents,
+          returns: true,
+        ),
+      )
+      Unreachable(contents) => ssa.Terminator.Unreachable(
+        contents: append_shifted_entry_contents(
+          draft.regions,
+          entry_contents,
+          block_current,
+          contents,
+          returns: false,
+        ),
+      )
+      _ => shift_block_targets(block.terminator, block_count)?
+    }
+    mut rewritten.push(ssa.Block(parameters: copy block.parameters, steps: copy block.steps, own terminator))
+  }
+  if changed { Some(ssa.Code(own values, blocks: own rewritten)) } else { None }
+}
+
 internal fn simplify_control_flow(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
   let opened = (own function).open()
   let simplified = (own opened.shell).close(simplify(own opened.code))?
-  match recognize_tail_calls(simplified) {
-    Some(code) => (own simplified).rewrite(ssa.compact(own code))
-    None => Ok(own simplified)
+  let tail_called = match recognize_tail_calls(simplified) {
+    Some(code) => (own simplified).rewrite(ssa.compact(own code))?
+    None => own simplified
+  }
+  match loopify_self_tail_calls(tail_called) {
+    Some(code) => (own tail_called).rewrite(ssa.compact(order_blocks_rpo(own code)))
+    None => Ok(own tail_called)
   }
 }
