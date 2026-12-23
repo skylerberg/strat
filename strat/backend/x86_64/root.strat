@@ -426,6 +426,29 @@ fn emit_blocks(blocks: own List[CodeBlock], proposal: registers.Proposal, frame:
   Some(own pieces)
 }
 
+fn assemble_with_clobbers(
+  item: symbol.Symbol,
+  name: String,
+  described: signature.Signature,
+  selection: own Selection,
+  placement: Option[stack_slots.Placement],
+  proposal: registers.Proposal,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> Option[Generated] {
+  let arranged: Result[Frame, FrameError] = match placement {
+    Some(slots) => arrange_frame(selection, slots, proposal)
+    None => Err(FrameError.LargerThanStack)
+  }
+  let (pieces, clobbers) = match own arranged {
+    Ok(frame) => {
+      let clobbers = compute_clobbers(selection, proposal, frame, described, callee_clobbers)
+      (emit_blocks(own selection.blocks, proposal, frame)?, clobbers)
+    }
+    Err(LargerThanStack) => (exhaust_stack(), full_native_clobber_mask())
+  }
+  Some(Generated(fragment: finish_fragment(item, name, render(pieces)?), clobbers))
+}
+
 fn assemble(
   item: symbol.Symbol,
   name: String,
@@ -1053,6 +1076,84 @@ fn pass_values(
   Some(own operands)
 }
 
+fn register_mask(register: registers.PhysicalRegister) -> UInt64
+  cost time O(1)
+{
+  let one: UInt64 = 1
+  one << register.index
+}
+
+fn mask_of_registers(listed: List[registers.PhysicalRegister]) -> UInt64 {
+  var mask: UInt64 = 0
+  for register in listed {
+    mask = mask | register_mask(register)
+  }
+  mask
+}
+
+let scratch_register: registers.PhysicalRegister = general(11)
+
+fn full_native_clobber_mask() -> UInt64 {
+  mask_of_registers(caller_saved) | mask_of_registers(list_vector_registers()) | register_mask(scratch_register)
+}
+
+fn narrowed_call_clobbers(
+  returned: List[Location],
+  mask: UInt64,
+) -> List[registers.PhysicalRegister] {
+  var clobbers = call_clobbers_of(signature.Convention.Native, returned)
+  mut clobbers.retain(fn(register) { (mask & register_mask(register)) != 0 })
+  clobbers
+}
+
+fn compute_clobbers(
+  selection: Selection,
+  proposal: registers.Proposal,
+  frame: Frame,
+  described: signature.Signature,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> UInt64 {
+  var mask = mask_of_registers(registers.list_occupied(selection.problem, proposal)) | register_mask(scratch_register)
+  for block in selection.blocks {
+    for step in block.steps {
+      if step.instruction is Call(Function(callee_symbol)) {
+        if callee_clobbers.get(callee_symbol) is Some(callee_mask) {
+          mask = mask | callee_mask
+        }
+      }
+    }
+  }
+  var saved_mask: UInt64 = 0
+  for register in frame.saved {
+    saved_mask = saved_mask | register_mask(registers.PhysicalRegister(register.code))
+  }
+  mask = mask & ~saved_mask
+  for block in selection.blocks {
+    for step in block.steps {
+      if step.instruction is TailCall(target) {
+        mask = mask | match target {
+          Function(callee_symbol) => match callee_clobbers.get(callee_symbol) {
+            Some(callee_mask) => callee_mask
+            None => full_native_clobber_mask()
+          }
+          Import(_) | Indirect => full_native_clobber_mask()
+        }
+      }
+    }
+  }
+  let convention = described.convention()
+  if assign_locations(described.results(), result_registers_of(convention), result_vectors_of(convention))
+    is Some(returned)
+  {
+    for location in returned.locations {
+      if location is InRegister(register) {
+        mask = mask | register_mask(register)
+      }
+    }
+  }
+  mask
+}
+
 fn select_call(
   uses: mut Uses,
   selected: mut SelectedSteps,
@@ -1060,6 +1161,7 @@ fn select_call(
   arguments: List[TypedRegister],
   results: List[TypedRegister],
   convention: signature.Convention,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> Option[Unit] {
   let argument_assignment = assign_locations(
     arguments.map(fn(argument) { argument.type }),
@@ -1088,7 +1190,13 @@ fn select_call(
       mut pinned.push(writes_to(output.register, physical))
     }
   }
-  let clobbers = call_clobbers_of(convention, result_assignment.locations)
+  let clobbers = match target, convention {
+    Function(callee_symbol), Native => match callee_clobbers.get(callee_symbol) {
+      Some(mask) => narrowed_call_clobbers(result_assignment.locations, mask)
+      None => call_clobbers_of(convention, result_assignment.locations)
+    }
+    _, _ => call_clobbers_of(convention, result_assignment.locations)
+  }
   mut selected.add_pinned(Instruction.Call(own target), own pinned, own clobbers)
   let result_start = argument_assignment.stack_bytes
   for output, location in results.zip(result_assignment.locations) {
@@ -2388,6 +2496,7 @@ fn call_math_function(
     arguments,
     results: [TypedRegister(register: output, type)],
     convention: signature.Convention.Foreign,
+    callee_clobbers: [:],
   )
 }
 
@@ -4786,6 +4895,7 @@ fn select_steps(
   level: Level,
   index: UInt64,
   block: ssa.LoweredBlock,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> Option[Unit]
   requires ssa.lowered_block_is_declared(definitions.header, block)
 {
@@ -4806,7 +4916,7 @@ fn select_steps(
       position += consumed
       continue
     }
-    select_step(definitions, mut uses, mut selected, system, level, step)?
+    select_step(definitions, mut uses, mut selected, system, level, step, callee_clobbers)?
     mut selected.locate_calls(trace_step(definitions.header, step))
     mut code.steps.insert(point, own selected.steps)
     position += 1
@@ -5032,7 +5142,12 @@ fn arrange_blocks(
   Some(own complete)
 }
 
-fn select(function: view ssa.LoweredFunction, system: System, level: Level) -> Option[Selection] {
+fn select_with_clobbers(
+  function: view ssa.LoweredFunction,
+  system: System,
+  level: Level,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> Option[Selection] {
   let blocks = function.blocks()
   let described = function.header().function.signature
   let definitions = define(function)
@@ -5046,7 +5161,7 @@ fn select(function: view ssa.LoweredFunction, system: System, level: Level) -> O
     select_loads(definitions, mut uses, mut code, index, block)?
   }
   for index, block in blocks.enumerate() {
-    select_steps(definitions, mut uses, mut code, system, level, index, block)?
+    select_steps(definitions, mut uses, mut code, system, level, index, block, callee_clobbers)?
     let point = Point(block: ssa.BlockId(index), position: Position.AtTerminator)
     let selected = SelectedSteps.start(point)
     let ending = select_terminator(
@@ -5077,6 +5192,10 @@ fn select(function: view ssa.LoweredFunction, system: System, level: Level) -> O
       preserved: preserved_registers_of(described)?,
     ),
   )
+}
+
+fn select(function: view ssa.LoweredFunction, system: System, level: Level) -> Option[Selection] {
+  select_with_clobbers(function, system, level, callee_clobbers: [:])
 }
 
 fn typed_register(
@@ -5201,6 +5320,7 @@ fn select_copy(
     arguments: [word_argument(target_register), word_argument(source_register), word_argument(count)],
     results: [],
     convention: signature.Convention.Foreign,
+    callee_clobbers: [:],
   )
 }
 
@@ -5211,6 +5331,7 @@ fn select_allocation(
   address: ssa.ValueId,
   bytes: ssa.ValueId,
   alignment: UInt64,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> Option[Unit] {
   let output = mut uses.register_of(definitions, address)?
   let count = use_value(definitions, mut uses, mut selected, bytes)?
@@ -5222,6 +5343,7 @@ fn select_allocation(
     arguments: [word_argument(count), word_argument(boundary)],
     results: [word_argument(output)],
     convention: signature.Convention.Native,
+    callee_clobbers,
   )
 }
 
@@ -5267,6 +5389,7 @@ fn select_ssa_call(
   callee: ssa.Callee,
   arguments: List[ssa.ValueId],
   results: List[ssa.ValueId],
+  callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> Option[Unit]
   requires definitions.header.knows(callee)
 {
@@ -5290,6 +5413,7 @@ fn select_ssa_call(
     passed,
     returned,
     convention: definitions.header.signature(callee).convention(),
+    callee_clobbers,
   )
 }
 
@@ -5299,6 +5423,7 @@ fn select_effect(
   selected: mut SelectedSteps,
   system: System,
   step: ssa.EffectStep,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> Option[Unit]
   requires ssa.step_is_declared(definitions.header, step)
 {
@@ -5316,7 +5441,7 @@ fn select_effect(
       is_disjoint: definitions.region(contents.output)? != definitions.region(source_contents)?,
     )?
     Allocate(address, bytes, alignment, ..) =>
-      select_allocation(definitions, mut uses, mut selected, address, bytes, alignment)?
+      select_allocation(definitions, mut uses, mut selected, address, bytes, alignment, callee_clobbers)?
     Free(address, ..) => {
       let freed = use_value(definitions, mut uses, mut selected, address)?
       select_call(
@@ -5326,6 +5451,7 @@ fn select_effect(
         arguments: [word_argument(freed)],
         results: [],
         convention: signature.Convention.Native,
+        callee_clobbers,
       )?
     }
     AtomicLoad(output, address, ..) => {
@@ -5347,7 +5473,7 @@ fn select_effect(
       )
     }
     Call(callee, arguments, results, ..) =>
-      select_ssa_call(definitions, mut uses, mut selected, callee, arguments, results)?
+      select_ssa_call(definitions, mut uses, mut selected, callee, arguments, results, callee_clobbers)?
   }
   Some(Unit)
 }
@@ -5359,11 +5485,12 @@ fn select_step(
   system: System,
   level: Level,
   step: ssa.LoweredStep,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> Option[Unit]
   requires ssa.lowered_step_is_declared(definitions.header, step)
 {
   match step {
-    Perform(performed) => select_effect(definitions, mut uses, mut selected, system, performed)
+    Perform(performed) => select_effect(definitions, mut uses, mut selected, system, performed, callee_clobbers)
     Compute(output, ..) if definitions.usage(output) is Unused => Some(Unit)
     Compute(output, operation) =>
       select_value(definitions, mut uses, mut selected, system, level, value: output, operation)
@@ -6092,6 +6219,42 @@ public type System = Linux | Macos
 
 public type Level = V1 | V2 | V3 | V4
 
+public type Generated(fragment: object.Fragment, clobbers: UInt64)
+
+public fn generate_with_clobbers(
+  function: ssa.LoweredFunction,
+  placement: Option[stack_slots.Placement],
+  name: String,
+  system: System,
+  level: Level,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> Generated
+  uses Panic
+  requires placement is Some(slots) ==> slots.offsets.length() == function.header().slots.length()
+{
+  let selected = select_with_clobbers(function, system, level, callee_clobbers)
+  let Some(selection) = own selected else {
+    Panic.crash("instruction selection for x86-64 has no code for ${name}")
+  }
+  let allocation = match registers.allocate(selection.problem) {
+    Ok(allocation) => own allocation
+    Err(violation) => Panic.crash("the register allocation of ${name} is invalid: ${violation.describe()}")
+  }
+  let assembled = assemble_with_clobbers(
+    function.symbol(),
+    name,
+    function.header().function.signature,
+    own selection,
+    placement,
+    allocation.accepted(),
+    callee_clobbers,
+  )
+  let Some(generated) = own assembled else {
+    Panic.crash("the emission of x86-64 code has no encoding for ${name}")
+  }
+  generated
+}
+
 public fn generate(
   function: ssa.LoweredFunction,
   placement: Option[stack_slots.Placement],
@@ -6102,19 +6265,7 @@ public fn generate(
   uses Panic
   requires placement is Some(slots) ==> slots.offsets.length() == function.header().slots.length()
 {
-  let selected = select(function, system, level)
-  let Some(selection) = own selected else {
-    Panic.crash("instruction selection for x86-64 has no code for ${name}")
-  }
-  let allocation = match registers.allocate(selection.problem) {
-    Ok(allocation) => own allocation
-    Err(violation) => Panic.crash("the register allocation of ${name} is invalid: ${violation.describe()}")
-  }
-  let assembled = assemble(function.symbol(), name, own selection, placement, allocation.accepted())
-  let Some(fragment) = own assembled else {
-    Panic.crash("the emission of x86-64 code has no encoding for ${name}")
-  }
-  fragment
+  generate_with_clobbers(function, placement, name, system, level, callee_clobbers: [:]).fragment
 }
 
 public fn generate_machine_routine(routine: symbol.MachineRoutine, system: System, level: Level) -> object.Fragment
