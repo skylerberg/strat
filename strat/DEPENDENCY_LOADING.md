@@ -98,15 +98,46 @@ Compare discarding the result, reading a field and calling a method.
 Answer separately for inference, ownership and lowering before changing
 the stored edges.
 
-### 2. Which lookups can resolution describe before inference?
+### 2. Which receiver types can the loader determine?
 
-| Expression | Question |
-|---|---|
-| `foo(x).baz()` | If `foo[T](x: T)` returns `T`, when is the substitution for `T` known? Can the expected result type constrain it? |
-| `foo().field.bar()` | Which field and type argument information identifies the receiver of `bar`? |
-| `(if condition { foo() } else { baz() }).bar()` | Can the compiler determine the common type before checking both branches? |
-| A receiver refined by a pattern | Which facts from the enclosing branch affect member lookup? |
-| Operators, indexing, interpolation and `provide` | Which implicit calls and capability implementations can the compiler identify from syntax? |
+Classify the work needed to identify the owner of the next ordinary
+method. Assume the relevant signatures are accessible and a receiver
+and name identify at most one method. A trivial lookup can still require
+an indexed read. Inference still checks the call, bounds and visibility.
+
+- **Trivial** means the owner is explicit or fixed by a declaration.
+- **Structural** means the loader follows known type arguments through
+  a signature. The examples assume an exact match and no competing
+  contextual information.
+- **Hard** means the owner may depend on a typing decision. We have no
+  general rule yet for loading exactly the required definitions.
+
+| Case | Example | Difficulty | Reason |
+|---|---|---|---|
+| No subsequent lookup | Discard the result of `identity(x)` | Trivial | No member lookup depends on the result type. |
+| Concrete result | `foo().baz()` where `foo` returns `Widget` | Trivial | Read the declared result. |
+| Explicit type argument | `identity[Widget](x).baz()` | Trivial | The caller supplies `T`. |
+| Fixed outer type | `wrap(x).get()` where `wrap` returns `Box[T]` | Trivial | `Box` owns `get` for every `T`. |
+| Concrete field | `foo().field.baz()` where `field: Widget` | Trivial | Read the declared field type. |
+| Direct substitution | `identity(x).baz()` where `x: Widget` and `identity[T](x: T) -> T` | Structural | Follow the result parameter to the argument. |
+| Nested type argument | `first(xs).baz()` where `xs: List[Widget]` and `first[T](xs: List[T]) -> T` | Structural | Project the element type from the argument. |
+| Generic receiver | `box.get().baz()` where `box: Box[Widget]` and `get` returns the element type | Structural | Substitute the receiver's type argument into the method result. |
+| Known callback result | `apply(f).baz()` where `f: fn() -> Widget` and `apply` returns the callback result | Structural | Project the callback's declared return type. |
+| Repeated parameter | `choose(x, y).baz()` where both arguments have formal type `T` | Hard in general | Which argument first determines `T`? An earlier argument may supply no usable type. |
+| Contextual typing | `consume(make())` where `make[T]() -> T` | Hard in general | The expected type can flow from the outer call into the inner call. A concrete parameter of `consume` makes this trivial. |
+| Contextual lambda | `map(xs, fn(x) { x.convert() }).first().baz()` | Hard in general | The input type flows into the lambda and its body determines the output type. |
+| Branches | `(if p { f() } else { g() }).baz()` | Hard in general | Different branch types can require a join. Identical concrete receiver types make this trivial. |
+| Refinements and conversions | `x.baz()` inside a pattern branch | Hard in general | Determine whether the branch changes the receiver used for lookup. |
+
+Strat uses the expected result type and checks arguments left to right.
+A repeated parameter need not require a search. If the first argument
+fixes the receiver, inference can check the remaining arguments later.
+See [Generics and bounds](../GUIDE.md#7-generics-and-bounds) and
+[Instantiation](type_checker/infer.strat).
+
+Implicit dependencies are a separate question. For operators, indexing,
+interpolation, bounds and `provide`, which targets are fixed by syntax,
+which depend on the receiver, and which require selecting an implementation?
 
 ### 3. Which facts must be available to the query?
 
