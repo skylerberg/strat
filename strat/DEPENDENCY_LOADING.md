@@ -147,10 +147,14 @@ both the conditional and a generic call choosing between the same inputs
 infer `Shape.Circle | Shape.Square`. An exhaustive match can omit
 `Shape.Point`. Returning the value as `Shape` widens it at the return.
 
-Explicit unions retain their members even when they cover the whole sum.
-Should inferred unions do the same? Adding a variant later would then
-leave the inferred set unchanged. A wider mutable parameter would still
-require an explicit binding of the parent type.
+Explicit and inferred unions retain their members even when they cover
+the whole sum. If `Shape` initially has only `Circle` and `Square`, adding
+`Point` leaves the inferred union unchanged. Computing the join needs
+no lookup of the sum's complete variant set.
+
+A [mutable parameter](../integration-tests/inference/types.not_assignable-a_mut_method_of_a_sum_cannot_take_a_variable_of_a_variant_union.strat)
+requires an exact type. A caller that needs a mutable `Shape` can declare
+the binding as `Shape` and widen the initializer.
 
 ### What one SQLite statement can do
 
