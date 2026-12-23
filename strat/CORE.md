@@ -341,6 +341,15 @@ contract valid. The [frontend](pipeline/frontend_database.strat) also
 tracks dependencies on the enclosing capability. A change to the set of
 operations can affect an implementation as a whole.
 
+The [Core program](core/program.strat) maps a `DefinitionId` directly to
+a definition. Giving a nested operation a top-level ID would let callers
+request a definition that has no entry. Consider a distinct `MemberId`
+containing the owner's `DefinitionId` and a stable key within that owner.
+A loader can fetch the owner directly. A dependency on one member can
+retain the full identity. An ordinal alone can silently select a different
+member after insertion or reordering. Test both edits against cached
+callers before choosing the key.
+
 Keep one canonical copy of each member. Compare loading an entire owner
 with storing independently addressable members before choosing the
 database representation. Measure bytes decoded for a call to one operation
