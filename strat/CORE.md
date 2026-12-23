@@ -144,12 +144,18 @@ temporary root when a borrow needs storage.
 
 ### Place projections
 
-Should Core retain a root and an ordered list of typed projections?
+Keep a place as a root and an ordered list of typed projections.
 For `items[i].field`, the root is `items` and the projections are
 `Index(i)` and `Field(field)`. The [MIR builder](mir/builder.strat)
 evaluates projections in order. The [prover](prover/lowering/places.strat)
 compares prefixes to decide whether a permitted modification covers
 a more specific place. Both consumers can use the path directly.
+
+Should each projection store its result type? For a root of type
+`List[Box[UInt8]]` and a field `Box[T].value` of type `T`, indexing
+produces `Box[UInt8]` and selecting `value` produces `UInt8`. Recording
+these results saves consumers from repeating field substitution. The
+root or preceding projection already supplies each input type.
 
 ### Indexed assignment
 
