@@ -25,6 +25,33 @@ type definition and use indices relative to that shape. A dependent
 definition records a dependency on the shape when it uses those indices.
 A change in field or variant order must invalidate affected selections.
 
+### Reconstructing frontend dependencies
+
+Given all checked Core definitions for a package graph, rebuilding the
+frontend dependency index must produce the same edges as a clean check.
+The [current frontend](pipeline/frontend_database.strat) combines a Core
+walk with inputs from resolution, signature validation and monitor
+checking. Audit those inputs before deleting any representation.
+
+For example, [array length evaluation](type_checker/infer/type_arguments.strat)
+can turn both `Array[UInt8, width]` and `Array[UInt8, 4]` into the same type.
+Only the first use refers to the constant `width`. Keep the resolved
+constant reference at the type use. Type equality still compares the
+evaluated lengths. Changing the reference to another constant of equal
+value must change the dependency index.
+
+For a pattern, retain the resolved declared type when it differs from
+the type of the binding. Check the declared type for generic parameters
+in evaluated assertions. Preserve an actual conversion where one occurs.
+An annotation alone requires no synthetic conversion. Apply the same
+test to written type arguments when substitution erases a reference.
+
+Test by discarding the frontend edges, rebuilding them from stored Core
+without syntax or transient checker tables, and comparing both the edges
+and subsequent invalidation. Include header and body references and
+dependencies on membership. Identify separately any lookup that depends
+on scope or package configuration absent from the definitions.
+
 ### Typed references
 
 The current [program](core/program.strat) stores every definition in
@@ -468,7 +495,8 @@ the caller's MIR and ownership result even when its Core body is unchanged.
 ### Invalidation of type arguments
 
 Remove `ExplicitArgument` from Core calls, function values and
-constructors. Keep written type arguments and their origins in syntax.
+constructors. Keep spelling in syntax. Preserve resolved references
+that disappear from the substitution at the corresponding Core use.
 A substitution records the result of inference. Rechecking needs the
 original constraints. [Resolution](type_checker/resolve/walk.strat)
 visits written type arguments. The [frontend](pipeline/frontend_database.strat)
