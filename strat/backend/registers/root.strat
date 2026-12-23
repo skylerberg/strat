@@ -1470,8 +1470,12 @@ type ValueLocations(
   assignment: Assignment,
   coalescing: Coalescing,
   rematerializable: List[Bool],
-  spilled: Set[VirtualRegister],
+  spilled: Map[VirtualRegister, Set[UInt64]],
 )
+
+fn ValueLocations.mark_spilled(mut self, value: VirtualRegister, block: UInt64) {
+  mut self.spilled.get_or_insert(value, default: []).insert(block)
+}
 
 fn ValueLocations.is_rematerializable(self, value: VirtualRegister) -> Bool {
   self.rematerializable.get(value.index) == Some(true)
@@ -1485,13 +1489,13 @@ fn ValueLocations.home_of(self, value: VirtualRegister) -> Option[Location] {
   Some(home_of_bundle(self.coalescing.bundle_of.get(value.index)?))
 }
 
-fn ValueLocations.read_source(mut self, value: VirtualRegister, cell: UInt64) -> Option[ValueSource] {
+fn ValueLocations.read_source(mut self, value: VirtualRegister, cell: UInt64, block: UInt64) -> Option[ValueSource] {
   let location = self.locate(value, cell)?
   if location is InSpillSlot(_) {
     if self.is_rematerializable(value) {
       return Some(ValueSource.ByRematerialization(value))
     }
-    mut self.spilled.insert(value)
+    mut self.mark_spilled(value, block)
   }
   Some(ValueSource.FromLocation(location))
 }
@@ -1583,24 +1587,24 @@ fn EdgeMoves.add(
 ) -> Option[Unit] {
   match kind {
     Exit => {
-      let source = mut values.read_source(value, source_last)?
+      let source = mut values.read_source(value, source_last, block: edge.source)?
       append_transfer_at(mut self.at_exit, edge.source, source, destination, class)
     }
     SoleEntry => {
-      let source = mut values.read_source(value, source_last)?
+      let source = mut values.read_source(value, source_last, block: target)?
       append_transfer_at(mut self.at_entry, target, source, destination, class)
     }
     Critical(branch) => {
       if values.locate(value, source_last)? == destination {
         if destination is InSpillSlot(_) && !values.is_rematerializable(value) {
-          mut values.spilled.insert(value)
+          mut values.mark_spilled(value, block: edge.source)
         }
         return Some(Unit)
       }
       if destination is InSpillSlot(bundle) {
         mut self.slot_writes.push(SlotWrite(bundle, cells: branch))
       }
-      let source = mut values.read_source(value, branch.early)?
+      let source = mut values.read_source(value, branch.early, block: edge.source)?
       append_transfer_at(mut self.before_branch, edge.source, source, destination, class)
     }
   }
@@ -1651,7 +1655,7 @@ fn EdgeMoves.carry_live_value(
         class,
       )
     }
-    mut values.spilled.insert(value)
+    mut values.mark_spilled(value, block: target)
     return append_transfer_at(
       mut self.at_entry,
       target,
@@ -4402,6 +4406,7 @@ fn list_entries(
   values: ValueLocations,
   at_start: List[List[Holding]],
   live: List[List[VirtualRegister]],
+  sunk: SunkPlan,
 ) -> Option[List[List[Holding]]] {
   var entries: List[List[Holding]] = []
   for index, started in at_start.enumerate() {
@@ -4409,9 +4414,18 @@ fn list_entries(
     for (location, register) in started {
       mut entry.push(Holding(location: color_location(colors, location)?, register))
     }
+    for holding in sunk.exit_entries.get(index)? {
+      let colored = Holding(location: color_location(colors, holding.location)?, register: holding.register)
+      if !entry.contains(colored) {
+        mut entry.push(colored)
+      }
+    }
     for register in live.get(index)? {
-      if values.spilled.contains(register) {
-        mut entry.push(Holding(location: color_location(colors, values.home_of(register)?)?, register))
+      if values.spilled.get(register) is Some(_) {
+        let is_omitted = sunk.omitted_entries.get(register) is Some(blocks) && blocks.contains(index)
+        if !is_omitted {
+          mut entry.push(Holding(location: color_location(colors, values.home_of(register)?)?, register))
+        }
       }
     }
     mut entries.push(own entry)
@@ -4433,7 +4447,7 @@ fn propose_with_rematerialization(
   let bundle_costs = bundle_eviction_costs(coalescing.bundles, loop_depths, numbered)?
   let operands = place_every_step(problem, mut assignment, coalescing, bundle_costs, reservations.busy, numbered)?
   let arrivals = list_arrivals(assignment)
-  var values = ValueLocations(own assignment, own coalescing, rematerializable: copy rematerializable, spilled: [])
+  var values = ValueLocations(own assignment, own coalescing, rematerializable: copy rematerializable, spilled: [:])
   let edges = resolve_edges(problem, numbered, live, mut values)?
   var groups: List[MoveGroup] = []
   for index, block in problem.blocks.enumerate() {
@@ -4449,7 +4463,9 @@ fn propose_with_rematerialization(
       operands.get(index)?,
     )?
   }
-  retain_needed_stores(mut groups, values.spilled)
+  let sunk = plan_sunk_stores(problem, loop_depths, numbered, live, values, groups)?
+  retain_needed_stores(mut groups, values.spilled, sunk.sunk_registers)
+  groups = insert_sunk_exit_stores(problem, values.assignment, numbered, own groups, sunk.exit_moves)?
   let colored = color_slots(values.coalescing.bundles, edges.slot_writes, list_mentioned_slots(groups, operands))?
   var frame = copy colored.frame
   let transfers = sequence_groups(problem, mut frame, colored.colors, groups)?
@@ -4463,7 +4479,7 @@ fn propose_with_rematerialization(
     ProposedWithRematerialization(
       own proposal,
       own transfers,
-      entries: list_entries(colored.colors, values, edges.at_start, live)?,
+      entries: list_entries(colored.colors, values, edges.at_start, live, sunk)?,
       defined_entries: list_defined_entries(problem, rematerializable, live)?,
     ),
   )
@@ -5578,6 +5594,7 @@ fn enter_step(
   problem: Problem,
   values: mut ValueLocations,
   arrivals: Map[UInt64, List[Arrival]],
+  block_index: UInt64,
   step: FlatStep,
   locations: List[Location],
   previous: UInt64,
@@ -5589,14 +5606,14 @@ fn enter_step(
       let spans = values.coalescing.bundles.get(arrival.bundle)?.spans
       if spans.get(search(spans, fn(span) { span.last < early })) is Some(span) && span.first <= previous {
         let value = span.register
-        let source = mut values.read_source(value, previous)?
+        let source = mut values.read_source(value, previous, block: block_index)?
         mut transfers.add(source, target: Location.InRegister(arrival.register), class: class_of(problem, value)?)
       }
     }
   }
   for index, operand in step.operands.enumerate() {
     if is_copied_into_output(operand) && operand.input() is Some(register) {
-      let source = mut values.read_source(register, previous)?
+      let source = mut values.read_source(register, previous, block: block_index)?
       mut transfers.add(source, target: locations.get(index)?, class: class_of(problem, register)?)
     }
   }
@@ -5606,6 +5623,7 @@ fn enter_step(
 fn supply_operands(
   problem: Problem,
   values: mut ValueLocations,
+  block_index: UInt64,
   step: FlatStep,
   locations: List[Location],
   early: UInt64,
@@ -5620,9 +5638,9 @@ fn supply_operands(
     }
     let target = locations.get(index)?
     if target is InSpillSlot(_) {
-      mut values.spilled.insert(register)
+      mut values.mark_spilled(register, block: block_index)
     } else {
-      let source = mut values.read_source(register, early)?
+      let source = mut values.read_source(register, early, block: block_index)?
       mut transfers.add(source, target, class: class_of(problem, register)?)
     }
   }
@@ -5719,7 +5737,7 @@ fn append_block_moves(
     let point = MovePoint(block: index, before_step: step_index)
     let step_cells = cells.steps.get(step_index)?
     let locations = operands.get(step_index)?
-    let entering = enter_step(problem, mut values, arrivals, step, locations, previous, step_cells.early)?
+    let entering = enter_step(problem, mut values, arrivals, index, step, locations, previous, step_cells.early)?
     let idle_between = list_idle(problem, values.assignment.busy, [previous, step_cells.early])
     mut groups.push(
       MoveGroup(
@@ -5730,7 +5748,7 @@ fn append_block_moves(
         idle: own idle_between,
       ),
     )
-    var supplied = supply_operands(problem, mut values, step, locations, step_cells.early)?
+    var supplied = supply_operands(problem, mut values, index, step, locations, step_cells.early)?
     if exit == Some(point) {
       mut supplied.append_from(edges.before_branch.get(index)?)
     }
@@ -5777,14 +5795,229 @@ fn append_block_moves(
   Some(Unit)
 }
 
-fn retain_needed_stores(groups: mut List[MoveGroup], spilled: Set[VirtualRegister]) {
+type SunkExit(block: UInt64, source: PhysicalRegister)
+
+type SunkPlan(
+  sunk_registers: Set[VirtualRegister],
+  omitted_entries: Map[VirtualRegister, Set[UInt64]],
+  exit_entries: List[List[Holding]],
+  exit_moves: List[List[Move]],
+)
+
+transparent proof fn count_unmarked(marked: Sequence[Bool]) -> Integer {
+  marked.sum(fn(is_marked) { if is_marked { 0 } else { 1 } })
+}
+
+fn collect_loop_region(
+  blocks: List[Block],
+  loop_depths: List[UInt64],
+  live: List[List[VirtualRegister]],
+  def_block: UInt64,
+  threshold: UInt64,
+  value: VirtualRegister,
+) -> List[UInt64]
+  requires def_block < blocks.length() && loop_depths.length() == blocks.length()
+{
+  let count = blocks.length()
+  var marked: List[Bool] = List.filled(false, count)
+  proof {
+    specification.sum_counts_each_element(marked.model(), measure: fn(is_marked) { if is_marked { 0 } else { 1 } })
+  }
+  marked[def_block] = true
+  var region: List[UInt64] = [def_block]
+  var next: UInt64 = 0
+  while next < region.length()
+    invariant marked.length() == count
+    invariant forall i in 0..region.length() => region[i] < count
+    invariant region.length() + count_unmarked(marked.model()) == count
+    decreases count - next
+  {
+    proof {
+      specification.sum_is_at_least_zero(marked.model(), measure: fn(is_marked) { if is_marked { 0 } else { 1 } })
+    }
+    let block = region[next]
+    next += 1
+    for successor in blocks[block].successors
+      invariant marked.length() == count
+      invariant next <= region.length()
+      invariant forall i in 0..region.length() => region[i] < count
+      invariant region.length() + count_unmarked(marked.model()) == count
+    {
+      let target = successor.block
+      if target < count
+        && !marked[target]
+        && loop_depths[target] >= threshold
+        && live.get(target) is Some(live_in)
+        && live_in.contains(value)
+      {
+        marked[target] = true
+        mut region.push(target)
+      }
+    }
+  }
+  own region
+}
+
+fn find_unique_definition_blocks(groups: List[MoveGroup]) -> Map[VirtualRegister, Option[UInt64]] {
+  var definitions: Map[VirtualRegister, Option[UInt64]] = [:]
+  for group in groups {
+    for store in group.stores {
+      match definitions.get(store.register) {
+        None => {
+          mut definitions.insert(store.register, Some(group.point.block))
+        }
+        Some(_) => {
+          mut definitions.insert(store.register, None)
+        }
+      }
+    }
+  }
+  definitions
+}
+
+fn find_sunk_exits(
+  problem: Problem,
+  numbered: List[BlockCells],
+  live: List[List[VirtualRegister]],
+  entering: List[List[Edge]],
+  values: ValueLocations,
+  region: Set[UInt64],
+  read_blocks: Set[UInt64],
+  value: VirtualRegister,
+) -> Option[List[SunkExit]] {
+  for block in region {
+    if read_blocks.contains(block) {
+      return None
+    }
+  }
+  var exits: List[SunkExit] = []
+  var seen_exits: Set[UInt64] = []
+  for block in region {
+    let pred = problem.blocks.get(block)?
+    for successor in pred.successors {
+      let exit_block = successor.block
+      if region.contains(exit_block) {
+        continue
+      }
+      if !(live.get(exit_block) is Some(live_in) && live_in.contains(value)) {
+        continue
+      }
+      if pred.successors.length() < 2 || entering.get(exit_block)?.length() != 1 {
+        return None
+      }
+      let InRegister(source) = values.locate(value, numbered.get(block)?.last)? else {
+        return None
+      }
+      if mut seen_exits.insert_new(exit_block) {
+        mut exits.push(SunkExit(block: exit_block, source))
+      }
+    }
+  }
+  if exits.is_empty() { None } else { Some(own exits) }
+}
+
+fn plan_sunk_stores(
+  problem: Problem,
+  loop_depths: List[UInt64],
+  numbered: List[BlockCells],
+  live: List[List[VirtualRegister]],
+  values: ValueLocations,
+  groups: List[MoveGroup],
+) -> Option[SunkPlan] {
+  let block_count = problem.blocks.length()
+  if loop_depths.length() != block_count {
+    return None
+  }
+  let definitions = find_unique_definition_blocks(groups)
+  let entering = list_entering_edges(problem.blocks)
+  var sunk_registers: Set[VirtualRegister] = []
+  var omitted_entries: Map[VirtualRegister, Set[UInt64]] = [:]
+  var exit_entries: List[List[Holding]] = List.filled([], count: block_count)
+  var exit_moves: List[List[Move]] = List.filled([], count: block_count)
+  for entry in values.spilled {
+    let value = entry.key
+    let read_blocks = entry.value
+    if values.is_rematerializable(value) {
+      continue
+    }
+    let Some(Some(def_block)) = definitions.get(value) else {
+      continue
+    }
+    if def_block >= block_count {
+      continue
+    }
+    let def_depth = loop_depths[def_block]
+    if def_depth == 0 {
+      continue
+    }
+    for threshold in 1..=def_depth {
+      let listed = collect_loop_region(problem.blocks, loop_depths, live, def_block, threshold, value)
+      var region: Set[UInt64] = []
+      for block in listed {
+        mut region.insert(block)
+      }
+      if find_sunk_exits(problem, numbered, live, entering, values, region, read_blocks, value) is Some(exits) {
+        mut sunk_registers.insert(value)
+        var omitted = own region
+        let home = values.home_of(value)?
+        let class = class_of(problem, value)?
+        for exit in exits {
+          mut omitted.insert(exit.block)
+          mut exit_entries.get_mut(exit.block)?.push(Holding(location: Location.InRegister(exit.source), register: value))
+          mut exit_moves.get_mut(exit.block)?.push(Move(source: Location.InRegister(exit.source), target: home, class))
+        }
+        mut omitted_entries.insert(value, own omitted)
+        break
+      }
+    }
+  }
+  Some(SunkPlan(own sunk_registers, own omitted_entries, own exit_entries, own exit_moves))
+}
+
+fn retain_needed_stores(
+  groups: mut List[MoveGroup],
+  spilled: Map[VirtualRegister, Set[UInt64]],
+  sunk: Set[VirtualRegister],
+) {
   for group in mut groups {
     for store in group.stores {
-      if spilled.contains(store.register) {
+      if spilled.get(store.register) is Some(_) && !sunk.contains(store.register) {
         mut group.moves.push(store.move)
       }
     }
   }
+}
+
+fn insert_sunk_exit_stores(
+  problem: Problem,
+  assignment: Assignment,
+  numbered: List[BlockCells],
+  groups: own List[MoveGroup],
+  exit_moves: List[List[Move]],
+) -> Option[List[MoveGroup]] {
+  var inserted: List[Bool] = List.filled(false, count: problem.blocks.length())
+  var updated: List[MoveGroup] = List.with_capacity(groups.length())
+  for group in own groups {
+    let block = group.point.block
+    if group.point.before_step == 0 && inserted.get(block) == Some(false) {
+      if exit_moves.get(block) is Some(moves) && !moves.is_empty() {
+        mut updated.push(
+          MoveGroup(
+            point: MovePoint(block, before_step: 0),
+            moves: copy moves,
+            rematerializations: [],
+            stores: [],
+            idle: list_idle(problem, assignment.busy, [numbered.get(block)?.entry]),
+          ),
+        )
+      }
+      if mut inserted.get_mut(block) is Some(flag) {
+        flag = true
+      }
+    }
+    mut updated.push(own group)
+  }
+  Some(own updated)
 }
 
 type FreedColor(last: UInt64, color: UInt64)
