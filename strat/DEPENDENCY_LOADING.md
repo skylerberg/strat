@@ -28,16 +28,18 @@ type changes.
 |---|---|---|
 | Synchronize | Compare source hashes in the active package versions. Parse each changed file once. Retain its syntax and positions through checking. | Changed, removed and retained declarations. |
 | Invalidate | Read the previous successful dependency relations before replacing them. Include unchanged dependents affected by edits. | One pending set. An empty set needs no inference query. |
-| Resolve | Reuse parsed files and recover syntax once for each additional pending file. Resolve paths, imports, lexical bindings and grants. Use current source for replaced files. | Resolved syntax, direct bindings and operations whose target depends on a type. |
+| Resolve | Reuse parsed files and recover syntax once for each additional pending file. Resolve lexical bindings and form symbolic paths and stable keys from syntax and imports alone. | Local bindings and symbolic references. |
 | Infer and elaborate | Establish the current declarations together, including recursive peers. Use the active snapshot for clean dependencies. Discard temporary constraints after elaboration. | Checked Core and the facts actually used, or failure with diagnostics. |
 | Publish | Validate typed keys and required membership. Replace complete definitions and their dependencies together. | Stored Core and edges for the next edit. |
 
 An invalidated declaration can still have an old Core blob. Its source
 identity can help locate the pending file. Its old signature cannot answer
 a typing question. Pending source takes precedence over every stored copy.
-Resolution may use an index of names and kinds. Any dependency read for
-checking a signature, invariant or body counts against the inference
-budget even if the implementation moves that read into resolution.
+Invalidation returns each pending key with its file identity. Resolution
+performs no stored name lookup. The inference query checks existence,
+kind, visibility and member selection against current declarations and
+complete stored Core. All dependency reads for signatures, invariants
+and bodies share the same budget.
 
 For `foo().baz().bar()`, if `foo` returns `Widget` and `Widget.baz`
 returns `Handle`, the ordinary stored inputs are `foo`, `Widget`,
@@ -206,7 +208,7 @@ of declarations in all active packages.
 
 One query is a hypothesis about dependency loading after resolution.
 It excludes source synchronization, invalidation and publication.
-The design still needs to establish which facts resolution itself needs.
+Resolution requires no database access.
 
 ## Inference as one query for the rebuild
 
@@ -558,8 +560,8 @@ which depend on the receiver, and which require selecting an implementation?
 
 ### 3. Which facts must be available to the query?
 
-How does resolution find a newly named `foo` without loading every
-declaration? How can the query follow a return type through a declaration
+Resolution derives the stable key for a newly named `foo` from its path.
+How can the query follow a return type through a declaration
 edited in the same batch, including mutually dependent declarations?
 Which facts can the database index without duplicating type inference
 or storing a second representation of Core?
