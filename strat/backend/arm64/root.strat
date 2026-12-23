@@ -617,11 +617,15 @@ fn are_cases_below(cases: List[ssa.SwitchCase], count: UInt64) -> Bool
 }
 
 let smallest_table: UInt64 = 4
+let largest_table: UInt64 = 4096
 
 fn is_dense(cases: List[ssa.SwitchCase]) -> Bool {
   match cases.first(), cases.last() {
     Some(first), Some(last) =>
-      cases.length() >= smallest_table && last.value >= first.value && (last.value - first.value) / 2 < cases.length()
+      cases.length() >= smallest_table
+        && last.value >= first.value
+        && last.value - first.value < largest_table
+        && (last.value - first.value) / 2 < cases.length()
     _, _ => false
   }
 }
@@ -1622,9 +1626,17 @@ fn cold_convention_is_consistent(
 }
 
 let largest_inline_copy: UInt64 = 64
+let largest_disjoint_inline_copy: UInt64 = 128
+let pair_scratch_first: UInt32 = 16
+let pair_scratch_second: UInt32 = 17
+let store_scratch_pair: UInt32 = 0xA900_0000 | (pair_scratch_second << 10) | pair_scratch_first
+let load_scratch_pair: UInt32 = store_scratch_pair | load_access
 
 type CopyPlace(base: Base, displacement: Int64)
   invariant -256 <= displacement && displacement <= 192
+
+type DisjointCopyPlace(base: Base, displacement: Int64)
+  invariant -256 <= displacement && displacement <= 128 && displacement % 8 == 0
 
 fn list_copy_registers() -> List[registers.PhysicalRegister] {
   [
@@ -1769,6 +1781,111 @@ fn find_region(values: Values, contents: ssa.ValueId) -> Option[ssa.RegionId] {
   }
 }
 
+fn select_disjoint_copy_place(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  address: ssa.ValueId,
+) -> DisjointCopyPlace {
+  let place = find_displacement(values, address)
+  let origin = select_origin(values, mut supply, mut code, address: place.base)
+  let base = origin.base
+  let displacement = integers.wrapping_add(place.bytes, origin.displacement)
+  if -256 <= displacement && displacement <= 128 && displacement % 8 == 0 {
+    return DisjointCopyPlace(base, displacement)
+  }
+  let start = mut supply.add_general()
+  add_displacement(mut supply, mut code, destination: start, base, displacement)
+  DisjointCopyPlace(base: Base.Value(start), displacement: 0)
+}
+
+fn copy_pair_word(
+  place: DisjointCopyPlace,
+  fields: List[RegisterField],
+  is_load: Bool,
+  offset: UInt64,
+) -> Word
+  requires offset <= 112 && offset % 8 == 0
+{
+  let total = place.displacement + integers.from_integer[Int64, UInt64](offset)
+  let scaled = (total / 8).to_unsigned_bits() % 128
+  Word(
+    bits: (if is_load { load_scratch_pair } else { store_scratch_pair })
+      | place.base.bits()
+      | (integers.from_integer[UInt32, UInt64](scaled) << 15),
+    fields: copy fields,
+    reference: None,
+  )
+}
+
+fn encode_general_chunk_access(chunk: UInt64, is_load: Bool) -> UInt32 {
+  let store_bits: UInt32 = match chunk {
+    1 => 0x3800_0000
+    2 => 0x7800_0000
+    4 => 0xB800_0000
+    _ => 0xF800_0000
+  }
+  if is_load { store_bits | load_access } else { store_bits }
+}
+
+fn copy_scalar_word(
+  place: DisjointCopyPlace,
+  fields: List[RegisterField],
+  chunk: UInt64,
+  is_load: Bool,
+  offset: UInt64,
+) -> Word
+  requires offset < largest_disjoint_inline_copy
+{
+  let displacement = (place.displacement + integers.from_integer[Int64, UInt64](offset)).to_unsigned_bits() % 512
+  Word(
+    bits: encode_general_chunk_access(chunk, is_load)
+      | place.base.bits()
+      | (integers.from_integer[UInt32, UInt64](displacement) << 12)
+      | pair_scratch_first,
+    fields: copy fields,
+    reference: None,
+  )
+}
+
+fn copy_disjoint_inline(target: DisjointCopyPlace, source: DisjointCopyPlace, bytes: UInt64) -> Instruction
+  requires 1 <= bytes && bytes <= largest_disjoint_inline_copy
+{
+  let source_parts = source.base.parts()
+  let target_parts = target.base.parts()
+  let source_fields = list_base_fields(source.base, operand: 0)
+  let target_fields = list_base_fields(target.base, operand: source_parts.length())
+  var words: List[Word] = []
+  var offset: UInt64 = 0
+  while bytes - offset >= 16
+    invariant offset <= bytes && offset % 16 == 0
+    decreases bytes - offset
+  {
+    mut words.push(copy_pair_word(place: source, fields: source_fields, is_load: true, offset))
+    mut words.push(copy_pair_word(place: target, fields: target_fields, is_load: false, offset))
+    offset += 16
+  }
+  let remainder_chunks: List[UInt64] = [8, 4, 2, 1]
+  for chunk in remainder_chunks
+    invariant offset <= bytes
+  {
+    if bytes - offset >= chunk {
+      mut words.push(copy_scalar_word(place: source, fields: source_fields, chunk, is_load: true, offset))
+      mut words.push(copy_scalar_word(place: target, fields: target_fields, chunk, is_load: false, offset))
+      offset += chunk
+    }
+  }
+  var operands = source_parts.map(fn(part) { part.operand })
+  mut operands.append(target_parts.map(fn(part) { part.operand }))
+  Instruction(
+    own operands,
+    fixed: [],
+    clobbers: [],
+    words: own words,
+    uses_stack: !(source.base is Value(_) && target.base is Value(_)),
+  )
+}
+
 fn select_copy(
   values: Values,
   supply: mut RegisterSupply,
@@ -1778,13 +1895,22 @@ fn select_copy(
   bytes: ssa.ValueId,
   can_overlap: Bool,
 ) {
-  if values.integer_constant(bytes) is Some(count) && count <= largest_inline_copy {
-    if count > 0 {
+  if values.integer_constant(bytes) is Some(count) {
+    if count == 0 {
+      return
+    }
+    if !can_overlap && count <= largest_disjoint_inline_copy {
+      let source_place = select_disjoint_copy_place(values, mut supply, mut code, address: source)
+      let target_place = select_disjoint_copy_place(values, mut supply, mut code, address: target)
+      mut code.push(copy_disjoint_inline(target: target_place, source: source_place, bytes: count))
+      return
+    }
+    if count <= largest_inline_copy {
       let source_place = select_copy_place(values, mut supply, mut code, address: source)
       let target_place = select_copy_place(values, mut supply, mut code, address: target)
       mut code.push(copy_inline(target: target_place, source: source_place, bytes: count))
+      return
     }
-    return
   }
   let target_register = use_value(values, mut supply, mut code, value: target)
   let source_register = use_value(values, mut supply, mut code, value: source)
