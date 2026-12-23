@@ -156,6 +156,30 @@ A [mutable parameter](../integration-tests/inference/types.not_assignable-a_mut_
 requires an exact type. A caller that needs a mutable `Shape` can declare
 the binding as `Shape` and widen the initializer.
 
+### Should refinements influence generic inference?
+
+An alternative to joining variants for generic arguments is to infer the
+carrier for an unconstrained value parameter `T`. Check refinements
+separately at uses that require them. This leaves the branch rule open
+to a separate decision.
+
+- Given `circle: Shape.Circle`, the result of `identity(circle)` would
+  have type `Shape`. Accessing `radius` would need evidence of membership
+  in `Circle`. The signature `(T) -> T` alone does not promise to return
+  the same value.
+- A [mutable argument](../integration-tests/inference/types.mismatch-a_mutable_argument_cannot_widen_a_named_refinement.strat)
+  of declared type `Positive` fixes `T` in `mut T` to `Positive`.
+  Instantiating `T` as `Int64` would allow the callee to write zero.
+- Matching an existing `List[Shape.Circle]` against `List[T]` can bind
+  `T` exactly. Widening a value supplies no rule for converting a list.
+  A fresh list literal can use context when choosing its element type.
+- An explicitly restricted parameter such as [`Box.Full[T]`](../integration-tests/codegen/runs/an_indirect_variant_retains_its_tag_through_generic_widening.strat)
+  requires the variant and still allows inference of its payload type.
+
+Should a single consistent declared refinement survive inference for
+`T` even when the parameter allows widening? Distinguish a binding's
+declared type from a fact that holds only along one control-flow path.
+
 ### What one SQLite statement can do
 
 An in-memory SQLite experiment evaluated both conditional examples below
