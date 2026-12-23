@@ -5,7 +5,7 @@ the compiler needs to check a new call.
 
 ## Goal
 
-Prepare the inputs for inference once. A small edit should cost roughly
+Infer each pending definition once. A small edit should cost roughly
 in proportion to the definitions it affects and the inputs they need.
 The compiler should neither decode the entire standard library for each
 edit nor schedule repeated attempts at inference as inputs arrive.
@@ -23,10 +23,13 @@ type changes.
 
 ## Inference boundary
 
-When inference starts, every dependency fact it may consult must already
-be in memory. Inference can discover the receiver of a call as it checks
-an expression. It cannot request more rows or restart after a lookup.
-A failed lookup must have the same meaning as it would in a clean check.
+Both proposals require a failed lookup to have the same meaning as in
+a clean check. Neither retries inference when a dependency becomes known.
+
+- **Load before inference.** The query predicts which definitions inference
+  will use. Inference runs entirely in memory.
+- **Make inference the query.** Inference determines which definitions to
+  load as it solves type constraints. Later passes consume the solution.
 
 ## Unit of loading
 
@@ -35,7 +38,7 @@ bodies to preload every signature. That approach changes the storage
 model while keeping the cost of a small edit proportional to the number
 of declarations in all active packages.
 
-## Proposed pipeline with selective loading
+## Loading before inference
 
 1. Compare file hashes, parse changed files and compare declarations.
    Use the previous dependency graph to invalidate affected results.
@@ -51,6 +54,23 @@ of declarations in all active packages.
 One query is a hypothesis about dependency loading after resolution.
 It excludes source synchronization, invalidation and publication.
 The design still needs to establish which facts resolution itself needs.
+
+## Inference as one query
+
+Could inference generate constraints from resolved syntax for all pending
+definitions, then solve them in one query against current declarations
+and stored Core? For `(if p { f().g().h() } else { k() }).baz()`, syntax
+gives us a constraint for each call and a join of the two branch types.
+The receiver of `baz` is the result of that join. The solver can resolve
+`k` independently of the chain. It applies the branch typing rule once,
+then uses the inferred receiver to look up `baz`. Core construction reuses
+the inferred types, substitutions and selected definitions.
+
+One SQL statement would have to use intermediate inference results to
+select subsequent rows during its execution. A single invocation of a
+Strat solver with indexed reads from a snapshot could issue many SQL
+statements. Count those reads separately. Can we keep one implementation
+of the typing rules in Strat and still execute one SQL statement?
 
 ## A concrete call chain
 
@@ -231,8 +251,9 @@ choice of `T` to inference?
 
 Can one query return a bounded set of candidates in these cases?
 What bounds that set for common method names? How do we distinguish a
-missing member from an incomplete set of inputs? The answer must preserve
-diagnostics and keep inference independent of database access.
+missing member from an incomplete set of inputs? Both proposals must preserve
+diagnostics. Can inference generate the constraints for a call before
+it knows the signature, including when an argument is a lambda?
 
 ### 5. How do we evaluate the design?
 
