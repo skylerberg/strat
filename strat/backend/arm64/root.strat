@@ -854,10 +854,27 @@ fn select_exit(
       Ok(Exit.Leave(own operands))
     }
     TailCall(callee, arguments, ..) => {
-      let called_convention = header.signature(callee).convention()
-      let assignment = assign_arguments(fn(value) { values.scalar(value) }, called_convention, arguments, system)?
+      let called_signature = header.signature(callee)
+      let called_convention = called_signature.convention()
+      let assignment = assign_arguments(
+        fn(value) { values.scalar(value) },
+        called_convention,
+        arguments,
+        system,
+        indirect_result: uses_indirect_result_register(called_signature),
+      )?
       if assignment.stack_bytes != 0 {
-        return Err(FrameError.LargerThanStack)
+        return select_tail_call_as_call(
+          values,
+          mut supply,
+          mut code,
+          header,
+          callee,
+          assignment,
+          called_convention,
+          caller_convention: convention,
+          system,
+        )
       }
       var operands = place_values(
         values,
@@ -883,6 +900,101 @@ fn select_exit(
     }
     Unreachable(_) => Ok(Exit.Stop)
   }
+}
+
+fn select_tail_call_as_call(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  header: ssa.Header,
+  callee: ssa.Callee,
+  assignment: Assignment,
+  called_convention: signature.Convention,
+  caller_convention: signature.Convention,
+  system: System,
+) -> Result[Exit, FrameError]
+  requires header.knows(callee)
+  ensures result is Ok(exit) ==> exit is Leave(_)
+{
+  let inputs = place_values(
+    values,
+    mut supply,
+    mut code,
+    assignment,
+    packing: choose_packing(called_convention, system),
+    base: Base.StackPointer,
+    base_offset: 0,
+  )
+  let result_scalars = header.signature(callee).results()
+  let callee_general_limit: UInt8 = match called_convention {
+    Native | Cold => 4
+    Foreign | Variadic(_) => 2
+  }
+  let caller_general_limit: UInt8 = match caller_convention {
+    Native | Cold => 4
+    Foreign | Variadic(_) => 2
+  }
+  var next_callee_general: UInt8 = 0
+  var next_callee_float: UInt8 = 0
+  var next_caller_general: UInt8 = 0
+  var next_caller_float: UInt8 = 0
+  var call_outputs: List[registers.FixedOperand] = []
+  var return_operands: List[registers.FixedOperand] = []
+  for type in result_scalars
+    invariant next_callee_general <= callee_general_limit && next_callee_float <= 4
+    invariant next_caller_general <= caller_general_limit && next_caller_float <= 4
+  {
+    let register = mut supply.add(register_class(type))
+    let callee_register = match register_class(type) {
+      General if next_callee_general < callee_general_limit => {
+        next_callee_general += 1
+        registers.PhysicalRegister(next_callee_general - 1)
+      }
+      FloatingPoint if next_callee_float < 4 => {
+        next_callee_float += 1
+        registers.PhysicalRegister(first_float_register + next_callee_float - 1)
+      }
+      _ => return Err(FrameError.LargerThanStack)
+    }
+    let caller_register = match register_class(type) {
+      General if next_caller_general < caller_general_limit => {
+        next_caller_general += 1
+        registers.PhysicalRegister(next_caller_general - 1)
+      }
+      FloatingPoint if next_caller_float < 4 => {
+        next_caller_float += 1
+        registers.PhysicalRegister(first_float_register + next_caller_float - 1)
+      }
+      _ => return Err(FrameError.LargerThanStack)
+    }
+    mut call_outputs.push(fixed_output(register, callee_register))
+    mut return_operands.push(fixed_input(register, caller_register))
+  }
+  let output_registers = list_fixed_registers(call_outputs)
+  let clobbers = list_call_clobbers(output_registers)
+  match callee {
+    Declared(function) => {
+      let target = match header.function(function) {
+        Defined(symbol: defined, ..) => symbol.Referent.Defined(defined)
+        Imported(symbol: imported, ..) => symbol.Referent.Imported(copy imported)
+      }
+      mut code.push(call_symbol(own target, own inputs, outputs: own call_outputs, own clobbers))
+    }
+    Address(address, ..) => {
+      let register = use_value(values, mut supply, mut code, value: address)
+      mut code.push(call_address(address: register, own inputs, outputs: own call_outputs, own clobbers))
+    }
+  }
+  Ok(Exit.Leave(own return_operands))
+}
+
+let indirect_result_register: registers.PhysicalRegister = registers.PhysicalRegister(8)
+
+fn uses_indirect_result_register(described: signature.Signature) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  described.has_indirect_result() && !(described.convention() is Native | Cold)
 }
 
 let tail_call_register: registers.PhysicalRegister = registers.PhysicalRegister(15)
@@ -1393,6 +1505,7 @@ fn assign_places(
   float_limit: UInt8,
   first_on_stack: Option[UInt64],
   packing: StackPacking,
+  indirect_result: Bool,
 ) -> Result[Assignment, FrameError]
   requires general_limit <= 8 && float_limit <= 8
 {
@@ -1407,27 +1520,31 @@ fn assign_places(
     let Some(type) = scalar_of(value) else {
       continue
     }
-    let place = match register_class(type) {
-      General if !is_forced_to_stack && next_general < general_limit => {
-        next_general += 1
-        ValuePlace.InRegister(registers.PhysicalRegister(next_general - 1))
-      }
-      FloatingPoint if !is_forced_to_stack && next_float < float_limit => {
-        next_float += 1
-        ValuePlace.InRegister(registers.PhysicalRegister(first_float_register + next_float - 1))
-      }
-      _ => {
-        let slot_bytes = if packing is WordSlots || is_forced_to_stack {
-          ordering.max(scalar.Width.Bits64.bytes(), type.bytes(scalar.PointerWidth.Bits64))
-        } else {
-          type.bytes(scalar.PointerWidth.Bits64)
+    let place = if indirect_result && index == 0 {
+      ValuePlace.InRegister(indirect_result_register)
+    } else {
+      match register_class(type) {
+        General if !is_forced_to_stack && next_general < general_limit => {
+          next_general += 1
+          ValuePlace.InRegister(registers.PhysicalRegister(next_general - 1))
         }
-        let offset = (stack_bytes + slot_bytes - 1) / slot_bytes * slot_bytes
-        if offset > largest_frame || slot_bytes > largest_frame + 8 - offset {
-          return Err(FrameError.LargerThanStack)
+        FloatingPoint if !is_forced_to_stack && next_float < float_limit => {
+          next_float += 1
+          ValuePlace.InRegister(registers.PhysicalRegister(first_float_register + next_float - 1))
         }
-        stack_bytes = offset + slot_bytes
-        ValuePlace.OnStack(offset)
+        _ => {
+          let slot_bytes = if packing is WordSlots || is_forced_to_stack {
+            ordering.max(scalar.Width.Bits64.bytes(), type.bytes(scalar.PointerWidth.Bits64))
+          } else {
+            type.bytes(scalar.PointerWidth.Bits64)
+          }
+          let offset = (stack_bytes + slot_bytes - 1) / slot_bytes * slot_bytes
+          if offset > largest_frame || slot_bytes > largest_frame + 8 - offset {
+            return Err(FrameError.LargerThanStack)
+          }
+          stack_bytes = offset + slot_bytes
+          ValuePlace.OnStack(offset)
+        }
       }
     }
     mut placed.push(PlacedValue(value, type, place))
@@ -5559,10 +5676,30 @@ fn measure_outgoing(function: ssa.LoweredFunction, system: System) -> Result[UIn
       invariant bytes <= largest_frame + 8
     {
       if step is Perform(Call(callee, arguments, results, ..)) {
-        let convention = function.header().signature(callee).convention()
-        let passed = assign_arguments(type_of, convention, arguments, system)?
+        let called_signature = function.header().signature(callee)
+        let convention = called_signature.convention()
+        let passed = assign_arguments(
+          type_of,
+          convention,
+          arguments,
+          system,
+          indirect_result: uses_indirect_result_register(called_signature),
+        )?
         let returned = assign_results(type_of, convention, results)?
         bytes = ordering.max(ordering.max(bytes, passed.stack_bytes), returned.stack_bytes)
+      }
+    }
+    if block.terminator is TailCall(callee, arguments, ..) {
+      let called_signature = function.header().signature(callee)
+      let passed = assign_arguments(
+        type_of,
+        called_signature.convention(),
+        arguments,
+        system,
+        indirect_result: uses_indirect_result_register(called_signature),
+      )?
+      if passed.stack_bytes != 0 {
+        bytes = ordering.max(bytes, passed.stack_bytes)
       }
     }
   }
@@ -5651,6 +5788,7 @@ fn select_parameters(
     float_limit: 8,
     first_on_stack: None,
     packing: choose_packing(described.convention(), system),
+    indirect_result: uses_indirect_result_register(described),
   )?
   let received = receive_values(
     mut supply,
@@ -6102,6 +6240,7 @@ fn assign_arguments(
   convention: signature.Convention,
   arguments: List[ssa.ValueId],
   system: System,
+  indirect_result: Bool,
 ) -> Result[Assignment, FrameError] {
   let first_on_stack = match convention, system {
     Variadic(fixed_count), Macos => Some(fixed_count)
@@ -6114,6 +6253,7 @@ fn assign_arguments(
     float_limit: 8,
     first_on_stack,
     packing: choose_packing(convention, system),
+    indirect_result,
   )
 }
 
@@ -6126,7 +6266,15 @@ fn assign_results(
     Native | Cold => 4
     Foreign | Variadic(_) => 2
   }
-  assign_places(results, scalar_of, general_limit, float_limit: 4, first_on_stack: None, packing: StackPacking.WordSlots)
+  assign_places(
+    results,
+    scalar_of,
+    general_limit,
+    float_limit: 4,
+    first_on_stack: None,
+    packing: StackPacking.WordSlots,
+    indirect_result: false,
+  )
 }
 
 fn select_call(
@@ -6142,9 +6290,16 @@ fn select_call(
 ) -> Result[Unit, FrameError]
   requires header.knows(callee)
 {
-  let convention = header.signature(callee).convention()
+  let called_signature = header.signature(callee)
+  let convention = called_signature.convention()
   let scalar_of = fn(value: ssa.ValueId) { values.scalar(value) }
-  let passed = assign_arguments(scalar_of, convention, arguments, system)?
+  let passed = assign_arguments(
+    scalar_of,
+    convention,
+    arguments,
+    system,
+    indirect_result: uses_indirect_result_register(called_signature),
+  )?
   let returned = assign_results(scalar_of, convention, results)?
   let received = receive_values(mut supply, returned, convention, base: Base.StackPointer, base_offset: 0)
   let inputs = place_values(
