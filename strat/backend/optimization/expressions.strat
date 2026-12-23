@@ -21,15 +21,35 @@ fn Numbering.compare_integers(
   )
 }
 
-fn Numbering.negate(mut self, condition: ssa.ValueId) -> Option[ssa.ValueId] {
-  let Compare(comparison: OfIntegers(comparison, width), left, right) = self.definition_of(condition)? else {
-    return None
+fn Numbering.is_boolean(self, value: ssa.ValueId) -> Bool {
+  match self.definition_of(value) {
+    Some(Compare(..)) => true
+    Some(Constant(type: Integer(Bits8), bits)) => bits <= 1
+    _ => false
   }
-  let negation = rules.negate_comparison(comparison)
-  if negation.is_swapped {
-    Some(mut self.compare_integers(negation.comparison, width, left: right, right: left))
-  } else {
-    Some(mut self.compare_integers(negation.comparison, width, left, right))
+}
+
+fn Numbering.negate(mut self, condition: ssa.ValueId) -> Option[ssa.ValueId] {
+  match self.definition_of(condition)? {
+    Compare(comparison: OfIntegers(comparison, width), left, right) => {
+      let negation = rules.negate_comparison(comparison)
+      if negation.is_swapped {
+        Some(mut self.compare_integers(negation.comparison, width, left: right, right: left))
+      } else {
+        Some(mut self.compare_integers(negation.comparison, width, left, right))
+      }
+    }
+    Compare(comparison: OfPointers(is_equal), left, right) =>
+      Some(mut self.compute(ssa.Operation.Compare(comparison: meaning.Comparison.OfPointers(!is_equal), left, right)))
+    Binary(operator: OnIntegers(operator: ExclusiveOr, width: Bits8), left, right) => {
+      let ordered = self.order_operands(left, right)
+      if self.operand(ordered.right).constant == Some(1) && self.is_boolean(ordered.left) {
+        Some(ordered.left)
+      } else {
+        None
+      }
+    }
+    _ => None
   }
 }
 
@@ -85,15 +105,49 @@ fn Numbering.fold_conversion(mut self, conversion: meaning.Conversion, bits: UIn
 }
 
 fn Numbering.convert(mut self, conversion: meaning.Conversion, value: ssa.ValueId) -> ssa.ValueId {
-  if self.constant_of(value) is Some(bits) && mut self.fold_conversion(conversion, bits) is Some(folded) {
+  var current_conversion = conversion
+  var current_value = value
+  if self.definition_of(current_value) is Some(Convert(conversion: inner, value: original)) {
+    match current_conversion, inner {
+      IntegerToPointer, PointerToInteger => return original
+      PointerToInteger, IntegerToPointer => return original
+      TruncateInteger(source, target),
+      ZeroExtend(source: inner_source, target: inner_target)
+      | SignExtend(source: inner_source, target: inner_target) if inner_target == source =>
+      {
+        if target == inner_source {
+          return original
+        }
+        current_conversion = if target.bytes() < inner_source.bytes() {
+          meaning.Conversion.TruncateInteger(source: inner_source, target)
+        } else if inner is ZeroExtend(..) {
+          meaning.Conversion.ZeroExtend(source: inner_source, target)
+        } else {
+          meaning.Conversion.SignExtend(source: inner_source, target)
+        }
+        current_value = original
+      }
+      ZeroExtend(source, target), ZeroExtend(source: inner_source, target: inner_target) if inner_target == source => {
+        current_conversion = meaning.Conversion.ZeroExtend(source: inner_source, target)
+        current_value = original
+      }
+      SignExtend(source, target), SignExtend(source: inner_source, target: inner_target) if inner_target == source => {
+        current_conversion = meaning.Conversion.SignExtend(source: inner_source, target)
+        current_value = original
+      }
+      TruncateInteger(source, target), TruncateInteger(source: inner_source, target: inner_target) if inner_target == source => {
+        current_conversion = meaning.Conversion.TruncateInteger(source: inner_source, target)
+        current_value = original
+      }
+      _, _ => {}
+    }
+  }
+  if self.constant_of(current_value) is Some(bits)
+    && mut self.fold_conversion(current_conversion, bits) is Some(folded)
+  {
     return folded
   }
-  if conversion is IntegerToPointer
-    && self.definition_of(value) is Some(Convert(conversion: PointerToInteger, value: original))
-  {
-    return original
-  }
-  mut self.compute(ssa.Operation.Convert(conversion, value))
+  mut self.compute(ssa.Operation.Convert(conversion: current_conversion, value: current_value))
 }
 
 type Renaming(uses: List[ssa.ValueId], definitions: List[ssa.ValueId])
@@ -214,7 +268,7 @@ internal fn simplify_expressions(function: own ssa.Function) -> Result[ssa.Funct
 type Operands(left: ssa.ValueId, right: ssa.ValueId)
 
 fn Numbering.order_operands(self, left: ssa.ValueId, right: ssa.ValueId) -> Operands {
-  let is_ordered = match self.constant_of(left), self.constant_of(right) {
+  let is_ordered = match self.operand(left).constant, self.operand(right).constant {
     _, Some(_) => true
     Some(_), None => false
     None, None => left.index <= right.index
@@ -228,16 +282,20 @@ fn Numbering.reassociate(
   width: scalar.Width,
   operands: Operands,
 ) -> Operands {
-  if self.constant_of(operands.right) is Some(outer)
+  if self.operand(operands.right).constant is Some(outer)
     && self.definition_of(
       operands.left,
     ) is Some(Binary(operator: OnIntegers(operator: nested, width: nested_width), left, right))
     && nested == operator
     && nested_width == width
-    && self.constant_of(right) is Some(inner)
-    && rules.combine_constants(operator, width, inner, outer) is Some(combined)
+    && self.operand(right).constant is Some(inner)
   {
-    return Operands(left, right: mut self.constant(scalar.Scalar.Integer(width), combined))
+    if rules.combine_constants(operator, width, inner, outer) is Some(combined) {
+      return Operands(left, right: mut self.constant(scalar.Scalar.Integer(width), combined))
+    }
+    if rules.combine_shifts(operator, width, inner, outer) is Some(combined) {
+      return Operands(left, right: mut self.constant(scalar.Scalar.Integer(width), combined))
+    }
   }
   operands
 }
@@ -249,16 +307,27 @@ fn Numbering.unsigned_divide_by_magic(
   magic: division.UnsignedMagic,
 ) -> ssa.ValueId {
   let type = scalar.Scalar.Integer(width)
+  let shifted_dividend = if magic.pre_shift == 0 {
+    dividend
+  } else {
+    let pre_shift = mut self.constant(type, bits: magic.pre_shift)
+    mut self.integer(
+      meaning.IntegerBinary.ShiftRight(scalar.Signedness.Unsigned),
+      width,
+      left: dividend,
+      right: pre_shift,
+    )
+  }
   let multiplier = mut self.constant(type, bits: magic.multiplier)
   let product = mut self.integer(
     meaning.IntegerBinary.MultiplyHigh(scalar.Signedness.Unsigned),
     width,
-    left: dividend,
+    left: shifted_dividend,
     right: multiplier,
   )
   let shift = mut self.constant(type, bits: magic.shift)
   if magic.needs_add {
-    let difference = mut self.integer(meaning.IntegerBinary.Subtract, width, left: dividend, right: product)
+    let difference = mut self.integer(meaning.IntegerBinary.Subtract, width, left: shifted_dividend, right: product)
     let one = mut self.constant(type, bits: 1)
     let half = mut self.integer(
       meaning.IntegerBinary.ShiftRight(scalar.Signedness.Unsigned),
@@ -337,6 +406,11 @@ fn Numbering.signed_divide_by_magic(
   mut self.integer(meaning.IntegerBinary.Add, width, left: shifted, right: sign)
 }
 
+fn Numbering.negate_integer(mut self, width: scalar.Width, value: ssa.ValueId) -> ssa.ValueId {
+  let zero = mut self.constant(scalar.Scalar.Integer(width), bits: 0)
+  mut self.integer(meaning.IntegerBinary.Subtract, width, left: zero, right: value)
+}
+
 fn Numbering.simplify_integers(
   mut self,
   operator: meaning.IntegerBinary,
@@ -346,6 +420,7 @@ fn Numbering.simplify_integers(
   let (left, right) = operands
   match rules.simplify_binary(operator, width, left: self.operand(left), right: self.operand(right)) {
     Some(LeftOperand) => left
+    Some(Negate) => mut self.negate_integer(width, left)
     Some(Constant(bits)) => mut self.constant(scalar.Scalar.Integer(width), bits)
     Some(LeftShift(amount)) => {
       let shift = mut self.constant(scalar.Scalar.Integer(width), bits: amount)
@@ -370,15 +445,20 @@ fn Numbering.simplify_integers(
       let product = mut self.integer(meaning.IntegerBinary.Multiply, width, left: quotient, right: factor)
       mut self.integer(meaning.IntegerBinary.Subtract, width, left, right: product)
     }
-    Some(SignedPowerOfTwoDivide(shift)) if shift < 8 * width.bytes() =>
-      mut self.signed_divide_by_power_of_two(width, dividend: left, shift)
+    Some(SignedPowerOfTwoDivide(shift, is_negative)) if shift < 8 * width.bytes() => {
+      let quotient = mut self.signed_divide_by_power_of_two(width, dividend: left, shift)
+      if is_negative { mut self.negate_integer(width, quotient) } else { quotient }
+    }
     Some(SignedPowerOfTwoRemainder(divisor, shift)) if shift < 8 * width.bytes() => {
       let quotient = mut self.signed_divide_by_power_of_two(width, dividend: left, shift)
       let factor = mut self.constant(scalar.Scalar.Integer(width), bits: divisor)
       let product = mut self.integer(meaning.IntegerBinary.Multiply, width, left: quotient, right: factor)
       mut self.integer(meaning.IntegerBinary.Subtract, width, left, right: product)
     }
-    Some(SignedMultiplyDivide(magic)) => mut self.signed_divide_by_magic(width, dividend: left, magic)
+    Some(SignedMultiplyDivide(magic, is_negative)) => {
+      let quotient = mut self.signed_divide_by_magic(width, dividend: left, magic)
+      if is_negative { mut self.negate_integer(width, quotient) } else { quotient }
+    }
     Some(SignedMultiplyRemainder(divisor, magic)) => {
       let quotient = mut self.signed_divide_by_magic(width, dividend: left, magic)
       let factor = mut self.constant(scalar.Scalar.Integer(width), bits: divisor)
@@ -389,6 +469,79 @@ fn Numbering.simplify_integers(
   }
 }
 
+fn Numbering.simplify_subtract(
+  mut self,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> Option[ssa.ValueId] {
+  if self.operand(left).constant == Some(0)
+    && self.definition_of(right) is Some(Binary(operator: OnIntegers(operator: Subtract, width: inner_width), left: inner_left, right: inner_right))
+    && inner_width == width
+    && self.operand(inner_left).constant == Some(0)
+  {
+    return Some(inner_right)
+  }
+  if self.definition_of(left) is Some(Binary(operator: OnIntegers(operator: inner_op, width: inner_width), left: inner_left, right: inner_right))
+    && inner_width == width
+  {
+    if inner_op is Add && inner_right == right {
+      return Some(inner_left)
+    }
+    if inner_op is Add && inner_left == right {
+      return Some(inner_right)
+    }
+    if self.operand(right).constant is Some(outer) && self.operand(inner_right).constant is Some(inner) {
+      if inner_op is Add {
+        let difference = meaning.evaluate_integers(meaning.IntegerBinary.Subtract, width, left: inner, right: outer)
+        let constant = mut self.constant(scalar.Scalar.Integer(width), bits: difference)
+        let reassociated = mut self.reassociate(meaning.IntegerBinary.Add, width, Operands(left: inner_left, right: constant))
+        return Some(mut self.simplify_integers(meaning.IntegerBinary.Add, width, reassociated))
+      }
+      if inner_op is Subtract {
+        let sum = meaning.evaluate_integers(meaning.IntegerBinary.Add, width, left: inner, right: outer)
+        let constant = mut self.constant(scalar.Scalar.Integer(width), bits: sum)
+        return Some(mut self.simplify_integers(meaning.IntegerBinary.Subtract, width, Operands(left: inner_left, right: constant)))
+      }
+    }
+  }
+  None
+}
+
+fn Numbering.simplify_add(
+  mut self,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> Option[ssa.ValueId] {
+  if self.definition_of(left) is Some(Binary(operator: OnIntegers(operator: Subtract, width: inner_width), left: inner_left, right: inner_right))
+    && inner_width == width
+    && inner_right == right
+  {
+    return Some(inner_left)
+  }
+  if self.definition_of(right) is Some(Binary(operator: OnIntegers(operator: Subtract, width: inner_width), left: inner_left, right: inner_right))
+    && inner_width == width
+    && inner_right == left
+  {
+    return Some(inner_left)
+  }
+  if self.definition_of(left) is Some(Binary(operator: OnIntegers(operator: Add, width: left_width), left: left_base, right: left_offset))
+    && self.definition_of(right) is Some(Binary(operator: OnIntegers(operator: Add, width: right_width), left: right_base, right: right_offset))
+    && left_width == width
+    && right_width == width
+    && self.operand(left_offset).constant is Some(first)
+    && self.operand(right_offset).constant is Some(second)
+  {
+    let combined = meaning.evaluate_integers(meaning.IntegerBinary.Add, width, left: first, right: second)
+    let ordered_bases = self.order_operands(left_base, right_base)
+    let sum_bases = mut self.simplify_integers(meaning.IntegerBinary.Add, width, ordered_bases)
+    let constant = mut self.constant(scalar.Scalar.Integer(width), bits: combined)
+    return Some(mut self.simplify_integers(meaning.IntegerBinary.Add, width, Operands(left: sum_bases, right: constant)))
+  }
+  None
+}
+
 fn Numbering.combine_integers(
   mut self,
   operator: meaning.IntegerBinary,
@@ -396,13 +549,23 @@ fn Numbering.combine_integers(
   left: ssa.ValueId,
   right: ssa.ValueId,
 ) -> ssa.ValueId {
+  if operator is Subtract && mut self.simplify_subtract(width, left, right) is Some(simplified) {
+    return simplified
+  }
+  if operator is ShiftLeft | ShiftRight(_) {
+    let reassociated = mut self.reassociate(operator, width, Operands(left, right))
+    return mut self.simplify_integers(operator, width, reassociated)
+  }
   if !rules.is_commutative(operator) {
     return mut self.simplify_integers(operator, width, Operands(left, right))
   }
   let ordered = self.order_operands(left, right)
+  if operator is Add && mut self.simplify_add(width, left: ordered.left, right: ordered.right) is Some(simplified) {
+    return simplified
+  }
   if operator is ExclusiveOr
     && width is Bits8
-    && self.constant_of(ordered.right) == Some(1)
+    && self.operand(ordered.right).constant == Some(1)
     && mut self.negate(ordered.left) is Some(negated)
   {
     return negated
@@ -484,6 +647,13 @@ fn Numbering.into_values(own self) -> List[ssa.Value] {
 }
 
 fn Numbering.simplify_unary(mut self, operator: meaning.Unary, value: ssa.ValueId) -> ssa.ValueId {
+  match operator, self.definition_of(value) {
+    OnInteger(operator: Complement, width), Some(Unary(operator: OnInteger(operator: Complement, width: inner_width), value: original)) if inner_width == width =>
+      return original
+    OnFloat(operator: Negate, precision), Some(Unary(operator: OnFloat(operator: Negate, precision: inner_precision), value: original)) if inner_precision == precision =>
+      return original
+    _, _ => {}
+  }
   let operation = ssa.Operation.Unary(operator, value)
   if operator is OnFloat(precision, ..) && self.constant_of(value) is Some(bits) {
     mut self.fold_float(precision, bits: meaning.evaluate_unary(operator, bits), own operation)
@@ -515,20 +685,47 @@ fn Numbering.select(
   yes: ssa.ValueId,
   no: ssa.ValueId,
 ) -> ssa.ValueId {
-  if yes == no {
-    return yes
-  }
-  if self.constant_of(condition) is Some(bits) {
-    return if bits != 0 { yes } else { no }
-  }
+  var current_condition = condition
+  var current_yes = yes
+  var current_no = no
   if self.definition_of(
-    condition,
+    current_condition,
   ) is Some(Compare(comparison: OfIntegers(comparison: Equal, width: Bits8), left: tested, right: zero))
-    && self.constant_of(zero) == Some(0)
+    && self.operand(zero).constant == Some(0)
   {
-    return mut self.compute(ssa.Operation.Select(type, condition: tested, yes: no, no: yes))
+    current_condition = tested
+    let swapped = current_yes
+    current_yes = current_no
+    current_no = swapped
   }
-  mut self.compute(ssa.Operation.Select(type, condition, yes, no))
+  if self.definition_of(current_no) is Some(Select(condition: inner_condition, no: inner_no, ..))
+    && inner_condition == current_condition
+  {
+    current_no = inner_no
+  }
+  if self.definition_of(current_yes) is Some(Select(condition: inner_condition, yes: inner_yes, ..))
+    && inner_condition == current_condition
+  {
+    current_yes = inner_yes
+  }
+  if current_yes == current_no {
+    return current_yes
+  }
+  if self.operand(current_condition).constant is Some(bits) {
+    return if bits != 0 { current_yes } else { current_no }
+  }
+  if type == meaning.truth && self.is_boolean(current_condition) {
+    if self.operand(current_yes).constant == Some(1) && self.operand(current_no).constant == Some(0) {
+      return current_condition
+    }
+    if self.operand(current_yes).constant == Some(0)
+      && self.operand(current_no).constant == Some(1)
+      && mut self.negate(current_condition) is Some(negated)
+    {
+      return negated
+    }
+  }
+  mut self.compute(ssa.Operation.Select(type, condition: current_condition, yes: current_yes, no: current_no))
 }
 
 fn Numbering.locate(mut self, base: ssa.ValueId, index: ssa.ValueId, stride: UInt64, offset: Int64) -> ssa.ValueId {
