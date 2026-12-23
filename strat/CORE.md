@@ -411,8 +411,19 @@ the substitution binds `List.Element` to `Int64` and `zip.Other` to
 bindings from the declaration. Use a deterministic order for storage
 so the order of constraint solving cannot affect incremental reuse.
 
+### Call effects
+
+Should a call retain its capability requirements after applying the
+call's substitution? The [dependency traversal](pipeline/frontend_database.strat)
+reads these requirements, [MIR lowering](mir/builder.strat) carries them
+forward and the [prover](prover/lowering/analysis.strat) applies the
+enclosing scope's substitution. A requirement can still refer to a
+capability parameter of the enclosing function.
+
 ### Invalidation of type arguments
 
+Remove `ExplicitArgument` from Core calls, function values and
+constructors. Keep written type arguments and their origins in syntax.
 A substitution records the result of inference. Rechecking needs the
 original constraints. [Resolution](type_checker/resolve/walk.strat)
 visits written type arguments. The [frontend](pipeline/frontend_database.strat)
