@@ -139,29 +139,18 @@ independent of operand order.
   still supplies information. For example, [passing a `List[Never]`](../integration-tests/inference/a_type_argument_is_inferred_as_never_from_an_argument_s_type.strat)
   to a parameter of type `List[T]` can determine `T`.
 
-Join variants and variant unions of the same sum with identical type
-arguments by taking the union of their members. Reuse the [explicit
-union rule](type_checker/elaborator.strat) to remove duplicates and
-order members by variant index. In the [conditional example](../integration-tests/known-defects/inference/a_conditional_joins_two_variants_of_one_sum.strat),
-both the conditional and a generic call choosing between the same inputs
-infer `Shape.Circle | Shape.Square`. An exhaustive match can omit
-`Shape.Point`. Returning the value as `Shape` widens it at the return.
+Use the carrier when inferring a common type from values. In the
+[conditional example](../integration-tests/known-defects/inference/a_conditional_joins_two_variants_of_one_sum.strat),
+`Shape.Circle` and `Shape.Square` give `Shape` both as branches and as
+arguments to a generic choice function. An explicit union retains its
+members even when they cover the entire sum.
 
-Explicit and inferred unions retain their members even when they cover
-the whole sum. If `Shape` initially has only `Circle` and `Square`, adding
-`Point` leaves the inferred union unchanged. Computing the join needs
-no lookup of the sum's complete variant set.
+### Exact types and refinements
 
-A [mutable parameter](../integration-tests/inference/types.not_assignable-a_mut_method_of_a_sum_cannot_take_a_variable_of_a_variant_union.strat)
-requires an exact type. A caller that needs a mutable `Shape` can declare
-the binding as `Shape` and widen the initializer.
-
-### Should refinements influence generic inference?
-
-An alternative to joining variants for generic arguments is to infer the
-carrier for an unconstrained value parameter `T`. Check refinements
-separately at uses that require them. This leaves the branch rule open
-to a separate decision.
+Keep exact type constraints separate from common-type inference.
+Check refinement requirements using declared types, control-flow facts
+and proofs. A temporary narrowing leaves the declared type of a mutable
+place unchanged.
 
 - Given `circle: Shape.Circle`, the result of `identity(circle)` would
   have type `Shape`. Accessing `radius` would need evidence of membership
@@ -176,9 +165,12 @@ to a separate decision.
 - An explicitly restricted parameter such as [`Box.Full[T]`](../integration-tests/codegen/runs/an_indirect_variant_retains_its_tag_through_generic_widening.strat)
   requires the variant and still allows inference of its payload type.
 
-Should a single consistent declared refinement survive inference for
-`T` even when the parameter allows widening? Distinguish a binding's
-declared type from a fact that holds only along one control-flow path.
+When a call supplies both kinds of constraints, should an exact binding
+fix the expected type of every value argument? For example, suppose
+`insert` takes `mut List[T]` and `T`. A `List[Positive]` fixes `T` to
+`Positive`. An `Int64` argument would then require a proof that it is
+positive, whichever argument appears first. Two conflicting exact
+bindings would produce a type error.
 
 ### What one SQLite statement can do
 
