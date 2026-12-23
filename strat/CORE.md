@@ -125,18 +125,30 @@ Keep the call's result sources. Borrowing argument storage can extend
 the lifetime of the temporary itself. A result that carries views from
 the argument's contents can instead depend on their owners.
 
-A place starts at a local, a constant or a temporary expression.
+A place has one of three roots.
+
+- `Local(binding)` identifies a local binding.
+- `Static(constant or literal)` identifies static storage. A named
+  constant retains its declaration identity for dependency tracking.
+- `Temporary(expression)` identifies storage for a computed value.
+
 In [a slice of a temporary field](../integration-tests/ownership/a_let_binds_a_range_of_a_field_of_a_temporary_as_a_view.strat),
 `make_inventory().items[0..]` evaluates the call once. The slice keeps
 the inventory alive through the binding's use. The temporary root
 identifies that owner. MIR introduces a local when it needs one.
 
-Static storage needs a precise representation. A [string literal](../integration-tests/ownership/cursors/cursor_can_view_static_string_literal.strat)
+A [string literal](../integration-tests/ownership/cursors/cursor_can_view_static_string_literal.strat)
 can supply a static view. The [empty list case](../integration-tests/ownership/views/returning_a_non_empty_list_literal_escapes_while_empty_list_literals_stay_static.strat)
 also permits a static view. A nonempty list built at runtime has a
-different lifetime. Should the constant root cover both named constants
-and static literals? Preserve declaration identity for named constants
-so dependency collection can distinguish the two.
+temporary root when a borrow needs storage.
+
+### Indexed assignment
+
+A list element can designate existing storage. A [map assignment](../standard/map.strat)
+can insert an absent key. Should Core distinguish assignment to a place
+from indexed assignment through a selected method? Preserve the receiver,
+key, value and resolved operation in the latter case. Both forms must
+[evaluate the index once before the value](../integration-tests/codegen/feature/an_index_assignment_evaluates_its_index_before_its_value.strat).
 
 ### Functions
 
