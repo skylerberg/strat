@@ -8,6 +8,23 @@ decision the frontend made. Loading a definition must preserve its
 meaning without the original source, a running solver or a repeated
 lookup. A source origin identifies where to report a diagnostic.
 
+## Definition identity and ownership
+
+Each definition owns its facts. Store each relationship in one place
+and refer to another definition by `DefinitionId`. Derive reverse
+indexes from those references. A cache of an index must be rebuildable
+from the definitions alone.
+
+For example, `List[Element].zip[Other]` records its owner in the method
+variant of `FunctionKind`. The common declaration header needs no second
+owner field. An index can enumerate the methods of `List` without a
+method list in the type definition.
+
+Fields and variants form the ordered shape of a type. Keep them in the
+type definition and use indices relative to that shape. A dependent
+definition records a dependency on the shape when it uses those indices.
+A change in field or variant order must invalidate affected selections.
+
 ## Types
 
 A Core type answers which type the program uses at a particular site.
