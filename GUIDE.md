@@ -2051,6 +2051,21 @@ Use `call.result` for the return value, including an error result.
 The weight can be zero. Every invocation still contributes one to
 `calls(visit)`. The compiler erases the weight and its argument.
 
+A function can separate local time from delegated time. For example,
+`cost time O(1) + total_time(visit)` bounds local work by a constant.
+Each invocation of `visit` contributes its inclusive time once. A second
+`+ total_time(other)` accounts for a second parameter. The same function
+can occupy both positions. A wrapper can forward a parameter and its
+time to another combinator.
+
+For recursive calls, pair the local time bound with an invocation count
+and a weighted count. If the recursive bound is `A * child + B`, two
+calls whose child sizes sum to at most `size - 1` contribute at most
+`A * (size - 1) + 2 * B`. The prover keeps the recursive coefficient
+and charges the additive constant for each call. The
+[recursive traversal](integration-tests/prover/cost/delegated_recursive_siblings.strat)
+uses this rule.
+
 A function type can require several cost bounds. The argument must imply
 each bound on the same resource. For example, `cost allocations == 1`
 implies `cost allocations <= 2`, and either implies `cost allocations O(1)`.
