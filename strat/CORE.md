@@ -350,6 +350,31 @@ reload with a clean check. Check that [a call in the target executes
 once](../integration-tests/codegen/feature/a_call_in_a_compound_assignment_target_runs_once.strat)
 and that a missing key retains its proof obligation.
 
+### Structural operations
+
+[Structural operations](../GUIDE.md) have language-defined semantics
+for primitives, user-defined types and bounded generic parameters.
+The [checker](type_checker/infer.strat) verifies a bound and records
+the subject type. It selects no user implementation. Today it rewrites
+a structural `a <= b` into a comparison call, a pattern test for
+`Ordering.Greater` and a negation. Scalar comparisons already use a
+comparison expression.
+
+Propose keeping the written comparison and the resolved operand type
+in Core. Preserve the scalar or structural semantics selected by the
+frontend. In particular, floating-point `<=` cannot generally be
+implemented by negating `>`. Distinguish a Boolean comparison from a
+three-way comparison returning `Ordering`. Give hashing its value and
+hasher operands and proof-only encoding its value operand. Ordinary
+named functions retain their call semantics.
+
+The [prover](prover/lowering/verify_calls.strat) needs the operation's
+meaning and cost. The [dependency traversal](operations/root.strat)
+must still account for helper calls such as map equality and hasher
+writes, including those reached through fields. Preserve operand
+evaluation order and borrowing. MIR can lower an operation to a call
+when its implementation needs one.
+
 ### Definitions
 
 Give functions, theorems and test providers distinct variants of
