@@ -391,8 +391,8 @@ Represent dispatch explicitly.
 
 ```text
 Callee =
-  | Direct(target, instantiation)
-  | Capability(operation, instantiation)
+  | Direct(target, substitution)
+  | Capability(operation, substitution)
   | Indirect(expression)
 ```
 
@@ -403,12 +403,19 @@ operation by `DefinitionId.Operation`. The active provider supplies its
 implementation. An indirect call evaluates a function value. Keep
 dispatch slots in lowering.
 
-[Current substitution](core/types.strat) binds a flat argument list
-by position. It needs the declaration to reconstruct each binding.
-Should Core instead store the solved substitution on the call? For
-`List[Int64].zip[String]`, the bindings identify `List.Element` and
-`zip.Other` separately. Explicit bindings cost space for parameter IDs
-but let consumers apply substitutions without rebuilding them.
+Store the solved substitution at each direct or capability call. Each
+binding identifies its generic parameter and supplies a type or a
+capability set of the appropriate kind. In `List[Int64].zip[String]`,
+the substitution binds `List.Element` to `Int64` and `zip.Other` to
+`String`. Consumers can apply the substitution without reconstructing
+bindings from the declaration. Use a deterministic order for storage
+so the order of constraint solving cannot affect incremental reuse.
+
+An explicit substitution includes inferred arguments too. The
+[current Core](core/root.strat) separately records the positions
+and source origins of written type arguments on calls, function values
+and constructors. Does a consumer require that information in Core,
+or can it stay with the source bindings?
 
 ### Intrinsics
 
