@@ -2,6 +2,7 @@ use codegen.backend
 use codegen.c_compiler
 use codegen.lowered
 use compilation
+use codegen.foreign_code
 use compilation.foreign_pass
 use core.identity
 use core.program
@@ -16,7 +17,6 @@ use pipeline.frontend_database
 use standard.binary
 use standard.environment
 use standard.files
-use standard_library.libc
 use support.format
 use support.path
 use support.profile
@@ -31,6 +31,10 @@ internal fn make_standard_file(modules: List[String], name: String, text: String
     name: copy name,
   )
   project.PackageFile(file: copy file, path: "${file.to_string()}", bytes: copy text.bytes())
+}
+
+fn make_standard_companion(name: String, text: String) -> project.CFile {
+  project.CFile(path: "standard/${name}", directory: "standard", bytes: text.to_bytes())
 }
 
 internal fn make_minimal_runnable_standard_package() -> project.Package {
@@ -199,13 +203,18 @@ internal fn make_minimal_runnable_standard_package() -> project.Package {
     use standard.intrinsic
     use standard.text
 
+    foreign fn write(descriptor: Int32, bytes: intrinsic.Storage[UInt8], count: UInt64) -> Int64 from "unistd.h"
+      requires count <= intrinsic.storage_length(bytes)
+      ensures result <= count
+      uses capabilities.System
+
     internal fn write_fully(descriptor: Int32, bytes: intrinsic.Storage[UInt8]) -> Result[Unit, Int32]
       uses RunForever, capabilities.System
     {
       let length = intrinsic.storage_length(bytes)
       var written: UInt64 = 0
       while written < length {
-        let wrote = intrinsic.libc_write(
+        let wrote = write(
           descriptor,
           bytes: intrinsic.storage_range(bytes, start: written, stop: length),
           count: length - written,
@@ -241,12 +250,60 @@ internal fn make_minimal_runnable_standard_package() -> project.Package {
     use standard.capabilities
     use standard.intrinsic
 
-    internal fn run_scheduler(done: UInt64, initial: UInt64)
+    foreign nonblocking fn run_to_completion(fiber: UInt64) -> Bool
+      uses capabilities.System
+
+    internal fn run_scheduler(root: UInt64)
       uses capabilities.System, RunForever
     {
-      if initial == 0 || intrinsic.runtime_resume_task(initial) != 0 || intrinsic.runtime_atomic_load(done) == 0 {
+      if !run_to_completion(root) {
         intrinsic.crash("the test requires more than one dispatch")
       }
+    }
+    """
+  let scheduler_companion = """
+    #include "tasks.strat.h"
+
+    int32_t strat_runtime_fiber_resume(uint64_t fiber);
+
+    bool run_to_completion(uint64_t fiber) { return strat_runtime_fiber_resume(fiber) == 0; }
+    """
+  let test_runner_companion = """
+    #include "test_runner.strat.h"
+
+    #include <sys/wait.h>
+    #include <unistd.h>
+
+    uint32_t strat_runtime_test_count(void);
+    uint32_t strat_runtime_test_group(uint32_t index);
+    void strat_runtime_report_tests_to(int32_t descriptor);
+
+    uint32_t count_tests(void) { return strat_runtime_test_count(); }
+
+    uint32_t find_test_group(uint32_t index) { return strat_runtime_test_group(index); }
+
+    int32_t fork_reporting(int32_t *reports) {
+      int ends[2];
+      if (pipe(ends) != 0) return -1;
+      pid_t child = fork();
+      close(ends[child == 0 ? 0 : 1]);
+      *reports = ends[child == 0 ? 1 : 0];
+      if (child == 0) strat_runtime_report_tests_to(*reports);
+      return child;
+    }
+
+    void end_process(void) { _exit(0); }
+
+    int64_t read_onto(int32_t descriptor, strat_uint8_buffer *buffer) {
+      ssize_t count = read(descriptor, buffer->data + buffer->length, buffer->capacity - buffer->length);
+      if (count > 0) buffer->length += (uint64_t)count;
+      return count;
+    }
+
+    void bury(int32_t process, int32_t reports) {
+      int status;
+      close(reports);
+      waitpid(process, &status, 0);
     }
     """
   let clock_source = """
@@ -267,6 +324,22 @@ internal fn make_minimal_runnable_standard_package() -> project.Package {
     use standard.intrinsic
     use standard.system.calls
     use standard.writing
+
+    foreign nonblocking fn count_tests() -> UInt32
+
+    foreign nonblocking fn find_test_group(index: UInt32) -> UInt32
+
+    foreign nonblocking fn fork_reporting(reports: mut Int32) -> Int32
+      uses capabilities.System
+
+    foreign nonblocking fn end_process()
+      uses capabilities.System
+
+    foreign nonblocking fn read_onto(descriptor: Int32, buffer: mut intrinsic.Storage[UInt8]) -> Int64
+      uses capabilities.System
+
+    foreign nonblocking fn bury(process: Int32, reports: Int32)
+      uses capabilities.System
 
     fn push_u32_le(buffer: mut intrinsic.Storage[UInt8], number: UInt64) {
       writing.push_byte(mut buffer, value: intrinsic.convert(number & 255))
@@ -309,15 +382,7 @@ internal fn make_minimal_runnable_standard_package() -> project.Package {
         if current_cap - current_len < 256 {
           intrinsic.storage_set_capacity(mut buffer, capacity: current_len + 256)
         }
-        let got = intrinsic.libc_read(
-          descriptor,
-          buffer: mut buffer,
-          count: 256,
-        )
-        if got > 0 {
-          let read_count: UInt64 = intrinsic.convert(got)
-          intrinsic.storage_lengthen(mut buffer, by: read_count)
-        } else {
+        if read_onto(descriptor, mut buffer) <= 0 {
           break
         }
       }
@@ -353,7 +418,7 @@ internal fn make_minimal_runnable_standard_package() -> project.Package {
       uses RunForever, capabilities.System
     {
       let _ = arguments
-      let total: UInt64 = intrinsic.convert(intrinsic.runtime_test_count())
+      let total: UInt64 = intrinsic.convert(count_tests())
       var any_failed = false
       var index: UInt64 = 0
       while index < total {
@@ -361,29 +426,22 @@ internal fn make_minimal_runnable_standard_package() -> project.Package {
         push_u32_le(mut start_payload, number: index)
         emit_record(1, kind: 0, content: start_payload)
 
-        var report_read: Int32 = -1
-        var report_write: Int32 = -1
-        let _ = intrinsic.libc_pipe(mut report_read, write_end: mut report_write)
-        let child = intrinsic.libc_fork()
+        var reports: Int32 = -1
+        let child = fork_reporting(mut reports)
         if child == 0 {
-          let _ = intrinsic.libc_close(report_read)
-          intrinsic.report_tests_to(report_write)
           let test_number: UInt32 = intrinsic.convert(index)
-          let group = intrinsic.test_group(test_number)
+          let group = find_test_group(test_number)
           let group_number: UInt64 = intrinsic.convert(group)
           if group_number != 0 {
             intrinsic.run_root(work: fn(_) { run_group(group, test_number: test_number) }, item: 0)
           } else {
             intrinsic.run_root(work: fn(_) { intrinsic.run_test(test_number) }, item: 0)
           }
-          emit_record(report_write, kind: 0, content: "".storage)
-          intrinsic.libc_exit_at_once(0)
+          emit_record(reports, kind: 0, content: "".storage)
+          end_process()
         }
-        let _ = intrinsic.libc_close(report_write)
-        let raw_report = read_all_pipe(report_read)
-        let _ = intrinsic.libc_close(report_read)
-        var status: Int32 = 0
-        let _ = intrinsic.libc_waitpid(child, status: mut status, options: 0)
+        let raw_report = read_all_pipe(reports)
+        bury(child, reports)
 
         var outcome: UInt8 = 6
         var message: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
@@ -430,7 +488,11 @@ internal fn make_minimal_runnable_standard_package() -> project.Package {
     directory: "standard",
     strat: Some(copy manifest.strat_version()),
     dependencies: [],
-    foreign: None, c_files: [],
+    foreign: Some([manifest.Header(name: "unistd.h", libraries: [])]),
+    c_files: [
+      make_standard_companion("system/tasks.c", scheduler_companion),
+      make_standard_companion("system/test_runner.c", test_runner_companion),
+    ],
     files: [
       make_standard_file(["core"], name: "core", text: core_source),
       make_standard_file(["hashing"], name: "hashing", text: """
@@ -518,7 +580,6 @@ internal fn check_and_lower_for_codegen(
   let lowered = match compilation.lower_and_check(
     mut core_definitions,
     mut sources,
-    libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
     proves: false, run: Some(compilation.RunTarget(entries: own run_entries, includes_tests: true)),
     mut store,
     session,
@@ -569,7 +630,6 @@ internal fn lower_checked_entries(
     mut checked.sources,
     copy checked.mir_table,
     mut checked.evaluations,
-    libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64),
     mut store,
     checked.session,
     entries,
@@ -600,16 +660,14 @@ fn lower_main_with_database(
   var checked = check_and_lower_for_codegen(mut store, packages, database_context: database_context)
   let main_id = checked.entries.mains.first().expect("expected app.main")
   let closure = lower_checked_entries(mut store, mut checked, [main_id])
-  let system = libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64)
   let stored = compilation.load_stored_code(
-    mut store, checked.session, system, closure.definitions, closure.todo_constants, build_profile,
+    mut store, checked.session, closure.definitions, closure.todo_constants, build_profile,
     x86_64_level.default, report_progress: fn(_) {},
   ).expect("stored code")
   let compiled = own closure.check(checked.core_definitions, mut store, checked.session, stored.fragments)
     .expect("a checked closure")
   let constants = own checked.evaluations.into_constants(checked.core_definitions)
   var lowerer = backend.Lowerer.create(
-    system,
     checked.core_definitions,
     compiled.mir_table,
     compiled.wrappers,
@@ -1131,6 +1189,7 @@ test "distinct monomorphizations of a generic function accumulate in profile_art
   let all_tests_first = find_app_tests(checked_first)
   assert all_tests_first.length() == 2
   let compiler_first = find_test_compiler(workspace)
+  let foreign_units_first = compile_foreign_units(mut store, mut checked_first, workspace, packages, compiler_first)
   match compilation.run_tests(
     mut store,
     checked_first.session,
@@ -1139,7 +1198,7 @@ test "distinct monomorphizations of a generic function accumulate in profile_art
     own checked_first.mir_table,
     own checked_first.evaluations,
     compiler_first,
-    foreign_units: [],
+    foreign_units: foreign_units_first,
     build_profile: profile.Profile.Development,
     program_path: workspace.join("tests-first"),
     time_limit_ms: 10000,
@@ -1158,6 +1217,7 @@ test "distinct monomorphizations of a generic function accumulate in profile_art
   let all_tests_second = find_app_tests(checked_second)
   assert all_tests_second.length() == 2
   let compiler_second = find_test_compiler(workspace)
+  let foreign_units_second = compile_foreign_units(mut store, mut checked_second, workspace, packages, compiler_second)
   match compilation.run_tests(
     mut store,
     checked_second.session,
@@ -1166,7 +1226,7 @@ test "distinct monomorphizations of a generic function accumulate in profile_art
     own checked_second.mir_table,
     own checked_second.evaluations,
     compiler_second,
-    foreign_units: [],
+    foreign_units: foreign_units_second,
     build_profile: profile.Profile.Development,
     program_path: workspace.join("tests-second"),
     time_limit_ms: 10000,
@@ -1297,6 +1357,25 @@ fn run_tests_with_database_and_progress(
   run_tests_with_limit(mut store, workspace, packages, database_context, time_limit_ms: 10000)
 }
 
+internal fn compile_foreign_units(
+  store: mut database.Store,
+  checked: mut CheckedCodegenState,
+  workspace: files.Path,
+  packages: List[project.Package],
+  compiler: c_compiler.Compiler,
+) -> List[foreign_code.ForeignUnit]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let declarations = foreign_pass.load(mut store, checked.session, workspace, packages).expect("load foreign declarations")
+  match foreign_pass.compile(
+    mut store, checked.session, mut checked.sources, compiler, profile.Profile.Development, declarations,
+  ) {
+    Ok(units) => own units
+    Err(Rejected(reported)) => Panic.crash("the foreign code is rejected: ${reported[0].diagnostic.message}")
+    Err(Store(error)) => Panic.crash("foreign store error: ${format.sqlite_error(error)}")
+  }
+}
+
 fn run_tests_with_limit(
   store: mut database.Store,
   workspace: files.Path,
@@ -1309,14 +1388,7 @@ fn run_tests_with_limit(
   var checked = check_and_lower_for_codegen(mut store, packages, database_context: database_context)
   let tests = find_app_tests(checked)
   let compiler = find_test_compiler(workspace)
-  let declarations = foreign_pass.load(mut store, checked.session, workspace, packages).expect("load foreign declarations")
-  let foreign_units = match foreign_pass.compile(
-    mut store, checked.session, mut checked.sources, compiler, profile.Profile.Development, declarations,
-  ) {
-    Ok(units) => own units
-    Err(Rejected(reported)) => Panic.crash("the foreign code is rejected: ${reported[0].diagnostic.message}")
-    Err(Store(error)) => Panic.crash("foreign store error: ${format.sqlite_error(error)}")
-  }
+  let foreign_units = compile_foreign_units(mut store, mut checked, workspace, packages, compiler)
   var log = frontend_database.ProgressLog.empty()
   var building_log = BuildingLog.empty()
   let run = provide frontend_database.RecordedProgress from mut log, RecordedBuilding from mut building_log {
@@ -2336,7 +2408,7 @@ fn list_compiled_bodies(store: mut database.Store, source: String) -> List[Strin
   let main_id = checked.entries.mains.first().expect("expected app.main")
   let closure = lower_checked_entries(mut store, mut checked, [main_id])
   let stored = compilation.load_stored_code(
-    mut store, checked.session, libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64), closure.definitions,
+    mut store, checked.session, closure.definitions,
     closure.todo_constants, profile.Profile.Development,
     x86_64_level.default, report_progress: fn(_) {},
   ).expect("stored code")
@@ -2489,11 +2561,10 @@ test "a body without stored ownership facts cannot be compiled" uses Panic, RunF
     Ok(program) => (own program.definitions, own program.sources, own program.entries, own program.session)
     Err(_) => Panic.crash("the frontend rejected the program")
   }
-  let system = libc.System(os: libc.Os.Linux, architecture: libc.Architecture.Arm64)
-  var evaluations = compilation.Evaluations.empty(system)
+  var evaluations = compilation.Evaluations.empty()
   let main_id = entries.mains.first().expect("expected app.main")
   let closure = compilation.load_run_closure(
-    mut core_definitions, mut sources, mir.MirTable.default(), mut evaluations, system,
+    mut core_definitions, mut sources, mir.MirTable.default(), mut evaluations,
     mut store, session, [main_id], includes_tests: false,
   ).expect("a run closure")
   assert own closure.check(core_definitions, mut store, session, stored: [:]) is Err(_)
