@@ -79,6 +79,27 @@ internal fn unwrap_place_for_use(expression: own core.Expression) -> core.Place
   }
 }
 
+fn infer_argument_type(
+  inference: mut Instantiation,
+  pattern: types.Type,
+  actual: types.Type,
+  available: types.CapabilitySet,
+  hint: own Option[types.Type],
+) -> types.Type {
+  if pattern is Function(_) && actual is Function(callback) && types.list_uses(callback.uses).any(fn(item) { item.condition is UnlessValues }) {
+    let inferred = types.make_capability_set(types.list_uses(callback.uses).filter_map(fn(item) {
+      if item.condition is Unconditional || types.may_use(item.base, available) { Some(copy item.base) } else { None }
+    }))
+    var expected = mut inference.infer_argument(pattern, types.Type.Function((copy callback) with (uses: own inferred)), own hint)
+    if mut expected is Function(parameter) {
+      let conditional = types.list_uses(callback.uses).filter(fn(item) { item.condition is UnlessValues })
+      parameter.uses = types.union_capabilities(copy parameter.uses, types.make_capability_set_from_uses(conditional))
+    }
+    return own expected
+  }
+  mut inference.infer_argument(pattern, actual, own hint)
+}
+
 internal fn check_argument_expression(
   program: ProgramView,
   env: Scope,
@@ -161,14 +182,13 @@ internal fn check_value_for_mode(
       } else {
         None
       }
-      var checked = check_argument_expression(program, env, mut tables, mut state, inner, pattern, inference, expected)?
+      let checked = check_argument_expression(program, env, mut tables, mut state, inner, pattern, inference, expected)?
       let argument_type: view types.Type = if pattern is GenericParameter(_) | View(_) {
         checked.expression_type
       } else {
         types.strip_wrappers(checked.expression_type)
       }
-      let expected_type = mut inference.infer_argument(pattern, argument_type, own hint)
-      calls_module.narrow_callback_uses(program, mut checked, expected: expected_type)
+      let expected_type = infer_argument_type(mut inference, pattern, argument_type, env.enclosing_uses, own hint)
       let coerced = coerce_for_read_parameter(
         program,
         env.bounds,
@@ -312,9 +332,8 @@ internal fn check_value_for_mode(
         }
         None => {}
       }
-      var checked = check_argument_expression(program, env, mut tables, mut state, inner, pattern, inference, expected: hint)?
-      let expected_type = mut inference.infer_argument(pattern, checked.expression_type, own hint)
-      calls_module.narrow_callback_uses(program, mut checked, expected: expected_type)
+      let checked = check_argument_expression(program, env, mut tables, mut state, inner, pattern, inference, expected: hint)?
+      let expected_type = infer_argument_type(mut inference, pattern, checked.expression_type, env.enclosing_uses, own hint)
       let coerced = coerce_expression(
         program,
         env.bounds,
@@ -1272,38 +1291,10 @@ internal fn check_definition_capabilities(
 {
   let spec_scope = capabilities.spec_capability_scope(inference_diagnostics.Restriction.Specification)
   match definition {
-    Function(kind, specification: (parameters, contract), body, ..) => {
-      for param in parameters {
-        if param.callback_contract is Some(cb) {
-          for cost in cb.costs { capabilities.check_expr_capabilities(program, env, mut tables, spec_scope, cost.bound.expression()) }
-          for pre in cb.preconditions {
-            capabilities.check_expr_capabilities(program, env, mut tables, spec_scope, pre)
-          }
-          for post in cb.postconditions {
-            capabilities.check_expr_capabilities(program, env, mut tables, spec_scope, post)
-          }
-        }
-      }
-      for cond_use in contract.conditional_uses {
-        for unless_expr in cond_use.unless {
-          capabilities.check_expr_capabilities(program, env, mut tables, spec_scope, unless_expr)
-        }
-      }
-      for pre in contract.preconditions {
-        capabilities.check_expr_capabilities(program, env, mut tables, spec_scope, pre)
-      }
-      for post in contract.postconditions {
-        capabilities.check_expr_capabilities(program, env, mut tables, spec_scope, post)
-      }
-      for dec in contract.decreases {
-        capabilities.check_expr_capabilities(program, env, mut tables, spec_scope, dec)
-      }
-      for cost in contract.costs {
-        if cost.weight is Some(weight) {
-          capabilities.check_expr_capabilities(program, env, mut tables, spec_scope, weight)
-        }
-        capabilities.check_expr_capabilities(program, env, mut tables, spec_scope, cost.bound.expression())
-      }
+    Function(kind, specification, body, ..) => {
+      core_walk.visit_contract_expressions(specification, include_equation: false, fn(expression) modifies tables {
+        capabilities.check_expr_capabilities(program, env, mut tables, spec_scope, expression)
+      })
       if body is Some(block) {
         let body_scope = if env.is_proof_definition {
           capabilities.CapabilityScope(
@@ -1644,9 +1635,21 @@ fn check_definition(
     | MethodDeclaration(signature: (parameters, clauses, ..), ..)
     | Theorem(parameters, clauses, ..) => {
       let signature = program.interfaces.read_signature(id)
-      let parameters, contract = driver.check_function_parameters_and_contract(
+      let parameters, declared_contract = driver.check_function_parameters_and_contract(
         annotations, program, env, mut tables, mut state, signature, parameters, clauses,
       )?
+      var contract = own declared_contract
+      if written.syntax is Function(definition: (signature: (output: Some(output), ..), ..), ..)
+        | MethodDeclaration(signature: (output: Some(output), ..), ..)
+      {
+        if output.syntax is FunctionType(callback) && callback.clauses.any(fn(clause) {
+          clause.syntax is Uses(entries) && entries.any(fn(entry) { !entry.unless_values.is_empty() })
+        }) {
+          contract.returned_callback = Some(driver.build_callback_contract(
+            annotations, program, env, mut tables, mut state, callback, signature.output,
+          )?)
+        }
+      }
       let written_body: Option[view syntax.Node[syntax.Block]] = match written.syntax {
         Function(definition, ..) => Some(definition.body)
         Theorem(body, ..) => Some(body)
@@ -2824,9 +2827,17 @@ internal fn finalize_definition(
       for param in mut parameters {
         param.type = finalize.fold_type_views(program, env, param.type)
         if mut param.callback_contract is Some(cb) {
+          for conditional in mut cb.conditional_uses {
+            finalize.complete_expression_list(program, env, mut tables, mut conditional.unless, in_specification: true)
+          }
           for cost in mut cb.costs { finalize.complete_cost(program, env, mut tables, mut cost) }
           finalize.complete_expression_list(program, env, mut tables, mut cb.preconditions, in_specification: true)
           finalize.complete_expression_list(program, env, mut tables, mut cb.postconditions, in_specification: true)
+        }
+      }
+      if mut contract.returned_callback is Some(callback) {
+        for conditional in mut callback.conditional_uses {
+          finalize.complete_expression_list(program, env, mut tables, mut conditional.unless, in_specification: true)
         }
       }
       for cond_use in mut contract.conditional_uses {
