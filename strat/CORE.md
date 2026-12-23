@@ -263,6 +263,28 @@ An indirect call through a type that only promises `uses Panic` must
 allow for the effect. Should the declaration contract own the condition
 while the shared function type records the possible capability?
 
+### Receivers and generic parameters
+
+Give a function declaration a separate `receiver: Option[Receiver]`.
+The receiver binds `self` and carries its mode and checked type, including
+any variant restriction. Ordinary parameters exclude the receiver.
+Resolve references to `self` in contracts separately from references to
+ordinary parameter positions.
+
+A [qualified method call](../integration-tests/inference/modes/qualified_method_call_accepts_mut_prefixed_call_as_receiver.strat)
+supplies the receiver as its first argument. When deriving the function
+type of an unbound method value, include the receiver as the first input.
+For example, [`Counter.reset`](../integration-tests/inference/methods/private_mut_self_method_is_first_class_function_value.strat)
+has type `fn(mut Counter)`. Preserve receiver references when translating
+effect clauses to positions in that type.
+
+Should the owner and method also keep their generic parameters separate?
+[`List[Element].zip[Other]`](../standard/list.strat) binds `Element`
+on the owner and `Other` on the method. The current representation
+concatenates the lists and stores `owner_arity` to split them later.
+An owner can introduce parameters even without a receiver, as in
+`List[Element].with_capacity`.
+
 ### Explicit holes
 
 The [language](../GUIDE.md) permits an explicit `todo`. The current
