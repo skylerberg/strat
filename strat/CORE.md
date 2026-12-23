@@ -62,10 +62,19 @@ and the instantiated callee even though the final binding type is primitive.
 
 ### Borrow types and parameter modes
 
-A parameter mode describes how a call passes an argument. A borrow can
-also occur inside a value, as in `Option[mut T]`. Preserve both distinctions.
-Record the checked read, copy, move or borrow at the use. A consumer should
-never have to infer the access from the resulting value type.
+Each parameter has a passing mode (`read`, `own` or `mut`) and a value
+type. Keep the mode on the parameter. Type substitution acts on the
+value type and preserves the mode. A borrow carried by a value belongs
+in its type.
+
+For example, [`List[Element].get_mut`](../standard/list.strat) takes
+`mut self` and returns `Option[mut Element]`. The receiver has mode
+`mut` and type `List[Element]`. The result contains a mutable borrow
+of an element. Ownership needs the selected operation's result sources
+to connect that borrow to the receiver.
+
+Record the checked read, copy, move or borrow at the use. A consumer
+should never have to infer the access from the resulting value type.
 
 The current [view normalization](type_properties/root.strat) depends on
 generic bounds and the properties of declared types. For example, reading
