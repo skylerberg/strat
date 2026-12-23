@@ -2335,7 +2335,7 @@ returns.
 | `List` of numbers | `strat_uint8_list`, with `data` and `length` | A pointer to the elements |
 | `mut List` of numbers | A pointer to a `strat_uint8_buffer`, whose elements C may change and whose `length` C may set up to `capacity` | A pointer to the elements |
 | A function of numbers | A struct such as `strat_callback_int32_int32`, called as `f.call(f.context, x)` | |
-| `mut` or `own` foreign type | Its C type | The same |
+| Foreign type | Its C type | The same |
 | Result `Option` of a foreign type | Its C type, where `NULL` or a negative integer is `None` | The same |
 
 Callers prove `requires`. The compiler trusts `ensures`, `modifies`, `cost`,
@@ -2359,9 +2359,12 @@ foreign type Descriptor: Int32 from "unistd.h"
 foreign fn sqlite3_step(statement: mut Statement) -> Int32 from "sqlite3.h"
 ```
 
-Only C creates a foreign value, and no code can copy one. C receives it as
-`mut`, because a call may change the state behind it, or as `own`, which
-transfers it to C without a release. A value does not keep another one alive.
+Only C creates a foreign value, and no code can copy one. Pass it as `mut` to
+a function that may change the state behind it, and as `own` to transfer it to
+C without a release. A function that receives it for reading claims that it
+changes nothing, that several tasks may call it at once, and that its result
+stays the same until a call receives the same value as `mut`. The prover
+relies on that claim. A value does not keep another one alive.
 When C requires one resource to outlive a second, store both in one opaque
 type and declare the dependent field first.
 
