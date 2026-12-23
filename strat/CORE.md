@@ -40,11 +40,18 @@ constant reference at the type use. Type equality still compares the
 evaluated lengths. Changing the reference to another constant of equal
 value must change the dependency index.
 
-For a pattern, retain the resolved declared type when it differs from
-the type of the binding. Check the declared type for generic parameters
-in evaluated assertions. Preserve an actual conversion where one occurs.
-An annotation alone requires no synthetic conversion. Apply the same
-test to written type arguments when substitution erases a reference.
+Keep the [pattern annotation](core/root.strat) cases. `Inferred`
+records that the programmer supplied no annotation. `Explicit` records
+the origin and shares the pattern's type. `Adjusted` also stores the
+declared type when it differs. Check the declared type for generic
+parameters in evaluated assertions. An annotation alone requires no
+synthetic conversion.
+
+A source node ID locates the annotation but cannot identify a constant
+once its value has been folded. Both explicit cases need to preserve
+resolved references lost during elaboration, even when the declared
+and binding types compare equal. Keep those references at the written
+type use and out of semantic type equality.
 
 Test by discarding the frontend edges, rebuilding them from stored Core
 without syntax or transient checker tables, and comparing both the edges
@@ -494,9 +501,12 @@ the caller's MIR and ownership result even when its Core body is unchanged.
 
 ### Invalidation of type arguments
 
-Remove `ExplicitArgument` from Core calls, function values and
-constructors. Keep spelling in syntax. Preserve resolved references
-that disappear from the substitution at the corresponding Core use.
+Retain written type arguments on calls, function values and constructors.
+The [current representation](core/root.strat) stores a slot and origin.
+Consider associating each written argument with its resolved parameter
+and using the same representation of written type uses as annotations.
+Keep the solved substitution independent of how it was written.
+
 A substitution records the result of inference. Rechecking needs the
 original constraints. [Resolution](type_checker/resolve/walk.strat)
 visits written type arguments. The [frontend](pipeline/frontend_database.strat)
