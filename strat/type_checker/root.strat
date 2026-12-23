@@ -1368,7 +1368,10 @@ internal fn infer_value(
   }
   match value.syntax {
     Reflect(..) => reflection.infer(callees, mut cache, scope, value.syntax, value.id, expected, mut body)
-    With(base, updates) => fields.update(callees, mut cache, scope, base, updates, value.id, expected, mut body)
+    With(base, updates) => {
+      let initial = infer_expression(callees, mut cache, scope, base, expected, mut body)?
+      fields.update(callees, mut cache, scope, own initial, updates, value.id, mut body)
+    }
     Construct(..) => reflection.construct(callees, mut cache, scope, value.syntax, value.id, mut body)
     Break | Continue if body.locals.reflection.structural_loop =>
       Err(reflection.invalid(value.id, "structural iteration does not support break or continue"))
@@ -1577,18 +1580,7 @@ internal fn infer_value(
       let expression = infer_expression(callees, mut cache, scope, base, expected: None, mut body)?
       read_field(callees, mut cache, scope, own expression, name, value.id, mut body)
     }
-    Mode(mode, inner: (syntax: Member(base, name), ..)) if has_method_base(base) =>
-      read_method_field(callees, mut cache, scope, base, name, value.id, mode, mut body)
-    Mode(mode, inner: (syntax: Call(callee, arguments), ..)) if callee.syntax is Member(..) | Bracket(..) =>
-      infer_call(callees, mut cache, scope, callee, arguments, value.id, expected, explicit: None, mode, mut body)
-    Mode(mode, inner) => {
-      let input = if mode is Mut {
-        write_expression(callees, mut cache, scope, inner, sequences.Access.Mut, mut body)?
-      } else {
-        infer_expression(callees, mut cache, scope, inner, expected, mut body)?
-      }
-      explicit_argument(callees.records(cache), scope.bounds, mut body.locals, mode, own input, value.id)
-    }
+    Mode(mode, inner) => infer_mode(callees, mut cache, scope, inner, value.id, mode, expected, mut body)
   }
 }
 
@@ -1608,30 +1600,52 @@ internal fn into_place(value: own core.Expression) -> core.Place {
 
 fn has_method_base(value: syntax.Node[syntax.Expression]) -> Bool {
   match value.syntax {
-    Member(base, ..) => has_method_base(base)
+    Member(base, ..) | Bracket(base, ..) | With(base, ..) | Try(base) => has_method_base(base)
     Call(callee, ..) => callee.syntax is Member(..) | Bracket(..)
     _ => false
   }
 }
 
-fn read_method_field(
+fn infer_mode(
   callees: Callees,
   cache: mut Inputs,
   scope: Scope,
-  base: syntax.Node[syntax.Expression],
-  name: syntax.Node[syntax.Name],
+  value: syntax.Node[syntax.Expression],
   origin: source.NodeId,
-  mode: language.Mode,
+  mode: language.Mode.Mut | language.Mode.Own,
+  expected: Option[view types.Type],
   body: mut Body,
 ) -> Result[core.Expression, Failure]
   uses Panic, RunForever, CoreInput
 {
-  let input = match base.syntax {
-    Call(callee, arguments) => infer_call(callees, mut cache, scope, callee, arguments, base.id, None, None, mode, mut body)?
-    Member(base: parent, name: field) => read_method_field(callees, mut cache, scope, parent, field, base.id, mode, mut body)?
-    _ => return Err(Failure.MissingInput)
+  match value.syntax {
+    Call(callee, arguments) if callee.syntax is Member(..) | Bracket(..) =>
+      infer_call(callees, mut cache, scope, callee, arguments, origin, expected, explicit: None, mode, mut body)
+    Try(inner) => {
+      let input = infer_mode(callees, mut cache, scope, inner, inner.id, mode, None, mut body)?
+      propagation.propagate(own input, origin, scope, mut body)
+    }
+    With(base, updates) => {
+      let initial = infer_mode(callees, mut cache, scope, base, base.id, mode, expected, mut body)?
+      fields.update(callees, mut cache, scope, own initial, updates, origin, mut body)
+    }
+    Member(base, name) if has_method_base(base) => {
+      let input = infer_mode(callees, mut cache, scope, base, base.id, mode, None, mut body)?
+      read_field(callees, mut cache, scope, own input, name, origin, mut body)
+    }
+    Bracket(base, items) if has_method_base(base) => {
+      let input = infer_mode(callees, mut cache, scope, base, base.id, mode, None, mut body)?
+      sequences.project(callees, mut cache, scope, own input, items, origin, sequences.Access.Read, mut body)
+    }
+    _ => {
+      let input = if mode is Mut {
+        write_expression(callees, mut cache, scope, value, sequences.Access.Mut, mut body)?
+      } else {
+        infer_expression(callees, mut cache, scope, value, expected: None, mut body)?
+      }
+      explicit_argument(callees.records(cache), scope.bounds, mut body.locals, mode, own input, origin)
+    }
   }
-  read_field(callees, mut cache, scope, own input, name, origin, mut body)
 }
 
 fn read_field(
@@ -1990,12 +2004,19 @@ fn infer_call(
       }
       CallForm.Qualified(owner: definition, arguments: own written)
     } else {
-      let receiver = infer_expression(callees, mut cache, scope, base, expected: None, mut body)?
+      let chained = !(mode is Read) && has_method_base(base)
+      let receiver = if chained && mode is Own | Mut {
+        infer_mode(callees, mut cache, scope, base, base.id, mode, None, mut body)?
+      } else if mode is Mut {
+        write_expression(callees, mut cache, scope, base, sequences.Access.Mut, mut body)?
+      } else {
+        infer_expression(callees, mut cache, scope, base, expected: None, mut body)?
+      }
       let receiver = if types.strip_wrappers(source_type(receiver)) is Array(..) {
         sequences.slice(callees, mut cache, scope, into_place(own receiver), None, None, base.id, mut body)?
       } else { own receiver }
       let carrier = refinements.underlying(callees, mut cache, types.strip_wrappers(source_type(receiver)), name.id, mut body)?
-      CallForm.Method(own receiver, own carrier, mode, selector: name)
+      CallForm.Method(own receiver, own carrier, mode: if chained { language.Mode.Read } else { mode }, selector: name)
     }
     let owner: identity.DefinitionId.Type = match form {
       Qualified(owner, ..) => owner
@@ -2290,14 +2311,12 @@ internal fn check_argument(
     return check_argument(callees, mut cache, scope, own recipient, mode, formal, inner, mut solutions, mut body)
   }
   let origin = value.id
-  if value.syntax is Mode(mode: supplied, inner)
-    && !(inner.syntax is Call(callee: (syntax: Member(..) | Bracket(..), ..), ..))
-  {
+  if value.syntax is Mode(mode: supplied, inner) && !has_method_base(inner) {
     if mode is Read { return Err(Failure.Rejected([inference.InferenceDiagnostic.ModeOnReadArgument(origin, own recipient)])) }
     if supplied != mode && !(supplied is Mut && recipient is NamedField(_)) {
       return Err(Failure.Rejected([inference.InferenceDiagnostic.WrongArgumentMode(origin, own recipient, supplied)]))
     }
-  } else if mode is Mut {
+  } else if mode is Mut && !(value.syntax is Mode(mode: Mut, ..)) {
     let diagnostic = match value.syntax {
       True | False | Call(..) => inference.InferenceDiagnostic.TemporaryPassedMut(origin, own recipient)
       ValueName(_) | Member(..) | SelfValue => inference.InferenceDiagnostic.MissingMutArgument(origin, own recipient)
@@ -2316,6 +2335,9 @@ internal fn check_argument(
     infer_expression(callees, mut cache, scope, value, expected, mut body)?
   }
   if input.type is Never { return Ok(own input) }
+  if mode is Mut && !(input.type is Mut(_)) {
+    return Err(Failure.Rejected([inference.InferenceDiagnostic.TemporaryPassedMut(origin, own recipient)]))
+  }
   let input = if !(mode is Mut) && input.type is Variants(..) && (formal is Parameter(_) || formal is Named(_)) {
     refinements.widen_sum(own input, mut body)
   } else { own input }
