@@ -108,12 +108,119 @@ public fn write_record(
   write_components(layouts, mut writer, targets, components)
 }
 
+fn part_from_held(held: Held, offset: UInt64, type: scalar.Scalar) -> HeldPart {
+  let referents = match held.referent {
+    Some(referent) => [referent]
+    None => []
+  }
+  HeldPart(value: held.value, offset, scalar: type, own referents)
+}
+
+fn append_component_parts(
+  writer: emission.Writer,
+  field_offset: UInt64,
+  component: Component,
+  register_parts: List[layout.RegisterPart],
+  held_parts: mut List[HeldPart],
+) -> Bool {
+  match component.value {
+    Nothing => true
+    Scalar(held, type) => {
+      let index = held_parts.length()
+      let Some(part) = register_parts.get(index) else {
+        return false
+      }
+      if field_offset != part.offset || type != part.scalar {
+        return false
+      }
+      if part.pointers.is_empty() && held.referent is Some(_) {
+        return false
+      }
+      if find_moved_allocation(writer, held, is_move: true) is Some(_) {
+        return false
+      }
+      mut held_parts.push(part_from_held(held, part.offset, part.scalar))
+      true
+    }
+    Parts(parts: sub_parts, ..) => {
+      for sub_part in sub_parts {
+        let index = held_parts.length()
+        let Some(part) = register_parts.get(index) else {
+          return false
+        }
+        let Some(total_offset) = integers.checked_add(field_offset, sub_part.offset) else {
+          return false
+        }
+        if total_offset != part.offset || sub_part.scalar != part.scalar {
+          return false
+        }
+        if part.pointers.is_empty() && !sub_part.referents.is_empty() {
+          return false
+        }
+        if sub_part.referents.length() == 1
+          && find_moved_allocation(
+            writer,
+            Held(value: sub_part.value, referent: Some(sub_part.referents[0])),
+            is_move: true,
+          ) is Some(_)
+        {
+          return false
+        }
+        mut held_parts.push(
+          HeldPart(value: sub_part.value, offset: total_offset, scalar: sub_part.scalar, referents: copy sub_part.referents),
+        )
+      }
+      true
+    }
+    Stored(..) | Built(..) => false
+  }
+}
+
+fn try_record_parts(
+  layouts: layout.Layouts,
+  writer: emission.Writer,
+  produced: layout.Layout,
+  fields: List[layout.Field],
+  components: List[Component],
+) -> Option[List[HeldPart]] {
+  if !layouts.holds(produced) || produced.size == 0 || produced.size > layout.maximum_register_bytes {
+    return None
+  }
+  let Some(gaps) = layouts.gaps(produced, variant: None) else {
+    return None
+  }
+  if !gaps.is_empty() {
+    return None
+  }
+  let InRegisters(register_parts) = convention.pass_result(layouts, signature.Convention.Native, produced) else {
+    return None
+  }
+  if fields.length() != components.length() {
+    return None
+  }
+  var held_parts: List[HeldPart] = []
+  for index, field in fields.enumerate() {
+    if !append_component_parts(writer, field.offset, components[index], register_parts, mut held_parts) {
+      return None
+    }
+  }
+  if held_parts.length() != register_parts.length() {
+    return None
+  }
+  Some(own held_parts)
+}
+
 public fn construct_record(
   layouts: layout.Layouts,
   writer: mut emission.Writer,
   produced: layout.Layout,
   components: List[Component],
 ) -> Result[Value, ValueError] {
+  if read_parts(layouts, produced)? is Record(fields)
+    && try_record_parts(layouts, writer, produced, fields, components) is Some(parts)
+  {
+    return Ok(Value.Parts(own parts, layout: produced))
+  }
   build_value(mut writer, produced, fn(writer, target) {
     write_record(layouts, mut writer, target, produced, components)
   })
@@ -164,12 +271,19 @@ public fn HeaderWords.write(
   target.field(header.capacity)?.store(mut writer, meaning.word, self.capacity)
 }
 
-public fn HeaderWords.construct(
-  self,
-  writer: mut emission.Writer,
-  produced: layout.Layout,
-) -> Result[Value, ValueError] {
-  build_value(mut writer, produced, fn(writer, target) { self.write(mut writer, target, produced) })
+public fn HeaderWords.construct(self, produced: layout.Layout) -> Result[Value, ValueError] {
+  let Buffer(pointer_width, ..) = produced.form else {
+    return Err(ValueError.MismatchedValue)
+  }
+  let header = layout.header_of(pointer_width)
+  let address = part_from_held(self.address, header.address, pointer)
+  let length = part_from_held(self.length, header.length, meaning.word)
+  let capacity = part_from_held(self.capacity, header.capacity, meaning.word)
+  let parts = match pointer_width {
+    Bits64 => [own address, own length, own capacity]
+    Bits32 => [own length, own capacity, own address]
+  }
+  Ok(Value.Parts(own parts, layout: produced))
 }
 
 fn start_each(places: List[emission.PlaceId]) -> List[emission.Referent] {
@@ -208,7 +322,7 @@ fn pass_parts(
       } else {
         emission.Argument.Pointing(
           value: scalar,
-          referents: start_each(list_part_referents(layouts, mut writer, value, part)?),
+          referents: start_each(list_part_referents(layouts, mut writer, value, index, part)?),
         )
       },
     )
@@ -234,6 +348,10 @@ fn pass_value(
       }
       match passed {
         Nothing | Scalar(..) => Err(ValueError.MismatchedValue)
+        Parts(layout: contents, ..) => {
+          let location = materialize_parts(layouts, mut writer, passed, contents, is_move: component.is_moved)?
+          Ok([pass_address(mut writer, location, contents)?])
+        }
         Stored(location, layout: contents) => Ok([pass_address(mut writer, location, contents)?])
         Built(temporary, layout: contents) => Ok([pass_address(mut writer, temporary.location, contents)?])
       }
@@ -294,12 +412,12 @@ public fn return_value(
     return Err(ValueError.MismatchedValue)
   }
   let parts = layouts.register_parts(returned)
+  let values = split_parts(mut writer, value, parts)?
   for index, part in parts.enumerate() {
-    for referent in list_part_referents(layouts, mut writer, value, part)? {
+    for referent in list_part_referents(layouts, mut writer, value, index, part)? {
       relate_reached(mut writer, mut writer.name_root(ssa.RegionRoot.ResultMemory(index)), referent)
     }
   }
-  let values = split_parts(mut writer, value, parts)?
   mut writer.return_values(values)
   Ok(Unit)
 }
@@ -387,6 +505,22 @@ fn ArrangedCall.write_result(
   Ok(Unit)
 }
 
+fn receive_results(
+  writer: mut emission.Writer,
+  call: ArrangedCall,
+  produced: layout.Layout,
+  parts: List[layout.RegisterPart],
+) -> Result[Value, ValueError] {
+  let named: List[List[emission.PlaceId]] = parts.map(fn(_) { [] })
+  let results = call.emit(mut writer, result_address: None, own named)?
+  var held_parts: List[HeldPart] = []
+  for index, part in parts.enumerate() {
+    let value = (copy results.get(index)).ok_or(ValueError.MismatchedValue)?
+    mut held_parts.push(HeldPart(value, offset: part.offset, scalar: part.scalar, referents: []))
+  }
+  Ok(Value.Parts(parts: own held_parts, layout: produced))
+}
+
 public fn call_described(
   layouts: layout.Layouts,
   writer: mut emission.Writer,
@@ -409,6 +543,11 @@ public fn call_described(
     let results = call.emit(mut writer, result_address: None, results: [[]])?
     let value = (copy results.get(0)).ok_or(ValueError.MismatchedValue)?
     return Ok(Value.Scalar(held: hold_number(value), type))
+  }
+  if pass_result(layouts, call.signature.convention(), produced)? is InRegisters(parts)
+    && parts.all(fn(part) { part.pointers.is_empty() })
+  {
+    return receive_results(mut writer, call, produced, parts)
   }
   let built = build_value(mut writer, produced, fn(writer, target) {
     call.write_result(layouts, mut writer, produced, target)
@@ -617,17 +756,18 @@ fn receive_registers(
     let referent = if type is Pointer { Some(parameter_memory(mut writer, first)) } else { None }
     return Ok(Value.Scalar(held: Held(value, referent), type))
   }
-  let target = reserve_storage(mut writer, contents)
+  var held_parts: List[HeldPart] = []
   for index, part in parts.enumerate() {
     let position = integers.checked_add(first, index).ok_or(ValueError.TooLarge)?
     let value = (copy scalars.get(position)).ok_or(ValueError.MismatchedValue)?
-    let memory = parameter_memory(mut writer, position)
-    for held in part.pointers {
-      relate_reached(mut writer, locate_pointee(mut writer, held, target.position)?, memory)
+    let referents: List[emission.PlaceId] = if part.pointers.is_empty() {
+      []
+    } else {
+      [parameter_memory(mut writer, position)]
     }
-    target.field(part.offset)?.store(mut writer, part.scalar, hold_number(value))?
+    mut held_parts.push(HeldPart(value, offset: part.offset, scalar: part.scalar, own referents))
   }
-  Ok(Value.Stored(location: own target, layout: contents))
+  Ok(Value.Parts(parts: own held_parts, layout: contents))
 }
 
 fn receive_parameter(
@@ -699,9 +839,38 @@ let pointer_bytes: UInt64 = 8
 
 public opaque type Held(value: ssa.ValueId, referent: Option[emission.PlaceId])
 
+public opaque type HeldPart(
+  value: ssa.ValueId,
+  offset: UInt64,
+  scalar: scalar.Scalar,
+  referents: List[emission.PlaceId],
+)
+
+public fn HeldPart.value(self) -> ssa.ValueId
+  cost time O(1)
+  cost allocations == 0
+{
+  self.value
+}
+
+public fn HeldPart.offset(self) -> UInt64
+  cost time O(1)
+  cost allocations == 0
+{
+  self.offset
+}
+
+public fn HeldPart.scalar(self) -> scalar.Scalar
+  cost time O(1)
+  cost allocations == 0
+{
+  self.scalar
+}
+
 public type Value =
   | Nothing
   | Scalar(held: Held, type: scalar.Scalar)
+  | Parts(parts: List[HeldPart], layout: layout.Layout)
   | Stored(location: Location, layout: layout.Layout)
   | Built(temporary: Temporary, layout: layout.Layout)
 
@@ -1105,7 +1274,7 @@ public fn put_at(
   let count = numbers.subtract_words(mut writer, left: length, right: index)
   let target = sequence.element(mut writer, index, element)?
   let inserted = if is_disjoint_from(writer, target, target_bytes: element.size, value) {
-    own value
+    copy value
   } else {
     copy_value(layouts, mut writer, copy value)?
   }
@@ -1233,6 +1402,13 @@ fn list_referents(
       Some(referent) => Ok([referent])
       None => Ok([])
     }
+    Parts(parts: held_parts, ..) => {
+      var referents: List[emission.PlaceId] = []
+      for part in held_parts {
+        mut referents.append(copy part.referents)
+      }
+      Ok(own referents)
+    }
     Stored(location, layout: stored) => list_objects(layouts, mut writer, location, stored)
     Built(temporary, layout: stored) => list_objects(layouts, mut writer, temporary.location, stored)
   }
@@ -1256,6 +1432,61 @@ fn find_moved_allocation(writer: emission.Writer, held: Held, is_move: Bool) -> 
   if is_move && place.root is Allocated(_) && place.path.is_empty() { Some(referent) } else { None }
 }
 
+fn materialize_parts(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: Value,
+  contents: layout.Layout,
+  is_move: Bool,
+) -> Result[Location, ValueError] {
+  let slot = ssa.Slot(bytes: contents.size, alignment: contents.alignment)
+  let location = locate_memory(mut writer.reserve_for_statement(slot))
+  write_value(layouts, mut writer, location, value, is_move)?
+  Ok(own location)
+}
+
+fn write_parts(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  target: Location,
+  parts: List[HeldPart],
+  stored: layout.Layout,
+  is_move: Bool,
+) -> Result[Unit, ValueError] {
+  let register_parts = if layouts.holds(stored) && stored.size > 0 && stored.size <= layout.maximum_register_bytes {
+    layouts.register_parts(stored)
+  } else {
+    []
+  }
+  if !parts_match(parts, register_parts) {
+    return Err(ValueError.MismatchedValue)
+  }
+  for index, part in parts.enumerate() {
+    let field = target.field(part.offset)?
+    let layout_part = register_parts[index]
+    if part.scalar is Pointer
+      && part.referents.length() == 1
+      && layout_part.pointers.length() == 1
+      && layout_part.pointers[0].arrays.is_empty()
+      && layout_part.pointers[0].offset == part.offset
+      && find_moved_allocation(writer, Held(value: part.value, referent: Some(part.referents[0])), is_move)
+        is Some(allocation)
+    {
+      field.store(mut writer, part.scalar, hold_number(part.value))?
+      mut writer.adopt(allocation, locate_pointee(mut writer, layout_part.pointers[0], target.position)?)
+      continue
+    }
+    field.store(mut writer, part.scalar, hold_number(part.value))?
+    for held in layout_part.pointers {
+      let pointee = locate_pointee(mut writer, held, target.position)?
+      for referent in part.referents {
+        relate_reached(mut writer, pointee, referent)
+      }
+    }
+  }
+  Ok(Unit)
+}
+
 public fn write_value(
   layouts: layout.Layouts,
   writer: mut emission.Writer,
@@ -1273,6 +1504,7 @@ public fn write_value(
       }
       target.store(mut writer, type, held)
     }
+    Parts(parts, layout: stored) => write_parts(layouts, mut writer, target, parts, stored, is_move)
     Stored(location, layout: stored) => copy_memory(layouts, mut writer, target, location, stored)
     Built(temporary, layout: stored) => copy_memory(layouts, mut writer, target, temporary.location, stored)
   }
@@ -1303,11 +1535,14 @@ fn copy_memory(
 fn find_layout(value: Value) -> Option[layout.Layout] {
   match value {
     Nothing | Scalar(..) => None
-    Stored(layout: stored, ..) | Built(layout: stored, ..) => Some(stored)
+    Parts(layout: stored, ..) | Stored(layout: stored, ..) | Built(layout: stored, ..) => Some(stored)
   }
 }
 
 fn copy_value(layouts: layout.Layouts, writer: mut emission.Writer, value: own Value) -> Result[Value, ValueError] {
+  if value is Parts(..) {
+    return Ok(own value)
+  }
   let Some(stored) = find_layout(value) else {
     return Ok(own value)
   }
@@ -1333,6 +1568,17 @@ fn load_scalar(
 public fn read_value(writer: mut emission.Writer, value: own Value) -> Result[Value, ValueError] {
   let scalar: Option[Value] = match value {
     Nothing | Scalar(..) => None
+    Parts(parts, layout: stored) => if stored.size == 0 {
+      Some(Value.Nothing)
+    } else if stored.scalar() is Some(type)
+      && parts.length() == 1
+      && parts[0].scalar == type
+      && parts[0].referents.length() <= 1
+    {
+      Some(Value.Scalar(held: Held(value: parts[0].value, referent: copy parts[0].referents.first()), type))
+    } else {
+      None
+    }
     Stored(location, layout: stored) => load_scalar(mut writer, location, stored)?
     Built(temporary, layout: stored) => load_scalar(mut writer, temporary.location, stored)?
   }
@@ -1359,10 +1605,8 @@ public fn lend_value[Failure](
   match value {
     Stored(location, ..) => Ok(use_memory(mut writer, location))
     Built(temporary, ..) => Ok(use_memory(mut writer, temporary.location))
-    Nothing | Scalar(..) => {
-      let slot = ssa.Slot(bytes: contents.size, alignment: contents.alignment)
-      let location = locate_memory(mut writer.reserve_for_statement(slot))
-      write_value(layouts, mut writer, location, value, is_move: true)?
+    Nothing | Scalar(..) | Parts(..) => {
+      let location = materialize_parts(layouts, mut writer, value, contents, is_move: true)?
       Ok(use_memory(mut writer, location))
     }
   }
@@ -1386,6 +1630,41 @@ public fn hold_choice(writer: mut emission.Writer, chosen: ssa.ValueId, first: H
   Held(value: chosen, referent: join_referents(mut writer, first.referent, second.referent))
 }
 
+fn join_referent_lists(first: List[emission.PlaceId], second: List[emission.PlaceId]) -> List[emission.PlaceId] {
+  if first.is_empty() {
+    return copy second
+  }
+  if second.is_empty() {
+    return copy first
+  }
+  var joined = copy first
+  for place in second {
+    if !joined.contains(place) {
+      mut joined.push(place)
+    }
+  }
+  own joined
+}
+
+fn held_parts_match(first: List[HeldPart], second: List[HeldPart]) -> Bool
+  ensures result ==> first.length() == second.length()
+  ensures result ==> forall i in 0..first.length() =>
+    first[i].offset == second[i].offset && first[i].scalar == second[i].scalar
+{
+  if first.length() != second.length() {
+    return false
+  }
+  for index in 0..first.length()
+    invariant forall i in 0..visited.length() =>
+      first[i].offset == second[i].offset && first[i].scalar == second[i].scalar
+  {
+    if first[index].offset != second[index].offset || first[index].scalar != second[index].scalar {
+      return false
+    }
+  }
+  true
+}
+
 public fn select(
   layouts: layout.Layouts,
   writer: mut emission.Writer,
@@ -1393,6 +1672,23 @@ public fn select(
   yes: Value,
   no: Value,
 ) -> Result[Value, ValueError] {
+  if yes is Parts(parts: first_parts, layout: first_layout)
+    && no is Parts(parts: second_parts, layout: second_layout)
+    && first_layout == second_layout
+    && held_parts_match(first_parts, second_parts)
+  {
+    var chosen: List[HeldPart] = []
+    for index in 0..first_parts.length() {
+      let first = first_parts[index]
+      let second = second_parts[index]
+      let value = mut writer.compute(
+        ssa.Operation.Select(type: first.scalar, condition, yes: first.value, no: second.value),
+      )
+      let referents = join_referent_lists(first.referents, second.referents)
+      mut chosen.push(HeldPart(value, offset: first.offset, scalar: first.scalar, own referents))
+    }
+    return Ok(Value.Parts(parts: own chosen, layout: first_layout))
+  }
   if find_layout(yes) is Some(stored) && find_layout(no) is Some(_) {
     return build_value(mut writer, stored, fn(writer, target) {
       let arms = mut writer.branch(condition)
@@ -1432,6 +1728,25 @@ public fn convert(
   }
 }
 
+fn parts_match(held: List[HeldPart], expected: List[layout.RegisterPart]) -> Bool
+  ensures result ==> held.length() == expected.length()
+  ensures result ==> forall i in 0..held.length() =>
+    held[i].offset == expected[i].offset && held[i].scalar == expected[i].scalar
+{
+  if held.length() != expected.length() {
+    return false
+  }
+  for index in 0..held.length()
+    invariant forall i in 0..visited.length() =>
+      held[i].offset == expected[i].offset && held[i].scalar == expected[i].scalar
+  {
+    if held[index].offset != expected[index].offset || held[index].scalar != expected[index].scalar {
+      return false
+    }
+  }
+  true
+}
+
 fn split_parts(
   writer: mut emission.Writer,
   value: Value,
@@ -1444,6 +1759,12 @@ fn split_parts(
         return Err(ValueError.MismatchedValue)
       }
       Ok([held.value])
+    }
+    Parts(parts: held_parts, ..) => {
+      if !parts_match(held_parts, parts) {
+        return Err(ValueError.MismatchedValue)
+      }
+      Ok(held_parts.map(fn(part) { part.value }))
     }
     Stored(location, ..) => load_parts(mut writer, location, parts)
     Built(temporary, ..) => load_parts(mut writer, temporary.location, parts)
@@ -1466,10 +1787,15 @@ fn list_part_referents(
   layouts: layout.Layouts,
   writer: mut emission.Writer,
   value: Value,
+  index: UInt64,
   part: layout.RegisterPart,
 ) -> Result[List[emission.PlaceId], ValueError] {
   let position = match value {
     Nothing | Scalar(..) => return list_referents(layouts, mut writer, value)
+    Parts(parts: held_parts, ..) => {
+      let held = held_parts.get(index).ok_or(ValueError.MismatchedValue)?
+      return Ok(copy held.referents)
+    }
     Stored(location, ..) => location.position
     Built(temporary, ..) => temporary.location.position
   }
@@ -1553,7 +1879,7 @@ public fn is_disjoint_from(
   value: Value,
 ) -> Bool {
   match value {
-    Nothing | Scalar(..) | Built(..) => true
+    Nothing | Scalar(..) | Parts(..) | Built(..) => true
     Stored(location, layout: stored) =>
       are_locations_disjoint(writer, target, target_bytes, location, second_bytes: stored.size)
   }
