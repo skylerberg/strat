@@ -56,9 +56,22 @@ member name could support a recursive query if the query can also read
 each return type. The number of lookups grows with the chain even in a
 single SQL statement.
 
-Following this chain requires no search for unrelated methods named
-`baz` or `bar`. The calls alone give no reason to load every definition
-referenced by the callees’ bodies. Later passes may need those bodies.
+### Loading each receiver type
+
+Our working assumption is to load `Widget` and `Handle` as complete
+type definitions. The compiler can then use the same receiver information
+for field and method lookup.
+The traversal follows only the member named at each step. Loading
+`Widget` does not enqueue its other methods or the types of all its fields.
+
+For a chain of `n` concrete method calls after `foo()`, the query needs
+at most `n` distinct receiver definitions in addition to the callees.
+Repeated receivers can share one definition. This bounds the number of
+extra definitions along the chain. Their size can still vary.
+
+The calls alone give no reason to load every definition referenced by
+the callees’ bodies. Later passes may need those bodies. Each pass must
+still decide which facts it relies on for invalidation.
 
 ## Open questions
 
