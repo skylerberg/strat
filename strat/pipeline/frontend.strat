@@ -75,36 +75,102 @@ fn check_errors(
   )
 }
 
-capability CoreInput {
-  fn read(key: identity.StableKey) -> Result[Option[core.Definition], sqlite.Error]
-    uses RunForever
-}
+type Selection(query: mut sqlite.Query, failure: mut Option[sqlite.Error])
 
-type Selection(query: mut sqlite.Query)
-
-impl capability CoreInput for Selection
+impl capability type_checker.CoreInput for Selection
   uses RunForever
 {
-  fn read(mut self, key: identity.StableKey) -> Result[Option[core.Definition], sqlite.Error]
+  fn read(mut self, key: identity.StableKey) -> Result[Option[core.Definition], Unit]
     uses RunForever
   {
-    let Some(row) = database.read_input(mut self.query, key)? else { return Ok(None) }
-    Ok(Some(workspace.decode_definition(row.definition_id, row.blob)?))
+    if self.failure is Some(_) { return Err(Unit) }
+    match database.read_input(mut self.query, key) {
+      Ok(Some(row)) => match workspace.decode_definition(row.definition_id, row.blob) {
+        Ok(definition) => return Ok(Some(own definition))
+        Err(error) => self.failure = Some(own error)
+      }
+      Ok(None) => return Ok(None)
+      Err(error) => self.failure = Some(own error)
+    }
+    Err(Unit)
   }
+}
+
+fn required_members(
+  prepared: frontend_database.Prepared,
+  query: mut sqlite.Query,
+  pending: Set[identity.StableKey],
+) -> Result[Set[identity.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
+{
+  var owners: Set[identity.DefinitionId] = []
+  var capabilities: Set[identity.DefinitionId.Capability] = []
+  var modules: Set[path.ModulePath] = []
+  var test_modules: Set[path.ModulePath] = []
+  for id in prepared.pending {
+    if !(id is Implementation(_) | Test(_) | TestProvider(_)) { continue }
+    let header = prepared.declaration_table.read_declaration(id).header
+    mut modules.insert(copy header.module)
+    if header.path is CapabilityImpl(capability, ..) {
+      mut owners.insert(id)
+      let key = identity.make_definition_key(capability)
+      let target = identity.DefinitionId.Capability(key)
+      if pending.contains(key) {
+        mut owners.insert(target)
+        mut modules.insert(copy capability.module())
+      } else {
+        mut capabilities.insert(target)
+      }
+    } else {
+      mut test_modules.insert(copy header.module)
+    }
+  }
+  var members: Set[identity.DefinitionId] = []
+  for module in modules {
+    for id in prepared.declaration_table.list_module_definitions(module) {
+      if pending.contains(id.stable_key()) { continue }
+      if id is TestProvider(_) && test_modules.contains(module) {
+        mut members.insert(id)
+      } else if id is Operation(_) | ImplementationMethod(_) {
+        if prepared.declaration_table.read_declaration(id).container is Some(owner) && owners.contains(owner) {
+          mut members.insert(id)
+        }
+      }
+    }
+  }
+  for capability in capabilities {
+    for operation in database.read_operations(mut query, capability)? {
+      if !pending.contains(operation.stable_key()) { mut members.insert(operation) }
+    }
+  }
+  Ok(own members)
 }
 
 fn infer(
   prepared: frontend_database.Prepared,
   resolutions: mut resolve.ResolutionTable,
+  query: mut sqlite.Query,
 ) -> Result[Result[type_checker.CheckedBatch, List[resolve.ResolveFailure]], sqlite.Error]
-  uses Panic, RunForever, CoreInput
+  uses Panic, RunForever
 {
-  let read = fn(key: identity.StableKey) { CoreInput.read(key) }
   var inputs = type_checker.Inputs.empty()
   let pending = Set.from_elements(prepared.pending.map(fn(id) { id.stable_key() }))
-  for key in resolutions.input_keys() {
-    if pending.contains(key) || workspace.is_intrinsic(key) { continue }
-    mut inputs.load[sqlite.Error](key, read)?
+  let members = required_members(prepared, mut query, pending)?
+  var failure: Option[sqlite.Error] = None
+  provide type_checker.CoreInput from Selection(query: mut query, failure: mut failure) {
+    for key in resolutions.input_keys() {
+      if pending.contains(key) || workspace.is_intrinsic(key) { continue }
+      if mut inputs.load(key) is Err(_) { break }
+    }
+    for member in members {
+      if mut inputs.load(member.stable_key()) is Err(_) { break }
+    }
+  }
+  if failure is Some(error) { return Err(copy error) }
+  for member in members {
+    if inputs.program.find(member) is None {
+      return Err(database.corrupt_row_error("Missing member ${member.stable_key().to_string()}"))
+    }
   }
   match mut resolutions.bind_inputs(
     prepared.pending, prepared.declaration_table, prepared.package_graph, inputs.program, inputs.selected,
@@ -113,9 +179,12 @@ fn infer(
     Err(Rejected(errors)) => return Ok(Err(own errors))
     Ok(_) => {}
   }
-  let checked = type_checker.check_batch[sqlite.Error](
-    prepared.pending, prepared.declaration_table, prepared.file_table, resolutions, mut inputs, read,
-  )?
+  let checked = provide type_checker.CoreInput from Selection(query: mut query, failure: mut failure) {
+    type_checker.check_batch(
+      prepared.pending, prepared.declaration_table, prepared.file_table, resolutions, mut inputs,
+    )
+  }
+  if own failure is Some(error) { return Err(own error) }
   Ok(Ok(own checked))
 }
 
@@ -157,6 +226,11 @@ fn publish(
     mut writes.push(database.CoreWrite(
       package_id: prepared.session.package_ids[module.package], definition_id: id,
       definition: own encoded, own interface_hash,
+      container: match definition {
+        Operation(owner, ..) => Some(owner)
+        ImplementationMethod(owner, ..) => Some(owner)
+        _ => None
+      },
       signature_inputs: copy selected.signature, contract_inputs: copy selected.contract, references: copy selected.body,
     ))
   }
@@ -186,7 +260,7 @@ internal fn run_frontend(
     ) is Err(errors) { return Err(resolution_errors(prepared, errors)) }
     report_progress(workspace.Progress.Activity(text: "checking definitions"))
     let checked = match mut store.infer(prepared.session.active_package_ids, fn(query) modifies resolutions {
-      provide CoreInput from Selection(query: mut query) { infer(prepared, mut resolutions) }
+      infer(prepared, mut resolutions, mut query)
     }) {
       Err(error) => return Err(pipeline.Failure.Store(own error))
       Ok(Err(errors)) => return Err(resolution_errors(prepared, errors))
