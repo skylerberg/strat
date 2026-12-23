@@ -1,3 +1,4 @@
+use core
 use core.identity
 use declarations.names
 use diagnostics.front_diagnostics
@@ -225,12 +226,11 @@ public fn resolve_into(
   declaration_table: names.DeclarationTable,
   definition_ids: List[identity.DefinitionId],
   report_progress: (fn(String, UInt64, UInt64) uses generic Granted),
-) -> Result[List[(identity.DefinitionId, MemberReference)], List[ResolveFailure]]
+) -> Result[Unit, List[ResolveFailure]]
   uses Panic, generic Granted
 {
   var visible_packages_by_package: Map[path.Package, List[path.Package]] = Map.with_capacity(4)
   var imports_by_file: Map[identity.FileId, lookup.ImportTable] = Map.with_capacity(4)
-  var archived: List[(identity.DefinitionId, MemberReference)] = []
   var failures: Option[List[ResolveFailure]] = None
   for index, definition_id in definition_ids.enumerate() {
     report_progress("resolving names", index, definition_ids.length())
@@ -272,9 +272,6 @@ public fn resolve_into(
     if own resolution.failure is Some(diagnostics) {
       mut failures.get_or_insert([]).push(ResolveFailure(definition_id, own diagnostics))
     } else {
-      for reference in own resolution.archived {
-        mut archived.push((definition_id, own reference))
-      }
       mut resolutions.definitions.insert(
         definition_id,
         ResolvedDefinition(
@@ -290,27 +287,8 @@ public fn resolve_into(
     report_progress("resolving names", definition_ids.length(), definition_ids.length())
   }
   match own failures {
-    None => Ok(own archived)
+    None => Ok(Unit)
     Some(errors) => Err(own errors)
-  }
-}
-
-public fn ResolutionTable.bind_archived_members(
-  mut self,
-  declarations: names.DeclarationTable,
-  references: List[(identity.DefinitionId, MemberReference)],
-)
-  uses Panic
-{
-  for (id, reference) in references {
-    if walk.resolve_declared_member(declarations, reference.key) is Some((definition, member)) {
-      mut self.definitions[id].resolved.members.insert(reference.origin, own member)
-      if reference.in_body {
-        mut self.definitions[id].body_dependencies.insert(definition)
-      } else {
-        mut self.definitions[id].signature_dependencies.insert(definition)
-      }
-    }
   }
 }
 
@@ -874,7 +852,26 @@ public type SpecificationFunction =
   | Calls
   | Potential
 
+public type ReferenceKind = Value | Type | TypeOrVariant | Constant
+
+public type Reference(
+  origin: source.NodeId,
+  module_path: path.ModulePath,
+  name: String,
+  kind: ReferenceKind,
+  in_body: Bool,
+)
+
+public fn Reference.key(self) -> identity.StableKey {
+  let name = match self.name.split_once(".") {
+    Some(parts) => copy parts.first
+    None => copy self.name
+  }
+  identity.make_definition_key(path.ItemPath.Top(module_path: copy self.module_path, own name))
+}
+
 public type Target =
+  | Symbol(reference: Reference)
   | Binding
   | Local(node_id: source.NodeId)
   | Reflection(binding: ReflectionBinding)
@@ -908,12 +905,6 @@ public type Member =
   | Associated(definition: identity.DefinitionId)
   | Constant(definition: identity.DefinitionId)
   | Capability(definition: identity.DefinitionId)
-
-public type MemberReference(
-  origin: source.NodeId,
-  key: identity.StableKey,
-  in_body: Bool,
-)
 
 public type ValueBinding =
   | ValueLocal(node_id: source.NodeId)
@@ -1113,4 +1104,102 @@ internal fn Resolved.type_arguments(
     mut arguments.push(input)
   }
   arguments
+}
+
+public fn ResolutionTable.input_keys(self) -> Set[identity.StableKey] {
+  var keys: Set[identity.StableKey] = []
+  for entry in self.definitions {
+    for target in entry.value.resolved.names {
+      if target is Some(Symbol(reference)) { mut keys.insert(reference.key()) }
+    }
+    for id in entry.value.signature_dependencies { mut keys.insert(id.stable_key()) }
+    for id in entry.value.body_dependencies { mut keys.insert(id.stable_key()) }
+  }
+  own keys
+}
+
+fn Reference.unknown(self, from: path.ModulePath) -> ResolveDiagnostic {
+  if self.kind is Constant { return ResolveDiagnostic.NotAConstant(name: self.origin, written: copy self.name) }
+  if self.kind is TypeOrVariant { return ResolveDiagnostic.UnknownTypeOrVariant(name: self.origin, written: copy self.name) }
+  let expected = if self.module_path != from {
+    ExpectedResolution.InModule(module_path: copy self.module_path)
+  } else if self.kind is Type { ExpectedResolution.TypeHere } else { ExpectedResolution.ValueHere }
+  ResolveDiagnostic.Unknown(name: self.origin, written: copy self.name, own expected)
+}
+
+fn Reference.bind(
+  self, owner: names.Declaration, packages: visibility.PackageGraph, definition: core.Definition,
+) -> Result[Target, ResolveDiagnostic] {
+  let from = owner.header.module
+  let kind = match definition {
+    Type(..) => names.NamedKind.Type
+    Capability(..) => names.NamedKind.Capability
+    Function(..) => names.NamedKind.Function
+    Constant(..) => names.NamedKind.Constant
+    Theorem(..) => names.NamedKind.Theorem
+    _ => return Err(self.unknown(from))
+  }
+  if (self.kind is Type | TypeOrVariant) != names.is_type_kind(kind) || (self.kind is Constant && !(kind is Constant)) {
+    return Err(self.unknown(from))
+  }
+  if visibility.find_hidden_visibility(from, self.module_path, definition.visibility()) is Some(hidden) {
+    return Err(ResolveDiagnostic.NotVisible(name: self.origin, item_path: copy definition.path(), visibility: hidden))
+  }
+  let id = definition.id()
+  if !owner.header.test_only && (definition.test_only() || packages.is_test_dependency(from.package, self.module_path.package)) {
+    return Err(ResolveDiagnostic.TestOnly(name: self.origin, definition: id))
+  }
+  if self.name.split_once(".") is Some(parts) {
+    if definition is Type(shape: Sum(variants), ..) && variants.any(fn(variant) { variant.name == parts.second }) {
+      return Ok(Target.Variant(type_definition: id, variant: copy parts.second))
+    }
+    return Err(self.unknown(from))
+  }
+  Ok(Target.Definition(kind, definition: id))
+}
+
+public type BindingFailure =
+  | MissingInput(key: identity.StableKey)
+  | Rejected(failures: List[ResolveFailure])
+
+public fn ResolutionTable.bind_inputs(
+  mut self, pending: List[identity.DefinitionId], declarations: names.DeclarationTable, packages: visibility.PackageGraph,
+  inputs: core.Program, selected: Map[identity.StableKey, Option[identity.DefinitionId]],
+) -> Result[Unit, BindingFailure]
+  uses Panic
+{
+  var failures: Option[List[ResolveFailure]] = None
+  for id in pending {
+    let entry = mut self.definitions[id]
+    let owner = declarations.read_declaration(id)
+    var errors: Option[List[ResolveDiagnostic]] = None
+    for target in mut entry.resolved.names {
+      let Some(Symbol(reference)) = target else { continue }
+      let key = reference.key()
+      let Some(selection) = selected.get(key) else { return Err(BindingFailure.MissingInput(key)) }
+      let Some(input) = selection else {
+        mut errors.get_or_insert([]).push(reference.unknown(owner.header.module))
+        continue
+      }
+      let Some(definition) = inputs.find(input) else { return Err(BindingFailure.MissingInput(key)) }
+      match reference.bind(owner, packages, definition) {
+        Ok(binding) => {
+          if reference.in_body {
+            mut entry.body_dependencies.insert(input)
+          } else {
+            mut entry.signature_dependencies.insert(input)
+          }
+          target = Some(own binding)
+        }
+        Err(error) => mut errors.get_or_insert([]).push(own error)
+      }
+    }
+    if own errors is Some(diagnostics) {
+      mut failures.get_or_insert([]).push(ResolveFailure(definition_id: id, own diagnostics))
+    }
+  }
+  match own failures {
+    Some(errors) => Err(BindingFailure.Rejected(own errors))
+    None => Ok(Unit)
+  }
 }
