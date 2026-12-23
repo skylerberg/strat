@@ -2,36 +2,133 @@ use core
 use core.identity
 use core.types
 use standard.graph
+use support.language
+use support.number_literal
+use support.source
+use syntax
 use type_checker
+use type_checker.interface_diagnostics as interface
+use type_checker.operators
+use type_checker.parsed
+use type_checker.resolve
+
+internal type Counts(
+  pending: view Map[identity.DefinitionId.Constant, types.ConstantOutcome],
+  loaded: view Map[identity.DefinitionId.Constant, core.Definition.Constant],
+)
+
+fn Counts.read(self, id: identity.DefinitionId.Constant) -> Option[types.ConstantOutcome] {
+  if self.pending.get(id) is Some(value) { return Some(copy value) }
+  let declaration = self.loaded.get(id)?
+  if declaration.header.id != id { return None }
+  if !(declaration.type is Primitive(UInt64)) { return Some(types.ConstantOutcome.InvalidCount(types.CountError.NotUInt64)) }
+  Some(copy declaration.integer)
+}
+
+fn as_count(value: types.ConstantOutcome, origin: source.NodeId) -> Result[UInt64, type_checker.Failure] {
+  if value is Known(number) && number.to_uint64() is Some(count) { return Ok(count) }
+  let error = match value {
+    Known(_) => types.CountError.Arithmetic(types.ArithmeticError.Overflow)
+    InvalidCount(error) => copy error
+    Unevaluated => types.CountError.NotUInt64
+  }
+  Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.CountFailure(origin, own error)))
+}
+
+internal fn literal(written: String, origin: source.NodeId) -> Result[UInt64, type_checker.Failure]
+  uses Panic
+{
+  as_count(types.ConstantOutcome.Known(number_literal.integer_value(written)), origin)
+}
+
+internal fn Counts.named(self, resolved: resolve.Resolved, name: syntax.Node[syntax.Name]) -> Result[UInt64, type_checker.Failure] {
+  let Some(Definition(kind: Constant, definition)) = resolved.find_target(name) else { return Err(type_checker.Failure.MissingInput) }
+  if !(definition is Constant(_)) { return Err(type_checker.Failure.MissingInput) }
+  let Some(value) = self.read(definition) else { return Err(type_checker.Failure.MissingInput) }
+  as_count(value, name.id)
+}
+
+fn Counts.evaluate(
+  self,
+  resolved: resolve.Resolved,
+  expression: syntax.Node[syntax.Expression],
+) -> types.ConstantOutcome
+  uses Panic
+{
+  match expression.syntax {
+    Integer(written) => types.ConstantOutcome.Known(number_literal.integer_value(written))
+    Parenthesized(inner) => self.evaluate(resolved, inner)
+    ValueName(name) | Member(name, ..) => {
+      if resolved.find_target(name) is Some(Definition(kind: Constant, definition)) && definition is Constant(_)
+        && self.read(definition) is Some(value)
+      {
+        return own value
+      }
+      types.ConstantOutcome.Unevaluated
+    }
+    Binary(operator: Operation(operation), left, right) => {
+      let first = self.evaluate(resolved, left)
+      let second = self.evaluate(resolved, right)
+      let Known(left_value) = first else { return own first }
+      let Known(right_value) = second else { return own second }
+      let subject = types.Type.Primitive(language.Primitive.UInt64)
+      let Ok(scalar) = operators.scalar(operation, subject, expression.id) else { return types.ConstantOutcome.Unevaluated }
+      let Some(bits) = types.find_integer_bits(subject) else { return types.ConstantOutcome.Unevaluated }
+      match bits.evaluate_binary(scalar, left_value, right_value) {
+        Ok(value) => types.ConstantOutcome.Known(own value)
+        Err(error) => types.ConstantOutcome.InvalidCount(types.CountError.Arithmetic(own error))
+      }
+    }
+    Call(..) => types.ConstantOutcome.InvalidCount(types.CountError.ComputedByCall)
+    _ => types.ConstantOutcome.Unevaluated
+  }
+}
 
 internal fn evaluate(
-  constants: mut Map[identity.DefinitionId.Constant, core.Definition.Constant],
+  pending: Set[identity.DefinitionId],
+  files: parsed.Files,
+  resolutions: resolve.ResolutionTable,
   loaded: Map[identity.DefinitionId.Constant, core.Definition.Constant],
   selections: mut Map[identity.DefinitionId, type_checker.Selections],
-) uses Panic, RunForever {
-  var aliases: Map[identity.DefinitionId.Constant, identity.DefinitionId.Constant] = [:]
-  for id, declaration in constants {
-    if declaration.value.kind is Read((root: Static(value: Constant(target), ..), projections))
-      && projections.is_empty() && (declaration.type is Integer || types.find_integer_bits(declaration.type) is Some(_))
+) -> Map[identity.DefinitionId.Constant, types.ConstantOutcome]
+  uses Panic, RunForever
+{
+  var counts: Map[identity.DefinitionId.Constant, types.ConstantOutcome] = [:]
+  var dependencies: Map[identity.DefinitionId.Constant, List[identity.DefinitionId.Constant]] = [:]
+  for id in pending {
+    if !(id is Constant(_)) { continue }
+    let Some((syntax: Constant(type, ..), ..)) = files.find_definition(id) else { continue }
+    let Some(resolution) = resolutions.find(id) else { continue }
+    if !(type.syntax is PathType(path)
+      && resolution.resolved.find_target(path.syntax.path.last) is Some(Definition(kind: Type, definition))
+      && identity.find_builtin_type(definition.stable_key()) is Some(UInt64))
     {
-      mut aliases.insert(id, target)
-      mut selections[id].signature.insert(target)
+      mut counts.insert(id, types.ConstantOutcome.InvalidCount(types.CountError.NotUInt64))
+      continue
     }
+    var operands: List[identity.DefinitionId.Constant] = []
+    for reference in resolution.selections.body {
+      if reference is Constant(_) {
+        mut selections[id].signature.insert(reference)
+        if pending.contains(reference) { mut operands.push(reference) }
+      }
+    }
+    mut dependencies.insert(id, own operands)
   }
-  let roots = aliases.map(fn(entry) { entry.key })
+  let roots = dependencies.map(fn(entry) { entry.key })
   for component in graph.strongly_connected_components(roots, fn(id) {
-    if aliases.get(id) is Some(target) && aliases.contains(target) { [target] } else { [] }
+    dependencies[id].filter(fn(reference) { dependencies.contains(reference) })
   }) {
     for id in component {
-      let target = aliases[id]
-      let outcome = if component.length() > 1 || id == target {
-        types.ConstantOutcome.InvalidCount(types.CountError.ComputedFromItself)
-      } else if constants.get(target) is Some(declaration) {
-        copy declaration.integer
-      } else {
-        copy loaded[target].integer
+      if component.length() > 1 || dependencies[id].contains(id) {
+        mut counts.insert(id, types.ConstantOutcome.InvalidCount(types.CountError.ComputedFromItself))
+        continue
       }
-      constants[id].integer = own outcome
+      let Some((syntax: Constant(value, ..), ..)) = files.find_definition(id) else { continue }
+      let Some(resolution) = resolutions.find(id) else { continue }
+      let outcome = Counts(pending: counts, loaded).evaluate(resolution.resolved, value)
+      mut counts.insert(id, own outcome)
     }
   }
+  own counts
 }
