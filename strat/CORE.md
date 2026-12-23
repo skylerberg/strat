@@ -125,11 +125,18 @@ Keep the call's result sources. Borrowing argument storage can extend
 the lifetime of the temporary itself. A result that carries views from
 the argument's contents can instead depend on their owners.
 
-Should a temporary become a place root wherever an expression needs
-storage? In [a slice of a temporary field](../integration-tests/ownership/a_let_binds_a_range_of_a_field_of_a_temporary_as_a_view.strat),
+A place starts at a local, a constant or a temporary expression.
+In [a slice of a temporary field](../integration-tests/ownership/a_let_binds_a_range_of_a_field_of_a_temporary_as_a_view.strat),
 `make_inventory().items[0..]` evaluates the call once. The slice keeps
-the inventory alive through the binding's use. A temporary root would
-identify that owner without introducing a synthetic local in Core.
+the inventory alive through the binding's use. The temporary root
+identifies that owner. MIR introduces a local when it needs one.
+
+Static storage needs a precise representation. A [string literal](../integration-tests/ownership/cursors/cursor_can_view_static_string_literal.strat)
+can supply a static view. The [empty list case](../integration-tests/ownership/views/returning_a_non_empty_list_literal_escapes_while_empty_list_literals_stay_static.strat)
+also permits a static view. A nonempty list built at runtime has a
+different lifetime. Should the constant root cover both named constants
+and static literals? Preserve declaration identity for named constants
+so dependency collection can distinguish the two.
 
 ### Functions
 
