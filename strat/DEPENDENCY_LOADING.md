@@ -205,12 +205,24 @@ and that the callback satisfies its effect and contract requirements.
 
 ### Callback capabilities
 
-A callback's required capabilities must be a subset of the capabilities
-allowed by its function type. When several callbacks share a capability
-parameter, [call inference](type_checker/infer.strat) currently unions
-their requirements. Can the solver use the same directional constraints
-to infer the smallest permitted set and check it against the caller's
-available capabilities?
+Capability assignability is set inclusion. Infer the least set satisfying
+all constraints on each fresh capability parameter. When two callbacks
+share `uses generic Granted` and require `Panic` and `Clock` respectively,
+infer both capabilities for `Granted`. A pure callback adds no requirements.
+
+Subtract capabilities explicitly allowed by each callback type before
+combining its requirements with those of other callbacks. For example,
+if a callback allows `RunForever` and `generic Granted`, a callback
+requiring only `RunForever` contributes nothing to `Granted`. Check
+the instantiated callee's requirements at the call site. A [returned
+function](../integration-tests/capabilities/capability_params/returned_only_capability_parameter_not_required_at_call_site.strat)
+can require additional capabilities when invoked.
+
+What if a single callback allows two fresh capability parameters and
+neither is constrained elsewhere? A requirement for `Panic` could be
+assigned to either parameter. There is no least pair. Separate callbacks
+with distinct parameters, as in [heap operations](../standard/collections.strat),
+do not create this ambiguity.
 
 ### What one SQLite statement can do
 
