@@ -39,7 +39,7 @@ fn Traversal.follow(
   mut self, callee: identity.DefinitionId,
   arguments: List[types.Argument], expanding: List[identity.DefinitionId],
 ) {
-  if identity.find_intrinsic_operation(callee.stable_key()) is Some(_) { return }
+  if callee is Function(key) && identity.find_intrinsic_operation(key) is Some(_) { return }
   if !arguments.any(fn(argument) { argument is Type(value, ..) && !(value is Parameter(_)) }) { return }
   let instance = specialization.Instance(definition: callee, arguments: copy arguments)
   mut self.pending.push(Pending(own instance, expanding: copy expanding))
@@ -62,52 +62,74 @@ fn Traversal.forward(
   }
 }
 
-fn direct_call(definitions: core.Program, node: walk.Part) -> Option[specialization.Instance]
+fn direct_call(definitions: core.Program, node: walk.Part) -> Result[Option[specialization.Instance], identity.DefinitionId]
   uses Panic
 {
-  match node {
+  let target = match node {
     Callee(callee: Direct(target, substitution), ..) => Some(specialization.Instance(definition: target, arguments: copy substitution))
     Expression((kind: FunctionValue(target, substitution), ..)) =>
       Some(specialization.Instance(definition: target, arguments: copy substitution))
     Method(method, ..) => Some(specialization.Instance(definition: method.target, arguments: copy method.substitution))
     Expression((kind: CheckedConstruct(target, ..), ..)) => {
-      let Predicate(definition, substitution, ..) = type_properties.invariant_check(definitions, target) else { return None }
+      if target is Named(applied) | Variants(applied, ..) {
+        let _ = definitions.require(applied.definition)?
+      }
+      let Predicate(definition, substitution, ..) = type_properties.invariant_check(definitions, target) else { return Ok(None) }
       Some(specialization.Instance(definition, arguments: own substitution))
     }
     _ => None
   }
+  Ok(own target)
 }
 
-fn structural_calls(definitions: core.Program, node: walk.Part) -> List[operations.Target]
+fn structural_calls(definitions: core.Program, node: walk.Part) -> Result[List[operations.Target], identity.DefinitionId]
   uses Panic, RunForever
 {
-  let Expression(expression) = node else { return [] }
+  let Expression(expression) = node else { return Ok([]) }
   match expression.kind {
     Compare(operator, subject, ..) => match operations.comparison(subject, operator) {
       Some(operation) => operations.calls(definitions, operation, subject)
-      None => []
+      None => Ok([])
     }
     ThreeWayCompare(subject, ..) => operations.calls(definitions, language.StructuralOperation.Ordered, subject)
     Hash(subject, ..) => operations.calls(definitions, language.StructuralOperation.Hash, subject)
     Encode(subject, ..) => operations.calls(definitions, language.StructuralOperation.Encode, subject)
-    _ => []
+    _ => Ok([])
   }
 }
 
-fn Traversal.visit(mut self, definitions: core.Program, caller: Pending, node: walk.Part)
+fn walk_calls(
+  definitions: core.Program, reach: walk.Reach, definition: core.Definition,
+  visit: (fn(walk.Part, Option[specialization.Instance]) -> Result[Unit, identity.DefinitionId] uses generic Granted modifies captures),
+) -> Result[Unit, identity.DefinitionId]
+  uses Panic, generic Granted
+{
+  var status: Result[Unit, identity.DefinitionId] = Ok(Unit)
+  walk.walk_definition(reach, fn(node) modifies status, visit {
+    if status is Ok(_) {
+      status = match direct_call(definitions, node) {
+        Ok(target) => visit(node, target)
+        Err(id) => Err(id)
+      }
+    }
+  }, definition)
+  status
+}
+
+fn Traversal.visit(mut self, definitions: core.Program, caller: Pending, node: walk.Part, direct: Option[specialization.Instance]) -> Result[Unit, identity.DefinitionId]
   uses Panic, RunForever
 {
-  if direct_call(definitions, node) is Some(call) {
+  if direct is Some(call) {
     mut self.forward(caller, call.definition, call.arguments)
-    return
+    return Ok(Unit)
   }
-  for target in structural_calls(definitions, node) {
+  for target in structural_calls(definitions, node)? {
     match target {
       Function(callee, substitution) => mut self.forward(caller, callee, substitution)
       Parameter(operation, subject) => {
         let concrete = types.substitute(caller.instance.arguments, subject)
         if concrete is Parameter(_) { continue }
-        for actual in operations.calls(definitions, operation, concrete) {
+        for actual in operations.calls(definitions, operation, concrete)? {
           if actual is Function(callee, substitution) {
             mut self.follow(callee, substitution, caller.expanding)
             mut self.algorithms.push(copy actual)
@@ -116,6 +138,7 @@ fn Traversal.visit(mut self, definitions: core.Program, caller: Pending, node: w
       }
     }
   }
+  Ok(Unit)
 }
 
 public type Algorithms(callees: List[operations.Target.Function], bodies: List[identity.DefinitionId])
@@ -123,20 +146,24 @@ public type Algorithms(callees: List[operations.Target.Function], bodies: List[i
 public fn collect_algorithms(
   definitions: core.Program, reach: walk.Reach,
   callee: identity.DefinitionId, arguments: List[types.Argument],
-) -> Algorithms
+) -> Result[Algorithms, identity.DefinitionId]
   uses Panic, RunForever
 {
   var traversal = Traversal(pending: [], algorithms: [])
   mut traversal.follow(callee, arguments, expanding: [])
+  if traversal.pending.is_empty() && !arguments.is_empty() {
+    let _ = definitions.require(callee)?
+  }
   var visited: Set[specialization.Instance] = []
   while mut traversal.pending.try_pop() is Some(caller) {
     if !mut visited.insert_new(copy caller.instance) { continue }
-    let definition = definitions.find(caller.instance.definition).expect("Missing generic definition")
-    let visit = fn(node: walk.Part) modifies traversal { mut traversal.visit(definitions, caller, node) }
-    walk.walk_definition(reach, visit, definition)
+    let definition = definitions.require(caller.instance.definition)?
+    walk_calls(definitions, reach, definition, fn(node, direct) modifies traversal {
+      mut traversal.visit(definitions, caller, node, direct)
+    })?
   }
   let bodies = visited.map(fn(instance) { instance.definition }).distinct()
-  Algorithms(callees: own traversal.algorithms, own bodies)
+  Ok(Algorithms(callees: own traversal.algorithms, own bodies))
 }
 
 fn InstantiationCollector.record_instantiation(mut self, target: identity.DefinitionId, instantiation: List[types.Argument]) {
@@ -149,37 +176,35 @@ fn InstantiationCollector.record_instantiation(mut self, target: identity.Defini
 
 fn InstantiationCollector.record_call(
   mut self, definitions: core.Program, target: identity.DefinitionId, arguments: List[types.Argument],
-)
+) -> Result[Unit, identity.DefinitionId]
   uses Panic, RunForever
 {
   mut self.record_instantiation(target, arguments)
-  for algorithm in collect_algorithms(definitions, walk.Reach.Everything, target, arguments).callees {
+  let algorithms = collect_algorithms(definitions, walk.Reach.Everything, target, arguments)?
+  for algorithm in algorithms.callees {
     mut self.record_instantiation(algorithm.callee, algorithm.substitution)
   }
-}
-
-fn InstantiationCollector.visit(mut self, definitions: core.Program, node: walk.Part)
-  uses Panic, RunForever
-{
-  if direct_call(definitions, node) is Some(call) {
-    mut self.record_call(definitions, call.definition, call.arguments)
-    return
-  }
-  for target in structural_calls(definitions, node) {
-    if target is Function(callee, substitution) { mut self.record_call(definitions, callee, substitution) }
-  }
+  Ok(Unit)
 }
 
 public fn extract_edges(
   definitions: core.Program,
   definition: core.Definition,
-) -> List[Edge]
+) -> Result[List[Edge], identity.DefinitionId]
   uses Panic, RunForever
 {
   var collector = InstantiationCollector(owner: definition.id(), instantiations: [])
-  walk.walk_definition(walk.Reach.Everything, fn(node) modifies collector { mut collector.visit(definitions, node) }, definition)
+  walk_calls(definitions, walk.Reach.Everything, definition, fn(node, direct) modifies collector {
+    if direct is Some(call) {
+      return mut collector.record_call(definitions, call.definition, call.arguments)
+    }
+    for target in structural_calls(definitions, node)? {
+      if target is Function(callee, substitution) { mut collector.record_call(definitions, callee, substitution)? }
+    }
+    Ok(Unit)
+  })?
   mut collector.instantiations.sort_unique()
-  own collector.instantiations
+  Ok(own collector.instantiations)
 }
 
 public fn find_growing_cycles(
