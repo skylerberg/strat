@@ -420,11 +420,12 @@ Preserve the dependency on parameter names so a rename rechecks
 labeled calls even when the function type stays the same. Keep the
 receiver and call origin available independently of argument labels.
 
-Should constructor fields and field patterns also omit written labels
-and shorthand? A record accepts fields in any order and evaluates them
-in source order. Keeping the resolved field index on each initializer
-preserves the destination without reordering expressions. A pattern
-keeps the selected field index and the bindings it introduces.
+Remove `ArgumentBinding` from constructor fields and field patterns too.
+Keep labels and shorthand in syntax. Store initializers in source order
+with their resolved field indices. In `Rectangle(height: f(), width: g())`,
+evaluate `f` before `g` even if the declaration lists `width` first.
+Each field pattern retains its field index and nested pattern, including
+any local bindings.
 
 ### Call effects
 
