@@ -8,11 +8,11 @@ use standard.files
 use standard.numbers.integers
 use standard.sqlite
 use support.format
+use support.language
 
 let create_batch_tables_sql: String =
   """
   CREATE TEMP TABLE affected_declaration (
-    invalidates_lowered INTEGER NOT NULL DEFAULT 0,
     invalid INTEGER NOT NULL DEFAULT 0,
     clears_proof INTEGER NOT NULL DEFAULT 1,
     package_id INTEGER NOT NULL,
@@ -136,7 +136,7 @@ internal let reaches_changed_by_run_sql: String =
 internal let non_aborting_closure_dependents_sql: String =
   dependents_through_sql(targets: "reaches_by_run", kinds: [schema.DependencyKind.NonAbortingClosure])
 
-internal let select_proof_dependents_sql: String =
+internal let invalidate_proof_inputs_sql: String =
   """
   WITH RECURSIVE
     ${changed_package_ctes_sql},
@@ -150,7 +150,7 @@ internal let select_proof_dependents_sql: String =
         AND edge.dependent_package_id = pd.package_id
       WHERE edge.input_kind = ${schema.DependencyKind.Reference.code()}
     ),
-    inputs(package_id, def_id, kind, invalidates_lowered) AS (
+    inputs(package_id, def_id, kind, discard_code) AS (
       SELECT package_id, def_id, ${schema.DependencyKind.Contract.code()}, 0 FROM temp.changed_declaration WHERE contract_changed
       UNION ALL
       SELECT package_id, def_id, ${schema.DependencyKind.Body.code()}, body_changed FROM temp.changed_declaration
@@ -158,24 +158,32 @@ internal let select_proof_dependents_sql: String =
       SELECT package_id, def_id, ${schema.DependencyKind.ReferenceClosure.code()}, 1 FROM affected WHERE body_changed
       UNION ALL
       SELECT package_id, def_id, ${schema.DependencyKind.Cost.code()}, 0 FROM affected WHERE cost_changed
+    ),
+    invalidated(package_id, def_id, discard_code) AS (
+      SELECT package_id, def_id, body_changed FROM temp.changed_declaration
+      UNION ALL
+      SELECT edge.dependent_package_id, edge.dependent_def_id, inputs.discard_code
+      FROM inputs
+      CROSS JOIN package_dependent pd ON pd.source_package_id = inputs.package_id
+      CROSS JOIN reverse_dependency edge
+        ON edge.target_def_id = inputs.def_id
+        AND edge.dependent_package_id = pd.package_id AND edge.input_kind = inputs.kind
     )
-  INSERT INTO temp.affected_declaration (package_id, def_id, invalidates_lowered)
-  SELECT edge.dependent_package_id, edge.dependent_def_id, MAX(inputs.invalidates_lowered)
-  FROM inputs
-  CROSS JOIN package_dependent pd ON pd.source_package_id = inputs.package_id
-  CROSS JOIN reverse_dependency edge
-    ON edge.target_def_id = inputs.def_id
-    AND edge.dependent_package_id = pd.package_id AND edge.input_kind = inputs.kind
-  GROUP BY edge.dependent_package_id, edge.dependent_def_id
+  UPDATE declaration AS d SET proof_id = NULL, needs_proof = 1,
+    code_revision = CASE WHEN NOT changes.discard_code THEN d.code_revision END
+  FROM (
+    SELECT package_id, def_id, MAX(discard_code) AS discard_code FROM invalidated GROUP BY package_id, def_id
+  ) changes
+  WHERE d.package_id = changes.package_id AND d.def_id = changes.def_id
   """
 
-internal let select_run_dependents_sql: String =
+internal let invalidate_run_dependents_sql: String =
   """
   WITH RECURSIVE
     ${changed_package_ctes_sql},
     ${reaches_changed_by_run_sql}
-  INSERT OR IGNORE INTO temp.affected_declaration (package_id, def_id)
-  ${non_aborting_closure_dependents_sql}
+  UPDATE declaration SET proof_id = NULL, needs_proof = 1
+  WHERE (package_id, def_id) IN (${non_aborting_closure_dependents_sql})
   """
 
 internal fn invalidate_signatures_sql(seeds: String) -> String {
@@ -225,20 +233,6 @@ internal fn strings_value(strings: List[String]) -> sqlite.Value {
     mut rows.end_row()
   }
   own rows.argument()
-}
-
-internal fn remove_edges_of_changed(kind: schema.DependencyKind) -> Result[Unit, sqlite.Error]
-  uses statements.Sql
-  cost calls(statements.Sql) <= 1
-{
-  let _ = statements.Sql.execute(
-    """
-    DELETE FROM declaration_dependency WHERE input_kind = ${kind.code()}
-      AND (dependent_package_id, dependent_def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration)
-    """,
-    [],
-  )?
-  Ok(Unit)
 }
 
 let expected_dependencies_sql: String =
@@ -899,7 +893,14 @@ internal let evaluations_sql: String = selected_blobs_sql(
   condition: "AND d.analysis_status = 0 AND stored.is_checked = 1 AND stored.evaluations IS NOT NULL",
 )
 
-internal let definitions_sql: String = selected_blobs_sql("core", "stored.definition", "AND d.invalid = 0")
+internal let package_definitions_sql: String =
+  """
+  SELECT d.def_id, stored.definition
+  FROM (SELECT DISTINCT c0 AS id FROM strat_rows(?1)) active
+  CROSS JOIN declaration d ON d.package_id = active.id
+  CROSS JOIN core_result stored ON stored.id = d.core_id
+  WHERE d.invalid = 0
+  """
 
 internal let instantiations_sql: String = selected_blobs_sql(
   "analysis", "stored.instantiations",
@@ -930,10 +931,6 @@ internal fn load_blobs(
   }
   statements.Sql.blobs(sql, [definition_ids_value(ids), package_ids_value(package_ids)])
 }
-
-internal let declaration_sources_sql: String = selected_blobs_sql(
-  "core", "stored.definition, d.kind", condition: "AND d.file_id NOT IN (SELECT c0 FROM strat_rows(?3))",
-)
 
 internal let stamps_sql: String =
   """
@@ -983,10 +980,6 @@ internal fn delete_workspace_packages(compiler_version: String, workspace_root: 
   statements.Sql.execute("DELETE FROM package WHERE ${workspace}", arguments)
 }
 
-internal fn read_module(row: sqlite.Row) -> Result[(UInt64, String, identity.FileId), sqlite.Error] {
-  Ok((schema.row_uint64(row, column: 0)?, schema.row_text(row, column: 1)?, schema.row_file_id(row, column: 2)?))
-}
-
 internal fn read_file_metadata(row: sqlite.Row) -> Result[database_module.FileMetaRow, sqlite.Error] {
   let file_id = schema.row_file_id(row, column: 0)?
   let path = schema.row_text(row, column: 1)?
@@ -1002,15 +995,20 @@ internal let importers_sql: String =
     AND f.package_id IN (SELECT c0 FROM strat_rows(?2))
   """
 
+internal let entry_ids_sql: String =
+  """
+  WITH active(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?1))
+  SELECT def_id FROM declaration
+  WHERE package_id IN active AND kind = ${schema.definition_kind_code(language.DefinitionKind.Test)}
+  UNION
+  SELECT def_id FROM declaration
+  WHERE package_id IN active AND def_id IN (SELECT c0 FROM strat_rows(?2))
+  """
+
 let declaration_requirement: String =
   "edge.input_kind BETWEEN ${schema.DependencyKind.Interface.code()} AND ${schema.DependencyKind.BodyReference.code()}"
 
-internal fn declaration_closure_sql(includes_body_edges: Bool) -> String {
-  let edge_filter = if includes_body_edges {
-    copy declaration_requirement
-  } else {
-    "edge.input_kind = ${schema.DependencyKind.Interface.code()}"
-  }
+internal let declaration_closure_sql: String =
   """
   WITH RECURSIVE active(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?1)),
   reached(def_id) AS (
@@ -1021,28 +1019,7 @@ internal fn declaration_closure_sql(includes_body_edges: Bool) -> String {
     CROSS JOIN active
     CROSS JOIN declaration_dependency edge
       ON edge.dependent_package_id = active.id AND edge.dependent_def_id = reached.def_id
-    WHERE ${edge_filter} AND edge.target_def_id NOT IN (SELECT c0 FROM strat_rows(?3))
-  )
-  SELECT def_id FROM reached ORDER BY def_id
-  """
-}
-
-internal let body_requirements_sql: String =
-  """
-  WITH RECURSIVE active(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?1)),
-  reached(def_id) AS (
-    SELECT c0 FROM strat_rows(?2)
-    UNION
-    SELECT edge.target_def_id
-    FROM strat_rows(?2) CROSS JOIN active
-    CROSS JOIN declaration_dependency edge ON edge.dependent_package_id = active.id AND edge.dependent_def_id = c0
     WHERE ${declaration_requirement}
-    UNION
-    SELECT edge.target_def_id
-    FROM reached CROSS JOIN active
-    CROSS JOIN declaration_dependency edge
-      ON edge.dependent_package_id = active.id AND edge.dependent_def_id = reached.def_id
-    WHERE edge.input_kind = ${schema.DependencyKind.Interface.code()}
   )
   SELECT def_id FROM reached ORDER BY def_id
   """

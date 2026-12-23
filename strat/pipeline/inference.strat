@@ -1,12 +1,10 @@
 use core.identity
 use core.program
-use database
 use declarations.names
 use pipeline
-use pipeline.declaration_database
-use pipeline.frontend_database
 use support.path
 use type_checker.checking
+use type_checker.elaborator
 use type_checker.grant_check
 use type_checker.infer
 use type_checker.inference_diagnostics
@@ -17,18 +15,15 @@ use type_checker.visibility
 use workspace
 
 internal fn check_bodies(
-  store: mut database.Store,
-  prefetched: mut Map[identity.DefinitionId, database.StageBlob],
-  session: workspace.DatabaseSession,
-  interfaces: mut interface_table.Interfaces,
-  checked: mut Map[identity.DefinitionId, Set[identity.DefinitionId]],
+  interfaces: interface_table.Interfaces,
+  monitor_dependencies: mut Map[identity.DefinitionId, Set[identity.DefinitionId]],
   grants: checking.Grants,
   package_graph: visibility.PackageGraph,
   file_table: parsed.Files,
-  declaration_table: mut names.DeclarationTable,
+  declaration_table: names.DeclarationTable,
   resolutions: resolve.ResolutionTable,
   definitions: mut program.Program,
-  definition_ids: List[identity.DefinitionId],
+  pending: List[view elaborator.PendingDefinition],
   report_progress: (fn(workspace.Progress) uses generic Granted),
 ) -> Result[Unit, pipeline.Failure]
   uses Panic, RunForever, generic Granted
@@ -36,84 +31,55 @@ internal fn check_bodies(
   var failed: List[identity.DefinitionId] = []
   var reported: List[workspace.Reported] = []
   var scopes: Map[(path.Package, Bool), Set[path.Package]] = [:]
-  for index, id in definition_ids.enumerate() {
-    report_progress(workspace.Progress.Step(activity: "checking bodies", completed: index, total: definition_ids.length(), stored: None))
-    if checked.contains(id) { continue }
-    while true {
-      let declaration = declaration_table.read_declaration(id)
-      let package = declaration.module_path.package
-      let key = (copy package, declaration.test_only)
-      if !scopes.contains(key) {
-        let packages = visibility.list_visible_packages(package_graph, package)
-        var visible: Set[path.Package] = Set.with_capacity(packages.length())
-        for visible_package in own packages {
-          if declaration.test_only || !package_graph.is_test_dependency(package, visible_package) {
-            mut visible.insert(own visible_package)
-          }
+  for index, annotations in pending.enumerate() {
+    let id = annotations.definition_id
+    report_progress(workspace.Progress.Step(activity: "checking bodies", completed: index, total: pending.length(), stored: None))
+    let declaration = declaration_table.read_declaration(id)
+    let package = declaration.module_path.package
+    let key = (copy package, declaration.test_only)
+    if !scopes.contains(key) {
+      let packages = visibility.list_visible_packages(package_graph, package)
+      var visible: Set[path.Package] = Set.with_capacity(packages.length())
+      for visible_package in own packages {
+        if declaration.test_only || !package_graph.is_test_dependency(package, visible_package) {
+          mut visible.insert(own visible_package)
         }
-        mut scopes.insert(copy key, own visible)
       }
-      let diagnostics = match infer.infer(interfaces.annotations[id], declaration_table, interfaces, file_table, resolutions.read_resolved(id), declaration, scopes[key]) {
-        Err(Diagnostics(errors)) => own errors
-        Err(MissingInputs(members, interfaces: missing_interfaces)) => {
-          let lookups = members.map(fn(id) { id })
-          if declaration_database.load_stored_declarations(
-            mut store, mut prefetched, session, mut declaration_table, lookups, replaced: [],
-          ) is Err(error) { return Err(pipeline.Failure.Store(own error)) }
-          var requested = own missing_interfaces
-          for member in lookups {
-            if declaration_table.is_declared(member) {
-              mut requested.insert(member)
-            } else {
-              mut declaration_table.members.absent.insert(member)
-            }
-          }
-          let dependencies = requested.map(fn(id) { id })
-          if frontend_database.load_dependency_definitions(
-            mut store, mut prefetched, session, mut declaration_table, dependencies, checking_ids: [], mut definitions, mut interfaces,
-          ) is Err(error) {
-            return Err(pipeline.Failure.Store(own error))
-          }
-          for id in dependencies {
-            if !interfaces.entries.contains(id) {
-              return Err(pipeline.Failure.Store(database.corrupt_row_error("Missing interface for resolved declaration")))
-            }
-          }
-          continue
-        }
-        Ok(inferred) => {
-          let requirements = grant_check.list_body_grant_requirements(
-            read_provider: fn(provider_id) {
-              let provider = interfaces.read_provider(provider_id)
-              (copy provider.for_type, copy provider.uses)
-            },
-            read_signature_uses: fn(callee_id) { interfaces.read_signature(callee_id).uses },
-            declaration_table,
-            id,
-            inferred.definition,
-          )
-          match checking.check_grants(grants, declaration_table, declaration, requirements) {
-            Ok(_) => {
-              if failed.is_empty() {
-                program.insert(mut definitions, own inferred.definition)
-                mut checked.insert(id, own inferred.monitor_dependencies)
+      mut scopes.insert(copy key, own visible)
+    }
+    let diagnostics = match infer.infer(annotations, declaration_table, interfaces, file_table, resolutions.read_resolved(id), declaration, scopes[key]) {
+      Err(errors) => own errors
+      Ok(inferred) => {
+        let requirements = grant_check.list_body_grant_requirements(
+          read_provider: fn(provider_id) {
+            let provider = interfaces.read_provider(provider_id)
+            (copy provider.for_type, copy provider.uses)
+          },
+          read_signature_uses: fn(callee_id) { interfaces.read_signature(callee_id).uses },
+          declaration_table,
+          id,
+          inferred.definition,
+        )
+        match checking.check_grants(grants, declaration_table, declaration, requirements) {
+          Ok(_) => {
+            if failed.is_empty() {
+              program.insert(mut definitions, own inferred.definition)
+              if !inferred.monitor_dependencies.is_empty() {
+                mut monitor_dependencies.insert(id, own inferred.monitor_dependencies)
               }
-              break
             }
-            Err(errors) => own errors
+            continue
           }
+          Err(errors) => own errors
         }
       }
-      mut failed.push(id)
-      for description in inference_diagnostics.describe_unique(declaration_table, diagnostics) {
-        mut reported.push(workspace.render_report(file_table.sources, id, description, pass: workspace.Pass.Inference))
-      }
-      break
+    }
+    mut failed.push(id)
+    for description in inference_diagnostics.describe_unique(declaration_table, diagnostics) {
+      mut reported.push(workspace.render_report(file_table.sources, id, description, pass: workspace.Pass.Inference))
     }
   }
-  if !definition_ids.is_empty() {
-    report_progress(workspace.Progress.Step(activity: "checking bodies", completed: definition_ids.length(), total: definition_ids.length(), stored: None))
-  }
+  report_progress(workspace.Progress.Step(activity: "checking bodies", completed: pending.length(), total: pending.length(), stored: None))
   if !failed.is_empty() {
     report_progress(workspace.Progress.StageEnded)
     return Err(pipeline.Failure.Rejected(errors: workspace.render_errors(file_table.sources, own reported), definitions: own failed))

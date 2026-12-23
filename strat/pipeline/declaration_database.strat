@@ -1,43 +1,24 @@
+use core
 use core.identity
+use core.program
 use database
 use declarations.names
 use standard.sqlite
-use support.grant
+use support.language
 use support.path
-use type_checker.checking
 use type_checker.resolve
-use type_checker.visibility
 use workspace
 
 fn parse_package_module_path(package: path.Package, module_name: String) -> Option[path.ModulePath] {
-  let Some(parts) = path.parse_names(module_name) else {
-    return None
-  }
-  let prefix_length = package.parts.length()
-  if parts.length() < prefix_length {
-    return None
-  }
-  for index in 0..prefix_length {
-    if parts[index] != package.parts[index] {
-      return None
-    }
-  }
-  var modules: List[String] = List.with_capacity(parts.length() - prefix_length)
-  for index in prefix_length..parts.length() {
-    mut modules.push(copy parts[index])
-  }
-  Some(path.ModulePath(package: copy package, modules: own modules))
+  path.split_module(path.parse_names(module_name)?, fn(candidate) { candidate == package })
 }
 
 internal fn install_stored_package_modules(
   package: path.Package,
-  modules: List[(String, identity.FileId)],
-  stored_files: mut Set[identity.FileId],
+  modules: List[String],
   symbol_table: mut resolve.SymbolTable,
 ) -> Result[Unit, sqlite.Error] {
-  for entry in modules {
-    let module_name, file_id = entry
-    mut stored_files.insert(file_id)
+  for module_name in modules {
     match parse_package_module_path(package, module_name) {
       Some(module_path) => mut symbol_table.add_module(own module_path)
       None => return Err(database.corrupt_row_error(
@@ -48,107 +29,40 @@ internal fn install_stored_package_modules(
   Ok(Unit)
 }
 
-fn insert_stored_symbol_entry(
-  symbol_table: mut resolve.SymbolTable,
-  header: names.Header,
+fn install_symbol(
+  symbols: mut resolve.SymbolTable,
+  declaration: core.Declaration,
+  kind: language.DefinitionKind,
 ) {
-  let declaration = header.declaration
-  if declaration.container() is Some(_) || names.is_duplicate(declaration) {
-    return
+  let Top(module_path, name) = declaration.item_path else { return }
+  let Some(named_kind) = names.find_named_kind(kind) else { return }
+  let entry = resolve.Entry(name: copy name, kind: named_kind, visibility: declaration.visibility)
+  if symbols.find_entry(module_path, name) is None {
+    mut symbols.insert_entry(module_path, name, copy entry)
   }
-  let Some(named_kind) = names.find_named_kind(header.kind) else {
-    return
-  }
-  if declaration.item_path is Top(module_path, name) {
-    let entry = resolve.Entry(
-      name: copy name,
-      kind: named_kind,
-      visibility: declaration.visibility,
-    )
-    if symbol_table.find_entry(module_path, name) is None {
-      mut symbol_table.insert_entry(module_path, name, copy entry)
-    }
-    for member in declaration.variants {
-      let alias = entry.variant(member)
-      mut symbol_table.insert_entry(module_path, alias.name, copy alias)
-    }
+  for member in declaration.variants {
+    let alias = entry.variant(member)
+    mut symbols.insert_entry(module_path, alias.name, copy alias)
   }
 }
 
-internal fn load_stored_declarations(
+internal fn load_package_definitions(
   store: mut database.Store,
-  prefetched: mut Map[identity.DefinitionId, database.StageBlob],
-  session: workspace.DatabaseSession,
+  package_ids: List[UInt64],
+  replaced: Set[identity.FileId],
   declaration_table: mut names.DeclarationTable,
-  definition_ids: List[identity.DefinitionId],
-  replaced: List[identity.FileId],
-) -> Result[Unit, sqlite.Error]
-  uses Panic, RunForever
-{
-  let missing = definition_ids.filter(fn(id) { !declaration_table.has_definition(id) })
-  if missing.is_empty() { return Ok(Unit) }
-  let rows = mut store.load_declaration_sources(session.active_package_ids, missing, replaced)?
-  if rows.is_empty() { return Ok(Unit) }
-  for source in own rows {
-    let row, kind = own source
-    let declaration = workspace.decode_header(row)?
-    let id = names.install_header(mut declaration_table, names.Header(own declaration, kind))
-    mut prefetched.insert(id, own row)
-  }
-  Ok(Unit)
-}
-
-internal fn load_stored_symbols(
-  store: mut database.Store,
-  prefetched: mut Map[identity.DefinitionId, database.StageBlob],
-  session: workspace.DatabaseSession,
   symbol_table: mut resolve.SymbolTable,
-  declaration_table: mut names.DeclarationTable,
-  item_paths: Set[path.ItemPath],
-  replaced: List[identity.FileId],
-) -> Result[Unit, sqlite.Error]
+) -> Result[program.Program, sqlite.Error]
   uses Panic, RunForever
 {
-  var ids: List[identity.DefinitionId] = []
-  for item_path in item_paths {
-    if item_path is Top(module_path, name) && symbol_table.find_entry(module_path, name) is Some(_) { continue }
-    let id = identity.make_definition_id(item_path)
-    if declaration_table.headers.get(id) is Some(header) {
-      insert_stored_symbol_entry(mut symbol_table, header)
-    } else {
-      mut ids.push(id)
+  let definitions = workspace.load_program(mut store, package_ids)?
+  for definition in definitions.definitions.values() {
+    let declaration = definition.declaration()
+    if !replaced.contains(declaration.file) {
+      let kind = names.definition_kind(definition)
+      install_symbol(mut symbol_table, declaration, kind)
+      let _ = names.install_header(mut declaration_table, names.Header(declaration: copy declaration, kind))
     }
   }
-  load_stored_declarations(mut store, mut prefetched, session, mut declaration_table, ids, replaced)?
-  for id in ids {
-    if declaration_table.headers.get(id) is Some(header) {
-      insert_stored_symbol_entry(mut symbol_table, header)
-    }
-  }
-  Ok(Unit)
-}
-
-internal fn grant_paths(
-  package_graph: visibility.PackageGraph,
-  package_grants: List[checking.PackageGrantEntry],
-) -> Set[path.ItemPath] {
-  var item_paths: Set[path.ItemPath] = []
-  for grant_entry in package_grants {
-    let visible = visibility.list_visible_packages(package_graph, grant_entry.package)
-    var capabilities = copy grant_entry.capabilities
-    mut capabilities.append_items(grant_entry.test_capabilities)
-    for capability in capabilities {
-      match capability {
-        Prelude(name) => mut item_paths.insert(
-          path.ItemPath.Top(module_path: grant.prelude_capability_module(), name: copy name),
-        )
-        FullPath(module_path, name) => {
-          if path.split_module(module_path, is_package: fn(candidate) { visible.contains(candidate) }) is Some(resolved_module) {
-            mut item_paths.insert(path.ItemPath.Top(module_path: own resolved_module, name: copy name))
-          }
-        }
-      }
-    }
-  }
-  own item_paths
+  Ok(own definitions)
 }

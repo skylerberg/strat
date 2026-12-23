@@ -309,6 +309,26 @@ internal fn invalidate_users() -> Result[Unit, sqlite.Error]
   Ok(Unit)
 }
 
+internal fn add_core(
+  rows: mut sqlite.Rows,
+  package_id: UInt64,
+  definition_id: identity.DefinitionId,
+  interface_hash: List[UInt8],
+  definition: List[UInt8],
+) {
+  statements.add_key(mut rows, package_id, definition_id)
+  mut rows.blob(interface_hash)
+  mut rows.blob(definition)
+  mut rows.end_row()
+}
+
+internal let insert_core_sql: String =
+  """
+  ${statements.batch_sql(["interface_hash", "definition"])}
+  INSERT INTO declaration_core (package_id, def_id, interface_hash, definition)
+  SELECT package_id, def_id, interface_hash, definition FROM batch
+  """
+
 internal fn persist_core(writes: List[database.CoreWrite]) -> Result[Unit, sqlite.Error]
   uses statements.Sql
   cost calls(statements.Sql) <= 15
@@ -316,13 +336,10 @@ internal fn persist_core(writes: List[database.CoreWrite]) -> Result[Unit, sqlit
   var batch = sqlite.Rows.new()
   var edges = sqlite.Rows.new()
   for entry in writes {
-    statements.add_key(mut batch, entry.package_id, entry.definition_id)
-    mut batch.blob(entry.interface_hash)
-    mut batch.blob(entry.definition)
+    add_core(mut batch, entry.package_id, entry.definition_id, entry.interface_hash, entry.definition)
     for target in entry.references {
       add_dependency(mut edges, entry.package_id, entry.definition_id, schema.DependencyKind.BodyReference, target)
     }
-    mut batch.end_row()
     for target in entry.signature_inputs {
       add_dependency(mut edges, entry.package_id, entry.definition_id, schema.DependencyKind.Interface, target)
     }
@@ -342,12 +359,7 @@ internal fn persist_core(writes: List[database.CoreWrite]) -> Result[Unit, sqlit
     arguments,
   )?
   let _ = statements.Sql.execute(
-    """
-    ${statements.batch_sql(["interface_hash", "definition"])}
-    INSERT INTO declaration_core (package_id, def_id, interface_hash, definition)
-    SELECT package_id, def_id, interface_hash, definition FROM batch
-    JOIN temp.written_declaration USING (package_id, def_id)
-    """,
+    "${insert_core_sql} JOIN temp.written_declaration USING (package_id, def_id)",
     arguments,
   )?
   let _ = statements.Sql.execute(
@@ -376,19 +388,24 @@ internal fn persist_core(writes: List[database.CoreWrite]) -> Result[Unit, sqlit
   clear_writes()
 }
 
-fn invalidate_proofs(selection: String) -> Result[Unit, sqlite.Error]
+fn clear_changed_references(kind: schema.DependencyKind) -> Result[Unit, sqlite.Error]
   uses statements.Sql
   cost calls(statements.Sql) <= 2
 {
-  let _ = statements.Sql.execute(selection, [])?
-  let affected = "(package_id, def_id) IN (SELECT package_id, def_id FROM temp.affected_declaration)"
-  let _ = statements.Sql.execute("UPDATE declaration SET proof_id = NULL, needs_proof = 1 WHERE ${affected}", [])?
+  let _ = statements.Sql.execute(
+    """
+    DELETE FROM declaration_dependency WHERE input_kind = ${kind.code()}
+      AND (dependent_package_id, dependent_def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration)
+    """,
+    [],
+  )?
+  let _ = statements.Sql.execute("DELETE FROM temp.changed_declaration", [])?
   Ok(Unit)
 }
 
 fn persist_run_sites(batch: own sqlite.Rows) -> Result[Unit, sqlite.Error]
   uses statements.Sql
-  cost calls(statements.Sql) <= 7
+  cost calls(statements.Sql) <= 5
 {
   if batch.is_empty() {
     return Ok(Unit)
@@ -413,33 +430,9 @@ fn persist_run_sites(batch: own sqlite.Rows) -> Result[Unit, sqlite.Error]
     arguments,
   )?
   if changed != 0 {
-    invalidate_proofs(store.select_run_dependents_sql)?
-    let _ = statements.Sql.execute("DELETE FROM temp.affected_declaration", [])?
-    store.remove_edges_of_changed(schema.DependencyKind.NonAbortingRun)?
-    let _ = statements.Sql.execute("DELETE FROM temp.changed_declaration", [])?
+    let _ = statements.Sql.execute(store.invalidate_run_dependents_sql, [])?
+    clear_changed_references(schema.DependencyKind.NonAbortingRun)?
   }
-  Ok(Unit)
-}
-
-fn invalidate_proof_inputs() -> Result[Unit, sqlite.Error]
-  uses statements.Sql
-  cost calls(statements.Sql) <= 7
-{
-  invalidate_tests("SELECT package_id, def_id FROM temp.changed_declaration WHERE body_changed", [], positions_only: false)?
-  invalidate_proofs(store.select_proof_dependents_sql)?
-  let _ = statements.Sql.execute(
-    """
-    UPDATE declaration SET code_revision = NULL WHERE (package_id, def_id) IN (
-      SELECT package_id, def_id FROM temp.changed_declaration WHERE body_changed
-      UNION ALL
-      SELECT package_id, def_id FROM temp.affected_declaration WHERE invalidates_lowered
-    )
-    """,
-    [],
-  )?
-  let _ = statements.Sql.execute("DELETE FROM temp.affected_declaration", [])?
-  store.remove_edges_of_changed(schema.DependencyKind.Reference)?
-  let _ = statements.Sql.execute("DELETE FROM temp.changed_declaration", [])?
   Ok(Unit)
 }
 
@@ -498,15 +491,15 @@ internal let insert_analysis_sql: String =
 internal fn persist_analysis(
   writes: List[database.AnalysisWrite],
   ownership_failures: List[database.PackageDeclaration],
-) -> Result[List[database.PackageDeclaration], sqlite.Error]
+) -> Result[Unit, sqlite.Error]
   uses statements.Sql
-  cost calls(statements.Sql) <= 25
+  cost calls(statements.Sql) <= 18
 {
   if !ownership_failures.is_empty() {
     clear_ownership_failures(ownership_failures)?
   }
   if writes.is_empty() {
-    return Ok([])
+    return Ok(Unit)
   }
   var batch = sqlite.Rows.new()
   var run_sites = sqlite.Rows.new()
@@ -535,7 +528,7 @@ internal fn persist_analysis(
     "body_hash", "contract", "ownership_facts", "instantiations", "evaluations", "is_checked", "run_sites_hash",
     "exports_body_cost",
   ])
-  let _ = statements.Sql.execute(
+  let changed = statements.Sql.execute(
     """
     ${core_batch}
     INSERT INTO temp.changed_declaration (package_id, def_id, body_changed, contract_changed, cost_changed)
@@ -548,22 +541,13 @@ internal fn persist_analysis(
     """,
     arguments,
   )?
-  let changed = statements.Sql.declarations(
-    """
-    ${statements.batch_sql(columns: [])}
-    SELECT package_id, def_id FROM batch JOIN temp.changed_declaration USING (package_id, def_id)
-    ORDER BY ordinal
-    """,
-    arguments,
-  )?
   let _ = statements.Sql.execute(insert_analysis_sql, arguments)?
-  if !changed.is_empty() {
+  if changed != 0 {
     let _ = statements.Sql.execute(store.mark_stale_evaluations_sql, [])?
+    invalidate_tests("SELECT package_id, def_id FROM temp.changed_declaration WHERE body_changed", [], positions_only: false)?
+    let _ = statements.Sql.execute(store.invalidate_proof_inputs_sql, [])?
+    clear_changed_references(schema.DependencyKind.Reference)?
   }
-  let _ = statements.Sql.execute(
-    "UPDATE declaration SET proof_id = NULL WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration)",
-    [],
-  )?
   let _ = statements.Sql.execute(
     """
     UPDATE declaration SET analysis_status = invalid, needs_proof = proof_id IS NULL
@@ -571,11 +555,7 @@ internal fn persist_analysis(
     """,
     [],
   )?
-  if !changed.is_empty() {
-    invalidate_proof_inputs()?
-  }
   replace_dependencies([own edges.argument()], [schema.DependencyKind.Evaluation])?
   clear_writes()?
-  persist_run_sites(own run_sites)?
-  Ok(own changed)
+  persist_run_sites(own run_sites)
 }

@@ -69,7 +69,6 @@ internal fn Resolved.find_bracket(self, expression: syntax.Node[syntax.Expressio
 public type ResolvedDefinition(
   signature_dependencies: Set[identity.DefinitionId],
   body_dependencies: Set[identity.DefinitionId],
-  implicit: Set[identity.DefinitionId],
   resolved: Resolved,
   holes: List[Hole],
 )
@@ -150,29 +149,31 @@ fn find_declared_name(
 
 fn resolve_definition(
   file_scope: lookup.FileScope,
+  package_graph: visibility.PackageGraph,
   file_table: parsed.Files,
   declaration: core.Declaration,
-) -> resolution_module.Resolution
+) -> Result[ResolvedDefinition, List[ResolveDiagnostic]]
   uses Panic
 {
   let declaration_table = file_scope.declarations
   let definition = file_table.read_definition(declaration.id)
-  var resolution = resolution_module.Resolution.create(owner: declaration.id, node_count: file_table.sources.read_positions(declaration.id).length())
+  let positions = file_table.sources.read_positions(declaration.id)
+  var resolution = resolution_module.Resolution.create(owner: declaration.id, node_count: positions.length())
   if declaration.capability_method() is Some(method) {
     mut resolution.signature_dependencies.insert(method)
   }
-  walk.walk_definition(
+  var status = walk.walk_definition(
     file_scope,
     mut resolution,
     names.find_original(declaration_table, declaration.id),
     declaration.container(),
     definition,
   )
-  if resolution.failure is None && definition.syntax is MethodDeclaration(signature, ..)
+  if status is Ok(_) && definition.syntax is MethodDeclaration(signature, ..)
     && signature.name is MemberName(head, name)
     && resolution.names.get(head.syntax.path.last.id.number()) is Some(Some(Definition(..)))
   {
-    mut resolution.report(ResolveDiagnostic.MissingMethodBody(name: name.id, written: copy name.syntax.text))
+    status = Err([ResolveDiagnostic.MissingMethodBody(name: name.id, written: copy name.syntax.text)])
   }
   if
     declaration.item_path is Top(name, ..)
@@ -180,9 +181,7 @@ fn resolve_definition(
       && !find_prelude_type(name).contains(declaration.module_path)
       && find_declared_name(definition) is Some(declared)
   {
-    mut resolution.report(
-      ResolveDiagnostic.PreludeDefinition(name: declared.id, written: copy name),
-    )
+    status = checking.combine(own status, Err([ResolveDiagnostic.PreludeDefinition(name: declared.id, written: copy name)]))
   }
   if names.is_duplicate(declaration) && declaration.item_path.is_resolved() {
     let first = match names.find_id(declaration_table, declaration.item_path) {
@@ -200,15 +199,34 @@ fn resolve_definition(
       Test(name, ..) => Some(name.id)
       _ => find_declared_name(definition).map(fn(declared) { declared.id })
     }
-    mut resolution.report(
-      ResolveDiagnostic.Redefined(
-        name: duplicate_origin,
-        item_path: copy declaration.item_path,
-        first: own first,
-      ),
-    )
+    status = checking.combine(own status, Err([ResolveDiagnostic.Redefined(
+      name: duplicate_origin,
+      item_path: copy declaration.item_path,
+      first: own first,
+    )]))
   }
-  resolution
+  if !declaration.test_only {
+    var node_ids: List[source.NodeId] = []
+    for index, target in resolution.names.enumerate() {
+      match target {
+        Some(Definition(definition: target_id, ..)) | Some(Variant(type_definition: target_id, ..)) =>
+          if (declaration_table.find_declaration(target_id) is Some(item) && item.test_only)
+            || package_graph.is_test_dependency(declaration.module_path.package, declaration_table.locate_package(target_id))
+          {
+            if node_ids.is_empty() { node_ids = positions.list_ids() }
+            status = checking.combine(own status, Err([ResolveDiagnostic.TestOnly(name: node_ids[index], definition: target_id)]))
+          }
+        _ => {}
+      }
+    }
+  }
+  status?
+  Ok(ResolvedDefinition(
+    signature_dependencies: own resolution.signature_dependencies,
+    body_dependencies: (own resolution.body_dependencies).unwrap_or([]),
+    resolved: Resolved(members: own resolution.members, names: own resolution.names, brackets: own resolution.brackets),
+    holes: own resolution.holes,
+  ))
 }
 
 public fn resolve_into(
@@ -219,12 +237,11 @@ public fn resolve_into(
   declaration_table: names.DeclarationTable,
   definition_ids: List[identity.DefinitionId],
   report_progress: (fn(String, UInt64, UInt64) uses generic Granted),
-) -> Result[List[(identity.DefinitionId, MemberReference)], List[ResolveFailure]]
+) -> Result[Unit, List[ResolveFailure]]
   uses Panic, generic Granted
 {
   var visible_packages_by_package: Map[path.Package, List[path.Package]] = Map.with_capacity(4)
   var imports_by_file: Map[identity.FileId, lookup.ImportTable] = Map.with_capacity(4)
-  var archived: List[(identity.DefinitionId, MemberReference)] = []
   var failures: Option[List[ResolveFailure]] = None
   for index, definition_id in definition_ids.enumerate() {
     report_progress("resolving names", index, definition_ids.length())
@@ -248,64 +265,17 @@ public fn resolve_into(
       imports,
       visible_packages,
     )
-    var resolution = resolve_definition(file_scope, file_table, declaration)
-    if !declaration.test_only {
-      for index, target in resolution.names.enumerate() {
-        match target {
-          Some(Definition(definition, ..)) | Some(Variant(type_definition: definition, ..)) =>
-            if (declaration_table.find_declaration(definition) is Some(item) && item.test_only)
-              || package_graph.is_test_dependency(package, declaration_table.locate_package(definition))
-            {
-              let name = file_table.sources.read_positions(definition_id).list_ids()[index]
-              mut resolution.failure.get_or_insert([]).push(ResolveDiagnostic.TestOnly(name, definition))
-            }
-          _ => {}
-        }
-      }
-    }
-    if own resolution.failure is Some(diagnostics) {
-      mut failures.get_or_insert([]).push(ResolveFailure(definition_id, own diagnostics))
-    } else {
-      for reference in own resolution.archived {
-        mut archived.push((definition_id, own reference))
-      }
-      mut resolutions.definitions.insert(
-        definition_id,
-        ResolvedDefinition(
-          signature_dependencies: own resolution.signature_dependencies,
-          body_dependencies: (own resolution.body_dependencies).unwrap_or([]),
-          implicit: own resolution.implicit,
-          resolved: Resolved(members: own resolution.members, names: own resolution.names, brackets: own resolution.brackets),
-          holes: own resolution.holes,
-        ),
-      )
+    match resolve_definition(file_scope, package_graph, file_table, declaration) {
+      Ok(resolved) => mut resolutions.definitions.insert(definition_id, own resolved)
+      Err(diagnostics) => mut failures.get_or_insert([]).push(ResolveFailure(definition_id, own diagnostics))
     }
   }
   if !definition_ids.is_empty() {
     report_progress("resolving names", definition_ids.length(), definition_ids.length())
   }
   match own failures {
-    None => Ok(own archived)
+    None => Ok(Unit)
     Some(errors) => Err(own errors)
-  }
-}
-
-public fn ResolutionTable.bind_archived_members(
-  mut self,
-  declarations: names.DeclarationTable,
-  references: List[(identity.DefinitionId, MemberReference)],
-)
-  uses Panic
-{
-  for (id, reference) in references {
-    if walk.resolve_declared_member(declarations, reference.definition) is Some(member) {
-      mut self.definitions[id].resolved.members.insert(reference.origin, own member)
-      if reference.in_body {
-        mut self.definitions[id].body_dependencies.insert(reference.definition)
-      } else {
-        mut self.definitions[id].signature_dependencies.insert(reference.definition)
-      }
-    }
   }
 }
 
@@ -700,7 +670,7 @@ internal fn SymbolTable.find_bare_type(
   ))
 }
 
-public fn provider_method_target(declaration: core.Declaration) -> Option[identity.DefinitionId] {
+fn provider_method_target(declaration: core.Declaration) -> Option[identity.DefinitionId] {
   let Member(owner: CapabilityImpl(capability, ..), name) = declaration.item_path else { return None }
   Some(identity.member_id(identity.make_definition_id(capability), name))
 }
@@ -831,54 +801,30 @@ public fn list_imports(visible_packages: List[path.Package], parsed: ParsedFile)
   imports
 }
 
-public fn declare_written(
-  symbols: SymbolTable,
-  visible_packages: List[path.Package],
-  parsed: ParsedFile,
-  imports: List[names.ImportEntry],
-) -> List[parsed.FileDeclaration]
-  uses Panic
-{
-  let scope = namespace.NamespaceScope(file: parsed.file_path, imports: lookup.ImportTable.create(symbols, visible_packages, imports))
-  namespace.list_file_declarations(symbols, scope, parsed)
-}
-
-public fn declare_file(
-  file_table: mut parsed.Files,
-  ordinals: mut Ordinals,
-  parsed_file: own ParsedFile,
-  imports: own List[names.ImportEntry],
-  written: own List[parsed.FileDeclaration],
-) -> List[names.DeclaredItem]
-  uses Panic
-{
-  var declarations = own written
-  for declaration in mut declarations {
-    declaration.ordinal = mut ordinals.next(declaration.item_path)
-  }
-  mut file_table.declare_file(parsed.DeclaredFile(
-    file_path: own parsed_file.file_path,
-    file_source: own parsed_file.file_source,
-    syntax_file: own parsed_file.syntax_file,
-    positions: own parsed_file.positions,
-    own imports,
-    own declarations,
-  ))
-}
-
 public fn install_file(
   symbols: SymbolTable,
   visible_packages: List[path.Package],
   file_table: mut parsed.Files,
   declaration_table: mut names.DeclarationTable,
   ordinals: mut Ordinals,
-  parsed: own ParsedFile,
+  file: own ParsedFile,
 )
   uses Panic
 {
-  let imports = list_imports(visible_packages, parsed)
-  let written = declare_written(symbols, visible_packages, parsed, imports)
-  let items = declare_file(mut file_table, mut ordinals, own parsed, own imports, own written)
+  let imports = list_imports(visible_packages, file)
+  let scope = namespace.NamespaceScope(file: file.file_path, imports: lookup.ImportTable.create(symbols, visible_packages, imports))
+  var declarations = namespace.list_file_declarations(symbols, scope, file)
+  for declaration in mut declarations {
+    declaration.ordinal = mut ordinals.next(declaration.item_path)
+  }
+  let items = mut file_table.declare_file(parsed.DeclaredFile(
+    file_path: own file.file_path,
+    file_source: own file.file_source,
+    syntax_file: own file.syntax_file,
+    positions: own file.positions,
+    own imports,
+    own declarations,
+  ))
   for item in own items {
     let _ = names.install_declaration(mut file_table.sources, mut declaration_table, entry: own item)
   }
@@ -929,12 +875,6 @@ public type Member =
   | Associated(definition: identity.DefinitionId)
   | Constant(definition: identity.DefinitionId)
   | Capability(definition: identity.DefinitionId)
-
-public type MemberReference(
-  origin: source.NodeId,
-  definition: identity.DefinitionId,
-  in_body: Bool,
-)
 
 public type ValueBinding =
   | ValueLocal(node_id: source.NodeId)
@@ -1018,7 +958,7 @@ public fn SymbolTable.find_entry(
   }
 }
 
-public fn SymbolTable.list_modules_named(self, name: String) -> view List[path.ModulePath]
+internal fn SymbolTable.list_modules_named(self, name: String) -> view List[path.ModulePath]
   views self
 {
   match self.modules_by_name.get(name) {
