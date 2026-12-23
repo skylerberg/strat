@@ -360,9 +360,18 @@ a structural `a <= b` into a comparison call, a pattern test for
 `Ordering.Greater` and a negation. Scalar comparisons already use a
 comparison expression.
 
-Propose keeping the written comparison and the resolved operand type
-in Core. Preserve the scalar or structural semantics selected by the
-frontend. In particular, floating-point `<=` cannot generally be
+Remove structural operations from Core callees. Use these expression
+forms.
+
+```text
+Compare(operator, subject, left, right)
+ThreeWayCompare(subject, left, right)
+Hash(subject, value, hasher)
+Encode(subject, value)
+```
+
+Keep the written comparison and the resolved operand type in Core.
+Preserve the scalar or structural semantics selected by the frontend. In particular, floating-point `<=` cannot generally be
 implemented by negating `>`. Distinguish a Boolean comparison from a
 three-way comparison returning `Ordering`. Give hashing its value and
 hasher operands and proof-only encoding its value operand. Ordinary
@@ -374,6 +383,16 @@ must still account for helper calls such as map equality and hasher
 writes, including those reached through fields. Preserve operand
 evaluation order and borrowing. MIR can lower an operation to a call
 when its implementation needs one.
+
+### Intrinsics
+
+The [remaining intrinsic call targets](standard_library/intrinsic.strat)
+cover buffer operations, specification models, runtime services and
+integer properties. Which of these need call semantics? For example,
+[`storage_set_capacity`](../standard/intrinsic_contracts.strat) has a
+mutable argument, a precondition, postconditions and a cost bound.
+Could the compiler represent it as a direct call to a declaration
+whose implementation is supplied by the compiler?
 
 ### Definitions
 
