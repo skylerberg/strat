@@ -31,8 +31,8 @@ The current [program](core/program.strat) stores every definition in
 one map. A failed lookup of a type can mean either that the definition
 is absent or that the ID names another kind of declaration.
 
-Consider making `DefinitionId` a sum whose variants are themselves the
-key types. Use the existing stable key as the payload of each variant.
+Use a sum for `DefinitionId`. Each variant is the key type for its
+corresponding table. Use the existing stable key as the payload of each variant.
 The sketch omits unrelated definition kinds.
 
 ```text
@@ -59,6 +59,15 @@ a pass will follow. A [map lookup](../standard/map.strat) can rely on
 a proof of membership. Check separately that an implementation method
 targets an operation of the capability it implements. Typed keys alone
 cannot establish either property.
+
+The [database](database/schema.strat) currently stores a declaration
+kind alongside the stable key. [Declaration kinds](support/language.strat)
+distinguish functions from methods but group several kinds of methods
+together. A Core ID identifies the table containing a definition.
+For example, a free function and an ordinary method both have
+`DefinitionId.Function`. A capability operation has
+`DefinitionId.Operation`. Preserve the source distinction during
+resolution and derive the Core ID from the resolved declaration.
 
 ## Types
 
