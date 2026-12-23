@@ -429,8 +429,9 @@ fn emit_transfers(
   transfers: Map[registers.MovePoint, List[registers.Transfer]],
   rematerializable: List[Option[Rematerializable]],
   point: registers.MovePoint,
+  use_vex: Bool,
 ) -> Option[encoding.Code] {
-  var code = encoding.Code.empty()
+  var code = encoding.Code.empty_with(use_vex)
   if transfers.get(point) is Some(inserted) {
     for transfer in inserted {
       match transfer {
@@ -540,6 +541,7 @@ fn emit_blocks(
   transfers: List[registers.InsertedTransfers],
   rematerializable: List[Option[Rematerializable]],
   frame: Frame,
+  use_vex: Bool,
 ) -> Option[List[Piece]] {
   let grouped_transfers = group_transfers(transfers)
   let destinations = list_destinations(blocks, grouped_transfers)
@@ -574,11 +576,11 @@ fn emit_blocks(
     var zero_flag: Option[ZeroFlag] = None
     for (instruction, origins) in own steps {
       let point = registers.MovePoint(block: number, before_step: position)
-      mut pieces.push(Piece.Straight(emit_transfers(frame, grouped_transfers, rematerializable, point)?))
+      mut pieces.push(Piece.Straight(emit_transfers(frame, grouped_transfers, rematerializable, point, use_vex)?))
       zero_flag = update_flag_for_transfers(zero_flag, frame, grouped_transfers, rematerializable, point)?
       let located = locate(frame, instruction, block_locations.get(position)?).ok()?
       position = integers.checked_add(position, 1)?
-      zero_flag = emit_instruction(mut pieces, frame, located, table, zero_flag)?
+      zero_flag = emit_instruction(mut pieces, frame, located, table, zero_flag, use_vex)?
       if located is LoadTableTarget(targets, ..) {
         var landings: List[UInt64] = []
         for target in targets {
@@ -592,7 +594,7 @@ fn emit_blocks(
       }
     }
     let exit_point = registers.MovePoint(block: number, before_step: step_count)
-    let final_transfers = emit_transfers(frame, grouped_transfers, rematerializable, exit_point)?
+    let final_transfers = emit_transfers(frame, grouped_transfers, rematerializable, exit_point, use_vex)?
     if exit is Stop && final_transfers.length() > 0 {
       return None
     }
@@ -613,7 +615,7 @@ fn emit_blocks(
           located,
           is_zero_test: test is When(condition) && is_zero_condition(condition),
         ) {
-          var code = encoding.Code.empty()
+          var code = encoding.Code.empty_with(use_vex)
           emit_check(mut code, located)
           mut pieces.push(Piece.Straight(own code))
         }
@@ -641,6 +643,7 @@ fn assemble_with_clobbers(
   transfers: List[registers.InsertedTransfers],
   rematerializable: List[Option[Rematerializable]],
   callee_clobbers: Map[symbol.Symbol, UInt64],
+  use_vex: Bool,
 ) -> Option[Generated] {
   let arranged: Result[Frame, FrameError] = match placement {
     Some(slots) => arrange_frame(selection, slots, proposal, transfers)
@@ -649,7 +652,7 @@ fn assemble_with_clobbers(
   let (pieces, clobbers) = match own arranged {
     Ok(frame) => {
       let clobbers = compute_clobbers(selection, proposal, transfers, frame, described, callee_clobbers)
-      (emit_blocks(own selection.blocks, proposal, transfers, rematerializable, frame)?, clobbers)
+      (emit_blocks(own selection.blocks, proposal, transfers, rematerializable, frame, use_vex)?, clobbers)
     }
     Err(LargerThanStack) => (exhaust_stack(), full_native_clobber_mask())
   }
@@ -669,7 +672,7 @@ fn assemble(
     None => Err(FrameError.LargerThanStack)
   }
   let pieces = match own arranged {
-    Ok(frame) => emit_blocks(own selection.blocks, proposal, transfers, rematerializable: [], frame)?
+    Ok(frame) => emit_blocks(own selection.blocks, proposal, transfers, rematerializable: [], frame, use_vex: false)?
     Err(LargerThanStack) => exhaust_stack()
   }
   Some(finish_fragment(item, name, render(pieces)?))
@@ -2224,14 +2227,14 @@ fn emit_conditional_move(
       mut code.move_if(encoding.Condition.Parity, target, replacement)
     }
     FloatingPoint, When(condition) => {
-      var replacing = encoding.Code.empty()
+      var replacing = code.fresh()
       mut replacing.move_float(target, replacement)
       mut code.skip_when(condition.inverted(), replacing)?
     }
     FloatingPoint, WhenUnorderedOrNotEqual => {
-      var replacing = encoding.Code.empty()
+      var replacing = code.fresh()
       mut replacing.move_float(target, replacement)
-      var unless_equal = encoding.Code.empty()
+      var unless_equal = code.fresh()
       mut unless_equal.skip_when(encoding.Condition.Equal, replacing)?
       let displacement = integers.try_from_integer[Int8, UInt64](encoding.short_jump_length).ok()?
       mut code.jump_short(encoding.Jump.When(encoding.Condition.Parity), displacement)
@@ -2309,35 +2312,101 @@ fn emit_immediate_sum(
 }
 
 fn copy_part(code: mut encoding.Code, source: BoundedMemory, target: BoundedMemory, width: scalar.Width, copied: UInt64)
-  requires copied <= largest_inline_copy
+  requires copied <= largest_disjoint_inline_copy
 {
   mut code.load(width, encoding.r11, advance(source, copied))
   mut code.store(width, advance(target, copied), encoding.r11)
+}
+
+fn copy_overlapping_vectors(
+  code: mut encoding.Code,
+  source: BoundedMemory,
+  target: BoundedMemory,
+  count: UInt64,
+  registers: List[encoding.Register],
+)
+  requires 16 <= count && count <= largest_inline_copy
+  requires registers.length() == (count + 15) / 16
+{
+  let chunk_count = registers.length()
+  for index in 0..chunk_count {
+    let offset = if index + 1 == chunk_count { count - 16 } else { index * 16 }
+    mut code.load_vector(registers[index], advance(source, offset))
+  }
+  for index in 0..chunk_count {
+    let offset = if index + 1 == chunk_count { count - 16 } else { index * 16 }
+    mut code.store_vector(advance(target, offset), registers[index])
+  }
 }
 
 fn copy_bytes(
   code: mut encoding.Code,
   source: BoundedMemory,
   target: BoundedMemory,
-  length: CopyLength,
-  block: encoding.Register,
+  spec: CopySpec[encoding.Register],
 ) {
-  let count = length.bytes
-  for step in 0..count / 16 {
-    mut code.load_vector(block, advance(source, 16 * step))
-    mut code.store_vector(advance(target, 16 * step), block)
-  }
-  if count % 16 >= 8 {
-    copy_part(mut code, source, target, wide, copied: count - count % 16)
-  }
-  if count % 8 >= 4 {
-    copy_part(mut code, source, target, scalar.Width.Bits32, copied: count - count % 8)
-  }
-  if count % 4 >= 2 {
-    copy_part(mut code, source, target, scalar.Width.Bits16, copied: count - count % 4)
-  }
-  if count % 2 == 1 {
-    copy_part(mut code, source, target, scalar.Width.Bits8, copied: count - 1)
+  let count = spec.length.bytes
+  match spec.mode {
+    Disjoint(block) => {
+      if count == 0 {
+        return
+      }
+      if count >= 16 {
+        var offset: UInt64 = 0
+        while offset + 16 <= count
+          invariant offset <= count
+          decreases count - offset
+        {
+          mut code.load_vector(block, advance(source, offset))
+          mut code.store_vector(advance(target, offset), block)
+          offset += 16
+        }
+        if offset < count {
+          mut code.load_vector(block, advance(source, count - 16))
+          mut code.store_vector(advance(target, count - 16), block)
+        }
+      } else if count >= 8 {
+        copy_part(mut code, source, target, wide, copied: 0)
+        if count > 8 {
+          copy_part(mut code, source, target, wide, copied: count - 8)
+        }
+      } else if count >= 4 {
+        copy_part(mut code, source, target, scalar.Width.Bits32, copied: 0)
+        if count > 4 {
+          copy_part(mut code, source, target, scalar.Width.Bits32, copied: count - 4)
+        }
+      } else if count >= 2 {
+        copy_part(mut code, source, target, scalar.Width.Bits16, copied: 0)
+        if count > 2 {
+          copy_part(mut code, source, target, scalar.Width.Bits8, copied: 2)
+        }
+      } else {
+        copy_part(mut code, source, target, scalar.Width.Bits8, copied: 0)
+      }
+    }
+    OverlapOne => {
+      let width = match count {
+        1 => scalar.Width.Bits8
+        2 => scalar.Width.Bits16
+        4 => scalar.Width.Bits32
+        _ => wide
+      }
+      copy_part(mut code, source, target, width, copied: 0)
+    }
+    OverlapThree(extra) => {
+      mut code.load(scalar.Width.Bits16, encoding.r11, advance(source, 0))
+      mut code.load(scalar.Width.Bits8, extra, advance(source, 2))
+      mut code.store(scalar.Width.Bits16, advance(target, 0), encoding.r11)
+      mut code.store(scalar.Width.Bits8, advance(target, 2), extra)
+    }
+    OverlapPair(precision, first, second) => {
+      let tail = if precision is Single { count - 4 } else { count - 8 }
+      mut code.load_float(precision, first, advance(source, 0))
+      mut code.load_float(precision, second, advance(source, tail))
+      mut code.store_float(precision, advance(target, 0), first)
+      mut code.store_float(precision, advance(target, tail), second)
+    }
+    OverlapVectors(registers) => copy_overlapping_vectors(mut code, source, target, count, registers)
   }
 }
 
@@ -2357,7 +2426,7 @@ fn emit_unsigned_to_float(
   low_bit: encoding.Register,
   target: encoding.Register,
 ) -> Option[Unit] {
-  var halving = encoding.Code.empty()
+  var halving = code.fresh()
   mut halving.move(encoding.r11, source)
   mut halving.shift_immediate(encoding.Shift.ShiftRight, wide, encoding.r11, 1)
   mut halving.move_word(low_bit, source)
@@ -2365,7 +2434,7 @@ fn emit_unsigned_to_float(
   mut halving.arithmetic(encoding.Arithmetic.Or, wide, encoding.r11, place_of(low_bit))
   mut halving.integer_to_float(is_wide: true, precision, target, place_of(encoding.r11))
   mut halving.float_arithmetic(encoding.FloatArithmetic.Add, precision, target, place_of(target))
-  var direct = encoding.Code.empty()
+  var direct = code.fresh()
   mut direct.integer_to_float(is_wide: true, precision, target, place_of(source))
   mut direct.jump_short(encoding.Jump.Always, integers.try_from_integer[Int8, UInt64](halving.length()).ok()?)
   mut code.combine_bits(encoding.Bitwise.ExclusiveOr, target, place_of(target))
@@ -2430,8 +2499,9 @@ fn emit_instruction(
   instruction: Instruction[encoding.Register, encoding.Place, BoundedMemory, encoding.Register],
   table: UInt64,
   flag: Option[ZeroFlag],
+  use_vex: Bool,
 ) -> Option[Option[ZeroFlag]] {
-  var code = encoding.Code.empty()
+  var code = encoding.Code.empty_with(use_vex)
   var next_flag: Option[ZeroFlag] = None
   match instruction {
     Receive => next_flag = flag
@@ -2481,6 +2551,14 @@ fn emit_instruction(
     StoreImmediate(width, value, address) => {
       mut code.store_immediate(width, address, value)
       next_flag = flag
+    }
+    ModifyMemory(operator, width, address, source: Immediate(value)) => {
+      mut code.arithmetic_immediate(operator, width, encoding.Place.InMemory(copy address), value)
+      next_flag = None
+    }
+    ModifyMemory(operator, width, address, source: From(register)) => {
+      mut code.arithmetic_to_memory(operator, width, address, register)
+      next_flag = None
     }
     StoreFloat(precision, value, address) => {
       mut code.store_float(precision, address, value)
@@ -2736,8 +2814,8 @@ fn emit_instruction(
       mut code.arithmetic(encoding.Arithmetic.Add, wide, target, place_of(encoding.r11))
     }
     Call(target) => emit_call(mut code, target)
-    CopyBytes(source, target, length, block) => {
-      copy_bytes(mut code, source, target, length, block)
+    CopyBytes(source, target, spec) => {
+      copy_bytes(mut code, source, target, spec)
       next_flag = invalidate_flag(flag, encoding.r11)
     }
     AtomicExchange(value, address) => mut code.exchange(address, value)
@@ -4298,7 +4376,7 @@ fn locate_check(
 }
 
 fn advance(memory: BoundedMemory, bytes: UInt64) -> encoding.Memory
-  requires bytes <= largest_inline_copy
+  requires bytes <= largest_disjoint_inline_copy
 {
   let distance = integers.from_integer[Int32, UInt64](bytes)
   match memory {
@@ -4308,13 +4386,33 @@ fn advance(memory: BoundedMemory, bytes: UInt64) -> encoding.Memory
 }
 
 let largest_displacement: Int32 = 0x2000_0000
-let largest_inline_copy: UInt64 = 128
+let largest_inline_copy: UInt64 = 64
+let largest_disjoint_inline_copy: UInt64 = 256
 
 type Displacement(bytes: Int32)
   invariant -largest_displacement <= bytes && bytes <= largest_displacement
 
 type CopyLength(bytes: UInt64)
-  invariant bytes <= largest_inline_copy
+  invariant bytes <= largest_disjoint_inline_copy
+
+type CopyMode[Register] =
+  | Disjoint(block: Register)
+  | OverlapOne
+  | OverlapThree(extra: Register)
+  | OverlapPair(precision: meaning.Precision, first: Register, second: Register)
+  | OverlapVectors(registers: List[Register])
+
+type CopySpec[Register](length: CopyLength, mode: CopyMode[Register])
+  invariant match mode {
+    Disjoint(_) => true
+    OverlapOne => length.bytes == 1 || length.bytes == 2 || length.bytes == 4 || length.bytes == 8
+    OverlapThree(_) => length.bytes == 3
+    OverlapPair(precision: Single, ..) => 5 <= length.bytes && length.bytes <= 7
+    OverlapPair(precision: Double, ..) => 9 <= length.bytes && length.bytes <= 15
+    OverlapVectors(registers) => 16 <= length.bytes
+      && length.bytes <= largest_inline_copy
+      && registers.length() == (length.bytes + 15) / 16
+  }
 
 type AddressIndex[Register](register: Register, scale: encoding.Scale)
 
@@ -4369,6 +4467,7 @@ type Instruction[Register, Place, Memory, Tied] =
   | LoadFloat(precision: meaning.Precision, address: Memory, target: Register)
   | Store(width: scalar.Width, value: Register, address: Memory)
   | StoreImmediate(width: scalar.Width, value: Int32, address: Memory)
+  | ModifyMemory(operator: encoding.Arithmetic, width: scalar.Width, address: Memory, source: Source[Register])
   | StoreFloat(precision: meaning.Precision, value: Register, address: Memory)
   | ClearVector(target: Register)
   | SetAllVectorBits(target: Register)
@@ -4462,7 +4561,7 @@ type Instruction[Register, Place, Memory, Tied] =
   )
   | LoadTableTarget(targets: List[UInt64], position: Register, target: Register)
   | Call(target: CallTarget[Place])
-  | CopyBytes(source: Memory, target: Memory, length: CopyLength, block: Register)
+  | CopyBytes(source: Memory, target: Memory, spec: CopySpec[Register])
   | AtomicExchange(value: Tied, address: Memory)
   | AtomicAdd(value: Tied, address: Memory)
   | AtomicOr(value: Register, address: Memory)
@@ -4625,6 +4724,15 @@ fn map_operands[Register, Place, Memory, Tied, Error](
     Store(width, value, address) =>
       Instruction.Store(width, value: map_register(value, Access.Read)?, address: map_memory(address)?)
     StoreImmediate(width, value, address) => Instruction.StoreImmediate(width, value, address: map_memory(address)?)
+    ModifyMemory(operator, width, address, source) => Instruction.ModifyMemory(
+      operator,
+      width,
+      address: map_memory(address)?,
+      source: match source {
+        Immediate(value) => Source.Immediate(value)
+        From(register) => Source.From(map_register(register, Access.Read)?)
+      },
+    )
     StoreFloat(precision, value, address) =>
       Instruction.StoreFloat(precision, value: map_register(value, Access.Read)?, address: map_memory(address)?)
     ClearVector(target) => Instruction.ClearVector(target: map_register(target, Access.Written)?)
@@ -4793,12 +4901,34 @@ fn map_operands[Register, Place, Memory, Tied, Error](
       target: map_register(target, Access.WrittenEarly)?,
     )
     Call(target) => Instruction.Call(target: map_call_target(target, map_place)?)
-    CopyBytes(source, target, length, block) => Instruction.CopyBytes(
-      source: map_memory(source)?,
-      target: map_memory(target)?,
-      length,
-      block: map_register(block, Access.WrittenEarly)?,
-    )
+    CopyBytes(source, target, spec) => {
+      let mapped_source = map_memory(source)?
+      let mapped_target = map_memory(target)?
+      let mapped_mode = match spec.mode {
+        Disjoint(block) => CopyMode.Disjoint(block: map_register(block, Access.WrittenEarly)?)
+        OverlapOne => CopyMode.OverlapOne
+        OverlapThree(extra) => CopyMode.OverlapThree(extra: map_register(extra, Access.WrittenEarly)?)
+        OverlapPair(precision, first, second) => CopyMode.OverlapPair(
+          precision,
+          first: map_register(first, Access.WrittenEarly)?,
+          second: map_register(second, Access.WrittenEarly)?,
+        )
+        OverlapVectors(registers) => {
+          var mapped_registers: List[Register] = []
+          for index in 0..registers.length()
+            invariant mapped_registers.length() == index
+          {
+            mut mapped_registers.push(map_register(registers[index], Access.WrittenEarly)?)
+          }
+          CopyMode.OverlapVectors(registers: own mapped_registers)
+        }
+      }
+      Instruction.CopyBytes(
+        source: own mapped_source,
+        target: own mapped_target,
+        spec: CopySpec(length: spec.length, mode: own mapped_mode),
+      )
+    }
     AtomicExchange(value, address) => Instruction.AtomicExchange(value: map_tied(value)?, address: map_memory(address)?)
     AtomicAdd(value, address) => Instruction.AtomicAdd(value: map_tied(value)?, address: map_memory(address)?)
     AtomicOr(value, address) =>
@@ -5685,7 +5815,13 @@ fn select_loads(
       let source = use_address(definitions, mut uses, mut selected, address)?
       mut uses.loads.insert(
         output,
-        PendingLoad(block: identifier, last_position, type: definitions.type(output)?, address: own source),
+        PendingLoad(
+          block: identifier,
+          last_position,
+          type: definitions.type(output)?,
+          address: own source,
+          source: address,
+        ),
       )
       mut code.steps.insert(point, own selected.steps)
     }
@@ -6315,6 +6451,70 @@ fn store_immediate(
   }
 }
 
+fn is_rmw_load(
+  definitions: Definitions,
+  uses: Uses,
+  point: Point,
+  address: ssa.ValueId,
+  width: scalar.Width,
+  candidate: ssa.ValueId,
+) -> Bool {
+  let root = definitions.root(candidate)
+  if !(definitions.usage(root) is Once) {
+    return false
+  }
+  let Some(load) = uses.loads.get(root) else {
+    return false
+  }
+  load.block == point.block
+    && !(load.last_position < point.position)
+    && load_width(load.type) == width.bytes()
+    && definitions.root(load.source) == definitions.root(address)
+}
+
+fn rmw_operator(operator: meaning.IntegerBinary) -> Option[encoding.Arithmetic] {
+  match operator {
+    Add => Some(encoding.Arithmetic.Add)
+    Subtract => Some(encoding.Arithmetic.Subtract)
+    And => Some(encoding.Arithmetic.And)
+    Or => Some(encoding.Arithmetic.Or)
+    ExclusiveOr => Some(encoding.Arithmetic.ExclusiveOr)
+    _ => None
+  }
+}
+
+fn try_select_rmw(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  address: ssa.ValueId,
+  value: ssa.ValueId,
+  target: Address[registers.VirtualRegister],
+) -> Option[Instruction[registers.VirtualRegister, Operand, Address[registers.VirtualRegister], TiedRegisters]] {
+  if !(definitions.usage(value) is Once) {
+    return None
+  }
+  let Some(Binary(operator: OnIntegers(operator, width), left, right)) = definitions.operation(value) else {
+    return None
+  }
+  let arithmetic = rmw_operator(operator)?
+  let other = if is_rmw_load(definitions, uses, selected.point, address, width, left) {
+    right
+  } else if is_commutative(operator) && is_rmw_load(definitions, uses, selected.point, address, width, right) {
+    left
+  } else {
+    return None
+  }
+  let source: Source[registers.VirtualRegister] = match definitions.constant(other) {
+    Some(bits) => match fits_immediate(width, bits) {
+      Some(immediate) => Source.Immediate(immediate)
+      None => Source.From(use_value(definitions, mut uses, mut selected, other)?)
+    }
+    None => Source.From(use_value(definitions, mut uses, mut selected, other)?)
+  }
+  Some(Instruction.ModifyMemory(operator: arithmetic, width, address: target, source))
+}
+
 fn select_store(
   definitions: Definitions,
   uses: mut Uses,
@@ -6326,6 +6526,11 @@ fn select_store(
   let target = use_address(definitions, mut uses, mut selected, address)?
   let immediate_store = store_immediate(definitions, type, value, target)
   if own immediate_store is Some(instruction) {
+    mut selected.add(own instruction)
+    return Some(Unit)
+  }
+  let rmw_store = try_select_rmw(definitions, mut uses, mut selected, address, value, target)
+  if own rmw_store is Some(instruction) {
     mut selected.add(own instruction)
     return Some(Unit)
   }
@@ -6344,6 +6549,49 @@ fn word_argument(register: registers.VirtualRegister) -> TypedRegister {
   TypedRegister(register, type: scalar.Scalar.Integer(scalar.Width.Bits64))
 }
 
+fn select_copy_spec(uses: mut Uses, is_disjoint: Bool, count: UInt64) -> CopySpec[registers.VirtualRegister]
+  requires 1 <= count && count <= (if is_disjoint { largest_disjoint_inline_copy } else { largest_inline_copy })
+{
+  let length = CopyLength(count)
+  if is_disjoint {
+    return CopySpec(length, mode: CopyMode.Disjoint(block: vector_register(mut uses)))
+  }
+  if count == 1 || count == 2 || count == 4 || count == 8 {
+    return CopySpec(length, mode: CopyMode.OverlapOne)
+  }
+  if count == 3 {
+    return CopySpec(length, mode: CopyMode.OverlapThree(extra: general_register(mut uses)))
+  }
+  if count <= 7 {
+    return CopySpec(
+      length,
+      mode: CopyMode.OverlapPair(
+        precision: meaning.Precision.Single,
+        first: vector_register(mut uses),
+        second: vector_register(mut uses),
+      ),
+    )
+  }
+  if count <= 15 {
+    return CopySpec(
+      length,
+      mode: CopyMode.OverlapPair(
+        precision: meaning.Precision.Double,
+        first: vector_register(mut uses),
+        second: vector_register(mut uses),
+      ),
+    )
+  }
+  let chunk_count = (count + 15) / 16
+  var registers: List[registers.VirtualRegister] = []
+  for index in 0..chunk_count
+    invariant registers.length() == index
+  {
+    mut registers.push(vector_register(mut uses))
+  }
+  CopySpec(length, mode: CopyMode.OverlapVectors(registers: own registers))
+}
+
 fn select_copy(
   definitions: Definitions,
   uses: mut Uses,
@@ -6354,16 +6602,15 @@ fn select_copy(
   bytes: ssa.ValueId,
   is_disjoint: Bool,
 ) -> Option[Unit] {
-  if is_disjoint && definitions.constant(bytes) is Some(count) && count <= largest_inline_copy {
+  let limit = if is_disjoint { largest_disjoint_inline_copy } else { largest_inline_copy }
+  if definitions.constant(bytes) is Some(count) && count <= limit {
     if count == 0 {
       return Some(Unit)
     }
     let source_address = use_address(definitions, mut uses, mut selected, source)?
     let target_address = use_address(definitions, mut uses, mut selected, target)?
-    let block = vector_register(mut uses)
-    mut selected.add(
-      Instruction.CopyBytes(source: own source_address, target: own target_address, length: CopyLength(count), block),
-    )
+    let spec = select_copy_spec(mut uses, is_disjoint, count)
+    mut selected.add(Instruction.CopyBytes(source: own source_address, target: own target_address, spec: own spec))
     return Some(Unit)
   }
   let target_register = use_value(definitions, mut uses, mut selected, target)?
@@ -7056,6 +7303,7 @@ type PendingLoad(
   last_position: Position,
   type: scalar.Scalar,
   address: Address[registers.VirtualRegister],
+  source: ssa.ValueId,
 )
 
 type Uses(
@@ -7795,6 +8043,7 @@ public fn generate_with_clobbers(
     allocation.transfers(),
     rematerializable,
     callee_clobbers,
+    use_vex: level.has_three_operand_floats(),
   )
   let Some(generated) = own assembled else {
     Panic.crash("the emission of x86-64 code has no encoding for ${name}")
