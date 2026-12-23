@@ -333,9 +333,9 @@ between definitions. Each of the following has its own `DefinitionId`.
 
 | Definition | Information it owns |
 |---|---|
-| Capability | The set of required operation IDs |
+| Capability | Its declaration and any system provider |
 | Capability operation | Its capability, parameters, result, effects and contract |
-| Capability implementation | The capability, implementing type, bounds, effects and method IDs |
+| Capability implementation | The capability, implementing type, bounds and effects |
 | Implementation method | Its implementation, corresponding operation, contract substitution and body |
 | Helper | Its implementation and ordinary function declaration and body |
 
@@ -351,9 +351,17 @@ expected kind. A partial load must include the targets a pass requires
 before it runs. An arbitrary ID or a reference to an unloaded body cannot
 justify a total lookup in a partial map.
 
-Check that owner and member references agree and that each implementation
-provides exactly one method per required operation. Keep helper methods
-outside that correspondence. Distinguish ownership from dependency edges.
+Store the owner ID on each member. Derive the reverse index from these
+references. [Implementation validation](type_checker/validation.strat)
+and [monitor checks](type_checker/infer/capabilities.strat) need the
+complete set of operations. An index over only the loaded definitions
+cannot establish completeness. Include the membership query in the
+batch budget and track changes to the set, including new members.
+
+Check that each implementation provides exactly one method per required
+operation and that the operation belongs to the implemented capability.
+Keep helper methods outside that correspondence. Distinguish ownership
+from dependency edges.
 The [prover](prover/call_edges.strat) can depend on one operation's
 contract. Editing an implementation body should preserve proofs that
 depend only on the unchanged contract. Adding a required operation must
