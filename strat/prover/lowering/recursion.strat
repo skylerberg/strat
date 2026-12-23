@@ -1,0 +1,204 @@
+use core
+use core.core_walk
+use core.identity
+use core.program
+use prover.call_edges
+use prover.reachable
+use standard.graph as graph_module
+
+internal type RecursionAnalysis(
+  cyclic_groups: reachable.CyclicComponents,
+  constant_time_groups: Set[identity.DefinitionId],
+  delegation_depths: Map[identity.DefinitionId, UInt64],
+  cycle_facts: Map[identity.DefinitionId, call_edges.CycleFacts],
+  proof_groups: reachable.CyclicComponents,
+  aborting: Set[identity.DefinitionId],
+)
+
+internal fn RecursionAnalysis.build(
+  definitions: program.Program, graph: reachable.DependencyGraph, facts: own Map[identity.DefinitionId, call_edges.NodeFacts],
+) -> RecursionAnalysis
+  uses Panic, RunForever
+{
+  let proof_groups = reachable.CyclicComponents.build(graph.nodes, graph.proof_dependencies)
+  var cycle_facts: Map[identity.DefinitionId, call_edges.CycleFacts] = [:]
+  for id, node in own facts {
+    if proof_groups.contains(id) { mut cycle_facts.insert(id, own node.cycles) }
+  }
+  let cyclic_groups = reachable.CyclicComponents.build(graph.nodes, graph.references)
+  var constant_time_groups: Set[identity.DefinitionId] = []
+  for group in cyclic_groups.members {
+    if group.all(fn(member) { constant_amortized_time(definitions, member) }) {
+      for member in group { mut constant_time_groups.insert(member) }
+    }
+  }
+  RecursionAnalysis(
+    delegation_depths: delegation_depths(definitions, cyclic_groups, facts: cycle_facts, constant_time_groups),
+    own constant_time_groups,
+    own cyclic_groups,
+    own cycle_facts,
+    own proof_groups,
+    aborting: reachable.list_aborting_definitions(graph),
+  )
+}
+
+type Delegation =
+  | Direct(callee: identity.DefinitionId, conditional: Bool)
+  | Callback(callee: identity.DefinitionId, conditional: Bool, combinator: identity.DefinitionId, argument: UInt64, arity: UInt64)
+  | Parameter(local: core.Local)
+
+fn collect_delegates(expression: core.Expression, conditional: Bool, calls: mut List[Delegation]) {
+  match expression.kind {
+    Call(callee, arguments, ..) => {
+      for index, argument in arguments.enumerate() {
+        if !argument.is_proof && argument.value is Value(value) {
+          collect_delegates(value, conditional, mut calls)
+          if value.kind is FunctionValue(function, ..) && callee.target is Function(callee: combinator, ..) {
+            mut calls.push(Delegation.Callback(callee: function, conditional, combinator, argument: index, arity: arguments.length()))
+          }
+        }
+      }
+      if callee.target is Function(callee, ..) {
+        mut calls.push(Delegation.Direct(callee, conditional))
+      } else if callee.target is Indirect(operand) && core_walk.find_operand_place(operand) is Some(place)
+        && place.projections.is_empty() && place.root is Local(local, ..)
+      {
+        mut calls.push(Delegation.Parameter(copy local))
+      }
+    }
+    Construct(fields, ..) | CheckedConstruct(fields, ..) => {
+      for field in fields {
+        if !field.is_proof { collect_delegates(field.value, conditional, mut calls) }
+      }
+    }
+    Tuple(elements) | SequenceLiteral(elements) => {
+      for element in elements { collect_delegates(element, conditional, mut calls) }
+    }
+    Return(value: Some(value)) => collect_delegates(value, conditional, mut calls)
+    Block(body) => collect_block_delegates(body, conditional, mut calls)
+    If(condition, then_branch, else_branch) => {
+      collect_delegates(condition, conditional, mut calls)
+      collect_block_delegates(then_branch, conditional: true, mut calls)
+      if else_branch is Some(branch) { collect_block_delegates(branch, conditional: true, mut calls) }
+    }
+    Match(scrutinees, arms) => {
+      for scrutinee in scrutinees {
+        if scrutinee is Value(value) { collect_delegates(value, conditional, mut calls) }
+      }
+      for arm in arms {
+        if arm.guard is Some(guard) { collect_delegates(guard, conditional: true, mut calls) }
+        let guarded = conditional || arm.guard.is_some() || arm.patterns.any(fn(pattern) { !(pattern.kind is Wildcard) })
+        collect_block_delegates(arm.body, conditional: guarded, mut calls)
+      }
+    }
+    _ => {}
+  }
+}
+
+fn collect_block_delegates(body: core.Block, conditional: Bool, calls: mut List[Delegation]) {
+  for statement in body.statements {
+    match statement.kind {
+      While(condition, body: iteration, ..) if condition.kind is Boolean(value) && value => {
+        collect_block_delegates(iteration, conditional, mut calls)
+      }
+      Let(value: Value(expression), is_proof: false, ..) | Evaluate(expression) | Assign(value: expression, ..) => {
+        collect_delegates(expression, conditional, mut calls)
+      }
+      _ => {}
+    }
+  }
+  if body.value is Some(value) { collect_delegates(value, conditional, mut calls) }
+}
+
+fn invokes_parameter(definitions: program.Program, combinator: identity.DefinitionId, argument: UInt64, arity: UInt64) -> Bool
+  uses Panic
+{
+  let Some(Function(specification, body: Some(body), ..)) = definitions.find_definition(combinator) else { return false }
+  let offset = core.contract_parameter_alignment_offset(specification.parameters, argument_count: arity)
+  if !core.delegated_arguments(specification, offset).contains(argument) || argument < offset { return false }
+  let Some(parameter) = specification.parameters.get(argument - offset) else { return false }
+  var calls: List[Delegation] = []
+  collect_block_delegates(body, conditional: false, mut calls)
+  calls.contains(Delegation.Parameter(copy parameter.local))
+}
+
+fn rank_delegates(
+  members: List[identity.DefinitionId],
+  edges: Map[identity.DefinitionId, List[identity.DefinitionId]],
+  depths: mut Map[identity.DefinitionId, UInt64],
+)
+  uses Panic, RunForever
+{
+  for component in graph_module.strongly_connected_components(members, fn(caller) { copy edges[caller] }) {
+    var depth: UInt64 = 0
+    for caller in component {
+      for target in edges[caller] {
+        if depths.get(target) is Some(child) && child >= depth { depth = child + 1 }
+      }
+    }
+    for caller in component { mut depths.insert(caller, depth) }
+  }
+}
+
+fn delegation_depths(
+  definitions: program.Program, groups: reachable.CyclicComponents,
+  facts: Map[identity.DefinitionId, call_edges.CycleFacts], constant_time_groups: Set[identity.DefinitionId],
+) -> Map[identity.DefinitionId, UInt64]
+  uses Panic, RunForever
+{
+  var depths: Map[identity.DefinitionId, UInt64] = [:]
+  for members in groups.members {
+    if members.length() < 2 { continue }
+    var edges: Map[identity.DefinitionId, List[identity.DefinitionId]] = [:]
+    var conditional: List[(identity.DefinitionId, identity.DefinitionId)] = []
+    for caller in members {
+      var targets: List[identity.DefinitionId] = []
+      if constant_time_groups.contains(caller) && facts.get(caller) is Some(cycles) {
+        targets = cycles.code_dependencies.filter_map(fn(edge) {
+          if edge.kind is DirectCall && groups.same_component(caller, edge.definition) { Some(edge.definition) } else { None }
+        })
+      } else if definitions.find_definition(caller) is Some(Function(body: Some(body), ..)) {
+        var calls: List[Delegation] = []
+        collect_block_delegates(body, conditional: false, mut calls)
+        for call in calls {
+          let callee, guarded = match call {
+            Direct(callee: target, conditional: guarded) | Callback(callee: target, conditional: guarded, ..) => (target, guarded)
+            Parameter(_) => continue
+          }
+          if !groups.same_component(caller, callee) { continue }
+          if call is Callback(combinator, argument, arity, ..) && !invokes_parameter(definitions, combinator, argument, arity) {
+            continue
+          }
+          if guarded { mut conditional.push((caller, callee)) }
+          else { mut targets.push(callee) }
+        }
+      }
+      mut edges.insert(caller, own targets)
+    }
+    if !conditional.is_empty() {
+      var ranks: Map[identity.DefinitionId, UInt64] = [:]
+      var all_edges = copy edges
+      for caller, callee in conditional { mut all_edges[caller].push(callee) }
+      rank_delegates(members, all_edges, mut ranks)
+      for caller, callee in conditional {
+        if ranks[caller] > ranks[callee] { mut edges[caller].push(callee) }
+      }
+    }
+    rank_delegates(members, edges, mut depths)
+  }
+  depths
+}
+
+fn constant_amortized_time(definitions: program.Program, member: identity.DefinitionId) -> Bool {
+  let Some(signature) = definitions.find_function_contract(member) else { return false }
+  var amortized = false
+  for cost in signature.contract.costs {
+    if cost.is_expected { continue }
+    if cost.resource is Metric(Time) && cost.is_amortized && cost.bound is OrderOf((kind: Integer(_), ..)) {
+      amortized = true
+    } else if cost.is_amortized || cost.resource is Metric(Time) {
+      return false
+    }
+  }
+  amortized
+}

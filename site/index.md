@@ -230,9 +230,9 @@ test "backup copies a file in memory" {
 :::
 
 <pre class="terminal"><code><span class="prompt">strat test</span>
-<span class="pass">pass</span> backup.test "backup copies a file in memory" (&lt;1ms)
+<span class="pass">1 passed</span>
 <span class="prompt">strat test</span>
-<span class="stored">cached</span> backup.test "backup copies a file in memory" (&lt;1ms)</code></pre>
+<span class="pass">1 passed</span> <span class="stored">(1 cached)</span></code></pre>
 ::::
 :::::
 ::::::
