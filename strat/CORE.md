@@ -390,7 +390,7 @@ on the loop. Preserve the iteration strategy selected by the frontend.
 |---|---|
 | Range | Start, stop and whether the stop is inclusive |
 | Elements | Collection, read or mutable access, and how to obtain the count and element |
-| Cursor | Existing cursor or resolved cursor construction, and the selected next operation |
+| Cursor | Checked call to advance the cursor |
 
 Evaluate the iterable once. Preserve the instantiation and effects of
 each selected method. Include implicit calls in dependency traversal.
@@ -408,6 +408,26 @@ The [prover](prover/lowering/verify.strat) binds it to a symbolic index.
 Both can use the same checked expressions. Keep the borrowed collection
 and access mode explicit so MIR can establish the loan without matching
 a particular arrangement of temporaries and dereferences.
+
+For cursor iteration, evaluate cursor construction once before the
+loop. Use the existing place when advancing a named cursor so a second
+loop can resume after a break. Store the advance as an ordinary call.
+
+```text
+Cursor(next: Call)
+```
+
+An invariant on `Iteration` requires a direct call with exactly one
+argument of the form `BorrowMut(place)` in the cursor case. A consumer
+with an `Iteration.Cursor` can narrow the argument to `BorrowMut` by
+proof and read the place. The call carries the only copy of the receiver.
+The checker resolves the cursor's `next` method and checks its signature.
+The invariant alone cannot establish method identity.
+
+Keep the loop explicit for the loan across the body, concurrent access
+checks, the implicit termination measure and the relationship between
+`visited` and the remaining elements. The [prover](prover/lowering/verify_loops.strat)
+can verify the stored call directly.
 
 ### Structural operations
 
