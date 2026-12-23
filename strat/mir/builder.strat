@@ -99,6 +99,27 @@ fn OperandLoans.finish(self, cfg: mut emitter_module.Cfg, scopes: mut emitter_mo
   }
 }
 
+fn evaluate_in_order[Written, Evaluated](
+  emitter: mut emitter_module.GraphEmitter,
+  lambdas: mut List[mir.LambdaBody],
+  written: List[Written],
+  evaluate: (fn(mut emitter_module.GraphEmitter, mut List[mir.LambdaBody], mut OperandLoans, UInt64, Written) -> Option[Evaluated] uses Panic, RunForever views nothing),
+) -> Option[List[Evaluated]]
+  uses Panic, RunForever
+{
+  var loans = OperandLoans.create(written.length())
+  var evaluated: List[Evaluated] = List.with_capacity(written.length())
+  for index, item in written.enumerate() {
+    let Some(value) = evaluate(mut emitter, mut lambdas, mut loans, index, item) else {
+      loans.finish(mut emitter.cfg, mut emitter.scopes)
+      return None
+    }
+    mut evaluated.push(own value)
+  }
+  loans.finish(mut emitter.cfg, mut emitter.scopes)
+  Some(own evaluated)
+}
+
 type FinalReturn = ReturnValue | ReturnUnit | ReturnNone
 
 type Destination = Join | Return(mode: FinalReturn)
@@ -331,6 +352,19 @@ fn lower_callee(
   Some(mir.Callee(target: own target, uses: copy callee.uses))
 }
 
+fn follow_proof_path(local: UInt64, projections: List[core.PlaceProjection]) -> (mir.Place, Bool) {
+  var place = mir.Place.local(local)
+  for step in projections {
+    match step {
+      Reflected(..) => break
+      Field(selection, ..) => mut place.projections.push(field_selection_projection(selection))
+      Deref(..) => mut place.projections.push(mir.Projection.DerefMut)
+      Element(..) | Range(..) => return (own place, true)
+    }
+  }
+  (own place, false)
+}
+
 fn lower_proof_mut_place(scopes: emitter_module.Scopes, operand: core.Operand) -> Option[mir.Place] {
   let target = match operand {
     Place(place) => copy place
@@ -341,15 +375,19 @@ fn lower_proof_mut_place(scopes: emitter_module.Scopes, operand: core.Operand) -
   }
   let Local(local, ..) = target.root else { return None }
   let index = scopes.find_source(local)?
-  var place = mir.Place.local(index)
-  for step in target.projections {
-    match step {
-      Reflected(..) | Element(..) | Range(..) => break
-      Field(selection, ..) => mut place.projections.push(field_selection_projection(selection))
-      Deref(..) => mut place.projections.push(mir.Projection.DerefMut)
-    }
-  }
+  let (place, _) = follow_proof_path(index, target.projections)
   Some(own place)
+}
+
+fn lower_proof_argument(scopes: emitter_module.Scopes, argument: core.Argument) -> mir.Argument {
+  let place = if argument.mode is Mut { lower_proof_mut_place(scopes, argument.value) } else { None }
+  let value = match own place {
+    Some(target) => mir.Operand.Borrow(
+      place: own target, operand_type: types.unit_type(), mode: language.Mode.Mut, origin: argument.value.origin(),
+    )
+    None => emitter_module.unit_value()
+  }
+  mir.Argument(mode: argument.mode, own value, is_borrowed_capture: false, is_proof: true)
 }
 
 fn lower_call_arguments(
@@ -362,59 +400,25 @@ fn lower_call_arguments(
 ) -> Option[List[mir.Argument]]
   uses Panic, RunForever
 {
-  var loans = OperandLoans.create(arguments.length())
-  var lowered: List[mir.Argument] = List.with_capacity(arguments.length())
-  for index, argument in arguments.enumerate() {
-    if argument.is_proof {
-      let arg_origin = argument.value.origin()
-      let proof_operand = if argument.mode is Mut {
-        match lower_proof_mut_place(emitter.scopes, argument.value) {
-          Some(place) => mir.Operand.Borrow(
-            own place,
-            operand_type: types.unit_type(),
-            mode: language.Mode.Mut,
-            origin: arg_origin,
-          )
-          None => mir.Operand.Immediate(value: mir.Constant.Unit, operand_type: types.unit_type())
-        }
-      } else {
-        mir.Operand.Immediate(value: mir.Constant.Unit, operand_type: types.unit_type())
-      }
-      mut lowered.push(
-        mir.Argument(mode: argument.mode, value: own proof_operand, is_borrowed_capture: false, is_proof: true),
-      )
-      continue
-    }
+  evaluate_in_order(mut emitter, mut lambdas, arguments, evaluate: fn(inner, inner_lambdas, loans, index, argument) {
+    if argument.is_proof { return Some(lower_proof_argument(inner.scopes, argument)) }
     let arg_type = argument.value.value_type()
     let arg_origin = argument.value.origin()
     let is_viewed = result_sources.any(fn(entry) { entry.includes(index) })
     let extends_value = result_sources.any(fn(entry) { entry.borrows(index) })
     let arg_scope = if is_viewed { extension_scope } else { None }
-    let evaluated = match lower_operand(mut emitter, mut lambdas, argument.mode, argument.value, arg_scope) {
-      Some(passed) => match extension_scope {
-        Some(target_scope_id) if extends_value && argument.mode is Read && argument.value is Value(_) =>
-          emitter_module.extend_operand(mut emitter.cfg, mut emitter.scopes, target_scope_id, passed, arg_type, arg_origin)
-        _ => own passed
-      }
-      None => {
-        loans.finish(mut emitter.cfg, mut emitter.scopes)
-        return None
-      }
+    let lowered = lower_operand(mut inner, mut inner_lambdas, argument.mode, argument.value, arg_scope)?
+    let evaluated = match extension_scope {
+      Some(target_scope_id) if extends_value && argument.mode is Read && argument.value is Value(_) =>
+        emitter_module.extend_operand(mut inner.cfg, mut inner.scopes, target_scope_id, lowered, arg_type, arg_origin)
+      _ => own lowered
     }
-    let held = mut loans.step(
-      mut emitter.cfg,
-      mut emitter.scopes,
-      value: evaluated,
-      value_type: arg_type,
-      origin: arg_origin,
-    )
+    let held = mut loans.step(mut inner.cfg, mut inner.scopes, evaluated, arg_type, arg_origin)
     let passed = if index == 0 && argument.mode is Read && callee.target is Operation(call) && !types.is_view(call.subject) {
       dereference_receiver(own held)
     } else { own held }
-    mut lowered.push(make_call_argument(argument.mode, own passed))
-  }
-  loans.finish(mut emitter.cfg, mut emitter.scopes)
-  Some(own lowered)
+    Some(make_call_argument(argument.mode, own passed))
+  })
 }
 
 fn dereference_receiver(receiver: own mir.Operand) -> mir.Operand {
@@ -498,54 +502,15 @@ fn lower_call_value(
 fn lower_operands(
   emitter: mut emitter_module.GraphEmitter,
   lambdas: mut List[mir.LambdaBody],
-  nodes: List[core.Expression],
+  nodes: List[view core.Expression],
   extension_scope: Option[UInt64],
 ) -> Option[List[mir.Operand]]
   uses Panic, RunForever
 {
-  var loans = OperandLoans.create(nodes.length())
-  var operands: List[mir.Operand] = []
-  for node in nodes {
-    match lower_expression(mut emitter, mut lambdas, node, extension_scope) {
-      Some(value) => {
-        let held = mut loans.step(mut emitter.cfg, mut emitter.scopes, value, node.expression_type, node.origin)
-        mut operands.push(own held)
-      }
-      None => {
-        loans.finish(mut emitter.cfg, mut emitter.scopes)
-        return None
-      }
-    }
-  }
-  loans.finish(mut emitter.cfg, mut emitter.scopes)
-  Some(own operands)
-}
-
-fn evaluate_pair(
-  emitter: mut emitter_module.GraphEmitter,
-  lambdas: mut List[mir.LambdaBody],
-  first: core.Expression,
-  second: core.Expression,
-) -> Option[(mir.Operand, mir.Operand)]
-  uses Panic, RunForever
-{
-  var loans = OperandLoans.create(2)
-  let first_value = match lower_expression(mut emitter, mut lambdas, first, None) {
-    Some(value) => mut loans.step(mut emitter.cfg, mut emitter.scopes, value, first.expression_type, first.origin)
-    None => {
-      loans.finish(mut emitter.cfg, mut emitter.scopes)
-      return None
-    }
-  }
-  let second_value = match lower_expression(mut emitter, mut lambdas, second, None) {
-    Some(value) => mut loans.step(mut emitter.cfg, mut emitter.scopes, value, second.expression_type, second.origin)
-    None => {
-      loans.finish(mut emitter.cfg, mut emitter.scopes)
-      return None
-    }
-  }
-  loans.finish(mut emitter.cfg, mut emitter.scopes)
-  Some((own first_value, own second_value))
+  evaluate_in_order(mut emitter, mut lambdas, nodes, evaluate: fn(inner, inner_lambdas, loans, _, node) {
+    let value = lower_expression(mut inner, mut inner_lambdas, node, extension_scope)?
+    Some(mut loans.step(mut inner.cfg, mut inner.scopes, value, node.expression_type, node.origin))
+  })
 }
 
 fn checked_subject(node: core.Expression) -> view types.Type
@@ -557,7 +522,7 @@ fn checked_subject(node: core.Expression) -> view types.Type
 
 fn lower_checked_construction(
   emitter: mut emitter_module.GraphEmitter, node: core.Expression, value: own mir.Rvalue, predicate: Option[view core.Callee],
-) -> mir.Operand
+) -> Option[mir.Operand]
   uses Panic, RunForever
 {
   let origin = node.origin
@@ -578,21 +543,20 @@ fn lower_checked_construction(
   let output = emitter_module.allocate_temporary(mut emitter.cfg, mut emitter.scopes, node.expression_type, origin)
   let accepted = mut emitter.cfg.allocate_block()
   let rejected = mut emitter.cfg.allocate_block()
-  let joined = mut emitter.cfg.allocate_block()
+  var join = Join.create(mut emitter.cfg, target: Some(output))
   mut emitter.cfg.branch_on(condition, yes: accepted, no: rejected, origin)
   mut emitter.cfg.start_block(accepted)
   let payload = mir.ConstructField(field: types.well_known_field_index(well_known.Field.OptionSomeValue), value: emitter_module.make_use(candidate, subject, origin))
   mut emitter.cfg.initialize(output, mir.Rvalue.Construct(
     variant: Some(types.well_known_variant_index(well_known.Variant.OptionSome)), fields: [own payload], constructed_type: copy node.expression_type,
   ), origin)
-  mut emitter.cfg.close_current(mir.Terminator.Goto(target: joined), origin)
+  mut join.arrive(mut emitter.cfg, origin)
   mut emitter.cfg.start_block(rejected)
   mut emitter.cfg.initialize(output, mir.Rvalue.Construct(
     variant: Some(types.well_known_variant_index(well_known.Variant.OptionNone)), fields: [], constructed_type: copy node.expression_type,
   ), origin)
-  mut emitter.cfg.close_current(mir.Terminator.Goto(target: joined), origin)
-  mut emitter.cfg.start_block(joined)
-  emitter_module.make_use(output, node.expression_type, origin)
+  mut join.arrive(mut emitter.cfg, origin)
+  join.finish(mut emitter.cfg, node.expression_type, origin)
 }
 
 fn construct_fields(
@@ -604,27 +568,12 @@ fn construct_fields(
   uses Panic, RunForever
 {
   let runtime_fields = fields.filter(fn(field) { !field.is_proof })
-  var loans = OperandLoans.create(runtime_fields.length())
-  var result: List[mir.ConstructField] = []
-  for field in runtime_fields {
-    let lowered = match lower_expression(mut emitter, mut lambdas, field.value, extension_scope) {
-      Some(operand) => operand
-      None => {
-        loans.finish(mut emitter.cfg, mut emitter.scopes)
-        return None
-      }
-    }
-    let held = mut loans.step(
-      mut emitter.cfg,
-      mut emitter.scopes,
-      value: lowered,
-      value_type: field.value.expression_type,
-      origin: field.value.origin,
-    )
-    mut result.push(mir.ConstructField(field: field.field, value: own held))
+  let values = lower_operands(mut emitter, mut lambdas, runtime_fields.map(fn(field) { field.value }), extension_scope)?
+  var constructed: List[mir.ConstructField] = List.with_capacity(values.length())
+  for field, value in runtime_fields.zip(values) {
+    mut constructed.push(mir.ConstructField(field: field.field, value: copy value))
   }
-  loans.finish(mut emitter.cfg, mut emitter.scopes)
-  Some(own result)
+  Some(own constructed)
 }
 
 fn make_borrow(written: core.Place, place: mir.Place, mode: language.Mode) -> mir.Operand {
@@ -646,9 +595,9 @@ fn lower_operand(
   uses Panic, RunForever
 {
   match passed {
-    Place(written) => match lower_place(mut emitter, mut lambdas, written, extension_scope) {
-      Some(place) => Some(make_borrow(written, place, mode))
-      None => None
+    Place(written) => {
+      let place = lower_place(mut emitter, mut lambdas, written, extension_scope)?
+      Some(make_borrow(written, place, mode))
     }
     Value(value) => lower_expression(mut emitter, mut lambdas, value, extension_scope)
   }
@@ -661,12 +610,8 @@ fn lower_held_expression(
 ) -> Option[mir.Operand]
   uses Panic, RunForever
 {
-  match lower_expression(mut emitter, mut lambdas, value, None) {
-    Some(operand) => Some(
-      emitter_module.hold_operand(mut emitter.cfg, mut emitter.scopes, operand, value.expression_type, value.origin),
-    )
-    None => None
-  }
+  let operand = lower_expression(mut emitter, mut lambdas, value, None)?
+  Some(emitter_module.hold_operand(mut emitter.cfg, mut emitter.scopes, operand, value.expression_type, value.origin))
 }
 
 fn lower_place(
@@ -692,23 +637,13 @@ fn lower_place(
         held_type: original.value_type(),
         read_type: written_expr.expression_type,
       )
-    Temporary(written_expr) => match lower_expression(mut emitter, mut lambdas, written_expr, extension_scope) {
-      Some(value) => {
-        let local = emitter_module.allocate_temporary_in(
-          mut emitter.cfg,
-          mut emitter.scopes,
-          extension_scope,
-          written_expr.expression_type,
-          written_expr.origin,
-        )
-        mut emitter.cfg.initialize(
-          local,
-          mir.Rvalue.Operand(value: own value),
-          written_expr.origin,
-        )
-        mir.Place.local(local)
-      }
-      None => return None
+    Temporary(written_expr) => {
+      let value = lower_expression(mut emitter, mut lambdas, written_expr, extension_scope)?
+      let local = emitter_module.allocate_temporary_in(
+        mut emitter.cfg, mut emitter.scopes, extension_scope, written_expr.expression_type, written_expr.origin,
+      )
+      mut emitter.cfg.initialize(local, mir.Rvalue.Operand(own value), written_expr.origin)
+      mir.Place.local(local)
     }
   }
   var current_type = copy written.root.value_type()
@@ -771,38 +706,33 @@ fn allocate_value_local(
   }
 }
 
-fn assign_branch_result(
-  cfg: mut emitter_module.Cfg,
-  result_local: Option[UInt64],
-  value: own Option[mir.Operand],
-  origin: core.Origin,
-) {
-  match own value, result_local {
-    Some(operand), Some(local) => mut cfg.initialize(
-      local,
-      mir.Rvalue.Operand(value: own operand),
-      origin,
-    )
-    _, _ => {}
+type Join(block: UInt64, target: Option[UInt64], is_reached: Bool)
+
+fn Join.create(cfg: mut emitter_module.Cfg, target: Option[UInt64]) -> Join {
+  Join(block: mut cfg.allocate_block(), target, is_reached: false)
+}
+
+fn Join.assign(self, cfg: mut emitter_module.Cfg, value: own Option[mir.Operand], origin: core.Origin) {
+  if own value is Some(operand) && self.target is Some(local) {
+    mut cfg.initialize(local, mir.Rvalue.Operand(value: own operand), origin)
   }
 }
 
-fn finish_joined_value(
-  cfg: mut emitter_module.Cfg,
-  joined: UInt64,
-  reaches_joined: Bool,
-  result_local: Option[UInt64],
-  value_type: types.Type,
-  origin: core.Origin,
-) -> Option[mir.Operand] {
-  if reaches_joined {
-    mut cfg.start_block(joined)
-    match result_local {
-      Some(local) => Some(emitter_module.make_use(local, value_type, origin))
-      None => Some(emitter_module.unit_value())
-    }
-  } else {
-    None
+fn Join.arrive(mut self, cfg: mut emitter_module.Cfg, origin: core.Origin)
+  uses Panic
+{
+  if cfg.reaches() {
+    mut cfg.close_current(mir.Terminator.Goto(target: self.block), origin)
+    self.is_reached = true
+  }
+}
+
+fn Join.finish(self, cfg: mut emitter_module.Cfg, value_type: types.Type, origin: core.Origin) -> Option[mir.Operand] {
+  if !self.is_reached { return None }
+  mut cfg.start_block(self.block)
+  match self.target {
+    Some(local) => Some(emitter_module.make_use(local, value_type, origin))
+    None => Some(emitter_module.unit_value())
   }
 }
 
@@ -816,43 +746,15 @@ fn materialize_boolean(
 ) -> Option[mir.Operand]
   uses Panic
 {
-  let joined = mut cfg.allocate_block()
-  let reaches_yes = cfg.is_block_reached(yes)
-  let reaches_no = cfg.is_block_reached(no)
-  if reaches_yes {
-    mut cfg.start_block(yes)
-    mut cfg.initialize(
-      target,
-      mir.Rvalue.Operand(
-        value: mir.Operand.Immediate(
-          value: mir.Constant.Boolean(value: true),
-          operand_type: types.bool_type(),
-        ),
-      ),
-      origin,
-    )
-    mut cfg.close_current(mir.Terminator.Goto(target: joined), origin)
+  var join = Join.create(mut cfg, target: Some(target))
+  for block, value in [(yes, true), (no, false)] {
+    if cfg.is_block_reached(block) {
+      mut cfg.start_block(block)
+      join.assign(mut cfg, Some(emitter_module.boolean_value(value)), origin)
+      mut join.arrive(mut cfg, origin)
+    }
   }
-  if reaches_no {
-    mut cfg.start_block(no)
-    mut cfg.initialize(
-      target,
-      mir.Rvalue.Operand(
-        value: mir.Operand.Immediate(
-          value: mir.Constant.Boolean(value: false),
-          operand_type: types.bool_type(),
-        ),
-      ),
-      origin,
-    )
-    mut cfg.close_current(mir.Terminator.Goto(target: joined), origin)
-  }
-  if reaches_yes || reaches_no {
-    mut cfg.start_block(joined)
-    Some(emitter_module.make_use(target, value_type, origin))
-  } else {
-    None
-  }
+  join.finish(mut cfg, value_type, origin)
 }
 
 fn branch_expression(
@@ -1290,6 +1192,15 @@ fn bind_pattern(
   }
 }
 
+fn replace_pattern_kind(pattern: core.Pattern, kind: own core.PatternKind) -> core.Pattern {
+  core.Pattern(
+    own kind,
+    annotation: copy pattern.annotation,
+    pattern_type: copy pattern.pattern_type,
+    origin: pattern.origin,
+  )
+}
+
 fn expand_single_pattern(pattern: core.Pattern) -> List[core.Pattern]
   ensures !result.is_empty()
 {
@@ -1304,31 +1215,35 @@ fn expand_single_pattern(pattern: core.Pattern) -> List[core.Pattern]
       expanded
     }
     Variant(variant, fields, selection) => expand_field_patterns(fields).map(fn(expanded_fields) {
-      core.Pattern(
-        kind: core.PatternKind.Variant(variant: variant, fields: copy expanded_fields, selection),
-        annotation: copy pattern.annotation,
-        pattern_type: copy pattern.pattern_type,
-        origin: pattern.origin,
-      )
+      replace_pattern_kind(pattern, core.PatternKind.Variant(variant, fields: copy expanded_fields, selection))
     })
     Record(fields) => expand_field_patterns(fields).map(fn(expanded_fields) {
-      core.Pattern(
-        kind: core.PatternKind.Record(fields: copy expanded_fields),
-        annotation: copy pattern.annotation,
-        pattern_type: copy pattern.pattern_type,
-        origin: pattern.origin,
-      )
+      replace_pattern_kind(pattern, core.PatternKind.Record(fields: copy expanded_fields))
     })
     Tuple(elements) => expand_patterns(elements).map(fn(expanded_elements) {
-      core.Pattern(
-        kind: core.PatternKind.Tuple(elements: copy expanded_elements),
-        annotation: copy pattern.annotation,
-        pattern_type: copy pattern.pattern_type,
-        origin: pattern.origin,
-      )
+      replace_pattern_kind(pattern, core.PatternKind.Tuple(elements: copy expanded_elements))
     })
     _ => [copy pattern]
   }
+}
+
+fn extend_combinations[Part: Copyable](combinations: List[List[Part]], choices: List[Part]) -> List[List[Part]]
+  requires !combinations.is_empty() && !choices.is_empty()
+  ensures !result.is_empty()
+{
+  var extended: List[List[Part]] = []
+  for prefix in combinations
+    invariant visited.length() == 0 || !extended.is_empty()
+  {
+    for choice in choices
+      invariant visited.length() == 0 || !extended.is_empty()
+    {
+      var combination = copy prefix
+      mut combination.push(copy choice)
+      mut extended.push(own combination)
+    }
+  }
+  extended
 }
 
 fn expand_field_patterns(fields: List[core.FieldPattern]) -> List[List[core.FieldPattern]]
@@ -1338,24 +1253,12 @@ fn expand_field_patterns(fields: List[core.FieldPattern]) -> List[List[core.Fiel
   for field in fields
     invariant !combinations.is_empty()
   {
-    let expanded_inner = if field.is_proof {
-      [copy field.pattern]
+    let choices = if field.is_proof {
+      [copy field]
     } else {
-      expand_single_pattern(field.pattern)
+      expand_single_pattern(field.pattern).map(fn(inner) { (copy field) with (pattern: copy inner) })
     }
-    var next_combinations: List[List[core.FieldPattern]] = []
-    for prefix in combinations
-      invariant visited.length() == 0 || !next_combinations.is_empty()
-    {
-      for inner in expanded_inner
-        invariant visited.length() == 0 || !next_combinations.is_empty()
-      {
-        var extended = copy prefix
-        mut extended.push((copy field) with (pattern: copy inner))
-        mut next_combinations.push(own extended)
-      }
-    }
-    combinations = own next_combinations
+    combinations = extend_combinations(combinations, choices)
   }
   combinations
 }
@@ -1367,20 +1270,7 @@ fn expand_patterns(patterns: List[core.Pattern]) -> List[List[core.Pattern]]
   for pattern in patterns
     invariant !combinations.is_empty()
   {
-    let expanded_pattern = expand_single_pattern(pattern)
-    var next_combinations: List[List[core.Pattern]] = []
-    for prefix in combinations
-      invariant visited.length() == 0 || !next_combinations.is_empty()
-    {
-      for item in expanded_pattern
-        invariant visited.length() == 0 || !next_combinations.is_empty()
-      {
-        var extended = copy prefix
-        mut extended.push(copy item)
-        mut next_combinations.push(own extended)
-      }
-    }
-    combinations = own next_combinations
+    combinations = extend_combinations(combinations, expand_single_pattern(pattern))
   }
   combinations
 }
@@ -1571,17 +1461,9 @@ fn lower_scrutinee(
 {
   match matched {
     Place(written) => lower_place(mut emitter, mut lambdas, written, extension_scope)
-    Value(value) => match lower_expression(mut emitter, mut lambdas, value, extension_scope) {
-      Some(operand) => {
-        let local = emitter_module.allocate_temporary(mut emitter.cfg, mut emitter.scopes, matched.value_type(), matched.origin())
-        mut emitter.cfg.initialize(
-          local,
-          mir.Rvalue.Operand(value: own operand),
-          matched.origin(),
-        )
-        Some(mir.Place.local(local))
-      }
-      None => None
+    Value(value) => {
+      let operand = lower_expression(mut emitter, mut lambdas, value, extension_scope)?
+      Some(emitter_module.store_temporary(mut emitter.cfg, mut emitter.scopes, operand, matched.value_type(), matched.origin()))
     }
   }
 }
@@ -1596,11 +1478,7 @@ fn lower_scrutinee_place(
   match value {
     Borrow(place, ..) => copy place
     Use(place, ..) if cfg.temporary_of_operand(value) is Some(_) => copy place
-    _ => {
-      let local = emitter_module.allocate_temporary(mut cfg, mut scopes, value_type, origin)
-      mut cfg.initialize(local, mir.Rvalue.Operand(value: copy value), origin)
-      mir.Place.local(local)
-    }
+    _ => emitter_module.store_temporary(mut cfg, mut scopes, value, value_type, origin)
   }
 }
 
@@ -1669,51 +1547,22 @@ fn lower_match(
   let arms = matched.arms
   let origin = node.origin
   let scrutinee_scope = mut emitter.scopes.enter_scope()
-  var loans = OperandLoans.create(scrutinees.length())
-  var evaluated: List[mir.Operand] = []
+  let scrutinee_values = evaluate_in_order[core.Operand, mir.Operand](mut emitter, mut lambdas, scrutinees, evaluate: fn(inner, inner_lambdas, loans, _, scrutinee) {
+    let value = lower_operand(mut inner, mut inner_lambdas, language.Mode.Read, scrutinee, None)?
+    Some(mut loans.step(mut inner.cfg, mut inner.scopes, value, scrutinee.value_type(), scrutinee.origin()))
+  })
   var scrutinee_places: List[Scrutinee] = []
-  var evaluation_succeeded = true
-  for scrutinee in scrutinees
-    invariant evaluation_succeeded ==> evaluated.length() == visited.length()
-  {
-    match lower_operand(mut emitter, mut lambdas, mode: language.Mode.Read, passed: scrutinee, None) {
-      Some(value) => {
-        let held = mut loans.step(
-          mut emitter.cfg,
-          mut emitter.scopes,
-          value,
-          scrutinee.value_type(),
-          scrutinee.origin(),
-        )
-        mut evaluated.push(own held)
-      }
-      None => {
-        evaluation_succeeded = false
-        break
-      }
-    }
-  }
-  loans.finish(mut emitter.cfg, mut emitter.scopes)
-  if evaluation_succeeded {
-    for scrutinee, evaluated_element in scrutinees.zip(evaluated) {
-      let place = lower_scrutinee_place(
-        mut emitter.cfg,
-        mut emitter.scopes,
-        evaluated_element,
-        scrutinee.value_type(),
-        scrutinee.origin(),
-      )
+  if scrutinee_values is Some(values) {
+    for scrutinee, value in scrutinees.zip(values) {
+      let place = lower_scrutinee_place(mut emitter.cfg, mut emitter.scopes, value, scrutinee.value_type(), scrutinee.origin())
       mut scrutinee_places.push(scrutinee_of_operand(place, scrutinee))
     }
   }
   mut emitter.scopes.exit_scrutinee_frame(scrutinee_scope)
-  if !evaluation_succeeded {
-    return None
-  }
+  let evaluated = (own scrutinee_values)?
   let result = allocate_value_local(mut emitter.cfg, mut emitter.scopes, destination, node)
-  let joined = mut emitter.cfg.allocate_block()
+  var join = Join.create(mut emitter.cfg, result)
   let lowered_arms = decide_arms(mut emitter.cfg, mut emitter.scopes, arms, scrutinee_places, scrutinee_scope, origin)
-  var reaches_joined = false
   for arm, lowered_arm in arms.zip(lowered_arms) {
     let entry = lowered_arm.entry
     let arm_scope = lowered_arm.scope
@@ -1807,16 +1656,17 @@ fn lower_match(
       }
       emitter_module.enter_guarded_block(mut emitter.cfg, mut emitter.scopes, arm_scope, arm.origin)
       let branch_value = lower_branch(mut emitter, mut lambdas, arm.body, arm.origin, destination, extension_scope)
-      assign_branch_result(mut emitter.cfg, result, own branch_value, arm.origin)
+      join.assign(mut emitter.cfg, own branch_value, arm.origin)
       emitter_module.exit_scope(mut emitter.cfg, mut emitter.scopes, arm.origin)
-      if emitter.cfg.reaches() {
-        mut emitter.cfg.close_current(mir.Terminator.Goto(target: joined), origin)
-        reaches_joined = true
-      }
+      mut join.arrive(mut emitter.cfg, origin)
     }
   }
   mut emitter.cfg.clear_current()
-  finish_joined_value(mut emitter.cfg, joined, reaches_joined, result, node.expression_type, origin)
+  join.finish(mut emitter.cfg, node.expression_type, origin)
+}
+
+fn hold_value(emitter: mut emitter_module.GraphEmitter, node: core.Expression, value: own mir.Rvalue) -> Option[mir.Operand] {
+  emitter_module.hold_rvalue(mut emitter.cfg, mut emitter.scopes, node.expression_type, node.origin, own value)
 }
 
 fn lower_expression(
@@ -1863,24 +1713,15 @@ fn lower_expression(
       value: mir.Constant.Abstract,
       operand_type: copy node.expression_type,
     ))
-    Literal(value) => emitter_module.hold_rvalue(
-      mut emitter.cfg,
-      mut emitter.scopes,
-      node.expression_type,
-      origin,
-      mir.Rvalue.Copy(value: read_literal(value, node.expression_type, origin)),
+    Literal(value) => hold_value(mut emitter, node, mir.Rvalue.Copy(value: read_literal(value, node.expression_type, origin)))
+    Use(place) => Some(
+      mir.Operand.Use(
+        consumption: mir.Consumption.MayMove,
+        place: lower_place(mut emitter, mut lambdas, place, extension_scope)?,
+        operand_type: copy node.expression_type,
+        origin: origin,
+      ),
     )
-    Use(place) => match lower_place(mut emitter, mut lambdas, place, extension_scope) {
-      Some(lowered_place) => Some(
-        mir.Operand.Use(
-          consumption: mir.Consumption.MayMove,
-          place: own lowered_place,
-          operand_type: copy node.expression_type,
-          origin: origin,
-        ),
-      )
-      None => None
-    }
     BorrowMut(place) => {
       let source = lower_place(mut emitter, mut lambdas, place, extension_scope)?
       let target = if types.is_mut(place.value_type()) {
@@ -1890,24 +1731,11 @@ fn lower_expression(
     }
     Copy(operand: copied, preserves_views) => {
       let copy_scope = if preserves_views { extension_scope } else { None }
-      match lower_operand(mut emitter, mut lambdas, mode: language.Mode.Read, passed: copied, copy_scope) {
-        Some(lowered) => emitter_module.hold_rvalue(
-          mut emitter.cfg,
-          mut emitter.scopes,
-          node.expression_type,
-          origin,
-          mir.Rvalue.Copy(value: own lowered),
-        )
-        None => None
-      }
+      let value = lower_operand(mut emitter, mut lambdas, language.Mode.Read, copied, copy_scope)?
+      hold_value(mut emitter, node, mir.Rvalue.Copy(own value))
     }
-    FunctionValue(function, instantiation, ..) => emitter_module.hold_rvalue(
-      mut emitter.cfg,
-      mut emitter.scopes,
-      node.expression_type,
-      origin,
-      mir.Rvalue.FunctionValue(function, instantiation: copy instantiation),
-    )
+    FunctionValue(function, instantiation, ..) =>
+      hold_value(mut emitter, node, mir.Rvalue.FunctionValue(function, instantiation: copy instantiation))
     Lambda as lambda_kind => {
       let Function(function_type) = types.strip_view(node.expression_type) else {
         Panic.crash("compiler bug in MIR: a lambda without a function type")
@@ -1920,90 +1748,41 @@ fn lower_expression(
         function_type,
         lambda_kind,
       )
-      emitter_module.hold_rvalue(mut emitter.cfg, mut emitter.scopes, node.expression_type, origin, own lambda)
+      hold_value(mut emitter, node, own lambda)
     }
     CheckedConstruct(variant, fields, predicate) => {
       let subject = checked_subject(node)
       let inputs = construct_fields(mut emitter, mut lambdas, fields, extension_scope)?
       let value = mir.Rvalue.Construct(variant, fields: own inputs, constructed_type: copy subject)
-      Some(lower_checked_construction(mut emitter, node, own value, Some(predicate)))
+      lower_checked_construction(mut emitter, node, own value, Some(predicate))
     }
     CheckedRefine(value: base, predicate) => {
       let value = lower_expression(mut emitter, mut lambdas, base, extension_scope)?
-      Some(lower_checked_construction(mut emitter, node, mir.Rvalue.Operand(own value), predicate))
+      lower_checked_construction(mut emitter, node, mir.Rvalue.Operand(own value), predicate)
     }
-    Construct(variant, fields, ..) => match construct_fields(mut emitter, mut lambdas, fields, extension_scope) {
-      Some(lowered_fields) => emitter_module.hold_rvalue(
-        mut emitter.cfg,
-        mut emitter.scopes,
-        node.expression_type,
-        origin,
-        mir.Rvalue.Construct(
-          variant,
-          fields: own lowered_fields,
-          constructed_type: copy node.expression_type,
-        ),
-      )
-      None => None
+    Construct(variant, fields, ..) => {
+      let lowered = construct_fields(mut emitter, mut lambdas, fields, extension_scope)?
+      hold_value(mut emitter, node, mir.Rvalue.Construct(variant, fields: own lowered, constructed_type: copy node.expression_type))
     }
-    SequenceLiteral(elements) => match lower_operands(mut emitter, mut lambdas, nodes: elements, extension_scope) {
-      Some(lowered_elements) => emitter_module.hold_rvalue(
-        mut emitter.cfg,
-        mut emitter.scopes,
-        node.expression_type,
-        origin,
-        mir.Rvalue.Array(elements: own lowered_elements),
-      )
-      None => None
+    SequenceLiteral(elements) => {
+      let lowered = lower_operands(mut emitter, mut lambdas, elements.map(fn(element) { element }), extension_scope)?
+      hold_value(mut emitter, node, mir.Rvalue.Array(elements: own lowered))
     }
-    Tuple(elements) => match lower_operands(mut emitter, mut lambdas, nodes: elements, extension_scope) {
-      Some(lowered_elements) => emitter_module.hold_rvalue(
-        mut emitter.cfg,
-        mut emitter.scopes,
-        node.expression_type,
-        origin,
-        mir.Rvalue.Tuple(elements: own lowered_elements),
-      )
-      None => None
+    Tuple(elements) => {
+      let lowered = lower_operands(mut emitter, mut lambdas, elements.map(fn(element) { element }), extension_scope)?
+      hold_value(mut emitter, node, mir.Rvalue.Tuple(elements: own lowered))
     }
     RecordUpdate(base, updates) => {
       let runtime_updates = updates.filter(fn(update) { !update.is_proof })
-      var loans = OperandLoans.create(1 + runtime_updates.length())
-      let base_value = match lower_expression(mut emitter, mut lambdas, base, extension_scope) {
-        Some(value) => mut loans.step(mut emitter.cfg, mut emitter.scopes, value, base.expression_type, base.origin)
-        None => {
-          loans.finish(mut emitter.cfg, mut emitter.scopes)
-          return None
-        }
-      }
-      var update_values: List[mir.Operand] = []
-      for update in runtime_updates
-        invariant update_values.length() == visited.length()
-      {
-        match lower_expression(mut emitter, mut lambdas, update.value, extension_scope) {
-          Some(value) => {
-            let held = mut loans.step(
-              mut emitter.cfg,
-              mut emitter.scopes,
-              value,
-              update.value.expression_type,
-              update.value.origin,
-            )
-            mut update_values.push(own held)
-          }
-          None => {
-            loans.finish(mut emitter.cfg, mut emitter.scopes)
-            return None
-          }
-        }
-      }
-      loans.finish(mut emitter.cfg, mut emitter.scopes)
+      var written: List[view core.Expression] = [base]
+      mut written.append(runtime_updates.map(fn(update) { update.value }))
+      let values = lower_operands(mut emitter, mut lambdas, written, extension_scope)?
       let local = emitter_module.allocate_temporary(mut emitter.cfg, mut emitter.scopes, node.expression_type, origin)
-      mut emitter.cfg.initialize(local, mir.Rvalue.Operand(value: own base_value), origin)
-      for update, update_value in runtime_updates.zip(update_values) {
+      mut emitter.cfg.initialize(local, mir.Rvalue.Operand(value: copy values[0]), origin)
+      for update, value in runtime_updates.zip(values[1..]) {
         mut emitter.cfg.assign(
           make_field_path(mir.Place.local(local), update.path),
-          mir.Rvalue.Operand(value: copy update_value),
+          mir.Rvalue.Operand(value: copy value),
           update.value.origin,
           is_initialization: false,
         )
@@ -2020,31 +1799,15 @@ fn lower_expression(
       })
       loans.finish(mut emitter.cfg, mut emitter.scopes)
       let operation = lowered?
-      emitter_module.hold_rvalue(mut emitter.cfg, mut emitter.scopes, node.expression_type, origin, mir.Rvalue.Operation(own operation))
+      hold_value(mut emitter, node, mir.Rvalue.Operation(own operation))
     }
-    Compare(comparison, left, right) => match evaluate_pair(mut emitter, mut lambdas, first: left, second: right) {
-      Some((left_operand, right_operand)) => emitter_module.hold_rvalue(
-        mut emitter.cfg,
-        mut emitter.scopes,
-        node.expression_type,
-        origin,
-        mir.Rvalue.Compare(
-          comparison: comparison,
-          left: own left_operand,
-          right: own right_operand,
-        ),
-      )
-      None => None
+    Compare(comparison, left, right) => {
+      let operands = lower_operands(mut emitter, mut lambdas, [left, right], None)?
+      hold_value(mut emitter, node, mir.Rvalue.Compare(comparison, left: copy operands[0], right: copy operands[1]))
     }
-    Not(inner) => match lower_expression(mut emitter, mut lambdas, inner, None) {
-      Some(value) => emitter_module.hold_rvalue(
-        mut emitter.cfg,
-        mut emitter.scopes,
-        node.expression_type,
-        origin,
-        mir.Rvalue.Not(value: own value),
-      )
-      None => None
+    Not(inner) => {
+      let value = lower_expression(mut emitter, mut lambdas, inner, None)?
+      hold_value(mut emitter, node, mir.Rvalue.Not(own value))
     }
     Connective(..) | Matches(..) => lower_truth_value(mut emitter, mut lambdas, node)
     Convert(conversion: Refine | Widen, value) =>
@@ -2055,38 +1818,13 @@ fn lower_expression(
         None => core.Place.temporary(expression: copy viewed)
       }
       let lowered_place = if viewed.kind is BorrowMut(_) {
-        match lower_expression(mut emitter, mut lambdas, viewed, extension_scope) {
-          Some(value) => {
-            let local = emitter_module.allocate_temporary(mut emitter.cfg, mut emitter.scopes, viewed.expression_type, viewed.origin)
-            mut emitter.cfg.initialize(local, mir.Rvalue.Operand(value: own value), viewed.origin)
-            Some(mir.Place.local(local))
-          }
-          None => None
-        }
+        let value = lower_expression(mut emitter, mut lambdas, viewed, extension_scope)?
+        emitter_module.store_temporary(mut emitter.cfg, mut emitter.scopes, value, viewed.expression_type, viewed.origin)
       } else {
-        lower_place(mut emitter, mut lambdas, viewed_place, extension_scope)
+        lower_place(mut emitter, mut lambdas, viewed_place, extension_scope)?
       }
-      match own lowered_place {
-        Some(place) => emitter_module.hold_rvalue(
-          mut emitter.cfg,
-          mut emitter.scopes,
-          node.expression_type,
-          origin,
-          mir.Rvalue.ToView(
-            value: mir.Operand.Borrow(
-              place: read_through_view(
-                own place,
-                held_type: viewed_place.value_type(),
-                read_type: viewed.expression_type,
-              ),
-              operand_type: copy viewed.expression_type,
-              mode: language.Mode.Read,
-              origin: viewed.origin,
-            ),
-          ),
-        )
-        None => None
-      }
+      let source = read_through_view(own lowered_place, held_type: viewed_place.value_type(), read_type: viewed.expression_type)
+      hold_value(mut emitter, node, mir.Rvalue.ToView(value: read_place(source, viewed.expression_type, viewed.origin)))
     }
     If(..) | Reflect(..) | Match(..) | Block(_) => lower_branching_expression(
       mut emitter,
@@ -2097,44 +1835,22 @@ fn lower_expression(
     )
     Provide(implementations, body) => {
       let body_scope = extension_scope.or(emitter.scopes.top())
-      var loans = OperandLoans.create(implementations.length())
-      var provided_list: List[mir.Provided] = []
-      var all_evaluated = true
-      for implementation in implementations {
-        match lower_operand(mut emitter, mut lambdas, implementation.mode, implementation.value, None) {
-          Some(value) => {
-            let storage = if implementation.mode is Own && value is Use(..)
-              && emitter.cfg.temporary_of_operand(value) is None {
-              emitter_module.hold_rvalue(mut emitter.cfg, mut emitter.scopes, implementation.value_type, implementation.origin,
-                mir.Rvalue.Operand(value: own value))?
-            } else { own value }
-            let held = mut loans.step(
-              mut emitter.cfg,
-              mut emitter.scopes,
-              storage,
-              implementation.value_type,
-              implementation.origin,
-            )
-            mut provided_list.push(
-              mir.Provided(
-                receiver: copy implementation.receiver,
-                mode: implementation.mode,
-                value: own held,
-                provides: copy implementation.provides,
-                origin: implementation.origin,
-              ),
-            )
-          }
-          None => {
-            all_evaluated = false
-            break
-          }
-        }
-      }
-      loans.finish(mut emitter.cfg, mut emitter.scopes)
-      if !all_evaluated {
-        return None
-      }
+      let provided_list = evaluate_in_order[core.Implementation, mir.Provided](mut emitter, mut lambdas, implementations, evaluate: fn(inner, inner_lambdas, loans, _, implementation) {
+        let value = lower_operand(mut inner, mut inner_lambdas, implementation.mode, implementation.value, None)?
+        let storage = if implementation.mode is Own && value is Use(..) && inner.cfg.temporary_of_operand(value) is None {
+          emitter_module.hold_rvalue(mut inner.cfg, mut inner.scopes, implementation.value_type, implementation.origin,
+            mir.Rvalue.Operand(value: own value))?
+        } else { own value }
+        Some(
+          mir.Provided(
+            receiver: copy implementation.receiver,
+            mode: implementation.mode,
+            value: mut loans.step(mut inner.cfg, mut inner.scopes, storage, implementation.value_type, implementation.origin),
+            provides: copy implementation.provides,
+            origin: implementation.origin,
+          ),
+        )
+      })?
       let loan = mut emitter.cfg.allocate_loan()
       mut emitter.cfg.emit_statement(
         mir.GraphStatementKind.ProvideStart(
@@ -2197,7 +1913,7 @@ fn lower_expression(
     }
     Convert(conversion: ToOwned, value: inner) => {
       let value = lower_expression(mut emitter, mut lambdas, inner, extension_scope)?
-      emitter_module.hold_rvalue(mut emitter.cfg, mut emitter.scopes, node.expression_type, origin, mir.Rvalue.Operand(own value))
+      hold_value(mut emitter, node, mir.Rvalue.Operand(own value))
     }
     Echo(inner) => {
       let value = lower_expression(mut emitter, mut lambdas, inner, extension_scope)?
@@ -2205,9 +1921,8 @@ fn lower_expression(
         Use(place, operand_type, ..) | Borrow(place, operand_type, ..) =>
           show_value(mut emitter.cfg, mut emitter.scopes, place, operand_type, origin)
         Immediate(..) => {
-          let local = emitter_module.allocate_temporary(mut emitter.cfg, mut emitter.scopes, inner.expression_type, origin)
-          mut emitter.cfg.initialize(local, mir.Rvalue.Operand(value: copy value), origin)
-          show_value(mut emitter.cfg, mut emitter.scopes, mir.Place.local(local), inner.expression_type, origin)
+          let place = emitter_module.store_temporary(mut emitter.cfg, mut emitter.scopes, value, inner.expression_type, origin)
+          show_value(mut emitter.cfg, mut emitter.scopes, place, inner.expression_type, origin)
         }
       }
       mut emitter.cfg.emit_basic(mir.Basic.Echo(own text), origin)
@@ -2247,19 +1962,15 @@ fn lower_branching_expression(
         return None
       }
       let result_local = allocate_value_local(mut emitter.cfg, mut emitter.scopes, destination, node)
-      let joined = mut emitter.cfg.allocate_block()
-      var reaches_joined = false
+      var join = Join.create(mut emitter.cfg, target: result_local)
       if reaches_yes {
         mut emitter.cfg.start_block(yes)
         emitter_module.enter_guarded_block(mut emitter.cfg, mut emitter.scopes, scope_id, tested.origin)
         let then_value = lower_branch(mut emitter, mut lambdas, body: then_branch, enclosing: origin, destination, extension_scope)
-        assign_branch_result(mut emitter.cfg, result_local, own then_value, origin)
+        join.assign(mut emitter.cfg, own then_value, origin)
         mut emitter.cfg.record_point(mir.ProgramPoint.ThenEnd(node: node.id))
         emitter_module.exit_scope(mut emitter.cfg, mut emitter.scopes, tested.origin)
-        if emitter.cfg.reaches() {
-          mut emitter.cfg.close_current(mir.Terminator.Goto(target: joined), origin)
-          reaches_joined = true
-        }
+        mut join.arrive(mut emitter.cfg, origin)
       }
       if reaches_no {
         mut emitter.cfg.start_block(no)
@@ -2267,21 +1978,17 @@ fn lower_branching_expression(
         let _ = mut emitter.scopes.enter_scope()
         if else_branch is Some(else_body) {
           let else_value = lower_branch(mut emitter, mut lambdas, else_body, origin, destination, extension_scope)
-          assign_branch_result(mut emitter.cfg, result_local, own else_value, origin)
+          join.assign(mut emitter.cfg, own else_value, origin)
         }
         mut emitter.cfg.record_point(mir.ProgramPoint.ElseEnd(node: node.id))
         emitter_module.exit_scope(mut emitter.cfg, mut emitter.scopes, origin)
-        if emitter.cfg.reaches() {
-          mut emitter.cfg.close_current(mir.Terminator.Goto(target: joined), origin)
-          reaches_joined = true
-        }
+        mut join.arrive(mut emitter.cfg, origin)
       }
-      finish_joined_value(mut emitter.cfg, joined, reaches_joined, result_local, node.expression_type, origin)
+      join.finish(mut emitter.cfg, node.expression_type, origin)
     }
     Reflect(arms, ..) => {
       let result = allocate_value_local(mut emitter.cfg, mut emitter.scopes, destination, node)
-      let joined = mut emitter.cfg.allocate_block()
-      var reaches_joined = false
+      var join = Join.create(mut emitter.cfg, result)
       for arm in arms {
         let next = if arm.shape is Some(_) {
           let selected = mut emitter.cfg.allocate_block()
@@ -2296,19 +2003,16 @@ fn lower_branching_expression(
         } else { None }
         let _ = mut emitter.scopes.enter_scope()
         let value = lower_branch(mut emitter, mut lambdas, arm.body, arm.origin, destination, extension_scope)
-        assign_branch_result(mut emitter.cfg, result, own value, arm.origin)
+        join.assign(mut emitter.cfg, own value, arm.origin)
         emitter_module.exit_scope(mut emitter.cfg, mut emitter.scopes, arm.origin)
-        if emitter.cfg.reaches() {
-          mut emitter.cfg.close_current(mir.Terminator.Goto(target: joined), origin)
-          reaches_joined = true
-        }
+        mut join.arrive(mut emitter.cfg, origin)
         let Some(rejected) = next else { break }
         mut emitter.cfg.start_block(rejected)
       }
       if emitter.cfg.reaches() {
         mut emitter.cfg.close_current(mir.Terminator.Unreachable, origin)
       }
-      finish_joined_value(mut emitter.cfg, joined, reaches_joined, result, node.expression_type, origin)
+      join.finish(mut emitter.cfg, node.expression_type, origin)
     }
     Match as matched => lower_match(mut emitter, mut lambdas, node, matched, destination, extension_scope)
     Block(inner) => {
@@ -2661,19 +2365,7 @@ fn lower_statement(
     Proof(block) => core_walk.walk_block(core_walk.Reach.Everything, fn(part) modifies emitter {
       if part is Statement(statement) && statement.kind is Assign(target, ..)
         && target.root is Local(local, ..) && emitter.scopes.find_source(local) is Some(index) {
-        var place = mir.Place.local(index)
-        var is_elements = false
-        for step in target.projections {
-          match step {
-            Reflected(..) => break
-            Field(selection, ..) => mut place.projections.push(field_selection_projection(selection))
-            Deref(..) => mut place.projections.push(mir.Projection.DerefMut)
-            Element(..) | Range(..) => {
-              is_elements = true
-              break
-            }
-          }
-        }
+        let (place, is_elements) = follow_proof_path(index, target.projections)
         mut emitter.cfg.emit_statement(mir.GraphStatementKind.ProofWrite(own place, is_elements), statement.origin)
       }
     }, block)
@@ -2995,33 +2687,20 @@ fn lower_quantifier_decision(
       let target = emitter_module.allocate_temporary(mut emitter.cfg, mut emitter.scopes, types.bool_type(), origin)
       let evaluated = mut emitter.cfg.allocate_block()
       let decided = mut emitter.cfg.allocate_block()
-      let joined = mut emitter.cfg.allocate_block()
+      var join = Join.create(mut emitter.cfg, target: Some(target))
       mut emitter.cfg.branch_on(left, yes: evaluated, no: decided, origin: origin)
-      var reaches_joined = false
       if emitter.cfg.is_block_reached(evaluated) {
         mut emitter.cfg.start_block(evaluated)
-        if lower_expression(mut emitter, mut lambdas, body, None) is Some(right_value) {
-          mut emitter.cfg.initialize(target, mir.Rvalue.Operand(value: own right_value), origin)
-          mut emitter.cfg.close_current(mir.Terminator.Goto(target: joined), origin)
-          reaches_joined = true
-        }
+        let holds = lower_expression(mut emitter, mut lambdas, body, None)
+        join.assign(mut emitter.cfg, own holds, origin)
+        mut join.arrive(mut emitter.cfg, origin)
       }
       if emitter.cfg.is_block_reached(decided) {
         mut emitter.cfg.start_block(decided)
-        mut emitter.cfg.initialize(
-          target,
-          mir.Rvalue.Operand(
-            value: mir.Operand.Immediate(
-              value: mir.Constant.Boolean(value: quantifier is Forall),
-              operand_type: types.bool_type(),
-            ),
-          ),
-          origin,
-        )
-        mut emitter.cfg.close_current(mir.Terminator.Goto(target: joined), origin)
-        reaches_joined = true
+        join.assign(mut emitter.cfg, Some(emitter_module.boolean_value(quantifier is Forall)), origin)
+        mut join.arrive(mut emitter.cfg, origin)
       }
-      finish_joined_value(mut emitter.cfg, joined, reaches_joined, Some(target), types.bool_type(), origin)
+      join.finish(mut emitter.cfg, types.bool_type(), origin)
     }
     None => None
   }
@@ -3041,12 +2720,7 @@ fn lower_quantifier_loop(
   let decides = emitter_module.allocate_temporary(mut emitter.cfg, mut emitter.scopes, types.bool_type(), origin)
   mut emitter.cfg.initialize(
     decides,
-    mir.Rvalue.Operand(
-      value: mir.Operand.Immediate(
-        value: mir.Constant.Boolean(value: quantifier is Forall),
-        operand_type: types.bool_type(),
-      ),
-    ),
+    mir.Rvalue.Operand(value: emitter_module.boolean_value(quantifier is Forall)),
     origin,
   )
   let iteration = match binder {
@@ -3401,7 +3075,7 @@ internal fn build_invariant_graph(
     if emitter.cfg.is_block_reached(failed) {
       mut emitter.cfg.start_block(failed)
       mut emitter.return_value(
-        Some(mir.Operand.Immediate(value: mir.Constant.Boolean(false), operand_type: types.bool_type())),
+        Some(emitter_module.boolean_value(false)),
         condition.origin,
       )
     }
@@ -3411,7 +3085,7 @@ internal fn build_invariant_graph(
     emitter_module.exit_scope(mut emitter.cfg, mut emitter.scopes, condition.origin)
   }
   mut emitter.return_value(
-    Some(mir.Operand.Immediate(value: mir.Constant.Boolean(true), operand_type: types.bool_type())),
+    Some(emitter_module.boolean_value(true)),
     origin,
   )
   let root = own emitter.cfg.finish_body(parameters: [parameter])
