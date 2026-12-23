@@ -220,23 +220,35 @@ and that a missing key retains its proof obligation.
 
 ### Functions
 
-Use `FunctionType` as the single representation of callable behavior.
-A declaration owns its function type. Remove the parallel list of
-parameter types and effects from `Signature`. Give each fact one owner.
+A function declaration is a `Function` variant of `Definition`. It owns
+its generic binders, receiver information, parameters, result type,
+effects, contract and body. Derive a function type when a declaration
+becomes a value. Remove the parallel `Signature` representation.
 
-| Owner | Facts |
-|---|---|
-| Function type | Parameter modes, types and proof flags, result type, capabilities, cost bounds, mutation permissions, capture effects and borrow sources |
-| Declaration | Generic binders and bounds, receiver, parameter bindings and labels, proof status and declared contracts |
-| Callback parameter | Bindings and contract expressions for the callback |
-| Call | Selected operation or callable expression, instantiation and checked arguments |
+Use composition to share the rules for parameters.
 
-The [language](../GUIDE.md) allows names in function types so clauses can
-refer to parameters. Resolve those references to positions. Names do not
-participate in type equality. Keep each parameter's mode, type and proof
-flag in the function type. The [contract parameter](core/root.strat)
-needs the corresponding local binding and any callback contract. Avoid
-copying the three type fields into the binding.
+```text
+ParameterType(mode, type, is_proof)
+Parameter(binding, parameter_type)
+FunctionType(parameters: List[ParameterType], result, effects)
+```
+
+A declaration keeps each binding with its parameter type. A callback
+contract belongs with the parameter that introduces it. A function
+type needs no bindings. The [language](../GUIDE.md) allows names in
+function types so clauses can refer to parameters. Resolve those
+references to positions. Names do not participate in type equality.
+
+Direct calls take the parameter type from each declared parameter.
+Indirect calls take it from the function type. Both pass the same
+`ParameterType` to argument checking. A direct call can check a label
+against the binding without constructing a function type. A call
+argument supplies an expression.
+
+[Lambda parameters](syntax/root.strat) introduce patterns. One parameter
+can bind several locals or use a wildcard. Check the whole pattern
+against one `ParameterType`. Should named functions use a simple binding
+pattern too, or should each form retain its own binding representation?
 
 Canonicalize the sets of modified and viewed paths once. Preserve the
 distinction between an omitted `views` clause and `views nothing`.
