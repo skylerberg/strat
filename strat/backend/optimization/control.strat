@@ -65,6 +65,62 @@ fn select_branch_edge(
   Some(ssa.Edge(target: yes.target, own arguments))
 }
 
+fn simplify_switch(value: ssa.ValueId, cases: List[ssa.SwitchCase], otherwise: ssa.Edge) -> ssa.Terminator {
+  let retained = cases.filter(fn(case) { case.edge != otherwise })
+  if retained.is_empty() {
+    ssa.Terminator.Jump(copy otherwise)
+  } else {
+    ssa.Terminator.Switch(value, cases: own retained, otherwise: copy otherwise)
+  }
+}
+
+fn switch_targets(cases: List[ssa.SwitchCase]) -> Map[UInt64, ssa.BlockId] {
+  var targets: Map[UInt64, ssa.BlockId] = [:]
+  for case in cases {
+    if !targets.contains(case.value) {
+      mut targets.insert(case.value, case.edge.target)
+    }
+  }
+  targets
+}
+
+type IncomingEdges(
+  terminators: List[ssa.Terminator],
+  predecessors: Map[ssa.BlockId, List[ssa.BlockId]],
+  targets: Map[ssa.BlockId, Map[UInt64, ssa.BlockId]],
+)
+
+fn IncomingEdges.restrict_switch(
+  mut self,
+  block: ssa.BlockId,
+  value: ssa.ValueId,
+  cases: List[ssa.SwitchCase],
+  otherwise: ssa.Edge,
+) -> Option[ssa.Terminator] {
+  if block.index == 0 {
+    return None
+  }
+  let incoming = self.predecessors.get(block)?
+  let source = incoming.first()?
+  let Switch(value: tested, cases: earlier, otherwise: fallback) = self.terminators.get(source.index)? else {
+    return None
+  }
+  if tested != value || !incoming.all(fn(origin) { origin == source }) {
+    return None
+  }
+  if !self.targets.contains(source) {
+    mut self.targets.insert(source, switch_targets(earlier))
+  }
+  let dispatch = self.targets.get(source)?
+  let reachable = cases.distinct_by_key(fn(case) { case.value }).filter(fn(case) {
+    dispatch.get(case.value).unwrap_or(fallback.target) == block
+  })
+  if fallback.target != block && reachable.length() == incoming.length() && reachable.first() is Some(first) {
+    return Some(simplify_switch(value, cases: reachable, otherwise: first.edge))
+  }
+  Some(simplify_switch(value, cases: reachable, otherwise))
+}
+
 fn fold_terminator(values: mut List[ssa.Value], terminator: ssa.Terminator) -> ssa.Terminator {
   match terminator {
     Branch(condition, yes, no) => {
@@ -86,12 +142,7 @@ fn fold_terminator(values: mut List[ssa.Value], terminator: ssa.Terminator) -> s
           None => copy otherwise
         })
       }
-      let distinct = cases.distinct_by_key(fn(case) { case.value }).filter(fn(case) { case.edge != otherwise })
-      if distinct.is_empty() {
-        ssa.Terminator.Jump(copy otherwise)
-      } else {
-        ssa.Terminator.Switch(value, cases: own distinct, otherwise: copy otherwise)
-      }
+      simplify_switch(value, cases: cases.distinct_by_key(fn(case) { case.value }), otherwise)
     }
     Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => copy terminator
   }
@@ -217,18 +268,17 @@ fn record_switch_facts(
   }
 }
 
-fn record_incoming_facts(
+fn IncomingEdges.record_facts(
+  self,
   values: mut List[ssa.Value],
   known_constants: mut ssa.BlockStates,
   known_truth: mut ssa.BlockStates,
-  terminators: List[ssa.Terminator],
-  predecessors: Map[ssa.BlockId, List[ssa.BlockId]],
   block: ssa.BlockId,
 )
   ensures known_constants.block_count() == old(known_constants.block_count())
   ensures known_truth.block_count() == old(known_truth.block_count())
 {
-  let Some(sources) = predecessors.get(block) else {
+  let Some(sources) = self.predecessors.get(block) else {
     return
   }
   let Some(source) = sources.first() else {
@@ -237,7 +287,7 @@ fn record_incoming_facts(
   if sources.length() != 1 {
     return
   }
-  let Some(terminator) = terminators.get(source.index) else {
+  let Some(terminator) = self.terminators.get(source.index) else {
     return
   }
   match terminator {
@@ -249,7 +299,9 @@ fn record_incoming_facts(
   }
 }
 
-fn fold_block_terminator(
+fn IncomingEdges.fold_terminator(
+  mut self,
+  block: ssa.BlockId,
   values: mut List[ssa.Value],
   known_constants: ssa.BlockStates,
   known_truth: ssa.BlockStates,
@@ -266,7 +318,10 @@ fn fold_block_terminator(
         Some(edge) => own edge
         None => copy otherwise
       })
-      None => fold_terminator(mut values, terminator)
+      None => match mut self.restrict_switch(block, value, cases, otherwise) {
+        Some(restricted) => own restricted
+        None => fold_terminator(mut values, terminator)
+      }
     }
     Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => copy terminator
   }
@@ -282,8 +337,11 @@ fn fold_terminators(code: own ssa.Code) -> ssa.Code {
     }
     return ssa.Code(own values, blocks: own folded)
   }
-  let terminators = code.blocks.map(fn(block) { copy block.terminator })
-  let predecessors = ssa.map_predecessors(code.blocks)
+  var incoming = IncomingEdges(
+    terminators: code.blocks.map(fn(block) { copy block.terminator }),
+    predecessors: ssa.map_predecessors(code.blocks),
+    targets: [:],
+  )
   var known_constants = ssa.BlockStates.create(values.length())
   var known_truth = ssa.BlockStates.create(values.length())
   var folded: List[ssa.Block] = List.with_capacity(code.blocks.length())
@@ -297,16 +355,15 @@ fn fold_terminators(code: own ssa.Code) -> ssa.Code {
       let parent = dominators.immediate_dominator(ssa.BlockId(index)).index
       mut known_constants.revisit(parent)
       mut known_truth.revisit(parent)
-      record_incoming_facts(
-        mut values,
-        mut known_constants,
-        mut known_truth,
-        terminators,
-        predecessors,
-        block: ssa.BlockId(index),
-      )
+      incoming.record_facts(mut values, mut known_constants, mut known_truth, block: ssa.BlockId(index))
     }
-    let terminator = fold_block_terminator(mut values, known_constants, known_truth, block.terminator)
+    let terminator = mut incoming.fold_terminator(
+      block: ssa.BlockId(index),
+      mut values,
+      known_constants,
+      known_truth,
+      block.terminator,
+    )
     mut folded.push(ssa.Block(parameters: own block.parameters, steps: own block.steps, own terminator))
     mut known_constants.leave()
     mut known_truth.leave()
@@ -322,44 +379,69 @@ fn collect_value_set(values: List[ssa.ValueId]) -> Set[ssa.ValueId] {
   members
 }
 
-fn find_values_used_outside_edges(code: ssa.Code) -> Set[ssa.ValueId] {
-  var used: Set[ssa.ValueId] = []
-  for value in code.values {
+type Use =
+  | Value(value: ssa.ValueId)
+  | Block(block: ssa.BlockId)
+
+type Uses(outside_edges: Set[ssa.ValueId], dependencies: Option[Map[Use, List[Use]]])
+
+fn Uses.record(mut self, value: ssa.ValueId, user: Use) {
+  mut self.outside_edges.insert(value)
+  if mut self.dependencies is Some(graph) {
+    ssa.link(mut graph, Use.Value(value), user)
+  }
+}
+
+fn find_uses(code: ssa.Code, track_liveness: Bool) -> Uses {
+  var references = Uses(outside_edges: [], dependencies: if track_liveness { Some([:]) } else { None })
+  for index, value in code.values.enumerate() {
     if value is Computed(operation) {
       for operand in operation.operands() {
-        mut used.insert(operand.value)
+        mut references.record(operand.value, Use.Value(ssa.ValueId(index)))
       }
     }
   }
-  for block in code.blocks {
+  for index, block in code.blocks.enumerate() {
+    let user = Use.Block(ssa.BlockId(index))
     for step in block.steps {
       for value in step.operands() {
-        mut used.insert(value)
+        mut references.record(value, user)
       }
       for contents in step.input_contents() {
-        mut used.insert(contents)
+        mut references.record(contents, user)
       }
     }
     for value in block.terminator.operands() {
-      mut used.insert(value)
+      mut references.record(value, user)
     }
     for contents in block.terminator.input_contents() {
-      mut used.insert(contents)
+      mut references.record(contents, user)
     }
     let parameters = collect_value_set(block.parameters)
     for edge in block.terminator.edges() {
+      if mut references.dependencies is Some(graph) {
+        ssa.link(mut graph, Use.Block(edge.target), user)
+        for argument in edge.arguments {
+          ssa.link(mut graph, Use.Value(argument), user)
+        }
+      }
       for argument in edge.arguments {
         if !parameters.contains(argument) {
-          mut used.insert(argument)
+          mut references.outside_edges.insert(argument)
         }
       }
     }
   }
-  used
+  own references
 }
 
 fn is_empty_jump(block: ssa.Block) -> Bool {
   block.steps.is_empty() && block.terminator is Jump(_)
+}
+
+fn forwards_contents(values: List[ssa.Value], block: ssa.Block, edge: ssa.Edge) -> Bool {
+  let arguments = collect_value_set(edge.arguments)
+  block.parameters.all(fn(parameter) { ssa.find_region(values, parameter) is None || arguments.contains(parameter) })
 }
 
 fn find_threaded_edge(code: ssa.Code, used: Set[ssa.ValueId], index: UInt64, block: ssa.Block) -> Option[ssa.Edge] {
@@ -376,10 +458,8 @@ fn find_threaded_edge(code: ssa.Code, used: Set[ssa.ValueId], index: UInt64, blo
   if block.parameters.is_empty() {
     return Some(copy edge)
   }
-  let arguments = collect_value_set(edge.arguments)
-  let is_forwarded = block.parameters.all(fn(parameter) {
-    !used.contains(parameter) && (ssa.find_region(code.values, parameter) is None || arguments.contains(parameter))
-  })
+  let is_forwarded = block.parameters.all(fn(parameter) { !used.contains(parameter) })
+    && forwards_contents(code.values, block, edge)
   if is_forwarded { Some(copy edge) } else { None }
 }
 
@@ -394,35 +474,128 @@ fn compose_edges(entering: ssa.Edge, parameters: List[ssa.ValueId], leaving: ssa
   ssa.Edge(target: leaving.target, arguments: leaving.arguments.map(fn(argument) { substitution.rename(argument) }))
 }
 
-type Threading(edges: Map[ssa.BlockId, ssa.Edge], parameters: Map[ssa.BlockId, List[ssa.ValueId]])
+type Route =
+  | Direct(edge: ssa.Edge)
+  | Dispatch(position: UInt64, choices: Map[UInt64, ssa.Edge])
 
-fn Threading.follow(self, edge: ssa.Edge) -> ssa.Edge {
-  match self.edges.get(edge.target), self.parameters.get(edge.target) {
-    Some(leaving), Some(parameters) => compose_edges(edge, parameters, leaving)
-    _, _ => copy edge
-  }
-}
+type Forwarding(parameters: List[ssa.ValueId], route: Route)
 
-fn find_threading(code: ssa.Code) -> Threading {
-  let used = find_values_used_outside_edges(code)
-  var threading = Threading(edges: [:], parameters: [:])
-  for distance in 0..code.blocks.length() {
-    let index = code.blocks.length() - 1 - distance
-    let block = code.blocks[index]
-    if find_threaded_edge(code, used, index, block) is Some(edge) {
-      let followed = threading.follow(edge)
-      mut threading.edges.insert(ssa.BlockId(index), own followed)
-      mut threading.parameters.insert(ssa.BlockId(index), copy block.parameters)
+fn follow(routes: Map[ssa.BlockId, Forwarding], values: List[ssa.Value], edge: ssa.Edge) -> ssa.Edge {
+  let Some(forwarding) = routes.get(edge.target) else { return copy edge }
+  match forwarding.route {
+    Direct(leaving) => compose_edges(edge, forwarding.parameters, leaving)
+    Dispatch(position, choices) => {
+      if edge.arguments.get(position) is Some(argument)
+        && find_constant_bits(values, argument) is Some(bits)
+        && choices.get(bits) is Some(leaving)
+      {
+        return compose_edges(edge, forwarding.parameters, leaving)
+      }
+      copy edge
     }
   }
-  own threading
 }
 
-fn thread_jumps(code: own ssa.Code) -> ssa.Code {
-  let threading = find_threading(code)
+fn dispatch_position(block: ssa.Block) -> Option[UInt64] {
+  match block.terminator {
+    Branch(condition, ..) => block.parameters.index_of(condition)
+    Switch(value, ..) => block.parameters.index_of(value)
+    _ => None
+  }
+}
+
+fn select_exit(terminator: ssa.Terminator, bits: UInt64) -> Option[ssa.Edge] {
+  match terminator {
+    Branch(yes, no, ..) => Some(if bits != 0 { copy yes } else { copy no })
+    Switch(cases, otherwise, ..) => match choose_case(cases, bits) {
+      Some(selected) => Some(own selected)
+      None => Some(copy otherwise)
+    }
+    _ => None
+  }
+}
+
+fn find_choices(
+  code: ssa.Code,
+  identifier: ssa.BlockId,
+  position: UInt64,
+  incoming: Map[ssa.ValueId, List[ssa.ValueId]],
+  dependencies: Map[Use, List[Use]],
+) -> Option[Route] {
+  let block = code.blocks.get(identifier.index)?
+  let arguments = incoming.get(block.parameters.get(position)?)?
+  let barrier = Use.Block(identifier)
+  let sources = dependencies.get(barrier)?
+  if sources.any(fn(source) { source is Block(predecessor) && predecessor.index >= identifier.index }) {
+    return None
+  }
+  let live = ssa.reach_beyond(block.parameters.map(fn(parameter) { Use.Value(parameter) }), dependencies, barrier)
+  var choices: Map[UInt64, ssa.Edge] = [:]
+  for argument in arguments {
+    let Some(bits) = find_constant_bits(code.values, argument) else { continue }
+    if choices.contains(bits) { continue }
+    let leaving = select_exit(block.terminator, bits)?
+    if !live.contains(Use.Block(leaving.target))
+      && forwards_contents(code.values, block, leaving)
+      && leaving.arguments.all(fn(value) { !live.contains(Use.Value(value)) || block.parameters.contains(value) })
+    {
+      mut choices.insert(bits, own leaving)
+    }
+  }
+  if choices.is_empty() { None } else { Some(Route.Dispatch(position, own choices)) }
+}
+
+fn find_threading(code: ssa.Code, incoming: Map[ssa.ValueId, List[ssa.ValueId]]) -> Map[ssa.BlockId, Forwarding] {
+  var has_jump = false
+  var needs_uses = false
+  var dispatches: Map[ssa.BlockId, UInt64] = [:]
+  for index, block in code.blocks.enumerate() {
+    if index == 0 || !block.steps.is_empty() {
+      continue
+    }
+    if block.terminator is Jump(_) {
+      has_jump = true
+      needs_uses = needs_uses || !block.parameters.is_empty()
+    } else if dispatch_position(block) is Some(position)
+      && block.parameters.get(position) is Some(tested)
+      && incoming.get(tested) is Some(arguments)
+      && arguments.any(fn(argument) { find_constant_bits(code.values, argument) is Some(_) })
+    {
+      mut dispatches.insert(ssa.BlockId(index), position)
+    }
+  }
+  if !has_jump && dispatches.is_empty() {
+    return [:]
+  }
+  let references = if needs_uses || !dispatches.is_empty() {
+    find_uses(code, track_liveness: !dispatches.is_empty())
+  } else {
+    Uses(outside_edges: [], dependencies: None)
+  }
+  var routes: Map[ssa.BlockId, Forwarding] = [:]
+  for distance in 0..code.blocks.length() {
+    let index = code.blocks.length() - 1 - distance
+    let identifier = ssa.BlockId(index)
+    let block = code.blocks[index]
+    if find_threaded_edge(code, references.outside_edges, index, block) is Some(edge) {
+      let followed = follow(routes, code.values, edge)
+      mut routes.insert(identifier, Forwarding(parameters: copy block.parameters, route: Route.Direct(own followed)))
+    } else if references.dependencies is Some(dependencies)
+      && dispatches.get(identifier) is Some(position)
+      && find_choices(code, identifier, position, incoming, dependencies) is Some(route)
+    {
+      mut routes.insert(identifier, Forwarding(parameters: copy block.parameters, own route))
+    }
+  }
+  own routes
+}
+
+fn thread_jumps(code: own ssa.Code, incoming: Map[ssa.ValueId, List[ssa.ValueId]]) -> ssa.Code {
+  let routes = find_threading(code, incoming)
+  if routes.is_empty() { return own code }
   var threaded: List[ssa.Block] = List.with_capacity(code.blocks.length())
   for block in own code.blocks {
-    let terminator = ssa.map_edges(block.terminator, change: fn(edge) { threading.follow(edge) })
+    let terminator = ssa.map_edges(block.terminator, change: fn(edge) { follow(routes, code.values, edge) })
     mut threaded.push(ssa.Block(parameters: own block.parameters, steps: own block.steps, own terminator))
   }
   ssa.Code(values: own code.values, blocks: own threaded)
@@ -513,8 +686,9 @@ fn is_smaller(first: Size, second: Size) -> Bool
 
 fn simplify_once(code: own ssa.Code) -> ssa.Code {
   let folded = ssa.compact(fold_terminators(own code))
-  let replacements = ssa.find_replacements(ssa.map_incoming_arguments(folded.blocks))
-  ssa.compact(merge_blocks(thread_jumps(ssa.replace_values(folded, replacements))))
+  let incoming = ssa.map_incoming_arguments(folded.blocks)
+  let replacements = ssa.find_replacements(incoming)
+  ssa.compact(merge_blocks(thread_jumps(ssa.replace_values(folded, replacements), incoming)))
 }
 
 fn simplify(code: own ssa.Code) -> ssa.Code {

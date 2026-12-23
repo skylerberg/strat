@@ -1,6 +1,7 @@
 use backend.examples
 use backend.interpreter
 use backend.meaning
+use backend.optimization.addresses
 use backend.scalar
 use backend.signature
 use backend.ssa
@@ -532,7 +533,7 @@ test "two fields that a loop swaps become two block parameters" uses Panic, RunF
   assert run(promoted, [0]) == Ok([5]) && run(promoted, [3]) == Ok([6]) && run(promoted, [4]) == Ok([5])
 }
 
-fn build_copied_slot(copy_count: UInt64) -> ssa.Function
+fn build_copied_slot(copy_count: UInt64, reads_byte: Bool) -> ssa.Function
   uses Panic
 {
   var builder = start([word], results: [word])
@@ -566,14 +567,24 @@ fn build_copied_slot(copy_count: UInt64) -> ssa.Function
     contents = copied
   }
   let value = load(mut builder, entry, address, contents)
+  if reads_byte {
+    let output = mut builder.output(ssa.ValueType.Scalar(scalar.Scalar.Integer(scalar.Width.Bits8)))
+    mut builder.add_step(entry, ssa.Step.Load(output, address, contents))
+  }
   mut builder.finish_block(entry, ssa.Terminator.Return(values: [value], contents: []))
   finish(own builder)
 }
 
 test "a value copied through several slots stays in a register" uses Panic, RunForever {
-  let promoted = accept_rewriting(promote_slots(build_copied_slot(copy_count: 3)))
+  let promoted = accept_rewriting(promote_slots(build_copied_slot(copy_count: 3, reads_byte: false)))
   let accesses = count_steps(promoted, matches: fn(step) { step is Load(..) | Store(..) | Copy(..) })
   assert accesses == 0 && run(promoted, [9]) == Ok([9])
+}
+
+test "mixed width loads keep only the destination of a copy chain in memory" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_copied_slot(copy_count: 3, reads_byte: true)))
+  assert count_steps(promoted, matches: fn(step) { step is Copy(..) }) == 0
+  assert count_stores(promoted) == 1 && run(promoted, [257]) == Ok([257])
 }
 
 fn copy_word(
@@ -1217,7 +1228,7 @@ fn copy_bytes(
   output
 }
 
-fn build_copy_chain() -> ssa.Function
+fn build_copy_chain(offset: Int64, bytes: UInt64) -> ssa.Function
   uses Panic
 {
   var builder = start([pointer, pointer], results: [])
@@ -1242,13 +1253,14 @@ fn build_copy_chain() -> ssa.Function
     contents: middle_absent,
     source_contents,
   )
+  let start_address = if offset == 0 { middle_address } else { field(mut builder, middle_address, offset) }
   let in_target = copy_bytes(
     mut builder,
     entry,
     target_memory,
     target: target_address,
-    source: middle_address,
-    byte_count: 24,
+    source: start_address,
+    byte_count: bytes,
     contents: target_contents,
     source_contents: in_middle,
   )
@@ -1257,7 +1269,7 @@ fn build_copy_chain() -> ssa.Function
 }
 
 test "a chain of copies collapses to the original source" uses Panic, RunForever {
-  let forwarded = accept_rewriting(forward_loads(build_copy_chain()))
+  let forwarded = accept_rewriting(forward_loads(build_copy_chain(offset: 0, bytes: 24)))
   let cleaned = accept_rewriting(remove_unused_steps(copy forwarded))
   assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 1
   var memory = interpreter.Memory.empty()
@@ -1270,6 +1282,21 @@ test "a chain of copies collapses to the original source" uses Panic, RunForever
   assert memory.read(target) == Some(11)
   assert memory.read(target + 8) == Some(22)
   assert memory.read(target + 16) == Some(33)
+}
+
+test "a suffix copied from a temporary keeps its offset in the original source" uses Panic, RunForever {
+  let forwarded = accept_rewriting(forward_loads(build_copy_chain(offset: 8, bytes: 16)))
+  let cleaned = accept_rewriting(remove_unused_steps(own forwarded))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 1
+  var memory = interpreter.Memory.empty()
+  let source = mut memory.allocate(24)
+  let target = mut memory.allocate(16)
+  mut memory.write(source, word: 11)
+  mut memory.write(source + 8, word: 22)
+  mut memory.write(source + 16, word: 33)
+  assert run_in(cleaned, mut memory, [source, target]) == Ok([])
+  assert memory.read(target) == Some(22)
+  assert memory.read(target + 8) == Some(33)
 }
 
 fn build_round_trip_copy(overwrites_source: Bool) -> ssa.Function
@@ -1906,6 +1933,23 @@ fn build_diamond_64_byte_slot_copy(modifies_destination_on_branch: Bool) -> ssa.
   finish(own builder)
 }
 
+test "the slot copy index records each step once per region across branches" uses Panic {
+  let function = build_diamond_64_byte_slot_copy(modifies_destination_on_branch: true)
+  let draft = function.draft()
+  let index = index_slot_copies(draft, refined: addresses.locate_refinements(draft))
+  for region, accesses in index.regions.enumerate() {
+    var expected: List[StepPosition] = []
+    for block, body in draft.blocks.enumerate() {
+      for position, step in body.steps.enumerate() {
+        if step_touches_region(draft.values, step, ssa.RegionId(region)) {
+          mut expected.push(StepPosition(block, index: position))
+        }
+      }
+    }
+    assert accesses.steps == expected
+  }
+}
+
 test "a diamond writing a 64-byte slot before copying to parameter memory writes directly in both branches"
   uses Panic, RunForever
 {
@@ -2130,6 +2174,50 @@ test "a load before a loop used only inside the loop does not sink into the loop
   assert run_in(optimized, mut memory, [cell, 4]) == Ok([28])
 }
 
+test "a join cannot reuse contents discarded on every incoming path" uses Panic, RunForever {
+  var builder = start([pointer, word], results: [word])
+  let region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let slot = add_word_slot(mut builder)
+  let local = add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let entry = mut builder.add_block()
+  let first = mut builder.add_block()
+  let second = mut builder.add_block()
+  let join = mut builder.add_block()
+  let source = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let target = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let initial = absent(mut builder, entry, local)
+  let saved = copy_bytes(
+    mut builder, entry, local, target, source, byte_count: 8, contents: initial, source_contents: contents,
+  )
+  let zero = number(mut builder, bits: 0)
+  let condition = is_less(mut builder, zero, right: limit)
+  mut builder.finish_block(entry, branch(condition, yes: first, no: second))
+  for arm in [first, second]
+    invariant join.index < builder.block_count()
+    invariant first.index < builder.block_count() && second.index < builder.block_count()
+  {
+    mut builder.add_step(arm, ssa.Step.Discard(contents))
+    mut builder.finish_block(arm, jump(join, []))
+  }
+  let output = add_word_slot(mut builder)
+  let returned = add_memory(mut builder, ssa.RegionRoot.SlotMemory(output))
+  let address = mut builder.compute(ssa.Operation.SlotAddress(output))
+  let empty = absent(mut builder, join, returned)
+  let copied = copy_bytes(
+    mut builder, join, returned, target: address, source: target, byte_count: 8, contents: empty, source_contents: saved,
+  )
+  let result = load(mut builder, join, address, contents: copied)
+  mut builder.finish_block(join, ssa.Terminator.Return(values: [result], contents: []))
+  let forwarded = accept_rewriting(forward_loads(finish(own builder)))
+  var memory = interpreter.Memory.empty()
+  let buffer = mut memory.allocate(8)
+  mut memory.write(buffer, word: 41)
+  assert run_in(forwarded, mut memory, [buffer, 0]) == Ok([41])
+  assert run_in(forwarded, mut memory, [buffer, 1]) == Ok([41])
+}
+
 fn declare_out_writer(builder: mut ssa.Builder, name: own symbol.LinkName) -> ssa.Callee
   ensures builder.block_count() == old(builder.block_count())
 {
@@ -2141,8 +2229,8 @@ fn declare_out_writer(builder: mut ssa.Builder, name: own symbol.LinkName) -> ss
   mut builder.declare(own imported)
 }
 
-test "a call writing a private slot copied to a return parameter writes directly to the parameter"
-  uses Panic, RunForever
+fn build_call_slot(passes_slot_to_cleanup: Bool) -> ssa.Function
+  uses Panic
 {
   var builder = start([pointer], results: [])
   let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
@@ -2183,7 +2271,11 @@ test "a call writing a private slot copied to a return parameter writes directly
     source_contents: temp_written,
   )
   mut builder.add_step(entry, ssa.Step.Discard(temp_written))
-  let cleanup_sig = signature.Signature.create(signature.Convention.Foreign, [], signature.Outcome.Returns([]))
+  let cleanup_sig = signature.Signature.create(
+    signature.Convention.Foreign,
+    if passes_slot_to_cleanup { [pointer] } else { [] },
+    signature.Outcome.Returns([]),
+  )
   let cleanup = mut builder.declare(
     signature.Function.Imported(
       symbol: symbol.Import(library: None, name: symbol.LinkName("cleanup"), version: None),
@@ -2195,7 +2287,7 @@ test "a call writing a private slot copied to a return parameter writes directly
     entry,
     ssa.Step.Call(
       callee: cleanup,
-      arguments: [],
+      arguments: if passes_slot_to_cleanup { [temp_address] } else { [] },
       results: [],
       effects: ssa.MemoryEffects(
         reads: [],
@@ -2207,7 +2299,18 @@ test "a call writing a private slot copied to a return parameter writes directly
     ),
   )
   mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [target_out, external_out]))
-  let optimized = accept_rewriting(forward_loads(finish(own builder)))
+  finish(own builder)
+}
+
+test "a call argument outside the slot region prevents redirecting the producer" uses Panic {
+  let optimized = accept_rewriting(forward_loads(build_call_slot(passes_slot_to_cleanup: true)))
+  assert count_steps(optimized, matches: fn(step) { step is Copy(..) }) == 1
+}
+
+test "a call writing a private slot copied to a return parameter writes directly to the parameter"
+  uses Panic, RunForever
+{
+  let optimized = accept_rewriting(forward_loads(build_call_slot(passes_slot_to_cleanup: false)))
   let cleaned = accept_rewriting(remove_unused_steps(copy optimized))
   assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 0
   let draft = cleaned.draft()
