@@ -38,7 +38,9 @@ can turn both `Array[UInt8, width]` and `Array[UInt8, 4]` into the same type.
 Only the first use refers to the constant `width`. Keep the resolved
 constant reference at the type use. Type equality still compares the
 evaluated lengths. Changing the reference to another constant of equal
-value must change the dependency index.
+value must change the dependency index. A caller that only sees the
+evaluated array type should not inherit a direct edge to `width` from
+the declaration.
 
 Keep the [pattern annotation](core/root.strat) cases. `Inferred`
 records that the programmer supplied no annotation. `Explicit` records
@@ -46,12 +48,6 @@ the origin and shares the pattern's type. `Adjusted` also stores the
 declared type when it differs. Check the declared type for generic
 parameters in evaluated assertions. An annotation alone requires no
 synthetic conversion.
-
-A source node ID locates the annotation but cannot identify a constant
-once its value has been folded. Both explicit cases need to preserve
-resolved references lost during elaboration, even when the declared
-and binding types compare equal. Keep those references at the written
-type use and out of semantic type equality.
 
 Test by discarding the frontend edges, rebuilding them from stored Core
 without syntax or transient checker tables, and comparing both the edges
@@ -197,69 +193,6 @@ summaries and propagate changes to consumers. Check that an incremental
 edit of this kind agrees with a clean check. Revisit separate storage
 if measurements show that decoding summaries or loading their enclosing
 definitions dominates selective loading.
-
-### Written type uses
-
-A written type serves two purposes. The semantic type describes the
-checked value. The written occurrence records which names the programmer
-used and where each resolved. Keep the occurrence on the construct
-that introduced it. Substitution, equality and specialization operate
-on the semantic type alone.
-
-Propose the following representation for an occurrence. Each reference
-has a typed target, such as a constant ID, a type parameter, a capability
-or a variant of a particular sum. The enclosing construct already owns
-the semantic type.
-
-```text
-WrittenType(origin, references: List[TypeReference])
-TypeReference(origin, target)
-
-TypeAnnotation =
-  | Inferred
-  | Explicit(written: WrittenType)
-  | Adjusted(written: WrittenType, declared: Type)
-```
-
-Preserve references in source order, including repeated uses. Index
-references by their own source nodes when needed. For example, suppose
-`width` and `height` both equal four.
-
-```text
-(Array[UInt8, width], Array[UInt8, height])
-(Array[UInt8, height], Array[UInt8, width])
-(Array[UInt8, 4], Array[UInt8, height])
-```
-
-All three have the same semantic type. The first two have the same
-dependency set but different bindings at the two count positions.
-The third has no reference to `width`. A list of dependency IDs loses
-the distinction between the first two. The [resolver](type_checker/resolve.strat)
-already supplies the constant ID and source node before the
-[elaborator](type_checker/elaborator.strat) evaluates the count.
-
-| Site | Information to retain |
-|---|---|
-| Field, parameter or declared result | Associate the written occurrence with the declared type. Inferred results have no such occurrence. |
-| Pattern annotation | Share the pattern type when it agrees with the declared type. Keep the declared type separately only when it differs. |
-| Explicit generic argument | Associate the occurrence with its resolved parameter. Keep origins out of the substitution. |
-| Tuple, union or nested type application | Collect references before normalization flattens or reorders members. |
-| Function type | Preserve capability and cost references. Keep checked callback contract expressions with their binding. |
-| Generic bound | The [checker](type_checker/elaborator.strat) accepts builtin bounds. Keep the bound and its origin directly. A bound does not require a written type tree. |
-
-Both [explicit argument paths](type_checker/infer/type_arguments.strat)
-must record the same information. A bracket item can arrive as a type
-or as an expression. Resolve its role before recording it. An indexing
-expression must never acquire a written type occurrence by accident.
-A qualified constant can reference both the qualifier and the member.
-
-This representation supports the reconstruction of resolved name
-references. It cannot recover original syntax, replay inference or
-explain why an unqualified lookup succeeded in a particular scope.
-Keep syntax for rechecking. Verify that validation of type applications
-and changes to visible names are covered separately by the graph
-reconstruction test. Measure repeated references in stored definitions
-before choosing a compact encoding.
 
 ### Named types and refinements
 
@@ -564,19 +497,12 @@ the caller's MIR and ownership result even when its Core body is unchanged.
 
 ### Invalidation of type arguments
 
-Retain written type arguments on calls, function values and constructors.
-The [current representation](core/root.strat) stores a slot and origin.
-Associate each written argument with its resolved parameter and use
-the same representation of written type uses as annotations.
-Keep the solved substitution independent of how it was written.
-
-A substitution records the result of inference. Rechecking needs the
-original constraints. [Resolution](type_checker/resolve/walk.strat)
-visits written type arguments. The [frontend](pipeline/frontend_database.strat)
-publishes those references alongside dependencies from the checked
-definition. Preserve these inputs even when an edit leaves the solved
-substitution unchanged. Rebuild constraints from the current source
-whenever a definition needs inference again.
+Use the solved substitution to find dependencies on type arguments.
+An explicit argument and an inferred argument that resolve to the same
+type can share that representation. Recheck from source to recover
+the constraints the programmer imposed. If resolution of an explicit
+argument introduces a dependency absent from the substitution, identify
+the construct that lost it and test that case.
 
 Test two successive edits with no expected type on the call result.
 Start with `identity(source())` where `source` returns `Int64`. First
