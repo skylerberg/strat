@@ -5,20 +5,28 @@ use declarations.names
 use support.language
 use support.source
 use syntax
+use type_checker.generics
 use type_checker.inference_diagnostics as inference
+use type_checker.interface_diagnostics as interface
 use type_checker.parsed
+use type_checker.records
 use type_checker.resolve
+use type_checker.visibility
+use type_properties
 
 public type Failure =
   | MissingInput
+  | InvalidDeclaration(diagnostic: interface.InterfaceDiagnostic)
   | Blocked(callee: identity.DefinitionId.Function)
   | Unsupported(origin: source.NodeId)
   | Rejected(diagnostic: inference.InferenceDiagnostic)
 
-public type FunctionFailure(id: identity.DefinitionId.Function, reason: Failure)
+public type CheckFailure(id: identity.DefinitionId, reason: Failure)
 
 type PendingFunction(
   header: core.Header[identity.DefinitionId.Function],
+  kind: core.FunctionKind,
+  generics: core.Generics,
   parameters: List[core.Parameter],
   result: types.Type,
   effects: types.Effects,
@@ -26,54 +34,118 @@ type PendingFunction(
   resolved: view resolve.Resolved,
 )
 
+public type CheckedBatch(
+  program: Result[core.Program, List[CheckFailure]],
+  selections: Map[identity.DefinitionId.Function, Set[identity.DefinitionId]],
+)
+
 type Callees(
   pending: view Map[identity.DefinitionId.Function, Result[PendingFunction, Failure]],
   loaded: view Map[identity.DefinitionId.Function, core.Definition.Function],
+  records: records.Records,
+  absent_members: view Set[identity.StableKey],
 )
 
-public fn check_functions(
-  pending: List[identity.DefinitionId.Function],
+type CallForm =
+  | Free
+  | Qualified(owner: identity.DefinitionId.Type, arguments: Option[List[types.Type]])
+  | Method(receiver: core.Expression, mode: language.Mode, selector: view syntax.Node[syntax.Name])
+
+type Body(next_node: UInt64, selected: Set[identity.DefinitionId])
+
+public fn check_batch(
+  pending: List[identity.DefinitionId],
   declarations: names.DeclarationTable,
   files: parsed.Files,
   resolutions: resolve.ResolutionTable,
-  loaded: Map[identity.DefinitionId.Function, core.Definition.Function],
-) -> Result[core.Program, List[FunctionFailure]]
-  uses Panic
+  loaded: core.Program,
+  absent_members: Set[identity.StableKey],
+) -> CheckedBatch
+  uses Panic, RunForever
 {
+  let ids = Set.from_elements(copy pending)
+  let checked = records.prepare_types(ids, declarations, files, resolutions, loaded.types)
+  let current = match own checked {
+    Ok(definitions) => own definitions
+    Err(errors) => return CheckedBatch(program: Err(own errors), selections: [:])
+  }
+  let available = records.Records(pending: current, loaded: loaded.types)
   var prepared: Map[identity.DefinitionId.Function, Result[PendingFunction, Failure]] = [:]
-  for id in pending {
-    if prepared.contains(id) { continue }
+  var failures: List[CheckFailure] = []
+  for id in ids {
+    if id is Type(_) { continue }
+    if !(id is Function(_)) {
+      let reason = match files.find_definition(id) {
+        Some(definition) => Failure.Unsupported(origin: definition.id)
+        None => Failure.MissingInput
+      }
+      mut failures.push(CheckFailure(id, own reason))
+      continue
+    }
     let outcome = match declarations.find_declaration(id), files.find_definition(id), resolutions.find(id) {
       Some(declaration), Some((syntax: Function(definition, ..), ..)), Some(resolution) =>
-        prepare_function(id, declaration.header, definition, resolution.resolved)
+        prepare_function(available, id, declaration.header, definition, resolution.resolved)
       _, _, _ => Err(Failure.MissingInput)
     }
     mut prepared.insert(id, own outcome)
   }
-  let callees = Callees(pending: prepared, loaded)
+  let callees = Callees(pending: prepared, loaded: loaded.functions, records: available, absent_members)
   var bodies: List[(identity.DefinitionId.Function, core.Block)] = []
-  var failures: Option[List[FunctionFailure]] = None
+  var selections: Map[identity.DefinitionId.Function, Set[identity.DefinitionId]] = [:]
   for id, outcome in prepared {
     match outcome {
-      Err(reason) => mut failures.get_or_insert([]).push(FunctionFailure(id, reason: copy reason))
-      Ok(function) => match check_block(callees, function) {
-        Ok(body) => mut bodies.push((id, own body))
-        Err(reason) => mut failures.get_or_insert([]).push(FunctionFailure(id, own reason))
+      Err(reason) => mut failures.push(CheckFailure(id, reason: copy reason))
+      Ok(function) => {
+        var body = Body(next_node: 0, selected: [])
+        match check_block(callees, function, mut body) {
+          Ok(block) => mut bodies.push((id, own block))
+          Err(reason) => mut failures.push(CheckFailure(id, own reason))
+        }
+        mut body.selected.remove(id)
+        mut selections.insert(id, own body.selected)
       }
     }
   }
-  if own failures is Some(errors) { return Err(own errors) }
+  if !failures.is_empty() { return CheckedBatch(program: Err(own failures), own selections) }
   var program = core.Program.empty()
+  program.types = own current
   for id, body in own bodies {
     let Some(Ok(function)) = mut prepared.take(id) else {
-      return Err([FunctionFailure(id, reason: Failure.MissingInput)])
+      return CheckedBatch(program: Err([CheckFailure(id, reason: Failure.MissingInput)]), own selections)
     }
     mut program.functions.insert(id, complete_function(own function, own body))
   }
-  Ok(own program)
+  CheckedBatch(program: Ok(own program), own selections)
+}
+
+fn method_owner(
+  available: view records.Records,
+  header: core.Header[identity.DefinitionId],
+  name: syntax.DefinitionName,
+  resolved: resolve.Resolved,
+) -> Result[Option[types.Type.Named], Failure] {
+  let MemberName(head, ..) = name else { return Ok(None) }
+  let Some(Definition(kind: Type, definition)) = resolved.find_target(head.syntax.path.last) else {
+    return Err(Failure.MissingInput)
+  }
+  if !(definition is Type(_)) { return Err(Failure.MissingInput) }
+  let Some(record) = available.find(definition) else { return Err(Failure.MissingInput) }
+  if record.header.module != header.module {
+    return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.MethodOutsideModule(
+      origin: head.id, owner: definition, home: copy record.header.module,
+    )))
+  }
+  let aliases = records.check_generics(definition, resolved, head.syntax.generics)?
+  if aliases.parameters.length() != record.generics.parameters.length() {
+    return Err(Failure.Rejected(inference.InferenceDiagnostic.TypeArgumentCount(
+      origin: head.id, expected: record.generics.parameters.length(), supplied: aliases.parameters.length(),
+    )))
+  }
+  Ok(Some(records.self_type(definition, aliases)?))
 }
 
 fn prepare_function(
+  available: view records.Records,
   id: identity.DefinitionId.Function,
   header: core.Header[identity.DefinitionId],
   definition: view syntax.FunctionDefinition,
@@ -82,19 +154,38 @@ fn prepare_function(
   views definition, resolved
 {
   let signature = definition.signature
-  if header.path.is_entry_point() || !(signature.name is PlainName(_)) || !signature.generics.is_empty() || !signature.clauses.is_empty()
+  if header.path.is_entry_point() || !signature.clauses.is_empty()
     || !(signature.kind is Runtime)
   {
     return Err(Failure.Unsupported(origin: parsed.extract_signature_name(signature).id))
   }
+  let generics = records.check_generics(id, resolved, signature.generics)?
+  let owner = method_owner(available, header, signature.name, resolved)?
+  let owner_type: Option[view types.Type] = match owner {
+    Some(type) => Some(type)
+    None => None
+  }
+  let arity = fn(target: identity.DefinitionId.Type) { available.arity(target) }
+  var kind = match owner {
+    Some(type) => core.FunctionKind.Static(owner: type.applied.definition)
+    None => core.FunctionKind.Free
+  }
   var parameters: List[core.Parameter] = []
-  for parameter in signature.parameters {
+  for index, parameter in signature.parameters.enumerate() {
+    if parameter.syntax is SelfParameter(mode, restriction: Full) && index == 0 && owner is Some(type) {
+      let binding = core.Binding(id: core.LocalId(index), name: Some("self"), origin: core.Origin.Written(node: parameter.id))
+      kind = core.FunctionKind.Method(
+        owner: type.applied.definition,
+        receiver: core.Receiver(own binding, mode, type: copy type),
+      )
+      continue
+    }
     let NamedParameter(is_proof: false, name, mode, type) = parameter.syntax else {
       return Err(Failure.Unsupported(origin: parameter.id))
     }
-    let parameter_type = check_annotation(resolved, type)?
+    let parameter_type = records.check_annotation(arity, resolved, owner_type, type)?
     let binding = core.Binding(
-      id: core.LocalId(index: parameters.length()),
+      id: core.LocalId(index),
       name: Some(copy name.syntax.text),
       origin: core.Origin.Written(node: name.id),
     )
@@ -105,19 +196,13 @@ fn prepare_function(
     ))
   }
   let result_type = match signature.output {
-    Some(annotation) => check_annotation(resolved, annotation)?
+    Some(annotation) => records.check_annotation(arity, resolved, owner_type, annotation)?
     None => types.Type.Primitive(primitive: language.Primitive.Unit)
   }
   Ok(PendingFunction(
-    header: core.Header[identity.DefinitionId.Function](
-      id,
-      path: copy header.path,
-      module: copy header.module,
-      file: header.file,
-      origin: header.origin,
-      visibility: header.visibility,
-      test_only: header.test_only,
-    ),
+    header: records.typed_header(id, header),
+    own kind,
+    own generics,
     own parameters,
     result: own result_type,
     effects: types.Effects(
@@ -134,8 +219,8 @@ fn prepare_function(
 fn complete_function(function: own PendingFunction, body: own core.Block) -> core.Definition.Function {
   core.Definition.Function(
     header: own function.header,
-    kind: core.FunctionKind.Free,
-    generics: core.Generics(parameters: [], bounds: []),
+    kind: own function.kind,
+    generics: own function.generics,
     parameters: own function.parameters,
     result: own function.result,
     effects: own function.effects,
@@ -151,56 +236,42 @@ fn complete_function(function: own PendingFunction, body: own core.Block) -> cor
   )
 }
 
-fn check_annotation(
-  resolved: resolve.Resolved,
-  annotation: syntax.Node[syntax.TypeExpression],
-) -> Result[types.Type, Failure] {
-  let PathType(path_type) = annotation.syntax else { return Err(Failure.Unsupported(origin: annotation.id)) }
-  let Some(target) = resolved.find_target(path_type.syntax.path.last) else { return Err(Failure.MissingInput) }
-  if path_type.syntax.arguments.is_empty()
-    && target is Definition(definition: Type(key), ..)
-    && identity.find_builtin_type(key) is Some(builtin)
-    && builtin.find_primitive() is Some(primitive)
-  {
-    let type = types.Type.Primitive(primitive)
-    if is_supported_primitive(type) { return Ok(own type) }
-  }
-  Err(Failure.Unsupported(origin: annotation.id))
-}
-
 fn Callees.lookup(
   self,
   target: identity.DefinitionId.Function,
   origin: source.NodeId,
-) -> Result[(view List[core.Parameter], view types.Type, view types.CapabilitySet), Failure]
+) -> Result[(
+  view core.Header[identity.DefinitionId.Function],
+  view core.FunctionKind,
+  view core.Generics,
+  view List[core.Parameter],
+  view types.Type,
+  view types.CapabilitySet,
+), Failure]
   views self
 {
   match self.pending.get(target) {
-    Some(Ok(function)) => return Ok((function.parameters, function.result, function.effects.uses))
+    Some(Ok(function)) => return Ok((function.header, function.kind, function.generics, function.parameters, function.result, function.effects.uses))
     Some(Err(_)) => return Err(Failure.Blocked(callee: target))
     None => {}
   }
   let Some(function) = self.loaded.get(target) else { return Err(Failure.MissingInput) }
   if function.header.id != target { return Err(Failure.MissingInput) }
-  if !(function.kind is Free) || function.header.path.is_entry_point()
+  if function.header.path.is_entry_point()
     || !(function.body is Written(phase: Runtime, ..))
-    || !function.generics.parameters.is_empty() || !function.effects.uses.members.is_empty()
-    || !is_supported_primitive(function.result)
+    || !function.effects.uses.members.is_empty()
   {
     return Err(Failure.Unsupported(origin))
   }
-  Ok((function.parameters, function.result, function.effects.uses))
+  self.records.validate(function.result, origin)?
+  Ok((function.header, function.kind, function.generics, function.parameters, function.result, function.effects.uses))
 }
 
-fn is_supported_primitive(type: types.Type) -> Bool {
-  type is Primitive(primitive) && !(primitive is Handle)
-}
-
-fn check_block(callees: Callees, function: PendingFunction) -> Result[core.Block, Failure]
+fn check_block(callees: Callees, function: PendingFunction, body: mut Body) -> Result[core.Block, Failure]
   uses Panic
 {
   let block = function.body
-  let expected = function.result
+  let expected = normalize(callees.records, function.result)
   let statements = block.syntax.statements
   if statements.is_empty() {
     if expected is Primitive(Unit) { return Ok(core.Block(statements: [], value: None)) }
@@ -208,8 +279,8 @@ fn check_block(callees: Callees, function: PendingFunction) -> Result[core.Block
   }
   if statements.length() != 1 { return Err(Failure.Unsupported(origin: block.id)) }
   let Expression(value) = statements[0].syntax else { return Err(Failure.Unsupported(origin: block.id)) }
-  var next_node: UInt64 = 0
-  let expression = infer_expression(callees, function, value, mut next_node)?
+  let context: Option[view types.Type] = if expected is Primitive(Unit) { None } else { Some(expected) }
+  let expression = infer_expression(callees, function, value, context, mut body)?
   if expected is Primitive(Unit) && !(expression.type is Primitive(Unit)) {
     return Err(Failure.Rejected(inference.InferenceDiagnostic.UnusedValue(origin: value.id, type_value: copy expression.type)))
   }
@@ -238,183 +309,557 @@ fn PendingFunction.parameter(self, name: syntax.Node[syntax.Name]) -> Result[vie
   Err(Failure.MissingInput)
 }
 
-fn local_place(parameter: core.Parameter, origin: source.NodeId) -> core.Place {
-  let root = core.Root.Local(
-    local: parameter.binding.id,
-    type: copy parameter.type.type,
-    origin: core.Origin.Written(node: origin),
-  )
-  core.Place(own root, projections: [])
-}
-
-fn fresh_node(next_node: mut UInt64) -> core.Node
+fn normalize(available: view records.Records, type: types.Type) -> types.Type
   uses Panic
 {
-  let node = core.Node(index: next_node)
-  next_node += 1
+  type_properties.normalize(
+    fn(id) { records.find_facts(available.pending, available.loaded, id) },
+    type_properties.Bounds.none(),
+    type,
+  )
+}
+
+fn Body.fresh_node(mut self) -> core.Node
+  uses Panic
+{
+  let node = core.Node(index: self.next_node)
+  self.next_node += 1
   node
+}
+
+fn read_place(
+  available: view records.Records,
+  type: types.Type,
+  place: own core.Place,
+  origin: source.NodeId,
+  body: mut Body,
+) -> core.Expression
+  uses Panic
+{
+  let result = if place.root is Temporary(value) && !(value.type is View(_)) {
+    copy type
+  } else {
+    type_properties.normalize_view(fn(id) { records.find_facts(available.pending, available.loaded, id) }, type_properties.Bounds.none(), type)
+  }
+  core.Expression(
+    node: mut body.fresh_node(),
+    origin: core.Origin.Written(node: origin),
+    type: own result,
+    kind: core.ExpressionKind.Read(own place),
+  )
+}
+
+fn read_local(
+  available: view records.Records,
+  local: core.LocalId,
+  type: types.Type,
+  origin: source.NodeId,
+  body: mut Body,
+) -> core.Expression
+  uses Panic
+{
+  let root = core.Root.Local(local, type: copy type, origin: core.Origin.Written(node: origin))
+  read_place(available, type, core.Place(own root, projections: []), origin, mut body)
 }
 
 fn infer_expression(
   callees: Callees,
   function: PendingFunction,
   value: syntax.Node[syntax.Expression],
-  next_node: mut UInt64,
+  expected: Option[view types.Type],
+  body: mut Body,
 ) -> Result[core.Expression, Failure]
   uses Panic
 {
-  if value.syntax is Parenthesized(inner) { return infer_expression(callees, function, inner, mut next_node) }
-  let node = fresh_node(mut next_node)
-  let origin = core.Origin.Written(node: value.id)
   match value.syntax {
+    Parenthesized(inner) => infer_expression(callees, function, inner, expected, mut body)
     ValueName(name) => {
       let parameter = function.parameter(name)?
-      Ok(core.Expression(
-        node,
-        origin,
-        type: copy parameter.type.type,
-        kind: core.ExpressionKind.Read(place: local_place(parameter, value.id)),
-      ))
+      Ok(read_local(callees.records, parameter.binding.id, parameter.type.type, value.id, mut body))
+    }
+    SelfValue => {
+      let Method(receiver, ..) = function.kind else {
+        return Err(Failure.Rejected(inference.InferenceDiagnostic.SelfOutsideMethod(origin: value.id)))
+      }
+      Ok(read_local(callees.records, receiver.binding.id, receiver.type, value.id, mut body))
     }
     True | False => Ok(core.Expression(
-      node,
-      origin,
+      node: mut body.fresh_node(),
+      origin: core.Origin.Written(node: value.id),
       type: types.Type.Primitive(primitive: language.Primitive.Bool),
       kind: core.ExpressionKind.Boolean(value: value.syntax is True),
     ))
-    Call(callee, arguments) => {
-      let target = direct_target(function.resolved, callee)?
-      let declaration = callees.lookup(target, value.id)
-      if declaration is Err(reason) { return Err(copy reason) }
-      let parameters, output, requirements = declaration.value
-      if parameters.length() != arguments.length() {
-        return Err(Failure.Rejected(inference.InferenceDiagnostic.ArgumentCount(
-          origin: value.id,
-          has_receiver: false,
-          expected: parameters.length(),
-          supplied: arguments.length(),
-        )))
-      }
-      var inputs: List[core.Expression] = []
-      for parameter, argument in parameters.zip(arguments) {
-        if parameter.type.is_proof || !is_supported_primitive(parameter.type.type) {
-          return Err(Failure.Unsupported(origin: argument.value.id))
-        }
-        let Some(name) = parameter.binding.name else { return Err(Failure.MissingInput) }
-        if argument.label is Some(label) && label.syntax.text != name {
-          return Err(Failure.Rejected(inference.InferenceDiagnostic.ArgumentLabelMismatch(
-            label: label.id,
-            written: copy label.syntax.text,
-            expected: copy name,
-            is_field: false,
-          )))
-        }
-        let input = check_argument(callees, function, name, parameter.type, argument.value, mut next_node)?
-        mut inputs.push(own input)
-      }
-      let call = core.Call(
-        callee: core.Callee.Direct(target, substitution: []),
-        arguments: own inputs,
-        uses: copy requirements,
-        proof_arguments: [],
-      )
-      Ok(core.Expression(node, origin, type: copy output, kind: core.ExpressionKind.Call(own call)))
+    Call(callee, arguments) =>
+      infer_call(callees, function, callee, arguments, value.id, expected, explicit: None, mode: language.Mode.Read, mut body)
+    Member(base, name) => {
+      let expression = infer_expression(callees, function, base, expected: None, mut body)?
+      read_field(callees.records, function, own expression, name, value.id, mut body)
+    }
+    Mode(mode, inner: (syntax: Call(callee, arguments), ..)) if callee.syntax is Member(..) | Bracket(..) =>
+      infer_call(callees, function, callee, arguments, value.id, expected, explicit: None, mode, mut body)
+    Mode(mode, inner) => {
+      let input = infer_expression(callees, function, inner, expected, mut body)?
+      explicit_argument(callees.records, function, mode, own input, value.id)
     }
     _ => Err(Failure.Unsupported(origin: value.id))
   }
 }
 
-fn direct_target(
-  resolved: resolve.Resolved,
-  callee: syntax.Node[syntax.Expression],
-) -> Result[identity.DefinitionId.Function, Failure] {
-  match callee.syntax {
-    Parenthesized(inner) => direct_target(resolved, inner)
-    ValueName(name) | Member(name, ..) => match resolved.find_target(name) {
-      Some(Definition(kind: Function, definition)) => match definition {
-        Function(_) => Ok(definition)
-        _ => Err(Failure.MissingInput)
-      }
-      None if callee.syntax is ValueName(_) => Err(Failure.MissingInput)
-      _ => Err(Failure.Unsupported(origin: callee.id))
-    }
-    _ => Err(Failure.Unsupported(origin: callee.id))
+fn source_type(expression: view core.Expression) -> view types.Type {
+  match expression.kind {
+    Read(place) => place.value_type()
+    _ => expression.type
   }
+}
+
+fn read_field(
+  available: view records.Records,
+  function: PendingFunction,
+  base: own core.Expression,
+  name: syntax.Node[syntax.Name],
+  origin: source.NodeId,
+  body: mut Body,
+) -> Result[core.Expression, Failure]
+  uses Panic
+{
+  let Named(applied) = types.strip_wrappers(source_type(base)) else {
+    return Err(Failure.Rejected(inference.InferenceDiagnostic.UnknownField(
+      origin: name.id, base: copy base.type, name: copy name.syntax.text,
+    )))
+  }
+  mut body.selected.insert(applied.definition)
+  let Some(record) = available.find(applied.definition) else { return Err(Failure.MissingInput) }
+  if record.header.visibility is PublicOpaque && record.header.module.package != function.header.module.package {
+    return Err(Failure.Rejected(inference.InferenceDiagnostic.OpaqueFieldRead(origin: name.id, type_value: copy base.type)))
+  }
+  let Record(fields, ..) = record.shape else { return Err(Failure.Unsupported(origin: name.id)) }
+  let Some(index) = fields.find_index(fn(field) { field.name == name.syntax.text }) else {
+    return Err(Failure.Rejected(inference.InferenceDiagnostic.UnknownField(
+      origin: name.id, base: copy base.type, name: copy name.syntax.text,
+    )))
+  }
+  let field = fields[index]
+  if field.is_proof { return Err(Failure.Unsupported(origin: name.id)) }
+  let projected = types.substitute(applied.substitution(), field.type)
+  available.validate(projected, name.id)?
+  let result = normalize(available, projected)
+  var place = match own base {
+    (kind: Read(place), ..) => own place
+    expression => core.Place(root: core.Root.Temporary(value: own expression), projections: [])
+  }
+  mut place.projections.push(core.Projection(
+    origin: core.Origin.Written(node: name.id),
+    result: copy result,
+    kind: core.ProjectionKind.Field(variant: None, index: types.FieldIndex(index)),
+  ))
+  Ok(read_place(available, result, own place, origin, mut body))
+}
+
+fn explicit_argument(
+  available: view records.Records,
+  function: PendingFunction,
+  mode: language.Mode.Mut | language.Mode.Own,
+  input: own core.Expression,
+  origin: source.NodeId,
+) -> Result[core.Expression, Failure]
+  uses Panic
+{
+  let Read(place) = own input.kind else { return Err(Failure.Rejected(inference.InferenceDiagnostic.NotAPlace(origin))) }
+  let Local(local, ..) = place.root else { return Err(Failure.Rejected(inference.InferenceDiagnostic.NotAPlace(origin))) }
+  let target = place.value_type()
+  let site = core.Origin.Written(node: origin)
+  if mode is Mut {
+    var mutable = function.kind is Method(receiver: (mode: Mut, binding: (id, ..), ..), ..) && id == local
+    for parameter in function.parameters {
+      if parameter.binding.id != local { continue }
+      if !(parameter.type.mode is Mut) {
+        let Some(name) = parameter.binding.name else { return Err(Failure.MissingInput) }
+        let Written(node) = input.origin else { return Err(Failure.MissingInput) }
+        return Err(Failure.Rejected(inference.InferenceDiagnostic.ReadOnlyMutation(
+          origin: node, mutation: inference.Mutation.PassedMut, name: copy name,
+        )))
+      }
+      mutable = true
+    }
+    if !mutable { return Err(Failure.Unsupported(origin)) }
+    return Ok(core.Expression(
+      node: input.node, origin: site, type: types.make_mut(target), kind: core.ExpressionKind.BorrowMut(own place),
+    ))
+  }
+  let plain = type_properties.is_plain(fn(id) { records.find_facts(available.pending, available.loaded, id) }, type_properties.Bounds.none(), target)
+  let value_type = copy target
+  let kind = if plain { core.ExpressionKind.Read(own place) } else { core.ExpressionKind.Move(own place) }
+  Ok(core.Expression(node: input.node, origin: site, type: own value_type, own kind))
+}
+
+fn type_argument(
+  available: view records.Records,
+  function: PendingFunction,
+  item: syntax.BracketItem,
+) -> Result[types.Type, Failure]
+  uses Panic
+{
+  let arity = fn(id: identity.DefinitionId.Type) { available.arity(id) }
+  let owner: Option[view types.Type] = match function.kind {
+    Method(receiver, ..) => Some(receiver.type)
+    _ => None
+  }
+  match item {
+    ItemType(annotation) => records.check_annotation(arity, function.resolved, owner, annotation)
+    Item(expression) => {
+      let Some(head) = resolve.find_head(function.resolved, expression) else {
+        return Err(Failure.Rejected(inference.InferenceDiagnostic.NotATypeArgument(origin: expression.id)))
+      }
+      var arguments: List[types.Type] = []
+      if expression.syntax is Bracket(items, ..) {
+        for child in items { mut arguments.push(type_argument(available, function, child)?) }
+      }
+      records.apply_type(arity, function.resolved, head.name, own arguments)
+    }
+  }
+}
+
+fn infer_call(
+  callees: Callees,
+  function: PendingFunction,
+  callee: syntax.Node[syntax.Expression],
+  arguments: List[syntax.Argument],
+  origin: source.NodeId,
+  expected: Option[view types.Type],
+  explicit: Option[view List[types.Type]],
+  mode: language.Mode,
+  body: mut Body,
+) -> Result[core.Expression, Failure]
+  uses Panic
+{
+  let resolved = function.resolved
+  match callee.syntax {
+    Parenthesized(inner) => return infer_call(callees, function, inner, arguments, origin, expected, explicit, mode, mut body)
+    Bracket(base, items) if resolved.find_bracket(callee) is Some(TypeArguments | MethodBracket) => {
+      if explicit is Some(_) { return Err(Failure.Unsupported(origin: callee.id)) }
+      var written: List[types.Type] = []
+      for item in items { mut written.push(type_argument(callees.records, function, item)?) }
+      return infer_call(callees, function, base, arguments, origin, expected, Some(written), mode, mut body)
+    }
+    _ => {}
+  }
+  if resolve.find_head(resolved, callee) is Some((target: Definition(kind, definition), ..)) {
+    if !(mode is Read) { return Err(Failure.Rejected(inference.InferenceDiagnostic.NotAPlace(origin))) }
+    if kind is Type && definition is Type(_) {
+      return construct(callees, function, definition, arguments, origin, expected, explicit, mut body)
+    }
+    if kind is Function && definition is Function(_) {
+      return apply_function(callees, function, definition, CallForm.Free, arguments, origin, expected, explicit, mut body)
+    }
+  }
+  if callee.syntax is SelfTypeValue && function.kind is Method(owner, ..) | Static(owner) {
+    if explicit is Some(_) || !(mode is Read) { return Err(Failure.Unsupported(origin)) }
+    let Some(record) = callees.records.find(owner) else { return Err(Failure.MissingInput) }
+    let type = records.self_type(owner, record.generics)?
+    return construct(callees, function, owner, arguments, origin, expected, Some(type.applied.arguments), mut body)
+  }
+  if callee.syntax is Member(base, name) {
+    let form: CallForm.Method | CallForm.Qualified = if resolve.find_head(resolved, base) is Some((target: Definition(kind: Type, definition), type_arguments, ..))
+      && definition is Type(_)
+    {
+      if !(mode is Read) { return Err(Failure.Rejected(inference.InferenceDiagnostic.NotAPlace(origin))) }
+      var written: Option[List[types.Type]] = None
+      if type_arguments is Some(items) {
+        for item in items { mut written.get_or_insert([]).push(type_argument(callees.records, function, item)?) }
+      }
+      CallForm.Qualified(owner: definition, arguments: own written)
+    } else {
+      let receiver = infer_expression(callees, function, base, expected: None, mut body)?
+      CallForm.Method(own receiver, mode, selector: name)
+    }
+    let owner = match form {
+      Qualified(owner, ..) => owner
+      Method(receiver, ..) => {
+        let Named(applied) = types.strip_wrappers(source_type(receiver)) else {
+          return Err(Failure.Rejected(inference.InferenceDiagnostic.NoMethod(
+            origin: name.id, type_value: copy receiver.type, name: copy name.syntax.text,
+          )))
+        }
+        applied.definition
+      }
+    }
+    mut body.selected.insert(owner)
+    let Some(record) = callees.records.find(owner) else { return Err(Failure.MissingInput) }
+    let target = identity.DefinitionId.Function(identity.member_key(owner.stable_key(), name.syntax.text))
+    if resolved.qualified_method(name) is Some(selected) && selected != target { return Err(Failure.MissingInput) }
+    if !callees.pending.contains(target) && !callees.loaded.contains(target) {
+      if !callees.absent_members.contains(target.stable_key()) { return Err(Failure.MissingInput) }
+      let type_value = match form {
+        Method(receiver, ..) => copy receiver.type
+        Qualified(..) => records.self_type(owner, record.generics)?
+      }
+      return Err(Failure.Rejected(inference.InferenceDiagnostic.NoMethod(
+        origin: name.id, own type_value, name: copy name.syntax.text,
+      )))
+    }
+    mut body.selected.insert(target)
+    return apply_function(callees, function, target, own form, arguments, origin, expected, explicit, mut body)
+  }
+  if callee.syntax is ValueName(name) | TypeName(name) && resolved.find_target(name) is None {
+    return Err(Failure.MissingInput)
+  }
+  Err(Failure.Unsupported(origin: callee.id))
+}
+
+fn apply_function(
+  callees: Callees,
+  function: PendingFunction,
+  target: identity.DefinitionId.Function,
+  form: own CallForm,
+  arguments: List[syntax.Argument],
+  origin: source.NodeId,
+  expected: Option[view types.Type],
+  explicit: Option[view List[types.Type]],
+  body: mut Body,
+) -> Result[core.Expression, Failure]
+  uses Panic
+{
+  let declaration = callees.lookup(target, origin)
+  if declaration is Err(reason) { return Err(copy reason) }
+  let header, kind, binders, parameters, output, requirements = declaration.value
+  if visibility.find_hidden_visibility(function.header.module, header.module, header.visibility) is Some(hidden) {
+    return Err(Failure.Rejected(inference.InferenceDiagnostic.HiddenMember(origin, hidden: target, visibility: hidden)))
+  }
+  let has_receiver = form is Method(..)
+  let qualified_receiver = form is Qualified(..) && kind is Method(..)
+  let offset: UInt64 = if qualified_receiver { 1 } else { 0 }
+  if arguments.length() < offset || parameters.length() != arguments.length() - offset {
+    return Err(Failure.Rejected(inference.InferenceDiagnostic.ArgumentCount(
+      origin, has_receiver, expected: parameters.length() + offset, supplied: arguments.length(),
+    )))
+  }
+  var solutions = generics.Inference.empty()
+  var inputs: List[core.Expression] = []
+  match kind, own form {
+    Free, Free => {}
+    Static(owner) | Method(owner, ..), Qualified(owner: selected, arguments: written) => {
+      if selected != owner { return Err(Failure.MissingInput) }
+      let Some(record) = callees.records.find(owner) else { return Err(Failure.MissingInput) }
+      let supplied: Option[view List[types.Type]] = match written {
+        Some(items) => Some(items)
+        None => None
+      }
+      mut solutions.introduce(record.generics, supplied, origin)?
+    }
+    Method(owner, receiver: parameter), Method(receiver: input, mode, selector) => {
+      let Named(applied) = types.strip_wrappers(source_type(input)) else { return Err(Failure.MissingInput) }
+      if applied.definition != owner { return Err(Failure.MissingInput) }
+      let Some(record) = callees.records.find(owner) else { return Err(Failure.MissingInput) }
+      mut solutions.introduce(record.generics, Some(applied.arguments), origin)?
+      let Some(type) = solutions.apply(parameter.type) else { return Err(Failure.MissingInput) }
+      check_type(input.origin, types.strip_wrappers(source_type(input)), type)?
+      if mode is Read && parameter.mode is Mut {
+        return Err(Failure.Rejected(inference.InferenceDiagnostic.MissingReceiverMode(
+          receiver: selector.id, name: copy selector.syntax.text,
+        )))
+      }
+      if !(mode is Read) && mode != parameter.mode {
+        return Err(Failure.Rejected(inference.InferenceDiagnostic.WrongReceiver(
+          origin: selector.id, name: copy selector.syntax.text, wanted: mode, expected: Some(parameter.mode),
+        )))
+      }
+      if mode is Mut | Own {
+        mut inputs.push(explicit_argument(callees.records, function, mode, own input, origin)?)
+      } else {
+        if parameter.mode is Own { check_type(input.origin, input.type, type)? }
+        mut inputs.push(own input)
+      }
+    }
+    Static(_), Method(mode, selector, ..) => return Err(Failure.Rejected(inference.InferenceDiagnostic.WrongReceiver(
+      origin: selector.id, name: copy selector.syntax.text, wanted: mode, expected: None,
+    )))
+    _, _ => return Err(Failure.MissingInput)
+  }
+  mut solutions.introduce(binders, explicit, origin)?
+  if expected is Some(type) { mut solutions.infer(output, type) }
+  if qualified_receiver && kind is Method(receiver, ..) {
+    let input = check_argument(
+      callees, function, inference.Recipient.NamedParameter(name: "self"), receiver.mode,
+      receiver.type, arguments[0].value, mut solutions, mut body,
+    )?
+    mut inputs.push(own input)
+  }
+  for parameter, argument in parameters.zip(arguments[offset..]) {
+    if parameter.type.is_proof { return Err(Failure.Unsupported(origin: argument.value.id)) }
+    callees.records.validate(parameter.type.type, origin)?
+    let Some(name) = parameter.binding.name else { return Err(Failure.MissingInput) }
+    if argument.label is Some(label) && label.syntax.text != name {
+      return Err(Failure.Rejected(inference.InferenceDiagnostic.ArgumentLabelMismatch(
+        label: label.id, written: copy label.syntax.text, expected: copy name, is_field: false,
+      )))
+    }
+    let input = check_argument(
+      callees, function, inference.Recipient.NamedParameter(name: copy name), parameter.type.mode,
+      parameter.type.type, argument.value, mut solutions, mut body,
+    )?
+    mut inputs.push(own input)
+  }
+  let substitution = solutions.finish(origin)?
+  let result = normalize(callees.records, types.substitute(substitution, output))
+  let call = core.Call(
+    callee: core.Callee.Direct(target, substitution: own substitution),
+    arguments: own inputs,
+    uses: copy requirements,
+    proof_arguments: [],
+  )
+  Ok(core.Expression(
+    node: mut body.fresh_node(),
+    origin: core.Origin.Written(node: origin),
+    type: own result,
+    kind: core.ExpressionKind.Call(own call),
+  ))
 }
 
 fn check_argument(
   callees: Callees,
   function: PendingFunction,
-  name: String,
-  parameter: types.ParameterType,
+  recipient: own inference.Recipient,
+  mode: language.Mode,
+  formal: types.Type,
   value: syntax.Node[syntax.Expression],
-  next_node: mut UInt64,
+  solutions: mut generics.Inference,
+  body: mut Body,
 ) -> Result[core.Expression, Failure]
   uses Panic
 {
   if value.syntax is Parenthesized(inner) {
-    return check_argument(callees, function, name, parameter, inner, mut next_node)
+    return check_argument(callees, function, own recipient, mode, formal, inner, mut solutions, mut body)
   }
   let origin = value.id
-  if value.syntax is Mode(mode, inner) {
-    if parameter.mode is Read {
-      return Err(Failure.Rejected(inference.InferenceDiagnostic.ModeOnReadArgument(
-        origin, recipient: inference.Recipient.NamedParameter(name: copy name),
-      )))
+  if value.syntax is Mode(mode: supplied, inner)
+    && !(inner.syntax is Call(callee: (syntax: Member(..) | Bracket(..), ..), ..))
+  {
+    if mode is Read { return Err(Failure.Rejected(inference.InferenceDiagnostic.ModeOnReadArgument(origin, own recipient))) }
+    if supplied != mode {
+      return Err(Failure.Rejected(inference.InferenceDiagnostic.WrongArgumentMode(origin, own recipient, supplied)))
     }
-    if mode != parameter.mode {
-      return Err(Failure.Rejected(inference.InferenceDiagnostic.WrongArgumentMode(
-        origin, recipient: inference.Recipient.NamedParameter(name: copy name), supplied: mode,
-      )))
-    }
-    return explicit_argument(function, mode, inner, parameter.type, origin, mut next_node)
-  }
-  if parameter.mode is Mut {
-    let recipient = inference.Recipient.NamedParameter(name: copy name)
+  } else if mode is Mut {
     let diagnostic = match value.syntax {
       True | False | Call(..) => inference.InferenceDiagnostic.TemporaryPassedMut(origin, own recipient)
-      ValueName(_) => inference.InferenceDiagnostic.MissingMutArgument(origin, own recipient)
+      ValueName(_) | Member(..) | SelfValue => inference.InferenceDiagnostic.MissingMutArgument(origin, own recipient)
       _ => return Err(Failure.Unsupported(origin))
     }
     return Err(Failure.Rejected(own diagnostic))
   }
-  let input = infer_expression(callees, function, value, mut next_node)?
-  check_type(input.origin, input.type, parameter.type)?
+  let context = solutions.apply(formal)
+  let expected: Option[view types.Type] = match context {
+    Some(type) => Some(type)
+    None => None
+  }
+  let input = infer_expression(callees, function, value, expected, mut body)?
+  let actual = match mode {
+    Mut => types.strip_mut(input.type)
+    Read => if formal is View(_) { input.type } else { types.strip_view(source_type(input)) }
+    Own => input.type
+  }
+  mut solutions.infer(formal, actual)
+  let type = match own context {
+    Some(solved) => own solved
+    None => {
+      let Some(solved) = solutions.apply(formal) else {
+        return Err(Failure.Rejected(inference.InferenceDiagnostic.TypesUndetermined(origin)))
+      }
+      own solved
+    }
+  }
+  check_type(input.origin, actual, normalize(callees.records, type))?
   Ok(own input)
 }
 
-fn explicit_argument(
+fn field_index(
+  kind: core.RecordKind,
+  fields: List[core.Field],
+  type: types.Type,
+  argument: syntax.Argument,
+  position: UInt64,
+) -> Result[UInt64, Failure]
+  requires position < fields.length()
+{
+  if kind is Tuple {
+    if argument.label is Some(label) && label.syntax.text != fields[position].name {
+      return Err(Failure.Rejected(inference.InferenceDiagnostic.ArgumentLabelMismatch(
+        label: label.id, written: copy label.syntax.text, expected: copy fields[position].name, is_field: true,
+      )))
+    }
+    return Ok(position)
+  }
+  if argument.label is Some(label) {
+    if fields.find_index(fn(field) { field.name == label.syntax.text }) is Some(index) { return Ok(index) }
+    return Err(Failure.Rejected(inference.InferenceDiagnostic.UnknownFieldLabel(
+      label: label.id, written: copy label.syntax.text, owner: inference.Owner.TypeNamed(type_value: copy type),
+    )))
+  }
+  if fields.length() == 1 { return Ok(0) }
+  if argument.value.syntax is ValueName(name) | Mode(inner: (syntax: ValueName(name), ..), ..)
+    && fields.find_index(fn(field) { field.name == name.syntax.text }) is Some(index)
+  {
+    return Ok(index)
+  }
+  Err(Failure.Rejected(inference.InferenceDiagnostic.BareValue(
+    argument: argument.value.id,
+    owner: inference.BareOwner.ConstructionOwner(owner: inference.Owner.TypeNamed(type_value: copy type)),
+    fields: fields.map(fn(field) { copy field.name }),
+  )))
+}
+
+fn construct(
+  callees: Callees,
   function: PendingFunction,
-  mode: language.Mode.Mut | language.Mode.Own,
-  inner: syntax.Node[syntax.Expression],
-  expected: types.Type,
+  definition: identity.DefinitionId.Type,
+  arguments: List[syntax.Argument],
   origin: source.NodeId,
-  next_node: mut UInt64,
+  expected: Option[view types.Type],
+  explicit: Option[view List[types.Type]],
+  body: mut Body,
 ) -> Result[core.Expression, Failure]
   uses Panic
 {
-  if inner.syntax is Parenthesized(value) {
-    return explicit_argument(function, mode, value, expected, origin, mut next_node)
+  let Some(record) = callees.records.find(definition) else { return Err(Failure.MissingInput) }
+  let Record(kind, fields) = record.shape else { return Err(Failure.Unsupported(origin)) }
+  if !(record.clauses is Empty) { return Err(Failure.Unsupported(origin)) }
+  let type = records.self_type(definition, record.generics)?
+  if record.header.visibility is PublicOpaque && record.header.module.package != function.header.module.package {
+    return Err(Failure.Rejected(inference.InferenceDiagnostic.OpaqueConstruction(origin, type_value: copy type)))
   }
-  let ValueName(binding) = inner.syntax else {
-    if inner.syntax is True | False | Call(..) {
-      return Err(Failure.Rejected(inference.InferenceDiagnostic.NotAPlace(origin)))
-    }
-    return Err(Failure.Unsupported(origin))
-  }
-  let local = function.parameter(binding)?
-  if mode is Mut && !(local.type.mode is Mut) {
-    return Err(Failure.Rejected(inference.InferenceDiagnostic.ReadOnlyMutation(
-      origin: inner.id, mutation: inference.Mutation.PassedMut, name: copy binding.syntax.text,
+  if fields.length() != arguments.length() {
+    return Err(Failure.Rejected(inference.InferenceDiagnostic.FieldCount(
+      origin, owner: inference.Owner.TypeNamed(type_value: copy type), expected: fields.length(), supplied: arguments.length(),
     )))
   }
-  let site = core.Origin.Written(node: origin)
-  check_type(site, local.type.type, expected)?
-  let place = local_place(local, inner.id)
-  let node = fresh_node(mut next_node)
-  let type, kind = match mode {
-    Mut => (types.Type.Mut(inner: copy expected), core.ExpressionKind.BorrowMut(own place))
-    Own => (copy expected, core.ExpressionKind.Read(own place))
+  var solutions = generics.Inference.empty()
+  mut solutions.introduce(record.generics, explicit, origin)?
+  if expected is Some(result) { mut solutions.infer(type, result) }
+  var seen: Set[UInt64] = []
+  var values: List[core.FieldValue] = []
+  for position, argument in arguments.enumerate() {
+    let index = field_index(kind, fields, type, argument, position)?
+    let Some(field) = fields.get(index) else { return Err(Failure.MissingInput) }
+    if field.is_proof { return Err(Failure.Unsupported(origin)) }
+    if seen.contains(index) {
+      let duplicate = match argument.label {
+        Some(label) => label.id
+        None => argument.value.id
+      }
+      return Err(Failure.Rejected(inference.InferenceDiagnostic.RepeatedField(origin: duplicate, name: copy field.name)))
+    }
+    mut seen.insert(index)
+    callees.records.validate(field.type, origin)?
+    let value = check_argument(
+      callees, function, inference.Recipient.NamedField(name: copy field.name), language.Mode.Own,
+      field.type, argument.value, mut solutions, mut body,
+    )?
+    mut values.push(core.FieldValue(index: types.FieldIndex(index), own value, is_proof: false))
   }
-  Ok(core.Expression(node, origin: site, own type, own kind))
+  let substitution = solutions.finish(origin)?
+  Ok(core.Expression(
+    node: mut body.fresh_node(),
+    origin: core.Origin.Written(node: origin),
+    type: types.substitute(substitution, type),
+    kind: core.ExpressionKind.Construct(variant: None, fields: own values),
+  ))
 }
