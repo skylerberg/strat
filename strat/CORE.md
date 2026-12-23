@@ -386,13 +386,31 @@ when its implementation needs one.
 
 ### Intrinsics
 
-The [remaining intrinsic call targets](standard_library/intrinsic.strat)
-cover buffer operations, specification models, runtime services and
-integer properties. Which of these need call semantics? For example,
-[`storage_set_capacity`](../standard/intrinsic_contracts.strat) has a
-mutable argument, a precondition, postconditions and a cost bound.
-Could the compiler represent it as a direct call to a declaration
-whose implementation is supplied by the compiler?
+Represent buffer operations, specification models, runtime services
+and integer properties as functions. The implementation belongs to
+the definition.
+
+```text
+FunctionBody = Written(Block) | Intrinsic(Intrinsic)
+```
+
+A direct call references the function ID and its instantiation. The
+function owns the parameters, result, effects, costs and contract.
+The prover and code generator can inspect the body when an operation
+requires special semantics. Structural operations and scalar operators
+retain their expression forms.
+
+Today the compiler [constructs signatures](core/intrinsic_signatures.strat)
+and the standard library [declares contracts](../standard/intrinsic_contracts.strat)
+on separate functions with `todo` bodies. The [prover](prover/lowering/verify_calls.strat)
+looks up a second definition and constructs another substitution.
+With one declaration, a change to a contract invalidates proofs through
+the ordinary call dependency. The intrinsic body identifies which
+implementation the compiler supplies.
+
+Should the standard library declare these functions directly? Determine
+how to validate each declaration against the implementation and restrict
+intrinsic bodies to the operations the compiler supplies.
 
 ### Definitions
 
