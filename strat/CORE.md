@@ -265,11 +265,25 @@ while the shared function type records the possible capability?
 
 ### Receivers and generic parameters
 
-Give a function declaration a separate `receiver: Option[Receiver]`.
-The receiver binds `self` and carries its mode and checked type, including
-any variant restriction. Ordinary parameters exclude the receiver.
-Resolve references to `self` in contracts separately from references to
-ordinary parameter positions.
+Use one choice for the relationship between a function and its owner.
+
+```text
+FunctionKind =
+  | Free
+  | Static(owner: DefinitionId)
+  | Method(owner: DefinitionId, receiver: Receiver)
+```
+
+Only `Method` can bind `self`. Its receiver carries the passing mode and
+checked type, including any variant restriction. Ordinary parameters
+exclude the receiver. Resolve references to `self` in contracts separately
+from references to ordinary parameter positions.
+
+The [existing FunctionKind](core/root.strat) distinguishes ordinary
+functions, theorems and test providers. Where should their specific
+information live? In particular, preserve inherited method contracts
+and the capabilities supplied by test providers without allowing
+arbitrary combinations of declaration roles and receivers.
 
 A [qualified method call](../integration-tests/inference/modes/qualified_method_call_accepts_mut_prefixed_call_as_receiver.strat)
 supplies the receiver as its first argument. When deriving the function
