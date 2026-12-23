@@ -8,6 +8,10 @@ package per directory.
 | `REGRESSIONS.md` | The claims of the retired OCaml compiler's tests that the compiler does not meet |
 | [File modules](FILE_MODULES.md) | Module paths, ownership and acceptance criteria |
 | `DEPENDENCIES.md` | The input relations of each compiler pass and their invalidation rules |
+| [Loading dependencies](DEPENDENCY_LOADING.md) | Proposed loading pipeline and open questions for incremental compilation |
+| [Core](CORE.md) | Design of typed Strat and the joint design checkpoint |
+| [Core syntax](CORE_SYNTAX.md) | Complete proposed abstract syntax and invariants |
+| [Core decisions](CORE_DECISIONS.md) | Additional design choices, consumer requirements and regression checks |
 
 ## Updating state
 
