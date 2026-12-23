@@ -57,18 +57,18 @@ type is plain. Consumers apply the summary to actual arguments and bounds
 through shared functions. They need no traversal of the record's fields
 to answer that question.
 
-| Storage choice | Consequence |
-|---|---|
-| Store the summary on the Core type definition | One lookup and one lifetime. Every reader of the definition decodes the summary. |
-| Store a separate analysis result with the same revision as the definition | Core stays independent of the analysis. Loading the pair together preserves one batch read. The loader must guarantee that each required summary matches its definition. |
-| Give summaries independent storage and invalidation | Consumers can fetch summaries alone. This adds another loading path and requires tracking the inputs of each summary. |
-| Compute a shared in-memory table for each check | No persistent summaries. A warm edit can require loading unchanged field types transitively and solving recursive groups again. |
+Keep the summary on the Core type definition for now. Load and publish
+them together. Consumers use the shared property rules, which already
+accept a lookup by definition ID. Moving the summary later would change
+storage and lookup without changing the rules for reads, borrowing or
+generic bounds. Even view layout currently affects view normalization.
 
-Start by comparing the first two options. Both can reuse summaries across
-edits and avoid a second query. A change to a nested field type can
-change an enclosing type's summary even when its source is unchanged.
-Test that propagation and measure the rows and bytes decoded for a
-small edit before choosing a separate storage lifetime.
+A nested field type can change an enclosing type's properties while
+the enclosing declaration's source stays unchanged. Recompute affected
+summaries and propagate changes to consumers. Check that an incremental
+edit of this kind agrees with a clean check. Revisit separate storage
+if measurements show that decoding summaries or loading their enclosing
+definitions dominates selective loading.
 
 ### Named types and refinements
 
