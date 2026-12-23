@@ -377,6 +377,30 @@ reload with a clean check. Check that [a call in the target executes
 once](../integration-tests/codegen/feature/a_call_in_a_compound_assignment_target_runs_once.strat)
 and that a missing key retains its proof obligation.
 
+### For loops
+
+Keep the loop pattern, clauses, body and sequential or concurrent mode
+on the loop. Preserve the iteration strategy selected by the frontend.
+
+| Strategy | Checked information |
+|---|---|
+| Range | Start, stop and whether the stop is inclusive |
+| Elements | Collection, read or mutable access, and how to obtain the count and element |
+| Cursor | Existing cursor or resolved cursor construction, and the selected next operation |
+
+Evaluate the iterable once. Preserve the instantiation and effects of
+each selected method. Include implicit calls in dependency traversal.
+A cursor can consume a collection that also supports iteration by
+borrowed element. The collection type alone cannot recover that choice.
+
+The [current checker](type_checker/infer.strat) creates a synthetic
+position binding and builds expressions for the count and element.
+The [MIR builder](mir/builder.strat) inspects a generated call to find
+the collection it borrows. Should Core record the selected operations
+directly and leave the loop counter to MIR and the corresponding
+symbolic index to the [prover](prover/lowering/verify.strat)? Preserve
+the distinction between built-in indexing and method access.
+
 ### Structural operations
 
 [Structural operations](../GUIDE.md) have language-defined semantics
