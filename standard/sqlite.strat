@@ -500,6 +500,14 @@ fn Database.log_run(self, started: Option[UInt64], rows: UInt64, sql: String)
   }
 }
 
+fn current_row(statement: fn() -> UInt64) -> Row
+  views statement
+{
+  let count = intrinsic.sqlite_column_count(statement())
+  let column_count: UInt64 = if count <= 0 { 0 } else { intrinsic.convert(count) }
+  Row(statement, column_count)
+}
+
 fn step_statement(
   database: UInt64,
   statement: UInt64,
@@ -520,9 +528,7 @@ fn step_statement(
       intrinsic.crash("the query returned more rows than a UInt64 can count")
     }
     rows += 1
-    let count = intrinsic.sqlite_column_count(statement)
-    let column_count: UInt64 = if count <= 0 { 0 } else { intrinsic.convert(count) }
-    let row = Row(statement: fn() { statement }, column_count: column_count)
+    let row = current_row(fn() { statement })
     if !visit(row) {
       return Ok(Unit)
     }
@@ -632,6 +638,68 @@ public fn Database.query_all[Item: Storable](
   Ok(own items)
 }
 
+public opaque type Query(
+  statement: fn() -> UInt64,
+  database: UInt64,
+  input: UInt64,
+  rows: UInt64,
+  failed: Bool,
+)
+
+public fn Query.read[Item: Storable](
+  mut self,
+  key: List[UInt8],
+  read: (fn(Row) -> Item uses generic Granted),
+) -> Result[Item, Error]
+  uses RunForever, generic Granted
+{
+  if self.failed || self.rows == UInt64.maximum { return Err(make_error(0, code: sqlite_misuse)) }
+  self.failed = true
+  var batch = Rows.new()
+  mut batch.blob(key)
+  mut batch.end_row()
+  let bytes = own batch.data.finish()
+  if bytes.length() > 2147483647 { return Err(make_error(0, code: sqlite_too_big)) }
+  intrinsic.sqlite_append_input(self.input, bytes: bytes.storage)
+  let status = intrinsic.sqlite_input_error(self.input)
+  if status != sqlite_ok { return Err(make_error(0, code: status)) }
+  let statement = (self.statement)()
+  let code = intrinsic.sqlite_step(statement)
+  if code != sqlite_row && code != sqlite_done { return Err(make_error(self.database, code: code)) }
+  if code == sqlite_done || intrinsic.sqlite_input_length(self.input) != 0 {
+    return Err(Error(kind: ErrorKind.Misuse, code: sqlite_misuse, message: "query must consume one input per result row"))
+  }
+  self.rows += 1
+  self.failed = false
+  Ok(read(current_row(self.statement)))
+}
+
+public fn Database.with_query[Output: Storable](
+  mut self,
+  sql: String,
+  arguments: List[Value],
+  body: (fn(mut Query) -> Result[Output, Error] modifies captures uses generic Granted),
+) -> Result[Output, Error]
+  uses RunForever, generic Granted
+{
+  if arguments.length() > 2147483646 { return Err(make_error(0, code: sqlite_misuse)) }
+  let statement = mut self.prepare_cached(sql)?
+  let input = intrinsic.sqlite_new_input(self.handle)
+  var query = Query(statement: fn() { statement }, database: self.handle, input, rows: 0, failed: false)
+  let started = self.log_time()
+  let outcome: Result[Output, Error] = match bind_arguments(self.handle, statement, arguments) {
+    Err(error) => Err(own error)
+    Ok(_) => {
+      let code = intrinsic.sqlite_bind_input(statement, index: intrinsic.convert(arguments.length() + 1), input)
+      if code == sqlite_ok { body(mut query) } else { Err(make_error(self.handle, code)) }
+    }
+  }
+  reset_statement(statement)
+  intrinsic.sqlite_free(intrinsic.sqlite_finish_input(input))
+  self.log_run(started, rows: query.rows, sql: sql)
+  own outcome
+}
+
 fn Database.run_transaction[Item: Storable](
   mut self,
   begin_sql: String,
@@ -736,9 +804,15 @@ type Field =
   | Integer(value: Int64)
   | Blob(start: UInt64, stop: UInt64)
 
-type RowScan(bytes: List[UInt8], offset: UInt64, fields: List[Field])
+type RowScan(bytes: List[UInt8], offset: UInt64, fields: List[Field], input: UInt64)
 
 fn RowScan.advance(mut self) -> Result[Int32, binary.DecodeError] {
+  if self.input != 0 {
+    self.bytes = List.from_storage(intrinsic.sqlite_input_bytes(self.input))
+    intrinsic.sqlite_reset_input(self.input)
+    self.offset = 0
+    if self.bytes.is_empty() { return Err(binary.DecodeError.InvalidCount) }
+  }
   let width = self.fields.length()
   mut self.fields.clear()
   var decoder = binary.Decoder.new(self.bytes)
@@ -850,9 +924,10 @@ fn advance_rows(cursor: UInt64, input: Option[UInt64]) -> Int32
   var scans: List[RowScan] = []
   intrinsic.exchange_storage(mut scans.storage, slot: slot)
   if input is Some(value) {
-    let bytes = intrinsic.sqlite_value_blob(value)
+    let source = intrinsic.sqlite_value_input(value)
+    let bytes = if source == 0 { List.from_storage(intrinsic.sqlite_value_blob(value)) } else { [] }
     mut scans.clear()
-    mut scans.push(RowScan(bytes: List.from_storage(own bytes), offset: 0, fields: []))
+    mut scans.push(RowScan(own bytes, offset: 0, fields: [], input: source))
   }
   if scans.length() != 1 { intrinsic.crash("SQLite cursor has no input") }
   let code = match mut scans[0].advance() {
@@ -881,7 +956,7 @@ internal fn filter_rows(cursor: UInt64, index: Int32, plan: UInt64, count: Int32
 {
   if count != 1 { return sqlite_mismatch }
   let value = intrinsic.sqlite_first_value(arguments)
-  if intrinsic.sqlite_value_type(value) != sqlite_type_blob { return sqlite_mismatch }
+  if intrinsic.sqlite_value_type(value) != sqlite_type_blob && intrinsic.sqlite_value_input(value) == 0 { return sqlite_mismatch }
   advance_rows(cursor, Some(value))
 }
 
