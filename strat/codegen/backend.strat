@@ -347,52 +347,56 @@ fn render_unit_batches(
 
 type ForeignObjects(jobs: List[c_compiler.CompileJob], libraries: List[String])
 
+fn list_foreign_functions(fragments: List[emit_c.Fragment]) -> List[lowered.ForeignFunction] {
+  var functions: List[lowered.ForeignFunction] = []
+  for fragment in fragments {
+    if fragment.links() is CodeOrData(foreign_functions, ..) { mut functions.append_items(foreign_functions) }
+  }
+  functions
+}
+
 fn render_foreign_units(
   compiler: c_compiler.Compiler,
   build_profile: profile.Profile,
   foreign_packages: List[foreign_unit.ForeignPackage],
-  fragments: List[emit_c.Fragment],
+  functions: List[lowered.ForeignFunction],
 ) -> Result[ForeignObjects, String]
   uses Environment, FileRead, Handles, Panic, Processes, RunForever, Tasks
 {
   var by_module: Map[path.ModulePath, List[lowered.ForeignFunction]] = [:]
-  for fragment in fragments {
-    if fragment.links() is CodeOrData(foreign_functions, ..) {
-      for function in foreign_functions {
-        mut by_module.get_or_insert(copy function.module_path, default: []).push(copy function)
-      }
-    }
+  for function in functions {
+    mut by_module.get_or_insert(copy function.module_path, default: []).push(copy function)
   }
   var objects = ForeignObjects(jobs: [], libraries: [])
-  for (module_path, functions) in by_module {
-    let shown_module = module_path.to_string()
-    let Some(package) = foreign_packages.find(fn(entry) { entry.package == module_path.package }) else {
-      return Err("package `${module_path.package.to_string()}` declares foreign functions, but its manifest was not loaded")
+  for (module_path, called) in by_module {
+    let shown_package = module_path.package.to_string()
+    let Some(package) = foreign_packages.find(fn(entry) { entry.package == module_path.package && entry.is_declared }) else {
+      return Err("package `${shown_package}` declares foreign code, so its manifest needs a `[foreign]` table")
     }
-    let companions = functions.filter(fn(function) { function.header is None })
-    let direct = functions.filter(fn(function) { function.header is Some(_) })
+    let direct = called.filter(fn(function) { function.header is Some(_) })
     for function in direct {
       let Some(header) = function.header else { continue }
       let Some(libraries) = package.headers.get(header) else {
-        return Err("`${shown_module}.${function.name}` uses \"${header}\", which `[foreign]` of package `${module_path.package.to_string()}` does not list")
+        return Err("`${function.name}` uses \"${header}\", which `[foreign]` of package `${shown_package}` does not list")
       }
       mut objects.libraries.append_items(libraries)
     }
     if !direct.is_empty() {
       let text = c_compiler.preprocess(compiler, build_profile, foreign_unit.render_header_unit(direct), quoted_directory: None)?
       mut objects.jobs.push(c_compiler.CompileJob(
-        name: "the foreign functions of ${shown_module}", contents: c_compiler.Contents.Code, own text, header_digest: None,
+        name: "the foreign declarations of ${module_path.to_string()}", contents: c_compiler.Contents.Code, own text, header_digest: None,
       ))
     }
-    if !companions.is_empty() {
+    if called.length() > direct.length() {
       for libraries in package.headers.values() { mut objects.libraries.append_items(libraries) }
       let file = package.directory.join("${foreign_unit.companion_stem(module_path)}.c")
       let companion_text = match FileRead.read_text(file) {
         Ok(text) => own text
-        Err(error) => return Err("`${shown_module}` declares foreign functions without a header, so it needs ${format.path(file)}: ${format.system_error(error)}")
+        Err(error) => return Err("`${module_path.to_string()}` declares foreign code without a header, so it needs ${format.path(file)}: ${format.system_error(error)}")
       }
       let companion = foreign_unit.Companion(own file, text: own companion_text)
-      let unit = foreign_unit.render_companion_unit(companion, companions)?
+      let declared = package.functions.filter(fn(function) { function.module_path == module_path && function.header is None })
+      let unit = foreign_unit.render_companion_unit(companion, declared)?
       let text = c_compiler.preprocess(compiler, build_profile, unit, quoted_directory: companion.file.parent())?
       mut objects.jobs.push(c_compiler.CompileJob(
         name: "${format.path(companion.file)}", contents: c_compiler.Contents.Code, own text, header_digest: None,
@@ -403,35 +407,35 @@ fn render_foreign_units(
   Ok(own objects)
 }
 
+public fn check_foreign_code(
+  compiler: c_compiler.Compiler,
+  foreign_packages: List[foreign_unit.ForeignPackage],
+) -> Result[Unit, String]
+  uses Environment, FileRead, Handles, Panic, Processes, RunForever, Tasks
+{
+  var functions: List[lowered.ForeignFunction] = []
+  for package in foreign_packages { mut functions.append_items(package.functions) }
+  let objects = render_foreign_units(compiler, profile.Profile.Development, foreign_packages, functions)?
+  for job in objects.jobs {
+    c_compiler.check_syntax(compiler, job.text).map_error(fn(message) { "${job.name} does not compile:\n${message}" })?
+  }
+  Ok(Unit)
+}
+
 public fn hash_foreign_inputs(
   compiler: c_compiler.Compiler,
   build_profile: profile.Profile,
   foreign_packages: List[foreign_unit.ForeignPackage],
 ) -> Result[Option[List[UInt8]], String]
-  uses Environment, FileRead, Handles, Processes, RunForever, Tasks
+  uses Environment, FileRead, Handles, Panic, Processes, RunForever, Tasks
 {
+  if foreign_packages.is_empty() { return Ok(None) }
+  var functions: List[lowered.ForeignFunction] = []
+  for package in foreign_packages { mut functions.append_items(package.functions) }
+  let objects = render_foreign_units(compiler, build_profile, foreign_packages, functions)?
   var encoder = binary.Encoder.new()
-  for package in foreign_packages {
-    if !package.headers.is_empty() {
-      var headers: List[String] = []
-      for name in package.headers.keys() { mut headers.push(copy name) }
-      mut headers.sort()
-      mut encoder.bytes(c_compiler.preprocess(compiler, build_profile, foreign_unit.render_header_includes(headers), quoted_directory: None)?.bytes())
-    }
-    for file in package.companions {
-      let text = match FileRead.read_text(file) {
-        Ok(text) => own text
-        Err(NotFound) => continue
-        Err(error) => return Err("cannot read ${format.path(file)}: ${format.system_error(error)}")
-      }
-      let companion = foreign_unit.Companion(file: copy file, own text)
-      let unit = foreign_unit.render_companion_unit(companion, [])?
-      mut encoder.bytes(c_compiler.preprocess(compiler, build_profile, unit, quoted_directory: file.parent())?.bytes())
-    }
-  }
-  let inputs = own encoder.finish()
-  if inputs.is_empty() { return Ok(None) }
-  let digest = cryptography.blake3(inputs)
+  for job in objects.jobs { mut encoder.bytes(job.text.bytes()) }
+  let digest = cryptography.blake3(own encoder.finish())
   Ok(Some(copy digest[..]))
 }
 
@@ -507,7 +511,7 @@ fn build_executable(
     ),
   )
 
-  let foreign_objects = render_foreign_units(compiler, build_profile, foreign_packages, plan.fragments)?
+  let foreign_objects = render_foreign_units(compiler, build_profile, foreign_packages, list_foreign_functions(plan.fragments))?
   mut compile_jobs.append_items(foreign_objects.jobs)
 
   let object_paths = c_compiler.compile_objects(
