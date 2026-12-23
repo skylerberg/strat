@@ -21,6 +21,55 @@ can remove the edge or introduce a dependency that has no stored edge.
 Even an unchanged caller can select a different method if its receiver's
 type changes.
 
+## Proposed scope of the rebuild
+
+Start at resolved declarations. End at the typed program consumed by
+ownership, proof and code generation. Design both boundaries from the
+facts their consumers require. Keep parsing, name resolution and
+invalidation independent of the choice of solver.
+
+1. Establish the declared types, bounds and contracts needed to check
+   mutually recursive definitions. Use the same type rules for annotations
+   in signatures and bodies. Check declaration rules such as visibility
+   and method placement where their inputs become available.
+2. Generate and solve constraints for resolved expressions. Give each
+   rule the relevant syntax, bindings and declared facts. Return failure
+   with diagnostics or the inferred types, selected definitions,
+   substitutions and required conversions. Keep these results local to
+   elaboration unless another consumer needs them.
+3. Elaborate the solution into Core. Preserve evaluation order, places,
+   argument modes, captures, effects, contracts and origins required by
+   later passes. Audit each existing field against its readers. Change
+   the consumers and storage together when the representation changes.
+
+The current pipeline projects stored Core into interfaces, builds new
+interfaces, checks some invariant bodies, copies invariant information
+back into interfaces, validates signatures and checks the remaining
+bodies. Determine which signature checks depend on the executability
+of invariants before removing that ordering. Avoid a second mutable
+representation of the same declarations.
+
+The checker uses source text and positions to build runtime assertion
+messages. Carry the source origin until the message is needed. Check
+provider visibility during selection and grants against selected uses.
+Collect monitor dependencies during capability checking. None of these
+tasks requires supplying a file table to the constraint solver.
+
+## Query budget
+
+Use a fixed bound for the entire pending batch after resolution. Start
+with a target of one dependency statement. Express the bound at the
+database entry point with the existing `cost calls(statements.Sql) <= 1`
+contract. The capability is internal to the database package. Each
+charged call must execute at most one statement. Include all dependency
+reads for signatures, invariants and bodies in the same budget.
+
+No scheduler, retries or per-definition query allowance. A chain of
+member selections must fit the same budget as a single call. The bound
+alone permits a full scan or a scheduler inside one statement. Review
+the query plan and measure rows and bytes decoded separately. The
+one-statement target remains unproven for full inference.
+
 ## Inference boundary
 
 Both proposals require a failed lookup to have the same meaning as in
