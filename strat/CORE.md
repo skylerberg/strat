@@ -445,6 +445,37 @@ even where `RunForever` is permitted. It uses a default measure only
 where termination is required. The prover handles conditional permission
 and proves progress. Ownership checks remain in the ownership pass.
 
+### Reflection and checked construction
+
+Keep [specialization](specialization/root.strat) as a Core-to-Core
+transformation. The prover and MIR lowering share reflection expansion.
+Represent checked construction of records, variants and refinements
+with one expression.
+
+```text
+CheckedConstruct(target: Type, initializer: Initializer)
+
+Initializer =
+  | Fields(variant, fields)
+  | Base(expression)
+```
+
+The result type is `Option[target]`. Evaluate the initializer once.
+Ordinary construction requires proof of the invariant. Checked
+construction tests the candidate at runtime and returns `None` on
+failure. A target without invariants succeeds unconditionally.
+
+Keep the target generic until substitution determines its declaration.
+A generic target gives no guarantee of success. For a concrete target,
+derive the invariant call, substitution and effects from the loaded
+declaration in one shared operation. Omit the predicate from the
+expression. A proof-only invariant cannot serve as a runtime check.
+
+Record the dependency on the concrete type even when it has no
+invariant. Adding an invariant must invalidate the specialization.
+Use the same operation for implicit call edges and lowering. Check
+both initializer forms against a clean build after an invariant edit.
+
 ### Structural operations
 
 [Structural operations](../GUIDE.md) have language-defined semantics
