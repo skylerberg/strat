@@ -1260,6 +1260,10 @@ fn receive_parameter(
     mut storage.locations.insert(local.index, location)
     return Ok(Unit)
   }
+  if value is Scalar(..) && storage.direct_scalars.contains(local.index) {
+    mut storage.scalar_values.insert(local.index, value)
+    return Ok(Unit)
+  }
   let contents = typed(names.types.find(names.find_local(local)?.type))?
   let location = mut storage.reserve(mut writer, local, contents, is_discardable: true)
   accept(values.write_value(names.types.layouts(), mut writer, location, value, is_move: false))
@@ -1277,6 +1281,7 @@ fn declare_locals(
       return Err(LoweringError.UnknownName)
     }
     if !storage.locations.contains_key(local.index)
+      && !storage.direct_scalars.contains(local.index)
       && !(declared.kind is Bound)
       && !coalesced.aliases.contains_key(local.index)
     {
@@ -2488,6 +2493,504 @@ fn coalesce_moved_locals(
   Ok(Coalescing(own aliases, own shared_slots))
 }
 
+type DefinitionSite =
+  | Entry
+  | Statement(block: UInt64, statement: UInt64)
+
+fn mark_selected_roots(head: executable.Head, place: executable.PlaceId, needs_memory: mut Set[UInt64])
+  decreases place.order()
+{
+  let Some(entry) = head.places().find(place) else {
+    return
+  }
+  if entry.source is Selected(base, step) {
+    if find_root_local(head, base) is Some(root) {
+      mut needs_memory.insert(root.index)
+    }
+    mark_selected_roots(head, base, mut needs_memory)
+    match step {
+      Element(index, ..) => if index.value.source is Read(index_place) {
+        mark_selected_roots(head, index_place, mut needs_memory)
+      }
+      Range(start, stop, ..) => {
+        if start.value.source is Read(start_place) {
+          mark_selected_roots(head, start_place, mut needs_memory)
+        }
+        if stop is Some(bound) && bound.value.source is Read(stop_place) {
+          mark_selected_roots(head, stop_place, mut needs_memory)
+        }
+      }
+      Field(_) | VariantField(..) | DereferenceMutable | DereferenceView => {}
+    }
+  }
+}
+
+fn mark_place_memory(head: executable.Head, place: executable.PlaceId, needs_memory: mut Set[UInt64]) {
+  if find_root_local(head, place) is Some(root) {
+    mut needs_memory.insert(root.index)
+  }
+  mark_selected_roots(head, place, mut needs_memory)
+}
+
+fn mark_scalar_operand_memory(
+  head: executable.Head,
+  operand: executable.ScalarOperand,
+  needs_memory: mut Set[UInt64],
+) {
+  if operand.source is Read(place) {
+    mark_selected_roots(head, place, mut needs_memory)
+  }
+}
+
+fn mark_operand_memory(head: executable.Head, operand: executable.Operand, needs_memory: mut Set[UInt64]) {
+  match operand {
+    Empty | Constant(_) => {}
+    Copy(place) | Move(place) => mark_selected_roots(head, place, mut needs_memory)
+    View(place) | Borrow(place) => mark_place_memory(head, place, mut needs_memory)
+  }
+}
+
+fn mark_callee_memory(head: executable.Head, callee: executable.CalleeId, needs_memory: mut Set[UInt64]) {
+  let Some(described) = head.find_callee(callee) else {
+    return
+  }
+  match described.target {
+    Instance(_) | Method(..) => {}
+    Closure(function) => mark_place_memory(head, function, mut needs_memory)
+    Test(index: operand) | TestGroup(number: operand) => mark_scalar_operand_memory(head, operand.value, mut needs_memory)
+  }
+}
+
+fn mark_passing_memory(head: executable.Head, arguments: List[executable.Passing], needs_memory: mut Set[UInt64]) {
+  for argument in arguments {
+    match argument {
+      Passed(operand) => mark_operand_memory(head, operand, mut needs_memory)
+      Viewed(place) | Mutable(place) => mark_place_memory(head, place, mut needs_memory)
+    }
+  }
+}
+
+fn mark_scalar_expression_memory(
+  head: executable.Head,
+  expression: executable.ScalarExpression,
+  needs_memory: mut Set[UInt64],
+) {
+  match expression {
+    IntegerUnary(operand, ..) | CountBits(operand, ..) | FloatFromBits(operand, ..) =>
+      mark_scalar_operand_memory(head, operand.value, mut needs_memory)
+    IntegerBinary(left, right, ..) | TestIntegers(left, right, ..) => {
+      mark_scalar_operand_memory(head, left.value, mut needs_memory)
+      mark_scalar_operand_memory(head, right.value, mut needs_memory)
+    }
+    Shift(value, amount, ..) => {
+      mark_scalar_operand_memory(head, value.value, mut needs_memory)
+      mark_scalar_operand_memory(head, amount.value, mut needs_memory)
+    }
+    FloatUnary(operand, ..) | IsNan(operand) | FloatBits(operand) =>
+      mark_scalar_operand_memory(head, operand.value, mut needs_memory)
+    FloatBinary(left, right, ..) | TestFloats(left, right, ..) => {
+      mark_scalar_operand_memory(head, left.value, mut needs_memory)
+      mark_scalar_operand_memory(head, right.value, mut needs_memory)
+    }
+    FusedMultiplyAdd(value, multiplier, addend) => {
+      mark_scalar_operand_memory(head, value.value, mut needs_memory)
+      mark_scalar_operand_memory(head, multiplier.value, mut needs_memory)
+      mark_scalar_operand_memory(head, addend.value, mut needs_memory)
+    }
+    Convert(operand, ..) | Fits(operand, ..) => mark_scalar_operand_memory(head, operand, mut needs_memory)
+    Not(condition) => mark_scalar_operand_memory(head, condition.value, mut needs_memory)
+    Discriminant(sum) => mark_place_memory(head, sum, mut needs_memory)
+    VectorUnary(operand, ..) => mark_scalar_operand_memory(head, operand, mut needs_memory)
+    VectorBinary(left, right, ..) => {
+      mark_scalar_operand_memory(head, left, mut needs_memory)
+      mark_scalar_operand_memory(head, right, mut needs_memory)
+    }
+  }
+}
+
+fn mark_value_memory(
+  head: executable.Head,
+  target: executable.PlaceId,
+  value: executable.Value,
+  needs_memory: mut Set[UInt64],
+) {
+  if find_direct_place_local(head, target) is None {
+    mark_place_memory(head, target, mut needs_memory)
+  }
+  match value {
+    Use(operand) => mark_operand_memory(head, operand, mut needs_memory)
+    Scalar(expression) => mark_scalar_expression_memory(head, expression, mut needs_memory)
+    Record(fields, ..) | Variant(fields, ..) => {
+      mark_place_memory(head, target, mut needs_memory)
+      for field in fields {
+        mark_operand_memory(head, field.value, mut needs_memory)
+      }
+    }
+    Array(elements, ..) => {
+      mark_place_memory(head, target, mut needs_memory)
+      for item in elements {
+        mark_operand_memory(head, item, mut needs_memory)
+      }
+    }
+    Clone(place) => {
+      mark_place_memory(head, target, mut needs_memory)
+      mark_place_memory(head, place, mut needs_memory)
+    }
+    ConvertView(place, ..) | ConvertClone(place, ..) => mark_place_memory(head, place, mut needs_memory)
+    Function(_) => mark_place_memory(head, target, mut needs_memory)
+    Lambda(captures, ..) => {
+      mark_place_memory(head, target, mut needs_memory)
+      for place in captures {
+        mark_place_memory(head, place, mut needs_memory)
+      }
+    }
+    Order(left, right, ..) => {
+      mark_scalar_operand_memory(head, left, mut needs_memory)
+      mark_scalar_operand_memory(head, right, mut needs_memory)
+    }
+    EqualValues(left, right) | OrderValues(left, right, ..) => {
+      mark_place_memory(head, left, mut needs_memory)
+      mark_place_memory(head, right, mut needs_memory)
+    }
+    HashValue(place, hasher, writer) => {
+      mark_place_memory(head, target, mut needs_memory)
+      mark_place_memory(head, place, mut needs_memory)
+      mark_place_memory(head, hasher, mut needs_memory)
+      mark_callee_memory(head, writer, mut needs_memory)
+    }
+  }
+}
+
+fn mark_buffer_value_memory(
+  head: executable.Head,
+  target: Option[executable.PlaceId],
+  value: executable.BufferValue,
+  needs_memory: mut Set[UInt64],
+) {
+  match value {
+    CompareBytes(left, right) => {
+      mark_place_memory(head, left, mut needs_memory)
+      mark_place_memory(head, right, mut needs_memory)
+    }
+    FindByte(bytes, byte) => {
+      mark_place_memory(head, bytes, mut needs_memory)
+      mark_scalar_operand_memory(head, byte.value, mut needs_memory)
+    }
+    Create(capacity, ..) => {
+      if target is Some(place) {
+        mark_place_memory(head, place, mut needs_memory)
+      }
+      if capacity is Some(count) {
+        mark_scalar_operand_memory(head, count.value, mut needs_memory)
+      }
+    }
+    FromArray(array) => {
+      if target is Some(place) {
+        mark_place_memory(head, place, mut needs_memory)
+      }
+      mark_place_memory(head, array, mut needs_memory)
+    }
+    FillArray(source, ..) => {
+      if target is Some(place) {
+        mark_place_memory(head, place, mut needs_memory)
+      }
+      match source {
+        Repeated(operand) => mark_operand_memory(head, operand, mut needs_memory)
+        Cloned(place) => mark_place_memory(head, place, mut needs_memory)
+      }
+    }
+    Length(buffer) | Capacity(buffer) | Address(buffer) | Pop(buffer) =>
+      mark_place_memory(head, buffer, mut needs_memory)
+    Reinterpret(buffer, ..) => mark_selected_roots(head, buffer, mut needs_memory)
+    Remove(buffer, index) | ViewElement(buffer, index) | VectorLoad(buffer, offset: index, ..) => {
+      mark_place_memory(head, buffer, mut needs_memory)
+      mark_scalar_operand_memory(head, index.value, mut needs_memory)
+    }
+    Slice(buffer, start, stop) => {
+      mark_place_memory(head, buffer, mut needs_memory)
+      mark_scalar_operand_memory(head, start.value, mut needs_memory)
+      mark_scalar_operand_memory(head, stop.value, mut needs_memory)
+    }
+  }
+}
+
+fn mark_runtime_value_memory(
+  head: executable.Head,
+  value: executable.RuntimeValue,
+  needs_memory: mut Set[UInt64],
+) {
+  match value {
+    HandleFrom(descriptor) | ResumeCoroutine(coroutine: descriptor) | TestGroup(index: descriptor) =>
+      mark_scalar_operand_memory(head, descriptor.value, mut needs_memory)
+    HandleDescriptor(handle) => mark_scalar_operand_memory(head, handle, mut needs_memory)
+    HandleRelease(handle) | Share(value: handle, ..) => mark_operand_memory(head, handle, mut needs_memory)
+    SharedKey(shared) => mark_place_memory(head, shared, mut needs_memory)
+    UpdateShared(shared, input, change) => {
+      mark_place_memory(head, shared, mut needs_memory)
+      mark_operand_memory(head, input, mut needs_memory)
+      mark_callee_memory(head, change, mut needs_memory)
+    }
+    StartCoroutine(work, item) => {
+      mark_place_memory(head, work, mut needs_memory)
+      mark_scalar_operand_memory(head, item.value, mut needs_memory)
+    }
+    SpawnTask(group, work, item) => {
+      mark_scalar_operand_memory(head, group.value, mut needs_memory)
+      mark_place_memory(head, work, mut needs_memory)
+      mark_scalar_operand_memory(head, item.value, mut needs_memory)
+    }
+    EnvironmentEntry(index, is_present) => {
+      mark_scalar_operand_memory(head, index.value, mut needs_memory)
+      mark_place_memory(head, is_present, mut needs_memory)
+    }
+    ProgramArgument(vector, index) => {
+      mark_scalar_operand_memory(head, vector.value, mut needs_memory)
+      mark_scalar_operand_memory(head, index.value, mut needs_memory)
+    }
+    SeedPart(part) => mark_scalar_operand_memory(head, part.value, mut needs_memory)
+    ReceiverKey | LiveBlocks | LibcNumber(..) => {}
+    CallForeign(call) => for argument in call.arguments {
+      match argument {
+        Value(operand, ..) => mark_scalar_operand_memory(head, operand, mut needs_memory)
+        Elements(buffer, ..) => mark_place_memory(head, buffer, mut needs_memory)
+        Output(place, ..) | Presence(place) => mark_place_memory(head, place, mut needs_memory)
+      }
+    }
+  }
+}
+
+fn mark_buffer_effect_memory(
+  head: executable.Head,
+  effect: executable.BufferEffect,
+  needs_memory: mut Set[UInt64],
+) {
+  let buffer = match effect {
+    SetCapacity(buffer, capacity) | Lengthen(buffer, by: capacity) | Shorten(buffer, length: capacity) | Exchange(buffer, slot: capacity) => {
+      mark_scalar_operand_memory(head, capacity.value, mut needs_memory)
+      buffer
+    }
+    VectorStore(buffer, offset, value, ..) => {
+      mark_scalar_operand_memory(head, offset.value, mut needs_memory)
+      mark_scalar_operand_memory(head, value, mut needs_memory)
+      buffer
+    }
+    Push(buffer, value) => {
+      mark_operand_memory(head, value, mut needs_memory)
+      buffer
+    }
+    Insert(buffer, index, value) => {
+      mark_scalar_operand_memory(head, index.value, mut needs_memory)
+      mark_operand_memory(head, value, mut needs_memory)
+      buffer
+    }
+    Swap(buffer, first, second) => {
+      mark_scalar_operand_memory(head, first.value, mut needs_memory)
+      mark_scalar_operand_memory(head, second.value, mut needs_memory)
+      buffer
+    }
+  }
+  mark_place_memory(head, buffer, mut needs_memory)
+}
+
+fn mark_iteration_memory(head: executable.Head, iteration: executable.Iteration, needs_memory: mut Set[UInt64]) {
+  match iteration {
+    Range(counting) => {
+      mark_scalar_operand_memory(head, counting.start.value, mut needs_memory)
+      mark_scalar_operand_memory(head, counting.stop.value, mut needs_memory)
+    }
+    Pull(cursor, next) => {
+      mark_place_memory(head, cursor, mut needs_memory)
+      mark_callee_memory(head, next, mut needs_memory)
+    }
+  }
+}
+
+fn collect_memory_locals(body: executable.Body, needs_memory: mut Set[UInt64]) {
+  for index, local in body.locals.enumerate() {
+    if !local.dependencies.held.is_empty() || !local.dependencies.behind.is_empty() {
+      mut needs_memory.insert(index)
+    }
+    for dependencies in [local.dependencies.held, local.dependencies.behind] {
+      for dependency in dependencies {
+        if dependency.origin.root is Storage(origin) | Incoming(origin) {
+          mut needs_memory.insert(origin.index)
+        }
+      }
+    }
+  }
+  let head = body.head
+  for block in body.region.blocks() {
+    match block.terminator {
+      Goto(_) | EnterLoop(_) | ContinueLoop(_) | Todo(_) | Unreachable => {}
+      Branch(condition, ..) => mark_scalar_operand_memory(head, condition.value, mut needs_memory)
+      SwitchVariant(choice) => mark_place_memory(head, choice.sum, mut needs_memory)
+      SwitchInteger(choice) => mark_scalar_operand_memory(head, choice.subject.value, mut needs_memory)
+      Loop(part, iteration, ..) => {
+        mut needs_memory.insert(part.index)
+        mark_iteration_memory(head, iteration, mut needs_memory)
+      }
+      RunGroup(group, ..) => if group.work is Iterations(iteration, ..) {
+        mark_iteration_memory(head, iteration, mut needs_memory)
+      }
+      CallWithoutReturn(callee, arguments) => {
+        mark_callee_memory(head, callee, mut needs_memory)
+        mark_passing_memory(head, arguments, mut needs_memory)
+      }
+      Panic(message) => mark_place_memory(head, message, mut needs_memory)
+      Leave(Return(operand)) => mark_operand_memory(head, operand, mut needs_memory)
+    }
+    for statement in block.statements {
+      match statement.kind {
+        Assign(target, value) => mark_value_memory(head, target, value, mut needs_memory)
+        Operate(target, operation) => {
+          if target is Some(place) && find_direct_place_local(head, place) is None {
+            mark_place_memory(head, place, mut needs_memory)
+          }
+          match operation {
+            Buffer(value) => mark_buffer_value_memory(head, target, value, mut needs_memory)
+            Runtime(value) => mark_runtime_value_memory(head, value, mut needs_memory)
+          }
+        }
+        Call(target, callee, arguments) => {
+          if target is Some(place) && find_direct_place_local(head, place) is None {
+            mark_place_memory(head, place, mut needs_memory)
+          }
+          mark_callee_memory(head, callee, mut needs_memory)
+          mark_passing_memory(head, arguments, mut needs_memory)
+        }
+        Bind(local, source) => {
+          mut needs_memory.insert(local.index)
+          mark_place_memory(head, source, mut needs_memory)
+        }
+        BindReceiver(local) => mut needs_memory.insert(local.index)
+        EndStorage(_) => {}
+        CheckIndex(sequence, index) => {
+          mark_place_memory(head, sequence, mut needs_memory)
+          mark_scalar_operand_memory(head, index.value, mut needs_memory)
+        }
+        CheckRange(sequence, start, stop) => {
+          mark_place_memory(head, sequence, mut needs_memory)
+          mark_scalar_operand_memory(head, start.value, mut needs_memory)
+          if stop is Some(bound) {
+            mark_scalar_operand_memory(head, bound.value, mut needs_memory)
+          }
+        }
+        ChangeBuffer(effect) => mark_buffer_effect_memory(head, effect, mut needs_memory)
+        ChangeRuntime(effect) => match effect {
+          SuspendCoroutine => {}
+          RunRoot(work, item) => {
+            mark_place_memory(head, work, mut needs_memory)
+            mark_scalar_operand_memory(head, item.value, mut needs_memory)
+          }
+          ReportTestsTo(descriptor) => mark_scalar_operand_memory(head, descriptor.value, mut needs_memory)
+        }
+        Provide(provision, ..) => if provision.value is Some(place) {
+          mark_place_memory(head, place, mut needs_memory)
+        }
+        Assert(condition, ..) => mark_scalar_operand_memory(head, condition.value, mut needs_memory)
+        Echo(text) => mark_place_memory(head, text, mut needs_memory)
+        Drop(place) | FreeBox(sum: place, ..) => mark_place_memory(head, place, mut needs_memory)
+      }
+    }
+  }
+}
+
+fn definition_dominates_statement(site: DefinitionSite, block: UInt64, statement: UInt64) -> Bool {
+  match site {
+    Entry => true
+    Statement(block: def_block, statement: def_statement) =>
+      (def_block == 0 && block > 0) || (def_block == block && def_statement < statement)
+  }
+}
+
+fn definition_dominates_terminator(site: DefinitionSite, block: UInt64) -> Bool {
+  match site {
+    Entry => true
+    Statement(block: def_block, ..) => def_block == 0 || def_block == block
+  }
+}
+
+fn find_direct_scalars(
+  types: type_layouts.Types,
+  body: executable.Body,
+  signature: compilation_input.Signature,
+  environment: List[executable.LocalId],
+  owned: List[executable.LocalId],
+  task_captured: Set[UInt64],
+) -> Result[Set[UInt64], LoweringError] {
+  var owned_set: Set[UInt64] = []
+  for local in owned {
+    mut owned_set.insert(local.index)
+  }
+  var environment_set: Set[UInt64] = []
+  for local in environment {
+    mut environment_set.insert(local.index)
+  }
+  var needs_memory: Set[UInt64] = []
+  var definitions: Map[UInt64, DefinitionSite] = [:]
+  for index, local in body.parameters.enumerate() {
+    if signature.parameters.get(index) is Some(parameter) && parameter.mode is Mut {
+      mut needs_memory.insert(local.index)
+    } else {
+      mut definitions.insert(local.index, DefinitionSite.Entry)
+    }
+  }
+  collect_memory_locals(body, mut needs_memory)
+  let blocks = body.region.blocks()
+  for block_index, block in blocks.enumerate() {
+    for statement_index, statement in block.statements.enumerate() {
+      let access = collect_statement_access(body.head, statement.kind)
+      for defined in access.full_defs {
+        if definitions.contains_key(defined) {
+          mut needs_memory.insert(defined)
+        } else {
+          mut definitions.insert(defined, DefinitionSite.Statement(block: block_index, statement: statement_index))
+        }
+      }
+      for modified in access.partial_defs {
+        mut needs_memory.insert(modified)
+      }
+    }
+  }
+  for block_index, block in blocks.enumerate() {
+    for statement_index, statement in block.statements.enumerate() {
+      let access = collect_statement_access(body.head, statement.kind)
+      for used in access.uses {
+        match definitions.get(used) {
+          Some(site) if definition_dominates_statement(site, block: block_index, statement: statement_index) => {}
+          _ => mut needs_memory.insert(used)
+        }
+      }
+    }
+    for used in collect_terminator_uses(body.head, block.terminator) {
+      match definitions.get(used) {
+        Some(site) if definition_dominates_terminator(site, block: block_index) => {}
+        _ => mut needs_memory.insert(used)
+      }
+    }
+  }
+  var direct: Set[UInt64] = []
+  for index, declared in body.locals.enumerate() {
+    if !owned_set.contains(index)
+      || environment_set.contains(index)
+      || task_captured.contains(index)
+      || needs_memory.contains(index)
+      || !definitions.contains_key(index)
+      || !(declared.kind is Stored)
+      || !(declared.addressing is Unaddressed)
+      || !declared.dependencies.held.is_empty()
+      || !declared.dependencies.behind.is_empty()
+    {
+      continue
+    }
+    let contents = typed(types.find(declared.type))?
+    if contents.size > 0 && contents.scalar() is Some(_) {
+      mut direct.insert(index)
+    }
+  }
+  Ok(own direct)
+}
+
 fn lower_body(
   names: Names,
   item: symbol.Symbol,
@@ -2499,12 +3002,13 @@ fn lower_body(
   task_captured: Set[UInt64],
 ) -> Result[LoweredFunction, LoweringError] {
   let layouts = names.types.layouts()
+  let direct_scalars = find_direct_scalars(names.types, body, signature, environment, owned, task_captured)?
   let opened = accept(values.open_function(layouts, item, describe_interface(names.types, signature)?))?
   let returned = opened.returned
   let result_address = opened.result_address
   let parameters = own opened.parameters
   var writer = own opened.writer
-  var storage = Storage.empty()
+  var storage = Storage.create(own direct_scalars)
   var evidence = EvidenceRecords(records: [:])
   let takes_record = signature.entry is Method | Closure
   if takes_record && parameters.is_empty() {
@@ -2805,7 +3309,7 @@ fn construct_ordering(
 fn assign_value(
   names: Names,
   writer: mut emission.Writer,
-  storage: Storage,
+  storage: mut Storage,
   failures: mut expansion.Failures,
   target: executable.PlaceId,
   value: executable.Value,
@@ -2819,13 +3323,13 @@ fn assign_value(
         return Ok(Unit)
       }
       let component = consume(names, mut writer, storage, operand, expected: type)?
-      assign(names, mut writer, storage, target, component)
+      assign(names, mut writer, mut storage, target, component)
     }
     Scalar(expression) => {
       let computed = evaluate_scalar(names, mut writer, storage, mut failures, expression, origin)?
       let held = values.hold_number(computed)
       let scalar_value = values.Value.Scalar(own held, type: find_scalar(expression.type()))
-      assign(names, mut writer, storage, target, copy_value(own scalar_value))
+      assign(names, mut writer, mut storage, target, copy_value(own scalar_value))
     }
     Record(type: constructed, fields) => {
       let Record(types) = typed(names.types.find_form(constructed))? else {
@@ -2860,7 +3364,7 @@ fn assign_value(
       let less = numbers.OrderComparison.Less
       let is_less = numbers.compare_in_order(mut writer, less, numeric, left: first, right: second)
       let ordered = construct_ordering(names.types, mut writer, ordering, is_less, is_equal)?
-      assign(names, mut writer, storage, target, move_value(own ordered))
+      assign(names, mut writer, mut storage, target, move_value(own ordered))
     }
     Function(adapter) => {
       let code = values.address_static(mut writer, names.find_symbol(adapter)?)
@@ -2876,12 +3380,12 @@ fn assign_value(
     ConvertView(place, type: converted) => {
       let source = locate_whole(names, mut writer, storage, place)?
       let value = convert(names.types, mut writer, source.location, source.type, converted, copy_leaf)?
-      assign(names, mut writer, storage, target, copy_value(own value))
+      assign(names, mut writer, mut storage, target, copy_value(own value))
     }
     ConvertClone(place, type: converted) => {
       let source = locate_whole(names, mut writer, storage, place)?
       let value = convert(names.types, mut writer, source.location, source.type, converted, clone_at)?
-      assign(names, mut writer, storage, target, move_value(own value))
+      assign(names, mut writer, mut storage, target, move_value(own value))
     }
     Lambda(lambda, captures) => {
       let destination = locate(names, mut writer, storage, target)?
@@ -2889,11 +3393,11 @@ fn assign_value(
     }
     EqualValues(left, right) => {
       let equal = equal_values(names, mut writer, storage, left, right)?
-      assign(names, mut writer, storage, target, copy_value(own equal))
+      assign(names, mut writer, mut storage, target, copy_value(own equal))
     }
     OrderValues(type: ordering, left, right) => {
       let ordered = order_values(names, mut writer, storage, ordering, left, right)?
-      assign(names, mut writer, storage, target, move_value(own ordered))
+      assign(names, mut writer, mut storage, target, move_value(own ordered))
     }
     HashValue(place, hasher, writer: word_writer) => {
       let destination = locate(names, mut writer, storage, target)?
@@ -3701,11 +4205,21 @@ fn consume(
 fn assign(
   names: Names,
   writer: mut emission.Writer,
-  storage: Storage,
+  storage: mut Storage,
   target: executable.PlaceId,
   value: values.Component,
 ) -> Result[Unit, LoweringError] {
   if value.value is Nothing {
+    return Ok(Unit)
+  }
+  if find_direct_place_local(names.head, target) is Some(local)
+    && storage.direct_scalars.contains(local.index)
+  {
+    let scalar_value = accept(values.read_value(mut writer, value.value))?
+    if !(scalar_value is Scalar(..)) {
+      return Err(LoweringError.MismatchedForm)
+    }
+    mut storage.scalar_values.insert(local.index, scalar_value)
     return Ok(Unit)
   }
   let reached = locate(names, mut writer, storage, target)?
@@ -3788,6 +4302,11 @@ fn read_earlier(
       if place.order() >= limit {
         return Err(LoweringError.UnknownName)
       }
+      if find_direct_place_local(names.head, place) is Some(local)
+        && storage.scalar_values.get(local.index) is Some(Scalar(held, ..))
+      {
+        return Ok(held.value())
+      }
       let location = locate(names, mut writer, storage, place)?
       Ok(accept(location.load(mut writer, find_scalar(operand.type)))?.value())
     }
@@ -3851,6 +4370,11 @@ fn read_place(
   storage: Storage,
   place: executable.PlaceId,
 ) -> Result[values.Value, LoweringError] {
+  if find_direct_place_local(names.head, place) is Some(local)
+    && storage.scalar_values.get(local.index) is Some(value)
+  {
+    return Ok(copy value)
+  }
   let contents = typed(names.types.find(names.find_place(place)?.type))?
   let location = locate(names, mut writer, storage, place)?
   read_location(mut writer, location, contents)
@@ -3865,6 +4389,11 @@ fn read_number(
   match operand.source {
     Constant(bits) => Ok(numbers.make_constant(mut writer, find_scalar(operand.type), bits))
     Read(place) => {
+      if find_direct_place_local(names.head, place) is Some(local)
+        && storage.scalar_values.get(local.index) is Some(Scalar(held, ..))
+      {
+        return Ok(held.value())
+      }
       let location = locate(names, mut writer, storage, place)?
       Ok(accept(location.load(mut writer, find_scalar(operand.type)))?.value())
     }
@@ -4414,12 +4943,12 @@ fn evaluate_scalar(
 fn assign_result(
   names: Names,
   writer: mut emission.Writer,
-  storage: Storage,
+  storage: mut Storage,
   target: Option[executable.PlaceId],
   value: values.Component,
 ) -> Result[Unit, LoweringError] {
   match target {
-    Some(place) => assign(names, mut writer, storage, place, value)
+    Some(place) => assign(names, mut writer, mut storage, place, value)
     None => Ok(Unit)
   }
 }
@@ -4430,7 +4959,7 @@ fn operate(
   names: Names,
   writer: mut emission.Writer,
   texts: mut expansion.Texts,
-  storage: Storage,
+  storage: mut Storage,
   evidence: EvidenceRecords,
   failures: mut expansion.Failures,
   system: libc.System,
@@ -4449,7 +4978,7 @@ fn operate(
         None => None
       }
       let produced = evaluate_buffer(names, mut writer, storage, mut failures, value, type, origin)?
-      assign_result(names, mut writer, storage, target, produced)?
+      assign_result(names, mut writer, mut storage, target, produced)?
     }
     Runtime(value) => {
       let produced = match target {
@@ -4458,7 +4987,7 @@ fn operate(
       }
       let outcome = evaluate_runtime(names, mut writer, mut texts, storage, evidence, system, value, produced, origin)?
       match outcome {
-        Produces(component) => assign_result(names, mut writer, storage, target, component)?
+        Produces(component) => assign_result(names, mut writer, mut storage, target, component)?
         Diverges => return Ok(Completion.Diverges)
       }
     }
@@ -4506,7 +5035,7 @@ fn is_direct_local_place(
 fn call_assign(
   names: Names,
   writer: mut emission.Writer,
-  storage: Storage,
+  storage: mut Storage,
   evidence: EvidenceRecords,
   target: Option[executable.PlaceId],
   callee: executable.CalleeId,
@@ -4536,7 +5065,7 @@ fn call_assign(
     }
   }
   let returned = accept(values.call_described(layouts, mut writer, own call_target, interface, own passed, origin))?
-  assign_result(names, mut writer, storage, target, move_value(returned))
+  assign_result(names, mut writer, mut storage, target, move_value(returned))
 }
 
 fn lower_statement(
@@ -4551,11 +5080,11 @@ fn lower_statement(
   origin: ssa.Origin,
 ) -> Result[Completion, LoweringError] {
   match statement {
-    Assign(target, value) => assign_value(names, mut writer, storage, mut failures, target, value, origin)?
+    Assign(target, value) => assign_value(names, mut writer, mut storage, mut failures, target, value, origin)?
     Operate(target, operation) =>
-      return operate(names, mut writer, mut texts, storage, evidence, mut failures, system, target, operation, origin)
+      return operate(names, mut writer, mut texts, mut storage, evidence, mut failures, system, target, operation, origin)
     Call(target, callee, arguments) =>
-      call_assign(names, mut writer, storage, evidence, target, callee, arguments, origin)?
+      call_assign(names, mut writer, mut storage, evidence, target, callee, arguments, origin)?
     Bind(local, source) => {
       let reached = locate(names, mut writer, storage, source)?
       mut storage.locations.insert(local.index, own reached)
@@ -4600,12 +5129,26 @@ type Storage(
   locations: Map[UInt64, values.Location],
   slots: Map[UInt64, emission.PlaceId],
   direct_locals: Set[UInt64],
+  direct_scalars: Set[UInt64],
+  scalar_values: Map[UInt64, values.Value],
   aliases: Map[UInt64, UInt64],
   returned: Option[executable.LocalId],
 )
 
 fn Storage.empty() -> Storage {
-  Storage(locations: [:], slots: [:], direct_locals: [], aliases: [:], returned: None)
+  Storage.create(direct_scalars: [])
+}
+
+fn Storage.create(direct_scalars: own Set[UInt64]) -> Storage {
+  Storage(
+    locations: [:],
+    slots: [:],
+    direct_locals: [],
+    own direct_scalars,
+    scalar_values: [:],
+    aliases: [:],
+    returned: None,
+  )
 }
 
 fn Storage.bind_returned(mut self, local: executable.LocalId, location: values.Location) {
