@@ -681,12 +681,20 @@ another variant requires checking the pattern again.
 
 Canonicalize the sets of modified and viewed paths once. Preserve the
 distinction between an omitted `views` clause and `views nothing`.
-[Converting a named function to a value](core/types.strat) currently
-drops value conditions from its capabilities. A direct call can use
-`uses Panic unless p` to discharge the requirement by proving `p`.
-An indirect call through a type that only promises `uses Panic` must
-allow for the effect. Should the declaration contract own the condition
-while the shared function type records the possible capability?
+
+An inferred function type should preserve value conditions on capabilities.
+If `divide` declares `uses Panic unless y != 0`, then after
+`let f = divide` the prover should be able to discharge the requirement
+at `f(x, y)` by proving `y != 0`. A caller whose only guarantee is an
+explicit function type with unconditional `uses Panic` must allow for
+that effect.
+
+[Function type construction](core/types.strat) currently drops value
+conditions. Fix that behavior in a separate compiler change. The
+[existing regression test](../integration-tests/capabilities/capabilities.not_available-panic_function_value_of_value_conditional_panic_function_requires_panic.strat)
+passes an unconstrained argument. Also test an argument that provably
+satisfies the condition to distinguish preservation from unconditional
+capability checking.
 
 ### Receivers and generic parameters
 
