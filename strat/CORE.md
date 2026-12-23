@@ -75,7 +75,7 @@ to connect that borrow to the receiver.
 
 ### Implicit reads
 
-Propose a single `Read` of a place. Use the source place type, the
+Represent an implicit read as `Read(place)`. Use the source place type, the
 enclosing generic bounds and the referenced type facts to classify the
 read. The expression type records the result. Keep moves, explicit
 copies and exclusive borrows distinct.
@@ -105,6 +105,20 @@ Check that [reading an integer before mutating it in the same call](../integrati
 still works. Also compare a generic read instantiated with an integer,
 a list and a view. Verify that loading stored Core supplies every type
 fact needed by the classifier.
+
+### Places and operands
+
+A place identifies storage. For `items[i].field`, preserve the root,
+the evaluated index, the selected indexing operation and the resolved
+field. A read and an assignment can use the same form of place without
+evaluating the index twice.
+
+The [current operand representation](core/root.strat) permits a place
+or a value expression. Constructing an operand sometimes extracts a
+place from an expression that already described its use. Can Core use
+places directly for assignment targets and explicit access operations,
+then pass expressions to calls? Check that borrowing a temporary still
+preserves its lifetime and that conversions preserve the source place.
 
 ### Functions
 
