@@ -17,6 +17,12 @@ type ResolvedFile(files: parsed.Files, declarations: names.DeclarationTable, res
 fn resolve_source(text: String) -> ResolvedFile
   uses Panic
 {
+  resolve_with_dependency(text, dependency: None)
+}
+
+fn resolve_with_dependency(text: String, dependency: Option[view names.Declaration]) -> ResolvedFile
+  uses Panic
+{
   let module = path.ModulePath(package: path.Package(parts: ["app"]), modules: [])
   let Parsed(source: file_source, file: syntax_file, positions) = parser.parse_source(source.Source.create("root.strat", copy text)) else {
     Panic.crash("expected valid syntax in ${text.quoted()}, got parse errors")
@@ -34,6 +40,18 @@ fn resolve_source(text: String) -> ResolvedFile
   )
   var files = parsed.Files.default()
   var declarations = names.DeclarationTable.create()
+  if dependency is Some(declaration) {
+    let Top(module_path, name) = declaration.header.path else {
+      Panic.crash("expected a top-level function, got ${declaration.header.path.to_string()}")
+    }
+    mut symbols.insert_entry(module_path, name, resolve.Entry(
+      name: copy name,
+      kind: names.NamedKind.Function,
+      visibility: declaration.header.visibility,
+      operations: [],
+    ))
+    let _ = mut declarations.insert(copy declaration)
+  }
   var ordinals = resolve.Ordinals.default()
   var resolutions = resolve.ResolutionTable.empty()
   let packages = visibility.PackageGraph.default()
@@ -58,12 +76,30 @@ fn ResolvedFile.function_id(self) -> identity.DefinitionId.Function
   Panic.crash("expected a function declaration, got none")
 }
 
+fn ResolvedFile.functions(self) -> List[identity.DefinitionId.Function] {
+  var ids: List[identity.DefinitionId.Function] = []
+  for id in self.files.sources.list_ids() {
+    if id is Function(_) { mut ids.push(id) }
+  }
+  ids
+}
+
+fn ResolvedFile.check(
+  self,
+  pending: List[identity.DefinitionId.Function],
+  loaded: Map[identity.DefinitionId.Function, core.Definition.Function],
+) -> Result[core.Program, List[FunctionFailure]]
+  uses Panic
+{
+  check_functions(pending, self.declarations, self.files, self.resolutions, loaded)
+}
+
 fn checked_function(text: String) -> core.Definition.Function
   uses Panic
 {
   let input = resolve_source(text)
   let id = input.function_id()
-  let Ok(program) = check_functions([id], input.declarations, input.files, input.resolutions) else {
+  let Ok(program) = input.check(input.functions(), loaded: [:]) else {
     Panic.crash("expected a checked function, got a failed check")
   }
   var functions = own program.functions
@@ -104,11 +140,11 @@ fn expect_rejection(text: String, code: diagnostic.TypesCode) -> diagnostic.Diag
   uses Panic
 {
   let input = resolve_source(text)
-  let id = input.function_id()
-  let Err(errors) = check_functions([id], input.declarations, input.files, input.resolutions) else {
-    Panic.crash("expected a type mismatch, got a checked program")
+  let Err(errors) = input.check(input.functions(), loaded: [:]) else {
+    Panic.crash("expected a source diagnostic, got a checked program")
   }
   if errors.length() != 1 { Panic.crash("expected one rejection, got ${errors.length()}") }
+  let id = errors[0].id
   let Rejected(item) = errors[0].reason else {
     Panic.crash("expected a source diagnostic, got a failed batch")
   }
@@ -227,10 +263,242 @@ test "an implementation helper depends on capability membership without targetin
 test "missing resolution fails preparation without a source diagnostic" uses Panic {
   let input = resolve_source("fn identity(x: Bool) -> Bool { x }")
   let id = input.function_id()
-  let Err(errors) = check_functions([id], input.declarations, input.files, resolve.ResolutionTable.empty()) else {
+  let Err(errors) = check_functions([id], input.declarations, input.files, resolve.ResolutionTable.empty(), loaded: [:]) else {
     Panic.crash("expected missing input, got a checked program")
   }
   if errors.length() != 1 || !(errors[0].reason is MissingInput) || errors[0].id != id {
     Panic.crash("expected only missing resolution for identity, got ${errors.length()} failures")
   }
+}
+
+fn expect_direct_target(function: core.Definition.Function, expected: identity.DefinitionId.Function)
+  uses Panic
+{
+  let Written(body: (value: Some((kind: Call((callee: Direct(target, substitution), ..)), ..)), ..), ..) = function.body else {
+    Panic.crash("expected a direct call, got a different function body")
+  }
+  if !(target is Function(_)) || target.stable_key() != expected.stable_key() || !substitution.is_empty() {
+    Panic.crash("expected ${expected.stable_key().to_string()} with no arguments, got ${target.stable_key().to_string()} with ${substitution.length()}")
+  }
+}
+
+test "mutually recursive calls use the declarations of both pending functions" uses Panic {
+  let input = resolve_source("""
+    fn first(x: Bool) -> Bool { second(x) }
+    fn second(x: Bool) -> Bool { first(x) }
+    """)
+  let ids = input.functions()
+  let Ok(program) = input.check(ids, loaded: [:]) else {
+    Panic.crash("expected both recursive functions, got a failed check")
+  }
+  expect_direct_target(program.functions[ids[0]], ids[1])
+  expect_direct_target(program.functions[ids[1]], ids[0])
+}
+
+test "a loaded callee gives the same direct call without its body's dependency" uses Panic {
+  let input = resolve_source("""
+    fn caller() -> Bool { middle() }
+    fn middle() -> Bool { leaf() }
+    fn leaf() -> Bool { true }
+    """)
+  let ids = input.functions()
+  let Ok(clean) = input.check(ids, loaded: [:]) else {
+    Panic.crash("expected a clean batch, got a failed check")
+  }
+  var functions = own clean.functions
+  let caller = (mut functions.take(ids[0])).expect("expected a caller in the clean batch")
+  let middle = (mut functions.take(ids[1])).expect("expected a middle function in the clean batch")
+  let pending = resolve_with_dependency("fn caller() -> Bool { middle() }", input.declarations.find_declaration(ids[1]))
+  let Ok(rechecked) = pending.check([ids[0]], loaded: [ids[1]: own middle]) else {
+    Panic.crash("expected the caller to check without leaf, got a failed check")
+  }
+  let actual = rechecked.functions[ids[0]]
+  expect_direct_target(caller, ids[1])
+  expect_direct_target(actual, ids[1])
+  if caller.result != actual.result || rechecked.functions.length() != 1 {
+    Panic.crash("expected only the unchanged caller, got ${rechecked.functions.length()} functions or a changed caller")
+  }
+}
+
+test "only a direct callee contributes a resolution edge to the caller body" uses Panic {
+  let input = resolve_source("""
+    fn caller() -> Bool { middle() }
+    fn middle() -> Bool { leaf() }
+    fn leaf() -> Bool { true }
+    """)
+  let ids = input.functions()
+  let dependencies = input.resolutions.read(ids[0]).body_dependencies
+  if !dependencies.contains(ids[1]) || dependencies.length() != 1 {
+    Panic.crash("expected only middle in the caller's dependencies, got ${dependencies.length()} edges")
+  }
+}
+
+test "a changed pending result shadows the loaded declaration" uses Panic {
+  let previous = checked_function("fn source(x: Int64) -> Bool { true }")
+  let input = resolve_source("""
+    fn caller(x: Int64) -> Bool { source(x) }
+    fn source(x: Int64) -> Int64 { x }
+    """)
+  let ids = input.functions()
+  let Err(errors) = input.check(ids, loaded: [ids[1]: own previous]) else {
+    Panic.crash("expected the caller to reject the new result, got a checked batch")
+  }
+  if errors.length() != 1 || errors[0].id != ids[0]
+    || !(errors[0].reason is Rejected(Mismatch(mismatch: Expected(expected: Primitive(Bool), actual: Primitive(Int64), ..), ..)))
+  {
+    Panic.crash("expected one mismatch between Bool and Int64 in caller, got ${errors.length()} failures")
+  }
+}
+
+test "a resolved call with no loaded or pending target fails preparation" uses Panic {
+  let input = resolve_source("""
+    fn caller() -> Bool { source() }
+    fn source() -> Bool { true }
+    """)
+  let id = input.function_id()
+  let Err(errors) = input.check([id], loaded: [:]) else {
+    Panic.crash("expected a missing input, got a checked caller")
+  }
+  if errors.length() != 1 || !(errors[0].reason is MissingInput) || errors[0].id != id {
+    Panic.crash("expected only a missing input for caller, got ${errors.length()} failures")
+  }
+}
+
+test "nested calls retain argument order and distinct evaluation sites" uses Panic {
+  let function = checked_function("""
+    fn caller() -> Bool { second(first(true), right: first(false)) }
+    fn first(x: Bool) -> Bool { x }
+    fn second(left: Bool, right: Bool) -> Bool { right }
+    """)
+  let Written(body: (value: Some((node, kind: Call((arguments, ..)), ..)), ..), ..) = function.body else {
+    Panic.crash("expected a call, got a different result")
+  }
+  let Some((node: left, kind: Call((arguments: left_arguments, ..)), ..)) = arguments.first() else {
+    Panic.crash("expected a call as the first argument, got a different expression")
+  }
+  let Some((node: right, kind: Call((arguments: right_arguments, ..)), ..)) = arguments.get(1) else {
+    Panic.crash("expected a call as the second argument, got a different expression")
+  }
+  if node == left || node == right || left == right {
+    Panic.crash("expected distinct call nodes, got ${node.index}, ${left.index}, ${right.index}")
+  }
+  if !(left_arguments.first() is Some((kind: Boolean(true), ..)))
+    || !(right_arguments.first() is Some((kind: Boolean(false), ..)))
+  {
+    Panic.crash("expected true before false, got different nested arguments")
+  }
+}
+
+test "an argument type mismatch points at the argument" uses Panic {
+  let text = """
+    fn caller() { take(false) }
+    fn take(x: Int64) {}
+    """
+  let reported = expect_rejection(text, diagnostic.TypesCode.Mismatch)
+  testing.expect_start(reported, text, at: "false")
+}
+
+test "a call rejects a label from a different parameter position" uses Panic {
+  let text = """
+    fn caller() { take(right: true, false) }
+    fn take(left: Bool, right: Bool) {}
+    """
+  let reported = expect_rejection(text, diagnostic.TypesCode.ArgumentLabelMismatch)
+  testing.expect_start(reported, text, at: "right")
+}
+
+test "a call rejects a missing argument at the call" uses Panic {
+  let text = """
+    fn caller() { take() }
+    fn take(x: Bool) {}
+    """
+  let reported = expect_rejection(text, diagnostic.TypesCode.Arity)
+  testing.expect_start(reported, text, at: "take()")
+}
+
+test "a failed pending declaration blocks its callers despite a loaded definition" uses Panic {
+  let previous = checked_function("fn source() -> Bool { true }")
+  let input = resolve_source("""
+    fn caller() -> Bool { source() }
+    fn source[Item]() -> Bool { true }
+    """)
+  let ids = input.functions()
+  let Err(errors) = input.check(ids, loaded: [ids[1]: own previous]) else {
+    Panic.crash("expected blocked callers, got a checked batch")
+  }
+  if !errors.any(fn(error) { error.id == ids[0] && error.reason is Blocked(callee) && callee == ids[1] }) {
+    Panic.crash("expected caller blocked by source, got ${errors.length()} errors without that failure")
+  }
+}
+
+test "a loaded function under another declaration's key fails preparation" uses Panic {
+  let unrelated = checked_function("fn unrelated() -> Bool { false }")
+  let input = resolve_source("""
+    fn caller() -> Bool { source() }
+    fn source() -> Bool { true }
+    """)
+  let ids = input.functions()
+  let Err(errors) = input.check([ids[0]], loaded: [ids[1]: own unrelated]) else {
+    Panic.crash("expected a missing input, got a checked caller")
+  }
+  if errors.length() != 1 || !(errors[0].reason is MissingInput) || errors[0].id != ids[0] {
+    Panic.crash("expected missing source for caller, got ${errors.length()} failures")
+  }
+}
+
+test "a mutable parameter passes its own place to a mutable callee" uses Panic {
+  let function = checked_function("""
+    fn caller(x: mut Int64) { update(mut x) }
+    fn update(value: mut Int64) {}
+    """)
+  let Written(body: (value: Some((kind: Call((arguments, ..)), ..)), ..), ..) = function.body else {
+    Panic.crash("expected a call, got a different body")
+  }
+  let Some((kind: BorrowMut((root: Local(local, ..), ..)), ..)) = arguments.first() else {
+    Panic.crash("expected a mutable borrow, got a different argument")
+  }
+  let parameter = function.parameters.first().expect("expected a parameter")
+  if local != parameter.binding.id {
+    Panic.crash("expected a borrow of local ${parameter.binding.id.index}, got local ${local.index}")
+  }
+}
+
+test "a mutable argument requires the mut keyword on a place" uses Panic {
+  let text = """
+    fn caller(x: mut Bool) { update(x) }
+    fn update(value: mut Bool) {}
+    """
+  let reported = expect_rejection(text, diagnostic.TypesCode.MissingMode)
+  testing.expect_start_at_occurrence(reported, text, at: "x", occurrence: 2)
+}
+
+test "parentheses preserve a mutable argument and its place" uses Panic {
+  let function = checked_function("""
+    fn caller(x: mut Bool) { update((mut (x))) }
+    fn update(value: mut Bool) {}
+    """)
+  let Written(body: (value: Some((kind: Call((arguments, ..)), ..)), ..), ..) = function.body else {
+    Panic.crash("expected a call, got a different body")
+  }
+  if !(arguments.first() is Some((kind: BorrowMut(_), ..))) {
+    Panic.crash("expected a mutable borrow, got a different argument")
+  }
+}
+
+test "a literal passed with mut is not a place" uses Panic {
+  let text = """
+    fn caller() { update(mut true) }
+    fn update(value: mut Bool) {}
+    """
+  let reported = expect_rejection(text, diagnostic.TypesCode.NotAPlace)
+  testing.expect_start(reported, text, at: "mut true")
+}
+
+test "a mutable parameter rejects an own argument inside parentheses" uses Panic {
+  let text = """
+    fn caller(x: mut Bool) { update((own x)) }
+    fn update(value: mut Bool) {}
+    """
+  let reported = expect_rejection(text, diagnostic.TypesCode.WrongMode)
+  testing.expect_start(reported, text, at: "own x")
 }

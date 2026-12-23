@@ -1,6 +1,5 @@
 use core
 use core.identity
-use core.program
 use database
 use diagnostics.front_diagnostics
 use diagnostics.locations
@@ -14,100 +13,38 @@ use support.language
 use support.path
 use support.source
 
-public fn load_missing_definitions(
-  store: mut database.Store,
-  session: DatabaseSession,
-  definition_ids: List[identity.DefinitionId],
-  definitions: mut program.Program,
-) -> Result[Unit, sqlite.Error]
-  uses Panic, RunForever
-{
-  let needed_ids = definition_ids.filter(fn(id) { !definitions.is_declared(id) })
-  if needed_ids.is_empty() { return Ok(Unit) }
-  let entries = load_definitions(mut store, session.active_package_ids, needed_ids)?
-  install_definitions(own entries, mut definitions)
-  Ok(Unit)
-}
-
-public fn install_definitions(
-  entries: own List[core.Definition],
-  definitions: mut program.Program,
-) {
-  for entry in own entries {
-    program.insert(mut definitions, definition: own entry)
-  }
-}
-
-public fn load_root_definitions(
-  store: mut database.Store,
-  session: DatabaseSession,
-  seeds: List[identity.DefinitionId],
-  core_definitions: mut program.Program,
-) -> Result[Unit, sqlite.Error]
-  uses Panic, RunForever
-{
-  let ids = mut store.list_declaration_closure(seeds, session.active_package_ids, includes_body_edges: false)?
-  load_missing_definitions(mut store, session, ids, mut core_definitions)
-}
-
-public fn load_reachable_definitions(
-  store: mut database.Store,
-  session: DatabaseSession,
-  definitions: mut program.Program,
-  expanded_definitions: mut Set[identity.DefinitionId],
-  seeds: List[identity.DefinitionId],
-) -> Result[Unit, sqlite.Error]
-  uses Panic, RunForever
-{
-  let reachable = mut store.extend_declaration_closure(
-    mut expanded_definitions,
-    seed_ids: seeds,
-    session.active_package_ids,
-    includes_body_edges: true,
-  )?
-  load_missing_definitions(
-    mut store,
-    session,
-    definition_ids: reachable,
-    mut definitions,
-  )
-}
-
-public fn load_body_requirements(
-  store: mut database.Store,
-  session: DatabaseSession,
-  bodies: List[identity.DefinitionId],
-  definitions: mut program.Program,
-) -> Result[Unit, sqlite.Error]
-  uses Panic, RunForever
-{
-  let required = mut store.list_body_requirements(bodies, session.active_package_ids)?
-  load_missing_definitions(mut store, session, required, mut definitions)
-}
-
 public fn load_definitions(
   store: mut database.Store,
   package_ids: List[UInt64],
-  definition_ids: List[identity.DefinitionId],
-) -> Result[List[core.Definition], sqlite.Error]
+  required: own Set[identity.DefinitionId],
+) -> Result[core.Program, sqlite.Error]
   uses RunForever
 {
-  let rows = mut store.load_definitions(package_ids, definition_ids)?
-  var definitions: List[core.Definition] = List.with_capacity(rows.length())
-  for row in rows {
-    mut definitions.push(decode_definition(row)?)
-  }
-  Ok(own definitions)
+  let keys = required.map(fn(id) { id.stable_key() })
+  let rows = mut store.load_definitions(package_ids, keys)?
+  decode_definitions(own required, rows)
 }
 
-public fn decode_definition(row: database.StageBlob) -> Result[core.Definition, sqlite.Error] {
-  let Ok(definition) = binary.decode[core.Definition](row.blob) else {
-    return Err(database.corrupt_row_error("Invalid Core definition for ${row.definition_id.to_string()}"))
+fn decode_definitions(
+  required: own Set[identity.DefinitionId],
+  rows: List[database.StageBlob],
+) -> Result[core.Program, sqlite.Error] {
+  var missing = own required
+  var program = core.Program.empty()
+  for row in rows {
+    let Ok(definition) = binary.decode[core.Definition](row.blob) else {
+      return Err(database.corrupt_row_error("Invalid Core definition for ${row.definition_id.to_string()}"))
+    }
+    let id = definition.id()
+    if id.stable_key() != row.definition_id || mut missing.take(id) is None {
+      return Err(database.corrupt_row_error("Unexpected Core definition for ${row.definition_id.to_string()}"))
+    }
+    mut program.insert(own definition)
   }
-  if definition.declaration().id != row.definition_id {
-    return Err(database.corrupt_row_error("Mismatched Core definition"))
+  if !missing.is_empty() {
+    return Err(database.corrupt_row_error("Missing ${missing.length()} required Core definitions"))
   }
-  Ok(own definition)
+  Ok(own program)
 }
 
 public type Pass =
@@ -211,14 +148,12 @@ public type DatabaseSession(
 
 public fn DatabaseSession.find_declaration_package_id(
   self,
-  definitions: program.Program,
+  definitions: core.Program,
   definition_id: identity.DefinitionId,
 ) -> Option[UInt64] {
-  if definitions.find_declaration(definition_id) is Some(declaration) {
-    self.package_ids.get(declaration.module_path.package)
-  } else {
-    None
-  }
+  let definition = definitions.find(definition_id)?
+  let module, _ = definition.source()
+  self.package_ids.get(module.package)
 }
 
 public fn sha256_bytes(bytes: List[UInt8]) -> List[UInt8] {
@@ -231,13 +166,13 @@ public fn write_length_prefixed_bytes(encoder: mut binary.Encoder, bytes: List[U
   mut encoder.bytes(bytes)
 }
 
-fn make_synthesized_definitions() -> List[identity.DefinitionId] {
-  var definitions = language.BuiltinType.all().map(fn(builtin) { identity.make_builtin_type_id(builtin) })
-  mut definitions.append(well_known.list_synthesized_items().map(fn(item) { identity.make_well_known_id(item) }))
+fn make_synthesized_definitions() -> List[identity.StableKey] {
+  var definitions = language.BuiltinType.all().map(fn(builtin) { identity.make_builtin_type_key(builtin) })
+  mut definitions.append(well_known.list_synthesized_items().map(fn(item) { identity.make_well_known_key(item) }))
   definitions
 }
 
-public let synthesized_definitions: List[identity.DefinitionId] = make_synthesized_definitions()
+public let synthesized_definitions: List[identity.StableKey] = make_synthesized_definitions()
 
 public type SourceIndex(
   file_path: path.FilePath,
@@ -268,23 +203,25 @@ fn load_positions_for_definitions(
 ) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
-  var query_ids: List[identity.DefinitionId] = []
-  var seen_ids: Set[identity.DefinitionId] = Set.with_capacity(definition_ids.length())
+  var requested: Map[identity.StableKey, identity.DefinitionId] = [:]
   for definition_id in definition_ids {
-    if file_table.find_positions(definition_id) is None && mut seen_ids.insert_new(definition_id) {
-      mut query_ids.push(definition_id)
+    if file_table.find_positions(definition_id) is None {
+      mut requested.insert(definition_id.stable_key(), definition_id)
     }
   }
-  if query_ids.is_empty() {
+  if requested.is_empty() {
     return Ok(Unit)
   }
-  let records = mut store.list_positions_for_ids(session.active_package_ids, query_ids)?
+  let records = mut store.list_positions_for_ids(session.active_package_ids, requested.map(fn(entry) { entry.key }))?
   for record in own records {
     var decoder = binary.Decoder.new(record.blob)
-    if binary.read_value[source.LineColumn](mut decoder) is Ok(_)
+    if requested.get(record.definition_id) is Some(id)
+      && binary.read_value[source.LineColumn](mut decoder) is Ok(_)
       && source.Positions.decode_bytes(decoder.remaining()) is Ok(positions)
     {
-      mut file_table.insert_positions(record.definition_id, own positions)
+      mut file_table.insert_positions(id, own positions)
+    } else {
+      return Err(database.corrupt_row_error("Invalid stored source positions"))
     }
   }
   Ok(Unit)
@@ -345,13 +282,15 @@ public fn load_diagnostic_sources(
   store: mut database.Store,
   session: DatabaseSession,
   file_table: mut locations.SourceMap,
-  definitions: program.Program,
+  definitions: core.Program,
   definition_ids: List[identity.DefinitionId],
 ) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
   let file_ids: List[identity.FileId] = definition_ids.filter_map(fn(id) {
-    Some(definitions.find_declaration(id)?.file)
+    let definition = definitions.find(id)?
+    let _, file = definition.source()
+    Some(file)
   })
   load_diagnostic_sources_for_files(mut store, session, mut file_table, file_ids, definition_ids)
 }

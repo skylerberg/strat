@@ -11,52 +11,76 @@ use type_checker.resolve
 
 public type Failure =
   | MissingInput
+  | Blocked(callee: identity.DefinitionId.Function)
   | Unsupported(origin: source.NodeId)
   | Rejected(diagnostic: inference.InferenceDiagnostic)
 
 public type FunctionFailure(id: identity.DefinitionId.Function, reason: Failure)
+
+type PendingFunction(
+  header: core.Header[identity.DefinitionId.Function],
+  parameters: List[core.Parameter],
+  result: types.Type,
+  effects: types.Effects,
+  body: view syntax.Node[syntax.Block],
+  resolved: view resolve.Resolved,
+)
+
+type Callees(
+  pending: view Map[identity.DefinitionId.Function, Result[PendingFunction, Failure]],
+  loaded: view Map[identity.DefinitionId.Function, core.Definition.Function],
+)
 
 public fn check_functions(
   pending: List[identity.DefinitionId.Function],
   declarations: names.DeclarationTable,
   files: parsed.Files,
   resolutions: resolve.ResolutionTable,
-) -> Result[core.Program, List[FunctionFailure]] {
-  var functions: Map[identity.DefinitionId.Function, core.Definition.Function] = [:]
-  var failures: Option[List[FunctionFailure]] = None
+  loaded: Map[identity.DefinitionId.Function, core.Definition.Function],
+) -> Result[core.Program, List[FunctionFailure]]
+  uses Panic
+{
+  var prepared: Map[identity.DefinitionId.Function, Result[PendingFunction, Failure]] = [:]
   for id in pending {
+    if prepared.contains(id) { continue }
     let outcome = match declarations.find_declaration(id), files.find_definition(id), resolutions.find(id) {
       Some(declaration), Some((syntax: Function(definition, ..), ..)), Some(resolution) =>
-        check_function(id, declaration.header, definition, resolution.resolved)
+        prepare_function(id, declaration.header, definition, resolution.resolved)
       _, _, _ => Err(Failure.MissingInput)
     }
-    match own outcome {
-      Ok(function) => mut functions.insert(id, own function)
-      Err(reason) => mut failures.get_or_insert([]).push(FunctionFailure(id, own reason))
+    mut prepared.insert(id, own outcome)
+  }
+  let callees = Callees(pending: prepared, loaded)
+  var bodies: List[(identity.DefinitionId.Function, core.Block)] = []
+  var failures: Option[List[FunctionFailure]] = None
+  for id, outcome in prepared {
+    match outcome {
+      Err(reason) => mut failures.get_or_insert([]).push(FunctionFailure(id, reason: copy reason))
+      Ok(function) => match check_block(callees, function) {
+        Ok(body) => mut bodies.push((id, own body))
+        Err(reason) => mut failures.get_or_insert([]).push(FunctionFailure(id, own reason))
+      }
     }
   }
   if own failures is Some(errors) { return Err(own errors) }
-  Ok(core.Program(
-    types: [:],
-    constants: [:],
-    own functions,
-    theorems: [:],
-    tests: [:],
-    test_providers: [:],
-    capabilities: [:],
-    operations: [:],
-    implementations: [:],
-    implementation_methods: [:],
-    helpers: [:],
-  ))
+  var program = core.Program.empty()
+  for id, body in own bodies {
+    let Some(Ok(function)) = mut prepared.take(id) else {
+      return Err([FunctionFailure(id, reason: Failure.MissingInput)])
+    }
+    mut program.functions.insert(id, complete_function(own function, own body))
+  }
+  Ok(own program)
 }
 
-fn check_function(
+fn prepare_function(
   id: identity.DefinitionId.Function,
   header: core.Header[identity.DefinitionId],
-  definition: syntax.FunctionDefinition,
-  resolved: resolve.Resolved,
-) -> Result[core.Definition.Function, Failure] {
+  definition: view syntax.FunctionDefinition,
+  resolved: view resolve.Resolved,
+) -> Result[PendingFunction, Failure]
+  views definition, resolved
+{
   let signature = definition.signature
   if header.path.is_entry_point() || !(signature.name is PlainName(_)) || !signature.generics.is_empty() || !signature.clauses.is_empty()
     || !(signature.kind is Runtime)
@@ -84,8 +108,7 @@ fn check_function(
     Some(annotation) => check_annotation(resolved, annotation)?
     None => types.Type.Primitive(primitive: language.Primitive.Unit)
   }
-  let body = check_block(resolved, parameters, definition.body, result_type)?
-  Ok(core.Definition.Function(
+  Ok(PendingFunction(
     header: core.Header[identity.DefinitionId.Function](
       id,
       path: copy header.path,
@@ -95,8 +118,6 @@ fn check_function(
       visibility: header.visibility,
       test_only: header.test_only,
     ),
-    kind: core.FunctionKind.Free,
-    generics: core.Generics(parameters: [], bounds: []),
     own parameters,
     result: own result_type,
     effects: types.Effects(
@@ -105,6 +126,19 @@ fn check_function(
       views: None,
       modifies_captures: false,
     ),
+    body: definition.body,
+    resolved,
+  ))
+}
+
+fn complete_function(function: own PendingFunction, body: own core.Block) -> core.Definition.Function {
+  core.Definition.Function(
+    header: own function.header,
+    kind: core.FunctionKind.Free,
+    generics: core.Generics(parameters: [], bounds: []),
+    parameters: own function.parameters,
+    result: own function.result,
+    effects: own function.effects,
     contract: core.Contract(
       conditions: [],
       preconditions: [],
@@ -114,7 +148,7 @@ fn check_function(
       returned_callback: None,
     ),
     body: core.FunctionBody.Written(phase: core.Phase.Runtime, own body),
-  ))
+  )
 }
 
 fn check_annotation(
@@ -126,65 +160,121 @@ fn check_annotation(
   if path_type.syntax.arguments.is_empty()
     && target is Definition(definition: Type(key), ..)
     && identity.find_builtin_type(key) is Some(builtin)
-    && builtin.find_primitive() is Some(primitive) && !(primitive is Handle)
+    && builtin.find_primitive() is Some(primitive)
   {
-    return Ok(types.Type.Primitive(primitive))
+    let type = types.Type.Primitive(primitive)
+    if is_supported_primitive(type) { return Ok(own type) }
   }
   Err(Failure.Unsupported(origin: annotation.id))
 }
 
-fn check_block(
-  resolved: resolve.Resolved,
-  parameters: List[core.Parameter],
-  block: syntax.Node[syntax.Block],
-  expected: types.Type,
-) -> Result[core.Block, Failure] {
+fn Callees.lookup(
+  self,
+  target: identity.DefinitionId.Function,
+  origin: source.NodeId,
+) -> Result[(view List[core.Parameter], view types.Type, view types.CapabilitySet), Failure]
+  views self
+{
+  match self.pending.get(target) {
+    Some(Ok(function)) => return Ok((function.parameters, function.result, function.effects.uses))
+    Some(Err(_)) => return Err(Failure.Blocked(callee: target))
+    None => {}
+  }
+  let Some(function) = self.loaded.get(target) else { return Err(Failure.MissingInput) }
+  if function.header.id != target { return Err(Failure.MissingInput) }
+  if !(function.kind is Free) || function.header.path.is_entry_point()
+    || !(function.body is Written(phase: Runtime, ..))
+    || !function.generics.parameters.is_empty() || !function.effects.uses.members.is_empty()
+    || !is_supported_primitive(function.result)
+  {
+    return Err(Failure.Unsupported(origin))
+  }
+  Ok((function.parameters, function.result, function.effects.uses))
+}
+
+fn is_supported_primitive(type: types.Type) -> Bool {
+  type is Primitive(primitive) && !(primitive is Handle)
+}
+
+fn check_block(callees: Callees, function: PendingFunction) -> Result[core.Block, Failure]
+  uses Panic
+{
+  let block = function.body
+  let expected = function.result
   let statements = block.syntax.statements
   if statements.is_empty() {
     if expected is Primitive(Unit) { return Ok(core.Block(statements: [], value: None)) }
     return Err(Failure.Rejected(inference.InferenceDiagnostic.BodyEndsWithoutValue(body: block.id, output: copy expected)))
   }
   if statements.length() != 1 { return Err(Failure.Unsupported(origin: block.id)) }
-  let Expression(value) = statements[0].syntax else {
-    return Err(Failure.Unsupported(origin: block.id))
+  let Expression(value) = statements[0].syntax else { return Err(Failure.Unsupported(origin: block.id)) }
+  var next_node: UInt64 = 0
+  let expression = infer_expression(callees, function, value, mut next_node)?
+  if expected is Primitive(Unit) && !(expression.type is Primitive(Unit)) {
+    return Err(Failure.Rejected(inference.InferenceDiagnostic.UnusedValue(origin: value.id, type_value: copy expression.type)))
   }
-  let expression = infer_expression(resolved, parameters, value, node: core.Node(index: 0))?
-  if expression.type != expected {
-    if expected is Primitive(Unit) {
-      return Err(Failure.Rejected(inference.InferenceDiagnostic.UnusedValue(origin: value.id, type_value: copy expression.type)))
-    }
-    let origin = match expression.origin {
-      Written(node) => node
-      Desugared(construct, ..) => construct
-    }
-    let mismatch = inference.Mismatch.Expected(expected: copy expected, actual: copy expression.type, holds_view: false)
-    return Err(Failure.Rejected(inference.InferenceDiagnostic.Mismatch(origin, own mismatch)))
-  }
+  check_type(expression.origin, expression.type, expected)?
   Ok(core.Block(statements: [], value: Some(own expression)))
 }
 
+fn check_type(site: core.Origin, actual: types.Type, expected: types.Type) -> Result[Unit, Failure] {
+  if actual == expected { return Ok(Unit) }
+  let origin = match site {
+    Written(node) => node
+    Desugared(construct, ..) => construct
+  }
+  let mismatch = inference.Mismatch.Expected(expected: copy expected, actual: copy actual, holds_view: false)
+  Err(Failure.Rejected(inference.InferenceDiagnostic.Mismatch(origin, own mismatch)))
+}
+
+fn PendingFunction.parameter(self, name: syntax.Node[syntax.Name]) -> Result[view core.Parameter, Failure]
+  views self
+{
+  let Some(target) = self.resolved.find_target(name) else { return Err(Failure.MissingInput) }
+  let Local(node_id) = target else { return Err(Failure.Unsupported(origin: name.id)) }
+  for parameter in self.parameters {
+    if parameter.binding.origin == core.Origin.Written(node: node_id) { return Ok(parameter) }
+  }
+  Err(Failure.MissingInput)
+}
+
+fn local_place(parameter: core.Parameter, origin: source.NodeId) -> core.Place {
+  let root = core.Root.Local(
+    local: parameter.binding.id,
+    type: copy parameter.type.type,
+    origin: core.Origin.Written(node: origin),
+  )
+  core.Place(own root, projections: [])
+}
+
+fn fresh_node(next_node: mut UInt64) -> core.Node
+  uses Panic
+{
+  let node = core.Node(index: next_node)
+  next_node += 1
+  node
+}
+
 fn infer_expression(
-  resolved: resolve.Resolved,
-  parameters: List[core.Parameter],
+  callees: Callees,
+  function: PendingFunction,
   value: syntax.Node[syntax.Expression],
-  node: core.Node,
-) -> Result[core.Expression, Failure] {
+  next_node: mut UInt64,
+) -> Result[core.Expression, Failure]
+  uses Panic
+{
+  if value.syntax is Parenthesized(inner) { return infer_expression(callees, function, inner, mut next_node) }
+  let node = fresh_node(mut next_node)
   let origin = core.Origin.Written(node: value.id)
   match value.syntax {
     ValueName(name) => {
-      let Some(target) = resolved.find_target(name) else { return Err(Failure.MissingInput) }
-      let Local(node_id) = target else { return Err(Failure.Unsupported(origin: value.id)) }
-      for parameter in parameters {
-        if parameter.binding.origin != core.Origin.Written(node: node_id) { continue }
-        let root = core.Root.Local(local: parameter.binding.id, type: copy parameter.type.type, origin)
-        return Ok(core.Expression(
-          node,
-          origin,
-          type: copy parameter.type.type,
-          kind: core.ExpressionKind.Read(core.Place(own root, projections: [])),
-        ))
-      }
-      Err(Failure.MissingInput)
+      let parameter = function.parameter(name)?
+      Ok(core.Expression(
+        node,
+        origin,
+        type: copy parameter.type.type,
+        kind: core.ExpressionKind.Read(place: local_place(parameter, value.id)),
+      ))
     }
     True | False => Ok(core.Expression(
       node,
@@ -192,7 +282,139 @@ fn infer_expression(
       type: types.Type.Primitive(primitive: language.Primitive.Bool),
       kind: core.ExpressionKind.Boolean(value: value.syntax is True),
     ))
-    Parenthesized(inner) => infer_expression(resolved, parameters, inner, node)
+    Call(callee, arguments) => {
+      let target = direct_target(function.resolved, callee)?
+      let declaration = callees.lookup(target, value.id)
+      if declaration is Err(reason) { return Err(copy reason) }
+      let parameters, output, requirements = declaration.value
+      if parameters.length() != arguments.length() {
+        return Err(Failure.Rejected(inference.InferenceDiagnostic.ArgumentCount(
+          origin: value.id,
+          has_receiver: false,
+          expected: parameters.length(),
+          supplied: arguments.length(),
+        )))
+      }
+      var inputs: List[core.Expression] = []
+      for parameter, argument in parameters.zip(arguments) {
+        if parameter.type.is_proof || !is_supported_primitive(parameter.type.type) {
+          return Err(Failure.Unsupported(origin: argument.value.id))
+        }
+        let Some(name) = parameter.binding.name else { return Err(Failure.MissingInput) }
+        if argument.label is Some(label) && label.syntax.text != name {
+          return Err(Failure.Rejected(inference.InferenceDiagnostic.ArgumentLabelMismatch(
+            label: label.id,
+            written: copy label.syntax.text,
+            expected: copy name,
+            is_field: false,
+          )))
+        }
+        let input = check_argument(callees, function, name, parameter.type, argument.value, mut next_node)?
+        mut inputs.push(own input)
+      }
+      let call = core.Call(
+        callee: core.Callee.Direct(target, substitution: []),
+        arguments: own inputs,
+        uses: copy requirements,
+        proof_arguments: [],
+      )
+      Ok(core.Expression(node, origin, type: copy output, kind: core.ExpressionKind.Call(own call)))
+    }
     _ => Err(Failure.Unsupported(origin: value.id))
   }
+}
+
+fn direct_target(
+  resolved: resolve.Resolved,
+  callee: syntax.Node[syntax.Expression],
+) -> Result[identity.DefinitionId.Function, Failure] {
+  match callee.syntax {
+    Parenthesized(inner) => direct_target(resolved, inner)
+    ValueName(name) | Member(name, ..) => match resolved.find_target(name) {
+      Some(Definition(kind: Function, definition)) => match definition {
+        Function(_) => Ok(definition)
+        _ => Err(Failure.MissingInput)
+      }
+      None if callee.syntax is ValueName(_) => Err(Failure.MissingInput)
+      _ => Err(Failure.Unsupported(origin: callee.id))
+    }
+    _ => Err(Failure.Unsupported(origin: callee.id))
+  }
+}
+
+fn check_argument(
+  callees: Callees,
+  function: PendingFunction,
+  name: String,
+  parameter: types.ParameterType,
+  value: syntax.Node[syntax.Expression],
+  next_node: mut UInt64,
+) -> Result[core.Expression, Failure]
+  uses Panic
+{
+  if value.syntax is Parenthesized(inner) {
+    return check_argument(callees, function, name, parameter, inner, mut next_node)
+  }
+  let origin = value.id
+  if value.syntax is Mode(mode, inner) {
+    if parameter.mode is Read {
+      return Err(Failure.Rejected(inference.InferenceDiagnostic.ModeOnReadArgument(
+        origin, recipient: inference.Recipient.NamedParameter(name: copy name),
+      )))
+    }
+    if mode != parameter.mode {
+      return Err(Failure.Rejected(inference.InferenceDiagnostic.WrongArgumentMode(
+        origin, recipient: inference.Recipient.NamedParameter(name: copy name), supplied: mode,
+      )))
+    }
+    return explicit_argument(function, mode, inner, parameter.type, origin, mut next_node)
+  }
+  if parameter.mode is Mut {
+    let recipient = inference.Recipient.NamedParameter(name: copy name)
+    let diagnostic = match value.syntax {
+      True | False | Call(..) => inference.InferenceDiagnostic.TemporaryPassedMut(origin, own recipient)
+      ValueName(_) => inference.InferenceDiagnostic.MissingMutArgument(origin, own recipient)
+      _ => return Err(Failure.Unsupported(origin))
+    }
+    return Err(Failure.Rejected(own diagnostic))
+  }
+  let input = infer_expression(callees, function, value, mut next_node)?
+  check_type(input.origin, input.type, parameter.type)?
+  Ok(own input)
+}
+
+fn explicit_argument(
+  function: PendingFunction,
+  mode: language.Mode.Mut | language.Mode.Own,
+  inner: syntax.Node[syntax.Expression],
+  expected: types.Type,
+  origin: source.NodeId,
+  next_node: mut UInt64,
+) -> Result[core.Expression, Failure]
+  uses Panic
+{
+  if inner.syntax is Parenthesized(value) {
+    return explicit_argument(function, mode, value, expected, origin, mut next_node)
+  }
+  let ValueName(binding) = inner.syntax else {
+    if inner.syntax is True | False | Call(..) {
+      return Err(Failure.Rejected(inference.InferenceDiagnostic.NotAPlace(origin)))
+    }
+    return Err(Failure.Unsupported(origin))
+  }
+  let local = function.parameter(binding)?
+  if mode is Mut && !(local.type.mode is Mut) {
+    return Err(Failure.Rejected(inference.InferenceDiagnostic.ReadOnlyMutation(
+      origin: inner.id, mutation: inference.Mutation.PassedMut, name: copy binding.syntax.text,
+    )))
+  }
+  let site = core.Origin.Written(node: origin)
+  check_type(site, local.type.type, expected)?
+  let place = local_place(local, inner.id)
+  let node = fresh_node(mut next_node)
+  let type, kind = match mode {
+    Mut => (types.Type.Mut(inner: copy expected), core.ExpressionKind.BorrowMut(own place))
+    Own => (copy expected, core.ExpressionKind.Read(own place))
+  }
+  Ok(core.Expression(node, origin: site, own type, own kind))
 }
