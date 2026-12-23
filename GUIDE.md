@@ -2298,6 +2298,10 @@ foreign let row: Int32 = "SQLITE_ROW" from "sqlite3.h"
 A foreign constant is read like any other constant. Constant evaluation does
 not know its value, so it is no pattern and no part of another constant.
 
+The scheduler lets other tasks run while a foreign function blocks. Write
+`foreign nonblocking fn` for a short function that never waits, which saves
+the cost of telling the scheduler.
+
 A foreign function without `from` is defined in the module's *companion*, the
 C file beside it. The companion of `sound/device.strat` is `sound/device.c`.
 It includes the declarations that Strat generates from the signatures, so the
@@ -2329,13 +2333,15 @@ returns.
 | A number or `Bool` | The C type of the same width, `bool` | The same |
 | `mut` number | A pointer | The same |
 | `List` of numbers | `strat_uint8_list`, with `data` and `length` | A pointer to the elements |
-| `mut List` of numbers | `strat_uint8_buffer`, whose elements C may change | A pointer to the elements |
+| `mut List` of numbers | A pointer to a `strat_uint8_buffer`, whose elements C may change and whose `length` C may set up to `capacity` | A pointer to the elements |
+| A function of numbers | A struct such as `strat_callback_int32_int32`, called as `f.call(f.context, x)` | |
 | `mut` or `own` foreign type | Its C type | The same |
 | Result `Option` of a foreign type | Its C type, where `NULL` or a negative integer is `None` | The same |
 
 Callers prove `requires`. The compiler trusts `ensures`, `modifies`, `cost`,
 and `uses`, so a wrong clause can make a false proof. C must not keep a
-pointer that it receives after it returns.
+pointer that it receives after it returns, except a function that captures
+nothing.
 
 ### Foreign types
 
