@@ -696,6 +696,29 @@ passes an unconstrained argument. Also test an argument that provably
 satisfies the condition to distinguish preservation from unconditional
 capability checking.
 
+### Local bindings
+
+```text
+LocalId(index: UInt64)
+Binding(id: LocalId, name: Option[String], origin: Origin)
+```
+
+Allocate local IDs within the enclosing definition, including its
+nested lambdas. Keep each binding at its declaration. Core has no
+binding table. A local place or capture refers to the binding by ID.
+A capture retains the outer ID. Shadowing introduces a fresh ID.
+Alternatives that bind the same variable for one match arm share an
+ID and retain their individual source origins.
+
+A synthetic binding can omit the name. The receiver declaration
+identifies the binding for `self`. An invariant that introduces `self`
+also owns its binding. Consumers distinguish the receiver by its ID.
+
+MIR lowering can record the binding's name and origin when allocating
+a local. The prover can retain the same information in its lexical
+scope for diagnostics. Neither needs to search the definition for a
+declaration when visiting a reference.
+
 ### Lambda captures
 
 Resolve capture access once while checking the generic body. Preserve
