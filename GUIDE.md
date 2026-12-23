@@ -2039,7 +2039,17 @@ its arguments' values after the call.
 | `cost allocations == 0` | Zero heap allocations |
 | `cost allocated_bytes <= n` | At most `n` bytes allocated |
 | `cost calls(visit) == items.length()` | Exact callback invocation count |
+| `cost calls(visit, weight: fn(call) { call.entry.child }) <= size - 1` | Upper bound on the sum of child sizes |
 | `cost amortized time O(1)` | Amortized bound on a type declaring `cost potential` (such as `List.push`), or a function with a `mut`/`own` parameter of such a type |
+
+A weighted invocation count sums an integer expression over calls to a
+callback. The verifier proves the expression nonnegative at each invocation.
+The parameter names come from the callback type. For a parameter named
+`inner`, use `call.entry.inner` for the input and `call.exit.inner` for
+the value at return. An `own` parameter has only an entry value.
+Use `call.result` for the return value, including an error result.
+The weight can be zero. Every invocation still contributes one to
+`calls(visit)`. The compiler erases the weight and its argument.
 
 A function type can require several cost bounds. The argument must imply
 each bound on the same resource. For example, `cost allocations == 1`
