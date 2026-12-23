@@ -191,12 +191,26 @@ leave it unknown, as in [decoding a record](../integration-tests/inference/a_dec
 
 ### Callback parameters
 
-Suppose a call requires a callback of type `fn(Positive) -> Int64`.
-Can the caller supply a function of type `fn(Int64) -> Positive`?
-Contravariance checks that the supplied function accepts every input
-the caller can pass. Covariance checks that its result fits the expected
-result. Mutable parameters still require equality. Which conversions
-can occur without changing the calling convention?
+Match arity and parameter modes. Check non-mutable parameters
+contravariantly and results covariantly. Mutable parameters require
+equality. A supplied `fn(Int64) -> Positive` can serve as
+`fn(Positive) -> Int64`. Every input the caller can pass satisfies
+the supplied function's parameter type. Every result satisfies the
+caller's expected type.
+
+The [calling convention](codegen/convention.strat) depends on parameter
+modes and representation. Refinements share their carrier's runtime
+layout. Check that accepted conversions preserve the calling convention
+and that the callback satisfies its effect and contract requirements.
+
+### Callback capabilities
+
+A callback's required capabilities must be a subset of the capabilities
+allowed by its function type. When several callbacks share a capability
+parameter, [call inference](type_checker/infer.strat) currently unions
+their requirements. Can the solver use the same directional constraints
+to infer the smallest permitted set and check it against the caller's
+available capabilities?
 
 ### What one SQLite statement can do
 
