@@ -63,9 +63,18 @@ fn order_of_upper_bound(arena: mut logic.Arena, bound: logic.Term) -> logic.Term
   logic.add(mut arena, left: order_of_scaled_bound(mut arena, bound), right: base)
 }
 
-fn recursion_phase(arena: mut logic.Arena, model: lowering.ProgramModel, definition: identity.DefinitionId) -> logic.Term
+fn recursion_phase(arena: mut logic.Arena, model: lowering.ProgramModel, definition: identity.DefinitionId, amortized: Bool) -> logic.Term
   uses Panic
 {
+  if !amortized {
+    if model.recursion.delegation_depths.get(definition) is Some(depth) && depth > 0
+      && model.recursion.cyclic_groups.get(definition) is Some(group)
+    {
+      let allowance = math.BigInteger.from_integer(depth).shift_left(order_of_base_shift)
+      return mut arena.integer(allowance.divide(math.BigInteger.from_integer(group.length())))
+    }
+    return logic.zero_term()
+  }
   if model.recursion.cyclic_groups.contains(definition)
     && model.core_definitions.find_function_contract(definition) is Some(signature)
     && signature.contract.decreases.last() is Some(measure)
@@ -733,6 +742,22 @@ fn bound_priority(bound: core.Bound) -> UInt64
   }
 }
 
+fn recursive_units(arena: mut logic.Arena, resource: core.Resource, summary: CostSummary, bound_term: logic.Term) -> logic.Term
+  uses Panic
+{
+  let limit = if summary is Loop(exit: Normal) {
+    order_of_scaled_bound(mut arena, bound_term)
+  } else {
+    order_of_upper_bound(mut arena, bound_term)
+  }
+  let units = logic.at_least_zero(mut arena, limit)
+  if summary is Call && resource is Metric(Time) {
+    logic.add(mut arena, left: units, right: logic.one_term())
+  } else {
+    units
+  }
+}
+
 fn charge_cost_relation(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
@@ -754,17 +779,7 @@ fn charge_cost_relation(
   let base = if !is_recursive {
     unit_bound_term
   } else if relation is OrderOfBound {
-    let limit = if summary is Loop(exit: Normal) {
-      order_of_scaled_bound(mut symbols.arena, bound_term)
-    } else {
-      order_of_upper_bound(mut symbols.arena, bound_term)
-    }
-    let units = logic.at_least_zero(mut symbols.arena, limit)
-    if summary is Call && resource is Metric(Time) {
-      logic.add(mut symbols.arena, left: units, right: logic.one_term())
-    } else {
-      units
-    }
+    recursive_units(mut symbols.arena, resource, summary, bound_term)
   } else {
     nonnegative
   }
@@ -1085,6 +1100,38 @@ fn charge_provided_capability_uses(
   }
 }
 
+fn recursive_callback(
+  arena: logic.Arena, store: store_module.Store, model: lowering.ProgramModel, scope: analysis.TypeScope, term: logic.Term,
+) -> Option[identity.DefinitionId]
+  uses Panic
+{
+  if arena.read_term(store.resolve_defined(term)) is Symbol(symbol)
+    && arena.read_symbol(symbol) is ForCallee(kind: FunctionValue, callee, ..)
+    && model.recursion.cyclic_groups.same_component(scope.home, callee)
+  {
+    return Some(callee)
+  }
+  None
+}
+
+fn recursive_callback_time(
+  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, scope: analysis.TypeScope, function: identity.DefinitionId,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  let signature = model.core_definitions.find_function_contract(function)?
+  for cost in signature.contract.costs {
+    if cost.is_expected || !(cost.resource is Metric(Time)) { continue }
+    if eval_static_cost_bound(mut symbols, model, scope, cost.bound.expression(), active: []) is Some(limit) {
+      if !(cost.bound is OrderOf(_)) { return Some(limit) }
+      let units = recursive_units(mut symbols.arena, cost.resource, CostSummary.Call, bound_term: limit)
+      let phase = recursion_phase(mut symbols.arena, model, function, amortized: cost.is_amortized)
+      return Some(logic.add(mut symbols.arena, left: units, right: phase))
+    }
+  }
+  None
+}
+
 internal fn charge_direct_call(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
@@ -1137,8 +1184,8 @@ internal fn charge_direct_call(
     ) {
       Some((bound, bound_term, is_amortized)) => {
         let credit = potential_credit(mut symbols.arena, metric, is_amortized, potential_change)
-        let adjustment = if is_recursive && metric is Time && is_amortized && bound is OrderOf(_) {
-          logic.add(mut symbols.arena, left: credit, right: recursion_phase(mut symbols.arena, model, resolved.contracts.callee))
+        let adjustment = if is_recursive && metric is Time && bound is OrderOf(_) {
+          logic.add(mut symbols.arena, left: credit, right: recursion_phase(mut symbols.arena, model, resolved.contracts.callee, amortized: is_amortized))
         } else {
           credit
         }
@@ -1263,7 +1310,8 @@ internal fn charge_direct_call(
   for index, argument in transition.inputs.enumerate() {
     if argument.value_type is Function(_) && path.view_store() is Some(store) {
       let calls = invocation_counts(mut symbols.arena, store, argument.value_type, argument.term)
-      if calls.is_empty() { continue }
+      let callback = recursive_callback(symbols.arena, store, model, scope, argument.term)
+      if calls.is_empty() && callback is None { continue }
       let contract_cost = select_and_denote_contract_cost(
         mut symbols, mut path, model, scope, clauses, transition,
         fn(contract, resource) {
@@ -1284,6 +1332,18 @@ internal fn charge_direct_call(
         }
       }
       charge_invocations(mut symbols, mut path, model, calls, count, is_recursive)
+      if callback is Some(function) {
+        let time = recursive_callback_time(mut symbols, model, scope, function)
+        let units = cost_product(mut symbols.arena, count.upper, time)
+        if units is Some(amount) {
+          mut path.add_asymptotic_cost(
+            mut symbols.arena, core.Resource.Metric(language.Metric.Time), exact_delta: logic.zero_term(),
+            unit_delta: amount, upper_bound: Some(logic.zero_term()), unit_upper_bound: Some(amount),
+          )
+        } else {
+          charge_resource(mut symbols, mut path, core.Resource.Metric(language.Metric.Time), amount: None)
+        }
+      }
     }
   }
 }
@@ -1396,6 +1456,7 @@ internal fn charge_indirect_call(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
   model: lowering.ProgramModel,
+  scope: analysis.TypeScope,
   providers: List[verify.ActiveProvider],
   function_type: types.FunctionType,
   callee_term: logic.Term,
@@ -1414,6 +1475,10 @@ internal fn charge_indirect_call(
   assume_function_type_costs(mut symbols, mut path, value_type, callee_term)
   let fn_sort = encoding.sort_of(mut symbols.arena, value_type)
   let Some(store) = path.view_store() else { return }
+  let recursive = recursive_callback(symbols.arena, store, model, scope, callee_term) is Some(_)
+    || transition.inputs.any(fn(argument) {
+      argument.value_type is Function(_) && recursive_callback(symbols.arena, store, model, scope, argument.term) is Some(_)
+    })
   let calls = invocation_counts(mut symbols.arena, store, value_type, callee_term)
   charge_invocations(mut symbols, mut path, model, calls, UniformCost.exactly(logic.one_term()), is_recursive: false)
   for argument in transition.inputs
@@ -1428,7 +1493,7 @@ internal fn charge_indirect_call(
     invariant path.is_live()
   {
     let metric_resource = core.Resource.Metric(metric)
-    if passes_recursive_lambda && metric is Time {
+    if (passes_recursive_lambda || recursive) && metric is Time {
       charge_resource(mut symbols, mut path, resource: metric_resource, amount: None)
       continue
     }
@@ -1708,6 +1773,9 @@ internal fn block_has_recursive_call(
   uses Panic, RunForever
 {
   for site in call_edges.list_block_edge_sites(block, reach: core_walk.Reach.Run) {
+    if site is FunctionValueSite(function, ..) && model.recursion.cyclic_groups.same_component(scope.home, function) {
+      return true
+    }
     if site is CallSite(callee, form: Explicit(..), ..)
       && analysis.resolve_call(model.core_definitions, scope, callee) is Some(resolved)
       && model.recursion.cyclic_groups.same_component(scope.home, resolved.contracts.callee)
@@ -2694,12 +2762,11 @@ internal fn check_cost_clauses(
       right: read_ledger_spent(mut symbols.arena, entry_ledger, cost.resource, relation),
     )
     let uses_potential = cost.is_amortized && cost.resource is Metric(_)
-    let pot_before = if !uses_potential {
-      logic.zero_term()
-    } else if kind is ReturnCost && cost.resource is Metric(Time) && relation is OrderOfBound {
-      logic.add(mut symbols.arena, left: potential_before, right: recursion_phase(mut symbols.arena, model, env.scope.home))
+    let initial = if uses_potential { potential_before } else { logic.zero_term() }
+    let pot_before = if kind is ReturnCost && cost.resource is Metric(Time) && relation is OrderOfBound {
+      logic.add(mut symbols.arena, left: initial, right: recursion_phase(mut symbols.arena, model, env.scope.home, amortized: cost.is_amortized))
     } else {
-      potential_before
+      initial
     }
     let pot_after = if uses_potential { potential_after } else { logic.zero_term() }
     let allows_base = match kind {
