@@ -82,6 +82,29 @@ For example, a free function and an ordinary method both have
 `DefinitionId.Operation`. Preserve the source distinction during
 resolution and derive the Core ID from the resolved declaration.
 
+### Membership in a selective load
+
+Requiring every reference in every loaded definition to resolve in memory
+would force transitive loading. Suppose `f` calls `g` and `g` calls `h`.
+A pass checking `f` against the declared signature of `g` can load all of
+`g` without loading `h` when only the body of `g` mentions `h`.
+
+Propose a precondition on the pass for its work and the references it
+follows. The loader establishes membership for those inputs once.
+Pass a borrowed definition directly when the caller already has it.
+Use [map indexing](../standard/map.strat) when the caller can prove
+membership. Keep optional results for lookups where absence is meaningful.
+A missing required input fails batch preparation. It must never become
+a source diagnostic or trigger another query.
+
+Start with [MIR lowering](compilation/ownership_pass.strat). Establish
+that every ID selected for lowering belongs to its table. Ordinary
+lowering can consume the definition directly. [Reflection](specialization/root.strat)
+also reads types after substitution. A proof for the selected IDs alone
+does not justify those reads. Test whether the same traversal that
+collects dependencies can establish coverage for the reflected types
+without a second walk or a second description of the dependencies.
+
 ## Types
 
 A Core type answers which type the program uses at a particular site.
