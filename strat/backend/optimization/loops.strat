@@ -1180,9 +1180,69 @@ fn is_guarded_operation(operation: ssa.Operation) -> Bool {
   }
 }
 
+fn max_rotated_header_steps() -> UInt64
+  cost time O(1)
+  cost allocations == 0
+{
+  6
+}
+
+fn is_duplicable_header_step(step: ssa.Step) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  match step {
+    Refine(..) | Load(..) => true
+    Store(..)
+    | Copy(..)
+    | Allocate(..)
+    | Free(..)
+    | Adopt(..)
+    | Absent(..)
+    | Discard(..)
+    | AtomicLoad(..)
+    | AtomicUpdate(..)
+    | AtomicCompareExchange(..)
+    | Call(..) => false
+  }
+}
+
+fn header_step_output(step: ssa.Step) -> Option[ssa.ValueId]
+  cost time O(1)
+  cost allocations == 0
+{
+  match step {
+    Refine(output, ..) | Load(output, ..) => Some(output)
+    _ => None
+  }
+}
+
+fn guarded_operand_of(operation: ssa.Operation) -> Option[ssa.ValueId]
+  cost time O(1)
+  cost allocations == 0
+{
+  match operation {
+    Binary(operator: OnIntegers(operator: Divide(_) | Remainder(_), ..), right, ..) => Some(right)
+    Convert(conversion: FloatToInteger(..), value, ..) => Some(value)
+    _ => None
+  }
+}
+
+fn has_guarded_use_of(values: List[ssa.Value], outputs: Set[ssa.ValueId]) -> Bool {
+  for value in values {
+    if value is Computed(operation)
+      && guarded_operand_of(operation) is Some(operand)
+      && outputs.contains(operand)
+    {
+      return true
+    }
+  }
+  false
+}
+
 fn check_clone_safety(
   values: List[ssa.Value],
-  header_parameters: Set[ssa.ValueId],
+  header_definitions: Set[ssa.ValueId],
   cache: mut Map[ssa.ValueId, CloneSafety],
   value: ssa.ValueId,
 ) -> CloneSafety
@@ -1191,7 +1251,7 @@ fn check_clone_safety(
   if cache.get(value) is Some(cached) {
     return cached
   }
-  if header_parameters.contains(value) {
+  if header_definitions.contains(value) {
     mut cache.insert(value, CloneSafety.VariantSafe)
     return CloneSafety.VariantSafe
   }
@@ -1205,7 +1265,7 @@ fn check_clone_safety(
       mut cache.insert(value, CloneSafety.VariantGuarded)
       return CloneSafety.VariantGuarded
     }
-    match check_clone_safety(values, header_parameters, mut cache, operand.value) {
+    match check_clone_safety(values, header_definitions, mut cache, operand.value) {
       Invariant => {}
       VariantSafe => depends_on_header = true
       VariantGuarded => {
@@ -1297,7 +1357,24 @@ fn find_rotatable_loop(function: ssa.Function) -> Option[RotatableLoop] {
       continue
     }
     let header_block = draft.blocks[header_index]
-    if !header_block.steps.is_empty() {
+    if header_block.steps.length() > max_rotated_header_steps() {
+      continue
+    }
+    var header_steps_duplicable = true
+    var header_step_outputs: Set[ssa.ValueId] = []
+    for step in header_block.steps {
+      if !is_duplicable_header_step(step) {
+        header_steps_duplicable = false
+        break
+      }
+      if header_step_output(step) is Some(output) {
+        mut header_step_outputs.insert(output)
+      }
+    }
+    if !header_steps_duplicable {
+      continue
+    }
+    if !header_step_outputs.is_empty() && has_guarded_use_of(draft.values, header_step_outputs) {
       continue
     }
     let Branch(condition, yes, no) = header_block.terminator else {
@@ -1343,17 +1420,35 @@ fn find_rotatable_loop(function: ssa.Function) -> Option[RotatableLoop] {
     if !can_partition_dominated_blocks(dominators, block_count, header, body, exit, adds_exit_parameters) {
       continue
     }
-    var header_parameters: Set[ssa.ValueId] = []
+    var header_definitions: Set[ssa.ValueId] = []
     for parameter in header_block.parameters {
-      mut header_parameters.insert(parameter)
+      mut header_definitions.insert(parameter)
+    }
+    for output in header_step_outputs {
+      mut header_definitions.insert(output)
     }
     var safety_cache: Map[ssa.ValueId, CloneSafety] = [:]
-    if check_clone_safety(draft.values, header_parameters, mut safety_cache, condition) is VariantGuarded {
+    var header_steps_safe = true
+    for step in header_block.steps {
+      for operand in step.operands() {
+        if check_clone_safety(draft.values, header_definitions, mut safety_cache, operand) is VariantGuarded {
+          header_steps_safe = false
+          break
+        }
+      }
+      if !header_steps_safe {
+        break
+      }
+    }
+    if !header_steps_safe {
+      continue
+    }
+    if check_clone_safety(draft.values, header_definitions, mut safety_cache, condition) is VariantGuarded {
       continue
     }
     var exit_arguments_safe = true
     for argument in exit_edge.arguments {
-      if check_clone_safety(draft.values, header_parameters, mut safety_cache, argument) is VariantGuarded {
+      if check_clone_safety(draft.values, header_definitions, mut safety_cache, argument) is VariantGuarded {
         exit_arguments_safe = false
         break
       }
@@ -1447,6 +1542,62 @@ fn clone_value(
   fresh
 }
 
+type ClonedHeaderStep(output: ssa.ValueId, step: ssa.Step)
+
+fn clone_header_step(
+  values: mut List[ssa.Value],
+  original_count: UInt64,
+  mapping: mut Map[ssa.ValueId, ssa.ValueId],
+  step: ssa.Step,
+) -> Option[ClonedHeaderStep] {
+  match step {
+    Refine(output, value, claim) => {
+      let Some(Output(value_type)) = values.get(output.index) else {
+        return None
+      }
+      let copied_type = copy value_type
+      let cloned_value = clone_value(mut values, original_count, mut mapping, value)
+      let cloned_claim = match claim {
+        DivisorOf(dividend, signedness, width) => ssa.Claim.DivisorOf(
+          dividend: clone_value(mut values, original_count, mut mapping, dividend),
+          signedness,
+          width,
+        )
+        Within(range) => ssa.Claim.Within(range)
+        Dereferenceable(bytes) => ssa.Claim.Dereferenceable(bytes)
+        ConvertsTo(signedness, width) => ssa.Claim.ConvertsTo(signedness, width)
+      }
+      let fresh_output = ssa.ValueId(values.length())
+      mut values.push(ssa.Value.Output(copied_type))
+      mut mapping.insert(output, fresh_output)
+      Some(
+        ClonedHeaderStep(
+          output: fresh_output,
+          step: ssa.Step.Refine(output: fresh_output, value: cloned_value, claim: cloned_claim),
+        ),
+      )
+    }
+    Load(output, address, contents) => {
+      let Some(Output(value_type)) = values.get(output.index) else {
+        return None
+      }
+      let copied_type = copy value_type
+      let cloned_address = clone_value(mut values, original_count, mut mapping, address)
+      let cloned_contents = clone_value(mut values, original_count, mut mapping, contents)
+      let fresh_output = ssa.ValueId(values.length())
+      mut values.push(ssa.Value.Output(copied_type))
+      mut mapping.insert(output, fresh_output)
+      Some(
+        ClonedHeaderStep(
+          output: fresh_output,
+          step: ssa.Step.Load(output: fresh_output, address: cloned_address, contents: cloned_contents),
+        ),
+      )
+    }
+    _ => None
+  }
+}
+
 fn find_exit_region_parameters(values: List[ssa.Value], parameters: List[ssa.ValueId]) -> Map[ssa.RegionId, ssa.ValueId] {
   var by_region: Map[ssa.RegionId, ssa.ValueId] = [:]
   for parameter in parameters {
@@ -1493,12 +1644,21 @@ fn rotate_one_loop(function: own ssa.Function, candidate: RotatableLoop) -> Resu
   var values = own opened.code.values
   let original_value_count = values.length()
   let header_parameters = copy opened.code.blocks[candidate.header.index].parameters
+  let header_steps = copy opened.code.blocks[candidate.header.index].steps
   if candidate.back_arguments.length() != header_parameters.length() {
     let code = ssa.Code(own values, blocks: own opened.code.blocks)
     return (own opened.shell).close(own code)
   }
+  var header_step_outputs: List[ssa.ValueId] = List.with_capacity(header_steps.length())
+  for step in header_steps {
+    let Some(output) = header_step_output(step) else {
+      let code = ssa.Code(own values, blocks: own opened.code.blocks)
+      return (own opened.shell).close(own code)
+    }
+    mut header_step_outputs.push(output)
+  }
   let exit_region_parameters = find_exit_region_parameters(values, opened.code.blocks[candidate.exit.index].parameters)
-  var body_parameters: List[ssa.ValueId] = List.with_capacity(header_parameters.length())
+  var body_parameters: List[ssa.ValueId] = List.with_capacity(header_parameters.length() + header_step_outputs.length())
   var added_exit_parameters: List[ssa.ValueId] = []
   var exit_argument_positions: List[UInt64] = []
   var body_mapping: Map[ssa.ValueId, ssa.ValueId] = [:]
@@ -1530,6 +1690,25 @@ fn rotate_one_loop(function: own ssa.Function, candidate: RotatableLoop) -> Resu
       }
     }
   }
+  for output in header_step_outputs
+    invariant original_value_count <= values.length()
+  {
+    let Some(Output(value_type)) = values.get(output.index) else {
+      let code = ssa.Code(own values, blocks: own opened.code.blocks)
+      return (own opened.shell).close(own code)
+    }
+    let copied_type = copy value_type
+    let body_parameter = ssa.ValueId(values.length())
+    mut values.push(ssa.Value.Parameter(copy copied_type))
+    mut body_parameters.push(body_parameter)
+    mut body_mapping.insert(output, body_parameter)
+    if candidate.adds_exit_parameters {
+      let exit_parameter = ssa.ValueId(values.length())
+      mut values.push(ssa.Value.Parameter(copied_type))
+      mut added_exit_parameters.push(exit_parameter)
+      mut exit_mapping.insert(output, exit_parameter)
+    }
+  }
   extend_mapping(mut values, original_value_count, mut body_mapping)
   if candidate.adds_exit_parameters {
     extend_mapping(mut values, original_value_count, mut exit_mapping)
@@ -1543,7 +1722,21 @@ fn rotate_one_loop(function: own ssa.Function, candidate: RotatableLoop) -> Resu
       mut latch_mapping.insert(header_parameters[position], renamed)
     }
   }
+  var latch_steps: List[ssa.Step] = List.with_capacity(header_steps.length())
+  var latch_step_outputs: List[ssa.ValueId] = List.with_capacity(header_steps.length())
+  for step in header_steps {
+    let Some(cloned) = clone_header_step(mut values, original_value_count, mut latch_mapping, step) else {
+      let code = ssa.Code(own values, blocks: own opened.code.blocks)
+      return (own opened.shell).close(own code)
+    }
+    mut latch_steps.push(own cloned.step)
+    mut latch_step_outputs.push(cloned.output)
+  }
   let rotated_condition = clone_value(mut values, original_value_count, mut latch_mapping, candidate.condition)
+  var header_body_arguments = copy header_parameters
+  mut header_body_arguments.append_items(header_step_outputs)
+  var latch_body_arguments = copy renamed_back_arguments
+  mut latch_body_arguments.append_items(latch_step_outputs)
   var header_exit_arguments = copy candidate.exit_arguments
   var latch_exit_arguments: List[ssa.ValueId] = []
   for argument in candidate.exit_arguments {
@@ -1555,6 +1748,10 @@ fn rotate_one_loop(function: own ssa.Function, candidate: RotatableLoop) -> Resu
       mut header_exit_arguments.push(header_parameters[position])
       mut latch_exit_arguments.push(renamed_back_arguments[position])
     }
+  }
+  if candidate.adds_exit_parameters {
+    mut header_exit_arguments.append_items(header_step_outputs)
+    mut latch_exit_arguments.append_items(latch_step_outputs)
   }
   let keep_definition = fn(value: ssa.ValueId) { value }
   let rename_in_body = fn(value: ssa.ValueId) { body_mapping.get(value).unwrap_or(value) }
@@ -1569,7 +1766,7 @@ fn rotate_one_loop(function: own ssa.Function, candidate: RotatableLoop) -> Resu
       let terminator = build_branch(
         condition: candidate.condition,
         body_is_yes: candidate.body_is_yes,
-        body_edge: ssa.Edge(target: candidate.body, arguments: copy header_parameters),
+        body_edge: ssa.Edge(target: candidate.body, arguments: copy header_body_arguments),
         exit_edge: ssa.Edge(target: candidate.exit, arguments: copy header_exit_arguments),
       )
       ssa.Block(parameters: own block.parameters, steps: own block.steps, own terminator)
@@ -1580,17 +1777,24 @@ fn rotate_one_loop(function: own ssa.Function, candidate: RotatableLoop) -> Resu
       } else {
         own renamed.parameters
       }
+      let steps = if block_index == candidate.latch.index {
+        var combined_steps = own renamed.steps
+        mut combined_steps.append_items(latch_steps)
+        own combined_steps
+      } else {
+        own renamed.steps
+      }
       let terminator = if block_index == candidate.latch.index {
         build_branch(
           condition: rotated_condition,
           body_is_yes: candidate.body_is_yes,
-          body_edge: ssa.Edge(target: candidate.body, arguments: copy renamed_back_arguments),
+          body_edge: ssa.Edge(target: candidate.body, arguments: copy latch_body_arguments),
           exit_edge: ssa.Edge(target: candidate.exit, arguments: copy latch_exit_arguments),
         )
       } else {
         own renamed.terminator
       }
-      ssa.Block(own parameters, steps: own renamed.steps, own terminator)
+      ssa.Block(own parameters, own steps, own terminator)
     } else if block_index < block_count && in_exit_subtree[block_index] {
       let renamed = ssa.rename_block(block, rename_use: rename_in_exit, rename_definition: keep_definition)
       let parameters = if block_index == candidate.exit.index {
