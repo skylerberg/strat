@@ -408,9 +408,24 @@ With one declaration, a change to a contract invalidates proofs through
 the ordinary call dependency. The intrinsic body identifies which
 implementation the compiler supplies.
 
-Should the standard library declare these functions directly? Determine
-how to validate each declaration against the implementation and restrict
-intrinsic bodies to the operations the compiler supplies.
+Declare these functions in `standard.intrinsic`. Move their contracts
+onto the declarations. Replace the [resolver's synthetic function
+entries](type_checker/resolve.strat) for these functions with ordinary
+source declarations. Keep the [existing module restriction](type_checker/resolve/lookup.strat).
+Builtin types and bounds are a separate concern.
+
+Propose identifying each implementation by its existing [qualified
+path](standard_library/intrinsic.strat). Accept an intrinsic body only
+for a recognized function in the standard library's intrinsic module.
+Reject unknown operations and incompatible declarations before publishing
+Core. Check the arity, type relationships, passing modes and required
+effects against the implementation. Use native binding metadata where
+available. Keep the standard library as the single source of callable
+signatures.
+
+The spelling of the body still needs a decision. The module name
+`intrinsic` already occurs in imports and qualified calls. A contextual
+marker in the body position would leave those names available.
 
 ### Definitions
 
