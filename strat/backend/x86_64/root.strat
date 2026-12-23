@@ -129,31 +129,21 @@ fn use_address(
   use_plan(definitions, mut uses, mut selected, plan)
 }
 
-type Factors(multiplier: encoding.Scale, scale: encoding.Scale)
+type Factors(multiplier: encoding.Scale, shift: UInt8)
 
 fn factor_stride(stride: UInt64) -> Option[Factors] {
-  if stride % 3 == 0 && scale_of(stride / 3) is Some(scale) {
-    return Some(Factors(multiplier: encoding.Scale.Two, scale))
+  if stride == 0 {
+    return None
   }
-  if stride % 5 == 0 && scale_of(stride / 5) is Some(scale) {
-    return Some(Factors(multiplier: encoding.Scale.Four, scale))
+  let shift = integers.trailing_zeros(stride)
+  let odd = stride >> shift
+  let multiplier: encoding.Scale = match odd {
+    3 => encoding.Scale.Two
+    5 => encoding.Scale.Four
+    9 => encoding.Scale.Eight
+    _ => return None
   }
-  if stride % 9 == 0 && scale_of(stride / 9) is Some(scale) {
-    return Some(Factors(multiplier: encoding.Scale.Eight, scale))
-  }
-  None
-}
-
-fn scale_shift(scale: encoding.Scale) -> UInt8
-  ensures result < 4
-  cost time O(1)
-{
-  match scale {
-    One => 0
-    Two => 1
-    Four => 2
-    Eight => 3
-  }
+  Some(Factors(multiplier, shift: integers.try_from_integer[UInt8, UInt64](shift).ok()?))
 }
 
 fn indexed_by(
@@ -236,41 +226,40 @@ fn select_element_address(
     return Some(Unit)
   }
   let element = use_value(definitions, mut uses, mut selected, index)?
-  var scale = encoding.Scale.One
-  let scaled = if integers.count_ones(stride) == 1 {
-    let shift = integers.trailing_zeros(stride)
-    if shift <= 3 {
-      scale = match shift {
-        0 => encoding.Scale.One
-        1 => encoding.Scale.Two
-        2 => encoding.Scale.Four
-        _ => encoding.Scale.Eight
-      }
-      element
-    } else {
-      let shifted = mut uses.fresh(registers.RegisterClass.General)
-      mut selected.add(
-        Instruction.ShiftImmediate(
-          operator: encoding.Shift.ShiftLeft,
-          width: scalar.Width.Bits64,
-          value: TiedRegisters(input: element, output: shifted),
-          amount: integers.try_from_integer[UInt8, UInt64](shift - 3).ok()?,
-        ),
-      )
-      scale = encoding.Scale.Eight
-      shifted
-    }
+  var unscaled = element
+  var shift: UInt64 = 0
+  if integers.count_ones(stride) == 1 {
+    shift = integers.trailing_zeros(stride)
+  } else if factor_stride(stride) is Some(factors) {
+    let multiple = mut uses.fresh(registers.RegisterClass.General)
+    let address = indexed_by(element, element, factors.multiplier, displacement: Displacement(0))
+    mut selected.add(Instruction.LoadAddress(own address, target: multiple))
+    unscaled = multiple
+    shift = integers.from_integer[UInt64, UInt8](factors.shift)
   } else {
-    match factor_stride(stride) {
-      Some(factors) => {
-        let multiple = mut uses.fresh(registers.RegisterClass.General)
-        let address = indexed_by(element, element, factors.multiplier, displacement: Displacement(0))
-        mut selected.add(Instruction.LoadAddress(own address, target: multiple))
-        scale = factors.scale
-        multiple
-      }
-      None => multiply_by(mut uses, mut selected, element, factor: stride)
+    unscaled = multiply_by(mut uses, mut selected, element, factor: stride)
+  }
+  var scale = encoding.Scale.One
+  let scaled = if shift <= 3 {
+    scale = match shift {
+      0 => encoding.Scale.One
+      1 => encoding.Scale.Two
+      2 => encoding.Scale.Four
+      _ => encoding.Scale.Eight
     }
+    unscaled
+  } else {
+    let shifted = mut uses.fresh(registers.RegisterClass.General)
+    mut selected.add(
+      Instruction.ShiftImmediate(
+        operator: encoding.Shift.ShiftLeft,
+        width: scalar.Width.Bits64,
+        value: TiedRegisters(input: unscaled, output: shifted),
+        amount: integers.try_from_integer[UInt8, UInt64](shift - 3).ok()?,
+      ),
+    )
+    scale = encoding.Scale.Eight
+    shifted
   }
   match offset_by(Displacement(0), offset.to_unsigned_bits()) {
     Some(displacement) => mut selected.add(
@@ -3868,8 +3857,7 @@ fn select_product(
     if factor_stride(factor) is Some(factors) {
       let value = use_value(definitions, mut uses, mut selected, left)?
       let address = indexed_by(value, value, factors.multiplier, displacement: Displacement(0))
-      let shift = scale_shift(factors.scale)
-      if shift == 0 {
+      if factors.shift == 0 {
         mut selected.add(Instruction.LoadAddress(own address, target: output))
       } else {
         let scaled = general_register(mut uses)
@@ -3879,7 +3867,7 @@ fn select_product(
             operator: encoding.Shift.ShiftLeft,
             width: operation_width,
             value: TiedRegisters(input: scaled, output),
-            amount: shift,
+            amount: factors.shift,
           ),
         )
       }
@@ -7310,6 +7298,22 @@ fn select_effect(
   Some(Unit)
 }
 
+fn is_always_rematerializable(definitions: Definitions, operation: ssa.Operation) -> Bool
+  requires names_referent(definitions.header, operation)
+{
+  match operation {
+    Constant(type: Float32 | Float64, bits: 0) => true
+    VectorConstant(bits, ..) =>
+      bits == meaning.VectorBits.zero() || (bits.low == UInt64.maximum && bits.high == UInt64.maximum)
+    SlotAddress(_) => true
+    SymbolAddress(referent, offset) => match definitions.header.referent(referent) {
+      Defined(_) => offset_by(Displacement(0), offset) is Some(_)
+      Imported(_) => offset == 0
+    }
+    _ => false
+  }
+}
+
 fn select_step(
   definitions: Definitions,
   uses: mut Uses,
@@ -7324,6 +7328,7 @@ fn select_step(
   match step {
     Perform(performed) => select_effect(definitions, mut uses, mut selected, system, performed, callee_clobbers)
     Compute(output, ..) if definitions.usage(output) is Unused => Some(Unit)
+    Compute(operation, ..) if is_always_rematerializable(definitions, operation) => Some(Unit)
     Compute(output, operation) =>
       select_value(definitions, mut uses, mut selected, system, level, value: output, operation)
   }
@@ -8486,14 +8491,22 @@ fn select_value(
         target: output,
       ),
     )
-    SymbolAddress(referent, offset) => {
-      let start = general_register(mut uses)
-      mut selected.add(match definitions.header.referent(referent) {
-        Defined(symbol) =>
-          Instruction.LoadAddress(address: plain_address(AddressBase.SymbolBase(symbol)), target: start)
-        Imported(symbol) => Instruction.LoadImport(symbol: copy symbol, target: start)
-      })
-      add_constant(mut uses, mut selected, start, addend: offset, output)
+    SymbolAddress(referent, offset) => match definitions.header.referent(referent) {
+      Defined(symbol) if offset_by(Displacement(0), offset) is Some(displacement) =>
+        mut selected.add(
+          Instruction.LoadAddress(address: Address(base: AddressBase.SymbolBase(symbol), displacement), target: output),
+        )
+      Defined(symbol) => {
+        let start = general_register(mut uses)
+        mut selected.add(Instruction.LoadAddress(address: plain_address(AddressBase.SymbolBase(symbol)), target: start))
+        add_constant(mut uses, mut selected, start, addend: offset, output)
+      }
+      Imported(symbol) if offset == 0 => mut selected.add(Instruction.LoadImport(symbol: copy symbol, target: output))
+      Imported(symbol) => {
+        let start = general_register(mut uses)
+        mut selected.add(Instruction.LoadImport(symbol: copy symbol, target: start))
+        add_constant(mut uses, mut selected, start, addend: offset, output)
+      }
     }
     Unary(operator: OnInteger(operator, width), value: operand) =>
       select_integer(definitions, mut uses, mut selected, level, operator, width, operand, output)?
