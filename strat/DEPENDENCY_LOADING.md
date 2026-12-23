@@ -218,11 +218,15 @@ the instantiated callee's requirements at the call site. A [returned
 function](../integration-tests/capabilities/capability_params/returned_only_capability_parameter_not_required_at_call_site.strat)
 can require additional capabilities when invoked.
 
-What if a single callback allows two fresh capability parameters and
-neither is constrained elsewhere? A requirement for `Panic` could be
-assigned to either parameter. There is no least pair. Separate callbacks
-with distinct parameters, as in [heap operations](../standard/collections.strat),
-do not create this ambiguity.
+Each callback type may contain at most one inferred capability parameter
+in its own `uses` clause. Reject a declaration that asks the compiler to
+infer both `A` and `B` from one callback. Either could account for
+`Panic`, so there need not be a least pair of sets.
+
+Different callbacks may share a parameter or each have their own.
+The enclosing function can combine those parameters in its `uses`
+clause, as [heap operations](../standard/collections.strat) do with
+`Compare` and `Swap`.
 
 ### What one SQLite statement can do
 
