@@ -89,8 +89,21 @@ would force transitive loading. Suppose `f` calls `g` and `g` calls `h`.
 A pass checking `f` against the declared signature of `g` can load all of
 `g` without loading `h` when only the body of `g` mentions `h`.
 
-Propose a precondition on the pass for its work and the references it
-follows. The loader establishes membership for those inputs once.
+Prove membership for every ID a pass may dereference. Batch preparation
+establishes that guarantee on success. The pass requires the same
+guarantee for the same tables. For example, a pass that reads types
+has two proof obligations.
+
+1. Every required type ID is a key in the loaded type table.
+2. Every type lookup in the pass uses a required ID.
+
+The first obligation covers the rows returned by the database. The
+second connects the dependency traversal to the consumer. A complete
+response to an incomplete request satisfies only the first obligation.
+Use the existing dependency relation in both proofs. A helper that
+looks up a single type can require just `types.contains(id)`. Its
+caller proves that fact from the batch guarantee.
+
 Pass a borrowed definition directly when the caller already has it.
 Use [map indexing](../standard/map.strat) when the caller can prove
 membership. Keep optional results for lookups where absence is meaningful.
