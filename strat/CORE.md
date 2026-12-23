@@ -53,6 +53,19 @@ the table and result type. Check the kind against the declaration when
 resolving source or loading a stored reference. A declaration that
 changes kind must invalidate references to its former identity.
 
+Keep the `Definition` sum for passes that operate on any definition.
+[Lowering to MIR](mir/builder.strat) builds graphs for function bodies,
+tests, constant initializers and runtime invariants. It can return
+`NoCode` for a declaration with no executable work. [Core traversal](core/core_walk.strat),
+[body and contract hashing](compilation/mir_database.strat) and
+[decoding](workspace/root.strat) also consume the sum.
+
+A typed table stores the corresponding variant directly. A consumer
+can [widen a borrowed variant to a view of the sum](../integration-tests/inference/a_view_return_widens_a_variant_to_its_sum.strat).
+A generic pass can then match the definition without copying it or
+looking up its ID again. Keep the match exhaustive so adding a new
+definition kind requires a decision about its lowering.
+
 Distinguish kind from membership. An ID of the correct kind can be
 absent in a selective load. Require the batch to contain the references
 a pass will follow. A [map lookup](../standard/map.strat) can rely on
