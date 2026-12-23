@@ -171,8 +171,8 @@ let inline_callee_cost_limit: UInt64 = 72
 let inline_callee_block_limit: UInt64 = 20
 let inline_leaf_cost_limit: UInt64 = 128
 let inline_leaf_block_limit: UInt64 = 24
-let inline_single_caller_cost_limit: UInt64 = 256
-let inline_single_caller_block_limit: UInt64 = 64
+let inline_single_caller_cost_limit: UInt64 = 768
+let inline_single_caller_block_limit: UInt64 = 128
 let inline_constant_argument_bonus: UInt64 = 24
 let inline_constant_bonus_limit: UInt64 = 48
 let inline_slot_argument_bonus: UInt64 = 32
@@ -180,6 +180,8 @@ let inline_slot_bonus_limit: UInt64 = 64
 let inline_call_site_bonus_limit: UInt64 = inline_constant_bonus_limit + inline_slot_bonus_limit
 let inline_call_site_block_limit: UInt64 = 32
 let inline_caller_growth_limit: UInt64 = 768
+let inline_single_caller_growth_limit: UInt64 = 2048
+let inline_intra_scc_rounds: UInt64 = 2
 let parallel_chunk_size: UInt64 = 16
 
 type IndexRange(start: UInt64, end: UInt64)
@@ -281,8 +283,10 @@ type OfferedCallee(
   cost: UInt64,
   blocks: UInt64,
   is_leaf: Bool,
-  caller_count: UInt64,
+  is_single_caller: Bool,
 )
+
+type InlinedBody(body: emission.Body, added_cost: UInt64, did_inline: Bool)
 
 fn call_site_bonus(site: emission.CallSite) -> UInt64
   ensures result <= inline_call_site_bonus_limit
@@ -296,7 +300,7 @@ fn accepts_inline_cost(
   cost: UInt64,
   blocks: UInt64,
   is_leaf: Bool,
-  caller_count: UInt64,
+  is_single_caller: Bool,
   bonus: UInt64,
 ) -> Bool
   requires bonus <= inline_call_site_bonus_limit
@@ -309,7 +313,7 @@ fn accepts_inline_cost(
   if is_leaf && cost <= inline_leaf_cost_limit + bonus && blocks <= leaf_blocks {
     return true
   }
-  caller_count == 1
+  is_single_caller
     && cost <= inline_single_caller_cost_limit + bonus
     && blocks <= inline_single_caller_block_limit
 }
@@ -318,7 +322,7 @@ fn offer_callee(
   function_symbol: symbol.Symbol,
   draft: ssa.Draft,
   fallback: own emission.Body,
-  caller_count: UInt64,
+  is_single_caller: Bool,
 ) -> Option[OfferedCallee] {
   if emission.draft_calls_symbol(draft, function_symbol) {
     return None
@@ -328,7 +332,7 @@ fn offer_callee(
     return None
   }
   let draft_is_leaf = !emission.draft_has_calls(draft)
-  if !accepts_inline_cost(draft_cost, draft_blocks, draft_is_leaf, caller_count, bonus: inline_call_site_bonus_limit) {
+  if !accepts_inline_cost(draft_cost, draft_blocks, draft_is_leaf, is_single_caller, bonus: inline_call_site_bonus_limit) {
     return None
   }
   let body = match emission.unthread(draft) {
@@ -343,20 +347,22 @@ fn offer_callee(
   }
   let blocks = body.block_count()
   let is_leaf = !body.has_calls()
-  if !accepts_inline_cost(cost, blocks, is_leaf, caller_count, bonus: inline_call_site_bonus_limit) {
+  if !accepts_inline_cost(cost, blocks, is_leaf, is_single_caller, bonus: inline_call_site_bonus_limit) {
     return None
   }
-  Some(OfferedCallee(own body, cost, blocks, is_leaf, caller_count))
+  Some(OfferedCallee(own body, cost, blocks, is_leaf, is_single_caller))
 }
 
 fn inline_body(
   body: own emission.Body,
   offers: Map[symbol.Symbol, view emission.Body],
   offered: Map[symbol.Symbol, OfferedCallee],
-) -> emission.Body {
+  initial_added_cost: UInt64,
+) -> InlinedBody {
   let caller_symbol = body.function().symbol
-  var added_cost: UInt64 = 0
-  emission.inline(own body, offers, accepts: fn(callee, site) modifies added_cost {
+  var added_cost = initial_added_cost
+  var did_inline = false
+  let inlined = emission.inline(own body, offers, accepts: fn(callee, site) modifies added_cost, did_inline {
     let callee_symbol = callee.function().symbol
     if callee_symbol == caller_symbol {
       return false
@@ -365,18 +371,25 @@ fn inline_body(
       return false
     }
     let bonus = call_site_bonus(site)
-    if !accepts_inline_cost(candidate.cost, candidate.blocks, candidate.is_leaf, candidate.caller_count, bonus) {
+    if !accepts_inline_cost(candidate.cost, candidate.blocks, candidate.is_leaf, candidate.is_single_caller, bonus) {
       return false
     }
     let Some(next) = integers.checked_add(added_cost, candidate.cost) else {
       return false
     }
-    if next > inline_caller_growth_limit {
+    let growth_limit = if candidate.is_single_caller {
+      inline_single_caller_growth_limit
+    } else {
+      inline_caller_growth_limit
+    }
+    if next > growth_limit {
       return false
     }
     added_cost = next
+    did_inline = true
     true
   })
+  InlinedBody(body: own inlined, added_cost, did_inline)
 }
 
 fn append_data(
@@ -523,6 +536,7 @@ type LoweredEntry(
   owned: List[object.Fragment],
   shared: List[object.Fragment],
   sites: List[PartSites],
+  address_taken: List[symbol.Symbol],
 )
 
 type LoweredEntryMetadata(
@@ -537,6 +551,7 @@ type OptimizedCode(
   function_symbol: symbol.Symbol,
   function: ssa.Function,
   offered: Option[OfferedCallee],
+  added_cost: UInt64,
 )
 
 type OptimizedFunction(
@@ -573,7 +588,16 @@ fn lower_entry_for_release(
       var owned: List[object.Fragment] = []
       var shared: List[object.Fragment] = []
       var sites: List[PartSites] = []
+      var address_taken: List[symbol.Symbol] = []
+      for datum in described.data {
+        if datum.content is Code(_) {
+          mut address_taken.push(datum.symbol)
+        }
+      }
       for (part, name: part_name) in name_parts(name, graph.list_parts()) {
+        if part is Lambda(_) || part is Task(..) {
+          mut address_taken.push(lowering.part_symbol(function, part))
+        }
         let lowered_part = lowering.lower_part(types, described.data, graph, function, part, target.system())
         let (body, texts, positions) = match own lowered_part {
           Ok(accepted) => own accepted
@@ -586,7 +610,7 @@ fn lower_entry_for_release(
         }
         mut sites.push(PartSites(part: lowering.part_symbol(function, part), nodes: own positions))
       }
-      LoweredEntry(own codes, own owned, own shared, own sites)
+      LoweredEntry(own codes, own owned, own shared, own sites, own address_taken)
     }
     Routine(routine) => match lowering.lower_routine(types, routine) {
       Ok(body) => LoweredEntry(
@@ -594,6 +618,7 @@ fn lower_entry_for_release(
         owned: [],
         shared: [],
         sites: [],
+        address_taken: [],
       )
       Err(error) => Panic.crash("compiler bug: ${name} cannot be lowered: ${json.encode(error)}")
     }
@@ -601,7 +626,7 @@ fn lower_entry_for_release(
       var owned: List[object.Fragment] = []
       var shared: List[object.Fragment] = []
       append_data(mut owned, mut shared, function, name, render_data_entry(types, function, name, entry))
-      LoweredEntry(codes: [], own owned, own shared, sites: [])
+      LoweredEntry(codes: [], own owned, own shared, sites: [], address_taken: [])
     }
   }
 }
@@ -679,23 +704,24 @@ fn group_release_levels(codes: List[LoweredCode]) -> List[List[UInt64]] {
   own levels
 }
 
-fn count_callers(codes: List[LoweredCode]) -> Map[symbol.Symbol, UInt64]
-  uses Panic
-{
-  var caller_counts: Map[symbol.Symbol, UInt64] = Map.with_capacity(codes.length())
+fn find_single_caller_symbols(
+  codes: List[LoweredCode],
+  address_taken: Set[symbol.Symbol],
+) -> Set[symbol.Symbol] {
+  var single_caller: Set[symbol.Symbol] = []
+  var multiple_callers: Set[symbol.Symbol] = []
   for code in codes {
     for callee_symbol in code.body.callees() {
-      let updated = match caller_counts.get(callee_symbol) {
-        Some(count) => match integers.checked_add(count, 1) {
-          Some(next) => next
-          None => Panic.crash("compiler bug: caller count overflowed while counting release inlining callers")
-        }
-        None => 1
+      if address_taken.contains(callee_symbol) || multiple_callers.contains(callee_symbol) {
+        continue
       }
-      mut caller_counts.insert(callee_symbol, updated)
+      if !mut single_caller.insert_new(callee_symbol) {
+        mut single_caller.remove(callee_symbol)
+        mut multiple_callers.insert(callee_symbol)
+      }
     }
   }
-  own caller_counts
+  own single_caller
 }
 
 fn collect_draft_references(draft: ssa.Draft, references: mut List[symbol.Symbol]) {
@@ -760,7 +786,8 @@ fn optimize_inlined_code(
   name: String,
   function_symbol: symbol.Symbol,
   inlined: own emission.Body,
-  caller_count: UInt64,
+  added_cost: UInt64,
+  is_single_caller: Bool,
   may_offer: Bool,
 ) -> OptimizedCode
   uses Panic
@@ -768,10 +795,10 @@ fn optimize_inlined_code(
   let fallback = if may_offer { Some(copy inlined) } else { None }
   let optimized = build.optimize_body(name, own inlined, is_release: true)
   let offered = match own fallback {
-    Some(previous) => offer_callee(function_symbol, optimized.draft(), own previous, caller_count)
+    Some(previous) => offer_callee(function_symbol, optimized.draft(), own previous, is_single_caller)
     None => None
   }
-  OptimizedCode(index: code_index, function_symbol, function: own optimized, own offered)
+  OptimizedCode(index: code_index, function_symbol, function: own optimized, own offered, added_cost)
 }
 
 fn list_intra_level_callers(
@@ -800,14 +827,16 @@ fn list_intra_level_callers(
 fn optimize_release_codes(
   all_codes: own List[LoweredCode],
   levels: List[List[UInt64]],
+  address_taken: Set[symbol.Symbol],
   initial_offers: own Map[symbol.Symbol, OfferedCallee],
   worker_count: UInt64,
 ) -> List[OptimizedFunction]
   uses Panic, RunForever, Tasks
 {
-  let caller_counts = count_callers(all_codes)
+  let single_caller_symbols = find_single_caller_symbols(all_codes, address_taken)
   var offer_bodies = own initial_offers
   var optimized_slots: List[Option[ssa.Function]] = List.filled(None, count: all_codes.length())
+  var added_costs: List[UInt64] = List.filled(0, count: all_codes.length())
   for level_index in 0..levels.length() {
     let has_next_level = level_index + 1 < levels.length()
     let has_intra_level_peers = levels[level_index].length() > 1
@@ -822,33 +851,46 @@ fn optimize_release_codes(
           Panic.crash("compiler bug: release level referenced an unknown lowered body")
         }
         let function_symbol = code.body.function().symbol
-        let caller_count = match caller_counts.get(function_symbol) {
-          Some(count) => count
-          None => 0
-        }
-        let inlined = inline_body(copy code.body, offers, offer_bodies)
-        optimize_inlined_code(code_index, code.name, function_symbol, own inlined, caller_count, may_offer)
+        let is_single_caller = single_caller_symbols.contains(function_symbol)
+        let inlined = inline_body(copy code.body, offers, offer_bodies, initial_added_cost: 0)
+        optimize_inlined_code(
+          code_index,
+          code.name,
+          function_symbol,
+          own inlined.body,
+          inlined.added_cost,
+          is_single_caller,
+          may_offer,
+        )
       })
     }
     var level_offer_symbols: Set[symbol.Symbol] = []
     for result in own level_results {
-      if result.index >= optimized_slots.length() {
+      if result.index >= optimized_slots.length() || result.index >= added_costs.length() {
         Panic.crash("compiler bug: release optimization produced an out-of-range code index")
       }
       optimized_slots[result.index] = Some(own result.function)
+      added_costs[result.index] = result.added_cost
       if own result.offered is Some(offered_callee) {
         mut level_offer_symbols.insert(result.function_symbol)
         mut offer_bodies.insert(result.function_symbol, own offered_callee)
       }
     }
     if has_intra_level_peers && !level_offer_symbols.is_empty() {
-      let intra_level_callers = list_intra_level_callers(
-        levels[level_index],
-        all_codes,
-        optimized_slots,
-        level_offer_symbols,
-      )
-      if !intra_level_callers.is_empty() {
+      for round in 0..inline_intra_scc_rounds {
+        if level_offer_symbols.is_empty() {
+          break
+        }
+        let intra_level_callers = list_intra_level_callers(
+          levels[level_index],
+          all_codes,
+          optimized_slots,
+          level_offer_symbols,
+        )
+        if intra_level_callers.is_empty() {
+          break
+        }
+        let keep_offers = has_next_level || round + 1 < inline_intra_scc_rounds
         let reinline_results = {
           var level_offers: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(level_offer_symbols.length())
           var all_offers: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(offer_bodies.length())
@@ -868,36 +910,58 @@ fn optimize_release_codes(
             let Some(previous_optimized) = slot else {
               Panic.crash("compiler bug: release intra-SCC pass missed an optimized body")
             }
+            let Some(previous_added_cost) = added_costs.get(code_index) else {
+              Panic.crash("compiler bug: release intra-SCC pass referenced an out-of-range cost index")
+            }
             let function_symbol = code.body.function().symbol
-            let caller_count = match caller_counts.get(function_symbol) {
-              Some(count) => count
-              None => 0
-            }
+            let is_single_caller = single_caller_symbols.contains(function_symbol)
             let re_inlined = match emission.unthread(previous_optimized.draft()) {
-              Some(compact) => inline_body(own compact, level_offers, offer_bodies)
-              None => inline_body(copy code.body, all_offers, offer_bodies)
+              Some(compact) => inline_body(own compact, level_offers, offer_bodies, initial_added_cost: previous_added_cost)
+              None => inline_body(copy code.body, all_offers, offer_bodies, initial_added_cost: 0)
             }
-            optimize_inlined_code(
-              code_index,
-              code.name,
-              function_symbol,
-              own re_inlined,
-              caller_count,
-              may_offer: has_next_level,
-            )
+            if !re_inlined.did_inline {
+              Option[OptimizedCode].None
+            } else {
+              Some(
+                optimize_inlined_code(
+                  code_index,
+                  code.name,
+                  function_symbol,
+                  own re_inlined.body,
+                  re_inlined.added_cost,
+                  is_single_caller,
+                  may_offer: keep_offers,
+                ),
+              )
+            }
           })
         }
-        for result in own reinline_results {
-          if result.index >= optimized_slots.length() {
+        var any_inlined = false
+        for maybe_result in own reinline_results {
+          let Some(result) = own maybe_result else {
+            continue
+          }
+          any_inlined = true
+          if result.index >= optimized_slots.length() || result.index >= added_costs.length() {
             Panic.crash("compiler bug: release optimization produced an out-of-range code index")
           }
           optimized_slots[result.index] = Some(own result.function)
-          if has_next_level {
+          added_costs[result.index] = result.added_cost
+          if keep_offers {
             match own result.offered {
-              Some(offered_callee) => mut offer_bodies.insert(result.function_symbol, own offered_callee)
-              None => mut offer_bodies.remove(result.function_symbol)
+              Some(offered_callee) => {
+                mut level_offer_symbols.insert(result.function_symbol)
+                mut offer_bodies.insert(result.function_symbol, own offered_callee)
+              }
+              None => {
+                mut level_offer_symbols.remove(result.function_symbol)
+                mut offer_bodies.remove(result.function_symbol)
+              }
             }
           }
+        }
+        if !any_inlined {
+          break
         }
       }
     }
@@ -1014,7 +1078,7 @@ fn compile_release_batch(
   for function_symbol, body in build.lower_runtime_bodies(target, goal.describe_build()) {
     let optimized = build.optimize_body(ssa.print_symbol(function_symbol), copy body, is_release: true)
     collect_draft_references(optimized.draft(), mut root_symbols)
-    if offer_callee(function_symbol, optimized.draft(), copy body, caller_count: 0) is Some(offered) {
+    if offer_callee(function_symbol, optimized.draft(), copy body, is_single_caller: false) is Some(offered) {
       mut offer_bodies.insert(function_symbol, own offered)
     }
   }
@@ -1023,17 +1087,30 @@ fn compile_release_batch(
   })
   var all_codes: List[LoweredCode] = []
   var metadata: List[LoweredEntryMetadata] = List.with_capacity(lowered.length())
+  var address_taken: Set[symbol.Symbol] = []
   for entry in own lowered {
     let code_count = entry.codes.length()
     collect_fragment_references(entry.owned, mut root_symbols)
     collect_fragment_references(entry.shared, mut root_symbols)
+    for escaped_symbol in own entry.address_taken {
+      mut address_taken.insert(escaped_symbol)
+    }
     mut all_codes.append(own entry.codes)
     mut metadata.push(
       LoweredEntryMetadata(code_count, owned: own entry.owned, shared: own entry.shared, sites: own entry.sites),
     )
   }
+  for root_symbol in root_symbols {
+    mut address_taken.insert(root_symbol)
+  }
   let levels = group_release_levels(all_codes)
-  let optimized_codes = optimize_release_codes(own all_codes, levels, initial_offers: own offer_bodies, worker_count)
+  let optimized_codes = optimize_release_codes(
+    own all_codes,
+    levels,
+    address_taken,
+    initial_offers: own offer_bodies,
+    worker_count,
+  )
   let is_live = mark_live_codes(optimized_codes, root_symbols)
   var compiled_fragments: List[Option[object.Fragment]] = List.filled(None, count: optimized_codes.length())
   var known_clobbers: Map[symbol.Symbol, UInt64] = Map.with_capacity(optimized_codes.length())
