@@ -172,17 +172,31 @@ type from values only when no exact binding exists. For example, suppose
 `Positive`. An `Int64` argument requires proof that it is positive,
 whichever argument appears first.
 
-### Expected results
+### Type constraints
 
-[Direct calls](type_checker/infer.strat) currently use the expected result
-before checking arguments. A [decoder](../integration-tests/inference/a_decoder_infers_its_type_argument_from_the_result_type.strat)
-can rely on that context to determine a type absent from its inputs.
+| Source | Requirement |
+|---|---|
+| Exact binding | `T` equals the supplied type. |
+| Value argument | The argument is assignable to `T`. |
+| Expected result | `T` is assignable to the expected type. |
 
-Should an expected result impose a compatibility constraint? For a call
-taking `List[T]` and returning `T`, a `List[Positive]` fixes `T` to
-`Positive`. An enclosing `Int64` annotation could then widen the result
-at the call site. The expected result could still determine `T` when the
-inputs leave it unknown.
+Argument and result constraints use the same assignability relation
+with opposite positions for `T`. Keep equality distinct. A conversion
+that requires proof does not establish type equality.
+
+For a call taking `List[T]` and returning `T`, a `List[Positive]` fixes
+`T` to `Positive`. An enclosing `Int64` annotation widens the result
+at the call site. The expected result can determine `T` when the inputs
+leave it unknown, as in [decoding a record](../integration-tests/inference/a_decoder_infers_its_type_argument_from_the_result_type.strat).
+
+### Callback parameters
+
+Suppose a call requires a callback of type `fn(Positive) -> Int64`.
+Can the caller supply a function of type `fn(Int64) -> Positive`?
+Contravariance checks that the supplied function accepts every input
+the caller can pass. Covariance checks that its result fits the expected
+result. Mutable parameters still require equality. Which conversions
+can occur without changing the calling convention?
 
 ### What one SQLite statement can do
 
