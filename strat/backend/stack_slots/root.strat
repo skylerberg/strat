@@ -1,7 +1,8 @@
 use backend.ssa
 use standard.ordering
+use standard.specification
 
-type Position =
+public type Position =
   | Entry
   | Step(index: UInt64)
   | Exit
@@ -406,4 +407,541 @@ public fn place_slots(draft: ssa.Draft) -> Option[Placement]
     }
   }
   Some(Placement(own offsets, bytes))
+}
+
+public type PlacementIssue =
+  | WrongSlotCount(expected: UInt64, actual: UInt64)
+  | Misaligned(slot: ssa.SlotId, offset: UInt64, alignment: UInt64)
+  | OutOfBounds(slot: ssa.SlotId, offset: UInt64, bytes: UInt64, total: UInt64)
+  | Overlap(
+    first: ssa.SlotId,
+    second: ssa.SlotId,
+    block: ssa.BlockId,
+    position: Position,
+    first_offset: UInt64,
+    first_bytes: UInt64,
+    second_offset: UInt64,
+    second_bytes: UInt64,
+  )
+
+fn describe_position(position: Position) -> String {
+  match position {
+    Entry => "entry"
+    Step(index) => "step ${index}"
+    Exit => "exit"
+  }
+}
+
+public fn PlacementIssue.describe(self) -> String {
+  match self {
+    WrongSlotCount(expected, actual) => "expected ${expected} slot offsets, got ${actual}"
+    Misaligned(slot, offset, alignment) => "slot s${slot.index} at ${offset} is not aligned to ${alignment}"
+    OutOfBounds(slot, offset, bytes, total) => "slot s${slot.index} at ${offset}..+${bytes} exceeds frame size ${total}"
+    Overlap(first, second, block, position, first_offset, first_bytes, second_offset, second_bytes) =>
+      "slots s${first.index} (${first_offset}..+${first_bytes}) and s${second.index} (${second_offset}..+${second_bytes}) overlap at b${block.index} ${describe_position(position)}"
+  }
+}
+
+type SlotRange(slot: UInt64, offset: UInt64, end: UInt64)
+  invariant offset <= end
+
+type ActiveSlots(owners: Map[UInt64, Set[UInt64]], ranges: List[SlotRange])
+
+fn ActiveSlots.empty() -> ActiveSlots {
+  ActiveSlots(owners: [:], ranges: [])
+}
+
+fn find_offset_index(ranges: List[SlotRange], offset: UInt64) -> UInt64
+  ensures result <= ranges.length()
+{
+  var low: UInt64 = 0
+  var high: UInt64 = ranges.length()
+  while low < high
+    invariant low <= high && high <= ranges.length()
+    decreases high - low
+  {
+    let middle = low + (high - low) / 2
+    if ranges[middle].offset < offset {
+      low = middle + 1
+    } else {
+      high = middle
+    }
+  }
+  low
+}
+
+fn ActiveSlots.enter(
+  mut self,
+  slot: UInt64,
+  owner: UInt64,
+  offset: UInt64,
+  end: UInt64,
+  block: UInt64,
+  position: Position,
+) -> Result[Unit, PlacementIssue]
+  requires offset <= end
+{
+  if offset == end {
+    return Ok(Unit)
+  }
+  if mut self.owners.get_mut(slot) is Some(holders) {
+    mut holders.insert(owner)
+    return Ok(Unit)
+  }
+  let index = find_offset_index(self.ranges, offset)
+  if index > 0 && self.ranges[index - 1].end > offset {
+    let previous = self.ranges[index - 1]
+    return Err(
+      PlacementIssue.Overlap(
+        first: ssa.SlotId(previous.slot),
+        second: ssa.SlotId(slot),
+        block: ssa.BlockId(block),
+        position,
+        first_offset: previous.offset,
+        first_bytes: previous.end - previous.offset,
+        second_offset: offset,
+        second_bytes: end - offset,
+      ),
+    )
+  }
+  if index < self.ranges.length() && end > self.ranges[index].offset {
+    let next = self.ranges[index]
+    return Err(
+      PlacementIssue.Overlap(
+        first: ssa.SlotId(slot),
+        second: ssa.SlotId(next.slot),
+        block: ssa.BlockId(block),
+        position,
+        first_offset: offset,
+        first_bytes: end - offset,
+        second_offset: next.offset,
+        second_bytes: next.end - next.offset,
+      ),
+    )
+  }
+  var holders: Set[UInt64] = []
+  mut holders.insert(owner)
+  mut self.owners.insert(slot, own holders)
+  mut self.ranges.insert_at(position: index, item: SlotRange(slot, offset, end))
+  Ok(Unit)
+}
+
+fn ActiveSlots.leave(mut self, slot: UInt64, owner: UInt64, offset: UInt64, end: UInt64)
+  requires offset <= end
+{
+  if offset == end {
+    return
+  }
+  var is_empty = false
+  if mut self.owners.get_mut(slot) is Some(holders) {
+    mut holders.remove(owner)
+    is_empty = holders.is_empty()
+  } else {
+    return
+  }
+  if !is_empty {
+    return
+  }
+  mut self.owners.remove(slot)
+  let index = find_offset_index(self.ranges, offset)
+  if index < self.ranges.length() && self.ranges[index].slot == slot {
+    let _ = mut self.ranges.remove_at(index)
+  }
+}
+
+type TrackedValue(slots: List[UInt64], def_block: UInt64, def_position: Position, uses: List[Point])
+
+type TrackedValues(by_value: Map[ssa.ValueId, UInt64], entries: List[TrackedValue])
+
+fn list_region_slots(draft: ssa.Draft) -> List[List[UInt64]] {
+  let slot_count = draft.header.slots.length()
+  var region_slots: List[List[UInt64]] = List.with_capacity(draft.regions.length())
+  for region in draft.regions {
+    var slots: List[UInt64] = []
+    for place in region.places {
+      if place.slot() is Some(slot)
+        && slot.index < slot_count
+        && draft.header.slots[slot.index].bytes > 0
+        && !slots.contains(slot.index)
+      {
+        mut slots.push(slot.index)
+      }
+    }
+    mut region_slots.push(own slots)
+  }
+  own region_slots
+}
+
+fn TrackedValues.register(
+  mut self,
+  draft: ssa.Draft,
+  region_slots: List[List[UInt64]],
+  value: ssa.ValueId,
+  block: UInt64,
+  position: Position,
+) -> Option[UInt64] {
+  let region = ssa.find_region(draft.values, value)?
+  let slots = region_slots.get(region.index)?
+  if slots.is_empty() {
+    return None
+  }
+  if self.by_value.get(value) is Some(existing) {
+    return Some(existing)
+  }
+  let tracked = self.entries.length()
+  mut self.by_value.insert(value, tracked)
+  mut self.entries.push(TrackedValue(slots: copy slots, def_block: block, def_position: position, uses: []))
+  Some(tracked)
+}
+
+type IncomingEdge(source_block: UInt64, argument: UInt64)
+
+type ActiveContents(live: Set[UInt64], slots: ActiveSlots)
+
+fn ActiveContents.empty() -> ActiveContents {
+  ActiveContents(live: [], slots: ActiveSlots.empty())
+}
+
+fn ActiveContents.activate(
+  mut self,
+  tracked_values: TrackedValues,
+  placement: Placement,
+  slots: List[ssa.Slot],
+  tracked: UInt64,
+  block: UInt64,
+  position: Position,
+) -> Result[Unit, PlacementIssue]
+  requires placement.offsets.length() == slots.length()
+  requires forall i in 0..slots.length() =>
+    placement.offsets[i] <= placement.bytes && slots[i].bytes <= placement.bytes - placement.offsets[i]
+{
+  if !mut self.live.insert_new(tracked) {
+    return Ok(Unit)
+  }
+  if tracked < tracked_values.entries.length() {
+    for slot in tracked_values.entries[tracked].slots {
+      if slot < placement.offsets.length() {
+        let offset = placement.offsets[slot]
+        let end = offset + slots[slot].bytes
+        mut self.slots.enter(slot, owner: tracked, offset, end, block, position)?
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn ActiveContents.deactivate(
+  mut self,
+  tracked_values: TrackedValues,
+  placement: Placement,
+  slots: List[ssa.Slot],
+  tracked: UInt64,
+)
+  requires placement.offsets.length() == slots.length()
+  requires forall i in 0..slots.length() =>
+    placement.offsets[i] <= placement.bytes && slots[i].bytes <= placement.bytes - placement.offsets[i]
+{
+  if !self.live.contains(tracked) {
+    return
+  }
+  mut self.live.remove(tracked)
+  if tracked < tracked_values.entries.length() {
+    for slot in tracked_values.entries[tracked].slots {
+      if slot < placement.offsets.length() {
+        let offset = placement.offsets[slot]
+        let end = offset + slots[slot].bytes
+        mut self.slots.leave(slot, owner: tracked, offset, end)
+      }
+    }
+  }
+}
+
+fn check_placement_bounds(draft: ssa.Draft, placement: Placement) -> Result[Unit, PlacementIssue]
+  ensures result is Ok(_) ==>
+    placement.offsets.length() == draft.header.slots.length()
+      && (forall i in 0..draft.header.slots.length() =>
+        placement.offsets[i] <= placement.bytes
+          && draft.header.slots[i].bytes <= placement.bytes - placement.offsets[i])
+{
+  let slot_count = draft.header.slots.length()
+  if placement.offsets.length() != slot_count {
+    return Err(PlacementIssue.WrongSlotCount(expected: slot_count, actual: placement.offsets.length()))
+  }
+  for index in 0..slot_count
+    invariant forall i in 0..index =>
+      placement.offsets[i] <= placement.bytes
+        && draft.header.slots[i].bytes <= placement.bytes - placement.offsets[i]
+  {
+    let slot = draft.header.slots[index]
+    let offset = placement.offsets[index]
+    if offset % slot.alignment != 0 {
+      return Err(PlacementIssue.Misaligned(slot: ssa.SlotId(index), offset, alignment: slot.alignment))
+    }
+    if offset > placement.bytes || slot.bytes > placement.bytes - offset {
+      return Err(PlacementIssue.OutOfBounds(slot: ssa.SlotId(index), offset, bytes: slot.bytes, total: placement.bytes))
+    }
+  }
+  Ok(Unit)
+}
+
+transparent proof fn count_unreached(flags: Sequence[Bool]) -> Integer {
+  flags.sum(fn(flag) {
+    if flag { 0 } else { 1 }
+  })
+}
+
+transparent proof fn count_unseen_epoch(marks: Sequence[UInt64], epoch: UInt64) -> Integer {
+  marks.sum(fn(mark) {
+    if mark == epoch { 0 } else { 1 }
+  })
+}
+
+public fn verify_placement(draft: ssa.Draft, placement: Placement) -> Result[Unit, PlacementIssue] {
+  check_placement_bounds(draft, placement)?
+  let block_count = draft.blocks.length()
+  let region_slots = list_region_slots(draft)
+  var tracked_values = TrackedValues(by_value: [:], entries: [])
+  for block_index, block in draft.blocks.enumerate() {
+    for parameter in block.parameters {
+      let _ = mut tracked_values.register(
+        draft,
+        region_slots,
+        value: parameter,
+        block: block_index,
+        position: Position.Entry,
+      )
+    }
+    for step_index, step in block.steps.enumerate() {
+      let position = Position.Step(step_index)
+      for definition in step.definitions() {
+        let _ = mut tracked_values.register(draft, region_slots, value: definition, block: block_index, position)
+      }
+    }
+  }
+  let tracked_count = tracked_values.entries.length()
+  if tracked_count == 0 {
+    return Ok(Unit)
+  }
+  var terminator_uses: List[List[UInt64]] = List.filled([], count: block_count)
+  var reached_values: List[Bool] = List.filled(false, count: tracked_count)
+  var pending_values: List[UInt64] = []
+  for block_index, block in draft.blocks.enumerate()
+    invariant terminator_uses.length() == block_count
+    invariant reached_values.length() == tracked_count
+    invariant tracked_values.entries.length() == tracked_count
+  {
+    for step_index, step in block.steps.enumerate()
+      invariant reached_values.length() == tracked_count
+      invariant tracked_values.entries.length() == tracked_count
+    {
+      if !accesses_memory(step) {
+        continue
+      }
+      let point = Point(block: block_index, position: Position.Step(step_index))
+      for definition in step.definitions()
+        invariant reached_values.length() == tracked_count
+        invariant tracked_values.entries.length() == tracked_count
+      {
+        if tracked_values.by_value.get(definition) is Some(tracked) && tracked < tracked_count {
+          mut tracked_values.entries[tracked].uses.push(copy point)
+          if !reached_values[tracked] {
+            reached_values[tracked] = true
+            mut pending_values.push(tracked)
+          }
+        }
+      }
+      for input in step.input_contents()
+        invariant reached_values.length() == tracked_count
+        invariant tracked_values.entries.length() == tracked_count
+      {
+        if tracked_values.by_value.get(input) is Some(tracked) && tracked < tracked_count {
+          mut tracked_values.entries[tracked].uses.push(copy point)
+          if !reached_values[tracked] {
+            reached_values[tracked] = true
+            mut pending_values.push(tracked)
+          }
+        }
+      }
+    }
+    let exit_point = Point(block: block_index, position: Position.Exit)
+    for input in block.terminator.input_contents()
+      invariant terminator_uses.length() == block_count
+      invariant reached_values.length() == tracked_count
+      invariant tracked_values.entries.length() == tracked_count
+    {
+      if tracked_values.by_value.get(input) is Some(tracked) && tracked < tracked_count {
+        mut terminator_uses[block_index].push(tracked)
+        mut tracked_values.entries[tracked].uses.push(copy exit_point)
+        if !reached_values[tracked] {
+          reached_values[tracked] = true
+          mut pending_values.push(tracked)
+        }
+      }
+    }
+  }
+  var incoming: Map[UInt64, List[IncomingEdge]] = [:]
+  for block_index, block in draft.blocks.enumerate() {
+    for edge in block.terminator.edges() {
+      if draft.blocks.get(edge.target.index) is Some(target) {
+        for position, argument in edge.arguments.enumerate() {
+          if target.parameters.get(position) is Some(parameter)
+            && tracked_values.by_value.get(parameter) is Some(tracked_parameter)
+            && tracked_values.by_value.get(argument) is Some(tracked_argument)
+          {
+            mut incoming
+              .get_or_insert(tracked_parameter, default: [])
+              .push(IncomingEdge(source_block: block_index, argument: tracked_argument))
+          }
+        }
+      }
+    }
+  }
+  while mut pending_values.try_pop() is Some(tracked_parameter)
+    invariant terminator_uses.length() == block_count
+    invariant reached_values.length() == tracked_count
+    invariant tracked_values.entries.length() == tracked_count
+    decreases count_unreached(reached_values.model()) + pending_values.length()
+  {
+    proof {
+      specification.sum_is_at_least_zero(reached_values.model(), measure: fn(flag) {
+        if flag { 0 } else { 1 }
+      })
+    }
+    proof let remaining_values = count_unreached(reached_values.model()) + pending_values.length()
+    if incoming.get(tracked_parameter) is Some(edges) {
+      for edge in edges
+        invariant terminator_uses.length() == block_count
+        invariant reached_values.length() == tracked_count
+        invariant tracked_values.entries.length() == tracked_count
+        invariant count_unreached(reached_values.model()) + pending_values.length() == remaining_values
+      {
+        if edge.source_block < block_count && edge.argument < tracked_count {
+          mut terminator_uses[edge.source_block].push(edge.argument)
+          mut tracked_values.entries[edge.argument].uses.push(Point(block: edge.source_block, position: Position.Exit))
+          if !reached_values[edge.argument] {
+            reached_values[edge.argument] = true
+            mut pending_values.push(edge.argument)
+          }
+        }
+      }
+    }
+  }
+  let predecessors = ssa.map_predecessors(draft.blocks)
+  var live_out: List[List[UInt64]] = List.filled([], count: block_count)
+  var seen_in: List[UInt64] = List.filled(0, count: block_count)
+  var seen_out: List[UInt64] = List.filled(0, count: block_count)
+  var pending_blocks: List[UInt64] = []
+  for tracked in 0..tracked_count
+    invariant live_out.length() == block_count
+    invariant seen_in.length() == block_count && seen_out.length() == block_count
+    invariant tracked_values.entries.length() == tracked_count
+  {
+    let epoch = tracked + 1
+    let def_block = tracked_values.entries[tracked].def_block
+    let def_position = tracked_values.entries[tracked].def_position
+    for used in tracked_values.entries[tracked].uses
+      invariant seen_in.length() == block_count
+    {
+      let is_local = used.block == def_block && used.position >= def_position
+      if !is_local && used.block < block_count && seen_in[used.block] != epoch {
+        seen_in[used.block] = epoch
+        mut pending_blocks.push(used.block)
+      }
+    }
+    while mut pending_blocks.try_pop() is Some(block_index)
+      invariant live_out.length() == block_count
+      invariant seen_in.length() == block_count && seen_out.length() == block_count
+      decreases count_unseen_epoch(seen_in.model(), epoch) + pending_blocks.length()
+    {
+      proof {
+        specification.sum_is_at_least_zero(seen_in.model(), measure: fn(mark) {
+          if mark == epoch { 0 } else { 1 }
+        })
+      }
+      proof let remaining_blocks = count_unseen_epoch(seen_in.model(), epoch) + pending_blocks.length()
+      if predecessors.get(ssa.BlockId(block_index)) is Some(sources) {
+        for source in sources
+          invariant live_out.length() == block_count
+          invariant seen_in.length() == block_count && seen_out.length() == block_count
+          invariant count_unseen_epoch(seen_in.model(), epoch) + pending_blocks.length() == remaining_blocks
+        {
+          if source.index < block_count && seen_out[source.index] != epoch {
+            seen_out[source.index] = epoch
+            mut live_out[source.index].push(tracked)
+            if source.index != def_block && seen_in[source.index] != epoch {
+              seen_in[source.index] = epoch
+              mut pending_blocks.push(source.index)
+            }
+          }
+        }
+      }
+    }
+  }
+  for block_index, block in draft.blocks.enumerate() {
+    var active = ActiveContents.empty()
+    if block_index < block_count {
+      for tracked in live_out[block_index] {
+        mut active.activate(
+          tracked_values,
+          placement,
+          slots: draft.header.slots,
+          tracked,
+          block: block_index,
+          position: Position.Exit,
+        )?
+      }
+      for tracked in terminator_uses[block_index] {
+        mut active.activate(
+          tracked_values,
+          placement,
+          slots: draft.header.slots,
+          tracked,
+          block: block_index,
+          position: Position.Exit,
+        )?
+      }
+    }
+    var remaining = block.steps.length()
+    while remaining > 0
+      invariant remaining <= block.steps.length()
+      decreases remaining
+    {
+      remaining -= 1
+      let position = Position.Step(remaining)
+      let step = block.steps[remaining]
+      let step_defs = step.definitions()
+      if accesses_memory(step) {
+        for definition in step_defs {
+          if tracked_values.by_value.get(definition) is Some(tracked) {
+            mut active.activate(
+              tracked_values,
+              placement,
+              slots: draft.header.slots,
+              tracked,
+              block: block_index,
+              position,
+            )?
+          }
+        }
+        for input in step.input_contents() {
+          if tracked_values.by_value.get(input) is Some(tracked) {
+            mut active.activate(
+              tracked_values,
+              placement,
+              slots: draft.header.slots,
+              tracked,
+              block: block_index,
+              position,
+            )?
+          }
+        }
+      }
+      for definition in step_defs {
+        if tracked_values.by_value.get(definition) is Some(tracked) {
+          mut active.deactivate(tracked_values, placement, slots: draft.header.slots, tracked)
+        }
+      }
+    }
+  }
+  Ok(Unit)
 }
