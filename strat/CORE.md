@@ -411,6 +411,15 @@ the substitution binds `List.Element` to `Int64` and `zip.Other` to
 bindings from the declaration. Use a deterministic order for storage
 so the order of constraint solving cannot affect incremental reuse.
 
+### Argument labels
+
+[Strat](../GUIDE.md) requires arguments in parameter order. The frontend
+checks a written label against the parameter at that position. Should
+labels stay in syntax once that check succeeds? Preserve the dependency
+on parameter names so a rename rechecks labeled calls even when the
+function type stays the same. Keep the receiver and call origin available
+independently of argument labels.
+
 ### Call effects
 
 Store the resolved capability requirements on each call. Apply the
@@ -423,7 +432,7 @@ capability parameter of the enclosing function.
 
 ### Result sources during MIR lowering
 
-Propose deriving result sources once when lowering a call to MIR.
+Derive result sources once when lowering a call to MIR.
 Core retains the declared `views` and `modifies` clauses, checked argument
 accesses, types, bounds and substitution. A named call needs its callee's
 declaration. An indirect call supplies a function type. Include any
@@ -438,8 +447,10 @@ the closure environment. Store the result on the MIR call.
 
 The [ownership pass](ownership/root.strat) also consults the callee's
 contract for permitted writes, whether formal parameters may carry views,
-the declared result structure and mutation of captures. Identify the
-minimal facts needed on the MIR call before removing those lookups.
+the declared result structure and mutation of captures. Keep those
+lookups for this refactor. Ownership also needs type shapes, properties
+and bounds for moves, drops and nested borrows. Defer making ownership
+independent of Core to the MIR redesign.
 Keep flow-sensitive loan transfers in ownership. Preserve the distinction
 between declared projections and inferred sources for exclusive borrows
 until their equivalence has been established.
