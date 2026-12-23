@@ -1,12 +1,15 @@
 use core
 use core.identity
 use core.types
+use core.walk
+use standard_library.well_known
 use support.diagnostic
 use support.language
 use support.source
 use syntax
 use type_properties
 use type_checker
+use type_checker.inference_diagnostics as inference
 use type_checker.interface_diagnostics as interface
 use type_checker.records
 use type_checker.resolve
@@ -210,4 +213,287 @@ internal fn permits(required: types.FunctionType, supplied: types.FunctionType) 
   supplied.effects.uses.members.all(fn(entry) { required.effects.uses.members.any(fn(allowed) {
     entry.capability == allowed.capability && (entry.condition == allowed.condition || allowed.condition is Always)
   }) })
+}
+
+type Availability(
+  types: view Map[identity.DefinitionId.Type, core.Definition.Type],
+  implementations: view Map[identity.DefinitionId.Implementation, core.Definition.Implementation],
+  loaded: view core.Program,
+)
+
+type Permission =
+  | Declared(uses: types.CapabilitySet, clause: inference.DeclaringClause)
+  | Lambda(origin: source.NodeId, allowed: Option[types.CapabilitySet])
+
+type UseChecker(permission: Permission, inferred: List[types.Requirement], failure: Option[type_checker.Failure])
+
+fn unconditional(capability: types.Capability) -> types.Requirement {
+  types.Requirement(capability, condition: types.Condition.Always)
+}
+
+fn UseChecker.require(
+  mut self,
+  origin: core.Origin,
+  subject: inference.Subject,
+  needed: types.Requirement,
+  restriction: Option[inference.Restriction],
+  provided: Set[types.Capability],
+) {
+  if self.failure is Some(_) || provided.contains(needed.capability) { return }
+  if needed.condition is UnlessValues {
+    if self.permission is Lambda(..) && restriction is None { mut self.inferred.push(needed) }
+    return
+  }
+  let node = origin.node()
+  if restriction is Some(limit) {
+    if limit is QuantifierBody {
+      if !(needed.capability is Builtin(Panic | RunForever)) {
+        self.failure = Some(type_checker.Failure.Rejected(inference.InferenceDiagnostic.NotInRestriction(
+          origin: node, subject, needed_capability: needed, restriction: limit,
+          allowed: [unconditional(types.Capability.Builtin(language.BuiltinCapability.Panic)), unconditional(types.Capability.Builtin(language.BuiltinCapability.RunForever))],
+        )))
+        return
+      }
+    } else {
+      let diagnostic = if needed.capability is Builtin(RunForever) {
+        inference.InferenceDiagnostic.MustTerminate(origin: node, subject, restriction: limit)
+      } else {
+        inference.InferenceDiagnostic.NotInRestriction(origin: node, subject, needed_capability: needed, restriction: limit, allowed: [])
+      }
+      self.failure = Some(type_checker.Failure.Rejected(own diagnostic))
+      return
+    }
+  }
+  match self.permission {
+    Declared(uses, clause) => {
+      if !uses.members.any(fn(item) { item.capability == needed.capability }) {
+        self.failure = Some(type_checker.Failure.Rejected(inference.InferenceDiagnostic.NotAvailable(
+          origin: node, subject, needed_capability: needed, clause, can_provide: needed.capability is Named(_),
+        )))
+      }
+    }
+    Lambda(origin: lambda, allowed) => {
+      if allowed is Some(uses) && !uses.members.any(fn(item) { item.capability == needed.capability || item.capability is Parameter(_) }) {
+        self.failure = Some(type_checker.Failure.Rejected(inference.InferenceDiagnostic.LambdaUses(
+          lambda, needed_capability: needed, capability_use: Some(inference.CapabilityUse(origin: node, subject)),
+        )))
+      } else {
+        mut self.inferred.push(needed)
+      }
+    }
+  }
+}
+
+fn UseChecker.require_set(
+  mut self,
+  origin: core.Origin,
+  subject: inference.Subject,
+  required: types.CapabilitySet,
+  restriction: Option[inference.Restriction],
+  provided: Set[types.Capability],
+) {
+  for needed in required.members { mut self.require(origin, subject, needed, restriction, provided) }
+}
+
+fn UseChecker.visit(
+  mut self,
+  declarations: Availability,
+  restriction: Option[inference.Restriction],
+  provided: Set[types.Capability],
+  part: walk.Part,
+)
+  uses Panic, RunForever
+{
+  if self.failure is Some(_) { return }
+  let all = walk.Reach.Everything
+  let call = inference.Subject.Call
+  let specification = Some(inference.Restriction.Specification)
+  match part {
+    Statement(statement) => {
+      let kind = statement.kind
+      if kind is While(clauses, ..) | For(iteration: Cursor(..), clauses, ..)
+        && !clauses.any(fn(entry) { entry is Decreases(..) })
+      {
+        let forever = unconditional(types.Capability.Builtin(language.BuiltinCapability.RunForever))
+        mut self.require(statement.origin, inference.Subject.UnmeasuredLoop, forever, restriction, provided)
+      }
+      if kind is Concurrent(_) | For(mode: Concurrent, ..) {
+        let tasks = unconditional(types.Capability.Named(identity.DefinitionId.Capability(identity.make_well_known_key(well_known.Item.Tasks))))
+        let subject = if kind is Concurrent(_) { inference.Subject.ConcurrentBlock } else { inference.Subject.ConcurrentForLoop }
+        mut self.require(statement.origin, subject, tasks, restriction, provided)
+      }
+      let nested = match kind {
+        Proof(_) | Let(is_proof: true, ..) | Choose(..) => Some(inference.Restriction.Proof)
+        Assert(Proof(..) | Evaluated(_)) => specification
+        _ => restriction
+      }
+      walk.walk_statement_children(all, fn(child) modifies self { mut self.visit(declarations, nested, provided, child) }, statement)
+    }
+    Expression(expression) => {
+      let origin = expression.origin
+      match expression.kind {
+        Lambda(..) => return
+        Call(invocation) => {
+          if invocation.callee is Indirect(value) {
+            mut self.visit(declarations, restriction, provided, walk.Part.Expression(value))
+          }
+          for index, argument in invocation.arguments.enumerate() {
+            let nested = if invocation.proof_arguments.contains(index) { specification } else { restriction }
+            mut self.visit(declarations, nested, provided, walk.Part.Expression(argument))
+          }
+          mut self.require_set(origin, call, invocation.uses, restriction, provided)
+          return
+        }
+        CheckedConstruct(target, ..) => {
+          if target is Named(applied) | Variants(applied, ..) {
+            let id = applied.definition
+            let Some(record) = declarations.types.get(id).or(declarations.loaded.types.get(id)) else {
+              self.failure = Some(type_checker.Failure.MissingInput)
+              return
+            }
+            if record.clauses is Checked(invariants: Runtime(uses, ..), ..) {
+              mut self.require_set(origin, call, types.substitute_capabilities(applied.substitution(), uses), restriction, provided)
+            }
+          }
+        }
+        Provide(providers, body) => {
+          var active = copy provided
+          for provider in providers {
+            mut self.visit(declarations, restriction, provided, walk.Part.Expression(provider.value))
+            for provision in provider.provides {
+              let id = provision.implementation
+              let Some(implementation) = declarations.implementations.get(id).or(declarations.loaded.implementations.get(id)) else {
+                self.failure = Some(type_checker.Failure.MissingInput)
+                return
+              }
+              let required = types.substitute_capabilities(provision.substitution, implementation.uses)
+              mut self.require_set(provider.origin, inference.Subject.Implementation, required, restriction, provided)
+              mut active.insert(from_definition(implementation.capability))
+            }
+          }
+          walk.walk_block_children(all, fn(child) modifies self { mut self.visit(declarations, restriction, active, child) }, body)
+          return
+        }
+        _ => {}
+      }
+      walk.walk_expression_children(all, fn(child) modifies self {
+        if expression.kind is Specification(Quantified(body, ..)) && child is Expression(value) && value.node == body.node {
+          let nested = if restriction is None { Some(inference.Restriction.QuantifierBody) } else { restriction }
+          mut self.visit(declarations, nested, provided, child)
+        } else {
+          mut self.visit(declarations, restriction, provided, child)
+        }
+      }, expression)
+    }
+    LoopClause(clause) => match clause {
+      Invariant(value) => mut self.visit(declarations, specification, provided, walk.Part.Expression(value))
+      Decreases(expressions, ..) => for value in expressions {
+        mut self.visit(declarations, specification, provided, walk.Part.Expression(value))
+      }
+      Cost(cost) => {
+        if cost.resource is Calls(Parameter(weight: Some(value), ..)) {
+          mut self.visit(declarations, specification, provided, walk.Part.Expression(value))
+        }
+        match cost.bound {
+          OrderOf(value) | AtMost(value) | Exactly(value) => mut self.visit(declarations, specification, provided, walk.Part.Expression(value))
+        }
+      }
+    }
+    Place(place) => walk.walk_place_children(all, fn(child) modifies self { mut self.visit(declarations, restriction, provided, child) }, place)
+    Method(method, origin) => mut self.require_set(origin, call, method.uses, restriction, provided)
+    Pattern(_) | Callee(..) => {}
+  }
+}
+
+internal fn lambda(
+  callees: type_checker.Callees,
+  cache: type_checker.Inputs,
+  origin: source.NodeId,
+  expected: Option[view types.FunctionType],
+  block: core.Block,
+  proof: Bool,
+) -> Result[types.CapabilitySet, type_checker.Failure]
+  uses Panic, RunForever
+{
+  let declarations = Availability(types: callees.types, implementations: callees.implementations, loaded: cache.program)
+  let allowed = expected.map(fn(signature) { copy signature.effects.uses })
+  var checker = UseChecker(permission: Permission.Lambda(origin, own allowed), inferred: [], failure: None)
+  let restriction = if proof { Some(inference.Restriction.Proof) } else { None }
+  walk.walk_block_children(walk.Reach.Everything, fn(part) modifies checker {
+    mut checker.visit(declarations, restriction, [], part)
+  }, block)
+  if own checker.failure is Some(reason) { return Err(own reason) }
+  Ok(types.capability_set(checker.inferred))
+}
+
+fn UseChecker.body(
+  mut self,
+  declarations: Availability,
+  restriction: Option[inference.Restriction],
+  block: core.Block,
+)
+  uses Panic, RunForever
+{
+  walk.walk_block_children(walk.Reach.Everything, fn(part) modifies self {
+    mut self.visit(declarations, restriction, [], part)
+  }, block)
+}
+
+fn UseChecker.check(
+  mut self,
+  declarations: Availability,
+  caller: core.Definition,
+)
+  uses Panic, RunForever
+{
+  let proof = Some(inference.Restriction.Proof)
+  match caller {
+    Constant(value, ..) => mut self.visit(declarations, Some(inference.Restriction.ConstantExpression), [], walk.Part.Expression(value))
+    Theorem(body, ..) => mut self.body(declarations, proof, body)
+    Test(body, uses, ..) | TestProvider(body, uses, ..) => {
+      self.permission = Permission.Declared(uses: copy uses, clause: inference.DeclaringClause.OwnUses)
+      mut self.body(declarations, None, body)
+    }
+    Function(body, effects, ..) | ImplementationMethod(body, effects, ..) | Helper(body, effects, ..) => {
+      if caller is ImplementationMethod(owner, ..) | Helper(owner, ..) {
+        let Some(provider) = declarations.implementations.get(owner).or(declarations.loaded.implementations.get(owner)) else {
+          self.failure = Some(type_checker.Failure.MissingInput)
+          return
+        }
+        var members = copy provider.uses.members
+        mut members.append(copy effects.uses.members)
+        self.permission = Permission.Declared(uses: types.capability_set(members), clause: inference.DeclaringClause.ImplUses)
+      } else {
+        self.permission = Permission.Declared(uses: copy effects.uses, clause: inference.DeclaringClause.OwnUses)
+      }
+      match body {
+        Written(phase, body: block) => mut self.body(declarations, if phase is Proof { proof } else { None }, block)
+        TransparentProof(block) => mut self.body(declarations, proof, block)
+        Intrinsic(_) => {}
+      }
+    }
+    Type(..) | Operation(..) | Capability(..) | Implementation(..) => {}
+  }
+}
+
+internal fn check(
+  program: core.Program,
+  loaded: core.Program,
+  caller: core.Definition,
+) -> Result[Unit, type_checker.Failure]
+  uses Panic, RunForever
+{
+  let declarations = Availability(types: program.types, implementations: program.implementations, loaded)
+  var checker = UseChecker(permission: Permission.Declared(uses: types.capability_set([]), clause: inference.DeclaringClause.OwnUses), inferred: [], failure: None)
+  walk.walk_contract(fn(part) modifies checker {
+    let specification = Some(inference.Restriction.Specification)
+    match part {
+      Expression((kind: Call(invocation), origin, ..)) => mut checker.require_set(origin, inference.Subject.Call, invocation.uses, specification, [])
+      Method(method, origin) => mut checker.require_set(origin, inference.Subject.Call, method.uses, specification, [])
+      _ => {}
+    }
+  }, caller)
+  mut checker.check(declarations, caller)
+  if own checker.failure is Some(reason) { return Err(own reason) }
+  Ok(Unit)
 }
