@@ -57,6 +57,8 @@ tasks requires supplying a file table to the constraint solver.
 
 ## Core as typed Strat
 
+[Core types](CORE.md) describes the proposed representation and the facts preserved at each use.
+
 A reader of Core should recognize the language construct and see the
 decisions needed to understand it. Keep resolved names, types, implicit
 conversions and ownership decisions that later passes would otherwise

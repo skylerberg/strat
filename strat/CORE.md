@@ -1,0 +1,107 @@
+# Core as typed Strat
+
+This proposal starts with types. The [frontend design](DEPENDENCY_LOADING.md)
+describes inference, dependency loading and the boundary with lowering.
+
+A stored definition and its referenced declarations must explain every
+decision the frontend made. Loading a definition must preserve its
+meaning without the original source, a running solver or a repeated
+lookup. A source origin identifies where to report a diagnostic.
+
+## Types
+
+A Core type answers which type the program uses at a particular site.
+Its declaration owns the definition of that type. For example, a use of
+`List[Positive]` refers to two declarations. It carries neither the
+fields of `List` nor the invariant of `Positive`.
+
+| Form | Information at the use |
+|---|---|
+| Named type | Declaration identity and ordered type arguments |
+| Variant or variant union | Applied sum type and a nonempty set of variant indices |
+| Type parameter | Identity of its binder and position |
+| Primitive, `Integer`, `Never` | Builtin identity with distinct specification and divergence rules |
+| Array | Element type and evaluated length |
+| Intrinsic storage or shared value | Intrinsic constructor and element type |
+| Anonymous tuple | Ordered element types |
+| `view T` and `mut T` | Borrow kind and referent type |
+| Function | Ordered parameter types, modes, proof flags, result and effect requirements |
+
+This is a list of semantic distinctions. The [current type definition](core/types.strat)
+already expresses many of them. Avoid introducing a second type tree for
+the solver's output.
+
+### Named types and refinements
+
+Keep the identity of a named refinement. Its declaration supplies the base
+and invariant. A selected method carries its resolved target even when
+lookup used the refinement's carrier. Widening a value records the change
+at the use. The binding retains its declared type.
+
+Represent an anonymous variant restriction once on the applied sum.
+A singleton set represents a single variant. Sort and deduplicate indices
+in declaration order. An unrestricted sum and an explicit set covering
+every current variant remain distinct. Adding a variant must leave the
+explicit set unchanged after rechecking. An index is meaningful only
+against its owning declaration. Changing the variant order must invalidate
+dependent selections before reuse.
+
+For example, consider a parameter `items: List[Positive]` and a call
+`let n: Int64 = first(items)` where `first` takes `List[T]` and returns
+`T`. Core records the following decisions.
+
+| Site | Checked fact |
+|---|---|
+| Argument | The element type is the declared refinement `Positive`. |
+| Call | The selected definition is `first` with `T = Positive`. |
+| Result | The call returns `Positive`. |
+| Initializer | Widening to `Int64` supplies the binding's type. |
+
+The [dependency traversal](DEPENDENCIES.md) must see the named types
+and the instantiated callee even though the final binding type is primitive.
+
+### Borrow types and parameter modes
+
+A parameter mode describes how a call passes an argument. A borrow can
+also occur inside a value, as in `Option[mut T]`. Preserve both distinctions.
+Record the checked read, copy, move or borrow at the use. A consumer should
+never have to infer the access from the resulting value type.
+
+The current [view normalization](type_properties/root.strat) depends on
+generic bounds and the properties of declared types. For example, reading
+a plain integer can copy it while reading a list can borrow its storage.
+Which decisions remain conditional on a type parameter until specialization?
+The answer determines which facts the generic definition must carry.
+
+### Functions
+
+Use one description of the callable behavior shared by a declaration
+and a function value. Preserve capabilities and their conditions, cost
+bounds, mutation permissions, capture effects and the sources a result
+may borrow. Preserve the distinction between an omitted `views` clause
+and `views nothing` wherever their meanings differ. Keep binders, names,
+receiver information and contract expressions with the declaration or
+callback parameter that introduces them. A call records the substitution
+and the selected operation. An indirect call retains its callable operand.
+
+### Explicit holes
+
+The [language](../GUIDE.md) permits an explicit `todo`. The current
+[checker](type_checker/infer.strat) also uses `Type.Hole` for missing
+inference hints and error recovery. Only a source hole can justify
+missing information in a successfully checked definition.
+
+- In `let n: UInt8 = todo`, the expression has type `UInt8`. Keep the
+  `todo` and its origin so tooling can report the goal.
+- In `var x = todo` followed by `x.field`, the [existing language tests](../integration-tests/inference/holes/hole_operations_check.strat)
+  allow the field access. The frontend cannot select a field without a
+  receiver type. Preserve the dependency on the explicit hole. A consumer
+  must be able to distinguish this case from a resolved field access.
+- An unsolved inference variable with no source hole is an inference
+  failure. Return diagnostics and publish no successful Core definition.
+
+Should an operation whose target depends on a source hole keep its
+original operands and a reference to that hole? Dropping the operands
+could lose effects, references and diagnostics. A test should change a
+known dependency in an argument of such a call and compare incremental
+checking with a clean check.
