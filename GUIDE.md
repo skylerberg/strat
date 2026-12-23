@@ -1005,7 +1005,9 @@ checking because `power` could be `0`.
   `RunForever` receives no real OS capabilities and is cached until code it
   reaches changes. A test naming any other capability (`test "..." uses Clock`)
   is *external*: it receives the real capability and is never cached.
-- **Commands:** `strat test [PATH...]`, `--match TEXT`, `--release`.
+- **Commands:** `strat test [PATH...]`, `--match TEXT`, `--release`, `--verbose`.
+  The report counts the passing tests and details each failing test.
+  `--verbose` (`-v`) also lists the passing tests with their times.
   Default per-test time limit is 10 seconds (configurable under `[test]`).
 - **`todo`** stands for an expression whose type the context supplies.
   A function signature gives `fn read() -> Int64 { todo }` its result type.
@@ -2279,7 +2281,7 @@ test "theorems, bit_vector, and evaluation" {
 |---|---|
 | `strat new NAME` | Create package `NAME` in a new directory |
 | `strat check [FILE]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
-| `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`) |
+| `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`, `--verbose`) |
 | `strat run [--release] [FILE] [ARG...]` | Build and run (use `--` before args starting with `-` or ending in `.strat`) |
 | `strat build [-o PATH] [--dev] [FILE]` | Release build; rejects reachable `todo` or `echo` |
 | `strat install [DIRECTORY \| FILE]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
