@@ -47,6 +47,7 @@ type Assignment(
 
 fn mask_of(register: PhysicalRegister) -> UInt64
   cost time O(1)
+  cost allocations == 0
 {
   let one: UInt64 = 1
   one << register.index
@@ -54,6 +55,7 @@ fn mask_of(register: PhysicalRegister) -> UInt64
 
 fn has_register(mask: UInt64, register: PhysicalRegister) -> Bool
   cost time O(1)
+  cost allocations == 0
 {
   (mask & mask_of(register)) != 0
 }
@@ -74,6 +76,7 @@ type Reservations(
   busy: List[UInt64],
   per_register: Map[PhysicalRegister, List[ReservedRun]],
   owned: List[List[Reservation]],
+  clobber_cells: List[UInt64],
 )
 
 fn coalesce_runs(cells: mut List[UInt64]) -> List[ReservedRun] {
@@ -131,12 +134,16 @@ fn reserve_fixed(problem: Problem, numbered: List[BlockCells], coalescing: Coale
     busy: List.filled(0, count: count_cells(numbered)?),
     per_register: [:],
     owned: List.filled([], count: coalescing.bundles.length()),
+    clobber_cells: [],
   )
   var raw_per_register: Map[PhysicalRegister, List[UInt64]] = [:]
   for block_index, block in problem.blocks.enumerate() {
     let cells = numbered.get(block_index)?
     for step_index, step in block.steps.enumerate() {
       let step_cells = cells.steps.get(step_index)?
+      if !step.clobbers.is_empty() && reservations.clobber_cells.last() != Some(step_cells.late) {
+        mut reservations.clobber_cells.push(step_cells.late)
+      }
       for register in step.clobbers {
         mut reservations.reserve_cell(mut raw_per_register, step_cells.late, register)?
       }
@@ -156,6 +163,7 @@ fn reserve_fixed(problem: Problem, numbered: List[BlockCells], coalescing: Coale
   for owned_list in mut reservations.owned {
     mut owned_list.sort_by(compare_reservation_by_register)
   }
+  mut reservations.clobber_cells.sort()
   for entry in own raw_per_register {
     var cells = own entry.value
     mut reservations.per_register.insert(entry.key, value: coalesce_runs(mut cells))
@@ -648,21 +656,102 @@ fn score_registers(
   scores
 }
 
+fn spans_cross_clobber(clobber_cells: List[UInt64], spans: List[Span]) -> Bool {
+  for span in spans {
+    let index = search(clobber_cells, fn(cell) { cell <= span.first })
+    if clobber_cells.get(index) is Some(cell) && cell <= span.last {
+      return true
+    }
+  }
+  false
+}
+
+fn used_owned_callee_saved(owned: List[List[Reservation]], callee_saved: UInt64) -> UInt64 {
+  var used: UInt64 = 0
+  for reservations in owned {
+    for reservation in reservations {
+      if has_register(callee_saved, reservation.register) {
+        used = used | mask_of(reservation.register)
+      }
+    }
+  }
+  used
+}
+
+fn RegisterTable.is_register_used(self, register: PhysicalRegister) -> Bool {
+  match self.occupants.get(register) {
+    Some(occupants) => !occupants.is_empty()
+    None => false
+  }
+}
+
+fn RegisterTable.used_callee_saved(
+  self,
+  registers: List[PhysicalRegister],
+  callee_saved: UInt64,
+  fixed_used: UInt64,
+) -> UInt64 {
+  var used = fixed_used
+  for register in registers {
+    if has_register(callee_saved, register) && self.is_register_used(register) {
+      used = used | mask_of(register)
+    }
+  }
+  used
+}
+
+fn register_tier(
+  register: PhysicalRegister,
+  callee_saved: UInt64,
+  used_callee_saved: UInt64,
+  crosses_clobber: Bool,
+) -> UInt8
+  cost time O(1)
+  cost allocations == 0
+{
+  let is_callee_saved = has_register(callee_saved, register)
+  let is_used_callee_saved = is_callee_saved && has_register(used_callee_saved, register)
+  if crosses_clobber {
+    if is_used_callee_saved {
+      2
+    } else if !is_callee_saved {
+      1
+    } else {
+      0
+    }
+  } else if !is_callee_saved {
+    2
+  } else if is_used_callee_saved {
+    1
+  } else {
+    0
+  }
+}
+
 fn choose_scored(
   registers: List[PhysicalRegister],
   available: UInt64,
   scores: Map[PhysicalRegister, Float64],
+  callee_saved: UInt64,
+  used_callee_saved: UInt64,
+  crosses_clobber: Bool,
 ) -> Option[PhysicalRegister] {
   var best: Option[PhysicalRegister] = None
   var best_score = -1.0
+  var best_tier: UInt8 = 0
   for register in registers {
+    if !has_register(available, register) {
+      continue
+    }
     let score = match scores.get(register) {
       Some(score) => score
       None => 0.0
     }
-    if has_register(available, register) && score > best_score {
+    let tier = register_tier(register, callee_saved, used_callee_saved, crosses_clobber)
+    if best is None || score > best_score || (score == best_score && tier > best_tier) {
       best = Some(register)
       best_score = score
+      best_tier = tier
     }
   }
   best
@@ -792,6 +881,7 @@ fn assign_pieces(
 ) -> Option[Assignment] {
   let bundles = coalescing.bundles
   let attractions = group_attractions(coalescing)?
+  let fixed_callee_saved = used_owned_callee_saved(reservations.owned, problem.callee_saved)
   var table = RegisterTable(reserved: copy reservations.per_register, occupants: [:], placed: [])
   var latest: List[Option[PhysicalRegister]] = List.filled(None, count: bundles.length())
   var queue: collections.Heap[Candidate] = collections.Heap.largest_first()
@@ -818,7 +908,9 @@ fn assign_pieces(
     var chosen: Option[PhysicalRegister] = None
     if available != 0 {
       let scores = score_registers(bundle, piece, attractions.get(piece.bundle)?, latest)
-      chosen = choose_scored(registers, available, scores)
+      let used_callee_saved = table.used_callee_saved(registers, problem.callee_saved, fixed_callee_saved)
+      let crosses_clobber = spans_cross_clobber(reservations.clobber_cells, clipped)
+      chosen = choose_scored(registers, available, scores, problem.callee_saved, used_callee_saved, crosses_clobber)
     } else if candidate.stage is Fresh {
       let unreserved = table.available_registers(registers, clipped, owned, piece, include_occupants: false)
       if unreserved != 0
@@ -5092,6 +5184,7 @@ public type Problem(
   blocks: List[Block],
   general: List[PhysicalRegister],
   floating_point: List[PhysicalRegister],
+  callee_saved: UInt64,
 )
   invariant general.length() >= 4
     && floating_point.length() >= 4
