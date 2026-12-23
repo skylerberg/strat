@@ -1750,7 +1750,7 @@ test "compute_clobbers and arrange_frame include registers written by rematerial
 test "rematerializing zero clears the tracked zero flag while non-zero preserves unrelated flags" uses Panic {
   let frame = Frame(slots: [], first_spill: 0, spill_slot_bytes: 8, saved: [], bytes: 0, has_pointer: false)
   let point = registers.MovePoint(block: 0, before_step: 0)
-  let tracked = Some(ZeroFlag(register: encoding.rax, width: scalar.Width.Bits64))
+  let tracked = Some(FlagState.ZeroOrSign(register: encoding.rax, width: scalar.Width.Bits64))
   let rematerializable = [Some(Rematerializable.Integer(bits: 0)), Some(Rematerializable.Integer(bits: 42))]
   let zero_transfers = group_transfers([
     registers.InsertedTransfers(
@@ -2370,4 +2370,308 @@ test "load-modify-store does not fold when the load has another user or an inter
   mut alias_builder.finish_block(entry, returning([], [alias_stored]))
   let alias_selection = select_for(finish(own alias_builder), Level.V1)
   assert count_steps(alias_selection, fn(step) { step.instruction is ModifyMemory(..) }) == 0
+}
+
+test "32-bit leading zeros without LZCNT uses bsr with 63 fallback and xor 31" uses Panic {
+  let int32 = scalar.Scalar.Integer(scalar.Width.Bits32)
+  var builder = begin([int32], [int32])
+  let value = receive(mut builder, entry, int32)
+  let zeros = mut builder.compute(
+    ssa.Operation.Unary(
+      operator: meaning.Unary.OnInteger(operator: meaning.IntegerUnary.LeadingZeros, width: scalar.Width.Bits32),
+      value,
+    ),
+  )
+  mut builder.finish_block(entry, returning([zeros], []))
+  let selection = select_for(finish(own builder), Level.V1)
+  assert count_steps(selection, fn(step) {
+    step.instruction is ScanBits(operator: ScanReverse, is_wide: false, when_zero: 63, ..)
+  }) == 1
+  assert count_steps(selection, fn(step) {
+    step.instruction is Arithmetic(operator: ExclusiveOr, width: Bits32, right: Immediate(31), ..)
+  }) == 1
+  assert count_steps(selection, fn(step) { step.instruction is LoadAddress(..) }) == 0
+}
+
+type LoadFoldOperation =
+  | TrailingZeros64
+  | CountOnes32
+  | ShiftLeft64
+  | SignedDivide64
+
+fn select_with_loaded_operand(operation: LoadFoldOperation, level: Level) -> Selection uses Panic {
+  let width = match operation {
+    CountOnes32 => scalar.Width.Bits32
+    TrailingZeros64 | ShiftLeft64 | SignedDivide64 => scalar.Width.Bits64
+  }
+  let value_type = scalar.Scalar.Integer(width)
+  var builder = begin([scalar.Scalar.Pointer, value_type], [value_type])
+  let region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let address = receive(mut builder, entry, scalar.Scalar.Pointer)
+  let other = receive(mut builder, entry, value_type)
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let loaded = mut builder.output(ssa.ValueType.Scalar(value_type))
+  mut builder.add_step(entry, ssa.Step.Load(output: loaded, address, contents))
+  let computed = match operation {
+    TrailingZeros64 => mut builder.compute(
+      ssa.Operation.Unary(
+        operator: meaning.Unary.OnInteger(operator: meaning.IntegerUnary.TrailingZeros, width: scalar.Width.Bits64),
+        value: loaded,
+      ),
+    )
+    CountOnes32 => mut builder.compute(
+      ssa.Operation.Unary(
+        operator: meaning.Unary.OnInteger(operator: meaning.IntegerUnary.CountOnes, width: scalar.Width.Bits32),
+        value: loaded,
+      ),
+    )
+    ShiftLeft64 => combine_words(mut builder, meaning.IntegerBinary.ShiftLeft, loaded, other)
+    SignedDivide64 => {
+      let refined = mut builder.output(ssa.ValueType.Scalar(value_type))
+      mut builder.add_step(
+        entry,
+        ssa.Step.Refine(
+          output: refined,
+          value: loaded,
+          claim: ssa.Claim.DivisorOf(dividend: other, signedness: scalar.Signedness.Signed, width: scalar.Width.Bits64),
+        ),
+      )
+      combine_words(mut builder, meaning.IntegerBinary.Divide(scalar.Signedness.Signed), other, refined)
+    }
+  }
+  mut builder.finish_block(entry, returning([computed], [contents]))
+  select_for(finish(own builder), level)
+}
+
+test "tzcnt, bsf, popcnt, bmi2 shift, and divide fold single-use loads" uses Panic {
+  assert count_steps(select_with_loaded_operand(LoadFoldOperation.TrailingZeros64, Level.V3), fn(step) {
+    step.instruction is CountBits(operator: TrailingZeros, source: Loaded(_), ..)
+  }) == 1
+  assert count_steps(select_with_loaded_operand(LoadFoldOperation.TrailingZeros64, Level.V1), fn(step) {
+    step.instruction is ScanBits(operator: ScanForward, source: Loaded(_), ..)
+  }) == 1
+  assert count_steps(select_with_loaded_operand(LoadFoldOperation.CountOnes32, Level.V2), fn(step) {
+    step.instruction is CountBits(operator: Ones, is_wide: false, source: Loaded(_), ..)
+  }) == 1
+  assert count_steps(select_with_loaded_operand(LoadFoldOperation.ShiftLeft64, Level.V3), fn(step) {
+    step.instruction is ShiftWithoutFlags(operator: ShiftLeft, value: Loaded(_), ..)
+  }) == 1
+  assert count_steps(select_with_loaded_operand(LoadFoldOperation.SignedDivide64, Level.V1), fn(step) {
+    step.instruction is Divide(signedness: Signed, is_wide: true, divisor: Loaded(_))
+  }) == 1
+}
+
+test "multiplying by 3,5,9 times 2,4,8 emits lea and shift instead of imul" uses Panic {
+  let factors: List[UInt64] = [6, 10, 12, 18, 20, 24, 36, 40, 72]
+  for factor in factors {
+    var builder = begin([word], [word])
+    let value = receive(mut builder, entry, word)
+    let k = constant(mut builder, factor)
+    let product = combine_words(mut builder, meaning.IntegerBinary.Multiply, value, k)
+    mut builder.finish_block(entry, returning([product], []))
+    let selection = select_for(finish(own builder), Level.V1)
+    assert count_steps(selection, fn(step) { step.instruction is LoadAddress(..) }) == 1
+    assert count_steps(selection, fn(step) {
+      step.instruction is ShiftImmediate(operator: ShiftLeft, width: Bits64, ..)
+    }) == 1
+    assert count_steps(selection, fn(step) { step.instruction is MultiplyImmediate(..) }) == 0
+  }
+}
+
+test "subtract constant lowers to AddImmediate and sum folds scaled index and displacement into lea" uses Panic {
+  let int32 = scalar.Scalar.Integer(scalar.Width.Bits32)
+  var sub_builder = begin([int32], [int32])
+  let x = receive(mut sub_builder, entry, int32)
+  let five = mut sub_builder.compute(ssa.Operation.Constant(type: int32, bits: 5))
+  let diff = mut sub_builder.compute(
+    ssa.Operation.Binary(
+      operator: meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Subtract, width: scalar.Width.Bits32),
+      left: x,
+      right: five,
+    ),
+  )
+  mut sub_builder.finish_block(entry, returning([diff], []))
+  let sub_selection = select_for(finish(own sub_builder), Level.V1)
+  assert count_steps(sub_selection, fn(step) {
+    step.instruction is AddImmediate(width: Bits32, right: -5, ..)
+  }) == 1
+
+  var lea_scaled = begin([word, word], [word])
+  let base = receive(mut lea_scaled, entry, word)
+  let index = receive(mut lea_scaled, entry, word)
+  let two = constant(mut lea_scaled, 2)
+  let scaled = combine_words(mut lea_scaled, meaning.IntegerBinary.ShiftLeft, index, two)
+  let offset = constant(mut lea_scaled, 16)
+  let displaced = combine_words(mut lea_scaled, meaning.IntegerBinary.Add, base, offset)
+  let combined = combine_words(mut lea_scaled, meaning.IntegerBinary.Add, displaced, scaled)
+  mut lea_scaled.finish_block(entry, returning([combined], []))
+  let lea_selection = select_for(finish(own lea_scaled), Level.V1)
+  assert count_steps(lea_selection, fn(step) {
+    step.instruction is LoadAddress(
+      address: (base: InRegister(index: Some((scale: Four, ..)), ..), displacement: (bytes: 16)),
+      ..,
+    )
+  }) == 1
+  assert count_steps(lea_selection, fn(step) { step.instruction is Add(..) }) == 0
+  assert count_steps(lea_selection, fn(step) { step.instruction is AddImmediate(..) }) == 0
+
+  var lea_disp = begin([word, word], [word])
+  let a = receive(mut lea_disp, entry, word)
+  let b = receive(mut lea_disp, entry, word)
+  let k = constant(mut lea_disp, 12)
+  let shifted_a = combine_words(mut lea_disp, meaning.IntegerBinary.Add, a, k)
+  let sum = combine_words(mut lea_disp, meaning.IntegerBinary.Add, shifted_a, b)
+  mut lea_disp.finish_block(entry, returning([sum], []))
+  let disp_selection = select_for(finish(own lea_disp), Level.V1)
+  assert count_steps(disp_selection, fn(step) {
+    step.instruction is LoadAddress(
+      address: (base: InRegister(index: Some((scale: One, ..)), ..), displacement: (bytes: 12)),
+      ..,
+    )
+  }) == 1
+}
+
+test "BMI1 emits ANDN, BLSR, BLSI, and BLSMSK on V3" uses Panic {
+  var blsr_builder = begin([word], [word])
+  let x1 = receive(mut blsr_builder, entry, word)
+  let one1 = constant(mut blsr_builder, 1)
+  let dec1 = combine_words(mut blsr_builder, meaning.IntegerBinary.Subtract, x1, one1)
+  let blsr = combine_words(mut blsr_builder, meaning.IntegerBinary.And, x1, dec1)
+  mut blsr_builder.finish_block(entry, returning([blsr], []))
+  assert count_steps(select_for(finish(own blsr_builder), Level.V3), fn(step) {
+    step.instruction is BitManipulation(operator: ResetLowest, is_wide: true, ..)
+  }) == 1
+
+  var blsi_builder = begin([word], [word])
+  let x2 = receive(mut blsi_builder, entry, word)
+  let zero2 = constant(mut blsi_builder, 0)
+  let neg2 = combine_words(mut blsi_builder, meaning.IntegerBinary.Subtract, zero2, x2)
+  let blsi = combine_words(mut blsi_builder, meaning.IntegerBinary.And, x2, neg2)
+  mut blsi_builder.finish_block(entry, returning([blsi], []))
+  assert count_steps(select_for(finish(own blsi_builder), Level.V3), fn(step) {
+    step.instruction is BitManipulation(operator: IsolateLowest, is_wide: true, ..)
+  }) == 1
+
+  var blsmsk_builder = begin([word], [word])
+  let x3 = receive(mut blsmsk_builder, entry, word)
+  let one3 = constant(mut blsmsk_builder, 1)
+  let dec3 = combine_words(mut blsmsk_builder, meaning.IntegerBinary.Subtract, x3, one3)
+  let blsmsk = combine_words(mut blsmsk_builder, meaning.IntegerBinary.ExclusiveOr, x3, dec3)
+  mut blsmsk_builder.finish_block(entry, returning([blsmsk], []))
+  assert count_steps(select_for(finish(own blsmsk_builder), Level.V3), fn(step) {
+    step.instruction is BitManipulation(operator: MaskLowest, is_wide: true, ..)
+  }) == 1
+
+  var andn_builder = begin([word, word], [word])
+  let a = receive(mut andn_builder, entry, word)
+  let b = receive(mut andn_builder, entry, word)
+  let inv = mut andn_builder.compute(
+    ssa.Operation.Unary(
+      operator: meaning.Unary.OnInteger(operator: meaning.IntegerUnary.Complement, width: scalar.Width.Bits64),
+      value: a,
+    ),
+  )
+  let andn = combine_words(mut andn_builder, meaning.IntegerBinary.And, inv, b)
+  mut andn_builder.finish_block(entry, returning([andn], []))
+  assert count_steps(select_for(finish(own andn_builder), Level.V3), fn(step) {
+    step.instruction is AndNot(is_wide: true, ..)
+  }) == 1
+}
+
+test "8-to-15-byte zero-store runs coalesce into qword StoreImmediate stores" uses Panic {
+  let instructions = list_instructions(store_zero_words(count: 3, width: scalar.Width.Bits32))
+  let qword_stores = instructions.filter_map(fn(instruction) {
+    match instruction {
+      StoreImmediate(width: Bits64, value: 0, address: (displacement, ..)) => Some(displacement.bytes)
+      _ => None
+    }
+  })
+  assert qword_stores == [0, 4]
+  assert !instructions.any(fn(instruction) { instruction is StoreImmediate(width: Bits32, ..) })
+  let eight_byte = list_instructions(store_zero_words(count: 2, width: scalar.Width.Bits32))
+  assert eight_byte.filter(fn(instruction) { instruction is StoreImmediate(width: Bits64, value: 0, ..) }).length() == 1
+  assert !eight_byte.any(fn(instruction) { instruction is StoreImmediate(width: Bits32, ..) })
+}
+
+test "flag tracking reuses SF for signed zero checks and Compared flags for consecutive checks" uses Panic {
+  let zero_sign = Some(FlagState.ZeroOrSign(register: encoding.rax, width: scalar.Width.Bits64))
+  let check_zero: Check[encoding.Register, encoding.Place] = Check.WithImmediate(
+    width: scalar.Width.Bits64,
+    left: encoding.Place.InRegister(encoding.rax),
+    right: 0,
+  )
+  assert reuse_flag_test(zero_sign, check_zero, FlagTest.When(encoding.Condition.Less))
+    == Some(FlagTest.When(encoding.Condition.Sign))
+  assert reuse_flag_test(zero_sign, check_zero, FlagTest.When(encoding.Condition.GreaterOrEqual))
+    == Some(FlagTest.When(encoding.Condition.NotSign))
+  assert reuse_flag_test(zero_sign, check_zero, FlagTest.When(encoding.Condition.Greater)) == None
+
+  let cmp_check: Check[encoding.Register, encoding.Place] = Check.Integers(
+    width: scalar.Width.Bits64,
+    left: encoding.rax,
+    right: encoding.Place.InRegister(encoding.rbx),
+  )
+  let compared = compared_flag(cmp_check)
+  assert reuse_flag_test(compared, cmp_check, FlagTest.When(encoding.Condition.Less))
+    == Some(FlagTest.When(encoding.Condition.Less))
+  assert invalidate_flag(compared, encoding.rbx) == None
+  assert invalidate_flag(compared, encoding.rcx) == compared
+
+  let mem_check: Check[encoding.Register, encoding.Place] = Check.WithImmediate(
+    width: scalar.Width.Bits64,
+    left: encoding.Place.InMemory(encoding.Memory.Based(base: encoding.rdi, index: None, displacement: 0)),
+    right: 0,
+  )
+  let mem_flag = compared_flag(mem_check)
+  assert invalidate_memory_flag(mem_flag) == None
+  assert invalidate_memory_flag(zero_sign) == zero_sign
+}
+
+test "SetIf and MoveIf reusing ZeroOrSign do not promote flags to Compared" uses Panic {
+  let frame = Frame(slots: [], first_spill: 0, spill_slot_bytes: 8, saved: [], bytes: 0, has_pointer: false)
+  let check_zero: Check[encoding.Register, encoding.Place] = Check.WithImmediate(
+    width: scalar.Width.Bits64,
+    left: encoding.Place.InRegister(encoding.rax),
+    right: 0,
+  )
+  var pieces: List[Piece] = []
+  let after_add = emit_instruction(
+    mut pieces,
+    frame,
+    Instruction.Add(width: scalar.Width.Bits64, left: encoding.rax, right: encoding.rbx, target: encoding.rax),
+    table: 0,
+    flag: None,
+    use_vex: false,
+  )
+  let zero_sign = Some(FlagState.ZeroOrSign(register: encoding.rax, width: scalar.Width.Bits64))
+  assert after_add == Some(zero_sign)
+
+  let after_set = emit_instruction(
+    mut pieces,
+    frame,
+    Instruction.SetIf(check: copy check_zero, test: FlagTest.When(encoding.Condition.Less), target: encoding.rcx),
+    table: 0,
+    flag: zero_sign,
+    use_vex: false,
+  )
+  assert after_set == Some(zero_sign)
+  assert reuse_flag_test(zero_sign, check_zero, FlagTest.When(encoding.Condition.Greater)) == None
+  assert reuse_flag_test(zero_sign, check_zero, FlagTest.When(encoding.Condition.LessOrEqual)) == None
+
+  let after_move = emit_instruction(
+    mut pieces,
+    frame,
+    Instruction.MoveIf(
+      check: copy check_zero,
+      condition: MoveCondition.When(encoding.Condition.Less),
+      class: registers.RegisterClass.General,
+      initial: encoding.rcx,
+      replacement: encoding.rdx,
+    ),
+    table: 0,
+    flag: zero_sign,
+    use_vex: false,
+  )
+  assert after_move == Some(zero_sign)
+  assert reuse_flag_test(zero_sign, check_zero, FlagTest.When(encoding.Condition.Greater)) == None
 }

@@ -144,6 +144,18 @@ fn factor_stride(stride: UInt64) -> Option[Factors] {
   None
 }
 
+fn scale_shift(scale: encoding.Scale) -> UInt8
+  ensures result < 4
+  cost time O(1)
+{
+  match scale {
+    One => 0
+    Two => 1
+    Four => 2
+    Eight => 3
+  }
+}
+
 fn indexed_by(
   base: registers.VirtualRegister,
   index: registers.VirtualRegister,
@@ -191,10 +203,12 @@ fn add_constant(
   output: registers.VirtualRegister,
 ) {
   if fits_immediate(scalar.Width.Bits64, addend) is Some(immediate) {
-    mut selected.add(Instruction.AddImmediate(left: register, right: immediate, target: output))
+    mut selected.add(
+      Instruction.AddImmediate(width: scalar.Width.Bits64, left: register, right: immediate, target: output),
+    )
   } else {
     let constant = load_integer(mut uses, mut selected, bits: addend)
-    mut selected.add(Instruction.Add(left: register, right: constant, target: output))
+    mut selected.add(Instruction.Add(width: scalar.Width.Bits64, left: register, right: constant, target: output))
   }
 }
 
@@ -447,12 +461,12 @@ fn emit_transfers(
 }
 
 fn update_flag_for_transfers(
-  flag: Option[ZeroFlag],
+  flag: Option[FlagState],
   frame: Frame,
   transfers: Map[registers.MovePoint, List[registers.Transfer]],
   rematerializable: List[Option[Rematerializable]],
   point: registers.MovePoint,
-) -> Option[Option[ZeroFlag]] {
+) -> Option[Option[FlagState]] {
   var current = flag
   if transfers.get(point) is Some(inserted) {
     for transfer in inserted {
@@ -470,6 +484,7 @@ fn update_flag_for_transfers(
               if source is InMemory(_) {
                 current = invalidate_flag(current, encoding.r11)
               }
+              current = invalidate_memory_flag(current)
             }
           }
         }
@@ -573,7 +588,7 @@ fn emit_blocks(
     let table = integers.checked_add(first_table, number)?
     let block_locations = proposal.operands.get(number)?
     var position: UInt64 = 0
-    var zero_flag: Option[ZeroFlag] = None
+    var zero_flag: Option[FlagState] = None
     for (instruction, origins) in own steps {
       let point = registers.MovePoint(block: number, before_step: position)
       mut pieces.push(Piece.Straight(emit_transfers(frame, grouped_transfers, rematerializable, point, use_vex)?))
@@ -610,16 +625,16 @@ fn emit_blocks(
       }
       Branch(check, test, yes, no) => {
         let located = locate_check(frame, check, block_locations.get(step_count)?).ok()?
-        if !flag_matches_zero_check(
-          zero_flag,
-          located,
-          is_zero_test: test is When(condition) && is_zero_condition(condition),
-        ) {
-          var code = encoding.Code.empty_with(use_vex)
-          emit_check(mut code, located)
-          mut pieces.push(Piece.Straight(own code))
+        let effective_test = match reuse_flag_test(zero_flag, located, test) {
+          Some(reused) => reused
+          None => {
+            var code = encoding.Code.empty_with(use_vex)
+            emit_check(mut code, located)
+            mut pieces.push(Piece.Straight(own code))
+            test
+          }
         }
-        emit_branch(mut pieces, test, yes: destinations.get(yes)?, no: destinations.get(no)?, next)
+        emit_branch(mut pieces, effective_test, yes: destinations.get(yes)?, no: destinations.get(no)?, next)
       }
       JumpThroughTable => {
         let address = block_locations.get(step_count)?.registers.first()?
@@ -774,15 +789,18 @@ fn select_leading_zeros(
     )
     return Some(Unit)
   }
-  if width is Bits64 {
-    let operand = use_value(definitions, mut uses, mut selected, value)?
+  if !is_narrow(width) {
+    let is_wide = width is Bits64
+    let source = use_anywhere(definitions, mut uses, mut selected, value, is_foldable: fn(bytes) {
+      bytes >= width.bytes()
+    })?
     let highest = general_register(mut uses)
     mut selected.add(
       Instruction.ScanBits(
         operator: encoding.BitCount.ScanReverse,
-        is_wide: true,
-        when_zero: 127,
-        source: Operand.Located(operand),
+        is_wide,
+        when_zero: if is_wide { 127 } else { 63 },
+        source: own source,
         target: highest,
       ),
     )
@@ -791,7 +809,7 @@ fn select_leading_zeros(
         operator: encoding.Arithmetic.ExclusiveOr,
         width: scalar.Width.Bits32,
         left: TiedRegisters(input: highest, output),
-        right: Source.Immediate(63),
+        right: Source.Immediate(if is_wide { 63 } else { 31 }),
       ),
     )
     return Some(Unit)
@@ -830,8 +848,8 @@ fn select_trailing_zeros(
   value: ssa.ValueId,
   output: registers.VirtualRegister,
 ) -> Option[Unit] {
-  let operand = use_value(definitions, mut uses, mut selected, value)?
   if is_narrow(width) {
+    let operand = use_value(definitions, mut uses, mut selected, value)?
     let bounded = general_register(mut uses)
     mut selected.add(
       Instruction.Arithmetic(
@@ -852,10 +870,12 @@ fn select_trailing_zeros(
     return Some(Unit)
   }
   let is_wide = width is Bits64
-  let source = Operand.Located(operand)
+  let source = use_anywhere(definitions, mut uses, mut selected, value, is_foldable: fn(bytes) {
+    bytes >= width.bytes()
+  })?
   if level.has_bit_manipulation() {
     mut selected.add(
-      Instruction.CountBits(operator: encoding.BitCount.TrailingZeros, is_wide, own source, target: output),
+      Instruction.CountBits(operator: encoding.BitCount.TrailingZeros, is_wide, source: own source, target: output),
     )
   } else {
     mut selected.add(
@@ -863,7 +883,7 @@ fn select_trailing_zeros(
         operator: encoding.BitCount.ScanForward,
         is_wide,
         when_zero: bit_count(width),
-        own source,
+        source: own source,
         target: output,
       ),
     )
@@ -887,21 +907,24 @@ fn select_integer(
     LeadingZeros => select_leading_zeros(definitions, mut uses, mut selected, level, width, value, output)
     TrailingZeros => select_trailing_zeros(definitions, mut uses, mut selected, level, width, value, output)
     CountOnes => {
-      let operand = if width is Bits64 {
-        use_value(definitions, mut uses, mut selected, value)?
-      } else {
-        extend(definitions, mut uses, mut selected, scalar.Signedness.Unsigned, width, value)?
-      }
       if level.has_population_count() {
+        let is_wide = width is Bits64
+        let source = if is_narrow(width) {
+          Operand.Located(extend(definitions, mut uses, mut selected, scalar.Signedness.Unsigned, width, value)?)
+        } else {
+          use_anywhere(definitions, mut uses, mut selected, value, is_foldable: fn(bytes) {
+            bytes >= width.bytes()
+          })?
+        }
         mut selected.add(
-          Instruction.CountBits(
-            operator: encoding.BitCount.Ones,
-            is_wide: true,
-            source: Operand.Located(operand),
-            target: output,
-          ),
+          Instruction.CountBits(operator: encoding.BitCount.Ones, is_wide, source: own source, target: output),
         )
       } else {
+        let operand = if width is Bits64 {
+          use_value(definitions, mut uses, mut selected, value)?
+        } else {
+          extend(definitions, mut uses, mut selected, scalar.Signedness.Unsigned, width, value)?
+        }
         count_ones_in_parallel(mut uses, mut selected, operand, output)
       }
       Some(Unit)
@@ -2132,6 +2155,10 @@ fn Definitions.region(self, contents: ssa.ValueId) -> Option[ssa.RegionId] {
   }
 }
 
+fn fits_negated_immediate(width: scalar.Width, bits: UInt64) -> Option[Int32] {
+  integers.try_from_integer[Int32, Int64](integers.wrapping_subtract(0, meaning.to_signed(width, bits))).ok()
+}
+
 fn fits_immediate(width: scalar.Width, bits: UInt64) -> Option[Int32] {
   integers.try_from_integer[Int32, Int64](meaning.to_signed(width, bits)).ok()
 }
@@ -2244,69 +2271,189 @@ fn emit_conditional_move(
   Some(Unit)
 }
 
-type ZeroFlag(register: encoding.Register, width: scalar.Width)
+type FlagMemory(base: encoding.Register, index: Option[encoding.Index], displacement: Int32)
 
-fn is_zero_condition(condition: encoding.Condition) -> Bool {
-  condition is Equal | NotEqual
+type FlagPlace =
+  | InRegister(register: encoding.Register)
+  | InMemory(memory: FlagMemory)
+
+type FlagCheck =
+  | Integers(width: scalar.Width, left: encoding.Register, right: FlagPlace)
+  | WithImmediate(width: scalar.Width, left: FlagPlace, right: Int32)
+  | TestBits(width: scalar.Width, left: encoding.Register, right: FlagPlace)
+  | TestImmediate(width: scalar.Width, left: FlagPlace, right: Int32)
+  | TestBit(bits: encoding.Register, index: encoding.Register)
+  | Floats(precision: meaning.Precision, left: encoding.Register, right: FlagPlace)
+
+type FlagState =
+  | ZeroOrSign(register: encoding.Register, width: scalar.Width)
+  | Compared(check: FlagCheck)
+
+fn flag_place_of(place: encoding.Place) -> Option[FlagPlace] {
+  match place {
+    InRegister(register) => Some(FlagPlace.InRegister(register))
+    InMemory(Based(base, index, displacement)) => Some(FlagPlace.InMemory(FlagMemory(base, index, displacement)))
+    InMemory(AtSymbol(..)) => None
+  }
 }
 
-fn invalidate_flag(flag: Option[ZeroFlag], register: encoding.Register) -> Option[ZeroFlag] {
+fn flag_check_of(check: Check[encoding.Register, encoding.Place]) -> Option[FlagCheck] {
+  match check {
+    Integers(width, left, right) => Some(FlagCheck.Integers(width, left, right: flag_place_of(right)?))
+    WithImmediate(width, left, right) => Some(FlagCheck.WithImmediate(width, left: flag_place_of(left)?, right))
+    TestBits(width, left, right) => Some(FlagCheck.TestBits(width, left, right: flag_place_of(right)?))
+    TestImmediate(width, left, right) => Some(FlagCheck.TestImmediate(width, left: flag_place_of(left)?, right))
+    TestBit(bits, index) => Some(FlagCheck.TestBit(bits, index))
+    Floats(precision, left, right) => Some(FlagCheck.Floats(precision, left, right: flag_place_of(right)?))
+  }
+}
+
+fn compared_flag(check: Check[encoding.Register, encoding.Place]) -> Option[FlagState] {
+  Some(FlagState.Compared(check: flag_check_of(check)?))
+}
+
+fn flag_place_uses_register(place: FlagPlace, register: encoding.Register) -> Bool {
+  match place {
+    InRegister(placed) => placed == register
+    InMemory(memory) => {
+      if memory.base == register {
+        return true
+      }
+      match memory.index {
+        Some(index) => index.register == register
+        None => false
+      }
+    }
+  }
+}
+
+fn check_uses_register(check: FlagCheck, register: encoding.Register) -> Bool {
+  match check {
+    Integers(left, right, ..) | TestBits(left, right, ..) | Floats(left, right, ..) =>
+      left == register || flag_place_uses_register(right, register)
+    WithImmediate(left, ..) | TestImmediate(left, ..) => flag_place_uses_register(left, register)
+    TestBit(bits, index) => bits == register || index == register
+  }
+}
+
+fn check_uses_memory(check: FlagCheck) -> Bool {
+  match check {
+    Integers(right, ..) | TestBits(right, ..) | Floats(right, ..) => right is InMemory(_)
+    WithImmediate(left, ..) | TestImmediate(left, ..) => left is InMemory(_)
+    TestBit(..) => false
+  }
+}
+
+fn invalidate_flag(flag: Option[FlagState], register: encoding.Register) -> Option[FlagState] {
   match flag {
-    Some((register: flag_register, ..)) if flag_register == register => None
+    Some(ZeroOrSign(register: flag_register, ..)) if flag_register == register => None
+    Some(Compared(check)) if check_uses_register(check, register) => None
     _ => flag
   }
 }
 
-fn flag_matches_zero_check(
-  flag: Option[ZeroFlag],
-  check: Check[encoding.Register, encoding.Place],
-  is_zero_test: Bool,
-) -> Bool {
-  if !is_zero_test {
-    return false
+fn invalidate_memory_flag(flag: Option[FlagState]) -> Option[FlagState] {
+  match flag {
+    Some(Compared(check)) if check_uses_memory(check) => None
+    _ => flag
   }
-  match flag, check {
-    Some((register: flag_register, width: flag_width)), WithImmediate(width, left: InRegister(register), right: 0) =>
-      register == flag_register && width == flag_width
-    _, _ => false
+}
+
+fn zero_or_sign_condition(condition: encoding.Condition) -> Option[encoding.Condition] {
+  match condition {
+    Equal | NotEqual | Sign | NotSign => Some(condition)
+    Less => Some(encoding.Condition.Sign)
+    GreaterOrEqual => Some(encoding.Condition.NotSign)
+    _ => None
+  }
+}
+
+fn reuse_flag_condition(
+  flag: Option[FlagState],
+  check: Check[encoding.Register, encoding.Place],
+  condition: encoding.Condition,
+) -> Option[encoding.Condition] {
+  match flag {
+    Some(Compared(saved)) if flag_check_of(check) == Some(saved) => Some(condition)
+    Some(ZeroOrSign(register: flag_register, width: flag_width)) => match check {
+      WithImmediate(width, left: InRegister(register), right: 0) if register == flag_register && width == flag_width =>
+        zero_or_sign_condition(condition)
+      _ => None
+    }
+    None => None
+    Some(Compared(_)) => None
+  }
+}
+
+fn reuse_flag_test(
+  flag: Option[FlagState],
+  check: Check[encoding.Register, encoding.Place],
+  test: FlagTest,
+) -> Option[FlagTest] {
+  match test {
+    When(condition) => Some(FlagTest.When(reuse_flag_condition(flag, check, condition)?))
+    WhenOrderedEqual => match flag {
+      Some(Compared(saved)) if flag_check_of(check) == Some(saved) => Some(test)
+      _ => None
+    }
+  }
+}
+
+fn reuse_move_condition(
+  flag: Option[FlagState],
+  check: Check[encoding.Register, encoding.Place],
+  condition: MoveCondition,
+) -> Option[MoveCondition] {
+  match condition {
+    When(flag_condition) => Some(MoveCondition.When(reuse_flag_condition(flag, check, flag_condition)?))
+    WhenUnorderedOrNotEqual => match flag {
+      Some(Compared(saved)) if flag_check_of(check) == Some(saved) => Some(condition)
+      _ => None
+    }
   }
 }
 
 fn emit_sum(
   code: mut encoding.Code,
+  width: scalar.Width,
   left: encoding.Register,
   right: encoding.Register,
   target: encoding.Register,
-  flag: Option[ZeroFlag],
-) -> Option[ZeroFlag] {
+  flag: Option[FlagState],
+) -> Option[FlagState] {
   if target != left && target == right {
-    mut code.arithmetic(encoding.Arithmetic.Add, wide, target, place_of(left))
-    return Some(ZeroFlag(register: target, width: wide))
+    mut code.arithmetic(encoding.Arithmetic.Add, width, target, place_of(left))
+    return Some(FlagState.ZeroOrSign(register: target, width))
   }
   if target != left && right != encoding.rsp {
     let index = encoding.Index(register: right, scale: encoding.Scale.One)
-    mut code.load_address(target, encoding.Memory.Based(base: left, index: Some(index), displacement: 0))
+    mut code.load_address_of(width, target, encoding.Memory.Based(base: left, index: Some(index), displacement: 0))
     return invalidate_flag(flag, target)
   }
   if target != left {
-    mut code.move(target, left)
+    if width is Bits64 {
+      mut code.move(target, left)
+    } else {
+      mut code.move_word(target, left)
+    }
   }
-  mut code.arithmetic(encoding.Arithmetic.Add, wide, target, place_of(right))
-  Some(ZeroFlag(register: target, width: wide))
+  mut code.arithmetic(encoding.Arithmetic.Add, width, target, place_of(right))
+  Some(FlagState.ZeroOrSign(register: target, width))
 }
 
 fn emit_immediate_sum(
   code: mut encoding.Code,
+  width: scalar.Width,
   left: encoding.Register,
   right: Int32,
   target: encoding.Register,
-  flag: Option[ZeroFlag],
-) -> Option[ZeroFlag] {
+  flag: Option[FlagState],
+) -> Option[FlagState] {
   if target == left {
-    mut code.arithmetic_immediate(encoding.Arithmetic.Add, wide, place_of(target), right)
-    Some(ZeroFlag(register: target, width: wide))
+    mut code.arithmetic_immediate(encoding.Arithmetic.Add, width, place_of(target), right)
+    Some(FlagState.ZeroOrSign(register: target, width))
   } else {
-    mut code.load_address(target, encoding.Memory.Based(base: left, index: None, displacement: right))
+    mut code.load_address_of(width, target, encoding.Memory.Based(base: left, index: None, displacement: right))
     invalidate_flag(flag, target)
   }
 }
@@ -2498,11 +2645,11 @@ fn emit_instruction(
   frame: Frame,
   instruction: Instruction[encoding.Register, encoding.Place, BoundedMemory, encoding.Register],
   table: UInt64,
-  flag: Option[ZeroFlag],
+  flag: Option[FlagState],
   use_vex: Bool,
-) -> Option[Option[ZeroFlag]] {
+) -> Option[Option[FlagState]] {
   var code = encoding.Code.empty_with(use_vex)
-  var next_flag: Option[ZeroFlag] = None
+  var next_flag: Option[FlagState] = None
   match instruction {
     Receive => next_flag = flag
     Copy(class, source, target) => match class {
@@ -2546,11 +2693,11 @@ fn emit_instruction(
     }
     Store(width, value, address) => {
       mut code.store(width, address, value)
-      next_flag = flag
+      next_flag = invalidate_memory_flag(flag)
     }
     StoreImmediate(width, value, address) => {
       mut code.store_immediate(width, address, value)
-      next_flag = flag
+      next_flag = invalidate_memory_flag(flag)
     }
     ModifyMemory(operator, width, address, source: Immediate(value)) => {
       mut code.arithmetic_immediate(operator, width, encoding.Place.InMemory(copy address), value)
@@ -2562,7 +2709,7 @@ fn emit_instruction(
     }
     StoreFloat(precision, value, address) => {
       mut code.store_float(precision, address, value)
-      next_flag = flag
+      next_flag = invalidate_memory_flag(flag)
     }
     ClearVector(target) => {
       mut code.combine_bits(encoding.Bitwise.ExclusiveOr, target, place_of(target))
@@ -2600,7 +2747,7 @@ fn emit_instruction(
     }
     StoreVector(value, address) => {
       mut code.store_vector(address, value)
-      next_flag = flag
+      next_flag = invalidate_memory_flag(flag)
     }
     SplatVectorInteger(lane, source, target) => {
       match lane {
@@ -2701,24 +2848,29 @@ fn emit_instruction(
     }
     Arithmetic(operator, width, left, right: Immediate(value)) => {
       mut code.arithmetic_immediate(operator, width, place_of(left), value)
-      if !(operator is Compare) {
-        next_flag = Some(ZeroFlag(register: left, width))
+      if operator is Compare {
+        next_flag = compared_flag(Check.WithImmediate(width, left: place_of(left), right: value))
+      } else {
+        next_flag = Some(FlagState.ZeroOrSign(register: left, width))
       }
     }
     Arithmetic(operator, width, left, right: From(place)) => {
       mut code.arithmetic(operator, width, left, place)
-      if !(operator is Compare) {
-        next_flag = Some(ZeroFlag(register: left, width))
+      if operator is Compare {
+        next_flag = compared_flag(Check.Integers(width, left, right: copy place))
+      } else {
+        next_flag = Some(FlagState.ZeroOrSign(register: left, width))
       }
     }
-    Add(left, right, target) => next_flag = emit_sum(mut code, left, right, target, flag)
-    AddImmediate(left, right, target) => next_flag = emit_immediate_sum(mut code, left, right, target, flag)
+    Add(width, left, right, target) => next_flag = emit_sum(mut code, width, left, right, target, flag)
+    AddImmediate(width, left, right, target) =>
+      next_flag = emit_immediate_sum(mut code, width, left, right, target, flag)
     Transform(operator, width, value) => {
       mut code.group(operator, width, place_of(value))
       if operator is Complement {
         next_flag = invalidate_flag(flag, value)
       } else if operator is Negate {
-        next_flag = Some(ZeroFlag(register: value, width))
+        next_flag = Some(FlagState.ZeroOrSign(register: value, width))
       }
     }
     Multiply(is_wide, left, right) => mut code.multiply(is_wide, left, right)
@@ -2751,7 +2903,7 @@ fn emit_instruction(
         From(register) =>
           mut code.arithmetic(encoding.Arithmetic.AddWithCarry, high_width, high_left, place_of(register))
       }
-      next_flag = Some(ZeroFlag(register: high_left, width: high_width))
+      next_flag = Some(FlagState.ZeroOrSign(register: high_left, width: high_width))
     }
     Divide(signedness: Signed, is_wide, divisor) => {
       mut code.extend_dividend(is_wide)
@@ -2770,6 +2922,14 @@ fn emit_instruction(
     ShiftDoubleLeftImmediate(is_wide, target, source, amount) =>
       mut code.shift_double_left_immediate(is_wide, target, source, amount)
     ZeroHighBits(is_wide, source, index, target) => mut code.zero_high_bits(is_wide, target, source, index)
+    AndNot(is_wide, inverted, source, target) => {
+      mut code.and_not(is_wide, target, inverted, source)
+      next_flag = Some(FlagState.ZeroOrSign(register: target, width: width_of(is_wide)))
+    }
+    BitManipulation(operator, is_wide, source, target) => {
+      mut code.bit_manipulation(operator, is_wide, target, source)
+      next_flag = Some(FlagState.ZeroOrSign(register: target, width: width_of(is_wide)))
+    }
     SwapBytes(is_wide, value) => {
       mut code.swap_bytes(is_wide, value)
       next_flag = invalidate_flag(flag, value)
@@ -2781,31 +2941,32 @@ fn emit_instruction(
       mut code.move_if(encoding.Condition.Equal, target, encoding.r11)
     }
     SetIf(check, test, target) => {
-      let reuses_flag = flag_matches_zero_check(
-        flag,
-        check,
-        is_zero_test: test is When(condition) && is_zero_condition(condition),
-      )
-      if !reuses_flag {
-        emit_check(mut code, check)
+      let (effective_test, active_flag) = match reuse_flag_test(flag, check, test) {
+        Some(reused) => (reused, flag)
+        None => {
+          emit_check(mut code, check)
+          (test, compared_flag(check))
+        }
       }
-      emit_set(mut code, test, target)
-      if reuses_flag && test is When(_) {
-        next_flag = invalidate_flag(flag, target)
+      emit_set(mut code, effective_test, target)
+      next_flag = match effective_test {
+        When(_) => invalidate_flag(active_flag, target)
+        WhenOrderedEqual => None
       }
     }
     MoveIf(check, condition, class, initial, replacement) => {
-      let reuses_flag = flag_matches_zero_check(
-        flag,
-        check,
-        is_zero_test: condition is When(flag_condition) && is_zero_condition(flag_condition),
-      )
-      if !reuses_flag {
-        emit_check(mut code, check)
+      let (effective_condition, active_flag) = match reuse_move_condition(flag, check, condition) {
+        Some(reused) => (reused, flag)
+        None => {
+          emit_check(mut code, check)
+          (condition, compared_flag(check))
+        }
       }
-      emit_conditional_move(mut code, condition, class, initial, replacement)?
-      if reuses_flag {
-        next_flag = if class is General { invalidate_flag(flag, initial) } else { flag }
+      emit_conditional_move(mut code, effective_condition, class, initial, replacement)?
+      next_flag = if class is General {
+        invalidate_flag(active_flag, initial)
+      } else {
+        active_flag
       }
     }
     LoadTableTarget(position, target, ..) => {
@@ -2816,7 +2977,7 @@ fn emit_instruction(
     Call(target) => emit_call(mut code, target)
     CopyBytes(source, target, spec) => {
       copy_bytes(mut code, source, target, spec)
-      next_flag = invalidate_flag(flag, encoding.r11)
+      next_flag = invalidate_memory_flag(invalidate_flag(flag, encoding.r11))
     }
     AtomicExchange(value, address) => mut code.exchange(address, value)
     AtomicAdd(value, address) => mut code.exchange_add(address, value)
@@ -3484,6 +3645,111 @@ fn select_arithmetic(
   Some(Unit)
 }
 
+type ScaledTerm(value: ssa.ValueId, scale: encoding.Scale)
+
+fn match_scaled_term(definitions: Definitions, width: scalar.Width, term: ssa.ValueId) -> Option[ScaledTerm] {
+  if !(definitions.usage(term) is Once) {
+    return None
+  }
+  match definitions.operation(term) {
+    Some(Binary(operator: OnIntegers(operator: ShiftLeft, width: shift_width), left, right)) if shift_width == width => {
+      let amount = definitions.constant(right)?
+      match amount {
+        1 => Some(ScaledTerm(value: left, scale: encoding.Scale.Two))
+        2 => Some(ScaledTerm(value: left, scale: encoding.Scale.Four))
+        3 => Some(ScaledTerm(value: left, scale: encoding.Scale.Eight))
+        _ => None
+      }
+    }
+    Some(Binary(operator: OnIntegers(operator: Multiply, width: mul_width), left, right)) if mul_width == width => {
+      if definitions.constant(right) is Some(bits) {
+        Some(ScaledTerm(value: left, scale: scale_of(meaning.truncate(width, bits))?))
+      } else if definitions.constant(left) is Some(bits) {
+        Some(ScaledTerm(value: right, scale: scale_of(meaning.truncate(width, bits))?))
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+type DisplacedTerm(base: ssa.ValueId, displacement: Displacement)
+
+fn displacement_of(value: Int32) -> Option[Displacement] {
+  if -largest_displacement <= value && value <= largest_displacement {
+    Some(Displacement(value))
+  } else {
+    None
+  }
+}
+
+fn match_displaced_term(definitions: Definitions, width: scalar.Width, term: ssa.ValueId) -> Option[DisplacedTerm] {
+  if !(definitions.usage(term) is Once) {
+    return None
+  }
+  match definitions.operation(term) {
+    Some(Binary(operator: OnIntegers(operator: Add, width: add_width), left, right)) if add_width == width => {
+      if definitions.constant(right) is Some(bits) {
+        Some(DisplacedTerm(base: left, displacement: displacement_of(fits_immediate(width, bits)?)?))
+      } else if definitions.constant(left) is Some(bits) {
+        Some(DisplacedTerm(base: right, displacement: displacement_of(fits_immediate(width, bits)?)?))
+      } else {
+        None
+      }
+    }
+    Some(Binary(operator: OnIntegers(operator: Subtract, width: sub_width), left, right)) if sub_width == width => {
+      let bits = definitions.constant(right)?
+      Some(DisplacedTerm(base: left, displacement: displacement_of(fits_negated_immediate(width, bits)?)?))
+    }
+    _ => None
+  }
+}
+
+fn select_sum_with_lea(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Bool] {
+  let scaled = match match_scaled_term(definitions, width, right) {
+    Some(term) => Some((left, term))
+    None => match match_scaled_term(definitions, width, left) {
+      Some(term) => Some((right, term))
+      None => None
+    }
+  }
+  if scaled is Some((base_term, index_term)) {
+    let (base_value, displacement) = match match_displaced_term(definitions, width, base_term) {
+      Some(displaced) => (displaced.base, displaced.displacement)
+      None => (base_term, Displacement(0))
+    }
+    let base = use_value(definitions, mut uses, mut selected, base_value)?
+    let index = use_value(definitions, mut uses, mut selected, index_term.value)?
+    let address = indexed_by(base, index, index_term.scale, displacement)
+    mut selected.add(Instruction.LoadAddress(own address, target: output))
+    return Some(true)
+  }
+  let displaced = match match_displaced_term(definitions, width, left) {
+    Some(term) => Some((term, right))
+    None => match match_displaced_term(definitions, width, right) {
+      Some(term) => Some((term, left))
+      None => None
+    }
+  }
+  if displaced is Some((base_term, index_value)) {
+    let base = use_value(definitions, mut uses, mut selected, base_term.base)?
+    let index = use_value(definitions, mut uses, mut selected, index_value)?
+    let address = indexed_by(base, index, encoding.Scale.One, displacement: base_term.displacement)
+    mut selected.add(Instruction.LoadAddress(own address, target: output))
+    return Some(true)
+  }
+  Some(false)
+}
+
 fn select_sum(
   definitions: Definitions,
   uses: mut Uses,
@@ -3493,12 +3759,16 @@ fn select_sum(
   right: ssa.ValueId,
   output: registers.VirtualRegister,
 ) -> Option[Unit] {
-  let first = use_value(definitions, mut uses, mut selected, left)?
+  let operation_width = register_width(width)
   if definitions.constant(right) is Some(bits) && fits_immediate(width, bits) is Some(immediate) {
-    mut selected.add(Instruction.AddImmediate(left: first, right: immediate, target: output))
+    let first = use_value(definitions, mut uses, mut selected, left)?
+    mut selected.add(Instruction.AddImmediate(width: operation_width, left: first, right: immediate, target: output))
     return Some(Unit)
   }
-  let operation_width = register_width(width)
+  if width is Bits64 && select_sum_with_lea(definitions, mut uses, mut selected, width, left, right, output)? {
+    return Some(Unit)
+  }
+  let first = use_value(definitions, mut uses, mut selected, left)?
   let folded = uses.fold_load(definitions, right, selected.point, is_foldable: fn(bytes) {
     bytes >= operation_width.bytes()
   })
@@ -3513,7 +3783,7 @@ fn select_sum(
     )
     None => {
       let second = use_value(definitions, mut uses, mut selected, right)?
-      mut selected.add(Instruction.Add(left: first, right: second, target: output))
+      mut selected.add(Instruction.Add(width: operation_width, left: first, right: second, target: output))
     }
   }
   Some(Unit)
@@ -3559,10 +3829,24 @@ fn select_product(
       )
       return Some(Unit)
     }
-    if factor_stride(factor) is Some(factors) && factors.scale is One {
+    if factor_stride(factor) is Some(factors) {
       let value = use_value(definitions, mut uses, mut selected, left)?
       let address = indexed_by(value, value, factors.multiplier, displacement: Displacement(0))
-      mut selected.add(Instruction.LoadAddress(own address, target: output))
+      let shift = scale_shift(factors.scale)
+      if shift == 0 {
+        mut selected.add(Instruction.LoadAddress(own address, target: output))
+      } else {
+        let scaled = general_register(mut uses)
+        mut selected.add(Instruction.LoadAddress(own address, target: scaled))
+        mut selected.add(
+          Instruction.ShiftImmediate(
+            operator: encoding.Shift.ShiftLeft,
+            width: operation_width,
+            value: TiedRegisters(input: scaled, output),
+            amount: shift,
+          ),
+        )
+      }
       return Some(Unit)
     }
     if fits_immediate(width, bits) is Some(immediate) {
@@ -3687,15 +3971,15 @@ fn select_division(
     use_value(definitions, mut uses, mut selected, left)?
   }
   let divisor = if is_narrow(width) {
-    extend(definitions, mut uses, mut selected, signedness, width, right)?
+    Operand.Located(extend(definitions, mut uses, mut selected, signedness, width, right)?)
   } else {
-    use_value(definitions, mut uses, mut selected, right)?
+    use_anywhere(definitions, mut uses, mut selected, right, is_foldable: fn(bytes) { bytes >= width.bytes() })?
   }
   let unused = general_register(mut uses)
   let quotient = if wanted is Quotient { output } else { unused }
   let remainder = if wanted is Remainder { output } else { unused }
   mut selected.add_pinned(
-    Instruction.Divide(signedness, is_wide: width is Bits64, divisor: Operand.Located(divisor)),
+    Instruction.Divide(signedness, is_wide: width is Bits64, divisor: own divisor),
     pinned: [reads_from(dividend, rax), writes_to(quotient, rax), writes_early_to(remainder, rdx)],
     clobbers: [],
   )
@@ -3715,8 +3999,8 @@ fn select_shift(
 ) -> Option[Unit] {
   let operation_width = if operator is ShiftLeft { register_width(width) } else { width }
   let bits = bit_count(width)
-  let value = use_value(definitions, mut uses, mut selected, left)?
   if definitions.constant(right) is Some(amount) {
+    let value = use_value(definitions, mut uses, mut selected, left)?
     let amount = integers.try_from_integer[UInt8, UInt64](amount % bits).ok()?
     if amount == 0 {
       mut selected.add(copy_register(registers.RegisterClass.General, value, output))
@@ -3732,19 +4016,18 @@ fn select_shift(
     }
     return Some(Unit)
   }
-  let amount = use_value(definitions, mut uses, mut selected, right)?
   if level.has_bit_manipulation() && !is_narrow(width) && !(operator is RotateLeft) {
+    let source = use_anywhere(definitions, mut uses, mut selected, left, is_foldable: fn(bytes) {
+      bytes >= width.bytes()
+    })?
+    let amount = use_value(definitions, mut uses, mut selected, right)?
     mut selected.add(
-      Instruction.ShiftWithoutFlags(
-        operator,
-        is_wide: width is Bits64,
-        value: Operand.Located(value),
-        amount,
-        target: output,
-      ),
+      Instruction.ShiftWithoutFlags(operator, is_wide: width is Bits64, value: own source, amount, target: output),
     )
     return Some(Unit)
   }
+  let value = use_value(definitions, mut uses, mut selected, left)?
+  let amount = use_value(definitions, mut uses, mut selected, right)?
   let masked = if is_narrow(width) {
     let masked = general_register(mut uses)
     mut selected.add(
@@ -3905,6 +4188,83 @@ fn is_bounded_shift_count(definitions: Definitions, width: scalar.Width, index: 
   }
 }
 
+fn is_minus_one(definitions: Definitions, width: scalar.Width, value: ssa.ValueId) -> Bool {
+  definitions.constant(value) is Some(bits) && meaning.truncate(width, bits) == meaning.maximum_of(width)
+}
+
+fn match_decrement_of(
+  definitions: Definitions,
+  width: scalar.Width,
+  value: ssa.ValueId,
+  candidate: ssa.ValueId,
+) -> Bool {
+  if is_narrow(width) || !(definitions.usage(candidate) is Once) {
+    return false
+  }
+  match definitions.operation(candidate) {
+    Some(Binary(operator: OnIntegers(operator: Subtract, width: sub_width), left, right)) if sub_width == width =>
+      left == value && definitions.constant(right) is Some(bits) && meaning.truncate(width, bits) == 1
+    Some(Binary(operator: OnIntegers(operator: Add, width: add_width), left, right)) if add_width == width =>
+      (left == value && is_minus_one(definitions, width, right))
+        || (right == value && is_minus_one(definitions, width, left))
+    _ => false
+  }
+}
+
+fn match_negation_of(
+  definitions: Definitions,
+  width: scalar.Width,
+  value: ssa.ValueId,
+  candidate: ssa.ValueId,
+) -> Bool {
+  if is_narrow(width) || !(definitions.usage(candidate) is Once) {
+    return false
+  }
+  match definitions.operation(candidate) {
+    Some(Binary(operator: OnIntegers(operator: Subtract, width: sub_width), left, right)) if sub_width == width =>
+      right == value && definitions.constant(left) is Some(bits) && meaning.truncate(width, bits) == 0
+    _ => false
+  }
+}
+
+fn match_complement(definitions: Definitions, width: scalar.Width, candidate: ssa.ValueId) -> Option[ssa.ValueId] {
+  if is_narrow(width) || !(definitions.usage(candidate) is Once) {
+    return None
+  }
+  match definitions.operation(candidate) {
+    Some(Unary(operator: OnInteger(operator: Complement, width: unary_width), value)) if unary_width == width =>
+      Some(value)
+    Some(Binary(operator: OnIntegers(operator: ExclusiveOr, width: xor_width), left, right)) if xor_width == width => {
+      if is_minus_one(definitions, width, right) {
+        Some(left)
+      } else if is_minus_one(definitions, width, left) {
+        Some(right)
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+fn select_bit_manipulation(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  operator: encoding.BitManipulation,
+  width: scalar.Width,
+  value: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let source = use_anywhere(definitions, mut uses, mut selected, value, is_foldable: fn(bytes) {
+    bytes >= width.bytes()
+  })?
+  mut selected.add(
+    Instruction.BitManipulation(operator, is_wide: width is Bits64, source: own source, target: output),
+  )
+  Some(Unit)
+}
+
 fn select_conjunction(
   definitions: Definitions,
   uses: mut Uses,
@@ -3915,27 +4275,89 @@ fn select_conjunction(
   right: ssa.ValueId,
   output: registers.VirtualRegister,
 ) -> Option[Unit] {
-  if level.has_bit_manipulation() && match_zero_high_bits(definitions, width, left, right) is Some(matched) {
-    let source = use_anywhere(definitions, mut uses, mut selected, matched.source, is_foldable: fn(bytes) {
-      bytes >= width.bytes()
-    })?
-    let raw_index = use_value(definitions, mut uses, mut selected, matched.index)?
-    let index = if is_bounded_shift_count(definitions, width, matched.index) {
-      raw_index
-    } else {
-      let masked = general_register(mut uses)
-      mut selected.add(
-        Instruction.Arithmetic(
-          operator: encoding.Arithmetic.And,
-          width: scalar.Width.Bits32,
-          left: TiedRegisters(input: raw_index, output: masked),
-          right: Source.Immediate(if width is Bits64 { 63 } else { 31 }),
-        ),
+  if level.has_bit_manipulation() {
+    if match_decrement_of(definitions, width, left, right) {
+      return select_bit_manipulation(
+        definitions,
+        mut uses,
+        mut selected,
+        encoding.BitManipulation.ResetLowest,
+        width,
+        left,
+        output,
       )
-      masked
     }
-    mut selected.add(Instruction.ZeroHighBits(is_wide: width is Bits64, source: own source, index, target: output))
-    return Some(Unit)
+    if match_decrement_of(definitions, width, right, left) {
+      return select_bit_manipulation(
+        definitions,
+        mut uses,
+        mut selected,
+        encoding.BitManipulation.ResetLowest,
+        width,
+        right,
+        output,
+      )
+    }
+    if match_negation_of(definitions, width, left, right) {
+      return select_bit_manipulation(
+        definitions,
+        mut uses,
+        mut selected,
+        encoding.BitManipulation.IsolateLowest,
+        width,
+        left,
+        output,
+      )
+    }
+    if match_negation_of(definitions, width, right, left) {
+      return select_bit_manipulation(
+        definitions,
+        mut uses,
+        mut selected,
+        encoding.BitManipulation.IsolateLowest,
+        width,
+        right,
+        output,
+      )
+    }
+    if match_complement(definitions, width, left) is Some(inverted_value) {
+      let inverted = use_value(definitions, mut uses, mut selected, inverted_value)?
+      let source = use_anywhere(definitions, mut uses, mut selected, right, is_foldable: fn(bytes) {
+        bytes >= width.bytes()
+      })?
+      mut selected.add(Instruction.AndNot(is_wide: width is Bits64, inverted, source: own source, target: output))
+      return Some(Unit)
+    }
+    if match_complement(definitions, width, right) is Some(inverted_value) {
+      let inverted = use_value(definitions, mut uses, mut selected, inverted_value)?
+      let source = use_anywhere(definitions, mut uses, mut selected, left, is_foldable: fn(bytes) {
+        bytes >= width.bytes()
+      })?
+      mut selected.add(Instruction.AndNot(is_wide: width is Bits64, inverted, source: own source, target: output))
+      return Some(Unit)
+    }
+    if match_zero_high_bits(definitions, width, left, right) is Some(matched) {
+      let source = use_anywhere(definitions, mut uses, mut selected, matched.source, is_foldable: fn(bytes) {
+        bytes >= width.bytes()
+      })?
+      let raw_index = use_value(definitions, mut uses, mut selected, matched.index)?
+      let index = if is_bounded_shift_count(definitions, width, matched.index) {
+        raw_index
+      } else {
+        let masked = general_register(mut uses)
+        mut selected.add(
+          Instruction.Arithmetic(
+            operator: encoding.Arithmetic.And,
+            width: scalar.Width.Bits32,
+            left: TiedRegisters(input: raw_index, output: masked),
+            right: Source.Immediate(if width is Bits64 { 63 } else { 31 }),
+          ),
+        )
+        masked
+      }
+      mut selected.add(Instruction.ZeroHighBits(is_wide: width is Bits64, source: own source, index, target: output))
+      return Some(Unit)
+    }
   }
   let mask: Option[scalar.Width] = match definitions.constant(right) {
     Some(0xFF) => Some(scalar.Width.Bits8)
@@ -4151,6 +4573,13 @@ fn select_integers(
           output,
         )
       }
+      if definitions.constant(right) is Some(bits) && fits_negated_immediate(width, bits) is Some(immediate) {
+        let value = use_value(definitions, mut uses, mut selected, left)?
+        mut selected.add(
+          Instruction.AddImmediate(width: operation_width, left: value, right: immediate, target: output),
+        )
+        return Some(Unit)
+      }
       select_arithmetic(definitions, mut uses, mut selected, encoding.Arithmetic.Subtract, width, left, right, output)
     }
     Multiply => select_product(definitions, mut uses, mut selected, width, left, right, output)
@@ -4185,16 +4614,42 @@ fn select_integers(
       }
       select_arithmetic(definitions, mut uses, mut selected, encoding.Arithmetic.Or, width, left, right, output)
     }
-    ExclusiveOr => select_arithmetic(
-      definitions,
-      mut uses,
-      mut selected,
-      encoding.Arithmetic.ExclusiveOr,
-      width,
-      left,
-      right,
-      output,
-    )
+    ExclusiveOr => {
+      if level.has_bit_manipulation() {
+        if match_decrement_of(definitions, width, left, right) {
+          return select_bit_manipulation(
+            definitions,
+            mut uses,
+            mut selected,
+            encoding.BitManipulation.MaskLowest,
+            width,
+            left,
+            output,
+          )
+        }
+        if match_decrement_of(definitions, width, right, left) {
+          return select_bit_manipulation(
+            definitions,
+            mut uses,
+            mut selected,
+            encoding.BitManipulation.MaskLowest,
+            width,
+            right,
+            output,
+          )
+        }
+      }
+      select_arithmetic(
+        definitions,
+        mut uses,
+        mut selected,
+        encoding.Arithmetic.ExclusiveOr,
+        width,
+        left,
+        right,
+        output,
+      )
+    }
     ShiftLeft | ShiftRight(_) | RotateLeft => {
       let shift = match operator {
         ShiftLeft => encoding.Shift.ShiftLeft
@@ -4521,8 +4976,8 @@ type Instruction[Register, Place, Memory, Tied] =
   )
   | Extend(signedness: scalar.Signedness, width: scalar.Width, source: Place, target: Register)
   | Arithmetic(operator: encoding.Arithmetic, width: scalar.Width, left: Tied, right: Source[Place])
-  | Add(left: Register, right: Register, target: Register)
-  | AddImmediate(left: Register, right: Int32, target: Register)
+  | Add(width: scalar.Width, left: Register, right: Register, target: Register)
+  | AddImmediate(width: scalar.Width, left: Register, right: Int32, target: Register)
   | Transform(operator: encoding.Group, width: scalar.Width, value: Tied)
   | Multiply(is_wide: Bool, left: Tied, right: Place)
   | MultiplyImmediate(is_wide: Bool, left: Place, right: Int32, target: Register)
@@ -4548,6 +5003,8 @@ type Instruction[Register, Place, Memory, Tied] =
   )
   | ShiftDoubleLeftImmediate(is_wide: Bool, target: Tied, source: Register, amount: UInt8)
   | ZeroHighBits(is_wide: Bool, source: Place, index: Register, target: Register)
+  | AndNot(is_wide: Bool, inverted: Register, source: Place, target: Register)
+  | BitManipulation(operator: encoding.BitManipulation, is_wide: Bool, source: Place, target: Register)
   | SwapBytes(is_wide: Bool, value: Tied)
   | CountBits(operator: encoding.BitCount, is_wide: Bool, source: Place, target: Register)
   | ScanBits(operator: encoding.BitCount, is_wide: Bool, when_zero: UInt64, source: Place, target: Register)
@@ -4803,12 +5260,14 @@ fn map_operands[Register, Place, Memory, Tied, Error](
       Instruction.Extend(signedness, width, source: map_place(source)?, target: map_register(target, Access.Written)?)
     Arithmetic(operator, width, left, right) =>
       Instruction.Arithmetic(operator, width, left: map_tied(left)?, right: map_source(right, map_place)?)
-    Add(left, right, target) => Instruction.Add(
+    Add(width, left, right, target) => Instruction.Add(
+      width,
       left: map_register(left, Access.Read)?,
       right: map_register(right, Access.Read)?,
       target: map_register(target, Access.Written)?,
     )
-    AddImmediate(left, right, target) => Instruction.AddImmediate(
+    AddImmediate(width, left, right, target) => Instruction.AddImmediate(
+      width,
       left: map_register(left, Access.Read)?,
       right,
       target: map_register(target, Access.Written)?,
@@ -4867,6 +5326,18 @@ fn map_operands[Register, Place, Memory, Tied, Error](
       is_wide,
       source: map_place(source)?,
       index: map_register(index, Access.Read)?,
+      target: map_register(target, Access.Written)?,
+    )
+    AndNot(is_wide, inverted, source, target) => Instruction.AndNot(
+      is_wide,
+      inverted: map_register(inverted, Access.Read)?,
+      source: map_place(source)?,
+      target: map_register(target, Access.Written)?,
+    )
+    BitManipulation(operator, is_wide, source, target) => Instruction.BitManipulation(
+      operator,
+      is_wide,
+      source: map_place(source)?,
       target: map_register(target, Access.Written)?,
     )
     SwapBytes(is_wide, value) => Instruction.SwapBytes(is_wide, value: map_tied(value)?)
@@ -5900,10 +6371,30 @@ fn select_zero_store_run(
     total_bytes = extended
     end += 1
   }
-  if total_bytes < 16 {
+  if total_bytes < 8 || (total_bytes < 16 && end - start < 2) {
     return Some(0)
   }
   let base_address = use_plan(definitions, mut uses, mut selected, first.plan)?
+  if total_bytes < 16 {
+    mut selected.add(
+      Instruction.StoreImmediate(
+        width: scalar.Width.Bits64,
+        value: 0,
+        address: Address(base: copy base_address.base, displacement: base_address.displacement),
+      ),
+    )
+    if total_bytes > 8 {
+      let displacement = offset_by(base_address.displacement, total_bytes - 8)?
+      mut selected.add(
+        Instruction.StoreImmediate(
+          width: scalar.Width.Bits64,
+          value: 0,
+          address: Address(base: copy base_address.base, displacement),
+        ),
+      )
+    }
+    return Some(end - start)
+  }
   let zero = vector_register(mut uses)
   mut selected.add(Instruction.ClearVector(target: zero))
   var offset: UInt64 = 0
