@@ -863,6 +863,7 @@ public fn write_relation[Callee](
 public type HeapPart[Callee] =
   | Buffer(element: Component[Callee], contents: layout.Layout)
   | Box(component: Component[Callee], contents: layout.Layout)
+  | Value(component: Component[Callee], contents: layout.Layout)
 
 public type Algorithm[Callee] =
   | Drop
@@ -935,6 +936,7 @@ fn HeapPart[Callee].path(self) -> List[signature.PathStep] {
   match self {
     Buffer(..) => [signature.PathStep.Bytes(offset: 0, length: header_size)]
     Box(..) => []
+    Value(contents, ..) => [signature.PathStep.Bytes(offset: 0, length: contents.size)]
   }
 }
 
@@ -988,9 +990,47 @@ fn receive_buffer(
   }
 }
 
+fn relate_part(writer: mut emission.Writer, part: layout.RegisterPart, slot: emission.Memory, root: ssa.RegionRoot) {
+  let passed = mut writer.reach(mut writer.name_root(root))
+  for pointer in part.pointers {
+    mut writer.relate(mut writer.reach(pointee_of(mut writer, slot, pointer)), passed)
+  }
+}
+
+fn receive_value(
+  writer: mut emission.Writer,
+  parameters: List[ssa.ValueId],
+  arrangement: convention.Arrangement,
+  index: UInt64,
+  value: layout.Layout,
+) -> Result[emission.Memory, StructuralError] {
+  let parameter = find_parameter(arrangement, index)?
+  match parameter.passing {
+    Erased => Ok(mut writer.reserve(ssa.Slot(bytes: 0, alignment: 1)))
+    ByAddress => receive_pointee(
+      mut writer,
+      parameters,
+      arrangement,
+      index,
+      path: [signature.PathStep.Bytes(offset: 0, length: value.size)],
+    )
+    InRegisters(parts) => {
+      let slot = mut writer.reserve(ssa.Slot(bytes: value.size, alignment: value.alignment))
+      for offset, part in parts.enumerate() {
+        let scalar_index = integers.checked_add(parameter.first, offset).ok_or(StructuralError.MismatchedCall)?
+        let held = (copy parameters.get(scalar_index)).ok_or(StructuralError.MismatchedCall)?
+        relate_part(mut writer, part, slot, ssa.RegionRoot.ParameterMemory(scalar_index))
+        store_at(mut writer, slot, part.offset, held)
+      }
+      Ok(slot)
+    }
+  }
+}
+
 type ReceivedPart =
   | Box(memory: emission.Memory)
   | Buffer(buffer: OpenBuffer)
+  | Value(memory: emission.Memory)
 
 fn HeapPart[Callee].receive(
   self,
@@ -1003,6 +1043,8 @@ fn HeapPart[Callee].receive(
   match self {
     Box(..) => Ok(ReceivedPart.Box(receive_pointee(mut writer, parameters, arrangement, index, path: [])?))
     Buffer(..) => Ok(ReceivedPart.Buffer(receive_buffer(mut writer, parameters, arrangement, index, pointer_width)?))
+    Value(contents, ..) =>
+      Ok(ReceivedPart.Value(receive_value(mut writer, parameters, arrangement, index, contents)?))
   }
 }
 
@@ -1032,6 +1074,10 @@ fn write_drop_of_part[Callee](
     Box(component, contents), Box(memory) => {
       drop_component(layouts, mut writer, find, component, contents, memory)?
       mut writer.free(memory, origin: None)
+      return_dropped(mut writer, consumed)
+    }
+    Value(component, contents), Value(memory) => {
+      drop_component(layouts, mut writer, find, component, contents, memory)?
       return_dropped(mut writer, consumed)
     }
     Buffer(element, contents), Buffer(buffer) => {
@@ -1141,6 +1187,55 @@ fn write_copy_of_box[Callee](
   Ok(Unit)
 }
 
+fn write_copy_of_value[Callee](
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  find: fn(Callee) -> Option[view Declaration],
+  component: Component[Callee],
+  contents: layout.Layout,
+  parameters: List[ssa.ValueId],
+  arrangement: convention.Arrangement,
+  source: emission.Memory,
+) -> Result[Unit, StructuralError] {
+  if !layouts.holds(contents) {
+    return Err(StructuralError.MismatchedLayout)
+  }
+  match convention.pass_result(layouts, signature.Convention.Native, contents) {
+    Erased => {
+      mut writer.return_values([])
+      Ok(Unit)
+    }
+    ByAddress => {
+      let Some(position) = arrangement.result_address else {
+        return Err(StructuralError.MismatchedCall)
+      }
+      let Some(address) = parameters.get(position) else {
+        return Err(StructuralError.MismatchedCall)
+      }
+      let target = enter_pointee(
+        mut writer,
+        position,
+        address,
+        path: [signature.PathStep.Bytes(offset: 0, length: contents.size)],
+      )
+      copy_component(layouts, mut writer, find, component, contents, source, target)?
+      mut writer.return_values([])
+      Ok(Unit)
+    }
+    InRegisters(parts) => {
+      let slot = mut writer.reserve(ssa.Slot(bytes: contents.size, alignment: contents.alignment))
+      copy_component(layouts, mut writer, find, component, contents, source, slot)?
+      var values: List[ssa.ValueId] = []
+      for index, part in parts.enumerate() {
+        relate_part(mut writer, part, slot, ssa.RegionRoot.ResultMemory(index))
+        mut values.push(load_at(mut writer, part.scalar, slot, part.offset))
+      }
+      mut writer.return_values(values)
+      Ok(Unit)
+    }
+  }
+}
+
 fn write_relation_of_part[Callee](
   layouts: layout.Layouts,
   writer: mut emission.Writer,
@@ -1153,6 +1248,16 @@ fn write_relation_of_part[Callee](
   var exits = Exits(arrivals: [])
   match part, own left, own right {
     Box(component, contents), Box(left_memory), Box(right_memory) => compare(
+      layouts,
+      mut writer,
+      find,
+      relation,
+      component,
+      contents,
+      mut exits,
+      Pair(left: own left_memory, right: own right_memory),
+    )?
+    Value(component, contents), Value(left_memory), Value(right_memory) => compare(
       layouts,
       mut writer,
       find,
@@ -1196,6 +1301,8 @@ fn write_hash_of_part[Callee](
   let hashed = match part, own subject {
     Box(component, contents), Box(memory) =>
       hash_component(layouts, mut writer, find, word_writer, component, contents, memory, state)?
+    Value(component, contents), Value(memory) =>
+      hash_component(layouts, mut writer, find, word_writer, component, contents, memory, state)?
     Buffer(element, contents), Buffer(buffer) => {
       let with_length = write_word(mut writer, find, word_writer, state, buffer.length)?
       let counted = count_to(mut writer, limit: buffer.length, initial: Some(with_length))
@@ -1229,6 +1336,8 @@ public fn lower_routine[Callee](
     Drop => write_drop_of_part(layouts, mut writer, find, part, own subject, consumed)?
     Copy => match part, own subject {
       Box(component, contents), Box(memory) => write_copy_of_box(layouts, mut writer, find, component, contents, memory)?
+      Value(component, contents), Value(memory) =>
+        write_copy_of_value(layouts, mut writer, find, component, contents, parameters, arrangement, memory)?
       Buffer(element, contents), Buffer(buffer) => {
         let target: Option[emission.Memory] = match arrangement.result_address {
           Some(position) => {
