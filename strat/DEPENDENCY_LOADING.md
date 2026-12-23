@@ -61,8 +61,8 @@ Could inference generate constraints from resolved syntax for all pending
 definitions, then solve them in one query against current declarations
 and stored Core? For `(if p { f().g().h() } else { k() }).baz()`, syntax
 gives us a constraint for each call and a join of the two branch types.
-The receiver of `baz` is the result of that join. The solver can resolve
-`k` independently of the chain. It applies the branch typing rule once,
+The receiver of `baz` is the result of that join. The solver can identify `k` independently
+of the chain. Its expected type may depend on the first branch. It applies the branch typing rule once,
 then uses the inferred receiver to look up `baz`. Core construction reuses
 the inferred types, substitutions and selected definitions.
 
@@ -71,6 +71,54 @@ select subsequent rows during its execution. A single invocation of a
 Strat solver with indexed reads from a snapshot could issue many SQL
 statements. Count those reads separately. Can we keep one implementation
 of the typing rules in Strat and still execute one SQL statement?
+
+### Which constraints can syntax determine?
+
+Resolved syntax determines a sequence of typing operations. Some operations
+take earlier results as inputs. The order is part of Strat's semantics.
+
+- [An expected result type](../integration-tests/inference/lambdas/a_call_result_annotation_supplies_the_lambda_return_type.strat)
+  binds the result parameter of `apply` before the checker visits the lambda.
+- [A later argument](../integration-tests/inference/lambdas/types.cannot_infer-a_diverging_lambda_needs_its_result_type_before_later_arguments.strat)
+  cannot supply the missing result type of an earlier diverging lambda.
+  Give each argument the substitution available on entry. It produces
+  the substitution for the next argument. Solving all arguments against
+  the final substitution would accept a program Strat rejects.
+- [A predicate's postcondition](../integration-tests/inference/a_predicate_method_refines_the_argument_that_its_postcondition_names.strat)
+  determines which argument the condition narrows. The true branch needs
+  the resulting refinement to resolve a field. Syntax alone cannot name
+  the narrowed binding in general.
+- [The conditional checker](type_checker/infer/expressions_forms.strat)
+  can use the first branch's type as context for the second branch before
+  joining their results. The join alone cannot express this dependency.
+
+A call can have one operation in the source even when the signature
+determines how many generic parameters to instantiate. Keep instantiation
+inside the call rule. A separate constraint representation earns its cost
+only if it simplifies the existing bidirectional checker.
+
+### What one SQLite statement can do
+
+An in-memory SQLite experiment evaluated both conditional examples below
+with a subsequent method call. A recursive CTE carried an instruction
+position and a stack of types. Two application-defined functions computed
+the next lookup key and evaluated one instruction with the returned row.
+The query plan used an indexed lookup. A left join preserved the computation
+when a lookup failed. An incompatible pair and a missing method both
+remained errors in the model.
+
+A direct attempt to join two recursive references failed.
+[SQLite permits one reference to the recursive table per recursive SELECT](https://www.sqlite.org/lang_with.html).
+Carrying both operands in one row lets the evaluator combine them.
+This still requires a lookup for each dependent call.
+
+The prototype used Python callbacks and nominal type names. It did not
+decode Core or implement Strat inference. The compiler stores a complete
+definition in a blob. Its SQLite bindings would need a way to invoke the
+Strat evaluator. Copying a growing stack into every row can cost quadratic
+time. Before adopting this approach, compare it with the same ordered
+rules using prepared indexed lookups. Include the cost of passing state
+across the SQLite boundary and decoding each distinct definition.
 
 ## A concrete call chain
 
