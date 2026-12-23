@@ -408,6 +408,18 @@ fn Signature.mode(self, index: UInt64) -> language.Mode
   }
 }
 
+fn Signature.parameter_type(self, index: UInt64) -> view types.Type
+  uses Panic
+{
+  match self {
+    Named(definition) => {
+      let _, parameter_type = callee_module.parameter(definition, index)
+      parameter_type
+    }
+    Indirect(signature) => signature.parameters[index].type
+  }
+}
+
 fn Inputs.result_source(self, position: UInt64, mode: language.Mode, value: types.Type) -> mir.ResultSource
   ensures result.includes(position)
   ensures mode is Mut ==> result.borrows(position)
@@ -440,9 +452,13 @@ fn Inputs.result_sources(
   }
   if views is Some(parts) {
     return parts.map(fn(part) {
+      let position = callee_module.argument_index(part.input, has_receiver)
+      let carried_only = part.carried_only
+        || (part.path.is_empty() && signature.parameter_type(position) is View(_))
       mir.ResultSource.Projection(
-        position: callee_module.argument_index(part.input, has_receiver),
-        path: copy part.path, carried_only: part.carried_only,
+        position,
+        path: copy part.path,
+        carried_only,
       )
     })
   }
@@ -469,6 +485,7 @@ fn lower_argument(
   lambdas: mut List[mir.LambdaBody],
   argument: core.Expression,
   mode: language.Mode,
+  parameter_is_view: Bool,
   extension_scope: Option[UInt64],
 ) -> Option[mir.Operand]
   uses Panic, RunForever
@@ -483,8 +500,25 @@ fn lower_argument(
   {
     let lowered = lower_place(inputs, mut emitter, mut lambdas, place, extension_scope)?
     let source = place.value_type()
+    let stripped = types.strip_mut(source)
     let projection = if source is Mut(_) { project_place(own lowered, mir.Projection.DerefMut) } else { own lowered }
-    return Some(read_place(projection, types.strip_mut(source), argument.origin))
+    let holds_view = match projection.projections.last() {
+      Some(Element(sequence, ..)) => type_properties.find_sequence_element(sequence) is Some(View(_))
+      Some(Range(sequence, ..)) => sequence is View(_)
+      Some(DerefView | DerefMut) => false
+      Some(_) => stripped is View(_)
+      None => match projection.root {
+        Local(slot) => emitter.cfg.infos[slot].local_type is View(_)
+        _ => stripped is View(_)
+      }
+    }
+    return Some(if holds_view && stripped is View(inner) && !parameter_is_view {
+      read_place(project_place(own projection, mir.Projection.DerefView), inner, argument.origin)
+    } else if !holds_view && stripped is View(inner) {
+      read_place(projection, inner, argument.origin)
+    } else {
+      read_place(projection, stripped, argument.origin)
+    })
   }
   if mode is Own && argument.kind is Read(place) && argument.type == place.value_type() {
     return Some(mir.Operand.Use(
@@ -524,7 +558,7 @@ fn lower_call(
     let mode = contract.mode(index)
     if call.proof_arguments.contains(index) { return Some(lower_proof_argument(inner.scopes, mode, argument)) }
     let scope = if result_sources.any(fn(entry) { entry.includes(index) }) { extension_scope } else { None }
-    let lowered = lower_argument(inputs, mut inner, mut inner_lambdas, argument, mode, scope)?
+    let lowered = lower_argument(inputs, mut inner, mut inner_lambdas, argument, mode, contract.parameter_type(index) is View(_) | Parameter(_), scope)?
     let evaluated = match extension_scope {
       Some(target_scope) if mode is Read && !(argument.kind is Read(_)) && result_sources.any(fn(entry) { entry.borrows(index) }) =>
         emitter_module.extend_operand(mut inner.cfg, mut inner.scopes, target_scope, own lowered, argument.type, argument.origin)
@@ -959,6 +993,7 @@ fn branch_expression(
         None => return
       }
       branch_match_patterns(
+        inputs,
         mut emitter.cfg,
         mut emitter.scopes,
         [copy pattern],
@@ -1124,7 +1159,14 @@ internal fn branch_on_value(cfg: mut emitter_module.Cfg, scopes: mut emitter_mod
   }
 }
 
+fn Inputs.is_plain(self, value_type: types.Type) -> Bool
+  uses Panic
+{
+  type_properties.is_plain(fn(id) { Some(self.definitions.types.get(id)?.facts) }, self.bounds, value_type)
+}
+
 fn bind_local_pattern(
+  inputs: Inputs,
   cfg: mut emitter_module.Cfg,
   scopes: mut emitter_module.Scopes,
   local: core.Binding,
@@ -1153,6 +1195,7 @@ fn bind_local_pattern(
   } else {
     mode
   }
+  let copy_value = effective_mode is Read && (value_type is View(_) || inputs.is_plain(value_type))
   let source: Option[core.Binding] = if is_guard_view { None } else { Some(copy local) }
   let storage = if erased {
     mir.Storage.Proof
@@ -1161,22 +1204,30 @@ fn bind_local_pattern(
   } else {
     mir.Storage.Binding
   }
+  let bound_mode = if copy_value { language.Mode.Own } else { effective_mode }
   let bound = emitter_module.bind_local_source(
     mut cfg,
     mut scopes,
     key: local.id,
-    kind: mir.LocalKind.Source(local: own source, mode: effective_mode, is_var: is_var && effective_mode is Own, storage),
+    kind: mir.LocalKind.Source(local: own source, mode: bound_mode, is_var: is_var && effective_mode is Own, storage),
     value_type,
     origin,
     target_scope,
   )
-  if effective_mode is Read | Mut && cfg.reaches() {
+  if effective_mode is Read | Mut && !copy_value && cfg.reaches() {
     mut cfg.note_bound_to_place(bound)
   }
   mut cfg.emit_basic(mir.Basic.Live(local: bound), origin)
   let assigned_operand = if effective_mode is Own {
     mir.Operand.Use(
       consumption: mir.Consumption.MayMove,
+      place: copy place,
+      operand_type: copy value_type,
+      origin: scrutinee_origin,
+    )
+  } else if copy_value {
+    mir.Operand.Use(
+      consumption: mir.Consumption.CopyOnly,
       place: copy place,
       operand_type: copy value_type,
       origin: scrutinee_origin,
@@ -1197,6 +1248,7 @@ fn bind_local_pattern(
 }
 
 fn bind_field_patterns(
+  inputs: Inputs,
   cfg: mut emitter_module.Cfg,
   scopes: mut emitter_module.Scopes,
   fields: List[core.FieldPattern],
@@ -1213,6 +1265,7 @@ fn bind_field_patterns(
     let projected = project_place(copy matched, own projection)
     if field.is_proof && !(part_binding is AsWritten | Proof) { continue }
     bind_pattern(
+      inputs,
       mut cfg,
       mut scopes,
       field.pattern,
@@ -1225,6 +1278,7 @@ fn bind_field_patterns(
 }
 
 fn bind_pattern(
+  inputs: Inputs,
   cfg: mut emitter_module.Cfg,
   scopes: mut emitter_module.Scopes,
   pattern: core.Pattern,
@@ -1256,6 +1310,7 @@ fn bind_pattern(
     }
     Wildcard | Literal(_) | Range(..) | EqualTo(..) => {}
     Bind(binding: local, mutable: is_var, mode, is_proof) => bind_local_pattern(
+      inputs,
       mut cfg,
       mut scopes,
       local,
@@ -1270,6 +1325,7 @@ fn bind_pattern(
       target_scope,
     )
     Variant(index: variant, fields, selection) => bind_field_patterns(
+      inputs,
       mut cfg,
       mut scopes,
       fields,
@@ -1280,6 +1336,7 @@ fn bind_pattern(
       target_scope,
     )
     VariantBinding(binding: local, mode, is_proof, type: binding_type, ..) => bind_local_pattern(
+      inputs,
       mut cfg,
       mut scopes,
       local,
@@ -1294,6 +1351,7 @@ fn bind_pattern(
       target_scope,
     )
     Record(fields) => bind_field_patterns(
+      inputs,
       mut cfg,
       mut scopes,
       fields,
@@ -1306,6 +1364,7 @@ fn bind_pattern(
     Tuple(elements) => {
       for index, element in elements.enumerate() {
         bind_pattern(
+          inputs,
           mut cfg,
           mut scopes,
           element,
@@ -1317,7 +1376,7 @@ fn bind_pattern(
       }
     }
     Alternatives(patterns) if binding is Proof => for alternative in patterns {
-      bind_pattern(mut cfg, mut scopes, alternative, scrutinee, scrutinee_origin, binding, target_scope)
+      bind_pattern(inputs, mut cfg, mut scopes, alternative, scrutinee, scrutinee_origin, binding, target_scope)
     }
     Alternatives(_) =>
       Panic.crash("compiler bug in MIR: alternatives are expanded before they are bound")
@@ -1408,6 +1467,7 @@ fn expand_patterns(patterns: List[core.Pattern]) -> List[List[core.Pattern]]
 }
 
 internal fn bind_matched_patterns(
+  inputs: Inputs,
   cfg: mut emitter_module.Cfg,
   scopes: mut emitter_module.Scopes,
   patterns: List[core.Pattern],
@@ -1428,6 +1488,7 @@ internal fn bind_matched_patterns(
       DeferredOwned | OwnedAfterGuard => PatternBinding.AsWritten
     }
     bind_pattern(
+      inputs,
       mut cfg,
       mut scopes,
       pattern,
@@ -1456,6 +1517,7 @@ fn list_candidates(
 }
 
 fn branch_match_patterns(
+  inputs: Inputs,
   cfg: mut emitter_module.Cfg,
   scopes: mut emitter_module.Scopes,
   patterns: List[core.Pattern],
@@ -1470,10 +1532,11 @@ fn branch_match_patterns(
 {
   let arm = decisions.ArmEntry(matched: yes, rejected: None, scope: None, target_scope, binding, origin)
   let candidates = list_candidates(0, expand_patterns(patterns), scrutinees, is_guarded: false, refutation)
-  decisions.decide(mut cfg, mut scopes, [own arm], scrutinees, own candidates, refutation, origin)
+  decisions.decide(inputs, mut cfg, mut scopes, [own arm], scrutinees, own candidates, refutation, origin)
 }
 
 fn match_patterns_covering(
+  inputs: Inputs,
   cfg: mut emitter_module.Cfg,
   scopes: mut emitter_module.Scopes,
   patterns: List[core.Pattern],
@@ -1486,10 +1549,11 @@ fn match_patterns_covering(
 {
   let alternatives = expand_patterns(patterns)
   if decisions.Candidate.create(0, alternatives[0], scrutinees, awaits_guard: false, decisions.Refutation.Irrefutable).pending.is_empty() {
-    bind_matched_patterns(mut cfg, mut scopes, alternatives[0], scrutinees, binding, target_scope)
+    bind_matched_patterns(inputs, mut cfg, mut scopes, alternatives[0], scrutinees, binding, target_scope)
   } else {
     let matched = mut cfg.allocate_block()
     branch_match_patterns(
+      inputs,
       mut cfg,
       mut scopes,
       patterns,
@@ -1507,6 +1571,7 @@ fn match_patterns_covering(
 }
 
 fn match_patterns_value(
+  inputs: Inputs,
   cfg: mut emitter_module.Cfg,
   scopes: mut emitter_module.Scopes,
   patterns: List[core.Pattern],
@@ -1521,6 +1586,7 @@ fn match_patterns_value(
   let yes = mut cfg.allocate_block()
   let no = mut cfg.allocate_block()
   branch_match_patterns(
+    inputs,
     mut cfg,
     mut scopes,
     patterns,
@@ -1557,6 +1623,7 @@ fn collect_owned_bindings(pattern: core.Pattern, locals: mut List[core.LocalId])
 }
 
 internal fn bind_owned_alternative(
+  inputs: Inputs,
   cfg: mut emitter_module.Cfg,
   scopes: mut emitter_module.Scopes,
   patterns: List[core.Pattern],
@@ -1571,6 +1638,7 @@ internal fn bind_owned_alternative(
   for pattern, scrutinee in patterns.zip(scrutinees) {
     if scrutinee.is_value {
       bind_pattern(
+        inputs,
         mut cfg,
         mut scopes,
         pattern,
@@ -1621,6 +1689,7 @@ fn lower_scrutinee_place(
 type LoweredArm(entry: decisions.ArmEntry, scope: UInt64, deferred_locals: List[core.LocalId])
 
 fn decide_arms(
+  inputs: Inputs,
   cfg: mut emitter_module.Cfg,
   scopes: mut emitter_module.Scopes,
   arms: List[core.Arm],
@@ -1658,6 +1727,7 @@ fn decide_arms(
     mut lowered.push(LoweredArm(own entry, scope, own deferred_locals))
   }
   decisions.decide(
+    inputs,
     mut cfg,
     mut scopes,
     lowered.map(fn(arm) { copy arm.entry }),
@@ -1699,7 +1769,7 @@ fn lower_match(
   let evaluated = (own scrutinee_values)?
   let result = allocate_value_local(mut emitter.cfg, mut emitter.scopes, destination, node)
   let join = Join.create(mut emitter.cfg, result)
-  let lowered_arms = decide_arms(mut emitter.cfg, mut emitter.scopes, arms, scrutinee_places, scrutinee_scope, origin)
+  let lowered_arms = decide_arms(inputs, mut emitter.cfg, mut emitter.scopes, arms, scrutinee_places, scrutinee_scope, origin)
   for arm, lowered_arm in arms.zip(lowered_arms) {
     let entry = lowered_arm.entry
     let arm_scope = lowered_arm.scope
@@ -1768,6 +1838,7 @@ fn lower_match(
         let alternatives = expand_patterns(arm.patterns)
         if alternatives.length() == 1 {
           bind_owned_alternative(
+            inputs,
             mut emitter.cfg,
             mut emitter.scopes,
             alternatives[0],
@@ -1777,6 +1848,7 @@ fn lower_match(
         } else {
           let bound = mut emitter.cfg.allocate_block()
           branch_match_patterns(
+            inputs,
             mut emitter.cfg,
             mut emitter.scopes,
             arm.patterns,
@@ -2626,6 +2698,7 @@ fn lower_statement(
         None, _ => {}
         Some(place), None => {
           match_patterns_covering(
+            inputs,
             mut emitter.cfg,
             mut emitter.scopes,
             [copy pattern],
@@ -2640,6 +2713,7 @@ fn lower_statement(
           let matched = mut emitter.cfg.allocate_block()
           let failed = mut emitter.cfg.allocate_block()
           branch_match_patterns(
+            inputs,
             mut emitter.cfg,
             mut emitter.scopes,
             [copy pattern],
@@ -2686,8 +2760,8 @@ fn lower_statement(
       let definition = inputs.definitions.functions[setter.target]
       let operands: List[view core.Expression] = [receiver, index, value]
       let arguments = evaluate_in_order[view core.Expression, mir.Argument](mut emitter, mut lambdas, operands, fn(inner, closures, loans, position, operand) {
-        let mode, _ = callee_module.parameter(definition, position)
-        let argument = lower_argument(inputs, mut inner, mut closures, operand, mode, None)?
+        let mode, parameter_type = callee_module.parameter(definition, position)
+        let argument = lower_argument(inputs, mut inner, mut closures, operand, mode, parameter_type is View(_), None)?
         let held = mut loans.step(mut inner.cfg, mut inner.scopes, own argument, operand.origin)
         Some(make_call_argument(mode, own held))
       })
@@ -2890,6 +2964,7 @@ fn lower_statement_for(
   let body_scope = mut emitter.scopes.enter_scope()
   match iteration_kind {
     Range(..) => match_patterns_covering(
+      inputs,
       mut emitter.cfg,
       mut emitter.scopes,
       [copy pattern],
@@ -2905,6 +2980,7 @@ fn lower_statement_for(
       {
         iterated_elements = Some(own loop_elements)
         match_patterns_covering(
+          inputs,
           mut emitter.cfg,
           mut emitter.scopes,
           [copy pattern],
@@ -2928,6 +3004,7 @@ fn lower_statement_for(
         )
       }
       match_patterns_covering(
+        inputs,
         mut emitter.cfg,
         mut emitter.scopes,
         [copy pattern],
@@ -3044,6 +3121,7 @@ fn lower_quantifier_loop(
   let body_scope = mut emitter.scopes.enter_scope()
   let matched = match binder {
     OverRange(pattern, ..) => match_patterns_value(
+      inputs,
       mut emitter.cfg,
       mut emitter.scopes,
       [copy pattern],
@@ -3058,6 +3136,7 @@ fn lower_quantifier_loop(
         Some((element_place, loop_elements)) => {
           iterated_elements = Some(own loop_elements)
           match_patterns_value(
+            inputs,
             mut emitter.cfg,
             mut emitter.scopes,
             [copy pattern],
@@ -3234,6 +3313,7 @@ fn lower_lambda(
     let is_proof = parameters[index].type.is_proof
     if !is_proof && !(pattern.kind is Bind(..)) {
       match_patterns_covering(
+        inputs,
         mut inner.cfg,
         mut inner.scopes,
         [copy pattern],
