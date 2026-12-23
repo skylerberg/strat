@@ -7,7 +7,7 @@ use standard.numbers.integers
 use standard.ordering
 use standard.processes
 use standard.tasks
-use standard_library.libc
+use support.platform
 use support.format
 use support.profile
 use support.x86_64_level
@@ -15,7 +15,7 @@ use support.x86_64_level
 public type Compiler(
   command: String,
   identity: String,
-  system: libc.System,
+  system: platform.System,
   x86_64_level: x86_64_level.Level,
   added_flags: List[String],
   objects_directory: files.Path,
@@ -163,7 +163,7 @@ fn find_with_objects(
   uses Environment, Processes
 {
   let added_flags = find_added_flags()?
-  let system = libc.from_platform(Environment.platform())?
+  let system = platform.from_platform(Environment.platform())?
   let candidates: List[String] = match environment_variable(command_variable) {
     Some(command) => [own command]
     None => ["clang", "cc"]
@@ -216,7 +216,7 @@ fn has_custom_linker_flag(flags: List[String]) -> Bool {
 fn detect_lld(
   command: String,
   identity: String,
-  system: libc.System,
+  system: platform.System,
   added_flags: List[String],
 ) -> Bool
   uses Processes
@@ -262,7 +262,7 @@ fn x86_64_architecture_name(level: x86_64_level.Level) -> view String
   }
 }
 
-fn target_flags(system: libc.System, x86_64_level: x86_64_level.Level) -> List[String] {
+fn target_flags(system: platform.System, x86_64_level: x86_64_level.Level) -> List[String] {
   var flags: List[String] = []
   match system.architecture {
     X8664 => mut flags.push("-march=${x86_64_architecture_name(x86_64_level)}")
@@ -308,7 +308,7 @@ fn pass_to_linker(arguments: List[String]) -> List[String] {
   flags
 }
 
-fn thinlto_cache_flags(os: libc.Os, cache_path: String) -> List[String] {
+fn thinlto_cache_flags(os: platform.Os, cache_path: String) -> List[String] {
   match os {
     Macos => pass_to_linker([
       "-cache_path_lto",
@@ -543,24 +543,136 @@ fn compile_c_input(
   }
 }
 
-internal fn preprocess(
+type Prerequisite(path: String, length: UInt64, modified_nanoseconds: Int64)
+
+type UnitRecord(digest: String, prerequisites: List[Prerequisite])
+
+internal type CUnit(name: String, text: String, quoted_directory: Option[files.Path])
+
+internal type CompiledUnit(object: files.Path, digest: String, included: List[String])
+
+fn stamp(path: String) -> Option[Prerequisite]
+  uses FileRead
+{
+  let metadata = FileRead.metadata(files.Path.new(path)).ok()?
+  Some(Prerequisite(path: copy path, length: metadata.length, modified_nanoseconds: metadata.modified.unix_nanoseconds()))
+}
+
+fn parse_prerequisites(rule: String) -> List[String] {
+  let Some(parts) = rule.split_once(":") else { return [] }
+  let joined = parts.second.replace("\\\n", replacement: " ").replace("\\ ", replacement: "\0")
+  joined.split_whitespace().filter_map(fn(path) {
+    if path == "-" || path == "<stdin>" { None } else { Some(path.replace("\0", replacement: " ")) }
+  })
+}
+
+fn run_unit(
   compiler: Compiler,
   build_profile: profile.Profile,
-  text: String,
-  quoted_directory: Option[files.Path],
+  unit: CUnit,
+  action: List[String],
 ) -> Result[String, String]
-  uses Handles, Processes, RunForever, Tasks
+  uses Environment, Handles, Processes, RunForever, Tasks
 {
   var arguments = compile_flags(compiler, build_profile, contents: Contents.Code)
-  if quoted_directory is Some(directory) {
+  mut arguments.append(compilation_directory_flags(build_profile))
+  if unit.quoted_directory is Some(directory) {
     mut arguments.push("-iquote")
     mut arguments.push(path_string(directory))
   }
-  mut arguments.append(["-x", "c", "-E", "-"])
-  match run_with_input(compiler.command, arguments, input_text: text) {
-    Ok(output) => if output.status.is_success() { output.text().map_error(fn(_) { "${compiler.command} wrote text that is not UTF-8" }) } else { Err(combine_process_output(output)) }
+  mut arguments.append_items(action)
+  mut arguments.append(["-x", "c", "-"])
+  match run_with_input(compiler.command, arguments, input_text: unit.text) {
+    Ok(output) => if output.status.is_success() {
+      Ok(String.from_utf8_lossy(output.output))
+    } else {
+      Err("${unit.name} does not compile:\n${combine_process_output(output)}")
+    }
     Err(error) => Err("cannot run ${compiler.command}: ${format.system_error(error)}")
   }
+}
+
+fn digest_unit(
+  compiler: Compiler,
+  build_profile: profile.Profile,
+  unit: CUnit,
+  record_path: files.Path,
+  build_directory: files.Path,
+) -> Result[UnitRecord, String]
+  uses Environment, FileRead, FileWrite, Handles, Processes, RunForever, Tasks
+{
+  if FileRead.read(record_path) is Ok(bytes) && binary.decode[UnitRecord](bytes) is Ok(record)
+    && record.prerequisites.all(fn(prerequisite) { stamp(prerequisite.path) == Some(copy prerequisite) })
+  {
+    return Ok(own record)
+  }
+  let rule_path = build_directory.join("unit.d")
+  let preprocessed = run_unit(compiler, build_profile, unit, ["-E", "-MD", "-MF", path_string(rule_path)])?
+  let digest = hex.encode(hash_text(preprocessed)[..])
+  let rule = FileRead.read_text(rule_path).unwrap_or("")
+  let parsed = parse_prerequisites(rule)
+  var prerequisites: List[Prerequisite] = []
+  var all_stamped = true
+  for path in parsed {
+    match stamp(path) {
+      Some(stamped) => mut prerequisites.push(own stamped)
+      None => all_stamped = false
+    }
+  }
+  let record = UnitRecord(own digest, own prerequisites)
+  if all_stamped {
+    let partial_record = build_directory.join("unit.record")
+    if FileWrite.write(partial_record, contents: binary.encode(record)) is Ok(_) {
+      let _ = FileWrite.rename(partial_record, to: record_path)
+    }
+  }
+  Ok(own record)
+}
+
+fn place_unit(
+  compiler: Compiler,
+  build_profile: profile.Profile,
+  unit: CUnit,
+  source_key: String,
+  build_directory: files.Path,
+) -> Result[CompiledUnit, String]
+  uses Environment, FileRead, FileWrite, Handles, Processes, RunForever, Tasks
+{
+  let record_path = compiler.objects_directory.join("${source_key}.unit")
+  let record = digest_unit(compiler, build_profile, unit, record_path, build_directory)?
+  let object_key = hex.encode(combine_digests(hash_text(source_key), hash_text(record.digest))[..])
+  let object = compiler.objects_directory.join("${object_key}.o")
+  if !(FileRead.metadata(object) is Ok(metadata) && metadata.length > 0) {
+    let partial = build_directory.join("unit.o")
+    let _ = run_unit(compiler, build_profile, unit, ["-c", "-o", path_string(partial)])?
+    FileWrite.rename(partial, to: object).map_error(fn(error) { "cannot place ${path_string(object)}: ${format.system_error(error)}" })?
+  }
+  if compiler.touch_time is Some(time) {
+    for used in [copy object, own record_path] { let _ = FileWrite.set_modified(used, time) }
+  }
+  Ok(CompiledUnit(
+    own object,
+    digest: copy record.digest,
+    included: record.prerequisites.map(fn(prerequisite) { copy prerequisite.path }),
+  ))
+}
+
+internal fn compile_unit(compiler: Compiler, build_profile: profile.Profile, unit: CUnit) -> Result[CompiledUnit, String]
+  uses Environment, FileRead, FileWrite, Handles, Processes, RunForever, Tasks
+{
+  files.create_directories(compiler.objects_directory).map_error(fn(error) {
+    "cannot create objects directory: ${format.system_error(error)}"
+  })?
+  let directory = match unit.quoted_directory {
+    Some(quoted) => path_string(quoted)
+    None => ""
+  }
+  let fingerprint = combine_digests(flags_fingerprint(compiler, build_profile, contents: Contents.Code), hash_text(directory))
+  let source_key = object_key_for_fingerprint(fingerprint, unit.text, None)
+  let build_directory = claim_build_directory(compiler.objects_directory)?
+  let outcome = place_unit(compiler, build_profile, unit, source_key, build_directory)
+  let _ = files.remove_all(build_directory)
+  own outcome
 }
 
 type MissingObjectJob(
