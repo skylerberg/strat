@@ -696,6 +696,24 @@ passes an unconstrained argument. Also test an argument that provably
 satisfies the condition to distinguish preservation from unconditional
 capability checking.
 
+### Lambda captures
+
+Resolve capture access once while checking the generic body. Preserve
+that decision through specialization. Substituting a callback type for a
+generic parameter can change which operations the concrete type supports.
+
+| Access | Meaning |
+|---|---|
+| `Read` | The lambda has read-only access. |
+| `Modifies` | The lambda has permission to modify the binding but has no potential write to it or callback mutation to forward. |
+| `Forward` | The capture can pass mutation through to a callback's environment while leaving the binding unchanged. |
+| `Written` | The lambda or a nested lambda may write the binding, including through a mutable argument. |
+
+The [prover](prover/lowering/verify_calls.strat) uses potential writes
+across sibling callbacks to determine which values can change.
+[Ownership](ownership_kernel/kernel.strat) distinguishes invoking a
+captured callback from modifying the binding that holds it.
+
 ### Receivers and generic parameters
 
 Use one choice for the relationship between a function and its owner.
