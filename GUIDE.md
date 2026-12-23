@@ -2053,6 +2053,8 @@ charges each invocation for the input it consumes. The prover checks the
 bound when you supply a named function, a lambda, or another callback.
 Use `time(visit)` when one uniform bound suffices for every call.
 Function types outside a parameter declaration require literal bounds.
+When you use a higher-order function as a value, its type must preserve
+the cost guarantees its callbacks need.
 
 A callback of type `(fn(mut Meter) cost amortized time O(1))` can spend
 potential stored in the meter. A plain time bound satisfies the corresponding
