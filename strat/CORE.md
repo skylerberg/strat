@@ -48,6 +48,28 @@ This is a list of semantic distinctions. The [current type definition](core/type
 already expresses many of them. Avoid introducing a second type tree for
 the solver's output.
 
+### Derived type properties
+
+[Type properties](type_properties/root.strat) computes a summary for
+each declaration. Mutually recursive types reach a fixed point together.
+A generic summary can express that a record is plain if its element
+type is plain. Consumers apply the summary to actual arguments and bounds
+through shared functions. They need no traversal of the record's fields
+to answer that question.
+
+| Storage choice | Consequence |
+|---|---|
+| Store the summary on the Core type definition | One lookup and one lifetime. Every reader of the definition decodes the summary. |
+| Store a separate analysis result with the same revision as the definition | Core stays independent of the analysis. Loading the pair together preserves one batch read. The loader must guarantee that each required summary matches its definition. |
+| Give summaries independent storage and invalidation | Consumers can fetch summaries alone. This adds another loading path and requires tracking the inputs of each summary. |
+| Compute a shared in-memory table for each check | No persistent summaries. A warm edit can require loading unchanged field types transitively and solving recursive groups again. |
+
+Start by comparing the first two options. Both can reuse summaries across
+edits and avoid a second query. A change to a nested field type can
+change an enclosing type's summary even when its source is unchanged.
+Test that propagation and measure the rows and bytes decoded for a
+small edit before choosing a separate storage lifetime.
+
 ### Named types and refinements
 
 Keep the identity of a named refinement. Its declaration supplies the base
