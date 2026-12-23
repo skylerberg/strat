@@ -165,12 +165,24 @@ place unchanged.
 - An explicitly restricted parameter such as [`Box.Full[T]`](../integration-tests/codegen/runs/an_indirect_variant_retains_its_tag_through_generic_widening.strat)
   requires the variant and still allows inference of its payload type.
 
-When a call supplies both kinds of constraints, should an exact binding
-fix the expected type of every value argument? For example, suppose
+An exact binding fixes the expected type of every corresponding value
+argument. Conflicting exact bindings produce a type error. Infer a common
+type from values only when no exact binding exists. For example, suppose
 `insert` takes `mut List[T]` and `T`. A `List[Positive]` fixes `T` to
-`Positive`. An `Int64` argument would then require a proof that it is
-positive, whichever argument appears first. Two conflicting exact
-bindings would produce a type error.
+`Positive`. An `Int64` argument requires proof that it is positive,
+whichever argument appears first.
+
+### Expected results
+
+[Direct calls](type_checker/infer.strat) currently use the expected result
+before checking arguments. A [decoder](../integration-tests/inference/a_decoder_infers_its_type_argument_from_the_result_type.strat)
+can rely on that context to determine a type absent from its inputs.
+
+Should an expected result impose a compatibility constraint? For a call
+taking `List[T]` and returning `T`, a `List[Positive]` fixes `T` to
+`Positive`. An enclosing `Int64` annotation could then widen the result
+at the call site. The expected result could still determine `T` when the
+inputs leave it unknown.
 
 ### What one SQLite statement can do
 
