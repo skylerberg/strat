@@ -11,8 +11,10 @@ use syntax
 use type_checker.constraints
 use type_checker.generics
 use type_checker.inference_diagnostics as inference
+use type_checker.integers
 use type_checker.interface_diagnostics as interface
 use type_checker.intrinsic_calls
+use type_checker.invariants
 use type_checker.literals
 use type_checker.locals
 use type_checker.loops
@@ -175,7 +177,7 @@ public fn check_batch(
     mut selections.insert(id, copy resolution.selections)
   }
   let checked = records.prepare_types(ids, declarations, files, resolutions, inputs.program.types)
-  let current = match own checked {
+  var current = match own checked {
     Ok(definitions) => own definitions
     Err(errors) => return CheckedBatch(program: Err(own errors), selections: [:])
   }
@@ -220,6 +222,24 @@ public fn check_batch(
     mut prepared.insert(id, own outcome)
   }
   if !failures.is_empty() { return CheckedBatch(program: Err(own failures), selections: [:]) }
+  var clauses: Map[identity.DefinitionId.Type, core.TypeClauses] = [:]
+  for id, record in current {
+    let Some(definition) = files.find_definition(id) else { return CheckedBatch(program: Err([CheckFailure(id, reason: Failure.MissingInput)]), selections: [:]) }
+    let Some(resolution) = resolutions.find(id) else { return CheckedBatch(program: Err([CheckFailure(id, reason: Failure.MissingInput)]), selections: [:]) }
+    if !invariants.has_clauses(definition.syntax) { continue }
+    let Some(selected) = mut selections.take(id) else {
+      return CheckedBatch(program: Err([CheckFailure(id, reason: Failure.MissingInput)]), selections: [:])
+    }
+    var body = Body(next_node: 0, owner: id, part: resolve.DefinitionPart.Contract, own selected, locals: locals.Locals.empty())
+    let callees = Callees(pending: prepared, constants, types: current, implementations)
+    match invariants.check(callees, mut inputs, record, definition.syntax, resolution.resolved, mut body) {
+      Ok(checked) => mut clauses.insert(id, own checked)
+      Err(reason) => mut failures.push(CheckFailure(id, own reason))
+    }
+    mut selections.insert(id, own body.selected)
+  }
+  if !failures.is_empty() { return CheckedBatch(program: Err(own failures), own selections) }
+  for id, checked in own clauses { current[id].clauses = own checked }
   let callees = Callees(pending: prepared, constants, types: current, implementations)
   var program = core.Program.empty()
   var bodies: List[(Target, core.Contract, Option[core.Block])] = []
@@ -295,6 +315,7 @@ public fn check_batch(
       for provider in declaration.providers { mut selections[id].signature.insert(provider) }
     }
   }
+  integers.evaluate(mut program.constants, inputs.program.constants, mut selections)
   CheckedBatch(program: Ok(own program), own selections)
 }
 
@@ -546,7 +567,7 @@ fn function_body(kind: syntax.FunctionKind, body: own core.Block) -> core.Functi
   }
 }
 
-fn Callees.lookup(
+internal fn Callees.lookup(
   self,
   cache: Inputs,
   target: Target,
@@ -935,7 +956,7 @@ internal fn read_place(
   )
 }
 
-fn read_local(
+internal fn read_local(
   available: view records.Records,
   bounds: type_properties.Bounds,
   local: core.LocalId,
@@ -1008,6 +1029,15 @@ fn infer_value(
 ) -> Result[core.Expression, Failure]
   uses Panic, RunForever, CoreInput
 {
+  if value.syntax is TypeName(name)
+    && scope.resolved.find_target(name) is Some(Definition(kind: Type, definition))
+    && identity.find_builtin_type(definition.stable_key()) is Some(Unit)
+  {
+    return Ok(core.Expression(
+      node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id), type: unit_type(),
+      kind: core.ExpressionKind.Block(core.Block(statements: [], value: None)),
+    ))
+  }
   if value.syntax is ValueName(name) | Member(name, ..) | TypeMember(name, ..) {
     let target = scope.resolved.find_target(name)
     let constant = match target {
@@ -1232,6 +1262,12 @@ fn infer_value(
     Parenthesized(inner) => infer_expression(callees, mut cache, scope, inner, expected, mut body)
     Lambda(..) => infer_lambda(callees, mut cache, scope, value.syntax, value.id, expected, generics.Inference.empty(), mut body)
     ValueName(name) => {
+      if scope.resolved.find_target(name) is Some(Field(_)) {
+        let Some(receiver) = scope.receiver else { return Err(Failure.MissingInput) }
+        mut body.locals.capture(receiver.binding.id, core.CaptureAccess.Read, value.id)?
+        let input = read_local(callees.records(cache), scope.bounds, receiver.binding.id, receiver.type, value.id, mut body)
+        return read_field(callees, mut cache, scope, own input, name, value.id, mut body)
+      }
       if scope.resolved.find_target(name) is Some(Definition(kind: Function, definition)) && definition is Function(_) {
         return function_value(callees, mut cache, scope, definition, value.id, expected, mut body)
       }
@@ -1822,7 +1858,6 @@ fn construct(
   uses Panic, RunForever, CoreInput
 {
   let Some(record) = callees.records(cache).find(definition) else { return Err(Failure.MissingInput) }
-  if !(record.clauses is Empty) { return Err(Failure.Unsupported(origin)) }
   let type = records.self_type(definition, record.generics)?
   if record.header.visibility is PublicOpaque && record.header.module.package != scope.module.package {
     return Err(Failure.Rejected(inference.InferenceDiagnostic.OpaqueConstruction(origin, type_value: copy type)))
@@ -1890,7 +1925,6 @@ fn variant_value(
   uses Panic, RunForever, CoreInput
 {
   let Some(record) = callees.records(cache).find(owner) else { return Err(Failure.MissingInput) }
-  if !(record.clauses is Empty) { return Err(Failure.Unsupported(origin)) }
   let type = records.self_type(owner, record.generics)?
   if record.header.visibility is PublicOpaque && record.header.module.package != scope.module.package {
     return Err(Failure.Rejected(inference.InferenceDiagnostic.OpaqueConstruction(origin, type_value: copy type)))
@@ -2356,6 +2390,8 @@ fn check_item(
       check_type(initializer.origin, initializer.type, constant.type)?
       let integer = match initializer.kind {
         Integer(number) => types.ConstantOutcome.Known(value: copy number)
+        Call(_) if constant.type is Integer || types.find_integer_bits(constant.type) is Some(_) =>
+          types.ConstantOutcome.InvalidCount(types.CountError.ComputedByCall)
         _ => types.ConstantOutcome.Unevaluated
       }
       Ok(core.Definition.Constant(
@@ -2363,9 +2399,14 @@ fn check_item(
         type: copy constant.type, value: own initializer, own integer,
       ))
     }
-    Capability(_), Capability(..) => Ok(core.Definition.Capability(
-      header: records.typed_header(id, header), system_provider: providers.system_provider(header),
-    ))
+    Capability(_), Capability(..) => {
+      let system_provider = providers.system_provider(header)
+      if system_provider is Some(provider) {
+        mut body.selected.body.insert(provider.implementation)
+        if provider.constructor is Some(constructor) { mut body.selected.body.insert(constructor) }
+      }
+      Ok(core.Definition.Capability(header: records.typed_header(id, header), own system_provider))
+    }
     Test(_) | TestProvider(_), Test(uses, body: block, ..) | TestProvide(uses, body: block, ..) => {
       let Some(file) = files.sources.files.get(header.file) else { return Err(Failure.MissingInput) }
       let Some(positions) = files.sources.find_positions(id) else { return Err(Failure.MissingInput) }

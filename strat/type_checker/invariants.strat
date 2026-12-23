@@ -1,0 +1,149 @@
+use core
+use core.types
+use core.walk
+use support.language
+use syntax
+use type_checker
+use type_checker.interface_diagnostics as interface
+use type_checker.records
+use type_checker.resolve
+use type_properties
+
+internal fn has_clauses(definition: syntax.Definition) -> Bool {
+  definition is TypeDefinition(body, clauses, ..)
+    && (!clauses.is_empty() || (body is Variants(variants) && variants.any(fn(variant) { !variant.syntax.invariants.is_empty() })))
+}
+
+fn passes_receiver(expression: core.Expression, receiver: core.LocalId) -> Bool {
+  match expression.kind {
+    Read((root: Local(local, ..), projections)) => local == receiver && projections.is_empty()
+    Convert(value, ..) | Copy(value) => passes_receiver(value, receiver)
+    _ => false
+  }
+}
+
+fn classify(
+  callees: type_checker.Callees,
+  cache: type_checker.Inputs,
+  record: core.Definition.Type,
+  receiver: core.LocalId,
+  expressions: own List[core.Expression],
+) -> core.Invariants
+  requires !expressions.is_empty()
+{
+  var requirements: List[types.Requirement] = []
+  var runtime = true
+  for expression in expressions {
+    walk.walk_expression(walk.Reach.Run, fn(part) modifies runtime, requirements {
+      if part is Expression(value) {
+        if value.kind is Specification(_) | Encode(..) || value.type.contains_proof_type() { runtime = false }
+        if value.kind is Call(call) {
+          if call.arguments.any(fn(argument) { passes_receiver(argument, receiver) }) { runtime = false }
+          if call.callee is Direct(target, ..) {
+            let declaration = callees.lookup(cache, target, record.header.module, value.origin.node())
+            if !(declaration is Ok((_, _, _, _, _, _, false))) { runtime = false }
+          }
+          mut requirements.append(copy call.uses.members)
+        }
+      }
+      if part is Place((root: Local(local, ..), projections)) && local == receiver
+        && projections.first() is Some((kind: Field(variant, index), ..))
+        && type_properties.fields_for(record.shape, variant) is Some(fields)
+        && fields.get(index.index) is Some((is_proof: true, ..))
+      {
+        runtime = false
+      }
+    }, expression)
+  }
+  if runtime {
+    core.Invariants.Runtime(own expressions, uses: types.capability_set(requirements))
+  } else {
+    core.Invariants.Specification(own expressions)
+  }
+}
+
+fn predicate(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  written: syntax.Node[syntax.Expression],
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let value = type_checker.infer_expression(callees, mut cache, scope, written, Some(type_checker.bool_type()), mut body)?
+  type_checker.check_type(value.origin, value.type, type_checker.bool_type())?
+  Ok(own value)
+}
+
+internal fn check(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  record: core.Definition.Type,
+  definition: syntax.Definition,
+  resolved: resolve.Resolved,
+  body: mut type_checker.Body,
+) -> Result[core.TypeClauses, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let TypeDefinition(body: shape, clauses, ..) = definition else { return Err(type_checker.Failure.MissingInput) }
+  let owner = record.header.id
+  let bounds = type_properties.Bounds.close(record.generics)
+  let type = records.self_type(owner, record.generics)?
+  let binding = core.Binding(id: core.LocalId(0), name: Some("self"), origin: record.header.origin)
+  let receiver = core.Receiver(binding: copy binding, mode: language.Mode.Read, type: copy type)
+  mut body.locals.declare(binding, type, receiver.mode, is_proof: false)?
+  let result = type_checker.bool_type()
+  let scope = type_checker.Scope(
+    bounds, module: record.header.module, resolved, owner: Some(owner), receiver: Some(receiver),
+    result, phase: type_checker.Phase.Proof,
+  )
+  var potential: Option[core.Expression] = None
+  var expressions: List[core.Expression] = []
+  for clause in clauses {
+    match clause.syntax {
+      TypeInvariant(value) => mut expressions.push(predicate(callees, mut cache, scope, value, mut body)?)
+      Potential(value) => {
+        if !(record.header.visibility is PublicOpaque) {
+          return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.PotentialRequiresOpaque(origin: clause.id)))
+        }
+        let expected = types.Type.Primitive(language.Primitive.UInt64)
+        let checked = type_checker.infer_expression(callees, mut cache, scope, value, Some(expected), mut body)?
+        type_checker.check_type(checked.origin, checked.type, expected)?
+        potential = Some(own checked)
+      }
+    }
+  }
+  if shape is Variants(variants) {
+    for index, variant in variants.enumerate() {
+      if variant.syntax.invariants.is_empty() { continue }
+      let tag = types.VariantIndex(index)
+      let narrowed = types.Type.Variants(applied: copy type.applied, indices: [tag])
+      let restricted = core.Receiver(binding: copy binding, mode: language.Mode.Read, type: own narrowed)
+      let branch = scope with (receiver: Some(restricted))
+      for value in variant.syntax.invariants {
+        let origin = core.Origin.Desugared(construct: value.id, reason: core.Desugaring.Rewrite)
+        let subject = type_checker.read_local(callees.records(cache), bounds, binding.id, type, value.id, mut body)
+        let pattern = core.Pattern(
+          origin, type: copy type, annotation: core.TypeAnnotation.Inferred,
+          kind: core.PatternKind.Variant(index: tag, fields: [], selection: core.VariantSelection.ByPattern),
+        )
+        let guard = core.Expression(
+          node: mut body.fresh_node(), origin, type: type_checker.bool_type(),
+          kind: core.ExpressionKind.Matches(value: own subject, own pattern),
+        )
+        let checked = predicate(callees, mut cache, branch, value, mut body)?
+        mut expressions.push(core.Expression(
+          node: mut body.fresh_node(), origin, type: type_checker.bool_type(),
+          kind: core.ExpressionKind.Connective(operator: language.Connective.Implies, left: own guard, right: own checked),
+        ))
+      }
+    }
+  }
+  if !expressions.is_empty() {
+    let invariants = classify(callees, cache, record, binding.id, own expressions)
+    return Ok(core.TypeClauses.Checked(receiver: own binding, own invariants, own potential))
+  }
+  let Some(value) = own potential else { return Err(type_checker.Failure.MissingInput) }
+  Ok(core.TypeClauses.Potential(receiver: own binding, own value))
+}
