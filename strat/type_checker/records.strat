@@ -54,8 +54,17 @@ internal fn find_facts(
   None
 }
 
-internal fn Records.arity(self, id: identity.DefinitionId.Type) -> Option[UInt64] {
-  Some(self.find(id)?.generics.parameters.length())
+internal type TypeSelection(arity: UInt64, variant: Option[types.VariantIndex])
+
+fn select_declared_type(declared: core.Definition.Type, variant: Option[view String]) -> TypeSelection {
+  let selected = if variant is Some(name) && declared.shape is Sum(variants) {
+    variants.find_index(fn(item) { item.name == name }).map(fn(index) { types.VariantIndex(index) })
+  } else { None }
+  TypeSelection(arity: declared.generics.parameters.length(), variant: selected)
+}
+
+internal fn Records.select_type(self, id: identity.DefinitionId.Type, variant: Option[view String]) -> Option[TypeSelection] {
+  Some(select_declared_type(self.find(id)?, variant))
 }
 
 internal fn Records.validate(self, value: types.Type, origin: source.NodeId) -> Result[Unit, type_checker.Failure] {
@@ -74,7 +83,11 @@ internal fn Records.validate(self, value: types.Type, origin: source.NodeId) -> 
       self.validate(signature.result, origin)
     }
     Named((definition, arguments)) | Variants(applied: (definition, arguments), ..) => {
-      if self.arity(definition) != Some(arguments.length()) { return Err(type_checker.Failure.MissingInput) }
+      let Some(record) = self.find(definition) else { return Err(type_checker.Failure.MissingInput) }
+      if record.generics.parameters.length() != arguments.length() { return Err(type_checker.Failure.MissingInput) }
+      if value is Variants(indices, ..) && !(record.shape is Sum(variants) && indices.all(fn(index) { index.index < variants.length() })) {
+        return Err(type_checker.Failure.MissingInput)
+      }
       for argument in arguments { self.validate(argument, origin)? }
       Ok(Unit)
     }
@@ -142,47 +155,59 @@ internal fn self_type(id: identity.DefinitionId.Type, generics: core.Generics) -
   Ok(types.Type.Named(types.AppliedType(definition: id, own arguments)))
 }
 
-internal fn apply_type(
-  arity: fn(identity.DefinitionId.Type) -> Option[UInt64],
-  resolved: resolve.Resolved,
-  name: syntax.Node[syntax.Name],
+fn check_arity(origin: source.NodeId, expected: UInt64, supplied: UInt64) -> Result[Unit, type_checker.Failure] {
+  if supplied == expected { return Ok(Unit) }
+  Err(type_checker.Failure.Rejected(inference.InferenceDiagnostic.TypeArgumentCount(origin, expected, supplied)))
+}
+
+internal fn apply_builtin(
+  builtin: language.BuiltinType,
+  origin: source.NodeId,
   arguments: own List[types.Type],
 ) -> Result[types.Type, type_checker.Failure] {
-  let Some(target) = resolved.find_target(name) else { return Err(type_checker.Failure.MissingInput) }
-  let supplied = arguments.length()
-  let (type, expected): (types.Type, UInt64) = match target {
-    TypeParameter(parameter) if parameter is TypeSlot(..) | ReflectionSlot(..) => (types.Type.Parameter(parameter), 0)
-    Definition(kind: Type, definition) if definition is Type(_) => {
-      if identity.find_builtin_type(definition.stable_key()) is Some(builtin) {
-        if builtin is Integer {
-          (types.Type.Integer, 0)
-        } else if builtin is Never {
-          (types.Type.Never, 0)
-        } else if builtin is Storage | Shared {
-          let Some(element) = arguments.first() else {
-            return Err(type_checker.Failure.Rejected(inference.InferenceDiagnostic.TypeArgumentCount(
-              origin: name.id, expected: 1, supplied,
-            )))
-          }
-          let type = if builtin is Storage { types.Type.Storage(copy element) } else { types.Type.Shared(copy element) }
-          (own type, 1)
-        } else {
-          let Some(primitive) = builtin.find_primitive() else { return Err(type_checker.Failure.Unsupported(origin: name.id)) }
-          (types.Type.Primitive(primitive), 0)
-        }
-      } else {
-        let Some(count) = arity(definition) else { return Err(type_checker.Failure.MissingInput) }
-        (types.Type.Named(types.AppliedType(definition, own arguments)), count)
-      }
+  let expected: UInt64 = if builtin is Storage | Shared { 1 } else { 0 }
+  check_arity(origin, expected, arguments.length())?
+  if builtin is Storage | Shared {
+    let Some(element) = arguments.first() else { return Err(type_checker.Failure.MissingInput) }
+    return Ok(if builtin is Storage { types.Type.Storage(copy element) } else { types.Type.Shared(copy element) })
+  }
+  if builtin is Integer { return Ok(types.Type.Integer) }
+  if builtin is Never { return Ok(types.Type.Never) }
+  let Some(primitive) = builtin.find_primitive() else { return Err(type_checker.Failure.Unsupported(origin)) }
+  Ok(types.Type.Primitive(primitive))
+}
+
+internal fn apply_type(
+  select: fn(identity.DefinitionId.Type, Option[view String]) -> Option[TypeSelection],
+  target: resolve.Target,
+  origin: source.NodeId,
+  variant: Option[view String],
+  arguments: own List[types.Type],
+) -> Result[types.Type, type_checker.Failure] {
+  if target is TypeParameter(parameter) && parameter is TypeSlot(..) | ReflectionSlot(..) {
+    check_arity(origin, expected: 0, supplied: arguments.length())?
+    return Ok(types.Type.Parameter(parameter))
+  }
+  let Definition(kind: Type, definition) | Variant(type_definition: definition, ..) = target else {
+    return Err(type_checker.Failure.Unsupported(origin))
+  }
+  if !(definition is Type(_)) { return Err(type_checker.Failure.MissingInput) }
+  if identity.find_builtin_type(definition.stable_key()) is Some(builtin) {
+    return apply_builtin(builtin, origin, own arguments)
+  }
+  let member: Option[view String] = if target is Variant(variant: name, ..) { Some(name) } else { variant }
+  let Some(selection) = select(definition, member) else { return Err(type_checker.Failure.MissingInput) }
+  check_arity(origin, expected: selection.arity, supplied: arguments.length())?
+  let applied = types.AppliedType(definition, own arguments)
+  if member is Some(name) {
+    let Some(index) = selection.variant else {
+      return Err(type_checker.Failure.Rejected(inference.InferenceDiagnostic.UnknownVariant(
+        origin, type_value: types.Type.Named(own applied), variant: copy name,
+      )))
     }
-    _ => return Err(type_checker.Failure.Unsupported(origin: name.id))
+    return Ok(types.Type.Variants(own applied, indices: [index]))
   }
-  if supplied != expected {
-    return Err(type_checker.Failure.Rejected(inference.InferenceDiagnostic.TypeArgumentCount(
-      origin: name.id, expected, supplied,
-    )))
-  }
-  Ok(own type)
+  Ok(types.Type.Named(own applied))
 }
 
 internal fn effects(modifies_captures: Bool) -> types.Effects {
@@ -192,7 +217,7 @@ internal fn effects(modifies_captures: Bool) -> types.Effects {
 }
 
 internal fn check_annotation(
-  arity: fn(identity.DefinitionId.Type) -> Option[UInt64],
+  select: fn(identity.DefinitionId.Type, Option[view String]) -> Option[TypeSelection],
   resolved: resolve.Resolved,
   owner: Option[view types.Type],
   annotation: syntax.Node[syntax.TypeExpression],
@@ -202,11 +227,11 @@ internal fn check_annotation(
       Some(type) => Ok(copy type)
       None => Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.MisplacedSelfType(origin: annotation.id)))
     }
-    MutType(viewed) => Ok(types.make_mut(check_annotation(arity, resolved, owner, viewed)?))
-    ViewType(viewed) => Ok(types.make_view(check_annotation(arity, resolved, owner, viewed)?))
+    MutType(viewed) => Ok(types.make_mut(check_annotation(select, resolved, owner, viewed)?))
+    ViewType(viewed) => Ok(types.make_view(check_annotation(select, resolved, owner, viewed)?))
     TupleType(elements) => {
       var items: List[types.Type] = []
-      for element in elements { mut items.push(check_annotation(arity, resolved, owner, element)?) }
+      for element in elements { mut items.push(check_annotation(select, resolved, owner, element)?) }
       Ok(types.Type.Tuple(elements: own items))
     }
     FunctionType(signature) => {
@@ -222,11 +247,11 @@ internal fn check_annotation(
       var parameters: List[types.ParameterType] = []
       for parameter in signature.parameters {
         mut parameters.push(types.ParameterType(
-          mode: parameter.mode, type: check_annotation(arity, resolved, owner, parameter.type)?, is_proof: parameter.is_proof,
+          mode: parameter.mode, type: check_annotation(select, resolved, owner, parameter.type)?, is_proof: parameter.is_proof,
         ))
       }
       let result = match signature.return_type {
-        Some(output) => check_annotation(arity, resolved, owner, output)?
+        Some(output) => check_annotation(select, resolved, owner, output)?
         None => types.Type.Primitive(language.Primitive.Unit)
       }
       Ok(types.Type.Function(types.FunctionType(
@@ -237,12 +262,39 @@ internal fn check_annotation(
       var arguments: List[types.Type] = []
       for argument in path_type.syntax.arguments {
         let TypeArgument(value) = argument else { return Err(type_checker.Failure.Unsupported(origin: annotation.id)) }
-        mut arguments.push(check_annotation(arity, resolved, owner, value)?)
+        mut arguments.push(check_annotation(select, resolved, owner, value)?)
       }
-      apply_type(arity, resolved, path_type.syntax.path.last, own arguments)
+      let path = path_type.syntax.path
+      let Some(target) = resolved.find_target(path.last) else { return Err(type_checker.Failure.MissingInput) }
+      let variant: Option[view String] = if path.owner is Some(_) { Some(path.last.syntax.text) } else { None }
+      apply_type(select, target, path.last.id, variant, own arguments)
     }
-    _ => Err(type_checker.Failure.Unsupported(origin: annotation.id))
+    VariantUnion(elements) => {
+      var members: List[types.Type] = []
+      for element in elements { mut members.push(check_annotation(select, resolved, owner, element)?) }
+      variant_union(own members, annotation.id)
+    }
   }
+}
+
+internal fn variant_union(members: own List[types.Type], origin: source.NodeId) -> Result[types.Type, type_checker.Failure] {
+  var applied: Option[types.AppliedType] = None
+  var indices: List[types.VariantIndex] = []
+  for type in own members {
+    let Variants(applied: selected, indices: tags) = own type else {
+      return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.InvalidVariantUnion(origin)))
+    }
+    if applied is Some(sum) && sum != selected {
+      return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.InvalidVariantUnion(origin)))
+    }
+    applied = Some(own selected)
+    mut indices.append(own tags)
+  }
+  mut indices.sort_unique()
+  if applied is Some(sum) && !indices.is_empty() && types.ordered_variants(indices) {
+    return Ok(types.Type.Variants(applied: copy sum, own indices))
+  }
+  Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.InvalidVariantUnion(origin)))
 }
 
 fn prepare_type(
@@ -250,7 +302,7 @@ fn prepare_type(
   header: core.Header[identity.DefinitionId],
   definition: syntax.Node[syntax.Definition],
   resolved: resolve.Resolved,
-  arity: fn(identity.DefinitionId.Type) -> Option[UInt64],
+  select: fn(identity.DefinitionId.Type, Option[view String]) -> Option[TypeSelection],
 ) -> Result[PendingType, type_checker.Failure] {
   let TypeDefinition(generics: written, body, clauses, ..) = definition.syntax else {
     return Err(type_checker.Failure.MissingInput)
@@ -260,7 +312,7 @@ fn prepare_type(
   let owner = self_type(id, generics)?
   let shape = match body {
     Fields(is_tuple, fields: entries) => {
-      let fields = prepare_fields(entries, owner, arity, resolved)?
+      let fields = prepare_fields(entries, owner, select, resolved)?
       let kind = if is_tuple { core.RecordKind.Tuple } else { core.RecordKind.Plain }
       core.Shape.Record(kind, own fields)
     }
@@ -277,7 +329,7 @@ fn prepare_type(
           )))
         }
         let fields = match entry.syntax.fields {
-          Some(fields) => Some(prepare_fields(fields, owner, arity, resolved)?)
+          Some(fields) => Some(prepare_fields(fields, owner, select, resolved)?)
           None => None
         }
         mut variants.push(core.Variant(
@@ -287,7 +339,7 @@ fn prepare_type(
       }
       core.Shape.Sum(own variants)
     }
-    Refinement(base) => core.Shape.Refinement(base: check_annotation(arity, resolved, Some(owner), base)?)
+    Refinement(base) => core.Shape.Refinement(base: check_annotation(select, resolved, Some(owner), base)?)
   }
   Ok(PendingType(header: typed_header(id, header), own generics, own shape, declares_potential))
 }
@@ -295,7 +347,7 @@ fn prepare_type(
 fn prepare_fields(
   entries: List[syntax.Node[syntax.Field]],
   owner: types.Type,
-  arity: fn(identity.DefinitionId.Type) -> Option[UInt64],
+  select: fn(identity.DefinitionId.Type, Option[view String]) -> Option[TypeSelection],
   resolved: resolve.Resolved,
 ) -> Result[List[core.Field], type_checker.Failure] {
   var fields: List[core.Field] = []
@@ -308,7 +360,7 @@ fn prepare_fields(
       )))
     }
     mut names.insert(copy name.syntax.text)
-    let type = check_annotation(arity, resolved, Some(owner), entry.syntax.type)?
+    let type = check_annotation(select, resolved, Some(owner), entry.syntax.type)?
     mut fields.push(core.Field(
       name: copy name.syntax.text, origin: core.Origin.Written(node: name.id), own type, is_proof: entry.syntax.is_proof,
     ))
@@ -338,11 +390,18 @@ internal fn prepare_types(
 ) -> Result[Map[identity.DefinitionId.Type, core.Definition.Type], List[type_checker.CheckFailure]]
   uses Panic, RunForever
 {
-  let arity: fn(identity.DefinitionId.Type) -> Option[UInt64] = fn(id) {
-    if pending.contains(id) { return Some(declarations.find_declaration(id)?.generic_parameters.length()) }
+  let select: fn(identity.DefinitionId.Type, Option[view String]) -> Option[TypeSelection] = fn(id, variant) {
+    if pending.contains(id) {
+      let declaration = declarations.find_declaration(id)?
+      let index = match variant {
+        Some(name) => declaration.variants.find_index(fn(candidate) { candidate == name }).map(fn(i) { types.VariantIndex(i) })
+        None => None
+      }
+      return Some(TypeSelection(arity: declaration.generic_parameters.length(), variant: index))
+    }
     let declaration = loaded.get(id)?
     if declaration.header.id != id { return None }
-    Some(declaration.generics.parameters.length())
+    Some(select_declared_type(declaration, variant))
   }
   var prepared: Map[identity.DefinitionId.Type, PendingType] = [:]
   var ids: List[identity.DefinitionId.Type] = []
@@ -351,7 +410,7 @@ internal fn prepare_types(
     if !(id is Type(_)) { continue }
     let outcome = match declarations.find_declaration(id), files.find_definition(id), resolutions.find(id) {
       Some(declaration), Some(definition), Some(resolution) =>
-        prepare_type(id, declaration.header, definition, resolution.resolved, arity)
+        prepare_type(id, declaration.header, definition, resolution.resolved, select)
       _, _, _ => Err(type_checker.Failure.MissingInput)
     }
     match own outcome {

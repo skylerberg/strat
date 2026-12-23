@@ -4,6 +4,7 @@ use core.intrinsics
 use core.types
 use declarations.names
 use operations
+use standard_library.well_known
 use support.language
 use support.path
 use support.source
@@ -324,25 +325,43 @@ fn method_owner(
   header: core.Header[identity.DefinitionId],
   name: syntax.DefinitionName,
   resolved: resolve.Resolved,
-) -> Result[(Option[types.Type.Named], List[core.Constraint]), Failure] {
-  let MemberName(head, ..) = name else { return Ok((None, [])) }
-  let Some(Definition(kind: Type, definition)) = resolved.find_target(head.syntax.path.last) else {
-    return Err(Failure.MissingInput)
+) -> Result[(Option[identity.DefinitionId.Type], Option[types.Type], List[core.Constraint]), Failure] {
+  let MemberName(head, ..) = name else { return Ok((None, None, [])) }
+  let Some(Definition(kind, definition)) = resolved.find_target(head.syntax.path.last) else { return Err(Failure.MissingInput) }
+  if !(kind is Type) {
+    return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.HeadNotAType(
+      origin: head.id, written: parsed.cover_path(head.syntax.path), kind,
+    )))
   }
   if !(definition is Type(_)) { return Err(Failure.MissingInput) }
-  let Some(record) = available.find(definition) else { return Err(Failure.MissingInput) }
-  if record.header.module != header.module {
+  let builtin = identity.find_builtin_type(definition.key)
+  let home, test_only = match builtin {
+    Some(type) => (well_known.locate_builtin_module(type), false)
+    None => {
+      let Some(record) = available.find(definition) else { return Err(Failure.MissingInput) }
+      (copy record.header.module, record.header.test_only)
+    }
+  }
+  if home != header.module || (header.test_only && !test_only) {
     return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.MethodOutsideModule(
-      origin: head.id, owner: definition, home: copy record.header.module,
+      origin: head.id, owner: definition, own home,
     )))
   }
   let aliases = records.check_generics(definition, resolved, head.syntax.generics)?
-  if aliases.parameters.length() != record.generics.parameters.length() {
-    return Err(Failure.Rejected(inference.InferenceDiagnostic.TypeArgumentCount(
-      origin: head.id, expected: record.generics.parameters.length(), supplied: aliases.parameters.length(),
-    )))
+  let applied = records.self_type(definition, aliases)?
+  let owner = match builtin {
+    Some(type) => records.apply_builtin(type, head.id, own applied.applied.arguments)?
+    None => {
+      let Some((arity, ..)) = available.select_type(definition, variant: None) else { return Err(Failure.MissingInput) }
+      if aliases.parameters.length() != arity {
+        return Err(Failure.Rejected(inference.InferenceDiagnostic.TypeArgumentCount(
+          origin: head.id, expected: arity, supplied: aliases.parameters.length(),
+        )))
+      }
+      own applied
+    }
   }
-  Ok((Some(records.self_type(definition, aliases)?), own aliases.bounds))
+  Ok((Some(definition), Some(own owner), own aliases.bounds))
 }
 
 fn prepare_constant(
@@ -353,21 +372,21 @@ fn prepare_constant(
   is_proof_only: Bool,
   resolved: resolve.Resolved,
 ) -> Result[Constant, Failure] {
-  let owner, _ = method_owner(available, header, name, resolved)?
+  let id, owner, _ = method_owner(available, header, name, resolved)?
   let owner_type: Option[view types.Type] = match owner {
     Some(type) => Some(type)
     None => None
   }
-  let type = records.check_annotation(fn(id) { available.arity(id) }, resolved, owner_type, annotation)?
+  let type = records.check_annotation(fn(id, variant) { available.select_type(id, variant) }, resolved, owner_type, annotation)?
   Ok(Constant(
-    owner: (own owner).map(fn(type) { type.applied.definition }),
+    owner: id,
     own type,
     phase: if is_proof_only { core.Phase.Proof } else { core.Phase.Runtime },
   ))
 }
 
 fn check_parameter(
-  arity: fn(identity.DefinitionId.Type) -> Option[UInt64],
+  select: fn(identity.DefinitionId.Type, Option[view String]) -> Option[records.TypeSelection],
   resolved: resolve.Resolved,
   owner: Option[view types.Type],
   written: syntax.Node[syntax.Parameter],
@@ -376,7 +395,7 @@ fn check_parameter(
   let NamedParameter(is_proof, name, mode, type) = written.syntax else {
     return Err(Failure.Unsupported(origin: written.id))
   }
-  let parameter_type = records.check_annotation(arity, resolved, owner, type)?
+  let parameter_type = records.check_annotation(select, resolved, owner, type)?
   let binding = core.Binding(
     id: core.LocalId(index),
     name: Some(copy name.syntax.text),
@@ -429,11 +448,11 @@ fn prepare_callable(
   views declaration, definition, resolved
 {
   let header = declaration.header
-  let arity = fn(target: identity.DefinitionId.Type) { available.arity(target) }
+  let select = fn(id: identity.DefinitionId.Type, variant: Option[view String]) { available.select_type(id, variant) }
   if definition is Theorem(generics, parameters: written, clauses, body, ..) {
     var parameters: List[core.Parameter] = []
     for index, parameter in written.enumerate() {
-      mut parameters.push(check_parameter(arity, resolved, None, parameter, index)?)
+      mut parameters.push(check_parameter(select, resolved, None, parameter, index)?)
     }
     return Ok(PendingCallable(
       declaration, owner: None, receiver: None, generics: callable_generics(declaration, resolved, generics)?,
@@ -447,7 +466,7 @@ fn prepare_callable(
     _ => return Err(Failure.MissingInput)
   }
   var generics = callable_generics(declaration, resolved, signature.generics)?
-  let owner: Option[types.Type.Named] = if declaration.container is Some(container) && container is Implementation(_) {
+  let owner_id, owner = if declaration.container is Some(container) && container is Implementation(_) {
     let implementation = match implementations.get(container) {
       Some(current) => current
       None => {
@@ -455,11 +474,11 @@ fn prepare_callable(
         saved
       }
     }
-    Some(types.Type.Named(copy implementation.for_type))
+    (Some(implementation.for_type.definition), Some(types.Type.Named(copy implementation.for_type)))
   } else {
-    let applied, constraints = method_owner(available, header, signature.name, resolved)?
+    let owner, type, constraints = method_owner(available, header, signature.name, resolved)?
     mut generics.bounds.append(own constraints)
-    own applied
+    (owner, own type)
   }
   let owner_type: Option[view types.Type] = match owner {
     Some(type) => Some(type)
@@ -473,10 +492,10 @@ fn prepare_callable(
       receiver = Some(core.Receiver(own binding, mode, type: copy type))
       continue
     }
-    mut parameters.push(check_parameter(arity, resolved, owner_type, parameter, index)?)
+    mut parameters.push(check_parameter(select, resolved, owner_type, parameter, index)?)
   }
   let result_type = match signature.output {
-    Some(annotation) => records.check_annotation(arity, resolved, owner_type, annotation)?
+    Some(annotation) => records.check_annotation(select, resolved, owner_type, annotation)?
     None => unit_type()
   }
   if header.path.is_entry_point() && (signature.kind.is_proof() || !generics.parameters.is_empty() || !valid_main(parameters, result_type)) {
@@ -486,7 +505,7 @@ fn prepare_callable(
     return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.CapabilityMethodReceiver(origin: parsed.extract_signature_name(signature).id)))
   }
   Ok(PendingCallable(
-    declaration, owner: (own owner).map(fn(type) { type.applied.definition }),
+    declaration, owner: owner_id,
     own receiver, own generics, own parameters, result: own result_type,
     effects: requirements.effects(resolved, signature.clauses, modifies_captures: false)?,
     phase: signature.kind, clauses: signature.clauses, body: block, resolved,
@@ -680,7 +699,7 @@ fn check_block(
   if function.declaration.container is Some(container) && container is Implementation(_) {
     let Some(provider) = callees.provider(cache, container) else { return Err(Failure.MissingInput) }
     mut bounds.declare(provider.generics)
-  } else if function.owner is Some(owner) {
+  } else if function.owner is Some(owner) && identity.find_builtin_type(owner.key) is None {
     let Some(record) = callees.records(cache).find(owner) else { return Err(Failure.MissingInput) }
     mut bounds.declare(record.generics)
   }
@@ -768,7 +787,7 @@ internal fn body_annotation(
     Some(receiver) => Some(receiver.type)
     _ => None
   }
-  let type = records.check_annotation(fn(id) { available.arity(id) }, scope.resolved, owner, annotation)?
+  let type = records.check_annotation(fn(id, variant) { available.select_type(id, variant) }, scope.resolved, owner, annotation)?
   Ok(normalize(available, scope.bounds, type))
 }
 
@@ -1419,25 +1438,43 @@ fn type_argument(
 ) -> Result[types.Type, Failure]
   uses Panic
 {
-  let arity = fn(id: identity.DefinitionId.Type) { available.arity(id) }
+  let select = fn(id: identity.DefinitionId.Type, variant: Option[view String]) { available.select_type(id, variant) }
   let owner: Option[view types.Type] = match scope.receiver {
     Some(receiver) => Some(receiver.type)
     _ => None
   }
   let type = match item {
-    ItemType(annotation) => records.check_annotation(arity, scope.resolved, owner, annotation)?
-    Item(expression) => {
-      let Some(head) = resolve.find_head(scope.resolved, expression) else {
-        return Err(Failure.Rejected(inference.InferenceDiagnostic.NotATypeArgument(origin: expression.id)))
-      }
-      var arguments: List[types.Type] = []
-      if expression.syntax is Bracket(items, ..) {
-        for child in items { mut arguments.push(type_argument(available, scope, child)?) }
-      }
-      records.apply_type(arity, scope.resolved, head.name, own arguments)?
-    }
+    ItemType(annotation) => records.check_annotation(select, scope.resolved, owner, annotation)?
+    Item(expression) => type_expression(available, scope, expression)?
   }
   Ok(normalize(available, scope.bounds, type))
+}
+
+fn type_expression(
+  available: view records.Records,
+  scope: Scope,
+  expression: syntax.Node[syntax.Expression],
+) -> Result[types.Type, Failure]
+  uses Panic
+{
+  if expression.syntax is Binary(operator: Operation(Bitwise(BitOr)), left, right) {
+    let first = type_expression(available, scope, left)?
+    let second = type_expression(available, scope, right)?
+    return records.variant_union([own first, own second], expression.id)
+  }
+  let select = fn(id: identity.DefinitionId.Type, variant: Option[view String]) { available.select_type(id, variant) }
+  let selection = variant_target(scope.resolved, expression)
+  if selection is Some((definition, variant)) {
+    return records.apply_type(select, resolve.Target.Variant(type_definition: definition, variant: copy variant), expression.id, None, [])
+  }
+  let Some(head) = resolve.find_head(scope.resolved, expression) else {
+    return Err(Failure.Rejected(inference.InferenceDiagnostic.NotATypeArgument(origin: expression.id)))
+  }
+  var arguments: List[types.Type] = []
+  if expression.syntax is Bracket(items, ..) {
+    for child in items { mut arguments.push(type_argument(available, scope, child)?) }
+  }
+  records.apply_type(select, head.target, head.name.id, None, own arguments)
 }
 
 fn infer_call(
@@ -1476,6 +1513,10 @@ fn infer_call(
   if resolve.find_head(resolved, callee) is Some((target: Definition(kind, definition), ..)) {
     if !(mode is Read) { return Err(Failure.Rejected(inference.InferenceDiagnostic.NotAPlace(origin))) }
     if kind is Type && definition is Type(_) {
+      if identity.find_builtin_type(definition.key) is Some(builtin) {
+        let type = records.apply_builtin(builtin, origin, [])?
+        return Err(Failure.Rejected(inference.InferenceDiagnostic.NotARecordConstruction(origin, type_value: own type)))
+      }
       return construct(callees, mut cache, scope, definition, variant: None, arguments, origin, expected, explicit, mut body)
     }
     if (kind is Function && definition is Function(_)) || (kind is Theorem && definition is Theorem(_)) {
@@ -1530,29 +1571,37 @@ fn infer_call(
       let receiver = infer_expression(callees, mut cache, scope, base, expected: None, mut body)?
       CallForm.Method(own receiver, mode, selector: name)
     }
-    let owner = match form {
+    let owner: identity.DefinitionId.Type = match form {
       Qualified(owner, ..) => owner
       Method(receiver, ..) => {
-        let Named(applied) = types.strip_wrappers(source_type(receiver)) else {
-          return Err(Failure.Rejected(inference.InferenceDiagnostic.NoMethod(
+        match types.strip_wrappers(source_type(receiver)) {
+          Named(applied) | Variants(applied, ..) => applied.definition
+          Primitive(primitive) => identity.DefinitionId.Type(identity.make_builtin_type_key(primitive.to_builtin()))
+          Integer => identity.DefinitionId.Type(identity.make_builtin_type_key(language.BuiltinType.Integer))
+          _ => return Err(Failure.Rejected(inference.InferenceDiagnostic.NoMethod(
             origin: name.id, type_value: copy receiver.type, name: copy name.syntax.text,
           )))
         }
-        applied.definition
       }
     }
-    mut body.select(owner)
+    if identity.find_builtin_type(owner.key) is None { mut body.select(owner) }
     let target = identity.DefinitionId.Function(identity.member_key(owner.stable_key(), name.syntax.text))
     if resolved.qualified_method(name) is Some(selected) && selected != target { return Err(Failure.MissingInput) }
     if !callees.pending.contains(target) && !cache.program.functions.contains(target) {
       if (mut cache.load(target.stable_key())) is Err(_) { return Err(Failure.MissingInput) }
     }
     if !callees.pending.contains(target) && !cache.program.functions.contains(target) {
-      if !(cache.selected.get(target.stable_key()) is Some(None)) { return Err(Failure.MissingInput) }
-      let Some(record) = callees.records(cache).find(owner) else { return Err(Failure.MissingInput) }
+      if !(cache.selected.get(target.stable_key()) is Some(None | Some(Constant(_)))) { return Err(Failure.MissingInput) }
       let type_value = match form {
         Method(receiver, ..) => copy receiver.type
-        Qualified(..) => records.self_type(owner, record.generics)?
+        Qualified(..) => {
+          if identity.find_builtin_type(owner.key) is Some(builtin) {
+            records.apply_builtin(builtin, name.id, [])?
+          } else {
+            let Some(record) = callees.records(cache).find(owner) else { return Err(Failure.MissingInput) }
+            records.self_type(owner, record.generics)?
+          }
+        }
       }
       return Err(Failure.Rejected(inference.InferenceDiagnostic.NoMethod(
         origin: name.id, own type_value, name: copy name.syntax.text,
@@ -1621,18 +1670,25 @@ fn apply_function(
     None, None, Free => {}
     Some(owner), _, Qualified(owner: selected, arguments: written) => {
       if selected != owner { return Err(Failure.MissingInput) }
-      let Some(record) = callees.records(cache).find(owner) else { return Err(Failure.MissingInput) }
       let supplied: Option[view List[types.Type]] = match written {
         Some(items) => Some(items)
         None => None
       }
-      mut solutions.introduce(record.generics, supplied, origin)?
+      if identity.find_builtin_type(owner.key) is Some(builtin) {
+        if supplied is Some(arguments) { let _ = records.apply_builtin(builtin, origin, copy arguments)? }
+      } else {
+        let Some(record) = callees.records(cache).find(owner) else { return Err(Failure.MissingInput) }
+        mut solutions.introduce(record.generics, supplied, origin)?
+      }
     }
     Some(owner), Some(parameter), Method(receiver: input, mode, selector) => {
-      let Named(applied) = types.strip_wrappers(source_type(input)) else { return Err(Failure.MissingInput) }
-      if applied.definition != owner { return Err(Failure.MissingInput) }
-      let Some(record) = callees.records(cache).find(owner) else { return Err(Failure.MissingInput) }
-      mut solutions.introduce(record.generics, Some(applied.arguments), origin)?
+      if types.strip_wrappers(source_type(input)) is Named(applied) | Variants(applied, ..) {
+        if applied.definition != owner { return Err(Failure.MissingInput) }
+        let Some(record) = callees.records(cache).find(owner) else { return Err(Failure.MissingInput) }
+        mut solutions.introduce(record.generics, Some(applied.arguments), origin)?
+      } else if identity.find_builtin_type(owner.key) is None {
+        return Err(Failure.MissingInput)
+      }
       let Some(type) = solutions.apply(parameter.type) else { return Err(Failure.MissingInput) }
       check_type(input.origin, types.strip_wrappers(source_type(input)), type)?
       if mode is Read && parameter.mode is Mut {
