@@ -65,6 +65,62 @@ fn select_branch_edge(
   Some(ssa.Edge(target: yes.target, own arguments))
 }
 
+fn simplify_switch(value: ssa.ValueId, cases: List[ssa.SwitchCase], otherwise: ssa.Edge) -> ssa.Terminator {
+  let retained = cases.filter(fn(case) { case.edge != otherwise })
+  if retained.is_empty() {
+    ssa.Terminator.Jump(copy otherwise)
+  } else {
+    ssa.Terminator.Switch(value, cases: own retained, otherwise: copy otherwise)
+  }
+}
+
+fn switch_targets(cases: List[ssa.SwitchCase]) -> Map[UInt64, ssa.BlockId] {
+  var targets: Map[UInt64, ssa.BlockId] = [:]
+  for case in cases {
+    if !targets.contains(case.value) {
+      mut targets.insert(case.value, case.edge.target)
+    }
+  }
+  targets
+}
+
+type IncomingEdges(
+  terminators: List[ssa.Terminator],
+  predecessors: Map[ssa.BlockId, List[ssa.BlockId]],
+  targets: Map[ssa.BlockId, Map[UInt64, ssa.BlockId]],
+)
+
+fn IncomingEdges.restrict_switch(
+  mut self,
+  block: ssa.BlockId,
+  value: ssa.ValueId,
+  cases: List[ssa.SwitchCase],
+  otherwise: ssa.Edge,
+) -> Option[ssa.Terminator] {
+  if block.index == 0 {
+    return None
+  }
+  let incoming = self.predecessors.get(block)?
+  let source = incoming.first()?
+  let Switch(value: tested, cases: earlier, otherwise: fallback) = self.terminators.get(source.index)? else {
+    return None
+  }
+  if tested != value || !incoming.all(fn(origin) { origin == source }) {
+    return None
+  }
+  if !self.targets.contains(source) {
+    mut self.targets.insert(source, switch_targets(earlier))
+  }
+  let dispatch = self.targets.get(source)?
+  let reachable = cases.distinct_by_key(fn(case) { case.value }).filter(fn(case) {
+    dispatch.get(case.value).unwrap_or(fallback.target) == block
+  })
+  if fallback.target != block && reachable.length() == incoming.length() && reachable.first() is Some(first) {
+    return Some(simplify_switch(value, cases: reachable, otherwise: first.edge))
+  }
+  Some(simplify_switch(value, cases: reachable, otherwise))
+}
+
 fn fold_terminator(values: mut List[ssa.Value], terminator: ssa.Terminator) -> ssa.Terminator {
   match terminator {
     Branch(condition, yes, no) => {
@@ -86,12 +142,7 @@ fn fold_terminator(values: mut List[ssa.Value], terminator: ssa.Terminator) -> s
           None => copy otherwise
         })
       }
-      let distinct = cases.distinct_by_key(fn(case) { case.value }).filter(fn(case) { case.edge != otherwise })
-      if distinct.is_empty() {
-        ssa.Terminator.Jump(copy otherwise)
-      } else {
-        ssa.Terminator.Switch(value, cases: own distinct, otherwise: copy otherwise)
-      }
+      simplify_switch(value, cases: cases.distinct_by_key(fn(case) { case.value }), otherwise)
     }
     Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => copy terminator
   }
@@ -217,18 +268,17 @@ fn record_switch_facts(
   }
 }
 
-fn record_incoming_facts(
+fn IncomingEdges.record_facts(
+  self,
   values: mut List[ssa.Value],
   known_constants: mut ssa.BlockStates,
   known_truth: mut ssa.BlockStates,
-  terminators: List[ssa.Terminator],
-  predecessors: Map[ssa.BlockId, List[ssa.BlockId]],
   block: ssa.BlockId,
 )
   ensures known_constants.block_count() == old(known_constants.block_count())
   ensures known_truth.block_count() == old(known_truth.block_count())
 {
-  let Some(sources) = predecessors.get(block) else {
+  let Some(sources) = self.predecessors.get(block) else {
     return
   }
   let Some(source) = sources.first() else {
@@ -237,7 +287,7 @@ fn record_incoming_facts(
   if sources.length() != 1 {
     return
   }
-  let Some(terminator) = terminators.get(source.index) else {
+  let Some(terminator) = self.terminators.get(source.index) else {
     return
   }
   match terminator {
@@ -249,7 +299,9 @@ fn record_incoming_facts(
   }
 }
 
-fn fold_block_terminator(
+fn IncomingEdges.fold_terminator(
+  mut self,
+  block: ssa.BlockId,
   values: mut List[ssa.Value],
   known_constants: ssa.BlockStates,
   known_truth: ssa.BlockStates,
@@ -266,7 +318,10 @@ fn fold_block_terminator(
         Some(edge) => own edge
         None => copy otherwise
       })
-      None => fold_terminator(mut values, terminator)
+      None => match mut self.restrict_switch(block, value, cases, otherwise) {
+        Some(restricted) => own restricted
+        None => fold_terminator(mut values, terminator)
+      }
     }
     Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => copy terminator
   }
@@ -282,8 +337,11 @@ fn fold_terminators(code: own ssa.Code) -> ssa.Code {
     }
     return ssa.Code(own values, blocks: own folded)
   }
-  let terminators = code.blocks.map(fn(block) { copy block.terminator })
-  let predecessors = ssa.map_predecessors(code.blocks)
+  var incoming = IncomingEdges(
+    terminators: code.blocks.map(fn(block) { copy block.terminator }),
+    predecessors: ssa.map_predecessors(code.blocks),
+    targets: [:],
+  )
   var known_constants = ssa.BlockStates.create(values.length())
   var known_truth = ssa.BlockStates.create(values.length())
   var folded: List[ssa.Block] = List.with_capacity(code.blocks.length())
@@ -297,16 +355,15 @@ fn fold_terminators(code: own ssa.Code) -> ssa.Code {
       let parent = dominators.immediate_dominator(ssa.BlockId(index)).index
       mut known_constants.revisit(parent)
       mut known_truth.revisit(parent)
-      record_incoming_facts(
-        mut values,
-        mut known_constants,
-        mut known_truth,
-        terminators,
-        predecessors,
-        block: ssa.BlockId(index),
-      )
+      incoming.record_facts(mut values, mut known_constants, mut known_truth, block: ssa.BlockId(index))
     }
-    let terminator = fold_block_terminator(mut values, known_constants, known_truth, block.terminator)
+    let terminator = mut incoming.fold_terminator(
+      block: ssa.BlockId(index),
+      mut values,
+      known_constants,
+      known_truth,
+      block.terminator,
+    )
     mut folded.push(ssa.Block(parameters: own block.parameters, steps: own block.steps, own terminator))
     mut known_constants.leave()
     mut known_truth.leave()
