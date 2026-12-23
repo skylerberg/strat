@@ -142,11 +142,20 @@ can supply a static view. The [empty list case](../integration-tests/ownership/v
 also permits a static view. A nonempty list built at runtime has a
 temporary root when a borrow needs storage.
 
+### Place projections
+
+Should Core retain a root and an ordered list of typed projections?
+For `items[i].field`, the root is `items` and the projections are
+`Index(i)` and `Field(field)`. The [MIR builder](mir/builder.strat)
+evaluates projections in order. The [prover](prover/lowering/places.strat)
+compares prefixes to decide whether a permitted modification covers
+a more specific place. Both consumers can use the path directly.
+
 ### Indexed assignment
 
-Should Core distinguish writes by collection type or by the operation
-selected for the target? The [collection operations](standard_library/well_known.strat)
-show why the receiver type alone does not determine the write.
+Represent each indexed write by the [operation](standard_library/well_known.strat)
+selected for its target. Consumers must be able to distinguish the
+operations without inspecting collection identities or method names.
 
 | Source | Selected operation |
 |---|---|
@@ -157,7 +166,7 @@ show why the receiver type alone does not determine the write.
 | `map[key] += delta` | Read through `at` and write through `at_mut`. A missing key can panic. |
 | `bits[i] = flag` on a bit set | Call `assign` to update a bit within bounds. |
 
-Propose `Assign(place, value)` for writes to storage and
+Use `Assign(place, value)` for writes to storage and
 `IndexAssign(receiver, index, value, callee)` for a selected setter.
 An indexed place records how it obtains storage, including a resolved
 `at_mut` where needed. This also covers uses of the same place outside
@@ -171,7 +180,7 @@ The [current checker](type_checker/infer/targets.strat) recognizes a
 synthetic mutable index call by its origin and resolves `at` to read the
 old value. Recording only `at_mut` would lose that decision.
 
-Keep the target once in a compound assignment. Record the selected
+Store the target once in `CompoundAssign(place, operator, value)`. Record the selected
 operator and how each indexed projection reads and writes. A built-in
 element projection directly accesses storage. A projection implemented
 by methods carries the resolved read and mutable access callees when
