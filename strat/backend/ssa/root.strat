@@ -5,6 +5,7 @@ use backend.symbol
 use standard.collections
 use standard.hex
 use standard.list
+use standard.set
 use standard.specification
 
 type PlaceName(region: UInt64, position: UInt64)
@@ -612,14 +613,32 @@ fn check_outgoing_contents(
       && lists_changes(initial.model(), contents.current.model(), draft.regions, listed, returns)
 {
   contents.require_each(draft.values, listed)?
+  if survivors.is_empty() {
+    return Ok(Unit)
+  }
+  let use_set = listed.length() > 4
+  var listed_set: Set[ValueId] = []
+  if use_set {
+    listed_set = Set.with_capacity(listed.length())
+    for index in 0..listed.length()
+      invariant forall i in 0..index => listed_set.model().contains(listed[i])
+      invariant forall value: ValueId =>
+        set.contains_equal(listed_set.model(), value) ==> listed.model().contains(value)
+    {
+      mut listed_set.insert(listed[index])
+    }
+  }
   for position in 0..survivors.length()
     invariant forall i in 0..position =>
       contents.current[survivors[i]] is Some(current) && initial[survivors[i]] != Some(current) ==>
         listed.model().contains(current)
   {
     let region = survivors[position]
-    if contents.current[region] is Some(current) && initial[region] != Some(current) && !listed.contains(current) {
-      return Err(Violation.UnreturnedContents(region: RegionId(region), block: contents.user))
+    if contents.current[region] is Some(current) && initial[region] != Some(current) {
+      let present = if use_set { listed_set.contains(current) } else { listed.contains(current) }
+      if !present {
+        return Err(Violation.UnreturnedContents(region: RegionId(region), block: contents.user))
+      }
     }
   }
   Ok(Unit)
@@ -1075,42 +1094,79 @@ fn number_values(values: List[Value], pinned: List[ValueId], used: Set[ValueId])
       let _ = mut numbering.define(value, definition)
     }
   }
-  var pending: List[ValueId] = []
-  for index in 0..values.length() {
-    if used.contains(ValueId(index)) && !numbering.contains(ValueId(index)) {
-      mut pending.push(ValueId(index))
-    }
-  }
-  while !pending.is_empty()
-    decreases pending.length()
+  var remaining: List[UInt64] = List.filled(0, count: values.length())
+  var dependents: Map[ValueId, List[ValueId]] = [:]
+  var ready: List[ValueId] = []
+  var unqueued: Set[ValueId] = []
+  var stalled: List[ValueId] = []
+  for index in 0..values.length()
+    invariant remaining.length() == values.length()
   {
-    var postponed: List[ValueId] = []
-    for value in pending
-      invariant postponed.length() <= visited.length()
-    {
-      if values.get(value.index) is Some(definition)
-        && definition is Computed(operation)
-        && operation.operands().all(fn(operand) { numbering.contains(operand.value) })
-      {
-        let _ = mut numbering.define(value, definition)
+    let value = ValueId(index)
+    if used.contains(value) && !numbering.contains(value) {
+      if values[index] is Computed(operation) {
+        var unnumbered: UInt64 = 0
+        let operands = operation.operands()
+        for operand in operands
+          invariant unnumbered <= visited.length()
+        {
+          if !numbering.contains(operand.value) {
+            unnumbered += 1
+            mut dependents.get_or_insert(operand.value, default: []).push(value)
+          }
+        }
+        remaining[index] = unnumbered
+        if unnumbered == 0 {
+          mut ready.push(value)
+        } else {
+          mut unqueued.insert(value)
+        }
       } else {
-        mut postponed.push(value)
+        mut stalled.push(value)
       }
     }
-    if postponed.length() >= pending.length() {
-      break
-    }
-    pending = own postponed
   }
-  for value in pending {
-    match values.get(value.index) {
-      Some(Computed(operation)) => {
-        let _ = mut numbering.define(value, Value.Output(ValueType.Scalar(operation.result())))
+  while mut ready.try_pop() is Some(value)
+    invariant remaining.length() == values.length()
+    decreases unqueued.length() + ready.length()
+  {
+    if values.get(value.index) is Some(definition) {
+      let _ = mut numbering.define(value, definition)
+    }
+    if dependents.get(value) is Some(targets) {
+      proof let pending_budget = unqueued.length() + ready.length()
+      for dependent in targets
+        invariant remaining.length() == values.length()
+        invariant unqueued.length() + ready.length() == pending_budget
+      {
+        if dependent.index < remaining.length() && remaining[dependent.index] > 0 {
+          remaining[dependent.index] = remaining[dependent.index] - 1
+          if remaining[dependent.index] == 0 && mut unqueued.take(dependent) is Some(_) {
+            mut ready.push(dependent)
+          }
+        }
       }
-      Some(definition) => {
-        let _ = mut numbering.define(value, definition)
+    }
+  }
+  for index in 0..values.length() {
+    let value = ValueId(index)
+    if used.contains(value) && !numbering.contains(value) && remaining[index] > 0 {
+      mut stalled.push(value)
+    }
+  }
+  for value in stalled {
+    if values.get(value.index) is Some(definition) {
+      let identifier = mut numbering.add_value(copy definition)
+      mut numbering.renaming.insert(value, identifier)
+    }
+  }
+  for value in stalled {
+    if values.get(value.index) is Some(Computed(operation)) {
+      let renamed = rename_operation(operation, rename: fn(operand) { numbering.renaming.rename(operand) })
+      let identifier = numbering.renaming.rename(value)
+      if identifier.index < numbering.values.length() {
+        numbering.values[identifier.index] = Value.Computed(own renamed)
       }
-      None => {}
     }
   }
   numbering
@@ -1456,8 +1512,43 @@ theorem blocks_keep_their_homes(
     }
 }
 
-public opaque type Dominators(parents: List[UInt64], numbering: Preorder)
+transparent proof fn is_depth_table(parents: List[UInt64], depths: List[UInt64]) -> Bool {
+  is_tree(parents)
+    && depths.length() == parents.length()
+    && (parents.length() > 0 ==> depths[0] == 0)
+    && (forall i in 1..parents.length() => depths[i] == depths[parents[i]] + 1)
+}
+
+theorem ancestor_depth_at_most(parents: List[UInt64], depths: List[UInt64], ancestor: UInt64, block: UInt64)
+  requires is_depth_table(parents, depths) && block < parents.length() && is_ancestor(parents, ancestor, block)
+  ensures ancestor < parents.length() && depths[ancestor] <= depths[block]
+  decreases block
+{
+  if ancestor != block {
+    ancestor_depth_at_most(parents, depths, ancestor, block: parents[block])
+  }
+}
+
+fn compute_depths(parents: List[UInt64]) -> List[UInt64]
+  requires is_tree(parents)
+  ensures is_depth_table(parents, result)
+{
+  var depths: List[UInt64] = List.with_capacity(parents.length())
+  for block in 0..parents.length()
+    invariant depths.length() == block
+    invariant block > 0 ==> depths[0] == 0
+    invariant forall i in 0..block => depths[i] <= i
+    invariant forall i in 1..block => depths[i] == depths[parents[i]] + 1
+  {
+    let depth: UInt64 = if block == 0 { 0 } else { depths[parents[block]] + 1 }
+    mut depths.push(depth)
+  }
+  own depths
+}
+
+public opaque type Dominators(parents: List[UInt64], depths: List[UInt64], numbering: Preorder)
   invariant is_tree(parents)
+  invariant is_depth_table(parents, depths)
   invariant numbering.describes(parents)
 
 public fn Dominators.block_count(self) -> UInt64
@@ -1465,6 +1556,14 @@ public fn Dominators.block_count(self) -> UInt64
   cost time O(1)
 {
   self.parents.length()
+}
+
+public fn Dominators.depth(self, block: BlockId) -> UInt64
+  requires block.index < self.block_count()
+  ensures result == self.depths[block.index]
+  cost time O(1)
+{
+  self.depths[block.index]
 }
 
 public fn Dominators.immediate_dominator(self, block: BlockId) -> BlockId
@@ -1550,9 +1649,9 @@ public fn find_dominators(blocks: List[Block]) -> Result[Dominators, Violation]
     dominators.block_count() == blocks.length()
       && (forall i in 0..blocks.length() => follows_tree(dominators, blocks[i], identifier: BlockId(i)))
 {
-  let parents = find_parents(blocks)?
-  let numbering = number_in_preorder(parents)
-  let dominators = Dominators(own parents, own numbering)
+  let tree = find_parents(blocks)?
+  let numbering = number_in_preorder(tree.parents)
+  let dominators = Dominators(parents: own tree.parents, depths: own tree.depths, own numbering)
   for index, block in blocks.enumerate()
     invariant forall i in 0..visited.length() => follows_tree(dominators, blocks[i], identifier: BlockId(i))
   {
@@ -3888,10 +3987,10 @@ fn NumberedValues.define(
   }
 }
 
-fn join_demand_points(parents: List[UInt64], block_ends: List[UInt64], first: Point, second: Point) -> Point
-  requires is_tree(parents) && parents.length() == block_ends.length()
-  requires first.block.index < parents.length() && second.block.index < parents.length()
-  ensures result.block.index < parents.length()
+fn join_demand_points(dominators: Dominators, block_ends: List[UInt64], first: Point, second: Point) -> Point
+  requires dominators.block_count() == block_ends.length()
+  requires first.block.index < dominators.block_count() && second.block.index < dominators.block_count()
+  ensures result.block.index < dominators.block_count()
 {
   if first.block == second.block {
     return Point(
@@ -3899,7 +3998,7 @@ fn join_demand_points(parents: List[UInt64], block_ends: List[UInt64], first: Po
       position: if first.position < second.position { first.position } else { second.position },
     )
   }
-  let dominator = find_common_dominator(parents, first.block.index, second.block.index)
+  let dominator = find_common_dominator(dominators.parents, dominators.depths, first.block.index, second.block.index)
   if dominator == first.block.index {
     first
   } else if dominator == second.block.index {
@@ -3911,44 +4010,58 @@ fn join_demand_points(parents: List[UInt64], block_ends: List[UInt64], first: Po
 
 fn record_demand(
   demands: mut List[Option[Point]],
-  parents: List[UInt64],
+  dominators: Dominators,
   block_ends: List[UInt64],
   value: ValueId,
   point: Point,
 )
-  requires is_tree(parents) && parents.length() == block_ends.length()
-  requires point.block.index < parents.length()
-  requires forall i in 0..demands.length() => demands[i] is Some(placed) ==> placed.block.index < parents.length()
+  requires dominators.block_count() == block_ends.length()
+  requires point.block.index < dominators.block_count()
+  requires forall i in 0..demands.length() => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
   ensures demands.length() == old(demands).length()
-  ensures forall i in 0..demands.length() => demands[i] is Some(placed) ==> placed.block.index < parents.length()
+  ensures forall i in 0..demands.length() => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
 {
   if value.index >= demands.length() {
     return
   }
   let combined = match demands[value.index] {
-    Some(existing) => join_demand_points(parents, block_ends, existing, point)
+    Some(existing) => join_demand_points(dominators, block_ends, existing, point)
     None => point
   }
   demands[value.index] = Some(combined)
 }
 
 fn choose_shallowest_block(
-  parents: List[UInt64],
+  dominators: Dominators,
   loop_depths: List[UInt64],
   earliest: UInt64,
   latest: UInt64,
 ) -> UInt64
-  requires is_tree(parents) && parents.length() == loop_depths.length()
-  requires earliest < parents.length() && latest < parents.length()
-  ensures result < parents.length()
+  requires dominators.block_count() == loop_depths.length()
+  requires earliest < dominators.block_count() && latest < dominators.block_count()
+  requires is_ancestor(dominators.parents, earliest, latest)
+  ensures result < dominators.block_count()
+  ensures is_ancestor(dominators.parents, earliest, result) && is_ancestor(dominators.parents, result, latest)
 {
   var current = latest
   var shallowest = latest
-  while current > earliest
-    invariant current < parents.length() && shallowest < parents.length()
-    decreases current
+  while dominators.depths[current] > dominators.depths[earliest]
+    invariant current < dominators.block_count() && shallowest < dominators.block_count()
+    invariant is_ancestor(dominators.parents, earliest, current)
+    invariant is_ancestor(dominators.parents, earliest, shallowest)
+    invariant is_ancestor(dominators.parents, shallowest, latest)
+    invariant is_ancestor(dominators.parents, current, latest)
+    decreases dominators.depths[current]
   {
-    current = parents[current]
+    proof {
+      assert current != earliest
+      ancestor_depth_at_most(dominators.parents, dominators.depths, ancestor: earliest, block: current)
+      assert dominators.depths[current] > 0 && current > 0
+      assert is_ancestor(dominators.parents, dominators.parents[current], dominators.parents[current])
+      assert is_ancestor(dominators.parents, dominators.parents[current], current)
+      ancestry_is_transitive(dominators.parents, dominators.parents[current], current, latest)
+    }
+    current = dominators.parents[current]
     if loop_depths[current] < loop_depths[shallowest] {
       shallowest = current
     }
@@ -3957,23 +4070,25 @@ fn choose_shallowest_block(
 }
 
 fn choose_schedule_point(
-  parents: List[UInt64],
+  dominators: Dominators,
   loop_depths: List[UInt64],
   block_ends: List[UInt64],
   home: Option[Point],
   demanded: Point,
 ) -> Point
-  requires is_tree(parents) && parents.length() == loop_depths.length() && parents.length() == block_ends.length()
-  requires demanded.block.index < parents.length()
-  ensures result.block.index < parents.length()
+  requires dominators.block_count() == loop_depths.length() && dominators.block_count() == block_ends.length()
+  requires demanded.block.index < dominators.block_count()
+  ensures result.block.index < dominators.block_count()
 {
   let Some(earliest) = home else {
     return demanded
   }
-  if earliest.block.index >= parents.length() {
+  if earliest.block.index >= dominators.block_count()
+    || !dominators.dominates(earliest.block, block: demanded.block)
+  {
     return demanded
   }
-  let block = choose_shallowest_block(parents, loop_depths, earliest: earliest.block.index, latest: demanded.block.index)
+  let block = choose_shallowest_block(dominators, loop_depths, earliest: earliest.block.index, latest: demanded.block.index)
   if block == demanded.block.index {
     demanded
   } else {
@@ -3995,7 +4110,6 @@ fn find_demands(
   ensures result.length() == draft.values.length()
 {
   let count = draft.values.length()
-  let parents = dominators.parents
   var block_ends: List[UInt64] = List.with_capacity(draft.blocks.length())
   for index in 0..draft.blocks.length()
     invariant block_ends.length() == index
@@ -4005,72 +4119,72 @@ fn find_demands(
   var demands: List[Option[Point]] = List.filled(None, count)
   for block_index in 0..draft.blocks.length()
     invariant demands.length() == count
-    invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < parents.length()
+    invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
   {
     let block = draft.blocks[block_index]
     for position in 0..block.steps.length()
       invariant demands.length() == count
-      invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < parents.length()
+      invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
     {
       let step = block.steps[position]
       if !(step is Refine(..)) {
         let point = Point(block: BlockId(block_index), position)
         for operand in step.operands()
           invariant demands.length() == count
-          invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < parents.length()
+          invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
         {
-          record_demand(mut demands, parents, block_ends, operand, point)
+          record_demand(mut demands, dominators, block_ends, operand, point)
         }
       }
     }
     let end = Point(block: BlockId(block_index), position: block_ends[block_index])
     for operand in block.terminator.operands()
       invariant demands.length() == count
-      invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < parents.length()
+      invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
     {
-      record_demand(mut demands, parents, block_ends, operand, end)
+      record_demand(mut demands, dominators, block_ends, operand, end)
     }
     for edge in block.terminator.edges()
       invariant demands.length() == count
-      invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < parents.length()
+      invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
     {
       for argument in edge.arguments
         invariant demands.length() == count
-        invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < parents.length()
+        invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
       {
-        record_demand(mut demands, parents, block_ends, argument, end)
+        record_demand(mut demands, dominators, block_ends, argument, end)
       }
     }
   }
   for offset in 0..home_order.length()
     invariant demands.length() == count
-    invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < parents.length()
+    invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
   {
     let value_index = home_order[home_order.length() - 1 - offset].value
     if inputs[value_index] is Some(input) {
       if demands[value_index] is Some(user_point) {
-        record_demand(mut demands, parents, block_ends, input, user_point)
+        record_demand(mut demands, dominators, block_ends, input, user_point)
       }
     } else if draft.values[value_index] is Computed(operation) {
       if needs_claim(draft.values, operation)
         && homes[value_index] is Some(home)
-        && home.block.index < parents.length()
+        && home.block.index < dominators.block_count()
       {
         demands[value_index] = Some(home)
         for operand in operation.operands()
           invariant demands.length() == count
-          invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < parents.length()
+          invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
         {
-          record_demand(mut demands, parents, block_ends, operand.value, home)
+          record_demand(mut demands, dominators, block_ends, operand.value, home)
         }
       } else if demands[value_index] is Some(user_point) {
-        let scheduled = choose_schedule_point(parents, loop_depths, block_ends, homes[value_index], demanded: user_point)
+        let scheduled = choose_schedule_point(dominators, loop_depths, block_ends, homes[value_index], demanded: user_point)
         demands[value_index] = Some(scheduled)
         for operand in operation.operands()
           invariant demands.length() == count
-          invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < parents.length()
+          invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
         {
-          record_demand(mut demands, parents, block_ends, operand.value, scheduled)
+          record_demand(mut demands, dominators, block_ends, operand.value, scheduled)
         }
       }
     }
@@ -4972,8 +5086,9 @@ fn remap_dominators(dominators: Dominators, is_cold: List[Bool], layout: BlockLa
     }
     mut remapped_parents.push(new_parent)
   }
+  let remapped_depths = compute_depths(remapped_parents)
   let numbering = number_in_preorder(remapped_parents)
-  Dominators(parents: own remapped_parents, own numbering)
+  Dominators(parents: own remapped_parents, depths: own remapped_depths, own numbering)
 }
 
 fn remap_edge(edge: own Edge, remap: List[UInt64]) -> Edge
@@ -5388,19 +5503,21 @@ public fn overlaps(first: Place, second: Place) -> Bool
   first.root == second.root && overlaps_below(first, second, depth: 0)
 }
 
-fn find_common_dominator(parents: List[UInt64], first: UInt64, second: UInt64) -> UInt64
+fn find_common_dominator(parents: List[UInt64], depths: List[UInt64], first: UInt64, second: UInt64) -> UInt64
   requires first < parents.length() && second < parents.length()
-  requires is_tree(parents)
+  requires is_depth_table(parents, depths)
   ensures result <= first && result <= second
   ensures is_ancestor(parents, result, first) && is_ancestor(parents, result, second)
   decreases first + second
 {
   if first == second {
     first
-  } else if first < second {
-    find_common_dominator(parents, first, second: parents[second])
+  } else if depths[first] > depths[second] {
+    find_common_dominator(parents, depths, first: parents[first], second)
+  } else if depths[second] > depths[first] {
+    find_common_dominator(parents, depths, first, second: parents[second])
   } else {
-    find_common_dominator(parents, first: parents[first], second)
+    find_common_dominator(parents, depths, first: parents[first], second: parents[second])
   }
 }
 
@@ -5493,8 +5610,14 @@ theorem a_nearer_meeting_keeps_edges_met(
     }
 }
 
-fn add_source(parents: List[UInt64], common: mut List[Option[UInt64]], target: UInt64, source: UInt64)
-  requires is_tree(parents) && source + 1 == parents.length() && source < target && target < common.length()
+fn add_source(
+  parents: List[UInt64],
+  depths: List[UInt64],
+  common: mut List[Option[UInt64]],
+  target: UInt64,
+  source: UInt64,
+)
+  requires is_depth_table(parents, depths) && source + 1 == parents.length() && source < target && target < common.length()
   requires are_earlier(parents, common)
   ensures common.length() == old(common.length()) && are_earlier(parents, common)
   ensures forall i in 0..common.length() => i != target ==> identical(common[i], old(common)[i])
@@ -5503,18 +5626,19 @@ fn add_source(parents: List[UInt64], common: mut List[Option[UInt64]], target: U
     && (old(common)[target] is Some(earlier) ==> is_ancestor(parents, dominator, earlier))
 {
   common[target] = Some(match common[target] {
-    Some(dominator) => find_common_dominator(parents, first: dominator, second: source)
+    Some(dominator) => find_common_dominator(parents, depths, first: dominator, second: source)
     None => source
   })
 }
 
 fn add_edges(
   parents: List[UInt64],
+  depths: List[UInt64],
   common: mut List[Option[UInt64]],
   blocks: List[Block],
   source: UInt64,
 ) -> Result[Unit, Violation]
-  requires is_tree(parents) && source + 1 == parents.length()
+  requires is_depth_table(parents, depths) && source + 1 == parents.length()
   requires common.length() == blocks.length() && source < blocks.length()
   requires are_earlier(parents, common)
   requires forall i in 0..source => meets_edges(parents, common, blocks[i], source: i)
@@ -5536,7 +5660,7 @@ fn add_edges(
     }
     if target > source {
       proof let before = common
-      add_source(parents, mut common, target, source)
+      add_source(parents, depths, mut common, target, source)
       proof {
         assert forall i in 0..source =>
           {
@@ -5588,17 +5712,21 @@ theorem met_edges_enter_under_parents(parents: List[UInt64], common: List[Option
     }
 }
 
-fn find_parents(blocks: List[Block]) -> Result[List[UInt64], Violation]
-  ensures result is Ok(parents) ==>
-    parents.length() == blocks.length()
-      && is_tree(parents)
-      && (forall i in 0..blocks.length() => enters_later_blocks(parents, blocks[i], source: i))
+type DominatorTree(parents: List[UInt64], depths: List[UInt64])
+
+fn find_parents(blocks: List[Block]) -> Result[DominatorTree, Violation]
+  ensures result is Ok(tree) ==>
+    tree.parents.length() == blocks.length()
+      && is_depth_table(tree.parents, tree.depths)
+      && (forall i in 0..blocks.length() => enters_later_blocks(tree.parents, blocks[i], source: i))
 {
   var parents: List[UInt64] = []
+  var depths: List[UInt64] = []
   var common: List[Option[UInt64]] = List.filled(None, count: blocks.length())
   for index in 0..blocks.length()
-    invariant parents.length() == index && common.length() == blocks.length()
-    invariant is_tree(parents)
+    invariant parents.length() == index && depths.length() == index && common.length() == blocks.length()
+    invariant is_depth_table(parents, depths)
+    invariant forall i in 0..index => depths[i] <= i
     invariant are_earlier(parents, common)
     invariant forall i in 0..index => meets_edges(parents, common, blocks[i], source: i)
   {
@@ -5610,8 +5738,10 @@ fn find_parents(blocks: List[Block]) -> Result[List[UInt64], Violation]
         None => return Err(Violation.NoEarlierPredecessor(block: BlockId(index)))
       }
     }
+    let depth: UInt64 = if index == 0 { 0 } else { depths[parent] + 1 }
     proof let before = parents
     mut parents.push(parent)
+    mut depths.push(depth)
     proof {
       assert forall i in 0..index =>
         {
@@ -5619,7 +5749,7 @@ fn find_parents(blocks: List[Block]) -> Result[List[UInt64], Violation]
           meets_edges(parents, common, blocks[i], source: i)
         }
     }
-    add_edges(parents, mut common, blocks, source: index)?
+    add_edges(parents, depths, mut common, blocks, source: index)?
   }
   proof {
     assert forall i in 0..blocks.length() =>
@@ -5628,7 +5758,7 @@ fn find_parents(blocks: List[Block]) -> Result[List[UInt64], Violation]
         enters_later_blocks(parents, blocks[i], source: i)
       }
   }
-  Ok(own parents)
+  Ok(DominatorTree(own parents, own depths))
 }
 
 type Placement(homes: List[Option[Point]], dominators: Dominators)
@@ -6781,17 +6911,26 @@ fn find_only_source(value: ValueId, sources: List[ValueId], replacements: Renami
 public fn find_replacements(sources: Map[ValueId, List[ValueId]]) -> Renaming {
   var replacements = Renaming.empty()
   var renamed: Map[ValueId, List[ValueId]] = [:]
+  var users: Map[ValueId, Set[ValueId]] = [:]
   var pending: List[ValueId] = []
-  for value in sources.keys() {
+  var queued: Set[ValueId] = []
+  var unreplaced: Set[ValueId] = []
+  for entry in sources {
+    let value = entry.key
+    mut unreplaced.insert(value)
     mut pending.push(value)
+    mut queued.insert(value)
+    for argument in entry.value {
+      if argument != value {
+        mut users.get_or_insert(argument, default: []).insert(value)
+      }
+    }
   }
-  while !pending.is_empty()
-    decreases pending.length()
+  while mut pending.try_pop() is Some(value)
+    decreases unreplaced.length(), pending.length()
   {
-    var remaining: List[ValueId] = []
-    for value in pending
-      invariant remaining.length() <= visited.length()
-    {
+    mut queued.remove(value)
+    if mut unreplaced.take(value) is Some(_) {
       if sources.get(value) is Some(arguments) && find_only_source(value, arguments, replacements) is Some(source) {
         if mut renamed.take(value) is Some(earlier) {
           for renamed_value in earlier {
@@ -6801,14 +6940,20 @@ public fn find_replacements(sources: Map[ValueId, List[ValueId]]) -> Renaming {
         }
         mut replacements.insert(value, source)
         link(mut renamed, source, value)
+        if mut users.take(value) is Some(dependents) {
+          for dependent in dependents {
+            if dependent != source && unreplaced.contains(dependent) {
+              mut users.get_or_insert(source, default: []).insert(dependent)
+              if mut queued.insert_new(dependent) {
+                mut pending.push(dependent)
+              }
+            }
+          }
+        }
       } else {
-        mut remaining.push(value)
+        mut unreplaced.insert(value)
       }
     }
-    if remaining.length() >= pending.length() {
-      break
-    }
-    pending = own remaining
   }
   replacements
 }
@@ -7491,28 +7636,20 @@ fn map_derived_values(draft: Draft) -> Map[ValueId, List[ValueId]]
   derived
 }
 
+type SlotReach(value: UInt64, slot: SlotId)
+
 public fn find_slot_addresses(draft: Draft) -> Map[ValueId, Set[SlotId]]
   requires forall i in 0..draft.blocks.length() => block_is_declared(draft.header, draft.blocks[i])
 {
-  let derived = map_derived_values(draft)
+  let table = find_slot_address_table(draft)
   var addresses: Map[ValueId, Set[SlotId]] = [:]
-  var walk: MarkedWalk = MarkedWalk.over(draft.values.length())
-  for index, value in draft.values.enumerate() {
-    if value is Computed(SlotAddress(slot)) {
-      mut walk.enter(index, slot.index)
-      while mut walk.advance(slot.index) is Some(reached)
-        decreases walk.remaining(slot.index)
-      {
-        mut addresses.get_or_insert(ValueId(reached), default: []).insert(slot)
-        if derived.get(ValueId(reached)) is Some(targets) {
-          proof let remaining = walk.remaining(slot.index)
-          for target in targets
-            invariant walk.remaining(slot.index) == remaining
-          {
-            mut walk.enter(target.index, slot.index)
-          }
-        }
+  for index, slots in table.enumerate() {
+    if !slots.is_empty() {
+      var reached: Set[SlotId] = Set.with_capacity(slots.length())
+      for slot in slots {
+        mut reached.insert(slot)
       }
+      mut addresses.insert(ValueId(index), own reached)
     }
   }
   addresses
@@ -7527,6 +7664,46 @@ public transparent proof fn content_holds_slot(draft: Draft, content: ValueId, s
     && region.index < draft.regions.length()
     && (exists j in 0..draft.regions[region.index].places.length() =>
       slot_of(draft.regions[region.index].places[j]) == Some(slot))
+}
+
+transparent proof fn is_region_slot_index(regions: List[Region], region_slots: List[Set[SlotId]]) -> Bool {
+  region_slots.length() == regions.length()
+    && (forall i in 0..regions.length() =>
+      forall slot: SlotId =>
+        set.contains_equal(region_slots[i].model(), value: slot)
+          == (exists j in 0..regions[i].places.length() => slot_of(regions[i].places[j]) == Some(slot)))
+}
+
+fn index_region_slots(regions: List[Region]) -> List[Set[SlotId]]
+  ensures is_region_slot_index(regions, result)
+{
+  var region_slots: List[Set[SlotId]] = List.with_capacity(regions.length())
+  for index in 0..regions.length()
+    invariant region_slots.length() == index
+    invariant forall i in 0..index =>
+      forall slot: SlotId =>
+        set.contains_equal(region_slots[i].model(), value: slot)
+          == (exists j in 0..regions[i].places.length() => slot_of(regions[i].places[j]) == Some(slot))
+  {
+    let places = regions[index].places
+    var slots: Set[SlotId] = []
+    for j in 0..places.length()
+      invariant forall slot: SlotId =>
+        set.contains_equal(slots.model(), value: slot) == (exists q in 0..j => slot_of(places[q]) == Some(slot))
+    {
+      if places[j].slot() is Some(slot) {
+        proof let before = slots.model()
+        mut slots.insert(slot)
+        proof {
+          assert forall other: SlotId =>
+            set.contains_equal(slots.model(), value: other)
+              == (set.contains_equal(before, value: other) || other == slot)
+        }
+      }
+    }
+    mut region_slots.push(own slots)
+  }
+  own region_slots
 }
 
 public transparent proof fn access_slot_covered(
@@ -7578,34 +7755,61 @@ public transparent proof fn slot_accesses_covered(draft: Draft, slot_addresses: 
       && terminator_avoids_slots(slot_addresses, draft.blocks[i].terminator)
 }
 
+transparent proof fn count_unseen_slots(seen: Sequence[Set[SlotId]], slot_count: Integer) -> Integer {
+  seen.sum(fn(present) {
+    if present.length() <= slot_count { slot_count - present.length() } else { 0 }
+  })
+}
+
 fn find_slot_address_table(draft: Draft) -> List[List[SlotId]]
   requires forall i in 0..draft.blocks.length() => block_is_declared(draft.header, draft.blocks[i])
 {
-  if draft.header.slots.is_empty() {
+  var distinct_slots: Set[SlotId] = []
+  for value in draft.values {
+    if value is Computed(SlotAddress(slot)) {
+      mut distinct_slots.insert(slot)
+    }
+  }
+  if distinct_slots.is_empty() {
     return []
   }
+  let slot_count = distinct_slots.length()
   let derived = map_derived_values(draft)
   var table: List[List[SlotId]] = List.filled([], count: draft.values.length())
-  var walk: MarkedWalk = MarkedWalk.over(draft.values.length())
+  var seen: List[Set[SlotId]] = List.filled([], count: draft.values.length())
+  var pending: List[SlotReach] = []
   for index, value in draft.values.enumerate()
-    invariant table.length() == draft.values.length()
+    invariant table.length() == draft.values.length() && seen.length() == draft.values.length()
+    invariant forall i in 0..seen.length() => seen[i].length() <= slot_count
   {
-    if value is Computed(SlotAddress(slot)) {
-      mut walk.enter(index, slot.index)
-      while mut walk.advance(slot.index) is Some(reached)
-        invariant table.length() == draft.values.length()
-        decreases walk.remaining(slot.index)
+    if value is Computed(SlotAddress(slot)) && seen[index].length() < slot_count && mut seen[index].insert_new(slot) {
+      mut table[index].push(slot)
+      mut pending.push(SlotReach(value: index, slot))
+    }
+  }
+  while mut pending.try_pop() is Some(reach)
+    invariant table.length() == draft.values.length() && seen.length() == draft.values.length()
+    invariant forall i in 0..seen.length() => seen[i].length() <= slot_count
+    decreases count_unseen_slots(seen.model(), slot_count) + pending.length()
+  {
+    proof {
+      specification.sum_is_at_least_zero(seen.model(), measure: fn(present) {
+        if present.length() <= slot_count { slot_count - present.length() } else { 0 }
+      })
+    }
+    if derived.get(ValueId(reach.value)) is Some(targets) {
+      proof let budget = count_unseen_slots(seen.model(), slot_count) + pending.length()
+      for target in targets
+        invariant table.length() == draft.values.length() && seen.length() == draft.values.length()
+        invariant forall i in 0..seen.length() => seen[i].length() <= slot_count
+        invariant count_unseen_slots(seen.model(), slot_count) + pending.length() == budget
       {
-        if reached < table.length() {
-          mut table[reached].push(slot)
-        }
-        if derived.get(ValueId(reached)) is Some(targets) {
-          proof let remaining = walk.remaining(slot.index)
-          for target in targets
-            invariant walk.remaining(slot.index) == remaining
-          {
-            mut walk.enter(target.index, slot.index)
-          }
+        if target.index < seen.length()
+          && seen[target.index].length() < slot_count
+          && mut seen[target.index].insert_new(reach.slot)
+        {
+          mut table[target.index].push(reach.slot)
+          mut pending.push(SlotReach(value: target.index, slot: reach.slot))
         }
       }
     }
@@ -7613,33 +7817,42 @@ fn find_slot_address_table(draft: Draft) -> List[List[SlotId]]
   table
 }
 
-fn content_covers_slot(draft: Draft, content: ValueId, slot: SlotId) -> Bool
+fn content_covers_slot(
+  draft: Draft,
+  region_slots: List[Set[SlotId]],
+  content: ValueId,
+  slot: SlotId,
+) -> Bool
+  requires is_region_slot_index(draft.regions, region_slots)
   ensures result == content_holds_slot(draft, content, slot)
 {
-  if find_region(draft.values, content) is Some(region) && region.index < draft.regions.length() {
-    let places = draft.regions[region.index].places
-    for j in 0..places.length()
-      invariant forall q in 0..j => slot_of(places[q]) != Some(slot)
-    {
-      if places[j].slot() == Some(slot) {
-        return true
-      }
-    }
+  if find_region(draft.values, content) is Some(region) && region.index < region_slots.length() {
+    region_slots[region.index].contains(slot)
+  } else {
+    false
   }
-  false
 }
 
-fn holds_slot(draft: Draft, contents: List[ValueId], slot: SlotId) -> Bool {
-  contents.any(fn(content) { content_covers_slot(draft, content, slot) })
+fn holds_slot(
+  draft: Draft,
+  region_slots: List[Set[SlotId]],
+  contents: List[ValueId],
+  slot: SlotId,
+) -> Bool
+  requires is_region_slot_index(draft.regions, region_slots)
+{
+  contents.any(fn(content) { content_covers_slot(draft, region_slots, content, slot) })
 }
 
 fn check_single_access_covered(
   draft: Draft,
+  region_slots: List[Set[SlotId]],
   slot_addresses: List[List[SlotId]],
   address: ValueId,
   content: ValueId,
   user: BlockId,
 ) -> Result[Unit, Violation]
+  requires is_region_slot_index(draft.regions, region_slots)
   ensures result is Ok(_) ==> access_slot_covered(draft, slot_addresses, address, content)
 {
   if address.index < slot_addresses.length() {
@@ -7647,7 +7860,7 @@ fn check_single_access_covered(
     for k in 0..slots.length()
       invariant forall p in 0..k => content_holds_slot(draft, content, slots[p])
     {
-      if !content_covers_slot(draft, content, slots[k]) {
+      if !content_covers_slot(draft, region_slots, content, slots[k]) {
         return Err(Violation.SlotOutsideRegion(slot: slots[k], user))
       }
     }
@@ -7657,14 +7870,17 @@ fn check_single_access_covered(
 
 fn check_call_access_covered(
   draft: Draft,
+  region_slots: List[Set[SlotId]],
   slot_addresses: List[List[SlotId]],
   address: ValueId,
   contents: List[ValueId],
   user: BlockId,
-) -> Result[Unit, Violation] {
+) -> Result[Unit, Violation]
+  requires is_region_slot_index(draft.regions, region_slots)
+{
   if address.index < slot_addresses.length() {
     for slot in slot_addresses[address.index] {
-      if !holds_slot(draft, contents, slot) {
+      if !holds_slot(draft, region_slots, contents, slot) {
         return Err(Violation.SlotOutsideRegion(slot, user))
       }
     }
@@ -7674,24 +7890,26 @@ fn check_call_access_covered(
 
 fn check_step_slot_accesses(
   draft: Draft,
+  region_slots: List[Set[SlotId]],
   slot_addresses: List[List[SlotId]],
   step: Step,
   user: BlockId,
 ) -> Result[Unit, Violation]
+  requires is_region_slot_index(draft.regions, region_slots)
   requires step_is_declared(draft.header, step)
   ensures result is Ok(_) ==> step_slot_accesses_covered(draft, slot_addresses, step)
 {
   match step {
     Load(address, contents, ..) | Free(address, contents, ..) =>
-      check_single_access_covered(draft, slot_addresses, address, content: contents, user)?
+      check_single_access_covered(draft, region_slots, slot_addresses, address, content: contents, user)?
     Store(address, contents, ..)
     | AtomicLoad(address, contents, ..)
     | AtomicUpdate(address, contents, ..)
     | AtomicCompareExchange(address, contents, ..) =>
-      check_single_access_covered(draft, slot_addresses, address, content: contents.input, user)?
+      check_single_access_covered(draft, region_slots, slot_addresses, address, content: contents.input, user)?
     Copy(target, source, contents, source_contents, ..) => {
-      check_single_access_covered(draft, slot_addresses, address: target, content: contents.input, user)?
-      check_single_access_covered(draft, slot_addresses, address: source, content: source_contents, user)?
+      check_single_access_covered(draft, region_slots, slot_addresses, address: target, content: contents.input, user)?
+      check_single_access_covered(draft, region_slots, slot_addresses, address: source, content: source_contents, user)?
     }
     Call(callee, arguments, effects, ..) => {
       let described = draft.header.signature(callee).effects()
@@ -7699,7 +7917,7 @@ fn check_step_slot_accesses(
       mut reached.append_items(effects.creates)
       for index, argument in arguments.enumerate() {
         if described.any(fn(effect) { is_within_parameter(effect.place, index) }) {
-          check_call_access_covered(draft, slot_addresses, address: argument, contents: reached, user)?
+          check_call_access_covered(draft, region_slots, slot_addresses, address: argument, contents: reached, user)?
         }
       }
     }
@@ -7722,6 +7940,7 @@ fn check_slot_accesses(draft: Draft) -> Result[List[List[SlotId]], Violation]
     }
     return Ok(own slot_addresses)
   }
+  let region_slots = index_region_slots(draft.regions)
   for index in 0..draft.blocks.length()
     invariant forall b in 0..index =>
       (forall j in 0..draft.blocks[b].steps.length() =>
@@ -7733,7 +7952,7 @@ fn check_slot_accesses(draft: Draft) -> Result[List[List[SlotId]], Violation]
       invariant forall j in 0..step_index =>
         step_slot_accesses_covered(draft, slot_addresses, block.steps[j])
     {
-      check_step_slot_accesses(draft, slot_addresses, block.steps[step_index], user: BlockId(index))?
+      check_step_slot_accesses(draft, region_slots, slot_addresses, block.steps[step_index], user: BlockId(index))?
     }
     if block.terminator is TailCall(arguments, ..) {
       for arg_index in 0..arguments.length()
