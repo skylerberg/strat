@@ -139,11 +139,18 @@ independent of operand order.
   still supplies information. For example, [passing a `List[Never]`](../integration-tests/inference/a_type_argument_is_inferred_as_never_from_an_argument_s_type.strat)
   to a parameter of type `List[T]` can determine `T`.
 
-Which type should two distinct variants of the same sum infer when
-the sum has other variants? The [known defect](../integration-tests/known-defects/inference/a_conditional_joins_two_variants_of_one_sum.strat)
-requires the conditional to succeed. Both `Shape.Circle | Shape.Square`
-and `Shape` satisfy the enclosing return type. Only the union preserves
-the information that the value cannot be `Shape.Point`.
+Join variants and variant unions of the same sum with identical type
+arguments by taking the union of their members. Reuse the [explicit
+union rule](type_checker/elaborator.strat) to remove duplicates and
+order members by variant index. In the [conditional example](../integration-tests/known-defects/inference/a_conditional_joins_two_variants_of_one_sum.strat),
+both the conditional and a generic call choosing between the same inputs
+infer `Shape.Circle | Shape.Square`. An exhaustive match can omit
+`Shape.Point`. Returning the value as `Shape` widens it at the return.
+
+Explicit unions retain their members even when they cover the whole sum.
+Should inferred unions do the same? Adding a variant later would then
+leave the inferred set unchanged. A wider mutable parameter would still
+require an explicit binding of the parent type.
 
 ### What one SQLite statement can do
 
