@@ -298,13 +298,6 @@ checked type, including any variant restriction. Ordinary parameters
 exclude the receiver. Resolve references to `self` in contracts separately
 from references to ordinary parameter positions.
 
-The [existing FunctionKind](core/root.strat) also carries an inherited
-contract for an implementation of a capability operation. The operation
-identity and substitution belong with the implementation that inherits
-the contract. Should capability operations have their own definition
-variant with a contract and no body? A provider can also declare helper
-methods that implement no operation.
-
 A [qualified method call](../integration-tests/inference/modes/qualified_method_call_accepts_mut_prefixed_call_as_receiver.strat)
 supplies the receiver as its first argument. When deriving the function
 type of an unbound method value, include the receiver as the first input.
@@ -331,6 +324,27 @@ receiver fixes `List.Element` to `Int64` and the argument fixes
 call on a different list cannot change the first. Record the dependency
 on the owner and its bounds. Neither lookup nor substitution requires
 a concatenated parameter list or an `owner_arity` split.
+
+### Capabilities and implementations
+
+Propose nesting operations in the capability and methods in the
+implementation, as in [Strat syntax](syntax/root.strat). An operation
+owns its parameters, result, effects and contract. Each implementation
+method has a body. A method implementing an operation records the
+operation identity and the substitution for its inherited contract.
+A helper has its own declaration and body without an inherited operation.
+
+Keep each member addressable by a stable identity. The [prover](prover/call_edges.strat)
+records dependencies on individual operation contracts. An edit to one
+implementation body should leave proofs that depend only on the unchanged
+contract valid. The [frontend](pipeline/frontend_database.strat) also
+tracks dependencies on the enclosing capability. A change to the set of
+operations can affect an implementation as a whole.
+
+Keep one canonical copy of each member. Compare loading an entire owner
+with storing independently addressable members before choosing the
+database representation. Measure bytes decoded for a call to one operation
+and which results are invalidated after editing a sibling method.
 
 ### Explicit holes
 
