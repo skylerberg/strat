@@ -1,8 +1,14 @@
 # Core as typed Strat
 
-Skyler and Codex developed this design together. The [Core syntax](CORE_SYNTAX.md)
-collects the agreed representations and marks the remaining decisions.
+Start with the [complete abstract syntax](CORE_SYNTAX.md). The
+[joint checkpoint](https://github.com/skylerberg/strat/blob/a70cbb90ce4bbcd43e982f92579bae19aafae890/strat/CORE_SYNTAX.md)
+records the decisions Skyler and Codex made together and the questions
+left open at that point. The [completion notes](CORE_DECISIONS.md)
+explain Codex's subsequent decisions and the checks needed to adopt them.
 The [frontend design](DEPENDENCY_LOADING.md) covers inference and loading.
+
+The syntax defines the complete fields for each form. Examples below
+show only the fields relevant to the decision.
 
 A stored definition and its referenced declarations must explain every
 decision the frontend made. Loading a definition must preserve its
@@ -270,7 +276,7 @@ still works. Also compare a generic read instantiated with an integer,
 a list and a view. Verify that loading stored Core supplies every type
 fact needed by the classifier.
 
-### Places and expressions
+## Places and expressions
 
 A place identifies storage. For `items[i].field`, preserve the root,
 the evaluated index, the selected indexing operation and the resolved
@@ -415,10 +421,10 @@ loop. Use the existing place when advancing a named cursor so a second
 loop can resume after a break. Store the advance as an ordinary call.
 
 ```text
-Cursor(next: Call)
+Cursor(next: Expression)
 ```
 
-An invariant on `Iteration` requires a direct call with exactly one
+An invariant on `Iteration` requires the expression to be a direct call with exactly one
 argument of the form `BorrowMut(place)` in the cursor case. A consumer
 with an `Iteration.Cursor` can narrow the argument to `BorrowMut` by
 proof and read the place. The call carries the only copy of the receiver.
@@ -667,11 +673,10 @@ effects against the implementation. Use native binding metadata where
 available. Keep the standard library as the single source of callable
 signatures.
 
-The spelling of the body still needs a decision. The module name
-`intrinsic` already occurs in imports and qualified calls. A contextual
-marker in the body position would leave those names available.
+Leave surface syntax to the intrinsic migration. The module name
+`intrinsic` already occurs in imports and qualified calls.
 
-### Definitions
+## Definitions
 
 Give functions, theorems and test providers distinct variants of
 `Definition`. Each has its own identity and source origin. The following
@@ -830,7 +835,7 @@ FunctionKind =
   | Method(owner: DefinitionId.Type, receiver: Receiver)
 ```
 
-Only `Method` can bind `self`. Its receiver carries the passing mode and
+Of these function kinds, only `Method` can bind `self`. Its receiver carries the passing mode and
 checked type, including any variant restriction. Ordinary parameters
 exclude the receiver. Resolve references to `self` in contracts separately
 from references to ordinary parameter positions.
@@ -903,6 +908,11 @@ The [prover](prover/call_edges.strat) can depend on one operation's
 contract. Editing an implementation body should preserve proofs that
 depend only on the unchanged contract. Adding a required operation must
 recheck every affected implementation.
+
+## Work assigned separately
+
+The separate hole and mathematical collection changes own these language
+decisions. The Core rebuild consumes their results.
 
 ### Explicit holes
 
