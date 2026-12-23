@@ -1,6 +1,18 @@
+use core
+use core.identity
+use database
 use packages.project
+use pipeline
+use pipeline.frontend_database
+use standard.binary
+use standard.sqlite
 use support.path
+use type_checker
+use type_checker.inference_diagnostics as inference
+use type_checker.interface_diagnostics as interface
+use type_checker.resolve
 use type_checker.visibility
+use workspace
 
 internal fn make_package_graph(all_packages: List[project.Package]) -> visibility.PackageGraph {
   var package_graph = visibility.PackageGraph.default()
@@ -13,4 +25,187 @@ internal fn make_package_graph(all_packages: List[project.Package]) -> visibilit
     mut package_graph.insert_dependencies(copy package.name, own dependency_names, own test_only)
   }
   package_graph
+}
+
+fn resolution_errors(
+  prepared: frontend_database.Prepared,
+  failures: List[resolve.ResolveFailure],
+) -> pipeline.Failure
+  uses Panic
+{
+  let sources = prepared.file_table.sources
+  var reports: List[workspace.Reported] = []
+  for id, description in resolve.describe_failures(prepared.declaration_table, failures) {
+    mut reports.push(workspace.render_report(sources, id, description, workspace.Pass.Resolution))
+  }
+  pipeline.Failure.Rejected(
+    errors: workspace.render_errors(sources, own reports),
+    definitions: failures.map(fn(failure) { failure.definition_id }),
+  )
+}
+
+fn check_errors(
+  prepared: frontend_database.Prepared,
+  failures: List[type_checker.CheckFailure],
+) -> pipeline.Failure
+  uses Panic
+{
+  let sources = prepared.file_table.sources
+  var reports: List[workspace.Reported] = []
+  for failure in failures {
+    let id = failure.id
+    match failure.reason {
+      InvalidDeclaration(item) => {
+        let description = interface.describe_interface(prepared.declaration_table, item)
+        mut reports.push(workspace.render_report(sources, id, description, workspace.Pass.Interfaces))
+      }
+      Rejected(item) => {
+        for description in inference.describe_unique(prepared.declaration_table, [copy item]) {
+          mut reports.push(workspace.render_report(sources, id, description, workspace.Pass.Inference))
+        }
+      }
+      Blocked(_) => continue
+      MissingInput => return pipeline.Failure.Store(database.corrupt_row_error("Incomplete inputs for ${id.stable_key().to_string()}"))
+      Unsupported(origin) => Panic.crash("Unsupported syntax in ${id.stable_key().to_string()} at ${origin.number()}")
+    }
+  }
+  pipeline.Failure.Rejected(
+    errors: workspace.render_errors(sources, own reports),
+    definitions: failures.map(fn(failure) { failure.id }),
+  )
+}
+
+capability CoreInput {
+  fn read(key: identity.StableKey) -> Result[Option[core.Definition], sqlite.Error]
+    uses RunForever
+}
+
+type Selection(query: mut sqlite.Query)
+
+impl capability CoreInput for Selection
+  uses RunForever
+{
+  fn read(mut self, key: identity.StableKey) -> Result[Option[core.Definition], sqlite.Error]
+    uses RunForever
+  {
+    workspace.read_input(mut self.query, key)
+  }
+}
+
+fn infer(
+  prepared: frontend_database.Prepared,
+  resolutions: mut resolve.ResolutionTable,
+) -> Result[Result[type_checker.CheckedBatch, List[resolve.ResolveFailure]], sqlite.Error]
+  uses Panic, RunForever, CoreInput
+{
+  let read = fn(key: identity.StableKey) { CoreInput.read(key) }
+  var inputs = type_checker.Inputs.empty()
+  let pending = Set.from_elements(prepared.pending.map(fn(id) { id.stable_key() }))
+  for key in resolutions.input_keys() {
+    if pending.contains(key) || workspace.synthesized_definitions.contains(key) { continue }
+    mut inputs.load[sqlite.Error](key, read)?
+  }
+  match mut resolutions.bind_inputs(
+    prepared.pending, prepared.declaration_table, prepared.package_graph, inputs.program, inputs.selected,
+  ) {
+    Err(MissingInput(key)) => return Err(database.corrupt_row_error("Missing selected input ${key.to_string()}"))
+    Err(Rejected(errors)) => return Ok(Err(own errors))
+    Ok(_) => {}
+  }
+  let checked = type_checker.check_batch[sqlite.Error](
+    prepared.pending, prepared.declaration_table, prepared.file_table, resolutions, mut inputs, read,
+  )?
+  Ok(Ok(own checked))
+}
+
+fn signature_hash(definition: core.Definition, encoded: List[UInt8]) -> List[UInt8] {
+  let Function(header, kind, generics, parameters, result, effects, contract, body: Written(phase, ..)) = definition else {
+    return workspace.sha256_bytes(encoded)
+  }
+  var encoder = binary.Encoder.new()
+  binary.write_value(header, mut encoder)
+  binary.write_value(kind, mut encoder)
+  binary.write_value(generics, mut encoder)
+  binary.write_value(parameters, mut encoder)
+  binary.write_value(result, mut encoder)
+  binary.write_value(effects, mut encoder)
+  binary.write_value(contract, mut encoder)
+  binary.write_value(phase, mut encoder)
+  workspace.sha256_bytes(own encoder.finish())
+}
+
+fn publish(
+  store: mut database.Store,
+  prepared: frontend_database.Prepared,
+  resolutions: resolve.ResolutionTable,
+  program: core.Program,
+  selections: Map[identity.DefinitionId.Function, Set[identity.DefinitionId]],
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  var writes: List[database.CoreWrite] = List.with_capacity(prepared.pending.length())
+  for id in prepared.pending {
+    let Some(definition) = program.find(id) else {
+      return Err(database.corrupt_row_error("No checked definition for ${id.stable_key().to_string()}"))
+    }
+    let module, _ = definition.source()
+    let resolved = resolutions.read(id)
+    let signature_inputs = Set.from_elements(resolved.signature_dependencies.map(fn(input) { input.stable_key() }))
+    var references = Set.from_elements(resolved.body_dependencies.map(fn(input) { input.stable_key() }))
+    if id is Function(_) && selections.get(id) is Some(selected) {
+      for target in selected { mut references.insert(target.stable_key()) }
+    }
+    let encoded = binary.encode(definition)
+    let interface_hash = signature_hash(definition, encoded)
+    mut writes.push(database.CoreWrite(
+      package_id: prepared.session.package_ids[module.package], definition_id: id.stable_key(),
+      definition: own encoded, own interface_hash, own signature_inputs, own references,
+    ))
+  }
+  mut store.write_core(writes)
+}
+
+internal fn run_frontend(
+  all_packages: List[project.Package],
+  target_packages: List[path.Package],
+  store: mut database.Store,
+  database_context: pipeline.DatabaseContext,
+  report_progress: (fn(workspace.Progress) uses generic Granted),
+) -> Result[pipeline.AnalyzedSources, pipeline.Failure]
+  uses Panic, RunForever, generic Granted
+{
+  let prepared = frontend_database.prepare_and_sync_frontend(
+    all_packages, target_packages, mut store, database_context, report_progress,
+  )?
+  var resolutions = resolve.ResolutionTable.empty()
+  var definitions = core.Program.empty()
+  if !prepared.pending.is_empty() {
+    if resolve.resolve_into(
+      mut resolutions, prepared.symbol_table, prepared.package_graph, prepared.file_table, prepared.declaration_table,
+      prepared.pending, fn(activity, completed, total) {
+        report_progress(workspace.Progress.Step(activity: copy activity, completed, total, stored: None))
+      },
+    ) is Err(errors) { return Err(resolution_errors(prepared, errors)) }
+    report_progress(workspace.Progress.Activity(text: "checking definitions"))
+    let checked = match mut store.infer(prepared.session.active_package_ids, fn(query) modifies resolutions {
+      provide CoreInput from Selection(query: mut query) { infer(prepared, mut resolutions) }
+    }) {
+      Err(error) => return Err(pipeline.Failure.Store(own error))
+      Ok(Err(errors)) => return Err(resolution_errors(prepared, errors))
+      Ok(Ok(batch)) => own batch
+    }
+    definitions = match own checked.program {
+      Err(errors) => return Err(check_errors(prepared, errors))
+      Ok(program) => own program
+    }
+    report_progress(workspace.Progress.Activity(text: "storing Core"))
+    publish(mut store, prepared, resolutions, definitions, checked.selections)
+      .map_error(fn(error) { pipeline.Failure.Store(own error) })?
+  }
+  report_progress(workspace.Progress.StageEnded)
+  Ok(pipeline.AnalyzedSources(
+    symbol_table: own prepared.symbol_table, package_graph: own prepared.package_graph,
+    file_table: own prepared.file_table, declaration_table: own prepared.declaration_table,
+    own resolutions, own definitions, session: own prepared.session,
+  ))
 }
