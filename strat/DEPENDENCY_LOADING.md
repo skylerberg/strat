@@ -77,6 +77,40 @@ the actual allocation and that incremental builds track any library
 dependencies introduced by lowering. Avoid reconstructing the two calls
 independently in each consumer.
 
+### Completeness
+
+Core is the complete program as understood by the frontend. Given a
+stored definition and its referenced declarations, a consumer can use
+every frontend decision without parsing source, repeating lookup or
+inference, or recognizing a pattern of generated calls. Source origins
+locate diagnostics. The construct itself must explain its semantics.
+
+- For indexing, preserve the receiver, index, evaluation order, access
+  mode and selected operation. A mutable access and an indexed assignment
+  can select different methods. Record the instantiation, effects and
+  borrow sources of the selected operation just as for an explicit call.
+- For a cursor loop, distinguish an existing cursor from a collection
+  that needs cursor construction. Preserve the selected operations and
+  element binding. An implicit access performed by iteration must remain
+  distinguishable from an index written in the body. The [prover](prover/lowering/places.strat)
+  currently consults the desugaring origin when checking bounds.
+- For a collection literal, preserve any library operation chosen by the
+  frontend even if lowering no longer receives a synthetic call tree.
+  A dependency introduced solely by lowering belongs to that pass.
+
+Expose implicit and explicit operations through the same Core traversal.
+The [dependency collector](pipeline/frontend_database.strat) uses callee
+identities, instantiations and capabilities. Preserve these edges when
+replacing synthetic calls. Loading indexes can project facts from Core.
+[Dependencies](DEPENDENCIES.md) that describe lookup decisions beyond the
+selected target still belong to the pass that performed the lookup.
+
+For each redesigned construct, compare a clean check with a reload of
+stored Core. Check the resolved operations, ownership and proof obligations,
+and direct dependencies. Change an implicit target and verify that the
+incremental check agrees with a clean check. Also change an unrelated
+target and verify that the consumer stays valid.
+
 ## Query budget
 
 Use a fixed bound for the entire pending batch after resolution. Start
