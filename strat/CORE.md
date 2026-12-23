@@ -154,7 +154,7 @@ show why the receiver type alone does not determine the write.
 | `items[i].field = value` on a list | Write to the field of an element place. |
 | `queue[i] = value` on a deque | Obtain a mutable element through `at_mut` and write through it. |
 | `map[key] = value` | Call `assign` to insert or replace. |
-| `map[key] += delta` | Obtain an existing entry through `at_mut`. A missing key can panic. |
+| `map[key] += delta` | Read through `at` and write through `at_mut`. A missing key can panic. |
 | `bits[i] = flag` on a bit set | Call `assign` to update a bit within bounds. |
 
 Propose `Assign(place, value)` for writes to storage and
@@ -164,6 +164,26 @@ An indexed place records how it obtains storage, including a resolved
 assignment. A resolved callee supplies its identity, instantiation and
 effects to consumers. Both forms must [evaluate the index once before
 the value](../integration-tests/codegen/feature/an_index_assignment_evaluates_its_index_before_its_value.strat).
+
+### Compound assignment
+
+The [current checker](type_checker/infer/targets.strat) recognizes a
+synthetic mutable index call by its origin and resolves `at` to read the
+old value. Recording only `at_mut` would lose that decision.
+
+Keep the target once in a compound assignment. Record the selected
+operator and how each indexed projection reads and writes. A built-in
+element projection directly accesses storage. A projection implemented
+by methods carries the resolved read and mutable access callees when
+both are used. The setter for plain indexed assignment has a separate
+role. A consumer must never infer a companion method from the receiver
+type, a method name or a desugaring origin.
+
+Verify that the body dependency traversal visits both callees in a
+compound map update. Change each method independently and compare a
+reload with a clean check. Check that [a call in the target executes
+once](../integration-tests/codegen/feature/a_call_in_a_compound_assignment_target_runs_once.strat)
+and that a missing key retains its proof obligation.
 
 ### Functions
 
