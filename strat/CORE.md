@@ -164,11 +164,16 @@ identifies the declaration. Keep the field name on its declaration.
 the name while enumerating declared fields or use the tuple index for
 an anonymous element.
 
-For `items[i].value`, the selector `value` and the full expression have
-different source ranges. Can the projection carry the selector origin
-while the enclosing expression carries the full origin? Check nested
-paths and record updates where an intermediate selection may have no
-separate expression node.
+Each field projection owns its selector origin. The enclosing expression
+owns the full expression origin. In `a.b.c`, the two projections retain
+`b` and `c` separately. Keep the same selector origins along record
+update paths.
+
+An assignment target can lack an enclosing value expression. The
+[prover](prover/lowering/verify.strat) uses the target origin when
+committing a write. Preserve the whole target origin at the assignment
+when no expression owns it. In `a.b.c = x`, the target spans `a.b.c`,
+the final selector spans `c` and the statement spans `a.b.c = x`.
 
 ### Indexed assignment
 
