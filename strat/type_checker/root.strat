@@ -771,7 +771,7 @@ internal fn Callees.lookup(
       if visibility.find_hidden_visibility(from, header.module, header.visibility) is Some(hidden) {
         return Err(Failure.Rejected([inference.InferenceDiagnostic.HiddenMember(origin, hidden: target, visibility: hidden)]))
       }
-      let owner = match kind {
+      let owner: Option[identity.DefinitionId.Type] = match kind {
         Method(owner, ..) | Static(owner) => Some(owner)
         Free => None
       }
@@ -923,7 +923,16 @@ fn result_value(
 {
   let Read(place) = input.kind else { return own input }
   let target = place.value_type()
-  if input.type == target || target is Mut(_) | View(_) || (expected is Some(type) && type != target) { return own input }
+  let convertible = match expected {
+    Some(type) => type == target || match target, type {
+      Variants(applied, ..), Named(owner) => applied == owner
+      Variants(applied, indices), Variants(applied: owner, indices: allowed) =>
+        applied == owner && indices.all(fn(index) { allowed.contains(index) })
+      _, _ => false
+    }
+    None => true
+  }
+  if input.type == target || target is Mut(_) | View(_) || !convertible { return own input }
   let acquire = match tail {
     Inferred => false
     Lambda(storable) => storable
@@ -960,11 +969,16 @@ internal fn infer_block(
   var pending: List[propagation.Pending] = []
   var statements: List[core.Statement] = List.with_capacity(block.syntax.statements.length())
   var final_value: Option[core.Expression] = None
+  var narrowed: List[locals.Saved] = []
   for index, statement in block.syntax.statements.enumerate() {
     if index + 1 == block.syntax.statements.length() && statement.syntax is Expression(value) {
       let context: Option[view types.Type] = if expected is Some(Primitive(Unit)) && !(value.syntax is Todo) { None } else { expected }
       let expression = infer_expression(callees, mut cache, scope, value, context, mut body)?
       let expression = result_value(callees.records(cache), scope.bounds, body.locals.declarations, own expression, expected, tail)
+      let expression = match expected {
+        Some(type) => refinements.convert(callees, mut cache, scope, own expression, type, mut body)?
+        None => own expression
+      }
       check_result(expression, expected, value.id)?
       final_value = Some(if tail is Lambda(_) && expected is None {
         refinements.widen_sum(own expression, mut body)
@@ -996,8 +1010,33 @@ internal fn infer_block(
       statements = []
       continue
     }
-    mut statements.push(infer_statement(callees, mut cache, scope, statement, mut body)?)
+    let checked = infer_statement(callees, mut cache, scope, statement, mut body)?
+    match checked.kind {
+      Evaluate((kind: If(condition, then_branch, otherwise), ..)) => {
+        let then_diverges = block_type(then_branch) is Never
+        let facts = condition_facts(callees.records(cache), body.locals, condition)
+        match otherwise {
+          None if then_diverges => mut narrowed.append(mut body.locals.narrow(facts.when_false))
+          Some(else_branch) => {
+            let else_diverges = block_type(else_branch) is Never
+            if then_diverges && !else_diverges {
+              mut narrowed.append(mut body.locals.narrow(facts.when_false))
+            } else if else_diverges && !then_diverges {
+              mut narrowed.append(mut body.locals.narrow(facts.when_true))
+            }
+          }
+          _ => {}
+        }
+      }
+      Let(pattern, value, otherwise: Some(_), ..) => {
+        let facts = pattern_facts(callees.records(cache), body.locals, value, pattern)
+        mut narrowed.append(mut body.locals.narrow(facts.when_true))
+      }
+      _ => {}
+    }
+    mut statements.push(own checked)
   }
+  mut body.locals.restore(narrowed)
   if !pending.is_empty() {
     let output = match body.locals.result(scope.result), final_value {
       Some(type), _ => copy type
@@ -1061,6 +1100,25 @@ fn write_expression(
   }
 }
 
+fn reset_local_type(
+  available: view records.Records,
+  bounds: type_properties.Bounds,
+  bindings: locals.Locals,
+  place: mut core.Place,
+)
+  uses Panic
+{
+  if place.root is Local(local, origin: root_origin, ..) && place.projections.all(fn(projection) { projection.kind is Deref }) {
+    if bindings.declarations.get(local.index) is Some(binding) {
+      let declared = normalize(available, bounds, copy binding.type)
+      place.root = core.Root.Local(local, type: copy declared, origin: root_origin)
+      if declared is Mut(inner) && !place.projections.is_empty() {
+        place.projections[0].result = copy inner
+      }
+    }
+  }
+}
+
 fn assignment(
   callees: Callees,
   cache: mut Inputs,
@@ -1087,13 +1145,26 @@ fn assignment(
     let access = if operator is Assign { sequences.Access.Mut } else { sequences.Access.Update }
     write_expression(callees, mut cache, scope, target, access, mut body)?
   }
-  let Read(place) = own left.kind else {
+  let target_origin = left.origin
+  var place = if left.kind is Read(_) {
+    let Read(place) = own left.kind else { unreachable }
+    own place
+  } else if left.type is Mut(inner) {
+    let result = copy inner
+    let projection = core.Projection(origin: target_origin, own result, kind: core.ProjectionKind.Deref)
+    core.Place(root: core.Root.Temporary(value: own left), projections: [own projection])
+  } else {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.NotAssignablePlace(origin: target.id)]))
+  }
+  reset_local_type(callees.records(cache), scope.bounds, body.locals, mut place)
+  if place.value_type() is Mut(inner) {
+    let result = copy inner
+    mut place.projections.push(core.Projection(origin: target_origin, own result, kind: core.ProjectionKind.Deref))
   }
   mut body.locals.write(place, target.id, inference.Mutation.Assignment)?
   let input = infer_expression(callees, mut cache, scope, value, expected: Some(place.value_type()), mut body)?
   check_type(input.origin, input.type, place.value_type())?
-  let destination = core.Target(own place, origin: left.origin)
+  let destination = core.Target(own place, origin: target_origin)
   Ok(match operator {
     Assign => core.StatementKind.Assign(target: own destination, value: own input)
     Compound(operation) => {
@@ -1540,7 +1611,10 @@ internal fn infer_value(
         Some(expression) => {
           let input = infer_expression(callees, mut cache, scope, expression, context, mut body)?
           let input = result_value(callees.records(cache), scope.bounds, body.locals.declarations, own input, context, Tail.Inferred)
-          let input = if context is None { refinements.widen_sum(own input, mut body) } else { own input }
+          let input = match context {
+            Some(type) => refinements.convert(callees, mut cache, scope, own input, type, mut body)?
+            None => refinements.widen_sum(own input, mut body)
+          }
           if context is Some(type) { check_type(input.origin, input.type, type)? }
           mut body.locals.record_return(input.type)
           Some(own input)
@@ -1649,7 +1723,7 @@ internal fn infer_value(
           origin: name.id, kind: inference.ProofOnlyValue.ProofLocal(name: copy binding.name),
         )]))
       }
-      let type = copy binding.type
+      let type = body.locals.effective_type(local)?
       Ok(read_local(callees.records(cache), scope.bounds, local, type, value.id, mut body))
     }
     SelfValue => {
@@ -1782,9 +1856,9 @@ fn read_field(
   uses Panic, RunForever, CoreInput
 {
   let variant = if base.kind is Read((root: Local(local, ..), projections))
-    && projections.all(fn(projection) { projection.kind is Deref }) && local.index < body.locals.declarations.length()
+    && projections.all(fn(projection) { projection.kind is Deref })
   {
-    body.locals.declarations[local.index].variant
+    body.locals.variant(local)
   } else { None }
   let selector, result, _ = fields.select(callees, mut cache, scope, source_type(base), variant, name, update: false, mut body)?
   var place = into_place(own base)
@@ -1811,17 +1885,27 @@ internal fn explicit_argument(
 ) -> Result[core.Expression, Failure]
   uses Panic
 {
-  let Read(place) = own input.kind else { return Err(Failure.Rejected([inference.InferenceDiagnostic.NotAPlace(origin)])) }
-  let Local(..) = place.root else { return Err(Failure.Rejected([inference.InferenceDiagnostic.NotAPlace(origin)])) }
-  let target = place.value_type()
+  if mode is Mut && input.type is Mut(_) {
+    return Ok(own input)
+  }
+  let Read(source) = own input.kind else { return Err(Failure.Rejected([inference.InferenceDiagnostic.NotAPlace(origin)])) }
+  let Local(..) = source.root else { return Err(Failure.Rejected([inference.InferenceDiagnostic.NotAPlace(origin)])) }
+  var place = own source
   let site = core.Origin.Written(node: origin)
   if mode is Mut {
+    reset_local_type(available, bounds, bindings, mut place)
+    if place.value_type() is Mut(inner) {
+      let result = copy inner
+      mut place.projections.push(core.Projection(origin: site, own result, kind: core.ProjectionKind.Deref))
+    }
+    let target = place.value_type()
     let Written(node) = input.origin else { return Err(Failure.MissingInput) }
     mut bindings.write(place, node, inference.Mutation.PassedMut)?
     return Ok(core.Expression(
       node: input.node, origin: site, type: types.make_mut(target), kind: core.ExpressionKind.BorrowMut(own place),
     ))
   }
+  let target = place.value_type()
   let plain = type_properties.is_plain(fn(id) { records.find_facts(available.pending, available.loaded, id) }, bounds, target)
   let value_type = copy target
   let kind = if plain { core.ExpressionKind.Read(own place) } else { core.ExpressionKind.Move(own place) }
@@ -1853,6 +1937,14 @@ fn type_expression(
 ) -> Result[types.Type, Failure]
   uses Panic
 {
+  if expression.syntax is Parenthesized(inner) {
+    return type_expression(available, scope, inner)
+  }
+  if expression.syntax is Tuple(items) {
+    var elements: List[types.Type] = []
+    for item in items { mut elements.push(type_expression(available, scope, item)?) }
+    return Ok(types.Type.Tuple(elements: own elements))
+  }
   if expression.syntax is Binary(operator: Operation(Bitwise(BitOr)), left, right) {
     let first = type_expression(available, scope, left)?
     let second = type_expression(available, scope, right)?
@@ -2290,27 +2382,34 @@ fn apply_function(
       }
       let Some(type) = solutions.apply(parameter.type) else { return Err(Failure.MissingInput) }
       if mode is Read && parameter.mode is Mut {
-        return Err(Failure.Rejected([inference.InferenceDiagnostic.MissingReceiverMode(
-          receiver: selector.id, name: copy selector.syntax.text,
-        )]))
-      }
-      if !(mode is Read) && mode != parameter.mode {
-        return Err(Failure.Rejected([inference.InferenceDiagnostic.WrongReceiver(
-          origin: selector.id, name: copy selector.syntax.text, wanted: mode, expected: Some(parameter.mode),
-        )]))
-      }
-      if mode is Mut {
-        check_type(input.origin, types.strip_wrappers(source_type(input)), type)?
-        mut inputs.push(explicit_argument(callees.records(cache), scope.bounds, mut body.locals, mode, own input, origin)?)
-        None
+        if input.type is Mut(_) {
+          check_type(input.origin, types.strip_wrappers(input.type), type)?
+          mut inputs.push(own input)
+          None
+        } else {
+          return Err(Failure.Rejected([inference.InferenceDiagnostic.MissingReceiverMode(
+            receiver: selector.id, name: copy selector.syntax.text,
+          )]))
+        }
       } else {
-        let argument = if mode is Own {
-          explicit_argument(callees.records(cache), scope.bounds, mut body.locals, mode, own input, origin)?
-        } else { own input }
-        let target = if parameter.mode is Read && argument.type != type && !(argument.type is Variants(..)) {
-          read_type(callees.records(cache), scope.bounds, type)
-        } else { own type }
-        Some((own argument, own target))
+        if !(mode is Read) && mode != parameter.mode {
+          return Err(Failure.Rejected([inference.InferenceDiagnostic.WrongReceiver(
+            origin: selector.id, name: copy selector.syntax.text, wanted: mode, expected: Some(parameter.mode),
+          )]))
+        }
+        if mode is Mut {
+          check_type(input.origin, types.strip_wrappers(source_type(input)), type)?
+          mut inputs.push(explicit_argument(callees.records(cache), scope.bounds, mut body.locals, mode, own input, origin)?)
+          None
+        } else {
+          let argument = if mode is Own {
+            explicit_argument(callees.records(cache), scope.bounds, mut body.locals, mode, own input, origin)?
+          } else { own input }
+          let target = if parameter.mode is Read && argument.type != type && !(argument.type is Variants(..)) {
+            read_type(callees.records(cache), scope.bounds, type)
+          } else { own type }
+          Some((own argument, own target))
+        }
       }
     }
     Some(_), None, Method(mode, selector, ..) => return Err(Failure.Rejected([inference.InferenceDiagnostic.WrongReceiver(
@@ -2506,7 +2605,15 @@ internal fn check_argument(
   if mode is Mut && !(input.type is Mut(_)) {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.TemporaryPassedMut(origin, own recipient)]))
   }
-  let input = if !(mode is Mut) && (formal is Parameter(_) || formal is Named(_)) {
+  let input = if mode is Read && input.type is View(_) && expected is Some(target) && !(target is View(_))
+    && target is Named(_) | Variants(..)
+  {
+    let borrowed = read_type(callees.records(cache), scope.bounds, target)
+    refinements.convert(callees, mut cache, scope, own input, borrowed, mut body)?
+  } else { own input }
+  let input = if !(mode is Mut) && !(expected is Some(target) && types.strip_view(target) is Variants(..))
+    && (formal is Parameter(_) || formal is Named(_))
+  {
     refinements.widen_sum(own input, mut body)
   } else { own input }
   let input = if mode is Own && expected is Some(target) && target != input.type && target == source_type(input) {
@@ -2728,7 +2835,7 @@ fn block_needs_context(block: syntax.Node[syntax.Block]) -> Bool {
 fn widen_branch(block: own core.Block, expected: Option[view types.Type], body: mut Body) -> core.Block
   uses Panic
 {
-  if expected is Some(Variants(..)) { return own block }
+  if expected is Some(target) && types.strip_view(target) is Variants(..) { return own block }
   let value = match own block.value {
     Some(input) if input.type is Variants(..) => {
       Some(refinements.widen_sum(own input, mut body))
@@ -2786,6 +2893,81 @@ internal fn infer_arm(
   Ok(own widened)
 }
 
+fn local_variants(
+  available: view records.Records,
+  bindings: view locals.Locals,
+  local: core.LocalId,
+) -> Option[List[types.VariantIndex]] {
+  let binding = bindings.declarations.get(local.index)?
+  if binding.variants is Some(existing) { return Some(copy existing) }
+  let stripped = types.strip_wrappers(binding.type)
+  let Named(applied) | Variants(applied, ..) = stripped else { return None }
+  let Some(record) = available.find(applied.definition) else { return None }
+  let Sum(variants) = record.shape else { return None }
+  if binding.type is View(Variants(indices, ..)) | Mut(Variants(indices, ..)) | Variants(indices, ..) {
+    return Some(copy indices)
+  }
+  var all: List[types.VariantIndex] = []
+  for index in 0..variants.length() { mut all.push(types.VariantIndex(index)) }
+  Some(own all)
+}
+
+internal fn pattern_facts(
+  available: view records.Records,
+  bindings: view locals.Locals,
+  value: core.Expression,
+  pattern: core.Pattern,
+) -> locals.Facts {
+  let empty = locals.Facts(when_true: [], when_false: [])
+  let Read((root: Local(local, ..), projections)) = value.kind else { return own empty }
+  if !projections.all(fn(projection) { projection.kind is Deref }) { return own empty }
+  let Some(current) = local_variants(available, bindings, local) else { return own empty }
+  let when_true: List[locals.Fact] = match patterns.matched_variants(pattern) {
+    Some(tags) => {
+      let matched = current.filter(fn(index) { tags.contains(index) })
+      if matched.is_empty() { [] } else { [locals.Fact(local, variants: own matched)] }
+    }
+    None => []
+  }
+  let excluded = patterns.excluded_variants(pattern)
+  let remaining = current.filter(fn(index) { !excluded.contains(index) })
+  let when_false: List[locals.Fact] = if excluded.is_empty() || remaining.is_empty() { [] } else {
+    [locals.Fact(local, variants: own remaining)]
+  }
+  locals.Facts(own when_true, own when_false)
+}
+
+internal fn condition_facts(
+  available: view records.Records,
+  bindings: view locals.Locals,
+  condition: core.Expression,
+) -> locals.Facts {
+  match condition.kind {
+    Matches(value, pattern) => pattern_facts(available, bindings, value, pattern)
+    Not(inner) => {
+      let nested = condition_facts(available, bindings, inner)
+      locals.Facts(when_true: own nested.when_false, when_false: own nested.when_true)
+    }
+    Connective(operator: And, left, right) => {
+      let first = condition_facts(available, bindings, left)
+      let second = condition_facts(available, bindings, right)
+      locals.Facts(
+        when_true: locals.merge_facts(own first.when_true, second.when_true),
+        when_false: locals.union_facts(first.when_false, second.when_false),
+      )
+    }
+    Connective(operator: Or, left, right) => {
+      let first = condition_facts(available, bindings, left)
+      let second = condition_facts(available, bindings, right)
+      locals.Facts(
+        when_true: locals.union_facts(first.when_true, second.when_true),
+        when_false: locals.merge_facts(own first.when_false, second.when_false),
+      )
+    }
+    _ => locals.Facts(when_true: [], when_false: [])
+  }
+}
+
 fn infer_positive(
   callees: Callees,
   cache: mut Inputs,
@@ -2793,29 +2975,18 @@ fn infer_positive(
   test: core.Expression,
   block: syntax.Node[syntax.Block],
   expected: Option[view types.Type],
+  tail: Tail,
   body: mut Body,
 ) -> Result[core.Block, Failure]
   uses Panic, RunForever, CoreInput
 {
   let guard = mut body.locals.reflection.guard(test)
-  let restriction = if test.kind is Matches(
-    value: (kind: Read((root: Local(local, ..), projections)), ..),
-    pattern: (kind: Variant(index, ..), ..),
-  ) && projections.all(fn(projection) { projection.kind is Deref }) && local.index < body.locals.declarations.length()
-  {
-    let previous = body.locals.declarations[local.index].variant
-    body.locals.declarations[local.index].variant = Some(index)
-    Some((local, previous))
-  } else { None }
-  let positive = infer_block(callees, mut cache, scope, block, expected, Tail.Inferred, mut body)?
-  if restriction is Some((local, previous)) {
-    if local.index >= body.locals.declarations.length() { return Err(Failure.MissingInput) }
-    if body.locals.declarations[local.index].variant is Some(_) {
-      body.locals.declarations[local.index].variant = previous
-    }
-  }
+  let facts = condition_facts(callees.records(cache), body.locals, test)
+  let saved = mut body.locals.narrow(facts.when_true)
+  let positive = infer_block(callees, mut cache, scope, block, expected, tail, mut body)
+  mut body.locals.restore(saved)
   if guard is Some(entry) { mut body.locals.reflection.guards.retain(fn(active) { active != entry }) }
-  Ok(own positive)
+  positive
 }
 
 fn infer_if(
@@ -2834,19 +3005,36 @@ fn infer_if(
   check_type(test.origin, test.type, bool_type())?
   let (then_branch, otherwise, type): (core.Block, Option[core.Block], types.Type) = match else_branch {
     None => {
-      let branch = infer_positive(callees, mut cache, scope, test, then_block, Some(unit_type()), mut body)?
+      let branch = infer_positive(callees, mut cache, scope, test, then_block, Some(unit_type()), Tail.Inferred, mut body)?
       (own branch, None, unit_type())
     }
     Some(alternative) => {
+      let facts = condition_facts(callees.records(cache), body.locals, test)
       let positive, negative = if expected is None && block_needs_context(then_block) && !needs_context(alternative) {
-        let negative = infer_branch(callees, mut cache, scope, alternative, expected, Tail.Inferred, mut body)?
+        let negative_first = body.locals.declarations.length()
+        let saved_negative = mut body.locals.narrow(facts.when_false)
+        let negative = infer_branch(callees, mut cache, scope, alternative, expected, Tail.Arm(negative_first), mut body)
+        mut body.locals.restore(saved_negative)
+        let negative = match own negative {
+          Ok(value) => own value
+          Err(error) => return Err(own error)
+        }
         let negative = widen_branch(own negative, expected, mut body)
-        let positive = infer_positive(callees, mut cache, scope, test, then_block, as_context(block_type(negative)), mut body)?
+        let positive_first = body.locals.declarations.length()
+        let positive = infer_positive(callees, mut cache, scope, test, then_block, as_context(block_type(negative)), Tail.Arm(positive_first), mut body)?
         (own positive, own negative)
       } else {
-        let positive = infer_positive(callees, mut cache, scope, test, then_block, expected, mut body)?
+        let positive_first = body.locals.declarations.length()
+        let positive = infer_positive(callees, mut cache, scope, test, then_block, expected, Tail.Arm(positive_first), mut body)?
         let positive = widen_branch(own positive, expected, mut body)
-        let negative = infer_branch(callees, mut cache, scope, alternative, as_context(block_type(positive)).or(expected), Tail.Inferred, mut body)?
+        let negative_first = body.locals.declarations.length()
+        let saved_negative = mut body.locals.narrow(facts.when_false)
+        let negative = infer_branch(callees, mut cache, scope, alternative, as_context(block_type(positive)).or(expected), Tail.Arm(negative_first), mut body)
+        mut body.locals.restore(saved_negative)
+        let negative = match own negative {
+          Ok(value) => own value
+          Err(error) => return Err(own error)
+        }
         (own positive, own negative)
       }
       let positive = widen_branch(own positive, expected, mut body)
@@ -2876,10 +3064,17 @@ fn infer_match(
 {
   let Match(scrutinees, arms) = expression
   var values: List[core.Expression] = []
-  for scrutinee in scrutinees
+  var remaining: Map[UInt64, locals.Fact] = [:]
+  for index, scrutinee in scrutinees.enumerate()
     invariant values.length() == visited.length()
   {
-    mut values.push(infer_expression(callees, mut cache, scope, scrutinee, expected: None, mut body)?)
+    let value = infer_expression(callees, mut cache, scope, scrutinee, expected: None, mut body)?
+    if value.kind is Read((root: Local(local, ..), projections)) && projections.all(fn(projection) { projection.kind is Deref }) {
+      if local_variants(callees.records(cache), body.locals, local) is Some(tags) {
+        mut remaining.insert(index, locals.Fact(local, variants: own tags))
+      }
+    }
+    mut values.push(own value)
   }
   var result: types.Type = types.Type.Never
   var branches: List[core.Arm] = []
@@ -2888,17 +3083,26 @@ fn infer_match(
   {
     let first_local = body.locals.declarations.length()
     var bindings: List[core.Pattern] = []
-    let checked_guard: Option[core.Expression] = match arm.syntax.head {
+    var arm_facts: List[locals.Fact] = []
+    var arm_excluded: List[(UInt64, List[types.VariantIndex])] = []
+    match arm.syntax.head {
       VariantBinding(variant, binding) => {
         if values.length() != 1 {
           return Err(Failure.Rejected([inference.InferenceDiagnostic.ArmPatternCount(
             origin: arm.id, supplied: 1, expected: values.length(),
           )]))
         }
-        mut bindings.push(patterns.bind_variant(callees, cache, variant, binding, values[0], mut body)?)
-        None
+        let pattern = patterns.bind_variant(callees, mut cache, variant, binding, values[0], mut body)?
+        if remaining.get(0) is Some((local, variants: tags)) {
+          if patterns.matched_variants(pattern) is Some(matched) {
+            let narrowed = tags.filter(fn(tag) { matched.contains(tag) })
+            if !narrowed.is_empty() { mut arm_facts.push(locals.Fact(local, variants: own narrowed)) }
+          }
+          mut arm_excluded.push((0, patterns.excluded_variants(pattern)))
+        }
+        mut bindings.push(own pattern)
       }
-      Patterns(patterns: written, guard) => {
+      Patterns(patterns: written, ..) => {
         if written.length() != values.length() {
           return Err(Failure.Rejected([inference.InferenceDiagnostic.ArmPatternCount(
             origin: arm.id, supplied: written.length(), expected: values.length(),
@@ -2907,21 +3111,59 @@ fn infer_match(
         for index in 0..written.length()
           invariant bindings.length() == index
         {
-          mut bindings.push(patterns.bind_matched(callees, mut cache, scope, written[index], values[index], mut body)?)
-        }
-        match guard {
-          Some(expression) => {
-            let test = infer_expression(callees, mut cache, scope, expression, Some(bool_type()), mut body)?
-            check_type(test.origin, test.type, bool_type())?
-            Some(own test)
+          let pattern = patterns.bind_matched(callees, mut cache, scope, written[index], values[index], mut body)?
+          if remaining.get(index) is Some((local, variants: tags)) {
+            let narrowed = match patterns.matched_variants(pattern) {
+              Some(matched) => tags.filter(fn(tag) { matched.contains(tag) })
+              None => copy tags
+            }
+            if !narrowed.is_empty() { mut arm_facts.push(locals.Fact(local, variants: own narrowed)) }
+            mut arm_excluded.push((index, patterns.excluded_variants(pattern)))
           }
-          None => None
+          mut bindings.push(own pattern)
         }
       }
     }
+    let saved_arm = mut body.locals.narrow(arm_facts)
+    let checked_guard: Result[Option[core.Expression], Failure] = match arm.syntax.head {
+      Patterns(guard: Some(expression), ..) => {
+        match infer_expression(callees, mut cache, scope, expression, Some(bool_type()), mut body) {
+          Ok(test) => match check_type(test.origin, test.type, bool_type()) {
+            Ok(_) => Ok(Some(own test))
+            Err(error) => Err(own error)
+          }
+          Err(error) => Err(own error)
+        }
+      }
+      _ => Ok(None)
+    }
+    let checked_guard = match own checked_guard {
+      Ok(guard) => own guard
+      Err(error) => {
+        mut body.locals.restore(saved_arm)
+        return Err(own error)
+      }
+    }
+    let saved_guard = match checked_guard {
+      Some(test) => mut body.locals.narrow(condition_facts(callees.records(cache), body.locals, test).when_true)
+      None => []
+    }
     let block = infer_arm(
       callees, mut cache, scope, arm.syntax.body, as_context(result).or(expected), Tail.Arm(first_local), mut body,
-    )?
+    )
+    mut body.locals.restore(saved_guard)
+    mut body.locals.restore(saved_arm)
+    let block = match own block {
+      Ok(value) => own value
+      Err(error) => return Err(own error)
+    }
+    if checked_guard is None {
+      for index, excluded in arm_excluded {
+        if !excluded.is_empty() && (mut remaining.get_mut(index)) is Some(entry) {
+          entry.variants = entry.variants.filter(fn(tag) { !excluded.contains(tag) })
+        }
+      }
+    }
     let site = core.Origin.Written(node: arm.id)
     result = branch_type(result, block_type(block), site)?
     mut branches.push(core.Arm(origin: site, patterns: own bindings, guard: own checked_guard, body: own block))
@@ -3149,7 +3391,7 @@ fn function_value(
   let declaration = callees.lookup(cache, target, scope.module, origin)
   if declaration is Err(reason) { return Err(copy reason) }
   let owner, receiver, binders, parameters, output, effects, is_proof = declaration.value
-  if is_proof { return Err(Failure.Rejected([inference.InferenceDiagnostic.ProofFunctionAsValue(origin, callee: target)])) }
+  if is_proof && !(scope.phase is Proof(_)) { return Err(Failure.Rejected([inference.InferenceDiagnostic.ProofFunctionAsValue(origin, callee: target)])) }
   var solutions = generics.Inference.empty()
   if owner is Some(id) { introduce_owner(mut solutions, callees.records(cache), id, owner_arguments, origin)? }
   mut solutions.introduce(binders, explicit, origin)?
