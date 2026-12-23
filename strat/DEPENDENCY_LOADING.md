@@ -127,7 +127,7 @@ an indexed read. Inference still checks the call, bounds and visibility.
 | Concrete expected type | `consume(make())` where `consume` takes `Widget` and `make[T]() -> T` | Trivial | The parameter supplies `Widget`. |
 | Generic expected type | `pair(x, make())` where both parameters have type `T` and `x: Widget` | Structural | Substitute the earlier binding into the second parameter. |
 | Contextual lambda with a direct call | `map(xs, fn(x) { x.convert() }).first().baz()` | Structural | Follow the element type into the lambda and the result of `convert` back out. |
-| Branches | `(if p { f() } else { g() }).baz()` | Hard in general | Different branch types can require a join. Identical concrete receiver types make this trivial. |
+| Branches | `(if p { f() } else { g() }).baz()` | Trivial for a shared method owner | Check both branches. A branch of type `Never` contributes no receiver. Other joins need separate analysis. |
 | Refinements and conversions | `x.baz()` inside a pattern branch | Hard in general | Determine whether the branch changes the receiver used for lookup. |
 
 For ordinary type parameters, [call inference](type_checker/infer.strat)
@@ -167,6 +167,25 @@ checks the lambda. A later argument cannot supply it retroactively.
 The open question is how to follow the result when the body requires
 a typing decision, such as joining branches with different types.
 See [lambda checking](type_checker/infer/expressions_forms.strat).
+
+#### Branches
+
+Load the inputs of both branches, including the branch that never returns.
+For `(if p { f() } else { g() }).baz()`, if `f` returns `Never` and
+`g` returns `Widget`, the lookup is `Widget.baz`. If both branches
+return `Never`, there is no receiver to look up.
+
+Different branch types can have the same method owner. For example,
+[`Shape.Circle` and `Shape`](../integration-tests/inference/a_conditional_joins_a_branch_of_a_sum_with_a_branch_of_its_variant.strat)
+join to `Shape`. Either branch identifies the owner for an immediate
+method call. This does not establish the full type of the join.
+
+When the owner can differ, the loader must account for the possible
+results of [`join_branch_types`](type_checker/infer/expressions_forms.strat).
+For example, specification expressions can join a bounded integer and
+`Integer` to `Integer`. An incompatible pair still needs both branches
+checked so that inference reports the mismatch. Which joins can change
+the owner of a later lookup, including through a generic result?
 
 Implicit dependencies are a separate question. For operators, indexing,
 interpolation, bounds and `provide`, which targets are fixed by syntax,
