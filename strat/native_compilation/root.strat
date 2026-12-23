@@ -532,12 +532,24 @@ type LoweredEntryMetadata(
   sites: List[PartSites],
 )
 
+type OptimizedCode(
+  index: UInt64,
+  function: ssa.Function,
+  offered: Option[OfferedCallee],
+)
+
+type OptimizedFunction(
+  name: String,
+  is_written: Bool,
+  function_symbol: symbol.Symbol,
+  function: ssa.Function,
+)
+
 type CompiledCode(
   index: UInt64,
   function_symbol: symbol.Symbol,
   fragment: object.Fragment,
   clobbers: UInt64,
-  offered: Option[OfferedCallee],
 )
 
 fn lower_entry_for_release(
@@ -685,38 +697,48 @@ fn count_callers(codes: List[LoweredCode]) -> Map[symbol.Symbol, UInt64]
   own caller_counts
 }
 
-fn compile_release_batch(
-  target: build.Target,
-  goal: Goal,
-  definitions: program.Program,
-  items: List[DescribedItem],
-  worker_count: UInt64,
-) -> List[CompiledEntry]
-  uses Panic, RunForever, Tasks
-{
-  var offer_bodies: Map[symbol.Symbol, OfferedCallee] = [:]
-  for function_symbol, body in build.lower_runtime_bodies(target, goal.describe_build()) {
-    let optimized = build.optimize_body(ssa.print_symbol(function_symbol), copy body, is_release: true)
-    if offer_callee(function_symbol, optimized.draft(), copy body, caller_count: 0) is Some(offered) {
-      mut offer_bodies.insert(function_symbol, own offered)
+fn collect_draft_references(draft: ssa.Draft, references: mut List[symbol.Symbol]) {
+  for block in draft.blocks {
+    for step in block.steps {
+      if step is Call(callee, ..) && draft.header.find_defined(callee) is Some(target) {
+        mut references.push(target)
+      }
+    }
+    if block.terminator is TailCall(callee, ..) && draft.header.find_defined(callee) is Some(target) {
+      mut references.push(target)
     }
   }
-  let lowered = parallel_map(items, worker_count, work: fn(item) {
-    lower_entry_for_release(target, definitions, item.listed.named, item.description)
-  })
-  var all_codes: List[LoweredCode] = []
-  var metadata: List[LoweredEntryMetadata] = List.with_capacity(lowered.length())
-  for entry in own lowered {
-    let code_count = entry.codes.length()
-    mut all_codes.append(own entry.codes)
-    mut metadata.push(
-      LoweredEntryMetadata(code_count, owned: own entry.owned, shared: own entry.shared, sites: own entry.sites),
-    )
+  for value in draft.values {
+    if value is Computed(SymbolAddress(referent, ..))
+      && referent.index < draft.header.referents.length()
+      && draft.header.referent(referent) is Defined(target)
+    {
+      mut references.push(target)
+    }
   }
+}
+
+fn collect_fragment_references(fragments: List[object.Fragment], references: mut List[symbol.Symbol]) {
+  for fragment in fragments {
+    for reference in fragment.references {
+      if reference.target is Defined(target) {
+        mut references.push(target)
+      }
+    }
+  }
+}
+
+fn optimize_release_codes(
+  all_codes: own List[LoweredCode],
+  levels: List[List[UInt64]],
+  initial_offers: own Map[symbol.Symbol, OfferedCallee],
+  worker_count: UInt64,
+) -> List[OptimizedFunction]
+  uses Panic, RunForever, Tasks
+{
   let caller_counts = count_callers(all_codes)
-  let levels = group_release_levels(all_codes)
-  var compiled_fragments: List[Option[object.Fragment]] = List.filled(None, count: all_codes.length())
-  var known_clobbers: Map[symbol.Symbol, UInt64] = Map.with_capacity(all_codes.length())
+  var offer_bodies = own initial_offers
+  var optimized_slots: List[Option[ssa.Function]] = List.filled(None, count: all_codes.length())
   for level_index in 0..levels.length() {
     let has_next_level = level_index + 1 < levels.length()
     let level_results = {
@@ -740,23 +762,182 @@ fn compile_release_batch(
           Some(previous) => offer_callee(function_symbol, optimized.draft(), own previous, caller_count)
           None => None
         }
-        let generated = target.generate_optimized_with_clobbers(code.name, own optimized, known_clobbers)
-        let placed = if code.is_written { own generated.fragment } else { own generated.fragment with (lines: []) }
-        CompiledCode(index: code_index, function_symbol, fragment: own placed, clobbers: generated.clobbers, own offered)
+        OptimizedCode(index: code_index, function: own optimized, own offered)
       })
     }
     for result in own level_results {
-      if result.index >= compiled_fragments.length() {
-        Panic.crash("compiler bug: release compilation produced an out-of-range fragment index")
+      if result.index >= optimized_slots.length() {
+        Panic.crash("compiler bug: release optimization produced an out-of-range code index")
       }
-      compiled_fragments[result.index] = Some(own result.fragment)
-      mut known_clobbers.insert(result.function_symbol, result.clobbers)
+      optimized_slots[result.index] = Some(own result.function)
       if own result.offered is Some(offered_callee) {
         let offered_symbol = offered_callee.body.function().symbol
         mut offer_bodies.insert(offered_symbol, own offered_callee)
       }
     }
   }
+  mut optimized_slots.reverse()
+  var optimized_codes: List[OptimizedFunction] = List.with_capacity(all_codes.length())
+  for code in own all_codes {
+    if optimized_slots.is_empty() {
+      Panic.crash("compiler bug: release optimization produced fewer bodies than lowered")
+    }
+    let function_symbol = code.body.function().symbol
+    match mut optimized_slots.pop() {
+      Some(function) => mut optimized_codes.push(
+        OptimizedFunction(name: own code.name, is_written: code.is_written, function_symbol, own function),
+      )
+      None => Panic.crash("compiler bug: release optimization missed a lowered body")
+    }
+  }
+  own optimized_codes
+}
+
+fn mark_live_codes(codes: List[OptimizedFunction], root_symbols: List[symbol.Symbol]) -> List[Bool]
+  uses RunForever
+{
+  let total = codes.length()
+  var symbol_to_index: Map[symbol.Symbol, UInt64] = Map.with_capacity(total)
+  for index in 0..total {
+    mut symbol_to_index.insert(codes[index].function_symbol, index)
+  }
+  var is_live: List[Bool] = List.filled(false, count: total)
+  var queue: List[UInt64] = []
+  for root_symbol in root_symbols
+    invariant is_live.length() == total
+    invariant forall i in 0..queue.length() => queue[i] < total
+  {
+    if symbol_to_index.get(root_symbol) is Some(index) && index < total && !is_live[index] {
+      is_live[index] = true
+      mut queue.push(index)
+    }
+  }
+  var head: UInt64 = 0
+  var referenced: List[symbol.Symbol] = []
+  while head < queue.length()
+    invariant is_live.length() == total
+    invariant forall i in 0..queue.length() => queue[i] < total
+  {
+    let code_index = queue[head]
+    head += 1
+    mut referenced.clear()
+    collect_draft_references(codes[code_index].function.draft(), mut referenced)
+    for target_symbol in referenced
+      invariant is_live.length() == total
+      invariant forall i in 0..queue.length() => queue[i] < total
+    {
+      if symbol_to_index.get(target_symbol) is Some(target_index) && target_index < total && !is_live[target_index] {
+        is_live[target_index] = true
+        mut queue.push(target_index)
+      }
+    }
+  }
+  own is_live
+}
+
+fn collect_used_site_tables(
+  compiled_fragments: List[Option[object.Fragment]],
+  metadata: List[LoweredEntryMetadata],
+) -> Set[symbol.Symbol] {
+  var used_site_tables: Set[symbol.Symbol] = []
+  for slot in compiled_fragments {
+    if slot is Some(fragment) {
+      for line in fragment.lines {
+        mut used_site_tables.insert(line.sites)
+      }
+      for reference in fragment.references {
+        if reference.target is Defined(target) {
+          mut used_site_tables.insert(target)
+        }
+      }
+    }
+  }
+  for entry in metadata {
+    for fragment in entry.owned {
+      for reference in fragment.references {
+        if reference.target is Defined(target) {
+          mut used_site_tables.insert(target)
+        }
+      }
+    }
+    for fragment in entry.shared {
+      for reference in fragment.references {
+        if reference.target is Defined(target) {
+          mut used_site_tables.insert(target)
+        }
+      }
+    }
+  }
+  own used_site_tables
+}
+
+fn compile_release_batch(
+  target: build.Target,
+  goal: Goal,
+  definitions: program.Program,
+  items: List[DescribedItem],
+  worker_count: UInt64,
+) -> List[CompiledEntry]
+  uses Panic, RunForever, Tasks
+{
+  var offer_bodies: Map[symbol.Symbol, OfferedCallee] = [:]
+  var root_symbols: List[symbol.Symbol] = []
+  for root in goal.list_roots(definitions) {
+    mut root_symbols.push(description.symbol_of(root))
+  }
+  for function_symbol, body in build.lower_runtime_bodies(target, goal.describe_build()) {
+    let optimized = build.optimize_body(ssa.print_symbol(function_symbol), copy body, is_release: true)
+    collect_draft_references(optimized.draft(), mut root_symbols)
+    if offer_callee(function_symbol, optimized.draft(), copy body, caller_count: 0) is Some(offered) {
+      mut offer_bodies.insert(function_symbol, own offered)
+    }
+  }
+  let lowered = parallel_map(items, worker_count, work: fn(item) {
+    lower_entry_for_release(target, definitions, item.listed.named, item.description)
+  })
+  var all_codes: List[LoweredCode] = []
+  var metadata: List[LoweredEntryMetadata] = List.with_capacity(lowered.length())
+  for entry in own lowered {
+    let code_count = entry.codes.length()
+    collect_fragment_references(entry.owned, mut root_symbols)
+    collect_fragment_references(entry.shared, mut root_symbols)
+    mut all_codes.append(own entry.codes)
+    mut metadata.push(
+      LoweredEntryMetadata(code_count, owned: own entry.owned, shared: own entry.shared, sites: own entry.sites),
+    )
+  }
+  let levels = group_release_levels(all_codes)
+  let optimized_codes = optimize_release_codes(own all_codes, levels, initial_offers: own offer_bodies, worker_count)
+  let is_live = mark_live_codes(optimized_codes, root_symbols)
+  var compiled_fragments: List[Option[object.Fragment]] = List.filled(None, count: optimized_codes.length())
+  var known_clobbers: Map[symbol.Symbol, UInt64] = Map.with_capacity(optimized_codes.length())
+  for level in levels {
+    var live_indices: List[UInt64] = []
+    for code_index in level {
+      if code_index < is_live.length() && is_live[code_index] {
+        mut live_indices.push(code_index)
+      }
+    }
+    if live_indices.is_empty() {
+      continue
+    }
+    let level_results = parallel_map(live_indices, worker_count, work: fn(code_index) {
+      let Some(code) = optimized_codes.get(code_index) else {
+        Panic.crash("compiler bug: release level referenced an unknown optimized body")
+      }
+      let generated = target.generate_optimized_with_clobbers(code.name, copy code.function, known_clobbers)
+      let placed = if code.is_written { own generated.fragment } else { own generated.fragment with (lines: []) }
+      CompiledCode(index: code_index, function_symbol: code.function_symbol, fragment: own placed, clobbers: generated.clobbers)
+    })
+    for result in own level_results {
+      if result.index >= compiled_fragments.length() {
+        Panic.crash("compiler bug: release compilation produced an out-of-range fragment index")
+      }
+      compiled_fragments[result.index] = Some(own result.fragment)
+      mut known_clobbers.insert(result.function_symbol, result.clobbers)
+    }
+  }
+  let used_site_tables = collect_used_site_tables(compiled_fragments, metadata)
   mut compiled_fragments.reverse()
   var compiled: List[CompiledEntry] = List.with_capacity(metadata.length())
   for entry in own metadata {
@@ -765,13 +946,18 @@ fn compile_release_batch(
       if compiled_fragments.is_empty() {
         Panic.crash("compiler bug: release compilation produced fewer fragments than lowered")
       }
-      match mut compiled_fragments.pop() {
-        Some(fragment) => mut owned.push(own fragment)
-        None => Panic.crash("compiler bug: release compilation missed a lowered fragment")
+      if mut compiled_fragments.pop() is Some(fragment) {
+        mut owned.push(own fragment)
       }
     }
     mut owned.append(own entry.owned)
-    mut compiled.push(CompiledEntry(own owned, shared: own entry.shared, sites: own entry.sites))
+    var live_sites: List[PartSites] = []
+    for part_sites in own entry.sites {
+      if used_site_tables.contains(sites.sites_symbol(part_sites.part)) {
+        mut live_sites.push(own part_sites)
+      }
+    }
+    mut compiled.push(CompiledEntry(own owned, shared: own entry.shared, sites: own live_sites))
   }
   own compiled
 }
