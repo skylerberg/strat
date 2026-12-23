@@ -140,6 +140,7 @@ test "a copy at the largest displacement from the highest slot fits in 32 bits" 
   let frame = Frame(
     slots: [SlotOffset(ssa.greatest_stack_bytes)],
     first_spill: ssa.greatest_stack_bytes,
+    spill_slot_bytes: 8,
     saved: [],
     bytes: ssa.greatest_stack_bytes,
     has_pointer: true,
@@ -1682,7 +1683,7 @@ test "compute_clobbers and arrange_frame include registers written by rematerial
 }
 
 test "rematerializing zero clears the tracked zero flag while non-zero preserves unrelated flags" uses Panic {
-  let frame = Frame(slots: [], first_spill: 0, saved: [], bytes: 0, has_pointer: false)
+  let frame = Frame(slots: [], first_spill: 0, spill_slot_bytes: 8, saved: [], bytes: 0, has_pointer: false)
   let point = registers.MovePoint(block: 0, before_step: 0)
   let tracked = Some(ZeroFlag(register: encoding.rax, width: scalar.Width.Bits64))
   let rematerializable = [Some(Rematerializable.Integer(bits: 0)), Some(Rematerializable.Integer(bits: 42))]
@@ -1725,4 +1726,213 @@ test "rematerializing zero clears the tracked zero flag while non-zero preserves
     ),
   ])
   assert update_flag_for_transfers(tracked, frame, nonzero_same, rematerializable, point) == Some(None)
+}
+
+test "vector byte splat, compare equal, and movemask emit SSE2 sequence" uses Panic {
+  let bytes_vector = scalar.Scalar.Vector(lane: scalar.VectorLane.Unsigned8, width: scalar.VectorWidth.Bits128)
+  let byte_type = scalar.Scalar.Integer(scalar.Width.Bits8)
+  var builder = begin([bytes_vector, byte_type], [word])
+  let input = receive(mut builder, entry, bytes_vector)
+  let needle = receive(mut builder, entry, byte_type)
+  let splatted = mut builder.compute(
+    ssa.Operation.VectorUnary(
+      operator: meaning.VectorUnary.Splat,
+      lane: scalar.VectorLane.Unsigned8,
+      width: scalar.VectorWidth.Bits128,
+      value: needle,
+    ),
+  )
+  let compared = mut builder.compute(
+    ssa.Operation.VectorBinary(
+      operator: meaning.VectorBinary.CompareEqual,
+      lane: scalar.VectorLane.Unsigned8,
+      width: scalar.VectorWidth.Bits128,
+      left: input,
+      right: splatted,
+    ),
+  )
+  let mask = mut builder.compute(
+    ssa.Operation.VectorUnary(
+      operator: meaning.VectorUnary.MoveMask,
+      lane: scalar.VectorLane.Unsigned8,
+      width: scalar.VectorWidth.Bits128,
+      value: compared,
+    ),
+  )
+  mut builder.finish_block(entry, returning([mask], []))
+  let fragment = generate_for(own builder, name, callee_clobbers: [:]).fragment
+  assert contains_subsequence(fragment.bytes, [0x66, 0x0F, 0x60])
+  assert contains_subsequence(fragment.bytes, [0xF2, 0x0F, 0x70])
+  assert contains_subsequence(fragment.bytes, [0x66, 0x0F, 0x70])
+  assert contains_subsequence(fragment.bytes, [0x66, 0x0F, 0x74])
+  assert contains_subsequence(fragment.bytes, [0x66, 0x0F, 0xD7])
+}
+
+test "vector constants emit xorps for zero, pcmpeqd for all-ones, and punpcklqdq otherwise" uses Panic {
+  let words_vector = scalar.Scalar.Vector(lane: scalar.VectorLane.Unsigned64, width: scalar.VectorWidth.Bits128)
+  var zero_builder = begin([], [words_vector])
+  let zero = mut zero_builder.compute(
+    ssa.Operation.VectorConstant(
+      lane: scalar.VectorLane.Unsigned64,
+      width: scalar.VectorWidth.Bits128,
+      bits: meaning.VectorBits.zero(),
+    ),
+  )
+  mut zero_builder.finish_block(entry, returning([zero], []))
+  let zero_function = finish(own zero_builder)
+  let zero_selection = select_for(zero_function, Level.V1)
+  assert find_rematerializable(zero_selection).any(fn(entry) { entry is Some(VectorZero) })
+  assert zero_function.header().slots.is_empty()
+  let zero_fragment = generate(zero_function, placement: Some(copy no_slots), name, System.Linux, Level.V1)
+  assert zero_fragment.bytes == [0x0F, 0x57, 0xC0, 0xC3]
+
+  var ones_builder = begin([], [words_vector])
+  let ones = mut ones_builder.compute(
+    ssa.Operation.VectorConstant(
+      lane: scalar.VectorLane.Unsigned64,
+      width: scalar.VectorWidth.Bits128,
+      bits: meaning.VectorBits(low: UInt64.maximum, high: UInt64.maximum),
+    ),
+  )
+  mut ones_builder.finish_block(entry, returning([ones], []))
+  let ones_function = finish(own ones_builder)
+  let ones_selection = select_for(ones_function, Level.V1)
+  assert find_rematerializable(ones_selection).any(fn(entry) { entry is Some(VectorAllOnes) })
+  assert ones_function.header().slots.is_empty()
+  let ones_fragment = generate(ones_function, placement: Some(copy no_slots), name, System.Linux, Level.V1)
+  assert ones_fragment.bytes == [0x66, 0x0F, 0x76, 0xC0, 0xC3]
+
+  var pair_builder = begin([], [words_vector])
+  let pair = mut pair_builder.compute(
+    ssa.Operation.VectorConstant(
+      lane: scalar.VectorLane.Unsigned64,
+      width: scalar.VectorWidth.Bits128,
+      bits: meaning.VectorBits(low: 1, high: 2),
+    ),
+  )
+  mut pair_builder.finish_block(entry, returning([pair], []))
+  let pair_fragment = generate_for(own pair_builder, name, callee_clobbers: [:]).fragment
+  assert contains_subsequence(pair_fragment.bytes, [0x66, 0x0F, 0x6C])
+}
+
+test "vector arithmetic, bitwise not, and 64-bit compare equal emit baseline SSE2 instructions" uses Panic {
+  let u32_vector = scalar.Scalar.Vector(lane: scalar.VectorLane.Unsigned32, width: scalar.VectorWidth.Bits128)
+  var add_builder = begin([u32_vector, u32_vector], [u32_vector])
+  let left32 = receive(mut add_builder, entry, u32_vector)
+  let right32 = receive(mut add_builder, entry, u32_vector)
+  let sum32 = mut add_builder.compute(
+    ssa.Operation.VectorBinary(
+      operator: meaning.VectorBinary.Add,
+      lane: scalar.VectorLane.Unsigned32,
+      width: scalar.VectorWidth.Bits128,
+      left: left32,
+      right: right32,
+    ),
+  )
+  let inverted = mut add_builder.compute(
+    ssa.Operation.VectorUnary(
+      operator: meaning.VectorUnary.BitwiseNot,
+      lane: scalar.VectorLane.Unsigned32,
+      width: scalar.VectorWidth.Bits128,
+      value: sum32,
+    ),
+  )
+  mut add_builder.finish_block(entry, returning([inverted], []))
+  let add_fragment = generate_for(own add_builder, name, callee_clobbers: [:]).fragment
+  assert contains_subsequence(add_fragment.bytes, [0x66, 0x0F, 0xFE])
+  assert contains_subsequence(add_fragment.bytes, [0x66, 0x0F, 0x76])
+  assert contains_subsequence(add_fragment.bytes, [0x66, 0x0F, 0xEF])
+
+  let u64_vector = scalar.Scalar.Vector(lane: scalar.VectorLane.Unsigned64, width: scalar.VectorWidth.Bits128)
+  var eq64_builder = begin([u64_vector, u64_vector], [u64_vector])
+  let left64 = receive(mut eq64_builder, entry, u64_vector)
+  let right64 = receive(mut eq64_builder, entry, u64_vector)
+  let eq64 = mut eq64_builder.compute(
+    ssa.Operation.VectorBinary(
+      operator: meaning.VectorBinary.CompareEqual,
+      lane: scalar.VectorLane.Unsigned64,
+      width: scalar.VectorWidth.Bits128,
+      left: left64,
+      right: right64,
+    ),
+  )
+  mut eq64_builder.finish_block(entry, returning([eq64], []))
+  let eq64_fragment = generate_for(own eq64_builder, name, callee_clobbers: [:]).fragment
+  assert contains_subsequence(eq64_fragment.bytes, [0x66, 0x0F, 0x76])
+  assert contains_subsequence(eq64_fragment.bytes, [0xB1])
+  assert contains_subsequence(eq64_fragment.bytes, [0x66, 0x0F, 0xDB])
+}
+
+test "vector rotate right emits right shift, left shift, and por for constant and dynamic counts" uses Panic {
+  let u32_vector = scalar.Scalar.Vector(lane: scalar.VectorLane.Unsigned32, width: scalar.VectorWidth.Bits128)
+  var constant_builder = begin([u32_vector], [u32_vector])
+  let input32 = receive(mut constant_builder, entry, u32_vector)
+  let shift7 = constant(mut constant_builder, 7)
+  let rotated32 = mut constant_builder.compute(
+    ssa.Operation.VectorBinary(
+      operator: meaning.VectorBinary.RotateRight,
+      lane: scalar.VectorLane.Unsigned32,
+      width: scalar.VectorWidth.Bits128,
+      left: input32,
+      right: shift7,
+    ),
+  )
+  mut constant_builder.finish_block(entry, returning([rotated32], []))
+  let constant_fragment = generate_for(own constant_builder, name, callee_clobbers: [:]).fragment
+  assert contains_subsequence(constant_fragment.bytes, [0x66, 0x0F, 0x72, 0xD0, 0x07])
+  assert contains_subsequence(constant_fragment.bytes, [0x19])
+  assert contains_subsequence(constant_fragment.bytes, [0x66, 0x0F, 0xEB])
+
+  let u64_vector = scalar.Scalar.Vector(lane: scalar.VectorLane.Unsigned64, width: scalar.VectorWidth.Bits128)
+  var dynamic_builder = begin([u64_vector, word], [u64_vector])
+  let input64 = receive(mut dynamic_builder, entry, u64_vector)
+  let amount = receive(mut dynamic_builder, entry, word)
+  let rotated64 = mut dynamic_builder.compute(
+    ssa.Operation.VectorBinary(
+      operator: meaning.VectorBinary.RotateRight,
+      lane: scalar.VectorLane.Unsigned64,
+      width: scalar.VectorWidth.Bits128,
+      left: input64,
+      right: amount,
+    ),
+  )
+  mut dynamic_builder.finish_block(entry, returning([rotated64], []))
+  let dynamic_fragment = generate_for(own dynamic_builder, name, callee_clobbers: [:]).fragment
+  assert contains_subsequence(dynamic_fragment.bytes, [0x66, 0x0F, 0xD3])
+  assert contains_subsequence(dynamic_fragment.bytes, [0x66, 0x0F, 0xF3])
+  assert contains_subsequence(dynamic_fragment.bytes, [0x66, 0x0F, 0xEB])
+}
+
+test "vector load, store, and spill across a call use 16-byte movups and 16-byte spill slots" uses Panic {
+  let bytes_vector = scalar.Scalar.Vector(lane: scalar.VectorLane.Unsigned8, width: scalar.VectorWidth.Bits128)
+  var builder = begin([scalar.Scalar.Pointer, scalar.Scalar.Pointer], [bytes_vector])
+  let source_pointer = receive(mut builder, entry, scalar.Scalar.Pointer)
+  let target_pointer = receive(mut builder, entry, scalar.Scalar.Pointer)
+  let memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(memory))
+  let loaded = define_output(mut builder, bytes_vector)
+  mut builder.add_step(entry, ssa.Step.Load(output: loaded, address: source_pointer, contents: initial))
+  let callee_symbol = symbol.Symbol.Item(high: 1, low: 9)
+  let callee = mut builder.declare(examples.define_function(callee_symbol, examples.describe([], [])))
+  let effects = ssa.MemoryEffects(reads: [], writes: [], consumes: [], creates: [])
+  mut builder.add_step(entry, ssa.Step.Call(callee, arguments: [], results: [], own effects, site: None))
+  let stored = mut builder.output(ssa.ValueType.Contents(memory))
+  mut builder.add_step(
+    entry,
+    ssa.Step.Store(address: target_pointer, value: loaded, contents: ssa.Write(input: initial, output: stored)),
+  )
+  mut builder.finish_block(entry, returning([loaded], [stored]))
+  let function = finish(own builder)
+  let selection = select_for(function, Level.V1)
+  let allocation = registers.allocate(selection.problem).expect("allocation succeeds")
+  let proposal = allocation.accepted()
+  assert proposal.spill_slots >= 1
+  let frame = arrange_frame(selection, copy no_slots, proposal, transfers_of_moves(proposal.moves)).expect(
+    "frame arranged",
+  )
+  assert frame.spill_slot_bytes == 16
+  assert function.header().slots.is_empty()
+  let fragment = generate(function, placement: Some(copy no_slots), name, System.Linux, Level.V1)
+  assert contains_subsequence(fragment.bytes, [0x0F, 0x10])
+  assert contains_subsequence(fragment.bytes, [0x0F, 0x11])
 }

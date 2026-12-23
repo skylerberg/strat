@@ -250,6 +250,8 @@ fn select_element_address(
 type Rematerializable =
   | Integer(bits: UInt64)
   | FloatZero(precision: meaning.Precision)
+  | VectorZero
+  | VectorAllOnes
   | SlotAddress(slot: UInt64, displacement: Displacement)
   | SymbolAddress(symbol: symbol.Symbol, displacement: Displacement)
   | ImportAddress(symbol: symbol.Import)
@@ -258,7 +260,7 @@ fn Rematerializable.class(self) -> registers.RegisterClass
   cost time O(1)
 {
   match self {
-    FloatZero(_) => registers.RegisterClass.FloatingPoint
+    FloatZero(_) | VectorZero | VectorAllOnes => registers.RegisterClass.FloatingPoint
     Integer(_) | SlotAddress(..) | SymbolAddress(..) | ImportAddress(_) => registers.RegisterClass.General
   }
 }
@@ -303,6 +305,16 @@ fn find_rematerializable(selection: Selection) -> List[Option[Rematerializable]]
         LoadFloatConstant(precision, bits: 0, target) => {
           if mut candidates.get_mut(target.index) is Some(slot) {
             slot = Some(Rematerializable.FloatZero(precision))
+          }
+        }
+        ClearVector(target) => {
+          if mut candidates.get_mut(target.index) is Some(slot) {
+            slot = Some(Rematerializable.VectorZero)
+          }
+        }
+        SetAllVectorBits(target) => {
+          if mut candidates.get_mut(target.index) is Some(slot) {
+            slot = Some(Rematerializable.VectorAllOnes)
           }
         }
         LoadAddress(address: (base: SlotBase(slot: stack_slot, index: None), displacement), target) => {
@@ -394,6 +406,8 @@ fn emit_rematerialization(
       }
     }
     FloatZero(precision) => load_float_constant(mut code, precision, register, bits: 0)
+    VectorZero => mut code.combine_bits(encoding.Bitwise.ExclusiveOr, register, place_of(register))
+    VectorAllOnes => mut code.set_all_bits(register)
     SlotAddress(slot, displacement) => {
       let memory = frame.resolve(Address(base: AddressBase.SlotBase(slot, index: None), displacement)).ok()?
       mut code.load_address(register, memory)
@@ -464,7 +478,7 @@ fn update_flag_for_transfers(
             Integer(bits: 0) => current = None
             Integer(_) | SlotAddress(..) | SymbolAddress(..) | ImportAddress(_) =>
               current = invalidate_flag(current, register_from(target))
-            FloatZero(_) => {}
+            FloatZero(_) | VectorZero | VectorAllOnes => {}
           }
         }
       }
@@ -1107,8 +1121,15 @@ fn assign_locations(
     match register {
       Some(register) => mut locations.push(Location.InRegister(register))
       None => {
+        let size: UInt64 = if type is Vector(..) { 16 } else { 8 }
+        if size == 16 {
+          if offset > UInt64.maximum - 16 {
+            return None
+          }
+          offset = align_up(offset, alignment: 16)
+        }
         mut locations.push(Location.OnStack(offset))
-        offset = integers.checked_add(offset, 8)?
+        offset = integers.checked_add(offset, size)?
       }
     }
   }
@@ -1218,7 +1239,7 @@ fn store_outgoing(
     Integer(_) | Pointer => Instruction.Store(width: scalar.Width.Bits64, value: value.register, own address)
     Float32 => Instruction.StoreFloat(precision: meaning.Precision.Single, value: value.register, own address)
     Float64 => Instruction.StoreFloat(precision: meaning.Precision.Double, value: value.register, own address)
-    Vector(..) => return None
+    Vector(..) => Instruction.StoreVector(value: value.register, own address)
   }
   mut selected.add(own instruction)
   Some(Unit)
@@ -1235,7 +1256,7 @@ fn load_incoming(
     Integer(_) | Pointer => Instruction.Load(width: scalar.Width.Bits64, own address, target: value.register)
     Float32 => Instruction.LoadFloat(precision: meaning.Precision.Single, own address, target: value.register)
     Float64 => Instruction.LoadFloat(precision: meaning.Precision.Double, own address, target: value.register)
-    Vector(..) => return None
+    Vector(..) => Instruction.LoadVector(own address, target: value.register)
   }
   mut selected.add(own instruction)
   Some(Unit)
@@ -2144,7 +2165,16 @@ fn move_vector(code: mut encoding.Code, target: encoding.Register, source: encod
         mut code.move_float(target, register)
       }
     }
-    InMemory(memory) => mut code.load_float(meaning.Precision.Double, target, memory)
+    InMemory(memory) => mut code.load_vector(target, memory)
+  }
+}
+
+fn offset_memory(memory: encoding.Memory, bytes: Int32) -> Option[encoding.Memory] {
+  match memory {
+    Based(base, index, displacement) =>
+      Some(encoding.Memory.Based(base, index, displacement: integers.checked_add(displacement, bytes)?))
+    AtSymbol(referent, offset) =>
+      Some(encoding.Memory.AtSymbol(referent: copy referent, offset: integers.checked_add(offset, bytes)?))
   }
 }
 
@@ -2459,9 +2489,128 @@ fn emit_instruction(
       mut code.combine_bits(encoding.Bitwise.ExclusiveOr, target, place_of(target))
       next_flag = flag
     }
+    SetAllVectorBits(target) => {
+      mut code.set_all_bits(target)
+      next_flag = flag
+    }
+    LoadRepeatedVectorConstant(bits, target) => {
+      mut code.load_immediate(encoding.r11, bits)
+      mut code.move_to_float(meaning.Precision.Double, target, place_of(encoding.r11))
+      mut code.unpack_low_quadwords(target, place_of(target))
+      next_flag = invalidate_flag(flag, encoding.r11)
+    }
+    LoadVectorConstant(bits, high, target) => {
+      if bits.low == 0 {
+        mut code.combine_bits(encoding.Bitwise.ExclusiveOr, target, place_of(target))
+      } else {
+        mut code.load_immediate(encoding.r11, bits.low)
+        mut code.move_to_float(meaning.Precision.Double, target, place_of(encoding.r11))
+      }
+      if bits.high == 0 {
+        mut code.combine_bits(encoding.Bitwise.ExclusiveOr, high, place_of(high))
+      } else {
+        mut code.load_immediate(encoding.r11, bits.high)
+        mut code.move_to_float(meaning.Precision.Double, high, place_of(encoding.r11))
+      }
+      mut code.unpack_low_quadwords(target, place_of(high))
+      next_flag = invalidate_flag(flag, encoding.r11)
+    }
+    LoadVector(address, target) => {
+      mut code.load_vector(target, address)
+      next_flag = flag
+    }
     StoreVector(value, address) => {
       mut code.store_vector(address, value)
       next_flag = flag
+    }
+    SplatVectorInteger(lane, source, target) => {
+      match lane {
+        Unsigned8 => {
+          mut code.move_to_float(meaning.Precision.Single, target, place_of(source))
+          mut code.unpack_low_bytes(target, place_of(target))
+          mut code.shuffle_low_words(target, place_of(target), order: 0)
+          mut code.shuffle_double_words(target, place_of(target), order: 0)
+        }
+        Unsigned32 => {
+          mut code.move_to_float(meaning.Precision.Single, target, place_of(source))
+          mut code.shuffle_double_words(target, place_of(target), order: 0)
+        }
+        Unsigned64 => {
+          mut code.move_to_float(meaning.Precision.Double, target, place_of(source))
+          mut code.unpack_low_quadwords(target, place_of(target))
+        }
+      }
+      next_flag = flag
+    }
+    SplatVectorFloat(value) => {
+      mut code.unpack_low_quadwords(value, place_of(value))
+      next_flag = flag
+    }
+    MoveVectorMask(source, target) => {
+      mut code.move_vector_mask(target, source)
+      next_flag = invalidate_flag(flag, target)
+    }
+    InvertVector(value, ones) => {
+      mut code.set_all_bits(ones)
+      mut code.vector_bitwise(encoding.Bitwise.ExclusiveOr, value, place_of(ones))
+      next_flag = flag
+    }
+    VectorAdd(lane, left, right) => {
+      mut code.vector_add(lane, left, place_of(right))
+      next_flag = flag
+    }
+    VectorSubtract(lane, left, right) => {
+      mut code.vector_subtract(lane, left, place_of(right))
+      next_flag = flag
+    }
+    VectorBitwise(operator, left, right) => {
+      mut code.vector_bitwise(operator, left, place_of(right))
+      next_flag = flag
+    }
+    VectorCompareEqual(lane, left, right) => {
+      mut code.vector_compare_equal(lane, left, place_of(right))
+      next_flag = flag
+    }
+    VectorCompareEqual64(left, right, swapped) => {
+      mut code.vector_compare_equal(scalar.VectorLane.Unsigned32, left, place_of(right))
+      mut code.shuffle_double_words(swapped, place_of(left), order: 0xB1)
+      mut code.vector_bitwise(encoding.Bitwise.And, left, place_of(swapped))
+      next_flag = flag
+    }
+    VectorShiftImmediate(direction, precision, value, amount) => {
+      match direction {
+        Left => mut code.shift_lanes_left(precision, value, amount)
+        Right => mut code.shift_lanes_right(precision, value, amount)
+      }
+      next_flag = flag
+    }
+    VectorShift(direction, precision, value, amount, count) => {
+      let mask: Int32 = if precision is Single { 31 } else { 63 }
+      mut code.move_word(encoding.r11, amount)
+      mut code.arithmetic_immediate(encoding.Arithmetic.And, scalar.Width.Bits32, place_of(encoding.r11), mask)
+      mut code.move_to_float(meaning.Precision.Single, count, place_of(encoding.r11))
+      mut code.vector_shift(direction, precision, value, place_of(count))
+    }
+    VectorRotateRightImmediate(precision, value, shifted, right_amount, left_amount) => {
+      mut code.move_float(shifted, value)
+      mut code.shift_lanes_right(precision, value, right_amount)
+      mut code.shift_lanes_left(precision, shifted, left_amount)
+      mut code.vector_bitwise(encoding.Bitwise.Or, value, place_of(shifted))
+      next_flag = flag
+    }
+    VectorRotateRight(precision, value, amount, count, shifted) => {
+      let mask: Int32 = if precision is Single { 31 } else { 63 }
+      let lane_bits: Int32 = if precision is Single { 32 } else { 64 }
+      mut code.move_word(encoding.r11, amount)
+      mut code.arithmetic_immediate(encoding.Arithmetic.And, scalar.Width.Bits32, place_of(encoding.r11), mask)
+      mut code.move_to_float(meaning.Precision.Single, count, place_of(encoding.r11))
+      mut code.move_float(shifted, value)
+      mut code.vector_shift(encoding.VectorShiftDirection.Right, precision, value, place_of(count))
+      mut code.group(encoding.Group.Negate, scalar.Width.Bits32, place_of(encoding.r11))
+      mut code.arithmetic_immediate(encoding.Arithmetic.Add, scalar.Width.Bits32, place_of(encoding.r11), lane_bits)
+      mut code.move_to_float(meaning.Precision.Single, count, place_of(encoding.r11))
+      mut code.vector_shift(encoding.VectorShiftDirection.Left, precision, shifted, place_of(count))
+      mut code.vector_bitwise(encoding.Bitwise.Or, value, place_of(shifted))
     }
     Extend(signedness: Signed, width, source, target) => {
       mut code.sign_extend(width, target, source)
@@ -2646,12 +2795,20 @@ fn emit_move(code: mut encoding.Code, frame: Frame, move: registers.Move) -> Opt
       FloatingPoint => move_vector(mut code, register, source)
     }
     InMemory(memory) => match source, move.class {
-      InMemory(source_memory), _ => {
+      InMemory(source_memory), General => {
         mut code.load(wide, encoding.r11, source_memory)
         mut code.store(wide, memory, encoding.r11)
       }
+      InMemory(source_memory), FloatingPoint => {
+        mut code.load(wide, encoding.r11, source_memory)
+        mut code.store(wide, memory, encoding.r11)
+        let next_source = offset_memory(source_memory, bytes: 8)?
+        let next_target = offset_memory(memory, bytes: 8)?
+        mut code.load(wide, encoding.r11, next_source)
+        mut code.store(wide, next_target, encoding.r11)
+      }
       InRegister(register), General => mut code.store(wide, memory, register)
-      InRegister(register), FloatingPoint => mut code.store_float(meaning.Precision.Double, memory, register)
+      InRegister(register), FloatingPoint => mut code.store_vector(memory, register)
     }
   }
   Some(Unit)
@@ -2961,11 +3118,13 @@ type SlotOffset(bytes: UInt64)
 type Frame(
   slots: List[SlotOffset],
   first_spill: UInt64,
+  spill_slot_bytes: UInt64,
   saved: List[encoding.Register],
   bytes: UInt64,
   has_pointer: Bool,
 )
   invariant bytes <= ssa.greatest_stack_bytes
+  invariant spill_slot_bytes == 8 || spill_slot_bytes == 16
 
 type FrameError = LargerThanStack
 
@@ -3020,15 +3179,17 @@ fn arrange_frame(
     }
     mut offsets.push(SlotOffset(base + offset))
   }
-  let first_spill = align_up(base + placement.bytes, alignment: 8)
+  let has_vector_registers = selection.problem.classes.any(fn(class) { class is FloatingPoint })
+  let spill_slot_bytes: UInt64 = if has_vector_registers { 16 } else { 8 }
+  let first_spill = align_up(base + placement.bytes, alignment: spill_slot_bytes)
   let saved_bytes: UInt64 = if saved.length() % 2 == 1 { 8 } else { 0 }
-  let unaligned_total = first_spill + 8 * proposal.spill_slots
+  let unaligned_total = first_spill + spill_slot_bytes * proposal.spill_slots
   let total = align_up(unaligned_total + saved_bytes, alignment: 16) - saved_bytes
   if total > ssa.greatest_stack_bytes {
     return Err(FrameError.LargerThanStack)
   }
   let has_pointer = needs_frame_pointer(selection.blocks) || total > 0 || !saved.is_empty()
-  Ok(Frame(slots: own offsets, first_spill, own saved, bytes: total, has_pointer))
+  Ok(Frame(slots: own offsets, first_spill, spill_slot_bytes, own saved, bytes: total, has_pointer))
 }
 
 fn enter_frame(frame: Frame) -> Option[encoding.Code] {
@@ -3620,7 +3781,7 @@ fn on_stack(offset: UInt64) -> Option[encoding.Memory] {
 }
 
 fn Frame.spill_memory(self, slot: UInt64) -> Option[encoding.Memory] {
-  on_stack(integers.checked_add(self.first_spill, integers.checked_multiply(slot, 8)?)?)
+  on_stack(integers.checked_add(self.first_spill, integers.checked_multiply(slot, self.spill_slot_bytes)?)?)
 }
 
 fn Frame.place(self, location: registers.Location) -> Result[encoding.Place, LocationError] {
@@ -3828,7 +3989,55 @@ type Instruction[Register, Place, Memory, Tied] =
   | StoreImmediate(width: scalar.Width, value: Int32, address: Memory)
   | StoreFloat(precision: meaning.Precision, value: Register, address: Memory)
   | ClearVector(target: Register)
+  | SetAllVectorBits(target: Register)
+  | LoadRepeatedVectorConstant(bits: UInt64, target: Register)
+  | LoadVectorConstant(bits: meaning.VectorBits, high: Register, target: Register)
+  | LoadVector(address: Memory, target: Register)
   | StoreVector(value: Register, address: Memory)
+  | SplatVectorInteger(
+    lane: scalar.VectorLane.Unsigned8 | scalar.VectorLane.Unsigned32 | scalar.VectorLane.Unsigned64,
+    source: Register,
+    target: Register,
+  )
+  | SplatVectorFloat(value: Tied)
+  | MoveVectorMask(source: Register, target: Register)
+  | InvertVector(value: Tied, ones: Register)
+  | VectorAdd(lane: scalar.VectorLane, left: Tied, right: Register)
+  | VectorSubtract(lane: scalar.VectorLane, left: Tied, right: Register)
+  | VectorBitwise(operator: encoding.Bitwise, left: Tied, right: Register)
+  | VectorCompareEqual(
+    lane: scalar.VectorLane.Unsigned8 | scalar.VectorLane.Unsigned32 | scalar.VectorLane.Float64,
+    left: Tied,
+    right: Register,
+  )
+  | VectorCompareEqual64(left: Tied, right: Register, swapped: Register)
+  | VectorShiftImmediate(
+    direction: encoding.VectorShiftDirection,
+    precision: meaning.Precision,
+    value: Tied,
+    amount: UInt8,
+  )
+  | VectorShift(
+    direction: encoding.VectorShiftDirection,
+    precision: meaning.Precision,
+    value: Tied,
+    amount: Register,
+    count: Register,
+  )
+  | VectorRotateRightImmediate(
+    precision: meaning.Precision,
+    value: Tied,
+    shifted: Register,
+    right_amount: UInt8,
+    left_amount: UInt8,
+  )
+  | VectorRotateRight(
+    precision: meaning.Precision,
+    value: Tied,
+    amount: Register,
+    count: Register,
+    shifted: Register,
+  )
   | Extend(signedness: scalar.Signedness, width: scalar.Width, source: Place, target: Register)
   | Arithmetic(operator: encoding.Arithmetic, width: scalar.Width, left: Tied, right: Source[Place])
   | Add(left: Register, right: Register, target: Register)
@@ -4022,8 +4231,69 @@ fn map_operands[Register, Place, Memory, Tied, Error](
     StoreFloat(precision, value, address) =>
       Instruction.StoreFloat(precision, value: map_register(value, Access.Read)?, address: map_memory(address)?)
     ClearVector(target) => Instruction.ClearVector(target: map_register(target, Access.Written)?)
+    SetAllVectorBits(target) => Instruction.SetAllVectorBits(target: map_register(target, Access.Written)?)
+    LoadRepeatedVectorConstant(bits, target) =>
+      Instruction.LoadRepeatedVectorConstant(bits, target: map_register(target, Access.Written)?)
+    LoadVectorConstant(bits, high, target) => Instruction.LoadVectorConstant(
+      bits,
+      high: map_register(high, Access.WrittenEarly)?,
+      target: map_register(target, Access.Written)?,
+    )
+    LoadVector(address, target) =>
+      Instruction.LoadVector(address: map_memory(address)?, target: map_register(target, Access.Written)?)
     StoreVector(value, address) =>
       Instruction.StoreVector(value: map_register(value, Access.Read)?, address: map_memory(address)?)
+    SplatVectorInteger(lane, source, target) => Instruction.SplatVectorInteger(
+      lane,
+      source: map_register(source, Access.Read)?,
+      target: map_register(target, Access.Written)?,
+    )
+    SplatVectorFloat(value) => Instruction.SplatVectorFloat(value: map_tied(value)?)
+    MoveVectorMask(source, target) => Instruction.MoveVectorMask(
+      source: map_register(source, Access.Read)?,
+      target: map_register(target, Access.Written)?,
+    )
+    InvertVector(value, ones) => Instruction.InvertVector(
+      value: map_tied(value)?,
+      ones: map_register(ones, Access.WrittenEarly)?,
+    )
+    VectorAdd(lane, left, right) =>
+      Instruction.VectorAdd(lane, left: map_tied(left)?, right: map_register(right, Access.Read)?)
+    VectorSubtract(lane, left, right) =>
+      Instruction.VectorSubtract(lane, left: map_tied(left)?, right: map_register(right, Access.Read)?)
+    VectorBitwise(operator, left, right) =>
+      Instruction.VectorBitwise(operator, left: map_tied(left)?, right: map_register(right, Access.Read)?)
+    VectorCompareEqual(lane, left, right) =>
+      Instruction.VectorCompareEqual(lane, left: map_tied(left)?, right: map_register(right, Access.Read)?)
+    VectorCompareEqual64(left, right, swapped) => Instruction.VectorCompareEqual64(
+      left: map_tied(left)?,
+      right: map_register(right, Access.Read)?,
+      swapped: map_register(swapped, Access.WrittenEarly)?,
+    )
+    VectorShiftImmediate(direction, precision, value, amount) =>
+      Instruction.VectorShiftImmediate(direction, precision, value: map_tied(value)?, amount)
+    VectorShift(direction, precision, value, amount, count) => Instruction.VectorShift(
+      direction,
+      precision,
+      value: map_tied(value)?,
+      amount: map_register(amount, Access.Read)?,
+      count: map_register(count, Access.WrittenEarly)?,
+    )
+    VectorRotateRightImmediate(precision, value, shifted, right_amount, left_amount) =>
+      Instruction.VectorRotateRightImmediate(
+        precision,
+        value: map_tied(value)?,
+        shifted: map_register(shifted, Access.WrittenEarly)?,
+        right_amount,
+        left_amount,
+      )
+    VectorRotateRight(precision, value, amount, count, shifted) => Instruction.VectorRotateRight(
+      precision,
+      value: map_tied(value)?,
+      amount: map_register(amount, Access.Read)?,
+      count: map_register(count, Access.WrittenEarly)?,
+      shifted: map_register(shifted, Access.WrittenEarly)?,
+    )
     Extend(signedness, width, source, target) =>
       Instruction.Extend(signedness, width, source: map_place(source)?, target: map_register(target, Access.Written)?)
     Arithmetic(operator, width, left, right) =>
@@ -5433,7 +5703,7 @@ fn load_instruction(
     Pointer => Some(Instruction.Load(width: scalar.Width.Bits64, address: address, target))
     Float32 => Some(Instruction.LoadFloat(precision: meaning.Precision.Single, address: address, target))
     Float64 => Some(Instruction.LoadFloat(precision: meaning.Precision.Double, address: address, target))
-    Vector(..) => None
+    Vector(..) => Some(Instruction.LoadVector(address: address, target))
   }
 }
 
@@ -5475,7 +5745,7 @@ fn select_store(
     Pointer => Instruction.Store(width: scalar.Width.Bits64, value: source, address: own target)
     Float32 => Instruction.StoreFloat(precision: meaning.Precision.Single, value: source, address: own target)
     Float64 => Instruction.StoreFloat(precision: meaning.Precision.Double, value: source, address: own target)
-    Vector(..) => return None
+    Vector(..) => Instruction.StoreVector(value: source, address: own target)
   })
   Some(Unit)
 }
@@ -6212,6 +6482,8 @@ fn plain_address(base: own AddressBase[registers.VirtualRegister]) -> Address[re
 type Rematerialization =
   | Integer(bits: UInt64)
   | FloatZero(precision: meaning.Precision)
+  | VectorZero
+  | VectorAllOnes
   | Address(address: Address[registers.VirtualRegister])
   | ImportAddress(symbol: symbol.Import)
 
@@ -6251,6 +6523,9 @@ fn rematerialize(
       }
     Constant(type: Float32, bits: 0) => Some(Rematerialization.FloatZero(meaning.Precision.Single))
     Constant(type: Float64, bits: 0) => Some(Rematerialization.FloatZero(meaning.Precision.Double))
+    VectorConstant(bits, ..) if bits == meaning.VectorBits.zero() => Some(Rematerialization.VectorZero)
+    VectorConstant(bits, ..) if bits.low == UInt64.maximum && bits.high == UInt64.maximum =>
+      Some(Rematerialization.VectorAllOnes)
     SlotAddress(slot) =>
       Some(Rematerialization.Address(plain_address(AddressBase.SlotBase(slot: slot.index, index: None))))
     SymbolAddress(referent, offset) => match definitions.header.referent(referent) {
@@ -6272,6 +6547,8 @@ fn Rematerialization.load_into(
   match own self {
     Integer(bits) => Instruction.LoadInteger(value: bits, target)
     FloatZero(precision) => Instruction.LoadFloatConstant(precision, bits: 0, target)
+    VectorZero => Instruction.ClearVector(target)
+    VectorAllOnes => Instruction.SetAllVectorBits(target)
     Address(address) => Instruction.LoadAddress(own address, target)
     ImportAddress(symbol) => Instruction.LoadImport(own symbol, target)
   }
@@ -6344,6 +6621,388 @@ fn use_immediate(
   Some(Source.From(own operand))
 }
 
+fn select_vector_constant(
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  bits: meaning.VectorBits,
+  output: registers.VirtualRegister,
+) {
+  if bits == meaning.VectorBits.zero() {
+    mut selected.add(Instruction.ClearVector(target: output))
+  } else if bits.low == UInt64.maximum && bits.high == UInt64.maximum {
+    mut selected.add(Instruction.SetAllVectorBits(target: output))
+  } else if bits.low == bits.high {
+    mut selected.add(Instruction.LoadRepeatedVectorConstant(bits: bits.low, target: output))
+  } else {
+    let high = vector_register(mut uses)
+    mut selected.add(Instruction.LoadVectorConstant(bits, high, target: output))
+  }
+}
+
+fn select_vector_unary(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  operator: meaning.VectorUnary,
+  lane: scalar.VectorLane,
+  operand: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let source = use_value(definitions, mut uses, mut selected, operand)?
+  match operator {
+    Splat => match lane {
+      Unsigned8 => mut selected.add(
+        Instruction.SplatVectorInteger(lane: scalar.VectorLane.Unsigned8, source, target: output),
+      )
+      Unsigned32 => mut selected.add(
+        Instruction.SplatVectorInteger(lane: scalar.VectorLane.Unsigned32, source, target: output),
+      )
+      Unsigned64 => mut selected.add(
+        Instruction.SplatVectorInteger(lane: scalar.VectorLane.Unsigned64, source, target: output),
+      )
+      Float64 => mut selected.add(Instruction.SplatVectorFloat(value: TiedRegisters(input: source, output)))
+    }
+    MoveMask => mut selected.add(Instruction.MoveVectorMask(source, target: output))
+    BitwiseNot => {
+      let ones = vector_register(mut uses)
+      mut selected.add(Instruction.InvertVector(value: TiedRegisters(input: source, output), ones))
+    }
+  }
+  Some(Unit)
+}
+
+fn select_vector_byte_shift_constant(
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  direction: encoding.VectorShiftDirection,
+  left: registers.VirtualRegister,
+  count: UInt64,
+  output: registers.VirtualRegister,
+)
+  requires count < 8
+{
+  if count == 0 {
+    mut selected.add(copy_register(registers.RegisterClass.FloatingPoint, left, output))
+    return
+  }
+  let mask_byte: UInt64 = match direction {
+    Left => (0xFF << count) & 0xFF
+    Right => 0xFF >> count
+  }
+  let mask_bits = integers.wrapping_multiply(mask_byte, 0x0101_0101_0101_0101)
+  let mask_vector = vector_register(mut uses)
+  mut selected.add(Instruction.LoadRepeatedVectorConstant(bits: mask_bits, target: mask_vector))
+  let shifted = vector_register(mut uses)
+  let amount = integers.from_integer[UInt8, UInt64](count)
+  mut selected.add(
+    Instruction.VectorShiftImmediate(
+      direction,
+      precision: meaning.Precision.Double,
+      value: TiedRegisters(input: left, output: shifted),
+      amount,
+    ),
+  )
+  mut selected.add(
+    Instruction.VectorBitwise(
+      operator: encoding.Bitwise.And,
+      left: TiedRegisters(input: shifted, output),
+      right: mask_vector,
+    ),
+  )
+}
+
+fn select_vector_byte_shift(
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  direction: encoding.VectorShiftDirection,
+  left: registers.VirtualRegister,
+  amount: registers.VirtualRegister,
+  output: registers.VirtualRegister,
+) {
+  let masked_amount = general_register(mut uses)
+  mut selected.add(
+    Instruction.Arithmetic(
+      operator: encoding.Arithmetic.And,
+      width: scalar.Width.Bits32,
+      left: TiedRegisters(input: amount, output: masked_amount),
+      right: Source.Immediate(7),
+    ),
+  )
+  let mask_initial = load_integer(mut uses, mut selected, bits: 0xFF)
+  let mask_shifted = general_register(mut uses)
+  let shift_operator = match direction {
+    Left => encoding.Shift.ShiftLeft
+    Right => encoding.Shift.ShiftRight
+  }
+  mut selected.add_pinned(
+    Instruction.Shift(
+      operator: shift_operator,
+      width: scalar.Width.Bits32,
+      value: TiedRegisters(input: mask_initial, output: mask_shifted),
+    ),
+    pinned: [reads_from(masked_amount, general(1))],
+    clobbers: [],
+  )
+  let mask_vector = vector_register(mut uses)
+  mut selected.add(
+    Instruction.SplatVectorInteger(lane: scalar.VectorLane.Unsigned8, source: mask_shifted, target: mask_vector),
+  )
+  let shifted = vector_register(mut uses)
+  let count = vector_register(mut uses)
+  mut selected.add(
+    Instruction.VectorShift(
+      direction,
+      precision: meaning.Precision.Double,
+      value: TiedRegisters(input: left, output: shifted),
+      amount: masked_amount,
+      count,
+    ),
+  )
+  mut selected.add(
+    Instruction.VectorBitwise(
+      operator: encoding.Bitwise.And,
+      left: TiedRegisters(input: shifted, output),
+      right: mask_vector,
+    ),
+  )
+}
+
+fn select_vector_shift_or_rotate(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  operator: meaning.VectorBinary.ShiftLeft | meaning.VectorBinary.ShiftRight | meaning.VectorBinary.RotateRight,
+  lane: scalar.VectorLane,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let first = use_value(definitions, mut uses, mut selected, left)?
+  if lane is Unsigned8 {
+    if definitions.constant(right) is Some(bits) {
+      let count = bits % 8
+      match operator {
+        ShiftLeft =>
+          select_vector_byte_shift_constant(mut uses, mut selected, encoding.VectorShiftDirection.Left, first, count, output)
+        ShiftRight =>
+          select_vector_byte_shift_constant(mut uses, mut selected, encoding.VectorShiftDirection.Right, first, count, output)
+        RotateRight => {
+          if count == 0 {
+            mut selected.add(copy_register(registers.RegisterClass.FloatingPoint, first, output))
+          } else {
+            let right_part = vector_register(mut uses)
+            let left_part = vector_register(mut uses)
+            select_vector_byte_shift_constant(
+              mut uses,
+              mut selected,
+              encoding.VectorShiftDirection.Right,
+              first,
+              count,
+              right_part,
+            )
+            select_vector_byte_shift_constant(
+              mut uses,
+              mut selected,
+              encoding.VectorShiftDirection.Left,
+              first,
+              8 - count,
+              left_part,
+            )
+            mut selected.add(
+              Instruction.VectorBitwise(
+                operator: encoding.Bitwise.Or,
+                left: TiedRegisters(input: right_part, output),
+                right: left_part,
+              ),
+            )
+          }
+        }
+      }
+      return Some(Unit)
+    }
+    let amount = use_value(definitions, mut uses, mut selected, right)?
+    match operator {
+      ShiftLeft => select_vector_byte_shift(mut uses, mut selected, encoding.VectorShiftDirection.Left, first, amount, output)
+      ShiftRight =>
+        select_vector_byte_shift(mut uses, mut selected, encoding.VectorShiftDirection.Right, first, amount, output)
+      RotateRight => {
+        let right_part = vector_register(mut uses)
+        let inverse_amount = general_register(mut uses)
+        let left_part = vector_register(mut uses)
+        select_vector_byte_shift(mut uses, mut selected, encoding.VectorShiftDirection.Right, first, amount, right_part)
+        mut selected.add(
+          Instruction.Transform(
+            operator: encoding.Group.Negate,
+            width: scalar.Width.Bits32,
+            value: TiedRegisters(input: amount, output: inverse_amount),
+          ),
+        )
+        select_vector_byte_shift(
+          mut uses,
+          mut selected,
+          encoding.VectorShiftDirection.Left,
+          first,
+          inverse_amount,
+          left_part,
+        )
+        mut selected.add(
+          Instruction.VectorBitwise(
+            operator: encoding.Bitwise.Or,
+            left: TiedRegisters(input: right_part, output),
+            right: left_part,
+          ),
+        )
+      }
+    }
+    return Some(Unit)
+  }
+  let precision = if lane is Unsigned32 { meaning.Precision.Single } else { meaning.Precision.Double }
+  let lane_bits: UInt64 = if precision is Single { 32 } else { 64 }
+  if definitions.constant(right) is Some(bits) {
+    let count = bits % lane_bits
+    if count == 0 {
+      mut selected.add(copy_register(registers.RegisterClass.FloatingPoint, first, output))
+      return Some(Unit)
+    }
+    let count_byte = integers.from_integer[UInt8, UInt64](count)
+    match operator {
+      ShiftLeft => mut selected.add(
+        Instruction.VectorShiftImmediate(
+          direction: encoding.VectorShiftDirection.Left,
+          precision,
+          value: TiedRegisters(input: first, output),
+          amount: count_byte,
+        ),
+      )
+      ShiftRight => mut selected.add(
+        Instruction.VectorShiftImmediate(
+          direction: encoding.VectorShiftDirection.Right,
+          precision,
+          value: TiedRegisters(input: first, output),
+          amount: count_byte,
+        ),
+      )
+      RotateRight => {
+        let shifted = vector_register(mut uses)
+        let left_amount = integers.from_integer[UInt8, UInt64](lane_bits - count)
+        mut selected.add(
+          Instruction.VectorRotateRightImmediate(
+            precision,
+            value: TiedRegisters(input: first, output),
+            shifted,
+            right_amount: count_byte,
+            left_amount,
+          ),
+        )
+      }
+    }
+    return Some(Unit)
+  }
+  let amount = use_value(definitions, mut uses, mut selected, right)?
+  let count = vector_register(mut uses)
+  match operator {
+    ShiftLeft => mut selected.add(
+      Instruction.VectorShift(
+        direction: encoding.VectorShiftDirection.Left,
+        precision,
+        value: TiedRegisters(input: first, output),
+        amount,
+        count,
+      ),
+    )
+    ShiftRight => mut selected.add(
+      Instruction.VectorShift(
+        direction: encoding.VectorShiftDirection.Right,
+        precision,
+        value: TiedRegisters(input: first, output),
+        amount,
+        count,
+      ),
+    )
+    RotateRight => {
+      let shifted = vector_register(mut uses)
+      mut selected.add(
+        Instruction.VectorRotateRight(precision, value: TiedRegisters(input: first, output), amount, count, shifted),
+      )
+    }
+  }
+  Some(Unit)
+}
+
+fn select_vector_binary(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  operator: meaning.VectorBinary,
+  lane: scalar.VectorLane,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  match operator {
+    ShiftLeft => select_vector_shift_or_rotate(
+      definitions,
+      mut uses,
+      mut selected,
+      meaning.VectorBinary.ShiftLeft,
+      lane,
+      left,
+      right,
+      output,
+    )
+    ShiftRight => select_vector_shift_or_rotate(
+      definitions,
+      mut uses,
+      mut selected,
+      meaning.VectorBinary.ShiftRight,
+      lane,
+      left,
+      right,
+      output,
+    )
+    RotateRight => select_vector_shift_or_rotate(
+      definitions,
+      mut uses,
+      mut selected,
+      meaning.VectorBinary.RotateRight,
+      lane,
+      left,
+      right,
+      output,
+    )
+    Add | Subtract | And | Or | ExclusiveOr | CompareEqual => {
+      let first = use_value(definitions, mut uses, mut selected, left)?
+      let second = use_value(definitions, mut uses, mut selected, right)?
+      let tied = TiedRegisters(input: first, output)
+      match operator {
+        Add => mut selected.add(Instruction.VectorAdd(lane, left: tied, right: second))
+        Subtract => mut selected.add(Instruction.VectorSubtract(lane, left: tied, right: second))
+        And => mut selected.add(Instruction.VectorBitwise(operator: encoding.Bitwise.And, left: tied, right: second))
+        Or => mut selected.add(Instruction.VectorBitwise(operator: encoding.Bitwise.Or, left: tied, right: second))
+        ExclusiveOr =>
+          mut selected.add(Instruction.VectorBitwise(operator: encoding.Bitwise.ExclusiveOr, left: tied, right: second))
+        CompareEqual => match lane {
+          Unsigned8 => mut selected.add(
+            Instruction.VectorCompareEqual(lane: scalar.VectorLane.Unsigned8, left: tied, right: second),
+          )
+          Unsigned32 => mut selected.add(
+            Instruction.VectorCompareEqual(lane: scalar.VectorLane.Unsigned32, left: tied, right: second),
+          )
+          Float64 => mut selected.add(
+            Instruction.VectorCompareEqual(lane: scalar.VectorLane.Float64, left: tied, right: second),
+          )
+          Unsigned64 => {
+            let swapped = vector_register(mut uses)
+            mut selected.add(Instruction.VectorCompareEqual64(left: tied, right: second, swapped))
+          }
+        }
+        ShiftLeft | ShiftRight | RotateRight => unreachable
+      }
+      Some(Unit)
+    }
+  }
+}
+
 fn select_value(
   definitions: Definitions,
   uses: mut Uses,
@@ -6407,7 +7066,12 @@ fn select_value(
       select_choice(definitions, mut uses, mut selected, type, condition, yes, no, output)?
     ElementAddress(base, index, stride, offset) =>
       select_element_address(definitions, mut uses, mut selected, address: value, base, index, stride, offset, output)?
-    Constant(type: Vector(..), ..) | VectorConstant(..) | VectorUnary(..) | VectorBinary(..) => return None
+    VectorConstant(bits, ..) => select_vector_constant(mut uses, mut selected, bits, output)
+    VectorUnary(operator, lane, value: operand, ..) =>
+      select_vector_unary(definitions, mut uses, mut selected, operator, lane, operand, output)?
+    VectorBinary(operator, lane, left, right, ..) =>
+      select_vector_binary(definitions, mut uses, mut selected, operator, lane, left, right, output)?
+    Constant(type: Vector(..), ..) => return None
   }
   Some(Unit)
 }
