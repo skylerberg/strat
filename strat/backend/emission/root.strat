@@ -469,6 +469,26 @@ public fn Body.callees(self) -> List[symbol.Symbol] {
   own callees
 }
 
+public fn Body.references(self) -> List[symbol.Symbol] {
+  var references: List[symbol.Symbol] = []
+  var seen: Set[symbol.Symbol] = []
+  for index in 0..self.names.header.functions.length() {
+    if self.names.header.functions.at(index) is Defined(symbol, ..) && mut seen.insert_new(symbol) {
+      mut references.push(symbol)
+    }
+  }
+  for value in self.values {
+    if value is Computed(SymbolAddress(referent, ..))
+      && referent.index < self.names.header.referents.length()
+      && self.names.header.referent(referent) is Defined(symbol)
+      && mut seen.insert_new(symbol)
+    {
+      mut references.push(symbol)
+    }
+  }
+  own references
+}
+
 fn is_slot_location(places: collections.Interner[ssa.Place], location: Location) -> Bool
   requires location.is_named(places.length())
 {
@@ -3521,7 +3541,13 @@ type Plan(blocks: List[PlannedBlock], written: List[ssa.BlockId], total_blocks: 
   invariant forall i in 1..written.length() => 1 <= written[i].index && written[i].index < total_blocks
   invariant forall i in 0..blocks.length() => ending_targets_blocks(blocks[i].ending, blocks.length())
 
-public type CallSite(constant_arguments: UInt64, slot_address_arguments: UInt64)
+public type CallHotness = Cold | Normal | Loop
+
+public type CallSite(
+  constant_arguments: UInt64,
+  slot_address_arguments: UInt64,
+  hotness: CallHotness,
+)
 
 fn is_constant_value(values: List[Value], value: ssa.ValueId) -> Bool {
   values.get(value.index) is Some(Computed(Constant(..)))
@@ -3537,7 +3563,7 @@ fn is_slot_address(values: List[Value], value: ssa.ValueId) -> Bool
   }
 }
 
-fn summarize_call_site(values: List[Value], arguments: List[Argument]) -> CallSite {
+fn summarize_call_site(values: List[Value], arguments: List[Argument], hotness: CallHotness) -> CallSite {
   var constant_arguments: UInt64 = 0
   var slot_address_arguments: UInt64 = 0
   for argument in arguments
@@ -3551,13 +3577,83 @@ fn summarize_call_site(values: List[Value], arguments: List[Argument]) -> CallSi
       slot_address_arguments += 1
     }
   }
-  CallSite(constant_arguments, slot_address_arguments)
+  CallSite(constant_arguments, slot_address_arguments, hotness)
+}
+
+fn list_ending_targets(ending: Ending) -> List[UInt64] {
+  match ending {
+    Jump(target, ..) => [target.index]
+    Branch(yes, no, ..) => [yes.index, no.index]
+    Switch(cases, otherwise, ..) => {
+      var targets: List[UInt64] = List.with_capacity(cases.length() + 1)
+      mut targets.push(otherwise.index)
+      for case in cases {
+        mut targets.push(case.target.index)
+      }
+      own targets
+    }
+    Return(_) | Unreachable => []
+  }
+}
+
+fn compute_block_hotness(blocks: List[Block]) -> List[CallHotness]
+  ensures result.length() == blocks.length()
+{
+  let count = blocks.length()
+  var is_cold: List[Bool] = List.filled(false, count)
+  var is_loop: List[Bool] = List.filled(false, count)
+  for index in 0..count
+    invariant is_cold.length() == count
+  {
+    if blocks[index].ending is Unreachable {
+      is_cold[index] = true
+    }
+  }
+  var reverse_index = count
+  while reverse_index > 0
+    invariant reverse_index <= count
+    invariant is_cold.length() == count
+    invariant is_loop.length() == count
+    decreases reverse_index
+  {
+    reverse_index -= 1
+    let targets = list_ending_targets(blocks[reverse_index].ending)
+    if !targets.is_empty() && targets.all(fn(target) { target > reverse_index && target < count && is_cold[target] }) {
+      is_cold[reverse_index] = true
+    }
+    for target in targets
+      invariant is_loop.length() == count
+    {
+      if target <= reverse_index && target < count {
+        for member in target..reverse_index + 1
+          invariant is_loop.length() == count
+        {
+          is_loop[member] = true
+        }
+      }
+    }
+  }
+  var hotness: List[CallHotness] = List.with_capacity(count)
+  for index in 0..count
+    invariant hotness.length() == index
+  {
+    let rank = if is_cold[index] {
+      CallHotness.Cold
+    } else if is_loop[index] {
+      CallHotness.Loop
+    } else {
+      CallHotness.Normal
+    }
+    mut hotness.push(rank)
+  }
+  own hotness
 }
 
 fn plan_step(
   names: Names,
   values: List[Value],
   step: own Step,
+  hotness: CallHotness,
   offers: Map[symbol.Symbol, view Body],
   accepts: (fn(Body, CallSite) -> Bool uses generic Granted modifies captures),
   offset: mut UInt64,
@@ -3576,7 +3672,7 @@ fn plan_step(
   let Call(arguments, ..) = step else {
     return PlannedStep.Retained(own step)
   }
-  let call_site = summarize_call_site(values, arguments)
+  let call_site = summarize_call_site(values, arguments, hotness)
   if !accepts(offered, call_site) {
     return PlannedStep.Retained(own step)
   }
@@ -3598,6 +3694,7 @@ fn plan_block(
   names: Names,
   values: List[Value],
   block: own Block,
+  hotness: CallHotness,
   offers: Map[symbol.Symbol, view Body],
   accepts: (fn(Body, CallSite) -> Bool uses generic Granted modifies captures),
   offset: mut UInt64,
@@ -3620,7 +3717,7 @@ fn plan_block(
     invariant forall i in 0..steps.length() => is_planned_in(names, steps[i], total)
   {
     proof let before = total
-    let planned = plan_step(names, values, own step, offers, accepts, mut offset, mut total)
+    let planned = plan_step(names, values, own step, hotness, offers, accepts, mut offset, mut total)
     proof {
       assert forall i in 0..steps.length() =>
         {
@@ -3655,6 +3752,7 @@ fn plan_blocks(
   ensures forall i in 0..result.blocks.length() => block_is_planned_in(names, result.blocks[i], result.total_blocks)
 {
   let count = blocks.length()
+  let hotness = compute_block_hotness(blocks)
   var total = count
   var extra: UInt64 = 0
   var written: List[ssa.BlockId] = List.with_capacity(count)
@@ -3673,7 +3771,16 @@ fn plan_blocks(
     var offset = index + extra
     mut written.push(ssa.BlockId(offset))
     proof let before = total
-    let planned_block = plan_block(names, values, own block, offers, accepts, mut offset, mut total)
+    let planned_block = plan_block(
+      names,
+      values,
+      own block,
+      hotness[index],
+      offers,
+      accepts,
+      mut offset,
+      mut total,
+    )
     extra = total - count
     proof {
       assert forall i in 0..planned.length() =>
