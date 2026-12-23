@@ -157,12 +157,18 @@ produces `Box[UInt8]` and selecting `value` produces `UInt8`. Recording
 these results saves consumers from repeating field substitution. The
 root or preceding projection already supplies each input type.
 
-Does an ordinary field selection need a copy of the field name?
-The input type identifies the declaration. The variant index when
-applicable and the field index identify the field. Preserve the source
-origin for diagnostics. [Reflection during specialization](specialization/root.strat)
-uses names when expanding members. It already has the field declaration
-or tuple index when constructing each reflected member.
+An ordinary field projection stores the variant index when applicable,
+the field index, the result type and the source origin. The input type
+identifies the declaration. Keep the field name on its declaration.
+[Reflection during specialization](specialization/root.strat) can read
+the name while enumerating declared fields or use the tuple index for
+an anonymous element.
+
+For `items[i].value`, the selector `value` and the full expression have
+different source ranges. Can the projection carry the selector origin
+while the enclosing expression carries the full origin? Check nested
+paths and record updates where an intermediate selection may have no
+separate expression node.
 
 ### Indexed assignment
 
