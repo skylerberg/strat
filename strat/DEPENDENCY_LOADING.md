@@ -57,7 +57,7 @@ tasks requires supplying a file table to the constraint solver.
 
 ## Core as typed Strat
 
-[Core types](CORE.md) describes the proposed representation and the facts preserved at each use.
+The [Core design](CORE.md) and [syntax](CORE_SYNTAX.md) specify the facts preserved at each use.
 
 A reader of Core should recognize the language construct and see the
 decisions needed to understand it. Keep resolved names, types, implicit
@@ -89,8 +89,8 @@ locate diagnostics. The construct itself must explain its semantics.
 
 - For indexing, preserve the receiver, index, evaluation order, access
   mode and selected operation. A mutable access and an indexed assignment
-  can select different methods. Record the instantiation, effects and
-  borrow sources of the selected operation just as for an explicit call.
+  can select different methods. Record the instantiation and effects of the selected operation.
+  Derive borrow sources in MIR as for an explicit call.
 - For a cursor loop, distinguish an existing cursor from a collection
   that needs cursor construction. Preserve the selected operations and
   element binding. An implicit access performed by iteration must remain

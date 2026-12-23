@@ -1,7 +1,8 @@
 # Core as typed Strat
 
-This proposal starts with types. The [frontend design](DEPENDENCY_LOADING.md)
-describes inference, dependency loading and the boundary with lowering.
+Skyler and Codex developed this design together. The [Core syntax](CORE_SYNTAX.md)
+collects the agreed representations and marks the remaining decisions.
+The [frontend design](DEPENDENCY_LOADING.md) covers inference and loading.
 
 A stored definition and its referenced declarations must explain every
 decision the frontend made. Loading a definition must preserve its
@@ -476,6 +477,21 @@ invariant. Adding an invariant must invalidate the specialization.
 Use the same operation for implicit call edges and lowering. Check
 both initializer forms against a clean build after an invariant edit.
 
+### Reflective iteration
+
+Represent `ForVariants` and `ForFields` as statements. Each runs a block.
+A reflective initializer supplies one expression for each field of a
+checked construction. Share `FieldIteration` between the statement and
+initializer. It binds the field and its type parameter, records the
+enclosing variant when applicable and owns the loop clauses. The
+enclosing statement or construction supplies the subject type.
+
+[Specialization](specialization/root.strat) enumerates the same fields
+in declaration order for both forms. Preserve early exits from each
+initializer and the clauses used to prove progress in the
+[binary decoder](../standard/binary.strat). Remove `MemberAction` and
+the expression statement around `ForMembers`.
+
 ### Structural operations
 
 [Structural operations](../GUIDE.md) have language-defined semantics
@@ -826,7 +842,7 @@ For example, [`Counter.reset`](../integration-tests/inference/methods/private_mu
 has type `fn(mut Counter)`. Preserve receiver references when translating
 effect clauses to positions in that type.
 
-Propose lexical scope for type parameters. In
+Use lexical scope for type parameters. In
 [`List[Element].zip[Other]`](../standard/list.strat), the type declaration
 owns `Element` and the method owns `Other`. The method refers to the
 type's parameter by declaration identity and position. A different
@@ -848,7 +864,7 @@ a concatenated parameter list or an `owner_arity` split.
 
 ### Capabilities and implementations
 
-Prefer a flat [Core program](core/program.strat). Keep the nesting in
+Use a flat [Core program](core/program.strat). Keep the nesting in
 [syntax](syntax/root.strat) and express ownership in Core with references
 between definitions. Each of the following has its own `DefinitionId`.
 
