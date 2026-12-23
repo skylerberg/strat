@@ -321,7 +321,7 @@ public fn check_batch(
     mut selections.insert(id, own body.selected)
   }
   var program = core.Program.empty()
-  var bodies: List[(Target, core.Contract, Option[core.Block])] = []
+  var bodies: List[(Target, core.Contract, List[(UInt64, core.CallbackContract)], Option[core.Block])] = []
   for id, outcome in prepared {
     if !(id is Function(_) | Operation(_) | Theorem(_) | ImplementationMethod(_) | Helper(_)) { continue }
     match outcome {
@@ -331,8 +331,11 @@ public fn check_batch(
           return CheckedBatch(program: Err([CheckFailure(id, reason: Failure.MissingInput)]), selections: [:])
         }
         var body = Body(next_node: 0, owner: id, part: resolve.DefinitionPart.Contract, own selected, locals: locals.Locals.empty())
-        match check_block(callees, mut inputs, function, mut body) {
-          Ok((contract, block)) => mut bodies.push((id, own contract, own block))
+        let Some(definition) = files.find_definition(id) else {
+          return CheckedBatch(program: Err([CheckFailure(id, reason: Failure.MissingInput)]), own selections)
+        }
+        match check_block(callees, mut inputs, function, definition.syntax, mut body) {
+          Ok((contract, callbacks, block)) => mut bodies.push((id, own contract, own callbacks, own block))
           Err(MissingInput) => return CheckedBatch(program: Err([CheckFailure(id, reason: Failure.MissingInput)]), own selections)
           Err(reason) => mut failures.push(CheckFailure(id, own reason))
         }
@@ -362,11 +365,11 @@ public fn check_batch(
   if !failures.is_empty() { return CheckedBatch(program: Err(own failures), own selections) }
   program.types = own current
   program.implementations = own implementations
-  for id, contract, body in own bodies {
+  for id, contract, callbacks, body in own bodies {
     let Some(Ok(function)) = mut prepared.take(id) else {
       return CheckedBatch(program: Err([CheckFailure(id, reason: Failure.MissingInput)]), own selections)
     }
-    match complete_callable(id, own function, own contract, own body) {
+    match complete_callable(id, own function, own contract, own callbacks, own body) {
       Ok(item) => mut program.insert(own item)
       Err(reason) => mut failures.push(CheckFailure(id, own reason))
     }
@@ -601,10 +604,20 @@ fn prepare_callable(
 
 fn complete_callable(
   id: Target,
-  function: own PendingCallable,
+  pending: own PendingCallable,
   contract: own core.Contract,
+  callbacks: own List[(UInt64, core.CallbackContract)],
   body: own Option[core.Block],
-) -> Result[core.Definition, Failure] {
+) -> Result[core.Definition, Failure]
+  uses Panic
+{
+  var function = own pending
+  for position, callback in own callbacks {
+    if position >= function.parameters.length() || !(function.parameters[position].type.type is Function(_)) {
+      return Err(Failure.MissingInput)
+    }
+    function.parameters[position].callback = Some(own callback)
+  }
   let id: identity.DefinitionId = id
   let header = function.declaration.header
   let container = function.declaration.container
@@ -777,8 +790,9 @@ fn check_block(
   callees: Callees,
   cache: mut Inputs,
   function: PendingCallable,
+  definition: syntax.Definition,
   body: mut Body,
-) -> Result[(core.Contract, Option[core.Block]), Failure]
+) -> Result[(core.Contract, List[(UInt64, core.CallbackContract)], Option[core.Block]), Failure]
   uses Panic, RunForever, CoreInput
 {
   if function.receiver is Some(receiver) {
@@ -804,13 +818,37 @@ fn check_block(
     bounds, module: function.declaration.header.module, resolved: function.resolved, owner: function.owner, receiver, result: expected,
     phase: if function.phase.is_proof() { Phase.Proof } else { Phase.Runtime },
   )
-  let contract = infer_contract(callees, mut cache, scope, function.clauses, mut body)?
+  var contract = infer_contract(callees, mut cache, scope, function.clauses, mut body)?
+  let (parameters, output): (view List[syntax.Node[syntax.Parameter]], Option[view syntax.Node[syntax.TypeExpression]]) = match definition {
+    Theorem(parameters, ..) => (parameters, None)
+    Function(definition: (signature, ..), ..) | MethodDeclaration(signature, ..) => {
+      let result: Option[view syntax.Node[syntax.TypeExpression]] = match signature.output {
+        Some(annotation) => Some(annotation)
+        None => None
+      }
+      (signature.parameters, result)
+    }
+    _ => return Err(Failure.MissingInput)
+  }
+  var callbacks: List[(UInt64, core.CallbackContract)] = []
+  let offset: UInt64 = if receiver is Some(_) { 1 } else { 0 }
+  if parameters.length() < offset { return Err(Failure.MissingInput) }
+  for position, written in parameters[offset..].enumerate() {
+    if written.syntax is NamedParameter(type: annotation, ..) && annotation.syntax is FunctionType(_) {
+      let Some(formal) = function.parameters.get(position) else { return Err(Failure.MissingInput) }
+      let callback = contracts.callback(callees, mut cache, scope, annotation, formal.type.type, mut body)?
+      if own callback is Some(contract) { mut callbacks.push((position, own contract)) }
+    }
+  }
+  if output is Some(annotation) {
+    contract.returned_callback = contracts.callback(callees, mut cache, scope, annotation, function.result, mut body)?
+  }
   body.part = resolve.DefinitionPart.Body
   let block = match function.body {
     Some(block) => Some(infer_block(callees, mut cache, scope, block, Some(expected), mut body)?)
     None => None
   }
-  Ok((own contract, own block))
+  Ok((own contract, own callbacks, own block))
 }
 
 internal fn unit_type() -> types.Type {
@@ -821,9 +859,12 @@ internal fn bool_type() -> types.Type {
   types.Type.Primitive(primitive: language.Primitive.Bool)
 }
 
-internal fn block_type(block: core.Block) -> types.Type {
+internal fn block_type(block: core.Block) -> types.Type
+  uses RunForever
+{
   match block.value {
     Some(expression) => copy expression.type
+    None if block.statements.last() is Some(last) && loops.diverges(last) => types.Type.Never
     None => unit_type()
   }
 }
@@ -869,14 +910,15 @@ internal fn infer_block(
     }
     mut statements.push(infer_statement(callees, mut cache, scope, statement, mut body)?)
   }
-  if expected is Some(output) && !(output is Primitive(Unit)) {
+  let result = core.Block(own statements, value: None)
+  if expected is Some(output) && !(output is Primitive(Unit)) && !(block_type(result) is Never) {
     let diagnostic = match block.syntax.statements.last() {
       Some(statement) => inference.InferenceDiagnostic.LastStatementWithoutValue(statement: statement.id, output: copy output)
       None => inference.InferenceDiagnostic.BodyEndsWithoutValue(body: block.id, output: copy output)
     }
     return Err(Failure.Rejected(own diagnostic))
   }
-  Ok(core.Block(own statements, value: None))
+  Ok(own result)
 }
 
 internal fn body_annotation(
@@ -1654,6 +1696,9 @@ fn infer_call(
     && target is Old | Identical | Final | SpecificationFunction(_)
   {
     return contracts.call(callees, mut cache, scope, target, arguments, origin, expected, mut body)
+  }
+  if callee.syntax is Member(base, name) && name.syntax.text == "ensures" {
+    return contracts.callback_ensures(callees, mut cache, scope, base, arguments, origin, mut body)
   }
   if callee.syntax is Member(base, name) && reflection.binding(resolved, base) is Some(binding) {
     if explicit is Some(_) { return Err(reflection.invalid(origin, "reflection operations have no type arguments")) }
