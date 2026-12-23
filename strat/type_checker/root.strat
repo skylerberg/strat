@@ -11,6 +11,7 @@ use syntax
 use type_checker.assertions
 use type_checker.constraints
 use type_checker.contracts
+use type_checker.fields
 use type_checker.generics
 use type_checker.inference_diagnostics as inference
 use type_checker.integers
@@ -996,6 +997,12 @@ fn infer_statement(
         None => None
       }
       let input = infer_expression(callees, mut cache, scope.in_phase(is_proof), value, expected, mut body)?
+      let direct_borrow = annotation is None && !is_var && pattern.syntax is Binding(_)
+        && input.type is View(inner) && input.kind is Read(place) && place.value_type() == inner
+      let input = if direct_borrow {
+        let source = copy source_type(input)
+        own input with (type: own source)
+      } else { own input }
       let matched = patterns.matched_type(input)
       let bound: view types.Type = match expected {
         Some(type) if !is_var && input.kind is Read(place) && place.value_type() == type => matched
@@ -1019,7 +1026,7 @@ fn infer_statement(
         Some(node) => core.TypeAnnotation.Explicit(origin: core.Origin.Written(node: node.id))
         None => core.TypeAnnotation.Inferred
       }
-      let mode = if input.kind is BorrowMut(_) { language.Mode.Mut } else if bound is View(_) {
+      let mode = if input.kind is BorrowMut(_) { language.Mode.Mut } else if direct_borrow || bound is View(_) {
         language.Mode.Read
       } else {
         language.Mode.Own
@@ -1171,6 +1178,20 @@ internal fn read_local(
   let type = normalize(available, bounds, type)
   let site = core.Origin.Written(node: origin)
   let root = core.Root.Local(local, type: copy type, origin: site)
+  read_root(available, bounds, own root, type, origin, mut body)
+}
+
+fn read_root(
+  available: view records.Records,
+  bounds: type_properties.Bounds,
+  root: own core.Root,
+  type: types.Type,
+  origin: source.NodeId,
+  body: mut Body,
+) -> core.Expression
+  uses Panic
+{
+  let site = core.Origin.Written(node: origin)
   var projections: List[core.Projection] = []
   if type is Mut(inner) {
     mut projections.push(core.Projection(origin: site, result: copy inner, kind: core.ProjectionKind.Deref))
@@ -1255,10 +1276,14 @@ fn infer_value(
       return Ok(read_place(callees.records(cache), scope.bounds, type, core.Place(own root, projections: []), value.id, mut body))
     }
     if target is Some(ResultValue) {
-      return Ok(core.Expression(
-        node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id), type: copy types.strip_mut(scope.result),
+      let result = core.Expression(
+        node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id), type: copy scope.result,
         kind: core.ExpressionKind.Specification(term: core.Term.Result),
-      ))
+      )
+      if scope.result is Mut(_) {
+        return Ok(read_root(callees.records(cache), scope.bounds, core.Root.Temporary(own result), scope.result, value.id, mut body))
+      }
+      return Ok(own result)
     }
   }
   if value.syntax is Member(base, name) {
@@ -1282,6 +1307,7 @@ fn infer_value(
   }
   match value.syntax {
     Reflect(..) => reflection.infer(callees, mut cache, scope, value.syntax, value.id, expected, mut body)
+    With(base, updates) => fields.update(callees, mut cache, scope, base, updates, value.id, expected, mut body)
     Construct(..) => reflection.construct(callees, mut cache, scope, value.syntax, value.id, mut body)
     Break | Continue if body.locals.reflection.structural_loop =>
       Err(reflection.invalid(value.id, "structural iteration does not support break or continue"))
@@ -1533,37 +1559,7 @@ fn read_field(
 ) -> Result[core.Expression, Failure]
   uses Panic, RunForever, CoreInput
 {
-  let subject = refinements.underlying(callees, mut cache, types.strip_wrappers(source_type(base)), name.id, mut body)?
-  let Named(applied) | Variants(applied, ..) = subject else {
-    return Err(Failure.Rejected([inference.InferenceDiagnostic.UnknownField(
-      origin: name.id, base: copy base.type, name: copy name.syntax.text,
-    )]))
-  }
-  mut body.select(applied.definition)
-  let Some(record) = callees.records(cache).find(applied.definition) else { return Err(Failure.MissingInput) }
-  if record.header.visibility is PublicOpaque && record.header.module.package != scope.module.package {
-    return Err(Failure.Rejected([inference.InferenceDiagnostic.OpaqueFieldRead(origin: name.id, type_value: copy base.type)]))
-  }
-  let variant = subject.singleton_variant()
-  let Some(fields) = type_properties.fields_for(record.shape, variant) else {
-    return Err(Failure.Rejected([inference.InferenceDiagnostic.UnknownField(
-      origin: name.id, base: copy base.type, name: copy name.syntax.text,
-    )]))
-  }
-  let Some(index) = fields.find_index(fn(field) { field.name == name.syntax.text }) else {
-    return Err(Failure.Rejected([inference.InferenceDiagnostic.UnknownField(
-      origin: name.id, base: copy base.type, name: copy name.syntax.text,
-    )]))
-  }
-  let field = fields[index]
-  if field.is_proof && !(scope.phase is Proof) {
-    return Err(Failure.Rejected([inference.InferenceDiagnostic.ProofOnlyValueInCode(
-      origin: name.id, kind: inference.ProofOnlyValue.ProofField(name: copy field.name),
-    )]))
-  }
-  let projected = types.substitute(applied.substitution(), field.type)
-  callees.require_types(mut cache, projected, name.id, mut body)?
-  let result = normalize(callees.records(cache), scope.bounds, projected)
+  let selector, result, _ = fields.select(callees, mut cache, scope, source_type(base), name, update: false, mut body)?
   var place = into_place(own base)
   if place.value_type() is Mut(inner) {
     let projection = core.Projection(
@@ -1572,9 +1568,8 @@ fn read_field(
     mut place.projections.push(own projection)
   }
   mut place.projections.push(core.Projection(
-    origin: core.Origin.Written(node: name.id),
-    result: copy result,
-    kind: core.ProjectionKind.Field(variant, index: types.FieldIndex(index)),
+    origin: selector.origin, result: copy result,
+    kind: core.ProjectionKind.Field(variant: selector.variant, index: selector.field),
   ))
   Ok(read_place(callees.records(cache), scope.bounds, result, own place, origin, mut body))
 }
@@ -2079,7 +2074,7 @@ fn check_call_result(
   check_type(core.Origin.Written(node: origin), actual, required)
 }
 
-fn check_argument(
+internal fn check_argument(
   callees: Callees,
   cache: mut Inputs,
   scope: Scope,
