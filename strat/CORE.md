@@ -12,8 +12,7 @@ lookup. A source origin identifies where to report a diagnostic.
 
 Each definition owns its facts. Store each relationship in one place
 and use the narrowest applicable ID for each reference. Derive reverse
-indexes from those references. A cache of an index must be rebuildable
-from the definitions alone.
+indexes of Core relationships from those references.
 
 For example, `List[Element].zip[Other]` records its owner in the method
 variant of `FunctionKind`. The common declaration header needs no second
@@ -25,32 +24,25 @@ type definition and use indices relative to that shape. A dependent
 definition records a dependency on the shape when it uses those indices.
 A change in field or variant order must invalidate affected selections.
 
-### Reconstructing frontend dependencies
+### Frontend dependencies
 
-Given all checked Core definitions for a package graph, rebuilding the
-frontend dependency index must produce the same edges as a clean check.
-The [current frontend](pipeline/frontend_database.strat) combines a Core
-walk with inputs from resolution, signature validation and monitor
-checking. Audit those inputs before deleting any representation.
+Core records the checked program. Each frontend pass records the
+inputs it relied on to produce that program. The [frontend](pipeline/frontend_database.strat)
+combines references from Core with dependencies discovered during
+resolution, elaboration and validation. Refresh those dependencies
+even when the resulting Core is unchanged.
 
-At an array declaration or explicit type use, preserve the source of
-the [array length](type_checker/infer/type_arguments.strat).
+For example, [resolution](type_checker/resolve/walk.strat) records the
+reference to `width` in `Array[UInt8, width]`. Elaboration evaluates
+the constant. If `width` equals four, Core stores exactly the same type
+as for `Array[UInt8, 4]`. Equality, hashing and specialization use the
+evaluated length.
 
-```text
-ArrayLength = Literal(value) | Constant(definition: DefinitionId.Constant, value)
-```
+Test replacing `width` with another constant of equal value. The
+dependency must move to the new constant. Changing its value must then
+invalidate the declaration and yield the same result as a clean check.
 
-If `width` equals four, `Array[UInt8, width]` and `Array[UInt8, 4]` have
-the same semantic type. Use the evaluated length for type equality,
-hashing and specialization. Only the first use depends on `width`.
-Changing the reference to another constant of equal value must change
-that dependency. A caller that sees only the evaluated type inherits
-no direct reference to the constant.
-
-Where should the distinction end? The [checker](type_checker/checking.strat)
-compares lengths directly. Putting the two cases into every semantic
-type would make structural equality distinguish them. Test equal types,
-shared specialization and independent invalidation together.
+### Pattern annotations
 
 Keep the [pattern annotation](core/root.strat) cases. `Inferred`
 records that the programmer supplied no annotation. `Explicit` records
@@ -58,12 +50,6 @@ the origin and shares the pattern's type. `Adjusted` also stores the
 declared type when it differs. Check the declared type for generic
 parameters in evaluated assertions. An annotation alone requires no
 synthetic conversion.
-
-Test by discarding the frontend edges, rebuilding them from stored Core
-without syntax or transient checker tables, and comparing both the edges
-and subsequent invalidation. Include header and body references and
-dependencies on membership. Identify separately any lookup that depends
-on scope or package configuration absent from the definitions.
 
 ### Typed references
 
@@ -510,9 +496,8 @@ the caller's MIR and ownership result even when its Core body is unchanged.
 Use the solved substitution to find dependencies on type arguments.
 An explicit argument and an inferred argument that resolve to the same
 type can share that representation. Recheck from source to recover
-the constraints the programmer imposed. If resolution of an explicit
-argument introduces a dependency absent from the substitution, identify
-the construct that lost it and test that case.
+the constraints the programmer imposed. Resolution records any additional
+dependencies introduced by explicit arguments.
 
 Test two successive edits with no expected type on the call result.
 Start with `identity(source())` where `source` returns `Int64`. First
