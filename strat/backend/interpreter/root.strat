@@ -153,13 +153,35 @@ fn Protection.verify(self, memory: Memory) -> Result[Unit, Fault] {
   Ok(Unit)
 }
 
-type Frame(words: Map[ssa.ValueId, UInt64], current: Map[ssa.RegionId, ssa.ValueId], owners: Owners)
+type Frame(values: Map[ssa.ValueId, meaning.VectorValue], current: Map[ssa.RegionId, ssa.ValueId], owners: Owners)
 
-fn Frame.word(self, value: ssa.ValueId) -> Result[UInt64, Fault] {
-  match self.words.get(value) {
-    Some(word) => Ok(word)
+fn Frame.value(self, value: ssa.ValueId) -> Result[meaning.VectorValue, Fault] {
+  match self.values.get(value) {
+    Some(held) => Ok(held)
     None => Err(Fault.UndefinedValue(value))
   }
+}
+
+fn Frame.word(self, value: ssa.ValueId) -> Result[UInt64, Fault] {
+  match self.values.get(value) {
+    Some(Scalar(word)) => Ok(word)
+    _ => Err(Fault.UndefinedValue(value))
+  }
+}
+
+fn Frame.vector(self, value: ssa.ValueId) -> Result[meaning.VectorBits, Fault] {
+  match self.values.get(value) {
+    Some(Vector(bits)) => Ok(bits)
+    _ => Err(Fault.UndefinedValue(value))
+  }
+}
+
+fn Frame.set_word(mut self, value: ssa.ValueId, word: UInt64) {
+  mut self.values.insert(value, meaning.VectorValue.Scalar(word))
+}
+
+fn Frame.set_value(mut self, value: ssa.ValueId, held: meaning.VectorValue) {
+  mut self.values.insert(value, held)
 }
 
 fn Frame.words(self, values: List[ssa.ValueId]) -> Result[List[UInt64], Fault] {
@@ -264,44 +286,73 @@ fn evaluate(
   slots: List[UInt64],
   memory: Memory,
   operation: ssa.Operation,
-) -> Result[UInt64, Fault]
+) -> Result[meaning.VectorValue, Fault]
   uses Panic
 {
   match operation {
-    Constant(bits, ..) => Ok(bits)
-    SlotAddress(slot) => Ok(slots[slot.index])
+    Constant(bits, ..) => Ok(meaning.VectorValue.Scalar(bits))
+    SlotAddress(slot) => Ok(meaning.VectorValue.Scalar(slots[slot.index]))
     SymbolAddress(referent, offset) => {
       let named = header.referents.at(referent.index)
       match memory.addresses.get(named) {
-        Some(address) => Ok(integers.wrapping_add(address, offset))
+        Some(address) => Ok(meaning.VectorValue.Scalar(integers.wrapping_add(address, offset)))
         None => Err(Fault.UnresolvedAddress(copy named))
       }
     }
-    Unary(operator, value) => Ok(meaning.evaluate_unary(operator, frame.word(value)?))
+    Unary(operator, value) => Ok(meaning.VectorValue.Scalar(meaning.evaluate_unary(operator, frame.word(value)?)))
     Binary(operator, left, right) => {
       let first = frame.word(left)?
       let second = frame.word(right)?
       if is_accepted(operator, first, second) {
-        Ok(meaning.evaluate_binary(operator, first, second))
+        Ok(meaning.VectorValue.Scalar(meaning.evaluate_binary(operator, first, second)))
       } else {
         Err(Fault.FalseClaim(right))
       }
     }
-    FusedMultiplyAdd(precision, first, second, addend) =>
-      Ok(meaning.evaluate_fused_multiply_add(precision, frame.word(first)?, frame.word(second)?, frame.word(addend)?))
-    Compare(comparison, left, right) =>
-      Ok(if meaning.evaluate_comparison(comparison, frame.word(left)?, frame.word(right)?) { 1 } else { 0 })
+    FusedMultiplyAdd(precision, first, second, addend) => Ok(
+      meaning.VectorValue.Scalar(
+        meaning.evaluate_fused_multiply_add(precision, frame.word(first)?, frame.word(second)?, frame.word(addend)?),
+      ),
+    )
+    Compare(comparison, left, right) => Ok(
+      meaning.VectorValue.Scalar(
+        if meaning.evaluate_comparison(comparison, frame.word(left)?, frame.word(right)?) { 1 } else { 0 },
+      ),
+    )
     Convert(conversion, value) => {
       let source = frame.word(value)?
       if conversion is FloatToInteger(signedness, source: precision, target) {
-        return meaning.convert_to_integer(signedness, precision, target, source).ok_or(Fault.FalseClaim(value))
+        return meaning
+          .convert_to_integer(signedness, precision, target, source)
+          .map(fn(converted) { meaning.VectorValue.Scalar(converted) })
+          .ok_or(Fault.FalseClaim(value))
       }
-      Ok(meaning.evaluate_conversion(conversion, source))
+      Ok(meaning.VectorValue.Scalar(meaning.evaluate_conversion(conversion, source)))
     }
-    Select(condition, yes, no, ..) => if frame.word(condition)? != 0 { frame.word(yes) } else { frame.word(no) }
+    Select(condition, yes, no, ..) => if frame.word(condition)? != 0 { frame.value(yes) } else { frame.value(no) }
     ElementAddress(base, index, stride, offset) => {
       let scaled = integers.wrapping_multiply(frame.word(index)?, stride)
-      Ok(integers.wrapping_add(integers.wrapping_add(frame.word(base)?, scaled), offset.to_unsigned_bits()))
+      Ok(
+        meaning.VectorValue.Scalar(
+          integers.wrapping_add(integers.wrapping_add(frame.word(base)?, scaled), offset.to_unsigned_bits()),
+        ),
+      )
+    }
+    VectorConstant(bits, ..) => Ok(meaning.VectorValue.Vector(bits))
+    VectorUnary(operator, lane, width, value) => {
+      let operand = match operator {
+        Splat => meaning.VectorValue.Scalar(frame.word(value)?)
+        MoveMask | BitwiseNot => meaning.VectorValue.Vector(frame.vector(value)?)
+      }
+      Ok(meaning.evaluate_vector_unary(operator, lane, width, operand))
+    }
+    VectorBinary(operator, lane, width, left, right) => {
+      let first = frame.vector(left)?
+      let second = match operator {
+        ShiftLeft | ShiftRight | RotateRight => meaning.VectorValue.Scalar(frame.word(right)?)
+        Add | Subtract | And | Or | ExclusiveOr | CompareEqual => meaning.VectorValue.Vector(frame.vector(right)?)
+      }
+      Ok(meaning.VectorValue.Vector(meaning.evaluate_vector_binary(operator, lane, width, first, second)))
     }
   }
 }
@@ -369,8 +420,8 @@ fn recompute_dependents(
     let identifier = ssa.ValueId(index)
     if function.values.get(index) is Some(Computed(operation)) {
       match evaluate(frame, function.header, slots, memory, operation) {
-        Ok(word) => mut frame.words.insert(identifier, word)
-        Err(_) => mut frame.words.remove(identifier)
+        Ok(value) => mut frame.set_value(identifier, value)
+        Err(_) => mut frame.values.remove(identifier)
       }
     }
   }
@@ -381,8 +432,8 @@ fn compute_available(frame: mut Frame, function: ssa.Draft, slots: List[UInt64],
 {
   for index, value in function.values.enumerate() {
     let identifier = ssa.ValueId(index)
-    if value is Computed(operation) && evaluate(frame, function.header, slots, memory, operation) is Ok(word) {
-      mut frame.words.insert(identifier, word)
+    if value is Computed(operation) && evaluate(frame, function.header, slots, memory, operation) is Ok(held) {
+      mut frame.set_value(identifier, held)
     }
   }
 }
@@ -412,18 +463,18 @@ fn enter_block(frame: mut Frame, function: ssa.Draft, edge: ssa.Edge) -> Result[
   if parameters.length() != edge.arguments.length() {
     return Err(Fault.WrongArity(edge.target))
   }
-  var words: List[(ssa.ValueId, UInt64)] = []
+  var incoming: List[(ssa.ValueId, meaning.VectorValue)] = []
   var changed: List[ssa.ValueId] = []
   for parameter, argument in parameters.zip(edge.arguments) {
     if ssa.find_region(function.values, parameter) is Some(_) {
       mut frame.replace_contents(function, ssa.Write(input: argument, output: parameter))?
     } else {
-      mut words.push((parameter, frame.word(argument)?))
+      mut incoming.push((parameter, frame.value(argument)?))
       mut changed.push(parameter)
     }
   }
-  for (parameter, word) in words {
-    mut frame.words.insert(parameter, word)
+  for (parameter, held) in incoming {
+    mut frame.set_value(parameter, held)
   }
   Ok(own changed)
 }
@@ -558,13 +609,13 @@ fn activate(
   let stack = mut memory.reserve(placement.bytes, alignment: 16, AllocationKind.Slot)
   let slots = placement.offsets.map(fn(offset) { stack + offset })
   let dependents = build_dependents(function.values)
-  var frame = Frame(words: [:], current: [:], owners: Owners.empty())
+  var frame = Frame(values: [:], current: [:], owners: Owners.empty())
   var next_argument: UInt64 = 0
   for parameter in function.blocks[0].parameters {
     if ssa.find_region(function.values, parameter) is Some(_) {
       mut frame.define_contents(function, parameter)?
     } else {
-      mut frame.words.insert(parameter, arguments[next_argument])
+      mut frame.set_word(parameter, arguments[next_argument])
       next_argument += 1
     }
   }
@@ -607,7 +658,7 @@ fn run_atomic(
   let previous = memory.load(meaning.word, location)?
   let count = meaning.word.bytes(scalar.PointerWidth.Bits64)
   mut frame.claim(function, memory, contents.input, location, count, is_written: true)?
-  mut frame.words.insert(output, previous)
+  mut frame.set_word(output, previous)
   Ok((location, previous))
 }
 
@@ -633,20 +684,20 @@ fn run_step(
       if !holds(frame, memory, claim, type, word)? {
         return Err(Fault.FalseClaim(value))
       }
-      mut frame.words.insert(output, word)
+      mut frame.set_word(output, word)
       return Ok(StepOutcome.Continued([output]))
     }
     Load(output, address, contents) => {
       let _ = frame.require_current(function, contents)?
       let location = frame.word(address)?
-      mut frame.words.insert(output, memory.load(scalar_of(function, output)?, location)?)
+      mut frame.set_value(output, memory.load_value(scalar_of(function, output)?, location)?)
       mut frame.claim(function, memory, contents, location, count: size_of(function, output)?, is_written: false)?
       return Ok(StepOutcome.Continued([output]))
     }
     Store(address, value, contents) => {
       mut frame.replace_contents(function, contents)?
       let location = frame.word(address)?
-      mut memory.store(scalar_of(function, value)?, location, bits: frame.word(value)?)?
+      mut memory.store_value(scalar_of(function, value)?, location, frame.value(value)?)?
       mut frame.claim(function, memory, contents.input, location, count: size_of(function, value)?, is_written: true)?
     }
     Copy(target, source, bytes, contents, source_contents) => {
@@ -659,7 +710,7 @@ fn run_step(
     }
     Allocate(address, bytes, alignment, contents, ..) => {
       let location = mut memory.allocate_aligned(frame.word(bytes)?, alignment)
-      mut frame.words.insert(address, location)
+      mut frame.set_word(address, location)
       mut frame.define_contents(function, contents)?
       return Ok(StepOutcome.Continued([address]))
     }
@@ -799,7 +850,7 @@ fn Activation.finish_call(mut self, function: ssa.Draft, memory: Memory, returne
     Panic.crash("the activation does not wait for a call")
   }
   for output, word in results.zip(returned) {
-    mut self.frame.words.insert(output, word)
+    mut self.frame.set_word(output, word)
   }
   for contents in effects.writes {
     mut self.frame.replace_contents(function, contents)?
@@ -1134,8 +1185,21 @@ public fn Memory.read_scalar(self, type: scalar.Scalar, address: UInt64) -> Opti
 }
 
 public fn Memory.write_scalar(mut self, type: scalar.Scalar, address: UInt64, bits: UInt64) {
+  let count = match type {
+    Vector(..) => return
+    _ => type.bytes(scalar.PointerWidth.Bits64)
+  }
   let bytes = bits.to_little_endian_bytes().to_list()
-  mut self.write_bytes(address, copy bytes[..type.bytes(scalar.PointerWidth.Bits64)])
+  mut self.write_bytes(address, copy bytes[..count])
+}
+
+public fn Memory.read_vector(self, address: UInt64) -> Option[meaning.VectorBits] {
+  let bytes = self.read_bytes(address, count: 16)?
+  if bytes.length() == 16 { Some(meaning.VectorBits.from_little_endian_bytes(bytes)) } else { None }
+}
+
+public fn Memory.write_vector(mut self, address: UInt64, bits: meaning.VectorBits) {
+  mut self.write_bytes(address, bits.to_little_endian_bytes())
 }
 
 public fn Memory.read(self, address: UInt64) -> Option[UInt64] {
@@ -1194,6 +1258,37 @@ fn Memory.store(mut self, type: scalar.Scalar, address: UInt64, bits: UInt64) ->
   self.require_access(address, length: type.bytes(scalar.PointerWidth.Bits64), AccessKind.Writing)?
   mut self.write_scalar(type, address, bits)
   Ok(Unit)
+}
+
+fn Memory.load_value(self, type: scalar.Scalar, address: UInt64) -> Result[meaning.VectorValue, Fault] {
+  match type {
+    Vector(width, ..) => {
+      let length = width.bytes()
+      self.require_access(address, length, AccessKind.Reading)?
+      self.require_written(address, length)?
+      self.read_vector(address).map(fn(bits) { meaning.VectorValue.Vector(bits) }).ok_or(Fault.UnwrittenAddress(address))
+    }
+    _ => Ok(meaning.VectorValue.Scalar(self.load(type, address)?))
+  }
+}
+
+fn Memory.store_value(
+  mut self,
+  type: scalar.Scalar,
+  address: UInt64,
+  value: meaning.VectorValue,
+) -> Result[Unit, Fault]
+  uses Panic
+{
+  match type, value {
+    Vector(width, ..), Vector(bits) => {
+      self.require_access(address, length: width.bytes(), AccessKind.Writing)?
+      mut self.write_vector(address, bits)
+      Ok(Unit)
+    }
+    _, Scalar(bits) => mut self.store(type, address, bits)
+    _, _ => Panic.crash("vector value mismatch in store")
+  }
 }
 
 fn Memory.move_bytes(mut self, target: UInt64, source: UInt64, count: UInt64) -> Result[Unit, Fault] {
