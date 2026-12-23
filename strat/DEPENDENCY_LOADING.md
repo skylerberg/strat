@@ -61,8 +61,11 @@ Separate three outcomes at each lookup.
 [Membership proofs](CORE.md#membership-in-a-selective-load) cover both
 the supplied keys and all dereferences a pass can make. A selective batch
 contains whole definitions. References inside unread bodies may point
-outside it. Only the successful check's dependencies survive publication.
-Refresh them even if the result type is unchanged.
+outside it. Refresh dependencies even if the result type is unchanged.
+A failure invalidates the previous success. Keep the lookup facts needed
+to revisit a failed check after an edit. For example, adding a missing
+method can change an earlier rejection. Publish no typed result for a
+failed definition or a caller that depends on its missing result.
 
 ## Proposed scope of the rebuild
 

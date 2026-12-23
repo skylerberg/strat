@@ -1,0 +1,236 @@
+use core
+use core.identity
+use declarations.names
+use diagnostics.front_diagnostics
+use parser
+use support.diagnostic
+use support.path
+use support.source
+use support.testing
+use type_checker.inference_diagnostics as inference
+use type_checker.parsed
+use type_checker.resolve
+use type_checker.visibility
+
+type ResolvedFile(files: parsed.Files, declarations: names.DeclarationTable, resolutions: resolve.ResolutionTable)
+
+fn resolve_source(text: String) -> ResolvedFile
+  uses Panic
+{
+  let module = path.ModulePath(package: path.Package(parts: ["app"]), modules: [])
+  let Parsed(source: file_source, file: syntax_file, positions) = parser.parse_source(source.Source.create("root.strat", copy text)) else {
+    Panic.crash("expected valid syntax in ${text.quoted()}, got parse errors")
+  }
+  var symbols = resolve.builtin_symbols()
+  mut symbols.add_module(copy module)
+  for entry in resolve.list_entries(syntax_file) {
+    mut symbols.insert_entry(module, entry.name, copy entry)
+  }
+  let file = resolve.ParsedFile(
+    file_path: path.FilePath(module_path: copy module, name: "root"),
+    own file_source,
+    own syntax_file,
+    own positions,
+  )
+  var files = parsed.Files.default()
+  var declarations = names.DeclarationTable.create()
+  var ordinals = resolve.Ordinals.default()
+  var resolutions = resolve.ResolutionTable.empty()
+  let packages = visibility.PackageGraph.default()
+  let visible = visibility.list_visible_packages(packages, module.package)
+  resolve.install_file(symbols, visible, mut files, mut declarations, mut ordinals, own file)
+  let outcome = resolve.resolve_into(
+    mut resolutions, symbols, packages, files, declarations, files.sources.list_ids(),
+    report_progress: fn(_, _, _) {},
+  )
+  if outcome is Err(errors) {
+    Panic.crash("expected resolved names in ${text.quoted()}, got ${errors.length()} failures")
+  }
+  ResolvedFile(own files, own declarations, own resolutions)
+}
+
+fn ResolvedFile.function_id(self) -> identity.DefinitionId.Function
+  uses Panic
+{
+  for id in self.files.sources.list_ids() {
+    if id is Function(_) { return id }
+  }
+  Panic.crash("expected a function declaration, got none")
+}
+
+fn checked_function(text: String) -> core.Definition.Function
+  uses Panic
+{
+  let input = resolve_source(text)
+  let id = input.function_id()
+  let Ok(program) = check_functions([id], input.declarations, input.files, input.resolutions) else {
+    Panic.crash("expected a checked function, got a failed check")
+  }
+  var functions = own program.functions
+  (mut functions.take(id)).expect("expected the checked function in the program")
+}
+
+test "a function result reads its parameter by local ID" uses Panic {
+  let function = checked_function("fn identity(x: Bool) -> Bool { x }")
+  let Written(phase: Runtime, body: (value: Some((
+    type: Primitive(Bool),
+    kind: Read((root: Local(local, type: Primitive(Bool), ..), projections)),
+    ..
+  )), ..)) = function.body else {
+    Panic.crash("expected a Bool read, got a different result")
+  }
+  if !(function.result is Primitive(Bool)) || !projections.is_empty() {
+    Panic.crash("expected Bool without projections, got a different type or ${projections.length()} projections")
+  }
+  let parameter = function.parameters.first().expect("expected a parameter")
+  if local != parameter.binding.id {
+    Panic.crash("expected local ${parameter.binding.id.index}, got ${local.index}")
+  }
+}
+
+test "a second parameter has its own local ID" uses Panic {
+  let function = checked_function("fn second(x: Int64, y: Int64) -> Int64 { y }")
+  let Written(body: (value: Some((kind: Read((root: Local(local, ..), ..)), ..)), ..), ..) = function.body else {
+    Panic.crash("expected a local read, got a different result")
+  }
+  let first = function.parameters.first().expect("expected a first parameter")
+  let second = function.parameters.get(1).expect("expected a second parameter")
+  if local != second.binding.id || local == first.binding.id {
+    Panic.crash("expected only local ${second.binding.id.index}, got ${local.index}")
+  }
+}
+
+fn expect_rejection(text: String, code: diagnostic.TypesCode) -> diagnostic.Diagnostic[source.Span]
+  uses Panic
+{
+  let input = resolve_source(text)
+  let id = input.function_id()
+  let Err(errors) = check_functions([id], input.declarations, input.files, input.resolutions) else {
+    Panic.crash("expected a type mismatch, got a checked program")
+  }
+  if errors.length() != 1 { Panic.crash("expected one rejection, got ${errors.length()}") }
+  let Rejected(item) = errors[0].reason else {
+    Panic.crash("expected a source diagnostic, got a failed batch")
+  }
+  let locate = fn(node: front_diagnostics.Node) {
+    let Node(origin) = node else { Panic.crash("expected the expression, got a different diagnostic location") }
+    input.files.sources.locate(id, origin)
+  }
+  let reports = inference.describe_unique(input.declarations, [copy item]).map(fn(description) {
+    diagnostic.render_with(description, text, locate, quote: fn(node) { diagnostic.quote_source(text, locate(node)) })
+  })
+  testing.expect_diagnostic(reports, code: diagnostic.Code.Types(code))
+}
+
+test "a mismatched result rejects the function at the parameter use" uses Panic {
+  let text = "fn f(x: Int64) -> Bool { (x) }"
+  let reported = expect_rejection(text, diagnostic.TypesCode.Mismatch)
+  testing.expect_start_at_occurrence(reported, text, at: "x", occurrence: 2)
+}
+
+test "a function without a result type rejects an unused value" uses Panic {
+  let text = "fn f() { (true) }"
+  let reported = expect_rejection(text, diagnostic.TypesCode.UnusedValue)
+  testing.expect_start(reported, text, at: "(true)")
+}
+
+fn expect_parameter_at(
+  input: ResolvedFile,
+  text: String,
+  name: String,
+  occurrence: UInt64,
+  expected: identity.GenericParameter,
+)
+  uses Panic
+{
+  let id = input.function_id()
+  let start = testing.locate_occurrence(text, name, occurrence)
+  let positions = input.files.sources.read_positions(id)
+  let resolved = input.resolutions.read(id).resolved
+  for node in positions.list_ids() {
+    if positions.locate(node).start == start && resolved.find_target_at(node) is Some(TypeParameter(actual)) {
+      if actual != expected {
+        Panic.crash("expected ${name} bound by ${expected.owner_id().stable_key().to_string()}, got ${actual.owner_id().stable_key().to_string()}")
+      }
+      return
+    }
+  }
+  Panic.crash("expected a type parameter at ${start}, got no binding for ${name}")
+}
+
+test "a method and its owner each bind their own first type parameter" uses Panic {
+  let text = """
+    type Box[Item](value: Item)
+    fn Box[Element].pair[Other](self, value: Other) -> Element { self.value }
+    """
+  let input = resolve_source(text)
+  let ids = input.files.sources.list_ids()
+  let Some(owner) = ids.find(fn(id) { id is Type(_) }) else {
+    Panic.crash("expected a type owner, got none")
+  }
+  expect_parameter_at(input, text, "Element", occurrence: 2, expected: identity.GenericParameter.TypeSlot(owner, index: 0))
+  expect_parameter_at(input, text, "Other", occurrence: 2, expected: identity.GenericParameter.TypeSlot(owner: input.function_id(), index: 0))
+}
+
+test "an unused reflected type retains its slot at the binder" uses Panic {
+  let text = """
+    fn inspect() {
+      reflect Bool {
+        List[Element] => {}
+        Array(items) => {}
+        Record(fields) => { for field in fields {} }
+        _ => {}
+      }
+    }
+    """
+  let input = resolve_source(text)
+  let id = input.function_id()
+  let resolution = input.resolutions.read(id)
+  expect_parameter_at(input, text, "Element", occurrence: 1, expected: identity.GenericParameter.ReflectionSlot(owner: id, index: 0))
+  let base = identity.GenericParameter.ReflectionSlot(owner: id, index: 1)
+  let field = identity.GenericParameter.ReflectionSlot(owner: id, index: 2)
+  if !resolution.resolved.names.contains(Some(resolve.Target.Reflection(resolve.ReflectionBinding.Base(base)))) {
+    Panic.crash("expected the array binder in slot 1, got no such binding")
+  }
+  if !resolution.resolved.names.contains(Some(resolve.Target.Reflection(resolve.ReflectionBinding.Field(field)))) {
+    Panic.crash("expected the field binder in slot 2, got no such binding")
+  }
+  if resolution.body_dependencies.contains(id) {
+    Panic.crash("expected no self dependency, got one from reflection")
+  }
+}
+
+test "an implementation helper depends on capability membership without targeting an operation" uses Panic {
+  let input = resolve_source("""
+    capability Read {
+      fn read() -> Bool
+    }
+    type Value()
+    impl capability Read for Value {
+      fn read(self) -> Bool { true }
+      fn helper(self) -> Bool { false }
+    }
+    """)
+  let ids = input.files.sources.list_ids()
+  let Some(capability) = ids.find(fn(id) { id is Capability(_) }) else {
+    Panic.crash("expected a capability, got none")
+  }
+  let Some(helper) = ids.find(fn(id) { id is Helper(_) }) else {
+    Panic.crash("expected a helper, got none")
+  }
+  let dependencies = input.resolutions.read(helper).signature_dependencies
+  if !dependencies.contains(capability) || dependencies.any(fn(id) { id is Operation(_) }) {
+    Panic.crash("expected a dependency on Read without an operation, got ${dependencies.length()} dependencies")
+  }
+}
+
+test "missing resolution fails preparation without a source diagnostic" uses Panic {
+  let input = resolve_source("fn identity(x: Bool) -> Bool { x }")
+  let id = input.function_id()
+  let Err(errors) = check_functions([id], input.declarations, input.files, resolve.ResolutionTable.empty()) else {
+    Panic.crash("expected missing input, got a checked program")
+  }
+  if errors.length() != 1 || !(errors[0].reason is MissingInput) || errors[0].id != id {
+    Panic.crash("expected only missing resolution for identity, got ${errors.length()} failures")
+  }
+}
