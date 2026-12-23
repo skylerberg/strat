@@ -163,28 +163,23 @@ target and verify that the consumer stays valid.
 
 ## Query budget
 
-Use a fixed bound for the entire pending batch after resolution. Start
-with a target of one dependency statement. Express the bound at the
-database entry point with the existing `cost calls(statements.Sql) <= 1`
-contract. The capability is internal to the database package. Each
-charged call must execute at most one statement. Include all dependency
-reads for signatures, invariants and bodies in the same budget.
+Inference runs as one query for the entire pending batch. Resolution
+produces symbolic paths and stable keys. The query starts with the known
+inputs. Intermediate typing results select further indexed rows in the
+same statement. The Strat evaluator owns the typing rules. SQLite supplies
+the complete definition for a key or establishes absence in the active
+snapshot. Pending declarations shadow their stored versions.
+
+Express the bound at the database entry point with the existing
+`cost calls(statements.Sql) <= 1` contract. Each charged call executes at
+most one statement. Count all dependency reads for signatures, invariants
+and bodies. An empty batch executes no inference statement.
 
 No scheduler, retries or per-definition query allowance. A chain of
-member selections must fit the same budget as a single call. The bound
-alone permits a full scan or a scheduler inside one statement. Review
-the query plan and measure rows and bytes decoded separately. The
-one-statement target remains unproven for full inference.
-
-## Inference boundary
-
-Both proposals require a failed lookup to have the same meaning as in
-a clean check. Neither retries inference when a dependency becomes known.
-
-- **Load before inference.** The query predicts which definitions inference
-  will use. Inference runs entirely in memory.
-- **Make inference the query.** Inference determines which definitions to
-  load as it solves type constraints. Later passes consume the solution.
+member selections has the same budget as a single call. Review the query
+plan and measure rows and bytes decoded to detect scans and overfetching.
+Publish complete Core once after inference. No resolution table, signature
+or partial definition survives the check as another frontend result.
 
 ## Unit of loading
 
@@ -193,39 +188,17 @@ bodies to preload every signature. That approach changes the storage
 model while keeping the cost of a small edit proportional to the number
 of declarations in all active packages.
 
-## Alternative considered before the inference redesign
-
-1. Compare file hashes, parse changed files and compare declarations.
-   Use the previous dependency graph to invalidate affected results.
-2. Resolve names in pending definitions. Record the operations the source
-   requires, including member selections whose receivers have unknown types.
-3. Try to satisfy those operations for all pending definitions in one
-   database query. Use current declarations for edited definitions and
-   stored facts for unchanged dependencies in the active package versions.
-4. Infer each pending definition once with the prepared inputs. Publish
-   the dependencies the successful check actually used. Fetching a
-   candidate alone gives no reason to invalidate the caller when it changes.
-
-One query is a hypothesis about dependency loading after resolution.
-It excludes source synchronization, invalidation and publication.
-Resolution requires no database access.
-
 ## Inference as one query for the rebuild
 
-Could inference generate constraints from resolved syntax for all pending
-definitions, then solve them in one query against current declarations
-and stored Core? For `(if p { f().g().h() } else { k() }).baz()`, syntax
+For `(if p { f().g().h() } else { k() }).baz()`, syntax
 gives us a constraint for each call and a join of the two branch types.
 The receiver of `baz` is the result of that join. The solver can identify `k` independently
 of the chain. Its expected type may depend on the first branch. It applies the branch typing rule once,
 then uses the inferred receiver to look up `baz`. Core construction reuses
 the inferred types, substitutions and selected definitions.
 
-One SQL statement would have to use intermediate inference results to
-select subsequent rows during its execution. A single invocation of a
-Strat solver with indexed reads from a snapshot could issue many SQL
-statements. Count those reads separately. Can we keep one implementation
-of the typing rules in Strat and still execute one SQL statement?
+A single invocation of a Strat solver with repeated indexed SQL reads
+would exceed the statement budget.
 
 ### Which constraints can syntax determine?
 
