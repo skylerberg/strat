@@ -30,6 +30,7 @@ use type_checker.reflection
 use type_checker.requirements
 use type_checker.resolve
 use type_checker.sequences
+use type_checker.strings
 use type_checker.visibility
 use type_properties
 
@@ -153,6 +154,37 @@ internal fn Callees.records(self, cache: Inputs) -> records.Records
   views self, cache
 {
   records.Records(pending: self.types, loaded: cache.program.types, counts: integers.Counts(pending: self.counts, loaded: cache.program.constants))
+}
+
+internal fn Callees.constant_type(
+  self,
+  cache: mut Inputs,
+  scope: Scope,
+  id: identity.DefinitionId.Constant,
+  name: syntax.Node[syntax.Name],
+  body: mut Body,
+) -> Result[types.Type, Failure]
+  uses Panic, RunForever, CoreInput
+{
+  mut body.select(id)
+  let type, phase = match self.constants.get(id) {
+    Some(entry) => (copy entry.type, entry.phase)
+    None => {
+      let Some(entry) = cache.program.constants.get(id) else { return Err(Failure.MissingInput) }
+      if entry.header.id != id { return Err(Failure.MissingInput) }
+      if visibility.find_hidden_visibility(scope.module, entry.header.module, entry.header.visibility) is Some(hidden) {
+        return Err(Failure.Rejected(inference.InferenceDiagnostic.HiddenMember(origin: name.id, hidden: id, visibility: hidden)))
+      }
+      (copy entry.type, entry.phase)
+    }
+  }
+  if phase is Proof && !(scope.phase is Proof) {
+    return Err(Failure.Rejected(inference.InferenceDiagnostic.ProofOnlyValueInCode(
+      origin: name.id, kind: inference.ProofOnlyValue.ProofConstant(name: copy name.syntax.text),
+    )))
+  }
+  self.require_types(mut cache, type, name.id, mut body)?
+  Ok(own type)
 }
 
 internal fn Callees.require_types(
@@ -909,7 +941,7 @@ fn infer_statement(
         Mut(_) => language.Mode.Mut
         _ => language.Mode.Own
       }
-      let binding = patterns.bind(callees, mut cache, pattern, bound, mode, is_var, is_proof, scope.phase is Proof, written, mut body)?
+      let binding = patterns.bind(callees, mut cache, scope, pattern, bound, mode, is_var, is_proof, written, mut body)?
       core.StatementKind.Let(pattern: own binding, value: own input, own otherwise, is_proof)
     }
     Assignment(target, operator, value) => {
@@ -1134,24 +1166,7 @@ fn infer_value(
   if value.syntax is ValueName(name) | Member(name, ..) | TypeMember(name, ..) {
     let target = scope.resolved.find_target(name)
     if (mut cache.constant(scope.resolved, value.syntax, name))? is Some(id) {
-      mut body.select(id)
-      let type, phase = match callees.constants.get(id) {
-        Some(entry) => (copy entry.type, entry.phase)
-        None => {
-          let Some(entry) = cache.program.constants.get(id) else { return Err(Failure.MissingInput) }
-          if entry.header.id != id { return Err(Failure.MissingInput) }
-          if visibility.find_hidden_visibility(scope.module, entry.header.module, entry.header.visibility) is Some(hidden) {
-            return Err(Failure.Rejected(inference.InferenceDiagnostic.HiddenMember(origin: name.id, hidden: id, visibility: hidden)))
-          }
-          (copy entry.type, entry.phase)
-        }
-      }
-      if phase is Proof && !(scope.phase is Proof) {
-        return Err(Failure.Rejected(inference.InferenceDiagnostic.ProofOnlyValueInCode(
-          origin: name.id, kind: inference.ProofOnlyValue.ProofConstant(name: copy name.syntax.text),
-        )))
-      }
-      callees.require_types(mut cache, type, value.id, mut body)?
+      let type = callees.constant_type(mut cache, scope, id, name, mut body)?
       let root = core.Root.Static(
         value: core.StaticValue.Constant(id), type: copy type, origin: core.Origin.Written(node: value.id),
       )
@@ -1222,14 +1237,7 @@ fn infer_value(
         kind: core.ExpressionKind.Float(value: number),
       ))
     }
-    String(literal) if literal.syntax.tag is None && literal.syntax.rest.is_empty() => {
-      let type = types.string_type()
-      callees.require_types(mut cache, type, value.id, mut body)?
-      Ok(core.Expression(
-        node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id), own type,
-        kind: core.ExpressionKind.Literal(language.Literal.Text(copy literal.syntax.first.syntax)),
-      ))
-    }
+    String(literal) => strings.infer(callees, mut cache, scope, literal.syntax, value.id, mut body)
     Unreachable => Ok(core.Expression(
       node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id),
       type: types.Type.Never, kind: core.ExpressionKind.Unreachable,
@@ -1335,7 +1343,7 @@ fn infer_value(
     Is(value: subject, pattern) => {
       let input = infer_expression(callees, mut cache, scope, subject, expected: None, mut body)?
       let checked = patterns.bind(
-        callees, mut cache, pattern, input.type, language.Mode.Read, mutable: false, is_proof: false, scope.phase is Proof, core.TypeAnnotation.Inferred, mut body,
+        callees, mut cache, scope, pattern, input.type, language.Mode.Read, mutable: false, is_proof: false, core.TypeAnnotation.Inferred, mut body,
       )?
       Ok(core.Expression(
         node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id), type: bool_type(),
@@ -1563,6 +1571,15 @@ fn type_expression(
   records.apply_type(select, head.target, head.name.id, None, own arguments)
 }
 
+internal fn receiver_owner(type: types.Type) -> Option[identity.DefinitionId.Type] {
+  match types.strip_wrappers(type) {
+    Named(applied) | Variants(applied, ..) => Some(applied.definition)
+    Primitive(primitive) => Some(identity.DefinitionId.Type(identity.make_builtin_type_key(primitive.to_builtin())))
+    Integer => Some(identity.DefinitionId.Type(identity.make_builtin_type_key(language.BuiltinType.Integer)))
+    _ => None
+  }
+}
+
 internal fn Callees.method(
   self,
   cache: mut Inputs,
@@ -1687,14 +1704,12 @@ fn infer_call(
     let owner: identity.DefinitionId.Type = match form {
       Qualified(owner, ..) => owner
       Method(receiver, ..) => {
-        match types.strip_wrappers(source_type(receiver)) {
-          Named(applied) | Variants(applied, ..) => applied.definition
-          Primitive(primitive) => identity.DefinitionId.Type(identity.make_builtin_type_key(primitive.to_builtin()))
-          Integer => identity.DefinitionId.Type(identity.make_builtin_type_key(language.BuiltinType.Integer))
-          _ => return Err(Failure.Rejected(inference.InferenceDiagnostic.NoMethod(
+        let Some(owner) = receiver_owner(source_type(receiver)) else {
+          return Err(Failure.Rejected(inference.InferenceDiagnostic.NoMethod(
             origin: name.id, type_value: copy receiver.type, name: copy name.syntax.text,
           )))
         }
+        owner
       }
     }
     let Some(target) = callees.method(mut cache, owner, name.syntax.text, mut body)? else {
@@ -2307,7 +2322,7 @@ fn infer_match(
       let value = values[index]
       let mode = if value.kind is Move(_) { language.Mode.Own } else { language.Mode.Read }
       mut bindings.push(patterns.bind(
-        callees, mut cache, written[index], value.type, mode, mutable: false, is_proof: false, scope.phase is Proof, core.TypeAnnotation.Inferred, mut body,
+        callees, mut cache, scope, written[index], value.type, mode, mutable: false, is_proof: false, core.TypeAnnotation.Inferred, mut body,
       )?)
     }
     let checked_guard = match guard {
@@ -2417,7 +2432,7 @@ fn infer_lambda(
       }
     }
     let binding = patterns.bind(
-      callees, mut cache, parameter.pattern, type, mode, mutable: mode is Mut, parameter.is_proof, scope.phase is Proof, annotation, mut body,
+      callees, mut cache, scope, parameter.pattern, type, mode, mutable: mode is Mut, parameter.is_proof, annotation, mut body,
     )?
     mut inputs.push(core.LambdaParameter(
       pattern: own binding, type: types.ParameterType(mode, own type, is_proof: parameter.is_proof),
