@@ -25,6 +25,7 @@ use type_checker.parsed
 use type_checker.patterns
 use type_checker.records
 use type_checker.providers
+use type_checker.refinements
 use type_checker.reflection
 use type_checker.requirements
 use type_checker.resolve
@@ -739,6 +740,16 @@ internal fn block_type(block: core.Block) -> types.Type {
   }
 }
 
+fn result_value(input: own core.Expression, expected: Option[view types.Type]) -> core.Expression {
+  if expected is Some(target) && target != input.type && input.kind is Read(place)
+    && place.value_type() == target && !(target is Mut(_) | View(_))
+  {
+    let Read(source) = own input.kind else { unreachable }
+    return core.Expression(node: input.node, origin: input.origin, type: copy target, kind: core.ExpressionKind.Move(own source))
+  }
+  own input
+}
+
 fn check_result(expression: core.Expression, expected: Option[view types.Type], origin: source.NodeId) -> Result[Unit, Failure] {
   if expected is Some(type) {
     if type is Primitive(Unit) && !(expression.type is Primitive(Unit) | Never) {
@@ -764,6 +775,7 @@ internal fn infer_block(
     if index + 1 == block.syntax.statements.length() && statement.syntax is Expression(value) {
       let context: Option[view types.Type] = if expected is Some(Primitive(Unit)) && !(value.syntax is Todo) { None } else { expected }
       let expression = infer_expression(callees, mut cache, scope, value, context, mut body)?
+      let expression = result_value(own expression, expected)
       check_result(expression, expected, value.id)?
       return Ok(core.Block(own statements, value: Some(own expression)))
     }
@@ -839,7 +851,11 @@ fn infer_statement(
         Some(type) => type
         None => input.type
       }
-      let mode = if bound is View(_) { language.Mode.Read } else { language.Mode.Own }
+      let mode = match bound {
+        View(_) => language.Mode.Read
+        Mut(_) => language.Mode.Mut
+        _ => language.Mode.Own
+      }
       let binding = patterns.bind(callees, mut cache, pattern, bound, mode, is_var, is_proof, scope.phase is Proof, written, mut body)?
       core.StatementKind.Let(pattern: own binding, value: own input, own otherwise, is_proof)
     }
@@ -989,20 +1005,13 @@ internal fn read_local(
   uses Panic
 {
   let type = normalize(available, bounds, type)
-  let root = core.Root.Local(local, type: copy type, origin: core.Origin.Written(node: origin))
-  read_place(available, bounds, type, core.Place(own root, projections: []), origin, mut body)
-}
-
-fn widen(value: own core.Expression, target: types.Type, body: mut Body) -> core.Expression
-  uses Panic
-{
-  if value.type is Variants(applied, ..) && target is Named(applied: owner) && owner == applied {
-    return core.Expression(
-      node: mut body.fresh_node(), origin: value.origin, type: copy target,
-      kind: core.ExpressionKind.Convert(conversion: core.Conversion.Widen, own value),
-    )
+  let site = core.Origin.Written(node: origin)
+  let root = core.Root.Local(local, type: copy type, origin: site)
+  var projections: List[core.Projection] = []
+  if type is Mut(inner) {
+    mut projections.push(core.Projection(origin: site, result: copy inner, kind: core.ProjectionKind.Deref))
   }
-  own value
+  read_place(available, bounds, types.strip_mut(type), core.Place(own root, own projections), origin, mut body)
 }
 
 fn variant_target(
@@ -1034,9 +1043,14 @@ internal fn infer_expression(
 ) -> Result[core.Expression, Failure]
   uses Panic, RunForever, CoreInput
 {
-  let input = infer_value(callees, mut cache, scope, value, expected, mut body)?
+  let input = if expected is Some(type) && value.syntax is Integer(_) | Float(_) | Prefix(operator: Negate | Complement, ..) | Binary(operator: Operation(_), ..) {
+    let base = refinements.underlying(callees, mut cache, type, value.id, mut body)?
+    infer_value(callees, mut cache, scope, value, Some(base), mut body)?
+  } else {
+    infer_value(callees, mut cache, scope, value, expected, mut body)?
+  }
   match expected {
-    Some(type) => Ok(widen(own input, type, mut body))
+    Some(type) => refinements.convert(callees, mut cache, scope, own input, type, mut body)
     None => Ok(own input)
   }
 }
@@ -1196,6 +1210,7 @@ fn infer_value(
       let output = match returned {
         Some(expression) => {
           let input = infer_expression(callees, mut cache, scope, expression, context, mut body)?
+          let input = result_value(own input, context)
           if context is Some(type) { check_type(input.origin, input.type, type)? }
           mut body.locals.record_return(input.type)
           Some(own input)
@@ -1213,6 +1228,7 @@ fn infer_value(
     }
     Prefix(operator: Negate | Complement, operand) if !(value.syntax is Prefix(operator: Negate, operand: (syntax: Integer(_), ..))) => {
       let input = infer_expression(callees, mut cache, scope, operand, expected, mut body)?
+      let input = refinements.operand(callees, mut cache, scope, own input, mut body)?
       operators.unary(value.syntax is Prefix(operator: Negate, ..), own input, value.id, mut body.fresh_node())
     }
     Prefix(operator: Not, operand) => {
@@ -1238,10 +1254,12 @@ fn infer_value(
       let context: Option[view types.Type] = if operator is Comparison(_) { None } else { expected }
       let first, second = if context is None && needs_context(left) && !needs_context(right) && !(operator is Operation(Shift(_))) {
         let second = infer_expression(callees, mut cache, scope, right, expected: None, mut body)?
+        let second = refinements.operand(callees, mut cache, scope, own second, mut body)?
         let first = infer_expression(callees, mut cache, scope, left, as_context(second.type), mut body)?
         (own first, own second)
       } else {
         let first = infer_expression(callees, mut cache, scope, left, context, mut body)?
+        let first = refinements.operand(callees, mut cache, scope, own first, mut body)?
         let second = if operator is Operation(Shift(_)) {
           infer_expression(callees, mut cache, scope, right, Some(types.Type.Primitive(language.Primitive.UInt64)), mut body)?
         } else {
@@ -1382,7 +1400,7 @@ fn read_field(
 ) -> Result[core.Expression, Failure]
   uses Panic, RunForever, CoreInput
 {
-  let subject = types.strip_wrappers(source_type(base))
+  let subject = refinements.underlying(callees, mut cache, types.strip_wrappers(source_type(base)), name.id, mut body)?
   let Named(applied) | Variants(applied, ..) = subject else {
     return Err(Failure.Rejected(inference.InferenceDiagnostic.UnknownField(
       origin: name.id, base: copy base.type, name: copy name.syntax.text,
@@ -1870,8 +1888,7 @@ fn check_argument(
   }
   if input.type is Never { return Ok(own input) }
   let input = if !(mode is Mut) && input.type is Variants(..) && (formal is Parameter(_) || formal is Named(_)) {
-    let carrier = input.type.widen()
-    widen(own input, carrier, mut body)
+    refinements.widen_sum(own input, mut body)
   } else { own input }
   let actual = match mode {
     Mut => types.strip_mut(input.type)
@@ -2071,8 +2088,7 @@ fn widen_branch(block: own core.Block, expected: Option[view types.Type], body: 
   if expected is Some(Variants(..)) { return own block }
   let value = match own block.value {
     Some(input) if input.type is Variants(..) => {
-      let carrier = input.type.widen()
-      Some(widen(own input, carrier, mut body))
+      Some(refinements.widen_sum(own input, mut body))
     }
     other => own other
   }
@@ -2101,6 +2117,7 @@ fn infer_branch(
 {
   if expression.syntax is Block(block) { return infer_block(callees, mut cache, scope, block, expected, mut body) }
   let value = infer_expression(callees, mut cache, scope, expression, expected, mut body)?
+  let value = result_value(own value, expected)
   check_result(value, expected, expression.id)?
   Ok(core.Block(statements: [], value: Some(own value)))
 }
