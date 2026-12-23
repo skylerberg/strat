@@ -364,6 +364,8 @@ fn potential_when_placed(candidate: Candidate) -> Option[UInt64]
 
 let spill_weight_length_bias: Float64 = 25.0
 
+let rematerialization_cost_divisor: Float64 = 4.0
+
 fn find_candidate(
   loop_depths: List[UInt64],
   numbered: List[BlockCells],
@@ -384,7 +386,12 @@ fn find_candidate(
   }
   if benefit > 0.0 {
     let length = length_of(piece)?
-    let weight = benefit / (integers.to_float64(length) + spill_weight_length_bias)
+    let base_weight = benefit / (integers.to_float64(length) + spill_weight_length_bias)
+    let weight = if bundle.is_rematerializable {
+      base_weight / rematerialization_cost_divisor
+    } else {
+      base_weight
+    }
     Some(Candidate(depth: deepest, length, weight, piece, stage))
   } else {
     None
@@ -846,7 +853,7 @@ fn list_placements(table: own RegisterTable, reserved_busy: List[UInt64], count:
 
 type Affinity(weight: Float64, first: VirtualRegister, second: VirtualRegister, first_cell: UInt64, second_cell: UInt64)
 
-type Bundle(class: RegisterClass, spans: List[Span], accesses: List[Access])
+type Bundle(class: RegisterClass, is_rematerializable: Bool, spans: List[Span], accesses: List[Access])
 
 type Coalescing(bundles: List[Bundle], bundle_of: List[UInt64], unmerged: List[Affinity])
 
@@ -934,12 +941,18 @@ fn merge_spans(left: List[Span], right: List[Span]) -> List[Span]
   merged
 }
 
-fn coalesce(problem: Problem, ranges: own List[LiveRange], affinities: List[Affinity]) -> Option[Coalescing] {
+fn coalesce(
+  problem: Problem,
+  rematerializable: List[Bool],
+  ranges: own List[LiveRange],
+  affinities: List[Affinity],
+) -> Option[Coalescing] {
   var bundles: List[Bundle] = []
   var bundle_of: List[UInt64] = []
   var index: UInt64 = 0
   for (spans, accesses) in own ranges {
-    mut bundles.push(Bundle(class: problem.classes.get(index)?, own spans, own accesses))
+    let is_rematerializable = rematerializable.get(index) == Some(true)
+    mut bundles.push(Bundle(class: problem.classes.get(index)?, is_rematerializable, own spans, own accesses))
     mut bundle_of.push(index)
     index = integers.checked_add(index, 1)?
   }
@@ -954,14 +967,18 @@ fn coalesce(problem: Problem, ranges: own List[LiveRange], affinities: List[Affi
     let retained = if is_first_larger { first } else { second }
     let absorbed = if is_first_larger { second } else { first }
     let class = bundles.get(first)?.class
-    if class != bundles.get(second)?.class || overlaps(bundles.get(retained)?.spans, bundles.get(absorbed)?.spans) {
+    let is_rematerializable = bundles.get(first)?.is_rematerializable
+    if class != bundles.get(second)?.class
+      || is_rematerializable != bundles.get(second)?.is_rematerializable
+      || overlaps(bundles.get(retained)?.spans, bundles.get(absorbed)?.spans)
+    {
       mut unmerged.push(affinity)
       continue
     }
     let emptied = mut bundles.get_mut(absorbed)?
     let spans = own emptied.spans
     let accesses = own emptied.accesses
-    emptied = Bundle(class, spans: [], accesses: [])
+    emptied = Bundle(class, is_rematerializable, spans: [], accesses: [])
     for span in spans {
       let owner = mut bundle_of.get_mut(span.register.index)?
       owner = retained
@@ -976,40 +993,40 @@ fn coalesce(problem: Problem, ranges: own List[LiveRange], affinities: List[Affi
   Some(Coalescing(own bundles, own bundle_of, own unmerged))
 }
 
-transparent proof fn is_justified(trace: Trace, entry: List[Holding], register: VirtualRegister) -> Bool {
+transparent proof fn is_justified(
+  trace: Trace,
+  entry: List[Holding],
+  defined_entry: List[VirtualRegister],
+  register: VirtualRegister,
+) -> Bool {
   match trace {
     Defined => true
     Lost => false
     Inherited(location) => is_held(entry, location, register)
+    DefinedAtEntry => defined_entry.contains(register)
   }
+}
+
+transparent proof fn is_defined_traced(
+  facts: Facts,
+  defined_entry: List[VirtualRegister],
+  steps: List[Step],
+  step: Integer,
+) -> Bool
+  requires 0 <= step && step <= steps.length()
+{
+  forall register: VirtualRegister =>
+    facts.is_defined(register) ==> is_defined_before(steps, step, register) || defined_entry.contains(register)
 }
 
 transparent proof fn is_traced(
   facts: Facts,
   entry: List[Holding],
+  defined_entry: List[VirtualRegister],
   block: UInt64,
   steps: List[Step],
   locations: List[StepLocations],
-  insertions: List[InsertedMoves],
-  step: Integer,
-) -> Bool
-  requires 0 <= step && step <= steps.length()
-  requires locations.length() == steps.length()
-  requires forall i in 0..steps.length() => is_step_shaped(steps[i], locations[i])
-{
-  forall location: Location =>
-    forall register: VirtualRegister =>
-      facts.holds(location, register) ==>
-        is_justified(trace_before_moves(block, steps, locations, insertions, step, location, register), entry, register)
-}
-
-transparent proof fn is_traced_after_moves(
-  facts: Facts,
-  entry: List[Holding],
-  block: UInt64,
-  steps: List[Step],
-  locations: List[StepLocations],
-  insertions: List[InsertedMoves],
+  insertions: List[InsertedTransfers],
   step: Integer,
 ) -> Bool
   requires 0 <= step && step <= steps.length()
@@ -1020,36 +1037,69 @@ transparent proof fn is_traced_after_moves(
     forall register: VirtualRegister =>
       facts.holds(location, register) ==>
         is_justified(
-          trace_before_moves(
-            block,
-            steps,
-            locations,
-            insertions,
-            step,
-            location: trace_insertion(insertions, MovePoint(block, before_step: step), location),
-            register,
-          ),
+          trace_before_transfers(block, steps, locations, insertions, step, location, register),
           entry,
+          defined_entry,
           register,
         )
 }
 
-fn Facts.apply_insertion(mut self, insertions: List[InsertedMoves], point: MovePoint)
-  ensures forall location: Location =>
-    forall register: VirtualRegister =>
-      self.holds(location, register) ==> old(self).holds(trace_insertion(insertions, point, location), register)
+transparent proof fn is_traced_after_transfers(
+  facts: Facts,
+  entry: List[Holding],
+  defined_entry: List[VirtualRegister],
+  block: UInt64,
+  steps: List[Step],
+  locations: List[StepLocations],
+  insertions: List[InsertedTransfers],
+  step: Integer,
+) -> Bool
+  requires 0 <= step && step <= steps.length()
+  requires locations.length() == steps.length()
+  requires forall i in 0..steps.length() => is_step_shaped(steps[i], locations[i])
 {
-  if find_insertion(insertions, point) is Some(index) {
-    mut self.apply(insertions[index].moves)
+  forall location: Location =>
+    forall register: VirtualRegister =>
+      facts.holds(location, register) ==>
+        is_justified(
+          trace_after_transfers(block, steps, locations, insertions, step, location, register),
+          entry,
+          defined_entry,
+          register,
+        )
+}
+
+fn Facts.apply_transfer_insertion(
+  mut self,
+  insertions: List[InsertedTransfers],
+  point: MovePoint,
+) -> Result[Unit, Violation]
+  ensures result is Ok(_) ==>
+    (forall register: VirtualRegister => self.is_defined(register) == old(self).is_defined(register))
+  ensures result is Ok(_) ==>
+    (forall location: Location =>
+      forall register: VirtualRegister =>
+        self.holds(location, register) ==>
+          match trace_transfer_insertion(insertions, point, location, register) {
+            From(origin) => old(self).holds(origin, register)
+            Rematerialized => old(self).is_defined(register)
+            Overwritten => false
+          })
+{
+  if find_transfer_insertion(insertions, point) is Some(index) {
+    mut self.apply_transfers(insertions[index].transfers, point)
+  } else {
+    Ok(Unit)
   }
 }
 
 transparent proof fn is_delivered(
   entry: List[Holding],
+  defined_entry: List[VirtualRegister],
   block: UInt64,
   steps: List[Step],
   locations: List[StepLocations],
-  insertions: List[InsertedMoves],
+  insertions: List[InsertedTransfers],
   step: Integer,
   location: Location,
   register: VirtualRegister,
@@ -1059,26 +1109,20 @@ transparent proof fn is_delivered(
   requires forall i in 0..steps.length() => is_step_shaped(steps[i], locations[i])
 {
   is_justified(
-    trace_before_moves(
-      block,
-      steps,
-      locations,
-      insertions,
-      step,
-      location: trace_insertion(insertions, MovePoint(block, before_step: step), location),
-      register,
-    ),
+    trace_after_transfers(block, steps, locations, insertions, step, location, register),
     entry,
+    defined_entry,
     register,
   )
 }
 
 transparent proof fn delivers_inputs(
   entry: List[Holding],
+  defined_entry: List[VirtualRegister],
   block: UInt64,
   steps: List[Step],
   locations: List[StepLocations],
-  insertions: List[InsertedMoves],
+  insertions: List[InsertedTransfers],
   step: Integer,
 ) -> Bool
   requires 0 <= step && step < steps.length()
@@ -1089,6 +1133,7 @@ transparent proof fn delivers_inputs(
     steps[step].registers[i].input() is Some(register) ==>
       is_delivered(
         entry,
+        defined_entry,
         block,
         steps,
         locations,
@@ -1098,11 +1143,22 @@ transparent proof fn delivers_inputs(
         register,
       ))
     && (forall i in 0..steps[step].places.length() =>
-      is_delivered(entry, block, steps, locations, insertions, step, locations[step].places[i], steps[step].places[i]))
+      is_delivered(
+        entry,
+        defined_entry,
+        block,
+        steps,
+        locations,
+        insertions,
+        step,
+        locations[step].places[i],
+        steps[step].places[i],
+      ))
     && (forall i in 0..steps[step].fixed.length() =>
       steps[step].fixed[i].operand.input() is Some(register) ==>
         is_delivered(
           entry,
+          defined_entry,
           block,
           steps,
           locations,
@@ -1210,39 +1266,45 @@ fn find_undelivered(facts: Facts, step: Step, locations: StepLocations) -> Optio
 
 fn simulate_block(
   entry: List[Holding],
+  defined_entry: List[VirtualRegister],
   block: UInt64,
   steps: List[Step],
   locations: List[StepLocations],
-  insertions: List[InsertedMoves],
+  insertions: List[InsertedTransfers],
 ) -> Result[Facts, Violation]
   requires locations.length() == steps.length()
   requires forall i in 0..steps.length() => is_step_shaped(steps[i], locations[i])
   requires forall i in 0..steps.length() => has_distinct_outputs(steps[i], locations[i])
   ensures result is Ok(exit) ==>
-    is_traced_after_moves(exit, entry, block, steps, locations, insertions, step: steps.length())
+    is_traced_after_transfers(exit, entry, defined_entry, block, steps, locations, insertions, step: steps.length())
+      && is_defined_traced(exit, defined_entry, steps, step: steps.length())
   ensures result is Ok(_) ==>
-    (forall step in 0..steps.length() => delivers_inputs(entry, block, steps, locations, insertions, step))
+    (forall step in 0..steps.length() =>
+      delivers_inputs(entry, defined_entry, block, steps, locations, insertions, step))
 {
-  var facts = Facts.of(entry)
+  var facts = Facts.of(entry, defined_entry)
   proof {
-    assert is_traced(facts, entry, block, steps, locations, insertions, step: 0)
+    assert is_traced(facts, entry, defined_entry, block, steps, locations, insertions, step: 0)
+    assert is_defined_traced(facts, defined_entry, steps, step: 0)
   }
   for index in 0..steps.length()
-    invariant is_traced(facts, entry, block, steps, locations, insertions, step: index)
-    invariant forall step in 0..index => delivers_inputs(entry, block, steps, locations, insertions, step)
+    invariant is_traced(facts, entry, defined_entry, block, steps, locations, insertions, step: index)
+    invariant is_defined_traced(facts, defined_entry, steps, step: index)
+    invariant forall step in 0..index =>
+      delivers_inputs(entry, defined_entry, block, steps, locations, insertions, step)
   {
     let step = steps[index]
     let point = MovePoint(block, before_step: index)
-    mut facts.apply_insertion(insertions, point)
+    mut facts.apply_transfer_insertion(insertions, point)?
     proof {
-      assert is_traced_after_moves(facts, entry, block, steps, locations, insertions, step: index)
+      assert is_traced_after_transfers(facts, entry, defined_entry, block, steps, locations, insertions, step: index)
     }
     if find_undelivered(facts, step, locations[index]) is Some(undelivered) {
       return Err(Violation.WrongValue(point, operand: undelivered.operand, expected: undelivered.expected))
     }
     mut facts.execute(step, locations[index])
   }
-  mut facts.apply_insertion(insertions, MovePoint(block, before_step: steps.length()))
+  mut facts.apply_transfer_insertion(insertions, MovePoint(block, before_step: steps.length()))?
   Ok(own facts)
 }
 
@@ -1254,16 +1316,38 @@ fn is_shaped(problem: Problem, proposal: Proposal) -> Bool
       i < proposal.operands.length() && is_block_shaped(problem, problem.blocks[i], proposal.operands[i]))
 }
 
-fn find_misplaced_insertion(problem: Problem, proposal: Proposal) -> Option[Violation]
+fn find_misplaced_transfer_insertion(
+  problem: Problem,
+  rematerializable: List[Bool],
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+) -> Option[Violation]
+  requires rematerializable.length() == problem.classes.length()
   ensures result is None ==>
-    (forall i in 0..proposal.moves.length() =>
-      is_insertion_placed(problem, proposal.spill_slots, proposal.moves, index: i))
+    (forall i in 0..transfers.length() =>
+      is_transfer_insertion_placed(problem, rematerializable, proposal.spill_slots, transfers, index: i))
 {
-  for index in 0..proposal.moves.length()
-    invariant forall i in 0..index => is_insertion_placed(problem, proposal.spill_slots, proposal.moves, index: i)
+  for index in 0..transfers.length()
+    invariant forall i in 0..index =>
+      is_transfer_insertion_placed(problem, rematerializable, proposal.spill_slots, transfers, index: i)
   {
-    if !is_insertion_placed(problem, proposal.spill_slots, proposal.moves, index) {
+    let insertion = transfers[index]
+    if (index > 0 && !is_before(transfers[index - 1].point, insertion.point))
+      || find_transfer_insertion(transfers, insertion.point) != Some(index)
+      || !is_executed(problem, insertion.point)
+    {
       return Some(Violation.WrongShape)
+    }
+    for transfer in insertion.transfers
+      invariant forall j in 0..visited.length() =>
+        is_transfer_placed(problem, rematerializable, proposal.spill_slots, insertion.transfers[j])
+    {
+      if !is_transfer_placed(problem, rematerializable, proposal.spill_slots, transfer) {
+        return match transfer {
+          Copy(_) => Some(Violation.WrongShape)
+          Rematerialize(register, ..) => Some(Violation.InvalidRematerialization(point: insertion.point, register))
+        }
+      }
     }
   }
   None
@@ -1324,9 +1408,15 @@ fn find_misplaced_in_block(problem: Problem, proposal: Proposal, block: UInt64) 
   None
 }
 
-fn find_misplaced(problem: Problem, proposal: Proposal) -> Option[Violation]
+fn find_misplaced_with_transfers(
+  problem: Problem,
+  rematerializable: List[Bool],
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+) -> Option[Violation]
+  requires rematerializable.length() == problem.classes.length()
   requires has_shape(problem, proposal)
-  ensures result is None ==> is_placed(problem, proposal)
+  ensures result is None ==> is_placed_with_transfers(problem, rematerializable, proposal, transfers)
 {
   for index in 0..problem.blocks.length()
     invariant forall block in 0..index => is_block_placed(problem, proposal, block)
@@ -1335,7 +1425,32 @@ fn find_misplaced(problem: Problem, proposal: Proposal) -> Option[Violation]
       return Some(own violation)
     }
   }
-  find_misplaced_insertion(problem, proposal)
+  find_misplaced_transfer_insertion(problem, rematerializable, proposal, transfers)
+}
+
+type PendingRematerialization(register: VirtualRegister, target: Location, class: RegisterClass)
+
+type PendingTransfers(moves: List[Move], rematerializations: List[PendingRematerialization])
+
+fn PendingTransfers.empty() -> PendingTransfers {
+  PendingTransfers(moves: [], rematerializations: [])
+}
+
+type ValueSource =
+  | FromLocation(location: Location)
+  | ByRematerialization(register: VirtualRegister)
+
+fn PendingTransfers.add(mut self, source: ValueSource, target: Location, class: RegisterClass) {
+  match source {
+    FromLocation(location) => mut self.moves.push(Move(source: location, target, class))
+    ByRematerialization(register) =>
+      mut self.rematerializations.push(PendingRematerialization(register, target, class))
+  }
+}
+
+fn PendingTransfers.append_from(mut self, other: PendingTransfers) {
+  mut self.moves.append_items(other.moves)
+  mut self.rematerializations.append_items(other.rematerializations)
 }
 
 type Edge(source: UInt64, successor: UInt64)
@@ -1344,14 +1459,23 @@ type SlotWrite(bundle: UInt64, cells: StepCells)
 
 type EdgeMoves(
   at_start: List[List[Holding]],
-  at_entry: List[List[Move]],
-  before_branch: List[List[Move]],
-  at_exit: List[List[Move]],
+  at_entry: List[PendingTransfers],
+  before_branch: List[PendingTransfers],
+  at_exit: List[PendingTransfers],
   slot_writes: List[SlotWrite],
   arrival_count: UInt64,
 )
 
-type ValueLocations(assignment: Assignment, coalescing: Coalescing, spilled: Set[VirtualRegister])
+type ValueLocations(
+  assignment: Assignment,
+  coalescing: Coalescing,
+  rematerializable: List[Bool],
+  spilled: Set[VirtualRegister],
+)
+
+fn ValueLocations.is_rematerializable(self, value: VirtualRegister) -> Bool {
+  self.rematerializable.get(value.index) == Some(true)
+}
 
 fn ValueLocations.locate(self, value: VirtualRegister, cell: UInt64) -> Option[Location] {
   Some(self.assignment.location_at(self.coalescing.bundle_of.get(value.index)?, cell))
@@ -1361,12 +1485,15 @@ fn ValueLocations.home_of(self, value: VirtualRegister) -> Option[Location] {
   Some(home_of_bundle(self.coalescing.bundle_of.get(value.index)?))
 }
 
-fn ValueLocations.read(mut self, value: VirtualRegister, cell: UInt64) -> Option[Location] {
+fn ValueLocations.read_source(mut self, value: VirtualRegister, cell: UInt64) -> Option[ValueSource] {
   let location = self.locate(value, cell)?
   if location is InSpillSlot(_) {
+    if self.is_rematerializable(value) {
+      return Some(ValueSource.ByRematerialization(value))
+    }
     mut self.spilled.insert(value)
   }
-  Some(location)
+  Some(ValueSource.FromLocation(location))
 }
 
 fn ValueLocations.reserve_before_branch(
@@ -1405,9 +1532,15 @@ fn list_entering_edges(blocks: List[Block]) -> List[List[Edge]] {
   entering
 }
 
-fn append_at(groups: mut List[List[Move]], index: UInt64, move: Move) -> Option[Unit] {
+fn append_transfer_at(
+  groups: mut List[PendingTransfers],
+  index: UInt64,
+  source: ValueSource,
+  target: Location,
+  class: RegisterClass,
+) -> Option[Unit] {
   let group = mut groups.get_mut(index)?
-  mut group.push(move)
+  mut group.add(source, target, class)
   Some(Unit)
 }
 
@@ -1450,22 +1583,25 @@ fn EdgeMoves.add(
 ) -> Option[Unit] {
   match kind {
     Exit => {
-      let source = mut values.read(value, source_last)?
-      append_at(mut self.at_exit, edge.source, Move(source, target: destination, class))
+      let source = mut values.read_source(value, source_last)?
+      append_transfer_at(mut self.at_exit, edge.source, source, destination, class)
     }
     SoleEntry => {
-      let source = mut values.read(value, source_last)?
-      append_at(mut self.at_entry, target, Move(source, target: destination, class))
+      let source = mut values.read_source(value, source_last)?
+      append_transfer_at(mut self.at_entry, target, source, destination, class)
     }
     Critical(branch) => {
-      if mut values.read(value, source_last)? == destination {
+      if values.locate(value, source_last)? == destination {
+        if destination is InSpillSlot(_) && !values.is_rematerializable(value) {
+          mut values.spilled.insert(value)
+        }
         return Some(Unit)
       }
       if destination is InSpillSlot(bundle) {
         mut self.slot_writes.push(SlotWrite(bundle, cells: branch))
       }
-      let source = mut values.read(value, branch.early)?
-      append_at(mut self.before_branch, edge.source, Move(source, target: destination, class))
+      let source = mut values.read_source(value, branch.early)?
+      append_transfer_at(mut self.before_branch, edge.source, source, destination, class)
     }
   }
 }
@@ -1506,8 +1642,23 @@ fn EdgeMoves.carry_live_value(
     }
   }
   if needs_reload {
+    if values.is_rematerializable(value) {
+      return append_transfer_at(
+        mut self.at_entry,
+        target,
+        ValueSource.ByRematerialization(value),
+        destination,
+        class,
+      )
+    }
     mut values.spilled.insert(value)
-    return append_at(mut self.at_entry, target, Move(source: values.home_of(value)?, target: destination, class))
+    return append_transfer_at(
+      mut self.at_entry,
+      target,
+      ValueSource.FromLocation(values.home_of(value)?),
+      destination,
+      class,
+    )
   }
   var start = destination
   for edge in entering {
@@ -1524,6 +1675,26 @@ fn EdgeMoves.carry_live_value(
   if start is InRegister(_) { mut self.state_start(target, start, value) } else { Some(Unit) }
 }
 
+fn classify_argument_edge(
+  problem: Problem,
+  numbered: List[BlockCells],
+  values: ValueLocations,
+  entering: List[Edge],
+  source: UInt64,
+  argument: VirtualRegister,
+) -> Option[EdgeKind] {
+  let kind = classify_edge(problem, numbered, entering, source)?
+  let source_last = numbered.get(source)?.last
+  if kind is SoleEntry
+    && values.is_rematerializable(argument)
+    && values.locate(argument, source_last)? is InSpillSlot(_)
+  {
+    Some(EdgeKind.Critical(branch: numbered.get(source)?.steps.last()?))
+  } else {
+    Some(kind)
+  }
+}
+
 fn EdgeMoves.carry_argument(
   mut self,
   problem: Problem,
@@ -1536,10 +1707,13 @@ fn EdgeMoves.carry_argument(
 ) -> Option[Unit] {
   let class = class_of(problem, parameter)?
   let destination = values.locate(parameter, numbered.get(target)?.entry)?
+  if destination is InSpillSlot(_) && values.is_rematerializable(parameter) {
+    return Some(Unit)
+  }
   var needs_arrival_slot = false
   for edge in entering {
-    let kind = classify_edge(problem, numbered, entering, edge.source)?
     let argument = problem.blocks.get(edge.source)?.successors.get(edge.successor)?.arguments.get(position)?
+    let kind = classify_argument_edge(problem, numbered, values, entering, edge.source, argument)?
     if !accepts_early_write(mut values, kind, argument, numbered.get(edge.source)?.last, destination)? {
       needs_arrival_slot = true
     }
@@ -1548,12 +1722,12 @@ fn EdgeMoves.carry_argument(
   if needs_arrival_slot {
     arrival = home_of_bundle(integers.checked_add(values.coalescing.bundles.length(), self.arrival_count)?)
     self.arrival_count = integers.checked_add(self.arrival_count, 1)?
-    append_at(mut self.at_entry, target, Move(source: arrival, target: destination, class))?
+    append_transfer_at(mut self.at_entry, target, ValueSource.FromLocation(arrival), destination, class)?
   }
   var start = arrival
   for edge in entering {
-    let kind = classify_edge(problem, numbered, entering, edge.source)?
     let argument = problem.blocks.get(edge.source)?.successors.get(edge.successor)?.arguments.get(position)?
+    let kind = classify_argument_edge(problem, numbered, values, entering, edge.source, argument)?
     let source_last = numbered.get(edge.source)?.last
     mut self.add(mut values, kind, edge, target, argument, source_last, arrival, class)?
     if kind is SoleEntry {
@@ -1573,9 +1747,9 @@ fn resolve_edges(
   let entering = list_entering_edges(problem.blocks)
   var moves = EdgeMoves(
     at_start: List.filled([], count),
-    at_entry: List.filled([], count),
-    before_branch: List.filled([], count),
-    at_exit: List.filled([], count),
+    at_entry: List.filled(PendingTransfers.empty(), count),
+    before_branch: List.filled(PendingTransfers.empty(), count),
+    at_exit: List.filled(PendingTransfers.empty(), count),
     slot_writes: [],
     arrival_count: 0,
   )
@@ -1658,13 +1832,57 @@ fn find_unsupported(
   None
 }
 
+transparent proof fn is_defined_passed(
+  exit: Facts,
+  parameters: List[VirtualRegister],
+  arguments: List[VirtualRegister],
+  register: VirtualRegister,
+) -> Bool
+  requires arguments.length() == parameters.length()
+{
+  if exists i in 0..parameters.length() => parameters[i] == register {
+    forall i in 0..parameters.length() => parameters[i] == register ==> exit.is_defined(arguments[i])
+  } else {
+    exit.is_defined(register)
+  }
+}
+
+fn find_unsupported_defined(
+  exit: Facts,
+  defined_entry: List[VirtualRegister],
+  parameters: List[VirtualRegister],
+  arguments: List[VirtualRegister],
+) -> Option[VirtualRegister]
+  requires arguments.length() == parameters.length()
+  ensures result is None ==>
+    (forall i in 0..defined_entry.length() => is_defined_passed(exit, parameters, arguments, defined_entry[i]))
+{
+  let passed = map_arguments(parameters, arguments)
+  for register in defined_entry
+    invariant forall i in 0..visited.length() => is_defined_passed(exit, parameters, arguments, defined_entry[i])
+  {
+    let is_supported = match passed.get(register) {
+      Some(registers) => forall i in 0..registers.length() => exit.has_defined(registers[i])
+      None => exit.has_defined(register)
+    }
+    if !is_supported {
+      return Some(register)
+    }
+  }
+  None
+}
+
 type Holding(location: Location, register: VirtualRegister)
 
 transparent proof fn is_held(entry: List[Holding], location: Location, register: VirtualRegister) -> Bool {
   exists i in 0..entry.length() => entry[i].location == location && entry[i].register == register
 }
 
-type Facts(holders: Map[Location, List[VirtualRegister]], locations_of: Map[VirtualRegister, List[Location]])
+type Facts(
+  holders: Map[Location, List[VirtualRegister]],
+  locations_of: Map[VirtualRegister, List[Location]],
+  defined: Map[VirtualRegister, Unit],
+)
   invariant forall location: Location =>
     forall register: VirtualRegister =>
       is_listed(holders, location, register) ==> is_indexed(locations_of, register, location)
@@ -1710,6 +1928,10 @@ transparent proof fn Facts.holds(self, location: Location, register: VirtualRegi
   is_listed(self.holders, location, register)
 }
 
+transparent proof fn Facts.is_defined(self, register: VirtualRegister) -> Bool {
+  self.defined.model().contains_key(register)
+}
+
 fn Facts.contains(self, location: Location, register: VirtualRegister) -> Bool
   ensures result == self.holds(location, register)
 {
@@ -1719,10 +1941,17 @@ fn Facts.contains(self, location: Location, register: VirtualRegister) -> Bool
   }
 }
 
+fn Facts.has_defined(self, register: VirtualRegister) -> Bool
+  ensures result == self.is_defined(register)
+{
+  self.defined.get(register) is Some(_)
+}
+
 fn Facts.forget_location(mut self, location: Location)
   ensures forall other: Location =>
     forall register: VirtualRegister =>
       self.holds(other, register) ==> old(self).holds(other, register) && other != location
+  ensures forall register: VirtualRegister => self.is_defined(register) == old(self).is_defined(register)
 {
   mut self.holders.remove(location)
 }
@@ -1746,6 +1975,7 @@ fn Facts.forget_register(mut self, register: VirtualRegister)
   ensures forall location: Location =>
     forall other: VirtualRegister =>
       self.holds(location, other) ==> old(self).holds(location, other) && other != register
+  ensures forall other: VirtualRegister => self.is_defined(other) == old(self).is_defined(other)
 {
   if self.locations_of.get(register) is Some(existing) {
     let locations = copy existing
@@ -1757,6 +1987,7 @@ fn Facts.forget_register(mut self, register: VirtualRegister)
       invariant forall other_location: Location =>
         forall other: VirtualRegister =>
           self.holds(other_location, other) ==> is_indexed(self.locations_of, other, other_location)
+      invariant forall other: VirtualRegister => self.is_defined(other) == old(self).is_defined(other)
     {
       if self.holders.get(location) is Some(registers) {
         let remaining = list_others(registers, excluded: register)
@@ -1775,15 +2006,25 @@ fn Facts.define(mut self, location: Location, register: VirtualRegister)
   ensures forall other: Location =>
     forall held: VirtualRegister =>
       self.holds(other, held) ==> (if other == location { held == register } else { old(self).holds(other, held) })
+  ensures forall other: VirtualRegister => self.is_defined(other) == old(self).is_defined(other)
 {
   record_location(mut self.locations_of, register, location)
   mut self.holders.insert(location, value: [register])
+}
+
+fn Facts.define_register(mut self, register: VirtualRegister)
+  ensures forall location: Location =>
+    forall held: VirtualRegister => self.holds(location, held) == old(self).holds(location, held)
+  ensures forall other: VirtualRegister => self.is_defined(other) == (old(self).is_defined(other) || other == register)
+{
+  mut self.defined.insert(register, value: Unit)
 }
 
 fn Facts.assume(mut self, location: Location, register: VirtualRegister)
   ensures forall other: Location =>
     forall held: VirtualRegister =>
       self.holds(other, held) ==> old(self).holds(other, held) || (other == location && held == register)
+  ensures forall other: VirtualRegister => self.is_defined(other) == old(self).is_defined(other)
 {
   var registers: List[VirtualRegister] = match self.holders.get(location) {
     Some(registers) => copy registers
@@ -1794,18 +2035,28 @@ fn Facts.assume(mut self, location: Location, register: VirtualRegister)
   mut self.holders.insert(location, value: own registers)
 }
 
-fn Facts.of(entry: List[Holding]) -> Facts
+fn Facts.of(entry: List[Holding], defined_entry: List[VirtualRegister]) -> Facts
   ensures forall location: Location =>
     forall register: VirtualRegister => result.holds(location, register) ==> is_held(entry, location, register)
+  ensures forall register: VirtualRegister => result.is_defined(register) ==> defined_entry.contains(register)
 {
-  var facts = Facts(holders: [:], locations_of: [:])
+  var facts = Facts(holders: [:], locations_of: [:], defined: [:])
   for holding in entry
     invariant forall location: Location =>
       forall register: VirtualRegister =>
         facts.holds(location, register) ==>
           (exists i in 0..visited.length() => entry[i].location == location && entry[i].register == register)
+    invariant forall register: VirtualRegister => !facts.is_defined(register)
   {
     mut facts.assume(holding.location, holding.register)
+  }
+  for register in defined_entry
+    invariant forall location: Location =>
+      forall held: VirtualRegister => facts.holds(location, held) ==> is_held(entry, location, held)
+    invariant forall other: VirtualRegister =>
+      facts.is_defined(other) ==> (exists i in 0..visited.length() => defined_entry[i] == other)
+  {
+    mut facts.define_register(register)
   }
   facts
 }
@@ -1815,6 +2066,7 @@ fn Facts.move(mut self, move: Move)
     forall register: VirtualRegister =>
       self.holds(location, register) ==>
         old(self).holds(if location == move.target { move.source } else { location }, register)
+  ensures forall register: VirtualRegister => self.is_defined(register) == old(self).is_defined(register)
 {
   let held: Option[List[VirtualRegister]] = match self.holders.get(move.source) {
     Some(registers) => Some(copy registers)
@@ -1829,6 +2081,8 @@ fn Facts.move(mut self, move: Move)
               is_indexed(self.locations_of, other_register, other_location)
         invariant forall visited_register: VirtualRegister =>
           visited.contains(visited_register) ==> is_indexed(self.locations_of, visited_register, move.target)
+        invariant forall other_register: VirtualRegister =>
+          self.is_defined(other_register) == old(self).is_defined(other_register)
       {
         record_location(mut self.locations_of, register, move.target)
       }
@@ -1838,25 +2092,47 @@ fn Facts.move(mut self, move: Move)
   }
 }
 
-fn Facts.apply(mut self, moves: List[Move])
-  ensures forall location: Location =>
-    forall register: VirtualRegister =>
-      self.holds(location, register) ==> old(self).holds(trace_moves(moves, count: moves.length(), location), register)
+fn Facts.apply_transfers(mut self, transfers: List[Transfer], point: MovePoint) -> Result[Unit, Violation]
+  ensures result is Ok(_) ==>
+    (forall register: VirtualRegister => self.is_defined(register) == old(self).is_defined(register))
+  ensures result is Ok(_) ==>
+    (forall location: Location =>
+      forall register: VirtualRegister =>
+        self.holds(location, register) ==>
+          match trace_transfers(transfers, count: transfers.length(), location, register) {
+            From(origin) => old(self).holds(origin, register)
+            Rematerialized => old(self).is_defined(register)
+            Overwritten => false
+          })
 {
   proof {
-    trace_no_moves(moves)
+    trace_no_transfers(transfers)
   }
-  for index, move in moves.enumerate()
+  for index, transfer in transfers.enumerate()
+    invariant forall register: VirtualRegister => self.is_defined(register) == old(self).is_defined(register)
     invariant forall location: Location =>
       forall register: VirtualRegister =>
         self.holds(location, register) ==>
-          old(self).holds(trace_moves(moves, count: visited.length(), location), register)
+          match trace_transfers(transfers, count: visited.length(), location, register) {
+            From(origin) => old(self).holds(origin, register)
+            Rematerialized => old(self).is_defined(register)
+            Overwritten => false
+          }
   {
     proof {
-      extend_traced_moves(moves, count: index)
+      extend_traced_transfers(transfers, count: index)
     }
-    mut self.move(move)
+    match transfer {
+      Copy(move) => mut self.move(move)
+      Rematerialize(register, target, ..) => {
+        if !self.has_defined(register) {
+          return Err(Violation.InvalidRematerialization(point, register))
+        }
+        mut self.define(Location.InRegister(target), register)
+      }
+    }
   }
+  Ok(Unit)
 }
 
 transparent proof fn has_distinct_outputs(step: Step, locations: StepLocations) -> Bool
@@ -1886,6 +2162,7 @@ fn Facts.forget_clobbered(mut self, clobbers: List[PhysicalRegister])
       self.holds(location, register) ==>
         old(self).holds(location, register)
           && (forall i in 0..clobbers.length() => location != Location.InRegister(clobbers[i]))
+  ensures forall register: VirtualRegister => self.is_defined(register) == old(self).is_defined(register)
 {
   for clobber in clobbers
     invariant forall location: Location =>
@@ -1893,6 +2170,7 @@ fn Facts.forget_clobbered(mut self, clobbers: List[PhysicalRegister])
         self.holds(location, register) ==>
           old(self).holds(location, register)
             && (forall i in 0..visited.length() => location != Location.InRegister(clobbers[i]))
+    invariant forall register: VirtualRegister => self.is_defined(register) == old(self).is_defined(register)
   {
     mut self.forget_location(Location.InRegister(clobber))
   }
@@ -1902,6 +2180,7 @@ fn Facts.forget_redefined(mut self, step: Step)
   ensures forall location: Location =>
     forall register: VirtualRegister =>
       self.holds(location, register) ==> old(self).holds(location, register) && !redefines(step, register)
+  ensures forall register: VirtualRegister => self.is_defined(register) == old(self).is_defined(register)
 {
   for operand in step.registers
     invariant forall location: Location =>
@@ -1909,6 +2188,7 @@ fn Facts.forget_redefined(mut self, step: Step)
         self.holds(location, register) ==>
           old(self).holds(location, register)
             && (forall i in 0..visited.length() => step.registers[i].output() != Some(register))
+    invariant forall register: VirtualRegister => self.is_defined(register) == old(self).is_defined(register)
   {
     if operand.output() is Some(redefined) {
       mut self.forget_register(redefined)
@@ -1921,6 +2201,7 @@ fn Facts.forget_redefined(mut self, step: Step)
           old(self).holds(location, register)
             && (forall i in 0..step.registers.length() => step.registers[i].output() != Some(register))
             && (forall i in 0..visited.length() => step.fixed[i].operand.output() != Some(register))
+    invariant forall register: VirtualRegister => self.is_defined(register) == old(self).is_defined(register)
   {
     if fixed.operand.output() is Some(redefined) {
       mut self.forget_register(redefined)
@@ -1939,6 +2220,7 @@ fn Facts.execute(mut self, step: Step, locations: StepLocations)
         } else {
           old(self).holds(location, register) && !is_clobbered(step, location) && !redefines(step, register)
         })
+  ensures forall register: VirtualRegister => self.is_defined(register) ==> old(self).is_defined(register) || redefines(step, register)
 {
   mut self.forget_clobbered(step.clobbers)
   mut self.forget_redefined(step)
@@ -1953,9 +2235,12 @@ fn Facts.execute(mut self, step: Step, locations: StepLocations)
       forall register: VirtualRegister =>
         self.holds(location, register) && !is_written(step, locations, location) ==>
           old(self).holds(location, register) && !is_clobbered(step, location) && !redefines(step, register)
+    invariant forall register: VirtualRegister =>
+      self.is_defined(register) ==> old(self).is_defined(register) || redefines(step, register)
   {
     if step.registers[index].output() is Some(written) {
       mut self.define(Location.InRegister(locations.registers[index]), register: written)
+      mut self.define_register(written)
     }
   }
   for index in 0..step.fixed.length()
@@ -1976,53 +2261,112 @@ fn Facts.execute(mut self, step: Step, locations: StepLocations)
       forall register: VirtualRegister =>
         self.holds(location, register) && !is_written(step, locations, location) ==>
           old(self).holds(location, register) && !is_clobbered(step, location) && !redefines(step, register)
+    invariant forall register: VirtualRegister =>
+      self.is_defined(register) ==> old(self).is_defined(register) || redefines(step, register)
   {
     if step.fixed[index].operand.output() is Some(written) {
       mut self.define(Location.InRegister(step.fixed[index].register), register: written)
+      mut self.define_register(written)
     }
   }
 }
 
-theorem trace_no_move(moves: List[Move], location: Location)
-  ensures trace_moves(moves, count: 0, location) == location
+theorem trace_no_transfer(transfers: List[Transfer], location: Location, register: VirtualRegister)
+  ensures trace_transfers(transfers, count: 0, location, register) == TransferTrace.From(location)
 {}
 
-theorem trace_no_moves(moves: List[Move])
-  ensures forall location: Location => trace_moves(moves, count: 0, location) == location
+theorem trace_no_transfers(transfers: List[Transfer])
+  ensures forall location: Location =>
+    forall register: VirtualRegister =>
+      trace_transfers(transfers, count: 0, location, register) == TransferTrace.From(location)
 {
   assert forall location: Location =>
-    {
-      trace_no_move(moves, location)
-      trace_moves(moves, count: 0, location) == location
-    }
+    forall register: VirtualRegister =>
+      {
+        trace_no_transfer(transfers, location, register)
+        trace_transfers(transfers, count: 0, location, register) == TransferTrace.From(location)
+      }
 }
 
-theorem trace_last_move(moves: List[Move], count: Integer, location: Location)
-  requires 0 <= count && count < moves.length()
-  ensures trace_moves(moves, count: count + 1, location)
-    == trace_moves(moves, count, location: if location == moves[count].target { moves[count].source } else { location })
+theorem trace_last_transfer(
+  transfers: List[Transfer],
+  count: Integer,
+  location: Location,
+  register: VirtualRegister,
+)
+  requires 0 <= count && count < transfers.length()
+  ensures trace_transfers(transfers, count: count + 1, location, register)
+    == match transfers[count] {
+      Copy(move) =>
+        trace_transfers(
+          transfers,
+          count,
+          location: if location == move.target { move.source } else { location },
+          register,
+        )
+      Rematerialize(register: source, target, ..) =>
+        if Location.InRegister(target) == location {
+          if source == register {
+            TransferTrace.Rematerialized
+          } else {
+            TransferTrace.Overwritten
+          }
+        } else {
+          trace_transfers(transfers, count, location, register)
+        }
+    }
 {}
 
-theorem extend_traced_moves(moves: List[Move], count: Integer)
-  requires 0 <= count && count < moves.length()
+theorem extend_traced_transfers(transfers: List[Transfer], count: Integer)
+  requires 0 <= count && count < transfers.length()
   ensures forall location: Location =>
-    trace_moves(moves, count: count + 1, location)
-      == trace_moves(
-        moves,
-        count,
-        location: if location == moves[count].target { moves[count].source } else { location },
-      )
+    forall register: VirtualRegister =>
+      trace_transfers(transfers, count: count + 1, location, register)
+        == match transfers[count] {
+          Copy(move) =>
+            trace_transfers(
+              transfers,
+              count,
+              location: if location == move.target { move.source } else { location },
+              register,
+            )
+          Rematerialize(register: source, target, ..) =>
+            if Location.InRegister(target) == location {
+              if source == register {
+                TransferTrace.Rematerialized
+              } else {
+                TransferTrace.Overwritten
+              }
+            } else {
+              trace_transfers(transfers, count, location, register)
+            }
+        }
 {
   assert forall location: Location =>
-    {
-      trace_last_move(moves, count, location)
-      trace_moves(moves, count: count + 1, location)
-        == trace_moves(
-          moves,
-          count,
-          location: if location == moves[count].target { moves[count].source } else { location },
-        )
-    }
+    forall register: VirtualRegister =>
+      {
+        trace_last_transfer(transfers, count, location, register)
+        trace_transfers(transfers, count: count + 1, location, register)
+          == match transfers[count] {
+            Copy(move) =>
+              trace_transfers(
+                transfers,
+                count,
+                location: if location == move.target { move.source } else { location },
+                register,
+              )
+            Rematerialize(register: source, target, ..) =>
+              if Location.InRegister(target) == location {
+                if source == register {
+                  TransferTrace.Rematerialized
+                } else {
+                  TransferTrace.Overwritten
+                }
+              } else {
+                trace_transfers(transfers, count, location, register)
+              }
+          }
+      }
 }
 
 type Constraint =
@@ -2088,13 +2432,16 @@ fn split_every(problem: Problem, operands: List[List[List[Location]]]) -> Option
 transparent proof fn is_justified_across(
   problem: Problem,
   proposal: Proposal,
+  transfers: List[InsertedTransfers],
   entries: List[List[Holding]],
+  defined_entries: List[List[VirtualRegister]],
   block: UInt64,
   successor: Successor,
   holding: Holding,
 ) -> Bool
   requires has_shape(problem, proposal)
   requires entries.length() == problem.blocks.length()
+  requires defined_entries.length() == problem.blocks.length()
   requires block < problem.blocks.length()
   requires successor.block < problem.blocks.length()
   requires successor.arguments.length() == problem.blocks[successor.block].parameters.length()
@@ -2105,47 +2452,184 @@ transparent proof fn is_justified_across(
     forall i in 0..parameters.length() =>
       parameters[i] == holding.register ==>
         is_justified(
-          trace_block(problem, proposal, point, holding.location, successor.arguments[i]),
+          trace_block_transfers(problem, proposal, transfers, point, holding.location, successor.arguments[i]),
           entries[block],
+          defined_entries[block],
           successor.arguments[i],
         )
   } else {
     is_justified(
-      trace_block(problem, proposal, point, holding.location, holding.register),
+      trace_block_transfers(problem, proposal, transfers, point, holding.location, holding.register),
       entries[block],
+      defined_entries[block],
       holding.register,
     )
+  }
+}
+
+transparent proof fn is_defined_justified_across(
+  problem: Problem,
+  defined_entries: List[List[VirtualRegister]],
+  block: UInt64,
+  successor: Successor,
+  register: VirtualRegister,
+) -> Bool
+  requires defined_entries.length() == problem.blocks.length()
+  requires block < problem.blocks.length()
+  requires successor.block < problem.blocks.length()
+  requires successor.arguments.length() == problem.blocks[successor.block].parameters.length()
+{
+  let parameters = problem.blocks[successor.block].parameters
+  let steps = problem.blocks[block].steps
+  if exists i in 0..parameters.length() => parameters[i] == register {
+    forall i in 0..parameters.length() =>
+      parameters[i] == register ==>
+        is_defined_before(steps, step: steps.length(), register: successor.arguments[i])
+          || defined_entries[block].contains(successor.arguments[i])
+  } else {
+    is_defined_before(steps, step: steps.length(), register) || defined_entries[block].contains(register)
   }
 }
 
 transparent proof fn is_inductive_at(
   problem: Problem,
   proposal: Proposal,
+  transfers: List[InsertedTransfers],
   entries: List[List[Holding]],
+  defined_entries: List[List[VirtualRegister]],
   block: UInt64,
 ) -> Bool
   requires has_shape(problem, proposal)
   requires entries.length() == problem.blocks.length()
+  requires defined_entries.length() == problem.blocks.length()
   requires block < problem.blocks.length()
 {
   (forall step in 0..problem.blocks[block].steps.length() =>
-    delivers_inputs(entries[block], block, problem.blocks[block].steps, proposal.operands[block], proposal.moves, step))
+    delivers_inputs(
+      entries[block],
+      defined_entries[block],
+      block,
+      problem.blocks[block].steps,
+      proposal.operands[block],
+      transfers,
+      step,
+    ))
     && (forall s in 0..problem.blocks[block].successors.length() =>
       forall i in 0..entries[problem.blocks[block].successors[s].block].length() =>
         is_justified_across(
           problem,
           proposal,
+          transfers,
           entries,
+          defined_entries,
           block,
           problem.blocks[block].successors[s],
           entries[problem.blocks[block].successors[s].block][i],
         ))
+    && (forall s in 0..problem.blocks[block].successors.length() =>
+      forall i in 0..defined_entries[problem.blocks[block].successors[s].block].length() =>
+        is_defined_justified_across(
+          problem,
+          defined_entries,
+          block,
+          problem.blocks[block].successors[s],
+          defined_entries[problem.blocks[block].successors[s].block][i],
+        ))
+}
+
+theorem exit_defined_holds(
+  problem: Problem,
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+  entries: List[List[Holding]],
+  defined_entries: List[List[VirtualRegister]],
+  path: List[Passage],
+  position: Integer,
+  register: VirtualRegister,
+)
+  requires has_shape(problem, proposal)
+  requires entries.length() == problem.blocks.length()
+  requires defined_entries.length() == problem.blocks.length()
+  requires defined_entries.length() > 0 && defined_entries[0].length() == 0
+  requires forall block in 0..problem.blocks.length() =>
+    is_inductive_at(problem, proposal, transfers, entries, defined_entries, block)
+  requires is_path(problem, path)
+  requires 0 <= position && position < path.length()
+  requires is_defined_before(
+    problem.blocks[path[position].block].steps,
+    step: problem.blocks[path[position].block].steps.length(),
+    register,
+  )
+    || defined_entries[path[position].block].contains(register)
+  ensures is_defined_at_exit(problem, proposal, path, position, register)
+  decreases position, 1
+{
+  assert reached_block(problem, path, position) == path[position].block
+  if !is_defined_before(
+    problem.blocks[path[position].block].steps,
+    step: problem.blocks[path[position].block].steps.length(),
+    register,
+  ) {
+    entry_defined_holds(problem, proposal, transfers, entries, defined_entries, path, position, register)
+  }
+}
+
+theorem entry_defined_holds(
+  problem: Problem,
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+  entries: List[List[Holding]],
+  defined_entries: List[List[VirtualRegister]],
+  path: List[Passage],
+  position: Integer,
+  register: VirtualRegister,
+)
+  requires has_shape(problem, proposal)
+  requires entries.length() == problem.blocks.length()
+  requires defined_entries.length() == problem.blocks.length()
+  requires defined_entries.length() > 0 && defined_entries[0].length() == 0
+  requires forall block in 0..problem.blocks.length() =>
+    is_inductive_at(problem, proposal, transfers, entries, defined_entries, block)
+  requires is_path(problem, path)
+  requires 0 <= position && position <= path.length()
+  requires defined_entries[reached_block(problem, path, position)].contains(register)
+  ensures is_defined_at_entry(problem, proposal, path, position, register)
+  decreases position, 0
+{
+  if position > 0 {
+    let source = path[position - 1].block
+    let successor = problem.blocks[source].successors[path[position - 1].successor]
+    let parameters = problem.blocks[successor.block].parameters
+    assert is_inductive_at(problem, proposal, transfers, entries, defined_entries, source)
+    assert is_defined_justified_across(problem, defined_entries, source, successor, register)
+    if exists i in 0..parameters.length() => parameters[i] == register {
+      assert forall i in 0..parameters.length() =>
+        parameters[i] == register ==>
+          {
+            exit_defined_holds(
+              problem,
+              proposal,
+              transfers,
+              entries,
+              defined_entries,
+              path,
+              position: position - 1,
+              register: successor.arguments[i],
+            )
+            is_defined_at_exit(problem, proposal, path, position: position - 1, register: successor.arguments[i])
+          }
+    } else {
+      exit_defined_holds(problem, proposal, transfers, entries, defined_entries, path, position: position - 1, register)
+    }
+  }
 }
 
 theorem exit_facts_hold(
   problem: Problem,
   proposal: Proposal,
+  transfers: List[InsertedTransfers],
   entries: List[List[Holding]],
+  defined_entries: List[List[VirtualRegister]],
   path: List[Passage],
   position: Integer,
   location: Location,
@@ -2153,21 +2637,45 @@ theorem exit_facts_hold(
 )
   requires has_shape(problem, proposal)
   requires entries.length() == problem.blocks.length()
+  requires defined_entries.length() == problem.blocks.length()
   requires entries.length() > 0 && entries[0].length() == 0
-  requires forall block in 0..problem.blocks.length() => is_inductive_at(problem, proposal, entries, block)
+  requires defined_entries.length() > 0 && defined_entries[0].length() == 0
+  requires forall block in 0..problem.blocks.length() =>
+    is_inductive_at(problem, proposal, transfers, entries, defined_entries, block)
   requires is_path(problem, path)
   requires 0 <= position && position < path.length()
   requires is_justified(
-    trace_block(problem, proposal, exit_of(problem, path[position].block), location, register),
+    trace_block_transfers(problem, proposal, transfers, exit_of(problem, path[position].block), location, register),
     entries[path[position].block],
+    defined_entries[path[position].block],
     register,
   )
-  ensures holds_at_exit(problem, proposal, path, position, location, register)
+  ensures holds_at_exit_with_transfers(problem, proposal, transfers, path, position, location, register)
   decreases position, 1
 {
   assert reached_block(problem, path, position) == path[position].block
-  match trace_block(problem, proposal, exit_of(problem, path[position].block), location, register) {
-    Inherited(origin) => entry_facts_hold(problem, proposal, entries, path, position, location: origin, register)
+  match trace_block_transfers(problem, proposal, transfers, exit_of(problem, path[position].block), location, register) {
+    Inherited(origin) => entry_facts_hold(
+      problem,
+      proposal,
+      transfers,
+      entries,
+      defined_entries,
+      path,
+      position,
+      location: origin,
+      register,
+    )
+    DefinedAtEntry => entry_defined_holds(
+      problem,
+      proposal,
+      transfers,
+      entries,
+      defined_entries,
+      path,
+      position,
+      register,
+    )
     _ => {}
   }
 }
@@ -2175,7 +2683,9 @@ theorem exit_facts_hold(
 theorem entry_facts_hold(
   problem: Problem,
   proposal: Proposal,
+  transfers: List[InsertedTransfers],
   entries: List[List[Holding]],
+  defined_entries: List[List[VirtualRegister]],
   path: List[Passage],
   position: Integer,
   location: Location,
@@ -2183,29 +2693,69 @@ theorem entry_facts_hold(
 )
   requires has_shape(problem, proposal)
   requires entries.length() == problem.blocks.length()
+  requires defined_entries.length() == problem.blocks.length()
   requires entries.length() > 0 && entries[0].length() == 0
-  requires forall block in 0..problem.blocks.length() => is_inductive_at(problem, proposal, entries, block)
+  requires defined_entries.length() > 0 && defined_entries[0].length() == 0
+  requires forall block in 0..problem.blocks.length() =>
+    is_inductive_at(problem, proposal, transfers, entries, defined_entries, block)
   requires is_path(problem, path)
   requires 0 <= position && position <= path.length()
   requires is_held(entries[reached_block(problem, path, position)], location, register)
-  ensures holds_at_entry(problem, proposal, path, position, location, register)
+  ensures holds_at_entry_with_transfers(problem, proposal, transfers, path, position, location, register)
   decreases position, 0
 {
   if position > 0 {
     let source = path[position - 1].block
     let successor = problem.blocks[source].successors[path[position - 1].successor]
     let parameters = problem.blocks[successor.block].parameters
-    assert is_inductive_at(problem, proposal, entries, source)
-    assert is_justified_across(problem, proposal, entries, source, successor, Holding(location, register))
+    assert is_inductive_at(problem, proposal, transfers, entries, defined_entries, source)
+    assert is_justified_across(
+      problem,
+      proposal,
+      transfers,
+      entries,
+      defined_entries,
+      source,
+      successor,
+      Holding(location, register),
+    )
     if exists i in 0..parameters.length() => parameters[i] == register {
       assert forall i in 0..parameters.length() =>
         parameters[i] == register ==>
           {
-            exit_facts_hold(problem, proposal, entries, path, position: position - 1, location, successor.arguments[i])
-            holds_at_exit(problem, proposal, path, position: position - 1, location, successor.arguments[i])
+            exit_facts_hold(
+              problem,
+              proposal,
+              transfers,
+              entries,
+              defined_entries,
+              path,
+              position: position - 1,
+              location,
+              successor.arguments[i],
+            )
+            holds_at_exit_with_transfers(
+              problem,
+              proposal,
+              transfers,
+              path,
+              position: position - 1,
+              location,
+              successor.arguments[i],
+            )
           }
     } else {
-      exit_facts_hold(problem, proposal, entries, path, position: position - 1, location, register)
+      exit_facts_hold(
+        problem,
+        proposal,
+        transfers,
+        entries,
+        defined_entries,
+        path,
+        position: position - 1,
+        location,
+        register,
+      )
     }
   }
 }
@@ -2213,101 +2763,173 @@ theorem entry_facts_hold(
 theorem inductive_entries_deliver_operands(
   problem: Problem,
   proposal: Proposal,
+  transfers: List[InsertedTransfers],
   entries: List[List[Holding]],
+  defined_entries: List[List[VirtualRegister]],
   path: List[Passage],
 )
   requires has_shape(problem, proposal)
   requires entries.length() == problem.blocks.length()
+  requires defined_entries.length() == problem.blocks.length()
   requires entries.length() > 0 ==> entries[0].length() == 0
-  requires forall block in 0..problem.blocks.length() => is_inductive_at(problem, proposal, entries, block)
+  requires defined_entries.length() > 0 ==> defined_entries[0].length() == 0
+  requires forall block in 0..problem.blocks.length() =>
+    is_inductive_at(problem, proposal, transfers, entries, defined_entries, block)
   requires is_path(problem, path)
-  ensures delivers_operands(problem, proposal, path)
+  ensures delivers_operands_with_transfers(problem, proposal, transfers, path)
 {
   let block = reached_block(problem, path, position: path.length())
   if block < problem.blocks.length() {
     let steps = problem.blocks[block].steps
     let locations = proposal.operands[block]
-    assert is_inductive_at(problem, proposal, entries, block)
+    assert is_inductive_at(problem, proposal, transfers, entries, defined_entries, block)
     assert forall step in 0..steps.length() =>
       forall location: Location =>
         forall register: VirtualRegister =>
-          is_delivered(entries[block], block, steps, locations, proposal.moves, step, location, register) ==>
+          is_delivered(entries[block], defined_entries[block], block, steps, locations, transfers, step, location, register) ==>
             {
-              match trace_block(problem, proposal, MovePoint(block, before_step: step), location, register) {
+              match trace_block_transfers(
+                problem,
+                proposal,
+                transfers,
+                MovePoint(block, before_step: step),
+                location,
+                register,
+              ) {
                 Inherited(origin) => entry_facts_hold(
                   problem,
                   proposal,
+                  transfers,
                   entries,
+                  defined_entries,
                   path,
                   position: path.length(),
                   location: origin,
                   register,
                 )
+                DefinedAtEntry => entry_defined_holds(
+                  problem,
+                  proposal,
+                  transfers,
+                  entries,
+                  defined_entries,
+                  path,
+                  position: path.length(),
+                  register,
+                )
                 _ => {}
               }
-              holds_at(problem, proposal, path, step, location, register)
+              holds_at_with_transfers(problem, proposal, transfers, path, step, location, register)
             }
     assert forall step in 0..steps.length() =>
       forall i in 0..steps[step].registers.length() =>
         steps[step].registers[i].input() is Some(register) ==>
           {
-            assert delivers_inputs(entries[block], block, steps, locations, proposal.moves, step)
+            assert delivers_inputs(entries[block], defined_entries[block], block, steps, locations, transfers, step)
             let location = Location.InRegister(locations[step].registers[i])
-            assert is_delivered(entries[block], block, steps, locations, proposal.moves, step, location, register)
-            holds_at(problem, proposal, path, step, location, register)
+            assert is_delivered(
+              entries[block],
+              defined_entries[block],
+              block,
+              steps,
+              locations,
+              transfers,
+              step,
+              location,
+              register,
+            )
+            holds_at_with_transfers(problem, proposal, transfers, path, step, location, register)
           }
     assert forall step in 0..steps.length() =>
       forall i in 0..steps[step].places.length() =>
         {
-          assert delivers_inputs(entries[block], block, steps, locations, proposal.moves, step)
+          assert delivers_inputs(entries[block], defined_entries[block], block, steps, locations, transfers, step)
           let location = locations[step].places[i]
           let register = steps[step].places[i]
-          assert is_delivered(entries[block], block, steps, locations, proposal.moves, step, location, register)
-          holds_at(problem, proposal, path, step, location, register)
+          assert is_delivered(
+            entries[block],
+            defined_entries[block],
+            block,
+            steps,
+            locations,
+            transfers,
+            step,
+            location,
+            register,
+          )
+          holds_at_with_transfers(problem, proposal, transfers, path, step, location, register)
         }
     assert forall step in 0..steps.length() =>
       forall i in 0..steps[step].fixed.length() =>
         steps[step].fixed[i].operand.input() is Some(register) ==>
           {
-            assert delivers_inputs(entries[block], block, steps, locations, proposal.moves, step)
+            assert delivers_inputs(entries[block], defined_entries[block], block, steps, locations, transfers, step)
             let location = Location.InRegister(steps[step].fixed[i].register)
-            assert is_delivered(entries[block], block, steps, locations, proposal.moves, step, location, register)
-            holds_at(problem, proposal, path, step, location, register)
+            assert is_delivered(
+              entries[block],
+              defined_entries[block],
+              block,
+              steps,
+              locations,
+              transfers,
+              step,
+              location,
+              register,
+            )
+            holds_at_with_transfers(problem, proposal, transfers, path, step, location, register)
           }
   }
 }
 
-transparent proof fn supports_entry(problem: Problem, exit: Facts, successor: Successor, entry: List[Holding]) -> Bool
+transparent proof fn supports_entry(
+  problem: Problem,
+  exit: Facts,
+  successor: Successor,
+  entry: List[Holding],
+  defined_entry: List[VirtualRegister],
+) -> Bool
   requires successor.block < problem.blocks.length()
   requires successor.arguments.length() == problem.blocks[successor.block].parameters.length()
 {
-  forall i in 0..entry.length() =>
+  (forall i in 0..entry.length() =>
     is_passed(
       exit,
       problem.blocks[successor.block].parameters,
       successor.arguments,
       entry[i].location,
       entry[i].register,
-    )
+    ))
+    && (forall i in 0..defined_entry.length() =>
+      is_defined_passed(exit, problem.blocks[successor.block].parameters, successor.arguments, defined_entry[i]))
 }
 
 theorem supported_entries_are_justified(
   problem: Problem,
   proposal: Proposal,
+  transfers: List[InsertedTransfers],
   entries: List[List[Holding]],
+  defined_entries: List[List[VirtualRegister]],
   block: UInt64,
   exit: Facts,
 )
   requires has_shape(problem, proposal)
   requires entries.length() == problem.blocks.length()
+  requires defined_entries.length() == problem.blocks.length()
   requires block < problem.blocks.length()
-  requires is_traced_after_moves(
+  requires is_traced_after_transfers(
     exit,
     entries[block],
+    defined_entries[block],
     block,
     problem.blocks[block].steps,
     proposal.operands[block],
-    proposal.moves,
+    transfers,
+    step: problem.blocks[block].steps.length(),
+  )
+  requires is_defined_traced(
+    exit,
+    defined_entries[block],
+    problem.blocks[block].steps,
     step: problem.blocks[block].steps.length(),
   )
   requires forall s in 0..problem.blocks[block].successors.length() =>
@@ -2316,49 +2938,113 @@ theorem supported_entries_are_justified(
       exit,
       problem.blocks[block].successors[s],
       entry: entries[problem.blocks[block].successors[s].block],
+      defined_entry: defined_entries[problem.blocks[block].successors[s].block],
     )
   ensures forall s in 0..problem.blocks[block].successors.length() =>
     forall i in 0..entries[problem.blocks[block].successors[s].block].length() =>
       is_justified_across(
         problem,
         proposal,
+        transfers,
         entries,
+        defined_entries,
         block,
         problem.blocks[block].successors[s],
         entries[problem.blocks[block].successors[s].block][i],
+      )
+  ensures forall s in 0..problem.blocks[block].successors.length() =>
+    forall i in 0..defined_entries[problem.blocks[block].successors[s].block].length() =>
+      is_defined_justified_across(
+        problem,
+        defined_entries,
+        block,
+        problem.blocks[block].successors[s],
+        defined_entries[problem.blocks[block].successors[s].block][i],
       )
 {
   assert forall s in 0..problem.blocks[block].successors.length() =>
     {
       let successor = problem.blocks[block].successors[s]
-      assert supports_entry(problem, exit, successor, entry: entries[successor.block])
+      assert supports_entry(
+        problem,
+        exit,
+        successor,
+        entry: entries[successor.block],
+        defined_entry: defined_entries[successor.block],
+      )
       forall i in 0..entries[successor.block].length() =>
-        is_justified_across(problem, proposal, entries, block, successor, entries[successor.block][i])
+        is_justified_across(
+          problem,
+          proposal,
+          transfers,
+          entries,
+          defined_entries,
+          block,
+          successor,
+          entries[successor.block][i],
+        )
+    }
+  assert forall s in 0..problem.blocks[block].successors.length() =>
+    {
+      let successor = problem.blocks[block].successors[s]
+      assert supports_entry(
+        problem,
+        exit,
+        successor,
+        entry: entries[successor.block],
+        defined_entry: defined_entries[successor.block],
+      )
+      forall i in 0..defined_entries[successor.block].length() =>
+        is_defined_justified_across(problem, defined_entries, block, successor, defined_entries[successor.block][i])
     }
 }
 
-fn find_unproven(problem: Problem, proposal: Proposal, entries: List[List[Holding]]) -> Option[Violation]
+fn find_unproven(
+  problem: Problem,
+  rematerializable: List[Bool],
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+  entries: List[List[Holding]],
+  defined_entries: List[List[VirtualRegister]],
+) -> Option[Violation]
+  requires rematerializable.length() == problem.classes.length()
   requires has_shape(problem, proposal)
-  requires is_placed(problem, proposal)
+  requires is_placed_with_transfers(problem, rematerializable, proposal, transfers)
   requires entries.length() == problem.blocks.length()
+  requires defined_entries.length() == problem.blocks.length()
   ensures result is None ==>
-    (forall block in 0..problem.blocks.length() => is_inductive_at(problem, proposal, entries, block))
+    (forall block in 0..problem.blocks.length() =>
+      is_inductive_at(problem, proposal, transfers, entries, defined_entries, block))
 {
   for index in 0..problem.blocks.length()
-    invariant forall block in 0..index => is_inductive_at(problem, proposal, entries, block)
+    invariant forall block in 0..index =>
+      is_inductive_at(problem, proposal, transfers, entries, defined_entries, block)
   {
     let block = problem.blocks[index]
     proof {
       assert is_block_placed(problem, proposal, index)
       placed_blocks_have_distinct_outputs(problem, proposal, index)
     }
-    let exit = match own simulate_block(entries[index], index, block.steps, proposal.operands[index], proposal.moves) {
+    let exit = match own simulate_block(
+      entries[index],
+      defined_entries[index],
+      index,
+      block.steps,
+      proposal.operands[index],
+      transfers,
+    ) {
       Ok(facts) => own facts
       Err(violation) => return Some(violation)
     }
     for successor in block.successors
       invariant forall s in 0..visited.length() =>
-        supports_entry(problem, exit, block.successors[s], entry: entries[block.successors[s].block])
+        supports_entry(
+          problem,
+          exit,
+          block.successors[s],
+          entry: entries[block.successors[s].block],
+          defined_entry: defined_entries[block.successors[s].block],
+        )
     {
       let parameters = problem.blocks[successor.block].parameters
       if find_unsupported(exit, entries[successor.block], parameters, successor.arguments) is Some(held) {
@@ -2371,9 +3057,14 @@ fn find_unproven(problem: Problem, proposal: Proposal, entries: List[List[Holdin
           ),
         )
       }
+      if find_unsupported_defined(exit, defined_entries[successor.block], parameters, successor.arguments)
+        is Some(register)
+      {
+        return Some(Violation.InvalidRematerialization(point: MovePoint(block: successor.block, before_step: 0), register))
+      }
     }
     proof {
-      supported_entries_are_justified(problem, proposal, entries, index, exit)
+      supported_entries_are_justified(problem, proposal, transfers, entries, defined_entries, index, exit)
     }
   }
   None
@@ -2841,24 +3532,6 @@ fn sequence_moves(
   Some(own moves)
 }
 
-fn merge_insertions(insertions: own List[InsertedMoves]) -> List[InsertedMoves] {
-  var ordered = own insertions
-  mut ordered.sort_by_key_stable(fn(insertion) { insertion.point })
-  var merged: List[InsertedMoves] = []
-  for insertion in own ordered {
-    if insertion.moves.is_empty() {
-      continue
-    }
-    if merged.last() is Some(last) && last.point == insertion.point {
-      let position = merged.length() - 1
-      mut merged[position].moves.append(own insertion.moves)
-    } else {
-      mut merged.push(own insertion)
-    }
-  }
-  merged
-}
-
 type Occupancy(early: Bool, late: Bool)
 
 fn occupancy_of(operand: Operand) -> Occupancy {
@@ -3059,7 +3732,12 @@ fn bundle_eviction_costs(
       Some(first), Some(last) if first.first <= last.last => integers.checked_add(last.last - first.first, 1)?
       _, _ => 1
     }
-    let weight = total_weight / (integers.to_float64(span_length) + spill_weight_length_bias)
+    let base_weight = total_weight / (integers.to_float64(span_length) + spill_weight_length_bias)
+    let weight = if bundle.is_rematerializable {
+      base_weight / rematerialization_cost_divisor
+    } else {
+      base_weight
+    }
     mut costs.push(EvictionCost(depth: deepest, weight))
   }
   Some(own costs)
@@ -3137,17 +3815,19 @@ fn Assignment.borrow_register(
 
 fn find_assigned(
   assignment: Assignment,
-  bundle_of: List[UInt64],
+  coalescing: Coalescing,
   step_cells: StepCells,
   operand: FlatOperand,
 ) -> Option[Location] {
   if operand.constraint is Fixed(register) {
     return Some(Location.InRegister(register))
   }
-  let bundle = bundle_of.get(find_late_occupant(operand.role).index)?
+  let bundle = coalescing.bundle_of.get(find_late_occupant(operand.role).index)?
   match assignment.register_during(bundle, cells_of(step_cells, occupancy_of(operand.role))) {
     Some(register) => Some(Location.InRegister(register))
-    None if operand.constraint is AnyLocation && !(operand.role is Tied(..)) => Some(home_of_bundle(bundle))
+    None if operand.constraint is AnyLocation
+      && !(operand.role is Tied(..))
+      && !coalescing.bundles.get(bundle)?.is_rematerializable => Some(home_of_bundle(bundle))
     None => None
   }
 }
@@ -3185,7 +3865,7 @@ fn place_step(
   var pinned = masks_during(reserved, step_cells)?
   var locations: List[Option[Location]] = []
   for operand in step.operands {
-    let location = find_assigned(assignment, coalescing.bundle_of, step_cells, operand)
+    let location = find_assigned(assignment, coalescing, step_cells, operand)
     if location is Some(InRegister(register)) {
       mut pinned.pin(occupancy_of(operand.role), register)
     }
@@ -3396,17 +4076,33 @@ fn is_executed(problem: Problem, point: MovePoint) -> Bool {
       || (point.before_step == block.steps.length() && block.successors.length() == 1))
 }
 
-fn is_before(first: MovePoint, second: MovePoint) -> Bool {
-  first < second
+fn is_before(first: MovePoint, second: MovePoint) -> Bool
+  ensures result == (first.block < second.block || (first.block == second.block && first.before_step < second.before_step))
+{
+  first.block < second.block || (first.block == second.block && first.before_step < second.before_step)
+}
+
+transparent proof fn has_ordered_move_points(moves: List[InsertedMoves]) -> Bool {
+  forall i in 0..moves.length() =>
+    forall j in 0..moves.length() => i < j ==> is_before(moves[i].point, moves[j].point)
+}
+
+transparent proof fn has_ordered_transfer_points(transfers: List[InsertedTransfers]) -> Bool {
+  forall i in 0..transfers.length() =>
+    forall j in 0..transfers.length() => i < j ==> is_before(transfers[i].point, transfers[j].point)
 }
 
 fn find_insertion(moves: List[InsertedMoves], point: MovePoint) -> Option[UInt64]
   ensures result is Some(index) ==> index < moves.length() && moves[index].point == point
+  ensures has_ordered_move_points(moves) ==>
+    (result is None ==> (forall i in 0..moves.length() => moves[i].point != point))
 {
   var low: UInt64 = 0
   var high = moves.length()
   while low < high
-    invariant high <= moves.length()
+    invariant low <= high && high <= moves.length()
+    invariant has_ordered_move_points(moves) ==> (forall i in 0..low => is_before(moves[i].point, point))
+    invariant has_ordered_move_points(moves) ==> (forall i in high..moves.length() => !is_before(moves[i].point, point))
   {
     let middle = low + (high - low) / 2
     if is_before(moves[middle].point, point) {
@@ -3418,7 +4114,88 @@ fn find_insertion(moves: List[InsertedMoves], point: MovePoint) -> Option[UInt64
   if low < moves.length() && moves[low].point == point { Some(low) } else { None }
 }
 
-fn is_insertion_placed(problem: Problem, spill_slots: UInt64, insertions: List[InsertedMoves], index: UInt64) -> Bool {
+fn find_transfer_insertion(transfers: List[InsertedTransfers], point: MovePoint) -> Option[UInt64]
+  ensures result is Some(index) ==> index < transfers.length() && transfers[index].point == point
+  ensures has_ordered_transfer_points(transfers) ==>
+    (result is None ==> (forall i in 0..transfers.length() => transfers[i].point != point))
+{
+  var low: UInt64 = 0
+  var high = transfers.length()
+  while low < high
+    invariant low <= high && high <= transfers.length()
+    invariant has_ordered_transfer_points(transfers) ==> (forall i in 0..low => is_before(transfers[i].point, point))
+    invariant has_ordered_transfer_points(transfers) ==>
+      (forall i in high..transfers.length() => !is_before(transfers[i].point, point))
+  {
+    let middle = low + (high - low) / 2
+    if is_before(transfers[middle].point, point) {
+      low = middle + 1
+    } else {
+      high = middle
+    }
+  }
+  if low < transfers.length() && transfers[low].point == point { Some(low) } else { None }
+}
+
+fn is_transfer_placed(
+  problem: Problem,
+  rematerializable: List[Bool],
+  spill_slots: UInt64,
+  transfer: Transfer,
+) -> Bool
+  requires rematerializable.length() == problem.classes.length()
+  ensures result
+    == match transfer {
+      Copy(move) => is_move_placed(problem, spill_slots, move)
+      Rematerialize(register, target, class) =>
+        register.index < problem.classes.length()
+          && rematerializable[register.index]
+          && problem.classes[register.index] == class
+          && is_storage(problem, spill_slots, class, Location.InRegister(target))
+    }
+{
+  match transfer {
+    Copy(move) => is_move_placed(problem, spill_slots, move)
+    Rematerialize(register, target, class) =>
+      register.index < problem.classes.length()
+        && rematerializable[register.index]
+        && problem.classes[register.index] == class
+        && is_storage(problem, spill_slots, class, Location.InRegister(target))
+  }
+}
+
+fn is_transfer_insertion_placed(
+  problem: Problem,
+  rematerializable: List[Bool],
+  spill_slots: UInt64,
+  insertions: List[InsertedTransfers],
+  index: UInt64,
+) -> Bool
+  requires rematerializable.length() == problem.classes.length()
+  ensures result
+    == (index < insertions.length()
+      && (index == 0 || is_before(insertions[index - 1].point, insertions[index].point))
+      && find_transfer_insertion(insertions, insertions[index].point) == Some(index)
+      && is_executed(problem, insertions[index].point)
+      && (forall i in 0..insertions[index].transfers.length() =>
+        is_transfer_placed(problem, rematerializable, spill_slots, insertions[index].transfers[i])))
+{
+  insertions.get(index) is Some(insertion)
+    && (index == 0 || is_before(insertions[index - 1].point, insertion.point))
+    && find_transfer_insertion(insertions, insertion.point) == Some(index)
+    && is_executed(problem, insertion.point)
+    && (forall i in 0..insertion.transfers.length() =>
+      is_transfer_placed(problem, rematerializable, spill_slots, insertion.transfers[i]))
+}
+
+fn is_insertion_placed(problem: Problem, spill_slots: UInt64, insertions: List[InsertedMoves], index: UInt64) -> Bool
+  ensures result
+    == (index < insertions.length()
+      && find_insertion(insertions, insertions[index].point) == Some(index)
+      && is_executed(problem, insertions[index].point)
+      && (forall i in 0..insertions[index].moves.length() =>
+        is_move_placed(problem, spill_slots, insertions[index].moves[i])))
+{
   insertions.get(index) is Some(insertion)
     && find_insertion(insertions, insertion.point) == Some(index)
     && is_executed(problem, insertion.point)
@@ -3449,24 +4226,156 @@ fn is_block_shaped(problem: Problem, block: Block, locations: List[StepLocations
     && (forall i in 0..block.successors.length() => passes_every_parameter(problem, block.successors[i]))
 }
 
+fn merge_transfer_insertions(insertions: own List[InsertedTransfers]) -> List[InsertedTransfers] {
+  var ordered = own insertions
+  mut ordered.sort_by_key_stable(fn(insertion) { insertion.point })
+  var merged: List[InsertedTransfers] = []
+  for insertion in own ordered {
+    if insertion.transfers.is_empty() {
+      continue
+    }
+    if merged.last() is Some(last) && last.point == insertion.point {
+      let position = merged.length() - 1
+      mut merged[position].transfers.append(own insertion.transfers)
+    } else {
+      mut merged.push(own insertion)
+    }
+  }
+  merged
+}
+
+fn find_idle_register(
+  problem: Problem,
+  class: RegisterClass,
+  idle: List[PhysicalRegister],
+  written: Set[Location],
+) -> Option[PhysicalRegister] {
+  for register in list_registers(problem, class) {
+    if idle.contains(register) && !written.contains(Location.InRegister(register)) {
+      return Some(register)
+    }
+  }
+  None
+}
+
+fn append_rematerialization(
+  transfers: mut List[Transfer],
+  frame: mut Frame,
+  problem: Problem,
+  rematerialization: PendingRematerialization,
+  idle: Option[PhysicalRegister],
+) -> Option[Unit] {
+  match rematerialization.target {
+    InRegister(target) => {
+      mut transfers.push(
+        Transfer.Rematerialize(register: rematerialization.register, target, class: rematerialization.class),
+      )
+    }
+    InSpillSlot(_) => {
+      let class = rematerialization.class
+      match idle {
+        Some(carrier) => {
+          mut transfers.push(Transfer.Rematerialize(register: rematerialization.register, target: carrier, class))
+          mut transfers.push(
+            Transfer.Copy(Move(source: Location.InRegister(carrier), target: rematerialization.target, class)),
+          )
+        }
+        None => {
+          let carrier = list_registers(problem, class).first()?
+          let slot = mut frame.slot_of_borrowed_register()?
+          mut transfers.push(Transfer.Copy(Move(source: Location.InRegister(carrier), target: slot, class)))
+          mut transfers.push(Transfer.Rematerialize(register: rematerialization.register, target: carrier, class))
+          mut transfers.push(
+            Transfer.Copy(Move(source: Location.InRegister(carrier), target: rematerialization.target, class)),
+          )
+          mut transfers.push(Transfer.Copy(Move(source: slot, target: Location.InRegister(carrier), class)))
+        }
+      }
+    }
+  }
+  Some(Unit)
+}
+
 fn sequence_groups(
   problem: Problem,
   frame: mut Frame,
   colors: Map[UInt64, UInt64],
   groups: List[MoveGroup],
-) -> Option[List[InsertedMoves]] {
-  var insertions: List[InsertedMoves] = []
+) -> Option[List[InsertedTransfers]] {
+  var insertions: List[InsertedTransfers] = []
   for group in groups {
     var parallel: List[Move] = []
+    var written: Set[Location] = []
     for move in group.moves {
       let source = color_location(colors, move.source)?
       let target = color_location(colors, move.target)?
+      mut written.insert(target)
       mut parallel.push(Move(source, target, class: move.class))
     }
-    let moves = sequence_moves(problem, mut frame, parallel, group.idle)?
-    mut insertions.push(InsertedMoves(point: group.point, own moves))
+    var pending_rematerializations: List[PendingRematerialization] = []
+    for rematerialization in group.rematerializations {
+      let target = color_location(colors, rematerialization.target)?
+      mut written.insert(target)
+      mut pending_rematerializations.push(
+        PendingRematerialization(register: rematerialization.register, target, class: rematerialization.class),
+      )
+    }
+    let sequenced = sequence_moves(problem, mut frame, parallel, group.idle)?
+    var transfers: List[Transfer] = []
+    for move in sequenced {
+      mut transfers.push(Transfer.Copy(move))
+    }
+    for rematerialization in pending_rematerializations {
+      let carrier: Option[PhysicalRegister] = match rematerialization.target {
+        InRegister(_) => None
+        InSpillSlot(_) => find_idle_register(problem, rematerialization.class, group.idle, written)
+      }
+      append_rematerialization(mut transfers, mut frame, problem, rematerialization, carrier)?
+    }
+    mut insertions.push(InsertedTransfers(point: group.point, own transfers))
   }
-  Some(merge_insertions(own insertions))
+  Some(merge_transfer_insertions(own insertions))
+}
+
+fn extract_moves(insertions: List[InsertedTransfers]) -> List[InsertedMoves] {
+  var moves_list: List[InsertedMoves] = []
+  for insertion in insertions {
+    var moves: List[Move] = []
+    for transfer in insertion.transfers {
+      if transfer is Copy(move) {
+        mut moves.push(move)
+      }
+    }
+    if !moves.is_empty() {
+      mut moves_list.push(InsertedMoves(point: insertion.point, own moves))
+    }
+  }
+  moves_list
+}
+
+fn list_defined_entries(
+  problem: Problem,
+  rematerializable: List[Bool],
+  live: List[List[VirtualRegister]],
+) -> Option[List[List[VirtualRegister]]] {
+  var entries: List[List[VirtualRegister]] = []
+  for index, block in problem.blocks.enumerate() {
+    var defined: List[VirtualRegister] = []
+    if index > 0 {
+      for register in live.get(index)? {
+        if rematerializable.get(register.index) == Some(true) && !defined.contains(register) {
+          mut defined.push(register)
+        }
+      }
+      for parameter in block.parameters {
+        if rematerializable.get(parameter.index) == Some(true) && !defined.contains(parameter) {
+          mut defined.push(parameter)
+        }
+      }
+    }
+    mut entries.push(own defined)
+  }
+  Some(own entries)
 }
 
 fn color_operands(
@@ -3510,18 +4419,21 @@ fn list_entries(
   Some(own entries)
 }
 
-fn propose(problem: Problem) -> Option[Proposed] {
+fn propose_with_rematerialization(
+  problem: Problem,
+  rematerializable: List[Bool],
+) -> Option[ProposedWithRematerialization] {
   let numbered = number_cells(problem.blocks)?
   let loop_depths = compute_loop_depths(problem.blocks)
   let live = list_live_entries(problem)
   let ranges = build_ranges(problem, loop_depths, numbered, live)?
-  let coalescing = coalesce(problem, own ranges, list_affinities(problem, loop_depths, numbered)?)?
+  let coalescing = coalesce(problem, rematerializable, own ranges, list_affinities(problem, loop_depths, numbered)?)?
   let reservations = reserve_fixed(problem, numbered, coalescing)?
   var assignment = assign_pieces(problem, loop_depths, numbered, coalescing, reservations)?
   let bundle_costs = bundle_eviction_costs(coalescing.bundles, loop_depths, numbered)?
   let operands = place_every_step(problem, mut assignment, coalescing, bundle_costs, reservations.busy, numbered)?
   let arrivals = list_arrivals(assignment)
-  var values = ValueLocations(own assignment, own coalescing, spilled: [])
+  var values = ValueLocations(own assignment, own coalescing, rematerializable: copy rematerializable, spilled: [])
   let edges = resolve_edges(problem, numbered, live, mut values)?
   var groups: List[MoveGroup] = []
   for index, block in problem.blocks.enumerate() {
@@ -3540,13 +4452,21 @@ fn propose(problem: Problem) -> Option[Proposed] {
   retain_needed_stores(mut groups, values.spilled)
   let colored = color_slots(values.coalescing.bundles, edges.slot_writes, list_mentioned_slots(groups, operands))?
   var frame = copy colored.frame
-  let moves = sequence_groups(problem, mut frame, colored.colors, groups)?
+  let transfers = sequence_groups(problem, mut frame, colored.colors, groups)?
+  let moves = extract_moves(transfers)
   let proposal = Proposal(
     operands: split_every(problem, color_operands(colored.colors, operands)?)?,
     own moves,
     spill_slots: frame.slots,
   )
-  Some(Proposed(own proposal, entries: list_entries(colored.colors, values, edges.at_start, live)?))
+  Some(
+    ProposedWithRematerialization(
+      own proposal,
+      own transfers,
+      entries: list_entries(colored.colors, values, edges.at_start, live)?,
+      defined_entries: list_defined_entries(problem, rematerializable, live)?,
+    ),
+  )
 }
 
 type StepCells(early: UInt64, late: UInt64)
@@ -4019,6 +4939,12 @@ public type MovePoint(block: UInt64, before_step: UInt64)
 
 public type InsertedMoves(point: MovePoint, moves: List[Move])
 
+public type Transfer =
+  | Copy(move: Move)
+  | Rematerialize(register: VirtualRegister, target: PhysicalRegister, class: RegisterClass)
+
+public type InsertedTransfers(point: MovePoint, transfers: List[Transfer])
+
 public type StepLocations(registers: List[PhysicalRegister], places: List[Location])
 
 public type Proposal(operands: List[List[StepLocations]], moves: List[InsertedMoves], spill_slots: UInt64)
@@ -4033,6 +4959,7 @@ public type Violation =
   | BrokenConstraint(point: MovePoint, operand: OperandPosition)
   | WrongValue(point: MovePoint, operand: OperandPosition, expected: VirtualRegister)
   | WrongEntry(block: UInt64, predecessor: UInt64, location: Location, expected: VirtualRegister)
+  | InvalidRematerialization(point: MovePoint, register: VirtualRegister)
 
 public fn Violation.describe(self) -> String {
   match self {
@@ -4043,15 +4970,30 @@ public fn Violation.describe(self) -> String {
       "an operand of step ${point.before_step} of block ${point.block} does not hold ${expected.index}"
     WrongEntry(block, predecessor, expected, ..) =>
       "block ${predecessor} does not leave ${expected.index} where block ${block} expects it"
+    InvalidRematerialization(point, register) =>
+      "step ${point.before_step} of block ${point.block} cannot rematerialize ${register.index}"
   }
 }
 
-public opaque type Allocation(proposal: Proposal)
+public opaque type Allocation(proposal: Proposal, transfers: List[InsertedTransfers])
 
 public transparent proof fn is_valid(problem: Problem, proposal: Proposal) -> Bool {
   has_shape(problem, proposal)
     && is_placed(problem, proposal)
     && (forall path: List[Passage] => is_path(problem, path) ==> delivers_operands(problem, proposal, path))
+}
+
+public transparent proof fn is_valid_with_rematerialization(
+  problem: Problem,
+  rematerializable: List[Bool],
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+) -> Bool {
+  rematerializable.length() == problem.classes.length()
+    && has_shape(problem, proposal)
+    && is_placed_with_transfers(problem, rematerializable, proposal, transfers)
+    && (forall path: List[Passage] =>
+      is_path(problem, path) ==> delivers_operands_with_transfers(problem, proposal, transfers, path))
 }
 
 fn is_entered_empty(problem: Problem, entries: List[List[Holding]]) -> Bool
@@ -4060,30 +5002,497 @@ fn is_entered_empty(problem: Problem, entries: List[List[Holding]]) -> Bool
   entries.length() == problem.blocks.length() && (entries.is_empty() || entries[0].is_empty())
 }
 
+fn is_defined_entered_empty(problem: Problem, defined_entries: List[List[VirtualRegister]]) -> Bool
+  ensures result ==>
+    defined_entries.length() == problem.blocks.length()
+      && (defined_entries.length() > 0 ==> defined_entries[0].length() == 0)
+{
+  defined_entries.length() == problem.blocks.length() && (defined_entries.is_empty() || defined_entries[0].is_empty())
+}
+
 type Proposed(proposal: Proposal, entries: List[List[Holding]])
 
-fn check(problem: Problem, proposed: own Proposed) -> Result[Allocation, Violation]
-  ensures result is Ok(allocation) ==> is_valid(problem, allocation.accepted())
+type ProposedWithRematerialization(
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+  entries: List[List[Holding]],
+  defined_entries: List[List[VirtualRegister]],
+)
+
+transparent proof fn moves_match_transfers(moves: List[InsertedMoves], transfers: List[InsertedTransfers]) -> Bool {
+  moves.length() == transfers.length()
+    && (forall i in 0..moves.length() =>
+      moves[i].point == transfers[i].point
+        && moves[i].moves.length() == transfers[i].transfers.length()
+        && (forall j in 0..moves[i].moves.length() => transfers[i].transfers[j] == Transfer.Copy(moves[i].moves[j])))
+}
+
+fn check_moves_match_transfers(moves: List[InsertedMoves], transfers: List[InsertedTransfers]) -> Bool
+  ensures result ==> moves_match_transfers(moves, transfers)
 {
-  let (proposal, entries) = own proposed
-  if !is_shaped(problem, proposal) || !is_entered_empty(problem, entries) {
+  if moves.length() != transfers.length() {
+    return false
+  }
+  for index in 0..moves.length()
+    invariant forall i in 0..index =>
+      moves[i].point == transfers[i].point
+        && moves[i].moves.length() == transfers[i].transfers.length()
+        && (forall j in 0..moves[i].moves.length() => transfers[i].transfers[j] == Transfer.Copy(moves[i].moves[j]))
+  {
+    if moves[index].point != transfers[index].point || moves[index].moves.length() != transfers[index].transfers.length() {
+      return false
+    }
+    for j in 0..moves[index].moves.length()
+      invariant forall k in 0..j => transfers[index].transfers[k] == Transfer.Copy(moves[index].moves[k])
+    {
+      if transfers[index].transfers[j] != Transfer.Copy(moves[index].moves[j]) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+fn copy_insertions_from_moves(insertions: List[InsertedMoves]) -> List[InsertedTransfers]
+  ensures moves_match_transfers(insertions, result)
+{
+  var transfers_list: List[InsertedTransfers] = []
+  for index in 0..insertions.length()
+    invariant transfers_list.length() == index
+    invariant forall i in 0..index =>
+      insertions[i].point == transfers_list[i].point
+        && insertions[i].moves.length() == transfers_list[i].transfers.length()
+        && (forall j in 0..insertions[i].moves.length() =>
+          transfers_list[i].transfers[j] == Transfer.Copy(insertions[i].moves[j]))
+  {
+    let insertion = insertions[index]
+    var transfers: List[Transfer] = []
+    for j in 0..insertion.moves.length()
+      invariant transfers.length() == j
+      invariant forall k in 0..j => transfers[k] == Transfer.Copy(insertion.moves[k])
+    {
+      mut transfers.push(Transfer.Copy(insertion.moves[j]))
+    }
+    mut transfers_list.push(InsertedTransfers(point: insertion.point, own transfers))
+  }
+  transfers_list
+}
+
+theorem adjacent_ordered_transfer_points(transfers: List[InsertedTransfers], first: Integer, second: Integer)
+  requires forall i in 1..transfers.length() => is_before(transfers[i - 1].point, transfers[i].point)
+  requires 0 <= first && first < second && second < transfers.length()
+  ensures is_before(transfers[first].point, transfers[second].point)
+  decreases second - first
+{
+  if first + 1 < second {
+    adjacent_ordered_transfer_points(transfers, first, second: second - 1)
+  }
+}
+
+theorem placed_transfers_have_ordered_points(
+  problem: Problem,
+  rematerializable: List[Bool],
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+)
+  requires rematerializable.length() == problem.classes.length()
+  requires has_shape(problem, proposal)
+  requires is_placed_with_transfers(problem, rematerializable, proposal, transfers)
+  ensures has_ordered_transfer_points(transfers)
+{
+  assert forall i in 1..transfers.length() =>
+    {
+      assert is_transfer_insertion_placed(problem, rematerializable, proposal.spill_slots, transfers, index: i)
+      is_before(transfers[i - 1].point, transfers[i].point)
+    }
+  assert forall i in 0..transfers.length() =>
+    forall j in 0..transfers.length() =>
+      i < j ==>
+        {
+          adjacent_ordered_transfer_points(transfers, first: i, second: j)
+          is_before(transfers[i].point, transfers[j].point)
+        }
+}
+
+theorem matching_find_insertion(moves: List[InsertedMoves], transfers: List[InsertedTransfers], point: MovePoint)
+  requires moves_match_transfers(moves, transfers)
+  requires has_ordered_transfer_points(transfers)
+  ensures find_transfer_insertion(transfers, point) == find_insertion(moves, point)
+{
+  assert has_ordered_move_points(moves)
+  match find_transfer_insertion(transfers, point), find_insertion(moves, point) {
+    Some(first), Some(second) => {
+      if first < second {
+        assert is_before(moves[first].point, moves[second].point)
+      } else if second < first {
+        assert is_before(moves[second].point, moves[first].point)
+      }
+    }
+    Some(first), None => {
+      assert moves[first].point == point
+    }
+    None, Some(second) => {
+      assert transfers[second].point == point
+    }
+    None, None => {}
+  }
+}
+
+theorem matching_trace_transfers(
+  moves: List[Move],
+  transfers: List[Transfer],
+  count: Integer,
+  location: Location,
+  register: VirtualRegister,
+)
+  requires moves.length() == transfers.length()
+  requires forall j in 0..moves.length() => transfers[j] == Transfer.Copy(moves[j])
+  requires 0 <= count && count <= moves.length()
+  ensures trace_transfers(transfers, count, location, register) == TransferTrace.From(trace_moves(moves, count, location))
+  decreases count
+{
+  if count > 0 {
+    let previous = if moves[count - 1].target == location { moves[count - 1].source } else { location }
+    matching_trace_transfers(moves, transfers, count: count - 1, location: previous, register)
+  }
+}
+
+theorem matching_trace_before_transfers(
+  block: UInt64,
+  steps: List[Step],
+  locations: List[StepLocations],
+  moves: List[InsertedMoves],
+  transfers: List[InsertedTransfers],
+  step: Integer,
+  location: Location,
+  register: VirtualRegister,
+)
+  requires moves_match_transfers(moves, transfers)
+  requires has_ordered_transfer_points(transfers)
+  requires 0 <= step && step <= steps.length()
+  requires locations.length() == steps.length()
+  requires forall i in 0..steps.length() => is_step_shaped(steps[i], locations[i])
+  ensures trace_before_transfers(block, steps, locations, transfers, step, location, register)
+    == trace_before_moves(block, steps, locations, moves, step, location, register)
+  decreases step
+{
+  if step > 0
+    && !is_written(steps[step - 1], locations: locations[step - 1], location)
+    && !is_clobbered(steps[step - 1], location)
+    && !redefines(steps[step - 1], register)
+  {
+    let point = MovePoint(block, before_step: step - 1)
+    matching_find_insertion(moves, transfers, point)
+    if find_insertion(moves, point) is Some(index) {
+      matching_trace_transfers(
+        moves[index].moves,
+        transfers[index].transfers,
+        count: moves[index].moves.length(),
+        location,
+        register,
+      )
+    }
+    matching_trace_before_transfers(
+      block,
+      steps,
+      locations,
+      moves,
+      transfers,
+      step: step - 1,
+      location: trace_insertion(moves, point, location),
+      register,
+    )
+  }
+}
+
+theorem matching_trace_block(
+  problem: Problem,
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+  point: MovePoint,
+  location: Location,
+  register: VirtualRegister,
+)
+  requires has_shape(problem, proposal)
+  requires moves_match_transfers(proposal.moves, transfers)
+  requires has_ordered_transfer_points(transfers)
+  requires point.block < problem.blocks.length()
+  requires point.before_step <= problem.blocks[point.block].steps.length()
+  ensures trace_block_transfers(problem, proposal, transfers, point, location, register)
+    == trace_block(problem, proposal, point, location, register)
+{
+  matching_find_insertion(proposal.moves, transfers, point)
+  if find_insertion(proposal.moves, point) is Some(index) {
+    matching_trace_transfers(
+      proposal.moves[index].moves,
+      transfers[index].transfers,
+      count: proposal.moves[index].moves.length(),
+      location,
+      register,
+    )
+  }
+  matching_trace_before_transfers(
+    point.block,
+    steps: problem.blocks[point.block].steps,
+    locations: proposal.operands[point.block],
+    moves: proposal.moves,
+    transfers,
+    step: point.before_step,
+    location: trace_insertion(proposal.moves, point, location),
+    register,
+  )
+}
+
+theorem trace_before_moves_not_defined_at_entry(
+  block: UInt64,
+  steps: List[Step],
+  locations: List[StepLocations],
+  moves: List[InsertedMoves],
+  step: Integer,
+  location: Location,
+  register: VirtualRegister,
+)
+  requires 0 <= step && step <= steps.length()
+  requires locations.length() == steps.length()
+  requires forall i in 0..steps.length() => is_step_shaped(steps[i], locations[i])
+  ensures trace_before_moves(block, steps, locations, moves, step, location, register) != Trace.DefinedAtEntry
+  decreases step
+{
+  if step > 0
+    && !is_written(steps[step - 1], locations: locations[step - 1], location)
+    && !is_clobbered(steps[step - 1], location)
+    && !redefines(steps[step - 1], register)
+  {
+    trace_before_moves_not_defined_at_entry(
+      block,
+      steps,
+      locations,
+      moves,
+      step: step - 1,
+      location: trace_insertion(moves, MovePoint(block, before_step: step - 1), location),
+      register,
+    )
+  }
+}
+
+theorem matching_holds_at_exit(
+  problem: Problem,
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+  path: List[Passage],
+  position: Integer,
+  location: Location,
+  register: VirtualRegister,
+)
+  requires has_shape(problem, proposal)
+  requires moves_match_transfers(proposal.moves, transfers)
+  requires has_ordered_transfer_points(transfers)
+  requires is_path(problem, path)
+  requires 0 <= position && position < path.length()
+  requires holds_at_exit_with_transfers(problem, proposal, transfers, path, position, location, register)
+  ensures holds_at_exit(problem, proposal, path, position, location, register)
+  decreases position, 1
+{
+  let block = path[position].block
+  let point = exit_of(problem, block)
+  matching_trace_block(problem, proposal, transfers, point, location, register)
+  trace_before_moves_not_defined_at_entry(
+    block,
+    steps: problem.blocks[block].steps,
+    locations: proposal.operands[block],
+    moves: proposal.moves,
+    step: point.before_step,
+    location: trace_insertion(proposal.moves, point, location),
+    register,
+  )
+  match trace_block(problem, proposal, point, location, register) {
+    Inherited(origin) => matching_holds_at_entry(
+      problem,
+      proposal,
+      transfers,
+      path,
+      position,
+      location: origin,
+      register,
+    )
+    _ => {}
+  }
+}
+
+theorem matching_holds_at_entry(
+  problem: Problem,
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+  path: List[Passage],
+  position: Integer,
+  location: Location,
+  register: VirtualRegister,
+)
+  requires has_shape(problem, proposal)
+  requires moves_match_transfers(proposal.moves, transfers)
+  requires has_ordered_transfer_points(transfers)
+  requires is_path(problem, path)
+  requires 0 <= position && position <= path.length()
+  requires holds_at_entry_with_transfers(problem, proposal, transfers, path, position, location, register)
+  ensures holds_at_entry(problem, proposal, path, position, location, register)
+  decreases position, 0
+{
+  if position > 0 {
+    let successor = problem.blocks[path[position - 1].block].successors[path[position - 1].successor]
+    let parameters = problem.blocks[successor.block].parameters
+    if exists i in 0..parameters.length() => parameters[i] == register {
+      assert forall i in 0..parameters.length() =>
+        parameters[i] == register ==>
+          {
+            matching_holds_at_exit(
+              problem,
+              proposal,
+              transfers,
+              path,
+              position: position - 1,
+              location,
+              successor.arguments[i],
+            )
+            holds_at_exit(problem, proposal, path, position: position - 1, location, successor.arguments[i])
+          }
+    } else {
+      matching_holds_at_exit(problem, proposal, transfers, path, position: position - 1, location, register)
+    }
+  }
+}
+
+theorem transfers_without_rematerialization_are_valid(
+  problem: Problem,
+  rematerializable: List[Bool],
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+)
+  requires moves_match_transfers(proposal.moves, transfers)
+  requires is_valid_with_rematerialization(problem, rematerializable, proposal, transfers)
+  ensures is_valid(problem, proposal)
+{
+  placed_transfers_have_ordered_points(problem, rematerializable, proposal, transfers)
+  assert forall i in 0..proposal.moves.length() =>
+    {
+      assert is_transfer_insertion_placed(problem, rematerializable, proposal.spill_slots, transfers, index: i)
+      matching_find_insertion(proposal.moves, transfers, point: proposal.moves[i].point)
+      assert forall j in 0..proposal.moves[i].moves.length() =>
+        {
+          assert is_transfer_placed(problem, rematerializable, proposal.spill_slots, transfers[i].transfers[j])
+          is_move_placed(problem, proposal.spill_slots, proposal.moves[i].moves[j])
+        }
+      is_insertion_placed(problem, proposal.spill_slots, proposal.moves, index: i)
+    }
+  assert forall path: List[Passage] =>
+    is_path(problem, path) ==>
+      {
+        assert delivers_operands_with_transfers(problem, proposal, transfers, path)
+        let block = reached_block(problem, path, position: path.length())
+        if block < problem.blocks.length() {
+          assert forall step in 0..problem.blocks[block].steps.length() =>
+            forall location: Location =>
+              forall register: VirtualRegister =>
+                holds_at_with_transfers(problem, proposal, transfers, path, step, location, register) ==>
+                  {
+                    let point = MovePoint(block, before_step: step)
+                    matching_trace_block(problem, proposal, transfers, point, location, register)
+                    trace_before_moves_not_defined_at_entry(
+                      block,
+                      steps: problem.blocks[block].steps,
+                      locations: proposal.operands[block],
+                      moves: proposal.moves,
+                      step: point.before_step,
+                      location: trace_insertion(proposal.moves, point, location),
+                      register,
+                    )
+                    match trace_block(problem, proposal, point, location, register) {
+                      Inherited(origin) => matching_holds_at_entry(
+                        problem,
+                        proposal,
+                        transfers,
+                        path,
+                        position: path.length(),
+                        location: origin,
+                        register,
+                      )
+                      _ => {}
+                    }
+                    holds_at(problem, proposal, path, step, location, register)
+                  }
+        }
+        delivers_operands(problem, proposal, path)
+      }
+}
+
+fn check_with_rematerialization(
+  problem: Problem,
+  rematerializable: List[Bool],
+  proposed: own ProposedWithRematerialization,
+) -> Result[Allocation, Violation]
+  ensures result is Ok(allocation) ==>
+    is_valid_with_rematerialization(problem, rematerializable, allocation.accepted(), allocation.transfers())
+{
+  if rematerializable.length() != problem.classes.length() {
     return Err(Violation.WrongShape)
   }
-  if find_misplaced(problem, proposal) is Some(violation) {
+  let (proposal, transfers, entries, defined_entries) = own proposed
+  if !is_shaped(problem, proposal)
+    || !is_entered_empty(problem, entries)
+    || !is_defined_entered_empty(problem, defined_entries)
+  {
+    return Err(Violation.WrongShape)
+  }
+  if find_misplaced_with_transfers(problem, rematerializable, proposal, transfers) is Some(violation) {
     return Err(own violation)
   }
-  if find_unproven(problem, proposal, entries) is Some(violation) {
+  if find_unproven(problem, rematerializable, proposal, transfers, entries, defined_entries) is Some(violation) {
     return Err(own violation)
   }
   proof {
     assert forall path: List[Passage] =>
       is_path(problem, path) ==>
         {
-          inductive_entries_deliver_operands(problem, proposal, entries, path)
-          delivers_operands(problem, proposal, path)
+          inductive_entries_deliver_operands(problem, proposal, transfers, entries, defined_entries, path)
+          delivers_operands_with_transfers(problem, proposal, transfers, path)
         }
   }
-  Ok(Allocation(own proposal))
+  Ok(Allocation(own proposal, own transfers))
+}
+
+fn check(problem: Problem, proposed: own Proposed) -> Result[Allocation, Violation]
+  ensures result is Ok(allocation) ==> is_valid(problem, allocation.accepted())
+{
+  let (proposal, entries) = own proposed
+  let transfers = copy_insertions_from_moves(proposal.moves)
+  let rematerializable = List.filled(false, count: problem.classes.length())
+  let defined_entries: List[List[VirtualRegister]] = List.filled([], count: problem.blocks.length())
+  let allocation = check_with_rematerialization(
+    problem,
+    rematerializable,
+    ProposedWithRematerialization(own proposal, own transfers, own entries, own defined_entries),
+  )?
+  proof {
+    if check_moves_match_transfers(allocation.accepted().moves, allocation.transfers()) {
+      transfers_without_rematerialization_are_valid(
+        problem,
+        rematerializable,
+        allocation.accepted(),
+        allocation.transfers(),
+      )
+    }
+  }
+  if !check_moves_match_transfers(allocation.accepted().moves, allocation.transfers()) {
+    return Err(Violation.WrongShape)
+  }
+  proof {
+    transfers_without_rematerialization_are_valid(
+      problem,
+      rematerializable,
+      allocation.accepted(),
+      allocation.transfers(),
+    )
+  }
+  Ok(own allocation)
 }
 
 public fn Allocation.accepted(self) -> view Proposal
@@ -4094,18 +5503,58 @@ public fn Allocation.accepted(self) -> view Proposal
   self.proposal
 }
 
-public fn allocate(problem: Problem) -> Result[Allocation, Violation]
-  ensures result is Ok(allocation) ==> is_valid(problem, allocation.accepted())
+public fn Allocation.transfers(self) -> view List[InsertedTransfers]
+  views self
+  ensures identical(result, self.transfers)
+  cost time O(1)
 {
-  match propose(problem) {
-    Some(proposed) => check(problem, own proposed)
+  self.transfers
+}
+
+public fn allocate_with_rematerialization(
+  problem: Problem,
+  rematerializable: List[Bool],
+) -> Result[Allocation, Violation]
+  ensures result is Ok(allocation) ==>
+    is_valid_with_rematerialization(problem, rematerializable, allocation.accepted(), allocation.transfers())
+{
+  if rematerializable.length() != problem.classes.length() {
+    return Err(Violation.WrongShape)
+  }
+  match propose_with_rematerialization(problem, rematerializable) {
+    Some(proposed) => check_with_rematerialization(problem, rematerializable, own proposed)
     None => Err(Violation.WrongShape)
   }
 }
 
+public fn allocate(problem: Problem) -> Result[Allocation, Violation]
+  ensures result is Ok(allocation) ==> is_valid(problem, allocation.accepted())
+{
+  let rematerializable = List.filled(false, count: problem.classes.length())
+  let allocation = allocate_with_rematerialization(problem, rematerializable)?
+  if !check_moves_match_transfers(allocation.accepted().moves, allocation.transfers()) {
+    return Err(Violation.WrongShape)
+  }
+  proof {
+    transfers_without_rematerialization_are_valid(
+      problem,
+      rematerializable,
+      allocation.accepted(),
+      allocation.transfers(),
+    )
+  }
+  Ok(own allocation)
+}
+
 type DefinitionStore(register: VirtualRegister, move: Move)
 
-type MoveGroup(point: MovePoint, moves: List[Move], stores: List[DefinitionStore], idle: List[PhysicalRegister])
+type MoveGroup(
+  point: MovePoint,
+  moves: List[Move],
+  rematerializations: List[PendingRematerialization],
+  stores: List[DefinitionStore],
+  idle: List[PhysicalRegister],
+)
 
 type Arrival(bundle: UInt64, register: PhysicalRegister)
 
@@ -4133,25 +5582,25 @@ fn enter_step(
   locations: List[Location],
   previous: UInt64,
   early: UInt64,
-) -> Option[List[Move]] {
-  var moves: List[Move] = []
+) -> Option[PendingTransfers] {
+  var transfers = PendingTransfers.empty()
   if arrivals.get(early) is Some(starting) {
     for arrival in starting {
       let spans = values.coalescing.bundles.get(arrival.bundle)?.spans
       if spans.get(search(spans, fn(span) { span.last < early })) is Some(span) && span.first <= previous {
         let value = span.register
-        let source = mut values.read(value, previous)?
-        mut moves.push(Move(source, target: Location.InRegister(arrival.register), class: class_of(problem, value)?))
+        let source = mut values.read_source(value, previous)?
+        mut transfers.add(source, target: Location.InRegister(arrival.register), class: class_of(problem, value)?)
       }
     }
   }
   for index, operand in step.operands.enumerate() {
     if is_copied_into_output(operand) && operand.input() is Some(register) {
-      let source = mut values.read(register, previous)?
-      mut moves.push(Move(source, target: locations.get(index)?, class: class_of(problem, register)?))
+      let source = mut values.read_source(register, previous)?
+      mut transfers.add(source, target: locations.get(index)?, class: class_of(problem, register)?)
     }
   }
-  Some(own moves)
+  Some(own transfers)
 }
 
 fn supply_operands(
@@ -4160,8 +5609,8 @@ fn supply_operands(
   step: FlatStep,
   locations: List[Location],
   early: UInt64,
-) -> Option[List[Move]] {
-  var moves: List[Move] = []
+) -> Option[PendingTransfers] {
+  var transfers = PendingTransfers.empty()
   for index, operand in step.operands.enumerate() {
     let Some(register) = operand.input() else {
       continue
@@ -4173,11 +5622,11 @@ fn supply_operands(
     if target is InSpillSlot(_) {
       mut values.spilled.insert(register)
     } else {
-      let source = mut values.read(register, early)?
-      mut moves.push(Move(source, target, class: class_of(problem, register)?))
+      let source = mut values.read_source(register, early)?
+      mut transfers.add(source, target, class: class_of(problem, register)?)
     }
   }
-  Some(own moves)
+  Some(own transfers)
 }
 
 type Definitions(moves: List[Move], stores: List[DefinitionStore])
@@ -4244,11 +5693,21 @@ fn append_block_moves(
 ) -> Option[Unit] {
   let entry = MovePoint(block: index, before_step: 0)
   let idle_at_entry = list_idle(problem, values.assignment.busy, [cells.entry])
-  mut groups.push(MoveGroup(point: entry, moves: copy edges.at_entry.get(index)?, stores: [], idle: copy idle_at_entry))
+  let entry_transfers = edges.at_entry.get(index)?
+  mut groups.push(
+    MoveGroup(
+      point: entry,
+      moves: copy entry_transfers.moves,
+      rematerializations: copy entry_transfers.rematerializations,
+      stores: [],
+      idle: copy idle_at_entry,
+    ),
+  )
   mut groups.push(
     MoveGroup(
       point: entry,
       moves: [],
+      rematerializations: [],
       stores: store_parameters(problem, values, block, cells.entry)?,
       idle: own idle_at_entry,
     ),
@@ -4262,13 +5721,29 @@ fn append_block_moves(
     let locations = operands.get(step_index)?
     let entering = enter_step(problem, mut values, arrivals, step, locations, previous, step_cells.early)?
     let idle_between = list_idle(problem, values.assignment.busy, [previous, step_cells.early])
-    mut groups.push(MoveGroup(point, moves: own entering, stores: [], idle: own idle_between))
+    mut groups.push(
+      MoveGroup(
+        point,
+        moves: own entering.moves,
+        rematerializations: own entering.rematerializations,
+        stores: [],
+        idle: own idle_between,
+      ),
+    )
     var supplied = supply_operands(problem, mut values, step, locations, step_cells.early)?
     if exit == Some(point) {
-      mut supplied.append_items(edges.before_branch.get(index)?)
+      mut supplied.append_from(edges.before_branch.get(index)?)
     }
     let idle_before = list_idle(problem, values.assignment.busy, [step_cells.early])
-    mut groups.push(MoveGroup(point, moves: own supplied, stores: [], idle: own idle_before))
+    mut groups.push(
+      MoveGroup(
+        point,
+        moves: own supplied.moves,
+        rematerializations: own supplied.rematerializations,
+        stores: [],
+        idle: own idle_before,
+      ),
+    )
     let (moves: definition_moves, stores: definition_stores) = settle_outputs(
       problem,
       values,
@@ -4280,6 +5755,7 @@ fn append_block_moves(
       MoveGroup(
         point: MovePoint(block: index, before_step: step_index + 1),
         moves: own definition_moves,
+        rematerializations: [],
         stores: own definition_stores,
         idle: list_idle(problem, values.assignment.busy, [step_cells.late]),
       ),
@@ -4287,10 +5763,12 @@ fn append_block_moves(
     previous = step_cells.late
   }
   if exit is Some(point) {
+    let exit_transfers = edges.at_exit.get(index)?
     mut groups.push(
       MoveGroup(
         point,
-        moves: copy edges.at_exit.get(index)?,
+        moves: copy exit_transfers.moves,
+        rematerializations: copy exit_transfers.rematerializations,
         stores: [],
         idle: list_idle(problem, values.assignment.busy, [cells.last]),
       ),
@@ -4327,6 +5805,9 @@ fn list_mentioned_slots(groups: List[MoveGroup], operands: List[List[List[Locati
     for move in group.moves {
       add_slot_of(mut slots, move.source)
       add_slot_of(mut slots, move.target)
+    }
+    for rematerialization in group.rematerializations {
+      add_slot_of(mut slots, rematerialization.target)
     }
   }
   for block in operands {
@@ -4403,8 +5884,77 @@ type Trace =
   | Defined
   | Lost
   | Inherited(location: Location)
+  | DefinedAtEntry
+
+type TransferTrace =
+  | From(location: Location)
+  | Rematerialized
+  | Overwritten
 
 type Passage(block: UInt64, successor: UInt64)
+
+transparent proof fn is_defined_before(steps: List[Step], step: Integer, register: VirtualRegister) -> Bool
+  requires 0 <= step && step <= steps.length()
+  decreases step
+{
+  if step == 0 {
+    false
+  } else if redefines(steps[step - 1], register) {
+    true
+  } else {
+    is_defined_before(steps, step: step - 1, register)
+  }
+}
+
+transparent proof fn trace_transfers(
+  transfers: List[Transfer],
+  count: Integer,
+  location: Location,
+  register: VirtualRegister,
+) -> TransferTrace
+  requires 0 <= count && count <= transfers.length()
+  decreases count
+{
+  if count == 0 {
+    TransferTrace.From(location)
+  } else {
+    match transfers[count - 1] {
+      Copy(move) =>
+        if move.target == location {
+          trace_transfers(transfers, count: count - 1, location: move.source, register)
+        } else {
+          trace_transfers(transfers, count: count - 1, location, register)
+        }
+      Rematerialize(register: source, target, ..) =>
+        if Location.InRegister(target) == location {
+          if source == register {
+            TransferTrace.Rematerialized
+          } else {
+            TransferTrace.Overwritten
+          }
+        } else {
+          trace_transfers(transfers, count: count - 1, location, register)
+        }
+    }
+  }
+}
+
+transparent proof fn trace_transfer_insertion(
+  insertions: List[InsertedTransfers],
+  point: MovePoint,
+  location: Location,
+  register: VirtualRegister,
+) -> TransferTrace {
+  match find_transfer_insertion(insertions, point) {
+    None => TransferTrace.From(location)
+    Some(index) => trace_transfers(
+      insertions[index].transfers,
+      count: insertions[index].transfers.length(),
+      location,
+      register,
+    )
+  }
+}
 
 transparent proof fn trace_moves(moves: List[Move], count: Integer, location: Location) -> Location
   requires 0 <= count && count <= moves.length()
@@ -4568,7 +6118,7 @@ transparent proof fn holds_at_exit(
 {
   match trace_block(problem, proposal, exit_of(problem, path[position].block), location, register) {
     Defined => true
-    Lost => false
+    Lost | DefinedAtEntry => false
     Inherited(origin) => holds_at_entry(problem, proposal, path, position, location: origin, register)
   }
 }
@@ -4617,7 +6167,7 @@ transparent proof fn holds_at(
   let block = reached_block(problem, path, position: path.length())
   match trace_block(problem, proposal, MovePoint(block, before_step: step), location, register) {
     Defined => true
-    Lost => false
+    Lost | DefinedAtEntry => false
     Inherited(origin) => holds_at_entry(problem, proposal, path, position: path.length(), location: origin, register)
   }
 }
@@ -4674,6 +6224,302 @@ transparent proof fn is_block_placed(problem: Problem, proposal: Proposal, block
 {
   forall step in 0..problem.blocks[block].steps.length() =>
     is_step_placed(problem, proposal.spill_slots, problem.blocks[block].steps[step], proposal.operands[block][step])
+}
+
+transparent proof fn trace_before_transfers(
+  block: UInt64,
+  steps: List[Step],
+  locations: List[StepLocations],
+  insertions: List[InsertedTransfers],
+  step: Integer,
+  location: Location,
+  register: VirtualRegister,
+) -> Trace
+  requires 0 <= step && step <= steps.length()
+  requires locations.length() == steps.length()
+  requires forall i in 0..steps.length() => is_step_shaped(steps[i], locations[i])
+  decreases step
+{
+  if step == 0 {
+    Trace.Inherited(location)
+  } else if is_written(steps[step - 1], locations: locations[step - 1], location) {
+    if writes_only(steps[step - 1], locations: locations[step - 1], location, register) {
+      Trace.Defined
+    } else {
+      Trace.Lost
+    }
+  } else if is_clobbered(steps[step - 1], location) || redefines(steps[step - 1], register) {
+    Trace.Lost
+  } else {
+    match trace_transfer_insertion(insertions, MovePoint(block, before_step: step - 1), location, register) {
+      From(origin) => trace_before_transfers(
+        block,
+        steps,
+        locations,
+        insertions,
+        step: step - 1,
+        location: origin,
+        register,
+      )
+      Rematerialized =>
+        if is_defined_before(steps, step: step - 1, register) {
+          Trace.Defined
+        } else {
+          Trace.DefinedAtEntry
+        }
+      Overwritten => Trace.Lost
+    }
+  }
+}
+
+transparent proof fn trace_after_transfers(
+  block: UInt64,
+  steps: List[Step],
+  locations: List[StepLocations],
+  insertions: List[InsertedTransfers],
+  step: Integer,
+  location: Location,
+  register: VirtualRegister,
+) -> Trace
+  requires 0 <= step && step <= steps.length()
+  requires locations.length() == steps.length()
+  requires forall i in 0..steps.length() => is_step_shaped(steps[i], locations[i])
+{
+  match trace_transfer_insertion(insertions, MovePoint(block, before_step: step), location, register) {
+    From(origin) => trace_before_transfers(block, steps, locations, insertions, step, location: origin, register)
+    Rematerialized =>
+      if is_defined_before(steps, step, register) {
+        Trace.Defined
+      } else {
+        Trace.DefinedAtEntry
+      }
+    Overwritten => Trace.Lost
+  }
+}
+
+transparent proof fn trace_block_transfers(
+  problem: Problem,
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+  point: MovePoint,
+  location: Location,
+  register: VirtualRegister,
+) -> Trace
+  requires has_shape(problem, proposal)
+  requires point.block < problem.blocks.length()
+  requires point.before_step <= problem.blocks[point.block].steps.length()
+{
+  trace_after_transfers(
+    point.block,
+    steps: problem.blocks[point.block].steps,
+    locations: proposal.operands[point.block],
+    insertions: transfers,
+    step: point.before_step,
+    location,
+    register,
+  )
+}
+
+transparent proof fn is_defined_at_exit(
+  problem: Problem,
+  proposal: Proposal,
+  path: List[Passage],
+  position: Integer,
+  register: VirtualRegister,
+) -> Bool
+  requires has_shape(problem, proposal)
+  requires is_path(problem, path)
+  requires 0 <= position && position < path.length()
+  decreases position, 1
+{
+  let block = path[position].block
+  is_defined_before(problem.blocks[block].steps, step: problem.blocks[block].steps.length(), register)
+    || is_defined_at_entry(problem, proposal, path, position, register)
+}
+
+transparent proof fn is_defined_at_entry(
+  problem: Problem,
+  proposal: Proposal,
+  path: List[Passage],
+  position: Integer,
+  register: VirtualRegister,
+) -> Bool
+  requires has_shape(problem, proposal)
+  requires is_path(problem, path)
+  requires 0 <= position && position <= path.length()
+  decreases position, 0
+{
+  if position == 0 {
+    false
+  } else {
+    let successor = problem.blocks[path[position - 1].block].successors[path[position - 1].successor]
+    let parameters = problem.blocks[successor.block].parameters
+    if exists i in 0..parameters.length() => parameters[i] == register {
+      forall i in 0..parameters.length() =>
+        parameters[i] == register ==>
+          is_defined_at_exit(problem, proposal, path, position: position - 1, register: successor.arguments[i])
+    } else {
+      is_defined_at_exit(problem, proposal, path, position: position - 1, register)
+    }
+  }
+}
+
+transparent proof fn holds_at_exit_with_transfers(
+  problem: Problem,
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+  path: List[Passage],
+  position: Integer,
+  location: Location,
+  register: VirtualRegister,
+) -> Bool
+  requires has_shape(problem, proposal)
+  requires is_path(problem, path)
+  requires 0 <= position && position < path.length()
+  decreases position, 1
+{
+  match trace_block_transfers(problem, proposal, transfers, exit_of(problem, path[position].block), location, register) {
+    Defined => true
+    Lost => false
+    Inherited(origin) => holds_at_entry_with_transfers(
+      problem,
+      proposal,
+      transfers,
+      path,
+      position,
+      location: origin,
+      register,
+    )
+    DefinedAtEntry => is_defined_at_entry(problem, proposal, path, position, register)
+  }
+}
+
+transparent proof fn holds_at_entry_with_transfers(
+  problem: Problem,
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+  path: List[Passage],
+  position: Integer,
+  location: Location,
+  register: VirtualRegister,
+) -> Bool
+  requires has_shape(problem, proposal)
+  requires is_path(problem, path)
+  requires 0 <= position && position <= path.length()
+  decreases position, 0
+{
+  if position == 0 {
+    false
+  } else {
+    let successor = problem.blocks[path[position - 1].block].successors[path[position - 1].successor]
+    let parameters = problem.blocks[successor.block].parameters
+    if exists i in 0..parameters.length() => parameters[i] == register {
+      forall i in 0..parameters.length() =>
+        parameters[i] == register ==>
+          holds_at_exit_with_transfers(
+            problem,
+            proposal,
+            transfers,
+            path,
+            position: position - 1,
+            location,
+            successor.arguments[i],
+          )
+    } else {
+      holds_at_exit_with_transfers(problem, proposal, transfers, path, position: position - 1, location, register)
+    }
+  }
+}
+
+transparent proof fn holds_at_with_transfers(
+  problem: Problem,
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+  path: List[Passage],
+  step: UInt64,
+  location: Location,
+  register: VirtualRegister,
+) -> Bool
+  requires has_shape(problem, proposal)
+  requires is_path(problem, path)
+  requires reached_block(problem, path, position: path.length()) < problem.blocks.length()
+  requires step < problem.blocks[reached_block(problem, path, position: path.length())].steps.length()
+{
+  let block = reached_block(problem, path, position: path.length())
+  match trace_block_transfers(problem, proposal, transfers, MovePoint(block, before_step: step), location, register) {
+    Defined => true
+    Lost => false
+    Inherited(origin) => holds_at_entry_with_transfers(
+      problem,
+      proposal,
+      transfers,
+      path,
+      position: path.length(),
+      location: origin,
+      register,
+    )
+    DefinedAtEntry => is_defined_at_entry(problem, proposal, path, position: path.length(), register)
+  }
+}
+
+transparent proof fn delivers_operands_with_transfers(
+  problem: Problem,
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+  path: List[Passage],
+) -> Bool
+  requires has_shape(problem, proposal)
+  requires is_path(problem, path)
+{
+  let block = reached_block(problem, path, position: path.length())
+  block < problem.blocks.length() ==>
+    (forall step in 0..problem.blocks[block].steps.length() =>
+      (forall i in 0..problem.blocks[block].steps[step].registers.length() =>
+        problem.blocks[block].steps[step].registers[i].input() is Some(register) ==>
+          holds_at_with_transfers(
+            problem,
+            proposal,
+            transfers,
+            path,
+            step,
+            location: Location.InRegister(proposal.operands[block][step].registers[i]),
+            register,
+          ))
+        && (forall i in 0..problem.blocks[block].steps[step].places.length() =>
+          holds_at_with_transfers(
+            problem,
+            proposal,
+            transfers,
+            path,
+            step,
+            location: proposal.operands[block][step].places[i],
+            register: problem.blocks[block].steps[step].places[i],
+          ))
+        && (forall i in 0..problem.blocks[block].steps[step].fixed.length() =>
+          problem.blocks[block].steps[step].fixed[i].operand.input() is Some(register) ==>
+            holds_at_with_transfers(
+              problem,
+              proposal,
+              transfers,
+              path,
+              step,
+              location: Location.InRegister(problem.blocks[block].steps[step].fixed[i].register),
+              register,
+            )))
+}
+
+transparent proof fn is_placed_with_transfers(
+  problem: Problem,
+  rematerializable: List[Bool],
+  proposal: Proposal,
+  transfers: List[InsertedTransfers],
+) -> Bool
+  requires rematerializable.length() == problem.classes.length()
+  requires has_shape(problem, proposal)
+{
+  (forall i in 0..transfers.length() =>
+    is_transfer_insertion_placed(problem, rematerializable, proposal.spill_slots, transfers, index: i))
+    && (forall block in 0..problem.blocks.length() => is_block_placed(problem, proposal, block))
 }
 
 transparent proof fn is_placed(problem: Problem, proposal: Proposal) -> Bool
