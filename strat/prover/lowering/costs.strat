@@ -1006,9 +1006,40 @@ internal fn invocation_counts(
   counts
 }
 
+type Invocation(
+  parameter: view core.Local, callback: view contracts_module.BoundCallback,
+  transition: view contracts_module.CallTransition, body: view verify.BodySpec,
+)
+
+fn Invocation.weight(
+  self, symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
+  model: lowering.ProgramModel, expression: core.Expression,
+) -> logic.Term
+  uses Panic, RunForever
+  ensures path.is_live() == old(path.is_live())
+{
+  let env = self.callback.post.at_return(self.transition)
+  if path.fork_branch() is Some(forked) {
+    var branch = own forked
+    mut branch.set_valuation(copy env.current)
+    verify.verify_spec_expr_checks(mut symbols, mut branch, model, self.body with (entry: env.entry), expression)
+    verify.append_checked_commands(target: mut path, commands: branch.commands)
+  }
+  let term = spec.denote_spec_expr(mut symbols, model, env.env(), expression).emit(mut symbols, mut path)
+  let source = self.body.scope.source
+  let check = ir.Check(
+    location: symbols_module.locate(source, expression.origin),
+    obligation: verification.Obligation.NonnegativeWeight(expression: symbols_module.quote(source, expression.origin)),
+    goal: logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: term),
+    kind: ir.CheckKind.Refutable,
+  )
+  mut path.assert_check(symbols_module.AllowedCapabilities.none(), own check)
+  term
+}
+
 fn charge_invocations(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel, calls: Map[core.Local, UniformCost],
-  count: UniformCost, is_recursive: Bool,
+  count: UniformCost, is_recursive: Bool, invocation: Option[Invocation],
 )
   uses Panic, RunForever
   ensures path.is_live() == old(path.is_live())
@@ -1016,8 +1047,22 @@ fn charge_invocations(
   for local, cost in calls
     invariant path.is_live() == old(path.is_live())
   {
-    let resource = core.Resource.Calls(core.CallsTarget.FunctionParameter(copy local))
+    let resource = core.Resource.Calls(core.CallsTarget.FunctionParameter(local: copy local, weight: None))
     charge_repeated_cost(mut symbols, mut path, model, resource, count, cost, is_recursive)
+  }
+  let Some(store) = path.view_store() else { return }
+  if store.ledger.weights.is_empty() || calls.is_empty() || count.upper == Some(logic.zero_term()) { return }
+  let weights = copy store.ledger.weights
+  for resource, expression in weights
+    invariant path.is_live() == old(path.is_live())
+  {
+    let Calls(FunctionParameter(local, ..)) = resource else { continue }
+    let Some(hits) = calls.get(local) else { continue }
+    let amount = if invocation is Some(call) && call.parameter == local {
+      Some(call.weight(mut symbols, mut path, model, expression))
+    } else { None }
+    let weight = UniformCost(exact: amount, upper: amount, units: amount)
+    charge_repeated_cost(mut symbols, mut path, model, resource, count: hits, cost: weight, is_recursive)
   }
 }
 
@@ -1383,7 +1428,7 @@ internal fn charge_direct_call(
       let contract_cost = select_and_denote_contract_cost(
         mut symbols, mut path, model, scope, clauses, transition,
         fn(contract, resource) {
-          index < contract.parameters.length() && resource is Calls(FunctionParameter(local))
+          index < contract.parameters.length() && resource is Calls(FunctionParameter(local, weight: None))
             && local == contract.parameters[index].local
         },
         prefer_amortized: false,
@@ -1399,7 +1444,7 @@ internal fn charge_direct_call(
           }
         }
       }
-      charge_invocations(mut symbols, mut path, model, calls, count, is_recursive)
+      charge_invocations(mut symbols, mut path, model, calls, count, is_recursive, invocation: None)
       if callback is Some((function, type_arguments)) {
         charge_callback_invocations(
           mut symbols, mut path, model, scope, function, type_arguments, count: count.upper, clauses, inputs: transition.inputs, index,
@@ -1517,8 +1562,7 @@ internal fn charge_indirect_call(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
   model: lowering.ProgramModel,
-  scope: analysis.TypeScope,
-  providers: List[verify.ActiveProvider],
+  body: verify.BodySpec,
   function_type: types.FunctionType,
   callee_term: logic.Term,
   passes_recursive_lambda: Bool,
@@ -1532,6 +1576,8 @@ internal fn charge_indirect_call(
   if !path.is_live() || !path.tracks_costs {
     return
   }
+  let scope = body.scope
+  let providers = body.providers
   let value_type = types.Type.Function(copy function_type)
   assume_function_type_costs(mut symbols, mut path, value_type, callee_term)
   let fn_sort = encoding.sort_of(mut symbols.arena, value_type)
@@ -1541,13 +1587,17 @@ internal fn charge_indirect_call(
       argument.value_type is Function(_) && recursive_callback(symbols.arena, store, model, scope, argument.term) is Some(_)
     })
   let calls = invocation_counts(mut symbols.arena, store, value_type, callee_term)
-  charge_invocations(mut symbols, mut path, model, calls, UniformCost.exactly(logic.one_term()), is_recursive: false)
+  let invocation = match callback {
+    Some((parameter, contract)) => Some(Invocation(parameter, callback: contract, transition, body))
+    None => None
+  }
+  charge_invocations(mut symbols, mut path, model, calls, UniformCost.exactly(logic.one_term()), is_recursive: false, invocation)
   for argument in transition.inputs
     invariant path.is_live()
   {
     if argument.value_type is Function(_) && path.view_store() is Some(current) {
       let forwarded = invocation_counts(mut symbols.arena, current, argument.value_type, argument.term)
-      charge_invocations(mut symbols, mut path, model, forwarded, UniformCost(exact: None, upper: None, units: None), is_recursive: false)
+      charge_invocations(mut symbols, mut path, model, forwarded, UniformCost(exact: None, upper: None, units: None), is_recursive: false, invocation: None)
     }
   }
   for metric in language.Metric.all()
@@ -2448,7 +2498,7 @@ fn read_ledger_spent(
       let whole = if reads_units { ledger.read_units(whole_res) } else { ledger.read(whole_res) }
       logic.add(mut arena, left: specific, right: whole)
     }
-    Metric(_) | Calls(FunctionParameter(_)) =>
+    Metric(_) | Calls(FunctionParameter(..)) =>
       if reads_units { ledger.read_units(resource) } else { ledger.read(resource) }
   }
 }
