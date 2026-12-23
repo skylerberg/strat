@@ -11,7 +11,7 @@ lookup. A source origin identifies where to report a diagnostic.
 ## Definition identity and ownership
 
 Each definition owns its facts. Store each relationship in one place
-and refer to another definition by `DefinitionId`. Derive reverse
+and use the narrowest applicable ID for each reference. Derive reverse
 indexes from those references. A cache of an index must be rebuildable
 from the definitions alone.
 
@@ -24,6 +24,41 @@ Fields and variants form the ordered shape of a type. Keep them in the
 type definition and use indices relative to that shape. A dependent
 definition records a dependency on the shape when it uses those indices.
 A change in field or variant order must invalidate affected selections.
+
+### Typed references
+
+The current [program](core/program.strat) stores every definition in
+one map. A failed lookup of a type can mean either that the definition
+is absent or that the ID names another kind of declaration.
+
+Consider making `DefinitionId` a sum whose variants are themselves the
+key types. Use the existing stable key as the payload of each variant.
+The sketch omits unrelated definition kinds.
+
+```text
+DefinitionId = Type(key) | Function(key) | Capability(key) | Operation(key)
+
+Program(
+  types: Map[DefinitionId.Type, Definition.Type],
+  functions: Map[DefinitionId.Function, Definition.Function],
+  capabilities: Map[DefinitionId.Capability, Definition.Capability],
+  operations: Map[DefinitionId.Operation, Definition.Operation],
+)
+```
+
+An operation's owner has type `DefinitionId.Capability`. A dependency
+edge can accept the full sum. Keep each definition in exactly one map.
+A general lookup dispatches on the ID. A typed lookup already knows
+the table and result type. Check the kind against the declaration when
+resolving source or loading a stored reference. A declaration that
+changes kind must invalidate references to its former identity.
+
+Distinguish kind from membership. An ID of the correct kind can be
+absent in a selective load. Require the batch to contain the references
+a pass will follow. A [map lookup](../standard/map.strat) can rely on
+a proof of membership. Check separately that an implementation method
+targets an operation of the capability it implements. Typed keys alone
+cannot establish either property.
 
 ## Types
 
@@ -328,8 +363,8 @@ Use one choice for the relationship between a function and its owner.
 ```text
 FunctionKind =
   | Free
-  | Static(owner: DefinitionId)
-  | Method(owner: DefinitionId, receiver: Receiver)
+  | Static(owner: DefinitionId.Type)
+  | Method(owner: DefinitionId.Type, receiver: Receiver)
 ```
 
 Only `Method` can bind `self`. Its receiver carries the passing mode and
