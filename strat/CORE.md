@@ -759,6 +759,32 @@ in MIR needs no Core ID.
 MIR lowering and the prover can retain a binding's name and origin in
 their existing local scopes for diagnostics.
 
+### Reflection bindings
+
+Use definition-local IDs for reflected members. Keep the source node
+on the binding for diagnostics. A reflected member denotes a field or
+variant during specialization and has no runtime storage.
+
+```text
+MemberId = Field(index: UInt64) | Variant(index: UInt64)
+```
+
+Both kinds support `name` and `index`. A reflected field projection
+requires `MemberId.Field`. A variant match, a variant's field count
+and the enclosing variant of a field loop require `MemberId.Variant`.
+Nested loops bind distinct IDs even when they reuse a name. Each
+expansion of a loop body uses the current member for that binding.
+
+Keep `field.Type` in the generic parameter namespace. Give reflected
+type parameters declaration-local slots during resolution. Type
+substitution uses the owner's ID and the slot. Source offsets and syntax
+node numbers play no role in either identity.
+
+An array's `elements.get(value)` denotes a view of the entire array.
+It needs no field binding. Lower it to a full range projection once
+the array type is known. Use the projection's own origin and allocate
+generated expression IDs independently of member IDs.
+
 ### Lambda captures
 
 Resolve capture access once while checking the generic body. Preserve
