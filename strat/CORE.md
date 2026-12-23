@@ -150,7 +150,8 @@ type is plain. Consumers apply the summary to actual arguments and bounds
 through shared functions. They need no traversal of the record's fields
 to answer that question.
 
-Keep the summary on the Core type definition for now. Load and publish
+Defer changes to type property storage. Keep the summary on the Core
+type definition. Load and publish
 them together. Consumers use the shared property rules, which already
 accept a lookup by definition ID. Moving the summary later would change
 storage and lookup without changing the rules for reads, borrowing or
@@ -384,7 +385,20 @@ writes, including those reached through fields. Preserve operand
 evaluation order and borrowing. MIR can lower an operation to a call
 when its implementation needs one.
 
+### Calls
+
+Can one callee representation cover direct calls, capability operations
+and calls through function values? A call to a capability operation
+identifies its declaration statically. The active provider determines
+the implementation. Determine which dispatch decisions belong in Core
+and which belong in lowering.
+
 ### Intrinsics
+
+Defer the intrinsic migration, declaration syntax and signature validation
+to a separate pass. The following design describes the intended boundary
+for calls. The frontend rebuild can proceed with existing intrinsic
+declarations and checks.
 
 Represent buffer operations, specification models, runtime services
 and integer properties as functions. The implementation belongs to
