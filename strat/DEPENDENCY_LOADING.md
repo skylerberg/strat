@@ -124,8 +124,9 @@ an indexed read. Inference still checks the call, bounds and visibility.
 | Generic receiver | `box.get().baz()` where `box: Box[Widget]` and `get` returns the element type | Structural | Substitute the receiver's type argument into the method result. |
 | Known callback result | `apply(f).baz()` where `f: fn() -> Widget` and `apply` returns the callback result | Structural | Project the callback's declared return type. |
 | Repeated parameter | `choose(x, y).baz()` where `choose[T](x: T, y: T) -> T` | Structural | Follow the first binding of `T`. Later arguments must satisfy it. |
-| Contextual typing | `consume(make())` where `make[T]() -> T` | Hard in general | The expected type can flow from the outer call into the inner call. A concrete parameter of `consume` makes this trivial. |
-| Contextual lambda | `map(xs, fn(x) { x.convert() }).first().baz()` | Hard in general | The input type flows into the lambda and its body determines the output type. |
+| Concrete expected type | `consume(make())` where `consume` takes `Widget` and `make[T]() -> T` | Trivial | The parameter supplies `Widget`. |
+| Generic expected type | `pair(x, make())` where both parameters have type `T` and `x: Widget` | Structural | Substitute the earlier binding into the second parameter. |
+| Contextual lambda with a direct call | `map(xs, fn(x) { x.convert() }).first().baz()` | Structural | Follow the element type into the lambda and the result of `convert` back out. |
 | Branches | `(if p { f() } else { g() }).baz()` | Hard in general | Different branch types can require a join. Identical concrete receiver types make this trivial. |
 | Refinements and conversions | `x.baz()` inside a pattern branch | Hard in general | Determine whether the branch changes the receiver used for lookup. |
 
@@ -141,6 +142,31 @@ change that lookup. The loader still needs the dependencies of `y`.
 Determining the type of `x` may itself require contextual typing.
 Capability parameters follow a separate rule that can combine the
 capabilities of several callbacks.
+
+#### Expected types and lambdas
+
+An ordinary call can receive an expected result type from its context.
+A method receiver has a different rule. In `consume(make().baz())`,
+the expected type applies to the result of `baz`. The compiler checks
+`make()` without that hint before looking up `baz`. If nothing binds
+`T`, the compiler reports an inference error. The loader has no reason
+to search for methods whose result would fit `consume`.
+
+Suppose `map` takes `List[A]` and `fn(A) -> B` and returns `List[B]`.
+For the direct call above, assume `xs: List[Widget]` and no expected
+result type. The traversal is acyclic.
+
+1. The first argument binds `A` to `Widget`.
+2. The callback parameter gives `x` type `Widget` even though `B` is unknown.
+3. If `Widget.convert` returns `Handle`, the lambda result binds `B` to `Handle`.
+4. The result of `map` is `List[Handle]`. If `first` returns the element,
+   the next lookup selects `Handle.baz`.
+
+An unannotated lambda parameter needs a known type when the compiler
+checks the lambda. A later argument cannot supply it retroactively.
+The open question is how to follow the result when the body requires
+a typing decision, such as joining branches with different types.
+See [lambda checking](type_checker/infer/expressions_forms.strat).
 
 Implicit dependencies are a separate question. For operators, indexing,
 interpolation, bounds and `provide`, which targets are fixed by syntax,
