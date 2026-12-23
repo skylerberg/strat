@@ -123,17 +123,24 @@ an indexed read. Inference still checks the call, bounds and visibility.
 | Nested type argument | `first(xs).baz()` where `xs: List[Widget]` and `first[T](xs: List[T]) -> T` | Structural | Project the element type from the argument. |
 | Generic receiver | `box.get().baz()` where `box: Box[Widget]` and `get` returns the element type | Structural | Substitute the receiver's type argument into the method result. |
 | Known callback result | `apply(f).baz()` where `f: fn() -> Widget` and `apply` returns the callback result | Structural | Project the callback's declared return type. |
-| Repeated parameter | `choose(x, y).baz()` where both arguments have formal type `T` | Hard in general | Which argument first determines `T`? An earlier argument may supply no usable type. |
+| Repeated parameter | `choose(x, y).baz()` where `choose[T](x: T, y: T) -> T` | Structural | Follow the first binding of `T`. Later arguments must satisfy it. |
 | Contextual typing | `consume(make())` where `make[T]() -> T` | Hard in general | The expected type can flow from the outer call into the inner call. A concrete parameter of `consume` makes this trivial. |
 | Contextual lambda | `map(xs, fn(x) { x.convert() }).first().baz()` | Hard in general | The input type flows into the lambda and its body determines the output type. |
 | Branches | `(if p { f() } else { g() }).baz()` | Hard in general | Different branch types can require a join. Identical concrete receiver types make this trivial. |
 | Refinements and conversions | `x.baz()` inside a pattern branch | Hard in general | Determine whether the branch changes the receiver used for lookup. |
 
-Strat uses the expected result type and checks arguments left to right.
-A repeated parameter need not require a search. If the first argument
-fixes the receiver, inference can check the remaining arguments later.
-See [Generics and bounds](../GUIDE.md#7-generics-and-bounds) and
-[Instantiation](type_checker/infer.strat).
+For ordinary type parameters, [call inference](type_checker/infer.strat)
+starts with explicit bindings, considers the expected result, then checks
+arguments left to right. `Instantiation.infer_from` passes only unbound
+parameters to [`match_type`](type_checker/checking.strat). A top-level
+`Never` or `Hole` supplies no binding.
+
+If `T` is unbound and `x: Widget`, the loader can follow `Widget.baz`
+in `choose(x, y).baz()`. Checking `y` can reject the call but cannot
+change that lookup. The loader still needs the dependencies of `y`.
+Determining the type of `x` may itself require contextual typing.
+Capability parameters follow a separate rule that can combine the
+capabilities of several callbacks.
 
 Implicit dependencies are a separate question. For operators, indexing,
 interpolation, bounds and `provide`, which targets are fixed by syntax,
@@ -152,7 +159,7 @@ or storing a second representation of Core?
 For `identity(foo()).baz()`, the signature `identity[T](value: T) -> T`
 relates the receiver of `baz` to the result of `foo`. Can the loader use
 that relationship to bound the possible receivers while leaving the
-choice of `T` to inference? What if several arguments constrain `T`?
+choice of `T` to inference?
 
 Can one query return a bounded set of candidates in these cases?
 What bounds that set for common method names? How do we distinguish a
