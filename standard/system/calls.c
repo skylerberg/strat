@@ -92,6 +92,7 @@ int64_t read_socket_timeout(int32_t number, bool is_writing) {
   struct timeval timeout;
   socklen_t length = sizeof timeout;
   if (getsockopt(number, SOL_SOCKET, is_writing ? SO_SNDTIMEO : SO_RCVTIMEO, &timeout, &length) != 0) return 0;
+  if (timeout.tv_sec < 0 || timeout.tv_sec > INT64_MAX / INT64_C(1000000000) - 1) return 0;
   return timeout.tv_sec * INT64_C(1000000000) + timeout.tv_usec * INT64_C(1000);
 }
 

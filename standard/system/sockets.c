@@ -38,6 +38,7 @@ static socklen_t encode_address(strat_uint8_list octets, uint16_t port, struct s
 
 static void decode_address(const struct sockaddr *encoded, strat_uint8_buffer *octets, uint16_t *port) {
   octets->length = 0;
+  *port = 0;
   if (encoded->sa_family == AF_INET) {
     const struct sockaddr_in *address = (const struct sockaddr_in *)encoded;
     memcpy(octets->data, &address->sin_addr, sizeof address->sin_addr);

@@ -27,7 +27,7 @@ void read_test_name(uint32_t index, strat_uint8_buffer *name) {
   const char *text = strat_runtime_test_name(index);
   uint64_t length = strlen(text);
   if (length > name->capacity) abort();
-  memcpy(name->data, text, length);
+  if (length > 0) memcpy(name->data, text, length);
   name->length = length;
 }
 
@@ -56,7 +56,7 @@ void close_end(int32_t descriptor) { close(descriptor); }
 void kill_worker(int32_t process) { kill(process, SIGKILL); }
 
 bool await_readable(strat_int32_list descriptors, strat_uint8_buffer *readable, int32_t milliseconds, int32_t *error) {
-  struct pollfd *requests = calloc(descriptors.length + 1, sizeof *requests);
+  struct pollfd *requests = calloc(descriptors.length > 0 ? descriptors.length : 1, sizeof *requests);
   if (requests == NULL || readable->capacity < descriptors.length) abort();
   for (uint64_t index = 0; index < descriptors.length; index++) {
     requests[index] = (struct pollfd){ .fd = descriptors.data[index], .events = POLLIN };
@@ -64,7 +64,7 @@ bool await_readable(strat_int32_list descriptors, strat_uint8_buffer *readable, 
   int count = poll(requests, (nfds_t)descriptors.length, milliseconds);
   *error = count < 0 ? errno : 0;
   for (uint64_t index = 0; index < descriptors.length; index++) {
-    readable->data[index] = count > 0 && (requests[index].revents & (POLLIN | POLLHUP)) != 0;
+    readable->data[index] = count > 0 && (requests[index].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0;
   }
   readable->length = descriptors.length;
   free(requests);

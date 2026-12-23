@@ -204,12 +204,14 @@ void install_hooks(strat_callback_nothing finish, strat_callback_nothing begin, 
 bool is_testing(void) { return strat_runtime_is_testing() != 0; }
 
 static strat_callback_nothing worker_body, monitor_body, poller_body;
+static int has_threads;
 
 void install_threads(strat_callback_nothing worker, strat_callback_nothing monitor, strat_callback_nothing event_poller) {
-  if (worker_body.call != NULL) return;
+  if (__atomic_load_n(&has_threads, __ATOMIC_SEQ_CST)) return;
   worker_body = worker;
   monitor_body = monitor;
   poller_body = event_poller;
+  __atomic_store_n(&has_threads, 1, __ATOMIC_SEQ_CST);
 }
 
 static void *run_thread(void *argument) {
@@ -246,7 +248,11 @@ bool handle_interrupts(void) {
 }
 
 void pause_thread(int64_t nanoseconds) {
-  struct timespec duration = { .tv_nsec = nanoseconds };
+  if (nanoseconds <= 0) return;
+  struct timespec duration = {
+    .tv_sec = nanoseconds / INT64_C(1000000000),
+    .tv_nsec = nanoseconds % INT64_C(1000000000),
+  };
   nanosleep(&duration, NULL);
 }
 
@@ -284,7 +290,8 @@ static bool watch_signals(void) {
 }
 
 bool set_timer(uint64_t deadline, uint64_t now) {
-  int64_t delay = deadline > now ? (int64_t)(deadline - now) : 1;
+  uint64_t remaining = deadline > now ? deadline - now : 1;
+  int64_t delay = remaining > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)remaining;
   return change_events(TIMER_EVENT, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS, delay, TIMER_EVENT);
 }
 
@@ -311,8 +318,14 @@ static bool change_events(int operation, int descriptor, uint32_t interests, uin
 
 bool open_poller(void) {
   poller = epoll_create1(EPOLL_CLOEXEC);
+  if (poller < 0) return false;
   timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
-  return poller >= 0 && timer >= 0 && change_events(EPOLL_CTL_ADD, timer, EPOLLIN | EPOLLET, TIMER_EVENT);
+  if (timer >= 0 && change_events(EPOLL_CTL_ADD, timer, EPOLLIN | EPOLLET, TIMER_EVENT)) return true;
+  if (timer >= 0) close(timer);
+  close(poller);
+  timer = -1;
+  poller = -1;
+  return false;
 }
 
 bool watch_descriptor(int32_t descriptor, uint64_t key, bool is_writing) {
@@ -370,15 +383,23 @@ static void record_signal(int number) {
 bool open_signal_pipe(void) {
   int ends[2];
   if (pipe(ends) != 0) return false;
-  signal_reader = ends[0];
-  signal_writer = ends[1];
   sigemptyset(&signal_set);
   for (int index = 0; index < 2; index++) {
     int flags = fcntl(ends[index], F_GETFL);
-    if (flags < 0 || fcntl(ends[index], F_SETFL, flags | O_NONBLOCK) != 0) return false;
-    if (fcntl(ends[index], F_SETFD, FD_CLOEXEC) != 0) return false;
+    if (flags < 0 || fcntl(ends[index], F_SETFL, flags | O_NONBLOCK) != 0 || fcntl(ends[index], F_SETFD, FD_CLOEXEC) != 0) {
+      close(ends[0]);
+      close(ends[1]);
+      return false;
+    }
   }
-  return watch_signals();
+  signal_reader = ends[0];
+  signal_writer = ends[1];
+  if (watch_signals()) return true;
+  close(signal_reader);
+  close(signal_writer);
+  signal_reader = -1;
+  signal_writer = -1;
+  return false;
 }
 
 uint64_t handle_signals(uint64_t wanted) {

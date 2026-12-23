@@ -61,6 +61,7 @@ static int start_program(int32_t *process, posix_spawn_file_actions_t *actions, 
   if (error != 0) return error;
   char **argument_pointers = split_texts(arguments), **variable_pointers = split_texts(variables);
   if (argument_pointers == NULL || variable_pointers == NULL) error = ENOMEM;
+  if (error == 0 && argument_pointers[0] == NULL) error = EINVAL;
   if (error == 0) error = reset_signals(&attributes);
   if (error == 0) {
     error = posix_spawnp(process, argument_pointers[0], actions, &attributes, argument_pointers, variable_pointers);

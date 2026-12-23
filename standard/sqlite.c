@@ -242,25 +242,32 @@ int32_t bind_blob(sqlite3_stmt *statement, int32_t index, strat_uint8_list value
   return sqlite3_bind_blob64(statement, index, value.data, value.length, SQLITE_TRANSIENT);
 }
 
-uint64_t measure_text(sqlite3_stmt *statement, int32_t column) {
-  return sqlite3_column_text(statement, column) == NULL ? 0 : (uint64_t)sqlite3_column_bytes(statement, column);
+static uint64_t copy_bytes(strat_uint8_buffer *output, const void *bytes, uint64_t length) {
+  if (length > 0 && length <= output->capacity) {
+    memcpy(output->data, bytes, length);
+    output->length = length;
+  } else {
+    output->length = 0;
+  }
+  return length;
 }
 
-uint64_t measure_blob(sqlite3_stmt *statement, int32_t column) {
-  return sqlite3_column_blob(statement, column) == NULL ? 0 : (uint64_t)sqlite3_column_bytes(statement, column);
+static uint64_t read_column_bytes(sqlite3_stmt *statement, int32_t column, bool is_text, strat_uint8_buffer *output) {
+  const void *bytes = is_text ? (const void *)sqlite3_column_text(statement, column) : sqlite3_column_blob(statement, column);
+  if (bytes == NULL) {
+    output->length = 0;
+    return 0;
+  }
+  uint64_t length = (uint64_t)sqlite3_column_bytes(statement, column);
+  return copy_bytes(output, bytes, length);
 }
 
-static void append(strat_uint8_buffer *output, const void *bytes, uint64_t length) {
-  if (length > 0) memcpy(output->data + output->length, bytes, length);
-  output->length += length;
+uint64_t read_text(sqlite3_stmt *statement, int32_t column, strat_uint8_buffer *output) {
+  return read_column_bytes(statement, column, true, output);
 }
 
-void read_text(sqlite3_stmt *statement, int32_t column, strat_uint8_buffer *output) {
-  append(output, sqlite3_column_text(statement, column), measure_text(statement, column));
-}
-
-void read_blob(sqlite3_stmt *statement, int32_t column, strat_uint8_buffer *output) {
-  append(output, sqlite3_column_blob(statement, column), measure_blob(statement, column));
+uint64_t read_blob(sqlite3_stmt *statement, int32_t column, strat_uint8_buffer *output) {
+  return read_column_bytes(statement, column, false, output);
 }
 
 int64_t count_changes(sqlite3 *connection) {
@@ -271,18 +278,14 @@ int64_t count_changes(sqlite3 *connection) {
 #endif
 }
 
-uint64_t measure_message(sqlite3 *connection) { return strlen(sqlite3_errmsg(connection)); }
-
-void read_message(sqlite3 *connection, strat_uint8_buffer *output) {
+uint64_t read_message(sqlite3 *connection, strat_uint8_buffer *output) {
   const char *message = sqlite3_errmsg(connection);
-  append(output, message, strlen(message));
+  return copy_bytes(output, message, strlen(message));
 }
 
-uint64_t measure_description(int32_t code) { return strlen(sqlite3_errstr(code)); }
-
-void read_description(int32_t code, strat_uint8_buffer *output) {
+uint64_t read_description(int32_t code, strat_uint8_buffer *output) {
   const char *description = sqlite3_errstr(code);
-  append(output, description, strlen(description));
+  return copy_bytes(output, description, strlen(description));
 }
 
 query_input *new_input(void) { return calloc(1, sizeof(query_input)); }
@@ -295,7 +298,7 @@ void free_input(query_input *input) {
 bool supply_input(query_input *input, strat_uint8_list bytes) {
   uint8_t *copied = malloc(bytes.length > 0 ? bytes.length : 1);
   if (copied == NULL) return false;
-  memcpy(copied, bytes.data, bytes.length);
+  if (bytes.length > 0) memcpy(copied, bytes.data, bytes.length);
   free(input->bytes);
   *input = (query_input){ .bytes = copied, .length = bytes.length, .is_pending = true };
   return true;
@@ -325,5 +328,7 @@ void write_log(int32_t log, strat_uint8_list line) {
 
 int64_t read_log_time(void) {
   struct timespec now;
-  return clock_gettime(CLOCK_MONOTONIC, &now) == 0 ? now.tv_sec * INT64_C(1000000000) + now.tv_nsec : -1;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec < 0) return -1;
+  if (now.tv_sec > INT64_MAX / INT64_C(1000000000) - 1) return -1;
+  return now.tv_sec * INT64_C(1000000000) + now.tv_nsec;
 }
