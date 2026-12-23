@@ -710,14 +710,23 @@ A capture retains the outer ID. Shadowing introduces a fresh ID.
 Alternatives that bind the same variable for one match arm share an
 ID and retain their individual source origins.
 
-A synthetic binding can omit the name. The receiver declaration
-identifies the binding for `self`. An invariant that introduces `self`
-also owns its binding. Consumers distinguish the receiver by its ID.
+Keep a source name only when one exists. A generated loop position
+has a fresh ID, no name and the loop's desugared origin. An unnamed
+callback parameter has a written origin. Name absence alone says
+nothing about how a binding was introduced or whether it is mutable.
 
-MIR lowering can record the binding's name and origin when allocating
-a local. The prover can retain the same information in its lexical
-scope for diagnostics. Neither needs to search the definition for a
-declaration when visiting a reference.
+Give `self` an ordinary local ID. The receiver declaration owns the
+binding. A type invariant that introduces `self` owns its own binding.
+A lambda that captures `self` keeps the enclosing receiver's ID.
+Receiver checks in contracts and invariants use that identity.
+
+MIR lowering records the receiver's MIR local when lowering its
+declaration. Ownership uses that local to enforce capability boundaries.
+Code generation can access it directly. A temporary introduced only
+in MIR needs no Core ID.
+
+MIR lowering and the prover can retain a binding's name and origin in
+their existing local scopes for diagnostics.
 
 ### Lambda captures
 
