@@ -254,7 +254,7 @@ checking the argument so that conversions preserve its source place.
 
 [MIR lowering](mir/builder.strat) currently tests whether a read argument
 is an operand of kind `Value` when extending a temporary's lifetime.
-Keep the call's result sources. Borrowing argument storage can extend
+Borrowing argument storage can extend
 the lifetime of the temporary itself. A result that carries views from
 the argument's contents can instead depend on their owners.
 
@@ -421,11 +421,31 @@ forward and the [prover](prover/lowering/analysis.strat) applies the
 enclosing scope's substitution. A requirement can still refer to a
 capability parameter of the enclosing function.
 
-Keep the resolved result sources on the call as well. The
-[ownership pass](ownership/root.strat) distinguishes an explicitly
-declared projection from an inferred source when transferring exclusive
-borrows. Is a declared source with an empty field path equivalent to
-the inferred whole argument? Check this before unifying their forms.
+### Result sources during MIR lowering
+
+Propose deriving result sources once when lowering a call to MIR.
+Core retains the declared `views` and `modifies` clauses, checked argument
+accesses, types, bounds and substitution. A named call needs its callee's
+declaration. An indirect call supplies a function type. Include any
+required declarations and type facts in the lowering batch.
+
+Compute sources before [lowering arguments](mir/builder.strat). Their
+lifetimes depend on whether the result can borrow a temporary's storage
+or carry views from its contents. A result that cannot carry borrows
+needs no sources. Preserve the difference between `views nothing` and
+an omitted clause. The default for an indirect call also considers
+the closure environment. Store the result on the MIR call.
+
+The [ownership pass](ownership/root.strat) also consults the callee's
+contract for permitted writes, whether formal parameters may carry views,
+the declared result structure and mutation of captures. Identify the
+minimal facts needed on the MIR call before removing those lookups.
+Keep flow-sensitive loan transfers in ownership. Preserve the distinction
+between declared projections and inferred sources for exclusive borrows
+until their equivalence has been established.
+
+Verify that changing only a callee's `views` or `modifies` clause refreshes
+the caller's MIR and ownership result even when its Core body is unchanged.
 
 ### Invalidation of type arguments
 
