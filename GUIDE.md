@@ -42,6 +42,7 @@ with diagnostics.
 8. [Lambdas and Function Types](#8-lambdas-and-function-types)
 9. [Concurrency](#9-concurrency)
 10. [Proof Engineering and Cost Bounds](#10-proof-engineering-and-cost-bounds)
+11. [Calling C](#11-calling-c)
 
 Appendix: [The strat Command](#appendix-the-strat-command).
 
@@ -2274,6 +2275,118 @@ test "theorems, bit_vector, and evaluation" {
   assert square_below_four(3) == 9
 }
 ```
+
+## 11. Calling C
+
+A foreign declaration gives a C declaration a Strat signature. Use one for a
+system or a device that Strat code cannot reach. Prefer Strat for everything
+else: nothing proves C, and one wrong pointer can corrupt the whole program.
+
+### Foreign functions and constants
+
+`from` names the header that declares the C function. A quoted name after `=`
+gives the C name when it differs from the Strat name:
+
+```text
+foreign fn cbrt(x: Float64) -> Float64 from "math.h"
+  cost time O(1)
+
+foreign fn absolute(value: Int32) -> Int32 = "abs" from "stdlib.h"
+
+foreign let row: Int32 = "SQLITE_ROW" from "sqlite3.h"
+```
+
+A foreign constant is read like any other constant. Constant evaluation does
+not know its value, so it is no pattern and no part of another constant.
+
+A foreign function without `from` is defined in the module's *companion*, the
+C file beside it. The companion of `sound/device.strat` is `sound/device.c`.
+It includes the declarations that Strat generates from the signatures, so the
+C compiler rejects a definition that disagrees with its signature:
+
+```text
+foreign fn count_byte(bytes: List[UInt8], byte: UInt8) -> UInt64
+  ensures result <= bytes.length()
+```
+
+```c
+#include "device.strat.h"
+
+uint64_t count_byte(strat_uint8_list bytes, uint8_t byte) {
+  uint64_t count = 0;
+  for (uint64_t index = 0; index < bytes.length; index++) {
+    if (bytes.data[index] == byte) count++;
+  }
+  return count;
+}
+```
+
+Use a companion for macros, structs, variadic functions, declarations that
+only one operating system has, and `errno`, which C must read before it
+returns.
+
+| Strat | In a companion | From a header |
+|---|---|---|
+| A number or `Bool` | The C type of the same width, `bool` | The same |
+| `mut` number | A pointer | The same |
+| `List` of numbers | `strat_uint8_list`, with `data` and `length` | A pointer to the elements |
+| `mut List` of numbers | `strat_uint8_buffer`, whose elements C may change | A pointer to the elements |
+| `mut` or `own` foreign type | Its C type | The same |
+| Result `Option` of a foreign type | Its C type, where `NULL` or a negative integer is `None` | The same |
+
+Callers prove `requires`. The compiler trusts `ensures`, `modifies`, `cost`,
+and `uses`, so a wrong clause can make a false proof. C must not keep a
+pointer that it receives after it returns.
+
+### Foreign types
+
+A foreign type is a pointer to a quoted C type, or an `Int32` or `Int64` that
+names a resource. `released by` names the C function that receives the value
+when Strat drops it:
+
+```text
+foreign type Statement: "sqlite3_stmt" from "sqlite3.h"
+  released by "sqlite3_finalize"
+
+foreign type Descriptor: Int32 from "unistd.h"
+  released by "close"
+
+foreign fn sqlite3_step(statement: mut Statement) -> Int32 from "sqlite3.h"
+```
+
+Only C creates a foreign value, and no code can copy one. C receives it as
+`mut`, because a call may change the state behind it, or as `own`, which
+transfers it to C without a release. A value does not keep another one alive.
+When C requires one resource to outlive a second, store both in one opaque
+type and declare the dependent field first.
+
+### Effects, manifests, and tests
+
+A foreign function that reaches outside its arguments declares
+`uses capabilities.System`, after `use standard.capabilities`. Nothing can
+fake `System`, so wrap it in a capability that tests can provide, and
+implement that capability in `main`. A foreign function without `System`
+claims that its result depends on its arguments alone. C receives no other
+capability, so a foreign function uses only `System`, `Panic`, and
+`RunForever`.
+
+A package that contains foreign code lists the headers that it uses, each
+with the libraries to link. The project approves each such package except
+the one at its own root:
+
+```toml
+[foreign]
+"math.h" = ["m"]
+"sqlite3.h" = ["sqlite3"]
+```
+
+```toml
+[project]
+foreign = ["acme.sqlite"]
+```
+
+Every command compiles the foreign code of the packages that it checks. A
+change to a header or a companion runs the tests that reach its module again.
 
 ## Appendix: The strat Command
 

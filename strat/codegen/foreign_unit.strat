@@ -1,0 +1,307 @@
+use codegen.lowered
+use core
+use core.foreign
+use core.identity
+use core.program
+use core.types
+use standard.files
+use support.format
+use support.language
+use support.path
+
+public type ForeignPackage(
+  package: path.Package,
+  directory: files.Path,
+  headers: Option[Map[String, List[String]]],
+  functions: List[lowered.ForeignFunction],
+  companions: Map[files.Path, String],
+)
+
+internal fn ForeignPackage.locate_companion(self, module_path: path.ModulePath) -> files.Path {
+  let stem = if module_path.modules.is_empty() { "root" } else { format.join(module_path.modules, separator: "/") }
+  self.directory.join("${stem}.c")
+}
+
+internal fn describe_function(
+  core_definitions: program.Program,
+  function: core.Definition.Function,
+  binding: core.ForeignBinding,
+) -> lowered.ForeignFunction
+  uses Panic
+{
+  let find_shape = fn(id: identity.DefinitionId) { core_definitions.find_type(id).map(fn(declared) { copy declared.shape }) }
+  let Top(module_path, ..) = function.declaration.item_path else { Panic.crash("a foreign function is no top-level function") }
+  let parameters = function.signature.parameters.map(fn(parameter) {
+    foreign.classify_parameter(find_shape, parameter).expect("a foreign parameter without a C representation")
+  })
+  lowered.ForeignFunction(
+    definition: function.declaration.id,
+    module_path: copy module_path,
+    name: copy binding.c_name,
+    header: copy binding.header,
+    own parameters,
+    output: foreign.classify_result(find_shape, function.signature.output).expect("a foreign result without a C representation"),
+    use_form: if binding.is_constant { lowered.ForeignUse.Constant } else { lowered.ForeignUse.Called },
+  )
+}
+
+internal fn describe_release(definition: identity.DefinitionId, module_path: path.ModulePath, resource: types.ForeignResource) -> lowered.ForeignFunction {
+  lowered.ForeignFunction(
+    definition,
+    module_path: copy module_path,
+    name: copy resource.release,
+    header: copy resource.header,
+    parameters: [foreign.Passing.Resource(copy resource)],
+    output: foreign.Returning.Nothing,
+    use_form: lowered.ForeignUse.Released,
+  )
+}
+
+public fn list_functions(core_definitions: program.Program) -> List[lowered.ForeignFunction]
+  uses Panic
+{
+  var functions: List[lowered.ForeignFunction] = []
+  for definition in core_definitions.definitions.values() {
+    match definition {
+      Function as function => if function.kind is Foreign(binding) {
+        mut functions.push(describe_function(core_definitions, function, binding))
+      }
+      Type(declaration, shape: Foreign(resource), ..) =>
+        mut functions.push(describe_release(declaration.id, declaration.module_path, resource))
+      _ => {}
+    }
+  }
+  mut functions.sort_by_key_stable(fn(function) { function.definition })
+  functions
+}
+
+fn spell_scalar(primitive: language.Primitive) -> view String
+  cost time O(1)
+{
+  match primitive {
+    Int8 => "int8_t"
+    Int16 => "int16_t"
+    Int32 => "int32_t"
+    Int64 => "int64_t"
+    UInt8 | Bool | Unit => "uint8_t"
+    UInt16 => "uint16_t"
+    UInt32 | Character => "uint32_t"
+    UInt64 => "uint64_t"
+    Float32 => "float"
+    Float64 => "double"
+    Handle => "int32_t"
+  }
+}
+
+fn spell_companion_scalar(primitive: language.Primitive) -> view String
+  cost time O(1)
+{
+  if primitive is Bool { "bool" } else { spell_scalar(primitive) }
+}
+
+fn name_list(primitive: language.Primitive, is_writable: Bool) -> String {
+  "strat_${primitive.show().to_ascii_lowercase()}_${if is_writable { "buffer" } else { "list" }}"
+}
+
+fn spell_resource(resource: types.ForeignResource) -> String {
+  match resource.representation {
+    Pointer(c_type) => "${c_type} *"
+    Integer(primitive) => copy spell_scalar(primitive)
+  }
+}
+
+fn spell_erased(resource: types.ForeignResource) -> view String {
+  match resource.representation {
+    Pointer(_) => "void *"
+    Integer(primitive) => spell_scalar(primitive)
+  }
+}
+
+fn spell_output(output: foreign.Returning, spell: fn(language.Primitive) -> view String) -> String {
+  match output {
+    Nothing => "void"
+    Returned(primitive) => copy spell(primitive)
+    Owned(resource) => spell_resource(resource)
+  }
+}
+
+internal fn make_symbol(function: lowered.ForeignFunction) -> String {
+  "strat_foreign_${function.name}_${function.definition.high}_${function.definition.low}"
+}
+
+fn make_companion_symbol(function: lowered.ForeignFunction) -> String {
+  let id = identity.make_definition_id(path.ItemPath.Top(module_path: copy function.module_path, name: copy function.name))
+  "strat_companion_${function.name}_${id.high}_${id.low}"
+}
+
+fn join_parameters(parameters: List[String]) -> String {
+  if parameters.is_empty() { "void" } else { format.join(parameters, separator: ", ") }
+}
+
+fn render_adapter_head(function: lowered.ForeignFunction) -> String {
+  var parameters: List[String] = []
+  for index, passing in function.parameters.enumerate() {
+    match passing {
+      Value(primitive) => mut parameters.push("${spell_scalar(primitive)} a${index}")
+      Reference(primitive) => mut parameters.push("${spell_scalar(primitive)} *a${index}")
+      Resource(resource) => mut parameters.push("${spell_erased(resource)} a${index}")
+      Elements(primitive, is_writable) => {
+        let qualifier = if is_writable { "" } else { "const " }
+        mut parameters.push("${qualifier}${spell_scalar(primitive)} *a${index}")
+        mut parameters.push("uint64_t a${index}_length")
+      }
+    }
+  }
+  let output = if function.output is Owned(resource) { copy spell_erased(resource) } else { spell_output(function.output, spell_scalar) }
+  "${output} ${make_symbol(function)}(${join_parameters(parameters)})"
+}
+
+internal fn render_adapter_prototype(function: lowered.ForeignFunction) -> String {
+  "${render_adapter_head(function)};\n"
+}
+
+fn render_adapter(function: lowered.ForeignFunction) -> String {
+  var arguments: List[String] = []
+  for index, passing in function.parameters.enumerate() {
+    mut arguments.push(match passing {
+      Elements(primitive, is_writable) => match function.header {
+        None => "(${name_list(primitive, is_writable)}){ a${index}, a${index}_length }"
+        Some(_) if primitive is UInt8 => "(${if is_writable { "" } else { "const " }}void *)a${index}"
+        Some(_) => "a${index}"
+      }
+      Resource(resource) => "(${spell_resource(resource)})a${index}"
+      Value(_) | Reference(_) => "a${index}"
+    })
+  }
+  let call = if function.use_form is Constant { copy function.name } else { "${function.name}(${format.join(arguments, separator: ", ")})" }
+  let body = if function.output is Nothing { "${call};" } else { "return ${call};" }
+  "${render_adapter_head(function)} { ${body} }\n"
+}
+
+let feature_macros: String = "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n"
+
+let prologue: String = "#include <stdint.h>\n#include <stdbool.h>\n"
+
+let checked_conversions: String = """
+  #pragma GCC diagnostic error "-Wconversion"
+  #pragma GCC diagnostic error "-Wsign-conversion"
+  #ifdef __clang__
+  #pragma clang diagnostic error "-Wincompatible-pointer-types-discards-qualifiers"
+  #else
+  #pragma GCC diagnostic error "-Wdiscarded-qualifiers"
+  #endif
+
+  """
+
+internal fn render_header_unit(functions: List[lowered.ForeignFunction]) -> String {
+  var headers: List[String] = functions.filter_map(fn(function) { copy function.header })
+  for function in functions {
+    for resource in list_resources(function) {
+      if resource.header is Some(header) { mut headers.push(copy header) }
+    }
+  }
+  mut headers.sort_unique()
+  var output = "${feature_macros}${render_header_includes(headers)}"
+  mut output.push(checked_conversions)
+  for function in functions { mut output.push(render_adapter(function)) }
+  output
+}
+
+internal fn list_resources(function: lowered.ForeignFunction) -> List[types.ForeignResource] {
+  var resources: List[types.ForeignResource] = function.parameters.filter_map(fn(passing) {
+    if passing is Resource(resource) { Some(copy resource) } else { None }
+  })
+  if function.output is Owned(resource) { mut resources.push(copy resource) }
+  resources
+}
+
+internal fn render_header_includes(headers: List[String]) -> String {
+  var output = copy prologue
+  for header in headers { mut output.push("#include <${header}>\n") }
+  output
+}
+
+internal fn render_companion_header(functions: List[lowered.ForeignFunction]) -> String {
+  var headers: List[String] = []
+  var declared_types: List[String] = []
+  for function in functions {
+    for resource in list_resources(function) {
+      match resource.header {
+        Some(header) => mut headers.push(copy header)
+        None => if resource.representation is Pointer(c_type) && !c_type.starts_with("struct ") {
+          mut declared_types.push("typedef struct ${c_type} ${c_type};\n")
+        }
+      }
+    }
+  }
+  mut headers.sort_unique()
+  mut declared_types.sort_unique()
+  var output = render_header_includes(headers)
+  for declaration in declared_types { mut output.push(declaration) }
+  var lists: List[String] = []
+  for function in functions {
+    for passing in function.parameters {
+      if passing is Elements(primitive, is_writable) {
+        let qualifier = if is_writable { "" } else { "const " }
+        mut lists.push("typedef struct { ${qualifier}${spell_scalar(primitive)} *data; uint64_t length; } ${name_list(primitive, is_writable)};\n")
+      }
+    }
+  }
+  mut lists.sort_unique()
+  for declaration in lists { mut output.push(declaration) }
+  mut output.push("#define STRAT_TEXT(x) #x\n#define STRAT_SYMBOL(prefix, name) __asm__(STRAT_TEXT(prefix) name)\n")
+  var seen_names: Set[String] = []
+  var declared: List[lowered.ForeignFunction] = []
+  for function in functions {
+    if !(function.use_form is Released) {
+      mut seen_names.insert(copy function.name)
+      mut declared.push(copy function)
+    }
+  }
+  for function in functions {
+    if function.use_form is Released && !seen_names.contains(function.name) {
+      mut seen_names.insert(copy function.name)
+      mut declared.push(copy function)
+    }
+  }
+  for function in declared {
+    let parameters = function.parameters.map(fn(passing) {
+      match passing {
+        Value(primitive) => copy spell_companion_scalar(primitive)
+        Reference(primitive) => "${spell_scalar(primitive)} *"
+        Resource(resource) => spell_resource(resource)
+        Elements(primitive, is_writable) => name_list(primitive, is_writable)
+      }
+    })
+    mut output.push("${spell_output(function.output, spell_companion_scalar)} ${function.name}(${join_parameters(parameters)}) STRAT_SYMBOL(__USER_LABEL_PREFIX__, \"${make_companion_symbol(function)}\");\n")
+  }
+  output
+}
+
+fn includes_declarations(line: String, header: String) -> Bool {
+  let Some(directive) = line.trim().strip_prefix("#") else { return false }
+  let Some(argument) = directive.trim().strip_prefix("include") else { return false }
+  argument.trim().starts_with(header)
+}
+
+internal fn render_companion_unit(file: files.Path, text: String, functions: List[lowered.ForeignFunction]) -> Result[String, String] {
+  let header = "\"${file.stem().unwrap_or("root")}.strat.h\""
+  let shown_path = "${format.path(file)}".quoted()
+  var output = "${feature_macros}#line 1 ${shown_path}\n"
+  var has_declarations = false
+  for index, line in text.lines().enumerate() {
+    if !has_declarations && includes_declarations(line, header) {
+      has_declarations = true
+      mut output.push("#line 1 ${header}\n")
+      mut output.push(render_companion_header(functions))
+      mut output.push("#line ${index + 2} ${shown_path}\n")
+    } else {
+      mut output.push("${line}\n")
+    }
+  }
+  if !has_declarations { return Err("#include ${header}") }
+  mut output.push("#line 1 \"<foreign adapters>\"\n")
+  mut output.push(checked_conversions)
+  for function in functions { mut output.push(render_adapter(function)) }
+  Ok(own output)
+}

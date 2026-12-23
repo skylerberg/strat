@@ -45,6 +45,12 @@ references to the scheduler and passes them to lowering for publication.
 The evaluator receives the pattern constants from the same walk.
 Code generation supplies the inputs of each emitted fragment separately.
 
+The C files of a package are part of its source hash. After the check, the
+foreign pass compiles the C of each module and records a digest of the
+preprocessed text for each foreign declaration, in each profile. A changed
+digest clears the stored results of the tests that reach the declaration
+through body references, evaluations, and interfaces.
+
 ## Core
 
 The [Core package](core/strat.toml) defines declaration identities, types,
