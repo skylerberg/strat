@@ -173,6 +173,12 @@ let inline_leaf_cost_limit: UInt64 = 128
 let inline_leaf_block_limit: UInt64 = 24
 let inline_single_caller_cost_limit: UInt64 = 256
 let inline_single_caller_block_limit: UInt64 = 64
+let inline_constant_argument_bonus: UInt64 = 24
+let inline_constant_bonus_limit: UInt64 = 48
+let inline_slot_argument_bonus: UInt64 = 32
+let inline_slot_bonus_limit: UInt64 = 64
+let inline_call_site_bonus_limit: UInt64 = inline_constant_bonus_limit + inline_slot_bonus_limit
+let inline_call_site_block_limit: UInt64 = 32
 let inline_caller_growth_limit: UInt64 = 768
 let parallel_chunk_size: UInt64 = 16
 
@@ -270,41 +276,99 @@ fn generate_body(target: build.Target, name: String, body: own emission.Body, is
   target.generate_optimized(name, build.optimize_body(name, own body, is_release))
 }
 
-fn is_inline_candidate(
+type OfferedCallee(
+  body: emission.Body,
+  cost: UInt64,
+  blocks: UInt64,
+  is_leaf: Bool,
+  caller_count: UInt64,
+)
+
+fn call_site_bonus(site: emission.CallSite) -> UInt64
+  ensures result <= inline_call_site_bonus_limit
+{
+  let constant_bonus = ordering.min(site.constant_arguments, 2) * inline_constant_argument_bonus
+  let slot_bonus = ordering.min(site.slot_address_arguments, 2) * inline_slot_argument_bonus
+  constant_bonus + slot_bonus
+}
+
+fn accepts_inline_cost(
+  cost: UInt64,
+  blocks: UInt64,
+  is_leaf: Bool,
+  caller_count: UInt64,
+  bonus: UInt64,
+) -> Bool
+  requires bonus <= inline_call_site_bonus_limit
+{
+  let general_blocks = if bonus > 0 { inline_call_site_block_limit } else { inline_callee_block_limit }
+  if cost <= inline_callee_cost_limit + bonus && blocks <= general_blocks {
+    return true
+  }
+  let leaf_blocks = if bonus > 0 { inline_call_site_block_limit } else { inline_leaf_block_limit }
+  if is_leaf && cost <= inline_leaf_cost_limit + bonus && blocks <= leaf_blocks {
+    return true
+  }
+  caller_count == 1
+    && cost <= inline_single_caller_cost_limit + bonus
+    && blocks <= inline_single_caller_block_limit
+}
+
+fn offer_callee(
   function_symbol: symbol.Symbol,
   draft: ssa.Draft,
+  fallback: own emission.Body,
   caller_count: UInt64,
-) -> Bool {
+) -> Option[OfferedCallee] {
   if emission.draft_calls_symbol(draft, function_symbol) {
-    return false
+    return None
   }
-  let blocks = draft.blocks.length()
-  let Some(cost) = emission.draft_inline_cost(draft) else {
-    return false
+  let draft_blocks = draft.blocks.length()
+  let Some(draft_cost) = emission.draft_inline_cost(draft) else {
+    return None
   }
-  if cost <= inline_callee_cost_limit && blocks <= inline_callee_block_limit {
-    return true
+  let draft_is_leaf = !emission.draft_has_calls(draft)
+  if !accepts_inline_cost(draft_cost, draft_blocks, draft_is_leaf, caller_count, bonus: inline_call_site_bonus_limit) {
+    return None
   }
-  if !emission.draft_has_calls(draft) && cost <= inline_leaf_cost_limit && blocks <= inline_leaf_block_limit {
-    return true
+  let body = match emission.unthread(draft) {
+    Some(compact) => own compact
+    None => own fallback
   }
-  caller_count == 1 && cost <= inline_single_caller_cost_limit && blocks <= inline_single_caller_block_limit
+  if body.calls_symbol(function_symbol) {
+    return None
+  }
+  let Some(cost) = body.inline_cost() else {
+    return None
+  }
+  let blocks = body.block_count()
+  let is_leaf = !body.has_calls()
+  if !accepts_inline_cost(cost, blocks, is_leaf, caller_count, bonus: inline_call_site_bonus_limit) {
+    return None
+  }
+  Some(OfferedCallee(own body, cost, blocks, is_leaf, caller_count))
 }
 
 fn inline_body(
   body: own emission.Body,
   offers: Map[symbol.Symbol, view emission.Body],
+  offered: Map[symbol.Symbol, OfferedCallee],
 ) -> emission.Body {
   let caller_symbol = body.function().symbol
   var added_cost: UInt64 = 0
-  emission.inline(own body, offers, accepts: fn(callee) modifies added_cost {
-    if callee.function().symbol == caller_symbol {
+  emission.inline(own body, offers, accepts: fn(callee, site) modifies added_cost {
+    let callee_symbol = callee.function().symbol
+    if callee_symbol == caller_symbol {
       return false
     }
-    let Some(callee_cost) = callee.inline_cost() else {
+    let Some(candidate) = offered.get(callee_symbol) else {
       return false
     }
-    let Some(next) = integers.checked_add(added_cost, callee_cost) else {
+    let bonus = call_site_bonus(site)
+    if !accepts_inline_cost(candidate.cost, candidate.blocks, candidate.is_leaf, candidate.caller_count, bonus) {
+      return false
+    }
+    let Some(next) = integers.checked_add(added_cost, candidate.cost) else {
       return false
     }
     if next > inline_caller_growth_limit {
@@ -468,7 +532,7 @@ type LoweredEntryMetadata(
   sites: List[PartSites],
 )
 
-type CompiledCode(index: UInt64, fragment: object.Fragment, offered: Option[emission.Body])
+type CompiledCode(index: UInt64, fragment: object.Fragment, offered: Option[OfferedCallee])
 
 fn lower_entry_for_release(
   target: build.Target,
@@ -624,14 +688,10 @@ fn compile_release_batch(
 ) -> List[CompiledEntry]
   uses Panic, RunForever, Tasks
 {
-  var offer_bodies: Map[symbol.Symbol, emission.Body] = [:]
+  var offer_bodies: Map[symbol.Symbol, OfferedCallee] = [:]
   for function_symbol, body in build.lower_runtime_bodies(target, goal.describe_build()) {
     let optimized = build.optimize_body(ssa.print_symbol(function_symbol), copy body, is_release: true)
-    if is_inline_candidate(function_symbol, optimized.draft(), caller_count: 0) {
-      let offered = match emission.unthread(optimized.draft()) {
-        Some(compact) => own compact
-        None => copy body
-      }
+    if offer_callee(function_symbol, optimized.draft(), copy body, caller_count: 0) is Some(offered) {
       mut offer_bodies.insert(function_symbol, own offered)
     }
   }
@@ -654,8 +714,8 @@ fn compile_release_batch(
     let has_next_level = level_index + 1 < levels.length()
     let level_results = {
       var offers: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(offer_bodies.length())
-      for function_symbol, body in offer_bodies {
-        mut offers.insert(function_symbol, body)
+      for function_symbol, offered in offer_bodies {
+        mut offers.insert(function_symbol, offered.body)
       }
       parallel_map(levels[level_index], worker_count, work: fn(code_index) {
         let Some(code) = all_codes.get(code_index) else {
@@ -666,16 +726,12 @@ fn compile_release_batch(
           Some(count) => count
           None => 0
         }
-        let inlined = inline_body(copy code.body, offers)
+        let inlined = inline_body(copy code.body, offers, offer_bodies)
         let fallback = if has_next_level { Some(copy inlined) } else { None }
         let optimized = build.optimize_body(code.name, own inlined, is_release: true)
-        let offered = if has_next_level && is_inline_candidate(function_symbol, optimized.draft(), caller_count) {
-          match emission.unthread(optimized.draft()) {
-            Some(compact) => Some(own compact)
-            None => own fallback
-          }
-        } else {
-          None
+        let offered = match own fallback {
+          Some(previous) => offer_callee(function_symbol, optimized.draft(), own previous, caller_count)
+          None => None
         }
         let fragment = target.generate_optimized(code.name, own optimized)
         let placed = if code.is_written { own fragment } else { own fragment with (lines: []) }
@@ -687,9 +743,9 @@ fn compile_release_batch(
         Panic.crash("compiler bug: release compilation produced an out-of-range fragment index")
       }
       compiled_fragments[result.index] = Some(own result.fragment)
-      if own result.offered is Some(offered_body) {
-        let offered_symbol = offered_body.function().symbol
-        mut offer_bodies.insert(offered_symbol, own offered_body)
+      if own result.offered is Some(offered_callee) {
+        let offered_symbol = offered_callee.body.function().symbol
+        mut offer_bodies.insert(offered_symbol, own offered_callee)
       }
     }
   }
