@@ -1072,6 +1072,7 @@ fn infer_statement(
         None => None
       }
       let input = infer_expression(callees, mut cache, scope.in_phase(is_proof), value, expected, mut body)?
+      let input = if is_var && expected is None { plain_value(callees.records(cache), scope.bounds, own input) } else { own input }
       let matched = patterns.matched_type(input)
       let bound: view types.Type = match expected {
         Some(type) if !is_var && input.kind is Read(place) && place.value_type() == type => matched
@@ -1194,6 +1195,24 @@ internal fn Body.fresh_node(mut self) -> core.Node
   node
 }
 
+internal fn read_type(available: view records.Records, bounds: type_properties.Bounds, type: types.Type) -> types.Type
+  uses Panic
+{
+  type_properties.normalize_view(fn(id) { records.find_facts(available.pending, available.loaded, id) }, bounds, type)
+}
+
+internal fn plain_value(available: view records.Records, bounds: type_properties.Bounds, value: own core.Expression) -> core.Expression
+  uses Panic
+{
+  if value.kind is Read(place) && value.type != place.value_type()
+    && type_properties.is_plain(fn(id) { records.find_facts(available.pending, available.loaded, id) }, bounds, place.value_type())
+  {
+    let type = copy place.value_type()
+    return (own value) with (type: own type)
+  }
+  own value
+}
+
 internal fn read_place(
   available: view records.Records,
   bounds: type_properties.Bounds,
@@ -1207,7 +1226,7 @@ internal fn read_place(
   let result = if place.root is Temporary(value) && !(value.type is View(_)) {
     copy type
   } else {
-    type_properties.normalize_view(fn(id) { records.find_facts(available.pending, available.loaded, id) }, bounds, type)
+    read_type(available, bounds, type)
   }
   core.Expression(
     node: mut body.fresh_node(),
@@ -1417,7 +1436,7 @@ internal fn infer_value(
       ))
     }
     Float(written) => {
-      let number, type = literals.float(written, expected, value.id)?
+      let number, type = literals.float(scope.bounds, written, expected, value.id)?
       Ok(core.Expression(
         node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id), own type,
         kind: core.ExpressionKind.Float(value: number),
@@ -1464,13 +1483,8 @@ internal fn infer_value(
       ))
     }
     Integer(written) | Prefix(operator: Negate, operand: (syntax: Integer(written), ..)) => {
-      let number, type = literals.integer(scope.bounds, written, negative: value.syntax is Prefix(..), expected, value.id)?
-      Ok(core.Expression(
-        node: mut body.fresh_node(),
-        origin: core.Origin.Written(node: value.id),
-        own type,
-        kind: core.ExpressionKind.Integer(own number),
-      ))
+      let context = if scope.phase is Proof(_) { literals.IntegerContext.ProofLiteral } else { literals.IntegerContext.Checked }
+      literals.integer_expression(context, scope.bounds, written, negative: value.syntax is Prefix(..), expected, value.id, mut body.fresh_node())
     }
     Prefix(operator: Negate | Complement, operand) => {
       let input = infer_expression(callees, mut cache, scope, operand, expected, mut body)?
@@ -2169,7 +2183,9 @@ fn apply_function(
         let argument = if mode is Own {
           explicit_argument(callees.records(cache), scope.bounds, mut body.locals, mode, own input, origin)?
         } else { own input }
-        let target = if parameter.mode is Read && argument.type is View(_) { types.make_view(type) } else { own type }
+        let target = if parameter.mode is Read && argument.type != type {
+          read_type(callees.records(cache), scope.bounds, type)
+        } else { own type }
         Some((own argument, own target))
       }
     }
@@ -2351,9 +2367,17 @@ internal fn check_argument(
   }
   let input = if value.syntax is Lambda(..) && formal is Function(_) {
     infer_lambda(callees, mut cache, scope, value.syntax, value.id, Some(formal), solutions, mut body)?
+  } else if mode is Read && expected is Some(target) && value.syntax is If(..) | Match(..) | Block(_) {
+    let borrowed = read_type(callees.records(cache), scope.bounds, target)
+    infer_expression(callees, mut cache, scope, value, Some(borrowed), mut body)?
   } else {
     infer_expression(callees, mut cache, scope, value, expected, mut body)?
   }
+  let input = if mode is Read && types.strip_wrappers(input.type) is Array(..)
+    && type_properties.known_type(types.strip_wrappers(formal)) is Some(List)
+  {
+    sequences.slice(callees, mut cache, scope, into_place(own input), None, None, origin, mut body)?
+  } else { own input }
   if input.type is Never { return Ok(own input) }
   if mode is Mut && !(input.type is Mut(_)) {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.TemporaryPassedMut(origin, own recipient)]))
@@ -2373,7 +2397,12 @@ internal fn check_argument(
   let Some(type) = solutions.apply(formal) else {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.TypesUndetermined(origin)]))
   }
-  check_type(input.origin, actual, normalize(callees.records(cache), scope.bounds, type))?
+  let target = normalize(callees.records(cache), scope.bounds, type)
+  if mode is Read && actual != target {
+    let normalized = read_type(callees.records(cache), scope.bounds, target)
+    if input.type == normalized { return Ok(own input) }
+  }
+  check_type(input.origin, actual, target)?
   Ok(own input)
 }
 
@@ -2552,7 +2581,7 @@ internal fn needs_context(value: syntax.Node[syntax.Expression]) -> Bool {
   match value.syntax {
     Parenthesized(inner) => needs_context(inner)
     Block(block) => block_needs_context(block)
-    Integer(_) | Prefix(operator: Negate, ..) | Todo | Lambda(..) => true
+    Integer(_) | Float(_) | Prefix(operator: Negate, ..) | Todo | Lambda(..) => true
     _ => false
   }
 }
@@ -2865,6 +2894,19 @@ fn infer_lambda(
     ))
   }
   let checked = infer_block(callees, mut cache, scope, block, result_type, mut body)?
+  let checked = if result_type is None && signature is Some((result: Parameter(parameter), ..))
+    && solutions.bounds.any(fn(constraint) { constraint.parameter == parameter && constraint.bound is Storable })
+  {
+    let (statements, value) = own checked
+    let value = match own value {
+      Some(input) => {
+        let target = copy source_type(input)
+        Some(result_value(own input, Some(target)))
+      }
+      None => None
+    }
+    core.Block(own statements, own value)
+  } else { own checked }
   let captures, returned = mut body.locals.leave()
   let required = requirements.lambda(callees, cache, origin, signature, checked, is_proof: scope.phase is Proof(_))?
   let result = match own returned {
