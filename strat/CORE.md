@@ -73,14 +73,38 @@ For example, [`List[Element].get_mut`](../standard/list.strat) takes
 of an element. Ownership needs the selected operation's result sources
 to connect that borrow to the receiver.
 
-Record the checked read, copy, move or borrow at the use. A consumer
-should never have to infer the access from the resulting value type.
+### Implicit reads
 
-The current [view normalization](type_properties/root.strat) depends on
-generic bounds and the properties of declared types. For example, reading
-a plain integer can copy it while reading a list can borrow its storage.
-Which decisions remain conditional on a type parameter until specialization?
-The answer determines which facts the generic definition must carry.
+Propose a single `Read` of a place. Use the source place type, the
+enclosing generic bounds and the referenced type facts to classify the
+read. The expression type records the result. Keep moves, explicit
+copies and exclusive borrows distinct.
+
+The [shared classifier](type_properties/root.strat) already implements
+`read_effect`. Reading a mutable borrow reborrows it. Reading a view
+copies the view and preserves its dependencies. Reading a plain value
+without an array copies it. Other reads borrow storage. Applying the
+rule to a result type can give the wrong answer. Reading a list can
+produce a view, but reading that view copies the view.
+
+| Consumer | Decision that remains local |
+|---|---|
+| [Frontend](type_checker/infer/lookup.strat) | Record whether a call result can depend on argument storage or its contents. |
+| [MIR](mir/builder.strat) | Lower the classified access and preserve evaluation order. |
+| [Ownership](ownership/root.strat) | Track the affected place and the live dependencies carried by the value. |
+| [Prover](prover/lowering/verify.strat) | Account for the cost of an explicit copy separately from an implicit read. |
+| [Specialization](specialization/root.strat) | Substitute concrete types and normalize views using the same type rules. |
+
+Carry the classified access from MIR lowering into ownership so that
+ownership need not classify it again. The generic body must be valid
+under its declared bounds. An unconstrained `T` gives no guarantee of a
+plain read. A specialization for `Int64` can implement the read by copying
+without changing which generic bodies pass ownership checking.
+
+Check that [reading an integer before mutating it in the same call](../integration-tests/ownership/a_plain_argument_read_before_a_mutable_borrow_of_the_same_variable_is_a_copy.strat)
+still works. Also compare a generic read instantiated with an integer,
+a list and a view. Verify that loading stored Core supplies every type
+fact needed by the classifier.
 
 ### Functions
 
