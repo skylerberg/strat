@@ -75,14 +75,15 @@ of the typing rules in Strat and still execute one SQL statement?
 ### Which constraints can syntax determine?
 
 Resolved syntax determines a sequence of typing operations. Some operations
-take earlier results as inputs. The order is part of Strat's semantics.
+take earlier results as inputs. The [guide](../GUIDE.md) currently specifies left-to-right
+type argument inference. The examples below describe the current rules.
 
 - [An expected result type](../integration-tests/inference/lambdas/a_call_result_annotation_supplies_the_lambda_return_type.strat)
   binds the result parameter of `apply` before the checker visits the lambda.
 - [A later argument](../integration-tests/inference/lambdas/types.cannot_infer-a_diverging_lambda_needs_its_result_type_before_later_arguments.strat)
   cannot supply the missing result type of an earlier diverging lambda.
-  Give each argument the substitution available on entry. It produces
-  the substitution for the next argument. Solving all arguments against
+  Each argument receives the substitution available on entry and
+  produces the substitution for the next argument. Solving all arguments against
   the final substitution would accept a program Strat rejects.
 - [A predicate's postcondition](../integration-tests/inference/a_predicate_method_refines_the_argument_that_its_postcondition_names.strat)
   determines which argument the condition narrows. The true branch needs
@@ -96,6 +97,33 @@ A call can have one operation in the source even when the signature
 determines how many generic parameters to instantiate. Keep instantiation
 inside the call rule. A separate constraint representation earns its cost
 only if it simplifies the existing bidirectional checker.
+
+### Proposed scope of inference
+
+Allow constraints to flow between arguments of a call and between branches
+of a conditional in either direction. Use the expected result, explicit
+types and concrete operands before defaulting literals. Check that a
+literal fits the selected type. Define a symmetric rule for widening
+compatible types and reject ambiguous choices. Preserve evaluation order,
+moves, borrows and control-flow refinements.
+
+A lambda can use the surrounding call's constraints for its parameters.
+Its exits can constrain its result together. For example,
+[the tail expression after `?`](../integration-tests/inference/lambdas/types.cannot_infer-try_needs_the_lambda_return_type_before_the_tail_expression.strat)
+could establish the result type needed to check propagation. An isolated
+`fn(x) { x }` still has no concrete parameter type. A method name alone
+should never trigger a search across unrelated receiver types.
+
+Keep the type of a local fixed after its initializer. Otherwise a later
+use could change the arithmetic or method selected in earlier code.
+In particular, [a loop invariant](../integration-tests/inference/specs/loop_invariant_does_not_alter_default_int64_type_of_executable_local.strat)
+must never change executable arithmetic. Decide separately whether a
+lambda body can constrain its own parameters through ordinary equality
+constraints when the call supplies no type.
+
+Compare both argument orders and both branch orders for each proposed
+change. Check the inferred types and selected methods of previously valid
+programs as well as diagnostics for ambiguous inputs.
 
 ### What one SQLite statement can do
 
@@ -198,7 +226,7 @@ an indexed read. Inference still checks the call, bounds and visibility.
 | Branches | `(if p { f() } else { g() }).baz()` | Trivial for a shared method owner | Check both branches. A branch of type `Never` contributes no receiver. Other joins need separate analysis. |
 | Refinements and conversions | `x.baz()` inside a pattern branch | Hard in general | Determine whether the branch changes the receiver used for lookup. |
 
-For ordinary type parameters, [call inference](type_checker/infer.strat)
+For ordinary type parameters, current [call inference](type_checker/infer.strat)
 starts with explicit bindings, considers the expected result, then checks
 arguments left to right. `Instantiation.infer_from` passes only unbound
 parameters to [`match_type`](type_checker/checking.strat). A top-level
@@ -230,7 +258,7 @@ result type. The traversal is acyclic.
 4. The result of `map` is `List[Handle]`. If `first` returns the element,
    the next lookup selects `Handle.baz`.
 
-An unannotated lambda parameter needs a known type when the compiler
+Today an unannotated lambda parameter needs a known type when the compiler
 checks the lambda. A later argument cannot supply it retroactively.
 The open question is how to follow the result when the body requires
 a typing decision, such as joining branches with different types.
