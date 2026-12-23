@@ -411,11 +411,24 @@ the substitution binds `List.Element` to `Int64` and `zip.Other` to
 bindings from the declaration. Use a deterministic order for storage
 so the order of constraint solving cannot affect incremental reuse.
 
-An explicit substitution includes inferred arguments too. The
-[current Core](core/root.strat) separately records the positions
-and source origins of written type arguments on calls, function values
-and constructors. Does a consumer require that information in Core,
-or can it stay with the source bindings?
+### Invalidation of type arguments
+
+A substitution records the result of inference. Rechecking needs the
+original constraints. [Resolution](type_checker/resolve/walk.strat)
+visits written type arguments. The [frontend](pipeline/frontend_database.strat)
+publishes those references alongside dependencies from the checked
+definition. Preserve these inputs even when an edit leaves the solved
+substitution unchanged. Rebuild constraints from the current source
+whenever a definition needs inference again.
+
+Test two successive edits with no expected type on the call result.
+Start with `identity(source())` where `source` returns `Int64`. First
+change the call to `identity[Int64](source())`. The substitution stays
+the same. Then change the return type of `source` to `Bool`. The caller
+must now report a mismatch. Reversing the first edit in a separate
+test must let the caller infer `Bool`. Compare each incremental result
+with a clean check. Also test a named type argument whose visibility
+changes while its declaration identity stays the same.
 
 ### Intrinsics
 
