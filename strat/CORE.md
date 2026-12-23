@@ -33,14 +33,24 @@ The [current frontend](pipeline/frontend_database.strat) combines a Core
 walk with inputs from resolution, signature validation and monitor
 checking. Audit those inputs before deleting any representation.
 
-For example, [array length evaluation](type_checker/infer/type_arguments.strat)
-can turn both `Array[UInt8, width]` and `Array[UInt8, 4]` into the same type.
-Only the first use refers to the constant `width`. Keep the resolved
-constant reference at the type use. Type equality still compares the
-evaluated lengths. Changing the reference to another constant of equal
-value must change the dependency index. A caller that only sees the
-evaluated array type should not inherit a direct edge to `width` from
-the declaration.
+At an array declaration or explicit type use, preserve the source of
+the [array length](type_checker/infer/type_arguments.strat).
+
+```text
+ArrayLength = Literal(value) | Constant(definition: DefinitionId.Constant, value)
+```
+
+If `width` equals four, `Array[UInt8, width]` and `Array[UInt8, 4]` have
+the same semantic type. Use the evaluated length for type equality,
+hashing and specialization. Only the first use depends on `width`.
+Changing the reference to another constant of equal value must change
+that dependency. A caller that sees only the evaluated type inherits
+no direct reference to the constant.
+
+Where should the distinction end? The [checker](type_checker/checking.strat)
+compares lengths directly. Putting the two cases into every semantic
+type would make structural equality distinguish them. Test equal types,
+shared specialization and independent invalidation together.
 
 Keep the [pattern annotation](core/root.strat) cases. `Inferred`
 records that the programmer supplied no annotation. `Explicit` records
