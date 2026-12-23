@@ -278,12 +278,25 @@ For example, [`Counter.reset`](../integration-tests/inference/methods/private_mu
 has type `fn(mut Counter)`. Preserve receiver references when translating
 effect clauses to positions in that type.
 
-Should the owner and method also keep their generic parameters separate?
-[`List[Element].zip[Other]`](../standard/list.strat) binds `Element`
-on the owner and `Other` on the method. The current representation
-concatenates the lists and stores `owner_arity` to split them later.
-An owner can introduce parameters even without a receiver, as in
-`List[Element].with_capacity`.
+Propose lexical scope for type parameters. In
+[`List[Element].zip[Other]`](../standard/list.strat), the type declaration
+owns `Element` and the method owns `Other`. The method refers to the
+type's parameter by declaration identity and position. A different
+spelling such as `List[E]` gives the same parameter a local name during
+resolution. Preserve the written name and origin for diagnostics.
+
+Keep the owner reference with the method. Attach additional bounds to
+that method, keyed by the parameter they constrain. For example,
+`List[Element: Equal].contains` requires equality only for that method.
+An associated function such as `List[Element].with_capacity` also sees
+the owner's parameters even though it has no receiver.
+
+For `xs.zip(ys)` with `xs: List[Int64]` and `ys: List[String]`, the
+receiver fixes `List.Element` to `Int64` and the argument fixes
+`zip.Other` to `String`. Scope substitutions to each use so a second
+call on a different list cannot change the first. Record the dependency
+on the owner and its bounds. Neither lookup nor substitution requires
+a concatenated parameter list or an `owner_arity` split.
 
 ### Explicit holes
 
