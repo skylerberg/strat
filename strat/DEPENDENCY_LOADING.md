@@ -28,24 +28,12 @@ be in memory. Inference can discover the receiver of a call as it checks
 an expression. It cannot request more rows or restart after a lookup.
 A failed lookup must have the same meaning as it would in a clean check.
 
-## Exploring separate storage for signatures and bodies
+## Unit of loading
 
-Store each function signature once, keyed by definition identity within
-its package version. Store its body separately. Inference and later passes
-read the same signature. A body can refer to its signature by identity.
-
-One possible loading strategy is to prepare all signatures, type
-definitions and other facts available to inference in the active packages.
-Then inference can check `identity(foo()).baz()` by inferring the type
-argument of `identity` and looking up `baz` on the resulting type in
-memory. The database never performs generic substitution. After inference,
-the typed call identifies the callee for passes that need its body.
-
-This still loads data in proportion to the size of the active packages.
-Its viability depends on the size and decoding cost of those facts and
-whether independent checks can share them. The first question is whether
-any inference rule needs to inspect a dependency's function body. Check
-constants, type invariants and capability implementations separately.
+Load complete Core definitions. We rejected splitting signatures from
+bodies to preload every signature. That approach changes the storage
+model while keeping the cost of a small edit proportional to the number
+of declarations in all active packages.
 
 ## Proposed pipeline with selective loading
 
@@ -129,6 +117,11 @@ Which facts can the database index without duplicating type inference
 or storing a second representation of Core?
 
 ### 4. What happens when the next lookup depends on inference?
+
+For `identity(foo()).baz()`, the signature `identity[T](value: T) -> T`
+relates the receiver of `baz` to the result of `foo`. Can the loader use
+that relationship to bound the possible receivers while leaving the
+choice of `T` to inference? What if several arguments constrain `T`?
 
 Can one query return a bounded set of candidates in these cases?
 What bounds that set for common method names? How do we distinguish a
