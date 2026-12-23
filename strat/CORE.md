@@ -8,6 +8,10 @@ decision the frontend made. Loading a definition must preserve its
 meaning without the original source, a running solver or a repeated
 lookup. A source origin identifies where to report a diagnostic.
 
+Desugar in Core when ordinary typed expressions and places let
+multiple consumers share the same semantics. Keep a construct explicit
+when consumers need to recover it by inspecting the generated code.
+
 ## Definition identity and ownership
 
 Each definition owns its facts. Store each relationship in one place
@@ -393,13 +397,17 @@ each selected method. Include implicit calls in dependency traversal.
 A cursor can consume a collection that also supports iteration by
 borrowed element. The collection type alone cannot recover that choice.
 
-The [current checker](type_checker/infer.strat) creates a synthetic
-position binding and builds expressions for the count and element.
-The [MIR builder](mir/builder.strat) inspects a generated call to find
-the collection it borrows. Should Core record the selected operations
-directly and leave the loop counter to MIR and the corresponding
-symbolic index to the [prover](prover/lowering/verify.strat)? Preserve
-the distinction between built-in indexing and method access.
+For element iteration, keep the count expression, a synthetic position
+binding and the element place in Core. Evaluate the count once before
+the loop. The element place uses the position bound for each iteration.
+An array has a constant count. A list calls its length method. Both
+use built-in indexing. Other collections can use calls for both operations.
+
+The [MIR builder](mir/builder.strat) binds the position to a loop counter.
+The [prover](prover/lowering/verify.strat) binds it to a symbolic index.
+Both can use the same checked expressions. Keep the borrowed collection
+and access mode explicit so MIR can establish the loan without matching
+a particular arrangement of temporaries and dereferences.
 
 ### Structural operations
 
