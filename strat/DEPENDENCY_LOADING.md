@@ -55,6 +55,28 @@ provider visibility during selection and grants against selected uses.
 Collect monitor dependencies during capability checking. None of these
 tasks requires supplying a file table to the constraint solver.
 
+## Core as typed Strat
+
+A reader of Core should recognize the language construct and see the
+decisions needed to understand it. Keep resolved names, types, implicit
+conversions and ownership decisions that later passes would otherwise
+have to infer again. Leave storage choices to lowering. Keep intermediate
+solver state out of stored definitions.
+
+Consider an owned list literal `[x, y]`. Today [finalization](type_checker/infer/finalize.strat)
+builds an array and [inference](type_checker/infer.strat) wraps it in
+`StorageFromArray` and `ListFromStorage` calls. An empty list takes a
+different storage path. The [MIR builder](mir/builder.strat) consequently
+treats a remaining sequence literal as an array.
+
+Propose one typed literal with elements in evaluation order. Its type
+distinguishes a list from an array. Ownership needs to know which elements
+move or carry views. Proofs need the length, element values and cost.
+MIR lowering chooses storage. Check that the cost model accounts for
+the actual allocation and that incremental builds track any library
+dependencies introduced by lowering. Avoid reconstructing the two calls
+independently in each consumer.
+
 ## Query budget
 
 Use a fixed bound for the entire pending batch after resolution. Start
