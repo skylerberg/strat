@@ -125,6 +125,26 @@ Compare both argument orders and both branch orders for each proposed
 change. Check the inferred types and selected methods of previously valid
 programs as well as diagnostics for ambiguous inputs.
 
+### Common types
+
+Use the same common-type operation for branch results and arguments
+that supply values of the same generic parameter. The result must be
+independent of operand order.
+
+- A representable integer literal adapts to a concrete integer type.
+  Distinct concrete machine integer types conflict.
+- A variant and its parent sum join to the parent.
+- A diverging expression contributes no candidate. A conditional with
+  only diverging branches has type `Never`. An explicit nested type
+  still supplies information. For example, [passing a `List[Never]`](../integration-tests/inference/a_type_argument_is_inferred_as_never_from_an_argument_s_type.strat)
+  to a parameter of type `List[T]` can determine `T`.
+
+Which type should two distinct variants of the same sum infer when
+the sum has other variants? The [known defect](../integration-tests/known-defects/inference/a_conditional_joins_two_variants_of_one_sum.strat)
+requires the conditional to succeed. Both `Shape.Circle | Shape.Square`
+and `Shape` satisfy the enclosing return type. Only the union preserves
+the information that the value cannot be `Shape.Point`.
+
 ### What one SQLite statement can do
 
 An in-memory SQLite experiment evaluated both conditional examples below
