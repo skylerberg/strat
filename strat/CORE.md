@@ -106,19 +106,30 @@ still works. Also compare a generic read instantiated with an integer,
 a list and a view. Verify that loading stored Core supplies every type
 fact needed by the classifier.
 
-### Places and operands
+### Places and expressions
 
 A place identifies storage. For `items[i].field`, preserve the root,
 the evaluated index, the selected indexing operation and the resolved
 field. A read and an assignment can use the same form of place without
 evaluating the index twice.
 
-The [current operand representation](core/root.strat) permits a place
-or a value expression. Constructing an operand sometimes extracts a
-place from an expression that already described its use. Can Core use
-places directly for assignment targets and explicit access operations,
-then pass expressions to calls? Check that borrowing a temporary still
-preserves its lifetime and that conversions preserve the source place.
+Remove `Operand` from Core. Assignment targets are places. The expressions
+`Read(place)`, `Move(place)` and `BorrowMut(place)` specify how a place
+is used. An explicit `Copy(expression)` can also copy a computed value.
+Call arguments are expressions. Construct the access directly when
+checking the argument so that conversions preserve its source place.
+
+[MIR lowering](mir/builder.strat) currently tests whether a read argument
+is an operand of kind `Value` when extending a temporary's lifetime.
+Keep the call's result sources. Borrowing argument storage can extend
+the lifetime of the temporary itself. A result that carries views from
+the argument's contents can instead depend on their owners.
+
+Should a temporary become a place root wherever an expression needs
+storage? In [a slice of a temporary field](../integration-tests/ownership/a_let_binds_a_range_of_a_field_of_a_temporary_as_a_view.strat),
+`make_inventory().items[0..]` evaluates the call once. The slice keeps
+the inventory alive through the binding's use. A temporary root would
+identify that owner without introducing a synthetic local in Core.
 
 ### Functions
 
