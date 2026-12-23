@@ -1,7 +1,8 @@
 # Loading dependencies for incremental compilation
 
-This is a design in progress. The first question is how much information
-the compiler needs to check a new call.
+The rebuild targets one inference query per pending batch. The budget,
+selection rules and failure semantics below constrain the implementation.
+The SQLite mechanism for general inference remains open.
 
 ## Goal
 
@@ -20,6 +21,48 @@ A stored edge records a dependency of the last successful check. An edit
 can remove the edge or introduce a dependency that has no stored edge.
 Even an unchanged caller can select a different method if its receiver's
 type changes.
+
+## Batch lifetime
+
+| Phase | Inputs and lifetime | Result |
+|---|---|---|
+| Synchronize | Compare source hashes in the active package versions. Parse each changed file once. Retain its syntax and positions through checking. | Changed, removed and retained declarations. |
+| Invalidate | Read the previous successful dependency relations before replacing them. Include unchanged dependents affected by edits. | One pending set. An empty set needs no inference query. |
+| Resolve | Reuse parsed files and recover syntax once for each additional pending file. Resolve paths, imports, lexical bindings and grants. Use current source for replaced files. | Resolved syntax, direct bindings and operations whose target depends on a type. |
+| Infer and elaborate | Establish the current declarations together, including recursive peers. Use the active snapshot for clean dependencies. Discard temporary constraints after elaboration. | Checked Core and the facts actually used, or failure with diagnostics. |
+| Publish | Validate typed keys and required membership. Replace complete definitions and their dependencies together. | Stored Core and edges for the next edit. |
+
+An invalidated declaration can still have an old Core blob. Its source
+identity can help locate the pending file. Its old signature cannot answer
+a typing question. Pending source takes precedence over every stored copy.
+Resolution may use an index of names and kinds. Any dependency read for
+checking a signature, invariant or body counts against the inference
+budget even if the implementation moves that read into resolution.
+
+For `foo().baz().bar()`, if `foo` returns `Widget` and `Widget.baz`
+returns `Handle`, the ordinary stored inputs are `foo`, `Widget`,
+`Widget.baz`, `Handle` and `Handle.bar`. Reuse a definition across
+the entire batch. If `foo` is pending, its new result determines the first
+receiver. A call in the body of `Widget.baz` creates no loading obligation
+for this caller. A changed return type can change the next selected member
+even when the caller's text stays identical.
+
+Separate three outcomes at each lookup.
+
+- A successful lookup selects the typed target. Record lookup facts such
+  as owner membership where changes to the set can affect selection.
+- A lookup against a complete domain can establish absence. Report the
+  same source diagnostic as a clean check. A possible member name alone
+  does not establish a required definition.
+- A required target absent from the prepared input, a wrong kind or a
+  stale row fails batch preparation. Never reinterpret missing input as
+  an absent method, `Never` or a request to retry.
+
+[Membership proofs](CORE.md#membership-in-a-selective-load) cover both
+the supplied keys and all dereferences a pass can make. A selective batch
+contains whole definitions. References inside unread bodies may point
+outside it. Only the successful check's dependencies survive publication.
+Refresh them even if the result type is unchanged.
 
 ## Proposed scope of the rebuild
 
@@ -145,7 +188,7 @@ bodies to preload every signature. That approach changes the storage
 model while keeping the cost of a small edit proportional to the number
 of declarations in all active packages.
 
-## Loading before inference
+## Alternative considered before the inference redesign
 
 1. Compare file hashes, parse changed files and compare declarations.
    Use the previous dependency graph to invalidate affected results.
@@ -162,7 +205,7 @@ One query is a hypothesis about dependency loading after resolution.
 It excludes source synchronization, invalidation and publication.
 The design still needs to establish which facts resolution itself needs.
 
-## Inference as one query
+## Inference as one query for the rebuild
 
 Could inference generate constraints from resolved syntax for all pending
 definitions, then solve them in one query against current declarations
@@ -183,7 +226,7 @@ of the typing rules in Strat and still execute one SQL statement?
 
 Resolved syntax determines a sequence of typing operations. Some operations
 take earlier results as inputs. The [guide](../GUIDE.md) currently specifies left-to-right
-type argument inference. The examples below describe the current rules.
+type argument inference. The examples below distinguish the old rules from the rebuild.
 
 - [An expected result type](../integration-tests/inference/lambdas/a_call_result_annotation_supplies_the_lambda_return_type.strat)
   binds the result parameter of `apply` before the checker visits the lambda.
@@ -428,25 +471,18 @@ an indexed read. Inference still checks the call, bounds and visibility.
 | Nested type argument | `first(xs).baz()` where `xs: List[Widget]` and `first[T](xs: List[T]) -> T` | Structural | Project the element type from the argument. |
 | Generic receiver | `box.get().baz()` where `box: Box[Widget]` and `get` returns the element type | Structural | Substitute the receiver's type argument into the method result. |
 | Known callback result | `apply(f).baz()` where `f: fn() -> Widget` and `apply` returns the callback result | Structural | Project the callback's declared return type. |
-| Repeated parameter | `choose(x, y).baz()` where `choose[T](x: T, y: T) -> T` | Structural | Follow the first binding of `T`. Later arguments must satisfy it. |
+| Repeated parameter | `choose(x, y).baz()` where `choose[T](x: T, y: T) -> T` | Structural | For equal concrete inputs use their common type. Otherwise solve both constraints before selecting the receiver. |
 | Concrete expected type | `consume(make())` where `consume` takes `Widget` and `make[T]() -> T` | Trivial | The parameter supplies `Widget`. |
-| Generic expected type | `pair(x, make())` where both parameters have type `T` and `x: Widget` | Structural | Substitute the earlier binding into the second parameter. |
+| Generic expected type | `pair(x, make())` where both parameters have type `T` and `x: Widget` | Structural | Use the shared constraint on both arguments. |
 | Contextual lambda with a direct call | `map(xs, fn(x) { x.convert() }).first().baz()` | Structural | Follow the element type into the lambda and the result of `convert` back out. |
 | Branches | `(if p { f() } else { g() }).baz()` | Trivial for a shared method owner | Check both branches. A branch of type `Never` contributes no receiver. Other joins need separate analysis. |
 | Refinements and conversions | `x.baz()` inside a pattern branch | Hard in general | Determine whether the branch changes the receiver used for lookup. |
 
-For ordinary type parameters, current [call inference](https://github.com/skylerberg/strat/blob/f25711fc204742c456e86d99bd514e1910c374e1/strat/type_checker/infer.strat)
-starts with explicit bindings, considers the expected result, then checks
-arguments left to right. `Instantiation.infer_from` passes only unbound
-parameters to [`match_type`](https://github.com/skylerberg/strat/blob/f25711fc204742c456e86d99bd514e1910c374e1/strat/type_checker/checking.strat). A top-level
-`Never` or `Hole` supplies no binding.
-
-If `T` is unbound and `x: Widget`, the loader can follow `Widget.baz`
-in `choose(x, y).baz()`. Checking `y` can reject the call but cannot
-change that lookup. The loader still needs the dependencies of `y`.
-Determining the type of `x` may itself require contextual typing.
-Capability parameters follow a separate rule that can combine the
-capabilities of several callbacks.
+The [retired checker](https://github.com/skylerberg/strat/blob/f25711fc204742c456e86d99bd514e1910c374e1/strat/type_checker/infer.strat)
+used the first binding it encountered. A loader following that rule could
+select a receiver before the common type is known. In `choose(x, y).baz()`
+both arguments contribute to the same call. The inference rule determines
+the receiver once. The loader must not implement its own join.
 
 #### Expected types and lambdas
 
@@ -467,11 +503,10 @@ result type. The traversal is acyclic.
 4. The result of `map` is `List[Handle]`. If `first` returns the element,
    the next lookup selects `Handle.baz`.
 
-Today an unannotated lambda parameter needs a known type when the compiler
-checks the lambda. A later argument cannot supply it retroactively.
-The open question is how to follow the result when the body requires
-a typing decision, such as joining branches with different types.
-See [lambda checking](https://github.com/skylerberg/strat/blob/f25711fc204742c456e86d99bd514e1910c374e1/strat/type_checker/infer/expressions_forms.strat).
+[A later argument](../integration-tests/inference/lambdas/a_later_argument_supplies_the_lambda_parameter_type.strat)
+can supply the type of an earlier lambda parameter. This changes constraint
+flow without changing evaluation order. A missing receiver type never
+authorizes a search for every method of the same name.
 
 #### Branches
 
@@ -495,9 +530,8 @@ possible sources in order are `f`, `g`, `h`. This shortcut does not
 replace the two joins during inference. Each join can report its own error.
 
 An unresolved result is distinct from `Never`. If an intermediate receiver
-is `Never`, ordinary method lookup stops there. The checker produces a hole
-for that call. The loader cannot treat a missing lookup as evidence that
-the whole branch has type `Never`.
+is `Never`, ordinary method lookup stops there. The loader cannot treat
+a missing lookup as evidence that the whole branch has type `Never`.
 
 Can a single query follow a member selection after either conditional
 without waiting for inference or following that selection from every
@@ -542,10 +576,17 @@ it knows the signature, including when an argument is a lambda?
 
 ### 5. How do we evaluate the design?
 
-Compare a clean check with an incremental check after adding a call,
-changing a return type and removing a method. Check inferred Core,
-diagnostic codes and locations, and which results the next edit invalidates.
+Inspect the raw frontend result before any test helper loads additional
+Core. Compare direct selected IDs, substitutions, edge roles and diagnostic
+positions with a fresh check. Exercise a chain added by an edit, a receiver
+changed by another pending declaration, a deleted method and a dependency
+used only by an unloaded callee body. Repeat the chain in two callers in
+one batch. A warm no-op needs zero dependency statements. The other cases
+share the same one-statement target regardless of chain length or caller
+count. Check which results a subsequent edit invalidates.
+
 Measure statements, rows, bytes decoded and elapsed time separately.
-Include a warm no-op, a small edit against the standard library and many
-independent programs sharing one standard library. Which immutable facts
-could live for the lifetime of a worker?
+Compare the same edit with and without unrelated methods. Include a
+small edit against the standard library and many independent programs
+sharing one standard library. Which immutable facts could live for the
+lifetime of a worker?

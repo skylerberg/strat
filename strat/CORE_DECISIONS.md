@@ -258,8 +258,8 @@ with their dependency updates in the same transaction. Do not store
 the old representation alongside the new one. Decode typed IDs and
 validate their kind, header agreement, index bounds, local scope and
 target coverage before a pass relies on them. Check cross-definition
-properties against the required loaded targets. Keep partial loads
-possible when references occur solely in bodies the pass will not read.
+properties against the required loaded targets. Load each selected definition in full.
+Omit targets referenced solely by bodies the pass will not read.
 
 Separate a declaration's public facts from its body for invalidation.
 Reuse the existing [dependency model](DEPENDENCIES.md). Fingerprint
@@ -304,3 +304,23 @@ public behavior tests. Delete temporary construction paths before moving
 to the next representation. Changes to intrinsic declarations, MIR
 ownership analysis and the representation of mathematical collections
 are independent of adopting this design.
+
+
+### Type operations to verify during the rebuild
+
+The [former type helper tests](https://github.com/skylerberg/strat/blob/f25711fc204742c456e86d99bd514e1910c374e1/strat/diagnostics/type_display.tests.strat)
+covered the following claims outside diagnostic formatting. Test each
+claim in its owning pass as the corresponding operation lands.
+
+- Traverse function results and find proof-only integers inside tuples.
+- Substitute into tuples and callback effects. Keep owner and method
+  bindings distinct and compose them. Type and capability slots with the
+  same index are distinct. Publish one argument per binder in declaration
+  order regardless of constraint order or refinement of a binding.
+- Normalize a view of a mutable borrow. Erase views on function inputs
+  and outputs where required by lowering.
+- Check shared projections, carried-only restrictions, empty and omitted
+  views. An exclusive result cannot narrow the promised place to a field.
+- Slicing an array yields a list of its element type. Reject nonsequences.
+- Canonicalize each capability once. An unconditional requirement subsumes
+  a conditional requirement for the same capability.
