@@ -96,6 +96,17 @@ fn encode_shift(amount: UInt64) -> UInt32
   integers.from_integer[UInt32, UInt64](amount) << 10
 }
 
+fn shift_subtract(
+  size: OperandSize,
+  destination: registers.VirtualRegister,
+  source: registers.VirtualRegister,
+  shift: UInt64,
+) -> Instruction
+  requires shift < 64
+{
+  binary(size.bits() | subtract | encode_shift(shift), destination, first: source, second: source)
+}
+
 fn add_scaled(
   supply: mut RegisterSupply,
   code: mut List[Instruction],
@@ -127,7 +138,7 @@ fn add_scaled(
     mut code.push(binary(add_registers | encode_shift(shift), destination, first: base, second: multiple))
   } else if integers.count_ones(integers.wrapping_add(odd, 1)) == 1 && ones < 64 {
     let negated = mut supply.add_general()
-    mut code.push(binary(subtract_registers | encode_shift(ones), destination: negated, first: index, second: index))
+    mut code.push(shift_subtract(OperandSize.Word64, destination: negated, source: index, shift: ones))
     mut code.push(binary(subtract_registers | encode_shift(shift), destination, first: base, second: negated))
   } else {
     let factor = load_integer(mut supply, mut code, stride)
@@ -1459,6 +1470,13 @@ fn select_test(
       bit: integers.from_integer[UInt32, UInt64](8 * width.bytes() - 1),
       is_set: true,
     )
+    Some(Compare(comparison: OfIntegers(comparison: LessOrEqual(Signed), width), left, right)) if values
+      .integer_constant(left)
+      == Some(0) => Test.OnBit(
+      register: use_value(values, mut supply, mut code, value: right),
+      bit: integers.from_integer[UInt32, UInt64](8 * width.bytes() - 1),
+      is_set: false,
+    )
     _ => Test.OnFlags(select_condition(values, mut supply, mut code, condition))
   }
 }
@@ -1706,6 +1724,18 @@ fn list_call_clobbers(results: List[registers.PhysicalRegister]) -> List[registe
     if index < 40 || index >= 48 {
       mut clobbers.push(registers.PhysicalRegister(index))
     }
+  }
+  mut clobbers.retain(fn(register) { !results.contains(register) })
+  clobbers
+}
+
+fn list_foreign_call_clobbers(results: List[registers.PhysicalRegister]) -> List[registers.PhysicalRegister] {
+  var clobbers: List[registers.PhysicalRegister] = [link_register]
+  for index: UInt8 in 0..16 {
+    mut clobbers.push(registers.PhysicalRegister(index))
+  }
+  for index: UInt8 in 32..64 {
+    mut clobbers.push(registers.PhysicalRegister(index))
   }
   mut clobbers.retain(fn(register) { !results.contains(register) })
   clobbers
@@ -2169,7 +2199,7 @@ fn select_copy(
       ),
       own inputs,
       outputs: [],
-      clobbers: list_call_clobbers([]),
+      clobbers: list_foreign_call_clobbers([]),
     ),
   )
 }
@@ -2298,10 +2328,19 @@ fn separate_block(block: own MachineBlock, ranks: List[UInt64], rank: UInt64, lo
           mut successors.push(registers.Successor(block: ranks[target], arguments: []))
         }
       }
-      (
-        registers.Block.branch(own parameters, own steps, reads, own successors, loop_depth),
-        CodeExit.Table(own targets),
-      )
+      if successors.is_empty() {
+        (registers.Block.leave(own parameters, own steps, loop_depth), CodeExit.Stop)
+      } else if successors.length() == 1 && targets.first() is Some(only) {
+        (
+          registers.Block.jump(own parameters, own steps, successor: copy successors[0], loop_depth),
+          CodeExit.Goto(only),
+        )
+      } else {
+        (
+          registers.Block.branch(own parameters, own steps, reads, own successors, loop_depth),
+          CodeExit.Table(own targets),
+        )
+      }
     }
     Leave(operands) => {
       mut steps.push(registers.Step(registers: [], places: [], fixed: own operands, clobbers: []))
@@ -2727,37 +2766,107 @@ fn needs_frame(code: MachineCode, frame: Frame) -> Bool {
   frame.bytes > 0 || code.blocks.any(fn(block) { block.steps.any(fn(step) { step.uses_stack || step.is_call }) })
 }
 
-type WordAccess(is_load: Bool, register: UInt32, base: UInt32, offset: Int64)
+type AccessKind =
+  | Word32
+  | Word64
+  | Float32
+  | Float64
+  | Vector128
+
+fn AccessKind.bytes(self) -> Int64
+  ensures result == 4 || result == 8 || result == 16
+  cost time O(1)
+{
+  match self {
+    Word32 | Float32 => 4
+    Word64 | Float64 => 8
+    Vector128 => 16
+  }
+}
+
+fn AccessKind.is_float(self) -> Bool
+  cost time O(1)
+{
+  match self {
+    Word32 | Word64 => false
+    Float32 | Float64 | Vector128 => true
+  }
+}
 
 let load_pair_word64: UInt32 = 0xA940_0000
 let store_pair_word64: UInt32 = 0xA900_0000
 
+fn AccessKind.pair_opcode(self, is_load: Bool) -> UInt32
+  cost time O(1)
+{
+  match self, is_load {
+    Word32, false => 0x2900_0000
+    Word32, true => 0x2940_0000
+    Word64, false => store_pair_word64
+    Word64, true => load_pair_word64
+    Float32, false => 0x2D00_0000
+    Float32, true => 0x2D40_0000
+    Float64, false => 0x6D00_0000
+    Float64, true => 0x6D40_0000
+    Vector128, false => 0xAD00_0000
+    Vector128, true => 0xAD40_0000
+  }
+}
+
+type WordAccess(kind: AccessKind, is_load: Bool, register: UInt32, base: UInt32, offset: Int64)
+
 fn decode_word_access(bits: UInt32) -> Option[WordAccess]
   ensures result is Some(access) ==>
-    access.register < 32 && access.base < 32 && -256 <= access.offset && access.offset <= 32760
+    access.register < 32 && access.base < 32 && -256 <= access.offset && access.offset <= 65520
 {
   let register = bits & 0x1F
   let base = (bits >> 5) & 0x1F
   let unsigned_opcode = bits & 0xFFC0_0000
-  if unsigned_opcode == 0xF900_0000 || unsigned_opcode == 0xF940_0000 {
+  let unsigned_kind = match unsigned_opcode {
+    0xB900_0000 => Some((AccessKind.Word32, false))
+    0xB940_0000 => Some((AccessKind.Word32, true))
+    0xF900_0000 => Some((AccessKind.Word64, false))
+    0xF940_0000 => Some((AccessKind.Word64, true))
+    0xBD00_0000 => Some((AccessKind.Float32, false))
+    0xBD40_0000 => Some((AccessKind.Float32, true))
+    0xFD00_0000 => Some((AccessKind.Float64, false))
+    0xFD40_0000 => Some((AccessKind.Float64, true))
+    0x3D80_0000 => Some((AccessKind.Vector128, false))
+    0x3DC0_0000 => Some((AccessKind.Vector128, true))
+    _ => None
+  }
+  if unsigned_kind is Some((kind, is_load)) {
     let scaled = integers.from_integer[Int64, UInt32]((bits >> 10) & 0xFFF)
-    return Some(WordAccess(is_load: unsigned_opcode == 0xF940_0000, register, base, offset: scaled * 8))
+    return Some(WordAccess(kind, is_load, register, base, offset: scaled * kind.bytes()))
   }
   let unscaled_opcode = bits & 0xFFE0_0C00
-  if unscaled_opcode == 0xF800_0000 || unscaled_opcode == 0xF840_0000 {
+  let unscaled_kind = match unscaled_opcode {
+    0xB800_0000 => Some((AccessKind.Word32, false))
+    0xB840_0000 => Some((AccessKind.Word32, true))
+    0xF800_0000 => Some((AccessKind.Word64, false))
+    0xF840_0000 => Some((AccessKind.Word64, true))
+    0xBC00_0000 => Some((AccessKind.Float32, false))
+    0xBC40_0000 => Some((AccessKind.Float32, true))
+    0xFC00_0000 => Some((AccessKind.Float64, false))
+    0xFC40_0000 => Some((AccessKind.Float64, true))
+    0x3C80_0000 => Some((AccessKind.Vector128, false))
+    0x3CC0_0000 => Some((AccessKind.Vector128, true))
+    _ => None
+  }
+  if unscaled_kind is Some((kind, is_load)) {
     let raw = integers.from_integer[Int64, UInt32]((bits >> 12) & 0x1FF)
     let offset = if raw >= 256 { raw - 512 } else { raw }
-    return Some(WordAccess(is_load: unscaled_opcode == 0xF840_0000, register, base, offset))
+    return Some(WordAccess(kind, is_load, register, base, offset))
   }
   None
 }
 
-fn encode_word_pair(is_load: Bool, first: UInt32, second: UInt32, base: UInt32, offset: Int64) -> UInt32
+fn encode_word_pair(kind: AccessKind, is_load: Bool, first: UInt32, second: UInt32, base: UInt32, offset: Int64) -> UInt32
   requires first < 32 && second < 32 && base < 32
-  requires -512 <= offset && offset <= 504 && offset % 8 == 0
+  requires -64 * kind.bytes() <= offset && offset <= 63 * kind.bytes() && offset % kind.bytes() == 0
 {
-  let opcode = if is_load { load_pair_word64 } else { store_pair_word64 }
-  let scaled = (offset / 8).to_unsigned_bits() % 128
+  let opcode = kind.pair_opcode(is_load)
+  let scaled = (offset / kind.bytes()).to_unsigned_bits() % 128
   opcode | (integers.from_integer[UInt32, UInt64](scaled) << 15) | (second << 10) | (base << 5) | first
 }
 
@@ -2771,24 +2880,26 @@ fn fuse_pair_words(first: RenderedWord, second: RenderedWord) -> Option[UInt32] 
   }
   let earlier = decode_word_access(first.bits)?
   let later = decode_word_access(second.bits)?
-  if earlier.is_load != later.is_load || earlier.base != later.base {
+  if earlier.kind != later.kind || earlier.is_load != later.is_load || earlier.base != later.base {
     return None
   }
-  if earlier.is_load && (earlier.register == later.register || earlier.register == earlier.base) {
+  if earlier.is_load && (earlier.register == later.register || (!earlier.kind.is_float() && earlier.register == earlier.base)) {
     return None
   }
-  let (low_offset, low_register, high_register) = if later.offset == earlier.offset + 8 {
+  let stride = earlier.kind.bytes()
+  let (low_offset, low_register, high_register) = if later.offset == earlier.offset + stride {
     (earlier.offset, earlier.register, later.register)
-  } else if earlier.offset == later.offset + 8 {
+  } else if earlier.offset == later.offset + stride {
     (later.offset, later.register, earlier.register)
   } else {
     return None
   }
-  if low_offset < -512 || low_offset > 504 || low_offset % 8 != 0 {
+  if low_offset < -64 * stride || low_offset > 63 * stride || low_offset % stride != 0 {
     return None
   }
   Some(
     encode_word_pair(
+      earlier.kind,
       earlier.is_load,
       first: low_register,
       second: high_register,
@@ -3227,7 +3338,7 @@ fn select_floats(
             fixed_input(second, place: registers.PhysicalRegister(33)),
           ],
           outputs: [fixed_output(destination, place: output_register)],
-          clobbers: list_call_clobbers([output_register]),
+          clobbers: list_foreign_call_clobbers([output_register]),
         ),
       )
       return
@@ -3312,10 +3423,10 @@ let probe_stack: UInt32 = 0xF900_03FF
 let repeat_probe: UInt32 = 0x54FF_FFA1
 let store_general_pair: UInt32 = 0xA900_03A0
 let load_general_pair: UInt32 = 0xA940_03A0
-let store_float_pair: UInt32 = 0x6D00_03A0
-let load_float_pair: UInt32 = 0x6D40_03A0
-let store_float_single: UInt32 = 0xFC00_03A0
-let load_float_single: UInt32 = 0xFC40_03A0
+let store_float_pair: UInt32 = 0xAD00_03A0
+let load_float_pair: UInt32 = 0xAD40_03A0
+let store_float_single: UInt32 = 0x3C80_03A0
+let load_float_single: UInt32 = 0x3CC0_03A0
 
 type Frame(saved: List[registers.PhysicalRegister], spill_start: UInt64, bytes: UInt64)
   invariant spill_start <= 3 * largest_frame
@@ -3329,6 +3440,28 @@ type SavedSlot =
     FloatSingle(register) => register < 32
   }
 
+fn saved_slot_bytes(slot: SavedSlot) -> UInt64
+  ensures result == 16 || result == 32
+  cost time O(1)
+{
+  match slot {
+    GeneralPair(..) | FloatSingle(..) => 16
+    FloatPair(..) => 32
+  }
+}
+
+fn saved_slots_bytes(slots: List[SavedSlot]) -> UInt64 {
+  var total: UInt64 = 0
+  for slot in slots {
+    let size = saved_slot_bytes(slot)
+    if total > 512 {
+      return total
+    }
+    total += size
+  }
+  total
+}
+
 fn plan_frame(
   stack_bytes: UInt64,
   spill_slots: UInt64,
@@ -3336,12 +3469,12 @@ fn plan_frame(
 ) -> Result[Frame, FrameError]
   requires stack_bytes <= 2 * largest_frame
 {
-  let slot_count = list_saved_slots(saved).length()
-  if spill_slots > largest_frame || slot_count > 32 {
+  let saved_bytes = saved_slots_bytes(list_saved_slots(saved))
+  if spill_slots > largest_frame || saved_bytes > 512 {
     return Err(FrameError.LargerThanStack)
   }
   let spill_start = round_up(stack_bytes, alignment: stack_alignment)
-  let bytes = round_up(spill_start + spill_slot_bytes * spill_slots + 16 * slot_count, alignment: stack_alignment)
+  let bytes = round_up(spill_start + spill_slot_bytes * spill_slots + saved_bytes, alignment: stack_alignment)
   if bytes > largest_frame {
     return Err(FrameError.LargerThanStack)
   }
@@ -3391,21 +3524,23 @@ fn list_saved_slots(saved: List[registers.PhysicalRegister]) -> List[SavedSlot] 
 
 fn encode_saved_slots(saved: List[registers.PhysicalRegister], is_load: Bool) -> List[UInt32] {
   var words: List[UInt32] = []
-  for index, slot in list_saved_slots(saved).enumerate() {
+  var offset: UInt64 = 0
+  for slot in list_saved_slots(saved) {
+    offset = integers.wrapping_add(offset, saved_slot_bytes(slot))
     match slot {
       GeneralPair(first, second) => {
         let bits = if is_load { load_general_pair } else { store_general_pair }
-        let displacement = 128 - 2 * (integers.from_integer[UInt32, UInt64](index % 32) + 1)
+        let displacement = 128 - integers.from_integer[UInt32, UInt64]((offset / 8) % 128)
         mut words.push(bits | (displacement << 15) | (second << 10) | first)
       }
       FloatPair(first, second) => {
         let bits = if is_load { load_float_pair } else { store_float_pair }
-        let displacement = 128 - 2 * (integers.from_integer[UInt32, UInt64](index % 32) + 1)
+        let displacement = 128 - integers.from_integer[UInt32, UInt64]((offset / 16) % 128)
         mut words.push(bits | (displacement << 15) | (second << 10) | first)
       }
       FloatSingle(register) => {
         let bits = if is_load { load_float_single } else { store_float_single }
-        let displacement = 512 - 16 * (integers.from_integer[UInt32, UInt64](index % 16) + 1)
+        let displacement = 512 - integers.from_integer[UInt32, UInt64](offset % 512)
         mut words.push(bits | (displacement << 12) | register)
       }
     }
@@ -4029,6 +4164,13 @@ fn select_sum(
   right: ssa.ValueId,
 ) {
   let size = operand_size(width)
+  if is_subtraction && values.integer_constant(left) == Some(0) {
+    let source = use_value(values, mut supply, mut code, right)
+    mut code.push(
+      encode_parts(size.bits() | negate, [writes(destination), reads(source, second_field)], reference: None),
+    )
+    return
+  }
   if values.integer_constant(right) is Some(constant) {
     let unit = if is_narrow(width) { scalar.Width.Bits32 } else { width }
     let negated = meaning.truncate(unit, find_twos_complement(constant))
@@ -4082,6 +4224,27 @@ fn select_sum(
   )
 }
 
+let invert_second_operand: UInt32 = 0x0020_0000
+
+fn find_complement(values: Values, width: scalar.Width, value: ssa.ValueId) -> Option[ssa.ValueId] {
+  if is_narrow(width) || !values.has_one_user(value) {
+    return None
+  }
+  let all_ones = meaning.maximum_of(width)
+  match values.operation(value) {
+    Some(Binary(operator: OnIntegers(operator: ExclusiveOr, width: xor_width), left, right)) if xor_width == width => {
+      if values.integer_constant(right) == Some(all_ones) {
+        Some(left)
+      } else if values.integer_constant(left) == Some(all_ones) {
+        Some(right)
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
 fn select_logical(
   values: Values,
   supply: mut RegisterSupply,
@@ -4097,6 +4260,32 @@ fn select_logical(
   if values.integer_constant(right) is Some(constant) && encode_logical_immediate(constant, size) is Some(immediate) {
     let source = use_value(values, mut supply, mut code, left)
     mut code.push(unary(size.bits() | immediate_bits | immediate, destination, source))
+    return
+  }
+  if find_complement(values, width, right) is Some(inverted) {
+    select_registers(
+      values,
+      mut supply,
+      mut code,
+      bits: register_bits | invert_second_operand,
+      width,
+      destination,
+      left,
+      right: inverted,
+    )
+    return
+  }
+  if find_complement(values, width, left) is Some(inverted) {
+    select_registers(
+      values,
+      mut supply,
+      mut code,
+      bits: register_bits | invert_second_operand,
+      width,
+      destination,
+      left: right,
+      right: inverted,
+    )
     return
   }
   let is_swapped = find_shifted_operand(values, width, left) is Some(_)
@@ -4122,19 +4311,39 @@ fn select_multiply(
   right: ssa.ValueId,
 ) {
   let size = operand_size(width)
-  let first = use_value(values, mut supply, mut code, left)
   let bit_count = 8 * size_width(size).bytes()
-  if values.integer_constant(right) is Some(factor) && shifted_product(factor) is Some((shift, adds_input))
-    && shift < bit_count
-  {
-    if adds_input {
-      mut code.push(binary(size.bits() | add | encode_shift(shift), destination, first, second: first))
-    } else {
-      let bits = encode_field(unsigned_field, size, lowest: (bit_count - shift) % bit_count, highest: bit_count - 1 - shift)
-      mut code.push(unary(bits, destination, source: first))
+  if values.integer_constant(right) is Some(factor) {
+    if factor == 0 {
+      emit_constant(mut supply, mut code, destination, words: materialize_integer(0))
+      return
     }
-    return
+    if factor == 1 {
+      let first = use_value(values, mut supply, mut code, left)
+      mut code.push(copy_register(destination, first))
+      return
+    }
+    if shifted_product(factor) is Some((shift, adds_input)) && shift < bit_count {
+      let first = use_value(values, mut supply, mut code, left)
+      if adds_input {
+        mut code.push(binary(size.bits() | add | encode_shift(shift), destination, first, second: first))
+      } else {
+        let bits = encode_field(unsigned_field, size, lowest: (bit_count - shift) % bit_count, highest: bit_count - 1 - shift)
+        mut code.push(unary(bits, destination, source: first))
+      }
+      return
+    }
+    let ones = integers.trailing_zeros(~factor)
+    if factor > 3 && integers.count_ones(integers.wrapping_add(factor, 1)) == 1 && ones < bit_count {
+      let first = use_value(values, mut supply, mut code, left)
+      let negated = mut supply.add_general()
+      mut code.push(shift_subtract(size, destination: negated, source: first, shift: ones))
+      mut code.push(
+        encode_parts(size.bits() | negate, [writes(destination), reads(negated, second_field)], reference: None),
+      )
+      return
+    }
   }
+  let first = use_value(values, mut supply, mut code, left)
   let second = use_value(values, mut supply, mut code, right)
   mut code.push(binary(size.bits() | multiply, destination, first, second))
 }
@@ -4912,10 +5121,92 @@ fn encode_vector_shift_right(lane: scalar.VectorLane, amount: UInt64) -> UInt32
   vector_shift_right_immediate | (integers.from_integer[UInt32, UInt64](encoded) << 16)
 }
 
+let vector_move_byte: UInt32 = 0x4F00_E400
+let vector_move_half: UInt32 = 0x4F00_8400
+let vector_move_half_shifted: UInt32 = 0x4F00_A400
+let vector_move_not_half: UInt32 = 0x6F00_8400
+let vector_move_not_half_shifted: UInt32 = 0x6F00_A400
+let vector_move_word: UInt32 = 0x4F00_0400
+let vector_move_word_shift8: UInt32 = 0x4F00_2400
+let vector_move_word_shift16: UInt32 = 0x4F00_4400
+let vector_move_word_shift24: UInt32 = 0x4F00_6400
+let vector_move_not_word: UInt32 = 0x6F00_0400
+let vector_move_not_word_shift8: UInt32 = 0x6F00_2400
+let vector_move_not_word_shift16: UInt32 = 0x6F00_4400
+let vector_move_not_word_shift24: UInt32 = 0x6F00_6400
+
+fn encode_vector_immediate(base: UInt32, byte: UInt32) -> UInt32
+  requires byte < 256
+  cost time O(1)
+{
+  base | ((byte >> 5) << 16) | ((byte & 0x1F) << 5)
+}
+
+fn encode_vector_splat(bits: meaning.VectorBits) -> Option[UInt32]
+  cost time O(1)
+{
+  if bits.low != bits.high {
+    return None
+  }
+  let word = integers.from_integer[UInt32, UInt64](bits.low & 0xFFFF_FFFF)
+  let upper_word = integers.from_integer[UInt32, UInt64](bits.low >> 32)
+  if word != upper_word {
+    return None
+  }
+  let low_half = word & 0xFFFF
+  let high_half = word >> 16
+  if low_half == high_half {
+    let low_byte = low_half & 0xFF
+    let high_byte = low_half >> 8
+    if low_byte == high_byte {
+      return Some(encode_vector_immediate(vector_move_byte, byte: low_byte))
+    }
+    if (low_half & 0xFF00) == 0 {
+      return Some(encode_vector_immediate(vector_move_half, byte: low_half & 0xFF))
+    }
+    if (low_half & 0x00FF) == 0 {
+      return Some(encode_vector_immediate(vector_move_half_shifted, byte: (low_half >> 8) & 0xFF))
+    }
+    let inverted_half = (~low_half) & 0xFFFF
+    if (inverted_half & 0xFF00) == 0 {
+      return Some(encode_vector_immediate(vector_move_not_half, byte: inverted_half & 0xFF))
+    }
+    if (inverted_half & 0x00FF) == 0 {
+      return Some(encode_vector_immediate(vector_move_not_half_shifted, byte: (inverted_half >> 8) & 0xFF))
+    }
+  }
+  if (word & 0xFFFF_FF00) == 0 {
+    return Some(encode_vector_immediate(vector_move_word, byte: word & 0xFF))
+  }
+  if (word & 0xFFFF_00FF) == 0 {
+    return Some(encode_vector_immediate(vector_move_word_shift8, byte: (word >> 8) & 0xFF))
+  }
+  if (word & 0xFF00_FFFF) == 0 {
+    return Some(encode_vector_immediate(vector_move_word_shift16, byte: (word >> 16) & 0xFF))
+  }
+  if (word & 0x00FF_FFFF) == 0 {
+    return Some(encode_vector_immediate(vector_move_word_shift24, byte: (word >> 24) & 0xFF))
+  }
+  let inverted_word = ~word
+  if (inverted_word & 0xFFFF_FF00) == 0 {
+    return Some(encode_vector_immediate(vector_move_not_word, byte: inverted_word & 0xFF))
+  }
+  if (inverted_word & 0xFFFF_00FF) == 0 {
+    return Some(encode_vector_immediate(vector_move_not_word_shift8, byte: (inverted_word >> 8) & 0xFF))
+  }
+  if (inverted_word & 0xFF00_FFFF) == 0 {
+    return Some(encode_vector_immediate(vector_move_not_word_shift16, byte: (inverted_word >> 16) & 0xFF))
+  }
+  if (inverted_word & 0x00FF_FFFF) == 0 {
+    return Some(encode_vector_immediate(vector_move_not_word_shift24, byte: (inverted_word >> 24) & 0xFF))
+  }
+  None
+}
+
 fn is_vector_rematerialized(bits: meaning.VectorBits) -> Bool
   cost time O(1)
 {
-  (bits.low == 0 && bits.high == 0) || (bits.low == UInt64.maximum && bits.high == UInt64.maximum)
+  encode_vector_splat(bits) is Some(_)
 }
 
 fn select_vector_constant(
@@ -4924,12 +5215,8 @@ fn select_vector_constant(
   destination: registers.VirtualRegister,
   bits: meaning.VectorBits,
 ) {
-  if bits.low == 0 && bits.high == 0 {
-    emit_constant(mut supply, mut code, destination: destination, words: [vector_move_zero])
-    return
-  }
-  if bits.low == UInt64.maximum && bits.high == UInt64.maximum {
-    emit_constant(mut supply, mut code, destination: destination, words: [vector_move_ones])
+  if encode_vector_splat(bits) is Some(encoded) {
+    emit_constant(mut supply, mut code, destination: destination, words: [encoded])
     return
   }
   var words: List[Word] = []
@@ -5145,6 +5432,64 @@ fn conditional_opcode(constant: Option[UInt64]) -> Option[UInt32] {
   }
 }
 
+let conditional_increment: UInt32 = 0x1A80_0400
+let conditional_negate: UInt32 = 0x5A80_0400
+
+fn find_negated(values: Values, width: scalar.Width, value: ssa.ValueId) -> Option[ssa.ValueId] {
+  if is_narrow(width) || !values.has_one_user(value) {
+    return None
+  }
+  match values.operation(value) {
+    Some(Binary(operator: OnIntegers(operator: Subtract, width: sub_width), left, right)) if sub_width == width
+      && values.integer_constant(left) == Some(0) => Some(right)
+    _ => None
+  }
+}
+
+fn find_incremented(values: Values, width: scalar.Width, value: ssa.ValueId) -> Option[ssa.ValueId] {
+  if is_narrow(width) || !values.has_one_user(value) {
+    return None
+  }
+  match values.operation(value) {
+    Some(Binary(operator: OnIntegers(operator: Add, width: add_width), left, right)) if add_width == width => {
+      if values.integer_constant(right) == Some(1) {
+        Some(left)
+      } else if values.integer_constant(left) == Some(1) {
+        Some(right)
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+fn select_conditional_pair(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  condition: ssa.ValueId,
+  first: ssa.ValueId,
+  second: ssa.ValueId,
+  opcode: UInt32,
+  inverted: Bool,
+) {
+  let size = operand_size(width)
+  var parts = [writes(destination)]
+  var encoding = size.bits() | opcode
+  if values.integer_constant(first) == Some(0) {
+    encoding = encoding | (zero_register << first_field)
+  } else {
+    mut parts.push(reads(use_value(values, mut supply, mut code, first), first_field))
+  }
+  mut parts.push(reads(use_value(values, mut supply, mut code, second), second_field))
+  let chosen = select_condition(values, mut supply, mut code, condition)
+  let flags = if inverted { chosen.inverted() } else { chosen }
+  mut code.push(encode_parts(encoding | (flags.code << 12), parts, reference: None))
+}
+
 fn select_choice(
   values: Values,
   supply: mut RegisterSupply,
@@ -5196,6 +5541,70 @@ fn select_choice(
   }
   let yes_bits = values.integer_constant(yes)
   let no_bits = values.integer_constant(no)
+  if conditional_opcode(yes_bits) is None && conditional_opcode(no_bits) is None
+    && type is Integer(width)
+  {
+    if find_incremented(values, width, no) is Some(inner) {
+      select_conditional_pair(
+        values,
+        mut supply,
+        mut code,
+        width,
+        destination,
+        condition,
+        first: yes,
+        second: inner,
+        opcode: conditional_increment,
+        inverted: false,
+      )
+      return
+    }
+    if find_incremented(values, width, yes) is Some(inner) {
+      select_conditional_pair(
+        values,
+        mut supply,
+        mut code,
+        width,
+        destination,
+        condition,
+        first: no,
+        second: inner,
+        opcode: conditional_increment,
+        inverted: true,
+      )
+      return
+    }
+    if find_negated(values, width, no) is Some(inner) {
+      select_conditional_pair(
+        values,
+        mut supply,
+        mut code,
+        width,
+        destination,
+        condition,
+        first: yes,
+        second: inner,
+        opcode: conditional_negate,
+        inverted: false,
+      )
+      return
+    }
+    if find_negated(values, width, yes) is Some(inner) {
+      select_conditional_pair(
+        values,
+        mut supply,
+        mut code,
+        width,
+        destination,
+        condition,
+        first: no,
+        second: inner,
+        opcode: conditional_negate,
+        inverted: true,
+      )
+      return
+    }
+  }
   let (opcode, first, first_bits, inverted) = if conditional_opcode(yes_bits) is Some(specialized) {
     (Some(specialized), no, no_bits, true)
   } else {
@@ -6318,10 +6727,11 @@ fn select_call(
         Some(mask) => list_narrowed_call_clobbers(returned, output_registers, mask)
         None => list_call_clobbers(output_registers)
       }
-      Imported(..) => list_call_clobbers(output_registers)
+      Imported(..) => list_foreign_call_clobbers(output_registers)
     }
     _, Cold => list_cold_call_clobbers(returned, output_registers)
-    _, _ => list_call_clobbers(output_registers)
+    _, Foreign | Variadic(_) => list_foreign_call_clobbers(output_registers)
+    _, Native => list_call_clobbers(output_registers)
   }
   match callee {
     Declared(function) => {
