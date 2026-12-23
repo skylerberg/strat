@@ -170,9 +170,10 @@ same statement. The Strat evaluator owns the typing rules. SQLite supplies
 the complete definition for a key or establishes absence in the active
 snapshot. Pending declarations shadow their stored versions.
 
-Express the bound at the database entry point with the existing
-`cost calls(statements.Sql) <= 1` contract. Each charged call executes at
-most one statement. Count all dependency reads for signatures, invariants
+The database enforces `cost calls(statements.Inference) <= 1`. This
+capability runs only the indexed Core query. Its callback can use
+`Panic` and `RunForever`. Keeping this operation separate lets ordinary
+`statements.Sql` providers keep their narrower effects. Count all dependency reads for signatures, invariants
 and bodies. An empty batch executes no inference statement.
 
 No scheduler, retries or per-definition query allowance. A chain of
