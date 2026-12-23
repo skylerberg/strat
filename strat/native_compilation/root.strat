@@ -534,6 +534,7 @@ type LoweredEntryMetadata(
 
 type OptimizedCode(
   index: UInt64,
+  function_symbol: symbol.Symbol,
   function: ssa.Function,
   offered: Option[OfferedCallee],
 )
@@ -728,6 +729,74 @@ fn collect_fragment_references(fragments: List[object.Fragment], references: mut
   }
 }
 
+fn draft_calls_offered(
+  draft: ssa.Draft,
+  caller_symbol: symbol.Symbol,
+  offered_symbols: Set[symbol.Symbol],
+) -> Bool {
+  for block in draft.blocks {
+    for step in block.steps {
+      if step is Call(callee, ..)
+        && draft.header.find_defined(callee) is Some(target)
+        && target != caller_symbol
+        && offered_symbols.contains(target)
+      {
+        return true
+      }
+    }
+    if block.terminator is TailCall(callee, ..)
+      && draft.header.find_defined(callee) is Some(target)
+      && target != caller_symbol
+      && offered_symbols.contains(target)
+    {
+      return true
+    }
+  }
+  false
+}
+
+fn optimize_inlined_code(
+  code_index: UInt64,
+  name: String,
+  function_symbol: symbol.Symbol,
+  inlined: own emission.Body,
+  caller_count: UInt64,
+  may_offer: Bool,
+) -> OptimizedCode
+  uses Panic
+{
+  let fallback = if may_offer { Some(copy inlined) } else { None }
+  let optimized = build.optimize_body(name, own inlined, is_release: true)
+  let offered = match own fallback {
+    Some(previous) => offer_callee(function_symbol, optimized.draft(), own previous, caller_count)
+    None => None
+  }
+  OptimizedCode(index: code_index, function_symbol, function: own optimized, own offered)
+}
+
+fn list_intra_level_callers(
+  level: List[UInt64],
+  all_codes: List[LoweredCode],
+  optimized_slots: List[Option[ssa.Function]],
+  level_offer_symbols: Set[symbol.Symbol],
+) -> List[UInt64]
+  uses Panic
+{
+  var callers: List[UInt64] = []
+  for code_index in level {
+    if code_index >= optimized_slots.length() || code_index >= all_codes.length() {
+      Panic.crash("compiler bug: release level referenced an unknown lowered body")
+    }
+    if optimized_slots[code_index] is Some(optimized) {
+      let caller_symbol = all_codes[code_index].body.function().symbol
+      if draft_calls_offered(optimized.draft(), caller_symbol, level_offer_symbols) {
+        mut callers.push(code_index)
+      }
+    }
+  }
+  own callers
+}
+
 fn optimize_release_codes(
   all_codes: own List[LoweredCode],
   levels: List[List[UInt64]],
@@ -741,6 +810,8 @@ fn optimize_release_codes(
   var optimized_slots: List[Option[ssa.Function]] = List.filled(None, count: all_codes.length())
   for level_index in 0..levels.length() {
     let has_next_level = level_index + 1 < levels.length()
+    let has_intra_level_peers = levels[level_index].length() > 1
+    let may_offer = has_next_level || has_intra_level_peers
     let level_results = {
       var offers: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(offer_bodies.length())
       for function_symbol, offered in offer_bodies {
@@ -756,23 +827,78 @@ fn optimize_release_codes(
           None => 0
         }
         let inlined = inline_body(copy code.body, offers, offer_bodies)
-        let fallback = if has_next_level { Some(copy inlined) } else { None }
-        let optimized = build.optimize_body(code.name, own inlined, is_release: true)
-        let offered = match own fallback {
-          Some(previous) => offer_callee(function_symbol, optimized.draft(), own previous, caller_count)
-          None => None
-        }
-        OptimizedCode(index: code_index, function: own optimized, own offered)
+        optimize_inlined_code(code_index, code.name, function_symbol, own inlined, caller_count, may_offer)
       })
     }
+    var level_offer_symbols: Set[symbol.Symbol] = []
     for result in own level_results {
       if result.index >= optimized_slots.length() {
         Panic.crash("compiler bug: release optimization produced an out-of-range code index")
       }
       optimized_slots[result.index] = Some(own result.function)
       if own result.offered is Some(offered_callee) {
-        let offered_symbol = offered_callee.body.function().symbol
-        mut offer_bodies.insert(offered_symbol, own offered_callee)
+        mut level_offer_symbols.insert(result.function_symbol)
+        mut offer_bodies.insert(result.function_symbol, own offered_callee)
+      }
+    }
+    if has_intra_level_peers && !level_offer_symbols.is_empty() {
+      let intra_level_callers = list_intra_level_callers(
+        levels[level_index],
+        all_codes,
+        optimized_slots,
+        level_offer_symbols,
+      )
+      if !intra_level_callers.is_empty() {
+        let reinline_results = {
+          var level_offers: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(level_offer_symbols.length())
+          var all_offers: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(offer_bodies.length())
+          for function_symbol, offered in offer_bodies {
+            mut all_offers.insert(function_symbol, offered.body)
+            if level_offer_symbols.contains(function_symbol) {
+              mut level_offers.insert(function_symbol, offered.body)
+            }
+          }
+          parallel_map(intra_level_callers, worker_count, work: fn(code_index) {
+            let Some(code) = all_codes.get(code_index) else {
+              Panic.crash("compiler bug: release level referenced an unknown lowered body")
+            }
+            let Some(slot) = optimized_slots.get(code_index) else {
+              Panic.crash("compiler bug: release intra-SCC pass referenced an out-of-range code index")
+            }
+            let Some(previous_optimized) = slot else {
+              Panic.crash("compiler bug: release intra-SCC pass missed an optimized body")
+            }
+            let function_symbol = code.body.function().symbol
+            let caller_count = match caller_counts.get(function_symbol) {
+              Some(count) => count
+              None => 0
+            }
+            let re_inlined = match emission.unthread(previous_optimized.draft()) {
+              Some(compact) => inline_body(own compact, level_offers, offer_bodies)
+              None => inline_body(copy code.body, all_offers, offer_bodies)
+            }
+            optimize_inlined_code(
+              code_index,
+              code.name,
+              function_symbol,
+              own re_inlined,
+              caller_count,
+              may_offer: has_next_level,
+            )
+          })
+        }
+        for result in own reinline_results {
+          if result.index >= optimized_slots.length() {
+            Panic.crash("compiler bug: release optimization produced an out-of-range code index")
+          }
+          optimized_slots[result.index] = Some(own result.function)
+          if has_next_level {
+            match own result.offered {
+              Some(offered_callee) => mut offer_bodies.insert(result.function_symbol, own offered_callee)
+              None => mut offer_bodies.remove(result.function_symbol)
+            }
+          }
+        }
       }
     }
   }
