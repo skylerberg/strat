@@ -5,7 +5,6 @@ use core.program
 use core.types
 use diagnostics.type_display
 use prover.encoding
-use prover.ghost
 use prover.logic
 use prover.lowering
 use prover.lowering.analysis
@@ -105,39 +104,34 @@ internal type SpecEnv(
   scope: view analysis.TypeScope,
   entry: view store.Valuation,
   current: view store.Valuation,
-  ghosts: view store.GhostScope,
 )
-
-let no_ghosts: store.GhostScope = store.empty_ghost_scope()
 
 internal fn SpecEnv.at(scope: analysis.TypeScope, valuation: store.Valuation) -> SpecEnv
   views scope, valuation
 {
-  SpecEnv(scope, entry: valuation, current: valuation, ghosts: no_ghosts)
+  SpecEnv(scope, entry: valuation, current: valuation)
 }
 
 internal type OwnedSpecEnv(
   scope: analysis.TypeScope,
   entry: store.Valuation,
   current: store.Valuation,
-  ghosts: store.GhostScope,
 )
 
 internal fn OwnedSpecEnv.at(scope: analysis.TypeScope, valuation: own store.Valuation) -> OwnedSpecEnv {
-  OwnedSpecEnv(scope: copy scope, entry: copy valuation, current: own valuation, ghosts: store.empty_ghost_scope())
+  OwnedSpecEnv(scope: copy scope, entry: copy valuation, current: own valuation)
 }
 
 internal fn OwnedSpecEnv.env(self) -> SpecEnv
   views self
 {
-  SpecEnv(scope: self.scope, entry: self.entry, current: self.current, ghosts: self.ghosts)
+  SpecEnv(scope: self.scope, entry: self.entry, current: self.current)
 }
 
 internal type Denoter(
   model: view lowering.ProgramModel,
   scope: view analysis.TypeScope,
   entry: view store.Valuation,
-  ghosts: view store.GhostScope,
   in_old: Bool,
   potential_owners: List[identity.DefinitionId],
 )
@@ -145,7 +139,7 @@ internal type Denoter(
 fn Denoter.of_env(model: view lowering.ProgramModel, env: view SpecEnv) -> Denoter
   views model, env
 {
-  Denoter(model, scope: env.scope, entry: env.entry, ghosts: env.ghosts, in_old: false, potential_owners: [])
+  Denoter(model, scope: env.scope, entry: env.entry, in_old: false, potential_owners: [])
 }
 
 internal fn denote_constant_root(
@@ -1265,96 +1259,92 @@ fn Denoter.try_denote_constant_iterable_element(
   None
 }
 
-fn Denoter.eval_type_quantified_spec(
-  self,
-  symbols: mut symbols_module.SymbolTable,
-  current: store.Valuation,
-  quantifier: language.Quantifier,
-  local: core.Local,
-  value_type: types.Type,
-  body: core.Expression,
-) -> Option[logic.Term]
-  uses Panic, RunForever
-{
-  let bound_type = self.substitute(value_type)
-  if bound_type is Never {
-    return Some(
-      match quantifier {
-        Forall => logic.true_term()
-        Exists => logic.false_term()
-      },
-    )
+internal type BinderDomain =
+  | Values
+  | Subterms(container: encoding.TypedTerm)
+  | Interval(low: logic.Term, high: logic.Term, is_inclusive: Bool)
+
+internal fn BinderDomain.membership(self, arena: mut logic.Arena, bound_type: types.Type, bound: logic.Term) -> logic.Term {
+  match self {
+    Values => logic.true_term()
+    Subterms(container) =>
+      encoding.make_contains(mut arena, container.value_type, target_type: bound_type, container: container.term, target: bound)
+    Interval(low, high, is_inclusive) => encoding.make_in_values(mut arena, bound_type, bound, low, high, inclusive: is_inclusive)
   }
-  let bound_symbol = mut symbols.make_fresh_symbol("quant")
-  let bound_term = mut symbols.arena.symbol_term(bound_symbol)
-  var inner_builder = formula_module.FormulaBuilder.create()
-  var inner_valuation = copy current
-  let bound_sort = encoding.sort_of(mut symbols.arena, bound_type)
-  let premise = invariants.valid_or_range_term(
-    mut symbols, self.model, self.scope, value_type: bound_type, term: bound_term,
-  ).unwrap_or(logic.true_term())
-  mut inner_valuation.bind_local(local, value_type: bound_type, term: bound_term)
-  let body_term = match self.denote_expr(mut symbols, mut inner_builder, current: inner_valuation, expression: body) {
-    Some(body_typed) => body_typed.term
-    None => mut inner_builder.fresh_value(mut symbols, label: "unknown", value_type: types.bool_type())
-  }
-  Some(
-    close_quantifier_body(
-      mut symbols, own inner_builder, quantifier, bound_symbol, bound_sort, premise, body_term, trigger: [],
-    ),
-  )
 }
 
-fn Denoter.eval_subterm_quantified_spec(
+internal fn BinderDomain.count(self, arena: mut logic.Arena) -> Option[logic.Term] {
+  let Interval(low, high, is_inclusive) = self else { return None }
+  let distance = logic.subtract(mut arena, left: high, right: low)
+  let span = if is_inclusive { logic.add(mut arena, left: distance, right: logic.one_term()) } else { distance }
+  Some(logic.at_least_zero(mut arena, span))
+}
+
+fn BinderDomain.is_inhabited(self, arena: mut logic.Arena) -> Option[logic.Term] {
+  let Interval(low, high, is_inclusive) = self else { return None }
+  Some(if is_inclusive { logic.less_equal(mut arena, left: low, right: high) } else { logic.less(mut arena, left: low, right: high) })
+}
+
+fn Denoter.denote_domain(
   self,
   symbols: mut symbols_module.SymbolTable,
   builder: mut formula_module.FormulaBuilder,
   current: store.Valuation,
-  quantifier: language.Quantifier,
-  local: core.Local,
-  value_type: types.Type,
-  container: core.Expression,
-  body: core.Expression,
+  binder: core.Binder,
+) -> Option[BinderDomain]
+  uses Panic, RunForever
+{
+  match binder {
+    OverType(..) => Some(BinderDomain.Values)
+    OverSubterms(container, ..) =>
+      Some(BinderDomain.Subterms(container: self.denote_expr(mut symbols, mut builder, current, expression: container)?))
+    OverRange(start, stop, is_inclusive, ..) => {
+      let low = self.denote_expr(mut symbols, mut builder, current, expression: start)?
+      let high = self.denote_expr(mut symbols, mut builder, current, expression: stop)?
+      Some(BinderDomain.Interval(low: low.term, high: high.term, is_inclusive))
+    }
+    OverElements(elements, ..) => {
+      let count = self.denote_expr(mut symbols, mut builder, current, expression: elements.count)?
+      Some(BinderDomain.Interval(low: logic.zero_term(), high: count.term, is_inclusive: false))
+    }
+  }
+}
+
+fn Denoter.bind_binder(
+  self,
+  symbols: mut symbols_module.SymbolTable,
+  builder: mut formula_module.FormulaBuilder,
+  current: mut store.Valuation,
+  binder: core.Binder,
+  bound_symbol: logic.Symbol,
 ) -> Option[logic.Term]
   uses Panic, RunForever
 {
-  let bound_type = self.substitute(value_type)
-  if bound_type is Never {
-    return Some(
-      match quantifier {
-        Forall => logic.true_term()
-        Exists => logic.false_term()
-      },
-    )
-  }
-  let container_typed = self.denote_expr(mut symbols, mut builder, current, expression: container)?
-  let bound_symbol = mut symbols.make_fresh_symbol("quant")
   let bound_term = mut symbols.arena.symbol_term(bound_symbol)
-  var inner_builder = formula_module.FormulaBuilder.create()
-  var inner_valuation = copy current
-  let bound_sort = encoding.sort_of(mut symbols.arena, bound_type)
-  let contains_term = encoding.make_contains(
-    mut symbols.arena,
-    container_type: container_typed.value_type,
-    target_type: bound_type,
-    container: container_typed.term,
-    target: bound_term,
-  )
-  let valid_premise = invariants.valid_or_range_term(
-    mut symbols, self.model, self.scope, value_type: bound_type, term: bound_term,
-  ).unwrap_or(logic.true_term())
-  let premise = logic.conjoin_condition(mut symbols.arena, valid_premise, contains_term)
-  mut inner_valuation.bind_local(local, value_type: bound_type, term: bound_term)
-  let body_term = match self.denote_expr(mut symbols, mut inner_builder, current: inner_valuation, expression: body) {
-    Some(body_typed) => body_typed.term
-    None => mut inner_builder.fresh_value(mut symbols, label: "unknown", value_type: types.bool_type())
+  match binder {
+    OverType(local, value_type) | OverSubterms(local, value_type, ..) => {
+      mut current.bind_local(local, value_type: self.substitute(value_type), term: bound_term)
+      Some(logic.true_term())
+    }
+    OverRange(pattern, ..) => Some(
+      self.match_pattern(
+        mut symbols, mut builder, mut current,
+        encoding.TypedTerm(value_type: self.substitute(pattern.pattern_type), term: bound_term), pattern,
+      ),
+    )
+    OverElements(pattern, elements) => {
+      let position_condition = self.match_pattern(
+        mut symbols, mut builder, mut current,
+        encoding.TypedTerm(value_type: self.substitute(elements.position.pattern_type), term: bound_term), elements.position,
+      )
+      let element = match self.try_denote_constant_iterable_element(mut symbols, mut builder, current, elements.element, bound_symbol) {
+        Some(constant_element) => own constant_element
+        None => self.denote_place(mut symbols, mut builder, current, elements.element)?
+      }
+      let element_condition = self.match_pattern(mut symbols, mut builder, mut current, element, pattern)
+      Some(logic.and(mut symbols.arena, left: position_condition, right: element_condition))
+    }
   }
-  Some(
-    close_quantifier_body(
-      mut symbols, own inner_builder, quantifier, bound_symbol, bound_sort, premise, body_term,
-      trigger: [contains_term],
-    ),
-  )
 }
 
 fn Denoter.eval_quantified_spec(
@@ -1368,74 +1358,34 @@ fn Denoter.eval_quantified_spec(
 ) -> Option[logic.Term]
   uses Panic, RunForever
 {
+  let bound_type = self.substitute(binder.bound_type())
+  if bound_type is Never {
+    return Some(
+      match quantifier {
+        Forall => logic.true_term()
+        Exists => logic.false_term()
+      },
+    )
+  }
+  let domain = self.denote_domain(mut symbols, mut builder, current, binder)?
   let bound_symbol = mut symbols.make_fresh_symbol("quant")
   let bound_term = mut symbols.arena.symbol_term(bound_symbol)
   var inner_builder = formula_module.FormulaBuilder.create()
   var inner_valuation = copy current
-  let (bound_sort, premise, non_empty_domain): (logic.Sort, logic.Term, Option[logic.Term]) = match binder {
-    OverRange(pattern, start, stop, is_inclusive) => {
-      let start_typed = self.denote_expr(mut symbols, mut builder, current, expression: start)?
-      let stop_typed = self.denote_expr(mut symbols, mut builder, current, expression: stop)?
-      let range_type = self.substitute(start.expression_type)
-      let range_premise = encoding.make_in_values(
-        mut symbols.arena, value_type: range_type, term: bound_term, low: start_typed.term, high: stop_typed.term, inclusive: is_inclusive,
-      )
-      let pattern_type = self.substitute(pattern.pattern_type)
-      let pattern_condition = self.match_pattern(
-        mut symbols, mut inner_builder, mut inner_valuation,
-        encoding.TypedTerm(value_type: own pattern_type, term: bound_term), pattern,
-      )
-      let non_empty = if pattern_condition == logic.true_term() {
-        Some(
-          if is_inclusive {
-            logic.less_equal(mut symbols.arena, left: start_typed.term, right: stop_typed.term)
-          } else {
-            logic.less(mut symbols.arena, left: start_typed.term, right: stop_typed.term)
-          },
-        )
-      } else {
-        None
-      }
-      (logic.int_sort(), logic.and(mut symbols.arena, left: range_premise, right: pattern_condition), non_empty)
-    }
-    OverElements(pattern, elements) => {
-      let count_typed = self.denote_expr(mut symbols, mut builder, current, expression: elements.count)?
-      let count_type = self.substitute(elements.count.expression_type)
-      let range_premise = encoding.make_in_values(
-        mut symbols.arena, value_type: count_type, term: bound_term, low: logic.zero_term(), high: count_typed.term, inclusive: false,
-      )
-      let position_type = self.substitute(elements.position.pattern_type)
-      let position_condition = self.match_pattern(
-        mut symbols, mut inner_builder, mut inner_valuation,
-        scrutinee: encoding.TypedTerm(value_type: own position_type, term: bound_term), pattern: elements.position,
-      )
-      let element_typed = match self.try_denote_constant_iterable_element(
-        mut symbols, mut inner_builder, inner_valuation, elements.element, bound_symbol,
-      ) {
-        Some(constant_element) => own constant_element
-        None => self.denote_place(mut symbols, mut inner_builder, inner_valuation, elements.element)?
-      }
-      let element_condition = self.match_pattern(
-        mut symbols, mut inner_builder, mut inner_valuation,
-        element_typed, pattern,
-      )
-      let non_empty = if position_condition == logic.true_term() && element_condition == logic.true_term() {
-        Some(logic.less(mut symbols.arena, left: logic.zero_term(), right: count_typed.term))
-      } else {
-        None
-      }
-      (
-        logic.int_sort(),
-        logic.conjunction(mut symbols.arena, [range_premise, position_condition, element_condition]),
-        non_empty,
-      )
-    }
+  let validity = if domain is Interval(..) {
+    logic.true_term()
+  } else {
+    invariants.valid_or_range_term(mut symbols, self.model, self.scope, value_type: bound_type, term: bound_term).unwrap_or(logic.true_term())
   }
+  let membership = domain.membership(mut symbols.arena, bound_type, bound_term)
+  let pattern_condition = self.bind_binder(mut symbols, mut inner_builder, mut inner_valuation, binder, bound_symbol)?
   let body_term = match self.denote_expr(mut symbols, mut inner_builder, current: inner_valuation, expression: body) {
     Some(body_typed) => body_typed.term
     None => mut inner_builder.fresh_value(mut symbols, label: "unknown", value_type: types.bool_type())
   }
-  if non_empty_domain is Some(domain_non_empty) && inner_builder.existentials.is_empty() {
+  if pattern_condition == logic.true_term() && inner_builder.existentials.is_empty()
+    && domain.is_inhabited(mut symbols.arena) is Some(is_inhabited)
+  {
     let mentions_bound = logic.mentions(symbols.arena, [bound_symbol], term: body_term)
       || inner_builder.facts.any(fn(fact) { logic.mentions(symbols.arena, [bound_symbol], term: fact) })
     if !mentions_bound {
@@ -1444,15 +1394,18 @@ fn Denoter.eval_quantified_spec(
       }
       return Some(
         match quantifier {
-          Forall => logic.implies(mut symbols.arena, premise: domain_non_empty, conclusion: body_term)
-          Exists => logic.and(mut symbols.arena, left: domain_non_empty, right: body_term)
+          Forall => logic.implies(mut symbols.arena, premise: is_inhabited, conclusion: body_term)
+          Exists => logic.and(mut symbols.arena, left: is_inhabited, right: body_term)
         },
       )
     }
   }
+  let bound_sort = encoding.sort_of(mut symbols.arena, bound_type)
+  let premise = logic.conjunction(mut symbols.arena, [validity, membership, pattern_condition])
   Some(
     close_quantifier_body(
-      mut symbols, own inner_builder, quantifier, bound_symbol, bound_sort, premise, body_term, trigger: [],
+      mut symbols, own inner_builder, quantifier, bound_symbol, bound_sort, premise, body_term,
+      trigger: if domain is Subterms(_) { [membership] } else { [] },
     ),
   )
 }
@@ -2116,10 +2069,6 @@ internal fn Denoter.denote_expr(
         let value_typed = self.denote_expr(mut symbols, mut builder, current, expression: value)?
         Some(terms_module.eval_integer_conversion(mut symbols, conversion, target_type: result_type, value: value_typed.term))
       }
-      TypeQuantified(quantifier, local, value_type, body) =>
-        self.eval_type_quantified_spec(mut symbols, current, quantifier, local, value_type, body)
-      SubtermQuantified(quantifier, local, value_type, container, body) =>
-        self.eval_subterm_quantified_spec(mut symbols, mut builder, current, quantifier, local, value_type, container, body)
       Result => return current.read(store.LocalKey.ResultSlot)
       Visited => return current.read(store.LocalKey.VisitedSlot)
       Old(inner) => {
@@ -2127,7 +2076,6 @@ internal fn Denoter.denote_expr(
           model: self.model,
           scope: self.scope,
           entry: self.entry,
-          ghosts: self.ghosts,
           in_old: true,
           potential_owners: [],
         )
@@ -2182,91 +2130,6 @@ internal fn Denoter.denote_expr(
     }
   }
   term_opt.map(fn(term) { encoding.TypedTerm(value_type: copy result_type, term) })
-}
-
-fn Denoter.denote_ghost_expr(
-  self,
-  symbols: mut symbols_module.SymbolTable,
-  builder: mut formula_module.FormulaBuilder,
-  current: store.Valuation,
-  expression: ghost.GhostExpr,
-) -> Option[encoding.TypedTerm]
-  uses Panic, RunForever
-{
-  match expression {
-    Core(core_expression) => self.denote_expr(mut symbols, mut builder, current, expression: core_expression)
-    Ghost(ghost, ..) => current.read_ghost(ghost)
-    GhostCall(function, arguments, value_type, ..) => {
-      if function >= self.ghosts.functions.length() {
-        return None
-      }
-      let symbol = self.ghosts.functions[function]
-      var arg_terms: List[logic.Term] = List.with_capacity(arguments.length())
-      for argument in arguments {
-        let typed = self.denote_ghost_expr(mut symbols, mut builder, current, expression: argument)?
-        mut arg_terms.push(typed.term)
-      }
-      let resolved_type = self.substitute(value_type)
-      Some(encoding.TypedTerm(value_type: own resolved_type, term: mut symbols.arena.apply(symbol, arguments: own arg_terms)))
-    }
-    Result(_) => current.read(store.LocalKey.ResultSlot)
-    Local(local, ..) => current.read_local(local)
-    Integer(value) => Some(
-      encoding.TypedTerm(value_type: types.Type.Integer, term: mut symbols.arena.integer(copy value)),
-    )
-    Operator(scalar, value_type) => {
-      let result_type = self.substitute(value_type)
-      let evaluated = scalar.try_map(fn(expression) modifies symbols, builder {
-        self.denote_ghost_expr(mut symbols, mut builder, current, expression)
-      })?
-      let application = scalar_module.ScalarApplication.create(own evaluated, result_type, self.scope.substitution)
-      let term = application.denote(mut symbols, mut builder)
-      Some(encoding.TypedTerm(value_type: own result_type, term))
-    }
-    Compare(comparison, left, right) => {
-      let left_typed = self.denote_ghost_expr(mut symbols, mut builder, current, expression: left)?
-      let right_typed = self.denote_ghost_expr(mut symbols, mut builder, current, expression: right)?
-      let term = terms_module.eval_comparison(
-        mut symbols.arena, comparison, operand_type: left_typed.value_type, left: left_typed.term, right: right_typed.term,
-      )
-      Some(encoding.TypedTerm(value_type: types.bool_type(), term))
-    }
-    Not(value) => {
-      let value_typed = self.denote_ghost_expr(mut symbols, mut builder, current, expression: value)?
-      Some(encoding.TypedTerm(value_type: types.bool_type(), term: logic.not(mut symbols.arena, value_typed.term)))
-    }
-    Connective(connective, left, right) => {
-      let left_typed = self.denote_ghost_expr(mut symbols, mut builder, current, expression: left)?
-      let left_term = left_typed.term
-      let term = match connective {
-        And => if left_term == logic.false_term() {
-          logic.false_term()
-        } else {
-          var right_builder = formula_module.FormulaBuilder.create()
-          let right_typed = self.denote_ghost_expr(mut symbols, mut right_builder, current, expression: right)?
-          absorb_guarded(mut symbols, mut builder, guard: left_term, branch: right_builder.finish(right_typed.term))
-          logic.and(mut symbols.arena, left: left_term, right: right_typed.term)
-        }
-        Or => if left_term == logic.true_term() {
-          logic.true_term()
-        } else {
-          var right_builder = formula_module.FormulaBuilder.create()
-          let right_typed = self.denote_ghost_expr(mut symbols, mut right_builder, current, expression: right)?
-          absorb_guarded(mut symbols, mut builder, guard: logic.not(mut symbols.arena, left_term), branch: right_builder.finish(right_typed.term))
-          logic.or(mut symbols.arena, left: left_term, right: right_typed.term)
-        }
-        Implies => if left_term == logic.false_term() {
-          logic.true_term()
-        } else {
-          var right_builder = formula_module.FormulaBuilder.create()
-          let right_typed = self.denote_ghost_expr(mut symbols, mut right_builder, current, expression: right)?
-          absorb_guarded(mut symbols, mut builder, guard: left_term, branch: right_builder.finish(right_typed.term))
-          logic.implies(mut symbols.arena, premise: left_term, conclusion: right_typed.term)
-        }
-      }
-      Some(encoding.TypedTerm(value_type: types.bool_type(), term))
-    }
-  }
 }
 
 fn Denoter.write_pure_place(
@@ -2440,6 +2303,25 @@ fn Denoter.denote_block(
   if preserves_bindings(current, after) { Some(own formula) } else { None }
 }
 
+internal fn open_binder(
+  symbols: mut symbols_module.SymbolTable,
+  builder: mut formula_module.FormulaBuilder,
+  model: lowering.ProgramModel,
+  env: SpecEnv,
+  binder: core.Binder,
+  bound_symbol: logic.Symbol,
+) -> Option[(logic.Term, store.Valuation)]
+  uses Panic, RunForever
+{
+  let denoter = Denoter.of_env(model, env)
+  var bound_valuation = copy env.current
+  let domain = denoter.denote_domain(mut symbols, mut builder, env.current, binder)?
+  let bound_term = mut symbols.arena.symbol_term(bound_symbol)
+  let membership = domain.membership(mut symbols.arena, denoter.substitute(binder.bound_type()), bound_term)
+  let pattern_condition = denoter.bind_binder(mut symbols, mut builder, mut bound_valuation, binder, bound_symbol)?
+  Some((logic.and(mut symbols.arena, left: membership, right: pattern_condition), own bound_valuation))
+}
+
 internal fn match_pattern(
   symbols: mut symbols_module.SymbolTable,
   builder: mut formula_module.FormulaBuilder,
@@ -2482,20 +2364,8 @@ internal fn denote_expr(
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
-  let denoter = Denoter(model, scope: env.scope, entry: env.entry, ghosts: env.ghosts, in_old, potential_owners: [])
+  let denoter = Denoter(model, scope: env.scope, entry: env.entry, in_old, potential_owners: [])
   denoter.denote_expr(mut symbols, mut builder, env.current, expression)
-}
-
-fn denote_block(
-  symbols: mut symbols_module.SymbolTable,
-  model: lowering.ProgramModel,
-  env: SpecEnv,
-  block: core.Block,
-) -> Option[formula_module.Formula]
-  uses Panic, RunForever
-{
-  let denoter = Denoter.of_env(model, env)
-  denoter.denote_block(mut symbols, env.current, block)
 }
 
 internal fn denote_spec_expr(
@@ -2510,24 +2380,6 @@ internal fn denote_spec_expr(
   var builder = formula_module.FormulaBuilder.create()
   let resolved_type = denoter.substitute(expression.expression_type)
   let term = match denoter.denote_expr(mut symbols, mut builder, env.current, expression) {
-    Some(result_typed) => result_typed.term
-    None => mut builder.fresh_value(mut symbols, label: "unknown", value_type: resolved_type)
-  }
-  builder.finish(term)
-}
-
-internal fn denote_ghost_formula(
-  symbols: mut symbols_module.SymbolTable,
-  model: lowering.ProgramModel,
-  env: SpecEnv,
-  formula: ghost.GhostFormula,
-) -> formula_module.Formula
-  uses Panic, RunForever
-{
-  let denoter = Denoter.of_env(model, env)
-  var builder = formula_module.FormulaBuilder.create()
-  let resolved_type = denoter.substitute(formula.value.value_type())
-  let term = match denoter.denote_ghost_expr(mut symbols, mut builder, env.current, formula.value) {
     Some(result_typed) => result_typed.term
     None => mut builder.fresh_value(mut symbols, label: "unknown", value_type: resolved_type)
   }

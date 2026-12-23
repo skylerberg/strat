@@ -38,6 +38,7 @@ let order_of_base_shift: UInt64 = 16
 
 internal type CostCheckKind =
   | ReturnCost
+  | CallbackCost(location: verification.Location)
   | LoopCost(loop_origin: core.Origin, moment: verification.Moment)
 
 internal type LoopExit =
@@ -62,9 +63,18 @@ fn order_of_upper_bound(arena: mut logic.Arena, bound: logic.Term) -> logic.Term
   logic.add(mut arena, left: order_of_scaled_bound(mut arena, bound), right: base)
 }
 
-fn recursion_phase(arena: mut logic.Arena, model: lowering.ProgramModel, definition: identity.DefinitionId) -> logic.Term
+fn recursion_phase(arena: mut logic.Arena, model: lowering.ProgramModel, definition: identity.DefinitionId, amortized: Bool) -> logic.Term
   uses Panic
 {
+  if !amortized {
+    if model.recursion.delegation_depths.get(definition) is Some(depth) && depth > 0
+      && model.recursion.cyclic_groups.get(definition) is Some(group)
+    {
+      let allowance = math.BigInteger.from_integer(depth).shift_left(order_of_base_shift)
+      return mut arena.integer(allowance.divide(math.BigInteger.from_integer(group.length())))
+    }
+    return logic.zero_term()
+  }
   if model.recursion.cyclic_groups.contains(definition)
     && model.core_definitions.find_function_contract(definition) is Some(signature)
     && signature.contract.decreases.last() is Some(measure)
@@ -732,6 +742,22 @@ fn bound_priority(bound: core.Bound) -> UInt64
   }
 }
 
+fn recursive_units(arena: mut logic.Arena, resource: core.Resource, summary: CostSummary, bound_term: logic.Term) -> logic.Term
+  uses Panic
+{
+  let limit = if summary is Loop(exit: Normal) {
+    order_of_scaled_bound(mut arena, bound_term)
+  } else {
+    order_of_upper_bound(mut arena, bound_term)
+  }
+  let units = logic.at_least_zero(mut arena, limit)
+  if summary is Call && resource is Metric(Time) {
+    logic.add(mut arena, left: units, right: logic.one_term())
+  } else {
+    units
+  }
+}
+
 fn charge_cost_relation(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
@@ -753,17 +779,7 @@ fn charge_cost_relation(
   let base = if !is_recursive {
     unit_bound_term
   } else if relation is OrderOfBound {
-    let limit = if summary is Loop(exit: Normal) {
-      order_of_scaled_bound(mut symbols.arena, bound_term)
-    } else {
-      order_of_upper_bound(mut symbols.arena, bound_term)
-    }
-    let units = logic.at_least_zero(mut symbols.arena, limit)
-    if summary is Call && resource is Metric(Time) {
-      logic.add(mut symbols.arena, left: units, right: logic.one_term())
-    } else {
-      units
-    }
+    recursive_units(mut symbols.arena, resource, summary, bound_term)
   } else {
     nonnegative
   }
@@ -789,6 +805,7 @@ fn charge_bound_kind(
   potential_credit: logic.Term,
 )
   uses Panic, RunForever
+  ensures path.is_live() == old(path.is_live())
 {
   if !path.is_live() || !path.tracks_costs {
     return
@@ -838,6 +855,39 @@ fn charge_type_cost_bound(
   charge_cost_relation(mut symbols, mut path, resource, relation, bound_term, unit_bound_term, is_recursive, summary: CostSummary.Call, potential_credit: credit)
 }
 
+fn select_costs(
+  costs: List[core.Cost], prefer_amortized: Bool, matches_resource: (fn(core.Resource) -> Bool uses generic Granted),
+) -> List[core.Cost]
+  uses generic Granted
+{
+  var best_priority: Option[UInt64] = None
+  var best_costs: List[core.Cost] = []
+  for cost in costs {
+    if matches_resource(cost.resource) {
+      let prio = bound_priority(cost.bound)
+      match best_priority {
+        None => {
+          best_priority = Some(prio)
+          best_costs = [copy cost]
+        }
+        Some(previous) if prio < previous => {
+          best_priority = Some(prio)
+          best_costs = [copy cost]
+        }
+        Some(previous) if prio == previous => mut best_costs.push(copy cost)
+        Some(_) => {}
+      }
+    }
+  }
+  if prefer_amortized {
+    let amortized_only = best_costs.filter(fn(cost) { cost.is_amortized })
+    if !amortized_only.is_empty() {
+      best_costs = own amortized_only
+    }
+  }
+  best_costs
+}
+
 fn select_and_denote_contract_cost(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
@@ -856,32 +906,9 @@ fn select_and_denote_contract_cost(
     let Some(function_contract) = model.core_definitions.find_function_contract(clause_source) else {
       continue
     }
-    let call_scope = verify_calls.make_clause_scope(scope, clause_source, clause_substitution)
-    var best_priority: Option[UInt64] = None
-    var best_costs: List[core.Cost] = []
-    for cost in function_contract.contract.costs {
-      if matches_resource(function_contract, cost.resource) {
-        let prio = bound_priority(cost.bound)
-        match best_priority {
-          None => {
-            best_priority = Some(prio)
-            best_costs = [copy cost]
-          }
-          Some(previous) if prio < previous => {
-            best_priority = Some(prio)
-            best_costs = [copy cost]
-          }
-          Some(previous) if prio == previous => mut best_costs.push(copy cost)
-          Some(_) => {}
-        }
-      }
-    }
-    if prefer_amortized {
-      let amortized_only = best_costs.filter(fn(cost) { cost.is_amortized })
-      if !amortized_only.is_empty() {
-        best_costs = own amortized_only
-      }
-    }
+    let best_costs = select_costs(function_contract.contract.costs, prefer_amortized, fn(resource) {
+      matches_resource(function_contract, resource)
+    })
     if !best_costs.is_empty() {
       chosen = Some((clause_source, copy clause_substitution, copy function_contract, own best_costs))
       break
@@ -896,8 +923,20 @@ fn select_and_denote_contract_cost(
     clause_substitution,
     function_contract.parameters,
   ).env()
+  denote_costs(mut symbols, mut path, model, call_env, chosen_costs)
+}
+
+fn denote_costs(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
+  call_env: spec.SpecEnv, chosen_costs: List[core.Cost],
+) -> Option[(core.Bound, logic.Term, Bool)]
+  uses Panic, RunForever
+  ensures path.is_live() == old(path.is_live())
+{
   var bound_terms: List[logic.Term] = List.with_capacity(chosen_costs.length())
-  for chosen_cost in chosen_costs {
+  for chosen_cost in chosen_costs
+    invariant path.is_live() == old(path.is_live())
+  {
     mut bound_terms.push(
       spec.denote_spec_expr(
         mut symbols,
@@ -920,12 +959,16 @@ fn select_and_denote_contract_cost(
     mut path.assume(logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: call_bound))
     var seen_products: Set[logic.Term] = Set.with_capacity(4)
     var product_facts: List[logic.Term] = []
-    for term in bound_terms {
+    for term in bound_terms
+      invariant path.is_live() == old(path.is_live())
+    {
       collect_nonlinear_product_facts(mut symbols.arena, term, mut seen_products, mut product_facts)
       let nonneg = logic.at_least_zero(mut symbols.arena, term)
       mut path.assume(logic.less_equal(mut symbols.arena, left: call_bound, right: nonneg))
     }
-    for fact in product_facts {
+    for fact in product_facts
+      invariant path.is_live() == old(path.is_live())
+    {
       mut path.assume(fact)
     }
     return Some((own first_bound, call_bound, is_amortized))
@@ -1057,6 +1100,38 @@ fn charge_provided_capability_uses(
   }
 }
 
+fn recursive_callback(
+  arena: logic.Arena, store: store_module.Store, model: lowering.ProgramModel, scope: analysis.TypeScope, term: logic.Term,
+) -> Option[identity.DefinitionId]
+  uses Panic
+{
+  if arena.read_term(store.resolve_defined(term)) is Symbol(symbol)
+    && arena.read_symbol(symbol) is ForCallee(kind: FunctionValue, callee, ..)
+    && model.recursion.cyclic_groups.same_component(scope.home, callee)
+  {
+    return Some(callee)
+  }
+  None
+}
+
+fn recursive_callback_time(
+  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, scope: analysis.TypeScope, function: identity.DefinitionId,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  let signature = model.core_definitions.find_function_contract(function)?
+  for cost in signature.contract.costs {
+    if cost.is_expected || !(cost.resource is Metric(Time)) { continue }
+    if eval_static_cost_bound(mut symbols, model, scope, cost.bound.expression(), active: []) is Some(limit) {
+      if !(cost.bound is OrderOf(_)) { return Some(limit) }
+      let units = recursive_units(mut symbols.arena, cost.resource, CostSummary.Call, bound_term: limit)
+      let phase = recursion_phase(mut symbols.arena, model, function, amortized: cost.is_amortized)
+      return Some(logic.add(mut symbols.arena, left: units, right: phase))
+    }
+  }
+  None
+}
+
 internal fn charge_direct_call(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
@@ -1109,8 +1184,8 @@ internal fn charge_direct_call(
     ) {
       Some((bound, bound_term, is_amortized)) => {
         let credit = potential_credit(mut symbols.arena, metric, is_amortized, potential_change)
-        let adjustment = if is_recursive && metric is Time && is_amortized && bound is OrderOf(_) {
-          logic.add(mut symbols.arena, left: credit, right: recursion_phase(mut symbols.arena, model, resolved.contracts.callee))
+        let adjustment = if is_recursive && metric is Time && bound is OrderOf(_) {
+          logic.add(mut symbols.arena, left: credit, right: recursion_phase(mut symbols.arena, model, resolved.contracts.callee, amortized: is_amortized))
         } else {
           credit
         }
@@ -1235,7 +1310,8 @@ internal fn charge_direct_call(
   for index, argument in transition.inputs.enumerate() {
     if argument.value_type is Function(_) && path.view_store() is Some(store) {
       let calls = invocation_counts(mut symbols.arena, store, argument.value_type, argument.term)
-      if calls.is_empty() { continue }
+      let callback = recursive_callback(symbols.arena, store, model, scope, argument.term)
+      if calls.is_empty() && callback is None { continue }
       let contract_cost = select_and_denote_contract_cost(
         mut symbols, mut path, model, scope, clauses, transition,
         fn(contract, resource) {
@@ -1256,19 +1332,137 @@ internal fn charge_direct_call(
         }
       }
       charge_invocations(mut symbols, mut path, model, calls, count, is_recursive)
+      if callback is Some(function) {
+        let time = recursive_callback_time(mut symbols, model, scope, function)
+        let units = cost_product(mut symbols.arena, count.upper, time)
+        if units is Some(amount) {
+          mut path.add_asymptotic_cost(
+            mut symbols.arena, core.Resource.Metric(language.Metric.Time), exact_delta: logic.zero_term(),
+            unit_delta: amount, upper_bound: Some(logic.zero_term()), unit_upper_bound: Some(amount),
+          )
+        } else {
+          charge_resource(mut symbols, mut path, core.Resource.Metric(language.Metric.Time), amount: None)
+        }
+      }
     }
   }
+}
+
+fn bound_implies(
+  arena: mut logic.Arena, required: core.Bound, limit: logic.Term, amount: logic.Term, exact: Bool, asymptotic: Bool,
+) -> logic.Term
+  uses Panic
+{
+  match required {
+    Exactly(_) => if exact { logic.equal(mut arena, amount, limit) } else { logic.false_term() }
+    AtMost(_) => if asymptotic { logic.false_term() } else { logic.less_equal(mut arena, amount, limit) }
+    OrderOf(_) => logic.less_equal(mut arena, amount, order_of_upper_bound(mut arena, limit))
+  }
+}
+
+fn collect_cost_implications(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
+  env: spec.SpecEnv, supplied: List[core.Cost], required: core.Cost, limit: logic.Term, goals: mut List[logic.Term],
+)
+  uses Panic, RunForever
+{
+  for cost in supplied {
+    if cost.is_expected || cost.resource != required.resource || (cost.is_amortized && !required.is_amortized) { continue }
+    let amount = spec.denote_spec_expr(mut symbols, model, env, cost.bound.expression()).emit(mut symbols, mut path)
+    let units = if cost.bound is OrderOf(_) {
+      reduce_cost_constants(mut symbols.arena, model.core_definitions, model.runs, amount)
+    } else {
+      amount
+    }
+    mut goals.push(bound_implies(mut symbols.arena, required.bound, limit, units, cost.bound is Exactly(_), cost.bound is OrderOf(_)))
+  }
+}
+
+internal fn check_callback_costs(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
+  allowed: symbols_module.AllowedCapabilities, expected: contracts_module.CallbackClauses[core.Cost],
+  supplied: contracts_module.SuppliedCallbackContract, transition: contracts_module.CallTransition, location: verification.Location,
+)
+  uses Panic, RunForever
+{
+  if expected.expressions.is_empty() { return }
+  let required_env = expected.at_return(transition)
+  for required in expected.expressions {
+    let limit = spec.denote_spec_expr(mut symbols, model, required_env.env(), required.bound.expression()).emit(mut symbols, mut path)
+    var goals: List[logic.Term] = []
+    match supplied {
+      NamedFunction(contracts, caller_scope, ..) => {
+        for source, substitution in contracts.clauses() {
+          if model.core_definitions.find_function_contract(source) is Some(signature) {
+            let env = transition.contract_environment(caller_scope, source, substitution, signature.parameters)
+            collect_cost_implications(mut symbols, mut path, model, env.env(), signature.contract.costs, required, limit, mut goals)
+          }
+        }
+      }
+      CallbackParam(function_type, ..) | UnpromisedExpr(function_type, ..) => {
+        if supplied is CallbackParam(callback, ..) {
+          let env = callback.costs.at_return(transition)
+          collect_cost_implications(mut symbols, mut path, model, env.env(), callback.costs.expressions, required, limit, mut goals)
+        }
+        if function_type is Some(signature) {
+          for cost in signature.costs {
+            if convert_type_resource(cost.resource) != required.resource || (cost.is_amortized && !required.is_amortized) { continue }
+            let amount = match cost.bound {
+              OrderOf => logic.one_term()
+              NoMoreThan(value) | ExactlyCost(value) => mut symbols.arena.integer(copy value)
+            }
+            mut goals.push(bound_implies(mut symbols.arena, required.bound, limit, amount, cost.bound is ExactlyCost(_), cost.bound is OrderOf))
+          }
+        }
+      }
+    }
+    mut path.assert_check(allowed, ir.Check(
+      location,
+      obligation: verification.Obligation.CallbackCost(clause: symbols_module.quote(expected.scope.source, required.origin)),
+      goal: logic.disjunction(mut symbols.arena, goals),
+      kind: ir.CheckKind.Refutable,
+    ))
+  }
+}
+
+fn charge_callback_cost(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
+  callback: Option[(core.Local, contracts_module.BoundCallback)], transition: contracts_module.CallTransition,
+  resource: core.Resource, literal: Option[types.Cost], potential_change: logic.Term,
+) -> Bool
+  uses Panic, RunForever
+  ensures path.is_live() == old(path.is_live())
+{
+  let Some((_, contract)) = callback else { return false }
+  let costs = select_costs(contract.costs.expressions, potential_change != logic.zero_term(), fn(candidate) { candidate == resource })
+  if costs.is_empty() { return false }
+  if literal is Some(cost) && (cost.bound is ExactlyCost(_) || costs[0].bound is OrderOf(_)) {
+    return false
+  }
+  let env = contract.costs.at_return(transition)
+  let Some((bound, term, amortized)) = denote_costs(mut symbols, mut path, model, env.env(), costs) else { return false }
+  let credit = match resource {
+    Metric(metric) => potential_credit(mut symbols.arena, metric, amortized, potential_change)
+    Calls(_) => logic.zero_term()
+  }
+  let limit = if bound is AtMost(_) && literal is Some(cost) && cost.bound is NoMoreThan(value) && cost.is_amortized == amortized {
+    logic.smaller(mut symbols.arena, term, mut symbols.arena.integer(copy value))
+  } else { term }
+  charge_bound_kind(mut symbols, mut path, model, resource, bound, limit, is_recursive: false, summary: CostSummary.Call, potential_credit: credit)
+  true
 }
 
 internal fn charge_indirect_call(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
   model: lowering.ProgramModel,
+  scope: analysis.TypeScope,
   providers: List[verify.ActiveProvider],
   function_type: types.FunctionType,
   callee_term: logic.Term,
   passes_recursive_lambda: Bool,
-  arguments: List[encoding.TypedTerm],
+  transition: contracts_module.CallTransition,
+  callback: Option[(core.Local, contracts_module.BoundCallback)],
   potential_change: logic.Term,
 )
   uses Panic, RunForever
@@ -1281,9 +1475,13 @@ internal fn charge_indirect_call(
   assume_function_type_costs(mut symbols, mut path, value_type, callee_term)
   let fn_sort = encoding.sort_of(mut symbols.arena, value_type)
   let Some(store) = path.view_store() else { return }
+  let recursive = recursive_callback(symbols.arena, store, model, scope, callee_term) is Some(_)
+    || transition.inputs.any(fn(argument) {
+      argument.value_type is Function(_) && recursive_callback(symbols.arena, store, model, scope, argument.term) is Some(_)
+    })
   let calls = invocation_counts(mut symbols.arena, store, value_type, callee_term)
   charge_invocations(mut symbols, mut path, model, calls, UniformCost.exactly(logic.one_term()), is_recursive: false)
-  for argument in arguments
+  for argument in transition.inputs
     invariant path.is_live()
   {
     if argument.value_type is Function(_) && path.view_store() is Some(current) {
@@ -1295,13 +1493,15 @@ internal fn charge_indirect_call(
     invariant path.is_live()
   {
     let metric_resource = core.Resource.Metric(metric)
-    if passes_recursive_lambda && metric is Time {
+    if (passes_recursive_lambda || recursive) && metric is Time {
       charge_resource(mut symbols, mut path, resource: metric_resource, amount: None)
       continue
     }
+    let literal = types.strongest_cost(function_type.costs, types.Resource.Metric(metric))
+    if charge_callback_cost(mut symbols, mut path, model, callback, transition, metric_resource, literal, potential_change) { continue }
     let callback_symbol = mut symbols.arena.intern_symbol(logic.SymbolNode.CallbackCost(metric, sort: fn_sort))
     let callback_cost = mut symbols.arena.apply(symbol: callback_symbol, arguments: [callee_term])
-    if types.strongest_cost(function_type.costs, types.Resource.Metric(metric)) is Some(cost) {
+    if literal is Some(cost) {
       let credit = potential_credit(mut symbols.arena, metric, cost.is_amortized, potential_change)
       if cost.bound is NoMoreThan(limit) && limit.sign() > 0 {
         charge_cost_relation(
@@ -1329,7 +1529,9 @@ internal fn charge_indirect_call(
         continue
       }
       let cap_resource = core.Resource.Calls(target: core.CallsTarget.Capability(capability: cap_def))
-      match types.strongest_cost(function_type.costs, types.Resource.Calls(capability: cap_def, method: None)) {
+      let literal = types.strongest_cost(function_type.costs, types.Resource.Calls(capability: cap_def, method: None))
+      if charge_callback_cost(mut symbols, mut path, model, callback, transition, cap_resource, literal, potential_change) { continue }
+      match literal {
         Some(cost) => charge_type_cost_bound(mut symbols, mut path, cap_resource, cost.bound, is_recursive: false, credit: logic.zero_term())
         None => charge_resource(mut symbols, mut path, resource: cap_resource, amount: None)
       }
@@ -1571,6 +1773,9 @@ internal fn block_has_recursive_call(
   uses Panic, RunForever
 {
   for site in call_edges.list_block_edge_sites(block, reach: core_walk.Reach.Run) {
+    if site is FunctionValueSite(function, ..) && model.recursion.cyclic_groups.same_component(scope.home, function) {
+      return true
+    }
     if site is CallSite(callee, form: Explicit(..), ..)
       && analysis.resolve_call(model.core_definitions, scope, callee) is Some(resolved)
       && model.recursion.cyclic_groups.same_component(scope.home, resolved.contracts.callee)
@@ -1822,8 +2027,7 @@ fn expand_potential(
   mut valuation.bind_local(core.Local.SelfLocal, value_type, term)
   var stack = copy owners
   mut stack.push(definition)
-  let ghosts = store_module.empty_ghost_scope()
-  let denoter = spec.Denoter(model, scope: type_scope, entry: valuation, ghosts, in_old: false, potential_owners: own stack)
+  let denoter = spec.Denoter(model, scope: type_scope, entry: valuation, in_old: false, potential_owners: own stack)
   Some(denoter.denote_expr(mut symbols, mut builder, valuation, expression)?.term)
 }
 
@@ -2194,6 +2398,7 @@ fn build_cost_obligation(
       }
       (symbols_module.locate(scope.source, cost.origin), verification.Obligation.CostPromise(promise: promise))
     }
+    CallbackCost(location) => (copy location, verification.Obligation.CallbackCost(clause))
     LoopCost(loop_origin, moment) =>
       (symbols_module.locate(scope.source, loop_origin), verification.Obligation.LoopCostClause(clause, moment))
   }
@@ -2557,16 +2762,15 @@ internal fn check_cost_clauses(
       right: read_ledger_spent(mut symbols.arena, entry_ledger, cost.resource, relation),
     )
     let uses_potential = cost.is_amortized && cost.resource is Metric(_)
-    let pot_before = if !uses_potential {
-      logic.zero_term()
-    } else if kind is ReturnCost && cost.resource is Metric(Time) && relation is OrderOfBound {
-      logic.add(mut symbols.arena, left: potential_before, right: recursion_phase(mut symbols.arena, model, env.scope.home))
+    let initial = if uses_potential { potential_before } else { logic.zero_term() }
+    let pot_before = if kind is ReturnCost && cost.resource is Metric(Time) && relation is OrderOfBound {
+      logic.add(mut symbols.arena, left: initial, right: recursion_phase(mut symbols.arena, model, env.scope.home, amortized: cost.is_amortized))
     } else {
-      potential_before
+      initial
     }
     let pot_after = if uses_potential { potential_after } else { logic.zero_term() }
     let allows_base = match kind {
-      ReturnCost | LoopCost(moment: WhereLeft, ..) => true
+      ReturnCost | CallbackCost(_) | LoopCost(moment: WhereLeft, ..) => true
       LoopCost(moment: OnEntry | AfterIteration, ..) => false
     }
     let goal = build_cost_comparison_goal(
