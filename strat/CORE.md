@@ -218,6 +218,25 @@ reload with a clean check. Check that [a call in the target executes
 once](../integration-tests/codegen/feature/a_call_in_a_compound_assignment_target_runs_once.strat)
 and that a missing key retains its proof obligation.
 
+### Definitions
+
+Give functions, theorems and test providers distinct variants of
+`Definition`. Each has its own identity and source origin. The following
+sketch shows the information specific to each [declaration](syntax/root.strat).
+
+```text
+Function(kind, generics, parameters, result, effects, contract, body)
+Theorem(generics, parameters, contract, body)
+TestProvider(provided, runner, uses, body)
+```
+
+A theorem introduces parameters and proof obligations. Its body proves
+the contract. Only a function has a `FunctionKind`. A test provider
+introduces a runner binding and supplies a nonempty set of capabilities.
+Preserve the runner's checked type, including the capabilities it forwards.
+A consumer can call the runner without reconstructing the [synthetic
+function signature](type_checker/elaborator.strat) used today.
+
 ### Functions
 
 A function declaration is a `Function` variant of `Definition`. It owns
@@ -279,11 +298,12 @@ checked type, including any variant restriction. Ordinary parameters
 exclude the receiver. Resolve references to `self` in contracts separately
 from references to ordinary parameter positions.
 
-The [existing FunctionKind](core/root.strat) distinguishes ordinary
-functions, theorems and test providers. Where should their specific
-information live? In particular, preserve inherited method contracts
-and the capabilities supplied by test providers without allowing
-arbitrary combinations of declaration roles and receivers.
+The [existing FunctionKind](core/root.strat) also carries an inherited
+contract for an implementation of a capability operation. The operation
+identity and substitution belong with the implementation that inherits
+the contract. Should capability operations have their own definition
+variant with a contract and no body? A provider can also declare helper
+methods that implement no operation.
 
 A [qualified method call](../integration-tests/inference/modes/qualified_method_call_accepts_mut_prefixed_call_as_receiver.strat)
 supplies the receiver as its first argument. When deriving the function
