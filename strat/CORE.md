@@ -220,14 +220,32 @@ and that a missing key retains its proof obligation.
 
 ### Functions
 
-Use one description of the callable behavior shared by a declaration
-and a function value. Preserve capabilities and their conditions, cost
-bounds, mutation permissions, capture effects and the sources a result
-may borrow. Preserve the distinction between an omitted `views` clause
-and `views nothing` wherever their meanings differ. Keep binders, names,
-receiver information and contract expressions with the declaration or
-callback parameter that introduces them. A call records the substitution
-and the selected operation. An indirect call retains its callable operand.
+Use `FunctionType` as the single representation of callable behavior.
+A declaration owns its function type. Remove the parallel list of
+parameter types and effects from `Signature`. Give each fact one owner.
+
+| Owner | Facts |
+|---|---|
+| Function type | Parameter modes, types and proof flags, result type, capabilities, cost bounds, mutation permissions, capture effects and borrow sources |
+| Declaration | Generic binders and bounds, receiver, parameter bindings and labels, proof status and declared contracts |
+| Callback parameter | Bindings and contract expressions for the callback |
+| Call | Selected operation or callable expression, instantiation and checked arguments |
+
+The [language](../GUIDE.md) allows names in function types so clauses can
+refer to parameters. Resolve those references to positions. Names do not
+participate in type equality. Keep each parameter's mode, type and proof
+flag in the function type. The [contract parameter](core/root.strat)
+needs the corresponding local binding and any callback contract. Avoid
+copying the three type fields into the binding.
+
+Canonicalize the sets of modified and viewed paths once. Preserve the
+distinction between an omitted `views` clause and `views nothing`.
+[Converting a named function to a value](core/types.strat) currently
+drops value conditions from its capabilities. A direct call can use
+`uses Panic unless p` to discharge the requirement by proving `p`.
+An indirect call through a type that only promises `uses Panic` must
+allow for the effect. Should the declaration contract own the condition
+while the shared function type records the possible capability?
 
 ### Explicit holes
 
