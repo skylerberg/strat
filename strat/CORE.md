@@ -413,12 +413,19 @@ so the order of constraint solving cannot affect incremental reuse.
 
 ### Call effects
 
-Should a call retain its capability requirements after applying the
-call's substitution? The [dependency traversal](pipeline/frontend_database.strat)
+Store the resolved capability requirements on each call. Apply the
+callee's substitution and preserve any conditions on the requirements.
+The [dependency traversal](pipeline/frontend_database.strat)
 reads these requirements, [MIR lowering](mir/builder.strat) carries them
 forward and the [prover](prover/lowering/analysis.strat) applies the
 enclosing scope's substitution. A requirement can still refer to a
 capability parameter of the enclosing function.
+
+Keep the resolved result sources on the call as well. The
+[ownership pass](ownership/root.strat) distinguishes an explicitly
+declared projection from an inferred source when transferring exclusive
+borrows. Is a declared source with an empty field path equivalent to
+the inferred whole argument? Check this before unifying their forms.
 
 ### Invalidation of type arguments
 
