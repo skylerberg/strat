@@ -429,6 +429,22 @@ checks, the implicit termination measure and the relationship between
 `visited` and the remaining elements. The [prover](prover/lowering/verify_loops.strat)
 can verify the stored call directly.
 
+### Loop termination
+
+Store `Decreases(origin, expressions)` with a nonempty list of checked
+measures. The origin belongs to the clause. A written clause keeps its
+own source node even when the frontend rewrites a measure expression.
+
+A written clause replaces the default. Otherwise the frontend records
+a desugared clause at the loop when it can derive an integer distance
+from a leading comparison or resolve a cursor's `remaining()` call.
+Dependency traversal visits the stored expressions, including the call.
+
+The [prover](prover/lowering/verify_loops.strat) checks written measures
+even where `RunForever` is permitted. It uses a default measure only
+where termination is required. The prover handles conditional permission
+and proves progress. Ownership checks remain in the ownership pass.
+
 ### Structural operations
 
 [Structural operations](../GUIDE.md) have language-defined semantics
