@@ -1705,8 +1705,7 @@ fn Cents.add(self, other: Cents) -> Cents
 
 test "JSON checks the account invariant" {
   let account = Account(owner: "Ada", balance: 10)
-  let decoded: Result[Account, json.Error] = json.decode(json.encode(account))
-  assert decoded == Ok(own account)
+  assert json.encode(account) is Ok(text) && json.decode[Account](text) == Ok(own account)
   let overdrawn: Result[Account, json.Error] = json.decode("""{"owner": "Ada", "balance": -5}""")
   assert overdrawn.is_err()
 }
