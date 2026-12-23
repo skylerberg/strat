@@ -44,7 +44,7 @@ internal fn Records.arity(self, id: identity.DefinitionId.Type) -> Option[UInt64
 
 internal fn Records.validate(self, value: types.Type, origin: source.NodeId) -> Result[Unit, type_checker.Failure] {
   match value {
-    Primitive(primitive) if !(primitive is Handle) => Ok(Unit)
+    Primitive(_) | Never => Ok(Unit)
     Parameter(_) => Ok(Unit)
     View(inner) => self.validate(inner, origin)
     Tuple(elements) => {
@@ -61,7 +61,7 @@ internal fn Records.validate(self, value: types.Type, origin: source.NodeId) -> 
       }
       self.validate(signature.result, origin)
     }
-    Named((definition, arguments)) => {
+    Named((definition, arguments)) | Variants(applied: (definition, arguments), ..) => {
       if self.arity(definition) != Some(arguments.length()) { return Err(type_checker.Failure.MissingInput) }
       for argument in arguments { self.validate(argument, origin)? }
       Ok(Unit)
@@ -70,10 +70,10 @@ internal fn Records.validate(self, value: types.Type, origin: source.NodeId) -> 
   }
 }
 
-type PendingRecord(
+type PendingType(
   header: core.Header[identity.DefinitionId.Type],
   generics: core.Generics,
-  shape: core.Shape.Record,
+  shape: core.Shape,
 )
 
 internal fn typed_header[Id](id: own Id, header: core.Header[identity.DefinitionId]) -> core.Header[Id] {
@@ -132,9 +132,12 @@ internal fn apply_type(
     TypeParameter(parameter) if parameter is TypeSlot(..) => (types.Type.Parameter(parameter), 0)
     Definition(kind: Type, definition) if definition is Type(_) => {
       if identity.find_builtin_type(definition.stable_key()) is Some(builtin) {
-        let Some(primitive) = builtin.find_primitive() else { return Err(type_checker.Failure.Unsupported(origin: name.id)) }
-        if primitive is Handle { return Err(type_checker.Failure.Unsupported(origin: name.id)) }
-        (types.Type.Primitive(primitive), 0)
+        if builtin is Never {
+          (types.Type.Never, 0)
+        } else {
+          let Some(primitive) = builtin.find_primitive() else { return Err(type_checker.Failure.Unsupported(origin: name.id)) }
+          (types.Type.Primitive(primitive), 0)
+        }
       } else {
         let Some(count) = arity(definition) else { return Err(type_checker.Failure.MissingInput) }
         (types.Type.Named(types.AppliedType(definition, own arguments)), count)
@@ -201,24 +204,64 @@ internal fn check_annotation(
   }
 }
 
-fn prepare_record(
+fn prepare_type(
   id: identity.DefinitionId.Type,
   header: core.Header[identity.DefinitionId],
   definition: syntax.Node[syntax.Definition],
   resolved: resolve.Resolved,
   arity: fn(identity.DefinitionId.Type) -> Option[UInt64],
-) -> Result[PendingRecord, type_checker.Failure] {
-  let TypeDefinition(generics: written, body: Fields(is_tuple, fields: entries), clauses, ..) = definition.syntax else {
+) -> Result[PendingType, type_checker.Failure] {
+  let TypeDefinition(generics: written, body, clauses, ..) = definition.syntax else {
     return Err(type_checker.Failure.Unsupported(origin: definition.id))
   }
   if !clauses.is_empty() { return Err(type_checker.Failure.Unsupported(origin: definition.id)) }
   let generics = check_generics(id, resolved, written)?
   let owner = self_type(id, generics)?
+  let shape = match body {
+    Fields(is_tuple, fields: entries) => {
+      let fields = prepare_fields(entries, owner, arity, resolved)?
+      let kind = if is_tuple { core.RecordKind.Tuple } else { core.RecordKind.Plain }
+      core.Shape.Record(kind, own fields)
+    }
+    Variants(variants: entries) => {
+      var variants: List[core.Variant] = []
+      var names: Set[String] = []
+      for entry in entries
+        invariant variants.length() == visited.length()
+      {
+        let name = entry.syntax.name
+        if !entry.syntax.invariants.is_empty() { return Err(type_checker.Failure.Unsupported(origin: entry.id)) }
+        if !mut names.insert_new(copy name.syntax.text) {
+          return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.DuplicateMember(
+            origin: name.id, member_kind: interface.MemberKind.VariantMember, name: copy name.syntax.text,
+          )))
+        }
+        let fields = match entry.syntax.fields {
+          Some(fields) => Some(prepare_fields(fields, owner, arity, resolved)?)
+          None => None
+        }
+        mut variants.push(core.Variant(
+          name: copy name.syntax.text, origin: core.Origin.Written(node: name.id),
+          own fields, is_indirect: entry.syntax.is_indirect,
+        ))
+      }
+      core.Shape.Sum(own variants)
+    }
+    Refinement(base) => core.Shape.Refinement(base: check_annotation(arity, resolved, Some(owner), base)?)
+  }
+  Ok(PendingType(header: typed_header(id, header), own generics, own shape))
+}
+
+fn prepare_fields(
+  entries: List[syntax.Node[syntax.Field]],
+  owner: types.Type,
+  arity: fn(identity.DefinitionId.Type) -> Option[UInt64],
+  resolved: resolve.Resolved,
+) -> Result[List[core.Field], type_checker.Failure] {
   var fields: List[core.Field] = []
   var names: Set[String] = []
   for entry in entries {
     let name = entry.syntax.name
-    if entry.syntax.is_proof { return Err(type_checker.Failure.Unsupported(origin: entry.id)) }
     if names.contains(name.syntax.text) {
       return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.DuplicateMember(
         origin: name.id, member_kind: interface.MemberKind.FieldMember, name: copy name.syntax.text,
@@ -227,15 +270,23 @@ fn prepare_record(
     mut names.insert(copy name.syntax.text)
     let type = check_annotation(arity, resolved, Some(owner), entry.syntax.type)?
     mut fields.push(core.Field(
-      name: copy name.syntax.text, origin: core.Origin.Written(node: name.id), own type, is_proof: false,
+      name: copy name.syntax.text, origin: core.Origin.Written(node: name.id), own type, is_proof: entry.syntax.is_proof,
     ))
   }
-  let kind = if is_tuple { core.RecordKind.Tuple } else { core.RecordKind.Plain }
-  Ok(PendingRecord(
-    header: typed_header(id, header),
-    own generics,
-    shape: core.Shape.Record(kind, own fields),
-  ))
+  Ok(own fields)
+}
+
+fn inline_dependencies(shape: core.Shape) -> List[identity.DefinitionId.Type] {
+  let Sum(variants) = shape else { return type_properties.list_field_type_definitions(shape) }
+  var dependencies: List[identity.DefinitionId.Type] = []
+  for variant in variants {
+    if !variant.is_indirect && variant.fields is Some(fields) {
+      for field in fields {
+        if !field.is_proof { type_properties.collect_mentioned_definitions(field.type, mut dependencies) }
+      }
+    }
+  }
+  own dependencies
 }
 
 internal fn prepare_types(
@@ -253,14 +304,14 @@ internal fn prepare_types(
     if declaration.header.id != id { return None }
     Some(declaration.generics.parameters.length())
   }
-  var prepared: Map[identity.DefinitionId.Type, PendingRecord] = [:]
+  var prepared: Map[identity.DefinitionId.Type, PendingType] = [:]
   var ids: List[identity.DefinitionId.Type] = []
   var errors: List[type_checker.CheckFailure] = []
   for id in pending {
     if !(id is Type(_)) { continue }
     let outcome = match declarations.find_declaration(id), files.find_definition(id), resolutions.find(id) {
       Some(declaration), Some(definition), Some(resolution) =>
-        prepare_record(id, declaration.header, definition, resolution.resolved, arity)
+        prepare_type(id, declaration.header, definition, resolution.resolved, arity)
       _, _, _ => Err(type_checker.Failure.MissingInput)
     }
     match own outcome {
@@ -273,7 +324,7 @@ internal fn prepare_types(
   }
   if !errors.is_empty() { return Err(own errors) }
   let successors = fn(id: identity.DefinitionId.Type) {
-    type_properties.list_field_type_definitions(prepared[id].shape).filter(fn(target) { prepared.contains(target) })
+    inline_dependencies(prepared[id].shape).filter(fn(target) { prepared.contains(target) })
   }
   for component in graph.strongly_connected_components(ids, successors) {
     let id = component[0]
