@@ -775,22 +775,20 @@ recheck every affected implementation.
 
 ### Explicit holes
 
-The [language](../GUIDE.md) permits an explicit `todo`. The current
-[checker](type_checker/infer.strat) also uses `Type.Hole` for missing
-inference hints and error recovery. Only a source hole can justify
-missing information in a successfully checked definition.
+An expression `todo` requires an expected type. A binding annotation,
+a declared return type or a known parameter type can supply it. In
+`let n: UInt8 = todo`, store a `Todo` expression of type `UInt8` with
+its source origin so tooling can report the goal.
 
-- In `let n: UInt8 = todo`, the expression has type `UInt8`. Keep the
-  `todo` and its origin so tooling can report the goal.
-- In `var x = todo` followed by `x.field`, the [existing language tests](../integration-tests/inference/holes/hole_operations_check.strat)
-  allow the field access. The frontend cannot select a field without a
-  receiver type. Preserve the dependency on the explicit hole. A consumer
-  must be able to distinguish this case from a resolved field access.
-- An unsolved inference variable with no source hole is an inference
-  failure. Return diagnostics and publish no successful Core definition.
+Reject `var x = todo` at the initializer. Later uses cannot determine
+a local's type. Report the missing type at the hole and keep checking
+independent expressions for errors. Publish no successful Core definition
+with an unresolved type or operation. Inference variables and error
+recovery stay in the checker.
 
-Should an operation whose target depends on a source hole keep its
-original operands and a reference to that hole? Dropping the operands
-could lose effects, references and diagnostics. A test should change a
-known dependency in an argument of such a call and compare incremental
-checking with a clean check.
+The [untyped operations test](../integration-tests/inference/holes/hole_operations_check.strat)
+currently accepts this initializer. Cover the rejection directly and
+retain tests of operations on typed holes. In the
+[literal regression test](../integration-tests/codegen/feature/a_literal_joined_with_an_unreached_todo_keeps_its_integer_type.strat),
+use `same(n, todo)` so the first argument supplies the expected type.
+Keep the check that the other branch returns the original integer.
