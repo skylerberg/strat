@@ -1,10 +1,14 @@
 use core
+use core.walk
 use core.identity
 use core.types
 use diagnostics.type_display
 use prover.encoding
 use prover.lowering
 use prover.quantification
+use prover.lowering.recursion as recursion_module
+use standard_library.well_known
+use support.language
 use type_properties
 
 internal type TypeScope(
@@ -15,6 +19,64 @@ internal type TypeScope(
 )
 
 internal type InheritedOperation(method: identity.DefinitionId.Operation, substitution: List[types.Argument])
+
+internal type AllowedCapabilities(capabilities: Set[types.Capability], excluded: Option[types.Capability])
+
+internal fn AllowedCapabilities.none() -> AllowedCapabilities
+  ensures !result.permits_panic()
+  cost time O(1)
+{
+  AllowedCapabilities(capabilities: Set.with_capacity(0), excluded: None)
+}
+
+internal fn AllowedCapabilities.from_uses(uses: types.CapabilitySet) -> AllowedCapabilities {
+  var capabilities: Set[types.Capability] = Set.with_capacity(uses.members.length())
+  for item in uses.members {
+    mut capabilities.insert(copy item.capability)
+  }
+  AllowedCapabilities(capabilities: own capabilities, excluded: None)
+}
+
+internal fn AllowedCapabilities.permits(self, capability: types.Capability) -> Bool
+  ensures result == self.capabilities.contains(capability)
+{
+  self.capabilities.contains(capability)
+}
+
+internal fn AllowedCapabilities.permits_panic(self) -> Bool
+  ensures result == self.permits(types.Capability.Builtin(language.BuiltinCapability.Panic))
+{
+  self.permits(types.Capability.Builtin(language.BuiltinCapability.Panic))
+}
+
+internal fn AllowedCapabilities.without(self, capability: types.Capability) -> AllowedCapabilities
+  ensures !result.permits(capability)
+{
+  var remaining = copy self.capabilities
+  mut remaining.remove(capability)
+  AllowedCapabilities(capabilities: own remaining, excluded: Some(copy capability))
+}
+
+internal fn AllowedCapabilities.with_added(self, capability: types.Capability) -> AllowedCapabilities
+  ensures result.permits(capability)
+{
+  var expanded = copy self.capabilities
+  mut expanded.insert(copy capability)
+  AllowedCapabilities(capabilities: own expanded, excluded: copy self.excluded)
+}
+
+internal fn make_clause_scope(
+  scope: TypeScope,
+  clause_source: identity.DefinitionId,
+  clause_substitution: List[types.Argument],
+) -> TypeScope {
+  TypeScope(
+    home: scope.home,
+    source: clause_source,
+    substitution: copy clause_substitution,
+    bounds: copy scope.bounds,
+  )
+}
 
 internal type CallContracts(
   callee: identity.DefinitionId,
@@ -59,7 +121,7 @@ internal fn needs_termination_verdict(
 }
 
 internal fn is_definition_aborting(
-  recursion: lowering.RecursionAnalysis,
+  recursion: recursion_module.RecursionAnalysis,
   definition_id: identity.DefinitionId,
 ) -> Bool
   cost time O(1)
@@ -81,9 +143,27 @@ fn uses_unconditional_abort_or_diverge(uses_set: types.CapabilitySet) -> Bool {
   })
 }
 
+internal fn has_effectful_capability(capabilities: types.CapabilitySet) -> Bool {
+  capabilities.members.any(fn(use_item) {
+    !(use_item.capability is Builtin(Panic) | Builtin(RunForever))
+  })
+}
+
+internal fn is_pure_function_value(function_type: types.FunctionType) -> Bool {
+  !function_type.parameters.any(fn(param) { param.mode is Mut })
+    && !function_type.effects.modifies_captures
+    && !has_effectful_capability(function_type.effects.uses)
+}
+
+internal fn call_writes(modes: List[language.Mode], operands: List[encoding.TypedTerm]) -> Bool {
+  modes.any(fn(mode) { mode is Mut }) || operands.any(fn(operand) {
+    types.erase_views(operand.value_type) is Function(ft) && ft.effects.modifies_captures
+  })
+}
+
 internal fn may_emit_callee_axiom_ignoring_recursion(
   declaration_table: core.Program,
-  recursion: lowering.RecursionAnalysis,
+  recursion: recursion_module.RecursionAnalysis,
   callee: identity.DefinitionId,
   uses_set: types.CapabilitySet,
 ) -> Bool {
@@ -94,7 +174,7 @@ internal fn may_emit_callee_axiom_ignoring_recursion(
 
 internal fn may_emit_callee_axiom(
   declaration_table: core.Program,
-  recursion: lowering.RecursionAnalysis,
+  recursion: recursion_module.RecursionAnalysis,
   home: identity.DefinitionId,
   callee: identity.DefinitionId,
   uses_set: types.CapabilitySet,
@@ -164,4 +244,58 @@ internal fn resolve_record_update_path(
     Some(resolved_path) => own resolved_path.steps
     None => Panic.crash("Prover: invalid record update path on `${type_display.show_unnamed(target_type)}`")
   }
+}
+
+internal type BlockFeatures(loop_costs: Bool, reflects: Bool, refinements: Map[identity.GenericParameter, List[types.Type]])
+
+fn reflection_refinement(
+  shape: types.ReflectionShape,
+  parameters: List[identity.GenericParameter.ReflectionSlot],
+) -> Option[types.Type] {
+  match shape {
+    Primitive(primitive) => Some(types.Type.Primitive(primitive))
+    String => Some(types.string_type())
+    List | Option | Set | Map => {
+      let item = match shape {
+        List => well_known.Item.List
+        Option => well_known.Item.Option
+        Set => well_known.Item.Set
+        _ => well_known.Item.Map
+      }
+      Some(
+        types.Type.Named(
+          types.AppliedType(
+            definition: identity.DefinitionId.Type(identity.make_well_known_key(item)),
+            arguments: parameters.map(fn(parameter) { types.Type.Parameter(parameter) }),
+          ),
+        ),
+      )
+    }
+    Record | Sum | Refinement | Tuple | Array | Other => None
+  }
+}
+
+internal fn block_features(block: core.Block) -> BlockFeatures {
+  var features = BlockFeatures(loop_costs: false, reflects: false, refinements: [:])
+  walk.walk_block(walk.Reach.Everything, fn(node) modifies features {
+    match node {
+      Statement(statement) if statement.kind is While(clauses, ..) | For(clauses, ..)
+        && clauses.any(fn(clause) { clause is Cost(_) }) => features.loop_costs = true
+      Expression(expression) if expression.kind is Reflect(subject, arms) => {
+        features.reflects = true
+        if subject is Parameter(parameter) {
+          let cases = mut features.refinements.get_or_insert(parameter, default: [])
+          for arm in arms {
+            if arm.shape is Some(shape) && reflection_refinement(shape, arm.parameters) is Some(refinement)
+              && !cases.contains(refinement)
+            {
+              mut cases.push(copy refinement)
+            }
+          }
+        }
+      }
+      _ => {}
+    }
+  }, block)
+  own features
 }

@@ -42,6 +42,7 @@ with diagnostics.
 8. [Lambdas and Function Types](#8-lambdas-and-function-types)
 9. [Concurrency](#9-concurrency)
 10. [Proof Engineering and Cost Bounds](#10-proof-engineering-and-cost-bounds)
+11. [Calling C](#11-calling-c)
 
 Appendix: [The strat Command](#appendix-the-strat-command).
 
@@ -1005,7 +1006,9 @@ checking because `power` could be `0`.
   `RunForever` receives no real OS capabilities and is cached until code it
   reaches changes. A test naming any other capability (`test "..." uses Clock`)
   is *external*: it receives the real capability and is never cached.
-- **Commands:** `strat test [PATH...]`, `--match TEXT`, `--release`.
+- **Commands:** `strat test [PATH...]`, `--match TEXT`, `--release`, `--verbose`.
+  The report counts the passing tests and details each failing test.
+  `--verbose` (`-v`) also lists the passing tests with their times.
   Default per-test time limit is 10 seconds (configurable under `[test]`).
 - **`todo`** stands for an expression whose type the context supplies.
   A function signature gives `fn read() -> Int64 { todo }` its result type.
@@ -1705,8 +1708,7 @@ fn Cents.add(self, other: Cents) -> Cents
 
 test "JSON checks the account invariant" {
   let account = Account(owner: "Ada", balance: 10)
-  let decoded: Result[Account, json.Error] = json.decode(json.encode(account))
-  assert decoded == Ok(own account)
+  assert json.encode(account) is Ok(text) && json.decode[Account](text) == Ok(own account)
   let overdrawn: Result[Account, json.Error] = json.decode("""{"owner": "Ada", "balance": -5}""")
   assert overdrawn.is_err()
 }
@@ -2274,13 +2276,134 @@ test "theorems, bit_vector, and evaluation" {
 }
 ```
 
+## 11. Calling C
+
+A foreign declaration gives a C declaration a Strat signature. Use one for a
+system or a device that Strat code cannot reach. Prefer Strat for everything
+else: nothing proves C, and one wrong pointer can corrupt the whole program.
+
+### Foreign functions and constants
+
+`from` names the header that declares the C function. A quoted name after `=`
+gives the C name when it differs from the Strat name:
+
+```text
+foreign fn cbrt(x: Float64) -> Float64 from "math.h"
+  cost time O(1)
+
+foreign fn absolute(value: Int32) -> Int32 = "abs" from "stdlib.h"
+
+foreign let row: Int32 = "SQLITE_ROW" from "sqlite3.h"
+```
+
+A foreign constant is read like any other constant. Constant evaluation does
+not know its value, so it is no pattern and no part of another constant.
+
+The scheduler lets other tasks run while a foreign function blocks. Write
+`foreign nonblocking fn` for a short function that never waits, which saves
+the cost of telling the scheduler.
+
+A foreign function without `from` is defined in the module's *companion*, the
+C file beside it. The companion of `sound/device.strat` is `sound/device.c`.
+It includes the declarations that Strat generates from the signatures, so the
+C compiler rejects a definition that disagrees with its signature:
+
+```text
+foreign fn count_byte(bytes: List[UInt8], byte: UInt8) -> UInt64
+  ensures result <= bytes.length()
+```
+
+```c
+#include "device.strat.h"
+
+uint64_t count_byte(strat_uint8_list bytes, uint8_t byte) {
+  uint64_t count = 0;
+  for (uint64_t index = 0; index < bytes.length; index++) {
+    if (bytes.data[index] == byte) count++;
+  }
+  return count;
+}
+```
+
+Use a companion for macros, structs, variadic functions, declarations that
+only one operating system has, and `errno`, which C must read before it
+returns.
+
+| Strat | In a companion | From a header |
+|---|---|---|
+| A number or `Bool` | The C type of the same width, `bool` | The same |
+| `mut` number | A pointer | The same |
+| `List` of numbers | `strat_uint8_list`, with `data` and `length` | A pointer to the elements |
+| `mut List` of numbers | A pointer to a `strat_uint8_buffer`, whose elements C may change and whose `length` C may set up to `capacity` | A pointer to the elements |
+| A function of numbers | A struct such as `strat_callback_int32_int32`, called as `f.call(f.context, x)` | |
+| Foreign type | Its C type | The same |
+| Result `Option` of a foreign type | Its C type, where `NULL` or a negative integer is `None` | The same |
+
+Callers prove `requires`. The compiler trusts `ensures`, `modifies`, `cost`,
+and `uses`, so a wrong clause can make a false proof. C must not keep a
+pointer that it receives after it returns, except a function that captures
+nothing.
+
+### Foreign types
+
+A foreign type is a pointer to a quoted C type, or an `Int32` or `Int64` that
+names a resource. `released by` names the C function that receives the value
+when Strat drops it:
+
+```text
+foreign type Statement: "sqlite3_stmt" from "sqlite3.h"
+  released by "sqlite3_finalize"
+
+foreign type Descriptor: Int32 from "unistd.h"
+  released by "close"
+
+foreign fn sqlite3_step(statement: mut Statement) -> Int32 from "sqlite3.h"
+```
+
+Only C creates a foreign value, and no code can copy one. Pass it as `mut` to
+a function that may change the state behind it, and as `own` to transfer it to
+C without a release. A function that receives it for reading claims that it
+changes nothing, that several tasks may call it at once, and that its result
+stays the same until a call receives the same value as `mut`. The prover
+relies on that claim. A value does not keep another one alive.
+When C requires one resource to outlive a second, store both in one opaque
+type and declare the dependent field first.
+
+### Effects, manifests, and tests
+
+A foreign function that reaches outside its arguments declares
+`uses capabilities.System`, after `use standard.capabilities`. Nothing can
+fake `System`, so wrap it in a capability that tests can provide, and
+implement that capability in `main`. A foreign function without `System`
+claims that its result depends on its arguments alone. C receives no other
+capability, so a foreign function uses only `System`, `Panic`, and
+`RunForever`.
+
+A package that contains foreign code lists the headers that it uses, each
+with the libraries to link. The project approves each such package except
+the one at its own root:
+
+```toml
+[foreign]
+"math.h" = ["m"]
+"sqlite3.h" = ["sqlite3"]
+```
+
+```toml
+[project]
+foreign = ["acme.sqlite"]
+```
+
+Every command compiles the foreign code of the packages that it checks. A
+change to a header or a companion runs the tests that reach its module again.
+
 ## Appendix: The strat Command
 
 | Command | Effect |
 |---|---|
 | `strat new NAME` | Create package `NAME` in a new directory |
 | `strat check [FILE]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
-| `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`) |
+| `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`, `--verbose`) |
 | `strat run [--release] [FILE] [ARG...]` | Build and run (use `--` before args starting with `-` or ending in `.strat`) |
 | `strat build [-o PATH] [--dev] [FILE]` | Release build; rejects reachable `todo` or `echo` |
 | `strat install [DIRECTORY \| FILE]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |

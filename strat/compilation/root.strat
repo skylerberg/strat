@@ -1,6 +1,7 @@
 use codegen.backend
 use codegen.c_compiler
 use codegen.emit_c
+use codegen.foreign_code
 use codegen.lowered
 use codegen.monomorphic
 use codegen.optimization
@@ -11,6 +12,7 @@ use support.diagnostic
 use compilation.codegen_database
 use compilation.evaluation_pass
 use compilation.exhaustiveness
+use compilation.foreign_pass
 use compilation.instantiation_database
 use compilation.mir_database
 use compilation.ownership_pass
@@ -35,9 +37,9 @@ use standard.files
 use standard.graph
 use standard.ordering
 use standard.sqlite
-use standard_library.libc
 use standard_library.intrinsic
 use standard_library.well_known
+use support.platform
 use support.profile
 use support.x86_64_level
 use type_properties
@@ -137,6 +139,7 @@ public type CodegenDatabaseStats(
 
 public type DatabaseTestsOutcome =
   | RanTestsInDatabase(records: List[backend.TestRecord], stats: CodegenDatabaseStats)
+  | TestForeignRejected(reported: List[workspace.Reported])
   | TestBackendFailed(message: String)
   | TestStoreError(error: sqlite.Error)
 
@@ -161,7 +164,6 @@ public fn load_run_closure(
   file_table: mut locations.SourceMap,
   mir_table: own mir.MirTable,
   evaluations: mut Evaluations,
-  system: libc.System,
   store: mut database.Store,
   session: workspace.DatabaseSession,
   entries: List[identity.DefinitionId],
@@ -173,7 +175,6 @@ public fn load_run_closure(
   mut seeds.append_items(entries)
   let definitions = prepare_inputs(mut store, session, mut core_definitions, seeds, compiled: [])?
   let roots = lowering.list_run_roots(core_definitions, entries, includes_tests)
-  if evaluations.system != system { evaluations = Evaluations.empty(system) }
   mut evaluations.load_constants(mut store, session, core_definitions, fresh: [])?
   workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, definitions)?
   var closure = expand_code(core_definitions, own mir_table, mut evaluations, roots, known: [])
@@ -228,7 +229,7 @@ public type StoredCode(
 public fn load_stored_code(
   store: mut database.Store,
   session: workspace.DatabaseSession,
-  system: libc.System,
+  system: platform.System,
   core_definitions: core.Program,
   closure: mut RunClosure,
   build_profile: profile.Profile,
@@ -240,7 +241,7 @@ public fn load_stored_code(
   let reachable = closure.definitions
   let todo_constants = closure.todo_constants
   report_progress(workspace.Progress.Activity(text: "loading lowered code"))
-  let target_fingerprint = binary.encode(codegen_database.LoweredTargetFingerprint(system, x86_64))
+  let target_fingerprint = binary.encode(codegen_database.LoweredTargetFingerprint(x86_64))
 
   let stamps = mut store.declaration_stamps(session.active_package_ids, reachable)?
   var loaded_items: Set[lowered.Item] = Set.with_capacity(256)
@@ -414,6 +415,8 @@ public fn run_tests(
   mir_table: own mir.MirTable,
   evaluations: own Evaluations,
   compiler: c_compiler.Compiler,
+  foreign_units: List[foreign_code.ForeignUnit],
+  remaining_foreign: foreign_pass.Declarations,
   build_profile: profile.Profile,
   program_path: files.Path,
   time_limit_ms: UInt64,
@@ -449,10 +452,21 @@ public fn run_tests(
     var run_evaluations = own evaluations
     var closure = match load_run_closure(
       mut core_definitions, mut file_table,
-      own mir_table, mut run_evaluations, compiler.system, mut store, session, pending, includes_tests: true,
+      own mir_table, mut run_evaluations, mut store, session, pending, includes_tests: true,
     ) {
       Ok(definitions) => own definitions
       Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
+    }
+    var compiled_foreign = copy foreign_units
+    let reached_foreign = remaining_foreign.reached(closure.definitions)
+    if !reached_foreign.is_empty() {
+      report_progress(workspace.Progress.Activity(text: "compiling foreign code"))
+      match foreign_pass.compile(mut store, session, mut file_table, compiler, build_profile, reached_foreign) {
+        Ok(units) => mut compiled_foreign.append(own units)
+        Err(Rejected(reported)) => return DatabaseTestsOutcome.TestForeignRejected(own reported)
+        Err(Store(error)) => return DatabaseTestsOutcome.TestStoreError(own error)
+      }
+      report_progress(workspace.Progress.StageEnded)
     }
     let stored = match load_stored_code(
       mut store, session, compiler.system, core_definitions, mut closure, build_profile,
@@ -473,6 +487,7 @@ public fn run_tests(
       mut lowerer,
       fn(site) { Some(resolve_position(file_table, site)) },
       compiler,
+      compiled_foreign,
       build_profile,
       time_limit_ms,
       pending,
@@ -539,13 +554,10 @@ public fn run_tests(
   )
 }
 
-public type Evaluations(
-  system: libc.System,
-  outcomes: Map[prover.Evaluation, evaluator.Evaluation],
-)
+public type Evaluations(outcomes: Map[prover.Evaluation, evaluator.Evaluation])
 
-public fn Evaluations.empty(system: libc.System) -> Evaluations {
-  Evaluations(system, outcomes: [:])
+public fn Evaluations.empty() -> Evaluations {
+  Evaluations(outcomes: [:])
 }
 
 public fn Evaluations.list_definitions(self) -> List[identity.DefinitionId] {
@@ -572,7 +584,7 @@ fn Evaluations.encode_by_owner(
   var encoded: Map[identity.DefinitionId, List[UInt8]] = [:]
   for definition in definitions {
     if mut by_owner.take(definition) is Some(entries) {
-      mut encoded.insert(definition, binary.encode(evaluation_pass.StoredEvaluations(system: self.system, own entries)))
+      mut encoded.insert(definition, binary.encode(evaluation_pass.StoredEvaluations(own entries)))
     }
   }
   own encoded
@@ -591,7 +603,6 @@ public fn Evaluations.load(
     let Ok(stored) = binary.decode[evaluation_pass.StoredEvaluations](row.blob) else {
       return Err(database.corrupt_row_error("Invalid stored evaluations for ${row.definition_id.stable_key().to_string()}"))
     }
-    if stored.system != self.system { continue }
     for entry in own stored.entries {
       if evaluation_pass.locate_evaluation(entry.evaluation) != row.definition_id
         || restored.contains(entry.evaluation)
@@ -727,7 +738,6 @@ internal fn analyze(
 public fn lower_and_check(
   core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
-  system: libc.System,
   proves: Bool,
   run: Option[RunTarget],
   store: mut database.Store,
@@ -761,7 +771,7 @@ public fn lower_and_check(
     report_progress(workspace.Progress.StageEnded)
     report_progress(workspace.Progress.Step(activity: "checking ownership", completed: 0, total: 0, stored: None))
     report_progress(workspace.Progress.StageEnded)
-    return Ok(Lowered(own mir_table, own ownership_facts, status: Ok(Unit), evaluations: Evaluations.empty(system)))
+    return Ok(Lowered(own mir_table, own ownership_facts, status: Ok(Unit), evaluations: Evaluations.empty()))
   }
 
   let analysis_roots = mut store.declared_ids(session.active_package_ids, list_analysis_roots())?
@@ -776,10 +786,10 @@ public fn lower_and_check(
     mut store, session, mut core_definitions, mut file_table,
     instantiations, report_progress,
   )? is Some(diagnostics) {
-    return Ok(Lowered(own mir_table, own ownership_facts, status: Err(own diagnostics), evaluations: Evaluations.empty(system)))
+    return Ok(Lowered(own mir_table, own ownership_facts, status: Err(own diagnostics), evaluations: Evaluations.empty()))
   }
 
-  var evaluations = Evaluations.empty(system)
+  var evaluations = Evaluations.empty()
   mut evaluations.load_constants(mut store, session, core_definitions, Set.from_elements(copy unchecked_ids))?
   let failed, reported, evaluation_dependencies = analyze(
     core_definitions, unchecked_ids, mut mir_table, mut ownership_facts, mut evaluations, report_progress,

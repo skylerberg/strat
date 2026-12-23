@@ -1,6 +1,7 @@
 use codegen.abi
 use codegen.c_compiler
 use codegen.emit_c
+use codegen.foreign_code
 use codegen.ground
 use codegen.lowered
 use codegen.lowering
@@ -13,6 +14,7 @@ use core.constant_value
 use core.identity
 use mir.mir
 use standard.binary
+use standard.collections
 use standard.files
 use standard.graph
 use standard.numbers.integers
@@ -20,10 +22,10 @@ use standard.ordering
 use standard.processes
 use standard.specification
 use standard.tasks
-use standard_library.libc
 use support.format
 use support.language
 use support.path
+use support.platform
 use support.profile
 
 type Start =
@@ -72,7 +74,6 @@ type Executable(roots: List[lowered.Item], items: Set[lowered.Item])
 public opaque type LinkedProgram(main: identity.DefinitionId, root: lowered.Item, executable: Executable)
 
 public type Lowerer(
-  system: libc.System,
   lowering_context: lowering.LoweringContext,
   wrappers: view optimization.Wrappers,
   constants: view Map[identity.DefinitionId, Constant],
@@ -84,14 +85,13 @@ public type Lowerer(
   invariant reused_count <= lowered_items.length()
 
 public fn Lowerer.create(
-  system: libc.System,
+  system: platform.System,
   core_definitions: view core.Program,
   mir_table: view mir.CheckedTable,
   wrappers: view optimization.Wrappers,
   constants: view Map[identity.DefinitionId, Constant],
   stored: own Map[lowered.Item, emit_c.Fragment],
 ) -> Lowerer
-  ensures result.system == system
 {
   let lowering_context = lowering.LoweringContext(
     core_definitions,
@@ -99,7 +99,6 @@ public fn Lowerer.create(
     dispatch: abi.Dispatch.create(core_definitions),
   )
   Lowerer(
-    system,
     lowering_context: own lowering_context,
     wrappers,
     constants,
@@ -153,7 +152,6 @@ fn Lowerer.ensure_lowered(
   report_progress: (fn(Progress) uses generic Granted),
 ) -> Result[Unit, String]
   uses Panic, RunForever, generic Granted
-  ensures self.system == old(self.system)
 {
   if self.lowered_items.contains(item) {
     return Ok(Unit)
@@ -165,7 +163,6 @@ fn Lowerer.ensure_lowered(
   }
   let context = self.lowering_context
   var layout_env = memory_layout.LayoutEnvironment.from_cache(
-    self.system,
     own self.layout_cache,
     compute_shape: fn(shape_type) {
       monomorphic.compute_shape(context.core_definitions, shape_type)
@@ -184,7 +181,6 @@ fn Lowerer.link(
   report_progress: (fn(Progress) uses generic Granted),
 ) -> Result[Executable, String]
   uses Panic, RunForever, generic Granted
-  ensures self.system == old(self.system)
 {
   report_progress(Progress.Generating(Phase.Lowering))
   var entry_points = own roots
@@ -193,7 +189,6 @@ fn Lowerer.link(
   var items: Set[lowered.Item] = []
   var queue = copy entry_points
   while mut queue.try_pop() is Some(item)
-    invariant self.system == old(self.system)
   {
     if mut items.insert_new(copy item) {
       mut self.ensure_lowered(item, report_progress)?
@@ -251,7 +246,7 @@ fn unit_batch_group(declaration_table: core.Program, item: lowered.Item) -> Stri
 fn render_unit_batches(
   core_definitions: core.Program,
   resolve_position: (fn(lowered.Site) -> Option[lowered.Position] uses Panic),
-  system: libc.System,
+  system: platform.System,
   build_profile: profile.Profile,
   site_table: emit_c.SiteTable,
   plan: BatchPlan,
@@ -280,7 +275,6 @@ fn render_unit_batches(
     {
       concurrent for _ in worker_slots {
         var local_layout_env = memory_layout.LayoutEnvironment.create(
-          system,
           compute_shape: fn(shape_type) {
             monomorphic.compute_shape(core_definitions, shape_type)
           },
@@ -353,10 +347,28 @@ fn render_unit_batches(
   jobs
 }
 
+fn select_reached_units(foreign_units: List[foreign_code.ForeignUnit], fragments: List[emit_c.Fragment]) -> List[foreign_code.ForeignUnit]
+  uses Panic
+{
+  var reached: Set[path.ModulePath] = []
+  for fragment in fragments {
+    if fragment.links() is CodeOrData(foreign_functions, ..) {
+      for function in foreign_functions { mut reached.insert(copy function.module_path) }
+    }
+  }
+  reached.map(fn(module_path) {
+    match foreign_units.find(fn(unit) { unit.module_path == module_path }) {
+      Some(unit) => copy unit
+      None => Panic.crash("Backend: the foreign code of ${module_path.to_string()} was not compiled")
+    }
+  })
+}
+
 fn build_executable(
   lowerer: Lowerer,
   resolve_position: (fn(lowered.Site) -> Option[lowered.Position] uses Panic),
   compiler: c_compiler.Compiler,
+  foreign_units: List[foreign_code.ForeignUnit],
   build_profile: profile.Profile,
   executable: own Executable,
   start: Start,
@@ -364,7 +376,6 @@ fn build_executable(
   dsym_bundle: Option[files.Path],
   report_progress: (fn(Progress) -> Unit uses generic Granted),
 ) -> Result[Unit, String]
-  requires lowerer.system == compiler.system
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
   report_progress(Progress.Generating(Phase.Emitting))
@@ -424,13 +435,12 @@ fn build_executable(
     ),
   )
 
-  let object_paths = c_compiler.compile_objects(
+  var object_paths = c_compiler.compile_objects(
     compiler,
     build_profile,
     compile_jobs,
     render_shared_header: fn() {
       var types_layout_env = memory_layout.LayoutEnvironment.create(
-        compiler.system,
         compute_shape: fn(shape_type) {
           monomorphic.compute_shape(lowerer.lowering_context.core_definitions, shape_type)
         },
@@ -453,15 +463,17 @@ fn build_executable(
     },
   )?
 
-  var libraries: List[String] = []
+  var linked_libraries: collections.Interner[String] = collections.Interner.with_capacity(4)
+  for unit in select_reached_units(foreign_units, plan.fragments) {
+    mut object_paths.append_items(unit.objects)
+    for library in unit.libraries { let _ = mut linked_libraries.intern(copy library) }
+  }
   for fragment in plan.fragments {
-    if fragment.links() is CodeOrData(libraries: linked, ..) {
-      for library in linked {
-        let flag = "-l${library}"
-        if !libraries.contains(flag) { mut libraries.push(copy flag) }
-      }
+    if fragment.links() is CodeOrData(libraries: listed, ..) {
+      for library in listed { let _ = mut linked_libraries.intern(copy library) }
     }
   }
+  let libraries = (own linked_libraries).to_list().map(fn(library) { "-l${library}" })
   report_progress(Progress.Linking(objects: object_paths.length()))
   match dsym_bundle {
     None => c_compiler.link_objects(compiler, build_profile, object_paths, output, libraries: libraries)
@@ -480,14 +492,13 @@ fn build_test_program(
   lowerer: mut Lowerer,
   resolve_position: (fn(lowered.Site) -> Option[lowered.Position] uses Panic),
   compiler: c_compiler.Compiler,
+  foreign_units: List[foreign_code.ForeignUnit],
   build_profile: profile.Profile,
   time_limit_ms: UInt64,
   tests: List[identity.DefinitionId],
   output: files.Path,
   report_progress: (fn(Progress) -> Unit uses generic Granted),
 ) -> Result[Unit, String]
-  requires lowerer.system == compiler.system
-  ensures lowerer.system == old(lowerer.system)
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
   let runner_item = lowering.test_runner_item()
@@ -533,6 +544,7 @@ fn build_test_program(
     lowerer,
     resolve_position,
     compiler,
+    foreign_units,
     build_profile,
     own executable,
     start,
@@ -548,7 +560,6 @@ public fn Lowerer.link_program(
   report_progress: (fn(Progress) uses generic Granted),
 ) -> Result[LinkedProgram, String]
   uses Panic, RunForever, generic Granted
-  ensures self.system == old(self.system)
 {
   let root = lowering.make_root(self.lowering_context.core_definitions, main)
   let executable = mut self.link([copy root], report_progress)?
@@ -559,13 +570,13 @@ public fn build_program(
   lowerer: Lowerer,
   resolve_position: (fn(lowered.Site) -> Option[lowered.Position] uses Panic),
   compiler: c_compiler.Compiler,
+  foreign_units: List[foreign_code.ForeignUnit],
   build_profile: profile.Profile,
   program: own LinkedProgram,
   output: files.Path,
   is_kept: Bool,
   report_progress: (fn(Progress) -> Unit uses generic Granted),
 ) -> Result[Unit, String]
-  requires lowerer.system == compiler.system
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
   let dsym_bundle = if build_profile is Release
@@ -581,6 +592,7 @@ public fn build_program(
     lowerer,
     resolve_position,
     compiler,
+    foreign_units,
     build_profile,
     own program.executable,
     start,
@@ -606,20 +618,20 @@ public fn build_tests_binary(
   lowerer: mut Lowerer,
   resolve_position: (fn(lowered.Site) -> Option[lowered.Position] uses Panic),
   compiler: c_compiler.Compiler,
+  foreign_units: List[foreign_code.ForeignUnit],
   build_profile: profile.Profile,
   time_limit_ms: UInt64,
   tests: List[identity.DefinitionId],
   output: files.Path,
   report_progress: (fn(Progress) -> Unit uses generic Granted),
 ) -> Result[Unit, String]
-  requires lowerer.system == compiler.system
-  ensures lowerer.system == old(lowerer.system)
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
   build_test_program(
     mut lowerer,
     resolve_position,
     compiler,
+    foreign_units,
     build_profile,
     time_limit_ms,
     tests: tests,
@@ -632,15 +644,14 @@ public fn run_tests(
   lowerer: mut Lowerer,
   resolve_position: (fn(lowered.Site) -> Option[lowered.Position] uses Panic),
   compiler: c_compiler.Compiler,
+  foreign_units: List[foreign_code.ForeignUnit],
   build_profile: profile.Profile,
   time_limit_ms: UInt64,
   tests: List[identity.DefinitionId],
   program_path: files.Path,
   report_progress: (fn(Progress) -> Unit uses generic Granted),
 ) -> Result[List[TestRecord], String]
-  requires lowerer.system == compiler.system
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
-  ensures lowerer.system == old(lowerer.system)
   ensures match result {
     Ok(records) => records.length() == tests.length()
     Err(_) => true
@@ -650,6 +661,7 @@ public fn run_tests(
     mut lowerer,
     resolve_position,
     compiler,
+    foreign_units,
     build_profile,
     time_limit_ms,
     tests,
