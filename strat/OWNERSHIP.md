@@ -104,7 +104,7 @@ Task and argument comparisons expand operations into effects on bindings and the
 | Scope end | A binding can be inactive on some paths. Any outstanding move of a borrowed place on any path remains an obligation. |
 | Drop | Drop elaboration runs after ownership. Before elaboration the storage boundary is the MIR death of the local. |
 
-The analysis assumes well-typed MIR, including resolved operand types, complete capture lists, explicit dereferences and correct binding modes. A source language hole is outside this input boundary. Changes to these assumptions require a corresponding change to MIR translation. A proof of local admission does not establish completeness of the translation or of the resource effects supplied for foreign code.
+The analysis assumes well-typed MIR, including resolved operand types, complete capture lists, explicit dereferences and correct binding modes. Changes to these assumptions require a corresponding change to MIR translation. A proof of local admission does not establish completeness of the translation or of the resource effects supplied for foreign code.
 
 ## Evaluation order
 

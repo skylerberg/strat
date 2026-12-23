@@ -1009,6 +1009,8 @@ checking because `power` could be `0`.
   Default per-test time limit is 10 seconds (configurable under `[test]`).
 - **`todo`** acts as a typed hole (expression, body, or type definition) that
   passes `strat check` so you can build top-down or debug a proof temporarily.
+  An expression `todo` takes its type from its context, so `let count = todo`
+  is an error and `let count: Int64 = todo` is not.
   The `hole` lint of `strat-lint` reports each one: a value's type and the
   bindings in scope, or a proof's goal, its `ensures` to prove and its
   `requires` to assume. Tests reaching a `todo` report *incomplete*. A constant
