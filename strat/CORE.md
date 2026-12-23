@@ -144,11 +144,26 @@ temporary root when a borrow needs storage.
 
 ### Indexed assignment
 
-A list element can designate existing storage. A [map assignment](../standard/map.strat)
-can insert an absent key. Should Core distinguish assignment to a place
-from indexed assignment through a selected method? Preserve the receiver,
-key, value and resolved operation in the latter case. Both forms must
-[evaluate the index once before the value](../integration-tests/codegen/feature/an_index_assignment_evaluates_its_index_before_its_value.strat).
+Should Core distinguish writes by collection type or by the operation
+selected for the target? The [collection operations](standard_library/well_known.strat)
+show why the receiver type alone does not determine the write.
+
+| Source | Selected operation |
+|---|---|
+| `items[i] = value` on a list or array | Write to an element place. |
+| `items[i].field = value` on a list | Write to the field of an element place. |
+| `queue[i] = value` on a deque | Obtain a mutable element through `at_mut` and write through it. |
+| `map[key] = value` | Call `assign` to insert or replace. |
+| `map[key] += delta` | Obtain an existing entry through `at_mut`. A missing key can panic. |
+| `bits[i] = flag` on a bit set | Call `assign` to update a bit within bounds. |
+
+Propose `Assign(place, value)` for writes to storage and
+`IndexAssign(receiver, index, value, callee)` for a selected setter.
+An indexed place records how it obtains storage, including a resolved
+`at_mut` where needed. This also covers uses of the same place outside
+assignment. A resolved callee supplies its identity, instantiation and
+effects to consumers. Both forms must [evaluate the index once before
+the value](../integration-tests/codegen/feature/an_index_assignment_evaluates_its_index_before_its_value.strat).
 
 ### Functions
 
