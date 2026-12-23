@@ -203,31 +203,37 @@ void install_hooks(strat_callback_nothing finish, strat_callback_nothing begin, 
 
 bool is_testing(void) { return strat_runtime_is_testing() != 0; }
 
+static strat_callback_nothing worker_body, monitor_body, poller_body;
+
+void install_threads(strat_callback_nothing worker, strat_callback_nothing monitor, strat_callback_nothing event_poller) {
+  if (worker_body.call != NULL) return;
+  worker_body = worker;
+  monitor_body = monitor;
+  poller_body = event_poller;
+}
+
 static void *run_thread(void *argument) {
-  strat_callback_nothing run = *(strat_callback_nothing *)argument;
-  free(argument);
+  const strat_callback_nothing *body = argument;
   sigset_t masked;
   sigfillset(&masked);
   static const int received[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGURG };
   for (size_t index = 0; index < sizeof received / sizeof *received; index++) sigdelset(&masked, received[index]);
   pthread_sigmask(SIG_SETMASK, &masked, NULL);
   strat_runtime_enter_thread();
-  run.call(run.context);
+  body->call(body->context);
   return NULL;
 }
 
-bool start_thread(strat_callback_nothing run) {
-  strat_callback_nothing *argument = malloc(sizeof *argument);
-  if (argument == NULL) return false;
-  *argument = run;
+static bool start_thread(strat_callback_nothing *body) {
   pthread_t thread;
-  if (pthread_create(&thread, NULL, run_thread, argument) != 0) {
-    free(argument);
-    return false;
-  }
-  pthread_detach(thread);
-  return true;
+  return pthread_create(&thread, NULL, run_thread, body) == 0 && pthread_detach(thread) == 0;
 }
+
+bool start_worker(void) { return start_thread(&worker_body); }
+
+bool start_monitor(void) { return start_thread(&monitor_body); }
+
+bool start_poller(void) { return start_thread(&poller_body); }
 
 void interrupt_thread(uint64_t thread) { pthread_kill((pthread_t)(uintptr_t)thread, SIGURG); }
 
