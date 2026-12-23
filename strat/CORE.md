@@ -327,33 +327,37 @@ a concatenated parameter list or an `owner_arity` split.
 
 ### Capabilities and implementations
 
-Propose nesting operations in the capability and methods in the
-implementation, as in [Strat syntax](syntax/root.strat). An operation
-owns its parameters, result, effects and contract. Each implementation
-method has a body. A method implementing an operation records the
-operation identity and the substitution for its inherited contract.
-A helper has its own declaration and body without an inherited operation.
+Prefer a flat [Core program](core/program.strat). Keep the nesting in
+[syntax](syntax/root.strat) and express ownership in Core with references
+between definitions. Each of the following has its own `DefinitionId`.
 
-Keep each member addressable by a stable identity. The [prover](prover/call_edges.strat)
-records dependencies on individual operation contracts. An edit to one
-implementation body should leave proofs that depend only on the unchanged
-contract valid. The [frontend](pipeline/frontend_database.strat) also
-tracks dependencies on the enclosing capability. A change to the set of
-operations can affect an implementation as a whole.
+| Definition | Information it owns |
+|---|---|
+| Capability | The set of required operation IDs |
+| Capability operation | Its capability, parameters, result, effects and contract |
+| Capability implementation | The capability, implementing type, bounds, effects and method IDs |
+| Implementation method | Its implementation, corresponding operation, contract substitution and body |
+| Helper | Its implementation and ordinary function declaration and body |
 
-The [Core program](core/program.strat) maps a `DefinitionId` directly to
-a definition. Giving a nested operation a top-level ID would let callers
-request a definition that has no entry. Consider a distinct `MemberId`
-containing the owner's `DefinitionId` and a stable key within that owner.
-A loader can fetch the owner directly. A dependency on one member can
-retain the full identity. An ordinal alone can silently select a different
-member after insertion or reordering. Test both edits against cached
-callers before choosing the key.
+The [existing identity scheme](core/identity.strat) can derive a member's
+ID from its owner and name. The result is a single key. A call identifies
+its operation directly. The [code generator](codegen/lowering/generated.strat)
+can assign dispatch slots when it needs a layout. Changing declaration
+order must never redirect a stored call to another operation.
 
-Keep one canonical copy of each member. Compare loading an entire owner
-with storing independently addressable members before choosing the
-database representation. Measure bytes decoded for a call to one operation
-and which results are invalidated after editing a sibling method.
+State the lookup guarantee over references in a checked program. Each
+definition reference must resolve to exactly one definition of the
+expected kind. A partial load must include the targets a pass requires
+before it runs. An arbitrary ID or a reference to an unloaded body cannot
+justify a total lookup in a partial map.
+
+Check that owner and member references agree and that each implementation
+provides exactly one method per required operation. Keep helper methods
+outside that correspondence. Distinguish ownership from dependency edges.
+The [prover](prover/call_edges.strat) can depend on one operation's
+contract. Editing an implementation body should preserve proofs that
+depend only on the unchanged contract. Adding a required operation must
+recheck every affected implementation.
 
 ### Explicit holes
 
