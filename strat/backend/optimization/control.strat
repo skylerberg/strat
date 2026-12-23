@@ -13,6 +13,115 @@ fn choose_case(cases: List[ssa.SwitchCase], bits: UInt64) -> Option[ssa.Edge] {
 
 let max_branch_selects: UInt64 = 4
 
+fn is_trivial_branch_argument(
+  values: List[ssa.Value],
+  use_counts: List[UInt64],
+  argument: ssa.ValueId,
+) -> Bool {
+  if use_counts.get(argument.index).unwrap_or(0) > 1 {
+    return true
+  }
+  match values.get(argument.index) {
+    Some(Parameter(_) | Output(_)) => true
+    Some(Computed(Constant(..) | SymbolAddress(..) | SlotAddress(..))) => true
+    Some(Computed(_)) => false
+    None => true
+  }
+}
+
+fn value_uses_selected_parameter(
+  values: List[ssa.Value],
+  value: ssa.ValueId,
+  selected: List[ssa.ValueId],
+) -> Bool {
+  if selected.contains(value) {
+    return true
+  }
+  match values.get(value.index) {
+    Some(Computed(Compare(left, right, ..))) => selected.contains(left) || selected.contains(right)
+    _ => false
+  }
+}
+
+fn target_branches_on_selection(
+  values: List[ssa.Value],
+  target_parameters: List[ssa.ValueId],
+  target_terminator: ssa.Terminator,
+  yes_arguments: List[ssa.ValueId],
+  no_arguments: List[ssa.ValueId],
+) -> Bool
+  requires yes_arguments.length() == no_arguments.length()
+{
+  let tested = match target_terminator {
+    Branch(condition, ..) => condition
+    Switch(value, ..) => value
+    Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => return false
+  }
+  var selected: List[ssa.ValueId] = []
+  var position: UInt64 = 0
+  while position < target_parameters.length() && position < yes_arguments.length()
+    decreases target_parameters.length() - position
+  {
+    if yes_arguments[position] != no_arguments[position] {
+      mut selected.push(target_parameters[position])
+    }
+    position = position + 1
+  }
+  !selected.is_empty() && value_uses_selected_parameter(values, tested, selected)
+}
+
+fn count_value_uses(code: ssa.Code) -> List[UInt64] {
+  let count = code.values.length()
+  var uses: List[UInt64] = List.filled(0, count)
+  for value in code.values
+    invariant uses.length() == count
+  {
+    if value is Computed(operation) {
+      for operand in operation.operands()
+        invariant uses.length() == count
+      {
+        if operand.value.index < count && uses[operand.value.index] < UInt64.maximum {
+          uses[operand.value.index] = uses[operand.value.index] + 1
+        }
+      }
+    }
+  }
+  for block in code.blocks
+    invariant uses.length() == count
+  {
+    for step in block.steps
+      invariant uses.length() == count
+    {
+      for value in step.operands()
+        invariant uses.length() == count
+      {
+        if value.index < count && uses[value.index] < UInt64.maximum {
+          uses[value.index] = uses[value.index] + 1
+        }
+      }
+    }
+    for value in block.terminator.operands()
+      invariant uses.length() == count
+    {
+      if value.index < count && uses[value.index] < UInt64.maximum {
+        uses[value.index] = uses[value.index] + 1
+      }
+    }
+    for edge in block.terminator.edges()
+      invariant uses.length() == count
+    {
+      for argument in edge.arguments
+        invariant uses.length() == count
+      {
+        if argument.index < count && uses[argument.index] < UInt64.maximum {
+          uses[argument.index] = uses[argument.index] + 1
+        }
+      }
+    }
+  }
+  uses
+}
+
 fn can_select_branch_arguments(
   values: List[ssa.Value],
   yes_arguments: List[ssa.ValueId],
@@ -33,6 +142,26 @@ fn can_select_branch_arguments(
         return false
       }
       selections = selections + 1
+    }
+  }
+  true
+}
+
+fn arguments_are_trivial_to_select(
+  values: List[ssa.Value],
+  use_counts: List[UInt64],
+  yes_arguments: List[ssa.ValueId],
+  no_arguments: List[ssa.ValueId],
+) -> Bool
+  requires yes_arguments.length() == no_arguments.length()
+{
+  for yes_argument, no_argument in yes_arguments.zip(no_arguments) {
+    if yes_argument != no_argument {
+      if !is_trivial_branch_argument(values, use_counts, yes_argument)
+        || !is_trivial_branch_argument(values, use_counts, no_argument)
+      {
+        return false
+      }
     }
   }
   true
@@ -87,9 +216,113 @@ fn switch_targets(cases: List[ssa.SwitchCase]) -> Map[UInt64, ssa.BlockId] {
 
 type IncomingEdges(
   terminators: List[ssa.Terminator],
+  parameters: List[List[ssa.ValueId]],
   predecessors: Map[ssa.BlockId, List[ssa.BlockId]],
   targets: Map[ssa.BlockId, Map[UInt64, ssa.BlockId]],
 )
+
+type Relation(comparison: meaning.Comparison, left: ssa.ValueId, right: ssa.ValueId)
+
+fn normalize_branch_relation(
+  comparison: meaning.Comparison,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  is_yes: Bool,
+) -> Option[Relation] {
+  match comparison {
+    OfIntegers(comparison: integer_comparison, width) => {
+      if is_yes {
+        Some(Relation(comparison, left, right))
+      } else {
+        let negated = rules.negate_comparison(integer_comparison)
+        let (effective_left, effective_right) = if negated.is_swapped { (right, left) } else { (left, right) }
+        Some(Relation(
+          comparison: meaning.Comparison.OfIntegers(comparison: negated.comparison, width),
+          left: effective_left,
+          right: effective_right,
+        ))
+      }
+    }
+    OfPointers(is_equal) => Some(Relation(
+      comparison: meaning.Comparison.OfPointers(if is_yes { is_equal } else { !is_equal }),
+      left,
+      right,
+    ))
+    OfFloats(..) => None
+  }
+}
+
+fn implies_integer_comparison(
+  known: meaning.IntegerComparison,
+  queried: meaning.IntegerComparison,
+  is_same_order: Bool,
+) -> Option[Bool] {
+  match known {
+    Equal => match queried {
+      Equal | LessOrEqual(_) => Some(true)
+      NotEqual | Less(_) => Some(false)
+    }
+    NotEqual => match queried {
+      NotEqual => Some(true)
+      Equal => Some(false)
+      Less(_) | LessOrEqual(_) => None
+    }
+    Less(known_signedness) => match queried {
+      Equal => Some(false)
+      NotEqual => Some(true)
+      Less(queried_signedness) | LessOrEqual(queried_signedness) if known_signedness == queried_signedness =>
+        Some(is_same_order)
+      _ => None
+    }
+    LessOrEqual(known_signedness) => match queried {
+      LessOrEqual(queried_signedness) if is_same_order && known_signedness == queried_signedness => Some(true)
+      Less(queried_signedness) if !is_same_order && known_signedness == queried_signedness => Some(false)
+      _ => None
+    }
+  }
+}
+
+fn Relation.implies(self, comparison: meaning.Comparison, left: ssa.ValueId, right: ssa.ValueId) -> Option[Bool] {
+  let is_same_order = if self.left == left && self.right == right {
+    true
+  } else if self.left == right && self.right == left {
+    false
+  } else {
+    return None
+  }
+  match self.comparison, comparison {
+    OfIntegers(comparison: known, width: known_width), OfIntegers(comparison: queried, width: queried_width) =>
+      if known_width == queried_width { implies_integer_comparison(known, queried, is_same_order) } else { None }
+    OfPointers(known_equal), OfPointers(queried_equal) => Some(known_equal == queried_equal)
+    _, _ => None
+  }
+}
+
+fn resolve_relation(
+  known_relations: List[Option[Relation]],
+  dominators: ssa.Dominators,
+  block: ssa.BlockId,
+  comparison: meaning.Comparison,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> Option[Bool]
+  requires block.index < dominators.block_count()
+  requires known_relations.length() == dominators.block_count()
+{
+  var current = block
+  while current.index > 0
+    invariant current.index < dominators.block_count()
+    decreases current.index
+  {
+    if known_relations[current.index] is Some(relation) {
+      if relation.implies(comparison, left, right) is Some(outcome) {
+        return Some(outcome)
+      }
+    }
+    current = dominators.immediate_dominator(current)
+  }
+  None
+}
 
 fn IncomingEdges.restrict_switch(
   mut self,
@@ -202,8 +435,14 @@ fn resolve_branch_condition(
   values: List[ssa.Value],
   known_constants: ssa.BlockStates,
   known_truth: ssa.BlockStates,
+  known_relations: List[Option[Relation]],
+  dominators: ssa.Dominators,
+  block: ssa.BlockId,
   condition: ssa.ValueId,
-) -> Option[Bool] {
+) -> Option[Bool]
+  requires block.index < dominators.block_count()
+  requires known_relations.length() == dominators.block_count()
+{
   if resolve_constant_bits(values, known_constants, condition) is Some(bits) {
     return Some(bits != 0)
   }
@@ -213,7 +452,10 @@ fn resolve_branch_condition(
   if values.get(condition.index) is Some(Computed(Compare(comparison, left, right))) {
     let left_operand = rules.Operand(value: left, constant: resolve_constant_bits(values, known_constants, left))
     let right_operand = rules.Operand(value: right, constant: resolve_constant_bits(values, known_constants, right))
-    return rules.simplify_comparison(comparison, left: left_operand, right: right_operand)
+    if rules.simplify_comparison(comparison, left: left_operand, right: right_operand) is Some(outcome) {
+      return Some(outcome)
+    }
+    return resolve_relation(known_relations, dominators, block, comparison, left, right)
   }
   None
 }
@@ -238,11 +480,14 @@ fn record_branch_facts(
   truth: mut TruthConstants,
   known_constants: mut ssa.BlockStates,
   known_truth: mut ssa.BlockStates,
+  known_relations: mut List[Option[Relation]],
+  block: ssa.BlockId,
   condition: ssa.ValueId,
   is_yes: Bool,
 )
   ensures known_constants.block_count() == old(known_constants.block_count())
   ensures known_truth.block_count() == old(known_truth.block_count())
+  ensures known_relations.length() == old(known_relations.length())
 {
   if is_yes {
     let truth_one = mut truth.value(mut values, is_one: true)
@@ -257,6 +502,11 @@ fn record_branch_facts(
     if values.get(condition.index) is Some(Computed(Compare(comparison: OfIntegers(comparison: NotEqual, ..), left, right))) {
       record_equality(values, mut known_constants, left, right)
     }
+  }
+  if block.index < known_relations.length()
+    && values.get(condition.index) is Some(Computed(Compare(comparison, left, right)))
+  {
+    known_relations[block.index] = normalize_branch_relation(comparison, left, right, is_yes)
   }
 }
 
@@ -291,10 +541,12 @@ fn IncomingEdges.record_facts(
   truth: mut TruthConstants,
   known_constants: mut ssa.BlockStates,
   known_truth: mut ssa.BlockStates,
+  known_relations: mut List[Option[Relation]],
   block: ssa.BlockId,
 )
   ensures known_constants.block_count() == old(known_constants.block_count())
   ensures known_truth.block_count() == old(known_truth.block_count())
+  ensures known_relations.length() == old(known_relations.length())
 {
   let Some(sources) = self.predecessors.get(block) else {
     return
@@ -315,6 +567,8 @@ fn IncomingEdges.record_facts(
         mut truth,
         mut known_constants,
         mut known_truth,
+        mut known_relations,
+        block,
         condition,
         is_yes: yes.target == block,
       )
@@ -324,19 +578,62 @@ fn IncomingEdges.record_facts(
   }
 }
 
+fn IncomingEdges.can_if_convert(
+  self,
+  values: List[ssa.Value],
+  use_counts: List[UInt64],
+  yes: ssa.Edge,
+  no: ssa.Edge,
+) -> Bool {
+  if yes.target != no.target || yes.arguments.length() != no.arguments.length() {
+    return false
+  }
+  if !arguments_are_trivial_to_select(values, use_counts, yes.arguments, no.arguments) {
+    return false
+  }
+  if self.parameters.get(yes.target.index) is Some(target_parameters)
+    && self.terminators.get(yes.target.index) is Some(target_terminator)
+    && target_branches_on_selection(values, target_parameters, target_terminator, yes.arguments, no.arguments)
+  {
+    return false
+  }
+  true
+}
+
 fn IncomingEdges.fold_terminator(
   mut self,
   block: ssa.BlockId,
   values: mut List[ssa.Value],
+  use_counts: List[UInt64],
   known_constants: ssa.BlockStates,
   known_truth: ssa.BlockStates,
+  known_relations: List[Option[Relation]],
+  dominators: ssa.Dominators,
   terminator: ssa.Terminator,
-) -> ssa.Terminator {
+) -> ssa.Terminator
+  requires block.index < dominators.block_count()
+  requires known_relations.length() == dominators.block_count()
+{
   match terminator {
     Branch(condition, yes, no) =>
-      match resolve_branch_condition(values, known_constants, known_truth, condition) {
+      match resolve_branch_condition(values, known_constants, known_truth, known_relations, dominators, block, condition) {
         Some(outcome) => ssa.Terminator.Jump(if outcome { copy yes } else { copy no })
-        None => fold_terminator(mut values, terminator)
+        None => {
+          if yes == no {
+            return ssa.Terminator.Jump(copy yes)
+          }
+          if values.get(condition.index) is Some(Computed(Constant(bits, ..))) {
+            return ssa.Terminator.Jump(if bits != 0 { copy yes } else { copy no })
+          }
+          if self.can_if_convert(values, use_counts, yes, no) {
+            match select_branch_edge(mut values, condition, yes, no) {
+              Some(edge) => ssa.Terminator.Jump(own edge)
+              None => copy terminator
+            }
+          } else {
+            copy terminator
+          }
+        }
       }
     Switch(value, cases, otherwise) => match resolve_constant_bits(values, known_constants, value) {
       Some(bits) => ssa.Terminator.Jump(match choose_case(cases, bits) {
@@ -720,43 +1017,63 @@ fn propagate_constants(code: own ssa.Code) -> ssa.Code {
 }
 
 fn fold_terminators(code: own ssa.Code) -> ssa.Code {
-  var values = own code.values
+  let block_count = code.blocks.length()
   let Ok(dominators) = ssa.find_dominators(code.blocks) else {
-    var folded: List[ssa.Block] = List.with_capacity(code.blocks.length())
+    var values = own code.values
+    var folded: List[ssa.Block] = List.with_capacity(block_count)
     for block in own code.blocks {
       let terminator = fold_terminator(mut values, block.terminator)
       mut folded.push(ssa.Block(parameters: own block.parameters, steps: own block.steps, own terminator))
     }
     return ssa.Code(own values, blocks: own folded)
   }
+  let use_counts = count_value_uses(code)
+  var values = own code.values
   var incoming = IncomingEdges(
     terminators: code.blocks.map(fn(block) { copy block.terminator }),
+    parameters: code.blocks.map(fn(block) { copy block.parameters }),
     predecessors: ssa.map_predecessors(code.blocks),
     targets: [:],
   )
   var truth = TruthConstants(one: None, zero: None)
   var known_constants = ssa.BlockStates.create(values.length())
   var known_truth = ssa.BlockStates.create(values.length())
-  var folded: List[ssa.Block] = List.with_capacity(code.blocks.length())
+  var known_relations: List[Option[Relation]] = List.filled(None, count: dominators.block_count())
+  var folded: List[ssa.Block] = List.with_capacity(block_count)
   for block in own code.blocks
     invariant folded.length() == visited.length()
     invariant known_constants.block_count() == visited.length()
     invariant known_truth.block_count() == visited.length()
+    invariant known_relations.length() == dominators.block_count()
   {
     let index = folded.length()
-    if index > 0 {
+    if index > 0 && index < dominators.block_count() {
       let parent = dominators.immediate_dominator(ssa.BlockId(index)).index
       mut known_constants.revisit(parent)
       mut known_truth.revisit(parent)
-      incoming.record_facts(mut values, mut truth, mut known_constants, mut known_truth, block: ssa.BlockId(index))
+      incoming.record_facts(
+        mut values,
+        mut truth,
+        mut known_constants,
+        mut known_truth,
+        mut known_relations,
+        block: ssa.BlockId(index),
+      )
     }
-    let terminator = mut incoming.fold_terminator(
-      block: ssa.BlockId(index),
-      mut values,
-      known_constants,
-      known_truth,
-      block.terminator,
-    )
+    let terminator = if index < dominators.block_count() {
+      mut incoming.fold_terminator(
+        block: ssa.BlockId(index),
+        mut values,
+        use_counts,
+        known_constants,
+        known_truth,
+        known_relations,
+        dominators,
+        block.terminator,
+      )
+    } else {
+      fold_terminator(mut values, block.terminator)
+    }
     mut folded.push(ssa.Block(parameters: own block.parameters, steps: own block.steps, own terminator))
     mut known_constants.leave()
     mut known_truth.leave()
@@ -1126,12 +1443,149 @@ fn is_smaller(first: Size, second: Size) -> Bool
     && first != second
 }
 
+type BlockOrderFrame = Enter(node: UInt64) | Exit(node: UInt64)
+
+fn has_no_earlier_predecessor(blocks: List[ssa.Block]) -> Bool {
+  let count = blocks.length()
+  if count <= 1 {
+    return false
+  }
+  var has_earlier: List[Bool] = List.filled(false, count)
+  var has_any: List[Bool] = List.filled(false, count)
+  has_earlier[0] = true
+  has_any[0] = true
+  for source_index, block in blocks.enumerate()
+    invariant has_earlier.length() == count && has_any.length() == count
+  {
+    for edge in block.terminator.edges()
+      invariant has_earlier.length() == count && has_any.length() == count
+    {
+      if edge.target.index < count {
+        has_any[edge.target.index] = true
+        if source_index < edge.target.index {
+          has_earlier[edge.target.index] = true
+        }
+      }
+    }
+  }
+  for index in 1..count {
+    if has_any[index] && !has_earlier[index] {
+      return true
+    }
+  }
+  false
+}
+
+fn compute_rpo_order(blocks: List[ssa.Block]) -> List[UInt64]
+  ensures result.length() <= blocks.length()
+  ensures forall i in 0..result.length() => result[i] < blocks.length()
+{
+  let count = blocks.length()
+  if count == 0 {
+    return []
+  }
+  var seen: List[Bool] = List.filled(false, count)
+  seen[0] = true
+  var stack: List[BlockOrderFrame] = [BlockOrderFrame.Enter(0)]
+  var postorder: List[UInt64] = []
+  var unseen: UInt64 = count - 1
+  var enter_count: UInt64 = 1
+  var exit_count: UInt64 = 0
+  while !stack.is_empty()
+    invariant seen.length() == count
+    invariant postorder.length() + exit_count + enter_count + unseen == count
+    invariant forall i in 0..postorder.length() => postorder[i] < count
+    invariant forall i in 0..stack.length() =>
+      match stack[i] {
+        Enter(node) | Exit(node) => node < count
+      }
+    decreases unseen * 3 + enter_count * 2 + exit_count
+  {
+    proof let outer_measure = unseen * 3 + enter_count * 2 + exit_count
+    let frame = mut stack.pop()
+    match frame {
+      Exit(node) => {
+        if exit_count > 0 {
+          exit_count -= 1
+          mut postorder.push(node)
+        } else {
+          break
+        }
+      }
+      Enter(node) => {
+        if enter_count == 0 {
+          break
+        }
+        enter_count -= 1
+        exit_count += 1
+        mut stack.push(BlockOrderFrame.Exit(node))
+        for edge in blocks[node].terminator.edges()
+          invariant seen.length() == count
+          invariant postorder.length() + exit_count + enter_count + unseen == count
+          invariant unseen * 3 + enter_count * 2 + exit_count < outer_measure
+          invariant forall i in 0..stack.length() =>
+            match stack[i] {
+              Enter(item) | Exit(item) => item < count
+            }
+        {
+          let target = edge.target.index
+          if target < count && !seen[target] && unseen > 0 {
+            seen[target] = true
+            unseen -= 1
+            enter_count += 1
+            mut stack.push(BlockOrderFrame.Enter(target))
+          }
+        }
+      }
+    }
+  }
+  var order: List[UInt64] = List.with_capacity(postorder.length())
+  var remaining = postorder.length()
+  while remaining > 0
+    invariant remaining <= postorder.length()
+    invariant order.length() == postorder.length() - remaining
+    invariant forall i in 0..order.length() => order[i] < count
+    decreases remaining
+  {
+    remaining -= 1
+    mut order.push(postorder[remaining])
+  }
+  order
+}
+
+fn order_blocks_rpo(code: own ssa.Code) -> ssa.Code {
+  if !has_no_earlier_predecessor(code.blocks) {
+    return own code
+  }
+  let count = code.blocks.length()
+  let order = compute_rpo_order(code.blocks)
+  var remap: List[Option[ssa.BlockId]] = List.filled(None, count)
+  for position, old_index in order.enumerate()
+    invariant remap.length() == count
+  {
+    remap[old_index] = Some(ssa.BlockId(position))
+  }
+  var reordered: List[ssa.Block] = List.with_capacity(order.length())
+  for old_index in order {
+    let block = copy code.blocks[old_index]
+    let terminator = ssa.map_edges(block.terminator, change: fn(edge) {
+      let target = match remap.get(edge.target.index) {
+        Some(Some(mapped)) => mapped
+        _ => edge.target
+      }
+      ssa.Edge(target, arguments: copy edge.arguments)
+    })
+    mut reordered.push(ssa.Block(parameters: own block.parameters, steps: own block.steps, own terminator))
+  }
+  ssa.Code(values: own code.values, blocks: own reordered)
+}
+
 fn simplify_once(code: own ssa.Code) -> ssa.Code {
-  let propagated = ssa.compact(propagate_constants(own code))
-  let folded = ssa.compact(fold_terminators(own propagated))
+  let propagated = ssa.compact(order_blocks_rpo(propagate_constants(own code)))
+  let folded = ssa.compact(order_blocks_rpo(fold_terminators(own propagated)))
   let incoming = ssa.map_incoming_arguments(folded.blocks)
   let replacements = ssa.find_replacements(incoming)
-  ssa.compact(merge_blocks(thread_jumps(ssa.replace_values(folded, replacements), incoming)))
+  ssa.compact(order_blocks_rpo(merge_blocks(thread_jumps(ssa.replace_values(folded, replacements), incoming))))
 }
 
 fn simplify(code: own ssa.Code) -> ssa.Code {
