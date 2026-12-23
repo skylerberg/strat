@@ -2046,6 +2046,14 @@ each bound on the same resource. For example, `cost allocations == 1`
 implies `cost allocations <= 2`, and either implies `cost allocations O(1)`.
 The argument may guarantee additional bounds.
 
+A callback parameter can state a cost in terms of its own arguments,
+its result, and enclosing parameters. For example,
+`(fn(inner: mut Cursor) cost time O(old(inner.remaining) - inner.remaining))`
+charges each invocation for the input it consumes. The prover checks the
+bound when you supply a named function, a lambda, or another callback.
+Use `time(visit)` when one uniform bound suffices for every call.
+Function types outside a parameter declaration require literal bounds.
+
 A callback of type `(fn(mut Meter) cost amortized time O(1))` can spend
 potential stored in the meter. A plain time bound satisfies the corresponding
 amortized requirement. An amortized bound alone cannot satisfy a plain
