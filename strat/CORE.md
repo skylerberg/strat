@@ -387,11 +387,28 @@ when its implementation needs one.
 
 ### Calls
 
-Can one callee representation cover direct calls, capability operations
-and calls through function values? A call to a capability operation
-identifies its declaration statically. The active provider determines
-the implementation. Determine which dispatch decisions belong in Core
-and which belong in lowering.
+Represent dispatch explicitly.
+
+```text
+Callee =
+  | Direct(target, instantiation)
+  | Capability(operation, instantiation)
+  | Indirect(expression)
+```
+
+A direct call identifies a statically selected callable definition.
+Restrict its target to the ID variants that support direct calls,
+including theorems in proof contexts. A capability call identifies the
+operation by `DefinitionId.Operation`. The active provider supplies its
+implementation. An indirect call evaluates a function value. Keep
+dispatch slots in lowering.
+
+[Current substitution](core/types.strat) binds a flat argument list
+by position. It needs the declaration to reconstruct each binding.
+Should Core instead store the solved substitution on the call? For
+`List[Int64].zip[String]`, the bindings identify `List.Element` and
+`zip.Other` separately. Explicit bindings cost space for parameter IDs
+but let consumers apply substitutions without rebuilding them.
 
 ### Intrinsics
 
