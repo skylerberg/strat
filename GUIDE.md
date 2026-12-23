@@ -1007,11 +1007,14 @@ checking because `power` could be `0`.
   is *external*: it receives the real capability and is never cached.
 - **Commands:** `strat test [PATH...]`, `--match TEXT`, `--release`.
   Default per-test time limit is 10 seconds (configurable under `[test]`).
-- **`todo`** acts as a typed hole (expression, body, or type definition) that
-  passes `strat check` so you can build top-down or debug a proof temporarily.
-  The `hole` lint of `strat-lint` reports each one: a value's type and the
-  bindings in scope, or a proof's goal, its `ensures` to prove and its
-  `requires` to assume. Tests reaching a `todo` report *incomplete*. A constant
+- **`todo`** stands for an expression whose type the context supplies.
+  A function signature gives `fn read() -> Int64 { todo }` its result type.
+  An annotation makes `let x: Int64 = todo` valid. The compiler rejects
+  `var x = todo` because the initializer must determine the variable's type.
+  Use an empty record such as `type Database()` for a placeholder type.
+  The `hole` lint of `strat-lint` reports the expected type and bindings in
+  scope for a value, or the goal and assumptions for a proof.
+  Tests reaching a `todo` report *incomplete*. A constant
   whose value reaches a `todo` behaves like a function with one: `strat run`
   and `strat build --dev` build the program, which stops at the `todo` only
   when it uses the constant. `strat build` rejects any program whose `main`
