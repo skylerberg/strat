@@ -269,6 +269,34 @@ fn emit_moves(
   Some(own code)
 }
 
+fn update_flag_for_moves(
+  flag: Option[ZeroFlag],
+  frame: Frame,
+  moves: Map[registers.MovePoint, List[registers.Move]],
+  point: registers.MovePoint,
+) -> Option[Option[ZeroFlag]] {
+  var current = flag
+  if moves.get(point) is Some(inserted) {
+    for move in inserted {
+      let source = frame.place(move.source).ok()?
+      let target = frame.place(move.target).ok()?
+      match target {
+        InRegister(register) => {
+          if move.class is General {
+            current = invalidate_flag(current, register)
+          }
+        }
+        InMemory(_) => {
+          if source is InMemory(_) {
+            current = invalidate_flag(current, encoding.r11)
+          }
+        }
+      }
+    }
+  }
+  Some(current)
+}
+
 fn is_transparent(block: CodeBlock, index: UInt64, moves: Map[registers.MovePoint, List[registers.Move]]) -> Bool {
   block.splits_edge && block.steps.is_empty() && !moves.contains_key(registers.MovePoint(block: index, before_step: 0))
 }
@@ -338,12 +366,14 @@ fn emit_blocks(blocks: own List[CodeBlock], proposal: registers.Proposal, frame:
     let table = integers.checked_add(first_table, number)?
     let block_locations = proposal.operands.get(number)?
     var position: UInt64 = 0
+    var zero_flag: Option[ZeroFlag] = None
     for (instruction, origins) in own steps {
       let point = registers.MovePoint(block: number, before_step: position)
       mut pieces.push(Piece.Straight(emit_moves(frame, moves, point)?))
+      zero_flag = update_flag_for_moves(zero_flag, frame, moves, point)?
       let located = locate(frame, instruction, block_locations.get(position)?).ok()?
       position = integers.checked_add(position, 1)?
-      emit_instruction(mut pieces, frame, located, table)?
+      zero_flag = emit_instruction(mut pieces, frame, located, table, zero_flag)?
       if located is LoadTableTarget(targets, ..) {
         var landings: List[UInt64] = []
         for target in targets {
@@ -356,11 +386,13 @@ fn emit_blocks(blocks: own List[CodeBlock], proposal: registers.Proposal, frame:
         mut pieces.push(Piece.ReturnAddress(own origins))
       }
     }
-    let final_moves = emit_moves(frame, moves, registers.MovePoint(block: number, before_step: step_count))?
+    let exit_point = registers.MovePoint(block: number, before_step: step_count)
+    let final_moves = emit_moves(frame, moves, exit_point)?
     if exit is Stop && final_moves.length() > 0 {
       return None
     }
     mut pieces.push(Piece.Straight(own final_moves))
+    zero_flag = update_flag_for_moves(zero_flag, frame, moves, exit_point)?
     match exit {
       Stop => {}
       Jump(target) => {
@@ -371,9 +403,15 @@ fn emit_blocks(blocks: own List[CodeBlock], proposal: registers.Proposal, frame:
       }
       Branch(check, test, yes, no) => {
         let located = locate_check(frame, check, block_locations.get(step_count)?).ok()?
-        var code = encoding.Code.empty()
-        emit_check(mut code, located)
-        mut pieces.push(Piece.Straight(own code))
+        if !flag_matches_zero_check(
+          zero_flag,
+          located,
+          is_zero_test: test is When(condition) && is_zero_condition(condition),
+        ) {
+          var code = encoding.Code.empty()
+          emit_check(mut code, located)
+          mut pieces.push(Piece.Straight(own code))
+        }
         emit_branch(mut pieces, test, yes: destinations.get(yes)?, no: destinations.get(no)?, next)
       }
       JumpThroughTable => {
@@ -1190,10 +1228,20 @@ fn check_integers(
     let condition = mirrored_condition_of(comparison)
     return check_against_immediate(definitions, mut uses, mut selected, width, value: right, immediate, condition)
   }
+  let is_foldable = fn(bytes: UInt64) { bytes >= width.bytes() }
+  if uses.fold_load(definitions, right, selected.point, is_foldable) is None
+    && uses.fold_load(definitions, left, selected.point, is_foldable) is Some(folded)
+  {
+    let second = use_value(definitions, mut uses, mut selected, right)?
+    return Some(
+      SelectedCheck(
+        check: Check.Integers(width, left: second, right: own folded),
+        test: FlagTest.When(mirrored_condition_of(comparison)),
+      ),
+    )
+  }
   let first = use_value(definitions, mut uses, mut selected, left)?
-  let second = use_anywhere(definitions, mut uses, mut selected, right, is_foldable: fn(bytes) {
-    bytes >= width.bytes()
-  })?
+  let second = use_anywhere(definitions, mut uses, mut selected, right, is_foldable)?
   Some(
     SelectedCheck(
       check: Check.Integers(width, left: first, right: own second),
@@ -1856,27 +1904,70 @@ fn emit_conditional_move(
   Some(Unit)
 }
 
-fn emit_sum(code: mut encoding.Code, left: encoding.Register, right: encoding.Register, target: encoding.Register) {
+type ZeroFlag(register: encoding.Register, width: scalar.Width)
+
+fn is_zero_condition(condition: encoding.Condition) -> Bool {
+  condition is Equal | NotEqual
+}
+
+fn invalidate_flag(flag: Option[ZeroFlag], register: encoding.Register) -> Option[ZeroFlag] {
+  match flag {
+    Some((register: flag_register, ..)) if flag_register == register => None
+    _ => flag
+  }
+}
+
+fn flag_matches_zero_check(
+  flag: Option[ZeroFlag],
+  check: Check[encoding.Register, encoding.Place],
+  is_zero_test: Bool,
+) -> Bool {
+  if !is_zero_test {
+    return false
+  }
+  match flag, check {
+    Some((register: flag_register, width: flag_width)), WithImmediate(width, left: InRegister(register), right: 0) =>
+      register == flag_register && width == flag_width
+    _, _ => false
+  }
+}
+
+fn emit_sum(
+  code: mut encoding.Code,
+  left: encoding.Register,
+  right: encoding.Register,
+  target: encoding.Register,
+  flag: Option[ZeroFlag],
+) -> Option[ZeroFlag] {
   if target != left && target == right {
     mut code.arithmetic(encoding.Arithmetic.Add, wide, target, place_of(left))
-    return
+    return Some(ZeroFlag(register: target, width: wide))
   }
   if target != left && right != encoding.rsp {
     let index = encoding.Index(register: right, scale: encoding.Scale.One)
     mut code.load_address(target, encoding.Memory.Based(base: left, index: Some(index), displacement: 0))
-    return
+    return invalidate_flag(flag, target)
   }
   if target != left {
     mut code.move(target, left)
   }
   mut code.arithmetic(encoding.Arithmetic.Add, wide, target, place_of(right))
+  Some(ZeroFlag(register: target, width: wide))
 }
 
-fn emit_immediate_sum(code: mut encoding.Code, left: encoding.Register, right: Int32, target: encoding.Register) {
+fn emit_immediate_sum(
+  code: mut encoding.Code,
+  left: encoding.Register,
+  right: Int32,
+  target: encoding.Register,
+  flag: Option[ZeroFlag],
+) -> Option[ZeroFlag] {
   if target == left {
     mut code.arithmetic_immediate(encoding.Arithmetic.Add, wide, place_of(target), right)
+    Some(ZeroFlag(register: target, width: wide))
   } else {
     mut code.load_address(target, encoding.Memory.Based(base: left, index: None, displacement: right))
+    invalidate_flag(flag, target)
   }
 }
 
@@ -2001,42 +2092,101 @@ fn emit_instruction(
   frame: Frame,
   instruction: Instruction[encoding.Register, encoding.Place, BoundedMemory, encoding.Register],
   table: UInt64,
-) -> Option[Unit] {
+  flag: Option[ZeroFlag],
+) -> Option[Option[ZeroFlag]] {
   var code = encoding.Code.empty()
+  var next_flag: Option[ZeroFlag] = None
   match instruction {
-    Receive => {}
+    Receive => next_flag = flag
     Copy(class, source, target) => match class {
-      General => move_general(mut code, target, source)
-      FloatingPoint => move_vector(mut code, target, source)
+      General => {
+        move_general(mut code, target, source)
+        next_flag = invalidate_flag(flag, target)
+      }
+      FloatingPoint => {
+        move_vector(mut code, target, source)
+        next_flag = flag
+      }
     }
     LoadInteger(value, target) => {
       if value == 0 {
         mut code.clear(target)
       } else {
         mut code.load_immediate(target, value)
+        next_flag = invalidate_flag(flag, target)
       }
     }
-    LoadFloatConstant(precision, bits, target) => load_float_constant(mut code, precision, target, bits)
-    LoadAddress(address, target) => mut code.load_address(target, address)
+    LoadFloatConstant(precision, bits, target) => {
+      load_float_constant(mut code, precision, target, bits)
+      next_flag = if bits == 0 { flag } else { invalidate_flag(flag, encoding.r11) }
+    }
+    LoadAddress(address, target) => {
+      mut code.load_address(target, address)
+      next_flag = invalidate_flag(flag, target)
+    }
     LoadImport(symbol: imported, target) => {
       let slot = encoding.Memory.AtSymbol(referent: symbol.Referent.Imported(copy imported), offset: 0)
       mut code.load(wide, target, slot)
+      next_flag = invalidate_flag(flag, target)
     }
-    Load(width, address, target) => mut code.load(width, target, address)
-    LoadFloat(precision, address, target) => mut code.load_float(precision, target, address)
-    Store(width, value, address) => mut code.store(width, address, value)
-    StoreImmediate(width, value, address) => mut code.store_immediate(width, address, value)
-    StoreFloat(precision, value, address) => mut code.store_float(precision, address, value)
-    ClearVector(target) => mut code.combine_bits(encoding.Bitwise.ExclusiveOr, target, place_of(target))
-    StoreVector(value, address) => mut code.store_vector(address, value)
-    Extend(signedness: Signed, width, source, target) => mut code.sign_extend(width, target, source)
-    Extend(signedness: Unsigned, width, source, target) => mut code.zero_extend(width, target, source)
-    Arithmetic(operator, width, left, right: Immediate(value)) =>
+    Load(width, address, target) => {
+      mut code.load(width, target, address)
+      next_flag = invalidate_flag(flag, target)
+    }
+    LoadFloat(precision, address, target) => {
+      mut code.load_float(precision, target, address)
+      next_flag = flag
+    }
+    Store(width, value, address) => {
+      mut code.store(width, address, value)
+      next_flag = flag
+    }
+    StoreImmediate(width, value, address) => {
+      mut code.store_immediate(width, address, value)
+      next_flag = flag
+    }
+    StoreFloat(precision, value, address) => {
+      mut code.store_float(precision, address, value)
+      next_flag = flag
+    }
+    ClearVector(target) => {
+      mut code.combine_bits(encoding.Bitwise.ExclusiveOr, target, place_of(target))
+      next_flag = flag
+    }
+    StoreVector(value, address) => {
+      mut code.store_vector(address, value)
+      next_flag = flag
+    }
+    Extend(signedness: Signed, width, source, target) => {
+      mut code.sign_extend(width, target, source)
+      next_flag = invalidate_flag(flag, target)
+    }
+    Extend(signedness: Unsigned, width, source, target) => {
+      mut code.zero_extend(width, target, source)
+      next_flag = invalidate_flag(flag, target)
+    }
+    Arithmetic(operator, width, left, right: Immediate(value)) => {
       mut code.arithmetic_immediate(operator, width, place_of(left), value)
-    Arithmetic(operator, width, left, right: From(place)) => mut code.arithmetic(operator, width, left, place)
-    Add(left, right, target) => emit_sum(mut code, left, right, target)
-    AddImmediate(left, right, target) => emit_immediate_sum(mut code, left, right, target)
-    Transform(operator, width, value) => mut code.group(operator, width, place_of(value))
+      if !(operator is Compare) {
+        next_flag = Some(ZeroFlag(register: left, width))
+      }
+    }
+    Arithmetic(operator, width, left, right: From(place)) => {
+      mut code.arithmetic(operator, width, left, place)
+      if !(operator is Compare) {
+        next_flag = Some(ZeroFlag(register: left, width))
+      }
+    }
+    Add(left, right, target) => next_flag = emit_sum(mut code, left, right, target, flag)
+    AddImmediate(left, right, target) => next_flag = emit_immediate_sum(mut code, left, right, target, flag)
+    Transform(operator, width, value) => {
+      mut code.group(operator, width, place_of(value))
+      if operator is Complement {
+        next_flag = invalidate_flag(flag, value)
+      } else if operator is Negate {
+        next_flag = Some(ZeroFlag(register: value, width))
+      }
+    }
     Multiply(is_wide, left, right) => mut code.multiply(is_wide, left, right)
     MultiplyImmediate(is_wide, left, right, target) => mut code.multiply_immediate(is_wide, target, left, right)
     MultiplyHigh(signedness, is_wide, right) => {
@@ -2053,9 +2203,14 @@ fn emit_instruction(
     }
     Shift(operator, width, value) => mut code.shift(operator, width, value)
     ShiftImmediate(operator, width, value, amount) => mut code.shift_immediate(operator, width, value, amount)
-    ShiftWithoutFlags(operator, is_wide, value, amount, target) =>
+    ShiftWithoutFlags(operator, is_wide, value, amount, target) => {
       mut code.shift_without_flags(operator, is_wide, target, value, amount)
-    SwapBytes(is_wide, value) => mut code.swap_bytes(is_wide, value)
+      next_flag = invalidate_flag(flag, target)
+    }
+    SwapBytes(is_wide, value) => {
+      mut code.swap_bytes(is_wide, value)
+      next_flag = invalidate_flag(flag, value)
+    }
     CountBits(operator, is_wide, source, target) => mut code.count_bits(operator, is_wide, target, source)
     ScanBits(operator, is_wide, when_zero, source, target) => {
       mut code.count_bits(operator, is_wide, target, source)
@@ -2063,12 +2218,32 @@ fn emit_instruction(
       mut code.move_if(encoding.Condition.Equal, target, encoding.r11)
     }
     SetIf(check, test, target) => {
-      emit_check(mut code, check)
+      let reuses_flag = flag_matches_zero_check(
+        flag,
+        check,
+        is_zero_test: test is When(condition) && is_zero_condition(condition),
+      )
+      if !reuses_flag {
+        emit_check(mut code, check)
+      }
       emit_set(mut code, test, target)
+      if reuses_flag && test is When(_) {
+        next_flag = invalidate_flag(flag, target)
+      }
     }
     MoveIf(check, condition, class, initial, replacement) => {
-      emit_check(mut code, check)
+      let reuses_flag = flag_matches_zero_check(
+        flag,
+        check,
+        is_zero_test: condition is When(flag_condition) && is_zero_condition(flag_condition),
+      )
+      if !reuses_flag {
+        emit_check(mut code, check)
+      }
       emit_conditional_move(mut code, condition, class, initial, replacement)?
+      if reuses_flag {
+        next_flag = if class is General { invalidate_flag(flag, initial) } else { flag }
+      }
     }
     LoadTableTarget(position, target, ..) => {
       mut pieces.push(Piece.LabelAddress(register: encoding.r11, target: table))
@@ -2076,22 +2251,40 @@ fn emit_instruction(
       mut code.arithmetic(encoding.Arithmetic.Add, wide, target, place_of(encoding.r11))
     }
     Call(target) => emit_call(mut code, target)
-    CopyBytes(source, target, length, block) => copy_bytes(mut code, source, target, length, block)
+    CopyBytes(source, target, length, block) => {
+      copy_bytes(mut code, source, target, length, block)
+      next_flag = invalidate_flag(flag, encoding.r11)
+    }
     AtomicExchange(value, address) => mut code.exchange(address, value)
     AtomicAdd(value, address) => mut code.exchange_add(address, value)
     AtomicOr(value, address) => emit_atomic_or(mut code, address, value)?
     AtomicWrite(operator, value, address) => mut code.locked_arithmetic(operator, address, value)
     CompareExchange(desired, address) => mut code.compare_exchange(address, desired)
-    FloatArithmetic(operator, precision, left, right) => mut code.float_arithmetic(operator, precision, left, right)
-    FloatArithmeticInto(operator, precision, left, right, target) =>
+    FloatArithmetic(operator, precision, left, right) => {
+      mut code.float_arithmetic(operator, precision, left, right)
+      next_flag = flag
+    }
+    FloatArithmeticInto(operator, precision, left, right, target) => {
       mut code.float_arithmetic_into(operator, precision, target, left, right)
-    FusedMultiplyAdd(precision, addend, first, second) => mut code.fused_multiply_add(precision, addend, first, second)
-    SquareRoot(precision, source, target) => mut code.square_root(precision, target, source)
-    Round(rounding, precision, source, target) => mut code.round(rounding, precision, target, source)
+      next_flag = flag
+    }
+    FusedMultiplyAdd(precision, addend, first, second) => {
+      mut code.fused_multiply_add(precision, addend, first, second)
+      next_flag = flag
+    }
+    SquareRoot(precision, source, target) => {
+      mut code.square_root(precision, target, source)
+      next_flag = flag
+    }
+    Round(rounding, precision, source, target) => {
+      mut code.round(rounding, precision, target, source)
+      next_flag = flag
+    }
     NegateFloat(precision, value, sign) => {
       mut code.set_all_bits(sign)
       mut code.shift_lanes_left(precision, sign, sign_position(precision))
       mut code.combine_bits(encoding.Bitwise.ExclusiveOr, value, place_of(sign))
+      next_flag = flag
     }
     CopySign(precision, magnitude, sign, sign_bit) => {
       mut code.set_all_bits(sign_bit)
@@ -2100,19 +2293,33 @@ fn emit_instruction(
       mut code.shift_lanes_left(precision, magnitude, 1)
       mut code.shift_lanes_right(precision, magnitude, 1)
       mut code.combine_bits(encoding.Bitwise.Or, magnitude, place_of(sign_bit))
+      next_flag = flag
     }
     IntegerToFloat(is_wide, precision, source, target) => {
       mut code.combine_bits(encoding.Bitwise.ExclusiveOr, target, place_of(target))
       mut code.integer_to_float(is_wide, precision, target, source)
+      next_flag = flag
     }
     UnsignedToFloat(precision, source, low_bit, target) =>
       emit_unsigned_to_float(mut code, precision, source, low_bit, target)?
-    FloatToInteger(precision, is_wide, source, target) => mut code.float_to_integer(precision, is_wide, target, source)
+    FloatToInteger(precision, is_wide, source, target) => {
+      mut code.float_to_integer(precision, is_wide, target, source)
+      next_flag = invalidate_flag(flag, target)
+    }
     FloatToUnsigned(precision, source, mask, reduced, target) =>
       emit_float_to_unsigned(mut code, precision, source, mask, reduced, target)
-    ConvertPrecision(source_precision, source, target) => mut code.convert_precision(source_precision, target, source)
-    MoveToFloat(precision, source, target) => mut code.move_to_float(precision, target, source)
-    MoveFromFloat(precision, source, target) => mut code.move_from_float(precision, target, source)
+    ConvertPrecision(source_precision, source, target) => {
+      mut code.convert_precision(source_precision, target, source)
+      next_flag = flag
+    }
+    MoveToFloat(precision, source, target) => {
+      mut code.move_to_float(precision, target, source)
+      next_flag = flag
+    }
+    MoveFromFloat(precision, source, target) => {
+      mut code.move_from_float(precision, target, source)
+      next_flag = invalidate_flag(flag, target)
+    }
     Trap => mut code.trap()
     TailCall(target) => {
       mut code.append(restore_frame(frame)?)
@@ -2121,7 +2328,7 @@ fn emit_instruction(
     Return => mut code.append(leave_frame(frame)?)
   }
   mut pieces.push(Piece.Straight(own code))
-  Some(Unit)
+  Some(next_flag)
 }
 
 fn emit_move(code: mut encoding.Code, frame: Frame, move: registers.Move) -> Option[Unit] {
@@ -2997,9 +3204,14 @@ fn select_integers(
   second: ssa.ValueId,
   output: registers.VirtualRegister,
 ) -> Option[Unit] {
-  let is_swapped = is_commutative(operator)
-    && definitions.constant(first) is Some(_)
+  let operation_width = register_width(width)
+  let is_foldable = fn(bytes: UInt64) { bytes >= operation_width.bytes() }
+  let swap_for_constant = definitions.constant(first) is Some(_) && definitions.constant(second) is None
+  let swap_for_load = definitions.constant(first) is None
     && definitions.constant(second) is None
+    && uses.fold_load(definitions, first, selected.point, is_foldable) is Some(_)
+    && uses.fold_load(definitions, second, selected.point, is_foldable) is None
+  let is_swapped = is_commutative(operator) && (swap_for_constant || swap_for_load)
   let left = if is_swapped { second } else { first }
   let right = if is_swapped { first } else { second }
   match operator {
@@ -5263,14 +5475,20 @@ fn branch(
 }
 
 let fewest_table_cases: UInt64 = 5
-let most_table_entries_per_case: UInt64 = 4
+let most_table_entries_per_case: UInt64 = 2
+let most_table_entries: UInt64 = 4096
 
 fn table_length(cases: List[view ssa.SwitchCase]) -> Option[UInt64] {
   if cases.length() < fewest_table_cases {
     return None
   }
   let distance = integers.checked_subtract(cases.last()?.value, cases.first()?.value)?
-  if distance / most_table_entries_per_case < cases.length() { integers.checked_add(distance, 1) } else { None }
+  let span = integers.checked_add(distance, 1)?
+  if distance / most_table_entries_per_case < cases.length() && span <= most_table_entries {
+    Some(span)
+  } else {
+    None
+  }
 }
 
 fn jump_through_table(
@@ -5287,12 +5505,22 @@ fn jump_through_table(
 ) -> Option[Ending] {
   var steps = own selected
   let first = cases.first()?.value
-  let extended = general_register(mut uses)
-  mut steps.add(
-    Instruction.Extend(signedness: scalar.Signedness.Unsigned, width, source: Operand.Located(value), target: extended),
-  )
-  let position = general_register(mut uses)
-  add_constant(mut uses, mut steps, extended, addend: integers.wrapping_add(~first, 1), output: position)
+  let extended = if width is Bits64 {
+    value
+  } else {
+    let widened = general_register(mut uses)
+    mut steps.add(
+      Instruction.Extend(signedness: scalar.Signedness.Unsigned, width, source: Operand.Located(value), target: widened),
+    )
+    widened
+  }
+  let position = if first == 0 {
+    extended
+  } else {
+    let shifted = general_register(mut uses)
+    add_constant(mut uses, mut steps, extended, addend: integers.wrapping_add(~first, 1), output: shifted)
+    shifted
+  }
   let check = compare_with(
     mut uses,
     mut steps,
