@@ -3378,3 +3378,404 @@ test "calling a function returning a two-word record into a mutable parameter em
   assert slots.length() == 1 && slots[0].bytes == 8
   assert count_copies(lowered) == 0
 }
+
+fn calls_symbol(draft: ssa.Draft, step: ssa.Step, target: symbol.Symbol) -> Bool {
+  match step {
+    Call(callee: Declared(id), ..) if draft.header.knows(ssa.Callee.Declared(id)) =>
+      match draft.header.function(id) {
+        Defined(symbol, ..) => symbol == target
+        Imported(..) => false
+      }
+    _ => false
+  }
+}
+
+fn count_box_allocations(function: ssa.Function) -> UInt64 {
+  let draft = function.draft()
+  let allocate = signature.allocate_buffer().symbol
+  draft.blocks.flat_map(fn(block) {
+    block.steps.filter(fn(step) { step is Allocate(..) || calls_symbol(draft, step, allocate) })
+  }).length()
+}
+
+fn count_box_frees(function: ssa.Function) -> UInt64 {
+  let draft = function.draft()
+  let free = signature.free_buffer().symbol
+  draft.blocks.flat_map(fn(block) {
+    block.steps.filter(fn(step) { step is Free(..) || calls_symbol(draft, step, free) })
+  }).length()
+}
+
+fn variant_field(
+  draft: mut Draft,
+  sum: executable.PlaceId,
+  variant: UInt64,
+  field: UInt64,
+  type: compilation_input.TypeId,
+) -> executable.PlaceId
+  uses Panic
+{
+  mut draft.add_place(
+    executable.Place(
+      source: executable.PlaceSource.Selected(
+        base: sum,
+        step: executable.Step.VariantField(access: executable.VariantAccess.Selected, variant, field),
+      ),
+      type,
+    ),
+  )
+}
+
+fn make_boxed_sum(draft: mut Draft, fields: own List[compilation_input.TypeId]) -> compilation_input.TypeId
+  uses Panic
+{
+  let empty = compilation_input.Variant(fields: [], is_boxed: false)
+  let boxed = compilation_input.Variant(own fields, is_boxed: true)
+  mut draft.add_owning_type(compilation_input.Form.Sum([own empty, own boxed]))
+}
+
+fn finish_owned_checked(
+  draft: own Draft,
+  symbol: symbol.Symbol,
+  parameter_count: UInt64,
+  returned: compilation_input.TypeId,
+  blocks: own List[executable.Block[executable.FunctionEnd]],
+) -> ssa.Function
+  uses Panic
+{
+  let received = draft.locals[..parameter_count].map(fn(local) {
+    compilation_input.Parameter(mode: language.Mode.Own, type: local.type)
+  })
+  let parameters = List.generate(parameter_count, fn(index) { executable.LocalId(index) })
+  let root = draft.close(parameters, own blocks)
+  let signature = compilation_input.Signature(
+    entry: compilation_input.Entry.Direct,
+    parameters: own received,
+    result: returned,
+    sources: [],
+    capabilities: [],
+    can_panic: true,
+  )
+  let graph = executable.Graph(own signature, own root, lambdas: [])
+  lower_checked(draft.types, [], graph, symbol, executable.Part.Root)
+}
+
+fn identity_word() -> ssa.Function
+  uses Panic
+{
+  var draft = Draft.create()
+  let word = draft.word
+  let input = mut draft.root(mut draft.add_local(word))
+  finish_checked(own draft, called_symbol, parameter_count: 1, word, [block_in(None, [], return_copy(input))])
+}
+
+test "destructuring a boxed variant and reconstructing the same layout reuses its box" uses Panic, RunForever {
+  var draft = Draft.create()
+  let word = draft.word
+  let pair_sum = make_boxed_sum(mut draft, [word, word])
+  let input = mut draft.root(mut draft.add_local(pair_sum))
+  let first = variant_field(mut draft, input, variant: 1, field: 0, type: word)
+  let second = variant_field(mut draft, input, variant: 1, field: 1, type: word)
+  let saved_first = mut draft.root(mut draft.add_local(word))
+  let saved_second = mut draft.root(mut draft.add_local(word))
+  let rebuilt = mut draft.root(mut draft.add_local(pair_sum))
+  let statements = [
+    executable.StatementKind.Assign(target: saved_first, value: executable.Value.Use(executable.Operand.Copy(first))),
+    executable.StatementKind.Assign(
+      target: saved_second,
+      value: executable.Value.Use(executable.Operand.Copy(second)),
+    ),
+    executable.StatementKind.FreeBox(sum: input, variant: 1),
+    executable.StatementKind.Assign(
+      target: rebuilt,
+      value: executable.Value.Variant(
+        type: pair_sum,
+        variant: 1,
+        fields: [
+          executable.FieldValue(field: 0, value: executable.Operand.Copy(saved_second)),
+          executable.FieldValue(field: 1, value: executable.Operand.Copy(saved_first)),
+        ],
+      ),
+    ),
+  ]
+  let lowered = finish_owned_checked(
+    own draft,
+    tested_symbol,
+    parameter_count: 1,
+    pair_sum,
+    [block_in(None, own statements, return_copy(rebuilt))],
+  )
+  assert count_box_allocations(lowered) == 0
+  assert count_box_frees(lowered) == 0
+  var memory = interpreter.Memory.empty()
+  let box_address = store_all(mut memory, [10, 32])
+  let returned = run_linked(lowered, [], mut memory, [box_address])
+  assert returned.length() == 1 && returned[0] == box_address
+  assert memory.read(box_address) == Some(32)
+  assert memory.read(box_address + 8) == Some(10)
+  assert memory.live_blocks().length() == 1
+}
+
+test "reconstructing a boxed variant of a different size frees the old box and allocates a new one"
+  uses Panic, RunForever
+{
+  var draft = Draft.create()
+  let word = draft.word
+  let pair_sum = make_boxed_sum(mut draft, [word, word])
+  let triple_sum = make_boxed_sum(mut draft, [word, word, word])
+  let input = mut draft.root(mut draft.add_local(pair_sum))
+  let third = mut draft.root(mut draft.add_local(word))
+  let first = variant_field(mut draft, input, variant: 1, field: 0, type: word)
+  let second = variant_field(mut draft, input, variant: 1, field: 1, type: word)
+  let saved_first = mut draft.root(mut draft.add_local(word))
+  let saved_second = mut draft.root(mut draft.add_local(word))
+  let rebuilt = mut draft.root(mut draft.add_local(triple_sum))
+  let statements = [
+    executable.StatementKind.Assign(target: saved_first, value: executable.Value.Use(executable.Operand.Copy(first))),
+    executable.StatementKind.Assign(
+      target: saved_second,
+      value: executable.Value.Use(executable.Operand.Copy(second)),
+    ),
+    executable.StatementKind.FreeBox(sum: input, variant: 1),
+    executable.StatementKind.Assign(
+      target: rebuilt,
+      value: executable.Value.Variant(
+        type: triple_sum,
+        variant: 1,
+        fields: [
+          executable.FieldValue(field: 0, value: executable.Operand.Copy(saved_first)),
+          executable.FieldValue(field: 1, value: executable.Operand.Copy(saved_second)),
+          executable.FieldValue(field: 2, value: executable.Operand.Copy(third)),
+        ],
+      ),
+    ),
+  ]
+  let lowered = finish_owned_checked(
+    own draft,
+    tested_symbol,
+    parameter_count: 2,
+    triple_sum,
+    [block_in(None, own statements, return_copy(rebuilt))],
+  )
+  assert count_box_frees(lowered) == 1
+  assert count_box_allocations(lowered) == 1
+  var memory = interpreter.Memory.empty()
+  let old_box = store_all(mut memory, [10, 32])
+  let returned = run_linked(
+    lowered,
+    [run_by_import(routines.Routine.AllocateBuffer), run_by_import(routines.Routine.FreeBuffer)],
+    mut memory,
+    [old_box, 99],
+  )
+  assert returned.length() == 1 && returned[0] != old_box
+  assert memory.read(old_box) is None
+  assert memory.read(returned[0]) == Some(10)
+  assert memory.read(returned[0] + 8) == Some(32)
+  assert memory.read(returned[0] + 16) == Some(99)
+  assert memory.live_blocks().length() == 1
+}
+
+test "reconstructing a boxed variant of a different alignment frees the old box and allocates a new one"
+  uses Panic, RunForever
+{
+  var draft = Draft.create()
+  let word = draft.word
+  let half = mut draft.add_type(compilation_input.Form.Primitive(language.Primitive.UInt32))
+  let aligned_eight = make_boxed_sum(mut draft, [word, word])
+  let aligned_four = make_boxed_sum(mut draft, [half, half, half, half])
+  let input = mut draft.root(mut draft.add_local(aligned_eight))
+  let zero = mut draft.root(mut draft.add_local(half))
+  let rebuilt = mut draft.root(mut draft.add_local(aligned_four))
+  let statements = [
+    executable.StatementKind.FreeBox(sum: input, variant: 1),
+    executable.StatementKind.Assign(
+      target: rebuilt,
+      value: executable.Value.Variant(
+        type: aligned_four,
+        variant: 1,
+        fields: [
+          executable.FieldValue(field: 0, value: executable.Operand.Copy(zero)),
+          executable.FieldValue(field: 1, value: executable.Operand.Copy(zero)),
+          executable.FieldValue(field: 2, value: executable.Operand.Copy(zero)),
+          executable.FieldValue(field: 3, value: executable.Operand.Copy(zero)),
+        ],
+      ),
+    ),
+  ]
+  let lowered = finish_owned_checked(
+    own draft,
+    tested_symbol,
+    parameter_count: 2,
+    aligned_four,
+    [block_in(None, own statements, return_copy(rebuilt))],
+  )
+  assert count_box_frees(lowered) == 1
+  assert count_box_allocations(lowered) == 1
+}
+
+test "a potentially panicking call between FreeBox and Variant frees the box before the call"
+  uses Panic, RunForever
+{
+  var draft = Draft.create()
+  let word = draft.word
+  let pair_sum = make_boxed_sum(mut draft, [word, word])
+  let input = mut draft.root(mut draft.add_local(pair_sum))
+  let first = variant_field(mut draft, input, variant: 1, field: 0, type: word)
+  let second = variant_field(mut draft, input, variant: 1, field: 1, type: word)
+  let saved_first = mut draft.root(mut draft.add_local(word))
+  let saved_second = mut draft.root(mut draft.add_local(word))
+  let after_call = mut draft.root(mut draft.add_local(word))
+  let rebuilt = mut draft.root(mut draft.add_local(pair_sum))
+  let callee_id = mut draft.head.add_callee(describe_callee([word], word)).expect("the callee is known")
+  let statements = [
+    executable.StatementKind.Assign(target: saved_first, value: executable.Value.Use(executable.Operand.Copy(first))),
+    executable.StatementKind.Assign(
+      target: saved_second,
+      value: executable.Value.Use(executable.Operand.Copy(second)),
+    ),
+    executable.StatementKind.FreeBox(sum: input, variant: 1),
+    executable.StatementKind.Call(
+      target: Some(after_call),
+      callee: callee_id,
+      arguments: [executable.Passing.Passed(executable.Operand.Copy(saved_first))],
+    ),
+    executable.StatementKind.Assign(
+      target: rebuilt,
+      value: executable.Value.Variant(
+        type: pair_sum,
+        variant: 1,
+        fields: [
+          executable.FieldValue(field: 0, value: executable.Operand.Copy(after_call)),
+          executable.FieldValue(field: 1, value: executable.Operand.Copy(saved_second)),
+        ],
+      ),
+    ),
+  ]
+  let lowered = finish_owned_checked(
+    own draft,
+    tested_symbol,
+    parameter_count: 1,
+    pair_sum,
+    [block_in(None, own statements, return_copy(rebuilt))],
+  )
+  assert count_box_frees(lowered) == 1
+  assert count_box_allocations(lowered) == 1
+  let ssa_draft = lowered.draft()
+  let free_symbol = signature.free_buffer().symbol
+  let steps = ssa_draft.blocks[0].steps
+  let free_index = steps.find_index(fn(step) { step is Free(..) || calls_symbol(ssa_draft, step, free_symbol) })
+  let call_index = steps.find_index(fn(step) { calls_symbol(ssa_draft, step, called_symbol) })
+  assert free_index is Some(freed_at) && call_index is Some(called_at) && freed_at < called_at
+  var memory = interpreter.Memory.empty()
+  let old_box = store_all(mut memory, [10, 32])
+  let returned = run_linked(
+    lowered,
+    [
+      identity_word(),
+      run_by_import(routines.Routine.AllocateBuffer),
+      run_by_import(routines.Routine.FreeBuffer),
+    ],
+    mut memory,
+    [old_box],
+  )
+  assert returned.length() == 1 && returned[0] != old_box
+  assert memory.read(old_box) is None
+  assert memory.read(returned[0]) == Some(10)
+  assert memory.read(returned[0] + 8) == Some(32)
+  assert memory.live_blocks().length() == 1
+}
+
+test "a potentially panicking scalar operation between FreeBox and Variant frees the box first"
+  uses Panic, RunForever
+{
+  var draft = Draft.create()
+  let word = draft.word
+  let pair_sum = make_boxed_sum(mut draft, [word, word])
+  let input = mut draft.root(mut draft.add_local(pair_sum))
+  let first = variant_field(mut draft, input, variant: 1, field: 0, type: word)
+  let second = variant_field(mut draft, input, variant: 1, field: 1, type: word)
+  let saved_first = mut draft.root(mut draft.add_local(word))
+  let saved_second = mut draft.root(mut draft.add_local(word))
+  let incremented = mut draft.root(mut draft.add_local(word))
+  let rebuilt = mut draft.root(mut draft.add_local(pair_sum))
+  let statements = [
+    executable.StatementKind.Assign(target: saved_first, value: executable.Value.Use(executable.Operand.Copy(first))),
+    executable.StatementKind.Assign(
+      target: saved_second,
+      value: executable.Value.Use(executable.Operand.Copy(second)),
+    ),
+    executable.StatementKind.FreeBox(sum: input, variant: 1),
+    compute(incremented, executable.IntegerBinary.Add, read(saved_first), number(1)),
+    executable.StatementKind.Assign(
+      target: rebuilt,
+      value: executable.Value.Variant(
+        type: pair_sum,
+        variant: 1,
+        fields: [
+          executable.FieldValue(field: 0, value: executable.Operand.Copy(incremented)),
+          executable.FieldValue(field: 1, value: executable.Operand.Copy(saved_second)),
+        ],
+      ),
+    ),
+  ]
+  let lowered = finish_owned_checked(
+    own draft,
+    tested_symbol,
+    parameter_count: 1,
+    pair_sum,
+    [block_in(None, own statements, return_copy(rebuilt))],
+  )
+  assert count_box_frees(lowered) == 1
+  assert count_box_allocations(lowered) == 1
+}
+
+test "a wrapping scalar operation between FreeBox and Variant still reuses the box"
+  uses Panic, RunForever
+{
+  var draft = Draft.create()
+  let word = draft.word
+  let pair_sum = make_boxed_sum(mut draft, [word, word])
+  let input = mut draft.root(mut draft.add_local(pair_sum))
+  let first = variant_field(mut draft, input, variant: 1, field: 0, type: word)
+  let second = variant_field(mut draft, input, variant: 1, field: 1, type: word)
+  let saved_first = mut draft.root(mut draft.add_local(word))
+  let saved_second = mut draft.root(mut draft.add_local(word))
+  let incremented = mut draft.root(mut draft.add_local(word))
+  let rebuilt = mut draft.root(mut draft.add_local(pair_sum))
+  let statements = [
+    executable.StatementKind.Assign(target: saved_first, value: executable.Value.Use(executable.Operand.Copy(first))),
+    executable.StatementKind.Assign(
+      target: saved_second,
+      value: executable.Value.Use(executable.Operand.Copy(second)),
+    ),
+    executable.StatementKind.FreeBox(sum: input, variant: 1),
+    compute(incremented, executable.IntegerBinary.WrappingAdd, read(saved_first), number(1)),
+    executable.StatementKind.Assign(
+      target: rebuilt,
+      value: executable.Value.Variant(
+        type: pair_sum,
+        variant: 1,
+        fields: [
+          executable.FieldValue(field: 0, value: executable.Operand.Copy(incremented)),
+          executable.FieldValue(field: 1, value: executable.Operand.Copy(saved_second)),
+        ],
+      ),
+    ),
+  ]
+  let lowered = finish_owned_checked(
+    own draft,
+    tested_symbol,
+    parameter_count: 1,
+    pair_sum,
+    [block_in(None, own statements, return_copy(rebuilt))],
+  )
+  assert count_box_frees(lowered) == 0
+  assert count_box_allocations(lowered) == 0
+  var memory = interpreter.Memory.empty()
+  let box_address = store_all(mut memory, [10, 32])
+  let returned = run_linked(lowered, [], mut memory, [box_address])
+  assert returned.length() == 1 && returned[0] == box_address
+  assert memory.read(box_address) == Some(11)
+  assert memory.read(box_address + 8) == Some(32)
+  assert memory.live_blocks().length() == 1
+}

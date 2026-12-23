@@ -267,6 +267,7 @@ fn lower_region[End](
     if flow.headers.contains(index) {
       mut flow.open_loop(mut writer, head: index)
     }
+    var reusable_boxes = ReusableBoxes.empty()
     var completion = Completion.Completes
     for statement in block.statements {
       let origin = mut sites.enter(statement.origin.node())
@@ -277,6 +278,7 @@ fn lower_region[End](
         mut storage,
         mut evidence,
         mut failures,
+        mut reusable_boxes,
         system,
         statement.kind,
         origin,
@@ -289,6 +291,7 @@ fn lower_region[End](
     if completion is Diverges {
       continue
     }
+    mut reusable_boxes.flush(mut writer)?
     let origin = mut sites.enter(block.terminator_origin.node())
     end_block(names, mut writer, mut texts, mut storage, evidence, mut flow, index, block.terminator, origin, leave)?
   }
@@ -3327,9 +3330,50 @@ fn write_record_into(
   accept(values.write_value(layouts, mut writer, destination, built, is_move: true))
 }
 
+type ReusableBox(box: values.Held, contents: layout.Layout)
+
+type ReusableBoxes(boxes: List[ReusableBox])
+
+fn ReusableBoxes.empty() -> ReusableBoxes {
+  ReusableBoxes(boxes: [])
+}
+
+fn ReusableBoxes.save(
+  mut self,
+  writer: mut emission.Writer,
+  box: values.Held,
+  contents: layout.Layout,
+) -> Result[Unit, LoweringError] {
+  if contents.size == 0 {
+    return accept(expansion.free_box(mut writer, box))
+  }
+  mut self.boxes.push(ReusableBox(own box, contents))
+  Ok(Unit)
+}
+
+fn ReusableBoxes.take_matching(mut self, contents: layout.Layout) -> Option[values.Held] {
+  if contents.size == 0 {
+    return None
+  }
+  let index = self.boxes.find_index(fn(entry) {
+    entry.contents.size == contents.size && entry.contents.alignment == contents.alignment
+  })?
+  Some(mut self.boxes.swap_remove(index).box)
+}
+
+fn ReusableBoxes.flush(mut self, writer: mut emission.Writer) -> Result[Unit, LoweringError] {
+  while mut self.boxes.try_pop() is Some(entry)
+    decreases self.boxes.length()
+  {
+    accept(expansion.free_box(mut writer, entry.box))?
+  }
+  Ok(Unit)
+}
+
 fn write_variant_into(
   types: type_layouts.Types,
   writer: mut emission.Writer,
+  reusable_boxes: mut ReusableBoxes,
   destination: values.Location,
   sum: compilation_input.TypeId,
   variant: UInt64,
@@ -3347,7 +3391,16 @@ fn write_variant_into(
   }
   let contents = typed(types.find_box(sum, variant))?
   let held = move_value(accept(values.construct_record(layouts, mut writer, contents, components))?)
-  let box = accept(expansion.allocate_box(layouts, mut writer, held, contents, origin))?
+  let box = match mut reusable_boxes.take_matching(contents) {
+    Some(reused) => {
+      accept(values.write_value(layouts, mut writer, accept(reused.follow())?, held.value, is_move: held.is_moved))?
+      own reused
+    }
+    None => {
+      mut reusable_boxes.flush(mut writer)?
+      accept(expansion.allocate_box(layouts, mut writer, held, contents, origin))?
+    }
+  }
   let pointer = move_value(values.Value.Scalar(held: own box, type: scalar.Scalar.Pointer))
   accept(values.write_variant(layouts, mut writer, destination, produced, variant, [own pointer]))
 }
@@ -3381,6 +3434,7 @@ fn assign_value(
   writer: mut emission.Writer,
   storage: mut Storage,
   failures: mut expansion.Failures,
+  reusable_boxes: mut ReusableBoxes,
   target: executable.PlaceId,
   value: executable.Value,
   origin: ssa.Origin,
@@ -3414,7 +3468,16 @@ fn assign_value(
       let types = typed(names.types.find_variant(constructed, variant))?.fields
       let components = consume_fields(names, mut writer, storage, types, fields)?
       let destination = locate(names, mut writer, storage, target)?
-      write_variant_into(names.types, mut writer, destination, constructed, variant, own components, origin)
+      write_variant_into(
+        names.types,
+        mut writer,
+        mut reusable_boxes,
+        destination,
+        constructed,
+        variant,
+        own components,
+        origin,
+      )
     }
     Array(element, elements) => {
       var components: List[values.Component] = List.with_capacity(elements.length())
@@ -5061,19 +5124,54 @@ fn operate(
   Ok(Completion.Completes)
 }
 
-fn free_box(
+fn integer_binary_can_panic(operation: executable.IntegerBinary) -> Bool {
+  match operation {
+    Add | Subtract | Multiply | Divide | Remainder => true
+    WrappingAdd | WrappingSubtract | WrappingMultiply | MultiplyHigh | And | Or | ExclusiveOr => false
+  }
+}
+
+fn scalar_can_panic(expression: executable.ScalarExpression) -> Bool {
+  match expression {
+    IntegerUnary(operation: Negate, ..) => true
+    IntegerUnary(operation: Complement | SwapBytes, ..) => false
+    IntegerBinary(operation, ..) => integer_binary_can_panic(operation)
+    Shift(operation: Left | Right, ..) => true
+    Shift(operation: RotateLeft | RotateRight, ..) => false
+    Convert(..) => true
+    CountBits(..)
+    | TestIntegers(..)
+    | FloatUnary(..)
+    | FloatBinary(..)
+    | TestFloats(..)
+    | IsNan(..)
+    | FusedMultiplyAdd(..)
+    | FloatBits(..)
+    | FloatFromBits(..)
+    | Fits(..)
+    | Not(..)
+    | Discriminant(..)
+    | VectorUnary(..)
+    | VectorBinary(..) => false
+  }
+}
+
+fn save_reusable_box(
   names: Names,
   writer: mut emission.Writer,
   storage: Storage,
+  reusable_boxes: mut ReusableBoxes,
   sum: executable.PlaceId,
   variant: UInt64,
 ) -> Result[Unit, LoweringError] {
   let reached = locate(names, mut writer, storage, sum)?
-  let contents = typed(names.types.find(names.find_place(sum)?.type))?
+  let sum_type = names.find_place(sum)?.type
+  let contents = typed(names.types.find(sum_type))?
+  let box_layout = typed(names.types.find_box(sum_type, variant))?
   let offset = accept(values.find_payload_offset(names.types.layouts(), contents, variant, index: 0))?
   let payload = accept(reached.field(offset))?
   let box = accept(payload.load(mut writer, scalar.Scalar.Pointer))?
-  accept(expansion.free_box(mut writer, box))
+  mut reusable_boxes.save(mut writer, box, box_layout)
 }
 
 fn is_direct_local_place(
@@ -5141,16 +5239,26 @@ fn lower_statement(
   storage: mut Storage,
   evidence: mut EvidenceRecords,
   failures: mut expansion.Failures,
+  reusable_boxes: mut ReusableBoxes,
   system: libc.System,
   statement: executable.StatementKind,
   origin: ssa.Origin,
 ) -> Result[Completion, LoweringError] {
   match statement {
-    Assign(target, value) => assign_value(names, mut writer, mut storage, mut failures, target, value, origin)?
-    Operate(target, operation) =>
+    Assign(target, value) => {
+      if value is Scalar(expression) && scalar_can_panic(expression) {
+        mut reusable_boxes.flush(mut writer)?
+      }
+      assign_value(names, mut writer, mut storage, mut failures, mut reusable_boxes, target, value, origin)?
+    }
+    Operate(target, operation) => {
+      mut reusable_boxes.flush(mut writer)?
       return operate(names, mut writer, mut texts, mut storage, evidence, mut failures, system, target, operation, origin)
-    Call(target, callee, arguments) =>
+    }
+    Call(target, callee, arguments) => {
+      mut reusable_boxes.flush(mut writer)?
       call_assign(names, mut writer, mut storage, evidence, target, callee, arguments, origin)?
+    }
     Bind(local, source) => {
       let reached = locate(names, mut writer, storage, source)?
       mut storage.locations.insert(local.index, own reached)
@@ -5160,11 +5268,13 @@ fn lower_statement(
       mut storage.locations.insert(local.index, accept(implementation.follow())?)
     }
     CheckIndex(sequence, index) => {
+      mut reusable_boxes.flush(mut writer)?
       let buffer = open_buffer(names, mut writer, storage, sequence)?
       let position = read_number(names, mut writer, storage, index.value)?
       accept(buffer.check_index(mut writer, mut failures, position, origin))?
     }
     CheckRange(sequence, start, stop) => {
+      mut reusable_boxes.flush(mut writer)?
       let buffer = open_buffer(names, mut writer, storage, sequence)?
       let first = read_number(names, mut writer, storage, start.value)?
       let last = match stop {
@@ -5173,19 +5283,33 @@ fn lower_statement(
       }
       accept(buffer.check_range(mut writer, mut failures, first, last, origin))?
     }
-    ChangeBuffer(effect) => change_buffer(names, mut writer, storage, mut failures, effect, origin)?
+    ChangeBuffer(effect) => {
+      mut reusable_boxes.flush(mut writer)?
+      change_buffer(names, mut writer, storage, mut failures, effect, origin)?
+    }
     Assert(condition, message) => {
+      mut reusable_boxes.flush(mut writer)?
       let holds = read_number(names, mut writer, storage, condition.value)?
       expansion.check_assertion(mut writer, mut failures, holds, copy message, origin)
     }
-    FreeBox(sum, variant) => free_box(names, mut writer, storage, sum, variant)?
-    ChangeRuntime(effect) => change_runtime(names, mut writer, storage, effect, origin)?
-    Provide(id, provision) => bind_provider(names, mut writer, storage, mut evidence, id, provision)?
+    FreeBox(sum, variant) => save_reusable_box(names, mut writer, storage, mut reusable_boxes, sum, variant)?
+    ChangeRuntime(effect) => {
+      mut reusable_boxes.flush(mut writer)?
+      change_runtime(names, mut writer, storage, effect, origin)?
+    }
+    Provide(id, provision) => {
+      mut reusable_boxes.flush(mut writer)?
+      bind_provider(names, mut writer, storage, mut evidence, id, provision)?
+    }
     Echo(text) => {
+      mut reusable_boxes.flush(mut writer)?
       let echoed = locate_stored(names, mut writer, storage, text)?
       accept(expansion.echo_text(names.types.layouts(), mut writer, echoed, origin))?
     }
-    Drop(place) => drop_place(names, mut writer, storage, place)?
+    Drop(place) => {
+      mut reusable_boxes.flush(mut writer)?
+      drop_place(names, mut writer, storage, place)?
+    }
     EndStorage(locals) => storage.end(mut writer, locals)
   }
   Ok(Completion.Completes)
