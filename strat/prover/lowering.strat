@@ -8,6 +8,7 @@ use prover.encoding
 use prover.ir
 use prover.logic
 use prover.lowering.analysis as analysis_module
+use prover.lowering.contracts
 use prover.lowering.graph_obligations
 use prover.lowering.lower
 use prover.lowering.sizes
@@ -43,11 +44,38 @@ internal fn ProgramModel.home_module(self, home: identity.DefinitionId) -> view 
   self.core_definitions.read_declaration(home).module_path
 }
 
-type Delegation(callee: identity.DefinitionId, conditional: Bool)
+type Delegation =
+  | Direct(callee: identity.DefinitionId, conditional: Bool)
+  | Callback(callee: identity.DefinitionId, conditional: Bool, combinator: identity.DefinitionId, argument: UInt64, arity: UInt64)
+  | Parameter(local: core.Local)
 
 fn collect_delegates(expression: core.Expression, conditional: Bool, calls: mut List[Delegation]) {
   match expression.kind {
-    Call(callee: (target: Function(callee, ..), ..), ..) => mut calls.push(Delegation(callee, conditional))
+    Call(callee, arguments, ..) => {
+      for index, argument in arguments.enumerate() {
+        if !argument.is_proof && argument.value is Value(value) {
+          collect_delegates(value, conditional, mut calls)
+          if value.kind is FunctionValue(function, ..) && callee.target is Function(callee: combinator, ..) {
+            mut calls.push(Delegation.Callback(callee: function, conditional, combinator, argument: index, arity: arguments.length()))
+          }
+        }
+      }
+      if callee.target is Function(callee, ..) {
+        mut calls.push(Delegation.Direct(callee, conditional))
+      } else if callee.target is Indirect(operand) && call_edges.find_operand_place(operand) is Some(place)
+        && place.projections.is_empty() && place.root is Local(local, ..)
+      {
+        mut calls.push(Delegation.Parameter(copy local))
+      }
+    }
+    Construct(fields, ..) | CheckedConstruct(fields, ..) => {
+      for field in fields {
+        if !field.is_proof { collect_delegates(field.value, conditional, mut calls) }
+      }
+    }
+    Tuple(elements) | SequenceLiteral(elements) => {
+      for element in elements { collect_delegates(element, conditional, mut calls) }
+    }
     Return(value: Some(value)) => collect_delegates(value, conditional, mut calls)
     Block(body) => collect_block_delegates(body, conditional, mut calls)
     If(condition, then_branch, else_branch) => {
@@ -61,7 +89,8 @@ fn collect_delegates(expression: core.Expression, conditional: Bool, calls: mut 
       }
       for arm in arms {
         if arm.guard is Some(guard) { collect_delegates(guard, conditional: true, mut calls) }
-        collect_block_delegates(arm.body, conditional: true, mut calls)
+        let guarded = conditional || arm.guard.is_some() || arm.patterns.any(fn(pattern) { !(pattern.kind is Wildcard) })
+        collect_block_delegates(arm.body, conditional: guarded, mut calls)
       }
     }
     _ => {}
@@ -71,6 +100,9 @@ fn collect_delegates(expression: core.Expression, conditional: Bool, calls: mut 
 fn collect_block_delegates(body: core.Block, conditional: Bool, calls: mut List[Delegation]) {
   for statement in body.statements {
     match statement.kind {
+      While(condition, body: iteration, ..) if condition.kind is Boolean(value) && value => {
+        collect_block_delegates(iteration, conditional, mut calls)
+      }
       Let(value: Value(expression), is_proof: false, ..) | Evaluate(expression) | Assign(value: expression, ..) => {
         collect_delegates(expression, conditional, mut calls)
       }
@@ -78,6 +110,18 @@ fn collect_block_delegates(body: core.Block, conditional: Bool, calls: mut List[
     }
   }
   if body.value is Some(value) { collect_delegates(value, conditional, mut calls) }
+}
+
+fn invokes_parameter(definitions: program.Program, combinator: identity.DefinitionId, argument: UInt64, arity: UInt64) -> Bool
+  uses Panic
+{
+  let Some(Function(specification, body: Some(body), ..)) = definitions.find_definition(combinator) else { return false }
+  let offset = contracts.contract_parameter_alignment_offset(specification.parameters, argument_count: arity)
+  if !contracts.delegated_arguments(specification, offset).contains(argument) || argument < offset { return false }
+  let Some(parameter) = specification.parameters.get(argument - offset) else { return false }
+  var calls: List[Delegation] = []
+  collect_block_delegates(body, conditional: false, mut calls)
+  calls.contains(Delegation.Parameter(copy parameter.local))
 }
 
 fn rank_delegates(
@@ -119,18 +163,27 @@ fn delegation_depths(
         var calls: List[Delegation] = []
         collect_block_delegates(body, conditional: false, mut calls)
         for call in calls {
-          if !groups.same_component(caller, call.callee) { continue }
-          if call.conditional { mut conditional.push((caller, call.callee)) }
-          else { mut targets.push(call.callee) }
+          let callee, guarded = match call {
+            Direct(callee: target, conditional: guarded) | Callback(callee: target, conditional: guarded, ..) => (target, guarded)
+            Parameter(_) => continue
+          }
+          if !groups.same_component(caller, callee) { continue }
+          if call is Callback(combinator, argument, arity, ..) && !invokes_parameter(definitions, combinator, argument, arity) {
+            continue
+          }
+          if guarded { mut conditional.push((caller, callee)) }
+          else { mut targets.push(callee) }
         }
       }
       mut edges.insert(caller, own targets)
     }
     if !conditional.is_empty() {
       var ranks: Map[identity.DefinitionId, UInt64] = [:]
-      rank_delegates(members, edges, mut ranks)
+      var all_edges = copy edges
+      for caller, callee in conditional { mut all_edges[caller].push(callee) }
+      rank_delegates(members, all_edges, mut ranks)
       for caller, callee in conditional {
-        if ranks[caller] == ranks[callee] { mut edges[caller].push(callee) }
+        if ranks[caller] > ranks[callee] { mut edges[caller].push(callee) }
       }
     }
     rank_delegates(members, edges, mut depths)
