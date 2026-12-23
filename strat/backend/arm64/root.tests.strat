@@ -269,7 +269,7 @@ test "a displacement beyond both forms has no encoding" {
 }
 
 test "a stride of 24 bytes takes two additions" uses Panic {
-  var supply = RegisterSupply(classes: [], demanded: [], copies_static_values: false)
+  var supply = RegisterSupply(classes: [], rematerializable: [:], demanded: [], copies_static_values: false)
   var code: List[Instruction] = []
   add_scaled(mut supply, mut code, virtual(9), base: virtual(8), index: virtual(7), stride: 24)
   expect_words(encode_with(code[0], [0, 1, 1]), [0x8B01_0420])
@@ -660,9 +660,10 @@ fn assemble_sample(draft: own ssa.Draft, system: System) -> Assembly
   let stack_bytes = program.stack_bytes
   let (problem, code) = separate(own program)
   let proposal = keep_in_slots(problem)
-  let saved = list_saved_registers(problem, proposal, list_preserved_registers())
+  let transfers = transfers_of_moves(proposal.moves)
+  let saved = list_saved_registers(problem, proposal, transfers, list_preserved_registers())
   let frame = plan_frame(stack_bytes, proposal.spill_slots, own saved).expect("the frame fits")
-  emit_program(own code, proposal, frame, tested_symbol).expect("the proposal is encodable")
+  emit_program(own code, proposal, transfers, rematerializable: [], frame, tested_symbol).expect("the proposal is encodable")
 }
 
 test "an addition of a product with one user is a multiply-add" uses Panic {
@@ -1352,10 +1353,12 @@ test "a cold callee saves and restores occupied general registers except its ret
   let program = select_program(lowered, slots, System.Macos, modern_features).expect("the program is selected")
   let stack_bytes = program.stack_bytes
   let (problem, ..) = separate(own program)
-  let proposal = registers.allocate(problem).expect("the allocation succeeds").accepted()
+  let allocation = registers.allocate(problem).expect("the allocation succeeds")
+  let proposal = allocation.accepted()
   let saved = list_saved_registers(
     problem,
     proposal,
+    allocation.transfers(),
     list_preserved_registers_of(lowered.header().function.signature),
   )
   assert !saved.contains(registers.PhysicalRegister(0))
@@ -1710,7 +1713,7 @@ test "a caller with callee clobbers keeps live values in untouched caller-saved 
   let allocation = registers.allocate(problem).expect("the allocation succeeds")
   let proposal = allocation.accepted()
   assert proposal.spill_slots == 0
-  let saved = list_saved_registers(problem, proposal, list_preserved_registers())
+  let saved = list_saved_registers(problem, proposal, allocation.transfers(), list_preserved_registers())
   assert saved.is_empty()
 }
 
@@ -1740,4 +1743,93 @@ test "a function with an indirect call conservatively reports full caller-saved 
   )
   let full = full_native_clobber_mask()
   assert (generated.clobbers & full) == full
+}
+
+test "a multi-word constant live across a call under high pressure is rematerialized instead of spilled" uses Panic {
+  let parameter_count: UInt64 = 11
+  let parameters = List.filled(word, count: parameter_count)
+  var sample = Sample.with_signature(parameters, [word], signature.Convention.Native)
+  var inputs: List[ssa.ValueId] = []
+  for index in 0..parameter_count
+    invariant inputs.length() == index
+  {
+    mut inputs.push(mut sample.parameter(word))
+  }
+  let wide_constant = mut sample.integer(word, 0x1234_5678_9ABC_DEF0)
+  let before_call = mut sample.combine(meaning.IntegerBinary.ExclusiveOr, scalar.Width.Bits64, inputs[0], wide_constant)
+  let callee = mut sample.builder.declare(
+    examples.define_function(
+      symbol.Symbol.Item(high: 9, low: 1),
+      examples.describe_as(signature.Convention.Native, [word], [word]),
+    ),
+  )
+  let returned = mut sample.builder.output(ssa.ValueType.Scalar(word))
+  let effects = ssa.MemoryEffects(reads: [], writes: [], consumes: [], creates: [])
+  mut sample.builder.add_step(
+    sample.entry,
+    ssa.Step.Call(callee, arguments: [before_call], results: [returned], own effects, site: None),
+  )
+  var total = returned
+  for index in 0..parameter_count {
+    total = mut sample.combine(meaning.IntegerBinary.Add, scalar.Width.Bits64, total, inputs[index])
+  }
+  let result = mut sample.combine(meaning.IntegerBinary.ExclusiveOr, scalar.Width.Bits64, total, wide_constant)
+  let checked = ssa.check(own sample.finish([result])).expect("the function is valid")
+  let placement = stack_slots.place_slots(checked.draft()).expect("the slots fit")
+  let lowered = ssa.lower(own checked)
+  let program = select_program(lowered, placement, System.Macos, modern_features).expect("the program is selected")
+  let candidates = copy program.rematerializable
+  let (problem, ..) = separate(own program)
+  let rematerializable = build_rematerializable(problem, candidates)
+  let flags = rematerializable.map(fn(definition) { definition is Some(_) })
+  let without_remat = registers.allocate(problem).expect("baseline allocation succeeds")
+  let with_remat = registers.allocate_with_rematerialization(problem, flags).expect(
+    "rematerialized allocation succeeds",
+  )
+  let has_rematerialize = with_remat.transfers().any(fn(insertion) {
+    insertion.transfers.any(fn(transfer) { transfer is Rematerialize(..) })
+  })
+  assert has_rematerialize
+  assert with_remat.accepted().spill_slots < without_remat.accepted().spill_slots
+  let fragment = generate(lowered, placement: Some(own placement), "remat_constant", System.Macos, modern_features)
+  assert !fragment.bytes.is_empty()
+}
+
+test "compute_clobbers and list_saved_registers include registers written by rematerialization transfers" uses Panic {
+  var sample = Sample.with_signature([word], [word], signature.Convention.Native)
+  let parameter = mut sample.parameter(word)
+  let checked = ssa.check(own sample.finish([parameter])).expect("the function is valid")
+  let placement = stack_slots.place_slots(checked.draft()).expect("the slots fit")
+  let lowered = ssa.lower(own checked)
+  let program = select_program(lowered, placement, System.Macos, modern_features).expect("the program is selected")
+  let stack_bytes = program.stack_bytes
+  let (problem, code) = separate(own program)
+  let allocation = registers.allocate(problem).expect("the allocation succeeds")
+  let proposal = allocation.accepted()
+  let caller_saved_target = registers.PhysicalRegister(11)
+  let callee_saved_target = registers.PhysicalRegister(20)
+  let transfers = [
+    registers.InsertedTransfers(
+      point: registers.MovePoint(block: 0, before_step: 0),
+      transfers: [
+        registers.Transfer.Rematerialize(
+          register: registers.VirtualRegister(0),
+          target: caller_saved_target,
+          class: registers.RegisterClass.General,
+        ),
+        registers.Transfer.Rematerialize(
+          register: registers.VirtualRegister(0),
+          target: callee_saved_target,
+          class: registers.RegisterClass.General,
+        ),
+      ],
+    ),
+  ]
+  let described = lowered.header().function.signature
+  let saved = list_saved_registers(problem, proposal, transfers, list_preserved_registers_of(described))
+  assert saved.contains(callee_saved_target)
+  let frame = plan_frame(stack_bytes, proposal.spill_slots, own saved).expect("the frame fits")
+  let clobbers = compute_clobbers(problem, code, proposal, transfers, frame, described, callee_clobbers: [:])
+  assert (clobbers & register_mask(caller_saved_target)) != 0
+  assert (clobbers & register_mask(callee_saved_target)) == 0
 }

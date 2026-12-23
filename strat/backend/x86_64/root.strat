@@ -247,48 +247,224 @@ fn select_element_address(
   Some(Unit)
 }
 
-fn group_moves(moves: List[registers.InsertedMoves]) -> Map[registers.MovePoint, List[registers.Move]] {
-  var grouped: Map[registers.MovePoint, List[registers.Move]] = [:]
-  for inserted in moves {
-    mut grouped.get_or_insert(inserted.point, default: []).append_items(inserted.moves)
+type Rematerializable =
+  | Integer(bits: UInt64)
+  | FloatZero(precision: meaning.Precision)
+  | SlotAddress(slot: UInt64, displacement: Displacement)
+  | SymbolAddress(symbol: symbol.Symbol, displacement: Displacement)
+  | ImportAddress(symbol: symbol.Import)
+
+fn Rematerializable.class(self) -> registers.RegisterClass
+  cost time O(1)
+{
+  match self {
+    FloatZero(_) => registers.RegisterClass.FloatingPoint
+    Integer(_) | SlotAddress(..) | SymbolAddress(..) | ImportAddress(_) => registers.RegisterClass.General
+  }
+}
+
+fn record_definition(counts: mut List[UInt64], register: registers.VirtualRegister) {
+  if mut counts.get_mut(register.index) is Some(count) && count < 2 {
+    count += 1
+  }
+}
+
+fn find_rematerializable(selection: Selection) -> List[Option[Rematerializable]]
+  ensures result.length() == selection.problem.classes.length()
+{
+  let register_count = selection.problem.classes.length()
+  var definition_counts: List[UInt64] = List.filled(0, count: register_count)
+  for block in selection.problem.blocks {
+    for parameter in block.parameters {
+      record_definition(mut definition_counts, parameter)
+    }
+    for step in block.steps {
+      for operand in step.registers {
+        if operand.output() is Some(register) {
+          record_definition(mut definition_counts, register)
+        }
+      }
+      for fixed in step.fixed {
+        if fixed.operand.output() is Some(register) {
+          record_definition(mut definition_counts, register)
+        }
+      }
+    }
+  }
+  var candidates: List[Option[Rematerializable]] = List.filled(None, count: register_count)
+  for block in selection.blocks {
+    for step in block.steps {
+      match step.instruction {
+        LoadInteger(value, target) => {
+          if mut candidates.get_mut(target.index) is Some(slot) {
+            slot = Some(Rematerializable.Integer(bits: value))
+          }
+        }
+        LoadFloatConstant(precision, bits: 0, target) => {
+          if mut candidates.get_mut(target.index) is Some(slot) {
+            slot = Some(Rematerializable.FloatZero(precision))
+          }
+        }
+        LoadAddress(address: (base: SlotBase(slot: stack_slot, index: None), displacement), target) => {
+          if mut candidates.get_mut(target.index) is Some(slot) {
+            slot = Some(Rematerializable.SlotAddress(slot: stack_slot, displacement))
+          }
+        }
+        LoadAddress(address: (base: SymbolBase(item), displacement), target) => {
+          if mut candidates.get_mut(target.index) is Some(slot) {
+            slot = Some(Rematerializable.SymbolAddress(symbol: item, displacement))
+          }
+        }
+        LoadImport(symbol: imported, target) => {
+          if mut candidates.get_mut(target.index) is Some(slot) {
+            slot = Some(Rematerializable.ImportAddress(symbol: copy imported))
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  var definitions: List[Option[Rematerializable]] = []
+  for index in 0..register_count
+    invariant definitions.length() == index
+  {
+    let entry: Option[Rematerializable] = match candidates.get(index) {
+      Some(Some(definition)) if definition_counts.get(index) == Some(1)
+        && definition.class() == selection.problem.classes[index] => Some(copy definition)
+      _ => None
+    }
+    mut definitions.push(own entry)
+  }
+  own definitions
+}
+
+fn list_occupied_registers(
+  problem: registers.Problem,
+  proposal: registers.Proposal,
+  transfers: List[registers.InsertedTransfers],
+) -> List[registers.PhysicalRegister] {
+  var occupied = registers.list_occupied(problem, proposal)
+  for insertion in transfers {
+    for transfer in insertion.transfers {
+      match transfer {
+        Copy(move) => {
+          if move.target is InRegister(register) {
+            mut occupied.push(register)
+          }
+        }
+        Rematerialize(target, ..) => mut occupied.push(target)
+      }
+    }
+  }
+  occupied
+}
+
+fn transfers_of_moves(moves: List[registers.InsertedMoves]) -> List[registers.InsertedTransfers] {
+  moves.map(fn(insertion) {
+    registers.InsertedTransfers(
+      point: insertion.point,
+      transfers: insertion.moves.map(fn(move) { registers.Transfer.Copy(move) }),
+    )
+  })
+}
+
+fn group_transfers(
+  transfers: List[registers.InsertedTransfers],
+) -> Map[registers.MovePoint, List[registers.Transfer]] {
+  var grouped: Map[registers.MovePoint, List[registers.Transfer]] = [:]
+  for inserted in transfers {
+    mut grouped.get_or_insert(inserted.point, default: []).append_items(inserted.transfers)
   }
   grouped
 }
 
-fn emit_moves(
+fn emit_rematerialization(
+  code: mut encoding.Code,
   frame: Frame,
-  moves: Map[registers.MovePoint, List[registers.Move]],
+  definition: Rematerializable,
+  target: registers.PhysicalRegister,
+) -> Option[Unit] {
+  let register = register_from(target)
+  match definition {
+    Integer(bits) => {
+      if bits == 0 {
+        mut code.clear(register)
+      } else {
+        mut code.load_immediate(register, bits)
+      }
+    }
+    FloatZero(precision) => load_float_constant(mut code, precision, register, bits: 0)
+    SlotAddress(slot, displacement) => {
+      let memory = frame.resolve(Address(base: AddressBase.SlotBase(slot, index: None), displacement)).ok()?
+      mut code.load_address(register, memory)
+    }
+    SymbolAddress(symbol: item, displacement) => {
+      let memory = frame.resolve(Address(base: AddressBase.SymbolBase(item), displacement)).ok()?
+      mut code.load_address(register, memory)
+    }
+    ImportAddress(symbol: imported) => {
+      let slot = encoding.Memory.AtSymbol(referent: symbol.Referent.Imported(copy imported), offset: 0)
+      mut code.load(wide, register, slot)
+    }
+  }
+  Some(Unit)
+}
+
+fn emit_transfers(
+  frame: Frame,
+  transfers: Map[registers.MovePoint, List[registers.Transfer]],
+  rematerializable: List[Option[Rematerializable]],
   point: registers.MovePoint,
 ) -> Option[encoding.Code] {
   var code = encoding.Code.empty()
-  if moves.get(point) is Some(inserted) {
-    for move in inserted {
-      emit_move(mut code, frame, move)?
+  if transfers.get(point) is Some(inserted) {
+    for transfer in inserted {
+      match transfer {
+        Copy(move) => emit_move(mut code, frame, move)?
+        Rematerialize(register, target, ..) => {
+          let definition = (rematerializable.get(register.index)?)?
+          emit_rematerialization(mut code, frame, definition, target)?
+        }
+      }
     }
   }
   Some(own code)
 }
 
-fn update_flag_for_moves(
+fn update_flag_for_transfers(
   flag: Option[ZeroFlag],
   frame: Frame,
-  moves: Map[registers.MovePoint, List[registers.Move]],
+  transfers: Map[registers.MovePoint, List[registers.Transfer]],
+  rematerializable: List[Option[Rematerializable]],
   point: registers.MovePoint,
 ) -> Option[Option[ZeroFlag]] {
   var current = flag
-  if moves.get(point) is Some(inserted) {
-    for move in inserted {
-      let source = frame.place(move.source).ok()?
-      let target = frame.place(move.target).ok()?
-      match target {
-        InRegister(register) => {
-          if move.class is General {
-            current = invalidate_flag(current, register)
+  if transfers.get(point) is Some(inserted) {
+    for transfer in inserted {
+      match transfer {
+        Copy(move) => {
+          let source = frame.place(move.source).ok()?
+          let target = frame.place(move.target).ok()?
+          match target {
+            InRegister(register) => {
+              if move.class is General {
+                current = invalidate_flag(current, register)
+              }
+            }
+            InMemory(_) => {
+              if source is InMemory(_) {
+                current = invalidate_flag(current, encoding.r11)
+              }
+            }
           }
         }
-        InMemory(_) => {
-          if source is InMemory(_) {
-            current = invalidate_flag(current, encoding.r11)
+        Rematerialize(register, target, ..) => {
+          let definition = (rematerializable.get(register.index)?)?
+          match definition {
+            Integer(bits: 0) => current = None
+            Integer(_) | SlotAddress(..) | SymbolAddress(..) | ImportAddress(_) =>
+              current = invalidate_flag(current, register_from(target))
+            FloatZero(_) => {}
           }
         }
       }
@@ -297,15 +473,24 @@ fn update_flag_for_moves(
   Some(current)
 }
 
-fn is_transparent(block: CodeBlock, index: UInt64, moves: Map[registers.MovePoint, List[registers.Move]]) -> Bool {
-  block.splits_edge && block.steps.is_empty() && !moves.contains_key(registers.MovePoint(block: index, before_step: 0))
+fn is_transparent(
+  block: CodeBlock,
+  index: UInt64,
+  transfers: Map[registers.MovePoint, List[registers.Transfer]],
+) -> Bool {
+  block.splits_edge
+    && block.steps.is_empty()
+    && !transfers.contains_key(registers.MovePoint(block: index, before_step: 0))
 }
 
-fn list_destinations(blocks: List[CodeBlock], moves: Map[registers.MovePoint, List[registers.Move]]) -> List[UInt64] {
+fn list_destinations(
+  blocks: List[CodeBlock],
+  transfers: Map[registers.MovePoint, List[registers.Transfer]],
+) -> List[UInt64] {
   var destinations: List[UInt64] = []
   for index, block in blocks.enumerate() {
     mut destinations.push(match block.exit {
-      Jump(target) if is_transparent(block, index, moves) => target
+      Jump(target) if is_transparent(block, index, transfers) => target
       _ => index
     })
   }
@@ -335,9 +520,15 @@ fn emit_branch(pieces: mut List[Piece], test: FlagTest, yes: UInt64, no: UInt64,
   }
 }
 
-fn emit_blocks(blocks: own List[CodeBlock], proposal: registers.Proposal, frame: Frame) -> Option[List[Piece]] {
-  let moves = group_moves(proposal.moves)
-  let destinations = list_destinations(blocks, moves)
+fn emit_blocks(
+  blocks: own List[CodeBlock],
+  proposal: registers.Proposal,
+  transfers: List[registers.InsertedTransfers],
+  rematerializable: List[Option[Rematerializable]],
+  frame: Frame,
+) -> Option[List[Piece]] {
+  let grouped_transfers = group_transfers(transfers)
+  let destinations = list_destinations(blocks, grouped_transfers)
   if proposal.operands.length() != blocks.length() {
     return None
   }
@@ -369,8 +560,8 @@ fn emit_blocks(blocks: own List[CodeBlock], proposal: registers.Proposal, frame:
     var zero_flag: Option[ZeroFlag] = None
     for (instruction, origins) in own steps {
       let point = registers.MovePoint(block: number, before_step: position)
-      mut pieces.push(Piece.Straight(emit_moves(frame, moves, point)?))
-      zero_flag = update_flag_for_moves(zero_flag, frame, moves, point)?
+      mut pieces.push(Piece.Straight(emit_transfers(frame, grouped_transfers, rematerializable, point)?))
+      zero_flag = update_flag_for_transfers(zero_flag, frame, grouped_transfers, rematerializable, point)?
       let located = locate(frame, instruction, block_locations.get(position)?).ok()?
       position = integers.checked_add(position, 1)?
       zero_flag = emit_instruction(mut pieces, frame, located, table, zero_flag)?
@@ -387,12 +578,12 @@ fn emit_blocks(blocks: own List[CodeBlock], proposal: registers.Proposal, frame:
       }
     }
     let exit_point = registers.MovePoint(block: number, before_step: step_count)
-    let final_moves = emit_moves(frame, moves, exit_point)?
-    if exit is Stop && final_moves.length() > 0 {
+    let final_transfers = emit_transfers(frame, grouped_transfers, rematerializable, exit_point)?
+    if exit is Stop && final_transfers.length() > 0 {
       return None
     }
-    mut pieces.push(Piece.Straight(own final_moves))
-    zero_flag = update_flag_for_moves(zero_flag, frame, moves, exit_point)?
+    mut pieces.push(Piece.Straight(own final_transfers))
+    zero_flag = update_flag_for_transfers(zero_flag, frame, grouped_transfers, rematerializable, exit_point)?
     match exit {
       Stop => {}
       Jump(target) => {
@@ -433,16 +624,18 @@ fn assemble_with_clobbers(
   selection: own Selection,
   placement: Option[stack_slots.Placement],
   proposal: registers.Proposal,
+  transfers: List[registers.InsertedTransfers],
+  rematerializable: List[Option[Rematerializable]],
   callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> Option[Generated] {
   let arranged: Result[Frame, FrameError] = match placement {
-    Some(slots) => arrange_frame(selection, slots, proposal)
+    Some(slots) => arrange_frame(selection, slots, proposal, transfers)
     None => Err(FrameError.LargerThanStack)
   }
   let (pieces, clobbers) = match own arranged {
     Ok(frame) => {
-      let clobbers = compute_clobbers(selection, proposal, frame, described, callee_clobbers)
-      (emit_blocks(own selection.blocks, proposal, frame)?, clobbers)
+      let clobbers = compute_clobbers(selection, proposal, transfers, frame, described, callee_clobbers)
+      (emit_blocks(own selection.blocks, proposal, transfers, rematerializable, frame)?, clobbers)
     }
     Err(LargerThanStack) => (exhaust_stack(), full_native_clobber_mask())
   }
@@ -456,12 +649,13 @@ fn assemble(
   placement: Option[stack_slots.Placement],
   proposal: registers.Proposal,
 ) -> Option[object.Fragment] {
+  let transfers = transfers_of_moves(proposal.moves)
   let arranged: Result[Frame, FrameError] = match placement {
-    Some(slots) => arrange_frame(selection, slots, proposal)
+    Some(slots) => arrange_frame(selection, slots, proposal, transfers)
     None => Err(FrameError.LargerThanStack)
   }
   let pieces = match own arranged {
-    Ok(frame) => emit_blocks(own selection.blocks, proposal, frame)?
+    Ok(frame) => emit_blocks(own selection.blocks, proposal, transfers, rematerializable: [], frame)?
     Err(LargerThanStack) => exhaust_stack()
   }
   Some(finish_fragment(item, name, render(pieces)?))
@@ -1109,11 +1303,13 @@ fn narrowed_call_clobbers(
 fn compute_clobbers(
   selection: Selection,
   proposal: registers.Proposal,
+  transfers: List[registers.InsertedTransfers],
   frame: Frame,
   described: signature.Signature,
   callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> UInt64 {
-  var mask = mask_of_registers(registers.list_occupied(selection.problem, proposal)) | register_mask(scratch_register)
+  var mask = mask_of_registers(list_occupied_registers(selection.problem, proposal, transfers))
+    | register_mask(scratch_register)
   for block in selection.blocks {
     for step in block.steps {
       if step.instruction is Call(Function(callee_symbol)) {
@@ -2799,8 +2995,9 @@ fn arrange_frame(
   selection: Selection,
   placement: stack_slots.Placement,
   proposal: registers.Proposal,
+  transfers: List[registers.InsertedTransfers],
 ) -> Result[Frame, FrameError] {
-  let occupied = registers.list_occupied(selection.problem, proposal)
+  let occupied = list_occupied_registers(selection.problem, proposal, transfers)
   var saved: List[encoding.Register] = []
   for register in selection.preserved {
     if occupied.contains(register) {
@@ -6236,7 +6433,9 @@ public fn generate_with_clobbers(
   let Some(selection) = own selected else {
     Panic.crash("instruction selection for x86-64 has no code for ${name}")
   }
-  let allocation = match registers.allocate(selection.problem) {
+  let rematerializable = find_rematerializable(selection)
+  let rematerializable_flags = rematerializable.map(fn(definition) { definition is Some(_) })
+  let allocation = match registers.allocate_with_rematerialization(selection.problem, rematerializable_flags) {
     Ok(allocation) => own allocation
     Err(violation) => Panic.crash("the register allocation of ${name} is invalid: ${violation.describe()}")
   }
@@ -6247,6 +6446,8 @@ public fn generate_with_clobbers(
     own selection,
     placement,
     allocation.accepted(),
+    allocation.transfers(),
+    rematerializable,
     callee_clobbers,
   )
   let Some(generated) = own assembled else {

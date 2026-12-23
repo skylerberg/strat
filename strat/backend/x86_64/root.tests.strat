@@ -115,7 +115,7 @@ fn frame_of(slot_bytes: UInt64, saved: List[registers.PhysicalRegister]) -> Resu
   let selection = Selection(own problem, blocks: [own code], outgoing_bytes: 0, preserved: list_callee_saved())
   let locations = registers.StepLocations(registers: copy saved, places: [])
   let proposal = registers.Proposal(operands: [[own locations]], moves: [], spill_slots: 0)
-  arrange_frame(selection, stack_slots.Placement(offsets: [0], bytes: slot_bytes), proposal)
+  arrange_frame(selection, stack_slots.Placement(offsets: [0], bytes: slot_bytes), proposal, transfers: [])
 }
 
 test "a frame keeps the stack aligned below an odd number of saved registers" uses Panic {
@@ -1142,7 +1142,12 @@ test "a cold callee saves and restores occupied general registers except its ret
   let function = finish(own builder)
   let selection = select_for(function, Level.V1)
   let allocation = registers.allocate(selection.problem).expect("the allocation succeeds")
-  let frame = arrange_frame(selection, stack_slots.Placement(offsets: [], bytes: 0), allocation.accepted()).expect(
+  let frame = arrange_frame(
+    selection,
+    stack_slots.Placement(offsets: [], bytes: 0),
+    allocation.accepted(),
+    allocation.transfers(),
+  ).expect(
     "the frame is arranged",
   )
   assert !frame.saved.contains(encoding.rax)
@@ -1574,7 +1579,7 @@ test "a caller with callee clobbers keeps live values in untouched caller-saved 
   let allocation = registers.allocate(selection.problem).expect("allocated")
   let proposal = allocation.accepted()
   assert proposal.spill_slots == 0
-  let frame = arrange_frame(selection, copy no_slots, proposal).expect("frame arranged")
+  let frame = arrange_frame(selection, copy no_slots, proposal, allocation.transfers()).expect("frame arranged")
   assert frame.saved.is_empty()
 }
 
@@ -1593,4 +1598,131 @@ test "a function with an indirect call conservatively reports full caller-saved 
   let generated = generate_for(own builder, name, callee_clobbers: [:])
   let full = full_native_clobber_mask()
   assert (generated.clobbers & full) == full
+}
+
+test "a wide constant under high register pressure is rematerialized instead of spilled" uses Panic {
+  let parameter_count: UInt64 = 14
+  let parameters = List.filled(word, count: parameter_count)
+  var builder = begin(parameters, [word])
+  var inputs: List[ssa.ValueId] = []
+  for index in 0..parameter_count
+    invariant builder.block_count() >= 1
+    invariant inputs.length() == index
+  {
+    mut inputs.push(receive(mut builder, entry, word))
+  }
+  let wide_constant = constant(mut builder, 0x1234_5678_9ABC_DEF0)
+  var sum = combine_words(mut builder, meaning.IntegerBinary.ExclusiveOr, inputs[0], wide_constant)
+  for index in 1..parameter_count
+    invariant builder.block_count() >= 1
+  {
+    sum = combine_words(mut builder, meaning.IntegerBinary.Add, sum, inputs[index])
+  }
+  for index in 0..parameter_count
+    invariant builder.block_count() >= 1
+  {
+    sum = combine_words(mut builder, meaning.IntegerBinary.ExclusiveOr, sum, inputs[index])
+  }
+  let result = combine_words(mut builder, meaning.IntegerBinary.Add, sum, wide_constant)
+  mut builder.finish_block(entry, returning([result], []))
+  let draft = (own builder.into_draft()).expect("the draft is valid")
+  let checked = ssa.check(own draft).expect("the function is valid")
+  let placement = stack_slots.place_slots(checked.draft())
+  let function = ssa.lower(own checked)
+  let selection = select_for(function, Level.V1)
+  let rematerializable = find_rematerializable(selection)
+  let flags = rematerializable.map(fn(definition) { definition is Some(_) })
+  let without_remat = registers.allocate(selection.problem).expect("baseline allocation succeeds")
+  let with_remat = registers.allocate_with_rematerialization(selection.problem, flags).expect(
+    "rematerialized allocation succeeds",
+  )
+  let has_rematerialize = with_remat.transfers().any(fn(insertion) {
+    insertion.transfers.any(fn(transfer) { transfer is Rematerialize(..) })
+  })
+  assert has_rematerialize
+  assert with_remat.accepted().spill_slots < without_remat.accepted().spill_slots
+  let fragment = generate(function, placement, name, System.Linux, Level.V1)
+  assert !fragment.bytes.is_empty()
+}
+
+test "compute_clobbers and arrange_frame include registers written by rematerialization transfers" uses Panic {
+  let selection = add_words()
+  let proposal = propose_sum(0, moves: [], spill_slots: 0)
+  let caller_saved_target = general(9)
+  let callee_saved_target = general(12)
+  let transfers = [
+    registers.InsertedTransfers(
+      point: registers.MovePoint(block: 0, before_step: 1),
+      transfers: [
+        registers.Transfer.Rematerialize(
+          register: registers.VirtualRegister(0),
+          target: caller_saved_target,
+          class: registers.RegisterClass.General,
+        ),
+        registers.Transfer.Rematerialize(
+          register: registers.VirtualRegister(0),
+          target: callee_saved_target,
+          class: registers.RegisterClass.General,
+        ),
+      ],
+    ),
+  ]
+  let frame = arrange_frame(selection, copy no_slots, proposal, transfers).expect("frame arranged")
+  assert frame.saved.contains(encoding.r12)
+  let clobbers = compute_clobbers(
+    selection,
+    proposal,
+    transfers,
+    frame,
+    examples.describe([word, word], [word]),
+    callee_clobbers: [:],
+  )
+  assert (clobbers & register_mask(caller_saved_target)) != 0
+  assert (clobbers & register_mask(callee_saved_target)) == 0
+}
+
+test "rematerializing zero clears the tracked zero flag while non-zero preserves unrelated flags" uses Panic {
+  let frame = Frame(slots: [], first_spill: 0, saved: [], bytes: 0, has_pointer: false)
+  let point = registers.MovePoint(block: 0, before_step: 0)
+  let tracked = Some(ZeroFlag(register: encoding.rax, width: scalar.Width.Bits64))
+  let rematerializable = [Some(Rematerializable.Integer(bits: 0)), Some(Rematerializable.Integer(bits: 42))]
+  let zero_transfers = group_transfers([
+    registers.InsertedTransfers(
+      point,
+      transfers: [
+        registers.Transfer.Rematerialize(
+          register: registers.VirtualRegister(0),
+          target: general(1),
+          class: registers.RegisterClass.General,
+        ),
+      ],
+    ),
+  ])
+  assert update_flag_for_transfers(tracked, frame, zero_transfers, rematerializable, point) == Some(None)
+  let nonzero_other = group_transfers([
+    registers.InsertedTransfers(
+      point,
+      transfers: [
+        registers.Transfer.Rematerialize(
+          register: registers.VirtualRegister(1),
+          target: general(1),
+          class: registers.RegisterClass.General,
+        ),
+      ],
+    ),
+  ])
+  assert update_flag_for_transfers(tracked, frame, nonzero_other, rematerializable, point) == Some(tracked)
+  let nonzero_same = group_transfers([
+    registers.InsertedTransfers(
+      point,
+      transfers: [
+        registers.Transfer.Rematerialize(
+          register: registers.VirtualRegister(1),
+          target: general(0),
+          class: registers.RegisterClass.General,
+        ),
+      ],
+    ),
+  ])
+  assert update_flag_for_transfers(tracked, frame, nonzero_same, rematerializable, point) == Some(None)
 }

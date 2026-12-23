@@ -71,7 +71,11 @@ fn add_displacement(
   }
   let operation = if is_negative { subtract_immediate } else { add_immediate }
   if encode_arithmetic_immediate(magnitude) is Some(immediate) {
-    mut code.push(add_immediate_to_base(operation | immediate, destination, base))
+    let instruction = add_immediate_to_base(operation | immediate, destination, base)
+    if base is StackPointer {
+      mut supply.mark_rematerializable(destination, copy instruction.words)
+    }
+    mut code.push(own instruction)
   } else if encode_arithmetic_immediate(magnitude - magnitude % 0x1000) is Some(high)
     && encode_arithmetic_immediate(magnitude % 0x1000) is Some(low)
   {
@@ -340,16 +344,21 @@ public fn generate_with_clobbers(
     )
   }
   let stack_bytes = program.stack_bytes
+  let candidates = copy program.rematerializable
   let (problem, code) = separate(own program)
-  let allocation = match registers.allocate(problem) {
+  let rematerializable = build_rematerializable(problem, candidates)
+  let rematerializable_flags = rematerializable.map(fn(definition) { definition is Some(_) })
+  let allocation = match registers.allocate_with_rematerialization(problem, rematerializable_flags) {
     Ok(allocation) => own allocation
     Err(violation) => Panic.crash("the register allocation of ${name} is invalid: ${violation.describe()}")
   }
   let proposal = allocation.accepted()
+  let transfers = allocation.transfers()
   let described = function.header().function.signature
   let saved = list_saved_registers(
     problem,
     proposal,
+    transfers,
     list_preserved_registers_of(described),
   )
   let planned = plan_frame(stack_bytes, proposal.spill_slots, own saved)
@@ -359,8 +368,8 @@ public fn generate_with_clobbers(
       clobbers: full_native_clobber_mask(),
     )
   }
-  let clobbers = compute_clobbers(problem, code, proposal, frame, described, callee_clobbers)
-  let emitted = emit_program(own code, proposal, frame, identity)
+  let clobbers = compute_clobbers(problem, code, proposal, transfers, frame, described, callee_clobbers)
+  let emitted = emit_program(own code, proposal, transfers, rematerializable, frame, identity)
   let Some(assembly) = own emitted else {
     Panic.crash("the emission of arm64 code has no encoding for ${name}")
   }
@@ -1506,15 +1515,37 @@ fn list_narrowed_direct_clobbers(
   clobbers
 }
 
+fn list_occupied_registers(
+  problem: registers.Problem,
+  proposal: registers.Proposal,
+  transfers: List[registers.InsertedTransfers],
+) -> List[registers.PhysicalRegister] {
+  var occupied = registers.list_occupied(problem, proposal)
+  for insertion in transfers {
+    for transfer in insertion.transfers {
+      match transfer {
+        Copy(move) => {
+          if move.target is InRegister(register) {
+            mut occupied.push(register)
+          }
+        }
+        Rematerialize(target, ..) => mut occupied.push(target)
+      }
+    }
+  }
+  occupied
+}
+
 fn compute_clobbers(
   problem: registers.Problem,
   code: MachineCode,
   proposal: registers.Proposal,
+  transfers: List[registers.InsertedTransfers],
   frame: Frame,
   described: signature.Signature,
   callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> UInt64 {
-  var mask = mask_of_registers(registers.list_occupied(problem, proposal)) | scratch_clobber_mask
+  var mask = mask_of_registers(list_occupied_registers(problem, proposal, transfers)) | scratch_clobber_mask
   for block in code.blocks {
     for step in block.steps {
       if step.is_call {
@@ -2280,7 +2311,8 @@ fn render_steps(
   steps: own List[CodeStep],
   rank: UInt64,
   locations: List[registers.StepLocations],
-  insertions: Map[registers.MovePoint, List[registers.Move]],
+  insertions: Map[registers.MovePoint, List[registers.Transfer]],
+  rematerializable: List[Option[List[Word]]],
   spill_start: UInt64,
 ) -> Option[List[RenderedWord]]
   requires spill_start <= 3 * largest_frame
@@ -2288,7 +2320,9 @@ fn render_steps(
   var words: List[RenderedWord] = []
   var index: UInt64 = 0
   for step in own steps {
-    mut words.append(render_moves(insertions, registers.MovePoint(block: rank, before_step: index), spill_start)?)
+    mut words.append(
+      render_transfers(insertions, rematerializable, registers.MovePoint(block: rank, before_step: index), spill_start)?,
+    )
     let assigned = locations.get(index)?.registers
     var call_sites = own step.call_sites
     for word in own step.words {
@@ -2298,7 +2332,9 @@ fn render_steps(
     }
     index = integers.checked_add(index, 1)?
   }
-  mut words.append(render_moves(insertions, registers.MovePoint(block: rank, before_step: index), spill_start)?)
+  mut words.append(
+    render_transfers(insertions, rematerializable, registers.MovePoint(block: rank, before_step: index), spill_start)?,
+  )
   Some(own words)
 }
 
@@ -2315,18 +2351,30 @@ fn render_exit_register(exit: CodeExit, locations: List[registers.StepLocations]
   if exit.reads_register() { Some(register_number(locations.last()?.registers.first()?)) } else { Some(0) }
 }
 
-fn render_moves(
-  insertions: Map[registers.MovePoint, List[registers.Move]],
+fn render_transfers(
+  insertions: Map[registers.MovePoint, List[registers.Transfer]],
+  rematerializable: List[Option[List[Word]]],
   point: registers.MovePoint,
   spill_start: UInt64,
 ) -> Option[List[RenderedWord]]
   requires spill_start <= 3 * largest_frame
 {
   var words: List[RenderedWord] = []
-  if insertions.get(point) is Some(moves) {
-    for move in moves {
-      for bits in encode_move(move, spill_start)? {
-        mut words.push(RenderedWord(bits, reference: None, call_sites: []))
+  if insertions.get(point) is Some(transfers) {
+    for transfer in transfers {
+      match transfer {
+        Copy(move) => {
+          for bits in encode_move(move, spill_start)? {
+            mut words.push(RenderedWord(bits, reference: None, call_sites: []))
+          }
+        }
+        Rematerialize(register, target, ..) => {
+          let sequence = (rematerializable.get(register.index)?)?
+          for word in sequence {
+            let bits = word.encode([target])?
+            mut words.push(RenderedWord(bits, reference: copy word.reference, call_sites: []))
+          }
+        }
       }
     }
   }
@@ -2336,10 +2384,11 @@ fn render_moves(
 fn list_saved_registers(
   problem: registers.Problem,
   proposal: registers.Proposal,
+  transfers: List[registers.InsertedTransfers],
   preserved: List[registers.PhysicalRegister],
 ) -> List[registers.PhysicalRegister] {
   var written: Set[registers.PhysicalRegister] = []
-  for register in registers.list_occupied(problem, proposal) {
+  for register in list_occupied_registers(problem, proposal, transfers) {
     if preserved.contains(register) {
       mut written.insert(register)
     }
@@ -2593,11 +2642,22 @@ fn assemble(rendered: List[RenderedBlock], placed: List[PlacedBlock], function: 
   Some(own assembly)
 }
 
-fn group_insertions(insertions: List[registers.InsertedMoves]) -> Map[registers.MovePoint, List[registers.Move]] {
-  var groups: Map[registers.MovePoint, List[registers.Move]] = [:]
+fn transfers_of_moves(moves: List[registers.InsertedMoves]) -> List[registers.InsertedTransfers] {
+  moves.map(fn(insertion) {
+    registers.InsertedTransfers(
+      point: insertion.point,
+      transfers: insertion.moves.map(fn(move) { registers.Transfer.Copy(move) }),
+    )
+  })
+}
+
+fn group_insertions(
+  insertions: List[registers.InsertedTransfers],
+) -> Map[registers.MovePoint, List[registers.Transfer]] {
+  var groups: Map[registers.MovePoint, List[registers.Transfer]] = [:]
   for insertion in insertions {
-    let moves = mut groups.get_or_insert(insertion.point, [])
-    mut moves.append_items(insertion.moves)
+    let transfers = mut groups.get_or_insert(insertion.point, [])
+    mut transfers.append_items(insertion.transfers)
   }
   groups
 }
@@ -2609,6 +2669,8 @@ fn needs_frame(code: MachineCode, frame: Frame) -> Bool {
 fn emit_program(
   code: own MachineCode,
   proposal: registers.Proposal,
+  transfers: List[registers.InsertedTransfers],
+  rematerializable: List[Option[List[Word]]],
   frame: Frame,
   function: symbol.Symbol,
 ) -> Option[Assembly] {
@@ -2616,7 +2678,7 @@ fn emit_program(
   let prologue = if has_frame { encode_prologue(frame) } else { [] }
   let epilogue = if has_frame { encode_epilogue(frame) } else { [return_to_caller] }
   let ranks = rank_blocks(code.order, count: code.blocks.length())
-  let insertions = group_insertions(proposal.moves)
+  let insertions = group_insertions(transfers)
   let (blocks, order) = own code
   let count = blocks.length()
   var rendered: List[RenderedBlock] = []
@@ -2630,7 +2692,7 @@ fn emit_program(
     if rank == 0 {
       words = prologue.map(fn(bits) { RenderedWord(bits, reference: None, call_sites: []) })
     }
-    mut words.append(render_steps(own steps, rank, locations, insertions, frame.spill_start)?)
+    mut words.append(render_steps(own steps, rank, locations, insertions, rematerializable, frame.spill_start)?)
     mut rendered.push(RenderedBlock(own words, own exit, exit_register))
   }
   let reaching = reach_callees(own rendered, epilogue, limit: object.longest_branching_fragment)
@@ -4560,13 +4622,21 @@ fn select_symbol_address(
   offset: UInt64,
 ) {
   if target is Defined(_) {
-    mut code.push(
-      encode_page_pair(destination, target, addend: offset.to_signed_bits(), low_bits: add_immediate, scale: 0),
+    let instruction = encode_page_pair(
+      destination,
+      target,
+      addend: offset.to_signed_bits(),
+      low_bits: add_immediate,
+      scale: 0,
     )
+    mut supply.mark_rematerializable(destination, copy instruction.words)
+    mut code.push(own instruction)
     return
   }
   let start = if offset == 0 { destination } else { mut supply.add_general() }
-  mut code.push(encode_page_pair(destination: start, target, addend: 0, low_bits: load_word64, scale: word64_shift))
+  let instruction = encode_page_pair(destination: start, target, addend: 0, low_bits: load_word64, scale: word64_shift)
+  mut supply.mark_rematerializable(start, copy instruction.words)
+  mut code.push(own instruction)
   if offset != 0 {
     add_displacement(mut supply, mut code, destination, base: Base.Value(start), displacement: offset.to_signed_bits())
   }
@@ -5023,6 +5093,7 @@ fn schedule_operations(function: ssa.LoweredFunction, depths: List[UInt64]) -> L
 
 type Program(
   classes: List[registers.RegisterClass],
+  rematerializable: Map[registers.VirtualRegister, List[Word]],
   blocks: List[MachineBlock],
   order: List[UInt64],
   depths: List[UInt64],
@@ -5442,6 +5513,7 @@ fn select_program_with_clobbers(
         Parameter(Contents(_)) | Output(Contents(_)) => registers.RegisterClass.General
       }
     }),
+    rematerializable: [:],
     demanded: [],
     copies_static_values: false,
   )
@@ -5501,6 +5573,7 @@ fn select_program_with_clobbers(
   Ok(
     Program(
       classes: own supply.classes,
+      rematerializable: own supply.rematerializable,
       order: order_blocks(blocks, source_count: count),
       depths: find_block_depths(blocks, depths),
       own blocks,
@@ -5804,7 +5877,12 @@ fn select_step(
   }
 }
 
-type RegisterSupply(classes: List[registers.RegisterClass], demanded: Set[ssa.ValueId], copies_static_values: Bool)
+type RegisterSupply(
+  classes: List[registers.RegisterClass],
+  rematerializable: Map[registers.VirtualRegister, List[Word]],
+  demanded: Set[ssa.ValueId],
+  copies_static_values: Bool,
+)
 
 fn RegisterSupply.add(mut self, class: registers.RegisterClass) -> registers.VirtualRegister {
   let index = self.classes.length()
@@ -5814,6 +5892,62 @@ fn RegisterSupply.add(mut self, class: registers.RegisterClass) -> registers.Vir
 
 fn RegisterSupply.add_general(mut self) -> registers.VirtualRegister {
   mut self.add(registers.RegisterClass.General)
+}
+
+fn RegisterSupply.mark_rematerializable(
+  mut self,
+  register: registers.VirtualRegister,
+  words: own List[Word],
+) {
+  mut self.rematerializable.insert(register, own words)
+}
+
+fn record_definition(counts: mut List[UInt64], register: registers.VirtualRegister) {
+  if mut counts.get_mut(register.index) is Some(count) && count < 2 {
+    count += 1
+  }
+}
+
+fn build_rematerializable(
+  problem: registers.Problem,
+  candidates: Map[registers.VirtualRegister, List[Word]],
+) -> List[Option[List[Word]]]
+  ensures result.length() == problem.classes.length()
+{
+  let register_count = problem.classes.length()
+  var definition_counts: List[UInt64] = List.filled(0, count: register_count)
+  for block in problem.blocks {
+    for parameter in block.parameters {
+      record_definition(mut definition_counts, parameter)
+    }
+    for step in block.steps {
+      for operand in step.registers {
+        if operand.output() is Some(register) {
+          record_definition(mut definition_counts, register)
+        }
+      }
+      for fixed in step.fixed {
+        if fixed.operand.output() is Some(register) {
+          record_definition(mut definition_counts, register)
+        }
+      }
+    }
+  }
+  var definitions: List[Option[List[Word]]] = []
+  for index in 0..register_count
+    invariant definitions.length() == index
+  {
+    let entry: Option[List[Word]] = if definition_counts.get(index) == Some(1) {
+      match candidates.get(registers.VirtualRegister(index)) {
+        Some(words) => Some(copy words)
+        None => None
+      }
+    } else {
+      None
+    }
+    mut definitions.push(own entry)
+  }
+  own definitions
 }
 
 fn value_register(values: Values, value: ssa.ValueId) -> registers.VirtualRegister {
@@ -5849,15 +5983,21 @@ fn select_constant(
   bits: UInt64,
 ) {
   if type is Integer(_) | Pointer {
-    mut code.push(encode_sequence(destination, materialize_integer(bits)))
+    let instruction = encode_sequence(destination, materialize_integer(bits))
+    mut supply.mark_rematerializable(destination, copy instruction.words)
+    mut code.push(own instruction)
     return
   }
   if materialize_float(bits, is_double: type is Float64) is Some(word) {
-    mut code.push(encode_sequence(destination, [word]))
+    let instruction = encode_sequence(destination, [word])
+    mut supply.mark_rematerializable(destination, copy instruction.words)
+    mut code.push(own instruction)
     return
   }
   let integer = mut supply.add_general()
-  mut code.push(encode_sequence(integer, materialize_integer(bits)))
+  let load_bits = encode_sequence(integer, materialize_integer(bits))
+  mut supply.mark_rematerializable(integer, copy load_bits.words)
+  mut code.push(own load_bits)
   mut code.push(
     unary(if type is Float64 { move_word_to_double } else { move_word_to_single }, destination, source: integer),
   )
@@ -5865,7 +6005,9 @@ fn select_constant(
 
 fn load_integer(supply: mut RegisterSupply, code: mut List[Instruction], bits: UInt64) -> registers.VirtualRegister {
   let register = mut supply.add_general()
-  mut code.push(encode_sequence(register, materialize_integer(bits)))
+  let instruction = encode_sequence(register, materialize_integer(bits))
+  mut supply.mark_rematerializable(register, copy instruction.words)
+  mut code.push(own instruction)
   register
 }
 
