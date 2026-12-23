@@ -5,33 +5,107 @@ use standard.numbers.integers
 
 internal type ScaledIndex(index: ssa.ValueId, stride: UInt64)
 
-internal type Address(root: ssa.ValueId, indices: List[ScaledIndex], offset: UInt64)
+internal type RootOrigin =
+  | Slot(slot: ssa.SlotId)
+  | Symbol(referent: ssa.ReferentId)
+  | Value(value: ssa.ValueId)
 
-internal type IndexSum(variable: Option[ssa.ValueId], constant: UInt64)
+internal fn RootOrigin.is_disjoint_from(self, other: RootOrigin) -> Bool {
+  match (self, other) {
+    (Slot(first), Slot(second)) => first != second
+    (Slot(_), Symbol(_)) | (Symbol(_), Slot(_)) => true
+    (Symbol(first), Symbol(second)) => first != second
+    _ => false
+  }
+}
+
+internal type Address(root: ssa.ValueId, origin: RootOrigin, indices: List[ScaledIndex], offset: UInt64)
+
+type LinearIndex(terms: List[ScaledIndex], constant: UInt64)
 
 internal fn constant_of(values: List[ssa.Value], value: ssa.ValueId) -> Option[UInt64] {
   if values.get(value.index) is Some(Computed(Constant(bits, ..))) { Some(bits) } else { None }
 }
 
-fn IndexSum.add(self, constant: UInt64) -> IndexSum {
-  IndexSum(variable: self.variable, constant: integers.wrapping_add(self.constant, constant))
+fn LinearIndex.add_constant(self, constant: UInt64) -> LinearIndex {
+  LinearIndex(terms: copy self.terms, constant: integers.wrapping_add(self.constant, constant))
 }
 
-internal fn split_index(values: List[ssa.Value], index: ssa.ValueId) -> IndexSum
+fn LinearIndex.scale(self, factor: UInt64) -> LinearIndex {
+  var scaled: List[ScaledIndex] = []
+  for term in self.terms {
+    let stride = integers.wrapping_multiply(term.stride, factor)
+    if stride != 0 {
+      mut scaled.push(ScaledIndex(index: term.index, stride))
+    }
+  }
+  LinearIndex(terms: own scaled, constant: integers.wrapping_multiply(self.constant, factor))
+}
+
+fn add_scaled_index(indices: mut List[ScaledIndex], index: ssa.ValueId, stride: UInt64) {
+  if stride == 0 {
+    return
+  }
+  var updated: List[ScaledIndex] = []
+  var inserted = false
+  for existing in copy indices {
+    if !inserted && existing.index == index {
+      let combined = integers.wrapping_add(existing.stride, stride)
+      if combined != 0 {
+        mut updated.push(ScaledIndex(index, stride: combined))
+      }
+      inserted = true
+    } else if !inserted && existing.index.index > index.index {
+      mut updated.push(ScaledIndex(index, stride))
+      mut updated.push(existing)
+      inserted = true
+    } else {
+      mut updated.push(existing)
+    }
+  }
+  if !inserted {
+    mut updated.push(ScaledIndex(index, stride))
+  }
+  indices = own updated
+}
+
+internal fn split_index(values: List[ssa.Value], index: ssa.ValueId) -> LinearIndex
   decreases index.index
 {
   match values.get(index.index) {
-    Some(Computed(Constant(bits, ..))) => IndexSum(variable: None, constant: bits)
+    Some(Computed(Constant(bits, ..))) => LinearIndex(terms: [], constant: bits)
     Some(Computed(Binary(operator: OnIntegers(operator: Add, width: Bits64), left, right))) => {
       if constant_of(values, right) is Some(constant) && left.index < index.index {
-        return split_index(values, left).add(constant)
+        return split_index(values, left).add_constant(constant)
       }
       if constant_of(values, left) is Some(constant) && right.index < index.index {
-        return split_index(values, right).add(constant)
+        return split_index(values, right).add_constant(constant)
       }
-      IndexSum(variable: Some(index), constant: 0)
+      LinearIndex(terms: [ScaledIndex(index, stride: 1)], constant: 0)
     }
-    _ => IndexSum(variable: Some(index), constant: 0)
+    Some(Computed(Binary(operator: OnIntegers(operator: Subtract, width: Bits64), left, right))) => {
+      if constant_of(values, right) is Some(constant) && left.index < index.index {
+        return split_index(values, left).add_constant(integers.wrapping_subtract(0, constant))
+      }
+      LinearIndex(terms: [ScaledIndex(index, stride: 1)], constant: 0)
+    }
+    Some(Computed(Binary(operator: OnIntegers(operator: ShiftLeft, width: Bits64), left, right))) => {
+      if constant_of(values, right) is Some(amount) && amount < 64 && left.index < index.index {
+        let factor: UInt64 = integers.wrapping_shift_left(1, amount)
+        return split_index(values, left).scale(factor)
+      }
+      LinearIndex(terms: [ScaledIndex(index, stride: 1)], constant: 0)
+    }
+    Some(Computed(Binary(operator: OnIntegers(operator: Multiply, width: Bits64), left, right))) => {
+      if constant_of(values, right) is Some(factor) && left.index < index.index {
+        return split_index(values, left).scale(factor)
+      }
+      if constant_of(values, left) is Some(factor) && right.index < index.index {
+        return split_index(values, right).scale(factor)
+      }
+      LinearIndex(terms: [ScaledIndex(index, stride: 1)], constant: 0)
+    }
+    _ => LinearIndex(terms: [ScaledIndex(index, stride: 1)], constant: 0)
   }
 }
 
@@ -44,18 +118,60 @@ internal fn locate(values: List[ssa.Value], refined: Map[ssa.ValueId, Address], 
   match values.get(address.index) {
     Some(Computed(ElementAddress(base, index, stride, offset))) if base.index < address.index => {
       var located = locate(values, refined, base)
-      let sum = split_index(values, index)
-      if sum.variable is Some(variable) {
-        mut located.indices.push(ScaledIndex(index: variable, stride))
+      let linear = split_index(values, index)
+      for term in linear.terms {
+        add_scaled_index(mut located.indices, term.index, integers.wrapping_multiply(term.stride, stride))
       }
       located.offset = integers.wrapping_add(
-        integers.wrapping_add(located.offset, integers.wrapping_multiply(sum.constant, stride)),
+        integers.wrapping_add(located.offset, integers.wrapping_multiply(linear.constant, stride)),
         offset.to_unsigned_bits(),
       )
       located
     }
-    _ => Address(root: address, indices: [], offset: 0)
+    Some(Computed(SlotAddress(slot))) => Address(root: address, origin: RootOrigin.Slot(slot), indices: [], offset: 0)
+    Some(Computed(SymbolAddress(referent, offset))) =>
+      Address(root: address, origin: RootOrigin.Symbol(referent), indices: [], offset)
+    _ => Address(root: address, origin: RootOrigin.Value(address), indices: [], offset: 0)
   }
+}
+
+fn difference_stride_bits(first: List[ScaledIndex], second: List[ScaledIndex]) -> UInt64 {
+  var combined: UInt64 = 0
+  var left: UInt64 = 0
+  var right: UInt64 = 0
+  while left < first.length() && right < second.length()
+    invariant left <= first.length() && right <= second.length()
+    decreases (first.length() - left) + (second.length() - right)
+  {
+    let left_term = first[left]
+    let right_term = second[right]
+    if left_term.index == right_term.index {
+      combined = combined | integers.wrapping_subtract(left_term.stride, right_term.stride)
+      left += 1
+      right += 1
+    } else if left_term.index.index < right_term.index.index {
+      combined = combined | left_term.stride
+      left += 1
+    } else {
+      combined = combined | right_term.stride
+      right += 1
+    }
+  }
+  while left < first.length()
+    invariant left <= first.length()
+    decreases first.length() - left
+  {
+    combined = combined | first[left].stride
+    left += 1
+  }
+  while right < second.length()
+    invariant right <= second.length()
+    decreases second.length() - right
+  {
+    combined = combined | second[right].stride
+    right += 1
+  }
+  combined
 }
 
 internal fn locate_refinements(draft: ssa.Draft) -> Map[ssa.ValueId, Address] {
@@ -84,7 +200,27 @@ internal fn Address.relate(self, bytes: UInt64, other: Address, other_bytes: UIn
   if bytes == 0 || other_bytes == 0 {
     return RangeRelation.Disjoint
   }
-  if self.root != other.root || self.indices != other.indices {
+  if self.origin.is_disjoint_from(other.origin) {
+    return RangeRelation.Disjoint
+  }
+  if self.origin != other.origin {
+    return RangeRelation.MayOverlap
+  }
+  if self.indices != other.indices {
+    let stride_bits = difference_stride_bits(self.indices, other.indices)
+    if stride_bits != 0 {
+      let alignment_bits = integers.trailing_zeros(stride_bits)
+      if alignment_bits > 0 && alignment_bits < 64 {
+        let modulus: UInt64 = integers.wrapping_shift_left(1, alignment_bits)
+        if modulus >= 2 {
+          let mask = modulus - 1
+          let delta = meaning.wrapping_difference(self.offset, other.offset) & mask
+          if delta < modulus && delta >= other_bytes && modulus - delta >= bytes {
+            return RangeRelation.Disjoint
+          }
+        }
+      }
+    }
     return RangeRelation.MayOverlap
   }
   let offset = meaning.wrapping_difference(self.offset, other.offset)
@@ -98,7 +234,12 @@ internal fn Address.relate(self, bytes: UInt64, other: Address, other_bytes: UIn
 }
 
 internal fn Address.displaced(self, offset: UInt64) -> Address {
-  Address(root: self.root, indices: copy self.indices, offset: integers.wrapping_add(self.offset, offset))
+  Address(
+    root: self.root,
+    origin: self.origin,
+    indices: copy self.indices,
+    offset: integers.wrapping_add(self.offset, offset),
+  )
 }
 
 internal fn Access.is_disjoint_from(self, other: Access) -> Bool {

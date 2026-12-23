@@ -242,16 +242,48 @@ type SlotCells(
   copies: Map[ssa.ValueId, SlotCopy],
   boundary_copies: Map[ssa.ValueId, BoundaryCopy],
   stays_in_memory: List[Bool],
+  slot_stays_in_memory: List[Bool],
 )
 
-fn SlotCells.is_promoted(self, region: ssa.RegionId) -> Bool {
+fn SlotCells.is_region_promoted(self, region: ssa.RegionId) -> Bool {
   self.stays_in_memory.get(region.index) == Some(false)
+}
+
+fn SlotCells.is_slot_promoted(self, slot: ssa.SlotId) -> Bool {
+  self.slot_stays_in_memory.get(slot.index) == Some(false)
+}
+
+fn SlotCells.is_cell_promoted(self, cell: Cell) -> Bool {
+  self.is_region_promoted(cell.region) && self.is_slot_promoted(cell.place.slot)
+}
+
+fn SlotCells.is_region_fully_promoted(self, draft: ssa.Draft, region: ssa.RegionId) -> Bool {
+  if !self.is_region_promoted(region) {
+    return false
+  }
+  match draft.regions.get(region.index) {
+    Some(described) => described.places.all(fn(place) {
+      match place.root {
+        SlotMemory(slot) => self.is_slot_promoted(slot)
+        _ => false
+      }
+    })
+    None => false
+  }
 }
 
 fn SlotCells.leave_in_memory(mut self, region: Option[ssa.RegionId])
   ensures self.table.vacant_places == old(self.table.vacant_places)
 {
   if region is Some(shared) && mut self.stays_in_memory.get_mut(shared.index) is Some(stays) {
+    stays = true
+  }
+}
+
+fn SlotCells.leave_slot_in_memory(mut self, slot: ssa.SlotId)
+  ensures self.table.vacant_places == old(self.table.vacant_places)
+{
+  if mut self.slot_stays_in_memory.get_mut(slot.index) is Some(stays) {
     stays = true
   }
 }
@@ -263,13 +295,14 @@ fn SlotCells.list_copied(self, contents: ssa.ValueId) -> List[CopiedCell] {
     return []
   }
   match self.table.by_slot.get(copied.target.slot) {
-    Some(cells) if self.is_promoted(copied.region) => cells.in_range(copied.target.offset..copied.end).map(fn(entry) {
-      let distance = meaning.wrapping_difference(entry.key, copied.target.offset)
-      CopiedCell(
-        target: entry.value,
-        source: copied.source.advance(distance).and_then(fn(place) { self.table.find(place) }),
-      )
-    })
+    Some(cells) if self.is_region_promoted(copied.region) && self.is_slot_promoted(copied.target.slot) =>
+      cells.in_range(copied.target.offset..copied.end).map(fn(entry) {
+        let distance = meaning.wrapping_difference(entry.key, copied.target.offset)
+        CopiedCell(
+          target: entry.value,
+          source: copied.source.advance(distance).and_then(fn(place) { self.table.find(place) }),
+        )
+      })
     _ => []
   }
 }
@@ -309,7 +342,7 @@ fn SlotCells.find_cell(
   step: ssa.Step,
 ) -> Option[CellId] {
   let cell = locate_cell(draft, refined, step)?
-  if self.is_promoted(cell.region) { self.table.find(cell.place) } else { None }
+  if self.is_cell_promoted(cell) { self.table.find(cell.place) } else { None }
 }
 
 fn describe_copy(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address], step: ssa.Step) -> Option[SlotCopy] {
@@ -363,7 +396,7 @@ fn describe_boundary_copy(
 }
 
 fn SlotCells.partition_boundary_copy(self, boundary: BoundaryCopy) -> Option[List[PartitionCell]] {
-  if !self.is_promoted(boundary.source_region) {
+  if !self.is_region_promoted(boundary.source_region) || !self.is_slot_promoted(boundary.source.slot) {
     return None
   }
   if self.table.find_crossing(boundary.source.slot, boundary.source.offset) is Some(_) {
@@ -376,21 +409,21 @@ fn SlotCells.partition_boundary_copy(self, boundary: BoundaryCopy) -> Option[Lis
     invariant cursor >= boundary.source.offset
   {
     let described = self.table.cells.get(entry.value.index)?
-    if described.region != boundary.source_region || entry.key != cursor {
+    if described.region != boundary.source_region || entry.key < cursor {
       return None
     }
     if partition.length() >= max_decomposed_copy_fields {
       return None
     }
     let size = described.type.bytes(scalar.PointerWidth.Bits64)
-    let next = integers.checked_add(cursor, size)?
+    let next = integers.checked_add(entry.key, size)?
     if next > boundary.end {
       return None
     }
-    mut partition.push(PartitionCell(offset: cursor - boundary.source.offset, cell: entry.value))
+    mut partition.push(PartitionCell(offset: entry.key - boundary.source.offset, cell: entry.value))
     cursor = next
   }
-  if cursor == boundary.end && !partition.is_empty() {
+  if !partition.is_empty() {
     Some(own partition)
   } else {
     None
@@ -423,20 +456,25 @@ fn SlotCells.include(
 ) {
   let draft = function.draft()
   match step {
-    Load(contents, ..) | Store(contents: (input: contents, ..), ..) => {
+    Load(address, contents, ..) | Store(address, contents: (input: contents, ..), ..) => {
       let stores_slot_address = step is Store(value, ..) && function.reaches_slot(value)
       let is_included = !stores_slot_address
         && locate_cell(draft, refined, step) is Some(cell)
-        && self.is_promoted(cell.region)
+        && self.is_cell_promoted(cell)
         && !(mut self.table.add(cell) is Conflicting)
       if !is_included {
-        mut self.leave_in_memory(ssa.find_region(draft.values, contents))
+        match find_slot(draft.values, addresses.locate(draft.values, refined, address)) {
+          Some(slot) => mut self.leave_slot_in_memory(slot)
+          None => mut self.leave_in_memory(ssa.find_region(draft.values, contents))
+        }
       }
     }
-    Copy(contents, ..) if describe_copy(draft, refined, step) is Some(copied) && self.is_promoted(copied.region) =>
-      mut self.copies.insert(contents.output, copied)
+    Copy(contents, ..) if describe_copy(draft, refined, step) is Some(copied)
+      && self.is_region_promoted(copied.region)
+      && self.is_slot_promoted(copied.target.slot) => mut self.copies.insert(contents.output, copied)
     Copy(contents, ..) if describe_boundary_copy(draft, refined, step) is Some(boundary)
-      && self.is_promoted(boundary.source_region) =>
+      && self.is_region_promoted(boundary.source_region)
+      && self.is_slot_promoted(boundary.source.slot) =>
     {
       mut self.leave_in_memory(Some(boundary.target_region))
       mut self.boundary_copies.insert(contents.output, boundary)
@@ -468,7 +506,8 @@ fn SlotCells.add_copied_cells(mut self) {
         && cell.place.slot == target.slot
         && target.offset <= cell.place.offset
         && cell.place.offset < end
-        && self.is_promoted(source_region)
+        && self.is_region_promoted(source_region)
+        && self.is_slot_promoted(source.slot)
       {
         match source.advance(cell.place.offset - target.offset) {
           Some(place) => {
@@ -476,10 +515,10 @@ fn SlotCells.add_copied_cells(mut self) {
             match mut self.table.add(held) {
               Fresh => mut pending.push(held)
               Known => {}
-              Conflicting => mut self.leave_in_memory(Some(source_region))
+              Conflicting => mut self.leave_slot_in_memory(source.slot)
             }
           }
-          None => mut self.leave_in_memory(Some(source_region))
+          None => mut self.leave_slot_in_memory(source.slot)
         }
       }
     }
@@ -491,7 +530,8 @@ fn SlotCells.add_copied_cells(mut self) {
         && cell.place.slot == source.slot
         && source.offset <= cell.place.offset
         && cell.place.offset - source.offset < bytes
-        && self.is_promoted(region)
+        && self.is_region_promoted(region)
+        && self.is_slot_promoted(target.slot)
       {
         match target.advance(cell.place.offset - source.offset) {
           Some(place) => {
@@ -499,36 +539,36 @@ fn SlotCells.add_copied_cells(mut self) {
             match mut self.table.add(held) {
               Fresh => mut pending.push(held)
               Known => {}
-              Conflicting => mut self.leave_in_memory(Some(region))
+              Conflicting => mut self.leave_slot_in_memory(target.slot)
             }
           }
-          None => mut self.leave_in_memory(Some(region))
+          None => mut self.leave_slot_in_memory(target.slot)
         }
       }
     }
   }
 }
 
-fn SlotCells.list_split_regions(self) -> List[ssa.RegionId] {
-  var split: List[ssa.RegionId] = []
+fn SlotCells.list_split_slots(self) -> List[ssa.SlotId] {
+  var split: List[ssa.SlotId] = []
   for cell in self.table.cells {
-    if self.table.find_crossing(cell.place.slot, cell.place.offset) is Some(region) {
-      mut split.append([region, cell.region])
+    if self.table.find_crossing(cell.place.slot, cell.place.offset) is Some(_) {
+      mut split.push(cell.place.slot)
     }
   }
   for _, copied in self.copies {
     for offset in [copied.target.offset, copied.end] {
-      if self.table.find_crossing(copied.target.slot, offset) is Some(region) {
-        mut split.push(region)
+      if self.table.find_crossing(copied.target.slot, offset) is Some(_) {
+        mut split.push(copied.target.slot)
       }
     }
-    if self.table.find_crossing(copied.source.slot, copied.source.offset) is Some(region) {
-      mut split.push(region)
+    if self.table.find_crossing(copied.source.slot, copied.source.offset) is Some(_) {
+      mut split.push(copied.source.slot)
     }
     if integers.checked_add(copied.source.offset, copied.bytes) is Some(source_end)
-      && self.table.find_crossing(copied.source.slot, source_end) is Some(region)
+      && self.table.find_crossing(copied.source.slot, source_end) is Some(_)
     {
-      mut split.push(region)
+      mut split.push(copied.source.slot)
     }
   }
   split
@@ -541,13 +581,20 @@ fn find_slot_cells(function: ssa.Function, refined: Map[ssa.ValueId, addresses.A
     vacant_places = integers.checked_add(vacant_places, slot.bytes)?
   }
   let escaped = find_escaped_slots(draft, refined)
+  var slot_stays_in_memory: List[Bool] = List.filled(false, count: draft.header.slots.length())
+  for slot in escaped {
+    if mut slot_stays_in_memory.get_mut(slot.index) is Some(stays) {
+      stays = true
+    }
+  }
   var cells = SlotCells(
     table: CellTable(cells: [], by_slot: [:], vacant_places),
     copies: [:],
     boundary_copies: [:],
     stays_in_memory: draft.regions.map(fn(region) {
-      region.places.any(fn(place) { !is_private_slot(place, escaped) })
+      region.places.any(fn(place) { !(place.root is SlotMemory(_)) || place.path.contains(signature.PathStep.Pointee) })
     }),
+    own slot_stays_in_memory,
   )
   var copies: List[ssa.Step] = []
   for block in draft.blocks {
@@ -566,26 +613,26 @@ fn find_slot_cells(function: ssa.Function, refined: Map[ssa.ValueId, addresses.A
     mut cells.include(function, refined, step)
   }
   mut cells.add_copied_cells()
-  for region in cells.list_split_regions() {
-    mut cells.leave_in_memory(Some(region))
+  for slot in cells.list_split_slots() {
+    mut cells.leave_slot_in_memory(slot)
   }
-  var unpartitioned: List[ssa.RegionId] = []
+  var unpartitioned: List[ssa.SlotId] = []
   for _, boundary in cells.boundary_copies {
     if cells.partition_boundary_copy(boundary) is None {
-      mut unpartitioned.push(boundary.source_region)
+      mut unpartitioned.push(boundary.source.slot)
     }
   }
-  for region in unpartitioned {
-    mut cells.leave_in_memory(Some(region))
+  for slot in unpartitioned {
+    mut cells.leave_slot_in_memory(slot)
   }
-  for region in find_regions_in_memory(cells) {
-    mut cells.leave_in_memory(Some(region))
+  for slot in find_slots_in_memory(cells) {
+    mut cells.leave_slot_in_memory(slot)
   }
   Some(own cells)
 }
 
 type Predecessor =
-  | Stored(access: addresses.Access, value: ssa.ValueId, input: ssa.ValueId)
+  | Stored(access: addresses.Access, value: ssa.ValueId, input: ssa.ValueId, is_zero: Bool)
   | Copied(
       target: addresses.Address,
       source: addresses.Address,
@@ -689,7 +736,21 @@ type Read(access: addresses.Access, contents: ssa.ValueId)
 
 type LoadedValue =
   | Known(value: ssa.ValueId)
+  | Bitcast(value: ssa.ValueId, conversion: meaning.Conversion)
+  | Zero(type: scalar.Scalar)
   | HeldBy(read: Read)
+
+fn bitcast_conversion(source: scalar.Scalar, target: scalar.Scalar) -> Option[meaning.Conversion] {
+  match (source, target) {
+    (Float32, Integer(Bits32)) => Some(meaning.Conversion.FloatToBits(meaning.Precision.Single))
+    (Integer(Bits32), Float32) => Some(meaning.Conversion.BitsToFloat(meaning.Precision.Single))
+    (Float64, Integer(Bits64)) => Some(meaning.Conversion.FloatToBits(meaning.Precision.Double))
+    (Integer(Bits64), Float64) => Some(meaning.Conversion.BitsToFloat(meaning.Precision.Double))
+    (Pointer, Integer(Bits64)) => Some(meaning.Conversion.PointerToInteger)
+    (Integer(Bits64), Pointer) => Some(meaning.Conversion.IntegerToPointer)
+    _ => None
+  }
+}
 
 fn find_loaded_value(
   predecessors: Map[ssa.ValueId, Predecessor],
@@ -699,11 +760,22 @@ fn find_loaded_value(
   decreases contents.index
 {
   match predecessors.get(contents) {
-    Some(Stored(access: stored, value, input)) => {
+    Some(Stored(access: stored, value, input, is_zero)) => {
       if stored == access {
         return LoadedValue.Known(value)
       }
-      if input.index < contents.index && access.is_disjoint_from(stored) {
+      let relation = access.address.relate(access.largest_size(), stored.address, stored.largest_size())
+      if relation is Within(offset) {
+        if is_zero {
+          return LoadedValue.Zero(access.type)
+        }
+        if offset == 0 && stored.largest_size() == access.largest_size() {
+          if bitcast_conversion(stored.type, access.type) is Some(conversion) {
+            return LoadedValue.Bitcast(value, conversion)
+          }
+        }
+      }
+      if input.index < contents.index && relation is Disjoint {
         return find_loaded_value(predecessors, own access, contents: input)
       }
       LoadedValue.HeldBy(Read(own access, contents))
@@ -894,6 +966,22 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
               contents: current,
             )
           }
+          Bitcast(value, conversion) => {
+            if !reaches_slot.contains(value) {
+              let converted = mut numbering.compute(ssa.Operation.Convert(conversion, value))
+              mut numbering.substitute(output, converted)
+              continue
+            }
+            Read(
+              access: addresses.Access(address: addresses.locate(numbering.values(), refined, location), type),
+              contents: current,
+            )
+          }
+          Zero(zero_type) => {
+            let zero = mut numbering.compute(ssa.Operation.Constant(type: zero_type, bits: 0))
+            mut numbering.substitute(output, zero)
+            continue
+          }
           HeldBy(read) => own read
         }
         let loads = mut available.get_or_insert(own read, default: [])
@@ -984,7 +1072,11 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
           }
           if ssa.find_scalar_type(numbering.values(), value) is Some(type) {
             let access = addresses.Access(address: addresses.locate(numbering.values(), refined, address), type)
-            mut predecessors.insert(contents.output, Predecessor.Stored(own access, value, input: contents.input))
+            let is_zero = addresses.constant_of(numbering.values(), value) == Some(0)
+            mut predecessors.insert(
+              contents.output,
+              Predecessor.Stored(own access, value, input: contents.input, is_zero),
+            )
           }
         }
         Adopt(output, contents) => mut predecessors.insert(output, Predecessor.Moved(input: contents))
@@ -1013,7 +1105,79 @@ type LoadSinkCandidate(
   step_index: UInt64,
   contents: ssa.ValueId,
   region: ssa.RegionId,
+  access: addresses.Access,
 )
+
+fn contents_equivalent_for_access(
+  predecessors: Map[ssa.ValueId, Predecessor],
+  access: addresses.Access,
+  target_contents: ssa.ValueId,
+  original_contents: ssa.ValueId,
+) -> Bool
+  decreases target_contents.index
+{
+  if target_contents == original_contents {
+    return true
+  }
+  if target_contents.index <= original_contents.index {
+    return false
+  }
+  match predecessors.get(target_contents) {
+    Some(Stored(access: stored, input, ..)) =>
+      input.index < target_contents.index
+        && access.is_disjoint_from(stored)
+        && contents_equivalent_for_access(predecessors, access, target_contents: input, original_contents)
+    Some(Copied(target, bytes, input, ..)) =>
+      input.index < target_contents.index
+        && access.address.relate(access.largest_size(), target, bytes) is Disjoint
+        && contents_equivalent_for_access(predecessors, access, target_contents: input, original_contents)
+    Some(Moved(input)) =>
+      input.index < target_contents.index
+        && contents_equivalent_for_access(predecessors, access, target_contents: input, original_contents)
+    _ => false
+  }
+}
+
+fn collect_predecessors(
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+) -> Map[ssa.ValueId, Predecessor] {
+  var predecessors: Map[ssa.ValueId, Predecessor] = [:]
+  for block in draft.blocks {
+    for step in block.steps {
+      match step {
+        Store(address, value, contents) => {
+          if ssa.find_scalar_type(draft.values, value) is Some(type) {
+            let access = addresses.Access(address: addresses.locate(draft.values, refined, address), type)
+            let is_zero = addresses.constant_of(draft.values, value) == Some(0)
+            mut predecessors.insert(
+              contents.output,
+              Predecessor.Stored(own access, value, input: contents.input, is_zero),
+            )
+          }
+        }
+        Copy(target, source, bytes, contents, source_contents) => {
+          if addresses.constant_of(draft.values, bytes) is Some(count) {
+            mut predecessors.insert(
+              contents.output,
+              Predecessor.Copied(
+                target: addresses.locate(draft.values, refined, address: target),
+                source: addresses.locate(draft.values, refined, address: source),
+                source_value: source,
+                bytes: count,
+                input: contents.input,
+                source_contents,
+              ),
+            )
+          }
+        }
+        Adopt(output, contents) => mut predecessors.insert(output, Predecessor.Moved(input: contents))
+        _ => {}
+      }
+    }
+  }
+  predecessors
+}
 
 fn record_use_block(
   use_dominators: mut List[Option[ssa.BlockId]],
@@ -1148,6 +1312,7 @@ fn sink_loads(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation]
   let loops = function.find_loops()
   let depths = loops.depths()
   let use_dominators = compute_use_dominators(draft, dominators)
+  let refined = addresses.locate_refinements(draft)
   var candidates_by_target: List[List[LoadSinkCandidate]] = List.filled([], count: draft.blocks.length())
   var has_candidates = false
   for def_index, block in draft.blocks.enumerate()
@@ -1157,7 +1322,7 @@ fn sink_loads(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation]
     for step_index, step in block.steps.enumerate()
       invariant candidates_by_target.length() == draft.blocks.length()
     {
-      let Load(output, contents, ..) = step else {
+      let Load(output, address, contents) = step else {
         continue
       }
       if output.index >= use_dominators.length() {
@@ -1182,8 +1347,12 @@ fn sink_loads(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation]
       let Some(region) = ssa.find_region(draft.values, contents) else {
         continue
       }
+      let Some(load_type) = ssa.find_scalar_type(draft.values, output) else {
+        continue
+      }
+      let access = addresses.Access(address: addresses.locate(draft.values, refined, address), type: load_type)
       mut candidates_by_target[target_block.index].push(
-        LoadSinkCandidate(source_block: def_index, step_index, contents, region),
+        LoadSinkCandidate(source_block: def_index, step_index, contents, region, own access),
       )
       has_candidates = true
     }
@@ -1191,9 +1360,11 @@ fn sink_loads(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation]
   if !has_candidates {
     return Ok(own function)
   }
+  let predecessors = collect_predecessors(draft, refined)
   let cfg_predecessors = ssa.map_predecessors(draft.blocks)
   var live_contents = ssa.BlockStates.create(draft.regions.length())
   var sunk_positions: Set[StepPosition] = []
+  var sunk_contents: Map[StepPosition, ssa.ValueId] = [:]
   var sunk_into: List[List[StepPosition]] = List.filled([], count: draft.blocks.length())
   for block_index, block in draft.blocks.enumerate()
     invariant live_contents.block_count() == visited.length()
@@ -1211,9 +1382,17 @@ fn sink_loads(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation]
       invariant live_contents.block_count() == block_index
       invariant sunk_into.length() == draft.blocks.length()
     {
-      if live_contents.get(candidate.region.index) == Some(candidate.contents) {
+      if live_contents.get(candidate.region.index) is Some(current_contents)
+        && contents_equivalent_for_access(
+          predecessors,
+          candidate.access,
+          target_contents: current_contents,
+          original_contents: candidate.contents,
+        )
+      {
         let position = StepPosition(block: candidate.source_block, index: candidate.step_index)
         mut sunk_positions.insert(position)
+        mut sunk_contents.insert(position, current_contents)
         mut sunk_into[block_index].push(position)
       }
     }
@@ -1233,9 +1412,10 @@ fn sink_loads(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation]
     for source_position in sunk_into[block_index] {
       if draft.blocks.get(source_position.block)
         .and_then(fn(source_block) { source_block.steps.get(source_position.index) })
-        is Some(sunk_step)
+        is Some(Load(output, address, contents))
       {
-        mut steps.push(copy sunk_step)
+        let rewritten_contents = sunk_contents.get(source_position).unwrap_or(contents)
+        mut steps.push(ssa.Step.Load(output, address, contents: rewritten_contents))
       }
     }
     for step_index, step in block.steps.enumerate() {
@@ -1249,35 +1429,54 @@ fn sink_loads(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation]
   (own function).rewrite(own code)
 }
 
-type SlotAccess(slot: ssa.SlotId, offset: UInt64, bytes: UInt64)
+type WrittenRange(address: addresses.Address, bytes: UInt64)
 
-fn slot_accesses_overlap(first: SlotAccess, second: SlotAccess) -> Bool {
-  if first.slot != second.slot || first.bytes == 0 || second.bytes == 0 {
-    return false
-  }
-  match (integers.checked_add(first.offset, first.bytes), integers.checked_add(second.offset, second.bytes)) {
-    (Some(first_end), Some(second_end)) => first.offset < second_end && second.offset < first_end
-    _ => true
-  }
+fn range_covered_by(written: WrittenRange, covering: WrittenRange) -> Bool {
+  written.address.relate(written.bytes, covering.address, covering.bytes) is Within(..)
 }
 
-fn slot_access_covered_by(access: SlotAccess, covering: SlotAccess) -> Bool {
-  if access.slot != covering.slot {
+fn ranges_may_overlap(first: WrittenRange, second: WrittenRange) -> Bool {
+  !(first.address.relate(first.bytes, second.address, second.bytes) is Disjoint)
+}
+
+fn is_isolated_private_slot_region(draft: ssa.Draft, escaped: Set[ssa.SlotId], region: ssa.RegionId) -> Bool {
+  let Some(described) = draft.regions.get(region.index) else {
     return false
   }
-  match (integers.checked_add(access.offset, access.bytes), integers.checked_add(covering.offset, covering.bytes)) {
-    (Some(access_end), Some(covering_end)) => covering.offset <= access.offset && access_end <= covering_end
-    _ => false
+  if described.places.is_empty() {
+    return false
   }
+  var slots: Set[ssa.SlotId] = []
+  for place in described.places {
+    let SlotMemory(slot) = place.root else {
+      return false
+    }
+    if escaped.contains(slot) || !place.path.all(fn(step) { step is Bytes(..) }) {
+      return false
+    }
+    mut slots.insert(slot)
+  }
+  for index, other in draft.regions.enumerate() {
+    if index != region.index {
+      for place in other.places {
+        if place.root is SlotMemory(slot) && slots.contains(slot) {
+          return false
+        }
+      }
+    }
+  }
+  true
 }
 
 fn clear_overwritten_region(
-  overwritten: mut Map[ssa.RegionId, List[SlotAccess]],
+  overwritten: mut Map[ssa.RegionId, List[WrittenRange]],
+  dead_regions: mut Set[ssa.RegionId],
   values: List[ssa.Value],
   contents: ssa.ValueId,
 ) {
-  if ssa.find_region(values, contents) is Some(region) && overwritten.contains(region) {
+  if ssa.find_region(values, contents) is Some(region) {
     mut overwritten.insert(region, [])
+    mut dead_regions.remove(region)
   }
 }
 
@@ -1285,10 +1484,23 @@ fn eliminate_dead_stores(function: own ssa.Function) -> Result[ssa.Function, ssa
   let draft = function.draft()
   let refined = addresses.locate_refinements(draft)
   let escaped = find_escaped_slots(draft, refined)
+  var private_isolated: List[ssa.RegionId] = []
+  for index in 0..draft.regions.length() {
+    let region = ssa.RegionId(index)
+    if is_isolated_private_slot_region(draft, escaped, region) {
+      mut private_isolated.push(region)
+    }
+  }
   var dead_stores: Set[StepPosition] = []
   var sources: Map[ssa.ValueId, List[ssa.ValueId]] = [:]
   for block_index, block in draft.blocks.enumerate() {
-    var overwritten: Map[ssa.RegionId, List[SlotAccess]] = [:]
+    var overwritten: Map[ssa.RegionId, List[WrittenRange]] = [:]
+    var dead_regions: Set[ssa.RegionId] = []
+    if block.terminator is Return(..) | TailCall(..) | Unreachable(..) {
+      for region in private_isolated {
+        mut dead_regions.insert(region)
+      }
+    }
     var remaining = block.steps.length()
     while remaining > 0
       invariant remaining <= block.steps.length()
@@ -1299,50 +1511,82 @@ fn eliminate_dead_stores(function: own ssa.Function) -> Result[ssa.Function, ssa
       match step {
         Store(address, value, contents) => {
           if ssa.find_region(draft.values, contents.output) is Some(region)
-            && locate_place(draft, refined, address) is Some(place)
-            && is_only_private_slot_region(draft, escaped, region, place.slot)
             && ssa.find_scalar_type(draft.values, value) is Some(scalar_type)
           {
-            let access = SlotAccess(
-              slot: place.slot,
-              offset: place.offset,
+            let written = WrittenRange(
+              address: addresses.locate(draft.values, refined, address),
               bytes: scalar_type.bytes(scalar.PointerWidth.Bits64),
             )
-            let later_writes = mut overwritten.get_or_insert(region, default: [])
-            if later_writes.any(fn(covering) { slot_access_covered_by(access, covering) }) {
+            if dead_regions.contains(region) {
               mut dead_stores.insert(StepPosition(block: block_index, index: remaining))
               ssa.link(mut sources, contents.output, contents.input)
             } else {
-              mut later_writes.push(access)
+              let later_writes = mut overwritten.get_or_insert(region, default: [])
+              if later_writes.any(fn(covering) { range_covered_by(written, covering) }) {
+                mut dead_stores.insert(StepPosition(block: block_index, index: remaining))
+                ssa.link(mut sources, contents.output, contents.input)
+              } else {
+                mut later_writes.push(own written)
+              }
             }
           }
         }
         Load(output, address, contents) => {
-          if ssa.find_region(draft.values, contents) is Some(region) && overwritten.contains(region) {
-            if locate_place(draft, refined, address) is Some(place)
-              && ssa.find_scalar_type(draft.values, output) is Some(scalar_type)
-            {
-              let read_access = SlotAccess(
-                slot: place.slot,
-                offset: place.offset,
-                bytes: scalar_type.bytes(scalar.PointerWidth.Bits64),
-              )
-              if overwritten.get(region) is Some(entries) {
-                let retained = entries.filter(fn(entry) { !slot_accesses_overlap(entry, read_access) })
-                mut overwritten.insert(region, own retained)
+          if ssa.find_region(draft.values, contents) is Some(region) {
+            mut dead_regions.remove(region)
+            if overwritten.contains(region) {
+              if ssa.find_scalar_type(draft.values, output) is Some(scalar_type) {
+                let read_range = WrittenRange(
+                  address: addresses.locate(draft.values, refined, address),
+                  bytes: scalar_type.bytes(scalar.PointerWidth.Bits64),
+                )
+                if overwritten.get(region) is Some(entries) {
+                  let retained = entries.filter(fn(entry) { !ranges_may_overlap(entry, read_range) })
+                  mut overwritten.insert(region, own retained)
+                }
+              } else {
+                mut overwritten.insert(region, [])
               }
-            } else {
-              mut overwritten.insert(region, [])
             }
           }
         }
-        Copy(source_contents, ..) => clear_overwritten_region(mut overwritten, draft.values, source_contents)
+        Copy(target, source, bytes, contents, source_contents) => {
+          let byte_count = addresses.constant_of(draft.values, bytes)
+          if byte_count is Some(count) && ssa.find_region(draft.values, contents.output) is Some(dst_region) {
+            let dst_range = WrittenRange(address: addresses.locate(draft.values, refined, address: target), bytes: count)
+            mut overwritten.get_or_insert(dst_region, default: []).push(own dst_range)
+          }
+          if ssa.find_region(draft.values, source_contents) is Some(src_region) {
+            mut dead_regions.remove(src_region)
+            if byte_count is Some(count) {
+              if overwritten.get(src_region) is Some(entries) {
+                let src_range = WrittenRange(
+                  address: addresses.locate(draft.values, refined, address: source),
+                  bytes: count,
+                )
+                let retained = entries.filter(fn(entry) { !ranges_may_overlap(entry, src_range) })
+                mut overwritten.insert(src_region, own retained)
+              }
+            } else {
+              mut overwritten.insert(src_region, [])
+            }
+          }
+        }
+        Discard(contents) => {
+          if ssa.find_region(draft.values, contents) is Some(region)
+            && is_isolated_private_slot_region(draft, escaped, region)
+          {
+            mut dead_regions.insert(region)
+          } else {
+            clear_overwritten_region(mut overwritten, mut dead_regions, draft.values, contents)
+          }
+        }
         _ => {
           for value in step.input_contents() {
-            clear_overwritten_region(mut overwritten, draft.values, value)
+            clear_overwritten_region(mut overwritten, mut dead_regions, draft.values, value)
           }
           for value in step.definitions() {
-            clear_overwritten_region(mut overwritten, draft.values, value)
+            clear_overwritten_region(mut overwritten, mut dead_regions, draft.values, value)
           }
         }
       }
@@ -2565,16 +2809,20 @@ fn find_demands(function: ssa.Function) -> Set[Demand] {
   ssa.reach(roots, dependencies)
 }
 
-fn find_regions_in_memory(cells: SlotCells) -> Set[ssa.RegionId] {
-  var copied: Map[ssa.RegionId, List[ssa.RegionId]] = [:]
-  for _, (region, source_region, ..) in cells.copies {
-    ssa.link(mut copied, region, source_region)
-    ssa.link(mut copied, source_region, region)
-  }
-  var roots: List[ssa.RegionId] = []
-  for index, stays in cells.stays_in_memory.enumerate() {
+fn find_slots_in_memory(cells: SlotCells) -> Set[ssa.SlotId] {
+  var copied: Map[ssa.SlotId, List[ssa.SlotId]] = [:]
+  var roots: List[ssa.SlotId] = []
+  for index, stays in cells.slot_stays_in_memory.enumerate() {
     if stays {
-      mut roots.push(ssa.RegionId(index))
+      mut roots.push(ssa.SlotId(index))
+    }
+  }
+  for _, copy_info in cells.copies {
+    ssa.link(mut copied, copy_info.target.slot, copy_info.source.slot)
+    ssa.link(mut copied, copy_info.source.slot, copy_info.target.slot)
+    if !cells.is_region_promoted(copy_info.region) || !cells.is_region_promoted(copy_info.source_region) {
+      mut roots.push(copy_info.target.slot)
+      mut roots.push(copy_info.source.slot)
     }
   }
   ssa.reach(roots, copied)
@@ -2585,7 +2833,7 @@ type Promoted(cells: SlotCells, flow: CellFlow, needed: Set[ssa.ValueId])
 fn Promoted.is_replaced(self, held: HeldValue) -> Bool {
   self.needed.contains(held.value)
     && self.cells.table.cells.get(held.cell.index) is Some(described)
-    && self.cells.is_promoted(described.region)
+    && self.cells.is_cell_promoted(described)
 }
 
 fn Promoted.list_sources(self) -> Map[ssa.ValueId, List[ssa.ValueId]] {
@@ -2600,13 +2848,29 @@ fn Promoted.list_sources(self) -> Map[ssa.ValueId, List[ssa.ValueId]] {
   replaced
 }
 
-fn Promoted.removes(self, values: List[ssa.Value], step: ssa.Step) -> Bool {
+fn Promoted.removes(
+  self,
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  step: ssa.Step,
+) -> Bool {
   match step {
-    Load(contents, ..)
-    | Store(contents: (output: contents, ..), ..)
-    | Copy(contents: (output: contents, ..), ..)
-    | Absent(contents)
-    | Discard(contents) => ssa.find_region(values, contents) is Some(region) && self.cells.is_promoted(region)
+    Load(address, contents, ..) | Store(address, contents: (output: contents, ..), ..) =>
+      match (ssa.find_region(draft.values, contents), locate_place(draft, refined, address)) {
+        (Some(region), Some(place)) =>
+          self.cells.is_region_promoted(region) && self.cells.is_slot_promoted(place.slot)
+        (Some(region), None) => self.cells.is_region_fully_promoted(draft, region)
+        _ => false
+      }
+    Copy(contents: (output: contents, ..), ..) => match self.cells.copies.get(contents) {
+      Some(copied) => self.cells.is_region_promoted(copied.region) && self.cells.is_slot_promoted(copied.target.slot)
+      None => match ssa.find_region(draft.values, contents) {
+        Some(region) => self.cells.is_region_fully_promoted(draft, region)
+        None => false
+      }
+    }
+    Absent(contents) | Discard(contents) =>
+      ssa.find_region(draft.values, contents) is Some(region) && self.cells.is_region_fully_promoted(draft, region)
     _ => false
   }
 }
@@ -2677,14 +2941,26 @@ internal fn promote_slots(function: own ssa.Function) -> Result[ssa.Function, ss
   }
   let needed = ssa.reach(roots, flow.sources)
   let promoted = Promoted(own cells, own flow, own needed)
-  let replacements = ssa.find_replacements(promoted.list_sources())
+  var sources = promoted.list_sources()
+  for block in draft.blocks {
+    for step in block.steps {
+      if promoted.removes(draft, refined, step)
+        && step is Store(contents, ..) | Copy(contents, ..)
+        && ssa.find_region(draft.values, contents.output) is Some(region)
+        && !promoted.cells.is_region_fully_promoted(draft, region)
+      {
+        ssa.link(mut sources, contents.output, contents.input)
+      }
+    }
+  }
+  let replacements = ssa.find_replacements(sources)
   let list_added = fn(block: ssa.BlockId) {
     promoted.flow.list_parameters(block).filter(fn(added) {
       promoted.is_replaced(added) && !replacements.contains(added.value)
     })
   }
   let retained = ssa.drop_parameters(draft.blocks, is_dropped: fn(value) {
-    ssa.find_region(draft.values, value) is Some(region) && promoted.cells.is_promoted(region)
+    ssa.find_region(draft.values, value) is Some(region) && promoted.cells.is_region_fully_promoted(draft, region)
   })
   var zeros: Map[scalar.Scalar, ssa.ValueId] = [:]
   var blocks: List[ssa.Block] = []
@@ -2694,12 +2970,13 @@ internal fn promote_slots(function: own ssa.Function) -> Result[ssa.Function, ss
     mut parameters.append(list_added(source).map(fn(added) { added.value }))
     var steps: List[ssa.Step] = []
     for step in block.steps {
-      if promoted.removes(draft.values, step) {
+      if promoted.removes(draft, refined, step) {
         continue
       }
       if step is Copy(target, contents, ..)
         && promoted.cells.boundary_copies.get(contents.output) is Some(boundary)
-        && promoted.cells.is_promoted(boundary.source_region)
+        && promoted.cells.is_region_promoted(boundary.source_region)
+        && promoted.cells.is_slot_promoted(boundary.source.slot)
         && promoted.flow.boundary_stores.get(contents.output) is Some(boundary_stores)
         && !boundary_stores.is_empty()
       {
