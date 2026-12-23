@@ -1,0 +1,117 @@
+use codegen.c_compiler
+use codegen.foreign_code
+use codegen.foreign_unit
+use diagnostics.locations
+use core.program
+use database
+use packages.project
+use standard.files
+use standard.sqlite
+use support.diagnostic
+use support.format
+use support.path
+use support.profile
+use workspace
+
+public type Declarations(definitions: program.Program, packages: List[foreign_unit.ForeignPackage])
+
+public type Failure =
+  | Rejected(reported: List[workspace.Reported])
+  | Store(error: sqlite.Error)
+
+public fn load(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  project_root: files.Path,
+  packages: List[project.Package],
+) -> Result[Declarations, sqlite.Error]
+  uses Panic, RunForever
+{
+  let package_ids = packages.filter_map(fn(package) { session.package_ids.get(package.name).map(fn(id) { id }) })
+  let definition_ids = mut store.list_foreign_definitions(package_ids)?
+  var definitions = program.Program.default()
+  if definition_ids.is_empty() { return Ok(Declarations(own definitions, packages: [])) }
+  for definition in workspace.load_definitions(mut store, package_ids, definition_ids)? {
+    program.insert(mut definitions, copy definition)
+  }
+  let functions = foreign_unit.list_functions(definitions)
+  var foreign_packages: List[foreign_unit.ForeignPackage] = []
+  for package in packages {
+    let declared = functions.filter(fn(function) { function.module_path.package == package.name })
+    if declared.is_empty() { continue }
+    let headers = match package.foreign {
+      Some(listed) => {
+        var libraries: Map[String, List[String]] = [:]
+        for header in listed { mut libraries.insert(copy header.name, value: copy header.libraries) }
+        Some(own libraries)
+      }
+      None => None
+    }
+    var companions: Map[files.Path, String] = [:]
+    for file in package.c_files { mut companions.insert(project_root.join(file.path), value: String.from_utf8_lossy(file.bytes)) }
+    mut foreign_packages.push(foreign_unit.ForeignPackage(
+      package: copy package.name,
+      directory: project_root.join(package.directory),
+      own headers,
+      functions: own declared,
+      own companions,
+    ))
+  }
+  Ok(Declarations(own definitions, packages: own foreign_packages))
+}
+
+fn describe(problem: foreign_code.ForeignProblem, package: path.Package) -> (diagnostic.ForeignCode, String) {
+  match problem {
+    UndeclaredPackage => (
+      diagnostic.ForeignCode.UndeclaredPackage,
+      "package `${package.to_string()}` contains foreign code; add a `[foreign]` table to its manifest",
+    )
+    UndeclaredHeader(header) => (
+      diagnostic.ForeignCode.UndeclaredHeader,
+      "`[foreign]` of package `${package.to_string()}` does not list \"${header}\"",
+    )
+    MissingCompanion(file) => (diagnostic.ForeignCode.MissingCompanion, "a foreign declaration without a header needs the C file ${format.path(file)}")
+    MissingDeclarations(file, directive) => (diagnostic.ForeignCode.MissingDeclarations, "${format.path(file)} must contain `${directive}`")
+    Rejected(output) => (diagnostic.ForeignCode.Rejected, "the C compiler rejects the foreign code of this module\n${output.trim()}")
+  }
+}
+
+public fn compile(
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  file_table: mut locations.SourceMap,
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
+  declarations: Declarations,
+) -> Result[List[foreign_code.ForeignUnit], Failure]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  match foreign_code.compile(compiler, build_profile, declarations.packages) {
+    Ok(units) => {
+      var writes: List[database.ForeignDigestWrite] = []
+      for unit in units {
+        let Some(package_id) = session.package_ids.get(unit.module_path.package) else { continue }
+        for definition_id in unit.definitions {
+          mut writes.push(database.ForeignDigestWrite(package_id, definition_id, digest: copy unit.digest))
+        }
+      }
+      mut store.write_foreign_digests(writes, build_profile).map_error(fn(error) { Failure.Store(own error) })?
+      Ok(own units)
+    }
+    Err(failures) => {
+      let owners = failures.map(fn(failure) { failure.definition })
+      workspace.load_diagnostic_sources(mut store, session, mut file_table, declarations.definitions, owners).map_error(fn(error) { Failure.Store(own error) })?
+      Err(Failure.Rejected(reported: failures.map(fn(failure) {
+        let file = file_table.read_file_of(failure.definition).file_path
+        let code, message = describe(failure.problem, file.module_path.package)
+        workspace.Reported(
+          pass: workspace.Pass.ForeignCode,
+          file: copy file,
+          diagnostic: diagnostic.Diagnostic(
+            code: diagnostic.Code.Foreign(code), own message, span: file_table.locate_definition(failure.definition), notes: [],
+          ),
+        )
+      })))
+    }
+  }
+}

@@ -1,0 +1,157 @@
+use codegen.c_compiler
+use codegen.foreign_unit
+use codegen.lowered
+use core.identity
+use standard.binary
+use standard.cryptography
+use standard.files
+use standard.ordering
+use standard.tasks
+use support.path
+use support.profile
+
+public type ForeignUnit(
+  module_path: path.ModulePath,
+  definitions: List[identity.DefinitionId],
+  objects: List[files.Path],
+  libraries: List[String],
+  digest: List[UInt8],
+)
+
+public type ForeignProblem =
+  | UndeclaredPackage
+  | UndeclaredHeader(header: String)
+  | MissingCompanion(file: files.Path)
+  | MissingDeclarations(file: files.Path, directive: String)
+  | Rejected(output: String)
+
+public type ForeignFailure(definition: identity.DefinitionId, problem: ForeignProblem)
+
+type CSource(text: String, quoted_directory: Option[files.Path], name: String)
+
+fn list_headers(functions: List[lowered.ForeignFunction]) -> List[(identity.DefinitionId, String)] {
+  var headers: List[(identity.DefinitionId, String)] = []
+  for function in functions {
+    if function.header is Some(header) { mut headers.push((function.definition, copy header)) }
+    for resource in foreign_unit.list_resources(function) {
+      if resource.header is Some(header) { mut headers.push((function.definition, copy header)) }
+    }
+  }
+  headers
+}
+
+fn render_sources(
+  package: foreign_unit.ForeignPackage,
+  module_path: path.ModulePath,
+  functions: List[lowered.ForeignFunction],
+) -> Result[List[CSource], ForeignFailure] {
+  var sources: List[CSource] = []
+  let direct = functions.filter(fn(function) { function.header is Some(_) })
+  if !direct.is_empty() {
+    mut sources.push(CSource(
+      text: foreign_unit.render_header_unit(direct),
+      quoted_directory: None,
+      name: "the foreign declarations of ${module_path.to_string()}",
+    ))
+  }
+  let implemented = functions.filter(fn(function) { function.header is None })
+  if implemented.first() is Some(first) {
+    let file = package.locate_companion(module_path)
+    let Some(text) = package.companions.get(file) else {
+      return Err(ForeignFailure(definition: first.definition, problem: ForeignProblem.MissingCompanion(own file)))
+    }
+    match foreign_unit.render_companion_unit(file, text, implemented) {
+      Ok(unit) => mut sources.push(CSource(text: own unit, quoted_directory: file.parent(), name: "${text_of(file)}"))
+      Err(directive) => return Err(ForeignFailure(
+        definition: first.definition, problem: ForeignProblem.MissingDeclarations(own file, own directive),
+      ))
+    }
+  }
+  Ok(own sources)
+}
+
+fn text_of(file: files.Path) -> String {
+  match file.text() {
+    Some(text) => copy text
+    None => ""
+  }
+}
+
+fn compile_module(
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
+  package: foreign_unit.ForeignPackage,
+  module_path: path.ModulePath,
+  functions: List[lowered.ForeignFunction],
+) -> Result[ForeignUnit, ForeignFailure]
+  requires !functions.is_empty()
+  uses Environment, FileRead, FileWrite, Handles, Processes, RunForever, Tasks
+{
+  let owner = functions[0].definition
+  let Some(declared_headers) = package.headers else {
+    return Err(ForeignFailure(definition: owner, problem: ForeignProblem.UndeclaredPackage))
+  }
+  for (definition, header) in list_headers(functions) {
+    if !declared_headers.contains(header) {
+      return Err(ForeignFailure(definition, problem: ForeignProblem.UndeclaredHeader(copy header)))
+    }
+  }
+  let reject = fn(output: own String) { ForeignFailure(definition: owner, problem: ForeignProblem.Rejected(own output)) }
+  var encoder = binary.Encoder.new()
+  var jobs: List[c_compiler.CompileJob] = []
+  for source in render_sources(package, module_path, functions)? {
+    let text = c_compiler.preprocess(compiler, build_profile, source.text, source.quoted_directory).map_error(reject)?
+    mut encoder.bytes(text.bytes())
+    mut jobs.push(c_compiler.CompileJob(name: copy source.name, contents: c_compiler.Contents.Code, own text, header_digest: None))
+  }
+  let objects = c_compiler.compile_objects(
+    compiler, build_profile, jobs, render_shared_header: fn() { "" }, report_progress: fn(_) {},
+  ).map_error(reject)?
+  var libraries: List[String] = []
+  for listed in declared_headers.values() { mut libraries.append_items(listed) }
+  mut libraries.sort_unique()
+  let digest = cryptography.blake3(own encoder.finish())
+  Ok(ForeignUnit(
+    module_path: copy module_path,
+    definitions: functions.map(fn(function) { function.definition }),
+    own objects,
+    own libraries,
+    digest: copy digest[..],
+  ))
+}
+
+public fn compile(
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
+  packages: List[foreign_unit.ForeignPackage],
+) -> Result[List[ForeignUnit], List[ForeignFailure]]
+  uses Environment, FileRead, FileWrite, Handles, Processes, RunForever, Tasks
+{
+  let units: tasks.Cell[List[ForeignUnit]] = tasks.Cell.new([])
+  let failures: tasks.Cell[List[ForeignFailure]] = tasks.Cell.new([])
+  let limiter = tasks.Limiter.new(permits: ordering.max(Environment.platform().processor_count, 1))
+  concurrent for package in packages {
+    var modules: Map[path.ModulePath, List[lowered.ForeignFunction]] = [:]
+    for function in package.functions {
+      mut modules.get_or_insert(copy function.module_path, default: []).push(copy function)
+    }
+    concurrent for (module_path, functions) in modules {
+      if !functions.is_empty() {
+        let _ = limiter.hold[Unit](fn() {
+          match compile_module(compiler, build_profile, package, module_path, functions) {
+            Ok(unit) => units.update(fn(list: mut List[ForeignUnit]) { mut list.push(copy unit) })
+            Err(failure) => failures.update(fn(list: mut List[ForeignFailure]) { mut list.push(copy failure) })
+          }
+        })
+      }
+    }
+  }
+  var rejected = failures.read(fn(list) { copy list })
+  if !rejected.is_empty() {
+    mut rejected.sort_by_key_stable(fn(failure) { failure.definition })
+    return Err(own rejected)
+  }
+  var compiled = units.read(fn(list) { copy list })
+  mut compiled.sort_by_key_stable(fn(unit) { copy unit.module_path })
+  Ok(own compiled)
+}
