@@ -151,11 +151,18 @@ evaluates projections in order. The [prover](prover/lowering/places.strat)
 compares prefixes to decide whether a permitted modification covers
 a more specific place. Both consumers can use the path directly.
 
-Should each projection store its result type? For a root of type
+Store the result type of each projection. For a root of type
 `List[Box[UInt8]]` and a field `Box[T].value` of type `T`, indexing
 produces `Box[UInt8]` and selecting `value` produces `UInt8`. Recording
 these results saves consumers from repeating field substitution. The
 root or preceding projection already supplies each input type.
+
+Does an ordinary field selection need a copy of the field name?
+The input type identifies the declaration. The variant index when
+applicable and the field index identify the field. Preserve the source
+origin for diagnostics. [Reflection during specialization](specialization/root.strat)
+uses names when expanding members. It already has the field declaration
+or tuple index when constructing each reflected member.
 
 ### Indexed assignment
 
