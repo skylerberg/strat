@@ -30,6 +30,7 @@ use standard_library.well_known
 use type_properties
 
 internal type CallbackSpec(
+  costs: List[core.Cost],
   parameters: List[core.Parameter],
   preconditions: List[core.Expression],
   postconditions: List[core.Expression],
@@ -54,6 +55,7 @@ internal fn resolve_callback_spec(parameter: core.Parameter) -> Option[CallbackS
       }
       Some(
         CallbackSpec(
+          costs: copy contract.costs,
           parameters: own callback_parameters,
           preconditions: copy contract.preconditions,
           postconditions: copy contract.postconditions,
@@ -64,23 +66,29 @@ internal fn resolve_callback_spec(parameter: core.Parameter) -> Option[CallbackS
   }
 }
 
-internal type CallbackClauses(
+internal type CallbackClauses[Clause](
   scope: analysis.TypeScope,
   base: store.Valuation,
   parameters: List[core.Parameter],
-  expressions: List[core.Expression],
+  expressions: List[Clause],
 )
 
-internal type BoundCallback(pre: CallbackClauses, post: CallbackClauses)
+internal type BoundCallback(
+  pre: CallbackClauses[core.Expression],
+  post: CallbackClauses[core.Expression],
+  costs: CallbackClauses[core.Cost],
+)
 
 internal fn CallbackSpec.bind(self, scope: analysis.TypeScope, base: store.Valuation) -> BoundCallback {
   BoundCallback(
+    costs: CallbackClauses(scope: copy scope, base: copy base, parameters: copy self.parameters, expressions: copy self.costs),
     pre: CallbackClauses(scope: copy scope, base: copy base, parameters: copy self.parameters, expressions: copy self.preconditions),
     post: CallbackClauses(scope: copy scope, base: copy base, parameters: copy self.parameters, expressions: copy self.postconditions),
   )
 }
 
 internal fn BoundCallback.inherit(mut self, inherited: BoundCallback) {
+  if self.costs.expressions.is_empty() { self.costs = copy inherited.costs }
   if self.pre.expressions.is_empty() {
     self.pre = copy inherited.pre
   }
@@ -89,11 +97,11 @@ internal fn BoundCallback.inherit(mut self, inherited: BoundCallback) {
   }
 }
 
-internal fn CallbackClauses.at_entry(self, inputs: List[encoding.TypedTerm]) -> spec_module.OwnedSpecEnv {
+internal fn CallbackClauses[Clause].at_entry(self, inputs: List[encoding.TypedTerm]) -> spec_module.OwnedSpecEnv {
   spec_module.OwnedSpecEnv.at(self.scope, bind_matching_locals(self.base, self.parameters, inputs))
 }
 
-internal fn CallbackClauses.at_return(self, transition: CallTransition) -> spec_module.OwnedSpecEnv {
+internal fn CallbackClauses[Clause].at_return(self, transition: CallTransition) -> spec_module.OwnedSpecEnv {
   transition.environment(self.scope, self.parameters.map(fn(parameter) { copy parameter.local }), self.base)
 }
 
@@ -428,6 +436,41 @@ internal fn havoc_mut_parameters(
   exit_terms
 }
 
+fn has_callback_costs(parameter: core.Parameter) -> Bool {
+  parameter.callback_contract is Some(contract) && !contract.costs.is_empty()
+}
+
+internal fn check_callback_cost_expressions(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
+  body: verify.BodySpec, parameter: core.Parameter,
+)
+  uses Panic, RunForever
+{
+  if !has_callback_costs(parameter) { return }
+  let Some(callback) = resolve_callback_spec(parameter) else { return }
+  let Function(signature) = parameter.type else { return }
+  run_isolated_branch(mut symbols, mut path, label: "callback.cost", populate: fn(inner: mut symbols_module.SymbolTable, branch: mut path_module.Path) {
+    let specs = specs_from_parameters(body.scope, callback.parameters)
+    let entry, inputs = bind_path_params(mut inner, mut branch, model, body.scope, body.entry, specs)
+    let pre = spec_module.SpecEnv.at(body.scope, entry)
+    assume_closed_clauses(mut branch, spec_module.denote_spec_clauses(mut inner, model, pre, callback.preconditions))
+    let outputs = havoc_mut_parameters(
+      mut inner, mut branch, model, body.scope, inputs,
+      is_mut_at: fn(index) { index < callback.parameters.length() && callback.parameters[index].mode is Mut },
+      modifies: Some(copy signature.modifies),
+    )
+    let output = types.substitute_erased(body.scope.substitution, signature.return_type)
+    let term = verify_calls.arrive_valid(mut inner, mut branch, model, body.scope, label: "callback.result", value_type: output)
+    let transition = CallTransition(inputs, outputs, returned: Some(encoding.TypedTerm(value_type: own output, term)))
+    let env = callback.bind(body.scope, body.entry).post.at_return(transition)
+    assume_closed_clauses(mut branch, spec_module.denote_spec_clauses(mut inner, model, env.env(), callback.postconditions))
+    mut branch.set_valuation(copy env.current)
+    for cost in callback.costs {
+      verify.verify_spec_expr_checks(mut inner, mut branch, model, body with (entry: entry), cost.bound.expression())
+    }
+  })
+}
+
 fn check_method_callback_contract(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
@@ -453,11 +496,11 @@ fn check_method_callback_contract(
   var method_side = callback.bind(method_env.scope, method_env.entry)
   let inherited_side = match inherited_callback {
     Some(inherited) => inherited.bind(inherited_env.scope, inherited_env.entry)
-    None => CallbackSpec(parameters: [], preconditions: [], postconditions: []).bind(inherited_env.scope, inherited_env.entry)
+    None => CallbackSpec(costs: [], parameters: [], preconditions: [], postconditions: []).bind(inherited_env.scope, inherited_env.entry)
   }
   mut method_side.inherit(inherited_side)
   let has_inherited_requires = !inherited_side.pre.expressions.is_empty()
-  let has_method_ensures = !method_side.post.expressions.is_empty()
+  let has_method_ensures = !method_side.post.expressions.is_empty() || !method_side.costs.expressions.is_empty()
   if !has_inherited_requires && !has_method_ensures {
     return
   }
@@ -510,6 +553,11 @@ fn check_method_callback_contract(
           inherited_side.post.at_return(transition).env(), inherited_side.post.expressions,
         )
         assume_formulas(mut inner_symbols, mut branch_path, inherited_ensures)
+        costs.check_callback_costs(
+          mut inner_symbols, mut branch_path, model, allowed, method_side.costs,
+          SuppliedCallbackContract.CallbackParam(callback: copy inherited_side, name: copy parameter, function_type: Some(copy function_type)),
+          transition, method_location,
+        )
         let method_ensures = spec_module.denote_spec_expressions(
           mut inner_symbols, model,
           method_side.post.at_return(transition).env(), method_side.post.expressions,
@@ -731,7 +779,7 @@ internal type SuppliedCallbackContract =
     recursion: verify.RecursionSpec,
     origin: core.Origin,
   )
-  | CallbackParam(callback: BoundCallback, name: String, modifies: Option[List[types.Modified]])
+  | CallbackParam(callback: BoundCallback, name: String, function_type: Option[types.FunctionType])
   | UnpromisedExpr(
     function_type: Option[types.FunctionType],
     fn_term: Option[logic.Term],
@@ -753,11 +801,12 @@ fn check_supplied_callback_requires(
     NamedFunction(contracts, required_uses, caller_scope, recursion, origin: named_at) => {
       let function = contracts.callee
       let fn_desc = verification.FunctionValue.NamedFunction(function)
+      var checked_preconditions = false
       for entry in contracts.clauses() {
         let (clause_source, clause_sub) = entry
         if model.core_definitions.find_function_contract(clause_source) is Some(function_contract) {
           let contract = function_contract.contract
-          if !contract.preconditions.is_empty() {
+          if !contract.preconditions.is_empty() || function_contract.parameters.any(has_callback_costs) {
             let supplied_scope = analysis.TypeScope(
               home: caller_scope.home,
               source: clause_source,
@@ -766,6 +815,19 @@ fn check_supplied_callback_requires(
             )
             let supplied_val = bind_matching_locals(store.Valuation.empty(), function_contract.parameters, param_terms)
             let supplied_env = spec_module.SpecEnv.at(scope: supplied_scope, valuation: supplied_val)
+            for parameter in function_contract.parameters {
+              if !has_callback_costs(parameter) { continue }
+              let Some(callback) = resolve_callback_spec(parameter) else { continue }
+              let Function(signature) = types.substitute_erased(clause_sub, parameter.type) else { continue }
+              check_callback_contract_implication(
+                mut symbols, mut path, model, allowed,
+                expected: callback.bind(supplied_scope, supplied_val), expected_return_type: signature.return_type,
+                supplied: SuppliedCallbackContract.UnpromisedExpr(function_type: Some(copy signature), fn_term: None),
+                use_kind: verification.FunctionUse.PassedForParameter, call_location,
+              )
+            }
+            if checked_preconditions || contract.preconditions.is_empty() { continue }
+            checked_preconditions = true
             let active_pres = spec_module.denote_expressions(mut symbols, model, supplied_env, contract.preconditions)
             assert_formula_obligations(
               mut symbols, mut path, allowed, clauses: active_pres,
@@ -782,7 +844,6 @@ fn check_supplied_callback_requires(
                 )
               },
             )
-            break
           }
         }
       }
@@ -901,12 +962,12 @@ internal fn check_callback_contract_implication(
 )
   uses Panic, RunForever
 {
-  let has_expected_posts = !expected.post.expressions.is_empty()
+  let has_expected_posts = !expected.post.expressions.is_empty() || !expected.costs.expressions.is_empty()
   let has_supplied_pres = match supplied {
     NamedFunction(contracts, required_uses, ..) => !types.list_uses(required_uses).is_empty() || contracts.clauses().any(fn(entry) {
       let (clause_source, clause_sub) = entry
       match model.core_definitions.find_function_contract(clause_source) {
-        Some(function_contract) => !function_contract.contract.preconditions.is_empty()
+        Some(function_contract) => !function_contract.contract.preconditions.is_empty() || function_contract.parameters.any(has_callback_costs)
         _ => false
       }
     })
@@ -952,8 +1013,7 @@ internal fn check_callback_contract_implication(
       if has_expected_posts {
         let supplied_modifies = match supplied {
           NamedFunction(contracts, ..) => model.core_definitions.find_signature(contracts.callee).map(fn(sig) { copy sig.modifies })
-          CallbackParam(modifies, ..) => copy modifies
-          UnpromisedExpr(function_type, ..) => match function_type {
+          CallbackParam(function_type, ..) | UnpromisedExpr(function_type, ..) => match function_type {
             Some(callee_type) => Some(copy callee_type.modifies)
             None => None
           }
@@ -975,6 +1035,9 @@ internal fn check_callback_contract_implication(
           mut inner_symbols, mut branch_path, model,
           supplied, expected,
           transition,
+        )
+        costs.check_callback_costs(
+          mut inner_symbols, mut branch_path, model, allowed, expected.costs, supplied, transition, call_location,
         )
         let post_expected_env = expected.post.at_return(transition).env()
         let expected_posts = spec_module.denote_spec_expressions(
