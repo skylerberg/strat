@@ -1,5 +1,6 @@
 use codegen.c_compiler
 use codegen.emit_c
+use codegen.foreign_unit
 use codegen.ground
 use codegen.lowered
 use codegen.lowering
@@ -12,6 +13,7 @@ use core.identity
 use core.program
 use mir.mir
 use standard.binary
+use standard.cryptography
 use standard.files
 use standard.graph
 use standard.numbers.integers
@@ -343,10 +345,101 @@ fn render_unit_batches(
   jobs
 }
 
+type ForeignObjects(jobs: List[c_compiler.CompileJob], libraries: List[String])
+
+fn render_foreign_units(
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
+  foreign_packages: List[foreign_unit.ForeignPackage],
+  fragments: List[emit_c.Fragment],
+) -> Result[ForeignObjects, String]
+  uses Environment, FileRead, Handles, Panic, Processes, RunForever, Tasks
+{
+  var by_module: Map[path.ModulePath, List[lowered.ForeignFunction]] = [:]
+  for fragment in fragments {
+    if fragment.links() is CodeOrData(foreign_functions, ..) {
+      for function in foreign_functions {
+        mut by_module.get_or_insert(copy function.module_path, default: []).push(copy function)
+      }
+    }
+  }
+  var objects = ForeignObjects(jobs: [], libraries: [])
+  for (module_path, functions) in by_module {
+    let shown_module = module_path.to_string()
+    let Some(package) = foreign_packages.find(fn(entry) { entry.package == module_path.package }) else {
+      return Err("package `${module_path.package.to_string()}` declares foreign functions, but its manifest was not loaded")
+    }
+    let companions = functions.filter(fn(function) { function.header is None })
+    let direct = functions.filter(fn(function) { function.header is Some(_) })
+    for function in direct {
+      let Some(header) = function.header else { continue }
+      let Some(libraries) = package.headers.get(header) else {
+        return Err("`${shown_module}.${function.name}` uses \"${header}\", which `[foreign]` of package `${module_path.package.to_string()}` does not list")
+      }
+      mut objects.libraries.append_items(libraries)
+    }
+    if !direct.is_empty() {
+      let text = c_compiler.preprocess(compiler, build_profile, foreign_unit.render_header_unit(direct), quoted_directory: None)?
+      mut objects.jobs.push(c_compiler.CompileJob(
+        name: "the foreign functions of ${shown_module}", contents: c_compiler.Contents.Code, own text, header_digest: None,
+      ))
+    }
+    if !companions.is_empty() {
+      for libraries in package.headers.values() { mut objects.libraries.append_items(libraries) }
+      let file = package.directory.join("${foreign_unit.companion_stem(module_path)}.c")
+      let companion_text = match FileRead.read_text(file) {
+        Ok(text) => own text
+        Err(error) => return Err("`${shown_module}` declares foreign functions without a header, so it needs ${format.path(file)}: ${format.system_error(error)}")
+      }
+      let companion = foreign_unit.Companion(own file, text: own companion_text)
+      let unit = foreign_unit.render_companion_unit(companion, companions)?
+      let text = c_compiler.preprocess(compiler, build_profile, unit, quoted_directory: companion.file.parent())?
+      mut objects.jobs.push(c_compiler.CompileJob(
+        name: "${format.path(companion.file)}", contents: c_compiler.Contents.Code, own text, header_digest: None,
+      ))
+    }
+  }
+  mut objects.libraries.sort_unique()
+  Ok(own objects)
+}
+
+public fn hash_foreign_inputs(
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
+  foreign_packages: List[foreign_unit.ForeignPackage],
+) -> Result[Option[List[UInt8]], String]
+  uses Environment, FileRead, Handles, Processes, RunForever, Tasks
+{
+  var encoder = binary.Encoder.new()
+  for package in foreign_packages {
+    if !package.headers.is_empty() {
+      var headers: List[String] = []
+      for name in package.headers.keys() { mut headers.push(copy name) }
+      mut headers.sort()
+      mut encoder.bytes(c_compiler.preprocess(compiler, build_profile, foreign_unit.render_header_includes(headers), quoted_directory: None)?.bytes())
+    }
+    for file in package.companions {
+      let text = match FileRead.read_text(file) {
+        Ok(text) => own text
+        Err(NotFound) => continue
+        Err(error) => return Err("cannot read ${format.path(file)}: ${format.system_error(error)}")
+      }
+      let companion = foreign_unit.Companion(file: copy file, own text)
+      let unit = foreign_unit.render_companion_unit(companion, [])?
+      mut encoder.bytes(c_compiler.preprocess(compiler, build_profile, unit, quoted_directory: file.parent())?.bytes())
+    }
+  }
+  let inputs = own encoder.finish()
+  if inputs.is_empty() { return Ok(None) }
+  let digest = cryptography.blake3(inputs)
+  Ok(Some(copy digest[..]))
+}
+
 fn build_executable(
   lowerer: Lowerer,
   resolve_position: (fn(lowered.Site) -> lowered.Position uses Panic),
   compiler: c_compiler.Compiler,
+  foreign_packages: List[foreign_unit.ForeignPackage],
   build_profile: profile.Profile,
   executable: own Executable,
   start: Start,
@@ -414,6 +507,9 @@ fn build_executable(
     ),
   )
 
+  let foreign_objects = render_foreign_units(compiler, build_profile, foreign_packages, plan.fragments)?
+  mut compile_jobs.append_items(foreign_objects.jobs)
+
   let object_paths = c_compiler.compile_objects(
     compiler,
     build_profile,
@@ -443,7 +539,7 @@ fn build_executable(
     },
   )?
 
-  var libraries: List[String] = []
+  var libraries: List[String] = foreign_objects.libraries.map(fn(library) { "-l${library}" })
   for fragment in plan.fragments {
     if fragment.links() is CodeOrData(libraries: linked, ..) {
       for library in linked {
@@ -470,6 +566,7 @@ fn build_test_program(
   lowerer: mut Lowerer,
   resolve_position: (fn(lowered.Site) -> lowered.Position uses Panic),
   compiler: c_compiler.Compiler,
+  foreign_packages: List[foreign_unit.ForeignPackage],
   build_profile: profile.Profile,
   time_limit_ms: UInt64,
   tests: List[identity.DefinitionId],
@@ -524,6 +621,7 @@ fn build_test_program(
     lowerer,
     resolve_position,
     compiler,
+    foreign_packages,
     build_profile,
     own executable,
     start,
@@ -550,6 +648,7 @@ public fn build_program(
   lowerer: Lowerer,
   resolve_position: (fn(lowered.Site) -> lowered.Position uses Panic),
   compiler: c_compiler.Compiler,
+  foreign_packages: List[foreign_unit.ForeignPackage],
   build_profile: profile.Profile,
   program: own LinkedProgram,
   output: files.Path,
@@ -572,6 +671,7 @@ public fn build_program(
     lowerer,
     resolve_position,
     compiler,
+    foreign_packages,
     build_profile,
     own program.executable,
     start,
@@ -597,6 +697,7 @@ public fn build_tests_binary(
   lowerer: mut Lowerer,
   resolve_position: (fn(lowered.Site) -> lowered.Position uses Panic),
   compiler: c_compiler.Compiler,
+  foreign_packages: List[foreign_unit.ForeignPackage],
   build_profile: profile.Profile,
   time_limit_ms: UInt64,
   tests: List[identity.DefinitionId],
@@ -611,6 +712,7 @@ public fn build_tests_binary(
     mut lowerer,
     resolve_position,
     compiler,
+    foreign_packages,
     build_profile,
     time_limit_ms,
     tests: tests,
@@ -623,6 +725,7 @@ public fn run_tests(
   lowerer: mut Lowerer,
   resolve_position: (fn(lowered.Site) -> lowered.Position uses Panic),
   compiler: c_compiler.Compiler,
+  foreign_packages: List[foreign_unit.ForeignPackage],
   build_profile: profile.Profile,
   time_limit_ms: UInt64,
   tests: List[identity.DefinitionId],
@@ -641,6 +744,7 @@ public fn run_tests(
     mut lowerer,
     resolve_position,
     compiler,
+    foreign_packages,
     build_profile,
     time_limit_ms,
     tests,

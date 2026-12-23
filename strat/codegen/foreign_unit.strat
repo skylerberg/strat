@@ -1,0 +1,166 @@
+use codegen.lowered
+use core.foreign
+use standard.files
+use support.format
+use support.language
+use support.path
+
+public type ForeignPackage(package: path.Package, directory: files.Path, headers: Map[String, List[String]], companions: List[files.Path])
+
+internal type Companion(file: files.Path, text: String)
+
+fn spell_scalar(primitive: language.Primitive) -> view String
+  cost time O(1)
+{
+  match primitive {
+    Int8 => "int8_t"
+    Int16 => "int16_t"
+    Int32 => "int32_t"
+    Int64 => "int64_t"
+    UInt8 | Bool | Unit => "uint8_t"
+    UInt16 => "uint16_t"
+    UInt32 | Character => "uint32_t"
+    UInt64 => "uint64_t"
+    Float32 => "float"
+    Float64 => "double"
+    Handle => "int32_t"
+  }
+}
+
+fn spell_companion_scalar(primitive: language.Primitive) -> view String
+  cost time O(1)
+{
+  if primitive is Bool { "bool" } else { spell_scalar(primitive) }
+}
+
+fn name_list(primitive: language.Primitive, is_writable: Bool) -> String {
+  "strat_${primitive.show().to_ascii_lowercase()}_${if is_writable { "buffer" } else { "list" }}"
+}
+
+fn spell_output(output: foreign.Returning, spell: fn(language.Primitive) -> view String) -> String {
+  match output {
+    Nothing => "void"
+    Returned(primitive) => copy spell(primitive)
+  }
+}
+
+internal fn make_symbol(function: lowered.ForeignFunction) -> String {
+  "strat_foreign_${function.name}_${function.definition.high}_${function.definition.low}"
+}
+
+fn join_parameters(parameters: List[String]) -> String {
+  if parameters.is_empty() { "void" } else { format.join(parameters, separator: ", ") }
+}
+
+fn render_adapter_head(function: lowered.ForeignFunction) -> String {
+  var parameters: List[String] = []
+  for index, passing in function.parameters.enumerate() {
+    match passing {
+      Value(primitive) => mut parameters.push("${spell_scalar(primitive)} a${index}")
+      Reference(primitive) => mut parameters.push("${spell_scalar(primitive)} *a${index}")
+      Elements(primitive, is_writable) => {
+        let qualifier = if is_writable { "" } else { "const " }
+        mut parameters.push("${qualifier}${spell_scalar(primitive)} *a${index}")
+        mut parameters.push("uint64_t a${index}_length")
+      }
+    }
+  }
+  "${spell_output(function.output, spell_scalar)} ${make_symbol(function)}(${join_parameters(parameters)})"
+}
+
+internal fn render_adapter_prototype(function: lowered.ForeignFunction) -> String {
+  "${render_adapter_head(function)};\n"
+}
+
+fn render_adapter(function: lowered.ForeignFunction) -> String {
+  var arguments: List[String] = []
+  for index, passing in function.parameters.enumerate() {
+    mut arguments.push(match passing {
+      Elements(primitive, is_writable) => match function.header {
+        None => "(${name_list(primitive, is_writable)}){ a${index}, a${index}_length }"
+        Some(_) if primitive is UInt8 => "(${if is_writable { "" } else { "const " }}void *)a${index}"
+        Some(_) => "a${index}"
+      }
+      Value(_) | Reference(_) => "a${index}"
+    })
+  }
+  let call = "${function.name}(${format.join(arguments, separator: ", ")})"
+  let body = if function.output is Nothing { "${call};" } else { "return ${call};" }
+  "${render_adapter_head(function)} { ${body} }\n"
+}
+
+let prologue: String = "#define _GNU_SOURCE\n#include <stdint.h>\n#include <stdbool.h>\n"
+
+let checked_conversions: String = """
+  #pragma GCC diagnostic error "-Wconversion"
+  #pragma GCC diagnostic error "-Wsign-conversion"
+
+  """
+
+internal fn render_header_unit(functions: List[lowered.ForeignFunction]) -> String {
+  var headers: List[String] = functions.filter_map(fn(function) { copy function.header })
+  mut headers.sort_unique()
+  var output = render_header_includes(headers)
+  mut output.push(checked_conversions)
+  for function in functions { mut output.push(render_adapter(function)) }
+  output
+}
+
+internal fn render_header_includes(headers: List[String]) -> String {
+  var output = copy prologue
+  for header in headers { mut output.push("#include <${header}>\n") }
+  output
+}
+
+internal fn render_companion_header(functions: List[lowered.ForeignFunction]) -> String {
+  var output = copy prologue
+  var lists: List[String] = []
+  for function in functions {
+    for passing in function.parameters {
+      if passing is Elements(primitive, is_writable) {
+        let qualifier = if is_writable { "" } else { "const " }
+        mut lists.push("typedef struct { ${qualifier}${spell_scalar(primitive)} *data; uint64_t length; } ${name_list(primitive, is_writable)};\n")
+      }
+    }
+  }
+  mut lists.sort_unique()
+  for declaration in lists { mut output.push(declaration) }
+  mut output.push("#define STRAT_TEXT(x) #x\n#define STRAT_SYMBOL(prefix, name) __asm__(STRAT_TEXT(prefix) name)\n")
+  for function in functions {
+    let parameters = function.parameters.map(fn(passing) {
+      match passing {
+        Value(primitive) => copy spell_companion_scalar(primitive)
+        Reference(primitive) => "${spell_scalar(primitive)} *"
+        Elements(primitive, is_writable) => name_list(primitive, is_writable)
+      }
+    })
+    mut output.push("${spell_output(function.output, spell_companion_scalar)} ${function.name}(${join_parameters(parameters)}) STRAT_SYMBOL(__USER_LABEL_PREFIX__, \"companion_${make_symbol(function)}\");\n")
+  }
+  output
+}
+
+internal fn render_companion_unit(companion: Companion, functions: List[lowered.ForeignFunction]) -> Result[String, String] {
+  let directive = "#include \"${companion.file.stem().unwrap_or("root")}.strat.h\""
+  let shown_path = "${format.path(companion.file)}".quoted()
+  var output = ""
+  var has_header = false
+  for index, line in companion.text.lines().enumerate() {
+    if !has_header && line.trim() == directive {
+      has_header = true
+      mut output.push(render_companion_header(functions))
+      mut output.push("#line ${index + 2} ${shown_path}\n")
+    } else {
+      if index == 0 { mut output.push("#line 1 ${shown_path}\n") }
+      mut output.push("${line}\n")
+    }
+  }
+  if !has_header { return Err("${format.path(companion.file)} must contain `${directive}`") }
+  mut output.push("#line 1 \"<foreign adapters>\"\n")
+  mut output.push(checked_conversions)
+  for function in functions { mut output.push(render_adapter(function)) }
+  Ok(own output)
+}
+
+internal fn companion_stem(module_path: path.ModulePath) -> String {
+  if module_path.modules.is_empty() { "root" } else { format.join(module_path.modules, separator: "/") }
+}
