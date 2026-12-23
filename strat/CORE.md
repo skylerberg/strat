@@ -198,6 +198,69 @@ edit of this kind agrees with a clean check. Revisit separate storage
 if measurements show that decoding summaries or loading their enclosing
 definitions dominates selective loading.
 
+### Written type uses
+
+A written type serves two purposes. The semantic type describes the
+checked value. The written occurrence records which names the programmer
+used and where each resolved. Keep the occurrence on the construct
+that introduced it. Substitution, equality and specialization operate
+on the semantic type alone.
+
+Propose the following representation for an occurrence. Each reference
+has a typed target, such as a constant ID, a type parameter, a capability
+or a variant of a particular sum. The enclosing construct already owns
+the semantic type.
+
+```text
+WrittenType(origin, references: List[TypeReference])
+TypeReference(origin, target)
+
+TypeAnnotation =
+  | Inferred
+  | Explicit(written: WrittenType)
+  | Adjusted(written: WrittenType, declared: Type)
+```
+
+Preserve references in source order, including repeated uses. Index
+references by their own source nodes when needed. For example, suppose
+`width` and `height` both equal four.
+
+```text
+(Array[UInt8, width], Array[UInt8, height])
+(Array[UInt8, height], Array[UInt8, width])
+(Array[UInt8, 4], Array[UInt8, height])
+```
+
+All three have the same semantic type. The first two have the same
+dependency set but different bindings at the two count positions.
+The third has no reference to `width`. A list of dependency IDs loses
+the distinction between the first two. The [resolver](type_checker/resolve.strat)
+already supplies the constant ID and source node before the
+[elaborator](type_checker/elaborator.strat) evaluates the count.
+
+| Site | Information to retain |
+|---|---|
+| Field, parameter or declared result | Associate the written occurrence with the declared type. Inferred results have no such occurrence. |
+| Pattern annotation | Share the pattern type when it agrees with the declared type. Keep the declared type separately only when it differs. |
+| Explicit generic argument | Associate the occurrence with its resolved parameter. Keep origins out of the substitution. |
+| Tuple, union or nested type application | Collect references before normalization flattens or reorders members. |
+| Function type | Preserve capability and cost references. Keep checked callback contract expressions with their binding. |
+| Generic bound | The [checker](type_checker/elaborator.strat) accepts builtin bounds. Keep the bound and its origin directly. A bound does not require a written type tree. |
+
+Both [explicit argument paths](type_checker/infer/type_arguments.strat)
+must record the same information. A bracket item can arrive as a type
+or as an expression. Resolve its role before recording it. An indexing
+expression must never acquire a written type occurrence by accident.
+A qualified constant can reference both the qualifier and the member.
+
+This representation supports the reconstruction of resolved name
+references. It cannot recover original syntax, replay inference or
+explain why an unqualified lookup succeeded in a particular scope.
+Keep syntax for rechecking. Verify that validation of type applications
+and changes to visible names are covered separately by the graph
+reconstruction test. Measure repeated references in stored definitions
+before choosing a compact encoding.
+
 ### Named types and refinements
 
 Keep the identity of a named refinement. Its declaration supplies the base
@@ -503,8 +566,8 @@ the caller's MIR and ownership result even when its Core body is unchanged.
 
 Retain written type arguments on calls, function values and constructors.
 The [current representation](core/root.strat) stores a slot and origin.
-Consider associating each written argument with its resolved parameter
-and using the same representation of written type uses as annotations.
+Associate each written argument with its resolved parameter and use
+the same representation of written type uses as annotations.
 Keep the solved substitution independent of how it was written.
 
 A substitution records the result of inference. Rechecking needs the
