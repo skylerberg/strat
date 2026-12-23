@@ -264,6 +264,7 @@ fn locate_functions(
       ),
     )
   }
+  mut rows.sort_by_key(fn(row) { row.address })
   Ok(own rows)
 }
 
@@ -285,9 +286,11 @@ fn site_addend(site_index: UInt64) -> Option[Int64]
 
 fn render_line_entries(owner: symbol.Symbol, entries: List[object.LineEntry]) -> Result[object.Fragment, LinkError] {
   let entries_symbol = line_entries_symbol(owner)
+  var sorted_entries: List[object.LineEntry] = copy entries
+  mut sorted_entries.sort_by_key_stable(fn(entry) { entry.offset })
   var bytes: List[UInt8] = []
   var references: List[object.Reference] = []
-  for entry in entries
+  for entry in sorted_entries
     invariant forall i in 0..references.length() => references[i].offset + references[i].field.width() <= bytes.length()
   {
     let Some(code_offset) = encode_field(
@@ -360,6 +363,47 @@ fn latest_fragments(placed: own List[object.Fragment]) -> Map[symbol.Symbol, obj
   fragments
 }
 
+fn collect_reachable(
+  fragments: own Map[symbol.Symbol, object.Fragment],
+  entry: symbol.Symbol,
+) -> Result[Map[symbol.Symbol, object.Fragment], LinkError] {
+  var unvisited = own fragments
+  let Some(entry_fragment) = mut unvisited.take(entry) else {
+    return Err(LinkError.Undefined(symbol: entry, referrer: entry))
+  }
+  var reachable: Map[symbol.Symbol, object.Fragment] = [:]
+  var worklist: List[object.Fragment] = [own entry_fragment]
+  while !worklist.is_empty()
+    decreases unvisited.length(), worklist.length()
+  {
+    let unvisited_before = unvisited.length()
+    let worklist_before = worklist.length()
+    let current = mut worklist.pop()
+    for reference in current.references
+      invariant unvisited.length() <= unvisited_before
+      invariant unvisited.length() < unvisited_before || worklist.length() < worklist_before
+    {
+      if reference.target is Defined(target) {
+        if mut unvisited.take(target) is Some(next) {
+          mut worklist.push(own next)
+        }
+      }
+    }
+    if current.section is Code {
+      for line in current.lines
+        invariant unvisited.length() <= unvisited_before
+        invariant unvisited.length() < unvisited_before || worklist.length() < worklist_before
+      {
+        if mut unvisited.take(line.sites) is Some(next) {
+          mut worklist.push(own next)
+        }
+      }
+    }
+    mut reachable.insert(current.symbol, own current)
+  }
+  Ok(own reachable)
+}
+
 type ReservedBlock(class: BlockClass, position: Position)
 
 type ReservedStub(target: symbol.Referent, position: Position)
@@ -374,6 +418,18 @@ type LayoutDraft(
 
 fn LayoutDraft.has_stub(self, target: symbol.Referent, region: UInt64) -> Bool {
   self.stubbed.get(region) is Some(targets) && targets.contains(target)
+}
+
+fn LayoutDraft.count_missing_stubs(self, targets: List[view symbol.Referent], region: UInt64) -> UInt64 {
+  var missing: UInt64 = 0
+  for index in 0..targets.length()
+    invariant missing <= index
+  {
+    if !self.has_stub(targets[index], region) {
+      missing += 1
+    }
+  }
+  missing
 }
 
 fn LayoutDraft.reserve_stubs(
@@ -394,7 +450,7 @@ fn LayoutDraft.reserve_stubs(
 fn LayoutDraft.reserve_import_slots(mut self, fragment: object.Fragment) -> Result[Unit, LinkError] {
   for reference in fragment.references {
     if reference.target is Imported(import) && !self.imports.contains_key(import) {
-      let position = mut self.regions.reserve(import_slot_class, stub_count: 0).ok_or(LinkError.TooLarge)?
+      let position = mut self.regions.reserve_for(import_slot_class, stub_count: 0).ok_or(LinkError.TooLarge)?
       mut self.imports.insert(copy import, position)
     }
   }
@@ -411,9 +467,21 @@ fn LayoutDraft.reserve_fragments(mut self, fragments: List[object.Fragment]) -> 
       capacity: fragment.bytes.length(),
       alignment: fragment.alignment,
     )
-    let position = mut self.regions.reserve(class, stub_count: targets.length()).ok_or(LinkError.TooLarge)?
-    mut self.reserve_stubs(targets, position.region)?
-    mut self.blocks.insert(fragment.symbol, ReservedBlock(class, position))
+    var position: Option[Position] = None
+    for index in 0..self.regions.regions.length() {
+      let stub_count = self.count_missing_stubs(targets, index)
+      if self.regions.regions[index].find_offset(class, stub_count) is Some(offset) {
+        self.regions.regions[index].used = offset + class.capacity
+        position = Some(Position(region: index, offset))
+        break
+      }
+    }
+    let placed_position = match position {
+      Some(existing) => existing
+      None => mut self.regions.reserve_new(class, stub_count: targets.length()).ok_or(LinkError.TooLarge)?
+    }
+    mut self.reserve_stubs(targets, placed_position.region)?
+    mut self.blocks.insert(fragment.symbol, ReservedBlock(class, position: placed_position))
   }
   Ok(Unit)
 }
@@ -425,7 +493,7 @@ fn resolve_defined(
   region: UInt64,
   blocks: Map[symbol.Symbol, Block],
   stubs: StubTable,
-  regions: Regions,
+  machine: Machine,
 ) -> Result[UInt64, LinkError] {
   let Some(block) = blocks.get(target) else {
     return Err(LinkError.Undefined(symbol: target, referrer))
@@ -433,7 +501,7 @@ fn resolve_defined(
   if !is_called || target == referrer || !(block.class.section is Code) {
     return Ok(block.address)
   }
-  let is_near = regions.space.machine is X8664 || regions.region_of(block) == Some(region)
+  let is_near = machine is X8664 || block.region == region
   if is_near {
     return Ok(block.address)
   }
@@ -477,20 +545,23 @@ fn place_fragment(
   assigned: own AssignedFragment,
   blocks: Map[symbol.Symbol, Block],
   stubs: StubTable,
-  regions: Regions,
+  machine: Machine,
   revision: mut Revision,
 ) -> Result[Unit, LinkError] {
   let block = assigned.block
-  let (symbol, references, bytes: unlinked, ..) = own assigned.fragment
-  let region = regions.region_of(block).ok_or(LinkError.TooLarge)?
+  let (symbol, section, references, bytes: unlinked, ..) = own assigned.fragment
+  if section is ZeroedData && references.is_empty() {
+    return Ok(Unit)
+  }
+  let region = block.region
   var bytes = own unlinked
   let length = bytes.length()
   for reference in own references
     invariant bytes.length() == length && length <= block.class.capacity
   {
-    let is_called = is_call(regions.space.machine, reference.field, reference.addend, reference.target)
+    let is_called = is_call(machine, reference.field, reference.addend, reference.target)
     let destination = match reference.target {
-      Defined(target) => resolve_defined(target, is_called, referrer: symbol, region, blocks, stubs, regions)?
+      Defined(target) => resolve_defined(target, is_called, referrer: symbol, region, blocks, stubs, machine)?
       Imported(import) => resolve_import(import, is_called, referrer: symbol, region, stubs)?
     }
     let (offset, field, target, addend) = own reference
@@ -607,7 +678,7 @@ public fn arrange(
 ) -> Result[Linked, LinkError]
   ensures result is Ok(linked) ==> linked.update.has_aligned_slots()
 {
-  var latest = latest_fragments(own fragments)
+  var latest = collect_reachable(latest_fragments(own fragments), entry)?
   let (extents, line_entries) = collect_functions(latest)?
   for fragment in own line_entries {
     mut latest.insert(fragment.symbol, own fragment)
@@ -627,7 +698,7 @@ public fn arrange(
   )
   let rows_length = integers.checked_multiply(extents.length(), function_row_size).ok_or(LinkError.TooLarge)?
   let rows_class = BlockClass(section: object.Section.ReadOnlyData, capacity: rows_length, alignment: function_row_size)
-  let rows_position = mut draft.regions.reserve(rows_class, stub_count: 0).ok_or(LinkError.TooLarge)?
+  let rows_position = mut draft.regions.reserve_for(rows_class, stub_count: 0).ok_or(LinkError.TooLarge)?
   mut draft.blocks.insert(function_rows_symbol(), ReservedBlock(class: rows_class, position: rows_position))
   mut draft.reserve_fragments(placed)?
   let (regions: reserved_regions, blocks: reserved_blocks, stubs: reserved_stubs, imports, ..) = own draft
@@ -652,10 +723,10 @@ public fn arrange(
     if fragment.bytes.length() > block.class.capacity {
       return Err(LinkError.TooLarge)
     }
-    place_fragment(AssignedFragment(own fragment, block), blocks, stubs, regions, mut revision)?
+    place_fragment(AssignedFragment(own fragment, block), blocks, stubs, space.machine, mut revision)?
   }
   let entry_block = blocks.get(entry).ok_or(LinkError.Undefined(symbol: entry, referrer: entry))?
-  let entry_stub = Block(class: stub_class, address: space.origin)
+  let entry_stub = Block(class: stub_class, address: space.origin, region: 0)
   mut revision.write_call_stub(space.machine, entry_stub, entry, destination: entry_block.address)?
   let (update) = own revision
   var symbol_addresses: Map[symbol.Symbol, UInt64] = Map.with_capacity(blocks.length())
@@ -685,7 +756,7 @@ let arm64_code_region: UInt64 = 0x7C0_0000
 type BlockClass(section: object.Section, capacity: UInt64, alignment: UInt64)
   invariant alignment >= 1
 
-type Block(class: BlockClass, address: UInt64)
+type Block(class: BlockClass, address: UInt64, region: UInt64)
   invariant address + class.capacity <= UInt64.maximum
   invariant address % class.alignment == 0
 
@@ -725,6 +796,7 @@ fn Regions.create(space: AddressSpace) -> Regions {
       Region(section: object.Section.Code, length: stub_size, used: stub_size),
       Region(section: object.Section.ReadOnlyData, length: 0, used: 0),
       Region(section: object.Section.WritableData, length: 0, used: 0),
+      Region(section: object.Section.ZeroedData, length: 0, used: 0),
     ],
   )
 }
@@ -787,18 +859,22 @@ fn Regions.append_region(mut self, class: BlockClass, stub_count: UInt64) -> Opt
   Some(Unit)
 }
 
-fn Regions.reserve(mut self, class: BlockClass, stub_count: UInt64) -> Option[Position] {
+fn Regions.reserve_new(mut self, class: BlockClass, stub_count: UInt64) -> Option[Position] {
+  mut self.append_region(class, stub_count)?
+  let index = integers.checked_subtract(self.regions.length(), 1)?
+  let offset = self.regions[index].find_offset(class, stub_count)?
+  self.regions[index].used = offset + class.capacity
+  Some(Position(region: index, offset))
+}
+
+fn Regions.reserve_for(mut self, class: BlockClass, stub_count: UInt64) -> Option[Position] {
   for index in 0..self.regions.length() {
     if self.regions[index].find_offset(class, stub_count) is Some(offset) {
       self.regions[index].used = offset + class.capacity
       return Some(Position(region: index, offset))
     }
   }
-  mut self.append_region(class, stub_count)?
-  let index = integers.checked_subtract(self.regions.length(), 1)?
-  let offset = self.regions[index].find_offset(class, stub_count)?
-  self.regions[index].used = offset + class.capacity
-  Some(Position(region: index, offset))
+  mut self.reserve_new(class, stub_count)
 }
 
 fn Regions.reserve_stub(mut self, region: UInt64) -> Option[Position]
@@ -809,28 +885,6 @@ fn Regions.reserve_stub(mut self, region: UInt64) -> Option[Position]
   }
   let offset = mut self.regions[region].reserve_stub()?
   Some(Position(region, offset))
-}
-
-fn Regions.position_of(self, address: UInt64) -> Option[Position]
-  cost time O(1 + self.regions.length())
-  cost allocations == 0
-{
-  var start = self.space.origin
-  for index in 0..self.regions.length() {
-    let length = self.regions[index].length
-    if start <= address && address - start < length {
-      return Some(Position(region: index, offset: address - start))
-    }
-    start = integers.checked_add(start, length)?
-  }
-  None
-}
-
-fn Regions.region_of(self, block: Block) -> Option[UInt64]
-  cost time O(1 + self.regions.length())
-  cost allocations == 0
-{
-  Some(self.position_of(block.address)?.region)
 }
 
 fn Regions.close(self) -> Option[Regions] {
@@ -846,18 +900,50 @@ fn Regions.close(self) -> Option[Regions] {
   Some(Regions(space: self.space, own regions))
 }
 
-type Addresses(starts: List[UInt64])
+type Addresses(starts: List[UInt64], lengths: List[UInt64])
+  invariant starts.length() == lengths.length()
 
 fn Regions.locate(self) -> Option[Addresses]
   cost time O(1 + self.regions.length())
 {
   var starts: List[UInt64] = List.with_capacity(self.regions.length())
+  var lengths: List[UInt64] = List.with_capacity(self.regions.length())
   var total: UInt64 = 0
-  for region in self.regions {
+  for region in self.regions
+    invariant starts.length() == lengths.length()
+  {
     mut starts.push(integers.checked_add(self.space.origin, total)?)
+    mut lengths.push(region.length)
     total = integers.checked_add(total, region.length)?
   }
-  if total > self.space.limit { None } else { Some(Addresses(own starts)) }
+  if total > self.space.limit { None } else { Some(Addresses(own starts, own lengths)) }
+}
+
+fn Addresses.position_of(self, address: UInt64) -> Option[Position]
+  cost time O(1 + log(self.starts.length()))
+  cost allocations == 0
+{
+  var first: UInt64 = 0
+  var end = self.starts.length()
+  while first < end
+    invariant first <= end && end <= self.starts.length()
+    decreases end - first
+    cost time O(log(self.starts.length()) - log(end - first))
+  {
+    let middle = first + (end - first) / 2
+    if self.starts[middle] <= address {
+      first = middle + 1
+    } else {
+      end = middle
+    }
+  }
+  let index = integers.checked_subtract(first, 1)?
+  if index >= self.starts.length() {
+    return None
+  }
+  let start = self.starts[index]
+  let offset = integers.checked_subtract(address, start)?
+  if offset < self.lengths[index] { Some(Position(region: index, offset)) } else { None }
 }
 
 fn Addresses.block_at(self, class: BlockClass, position: Position) -> Option[Block]
@@ -868,7 +954,7 @@ fn Addresses.block_at(self, class: BlockClass, position: Position) -> Option[Blo
   if address % class.alignment != 0 || address > UInt64.maximum - class.capacity {
     return None
   }
-  Some(Block(class, address))
+  Some(Block(class, address, region: position.region))
 }
 
 fn Regions.describe(self) -> RegionMap
