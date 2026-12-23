@@ -1788,6 +1788,15 @@ test "a lambda reads one field while the call mutates another" {
   postcondition relation via `callback.ensures(input, output)` (use a direct
   call `callback(input)` in specifications only when `callback` is pure).
   Lambdas have no explicit contract clauses; their body is their contract.
+- **Conditional capabilities** survive an inferred binding. If `half` declares
+  `uses Panic unless x > 0`, then `let halve = half` lets you call `halve(5)`
+  without `Panic`. A callback parameter or function result can state the same
+  guarantee as `(fn(x: Int64) -> Int64 uses Panic unless x > 0)`. The supplied
+  function must exclude `Panic` whenever the declared guard holds under the
+  callback's preconditions. A callback that omits `Panic` must exclude it on
+  every permitted input. For example, `values.map(half)` needs no `Panic`
+  when the caller proves that every element is positive. Widening the type
+  to `(fn(Int64) -> Int64 uses Panic)` drops the guarantee.
 - **Returning and storing functions:** a function value carries the dependencies
   of its captures. You can store it, pass it as `own`, or return it as long as
   the captured bindings remain live. Moving or copying the function preserves

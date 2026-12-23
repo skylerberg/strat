@@ -30,6 +30,7 @@ use standard_library.well_known
 use type_properties
 
 internal type CallbackSpec(
+  conditional_uses: List[core.ConditionalUse],
   costs: List[core.Cost],
   parameters: List[core.Parameter],
   preconditions: List[core.Expression],
@@ -39,10 +40,14 @@ internal type CallbackSpec(
 internal fn resolve_callback_spec(parameter: core.Parameter) -> Option[CallbackSpec]
   uses Panic
 {
-  let Some(contract) = parameter.callback_contract else {
-    return None
-  }
-  match parameter.type {
+  callback_spec(parameter.type, parameter.callback_contract)
+}
+
+internal fn callback_spec(value_type: types.Type, written: Option[core.CallbackContract]) -> Option[CallbackSpec]
+  uses Panic
+{
+  let Some(contract) = written else { return None }
+  match value_type {
     Function(function_type) => {
       let inputs = function_type.parameters
       if inputs.length() != contract.parameters.length() {
@@ -55,6 +60,7 @@ internal fn resolve_callback_spec(parameter: core.Parameter) -> Option[CallbackS
       }
       Some(
         CallbackSpec(
+          conditional_uses: copy contract.conditional_uses,
           costs: copy contract.costs,
           parameters: own callback_parameters,
           preconditions: copy contract.preconditions,
@@ -62,7 +68,7 @@ internal fn resolve_callback_spec(parameter: core.Parameter) -> Option[CallbackS
         ),
       )
     }
-    _ => Panic.crash("Prover: callback contract on a parameter of type `${type_display.show_unnamed(parameter.type)}`")
+    _ => Panic.crash("Prover: callback contract on a parameter of type `${type_display.show_unnamed(value_type)}`")
   }
 }
 
@@ -74,6 +80,7 @@ internal type CallbackClauses[Clause](
 )
 
 internal type BoundCallback(
+  guards: CallbackClauses[core.ConditionalUse],
   pre: CallbackClauses[core.Expression],
   post: CallbackClauses[core.Expression],
   costs: CallbackClauses[core.Cost],
@@ -81,6 +88,7 @@ internal type BoundCallback(
 
 internal fn CallbackSpec.bind(self, scope: analysis.TypeScope, base: store.Valuation) -> BoundCallback {
   BoundCallback(
+    guards: CallbackClauses(scope: copy scope, base: copy base, parameters: copy self.parameters, expressions: copy self.conditional_uses),
     costs: CallbackClauses(scope: copy scope, base: copy base, parameters: copy self.parameters, expressions: copy self.costs),
     pre: CallbackClauses(scope: copy scope, base: copy base, parameters: copy self.parameters, expressions: copy self.preconditions),
     post: CallbackClauses(scope: copy scope, base: copy base, parameters: copy self.parameters, expressions: copy self.postconditions),
@@ -88,6 +96,7 @@ internal fn CallbackSpec.bind(self, scope: analysis.TypeScope, base: store.Valua
 }
 
 internal fn BoundCallback.inherit(mut self, inherited: BoundCallback) {
+  if self.guards.expressions.is_empty() { self.guards = copy inherited.guards }
   if self.costs.expressions.is_empty() { self.costs = copy inherited.costs }
   if self.pre.expressions.is_empty() {
     self.pre = copy inherited.pre
@@ -163,6 +172,44 @@ fn bind_path_params(
     mut typed_terms.push(encoding.TypedTerm(value_type: copy spec.value_type, term))
   }
   (own valuation, own typed_terms)
+}
+
+internal fn callback_excludes(
+  arena: mut logic.Arena, callback: encoding.TypedTerm, capability: types.Capability, inputs: List[encoding.TypedTerm],
+) -> logic.Term {
+  var sorts = [encoding.sort_of(mut arena, callback.value_type)]
+  var arguments = [callback.term]
+  for input in inputs {
+    mut sorts.push(encoding.sort_of(mut arena, input.value_type))
+    mut arguments.push(input.term)
+  }
+  let symbol = mut arena.intern_symbol(logic.SymbolNode.CallbackExcludes(capability: copy capability, own sorts))
+  mut arena.apply(symbol, own arguments)
+}
+
+internal fn assume_callback_guards(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
+  callback: encoding.TypedTerm, guards: CallbackClauses[core.ConditionalUse],
+)
+  uses Panic, RunForever
+{
+  if guards.expressions.is_empty() { return }
+  let specs = specs_from_parameters(guards.scope, guards.parameters)
+  let variables, domain, _, inputs = bind_quantified_params(mut symbols, model, guards.scope, specs)
+  let entry = guards.at_entry(inputs)
+  for guard in guards.expressions {
+    let capabilities = types.substitute_capabilities(guards.scope.substitution, types.make_capability_set([copy guard.capability]))
+    var premises = copy domain
+    for _, formula in spec_module.denote_spec_expressions(mut symbols, model, entry.env(), guard.unless) {
+      mut premises.push(formula.close_as_goal(mut symbols.arena).term)
+    }
+    let premise = logic.conjunction(mut symbols.arena, premises)
+    for item in types.list_uses(capabilities) {
+      let conclusion = callback_excludes(mut symbols.arena, callback, item.base, inputs)
+      let body = logic.implies(mut symbols.arena, premise, conclusion)
+      mut path.assume(logic.make_forall(mut symbols.arena, variables: copy variables, body, trigger: [conclusion]))
+    }
+  }
 }
 
 fn bind_quantified_params(
@@ -300,7 +347,7 @@ internal fn visible_postconditions(
   visible
 }
 
-fn run_isolated_branch(
+internal fn run_isolated_branch(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
   label: String,
@@ -339,6 +386,17 @@ fn assume_formulas(symbols: mut symbols_module.SymbolTable, path: mut path_modul
     let term = formula.emit(mut symbols, mut path)
     mut path.assume(term)
   }
+}
+
+internal fn BoundCallback.assume_guard(
+  self, symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
+  scope: analysis.TypeScope, capability: types.Capability, inputs: List[encoding.TypedTerm],
+)
+  uses Panic, RunForever
+{
+  let conditions = list_matching_capability_unless(scope, self.guards.scope, capability, self.guards.expressions)
+  let entry = self.guards.at_entry(inputs)
+  assume_closed_clauses(mut path, spec_module.denote_spec_clauses(mut symbols, model, entry.env(), conditions))
 }
 
 fn list_matching_capability_unless(
@@ -440,20 +498,27 @@ fn has_callback_costs(parameter: core.Parameter) -> Bool {
   parameter.callback_contract is Some(contract) && !contract.costs.is_empty()
 }
 
-internal fn check_callback_cost_expressions(
+internal fn check_callback_expressions(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
-  body: verify.BodySpec, parameter: core.Parameter,
+  body: verify.BodySpec, value_type: types.Type, written: Option[core.CallbackContract],
 )
   uses Panic, RunForever
 {
-  if !has_callback_costs(parameter) { return }
-  let Some(callback) = resolve_callback_spec(parameter) else { return }
-  let Function(signature) = parameter.type else { return }
-  run_isolated_branch(mut symbols, mut path, label: "callback.cost", populate: fn(inner: mut symbols_module.SymbolTable, branch: mut path_module.Path) {
+  let Some(callback) = callback_spec(value_type, written) else { return }
+  if callback.costs.is_empty() && callback.conditional_uses.is_empty() { return }
+  let Function(signature) = value_type else { return }
+  run_isolated_branch(mut symbols, mut path, label: "callback.clauses", populate: fn(inner: mut symbols_module.SymbolTable, branch: mut path_module.Path) {
     let specs = specs_from_parameters(body.scope, callback.parameters)
     let entry, inputs = bind_path_params(mut inner, mut branch, model, body.scope, body.entry, specs)
     let pre = spec_module.SpecEnv.at(body.scope, entry)
     assume_closed_clauses(mut branch, spec_module.denote_spec_clauses(mut inner, model, pre, callback.preconditions))
+    mut branch.set_valuation(copy entry)
+    for conditional in callback.conditional_uses {
+      for guard in conditional.unless {
+        verify.verify_spec_expr_checks(mut inner, mut branch, model, body with (entry: entry), guard)
+      }
+    }
+    if callback.costs.is_empty() { return }
     let outputs = havoc_mut_parameters(
       mut inner, mut branch, model, body.scope, inputs,
       is_mut_at: fn(index) { index < callback.parameters.length() && callback.parameters[index].mode is Mut },
@@ -496,7 +561,7 @@ fn check_method_callback_contract(
   var method_side = callback.bind(method_env.scope, method_env.entry)
   let inherited_side = match inherited_callback {
     Some(inherited) => inherited.bind(inherited_env.scope, inherited_env.entry)
-    None => CallbackSpec(costs: [], parameters: [], preconditions: [], postconditions: []).bind(inherited_env.scope, inherited_env.entry)
+    None => CallbackSpec(conditional_uses: [], costs: [], parameters: [], preconditions: [], postconditions: []).bind(inherited_env.scope, inherited_env.entry)
   }
   mut method_side.inherit(inherited_side)
   let has_inherited_requires = !inherited_side.pre.expressions.is_empty()
@@ -774,7 +839,6 @@ internal fn check_method_subtyping(
 internal type SuppliedCallbackContract =
   | NamedFunction(
     contracts: view analysis.CallContracts,
-    required_uses: types.CapabilitySet,
     caller_scope: analysis.TypeScope,
     recursion: verify.RecursionSpec,
     origin: core.Origin,
@@ -798,7 +862,7 @@ fn check_supplied_callback_requires(
   uses Panic, RunForever
 {
   match supplied {
-    NamedFunction(contracts, required_uses, caller_scope, recursion, origin: named_at) => {
+    NamedFunction(contracts, caller_scope, recursion, origin: named_at) => {
       let function = contracts.callee
       let fn_desc = verification.FunctionValue.NamedFunction(function)
       var checked_preconditions = false
@@ -847,11 +911,6 @@ fn check_supplied_callback_requires(
           }
         }
       }
-      verify_calls.check_call_uses(
-        mut symbols, mut path, model, scope: caller_scope, allowed: symbols_module.AllowedCapabilities.none(),
-        clauses: contracts.clauses(), param_typed: param_terms, uses_set: required_uses,
-        call_location, call_site: verification.Call(at: call_location, callee: Some(function)),
-      )
       sizes.compare_recursive_sizes(
         mut symbols, mut path, model,
         caller_scope, recursion, origin: named_at, contracts, parameter_terms: param_terms,
@@ -1011,7 +1070,7 @@ internal fn check_callback_contract_implication(
 {
   let has_expected_posts = !expected.post.expressions.is_empty() || !expected.costs.expressions.is_empty()
   let has_supplied_pres = match supplied {
-    NamedFunction(contracts, required_uses, ..) => !types.list_uses(required_uses).is_empty() || contracts.clauses().any(fn(entry) {
+    NamedFunction(contracts, ..) => contracts.clauses().any(fn(entry) {
       let (clause_source, clause_sub) = entry
       match model.core_definitions.find_function_contract(clause_source) {
         Some(function_contract) => !function_contract.contract.preconditions.is_empty() || function_contract.parameters.any(has_callback_costs)
