@@ -472,7 +472,7 @@ fn prepare_constant(
     Some(type) => Some(type)
     None => None
   }
-  let type = records.check_annotation(available.counts, fn(id, variant) { available.select_type(id, variant) }, resolved, owner_type, annotation)?
+  let type = available.check_annotation(resolved, owner_type, annotation)?
   Ok(Constant(
     owner: id,
     own type,
@@ -492,7 +492,12 @@ fn check_parameter(
   let NamedParameter(is_proof, name, mode, type) = written.syntax else {
     return Err(Failure.MissingInput)
   }
-  let parameter_type = records.check_annotation(available.counts, fn(id, variant) { available.select_type(id, variant) }, resolved, owner, type)?
+  if type.syntax.contains_mut() {
+    return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.MisplacedMut(
+      origin: type.id, place: interface.MisplacedMutPlace.MutInParameter,
+    )))
+  }
+  let parameter_type = available.check_annotation(resolved, owner, type)?
   let binding = core.Binding(
     id: core.LocalId(index),
     name: Some(copy name.syntax.text),
@@ -546,7 +551,6 @@ fn prepare_callable(
   views declaration, definition, resolved
 {
   let header = declaration.header
-  let select = fn(id: identity.DefinitionId.Type, variant: Option[view String]) { available.select_type(id, variant) }
   if definition is Theorem(generics, parameters: written, clauses, body, ..) {
     var parameters: List[core.Parameter] = []
     for index, parameter in written.enumerate() {
@@ -597,7 +601,7 @@ fn prepare_callable(
     mut parameters.push(check_parameter(available, resolved, owner_type, parameter, index)?)
   }
   let result_type = match signature.output {
-    Some(annotation) => records.check_annotation(available.counts, select, resolved, owner_type, annotation)?
+    Some(annotation) => available.check_annotation(resolved, owner_type, annotation)?
     None => unit_type()
   }
   if header.path.is_entry_point() && (signature.kind.is_proof() || !generics.parameters.is_empty() || !valid_main(parameters, result_type)) {
@@ -606,7 +610,11 @@ fn prepare_callable(
   if id is ImplementationMethod(_) && !(receiver is Some((mode: Read | Mut, ..))) {
     return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.CapabilityMethodReceiver(origin: parsed.extract_signature_name(signature).id)))
   }
-  let effects = requirements.declared_effects(available, resolved, receiver, parameters, signature.clauses)?
+  let effects = requirements.declared_effects(
+    available, resolved, receiver,
+    fn(index: UInt64) { parameters.get(index).map(fn(parameter) { parameter.type }) },
+    signature.clauses, modifies_captures: false,
+  )?
   Ok(PendingCallable(
     declaration, owner: owner_id,
     own receiver, own generics, own parameters, result: own result_type,
@@ -948,7 +956,7 @@ internal fn body_annotation(
     Some(receiver) => Some(receiver.type)
     _ => None
   }
-  let type = records.check_annotation(available.counts, fn(id, variant) { available.select_type(id, variant) }, scope.resolved, owner, annotation)?
+  let type = available.check_annotation(scope.resolved, owner, annotation)?
   constraints.check_annotation(callees, mut cache, scope.bounds, type, annotation.id, mut body)?
   Ok(normalize(callees.records(cache), scope.bounds, type))
 }
@@ -979,13 +987,14 @@ fn infer_statement(
         None => None
       }
       let input = infer_expression(callees, mut cache, scope.in_phase(is_proof), value, expected, mut body)?
+      let matched = patterns.matched_type(input)
       let bound: view types.Type = match expected {
-        Some(type) if !is_var && input.kind is Read(place) && place.value_type() == type => input.type
+        Some(type) if !is_var && input.kind is Read(place) && place.value_type() == type => matched
         Some(type) => {
-          check_type(input.origin, input.type, type)?
+          check_type(input.origin, matched, type)?
           type
         }
-        None => input.type
+        None => matched
       }
       let otherwise = match else_block {
         Some(block) => {
@@ -1001,12 +1010,12 @@ fn infer_statement(
         Some(node) => core.TypeAnnotation.Explicit(origin: core.Origin.Written(node: node.id))
         None => core.TypeAnnotation.Inferred
       }
-      let mode = match bound {
-        View(_) => language.Mode.Read
-        Mut(_) => language.Mode.Mut
-        _ => language.Mode.Own
+      let mode = if input.kind is BorrowMut(_) { language.Mode.Mut } else if bound is View(_) {
+        language.Mode.Read
+      } else {
+        language.Mode.Own
       }
-      let binding = patterns.bind(callees, mut cache, scope, pattern, bound, mode, is_var, is_proof, written, mut body)?
+      let binding = patterns.bind(callees, mut cache, scope, pattern, bound, mode, mutable: is_var || mode is Mut, is_proof, written, mut body)?
       core.StatementKind.Let(pattern: own binding, value: own input, own otherwise, is_proof)
     }
     Assignment(target, operator, value) => {
@@ -1085,13 +1094,7 @@ fn infer_statement(
 internal fn check_type(site: core.Origin, actual: types.Type, expected: types.Type) -> Result[Unit, Failure] {
   if actual == expected || actual is Never { return Ok(Unit) }
   if actual is Function(supplied) && expected is Function(required)
-    && supplied.parameters == required.parameters && supplied.result == required.result
-    && (!supplied.effects.modifies_captures || required.effects.modifies_captures)
-    && supplied.effects.views == required.effects.views && supplied.effects.modifies == required.effects.modifies
-    && supplied.effects.uses.members.all(fn(entry) { required.effects.uses.members.any(fn(allowed) {
-      entry.capability == allowed.capability && (entry.condition == allowed.condition || allowed.condition is Always)
-    }) })
-    && supplied.costs == required.costs
+    && requirements.permits(required, supplied)
   { return Ok(Unit) }
   let origin = match site {
     Written(node) => node
@@ -1244,7 +1247,7 @@ fn infer_value(
     }
     if target is Some(ResultValue) {
       return Ok(core.Expression(
-        node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id), type: copy scope.result,
+        node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id), type: copy types.strip_mut(scope.result),
         kind: core.ExpressionKind.Specification(term: core.Term.Result),
       ))
     }
@@ -1372,9 +1375,7 @@ fn infer_value(
     }
     Is(value: subject, pattern) => {
       let input = infer_expression(callees, mut cache, scope, subject, expected: None, mut body)?
-      let checked = patterns.bind(
-        callees, mut cache, scope, pattern, input.type, language.Mode.Read, mutable: false, is_proof: false, core.TypeAnnotation.Inferred, mut body,
-      )?
+      let checked = patterns.bind_matched(callees, mut cache, scope, pattern, input, mut body)?
       Ok(core.Expression(
         node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id), type: bool_type(),
         kind: core.ExpressionKind.Matches(value: own input, pattern: own checked),
@@ -1454,6 +1455,8 @@ fn infer_value(
       let expression = infer_expression(callees, mut cache, scope, base, expected: None, mut body)?
       read_field(callees, mut cache, scope, own expression, name, value.id, mut body)
     }
+    Mode(mode, inner: (syntax: Member(base, name), ..)) if has_method_base(base) =>
+      read_method_field(callees, mut cache, scope, base, name, value.id, mode, mut body)
     Mode(mode, inner: (syntax: Call(callee, arguments), ..)) if callee.syntax is Member(..) | Bracket(..) =>
       infer_call(callees, mut cache, scope, callee, arguments, value.id, expected, explicit: None, mode, mut body)
     Mode(mode, inner) => {
@@ -1480,6 +1483,34 @@ internal fn into_place(value: own core.Expression) -> core.Place {
     (kind: Read(place), ..) => own place
     expression => core.Place(root: core.Root.Temporary(value: own expression), projections: [])
   }
+}
+
+fn has_method_base(value: syntax.Node[syntax.Expression]) -> Bool {
+  match value.syntax {
+    Member(base, ..) => has_method_base(base)
+    Call(callee, ..) => callee.syntax is Member(..) | Bracket(..)
+    _ => false
+  }
+}
+
+fn read_method_field(
+  callees: Callees,
+  cache: mut Inputs,
+  scope: Scope,
+  base: syntax.Node[syntax.Expression],
+  name: syntax.Node[syntax.Name],
+  origin: source.NodeId,
+  mode: language.Mode,
+  body: mut Body,
+) -> Result[core.Expression, Failure]
+  uses Panic, RunForever, CoreInput
+{
+  let input = match base.syntax {
+    Call(callee, arguments) => infer_call(callees, mut cache, scope, callee, arguments, base.id, None, None, mode, mut body)?
+    Member(base: parent, name: field) => read_method_field(callees, mut cache, scope, parent, field, base.id, mode, mut body)?
+    _ => return Err(Failure.MissingInput)
+  }
+  read_field(callees, mut cache, scope, own input, name, origin, mut body)
 }
 
 fn read_field(
@@ -1525,6 +1556,12 @@ fn read_field(
   callees.require_types(mut cache, projected, name.id, mut body)?
   let result = normalize(callees.records(cache), scope.bounds, projected)
   var place = into_place(own base)
+  if place.value_type() is Mut(inner) {
+    let projection = core.Projection(
+      origin: core.Origin.Written(node: name.id), result: copy inner, kind: core.ProjectionKind.Deref,
+    )
+    mut place.projections.push(own projection)
+  }
   mut place.projections.push(core.Projection(
     origin: core.Origin.Written(node: name.id),
     result: copy result,
@@ -1567,13 +1604,12 @@ fn type_argument(
 ) -> Result[types.Type, Failure]
   uses Panic
 {
-  let select = fn(id: identity.DefinitionId.Type, variant: Option[view String]) { available.select_type(id, variant) }
   let owner: Option[view types.Type] = match scope.receiver {
     Some(receiver) => Some(receiver.type)
     _ => None
   }
   let type = match item {
-    ItemType(annotation) => records.check_annotation(available.counts, select, scope.resolved, owner, annotation)?
+    ItemType(annotation) => available.check_annotation(scope.resolved, owner, annotation)?
     Item(expression) => type_expression(available, scope, expression)?
   }
   Ok(normalize(available, scope.bounds, type))
@@ -2419,12 +2455,7 @@ fn infer_match(
         for index in 0..written.length()
           invariant bindings.length() == index
         {
-          let value = values[index]
-          let mode = patterns.mode(value)
-          mut bindings.push(patterns.bind(
-            callees, mut cache, scope, written[index], value.type, mode, mutable: mode is Mut,
-            is_proof: false, core.TypeAnnotation.Inferred, mut body,
-          )?)
+          mut bindings.push(patterns.bind_matched(callees, mut cache, scope, written[index], values[index], mut body)?)
         }
         match guard {
           Some(expression) => {
