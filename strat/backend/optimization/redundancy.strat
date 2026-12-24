@@ -4,6 +4,7 @@ use backend.optimization.facts
 use backend.rules.bounds
 use backend.scalar
 use backend.ssa
+use standard.ordering
 
 type EdgeName(source: UInt64, position: UInt64)
 
@@ -25,19 +26,15 @@ fn collect_incoming(blocks: List[ssa.Block]) -> List[Incoming] {
   own incoming
 }
 
-type Latch(arguments: List[ssa.ValueId], tests: Map[ssa.ValueId, List[facts.IntegerTest]])
-
-fn Latch.tests_of(self, operand: ssa.ValueId) -> List[facts.IntegerTest] {
-  (copy self.tests.get(operand)).unwrap_or([])
-}
-
 type Motion = Stays | Rises(amount: UInt64) | Falls(amount: UInt64)
 
-type Direction(rises: Bool, falls: Bool)
-
-fn Direction.and(self, other: Direction) -> Direction {
-  Direction(rises: self.rises && other.rises, falls: self.falls && other.falls)
-}
+type Induction(
+  largest_rise: UInt64,
+  largest_fall: UInt64,
+  never_wraps: Bool,
+  never_wraps_signed: Bool,
+  repeated: List[facts.IntegerTest],
+)
 
 type Walk(
   known: facts.Facts,
@@ -45,6 +42,7 @@ type Walk(
   joined: List[Option[bounds.Bounds]],
   is_reached: List[Bool],
   is_defined: List[Bool],
+  inductions: Map[ssa.ValueId, Induction],
 )
 
 fn mark(flags: mut List[Bool], index: UInt64) {
@@ -65,29 +63,24 @@ fn Walk.assume_edge(mut self, terminator: ssa.Terminator, position: UInt64) {
   }
 }
 
-fn Walk.collect_latch(
-  self, blocks: List[ssa.Block], dominators: ssa.Dominators, name: EdgeName, header: UInt64,
-) -> Option[Latch]
-  requires header < dominators.block_count()
+fn Walk.collect_repeated_tests(
+  self, blocks: List[ssa.Block], dominators: ssa.Dominators, latch: EdgeName, header: UInt64,
+) -> Map[ssa.ValueId, List[facts.IntegerTest]]
+  requires latch.source < dominators.block_count()
 {
-  let terminator = blocks.get(name.source)?.terminator
-  if name.position >= terminator.edge_count() { return None }
   var tests: List[facts.IntegerTest] = []
-  if terminator is Branch(condition, ..) {
-    self.known.collect_tests(condition, holds: name.position == 0, depth: facts.query_depth, mut tests)
+  if blocks.get(latch.source) is Some(source) && source.terminator is Branch(condition, ..) {
+    self.known.collect_tests(condition, holds: latch.position == 0, depth: facts.query_depth, mut tests)
   }
-  var current = name.source
+  var current = latch.source
   while current > header && current < dominators.block_count()
     decreases current
   {
-    if self.incoming.get(current) is Some(entering)
-      && entering.back.is_empty()
-      && entering.forward.length() == 1
-      && blocks.get(entering.forward[0].source) is Some(source)
+    if self.find_entrance(current) is Some(entrance)
+      && blocks.get(entrance.source) is Some(source)
       && source.terminator is Branch(condition, ..)
     {
-      let holds = entering.forward[0].position == 0
-      self.known.collect_tests(condition, holds, depth: facts.query_depth, mut tests)
+      self.known.collect_tests(condition, holds: entrance.position == 0, depth: facts.query_depth, mut tests)
     }
     current = dominators.immediate_dominator(ssa.BlockId(current)).index
   }
@@ -98,7 +91,12 @@ fn Walk.collect_latch(
     mut by_operand.get_or_insert(left, default: []).push(test)
     if right != left { mut by_operand.get_or_insert(right, default: []).push(test) }
   }
-  Some(Latch(arguments: copy terminator.edge(name.position).arguments, tests: own by_operand))
+  own by_operand
+}
+
+fn Walk.find_entrance(self, block: UInt64) -> Option[EdgeName] {
+  let entering = self.incoming.get(block)?
+  if entering.back.is_empty() && entering.forward.length() == 1 { Some(entering.forward[0]) } else { None }
 }
 
 fn Walk.find_motion(self, parameter: ssa.ValueId, argument: ssa.ValueId, width: scalar.Width) -> Option[Motion] {
@@ -119,62 +117,130 @@ fn Walk.find_motion(self, parameter: ssa.ValueId, argument: ssa.ValueId, width: 
   }
 }
 
-fn Walk.has_room(
-  self, latch: Latch, parameter: ssa.ValueId, width: scalar.Width, is_enough: fn(bounds.Bounds) -> Bool,
+fn Walk.keeps_order(
+  self, width: scalar.Width, motion: Motion, parameter: ssa.ValueId, argument: ssa.ValueId,
 ) -> Bool {
-  if self.known.bounds_of(parameter, depth: 0) is Some(known) && is_enough(known) { return true }
-  latch.tests_of(parameter).any(fn(test) {
-    test.width == width && self.known.narrow_operand(test, parameter) is Some(narrowed) && is_enough(narrowed)
-  })
+  let comparison = meaning.IntegerComparison.LessOrEqual(scalar.Signedness.Unsigned)
+  let ordered = match motion {
+    Stays => return true
+    Rises(_) => facts.IntegerTest(comparison, width, left: parameter, right: argument)
+    Falls(_) => facts.IntegerTest(comparison, width, left: argument, right: parameter)
+  }
+  self.known.decide_test(ordered) == Some(true)
 }
 
-fn Walk.tests_unsigned_sum(self, latch: Latch, parameter: ssa.ValueId, argument: ssa.ValueId) -> Bool {
-  latch.tests_of(parameter).any(fn(test) {
-    test.comparison is LessOrEqual(Unsigned)
-      && self.known.root_of(test.left) == parameter
-      && self.known.root_of(test.right) == self.known.root_of(argument)
-  })
-}
-
-fn Walk.find_unsigned_direction(
-  self, latch: Latch, parameter: ssa.ValueId, argument: ssa.ValueId, width: scalar.Width, motion: Motion,
-) -> Direction {
-  let maximum = meaning.maximum_of(width)
+fn Walk.keeps_signed_order(self, width: scalar.Width, motion: Motion, parameter: ssa.ValueId) -> Bool {
+  let Some(known) = self.known.bounds_of(parameter, depth: 0) else { return false }
   match motion {
-    Stays => Direction(rises: true, falls: true)
+    Stays => true
     Rises(amount) => {
-      let rises = self.tests_unsigned_sum(latch, parameter, argument)
-        || self.has_room(latch, parameter, width, is_enough: fn(narrowed) {
-          narrowed.high <= maximum && maximum - narrowed.high >= amount
-        })
-      Direction(rises, falls: false)
+      let distance = meaning.to_signed(width, amount)
+      distance >= 0 && bounds.can_add(width, value: known.greatest, amount: distance)
     }
     Falls(amount) => {
-      let falls = self.has_room(latch, parameter, width, is_enough: fn(narrowed) { narrowed.low >= amount })
-      Direction(rises: false, falls)
+      let distance = meaning.to_signed(width, amount)
+      distance >= 0 && bounds.can_subtract(width, value: known.least, amount: distance)
     }
   }
 }
 
-fn Walk.find_signed_direction(
-  self, latch: Latch, parameter: ssa.ValueId, width: scalar.Width, motion: Motion,
-) -> Direction {
+fn Walk.find_initial_induction(
+  self, tests: Map[ssa.ValueId, List[facts.IntegerTest]], parameter: ssa.ValueId, argument: ssa.ValueId,
+) -> Induction {
+  var repeated: List[facts.IntegerTest] = []
+  if tests.get(self.known.root_of(argument)) is Some(mentioning) {
+    for test in mentioning {
+      if self.known.replace_operand(test, operand: argument, replacement: parameter) is Some(general) {
+        mut repeated.push(general)
+      }
+    }
+  }
+  Induction(largest_rise: 0, largest_fall: 0, never_wraps: true, never_wraps_signed: true, own repeated)
+}
+
+fn Walk.holds_for(
+  self, general: facts.IntegerTest, parameter: ssa.ValueId, argument: ssa.ValueId,
+) -> Bool {
+  self.known.replace_operand(general, operand: parameter, replacement: argument) is Some(instance)
+    && self.known.decide_test(instance) == Some(true)
+}
+
+fn Walk.include_latch(
+  mut self, earlier: own Induction, width: scalar.Width, parameter: ssa.ValueId, argument: ssa.ValueId,
+) -> Induction {
+  var induction = own earlier
+  mut induction.repeated.retain(fn(general) { self.holds_for(general, parameter, argument) })
+  let Some(motion) = self.find_motion(parameter, argument, width) else {
+    let maximum = meaning.maximum_of(width)
+    return Induction(
+      largest_rise: maximum, largest_fall: maximum, never_wraps: false, never_wraps_signed: false,
+      repeated: own induction.repeated,
+    )
+  }
   match motion {
-    Stays => Direction(rises: true, falls: true)
-    Rises(amount) => {
-      let distance = meaning.to_signed(width, amount)
-      let rises = distance >= 0 && self.has_room(latch, parameter, width, is_enough: fn(narrowed) {
-        bounds.can_add(width, value: narrowed.greatest, amount: distance)
-      })
-      Direction(rises, falls: false)
+    Stays => {}
+    Rises(amount) => induction.largest_rise = ordering.max(induction.largest_rise, amount)
+    Falls(amount) => induction.largest_fall = ordering.max(induction.largest_fall, amount)
+  }
+  induction.never_wraps = induction.never_wraps && self.keeps_order(width, motion, parameter, argument)
+  induction.never_wraps_signed = induction.never_wraps_signed && self.keeps_signed_order(width, motion, parameter)
+  own induction
+}
+
+fn Walk.record_back_edge(
+  mut self, blocks: List[ssa.Block], dominators: ssa.Dominators, name: EdgeName, edge: ssa.Edge,
+)
+  requires name.source < dominators.block_count()
+{
+  let header = edge.target.index
+  let Some(target) = blocks.get(header) else { return }
+  let is_first = !target.parameters.any(fn(parameter) { self.inductions.contains_key(parameter) })
+  let tests: Map[ssa.ValueId, List[facts.IntegerTest]] =
+    if is_first { self.collect_repeated_tests(blocks, dominators, latch: name, header) } else { [:] }
+  for position, parameter in target.parameters.enumerate() {
+    let Some(width) = self.known.width_of(parameter) else { continue }
+    let Some(argument) = edge.arguments.get(position) else { continue }
+    let earlier = match mut self.inductions.take(parameter) {
+      Some(recorded) => own recorded
+      None => self.find_initial_induction(tests, parameter, argument)
     }
-    Falls(amount) => {
-      let distance = meaning.to_signed(width, amount)
-      let falls = distance >= 0 && self.has_room(latch, parameter, width, is_enough: fn(narrowed) {
-        bounds.can_subtract(width, value: narrowed.least, amount: distance)
-      })
-      Direction(rises: false, falls)
+    mut self.inductions.insert(parameter, mut self.include_latch(own earlier, width, parameter, argument))
+  }
+}
+
+type LoopScope(depth: UInt64, scope: facts.Scope)
+
+fn Walk.record_inductions(
+  mut self, blocks: List[ssa.Block], dominators: ssa.Dominators, order: List[UInt64],
+) {
+  let Some(first_header) = self.incoming.find_index(fn(entering) { !entering.back.is_empty() }) else { return }
+  var scopes: List[LoopScope] = []
+  for index in order {
+    if index < first_header || index >= blocks.length() || index >= dominators.block_count() { continue }
+    let depth = dominators.depth(ssa.BlockId(index))
+    while scopes.last() is Some(enclosing) && enclosing.depth >= depth
+      decreases scopes.length()
+    {
+      if mut scopes.try_pop() is Some(closed) { mut self.known.close_scope(closed.scope) }
     }
+    mut scopes.push(LoopScope(depth, scope: self.known.open_scope()))
+    if self.find_entrance(index) is Some(entrance) && blocks.get(entrance.source) is Some(source) {
+      mut self.assume_edge(source.terminator, entrance.position)
+    }
+    let terminator = blocks[index].terminator
+    for position in 0..terminator.edge_count() {
+      let edge = terminator.edge(position)
+      if edge.target.index > index { continue }
+      let scope = self.known.open_scope()
+      mut self.assume_edge(terminator, position)
+      mut self.record_back_edge(blocks, dominators, name: EdgeName(source: index, position), edge)
+      mut self.known.close_scope(scope)
+    }
+  }
+  while mut scopes.try_pop() is Some(closed)
+    decreases scopes.length()
+  {
+    mut self.known.close_scope(closed.scope)
   }
 }
 
@@ -203,22 +269,13 @@ fn Walk.holds_on_entry(mut self, blocks: List[ssa.Block], entrance: EdgeName, te
 }
 
 fn Walk.learn_repeated_tests(
-  mut self, blocks: List[ssa.Block], entrance: EdgeName, latches: List[Latch],
-  parameter: ssa.ValueId, position: UInt64, started: ssa.ValueId,
+  mut self, blocks: List[ssa.Block], entrance: EdgeName, repeated: List[facts.IntegerTest],
+  parameter: ssa.ValueId, started: ssa.ValueId,
 ) {
-  let Some(first) = latches.first() else { return }
-  let Some(argument) = first.arguments.get(position) else { return }
-  for test in first.tests_of(self.known.root_of(argument)) {
-    let Some(general) = self.known.replace_operand(test, operand: argument, replacement: parameter) else { continue }
+  for general in repeated {
     let limit = if general.left == parameter { general.right } else { general.left }
     if self.known.root_of(limit) == parameter || !self.is_outside(limit, depth: facts.query_depth) { continue }
-    let is_repeated = latches[1..].all(fn(latch) {
-      latch.arguments.get(position) is Some(other) && latch.tests_of(self.known.root_of(other)).any(fn(repeated) {
-        self.known.replace_operand(repeated, operand: other, replacement: parameter) == Some(general)
-      })
-    })
-    if is_repeated
-      && self.known.replace_operand(general, operand: parameter, replacement: started) is Some(initial)
+    if self.known.replace_operand(general, operand: parameter, replacement: started) is Some(initial)
       && mut self.holds_on_entry(blocks, entrance, initial)
     {
       mut self.known.assume_test(general)
@@ -227,16 +284,12 @@ fn Walk.learn_repeated_tests(
 }
 
 fn Walk.learn_start(
-  mut self, width: scalar.Width, signedness: scalar.Signedness, direction: Direction,
+  mut self, width: scalar.Width, signedness: scalar.Signedness, rises: Bool, falls: Bool,
   parameter: ssa.ValueId, started: ssa.ValueId,
 ) {
   let comparison = meaning.IntegerComparison.LessOrEqual(signedness)
-  if direction.rises {
-    mut self.known.assume_test(facts.IntegerTest(comparison, width, left: started, right: parameter))
-  }
-  if direction.falls {
-    mut self.known.assume_test(facts.IntegerTest(comparison, width, left: parameter, right: started))
-  }
+  if rises { mut self.known.assume_test(facts.IntegerTest(comparison, width, left: started, right: parameter)) }
+  if falls { mut self.known.assume_test(facts.IntegerTest(comparison, width, left: parameter, right: started)) }
 }
 
 fn Walk.find_start(self, blocks: List[ssa.Block], entrance: EdgeName, position: UInt64) -> Option[ssa.ValueId] {
@@ -246,56 +299,56 @@ fn Walk.find_start(self, blocks: List[ssa.Block], entrance: EdgeName, position: 
 }
 
 fn Walk.learn_motion(
-  mut self, latches: List[Latch], parameter: ssa.ValueId, position: UInt64, width: scalar.Width,
-  started: Option[ssa.ValueId],
+  mut self, induction: Induction, parameter: ssa.ValueId, width: scalar.Width, started: Option[ssa.ValueId],
 ) {
-  var by_unsigned = Direction(rises: true, falls: true)
-  var by_signed = Direction(rises: true, falls: true)
-  for latch in latches {
-    let argument = latch.arguments.get(position).unwrap_or(parameter)
-    let Some(motion) = self.find_motion(parameter, argument, width) else { return }
-    by_unsigned = by_unsigned.and(self.find_unsigned_direction(latch, parameter, argument, width, motion))
-    by_signed = by_signed.and(self.find_signed_direction(latch, parameter, width, motion))
-  }
+  let Some(known) = self.known.bounds_of(parameter, depth: 0) else { return }
+  let maximum = meaning.maximum_of(width)
+  let rise = meaning.to_signed(width, induction.largest_rise)
+  let fall = meaning.to_signed(width, induction.largest_fall)
+  let stays_in_range = induction.never_wraps
+    || (known.high <= maximum && maximum - known.high >= induction.largest_rise && known.low >= induction.largest_fall)
+  let stays_in_signed_range = induction.never_wraps_signed
+    || (rise >= 0
+      && fall >= 0
+      && bounds.can_add(width, value: known.greatest, amount: rise)
+      && bounds.can_subtract(width, value: known.least, amount: fall))
+  let only_rises = induction.largest_fall == 0
+  let only_falls = induction.largest_rise == 0
   if self.joined.get(parameter.index) is Some(Some(initial)) {
     mut self.known.learn_bounds(parameter, initial.extend(
-      width, keeps_low: by_unsigned.rises, keeps_high: by_unsigned.falls,
-      keeps_least: by_signed.rises, keeps_greatest: by_signed.falls,
+      width, keeps_low: stays_in_range && only_rises, keeps_high: stays_in_range && only_falls,
+      keeps_least: stays_in_signed_range && only_rises, keeps_greatest: stays_in_signed_range && only_falls,
     ))
   }
   if started is Some(start) {
-    mut self.learn_start(width, scalar.Signedness.Unsigned, by_unsigned, parameter, start)
-    mut self.learn_start(width, scalar.Signedness.Signed, by_signed, parameter, start)
+    if stays_in_range {
+      mut self.learn_start(width, scalar.Signedness.Unsigned, only_rises, only_falls, parameter, start)
+    }
+    if stays_in_signed_range {
+      mut self.learn_start(width, scalar.Signedness.Signed, only_rises, only_falls, parameter, start)
+    }
   }
 }
 
-fn Walk.learn_induction(mut self, blocks: List[ssa.Block], dominators: ssa.Dominators, header: UInt64)
-  requires header < dominators.block_count()
-{
+fn Walk.learn_induction(mut self, blocks: List[ssa.Block], header: UInt64) {
   let Some(block) = blocks.get(header) else { return }
-  let Some(entering) = copy self.incoming.get(header) else { return }
-  var latches: List[Latch] = []
-  for name in entering.back {
-    let Some(latch) = self.collect_latch(blocks, dominators, name, header) else { return }
-    mut latches.push(own latch)
-  }
+  let Some(entering) = self.incoming.get(header) else { return }
   let entrance = if entering.forward.length() == 1 { Some(entering.forward[0]) } else { None }
   for position, parameter in block.parameters.enumerate() {
     let Some(width) = self.known.width_of(parameter) else { continue }
+    let Some(induction) = mut self.inductions.take(parameter) else { continue }
     let started = match entrance {
       Some(entered) => self.find_start(blocks, entered, position)
       None => None
     }
     if entrance is Some(entered) && started is Some(start) {
-      mut self.learn_repeated_tests(blocks, entered, latches, parameter, position, start)
+      mut self.learn_repeated_tests(blocks, entered, induction.repeated, parameter, start)
     }
-    mut self.learn_motion(latches, parameter, position, width, started)
+    mut self.learn_motion(induction, parameter, width, started)
   }
 }
 
-fn Walk.enter(mut self, blocks: List[ssa.Block], dominators: ssa.Dominators, index: UInt64)
-  requires index < dominators.block_count()
-{
+fn Walk.enter(mut self, blocks: List[ssa.Block], index: UInt64) {
   let Some(entering) = copy self.incoming.get(index) else { return }
   let Some(block) = blocks.get(index) else { return }
   if entering.back.is_empty() {
@@ -306,7 +359,7 @@ fn Walk.enter(mut self, blocks: List[ssa.Block], dominators: ssa.Dominators, ind
       if self.joined.get(parameter.index) is Some(Some(arrived)) { mut self.known.learn_bounds(parameter, arrived) }
     }
   } else {
-    mut self.learn_induction(blocks, dominators, header: index)
+    mut self.learn_induction(blocks, header: index)
   }
   for parameter in block.parameters { mark(mut self.is_defined, parameter.index) }
 }
@@ -407,10 +460,10 @@ fn Walk.leave(
   var replaced: List[ReplacedArgument] = []
   for index in 0..terminator.edge_count() {
     let edge = terminator.edge(index)
-    let scope = self.known.open_scope()
-    mut self.assume_edge(terminator, index)
     let target = if edge.target.index > source { blocks.get(edge.target.index) } else { None }
     if target is Some(_) { mark(mut self.is_reached, edge.target.index) }
+    let scope = self.known.open_scope()
+    if edge.arguments.any(fn(argument) { self.known.is_variable(argument) }) { mut self.assume_edge(terminator, index) }
     for position, argument in edge.arguments.enumerate() {
       let simplified = mut self.known.simplify_use(argument, facts.query_depth)
       if simplified != argument { mut replaced.push(ReplacedArgument(edge: index, position, argument: simplified)) }
@@ -467,12 +520,10 @@ fn list_in_preorder(dominators: ssa.Dominators) -> List[UInt64] {
 
 type ReplacedStep(position: UInt64, step: ssa.Step)
 
-fn Walk.resolve_block(
-  mut self, blocks: List[ssa.Block], dominators: ssa.Dominators, index: UInt64,
-) -> Option[ssa.Block]
-  requires index < dominators.block_count() && index < blocks.length()
+fn Walk.resolve_block(mut self, blocks: List[ssa.Block], index: UInt64) -> Option[ssa.Block]
+  requires index < blocks.length()
 {
-  mut self.enter(blocks, dominators, index)
+  mut self.enter(blocks, index)
   let block = blocks[index]
   var steps: List[ReplacedStep] = []
   for position, step in block.steps.enumerate() {
@@ -502,12 +553,14 @@ internal fn resolve_tests(function: own ssa.Function) -> Result[ssa.Function, ss
   var walk = Walk(
     known: facts.Facts.create(draft.values, draft.blocks), incoming: collect_incoming(draft.blocks),
     joined: List.filled(None, count: value_count), is_reached: List.filled(false, count),
-    is_defined: List.filled(false, count: value_count),
+    is_defined: List.filled(false, count: value_count), inductions: [:],
   )
   mark(mut walk.is_reached, 0)
   var replaced: Map[UInt64, ssa.Block] = [:]
   var scopes: List[facts.Scope] = []
-  for index in list_in_preorder(dominators) {
+  let order = list_in_preorder(dominators)
+  mut walk.record_inductions(draft.blocks, dominators, order)
+  for index in order {
     if index >= count || index >= dominators.block_count() { continue }
     if !walk.is_reached.get(index).unwrap_or(false) { continue }
     let depth = dominators.depth(ssa.BlockId(index))
@@ -517,7 +570,7 @@ internal fn resolve_tests(function: own ssa.Function) -> Result[ssa.Function, ss
       if mut scopes.try_pop() is Some(scope) { mut walk.known.close_scope(scope) }
     }
     mut scopes.push(walk.known.open_scope())
-    if mut walk.resolve_block(draft.blocks, dominators, index) is Some(resolved) {
+    if mut walk.resolve_block(draft.blocks, index) is Some(resolved) {
       mut replaced.insert(index, own resolved)
     }
   }
