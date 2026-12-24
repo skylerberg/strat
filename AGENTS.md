@@ -324,6 +324,21 @@ removes the directory of a link that was interrupted. The `thinlto` directory
 holds the linker's ThinLTO cache, which the linker prunes by the policy that
 `link_flags` passes it.
 
+## The native solver
+
+`STRAT_SOLVER` selects what proves a query:
+
+- `z3`, the default, sends each query to Z3.
+- `native-fast` runs the solver of `prover.solver.native` first and sends the
+  queries that it does not prove to Z3.
+- `differential` runs both on each query, and fails when one proves a query
+  that the other falsifies. With `STRAT_SOLVER_STATS`, it writes the answers and
+  times of each instead of the census below. Run it on a change to the native
+  solver, with an empty `STRAT_DATABASE`.
+
+A query that the native solver proves and Z3 leaves undecided is not an error,
+but it can be a sign of an unsound proof. Look at each one.
+
 ## Solver statistics
 
 `STRAT_SOLVER_STATS=<path>` makes a command that proves write a census of the
