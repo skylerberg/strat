@@ -1,0 +1,177 @@
+use core.identity
+use core.types
+use mir.mir
+use standard_library.well_known
+use support.language
+
+type Step(block: UInt64, index: UInt64)
+
+type Opened(output: UInt64, text: mir.Place, copied: Step, step: Step)
+
+type Template(opened: Opened, held: UInt64, writes: List[Step], moved: Step, pushed: Step, call: mir.Call)
+
+fn is_marker(statement: mir.GraphStatement) -> Bool {
+  statement.kind is Basic(Live(_) | Dead(_) | LoanStart(..) | LoanEnd(_))
+}
+
+fn find_opened(body: mir.GraphBody, step: Step) -> Option[Opened]
+  uses Panic
+{
+  let statements = body.blocks[step.block].statements
+  let Basic(Assign(target, value: Operand(Use(place, ..)), ..)) = statements[step.index].kind else { return None }
+  let output = target.whole_local()?
+  if !(body.locals[output].kind is Source(local: Some((name: None, ..)), is_var: true, ..)) { return None }
+  if step.index < 2 || !is_marker(statements[step.index - 1]) { return None }
+  let index = step.index - 2
+  let Basic(Assign(target: copied, value: Copy(Borrow(place: text, ..) | Use(place: text, ..)), ..)) = statements[index].kind else {
+    return None
+  }
+  if copied != place || !(text.root is Literal(value: Text(_), ..)) { return None }
+  Some(Opened(output, text: copy text, copied: Step(block: step.block, index), step: copy step))
+}
+
+fn is_push(call: mir.Call) -> Bool {
+  let push = identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.StringPush))
+  call.callee.target is Function(callee, ..) && callee == push
+}
+
+fn is_local(argument: mir.Argument, local: UInt64) -> Bool {
+  argument.value is Use(place, ..) | Borrow(place, ..) && place.whole_local() == Some(local)
+}
+
+fn find_written(call: mir.Call, output: UInt64) -> Option[UInt64] {
+  let position = call.arguments.find_index(fn(argument) { is_local(argument, output) && argument.mode is Mut })?
+  let is_builtin = call.arguments.length() == 2 && call.arguments.get(1 - position) is Some(other)
+    && types.strip_wrappers(mir.extract_operand_type(other.value)) is Primitive(_)
+  if is_push(call) || is_builtin { Some(position) } else { None }
+}
+
+fn note_accessed(statement: mir.GraphStatement, accessed: mut Set[UInt64]) {
+  mir.visit_statement(statement, fn(place, _) modifies accessed {
+    if place.root is Local(local) { mut accessed.insert(local) }
+  })
+}
+
+fn reaches(dependencies: mir.BodyDependencies, accessed: Set[UInt64], receiver: UInt64) -> Bool
+  uses Panic, RunForever
+{
+  var reached: Set[UInt64] = []
+  var pending: List[UInt64] = []
+  for local in accessed { mut pending.push(local) }
+  while !pending.is_empty() {
+    let local = mut pending.pop()
+    if !(mut reached.insert_new(local)) { continue }
+    for list in [dependencies.locals[local].held, dependencies.locals[local].behind] {
+      for dependency in list {
+        if dependency.source.root is Storage(source) | Incoming(source) { mut pending.push(source) }
+      }
+    }
+  }
+  reached.contains(receiver)
+}
+
+fn can_receive(ownership: mir.BodyOwnership, receiver: mir.Operand, accessed: Set[UInt64]) -> Bool
+  uses Panic, RunForever
+{
+  receiver is Use(place, ..) | Borrow(place, ..) && place.root is Local(root)
+    && place.projections.all(fn(projection) { projection is Field(_) | TupleElement(_) | DerefMut })
+    && !reaches(ownership.dependencies, accessed, receiver: root)
+}
+
+fn find_template(body: mir.GraphBody, ownership: mir.BodyOwnership, opened: own Opened) -> Option[Template]
+  uses Panic, RunForever
+{
+  let output = opened.output
+  var writes: List[Step] = []
+  var accessed: Set[UInt64] = []
+  var moved: Option[(UInt64, Step)] = None
+  var block = opened.step.block
+  var first = opened.step.index + 1
+  for _ in 0..body.blocks.length() {
+    let basic = body.blocks[block]
+    for index in first..basic.statements.length() {
+      let statement = basic.statements[index]
+      if is_marker(statement) { continue }
+      match statement.kind {
+        Basic(Assign(target, value: Operand(Use(place, ..)), ..)) if place.whole_local() == Some(output) => {
+          let held = target.whole_local()?
+          if !(body.locals[held].kind is Temporary) { return None }
+          moved = Some((held, Step(block, index)))
+        }
+        Basic(Call(destination: None, call)) if moved is Some((held, assigned)) && is_push(call) && is_local(call.arguments[1], held) => {
+          if !can_receive(ownership, receiver: call.arguments[0].value, accessed) { return None }
+          return Some(Template(own opened, held, own writes, moved: copy assigned, pushed: Step(block, index), call: copy call))
+        }
+        _ => {
+          note_accessed(statement, mut accessed)
+          if statement.kind is Basic(Call(destination: None, call)) && find_written(call, output) is Some(_) {
+            mut writes.push(Step(block, index))
+            mut accessed.remove(output)
+          }
+          if accessed.contains(output) || (moved is Some((held, _)) && accessed.contains(held)) { return None }
+        }
+      }
+    }
+    let Goto(target) = basic.terminator else { return None }
+    block = target
+    first = 0
+  }
+  None
+}
+
+fn replace(body: mut mir.GraphBody, step: Step, basic: own mir.Basic)
+  modifies body.blocks
+  uses Panic
+{
+  body.blocks[step.block].statements[step.index].kind = mir.GraphStatementKind.Basic(own basic)
+}
+
+fn Template.write_onto_receiver(self, body: mut mir.GraphBody)
+  modifies body.blocks
+  uses Panic
+{
+  for step in self.writes {
+    let Basic(Call(call: written, ..)) = body.blocks[step.block].statements[step.index].kind else { continue }
+    var call = copy written
+    if find_written(call, self.opened.output) is Some(position) {
+      call.arguments[position] = copy self.call.arguments[0]
+      replace(mut body, step, mir.Basic.Call(destination: None, own call))
+    }
+  }
+  for step in [self.opened.copied, self.moved, self.pushed] { replace(mut body, step, mir.Basic.Dead(locals: [])) }
+  var call = copy self.call
+  call.arguments[1].value = mir.Operand.Borrow(
+    place: copy self.opened.text, operand_type: types.string_type(), mode: language.Mode.Read, origin: copy call.origin,
+  )
+  let is_empty = self.opened.text.root is Literal(value: Text(text), ..) && text.is_empty()
+  replace(mut body, self.opened.step, if is_empty { mir.Basic.Dead(locals: []) } else { mir.Basic.Call(destination: None, own call) })
+}
+
+fn rewrite_body(body: mut mir.GraphBody, ownership: mut mir.BodyOwnership)
+  modifies body.blocks, ownership.drops
+  uses Panic, RunForever
+{
+  var unwritten: Set[UInt64] = []
+  for block in 0..body.blocks.length() {
+    for index in 0..body.blocks[block].statements.length() {
+      let Some(opened) = find_opened(body, Step(block, index)) else { continue }
+      let Some(template) = find_template(body, ownership, own opened) else { continue }
+      if ownership.drops.flagged_locals.contains(template.held) { continue }
+      mut unwritten.insert(template.held)
+      template.write_onto_receiver(mut body)
+    }
+  }
+  if unwritten.is_empty() { return }
+  for point in 0..ownership.drops.points.length() {
+    mut ownership.drops.points[point].actions.retain(fn(action) {
+      !(action is Whole(place, ..) && place.whole_local() is Some(local) && unwritten.contains(local))
+    })
+  }
+}
+
+public fn rewrite(graph: mut mir.Graph, ownership: mut mir.GraphOwnership) uses Panic, RunForever {
+  rewrite_body(mut graph.root, mut ownership.root)
+  for index in 0..graph.lambdas.length() {
+    rewrite_body(mut graph.lambdas[index].body, mut ownership.lambdas[index])
+  }
+}
