@@ -114,7 +114,7 @@ on the executable body in all these cases.
 
 A change can affect several paths through a recursive group. The traversal
 visits each definition at most once per change kind (body or cost).
-Only body changes invalidate lowered artifacts, including when a proof
+Only body changes invalidate lowered code, including when a proof
 also depends on a changed contract.
 
 ## Boundaries
