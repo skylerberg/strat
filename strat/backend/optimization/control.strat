@@ -1863,7 +1863,7 @@ fn find_tail_call_index(steps: List[ssa.Step]) -> Option[UInt64]
   {
     index -= 1
     match steps[index] {
-      Discard(_) | Absent(_) | Refine(..) => {}
+      Discard(_) | Dead(..) | Absent(_) | Refine(..) => {}
       Call(..) => return Some(index)
       _ => return None
     }
@@ -1919,7 +1919,7 @@ fn trailing_steps_avoid_effects(
   let effect_regions = collect_effect_regions(values, effects)
   for index in start..steps.length() {
     match steps[index] {
-      Discard(contents) | Absent(contents) => {
+      Discard(contents) | Absent(contents) | Dead(contents: (output: contents, ..), ..) => {
         let Some(touched) = ssa.find_region(values, contents) else {
           return false
         }
@@ -1934,6 +1934,87 @@ fn trailing_steps_avoid_effects(
   true
 }
 
+type PassedContents(regions: Set[ssa.RegionId], reads: Map[ssa.RegionId, UInt64], writes: Map[ssa.RegionId, UInt64])
+
+fn PassedContents.of(values: List[ssa.Value], effects: ssa.MemoryEffects) -> PassedContents {
+  var passed = PassedContents(regions: collect_effect_regions(values, effects), reads: [:], writes: [:])
+  for index, read in effects.reads.enumerate() {
+    if ssa.find_region(values, read) is Some(region) { mut passed.reads.insert(region, value: index) }
+  }
+  for index, write in effects.writes.enumerate() {
+    if ssa.find_region(values, write.output) is Some(region) { mut passed.writes.insert(region, value: index) }
+  }
+  passed
+}
+
+fn PassedContents.end_before(
+  self, values: List[ssa.Value], effects: mut ssa.MemoryEffects, contents: ssa.Write,
+) -> Option[ssa.Write] {
+  let region = ssa.find_region(values, contents.input)?
+  if !self.regions.contains(region) { return Some(contents) }
+  match (self.reads.get(region), self.writes.get(region)) {
+    (Some(index), None) if effects.reads.get(index) == Some(contents.input) => {
+      let read = mut effects.reads.get_mut(index)?
+      read = contents.output
+      Some(contents)
+    }
+    (None, Some(index)) => {
+      let write = mut effects.writes.get_mut(index)?
+      if write.output != contents.input { return None }
+      let entering = write.input
+      write = contents
+      Some(ssa.Write(input: entering, output: contents.input))
+    }
+    _ => None
+  }
+}
+
+fn end_slots_before_call(values: List[ssa.Value], escaped: List[Bool], block: ssa.Block) -> Option[ssa.Block] {
+  let call_index = find_tail_call_index(block.steps)?
+  let Call(callee, arguments, results, pointees, effects, site) = block.steps[call_index] else {
+    return None
+  }
+  let passed = PassedContents.of(values, effects)
+  var advanced = copy effects
+  var steps: List[ssa.Step] = copy block.steps[..call_index]
+  var behind: List[ssa.Step] = []
+  var defined_behind: Set[ssa.ValueId] = []
+  for step in block.steps[call_index + 1..] {
+    if step is Dead(slot, contents) && escaped.get(slot.index) == Some(false) && !defined_behind.contains(contents.input)
+      && passed.end_before(values, mut advanced, contents) is Some(moved)
+    {
+      mut steps.push(ssa.Step.Dead(slot, contents: moved))
+      continue
+    }
+    for definition in step.definitions() { mut defined_behind.insert(definition) }
+    mut behind.push(copy step)
+  }
+  if steps.length() == call_index { return None }
+  mut steps.push(ssa.Step.Call(
+    callee: copy callee, arguments: copy arguments, results: copy results, pointees: copy pointees, effects: own advanced, site,
+  ))
+  mut steps.append(own behind)
+  Some(ssa.Block(parameters: copy block.parameters, own steps, terminator: copy block.terminator))
+}
+
+fn end_slots_before_calls(function: ssa.Function) -> Option[ssa.Code] {
+  let draft = function.draft()
+  if draft.header.slots.is_empty() { return None }
+  let escaped = find_escaped_slots(draft)
+  var changed = false
+  var blocks: List[ssa.Block] = List.with_capacity(draft.blocks.length())
+  for block in draft.blocks {
+    match end_slots_before_call(draft.values, escaped, block) {
+      Some(advanced) => {
+        changed = true
+        mut blocks.push(own advanced)
+      }
+      None => mut blocks.push(copy block)
+    }
+  }
+  if changed { Some(ssa.Code(values: copy draft.values, own blocks)) } else { None }
+}
+
 type ResolvedReturn(values: List[ssa.ValueId], contents: List[ssa.ValueId])
 
 fn resolve_tail_return(blocks: List[ssa.Block], terminator: ssa.Terminator) -> Option[ResolvedReturn] {
@@ -1943,7 +2024,7 @@ fn resolve_tail_return(blocks: List[ssa.Block], terminator: ssa.Terminator) -> O
       let Some(target) = blocks.get(edge.target.index) else {
         return None
       }
-      if !target.steps.is_empty() || target.parameters.length() != edge.arguments.length() {
+      if target.parameters.length() != edge.arguments.length() {
         return None
       }
       let Return(values, contents) = target.terminator else {
@@ -1952,6 +2033,12 @@ fn resolve_tail_return(blocks: List[ssa.Block], terminator: ssa.Terminator) -> O
       var substitution = ssa.Renaming.empty()
       for parameter, argument in target.parameters.zip(edge.arguments) {
         mut substitution.insert(parameter, argument)
+      }
+      for step in target.steps {
+        let Dead(contents: (input, output), ..) = step else {
+          return None
+        }
+        mut substitution.insert(output, substitution.rename(input))
       }
       Some(ResolvedReturn(
         values: values.map(fn(value) { substitution.rename(value) }),
@@ -2326,9 +2413,13 @@ fn loopify_self_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
 internal fn simplify_control_flow(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
   let opened = (own function).open()
   let simplified = (own opened.shell).close(simplify(own opened.code)?)?
-  let repeated = match loopify_self_tail_calls(simplified) {
-    Some(code) => (own simplified).rewrite(ssa.compact(block_order.restore_order(own code)))?
+  let ended = match end_slots_before_calls(simplified) {
+    Some(code) => (own simplified).rewrite(own code)?
     None => own simplified
+  }
+  let repeated = match loopify_self_tail_calls(ended) {
+    Some(code) => (own ended).rewrite(ssa.compact(block_order.restore_order(own code)))?
+    None => own ended
   }
   match recognize_tail_calls(repeated) {
     Some(code) => (own repeated).rewrite(ssa.compact(own code))
