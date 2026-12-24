@@ -756,6 +756,55 @@ test "a direct recursive call followed by return becomes a loop" uses Panic, Run
   assert evaluate(simplified, [10, 0]) == [55]
 }
 
+test "a self call does not discard contents that the function adopted before it" uses Panic, RunForever {
+  let function_symbol = symbol.Symbol.Item(high: 9, low: 8)
+  let described = examples.describe([word], results: [word])
+  var builder = ssa.Builder.create(signature.Function.Defined(symbol: function_symbol, signature: copy described))
+  let callee = mut builder.declare(examples.define_function(function_symbol, copy described))
+  let slot = mut builder.add_slot(ssa.Slot(bytes: 8, alignment: 8))
+  let place = ssa.Place(root: ssa.RegionRoot.SlotMemory(slot), path: [], extent: signature.Extent.Exact)
+  let memory = mut builder.add_region(ssa.Region(places: [own place]))
+  let allocation = ssa.Place(root: ssa.RegionRoot.Allocated(0), path: [], extent: signature.Extent.Exact)
+  let adopting = mut builder.add_region(ssa.Region(places: [own allocation]))
+  let entry = mut builder.add_block()
+  let done = mut builder.add_block()
+  let recurse = mut builder.add_block()
+  let count = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let zero = constant(mut builder, word, bits: 0)
+  let one = constant(mut builder, word, bits: 1)
+  let is_zero = mut builder.compute(ssa.Operation.Compare(
+    comparison: meaning.Comparison.OfIntegers(
+      comparison: meaning.IntegerComparison.Equal,
+      width: scalar.Width.Bits64,
+    ),
+    left: count,
+    right: zero,
+  ))
+  let next_count = mut builder.compute(ssa.Operation.Binary(
+    operator: meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Subtract, width: scalar.Width.Bits64),
+    left: count,
+    right: one,
+  ))
+  let initial = mut builder.output(ssa.ValueType.Contents(memory))
+  let adopted = mut builder.output(ssa.ValueType.Contents(adopting))
+  let returned = mut builder.output(ssa.ValueType.Scalar(word))
+  let effects = ssa.MemoryEffects(reads: [], writes: [], consumes: [], creates: [])
+  mut builder.finish_block(entry, ssa.Terminator.Branch(condition: is_zero, yes: edge(done, []), no: edge(recurse, [])))
+  mut builder.finish_block(done, give_back([count]))
+  mut builder.add_step(recurse, ssa.Step.Absent(initial))
+  mut builder.add_step(recurse, ssa.Step.Adopt(output: adopted, contents: initial))
+  mut builder.add_step(recurse, ssa.Step.Discard(adopted))
+  mut builder.add_step(
+    recurse,
+    ssa.Step.Call(callee, arguments: [next_count], results: [returned], pointees: ssa.no_pointees(), own effects, site: None),
+  )
+  mut builder.finish_block(recurse, give_back([returned]))
+  let simplified = simplify_checked(finish(own builder))
+  assert simplified.blocks.all(fn(block) {
+    !(block.terminator is TailCall(..)) && block.steps.all(fn(step) { !(step is Call(..)) })
+  })
+}
+
 test "a call passing a caller slot address is not turned into a tail call" uses Panic {
   var builder = declare([], results: [word])
   let slot = mut builder.add_slot(ssa.Slot(bytes: 8, alignment: 8))
@@ -1693,25 +1742,147 @@ test "a negated less-or-equal branch folds a dominated not-equal check to true" 
   assert evaluate(simplified, [7, 5]) == [2]
 }
 
-test "a diamond branch passing exclusive arithmetic stays a branch" uses Panic, RunForever {
-  var builder = declare([meaning.truth, word], results: [word])
+fn combine(
+  builder: mut ssa.Builder, operator: meaning.IntegerBinary, left: ssa.ValueId, right: ssa.ValueId,
+) -> ssa.ValueId
+  ensures builder.block_count() == old(builder.block_count())
+{
+  mut builder.compute(ssa.Operation.Binary(
+    operator: meaning.Binary.OnIntegers(operator, width: scalar.Width.Bits64), left, right,
+  ))
+}
+
+type Operands(first: ssa.ValueId, second: ssa.ValueId, third: ssa.ValueId)
+
+fn choose_between(
+  compute_yes: fn(mut ssa.Builder, Operands) -> ssa.ValueId,
+  compute_no: fn(mut ssa.Builder, Operands) -> ssa.ValueId,
+) -> ssa.Draft
+  uses Panic
+{
+  var builder = declare([meaning.truth, word, word, word], results: [word])
   let entry = mut builder.add_block()
-  let grow = mut builder.add_block()
-  let keep = mut builder.add_block()
-  let join = mut builder.add_block()
   let condition = mut builder.add_parameter(entry, ssa.ValueType.Scalar(meaning.truth))
-  let capacity = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
-  let doubled = add(mut builder, capacity, right: capacity)
+  let first = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let second = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let third = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let yes_value = compute_yes(mut builder, Operands(first, second, third))
+  let no_value = compute_no(mut builder, Operands(first, second, third))
+  let join = mut builder.add_block()
   let chosen = mut builder.add_parameter(join, ssa.ValueType.Scalar(word))
-  mut builder.finish_block(entry, ssa.Terminator.Branch(condition, yes: edge(grow, []), no: edge(keep, [])))
-  mut builder.finish_block(grow, jump(join, [doubled]))
-  mut builder.finish_block(keep, jump(join, [capacity]))
+  mut builder.finish_block(
+    entry, ssa.Terminator.Branch(condition, yes: edge(join, [yes_value]), no: edge(join, [no_value])),
+  )
   mut builder.finish_block(join, give_back([chosen]))
-  let simplified = simplify_checked(finish(own builder))
-  assert simplified.blocks[0].terminator is Branch(..)
-  assert simplified.values.all(fn(value) { !(value is Computed(Select(..))) })
-  assert evaluate(simplified, [1, 8]) == [16]
-  assert evaluate(simplified, [0, 8]) == [8]
+  simplify_checked(finish(own builder))
+}
+
+fn has_branch(draft: ssa.Draft) -> Bool {
+  draft.blocks.any(fn(block) { block.terminator is Branch(..) })
+}
+
+test "arms of three cheap operations on any operands are computed ahead of a select" uses Panic, RunForever {
+  let reduced = choose_between(
+    compute_yes: fn(builder, operands) { combine(mut builder, meaning.IntegerBinary.Subtract, operands.first, operands.second) },
+    compute_no: fn(builder, operands) {
+      let distance = combine(mut builder, meaning.IntegerBinary.Subtract, operands.third, operands.second)
+      combine(mut builder, meaning.IntegerBinary.Add, operands.first, distance)
+    },
+  )
+  assert !has_branch(reduced)
+  assert evaluate(reduced, [1, 9, 4, 11]) == [5] && evaluate(reduced, [0, 3, 4, 11]) == [10]
+}
+
+test "a multiplication is not computed ahead of a select" uses Panic, RunForever {
+  let multiplied = choose_between(
+    compute_yes: fn(builder, operands) { combine(mut builder, meaning.IntegerBinary.Multiply, operands.first, operands.second) },
+    compute_no: fn(_, operands) { operands.third },
+  )
+  assert has_branch(multiplied) && evaluate(multiplied, [1, 3, 4, 7]) == [12]
+}
+
+test "arms of more than four operations stay behind their branch" uses Panic, RunForever {
+  let mixed = choose_between(
+    compute_yes: fn(builder, operands) {
+      let sum = combine(mut builder, meaning.IntegerBinary.Add, operands.first, operands.second)
+      let masked = combine(mut builder, meaning.IntegerBinary.And, sum, operands.third)
+      combine(mut builder, meaning.IntegerBinary.ExclusiveOr, masked, operands.second)
+    },
+    compute_no: fn(builder, operands) {
+      let difference = combine(mut builder, meaning.IntegerBinary.Subtract, operands.first, operands.third)
+      combine(mut builder, meaning.IntegerBinary.Or, difference, operands.second)
+    },
+  )
+  assert has_branch(mixed)
+}
+
+test "an arm that ends in a select of computed values stays behind its branch" uses Panic, RunForever {
+  let nested = choose_between(
+    compute_yes: fn(builder, operands) {
+      let difference = combine(mut builder, meaning.IntegerBinary.Subtract, operands.first, operands.second)
+      let is_below = mut builder.compute(ssa.Operation.Compare(
+        comparison: meaning.Comparison.OfIntegers(
+          comparison: meaning.IntegerComparison.Less(scalar.Signedness.Unsigned), width: scalar.Width.Bits64,
+        ),
+        left: operands.first, right: operands.third,
+      ))
+      mut builder.compute(ssa.Operation.Select(type: word, condition: is_below, yes: difference, no: operands.second))
+    },
+    compute_no: fn(_, operands) { operands.third },
+  )
+  assert has_branch(nested)
+}
+
+type Waiting = Nothing | Exit | SlowCondition
+
+fn step_through_ring(waiting: Waiting) -> ssa.Draft
+  uses Panic
+{
+  var builder = declare([word, word, word, word], results: [word])
+  let entry = mut builder.add_block()
+  let header = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let count = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let stride = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let length = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let start = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let zero = constant(mut builder, word, bits: 0)
+  let one = constant(mut builder, word, bits: 1)
+  let index = mut builder.add_parameter(header, ssa.ValueType.Scalar(word))
+  let place = mut builder.add_parameter(header, ssa.ValueType.Scalar(word))
+  let less = meaning.Comparison.OfIntegers(
+    comparison: meaning.IntegerComparison.Less(scalar.Signedness.Unsigned), width: scalar.Width.Bits64,
+  )
+  let limit = if waiting is Exit { place } else { index }
+  let continues = mut builder.compute(ssa.Operation.Compare(comparison: less, left: limit, right: count))
+  let moved = combine(mut builder, meaning.IntegerBinary.Add, place, stride)
+  let tested = if waiting is SlowCondition {
+    combine(mut builder, meaning.IntegerBinary.Multiply, moved, moved)
+  } else {
+    moved
+  }
+  let is_inside = mut builder.compute(ssa.Operation.Compare(comparison: less, left: tested, right: length))
+  let wrapped = combine(mut builder, meaning.IntegerBinary.Subtract, moved, length)
+  let mixed = combine(mut builder, meaning.IntegerBinary.ExclusiveOr, wrapped, stride)
+  let next = combine(mut builder, meaning.IntegerBinary.Add, index, one)
+  mut builder.finish_block(entry, jump(header, [zero, start]))
+  mut builder.finish_block(header, ssa.Terminator.Branch(condition: continues, yes: edge(body, []), no: edge(done, [])))
+  mut builder.finish_block(
+    body, ssa.Terminator.Branch(condition: is_inside, yes: edge(header, [next, moved]), no: edge(header, [next, mixed])),
+  )
+  mut builder.finish_block(done, give_back([place]))
+  simplify_checked(finish(own builder))
+}
+
+fn count_selects(draft: ssa.Draft) -> UInt64 {
+  draft.values.count_where(fn(value) { value is Computed(Select(..)) })
+}
+
+test "a loop computes its state ahead only if nothing slow waits for it" uses Panic, RunForever {
+  assert count_selects(step_through_ring(Waiting.Nothing)) == 1
+  assert count_selects(step_through_ring(Waiting.Exit)) == 0
+  assert count_selects(step_through_ring(Waiting.SlowCondition)) == 0
 }
 
 test "a diamond that passes a constant to a later test stays a branch" uses Panic, RunForever {

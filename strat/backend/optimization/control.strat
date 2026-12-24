@@ -2,6 +2,7 @@ use backend.meaning
 use backend.optimization.addresses
 use backend.optimization.block_order
 use backend.optimization.joins
+use backend.optimization.loop_state
 use backend.optimization.memory
 use backend.rules
 use backend.scalar
@@ -152,24 +153,54 @@ fn can_select_branch_arguments(
   true
 }
 
-fn arguments_are_trivial_to_select(
+let max_operations_ahead: UInt64 = 4
+
+fn spend_operations(
+  values: List[ssa.Value], use_counts: List[UInt64], value: ssa.ValueId, budget: UInt64,
+) -> Option[UInt64]
+  ensures result is Some(remaining) ==> remaining <= budget
+  decreases budget
+{
+  match values.get(value.index) {
+    Some(Computed(Constant(..) | SymbolAddress(..) | SlotAddress(..))) => Some(budget)
+    Some(Computed(operation)) => {
+      if budget == 0 || !loop_state.takes_one_cycle(operation) { return None }
+      var remaining = budget - 1
+      for position in 0..operation.operand_count()
+        invariant remaining < budget
+      {
+        let operand = operation.operand(position)
+        if use_counts.get(operand.index).unwrap_or(0) <= 1 {
+          remaining = spend_operations(values, use_counts, operand, budget: remaining)?
+        }
+      }
+      Some(remaining)
+    }
+    _ => Some(budget)
+  }
+}
+
+fn list_computed_ahead(
   values: List[ssa.Value],
   use_counts: List[UInt64],
+  parameters: List[ssa.ValueId],
   yes_arguments: List[ssa.ValueId],
   no_arguments: List[ssa.ValueId],
-) -> Bool
-  requires yes_arguments.length() == no_arguments.length()
-{
-  for yes_argument, no_argument in yes_arguments.zip(no_arguments) {
-    if yes_argument != no_argument {
-      if !is_trivial_branch_argument(values, use_counts, yes_argument)
-        || !is_trivial_branch_argument(values, use_counts, no_argument)
-      {
-        return false
+) -> Option[List[ssa.ValueId]] {
+  var remaining = max_operations_ahead
+  var chosen: List[ssa.ValueId] = []
+  for position, parameter in parameters.enumerate() {
+    let yes_argument = copy yes_arguments.get(position)?
+    let no_argument = copy no_arguments.get(position)?
+    if yes_argument == no_argument { continue }
+    for argument in [yes_argument, no_argument] {
+      if !is_trivial_branch_argument(values, use_counts, argument) {
+        remaining = spend_operations(values, use_counts, argument, budget: remaining)?
+        mut chosen.push(parameter)
       }
     }
   }
-  true
+  Some(own chosen)
 }
 
 fn select_branch_edge(
@@ -478,25 +509,28 @@ fn find_constant_bits(values: List[ssa.Value], value: ssa.ValueId) -> Option[UIn
   }
 }
 
+type SelectionFacts(use_counts: List[UInt64], state: Option[ssa.Walk])
+
 fn can_if_convert(
-  blocks: List[ssa.Block],
+  code: ssa.Code,
   values: List[ssa.Value],
-  use_counts: List[UInt64],
+  facts: mut SelectionFacts,
   yes: ssa.Edge,
   no: ssa.Edge,
 ) -> Bool {
   if yes.target != no.target || yes.arguments.length() != no.arguments.length() {
     return false
   }
-  if !arguments_are_trivial_to_select(values, use_counts, yes.arguments, no.arguments) {
+  let Some(target) = code.blocks.get(yes.target.index) else { return false }
+  let Some(chosen) = list_computed_ahead(
+    values, facts.use_counts, target.parameters, yes.arguments, no.arguments,
+  ) else { return false }
+  if target_branches_on_selection(values, target.parameters, target.terminator, yes.arguments, no.arguments) {
     return false
   }
-  if blocks.get(yes.target.index) is Some(target_block)
-    && target_branches_on_selection(values, target_block.parameters, target_block.terminator, yes.arguments, no.arguments)
-  {
-    return false
-  }
-  true
+  if chosen.is_empty() { return true }
+  if facts.state is None { facts.state = Some(loop_state.find_loop_state(code)) }
+  facts.state is Some(state) && !chosen.any(fn(parameter) { state.has_entered(parameter.index) })
 }
 
 fn IncomingEdges.fold_terminator(
@@ -504,7 +538,7 @@ fn IncomingEdges.fold_terminator(
   code: ssa.Code,
   block: ssa.BlockId,
   values: mut List[ssa.Value],
-  use_counts: mut Option[List[UInt64]],
+  facts: mut Option[SelectionFacts],
   terminator: ssa.Terminator,
 ) -> ssa.Terminator {
   match terminator {
@@ -514,9 +548,9 @@ fn IncomingEdges.fold_terminator(
         return ssa.Terminator.Jump(if bits != 0 { copy yes } else { copy no })
       }
       if yes.target != no.target || yes.arguments.length() != no.arguments.length() { return copy terminator }
-      if use_counts is None { use_counts = Some(count_value_uses(code)) }
-      let Some(counts) = use_counts else { unreachable }
-      if !can_if_convert(code.blocks, values, counts, yes, no) { return copy terminator }
+      if facts is None { facts = Some(SelectionFacts(use_counts: count_value_uses(code), state: None)) }
+      let Some(known) = mut facts else { unreachable }
+      if !can_if_convert(code, values, mut known, yes, no) { return copy terminator }
       match select_branch_edge(mut values, condition, yes, no) {
         Some(edge) => ssa.Terminator.Jump(own edge)
         None => copy terminator
@@ -1040,7 +1074,7 @@ fn propagate_constants(code: own ssa.Code) -> StepResult
 
 fn fold_terminators(code: own ssa.Code) -> StepResult {
   let block_count = code.blocks.length()
-  var use_counts: Option[List[UInt64]] = None
+  var facts: Option[SelectionFacts] = None
   var values = copy code.values
   let original_value_count = values.length()
   var incoming = IncomingEdges(predecessors: summarize_predecessors(code.blocks), targets: [])
@@ -1049,7 +1083,7 @@ fn fold_terminators(code: own ssa.Code) -> StepResult {
   for index in 0..block_count {
     let original_terminator = code.blocks[index].terminator
     let terminator = mut incoming.fold_terminator(
-      code, block: ssa.BlockId(index), mut values, mut use_counts, original_terminator,
+      code, block: ssa.BlockId(index), mut values, mut facts, original_terminator,
     )
     if terminator != original_terminator {
       if !changed {
@@ -1943,7 +1977,7 @@ fn match_self_tail_call_arguments(
   callee: ssa.Callee,
   arguments: List[ssa.ValueId],
   pointees: ssa.Pointees,
-  block_current: List[Option[ssa.ValueId]],
+  live_contents: ssa.BlockStates,
 ) -> Option[List[ssa.ValueId]] {
   if draft.header.find_defined(callee) != Some(draft.header.function.symbol) {
     return None
@@ -1972,7 +2006,7 @@ fn match_self_tail_call_arguments(
         if !mut entry_regions.insert_new(region) {
           return None
         }
-        let Some(Some(contents)) = block_current.get(region.index) else {
+        let Some(contents) = live_contents.get(region.index) else {
           return None
         }
         mut loop_arguments.push(contents)
@@ -1996,146 +2030,36 @@ fn shift_block_targets(terminator: ssa.Terminator, block_count: UInt64) -> Optio
   }))
 }
 
-fn set_region_contents(
-  values: List[ssa.Value],
-  current: mut List[Option[ssa.ValueId]],
-  value: ssa.ValueId,
-  replacement: Option[ssa.ValueId],
-) {
-  if ssa.find_region(values, value) is Some(region) && region.index < current.length() {
-    current[region.index] = replacement
-  }
-}
+type EntryContents(region: ssa.RegionId, initial: ssa.ValueId)
 
-fn apply_step_contents(
-  values: List[ssa.Value],
-  current: mut List[Option[ssa.ValueId]],
-  step: ssa.Step,
-) {
-  match step {
-    Store(contents, ..)
-    | Copy(contents, ..)
-    | AtomicLoad(contents, ..)
-    | AtomicUpdate(contents, ..)
-    | AtomicCompareExchange(contents, ..) => {
-      set_region_contents(values, mut current, contents.output, Some(contents.output))
-    }
-    Allocate(contents, ..) | Absent(contents) => {
-      set_region_contents(values, mut current, contents, Some(contents))
-    }
-    Adopt(output, ..) => {
-      set_region_contents(values, mut current, output, Some(output))
-    }
-    Free(contents, ..) | Discard(contents) => {
-      set_region_contents(values, mut current, contents, None)
-    }
-    Call(effects, ..) => {
-      for consumed in effects.consumes {
-        set_region_contents(values, mut current, consumed, None)
-      }
-      for write in effects.writes {
-        set_region_contents(values, mut current, write.output, Some(write.output))
-      }
-      for created in effects.creates {
-        set_region_contents(values, mut current, created, Some(created))
-      }
-    }
-    Refine(..) | Load(..) => {}
-  }
-}
-
-fn trace_exit_contents(
-  values: List[ssa.Value], blocks: List[ssa.Block], region_count: UInt64,
-) -> List[List[Option[ssa.ValueId]]]
-  ensures result.length() == blocks.length()
-{
-  let predecessors = ssa.map_predecessors(blocks)
-  let block_count = blocks.length()
-  let empty: List[Option[ssa.ValueId]] = List.filled(None, count: region_count)
-  var exits: List[List[Option[ssa.ValueId]]] = List.filled(copy empty, count: block_count)
-  for index in 0..block_count
-    invariant exits.length() == block_count
-  {
-    var current = copy empty
-    if index > 0 {
-      if predecessors.get(ssa.BlockId(index)) is Some(sources) {
-        var has_first = false
-        for source in sources
-          invariant current.length() == region_count
-        {
-          if source.index < index {
-            if !has_first {
-              let first = exits[source.index]
-              if first.length() == region_count {
-                current = copy first
-              }
-              has_first = true
-            } else {
-              let incoming = exits[source.index]
-              for region in 0..region_count
-                invariant current.length() == region_count
-              {
-                if incoming.get(region) != Some(current[region]) {
-                  current[region] = None
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-    let block = blocks[index]
-    for parameter in block.parameters {
-      set_region_contents(values, mut current, parameter, Some(parameter))
-    }
-    for step in block.steps {
-      apply_step_contents(values, mut current, step)
-    }
-    exits[index] = own current
-  }
-  own exits
-}
-
-fn append_shifted_entry_contents(
+fn append_entry_contents(
   regions: List[ssa.Region],
-  entry_contents: List[Option[ssa.ValueId]],
-  block_current: List[Option[ssa.ValueId]],
+  entry_contents: List[EntryContents],
+  live_contents: ssa.BlockStates,
   listed: List[ssa.ValueId],
   returns: Bool,
 ) -> List[ssa.ValueId] {
+  let already_listed = Set.from_elements(copy listed)
   var updated = copy listed
-  let count = regions.length()
-  if entry_contents.length() != count || block_current.length() != count {
-    return own updated
-  }
-  for region in 0..count {
-    if entry_contents[region] is Some(initial)
-      && block_current[region] == Some(initial)
-      && ssa.survives(regions[region], returns)
-      && !updated.contains(initial)
+  for entered in entry_contents {
+    if live_contents.get(entered.region.index) == Some(entered.initial)
+      && regions.get(entered.region.index) is Some(region) && ssa.survives(region, returns)
+      && !already_listed.contains(entered.initial)
     {
-      mut updated.push(initial)
+      mut updated.push(entered.initial)
     }
   }
-  own updated
+  updated
 }
 
-fn find_non_entry_discards(
-  regions: List[ssa.Region],
-  entry_contents: List[Option[ssa.ValueId]],
-  block_current: List[Option[ssa.ValueId]],
+fn find_local_discards(
+  regions: List[ssa.Region], local_regions: List[ssa.RegionId], live_contents: ssa.BlockStates,
 ) -> Option[List[ssa.ValueId]] {
-  let count = regions.length()
-  if entry_contents.length() != count || block_current.length() != count {
-    return None
-  }
   var discards: List[ssa.ValueId] = []
-  for region in 0..count {
-    if entry_contents[region] is None && block_current[region] is Some(live_contents) {
-      if ssa.survives(regions[region], returns: true) {
-        return None
-      }
-      mut discards.push(live_contents)
+  for local in local_regions {
+    if live_contents.get(local.index) is Some(contents) {
+      if regions.get(local.index) is Some(region) && ssa.survives(region, returns: true) { return None }
+      mut discards.push(contents)
     }
   }
   Some(own discards)
@@ -2158,17 +2082,17 @@ fn loop_back(
   draft: ssa.Draft,
   is_used: List[Bool],
   entry_parameters: List[ssa.ValueId],
-  entry_contents: List[Option[ssa.ValueId]],
+  local_regions: List[ssa.RegionId],
   block: ssa.Block,
-  block_current: List[Option[ssa.ValueId]],
+  live_contents: ssa.BlockStates,
 ) -> Option[ssa.Block] {
   let TailCall(callee, arguments, pointees, ..) = block.terminator else {
     return None
   }
-  let loop_arguments = match_self_tail_call_arguments(draft, is_used, entry_parameters, callee, arguments, pointees, block_current)?
+  let loop_arguments = match_self_tail_call_arguments(draft, is_used, entry_parameters, callee, arguments, pointees, live_contents)?
   var steps = copy block.steps
-  for live_contents in find_non_entry_discards(draft.regions, entry_contents, block_current)? {
-    mut steps.push(ssa.Step.Discard(live_contents))
+  for discarded in find_local_discards(draft.regions, local_regions, live_contents)? {
+    mut steps.push(ssa.Step.Discard(discarded))
   }
   let terminator = ssa.Terminator.Jump(ssa.Edge(target: ssa.BlockId(1), arguments: own loop_arguments))
   Some(ssa.Block(parameters: copy block.parameters, own steps, own terminator))
@@ -2191,15 +2115,17 @@ fn loopify_self_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
   var changed = false
   var rewritten: List[ssa.Block] = List.with_capacity(block_count + 1)
   var values = copy draft.values
-  var entry_contents: List[Option[ssa.ValueId]] = List.filled(None, count: draft.regions.length())
+  var entry_contents: List[EntryContents] = []
+  var is_local: List[Bool] = List.filled(true, count: draft.regions.length())
   var preheader_parameters: List[ssa.ValueId] = List.with_capacity(entry.parameters.length())
   var preheader_arguments: List[ssa.ValueId] = List.with_capacity(entry.parameters.length())
   for parameter in entry.parameters {
     let Some(Parameter(value_type)) = draft.values.get(parameter.index) else {
       return None
     }
-    if value_type is Contents(region) && region.index < entry_contents.length() {
-      entry_contents[region.index] = Some(parameter)
+    if value_type is Contents(region) && mut is_local.get_mut(region.index) is Some(is_local_region) {
+      is_local_region = false
+      mut entry_contents.push(EntryContents(region, initial: parameter))
     }
     let fresh = ssa.ValueId(values.length())
     mut values.push(ssa.Value.Parameter(copy value_type))
@@ -2212,28 +2138,48 @@ fn loopify_self_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
     terminator: ssa.Terminator.Jump(ssa.Edge(target: ssa.BlockId(1), arguments: own preheader_arguments)),
   )
   mut rewritten.push(own preheader)
-  var called: List[ssa.Block] = List.with_capacity(block_count)
-  for index, block in draft.blocks.enumerate()
-    invariant called.length() == visited.length()
-  {
-    mut called.push(match self_calls.get(index) {
-      Some(Some(self_call)) => end_with_tail_call(block, self_call)
-      _ => copy block
-    })
+  var local_regions: List[ssa.RegionId] = []
+  for index, is_local_region in is_local.enumerate() {
+    if is_local_region { mut local_regions.push(ssa.RegionId(index)) }
   }
   let is_used = mark_used_values(draft)
-  let exit_contents = trace_exit_contents(draft.values, called, region_count: draft.regions.length())
-  for index in 0..block_count {
+  let predecessors = ssa.map_predecessors(draft.blocks)
+  var live_contents = ssa.BlockStates.create(draft.regions.length())
+  for index in 0..block_count
+    invariant live_contents.block_count() == index
+  {
     let block = draft.blocks[index]
-    var block_current = copy exit_contents[index]
-    if self_calls[index] is Some(matched) {
-      if own loop_back(draft, is_used, entry.parameters, entry_contents, called[index], block_current) is Some(repeated) {
+    memory.inherit_contents(mut live_contents, predecessors, block: ssa.BlockId(index)).ok()?
+    for parameter in block.parameters
+      invariant live_contents.block_count() == index
+    {
+      if ssa.find_region(draft.values, parameter) is Some(region) {
+        mut live_contents.set(region.index, Some(parameter))
+      }
+    }
+    let called = match self_calls.get(index) {
+      Some(Some(self_call)) => end_with_tail_call(block, self_call)
+      _ => copy block
+    }
+    for step in called.steps
+      invariant live_contents.block_count() == index
+    {
+      memory.record_live_contents(mut live_contents, draft.values, step)
+    }
+    if self_calls.get(index) is Some(Some(self_call)) {
+      let looped = loop_back(draft, is_used, entry.parameters, local_regions, called, live_contents)
+      for step_index, step in block.steps.enumerate()
+        invariant live_contents.block_count() == index
+      {
+        if self_call.dropped.contains(step_index) {
+          memory.record_live_contents(mut live_contents, draft.values, step)
+        }
+      }
+      if own looped is Some(repeated) {
         changed = true
         mut rewritten.push(own repeated)
+        mut live_contents.leave()
         continue
-      }
-      for step_index, step in block.steps.enumerate() {
-        if matched.dropped.contains(step_index) { apply_step_contents(draft.values, mut block_current, step) }
       }
     }
     let terminator = match block.terminator {
@@ -2241,19 +2187,20 @@ fn loopify_self_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
         callee,
         arguments: copy arguments,
         pointees: copy pointees,
-        contents: append_shifted_entry_contents(draft.regions, entry_contents, block_current, contents, returns: true),
+        contents: append_entry_contents(draft.regions, entry_contents, live_contents, contents, returns: true),
         site,
       )
       Return(values: returned, contents) => ssa.Terminator.Return(
         values: copy returned,
-        contents: append_shifted_entry_contents(draft.regions, entry_contents, block_current, contents, returns: true),
+        contents: append_entry_contents(draft.regions, entry_contents, live_contents, contents, returns: true),
       )
       Unreachable(contents) => ssa.Terminator.Unreachable(
-        contents: append_shifted_entry_contents(draft.regions, entry_contents, block_current, contents, returns: false),
+        contents: append_entry_contents(draft.regions, entry_contents, live_contents, contents, returns: false),
       )
       _ => shift_block_targets(block.terminator, block_count)?
     }
     mut rewritten.push(ssa.Block(parameters: copy block.parameters, steps: copy block.steps, own terminator))
+    mut live_contents.leave()
   }
   if changed { Some(ssa.Code(own values, blocks: own rewritten)) } else { None }
 }
