@@ -1,0 +1,307 @@
+use core
+use core.types
+use mir.elaboration.holdings
+use mir.elaboration.storage_ends
+use mir.mir
+use mir.pushed_templates
+use support.language
+
+type GraphWriter(
+  blocks: List[Option[mir.BasicBlock]],
+  region: mir.RegionId,
+  current: mir.OpenBlock,
+  loop_blocks: Map[UInt64, UInt64],
+  first_flag: UInt64,
+)
+
+fn GraphWriter.create(body: mir.GraphBody) -> GraphWriter {
+  GraphWriter(
+    blocks: List.filled(None, count: body.blocks.length()),
+    region: mir.RegionId(entry: mir.entry_block),
+    current: mir.OpenBlock.empty(mir.entry_block),
+    loop_blocks: [:],
+    first_flag: body.locals.length(),
+  )
+}
+
+fn GraphWriter.allocate_block(mut self) -> UInt64 {
+  mir.allocate_block(mut self.blocks)
+}
+
+fn GraphWriter.end_block(mut self, terminator: own mir.Terminator, next: UInt64, origin: core.Origin)
+  uses Panic
+{
+  let ended = replace_block(mut self.current, next)
+  own ended.close(mut self.blocks, self.region, own terminator, origin)
+}
+
+fn replace_block(current: mut mir.OpenBlock, next: UInt64) -> mir.OpenBlock {
+  let ended = own current
+  current = mir.OpenBlock.empty(next)
+  ended
+}
+
+fn GraphWriter.write_flag(mut self, write: mir.FlagWrite, origin: core.Origin)
+  uses Panic
+{
+  let truth = mir.Operand.Immediate(
+    value: mir.Constant.Boolean(write.holds), operand_type: types.Type.Primitive(language.Primitive.Bool),
+  )
+  let assignment = mir.Basic.Assign(
+    target: mir.Place.local(self.first_flag + write.flag), value: mir.Rvalue.Operand(own truth), is_initialization: false,
+  )
+  mut self.current.emit(mir.GraphStatementKind.Basic(own assignment), origin)
+}
+
+fn GraphWriter.write_guarded(mut self, flag: UInt64, actions: List[mir.DropAction], origin: core.Origin)
+  decreases actions
+  uses Panic
+{
+  let holds = mir.Operand.Use(
+    place: mir.Place.local(self.first_flag + flag), operand_type: types.Type.Primitive(language.Primitive.Bool),
+    consumption: mir.Consumption.CopyOnly, origin,
+  )
+  let guarded = mut self.allocate_block()
+  let after = mut self.allocate_block()
+  mut self.end_block(mir.Terminator.Branch(condition: own holds, yes: guarded, no: after), next: guarded, origin)
+  for action in actions { mut self.write_drop(action, origin) }
+  mut self.end_block(mir.Terminator.Goto(after), next: after, origin)
+}
+
+fn GraphWriter.write_sum(mut self, place: mir.Place, variants: List[mir.VariantDrop], origin: core.Origin)
+  decreases variants
+  uses Panic
+{
+  var selected: List[UInt64] = List.with_capacity(variants.length())
+  var cases: Map[types.VariantIndex, UInt64] = [:]
+  for held in variants {
+    let block = mut self.allocate_block()
+    mut selected.push(block)
+    mut cases.insert(held.variant, block)
+  }
+  if cases.is_empty() { return mut self.current.emit(mir.GraphStatementKind.Drop(copy place), origin) }
+  let whole = mut self.allocate_block()
+  let after = mut self.allocate_block()
+  let choice = mir.Choice(subject: copy place, own cases, rest: Some(whole))
+  mut self.end_block(mir.Terminator.Switch(own choice), next: whole, origin)
+  mut self.current.emit(mir.GraphStatementKind.Drop(copy place), origin)
+  for held, block in variants.zip(selected) {
+    mut self.end_block(mir.Terminator.Goto(after), next: block, origin)
+    for action in held.actions { mut self.write_drop(action, origin) }
+    mut self.current.emit(mir.GraphStatementKind.DropVariantStorage(place: copy place, variant: held.variant), origin)
+  }
+  mut self.end_block(mir.Terminator.Goto(after), next: after, origin)
+}
+
+fn GraphWriter.write_drop(mut self, action: mir.DropAction, origin: core.Origin)
+  decreases action
+  uses Panic
+{
+  match action {
+    Whole(place) => mut self.current.emit(mir.GraphStatementKind.Drop(copy place), origin)
+    VariantStorage(place, variant) =>
+      mut self.current.emit(mir.GraphStatementKind.DropVariantStorage(place: copy place, variant), origin)
+    Conditional(flag, actions) => mut self.write_guarded(flag, actions, origin)
+    Sum(place, variants) => mut self.write_sum(place, variants, origin)
+  }
+}
+
+fn GraphWriter.write_point(mut self, point: mir.DropPoint, unwritten: Set[UInt64], origin: core.Origin)
+  uses Panic
+{
+  for write in point.flag_writes { mut self.write_flag(write, origin) }
+  for action in point.actions {
+    if action is Whole(place) && place.whole_local() is Some(local) && unwritten.contains(local) { continue }
+    mut self.write_drop(action, origin)
+  }
+}
+
+fn GraphWriter.into_blocks(own self) -> List[mir.BasicBlock]
+  uses Panic
+{
+  let loop_blocks = own self.loop_blocks
+  var blocks = own self.blocks
+  for index in 0..blocks.length() {
+    if mut blocks[index] is Some(basic) && basic.terminator is IterationEnd(loop_block) {
+      basic.terminator = mir.Terminator.IterationEnd(loop_blocks[loop_block])
+    }
+  }
+  mir.canonicalize(own blocks)
+}
+
+fn move_copied(written: own mir.GraphStatement, source: mir.Place) -> mir.GraphStatement
+  uses Panic
+{
+  let (kind, origin) = own written
+  let Basic(Assign(target, value: Copy(copied), is_initialization)) = own kind else {
+    Panic.crash("compiler bug in the drops of a body: a statement without a copy moves its source")
+  }
+  let operand_type = copy types.strip_wrappers(mir.extract_operand_type(copied))
+  let moved = mir.Operand.Use(place: copy source, own operand_type, consumption: mir.Consumption.MayMove, origin)
+  let assignment = mir.Basic.Assign(own target, value: mir.Rvalue.Operand(own moved), is_initialization)
+  mir.GraphStatement(kind: mir.GraphStatementKind.Basic(own assignment), origin)
+}
+
+fn note_flags(action: mir.DropAction, block: UInt64, used: mut List[Set[UInt64]])
+  decreases action
+  uses Panic
+{
+  match action {
+    Whole(_) | VariantStorage(..) => {}
+    Conditional(flag, actions) => {
+      mut used[flag].insert(block)
+      for guarded in actions { note_flags(guarded, block, mut used) }
+    }
+    Sum(variants, ..) => for held in variants {
+      for remaining in held.actions { note_flags(remaining, block, mut used) }
+    }
+  }
+}
+
+fn list_flag_blocks(planned: mir.BodyDrops) -> List[Set[UInt64]]
+  uses Panic
+{
+  var used: List[Set[UInt64]] = List.filled([], count: planned.flags.length())
+  for point in planned.points {
+    for write in point.flag_writes { mut used[write.flag].insert(point.block) }
+    for action in point.actions { note_flags(action, point.block, mut used) }
+  }
+  own used
+}
+
+fn find_first_writes(body: mir.GraphBody, planned: mir.BodyDrops) -> Map[UInt64, List[mir.FlagWrite]]
+  uses Panic
+{
+  var writes: Map[UInt64, List[mir.FlagWrite]] = [:]
+  let used = list_flag_blocks(planned)
+  var enclosing: List[(UInt64, Set[UInt64])] = []
+  let regions = body.region_tree()
+  for region in body.list_task_regions() {
+    mut enclosing.push((region.entry, Set.from_elements(regions.list_blocks(region))))
+  }
+  for flag, described in planned.flags.enumerate() {
+    var entry = mir.entry_block
+    var smallest = body.blocks.length()
+    if !described.holds_at_entry {
+      for candidate, members in enclosing {
+        if members.length() < smallest && !used[flag].any(fn(block) { !members.contains(block) }) {
+          entry = candidate
+          smallest = members.length()
+        }
+      }
+    }
+    mut writes.get_or_insert(entry, default: []).push(mir.FlagWrite(flag, holds: described.holds_at_entry))
+  }
+  own writes
+}
+
+fn take_point(planned: mir.BodyDrops, next: mut UInt64, block: UInt64, step: UInt64) -> Option[view mir.DropPoint]
+  views planned
+{
+  let point = planned.points.get(next)?
+  if point.block != block || point.step != step { return None }
+  next += 1
+  Some(point)
+}
+
+fn add_flags(locals: mut List[mir.LocalInfo], planned: mir.BodyDrops)
+  uses Panic
+{
+  for flag in planned.flags {
+    mut locals.push(mir.LocalInfo(
+      kind: mir.LocalKind.Temporary, local_type: types.Type.Primitive(language.Primitive.Bool),
+      origin: locals[flag.local].origin, holding: mir.Holding.Value,
+    ))
+  }
+}
+
+internal fn write_drops(body: own mir.GraphBody, planned: mir.BodyDrops, unwritten: Set[UInt64]) -> mir.GraphBody
+  uses Panic
+{
+  var writer = GraphWriter.create(body)
+  let first_writes = find_first_writes(body, planned)
+  let (parameters, locals: written_locals, blocks) = own body
+  var next: UInt64 = 0
+  var block: UInt64 = 0
+  for basic in own blocks {
+    let (region, statements, terminator, terminator_origin, ..) = own basic
+    writer.region = region
+    writer.current = mir.OpenBlock.empty(block)
+    if first_writes.get(block) is Some(writes) {
+      for write in writes { mut writer.write_flag(write, terminator_origin) }
+    }
+    var step: UInt64 = 0
+    for written in own statements {
+      let point = take_point(planned, mut next, block, step)
+      if point is Some(reached) { mut writer.write_point(reached, unwritten, written.origin) }
+      let statement = match point {
+        Some((copy_source: Some(source), ..)) => move_copied(own written, source)
+        _ => own written
+      }
+      mut writer.current.emit(own statement.kind, statement.origin)
+      step += 1
+    }
+    if take_point(planned, mut next, block, step) is Some(reached) {
+      mut writer.write_point(reached, unwritten, terminator_origin)
+    }
+    if terminator is For(_) { mut writer.loop_blocks.insert(block, writer.current.index) }
+    mut writer.end_block(own terminator, next: block, terminator_origin)
+    block += 1
+  }
+  if next != planned.points.length() {
+    Panic.crash("compiler bug in the drops of a body: a drop names a point outside of its body")
+  }
+  var locals = own written_locals
+  add_flags(mut locals, planned)
+  mir.GraphBody.from_fields(own parameters, own locals, blocks: (own writer).into_blocks())
+    .unwrap_or_else(fn(message) { Panic.crash("compiler bug in MIR: ${message}") })
+}
+
+type ElaboratedBody(body: mir.GraphBody, dependencies: mir.BodyDependencies)
+
+fn elaborate_body(
+  program: core.Program, written: own mir.GraphBody, ownership: own mir.BodyOwnership,
+) -> ElaboratedBody
+  uses Panic, RunForever
+{
+  var body = own written
+  let (dependencies: recorded, drops) = own ownership
+  if recorded.locals.length() != body.locals.length() {
+    Panic.crash("compiler bug in ownership: a body has locals without dependencies")
+  }
+  let unwritten = pushed_templates.push_onto_receivers(mut body, recorded, drops)
+  if !drops.points.is_empty() { body = write_drops(own body, drops, unwritten) }
+  var dependencies = own recorded
+  for _ in drops.flags { mut dependencies.locals.push(mir.LocalDependencies(held: [], behind: [])) }
+  holdings.hold_locals(program, mut body)
+  storage_ends.place_storage_ends(mut body)
+  holdings.copy_assignable_headers(program, mut body)
+  ElaboratedBody(own body, own dependencies)
+}
+
+public fn elaborate(
+  program: core.Program, graph: own mir.Graph, ownership: own mir.GraphOwnership,
+) -> mir.CheckedGraph
+  uses Panic, RunForever
+{
+  let (root: written_root, lambdas: written_lambdas) = own graph
+  let (root: root_ownership, lambdas: lambda_ownership) = own ownership
+  if written_lambdas.length() != lambda_ownership.length() {
+    Panic.crash("compiler bug in ownership: a graph has lambdas without ownership")
+  }
+  let (body: root, dependencies: root_dependencies) = elaborate_body(program, own written_root, own root_ownership)
+  var lambdas: List[mir.LambdaBody] = List.with_capacity(written_lambdas.length())
+  var lambda_dependencies: List[mir.BodyDependencies] = List.with_capacity(written_lambdas.length())
+  var pending = own lambda_ownership
+  mut pending.reverse()
+  for lambda in own written_lambdas {
+    let (body: written, captures, function_type) = own lambda
+    let (body, dependencies) = elaborate_body(program, own written, mut pending.pop())
+    let elaborated = mir.LambdaBody.from_fields(own body, own captures, own function_type)
+    mut lambdas.push(own elaborated.unwrap_or_else(fn(message) { Panic.crash("compiler bug in MIR: ${message}") }))
+    mut lambda_dependencies.push(own dependencies)
+  }
+  mir.CheckedGraph.create(
+    mir.Graph(own root, own lambdas), mir.GraphDependencies(root: own root_dependencies, lambdas: own lambda_dependencies),
+  )
+}

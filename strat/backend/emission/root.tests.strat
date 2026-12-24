@@ -1,9 +1,14 @@
 use backend.emission.assembly
+use backend.emission.block_hotness
 use backend.emission.function_bodies
 use backend.emission.held_addresses
+use backend.emission.hot_sides
 use backend.emission.instructions
 use backend.emission.naming
+use backend.emission.origins
 use backend.emission.prices
+use backend.emission.shapes
+use backend.emission.specialization
 use backend.emission.splicing
 use backend.emission.stripping
 use backend.examples
@@ -569,7 +574,7 @@ fn point_to(memory: Memory) -> naming.Argument {
 }
 
 fn inline_body(caller: function_bodies.Body, callee: function_bodies.Body) -> function_bodies.Body {
-  splicing.inline(copy caller, candidates: [callee_symbol: callee], accepts: fn(_, _) { true })
+  splicing.inline(copy caller, whole: [callee_symbol: callee], hot_sides: [:], choose: fn(_, _) { splicing.CopyChoice.CopyWhole })
 }
 
 fn calls_callee(body: function_bodies.Body) -> Bool {
@@ -592,7 +597,7 @@ fn optimize_inlined(caller: function_bodies.Body, callee: function_bodies.Body) 
   let Ok(function) = checker.check(assembly.build_memory_ssa(own inlined)) else {
     Panic.crash("the inlined body is not well formed")
   }
-  let optimized = optimization.optimize(own function, optimization.list_passes(is_release: true), statics.Statics.empty(), least_work: [:])
+  let optimized = optimization.optimize(own function, optimization.list_canonical_passes(), statics.Statics.empty(), least_work: [:])
   copy optimized.draft()
 }
 
@@ -600,7 +605,7 @@ fn optimize_and_strip(callee: function_bodies.Body) -> function_bodies.Body
   uses Panic
 {
   let Ok(function) = checker.check(assembly.build_memory_ssa(copy callee)) else { Panic.crash("the callee is not well formed") }
-  let optimized = optimization.optimize(own function, optimization.list_passes(is_release: true), statics.Statics.empty(), least_work: [:])
+  let optimized = optimization.optimize(own function, optimization.list_canonical_passes(), statics.Statics.empty(), least_work: [:])
   stripping.strip_memory_ssa(optimized.draft()).expect("the optimized callee is stripped")
 }
 
@@ -676,7 +681,7 @@ test "a call without a chosen body remains" uses Panic {
   var writer = own entry.writer
   mut writer.return_values(call_body(mut writer, callee, [naming.Argument.Plain(entry.parameters[0])], [[]]))
   let caller = finish_body(own writer)
-  assert splicing.inline(copy caller, candidates: [callee_symbol: callee], accepts: fn(_, _) { false }) == caller
+  assert splicing.inline(copy caller, whole: [callee_symbol: callee], hot_sides: [:], choose: fn(_, _) { splicing.CopyChoice.KeepCall }) == caller
 }
 
 test "body inspection counts blocks, steps, values, and called symbols" uses Panic {
@@ -1446,19 +1451,6 @@ test "inline cost weights non-slot memory accesses, calls, allocations, and bran
   assert body.inline_cost() == Some(13)
 }
 
-test "has_calls reports whether any block contains a call step" uses Panic {
-  let callee = increment_parameter()
-  let entry = begin([word], results: [word])
-  var writer = own entry.writer
-  mut writer.return_values(call_body(mut writer, callee, [naming.Argument.Plain(entry.parameters[0])], [[]]))
-  let caller = finish_body(own writer)
-  let inlined = inline_body(caller, callee)
-
-  assert !callee.has_calls()
-  assert caller.has_calls()
-  assert !inlined.has_calls()
-}
-
 test "stripping memory SSA recovers an optimized body whose dead call and branch were removed" uses Panic, RunForever {
   let helper = increment_parameter()
   let entry = begin_callee([word], results: [word])
@@ -1477,21 +1469,19 @@ test "stripping memory SSA recovers an optimized body whose dead call and branch
   mut writer.return_values([incremented])
   let unoptimized = finish_body(own writer)
 
-  assert unoptimized.has_calls()
+  assert has_calls(unoptimized)
   assert unoptimized.block_count() == 3
 
   let Ok(checked) = checker.check(assembly.build_memory_ssa(copy unoptimized)) else {
     Panic.crash("the unoptimized body is not well formed")
   }
-  let optimized = optimization.optimize(own checked, optimization.list_passes(is_release: true), statics.Statics.empty(), least_work: [:])
+  let optimized = optimization.optimize(own checked, optimization.list_canonical_passes(), statics.Statics.empty(), least_work: [:])
   let optimized_draft = optimized.draft()
-  assert !prices.draft_has_calls(optimized_draft)
   assert !prices.draft_calls_symbol(optimized_draft, callee_symbol)
   assert optimized_draft.blocks.length() == 1
-  assert prices.draft_inline_cost(optimized_draft) == Some(1)
 
   let compact = stripping.strip_memory_ssa(optimized_draft).expect("the optimized body is stripped")
-  assert !compact.has_calls()
+  assert !has_calls(compact)
   assert compact.block_count() == 1
   assert compact.inline_cost() == Some(1)
 
@@ -1502,55 +1492,31 @@ test "stripping memory SSA recovers an optimized body whose dead call and branch
   assert evaluate(caller, compact, [41]) == [42]
 }
 
-test "inline reports constant and slot address arguments for each call site" uses Panic {
-  let callee_entry = begin_callee([word, pointer], results: [word])
-  var callee_writer = own callee_entry.writer
-  let callee_cell = parameter_memory(mut callee_writer, callee_entry.parameters, 1)
-  let loaded = mut callee_writer.load(word, callee_cell)
-  let sum = mut callee_writer.compute(
-    ssa.Operation.Binary(
-      operator: meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Add, width: scalar.Width.Bits64),
-      left: callee_entry.parameters[0],
-      right: loaded,
-    ),
-  )
-  mut callee_writer.return_values([sum])
-  let callee = finish_body(own callee_writer)
+test "a call is cold on a path that crashes, and in a loop only on its cycle" uses Panic {
+  let callee = increment_parameter()
+  let entry = begin([word, word], results: [word])
+  var writer = own entry.writer
+  let before = call_body(mut writer, callee, [naming.Argument.Plain(entry.parameters[0])], [[]])[0]
+  let loop = mut writer.start_loop([before], [word])
+  let advanced = call_body(mut writer, callee, [naming.Argument.Plain(loop.parameters[0])], [[]])[0]
+  let exits = mut writer.branch(is_below(mut writer, advanced, right: entry.parameters[1]))
+  mut writer.resume(exits.yes)
+  mut writer.repeat(loop.loop, [advanced])
+  mut writer.resume(exits.no)
+  let after = call_body(mut writer, callee, [naming.Argument.Plain(advanced)], [[]])[0]
+  let checks = mut writer.branch(is_below(mut writer, after, right: before))
+  mut writer.resume(checks.yes)
+  let _ = call_body(mut writer, callee, [naming.Argument.Plain(after)], [[]])
+  mut writer.end_unreachable()
+  mut writer.resume(checks.no)
+  mut writer.return_values([after])
 
-  let outer = begin([word, pointer], results: [word])
-  var writer = own outer.writer
-  let parameter_cell = parameter_memory(mut writer, outer.parameters, 1)
-  let slot = mut writer.reserve(ssa.Slot(bytes: 16, alignment: 8))
-  let offset_slot = mut writer.skip(slot, 8)
-  let seven = number(mut writer, 7)
-  let nine = number(mut writer, 9)
-
-  let first = call_body(mut writer, callee, [naming.Argument.Plain(outer.parameters[0]), point_to(parameter_cell)], [[]])[0]
-  let second = call_body(mut writer, callee, [naming.Argument.Plain(seven), point_to(parameter_cell)], [[]])[0]
-  let third = call_body(mut writer, callee, [naming.Argument.Plain(first), point_to(slot)], [[]])[0]
-  let fourth = call_body(mut writer, callee, [naming.Argument.Plain(nine), point_to(offset_slot)], [[]])[0]
-  let _ = second
-  let _ = third
-  mut writer.return_values([fourth])
-  let caller = finish_body(own writer)
-
-  var sites: List[splicing.CallSite] = []
-  let selectively_inlined = splicing.inline(
-    copy caller,
-    candidates: [callee_symbol: callee],
-    accepts: fn(_, site) modifies sites {
-      mut sites.push(site)
-      site.constant_arguments > 0 || site.slot_address_arguments > 0
-    },
-  )
-
-  assert sites == [
-    splicing.CallSite(constant_arguments: 0, slot_address_arguments: 0, hotness: splicing.CallHotness.Normal),
-    splicing.CallSite(constant_arguments: 1, slot_address_arguments: 0, hotness: splicing.CallHotness.Normal),
-    splicing.CallSite(constant_arguments: 0, slot_address_arguments: 1, hotness: splicing.CallHotness.Normal),
-    splicing.CallSite(constant_arguments: 1, slot_address_arguments: 1, hotness: splicing.CallHotness.Normal),
-  ]
-  assert selectively_inlined.blocks.flat_map(fn(block) { copy block.steps }).count_where(fn(step) { step is Call(..) }) == 1
+  var hotness: List[block_hotness.Hotness] = []
+  let _ = splicing.inline(finish_body(own writer), whole: [callee_symbol: callee], hot_sides: [:], choose: fn(_, reported) modifies hotness {
+    mut hotness.push(reported.hotness)
+    splicing.CopyChoice.KeepCall
+  })
+  assert hotness == [block_hotness.Hotness.Normal, block_hotness.Hotness.Loop, block_hotness.Hotness.Normal, block_hotness.Hotness.Cold]
 }
 
 test "inlining prunes sites that no step references" uses Panic {
@@ -1620,6 +1586,27 @@ fn call_checked(
 
 fn no_statics(item: symbol.Symbol, offset: UInt64) -> Option[symbol.Symbol] { None }
 
+fn list_passed(
+  body: function_bodies.Body, callee: symbol.Symbol, read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> List[List[origins.Passed]]
+  uses RunForever
+{
+  origins.trace(body, read_static).list_direct_calls(body).filter_map(fn(call) {
+    if call.callee == callee { Some(copy call.arguments) } else { None }
+  })
+}
+
+fn devirtualize(
+  body: function_bodies.Body, functions: Map[symbol.Symbol, signature.Function.Defined],
+  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> function_bodies.Body
+  uses RunForever
+{
+  var direct = copy body
+  specialization.devirtualize(mut direct, origins.trace(body, read_static), functions)
+  own direct
+}
+
 test "specialize devirtualizes an indirect call to a known function parameter" uses Panic, RunForever {
   let target_symbol = symbol.Symbol.Item(high: 40, low: 1)
   let wrapper_symbol = symbol.Symbol.Item(high: 40, low: 2)
@@ -1638,17 +1625,12 @@ test "specialize devirtualizes an indirect call to a known function parameter" u
   mut writer.return_values(results)
   let wrapper = finish_body(own writer)
 
-  let usage = wrapper.parameter_usage()
-  assert usage.calls_indirectly == [true, false]
-
   var functions: Map[symbol.Symbol, signature.Function.Defined] = [:]
   mut functions.insert(target_symbol, copy target_function)
-  let specialized = wrapper.specialize(
-    specialized_symbol,
-    [function_bodies.ParameterBinding(parameter: 0, shape: function_bodies.Shape.Static(target_symbol))],
-    functions,
-    no_statics,
+  let bound = specialization.specialize(
+    wrapper, specialized_symbol, [shapes.ParameterBinding(parameter: 0, shape: shapes.Shape.Static(target_symbol))],
   )
+  let specialized = devirtualize(bound, functions, no_statics)
   assert specialized.calls_symbol(target_symbol)
   assert !specialized.blocks.flat_map(fn(block) { copy block.steps }).any(fn(step) {
     step is Call(callee: Address(..), ..)
@@ -1660,7 +1642,6 @@ test "specialize forwards a known function parameter to recursive self-calls" us
   let comparator_symbol = symbol.Symbol.Item(high: 41, low: 1)
   let sort_symbol = symbol.Symbol.Item(high: 41, low: 2)
   let sort_spec_symbol = symbol.Symbol.Item(high: 41, low: 3)
-  let comparator_signature = examples.describe([pointer], results: [word])
   let sort_signature = examples.describe([word, pointer], results: [word])
   let sort_function = signature.Function.Defined(symbol: sort_symbol, signature: copy sort_signature)
   let sort_spec_function = signature.Function.Defined(symbol: sort_spec_symbol, signature: copy sort_signature)
@@ -1687,39 +1668,20 @@ test "specialize forwards a known function parameter to recursive self-calls" us
   mut writer.return_values(recursive)
   let sort_body = finish_body(own writer)
 
-  let usage = sort_body.parameter_usage()
-  assert usage.calls_indirectly == [false, false]
-  assert usage.forwards.any(fn(forward) {
-    forward.parameter == 1 && forward.callee == sort_symbol && forward.argument == 1
-  })
+  assert list_passed(sort_body, sort_symbol, no_statics) == [[origins.Passed.Received(0), origins.Passed.Received(1)]]
 
-  var functions: Map[symbol.Symbol, signature.Function.Defined] = [:]
-  mut functions.insert(
-    comparator_symbol,
-    signature.Function.Defined(symbol: comparator_symbol, signature: own comparator_signature),
+  let comparator = shapes.Shape.Static(comparator_symbol)
+  var specialized = specialization.specialize(
+    sort_body, sort_spec_symbol, [shapes.ParameterBinding(parameter: 1, shape: copy comparator)],
   )
-  var specialized = sort_body.specialize(
-    sort_spec_symbol,
-    [function_bodies.ParameterBinding(parameter: 1, shape: function_bodies.Shape.Static(comparator_symbol))],
-    functions,
-    no_statics,
-  )
-  var rewrites: Map[symbol.Symbol, List[function_bodies.SpecializationTarget]] = [:]
-  mut rewrites.insert(
-    sort_symbol,
-    [
-      function_bodies.SpecializationTarget(
-        bindings: [function_bodies.ParameterBinding(parameter: 1, shape: function_bodies.Shape.Static(comparator_symbol))],
-        function: own sort_spec_function,
-      ),
-    ],
-  )
-  assert mut specialized.rewrite_calls(rewrites, no_statics)
+  assert list_passed(specialized, sort_symbol, no_statics)
+    == [[origins.Passed.Received(0), origins.Passed.Known(own comparator)]]
+  specialization.retarget_calls(mut specialized, [Some(own sort_spec_function)])
   assert specialized.calls_symbol(sort_spec_symbol)
   assert checker.check(assembly.build_memory_ssa(own specialized)) is Ok(_)
 }
 
-test "specialize resolves a function value stored in a local slot" uses Panic, RunForever {
+test "a function stored in a local slot is known where it is loaded" uses Panic, RunForever {
   let target_symbol = symbol.Symbol.Item(high: 42, low: 1)
   let caller_symbol = symbol.Symbol.Item(high: 42, low: 2)
   let callee_sym = symbol.Symbol.Item(high: 42, low: 3)
@@ -1741,15 +1703,7 @@ test "specialize resolves a function value stored in a local slot" uses Panic, R
   mut writer.return_values(results)
   let caller = finish_body(own writer)
 
-  var useful: Map[symbol.Symbol, List[Bool]] = [:]
-  mut useful.insert(callee_sym, [true])
-  let sites = caller.find_specialization_sites(useful, no_statics)
-  assert sites == [
-    function_bodies.SpecializationSite(
-      callee: callee_sym,
-      bindings: [function_bodies.ParameterBinding(parameter: 0, shape: function_bodies.Shape.Static(target_symbol))],
-    ),
-  ]
+  assert list_passed(caller, callee_sym, no_statics) == [[origins.Passed.Known(shapes.Shape.Static(target_symbol))]]
 }
 
 test "devirtualize leaves dynamic function values as indirect calls" uses Panic, RunForever {
@@ -1770,20 +1724,19 @@ test "devirtualize leaves dynamic function values as indirect calls" uses Panic,
     results: [[]],
   )
   mut writer.return_values(results)
-  var wrapper = finish_body(own writer)
+  let wrapper = finish_body(own writer)
 
   var functions: Map[symbol.Symbol, signature.Function.Defined] = [:]
   mut functions.insert(
     target_symbol,
     signature.Function.Defined(symbol: target_symbol, signature: own target_signature),
   )
-  assert !(mut wrapper.devirtualize(functions, no_statics))
-  assert wrapper.blocks.flat_map(fn(block) { copy block.steps }).any(fn(step) {
+  assert devirtualize(wrapper, functions, no_statics).blocks.flat_map(fn(block) { copy block.steps }).any(fn(step) {
     step is Call(callee: Address(..), ..)
   })
 }
 
-test "find_specialization_sites ignores a slot whose address escapes to a call" uses Panic, RunForever {
+test "a slot whose address escapes to a call holds no known function" uses Panic, RunForever {
   let target_symbol = symbol.Symbol.Item(high: 44, low: 1)
   let mutator_symbol = symbol.Symbol.Item(high: 44, low: 2)
   let caller_symbol = symbol.Symbol.Item(high: 44, low: 3)
@@ -1811,12 +1764,10 @@ test "find_specialization_sites ignores a slot whose address escapes to a call" 
   mut writer.return_values(results)
   let caller = finish_body(own writer)
 
-  var useful: Map[symbol.Symbol, List[Bool]] = [:]
-  mut useful.insert(callee_symbol_id, [true])
-  assert caller.find_specialization_sites(useful, no_statics).is_empty()
+  assert list_passed(caller, callee_symbol_id, no_statics) == [[origins.Passed.Computed]]
 }
 
-test "parameter_usage forwards a function parameter copied between closure slots" uses Panic, RunForever {
+test "a parameter copied between closure slots is still that parameter where it is loaded" uses Panic, RunForever {
   let sort_symbol = symbol.Symbol.Item(high: 45, low: 1)
   let merge_symbol = symbol.Symbol.Item(high: 45, low: 2)
   let callee_signature = examples.describe([pointer, pointer], results: [word])
@@ -1841,14 +1792,10 @@ test "parameter_usage forwards a function parameter copied between closure slots
   mut writer.return_values(results)
   let sort_body = finish_body(own writer)
 
-  let usage = sort_body.parameter_usage()
-  assert usage.calls_indirectly == [false, false]
-  assert usage.forwards.any(fn(forward) {
-    forward.parameter == 0 && forward.callee == merge_symbol && forward.argument == 0
-  })
+  assert list_passed(sort_body, merge_symbol, no_statics) == [[origins.Passed.Received(0), origins.Passed.Computed]]
 }
 
-test "find_specialization_sites propagates a symbol across slot copy" uses Panic, RunForever {
+test "a function copied between slots is known where it is loaded" uses Panic, RunForever {
   let target_symbol = symbol.Symbol.Item(high: 46, low: 1)
   let caller_symbol = symbol.Symbol.Item(high: 46, low: 2)
   let callee_symbol_id = symbol.Symbol.Item(high: 46, low: 3)
@@ -1872,17 +1819,11 @@ test "find_specialization_sites propagates a symbol across slot copy" uses Panic
   mut writer.return_values(results)
   let caller = finish_body(own writer)
 
-  var useful: Map[symbol.Symbol, List[Bool]] = [:]
-  mut useful.insert(callee_symbol_id, [true])
-  assert caller.find_specialization_sites(useful, no_statics) == [
-    function_bodies.SpecializationSite(
-      callee: callee_symbol_id,
-      bindings: [function_bodies.ParameterBinding(parameter: 0, shape: function_bodies.Shape.Static(target_symbol))],
-    ),
-  ]
+  assert list_passed(caller, callee_symbol_id, no_statics)
+    == [[origins.Passed.Known(shapes.Shape.Static(target_symbol))]]
 }
 
-test "find_specialization_sites ignores a slot overwritten by an unknown copy" uses Panic, RunForever {
+test "a slot overwritten by an unknown copy holds no known function" uses Panic, RunForever {
   let target_symbol = symbol.Symbol.Item(high: 47, low: 1)
   let caller_symbol = symbol.Symbol.Item(high: 47, low: 2)
   let callee_symbol_id = symbol.Symbol.Item(high: 47, low: 3)
@@ -1906,12 +1847,10 @@ test "find_specialization_sites ignores a slot overwritten by an unknown copy" u
   mut writer.return_values(results)
   let caller = finish_body(own writer)
 
-  var useful: Map[symbol.Symbol, List[Bool]] = [:]
-  mut useful.insert(callee_symbol_id, [true])
-  assert caller.find_specialization_sites(useful, no_statics).is_empty()
+  assert list_passed(caller, callee_symbol_id, no_statics) == [[origins.Passed.Computed]]
 }
 
-test "find_specialization_sites ignores a slot overwritten by a partial copy" uses Panic, RunForever {
+test "a slot overwritten by a partial copy holds no known function" uses Panic, RunForever {
   let target_symbol = symbol.Symbol.Item(high: 48, low: 1)
   let caller_symbol = symbol.Symbol.Item(high: 48, low: 2)
   let callee_symbol_id = symbol.Symbol.Item(high: 48, low: 3)
@@ -1936,9 +1875,7 @@ test "find_specialization_sites ignores a slot overwritten by a partial copy" us
   mut writer.return_values(results)
   let caller = finish_body(own writer)
 
-  var useful: Map[symbol.Symbol, List[Bool]] = [:]
-  mut useful.insert(callee_symbol_id, [true])
-  assert caller.find_specialization_sites(useful, no_statics).is_empty()
+  assert list_passed(caller, callee_symbol_id, no_statics) == [[origins.Passed.Computed]]
 }
 
 test "the frame of a draft holds the slots that its values address" uses Panic {
@@ -1959,7 +1896,7 @@ test "a promoted slot takes no space in the frame" uses Panic, RunForever {
   mut writer.store(slot, entry.parameters[0])
   mut writer.return_values([mut writer.load(word, slot)])
   let Ok(checked) = checker.check(accept(own writer)) else { Panic.crash("the draft is not well formed") }
-  let optimized = optimization.optimize(own checked, optimization.list_passes(is_release: true), statics.Statics.empty(), least_work: [:])
+  let optimized = optimization.optimize(own checked, optimization.list_canonical_passes(), statics.Statics.empty(), least_work: [:])
   assert prices.draft_frame_bytes(optimized.draft()) == Some(0)
 }
 
@@ -1977,15 +1914,15 @@ test "a store at an unknown offset into a slot hides the function that the slot 
   mut writer.return_values(call_checked(
     mut writer, instructions.Callee.Address(address: loaded, signature: copy target_signature), [], results: [[]],
   ))
-  var body = finish_body(own writer)
-  assert !(mut body.devirtualize([first: signature.Function.Defined(symbol: first, signature: own target_signature)], no_statics))
+  let body = finish_body(own writer)
+  assert devirtualize(body, [first: signature.Function.Defined(symbol: first, signature: own target_signature)], no_statics) == body
 }
 
 fn strip_optimized(writer: own Writer) -> function_bodies.Body
   uses Panic
 {
   let Ok(checked) = checker.check(accept(own writer)) else { Panic.crash("the draft is not well formed") }
-  let optimized = optimization.optimize(own checked, optimization.list_passes(is_release: true), statics.Statics.empty(), least_work: [:])
+  let optimized = optimization.optimize(own checked, optimization.list_canonical_passes(), statics.Statics.empty(), least_work: [:])
   stripping.strip_memory_ssa(optimized.draft()).expect("the optimized body is stripped")
 }
 
@@ -2013,20 +1950,6 @@ test "a stripped body knows the memory that an argument of a call points to" use
   assert find_call_referents(strip_optimized(own writer)) == [ssa.Referent.Start(parameter_place(0))]
 }
 
-test "a stripped tail call is a call whose results are returned" uses Panic {
-  let callee = increment_parameter()
-  let entry = begin([word], results: [word])
-  var writer = own entry.writer
-  mut writer.return_values(call_body(mut writer, callee, [naming.Argument.Plain(entry.parameters[0])], [[]]))
-  let Ok(checked) = checker.check(accept(own writer)) else { Panic.crash("the draft is not well formed") }
-  let optimized = optimization.optimize(own checked, optimization.list_passes(is_release: true), statics.Statics.empty(), least_work: [:])
-  assert optimized.draft().blocks[0].terminator is TailCall(..)
-  let body = stripping.strip_memory_ssa(optimized.draft()).expect("the optimized body is stripped")
-  let Call(results, ..) = body.blocks[0].steps[0] else { Panic.crash("the call is missing") }
-  let Return(values) = body.blocks[0].ending else { Panic.crash("the body does not return") }
-  assert calls_callee(body) && values == [results[0].value]
-}
-
 test "a stripped call of the allocator is an allocation" uses Panic {
   let allocator = signature.allocate_buffer()
   let entry = begin([], results: [pointer])
@@ -2038,7 +1961,7 @@ test "a stripped call of the allocator is an allocation" uses Panic {
   mut writer.return_values(allocated)
   let stripped = strip_optimized(own writer)
   assert stripped.blocks.any(fn(block) { block.steps.any(fn(step) { step is Allocate(..) }) })
-  assert !stripped.has_calls()
+  assert !has_calls(stripped)
 }
 
 test "a slot whose address reaches a call through memory holds no known function" uses Panic, RunForever {
@@ -2061,10 +1984,11 @@ test "a slot whose address reaches a call through memory holds no known function
   mut writer.return_values(call_checked(
     mut writer, instructions.Callee.Address(address: loaded, signature: copy target_signature), [], results: [[]],
   ))
-  var body = finish_body(own writer)
-  assert !(mut body.devirtualize(
-    [target: signature.Function.Defined(symbol: target, signature: own target_signature)], no_statics,
-  ))
+  let body = finish_body(own writer)
+  let direct = devirtualize(
+    body, [target: signature.Function.Defined(symbol: target, signature: own target_signature)], no_statics,
+  )
+  assert direct == body
 }
 
 type RecordCall(body: function_bodies.Body, method: signature.Function.Defined, table: symbol.Symbol)
@@ -2090,17 +2014,19 @@ fn call_through_record(reserve: fn(mut Writer, ssa.Slot) -> Memory) -> RecordCal
 }
 
 test "a method loaded from the table of a constant record is called directly" uses Panic, RunForever {
-  var (body, method, table) = own call_through_record(fn(writer, slot) { mut writer.reserve_constant(slot) })
-  assert mut body.devirtualize([copy method.symbol: copy method], fn(item, offset) {
+  let (body, method, table) = own call_through_record(fn(writer, slot) { mut writer.reserve_constant(slot) })
+  let direct = devirtualize(body, [copy method.symbol: copy method], fn(item, offset) {
     if item == table && offset == 16 { Some(method.symbol) } else { None }
   })
+  assert direct.calls_symbol(method.symbol)
 }
 
 test "a method loaded from the table of a changeable record is called indirectly" uses Panic, RunForever {
-  var (body, method, table) = own call_through_record(fn(writer, slot) { mut writer.reserve(slot) })
-  assert !(mut body.devirtualize([copy method.symbol: copy method], fn(item, offset) {
+  let (body, method, table) = own call_through_record(fn(writer, slot) { mut writer.reserve(slot) })
+  let unchanged = devirtualize(body, [copy method.symbol: copy method], fn(item, offset) {
     if item == table && offset == 16 { Some(method.symbol) } else { None }
-  }))
+  })
+  assert !unchanged.calls_symbol(method.symbol)
 }
 
 test "a function that is specialized for a record calls its method and passes on the records it captures" uses Panic, RunForever {
@@ -2120,22 +2046,20 @@ test "a function that is specialized for a record calls its method and passes on
     mut writer, instructions.Callee.Address(address: code, signature: copy method.signature),
     [naming.Argument.Plain(captured)], results: [[]],
   ))
-  let captured_shape = function_bodies.Shape.Record([None, Some(function_bodies.Shape.Static(inner_table))])
-  let shape = function_bodies.Shape.Record([None, Some(function_bodies.Shape.Static(table)), Some(copy captured_shape)])
+  let captured_shape = shapes.Shape.Record([None, Some(shapes.Shape.Static(inner_table))])
+  let shape = shapes.Shape.Record([None, Some(shapes.Shape.Static(table)), Some(copy captured_shape)])
   let read_table = fn(item: symbol.Symbol, offset: UInt64) {
     if item == table && offset == 0 { Some(method.symbol) } else { None }
   }
-  let specialized = (finish_body(own writer)).specialize(
-    symbol.Symbol.Item(high: 48, low: 5), [function_bodies.ParameterBinding(parameter: 0, own shape)],
-    [copy method.symbol: copy method], read_table,
+  let bound = specialization.specialize(
+    finish_body(own writer), symbol.Symbol.Item(high: 48, low: 5), [shapes.ParameterBinding(parameter: 0, own shape)],
   )
+  let specialized = devirtualize(bound, [copy method.symbol: copy method], read_table)
   assert specialized.calls_symbol(method.symbol)
-  assert specialized.find_specialization_sites([copy method.symbol: [true]], read_table) == [
-    function_bodies.SpecializationSite(callee: method.symbol, bindings: [function_bodies.ParameterBinding(parameter: 0, shape: own captured_shape)]),
-  ]
+  assert list_passed(specialized, method.symbol, read_table) == [[origins.Passed.Known(own captured_shape)]]
 }
 
-fn fill_constant(change: fn(mut Writer, Memory)) -> Result[function_bodies.Body, EmissionError] uses Panic {
+fn fill_constant(change: (fn(mut Writer, Memory) uses Panic)) -> Result[function_bodies.Body, EmissionError] uses Panic {
   let entry = begin([word], results: [])
   var writer = own entry.writer
   let record = mut writer.reserve_constant(ssa.Slot(bytes: 16, alignment: 8))
@@ -2170,10 +2094,7 @@ test "a call that may write a constant slot is rejected" uses Panic {
     symbol: symbol.Symbol.Item(high: 49, low: 1), signature: own described,
   ))
   assert fill_constant(fn(writer, record) {
-    let _ = mut writer.call(
-      copy callee, [naming.Argument.Pointing(value: record.address(), referents: [naming.Referent.Start(record.place())])],
-      results: [], origin: None,
-    )
+    let _ = call_checked(mut writer, copy callee, [point_to(record)], results: [])
   }) == Err(EmissionError.ChangedConstant(ssa.SlotId(0)))
 }
 
@@ -2199,7 +2120,7 @@ test "a store through a parameter that the signature does not change is rejected
   assert own writer.finish() == Err(EmissionError.UndeclaredChange(0))
 }
 
-fn sum_through_record(uses_record: fn(mut Writer, Memory)) -> function_bodies.Body uses Panic {
+fn sum_through_record(uses_record: (fn(mut Writer, Memory) uses Panic)) -> function_bodies.Body uses Panic {
   let entry = begin([word], results: [word])
   var writer = own entry.writer
   let total = mut writer.reserve(ssa.Slot(bytes: 8, alignment: 8))
@@ -2224,7 +2145,7 @@ fn optimize_resolved(body: own function_bodies.Body) -> checker.Function uses Pa
   let Ok(checked) = checker.check(assembly.build_memory_ssa(held_addresses.resolve(own body))) else {
     Panic.crash("the resolved body is not well formed")
   }
-  optimization.optimize(own checked, optimization.list_passes(is_release: true), statics.Statics.empty(), least_work: [:])
+  optimization.optimize(own checked, optimization.list_canonical_passes(), statics.Statics.empty(), least_work: [:])
 }
 
 test "a slot whose address only a constant record holds leaves the frame" uses Panic, RunForever {
@@ -2240,11 +2161,7 @@ test "a constant record that a call receives stays in the frame, and its words a
   mut described.add_effect(signature.Effect(place: own external, access: signature.Access.Write))
   let reading = signature.Function.Defined(symbol: symbol.Symbol.Item(high: 51, low: 1), signature: own described)
   let optimized = optimize_resolved(sum_through_record(uses_record: fn(writer, record) {
-    let _ = mut writer.call(
-      instructions.Callee.Declared(copy reading),
-      [naming.Argument.Pointing(value: record.address(), referents: [naming.Referent.Start(record.place())])],
-      results: [], origin: None,
-    )
+    let _ = call_checked(mut writer, instructions.Callee.Declared(copy reading), [point_to(record)], results: [])
   }))
   let draft = optimized.draft()
   assert prices.draft_frame_bytes(draft) == Some(24)
@@ -2297,9 +2214,11 @@ test "a loaded address that a block parameter merges with another keeps its load
   var described = examples.describe([pointer], results: [])
   mut described.add_effect(signature.Effect(place: own reached, access: signature.Access.Read))
   let reading = signature.Function.Defined(symbol: symbol.Symbol.Item(high: 51, low: 1), signature: own described)
-  let _ = mut writer.call(
-    instructions.Callee.Declared(own reading), [naming.Argument.Pointing(value: merged[0], referents: [naming.Referent.Start(passed)])],
-    results: [], origin: None,
+  let _ = call_checked(
+    mut writer,
+    instructions.Callee.Declared(own reading),
+    [naming.Argument.Pointing(value: merged[0], referents: [naming.Referent.Start(passed)])],
+    results: [],
   )
   mut writer.return_values([])
   let draft = assembly.build_memory_ssa(held_addresses.resolve(finish_body(own writer)))
@@ -2330,20 +2249,7 @@ test "a borrower that a store at an unknown offset changes keeps its loads" uses
     == Ok([2])
 }
 
-test "a stripped tail call keeps the origin of the call" uses Panic {
-  let origin = ssa.Origin(sites: callee_symbol, index: 7)
-  let entry = begin([word], results: [word])
-  var writer = own entry.writer
-  let called = instructions.Callee.Declared(copy increment_parameter().function())
-  let arguments = [naming.Argument.Plain(entry.parameters[0])]
-  if !instructions.accepts(called, arguments, result_count: 1) { Panic.crash("the arguments do not match the callee") }
-  mut writer.return_values(mut writer.call(own called, own arguments, results: [[]], origin: Some(origin)))
-  let body = strip_optimized(own writer)
-  let Call(site, ..) = body.blocks[0].steps[0] else { Panic.crash("the call is missing") }
-  assert body.names.header.trace(site) == [origin]
-}
-
-test "every block between a loop's header and its farthest latch is hot" {
+test "every block on a cycle of a loop with two latches is in the loop" uses Panic {
   let condition = ssa.ValueId(0)
   let blocks = [
     instructions.Block(parameters: [], steps: [], ending: instructions.Ending.Jump(target: ssa.BlockId(1), arguments: [])),
@@ -2352,7 +2258,84 @@ test "every block between a loop's header and its farthest latch is hot" {
     instructions.Block(parameters: [], steps: [], ending: instructions.Ending.Jump(target: ssa.BlockId(1), arguments: [])),
     instructions.Block(parameters: [], steps: [], ending: instructions.Ending.Return([])),
   ]
-  assert splicing.compute_block_hotness(blocks) == [
-    splicing.CallHotness.Normal, splicing.CallHotness.Loop, splicing.CallHotness.Loop, splicing.CallHotness.Loop, splicing.CallHotness.Normal,
+  assert block_hotness.classify_blocks(increment_parameter().names, blocks) == [
+    block_hotness.Hotness.Normal, block_hotness.Hotness.Loop, block_hotness.Hotness.Loop, block_hotness.Hotness.Loop, block_hotness.Hotness.Normal,
   ]
+}
+
+fn has_calls(body: function_bodies.Body) -> Bool {
+  body.blocks.any(fn(block) { block.steps.any(fn(step) { step is Call(..) }) })
+}
+
+fn write_with_cold_side(is_impure: Bool) -> function_bodies.Body
+  uses Panic
+{
+  let entry = begin_callee([pointer, word], results: [])
+  var writer = own entry.writer
+  let cell = parameter_memory(mut writer, entry.parameters, 0)
+  let length = mut writer.load(word, cell)
+  if is_impure { mut writer.store(cell, number(mut writer, 5)) }
+  let arms = mut writer.branch(is_below(mut writer, length, right: entry.parameters[1]))
+  mut writer.resume(arms.no)
+  let sum = increment(mut writer, mut writer.load(word, cell))
+  mut writer.store(cell, sum)
+  mut writer.end_unreachable()
+  mut writer.resume(arms.yes)
+  mut writer.store(cell, increment(mut writer, length))
+  mut writer.return_values([])
+  finish_body(own writer)
+}
+
+test "the hot side of a function calls the function where its cold side began" uses Panic, RunForever {
+  let hot_side = hot_sides.keep(write_with_cold_side(is_impure: false)).expect("the function has a cold side")
+  assert hot_side.list_called() == [callee_symbol]
+  assert hot_side.function().symbol != callee_symbol
+  assert checker.check(assembly.build_memory_ssa(own hot_side)) is Ok(_)
+}
+
+test "a function that writes memory before its cold side has no hot side to copy" uses Panic, RunForever {
+  assert hot_sides.keep(write_with_cold_side(is_impure: true)) is None
+}
+
+test "the call that a copied hot side makes of its function names the site of the copied call" uses Panic, RunForever {
+  let callee = write_with_cold_side(is_impure: false)
+  let hot_side = hot_sides.keep(callee).expect("the function has a cold side")
+  let entry = begin([pointer, word], results: [])
+  var writer = own entry.writer
+  let cell = parameter_memory(mut writer, entry.parameters, 0)
+  let _ = call_body(mut writer, callee, [point_to(cell), naming.Argument.Plain(entry.parameters[1])], [])
+  mut writer.return_values([])
+  let inlined = splicing.inline(
+    finish_body(own writer), whole: [:], hot_sides: [callee_symbol: hot_side], choose: fn(_, _) { splicing.CopyChoice.CopyHotSide },
+  )
+  let origins = inlined.blocks.flat_map(fn(block) {
+    block.steps.filter_map(fn(step) {
+      if step is Call(site, ..) && inlined.names.header.knows_site(site) { Some(inlined.names.header.trace(site)) } else { None }
+    })
+  })
+  assert origins == [[call_origin]]
+}
+
+test "a constant in a slot is unknown after a call that receives an element at a computed index" uses Panic, RunForever {
+  let changing = signature.Function.Defined(symbol: symbol.Symbol.Item(high: 41, low: 1), signature: takes_pointers(1, [
+    examples.effect_on(parameter: 0, path: [], signature.Access.Write),
+  ]))
+  for changes_element in [false, true] {
+    let entry = begin([word], results: [])
+    var writer = own entry.writer
+    let row = mut writer.reserve(ssa.Slot(bytes: 16, alignment: 8))
+    mut writer.store(row, number(mut writer, 5))
+    if changes_element {
+      let address = mut writer.compute(
+        ssa.Operation.ElementAddress(base: row.address(), index: entry.parameters[0], stride: 8, offset: 0),
+      )
+      let element = naming.Argument.Pointing(value: address, referents: [naming.Referent.Inside(row.place())])
+      let _ = call_checked(mut writer, instructions.Callee.Declared(copy changing), [own element], results: [])
+    }
+    let first = mut writer.load(word, row)
+    let _ = call_body(mut writer, increment_parameter(), [naming.Argument.Plain(first)], [[]])
+    mut writer.return_values([])
+    let passed = list_passed(finish_body(own writer), callee_symbol, no_statics)
+    assert (passed == [[origins.Passed.Computed]]) == changes_element
+  }
 }

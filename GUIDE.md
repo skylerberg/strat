@@ -1351,7 +1351,9 @@ fixtures = []
   reference test dependencies or declarations in `.tests.strat` files.
 - **Projects and external paths:** a parent `strat.toml` with `[project]`
   builds all child packages together and can configure `[test] time_limit = 10`
-  and `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`). Use
+  and `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`). On an
+  older CPU the loader refuses the program with
+  `CPU ISA level is lower than required`; build it with a lower level. Use
   `[paths]` in the project manifest to include packages outside the project
   directory (such as `lexer = "../toolchain/lexer"`).
 - **Dependency cycles:** packages may depend on each other (each still lists

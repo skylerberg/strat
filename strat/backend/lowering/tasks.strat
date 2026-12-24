@@ -1,6 +1,5 @@
 use backend.emission
 use backend.expansion
-use backend.lowering.buffers
 use backend.lowering.callees as callees_module
 use backend.lowering.calls
 use backend.lowering.capabilities as capabilities_module
@@ -21,16 +20,16 @@ use core.identity
 use core.types
 use mir.mir
 use mir.signature as callable
+use mir.task_accesses
 use standard_library.well_known
 
 internal type Work(
-  task: mir.Task, entry: UInt64, owned: List[UInt64], captured: List[Captured], flags: List[UInt64],
-  loop_block: Option[UInt64],
+  task: mir.Task, entry: UInt64, owned: List[UInt64], captured: List[Captured], loop_block: Option[UInt64],
 )
 
 internal type Entered(task: mir.Task, group: ssa.ValueId)
 
-internal type Received(group: ssa.ValueId, records: List[capabilities_module.Record], flags: Map[UInt64, values.Location])
+internal type Received(group: ssa.ValueId, records: List[capabilities_module.Record])
 
 let word_type: scalar.IntegerType = scalar.IntegerType(
   signedness: scalar.Signedness.Unsigned, width: scalar.Width.Bits64,
@@ -51,118 +50,10 @@ internal fn find_work_type(definitions: core.Program) -> types.FunctionType
   own work
 }
 
-fn add_place(place: mir.Place, accessed: mut Set[UInt64]) {
-  if place.root is Local(local) { mut accessed.insert(local) }
-}
-
-fn add_dropped(action: mir.DropAction, accessed: mut Set[UInt64])
-  decreases action
-{
-  match action {
-    Whole(place, ..) | VariantStorage(place, ..) => add_place(place, mut accessed)
-    Conditional(actions, ..) => for inner in actions { add_dropped(inner, mut accessed) }
-    Sum(place, variants, ..) => {
-      add_place(place, mut accessed)
-      for variant in variants { for inner in variant.actions { add_dropped(inner, mut accessed) } }
-    }
-  }
-}
-
-fn add_block(basic: mir.BasicBlock, accessed: mut Set[UInt64]) {
-  basic.visit_accessed_places(fn(place) modifies accessed { add_place(place, mut accessed) })
-  for statement in basic.statements {
-    if statement.kind is Basic(Assign(value: Lambda(captures, ..), ..)) {
-      for capture in captures { add_place(capture.place, mut accessed) }
-    }
-  }
-  match basic.terminator {
-    Cancel(winner, returned, ..) => {
-      mut accessed.insert(winner)
-      if returned is Some(sent) { mut accessed.insert(sent.local) }
-    }
-    Fork(resumption: Some(resumed), ..) => mut accessed.insert(resumed.winner)
-    For(head) => {
-      mut accessed.insert(head.part)
-      if head.resumption() is Some(resumed) { mut accessed.insert(resumed.winner) }
-    }
-    _ => {}
-  }
-}
-
-fn list_accessed(body: mir.GraphBody, drops: mir.BodyDrops, includes: fn(UInt64) -> Bool) -> Set[UInt64] {
-  var accessed: Set[UInt64] = []
-  for index, basic in body.blocks.enumerate() {
-    if includes(index) { add_block(basic, mut accessed) }
-  }
-  for point in drops.points {
-    if !includes(point.block) { continue }
-    for action in point.actions { add_dropped(action, mut accessed) }
-    if point.copy_source is Some(place) && place.root is Local(local) { mut accessed.insert(local) }
-  }
-  own accessed
-}
-
-fn list_task_regions(body: mir.GraphBody) -> List[mir.RegionId] {
-  var regions: List[mir.RegionId] = []
-  for basic in body.blocks {
-    match basic.terminator {
-      For(head) if !(head.loop.schedule is Sequential) => mut regions.push(copy head.body)
-      Fork(branches, ..) => mut regions.append_items(branches)
-      _ => {}
-    }
-  }
-  own regions
-}
-
-internal fn list_shared(body: mir.GraphBody, drops: mir.BodyDrops, candidates: Set[UInt64]) -> Set[UInt64]
-  uses Panic
-{
-  var shared: Set[UInt64] = []
-  let task_regions = list_task_regions(body)
-  if task_regions.is_empty() || candidates.is_empty() { return own shared }
-  let regions = body.region_tree()
-  for region in task_regions {
-    let members = Set.from_elements(regions.list_blocks(region))
-    let inside = list_accessed(body, drops, fn(index) { members.contains(index) })
-    let outside = list_accessed(body, drops, fn(index) { !members.contains(index) })
-    for local in inside {
-      if candidates.contains(local) && outside.contains(local) { mut shared.insert(local) }
-    }
-  }
-  own shared
-}
-
-internal fn list_escaping(body: mir.GraphBody, drops: mir.BodyDrops, bound: Set[UInt64]) -> Set[UInt64]
-  uses Panic
-{
-  var escaping: Set[UInt64] = []
-  let task_regions = list_task_regions(body)
-  if task_regions.is_empty() || bound.is_empty() { return own escaping }
-  let regions = body.region_tree()
-  for region in task_regions {
-    let members = Set.from_elements(regions.list_blocks(region))
-    let outside = list_accessed(body, drops, fn(index) { !members.contains(index) })
-    for index in regions.list_blocks(region) {
-      for statement in body.blocks[index].statements {
-        let defined = match statement.kind {
-          Basic(Bind(local, ..)) => Some(local)
-          Basic(Assign(target, ..)) => target.whole_local()
-          _ => None
-        }
-        if defined is Some(local) && bound.contains(local) && outside.contains(local) {
-          mut escaping.insert(local)
-        }
-      }
-    }
-  }
-  own escaping
-}
-
 type Captured(local: UInt64, is_alias: Bool)
 
 internal fn plan(
   locals: places.Locals,
-  drops: mir.BodyDrops,
   entry_locals: List[UInt64],
   entries: List[(mir.Task, mir.RegionId)],
   loop_block: Option[UInt64],
@@ -175,12 +66,10 @@ internal fn plan(
     None => None
   }
   entries.map(fn((task, region)) {
-    let members = Set.from_elements(regions.list_blocks(region))
-    let accessed = list_accessed(locals.body, drops, fn(index) { members.contains(index) })
-    let outside = list_accessed(locals.body, drops, fn(index) { !members.contains(index) })
+    let (inside, outside, ..) = task_accesses.TaskAccesses.of_region(locals.body, regions, region)
     var owned: List[UInt64] = []
     var captured: List[UInt64] = []
-    for local in accessed {
+    for local in inside {
       let is_iterated = iterated == Some(local)
       let is_private = !outside.contains(local) && !entry_locals.contains(local)
       if is_iterated || is_private || !locals.bindings.contains(local) {
@@ -191,12 +80,8 @@ internal fn plan(
     }
     mut owned.sort()
     mut captured.sort()
-    var flags: List[UInt64] = []
-    for flag, local in drops.flagged_locals.enumerate() {
-      if captured.contains(local) { mut flags.push(flag) }
-    }
     let received = captured.map(fn(local) { Captured(local, is_alias: locals.bindings.get(local) is Some(Through(_))) })
-    Work(task: copy task, entry: region.entry, own owned, captured: own received, own flags, loop_block)
+    Work(task: copy task, entry: region.entry, own owned, captured: own received, loop_block)
   })
 }
 
@@ -205,32 +90,27 @@ fn write_work(
   output: mut places.Output,
   locals: places.Locals,
   capabilities: capabilities_module.Capabilities,
-  flags: List[values.Location],
   group: ssa.ValueId,
   work: Work,
-) -> Result[values.Component, places.LoweringError]
+) -> values.Component
   uses Panic, RunForever
 {
-  var words: List[expansion.Operand] = [buffers.hold_word(group)]
-  for record in capabilities.list_visible() { mut words.push(operands.hold_pointer(copy record.address)) }
+  var words: List[expansion.Operand] = [values.hold_word(group)]
+  for record in capabilities.list_visible() { mut words.push(values.hold_pointer(copy record.address)) }
   for captured in work.captured {
     let bytes = if captured.is_alias {
       scalar.Scalar.Pointer.bytes(scalar.PointerWidth.Bits64)
     } else {
-      places.laid_out(mut layouts.find(locals.body.locals[captured.local].local_type))?.size
+      mut layouts.find(locals.body.locals[captured.local].local_type).size
     }
     let location = locals.find_storage(captured.local)
-    mut words.push(operands.hold_pointer(values.address_of(mut output.writer, location, bytes)))
-  }
-  for flag in work.flags {
-    mut words.push(operands.hold_pointer(values.address_of(mut output.writer, flags[flag], bytes: 1)))
+    mut words.push(values.hold_pointer(values.address_of(mut output.writer, location, bytes)))
   }
   let type = types.Type.Function(find_work_type(layouts.definitions()))
-  let contents = places.laid_out(mut layouts.find(type))?
-  let target = places.TypedLocation(location: values.reserve_storage(mut output.writer, contents), own type)
+  let target = places.reserve(mut layouts, mut output.writer, own type)
   let code = task_symbol(output.function, work.entry)
-  places.write_function(mut output.writer, target.location, code, words)?
-  Ok(values.Component(value: values.Value.Stored(location: own target.location, layout: contents), is_moved: true))
+  places.write_function(mut output.writer, target.location, code, words)
+  values.Component(value: places.hold(mut layouts, own target), is_moved: true)
 }
 
 internal fn receive_environment(
@@ -239,33 +119,27 @@ internal fn receive_environment(
   visible: List[capabilities_module.Record],
   environment: values.ScalarValue,
   work: Work,
-) -> Result[Received, places.LoweringError]
+) -> Received
   uses Panic
 {
   let pointer = scalar.Scalar.Pointer
-  let group = places.accept(expansion.read_word(mut writer, environment, index: 0, meaning.word))?.value()
+  let group = expansion.read_word(mut writer, environment, index: 0, meaning.word).value()
   var next: UInt64 = 1
   var records: List[capabilities_module.Record] = []
   for record in visible {
-    let address = places.accept(expansion.read_word(mut writer, environment, index: next, pointer))?
+    let address = expansion.read_word(mut writer, environment, index: next, pointer)
     mut records.push(capabilities_module.Record(capability: record.capability, own address))
     next += 1
   }
   for captured in work.captured {
-    let address = places.accept(expansion.read_word(mut writer, environment, index: next, pointer))?
-    let location = places.accept(address.follow(mut writer))?
+    let address = expansion.read_word(mut writer, environment, index: next, pointer)
+    let location = address.follow(mut writer)
     mut locals.bindings.insert(
       captured.local, if captured.is_alias { places.Binding.Through(own location) } else { places.Binding.At(own location) },
     )
     next += 1
   }
-  var flags: Map[UInt64, values.Location] = [:]
-  for flag in work.flags {
-    let address = places.accept(expansion.read_word(mut writer, environment, index: next, pointer))?
-    mut flags.insert(flag, places.accept(address.follow(mut writer))?)
-    next += 1
-  }
-  Ok(Received(group, own records, own flags))
+  Received(group, own records)
 }
 
 internal fn receive_item(
@@ -274,25 +148,25 @@ internal fn receive_item(
   locals: places.Locals,
   head: mir.LoopHead,
   item: values.Value,
-) -> Result[Unit, places.LoweringError]
+)
   uses Panic, RunForever
 {
-  let Scalar(held, ..) = item else { Panic.crash("a task receives no item") }
-  let part = locals.locate(mut writer, head.part)?
+  let received = item.held().value()
+  let part = locals.locate(mut writer, head.part)
   let part_type = locals.body.locals[head.part].local_type
-  let contents = places.laid_out(mut layouts.find(part_type))?
+  let contents = mut layouts.find(part_type)
   let value = match head.iteration {
     Range(..) => {
       let Integer(type) = scalars.find_numeric(layouts.definitions(), part_type) else {
         Panic.crash("a loop counts through floats")
       }
-      let position = numbers.resize_integer(mut writer, held.value(), source: word_type, target: type.width)
-      values.Value.Scalar(held: values.make_number(position), type: scalar.Scalar.Integer(type.width))
+      let position = numbers.resize_integer(mut writer, received, source: word_type, target: type.width)
+      values.hold_number(position, type: scalar.Scalar.Integer(type.width))
     }
-    Pull(..) => places.accept(expansion.receive_element(layouts.layouts(), mut writer, held.value(), contents))?
+    Pull(..) => expansion.receive_element(layouts.layouts(), mut writer, received, contents)
   }
-  if value is Nothing { return Ok(Unit) }
-  places.accept(values.write_value(layouts.layouts(), mut writer, part, value, is_move: true))
+  if value is Nothing { return }
+  values.write_value(layouts.layouts(), mut writer, part, value, is_move: true)
 }
 
 fn call_group(
@@ -302,7 +176,7 @@ fn call_group(
   method: well_known.Method,
   arguments: own List[values.Component],
   origin: ssa.Origin,
-) -> Result[values.Value, places.LoweringError]
+) -> values.Value
   uses Panic, RunForever
 {
   let record = capabilities.find(capabilities_module.tasks)
@@ -313,14 +187,7 @@ fn call_group(
 }
 
 fn pass_word(value: ssa.ValueId) -> values.Component {
-  values.Component(value: buffers.hold_word(value), is_moved: false)
-}
-
-fn read_scalar(value: values.Value) -> ssa.ValueId
-  uses Panic
-{
-  let Scalar(held, ..) = value else { Panic.crash("a scheduler returns no scalar") }
-  held.value()
+  values.Component(value: values.hold_word(value), is_moved: false)
 }
 
 type Spawner(group: ssa.ValueId, work: values.Component, origin: ssa.Origin)
@@ -331,12 +198,12 @@ fn Spawner.spawn(
   output: mut places.Output,
   capabilities: capabilities_module.Capabilities,
   item: ssa.ValueId,
-) -> Result[ssa.ValueId, places.LoweringError]
+) -> ssa.ValueId
   uses Panic, RunForever
 {
   let arguments = [pass_word(self.group), copy self.work, pass_word(item)]
   let method = well_known.Method.TasksSpawn
-  Ok(read_scalar(call_group(mut layouts, mut output, capabilities, method, own arguments, self.origin)?))
+  call_group(mut layouts, mut output, capabilities, method, own arguments, self.origin).held().value()
 }
 
 fn Spawner.spawn_counted(
@@ -346,10 +213,10 @@ fn Spawner.spawn_counted(
   locals: places.Locals,
   capabilities: capabilities_module.Capabilities,
   range: mir.Iteration.Range,
-) -> Result[Unit, places.LoweringError]
+)
   uses Panic, RunForever
 {
-  let (counting, first) = iterations.read_range(mut layouts, mut output, locals, range)?
+  let (counting, first) = iterations.read_range(mut layouts, mut output, locals, range)
   let entry = mut output.writer.start_loop(first.arguments(), counting.types())
   let counter = counting.receive(entry.parameters).expect("a loop does not receive its counter")
   let arms = mut output.writer.branch(counting.has_next(mut output.writer, counter))
@@ -358,14 +225,13 @@ fn Spawner.spawn_counted(
   let item = numbers.resize_integer(
     mut output.writer, counter.position, source: position, target: scalar.Width.Bits64,
   )
-  let continued = mut output.writer.branch(self.spawn(mut layouts, mut output, capabilities, item)?)
+  let continued = mut output.writer.branch(self.spawn(mut layouts, mut output, capabilities, item))
   mut output.writer.resume(continued.yes)
   let next = counting.advance(mut output.writer, counter)
   mut output.writer.repeat(entry.loop, next.arguments())
   let _ = mut output.writer.join(
     [emission.Arrival(point: arms.no, arguments: []), emission.Arrival(point: continued.no, arguments: [])], types: [],
   )
-  Ok(Unit)
 }
 
 fn Spawner.spawn_pulled(
@@ -377,37 +243,36 @@ fn Spawner.spawn_pulled(
   capabilities: capabilities_module.Capabilities,
   part: UInt64,
   pull: mir.Iteration.Pull,
-) -> Result[Unit, places.LoweringError]
+)
   uses Panic, RunForever
 {
   let part_type = locals.body.locals[part].local_type
-  let contents = places.laid_out(mut layouts.find(part_type))?
+  let contents = mut layouts.find(part_type)
   let entry = mut output.writer.start_loop([], types: [])
   let next_origin = mut output.enter(pull.next_origin)
   let pulled = calls.pull(
     mut layouts, mut callees, mut output, locals, capabilities, pull.next, pull.cursor, next_origin,
-  )?
-  let arms = iterations.select_pulled(mut layouts, mut output.writer, pulled)?
-  mut output.writer.resume(arms.element)
-  let element = iterations.locate_element(mut layouts, mut output.writer, pulled)?
-  let value = values.Component(
-    value: operands.read_as(mut layouts, mut output, element, part_type)?, is_moved: true,
   )
-  let item = places.accept(expansion.box_element(
+  let arms = iterations.select_pulled(mut layouts, mut output.writer, pulled)
+  mut output.writer.resume(arms.element)
+  let element = iterations.locate_element(mut layouts, mut output.writer, pulled)
+  let value = values.Component(
+    value: operands.read_as(mut layouts, mut output, element, part_type), is_moved: true,
+  )
+  let item = expansion.box_element(
     layouts.layouts(), mut output.writer, value, contents, self.origin,
-  ))?
-  let continued = mut output.writer.branch(self.spawn(mut layouts, mut output, capabilities, item)?)
+  )
+  let continued = mut output.writer.branch(self.spawn(mut layouts, mut output, capabilities, item))
   mut output.writer.resume(continued.yes)
   mut output.writer.repeat(entry.loop, [])
   mut output.writer.resume(continued.no)
-  if places.accept(expansion.open_box(mut output.writer, item, contents))? is Some(box) {
-    let rejected = places.TypedLocation(location: places.accept(box.follow(mut output.writer))?, type: copy part_type)
-    structures.drop_located(mut layouts, mut output, rejected)?
-    places.accept(expansion.free_box(mut output.writer, box, contents))?
+  if expansion.open_box(mut output.writer, item, contents) is Some(box) {
+    let rejected = places.TypedLocation(location: box.follow(mut output.writer), type: copy part_type)
+    structures.drop_located(mut layouts, mut output, rejected)
+    expansion.free_box(mut output.writer, box, contents)
   }
   let stopped = output.writer.leave([])
   let _ = mut output.writer.join([emission.Arrival(point: arms.exhausted, arguments: []), own stopped], types: [])
-  Ok(Unit)
 }
 
 internal fn run_group(
@@ -416,33 +281,31 @@ internal fn run_group(
   output: mut places.Output,
   locals: places.Locals,
   capabilities: capabilities_module.Capabilities,
-  flags: List[values.Location],
   works: List[Work],
   origin: ssa.Origin,
-) -> Result[Unit, places.LoweringError]
+)
   uses Panic, RunForever
 {
-  let opened = call_group(mut layouts, mut output, capabilities, well_known.Method.TasksOpen, [], origin)?
-  let group = read_scalar(opened)
+  let opened = call_group(mut layouts, mut output, capabilities, well_known.Method.TasksOpen, [], origin)
+  let group = opened.held().value()
   for planned in works {
-    let work = write_work(mut layouts, mut output, locals, capabilities, flags, group, planned)?
+    let work = write_work(mut layouts, mut output, locals, capabilities, group, planned)
     let spawner = Spawner(group, own work, origin)
     match planned.loop_block {
       None => {
         let item = numbers.make_constant(mut output.writer, meaning.word, bits: 0)
-        let _ = spawner.spawn(mut layouts, mut output, capabilities, item)?
+        let _ = spawner.spawn(mut layouts, mut output, capabilities, item)
       }
       Some(block) => match mir.read_loop_head(locals.body, block).iteration {
-        Range as range => spawner.spawn_counted(mut layouts, mut output, locals, capabilities, range)?
+        Range as range => spawner.spawn_counted(mut layouts, mut output, locals, capabilities, range)
         Pull as pull => {
           let part = mir.read_loop_head(locals.body, block).part
-          spawner.spawn_pulled(mut layouts, mut callees, mut output, locals, capabilities, part, pull)?
+          spawner.spawn_pulled(mut layouts, mut callees, mut output, locals, capabilities, part, pull)
         }
       }
     }
   }
-  let _ = call_group(mut layouts, mut output, capabilities, well_known.Method.TasksJoin, [pass_word(group)], origin)?
-  Ok(Unit)
+  let _ = call_group(mut layouts, mut output, capabilities, well_known.Method.TasksJoin, [pass_word(group)], origin)
 }
 
 internal fn Entered.cancel(
@@ -453,32 +316,31 @@ internal fn Entered.cancel(
   capabilities: capabilities_module.Capabilities,
   cancellation: mir.Terminator.Cancel,
   origin: ssa.Origin,
-) -> Result[Unit, places.LoweringError]
+)
   uses Panic, RunForever
 {
   let (winner, number, returned, ..) = cancellation
   let method = well_known.Method.TasksCancel
-  let is_winner = read_scalar(call_group(
+  let is_winner = call_group(
     mut layouts, mut output, capabilities, method, [pass_word(self.group)], origin,
-  )?)
+  ).held().value()
   let arms = mut output.writer.branch(is_winner)
   mut output.writer.resume(arms.yes)
   let type = scalars.find_numeric(layouts.definitions(), locals.body.locals[winner].local_type).scalar()
   let chosen = numbers.make_constant(mut output.writer, type, bits: number)
-  let exit = locals.locate(mut output.writer, winner)?
-  places.accept(exit.store(mut output.writer, type, values.make_number(chosen)))?
+  let exit = locals.locate(mut output.writer, winner)
+  exit.store(mut output.writer, type, values.make_number(chosen))
   if returned is Some(sent) {
     let slot = places.TypedLocation(
-      location: locals.locate(mut output.writer, sent.local)?, type: copy locals.body.locals[sent.local].local_type,
+      location: locals.locate(mut output.writer, sent.local), type: copy locals.body.locals[sent.local].local_type,
     )
-    operands.write_operand(mut layouts, mut output, locals, sent.value, slot)?
+    operands.write_operand(mut layouts, mut output, locals, sent.value, slot)
   }
   let won = output.writer.leave([])
   mut output.writer.resume(arms.no)
   if returned is Some(sent) && sent.value is Use(consumption: MayMove, ..) {
-    let rejected = operands.locate_operand(mut layouts, mut output, locals, sent.value)?
-    structures.drop_located(mut layouts, mut output, rejected)?
+    let rejected = operands.locate_operand(mut layouts, mut output, locals, sent.value)
+    structures.drop_located(mut layouts, mut output, rejected)
   }
   let _ = mut output.writer.join([own won, output.writer.leave([])], types: [])
-  Ok(Unit)
 }
