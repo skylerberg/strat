@@ -5,15 +5,153 @@ use mir.callee
 use mir.mir
 use specialization
 use support.language
+use type_properties
 
 public type ViewedParameter(position: UInt64, carried_only: Bool)
+
+public type ReturnedRange(path: List[mir.PathPart], sequence: types.Type)
 
 public type Signature(
   parameters: List[types.ParameterType],
   output: types.Type,
   uses: types.CapabilitySet,
   views: Option[List[ViewedParameter]],
+  ranges: List[ReturnedRange],
 )
+
+type Searched = Lists | ListsAndParameters | EverySequence
+
+type RangeSearch(
+  program: view core.Program, instance: view List[types.Argument], searched: Searched, ranges: List[ReturnedRange], is_bounded: Bool,
+)
+
+fn Searched.includes(self, borrowed: types.Type) -> Bool {
+  match self {
+    Lists => type_properties.known_type(borrowed) is Some(List)
+    ListsAndParameters => type_properties.may_be_slice(borrowed)
+    EverySequence => type_properties.may_be_slice(borrowed) || type_properties.known_type(borrowed) is Some(String)
+  }
+}
+
+fn RangeSearch.visit_fields(
+  mut self, fields: List[core.Field], path: List[mir.PathPart], enclosing: List[types.Type],
+  select: fn(types.FieldIndex) -> mir.PathPart,
+)
+  uses Panic, RunForever
+{
+  for index, field in fields.enumerate() {
+    if field.is_proof { continue }
+    var part = copy path
+    mut part.push(select(types.FieldIndex(index)))
+    mut self.visit(field.type, part, enclosing)
+  }
+}
+
+fn RangeSearch.visit(mut self, type: types.Type, path: List[mir.PathPart], enclosing: List[types.Type])
+  uses Panic, RunForever
+{
+  match type {
+    Mut(borrowed) => if self.searched.includes(borrowed) {
+      let sequence = specialization.substitute_type(self.program, self.instance, borrowed)
+      mut self.ranges.push(ReturnedRange(path: copy path, own sequence))
+    }
+    Tuple(elements) => for index, element in elements.enumerate() {
+      var part = copy path
+      mut part.push(mir.PathPart.TupleElement(index))
+      mut self.visit(element, part, enclosing)
+    }
+    Named(applied) | Variants(applied, ..) => {
+      if !type_properties.holds_mut(fn(id) { Some(self.program.types.get(id)?.facts) }, type) { return }
+      if enclosing.contains(type) {
+        self.is_bounded = false
+        return
+      }
+      var inside = copy enclosing
+      mut inside.push(copy type)
+      let find_type = fn(id: identity.DefinitionId.Type) { type_properties.program_type_shape(self.program, id) }
+      if type_properties.find_fields(find_type, applied, None) is Some(fields) {
+        return mut self.visit_fields(fields, path, inside, fn(field) { mir.PathPart.Field(field) })
+      }
+      let Some(variants) = type_properties.find_variants(find_type, applied) else { return }
+      for index, variant in variants.enumerate() {
+        if variant.fields is Some(fields) {
+          mut self.visit_fields(fields, path, inside, fn(field) { mir.PathPart.VariantField(variant: types.VariantIndex(index), field) })
+        }
+      }
+    }
+    _ => {}
+  }
+}
+
+fn list_ranges(
+  program: core.Program, instance: List[types.Argument], parameters: List[types.ParameterType], output: types.Type,
+  views: Option[List[types.Viewed]],
+) -> List[ReturnedRange]
+  uses Panic, RunForever
+{
+  if views is Some(_) { return [] }
+  let has_callback = parameters.any(fn(parameter) {
+    type_properties.may_return_borrow(
+      fn(id) { Some(program.types.get(id)?.facts) }, types.substitute(instance, parameter.type),
+    )
+  })
+  let search = if has_callback {
+    search_ranges(program, instance: [], specialization.substitute_type(program, instance, output), Searched.ListsAndParameters)
+  } else {
+    search_ranges(program, instance, output, Searched.Lists)
+  }
+  if search.is_bounded { copy search.ranges } else { [] }
+}
+
+fn search_ranges(
+  program: view core.Program, instance: view List[types.Argument], type: types.Type, searched: Searched,
+) -> RangeSearch
+  views program, instance
+  uses Panic, RunForever
+{
+  var search = RangeSearch(program, instance, searched, ranges: [], is_bounded: true)
+  mut search.visit(type, path: [], enclosing: [])
+  search
+}
+
+public fn list_held_ranges(program: core.Program, held: types.Type) -> List[ReturnedRange]
+  uses Panic, RunForever
+{
+  (search_ranges(program, instance: [], held, Searched.Lists)).ranges.map(fn(range) { copy range })
+}
+
+public fn make_header_storage(ranges: List[ReturnedRange]) -> Option[types.ParameterType] {
+  if ranges.is_empty() { return None }
+  let type = types.Type.Tuple(ranges.map(fn(range) { types.make_view(range.sequence) }))
+  Some(types.ParameterType(mode: language.Mode.Mut, own type, is_proof: false))
+}
+
+fn Signature.lend_header_storage(own self) -> Signature {
+  var lending = own self
+  if make_header_storage(lending.ranges) is Some(storage) { mut lending.parameters.push(own storage) }
+  lending
+}
+
+public fn list_held_sequences(program: core.Program, held: types.Type) -> List[types.Type]
+  uses Panic, RunForever
+{
+  search_ranges(program, instance: [], held, Searched.EverySequence).ranges.map(fn(range) { copy range.sequence })
+}
+
+public fn find_called(program: core.Program, call: mir.Call) -> Option[Signature]
+  uses Panic, RunForever
+{
+  match call.callee.target {
+    Function(callee, instantiation) => Some(of_instance(program, specialization.Instance(definition: callee, arguments: copy instantiation)))
+    CapabilityMethod(operation, instantiation) =>
+      Some(of_instance(program, specialization.Instance(definition: operation, arguments: copy instantiation)))
+    Indirect(function) => {
+      let Function(type) = types.strip_wrappers(mir.extract_operand_type(function)) else { return None }
+      Some(of_function(program, type))
+    }
+    Operation(_) | Intrinsic(..) => None
+  }
+}
 
 fn list_viewed(views: Option[List[types.Viewed]], has_receiver: Bool) -> Option[List[ViewedParameter]]
   uses Panic
@@ -24,19 +162,27 @@ fn list_viewed(views: Option[List[types.Viewed]], has_receiver: Bool) -> Option[
   }))
 }
 
-public fn of_function(function: types.FunctionType) -> Signature
-  uses Panic
+public fn of_function(program: core.Program, function: types.FunctionType) -> Signature
+  uses Panic, RunForever
 {
-  Signature(
+  let described = Signature(
     parameters: copy function.parameters,
     output: copy function.result,
     uses: copy function.effects.uses,
     views: list_viewed(function.effects.views, has_receiver: false),
+    ranges: list_ranges(program, instance: [], function.parameters, function.result, function.effects.views),
   )
+  (own described).lend_header_storage()
 }
 
 public fn signature(program: core.Program, definition: identity.DefinitionId) -> Signature
-  uses Panic
+  uses Panic, RunForever
+{
+  (describe(program, definition, instance: [])).lend_header_storage()
+}
+
+fn describe(program: core.Program, definition: identity.DefinitionId, instance: List[types.Argument]) -> Signature
+  uses Panic, RunForever
 {
   let item = program.find(definition).expect("Missing callable definition")
   var parameters: List[types.ParameterType] = []
@@ -53,22 +199,26 @@ public fn signature(program: core.Program, definition: identity.DefinitionId) ->
         mut members.append_items(program.implementations[owner].uses.members)
         types.capability_set(members)
       } else { copy effects.uses }
-      Signature(own parameters, output: copy result, own uses, views: list_viewed(effects.views, has_receiver))
+      let views: view Option[List[types.Viewed]] = if item is ImplementationMethod(operation, ..) && effects.views is None {
+        program.operations[operation].effects.views
+      } else { effects.views }
+      let ranges = list_ranges(program, instance, parameters, result, views)
+      Signature(own parameters, output: copy result, own uses, views: list_viewed(views, has_receiver), own ranges)
     }
     TestProvider(runner, granted, uses, ..) => {
       var members = copy uses.members
       mut members.push(types.Requirement(capability: types.Capability.Parameter(granted), condition: types.Condition.Always))
       Signature(
-        parameters: [copy runner.type], output: types.Type.Primitive(language.Primitive.Unit), uses: types.capability_set(members), views: Some([]),
+        parameters: [copy runner.type], output: types.Type.Primitive(language.Primitive.Unit), uses: types.capability_set(members), views: Some([]), ranges: [],
       )
     }
     Test(uses, ..) =>
-      Signature(parameters: [], output: types.Type.Primitive(language.Primitive.Unit), uses: copy uses, views: Some([]))
+      Signature(parameters: [], output: types.Type.Primitive(language.Primitive.Unit), uses: copy uses, views: Some([]), ranges: [])
     Type(clauses: Checked(invariants: Runtime(uses, ..), ..), ..) => {
       let input_type = callee.invariant_receiver(item)
       let input = types.ParameterType(mode: language.Mode.Read, type: own input_type, is_proof: false)
       Signature(
-        parameters: [own input], output: types.Type.Primitive(language.Primitive.Bool), uses: copy uses, views: Some([]),
+        parameters: [own input], output: types.Type.Primitive(language.Primitive.Bool), uses: copy uses, views: Some([]), ranges: [],
       )
     }
     _ => Panic.crash("Expected an executable declaration")
@@ -76,17 +226,19 @@ public fn signature(program: core.Program, definition: identity.DefinitionId) ->
 }
 
 public fn of_instance(program: core.Program, instance: specialization.Instance) -> Signature
-  uses Panic
+  uses Panic, RunForever
 {
-  let written = signature(program, instance.definition)
-  Signature(
+  let written = describe(program, instance.definition, instance.arguments)
+  let instantiated = Signature(
     parameters: written.parameters.map(fn(parameter) {
       (copy parameter) with (type: specialization.substitute_type(program, instance.arguments, parameter.type))
     }),
     output: specialization.substitute_type(program, instance.arguments, written.output),
     uses: types.substitute_capabilities(instance.arguments, written.uses),
     views: copy written.views,
+    ranges: copy written.ranges,
   )
+  (own instantiated).lend_header_storage()
 }
 
 public fn find_implemented(definitions: core.Program, instance: specialization.Instance) -> Option[mir.Provision]
