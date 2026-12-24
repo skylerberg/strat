@@ -1,0 +1,146 @@
+use core.identity
+use database
+use database.graph
+use database.tables
+use kv
+
+internal fn list_unproved(package_ids: List[UInt64]) -> Result[Set[identity.StableKey], kv.Error]
+  uses kv.Read, RunForever
+{
+  let requested = Set.from_elements(copy package_ids)
+  var unproved: Set[identity.StableKey] = []
+  var stale: Set[identity.StableKey] = []
+  var rerun: Set[identity.StableKey] = []
+  for entry in tables.list_rows[tables.Listing](tables.listings, prefix: [])? {
+    let _, listing = own entry
+    let key = listing.definition_id.stable_key()
+    if requested.contains(listing.package_id) && (listing.status.needs_proof || !(listing.status.analysis is Current)) {
+      mut unproved.insert(key)
+    }
+    if listing.status.analysis is Stale { mut stale.insert(key) }
+    if listing.status.may_change_run_sites && tables.read_declaration(key)? is Some(row) && row.run_sites_hash is Some(_) {
+      mut rerun.insert(key)
+    }
+  }
+  var consumers = graph.dependents_of(stale, [graph.Kind.Body, graph.Kind.Contract])?
+  let callers = graph.reaching(stale, [graph.Kind.Reference])?
+  for key in graph.dependents_of(callers, [graph.Kind.ReferenceClosure, graph.Kind.Cost])? { mut consumers.insert(key) }
+  let runners = graph.reaching(rerun, [graph.Kind.NonAbortingRun])?
+  for key in graph.dependents_of(runners, [graph.Kind.NonAbortingClosure])? { mut consumers.insert(key) }
+  for key in consumers {
+    if tables.read_declaration(key)? is Some(row) && requested.contains(row.package_id) { mut unproved.insert(key) }
+  }
+  Ok(own unproved)
+}
+
+fn is_in(key: identity.StableKey, packages: Set[UInt64]) -> Result[Bool, kv.Error]
+  uses kv.Read
+{
+  match tables.read_declaration(key)? {
+    Some(row) => Ok(packages.contains(row.package_id))
+    None => Ok(false)
+  }
+}
+
+fn has_consumer_in(
+  target: identity.StableKey,
+  kinds: List[graph.Kind],
+  packages: Set[UInt64],
+  excluded: Set[identity.StableKey],
+) -> Result[Bool, kv.Error]
+  uses kv.Read
+{
+  for kind in kinds {
+    for source in graph.list_dependents(target, kind)? {
+      if !excluded.contains(source) && is_in(source, packages)? { return Ok(true) }
+    }
+  }
+  Ok(false)
+}
+
+fn list_required_packages(seeds: Set[UInt64]) -> Result[Set[UInt64], kv.Error]
+  uses kv.Read, RunForever
+{
+  var reached = copy seeds
+  var unvisited: List[UInt64] = seeds.map(fn(id) { id })
+  while mut unvisited.try_pop() is Some(id) {
+    let Some(package) = tables.read_row[tables.PackageRow](tables.packages, key: tables.package_key(id))? else { continue }
+    for required in package.dependencies.keys() {
+      if mut reached.insert_new(required) { mut unvisited.push(required) }
+    }
+  }
+  Ok(own reached)
+}
+
+internal fn list_pending_analysis(
+  active: List[UInt64],
+  checked: List[UInt64],
+  implicit_roots: List[identity.DefinitionId],
+) -> Result[database.PendingAnalysis, kv.Error]
+  uses kv.Read, RunForever
+{
+  let active_packages = Set.from_elements(copy active)
+  let checked_packages = Set.from_elements(copy checked)
+  let external_packages = active_packages.difference(checked_packages)
+  let listings = tables.list_packages(active)?.filter(fn(listing) {
+    !(listing.status.analysis is Current) || listing.status.failed_ownership
+  })
+  var stale: Set[identity.StableKey] = []
+  for listing in listings {
+    if listing.status.analysis is Stale { mut stale.insert(listing.definition_id.stable_key()) }
+  }
+  var pending = graph.reaching_within(stale, [graph.Kind.Evaluation], includes: fn(key) { is_in(key, active_packages) })?
+  for listing in listings {
+    let key = listing.definition_id.stable_key()
+    if listing.status.failed_ownership {
+      mut pending.insert(key)
+    } else if listing.status.analysis is Unbuilt && (checked_packages.contains(listing.package_id)
+      || has_consumer_in(key, [graph.Kind.Reference, graph.Kind.Cost], active_packages, excluded: [])?)
+    {
+      mut pending.insert(key)
+    }
+  }
+  var checked_ids: List[identity.DefinitionId] = []
+  var external_ids: Set[identity.DefinitionId] = []
+  var external_keys: Set[identity.StableKey] = []
+  var required: Set[UInt64] = []
+  for key in pending {
+    let Some(row) = tables.read_declaration(key)? else { continue }
+    mut required.insert(row.package_id)
+    if checked_packages.contains(row.package_id) {
+      mut checked_ids.push(row.definition_id)
+    } else {
+      mut external_ids.insert(row.definition_id)
+      mut external_keys.insert(key)
+    }
+  }
+  let consumers = graph.reaching_within(
+    external_keys, [graph.Kind.BodyReference, graph.Kind.Reference], includes: fn(key) { is_in(key, external_packages) },
+  )?
+  var roots: List[identity.DefinitionId] = []
+  for key in consumers {
+    let kinds = [graph.Kind.BodyReference, graph.Kind.Reference, graph.Kind.Cost]
+    if has_consumer_in(key, kinds, checked_packages, excluded: pending)? && tables.read_declaration(key)? is Some(row) {
+      mut roots.push(row.definition_id)
+    }
+  }
+  let implicit = Set.from_elements(copy implicit_roots)
+  for listing in listings {
+    if listing.status.analysis is Unbuilt && implicit.contains(listing.definition_id)
+      && external_packages.contains(listing.package_id)
+    {
+      mut required.insert(listing.package_id)
+    }
+  }
+  let required_packages = list_required_packages(required)?
+  for listing in listings {
+    if listing.status.analysis is Unbuilt && external_packages.contains(listing.package_id)
+      && required_packages.contains(listing.package_id) && !pending.contains(listing.definition_id.stable_key())
+    {
+      mut external_ids.insert(listing.definition_id)
+    }
+  }
+  mut checked_ids.sort()
+  mut roots.sort()
+  Ok(database.PendingAnalysis(checked: own checked_ids, external: own external_ids, own roots))
+}

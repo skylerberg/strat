@@ -2,11 +2,11 @@ use core
 use core.identity
 use database
 use declarations.names
+use kv
 use packages.project
 use pipeline
 use pipeline.frontend_database
 use standard.binary
-use standard.sqlite
 use support.path
 use type_checker
 use type_checker.grants
@@ -68,7 +68,7 @@ fn check_errors(
         }
       }
       Blocked(_) => continue
-      MissingInput => return pipeline.Failure.Store(database.corrupt_row_error("Incomplete inputs for ${prepared.declaration_table.show(id)}"))
+      MissingInput => return pipeline.Failure.Store(database.corrupt("Incomplete inputs for ${prepared.declaration_table.show(id)}"))
     }
   }
   pipeline.Failure.Rejected(
@@ -77,16 +77,14 @@ fn check_errors(
   )
 }
 
-type Selection(query: mut sqlite.Query, failure: mut Option[sqlite.Error])
+type Selection(failure: mut Option[kv.Error])
 
 impl capability type_checker.CoreInput for Selection
-  uses RunForever
+  uses kv.Read
 {
-  fn read(mut self, key: identity.StableKey) -> Result[Option[core.Definition], Unit]
-    uses RunForever
-  {
+  fn read(mut self, key: identity.StableKey) -> Result[Option[core.Definition], Unit] {
     if self.failure is Some(_) { return Err(Unit) }
-    match database.read_input(mut self.query, key) {
+    match database.read_input(key) {
       Ok(Some(row)) => match workspace.decode_definition(row.definition_id, row.blob) {
         Ok(definition) => return Ok(Some(own definition))
         Err(error) => self.failure = Some(own error)
@@ -101,10 +99,9 @@ impl capability type_checker.CoreInput for Selection
 fn required_members(
   prepared: mut frontend_database.Prepared,
   resolutions: mut resolve.ResolutionTable,
-  query: mut sqlite.Query,
   pending: Set[identity.StableKey],
-) -> Result[Set[identity.DefinitionId], sqlite.Error]
-  uses Panic, RunForever
+) -> Result[Set[identity.DefinitionId], kv.Error]
+  uses kv.Read, Panic, RunForever
 {
   var owners: Set[identity.DefinitionId] = []
   var capabilities: Set[identity.DefinitionId.Capability] = []
@@ -138,12 +135,12 @@ fn required_members(
   var members: Set[identity.DefinitionId] = []
   for module in test_modules {
     let file = identity.module_file_id(module, is_test: false)
-    for provider in database.read_test_providers(mut query, file)? {
+    for provider in database.read_test_providers(prepared.session.package_ids[module.package], file)? {
       if !pending.contains(provider.stable_key()) { mut members.insert(provider) }
     }
   }
   for capability in capabilities {
-    for operation in database.read_operations(mut query, capability)? {
+    for operation in database.read_operations(capability)? {
       if !pending.contains(operation.stable_key()) { mut members.insert(operation) }
     }
   }
@@ -168,15 +165,14 @@ fn required_members(
 fn infer(
   prepared: mut frontend_database.Prepared,
   resolutions: mut resolve.ResolutionTable,
-  query: mut sqlite.Query,
-) -> Result[Result[type_checker.CheckedBatch, List[resolve.ResolveFailure]], sqlite.Error]
-  uses Panic, RunForever
+) -> Result[Result[type_checker.CheckedBatch, List[resolve.ResolveFailure]], kv.Error]
+  uses kv.Read, Panic, RunForever
 {
   var inputs = type_checker.Inputs.empty()
   let pending = Set.from_elements(prepared.pending.map(fn(id) { id.stable_key() }))
-  let members = required_members(mut prepared, mut resolutions, mut query, pending)?
-  var failure: Option[sqlite.Error] = None
-  provide type_checker.CoreInput from Selection(query: mut query, failure: mut failure) {
+  let members = required_members(mut prepared, mut resolutions, pending)?
+  var failure: Option[kv.Error] = None
+  provide type_checker.CoreInput from Selection(failure: mut failure) {
     for key in resolutions.input_keys() {
       if pending.contains(key) || workspace.is_intrinsic(key) { continue }
       if mut inputs.load(key) is Err(_) { break }
@@ -188,20 +184,20 @@ fn infer(
   if failure is Some(error) { return Err(copy error) }
   for member in members {
     if inputs.program.find(member) is None {
-      return Err(database.corrupt_row_error("Missing member ${member.stable_key().to_string()}"))
+      return Err(database.corrupt("Missing member ${member.stable_key().to_string()}"))
     }
   }
   match mut resolutions.bind_inputs(
     prepared.pending, prepared.declaration_table, prepared.package_graph, inputs.program, inputs.selected,
   ) {
-    Err(MissingInput(key)) => return Err(database.corrupt_row_error("Missing selected input ${key.to_string()}"))
+    Err(MissingInput(key)) => return Err(database.corrupt("Missing selected input ${key.to_string()}"))
     Err(Rejected(errors)) => {
       mut prepared.declaration_table.name_inputs(inputs.program)
       return Ok(Err(own errors))
     }
     Ok(_) => {}
   }
-  let checked = provide type_checker.CoreInput from Selection(query: mut query, failure: mut failure) {
+  let checked = provide type_checker.CoreInput from Selection(failure: mut failure) {
     type_checker.check_batch(
       prepared.pending, prepared.declaration_table, prepared.file_table, resolutions, mut inputs,
     )
@@ -241,20 +237,19 @@ fn publish(
   prepared: frontend_database.Prepared,
   program: core.Program,
   selections: Map[identity.DefinitionId, type_checker.Selections],
-) -> Result[Unit, sqlite.Error]
+) -> Result[Unit, kv.Error]
   uses Panic, RunForever
 {
   var writes: List[database.CoreWrite] = List.with_capacity(prepared.pending.length())
   for id in prepared.pending {
     let Some(definition) = program.find(id) else {
-      return Err(database.corrupt_row_error("No checked definition for ${id.stable_key().to_string()}"))
+      return Err(database.corrupt("No checked definition for ${id.stable_key().to_string()}"))
     }
-    let module, _ = definition.source()
     let selected = selections[id]
     let encoded = binary.encode(definition)
     let interface_hash = signature_hash(definition, encoded)
     mut writes.push(database.CoreWrite(
-      package_id: prepared.session.package_ids[module.package], definition_id: id,
+      definition_id: id,
       definition: own encoded, own interface_hash,
       container: match definition {
         Operation(owner, ..) => Some(owner)
@@ -281,13 +276,13 @@ public fn analyze(
   all_packages: List[project.Package],
   target_packages: List[path.Package],
   store: mut database.Store,
-  database_context: pipeline.DatabaseContext,
+  prebuilt_packages: Set[path.Package],
   report_progress: (fn(workspace.Progress) uses generic Granted),
 ) -> Result[Analysis, pipeline.Failure]
   uses Panic, RunForever, generic Granted
 {
   var prepared = frontend_database.prepare_and_sync_frontend(
-    all_packages, target_packages, mut store, database_context, report_progress,
+    all_packages, target_packages, mut store, prebuilt_packages, report_progress,
   )?
   var resolutions = resolve.ResolutionTable.empty()
   var definitions = core.Program.empty()
@@ -301,9 +296,8 @@ public fn analyze(
     report_progress(workspace.Progress.Step(
       activity: "checking definitions", completed: 0, total: prepared.pending.length(), stored: None,
     ))
-    let packages = copy prepared.session.active_package_ids
-    let checked = match mut store.infer(packages, fn(query) modifies resolutions, prepared {
-      infer(mut prepared, mut resolutions, mut query)
+    let checked = match mut store.infer(fn() modifies resolutions, prepared {
+      infer(mut prepared, mut resolutions)
     }) {
       Err(error) => return Err(pipeline.Failure.Store(own error))
       Ok(Err(errors)) => return Err(resolution_errors(prepared, errors))

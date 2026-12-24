@@ -1,19 +1,16 @@
 # Compiler dependencies
 
-Each compiler pass defines its input relations. A row identifies the
-package and definition that consume an input, the input role and the
-target definition or lookup key. The database resolves package versions
-through the active package graph.
+Each compiler pass defines its input relations. An entry identifies the
+definition that consumes an input, the input role and the target definition.
+The database of a workspace holds one version of each package, so the key of a
+definition identifies it.
 
-Each declaration references its set of inputs in `dependency_edge`.
-A package fork shares each set until either declaration changes its inputs.
-The `declaration_dependency` view looks up inputs by consumer. The
-`reverse_dependency` view looks up consumers by target and restricts
-them to the selected packages.
+The `dependencies` table of the [database](database/tables.strat) maps each
+definition to its inputs, and the `dependents` table maps each target and role
+to its consumers. `graph.replace_dependencies` writes both in one transaction.
 
-Only the database assigns integer tags.
-The write types in [store.strat](database/store.strat) restrict which
-relations each producer can publish. The binary codec encodes values.
+The write types in [the root of the database](database/root.strat) restrict
+which relations each producer can publish. The binary codec encodes values.
 Changing the order of fields or adding a source location to a payload
 cannot introduce a dependency.
 
@@ -103,45 +100,10 @@ affects those costs even when the signature stays equal. Missing run
 information requires conservative invalidation. Evaluation still depends
 on the executable body in all these cases.
 
-A change can affect several paths through a recursive group. The recursive
-query visits each package and definition at most once per change kind
-(body, cost, or both). The database groups consumers by declaration.
+A change can affect several paths through a recursive group. The traversal
+visits each definition at most once per change kind (body or cost).
 Only body changes invalidate lowered artifacts, including when a proof
 also depends on a changed contract.
-
-## Changed definitions
-
-A backend that keeps a compiled program asks the database for the changes since
-its last build. `advance_code_baseline` returns the changed definitions, the
-changed interfaces, the relocated definitions and a new baseline. A baseline holds the revision of the
-database and the package rows that the build used. Each program has its own
-baseline, so a check between two builds hides no change.
-
-Triggers in the [schema](database/schema.strat) stamp a definition with the next
-revision, whichever statement writes it. They cover every way in which its code
-can change:
-
-- An edit or a changed input marks its analysis stale.
-- A write replaces its Core or analysis result.
-- A changed body discards the lowered items that depend on it. The statement
-  marks the definition, and a trigger discards the items.
-
-The third case makes the changed definitions a superset of those whose lowered
-items the database discards. A definition can be stamped although its result
-stays equal, and a consumer compares its own inputs.
-
-A write that replaces the interface hash of a definition also stamps its
-interface. The hash covers the signature or the fields, and the derived type
-facts. The users of a changed interface are themselves changed definitions. An
-instance of a generic function can also read the interface of a type argument,
-which no edge of the function names, so a backend selects such instances by the
-changed interfaces.
-
-An edited file relocates each of its definitions. The deletion of a definition
-leaves a record with its revision. When a package uses another row than the
-baseline, the query compares the results of the two rows and adds the
-definitions whose execution depends on a difference. The changes are unknown
-once the row of the baseline is pruned.
 
 ## Boundaries
 
@@ -154,6 +116,5 @@ had no such edge.
 The compiler lowers Core to MIR for ownership, evaluation, proofs and code
 generation. Run sites approximate changes to call topology.
 Proof preparation and executable body loading still expand
-frontiers with database access. Package linking still issues queries per
-package. Local SQL cost bounds therefore do not establish a bound for a
-whole command. Publication currently uses individual batch transactions.
+frontiers with database access. Each pass publishes its results in one
+transaction.

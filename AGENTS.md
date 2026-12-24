@@ -175,7 +175,7 @@ the tools.
   such as the obligation of a call of an intrinsic, is a unit test of the pass
   that enforces it, as in `strat/prover/lowering/intrinsics.tests.strat`.
 - **A test of a stored result is a database test of `pipeline`.** Each
-  integration test clears its worker's local workspace in the shared database
+  integration test clears its worker's database of every package but `standard`
   before checking, so it cannot compare two runs. A test of a result that is
   computed again after an edit is in the database tests of `pipeline`,
   such as `codegen_database.tests.strat`.
@@ -274,47 +274,37 @@ another SDK is reused.
 
 ## The code database
 
-`strat` keeps its results in one SQLite database for each user, in
+`strat` keeps the results of each workspace in a database of its own. A
+workspace is a project's root, checked by one version of the compiler with one
+standard library. Its directory is under `workspaces/` in
 `~/Library/Application Support/strat/` on macOS, and in `strat/` under
-`$XDG_DATA_HOME`, else under `~/.local/share`, on Linux. The file is named
-after the schema, `code-<digest>.sqlite`, so a change to the schema starts
-a new database. `STRAT_DATABASE` names another file. Every checkout and
-worktree shares the database.
+`$XDG_DATA_HOME`, else under `~/.local/share`, on Linux. `STRAT_DATABASE` names
+another directory to hold the workspaces.
 
-The database stores the results of each package in a row of one of two
-kinds:
+The directory of a workspace holds `workspace`, which describes it, and
+`code.db`. The database holds one version of each package, keyed by the hash of
+each definition's path, and an edit changes it in place. The check of an edit
+invalidates only the declarations that depend on the edit.
 
-| Row | Keyed by | Reused by |
-|---|---|---|
-| Shared | The compiler version, the package's source, the rows of its dependencies, and whether a check of the source or an import of the release's archive stored it | Every project whose package has that content |
-| Local | The compiler version, the project's root, and the package's name | Its project, which edits it in place |
+A new workspace starts from a clone of the workspace that shares the most files
+with it. Without such a workspace, it starts from a clone of `standard.db`,
+which a release installs beside the standard library, and else it starts empty.
+A clone shares its blocks with its source on a file system that supports
+copy-on-write, such as APFS, so a new worktree reuses the results of its
+siblings without copying them. No two workspaces share a lock.
 
-A local row becomes shared when a second project checks the same content.
-When a project edits a package that it has no local row for, `strat` forks
-the stored row of the package that shares the most files with the new
-source and was checked against the same versions of its dependencies. The
-check then invalidates only the declarations that depend on the edit. A new
-worktree therefore reuses the main checkout's results for the packages that
-it edits and for their dependents. A package that shares no file with any
-stored row of its name, such as an edited one-file package, starts from
-scratch, and so does every package that depends on it.
+Each command removes the workspaces that no command used for 30 days, and those
+whose root or compiler has been gone for an hour.
 
 The compiler version is the path, size, and modification time of the
 `strat` executable, or `STRAT_COMPILER_VERSION` when it is set. An upgraded
-compiler starts every package from scratch.
+compiler starts every workspace from `standard.db`.
 
-`STRAT_QUERY_LOG` names a file, relative to the working directory, to which
-`strat` appends a line for each statement that it runs against the code
-database after opening it:
-
-```text
-duration=153042ns rows=12 sql="SELECT def_id, text_hash FROM declaration WHERE package_id = ?1 ORDER BY def_id ASC"
-```
-
-The duration runs from the statement's first step to the end of its run,
-and `rows` counts the rows that the run returned. A script of several
-statements is one line. Without the variable, a statement costs one more
-branch, and the compiler reads no clock and writes no line.
+`strat/database` defines the tables over the interface of `strat/kv`. A
+transaction changes every table or none. `STRAT_KV_BACKEND` selects the store:
+`lmdb`, the default, or `cow`, the B+tree of `strat/kv`. The two have different
+file formats, so a prebuilt `standard.db` opens only with the store that wrote
+it.
 
 You do not need to use a fresh database unless you are debugging a database
 related issue. Always making a fresh database is just wasting system resources.

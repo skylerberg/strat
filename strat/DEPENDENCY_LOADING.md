@@ -1,8 +1,7 @@
 # Loading dependencies for incremental compilation
 
-The rebuild targets one inference query per pending batch. The budget,
+Inference reads its inputs in one snapshot per pending batch. The budget,
 selection rules and failure semantics below constrain the implementation.
-The SQLite mechanism for general inference remains open.
 
 ## Goal
 
@@ -163,22 +162,20 @@ target and verify that the consumer stays valid.
 
 ## Query budget
 
-Inference runs as one query for the entire pending batch. Resolution
-produces symbolic paths and stable keys. The query starts with the known
-inputs. Intermediate typing results select further indexed rows in the
-same statement. The Strat evaluator owns the typing rules. SQLite supplies
-the complete definition for a key or establishes absence in the active
-snapshot. Pending declarations shadow their stored versions.
+Inference runs in one snapshot for the entire pending batch. Resolution
+produces symbolic paths and stable keys. Inference starts with the known
+inputs, and intermediate typing results select further keys, each read by an
+indexed lookup in the same snapshot. The Strat evaluator owns the typing
+rules. The database supplies the complete definition for a key or establishes
+its absence. Pending declarations shadow their stored versions.
 
-The database enforces `cost calls(statements.Inference) <= 1`. This
-capability runs only the indexed Core query. Its callback can use
-`Panic` and `RunForever`. Keeping this operation separate lets ordinary
-`statements.Sql` providers keep their narrower effects. Count all dependency reads for signatures, invariants
-and bodies. An empty batch executes no inference statement.
+`Store.infer` opens the snapshot. Its callback can read the database and use
+`Panic` and `RunForever`, and its type grants neither writes nor another
+snapshot. An empty batch opens no snapshot.
 
-No scheduler, retries or per-definition query allowance. A chain of
-member selections has the same budget as a single call. Review the query
-plan and measure rows and bytes decoded to detect scans and overfetching.
+No scheduler, retries or per-definition allowance. A chain of member
+selections reads the snapshot that a single call reads. Count the lookups and
+the bytes decoded to detect overfetching.
 Publish complete Core once after inference. No resolution table, signature
 or partial definition survives the check as another frontend result.
 
@@ -197,9 +194,6 @@ The receiver of `baz` is the result of that join. The solver can identify `k` in
 of the chain. Its expected type may depend on the first branch. It applies the branch typing rule once,
 then uses the inferred receiver to look up `baz`. Core construction reuses
 the inferred types, substitutions and selected definitions.
-
-A single invocation of a Strat solver with repeated indexed SQL reads
-would exceed the statement budget.
 
 ### Which constraints can syntax determine?
 
@@ -356,29 +350,6 @@ The enclosing function can combine those parameters in its `uses`
 clause, as [heap operations](../standard/collections.strat) do with
 `Compare` and `Swap`.
 
-### What one SQLite statement can do
-
-An in-memory SQLite experiment evaluated both conditional examples below
-with a subsequent method call. A recursive CTE carried an instruction
-position and a stack of types. Two application-defined functions computed
-the next lookup key and evaluated one instruction with the returned row.
-The query plan used an indexed lookup. A left join preserved the computation
-when a lookup failed. An incompatible pair and a missing method both
-remained errors in the model.
-
-A direct attempt to join two recursive references failed.
-[SQLite permits one reference to the recursive table per recursive SELECT](https://www.sqlite.org/lang_with.html).
-Carrying both operands in one row lets the evaluator combine them.
-This still requires a lookup for each dependent call.
-
-The prototype used Python callbacks and nominal type names. It did not
-decode Core or implement Strat inference. The compiler stores a complete
-definition in a blob. Its SQLite bindings would need a way to invoke the
-Strat evaluator. Copying a growing stack into every row can cost quadratic
-time. Before adopting this approach, compare it with the same ordered
-rules using prepared indexed lookups. Include the cost of passing state
-across the SQLite boundary and decoding each distinct definition.
-
 ## A concrete call chain
 
 Suppose an edit adds `foo().baz().bar()`. Name resolution identifies
@@ -392,10 +363,8 @@ knows either receiver type.
 | Select and call `bar()` | `Handle` and the name `bar` | The signature of `Handle.bar` determines the result type |
 
 For concrete nominal types with a unique method per receiver and name,
-each step determines the next lookup. An index on receiver identity and
-member name could support a recursive query if the query can also read
-each return type. The number of lookups grows with the chain even in a
-single SQL statement.
+each step determines the next lookup. The number of lookups grows with the
+chain.
 
 ### Loading each receiver type
 

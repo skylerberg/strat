@@ -48,7 +48,7 @@ fn Denoter.denote_lambda_value(
     && analysis.is_pure_function_value(function_type)
     && function_type.effects.uses.members.is_empty()
     && types.erase_views(function_type.result) != types.Type.Primitive(language.Primitive.Unit)
-    && !call_edges.block_may_return(body) && !block_has_mutation(body)
+    && !call_edges.may_exit(call_edges.Code.Block(body), includes_loop_exits: false) && !block_has_mutation(body)
   {
     var lambda_captures: List[lambdas.LambdaCapture] = []
     var premises: List[logic.Term] = []
@@ -296,52 +296,16 @@ fn match_text_constant(
   Some(logic.conjunction(mut symbols.arena, conjuncts))
 }
 
-type Destructured(value: encoding.TypedTerm, steps: List[encoding.FieldStep])
-
 fn destructure_scrutinee(
-  arena: mut logic.Arena,
-  core_definitions: core.Program,
-  pattern: core.Pattern,
-  scrutinee: encoding.TypedTerm,
-) -> Destructured
+  arena: mut logic.Arena, core_definitions: core.Program, pattern: core.Pattern, scrutinee: encoding.TypedTerm,
+) -> terms_module.Unwrapped
   uses Panic, RunForever
 {
-  var value = copy scrutinee
-  var steps: List[encoding.FieldStep] = []
   if pattern.kind is Wildcard | Bind(..) | Alternatives(_) {
-    return Destructured(own value, own steps)
+    terms_module.Unwrapped(value: copy scrutinee, steps: [])
+  } else {
+    terms_module.unwrap_value(mut arena, core_definitions, scrutinee)
   }
-  if (value.value_type is Mut(_)) {
-    let inner_type = copy types.strip_mut(value.value_type)
-    mut steps.push(
-      encoding.FieldStep(
-        variant: None,
-        owner_type: copy value.value_type,
-        field_count: 2,
-        field: encoding.mut_current_field,
-      ),
-    )
-    value = terms_module.select_projected_field(
-      mut arena,
-      base: value,
-      variant: None,
-      field: encoding.mut_current_field,
-      field_type: inner_type,
-    )
-  }
-  while type_properties.refinement_base(fn(id) { type_properties.program_type_shape(core_definitions, id) }, value.value_type) is Some(base_type) {
-    mut steps.push(
-      encoding.FieldStep(
-        variant: None,
-        owner_type: copy value.value_type,
-        field_count: 1,
-        field: types.FieldIndex(index: 0),
-      ),
-    )
-    let base_term = terms_module.refinement_value(mut arena, value)
-    value = encoding.TypedTerm(value_type: own base_type, term: base_term)
-  }
-  Destructured(own value, own steps)
 }
 
 fn declare_finite_method(
@@ -720,9 +684,8 @@ fn assume_spec_call_postconditions(
     let post_env = transition.contract_environment(
       scope, clause_source, clause_sub, function_contract.parameters,
     ).env()
-    for post in contracts_module.visible_postconditions(model, scope.home, clause_source, contract) {
-      let closed = denote_spec_expr(mut symbols, model, env: post_env, expression: post).close(mut symbols.arena)
-      mut builder.assume(closed.term)
+    for formula in contracts_module.denote_visible_postconditions(mut symbols, model, post_env, scope.home, function_contract) {
+      mut builder.assume(formula.close(mut symbols.arena).term)
     }
   }
 }
@@ -942,8 +905,9 @@ fn Denoter.match_projected_pattern(
   self,
   symbols: mut symbols_module.SymbolTable,
   builder: mut formula_module.FormulaBuilder,
-  destructured: Destructured,
-  projection: terms_module.EvaluatedProjection.Field | terms_module.EvaluatedProjection.TupleElement | terms_module.EvaluatedProjection.VariantField,
+  destructured: terms_module.Unwrapped,
+  variant: Option[types.VariantIndex],
+  field: types.FieldIndex,
   sub_pattern: core.Pattern,
   condition: mut logic.Term,
   valuation: mut store.Valuation,
@@ -952,30 +916,20 @@ fn Denoter.match_projected_pattern(
 )
   uses Panic, RunForever
 {
-  let base = destructured.value
-  let projected = terms_module.read_projection(mut symbols, self.model.core_definitions, base, projection)
+  let step = terms_module.Step.Field(
+    owner: copy destructured.value.value_type, variant, field, result: self.substitute(sub_pattern.type),
+  )
+  let selected = terms_module.select_field_step(mut symbols.arena, destructured.value.term, step)
   var nested: List[places.PatternBinding] = []
   let sub_condition = self.match_with_bindings(
-    mut symbols, mut builder, mut valuation, mut nested, mut locals, scrutinee: projected, pattern: sub_pattern,
+    mut symbols, mut builder, mut valuation, mut nested, mut locals, scrutinee: selected, pattern: sub_pattern,
   )
   condition = logic.and(mut symbols.arena, left: condition, right: sub_condition)
-  if nested.is_empty() {
-    return
-  }
-  let (variant, field): (Option[types.VariantIndex], types.FieldIndex) = match projection {
-    Field(field, ..) => (None, field)
-    VariantField(variant, field, ..) => (Some(variant), field)
-    TupleElement(index, ..) => (None, types.FieldIndex(index))
-  }
-  let owner_type = types.erase_views(base.value_type)
-  let Some(field_count) = encoding.find_field_count(
-    self.model.core_definitions, owner_type, variant,
-  ) else { Panic.crash("Prover: missing fields for a pattern") }
   for binding in mut nested {
-    var steps = copy destructured.steps
-    mut steps.push(encoding.FieldStep(variant, owner_type: copy owner_type, field_count: field_count, field: field))
-    mut steps.append(own binding.path.steps)
-    binding.path.steps = own steps
+    var path = copy destructured.steps
+    mut path.push(copy step)
+    mut path.append(own binding.path)
+    binding.path = own path
   }
   mut bindings.append(own nested)
 }
@@ -1024,8 +978,7 @@ fn Denoter.match_with_bindings(
       }
       mut valuation.bind_local(local, value_type: bound_type, term: bound_term)
       if mode is Mut || (mode is Read && (bound_type is Mut(_))) {
-        let path = encoding.ResolvedFieldPath(steps: [], leaf_type: own bound_type)
-        mut bindings.push(places.PatternBinding(local: copy local, path: own path, guard: logic.true_term(), is_proof))
+        mut bindings.push(places.PatternBinding(local: copy local, value_type: own bound_type, path: [], guard: logic.true_term(), is_proof))
       }
       logic.true_term()
     }
@@ -1042,10 +995,9 @@ fn Denoter.match_with_bindings(
       }
       var condition = tested
       for field_pattern in fields {
-        let field_type = self.substitute(field_pattern.pattern.type)
         self.match_projected_pattern(
           mut symbols, mut builder, destructured,
-          projection: terms_module.EvaluatedProjection.VariantField(variant, field: field_pattern.field, value_type: own field_type),
+          variant: Some(variant), field: field_pattern.field,
           sub_pattern: field_pattern.pattern, condition: mut condition, valuation: mut valuation, bindings: mut bindings, locals: mut locals,
         )
       }
@@ -1070,10 +1022,9 @@ fn Denoter.match_with_bindings(
     Record(fields) => {
       var condition = logic.true_term()
       for field_pattern in fields {
-        let field_type = self.substitute(field_pattern.pattern.type)
         self.match_projected_pattern(
           mut symbols, mut builder, destructured,
-          projection: terms_module.EvaluatedProjection.Field(field: field_pattern.field, value_type: own field_type),
+          variant: None, field: field_pattern.field,
           sub_pattern: field_pattern.pattern, condition: mut condition, valuation: mut valuation, bindings: mut bindings, locals: mut locals,
         )
       }
@@ -1082,10 +1033,9 @@ fn Denoter.match_with_bindings(
     Tuple(elements) => {
       var condition = logic.true_term()
       for index, element_pattern in elements.enumerate() {
-        let element_type = self.substitute(element_pattern.type)
         self.match_projected_pattern(
           mut symbols, mut builder, destructured,
-          projection: terms_module.EvaluatedProjection.TupleElement(index, value_type: own element_type),
+          variant: None, field: types.FieldIndex(index),
           sub_pattern: element_pattern, condition: mut condition, valuation: mut valuation, bindings: mut bindings, locals: mut locals,
         )
       }
@@ -1179,93 +1129,6 @@ fn Denoter.match_with_bindings(
   }
 }
 
-fn Denoter.try_denote_constant_iterable_element(
-  self,
-  symbols: mut symbols_module.SymbolTable,
-  builder: mut formula_module.FormulaBuilder,
-  current: store.Valuation,
-  element: core.Place,
-  bound_symbol: logic.Symbol,
-) -> Option[encoding.TypedTerm]
-  uses Panic, RunForever
-{
-  if !element.projections.is_empty() {
-    return None
-  }
-  let Temporary(expr) = element.root else {
-    return None
-  }
-  let Call(call) = expr.kind else {
-    return None
-  }
-  let arguments = call.arguments
-  match call.callee {
-    Direct(target: method, ..) => {
-      let Some(Member(owner, name, ..)) = self.model.core_definitions.find_path(method) else {
-        return None
-      }
-      if name != "element" || !(well_known.of_path(owner) is Some(item) && item.supports_elements_iteration()) {
-        return None
-      }
-    }
-    _ => return None
-  }
-  let resolved = analysis.resolve_call(self.model.core_definitions, self.scope, call)?
-  if analysis.has_effectful_capability(resolved.uses)
-    || self.model.recursion.cyclic_groups.same_component(self.scope.home, resolved.contracts.callee)
-    || !analysis.may_emit_callee_axiom_ignoring_recursion(
-      self.model.core_definitions,
-      self.model.recursion,
-      callee: resolved.contracts.callee,
-      uses_set: resolved.uses,
-    )
-  {
-    return None
-  }
-  var arg_typed: List[encoding.TypedTerm] = List.with_capacity(arguments.length())
-  for argument in arguments {
-    let typed = self.denote_expr(mut symbols, mut builder, current, expression: argument)?
-    mut arg_typed.push(own typed)
-  }
-  let result_type = self.substitute(expr.type)
-  let res_symbol = mut symbols.make_fresh_symbol("element.result")
-  let res_term = mut symbols.arena.symbol_term(res_symbol)
-  let res_typed = encoding.TypedTerm(value_type: copy result_type, term: res_term)
-  for entry in resolved.contracts.clauses() {
-    let (clause_source, clause_sub) = entry
-    if quantification.lookup(self.model.core_definitions, clause_source) is Some(function_contract) {
-      let transition = contracts_module.CallTransition(inputs: arg_typed, outputs: arg_typed, returned: Some(copy res_typed))
-      let post_env = transition.contract_environment(
-        self.scope, clause_source, clause_sub, function_contract.parameters,
-      ).env()
-      let visible_posts = contracts_module.visible_postconditions(self.model, self.scope.home, clause_source, function_contract.contract)
-      for clause in denote_expressions(mut symbols, self.model, post_env, visible_posts) {
-        let (_, formula) = clause
-        if formula.existentials.is_empty() && formula.facts.is_empty() {
-          let value_opt = match symbols.arena.read_term(formula.term) {
-            Binary(operator: Equal, left, right) =>
-              if left == res_term {
-                Some(right)
-              } else if right == res_term {
-                Some(left)
-              } else {
-                None
-              }
-            _ => None
-          }
-          if value_opt is Some(value_term)
-            && !logic.mentions(symbols.arena, [res_symbol, bound_symbol], term: value_term)
-            && is_application_free_body(symbols.arena, value_term)
-          {
-            return Some(encoding.TypedTerm(value_type: own result_type, term: value_term))
-          }
-        }
-      }
-    }
-  }
-  None
-}
-
 internal type BinderDomain =
   | Values
   | Subterms(container: encoding.TypedTerm)
@@ -1341,10 +1204,7 @@ fn Denoter.bind_binder(
     )
     OverElements(pattern, elements) => {
       mut current.bind_local(elements.position.id, value_type: types.Type.Primitive(language.Primitive.UInt64), term: bound_term)
-      let element = match self.try_denote_constant_iterable_element(mut symbols, mut builder, current, elements.element, bound_symbol) {
-        Some(constant_element) => own constant_element
-        None => self.denote_place(mut symbols, mut builder, current, elements.element)?
-      }
+      let element = self.denote_place(mut symbols, mut builder, current, elements.element)?
       let element_condition = self.match_pattern(mut symbols, mut builder, mut current, element, pattern)
       Some(element_condition)
     }
@@ -1443,77 +1303,49 @@ fn Denoter.denote_place(
     Temporary(expression) => self.denote_expr(mut symbols, mut builder, current, expression)?
   }
   for projection in place.projections {
-    let value_type = projection.result
-    let origin = projection.origin
-    let evaluated_projection = match projection.kind {
-      Reflected(..) | ArrayElements => return None
-      Field(..) | Deref => places.evaluate_static_projection(self.scope, projection.kind, value_type)
-      Index(node: (index: node), index, access: Builtin) => {
-        let index_typed = self.denote_expr(mut symbols, mut builder, current, expression: index)?
-        let Some((base_model, base_typed)) = terms_module.unwrap_refined_sequence(mut symbols.arena, self.model.core_definitions, evaluated) else {
-          Panic.crash("Prover: indexing `${type_display.show_unnamed(evaluated.value_type)}`, which has no sequence model")
-        }
-        evaluated = own base_typed
-        terms_module.EvaluatedProjection.Element(
-          node, index: index_typed.term, base_model: own base_model, value_type: self.substitute(value_type), origin,
-        )
+    let result = self.substitute(projection.result)
+    if projection.kind is Field(..) && encoding.is_hidden_type(self.scope.home, self.model.core_definitions, evaluated.value_type) {
+      let opaque = mut builder.fresh_hidden_field(mut symbols, value_type: result)
+      evaluated = encoding.TypedTerm(value_type: own result, term: opaque)
+      continue
+    }
+    if !(projection.kind is Deref | Index(access: Read(..) | Update(..), ..)) {
+      evaluated = terms_module.unwrap_value(mut symbols.arena, self.model.core_definitions, evaluated).value
+    }
+    let step: terms_module.Step = match projection.kind {
+      Reflected(..) | ArrayElements | Index(access: Mut(_), ..) => return None
+      Deref => terms_module.deref_step(evaluated.value_type)
+      Field(variant, index) => terms_module.Step.Field(owner: copy evaluated.value_type, variant, field: index, own result)
+      Index(index, access: Builtin, ..) => {
+        let position = self.denote_expr(mut symbols, mut builder, current, expression: index)?
+        terms_module.Step.Element(sequence: places.require_sequence(evaluated.value_type), index: position.term, origin: projection.origin)
       }
       Index(index, access: Read(method) | Update(read: method, ..), ..) => {
-        let index_typed = self.denote_expr(mut symbols, mut builder, current, expression: index)?
-        let call = core.Call(
-          callee: core.Callee.Direct(target: method.target, substitution: copy method.substitution),
-          arguments: [], uses: copy method.uses, proof_arguments: [],
-        )
-        let resolved_type = self.substitute(value_type)
-        let term = self.denote_direct_call(mut symbols, mut builder, call, operands: [copy evaluated, own index_typed], result_type: resolved_type)?
-        evaluated = encoding.TypedTerm(value_type: own resolved_type, term)
+        let key = self.denote_expr(mut symbols, mut builder, current, expression: index)?
+        let resolved = analysis.resolve_method(self.model.core_definitions, self.scope, method)
+        let term = self.denote_direct_call(mut symbols, mut builder, resolved, operands: [copy evaluated, own key], result_type: result)?
+        evaluated = encoding.TypedTerm(value_type: own result, term)
         continue
       }
-      Index(access: Mut(_), ..) => return None
-      Range(node: (index: node), start, stop) => {
-        let start_typed = self.denote_expr(mut symbols, mut builder, current, expression: start)?
-        let stop_term = match stop {
-          Some(stop_expr) => Some(self.denote_expr(mut symbols, mut builder, current, expression: stop_expr)?.term)
+      Range(start, stop, ..) => {
+        let low = self.denote_expr(mut symbols, mut builder, current, expression: start)?
+        let high = match stop {
+          Some(bound) => Some(self.denote_expr(mut symbols, mut builder, current, expression: bound)?.term)
           None => None
         }
-        let Some((base_model, base_typed)) = terms_module.unwrap_refined_sequence(mut symbols.arena, self.model.core_definitions, evaluated) else {
-          Panic.crash("Prover: slicing `${type_display.show_unnamed(evaluated.value_type)}`, which has no sequence model")
-        }
-        evaluated = own base_typed
-        terms_module.EvaluatedProjection.Range(
-          node, start: start_typed.term, stop: stop_term, base_model: own base_model, value_type: self.substitute(value_type), origin,
-        )
+        terms_module.Step.Range(sequence: places.require_sequence(evaluated.value_type), start: low.term, stop: high, own result)
       }
     }
-    let hidden_field_type: Option[types.Type] = match evaluated_projection {
-      Field(value_type, ..) | VariantField(value_type, ..) if encoding.is_hidden_type(current: self.scope.home, core_definitions: self.model.core_definitions, value_type: types.erase_views(evaluated.value_type)) =>
-        Some(copy value_type)
-      _ => None
-    }
-    let projected = match own hidden_field_type {
-      Some(field_type) => {
-        let opaque = mut builder.fresh_hidden_field(mut symbols, value_type: field_type)
-        encoding.TypedTerm(value_type: types.erase_views(field_type), term: opaque)
-      }
-      None => terms_module.read_projection(mut symbols, self.model.core_definitions, base: evaluated, projection: evaluated_projection)
-    }
-    if evaluated_projection is Range(start: start_term, stop: stop_term, base_model, ..) {
+    let selected = terms_module.select_step(mut symbols, evaluated, step)
+    if step is Range(sequence, start, stop, ..) {
       for fact in terms_module.make_slice_facts(
-        mut symbols,
-        core_definitions: self.model.core_definitions,
-        base: evaluated,
-        base_model: base_model,
-        slice: projected,
-        start_term: start_term,
-        stop_term: stop_term,
+        mut symbols, self.model.core_definitions, base: evaluated, base_model: sequence, slice: selected, start_term: start, stop_term: stop,
       ) {
         mut builder.assume(fact)
       }
-      if invariants.valid_or_range_term(mut symbols, self.model, self.scope, value_type: projected.value_type, term: projected.term) is Some(valid_term) {
-        mut builder.assume(valid_term)
-      }
+      self.assume_valid_or_range(mut symbols, mut builder, selected.value_type, selected.term)
     }
-    evaluated = own projected
+    evaluated = own selected
   }
   Some(own evaluated)
 }
@@ -1604,7 +1436,7 @@ fn Denoter.denote_call_expr(
       None => return None
     }
     Direct(target, ..) => match quantification.lookup(self.model.core_definitions, target) {
-      Some(signature) => signature.parameters.map(fn(param) { param.type.mode })
+      Some(signature) => signature.parameters.map(fn(param) { param.mode })
       None => []
     }
     Capability(..) => []
@@ -1643,7 +1475,10 @@ fn Denoter.denote_call_expr(
       }
     }
     Capability(..) => Some(mut builder.fresh_value(mut symbols, label: "cap.result", value_type: result_type))
-    Direct(..) => self.denote_direct_call(mut symbols, mut builder, call, operands, result_type)
+    Direct(..) => {
+      let resolved = analysis.resolve_call(self.model.core_definitions, self.scope, call)?
+      self.denote_direct_call(mut symbols, mut builder, resolved, operands, result_type)
+    }
   }
 }
 
@@ -1651,13 +1486,12 @@ fn Denoter.denote_direct_call(
   self,
   symbols: mut symbols_module.SymbolTable,
   builder: mut formula_module.FormulaBuilder,
-  call: core.Call,
+  resolved: analysis.ResolvedCall,
   operands: List[encoding.TypedTerm],
   result_type: types.Type,
 ) -> Option[logic.Term]
   uses Panic, RunForever
 {
-  let resolved = analysis.resolve_call(self.model.core_definitions, self.scope, call)?
   if analysis.has_effectful_capability(resolved.uses) {
     return Some(mut builder.fresh_value(mut symbols, label: "call.result", value_type: result_type))
   }
@@ -2034,13 +1868,8 @@ internal fn Denoter.denote_expr(
       var updated = base_typed.term
       for update in updates {
         let update_typed = self.denote_expr(mut symbols, mut builder, current, expression: update.value)?
-        let steps = analysis.resolve_record_update_path(
-          self.model,
-          home: self.scope.home,
-          target_type: result_type,
-          field_path: update.path.map(fn(selector) { selector.field }),
-        )
-        updated = encoding.replace_field_path(mut symbols.arena, updated, steps, update_typed.term)
+        let path = terms_module.find_update_path(self.scope.home, self.model.core_definitions, result_type, update.path)
+        updated = terms_module.replace_path(mut symbols.arena, self.model.core_definitions, updated, path, update_typed.term)
       }
       Some(updated)
     }
@@ -2183,23 +2012,20 @@ fn Denoter.write_pure_place(
     mut current.bind_local(local, value_type: resolved_local_type, term: value)
     return true
   }
-  var field_path: List[types.FieldIndex] = List.with_capacity(place.projections.length())
+  var selectors: List[(Option[types.VariantIndex], types.FieldIndex)] = List.with_capacity(place.projections.length())
   for projection in place.projections {
     match projection.kind {
-      Field(index: field, ..) => mut field_path.push(field)
+      Field(variant, index) => mut selectors.push((variant, index))
       _ => return false
     }
   }
   let Some(existing) = current.read_local(local) else {
     return false
   }
-  let steps = analysis.resolve_record_update_path(
-    self.model,
-    home: self.scope.home,
-    target_type: existing.value_type,
-    field_path: field_path,
-  )
-  let updated = encoding.replace_field_path(mut symbols.arena, existing.term, steps, value)
+  let Some(path) = terms_module.find_field_path(self.scope.home, self.model.core_definitions, existing.value_type, selectors) else {
+    return false
+  }
+  let updated = terms_module.replace_path(mut symbols.arena, self.model.core_definitions, existing.term, path, value)
   mut current.bind_local(local, value_type: existing.value_type, term: updated)
   true
 }
@@ -2446,6 +2272,28 @@ internal fn denote_spec_expr(
   builder.finish(term)
 }
 
+internal fn denote_quantified(
+  symbols: mut symbols_module.SymbolTable, builder: mut formula_module.FormulaBuilder, model: lowering.ProgramModel, env: SpecEnv,
+  quantifier: language.Quantifier, binder: core.Binder, body: core.Expression,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  Denoter.of_env(model, env).eval_quantified_spec(mut symbols, mut builder, env.current, quantifier, binder, body)
+}
+
+internal fn denote_transparent_result(
+  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, env: SpecEnv, body: core.Block,
+) -> Option[formula_module.Formula]
+  uses Panic, RunForever
+{
+  let returned = env.current.read(store.LocalKey.ResultSlot)?
+  let denoter = Denoter.of_env(model, env)
+  var builder = formula_module.FormulaBuilder.create()
+  let value = mut builder.absorb(denoter.denote_block(mut symbols, env.current, body)?)
+  denoter.assume_extensional_equality(mut symbols, mut builder, value_type: returned.value_type, left: returned.term, right: value)
+  Some(builder.finish(logic.equal(mut symbols.arena, returned.term, value)))
+}
+
 internal fn denote_spec_expressions(
   symbols: mut symbols_module.SymbolTable,
   model: lowering.ProgramModel,
@@ -2474,36 +2322,6 @@ internal fn denote_spec_clauses(
   for entry in denote_spec_expressions(mut symbols, model, env, expressions) {
     let (origin, formula) = entry
     mut results.push((origin, formula.close(mut symbols.arena)))
-  }
-  results
-}
-
-internal fn denote_expressions(
-  symbols: mut symbols_module.SymbolTable,
-  model: lowering.ProgramModel,
-  env: SpecEnv,
-  clauses: List[core.Expression],
-) -> List[(core.Origin, formula_module.Formula)]
-  uses Panic, RunForever
-{
-  var results: List[(core.Origin, formula_module.Formula)] = List.with_capacity(clauses.length())
-  for clause in clauses {
-    mut results.push((clause.origin, denote_spec_expr(mut symbols, model, env, expression: clause)))
-  }
-  results
-}
-
-internal fn denote_clauses(
-  symbols: mut symbols_module.SymbolTable,
-  model: lowering.ProgramModel,
-  env: SpecEnv,
-  clauses: List[core.Expression],
-) -> List[(core.Origin, formula_module.ClosedTerm)]
-  uses Panic, RunForever
-{
-  var results: List[(core.Origin, formula_module.ClosedTerm)] = List.with_capacity(clauses.length())
-  for clause in clauses {
-    mut results.push((clause.origin, denote_spec_expr(mut symbols, model, env, expression: clause).close(mut symbols.arena)))
   }
   results
 }

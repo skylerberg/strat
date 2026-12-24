@@ -1,0 +1,164 @@
+use kv
+use kv.cow_btree
+use kv.memory
+use kv.page_store
+use kv_stores.durability
+use kv_stores.file_pages
+use kv_stores.lmdb
+use standard.capabilities
+use standard.files
+
+public type Backend = Cow | Lmdb | Memory
+
+public let backend_variable: String = "STRAT_KV_BACKEND"
+
+let busy_timeout_ms: UInt32 = 10000
+
+public fn Backend.name(self) -> view String {
+  match self {
+    Cow => "cow"
+    Lmdb => "lmdb"
+    Memory => "memory"
+  }
+}
+
+public fn Backend.parse(name: String) -> Option[Backend] {
+  [Backend.Cow, Backend.Lmdb, Backend.Memory].find(fn(backend) { backend.name() == name }).map(
+    fn(backend) { backend },
+  )
+}
+
+public fn Backend.from_environment() -> Result[Backend, kv.Error]
+  uses Environment
+{
+  let Some(name) = Environment.variable(backend_variable) else {
+    return Ok(Backend.Lmdb)
+  }
+  match Backend.parse(name) {
+    Some(backend) => Ok(backend)
+    None => Err(
+      kv.Error(
+        kind: kv.ErrorKind.InvalidArgument,
+        message: "${backend_variable} is ${name.quoted()}; expected cow, lmdb, or memory",
+      ),
+    )
+  }
+}
+
+public opaque type Store(database: Database)
+
+type Database =
+  | OfCow(pages: file_pages.FilePages, tree: cow_btree.CowBTreeKv)
+  | OfLmdb(environment: lmdb.LmdbKv)
+  | OfMemory(tables: memory.MemoryKv)
+
+public fn Backend.open(
+  self,
+  path: files.Path,
+  schema: own kv.Schema,
+  access: kv.Access,
+  durability: durability.Durability,
+) -> Result[Store, kv.Error]
+  uses FileRead, FileWrite, RunForever, capabilities.System
+{
+  let database = match self {
+    Cow => {
+      var pages = file_pages.FilePages.open(path, access, durability, busy_timeout_ms)?
+      let tree = provide page_store.PageStore from mut pages {
+        cow_btree.CowBTreeKv.open(own schema, access)
+      }
+      Database.OfCow(own pages, tree: tree?)
+    }
+    Lmdb => Database.OfLmdb(environment: lmdb.LmdbKv.open(path, own schema, access, durability)?)
+    Memory => Database.OfMemory(
+      tables: if access is ReadOnly || files.is_present(path) {
+        memory.MemoryKv.load(path, own schema, access)?
+      } else {
+        memory.MemoryKv.new(own schema)
+      },
+    )
+  }
+  Ok(Store(own database))
+}
+
+public fn Store.new_memory(schema: own kv.Schema) -> Store {
+  Store(database: Database.OfMemory(tables: memory.MemoryKv.new(own schema)))
+}
+
+public fn Store.read_snapshot[Output: Storable](
+  mut self,
+  body: (fn() -> Result[Output, kv.Error] uses kv.Read, Panic, RunForever modifies captures),
+) -> Result[Output, kv.Error]
+  uses Panic, RunForever
+{
+  match mut self.database {
+    OfCow(pages, tree) => provide page_store.PageStore from mut pages {
+      mut tree.read_snapshot(body)
+    }
+    OfLmdb(environment) => mut environment.read_snapshot(body)
+    OfMemory(tables) => tables.read_snapshot(body)
+  }
+}
+
+public fn Store.write_transaction[Output: Storable](
+  mut self,
+  body: (fn() -> Result[Output, kv.Error] uses kv.Read, kv.Write, Panic, RunForever modifies captures),
+) -> Result[Output, kv.Error]
+  uses Panic, RunForever
+{
+  match mut self.database {
+    OfCow(pages, tree) => provide page_store.PageStore from mut pages {
+      mut tree.write_transaction(body)
+    }
+    OfLmdb(environment) => mut environment.write_transaction(body)
+    OfMemory(tables) => mut tables.write_transaction(body)
+  }
+}
+
+public fn Store.write_clone(mut self, destination: files.Path) -> Result[Unit, kv.Error]
+  uses FileRead, FileWrite, Handles, RunForever, capabilities.System
+{
+  match mut self.database {
+    OfCow(pages, tree) => provide page_store.PageCloning, page_store.PageStore from mut pages {
+      tree.write_clone(destination)
+    }
+    OfLmdb(environment) => mut environment.write_clone(destination)
+    OfMemory(tables) => tables.write_clone(destination)
+  }
+}
+
+impl capability kv.Database for Store uses FileRead, FileWrite, Handles, Panic, RunForever, capabilities.System {
+  fn run_snapshot(
+    mut self,
+    body: (fn() -> Result[Unit, kv.Error] uses kv.Read modifies captures),
+  ) -> Result[Unit, kv.Error] {
+    mut self.read_snapshot(body)
+  }
+
+  fn run_transaction(
+    mut self,
+    body: (fn() -> Result[Unit, kv.Error] uses kv.Read, kv.Write modifies captures),
+  ) -> Result[Unit, kv.Error] {
+    mut self.write_transaction(body)
+  }
+
+  fn clone_to(mut self, destination: files.Path) -> Result[Unit, kv.Error] {
+    mut self.write_clone(destination)
+  }
+}
+
+public fn Backend.with_database[Output: Storable](
+  self,
+  path: files.Path,
+  schema: own kv.Schema,
+  access: kv.Access,
+  durability: durability.Durability,
+  body: (fn() -> Output uses kv.Database, Clock, Panic modifies captures),
+) -> Result[Output, kv.Error]
+  uses Clock, FileRead, FileWrite, Handles, Panic, RunForever, capabilities.System
+{
+  var store = self.open(path, own schema, access, durability)?
+  provide kv.Database from mut store {
+    Ok(body())
+  }
+}
