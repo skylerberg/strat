@@ -1,0 +1,110 @@
+# The native solver and prior art
+
+This survey compares `strat/prover/solver/native` with Z3, cvc5 and
+SMTInterpol. It read their sources of 23 and 24 December 2026, and of
+10 October 2026 for SMTInterpol. Z3 is under the MIT licence and cvc5 under a
+BSD licence. SMTInterpol is under the LGPL, so its code is a source of ideas
+only.
+
+Each difference below names its evidence. *Measured* means that a trace of
+the native solver on a stored query shows the effect. *Read* means that only
+the sources were compared.
+
+## What agrees
+
+| Concept | Native | Prior art |
+|---|---|---|
+| A theory reports inferences and one component accepts them | `Knowledge.accept` | cvc5 `TheoryInferenceManager` |
+| An inference names its rule | `calculus.Rule` | cvc5 `InferenceId` |
+| Costlier reasoning waits for the cheaper to be silent | `Theory` lists, `Schedule` | cvc5 `Strategy`, Z3 `nla_core::check` |
+| A linear fact is scaled by a factor of a product | `Multiplication.divide_products` | cvc5 `MonomialBoundsCheck` |
+| An instance costs more the further it is from the query | `Universe.depths` | Z3 `qi_queue` with cost `weight + generation` |
+| A trigger of several patterns waits | `Reach` | Z3 `m_lazy_mam` |
+| An equality between theories is guessed from the model | `equality.arrange` | Z3 `assume_eqs`, cvc5 care graph |
+
+cvc5 also restricts what may be scaled, to constraints in which the scaled
+term has maximal degree. The native solver excludes facts already derived for
+the same factor. Both conditions prevent a rule from consuming its own result.
+
+The native solver separates theories from the search more strictly. A theory
+of Z3 holds a mutable reference to the whole context.
+
+## Where the native solver falls short
+
+### 1. A theory cannot propagate a literal
+
+In SMTInterpol a theory offers `getPropagatedLiteral` and explains it later
+with `getUnitClause`. Z3 propagates the bounds that a touched row implies, and
+it relates every two bounds of one term. In the native solver only congruence
+propagates. Arithmetic either finds a conflict or stays silent, so the search
+decides atoms that the bounds already settle.
+
+*Measured.* Between 0.1% and 10% of the decisions choose an atom that a bound
+of the same term already settles. The share that a row settles is not yet
+measured.
+
+A theory needs a second kind of result: a literal that follows, explained only
+when conflict analysis asks for it. Today each deduction is a clause that stays.
+
+### 2. A conflict discards work that is unrelated to it
+
+Backjumping undoes every level above the asserting level.
+
+*Measured.* On one query 91 conflicts undo 19,550 levels, about 215 for each
+conflict, and the search then decides most of them again in the same way.
+
+Z3's SAT solver has chronological backtracking, which undoes only the
+conflicting level when the jump is long.
+
+### 3. Most decisions choose a bound
+
+*Measured.* On the same query 84% of 23,243 decisions choose a bound. Z3
+decides only atoms that are relevant, meaning that the truth of the query
+depends on them under the current assignment. `choose_decision` approximates
+this through unsatisfied clauses, but every bound of every definition is in one.
+
+### 4. Matching starts again in each situation
+
+Z3's matching abstract machine matches the terms and the merges that are new.
+`Instantiation.survey` matches every term again after a merge.
+
+*Measured.* Evaluating and matching proposals takes three quarters of the
+budget of three of the queries that still fail.
+
+### 5. Values coincide by accident
+
+Z3 moves the free values of shared terms apart before it compares them, in
+`random_update`, so an equality is guessed only where the constraints suggest
+it. `equality.arrange` guesses every coincidence, and an unconstrained term
+has the value zero. *Read.*
+
+### 6. The model of a product is never repaired
+
+Z3 first tries to move a variable so that the product holds, in
+`nla_patcher`, and states a lemma only when that fails. The native solver
+always states a lemma. *Read.*
+
+## What not to adopt
+
+- Z3 orders its nonlinear lemmas by random weights and by the parity of call
+  counters. `Schedule` measures cost instead.
+- Z3 switches strategies on constants such as a limit of eight monomials.
+- A complete procedure for real polynomials, such as cylindrical coverings,
+  is large and does not decide integers.
+
+## Order of work
+
+1. Propagation with an explanation on demand, starting with bounds. It adds
+   the missing kind of result, and it reduces the decisions of point 3.
+2. Chronological backtracking, which stays inside `satisfiability.strat`.
+3. Values that differ unless a constraint makes them equal.
+4. Incremental matching.
+5. Repair of products.
+
+## Tests of prior art
+
+The regressions of Z3 and cvc5 state the expected answer of each query. A
+corpus outside the repository will hold those that use the theories of Strat.
+A failure becomes a focused unit test. The satisfiable queries matter most,
+because the queries of the standard library are nearly all valid and so say
+little about soundness.
