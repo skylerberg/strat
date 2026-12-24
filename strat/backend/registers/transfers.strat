@@ -11,6 +11,7 @@ use standard.numbers.integers
 type Purpose =
   | Carry
   | Pass(parameter: registers.VirtualRegister)
+  | PassInHome(parameter: registers.VirtualRegister)
   | StoreAlways
   | StoreAtDefinition
   | StoreAtTransition
@@ -58,7 +59,7 @@ fn Pendings.store(
   match purpose {
     StoreAtDefinition => memory.definition_cost += frequency
     StoreAtTransition => memory.transition_cost += frequency
-    StoreAlways | Carry | Pass(_) => {}
+    StoreAlways | Carry | Pass(_) | PassInHome(_) => {}
   }
   mut self.transfers.push(Pending(register, source: Some(source), target: home, purpose))
   Some(Unit)
@@ -89,7 +90,7 @@ fn location_of(
 }
 
 fn is_live_at(bundles: coalescing.Bundles, register: registers.VirtualRegister, cell: UInt64) -> Bool {
-  assignment.covers(bundles.values.at(register.index), cell)
+  coalescing.covers(bundles.values.at(register.index), cell)
 }
 
 fn Pendings.carry(
@@ -124,10 +125,12 @@ fn Pendings.carry(
 fn Pendings.pass(
   mut self,
   problem: registers.Problem,
+  bundles: coalescing.Bundles,
   argument: registers.VirtualRegister,
   parameter: registers.VirtualRegister,
   source: registers.Location,
   target: registers.Location,
+  frequency: Float64,
 ) -> Option[Unit] {
   if registers.is_constant(problem, argument) && source is InSpillSlot(_) {
     mut self.transfers.push(Pending(register: argument, source: None, target, purpose: Purpose.Pass(parameter)))
@@ -139,9 +142,17 @@ fn Pendings.pass(
       mut self.passed.push(slots.Partners(first, second))
     }
   }
-  if source != target {
-    mut self.transfers.push(Pending(register: argument, source: Some(source), target, purpose: Purpose.Pass(parameter)))
+  if source == target {
+    return Some(Unit)
   }
+  let purpose = if target is InSpillSlot(bundle) && bundles.of.get(argument.index) == Some(bundle) {
+    let memory = mut self.memories.get_mut(argument.index)?
+    memory.transition_cost += frequency
+    Purpose.PassInHome(parameter)
+  } else {
+    Purpose.Pass(parameter)
+  }
+  mut self.transfers.push(Pending(register: argument, source: Some(source), target, purpose))
   Some(Unit)
 }
 
@@ -154,6 +165,66 @@ fn Residents.set(
 ) -> Option[Unit] {
   let resident = mut self.values.get_mut(bundles.of.get(register.index)?)?
   resident = Some(register)
+  Some(Unit)
+}
+
+type Output(register: registers.VirtualRegister, physical: registers.PhysicalRegister)
+
+fn list_outputs(step: registers.Step, locations: registers.StepLocations) -> List[Output] {
+  var outputs: List[Output] = []
+  for index, operand in step.registers.enumerate() {
+    if operand.output() is Some(register) && locations.registers.get(index) is Some(physical) {
+      mut outputs.push(Output(register, physical))
+    }
+  }
+  for (operand, register: physical) in step.fixed {
+    if operand.output() is Some(register) {
+      mut outputs.push(Output(register, physical))
+    }
+  }
+  outputs
+}
+
+type Boundary(outputs: List[Output], previous: UInt64, next: UInt64)
+
+fn Boundary.source_of(
+  self,
+  bundles: coalescing.Bundles,
+  placements: groups.Groups[placement.Placement],
+  register: registers.VirtualRegister,
+) -> Option[registers.Location] {
+  match self.outputs.find(fn(output) { output.register == register }) {
+    Some(output) => Some(registers.Location.InRegister(output.physical))
+    None => location_of(bundles, placements, register, self.previous)
+  }
+}
+
+fn Pendings.settle_outputs(
+  mut self,
+  bundles: coalescing.Bundles,
+  placements: groups.Groups[placement.Placement],
+  residents: mut Residents,
+  boundary: Boundary,
+  frequency: Float64,
+) -> Option[Unit] {
+  for (register, physical) in boundary.outputs {
+    mut residents.set(bundles, register)?
+    let source = registers.Location.InRegister(physical)
+    let home = registers.Location.InSpillSlot(bundles.of.get(register.index)?)
+    let is_live_after = is_live_at(bundles, register, boundary.next)
+    let first_cell = if is_live_at(bundles, register, boundary.previous) { boundary.previous } else { boundary.next }
+    let target = location_of(bundles, placements, register, first_cell)?
+    if target is InSpillSlot(_) {
+      if is_live_after {
+        mut self.store(register, source, home, Purpose.StoreAlways, frequency)?
+      }
+      continue
+    }
+    if target != source && is_live_after {
+      mut self.transfers.push(Pending(register, source: Some(source), target, purpose: Purpose.Carry))
+    }
+    mut self.store(register, source, home, Purpose.StoreAtDefinition, frequency)?
+  }
   Some(Unit)
 }
 
@@ -190,16 +261,41 @@ fn Pendings.enter_registers(
   placements: groups.Groups[placement.Placement],
   residents: Residents,
   starting: List[placement.Placement],
-  previous: UInt64,
-  early: UInt64,
+  boundary: Boundary,
   frequency: Float64,
 ) -> Option[Unit] {
   for started in starting {
     if residents.values.get(started.bundle) is Some(Some(register)) {
-      if is_live_at(bundles, register, previous) && is_live_at(bundles, register, early) {
-        let source = location_of(bundles, placements, register, previous)?
+      if is_live_at(bundles, register, boundary.previous) && is_live_at(bundles, register, boundary.next) {
+        let source = boundary.source_of(bundles, placements, register)?
         mut self.carry(problem, register, source, target: registers.Location.InRegister(started.register), frequency)?
       }
+    }
+  }
+  Some(Unit)
+}
+
+fn Pendings.prepare_operands(
+  mut self,
+  problem: registers.Problem,
+  bundles: coalescing.Bundles,
+  placements: groups.Groups[placement.Placement],
+  step: registers.Step,
+  locations: registers.StepLocations,
+  boundary: Boundary,
+  frequency: Float64,
+) -> Option[Unit] {
+  for index, operand in step.registers.enumerate() {
+    if operand is Tied(input, ..) {
+      let source = boundary.source_of(bundles, placements, input)?
+      let target = registers.Location.InRegister(locations.registers.get(index)?)
+      mut self.carry(problem, input, source, target, frequency)?
+    }
+  }
+  for (operand, register: physical) in step.fixed {
+    if operand.input() is Some(register) {
+      let source = boundary.source_of(bundles, placements, register)?
+      mut self.carry(problem, register, source, target: registers.Location.InRegister(physical), frequency)?
     }
   }
   Some(Unit)
@@ -230,93 +326,6 @@ fn Pendings.supply_operands(
       let source = location_of(bundles, placements, register, early)?
       mut self.carry(problem, register, source, target, frequency)?
     }
-  }
-  for (operand, register: physical) in step.fixed {
-    if operand.input() is Some(register) {
-      let source = location_of(bundles, placements, register, early)?
-      mut self.carry(problem, register, source, target: registers.Location.InRegister(physical), frequency)?
-    }
-  }
-  Some(Unit)
-}
-
-fn Pendings.copy_tied(
-  mut self,
-  problem: registers.Problem,
-  bundles: coalescing.Bundles,
-  placements: groups.Groups[placement.Placement],
-  step: registers.Step,
-  locations: registers.StepLocations,
-  previous: UInt64,
-  frequency: Float64,
-) -> Option[Unit] {
-  for index, operand in step.registers.enumerate() {
-    if operand is Tied(input, ..) {
-      let source = location_of(bundles, placements, input, previous)?
-      let target = registers.Location.InRegister(locations.registers.get(index)?)
-      mut self.carry(problem, input, source, target, frequency)?
-    }
-  }
-  Some(Unit)
-}
-
-fn Pendings.settle_output(
-  mut self,
-  bundles: coalescing.Bundles,
-  placements: groups.Groups[placement.Placement],
-  residents: mut Residents,
-  output: registers.VirtualRegister,
-  physical: registers.PhysicalRegister,
-  late: UInt64,
-  frequency: Float64,
-) -> Option[Unit] {
-  mut residents.set(bundles, output)?
-  let source = registers.Location.InRegister(physical)
-  let target = location_of(bundles, placements, output, late)?
-  let home = registers.Location.InSpillSlot(bundles.of.get(output.index)?)
-  if target is InSpillSlot(_) {
-    return mut self.store(output, source, home, Purpose.StoreAlways, frequency)
-  }
-  if target != source {
-    mut self.transfers.push(Pending(register: output, source: Some(source), target, purpose: Purpose.Carry))
-  }
-  mut self.store(output, source, home, Purpose.StoreAtDefinition, frequency)
-}
-
-fn Pendings.settle_outputs(
-  mut self,
-  bundles: coalescing.Bundles,
-  placements: groups.Groups[placement.Placement],
-  residents: mut Residents,
-  step: registers.Step,
-  locations: registers.StepLocations,
-  late: UInt64,
-  frequency: Float64,
-) -> Option[Unit] {
-  for index, operand in step.registers.enumerate() {
-    if operand.output() is Some(output) {
-      let physical = locations.registers.get(index)?
-      mut self.settle_output(bundles, placements, mut residents, output, physical, late, frequency)?
-    }
-  }
-  for (operand, register: physical) in step.fixed {
-    if operand.output() is Some(output) {
-      mut self.settle_output(bundles, placements, mut residents, output, physical, late, frequency)?
-    }
-  }
-  Some(Unit)
-}
-
-fn Pendings.materialize(
-  mut self,
-  bundles: coalescing.Bundles,
-  placements: groups.Groups[placement.Placement],
-  constant: registers.VirtualRegister,
-  cell: UInt64,
-) -> Option[Unit] {
-  let target = location_of(bundles, placements, constant, cell)?
-  if target is InRegister(_) {
-    mut self.transfers.push(Pending(register: constant, source: None, target, purpose: Purpose.Carry))
   }
   Some(Unit)
 }
@@ -394,9 +403,40 @@ fn Pendings.leave_block(
     let parameter = parameters.get(position)?
     let source = location_of(bundles, placements, argument, last)?
     let target = location_of(bundles, placements, parameter, entry)?
-    mut self.pass(problem, argument, parameter, source, target)?
+    mut self.pass(problem, bundles, argument, parameter, source, target, frequency)?
   }
   Some(Unit)
+}
+
+fn Pendings.cross_boundary(
+  mut self,
+  problem: registers.Problem,
+  bundles: coalescing.Bundles,
+  placements: groups.Groups[placement.Placement],
+  residents: mut Residents,
+  starting: groups.Groups[placement.Placement],
+  ending: groups.Groups[placement.Placement],
+  homes: List[Home],
+  boundary: Boundary,
+  frequency: Float64,
+) -> Option[Unit] {
+  let (previous, next, ..) = boundary
+  mut self.settle_outputs(bundles, placements, mut residents, boundary, frequency)?
+  mut self.leave_registers(problem, bundles, placements, residents, ending.at(previous), previous, frequency)?
+  mut self.enter_registers(problem, bundles, placements, residents, starting.at(next), boundary, frequency)?
+  for home in homes {
+    let target = location_of(bundles, placements, home.register, next)?
+    if target is InRegister(_) {
+      mut self.transfers.push(Pending(register: home.register, source: None, target, purpose: Purpose.Carry))
+    }
+  }
+  Some(Unit)
+}
+
+fn homes_before(homes: List[Home], before_step: UInt64) -> view List[Home] {
+  let start = groups.search(homes, fn(home) { home.before_step < before_step })
+  let end = groups.search(homes, fn(home) { home.before_step <= before_step })
+  if start <= end { homes[start..end] } else { homes[..0] }
 }
 
 fn Pendings.visit_block(
@@ -426,49 +466,48 @@ fn Pendings.visit_block(
       mut self.store(parameter, source, home, Purpose.StoreAtDefinition, frequency)?
     }
   }
-  if entry < last {
-    let leaving = ending.at(entry)
-    mut self.leave_registers(problem, bundles, placements, residents, leaving, cell: entry, frequency)?
-  }
-  mut self.close(index, before_step: 0, idle: ~placed.blocked.get(entry)?)
-  var next_home: UInt64 = 0
-  var previous = entry
-  for position, step in block.steps.enumerate()
-    invariant next_home <= homes.length()
-  {
-    let (early, late) = layout.cells_after(previous)?
+  var boundary = Boundary(outputs: [], previous: entry, next: entry)
+  for position, step in block.steps.enumerate() {
+    let (early, late) = layout.cells_after(boundary.previous)?
     let locations = placed.operands.get(index)?.get(position)?
     let blocked_early = placed.blocked.get(early)?
-    let blocked_late = placed.blocked.get(late)?
-    let entering = starting.at(early)
-    mut self.enter_registers(problem, bundles, placements, residents, entering, previous, early, frequency)?
-    while next_home < homes.length() && homes[next_home].before_step <= position
-      invariant next_home <= homes.length()
-      decreases homes.length() - next_home
-    {
-      mut self.materialize(bundles, placements, homes[next_home].register, cell: early)?
-      next_home += 1
-    }
-    mut self.copy_tied(problem, bundles, placements, step, locations, previous, frequency)?
-    mut self.close(index, before_step: position, idle: ~(blocked_early | placed.blocked.get(previous)?))
+    boundary.next = early
+    mut self.cross_boundary(
+      problem,
+      bundles,
+      placements,
+      mut residents,
+      starting,
+      ending,
+      homes_before(homes, position),
+      boundary,
+      frequency,
+    )?
+    mut self.prepare_operands(problem, bundles, placements, step, locations, boundary, frequency)?
+    mut self.close(index, before_step: position, idle: ~(blocked_early | placed.blocked.get(boundary.previous)?))
     mut self.supply_operands(problem, bundles, placements, step, locations, early, frequency)?
     mut self.leave_registers(problem, bundles, placements, residents, ending.at(early), cell: early, frequency)?
     mut self.close(index, before_step: position, idle: ~blocked_early)
-    mut self.settle_outputs(bundles, placements, mut residents, step, locations, late, frequency)?
-    if late < last {
-      mut self.leave_registers(problem, bundles, placements, residents, ending.at(late), cell: late, frequency)?
-    }
-    mut self.close(index, before_step: position + 1, idle: ~blocked_late)
-    previous = late
+    boundary = Boundary(outputs: list_outputs(step, locations), previous: late, next: late)
   }
   if block.successors.length() == 1 {
-    for home in homes[next_home..] {
-      mut self.materialize(bundles, placements, home.register, cell: last)?
-    }
-    mut self.close(index, before_step: block.steps.length(), idle: ~placed.blocked.get(last)?)
-    let successor = block.successors.first()?
-    mut self.leave_block(problem, arranged, live, bundles, placements, index, successor)?
-    mut self.close(index, before_step: block.steps.length(), idle: ~placed.blocked.get(last)?)
+    let step_count = block.steps.length()
+    let blocked_last = placed.blocked.get(last)?
+    boundary.next = last
+    mut self.cross_boundary(
+      problem,
+      bundles,
+      placements,
+      mut residents,
+      starting,
+      ending,
+      homes_before(homes, step_count),
+      boundary,
+      frequency,
+    )?
+    mut self.close(index, before_step: step_count, idle: ~(blocked_last | placed.blocked.get(boundary.previous)?))
+    mut self.leave_block(problem, arranged, live, bundles, placements, index, successor: block.successors.first()?)?
+    mut self.close(index, before_step: step_count, idle: ~blocked_last)
   }
   Some(Unit)
 }
@@ -478,6 +517,8 @@ fn Pendings.is_needed(self, pending: Pending) -> Option[Bool] {
   Some(match pending.purpose {
     Carry => true
     Pass(parameter) => pending.target is InRegister(_) || self.memories.get(parameter.index)?.is_read
+    PassInHome(parameter) =>
+      self.memories.get(parameter.index)?.is_read && !(memory.is_read && memory.is_stored_at_definition())
     StoreAlways => memory.is_read
     StoreAtDefinition => memory.is_read && memory.is_stored_at_definition()
     StoreAtTransition => memory.is_read && !memory.is_stored_at_definition()
