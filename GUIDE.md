@@ -1030,7 +1030,8 @@ checking because `power` could be `0`.
 - **`echo expression`** prints a value of any type with its source location
   (attached to test output or stderr) and returns the value unchanged. Wrap
   `echo` in parentheses when used as an operand (`cents + (echo cents / 10)`).
-  `strat build` rejects reachable `echo` expressions.
+  `strat build` rejects reachable `echo` expressions, including one that the
+  evaluation of a reachable constant runs.
 
 ## 5. Error Handling and Capabilities
 
