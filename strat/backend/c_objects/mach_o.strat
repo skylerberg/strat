@@ -1,0 +1,312 @@
+use backend.c_objects.contents
+use backend.object
+use backend.symbol
+use standard.numbers.integers
+
+type Section(
+  name: String,
+  segment: String,
+  start: UInt64,
+  end: UInt64,
+  offset: UInt64,
+  alignment: UInt64,
+  relocations: UInt64,
+  relocation_count: UInt64,
+  kind: UInt64,
+  is_debug: Bool,
+  holds_instructions: Bool,
+)
+
+type NamedSymbol(name: String, section: UInt64, address: UInt64, is_external: Bool, starts_atom: Bool)
+
+type SymbolTable(offset: UInt64, count: UInt64, names: UInt64)
+
+type Atom(symbol: symbol.Symbol, section: UInt64, start: UInt64, end: UInt64)
+
+type Placement(target: symbol.Symbol, addend: Int64)
+
+let magic: UInt64 = 0xFEED_FACF
+let arm64_machine: UInt64 = 0x0100_000C
+let is_split_at_symbols: UInt64 = 0x2000
+
+let segment_command: UInt64 = 0x19
+let symbol_table_command: UInt64 = 0x2
+
+let header_size: UInt64 = 32
+let segment_size: UInt64 = 72
+let section_size: UInt64 = 80
+let symbol_size: UInt64 = 16
+let relocation_size: UInt64 = 8
+
+let section_type_mask: UInt64 = 0xFF
+let zero_filled: UInt64 = 1
+let initializers: UInt64 = 9
+let first_thread_local: UInt64 = 0x11
+let last_thread_local: UInt64 = 0x15
+let debug: UInt64 = 0x0200_0000
+let instructions: UInt64 = 0x8000_0400
+
+let debug_symbol: UInt64 = 0xE0
+let symbol_type_mask: UInt64 = 0x0E
+let in_section: UInt64 = 0x0E
+let undefined_symbol: UInt64 = 0
+let external_symbol: UInt64 = 1
+let alternate_entry: UInt64 = 0x200
+
+fn read_segment(
+  command: contents.Bytes, sections: mut List[Section],
+) -> Result[Unit, contents.ObjectError] {
+  let headers = command.enter(segment_size)?
+  for index in 0..command.read_half(64)? {
+    let header = headers.entry(index, section_size)?
+    let exponent = header.read_half(52)?
+    if exponent > 15 { return Err(contents.ObjectError.Truncated) }
+    let address = header.read_word(32)?
+    let size = header.read_word(40)?
+    mut sections.push(Section(
+      name: header.read_padded_name(0, width: 16)?,
+      segment: header.read_padded_name(16, width: 16)?,
+      start: address,
+      end: integers.checked_add(address, size).ok_or(contents.ObjectError.Truncated)?,
+      offset: header.read_half(48)?,
+      alignment: 1 << exponent,
+      relocations: header.read_half(56)?,
+      relocation_count: header.read_half(60)?,
+      kind: header.read_half(64)? & section_type_mask,
+      is_debug: header.has_flag(64, width: 4, debug)?,
+      holds_instructions: header.has_flag(64, width: 4, instructions)?,
+    ))
+  }
+  Ok(Unit)
+}
+
+fn read_symbols(
+  bytes: contents.Bytes, table: SymbolTable,
+) -> Result[List[Option[NamedSymbol]], contents.ObjectError] {
+  let entries = bytes.enter(table.offset)?
+  let names = bytes.enter(table.names)?
+  var symbols: List[Option[NamedSymbol]] = []
+  for index in 0..table.count {
+    let entry = entries.entry(index, symbol_size)?
+    let kind = entry.read(4, width: 1)?
+    if (kind & debug_symbol) != 0 {
+      mut symbols.push(None)
+      continue
+    }
+    let written = names.read_name(entry.read_half(0)?)?
+    let name = match written.strip_prefix("_") {
+      Some(stripped) => copy stripped
+      None => own written
+    }
+    let placement = kind & symbol_type_mask
+    if placement != in_section && placement != undefined_symbol {
+      return Err(contents.ObjectError.UnsupportedSymbol(own name))
+    }
+    mut symbols.push(Some(NamedSymbol(
+      own name,
+      section: if placement == in_section { entry.read(5, width: 1)? } else { 0 },
+      address: entry.read_word(8)?,
+      is_external: (kind & external_symbol) != 0,
+      starts_atom: !entry.has_flag(6, width: 2, alternate_entry)?,
+    )))
+  }
+  Ok(own symbols)
+}
+
+fn is_loaded(section: Section) -> Bool {
+  section.start < section.end && !section.is_debug && section.segment != "__LD" && section.segment != "__DWARF"
+    && section.name != "__eh_frame"
+}
+
+fn list_atoms(
+  digest: symbol.Symbol, sections: List[Section], symbols: List[Option[NamedSymbol]],
+) -> Result[List[Atom], contents.ObjectError] {
+  var atoms: List[Atom] = []
+  for index, section in sections.enumerate() {
+    if !is_loaded(section) { continue }
+    var names: Map[UInt64, symbol.Symbol] = [:]
+    var starts: Set[UInt64] = [section.start]
+    for entry in symbols {
+      if entry is Some(named) && named.section == index + 1 && section.start <= named.address
+        && named.address < section.end
+      {
+        if named.starts_atom { mut starts.insert(named.address) }
+        if named.is_external {
+          if !named.starts_atom || names.contains_key(named.address) {
+            return Err(contents.ObjectError.UnsupportedSymbol(copy named.name))
+          }
+          mut names.insert(named.address, symbol.c_symbol(named.name))
+        }
+      }
+    }
+    var ordered: List[UInt64] = []
+    for start in starts { mut ordered.push(start) }
+    mut ordered.sort()
+    for position, start in ordered.enumerate() {
+      let name = match names.get(start) {
+        Some(external) => copy external
+        None => symbol.derive_symbol("c atom", digest, offset: start)
+      }
+      let limit = match ordered.get(position + 1) {
+        Some(next) => next
+        None => section.end
+      }
+      mut atoms.push(Atom(symbol: own name, section: index, start, end: limit))
+    }
+  }
+  Ok(own atoms)
+}
+
+fn find_atom(atoms: List[Atom], address: UInt64) -> Option[view Atom] {
+  atoms.find(fn(atom) { atom.start <= address && address < atom.end })
+}
+
+fn place_address(atoms: List[Atom], address: UInt64) -> Result[Placement, contents.ObjectError] {
+  let atom = find_atom(atoms, address).ok_or(contents.ObjectError.Truncated)?
+  Ok(Placement(target: copy atom.symbol, addend: integers.from_integer(address - atom.start)))
+}
+
+fn place_symbol(
+  atoms: List[Atom], named: NamedSymbol, undefined: mut Set[String],
+) -> Result[Placement, contents.ObjectError] {
+  if named.section != 0 { return place_address(atoms, named.address) }
+  mut undefined.insert(copy named.name)
+  Ok(Placement(target: symbol.c_symbol(named.name), addend: 0))
+}
+
+fn extend_addend(bits: UInt64) -> Int64 {
+  let shifted = integers.wrapping_multiply(bits, 0x100_0000_0000).to_signed_bits()
+  shifted / 0x100_0000_0000
+}
+
+fn classify(section: Section) -> Result[object.Section, contents.ObjectError] {
+  let is_thread_local = first_thread_local <= section.kind && section.kind <= last_thread_local
+  if section.kind == initializers || is_thread_local {
+    return Err(contents.ObjectError.UnsupportedSection("${section.segment},${section.name}"))
+  }
+  Ok(if section.kind == zero_filled {
+    object.Section.ZeroedData
+  } else if section.holds_instructions {
+    object.Section.Code
+  } else if section.segment == "__TEXT" {
+    object.Section.ReadOnlyData
+  } else {
+    object.Section.WritableData
+  })
+}
+
+fn read_references(
+  bytes: contents.Bytes,
+  section: Section,
+  atoms: List[Atom],
+  symbols: List[Option[NamedSymbol]],
+  undefined: mut Set[String],
+  references: mut Map[UInt64, List[object.Reference]],
+) -> Result[Unit, contents.ObjectError] {
+  var pending_addend: Int64 = 0
+  let entries = bytes.enter(section.relocations)?
+  let held_bytes = bytes.enter(section.offset)?
+  for index in 0..section.relocation_count {
+    let entry = entries.entry(index, relocation_size)?
+    let offset = entry.read_half(0)?
+    let packed = entry.read_half(4)?
+    let number = packed & 0xFF_FFFF
+    let length = (packed >> 25) & 3
+    let is_symbol = ((packed >> 27) & 1) == 1
+    let kind = packed >> 28
+    let unsupported = contents.ObjectError.UnsupportedRelocation(kind, section: copy section.name)
+    if kind == 10 {
+      pending_addend = extend_addend(number)
+      continue
+    }
+    let (field, goes_through_table) = match kind {
+      0 if length == 3 => (object.Field.Absolute64, false)
+      2 => (object.Field.Arm64Branch26, false)
+      3 => (object.Field.Arm64PageHigh21, false)
+      4 => (object.Field.Arm64PageLow12(contents.find_load_scale(held_bytes.read_half(offset)?)), false)
+      5 => (object.Field.Arm64PageHigh21, true)
+      6 => (object.Field.Arm64PageLow12(3), true)
+      _ => return Err(own unsupported)
+    }
+    let placed = if is_symbol {
+      let Some(Some(named)) = symbols.get(number) else { return Err(contents.ObjectError.Truncated) }
+      let held = if kind == 0 { held_bytes.read_word(offset)?.to_signed_bits() } else { pending_addend }
+      if goes_through_table {
+        mut undefined.insert(copy named.name)
+        Placement(target: contents.global_offset_symbol(named.name), addend: 0)
+      } else {
+        let (target, addend) = place_symbol(atoms, named, mut undefined)?
+        Placement(own target, addend: integers.wrapping_add(addend, held))
+      }
+    } else if kind == 0 {
+      place_address(atoms, held_bytes.read_word(offset)?)?
+    } else {
+      return Err(own unsupported)
+    }
+    pending_addend = 0
+    let address = integers.checked_add(section.start, offset).ok_or(contents.ObjectError.Truncated)?
+    let holder = find_atom(atoms, address).ok_or(contents.ObjectError.Truncated)?
+    mut references.get_or_insert(holder.start, default: []).push(object.Reference(
+      offset: address - holder.start, own field, target: symbol.Referent.Defined(placed.target),
+      addend: placed.addend,
+    ))
+  }
+  Ok(Unit)
+}
+
+fn find_alignment(section: Section, start: UInt64) -> UInt64 {
+  var alignment = section.alignment
+  while alignment > 1 && start % alignment != 0 {
+    alignment = alignment / 2
+  }
+  if alignment == 0 { 1 } else { alignment }
+}
+
+public fn read(contents_of_file: List[UInt8]) -> Result[contents.CObject, contents.ObjectError] {
+  let bytes = contents.Bytes(contents_of_file)
+  if bytes.read_half(0)? != magic { return Err(contents.ObjectError.UnknownFormat) }
+  let machine = bytes.read_half(4)?
+  if machine != arm64_machine { return Err(contents.ObjectError.UnsupportedMachine(machine)) }
+  if !bytes.has_flag(24, width: 4, is_split_at_symbols)? { return Err(contents.ObjectError.UnknownFormat) }
+  var sections: List[Section] = []
+  var table = SymbolTable(offset: 0, count: 0, names: 0)
+  var command = bytes.enter(header_size)?
+  for _ in 0..bytes.read_half(16)? {
+    let kind = command.read_half(0)?
+    if kind == segment_command { read_segment(command, mut sections)? }
+    if kind == symbol_table_command {
+      table = SymbolTable(
+        offset: command.read_half(8)?, count: command.read_half(12)?, names: command.read_half(16)?,
+      )
+    }
+    command = command.enter(command.read_half(4)?)?
+  }
+  let digest = symbol.digest_symbol(contents_of_file)
+  let symbols = read_symbols(bytes, table)?
+  let atoms = list_atoms(digest, sections, symbols)?
+  var undefined: Set[String] = []
+  var references: Map[UInt64, List[object.Reference]] = [:]
+  for section in sections {
+    if is_loaded(section) {
+      read_references(bytes, section, atoms, symbols, mut undefined, mut references)?
+    }
+  }
+  var fragments: List[object.Fragment] = []
+  for atom in atoms {
+    let section = sections[atom.section]
+    let kind = classify(section)?
+    let size = atom.end - atom.start
+    let held: List[UInt8] = if kind is ZeroedData {
+      List.filled(0, count: size)
+    } else {
+      bytes.enter(section.offset)?.slice(atom.start - section.start, size)?
+    }
+    let listed = (mut references.take(atom.start)).unwrap_or([])
+    contents.hold_references(held, listed)?
+    mut fragments.push(object.Fragment(
+      symbol: copy atom.symbol, name: "${section.name}", section: own kind,
+      alignment: find_alignment(section, atom.start), bytes: own held, references: own listed, lines: [],
+    ))
+  }
+  Ok(contents.CObject(own fragments, own undefined))
+}
