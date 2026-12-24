@@ -1,0 +1,226 @@
+use backend.optimization.exposure
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.dominance
+use backend.ssa.loop_nests
+
+let greatest_block_count: UInt64 = 64
+
+internal type HeaderTest(condition: ssa.ValueId, stays_when: Bool, body: ssa.BlockId)
+
+internal fn find_header_test(terminator: ssa.Terminator, is_inside: fn(ssa.BlockId) -> Bool) -> Option[HeaderTest] {
+  let Branch(condition, yes, no) = terminator else { return None }
+  let stays_when = is_inside(yes.target)
+  if stays_when == is_inside(no.target) { return None }
+  Some(HeaderTest(condition, stays_when, body: if stays_when { yes.target } else { no.target }))
+}
+
+fn has_flag(flags: List[Bool], block: ssa.BlockId) -> Bool {
+  flags.get(block.index) == Some(true)
+}
+
+fn reaches_only(terminator: ssa.Terminator, index: UInt64, flags: List[Bool]) -> Bool {
+  if terminator.edge_count() == 0 { return false }
+  for position in 0..terminator.edge_count() {
+    let target = terminator.edge(position).target
+    if target.index <= index || !has_flag(flags, target) { return false }
+  }
+  true
+}
+
+fn find_crashing_blocks(blocks: List[ssa.Block]) -> List[Bool] {
+  let count = blocks.length()
+  var crashes = List.filled(false, count)
+  for distance in 1..count + 1 {
+    let index = count - distance
+    let terminator = blocks[index].terminator
+    if index < crashes.length() { crashes[index] = terminator is Unreachable(_) || reaches_only(terminator, index, crashes) }
+  }
+  own crashes
+}
+
+fn calls_cold_code(header: ssa.Header, block: ssa.Block) -> Bool {
+  block.steps.any(fn(step) {
+    step is Call(callee, ..) && header.knows(callee) && header.signature(callee).convention() is Cold
+  })
+}
+
+fn list_innermost_headers(nest: loop_nests.LoopNest) -> List[UInt64] {
+  let count = nest.block_count()
+  var headers: List[UInt64] = []
+  var has_inner = List.filled(false, count)
+  for index in 0..count {
+    let block = ssa.BlockId(index)
+    if nest.innermost_loop(block) != Some(block) { continue }
+    mut headers.push(index)
+    if nest.enclosing_header(block) is Some(outer) && outer.index < has_inner.length() { has_inner[outer.index] = true }
+  }
+  headers.filter(fn(header) { has_inner.get(header) != Some(true) })
+}
+
+fn assign_crashes(blocks: List[ssa.Block], crashes: List[Bool], owners: mut List[Option[UInt64]]) {
+  let predecessors = ssa.map_predecessors(blocks)
+  for index in 0..owners.length() {
+    if crashes.get(index) != Some(true) || owners[index] is Some(_) { continue }
+    let Some(entering) = predecessors.get(ssa.BlockId(index)) else { continue }
+    let Some(first) = entering.first() else { continue }
+    let owner = owners.get(first.index).unwrap_or(None)
+    if entering.all(fn(source) { source.index < index && owners.get(source.index) == Some(owner) }) { owners[index] = owner }
+  }
+}
+
+internal type InnermostLoops(members: List[List[UInt64]], is_nested: List[Bool])
+
+internal fn find_innermost_loops(function: checker.Function) -> InnermostLoops {
+  let blocks = function.draft().blocks
+  let nest = function.find_loops()
+  let headers = list_innermost_headers(nest)
+  if headers.is_empty() { return InnermostLoops(members: [], is_nested: []) }
+  var numbers: Map[UInt64, UInt64] = [:]
+  for number, header in headers.enumerate() { mut numbers.insert(header, number) }
+  var owners: List[Option[UInt64]] = List.generate(blocks.length(), fn(index) {
+    match nest.innermost_loop(ssa.BlockId(index)) {
+      Some(header) => copy numbers.get(header.index)
+      None => None
+    }
+  })
+  assign_crashes(blocks, find_crashing_blocks(blocks), mut owners)
+  var members: List[List[UInt64]] = List.filled([], count: headers.length())
+  for index, owner in owners.enumerate() {
+    if owner is Some(number) && number < members.length() { mut members[number].push(index) }
+  }
+  var listed = InnermostLoops(members: [], is_nested: [])
+  for header, blocks_of_loop in headers.zip(members) {
+    if blocks_of_loop.length() > greatest_block_count { continue }
+    mut listed.members.push(copy blocks_of_loop)
+    mut listed.is_nested.push(nest.enclosing_header(ssa.BlockId(header)) is Some(_))
+  }
+  own listed
+}
+
+internal fn InnermostLoops.retain(self, is_chosen: List[Bool]) -> InnermostLoops {
+  var retained = InnermostLoops(members: [], is_nested: [])
+  for number, members in self.members.enumerate() {
+    if is_chosen.get(number) == Some(true) && self.is_nested.get(number) is Some(is_nested) {
+      mut retained.members.push(copy members)
+      mut retained.is_nested.push(is_nested)
+    }
+  }
+  own retained
+}
+
+internal type LoopCode(
+  values: view List[ssa.Value],
+  blocks: view List[ssa.Block],
+  sets: view exposure.BlockSets,
+  uses: view exposure.SetUses,
+  varying: List[List[ssa.ValueId]],
+  crashes: List[Bool],
+  is_cold: List[Bool],
+  joins_paths: List[Bool],
+  arrivals: Map[ssa.ValueId, List[Arrival]],
+)
+
+internal type Arrival(source: ssa.BlockId, guard: Option[Guard], argument: ssa.ValueId)
+
+fn list_arrivals(blocks: List[ssa.Block], sets: exposure.BlockSets) -> Map[ssa.ValueId, List[Arrival]] {
+  var arrivals: Map[ssa.ValueId, List[Arrival]] = [:]
+  for index, block in blocks.enumerate() {
+    let source = ssa.BlockId(index)
+    for position in 0..block.terminator.edge_count() {
+      let edge = block.terminator.edge(position)
+      if edge.target.index <= index || sets.owner_of(source) is None || sets.owner_of(source) != sets.owner_of(edge.target) { continue }
+      let Some(target) = blocks.get(edge.target.index) else { continue }
+      let guard = if block.terminator is Branch(condition, ..) { Some(Guard(condition, holds: position == 0)) } else { None }
+      for order, parameter in target.parameters.enumerate() {
+        if edge.arguments.get(order) is Some(argument) {
+          mut arrivals.get_or_insert(parameter, default: []).push(Arrival(source, guard, argument))
+        }
+      }
+    }
+  }
+  own arrivals
+}
+
+fn find_joins(blocks: List[ssa.Block]) -> List[Bool] {
+  var is_entered: List[Bool] = List.filled(false, count: blocks.length())
+  var joins: List[Bool] = List.filled(false, count: blocks.length())
+  for block in blocks {
+    for position in 0..block.terminator.edge_count() {
+      let target = block.terminator.edge(position).target.index
+      if target >= joins.length() || target >= is_entered.length() { continue }
+      if is_entered[target] { joins[target] = true }
+      is_entered[target] = true
+    }
+  }
+  own joins
+}
+
+fn list_varying_values(uses: exposure.SetUses, set_count: UInt64) -> List[List[ssa.ValueId]] {
+  var varying: List[List[ssa.ValueId]] = List.filled([], count: set_count)
+  for index, origin in uses.origins.enumerate() {
+    if origin is Some(set) && set < varying.length() { mut varying[set].push(ssa.ValueId(index)) }
+  }
+  own varying
+}
+
+internal fn read_loops(
+  header: ssa.Header, values: List[ssa.Value], blocks: List[ssa.Block], sets: exposure.BlockSets, uses: exposure.SetUses,
+) -> LoopCode {
+  let crashes = find_crashing_blocks(blocks)
+  var is_cold: List[Bool] = List.with_capacity(blocks.length())
+  for index, block in blocks.enumerate() {
+    mut is_cold.push(has_flag(crashes, ssa.BlockId(index)) || calls_cold_code(header, block))
+  }
+  LoopCode(
+    values, blocks, sets, uses, varying: list_varying_values(uses, set_count: sets.members.length()), own crashes, own is_cold,
+    joins_paths: find_joins(blocks), arrivals: list_arrivals(blocks, sets),
+  )
+}
+
+internal fn LoopCode.members(self, number: UInt64) -> List[UInt64] {
+  (copy self.sets.members.get(number)).unwrap_or([])
+}
+
+internal fn LoopCode.is_cold_at(self, block: ssa.BlockId) -> Bool {
+  has_flag(self.is_cold, block)
+}
+
+internal type Guard(condition: ssa.ValueId, holds: Bool)
+
+internal fn LoopCode.list_guards(self, dominators: dominance.Dominators, number: UInt64, block: ssa.BlockId) -> List[Guard] {
+  let header = (copy self.members(number).first()).map(fn(index) { ssa.BlockId(index) })
+  var guards: List[Guard] = []
+  var current = block
+  while self.sets.owner_of(current) == Some(number) && current.index < dominators.block_count()
+    decreases current.index
+  {
+    let dominator = dominators.immediate_dominator(current)
+    if dominator.index >= current.index || Some(dominator) == header { break }
+    if self.blocks.get(dominator.index) is Some((terminator: Branch(condition, yes, no), ..)) && yes.target != no.target
+      && !has_flag(self.crashes, yes.target) && !has_flag(self.crashes, no.target)
+      && !has_flag(self.joins_paths, current)
+    {
+      if yes.target == current { mut guards.push(Guard(condition, holds: true)) }
+      if no.target == current { mut guards.push(Guard(condition, holds: false)) }
+    }
+    current = dominator
+  }
+  own guards
+}
+
+internal type CrashTest(block: ssa.BlockId, condition: ssa.ValueId, passes_when: Bool, continuation: ssa.BlockId)
+
+internal fn LoopCode.list_crash_tests(self, number: UInt64) -> List[CrashTest] {
+  let members = self.members(number)
+  members.filter_map(fn(index) {
+    let block = ssa.BlockId(index)
+    if members.first() == Some(index) || self.is_cold_at(block) { return None }
+    let Branch(condition, yes, no) = self.blocks.get(index)?.terminator else { return None }
+    let crashes_on_yes = has_flag(self.crashes, yes.target)
+    if crashes_on_yes == has_flag(self.crashes, no.target) { return None }
+    Some(CrashTest(
+      block, condition, passes_when: !crashes_on_yes, continuation: if crashes_on_yes { no.target } else { yes.target },
+    ))
+  })
+}

@@ -1,0 +1,121 @@
+use backend.optimization.addresses
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.dominance
+use backend.symbol
+
+type AllocationStep = Allocates(address: ssa.ValueId) | Frees(address: ssa.ValueId)
+
+fn describe_allocation(header: ssa.Header, step: ssa.Step) -> Option[AllocationStep] {
+  match step {
+    Allocate(address, ..) => Some(AllocationStep.Allocates(address))
+    Free(address, ..) => Some(AllocationStep.Frees(address))
+    Call(callee, arguments, results, ..) => {
+      let called = header.find_defined(callee)?
+      if called == symbol.buffer_routine_symbol(symbol.BufferRoutine.Free) {
+        Some(AllocationStep.Frees(address: copy arguments.first()?))
+      } else if called == symbol.buffer_routine_symbol(symbol.BufferRoutine.Allocate)
+        || called == symbol.buffer_routine_symbol(symbol.BufferRoutine.Resize)
+      {
+        Some(AllocationStep.Allocates(address: copy results.first()?))
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+internal type Allocations(refined: Map[ssa.ValueId, addresses.Address], roots: Set[ssa.ValueId])
+
+internal fn find_allocations(draft: ssa.Draft) -> Allocations {
+  var roots: Set[ssa.ValueId] = []
+  for block in draft.blocks {
+    for step in block.steps {
+      if describe_allocation(draft.header, step) is Some(Allocates(address)) { mut roots.insert(address) }
+    }
+  }
+  Allocations(refined: addresses.locate_refinements(draft), own roots)
+}
+
+internal fn Allocations.is_private(self, values: List[ssa.Value], address: ssa.ValueId) -> Bool {
+  let located = addresses.locate(values, self.refined, address)
+  !(located.origin is Value(_)) || self.roots.contains(located.root)
+}
+
+type SettledWrite(block: ssa.BlockId, step_index: UInt64, contents: ssa.ValueId)
+
+internal type SettledMemory(allocations: Allocations, last_writes: Map[ssa.ValueId, SettledWrite])
+
+fn SettledMemory.forget(mut self, values: List[ssa.Value], address: ssa.ValueId) {
+  if !(ssa.find_scalar_type(values, address) is Some(Pointer)) { return }
+  mut self.allocations.roots.remove(addresses.locate(values, self.allocations.refined, address).root)
+}
+
+fn SettledMemory.record_write(
+  mut self, values: List[ssa.Value], dominators: dominance.Dominators, address: ssa.ValueId, write: SettledWrite,
+)
+  requires write.block.index < dominators.block_count()
+{
+  let root = addresses.locate(values, self.allocations.refined, address).root
+  if !self.allocations.roots.contains(root) { return }
+  if self.last_writes.get(root) is Some(earlier) && !dominators.dominates(earlier.block, block: write.block) {
+    mut self.allocations.roots.remove(root)
+  }
+  mut self.last_writes.insert(root, write)
+}
+
+fn SettledMemory.inspect_values(mut self, values: List[ssa.Value]) {
+  for value in values {
+    match value {
+      Computed(ElementAddress(index, ..)) => mut self.forget(values, index)
+      Computed(Compare(..)) | Parameter(_) | Output(_) => {}
+      Computed(operation) => for operand in operation.operands() { mut self.forget(values, operand.value) }
+    }
+  }
+}
+
+internal fn find_settled_memory(function: checker.Function) -> SettledMemory {
+  let draft = function.draft()
+  var settled = SettledMemory(allocations: find_allocations(draft), last_writes: [:])
+  if settled.allocations.roots.is_empty() { return own settled }
+  mut settled.inspect_values(draft.values)
+  for index in 0..draft.blocks.length() {
+    let block = ssa.BlockId(index)
+    for step_index, step in draft.blocks[index].steps.enumerate() {
+      match step {
+        Refine(..) | Load(..) | Allocate(..) | Free(..) => {}
+        Store(address, value, contents) => {
+          mut settled.forget(draft.values, value)
+          mut settled.record_write(
+            draft.values, function.dominators(), address, SettledWrite(block, step_index, contents: contents.output),
+          )
+        }
+        Copy(target, contents, ..) => mut settled.record_write(
+          draft.values, function.dominators(), address: target, SettledWrite(block, step_index, contents: contents.output),
+        )
+        Call(..) if describe_allocation(draft.header, step) is Some(Frees(_)) => {}
+        _ => for operand in step.operands() { mut settled.forget(draft.values, operand) }
+      }
+    }
+    for operand in draft.blocks[index].terminator.operands() { mut settled.forget(draft.values, operand) }
+    for edge in draft.blocks[index].terminator.edges() {
+      for argument in edge.arguments { mut settled.forget(draft.values, argument) }
+    }
+  }
+  own settled
+}
+
+internal fn SettledMemory.find_last_contents(
+  self, function: checker.Function, address: ssa.ValueId, block: ssa.BlockId, step_index: UInt64,
+) -> Option[ssa.ValueId] {
+  if self.allocations.roots.is_empty() || block.index >= function.dominators().block_count() { return None }
+  let root = addresses.locate(function.draft().values, self.allocations.refined, address).root
+  let written = self.last_writes.get(root)?
+  let is_before = if written.block == block {
+    written.step_index < step_index
+  } else {
+    function.dominators().dominates(written.block, block)
+  }
+  if self.allocations.roots.contains(root) && is_before { Some(written.contents) } else { None }
+}

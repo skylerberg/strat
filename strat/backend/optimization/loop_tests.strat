@@ -1,422 +1,131 @@
-use backend.meaning
-use backend.optimization.facts
-use backend.optimization.loop_copies
+use backend.optimization.block_copies
+use backend.optimization.copy_price
+use backend.optimization.exposure
+use backend.optimization.innermost_loops
 use backend.optimization.loop_counters
-use backend.scalar
+use backend.optimization.loop_ends
+use backend.optimization.loop_work
 use backend.ssa
 use backend.ssa.checker
+use backend.ssa.dominance
+use standard.numbers.integers
 
-let max_copied_operations: UInt64 = 96
-let max_expression_depth: UInt64 = 16
-let fewest_tests_in_loop: UInt64 = 2
-let fewest_tests: UInt64 = 3
+type SeparatedLoop(set: UInt64, all_pass: ssa.ValueId, tests: List[innermost_loops.CrashTest])
 
-let unsigned: scalar.Signedness = scalar.Signedness.Unsigned
-
-type CrashTest(block: ssa.BlockId, condition: ssa.ValueId, passes_when: Bool, continuation: ssa.BlockId)
-
-fn list_crash_tests(
-  blocks: List[ssa.Block], regions: loop_copies.LoopRegions, region: loop_copies.LoopRegion,
-) -> List[CrashTest] {
-  var tests: List[CrashTest] = []
-  for index in region.blocks {
-    if index == region.header.index || loop_copies.has_flag(regions.leads_to_crash, index) { continue }
-    let Some(block) = blocks.get(index) else { continue }
-    let Branch(condition, yes, no) = block.terminator else { continue }
-    let crashes_on_yes = loop_copies.has_flag(regions.leads_to_crash, yes.target.index)
-    if crashes_on_yes == loop_copies.has_flag(regions.leads_to_crash, no.target.index) { continue }
-    mut tests.push(CrashTest(
-      block: ssa.BlockId(index), condition, passes_when: !crashes_on_yes,
-      continuation: if crashes_on_yes { no.target } else { yes.target },
-    ))
+fn count_conditions(values: List[ssa.Value], root: ssa.ValueId, first: UInt64) -> UInt64 {
+  var required = Set.from_elements([root])
+  var count: UInt64 = 0
+  for distance in 1..values.length() + 1
+    invariant count < distance
+  {
+    let index = values.length() - distance
+    if index < first { break }
+    if !required.contains(ssa.ValueId(index)) { continue }
+    if values[index] is Computed(operation) && !(operation is Constant(..)) {
+      count += 1
+      for operand in operation.operands() { mut required.insert(operand.value) }
+    }
   }
-  own tests
+  count
 }
 
-type Ends(first: ssa.ValueId, last: ssa.ValueId)
-
-type Preheader(
-  values: List[ssa.Value],
-  region: UInt64,
-  counter: loop_counters.LoopCounter,
-  counted: Ends,
-  parallel: Map[ssa.ValueId, ssa.ValueId],
-  known: Map[ssa.ValueId, Option[Ends]],
-  conditions: List[ssa.ValueId],
-)
-
-fn add_operation(values: mut List[ssa.Value], operation: own ssa.Operation) -> ssa.ValueId {
-  let computed = ssa.ValueId(values.length())
-  mut values.push(ssa.Value.Computed(own operation))
-  computed
+fn price_separation(
+  code: innermost_loops.LoopCode, set: UInt64, tests: List[innermost_loops.CrashTest], condition_count: UInt64, budget: UInt64,
+) -> Option[UInt64] {
+  var decisions = loop_work.Decisions.none()
+  for test in tests { mut decisions.taken.insert(test.block, test.continuation) }
+  let written = loop_work.measure_loop(code, set, loop_work.Decisions.none())?
+  let separated = loop_work.measure_loop(code, set, decisions)?
+  let saved = integers.checked_subtract(written.repeated, separated.repeated)?
+  let gain = integers.checked_subtract(integers.checked_multiply(copy_price.loop_frequency, saved)?, condition_count)?
+  let growth = integers.checked_add(separated.size, condition_count)?
+  if growth > budget { return None }
+  let _ = copy_price.measure_surplus(gain, growth)?
+  Some(growth)
 }
 
-fn Preheader.number(mut self, width: scalar.Width, bits: UInt64) -> ssa.ValueId {
-  add_operation(mut self.values, ssa.Operation.Constant(type: scalar.Scalar.Integer(width), bits))
+type Separation(loops: List[SeparatedLoop], values: List[ssa.Value])
+
+fn list_entering_values(
+  blocks: List[ssa.Block], predecessors: Map[ssa.BlockId, List[ssa.BlockId]], entrance: ssa.BlockId,
+) -> List[ssa.ValueId] {
+  if predecessors.get(entrance) is Some(sources) && sources.length() == 1
+    && blocks.get(sources[0].index) is Some(source)
+  {
+    let entering = source.terminator.edges().filter(fn(edge) { edge.target == entrance })
+    if entering.length() == 1 { return copy entering[0].arguments }
+  }
+  match blocks.get(entrance.index) {
+    Some(block) => copy block.parameters
+    None => []
+  }
 }
 
-fn Preheader.combine(
-  mut self, operator: meaning.IntegerBinary, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
-) -> ssa.ValueId {
-  add_operation(
-    mut self.values, ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width), left, right),
+fn plan_separation(copies: block_copies.Copies, header: ssa.Header, limit: UInt64) -> Result[Separation, ssa.Violation] {
+  let dominators = dominance.find_dominators(copies.blocks)?
+  let predecessors = ssa.map_predecessors(copies.blocks)
+  let code = innermost_loops.read_loops(header, copies.values, copies.blocks, copies.sets, copies.uses)
+  var planned = Separation(loops: [], values: copy copies.values)
+  var budget = limit
+  for set in 0..copies.sets.members.length() {
+    let Some(counter) = loop_counters.find_counter(code, set) else { continue }
+    let Some(entrance) = copies.entrance_of(set) else { continue }
+    let received = list_entering_values(copies.blocks, predecessors, entrance)
+    if !counter.stops_at_limit() { continue }
+    let Some(start) = copy received.get(counter.position) else { continue }
+    let value_count = planned.values.length()
+    let companions = counter.list_companions(code, set)
+    var search = loop_ends.search_ends(own planned.values, set, counter, companions, received, start)
+    let tests = mut search.settle_all(code.list_crash_tests(set), code, dominators)
+    let all_pass = mut search.join_conditions()
+    planned.values = own search.values
+    let condition_count = count_conditions(planned.values, all_pass, first: value_count)
+    if !tests.is_empty() && price_separation(code, set, tests, condition_count, budget) is Some(growth) && growth <= budget {
+      budget -= growth
+      mut planned.loops.push(SeparatedLoop(set, all_pass, own tests))
+    }
+  }
+  Ok(own planned)
+}
+
+fn copy_without_tests(copies: mut block_copies.Copies, separated: SeparatedLoop) {
+  let Some(entrance) = copies.entrance_of(separated.set) else { return }
+  let Some(members) = copy copies.sets.members.get(separated.set) else { return }
+  let copied = mut copies.copy_blocks(separated.set, members)
+  for test in separated.tests { mut copies.decide(copied.place_of(test.block), holds: test.passes_when) }
+  for index in members { mut copies.retarget(copied.place_of(ssa.BlockId(index)), change: fn(target) { copied.place_of(target) }) }
+  if entrance.index >= copies.blocks.length() { return }
+  let Jump(entering) = copy copies.blocks[entrance.index].terminator else { return }
+  copies.blocks[entrance.index].terminator = ssa.Terminator.Branch(
+    condition: separated.all_pass, yes: ssa.Edge(target: copied.place_of(entering.target), arguments: copy entering.arguments),
+    no: copy entering,
   )
 }
 
-fn Preheader.compare(
-  mut self, comparison: meaning.IntegerComparison, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
-) -> ssa.ValueId {
-  add_operation(
-    mut self.values,
-    ssa.Operation.Compare(comparison: meaning.Comparison.OfIntegers(comparison, width), left, right),
-  )
-}
-
-fn Preheader.require_order(mut self, width: scalar.Width, low: ssa.ValueId, high: ssa.ValueId) {
-  let condition = mut self.compare(meaning.IntegerComparison.LessOrEqual(unsigned), width, left: low, right: high)
-  mut self.conditions.push(condition)
-}
-
-fn Preheader.combine_ends(
-  mut self, operator: meaning.IntegerBinary, width: scalar.Width, left: Ends, right: Ends,
-) -> Ends {
-  Ends(
-    first: mut self.combine(operator, width, left.first, right: right.first),
-    last: mut self.combine(operator, width, left.last, right: right.last),
-  )
-}
-
-fn Preheader.add_ends(mut self, width: scalar.Width, left: Ends, right: Ends) -> Ends {
-  let sums = mut self.combine_ends(meaning.IntegerBinary.Add, width, left, right)
-  mut self.require_order(width, low: left.last, high: sums.last)
-  sums
-}
-
-fn Preheader.lower_ends(mut self, width: scalar.Width, reduced: Ends, amount: ssa.ValueId) -> Ends {
-  mut self.require_order(width, low: amount, high: reduced.first)
-  mut self.combine_ends(meaning.IntegerBinary.Subtract, width, left: reduced, right: Ends(first: amount, last: amount))
-}
-
-fn Preheader.multiply_ends(mut self, width: scalar.Width, left: Ends, right: Ends) -> Ends {
-  let high = mut self.combine(meaning.IntegerBinary.MultiplyHigh(unsigned), width, left.last, right: right.last)
-  let zero = mut self.number(width, bits: 0)
-  let fits = mut self.compare(meaning.IntegerComparison.Equal, width, left: high, right: zero)
-  mut self.conditions.push(fits)
-  mut self.combine_ends(meaning.IntegerBinary.Multiply, width, left, right)
-}
-
-fn Preheader.shift_ends(mut self, width: scalar.Width, shifted: Ends, amount: UInt64) -> Option[Ends] {
-  if amount >= 8 * width.bytes() { return None }
-  let limit = mut self.number(width, bits: meaning.maximum_of(width) >> amount)
-  mut self.require_order(width, low: shifted.last, high: limit)
-  let count = mut self.number(width, bits: amount)
-  Some(mut self.combine_ends(
-    meaning.IntegerBinary.ShiftLeft, width, left: shifted, right: Ends(first: count, last: count),
-  ))
-}
-
-fn Preheader.combine_monotone(
-  mut self, operator: meaning.IntegerBinary, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
-  traced: loop_copies.LoopValues, depth: UInt64,
-) -> Option[Ends]
-  decreases depth
-{
-  if depth == 0 { return None }
-  let constant = loop_counters.constant_of(self.values, right)
-  let left_ends = mut self.find_ends(left, traced, depth - 1)?
-  match operator {
-    Add => {
-      if constant is Some(bits) && bits > meaning.maximum_of(width) / 2 {
-        let amount = mut self.number(width, bits: meaning.truncate(width, meaning.wrapping_difference(0, bits)))
-        return Some(mut self.lower_ends(width, reduced: left_ends, amount))
-      }
-      let right_ends = mut self.find_ends(right, traced, depth - 1)?
-      Some(mut self.add_ends(width, left_ends, right_ends))
-    }
-    Subtract => {
-      if traced.varies_in(right, self.region) { return None }
-      Some(mut self.lower_ends(width, reduced: left_ends, amount: right))
-    }
-    Multiply => {
-      let right_ends = mut self.find_ends(right, traced, depth - 1)?
-      Some(mut self.multiply_ends(width, left_ends, right_ends))
-    }
-    MultiplyHigh(Unsigned) => {
-      let right_ends = mut self.find_ends(right, traced, depth - 1)?
-      Some(mut self.combine_ends(operator, width, left_ends, right_ends))
-    }
-    ShiftLeft => mut self.shift_ends(width, shifted: left_ends, amount: constant?)
-    ShiftRight(Unsigned) | Divide(Unsigned) => {
-      if constant? == 0 { return None }
-      Some(mut self.combine_ends(operator, width, left: left_ends, right: Ends(first: right, last: right)))
-    }
-    _ => None
-  }
-}
-
-fn Preheader.convert_monotone(
-  mut self, conversion: meaning.Conversion, value: ssa.ValueId, traced: loop_copies.LoopValues, depth: UInt64,
-) -> Option[Ends]
-  decreases depth
-{
-  if depth == 0 { return None }
-  let converted = mut self.find_ends(value, traced, depth - 1)?
-  match conversion {
-    ZeroExtend(..) => {}
-    TruncateInteger(source, target) => {
-      let limit = mut self.number(source, bits: meaning.maximum_of(target))
-      mut self.require_order(source, low: converted.last, high: limit)
-    }
-    _ => return None
-  }
-  Some(Ends(
-    first: add_operation(mut self.values, ssa.Operation.Convert(conversion, value: converted.first)),
-    last: add_operation(mut self.values, ssa.Operation.Convert(conversion, value: converted.last)),
-  ))
-}
-
-fn Preheader.follow_counter(mut self, started: ssa.ValueId) -> Ends {
-  let width = self.counter.width
-  let traveled = mut self.combine(meaning.IntegerBinary.Subtract, width, self.counted.last, right: self.counted.first)
-  let last = mut self.combine(meaning.IntegerBinary.Add, width, started, right: traveled)
-  mut self.require_order(width, low: started, high: last)
-  Ends(first: started, last)
-}
-
-fn Preheader.find_ends(
-  mut self, value: ssa.ValueId, traced: loop_copies.LoopValues, depth: UInt64,
-) -> Option[Ends]
-  decreases depth
-{
-  if !traced.varies_in(value, self.region) { return Some(Ends(first: value, last: value)) }
-  if value == self.counter.parameter { return Some(self.counted) }
-  if self.known.get(value) is Some(remembered) { return remembered }
-  if depth == 0 { return None }
-  let ends = match copy self.values.get(value.index) {
-    Some(Computed(Binary(operator: OnIntegers(operator, width), left, right))) =>
-      mut self.combine_monotone(operator, width, left, right, traced, depth - 1)
-    Some(Computed(Convert(conversion, value: converted))) =>
-      mut self.convert_monotone(conversion, converted, traced, depth - 1)
-    Some(Parameter(_)) => match copy self.parallel.get(value) {
-      Some(started) => Some(mut self.follow_counter(started))
-      None => None
-    }
-    _ => None
-  }
-  mut self.known.insert(value, ends)
-  ends
-}
-
-fn Preheader.is_sum_with(self, sum: ssa.ValueId, addend: ssa.ValueId, width: scalar.Width) -> Bool {
-  match self.values.get(sum.index) {
-    Some(Computed(Binary(operator: OnIntegers(operator: Add, width: summed), left, right))) => {
-      let raises = match loop_counters.constant_of(self.values, right) {
-        Some(bits) => bits <= meaning.maximum_of(width) / 2
-        None => true
-      }
-      summed == width && raises && (left == addend || right == addend)
-    }
-    _ => false
-  }
-}
-
-fn Preheader.settle_order(mut self, test: facts.IntegerTest, traced: loop_copies.LoopValues) -> Bool {
-  let (comparison, width, left, right) = test
-  if comparison is LessOrEqual(_) && self.is_sum_with(sum: right, addend: left, width) {
-    return mut self.find_ends(right, traced, max_expression_depth) is Some(_)
-  }
-  let left_varies = traced.varies_in(left, self.region)
-  if left_varies && traced.varies_in(right, self.region) { return false }
-  let varying = if left_varies { left } else { right }
-  let Some(ends) = mut self.find_ends(varying, traced, max_expression_depth) else { return false }
-  let condition = if left_varies {
-    mut self.compare(comparison, width, left: ends.last, right)
-  } else {
-    mut self.compare(comparison, width, left, right: ends.first)
-  }
-  mut self.conditions.push(condition)
-  true
-}
-
-fn Preheader.settle(mut self, test: CrashTest, traced: loop_copies.LoopValues) -> Bool {
-  if !traced.varies_in(test.condition, self.region) {
-    let failing = mut self.number(scalar.Width.Bits8, bits: 0)
-    let comparison = if test.passes_when { meaning.IntegerComparison.NotEqual } else { meaning.IntegerComparison.Equal }
-    let condition = mut self.compare(comparison, scalar.Width.Bits8, left: test.condition, right: failing)
-    mut self.conditions.push(condition)
-    return true
-  }
-  let Some(passing) = loop_counters.describe_test(self.values, test.condition, holds: test.passes_when) else {
-    return false
-  }
-  let (comparison, width, left, right) = passing
-  match comparison {
-    Less(Unsigned) | LessOrEqual(Unsigned) => mut self.settle_order(passing, traced)
-    Equal if loop_counters.constant_of(self.values, right) == Some(0) => mut self.settle_order(
-      facts.IntegerTest(comparison: meaning.IntegerComparison.LessOrEqual(unsigned), width, left, right), traced,
-    )
-    _ => false
-  }
-}
-
-fn Preheader.settle_all(mut self, tests: List[CrashTest], traced: loop_copies.LoopValues) -> List[CrashTest] {
-  var settled: List[CrashTest] = []
-  for test in tests {
-    let conditions = copy self.conditions
-    if mut self.settle(test, traced) {
-      mut settled.push(test)
-    } else {
-      self.conditions = own conditions
-      self.known = [:]
-    }
-  }
-  own settled
-}
-
-fn Preheader.join_conditions(mut self) -> ssa.ValueId {
-  var joined = mut self.number(scalar.Width.Bits8, bits: 1)
-  for condition in copy self.conditions {
-    joined = mut self.combine(meaning.IntegerBinary.And, scalar.Width.Bits8, left: joined, right: condition)
-  }
-  joined
-}
-
-fn find_last(values: mut List[ssa.Value], counter: loop_counters.LoopCounter) -> Option[ssa.ValueId] {
-  let is_exclusive = match counter.test {
-    AtMost(Unsigned) => false
-    Below(Unsigned) => true
-    Differs if counter.step == 1 => true
-    Differs | Below(Signed) | AtMost(Signed) => return None
-  }
-  if !is_exclusive { return Some(counter.limit) }
-  let one = add_operation(mut values, ssa.Operation.Constant(type: scalar.Scalar.Integer(counter.width), bits: 1))
-  Some(add_operation(mut values, ssa.Operation.Binary(
-    operator: meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Subtract, width: counter.width),
-    left: counter.limit, right: one,
-  )))
-}
-
-fn Preheader.require_counting(mut self) {
-  let width = self.counter.width
-  if self.counter.test is Differs { mut self.require_order(width, low: self.counted.first, high: self.counted.last) }
-  if self.counter.step != 1 || self.counter.test is AtMost(_) {
-    let step = mut self.number(width, bits: self.counter.step)
-    let beyond = mut self.combine(meaning.IntegerBinary.Add, width, left: self.counted.last, right: step)
-    mut self.require_order(width, low: self.counted.last, high: beyond)
-  }
-}
-
-type SeparatedLoop(region: UInt64, entrance: ssa.BlockId, all_pass: ssa.ValueId, tests: List[CrashTest])
-
-fn add_entrance_parameters(values: mut List[ssa.Value], header: ssa.Block) -> List[ssa.ValueId] {
-  var received: List[ssa.ValueId] = []
-  for parameter in header.parameters {
-    let entrance_parameter = ssa.ValueId(values.length())
-    if copy values.get(parameter.index) is Some(described) { mut values.push(own described) }
-    mut received.push(entrance_parameter)
-  }
-  own received
-}
-
-fn is_worth_separating(
-  tests: List[CrashTest], traced: loop_copies.LoopValues, number: UInt64, is_nested: Bool,
-) -> Bool {
-  if !is_nested { return tests.length() >= fewest_tests }
-  tests.length() >= fewest_tests_in_loop || tests.any(fn(test) { !traced.varies_in(test.condition, number) })
-}
-
-fn separate(
-  closed: mut loop_copies.ClosedLoops, regions: loop_copies.LoopRegions, traced: loop_copies.LoopValues,
-  predecessors: Map[ssa.BlockId, List[ssa.BlockId]], number: UInt64,
-) -> Option[SeparatedLoop] {
-  let region = copy closed.regions.get(number)?
-  let header = copy closed.blocks.get(region.header.index)?
-  let counter = loop_counters.find_counter(closed.values, closed.blocks, regions, number, traced)?
-  let tests = list_crash_tests(closed.blocks, regions, region)
-  let received = add_entrance_parameters(mut closed.values, header)
-  let last = find_last(mut closed.values, counter)?
-  let first = copy received.get(counter.position)?
-  var parallel: Map[ssa.ValueId, ssa.ValueId] = [:]
-  for position, parameter in header.parameters.enumerate() {
-    let step = loop_counters.find_step(closed.values, closed.blocks, region, counter.width, parameter, position)
-    if step == Some(counter.step) && received.get(position) is Some(started) { mut parallel.insert(parameter, started) }
-  }
-  var preheader = Preheader(
-    values: own closed.values, region: number, own counter, counted: Ends(first, last), own parallel, known: [:],
-    conditions: [],
-  )
-  mut preheader.require_counting()
-  let settled = mut preheader.settle_all(tests, traced)
-  let all_pass = mut preheader.join_conditions()
-  closed.values = own preheader.values
-  if !is_worth_separating(settled, traced, number, region.is_nested) { return None }
-  let entrance = ssa.BlockId(closed.blocks.length())
-  let entering = ssa.Edge(target: region.header, arguments: copy received)
-  mut closed.blocks.push(ssa.Block(parameters: own received, steps: [], terminator: ssa.Terminator.Jump(own entering)))
-  if predecessors.get(region.header) is Some(sources) {
-    for source in sources {
-      if regions.owner_of(source) == Some(number) { continue }
-      mut closed.retarget(source, change: fn(target) { if target == region.header { entrance } else { target } })
-    }
-  }
-  Some(SeparatedLoop(region: number, entrance, all_pass, tests: own settled))
-}
-
-fn copy_without_tests(closed: mut loop_copies.ClosedLoops, separated: SeparatedLoop) {
-  let Some(region) = copy closed.regions.get(separated.region) else { return }
-  let copied = mut closed.copy_blocks(separated.region, region.blocks)
-  for test in separated.tests { mut closed.always_take(copied.place_of(test.block), test.continuation) }
-  for index in region.blocks {
-    mut closed.retarget(copied.place_of(ssa.BlockId(index)), change: fn(target) { copied.place_of(target) })
-  }
-  if separated.entrance.index >= closed.blocks.length() { return }
-  let arguments = copy closed.blocks[separated.entrance.index].parameters
-  closed.blocks[separated.entrance.index].terminator = ssa.Terminator.Branch(
-    condition: separated.all_pass, yes: ssa.Edge(target: copied.place_of(region.header), arguments: copy arguments),
-    no: ssa.Edge(target: region.header, own arguments),
-  )
-}
-
-fn choose_regions(function: checker.Function, regions: loop_copies.LoopRegions) -> List[Bool] {
-  let values = function.draft().values
-  let blocks = function.draft().blocks
-  let region_count = regions.regions.length()
-  let traced = loop_copies.trace_loop_values(values, blocks, regions)
-  let members = traced.list_members(values, region_count)
-  let escapes = traced.list_claims_that_escape(values, region_count)
-  var is_chosen: List[Bool] = []
-  for number, region in regions.regions.enumerate() {
-    let size = match members.get(number) {
-      Some(operations) => loop_copies.count_hot_operations(values, blocks, regions, region, operations)
-      None => None
-    }
-    mut is_chosen.push(
-      !loop_copies.has_flag(escapes, number)
-        && size is Some(operations)
-        && operations <= max_copied_operations
-        && is_worth_separating(list_crash_tests(blocks, regions, region), traced, number, region.is_nested)
-        && loop_counters.find_counter(values, blocks, regions, number, traced) is Some(_),
-    )
-  }
-  own is_chosen
+fn choose_loops(function: checker.Function, loops: innermost_loops.InnermostLoops) -> List[Bool] {
+  let draft = function.draft()
+  let sets = exposure.BlockSets.over(copy loops.members, block_count: draft.blocks.length())
+  let uses = exposure.trace_uses(draft.values, draft.blocks, sets)
+  let code = innermost_loops.read_loops(draft.header, draft.values, draft.blocks, sets, uses)
+  List.generate(loops.members.length(), fn(number) {
+    !code.list_crash_tests(number).is_empty() && loop_counters.find_counter(code, number) is Some(counter)
+      && counter.stops_at_limit()
+  })
 }
 
 internal fn separate_loop_tests(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
-  let regions = loop_copies.find_regions(function)
-  if regions.regions.is_empty() { return Ok(own function) }
-  let is_chosen = choose_regions(function, regions)
-  if !is_chosen.contains(true) { return Ok(own function) }
-  let chosen = regions.retain(is_chosen)
-  let code = ssa.Code(values: copy function.draft().values, blocks: copy function.draft().blocks)
-  var closed = loop_copies.close_loops(own code, function.dominators(), chosen)
-  let traced = loop_copies.trace_loop_values(closed.values, closed.blocks, chosen)
-  let predecessors = ssa.map_predecessors(closed.blocks)
-  var separated: List[SeparatedLoop] = []
-  for number in 0..chosen.regions.length() {
-    if separate(mut closed, chosen, traced, predecessors, number) is Some(loop) { mut separated.push(copy loop) }
-  }
+  let loops = innermost_loops.find_innermost_loops(function)
+  if loops.members.is_empty() { return Ok(own function) }
+  let chosen = loops.retain(choose_loops(function, loops))
+  if chosen.members.is_empty() { return Ok(own function) }
+  let draft = function.draft()
+  let Some(size) = loop_work.measure_function(draft) else { return Ok(own function) }
+  let limit = copy_price.limit_growth(size)
+  let code = ssa.Code(values: copy draft.values, blocks: copy draft.blocks)
+  var copies = block_copies.isolate_sets(own code, chosen.members, entrances: block_copies.Entrances.OfEachSet)?
+  let (loops: separated, values) = plan_separation(copies, draft.header, limit)?
   if separated.is_empty() { return Ok(own function) }
-  for loop in separated { copy_without_tests(mut closed, loop) }
-  let opened = (own function).open()
-  loop_copies.finish_copies(own opened.shell, own closed)
+  copies.values = own values
+  for loop in separated { copy_without_tests(mut copies, loop) }
+  (own copies).finish((own function).open().shell)
 }
