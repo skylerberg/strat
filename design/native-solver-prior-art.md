@@ -92,14 +92,25 @@ always states a lemma. *Read.*
 - A complete procedure for real polynomials, such as cylindrical coverings,
   is large and does not decide integers.
 
+## What the experiments showed
+
+Each change below ran on the stored queries of the standard library: those
+that Z3 proves and the native solver does not, and 2,930 that both prove.
+
+| Change | Result | Decision |
+|---|---|---|
+| A bound settles every atom of the same term | One more query proven, none lost | Kept |
+| A row settles the atoms of its basic term | 24 queries lost to the cost of scanning. Without a charge for the scan it proves nothing new. | Rejected |
+| Chronological backtracking beyond 1, 20 and 100 levels | One or two queries gained, and one to six lost | Rejected |
+
+The differences in points 1 and 2 are therefore real, but they do not explain
+the queries that fail.
+
 ## Order of work
 
-1. Propagation with an explanation on demand, starting with bounds. It adds
-   the missing kind of result, and it reduces the decisions of point 3.
-2. Chronological backtracking, which stays inside `satisfiability.strat`.
-3. Values that differ unless a constraint makes them equal.
-4. Incremental matching.
-5. Repair of products.
+1. Values that differ unless a constraint makes them equal.
+2. Incremental matching.
+3. Repair of products.
 
 ## Tests of prior art
 
@@ -110,15 +121,15 @@ repository, and a failure becomes a focused unit test.
 
 | Expected answer | Queries | Native | Z3 |
 |---|---|---|---|
-| Satisfiable | 227 | proves none of them, refutes the claim of 136 | proves none of them |
-| Unsatisfiable | 432 | proves 268 | proves 385 |
+| Satisfiable | 227 | proves none of them, refutes the claim of 138 | proves none of them |
+| Unsatisfiable | 432 | proved 268 at first, and 275 now | proves 385 |
 
-The 121 queries that Z3 proves and the native solver does not fall into these
+The 121 queries that Z3 proved and the native solver at first did not fall into these
 groups.
 
 | Group | Queries | Relevance to Strat |
 |---|---|---|
 | Quantifiers without a term to match | 87 | Low. The compiler infers triggers, and such a fact seldom holds in a program. |
-| Ground functions, mostly large puzzles | 15 | Mixed. Three small ones show a defect: a proposition that is an argument is never decided. |
-| Ground nonlinear arithmetic | 11 | High. One is that `x * m * y` is divisible by `m`. |
+| Ground functions, mostly large puzzles | 15 | Mixed. Three small ones show a defect: a proposition that is an argument was never decided, which is fixed. |
+| Ground nonlinear arithmetic | 11 | High. The divisibility of `x * m * y` by `m` is now a law. |
 | Ground linear arithmetic, with and without functions | 8 | Mixed. Most are puzzles that need a fast search. |
