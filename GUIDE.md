@@ -50,9 +50,11 @@ Appendix: [The strat Command](#appendix-the-strat-command).
 
 ### Setup and commands
 
-The `strat` binary checks, tests, builds, and runs Strat code on Linux and macOS
-(x86-64 and ARM64). It requires a C compiler for foreign code (`clang` or `cc`,
-override with `STRAT_CC`) and Z3 5.3.3 (`z3`, override with `STRAT_Z3`) on `PATH`.
+The `strat` binary checks, tests, builds, and runs Strat code on Linux (x86-64
+and ARM64) and macOS (ARM64). It requires a C compiler for foreign code (`clang`
+or `cc`, override with `STRAT_CC`) and Z3 5.3.3 (`z3`, override with `STRAT_Z3`)
+on `PATH`. A program for Linux needs glibc 2.34 or later; systems with musl, such
+as Alpine, are not supported.
 `install.sh` installs the latest release into `~/.strat`:
 
 ```text
@@ -2318,6 +2320,9 @@ not know its value, so it is no pattern and no part of another constant.
 The scheduler lets other tasks run while a foreign function blocks. Write
 `foreign nonblocking fn` for a short function that never waits, which saves
 the cost of telling the scheduler.
+
+C code that forks a running program may only call `exec` or `_exit` in the
+child. Running Strat code there is not supported.
 
 A foreign function without `from` is defined in the module's *companion*, the
 C file beside it. The companion of `sound/device.strat` is `sound/device.c`.

@@ -191,6 +191,11 @@ int32_t read_executable_path(strat_uint8_buffer *path) {
 #endif
 }
 
+void keep_ended_children(void) {
+  struct sigaction current;
+  if (sigaction(SIGCHLD, NULL, &current) == 0 && current.sa_handler == SIG_IGN) signal(SIGCHLD, SIG_DFL);
+}
+
 int32_t await_process(int32_t process, uint8_t *code, int32_t *ending_signal) {
   int status;
   if (waitpid(process, &status, 0) < 0) return errno;

@@ -1,0 +1,168 @@
+use backend.meaning
+use backend.scalar
+use backend.ssa
+use standard.numbers.integers
+use standard.ordering
+
+public type Part(offset: UInt64, bits: UInt64, source: ssa.ValueId, start: UInt64)
+
+public type Word(parts: List[Part])
+
+public let max_part_count: UInt64 = 8
+
+public fn bit_count(width: scalar.Width) -> UInt64
+  ensures result == 8 * width.bytes() && result >= 8 && result <= 64
+  cost time O(1)
+  cost allocations == 0
+{
+  8 * width.bytes()
+}
+
+public fn width_of_bits(bits: UInt64) -> Option[scalar.Width]
+  ensures result is Some(width) ==> 8 * width.bytes() == bits
+  cost time O(1)
+  cost allocations == 0
+{
+  match bits {
+    8 => Some(scalar.Width.Bits8)
+    16 => Some(scalar.Width.Bits16)
+    32 => Some(scalar.Width.Bits32)
+    64 => Some(scalar.Width.Bits64)
+    _ => None
+  }
+}
+
+public fn Word.whole(source: ssa.ValueId, width: scalar.Width) -> Word {
+  Word(parts: [Part(offset: 0, bits: bit_count(width), source, start: 0)])
+}
+
+fn Word.keep_below(self, limit: UInt64) -> Word {
+  var retained: List[Part] = []
+  for part in self.parts {
+    if part.offset < limit { mut retained.push(part with (bits: ordering.min(part.bits, limit - part.offset))) }
+  }
+  Word(own retained)
+}
+
+fn Word.raise(self, amount: UInt64, limit: UInt64) -> Word {
+  var raised: List[Part] = []
+  for part in self.parts {
+    if integers.checked_add(part.offset, amount) is Some(offset) { mut raised.push(part with (offset)) }
+  }
+  Word(own raised).keep_below(limit)
+}
+
+fn Word.lower(self, amount: UInt64) -> Option[Word] {
+  var lowered: List[Part] = []
+  for part in self.parts {
+    if part.offset >= amount {
+      mut lowered.push(part with (offset: part.offset - amount))
+    } else if integers.checked_add(part.offset, part.bits)? > amount {
+      let dropped = amount - part.offset
+      mut lowered.push(Part(
+        offset: 0, bits: integers.checked_subtract(part.bits, dropped)?, source: part.source,
+        start: integers.checked_add(part.start, dropped)?,
+      ))
+    }
+  }
+  Some(Word(own lowered))
+}
+
+type Run(offset: UInt64, bits: UInt64)
+
+fn list_runs(mask: UInt64) -> List[Run] {
+  var runs: List[Run] = []
+  var start: Option[UInt64] = None
+  for position: UInt64 in 0..64 {
+    let is_set = ((mask >> position) & 1) == 1
+    match start {
+      Some(first) => if !is_set && first < position {
+        mut runs.push(Run(offset: first, bits: position - first))
+        start = None
+      }
+      None => if is_set { start = Some(position) }
+    }
+  }
+  if start is Some(first) && first < 64 { mut runs.push(Run(offset: first, bits: 64 - first)) }
+  own runs
+}
+
+fn Word.mask(self, mask: UInt64) -> Option[Word] {
+  let runs = list_runs(mask)
+  if runs.length() > max_part_count { return None }
+  var retained: List[Part] = []
+  for part in self.parts {
+    let end = integers.checked_add(part.offset, part.bits)?
+    for run in runs {
+      let first = ordering.max(part.offset, run.offset)
+      let last = ordering.min(end, integers.checked_add(run.offset, run.bits)?)
+      if first < last {
+        mut retained.push(Part(
+          offset: first, bits: last - first, source: part.source,
+          start: integers.checked_add(part.start, integers.checked_subtract(first, part.offset)?)?,
+        ))
+      }
+    }
+  }
+  if retained.length() > max_part_count { None } else { Some(Word(own retained)) }
+}
+
+fn Part.extend(self, next: Part) -> Option[Part] {
+  let continues = self.source == next.source
+    && integers.checked_add(self.offset, self.bits) == Some(next.offset)
+    && integers.checked_add(self.start, self.bits) == Some(next.start)
+  if continues { Some(self with (bits: integers.checked_add(self.bits, next.bits)?)) } else { None }
+}
+
+public fn Word.join(self, other: Word) -> Option[Word] {
+  var ordered = copy self.parts
+  mut ordered.append_items(other.parts)
+  mut ordered.sort_by_key(fn(part) { part.offset })
+  var joined: List[Part] = []
+  for part in ordered {
+    if joined.last() is Some(earlier) {
+      if integers.checked_add(earlier.offset, earlier.bits)? > part.offset { return None }
+      if earlier.extend(part) is Some(extended) {
+        let _ = mut joined.try_pop()
+        mut joined.push(extended)
+        continue
+      }
+    }
+    mut joined.push(part)
+  }
+  if joined.length() > max_part_count { None } else { Some(Word(own joined)) }
+}
+
+public fn describe(
+  operation: ssa.Operation, word_of: fn(ssa.ValueId) -> Option[Word], constant_of: fn(ssa.ValueId) -> Option[UInt64],
+) -> Option[Word] {
+  match operation {
+    Convert(conversion: ZeroExtend(..), value) => word_of(value)
+    Convert(conversion: TruncateInteger(target, ..), value) => Some(word_of(value)?.keep_below(bit_count(target)))
+    Binary(operator: OnIntegers(operator, width), left, right) => {
+      let limit = bit_count(width)
+      match operator {
+        ShiftLeft => Some(word_of(left)?.raise(constant_of(right)? % limit, limit))
+        ShiftRight(Unsigned) => word_of(left)?.lower(constant_of(right)? % limit)
+        And => match constant_of(right), constant_of(left) {
+          Some(mask), _ => word_of(left)?.mask(mask)
+          _, Some(mask) => word_of(right)?.mask(mask)
+          None, None => None
+        }
+        Or | ExclusiveOr => word_of(left)?.join(word_of(right)?)
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+public fn Word.evaluate(self, value_of: fn(ssa.ValueId) -> UInt64) -> UInt64 {
+  var bits: UInt64 = 0
+  for part in self.parts {
+    if part.bits == 0 || part.start >= 64 || part.offset >= 64 { continue }
+    let mask = if part.bits >= 64 { UInt64.maximum } else { UInt64.maximum >> (64 - part.bits) }
+    bits = bits | (((value_of(part.source) >> part.start) & mask) << part.offset)
+  }
+  bits
+}
