@@ -1,0 +1,163 @@
+use backend.emission
+use backend.interpreter
+use backend.lowering.bodies as bodies_module
+use backend.ssa
+use backend.structural_plans
+use backend.symbol
+use backend.type_layouts
+use compilation
+use core
+use core.identity
+use database
+use mir.signature as callable
+use pipeline
+use pipeline.codegen_database
+use pipeline.frontend
+use pipeline.mir_proof_database
+use pipeline.runtime_behavior
+use specialization
+
+internal type Run(outcome: Result[List[UInt64], interpreter.Fault], memory: interpreter.Memory)
+
+internal fn run_main(source: String) -> Run
+  uses Panic, RunForever
+{
+  run_named(source, name: "main", arguments: [])
+}
+
+internal fn expect_exit(run: Run, code: UInt64)
+  uses Panic
+{
+  match run.outcome {
+    Ok(returned) => if returned != [code] { Panic.crash("the program returned ${returned.length()} words, not ${code}") }
+    Err(fault) => match run.memory.read_report(fault) {
+      Some(report) => Panic.crash("the program stopped: ${report.message}")
+      None => Panic.crash("the program faulted")
+    }
+  }
+}
+
+fn run_function(source: String, arguments: List[UInt64]) -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  run_named("${source}\nfn main() {}\n", name: "subject", arguments).outcome
+}
+
+fn find_function(definitions: core.Program, shown: String) -> identity.DefinitionId
+  uses Panic
+{
+  for id in definitions.functions.keys() {
+    if definitions.show(id) == shown { return id }
+  }
+  Panic.crash("the source declares no ${shown}")
+}
+
+fn run_named(source: String, name: String, arguments: List[UInt64]) -> Run
+  uses Panic, RunForever
+{
+  var store = database.Store.open_memory().expect("a store in memory")
+  let context = pipeline.DatabaseContext(
+    workspace_root: "/lowering", compiler_version: "test", prebuilt_packages: [:], now: 0,
+  )
+  let packages = [
+    runtime_behavior.make_runtime_standard_package(),
+    frontend.make_source_package("app", text: source),
+  ]
+  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages, context)
+  let entry = find_function(checked.core_definitions, shown: "app.${name}")
+  let closure = compilation.expand_code(
+    checked.core_definitions, copy checked.mir_table, mut checked.evaluations, [specialization.root(entry)], known: [],
+  )
+  let instances = copy closure.instances
+  let bodies = codegen_database.check_uncompiled(mut store, checked.session, checked.core_definitions, own closure)
+    .expect("a reached body is unchecked")
+  let dispatch = callable.Dispatch.create(checked.core_definitions)
+  var layouts = type_layouts.TypeLayouts.create(checked.core_definitions)
+  var functions: Map[symbol.Symbol, ssa.Draft] = [:]
+  for instance in instances {
+    let Some(body) = bodies.find_instance_body(instance) else { continue }
+    let lowered = bodies_module.lower_function(
+      mut layouts, dispatch, structural_plans.instance_symbol(instance),
+      callable.of_instance(checked.core_definitions, instance), body.graph().root, body.ownership().root,
+    ).expect("a body is not lowered")
+    mut functions.insert(structural_plans.instance_symbol(instance), emission.build_memory_ssa(own lowered.body))
+  }
+  var memory = interpreter.Memory.empty()
+  let outcome = interpreter.run(
+    functions, fn(_, _, _) { Panic.crash("a function of the C library is called") }, mut memory,
+    entry: structural_plans.instance_symbol(specialization.root(entry)), arguments,
+  )
+  Run(own outcome, own memory)
+}
+
+test "a loop over a range accumulates in a variable" uses Panic, RunForever {
+  let source = """
+    fn subject(count: UInt64) -> UInt64 {
+      var total: UInt64 = 0
+      for index in 0..count { total = total + index * index }
+      total
+    }
+    """
+  assert run_function(source, [5]) == Ok([30])
+}
+
+test "a while loop with a nested branch runs until its condition fails" uses Panic, RunForever {
+  let source = """
+    fn subject(start: UInt64) -> UInt64 uses RunForever {
+      var value = start
+      var steps: UInt64 = 0
+      while value != 1 {
+        value = if value % 2 == 0 { value / 2 } else { 3 * value + 1 }
+        steps += 1
+      }
+      steps
+    }
+    """
+  assert run_function(source, [6]) == Ok([8])
+}
+
+test "a call passes a record and a mutable argument" uses Panic, RunForever {
+  let source = """
+    type Point(x: UInt64, y: UInt64)
+    fn shift(point: Point, by: mut UInt64) -> Point {
+      by += 1
+      Point(x: point.x + by, y: point.y)
+    }
+    fn subject(x: UInt64) -> UInt64 {
+      var by: UInt64 = 10
+      let moved = shift(Point(x, y: 7), mut by)
+      moved.x * 100 + moved.y * 10 + by
+    }
+    """
+  assert run_function(source, [2]) == Ok([1381])
+}
+
+test "a match selects the payload of its variant" uses Panic, RunForever {
+  let source = """
+    type Shape = Square(side: UInt64) | Rectangle(width: UInt64, height: UInt64) | Dot
+    fn area(shape: Shape) -> UInt64 {
+      match shape {
+        Square(side) => side * side
+        Rectangle(width, height) => width * height
+        Dot => 0
+      }
+    }
+    fn subject(n: UInt64) -> UInt64 {
+      area(Shape.Square(n)) + area(Shape.Rectangle(width: n, height: 3)) + area(Shape.Dot)
+    }
+    """
+  assert run_function(source, [4]) == Ok([28])
+}
+
+test "a generic function is lowered for each of its instances" uses Panic, RunForever {
+  let source = """
+    fn choose[T: Copyable](first: T, second: T, takes_first: Bool) -> T {
+      if takes_first { copy first } else { copy second }
+    }
+    fn subject(value: UInt64) -> UInt64 {
+      let narrow: UInt8 = choose(3, second: 4, takes_first: false)
+      choose(value, second: 9, takes_first: narrow == 4)
+    }
+    """
+  assert run_function(source, [21]) == Ok([21])
+}
