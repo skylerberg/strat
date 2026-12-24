@@ -1,6 +1,7 @@
 use backend.meaning
 use backend.object
 use backend.registers
+use backend.registers.frames
 use backend.scalar
 use backend.signature
 use backend.ssa
@@ -343,12 +344,12 @@ fn emit_rematerialization(
     VectorZero => mut code.combine_bits(encoding.Bitwise.ExclusiveOr, register, place_of(register))
     VectorAllOnes => mut code.set_all_bits(register)
     SlotAddress(slot, displacement) => {
-      let memory = frame.resolve(Address(base: AddressBase.SlotBase(slot, index: None), displacement)).ok()?
+      let memory = frame.locate_slot(slot, index: None, displacement).ok()?
       mut code.load_address(register, memory)
     }
     SymbolAddress(symbol: item, displacement) => {
-      let memory = frame.resolve(Address(base: AddressBase.SymbolBase(item), displacement)).ok()?
-      mut code.load_address(register, memory)
+      let referent = symbol.Referent.Defined(item)
+      mut code.load_address(register, encoding.Memory.AtSymbol(own referent, offset: displacement.bytes))
     }
     ImportAddress(symbol: imported) => {
       let slot = encoding.Memory.AtSymbol(referent: symbol.Referent.Imported(copy imported), offset: 0)
@@ -428,8 +429,11 @@ fn is_transparent(
   block: CodeBlock,
   index: UInt64,
   transfers: List[registers.InsertedTransfers],
+  extent: frames.Extent,
 ) -> Bool {
   block.splits_edge
+    && extent.at_start.get(index) == Some(None)
+    && extent.at_end.get(index) == Some(None)
     && block.steps.is_empty()
     && registers.find_transfers(transfers, registers.MovePoint(block: index, before_step: 0)) is None
 }
@@ -437,11 +441,12 @@ fn is_transparent(
 fn list_destinations(
   blocks: List[CodeBlock],
   transfers: List[registers.InsertedTransfers],
+  extent: frames.Extent,
 ) -> List[UInt64] {
   var destinations: List[UInt64] = []
   for index, block in blocks.enumerate() {
     mut destinations.push(match block.exit {
-      Jump(target) if is_transparent(block, index, transfers) => target
+      Jump(target) if is_transparent(block, index, transfers, extent) => target
       _ => index
     })
   }
@@ -495,10 +500,11 @@ fn emit_blocks(
   proposal: registers.Proposal,
   rematerializable: List[Option[Rematerializable]],
   frame: Frame,
+  extent: frames.Extent,
   use_vex: Bool,
 ) -> Option[List[Piece]] {
   let transfers = proposal.transfers
-  let destinations = list_destinations(blocks, transfers)
+  let destinations = list_destinations(blocks, transfers, extent)
   if proposal.operands.length() != blocks.length() {
     return None
   }
@@ -509,7 +515,7 @@ fn emit_blocks(
     }
   }
   mut next_blocks.push(None)
-  var pieces: List[Piece] = [Piece.Straight(enter_frame(frame)?)]
+  var pieces: List[Piece] = []
   var tables: List[Piece] = []
   var emitted: UInt64 = 0
   let first_table = blocks.length()
@@ -524,6 +530,8 @@ fn emit_blocks(
     emitted = integers.checked_add(emitted, 1)?
     let next = (copy next_blocks.get(emitted))?
     mut pieces.push(Piece.Label(number))
+    let is_framed = copy extent.is_framed.get(number)?
+    mut pieces.push(Piece.Straight(cross_boundary(frame, copy extent.at_start.get(number)?)?))
     let table = integers.checked_add(first_table, number)?
     let block_locations = proposal.operands.get(number)?
     var position: UInt64 = 0
@@ -532,9 +540,12 @@ fn emit_blocks(
       let point = registers.MovePoint(block: number, before_step: position)
       mut pieces.push(Piece.Straight(emit_transfers(frame, transfers, rematerializable, point, use_vex)?))
       zero_flag = update_flag_for_transfers(zero_flag, frame, transfers, rematerializable, point)?
-      let located = locate(frame, instruction, block_locations.get(position)?).ok()?
+      let located = locate(frame, is_framed, instruction, block_locations.get(position)?).ok()?
       position = integers.checked_add(position, 1)?
-      zero_flag = emit_instruction(mut pieces, frame, located, table, zero_flag, use_vex)?
+      if is_framed && located is Return | TailCall(_) {
+        mut pieces.push(Piece.Straight(restore_frame(frame)?))
+      }
+      zero_flag = emit_instruction(mut pieces, located, table, zero_flag, use_vex)?
       if located is LoadTableTarget(targets, ..) {
         var landings: List[UInt64] = []
         for target in targets {
@@ -554,6 +565,7 @@ fn emit_blocks(
     }
     mut pieces.push(Piece.Straight(own final_transfers))
     zero_flag = update_flag_for_transfers(zero_flag, frame, transfers, rematerializable, exit_point)?
+    mut pieces.push(Piece.Straight(cross_boundary(frame, copy extent.at_end.get(number)?)?))
     match exit {
       Stop => {}
       Jump(target) => {
@@ -563,7 +575,7 @@ fn emit_blocks(
         }
       }
       Branch(check, test, yes, no) => {
-        let located = locate_check(frame, check, block_locations.get(step_count)?).ok()?
+        let located = locate_check(frame, is_framed, check, block_locations.get(step_count)?).ok()?
         let effective_test = match reuse_flag_test(zero_flag, located, test) {
           Some(reused) => reused
           None => {
@@ -576,7 +588,7 @@ fn emit_blocks(
         emit_branch(mut pieces, effective_test, yes: destinations.get(yes)?, no: destinations.get(no)?, next)
       }
       BranchOrder(check, equal, below, above) => {
-        let located = locate_check(frame, check, block_locations.get(step_count)?).ok()?
+        let located = locate_check(frame, is_framed, check, block_locations.get(step_count)?).ok()?
         if !(zero_flag is Some(Compared(saved)) && flag_check_of(located) == Some(saved)) {
           var code = encoding.Code.empty_with(use_vex)
           emit_check(mut code, located)
@@ -620,7 +632,8 @@ fn assemble_with_clobbers(
   let (pieces, clobbers) = match own arranged {
     Ok(frame) => {
       let clobbers = compute_clobbers(selection, proposal, frame, described, callee_clobbers)
-      (emit_blocks(own selection.blocks, proposal, constants, frame, use_vex)?, clobbers)
+      let extent = find_extent(selection, proposal, frame)?
+      (emit_blocks(own selection.blocks, proposal, constants, frame, extent, use_vex)?, clobbers)
     }
     Err(LargerThanStack) => (exhaust_stack(), full_native_clobber_mask())
   }
@@ -640,7 +653,10 @@ fn assemble(
     None => Err(FrameError.LargerThanStack)
   }
   let pieces = match own arranged {
-    Ok(frame) => emit_blocks(own selection.blocks, proposal, constants, frame, use_vex: false)?
+    Ok(frame) => {
+      let extent = find_extent(selection, proposal, frame)?
+      emit_blocks(own selection.blocks, proposal, constants, frame, extent, use_vex: false)?
+    }
     Err(LargerThanStack) => exhaust_stack()
   }
   Some(finish_fragment(item, name, render(pieces)?))
@@ -2624,7 +2640,6 @@ fn table_entry(position: encoding.Register) -> Option[encoding.Memory] {
 
 fn emit_instruction(
   pieces: mut List[Piece],
-  frame: Frame,
   instruction: Instruction[encoding.Register, encoding.Place, BoundedMemory, encoding.Register],
   table: UInt64,
   flag: Option[FlagState],
@@ -2754,6 +2769,10 @@ fn emit_instruction(
     }
     VectorSubtract(lane, left, right) => {
       mut code.vector_subtract(lane, left, place_of(right))
+      next_flag = forget_compared_floats(flag)
+    }
+    VectorMultiplyFloat64(left, right) => {
+      mut code.vector_multiply_float64(left, place_of(right))
       next_flag = forget_compared_floats(flag)
     }
     VectorBitwise(operator, left, right) => {
@@ -3016,11 +3035,8 @@ fn emit_instruction(
       next_flag = invalidate_flag(flag, target)
     }
     Trap => mut code.trap()
-    TailCall(target) => {
-      mut code.append(restore_frame(frame)?)
-      emit_tail_call(mut code, target)
-    }
-    Return => mut code.append(leave_frame(frame)?)
+    TailCall(target) => emit_tail_call(mut code, target)
+    Return => mut code.return_to_caller()
   }
   mut pieces.push(Piece.Straight(own code))
   Some(next_flag)
@@ -3361,7 +3377,6 @@ type Frame(
   spill_slot_bytes: UInt64,
   saved: List[encoding.Register],
   bytes: UInt64,
-  has_pointer: Bool,
 )
   invariant bytes <= ssa.greatest_stack_bytes
   invariant spill_slot_bytes == 8 || spill_slot_bytes == 16
@@ -3383,13 +3398,36 @@ fn register_from(physical: registers.PhysicalRegister) -> encoding.Register
   encoding.Register(physical.index % 16)
 }
 
-fn needs_frame_pointer(blocks: List[CodeBlock]) -> Bool {
-  blocks.any(fn(block) {
-    block.steps.any(fn(step) {
-      step.instruction is Call(_)
-        || list_addresses(step.instruction).any(fn(address) { address.base is IncomingArguments })
-    })
+fn describe_need(block: CodeBlock) -> frames.Need {
+  var need = frames.Need(calls: false, accesses_stack: false, exposes_stack: false, leaves: false)
+  for step in block.steps {
+    match step.instruction {
+      Call(_) => need.calls = true
+      Return | TailCall(_) => need.leaves = true
+      LoadAddress(address: (base: SlotBase(..), ..), ..) => need.exposes_stack = true
+      _ => {}
+    }
+  }
+  need.accesses_stack = list_block_addresses(block).any(fn(address) {
+    address.base is SlotBase(..) | OutgoingArguments
   })
+  need
+}
+
+fn find_extent(selection: Selection, proposal: registers.Proposal, frame: Frame) -> Option[frames.Extent] {
+  var needs = selection.blocks.map(describe_need)
+  for insertion in proposal.transfers {
+    for transfer in insertion.transfers {
+      if transfer is Rematerialize(register, ..)
+        && selection.constants.get(register.index) is Some(Some(SlotAddress(..)))
+      {
+        let need = mut needs.get_mut(insertion.point.block)?
+        need.exposes_stack = true
+      }
+    }
+  }
+  let saved = mask_of_registers(frame.saved.map(fn(register) { registers.PhysicalRegister(register.code) }))
+  frames.find_extent(selection.problem, proposal, needs, saved, stack_pointer: general(encoding.rsp.code))
 }
 
 fn arrange_frame(
@@ -3427,24 +3465,25 @@ fn arrange_frame(
   if total > ssa.greatest_stack_bytes {
     return Err(FrameError.LargerThanStack)
   }
-  let has_pointer = needs_frame_pointer(selection.blocks) || total > 0 || !saved.is_empty()
-  Ok(Frame(slots: own offsets, first_spill, spill_slot_bytes, own saved, bytes: total, has_pointer))
+  Ok(Frame(slots: own offsets, first_spill, spill_slot_bytes, own saved, bytes: total))
 }
 
-fn enter_frame(frame: Frame) -> Option[encoding.Code] {
+fn enter_frame(frame: Frame, is_restored: Bool) -> Option[encoding.Code] {
   var code = encoding.Code.empty()
-  if !frame.has_pointer {
-    return Some(own code)
-  }
   mut code.push_register(encoding.rbp)
   mut code.move(encoding.rbp, encoding.rsp)
-  for register in frame.saved {
-    mut code.push_register(register)
+  var bytes = frame.bytes
+  if is_restored {
+    for register in frame.saved {
+      mut code.push_register(register)
+    }
+  } else if bytes > 0 {
+    bytes = integers.checked_add(bytes, integers.checked_multiply(frame.saved.length(), 8)?)?
   }
-  if frame.bytes > largest_unprobed_frame {
-    mut code.append(probe_pages(frame.bytes)?)
-  } else if frame.bytes > 0 {
-    lower_stack(mut code, frame.bytes)
+  if bytes > largest_unprobed_frame {
+    mut code.append(probe_pages(bytes)?)
+  } else if bytes > 0 {
+    lower_stack(mut code, bytes)
   }
   Some(own code)
 }
@@ -3503,35 +3542,35 @@ fn probe_pages(bytes: UInt64) -> Option[encoding.Code] {
 
 fn restore_frame(frame: Frame) -> Option[encoding.Code] {
   var code = encoding.Code.empty()
-  if frame.has_pointer {
-    let is_lowered = frame.bytes > 0
-    if is_lowered && frame.saved.is_empty() {
-      mut code.move(encoding.rsp, encoding.rbp)
-    } else if is_lowered {
-      let saved_bytes = integers.try_from_integer[Int32, UInt64](
-        integers.checked_multiply(frame.saved.length(), 8)?,
-      ).ok()?
-      mut code.load_address(
-        encoding.rsp,
-        encoding.Memory.Based(
-          base: encoding.rbp,
-          index: None,
-          displacement: integers.checked_subtract(0, saved_bytes)?,
-        ),
-      )
-    }
-    for register in frame.saved.reversed() {
-      mut code.pop_register(register)
-    }
-    mut code.pop_register(encoding.rbp)
+  let is_lowered = frame.bytes > 0
+  if is_lowered && frame.saved.is_empty() {
+    mut code.move(encoding.rsp, encoding.rbp)
+  } else if is_lowered {
+    let saved_bytes = integers.try_from_integer[Int32, UInt64](
+      integers.checked_multiply(frame.saved.length(), 8)?,
+    ).ok()?
+    mut code.load_address(
+      encoding.rsp,
+      encoding.Memory.Based(
+        base: encoding.rbp,
+        index: None,
+        displacement: integers.checked_subtract(0, saved_bytes)?,
+      ),
+    )
   }
+  for register in frame.saved.reversed() {
+    mut code.pop_register(register)
+  }
+  mut code.pop_register(encoding.rbp)
   Some(own code)
 }
 
-fn leave_frame(frame: Frame) -> Option[encoding.Code] {
-  var code = restore_frame(frame)?
-  mut code.return_to_caller()
-  Some(own code)
+fn cross_boundary(frame: Frame, crossing: Option[frames.Crossing]) -> Option[encoding.Code] {
+  match crossing {
+    Some(Enter(is_restored)) => enter_frame(frame, is_restored)
+    Some(Leave) => restore_frame(frame)
+    None => Some(encoding.Code.empty())
+  }
 }
 
 fn bit_count(width: scalar.Width) -> UInt64
@@ -4734,22 +4773,31 @@ fn encode_index(index: Option[AddressIndex[encoding.Register]]) -> Result[Option
   }
 }
 
-fn Frame.resolve(self, address: Address[encoding.Register]) -> Result[BoundedMemory, LocationError] {
+fn Frame.locate_slot(
+  self,
+  slot: UInt64,
+  index: Option[encoding.Index],
+  displacement: Displacement,
+) -> Result[BoundedMemory, LocationError] {
+  let start = self.slots.get(slot).ok_or(LocationError.UnknownSlot(slot))?
+  Ok(
+    encoding.Memory.Based(
+      base: encoding.rsp,
+      index,
+      displacement: integers.from_integer[Int32, UInt64](start.bytes) + displacement.bytes,
+    ),
+  )
+}
+
+fn Frame.resolve(self, is_framed: Bool, address: Address[encoding.Register]) -> Result[BoundedMemory, LocationError] {
   let displacement = address.displacement.bytes
   match address.base {
     InRegister(register: base, index) => Ok(encoding.Memory.Based(base, index: encode_index(index)?, displacement))
-    SlotBase(slot, index) => {
-      let start = self.slots.get(slot).ok_or(LocationError.UnknownSlot(slot))?
-      Ok(
-        encoding.Memory.Based(
-          base: encoding.rsp,
-          index: encode_index(index)?,
-          displacement: integers.from_integer[Int32, UInt64](start.bytes) + displacement,
-        ),
-      )
-    }
+    SlotBase(slot, index) => self.locate_slot(slot, index: encode_index(index)?, address.displacement)
     SymbolBase(item) => Ok(encoding.Memory.AtSymbol(referent: symbol.Referent.Defined(item), offset: displacement))
-    IncomingArguments => Ok(encoding.Memory.Based(base: encoding.rbp, index: None, displacement: displacement + 16))
+    IncomingArguments if is_framed =>
+      Ok(encoding.Memory.Based(base: encoding.rbp, index: None, displacement: displacement + 16))
+    IncomingArguments => Ok(encoding.Memory.Based(base: encoding.rsp, index: None, displacement: displacement + 8))
     OutgoingArguments => Ok(encoding.Memory.Based(base: encoding.rsp, index: None, displacement))
   }
 }
@@ -4775,26 +4823,29 @@ fn Cursor.take_place(mut self, locations: registers.StepLocations) -> Result[reg
 fn Cursor.take_memory(
   mut self,
   frame: Frame,
+  is_framed: Bool,
   locations: registers.StepLocations,
   address: Address[registers.VirtualRegister],
 ) -> Result[BoundedMemory, LocationError] {
-  frame.resolve(address.map(fn(_) modifies self { mut self.take_register(locations) })?)
+  frame.resolve(is_framed, address.map(fn(_) modifies self { mut self.take_register(locations) })?)
 }
 
 fn Cursor.locate_operand(
   mut self,
   frame: Frame,
+  is_framed: Bool,
   locations: registers.StepLocations,
   operand: Operand,
 ) -> Result[encoding.Place, LocationError] {
   match operand {
     Located(_) => frame.place(mut self.take_place(locations)?)
-    Loaded(address) => Ok(encoding.Place.InMemory(mut self.take_memory(frame, locations, address)?))
+    Loaded(address) => Ok(encoding.Place.InMemory(mut self.take_memory(frame, is_framed, locations, address)?))
   }
 }
 
 fn locate(
   frame: Frame,
+  is_framed: Bool,
   instruction: Instruction[registers.VirtualRegister, Operand, Address[registers.VirtualRegister], TiedRegisters],
   locations: registers.StepLocations,
 ) -> Result[Instruction[encoding.Register, encoding.Place, BoundedMemory, encoding.Register], LocationError] {
@@ -4802,14 +4853,15 @@ fn locate(
   map_operands(
     instruction,
     map_register: fn(_, _) modifies cursor { mut cursor.take_register(locations) },
-    map_place: fn(operand) modifies cursor { mut cursor.locate_operand(frame, locations, operand) },
-    map_memory: fn(address) modifies cursor { mut cursor.take_memory(frame, locations, address) },
+    map_place: fn(operand) modifies cursor { mut cursor.locate_operand(frame, is_framed, locations, operand) },
+    map_memory: fn(address) modifies cursor { mut cursor.take_memory(frame, is_framed, locations, address) },
     map_tied: fn(_) modifies cursor { mut cursor.take_register(locations) },
   )
 }
 
 fn locate_check(
   frame: Frame,
+  is_framed: Bool,
   check: Check[registers.VirtualRegister, Operand],
   locations: registers.StepLocations,
 ) -> Result[Check[encoding.Register, encoding.Place], LocationError] {
@@ -4817,7 +4869,7 @@ fn locate_check(
   map_check(
     check,
     map_register: fn(_, _) modifies cursor { mut cursor.take_register(locations) },
-    map_place: fn(operand) modifies cursor { mut cursor.locate_operand(frame, locations, operand) },
+    map_place: fn(operand) modifies cursor { mut cursor.locate_operand(frame, is_framed, locations, operand) },
   )
 }
 
@@ -4943,6 +4995,7 @@ type Instruction[Register, Place, Memory, Tied] =
   | InvertVector(value: Tied, ones: Register)
   | VectorAdd(lane: scalar.VectorLane, left: Tied, right: Register)
   | VectorSubtract(lane: scalar.VectorLane, left: Tied, right: Register)
+  | VectorMultiplyFloat64(left: Tied, right: Register)
   | VectorBitwise(operator: encoding.Bitwise, left: Tied, right: Register)
   | VectorCompareEqual(
     lane: scalar.VectorLane.Unsigned8 | scalar.VectorLane.Unsigned32 | scalar.VectorLane.Float64,
@@ -5232,6 +5285,8 @@ fn map_operands[Register, Place, Memory, Tied, Error](
       Instruction.VectorAdd(lane, left: map_tied(left)?, right: map_register(right, Access.Read)?)
     VectorSubtract(lane, left, right) =>
       Instruction.VectorSubtract(lane, left: map_tied(left)?, right: map_register(right, Access.Read)?)
+    VectorMultiplyFloat64(left, right) =>
+      Instruction.VectorMultiplyFloat64(left: map_tied(left)?, right: map_register(right, Access.Read)?)
     VectorBitwise(operator, left, right) =>
       Instruction.VectorBitwise(operator, left: map_tied(left)?, right: map_register(right, Access.Read)?)
     VectorCompareEqual(lane, left, right) =>
@@ -5559,6 +5614,30 @@ fn list_addresses(
     },
     map_tied: fn(_) { Ok(Unit) },
   )
+  addresses
+}
+
+fn list_check_addresses(check: Check[registers.VirtualRegister, Operand]) -> List[Address[registers.VirtualRegister]] {
+  var addresses: List[Address[registers.VirtualRegister]] = []
+  let _: Result[Check[Unit, Unit], Never] = map_check(
+    check,
+    map_register: fn(_, _) { Ok(Unit) },
+    map_place: fn(place) modifies addresses {
+      if place is Loaded(address) {
+        mut addresses.push(address)
+      }
+      Ok(Unit)
+    },
+  )
+  addresses
+}
+
+fn list_block_addresses(block: CodeBlock) -> List[Address[registers.VirtualRegister]] {
+  var addresses = block.steps.flat_map(fn(step) { list_addresses(step.instruction) })
+  mut addresses.append(match block.exit {
+    Branch(check, ..) | BranchOrder(check, ..) => list_check_addresses(check)
+    Stop | Jump(_) | JumpThroughTable => []
+  })
   addresses
 }
 
@@ -8682,13 +8761,14 @@ fn select_vector_binary(
       right,
       output,
     )
-    Add | Subtract | And | Or | ExclusiveOr | CompareEqual => {
+    Add | Subtract | MultiplyFloat64 | And | Or | ExclusiveOr | CompareEqual => {
       let first = use_value(definitions, mut uses, mut selected, left)?
       let second = use_value(definitions, mut uses, mut selected, right)?
       let tied = TiedRegisters(input: first, output)
       match operator {
         Add => mut selected.add(Instruction.VectorAdd(lane, left: tied, right: second))
         Subtract => mut selected.add(Instruction.VectorSubtract(lane, left: tied, right: second))
+        MultiplyFloat64 => mut selected.add(Instruction.VectorMultiplyFloat64(left: tied, right: second))
         And => mut selected.add(Instruction.VectorBitwise(operator: encoding.Bitwise.And, left: tied, right: second))
         Or => mut selected.add(Instruction.VectorBitwise(operator: encoding.Bitwise.Or, left: tied, right: second))
         ExclusiveOr =>
