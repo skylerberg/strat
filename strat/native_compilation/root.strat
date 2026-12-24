@@ -416,7 +416,7 @@ fn generate_body(target: build.Target, name: String, body: own emission.Body, is
   target.generate_optimized(name, build.optimize_body(name, own body, is_release))
 }
 
-type OfferedCallee(
+type InlineCandidate(
   body: emission.Body,
   cost: UInt64,
   blocks: UInt64,
@@ -462,12 +462,12 @@ fn accepts_inline_cost(
     && blocks <= inline_single_caller_block_limit
 }
 
-fn offer_callee(
+fn make_inline_candidate(
   function_symbol: symbol.Symbol,
   draft: ssa.Draft,
-  fallback: own emission.Body,
+  unoptimized: own emission.Body,
   is_single_caller: Bool,
-) -> Option[OfferedCallee] {
+) -> Option[InlineCandidate] {
   if emission.draft_calls_symbol(draft, function_symbol) {
     return None
   }
@@ -479,9 +479,9 @@ fn offer_callee(
   if !accepts_inline_cost(draft_cost, draft_blocks, draft_is_leaf, is_single_caller, bonus: inline_call_site_bonus_limit) {
     return None
   }
-  let body = match emission.unthread(draft) {
+  let body = match emission.strip_memory_ssa(draft) {
     Some(compact) => own compact
-    None => own fallback
+    None => own unoptimized
   }
   if body.calls_symbol(function_symbol) {
     return None
@@ -495,19 +495,19 @@ fn offer_callee(
     return None
   }
   let callees = body.callees()
-  Some(OfferedCallee(own body, cost, blocks, is_leaf, is_single_caller, own callees))
+  Some(InlineCandidate(own body, cost, blocks, is_leaf, is_single_caller, own callees))
 }
 
 fn inline_body(
   body: own emission.Body,
-  offers: Map[symbol.Symbol, view emission.Body],
-  offered: Map[symbol.Symbol, OfferedCallee],
+  bodies: Map[symbol.Symbol, view emission.Body],
+  candidates: Map[symbol.Symbol, InlineCandidate],
   initial_added_cost: UInt64,
 ) -> InlinedBody {
   let caller_symbol = body.function().symbol
   var added_cost = initial_added_cost
   var did_inline = false
-  let inlined = emission.inline(own body, offers, accepts: fn(callee, site) modifies added_cost, did_inline {
+  let inlined = emission.inline(own body, candidates: bodies, accepts: fn(callee, site) modifies added_cost, did_inline {
     if site.hotness is Cold {
       return false
     }
@@ -515,7 +515,7 @@ fn inline_body(
     if callee_symbol == caller_symbol {
       return false
     }
-    let Some(candidate) = offered.get(callee_symbol) else {
+    let Some(candidate) = candidates.get(callee_symbol) else {
       return false
     }
     let bonus = call_site_bonus(site)
@@ -716,7 +716,7 @@ type OptimizedCode(
   index: UInt64,
   function_symbol: symbol.Symbol,
   function: ssa.Function,
-  offered: Option[OfferedCallee],
+  inline_candidate: Option[InlineCandidate],
   added_cost: UInt64,
 )
 
@@ -960,58 +960,57 @@ fn decrement_count(counts: mut Map[symbol.Symbol, UInt64], key: symbol.Symbol) {
   }
 }
 
-fn insert_offer(
-  offer_bodies: mut Map[symbol.Symbol, OfferedCallee],
-  offer_callee_counts: mut Map[symbol.Symbol, UInt64],
-  function_symbol: symbol.Symbol,
-  offered: own OfferedCallee,
-) {
-  if mut offer_bodies.take(function_symbol) is Some(previous) {
-    for callee in previous.callees {
-      decrement_count(mut offer_callee_counts, callee)
-    }
-  }
-  for callee in offered.callees {
-    increment_count(mut offer_callee_counts, callee)
-  }
-  mut offer_bodies.insert(function_symbol, own offered)
+type InlineCandidates(by_symbol: Map[symbol.Symbol, InlineCandidate], reference_counts: Map[symbol.Symbol, UInt64])
+
+fn InlineCandidates.empty() -> InlineCandidates {
+  InlineCandidates(by_symbol: [:], reference_counts: [:])
 }
 
-fn remove_offer(
-  offer_bodies: mut Map[symbol.Symbol, OfferedCallee],
-  offer_callee_counts: mut Map[symbol.Symbol, UInt64],
-  function_symbol: symbol.Symbol,
-) {
-  if mut offer_bodies.take(function_symbol) is Some(previous) {
-    for callee in previous.callees {
-      decrement_count(mut offer_callee_counts, callee)
+fn InlineCandidates.insert(mut self, function_symbol: symbol.Symbol, candidate: own InlineCandidate) {
+  mut self.remove(function_symbol)
+  for callee in candidate.callees {
+    increment_count(mut self.reference_counts, callee)
+  }
+  mut self.by_symbol.insert(function_symbol, own candidate)
+}
+
+fn InlineCandidates.remove(mut self, function_symbol: symbol.Symbol) {
+  if mut self.by_symbol.take(function_symbol) is Some(removed) {
+    for callee in removed.callees {
+      decrement_count(mut self.reference_counts, callee)
     }
   }
 }
 
-fn prune_dead_offers(
-  offer_bodies: mut Map[symbol.Symbol, OfferedCallee],
-  offer_callee_counts: mut Map[symbol.Symbol, UInt64],
-  remaining_direct_callers: Map[symbol.Symbol, UInt64],
-)
+fn InlineCandidates.remove_unreferenced(mut self, remaining_direct_callers: Map[symbol.Symbol, UInt64])
   uses RunForever
 {
   var removed_any = true
   while removed_any {
     removed_any = false
-    var dead_symbols: List[symbol.Symbol] = []
-    for function_symbol in offer_bodies.keys() {
+    var unreferenced: List[symbol.Symbol] = []
+    for function_symbol in self.by_symbol.keys() {
       if !remaining_direct_callers.contains_key(function_symbol)
-        && !offer_callee_counts.contains_key(function_symbol)
+        && !self.reference_counts.contains_key(function_symbol)
       {
-        mut dead_symbols.push(function_symbol)
+        mut unreferenced.push(function_symbol)
       }
     }
-    for dead_symbol in dead_symbols {
-      remove_offer(mut offer_bodies, mut offer_callee_counts, dead_symbol)
+    for function_symbol in unreferenced {
+      mut self.remove(function_symbol)
       removed_any = true
     }
   }
+}
+
+fn InlineCandidates.bodies(self) -> Map[symbol.Symbol, view emission.Body]
+  views self
+{
+  var bodies: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(self.by_symbol.length())
+  for function_symbol, candidate in self.by_symbol {
+    mut bodies.insert(function_symbol, candidate.body)
+  }
+  bodies
 }
 
 fn collect_draft_references(draft: ssa.Draft, references: mut List[symbol.Symbol]) {
@@ -1074,17 +1073,17 @@ fn filter_written_lines(
   own fragment with (lines: own retained)
 }
 
-fn draft_calls_offered(
+fn draft_calls_any(
   draft: ssa.Draft,
   caller_symbol: symbol.Symbol,
-  offered_symbols: Set[symbol.Symbol],
+  callees: Set[symbol.Symbol],
 ) -> Bool {
   for block in draft.blocks {
     for step in block.steps {
       if step is Call(callee, ..)
         && draft.header.find_defined(callee) is Some(target)
         && target != caller_symbol
-        && offered_symbols.contains(target)
+        && callees.contains(target)
       {
         return true
       }
@@ -1092,7 +1091,7 @@ fn draft_calls_offered(
     if block.terminator is TailCall(callee, ..)
       && draft.header.find_defined(callee) is Some(target)
       && target != caller_symbol
-      && offered_symbols.contains(target)
+      && callees.contains(target)
     {
       return true
     }
@@ -1107,24 +1106,24 @@ fn optimize_inlined_code(
   inlined: own emission.Body,
   added_cost: UInt64,
   is_single_caller: Bool,
-  may_offer: Bool,
+  may_be_inlined: Bool,
 ) -> OptimizedCode
   uses Panic
 {
-  let fallback = if may_offer { Some(copy inlined) } else { None }
+  let unoptimized = if may_be_inlined { Some(copy inlined) } else { None }
   let optimized = build.optimize_body(name, own inlined, is_release: true)
-  let offered = match own fallback {
-    Some(previous) => offer_callee(function_symbol, optimized.draft(), own previous, is_single_caller)
+  let inline_candidate = match own unoptimized {
+    Some(body) => make_inline_candidate(function_symbol, optimized.draft(), own body, is_single_caller)
     None => None
   }
-  OptimizedCode(index: code_index, function_symbol, function: own optimized, own offered, added_cost)
+  OptimizedCode(index: code_index, function_symbol, function: own optimized, own inline_candidate, added_cost)
 }
 
 fn list_intra_level_callers(
   level: List[UInt64],
   code_meta: List[CodeMeta],
   optimized_slots: List[Option[ssa.Function]],
-  level_offer_symbols: Set[symbol.Symbol],
+  level_candidate_symbols: Set[symbol.Symbol],
 ) -> List[UInt64]
   uses Panic
 {
@@ -1135,7 +1134,7 @@ fn list_intra_level_callers(
     }
     if optimized_slots[code_index] is Some(optimized) {
       let caller_symbol = code_meta[code_index].function_symbol
-      if draft_calls_offered(optimized.draft(), caller_symbol, level_offer_symbols) {
+      if draft_calls_any(optimized.draft(), caller_symbol, level_candidate_symbols) {
         mut callers.push(code_index)
       }
     }
@@ -1338,7 +1337,7 @@ fn optimize_release_codes(
   levels: List[ReleaseLevel],
   live_before_opt: Set[symbol.Symbol],
   address_taken: Set[symbol.Symbol],
-  initial_offers: own Map[symbol.Symbol, OfferedCallee],
+  runtime_candidates: own InlineCandidates,
   worker_count: UInt64,
 ) -> List[Option[OptimizedFunction]]
   uses Panic, RunForever, Tasks
@@ -1350,11 +1349,7 @@ fn optimize_release_codes(
     count_level_callers(level.independent_codes, code_meta, mut remaining_direct_callers)
     count_level_callers(level.cyclic_codes, code_meta, mut remaining_direct_callers)
   }
-  var offer_bodies: Map[symbol.Symbol, OfferedCallee] = Map.with_capacity(initial_offers.length())
-  var offer_callee_counts: Map[symbol.Symbol, UInt64] = [:]
-  for function_symbol, offered in own initial_offers {
-    insert_offer(mut offer_bodies, mut offer_callee_counts, function_symbol, own offered)
-  }
+  var candidates = own runtime_candidates
   var optimized_slots: List[Option[ssa.Function]] = List.filled(None, count: total)
   var added_costs: List[UInt64] = List.filled(0, count: total)
   for level_index in 0..levels.length() {
@@ -1383,14 +1378,11 @@ fn optimize_release_codes(
         )
       }
       let independent_results = {
-        var offers: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(offer_bodies.length())
-        for function_symbol, offered in offer_bodies {
-          mut offers.insert(function_symbol, offered.body)
-        }
+        let bodies = candidates.bodies()
         parallel_consume_map(own pending, worker_count, work: fn(item) {
           let is_single_caller = single_caller_symbols.contains(item.function_symbol)
-          let may_offer = has_next_level && remaining_direct_callers.contains_key(item.function_symbol)
-          let inlined = inline_body(own item.body, offers, offer_bodies, initial_added_cost: 0)
+          let may_be_inlined = has_next_level && remaining_direct_callers.contains_key(item.function_symbol)
+          let inlined = inline_body(own item.body, bodies, candidates.by_symbol, initial_added_cost: 0)
           optimize_inlined_code(
             item.index,
             item.name,
@@ -1398,7 +1390,7 @@ fn optimize_release_codes(
             own inlined.body,
             inlined.added_cost,
             is_single_caller,
-            may_offer,
+            may_be_inlined,
           )
         })
       }
@@ -1408,17 +1400,14 @@ fn optimize_release_codes(
         }
         optimized_slots[result.index] = Some(own result.function)
         added_costs[result.index] = result.added_cost
-        if own result.offered is Some(offered_callee) {
-          insert_offer(mut offer_bodies, mut offer_callee_counts, result.function_symbol, own offered_callee)
+        if own result.inline_candidate is Some(candidate) {
+          mut candidates.insert(result.function_symbol, own candidate)
         }
       }
     }
     if !level.cyclic_codes.is_empty() {
       let cyclic_results = {
-        var offers: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(offer_bodies.length())
-        for function_symbol, offered in offer_bodies {
-          mut offers.insert(function_symbol, offered.body)
-        }
+        let bodies = candidates.bodies()
         parallel_map(level.cyclic_codes, worker_count, work: fn(code_index) {
           if code_index >= body_slots.length() || code_index >= code_meta.length() {
             Panic.crash("compiler bug: release level referenced an unknown lowered body")
@@ -1428,8 +1417,8 @@ fn optimize_release_codes(
           }
           let meta = code_meta[code_index]
           let is_single_caller = single_caller_symbols.contains(meta.function_symbol)
-          let may_offer = remaining_direct_callers.contains_key(meta.function_symbol)
-          let inlined = inline_body(copy body, offers, offer_bodies, initial_added_cost: 0)
+          let may_be_inlined = remaining_direct_callers.contains_key(meta.function_symbol)
+          let inlined = inline_body(copy body, bodies, candidates.by_symbol, initial_added_cost: 0)
           optimize_inlined_code(
             code_index,
             meta.name,
@@ -1437,43 +1426,42 @@ fn optimize_release_codes(
             own inlined.body,
             inlined.added_cost,
             is_single_caller,
-            may_offer,
+            may_be_inlined,
           )
         })
       }
-      var level_offer_symbols: Set[symbol.Symbol] = []
+      var level_candidate_symbols: Set[symbol.Symbol] = []
       for result in own cyclic_results {
         if result.index >= optimized_slots.length() || result.index >= added_costs.length() {
           Panic.crash("compiler bug: release optimization produced an out-of-range code index")
         }
         optimized_slots[result.index] = Some(own result.function)
         added_costs[result.index] = result.added_cost
-        if own result.offered is Some(offered_callee) {
-          mut level_offer_symbols.insert(result.function_symbol)
-          insert_offer(mut offer_bodies, mut offer_callee_counts, result.function_symbol, own offered_callee)
+        if own result.inline_candidate is Some(candidate) {
+          mut level_candidate_symbols.insert(result.function_symbol)
+          mut candidates.insert(result.function_symbol, own candidate)
         }
       }
       for round in 0..inline_intra_scc_rounds {
-        if level_offer_symbols.is_empty() {
+        if level_candidate_symbols.is_empty() {
           break
         }
         let intra_level_callers = list_intra_level_callers(
           level.cyclic_codes,
           code_meta,
           optimized_slots,
-          level_offer_symbols,
+          level_candidate_symbols,
         )
         if intra_level_callers.is_empty() {
           break
         }
-        let keep_offers = has_next_level || round + 1 < inline_intra_scc_rounds
+        let has_later_inlining = has_next_level || round + 1 < inline_intra_scc_rounds
         let reinline_results = {
-          var level_offers: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(level_offer_symbols.length())
-          var all_offers: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(offer_bodies.length())
-          for function_symbol, offered in offer_bodies {
-            mut all_offers.insert(function_symbol, offered.body)
-            if level_offer_symbols.contains(function_symbol) {
-              mut level_offers.insert(function_symbol, offered.body)
+          var level_bodies: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(level_candidate_symbols.length())
+          let bodies = candidates.bodies()
+          for function_symbol, body in bodies {
+            if level_candidate_symbols.contains(function_symbol) {
+              mut level_bodies.insert(function_symbol, body)
             }
           }
           parallel_map(intra_level_callers, worker_count, work: fn(code_index) {
@@ -1494,9 +1482,9 @@ fn optimize_release_codes(
             }
             let meta = code_meta[code_index]
             let is_single_caller = single_caller_symbols.contains(meta.function_symbol)
-            let re_inlined = match emission.unthread(previous_optimized.draft()) {
-              Some(compact) => inline_body(own compact, level_offers, offer_bodies, initial_added_cost: previous_added_cost)
-              None => inline_body(copy body, all_offers, offer_bodies, initial_added_cost: 0)
+            let re_inlined = match emission.strip_memory_ssa(previous_optimized.draft()) {
+              Some(compact) => inline_body(own compact, level_bodies, candidates.by_symbol, initial_added_cost: previous_added_cost)
+              None => inline_body(copy body, bodies, candidates.by_symbol, initial_added_cost: 0)
             }
             if !re_inlined.did_inline {
               Option[OptimizedCode].None
@@ -1509,7 +1497,7 @@ fn optimize_release_codes(
                   own re_inlined.body,
                   re_inlined.added_cost,
                   is_single_caller,
-                  may_offer: keep_offers && remaining_direct_callers.contains_key(meta.function_symbol),
+                  may_be_inlined: has_later_inlining && remaining_direct_callers.contains_key(meta.function_symbol),
                 ),
               )
             }
@@ -1526,15 +1514,15 @@ fn optimize_release_codes(
           }
           optimized_slots[result.index] = Some(own result.function)
           added_costs[result.index] = result.added_cost
-          if keep_offers {
-            match own result.offered {
-              Some(offered_callee) => {
-                mut level_offer_symbols.insert(result.function_symbol)
-                insert_offer(mut offer_bodies, mut offer_callee_counts, result.function_symbol, own offered_callee)
+          if has_later_inlining {
+            match own result.inline_candidate {
+              Some(candidate) => {
+                mut level_candidate_symbols.insert(result.function_symbol)
+                mut candidates.insert(result.function_symbol, own candidate)
               }
               None => {
-                mut level_offer_symbols.remove(result.function_symbol)
-                remove_offer(mut offer_bodies, mut offer_callee_counts, result.function_symbol)
+                mut level_candidate_symbols.remove(result.function_symbol)
+                mut candidates.remove(result.function_symbol)
               }
             }
           }
@@ -1552,10 +1540,9 @@ fn optimize_release_codes(
     release_level_callees(level.independent_codes, mut code_meta, mut remaining_direct_callers)
     release_level_callees(level.cyclic_codes, mut code_meta, mut remaining_direct_callers)
     if has_next_level {
-      prune_dead_offers(mut offer_bodies, mut offer_callee_counts, remaining_direct_callers)
+      mut candidates.remove_unreferenced(remaining_direct_callers)
     } else {
-      mut offer_bodies.clear()
-      mut offer_callee_counts.clear()
+      candidates = InlineCandidates.empty()
     }
   }
   mut optimized_slots.reverse()
@@ -1711,7 +1698,7 @@ fn number_sites(
 type RuntimePrepared(
   function_symbol: symbol.Symbol,
   references: List[symbol.Symbol],
-  offered: Option[OfferedCallee],
+  inline_candidate: Option[InlineCandidate],
   clobbers: UInt64,
 )
 
@@ -1751,7 +1738,7 @@ fn compile_release_batch(
   uses Panic, RunForever, Tasks, generic Reporting
 {
   report(Progress.Lowering)
-  var offer_bodies: Map[symbol.Symbol, OfferedCallee] = [:]
+  var runtime_candidates = InlineCandidates.empty()
   var root_symbols: List[symbol.Symbol] = []
   for root in goal.list_roots(definitions) {
     mut root_symbols.push(description.symbol_of(root))
@@ -1764,19 +1751,19 @@ fn compile_release_batch(
   let runtime_prepared = parallel_consume_map(own runtime_entries, worker_count, work: fn(entry) {
     let (function_symbol, body) = own entry
     let name = ssa.print_symbol(function_symbol)
-    let fallback = copy body
+    let unoptimized = copy body
     let optimized = build.optimize_body(name, own body, is_release: true)
     var references: List[symbol.Symbol] = []
     collect_draft_references(optimized.draft(), mut references)
-    let offered = offer_callee(function_symbol, optimized.draft(), own fallback, is_single_caller: false)
+    let inline_candidate = make_inline_candidate(function_symbol, optimized.draft(), own unoptimized, is_single_caller: false)
     let generated = target.generate_optimized_with_clobbers(name, own optimized, callee_clobbers: [:])
-    RuntimePrepared(function_symbol, own references, own offered, clobbers: generated.clobbers)
+    RuntimePrepared(function_symbol, own references, own inline_candidate, clobbers: generated.clobbers)
   })
   var known_clobbers: Map[symbol.Symbol, UInt64] = Map.with_capacity(runtime_prepared.length())
   for prepared in own runtime_prepared {
     mut root_symbols.append(own prepared.references)
-    if own prepared.offered is Some(offered) {
-      mut offer_bodies.insert(prepared.function_symbol, own offered)
+    if own prepared.inline_candidate is Some(candidate) {
+      mut runtime_candidates.insert(prepared.function_symbol, own candidate)
     }
     mut known_clobbers.insert(prepared.function_symbol, prepared.clobbers)
   }
@@ -1868,7 +1855,7 @@ fn compile_release_batch(
     levels,
     live_before_opt,
     address_taken,
-    initial_offers: own offer_bodies,
+    own runtime_candidates,
     worker_count,
   )
   let live_symbols = {
