@@ -1,5 +1,7 @@
 #include "test_runner.strat.h"
 
+#include "descriptors.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -40,8 +42,7 @@ void report_tests_to(int32_t descriptor) { strat_runtime_report_tests_to(descrip
 
 bool open_pipe(int32_t *reader, int32_t *writer) {
   int ends[2];
-  if (pipe(ends) != 0) return false;
-  if (fcntl(ends[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(ends[1], F_SETFD, FD_CLOEXEC) != 0) return false;
+  if (open_private_pipe(ends) != 0) return false;
   *reader = ends[0];
   *writer = ends[1];
   return true;
@@ -57,8 +58,7 @@ static int coordinator_life[2] = { -1, -1 };
 
 static bool open_coordinator_life(void) {
   if (coordinator_life[1] >= 0) return true;
-  return pipe(coordinator_life) == 0 && fcntl(coordinator_life[0], F_SETFD, FD_CLOEXEC) == 0
-    && fcntl(coordinator_life[1], F_SETFD, FD_CLOEXEC) == 0;
+  return open_private_pipe(coordinator_life) == 0;
 }
 
 static void *follow_coordinator(void *descriptor) {

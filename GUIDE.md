@@ -1888,9 +1888,12 @@ immediately (`Err(SystemError.Cancelled)`, `None`, or `Unit`);
   use `RunForever`), `Cell` (synchronized value; terminates), `Counter`
   (atomic-like counter; terminates), `Limiter` (concurrency cap), and `Pool`
   (resource reuse).
-- **Shared mutable capabilities:** a provider with a `mut self` method serializes
-  the calls of `Tasks` code with a lock and forbids effectful callbacks,
-  preventing deadlock. Read-only capabilities need no lock.
+- **Shared mutable capabilities:** where `Tasks` is in scope, or may be through
+  a capability parameter, a provider with a `mut self` method serializes its
+  calls with a lock. Its operations must take no effectful callback, alone or
+  inside another value, which prevents deadlock. If only the body of `provide`
+  provides `Tasks`, the provider is rejected. A read-only provider needs no
+  lock.
 
 ```strat
 use standard.files

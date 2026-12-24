@@ -1,0 +1,156 @@
+use core
+use core.identity
+use core.types
+use core.walk
+use support.path
+use support.source
+use type_checker
+use type_checker.inference_diagnostics as inference
+use type_properties
+
+internal fn provides_tasks(
+  callees: type_checker.Callees, cache: type_checker.Inputs, providers: List[core.Provider],
+) -> Bool {
+  providers.any(fn(provider) {
+    provider.provides.any(fn(provision) {
+      callees.provider(cache, provision.implementation) is Some(implementation)
+        && types.Capability.Named(implementation.capability).is_tasks()
+    })
+  })
+}
+
+fn provides_tasks_inside(callees: type_checker.Callees, cache: type_checker.Inputs, block: core.Block) -> Bool {
+  var is_provided = false
+  walk.walk_block(walk.Reach.Run, fn(part) modifies is_provided {
+    if part is Expression((kind: Provide(providers, ..), ..)) && provides_tasks(callees, cache, providers) {
+      is_provided = true
+    }
+  }, block)
+  is_provided
+}
+
+fn is_effectful(function: types.FunctionType) -> Bool
+  cost allocations == 0
+{
+  function.effects.uses.members.any(fn(entry) { !(entry.capability is Builtin(_)) })
+}
+
+fn holds_effectful_function(
+  callees: type_checker.Callees, cache: mut type_checker.Inputs, type: types.Type, body: mut type_checker.Body,
+) -> Result[Bool, type_checker.Failure]
+  uses RunForever, type_checker.CoreInput
+{
+  var pending = [copy type]
+  var entered: Set[identity.DefinitionId.Type] = []
+  while mut pending.try_pop() is Some(component) {
+    match component {
+      Function(function) => {
+        if is_effectful(function) { return Ok(true) }
+        mut pending.push(copy function.result)
+      }
+      Named((definition, arguments)) | Variants(applied: (definition, arguments), ..) => {
+        mut pending.append_items(arguments)
+        if mut entered.insert_new(definition) {
+          callees.require_type(mut cache, definition, mut body)?
+          let Some(declared) = callees.records(cache).find(definition) else {
+            return Err(type_checker.Failure.MissingInput)
+          }
+          mut pending.append(type_properties.list_field_types(declared.shape, runtime_only: true))
+        }
+      }
+      Tuple(elements) => mut pending.append_items(elements)
+      Array(element, ..) | Shared(element) | Storage(element) | View(element) | Mut(element) =>
+        mut pending.push(copy element)
+      Primitive(_) | Never | Integer | Parameter(_) => {}
+    }
+  }
+  Ok(false)
+}
+
+fn list_operations(
+  callees: type_checker.Callees, cache: mut type_checker.Inputs, capability: identity.DefinitionId.Capability,
+) -> Result[List[identity.DefinitionId.Operation], type_checker.Failure]
+  uses RunForever, type_checker.CoreInput
+{
+  var operations: List[identity.DefinitionId.Operation] = []
+  for id, entry in callees.pending {
+    if id is Operation(_) && entry is Ok(pending) && pending.declaration.container is Some(container) && container == capability {
+      mut operations.push(id)
+    }
+  }
+  let Ok(stored) = type_checker.CoreInput.list_operations(capability) else { return Err(type_checker.Failure.MissingInput) }
+  for id in stored {
+    if callees.pending.contains(id) { continue }
+    if !cache.program.operations.contains(id) && (mut cache.load(id.stable_key())) is Err(_) {
+      return Err(type_checker.Failure.MissingInput)
+    }
+    mut operations.push(id)
+  }
+  mut operations.sort()
+  Ok(own operations)
+}
+
+fn reject_effectful_callbacks(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  from: path.ModulePath,
+  capability: identity.DefinitionId.Capability,
+  implementation: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[Unit, type_checker.Failure]
+  uses RunForever, type_checker.CoreInput
+{
+  for operation in list_operations(callees, mut cache, capability)? {
+    mut body.select(operation)
+    let declaration = callees.lookup(cache, operation, from, implementation)
+    if declaration is Err(reason) { return Err(copy reason) }
+    let _, _, _, declared, _, _, _ = declaration.value
+    let parameters = copy declared
+    for parameter in parameters {
+      if !parameter.type.is_proof && holds_effectful_function(callees, mut cache, parameter.type.type, mut body)? {
+        return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.CallbackMayDeadlock(
+          implementation, operation,
+          parameter: match parameter.binding.name {
+            Some(name) => copy name
+            None => ""
+          },
+        )]))
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+internal fn check(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  module: path.ModulePath,
+  uses: types.CapabilitySet,
+  providers: List[core.Provider],
+  block: core.Block,
+  body: mut type_checker.Body,
+) -> Result[Unit, type_checker.Failure]
+  uses RunForever, type_checker.CoreInput
+{
+  if !providers.any(fn(provider) { provider.receiver is Mutable(_) }) { return Ok(Unit) }
+  let is_provided_inside = provides_tasks_inside(callees, cache, block)
+  if !uses.may_include_tasks() && !is_provided_inside { return Ok(Unit) }
+  let has_tasks = uses.members.any(fn(entry) { entry.capability.is_tasks() })
+  for provider in providers {
+    if !(provider.receiver is Mutable(_)) { continue }
+    let origin = provider.origin.node()
+    for provision in provider.provides {
+      let Some(implementation) = callees.provider(cache, provision.implementation) else {
+        return Err(type_checker.Failure.MissingInput)
+      }
+      let capability = implementation.capability
+      reject_effectful_callbacks(callees, mut cache, module, capability, origin, mut body)?
+    }
+    if is_provided_inside && !has_tasks {
+      return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.MonitorNeedsTasks(
+        implementation: origin, type_value: copy provider.value.type,
+      )]))
+    }
+  }
+  Ok(Unit)
+}

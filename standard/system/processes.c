@@ -1,5 +1,7 @@
 #include "processes.strat.h"
 
+#include "descriptors.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -28,30 +30,46 @@ static void close_end(int *end) {
   *end = -1;
 }
 
+static int inherit(posix_spawn_file_actions_t *actions, int descriptor) {
+#ifdef __APPLE__
+  if (fcntl(descriptor, F_GETFD) >= 0) return posix_spawn_file_actions_addinherit_np(actions, descriptor);
+#else
+  (void)actions;
+  (void)descriptor;
+#endif
+  return 0;
+}
+
 static int redirect(posix_spawn_file_actions_t *actions, int descriptor, int32_t mode, int *ours, int *theirs) {
   bool child_reads = descriptor == STDIN_FILENO;
-  if (mode == 0) return 0;
+  if (mode == 0) return inherit(actions, descriptor);
   if (mode == 1) {
     return posix_spawn_file_actions_addopen(actions, descriptor, "/dev/null", child_reads ? O_RDONLY : O_WRONLY, 0);
   }
   int ends[2];
-  if (pipe(ends) != 0) return errno;
+  if (open_private_pipe(ends) != 0) return errno;
   *ours = ends[child_reads ? 1 : 0];
   *theirs = ends[child_reads ? 0 : 1];
-  fcntl(*ours, F_SETFD, FD_CLOEXEC);
-  fcntl(*theirs, F_SETFD, FD_CLOEXEC);
   int flags = fcntl(*ours, F_GETFL);
   if (flags < 0 || fcntl(*ours, F_SETFL, flags | O_NONBLOCK) != 0) return errno;
   return posix_spawn_file_actions_adddup2(actions, *theirs, descriptor);
 }
 
-static int reset_signals(posix_spawnattr_t *attributes) {
+static short list_spawn_flags(void) {
+  short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+#ifdef __APPLE__
+  flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+  return flags;
+}
+
+static int set_attributes(posix_spawnattr_t *attributes) {
   sigset_t signals;
   sigemptyset(&signals);
   int error = posix_spawnattr_setsigmask(attributes, &signals);
   sigaddset(&signals, SIGPIPE);
   if (error == 0) error = posix_spawnattr_setsigdefault(attributes, &signals);
-  if (error == 0) error = posix_spawnattr_setflags(attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+  if (error == 0) error = posix_spawnattr_setflags(attributes, list_spawn_flags());
   return error;
 }
 
@@ -63,7 +81,7 @@ static int start_program(int32_t *process, posix_spawn_file_actions_t *actions, 
   char **argument_pointers = split_texts(arguments), **variable_pointers = split_texts(variables);
   if (argument_pointers == NULL || variable_pointers == NULL) error = ENOMEM;
   if (error == 0 && argument_pointers[0] == NULL) error = EINVAL;
-  if (error == 0) error = reset_signals(&attributes);
+  if (error == 0) error = set_attributes(&attributes);
   if (error == 0) {
     error = posix_spawnp(process, argument_pointers[0], actions, &attributes, argument_pointers, variable_pointers);
   }
