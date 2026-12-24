@@ -29,6 +29,14 @@ use type_properties
 
 internal type AccessedPlace(evaluated: terms.EvaluatedPlace, value: encoding.TypedTerm)
 
+internal type HeldStep =
+  | Static(projection: terms.EvaluatedProjection)
+  | Index(node: UInt64, index: logic.Term, value_type: types.Type, origin: core.Origin)
+  | Range(node: UInt64, start: logic.Term, stop: Option[logic.Term], value_type: types.Type, origin: core.Origin)
+  | Reflected(value_type: types.Type)
+
+internal type HeldPlace(root: terms.PlaceRoot, steps: List[HeldStep])
+
 internal type PatternBinding(
   local: core.LocalId,
   path: encoding.ResolvedFieldPath,
@@ -396,51 +404,38 @@ internal fn check_preserved_valid(
   )
 }
 
-fn read_root(
+internal fn read_static(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
   model: lowering.ProgramModel,
   scope: analysis.TypeScope,
-  entry: store_module.Valuation,
-  root: core.Root,
-  eval_expr: (fn(mut symbols_module.SymbolTable, mut path_module.Path, core.Expression) -> Option[encoding.TypedTerm] modifies captures uses generic Granted),
-  in_old: Bool,
-) -> Option[encoding.TypedTerm]
-  uses Panic, RunForever, generic Granted
+  static_value: core.StaticValue,
+  value_type: types.Type,
+) -> encoding.TypedTerm
+  uses Panic, RunForever
 {
-  if !path.is_live() {
-    return None
-  }
-  match root {
-    Local(local, ..) => {
-      if in_old {
-        if entry.read_local(local) is Some(entry_value) {
-          return Some(own entry_value)
-        }
+  match static_value {
+    Constant(constant) => {
+      let value = spec.denote_constant_root(mut symbols, scope, constant, value_type)
+      if invariants_module.has_validity_predicate(model, scope, value.value_type) {
+        mut path.note_valid(value.value_type, value.term)
       }
-      match path.view_store() {
-        Some(store) => store.valuation.read_local(local)
-        None => None
-      }
+      value
     }
-    Static(value: Constant(constant), type: value_type, ..) => {
-      let const_typed = spec.denote_constant_root(mut symbols, scope, constant, value_type)
-      let resolved = types.erase_views(const_typed.value_type)
-      if invariants_module.has_validity_predicate(model, scope, value_type: resolved) {
-        mut path.note_valid(resolved, const_typed.term)
-      }
-      Some(own const_typed)
-    }
-    Static(value: Literal(value), type: value_type, ..) => {
+    Literal(literal) => {
       let resolved_type = types.substitute_erased(scope.substitution, value_type)
-      let term = terms.eval_literal(mut symbols.arena, literal: value, value_type: resolved_type)
+      let term = terms.eval_literal(mut symbols.arena, literal, resolved_type)
       var builder = formula_module.FormulaBuilder.create()
-      spec.assume_literal_facts(mut symbols, mut builder, model, scope, value_type: resolved_type, literal: value, term: term)
+      spec.assume_literal_facts(mut symbols, mut builder, model, scope, resolved_type, literal, term)
       let _ = builder.finish(logic.true_term()).emit(mut symbols, mut path)
-      Some(encoding.TypedTerm(value_type: own resolved_type, term: term))
+      encoding.TypedTerm(value_type: own resolved_type, term)
     }
-    Temporary(expression) => eval_expr(mut symbols, mut path, expression)
   }
+}
+
+fn read_local(path: path_module.Path, entry: store_module.Valuation, local: core.LocalId, in_old: Bool) -> Option[encoding.TypedTerm] {
+  if in_old && entry.read_local(local) is Some(value) { return Some(own value) }
+  path.view_valuation()?.read_local(local)
 }
 
 fn check_element_bounds(
@@ -529,116 +524,78 @@ internal fn access_place(
   allowed: analysis.AllowedCapabilities,
   disjoint_pairs: List[mir.DisjointPair],
   entry: store_module.Valuation,
-  place: core.Place,
-  eval_expr: (fn(mut symbols_module.SymbolTable, mut path_module.Path, core.Expression) -> Option[encoding.TypedTerm] modifies captures uses generic Granted),
+  held: HeldPlace,
   in_old: Bool,
-  pre_evaluated_indices: List[Option[encoding.TypedTerm]],
 ) -> Option[AccessedPlace]
-  uses Panic, RunForever, generic Granted
-  ensures match result {
-    Some(accessed) => accessed.evaluated.projections.length() == place.projections.length()
-    None => true
-  }
+  uses Panic, RunForever
 {
-  let Some(initial) = read_root(mut symbols, mut path, model, scope, entry, place.root, eval_expr, in_old) else {
-    return None
+  if !path.is_live() { return None }
+  var current = match held.root {
+    Local(local, ..) => read_local(path, entry, local, in_old)?
+    Borrow(value, ..) | Value(value) => copy value
   }
-  let temporary = if place.root is Temporary(_) && (initial.value_type is Mut(_)) { Some(copy initial) } else { None }
-  var current_term = own initial
-  var evaluated_projections: List[terms.EvaluatedProjection] = List.with_capacity(place.projections.length())
-  for projection_index in 0..place.projections.length()
-    invariant evaluated_projections.length() == projection_index
-  {
-    let projection = place.projections[projection_index]
-    let origin = projection.origin
-    let value_type = projection.result
-    let evaluated_projection = match projection.kind {
-      Reflected(_) | ArrayElements => {
-        let field_type = types.substitute_erased(scope.substitution, value_type)
-        let term = arrive_valid(mut symbols, mut path, model, scope, label: "field", value_type: field_type)
-        terms.EvaluatedProjection.Reflected(term, value_type: own field_type)
+  var projections: List[terms.EvaluatedProjection] = List.with_capacity(held.steps.length())
+  for step in held.steps {
+    let projection = match step {
+      Static(projection) => copy projection
+      Reflected(value_type) => {
+        let term = arrive_valid(mut symbols, mut path, model, scope, label: "field", value_type)
+        terms.EvaluatedProjection.Reflected(term, value_type: copy value_type)
       }
-      Field(..) | Deref => evaluate_static_projection(scope, projection.kind, value_type)
-      Index(node: (index: node), index, access: Builtin) => {
-        let index_value = if projection_index < pre_evaluated_indices.length()
-          && pre_evaluated_indices[projection_index] is Some(held)
-        {
-          copy held
-        } else {
-          let Some(evaluated) = eval_expr(mut symbols, mut path, index) else { return None }
-          if !path.is_live() {
-            return None
-          }
-          own evaluated
-        }
-        let Some((base_model, base_typed)) = terms.unwrap_refined_sequence(mut symbols.arena, model.core_definitions, current_term) else {
-          Panic.crash("Prover: indexing `${type_display.show_unnamed(current_term.value_type)}`, which has no sequence model")
-        }
-        current_term = own base_typed
-        check_element_bounds(mut symbols, mut path, scope, allowed, seq: base_model, base_term: current_term.term, index_term: index_value.term, origin: origin)
-        mut path.project(disjoint_pairs, node, origin, ir.Projection.IndexSpan(index_value.term))
-        terms.EvaluatedProjection.Element(
-          node,
-          index: index_value.term,
-          base_model: own base_model,
-          value_type: types.substitute_erased(scope.substitution, value_type),
-          origin: origin,
-        )
+      Index(node, index, value_type, origin) => {
+        let sequence = enter_sequence(mut symbols, model, mut current)
+        check_element_bounds(mut symbols, mut path, scope, allowed, sequence, current.term, index, origin)
+        mut path.project(disjoint_pairs, node, origin, ir.Projection.IndexSpan(index))
+        terms.EvaluatedProjection.Element(node, index, base_model: own sequence, value_type: copy value_type, origin)
       }
-      Index(access: Read(..) | Mut(..) | Update(..), ..) =>
-        Panic.crash("Prover: method-based index reached access_place")
-      Range(node: (index: node), start, stop) => {
-        let Some(start_value) = eval_expr(mut symbols, mut path, start) else { return None }
-        let stop_term = match stop {
-          Some(stop_expr) => {
-            let Some(stop_value) = eval_expr(mut symbols, mut path, stop_expr) else { return None }
-            Some(stop_value.term)
-          }
-          None => None
-        }
-        if !path.is_live() {
-          return None
-        }
-        let Some((base_model, base_typed)) = terms.unwrap_refined_sequence(mut symbols.arena, model.core_definitions, current_term) else {
-          Panic.crash("Prover: slicing `${type_display.show_unnamed(current_term.value_type)}`, which has no sequence model")
-        }
-        current_term = own base_typed
-        let resolved_stop = check_range_bounds(
-          mut symbols, mut path, scope, allowed, seq: base_model, base_term: current_term.term, start_term: start_value.term, stop_term: stop_term, origin: origin,
-        )
-        mut path.project(disjoint_pairs, node, origin, ir.Projection.SliceSpan(start: start_value.term, stop: resolved_stop))
-        terms.EvaluatedProjection.Range(
-          node,
-          start: start_value.term,
-          stop: stop_term,
-          base_model: own base_model,
-          value_type: types.substitute_erased(scope.substitution, value_type),
-          origin: origin,
-        )
+      Range(node, start, stop, value_type, origin) => {
+        let sequence = enter_sequence(mut symbols, model, mut current)
+        let resolved_stop = check_range_bounds(mut symbols, mut path, scope, allowed, sequence, current.term, start, stop, origin)
+        mut path.project(disjoint_pairs, node, origin, ir.Projection.SliceSpan(start, stop: resolved_stop))
+        terms.EvaluatedProjection.Range(node, start, stop, base_model: own sequence, value_type: copy value_type, origin)
       }
     }
-    let projected = terms.read_projection(mut symbols, model.core_definitions, base: current_term, projection: evaluated_projection)
-    mut path.assume(encoding.make_in_range(mut symbols.arena, value_type: projected.value_type, term: projected.term))
-    if evaluated_projection is Range(start: start_term, stop: stop_term, base_model, ..) {
+    let projected = terms.read_projection(mut symbols, model.core_definitions, current, projection)
+    mut path.assume(encoding.make_in_range(mut symbols.arena, projected.value_type, projected.term))
+    if projection is Range(start, stop, base_model, ..) {
       for fact in terms.make_slice_facts(
-        mut symbols,
-        core_definitions: model.core_definitions,
-        base: current_term,
-        base_model: base_model,
-        slice: projected,
-        start_term: start_term,
-        stop_term: stop_term,
+        mut symbols, model.core_definitions, base: current, base_model, slice: projected, start_term: start, stop_term: stop,
       ) {
         mut path.assume(fact)
       }
-      assume_valid(mut symbols, mut path, model, scope, value_type: projected.value_type, term: projected.term)
-    } else if evaluated_projection is Element(..) {
-      assume_valid(mut symbols, mut path, model, scope, value_type: projected.value_type, term: projected.term)
     }
-    current_term = own projected
-    mut evaluated_projections.push(own evaluated_projection)
+    if projection is Range(..) | Element(..) {
+      assume_valid(mut symbols, mut path, model, scope, projected.value_type, projected.term)
+    }
+    current = own projected
+    mut projections.push(own projection)
   }
-  Some(AccessedPlace(evaluated: terms.EvaluatedPlace(root: copy place.root, projections: own evaluated_projections, own temporary), value: own current_term))
+  Some(AccessedPlace(evaluated: terms.EvaluatedPlace(root: copy held.root, own projections), value: own current))
+}
+
+internal fn reread_place(
+  symbols: mut symbols_module.SymbolTable, path: path_module.Path, model: lowering.ProgramModel, place: terms.EvaluatedPlace,
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+{
+  let Local(local, ..) = place.root else { return None }
+  var current = path.view_valuation()?.read_local(local)?
+  for projection in place.projections {
+    current = terms.read_projection(mut symbols, model.core_definitions, current, projection)
+  }
+  Some(own current)
+}
+
+fn enter_sequence(
+  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, current: mut encoding.TypedTerm,
+) -> terms.SequenceModel
+  uses Panic, RunForever
+{
+  let Some((sequence, unwrapped)) = terms.unwrap_refined_sequence(mut symbols.arena, model.core_definitions, current) else {
+    Panic.crash("Prover: indexing `${type_display.show_unnamed(current.value_type)}`, which has no sequence model")
+  }
+  current = own unwrapped
+  sequence
 }
 
 fn assume_sequence_frame(
@@ -1286,20 +1243,19 @@ internal fn update_evaluated_place(
   uses Panic, RunForever
 {
   match place.root {
-    Local(local, type: value_type, ..) => update_local_place(
-      mut symbols, mut path, model, scope,
-      local, value_type: types.substitute_erased(scope.substitution, value_type), projections: place.projections, new_value, tracked, write,
+    Local(local, value_type) => update_local_place(
+      mut symbols, mut path, model, scope, local, value_type, place.projections, new_value, tracked, write,
     )
-    Temporary(expression) if place.temporary is Some(borrow) => {
+    Borrow(value: borrow, origin) => {
       if !path.is_live() { return [] }
       let (updated, borrow_checks) = update_base_projections(
         mut symbols, mut path, model, scope, base: borrow, projections: place.projections, new_value, tracked, write,
       )
       var checks = own borrow_checks
-      mut checks.push(BorrowCheck.Temporary(origin: expression.origin, value: encoding.TypedTerm(value_type: copy borrow.value_type, term: updated), guard: logic.true_term()))
+      mut checks.push(BorrowCheck.Temporary(origin, value: encoding.TypedTerm(value_type: copy borrow.value_type, term: updated), guard: logic.true_term()))
       checks
     }
-    _ => []
+    Value(_) => []
   }
 }
 

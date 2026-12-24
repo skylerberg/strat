@@ -1337,18 +1337,11 @@ fn verify_statement(
     Evaluate(expression) => {
       let _ = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: expression)
     }
-    IndexAssign(receiver, index, value, setter, target_origin) => {
-      let call = core.Call(
-        callee: core.Callee.Direct(target: setter.target, substitution: copy setter.substitution),
-        arguments: [copy receiver, copy index, copy value], uses: copy setter.uses, proof_arguments: [],
-      )
-      let _ = verify_calls.verify_call(
-        mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop,
-        target_origin, call, types.Type.Primitive(language.Primitive.Unit),
-      )
-    }
+    IndexAssign as assignment =>
+      verify_calls.verify_index_assignment(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, assignment)
     CompoundAssign(target, operator, value) => {
-      let Some(accessed) = verify_place(mut symbols, mut path, mut lexical, model, allowed, body_spec, target.place, active_loop) else { return }
+      let Some(held) = hold_place(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, target.place) else { return }
+      let Some(accessed) = access_held(mut symbols, mut path, model, allowed, body_spec, held.place) else { return }
       let Some(rhs) = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: value) else { return }
       if !path.is_live() { return }
       let result_type = copy accessed.value.value_type
@@ -1370,30 +1363,19 @@ fn verify_statement(
         places_module.assume_valid(mut symbols, mut path, model, body_spec.scope, wrapper_type, term)
       }
       let updated = encoding.TypedTerm(value_type: own result_type, term)
-      commit_assignment(mut symbols, mut path, lexical, model, allowed, body_spec, active_loop, accessed.evaluated, updated, target.origin)
+      let destination = match held.write {
+        Some(write) => {
+          let Some(borrowed) = borrow_written_place(mut symbols, mut path, lexical, model, allowed, body_spec, active_loop, write) else { return }
+          own borrowed.evaluated
+        }
+        None => own accessed.evaluated
+      }
+      commit_assignment(mut symbols, mut path, lexical, model, allowed, body_spec, active_loop, destination, updated, target.origin)
     }
     Assign(target, value) => {
-      var index_values: List[Option[encoding.TypedTerm]] = []
-      if target.place.projections.any(fn(proj) { proj.kind is Index(access: Builtin, ..) }) {
-        for projection in target.place.projections {
-          let evaluated_index = match projection.kind {
-            Index(index, access: Builtin, ..) => {
-              let Some(index_value) = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: index) else { return }
-              if !path.is_live() {
-                return
-              }
-              Some(own index_value)
-            }
-            _ => None
-          }
-          mut index_values.push(own evaluated_index)
-        }
-      }
+      let Some(held) = hold_place(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, target.place) else { return }
       let Some(rhs) = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: value) else { return }
-      if !path.is_live() {
-        return
-      }
-      let Some(accessed) = verify_place_with_indices(mut symbols, mut path, mut lexical, model, allowed, body_spec, target.place, index_values, active_loop) else { return }
+      let Some(accessed) = access_held(mut symbols, mut path, model, allowed, body_spec, held.place) else { return }
       commit_assignment(mut symbols, mut path, lexical, model, allowed, body_spec, active_loop, accessed.evaluated, rhs, target.origin)
     }
     While(condition, clauses, body) => verify_loops.verify_while_loop(
@@ -2392,46 +2374,149 @@ fn verify_borrow_mut(
   Some(encoding.TypedTerm(value_type: own result_type, term: borrow_term))
 }
 
-internal fn rewrite_method_index(place: core.Place) -> Option[core.Place] {
-  var position = place.projections.length()
-  while position > 0
-    invariant position <= place.projections.length()
-    decreases position
-  {
-    position -= 1
-    let projection = place.projections[position]
-    let Index(node, index, access) = projection.kind else { continue }
-    let (method, is_mut) = match access {
-      Read(method) => (method, false)
-      Mut(method) | Update(write: method, ..) => (method, true)
-      Builtin => continue
+type DeferredStep =
+  | Step(step: places_module.HeldStep)
+  | Borrow(method: view core.SelectedMethod, key: encoding.TypedTerm, element_type: types.Type, origin: core.Origin)
+
+type DeferredWrite(base: places_module.HeldPlace, steps: List[DeferredStep])
+
+type HeldAccess(place: places_module.HeldPlace, write: Option[DeferredWrite])
+
+fn hold_root(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], root: core.Root,
+) -> Option[terms.PlaceRoot]
+  uses Panic, RunForever
+{
+  match root {
+    Local(local, type: value_type, ..) =>
+      Some(terms.PlaceRoot.Local(local, value_type: types.substitute_erased(body_spec.scope.substitution, value_type)))
+    Static(value: static_value, type: value_type, ..) => Some(terms.PlaceRoot.Value(
+      places_module.read_static(mut symbols, mut path, model, body_spec.scope, static_value, value_type),
+    ))
+    Temporary(expression) => {
+      let value = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expression)?
+      Some(if value.value_type is Mut(_) {
+        terms.PlaceRoot.Borrow(own value, origin: expression.origin)
+      } else { terms.PlaceRoot.Value(own value) })
     }
-    let prefix = core.Place(root: copy place.root, projections: copy place.projections[..position])
-    let origin = projection.origin
-    let receiver_type = copy prefix.value_type()
-    let receiver = if is_mut {
-      core.Expression(node: copy node, origin, type: types.make_mut(receiver_type), kind: core.ExpressionKind.BorrowMut(own prefix))
-    } else {
-      core.Expression(node: copy node, origin, type: own receiver_type, kind: core.ExpressionKind.Read(own prefix))
-    }
-    let call_type = if is_mut { types.make_mut(copy projection.result) } else { copy projection.result }
-    let call = core.Call(
-      callee: core.Callee.Direct(target: method.target, substitution: copy method.substitution),
-      arguments: [own receiver, copy index],
-      uses: copy method.uses,
-      proof_arguments: [],
-    )
-    let call_expr = core.Expression(node: copy node, origin, type: own call_type, kind: core.ExpressionKind.Call(own call))
-    var projections: List[core.Projection] = []
-    if is_mut {
-      mut projections.push(core.Projection(origin, result: copy projection.result, kind: core.ProjectionKind.Deref))
-    }
-    for step in place.projections[position + 1..] {
-      mut projections.push(copy step)
-    }
-    return Some(core.Place(root: core.Root.Temporary(value: own call_expr), own projections))
   }
-  None
+}
+
+fn call_index_method(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
+  lexical: store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], receiver: places_module.HeldPlace, method: core.SelectedMethod,
+  key: own encoding.TypedTerm, borrows_receiver: Bool, element_type: types.Type, origin: core.Origin,
+) -> Option[places_module.HeldPlace]
+  uses Panic, RunForever
+{
+  let accessed = access_held(mut symbols, mut path, model, allowed, body_spec, receiver)?
+  let element = verify_calls.verify_index_method(
+    mut symbols, mut path, lexical, model, allowed, body_spec, active_loop, method,
+    receiver: own accessed, own key, borrows_receiver, element_type, origin,
+  )?
+  if !borrows_receiver { return Some(places_module.HeldPlace(root: terms.PlaceRoot.Value(own element), steps: [])) }
+  Some(places_module.HeldPlace(
+    root: terms.PlaceRoot.Borrow(value: own element, origin),
+    steps: [places_module.HeldStep.Static(terms.EvaluatedProjection.Deref(copy element_type))],
+  ))
+}
+
+fn hold_place(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], place: core.Place,
+) -> Option[HeldAccess]
+  uses Panic, RunForever
+  views place
+{
+  if !path.is_live() { return None }
+  let root = hold_root(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, place.root)?
+  var held = places_module.HeldPlace(own root, steps: [])
+  var write: Option[DeferredWrite] = None
+  for projection in place.projections {
+    let origin = projection.origin
+    let value_type = types.substitute_erased(body_spec.scope.substitution, projection.result)
+    let step = match projection.kind {
+      Reflected(_) | ArrayElements => places_module.HeldStep.Reflected(own value_type)
+      Field(..) | Deref => places_module.HeldStep.Static(
+        places_module.evaluate_static_projection(body_spec.scope, projection.kind, projection.result),
+      )
+      Index(node, index, access) => {
+        let key = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, index)?
+        if !path.is_live() { return None }
+        let (method, borrows_receiver) = match access {
+          Builtin => {
+            let step = places_module.HeldStep.Index(node: node.index, index: key.term, own value_type, origin)
+            if mut write is Some(deferred) { mut deferred.steps.push(DeferredStep.Step(copy step)) }
+            mut held.steps.push(own step)
+            continue
+          }
+          Read(method) => (method, false)
+          Mut(method) => (method, true)
+          Update(read, write: writer) => {
+            if write is None { write = Some(DeferredWrite(base: copy held, steps: [])) }
+            if mut write is Some(deferred) {
+              mut deferred.steps.push(DeferredStep.Borrow(method: writer, key: copy key, element_type: copy value_type, origin))
+            }
+            (read, false)
+          }
+        }
+        held = call_index_method(
+          mut symbols, mut path, lexical, model, allowed, body_spec, active_loop, held, method,
+          own key, borrows_receiver, value_type, origin,
+        )?
+        continue
+      }
+      Range(node, start, stop) => {
+        let start_value = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, start)?
+        let stop_term = match stop {
+          Some(bound) => Some(verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, bound)?.term)
+          None => None
+        }
+        if !path.is_live() { return None }
+        places_module.HeldStep.Range(node: node.index, start: start_value.term, stop: stop_term, own value_type, origin)
+      }
+    }
+    if mut write is Some(deferred) { mut deferred.steps.push(DeferredStep.Step(copy step)) }
+    mut held.steps.push(own step)
+  }
+  Some(HeldAccess(place: own held, own write))
+}
+
+fn access_held(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
+  model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities, body_spec: BodySpec, held: places_module.HeldPlace,
+) -> Option[places_module.AccessedPlace]
+  uses Panic, RunForever
+{
+  places_module.access_place(
+    mut symbols, mut path, model, body_spec.scope, allowed, body_spec.tables.disjoint_pairs, body_spec.entry, held, body_spec.in_old,
+  )
+}
+
+fn borrow_written_place(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
+  lexical: store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], write: DeferredWrite,
+) -> Option[places_module.AccessedPlace]
+  uses Panic, RunForever
+{
+  var held = copy write.base
+  for deferred in write.steps {
+    match deferred {
+      Step(step) => mut held.steps.push(copy step)
+      Borrow(method, key, element_type, origin) => {
+        held = call_index_method(
+          mut symbols, mut path, lexical, model, allowed, body_spec, active_loop, held, method,
+          copy key, borrows_receiver: true, element_type, origin,
+        )?
+      }
+    }
+  }
+  access_held(mut symbols, mut path, model, allowed, body_spec, held)
 }
 
 internal fn verify_place(
@@ -2441,27 +2526,8 @@ internal fn verify_place(
 ) -> Option[places_module.AccessedPlace]
   uses Panic, RunForever
 {
-  verify_place_with_indices(mut symbols, mut path, mut lexical, model, allowed, body_spec, place, pre_evaluated_indices: [], active_loop)
-}
-
-fn verify_place_with_indices(
-  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
-  body_spec: BodySpec, place: core.Place, pre_evaluated_indices: List[Option[encoding.TypedTerm]], active_loop: Option[ActiveLoop],
-) -> Option[places_module.AccessedPlace]
-  uses Panic, RunForever
-{
-  if rewrite_method_index(place) is Some(rewritten) {
-    return verify_place_with_indices(mut symbols, mut path, mut lexical, model, allowed, body_spec, rewritten, pre_evaluated_indices, active_loop)
-  }
-  places_module.access_place(
-    mut symbols, mut path, model, body_spec.scope, allowed, body_spec.tables.disjoint_pairs, body_spec.entry, place,
-    eval_expr: fn(inner_symbols: mut symbols_module.SymbolTable, inner_path: mut path_module.Path, expr: core.Expression) modifies lexical {
-      verify_expr(mut inner_symbols, mut inner_path, mut lexical, model, allowed, body_spec, active_loop, expr)
-    },
-    in_old: body_spec.in_old,
-    pre_evaluated_indices,
-  )
+  let held = hold_place(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, place)?
+  access_held(mut symbols, mut path, model, allowed, body_spec, held.place)
 }
 
 internal fn evaluate_operand(
