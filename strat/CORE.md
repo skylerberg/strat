@@ -385,7 +385,7 @@ type, a method name or a desugaring origin.
 Verify that the body dependency traversal visits both callees in a
 compound map update. Change each method independently and compare a
 reload with a clean check. Check that [a call in the target executes
-once](../integration-tests/codegen/feature/a_call_in_a_compound_assignment_target_runs_once.strat)
+once](../integration-tests/codegen/feature/a_call_in_an_assignment_target_runs_once.strat)
 and that a missing key retains its proof obligation.
 
 ### For loops
@@ -742,7 +742,7 @@ explicit function type with unconditional `uses Panic` must allow for
 that effect.
 
 An inferred alias preserves conditional capabilities. Check both
-[a discharged condition](../integration-tests/codegen/runs/alias_preserves_conditional_capability.strat)
+[a discharged condition](../integration-tests/codegen/runs/a_function_value_keeps_the_condition_of_its_capability.strat)
 and [an unproved guard](../integration-tests/capabilities/prover.capability_condition-alias_requires_the_guard.strat).
 
 ### Local bindings

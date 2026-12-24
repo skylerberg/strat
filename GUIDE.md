@@ -1090,9 +1090,9 @@ and exit with status 101 plus a stack trace.
   shifts, out-of-bounds indexing or slicing, and missing map keys panic at
   runtime instead of requiring a proof. Loop iteration and specification
   expressions remain proven.
-- A function without `uses Panic` is proved free of these failures, so a
-  release build omits its checks. A development build and a build with
-  `--skip-proofs` keep every check.
+- A function without `uses Panic` is proved free of these failures, so every
+  build omits its checks. `--skip-proofs` assumes that each proof holds: if one
+  does not, the program's behavior is undefined.
 
 ```strat
 fn largest(items: List[Int64]) -> Int64
@@ -1885,7 +1885,8 @@ immediately (`Err(SystemError.Cancelled)`, `None`, or `Unit`);
   (panicking on deadlock and looping without a measure, so tests providing it
   declare `uses Panic, RunForever`).
 - **`standard.tasks` primitives:** `Channel` (message passing; `send`/`receive`
-  use `RunForever`), `Cell` (synchronized value; terminates), `Counter`
+  use `RunForever`), `Cell` (synchronized value; terminates), `Shared` (value
+  that every copy views and none changes; copying it takes constant time), `Counter`
   (atomic-like counter; terminates), `Limiter` (concurrency cap), and `Pool`
   (resource reuse).
 - **Shared mutable capabilities:** a provider with a `mut self` method serializes

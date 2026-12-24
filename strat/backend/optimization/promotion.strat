@@ -2,15 +2,16 @@ use backend.optimization.addresses
 use backend.optimization.borrow_costs
 use backend.optimization.cell_flow
 use backend.optimization.escapes
+use backend.optimization.expressions
 use backend.optimization.rewriting
 use backend.optimization.slot_cells
-use backend.scalar
 use backend.signature
 use backend.ssa
 use backend.ssa.checker
 use backend.ssa.compaction
 use backend.ssa.graph_walks
 use backend.ssa.value_replacement
+use backend.ssa.value_table
 use backend.symbol
 use standard.numbers.integers
 
@@ -24,15 +25,15 @@ fn find_access_bytes(draft: ssa.Draft, step: ssa.Step) -> Option[UInt64] {
 }
 
 fn find_slot_cells(
-  function: checker.Function, refined: Map[ssa.ValueId, addresses.Address], least_work: Map[symbol.Symbol, UInt64],
+  function: checker.Function, least_work: Map[symbol.Symbol, UInt64],
 ) -> Option[slot_cells.SlotCells] {
   let draft = function.draft()
   var vacant_places: UInt64 = 0
   for slot in draft.header.slots {
     vacant_places = integers.checked_add(vacant_places, slot.bytes)?
   }
-  var slot_stays_in_memory = escapes.find_escaped_slots_dense(draft, refined, calls: escapes.EscapingArguments.Unborrowed)
-  let is_passed = escapes.find_escaped_slots(draft, refined)
+  var slot_stays_in_memory = escapes.find_escaped_slots_dense(draft, calls: escapes.EscapingArguments.Unborrowed)
+  let is_passed = escapes.find_escaped_slots(draft)
   let is_borrowed = is_passed.enumerate().map(fn(entry) {
     let (index, passed) = entry
     passed && slot_stays_in_memory.get(index) == Some(false)
@@ -54,21 +55,21 @@ fn find_slot_cells(
       match step {
         Copy(..) => mut copies.push(copy step)
         Load(..) | Store(..) => mut accesses.push(copy step)
-        _ => mut cells.include(function, refined, step)
+        _ => mut cells.include(function, step)
       }
     }
-    for contents in block.terminator.input_contents() {
+    for contents in block.terminator.contents() {
       mut cells.leave_region_in_memory(ssa.find_region(draft.values, contents))
     }
   }
   for step in copies {
-    mut cells.include(function, refined, step)
+    mut cells.include(function, step)
   }
   for bytes in access_sizes {
     let first = cells.table.cells.length()
     for step in accesses {
       if find_access_bytes(draft, step) == Some(bytes) {
-        mut cells.include(function, refined, step)
+        mut cells.include(function, step)
       }
     }
     mut cells.add_copied_cells(first)
@@ -88,7 +89,7 @@ fn find_slot_cells(
   for slot in cells.list_slots_with_unseen_writes() {
     mut cells.leave_slot_in_memory(slot)
   }
-  for slot in borrow_costs.list_unprofitable_borrows(function, refined, cells, least_work) {
+  for slot in borrow_costs.list_unprofitable_borrows(function, cells, least_work) {
     mut cells.leave_slot_in_memory(slot)
   }
   for slot in find_slots_in_memory(cells) {
@@ -133,7 +134,9 @@ fn Promoted.list_derivations(self, value_count: UInt64) -> List[rewriting.Deriva
   self.flow.derivations.filter(fn(derivation) { is_replaced.get(derivation.value.index) == Some(true) })
 }
 
-fn find_needed(roots: List[ssa.ValueId], sources: graph_walks.Links[ssa.ValueId]) -> graph_walks.Walk {
+fn find_needed(
+  roots: List[ssa.ValueId], sources: graph_walks.Links[ssa.ValueId], values: List[ssa.Value], first_added: UInt64,
+) -> graph_walks.Walk {
   var needed = graph_walks.Walk.over(sources.owner_count())
   for root in roots { mut needed.enter(root.index) }
   while mut needed.advance() is Some(value)
@@ -150,6 +153,13 @@ fn find_needed(roots: List[ssa.ValueId], sources: graph_walks.Links[ssa.ValueId]
       mut needed.enter(link.item.index)
       cursor = link.next
     }
+    if value >= first_added && values.get(value) is Some(Computed(operation)) {
+      for position in 0..operation.operand_count()
+        invariant needed.remaining() == remaining
+      {
+        mut needed.enter(operation.operand(position).index)
+      }
+    }
   }
   own needed
 }
@@ -157,12 +167,11 @@ fn find_needed(roots: List[ssa.ValueId], sources: graph_walks.Links[ssa.ValueId]
 fn Promoted.removes(
   self,
   draft: ssa.Draft,
-  refined: Map[ssa.ValueId, addresses.Address],
   step: ssa.Step,
 ) -> Bool {
   match step {
     Load(address, ..) | Store(address, ..) =>
-      slot_cells.locate_place(draft, refined, address) is Some(place) && self.cells.is_slot_promoted(place.slot)
+      slot_cells.locate_place(draft, address) is Some(place) && self.cells.is_slot_promoted(place.slot)
     Copy(contents: (output: contents, ..), ..) =>
       self.cells.copies.get(contents) is Some(copied) && self.cells.is_slot_promoted(copied.target.slot)
     Absent(contents) | Discard(contents) =>
@@ -175,8 +184,7 @@ fn Promoted.removes(
 }
 
 fn emit_boundary_stores(
-  values: mut List[ssa.Value],
-  zeros: mut Map[scalar.Scalar, ssa.ValueId],
+  simplifier: mut expressions.Simplifier,
   steps: mut List[ssa.Step],
   target: ssa.ValueId,
   target_region: ssa.RegionId,
@@ -188,9 +196,9 @@ fn emit_boundary_stores(
   var current_contents = contents.input
   let last_index = boundary_stores.length() - 1
   for index, entry in boundary_stores.enumerate() {
-    let store_address = rewriting.offset_address(mut values, mut zeros, base: target, offset: entry.offset)
+    let store_address = mut simplifier.displace(target, entry.offset)
     let next_contents = if index < last_index {
-      ssa.add_value(mut values, ssa.Value.Output(ssa.ValueType.Contents(target_region)))
+      mut simplifier.values.add(ssa.Value.Output(ssa.ValueType.Contents(target_region)))
     } else {
       contents.output
     }
@@ -206,17 +214,15 @@ fn emit_boundary_stores(
 }
 
 fn address_cell(
-  values: mut List[ssa.Value],
-  zeros: mut Map[scalar.Scalar, ssa.ValueId],
+  simplifier: mut expressions.Simplifier,
   place: slot_cells.Place,
 ) -> ssa.ValueId {
-  let base = ssa.add_operation(mut values, ssa.Operation.SlotAddress(place.slot))
-  rewriting.offset_address(mut values, mut zeros, base, place.offset)
+  let base = mut simplifier.values.compute(ssa.Operation.SlotAddress(place.slot))
+  mut simplifier.displace(base, place.offset)
 }
 
 fn emit_borrowing_call(
-  values: mut List[ssa.Value],
-  zeros: mut Map[scalar.Scalar, ssa.ValueId],
+  simplifier: mut expressions.Simplifier,
   steps: mut List[ssa.Step],
   promoted: Promoted,
   step: ssa.Step,
@@ -227,9 +233,9 @@ fn emit_borrowing_call(
     for write in mut effects.writes {
       for (cell, stored, reloaded) in promoted.flow.transfers.get(write.output).unwrap_or([]) {
         let Some((region, place, ..)) = promoted.cells.table.cells.get(cell.index) else { continue }
-        let address = address_cell(mut values, mut zeros, place)
+        let address = address_cell(mut simplifier, place)
         if stored is Some(value) {
-          let output = ssa.add_value(mut values, ssa.Value.Output(ssa.ValueType.Contents(region)))
+          let output = mut simplifier.values.add(ssa.Value.Output(ssa.ValueType.Contents(region)))
           mut steps.push(ssa.Step.Store(address, value, contents: ssa.Write(input: write.input, output)))
           write.input = output
         }
@@ -241,18 +247,15 @@ fn emit_borrowing_call(
   mut steps.append(own reloads)
 }
 
-internal fn promote_slots(
-  function: own checker.Function, least_work: Map[symbol.Symbol, UInt64],
-) -> Result[checker.Function, ssa.Violation] {
+internal type Promotion(code: ssa.Code, replacements: ssa.Renaming)
+
+internal fn promote(function: checker.Function, least_work: Map[symbol.Symbol, UInt64]) -> Option[Promotion] {
   let draft = function.draft()
-  let refined = addresses.locate_refinements(draft)
-  let cells = match own find_slot_cells(function, refined, least_work) {
-    Some(located) => own located
-    None => return Ok(own function)
-  }
-  if cells.slot_stays_in_memory.all(fn(stays) { stays }) { return Ok(own function) }
-  var values = copy draft.values
-  let flow = cell_flow.trace_cells(function, refined, cells, mut values)
+  let cells = own find_slot_cells(function, least_work)?
+  if cells.slot_stays_in_memory.all(fn(stays) { stays }) { return None }
+  var simplifier = expressions.Simplifier.over(value_table.ValueTable.describe(copy draft.values))
+  let flow = cell_flow.trace_cells(function, cells, mut simplifier)
+  let value_count = simplifier.defined().length()
   var roots = flow.loads.map(fn(load) { load.value })
   for _, stores in flow.boundary_stores {
     for entry in stores {
@@ -262,12 +265,15 @@ internal fn promote_slots(
   for _, transfers in flow.transfers {
     for transfer in transfers { if transfer.stored is Some(value) { mut roots.push(value) } }
   }
-  let needed = find_needed(roots, rewriting.link_derivations(flow.derivations, value_count: values.length()))
+  let needed = find_needed(
+    roots, rewriting.link_derivations(flow.derivations, value_count), simplifier.defined(),
+    first_added: draft.values.length(),
+  )
   let promoted = Promoted(own cells, own flow, own needed)
-  var derivations = promoted.list_derivations(value_count: values.length())
+  var derivations = promoted.list_derivations(value_count)
   for block in draft.blocks {
     for step in block.steps {
-      if promoted.removes(draft, refined, step)
+      if promoted.removes(draft, step)
         && step is Store(contents, ..) | Copy(contents, ..) | Dead(contents, ..)
         && ssa.find_region(draft.values, contents.output) is Some(region)
         && !promoted.cells.is_region_promoted(draft, region)
@@ -276,7 +282,7 @@ internal fn promote_slots(
       }
     }
   }
-  let replacements = value_replacement.find_replacements(rewriting.link_derivations(derivations, value_count: values.length()))
+  let replacements = value_replacement.find_replacements(rewriting.link_derivations(derivations, value_count))
   let list_added = fn(block: ssa.BlockId) {
     promoted.flow.list_parameters(block).filter(fn(added) {
       promoted.is_replaced(added) && !replacements.contains(added.value)
@@ -286,7 +292,6 @@ internal fn promote_slots(
   compaction.drop_parameters(mut retained, is_dropped: fn(value) {
     ssa.find_region(draft.values, value) is Some(region) && promoted.cells.is_region_promoted(draft, region)
   })
-  var zeros: Map[scalar.Scalar, ssa.ValueId] = [:]
   var blocks: List[ssa.Block] = []
   for index, block in retained.enumerate() {
     let source = ssa.BlockId(index)
@@ -294,11 +299,11 @@ internal fn promote_slots(
     mut parameters.append(list_added(source).map(fn(added) { added.value }))
     var steps: List[ssa.Step] = []
     for step in block.steps {
-      if promoted.removes(draft, refined, step) {
+      if promoted.removes(draft, step) {
         continue
       }
       if step is Call(effects, ..) && effects.writes.any(fn(write) { promoted.flow.transfers.contains_key(write.output) }) {
-        emit_borrowing_call(mut values, mut zeros, mut steps, promoted, step)
+        emit_borrowing_call(mut simplifier, mut steps, promoted, step)
         continue
       }
       if step is Copy(target, contents, ..)
@@ -308,8 +313,7 @@ internal fn promote_slots(
         && !boundary_stores.is_empty()
       {
         emit_boundary_stores(
-          mut values,
-          mut zeros,
+          mut simplifier,
           mut steps,
           target,
           target_region: boundary.target_region,
@@ -331,5 +335,14 @@ internal fn promote_slots(
     })
     mut blocks.push(ssa.Block(own parameters, own steps, own terminator))
   }
-  (own function).rewrite(compaction.substitute(ssa.Code(own values, own blocks), replacements))
+  Some(Promotion(code: ssa.Code(values: (own simplifier).into_values(), own blocks), own replacements))
+}
+
+internal fn promote_slots(
+  function: own checker.Function, least_work: Map[symbol.Symbol, UInt64],
+) -> Result[checker.Function, ssa.Violation] {
+  match own promote(function, least_work) {
+    Some((code, replacements)) => (own function).rewrite(compaction.substitute(own code, replacements))
+    None => Ok(own function)
+  }
 }

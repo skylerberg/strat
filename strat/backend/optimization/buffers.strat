@@ -1,13 +1,13 @@
 use backend.meaning
 use backend.optimization.buffer_uses
 use backend.optimization.promotion
-use backend.optimization.rewriting
 use backend.optimization.statics
+use backend.optimization.substitution
+use backend.routines
 use backend.ssa
 use backend.ssa.checker
-use backend.ssa.compaction
 use backend.ssa.graph_walks
-use backend.ssa.value_replacement
+use backend.ssa.value_table
 use backend.symbol
 use standard.numbers.integers
 
@@ -39,24 +39,22 @@ fn choose_for_frame(draft: ssa.Draft) -> List[buffer_uses.Buffer] {
   own chosen
 }
 
-type Rewriting(values: List[ssa.Value], sources: graph_walks.Links[ssa.ValueId], blocks: List[ssa.Block])
+type Rewriting(values: value_table.ValueTable, replacements: ssa.Renaming, blocks: List[ssa.Block])
 
 fn Rewriting.over(draft: ssa.Draft) -> Rewriting {
   Rewriting(
-    values: copy draft.values, sources: graph_walks.Links.over(draft.values.length()),
+    values: value_table.ValueTable.describe(copy draft.values), replacements: ssa.Renaming.empty(),
     blocks: List.with_capacity(draft.blocks.length()),
   )
 }
 
 fn Rewriting.forget_writes(mut self, writes: List[ssa.Write]) {
-  for write in writes {
-    if write.output.index < self.sources.owner_count() { mut self.sources.add(write.output.index, write.input) }
-  }
+  for write in writes { mut self.replacements.insert(write.output, self.replacements.rename(write.input)) }
 }
 
 fn Rewriting.finish(own self, shell: own checker.Shell) -> Result[checker.Function, ssa.Violation] {
-  let replacements = value_replacement.find_replacements(self.sources)
-  (own shell).close(compaction.substitute(ssa.Code(values: own self.values, blocks: own self.blocks), replacements))
+  let (values, replacements, blocks) = own self
+  (own shell).close(substitution.substitute(ssa.Code(values: (own values).into_values(), own blocks), replacements))
 }
 
 fn list_absent_contents(draft: ssa.Draft) -> Set[ssa.ValueId] {
@@ -67,7 +65,7 @@ fn list_absent_contents(draft: ssa.Draft) -> Set[ssa.ValueId] {
   own absent
 }
 
-type FreshBuffer(bytes: UInt64, contents: ssa.ValueId)
+type FreshBuffer(address: ssa.ValueId, bytes: UInt64, contents: ssa.ValueId)
 
 fn measure_resized(draft: ssa.Draft, arguments: List[ssa.ValueId]) -> Option[UInt64] {
   if ssa.constant_of(draft.values, copy arguments.get(1)?)? != 0 { return None }
@@ -76,49 +74,47 @@ fn measure_resized(draft: ssa.Draft, arguments: List[ssa.ValueId]) -> Option[UIn
 }
 
 fn find_fresh_buffer(draft: ssa.Draft, absent: Set[ssa.ValueId], step: ssa.Step) -> Option[FreshBuffer] {
-  let Call(callee, arguments, effects, ..) = step else { return None }
+  let Call(callee, arguments, results, effects, ..) = step else { return None }
   let called = draft.header.find_defined(callee)?
-  let bytes = if called == symbol.buffer_routine_symbol(symbol.BufferRoutine.Allocate) {
+  let bytes = if called == routines.allocate_buffer {
     ssa.constant_of(draft.values, copy arguments.first()?)?
-  } else if called == symbol.buffer_routine_symbol(symbol.BufferRoutine.Resize) && effects.reads.is_empty() {
+  } else if called == routines.resize_buffer && effects.reads.is_empty() {
     measure_resized(draft, arguments)?
   } else {
     return None
   }
   if effects.creates.length() != 1 || !effects.consumes.all(fn(contents) { absent.contains(contents) }) { return None }
   if bytes == 0 || !buffer_uses.writes_only_external(draft, effects.writes) { return None }
-  Some(FreshBuffer(bytes, contents: copy effects.creates.first()?))
+  Some(FreshBuffer(address: copy results.first()?, bytes, contents: copy effects.creates.first()?))
 }
 
 fn allocate_fresh_buffers(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
   let absent = list_absent_contents(function.draft())
+  let allocates = function.draft().blocks.any(fn(block) {
+    block.steps.any(fn(step) { find_fresh_buffer(function.draft(), absent, step) is Some(_) })
+  })
+  if !allocates { return Ok(own function) }
   var rewriting = Rewriting.over(function.draft())
-  var has_changed = false
   for block in function.draft().blocks {
     var steps: List[ssa.Step] = List.with_capacity(block.steps.length())
     for step in block.steps {
-      if find_fresh_buffer(function.draft(), absent, step) is Some(fresh) && step is Call(results, effects, site, ..)
-        && results.first() is Some(address)
-      {
-        has_changed = true
+      if find_fresh_buffer(function.draft(), absent, step) is Some(fresh) && step is Call(effects, site, ..) {
         mut rewriting.forget_writes(effects.writes)
         for contents in effects.consumes { mut steps.push(ssa.Step.Discard(contents)) }
-        let size = ssa.Operation.Constant(type: meaning.word, bits: fresh.bytes)
-        let bytes = ssa.add_operation(mut rewriting.values, own size)
-        mut steps.push(ssa.Step.Allocate(address, bytes, contents: fresh.contents, site))
+        let bytes = mut rewriting.values.constant(meaning.word, bits: fresh.bytes)
+        mut steps.push(ssa.Step.Allocate(address: fresh.address, bytes, contents: fresh.contents, site))
       } else {
         mut steps.push(copy step)
       }
     }
     mut rewriting.blocks.push(ssa.Block(parameters: copy block.parameters, own steps, terminator: copy block.terminator))
   }
-  if !has_changed { return Ok(own function) }
   (own rewriting).finish((own function).open().shell)
 }
 
 fn Rewriting.place_step(mut self, regions: Set[ssa.RegionId], step: ssa.Step) -> List[ssa.Step] {
-  let in_frame = fn(values: List[ssa.Value], contents: ssa.ValueId) {
-    ssa.find_region(values, contents) is Some(region) && regions.contains(region)
+  let in_frame = fn(values: value_table.ValueTable, contents: ssa.ValueId) {
+    ssa.find_region(values.values(), contents) is Some(region) && regions.contains(region)
   }
   match step {
     Allocate(contents, ..) if in_frame(self.values, contents) => [ssa.Step.Absent(contents)]
@@ -140,7 +136,7 @@ fn list_regions(buffers: List[buffer_uses.Buffer]) -> Set[ssa.RegionId] {
 }
 
 fn Rewriting.replace_address(mut self, address: ssa.ValueId, operation: ssa.Operation) {
-  if address.index < self.values.length() { self.values[address.index] = ssa.Value.Computed(copy operation) }
+  mut self.replacements.insert(address, mut self.values.compute(copy operation))
 }
 
 fn place_in_slots(
@@ -160,7 +156,11 @@ fn place_in_slots(
     for step in block.steps { mut steps.append(mut rewriting.place_step(regions, step)) }
     mut rewriting.blocks.push(ssa.Block(parameters: copy block.parameters, own steps, terminator: copy block.terminator))
   }
-  promotion.promote_slots((own rewriting).finish((own function).open().shell.place_in_slots(placements)?)?, least_work)
+  let placed = (own rewriting).finish((own function).open().shell.place_in_slots(placements)?)?
+  match own promotion.promote(placed, least_work) {
+    Some((code, replacements)) => (own placed).rewrite(substitution.substitute(own code, replacements))
+    None => Ok(own placed)
+  }
 }
 
 type StaticSource(address: ssa.Operation, contents: ssa.ValueId)

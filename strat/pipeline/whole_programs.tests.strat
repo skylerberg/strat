@@ -1,17 +1,17 @@
 use backend.build
+use backend.callables
 use backend.emission.assembly
 use backend.emission.function_bodies
 use backend.generation
 use backend.generation.compiling
-use backend.interfaces
 use backend.interpreter
 use backend.layout
 use backend.object
+use backend.object.definitions
 use backend.routines
 use backend.runtime
 use backend.sites
 use backend.ssa
-use backend.structural_plans
 use backend.symbol
 use backend.values
 use compilation
@@ -43,6 +43,7 @@ internal type Ending =
   | Returned(words: List[Word])
   | Failed(kind: interpreter.ReportKind, message: String, position: Position)
   | CalledForeign(function: symbol.Symbol, arguments: List[Word])
+  | StillRunning
 
 internal type Behavior(ending: Ending, echoed: List[String], live_block_sizes: List[UInt64])
 
@@ -158,10 +159,10 @@ internal fn reach(source: String, name: String) -> Reached
 }
 
 internal fn Reached.symbol(self) -> symbol.Symbol {
-  structural_plans.instance_symbol(specialization.root(self.entry))
+  callables.instance_symbol(specialization.root(self.entry))
 }
 
-fn Reached.lower(self, implementations: own callable.Implementations, trusts_proofs: Bool) -> program_closure.LoweredProgram[function_bodies.Function]
+fn Reached.lower(self, implementations: own callable.Implementations) -> program_closure.LoweredProgram[function_bodies.Function]
   uses Panic, RunForever
 {
   let evaluate = fn(constant: identity.DefinitionId) {
@@ -173,7 +174,7 @@ fn Reached.lower(self, implementations: own callable.Implementations, trusts_pro
   let lowered = provide Tasks from tasks.SeededTasks.new(self.seed) {
     program_closure.lower(
       self.definitions, [specialization.root(self.entry)], self.inputs.recorded_ownership, None, evaluate,
-      own implementations, trusts_proofs, self.worker_count, generate: fn(function, _) { own function },
+      own implementations, self.worker_count, generate: fn(function, _) { own function },
     )
   }
   match lowered.failure {
@@ -186,23 +187,14 @@ fn Reached.lower(self, implementations: own callable.Implementations, trusts_pro
 internal fn Reached.lower_development(self) -> program_closure.LoweredProgram[function_bodies.Function]
   uses Panic, RunForever
 {
-  self.lower(callable.Implementations.empty(), trusts_proofs: false)
+  self.lower(callable.Implementations.empty())
 }
 
-internal fn Reached.lower_release(self, trusts_proofs: Bool) -> program_closure.LoweredProgram[function_bodies.Function]
+internal fn Reached.lower_release(self) -> program_closure.LoweredProgram[function_bodies.Function]
   uses Panic, RunForever
 {
   let implementations = implementations_module.find_implementations(self.definitions, self.inputs.definitions, self.entry)
-  self.lower(own implementations, trusts_proofs)
-}
-
-fn Reached.trusts_proofs(self, written: Ending) -> Bool
-  uses Panic
-{
-  match written {
-    Returned(_) | CalledForeign(..) => true
-    Failed(position: (definition, ..), ..) => interfaces.can_panic(callable.signature(self.definitions, definition).uses)
-  }
+  self.lower(own implementations)
 }
 
 let host_routines: List[routines.Routine] = [
@@ -215,14 +207,14 @@ fn forward_to_host(routine: routines.Routine) -> function_bodies.Function
   let name = routines.routine_name(routine)
   let imported_name = symbol.LinkName.create(name).expect("the name has no null byte")
   let layouts = layout.Layouts.create()
-  let interface = routines.describe_routine(routine)
-  let called = routines.routine_symbol(routine)
+  let (symbol: called, signature) = routines.define_routine(routine)
+  let callable = callables.Callable.of_scalars(own signature)
   let imported = values.CallTarget.Imported(symbol.Import(library: None, name: own imported_name, version: None))
-  let (writer: opened, parameters, returned, result_address) = values.open_function(layouts, called, interface)
+  let (writer: opened, parameters, returned, result_address) = values.open_function(called, callable)
   var writer = own opened
   let passed = parameters.map(fn(value) { values.Component(value: copy value, is_moved: false) })
   let origin = ssa.Origin(sites: called, index: 0)
-  let produced = values.call_described(layouts, mut writer, own imported, interface, own passed, origin)
+  let produced = values.call(layouts, mut writer, own imported, callable, own passed, origin)
   if returned is Some(contents) { values.return_value(layouts, mut writer, contents, result_address, produced) }
   function_bodies.Function(own name, body: (own writer).finish().expect("the routine is finished"))
 }
@@ -239,8 +231,7 @@ fn lower_routine(routine: routines.Routine) -> function_bodies.Function
 }
 
 internal type LinkedProgram(
-  functions: Map[symbol.Symbol, function_bodies.Function], fragments: List[object.Fragment],
-  aliases: Map[symbol.Symbol, object.Alias], entry: symbol.Symbol,
+  functions: Map[symbol.Symbol, function_bodies.Function], linked: definitions.Definitions, entry: symbol.Symbol,
 )
 
 internal fn link_program(lowered: program_closure.LoweredProgram[function_bodies.Function], entry: symbol.Symbol) -> LinkedProgram
@@ -251,21 +242,22 @@ internal fn link_program(lowered: program_closure.LoweredProgram[function_bodies
     if routine is Panic | FailAssertion | ReachTodo | Fail(_) || routines.is_for_tests(routine) { continue }
     mut functions.insert(routines.routine_symbol(routine), lower_routine(routine))
   }
-  var fragments = target.render_runtime().filter(fn(fragment) { !(fragment.section is Code) })
-  for fragment in lowered.fragments.values() { mut fragments.push(copy fragment) }
-  var live = LinkedProgram(own functions, own fragments, aliases: [:], entry).whole()
+  var linked = definitions.Definitions.empty()
+  let objects = target.render_runtime().filter(fn(fragment) { !(fragment.section is Code) })
+  mut linked.define_all(own objects).ok().expect("each object of the runtime has one symbol")
+  for fragment in lowered.fragments.values() {
+    mut linked.define(copy fragment).ok().expect("each static object of the program has one symbol")
+  }
+  var live = LinkedProgram(own functions, own linked, entry).whole()
   let _ = generation.retain_live(mut live)
-  LinkedProgram(functions: copy live.functions, fragments: copy live.fragments, aliases: copy live.aliases, entry)
+  LinkedProgram(functions: copy live.functions, linked: copy live.linked, entry)
 }
 
 fn LinkedProgram.whole(self) -> generation.Program
   views self
 {
-  var roots = [self.entry]
-  for routine in [symbol.BufferRoutine.Allocate, symbol.BufferRoutine.Free] {
-    mut roots.push(symbol.buffer_routine_symbol(routine))
-  }
-  generation.Program(functions: copy self.functions, fragments: self.fragments, aliases: self.aliases, own roots)
+  let roots = [self.entry, routines.allocate_buffer, routines.free_buffer]
+  generation.Program(functions: copy self.functions, linked: self.linked, own roots)
 }
 
 fn LinkedProgram.write(self) -> Map[symbol.Symbol, ssa.Draft] {
@@ -274,7 +266,7 @@ fn LinkedProgram.write(self) -> Map[symbol.Symbol, ssa.Draft] {
   own drafts
 }
 
-fn LinkedProgram.optimize_development(self) -> Map[symbol.Symbol, ssa.Draft]
+internal fn LinkedProgram.optimize_development(self) -> Map[symbol.Symbol, ssa.Draft]
   uses Panic, RunForever
 {
   var drafts: Map[symbol.Symbol, ssa.Draft] = [:]
@@ -304,7 +296,7 @@ fn select_instructions(optimized: generation.OptimizedProgram)
   for machine in [target, build.Target.LinuxArm64] {
     let _ = provide Tasks from tasks.SeededTasks.new(1) {
       generation.generate_program(machine, copy optimized, worker_count: 1)
-    }
+    }.expect("the frames fit")
   }
 }
 
@@ -376,6 +368,27 @@ fn find_faulting_function(fault: interpreter.Fault) -> Option[symbol.Symbol] {
   }
 }
 
+let greatest_edge_count: UInt64 = 4_000
+
+fn LinkedProgram.require_declared_signatures(self, stage: String, functions: Map[symbol.Symbol, ssa.Draft])
+  uses Panic
+{
+  for caller, draft in functions {
+    for block in draft.blocks {
+      for step in block.steps {
+        if step is Call(callee, ..)
+          && draft.header.find_defined(callee) is Some(called)
+          && called != routines.resize_buffer
+          && functions.get(called) is Some(definition)
+          && draft.header.signature(callee) != definition.signature()
+        {
+          Panic.crash("${stage} calls ${self.functions[called].name} in ${self.functions[caller].name} by another signature")
+        }
+      }
+    }
+  }
+}
+
 type Execution(memory: interpreter.Memory, echoed: List[String], outcome: Result[List[UInt64], interpreter.Fault])
 
 fn LinkedProgram.execute(
@@ -384,7 +397,8 @@ fn LinkedProgram.execute(
   uses Panic, RunForever
 {
   var memory = interpreter.Memory.empty()
-  mut memory.load_fragments(self.fragments)
+  mut memory.limit_edges(greatest_edge_count)
+  mut memory.load_fragments(self.linked.list_fragments())
   var echoed: List[String] = []
   let call_foreign = fn(imported: symbol.Import, passed: List[UInt64], reached: mut interpreter.Memory) modifies echoed {
     if imported.name.text == "echo" {
@@ -411,6 +425,7 @@ fn LinkedProgram.observe(
 ) -> Behavior
   uses Panic, RunForever
 {
+  self.require_declared_signatures(stage, functions)
   let (memory, echoed, outcome) = self.execute(functions, arguments)
   let ending = match outcome {
     Ok(returned) => {
@@ -427,6 +442,7 @@ fn LinkedProgram.observe(
       }
       UnknownFunction(symbol: function, arguments: passed, ..), None =>
         Ending.CalledForeign(function, arguments: passed.map(fn(word) { describe_word(memory, word) }))
+      StillRunning(_), None => Ending.StillRunning
       _, None => {
         let name = match find_faulting_function(fault).and_then(fn(function) { self.functions.get(function) }) {
           Some(named) => copy named.name
@@ -464,7 +480,7 @@ internal fn observe(source: String, name: String, arguments: List[UInt64]) -> Be
     "the development profile", linked.optimize_development(), development.origins, arguments,
   )
   require_same("the development profile", written, unlinked)
-  let release = reached.lower_release(reached.trusts_proofs(written.ending))
+  let release = reached.lower_release()
   let whole = link_program(release, entry)
   let optimized = whole.optimize_release()
   let compiled = whole.observe("the release profile", list_drafts(optimized), release.origins, arguments)
@@ -512,4 +528,12 @@ internal fn expect_panic(source: String, arguments: List[UInt64], message: Strin
   if !(observed.ending is Failed(kind: Panicked, message: reported, ..) && reported == message) {
     Panic.crash("expected a panic with ${message}, got ${json.encode(observed).unwrap_or("")}")
   }
+}
+
+internal fn expect_running(source: String, arguments: List[UInt64])
+  uses Panic, RunForever
+{
+  expect_behavior(
+    observe_subject(source, arguments), Behavior(ending: Ending.StillRunning, echoed: [], live_block_sizes: []),
+  )
 }

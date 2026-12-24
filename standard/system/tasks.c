@@ -261,15 +261,19 @@ bool is_testing(void) { return strat_runtime_is_testing() != 0; }
 static strat_callback_nothing worker_body, monitor_body, poller_body;
 static strat_callback_int32_uint64_bool_uint64_bool_uint64_int32 waiter;
 static int has_callbacks;
+static pthread_mutex_t callbacks_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 void install_callbacks(strat_callback_nothing worker, strat_callback_nothing monitor, strat_callback_nothing event_poller,
                        strat_callback_int32_uint64_bool_uint64_bool_uint64_int32 descriptor_waiter) {
-  if (__atomic_load_n(&has_callbacks, __ATOMIC_SEQ_CST)) return;
-  worker_body = worker;
-  monitor_body = monitor;
-  poller_body = event_poller;
-  waiter = descriptor_waiter;
-  __atomic_store_n(&has_callbacks, 1, __ATOMIC_SEQ_CST);
+  if (pthread_mutex_lock(&callbacks_mutex) != 0) abort();
+  if (!has_callbacks) {
+    worker_body = worker;
+    monitor_body = monitor;
+    poller_body = event_poller;
+    waiter = descriptor_waiter;
+    has_callbacks = 1;
+  }
+  if (pthread_mutex_unlock(&callbacks_mutex) != 0) abort();
 }
 
 int32_t call_descriptor_waiter(int32_t descriptor, uint64_t key, bool writing, uint64_t ticket, bool has_limit,
