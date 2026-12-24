@@ -6403,3 +6403,744 @@ fn trace_blocks(names: mut Names, blocks: List[Block]) -> List[TracedBlock]
   }
   own traced
 }
+
+public type ParameterBinding(parameter: UInt64, target: symbol.Symbol)
+
+public type SpecializationSite(callee: symbol.Symbol, bindings: List[ParameterBinding])
+
+public type ForwardedParameter(parameter: UInt64, callee: symbol.Symbol, argument: UInt64)
+
+public type ParameterUsage(calls_indirectly: List[Bool], forwards: List[ForwardedParameter])
+
+public type SpecializationTarget(bindings: List[ParameterBinding], function: signature.Function.Defined)
+
+type SlotAddressOffset(slot: ssa.SlotId, offset: UInt64)
+
+type SlotFact[Fact] =
+  | Unique(value: Fact)
+  | Unknown
+
+fn extract_slot_offset(values: List[Value], address: ssa.ValueId) -> Option[SlotAddressOffset]
+  decreases address.index
+{
+  let Some(value) = values.get(address.index) else {
+    return None
+  }
+  match value {
+    Computed(SlotAddress(slot)) => Some(SlotAddressOffset(slot, offset: 0))
+    Computed(ElementAddress(base, index, stride, offset)) => {
+      if base.index >= address.index {
+        return None
+      }
+      let base_location = extract_slot_offset(values, base)?
+      let Some(Computed(Constant(bits, ..))) = values.get(index.index) else {
+        return None
+      }
+      let scaled = integers.wrapping_multiply(bits, stride)
+      let total = integers.wrapping_add(
+        integers.wrapping_add(base_location.offset, scaled),
+        offset.to_unsigned_bits(),
+      )
+      Some(SlotAddressOffset(slot: base_location.slot, offset: total))
+    }
+    _ => None
+  }
+}
+
+fn mark_slot_unknown[Fact: Storable](states: mut Map[ssa.SlotId, SlotFact[Fact]], slot: ssa.SlotId) {
+  mut states.insert(slot, SlotFact.Unknown)
+}
+
+fn record_slot_fact[Fact: Storable + Equal](
+  states: mut Map[ssa.SlotId, SlotFact[Fact]],
+  slot: ssa.SlotId,
+  value: own Option[Fact],
+) {
+  match own value {
+    None => mut states.insert(slot, SlotFact.Unknown)
+    Some(candidate) => match states.get(slot) {
+      None => mut states.insert(slot, SlotFact.Unique(own candidate))
+      Some(Unique(existing)) if existing == candidate => {}
+      Some(_) => mut states.insert(slot, SlotFact.Unknown)
+    }
+  }
+}
+
+fn has_store_and_load(blocks: List[Block]) -> Bool {
+  var saw_store = false
+  var saw_load = false
+  for block in blocks {
+    for step in block.steps {
+      if step is Store(..) {
+        saw_store = true
+      } else if step is Load(..) {
+        saw_load = true
+      }
+      if saw_store && saw_load {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn propagate_slot_facts[Fact: Storable + Copyable + Equal](
+  values: List[Value],
+  blocks: List[Block],
+  resolved: mut List[Option[Fact]],
+)
+  uses RunForever
+{
+  if !has_store_and_load(blocks) {
+    return
+  }
+  var changed = true
+  while changed {
+    changed = false
+    var states: Map[ssa.SlotId, SlotFact[Fact]] = [:]
+    for block in blocks {
+      for step in block.steps {
+        match step {
+          Store(target, value) => {
+            if extract_slot_offset(values, value) is Some(escaped) {
+              mark_slot_unknown(mut states, escaped.slot)
+            }
+            if extract_slot_offset(values, target.address) is Some(location) && location.offset == 0 {
+              let value_fact = if value.index < resolved.length() { copy resolved[value.index] } else { None }
+              record_slot_fact(mut states, location.slot, own value_fact)
+            }
+          }
+          Copy(target, ..) => {
+            if extract_slot_offset(values, target.address) is Some(location) {
+              mark_slot_unknown(mut states, location.slot)
+            }
+          }
+          AccessAtomically(target, ..) => {
+            if extract_slot_offset(values, target.address) is Some(location) {
+              mark_slot_unknown(mut states, location.slot)
+            }
+          }
+          Call(arguments, ..) => {
+            for argument in arguments {
+              if extract_slot_offset(values, argument.value()) is Some(escaped) {
+                mark_slot_unknown(mut states, escaped.slot)
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    for block in blocks {
+      for step in block.steps {
+        if step is Load(output, source)
+          && output.index < resolved.length()
+          && resolved[output.index] is None
+          && extract_slot_offset(values, source.address) is Some(location)
+          && location.offset == 0
+          && states.get(location.slot) is Some(Unique(slot_value))
+        {
+          resolved[output.index] = Some(copy slot_value)
+          changed = true
+        }
+      }
+    }
+  }
+}
+
+fn resolve_value_symbols(names: Names, values: List[Value], blocks: List[Block]) -> List[Option[symbol.Symbol]]
+  uses RunForever
+{
+  var resolved: List[Option[symbol.Symbol]] = List.filled(None, count: values.length())
+  var has_symbol = false
+  for index in 0..values.length() {
+    if values[index] is Computed(SymbolAddress(referent, offset: 0))
+      && referent.index < names.header.referents.length()
+      && names.header.referent(referent) is Defined(target)
+    {
+      resolved[index] = Some(target)
+      has_symbol = true
+    }
+  }
+  if has_symbol {
+    propagate_slot_facts(values, blocks, mut resolved)
+  }
+  own resolved
+}
+
+fn resolve_value_parameters(
+  parameters: List[ssa.ValueId],
+  values: List[Value],
+  blocks: List[Block],
+) -> List[Option[UInt64]]
+  uses RunForever
+{
+  var resolved: List[Option[UInt64]] = List.filled(None, count: values.length())
+  var has_parameter = false
+  for parameter_index, parameter_value in parameters.enumerate() {
+    if parameter_value.index < resolved.length() {
+      resolved[parameter_value.index] = Some(parameter_index)
+      has_parameter = true
+    }
+  }
+  if has_parameter {
+    propagate_slot_facts(values, blocks, mut resolved)
+  }
+  own resolved
+}
+
+fn collect_call_bindings(
+  arguments: List[Argument],
+  resolved: List[Option[symbol.Symbol]],
+  useful: List[Bool],
+) -> List[ParameterBinding] {
+  var bindings: List[ParameterBinding] = []
+  let limit = if arguments.length() < useful.length() { arguments.length() } else { useful.length() }
+  for argument_index in 0..limit {
+    if useful[argument_index] {
+      let value = arguments[argument_index].value()
+      if value.index < resolved.length() && resolved[value.index] is Some(target) {
+        mut bindings.push(ParameterBinding(parameter: argument_index, target))
+      }
+    }
+  }
+  own bindings
+}
+
+fn bindings_match_call(
+  bindings: List[ParameterBinding],
+  arguments: List[Argument],
+  resolved: List[Option[symbol.Symbol]],
+) -> Bool {
+  if bindings.is_empty() {
+    return false
+  }
+  for binding in bindings {
+    if binding.parameter >= arguments.length() {
+      return false
+    }
+    let value = arguments[binding.parameter].value()
+    if value.index >= resolved.length() || resolved[value.index] != Some(binding.target) {
+      return false
+    }
+  }
+  true
+}
+
+public fn Body.parameter_usage(self) -> ParameterUsage
+  uses RunForever
+{
+  let resolved = resolve_value_parameters(self.parameters, self.values, self.blocks)
+  var calls_indirectly: List[Bool] = List.filled(false, count: self.parameters.length())
+  var forwards: List[ForwardedParameter] = []
+  var seen_forwards: Set[ForwardedParameter] = []
+  for block in self.blocks {
+    for step in block.steps {
+      match step {
+        Call(callee: Address(address, ..), ..) => {
+          if address.index < resolved.length()
+            && resolved[address.index] is Some(parameter_index)
+            && parameter_index < calls_indirectly.length()
+          {
+            calls_indirectly[parameter_index] = true
+          }
+        }
+        Call(callee: Declared(function), arguments, ..) => {
+          if self.names.header.functions.at(function.index) is Defined(symbol: callee_symbol, ..) {
+            for argument_index, argument in arguments.enumerate() {
+              let value = argument.value()
+              if value.index < resolved.length() && resolved[value.index] is Some(parameter_index) {
+                let edge = ForwardedParameter(parameter: parameter_index, callee: callee_symbol, argument: argument_index)
+                if mut seen_forwards.insert_new(edge) {
+                  mut forwards.push(edge)
+                }
+              }
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  ParameterUsage(own calls_indirectly, own forwards)
+}
+
+public fn Body.find_specialization_sites(
+  self,
+  useful_parameters: Map[symbol.Symbol, List[Bool]],
+) -> List[SpecializationSite]
+  uses RunForever
+{
+  let resolved = resolve_value_symbols(self.names, self.values, self.blocks)
+  var sites: List[SpecializationSite] = []
+  var seen: Set[SpecializationSite] = []
+  for block in self.blocks {
+    for step in block.steps {
+      if step is Call(callee: Declared(function), arguments, ..)
+        && self.names.header.functions.at(function.index) is Defined(symbol: callee_symbol, ..)
+        && useful_parameters.get(callee_symbol) is Some(useful)
+      {
+        let bindings = collect_call_bindings(arguments, resolved, useful)
+        if !bindings.is_empty() {
+          let site = SpecializationSite(callee: callee_symbol, own bindings)
+          if mut seen.insert_new(copy site) {
+            mut sites.push(own site)
+          }
+        }
+      }
+    }
+  }
+  own sites
+}
+
+fn Body.replace_call_callee(
+  mut self,
+  block_index: UInt64,
+  step_index: UInt64,
+  target_function: signature.Function.Defined,
+)
+  requires block_index < self.blocks.length()
+  requires step_index < self.blocks[block_index].steps.length()
+  requires match self.blocks[block_index].steps[step_index] {
+    Call(arguments, results, ..) => takes(target_function.signature(), arguments.length(), results.length())
+    _ => false
+  }
+  ensures self.blocks.length() == old(self.blocks.length())
+  ensures forall i in 0..self.blocks.length() => self.blocks[i].steps.length() == old(self.blocks[i].steps.length())
+{
+  let original_step = self.blocks[block_index].steps[step_index]
+  let Call(arguments, results, site, ..) = original_step else {
+    return
+  }
+  let copied_arguments = copy arguments
+  let copied_results = copy results
+  let declared_function = copy target_function
+  proof let before = self.names
+  let declared_callee = mut self.names.header.declare(copy declared_function)
+  proof {
+    assert step_is_declared(before, original_step)
+    assert before.header.knows_site(site)
+    declared_blocks_stay_declared(before, self.names, self.blocks)
+    named_referents_stay_named(self.values, before.header.referents.length(), self.names.header.referents.length())
+  }
+  let replaced = Step.Call(callee: declared_callee, arguments: own copied_arguments, results: own copied_results, site)
+  proof {
+    signature.equal_signatures_take_equally_many(
+      self.names.header.signature(declared_callee),
+      target_function.signature(),
+    )
+    assert self.names.header.knows_site(site)
+    assert self.names.header.knows(declared_callee)
+    assert takes(self.names.header.signature(declared_callee), copied_arguments.length(), copied_results.length())
+    assert step_names_calls(self.names.header, replaced)
+    assert step_names_places(replaced, self.names.places.length())
+    assert step_is_declared(self.names, replaced)
+  }
+  self.blocks[block_index].steps[step_index] = own replaced
+  proof {
+    assert forall j in 0..self.blocks[block_index].steps.length() =>
+      step_is_declared(self.names, self.blocks[block_index].steps[j])
+    assert forall i in 0..self.blocks.length() =>
+      steps_are_declared(self.names, self.blocks[i].steps)
+  }
+}
+
+public fn Body.devirtualize(
+  mut self,
+  functions: Map[symbol.Symbol, signature.Function.Defined],
+) -> Bool
+  uses RunForever
+{
+  let resolved = resolve_value_symbols(self.names, self.values, self.blocks)
+  let block_count = self.blocks.length()
+  var changed = false
+  for block_index in 0..block_count
+    invariant self.blocks.length() == block_count
+  {
+    let step_count = self.blocks[block_index].steps.length()
+    for step_index in 0..step_count
+      invariant self.blocks.length() == block_count
+      invariant self.blocks[block_index].steps.length() == step_count
+    {
+      let target_match = match self.blocks[block_index].steps[step_index] {
+        Call(callee: Address(address, ..), arguments, results, ..) => {
+          if address.index < resolved.length()
+            && resolved[address.index] is Some(target_symbol)
+            && functions.get(target_symbol) is Some(target_function)
+            && takes(target_function.signature(), arguments.length(), results.length())
+          {
+            Some(copy target_function)
+          } else {
+            None
+          }
+        }
+        _ => None
+      }
+      if target_match is Some(target_function) {
+        mut self.replace_call_callee(block_index, step_index, target_function)
+        changed = true
+      }
+    }
+  }
+  changed
+}
+
+public fn Body.rewrite_calls(
+  mut self,
+  specializations: Map[symbol.Symbol, List[SpecializationTarget]],
+) -> Bool
+  uses RunForever
+{
+  let resolved = resolve_value_symbols(self.names, self.values, self.blocks)
+  let block_count = self.blocks.length()
+  var changed = false
+  for block_index in 0..block_count
+    invariant self.blocks.length() == block_count
+  {
+    let step_count = self.blocks[block_index].steps.length()
+    for step_index in 0..step_count
+      invariant self.blocks.length() == block_count
+      invariant self.blocks[block_index].steps.length() == step_count
+    {
+      let target_match = match self.blocks[block_index].steps[step_index] {
+        Call(callee: Declared(function), arguments, results, ..) => {
+          if self.names.header.functions.at(function.index) is Defined(symbol: callee_symbol, ..)
+            && specializations.get(callee_symbol) is Some(targets)
+          {
+            var matched: Option[signature.Function.Defined] = None
+            for target in targets
+              invariant match matched {
+                Some(chosen) => takes(chosen.signature(), arguments.length(), results.length())
+                None => true
+              }
+            {
+              if bindings_match_call(target.bindings, arguments, resolved)
+                && takes(target.function.signature(), arguments.length(), results.length())
+              {
+                matched = Some(copy target.function)
+                break
+              }
+            }
+            matched
+          } else {
+            None
+          }
+        }
+        _ => None
+      }
+      if target_match is Some(target_function) {
+        mut self.replace_call_callee(block_index, step_index, target_function)
+        changed = true
+      }
+    }
+  }
+  changed
+}
+
+fn replace_value_id(replacements: Map[ssa.ValueId, ssa.ValueId], value: ssa.ValueId) -> ssa.ValueId {
+  match replacements.get(value) {
+    Some(replacement) => replacement
+    None => value
+  }
+}
+
+fn replace_value_list(replacements: Map[ssa.ValueId, ssa.ValueId], values: List[ssa.ValueId]) -> List[ssa.ValueId] {
+  values.map(fn(value) { replace_value_id(replacements, value) })
+}
+
+fn replace_access_value(replacements: Map[ssa.ValueId, ssa.ValueId], access: Access) -> Access
+  ensures identical(result.location, access.location)
+{
+  Access(address: replace_value_id(replacements, access.address), location: copy access.location)
+}
+
+fn replace_argument_value(replacements: Map[ssa.ValueId, ssa.ValueId], argument: Argument) -> Argument
+  ensures match argument, result {
+    Plain(_), Plain(_) => true
+    Pointing(referents, ..), Pointing(referents: new_referents, ..) => identical(new_referents, referents)
+    _, _ => false
+  }
+{
+  match argument {
+    Plain(value) => Argument.Plain(replace_value_id(replacements, value))
+    Pointing(value, referents) => Argument.Pointing(value: replace_value_id(replacements, value), referents: copy referents)
+  }
+}
+
+fn replace_claim_value(replacements: Map[ssa.ValueId, ssa.ValueId], claim: ssa.Claim) -> ssa.Claim {
+  match claim {
+    Within(range) => ssa.Claim.Within(range)
+    Dereferenceable(bytes) => ssa.Claim.Dereferenceable(bytes)
+    DivisorOf(dividend, signedness, width) =>
+      ssa.Claim.DivisorOf(dividend: replace_value_id(replacements, dividend), signedness, width)
+    ConvertsTo(signedness, width) => ssa.Claim.ConvertsTo(signedness, width)
+  }
+}
+
+fn replace_atomic_value(replacements: Map[ssa.ValueId, ssa.ValueId], operation: AtomicOperation) -> AtomicOperation {
+  match operation {
+    Load => AtomicOperation.Load
+    Update(operator, value) => AtomicOperation.Update(operator, value: replace_value_id(replacements, value))
+    CompareExchange(expected, desired) => AtomicOperation.CompareExchange(
+      expected: replace_value_id(replacements, expected),
+      desired: replace_value_id(replacements, desired),
+    )
+  }
+}
+
+fn replace_operation_values(replacements: Map[ssa.ValueId, ssa.ValueId], operation: ssa.Operation) -> ssa.Operation
+  ensures match operation {
+    SymbolAddress(referent, ..) => match result {
+      SymbolAddress(referent: new_referent, ..) => new_referent == referent
+      _ => false
+    }
+    _ => !(result is SymbolAddress(..))
+  }
+{
+  match operation {
+    Constant(type, bits) => ssa.Operation.Constant(type, bits)
+    SymbolAddress(referent, offset) => ssa.Operation.SymbolAddress(referent, offset)
+    SlotAddress(slot) => ssa.Operation.SlotAddress(slot)
+    Unary(operator, value) => ssa.Operation.Unary(operator, value: replace_value_id(replacements, value))
+    Binary(operator, left, right) => ssa.Operation.Binary(
+      operator,
+      left: replace_value_id(replacements, left),
+      right: replace_value_id(replacements, right),
+    )
+    FusedMultiplyAdd(precision, first, second, addend) => ssa.Operation.FusedMultiplyAdd(
+      precision,
+      first: replace_value_id(replacements, first),
+      second: replace_value_id(replacements, second),
+      addend: replace_value_id(replacements, addend),
+    )
+    Compare(comparison, left, right) => ssa.Operation.Compare(
+      comparison,
+      left: replace_value_id(replacements, left),
+      right: replace_value_id(replacements, right),
+    )
+    Convert(conversion, value) => ssa.Operation.Convert(conversion, value: replace_value_id(replacements, value))
+    Select(type, condition, yes, no) => ssa.Operation.Select(
+      type,
+      condition: replace_value_id(replacements, condition),
+      yes: replace_value_id(replacements, yes),
+      no: replace_value_id(replacements, no),
+    )
+    ElementAddress(base, index, stride, offset) => ssa.Operation.ElementAddress(
+      base: replace_value_id(replacements, base),
+      index: replace_value_id(replacements, index),
+      stride,
+      offset,
+    )
+    VectorConstant(lane, width, bits) => ssa.Operation.VectorConstant(lane, width, bits)
+    VectorUnary(operator, lane, width, value) =>
+      ssa.Operation.VectorUnary(operator, lane, width, value: replace_value_id(replacements, value))
+    VectorBinary(operator, lane, width, left, right) => ssa.Operation.VectorBinary(
+      operator,
+      lane,
+      width,
+      left: replace_value_id(replacements, left),
+      right: replace_value_id(replacements, right),
+    )
+  }
+}
+
+fn replace_step_values(replacements: Map[ssa.ValueId, ssa.ValueId], step: Step) -> Step
+  ensures match step {
+    Call(callee, arguments, results, site) => match result {
+      Call(callee: new_callee, arguments: new_arguments, results: new_results, site: new_site) =>
+        new_site == site
+          && new_arguments.length() == arguments.length()
+          && (forall i in 0..arguments.length() =>
+            match arguments[i], new_arguments[i] {
+              Plain(_), Plain(_) => true
+              Pointing(referents, ..), Pointing(referents: new_referents, ..) => identical(new_referents, referents)
+              _, _ => false
+            })
+          && new_results.length() == results.length()
+          && identical(new_results, results)
+          && match callee, new_callee {
+            Declared(function), Declared(new_function) => new_function == function
+            Address(signature, ..), Address(signature: new_signature, ..) => new_signature == signature
+            _, _ => false
+          }
+      _ => false
+    }
+    Load(source, ..) => match result {
+      Load(source: new_source, ..) => identical(new_source.location, source.location)
+      _ => false
+    }
+    Store(target, ..) => match result {
+      Store(target: new_target, ..) => identical(new_target.location, target.location)
+      _ => false
+    }
+    Copy(target, source, ..) => match result {
+      Copy(target: new_target, source: new_source, ..) =>
+        identical(new_target.location, target.location) && identical(new_source.location, source.location)
+      _ => false
+    }
+    Allocate(memory, site, ..) => match result {
+      Allocate(memory: new_memory, site: new_site, ..) =>
+        identical(new_memory.location, memory.location) && new_site == site
+      _ => false
+    }
+    Adopt(memory, owner) => match result {
+      Adopt(memory: new_memory, owner: new_owner) =>
+        identical(new_memory, memory) && identical(new_owner, owner)
+      _ => false
+    }
+    Free(memory, site) => match result {
+      Free(memory: new_memory, site: new_site) =>
+        identical(new_memory.location, memory.location) && new_site == site
+      _ => false
+    }
+    Discard(memory) => match result {
+      Discard(memory: new_memory) => identical(new_memory, memory)
+      _ => false
+    }
+    AccessAtomically(target, ..) => match result {
+      AccessAtomically(target: new_target, ..) => identical(new_target.location, target.location)
+      _ => false
+    }
+    Refine(..) => result is Refine(..)
+  }
+{
+  match step {
+    Refine(output, value, claim) => Step.Refine(
+      output,
+      value: replace_value_id(replacements, value),
+      claim: replace_claim_value(replacements, claim),
+    )
+    Load(output, source) => Step.Load(output, source: replace_access_value(replacements, source))
+    Store(target, value) => Step.Store(
+      target: replace_access_value(replacements, target),
+      value: replace_value_id(replacements, value),
+    )
+    Copy(target, source, bytes) => Step.Copy(
+      target: replace_access_value(replacements, target),
+      source: replace_access_value(replacements, source),
+      bytes: replace_value_id(replacements, bytes),
+    )
+    Allocate(memory, bytes, alignment, site) => Step.Allocate(
+      memory: replace_access_value(replacements, memory),
+      bytes: replace_value_id(replacements, bytes),
+      alignment,
+      site,
+    )
+    Adopt(memory, owner) => Step.Adopt(memory: copy memory, owner: copy owner)
+    Free(memory, site) => Step.Free(memory: replace_access_value(replacements, memory), site)
+    Discard(memory) => Step.Discard(memory: copy memory)
+    AccessAtomically(output, target, operation) => Step.AccessAtomically(
+      output,
+      target: replace_access_value(replacements, target),
+      operation: replace_atomic_value(replacements, operation),
+    )
+    Call(callee, arguments, results, site) => {
+      let updated_callee = match callee {
+        Declared(function) => ssa.Callee.Declared(function)
+        Address(address, signature) => ssa.Callee.Address(address: replace_value_id(replacements, address), signature)
+      }
+      let updated_arguments = arguments.map(fn(argument) { replace_argument_value(replacements, argument) })
+      Step.Call(callee: updated_callee, arguments: own updated_arguments, results: copy results, site)
+    }
+  }
+}
+
+fn replace_ending_values(replacements: Map[ssa.ValueId, ssa.ValueId], ending: Ending) -> Ending
+  ensures match ending {
+    Jump(target, ..) => match result {
+      Jump(target: new_target, ..) => new_target == target
+      _ => false
+    }
+    Branch(yes, no, ..) => match result {
+      Branch(yes: new_yes, no: new_no, ..) => new_yes == yes && new_no == no
+      _ => false
+    }
+    Switch(cases, otherwise, ..) => match result {
+      Switch(cases: new_cases, otherwise: new_otherwise, ..) =>
+        new_otherwise == otherwise && identical(new_cases, cases)
+      _ => false
+    }
+    Return(_) => result is Return(_)
+    Unreachable => result is Unreachable
+  }
+{
+  match ending {
+    Jump(target, arguments) => Ending.Jump(target, arguments: replace_value_list(replacements, arguments))
+    Branch(condition, yes, no) => Ending.Branch(condition: replace_value_id(replacements, condition), yes, no)
+    Switch(value, cases, otherwise) => Ending.Switch(
+      value: replace_value_id(replacements, value),
+      cases: copy cases,
+      otherwise,
+    )
+    Return(values) => Ending.Return(values: replace_value_list(replacements, values))
+    Unreachable => Ending.Unreachable
+  }
+}
+
+public fn Body.specialize(
+  self,
+  new_symbol: symbol.Symbol,
+  bindings: List[ParameterBinding],
+  functions: Map[symbol.Symbol, signature.Function.Defined],
+) -> Body
+  uses RunForever
+{
+  var specialized = copy self
+  specialized.names.header.function = signature.Function.Defined(
+    symbol: new_symbol,
+    signature: copy specialized.names.header.function.signature,
+  )
+  var replacements: Map[ssa.ValueId, ssa.ValueId] = [:]
+  for binding in bindings
+    invariant !specialized.blocks.is_empty()
+    invariant specialized.parameters.length() == specialized.names.header.function.signature.parameters().length()
+    invariant relations_are_named(specialized.relations, count: specialized.names.places.length())
+    invariant forall i in 0..specialized.blocks.length() => steps_are_declared(specialized.names, specialized.blocks[i].steps)
+    invariant forall i in 0..specialized.blocks.length() => ending_targets_blocks(specialized.blocks[i].ending, specialized.blocks.length())
+    invariant forall i in 0..specialized.values.length() => names_referent(specialized.values[i], count: specialized.names.header.referents.length())
+  {
+    if binding.parameter < specialized.parameters.length() {
+      let parameter_value = specialized.parameters[binding.parameter]
+      if parameter_value.index < specialized.values.length() {
+        proof let before = specialized.names
+        let referent = mut specialized.names.header.name_referent(symbol.Referent.Defined(binding.target))
+        let replacement = ssa.ValueId(specialized.values.length())
+        proof {
+          declared_blocks_stay_declared(before, specialized.names, specialized.blocks)
+          named_referents_stay_named(
+            specialized.values,
+            before.header.referents.length(),
+            specialized.names.header.referents.length(),
+          )
+        }
+        mut specialized.values.push(Value.Computed(ssa.Operation.SymbolAddress(referent, offset: 0)))
+        mut replacements.insert(parameter_value, replacement)
+      }
+    }
+  }
+  if !replacements.is_empty() {
+    for value_index in 0..specialized.values.length() {
+      if specialized.values[value_index] is Computed(operation) {
+        let updated = replace_operation_values(replacements, operation)
+        specialized.values[value_index] = Value.Computed(updated)
+      }
+    }
+    for block_index in 0..specialized.blocks.length() {
+      for step_index in 0..specialized.blocks[block_index].steps.length() {
+        let original = specialized.blocks[block_index].steps[step_index]
+        let updated = replace_step_values(replacements, original)
+        proof {
+          assert step_is_declared(specialized.names, original)
+          assert step_names_places(updated, specialized.names.places.length())
+          assert step_names_calls(specialized.names.header, updated)
+          assert step_is_declared(specialized.names, updated)
+        }
+        specialized.blocks[block_index].steps[step_index] = own updated
+      }
+      let updated_ending = replace_ending_values(replacements, specialized.blocks[block_index].ending)
+      specialized.blocks[block_index].ending = own updated_ending
+    }
+  }
+  let _ = mut specialized.devirtualize(functions)
+  own specialized
+}

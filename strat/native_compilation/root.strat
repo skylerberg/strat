@@ -6,6 +6,7 @@ use backend.emission
 use backend.executable
 use backend.lowering
 use backend.object
+use backend.signature
 use backend.sites
 use backend.ssa
 use backend.symbol
@@ -1139,6 +1140,166 @@ fn list_intra_level_callers(
   own callers
 }
 
+let max_specializations_per_function: UInt64 = 8
+let max_total_specializations: UInt64 = 256
+
+type SpecializationKey(original: symbol.Symbol, bindings: List[emission.ParameterBinding])
+
+fn compute_useful_parameters(
+  original_count: UInt64,
+  code_meta: List[CodeMeta],
+  body_slots: List[Option[emission.Body]],
+) -> Map[symbol.Symbol, List[Bool]]
+  uses RunForever
+{
+  var usages: Map[symbol.Symbol, emission.ParameterUsage] = [:]
+  var useful: Map[symbol.Symbol, List[Bool]] = [:]
+  for index in 0..original_count {
+    if index < code_meta.length() && index < body_slots.length() {
+      if body_slots[index] is Some(body) {
+        let usage = body.parameter_usage()
+        let function_symbol = code_meta[index].function_symbol
+        mut useful.insert(function_symbol, copy usage.calls_indirectly)
+        mut usages.insert(function_symbol, own usage)
+      }
+    }
+  }
+  var changed = true
+  while changed {
+    changed = false
+    for function_symbol, usage in usages {
+      for forward in usage.forwards {
+        let is_callee_useful = match useful.get(forward.callee) {
+          Some(callee_useful) =>
+            forward.argument < callee_useful.length() && callee_useful[forward.argument]
+          None => false
+        }
+        if is_callee_useful {
+          if useful.get(function_symbol) is Some(existing)
+            && forward.parameter < existing.length()
+            && !existing[forward.parameter]
+          {
+            var updated = copy existing
+            updated[forward.parameter] = true
+            mut useful.insert(function_symbol, own updated)
+            changed = true
+          }
+        }
+      }
+    }
+  }
+  own useful
+}
+
+fn specialize_higher_order_calls(
+  code_meta: mut List[CodeMeta],
+  body_slots: mut List[Option[emission.Body]],
+  live_before_opt: mut Set[symbol.Symbol],
+  metadata: List[LoweredEntryMetadata],
+) -> List[UInt64]
+  uses RunForever
+{
+  let original_count = code_meta.length()
+  var owner_of_code: List[UInt64] = List.with_capacity(original_count)
+  for entry_index, entry in metadata.enumerate() {
+    for _ in 0..entry.code_count {
+      mut owner_of_code.push(entry_index)
+    }
+  }
+  var original_indices: Map[symbol.Symbol, UInt64] = Map.with_capacity(original_count)
+  var function_map: Map[symbol.Symbol, signature.Function.Defined] = Map.with_capacity(original_count)
+  var pending: List[UInt64] = []
+  for index in 0..original_count {
+    if index < body_slots.length() && body_slots[index] is Some(body) {
+      let function_symbol = code_meta[index].function_symbol
+      mut original_indices.insert(function_symbol, index)
+      mut function_map.insert(
+        function_symbol,
+        signature.Function.Defined(symbol: function_symbol, signature: copy body.function().signature),
+      )
+      mut pending.push(index)
+    }
+  }
+  for index in 0..original_count {
+    if index < body_slots.length() && mut body_slots[index] is Some(body) {
+      if mut body.devirtualize(function_map) {
+        code_meta[index].callees = body.callees()
+      }
+    }
+  }
+  let useful_parameters = compute_useful_parameters(original_count, code_meta, body_slots)
+  var cache: Map[SpecializationKey, symbol.Symbol] = [:]
+  var specializations_by_callee: Map[symbol.Symbol, List[emission.SpecializationTarget]] = [:]
+  var per_function_count: Map[symbol.Symbol, UInt64] = [:]
+  var specialized_owners: List[UInt64] = []
+  var total_created: UInt64 = 0
+  while mut pending.try_pop() is Some(code_index) {
+    if code_index >= body_slots.length() {
+      continue
+    }
+    let sites = match body_slots[code_index] {
+      Some(body) => body.find_specialization_sites(useful_parameters)
+      None => []
+    }
+    if sites.is_empty() {
+      continue
+    }
+    for site in sites {
+      let Some(original_index) = original_indices.get(site.callee) else {
+        continue
+      }
+      if original_index >= body_slots.length() || original_index >= code_meta.length() {
+        continue
+      }
+      let key = SpecializationKey(original: site.callee, bindings: copy site.bindings)
+      if cache.contains_key(key) {
+        continue
+      }
+      let existing_count = match per_function_count.get(site.callee) {
+        Some(count) => count
+        None => 0
+      }
+      if existing_count >= max_specializations_per_function || total_created >= max_total_specializations {
+        continue
+      }
+      let Some(original_body) = body_slots[original_index] else {
+        continue
+      }
+      let spec_symbol = symbol.derive_symbol("specialize", site.callee, total_created)
+      let spec_body = original_body.specialize(spec_symbol, site.bindings, function_map)
+      let spec_function = signature.Function.Defined(
+        symbol: spec_symbol,
+        signature: copy spec_body.function().signature,
+      )
+      let spec_name = "${code_meta[original_index].name}_spec_${total_created}"
+      let spec_callees = spec_body.callees()
+      let new_index = code_meta.length()
+      let owner_entry = if original_index < owner_of_code.length() { owner_of_code[original_index] } else { 0 }
+      mut cache.insert(own key, spec_symbol)
+      let targets = mut specializations_by_callee.get_or_insert(site.callee, default: [])
+      mut targets.push(emission.SpecializationTarget(bindings: copy site.bindings, function: copy spec_function))
+      mut function_map.insert(spec_symbol, own spec_function)
+      mut live_before_opt.insert(spec_symbol)
+      mut per_function_count.insert(site.callee, existing_count + 1)
+      mut code_meta.push(
+        CodeMeta(name: own spec_name, is_written: false, function_symbol: spec_symbol, callees: own spec_callees),
+      )
+      mut body_slots.push(Some(own spec_body))
+      mut specialized_owners.push(owner_entry)
+      mut pending.push(new_index)
+      total_created += 1
+    }
+    if code_index < body_slots.length() && code_index < code_meta.length() {
+      if mut body_slots[code_index] is Some(body) {
+        if mut body.rewrite_calls(specializations_by_callee) {
+          code_meta[code_index].callees = body.callees()
+        }
+      }
+    }
+  }
+  own specialized_owners
+}
+
 fn optimize_release_codes(
   code_meta: mut List[CodeMeta],
   body_slots: mut List[Option[emission.Body]],
@@ -1587,7 +1748,7 @@ fn compile_release_batch(
   var address_taken: Set[symbol.Symbol] = []
   var written_site_tables: Set[symbol.Symbol] = []
   var data_adjacency: Map[symbol.Symbol, List[symbol.Symbol]] = [:]
-  let live_before_opt = {
+  var live_before_opt = {
     var pre_opt_adjacency: Map[symbol.Symbol, List[symbol.Symbol]] = Map.with_capacity(lowered.length())
     for maybe_entry in own lowered {
       let Some(entry) = own maybe_entry else {
@@ -1637,6 +1798,12 @@ fn compile_release_batch(
       code_meta[index].callees = []
     }
   }
+  let specialized_owners = specialize_higher_order_calls(
+    mut code_meta,
+    mut body_slots,
+    mut live_before_opt,
+    metadata,
+  )
   report(Progress.Optimizing)
   let levels = group_release_levels(code_meta, live_before_opt)
   var optimized_codes = optimize_release_codes(
@@ -1748,6 +1915,14 @@ fn compile_release_batch(
     mut compiled.push(
       CompiledItem(own named, origin, entry: CompiledEntry(own owned, shared: own entry.shared, sites: own live_sites)),
     )
+  }
+  for owner_entry in specialized_owners {
+    if compiled_fragments.is_empty() {
+      Panic.crash("compiler bug: release compilation produced fewer fragments than specialized bodies")
+    }
+    if mut compiled_fragments.pop() is Some(fragment) && owner_entry < compiled.length() {
+      mut compiled[owner_entry].entry.owned.push(own fragment)
+    }
   }
   own compiled
 }
