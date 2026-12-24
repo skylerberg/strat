@@ -1275,23 +1275,103 @@ fn compose_edges(entering: ssa.Edge, parameters: List[ssa.ValueId], leaving: ssa
 
 type Route =
   | Direct(edge: ssa.Edge)
-  | Dispatch(position: UInt64, choices: Map[UInt64, ssa.Edge])
+  | Dispatch(position: UInt64, choices: Map[UInt64, ssa.Edge], selection_depth: UInt64)
 
 type Forwarding(parameters: List[ssa.ValueId], route: Route)
 
-fn follow(routes: List[Option[Forwarding]], values: List[ssa.Value], edge: ssa.Edge) -> ssa.Edge {
-  let Some(Some(forwarding)) = routes.get(edge.target.index) else { return copy edge }
-  match forwarding.route {
-    Direct(leaving) => compose_edges(edge, forwarding.parameters, leaving)
-    Dispatch(position, choices) => {
-      if edge.arguments.get(position) is Some(argument)
-        && find_constant_bits(values, argument) is Some(bits)
-        && choices.get(bits) is Some(leaving)
-      {
-        return compose_edges(edge, forwarding.parameters, leaving)
-      }
-      copy edge
+type Exits =
+  | Leave(edge: ssa.Edge)
+  | indirect Between(condition: ssa.ValueId, yes: Exits, no: Exits)
+
+fn Exits.enter(self, blocks: mut List[ssa.Block]) -> ssa.Edge {
+  match self {
+    Leave(edge) => copy edge
+    Between(..) => {
+      let terminator = self.end_block(mut blocks)
+      let target = ssa.BlockId(blocks.length())
+      mut blocks.push(ssa.Block(parameters: [], steps: [], own terminator))
+      ssa.Edge(target, arguments: [])
     }
+  }
+}
+
+fn Exits.end_block(self, blocks: mut List[ssa.Block]) -> ssa.Terminator {
+  match self {
+    Leave(edge) => ssa.Terminator.Jump(copy edge)
+    Between(condition, yes, no) => {
+      let chosen = yes.enter(mut blocks)
+      let other = no.enter(mut blocks)
+      ssa.Terminator.Branch(condition, yes: own chosen, no: own other)
+    }
+  }
+}
+
+fn find_exits(
+  values: List[ssa.Value], value: ssa.ValueId, depth: UInt64, lead: fn(ssa.ValueId, UInt64) -> Option[Exits],
+) -> Option[Exits]
+  decreases depth
+{
+  match values.get(value.index) {
+    Some(Computed(Constant(bits, ..))) => lead(value, bits)
+    Some(Computed(Select(condition, yes, no, ..))) if depth > 0 => {
+      let chosen = find_exits(values, yes, depth - 1, lead)?
+      let other = find_exits(values, no, depth - 1, lead)?
+      Some(Exits.Between(condition, yes: own chosen, no: own other))
+    }
+    _ => None
+  }
+}
+
+fn list_selected_bits(values: List[ssa.Value], value: ssa.ValueId, depth: UInt64) -> List[UInt64]
+  decreases depth
+{
+  match values.get(value.index) {
+    Some(Computed(Constant(bits, ..))) => [bits]
+    Some(Computed(Select(yes, no, ..))) if depth > 0 => {
+      let other = list_selected_bits(values, no, depth - 1)
+      var selected = list_selected_bits(values, yes, depth - 1)
+      if selected.is_empty() || other.is_empty() { return [] }
+      mut selected.append(own other)
+      own selected
+    }
+    _ => []
+  }
+}
+
+fn find_selection_depth(terminator: ssa.Terminator) -> UInt64 {
+  let edges = terminator.edges()
+  if edges.first() is Some(first) && edges.any(fn(edge) { edge.target != first.target }) {
+    max_selected_constant_depth
+  } else {
+    0
+  }
+}
+
+fn replace_argument(edge: ssa.Edge, position: UInt64, argument: ssa.ValueId) -> ssa.Edge {
+  var arguments = copy edge.arguments
+  if mut arguments.get_mut(position) is Some(replaced) { replaced = argument }
+  ssa.Edge(target: edge.target, own arguments)
+}
+
+fn pass_dispatch(routes: List[Option[Forwarding]], values: List[ssa.Value], edge: ssa.Edge) -> Exits {
+  if routes.get(edge.target.index) is Some(Some(forwarding))
+    && forwarding.route is Dispatch(position, choices, selection_depth)
+    && edge.arguments.get(position) is Some(argument)
+  {
+    let exits = find_exits(values, argument, depth: selection_depth, lead: fn(constant, bits) {
+      let leaving = choices.get(bits)?
+      Some(Exits.Leave(compose_edges(replace_argument(edge, position, argument: constant), forwarding.parameters, leaving)))
+    })
+    if own exits is Some(passed) { return own passed }
+  }
+  Exits.Leave(copy edge)
+}
+
+fn follow(routes: List[Option[Forwarding]], values: List[ssa.Value], edge: ssa.Edge) -> Exits {
+  if routes.get(edge.target.index) is Some(Some(forwarding)) && forwarding.route is Direct(leaving) {
+    pass_dispatch(routes, values, compose_edges(edge, forwarding.parameters, leaving))
+  } else {
+    pass_dispatch(routes, values, edge)
   }
 }
 
@@ -1380,13 +1460,13 @@ fn find_choices(
 ) -> Option[Route] {
   let block = code.blocks.get(identifier.index)?
   let position = dispatch.position()
+  let selection_depth = find_selection_depth(block.terminator)
   let arguments = list_arguments(incoming, block.parameters.get(position)?)
   let round = identifier.index
   let barrier = live.node_of(identifier)?
   mut live.walk_from(block.parameters, barrier, round)
   var choices: Map[UInt64, ssa.Edge] = [:]
-  for argument in arguments {
-    let Some(bits) = find_constant_bits(code.values, argument) else { continue }
+  for bits in arguments.flat_map(fn(argument) { list_selected_bits(code.values, argument, depth: selection_depth) }) {
     if choices.contains(bits) { continue }
     let leaving = select_exit(block.terminator, dispatch.resolve_bits(bits))?
     if leaving.target != identifier
@@ -1398,7 +1478,7 @@ fn find_choices(
       mut choices.insert(bits, own leaving)
     }
   }
-  if choices.is_empty() { None } else { Some(Route.Dispatch(position, own choices)) }
+  if choices.is_empty() { None } else { Some(Route.Dispatch(position, own choices, selection_depth)) }
 }
 
 fn record_back_edge(targets: mut List[Bool], target: ssa.BlockId, source_index: UInt64)
@@ -1445,7 +1525,10 @@ fn find_decided_dispatch(
   if !block.steps.is_empty() { return None }
   let dispatch = find_dispatch(values, block)?
   let tested = block.parameters.get(dispatch.position())?
-  if list_arguments(incoming, tested).any(fn(argument) { find_constant_bits(values, argument) is Some(_) }) {
+  let selection_depth = find_selection_depth(block.terminator)
+  if list_arguments(incoming, tested).any(fn(argument) {
+    !list_selected_bits(values, argument, depth: selection_depth).is_empty()
+  }) {
     Some(own dispatch)
   } else {
     None
@@ -1509,7 +1592,7 @@ fn find_threading(code: ssa.Code, incoming: ssa.Links[ssa.ValueId]) -> List[Opti
     let identifier = ssa.BlockId(index)
     let block = code.blocks[index]
     if find_threaded_edge(code, outside, index, block) is Some(edge) {
-      let followed = if has_route { follow(routes, code.values, edge) } else { own edge }
+      let followed = if has_route && follow(routes, code.values, edge) is Leave(leaving) { copy leaving } else { own edge }
       if !has_route {
         routes = List.filled(None, count: block_count)
         has_route = true
@@ -1533,22 +1616,57 @@ fn find_threading(code: ssa.Code, incoming: ssa.Links[ssa.ValueId]) -> List[Opti
   own routes
 }
 
+fn tests_selection(values: List[ssa.Value], terminator: ssa.Terminator) -> Bool {
+  terminator is Switch(value, ..)
+    && list_selected_bits(values, value, depth: find_selection_depth(terminator)).length() > 1
+}
+
+fn thread_terminator(
+  routes: List[Option[Forwarding]],
+  values: List[ssa.Value],
+  terminator: ssa.Terminator,
+  blocks: mut List[ssa.Block],
+) -> ssa.Terminator {
+  match terminator {
+    Jump(edge) => follow(routes, values, edge).end_block(mut blocks)
+    Branch(condition, yes, no) => {
+      let chosen = follow(routes, values, yes).enter(mut blocks)
+      let other = follow(routes, values, no).enter(mut blocks)
+      ssa.Terminator.Branch(condition, yes: own chosen, no: own other)
+    }
+    Switch(value, cases, otherwise) => {
+      let exits = find_exits(values, value, depth: find_selection_depth(terminator), lead: fn(_, bits) {
+        Some(follow(routes, values, select_exit(terminator, bits)?))
+      })
+      if own exits is Some(passed) { return passed.end_block(mut blocks) }
+      var followed: List[ssa.SwitchCase] = List.with_capacity(cases.length())
+      for case in cases {
+        mut followed.push(ssa.SwitchCase(value: case.value, edge: follow(routes, values, case.edge).enter(mut blocks)))
+      }
+      ssa.Terminator.Switch(
+        value, cases: own followed, otherwise: follow(routes, values, otherwise).enter(mut blocks),
+      )
+    }
+    Return(..) | TailCall(..) | Unreachable(_) => copy terminator
+  }
+}
+
 fn thread_jumps(code: own ssa.Code, incoming: ssa.Links[ssa.ValueId]) -> StepResult {
-  if code.blocks.length() <= 1 {
+  let routes = find_threading(code, incoming)
+  if routes.is_empty() && !code.blocks.any(fn(block) { tests_selection(code.values, block.terminator) }) {
     return StepResult(own code, changed: false)
   }
-  let routes = find_threading(code, incoming)
-  if routes.is_empty() { return StepResult(own code, changed: false) }
   var changed = false
-  var threaded: List[ssa.Block] = List.with_capacity(code.blocks.length())
-  for block in own code.blocks {
-    let terminator = ssa.map_edges(block.terminator, change: fn(edge) { follow(routes, code.values, edge) })
-    if terminator != block.terminator {
+  var blocks = own code.blocks
+  for index in 0..blocks.length() {
+    let Some(original) = blocks.get(index).map(fn(block) { copy block.terminator }) else { continue }
+    let terminator = thread_terminator(routes, code.values, original, mut blocks)
+    if terminator != original && mut blocks.get_mut(index) is Some(block) {
+      block.terminator = own terminator
       changed = true
     }
-    mut threaded.push(ssa.Block(parameters: own block.parameters, steps: own block.steps, own terminator))
   }
-  StepResult(code: ssa.Code(values: own code.values, blocks: own threaded), changed)
+  StepResult(code: ssa.Code(values: own code.values, own blocks), changed)
 }
 
 fn find_mergeable_predecessor(
