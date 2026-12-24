@@ -100,12 +100,12 @@ internal type Binding =
   | Viewed(viewed: TypedLocation)
 
 internal type Locals(
-  body: view mir.GraphBody,
+  body: view mir.Body[mir.Executable],
   bindings: Map[UInt64, Binding],
   reserved: Map[UInt64, List[naming.PlaceId]],
 )
 
-internal fn Locals.create(body: view mir.GraphBody) -> Locals {
+internal fn Locals.create(body: view mir.Body[mir.Executable]) -> Locals {
   Locals(body, bindings: [:], reserved: [:])
 }
 
@@ -134,6 +134,12 @@ internal fn Locals.locate(self, writer: mut emission.Writer, local: UInt64) -> v
     Some(Viewed(_)) => Panic.crash("a place reads the storage of local ${local}, which names another place")
     None => Panic.crash("a place reads local ${local}, which has no storage")
   }
+}
+
+internal fn Locals.find_viewed(self, place: mir.Place) -> Option[view TypedLocation]
+  views self
+{
+  if self.bindings.get(place.whole_local()?) is Some(Viewed(viewed)) { Some(viewed) } else { None }
 }
 
 internal fn Locals.find_storage(self, local: UInt64) -> values.Location
@@ -165,6 +171,15 @@ internal fn store(
   own stored
 }
 
+internal fn point_to(
+  layouts: mut type_layouts.TypeLayouts, writer: mut emission.Writer, located: TypedLocation,
+) -> values.Value
+  uses Panic, RunForever
+{
+  let contents = mut layouts.find(located.type)
+  values.hold_pointer(values.address_of(mut writer, located.location, bytes: contents.size))
+}
+
 internal fn hold(layouts: mut type_layouts.TypeLayouts, located: own TypedLocation) -> expansion.Place
   uses Panic, RunForever
 {
@@ -179,23 +194,34 @@ internal fn locate(
 ) -> TypedLocation
   uses Panic, RunForever
 {
-  var reached = locate_root(layouts.definitions(), mut output, locals, place.root)
-  for projection in place.projections {
+  var (reached, projections): (TypedLocation, view List[mir.Projection]) = match place.root {
+    Local(local) if locals.bindings.get(local) is Some(Viewed(viewed)) => if place.projections.first() is Some(DerefView) {
+      (copy viewed, place.projections[1..])
+    } else {
+      let pointer = point_to(mut layouts, mut output.writer, viewed)
+      (store(mut layouts, mut output.writer, pointer, types.make_view(viewed.type)), place.projections)
+    }
+    _ => (locate_root(layouts.definitions(), mut output, locals, place.root), place.projections)
+  }
+  for projection in projections {
     reached = match projection {
       Field(field) => locate_field(mut layouts, reached, field.index)
       TupleElement(index) => locate_field(mut layouts, reached, index)
-      FixedField(variant, field) | SelectedField(variant, field) =>
+      VariantField(variant, field) =>
         locate_variant_field(mut layouts, mut output.writer, reached, variant, field)
-      DerefMut => TypedLocation(
-        location: follow(mut output.writer, reached.location), type: copy types.strip_mut(reached.type),
-      )
+      DerefMut => {
+        let Mut(borrowed) = reached.type else { Panic.crash("a place enters a borrow that it does not hold") }
+        TypedLocation(location: follow(mut output.writer, reached.location), type: copy borrowed)
+      }
       DerefView => enter_view(layouts, mut output.writer, reached)
-      Element(index, origin, ..) => {
+      Element(selection, index, origin, ..) => {
         let position = read_index(mut layouts, mut output, locals, index)
         let element = program_types.find_element_type(layouts.definitions(), reached.type)
         let buffer = open_buffer(mut layouts, reached, element)
-        let site = mut output.enter(origin)
-        let location = buffer.locate(mut output.writer, mut output.failures, position, site)
+        let location = match selection {
+          Iteration(_) => buffer.locate_element(mut output.writer, position)
+          Index(_) => buffer.locate(mut output.writer, mut output.failures, position, mut output.enter(origin))
+        }
         TypedLocation(own location, type: own element)
       }
       Range(start, stop, origin, ..) => {
@@ -224,7 +250,6 @@ fn locate_root(
 ) -> TypedLocation
   uses Panic
 {
-  if root is Local(local) && locals.bindings.get(local) is Some(Viewed(viewed)) { return copy viewed }
   match root {
     Local(local) => TypedLocation(
       location: locals.locate(mut output.writer, local), type: copy locals.body.locals[local].local_type,
@@ -235,10 +260,9 @@ fn locate_root(
       TypedLocation(location: values.locate_memory(memory), type: program_types.normalize(definitions, definitions.constants[constant].type))
     }
     Literal(value, literal_type) => {
-      let type = types.strip_wrappers(literal_type)
-      let literal = mut output.generate(generated.Generated.Literal(value: copy value, type: copy type))
+      let literal = mut output.generate(generated.Generated.Literal(value: copy value, type: copy literal_type))
       let memory = values.enter_static(mut output.writer, literal)
-      TypedLocation(location: values.locate_memory(memory), type: copy type)
+      TypedLocation(location: values.locate_memory(memory), type: copy literal_type)
     }
   }
 }
@@ -250,39 +274,9 @@ internal fn follow(writer: mut emission.Writer, pointer: values.Location) -> val
 internal fn enter_view(
   layouts: type_layouts.TypeLayouts, writer: mut emission.Writer, reached: TypedLocation,
 ) -> TypedLocation uses Panic {
-  let View(inner) = reached.type else { return copy reached }
-  let location = if layouts.is_header(inner) { copy reached.location } else { follow(mut writer, reached.location) }
-  TypedLocation(own location, type: copy inner)
-}
-
-internal fn enter_borrows(
-  layouts: type_layouts.TypeLayouts, output: mut Output, located: own TypedLocation,
-) -> TypedLocation
-  uses Panic, RunForever
-{
-  var reached = own located
-  while true {
-    match reached.type {
-      Mut(inner) => reached = TypedLocation(
-        location: follow(mut output.writer, reached.location), type: copy inner,
-      )
-      View(_) => reached = enter_view(layouts, mut output.writer, reached)
-      _ => break
-    }
-  }
-  own reached
-}
-
-internal fn enter_as(
-  layouts: type_layouts.TypeLayouts, writer: mut emission.Writer, located: own TypedLocation, expected: types.Type,
-) -> TypedLocation uses Panic {
-  if located.type is View(_) && located.type != expected && !(expected is View(_)) {
-    return enter_view(layouts, mut writer, located)
-  }
-  if located.type is Mut(inner) && !(expected is Mut(_)) {
-    return TypedLocation(location: follow(mut writer, located.location), type: copy inner)
-  }
-  own located
+  let View(viewed) = reached.type else { Panic.crash("a place enters a view that it does not hold") }
+  let location = if layouts.is_header(viewed) { copy reached.location } else { follow(mut writer, reached.location) }
+  TypedLocation(own location, type: copy viewed)
 }
 
 internal fn locate_field(
@@ -292,8 +286,8 @@ internal fn locate_field(
 {
   let record = mut layouts.find(base.type)
   let offset = values.find_field_offset(layouts.layouts(), record, index)
-  let fields = program_types.list_field_types(layouts.definitions(), base.type, variant: None)
-  TypedLocation(location: base.location.field(offset), type: copy fields[index])
+  let type = program_types.find_field_type(layouts.definitions(), base.type, variant: None, index)
+  TypedLocation(location: base.location.field(offset), own type)
 }
 
 internal fn locate_variant_field(
@@ -306,7 +300,7 @@ internal fn locate_variant_field(
   uses Panic, RunForever
 {
   let sum = mut layouts.find(base.type)
-  let type = copy program_types.list_field_types(layouts.definitions(), base.type, Some(variant))[field.index]
+  let type = program_types.find_field_type(layouts.definitions(), base.type, Some(variant), field.index)
   let offset = values.find_payload_offset(layouts.layouts(), sum, variant.index, field.index)
   let payload = base.location.field(offset)
   let Sum(payloads, ..) = values.read_parts(layouts.layouts(), sum) else {
