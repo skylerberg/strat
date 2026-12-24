@@ -3,6 +3,7 @@ use backend.optimization.statics
 use backend.rules
 use backend.rules.division
 use backend.rules.orders
+use backend.rules.words
 use backend.scalar
 use backend.ssa
 use standard.numbers.integers
@@ -176,6 +177,8 @@ fn Numbering.convert(mut self, conversion: meaning.Conversion, value: ssa.ValueI
   var current_value = value
   if self.definition_of(current_value) is Some(Convert(conversion: inner, value: original)) {
     match current_conversion, inner {
+      BitsToFloat(outer), FloatToBits(precision) if outer == precision => return original
+      FloatToBits(outer), BitsToFloat(precision) if outer == precision => return original
       IntegerToPointer, PointerToInteger => return original
       PointerToInteger, IntegerToPointer => return original
       TruncateInteger(source, target),
@@ -862,10 +865,18 @@ type Numbering(
   refined_constants: List[Option[UInt64]],
   order_functions: Map[ssa.ValueId, orders.OrderFunction],
   by_function: Map[TypedFunction, ssa.ValueId],
+  words: Map[ssa.ValueId, words.Word],
+  by_word: Map[TypedWord, ssa.ValueId],
+  depends_only_on_word: Set[ssa.ValueId],
 )
 
+type TypedWord(width: scalar.Width, word: words.Word)
+
 fn Numbering.empty() -> Numbering {
-  Numbering(values: [], computed: [:], refined_constants: [], order_functions: [:], by_function: [:])
+  Numbering(
+    values: [], computed: [:], refined_constants: [], order_functions: [:], by_function: [:], words: [:], by_word: [:],
+    depends_only_on_word: [],
+  )
 }
 
 fn Numbering.order_function_of(self, value: ssa.ValueId) -> Option[orders.OrderFunction] {
@@ -1164,7 +1175,104 @@ fn Numbering.locate(mut self, base: ssa.ValueId, index: ssa.ValueId, stride: UIn
   mut self.compute(ssa.Operation.ElementAddress(base, index: zero, stride: 1, offset: displacement))
 }
 
+fn Numbering.width_of(self, value: ssa.ValueId) -> Option[scalar.Width] {
+  match ssa.find_scalar_type(self.values, value)? {
+    Integer(width) => Some(width)
+    _ => None
+  }
+}
+
+fn Numbering.word_of(self, value: ssa.ValueId) -> Option[words.Word] {
+  if self.words.get(value) is Some(word) { return Some(copy word) }
+  if self.constant_of(value) == Some(0) { return Some(words.Word(parts: [])) }
+  Some(words.Word.whole(value, self.width_of(value)?))
+}
+
+fn Numbering.resize(mut self, value: ssa.ValueId, target: scalar.Width) -> Option[ssa.ValueId] {
+  let source = self.width_of(value)?
+  if source == target { return Some(value) }
+  Some(mut self.convert(
+    if source.bytes() < target.bytes() {
+      meaning.Conversion.ZeroExtend(source, target)
+    } else {
+      meaning.Conversion.TruncateInteger(source, target)
+    },
+    value,
+  ))
+}
+
+fn Numbering.extract(mut self, part: words.Part, width: scalar.Width) -> Option[ssa.ValueId] {
+  let source = self.width_of(part.source)?
+  let end = integers.checked_add(part.start, part.bits)?
+  if part.start == 0 && part.bits == words.bit_count(source) { return mut self.resize(part.source, width) }
+  let lowered = if part.start == 0 {
+    part.source
+  } else {
+    let amount = mut self.constant(scalar.Scalar.Integer(source), bits: part.start)
+    let operator = meaning.IntegerBinary.ShiftRight(scalar.Signedness.Unsigned)
+    mut self.integer(operator, source, left: part.source, right: amount)
+  }
+  if end == words.bit_count(source) { return mut self.resize(lowered, width) }
+  let narrow = words.width_of_bits(part.bits)?
+  let truncated = mut self.resize(lowered, narrow)?
+  mut self.resize(truncated, width)
+}
+
+fn Numbering.unpacks(self, operation: ssa.Operation) -> Bool {
+  for position in 0..operation.operand_count() {
+    if self.words.get(operation.operand(position)) is Some(word) && word.parts.length() > 1 { return true }
+  }
+  false
+}
+
+fn Numbering.express_word(
+  mut self, operation: ssa.Operation, word: words.Word, width: scalar.Width,
+) -> Option[ssa.ValueId] {
+  if word.parts.is_empty() { return Some(mut self.constant(scalar.Scalar.Integer(width), bits: 0)) }
+  if self.by_word.get(TypedWord(width, word: copy word)) is Some(existing) { return Some(existing) }
+  if word.parts.length() != 1 || word.parts[0].offset != 0 { return None }
+  let part = word.parts[0]
+  let is_whole = part.start == 0 && self.width_of(part.source) is Some(source) && part.bits == words.bit_count(source)
+  if operation is Convert(value, ..) && value == part.source { return None }
+  if is_whole || self.unpacks(operation) { mut self.extract(part, width) } else { None }
+}
+
+fn Numbering.describe_word(self, operation: ssa.Operation) -> Option[words.Word] {
+  words.describe(
+    operation, word_of: fn(value) { self.word_of(value) }, constant_of: fn(value) { self.constant_of(value) },
+  )
+}
+
+fn Numbering.needs_only_sources(self, value: ssa.ValueId, word: words.Word) -> Bool {
+  let Some(operation) = self.definition_of(value) else { return false }
+  let holds_source = fn(source: ssa.ValueId) { word.parts.any(fn(part) { part.source == source }) }
+  for position in 0..operation.operand_count() {
+    let operand = operation.operand(position)
+    if self.constant_of(operand) is Some(_) || holds_source(operand) { continue }
+    let Some(held) = self.words.get(operand) else { return false }
+    if !self.depends_only_on_word.contains(operand) || !held.parts.all(fn(part) { holds_source(part.source) }) {
+      return false
+    }
+  }
+  true
+}
+
 fn Numbering.simplify(mut self, operation: ssa.Operation) -> ssa.ValueId {
+  let Some(word) = self.describe_word(operation) else { return mut self.simplify_operation(operation) }
+  let Integer(width) = operation.result() else { return mut self.simplify_operation(operation) }
+  if mut self.express_word(operation, word, width) is Some(expressed) { return expressed }
+  let simplified = mut self.simplify_operation(operation)
+  if self.constant_of(simplified) is None && word != words.Word.whole(simplified, width) {
+    if !self.words.contains_key(simplified) { mut self.words.insert(simplified, copy word) }
+    if self.needs_only_sources(simplified, word) {
+      mut self.depends_only_on_word.insert(simplified)
+      mut self.by_word.insert(TypedWord(width, own word), simplified)
+    }
+  }
+  simplified
+}
+
+fn Numbering.simplify_operation(mut self, operation: ssa.Operation) -> ssa.ValueId {
   match operation {
     Constant(..) | SymbolAddress(..) | SlotAddress(_) | FusedMultiplyAdd(..) | VectorConstant(..) | VectorUnary(..) | VectorBinary(..) =>
       mut self.compute(operation)
