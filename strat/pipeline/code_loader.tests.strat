@@ -9,22 +9,23 @@ use pipeline.frontend_database
 use specialization
 use support.path
 use support.testing
+use type_properties
 
 type LoadedUnits(bodies: List[String], checked: codegen_database.CheckedCodegenState, table: mir.CheckedTable)
 
-fn identify_app(name: String) -> identity.DefinitionId {
+fn app_key(name: String) -> identity.StableKey {
   let module = path.ModulePath(package: path.Package(parts: ["app"]), modules: [])
-  identity.make_definition_id(path.ItemPath.Top(module_path: own module, name: copy name))
+  identity.make_definition_key(path.ItemPath.Top(module_path: own module, name: copy name))
 }
 
-fn request_app(name: String) -> compilation.CodeRequest {
-  compilation.CodeRequest.Body(specialization.root(identify_app(name)))
+fn request_app(name: String) -> specialization.Instance {
+  specialization.root(identity.DefinitionId.Function(app_key(name)))
 }
 
 fn load_units(
   packages: List[project.Package],
-  requests: List[compilation.CodeRequest],
-  is_known: fn(specialization.Instance) -> Bool,
+  requests: List[specialization.Instance],
+  known: Set[specialization.Instance],
 ) -> LoadedUnits
   uses Panic, RunForever
 {
@@ -32,48 +33,45 @@ fn load_units(
   let context = frontend_database.make_database_context("/workspace/known-units")
   let _ = codegen_database.check_and_lower_for_codegen(mut store, packages, context)
   var checked = codegen_database.check_and_lower_for_codegen(mut store, packages, context)
-  let closure = compilation.load_unknown_code(
-    mut checked.core_definitions,
-        mut checked.sources,
-    mir.MirTable.default(),
-    mut checked.evaluations,
-    mut store,
-    checked.session,
-    requests,
-    is_known,
-  ).expect("load the units")
+  var roots = requests.map(fn(instance) { instance.definition })
+  for instance in requests {
+    for argument in instance.arguments {
+      if argument is Type(value, ..) {
+        for id in type_properties.list_named_definitions(value) { mut roots.push(id) }
+      }
+    }
+  }
+  let _ = compilation.prepare_inputs(mut store, checked.session, mut checked.core_definitions, roots, known)
+    .expect("prepare requested definitions")
+  var evaluations = compilation.Evaluations.empty()
+  let closure = compilation.expand_code(checked.core_definitions, mir.MirTable.default(), mut evaluations, requests, known)
   var bodies = closure.definitions.map(fn(definition) { checked.core_definitions.show(definition) })
   mut bodies.sort()
-  let table = own closure.check_except(
-    checked.core_definitions,
-    mut store,
-    checked.session,
-    compiled: [],
-  ).expect("ownership facts for each loaded body")
+  let compiled = codegen_database.check_uncompiled(mut store, checked.session, checked.core_definitions, own closure)
+    .expect("ownership facts for each loaded body")
   let _ = own store.close()
-  LoadedUnits(own bodies, own checked, own table)
+  LoadedUnits(own bodies, own checked, table: own compiled.mir_table)
 }
 
-fn load_app_units(text: String, requests: List[compilation.CodeRequest], unknown: List[String]) -> LoadedUnits
+fn load_app_units(text: String, requests: List[specialization.Instance], known: List[String]) -> LoadedUnits
   uses Panic, RunForever
 {
-  let unknown_ids = unknown.map(identify_app)
   load_units(
     [codegen_database.make_minimal_runnable_standard_package(), frontend.make_source_package("app", text)],
     requests,
-    is_known: fn(instance) { !unknown_ids.contains(instance.definition) },
+    known: Set.from_elements(known.map(request_app)),
   )
 }
 
 test "a requested function is loaded without the functions that the program has" uses Panic, RunForever {
   let text = "fn first() -> UInt8 { 1 }\nfn second() -> UInt8 { first() }\nfn third() -> UInt8 { second() }\n"
-  let loaded = load_app_units(text, [request_app("second")], unknown: [])
+  let loaded = load_app_units(text, [request_app("second")], known: ["first", "second"])
   testing.expect_strings("loaded bodies", expected: ["app.second"], actual: loaded.bodies)
 }
 
 test "the functions that a requested function newly reaches are loaded" uses Panic, RunForever {
   let text = "fn first() -> UInt8 { 1 }\nfn second() -> UInt8 { first() }\nfn third() -> UInt8 { second() }\n"
-  let loaded = load_app_units(text, [request_app("third")], unknown: ["second"])
+  let loaded = load_app_units(text, [request_app("third")], known: ["first", "third"])
   testing.expect_strings("loaded bodies", expected: ["app.second", "app.third"], actual: loaded.bodies)
 }
 
@@ -83,9 +81,12 @@ test "the signature of a function that only a known function calls is not loaded
 
     fn main(arguments: List[String]) -> ExitCode { ExitCode(code: helper.outer()) }
     """)
-  let loaded = load_units([codegen_database.make_standard_with_helper("1"), own app], [request_app("main")], is_known: fn(_) { true })
+  let outer = identity.DefinitionId.Function(identity.make_definition_key(path.make_standard_path(["helper"], "outer")))
+  let loaded = load_units(
+    [codegen_database.make_standard_with_helper("1"), own app], [request_app("main")], known: [specialization.root(outer)],
+  )
   let find_helper = fn(name: String) {
-    loaded.checked.core_definitions.is_declared(identity.make_definition_id(path.make_standard_path(["helper"], copy name)))
+    loaded.checked.core_definitions.functions.contains(identity.DefinitionId.Function(identity.make_definition_key(path.make_standard_path(["helper"], copy name))))
   }
   assert find_helper("outer") && !find_helper("inner")
 }
@@ -108,11 +109,10 @@ let metered: String = """
   """
 
 test "a function that provides a capability loads each method of the provider" uses Panic, RunForever {
-  let known = [identify_app("measure")]
   let loaded = load_units(
     [codegen_database.make_minimal_runnable_standard_package(), frontend.make_source_package("app", metered)],
     [request_app("run")],
-    is_known: fn(instance) { known.contains(instance.definition) },
+    known: [request_app("measure")],
   )
   assert loaded.bodies.length() == 3 && loaded.bodies.contains("app.run")
 }
@@ -123,7 +123,7 @@ test "a newly reached constant is evaluated, and the function that it holds is l
     let handler: fn(UInt8) -> UInt8 = double
     fn run() -> UInt8 { handler(1) }
     """
-  let loaded = load_app_units(text, [request_app("run")], unknown: ["handler", "double"])
+  let loaded = load_app_units(text, [request_app("run")], known: [])
   testing.expect_strings("loaded bodies", expected: ["app.double", "app.handler", "app.run"], actual: loaded.bodies)
 }
 
@@ -139,19 +139,23 @@ test "a reflecting function is expanded for the requested instance only" uses Pa
     }
     fn run() -> Bool { is_record[First]() && is_record[Second]() }
     """
-  let argument = types.Argument.Type(types.Type.Declared(definition: identify_app("First"), arguments: []))
-  let instance = specialization.Instance(definition: identify_app("is_record"), arguments: [own argument])
-  let loaded = load_app_units(text, [compilation.CodeRequest.Body(copy instance)], unknown: [])
-  assert loaded.table.instances.length() == 1 && loaded.table.instances.contains_key(instance)
+  let definition = identity.DefinitionId.Function(app_key("is_record"))
+  let argument = types.Argument.Type(
+    parameter: identity.GenericParameter.TypeSlot(owner: definition, index: 0),
+    value: types.Type.Named(types.AppliedType(definition: identity.DefinitionId.Type(app_key("First")), arguments: [])),
+  )
+  let instance = specialization.Instance(definition, arguments: [own argument])
+  let loaded = load_app_units(text, [copy instance], known: [])
+  assert loaded.table.instances.length() == 1 && loaded.table.instances.contains(instance)
 }
 
 test "without known units the loader reaches what the closure of the program reaches" uses Panic, RunForever {
   let text = "${metered}\nfn main(arguments: List[String]) -> ExitCode { ExitCode(code: run()) }\n"
   let packages = [codegen_database.make_minimal_runnable_standard_package(), frontend.make_source_package("app", text)]
-  let loaded = load_units(packages, [request_app("main")], is_known: fn(_) { false })
+  let loaded = load_units(packages, [request_app("main")], known: [])
   var store = frontend_database.open_memory_store()
   var checked = codegen_database.check_and_lower_for_codegen(mut store, packages, frontend_database.make_database_context("/workspace/closure"))
-  let closure = codegen_database.lower_checked_entries(mut store, mut checked, [identify_app("main")])
+  let closure = codegen_database.lower_checked_entries(mut store, mut checked, [identity.DefinitionId.Function(app_key("main"))])
   let _ = own store.close()
   var reached: List[String] = []
   for instance in closure.instances {

@@ -1,0 +1,198 @@
+use core
+use core.identity
+use core.types
+use operations
+use support.language
+use support.source
+use type_checker
+use type_checker.inference_diagnostics as inference
+use type_checker.records
+use type_properties
+
+internal fn is_numeric(
+  bounds: type_properties.Bounds,
+  subject: types.Type,
+  bound: language.Bound.FloatingPoint | language.Bound.SignedInteger | language.Bound.UnsignedInteger | language.Bound.FixedWidthInteger,
+) -> Bool {
+  if subject is Parameter(parameter) { return bounds.list(parameter).contains(bound) }
+  match bound {
+    FloatingPoint => subject is Primitive(Float32 | Float64)
+    SignedInteger => types.find_integer_bits(subject) is Some((is_signed: true, ..))
+    UnsignedInteger => types.find_integer_bits(subject) is Some((is_signed: false, ..))
+    FixedWidthInteger => types.find_integer_bits(subject) is Some(_)
+  }
+}
+
+fn satisfies_leaf(
+  available: view records.Records,
+  bounds: type_properties.Bounds,
+  subject: types.Type,
+  bound: language.Bound,
+) -> Option[Bool]
+  uses Panic
+{
+  if subject is Parameter(parameter) { return Some(bounds.list(parameter).contains(bound)) }
+  let facts = fn(id: identity.DefinitionId.Type) { records.find_facts(available.pending, available.loaded, id) }
+  match bound {
+    Plain => Some(type_properties.is_plain(facts, bounds, subject))
+    Copyable => Some(type_properties.is_copyable(facts, bounds, subject))
+    Storable => Some(type_properties.is_storable(facts, bounds, subject))
+    FloatingPoint | SignedInteger | UnsignedInteger | FixedWidthInteger => Some(is_numeric(bounds, subject, bound))
+    Equal | Ordered | Hash => None
+    Decomposable | Constructible => match subject {
+      Primitive(_) => Some(true)
+      Function(_) | View(_) | Mut(_) | Integer | Never | Storage(_) | Shared(_) => Some(false)
+      _ => None
+    }
+  }
+}
+
+internal fn components(
+  available: view records.Records,
+  subject: types.Type,
+  bound: language.Bound,
+) -> Option[List[types.Type]]
+  uses Panic
+{
+  match subject {
+    Named(applied) | Variants(applied, ..) => {
+      let Some(record) = available.find(applied.definition) else { return None }
+      let shape = type_properties.reflection_shape(fn(id) { records.find_shape(available.pending, available.loaded, id) }, subject)
+      if shape is Other { return None }
+      if !(shape is Record | Sum | Refinement) { return Some(copy applied.arguments) }
+      if bound is Constructible && record.clauses is Checked(invariants: Specification(_), ..) { return None }
+      let arguments = applied.substitution()
+      if subject is Variants(indices, ..) && record.shape is Sum(variants) {
+        var fields: List[types.Type] = []
+        for index in indices {
+          let variant = variants.get(index.index)?
+          if variant.fields is Some(payload) {
+            for field in payload {
+              if field.is_proof && bound is Constructible { return None }
+              if !field.is_proof { mut fields.push(types.substitute(arguments, field.type)) }
+            }
+          }
+        }
+        return Some(own fields)
+      }
+      if bound is Constructible {
+        match record.shape {
+          Record(fields, ..) if fields.any(fn(field) { field.is_proof }) => return None
+          Sum(variants) if variants.any(fn(variant) { variant.fields is Some(fields) && fields.any(fn(field) { field.is_proof }) }) => return None
+          _ => {}
+        }
+      }
+      Some(type_properties.list_field_types(record.shape, runtime_only: true).map(fn(type) {
+        types.substitute(arguments, type)
+      }))
+    }
+    _ => None
+  }
+}
+
+internal fn check(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  bounds: type_properties.Bounds,
+  subject: types.Type,
+  bound: language.Bound,
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[Unit, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  var pending = [copy subject]
+  var checked: Set[types.Type] = []
+  while mut pending.try_pop() is Some(component) {
+    let type = if bound is Decomposable | Equal | Ordered | Hash { copy types.strip_view(component) } else { own component }
+    if !mut checked.insert_new(copy type) { continue }
+    callees.require_types(mut cache, type, origin, mut body)?
+    match satisfies_leaf(callees.records(cache), bounds, type, bound) {
+      Some(true) => continue
+      Some(false) => {}
+      None => {
+        let available = callees.records(cache)
+        let fields = if bound is Equal | Ordered | Hash {
+          let shape = fn(id: identity.DefinitionId.Type) { records.find_shape(available.pending, available.loaded, id) }
+          let Ok(fields) = operations.components(shape, type, bound) else { return Err(type_checker.Failure.MissingInput) }
+          own fields
+        } else {
+          components(available, type, bound)
+        }
+        if fields is Some(types) {
+          mut pending.append(copy types)
+          continue
+        }
+      }
+    }
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.Mismatch(
+      origin, mismatch: inference.Mismatch.UnsatisfiedBound(
+        of_type: if type == subject { None } else { Some(copy subject) },
+        subject: own type, bound,
+        unmet: if subject is View(_) { inference.UnmetBound.DoesNotHoldForView } else { inference.UnmetBound.DoesNotHold },
+      ),
+    )]))
+  }
+  Ok(Unit)
+}
+
+internal fn check_annotation(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  bounds: type_properties.Bounds,
+  annotation: types.Type,
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[Unit, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  var result: Result[Unit, type_checker.Failure] = Ok(Unit)
+  types.walk_type(annotation, fn(part) modifies result, cache, body {
+    if result is Ok(_) && part is Named(applied) | Variants(applied, ..) && !applied.arguments.is_empty() {
+      let Some(record) = callees.records(cache).find(applied.definition) else {
+        result = Err(type_checker.Failure.MissingInput)
+        return
+      }
+      let constraints = copy record.generics.bounds
+      for constraint in constraints {
+        let TypeSlot(index, ..) = constraint.parameter else {
+          result = Err(type_checker.Failure.MissingInput)
+          return
+        }
+        let Some(argument) = applied.arguments.get(index) else {
+          result = Err(type_checker.Failure.MissingInput)
+          return
+        }
+        result = check(callees, mut cache, bounds, argument, constraint.bound, origin, mut body)
+        if result is Err(_) { return }
+      }
+    }
+  })
+  own result
+}
+
+internal fn check_shape(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  record: core.Definition.Type,
+  body: mut type_checker.Body,
+) -> Result[Unit, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let bounds = type_properties.Bounds.close(record.generics)
+  match record.shape {
+    Record(fields, ..) => for field in fields {
+      check_annotation(callees, mut cache, bounds, field.type, field.origin.node(), mut body)?
+    }
+    Sum(variants) => for variant in variants {
+      if variant.fields is Some(fields) {
+        for field in fields {
+          check_annotation(callees, mut cache, bounds, field.type, field.origin.node(), mut body)?
+        }
+      }
+    }
+    Refinement(base) => check_annotation(callees, mut cache, bounds, base, record.header.origin.node(), mut body)?
+    Foreign(_) => {}
+  }
+  Ok(Unit)
+}

@@ -5,7 +5,10 @@ use codegen.foreign_code
 use codegen.lowered
 use codegen.monomorphic
 use codegen.optimization
-use compilation.code_loader
+use codegen.lowering
+use mir.callee
+use diagnostics.front_diagnostics
+use support.diagnostic
 use compilation.codegen_database
 use compilation.evaluation_pass
 use compilation.exhaustiveness
@@ -17,7 +20,6 @@ use compilation.proof_database
 use compilation.prover_pass
 use core
 use core.identity
-use core.program
 use core.types
 use database
 use diagnostics.locations
@@ -35,99 +37,96 @@ use standard.files
 use standard.graph
 use standard.ordering
 use standard.sqlite
+use standard_library.intrinsic
+use standard_library.well_known
+use support.platform
 use support.profile
 use support.x86_64_level
 use type_properties
 use workspace
 
-public type CodeRequest =
-  | Body(instance: specialization.Instance)
-  | Operation(call: core.OperationCall)
-  | Provider(implementation: identity.DefinitionId, arguments: List[types.Argument])
-
-fn CodeRequest.list_definitions(self) -> List[identity.DefinitionId] {
-  match self {
-    Body(instance) => {
-      var definitions = code_loader.list_argument_definitions(instance.arguments)
-      mut definitions.push(instance.definition)
-      definitions
-    }
-    Operation(call) => type_properties.list_named_definitions(call.subject)
-    Provider(implementation, arguments) => {
-      var definitions = code_loader.list_argument_definitions(arguments)
-      mut definitions.push(implementation)
-      definitions
-    }
-  }
+fn list_analysis_roots() -> List[identity.DefinitionId] {
+  var roots = operations.runtime_methods()
+  mut roots.push(identity.DefinitionId.Function(identity.make_well_known_key(well_known.Item.ShowValue)))
+  mut roots.push(identity.DefinitionId.Type(identity.make_well_known_key(well_known.Item.Ordering)))
+  own roots
 }
 
-fn CodeRequest.list_instances(self, definitions: program.Program) -> List[specialization.Instance]
-  uses Panic, RunForever
-{
-  match self {
-    Body(instance) => [copy instance]
-    Operation(call) => operations.calls(definitions, call).filter_map(fn(target) {
-      match target {
-        Function(callee, instantiation) =>
-          Some(specialization.Instance(definition: callee, arguments: copy instantiation))
-        Operation(_) => None
-      }
-    })
-    Provider(implementation, arguments) => {
-      let provider = definitions.read_provider(implementation)
-      provider.slots.map(fn(method) { specialization.Instance(definition: method, arguments: copy arguments) })
-    }
+fn list_prover_roots() -> List[identity.DefinitionId] {
+  var roots: List[identity.DefinitionId] = [
+    identity.DefinitionId.Type(identity.make_well_known_key(well_known.Item.Sequence)),
+    identity.DefinitionId.Type(identity.make_well_known_key(well_known.Item.FiniteSet)),
+    identity.DefinitionId.Type(identity.make_well_known_key(well_known.Item.FiniteMap)),
+    identity.DefinitionId.Function(identity.make_well_known_key(well_known.Item.SeedTotal)),
+    identity.DefinitionId.Function(identity.make_well_known_key(well_known.Item.RunSeed)),
+    identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.HasherAfterWords)),
+    identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.MapModel)),
+    identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.SetModel)),
+    identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.SequenceAppend)),
+    identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.SequenceLength)),
+    identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.SequenceRange)),
+    identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.SequenceSum)),
+    identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.FiniteSetContains)),
+    identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.FiniteSetSize)),
+    identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.FiniteMapContainsKey)),
+    identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.FiniteMapGet)),
+    identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.FiniteMapSize)),
+  ]
+  mut roots.append(operations.runtime_methods())
+  for operation in intrinsic.operations() {
+    if identity.find_intrinsic_contract(operation) is Some(key) { mut roots.push(identity.DefinitionId.Function(key)) }
   }
+  own roots
 }
 
-public fn load_unknown_code(
-  core_definitions: mut program.Program,
-  file_table: mut locations.SourceMap,
-  mir_table: own mir.MirTable,
-  evaluations: mut Evaluations,
+public fn prepare_inputs(
   store: mut database.Store,
   session: workspace.DatabaseSession,
-  requests: List[CodeRequest],
-  is_known: fn(specialization.Instance) -> Bool,
-) -> Result[RunClosure, sqlite.Error]
+  definitions: mut core.Program,
+  roots: List[identity.DefinitionId],
+  compiled: Set[specialization.Instance],
+) -> Result[List[identity.DefinitionId], sqlite.Error]
+  uses RunForever
+{
+  var visited: Set[identity.DefinitionId] = []
+  for instance in compiled {
+    if instance.arguments.is_empty() { mut visited.insert(instance.definition) }
+  }
+  for id in roots { mut visited.remove(id) }
+  let omitted = !visited.is_empty()
+  let bodies = mut store.extend_declaration_closure(mut visited, roots, session.active_package_ids, includes_body_edges: true)?
+  let required = if omitted { mut store.list_body_requirements(bodies, session.active_package_ids)? } else { own bodies }
+  workspace.load_required(mut store, session, mut definitions, required)?
+  Ok(own required)
+}
+
+public fn expand_code(
+  core_definitions: core.Program,
+  mir_table: own mir.MirTable,
+  evaluations: mut Evaluations,
+  requests: List[specialization.Instance],
+  known: Set[specialization.Instance],
+) -> RunClosure
   uses Panic, RunForever
 {
   var reached_table = own mir_table
-  let named = requests.flat_map(fn(request) { request.list_definitions() }).sorted_unique()
-  workspace.load_root_definitions(mut store, session, named, mut core_definitions)?
-  var requested = requests.flat_map(fn(request) { request.list_instances(core_definitions) })
+  var requested = copy requests
   var loaded: Set[specialization.Instance] = []
   var definitions: List[identity.DefinitionId] = []
-  var positioned: List[identity.DefinitionId] = []
   var todo_constants: Set[identity.DefinitionId] = []
   while !requested.is_empty() {
-    let reached = code_loader.load_unknown_instances(
-      mut core_definitions,
-      mut reached_table,
-      mut store,
-      session,
-      requested,
-      mut loaded,
-      is_known,
-    )?
-    requested = codegen_database.evaluate_constants(
-      mut core_definitions,
-      mut reached_table,
-      mut evaluations,
-      mut store,
-      session,
-      reached,
-      mut positioned,
-      mut todo_constants,
-    )?
-    mut requested.retain(fn(instance) { !is_known(specialization.canonicalize(core_definitions, instance)) })
+    let reached = expand_instances(core_definitions, mut reached_table, requested, mut loaded, known, for_evaluation: false)
+    requested = evaluation_pass.evaluate_constants(
+      core_definitions, mut reached_table, mut evaluations, reached, mut todo_constants,
+    )
+    mut requested.retain(fn(instance) { !known.contains(specialization.canonicalize(core_definitions, instance)) })
     mut definitions.append(own reached)
   }
-  mut positioned.append_items(definitions)
-  mut positioned.sort_unique()
-  workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, positioned)?
   mut definitions.sort_unique()
-  Ok(RunClosure.create(own definitions, own loaded, own reached_table, own todo_constants))
+  if !todo_constants.is_empty() {
+    reached_table = own reached_table.stop_at_constants(todo_constants)
+  }
+  RunClosure(own definitions, instances: own loaded, mir_table: own reached_table, own todo_constants)
 }
 
 public type LoweredDatabaseStats(lowered_loaded: UInt64, lowered_computed: UInt64)
@@ -159,22 +158,10 @@ public type RunClosure(
   todo_constants: Set[identity.DefinitionId],
 )
 
-fn RunClosure.create(
-  definitions: own List[identity.DefinitionId],
-  instances: own Set[specialization.Instance],
-  mir_table: own mir.MirTable,
-  todo_constants: own Set[identity.DefinitionId],
-) -> RunClosure
-  uses Panic
-{
-  let stopped = if todo_constants.is_empty() { own mir_table } else { own mir_table.stop_at_constants(todo_constants) }
-  RunClosure(own definitions, own instances, mir_table: own stopped, own todo_constants)
-}
-
 public type CheckedClosure(mir_table: mir.CheckedTable, wrappers: optimization.Wrappers)
 
 public fn load_run_closure(
-  core_definitions: mut program.Program,
+  core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
   mir_table: own mir.MirTable,
   evaluations: mut Evaluations,
@@ -185,100 +172,75 @@ public fn load_run_closure(
 ) -> Result[RunClosure, sqlite.Error]
   uses Panic, RunForever
 {
-  var reached_table = own mir_table
-  var run_roots = codegen_database.load_run_roots(mut store, session, mut core_definitions, entries, includes_tests)?
-  var visited: Set[specialization.Instance] = Set.with_capacity(run_roots.length())
-  var position_targets: List[identity.DefinitionId] = []
-  var expanded_definitions: Set[identity.DefinitionId] = Set.with_capacity(run_roots.length())
-  var todo_constants: Set[identity.DefinitionId] = []
-  while !run_roots.is_empty() {
-    let reached = load_mir_closure(
-      mut core_definitions,
-      mut reached_table,
-      mut store, session, seeds: run_roots, seen_closure: mut visited,
-      mut expanded_definitions, for_evaluation: false,
-    )?
-    run_roots = codegen_database.evaluate_constants(
-      mut core_definitions, mut reached_table, mut evaluations,
-      mut store, session, reached, mut position_targets, mut todo_constants,
-    )?
-    mut position_targets.append(own reached)
+  var seeds = mut store.declared_ids(session.active_package_ids, lowering.list_standard_definitions(includes_tests))?
+  mut seeds.append_items(entries)
+  let definitions = prepare_inputs(mut store, session, mut core_definitions, seeds, compiled: [])?
+  let roots = lowering.list_run_roots(core_definitions, entries, includes_tests)
+  mut evaluations.load_constants(mut store, session, core_definitions, fresh: [])?
+  workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, definitions)?
+  var closure = expand_code(core_definitions, own mir_table, mut evaluations, roots, known: [])
+  closure.definitions = own definitions
+  Ok(own closure)
+}
+
+public fn RunClosure.ordinary_bodies(self, program: core.Program) -> List[identity.DefinitionId] {
+  var needed: List[identity.DefinitionId] = []
+  for instance in self.instances {
+    let id = instance.definition
+    if id is Constant(_) || self.mir_table.instances.contains(instance) { continue }
+    if id is Function(_) && program.functions.get(id) is Some((body: Intrinsic(_), ..)) { continue }
+    mut needed.push(id)
   }
-  var position_sources = copy position_targets
-  mut position_sources.sort_unique()
-  workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, position_sources)?
-  var definitions: List[identity.DefinitionId] = []
-  for id in own expanded_definitions {
-    mut definitions.push(id)
-  }
-  Ok(RunClosure.create(own definitions, own visited, own reached_table, own todo_constants))
+  mut needed.sort_unique()
+  own needed
 }
 
 public fn RunClosure.check(
   own self,
-  core_definitions: program.Program,
-  store: mut database.Store,
-  session: workspace.DatabaseSession,
-  stored: Map[lowered.Item, emit_c.Fragment],
-) -> Result[CheckedClosure, sqlite.Error]
+  core_definitions: core.Program,
+  facts: own Map[identity.DefinitionId, mir.OwnershipFacts],
+) -> Result[CheckedClosure, mir.UncheckedBody]
   uses Panic, RunForever
 {
   let wrappers = optimization.summarize(self.mir_table)
-  let compiled = codegen_database.list_stored_instances(core_definitions, stored)
-  let mir_table = own self.check_except(core_definitions, mut store, session, compiled)?
-  Ok(CheckedClosure(own mir_table, own wrappers))
-}
-
-public fn RunClosure.check_except(
-  own self,
-  core_definitions: program.Program,
-  store: mut database.Store,
-  session: workspace.DatabaseSession,
-  compiled: Set[specialization.Instance],
-) -> Result[mir.CheckedTable, sqlite.Error]
-  uses Panic, RunForever
-{
+  let definitions = self.ordinary_bodies(core_definitions)
   var reached_table = own self.mir_table
-  var definitions: List[identity.DefinitionId] = []
   var instances: Map[specialization.Instance, mir.CheckedExpansion] = [:]
   for instance in own self.instances {
-    if compiled.contains(instance) { continue }
     if mut reached_table.instances.take(instance) is Some(expanded) {
       let checked = ownership.check_instance(core_definitions, instance, own expanded.graph)
       mut instances.insert(own instance, mir.CheckedExpansion(own checked, dependencies: own expanded.dependencies))
-    } else if reached_table.find_body(instance.definition) is Some(code) && !code.reflects && code.graph is Some(_) {
-      mut definitions.push(instance.definition)
     }
   }
-  mut definitions.sort_unique()
-  var facts: Map[identity.DefinitionId, mir.OwnershipFacts] = Map.with_capacity(definitions.length())
-  load_ownership_facts(mut store, session.active_package_ids, definitions, mut facts)?
   var checked_graphs: Map[identity.DefinitionId, mir.GraphOwnership] = Map.with_capacity(facts.length())
   for entry in own facts {
     let definition = entry.key
     if own entry.value.graph is Some(recorded) { mut checked_graphs.insert(definition, own recorded) }
   }
-  match own reached_table.into_checked(definitions, own checked_graphs, own instances) {
-    Ok(checked) => Ok(own checked)
-    Err(missing) => Err(database.corrupt_row_error(
-      "Missing or mismatched ownership facts for ${core_definitions.show(missing.definition)}",
-    ))
-  }
+  let mir_table = own reached_table.into_checked(definitions, own checked_graphs, own instances)?
+  Ok(CheckedClosure(own mir_table, own wrappers))
 }
 
-public type StoredCode(state: LoadedLoweredState, fragments: Map[lowered.Item, emit_c.Fragment])
+public type StoredCode(
+  state: LoadedLoweredState,
+  fragments: Map[lowered.Item, emit_c.Fragment],
+  facts: Map[identity.DefinitionId, mir.OwnershipFacts],
+)
 
 public fn load_stored_code(
   store: mut database.Store,
   session: workspace.DatabaseSession,
-  reachable: List[identity.DefinitionId],
-  todo_constants: Set[identity.DefinitionId],
+  system: platform.System,
+  core_definitions: core.Program,
+  closure: mut RunClosure,
   build_profile: profile.Profile,
   x86_64: x86_64_level.Level,
   report_progress: (fn(workspace.Progress) uses generic Granted),
 ) -> Result[StoredCode, sqlite.Error]
-  uses RunForever, generic Granted
+  uses Panic, RunForever, generic Granted
 {
+  let reachable = closure.definitions
+  let todo_constants = closure.todo_constants
   report_progress(workspace.Progress.Activity(text: "loading lowered code"))
   let target_fingerprint = binary.encode(codegen_database.LoweredTargetFingerprint(x86_64))
 
@@ -312,19 +274,24 @@ public fn load_stored_code(
     own stamps,
     own loaded_items,
   )
-  Ok(StoredCode(own state, own fragments))
+  let compiled = codegen_database.list_stored_instances(core_definitions, fragments)
+  mut closure.instances.retain(fn(instance) { !compiled.contains(instance) })
+  let needed = closure.ordinary_bodies(core_definitions)
+  var facts: Map[identity.DefinitionId, mir.OwnershipFacts] = [:]
+  load_ownership_facts(mut store, session.active_package_ids, needed, mut facts)?
+  Ok(StoredCode(own state, own fragments, own facts))
 }
 
 public fn persist_lowered(
   store: mut database.Store,
   session: workspace.DatabaseSession,
-  core_definitions: program.Program,
+  core_definitions: core.Program,
   mir_table: mir.CheckedTable,
   lowerer: backend.Lowerer,
   loaded_state: LoadedLoweredState,
   report_progress: (fn(workspace.Progress) uses generic Granted),
 ) -> Result[LoweredDatabaseStats, sqlite.Error]
-  uses RunForever, generic Granted
+  uses Panic, RunForever, generic Granted
 {
   report_progress(workspace.Progress.Activity(text: "storing lowered code"))
   let lowered_loaded = loaded_state.loaded_items.length()
@@ -395,7 +362,7 @@ public fn persist_lowered(
     }
     codegen_database.expand_field_types(core_definitions, mut seed_definitions)
     var dependency_definitions: List[identity.DefinitionId] = seed_definitions.filter_map(fn(id) {
-      if identity.find_builtin_type(id) is Some(_) { None } else { Some(id) }
+      if identity.find_builtin_type(id.stable_key()) is Some(_) { None } else { Some(id) }
     })
     mut dependency_definitions.sort()
     let Some(dependencies_interface_hash) = codegen_database.compute_dependencies_interface_hash(
@@ -444,7 +411,7 @@ public fn persist_lowered(
 public fn run_tests(
   store: mut database.Store,
   session: workspace.DatabaseSession,
-  core_definitions: mut program.Program,
+  core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
   mir_table: own mir.MirTable,
   evaluations: own Evaluations,
@@ -484,7 +451,7 @@ public fn run_tests(
     report_progress(workspace.Progress.StageEnded)
   } else {
     var run_evaluations = own evaluations
-    let closure = match load_run_closure(
+    var closure = match load_run_closure(
       mut core_definitions, mut file_table,
       own mir_table, mut run_evaluations, mut store, session, pending, includes_tests: true,
     ) {
@@ -503,23 +470,23 @@ public fn run_tests(
       report_progress(workspace.Progress.StageEnded)
     }
     let stored = match load_stored_code(
-      mut store, session, closure.definitions, closure.todo_constants, build_profile,
+      mut store, session, compiler.system, core_definitions, mut closure, build_profile,
       compiler.x86_64_level, report_progress,
     ) {
       Ok(code) => own code
       Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
     }
-    let checked = match own closure.check(core_definitions, mut store, session, stored.fragments) {
+    let checked = match own closure.check(core_definitions, own stored.facts) {
       Ok(result) => own result
-      Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
+      Err(_) => return DatabaseTestsOutcome.TestStoreError(database.corrupt_row_error("Mismatched ownership facts"))
     }
     let constants = own run_evaluations.into_constants(core_definitions)
     var lowerer = backend.Lowerer.create(
-      core_definitions, checked.mir_table, checked.wrappers, constants, stored: own stored.fragments,
+      compiler.system, core_definitions, checked.mir_table, checked.wrappers, constants, stored: own stored.fragments,
     )
     let fresh_records = match backend.run_tests(
       mut lowerer,
-      fn(site) { resolve_position(file_table, site) },
+      fn(site) { Some(resolve_position(file_table, site)) },
       compiler,
       compiled_foreign,
       build_profile,
@@ -632,13 +599,22 @@ public fn Evaluations.load(
 ) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
+  var restored: Map[prover.Evaluation, evaluator.Evaluation] = [:]
   for row in mut store.list_clean_evaluations_for_ids(session.active_package_ids, owners)? {
-    if binary.decode[evaluation_pass.StoredEvaluations](row.blob) is Ok(stored) {
-      for entry in own stored.entries {
-        mut self.outcomes.insert(entry.evaluation, evaluator.Evaluation.Evaluated(own entry.value))
+    let Ok(stored) = binary.decode[evaluation_pass.StoredEvaluations](row.blob) else {
+      return Err(database.corrupt_row_error("Invalid stored evaluations for ${row.definition_id.stable_key().to_string()}"))
+    }
+    for entry in own stored.entries {
+      if evaluation_pass.locate_evaluation(entry.evaluation) != row.definition_id
+        || restored.contains(entry.evaluation)
+        || (entry.evaluation is Assertion(..) && !(entry.value is Bool(_)))
+      {
+        return Err(database.corrupt_row_error("Invalid evaluation entry for ${row.definition_id.stable_key().to_string()}"))
       }
+      mut restored.insert(entry.evaluation, evaluator.Evaluation.Evaluated(own entry.value))
     }
   }
+  for evaluation, result in own restored { mut self.outcomes.insert(evaluation, own result) }
   Ok(Unit)
 }
 
@@ -646,21 +622,15 @@ internal fn Evaluations.load_constants(
   mut self,
   store: mut database.Store,
   session: workspace.DatabaseSession,
-  mir_table: mir.MirTable,
-  definitions: List[identity.DefinitionId],
-  excluded: Set[identity.DefinitionId],
+  definitions: core.Program,
+  fresh: Set[identity.DefinitionId],
 ) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
   var owners: List[identity.DefinitionId] = []
-  for definition in definitions {
-    if mir_table.find_body_part(definition) is Some(Initializer(code))
-      && code.graph is Some(_)
-      && !self.outcomes.contains(prover.Evaluation.ConstantValue(definition))
-    {
-      if !excluded.contains(definition) {
-        mut owners.push(definition)
-      }
+  for id, constant in definitions.constants {
+    if constant.phase is Runtime && !fresh.contains(id) && !self.outcomes.contains(prover.Evaluation.ConstantValue(id)) {
+      mut owners.push(id)
     }
   }
   mut self.load(mut store, session, owners)
@@ -668,7 +638,7 @@ internal fn Evaluations.load_constants(
 
 public fn Evaluations.into_constants(
   own self,
-  definitions: program.Program,
+  definitions: core.Program,
 ) -> Map[identity.DefinitionId, backend.Constant] {
   var constants: Map[identity.DefinitionId, backend.Constant] = [:]
   for evaluation, outcome in own self.outcomes {
@@ -694,16 +664,15 @@ public fn Evaluations.into_constants(
 
 public fn Evaluations.list_pattern_spaces(
   self,
-  core_definitions: program.Program,
+  core_definitions: core.Program,
 ) -> Map[identity.DefinitionId, exhaustiveness.PatternSpace]
-  uses Panic
+  uses Panic, RunForever
 {
   var spaces: Map[identity.DefinitionId, exhaustiveness.PatternSpace] = [:]
   for evaluation, outcome in self.outcomes {
     if evaluation is ConstantValue(constant)
       && outcome is Evaluated(value)
-      && core_definitions.find_constant(constant) is Some(info)
-      && evaluation_pass.pattern_space(core_definitions, info.type, value) is Some(space)
+      && evaluation_pass.pattern_space(core_definitions, core_definitions.constants[constant].type, value) is Some(space)
     {
       mut spaces.insert(constant, own space)
     }
@@ -713,23 +682,62 @@ public fn Evaluations.list_pattern_spaces(
 
 public fn lower_bodies(
   definition_ids: List[identity.DefinitionId],
-  core_definitions: program.Program,
+  core_definitions: core.Program,
   mir_table: mut mir.MirTable,
 )
   uses Panic, RunForever
 {
   for id in definition_ids {
-    if mir_table.find_body_part(id) is None && core_definitions.is_declared(id) {
-      let definition = core_definitions.read_definition(id)
+    if mir_table.find_body_part(id) is None {
+      let definition = core_definitions.find(id).expect("missing Core definition for MIR lowering")
       mut mir_table.insert_body_part(id, builder.lower_definition(core_definitions, definition))
     }
   }
 }
 
+internal type Finding(
+  definition: identity.DefinitionId,
+  pass: workspace.Pass,
+  description: diagnostic.Description[front_diagnostics.Node],
+)
+
 public type RunTarget(entries: List[identity.DefinitionId], includes_tests: Bool)
 
+internal fn analyze(
+  core_definitions: core.Program,
+  unchecked_ids: List[identity.DefinitionId],
+  mir_table: mut mir.MirTable,
+  ownership_facts: mut Map[identity.DefinitionId, mir.OwnershipFacts],
+  evaluations: mut Evaluations,
+  report_progress: (fn(workspace.Progress) uses generic Granted),
+) -> (Set[identity.DefinitionId], List[Finding], Map[identity.DefinitionId, Set[identity.DefinitionId]])
+  uses Panic, RunForever, generic Granted
+{
+  let lowered_parts = ownership_pass.lower_graph_checked(
+    core_definitions,
+    unchecked_ids,
+    report_progress: report_progress,
+  )
+  report_progress(workspace.Progress.StageEnded)
+  var failed, reported = ownership_pass.check_ownership(
+    core_definitions,
+    lowered_parts,
+    mut ownership_facts,
+    report_progress: report_progress,
+  )
+  for lowered in own lowered_parts {
+    mut mir_table.insert_body_part(lowered.definition, own lowered.part)
+  }
+  report_progress(workspace.Progress.StageEnded)
+  let evaluation_dependencies, evaluation_diagnostics = evaluation_pass.evaluate_and_check_patterns(
+    core_definitions, mut mir_table, unchecked_ids, mut evaluations, mut failed, report_progress,
+  )
+  mut reported.append(own evaluation_diagnostics)
+  (own failed, own reported, own evaluation_dependencies)
+}
+
 public fn lower_and_check(
-  core_definitions: mut program.Program,
+  core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
   proves: Bool,
   run: Option[RunTarget],
@@ -739,31 +747,23 @@ public fn lower_and_check(
 ) -> Result[Lowered, sqlite.Error]
   uses Panic, RunForever, generic Granted
 {
-  var roots: List[identity.DefinitionId] = if proves { proof_database.list_prover_roots() } else { [] }
+  var optional = if proves { list_prover_roots() } else { [] }
   if run is Some(target) {
-    mut roots.append(codegen_database.load_analysis_roots(
-      mut store, session, mut core_definitions, target.entries, target.includes_tests,
-    )?)
+    mut optional.append(lowering.list_standard_definitions(target.includes_tests))
   }
-  mut roots.append_items(workspace.synthesized_definitions)
+  var roots = mut store.declared_ids(session.active_package_ids, optional)?
+  if run is Some(target) { mut roots.append_items(target.entries) }
   let work = mut store.pending_analysis(session.active_package_ids, session.checked_package_ids, roots)?
-  var unchecked_ids = own work.checked
+  var unchecked = own work.checked
   if !work.external.is_empty() {
     mut roots.append(own work.roots)
-    mut roots.append_items(unchecked_ids)
+    mut roots.append_items(unchecked)
     let reachable = mut store.list_declaration_closure(roots, session.active_package_ids, includes_body_edges: true)?
-    for id in reachable {
-      if work.external.contains(id) { mut unchecked_ids.push(id) }
+    for key in reachable {
+      if work.external.contains(key) { mut unchecked.push(key) }
     }
   }
-  if !unchecked_ids.is_empty() {
-    var expanded: Set[identity.DefinitionId] = []
-    workspace.load_reachable_definitions(
-      mut store, session, mut core_definitions,
-      mut expanded, seeds: unchecked_ids,
-    )?
-    workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, unchecked_ids)?
-  }
+  let unchecked_ids = own unchecked
   var mir_table = mir.MirTable.default()
   var ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts] = Map.with_capacity(unchecked_ids.length())
 
@@ -775,7 +775,14 @@ public fn lower_and_check(
     return Ok(Lowered(own mir_table, own ownership_facts, status: Ok(Unit), evaluations: Evaluations.empty()))
   }
 
-  let instantiations = instantiation_database.load_instantiations(mut store, session, mut core_definitions, unchecked_ids)?
+  let analysis_roots = mut store.declared_ids(session.active_package_ids, list_analysis_roots())?
+  var required = copy unchecked_ids
+  mut required.append(own analysis_roots)
+  let _ = prepare_inputs(mut store, session, mut core_definitions, required, compiled: [])?
+  workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, unchecked_ids)?
+
+  let instantiations = instantiation_database.collect_instantiations(core_definitions, unchecked_ids)
+    .map_error(fn(id) { database.corrupt_row_error("Missing instantiation input ${id.stable_key().to_string()}") })?
   if instantiation_database.check_instantiation_cycles(
     mut store, session, mut core_definitions, mut file_table,
     instantiations, report_progress,
@@ -783,31 +790,11 @@ public fn lower_and_check(
     return Ok(Lowered(own mir_table, own ownership_facts, status: Err(own diagnostics), evaluations: Evaluations.empty()))
   }
 
-  let lowered_parts = ownership_pass.lower_graph_checked(
-    core_definitions,
-    unchecked_ids,
-    report_progress: report_progress,
-  )
-  report_progress(workspace.Progress.StageEnded)
-  var failed, reported = ownership_pass.check_ownership(
-    core_definitions,
-    file_table,
-    lowered_parts,
-    mut ownership_facts,
-    report_progress: report_progress,
-  )
-  for lowered in own lowered_parts {
-    mut mir_table.insert_body_part(lowered.definition, own lowered.part)
-  }
-  report_progress(workspace.Progress.StageEnded)
-
   var evaluations = Evaluations.empty()
-  let evaluation_dependencies, evaluation_diagnostics = evaluation_pass.evaluate_and_check_patterns(
-    mut file_table, mut core_definitions,
-    mut mir_table, unchecked_ids,
-    mut store, session, mut evaluations,
-    mut failed, report_progress,
-  )?
+  mut evaluations.load_constants(mut store, session, core_definitions, Set.from_elements(copy unchecked_ids))?
+  let failed, reported, evaluation_dependencies = analyze(
+    core_definitions, unchecked_ids, mut mir_table, mut ownership_facts, mut evaluations, report_progress,
+  )
   mir_database.persist_analysis(
     mut store,
     session,
@@ -823,14 +810,13 @@ public fn lower_and_check(
   let status: Result[Unit, List[workspace.Reported]] = if failed.is_empty() {
     Ok(Unit)
   } else {
-    mut reported.append(own evaluation_diagnostics)
-    Err(own reported)
+    Err(reported.map(fn(item) { workspace.render_report(file_table, item.definition, item.description, item.pass) }))
   }
   Ok(Lowered(own mir_table, own ownership_facts, own status, own evaluations))
 }
 
 public fn expand_instance(
-  core_definitions: program.Program,
+  core_definitions: core.Program,
   mir_table: mut mir.MirTable,
   instance: specialization.Instance,
 )
@@ -842,49 +828,58 @@ public fn expand_instance(
   mut mir_table.instances.insert(copy instance, mir.ExpandedBody(own graph, own dependencies))
 }
 
-public fn load_mir_closure(
-  core_definitions: mut program.Program,
+internal fn expand_instances(
+  definitions: core.Program,
   mir_table: mut mir.MirTable,
-  store: mut database.Store,
-  session: workspace.DatabaseSession,
   seeds: List[specialization.Instance],
-  seen_closure: mut Set[specialization.Instance],
-  expanded_definitions: mut Set[identity.DefinitionId],
+  seen: mut Set[specialization.Instance],
+  known: Set[specialization.Instance],
   for_evaluation: Bool,
-) -> Result[List[identity.DefinitionId], sqlite.Error]
+) -> List[identity.DefinitionId]
   uses Panic, RunForever
 {
-  var signatures: List[identity.DefinitionId] = []
+  var bodies: List[identity.DefinitionId] = []
   var frontier = copy seeds
-  var position_targets: List[identity.DefinitionId] = []
+  var requested = true
   while !frontier.is_empty() {
     var instances: List[specialization.Instance] = []
-    var wave_ids: List[identity.DefinitionId] = []
     for reached in own frontier {
-      let instance = if for_evaluation { own reached } else {
-        specialization.canonicalize(core_definitions, reached)
-      }
-      if mut seen_closure.insert_new(copy instance) {
-        mut wave_ids.push(instance.definition)
+      let instance = if for_evaluation { own reached } else { specialization.canonicalize(definitions, reached) }
+      if (requested || !known.contains(instance)) && mut seen.insert_new(copy instance) {
+        mut bodies.push(instance.definition)
         mut instances.push(own instance)
       }
     }
-    mut wave_ids.sort_unique()
-    workspace.load_reachable_definitions(
-      mut store, session, mut core_definitions,
-      mut expanded_definitions, seeds: wave_ids,
-    )?
-    mut position_targets.append_items(wave_ids)
-    frontier = mir_database.lower_instances(
-      core_definitions, mut mir_table, instances, for_evaluation, mut signatures,
-    )
+    requested = false
+    frontier = lower_instances(definitions, mut mir_table, instances, for_evaluation)
   }
-  if !for_evaluation && !signatures.is_empty() {
-    mut signatures.sort_unique()
-    workspace.load_missing_definitions(mut store, session, signatures, mut core_definitions)?
+  mut bodies.sort_unique()
+  own bodies
+}
+
+fn lower_instances(
+  core_definitions: core.Program,
+  mir_table: mut mir.MirTable,
+  instances: List[specialization.Instance],
+  for_evaluation: Bool,
+) -> List[specialization.Instance]
+  uses Panic, RunForever
+{
+  var bodies = instances.map(fn(instance) { instance.definition })
+  if !for_evaluation {
+    mut bodies.retain(fn(id) { !(id is Constant(_)) })
   }
-  mut position_targets.sort_unique()
-  Ok(own position_targets)
+  mut bodies.sort_unique()
+  lower_bodies(bodies, core_definitions, mut mir_table)
+  var references: List[specialization.Instance] = []
+  for instance in instances {
+    if !for_evaluation && instance.definition is Constant(_) { continue }
+    expand_instance(core_definitions, mut mir_table, instance)
+    mut references.append(callee.list_graph_references(
+      core_definitions, mir_table, instance, includes_evaluated_asserts: for_evaluation,
+    ))
+  }
+  own references
 }
 
 public type Lowered(
@@ -920,12 +915,92 @@ public fn resolve_position(
   )
 }
 
+internal fn proof_obligations(
+  core_definitions: core.Program,
+  root_ids: List[identity.DefinitionId],
+) -> Result[(prover.Closure, List[prover.Evaluation]), identity.DefinitionId]
+  uses Panic, RunForever
+{
+  let proof_roots = prover_pass.list_proof_roots(core_definitions, root_ids)
+  let closure = prover.build_closure(core_definitions, proof_roots)?
+  let evaluations = closure.nodes().flat_map(fn(definition_id) {
+    evaluation_pass.list_owned_evaluations(core_definitions, definition_id)
+  })
+  Ok((own closure, own evaluations))
+}
+
+internal fn evaluate_proofs(
+  core_definitions: core.Program,
+  mir_table: mut mir.MirTable,
+  ownership_facts: own Map[identity.DefinitionId, mir.OwnershipFacts],
+  checked_evaluations: mut Evaluations,
+  closure: own prover.Closure,
+  evaluations: own List[prover.Evaluation],
+) -> ProofClosure
+  uses Panic, RunForever
+{
+  let _ = evaluation_pass.evaluate_batch(
+    core_definitions, mut mir_table, evaluations, mut checked_evaluations, report_progress: fn(_) {},
+  )
+  var runs: Map[prover.Evaluation, prover.EvaluationRun] = Map.with_capacity(evaluations.length())
+  for evaluation in evaluations {
+    if evaluation_pass.make_evaluation_run(core_definitions, evaluation, checked_evaluations.outcomes[evaluation]) is Some(run) {
+      mut runs.insert(copy evaluation, own run)
+    }
+  }
+  ProofClosure(
+    own closure,
+    own ownership_facts,
+    own evaluations,
+    own runs,
+  )
+}
+
+fn prepare_proofs(
+  core_definitions: mut core.Program,
+  file_table: mut locations.SourceMap,
+  mir_table: mut mir.MirTable,
+  ownership_facts: own Map[identity.DefinitionId, mir.OwnershipFacts],
+  checked_evaluations: mut Evaluations,
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  root_ids: List[identity.DefinitionId],
+  report_progress: (fn(workspace.Progress) uses generic Granted),
+) -> Result[ProofClosure, sqlite.Error]
+  uses Panic, RunForever, generic Granted
+{
+  var working_ownership_facts = own ownership_facts
+
+  report_progress(workspace.Progress.Activity(text: "loading proof dependencies"))
+  let standard = mut store.declared_ids(session.active_package_ids, list_prover_roots())?
+  var seeds = copy root_ids
+  mut seeds.append(own standard)
+  let _ = prepare_inputs(mut store, session, mut core_definitions, seeds, compiled: [])?
+  report_progress(workspace.Progress.Activity(text: "building proof graph"))
+  let closure, evaluations = proof_obligations(core_definitions, root_ids)
+    .map_error(fn(id) { database.corrupt_row_error("Missing proof input ${id.stable_key().to_string()}") })?
+  let targets = closure.proof_targets(root_ids)
+  report_progress(workspace.Progress.Activity(text: "preparing proof bodies"))
+  lower_bodies(targets, core_definitions, mut mir_table)
+  load_ownership_facts(mut store, session.active_package_ids, targets, mut working_ownership_facts)?
+  report_progress(workspace.Progress.Activity(text: "loading proof sources"))
+  workspace.load_diagnostic_sources(mut store, session, mut file_table, core_definitions, closure.nodes())?
+  report_progress(workspace.Progress.Activity(text: "preparing proof evaluations"))
+  let owners: List[identity.DefinitionId] = evaluations.filter_map(fn(item) {
+    if checked_evaluations.outcomes.contains(item) { None } else { Some(evaluation_pass.locate_evaluation(item)) }
+  })
+  mut checked_evaluations.load(mut store, session, owners)?
+  Ok(evaluate_proofs(
+    core_definitions, mut mir_table, own working_ownership_facts, mut checked_evaluations, own closure, own evaluations,
+  ))
+}
+
 public type ProofFailure =
   | Solver(message: String)
   | Store(error: sqlite.Error)
 
 public fn prove(
-  core_definitions: mut program.Program,
+  core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
   mir_table: mut mir.MirTable,
   ownership_facts: own Map[identity.DefinitionId, mir.OwnershipFacts],
@@ -933,7 +1008,7 @@ public fn prove(
   store: mut database.Store,
   session: workspace.DatabaseSession,
   needs_reliance: Bool,
-  includes: fn(program.Program, identity.DefinitionId) -> Bool,
+  includes: fn(core.Program, identity.DefinitionId) -> Bool,
   report_progress: (fn(workspace.Progress) uses generic Granted),
 ) -> Result[Proved, ProofFailure]
   uses solver.SolveProof, Panic, RunForever, Tasks, generic Granted
@@ -952,9 +1027,7 @@ public fn prove(
     Err(error) => return Err(ProofFailure.Store(own error))
   }
 
-  if workspace.load_root_definitions(mut store, session, unproved_ids, mut core_definitions) is Err(error) {
-    return Err(ProofFailure.Store(own error))
-  }
+  workspace.load_required(mut store, session, mut core_definitions, unproved_ids).map_error(fn(error) { ProofFailure.Store(own error) })?
   mut unproved_ids.retain(fn(id) { includes(core_definitions, id) })
   if unproved_ids.is_empty() {
     report_progress(workspace.Progress.Step(activity: "proving", completed: 0, total: 0, stored: None))
@@ -962,7 +1035,7 @@ public fn prove(
     return Ok(Proved(status: Ok(Unit), own proof_graph))
   }
 
-  let proof_closure = match proof_database.prepare_proof_closure_in_database(
+  let proof_closure = match prepare_proofs(
     mut core_definitions,
     mut file_table,
     mut mir_table,
@@ -983,36 +1056,8 @@ public fn prove(
     definition_ids: unproved_ids,
     report_progress: report_progress,
   )
-  let inputs = analysis.comparison_peers()
-  var required: Set[identity.DefinitionId] = Set.with_capacity(inputs.length())
-  for id in inputs {
-    mut required.insert(id)
-  }
-  for id in unproved_ids {
-    mut required.remove(id)
-  }
-  var peers: List[database.PackageDeclaration] = []
-  for definition_id in required {
-    if session.find_declaration_package_id(core_definitions, definition_id) is Some(package_id)
-      && session.checked_package_ids.contains(package_id)
-    {
-      mut peers.push(database.PackageDeclaration(package_id, definition_id))
-    }
-  }
-  var stored_comparisons: Map[identity.DefinitionId, prover.Comparisons] = [:]
-  let comparisons = match mut store.list_comparisons(peers) {
-    Ok(rows) => own rows
-    Err(error) => return Err(ProofFailure.Store(own error))
-  }
-  for entry in comparisons {
-    let Some(decoded) = prover.Comparisons.decode(entry.blob) else {
-      return Err(ProofFailure.Store(database.corrupt_row_error("Invalid termination comparisons")))
-    }
-    mut stored_comparisons.insert(entry.definition_id, own decoded)
-  }
   let output = prover_pass.run_prover_pass(
     own analysis, file_table,
-    stored_comparisons: own stored_comparisons,
     proof_graph: mut proof_graph,
     needs_reliance: needs_reliance,
     report_progress: report_progress,
@@ -1040,15 +1085,16 @@ public fn load_ownership_facts(
 ) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
-  for record in mut store.list_ownership_facts(package_ids, definition_ids)? {
+  let required = definition_ids.filter(fn(id) { !ownership_facts.contains(id) })
+  for record in mut store.list_ownership_facts(package_ids, required)? {
     let Ok(facts) = binary.decode[mir.OwnershipFacts](record.blob) else {
-      return Err(database.corrupt_row_error("Invalid stored ownership facts for ${record.definition_id.to_string()}"))
+      return Err(database.corrupt_row_error("Invalid stored ownership facts for ${record.definition_id.stable_key().to_string()}"))
     }
     mut ownership_facts.insert(record.definition_id, own facts)
   }
   for definition_id in definition_ids {
     if !ownership_facts.contains(definition_id) {
-      return Err(database.corrupt_row_error("Missing ownership facts for ${definition_id.to_string()}"))
+      return Err(database.corrupt_row_error("Missing ownership facts for ${definition_id.stable_key().to_string()}"))
     }
   }
   Ok(Unit)

@@ -1,20 +1,28 @@
 use core
-use core.core_walk
 use core.identity
-use core.program
 use core.types
 use prover.call_edges
 use prover.encoding
 use prover.logic
 use prover.lowering
 use prover.lowering.analysis
+use prover.lowering.contracts
 use prover.lowering.formula
 use prover.lowering.spec
 use prover.lowering.store
 use prover.lowering.symbols as symbols_module
 use prover.lowering.terms
+use prover.quantification
 use support.path
 use type_properties
+
+fn declares_invariants(
+  model: lowering.ProgramModel,
+  resolved: types.Type,
+) -> Bool {
+  encoding.find_type_declaration(model.core_definitions, resolved) is Some(declared)
+    && !quantification.invariants(declared.clauses).is_empty()
+}
 
 internal fn has_direct_type_invariants(
   model: lowering.ProgramModel,
@@ -24,25 +32,20 @@ internal fn has_direct_type_invariants(
   uses Panic
 {
   let is_hidden = encoding.is_hidden_type(current: scope.home, core_definitions: model.core_definitions, value_type: resolved)
-  if !is_hidden && resolved is Declared(definition, ..) | VariantUnion(definition, ..) {
-    if model.core_definitions.find_type(definition) is Some(declared) {
-      return !declared.clauses.invariants.is_empty()
-    }
-  }
-  false
+  !is_hidden && declares_invariants(model, resolved)
 }
 
 fn is_hidden_from(
-  declaration_table: program.Program,
+  declaration_table: core.Program,
   current: path.ModulePath,
   definition: identity.DefinitionId,
-) -> Bool {
-  let Some(declaration) = declaration_table.find_declaration(definition) else {
-    return false
-  }
-  match declaration.visibility {
-    Private => declaration.module_path != current
-    Internal => current.package != declaration.module_path.package
+) -> Bool
+  uses Panic
+{
+  let declaration = declaration_table.require(definition).expect("Missing invariant dependency")
+  match declaration.visibility() {
+    Private => declaration.path().module() != current
+    Internal => current.package != declaration.path().module().package
     Public | PublicOpaque => false
   }
 }
@@ -56,15 +59,16 @@ internal fn names_hidden_definition(
 {
   for site in call_edges.list_expression_edge_sites(clause) {
     match site {
-      CallSite(callee, ..) => for target in call_edges.call_targets(model.core_definitions, callee.target) {
+      CallSite(callee, ..) => for target in call_edges.call_targets(model.core_definitions, callee) {
         if is_hidden_from(model.core_definitions, current, target) { return true }
       }
+      Structural(..) | Checked(..) => if call_edges.list_site_dependencies(model.core_definitions, site).any(fn(edge) { is_hidden_from(model.core_definitions, current, edge.definition) }) { return true }
       FunctionValueSite(function, ..) => {
         if is_hidden_from(model.core_definitions, current, function) { return true }
       }
       ProvideSite(implementations, ..) => for implementation in implementations {
         for provided in implementation.provides {
-          if is_hidden_from(model.core_definitions, current, provided.impl) { return true }
+          if is_hidden_from(model.core_definitions, current, provided.implementation) { return true }
         }
       }
     }
@@ -130,7 +134,7 @@ internal fn has_validity_predicate(
   uses Panic, RunForever
 {
   let resolved = types.substitute_erased(scope.substitution, value_type)
-  if encoding.find_bounds(resolved) is Some(_) || resolved is VariantUnion(..) {
+  if encoding.find_bounds(resolved) is Some(_) || resolved is Variants(..) {
     return false
   }
   var visited: Set[types.Type] = Set.with_capacity(4)
@@ -140,8 +144,8 @@ internal fn has_validity_predicate(
     mut visited,
     holds: fn(part: types.Type) {
       part is Never
-        || part is VariantUnion(..)
-        || has_direct_type_invariants(model, scope, resolved: part)
+        || part is Variants(..)
+        || declares_invariants(model, resolved: part)
         || encoding.find_bounds(part) is Some(_)
     },
     value_type: resolved,
@@ -171,7 +175,7 @@ internal fn variant_membership(
   uses Panic
 {
   let hidden = encoding.is_hidden_type(current: scope.home, core_definitions: model.core_definitions, value_type: source)
-  let VariantUnion(variants, ..) = copy types.strip_view(target) else { Panic.crash("expected a variant union") }
+  let Variants(indices: variants, ..) = copy types.strip_view(target) else { Panic.crash("expected a variant union") }
   var membership = logic.false_term()
   for member in variants {
     let test = encoding.test_variant(mut arena, source, member, term, hidden)
@@ -193,7 +197,8 @@ internal fn valid_or_range_term(
   if resolved is Never {
     return Some(logic.false_term())
   }
-  if types.find_union_sum(resolved) is Some(parent) {
+  if resolved is Variants(..) {
+    let parent = resolved.widen()
     let membership = variant_membership(mut symbols.arena, model, scope, parent, resolved, term)
     let valid = valid_or_range_term(mut symbols, model, scope, parent, term).unwrap_or(logic.true_term())
     return Some(logic.and(mut symbols.arena, valid, membership))
@@ -223,20 +228,22 @@ internal fn denote_direct_invariants(
   var formulas: List[formula.Formula] = []
   var has_hidden_clause = false
   let is_hidden = encoding.is_hidden_type(current: scope.home, core_definitions: model.core_definitions, value_type: resolved)
-  if !is_hidden && resolved is Declared(definition, arguments) | VariantUnion(definition, arguments, ..) {
-    if model.core_definitions.find_type(definition) is Some(declared) && !declared.clauses.invariants.is_empty() {
+  if !is_hidden && resolved is Named((definition, arguments)) | Variants(applied: (definition, arguments), ..)
+    && encoding.find_type_declaration(model.core_definitions, resolved) is Some(declared)
+  {
+    if declared.clauses is Checked(receiver, ..) {
       let current_module = model.home_module(scope.home)
       let type_scope = analysis.TypeScope(
         home: scope.home,
         source: definition,
-        substitution: types.make_type_substitution(declared.generics, arguments),
+        substitution: quantification.instantiate(declared.generics, arguments),
         bounds: type_properties.Bounds.close(declared.generics),
       )
       var self_valuation = store.Valuation.empty()
-      mut self_valuation.bind_local(core.Local.SelfLocal, value_type: copy resolved, term: term)
+      mut self_valuation.bind_local(receiver.id, value_type: copy resolved, term: term)
       let type_env = spec.SpecEnv.at(scope: type_scope, valuation: self_valuation)
-      for requirement in declared.clauses.invariants {
-        if !core_walk.list_expression_todo_origins(requirement).is_empty() {
+      for requirement in quantification.invariants(declared.clauses) {
+        if !contracts.list_expression_todo_origins(requirement).is_empty() {
           continue
         }
         if names_hidden_definition(model, current_module, requirement) {

@@ -1,3 +1,4 @@
+use codegen.abi
 use codegen.c_compiler
 use codegen.emit_c
 use codegen.foreign_code
@@ -8,9 +9,9 @@ use codegen.memory_layout
 use codegen.monomorphic
 use codegen.optimization
 use codegen.startup
+use core
 use core.constant_value
 use core.identity
-use core.program
 use mir.mir
 use standard.binary
 use standard.collections
@@ -24,8 +25,8 @@ use standard.tasks
 use support.format
 use support.language
 use support.path
+use support.platform
 use support.profile
-use type_properties
 
 type Start =
   | ProgramStart(entry: String)
@@ -84,7 +85,8 @@ public type Lowerer(
   invariant reused_count <= lowered_items.length()
 
 public fn Lowerer.create(
-  core_definitions: view program.Program,
+  system: platform.System,
+  core_definitions: view core.Program,
   mir_table: view mir.CheckedTable,
   wrappers: view optimization.Wrappers,
   constants: view Map[identity.DefinitionId, Constant],
@@ -94,6 +96,7 @@ public fn Lowerer.create(
   let lowering_context = lowering.LoweringContext(
     core_definitions,
     mir_table,
+    dispatch: abi.Dispatch.create(core_definitions),
   )
   Lowerer(
     lowering_context: own lowering_context,
@@ -115,6 +118,32 @@ fn compare_unshippable(left: Unshippable, right: Unshippable) -> Ordering {
 
 fn same_unshippable_location(left: Unshippable, right: Unshippable) -> Bool {
   left.file == right.file && left.line == right.line && left.column == right.column
+}
+
+fn render_fragment(
+  context: lowering.LoweringContext,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  wrappers: optimization.Wrappers,
+  constants: Map[identity.DefinitionId, Constant],
+  item: lowered.Item,
+  report_progress: (fn(Progress) uses generic Granted),
+) -> Result[emit_c.Fragment, String]
+  uses Panic, RunForever, generic Granted
+{
+  let definition = match item {
+    Constant(constant) => match constants[constant] {
+      Evaluated(value) => lowering.lower_evaluated_constant(context, mut layout_env, constant, value)
+      Todo(message, site) => lowering.lower_todo_constant(mut layout_env, constant, message, site)
+      Failed(reason) => return Err("failed to evaluate constant `${context.core_definitions.show(constant)}`: ${reason}")
+    }
+    _ => lowering.lower_with_context(context, mut layout_env, item)
+  }
+  report_progress(Progress.Generating(Phase.Optimizing))
+  let optimized = optimization.optimize(mut layout_env, own definition, wrappers)
+  report_progress(Progress.Generating(Phase.Emitting))
+  let fragment = emit_c.render_definition(context.core_definitions, mut layout_env, optimized)
+  report_progress(Progress.Generating(Phase.Lowering))
+  Ok(own fragment)
 }
 
 fn Lowerer.ensure_lowered(
@@ -139,28 +168,11 @@ fn Lowerer.ensure_lowered(
       monomorphic.compute_shape(context.core_definitions, shape_type)
     },
   )
-  let lowering_result: Result[lowered.Definition, String] = match item {
-    Constant(constant) => match self.constants[constant] {
-      Evaluated(value) => Ok(lowering.lower_evaluated_constant(context, mut layout_env, constant, value))
-      Todo(message, site) => Ok(lowering.lower_todo_constant(mut layout_env, constant, message, site))
-      Failed(reason) => Err("failed to evaluate constant `${context.core_definitions.show(constant)}`: ${reason}")
-    }
-    _ => Ok(lowering.lower_with_context(context, mut layout_env, item))
-  }
-  let linkage: Result[Unit, String] = match own lowering_result {
-    Err(message) => Err(own message)
-    Ok(definition) => {
-      report_progress(Progress.Generating(Phase.Optimizing))
-      let optimized = optimization.optimize(mut layout_env, own definition, self.wrappers)
-      report_progress(Progress.Generating(Phase.Emitting))
-      let fragment = emit_c.render_definition(context.core_definitions, mut layout_env, optimized)
-      report_progress(Progress.Generating(Phase.Lowering))
-      mut self.lowered_items.insert(copy item, own fragment)
-      Ok(Unit)
-    }
-  }
+  let result = render_fragment(context, mut layout_env, self.wrappers, self.constants, item, report_progress)
   self.layout_cache = own layout_env.into_cache()
-  own linkage
+  let fragment = (own result)?
+  mut self.lowered_items.insert(copy item, own fragment)
+  Ok(Unit)
 }
 
 fn Lowerer.link(
@@ -218,11 +230,11 @@ fn find_item_owner(item: lowered.Item) -> Option[identity.DefinitionId] {
     Generated(Adapter(function, ..)) => Some(function)
     Generated(ProgramMain(entry)) => Some(entry)
     Generated(TestMain(test)) => Some(test)
-    Generated(TestGroup(providers)) => providers.first()
+    Generated(TestGroup(providers)) => Some(providers[0])
   }
 }
 
-fn unit_batch_group(declaration_table: program.Program, item: lowered.Item) -> String
+fn unit_batch_group(declaration_table: core.Program, item: lowered.Item) -> String
   uses Panic
 {
   match find_item_owner(item) {
@@ -232,8 +244,9 @@ fn unit_batch_group(declaration_table: program.Program, item: lowered.Item) -> S
 }
 
 fn render_unit_batches(
-  core_definitions: program.Program,
-  resolve_position: (fn(lowered.Site) -> lowered.Position uses Panic),
+  core_definitions: core.Program,
+  resolve_position: (fn(lowered.Site) -> Option[lowered.Position] uses Panic),
+  system: platform.System,
   build_profile: profile.Profile,
   site_table: emit_c.SiteTable,
   plan: BatchPlan,
@@ -353,7 +366,7 @@ fn select_reached_units(foreign_units: List[foreign_code.ForeignUnit], fragments
 
 fn build_executable(
   lowerer: Lowerer,
-  resolve_position: (fn(lowered.Site) -> lowered.Position uses Panic),
+  resolve_position: (fn(lowered.Site) -> Option[lowered.Position] uses Panic),
   compiler: c_compiler.Compiler,
   foreign_units: List[foreign_code.ForeignUnit],
   build_profile: profile.Profile,
@@ -379,13 +392,14 @@ fn build_executable(
 
   let site_table = emit_c.index_sites(declaration_table, build_profile, plan.fragments)
   let sites_source = emit_c.render_sites_file(
-    site_table,
+    declaration_table, site_table,
     resolve_position: resolve_position,
   )
 
   let batch_jobs = render_unit_batches(
     lowerer.lowering_context.core_definitions,
     resolve_position,
+    compiler.system,
     build_profile,
     site_table,
     plan,
@@ -476,7 +490,7 @@ fn build_executable(
 
 fn build_test_program(
   lowerer: mut Lowerer,
-  resolve_position: (fn(lowered.Site) -> lowered.Position uses Panic),
+  resolve_position: (fn(lowered.Site) -> Option[lowered.Position] uses Panic),
   compiler: c_compiler.Compiler,
   foreign_units: List[foreign_code.ForeignUnit],
   build_profile: profile.Profile,
@@ -491,14 +505,13 @@ fn build_test_program(
   var all_roots: List[lowered.Item] = List.with_capacity(tests.length() + 2)
   mut all_roots.push(copy runner_item)
   var entries: List[startup.TestEntry] = List.with_capacity(tests.length())
-  var group_ids: Map[List[identity.DefinitionId], UInt64] = Map.with_capacity(4)
+  var group_ids: Map[List[identity.DefinitionId.TestProvider], UInt64] = Map.with_capacity(4)
   var group_entries: List[String] = []
   let declaration_table = lowerer.lowering_context.core_definitions
   for test_definition in tests {
     let root = lowering.make_test_root(test_definition)
     mut all_roots.push(copy root)
-    let providers = lowerer.lowering_context.core_definitions.list_test_providers(test_definition,
-    )
+    let providers = abi.test_providers(declaration_table, test_definition)
     let group_id: UInt64 = if providers.is_empty() {
       0
     } else {
@@ -555,7 +568,7 @@ public fn Lowerer.link_program(
 
 public fn build_program(
   lowerer: Lowerer,
-  resolve_position: (fn(lowered.Site) -> lowered.Position uses Panic),
+  resolve_position: (fn(lowered.Site) -> Option[lowered.Position] uses Panic),
   compiler: c_compiler.Compiler,
   foreign_units: List[foreign_code.ForeignUnit],
   build_profile: profile.Profile,
@@ -603,7 +616,7 @@ public fn Lowerer.lowered_entries(self) -> view Map[lowered.Item, emit_c.Fragmen
 
 public fn build_tests_binary(
   lowerer: mut Lowerer,
-  resolve_position: (fn(lowered.Site) -> lowered.Position uses Panic),
+  resolve_position: (fn(lowered.Site) -> Option[lowered.Position] uses Panic),
   compiler: c_compiler.Compiler,
   foreign_units: List[foreign_code.ForeignUnit],
   build_profile: profile.Profile,
@@ -629,7 +642,7 @@ public fn build_tests_binary(
 
 public fn run_tests(
   lowerer: mut Lowerer,
-  resolve_position: (fn(lowered.Site) -> lowered.Position uses Panic),
+  resolve_position: (fn(lowered.Site) -> Option[lowered.Position] uses Panic),
   compiler: c_compiler.Compiler,
   foreign_units: List[foreign_code.ForeignUnit],
   build_profile: profile.Profile,
@@ -971,7 +984,7 @@ type BatchPlan(
 )
 
 internal fn plan_batches(
-  declaration_table: program.Program,
+  declaration_table: core.Program,
   units: own List[emit_c.Fragment],
   roots: List[lowered.Item],
   build_profile: profile.Profile,

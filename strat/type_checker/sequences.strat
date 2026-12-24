@@ -1,0 +1,547 @@
+use core
+use core.identity
+use core.types
+use standard.math
+use standard_library.intrinsic
+use standard_library.well_known
+use support.language
+use support.source
+use syntax
+use type_checker
+use type_checker.generics
+use type_checker.inference_diagnostics as inference
+use type_checker.interface_diagnostics as interface
+use type_checker.integers
+use type_checker.literals
+use type_checker.methods
+use type_checker.records
+use type_checker.refinements
+use type_properties
+
+fn element_type(subject: view types.Type) -> Option[view types.Type]
+  views subject
+{
+  if types.strip_wrappers(subject) is Named(applied)
+    && identity.find_well_known_item(applied.definition.key) is Some(Sequence | FiniteSet)
+  {
+    return applied.arguments.first()
+  }
+  type_properties.find_sequence_element(subject)
+}
+
+internal fn array_type(
+  available: view records.Records,
+  scope: type_checker.Scope,
+  items: List[syntax.BracketItem],
+  origin: source.NodeId,
+) -> Result[types.Type.Array, type_checker.Failure]
+  uses Panic
+{
+  if items.length() != 2 {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.TypeArgumentCount(
+      origin, expected: 2, supplied: items.length(),
+    )]))
+  }
+  let element = type_checker.type_argument(available, scope, items[0])?
+  let length = match items[1] {
+    Item((syntax: Integer(written), id, ..)) => integers.literal(written, id)?
+    Item((syntax: ValueName(name) | Member(name, ..), ..)) => available.counts.named(scope.resolved, name)?
+    Item((id, ..)) | ItemType((id, ..)) =>
+      return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.TypeForValueArgument(origin: id)]))
+  }
+  Ok(types.Type.Array(own element, length))
+}
+
+internal fn filled_arguments(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  written: Option[List[syntax.BracketItem]],
+  origin: source.NodeId,
+  expected: Option[view types.Type],
+  body: mut type_checker.Body,
+) -> Result[List[types.Type], type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  if written is Some(items) {
+    let array = array_type(callees.records(cache), scope, items, origin)?
+    let element = copy array.element
+    return Ok([own array, own element])
+  }
+  let Some(type) = expected else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.TypesUndetermined(origin)]))
+  }
+  let base = refinements.underlying(callees, mut cache, types.strip_wrappers(type), origin, mut body)?
+  let Array(element, ..) = base else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.TypesUndetermined(origin)]))
+  }
+  Ok([copy base, copy element])
+}
+
+internal fn list_type(element: own types.Type) -> types.Type {
+  let definition = identity.DefinitionId.Type(identity.make_well_known_key(well_known.Item.List))
+  types.Type.Named(types.AppliedType(definition, arguments: [own element]))
+}
+
+fn constructor(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  target: types.Type,
+  name: String,
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[(core.SelectedMethod, types.Type, types.Type), type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let Some((method, inputs, result)) = methods.select(
+    callees, mut cache, scope, target, name, None, [language.Mode.Own], origin, mut body,
+  )? else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.NoMethod(
+      origin, type_value: copy target, name: copy name,
+    )]))
+  }
+  type_checker.check_type(core.Origin.Written(node: origin), result, target)?
+  Ok((own method, copy inputs[0], own result))
+}
+
+fn construct(
+  method: own core.SelectedMethod,
+  input: types.Type,
+  output: own types.Type,
+  elements: own core.Expression,
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic
+{
+  type_checker.check_type(elements.origin, elements.type, input)?
+  let site = core.Origin.Desugared(construct: origin, reason: core.Desugaring.Rewrite)
+  Ok(core.Expression(
+    node: mut body.fresh_node(), origin: site, type: own output,
+    kind: core.ExpressionKind.Call(methods.call(own method, [own elements])),
+  ))
+}
+
+internal fn into_list(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  receiver: own core.Expression,
+  mode: language.Mode,
+  name: syntax.Node[syntax.Name],
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  if mode is Mut {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.WrongReceiver(
+      origin: name.id, name: copy name.syntax.text, wanted: mode, expected: Some(language.Mode.Own),
+    )]))
+  }
+  let value = if mode is Own {
+    type_checker.explicit_argument(callees.records(cache), scope.bounds, mut body.locals, mode, own receiver, origin)?
+  } else { own receiver }
+  let array = copy types.strip_wrappers(value.type)
+  let Array(element, ..) = array else { return Err(type_checker.Failure.MissingInput) }
+  let list = list_type(copy element)
+  callees.require_types(mut cache, list, origin, mut body)?
+  let method, input, result = constructor(callees, mut cache, scope, list, "from_storage", origin, mut body)?
+  let target = mut cache.intrinsic_function(intrinsic.Operation.Buffer(intrinsic.Buffer.StorageFromArray))
+  mut body.select(target)
+  let Some(declaration) = cache.program.functions.get(target) else { return Err(type_checker.Failure.MissingInput) }
+  var solutions = generics.Inference.empty()
+  mut solutions.introduce(declaration.generics, Some([copy array, copy element]), origin)?
+  let substitution = solutions.finish(callees, mut cache, scope.bounds, origin, mut body)?
+  let storage = types.Type.Storage(copy element)
+  let allocate = core.SelectedMethod(target, own substitution, uses: types.CapabilitySet(members: []))
+  let buffer = construct(own allocate, array, own storage, own value, origin, mut body)?
+  construct(own method, input, own result, own buffer, origin, mut body)
+}
+
+internal fn literal(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  items: List[syntax.Node[syntax.Expression]],
+  origin: source.NodeId,
+  expected: Option[view types.Type],
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  if expected is Some(Array(length, ..)) && length != items.length() {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.ArrayLength(origin, supplied: items.length(), count: length)]))
+  }
+  let constructor = if expected is Some(target) && type_properties.known_type(types.strip_view(target)) is Some(ByteQueue | Set | SortedSet | Deque) {
+    Some(constructor(callees, mut cache, scope, types.strip_view(target), "from_elements", origin, mut body)?)
+  } else { None }
+  let is_viewed_list = constructor is None
+    && expected is Some(View(target))
+    && type_properties.known_type(target) is Some(List)
+  var element: Option[types.Type] = match constructor {
+    Some((_, input, _)) => element_type(input).map(fn(type) { copy type })
+    None => match expected {
+      Some(subject) => element_type(subject).map(fn(type) { copy type })
+      None => None
+    }
+  }
+  if is_viewed_list && element is Some(type) {
+    let available = callees.records(cache)
+    let read = type_checker.read_type(available, scope.bounds, type)
+    if type_checker.reads_as(available, read, type) { element = Some(own read) }
+  }
+  var expressions: List[core.Expression] = []
+  for item in items {
+    let context: Option[view types.Type] = match element {
+      Some(type) => Some(type)
+      None => None
+    }
+    let value = type_checker.infer_owned(callees, mut cache, scope, item, context, mut body)?
+    let value = if element is None && expected is None {
+      refinements.widen_sum(own value, mut body)
+    } else { own value }
+    if element is Some(type) {
+      type_checker.check_type(value.origin, value.type, type)?
+    } else if !(value.type is Never) {
+      element = Some(copy value.type)
+    }
+    mut expressions.push(own value)
+  }
+  let Some(element) = own element else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.TypesUndetermined(origin)]))
+  }
+  if element is Mut(_) {
+    return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.MisplacedMut(
+      origin, place: interface.MisplacedMutPlace.MutInContainer(type_value: list_type(copy element)),
+    )))
+  }
+  if is_viewed_list && !expressions.is_empty() {
+    let array_type = types.Type.Array(element: own element, length: expressions.length())
+    callees.require_types(mut cache, array_type, origin, mut body)?
+    let array = core.Expression(
+      node: mut body.fresh_node(), origin: core.Origin.Written(node: origin),
+      type: own array_type, kind: core.ExpressionKind.SequenceLiteral(elements: own expressions),
+    )
+    return slice(callees, mut cache, scope, type_checker.into_place(own array), None, None, origin, mut body)
+  }
+  let type = match expected {
+    Some(array) if array is Array(..) => copy array
+    Some(sequence) if type_properties.known_type(sequence) is Some(Sequence | FiniteSet) => copy sequence
+    _ => list_type(own element)
+  }
+  callees.require_types(mut cache, type, origin, mut body)?
+  let kind = if expressions.is_empty() && type_properties.known_type(type) is Some(List) {
+    core.ExpressionKind.Literal(language.Literal.Elements([]))
+  } else { core.ExpressionKind.SequenceLiteral(elements: own expressions) }
+  let literal = core.Expression(
+    node: mut body.fresh_node(), origin: core.Origin.Written(node: origin), own type, own kind,
+  )
+  if own constructor is Some((method, input, result)) {
+    return construct(own method, input, own result, own literal, origin, mut body)
+  }
+  Ok(own literal)
+}
+
+internal fn map_literal(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  entries: List[syntax.Entry],
+  origin: source.NodeId,
+  expected: Option[view types.Type],
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  if expected is Some(Named(applied)) && identity.is_well_known(well_known.Item.FiniteMap, applied.definition.key) {
+    let key_type: Option[view types.Type] = applied.arguments.get(0)
+    let value_type: Option[view types.Type] = applied.arguments.get(1)
+    var checked_entries: List[core.Entry] = List.with_capacity(entries.length())
+    for entry in entries {
+      let key = type_checker.infer_expression(callees, mut cache, scope, entry.key, key_type, mut body)?
+      if key_type is Some(expected_key) { type_checker.check_type(key.origin, key.type, expected_key)? }
+      let value = type_checker.infer_expression(callees, mut cache, scope, entry.value, value_type, mut body)?
+      if value_type is Some(expected_value) { type_checker.check_type(value.origin, value.type, expected_value)? }
+      mut checked_entries.push(core.Entry(own key, own value))
+    }
+    let target = types.Type.Named(copy applied)
+    callees.require_types(mut cache, target, origin, mut body)?
+    return Ok(core.Expression(
+      node: mut body.fresh_node(), origin: core.Origin.Written(node: origin), type: own target,
+      kind: core.ExpressionKind.Specification(term: core.Term.FiniteMapLiteral(entries: own checked_entries)),
+    ))
+  }
+  let entry_id = identity.DefinitionId.Type(identity.make_well_known_key(well_known.Item.Entry))
+  callees.require_type(mut cache, entry_id, mut body)?
+  let owner = match expected {
+    Some(type) if type_properties.known_type(types.strip_view(type)) is Some(SortedMap) => well_known.Item.SortedMap
+    _ => well_known.Item.Map
+  }
+  var element: Option[types.Type] = match expected {
+    Some(type) => match types.strip_view(type) {
+      Named(applied) if identity.is_well_known(owner, applied.definition.key) => {
+        Some(types.Type.Named(types.AppliedType(definition: entry_id, arguments: copy applied.arguments)))
+      }
+      _ => None
+    }
+    None => None
+  }
+  var elements: List[core.Expression] = List.with_capacity(entries.length())
+  let site = core.Origin.Desugared(construct: origin, reason: core.Desugaring.Rewrite)
+  for entry in entries {
+    let context: Option[view types.Type] = match element {
+      Some(type) => Some(type)
+      None => None
+    }
+    let fields = [
+      syntax.Argument(label: None, value: copy entry.key),
+      syntax.Argument(label: None, value: copy entry.value),
+    ]
+    let value = type_checker.construct(
+      callees, mut cache, scope, entry_id, None, fields, entry.key.id, context, None, mut body,
+    )?
+    if element is None { element = Some(copy value.type) }
+    mut elements.push(own value)
+  }
+  let Some(Named(applied)) = element else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.TypesUndetermined(origin)]))
+  }
+  let target = types.Type.Named(types.AppliedType(
+    definition: identity.DefinitionId.Type(identity.make_well_known_key(owner)), arguments: copy applied.arguments,
+  ))
+  callees.require_types(mut cache, target, origin, mut body)?
+  let type = list_type(types.Type.Named(copy applied))
+  callees.require_types(mut cache, type, origin, mut body)?
+  let method, input, output = constructor(callees, mut cache, scope, target, "from_entries", origin, mut body)?
+  let list = core.Expression(
+    node: mut body.fresh_node(), origin: site, own type, kind: core.ExpressionKind.SequenceLiteral(own elements),
+  )
+  construct(own method, input, own output, own list, origin, mut body)
+}
+
+fn offset(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  expression: syntax.Node[syntax.Expression],
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let type = types.Type.Primitive(language.Primitive.UInt64)
+  let value = if scope.phase is Proof(..)
+    && expression.syntax is Integer(written) | Prefix(operator: Negate, operand: (syntax: Integer(written), ..))
+  {
+    literals.integer_expression(
+      literals.IntegerContext.ProofComparison, scope.bounds, written, negative: expression.syntax is Prefix(..),
+      Some(type), expression.id, mut body.fresh_node(),
+    )?
+  } else {
+    let expected: Option[view types.Type] = if scope.phase is Proof(..) { None } else { Some(type) }
+    type_checker.infer_expression(callees, mut cache, scope, expression, expected, mut body)?
+  }
+  if !(scope.phase is Proof(..) && (value.type is Integer || types.find_integer_bits(value.type) is Some(_))) {
+    type_checker.check_type(value.origin, value.type, type)?
+  }
+  Ok(own value)
+}
+
+fn select_accessor(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  subject: types.Type,
+  mutable: Bool,
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[(core.SelectedMethod, types.Type, types.Type), type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let name = if mutable { "at_mut" } else { "at" }
+  let mode = if mutable { language.Mode.Mut } else { language.Mode.Read }
+  let Some((method, inputs, result)) = methods.select(
+    callees, mut cache, scope, subject, name, Some(mode), [language.Mode.Read], origin, mut body,
+  )? else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.NotIndexable(origin, base: copy subject)]))
+  }
+  let element = if mutable { types.strip_mut(result) } else { types.strip_view(result) }
+  Ok((own method, copy inputs[0], copy element))
+}
+
+internal type Access = Read | Mut | Update
+
+fn index(items: List[syntax.BracketItem], origin: source.NodeId) -> Result[view syntax.Node[syntax.Expression], type_checker.Failure]
+  views items
+{
+  if items.length() != 1 { return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.SeveralIndexes(origin)])) }
+  let Item(key) = items[0] else { return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.NotATypeArgument(origin)])) }
+  Ok(key)
+}
+
+internal fn assign(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  receiver: own core.Expression,
+  name: String,
+  items: List[syntax.BracketItem],
+  value: syntax.Node[syntax.Expression],
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[core.StatementKind, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let key = index(items, origin)?
+  let subject = refinements.underlying(callees, mut cache, types.strip_wrappers(receiver.type), origin, mut body)?
+  let Some((setter, parameters, result)) = methods.select(
+    callees, mut cache, scope, subject, name, Some(language.Mode.Mut), [language.Mode.Own, language.Mode.Own], origin, mut body,
+  )? else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.NotIndexable(origin, base: copy subject)]))
+  }
+  let site = core.Origin.Written(node: origin)
+  type_checker.check_type(site, result, type_checker.unit_type())?
+  var place = type_checker.into_place(own receiver)
+  if place.value_type() is Mut(inner) {
+    let result = copy inner
+    mut place.projections.push(core.Projection(origin: site, own result, kind: core.ProjectionKind.Deref))
+  }
+  mut body.locals.write(place, origin, inference.Mutation.Assignment)?
+  let receiver = core.Expression(
+    node: mut body.fresh_node(), origin: core.Origin.Desugared(construct: origin, reason: core.Desugaring.MutableIndex),
+    type: types.make_mut(place.value_type()), kind: core.ExpressionKind.BorrowMut(own place),
+  )
+  var solutions = generics.Inference.empty()
+  let index = type_checker.check_argument(
+    callees, mut cache, scope, inference.Recipient.NamedParameter(name: "key"), language.Mode.Own, parameters[0], key,
+    mut solutions, mut body,
+  )?
+  let input = type_checker.check_argument(
+    callees, mut cache, scope, inference.Recipient.NamedParameter(name: "value"), language.Mode.Own, parameters[1], value,
+    mut solutions, mut body,
+  )?
+  Ok(core.StatementKind.IndexAssign(own receiver, own index, value: own input, own setter, target_origin: site))
+}
+
+internal fn as_viewed_list(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  input: own core.Expression,
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  if !(input.kind is SequenceLiteral(elements) && !elements.is_empty()
+    && type_properties.known_type(input.type) is Some(List))
+  {
+    return Ok(own input)
+  }
+  let Named(applied) = input.type else { return Ok(own input) }
+  let Some(first) = applied.arguments.first() else { return Ok(own input) }
+  let element = copy first
+  let origin = input.origin
+  let node = input.node
+  let SequenceLiteral(elements) = own input.kind else { return Err(type_checker.Failure.MissingInput) }
+  let array_type = types.Type.Array(element: own element, length: elements.length())
+  callees.require_types(mut cache, array_type, origin.node(), mut body)?
+  let array = core.Expression(
+    node, origin, type: own array_type,
+    kind: core.ExpressionKind.SequenceLiteral(own elements),
+  )
+  slice(callees, mut cache, scope, type_checker.into_place(own array), None, None, origin.node(), mut body)
+}
+
+internal fn project(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  input: own core.Expression,
+  items: List[syntax.BracketItem],
+  origin: source.NodeId,
+  access: Access,
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let input = if access is Read { as_viewed_list(callees, mut cache, scope, own input, mut body)? } else { own input }
+  let key = index(items, origin)?
+  var place = type_checker.into_place(own input)
+  let site = core.Origin.Written(node: origin)
+  if access is Mut | Update && place.value_type() is Mut(inner) {
+    let result = copy inner
+    mut place.projections.push(core.Projection(origin: site, own result, kind: core.ProjectionKind.Deref))
+  }
+  let subject = refinements.underlying(callees, mut cache, place.value_type(), origin, mut body)?
+  if key.syntax is Range(start, stop, is_inclusive: false) {
+    let lower = match start {
+      Some(value) => Some(offset(callees, mut cache, scope, value, mut body)?)
+      None => None
+    }
+    let upper = match stop {
+      Some(value) => Some(offset(callees, mut cache, scope, value, mut body)?)
+      None => None
+    }
+    return slice(callees, mut cache, scope, own place, own lower, own upper, origin, mut body)
+  }
+  if type_properties.known_type(types.strip_wrappers(subject)) is Some(String) {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.StringIndexed(origin)]))
+  }
+  let (element, index, access): (types.Type, core.Expression, core.IndexAccess) = if element_type(subject) is Some(type) {
+    let position = offset(callees, mut cache, scope, key, mut body)?
+    (copy type, own position, core.IndexAccess.Builtin)
+  } else {
+    let method, key_type, type = select_accessor(callees, mut cache, scope, subject, access is Mut, origin, mut body)?
+    let selected = match access {
+      Read => core.IndexAccess.Read(own method)
+      Mut => core.IndexAccess.Mut(own method)
+      Update => {
+        let writer, write_key, write_type = select_accessor(callees, mut cache, scope, subject, mutable: true, origin, mut body)?
+        type_checker.check_type(site, write_key, key_type)?
+        type_checker.check_type(site, write_type, type)?
+        core.IndexAccess.Update(read: own method, write: own writer)
+      }
+    }
+    let position = type_checker.infer_expression(callees, mut cache, scope, key, Some(key_type), mut body)?
+    type_checker.check_type(position.origin, types.strip_view(position.type), key_type)?
+    (own type, own position, own selected)
+  }
+  let kind = core.ProjectionKind.Index(node: mut body.fresh_node(), own index, own access)
+  let type = own element
+  mut place.projections.push(core.Projection(origin: site, result: copy type, own kind))
+  Ok(type_checker.read_place(callees.records(cache), scope.bounds, type, own place, origin, mut body))
+}
+
+
+internal fn slice(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  base: own core.Place,
+  lower: own Option[core.Expression],
+  upper: own Option[core.Expression],
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let subject = refinements.underlying(callees, mut cache, base.value_type(), origin, mut body)?
+  let Some(sequence) = type_properties.slice_type(subject) else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.NotIndexable(origin, base: copy base.value_type())]))
+  }
+  callees.require_types(mut cache, sequence, origin, mut body)?
+  let start = match own lower {
+    Some(value) => own value
+    None => core.Expression(
+      node: mut body.fresh_node(), origin: core.Origin.Desugared(construct: origin, reason: core.Desugaring.Rewrite),
+      type: types.Type.Primitive(language.Primitive.UInt64), kind: core.ExpressionKind.Integer(math.BigInteger.from_integer(0)),
+    )
+  }
+  var place = own base
+  mut place.projections.push(core.Projection(
+    origin: core.Origin.Written(node: origin), result: copy sequence,
+    kind: core.ProjectionKind.Range(node: mut body.fresh_node(), own start, stop: own upper),
+  ))
+  Ok(type_checker.read_place(callees.records(cache), scope.bounds, sequence, own place, origin, mut body))
+}
