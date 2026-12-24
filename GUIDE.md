@@ -675,7 +675,7 @@ test "sum types and Option" {
 | `name` | Anything, binds `name` (bare names *always* bind variables, never constants) |
 | `200`, `true`, `"text"` | That literal |
 | `400..=499` | Inclusive integer or character range |
-| `301 \| 302` | Either pattern (both branches must bind the same names, with the same types and modes) |
+| `301 \| 302` | Either pattern (both branches must bind the same names, with the same types, and with the same modes unless the type is `Plain`) |
 | `Some(v)`, `Move(x, y)` | Variant, binding fields by name (`Move(x: col, ..)` renames / skips) |
 | `(x, y)` / `low, high` | Record fields by name, or tuple type fields by position (`(low: a, ..)` by name) |
 | `http.ok`, `Config.quiet` | Constant, qualified by its module or type |
