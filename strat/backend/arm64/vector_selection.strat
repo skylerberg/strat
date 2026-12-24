@@ -1,0 +1,225 @@
+use backend.arm64.demands
+use backend.arm64.machine
+use backend.arm64.rematerializable
+use backend.arm64.value_definitions
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.ssa
+use standard.numbers.integers
+
+let vector_duplicate_double_lane: UInt32 = 0x4E08_0400
+let vector_bitwise_not: UInt32 = 0x6E20_5800
+let vector_compare_less_zero_bytes: UInt32 = 0x4E20_A800
+let vector_add_pairwise_bytes: UInt32 = 0x4E20_BC00
+let vector_extract_halfword: UInt32 = 0x0E02_3C00
+let vector_add: UInt32 = 0x4E20_8400
+let vector_subtract: UInt32 = 0x6E20_8400
+let vector_float_add: UInt32 = 0x4E60_D400
+let vector_float_subtract: UInt32 = 0x4EE0_D400
+let vector_float_multiply: UInt32 = 0x6E60_DC00
+let vector_and: UInt32 = 0x4E20_1C00
+let vector_exclusive_or: UInt32 = 0x6E20_1C00
+let vector_compare_equal: UInt32 = 0x6E20_8C00
+let vector_float_compare_equal: UInt32 = 0x4E60_E400
+let vector_shift_left_unsigned: UInt32 = 0x6E20_4400
+let vector_negate: UInt32 = 0x6E20_B800
+let vector_shift_left_immediate: UInt32 = 0x4F00_5400
+let vector_shift_right_immediate: UInt32 = 0x6F00_0400
+internal let vector_bit_select: UInt32 = 0x6E60_1C00
+internal let set_mask_condition: UInt32 = machine.invert_zero | (machine.zero_register << machine.first_field)
+let move_mask_weights: UInt64 = 0x8040_2010_0804_0201
+
+fn vector_lane_size(lane: scalar.VectorLane) -> UInt32
+  cost time O(1)
+{
+  match lane {
+    Unsigned8 => 0
+    Unsigned32 => 0x0080_0000
+    Unsigned64 | Float64 => 0x00C0_0000
+  }
+}
+
+fn encode_vector_shift_left(lane: scalar.VectorLane, amount: UInt64) -> UInt32
+  requires 1 <= amount && amount < 8 * scalar.lane_bytes(lane)
+{
+  let encoded = 8 * scalar.lane_bytes(lane) + amount
+  vector_shift_left_immediate | (integers.from_integer[UInt32, UInt64](encoded) << 16)
+}
+
+fn encode_vector_shift_right(lane: scalar.VectorLane, amount: UInt64) -> UInt32
+  requires 1 <= amount && amount < 8 * scalar.lane_bytes(lane)
+{
+  let encoded = 16 * scalar.lane_bytes(lane) - amount
+  vector_shift_right_immediate | (integers.from_integer[UInt32, UInt64](encoded) << 16)
+}
+
+internal fn select_vector_unary(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  operator: meaning.VectorUnary,
+  lane: scalar.VectorLane,
+  destination: registers.VirtualRegister,
+  value: ssa.ValueId,
+) {
+  let source = demands.use_value(values, mut supply, mut code, value)
+  match operator {
+    Splat => {
+      let bits = match lane {
+        Unsigned8 => machine.vector_duplicate_byte
+        Unsigned32 => machine.vector_duplicate_word
+        Unsigned64 => machine.vector_duplicate_double
+        Float64 => vector_duplicate_double_lane
+      }
+      mut code.push(machine.unary(bits, destination, source))
+    }
+    BitwiseNot => mut code.push(machine.unary(vector_bitwise_not, destination, source))
+    MoveMask => {
+      let signs = mut supply.add(registers.RegisterClass.FloatingPoint)
+      let weights = mut supply.add(registers.RegisterClass.FloatingPoint)
+      let masked = mut supply.add(registers.RegisterClass.FloatingPoint)
+      let pair_sum_one = mut supply.add(registers.RegisterClass.FloatingPoint)
+      let pair_sum_two = mut supply.add(registers.RegisterClass.FloatingPoint)
+      let pair_sum_three = mut supply.add(registers.RegisterClass.FloatingPoint)
+      mut code.push(machine.unary(vector_compare_less_zero_bytes, destination: signs, source))
+      rematerializable.select_vector_constant(
+        mut supply,
+        mut code,
+        destination: weights,
+        bits: meaning.VectorBits(low: move_mask_weights, high: move_mask_weights),
+      )
+      mut code.push(machine.binary(vector_and, destination: masked, first: signs, second: weights))
+      mut code.push(machine.binary(vector_add_pairwise_bytes, destination: pair_sum_one, first: masked, second: masked))
+      mut code.push(
+        machine.binary(vector_add_pairwise_bytes, destination: pair_sum_two, first: pair_sum_one, second: pair_sum_one),
+      )
+      mut code.push(
+        machine.binary(vector_add_pairwise_bytes, destination: pair_sum_three, first: pair_sum_two, second: pair_sum_two),
+      )
+      mut code.push(machine.unary(vector_extract_halfword, destination, source: pair_sum_three))
+    }
+  }
+}
+
+fn select_vector_shift(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  operator: meaning.VectorBinary,
+  lane: scalar.VectorLane,
+  destination: registers.VirtualRegister,
+  vector: registers.VirtualRegister,
+  right: ssa.ValueId,
+)
+  requires operator is ShiftLeft | ShiftRight | RotateRight
+{
+  let lane_bits = 8 * scalar.lane_bytes(lane)
+  if values.integer_constant(right) is Some(constant) {
+    let count = constant % lane_bits
+    if count == 0 {
+      mut code.push(machine.binary(machine.vector_or, destination, first: vector, second: vector))
+      return
+    }
+    match operator {
+      ShiftLeft => mut code.push(machine.unary(encode_vector_shift_left(lane, amount: count), destination, source: vector))
+      ShiftRight => mut code.push(machine.unary(encode_vector_shift_right(lane, amount: count), destination, source: vector))
+      RotateRight => {
+        let shifted_right = mut supply.add(registers.RegisterClass.FloatingPoint)
+        let shifted_left = mut supply.add(registers.RegisterClass.FloatingPoint)
+        mut code.push(
+          machine.unary(encode_vector_shift_right(lane, amount: count), destination: shifted_right, source: vector),
+        )
+        mut code.push(
+          machine.unary(encode_vector_shift_left(lane, amount: lane_bits - count), destination: shifted_left, source: vector),
+        )
+        mut code.push(machine.binary(machine.vector_or, destination, first: shifted_right, second: shifted_left))
+      }
+      _ => unreachable
+    }
+    return
+  }
+  let amount = demands.use_value(values, mut supply, mut code, value: right)
+  let masked = mut supply.add_general()
+  let highest: UInt64 = match lane {
+    Unsigned8 => 2
+    Unsigned32 => 4
+    Unsigned64 | Float64 => 5
+  }
+  mut code.push(
+    machine.unary(
+      demands.encode_field(machine.unsigned_field, machine.OperandSize.Word32, lowest: 0, highest),
+      destination: masked,
+      source: amount,
+    ),
+  )
+  let size = vector_lane_size(lane)
+  let duplicate = machine.vector_duplicate_general(lane)
+  match operator {
+    ShiftLeft => {
+      let shift_vector = mut supply.add(registers.RegisterClass.FloatingPoint)
+      mut code.push(machine.unary(duplicate, destination: shift_vector, source: masked))
+      mut code.push(machine.binary(vector_shift_left_unsigned | size, destination, first: vector, second: shift_vector))
+    }
+    ShiftRight => {
+      let shift_vector = mut supply.add(registers.RegisterClass.FloatingPoint)
+      let negated = mut supply.add(registers.RegisterClass.FloatingPoint)
+      mut code.push(machine.unary(duplicate, destination: shift_vector, source: masked))
+      mut code.push(machine.unary(vector_negate | size, destination: negated, source: shift_vector))
+      mut code.push(machine.binary(vector_shift_left_unsigned | size, destination, first: vector, second: negated))
+    }
+    RotateRight => {
+      let right_shift = mut supply.add(registers.RegisterClass.FloatingPoint)
+      let negated = mut supply.add(registers.RegisterClass.FloatingPoint)
+      let shifted_right = mut supply.add(registers.RegisterClass.FloatingPoint)
+      mut code.push(machine.unary(duplicate, destination: right_shift, source: masked))
+      mut code.push(machine.unary(vector_negate | size, destination: negated, source: right_shift))
+      mut code.push(
+        machine.binary(vector_shift_left_unsigned | size, destination: shifted_right, first: vector, second: negated),
+      )
+      let width_register = demands.load_integer(mut supply, mut code, bits: lane_bits)
+      let left_amount = mut supply.add_general()
+      mut code.push(machine.binary(machine.subtract, destination: left_amount, first: width_register, second: masked))
+      let left_shift = mut supply.add(registers.RegisterClass.FloatingPoint)
+      let shifted_left = mut supply.add(registers.RegisterClass.FloatingPoint)
+      mut code.push(machine.unary(duplicate, destination: left_shift, source: left_amount))
+      mut code.push(
+        machine.binary(vector_shift_left_unsigned | size, destination: shifted_left, first: vector, second: left_shift),
+      )
+      mut code.push(machine.binary(machine.vector_or, destination, first: shifted_right, second: shifted_left))
+    }
+    _ => unreachable
+  }
+}
+
+internal fn select_vector_binary(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  operator: meaning.VectorBinary,
+  lane: scalar.VectorLane,
+  destination: registers.VirtualRegister,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) {
+  let first = demands.use_value(values, mut supply, mut code, left)
+  if operator is ShiftLeft | ShiftRight | RotateRight {
+    select_vector_shift(values, mut supply, mut code, operator, lane, destination, vector: first, right)
+    return
+  }
+  let second = demands.use_value(values, mut supply, mut code, right)
+  let bits = match operator, lane {
+    Add, Float64 => vector_float_add
+    Add, _ => vector_add | vector_lane_size(lane)
+    Subtract, Float64 => vector_float_subtract
+    Subtract, _ => vector_subtract | vector_lane_size(lane)
+    MultiplyFloat64, _ => vector_float_multiply
+    And, _ => vector_and
+    Or, _ => machine.vector_or
+    ExclusiveOr, _ => vector_exclusive_or
+    CompareEqual, Float64 => vector_float_compare_equal
+    CompareEqual, _ => vector_compare_equal | vector_lane_size(lane)
+    ShiftLeft | ShiftRight | RotateRight, _ => unreachable
+  }
+  mut code.push(machine.binary(bits, destination, first, second))
+}

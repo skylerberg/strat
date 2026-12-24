@@ -1,0 +1,106 @@
+use backend.optimization.control
+use backend.optimization.expressions
+use backend.optimization.loop_copies
+use backend.optimization.loop_counters
+use backend.optimization.statics
+use backend.ssa
+use backend.ssa.checker
+use standard.numbers.integers
+
+let max_iterations: UInt64 = 8
+let max_operations_in_loop: UInt64 = 192
+let max_operations: UInt64 = 48
+let max_added_operations: UInt64 = 256
+let max_rounds: UInt64 = 3
+
+type Unrolling(iterations: UInt64, added: UInt64, body: ssa.BlockId, leave: ssa.BlockId)
+
+fn plan_unrolling(
+  draft: ssa.Draft, regions: loop_copies.LoopRegions, number: UInt64, traced: loop_copies.LoopValues,
+  predecessors: Map[ssa.BlockId, List[ssa.BlockId]], members: List[ssa.ValueId],
+) -> Option[Unrolling] {
+  let region = regions.regions.get(number)?
+  let counter = loop_counters.find_counter(draft.values, draft.blocks, regions, number, traced)?
+  let iterations = counter.find_iterations(draft.values, draft.blocks, predecessors, region)?
+  if iterations == 0 || iterations > max_iterations { return None }
+  let size = loop_copies.count_hot_operations(draft.values, draft.blocks, regions, region, members)?
+  let added = integers.checked_multiply(size, iterations)?
+  if added > (if region.is_nested { max_operations_in_loop } else { max_operations }) { return None }
+  Some(Unrolling(iterations, added, body: counter.body, leave: counter.leave))
+}
+
+type Plan(unrollings: List[Unrolling], is_chosen: List[Bool], budget: UInt64)
+
+fn plan_all(draft: ssa.Draft, regions: loop_copies.LoopRegions, budget: UInt64) -> Plan {
+  let region_count = regions.regions.length()
+  let traced = loop_copies.trace_loop_values(draft.values, draft.blocks, regions)
+  let members = traced.list_members(draft.values, region_count)
+  let escapes = traced.list_claims_that_escape(draft.values, region_count)
+  let predecessors = ssa.map_predecessors(draft.blocks)
+  var plan = Plan(unrollings: [], is_chosen: [], budget)
+  for number, listed in members.enumerate() {
+    let unrolling = plan_unrolling(draft, regions, number, traced, predecessors, listed)
+    if unrolling is Some(planned) && planned.added <= plan.budget && !loop_copies.has_flag(escapes, number) {
+      plan.budget -= planned.added
+      mut plan.is_chosen.push(true)
+      mut plan.unrollings.push(planned)
+    } else {
+      mut plan.is_chosen.push(false)
+    }
+  }
+  own plan
+}
+
+fn unroll(closed: mut loop_copies.ClosedLoops, number: UInt64, unrolling: Unrolling) {
+  let Some(region) = copy closed.regions.get(number) else { return }
+  var copies: List[loop_copies.LoopCopy] = []
+  for _ in 1..unrolling.iterations { mut copies.push(mut closed.copy_blocks(number, region.blocks)) }
+  let last = mut closed.copy_blocks(number, [region.header.index])
+  mut closed.always_take(last.place_of(region.header), unrolling.leave)
+  var here = loop_copies.LoopCopy(names: [:], places: [:])
+  for next in copies {
+    mut closed.always_take(next.place_of(region.header), unrolling.body)
+    enter_next(mut closed, region, here, next)
+    here = copy next
+  }
+  enter_next(mut closed, region, here, last)
+}
+
+fn enter_next(
+  closed: mut loop_copies.ClosedLoops, region: loop_copies.LoopRegion, here: loop_copies.LoopCopy, next: loop_copies.LoopCopy,
+) {
+  for index in region.blocks {
+    mut closed.retarget(here.place_of(ssa.BlockId(index)), change: fn(target) {
+      if target == region.header { next.place_of(target) } else { here.place_of(target) }
+    })
+  }
+}
+
+type Round(function: checker.Function, budget: UInt64)
+
+fn unroll_innermost(function: own checker.Function, budget: UInt64) -> Result[Round, ssa.Violation] {
+  let regions = loop_copies.find_regions(function)
+  if regions.regions.is_empty() { return Ok(Round(own function, budget)) }
+  let plan = plan_all(function.draft(), regions, budget)
+  if plan.unrollings.is_empty() { return Ok(Round(own function, budget)) }
+  let dominators = copy function.dominators()
+  let (shell, code) = (own function).open()
+  var closed = loop_copies.close_loops(own code, dominators, regions.retain(plan.is_chosen))
+  for number, unrolling in plan.unrollings.enumerate() { unroll(mut closed, number, unrolling) }
+  Ok(Round(function: loop_copies.finish_copies(own shell, own closed)?, budget: plan.budget))
+}
+
+internal fn unroll_loops(function: own checker.Function, known: statics.Statics) -> Result[checker.Function, ssa.Violation]
+  uses Panic
+{
+  var current = own function
+  var budget = max_added_operations
+  for _ in 0..max_rounds {
+    let (function: unrolled, budget: remaining) = unroll_innermost(own current, budget)?
+    current = own unrolled
+    if remaining == budget { break }
+    budget = remaining
+    current = control.simplify_control_flow(expressions.simplify_expressions(own current, known)?)?
+  }
+  Ok(own current)
+}

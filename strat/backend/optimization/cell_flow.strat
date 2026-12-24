@@ -1,0 +1,344 @@
+use backend.meaning
+use backend.optimization.addresses
+use backend.optimization.memory_walks
+use backend.optimization.parameter_placement
+use backend.optimization.rewriting
+use backend.optimization.slot_cells
+use backend.scalar
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.memory_flow
+
+internal type HeldValue(value: ssa.ValueId, cell: slot_cells.CellId)
+
+internal type Passing(source: ssa.BlockId, parameter: ssa.ValueId)
+
+internal type BoundaryStore(offset: UInt64, value: ssa.ValueId)
+
+type CellTransfer(cell: slot_cells.CellId, stored: Option[ssa.ValueId], reloaded: ssa.ValueId)
+
+internal type CellFlow(
+  parameters: List[List[HeldValue]],
+  arguments: Map[Passing, ssa.ValueId],
+  loads: List[HeldValue],
+  derivations: List[rewriting.Derivation],
+  boundary_stores: Map[ssa.ValueId, List[BoundaryStore]],
+  transfers: Map[ssa.ValueId, List[CellTransfer]],
+)
+
+internal fn CellFlow.list_parameters(self, block: ssa.BlockId) -> List[HeldValue] {
+  copy self.parameters.get(block.index).unwrap_or([])
+}
+
+fn resolve_cell(
+  values: mut List[ssa.Value],
+  zeros: mut Map[scalar.Scalar, ssa.ValueId],
+  cells: slot_cells.SlotCells,
+  held: memory_flow.BlockStates,
+  cell: slot_cells.CellId,
+) -> Option[ssa.ValueId] {
+  if held.get(cell.index) is Some(source) {
+    return Some(source)
+  }
+  let described = cells.table.cells.get(cell.index)?
+  Some(rewriting.zero_for(mut values, mut zeros, described.type))
+}
+
+fn list_cell_blocks(
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  cells: slot_cells.SlotCells,
+) -> List[parameter_placement.VariableBlocks] {
+  var listed: List[parameter_placement.VariableBlocks] = List.filled(
+    parameter_placement.VariableBlocks(definitions: [], exposed_reads: []), count: cells.table.cells.length(),
+  )
+  for index, block in draft.blocks.enumerate() {
+    for step in block.steps {
+      let (read, written): (List[slot_cells.CellId], List[slot_cells.CellId]) = match step {
+        Copy(contents, ..) => (
+          cells.list_copied_sources(contents.output),
+          cells.list_copied(contents.output).map(fn(copied) { copied.target }),
+        )
+        Load(..) if cells.find_cell(draft, refined, step) is Some(access) => ([access.cell], [])
+        Store(value, ..) if cells.find_cell(draft, refined, step) is Some(access) =>
+          (cells.list_retained(draft.values, access, stored: value), [access.cell])
+        Call(effects, ..) => {
+          let borrowed = effects.writes.flat_map(fn(write) { cells.list_borrowed(draft.values, write) })
+          (copy borrowed, own borrowed)
+        }
+        _ => ([], [])
+      }
+      for cell in read { if mut listed.get_mut(cell.index) is Some(blocks) { mut blocks.read(ssa.BlockId(index)) } }
+      for cell in written { if mut listed.get_mut(cell.index) is Some(blocks) { mut blocks.define(ssa.BlockId(index)) } }
+    }
+  }
+  own listed
+}
+
+fn CellFlow.derive(
+  mut self,
+  values: mut List[ssa.Value],
+  operation: own ssa.Operation,
+  operands: List[ssa.ValueId],
+) -> ssa.ValueId {
+  let derived = rewriting.add_value(mut values, ssa.Value.Computed(own operation))
+  for operand in operands {
+    mut self.derivations.push(rewriting.Derivation(value: derived, source: operand))
+  }
+  derived
+}
+
+fn CellFlow.reinterpret(
+  mut self,
+  values: mut List[ssa.Value],
+  value: ssa.ValueId,
+  target: scalar.Scalar,
+) -> ssa.ValueId {
+  let Some(source) = ssa.find_scalar_type(values, value) else {
+    return value
+  }
+  if source == target {
+    return value
+  }
+  if memory_walks.bitcast_conversion(source, target) is Some(conversion) {
+    return mut self.derive(mut values, ssa.Operation.Convert(conversion, value), [value])
+  }
+  let Some(width) = slot_cells.width_of_bytes(slot_cells.size_of(target)) else {
+    return value
+  }
+  let integer = scalar.Scalar.Integer(width)
+  if source == integer || target == integer {
+    return value
+  }
+  let bits = mut self.reinterpret_as_integer(mut values, value, source, integer)
+  match memory_walks.bitcast_conversion(integer, target) {
+    Some(conversion) => mut self.derive(mut values, ssa.Operation.Convert(conversion, value: bits), [bits])
+    None => bits
+  }
+}
+
+fn CellFlow.reinterpret_as_integer(
+  mut self,
+  values: mut List[ssa.Value],
+  value: ssa.ValueId,
+  source: scalar.Scalar,
+  integer: scalar.Scalar,
+) -> ssa.ValueId {
+  match memory_walks.bitcast_conversion(source, integer) {
+    Some(conversion) => mut self.derive(mut values, ssa.Operation.Convert(conversion, value), [value])
+    None => value
+  }
+}
+
+fn CellFlow.combine(
+  mut self,
+  values: mut List[ssa.Value],
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  bits: UInt64,
+) -> ssa.ValueId {
+  let constant = rewriting.add_value(
+    mut values,
+    ssa.Value.Computed(ssa.Operation.Constant(type: scalar.Scalar.Integer(width), bits)),
+  )
+  let operation = ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width), left, right: constant)
+  mut self.derive(mut values, own operation, [left])
+}
+
+fn CellFlow.extract(
+  mut self,
+  values: mut List[ssa.Value],
+  held: ssa.ValueId,
+  cell: scalar.Scalar,
+  distance: UInt64,
+  type: scalar.Scalar,
+) -> ssa.ValueId {
+  if slot_cells.size_of(type) == slot_cells.size_of(cell) {
+    return mut self.reinterpret(mut values, held, target: type)
+  }
+  let (Some(wide), Some(narrow)) = (slot_cells.width_of_bytes(slot_cells.size_of(cell)), slot_cells.width_of_bytes(slot_cells.size_of(type))) else {
+    return held
+  }
+  let bits = mut self.reinterpret(mut values, held, target: scalar.Scalar.Integer(wide))
+  let shifted = if distance > 0 && distance < 8 {
+    let shift_right = meaning.IntegerBinary.ShiftRight(scalar.Signedness.Unsigned)
+    mut self.combine(mut values, shift_right, wide, left: bits, bits: distance * 8)
+  } else {
+    bits
+  }
+  let conversion = meaning.Conversion.TruncateInteger(source: wide, target: narrow)
+  let truncated = mut self.derive(mut values, ssa.Operation.Convert(conversion, value: shifted), [shifted])
+  mut self.reinterpret(mut values, truncated, target: type)
+}
+
+internal fn CellFlow.insert(
+  mut self,
+  values: mut List[ssa.Value],
+  held: ssa.ValueId,
+  cell: scalar.Scalar,
+  distance: UInt64,
+  value: ssa.ValueId,
+  type: scalar.Scalar,
+) -> ssa.ValueId {
+  if slot_cells.size_of(type) == slot_cells.size_of(cell) {
+    return mut self.reinterpret(mut values, value, target: cell)
+  }
+  let (Some(wide), Some(narrow)) = (slot_cells.width_of_bytes(slot_cells.size_of(cell)), slot_cells.width_of_bytes(slot_cells.size_of(type))) else {
+    return value
+  }
+  let position = if distance < 8 { distance * 8 } else { 0 }
+  let previous = mut self.reinterpret(mut values, held, target: scalar.Scalar.Integer(wide))
+  let written = mut self.reinterpret(mut values, value, target: scalar.Scalar.Integer(narrow))
+  let conversion = meaning.Conversion.ZeroExtend(source: narrow, target: wide)
+  let extended = mut self.derive(mut values, ssa.Operation.Convert(conversion, value: written), [written])
+  let placed = if position > 0 {
+    mut self.combine(mut values, meaning.IntegerBinary.ShiftLeft, wide, left: extended, bits: position)
+  } else {
+    extended
+  }
+  let cleared_bits = meaning.truncate(wide, ~(meaning.maximum_of(narrow) << position))
+  let retained = mut self.combine(mut values, meaning.IntegerBinary.And, wide, left: previous, bits: cleared_bits)
+  let operator = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Or, width: wide)
+  let merged = mut self.derive(
+    mut values,
+    ssa.Operation.Binary(operator, left: retained, right: placed),
+    [retained, placed],
+  )
+  mut self.reinterpret(mut values, merged, target: cell)
+}
+
+fn CellFlow.trace_borrow(
+  mut self,
+  values: mut List[ssa.Value],
+  held: mut memory_flow.BlockStates,
+  cells: slot_cells.SlotCells,
+  write: ssa.Write,
+)
+  ensures held.block_count() == old(held.block_count())
+{
+  var transfers: List[CellTransfer] = []
+  for cell in cells.list_borrowed(values, write)
+    invariant held.block_count() == old(held.block_count())
+  {
+    let Some(type) = cells.table.type_of(cell) else { continue }
+    let reloaded = rewriting.add_value(mut values, ssa.Value.Output(ssa.ValueType.Scalar(type)))
+    mut transfers.push(CellTransfer(cell, stored: held.get(cell.index), reloaded))
+    mut held.set(cell.index, Some(reloaded))
+  }
+  if !transfers.is_empty() { mut self.transfers.insert(write.output, own transfers) }
+}
+
+fn CellFlow.trace_step(
+  mut self,
+  values: mut List[ssa.Value],
+  zeros: mut Map[scalar.Scalar, ssa.ValueId],
+  held: mut memory_flow.BlockStates,
+  cells: slot_cells.SlotCells,
+  accessed: Option[slot_cells.CellAccess],
+  step: ssa.Step,
+)
+  ensures held.block_count() == old(held.block_count())
+{
+  match step {
+    Load(output, ..) => if accessed is Some((cell, distance)) {
+      mut self.loads.push(HeldValue(value: output, cell))
+      if resolve_cell(mut values, mut zeros, cells, held, cell) is Some(source)
+        && cells.table.type_of(cell) is Some(cell_type)
+        && ssa.find_scalar_type(values, output) is Some(type)
+      {
+        let extracted = mut self.extract(mut values, source, cell_type, distance, type)
+        mut self.derivations.push(rewriting.Derivation(value: output, source: extracted))
+      }
+    }
+    Store(value, ..) => if accessed is Some((cell, distance))
+      && cells.table.type_of(cell) is Some(cell_type)
+      && ssa.find_scalar_type(values, value) is Some(type)
+      && resolve_cell(mut values, mut zeros, cells, held, cell) is Some(previous)
+    {
+      mut held.set(cell.index, Some(mut self.insert(mut values, previous, cell_type, distance, value, type)))
+    }
+    Copy(contents, ..) => {
+      if cells.boundary_copies.get(contents.output) is Some(boundary)
+        && cells.partition_boundary_copy(boundary) is Some(partition)
+      {
+        var stores: List[BoundaryStore] = []
+        for part in partition
+          invariant held.block_count() == old(held.block_count())
+        {
+          if resolve_cell(mut values, mut zeros, cells, held, part.cell) is Some(source) {
+            mut stores.push(BoundaryStore(offset: part.offset, value: source))
+          }
+        }
+        if stores.length() == partition.length() {
+          mut self.boundary_stores.insert(contents.output, own stores)
+        }
+      }
+      for (target, source) in cells.list_copied(contents.output)
+        invariant held.block_count() == old(held.block_count())
+      {
+        let value = source.and_then(fn(cell) { held.get(cell.index) })
+        mut held.set(target.index, match (value, cells.table.type_of(target)) {
+          (Some(carried), Some(type)) => Some(mut self.reinterpret(mut values, carried, target: type))
+          _ => None
+        })
+      }
+    }
+    Call(effects, ..) => for write in effects.writes
+      invariant held.block_count() == old(held.block_count())
+    {
+      mut self.trace_borrow(mut values, mut held, cells, write)
+    }
+    _ => {}
+  }
+}
+
+internal fn trace_cells(
+  function: checker.Function,
+  refined: Map[ssa.ValueId, addresses.Address],
+  cells: slot_cells.SlotCells,
+  values: mut List[ssa.Value],
+) -> CellFlow {
+  let draft = function.draft()
+  var flow = CellFlow(parameters: [], arguments: [:], loads: [], derivations: [], boundary_stores: [:], transfers: [:])
+  var zeros: Map[scalar.Scalar, ssa.ValueId] = [:]
+  for placed in parameter_placement.place_parameters(function.dominators(), draft.blocks, list_cell_blocks(draft, refined, cells)) {
+    var parameters: List[HeldValue] = []
+    for index in placed {
+      let cell = slot_cells.CellId(index)
+      if cells.table.cells.get(cell.index) is Some((type, ..)) {
+        let value = rewriting.add_value(mut values, ssa.Value.Parameter(ssa.ValueType.Scalar(type)))
+        mut parameters.push(HeldValue(value, cell))
+      }
+    }
+    mut flow.parameters.push(own parameters)
+  }
+  var held = memory_flow.BlockStates.create(cells.table.cells.length())
+  for index, block in draft.blocks.enumerate()
+    invariant held.block_count() == visited.length()
+  {
+    if index > 0 {
+      mut held.revisit(function.dominators().immediate_dominator(ssa.BlockId(index)).index)
+    }
+    for parameter in flow.list_parameters(ssa.BlockId(index))
+      invariant held.block_count() == index
+    {
+      mut held.set(parameter.cell.index, Some(parameter.value))
+    }
+    for step in block.steps
+      invariant held.block_count() == index
+    {
+      mut flow.trace_step(mut values, mut zeros, mut held, cells, accessed: cells.find_cell(draft, refined, step), step)
+    }
+    for edge in block.terminator.edges() {
+      for (value: parameter, cell) in flow.list_parameters(edge.target) {
+        if resolve_cell(mut values, mut zeros, cells, held, cell) is Some(argument) {
+          mut flow.derivations.push(rewriting.Derivation(value: parameter, source: argument))
+          mut flow.arguments.insert(Passing(source: ssa.BlockId(index), parameter), argument)
+        }
+      }
+    }
+    mut held.leave()
+  }
+  flow
+}

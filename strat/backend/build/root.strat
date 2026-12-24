@@ -1,7 +1,10 @@
 use backend.arm64
+use backend.arm64.machine as arm64_machine
 use backend.data
-use backend.emission
+use backend.emission.assembly
+use backend.emission.function_bodies
 use backend.image
+use backend.image.elf
 use backend.image_file
 use backend.linker
 use backend.object
@@ -10,7 +13,8 @@ use backend.optimization.statics
 use backend.routines
 use backend.runtime
 use backend.sites
-use backend.ssa
+use backend.ssa.checker
+use backend.ssa.function_lowering
 use backend.stack_slots
 use backend.symbol
 use backend.x86_64
@@ -25,9 +29,10 @@ public type BuildError =
 public type Unlinked(
   fragments: List[object.Fragment],
   distinct: Set[symbol.Symbol],
-  files: List[String],
-  directories: Map[String, symbol.SearchDirectory],
   aliases: Map[symbol.Symbol, object.Alias],
+  files: List[String],
+  frames: Map[symbol.Symbol, List[sites.Frame]],
+  directories: Map[String, symbol.SearchDirectory],
 )
 
 public fn link_executable(
@@ -35,18 +40,17 @@ public fn link_executable(
   target: Target,
   goal: Goal,
   unlinked: own Unlinked,
-  locate: (fn(object.LineEntry) -> Option[sites.Position] uses Panic),
 ) -> Result[Unit, BuildError]
   uses Environment, FileWrite, Handles, Panic, RunForever, Tasks
 {
   let format = target.format()
-  var (fragments, distinct, files, directories, aliases) = own unlinked
+  var (fragments, distinct, aliases, files, frames, directories) = own unlinked
   let (entry, fragment: start) = format.render_start(goal.entry())
   if own start is Some(fragment) { mut fragments.push(own fragment) }
-  let input = linker.Input(own fragments, entry, own distinct, own files, own aliases)
-  let describe_space = fn(imports: List[symbol.Import]) { format.describe_space(imports, directories) }
-  let linked = linker.arrange(own input, format.architecture(), describe_space, locate)
-    .map_error(fn(error) { BuildError.FailedLink(own error) })?
+  let input = linker.Input(own fragments, entry, own distinct, own aliases, own files, own frames)
+  let folded = linker.fold(own input, format.architecture()).map_error(fn(error) { BuildError.FailedLink(own error) })?
+  let space = format.describe_space(folded.list_imports(), directories)
+  let linked = (own folded).write(space).map_error(fn(error) { BuildError.FailedLink(own error) })?
   let worker_count = Environment.platform().processor_count
   let image = format.render(own linked, directories, thread_bytes: routines.thread_size, worker_count)
   image_file.write_executable(executable, image)
@@ -72,7 +76,7 @@ fn Goal.includes(self, routine: routines.Routine) -> Bool
   }
 }
 
-public type RuntimeRoutine(symbol: symbol.Symbol, name: String, body: emission.Body)
+public type RuntimeRoutine(symbol: symbol.Symbol, name: String, body: function_bodies.Body)
 
 public type Runtime(routines: List[RuntimeRoutine], fragments: List[object.Fragment])
 
@@ -92,7 +96,6 @@ public fn lower_runtime(target: Target, goal: Goal) -> Runtime
   for routine in [
     symbol.MachineRoutine.SwitchStack,
     symbol.MachineRoutine.StartStack,
-    symbol.MachineRoutine.RequireFeatures,
     symbol.MachineRoutine.ReadFramePointer,
   ] {
     mut fragments.push(target.generate_machine_routine(routine))
@@ -133,7 +136,7 @@ public fn Target.system(self) -> platform.System
 }
 
 type Machine =
-  | Arm64(system: platform.Os, features: arm64.Features)
+  | Arm64(system: platform.Os, features: arm64_machine.Features)
   | X8664(level: x86_64_level.Level)
 
 fn Target.machine(self) -> Machine
@@ -141,10 +144,10 @@ fn Target.machine(self) -> Machine
 {
   match self {
     MacosArm64 => Machine.Arm64(
-      system: platform.Os.Macos, features: arm64.Features(has_large_system_extensions: true, has_dot_product: true),
+      system: platform.Os.Macos, features: arm64_machine.Features(has_large_system_extensions: true, has_dot_product: true),
     )
     LinuxArm64 => Machine.Arm64(
-      system: platform.Os.Linux, features: arm64.Features(has_large_system_extensions: false, has_dot_product: false),
+      system: platform.Os.Linux, features: arm64_machine.Features(has_large_system_extensions: false, has_dot_product: false),
     )
     LinuxX8664(level) => Machine.X8664(level)
   }
@@ -153,46 +156,44 @@ fn Target.machine(self) -> Machine
 fn Target.format(self) -> image.Format {
   match self {
     MacosArm64 => image.Format.MachO
-    LinuxArm64 => image.Format.Elf(platform.Architecture.Arm64)
-    LinuxX8664(_) => image.Format.Elf(platform.Architecture.X8664)
+    LinuxArm64 => image.Format.Elf(elf.Machine.Arm64)
+    LinuxX8664(level) => image.Format.Elf(elf.Machine.X8664(level))
   }
 }
 
 public fn optimize_body(
-  name: String, body: own emission.Body, is_release: Bool, known: statics.Statics,
-) -> ssa.Function
+  name: String, body: own function_bodies.Body, is_release: Bool, known: statics.Statics, least_work: Map[symbol.Symbol, UInt64],
+) -> checker.Function
   uses Panic
 {
-  let draft = emission.build_memory_ssa(own body)
-  let checked = match ssa.check(if is_release { (own draft).compact() } else { own draft }) {
+  let draft = assembly.build_memory_ssa(own body)
+  let checked = match checker.check(if is_release { (own draft).compact() } else { own draft }) {
     Ok(function) => own function
     Err(violation) => Panic.crash("compiler bug: the code of ${name} is invalid: ${violation.print()}")
   }
-  optimization.optimize(own checked, optimization.list_passes(is_release), known)
+  optimization.optimize(own checked, optimization.list_passes(is_release), known, least_work)
 }
 
 public fn Target.generate_optimized_with_clobbers(
   self,
   name: String,
-  optimized: own ssa.Function,
+  optimized: own checker.Function,
   callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> object.Generated
   uses Panic
 {
   let expanded = optimization.optimize(
-    own optimized, [optimization.Pass.ExpandDivisions], statics.Statics.empty(),
+    own optimized, [optimization.Pass.ExpandDivisions], statics.Statics.empty(), least_work: [:],
   )
   let placement = stack_slots.place_slots(expanded.draft())
-  let lowered = ssa.lower(own expanded)
+  let lowered = function_lowering.lower(own expanded)
   match self.machine() {
     Arm64(system, features) => arm64.generate_with_clobbers(lowered, placement, name, system, features, callee_clobbers)
-    X8664(level) => x86_64.generate_with_clobbers(
-        lowered, placement, name, platform.Os.Linux, level, callee_clobbers,
-      )
+    X8664(level) => x86_64.generate_with_clobbers(lowered, placement, name, level, callee_clobbers)
   }
 }
 
-public fn Target.generate_optimized(self, name: String, optimized: own ssa.Function) -> object.Fragment
+public fn Target.generate_optimized(self, name: String, optimized: own checker.Function) -> object.Fragment
   uses Panic
 {
   self.generate_optimized_with_clobbers(name, own optimized, callee_clobbers: [:]).fragment
@@ -201,8 +202,8 @@ public fn Target.generate_optimized(self, name: String, optimized: own ssa.Funct
 fn Target.generate_machine_routine(self, routine: symbol.AssembledRoutine) -> object.Fragment
   uses Panic
 {
-  match self.machine() {
-    Arm64(system, features) => arm64.generate_machine_routine(routine, system, features)
-    X8664(level) => x86_64.generate_machine_routine(routine, platform.Os.Linux, level)
+  match self.system().architecture {
+    Arm64 => arm64.generate_machine_routine(routine)
+    X8664 => x86_64.generate_machine_routine(routine)
   }
 }

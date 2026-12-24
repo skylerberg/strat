@@ -1,6 +1,5 @@
 use backend.data
-use backend.emission
-use backend.system_library
+use backend.emission.assembly
 use backend.interpreter
 use backend.layout
 use backend.linker
@@ -12,7 +11,9 @@ use backend.scalar
 use backend.signature
 use backend.sites
 use backend.ssa
+use backend.ssa.checker
 use backend.symbol
+use backend.system_library
 use standard.numbers.integers
 use standard.ordering
 use support.platform
@@ -35,14 +36,14 @@ let space_length: UInt64 = 0x2000
 
 type TracedProgram(simulation: Simulation, failing: UInt64, calling: UInt64, foreign: UInt64)
 
-fn line(return_offset: UInt64, number: UInt64) -> object.LineEntry {
-  object.LineEntry(offset: return_offset, sites: sites.sites_symbol(calling_function), site_index: number)
+fn frame(return_offset: UInt64, line: UInt64) -> sites.Frame {
+  sites.Frame(return_offset, position: sites.Position(file: 0, line, column: 1))
 }
 
-fn code_fragment(function: symbol.Symbol, lines: own Option[List[object.LineEntry]]) -> object.Fragment {
+fn code_fragment(function: symbol.Symbol) -> object.Fragment {
   object.Fragment(
     symbol: function, name: "function", section: object.Section.Code, alignment: 16,
-    bytes: List.filled(0, count: function_length), references: [], own lines,
+    bytes: List.filled(0, count: function_length), references: [], lines: None,
   )
 }
 
@@ -55,7 +56,8 @@ fn list_addresses(functions: List[symbol.Symbol]) -> object.Fragment
     invariant forall i in 0..references.length() => references[i].offset + references[i].field.width() <= bytes.length()
   {
     mut references.push(object.Reference(
-      offset: 8 * index, field: object.Field.Absolute64, target: symbol.Referent.Defined(function), addend: 0,
+      offset: 8 * index, field: object.Field.Absolute64, access: object.Access.Direct,
+      target: symbol.Referent.Defined(function), addend: 0,
     ))
   }
   object.Fragment(
@@ -80,7 +82,7 @@ fn build_walk() -> ssa.Draft
   uses Panic
 {
   let lowered = lower_routine(routines.Routine.AppendTrace, test_system, counts_blocks: false)
-  emission.build_memory_ssa((own lowered).expect("the routine has a body"))
+  assembly.build_memory_ssa((own lowered).expect("the routine has a body"))
 }
 
 fn traced_program() -> TracedProgram
@@ -89,19 +91,19 @@ fn traced_program() -> TracedProgram
   var simulation = Simulation.create()
   let base = mut simulation.memory.allocate_aligned(space_length, alignment: 0x1000)
   let listed = [failing_function, calling_function, foreign_function, sites.trace_table_symbol()]
+  var frames: Map[symbol.Symbol, List[sites.Frame]] = [failing_function: [frame(function_length, line: 1)]]
+  mut frames.insert(
+    calling_function, [frame(0x20, line: 2), frame(0x40, line: 3), frame(0x40, line: 4), frame(0x60, line: 4)],
+  )
   let input = linker.Input(
     fragments: [
-      list_addresses(listed),
-      code_fragment(failing_function, Some([line(function_length, 1)])),
-      code_fragment(calling_function, Some([line(0x20, 2), line(0x40, 3), line(0x40, 4), line(0x60, 4)])),
-      code_fragment(foreign_function, None),
+      list_addresses(listed), code_fragment(failing_function), code_fragment(calling_function),
+      code_fragment(foreign_function),
     ],
-    entry: listing, distinct: [], files: ["main.strat"], aliases: [:],
+    entry: listing, distinct: [], aliases: [:], files: ["main.strat"], own frames,
   )
-  let linked = linker.arrange(
-    own input, platform.Architecture.X8664, describe_space: fn(_) { describe_test_space(base) },
-    locate: fn(line) { Some(sites.Position(file: 0, line: line.site_index, column: 1)) },
-  ).ok().expect("the program links")
+  let folded = linker.fold(own input, platform.Architecture.X8664).ok().expect("the program links")
+  let linked = (own folded).write(describe_test_space(base)).ok().expect("the program is placed")
   mut simulation.memory.write_bytes(base, linked.file)
   let addresses = List.generate(listed.length(), fn(index) {
     simulation.memory.read(linked.entry + 8 * index).expect("a listed address")
@@ -363,12 +365,10 @@ test "allocated blocks are aligned and do not overlap" uses Panic, RunForever {
 }
 
 test "a request of one more byte than a block size takes the next block size" uses Panic, RunForever {
-  let words = allocator.list_block_class_words()
-  let words_per_class: UInt64 = 5
   var simulation = Simulation.create()
-  for class in 1..words.length() / words_per_class {
-    let smaller = words[(class - 1) * words_per_class]
-    let size = words[class * words_per_class]
+  for class in 1..allocator.block_sizes.length() {
+    let smaller = allocator.block_sizes[class - 1].bytes
+    let size = allocator.block_sizes[class].bytes
     let block = mut simulation.allocate(smaller + 1)
     assert mut simulation.resize(block, old_bytes: smaller + 1, bytes: size) == block
     assert mut simulation.resize(block, old_bytes: size, bytes: smaller) != block
@@ -545,7 +545,7 @@ test "the fast paths use no stack slot" uses Panic {
     let Ok(lowered) = lower_routine(routine, test_system, counts_blocks: false) else {
       Panic.crash("the routine has no body")
     }
-    assert emission.build_memory_ssa(copy lowered).header.slots.is_empty()
+    assert assembly.build_memory_ssa(copy lowered).header.slots.is_empty()
   }
 }
 
@@ -785,7 +785,7 @@ test "every routine is well formed on each system" uses Panic {
   for os in [platform.Os.Linux, platform.Os.Macos] {
     for architecture in [platform.Architecture.X8664, platform.Architecture.Arm64] {
       for index, draft in build_all(platform.System(os, architecture), counts_blocks: false).enumerate() {
-        if ssa.check(copy draft) is Err(_) { Panic.crash("the routine at index ${index} is not well formed") }
+        if checker.check(copy draft) is Err(_) { Panic.crash("the routine at index ${index} is not well formed") }
       }
     }
   }
@@ -819,15 +819,28 @@ test "each static object and routine has its own symbol" uses Panic {
   assert distinct.length() == symbols.length()
 }
 
-test "a lock on macOS starts with the signature of its static initializer" {
-  let lock = render_static_object(
-    routines.StaticObject.StackLock,
-    platform.System(os: platform.Os.Macos, architecture: platform.Architecture.Arm64),
-  )
-  let expected: List[UInt8] = [0xA7, 0xAB, 0xAA, 0x32]
-  for index, byte in expected.enumerate() {
-    assert lock.bytes.get(index) == Some(byte)
+let macos: platform.System = platform.System(os: platform.Os.Macos, architecture: platform.Architecture.Arm64)
+
+test "each lock is zero in the image" {
+  for static_object in [routines.StaticObject.StackLock, routines.StaticObject.BlockDepots, routines.StaticObject.RunHeap] {
+    assert render_static_object(static_object, macos).bytes.all(fn(byte) { byte == 0 })
   }
+}
+
+test "a program on macOS writes the signature of its depots, its heap and its stack cache when it starts" uses Panic {
+  let Ok(lowered) = lower_routine(routines.Routine.StartProgram, macos, counts_blocks: false) else {
+    Panic.crash("the routine has no body")
+  }
+  let draft = assembly.build_memory_ssa(copy lowered)
+  var signed: UInt64 = 0
+  for block in draft.blocks {
+    for step in block.steps {
+      if step is Store(value, ..) && draft.values.get(value.index) is Some(Computed(Constant(bits: 0x32AAABA7, ..))) {
+        signed += 1
+      }
+    }
+  }
+  assert signed == 3
 }
 
 test "only a test image refers to the count of live blocks" uses Panic {
@@ -908,7 +921,7 @@ let test_system: platform.System = platform.System(os: platform.Os.Linux, archit
 fn build_finished_ssa(body: own Body) -> ssa.Draft
   uses Panic
 {
-  emission.build_memory_ssa((own body.finish()).expect("the body is finished"))
+  assembly.build_memory_ssa((own body.finish()).expect("the body is finished"))
 }
 
 fn build_all(system: platform.System, counts_blocks: Bool) -> List[ssa.Draft]
@@ -917,7 +930,7 @@ fn build_all(system: platform.System, counts_blocks: Bool) -> List[ssa.Draft]
   var drafts: List[ssa.Draft] = []
   for routine in routines.list_routines() {
     match lower_routine(routine, system, counts_blocks) {
-      Ok(lowered) => mut drafts.push(emission.build_memory_ssa(copy lowered))
+      Ok(lowered) => mut drafts.push(assembly.build_memory_ssa(copy lowered))
       Err(Unwritten(_)) => Panic.crash("${routines.routine_name(routine)} breaks its declared effects or ownership")
       Err(_) => Panic.crash("${routines.routine_name(routine)} has an undeclared callee")
     }
@@ -1543,7 +1556,7 @@ test "the fault handler does not call pthread_mutex_trylock" uses Panic {
   let Ok(lowered) = lower_routine(routines.Routine.HandleFault, test_system, counts_blocks: false) else {
     Panic.crash("the routine has no body")
   }
-  let draft = emission.build_memory_ssa(copy lowered)
+  let draft = assembly.build_memory_ssa(copy lowered)
   for index in 0..draft.header.functions.length() {
     if draft.header.functions.at(index) is Imported(symbol: imported, ..) {
       assert imported.name.text != "pthread_mutex_trylock"
@@ -1557,7 +1570,7 @@ test "program start registers the thread destructor with pthread_key_create" use
     let Ok(lowered) = lower_routine(routine, test_system, counts_blocks: false) else {
       Panic.crash("the routine has no body")
     }
-    assert emission.build_memory_ssa(copy lowered).header.referents.index_of(destructor) is Some(_)
+    assert assembly.build_memory_ssa(copy lowered).header.referents.index_of(destructor) is Some(_)
   }
 }
 

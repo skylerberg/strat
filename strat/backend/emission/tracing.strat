@@ -1,0 +1,336 @@
+use backend.emission.instructions
+use backend.emission.naming
+use backend.signature
+use backend.ssa
+use standard.collections
+
+internal theorem named_blocks_stay_named(blocks: List[TracedBlock], before: UInt64, after: UInt64)
+  requires before <= after && (forall i in 0..blocks.length() => block_names_places(blocks[i], before))
+  ensures forall i in 0..blocks.length() => block_names_places(blocks[i], after)
+{
+  assert forall i in 0..blocks.length() =>
+    {
+      assert block_names_places(blocks[i], before)
+      assert forall j in 0..blocks[i].steps.length() =>
+        {
+          assert instructions.step_names_places(blocks[i].steps[j].step, before)
+          instructions.named_steps_stay_named(blocks[i].steps[j].step, before, after)
+          instructions.step_names_places(blocks[i].steps[j].step, after)
+        }
+      block_names_places(blocks[i], after)
+    }
+}
+
+fn follow_referents(
+  places: collections.Interner[ssa.Place],
+  argument: naming.Argument,
+  place: signature.Place,
+) -> List[ssa.Place]
+  requires argument.is_named(places.length())
+{
+  let Pointing(referents, ..) = argument else {
+    return []
+  }
+  var followed: List[ssa.Place] = List.with_capacity(referents.length())
+  for index in 0..referents.length() {
+    mut followed.push(referents[index].follow(places, place))
+  }
+  own followed
+}
+
+fn follow_results(
+  places: collections.Interner[ssa.Place],
+  produced: naming.CallResult,
+  place: signature.Place,
+) -> List[ssa.Place]
+  requires naming.are_named(produced.places, places.length())
+{
+  var followed: List[ssa.Place] = List.with_capacity(produced.places.length())
+  for index in 0..produced.places.length() {
+    mut followed.push(ssa.follow_place(places.at(produced.places[index].index), place, is_inside: false))
+  }
+  own followed
+}
+
+fn locate(
+  places: collections.Interner[ssa.Place],
+  place: signature.Place,
+  arguments: List[naming.Argument],
+  results: List[naming.CallResult],
+) -> List[ssa.Place]
+  requires naming.arguments_are_named(arguments, places.length()) && naming.results_are_named(results, places.length())
+{
+  match place.root {
+    External => [copy naming.external_place]
+    StaticData => [copy naming.static_place]
+    Parameter(index) => if index < arguments.length() { follow_referents(places, arguments[index], place) } else { [] }
+    Result(index) => if index < results.length() { follow_results(places, results[index], place) } else { [] }
+  }
+}
+
+fn weaken(access: signature.Access, place: ssa.Place, is_only_referent: Bool) -> signature.Access {
+  if access is Read {
+    access
+  } else if place.root is StaticData && access is Write | FreePart {
+    signature.Access.Read
+  } else if place.root is External | StaticData {
+    signature.Access.Write
+  } else if access is Consume && (!is_only_referent || place.extent is Reachable) {
+    signature.Access.FreePart
+  } else {
+    access
+  }
+}
+
+fn add_access(effects: mut ssa.Footprint, access: signature.Access, place: ssa.Place) {
+  match access {
+    Read => mut effects.reads.push(copy place)
+    Write => mut effects.writes.push(copy place)
+    Consume => mut effects.consumes.push(copy place)
+    Create => mut effects.creates.push(copy place)
+    FreePart => {
+      mut effects.consumes.push(copy place)
+      mut effects.creates.push(copy place)
+    }
+  }
+}
+
+internal type RelatedPlaces(first: ssa.Place, second: ssa.Place)
+
+internal fn relate_each(related: mut List[RelatedPlaces], first: List[ssa.Place], second: List[ssa.Place]) {
+  for left in first {
+    for right in second {
+      if !(left.root is StaticData || right.root is StaticData) {
+        mut related.push(RelatedPlaces(first: copy left, second: copy right))
+      }
+    }
+  }
+}
+
+internal fn name_relations(places: mut collections.Interner[ssa.Place], related: List[RelatedPlaces]) -> List[naming.Relation]
+  ensures naming.relations_are_named(result, places.length()) && old(places).length() <= places.length()
+  ensures forall i in 0..old(places).length() => identical(places.model()[i], old(places).model()[i])
+{
+  var relations: List[naming.Relation] = List.with_capacity(related.length())
+  for pair in related
+    invariant naming.relations_are_named(relations, places.length()) && old(places).length() <= places.length()
+    invariant forall i in 0..old(places).length() => identical(places.model()[i], old(places).model()[i])
+  {
+    let first = naming.name_place(mut places, copy pair.first)
+    let second = naming.name_place(mut places, copy pair.second)
+    mut relations.push(naming.Relation(first, second))
+  }
+  own relations
+}
+
+fn list_result_referents(
+  places: collections.Interner[ssa.Place],
+  produced: signature.ScalarResult,
+  arguments: List[naming.Argument],
+) -> List[ssa.Place]
+  requires naming.arguments_are_named(arguments, places.length())
+{
+  let Pointing(sources, ..) = produced else {
+    return []
+  }
+  var referents: List[ssa.Place] = []
+  for source in sources {
+    if source is Within(place) {
+      mut referents.append(locate(places, place, arguments, results: []))
+    }
+  }
+  own referents
+}
+
+internal fn list_effects(
+  places: collections.Interner[ssa.Place],
+  called: signature.Signature,
+  arguments: List[naming.Argument],
+  results: List[naming.CallResult],
+) -> ssa.Footprint
+  requires naming.arguments_are_named(arguments, places.length()) && naming.results_are_named(results, places.length())
+{
+  var effects = ssa.Footprint(reads: [], writes: [], consumes: [], creates: [])
+  for effect in called.effects() {
+    let located = locate(places, effect.place, arguments, results)
+    let is_only_referent = located.length() == 1
+      && !(effect.place.root is Parameter(parameter)
+        && arguments.get(parameter) is Some(argument)
+        && points_inside(argument))
+    for place in located {
+      add_access(mut effects, weaken(effect.access, place, is_only_referent), place)
+    }
+  }
+  own effects
+}
+
+internal fn relate_call(
+  places: collections.Interner[ssa.Place],
+  called: signature.Signature,
+  arguments: List[naming.Argument],
+  results: List[naming.CallResult],
+) -> List[RelatedPlaces]
+  requires results.length() == signature.result_count(called.outcome())
+  requires naming.arguments_are_named(arguments, places.length()) && naming.results_are_named(results, places.length())
+{
+  var related: List[RelatedPlaces] = []
+  for declared in [called.entry_aliases(), called.return_aliases()] {
+    for alias in declared {
+      let first = locate(places, alias.first, arguments, results)
+      relate_each(mut related, first, locate(places, alias.second, arguments, results))
+    }
+  }
+  if called.outcome() is Returns(produced) {
+    for index in 0..produced.length() {
+      let whole = signature.Place(root: signature.Root.Result(index), path: [], extent: signature.Extent.Reachable)
+      let returned = follow_results(places, results[index], whole)
+      relate_each(mut related, returned.map(as_reachable), list_result_referents(places, produced[index], arguments))
+    }
+  }
+  own related
+}
+
+fn points_inside(argument: naming.Argument) -> Bool {
+  argument is Pointing(referents, ..) && referents.any(fn(referent) { referent is Inside(_) })
+}
+
+internal fn as_reachable(place: ssa.Place) -> ssa.Place {
+  ssa.Place(root: place.root, path: copy place.path, extent: signature.Extent.Reachable)
+}
+
+internal fn extend_place(place: ssa.Place, steps: List[signature.PathStep]) -> ssa.Place {
+  if place.root is StaticData | External {
+    return ssa.Place(root: place.root, path: [], extent: signature.Extent.Exact)
+  }
+  var path: List[signature.PathStep] = List.with_capacity(place.path.length() + steps.length())
+  mut path.append_items(place.path)
+  mut path.append_items(steps)
+  ssa.Place(root: place.root, own path, extent: signature.Extent.Exact)
+}
+
+internal fn list_entry_relations(described: signature.Signature) -> List[RelatedPlaces] {
+  var related: List[RelatedPlaces] = []
+  for alias in described.entry_aliases() {
+    relate_each(mut related, [ssa.name_in_callee(alias.first)], [ssa.name_in_callee(alias.second)])
+  }
+  own related
+}
+
+internal transparent proof fn block_names_places(block: TracedBlock, count: UInt64) -> Bool {
+  forall i in 0..block.steps.length() => instructions.step_names_places(block.steps[i].step, count)
+}
+
+internal type NamedFootprint(reads: List[naming.PlaceId], writes: List[naming.PlaceId], consumes: List[naming.PlaceId], creates: List[naming.PlaceId])
+
+internal type TracedStep(step: view instructions.Step, footprint: NamedFootprint)
+
+internal type TracedBlock(steps: List[TracedStep], ending: view instructions.Ending)
+
+fn name_footprint(places: mut collections.Interner[ssa.Place], footprint: ssa.Footprint) -> NamedFootprint
+  ensures naming.places_extend(old(places), places)
+{
+  NamedFootprint(
+    reads: naming.name_each(mut places, footprint.reads),
+    writes: naming.name_each(mut places, footprint.writes),
+    consumes: naming.name_each(mut places, footprint.consumes),
+    creates: naming.name_each(mut places, footprint.creates),
+  )
+}
+
+fn find_footprint(names: mut naming.Names, step: instructions.Step) -> NamedFootprint
+  requires instructions.step_is_declared(names, step)
+  ensures naming.names_extend(old(names), names)
+{
+  var footprint = NamedFootprint(reads: [], writes: [], consumes: [], creates: [])
+  match step {
+    Refine(..) => {}
+    Load(source, ..) => footprint.reads = source.location.places()
+    Store(target, ..) | AccessAtomically(target, ..) => footprint.writes = target.location.places()
+    Copy(target, source, ..) => {
+      footprint.reads = source.location.places()
+      footprint.writes = target.location.places()
+    }
+    Allocate(memory, ..) => footprint.creates = memory.location.places()
+    Adopt(memory, owner) => {
+      footprint.consumes = memory.places()
+      footprint.creates = owner.places()
+    }
+    Free(memory, ..) => footprint.consumes = memory.location.places()
+    Discard(memory) => footprint.consumes = memory.places()
+    Call(callee, arguments, results, ..) => {
+      let effects = list_effects(names.places, names.header.signature(callee), arguments, results)
+      footprint = name_footprint(mut names.places, effects)
+    }
+  }
+  own footprint
+}
+
+transparent proof fn traces(traced: TracedBlock, block: instructions.Block) -> Bool {
+  traced.steps.length() == block.steps.length()
+    && (forall i in 0..traced.steps.length() => identical(traced.steps[i].step, block.steps[i]))
+}
+
+theorem traced_blocks_name_places(traced: List[TracedBlock], blocks: List[instructions.Block], names: naming.Names)
+  requires traced.length() == blocks.length()
+  requires forall i in 0..traced.length() => traces(traced[i], blocks[i])
+  requires forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
+  ensures forall i in 0..traced.length() => block_names_places(traced[i], names.places.length())
+{
+  assert forall i in 0..traced.length() =>
+    {
+      assert traces(traced[i], blocks[i]) && instructions.steps_are_declared(names, blocks[i].steps)
+      assert forall j in 0..traced[i].steps.length() =>
+        {
+          assert instructions.step_is_declared(names, blocks[i].steps[j])
+          instructions.step_names_places(traced[i].steps[j].step, names.places.length())
+        }
+      block_names_places(traced[i], names.places.length())
+    }
+}
+
+fn trace_block(names: mut naming.Names, block: instructions.Block) -> TracedBlock
+  views block
+  requires instructions.steps_are_declared(names, block.steps)
+  ensures naming.names_extend(old(names), names) && traces(result, block)
+{
+  var steps: List[TracedStep] = List.with_capacity(block.steps.length())
+  for index in 0..block.steps.length()
+    invariant naming.names_extend(old(names), names) && instructions.steps_are_declared(names, block.steps)
+    invariant steps.length() == index && (forall i in 0..index => identical(steps[i].step, block.steps[i]))
+  {
+    let step = block.steps[index]
+    proof let before = names
+    let footprint = find_footprint(mut names, step)
+    proof {
+      instructions.declared_steps_stay_declared(before, names, block.steps)
+    }
+    mut steps.push(TracedStep(step, own footprint))
+  }
+  TracedBlock(own steps, ending: block.ending)
+}
+
+internal fn trace_blocks(names: mut naming.Names, blocks: List[instructions.Block]) -> List[TracedBlock]
+  views blocks
+  requires forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
+  ensures naming.names_extend(old(names), names)
+  ensures result.length() == blocks.length()
+  ensures forall i in 0..result.length() => block_names_places(result[i], names.places.length())
+{
+  var traced: List[TracedBlock] = List.with_capacity(blocks.length())
+  for index in 0..blocks.length()
+    invariant traced.length() == index && naming.names_extend(old(names), names)
+    invariant forall i in 0..index => traces(traced[i], blocks[i])
+    invariant forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
+  {
+    proof let before = names
+    let block = trace_block(mut names, blocks[index])
+    proof {
+      instructions.declared_blocks_stay_declared(before, names, blocks)
+    }
+    mut traced.push(own block)
+  }
+  proof {
+    traced_blocks_name_places(traced, blocks, names)
+  }
+  own traced
+}
