@@ -77,45 +77,147 @@ internal fn SequenceModel.element_at(self, symbols: mut symbols_module.SymbolTab
   sequence_get_term(mut symbols, self.element_type, seq_term, index_term: index)
 }
 
-internal type EvaluatedProjection =
-  | Reflected(term: logic.Term, value_type: types.Type)
-  | Field(field: types.FieldIndex, value_type: types.Type)
-  | TupleElement(index: UInt64, value_type: types.Type)
-  | VariantField(variant: types.VariantIndex, field: types.FieldIndex, value_type: types.Type)
-  | Deref(value_type: types.Type)
-  | Element(node: UInt64, index: logic.Term, base_model: SequenceModel, value_type: types.Type, origin: core.Origin)
-  | Range(node: UInt64, start: logic.Term, stop: Option[logic.Term], base_model: SequenceModel, value_type: types.Type, origin: core.Origin)
+internal type Step =
+  | Field(owner: types.Type, variant: Option[types.VariantIndex], field: types.FieldIndex, result: types.Type)
+  | Element(sequence: SequenceModel, index: logic.Term, origin: core.Origin)
+  | Range(sequence: SequenceModel, start: logic.Term, stop: Option[logic.Term], result: types.Type)
+  | Reflected(value: encoding.TypedTerm)
 
 internal type PlaceRoot =
   | Local(local: core.LocalId, value_type: types.Type)
   | Borrow(value: encoding.TypedTerm, origin: core.Origin)
   | Value(value: encoding.TypedTerm)
 
-internal type EvaluatedPlace(root: PlaceRoot, projections: List[EvaluatedProjection])
+internal type EvaluatedPlace(root: PlaceRoot, steps: List[Step])
 
-internal fn extract_evaluated_projection_type(projection: view EvaluatedProjection) -> view types.Type
-  cost time O(1)
+internal type Unwrapped(value: encoding.TypedTerm, steps: List[Step.Field])
+
+internal fn deref_step(borrow: types.Type) -> Step.Field {
+  Step.Field(owner: copy borrow, variant: None, field: encoding.mut_current_field, result: copy types.strip_mut(borrow))
+}
+
+internal fn unwrap_steps(core_definitions: core.Program, value_type: types.Type) -> List[Step.Field]
+  uses Panic, RunForever
 {
-  match projection {
-    Reflected(value_type, ..) | Field(value_type, ..)
-    | TupleElement(value_type, ..)
-    | VariantField(value_type, ..)
-    | Deref(value_type)
-    | Element(value_type, ..)
-    | Range(value_type, ..) => value_type
+  var steps: List[Step.Field] = []
+  var current = copy value_type
+  while true {
+    let step: Step.Field = if current is Mut(_) {
+      deref_step(current)
+    } else if type_properties.refinement_base(fn(id) { type_properties.program_type_shape(core_definitions, id) }, current) is Some(base) {
+      Step.Field(owner: copy current, variant: None, field: types.FieldIndex(0), result: own base)
+    } else { break }
+    current = copy step.result
+    mut steps.push(own step)
+  }
+  steps
+}
+
+internal fn unwrap_value(arena: mut logic.Arena, core_definitions: core.Program, source: encoding.TypedTerm) -> Unwrapped
+  uses Panic, RunForever
+{
+  let steps = unwrap_steps(core_definitions, source.value_type)
+  var value = copy source
+  for step in steps { value = select_field_step(mut arena, value.term, step) }
+  Unwrapped(own value, own steps)
+}
+
+internal fn field_steps(
+  core_definitions: core.Program, owner: types.Type, variant: Option[types.VariantIndex], field: types.FieldIndex, selected: own types.Type,
+) -> List[Step.Field]
+  uses Panic, RunForever
+{
+  var steps = unwrap_steps(core_definitions, owner)
+  let record = match steps.last() {
+    Some(step) => copy step.result
+    None => copy owner
+  }
+  mut steps.push(Step.Field(owner: own record, variant, field, result: own selected))
+  steps
+}
+
+internal fn find_field_path(
+  home: identity.DefinitionId, core_definitions: core.Program, value_type: types.Type,
+  selectors: List[(Option[types.VariantIndex], types.FieldIndex)],
+) -> Option[List[Step.Field]]
+  uses Panic, RunForever
+{
+  var path: List[Step.Field] = []
+  var current = copy value_type
+  for variant, field in selectors {
+    let entered = unwrap_steps(core_definitions, current)
+    if entered.last() is Some(step) { current = copy step.result }
+    mut path.append(own entered)
+    let result = encoding.find_field_type(home, core_definitions, current, variant, field)?
+    mut path.push(Step.Field(owner: own current, variant, field, result: copy result))
+    current = own result
+  }
+  Some(own path)
+}
+
+internal fn find_update_path(
+  home: identity.DefinitionId, core_definitions: core.Program, value_type: types.Type, path: List[core.Selector],
+) -> List[Step.Field]
+  uses Panic, RunForever
+{
+  match find_field_path(home, core_definitions, value_type, path.map(fn(selector) { (selector.variant, selector.field) })) {
+    Some(steps) => own steps
+    None => Panic.crash("Prover: invalid record update path on `${type_display.show_unnamed(value_type)}`")
   }
 }
 
-internal fn field_projections(steps: List[encoding.FieldStep], leaf_type: types.Type) -> List[EvaluatedProjection] {
-  var projections: List[EvaluatedProjection] = []
-  for index, step in steps.enumerate() {
-    let value_type = if index + 1 < steps.length() { copy steps[index + 1].owner_type } else { copy leaf_type }
-    match step.variant {
-      Some(variant) => mut projections.push(EvaluatedProjection.VariantField(variant, field: step.field, own value_type))
-      None => mut projections.push(EvaluatedProjection.Field(field: step.field, own value_type))
-    }
+internal fn append_fields(steps: mut List[Step], fields: List[Step.Field]) {
+  for field in fields { mut steps.push(copy field) }
+}
+
+internal fn widen_fields(fields: List[Step.Field]) -> List[Step] {
+  var steps: List[Step] = List.with_capacity(fields.length())
+  append_fields(mut steps, fields)
+  steps
+}
+
+internal fn select_field_step(arena: mut logic.Arena, whole: logic.Term, step: Step.Field) -> encoding.TypedTerm {
+  encoding.TypedTerm(
+    value_type: copy step.result,
+    term: encoding.select_field(mut arena, step.owner, step.variant, step.field, whole),
+  )
+}
+
+internal fn select_path(arena: mut logic.Arena, whole: logic.Term, path: List[Step.Field]) -> logic.Term {
+  var current = whole
+  for step in path { current = select_field_step(mut arena, current, step).term }
+  current
+}
+
+internal fn replace_path(
+  arena: mut logic.Arena, core_definitions: core.Program, whole: logic.Term, path: List[Step.Field], new_value: logic.Term,
+) -> logic.Term
+  uses Panic
+{
+  var owners: List[logic.Term] = List.with_capacity(path.length())
+  var current = whole
+  for index in 0..path.length()
+    invariant owners.length() == index
+  {
+    mut owners.push(current)
+    current = select_field_step(mut arena, current, path[index]).term
   }
-  projections
+  var updated = new_value
+  var index = path.length()
+  while index > 0
+    invariant index <= path.length()
+    invariant owners.length() == path.length()
+  {
+    index -= 1
+    let step = path[index]
+    let Some(field_count) = encoding.find_field_count(core_definitions, step.owner, step.variant) else {
+      Panic.crash("Prover: a write to field ${step.field.index} of `${type_display.show_unnamed(step.owner)}`")
+    }
+    updated = encoding.replace_field(
+      mut arena, step.owner, step.variant, field_count, step.field, whole: owners[index], new_value: updated,
+    )
+  }
+  updated
 }
 
 internal fn sequence_get_term(
@@ -411,17 +513,6 @@ internal fn unwrap_refinements(
 {
   let (unwrapped, _) = unwrap_refinement_chain(mut arena, core_definitions, source)
   own unwrapped
-}
-
-internal fn unwrap_refined_sequence(
-  arena: mut logic.Arena,
-  core_definitions: core.Program,
-  source: encoding.TypedTerm,
-) -> Option[(SequenceModel, encoding.TypedTerm)]
-  uses Panic, RunForever
-{
-  let unwrapped = unwrap_refinements(mut arena, core_definitions, source)
-  SequenceModel.of_builtin(unwrapped.value_type).map(fn(sequence) { (own sequence, copy unwrapped) })
 }
 
 fn widen_to_expected_type(
@@ -874,41 +965,17 @@ internal fn read_range_projection(
   encoding.TypedTerm(value_type: own resolved_result, term)
 }
 
-internal fn read_projection(
-  symbols: mut symbols_module.SymbolTable,
-  core_definitions: core.Program,
-  base: encoding.TypedTerm,
-  projection: EvaluatedProjection,
-) -> encoding.TypedTerm
-  uses Panic, RunForever
-  ensures identical(result.value_type, types.erase_views(extract_evaluated_projection_type(projection)))
+internal fn select_step(symbols: mut symbols_module.SymbolTable, base: encoding.TypedTerm, step: Step) -> encoding.TypedTerm
+  uses Panic
 {
-  let target_type = extract_evaluated_projection_type(projection)
-  match projection {
-    Reflected(term, ..) => encoding.TypedTerm(value_type: types.erase_views(target_type), term)
-    Field(field, ..) => {
-      let unwrapped = unwrap_refinements(mut symbols.arena, core_definitions, base)
-      select_projected_field(mut symbols.arena, base: unwrapped, variant: None, field: field, field_type: target_type)
-    }
-    TupleElement(index, ..) => {
-      let unwrapped = unwrap_refinements(mut symbols.arena, core_definitions, base)
-      select_projected_field(mut symbols.arena, base: unwrapped, variant: None, field: types.FieldIndex(index), field_type: target_type)
-    }
-    VariantField(variant, field, ..) => {
-      let unwrapped = unwrap_refinements(mut symbols.arena, core_definitions, base)
-      select_projected_field(mut symbols.arena, base: unwrapped, variant: Some(variant), field: field, field_type: target_type)
-    }
-    Deref(_) =>
-      select_projected_field(mut symbols.arena, base, variant: None, field: encoding.mut_current_field, field_type: target_type)
-    Element(index, base_model, ..) => {
-      let unwrapped = unwrap_refinements(mut symbols.arena, core_definitions, base)
-      let elem_term = base_model.element_at(mut symbols, unwrapped.term, index)
-      encoding.TypedTerm(value_type: types.erase_views(target_type), term: elem_term)
-    }
-    Range(start, stop, base_model, ..) => {
-      let unwrapped = unwrap_refinements(mut symbols.arena, core_definitions, base)
-      read_range_projection(mut symbols, base: unwrapped, base_model, start, stop, result_type: target_type)
-    }
+  match step {
+    Field as field => select_field_step(mut symbols.arena, base.term, field)
+    Reflected(value) => copy value
+    Element(sequence, index, ..) => encoding.TypedTerm(
+      value_type: copy sequence.element_type, term: sequence.element_at(mut symbols, base.term, index),
+    )
+    Range(sequence, start, stop, result) =>
+      read_range_projection(mut symbols, base, base_model: sequence, start, stop, result_type: result)
   }
 }
 

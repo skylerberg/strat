@@ -30,16 +30,18 @@ use type_properties
 internal type AccessedPlace(evaluated: terms.EvaluatedPlace, value: encoding.TypedTerm)
 
 internal type HeldStep =
-  | Static(projection: terms.EvaluatedProjection)
-  | Index(node: UInt64, index: logic.Term, value_type: types.Type, origin: core.Origin)
-  | Range(node: UInt64, start: logic.Term, stop: Option[logic.Term], value_type: types.Type, origin: core.Origin)
+  | Field(variant: Option[types.VariantIndex], field: types.FieldIndex, result: types.Type)
+  | Deref
+  | Index(node: UInt64, index: logic.Term, origin: core.Origin)
+  | Range(node: UInt64, start: logic.Term, stop: Option[logic.Term], result: types.Type, origin: core.Origin)
   | Reflected(value_type: types.Type)
 
 internal type HeldPlace(root: terms.PlaceRoot, steps: List[HeldStep])
 
 internal type PatternBinding(
   local: core.LocalId,
-  path: encoding.ResolvedFieldPath,
+  value_type: types.Type,
+  path: List[terms.Step.Field],
   guard: logic.Term,
   is_proof: Bool,
 )
@@ -54,7 +56,7 @@ internal type BoundPattern(
   bindings: List[PatternBinding],
 )
 
-internal fn BoundPattern.output(self, arena: mut logic.Arena, valuation: store_module.Valuation) -> encoding.TypedTerm
+internal fn BoundPattern.output(self, arena: mut logic.Arena, core_definitions: core.Program, valuation: store_module.Valuation) -> encoding.TypedTerm
   uses Panic
 {
   var term = self.input.term
@@ -62,7 +64,7 @@ internal fn BoundPattern.output(self, arena: mut logic.Arena, valuation: store_m
     let Some(value) = valuation.read_local(binding.local) else {
       Panic.crash("Prover: missing mutable pattern binding")
     }
-    let updated = encoding.replace_field_path(mut arena, term, binding.path.steps, value.term)
+    let updated = terms.replace_path(mut arena, core_definitions, term, binding.path, value.term)
     term = logic.ite(mut arena, condition: binding.guard, then_branch: updated, else_branch: term)
   }
   encoding.TypedTerm(value_type: copy self.input.value_type, term)
@@ -79,7 +81,7 @@ internal fn resolve_borrowed_place(lexical: store_module.LexicalScope, place: te
     index -= 1
     let Local(local, ..) = current.root else { break }
     let PatternBorrow(target: Some(target), bindings, ..) = lexical.bindings[index] else { continue }
-    var selected: Option[view encoding.ResolvedFieldPath] = None
+    var selected: Option[view List[terms.Step.Field]] = None
     for binding in bindings {
       if binding.local != local { continue }
       if binding.guard != logic.true_term() || selected is Some(_) {
@@ -89,10 +91,10 @@ internal fn resolve_borrowed_place(lexical: store_module.LexicalScope, place: te
       selected = Some(binding.path)
     }
     let Some(path) = selected else { continue }
-    var combined = copy target.projections
-    mut combined.append(terms.field_projections(path.steps, path.leaf_type))
-    mut combined.append(own current.projections)
-    current = (copy target) with (projections: own combined)
+    var combined = copy target.steps
+    terms.append_fields(mut combined, path)
+    mut combined.append(own current.steps)
+    current = (copy target) with (steps: own combined)
   }
   current
 }
@@ -503,19 +505,6 @@ fn check_range_bounds(
   resolved_stop
 }
 
-internal fn evaluate_static_projection(
-  scope: analysis.TypeScope,
-  projection: core.ProjectionKind.Field | core.ProjectionKind.Deref,
-  result_type: types.Type,
-) -> terms.EvaluatedProjection {
-  let value_type = types.substitute_erased(scope.substitution, result_type)
-  match projection {
-    Field(variant: Some(variant), index: field) => terms.EvaluatedProjection.VariantField(variant, field, own value_type)
-    Field(index: field, ..) => terms.EvaluatedProjection.Field(field, own value_type)
-    Deref => terms.EvaluatedProjection.Deref(own value_type)
-  }
-}
-
 internal fn access_place(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
@@ -534,68 +523,69 @@ internal fn access_place(
     Local(local, ..) => read_local(path, entry, local, in_old)?
     Borrow(value, ..) | Value(value) => copy value
   }
-  var projections: List[terms.EvaluatedProjection] = List.with_capacity(held.steps.length())
-  for step in held.steps {
-    let projection = match step {
-      Static(projection) => copy projection
-      Reflected(value_type) => {
-        let term = arrive_valid(mut symbols, mut path, model, scope, label: "field", value_type)
-        terms.EvaluatedProjection.Reflected(term, value_type: copy value_type)
-      }
-      Index(node, index, value_type, origin) => {
-        let sequence = enter_sequence(mut symbols, model, mut current)
+  var steps: List[terms.Step] = List.with_capacity(held.steps.length())
+  for held_step in held.steps {
+    if !(held_step is Deref | Reflected(_)) {
+      let entered = terms.unwrap_value(mut symbols.arena, model.core_definitions, current)
+      terms.append_fields(mut steps, entered.steps)
+      current = own entered.value
+    }
+    let step: terms.Step = match held_step {
+      Deref => terms.deref_step(current.value_type)
+      Field(variant, field, result) => terms.Step.Field(owner: copy current.value_type, variant, field, result: copy result)
+      Reflected(value_type) => terms.Step.Reflected(encoding.TypedTerm(
+        value_type: copy value_type,
+        term: arrive_valid(mut symbols, mut path, model, scope, label: "field", value_type),
+      ))
+      Index(node, index, origin) => {
+        let sequence = require_sequence(current.value_type)
         check_element_bounds(mut symbols, mut path, scope, allowed, sequence, current.term, index, origin)
         mut path.project(disjoint_pairs, node, origin, ir.Projection.IndexSpan(index))
-        terms.EvaluatedProjection.Element(node, index, base_model: own sequence, value_type: copy value_type, origin)
+        terms.Step.Element(own sequence, index, origin)
       }
-      Range(node, start, stop, value_type, origin) => {
-        let sequence = enter_sequence(mut symbols, model, mut current)
+      Range(node, start, stop, result, origin) => {
+        let sequence = require_sequence(current.value_type)
         let resolved_stop = check_range_bounds(mut symbols, mut path, scope, allowed, sequence, current.term, start, stop, origin)
         mut path.project(disjoint_pairs, node, origin, ir.Projection.SliceSpan(start, stop: resolved_stop))
-        terms.EvaluatedProjection.Range(node, start, stop, base_model: own sequence, value_type: copy value_type, origin)
+        terms.Step.Range(own sequence, start, stop, result: copy result)
       }
     }
-    let projected = terms.read_projection(mut symbols, model.core_definitions, current, projection)
-    mut path.assume(encoding.make_in_range(mut symbols.arena, projected.value_type, projected.term))
-    if projection is Range(start, stop, base_model, ..) {
+    let selected = terms.select_step(mut symbols, current, step)
+    mut path.assume(encoding.make_in_range(mut symbols.arena, selected.value_type, selected.term))
+    if step is Range(sequence, start, stop, ..) {
       for fact in terms.make_slice_facts(
-        mut symbols, model.core_definitions, base: current, base_model, slice: projected, start_term: start, stop_term: stop,
+        mut symbols, model.core_definitions, base: current, base_model: sequence, slice: selected, start_term: start, stop_term: stop,
       ) {
         mut path.assume(fact)
       }
     }
-    if projection is Range(..) | Element(..) {
-      assume_valid(mut symbols, mut path, model, scope, projected.value_type, projected.term)
+    if step is Range(..) | Element(..) {
+      assume_valid(mut symbols, mut path, model, scope, selected.value_type, selected.term)
     }
-    current = own projected
-    mut projections.push(own projection)
+    current = own selected
+    mut steps.push(own step)
   }
-  Some(AccessedPlace(evaluated: terms.EvaluatedPlace(root: copy held.root, own projections), value: own current))
+  Some(AccessedPlace(evaluated: terms.EvaluatedPlace(root: copy held.root, own steps), value: own current))
 }
 
 internal fn reread_place(
-  symbols: mut symbols_module.SymbolTable, path: path_module.Path, model: lowering.ProgramModel, place: terms.EvaluatedPlace,
+  symbols: mut symbols_module.SymbolTable, path: path_module.Path, place: terms.EvaluatedPlace,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
   let Local(local, ..) = place.root else { return None }
   var current = path.view_valuation()?.read_local(local)?
-  for projection in place.projections {
-    current = terms.read_projection(mut symbols, model.core_definitions, current, projection)
-  }
+  for step in place.steps { current = terms.select_step(mut symbols, current, step) }
   Some(own current)
 }
 
-fn enter_sequence(
-  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, current: mut encoding.TypedTerm,
-) -> terms.SequenceModel
-  uses Panic, RunForever
+internal fn require_sequence(value_type: types.Type) -> terms.SequenceModel
+  uses Panic
 {
-  let Some((sequence, unwrapped)) = terms.unwrap_refined_sequence(mut symbols.arena, model.core_definitions, current) else {
-    Panic.crash("Prover: indexing `${type_display.show_unnamed(current.value_type)}`, which has no sequence model")
+  match terms.SequenceModel.of_builtin(value_type) {
+    Some(sequence) => own sequence
+    None => Panic.crash("Prover: indexing `${type_display.show_unnamed(value_type)}`, which has no sequence model")
   }
-  current = own unwrapped
-  sequence
 }
 
 fn assume_sequence_frame(
@@ -949,22 +939,17 @@ fn expression_reads_field(expression: core.Expression, receiver: core.LocalId, f
   finder.reads_field
 }
 
-fn field_update_preserves_direct_invariants(
-  model: lowering.ProgramModel,
-  scope: analysis.TypeScope,
-  record_type: types.Type,
-  field_index: types.FieldIndex,
-) -> Bool
+fn field_update_preserves_direct_invariants(model: lowering.ProgramModel, scope: analysis.TypeScope, step: terms.Step.Field) -> Bool
   uses Panic, RunForever
 {
-  let resolved = types.substitute_erased(scope.substitution, record_type)
-  match resolved {
+  if step.variant is Some(_) && encoding.is_hidden_type(scope.home, model.core_definitions, step.owner) { return false }
+  match step.owner {
     Tuple(..) | Mut(..) => true
-    Named((definition: definition_id, ..)) => {
+    Named((definition: definition_id, ..)) | Variants(applied: (definition: definition_id, ..), ..) => {
       let declared = model.core_definitions.types[definition_id]
       let Checked(receiver, ..) = declared.clauses else { return true }
       if model.home_module(scope.home) != declared.header.module { return false }
-      quantification.invariants(declared.clauses).all(fn(inv) { !expression_reads_field(inv, receiver.id, field_index) })
+      quantification.invariants(declared.clauses).all(fn(inv) { !expression_reads_field(inv, receiver.id, step.field) })
     }
     _ => false
   }
@@ -999,178 +984,83 @@ internal fn discharge_borrow_checks(
   }
 }
 
-fn update_chain(
+fn update_steps(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
   model: lowering.ProgramModel,
   scope: analysis.TypeScope,
   updates: mut List[BorrowCheck],
   base: encoding.TypedTerm,
-  projections: List[terms.EvaluatedProjection],
+  steps: List[terms.Step],
   position: UInt64,
   new_value: logic.Term,
 ) -> logic.Term
   uses Panic, RunForever
-  requires position <= projections.length()
-  decreases projections.length() - position
+  requires position <= steps.length()
+  decreases steps.length() - position
 {
-  if position == projections.length() {
+  if position == steps.length() {
     return new_value
   }
-  match projections[position] {
-    Field(..) | TupleElement(..) | Deref(_) => {
-      let first_field = match projections[position] {
-        Field(field, ..) => field
-        TupleElement(index, ..) => types.FieldIndex(index)
-        _ => encoding.mut_current_field
-      }
-      var fields: List[types.FieldIndex] = [first_field]
-      var inner_base = terms.read_projection(mut symbols, model.core_definitions, base, projection: projections[position])
+  var inner = terms.select_step(mut symbols, base, steps[position])
+  match steps[position] {
+    Reflected(..) => Panic.crash("A reflected field is read-only")
+    Field as first => {
+      var fields: List[terms.Step.Field] = [copy first]
       var next_position = position + 1
-      while next_position < projections.length()
-        invariant position < next_position && next_position <= projections.length()
-        decreases projections.length() - next_position
+      while next_position < steps.length()
+        invariant position < next_position && next_position <= steps.length()
+        decreases steps.length() - next_position
       {
-        let field_index = match projections[next_position] {
-          Field(field, ..) => field
-          TupleElement(index, ..) => types.FieldIndex(index)
-          Deref(_) => encoding.mut_current_field
-          Reflected(..) | VariantField(..) | Element(..) | Range(..) => break
+        match steps[next_position] {
+          Field as field => {
+            inner = terms.select_field_step(mut symbols.arena, inner.term, field)
+            mut fields.push(copy field)
+          }
+          _ => break
         }
-        mut fields.push(field_index)
-        inner_base = terms.read_projection(mut symbols, model.core_definitions, base: inner_base, projection: projections[next_position])
         next_position += 1
       }
-      let updated_part = update_chain(
-        mut symbols, mut path, model, scope, mut updates,
-        base: inner_base, projections: projections, position: next_position, new_value: new_value,
-      )
-      let Some(resolved_path) = encoding.resolve_field_path(
-        scope.source,
-        model.core_definitions,
-        value_type: base.value_type,
-        fields: fields,
-      ) else {
-        Panic.crash("Prover: unable to update field of `${type_display.show_unnamed(base.value_type)}`")
-      }
-      let replaced = encoding.replace_field_path(mut symbols.arena, whole: base.term, steps: resolved_path.steps, new_value: updated_part)
+      let updated = update_steps(mut symbols, mut path, model, scope, mut updates, inner, steps, next_position, new_value)
+      let replaced = terms.replace_path(mut symbols.arena, model.core_definitions, base.term, fields, updated)
       let named = name_updated_aggregate(mut symbols, mut path, value_type: base.value_type, updated: replaced)
-      if is_known_valid(symbols.arena, path, value_type: base.value_type, term: base.term)
-        && (!invariants_module.has_type_invariants(model, scope, value_type: inner_base.value_type)
-          || is_known_valid(symbols.arena, path, value_type: inner_base.value_type, term: updated_part))
-        && resolved_path.steps.all(fn(step) {
-          field_update_preserves_direct_invariants(model, scope, record_type: step.owner_type, field_index: step.field)
-        })
+      if is_known_valid(symbols.arena, path, base.value_type, base.term)
+        && (!invariants_module.has_type_invariants(model, scope, inner.value_type)
+          || is_known_valid(symbols.arena, path, inner.value_type, updated))
+        && fields.all(fn(field) { field_update_preserves_direct_invariants(model, scope, field) })
       {
-        assume_valid(mut symbols, mut path, model, scope, value_type: base.value_type, term: named)
-      } else {
-        let record_type = types.erase_views(base.value_type)
-        if encoding.find_constructors(current: scope.home, core_definitions: model.core_definitions, value_type: record_type) is Some(shapes)
-          && encoding.find_variant_fields(shapes, variant: None) is Some(record_fields)
-        {
-          match mut path.state {
-            Live(store) => mut store.note_valid_fields(symbols.arena, record_type, record: named, fields: record_fields)
-            Dead => {}
-          }
+        assume_valid(mut symbols, mut path, model, scope, base.value_type, named)
+      } else if encoding.find_constructors(scope.home, model.core_definitions, base.value_type) is Some(shapes)
+        && encoding.find_variant_fields(shapes, variant: None) is Some(record_fields)
+      {
+        match mut path.state {
+          Live(store) => mut store.note_valid_fields(symbols.arena, base.value_type, record: named, fields: record_fields)
+          Dead => {}
         }
       }
       named
     }
-    Reflected(..) => Panic.crash("A reflected field is read-only")
-    VariantField(variant, field, ..) => {
-      let inner_base = terms.read_projection(mut symbols, model.core_definitions, base, projection: projections[position])
-      let updated_inner = update_chain(
-        mut symbols, mut path, model, scope, mut updates,
-        base: inner_base, projections: projections, position: position + 1, new_value: new_value,
-      )
-      let Some(field_count) = encoding.find_field_count(
-        model.core_definitions,
-        value_type: base.value_type,
-        variant: Some(variant),
-      ) else {
-        Panic.crash("Prover: a write to ${field.index} of `${type_display.show_unnamed(base.value_type)}`")
-      }
-      let replaced = encoding.replace_field(
-        mut symbols.arena,
-        value_type: base.value_type,
-        variant: Some(variant),
-        field_count: field_count,
-        field: field,
-        whole: base.term,
-        new_value: updated_inner,
-      )
-      let named = name_updated_aggregate(mut symbols, mut path, value_type: base.value_type, updated: replaced)
-      let resolved_base = types.substitute_erased(scope.substitution, base.value_type)
-      if is_known_valid(symbols.arena, path, value_type: base.value_type, term: base.term)
-        && (!invariants_module.has_type_invariants(model, scope, value_type: inner_base.value_type)
-          || is_known_valid(symbols.arena, path, value_type: inner_base.value_type, term: updated_inner))
-        && !encoding.is_hidden_type(current: scope.home, core_definitions: model.core_definitions, value_type: resolved_base)
-        && !invariants_module.has_direct_type_invariants(model, scope, resolved: resolved_base)
-      {
-        assume_valid(mut symbols, mut path, model, scope, value_type: base.value_type, term: named)
-      }
-      named
-    }
-    Element(index, base_model, origin, ..) => {
-      let inner_base = terms.read_projection(mut symbols, model.core_definitions, base, projection: projections[position])
-      let updated_element = update_chain(
-        mut symbols, mut path, model, scope, mut updates,
-        base: inner_base, projections: projections, position: position + 1, new_value: new_value,
-      )
-      let updated_col = update_element_collection(
+    Element(sequence, index, origin) => {
+      let updated = update_steps(mut symbols, mut path, model, scope, mut updates, inner, steps, position + 1, new_value)
+      let collection = update_element_collection(
         mut symbols, mut path, current: scope.source, core_definitions: model.core_definitions,
-        base_model: base_model, before: base.term, index: index, element_value: updated_element,
+        base_model: sequence, before: base.term, index, element_value: updated,
       )
       mut updates.push(BorrowCheck.Element(
         origin,
-        element: encoding.TypedTerm(value_type: copy inner_base.value_type, term: updated_element),
-        collection: encoding.TypedTerm(value_type: copy base.value_type, term: updated_col),
+        element: encoding.TypedTerm(value_type: copy inner.value_type, term: updated),
+        collection: encoding.TypedTerm(value_type: copy base.value_type, term: collection),
       ))
-      updated_col
+      collection
     }
-    Range(start, stop, base_model, ..) => {
-      let inner_base = terms.read_projection(mut symbols, model.core_definitions, base, projection: projections[position])
-      let updated_range = update_chain(
-        mut symbols, mut path, model, scope, mut updates,
-        base: inner_base, projections: projections, position: position + 1, new_value: new_value,
-      )
-      let is_mut = types.erase_views(base.value_type) is Mut(_)
-      let unwrapped = if is_mut {
-        encoding.TypedTerm(
-          value_type: copy base_model.collection_type,
-          term: encoding.select_field(
-            mut symbols.arena,
-            value_type: types.erase_views(base.value_type),
-            variant: None,
-            field: encoding.mut_current_field,
-            term: base.term,
-          ),
-        )
-      } else {
-        copy base
-      }
-      let updated_col = update_range_collection(
+    Range(sequence, start, stop, ..) => {
+      let updated = update_steps(mut symbols, mut path, model, scope, mut updates, inner, steps, position + 1, new_value)
+      let collection = update_range_collection(
         mut symbols, mut path, current: scope.source, core_definitions: model.core_definitions,
-        base_model: base_model,
-        before: unwrapped.term, start: start, stop: stop, range_type: inner_base.value_type, range_value: updated_range,
+        base_model: sequence, before: base.term, start, stop, range_type: inner.value_type, range_value: updated,
       )
-      assume_valid(mut symbols, mut path, model, scope, value_type: unwrapped.value_type, term: updated_col)
-      if is_mut {
-        let replaced = encoding.replace_field(
-          mut symbols.arena,
-          value_type: base.value_type,
-          variant: None,
-          field_count: 2,
-          field: encoding.mut_current_field,
-          whole: base.term,
-          new_value: updated_col,
-        )
-        let named = name_updated_aggregate(mut symbols, mut path, value_type: base.value_type, updated: replaced)
-        assume_valid(mut symbols, mut path, model, scope, value_type: base.value_type, term: named)
-        named
-      } else {
-        updated_col
-      }
+      assume_valid(mut symbols, mut path, model, scope, base.value_type, collection)
+      collection
     }
   }
 }
@@ -1180,11 +1070,11 @@ fn BoundPattern.temporary_borrows(
 ) -> List[BorrowCheck] {
   var borrows: List[BorrowCheck] = []
   for binding in self.bindings {
-    for index, step in binding.path.steps.enumerate() {
-      if (step.owner_type is Mut(_)) {
-        let term = encoding.select_field_path(mut arena, whole: output, steps: binding.path.steps[..index])
+    for index, step in binding.path.enumerate() {
+      if step.owner is Mut(_) {
+        let term = terms.select_path(mut arena, output, binding.path[..index])
         if !borrows.any(fn(borrow) { borrow is Temporary(value, guard, ..) && value.term == term && guard == binding.guard }) {
-          let value = encoding.TypedTerm(value_type: copy step.owner_type, term)
+          let value = encoding.TypedTerm(value_type: copy step.owner, term)
           mut borrows.push(BorrowCheck.Temporary(origin, own value, guard: binding.guard))
         }
       }
@@ -1200,36 +1090,34 @@ internal type PlaceWrite =
 
 fn update_base_projections(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
-  scope: analysis.TypeScope, base: encoding.TypedTerm, projections: List[terms.EvaluatedProjection], new_value: logic.Term,
+  scope: analysis.TypeScope, base: encoding.TypedTerm, steps: List[terms.Step], new_value: logic.Term,
   tracked: Option[logic.Term], write: PlaceWrite,
 ) -> (logic.Term, List[BorrowCheck])
   uses Panic, RunForever
 {
   var checks: List[BorrowCheck] = []
-  let updated = update_chain(
-    mut symbols, mut path, model, scope, mut checks, base, projections, position: 0, new_value: new_value,
-  )
+  let updated = update_steps(mut symbols, mut path, model, scope, mut checks, base, steps, position: 0, new_value)
   if tracked is Some(covered) && (path.tracks_costs || write is ProofAssignment) {
-    costs.charge_projection_changes(mut symbols, mut path, model, scope, base, updated, projections, covered, write)
+    costs.charge_projection_changes(mut symbols, mut path, model, scope, base, updated, steps, covered, write)
   }
   (updated, own checks)
 }
 
 fn update_local_place(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
-  scope: analysis.TypeScope, local: core.LocalId, value_type: types.Type, projections: List[terms.EvaluatedProjection], new_value: logic.Term,
+  scope: analysis.TypeScope, local: core.LocalId, value_type: types.Type, steps: List[terms.Step], new_value: logic.Term,
   tracked: Option[logic.Term], write: PlaceWrite,
 ) -> List[BorrowCheck]
   uses Panic, RunForever
 {
-  if projections.is_empty() {
+  if steps.is_empty() {
     mut path.bind_local(local, value_type, new_value)
     return []
   }
   let Some(store) = path.view_store() else { return [] }
   let Some(base) = store.valuation.read_local(local) else { Panic.crash("Prover: writing to unbound local") }
   let (updated, checks) = update_base_projections(
-    mut symbols, mut path, model, scope, base, projections, new_value, tracked, write,
+    mut symbols, mut path, model, scope, base, steps, new_value, tracked, write,
   )
   mut path.bind_local(local, base.value_type, updated)
   checks
@@ -1244,12 +1132,12 @@ internal fn update_evaluated_place(
 {
   match place.root {
     Local(local, value_type) => update_local_place(
-      mut symbols, mut path, model, scope, local, value_type, place.projections, new_value, tracked, write,
+      mut symbols, mut path, model, scope, local, value_type, place.steps, new_value, tracked, write,
     )
     Borrow(value: borrow, origin) => {
       if !path.is_live() { return [] }
       let (updated, borrow_checks) = update_base_projections(
-        mut symbols, mut path, model, scope, base: borrow, projections: place.projections, new_value, tracked, write,
+        mut symbols, mut path, model, scope, base: borrow, steps: place.steps, new_value, tracked, write,
       )
       var checks = own borrow_checks
       mut checks.push(BorrowCheck.Temporary(origin, value: encoding.TypedTerm(value_type: copy borrow.value_type, term: updated), guard: logic.true_term()))
@@ -1271,9 +1159,9 @@ internal fn check_mutated_place(
   let Some(root) = store.valuation.read_local(local) else { return }
   var owner = own root
   var index: UInt64 = 0
-  while index < place.projections.length() || include_target
-    invariant index <= place.projections.length()
-    decreases place.projections.length() - index
+  while index < place.steps.length() || include_target
+    invariant index <= place.steps.length()
+    decreases place.steps.length() - index
   {
     if invariants_module.has_direct_type_invariants(model, scope, resolved: owner.value_type) {
       check_valid(
@@ -1281,8 +1169,8 @@ internal fn check_mutated_place(
         owner.value_type, owner.term, verification.InvariantMoment.AfterMutation,
       )
     }
-    if index >= place.projections.length() { break }
-    owner = terms.read_projection(mut symbols, model.core_definitions, owner, place.projections[index])
+    if index >= place.steps.length() { break }
+    owner = terms.select_step(mut symbols, owner, place.steps[index])
     index += 1
   }
 }
@@ -1298,15 +1186,7 @@ internal fn write_evaluated_place(
   discharge_borrow_checks(mut symbols, mut path, model, scope, allowed, checks)
 }
 
-internal type ChangedPlace(local: core.LocalId, projections: List[terms.EvaluatedProjection], is_elements: Bool)
-
-internal fn ChangedPlace.to_footprint(self) -> WriteFootprint {
-  WriteFootprint(
-    local: copy self.local,
-    projections: self.projections.map(fn(step) { WriteStep.Static(copy step) }),
-    is_elements: self.is_elements,
-  )
-}
+internal type ChangedPlace(local: core.LocalId, steps: List[terms.Step], is_elements: Bool)
 
 internal fn assume_length_preserved(
   arena: mut logic.Arena, path: mut path_module.Path,
@@ -1335,17 +1215,17 @@ internal fn apply_region_write(
   let Some(root) = store.valuation.read_local(place.local) else { return }
   var current = own root
   var guard = logic.true_term()
-  for projection in place.projections {
-    let defined = match projection {
-      VariantField(variant, ..) => encoding.test_variant(mut symbols.arena, current.value_type, variant, current.term, is_hidden: false)
-      Element(index, base_model, ..) => {
-        let length = base_model.length_term(mut symbols.arena, current.term)
+  for step in place.steps {
+    let defined = match step {
+      Field(variant: Some(variant), ..) => encoding.test_variant(mut symbols.arena, current.value_type, variant, current.term, is_hidden: false)
+      Element(sequence, index, ..) => {
+        let length = sequence.length_term(mut symbols.arena, current.term)
         logic.make_index_in_bounds(mut symbols.arena, index, bound: length)
       }
-      Reflected(..) | Field(..) | TupleElement(..) | Deref(_) | Range(..) => logic.true_term()
+      Reflected(..) | Field(..) | Range(..) => logic.true_term()
     }
     guard = logic.and(mut symbols.arena, left: guard, right: defined)
-    current = terms.read_projection(mut symbols, model.core_definitions, base: current, projection: projection)
+    current = terms.select_step(mut symbols, current, step)
   }
   if guard == logic.false_term() { return }
   if guard == logic.true_term() {
@@ -1371,14 +1251,12 @@ fn write_region_value(
     Branch(post) => {
       let Some(root) = post.read_local(place.local) else { Panic.crash("Prover: missing local after a concurrent branch") }
       var output = own root
-      for projection in place.projections {
-        output = terms.read_projection(mut symbols, model.core_definitions, base: output, projection: projection)
-      }
+      for step in place.steps { output = terms.select_step(mut symbols, output, step) }
       output.term
     }
     Havoc(assumes_root_valid) => {
       let fresh = mut path.arrive(mut symbols, label: "havoc", value_type: current.value_type)
-      if assumes_root_valid || !place.projections.is_empty() {
+      if assumes_root_valid || !place.steps.is_empty() {
         assume_valid(mut symbols, mut path, model, scope, value_type: current.value_type, term: fresh)
       }
       if place.is_elements {
@@ -1389,41 +1267,32 @@ fn write_region_value(
   }
   let checks = update_local_place(
     mut symbols, mut path, model, scope,
-    local: place.local, value_type: current.value_type, projections: place.projections, new_value: value, tracked: None,
+    local: place.local, value_type: current.value_type, steps: place.steps, new_value: value, tracked: None,
     write: PlaceWrite.Update,
   )
   discharge_borrow_checks(mut symbols, mut path, model, scope, allowed, checks)
 }
 
-fn projection_matches(left: terms.EvaluatedProjection, right: terms.EvaluatedProjection) -> Bool
-  cost time O(1)
-{
-  match left {
-    Field(field: left_field, ..) => match right {
-      Field(field: right_field, ..) => left_field == right_field
-      _ => false
-    }
-    Deref(..) => right is Deref(..)
-    TupleElement(index, ..) => right is TupleElement(index: other, ..) && index == other
-    VariantField(variant, field, ..) => right is VariantField(variant: other, field: other_field, ..)
-      && variant == other && field == other_field
-    Element(index, ..) => right is Element(index: other, ..) && index == other
-    Reflected(..) | Range(..) => false
+fn step_matches(left: terms.Step, right: terms.Step) -> Bool {
+  match left, right {
+    Field(variant, field, ..), Field(variant: other_variant, field: other_field, ..) => variant == other_variant && field == other_field
+    Element(index, ..), Element(index: other, ..) => index == other
+    _, _ => false
   }
 }
 
 fn place_covers(broader: ChangedPlace, narrower: ChangedPlace) -> Bool {
-  if broader.local != narrower.local || broader.projections.length() > narrower.projections.length() {
+  if broader.local != narrower.local || broader.steps.length() > narrower.steps.length() {
     return false
   }
-  for index in 0..broader.projections.length() {
-    if !projection_matches(broader.projections[index], narrower.projections[index]) {
+  for index in 0..broader.steps.length() {
+    if !step_matches(broader.steps[index], narrower.steps[index]) {
       return false
     }
   }
   if !broader.is_elements { return true }
-  let depth = broader.projections.length()
-  if depth == narrower.projections.length() { narrower.is_elements } else { narrower.projections[depth] is Element(..) }
+  let depth = broader.steps.length()
+  if depth == narrower.steps.length() { narrower.is_elements } else { narrower.steps[depth] is Element(..) }
 }
 
 fn deduplicate_changed_places(places: List[ChangedPlace]) -> List[ChangedPlace] {
@@ -1444,32 +1313,30 @@ type WriteIndex =
   | Local(local: core.LocalId)
 
 type WriteStep =
-  | Static(projection: terms.EvaluatedProjection)
-  | Element(node: UInt64, index: WriteIndex, sequence: terms.SequenceModel, origin: core.Origin)
+  | Field(step: terms.Step.Field)
+  | Element(index: WriteIndex, sequence: terms.SequenceModel, origin: core.Origin)
 
-internal type WriteFootprint(local: core.LocalId, projections: List[WriteStep], is_elements: Bool)
+internal type WriteFootprint(local: core.LocalId, steps: List[WriteStep], is_elements: Bool)
 
 fn WriteFootprint.evaluate(self, arena: mut logic.Arena, entry: store_module.Valuation, written: Set[core.LocalId]) -> ChangedPlace {
-  var projections: List[terms.EvaluatedProjection] = []
-  for step in self.projections {
-    match step {
-      Static(projection) => mut projections.push(copy projection)
-      Element(node, index, sequence, origin) => {
+  var steps: List[terms.Step] = []
+  for write in self.steps {
+    match write {
+      Field(step) => mut steps.push(copy step)
+      Element(index, sequence, origin) => {
         let position = match index {
           Constant(value) => Some(mut arena.integer(copy value))
           Local(local) if !written.contains(local) => entry.read_local(local).map(fn(value) { value.term })
           Local(_) => None
         }
         let Some(term) = position else {
-          return ChangedPlace(local: copy self.local, projections: own projections, is_elements: true)
+          return ChangedPlace(local: copy self.local, own steps, is_elements: true)
         }
-        mut projections.push(terms.EvaluatedProjection.Element(
-          node, index: term, base_model: copy sequence, value_type: copy sequence.element_type, origin: origin,
-        ))
+        mut steps.push(terms.Step.Element(sequence: copy sequence, index: term, origin))
       }
     }
   }
-  ChangedPlace(local: copy self.local, projections: own projections, is_elements: self.is_elements)
+  ChangedPlace(local: copy self.local, own steps, is_elements: self.is_elements)
 }
 
 internal fn evaluate_region_writes(arena: mut logic.Arena, footprints: List[WriteFootprint], entry: store_module.Valuation) -> List[ChangedPlace] {
@@ -1495,10 +1362,10 @@ fn source_write(
   let Local(index) = change.place.root else { return None }
   let info = locals[index]
   let Source(local: Some((id: local, ..)), ..) = info.kind else { return None }
-  var projections: List[WriteStep] = []
+  var steps: List[WriteStep] = []
   var current = types.substitute_erased(scope.substitution, info.local_type)
   for projection in change.place.projections {
-    let step = match projection {
+    let (variant, field): (Option[types.VariantIndex], types.FieldIndex) = match projection {
       Element(selection: Index(node) | Iteration(node), index, origin, ..) => {
         let position = match index {
           Immediate(value: Integer(value), ..) => Some(WriteIndex.Constant(copy value))
@@ -1506,43 +1373,33 @@ fn source_write(
         }
         if position is Some(selected) && terms.SequenceModel.of_builtin(current) is Some(sequence) {
           current = copy sequence.element_type
-          mut projections.push(WriteStep.Element(node, index: copy selected, sequence: own sequence, origin: origin))
+          mut steps.push(WriteStep.Element(index: copy selected, own sequence, origin))
           continue
         }
-        return Some(WriteFootprint(local: copy local, projections: own projections, is_elements: true))
+        return Some(WriteFootprint(local: copy local, own steps, is_elements: true))
       }
-      Range(..) => return Some(WriteFootprint(local: copy local, projections: own projections, is_elements: false))
-      DerefMut => terms.EvaluatedProjection.Deref(value_type: copy types.strip_mut(current))
+      Range(..) => return Some(WriteFootprint(local: copy local, own steps, is_elements: false))
       DerefView => continue
-      TupleElement(index: position) => {
-        let tuple = types.strip_mut(types.strip_view(current))
-        let Tuple(elements) = tuple else {
-          Panic.crash("Prover: tuple projection on a non-tuple")
-        }
-        let element = elements[position]
-        terms.EvaluatedProjection.TupleElement(index: position, value_type: copy element)
+      DerefMut => {
+        let step = terms.deref_step(current)
+        current = copy step.result
+        mut steps.push(WriteStep.Field(own step))
+        continue
       }
-      Field(field) | FixedField(field, ..) | SelectedField(field, ..) => {
-        let variant = match projection {
-          FixedField(variant, ..) | SelectedField(variant, ..) => Some(variant)
-          _ => None
-        }
-        let Some(field_type) = encoding.find_field_type(
-          scope.home, model.core_definitions,
-          value_type: types.erase_views(current), variant: variant, field: field,
-        ) else {
-          return Some(WriteFootprint(local: copy local, projections: own projections, is_elements: false))
-        }
-        match variant {
-          Some(selected) => terms.EvaluatedProjection.VariantField(variant: selected, field, value_type: own field_type)
-          None => terms.EvaluatedProjection.Field(field, value_type: own field_type)
-        }
-      }
+      TupleElement(index: position) => (None, types.FieldIndex(position))
+      Field(field) => (None, field)
+      FixedField(variant, field) | SelectedField(variant, field) => (Some(variant), field)
     }
-    current = copy terms.extract_evaluated_projection_type(step)
-    mut projections.push(WriteStep.Static(own step))
+    if !terms.unwrap_steps(model.core_definitions, current).is_empty() {
+      return Some(WriteFootprint(local: copy local, own steps, is_elements: false))
+    }
+    let Some(result) = encoding.find_field_type(scope.home, model.core_definitions, current, variant, field) else {
+      return Some(WriteFootprint(local: copy local, own steps, is_elements: false))
+    }
+    mut steps.push(WriteStep.Field(terms.Step.Field(owner: own current, variant, field, result: copy result)))
+    current = own result
   }
-  Some(WriteFootprint(local: copy local, projections: own projections, is_elements: change.is_elements))
+  Some(WriteFootprint(local: copy local, own steps, is_elements: change.is_elements))
 }
 
 internal type BodyEffects(
@@ -1614,7 +1471,7 @@ internal fn collect_body_effects(
     regions: [],
     proof_writes: [:], indices: [:], pattern_bindings: [:],
   )
-  walk.walk_block_children(walk.Reach.Executed, fn(node) modifies collector { mut collector.visit(scope, node) }, source_body)
+  walk.walk_block_children(walk.Reach.Executed, fn(node) modifies collector { mut collector.visit(model.core_definitions, scope, node) }, source_body)
   var writes: Map[mir.Task, List[WriteFootprint]] = [:]
   collect_body_region_writes(model, scope, graph.root, root_regions, mut collector, mut writes)
   for lambda, regions in graph.lambdas.zip(lambda_regions) {
@@ -1623,24 +1480,32 @@ internal fn collect_body_effects(
   BodyEffects(writes: own writes, resolutions: own resolutions)
 }
 
-internal fn changed_place(scope: analysis.TypeScope, place: core.Place) -> Option[ChangedPlace] {
+internal fn written_footprint(core_definitions: core.Program, scope: analysis.TypeScope, place: core.Place) -> Option[WriteFootprint]
+  uses Panic, RunForever
+{
   let Local(local, type: value_type, ..) = place.root else { return None }
-  var projections: List[terms.EvaluatedProjection] = []
+  var steps: List[WriteStep] = []
   var current = types.substitute_erased(scope.substitution, value_type)
   for projection in place.projections {
-    if !(projection.kind is Field(..) | Deref) {
-      return Some(ChangedPlace(local: copy local, projections: own projections, is_elements: projection.kind is Index(..) | ArrayElements))
+    let result = types.substitute_erased(scope.substitution, projection.result)
+    let fields = match projection.kind {
+      Field(variant, index) => terms.field_steps(core_definitions, current, variant, index, copy result)
+      Deref => [terms.deref_step(current)]
+      Index(..) | ArrayElements => return Some(WriteFootprint(local, own steps, is_elements: true))
+      Range(..) | Reflected(_) => return Some(WriteFootprint(local, own steps, is_elements: false))
     }
-    let step = evaluate_static_projection(scope, projection.kind, projection.result)
-    let selected = match own step {
-      Field(field, value_type) if types.strip_mut(types.strip_view(current)) is Tuple(_) =>
-        terms.EvaluatedProjection.TupleElement(index: field.index, value_type: own value_type)
-      other => own other
-    }
-    current = copy terms.extract_evaluated_projection_type(selected)
-    mut projections.push(own selected)
+    for field in own fields { mut steps.push(WriteStep.Field(own field)) }
+    current = own result
   }
-  Some(ChangedPlace(local: copy local, projections: own projections, is_elements: false))
+  Some(WriteFootprint(local, own steps, is_elements: false))
+}
+
+internal fn changed_place(
+  arena: mut logic.Arena, core_definitions: core.Program, scope: analysis.TypeScope, place: core.Place,
+) -> Option[ChangedPlace]
+  uses Panic, RunForever
+{
+  Some(written_footprint(core_definitions, scope, place)?.evaluate(mut arena, store_module.Valuation.empty(), written: []))
 }
 
 internal type PatternWriteTarget(footprint: WriteFootprint, region_depth: UInt64)
@@ -1652,59 +1517,66 @@ type RegionWriteCollector(
   pattern_bindings: Map[core.LocalId, PatternWriteTarget],
 )
 
-fn extend_write_footprint(base: WriteFootprint, step: own terms.EvaluatedProjection) -> WriteFootprint {
-  if base.is_elements {
-    return copy base
-  }
-  var projections = copy base.projections
-  mut projections.push(WriteStep.Static(own step))
-  WriteFootprint(local: copy base.local, projections: own projections, is_elements: false)
+fn extend_write_footprint(base: WriteFootprint, fields: List[terms.Step.Field]) -> WriteFootprint {
+  if base.is_elements { return copy base }
+  var steps = copy base.steps
+  for field in fields { mut steps.push(WriteStep.Field(copy field)) }
+  WriteFootprint(local: copy base.local, own steps, is_elements: false)
 }
 
 fn combine_write_footprints(base: WriteFootprint, tail: WriteFootprint) -> WriteFootprint {
   if base.is_elements {
     return copy base
   }
-  var projections = copy base.projections
-  mut projections.append(copy tail.projections)
-  WriteFootprint(local: copy base.local, projections: own projections, is_elements: tail.is_elements)
+  var steps = copy base.steps
+  mut steps.append(copy tail.steps)
+  WriteFootprint(local: copy base.local, own steps, is_elements: tail.is_elements)
 }
 
 fn same_write_step(left: WriteStep, right: WriteStep) -> Bool {
-  match left, right {
-    Static(Field(field: left_field, ..)), Static(Field(field: right_field, ..)) =>
-      left_field == right_field
-    Static(VariantField(variant: left_variant, field: left_field, ..)),
-      Static(VariantField(variant: right_variant, field: right_field, ..)) =>
-      left_variant == right_variant && left_field == right_field
-    Static(TupleElement(index: left_index, ..)), Static(TupleElement(index: right_index, ..)) =>
-      left_index == right_index
-    _, _ => false
-  }
+  left is Field(left_field) && right is Field(right_field)
+    && left_field.variant == right_field.variant && left_field.field == right_field.field
 }
 
 fn common_footprint_prefix(left: WriteFootprint, right: WriteFootprint) -> WriteFootprint {
   var prefix: List[WriteStep] = []
-  let limit = order.min(left.projections.length(), right.projections.length())
+  let limit = order.min(left.steps.length(), right.steps.length())
   for index in 0..limit {
-    if !same_write_step(left.projections[index], right.projections[index]) {
+    if !same_write_step(left.steps[index], right.steps[index]) {
       break
     }
-    mut prefix.push(copy left.projections[index])
+    mut prefix.push(copy left.steps[index])
   }
-  let is_elements = prefix.length() == left.projections.length()
-    && prefix.length() == right.projections.length()
+  let is_elements = prefix.length() == left.steps.length()
+    && prefix.length() == right.steps.length()
     && (left.is_elements || right.is_elements)
-  WriteFootprint(local: copy left.local, projections: own prefix, is_elements)
+  WriteFootprint(local: copy left.local, steps: own prefix, is_elements)
+}
+
+fn collect_field_write_targets(
+  core_definitions: core.Program, scope: analysis.TypeScope, base: WriteFootprint, region_depth: UInt64,
+  owner: core.Pattern, variant: Option[types.VariantIndex], field: types.FieldIndex, pattern: core.Pattern,
+  targets: mut Map[core.LocalId, PatternWriteTarget],
+)
+  uses Panic, RunForever
+{
+  let steps = terms.field_steps(
+    core_definitions, types.substitute_erased(scope.substitution, owner.type), variant, field,
+    types.substitute_erased(scope.substitution, pattern.type),
+  )
+  collect_pattern_write_targets(core_definitions, scope, extend_write_footprint(base, steps), region_depth, pattern, mut targets)
 }
 
 internal fn collect_pattern_write_targets(
+  core_definitions: core.Program,
   scope: analysis.TypeScope,
   base: WriteFootprint,
   region_depth: UInt64,
   pattern: core.Pattern,
   targets: mut Map[core.LocalId, PatternWriteTarget],
-) {
+)
+  uses Panic, RunForever
+{
   match pattern.kind {
     Bind(binding: (id: local, ..), mode: Mut, is_proof: true, ..) | VariantBinding(binding: (id: local, ..), mode: Mut, is_proof: true, ..) => {
       let footprint = match targets.get(local) {
@@ -1714,40 +1586,17 @@ internal fn collect_pattern_write_targets(
       }
       mut targets.insert(copy local, PatternWriteTarget(footprint: own footprint, region_depth))
     }
-    Variant(index: variant, fields, ..) => {
-      for field in fields {
-        let field_type = types.substitute_erased(scope.substitution, field.pattern.type)
-        let projected = extend_write_footprint(
-          base,
-          terms.EvaluatedProjection.VariantField(variant, field: field.field, value_type: own field_type),
-        )
-        collect_pattern_write_targets(scope, projected, region_depth, field.pattern, mut targets)
-      }
+    Variant(index: variant, fields, ..) => for field in fields {
+      collect_field_write_targets(core_definitions, scope, base, region_depth, pattern, Some(variant), field.field, field.pattern, mut targets)
     }
-    Record(fields) => {
-      for field in fields {
-        let field_type = types.substitute_erased(scope.substitution, field.pattern.type)
-        let projected = extend_write_footprint(
-          base,
-          terms.EvaluatedProjection.Field(field: field.field, value_type: own field_type),
-        )
-        collect_pattern_write_targets(scope, projected, region_depth, field.pattern, mut targets)
-      }
+    Record(fields) => for field in fields {
+      collect_field_write_targets(core_definitions, scope, base, region_depth, pattern, None, field.field, field.pattern, mut targets)
     }
-    Tuple(elements) => {
-      for index, element in elements.enumerate() {
-        let element_type = types.substitute_erased(scope.substitution, element.type)
-        let projected = extend_write_footprint(
-          base,
-          terms.EvaluatedProjection.TupleElement(index, value_type: own element_type),
-        )
-        collect_pattern_write_targets(scope, projected, region_depth, element, mut targets)
-      }
+    Tuple(elements) => for index, element in elements.enumerate() {
+      collect_field_write_targets(core_definitions, scope, base, region_depth, pattern, None, types.FieldIndex(index), element, mut targets)
     }
-    Alternatives(alternatives) => {
-      for alternative in alternatives {
-        collect_pattern_write_targets(scope, base, region_depth, alternative, mut targets)
-      }
+    Alternatives(alternatives) => for alternative in alternatives {
+      collect_pattern_write_targets(core_definitions, scope, base, region_depth, alternative, mut targets)
     }
     Wildcard | Literal(_) | Range(..) | EqualTo(..) | Bind(..) | VariantBinding(..) => {}
   }
@@ -1778,12 +1627,12 @@ fn RegionWriteCollector.record_changes(mut self, changes: List[WriteFootprint]) 
   }
 }
 
-fn RegionWriteCollector.visit(mut self, scope: analysis.TypeScope, node: walk.Part)
+fn RegionWriteCollector.visit(mut self, core_definitions: core.Program, scope: analysis.TypeScope, node: walk.Part)
   uses Panic, RunForever
 {
   match node {
     Place(place) => {
-      walk.walk_place_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(scope, node) }, place)
+      walk.walk_place_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, node) }, place)
       for step in place.projections {
         if step.kind is Index(node: (index: id), index, ..) && index.kind is Read(source)
           && source.root is Local(local, ..) && source.projections.is_empty()
@@ -1796,21 +1645,21 @@ fn RegionWriteCollector.visit(mut self, scope: analysis.TypeScope, node: walk.Pa
       match statement.kind {
         While(..) | For(..) | ForFields(..) | ForVariants(..) => {
           mut self.regions.push(mir.Task.Iteration(loop_node: statement.node.index))
-          walk.walk_statement_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(scope, node) }, statement)
+          walk.walk_statement_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, node) }, statement)
           let _ = mut self.regions.try_pop()
         }
         Concurrent(branches) => for index, branch in branches.enumerate() {
           mut self.regions.push(mir.Task.Branch(branch: mir.BranchId(fork: statement.node.index, index)))
-          mut self.visit(scope, walk.Part.Statement(branch))
+          mut self.visit(core_definitions, scope, walk.Part.Statement(branch))
           let _ = mut self.regions.try_pop()
         }
         Proof(block) if !self.regions.is_empty() => {
           let changes = call_edges.list_block_writes(block).filter_map(fn(place) {
-            changed_place(scope, place).map(fn(change) { change.to_footprint() })
+            written_footprint(core_definitions, scope, place)
           })
           mut self.record_changes(changes)
         }
-        _ => walk.walk_statement_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(scope, node) }, statement)
+        _ => walk.walk_statement_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, node) }, statement)
       }
     }
     Expression(expression) => {
@@ -1818,22 +1667,22 @@ fn RegionWriteCollector.visit(mut self, scope: analysis.TypeScope, node: walk.Pa
         match expression.kind {
           Match(scrutinees, arms) => {
             for scrutinee in scrutinees {
-              mut self.visit(scope, walk.Part.Expression(scrutinee))
+              mut self.visit(core_definitions, scope, walk.Part.Expression(scrutinee))
             }
             let region_depth = self.regions.length()
             for arm in arms {
               let saved_bindings = copy self.pattern_bindings
               for scrutinee, pattern in scrutinees.zip(arm.patterns) {
-                if call_edges.find_operand_place(scrutinee) is Some(place) && changed_place(scope, place) is Some(change) {
+                if call_edges.find_operand_place(scrutinee) is Some(place) && written_footprint(core_definitions, scope, place) is Some(footprint) {
                   collect_pattern_write_targets(
-                    scope, change.to_footprint(), region_depth, pattern, mut self.pattern_bindings,
+                    core_definitions, scope, footprint, region_depth, pattern, mut self.pattern_bindings,
                   )
                 }
               }
               if arm.guard is Some(guard) {
-                mut self.visit(scope, walk.Part.Expression(guard))
+                mut self.visit(core_definitions, scope, walk.Part.Expression(guard))
               }
-              walk.walk_block_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(scope, node) }, arm.body)
+              walk.walk_block_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, node) }, arm.body)
               self.pattern_bindings = own saved_bindings
             }
             return
@@ -1843,7 +1692,7 @@ fn RegionWriteCollector.visit(mut self, scope: analysis.TypeScope, node: walk.Pa
               if capture.is_proof && !(capture.access is Read) {
                 Some(WriteFootprint(
                   local: copy capture.local,
-                  projections: [],
+                  steps: [],
                   is_elements: false,
                 ))
               } else {
@@ -1855,7 +1704,7 @@ fn RegionWriteCollector.visit(mut self, scope: analysis.TypeScope, node: walk.Pa
             let saved_bindings = copy self.pattern_bindings
             self.regions = []
             self.pattern_bindings = [:]
-            walk.walk_expression_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(scope, node) }, expression)
+            walk.walk_expression_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, node) }, expression)
             self.regions = own saved_regions
             self.pattern_bindings = own saved_bindings
             return
@@ -1864,9 +1713,9 @@ fn RegionWriteCollector.visit(mut self, scope: analysis.TypeScope, node: walk.Pa
             var changes: List[WriteFootprint] = []
             for index, argument in arguments.enumerate() {
               if proof_arguments.contains(index) && argument.kind is BorrowMut(place)
-                && changed_place(scope, place) is Some(change)
+                && written_footprint(core_definitions, scope, place) is Some(footprint)
               {
-                mut changes.push(change.to_footprint())
+                mut changes.push(own footprint)
               }
             }
             mut self.record_changes(changes)
@@ -1874,7 +1723,7 @@ fn RegionWriteCollector.visit(mut self, scope: analysis.TypeScope, node: walk.Pa
           _ => {}
         }
       }
-      walk.walk_expression_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(scope, node) }, expression)
+      walk.walk_expression_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, node) }, expression)
     }
     _ => {}
   }
@@ -2077,10 +1926,10 @@ internal fn BoundPattern.open(
   if !self.bindings.is_empty() {
     for projection in self.bindings {
       if finals.read_local(projection.local) is Some(_) { continue }
-      let final_value = mut path.arrive(mut symbols, label: "mut.final", value_type: projection.path.leaf_type)
-      mut finals.bind_local(projection.local, projection.path.leaf_type, term: final_value)
+      let final_value = mut path.arrive(mut symbols, label: "mut.final", value_type: projection.value_type)
+      mut finals.bind_local(projection.local, projection.value_type, term: final_value)
     }
-    let output = self.output(mut symbols.arena, finals)
+    let output = self.output(mut symbols.arena, model.core_definitions, finals)
     let checks = match target {
       Some(place) => {
         let covered = costs.tracked_root(mut symbols, mut path, model, scope, lexical, tracked, place)
@@ -2088,7 +1937,7 @@ internal fn BoundPattern.open(
           let included = costs.tracked_place(mut symbols, mut path, model, scope, tracked, resolve_borrowed_place(lexical, place))
           for projection in self.bindings {
             if !path.tracks_costs && !projection.is_proof { continue }
-            let steps = terms.field_projections(projection.path.steps, projection.path.leaf_type)
+            let steps = terms.widen_fields(projection.path)
             let exempt = logic.or(mut symbols.arena, included, logic.not(mut symbols.arena, projection.guard))
             let write = if projection.is_proof { PlaceWrite.ProofAssignment } else { PlaceWrite.Update }
             costs.charge_projection_changes(mut symbols, mut path, model, scope, self.input, output.term, steps, exempt, write)
