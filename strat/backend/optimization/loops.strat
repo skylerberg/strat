@@ -1,5 +1,7 @@
 use backend.meaning
 use backend.optimization.addresses
+use backend.optimization.expressions
+use backend.optimization.splitting
 use backend.scalar
 use backend.ssa
 use backend.ssa.checker
@@ -1218,71 +1220,34 @@ fn checked_step_bytes(step: Int64, stride: UInt64) -> Option[Int64] {
   integers.checked_multiply(step, signed_stride)
 }
 
-fn append_edge_arguments(
-  values: mut List[ssa.Value],
-  zero: ssa.ValueId,
-  added_by_header: Map[ssa.BlockId, List[AddedPointer]],
-  source: ssa.BlockId,
-  edge: ssa.Edge,
+fn append_pointers(
+  simplifier: mut expressions.Simplifier, added: List[AddedPointer], edge: ssa.Edge, is_entry: Bool,
 ) -> ssa.Edge {
-  let Some(added) = added_by_header.get(edge.target) else {
-    return copy edge
-  }
   var arguments = copy edge.arguments
-  let is_entry = source.index < edge.target.index
-  for item in added {
-    if is_entry {
-      if edge.arguments.get(item.index_position) is Some(initial_index) {
-        let initial_pointer = if ssa.constant_of(values, initial_index) == Some(0) {
-          item.base
-        } else {
-          let computed = ssa.add_operation(
-            mut values,
-            ssa.Operation.ElementAddress(base: item.base, index: initial_index, stride: item.stride, offset: 0),
-          )
-          computed
-        }
-        mut arguments.push(initial_pointer)
-      }
-    } else {
-      mut arguments.push(item.next)
+  for pointer in added {
+    if !is_entry {
+      mut arguments.push(pointer.next)
+    } else if edge.arguments.get(pointer.index_position) is Some(index) {
+      mut arguments.push(mut simplifier.simplify(
+        ssa.Operation.ElementAddress(base: pointer.base, index, stride: pointer.stride, offset: 0),
+      ))
     }
   }
   ssa.Edge(target: edge.target, own arguments)
 }
 
-fn append_terminator_arguments(
-  values: mut List[ssa.Value],
-  zero: ssa.ValueId,
-  added_by_header: Map[ssa.BlockId, List[AddedPointer]],
-  source: ssa.BlockId,
+fn append_all_pointers(
+  simplifier: mut expressions.Simplifier, added_by_header: Map[ssa.BlockId, List[AddedPointer]], source: ssa.BlockId,
   terminator: ssa.Terminator,
 ) -> ssa.Terminator {
-  match terminator {
-    Jump(edge) => ssa.Terminator.Jump(append_edge_arguments(mut values, zero, added_by_header, source, edge))
-    Branch(condition, yes, no) => ssa.Terminator.Branch(
-      condition,
-      yes: append_edge_arguments(mut values, zero, added_by_header, source, yes),
-      no: append_edge_arguments(mut values, zero, added_by_header, source, no),
-    )
-    Switch(value, cases, otherwise) => {
-      var updated_cases: List[ssa.SwitchCase] = List.with_capacity(cases.length())
-      for switch_case in cases {
-        mut updated_cases.push(
-          ssa.SwitchCase(
-            value: switch_case.value,
-            edge: append_edge_arguments(mut values, zero, added_by_header, source, switch_case.edge),
-          ),
-        )
-      }
-      ssa.Terminator.Switch(
-        value,
-        cases: own updated_cases,
-        otherwise: append_edge_arguments(mut values, zero, added_by_header, source, otherwise),
-      )
+  var edges = terminator.edges()
+  for position in 0..edges.length() {
+    if added_by_header.get(edges[position].target) is Some(added) {
+      let is_entry = source.index < edges[position].target.index
+      edges[position] = append_pointers(mut simplifier, added, edges[position], is_entry)
     }
-    Return(..) | TailCall(..) | Unreachable(_) => copy terminator
   }
+  splitting.replace_edges(terminator, edges)
 }
 
 internal fn reduce_induction_addresses(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
@@ -1354,14 +1319,14 @@ internal fn reduce_induction_addresses(function: own checker.Function) -> Result
     return Ok(own function)
   }
   let opened = (own function).open()
-  var values = own opened.code.values
-  let zero = ssa.add_operation(mut values, ssa.Operation.Constant(type: scalar.Scalar.Integer(scalar.Width.Bits64), bits: 0))
+  var simplifier = expressions.Simplifier.over(own opened.code.values, expands_divisions: false)
+  let zero = mut simplifier.values.constant(meaning.word, bits: 0)
   var added_by_header: Map[ssa.BlockId, List[AddedPointer]] = [:]
   var renaming = ssa.Renaming.empty()
   for candidate in candidates {
-    let pointer = ssa.add_value(mut values, ssa.Value.Parameter(ssa.ValueType.Scalar(scalar.Scalar.Pointer)))
-    let next_pointer = ssa.add_operation(
-      mut values, ssa.Operation.ElementAddress(base: pointer, index: zero, stride: 1, offset: candidate.step_bytes),
+    let pointer = mut simplifier.values.add(ssa.Value.Parameter(ssa.ValueType.Scalar(scalar.Scalar.Pointer)))
+    let next_pointer = mut simplifier.simplify(
+      ssa.Operation.ElementAddress(base: pointer, index: zero, stride: 1, offset: candidate.step_bytes),
     )
     mut added_by_header
       .get_or_insert(candidate.header, default: [])
@@ -1375,14 +1340,9 @@ internal fn reduce_induction_addresses(function: own checker.Function) -> Result
         ),
       )
     for original in candidate.originals {
-      if original.offset == 0 {
-        mut renaming.insert(original.value, pointer)
-      } else {
-        let shifted = ssa.add_operation(
-          mut values, ssa.Operation.ElementAddress(base: pointer, index: zero, stride: 1, offset: original.offset),
-        )
-        mut renaming.insert(original.value, shifted)
-      }
+      mut renaming.insert(original.value, mut simplifier.simplify(
+        ssa.Operation.ElementAddress(base: pointer, index: zero, stride: 1, offset: original.offset),
+      ))
     }
   }
   var blocks: List[ssa.Block] = List.with_capacity(opened.code.blocks.length())
@@ -1396,19 +1356,15 @@ internal fn reduce_induction_addresses(function: own checker.Function) -> Result
         mut parameters.push(item.parameter)
       }
     }
-    let terminator = append_terminator_arguments(
-      mut values,
-      zero,
-      added_by_header,
-      source: ssa.BlockId(block_index),
-      terminator: block.terminator,
+    let terminator = append_all_pointers(
+      mut simplifier, added_by_header, source: ssa.BlockId(block_index), block.terminator,
     )
     mut blocks.push(ssa.Block(own parameters, steps: own block.steps, own terminator))
     block_index += 1
   }
   let rename_use = fn(value: ssa.ValueId) { renaming.rename(value) }
   let keep_definition = fn(value: ssa.ValueId) { value }
-  let renamed_values = values.map(fn(value) { ssa.rename_value(value, rename_use) })
+  let renamed_values = simplifier.values.table.values().map(fn(value) { ssa.rename_value(value, rename_use) })
   for block in mut blocks { ssa.rename_block(mut block, rename_use, rename_definition: keep_definition) }
   let code = compaction.compact(ssa.Code(values: own renamed_values, own blocks))
   (own opened.shell).close(own code)
