@@ -1,3 +1,4 @@
+#define _GNU_SOURCE 1
 #include "lmdb.strat.h"
 
 #include "clone_file.h"

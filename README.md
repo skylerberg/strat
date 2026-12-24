@@ -105,11 +105,11 @@ blocks. It skips a change that edits only the other files of `site/`.
 | `standard/` | The standard library |
 | `integration-tests/` | Whole-program compiler integration tests and their runner (`integration-tests/runner/`) |
 | `smoketest/` | A program that CI tests and runs with each compiler that it builds |
+| `tools/kv/` | File, LMDB, and SQLite stores for `strat/kv`, with their fuzzer and benchmark. The checkout's compiler builds them |
 | `tools/strat-diff/` | Lists the public types and signatures that differ between two revisions |
 | `tools/strat-doc/` | Generates documentation for a project |
 | `tools/strat-doctest/` | Writes each Strat block of Markdown documents as a package for `strat test` |
 | `tools/strat-format/` | Formats Strat source |
-| `tools/strat-kv-fuzz/` | Compares the backends of `strat/kv` with a model on random operations |
 | `tools/strat-lint/` | Reports lint findings and fixes them |
 | `tools/strat-show/` | Prints the signatures of a package, module, type, or definition |
 | `tools/release/` | Shared archive packaging and GitHub release publishing scripts |
