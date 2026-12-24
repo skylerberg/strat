@@ -1,6 +1,10 @@
 use backend.program
 use compilation.foreign_pass
+use core
+use core.identity
+use core.types
 use database
+use foreign.c_compiler
 use packages.manifest
 use packages.project
 use pipeline.codegen_database
@@ -284,6 +288,68 @@ fn require_record(records: Map[String, test_runs.TestRecord], name: String) -> t
   }
 }
 
+type PreparedMain(prepared: preparation.Prepared, main: identity.DefinitionId, compiler: c_compiler.Compiler)
+
+fn prepare_main(
+  store: mut database.Store, workspace: files.Path, source: String, build_profile: profile.Profile,
+) -> PreparedMain
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let packages = [make_runtime_standard_package(), frontend.make_source_package("app", text: source)]
+  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
+  let main = copy checked.entries.mains.first().expect("no app.main definition")
+  let compiler = codegen_database.find_test_compiler(workspace)
+  let foreign_units = codegen_database.compile_foreign_units(
+    mut store, mut checked, codegen_database.project_root, packages, compiler,
+  )
+  match preparation.prepare(
+    mut store, codegen_database.take_sources(own checked), compiler, build_profile, entries: [main],
+    includes_tests: false, compiled_foreign: foreign_units, remaining_foreign: foreign_pass.Declarations.empty(),
+    report_progress: fn(_) {},
+  ) {
+    Ok(prepared) => PreparedMain(own prepared, main, own compiler)
+    Err(failure) => Panic.crash(codegen_database.describe_failure(failure))
+  }
+}
+
+fn find_unloaded_type(definitions: core.Program) -> identity.DefinitionId.Type
+  uses Panic
+{
+  for id in definitions.types.keys() { if definitions.show(id) == "app.Unloaded" { return id } }
+  Panic.crash("the program declares no type Unloaded")
+}
+
+fn find_uncalled_foreign(program: preparation.CheckedProgram) -> identity.DefinitionId.Function
+  uses Panic
+{
+  var called: Set[identity.DefinitionId] = []
+  for instance in program.instances { mut called.insert(instance.definition) }
+  for id, function in program.definitions.functions { if function.kind is Foreign(_) && !called.contains(id) { return id } }
+  Panic.crash("the program calls each foreign function")
+}
+
+test "a foreign function that no code calls may have a result type that is not loaded" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    type Unloaded(value: Int64)
+
+    fn main() {}
+    """
+  let workspace = codegen_database.create_test_workspace("unloaded-foreign-type")
+  var store = database.Store.open_memory().expect("a store in memory")
+  let build_profile = profile.Profile.Development
+  let (prepared: complete, main, compiler) = own prepare_main(mut store, workspace, source, build_profile)
+  var prepared = own complete
+  let unloaded = find_unloaded_type(prepared.program.definitions)
+  let uncalled = find_uncalled_foreign(prepared.program)
+  prepared.program.definitions.functions[uncalled].result =
+    types.Type.Named(types.AppliedType(definition: unloaded, arguments: []))
+  let _ = mut prepared.program.definitions.types.take(unloaded)
+  let output = program_build.Output(path: workspace.join("program"), entries: program.Entries.Program(main), build_profile)
+  let built = program_build.build_executable(mut store, own prepared, compiler, output, report_progress: fn(_) {})
+  let _ = files.remove_all(workspace)
+  assert built is Ok(_)
+}
+
 fn run_runtime_main_each(
   tag: String,
   source: String,
@@ -294,26 +360,12 @@ fn run_runtime_main_each(
 {
   let workspace = codegen_database.create_test_workspace(tag)
   var store = database.Store.open_memory().expect("a store in memory")
-  let packages = [make_runtime_standard_package(), frontend.make_source_package("app", text: source)]
-  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
-  let main = copy checked.entries.mains.first().expect("no app.main definition")
-  let compiler = codegen_database.find_test_compiler(workspace)
-  let foreign_units = codegen_database.compile_foreign_units(
-    mut store, mut checked, codegen_database.project_root, packages, compiler,
-  )
-  let prepared = match preparation.prepare(
-    mut store, codegen_database.take_sources(own checked), compiler, build_profile, entries: [main],
-    includes_tests: false, compiled_foreign: foreign_units, remaining_foreign: foreign_pass.Declarations.empty(),
-    report_progress: fn(_) {},
-  ) {
-    Ok(ready) => own ready
-    Err(failure) => Panic.crash(codegen_database.describe_failure(failure))
-  }
+  let (prepared, main, compiler) = own prepare_main(mut store, workspace, source, build_profile)
   let program_path = workspace.join("program")
   let output = program_build.Output(
     path: copy program_path, entries: program.Entries.Program(main), build_profile,
   )
-  if program_build.build_executable(mut store, prepared, compiler, output, report_progress: fn(_) {}) is Err(failure) {
+  if program_build.build_executable(mut store, own prepared, compiler, output, report_progress: fn(_) {}) is Err(failure) {
     let _ = files.remove_all(workspace)
     Panic.crash("the program is not built: ${codegen_database.describe_failure(failure)}")
   }
@@ -877,19 +929,21 @@ test "main prints console output and returns custom exit code" uses Environment,
   testing.expect_strings("stdout", expected: ["hello\n3 arguments, then one\n"], actual: [copy run.stdout])
 }
 
-test "main accepts zero parameters and Unit or ExitCode returns and arbitrary parameter names" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
-  let unit_no_args = """
+test "main without parameters runs and exits with 0" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
     fn main()
       uses Console
     {
       Console.print_line("no args unit")
     }
     """
-  let unit_no_args_run = run_runtime_main("main-unit-no-args", unit_no_args, arguments: [])
-  expect_runtime_exit(unit_no_args_run, code: 0)
-  testing.expect_strings("stdout", expected: ["no args unit\n"], actual: [copy unit_no_args_run.stdout])
+  let run = run_runtime_main("main-unit-no-args", source, arguments: [])
+  expect_runtime_exit(run, code: 0)
+  testing.expect_strings("stdout", expected: ["no args unit\n"], actual: [copy run.stdout])
+}
 
-  let exit_no_args = """
+test "main without parameters returns its exit code" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
     fn main() -> ExitCode
       uses Console
     {
@@ -897,22 +951,26 @@ test "main accepts zero parameters and Unit or ExitCode returns and arbitrary pa
       ExitCode(7)
     }
     """
-  let exit_no_args_run = run_runtime_main("main-exit-no-args", exit_no_args, arguments: [])
-  expect_runtime_exit(exit_no_args_run, code: 7)
-  testing.expect_strings("stdout", expected: ["no args exit\n"], actual: [copy exit_no_args_run.stdout])
+  let run = run_runtime_main("main-exit-no-args", source, arguments: [])
+  expect_runtime_exit(run, code: 7)
+  testing.expect_strings("stdout", expected: ["no args exit\n"], actual: [copy run.stdout])
+}
 
-  let unit_renamed_args = $$"""
+test "main reads its arguments through a parameter of any name" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = $$"""
     fn main(args: List[String])
       uses Console
     {
       Console.print_line("${args.length()}:${args[1]}")
     }
     """
-  let unit_renamed_run = run_runtime_main("main-unit-args", unit_renamed_args, arguments: ["first"])
-  expect_runtime_exit(unit_renamed_run, code: 0)
-  testing.expect_strings("stdout", expected: ["2:first\n"], actual: [copy unit_renamed_run.stdout])
+  let run = run_runtime_main("main-unit-args", source, arguments: ["first"])
+  expect_runtime_exit(run, code: 0)
+  testing.expect_strings("stdout", expected: ["2:first\n"], actual: [copy run.stdout])
+}
 
-  let exit_renamed_args = $$"""
+test "main with a parameter returns its exit code" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = $$"""
     fn main(cli: List[String]) -> ExitCode
       uses Console
     {
@@ -920,9 +978,9 @@ test "main accepts zero parameters and Unit or ExitCode returns and arbitrary pa
       ExitCode(5)
     }
     """
-  let exit_renamed_run = run_runtime_main("main-exit-args", exit_renamed_args, arguments: ["arg"])
-  expect_runtime_exit(exit_renamed_run, code: 5)
-  testing.expect_strings("stdout", expected: ["arg\n"], actual: [copy exit_renamed_run.stdout])
+  let run = run_runtime_main("main-exit-args", source, arguments: ["arg"])
+  expect_runtime_exit(run, code: 5)
+  testing.expect_strings("stdout", expected: ["arg\n"], actual: [copy run.stdout])
 }
 
 test "function value with uses Panic omits Panic evidence parameter" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
