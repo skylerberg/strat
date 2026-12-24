@@ -1,84 +1,251 @@
+use backend.scalar
+use backend.signature
 use backend.ssa
 
 public type ClaimedOperation: ssa.Operation.Binary | ssa.Operation.Convert
 
 public type LoweredStep =
-  | Perform(step: EffectStep)
+  | Load(output: ssa.ValueId, address: ssa.ValueId)
+  | Store(address: ssa.ValueId, value: ssa.ValueId)
+  | Copy(target: ssa.ValueId, source: ssa.ValueId, bytes: ssa.ValueId)
+  | Allocate(address: ssa.ValueId, bytes: ssa.ValueId, site: Option[ssa.SiteId])
+  | Free(address: ssa.ValueId, bytes: ssa.ValueId, site: Option[ssa.SiteId])
+  | AtomicLoad(output: ssa.ValueId, address: ssa.ValueId)
+  | AtomicUpdate(output: ssa.ValueId, operator: ssa.AtomicOperator, address: ssa.ValueId, value: ssa.ValueId)
+  | indirect AtomicCompareExchange(
+    output: ssa.ValueId, address: ssa.ValueId, expected: ssa.ValueId, desired: ssa.ValueId,
+  )
+  | indirect Call(
+    callee: ssa.Callee, arguments: List[ssa.ValueId], results: List[ssa.ValueId], site: Option[ssa.SiteId],
+  )
   | indirect Compute(output: ssa.ValueId, operation: ClaimedOperation)
 
 public type LoweredBlock(parameters: List[ssa.ValueId], steps: List[LoweredStep], terminator: ssa.Terminator)
+
+public fn has_scalar_type(value: ssa.Value) -> Bool
+  ensures result
+    == (match value {
+      Computed(Constant(type, ..)) => !(type is Vector(..))
+      Computed(_) => true
+      Parameter(type) | Output(type) => type is Scalar(_)
+    })
+{
+  match value {
+    Computed(Constant(type, ..)) => !(type is Vector(..))
+    Computed(_) => true
+    Parameter(type) | Output(type) => type is Scalar(_)
+  }
+}
+
+public fn have_scalar_types(values: List[ssa.Value]) -> Bool
+  ensures result == (forall i in 0..values.length() => has_scalar_type(values[i]))
+{
+  forall i in 0..values.length() => has_scalar_type(values[i])
+}
+
+public fn type_of(values: List[ssa.Value], value: ssa.ValueId) -> scalar.Scalar
+  requires value.index < values.length() && have_scalar_types(values)
+  ensures ssa.find_scalar_type(values, value) == Some(result)
+  cost time O(1)
+{
+  match values[value.index] {
+    Computed(operation) => operation.result()
+    Parameter(Scalar(type)) | Output(Scalar(type)) => type
+    Parameter(Contents(_)) | Output(Contents(_)) => unreachable
+  }
+}
+
+fn callee_refers_below(callee: ssa.Callee, count: UInt64) -> Bool
+  ensures result == (callee is Address(address, ..) ==> address.index < count)
+{
+  match callee {
+    Address(address, ..) => address.index < count
+    Declared(_) => true
+  }
+}
 
 public fn lowered_step_refers_below(step: LoweredStep, count: UInt64) -> Bool
   ensures result == (forall value: ssa.ValueId in step => value.index < count)
 {
   match step {
-    Perform(performed) => ssa.step_refers_below(performed, count)
+    Load(output, address) | AtomicLoad(output, address) => output.index < count && address.index < count
+    Store(address, value) => address.index < count && value.index < count
+    Copy(target, source, bytes) => target.index < count && source.index < count && bytes.index < count
+    Allocate(address, bytes, ..) | Free(address, bytes, ..) => address.index < count && bytes.index < count
+    AtomicUpdate(output, address, value, ..) =>
+      output.index < count && address.index < count && value.index < count
+    AtomicCompareExchange(output, address, expected, desired) =>
+      output.index < count && address.index < count && expected.index < count && desired.index < count
+    Call(callee, arguments, results, ..) =>
+      callee_refers_below(callee, count) && ssa.all_below(arguments, count) && ssa.all_below(results, count)
     Compute(output, operation) => output.index < count && ssa.operation_refers_below(operation, count)
   }
 }
 
+public fn call_is_declared(header: ssa.Header, callee: ssa.Callee, argument_count: UInt64, result_count: UInt64) -> Bool
+  ensures result ==> header.knows(callee)
+  ensures result ==> argument_count == header.signature(callee).parameters().length()
+  ensures result ==> result_count == signature.result_count(header.signature(callee).outcome())
+{
+  header.knows(callee)
+    && argument_count == header.signature(callee).parameters().length()
+    && result_count == signature.result_count(header.signature(callee).outcome())
+}
+
 public fn lowered_step_is_declared(header: ssa.Header, step: LoweredStep) -> Bool
-  ensures result == (step is Perform(performed) ==> ssa.step_is_declared(header, performed))
+  ensures result
+    == (match step {
+      Allocate(site, ..) | Free(site, ..) => header.knows_site(site)
+      Call(callee, arguments, results, site) =>
+        call_is_declared(header, callee, argument_count: arguments.length(), result_count: results.length())
+          && header.knows_site(site)
+      _ => true
+    })
 {
   match step {
-    Perform(performed) => ssa.step_is_declared(header, performed)
-    Compute(..) => true
+    Allocate(site, ..) | Free(site, ..) => header.knows_site(site)
+    Call(callee, arguments, results, site) =>
+      call_is_declared(header, callee, argument_count: arguments.length(), result_count: results.length())
+        && header.knows_site(site)
+    _ => true
   }
 }
 
-public fn lowered_block_refers_below(block: LoweredBlock, value_count: UInt64, block_count: UInt64) -> Bool
+public fn terminator_is_declared(header: ssa.Header, values: List[ssa.Value], terminator: ssa.Terminator) -> Bool
   ensures result
-    == ((forall value: ssa.ValueId in block => value.index < value_count)
-      && (forall target: ssa.BlockId in block => target.index < block_count))
+    == (match terminator {
+      Switch(value, ..) => ssa.find_scalar_type(values, value) is Some(Integer(_))
+      Return(values: returned, ..) => returned.length() == signature.result_count(header.function.signature.outcome())
+      TailCall(callee, arguments, ..) => call_is_declared(
+        header, callee, argument_count: arguments.length(),
+        result_count: signature.result_count(header.function.signature.outcome()),
+      )
+      Jump(_) | Branch(..) | Unreachable(_) => true
+    })
 {
-  ssa.all_below(block.parameters, count: value_count)
-    && ssa.terminator_refers_below(block.terminator, count: value_count)
-    && ssa.edges_target_below(block.terminator, count: block_count)
-    && (forall i in 0..block.steps.length() => lowered_step_refers_below(block.steps[i], count: value_count))
+  match terminator {
+    Switch(value, ..) => ssa.find_scalar_type(values, value) is Some(Integer(_))
+    Return(values: returned, ..) => returned.length() == signature.result_count(header.function.signature.outcome())
+    TailCall(callee, arguments, ..) => call_is_declared(
+      header, callee, argument_count: arguments.length(),
+      result_count: signature.result_count(header.function.signature.outcome()),
+    )
+    Jump(_) | Branch(..) | Unreachable(_) => true
+  }
 }
 
-public fn lowered_block_is_declared(header: ssa.Header, block: LoweredBlock) -> Bool
-  ensures result
-    == ((forall i in 0..block.steps.length() => lowered_step_is_declared(header, block.steps[i]))
-      && ssa.terminator_is_declared(header, block.terminator))
+public transparent proof fn block_is_known(
+  header: ssa.Header, values: List[ssa.Value], block: LoweredBlock, block_count: UInt64,
+) -> Bool {
+  ssa.all_below(block.parameters, count: values.length())
+    && ssa.terminator_refers_below(block.terminator, count: values.length())
+    && ssa.edges_target_below(block.terminator, count: block_count)
+    && terminator_is_declared(header, values, block.terminator)
+    && (forall i in 0..block.steps.length() => lowered_step_refers_below(block.steps[i], count: values.length()))
+    && (forall i in 0..block.steps.length() => lowered_step_is_declared(header, block.steps[i]))
+}
+
+public transparent proof fn are_known(
+  header: ssa.Header, values: List[ssa.Value], blocks: List[LoweredBlock], block_count: UInt64,
+) -> Bool {
+  forall i in 0..blocks.length() => block_is_known(header, values, blocks[i], block_count)
+}
+
+internal fn require_known(
+  header: ssa.Header, values: List[ssa.Value], blocks: List[LoweredBlock], block_count: UInt64,
+) -> Result[Unit, ssa.Violation]
+  ensures result is Ok(_) ==> are_known(header, values, blocks, block_count)
 {
-  (forall i in 0..block.steps.length() => lowered_step_is_declared(header, block.steps[i]))
-    && ssa.terminator_is_declared(header, block.terminator)
+  let value_count = values.length()
+  for index in 0..blocks.length()
+    invariant forall i in 0..index => block_is_known(header, values, blocks[i], block_count)
+  {
+    let block = blocks[index]
+    if !ssa.all_below(block.parameters, count: value_count)
+      || !ssa.terminator_refers_below(block.terminator, count: value_count)
+      || !(forall i in 0..block.steps.length() => lowered_step_refers_below(block.steps[i], count: value_count))
+    {
+      return Err(ssa.Violation.UnknownReference(ssa.BlockId(index)))
+    }
+    if !ssa.edges_target_below(block.terminator, count: block_count) {
+      return Err(ssa.Violation.UnknownTarget(ssa.BlockId(index)))
+    }
+    if !terminator_is_declared(header, values, block.terminator)
+      || !(forall i in 0..block.steps.length() => lowered_step_is_declared(header, block.steps[i]))
+    {
+      return Err(ssa.Violation.UnknownDeclaration(ssa.BlockId(index)))
+    }
+  }
+  Ok(Unit)
 }
 
 public fn LoweredBlock.ends_with_diverging_call(self, header: ssa.Header) -> Bool
-  requires lowered_block_is_declared(header, self)
+  requires forall i in 0..self.steps.length() => lowered_step_is_declared(header, self.steps[i])
 {
   if self.steps.is_empty() {
     return false
   }
-  self.steps[self.steps.length() - 1] is Perform(Call(callee, ..)) && header.signature(callee).outcome() is Diverges
+  self.steps[self.steps.length() - 1] is Call(callee, ..) && header.signature(callee).outcome() is Diverges
 }
 
 public fn LoweredStep.trace(self, header: ssa.Header) -> List[ssa.Origin]
   requires lowered_step_is_declared(header, self)
 {
   match self {
-    Perform(Allocate(site, ..) | Free(site, ..) | Call(site, ..)) => header.trace(site)
+    Allocate(site, ..) | Free(site, ..) | Call(site, ..) => header.trace(site)
     _ => []
   }
 }
 
-public fn LoweredStep.definitions(self) -> List[ssa.ValueId] {
+public fn LoweredStep.definitions(self) -> List[ssa.ValueId]
+  ensures forall count: UInt64 => lowered_step_refers_below(self, count) ==> ssa.all_below(result, count)
+{
   match self {
-    Perform(step) => ssa.Step.definitions(step)
-    Compute(output, ..) => [output]
+    Load(output, ..)
+    | Allocate(address: output, ..)
+    | AtomicLoad(output, ..)
+    | AtomicUpdate(output, ..)
+    | AtomicCompareExchange(output, ..)
+    | Compute(output, ..) => [output]
+    Store(..) | Copy(..) | Free(..) => []
+    Call(results, ..) => copy results
   }
 }
 
-public type EffectStep: ssa.Step.Load | ssa.Step.Store | ssa.Step.Copy | ssa.Step.Allocate | ssa.Step.Free | ssa.Step.Adopt | ssa.Step.Absent | ssa.Step.Discard | ssa.Step.Dead | ssa.Step.AtomicLoad | ssa.Step.AtomicUpdate | ssa.Step.AtomicCompareExchange | ssa.Step.Call
+public fn LoweredStep.operands(self) -> List[ssa.ValueId]
+  ensures forall count: UInt64 => lowered_step_refers_below(self, count) ==> ssa.all_below(result, count)
+{
+  match self {
+    Load(address, ..) | AtomicLoad(address, ..) => [address]
+    Store(address, value) | AtomicUpdate(address, value, ..) => [address, value]
+    Copy(target, source, bytes) => [target, source, bytes]
+    Allocate(bytes, ..) => [bytes]
+    Free(address, bytes, ..) => [address, bytes]
+    AtomicCompareExchange(address, expected, desired, ..) => [address, expected, desired]
+    Call(callee, arguments, ..) => {
+      var operands = copy arguments
+      if callee is Address(address, ..) { mut operands.push(address) }
+      operands
+    }
+    Compute(operation: Binary(left, right, ..), ..) => [left, right]
+    Compute(operation: Convert(value, ..), ..) => [value]
+  }
+}
 
-internal fn rename_effect(step: EffectStep, rename: fn(ssa.ValueId) -> ssa.ValueId) -> EffectStep {
-  var renamed: ssa.Step = copy step
-  ssa.rename_step(mut renamed, rename_use: rename, rename_definition: rename)
-  match own renamed {
-    Refine(..) => unreachable
-    effect => own effect
+internal fn lower_effect(step: ssa.Step) -> Option[LoweredStep] {
+  match step {
+    Refine(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) => None
+    Load(output, address, ..) => Some(LoweredStep.Load(output, address))
+    Store(address, value, ..) => Some(LoweredStep.Store(address, value))
+    Copy(target, source, bytes, ..) => Some(LoweredStep.Copy(target, source, bytes))
+    Allocate(address, bytes, site, ..) => Some(LoweredStep.Allocate(address, bytes, site))
+    Free(address, bytes, site, ..) => Some(LoweredStep.Free(address, bytes, site))
+    AtomicLoad(output, address, ..) => Some(LoweredStep.AtomicLoad(output, address))
+    AtomicUpdate(output, operator, address, value, ..) => Some(LoweredStep.AtomicUpdate(output, operator, address, value))
+    AtomicCompareExchange(output, address, expected, desired, ..) =>
+      Some(LoweredStep.AtomicCompareExchange(output, address, expected, desired))
+    Call(callee, arguments, results, site, ..) =>
+      Some(LoweredStep.Call(callee, arguments: copy arguments, results: copy results, site))
   }
 }
 
@@ -90,41 +257,53 @@ fn rename_claimed_operation(operation: ClaimedOperation, rename: fn(ssa.ValueId)
   }
 }
 
+internal fn LoweredStep.rename(self, rename: fn(ssa.ValueId) -> ssa.ValueId) -> LoweredStep {
+  match self {
+    Load(output, address) => LoweredStep.Load(output: rename(output), address: rename(address))
+    Store(address, value) => LoweredStep.Store(address: rename(address), value: rename(value))
+    Copy(target, source, bytes) =>
+      LoweredStep.Copy(target: rename(target), source: rename(source), bytes: rename(bytes))
+    Allocate(address, bytes, site) => LoweredStep.Allocate(address: rename(address), bytes: rename(bytes), site)
+    Free(address, bytes, site) => LoweredStep.Free(address: rename(address), bytes: rename(bytes), site)
+    AtomicLoad(output, address) => LoweredStep.AtomicLoad(output: rename(output), address: rename(address))
+    AtomicUpdate(output, operator, address, value) => LoweredStep.AtomicUpdate(
+      output: rename(output), operator, address: rename(address), value: rename(value),
+    )
+    AtomicCompareExchange(output, address, expected, desired) => LoweredStep.AtomicCompareExchange(
+      output: rename(output), address: rename(address), expected: rename(expected), desired: rename(desired),
+    )
+    Call(callee, arguments, results, site) => LoweredStep.Call(
+      callee: ssa.rename_callee(callee, rename), arguments: arguments.map(rename), results: results.map(rename), site,
+    )
+    Compute(output, operation) =>
+      LoweredStep.Compute(output: rename(output), operation: rename_claimed_operation(operation, rename))
+  }
+}
+
+fn lower_terminator(terminator: ssa.Terminator, is_scalar: fn(ssa.ValueId) -> Bool) -> ssa.Terminator {
+  match terminator {
+    Return(values, ..) => ssa.Terminator.Return(values: copy values, contents: [])
+    TailCall(callee, arguments, site, ..) => ssa.Terminator.TailCall(
+      callee, arguments: copy arguments, pointees: ssa.no_pointees(), contents: [], site,
+    )
+    Unreachable(_) => ssa.Terminator.Unreachable(contents: [])
+    Jump(_) | Branch(..) | Switch(..) => ssa.map_edges(terminator, fn(edge) {
+      ssa.Edge(target: edge.target, arguments: edge.arguments.filter(is_scalar))
+    })
+  }
+}
+
+internal fn lower_block(
+  block: ssa.Block, steps: own List[LoweredStep], is_scalar: fn(ssa.ValueId) -> Bool, rename: fn(ssa.ValueId) -> ssa.ValueId,
+) -> LoweredBlock {
+  var terminator = lower_terminator(block.terminator, is_scalar)
+  ssa.rename_terminator(mut terminator, rename)
+  LoweredBlock(parameters: block.parameters.filter(is_scalar).map(rename), own steps, own terminator)
+}
+
 internal fn LoweredBlock.rename(self, rename: fn(ssa.ValueId) -> ssa.ValueId) -> LoweredBlock {
-  let steps = self.steps.map(fn(step) {
-    match step {
-      Perform(performed) => LoweredStep.Perform(rename_effect(performed, rename))
-      Compute(output, operation) =>
-        LoweredStep.Compute(output: rename(output), operation: rename_claimed_operation(operation, rename))
-    }
-  })
+  let steps = self.steps.map(fn(step) { step.rename(rename) })
   var terminator = copy self.terminator
   ssa.rename_terminator(mut terminator, rename)
   LoweredBlock(parameters: self.parameters.map(rename), own steps, own terminator)
-}
-
-internal transparent proof fn are_known(
-  header: ssa.Header, blocks: List[LoweredBlock], value_count: UInt64, block_count: UInt64,
-) -> Bool {
-  forall i in 0..blocks.length() =>
-    lowered_block_refers_below(blocks[i], value_count, block_count) && lowered_block_is_declared(header, blocks[i])
-}
-
-internal fn require_known(
-  header: ssa.Header, blocks: List[LoweredBlock], value_count: UInt64, block_count: UInt64,
-) -> Result[Unit, ssa.Violation]
-  ensures result is Ok(_) ==> are_known(header, blocks, value_count, block_count)
-{
-  for index in 0..blocks.length()
-    invariant forall i in 0..index =>
-      lowered_block_refers_below(blocks[i], value_count, block_count) && lowered_block_is_declared(header, blocks[i])
-  {
-    if !lowered_block_refers_below(blocks[index], value_count, block_count) {
-      return Err(ssa.Violation.UnknownReference(ssa.BlockId(index)))
-    }
-    if !lowered_block_is_declared(header, blocks[index]) {
-      return Err(ssa.Violation.UnknownDeclaration(ssa.BlockId(index)))
-    }
-  }
-  Ok(Unit)
 }
