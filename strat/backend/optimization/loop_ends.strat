@@ -1,11 +1,10 @@
 use backend.meaning
+use backend.optimization.expressions
 use backend.optimization.facts
 use backend.optimization.innermost_loops
 use backend.optimization.loop_counters
 use backend.scalar
 use backend.ssa
-use backend.ssa.dominance
-use standard.numbers.integers
 use standard.ordering
 
 let max_expression_depth: UInt64 = 32
@@ -18,13 +17,10 @@ internal type Ends(low: ssa.ValueId, high: ssa.ValueId)
 
 type Start(value: ssa.ValueId, direction: loop_counters.Direction)
 
-type Folded = Constant(type: scalar.Scalar, bits: UInt64) | Existing(value: ssa.ValueId)
-
 type Guard(least: UInt64, greatest: Option[ssa.ValueId])
 
 internal type EndSearch(
-  values: List[ssa.Value],
-  computed: Map[ssa.Operation, ssa.ValueId],
+  simplifier: expressions.Simplifier,
   set: UInt64,
   counter: loop_counters.LoopCounter,
   counted: Ends,
@@ -36,52 +32,18 @@ internal type EndSearch(
   choice_depth: UInt64,
 )
 
-fn fold_operation(values: List[ssa.Value], operation: ssa.Operation) -> Option[Folded] {
-  match operation {
-    Compare(comparison: OfIntegers(comparison, width), left, right) => {
-      let holds = match loop_counters.constant_of(values, left), loop_counters.constant_of(values, right) {
-        Some(first), Some(second) => meaning.compare_integers(comparison, width, first, second)
-        _, _ if left == right => comparison is Equal | LessOrEqual(_)
-        _, _ => return None
-      }
-      Some(Folded.Constant(type: meaning.truth, bits: if holds { 1 } else { 0 }))
-    }
-    Select(condition, yes, no, ..) => match loop_counters.constant_of(values, condition) {
-      Some(bits) => Some(Folded.Existing(if bits != 0 { yes } else { no }))
-      None => if yes == no { Some(Folded.Existing(yes)) } else { None }
-    }
-    Binary(operator: OnIntegers(operator: Add, width), left, right) => {
-      let sum = integers.wrapping_add(loop_counters.constant_of(values, left)?, loop_counters.constant_of(values, right)?)
-      Some(Folded.Constant(type: scalar.Scalar.Integer(width), bits: meaning.truncate(width, sum)))
-    }
-    Binary(operator: OnIntegers(operator: Subtract, width), left, right) => {
-      let difference = meaning.wrapping_difference(
-        loop_counters.constant_of(values, left)?, loop_counters.constant_of(values, right)?,
-      )
-      Some(Folded.Constant(type: scalar.Scalar.Integer(width), bits: meaning.truncate(width, difference)))
-    }
-    _ => None
-  }
+fn EndSearch.values(self) -> view List[ssa.Value]
+  views self
+{
+  self.simplifier.values.table.values()
 }
 
-fn EndSearch.compute(mut self, operation: own ssa.Operation) -> ssa.ValueId {
-  match fold_operation(self.values, operation) {
-    Some(Existing(value)) => value
-    Some(Constant(type, bits)) => mut self.add(ssa.Operation.Constant(type, bits))
-    None => mut self.add(own operation)
-  }
-}
-
-fn EndSearch.add(mut self, operation: own ssa.Operation) -> ssa.ValueId {
-  if self.computed.get(operation) is Some(earlier) { return earlier }
-  let value = ssa.ValueId(self.values.length())
-  mut self.computed.insert(copy operation, value)
-  mut self.values.push(ssa.Value.Computed(own operation))
-  value
+fn EndSearch.compute(mut self, operation: ssa.Operation) -> ssa.ValueId {
+  mut self.simplifier.simplify(operation)
 }
 
 fn EndSearch.number(mut self, width: scalar.Width, bits: UInt64) -> ssa.ValueId {
-  mut self.add(ssa.Operation.Constant(type: scalar.Scalar.Integer(width), bits))
+  mut self.compute(ssa.Operation.Constant(type: scalar.Scalar.Integer(width), bits))
 }
 
 fn EndSearch.combine(
@@ -100,7 +62,7 @@ fn EndSearch.require(
   mut self, comparison: meaning.IntegerComparison, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
 ) {
   let condition = mut self.compare(comparison, width, left, right)
-  match loop_counters.constant_of(self.values, condition) {
+  match ssa.constant_of(self.values(), condition) {
     Some(bits) => if bits == 0 { self.is_refuted = true }
     None => mut self.conditions.push(condition)
   }
@@ -123,7 +85,7 @@ fn EndSearch.step_from(
 }
 
 internal fn search_ends(
-  values: own List[ssa.Value], set: UInt64, counter: loop_counters.LoopCounter, companions: List[loop_counters.Companion],
+  simplifier: own expressions.Simplifier, set: UInt64, counter: loop_counters.LoopCounter, companions: List[loop_counters.Companion],
   received: List[ssa.ValueId], start: ssa.ValueId,
 ) -> EndSearch {
   var starts: Map[ssa.ValueId, Start] = [:]
@@ -131,7 +93,7 @@ internal fn search_ends(
     if received.get(position) is Some(value) { mut starts.insert(parameter, Start(value, direction)) }
   }
   var search = EndSearch(
-    own values, computed: [:], set, counter, counted: Ends(low: counter.limit, high: counter.limit), own starts,
+    own simplifier, set, counter, counted: Ends(low: counter.limit, high: counter.limit), own starts,
     guards: [:], known: [:], conditions: [], is_refuted: false, choice_depth: 0,
   )
   search.counted = mut search.count_from(start)
@@ -214,20 +176,20 @@ fn EndSearch.shift_ends(mut self, width: scalar.Width, shifted: Ends, amount: UI
 
 fn EndSearch.combine_monotone(
   mut self, operator: meaning.IntegerBinary, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
-  code: innermost_loops.LoopCode, dominators: dominance.Dominators, depth: UInt64,
+  code: innermost_loops.LoopCode, depth: UInt64,
 ) -> Option[Ends]
   decreases depth
 {
   if depth == 0 { return None }
-  let constant = loop_counters.constant_of(self.values, right)
-  let left_ends = mut self.find_ends(left, code, dominators, depth - 1)?
+  let constant = ssa.constant_of(self.values(), right)
+  let left_ends = mut self.find_ends(left, code, depth - 1)?
   match operator {
     Add => {
       if constant is Some(bits) && bits > meaning.maximum_of(width) / 2 {
         let amount = mut self.number(width, bits: meaning.truncate(width, meaning.wrapping_difference(0, bits)))
         return Some(mut self.lower_ends(width, reduced: left_ends, amount))
       }
-      let right_ends = mut self.find_ends(right, code, dominators, depth - 1)?
+      let right_ends = mut self.find_ends(right, code, depth - 1)?
       Some(mut self.add_ends(width, left_ends, right_ends))
     }
     Subtract => {
@@ -235,11 +197,11 @@ fn EndSearch.combine_monotone(
       Some(mut self.lower_ends(width, reduced: left_ends, amount: right))
     }
     Multiply => {
-      let right_ends = mut self.find_ends(right, code, dominators, depth - 1)?
+      let right_ends = mut self.find_ends(right, code, depth - 1)?
       Some(mut self.multiply_ends(width, left_ends, right_ends))
     }
     MultiplyHigh(Unsigned) => {
-      let right_ends = mut self.find_ends(right, code, dominators, depth - 1)?
+      let right_ends = mut self.find_ends(right, code, depth - 1)?
       Some(mut self.combine_ends(operator, width, left_ends, right_ends))
     }
     ShiftLeft => mut self.shift_ends(width, shifted: left_ends, amount: constant?)
@@ -252,12 +214,12 @@ fn EndSearch.combine_monotone(
 }
 
 fn EndSearch.convert_monotone(
-  mut self, conversion: meaning.Conversion, value: ssa.ValueId, code: innermost_loops.LoopCode, dominators: dominance.Dominators, depth: UInt64,
+  mut self, conversion: meaning.Conversion, value: ssa.ValueId, code: innermost_loops.LoopCode, depth: UInt64,
 ) -> Option[Ends]
   decreases depth
 {
   if depth == 0 { return None }
-  let converted = mut self.find_ends(value, code, dominators, depth - 1)?
+  let converted = mut self.find_ends(value, code, depth - 1)?
   match conversion {
     ZeroExtend(..) => {}
     SignExtend(source, ..) => mut self.require_nonnegative(source, converted.high)
@@ -285,7 +247,7 @@ fn EndSearch.maximum(mut self, width: scalar.Width, first: ssa.ValueId, second: 
 
 fn EndSearch.guard(mut self, test: facts.IntegerTest, code: innermost_loops.LoopCode) {
   let (comparison, width, left, right) = test
-  let least = loop_counters.constant_of(self.values, left)
+  let least = ssa.constant_of(self.values(), left)
   let bounds_left = !code.uses.varies_in(right, self.set)
   match comparison {
     Less(Unsigned) => {
@@ -299,7 +261,7 @@ fn EndSearch.guard(mut self, test: facts.IntegerTest, code: innermost_loops.Loop
       if least is Some(bits) { mut self.guard_low(right, bits) }
       if bounds_left { mut self.guard_high(left, right) }
     }
-    NotEqual => if loop_counters.constant_of(self.values, right) == Some(0) { mut self.guard_low(left, bits: 1) }
+    NotEqual => if ssa.constant_of(self.values(), right) == Some(0) { mut self.guard_low(left, bits: 1) }
     Equal | Less(Signed) | LessOrEqual(Signed) => {}
   }
 }
@@ -321,14 +283,12 @@ fn EndSearch.set_guards(mut self, guards: own Map[ssa.ValueId, Guard]) {
 
 fn EndSearch.assume(mut self, guards: List[innermost_loops.Guard], code: innermost_loops.LoopCode) {
   for (condition, holds) in guards {
-    if loop_counters.describe_test(self.values, condition, holds) is Some(test) { mut self.guard(test, code) }
+    if loop_counters.describe_test(self.values(), condition, holds) is Some(test) { mut self.guard(test, code) }
   }
 }
 
-type Choice(value: ssa.ValueId, guards: List[innermost_loops.Guard])
-
 fn EndSearch.find_choice_ends(
-  mut self, choice: Choice, code: innermost_loops.LoopCode, dominators: dominance.Dominators, depth: UInt64,
+  mut self, choice: innermost_loops.Choice, code: innermost_loops.LoopCode, depth: UInt64,
 ) -> Option[Ends]
   decreases depth
 {
@@ -338,14 +298,14 @@ fn EndSearch.find_choice_ends(
   self.choice_depth = choice_depth + 1
   mut self.assume(choice.guards, code)
   self.known = [:]
-  let ends = mut self.find_ends(choice.value, code, dominators, depth - 1)
+  let ends = mut self.find_ends(choice.value, code, depth - 1)
   mut self.set_guards(own enclosing)
   self.choice_depth = choice_depth
   ends
 }
 
 fn EndSearch.unite_ends(
-  mut self, width: scalar.Width, choices: List[Choice], code: innermost_loops.LoopCode, dominators: dominance.Dominators,
+  mut self, width: scalar.Width, choices: List[innermost_loops.Choice], code: innermost_loops.LoopCode,
   depth: UInt64,
 ) -> Option[Ends]
   decreases depth
@@ -353,7 +313,7 @@ fn EndSearch.unite_ends(
   if depth == 0 || choices.length() > max_choice_count { return None }
   var united: Option[Ends] = None
   for choice in choices {
-    let (low, high) = mut self.find_choice_ends(choice, code, dominators, depth - 1)?
+    let (low, high) = mut self.find_choice_ends(choice, code, depth - 1)?
     united = Some(match united {
       Some(earlier) => Ends(
         low: mut self.minimum(width, earlier.low, second: low), high: mut self.maximum(width, earlier.high, second: high),
@@ -362,17 +322,6 @@ fn EndSearch.unite_ends(
     })
   }
   united
-}
-
-fn list_choices(
-  code: innermost_loops.LoopCode, dominators: dominance.Dominators, set: UInt64, parameter: ssa.ValueId,
-) -> List[Choice] {
-  let Some(arrivals) = code.arrivals.get(parameter) else { return [] }
-  arrivals.map(fn(arrival) {
-    var guards = code.list_guards(dominators, number: set, block: arrival.source)
-    if arrival.guard is Some(guard) { mut guards.push(guard) }
-    Choice(value: arrival.argument, own guards)
-  })
 }
 
 fn EndSearch.follow_companion(mut self, start: Start) -> Ends {
@@ -392,44 +341,44 @@ fn EndSearch.follow_companion(mut self, start: Start) -> Ends {
 }
 
 fn EndSearch.find_ends(
-  mut self, value: ssa.ValueId, code: innermost_loops.LoopCode, dominators: dominance.Dominators, depth: UInt64,
+  mut self, value: ssa.ValueId, code: innermost_loops.LoopCode, depth: UInt64,
 ) -> Option[Ends]
   decreases depth
 {
   if !code.uses.varies_in(value, self.set) { return Some(Ends(low: value, high: value)) }
   if depth == 0 { return None }
-  let Some(Integer(width)) = ssa.find_scalar_type(self.values, value) else { return None }
+  let Some(Integer(width)) = ssa.find_scalar_type(self.values(), value) else { return None }
   let Some((least, greatest)) = copy self.guards.get(value) else {
-    return mut self.find_unguarded_ends(value, code, dominators, depth - 1)
+    return mut self.find_unguarded_ends(value, code, depth - 1)
   }
   let lowest = mut self.number(width, bits: least)
   if greatest is Some(high) && value != self.counter.parameter { return Some(Ends(low: lowest, high)) }
-  let (low, high) = mut self.find_unguarded_ends(value, code, dominators, depth - 1)?
+  let (low, high) = mut self.find_unguarded_ends(value, code, depth - 1)?
   Some(Ends(low: mut self.maximum(width, low, second: lowest), high))
 }
 
 fn EndSearch.find_unguarded_ends(
-  mut self, value: ssa.ValueId, code: innermost_loops.LoopCode, dominators: dominance.Dominators, depth: UInt64,
+  mut self, value: ssa.ValueId, code: innermost_loops.LoopCode, depth: UInt64,
 ) -> Option[Ends]
   decreases depth
 {
   if value == self.counter.parameter { return Some(self.counted) }
   if self.known.get(value) is Some(remembered) { return remembered }
   if depth == 0 { return None }
-  let ends = match copy self.values.get(value.index) {
+  let ends = match copy self.values().get(value.index) {
     Some(Computed(Binary(operator: OnIntegers(operator, width), left, right))) =>
-      mut self.combine_monotone(operator, width, left, right, code, dominators, depth - 1)
-    Some(Computed(Convert(conversion, value: converted))) => mut self.convert_monotone(conversion, converted, code, dominators, depth - 1)
+      mut self.combine_monotone(operator, width, left, right, code, depth - 1)
+    Some(Computed(Convert(conversion, value: converted))) => mut self.convert_monotone(conversion, converted, code, depth - 1)
     Some(Computed(Select(type: Integer(width), condition, yes, no))) => {
       let choices = [
-        Choice(value: yes, guards: [innermost_loops.Guard(condition, holds: true)]),
-        Choice(value: no, guards: [innermost_loops.Guard(condition, holds: false)]),
+        innermost_loops.Choice(value: yes, guards: [innermost_loops.Guard(condition, holds: true)]),
+        innermost_loops.Choice(value: no, guards: [innermost_loops.Guard(condition, holds: false)]),
       ]
-      mut self.unite_ends(width, choices, code, dominators, depth - 1)
+      mut self.unite_ends(width, choices, code, depth - 1)
     }
     Some(Parameter(Scalar(Integer(width)))) => match copy self.starts.get(value) {
       Some(start) => Some(mut self.follow_companion(start))
-      None => mut self.unite_ends(width, list_choices(code, dominators, self.set, value), code, dominators, depth - 1)
+      None => mut self.unite_ends(width, code.list_choices(self.set, parameter: value), code, depth - 1)
     }
     _ => None
   }
@@ -438,9 +387,9 @@ fn EndSearch.find_unguarded_ends(
 }
 
 fn EndSearch.is_sum_with(self, sum: ssa.ValueId, addend: ssa.ValueId, width: scalar.Width) -> Bool {
-  match self.values.get(sum.index) {
+  match self.values().get(sum.index) {
     Some(Computed(Binary(operator: OnIntegers(operator: Add, width: summed), left, right))) => {
-      let raises = match loop_counters.constant_of(self.values, right) {
+      let raises = match ssa.constant_of(self.values(), right) {
         Some(bits) => bits <= meaning.maximum_of(width) / 2
         None => true
       }
@@ -452,15 +401,14 @@ fn EndSearch.is_sum_with(self, sum: ssa.ValueId, addend: ssa.ValueId, width: sca
 
 fn EndSearch.settle_order(
   mut self, test: facts.IntegerTest, signedness: scalar.Signedness, code: innermost_loops.LoopCode,
-  dominators: dominance.Dominators,
 ) -> Option[Unit] {
   let (comparison, width, left, right) = test
   if signedness is Unsigned && comparison is LessOrEqual(_) && self.is_sum_with(sum: right, addend: left, width) {
-    let _ = mut self.find_ends(right, code, dominators, max_expression_depth)?
+    let _ = mut self.find_ends(right, code, max_expression_depth)?
     return Some(Unit)
   }
-  let left_ends = mut self.find_ends(left, code, dominators, max_expression_depth)?
-  let right_ends = mut self.find_ends(right, code, dominators, max_expression_depth)?
+  let left_ends = mut self.find_ends(left, code, max_expression_depth)?
+  let right_ends = mut self.find_ends(right, code, max_expression_depth)?
   if signedness is Signed {
     if code.uses.varies_in(left, self.set) { mut self.require_nonnegative(width, left_ends.high) }
     if code.uses.varies_in(right, self.set) { mut self.require_nonnegative(width, right_ends.high) }
@@ -481,10 +429,10 @@ fn EndSearch.require_no_overflow(
 
 fn EndSearch.settle_overflow(
   mut self, operator: meaning.CheckedOperator, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
-  code: innermost_loops.LoopCode, dominators: dominance.Dominators,
+  code: innermost_loops.LoopCode,
 ) -> Option[Unit] {
-  let left_ends = mut self.find_ends(left, code, dominators, max_expression_depth)?
-  let right_ends = mut self.find_ends(right, code, dominators, max_expression_depth)?
+  let left_ends = mut self.find_ends(left, code, max_expression_depth)?
+  let right_ends = mut self.find_ends(right, code, max_expression_depth)?
   if code.uses.varies_in(left, self.set) { mut self.require_nonnegative(width, left_ends.high) }
   if code.uses.varies_in(right, self.set) { mut self.require_nonnegative(width, right_ends.high) }
   let (least, greatest) = if operator is Subtract { (right_ends.high, right_ends.low) } else { (right_ends.low, right_ends.high) }
@@ -493,7 +441,7 @@ fn EndSearch.settle_overflow(
   Some(Unit)
 }
 
-fn EndSearch.settle(mut self, test: innermost_loops.CrashTest, code: innermost_loops.LoopCode, dominators: dominance.Dominators,
+fn EndSearch.settle(mut self, test: innermost_loops.CrashTest, code: innermost_loops.LoopCode,
 ) -> Option[Unit] {
   if !code.uses.varies_in(test.condition, self.set) {
     let failing = mut self.number(scalar.Width.Bits8, bits: 0)
@@ -502,39 +450,39 @@ fn EndSearch.settle(mut self, test: innermost_loops.CrashTest, code: innermost_l
     return Some(Unit)
   }
   if !test.passes_when
-    && copy self.values.get(test.condition.index) is Some(Computed(Compare(comparison: SignedOverflow(operator, width), left, right)))
+    && copy self.values().get(test.condition.index) is Some(Computed(Compare(comparison: SignedOverflow(operator, width), left, right)))
   {
-    return mut self.settle_overflow(operator, width, left, right, code, dominators)
+    return mut self.settle_overflow(operator, width, left, right, code)
   }
-  let passing = loop_counters.describe_test(self.values, test.condition, holds: test.passes_when)?
+  let passing = loop_counters.describe_test(self.values(), test.condition, holds: test.passes_when)?
   match passing.comparison {
-    Less(signedness) | LessOrEqual(signedness) => mut self.settle_order(passing, signedness, code, dominators)
-    Equal if loop_counters.constant_of(self.values, passing.right) == Some(0) => {
+    Less(signedness) | LessOrEqual(signedness) => mut self.settle_order(passing, signedness, code)
+    Equal if ssa.constant_of(self.values(), passing.right) == Some(0) => {
       let (width, left, right, ..) = passing
       let order = facts.IntegerTest(comparison: meaning.IntegerComparison.LessOrEqual(unsigned), width, left, right)
-      mut self.settle_order(order, signedness: unsigned, code, dominators)
+      mut self.settle_order(order, signedness: unsigned, code)
     }
-    NotEqual if loop_counters.constant_of(self.values, passing.right) == Some(0) => {
+    NotEqual if ssa.constant_of(self.values(), passing.right) == Some(0) => {
       let (width, left, ..) = passing
       let one = mut self.number(width, bits: 1)
       let order = facts.IntegerTest(comparison: meaning.IntegerComparison.LessOrEqual(unsigned), width, left: one, right: left)
-      mut self.settle_order(order, signedness: unsigned, code, dominators)
+      mut self.settle_order(order, signedness: unsigned, code)
     }
     Equal | NotEqual => None
   }
 }
 
 internal fn EndSearch.settle_all(
-  mut self, tests: List[innermost_loops.CrashTest], code: innermost_loops.LoopCode, dominators: dominance.Dominators,
+  mut self, tests: List[innermost_loops.CrashTest], code: innermost_loops.LoopCode,
 ) -> List[innermost_loops.CrashTest] {
   var settled: List[innermost_loops.CrashTest] = []
   if self.is_refuted { return own settled }
   for test in tests {
     let condition_count = self.conditions.length()
     mut self.set_guards([:])
-    mut self.assume(code.list_guards(dominators, number: self.set, test.block), code)
+    mut self.assume(code.list_guards(number: self.set, test.block), code)
     self.is_refuted = false
-    if mut self.settle(test, code, dominators) is Some(_) && !self.is_refuted {
+    if mut self.settle(test, code) is Some(_) && !self.is_refuted {
       mut settled.push(test)
     } else {
       mut self.conditions.truncate(condition_count)
@@ -545,7 +493,7 @@ internal fn EndSearch.settle_all(
 
 internal fn EndSearch.join_conditions(mut self) -> ssa.ValueId {
   var joined = mut self.number(scalar.Width.Bits8, bits: 1)
-  for condition in (copy self.conditions).distinct() {
+  for condition in copy self.conditions {
     joined = mut self.combine(meaning.IntegerBinary.And, scalar.Width.Bits8, left: joined, right: condition)
   }
   joined

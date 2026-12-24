@@ -2,17 +2,17 @@ use backend.meaning
 use backend.registers
 use backend.scalar
 use backend.selection.calls
-use backend.selection.dominator_tree
 use backend.selection.value_table
 use backend.ssa
-use backend.symbol
+use backend.ssa.dominance
 use backend.x86_64.encoding
+use backend.x86_64.instructions
 use backend.x86_64.machine
 use backend.x86_64.value_definitions
 
 internal fn load_integer(uses: mut Uses, selected: mut SelectedSteps, bits: UInt64) -> registers.VirtualRegister {
   let constant = mut uses.fresh(registers.RegisterClass.General)
-  mut selected.add(machine.Instruction.LoadInteger(value: bits, target: constant))
+  mut selected.add(instructions.load_constant(instructions.Constant.Integer(bits), target: constant))
   constant
 }
 
@@ -25,7 +25,7 @@ internal fn combine(
 ) -> registers.VirtualRegister {
   let combined = general_register(mut uses)
   mut selected.add(
-    machine.Instruction.Arithmetic(
+    instructions.combine(
       operator,
       width: scalar.Width.Bits64,
       left: machine.TiedRegisters(input: left, output: combined),
@@ -57,8 +57,8 @@ internal fn copy_register(
   class: registers.RegisterClass,
   source: registers.VirtualRegister,
   target: registers.VirtualRegister,
-) -> machine.Instruction[registers.VirtualRegister, machine.Operand, machine.Address[registers.VirtualRegister], machine.TiedRegisters] {
-  machine.Instruction.Copy(class, source: machine.Operand.Located(source), target)
+) -> machine.Instruction {
+  instructions.copy_operand(class, machine.Operand.Located(source), target)
 }
 
 internal fn select_extension(
@@ -73,7 +73,7 @@ internal fn select_extension(
   let source = use_anywhere(definitions, mut uses, mut selected, value, is_foldable: fn(bytes) {
     bytes >= width.bytes()
   })?
-  mut selected.add(machine.Instruction.Extend(signedness, width, own source, target: output))
+  mut selected.add(instructions.extend(signedness, width, source, target: output))
   Some(Unit)
 }
 
@@ -100,7 +100,7 @@ internal fn shift_by(
 ) -> registers.VirtualRegister {
   let shifted = general_register(mut uses)
   mut selected.add(
-    machine.Instruction.ShiftImmediate(
+    instructions.shift_immediate(
       operator, width, value: machine.TiedRegisters(input: value, output: shifted), amount,
     ),
   )
@@ -108,23 +108,18 @@ internal fn shift_by(
 }
 
 internal fn choose_point(definitions: value_definitions.Definitions, home: Option[UInt64], point: Point) -> Point {
-  let latest = point.block.index
+  if point.block.index >= definitions.flow.block_count() { return point }
   let Some(earliest) = home else {
     return point
   }
-  if latest >= definitions.dominators.block_count()
-    || definitions.dominators.block_count() != definitions.loops.depths().length()
-  {
-    return point
-  }
-  let block = definitions.dominators.find_shallowest_block(definitions.loops.depths(), latest, earliest)
-  if block == latest { point } else { Point(block: ssa.BlockId(block), position: Position.AtTerminator) }
+  let block = definitions.flow.find_shallowest_block(latest: point.block, earliest: ssa.BlockId(earliest))
+  if block == point.block { point } else { Point(block, position: Position.AtTerminator) }
 }
 
 internal fn SelectedSteps.locate_calls(mut self, origins: own List[ssa.Origin]) {
   var remaining = own origins
   for step in mut self.steps {
-    if step.instruction is Call(_) {
+    if step.stack is Calls {
       step.origins = own remaining
       remaining = []
     }
@@ -136,7 +131,7 @@ internal fn Uses.can_define_at_branch(
 ) -> Bool {
   let Some(demanded) = self.points.get(computed) else { return false }
   let branch = Point(block, position: Position.AtTerminator)
-  join_points(definitions.dominators, demanded, branch) == Some(branch)
+  join_points(definitions.flow.dominators(), demanded, branch) == Some(branch)
     && choose_point(definitions, copy homes.get(computed.index), branch) == branch
     && !self.read_by_values.contains(ReadAtTerminator(value: computed, block))
 }
@@ -151,7 +146,7 @@ internal type PendingLoad(
   block: ssa.BlockId,
   last_position: Position,
   type: scalar.Scalar,
-  address: machine.Address[registers.VirtualRegister],
+  address: machine.Address,
   source: ssa.ValueId,
 )
 
@@ -168,7 +163,7 @@ internal type Uses(
 
 type ReadAtTerminator(value: ssa.ValueId, block: ssa.BlockId)
 
-internal type SelectedSteps(point: Point, steps: List[machine.MachineStep])
+internal type SelectedSteps(point: Point, steps: List[machine.Instruction])
 
 internal fn Uses.over(value_count: UInt64) -> Uses {
   Uses(
@@ -201,7 +196,7 @@ internal fn Uses.register_of(
   Some(register)
 }
 
-internal fn join_points(dominators: dominator_tree.DominatorTree, first: Point, second: Point) -> Option[Point] {
+internal fn join_points(dominators: dominance.Dominators, first: Point, second: Point) -> Option[Point] {
   if first.block == second.block {
     return Some(if first.position <= second.position { first } else { second })
   }
@@ -209,7 +204,7 @@ internal fn join_points(dominators: dominator_tree.DominatorTree, first: Point, 
   if first.block.index >= count || second.block.index >= count {
     return None
   }
-  let block = ssa.BlockId(dominators.common_dominator(first.block.index, second.block.index))
+  let block = dominators.join(first.block, second.block)
   let position = if block == first.block {
     first.position
   } else if block == second.block {
@@ -228,7 +223,7 @@ internal fn Uses.demand(
 ) -> Option[registers.VirtualRegister] {
   let root = definitions.root(value)
   let joined = match self.points.get(root) {
-    Some(earlier) => join_points(definitions.dominators, earlier, point)?
+    Some(earlier) => join_points(definitions.flow.dominators(), earlier, point)?
     None => point
   }
   mut self.points.insert(root, joined)
@@ -242,35 +237,13 @@ internal fn SelectedSteps.start(point: Point) -> SelectedSteps {
   SelectedSteps(point, steps: [])
 }
 
-internal fn SelectedSteps.add_pinned(
-  mut self,
-  instruction: own machine.Instruction[registers.VirtualRegister, machine.Operand, machine.Address[registers.VirtualRegister], machine.TiedRegisters],
-  pinned: own List[registers.FixedOperand],
-  clobbers: UInt64,
-) {
-  mut self.steps.push(machine.MachineStep(own instruction, own pinned, clobbers, origins: []))
+internal fn SelectedSteps.add(mut self, selected: own machine.Instruction) {
+  mut self.steps.push(own selected)
 }
 
-internal fn SelectedSteps.add(
-  mut self,
-  instruction: own machine.Instruction[registers.VirtualRegister, machine.Operand, machine.Address[registers.VirtualRegister], machine.TiedRegisters],
-) {
-  mut self.add_pinned(own instruction, pinned: [], clobbers: 0)
+internal fn plain_address(base: machine.AddressBase) -> machine.Address {
+  machine.Address(base, displacement: machine.Displacement(0))
 }
-
-internal fn plain_address(
-  base: own machine.AddressBase[registers.VirtualRegister],
-) -> machine.Address[registers.VirtualRegister] {
-  machine.Address(own base, displacement: machine.Displacement(0))
-}
-
-type Rematerialization =
-  | Integer(bits: UInt64)
-  | FloatZero(precision: meaning.Precision)
-  | VectorZero
-  | VectorAllOnes
-  | Address(address: machine.Address[registers.VirtualRegister])
-  | ImportAddress(symbol: symbol.Import)
 
 fn is_wide_immediate(bits: UInt64) -> Bool
   cost time O(1)
@@ -290,56 +263,31 @@ fn should_share_constant(
   if definitions.usage(value) is Repeatedly {
     return true
   }
-  definitions.loops.depths().get(point.block.index) is Some(depth) && depth > 0
+  definitions.flow.loop_depths().get(point.block.index) is Some(depth) && depth > 0
 }
 
-fn rematerialize(
-  definitions: value_definitions.Definitions,
-  value: ssa.ValueId,
-  point: Point,
-  operation: ssa.Operation,
-) -> Option[Rematerialization]
+internal fn constant_of(
+  definitions: value_definitions.Definitions, operation: ssa.Operation,
+) -> Option[instructions.Constant]
   requires value_definitions.names_referent(definitions.header, operation)
 {
   match operation {
-    Constant(type: Integer(_) | Pointer, bits) =>
-      if should_share_constant(definitions, value, point, bits) {
-        None
-      } else {
-        Some(Rematerialization.Integer(bits))
-      }
-    Constant(type: Float32, bits: 0) => Some(Rematerialization.FloatZero(meaning.Precision.Single))
-    Constant(type: Float64, bits: 0) => Some(Rematerialization.FloatZero(meaning.Precision.Double))
-    VectorConstant(bits, ..) if bits == meaning.VectorBits.zero() => Some(Rematerialization.VectorZero)
+    Constant(type: Integer(_) | Pointer, bits) => Some(instructions.Constant.Integer(bits))
+    Constant(type: Float32 | Float64, bits: 0) => Some(instructions.Constant.VectorZero)
+    VectorConstant(bits, ..) if bits == meaning.VectorBits.zero() => Some(instructions.Constant.VectorZero)
     VectorConstant(bits, ..) if bits.low == UInt64.maximum && bits.high == UInt64.maximum =>
-      Some(Rematerialization.VectorAllOnes)
+      Some(instructions.Constant.VectorAllOnes)
     SlotAddress(slot) =>
-      Some(
-        Rematerialization.Address(plain_address(machine.AddressBase.SlotBase(slot: slot.index, index: None))),
-      )
+      Some(instructions.Constant.Address(plain_address(machine.AddressBase.SlotBase(slot: slot.index, index: None))))
     SymbolAddress(referent, offset) => match definitions.header.referent(referent) {
       Defined(symbol) => {
         let displacement = machine.offset_by(machine.Displacement(0), offset)?
-        Some(Rematerialization.Address(machine.Address(base: machine.AddressBase.SymbolBase(symbol), displacement)))
+        Some(instructions.Constant.Address(machine.Address(base: machine.AddressBase.SymbolBase(symbol), displacement)))
       }
-      Imported(symbol) if offset == 0 => Some(Rematerialization.ImportAddress(copy symbol))
+      Imported(symbol) if offset == 0 => Some(instructions.Constant.Import(copy symbol))
       Imported(_) => None
     }
     _ => None
-  }
-}
-
-internal fn Rematerialization.load_into(
-  own self,
-  target: registers.VirtualRegister,
-) -> machine.Instruction[registers.VirtualRegister, machine.Operand, machine.Address[registers.VirtualRegister], machine.TiedRegisters] {
-  match own self {
-    Integer(bits) => machine.Instruction.LoadInteger(value: bits, target)
-    FloatZero(precision) => machine.Instruction.LoadFloatConstant(precision, bits: 0, target)
-    VectorZero => machine.Instruction.ClearVector(target)
-    VectorAllOnes => machine.Instruction.SetAllVectorBits(target)
-    Address(address) => machine.Instruction.LoadAddress(own address, target)
-    ImportAddress(symbol) => machine.Instruction.LoadImport(own symbol, target)
   }
 }
 
@@ -350,17 +298,14 @@ internal fn use_value(
   value: ssa.ValueId,
 ) -> Option[registers.VirtualRegister] {
   if definitions.operation(value) is Some(operation)
-    && own rematerialize(definitions, value, selected.point, operation) is Some(rematerialization)
+    && constant_of(definitions, operation) is Some(constant)
+    && !(constant is Integer(bits) && should_share_constant(definitions, value, selected.point, bits))
   {
     let register = mut uses.fresh(calls.class_of(operation.result()))
-    mut selected.add((own rematerialization).load_into(register))
+    mut selected.add(instructions.load_constant(constant, target: register))
     return Some(register)
   }
   mut uses.demand(definitions, value, selected.point)
-}
-
-internal fn load_width(type: scalar.Scalar) -> UInt64 {
-  type.bytes(scalar.PointerWidth.Bits64)
 }
 
 internal fn Uses.fold_load(
@@ -375,7 +320,7 @@ internal fn Uses.fold_load(
     return None
   }
   let load = self.loads.get(root)?
-  if load.block != point.block || load.last_position < point.position || !is_foldable(load_width(load.type)) {
+  if load.block != point.block || load.last_position < point.position || !is_foldable(load.type.bytes()) {
     return None
   }
   Some(machine.Operand.Loaded(load.address))
