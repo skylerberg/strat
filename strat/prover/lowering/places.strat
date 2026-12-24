@@ -38,12 +38,15 @@ internal type HeldStep =
 
 internal type HeldPlace(root: terms.PlaceRoot, steps: List[HeldStep])
 
+internal type PatternTaking = Borrow | Reborrow | Move
+
 internal type PatternBinding(
   local: core.LocalId,
   value_type: types.Type,
   path: List[terms.Step.Field],
   guard: logic.Term,
   is_proof: Bool,
+  taking: PatternTaking,
 )
 
 internal type PatternLocal =
@@ -1831,16 +1834,19 @@ fn resolve_mut_value(
 fn close_binding(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
   scope: analysis.TypeScope, allowed: analysis.AllowedCapabilities,
-  local: core.LocalId, origin: core.Origin, binding: store_module.OpenBinding, transferred: List[List[moves.PlaceProjection]],
+  local: core.LocalId, origin: core.Origin, binding: store_module.OpenBinding, ending: Option[view List[List[moves.PlaceProjection]]],
 )
   uses Panic, RunForever
 {
   let Some(store) = path.view_store() else { return }
   if binding is Resolved { return }
   let Some(bound) = store.valuation.read_local(local) else { return }
-  let observes_result = store.valuation.bindings.contains(store_module.LocalKey.ResultSlot)
   let value_type = bound.value_type
-  if transferred.is_empty() && !(value_type is Mut(_)) && !(binding is MutParam) {
+  let is_whole = match ending {
+    Some(transferred) => transferred.is_empty()
+    None => true
+  }
+  if is_whole && !(value_type is Mut(_)) && !(binding is MutParam) {
     check_valid(
       mut symbols, mut path, model, scope, allowed,
       origin: origin, value_type: value_type, term: bound.term,
@@ -1854,13 +1860,11 @@ fn close_binding(
     }
     return
   }
-  if observes_result && binding is LocalVar {
-    return
-  }
+  if ending is None && binding is LocalVar { return }
   var visited: Set[types.Type] = Set.with_capacity(4)
   resolve_mut_value(
     mut symbols, mut path, model, scope, allowed,
-    origin: origin, guard: logic.true_term(), value_type: value_type, term: bound.term, visited: mut visited, transferred,
+    origin: origin, guard: logic.true_term(), value_type: value_type, term: bound.term, visited: mut visited, transferred: ending.unwrap_or([]),
   )
 }
 
@@ -1878,7 +1882,10 @@ internal fn resolve_bindings(
     index -= 1
     match mut lexical.bindings[index] {
       Variable(local, origin, binding) => if ending is None || (ending is Some(locals) && locals.contains(local)) {
-        let transferred = if ending is Some(locals) { locals[local] } else { [] }
+        let transferred: Option[view List[List[moves.PlaceProjection]]] = match ending {
+          Some(locals) => locals.get(local)
+          None => None
+        }
         close_binding(mut symbols, mut path, model, scope, allowed, local, origin, binding, transferred)
         binding = store_module.OpenBinding.Resolved
       }
@@ -1905,44 +1912,97 @@ internal fn exit_scope(
   mut lexical.truncate(to_depth)
 }
 
+fn find_projections(path: List[terms.Step.Field]) -> List[moves.PlaceProjection] {
+  path.map(fn(step) {
+    match step.variant {
+      Some(variant) => moves.PlaceProjection.VariantField(variant, field: step.field)
+      None => if step.owner is Tuple(_) { moves.PlaceProjection.TupleElement(step.field.index) } else { moves.PlaceProjection.Field(step.field) }
+    }
+  })
+}
+
+fn BoundPattern.reborrow(
+  self, symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
+  scope: analysis.TypeScope, allowed: analysis.AllowedCapabilities, target: Option[terms.EvaluatedPlace], origin: core.Origin,
+) -> BoundPattern
+  uses Panic, RunForever
+{
+  let (input, locals, bindings) = self
+  let moved = BoundPattern(input: copy input, locals: [:], bindings: bindings.filter(fn(binding) { binding.taking is Reborrow }))
+  let transferred = bindings.filter_map(fn(binding) { if binding.taking is Move { Some(find_projections(binding.path)) } else { None } })
+  if (moved.bindings.is_empty() && transferred.is_empty()) || !path.is_live() { return copy self }
+  var finals = store_module.Valuation.empty()
+  for binding in moved.bindings {
+    if finals.read_local(binding.local) is Some(_) { continue }
+    let Some(borrowed) = path.view_valuation().expect("a live path").read_local(binding.local) else {
+      Panic.crash("Prover: a moved borrow is not bound")
+    }
+    let (value_type, term) = own borrowed
+    let inner = copy types.strip_mut(value_type)
+    let current = encoding.select_field(
+      mut symbols.arena, value_type, variant: None, field: encoding.mut_current_field, term,
+    )
+    let final_value = arrive_valid(mut symbols, mut path, model.core_definitions, scope, label: "mut.final", value_type: inner)
+    let constructor = encoding.make_constructor_symbol(mut symbols.arena, value_type: copy value_type, variant: None)
+    mut path.bind_local(binding.local, value_type, mut symbols.arena.apply(symbol: constructor, arguments: [current, final_value]))
+    mut finals.bind_local(binding.local, inner, term: final_value)
+  }
+  let output = moved.output(mut symbols.arena, model.core_definitions, finals)
+  match target {
+    Some(place) => {
+      let checks = update_evaluated_place(mut symbols, mut path, model, scope, place, output.term, None, write: PlaceWrite.Update)
+      discharge_borrow_checks(mut symbols, mut path, model, scope, allowed, checks)
+    }
+    None => {
+      var visited: Set[types.Type] = Set.with_capacity(4)
+      resolve_mut_value(
+        mut symbols, mut path, model, scope, allowed, origin, guard: logic.true_term(), output.value_type, output.term, mut visited,
+        transferred,
+      )
+    }
+  }
+  BoundPattern(input: own output, locals: copy locals, bindings: bindings.filter(fn(binding) { binding.taking is Borrow }))
+}
+
 internal fn BoundPattern.open(
   self, symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, lexical: mut store_module.LexicalScope,
-  model: lowering.ProgramModel, scope: analysis.TypeScope, target: Option[terms.EvaluatedPlace], origin: core.Origin,
+  model: lowering.ProgramModel, scope: analysis.TypeScope, allowed: analysis.AllowedCapabilities, target: Option[terms.EvaluatedPlace], origin: core.Origin,
   tracked: List[core.LocalId],
 )
   uses Panic, RunForever
 {
   if !path.is_live() { return }
+  let opened = self.reborrow(mut symbols, mut path, model, scope, allowed, target, origin)
   var finals = store_module.Valuation.empty()
-  if !self.bindings.is_empty() {
-    for projection in self.bindings {
+  if !opened.bindings.is_empty() {
+    for projection in opened.bindings {
       if finals.read_local(projection.local) is Some(_) { continue }
       let final_value = mut path.arrive(mut symbols, label: "mut.final", value_type: projection.value_type)
       mut finals.bind_local(projection.local, projection.value_type, term: final_value)
     }
-    let output = self.output(mut symbols.arena, model.core_definitions, finals)
+    let output = opened.output(mut symbols.arena, model.core_definitions, finals)
     let checks = match target {
       Some(place) => {
         let covered = costs.tracked_root(mut symbols, mut path, model, scope, lexical, tracked, place)
-        if path.tracks_costs || self.bindings.any(fn(projection) { projection.is_proof }) {
+        if path.tracks_costs || opened.bindings.any(fn(projection) { projection.is_proof }) {
           let included = costs.tracked_place(mut symbols, mut path, model, scope, tracked, resolve_borrowed_place(lexical, place))
-          for projection in self.bindings {
+          for projection in opened.bindings {
             if !path.tracks_costs && !projection.is_proof { continue }
             let steps = terms.widen_fields(projection.path)
             let exempt = logic.or(mut symbols.arena, included, logic.not(mut symbols.arena, projection.guard))
             let write = if projection.is_proof { PlaceWrite.ProofAssignment } else { PlaceWrite.Update }
-            costs.charge_projection_changes(mut symbols, mut path, model, scope, self.input, output.term, steps, exempt, write)
+            costs.charge_projection_changes(mut symbols, mut path, model, scope, opened.input, output.term, steps, exempt, write)
           }
         }
         var checks = update_evaluated_place(mut symbols, mut path, model, scope, place, output.term, Some(covered), write: PlaceWrite.Update)
         mut checks.push(BorrowCheck.Owner(origin, place: copy place))
         own checks
       }
-      None => self.temporary_borrows(mut symbols.arena, output.term, origin)
+      None => opened.temporary_borrows(mut symbols.arena, output.term, origin)
     }
-    mut lexical.bindings.push(store_module.ScopedBinding.PatternBorrow(target: copy target, bindings: copy self.bindings, checks: own checks))
+    mut lexical.bindings.push(store_module.ScopedBinding.PatternBorrow(target: copy target, bindings: copy opened.bindings, checks: own checks))
   }
-  for local, entry in self.locals {
+  for local, entry in opened.locals {
     let Variable(location) = entry else { continue }
     let kind = match finals.read_local(local) {
       Some(value) => store_module.OpenBinding.Projected(value.term)

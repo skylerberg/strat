@@ -1,10 +1,13 @@
 #include "test_runner.strat.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -43,7 +46,41 @@ bool open_pipe(int32_t *reader, int32_t *writer) {
   return true;
 }
 
-int32_t fork_worker(void) { return fork(); }
+static int coordinator_life[2] = { -1, -1 };
+
+static bool open_coordinator_life(void) {
+  if (coordinator_life[0] >= 0) return true;
+  return pipe(coordinator_life) == 0 && fcntl(coordinator_life[0], F_SETFD, FD_CLOEXEC) == 0
+    && fcntl(coordinator_life[1], F_SETFD, FD_CLOEXEC) == 0;
+}
+
+static void *follow_coordinator(void *unused) {
+  char byte;
+  while (read(coordinator_life[0], &byte, 1) < 0 && errno == EINTR) {}
+  kill(0, SIGKILL);
+  return unused;
+}
+
+static bool lead_group(void) {
+  if (coordinator_life[1] >= 0) close(coordinator_life[1]);
+  coordinator_life[1] = -1;
+  if (setpgid(0, 0) != 0) return false;
+  sigset_t every_signal, previous;
+  sigfillset(&every_signal);
+  pthread_sigmask(SIG_SETMASK, &every_signal, &previous);
+  pthread_t watcher;
+  bool is_watched = pthread_create(&watcher, NULL, follow_coordinator, NULL) == 0 && pthread_detach(watcher) == 0;
+  pthread_sigmask(SIG_SETMASK, &previous, NULL);
+  return is_watched;
+}
+
+int32_t fork_worker(void) {
+  if (!open_coordinator_life()) return -1;
+  pid_t process = fork();
+  if (process > 0) setpgid(process, process);
+  if (process == 0 && !lead_group()) _exit(1);
+  return process;
+}
 
 bool redirect_output(int32_t descriptor) {
   return dup2(descriptor, STDOUT_FILENO) >= 0 && dup2(descriptor, STDERR_FILENO) >= 0;
@@ -53,16 +90,30 @@ void end_process(int32_t code) { _exit(code); }
 
 void close_end(int32_t descriptor) { close(descriptor); }
 
-void kill_worker(int32_t process) { kill(process, SIGKILL); }
+void kill_worker(int32_t process) { kill(-process, SIGKILL); }
+
+void end_group(int32_t process) {
+  siginfo_t ended;
+  while (waitid(P_PID, (id_t)process, &ended, WEXITED | WNOWAIT) != 0 && errno == EINTR) {}
+  kill(-process, SIGKILL);
+}
+
+static int find_report_pipe(void) {
+  struct stat status;
+  return fstat(STDOUT_FILENO, &status) == 0 && S_ISFIFO(status.st_mode) ? STDOUT_FILENO : -1;
+}
 
 bool await_readable(strat_int32_list descriptors, strat_uint8_buffer *readable, int32_t milliseconds, int32_t *error) {
-  struct pollfd *requests = calloc(descriptors.length > 0 ? descriptors.length : 1, sizeof *requests);
+  struct pollfd *requests = calloc(descriptors.length + 1, sizeof *requests);
   if (requests == NULL || readable->capacity < descriptors.length) abort();
   for (uint64_t index = 0; index < descriptors.length; index++) {
     requests[index] = (struct pollfd){ .fd = descriptors.data[index], .events = POLLIN };
   }
-  int count = poll(requests, (nfds_t)descriptors.length, milliseconds);
+  struct pollfd *report = &requests[descriptors.length];
+  *report = (struct pollfd){ .fd = find_report_pipe(), .events = POLLHUP };
+  int count = poll(requests, (nfds_t)descriptors.length + 1, milliseconds);
   *error = count < 0 ? errno : 0;
+  if (count > 0 && (report->revents & (POLLHUP | POLLERR)) != 0) _exit(1);
   for (uint64_t index = 0; index < descriptors.length; index++) {
     readable->data[index] = count > 0 && (requests[index].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0;
   }
