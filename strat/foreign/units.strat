@@ -1,3 +1,6 @@
+use backend.c_objects.contents
+use backend.c_objects.elf
+use backend.c_objects.mach_o
 use foreign.c_compiler
 use foreign.adapters
 use core.identity
@@ -6,13 +9,14 @@ use standard.cryptography
 use standard.files
 use standard.ordering
 use standard.tasks
+use support.format
 use support.path
 use support.profile
 
 public type ForeignUnit(
   module_path: path.ModulePath,
   definitions: List[identity.DefinitionId],
-  objects: List[files.Path],
+  objects: List[contents.CObject],
   libraries: List[String],
   digest: List[UInt8],
 )
@@ -21,6 +25,8 @@ public type ForeignProblem =
   | MissingCompanion(file: files.Path)
   | MissingDeclarations(file: files.Path, directive: String)
   | Rejected(output: String)
+  | Unlinkable(message: String)
+  | DuplicateDefinition(name: String, first: path.ModulePath)
 
 public type ForeignFailure(definition: identity.DefinitionId, problem: ForeignProblem)
 
@@ -75,6 +81,69 @@ fn is_header_path(included: String, header: String, quoted_directory: Option[fil
   }
 }
 
+fn describe_feature(feature: contents.Feature, name: String) -> String {
+  match feature {
+    Constructor => "`${name}` is a constructor, which C runs before `main`; call it from Strat instead"
+    Destructor => "`${name}` is a destructor, which C runs after `main`; call it from Strat instead"
+    ThreadLocalVariable =>
+      "`${name}` is a thread-local variable, but a task can move to another thread; pass the state as an argument instead"
+    CommonSymbol => "`${name}` is a common symbol, which C files share by name; define it in one C file without the attribute `common`"
+    ResolvedFunction => "`${name}` is an `ifunc`, whose code is selected when the program starts; select it in a function of C instead"
+  }
+}
+
+fn describe_object_error(error: contents.ObjectError) -> String {
+  match error {
+    Truncated => "the C compiler's object is truncated"
+    UnknownFormat => "the C compiler's object has an unknown format"
+    UnsupportedMachine(machine) => "the C compiler's object is for machine ${machine}"
+    UnsupportedSection(name) => "a program cannot contain the section `${name}` of the foreign code"
+    UnsupportedRelocation(kind, section) =>
+      "section `${section}` of the foreign code has an unsupported relocation of kind ${kind}"
+    UnsupportedSymbol(name) => "`${name}` shares its section with another symbol"
+    UnsupportedFeature(feature, name) => describe_feature(feature, name)
+  }
+}
+
+fn read_object(
+  compiler: c_compiler.Compiler, owner: identity.DefinitionId, file: files.Path,
+) -> Result[contents.CObject, ForeignFailure]
+  uses FileRead
+{
+  let bytes = FileRead.read(file).map_error(fn(error) {
+    let output = "cannot read ${format.path(file)}: ${format.system_error(error)}"
+    ForeignFailure(definition: owner, problem: ForeignProblem.Rejected(own output))
+  })?
+  let parsed = if compiler.system.os is Macos { mach_o.read(bytes) } else { elf.read(bytes) }
+  (own parsed).map_error(fn(error) {
+    ForeignFailure(definition: owner, problem: ForeignProblem.Unlinkable(describe_object_error(error)))
+  })
+}
+
+internal fn find_duplicates(earlier: List[ForeignUnit], compiled: List[ForeignUnit]) -> List[ForeignFailure] {
+  var definers: Map[String, path.ModulePath] = [:]
+  for unit in earlier {
+    for compiled_object in unit.objects {
+      for name in compiled_object.definitions { mut definers.insert(copy name, copy unit.module_path) }
+    }
+  }
+  var failures: List[ForeignFailure] = []
+  for unit in compiled {
+    let Some(definition) = copy unit.definitions.first() else { continue }
+    for compiled_object in unit.objects {
+      for name in compiled_object.definitions {
+        if definers.get(name) is Some(first) {
+          let problem = ForeignProblem.DuplicateDefinition(name: copy name, first: copy first)
+          mut failures.push(ForeignFailure(definition, own problem))
+        } else {
+          mut definers.insert(copy name, copy unit.module_path)
+        }
+      }
+    }
+  }
+  own failures
+}
+
 fn compile_module(
   compiler: c_compiler.Compiler,
   build_profile: profile.Profile,
@@ -92,12 +161,12 @@ fn compile_module(
   }
   let reject = fn(output: own String) { ForeignFailure(definition: owner, problem: ForeignProblem.Rejected(own output)) }
   var encoder = binary.Encoder.new()
-  var objects: List[files.Path] = []
+  var objects: List[contents.CObject] = []
   for unit in render_sources(package, module_path, functions)? {
     let quoted_directory = copy unit.quoted_directory
     let compiled = c_compiler.compile_unit(compiler, build_profile, unit).map_error(reject)?
     mut encoder.bytes(compiled.digest.bytes())
-    mut objects.push(copy compiled.object)
+    mut objects.push(read_object(compiler, owner, compiled.object)?)
     if quoted_directory is Some(_) {
       for (header, listed) in package.headers {
         if !listed.is_empty() && compiled.included.any(fn(path) { is_header_path(path, header, quoted_directory) }) {
@@ -121,6 +190,7 @@ public fn compile(
   compiler: c_compiler.Compiler,
   build_profile: profile.Profile,
   packages: List[adapters.ForeignPackage],
+  earlier: List[ForeignUnit],
 ) -> Result[List[ForeignUnit], List[ForeignFailure]]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
 {
@@ -150,5 +220,7 @@ public fn compile(
   }
   var compiled = units.read(fn(list) { copy list })
   mut compiled.sort_by_key_stable(fn(unit) { copy unit.module_path })
+  let duplicates = find_duplicates(earlier, compiled)
+  if !duplicates.is_empty() { return Err(own duplicates) }
   Ok(own compiled)
 }
