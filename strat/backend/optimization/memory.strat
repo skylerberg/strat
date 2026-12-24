@@ -14,11 +14,25 @@ type Passing(source: ssa.BlockId, parameter: ssa.ValueId)
 
 type BoundaryStore(offset: UInt64, value: ssa.ValueId)
 
+type Derivation(value: ssa.ValueId, source: ssa.ValueId)
+
+fn link_derivations(derivations: List[Derivation], value_count: UInt64) -> ssa.Links[ssa.ValueId]
+  ensures result.owner_count() == value_count
+{
+  var sources: ssa.Links[ssa.ValueId] = ssa.Links.over(value_count)
+  for (value, source) in derivations
+    invariant sources.owner_count() == value_count
+  {
+    if value.index < value_count { mut sources.add(value.index, source) }
+  }
+  own sources
+}
+
 type CellFlow(
   parameters: List[List[HeldValue]],
   arguments: Map[Passing, ssa.ValueId],
   loads: List[HeldValue],
-  sources: Map[ssa.ValueId, List[ssa.ValueId]],
+  derivations: List[Derivation],
   boundary_stores: Map[ssa.ValueId, List[BoundaryStore]],
 )
 
@@ -90,7 +104,7 @@ fn CellFlow.derive(
 ) -> ssa.ValueId {
   let derived = add_value(mut values, ssa.Value.Computed(own operation))
   for operand in operands {
-    ssa.link(mut self.sources, derived, operand)
+    mut self.derivations.push(Derivation(value: derived, source: operand))
   }
   derived
 }
@@ -233,7 +247,8 @@ fn CellFlow.trace_step(
         && cells.table.type_of(cell) is Some(cell_type)
         && ssa.find_scalar_type(values, output) is Some(type)
       {
-        ssa.link(mut self.sources, output, mut self.extract(mut values, source, cell_type, distance, type))
+        let extracted = mut self.extract(mut values, source, cell_type, distance, type)
+        mut self.derivations.push(Derivation(value: output, source: extracted))
       }
     }
     Store(value, ..) => if accessed is Some((cell, distance))
@@ -280,7 +295,7 @@ fn trace_cells(
   values: mut List[ssa.Value],
 ) -> CellFlow {
   let draft = function.draft()
-  var flow = CellFlow(parameters: [], arguments: [:], loads: [], sources: [:], boundary_stores: [:])
+  var flow = CellFlow(parameters: [], arguments: [:], loads: [], derivations: [], boundary_stores: [:])
   var zeros: Map[scalar.Scalar, ssa.ValueId] = [:]
   for placed in place_parameters(function, list_definitions(draft, refined, cells)) {
     var parameters: List[HeldValue] = []
@@ -312,7 +327,7 @@ fn trace_cells(
     for edge in block.terminator.edges() {
       for (value: parameter, cell) in flow.list_parameters(edge.target) {
         if resolve_cell(mut values, mut zeros, cells, held, cell) is Some(argument) {
-          ssa.link(mut flow.sources, parameter, argument)
+          mut flow.derivations.push(Derivation(value: parameter, source: argument))
           mut flow.arguments.insert(Passing(source: ssa.BlockId(index), parameter), argument)
         }
       }
@@ -635,10 +650,6 @@ fn SlotCells.partition_boundary_copy(self, boundary: BoundaryCopy) -> Option[Lis
   } else {
     None
   }
-}
-
-fn is_private_slot(place: ssa.Place, escaped: Set[ssa.SlotId]) -> Bool {
-  place.root is SlotMemory(slot) && !escaped.contains(slot) && !place.path.contains(signature.PathStep.Pointee)
 }
 
 fn list_named_contents(step: ssa.Step) -> List[ssa.ValueId] {
@@ -1158,7 +1169,9 @@ fn number_step(numbering: mut ssa.Numbering, values: List[ssa.Value], step: ssa.
   number_all(mut numbering, values, step.input_contents())
   number_all(mut numbering, values, step.definitions())
   let rename = fn(value: ssa.ValueId) { numbering.rename(value) }
-  ssa.rename_step(copy step, rename_use: rename, rename_definition: rename)
+  var renamed = copy step
+  ssa.rename_step(mut renamed, rename_use: rename, rename_definition: rename)
+  own renamed
 }
 
 fn number_terminator(
@@ -1173,14 +1186,17 @@ fn number_terminator(
   for edge in terminator.edges() {
     number_all(mut numbering, values, edge.arguments)
   }
-  ssa.rename_terminator(copy terminator, rename: fn(value) { numbering.rename(value) })
+  var renamed = copy terminator
+  ssa.rename_terminator(mut renamed, rename: fn(value) { numbering.rename(value) })
+  own renamed
 }
 
 internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
   let draft = function.draft()
   let values = draft.values
-  let replacements = ssa.find_replacements(ssa.map_incoming_arguments(draft.blocks))
-  let retained = ssa.drop_parameters(copy draft.blocks, is_dropped: fn(value) { replacements.contains(value) })
+  let replacements = ssa.find_replacements(ssa.link_incoming_arguments(draft.blocks, value_count: draft.values.length()))
+  var retained = copy draft.blocks
+  ssa.drop_parameters(mut retained, is_dropped: fn(value) { replacements.contains(value) })
   let depths = function.find_loops().depths()
   let has_loops = depths.any(fn(depth) { depth > 0 })
   let cfg_predecessors = ssa.map_predecessors(draft.blocks)
@@ -1993,7 +2009,7 @@ fn eliminate_dead_stores(function: own ssa.Function) -> Result[ssa.Function, ssa
     IsolatedRegions(flags: [], any_isolated: false)
   }
   var dead_stores: Set[StepPosition] = []
-  var sources: Map[ssa.ValueId, List[ssa.ValueId]] = [:]
+  var derivations: List[Derivation] = []
   for block_index, block in draft.blocks.enumerate() {
     if !block_can_eliminate_store(block) {
       continue
@@ -2017,7 +2033,7 @@ fn eliminate_dead_stores(function: own ssa.Function) -> Result[ssa.Function, ssa
           {
             if dead.is_dead(isolated.flags, region) {
               mut dead_stores.insert(StepPosition(block: block_index, index: remaining))
-              ssa.link(mut sources, contents.output, contents.input)
+              mut derivations.push(Derivation(value: contents.output, source: contents.input))
             } else {
               let written = WrittenRange(
                 address: addresses.locate(draft.values, refined, address),
@@ -2026,7 +2042,7 @@ fn eliminate_dead_stores(function: own ssa.Function) -> Result[ssa.Function, ssa
               let later_writes = mut overwritten.get_or_insert(region, default: [])
               if later_writes.any(fn(covering) { range_covered_by(written, covering) }) {
                 mut dead_stores.insert(StepPosition(block: block_index, index: remaining))
-                ssa.link(mut sources, contents.output, contents.input)
+                mut derivations.push(Derivation(value: contents.output, source: contents.input))
               } else {
                 mut later_writes.push(own written)
               }
@@ -2125,8 +2141,8 @@ fn eliminate_dead_stores(function: own ssa.Function) -> Result[ssa.Function, ssa
     mut blocks.push(ssa.Block(parameters: copy block.parameters, own steps, terminator: copy block.terminator))
   }
   let values = copy draft.values
-  let replacements = ssa.find_replacements(sources)
-  (own function).rewrite(ssa.compact(ssa.replace_values(ssa.Code(own values, own blocks), replacements)))
+  let replacements = ssa.find_replacements(link_derivations(derivations, value_count: values.length()))
+  (own function).rewrite(ssa.substitute(ssa.Code(own values, own blocks), replacements))
 }
 
 type DefinitionPoint =
@@ -3320,8 +3336,8 @@ fn rewrite_terminator_arguments(
       )
     }
     Return(values: returned, contents) => ssa.Terminator.Return(values: own returned, contents: own contents)
-    TailCall(callee, arguments, contents) =>
-      ssa.Terminator.TailCall(callee: own callee, arguments: own arguments, contents: own contents)
+    TailCall(callee, arguments, pointees, contents) =>
+      ssa.Terminator.TailCall(callee: own callee, arguments: own arguments, pointees: own pointees, contents: own contents)
     Unreachable(contents) => ssa.Terminator.Unreachable(contents: own contents)
   }
 }
@@ -3344,12 +3360,18 @@ fn apply_slot_copy_candidates(
   let layout = own selected_copies.layout
   let draft = function.draft()
   let slots = copy draft.header.slots
+  let target_places: List[List[ssa.Place]] = candidates.map(fn(candidate) {
+    match draft.regions.get(candidate.dst_region.index) {
+      Some(region) => copy region.places
+      None => []
+    }
+  })
   let region_count = draft.regions.length()
   let original_value_count = draft.values.length()
   var by_src_region: List[Option[UInt64]] = List.filled(None, count: region_count)
   var step_actions: List[StepAction] = List.filled(StepAction.Keep, count: layout.total)
   var dst_map: List[Option[ssa.ValueId]] = List.filled(None, count: original_value_count)
-  var sources: Map[ssa.ValueId, List[ssa.ValueId]] = [:]
+  var derivations: List[Derivation] = []
   var hoist_before: Map[UInt64, List[ssa.ValueId]] = [:]
   var hoist_at_end: Map[UInt64, List[ssa.ValueId]] = [:]
   var has_hoist_before = false
@@ -3370,7 +3392,7 @@ fn apply_slot_copy_candidates(
       }
     }
     if candidate.kept_src_absent is Some(absent_value) && candidate.src_final != absent_value {
-      ssa.link(mut sources, candidate.src_final, absent_value)
+      mut derivations.push(Derivation(value: candidate.src_final, source: absent_value))
     }
     for removed_pos in candidate.removed_steps {
       record_step_action(mut step_actions, layout, removed_pos, StepAction.Remove)
@@ -3446,7 +3468,7 @@ fn apply_slot_copy_candidates(
   }
   for candidate in candidates {
     if lookup_value_id(dst_map, candidate.src_final) is Some(final_dst) {
-      ssa.link(mut sources, candidate.dst_output, final_dst)
+      mut derivations.push(Derivation(value: candidate.dst_output, source: final_dst))
     }
   }
   var zeros: Map[scalar.Scalar, ssa.ValueId] = [:]
@@ -3479,7 +3501,7 @@ fn apply_slot_copy_candidates(
         Remove | HoistAbsent => continue
         DeadCopy => {
           if step is Copy(contents, ..) {
-            ssa.link(mut sources, contents.output, contents.input)
+            mut derivations.push(Derivation(value: contents.output, source: contents.input))
           }
           continue
         }
@@ -3517,10 +3539,10 @@ fn apply_slot_copy_candidates(
             ssa.find_region(values, created) is Some(region) && lookup_region_index(by_src_region, region) is Some(_)
           }))
       {
-        let Call(callee, arguments, results, effects, site) = own step else {
+        let Call(callee, arguments, results, pointees, effects, site) = own step else {
           continue
         }
-        var slot_targets: Map[ssa.SlotId, ssa.ValueId] = [:]
+        var slot_candidates: Map[ssa.SlotId, UInt64] = [:]
         var rewritten_writes: List[ssa.Write] = []
         for write in effects.writes {
           if ssa.find_region(values, write.input) is Some(region)
@@ -3529,7 +3551,7 @@ fn apply_slot_copy_candidates(
             && lookup_value_id(dst_map, write.input) is Some(dst_in)
             && lookup_value_id(dst_map, write.output) is Some(dst_out)
           {
-            mut slot_targets.insert(candidate.src_slot, candidate.target)
+            mut slot_candidates.insert(candidate.src_slot, candidate_index)
             mut rewritten_writes.push(ssa.Write(input: dst_in, output: dst_out))
           } else {
             mut rewritten_writes.push(write)
@@ -3542,25 +3564,36 @@ fn apply_slot_copy_candidates(
             && candidates.get(candidate_index) is Some(candidate)
             && lookup_value_id(dst_map, created) is Some(dst_out)
           {
-            mut slot_targets.insert(candidate.src_slot, candidate.target)
+            mut slot_candidates.insert(candidate.src_slot, candidate_index)
             mut rewritten_writes.push(ssa.Write(input: candidate.dst_input, output: dst_out))
           } else {
             mut rewritten_creates.push(created)
           }
         }
         var rewritten_arguments: List[ssa.ValueId] = List.with_capacity(arguments.length())
-        for argument in arguments {
-          let rewritten_argument = match locate_place_in(values, slots, refined, address: argument) {
-            Some(place) if place.offset == 0 && slot_targets.get(place.slot) is Some(target) => target
-            _ => argument
+        var rewritten_pointees = own pointees
+        for position, argument in arguments.enumerate() {
+          if locate_place_in(values, slots, refined, address: argument) is Some(place)
+            && place.offset == 0
+            && slot_candidates.get(place.slot) is Some(candidate_index)
+            && candidates.get(candidate_index) is Some(candidate)
+          {
+            mut rewritten_arguments.push(candidate.target)
+            if mut rewritten_pointees.arguments.get_mut(position) is Some(referents)
+              && target_places.get(candidate_index) is Some(places)
+            {
+              for place in places { mut referents.push(ssa.Referent.Inside(copy place)) }
+            }
+          } else {
+            mut rewritten_arguments.push(argument)
           }
-          mut rewritten_arguments.push(rewritten_argument)
         }
         mut steps.push(
           ssa.Step.Call(
             callee: own callee,
             arguments: own rewritten_arguments,
             results: own results,
+            pointees: own rewritten_pointees,
             effects: ssa.MemoryEffects(
               reads: own effects.reads,
               writes: own rewritten_writes,
@@ -3583,8 +3616,8 @@ fn apply_slot_copy_candidates(
     mut blocks.push(ssa.Block(own parameters, own steps, own terminator))
     block_index += 1
   }
-  let replacements = ssa.find_replacements(sources)
-  (own opened.shell).close(ssa.compact(ssa.replace_values(ssa.Code(own values, own blocks), replacements)))
+  let replacements = ssa.find_replacements(link_derivations(derivations, value_count: values.length()))
+  (own opened.shell).close(ssa.substitute(ssa.Code(own values, own blocks), replacements))
 }
 
 fn optimize_private_slots(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
@@ -3879,8 +3912,9 @@ fn mark_step_inputs(
       mark_value_and_queue(mut byte_marks, mut pending_bytes, source_contents)
     }
     Allocate(bytes, ..) => mark_value_and_queue(mut word_marks, mut pending_words, bytes)
-    Free(address, contents, ..) => {
+    Free(address, bytes, contents, ..) => {
       mark_value_and_queue(mut word_marks, mut pending_words, address)
+      mark_value_and_queue(mut word_marks, mut pending_words, bytes)
       mark_value_and_queue(mut name_marks, mut pending_names, contents)
     }
     Adopt(contents, ..) | Discard(contents) => mark_value_and_queue(mut name_marks, mut pending_names, contents)
@@ -4187,24 +4221,46 @@ fn find_slots_in_memory(cells: SlotCells) -> Set[ssa.SlotId] {
   ssa.reach(roots, copied)
 }
 
-type Promoted(cells: SlotCells, flow: CellFlow, needed: Set[ssa.ValueId])
+type Promoted(cells: SlotCells, flow: CellFlow, needed: ssa.Walk)
 
 fn Promoted.is_replaced(self, held: HeldValue) -> Bool {
-  self.needed.contains(held.value)
+  self.needed.has_entered(held.value.index)
     && self.cells.table.cells.get(held.cell.index) is Some(described)
     && self.cells.is_cell_promoted(described)
 }
 
-fn Promoted.list_sources(self) -> Map[ssa.ValueId, List[ssa.ValueId]] {
-  var replaced: Map[ssa.ValueId, List[ssa.ValueId]] = [:]
-  for held_values in [self.flow.loads, self.flow.parameters.flat_map(fn(added) { copy added })] {
-    for held in held_values {
-      if self.is_replaced(held) && self.flow.sources.get(held.value) is Some(sources) {
-        mut replaced.insert(held.value, copy sources)
-      }
+fn Promoted.mark_replaced(self, held_values: List[HeldValue], is_replaced: mut List[Bool]) {
+  for held in held_values {
+    if held.value.index < is_replaced.length() && self.is_replaced(held) { is_replaced[held.value.index] = true }
+  }
+}
+
+fn Promoted.list_derivations(self, value_count: UInt64) -> List[Derivation] {
+  var is_replaced: List[Bool] = List.filled(false, count: value_count)
+  self.mark_replaced(self.flow.loads, mut is_replaced)
+  for added in self.flow.parameters { self.mark_replaced(added, mut is_replaced) }
+  self.flow.derivations.filter(fn(derivation) { is_replaced.get(derivation.value.index) == Some(true) })
+}
+
+fn find_needed(roots: List[ssa.ValueId], sources: ssa.Links[ssa.ValueId]) -> ssa.Walk {
+  var needed = ssa.Walk.over(sources.owner_count())
+  for root in roots { mut needed.enter(root.index) }
+  while mut needed.advance() is Some(value)
+    decreases needed.remaining()
+  {
+    if value >= sources.owner_count() { continue }
+    proof let remaining = needed.remaining()
+    var cursor = sources.first(value)
+    while cursor > 0
+      invariant cursor <= sources.link_count() && needed.remaining() == remaining
+      decreases cursor
+    {
+      let link = sources.at(cursor)
+      mut needed.enter(link.item.index)
+      cursor = link.next
     }
   }
-  replaced
+  own needed
 }
 
 fn Promoted.removes(
@@ -4298,9 +4354,9 @@ internal fn promote_slots(function: own ssa.Function) -> Result[ssa.Function, ss
       mut roots.push(entry.value)
     }
   }
-  let needed = ssa.reach(roots, flow.sources)
+  let needed = find_needed(roots, link_derivations(flow.derivations, value_count: values.length()))
   let promoted = Promoted(own cells, own flow, own needed)
-  var sources = promoted.list_sources()
+  var derivations = promoted.list_derivations(value_count: values.length())
   for block in draft.blocks {
     for step in block.steps {
       if promoted.removes(draft, refined, step)
@@ -4308,17 +4364,18 @@ internal fn promote_slots(function: own ssa.Function) -> Result[ssa.Function, ss
         && ssa.find_region(draft.values, contents.output) is Some(region)
         && !promoted.cells.is_region_fully_promoted(draft, region)
       {
-        ssa.link(mut sources, contents.output, contents.input)
+        mut derivations.push(Derivation(value: contents.output, source: contents.input))
       }
     }
   }
-  let replacements = ssa.find_replacements(sources)
+  let replacements = ssa.find_replacements(link_derivations(derivations, value_count: values.length()))
   let list_added = fn(block: ssa.BlockId) {
     promoted.flow.list_parameters(block).filter(fn(added) {
       promoted.is_replaced(added) && !replacements.contains(added.value)
     })
   }
-  let retained = ssa.drop_parameters(copy draft.blocks, is_dropped: fn(value) {
+  var retained = copy draft.blocks
+  ssa.drop_parameters(mut retained, is_dropped: fn(value) {
     ssa.find_region(draft.values, value) is Some(region) && promoted.cells.is_region_fully_promoted(draft, region)
   })
   var zeros: Map[scalar.Scalar, ssa.ValueId] = [:]
@@ -4363,7 +4420,7 @@ internal fn promote_slots(function: own ssa.Function) -> Result[ssa.Function, ss
     })
     mut blocks.push(ssa.Block(own parameters, own steps, own terminator))
   }
-  (own function).rewrite(ssa.compact(ssa.replace_values(ssa.Code(own values, own blocks), replacements)))
+  (own function).rewrite(ssa.substitute(ssa.Code(own values, own blocks), replacements))
 }
 
 fn find_slot(values: List[ssa.Value], address: addresses.Address) -> Option[ssa.SlotId] {
@@ -4470,17 +4527,21 @@ fn find_escaped_slots(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Addr
   find_escaped_slots_dense(draft, refined, include_calls: true)
 }
 
-fn map_unused_writes(draft: ssa.Draft, demands: StepFlags) -> Map[ssa.ValueId, List[ssa.ValueId]] {
-  var sources = ssa.map_incoming_arguments(draft.blocks)
-  if !demands.has_unused() {
-    return own sources
-  }
-  for block_index, block in draft.blocks.enumerate() {
-    for step_index, step in block.steps.enumerate() {
-      if !demands.has_step(block_index, step_index) {
-        for write in step.writes() {
-          ssa.link(mut sources, write.output, write.input)
-        }
+fn link_unused_writes(draft: ssa.Draft, demands: StepFlags) -> ssa.Links[ssa.ValueId] {
+  let count = draft.values.length()
+  var sources = ssa.link_incoming_arguments(draft.blocks, value_count: count)
+  if !demands.has_unused() { return own sources }
+  for block_index, block in draft.blocks.enumerate()
+    invariant sources.owner_count() == count
+  {
+    for step_index, step in block.steps.enumerate()
+      invariant sources.owner_count() == count
+    {
+      if demands.has_step(block_index, step_index) { continue }
+      for write in step.writes()
+        invariant sources.owner_count() == count
+      {
+        if write.output.index < count { mut sources.add(write.output.index, write.input) }
       }
     }
   }
@@ -4492,7 +4553,7 @@ internal fn remove_unused_steps(function: own ssa.Function) -> Result[ssa.Functi
   let Some(demands) = find_demands(draft) else {
     return Ok(own function)
   }
-  let replacements = ssa.find_replacements(map_unused_writes(draft, demands))
+  let replacements = ssa.find_replacements(link_unused_writes(draft, demands))
   let has_unused = demands.has_unused()
   let opened = (own function).open()
   let remaining = own opened.code
@@ -4519,6 +4580,6 @@ internal fn remove_unused_steps(function: own ssa.Function) -> Result[ssa.Functi
   } else {
     own remaining.blocks
   }
-  let code = ssa.compact(ssa.replace_values(ssa.Code(values: own remaining.values, own blocks), replacements))
+  let code = ssa.substitute(ssa.Code(values: own remaining.values, own blocks), replacements)
   (own opened.shell).close(own code)
 }

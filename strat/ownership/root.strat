@@ -867,7 +867,13 @@ fn Properties.find_dropped_type(self, body: mir.GraphBody, path: moves.PlacePath
   if self.needs_drop(part_type) { Some(own part_type) } else { None }
 }
 
-fn Properties.plan_drops(self, analysis: moves.Analysis, body: mir.GraphBody, live: moves.Liveness) -> mir.BodyDrops
+fn Properties.plan_drops(
+  self,
+  analysis: moves.Analysis,
+  body: mir.GraphBody,
+  live: moves.Liveness,
+  borrowed_after: Map[moves.ProgramStep, Set[UInt64]],
+) -> mir.BodyDrops
   requires analysis.block_count() == body.blocks.length()
   uses Panic, RunForever
 {
@@ -875,6 +881,7 @@ fn Properties.plan_drops(self, analysis: moves.Analysis, body: mir.GraphBody, li
     analysis,
     body,
     live,
+    borrowed_after,
     find_dropped_type: fn(path) { self.find_dropped_type(body, path) },
     list_parts: fn(value) { self.list_parts(value) },
     needs_drop: fn(value) { self.needs_drop(value) },
@@ -1035,6 +1042,19 @@ fn OwnershipResult.restore(
   }
 }
 
+fn list_borrowed_locals(flow: kernel.Flow, holders: kernel.Active) -> Set[UInt64] {
+  var borrowed: Set[UInt64] = []
+  for index in 0..flow.count() {
+    if !holders.contains(flow.holder(index)) { continue }
+    let value = flow.value(index)
+    for part in 0..value.count() {
+      let edge = value.at(part)
+      if edge.source.root is Local(local) && !edge.carried() { mut borrowed.insert(local) }
+    }
+  }
+  borrowed
+}
+
 fn OwnershipResult.resolve(
   mut self, body: mir.GraphBody, flow: kernel.Flow, analysis: moves.Analysis, initialized: moves.State, live: collections.BitSet, block: UInt64, step: UInt64, point: mut UInt64, resolved: mut Set[UInt64],
 ) uses Panic {
@@ -1045,21 +1065,13 @@ fn OwnershipResult.resolve(
     let location = points[point]
     point += 1
     let loans = flow.active(live, None, None)
-    var sources: Set[UInt64] = []
-    for index in 0..flow.count() {
-      if !loans.contains(flow.holder(index)) { continue }
-      let value = flow.value(index)
-      for part in 0..value.count() {
-        let edge = value.at(part)
-        if edge.source.root is Local(local) && !edge.carried() { mut sources.insert(local) }
-      }
-    }
+    let borrowed = list_borrowed_locals(flow, loans)
     for index in 0..flow.count() {
       let Binding(local) = flow.holder(index) else { continue }
       if resolved.contains(local) || !flow.value(index).has_exclusive() { continue }
       let Source(local: Some(binding), ..) = body.locals[local].kind else { continue }
       if loans.contains(kernel.Holder.Binding(local)) { continue }
-      if !sources.contains(local) {
+      if !borrowed.contains(local) {
         mut resolved.insert(local)
         mut self.facts.borrow_resolutions.push(mir.BorrowResolution(
           point: location.point, local: binding.id, transferred: analysis.transferred(initialized, local),
@@ -1219,6 +1231,7 @@ fn OwnershipResult.body(
   verify_edges(states, [mir.entry_block], initial)
   let elements = partitions(body)
   let parallel = has_tasks(body)
+  var borrowed_after: Map[moves.ProgramStep, Set[UInt64]] = [:]
   var events: List[Events] = if parallel { List.filled(Events(accesses: [], terminator: 0), body.blocks.length()) } else { [] }
   let initializations = analysis.entry_states()
   var initialized = initializations.create_state()
@@ -1240,6 +1253,9 @@ fn OwnershipResult.body(
       mut self.resolve(body, flow, analysis, initialized, mut cursor.live_at(block, step), block, step, mut point, mut resolved)
       let boundary = Boundary(after: mut cursor.live_at(block, step + 1), block, step)
       mut self.statement(properties, body, analysis, captures, mut initialized, mut flow, boundary, statement, calls.get((block, step)), contract.kind, element, mut accesses, mut holders)
+      if !drops.find_moved_locals(analysis.effects_in(block).statement(step).operands).is_empty() {
+        mut borrowed_after.insert(moves.ProgramStep(block, step), list_borrowed_locals(flow, flow.active(boundary.after, output: None, parent: None)))
+      }
     }
     let last_step = basic.statements.length()
     mut self.resolve(body, flow, analysis, initialized, mut cursor.live_at(block, last_step), block, step: last_step, mut point, mut resolved)
@@ -1269,8 +1285,11 @@ fn OwnershipResult.body(
     mut flow.limit(depth)
     verify_edges(states, edges.of(block), flow)
   }
-  if parallel { mut self.tasks(properties, body, events) }
-  let drops = if self.failure is None { properties.plan_drops(analysis, body, live) } else { mir.BodyDrops.none() }
+  if parallel {
+    mut self.tasks(properties, body, events)
+    include_concurrent_accesses_that_liveness_misses(mut borrowed_after, body, analysis, events)
+  }
+  let drops = if self.failure is None { properties.plan_drops(analysis, body, live, borrowed_after) } else { mir.BodyDrops.none() }
   mir.BodyOwnership(dependencies: mir.BodyDependencies(locals: own holders.locals), own drops)
 }
 
@@ -1574,6 +1593,33 @@ fn OwnershipResult.tasks(mut self, properties: Properties, body: mir.GraphBody, 
         }
       }
       _ => {}
+    }
+  }
+}
+
+fn include_concurrent_accesses_that_liveness_misses(
+  borrowed_after: mut Map[moves.ProgramStep, Set[UInt64]], body: mir.GraphBody, analysis: moves.Analysis, events: List[Events],
+) uses Panic {
+  let tree = body.region_tree()
+  for basic in body.blocks {
+    let Fork(branches, ..) = basic.terminator else { continue }
+    var accessed_in_earlier_branches: Set[UInt64] = []
+    for branch in branches {
+      let blocks = tree.list_blocks(branch)
+      for block in blocks {
+        for step, effect in analysis.effects_in(block).statements.enumerate() {
+          for local in drops.find_moved_locals(effect.operands) {
+            if accessed_in_earlier_branches.contains(local) && mut borrowed_after.get_mut(moves.ProgramStep(block, step)) is Some(borrowed) {
+              mut borrowed.insert(local)
+            }
+          }
+        }
+      }
+      for block in blocks {
+        for access in events[block].accesses {
+          if access.effect.place.root is Local(local) { mut accessed_in_earlier_branches.insert(local) }
+        }
+      }
     }
   }
 }

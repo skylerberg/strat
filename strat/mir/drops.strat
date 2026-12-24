@@ -330,78 +330,10 @@ type EarlyRelease(
   variant: types.VariantIndex,
 )
 
-fn record_borrow_root(place: mir.Place, borrowed: mut Set[UInt64]) {
-  if place.root is Local(local) {
-    mut borrowed.insert(local)
-  }
-}
-
-fn find_externally_borrowed(body: mir.GraphBody) -> Set[UInt64]
-  uses Panic, RunForever
-{
-  var origins: List[List[UInt64]] = List.filled([], count: body.locals.length())
-  var borrowed: Set[UInt64] = []
-  for basic in body.blocks
-    invariant origins.length() == body.locals.length()
-  {
-    for statement in basic.statements
-      invariant origins.length() == body.locals.length()
-    {
-      match statement.kind {
-        Basic(Bind(local, source, ..)) => {
-          if source.root is Local(root) && local < origins.length() {
-            mut origins[local].push(root)
-          }
-        }
-        Basic(Assign(value, ..)) => value.visit_operands(fn(operand, _) modifies borrowed {
-          if operand is Borrow(place, ..) {
-            record_borrow_root(place, mut borrowed)
-          }
-        })
-        Basic(Call(call, ..)) => {
-          for argument in call.arguments {
-            if argument.value is Borrow(place, ..) {
-              record_borrow_root(place, mut borrowed)
-            }
-          }
-        }
-        Basic(LoanStart(borrowed: Borrow(place, ..), duration: LoopBody | MatchGuard, ..)) =>
-          record_borrow_root(place, mut borrowed)
-        ProvideStart(provided, ..) => {
-          for provider in provided {
-            if provider.value is Borrow(place, ..) {
-              record_borrow_root(place, mut borrowed)
-            }
-          }
-        }
-        _ => {}
-      }
-    }
-    if basic.terminator is For(head) && head.iteration is Pull(cursor, ..) {
-      record_borrow_root(cursor, mut borrowed)
-    }
-  }
-  var pending: List[UInt64] = []
-  for local in borrowed {
-    mut pending.push(local)
-  }
-  while mut pending.try_pop() is Some(local) {
-    if local < origins.length() {
-      for origin in origins[local] {
-        if mut borrowed.insert_new(origin) {
-          mut pending.push(origin)
-        }
-      }
-    }
-  }
-  own borrowed
-}
-
 fn check_early_release(
   analysis: moves.Analysis,
   state: moves.State,
   live_after: collections.BitSet,
-  externally_borrowed: Set[UInt64],
   local: UInt64,
   find_dropped_type: (fn(moves.PlacePath) -> Option[types.Type] uses generic Granted),
   list_parts: (fn(types.Type) -> Parts uses generic Granted),
@@ -409,7 +341,7 @@ fn check_early_release(
   requires state.path_count() == analysis.path_count()
   uses Panic, RunForever, generic Granted
 {
-  if externally_borrowed.contains(local) || live_after[local] {
+  if live_after[local] {
     return None
   }
   if !(analysis.ownership_of(local) is Owner) {
@@ -445,7 +377,7 @@ fn check_early_release(
   ))
 }
 
-fn find_moved_locals(operands: List[moves.Use]) -> List[UInt64] {
+public fn find_moved_locals(operands: List[moves.Use]) -> List[UInt64] {
   var locals: List[UInt64] = []
   for operand in operands {
     if operand.effect is Move(..) && operand.place.root is Local(local)
@@ -462,7 +394,9 @@ fn find_statement_releases(
   analysis: moves.Analysis,
   state: moves.State,
   live_after: collections.BitSet,
-  externally_borrowed: Set[UInt64],
+  borrowed_after: Map[moves.ProgramStep, Set[UInt64]],
+  block: UInt64,
+  step: UInt64,
   statement: mir.GraphStatement,
   effect: moves.StatementEffects,
   find_dropped_type: (fn(moves.PlacePath) -> Option[types.Type] uses generic Granted),
@@ -478,8 +412,10 @@ fn find_statement_releases(
   if moved_locals.is_empty() {
     return []
   }
+  let Some(borrowed) = borrowed_after.get(moves.ProgramStep(block, step)) else { return [] }
   var releases: List[EarlyRelease] = []
   for local in moved_locals {
+    if borrowed.contains(local) { continue }
     let overwritten = match effect.initialized {
       Some(initialized) => match analysis.tracked_range(moves.PlacePath(local, projections: [])) {
         Some(interval) => initialized.start_index() == interval.start_index() && initialized.end_index() == interval.end_index()
@@ -488,7 +424,7 @@ fn find_statement_releases(
       None => false
     }
     if !overwritten {
-      if check_early_release(analysis, state, live_after, externally_borrowed, local, find_dropped_type, list_parts) is Some(release) {
+      if check_early_release(analysis, state, live_after, local, find_dropped_type, list_parts) is Some(release) {
         mut releases.push(own release)
       }
     }
@@ -514,6 +450,7 @@ public fn plan(
   analysis: moves.Analysis,
   body: mir.GraphBody,
   live: moves.Liveness,
+  borrowed_after: Map[moves.ProgramStep, Set[UInt64]],
   find_dropped_type: (fn(moves.PlacePath) -> Option[types.Type] uses generic Granted),
   list_parts: (fn(types.Type) -> Parts uses generic Granted),
   needs_drop: (fn(types.Type) -> Bool uses generic Granted),
@@ -522,12 +459,11 @@ public fn plan(
   uses Panic, RunForever, generic Granted
 {
   let resources = body.delegations()
-  let externally_borrowed = find_externally_borrowed(body)
   let analysed = analysis.entry_states()
   var state = analysed.create_state()
   var cursor = live.start()
-  var releases: Map[(UInt64, UInt64), List[EarlyRelease]] = [:]
-  var vacated: Map[(UInt64, UInt64), List[moves.PathRange]] = [:]
+  var releases: Map[moves.ProgramStep, List[EarlyRelease]] = [:]
+  var vacated: Map[moves.ProgramStep, List[moves.PathRange]] = [:]
   for block in 0..body.blocks.length()
     invariant state.path_count() == analysis.path_count()
     invariant cursor.is_before(block, 0) || cursor.is_at(block, 0)
@@ -543,11 +479,11 @@ public fn plan(
       mut state.apply_moves(effect.operands)
       mut state.apply_writes(effect)
       let step_releases = find_statement_releases(
-        analysis, state, mut cursor.live_at(block, step + 1), externally_borrowed, statement, effect, find_dropped_type, list_parts,
+        analysis, state, mut cursor.live_at(block, step + 1), borrowed_after, block, step, statement, effect, find_dropped_type, list_parts,
       )
       if !step_releases.is_empty() {
-        mut vacated.insert((block, step), step_releases.map(fn(release) { copy release.interval }))
-        mut releases.insert((block, step), own step_releases)
+        mut vacated.insert(moves.ProgramStep(block, step), step_releases.map(fn(release) { copy release.interval }))
+        mut releases.insert(moves.ProgramStep(block, step), own step_releases)
       }
     }
   }
@@ -582,7 +518,7 @@ public fn plan(
       mut steps.push(own step_actions)
       mut state.apply_writes(effect)
       pending_actions = []
-      if releases.get((block, step)) is Some(step_releases) {
+      if releases.get(moves.ProgramStep(block, step)) is Some(step_releases) {
         apply_releases(mut state, step_releases)
         pending_actions = step_releases.map(fn(release) {
           mir.DropAction.VariantStorage(place: copy release.place, value_type: copy release.value_type, variant: release.variant)
@@ -626,7 +562,7 @@ public fn plan(
       }
       if !is_terminator {
         flags.write_effects(effects.statement(step), mut flag_writes)
-        if releases.get((block, step)) is Some(step_releases) {
+        if releases.get(moves.ProgramStep(block, step)) is Some(step_releases) {
           for release in step_releases { flags.write_range(release.interval, holds: false, mut flag_writes) }
         }
       }
