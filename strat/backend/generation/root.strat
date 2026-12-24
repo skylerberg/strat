@@ -1,12 +1,12 @@
 use backend.build
 use backend.emission.function_bodies
+use backend.generation.callees as callees_module
 use backend.generation.compiling
 use backend.generation.inlining
 use backend.generation.liveness
 use backend.generation.parameters
 use backend.generation.price
 use backend.generation.shared_copies
-use backend.generation.summary
 use backend.object
 use backend.optimization
 use backend.optimization.statics
@@ -22,8 +22,8 @@ public type Program(
   roots: List[symbol.Symbol],
 )
 
-type Optimized(
-  name: String, canonical: checker.Function, callees: List[symbol.Symbol], referents: List[symbol.Symbol], unread: List[Bool],
+type Canonical(
+  name: String, function: checker.Function, callees: List[symbol.Symbol], referents: List[symbol.Symbol], unread: List[Bool],
 )
 
 fn list_draft_referents(draft: ssa.Draft) -> List[symbol.Symbol] {
@@ -135,30 +135,46 @@ fn weigh_functions(members: List[function_bodies.Function]) -> UInt64
   weight
 }
 
-fn weigh_optimized(members: List[Optimized]) -> UInt64
+fn weigh_canonical(members: List[Canonical]) -> UInt64
   uses Panic
 {
   var weight: UInt64 = 0
   for member in members {
-    let draft = member.canonical.draft()
+    let draft = member.function.draft()
     weight += draft.blocks.length() + draft.values.length()
   }
   weight
+}
+
+fn take_copied_callees(
+  callees: mut callees_module.Callees, called: List[symbol.Symbol], decided: Set[symbol.Symbol], wrapper: price.Demand,
+) -> List[callees_module.Callable] {
+  var copied: List[callees_module.Callable] = []
+  for function in called {
+    if callees.find_candidate(function) is Some(offered) && (offered.has_only_call() || !decided.contains(function))
+      && mut callees.take_candidate(function) is Some(candidate)
+    {
+      mut copied.push(callees_module.Callable(
+        function, candidate: Some((own candidate).follow_wrapper(wrapper)), least_work: None,
+      ))
+    }
+  }
+  own copied
 }
 
 fn optimize_component(
   known: statics.Statics,
   demands: Map[symbol.Symbol, price.Demand],
   members: own List[function_bodies.Function],
-  summaries: own List[summary.Summary],
-) -> schedule.Finished[List[Optimized], summary.Summary]
+  finished: own List[callees_module.FinishedComponent],
+) -> schedule.Finished[List[Canonical], callees_module.FinishedComponent]
   uses Panic, RunForever
 {
   let read_static = fn(object: symbol.Symbol, offset: UInt64) { known.read_symbol(object, offset) }
-  var callees = summary.Summary.join(own summaries)
-  var produced = summary.Summary.empty()
+  var callees = callees_module.Callees.gather(own finished)
+  var beneath: List[callees_module.Callable] = []
   let is_cycle = members.length() > 1
-  var outputs: List[Optimized] = List.with_capacity(members.length())
+  var optimized: List[Canonical] = List.with_capacity(members.length())
   for member in own members {
     let function = member.symbol()
     let name = copy member.name
@@ -166,66 +182,69 @@ fn optimize_component(
     let (canonical, considered) = own compiling.optimize(own member, is_release: true, callees, known, is_recursive)
     let draft = canonical.draft()
     let called = list_draft_callees(draft)
-    let demand = demands[function]
-    if !symbol.is_buffer_routine(function)
-      && inlining.make_candidate(function, draft, demand, read_static) is Some(candidate)
-    {
-      if is_cycle {
-        mut callees.candidates.insert(function, copy candidate)
-      } else {
-        for callee in called {
-          if callees.candidates.get(callee).or(callees.companions.get(callee)) is Some(remaining)
-            && (remaining.has_only_call() || !considered.contains(callee))
-          {
-            mut produced.companions.insert(callee, remaining.follow_wrapper(demand))
-          }
-        }
-      }
-      mut produced.candidates.insert(function, own candidate)
-    }
-    if !is_recursive && optimization.measure_least_work(draft, callees.least_work) is Some(amount) {
-      mut produced.least_work.insert(function, amount)
-    }
     for callee in called {
-      if callees.least_work.get(callee) is Some(amount) { mut produced.least_work.insert(callee, amount) }
+      if callees.find_least_work(callee) is Some(amount) {
+        mut beneath.push(callees_module.Callable(function: callee, candidate: None, least_work: Some(amount)))
+      }
     }
+    let least_work: Option[UInt64] = if is_recursive { None } else { optimization.measure_least_work(draft, callees.list_least_work()) }
+    let demand = demands[function]
+    let candidate: Option[inlining.Candidate] = if symbol.is_buffer_routine(function) {
+      None
+    } else {
+      inlining.make_candidate(function, draft, demand, read_static)
+    }
+    if candidate is Some(_) && !is_cycle {
+      mut beneath.append(take_copied_callees(mut callees, called, considered, demand))
+    }
+    mut callees.finish(callees_module.Callee(
+      callable: callees_module.Callable(function, own candidate, least_work), unread: [],
+    ))
     let referents = list_draft_referents(draft)
-    mut outputs.push(Optimized(own name, own canonical, callees: own called, own referents, unread: []))
+    mut optimized.push(Canonical(own name, function: own canonical, callees: own called, own referents, unread: []))
   }
-  let unread_by_member = parameters.find_unread(outputs.map(fn(member) {
-    parameters.Member(draft: member.canonical.draft(), is_retained: demands[member.canonical.symbol()].is_retained)
+  let unread_by_member = parameters.find_unread(optimized.map(fn(member) {
+    parameters.Member(draft: member.function.draft(), is_retained: demands[member.function.symbol()].is_retained)
   }))
+  var functions: List[callees_module.Callee] = List.with_capacity(optimized.length())
   for member, unread in unread_by_member.enumerate() {
+    let function = optimized[member].function.symbol()
+    var callee = mut callees.finished.take(function).expect("a component lists a function twice")
     if unread.contains(true) {
-      mut produced.unread.insert(outputs[member].canonical.symbol(), copy unread)
-      outputs[member].unread = copy unread
+      callee.unread = copy unread
+      optimized[member].unread = copy unread
     }
+    mut functions.push(own callee)
   }
-  schedule.Finished(output: own outputs, summary: own produced)
+  schedule.Finished(output: own optimized, passed: callees_module.FinishedComponent(own functions, own beneath))
 }
+
+type ChangedRegisters(function: symbol.Symbol, clobbers: UInt64)
 
 fn generate_component(
   target: build.Target,
   unread: Map[symbol.Symbol, List[Bool]],
   known: statics.Statics,
-  members: own List[Optimized],
-  summaries: own List[summary.Summary],
-) -> schedule.Finished[List[object.Fragment], summary.Summary]
+  members: own List[Canonical],
+  finished: own List[List[ChangedRegisters]],
+) -> schedule.Finished[List[object.Fragment], List[ChangedRegisters]]
   uses Panic
 {
-  var callees = summary.Summary.join(own summaries)
-  var produced = summary.Summary.empty()
+  var callee_clobbers: Map[symbol.Symbol, UInt64] = Map.with_capacity(finished.length())
+  for component in finished { for (function, clobbers) in component { mut callee_clobbers.insert(function, clobbers) } }
+  var changed: List[ChangedRegisters] = List.with_capacity(members.length())
   var fragments: List[object.Fragment] = List.with_capacity(members.length())
   for member in own members {
-    let (name, canonical, ..) = own member
+    let (name, function: canonical, ..) = own member
     let function = canonical.symbol()
-    let finished = compiling.finish(name, own canonical, is_release: true, unread, known)
-    let generated = target.generate(name, own finished, callees.clobbers)
-    mut callees.clobbers.insert(function, generated.clobbers)
-    mut produced.clobbers.insert(function, generated.clobbers)
-    mut fragments.push(own generated.fragment)
+    let ready = compiling.finish(name, own canonical, is_release: true, unread, known)
+    let generated = target.generate(name, own ready, callee_clobbers)
+    let (fragment, clobbers) = own generated
+    mut callee_clobbers.insert(function, clobbers)
+    mut changed.push(ChangedRegisters(function, clobbers))
+    mut fragments.push(own fragment)
   }
-  schedule.Finished(output: own fragments, summary: own produced)
+  schedule.Finished(output: own fragments, passed: own changed)
 }
 
 fn take_members[Member: Storable](
@@ -243,13 +262,13 @@ fn take_members[Member: Storable](
   own grouped
 }
 
-type Survivors(functions: Map[symbol.Symbol, Optimized], live: liveness.Liveness)
+type Survivors(functions: Map[symbol.Symbol, Canonical], live: liveness.Liveness)
 
-fn Survivors.absorb(mut self, members: own List[Optimized])
+fn Survivors.absorb(mut self, members: own List[Canonical])
   uses Panic, RunForever
 {
   for member in own members {
-    let function = member.canonical.symbol()
+    let function = member.function.symbol()
     var references = copy member.referents
     mut references.append_items(member.callees)
     mut self.functions.insert(function, own member)
@@ -273,12 +292,12 @@ fn optimize_live(
   var survivors = Survivors(functions: [:], own live)
   schedule.run_graph(
     take_members(components, own program.functions), dependencies, worker_count, weigh: weigh_functions,
-    work: fn(members, summaries: own List[summary.Summary]) {
-      optimize_component(known, demands, own members, own summaries)
+    work: fn(members, finished: own List[callees_module.FinishedComponent]) {
+      optimize_component(known, demands, own members, own finished)
     },
     absorb: fn(_, members) modifies survivors { mut survivors.absorb(own members) },
   )
-  var ordered: Map[symbol.Symbol, Optimized] = Map.with_capacity(survivors.functions.length())
+  var ordered: Map[symbol.Symbol, Canonical] = Map.with_capacity(survivors.functions.length())
   for component in components {
     for function in component {
       if mut survivors.functions.take(function) is Some(survivor) { mut ordered.insert(function, own survivor) }
@@ -288,7 +307,7 @@ fn optimize_live(
 }
 
 fn list_addressed(
-  survivors: Map[symbol.Symbol, Optimized], fragments: List[object.Fragment], live: liveness.Liveness,
+  survivors: Map[symbol.Symbol, Canonical], fragments: List[object.Fragment], live: liveness.Liveness,
   roots: List[symbol.Symbol],
 ) -> Set[symbol.Symbol] {
   var addressed = Set.from_elements(copy roots)
@@ -300,7 +319,7 @@ fn list_addressed(
 }
 
 public opaque type OptimizedProgram(
-  functions: Map[symbol.Symbol, Optimized], unread: Map[symbol.Symbol, List[Bool]], known: statics.Statics,
+  functions: Map[symbol.Symbol, Canonical], unread: Map[symbol.Symbol, List[Bool]], known: statics.Statics,
 )
 
 fn settle(
@@ -324,7 +343,7 @@ public fn OptimizedProgram.finish_each(self) -> Map[symbol.Symbol, checker.Funct
   uses Panic
 {
   var finished: Map[symbol.Symbol, checker.Function] = Map.with_capacity(self.functions.length())
-  for function, (name, canonical, ..) in self.functions {
+  for function, (name, function: canonical, ..) in self.functions {
     mut finished.insert(function, compiling.finish(name, copy canonical, is_release: true, self.unread, self.known))
   }
   own finished
@@ -341,9 +360,9 @@ public fn generate_program(
   let (members: components, dependencies) = group_components(callees)
   var outputs: schedule.Outputs[List[object.Fragment]] = schedule.Outputs.with_length(components.length())
   schedule.run_graph(
-    take_members(components, own survivors), dependencies, worker_count, weigh: weigh_optimized,
-    work: fn(members, summaries: own List[summary.Summary]) {
-      generate_component(target, unread, known, own members, own summaries)
+    take_members(components, own survivors), dependencies, worker_count, weigh: weigh_canonical,
+    work: fn(members, finished: own List[List[ChangedRegisters]]) {
+      generate_component(target, unread, known, own members, own finished)
     },
     absorb: fn(node, fragments) modifies outputs { mut outputs.insert(node, own fragments) },
   )

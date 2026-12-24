@@ -1885,7 +1885,8 @@ immediately (`Err(SystemError.Cancelled)`, `None`, or `Unit`);
   (panicking on deadlock and looping without a measure, so tests providing it
   declare `uses Panic, RunForever`).
 - **`standard.tasks` primitives:** `Channel` (message passing; `send`/`receive`
-  use `RunForever`), `Cell` (synchronized value; terminates), `Counter`
+  use `RunForever`), `Cell` (synchronized value; terminates), `Shared` (value
+  that every copy views and none changes; copying it takes constant time), `Counter`
   (atomic-like counter; terminates), `Limiter` (concurrency cap), and `Pool`
   (resource reuse).
 - **Shared mutable capabilities:** a provider with a `mut self` method serializes
