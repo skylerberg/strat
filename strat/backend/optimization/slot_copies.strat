@@ -1,6 +1,7 @@
 use backend.optimization.addresses
 use backend.optimization.dead_stores
 use backend.optimization.escapes
+use backend.optimization.progress
 use backend.optimization.rewriting
 use backend.optimization.slot_cells
 use backend.optimization.step_flags
@@ -191,7 +192,7 @@ internal fn step_touches_region(values: List[ssa.Value], step: ssa.Step, region:
   cost allocations == 0
 {
   match step {
-    Refine(..) => false
+    Assume(..) | Trap(..) => false
     Load(contents, ..) => value_has_region(values, contents, region)
     Store(contents, ..) | Dead(contents, ..) =>
       value_has_region(values, contents.input, region) || value_has_region(values, contents.output, region)
@@ -294,18 +295,17 @@ fn SlotCopyIndex.record_claim(mut self, address: addresses.Address, bytes: UInt6
 fn SlotCopyIndex.record_call_operand(
   mut self,
   values: List[ssa.Value],
-  refined: Map[ssa.ValueId, addresses.Address],
   operand: ssa.ValueId,
   position: step_flags.StepPosition,
 ) {
-  if escapes.find_slot(values, addresses.locate(values, refined, address: operand)) is Some(slot)
+  if escapes.find_slot(values, addresses.locate(values, address: operand)) is Some(slot)
     && slot.index < self.calls.length()
   {
     mut self.calls[slot.index].push(position)
   }
 }
 
-internal fn index_slot_copies(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address]) -> SlotCopyIndex {
+internal fn index_slot_copies(draft: ssa.Draft) -> SlotCopyIndex {
   var index = SlotCopyIndex(
     calls: List.filled([], count: draft.header.slots.length()),
     definitions: List.filled(None, count: draft.values.length()), stated: [:],
@@ -325,12 +325,9 @@ internal fn index_slot_copies(draft: ssa.Draft, refined: Map[ssa.ValueId, addres
       let position = step_flags.StepPosition(block: block_index, index: step_index)
       let point = DefinitionPoint.StepPoint(block: block_id, index: step_index)
       match step {
-        Refine(output, value, claim) => {
-          mut index.record_definition(output, point)
-          if claim is Dereferenceable(bytes) {
-            mut index.record_claim(addresses.locate(draft.values, refined, address: value), bytes, position)
-          }
-        }
+        Assume(value, claim) =>
+          mut index.record_claim(addresses.locate(draft.values, address: value), bytes: claim.readable_bytes(), position)
+        Trap(output, ..) => mut index.record_definition(output, point)
         Load(output, contents, ..) => {
           mut index.record_step(draft.values, value: contents, position)
           mut index.record_definition(output, point)
@@ -371,10 +368,10 @@ internal fn index_slot_copies(draft: ssa.Draft, refined: Map[ssa.ValueId, addres
         }
         Call(callee, arguments, results, effects, ..) => {
           for argument in arguments {
-            mut index.record_call_operand(draft.values, refined, argument, position)
+            mut index.record_call_operand(draft.values, argument, position)
           }
           if callee is Address(address, ..) {
-            mut index.record_call_operand(draft.values, refined, address, position)
+            mut index.record_call_operand(draft.values, address, position)
           }
           for consumed in effects.consumes {
             mut index.record_step(draft.values, value: consumed, position)
@@ -471,9 +468,17 @@ fn collect_region_blocks(
   RegionBlocks(own members, blocks: own collected)
 }
 
-fn has_aborting_block(blocks: List[ssa.Block], region: RegionBlocks, last: ssa.BlockId) -> Bool {
+fn may_stop_between(
+  blocks: List[ssa.Block], is_endless: List[Bool], region: RegionBlocks, first: step_flags.StepPosition,
+  last: step_flags.StepPosition,
+) -> Bool {
   region.blocks.any(fn(index) {
-    index != last.index && blocks.get(index) is Some(block) && block.terminator is Unreachable(_)
+    let Some(block) = blocks.get(index) else { return false }
+    let count = block.steps.length()
+    let end = if index == last.block { ordering.min(last.index, count) } else { count }
+    let start = if index == first.block { ordering.min(first.index, end) } else { 0 }
+    (index != last.block && (block.terminator is Unreachable(_) || is_endless.get(index) == Some(true)))
+      || progress.may_stop_within(block.steps[start..end])
   })
 }
 
@@ -554,7 +559,6 @@ fn region_is_single_entry_single_exit(
 
 fn call_writes_slot_exclusively(
   draft: ssa.Draft,
-  refined: Map[ssa.ValueId, addresses.Address],
   step: ssa.Step,
   src_slot: ssa.SlotId,
   src_region: ssa.RegionId,
@@ -569,14 +573,14 @@ fn call_writes_slot_exclusively(
   if byte_count != slot_info.bytes || blocks_destination_writes(draft, step, destination: dst_region) {
     return false
   }
-  if slot_cells.locate_place(draft, refined, address: target) is Some(dst_place)
+  if slot_cells.locate_place(draft, address: target) is Some(dst_place)
     && slot_info.alignment > 0
     && dst_place.offset % slot_info.alignment != 0
   {
     return false
   }
   if callee is Address(address, ..)
-    && escapes.find_slot(draft.values, addresses.locate(draft.values, refined, address)) == Some(src_slot)
+    && escapes.find_slot(draft.values, addresses.locate(draft.values, address)) == Some(src_slot)
   {
     return false
   }
@@ -611,9 +615,9 @@ fn call_writes_slot_exclusively(
   }
   var passed_at_zero = false
   for argument in arguments {
-    let located = addresses.locate(draft.values, refined, address: argument)
+    let located = addresses.locate(draft.values, address: argument)
     if escapes.find_slot(draft.values, located) == Some(src_slot) {
-      let Some(place) = slot_cells.locate_place(draft, refined, address: argument) else {
+      let Some(place) = slot_cells.locate_place(draft, address: argument) else {
         return false
       }
       if place.slot != src_slot || place.offset != 0 {
@@ -646,20 +650,18 @@ type WrittenExtent(offset: UInt64, end: UInt64)
 
 fn find_written_extent(
   draft: ssa.Draft,
-  refined: Map[ssa.ValueId, addresses.Address],
   step: ssa.Step,
   src_slot: ssa.SlotId,
   src_region: ssa.RegionId,
 ) -> Option[WrittenExtent] {
   let address = find_written_address(draft.values, step, src_region)?
-  let place = slot_cells.locate_place(draft, refined, address)?
+  let place = slot_cells.locate_place(draft, address)?
   let end = integers.checked_add(place.offset, count_written_bytes(draft.values, step)?)?
   if place.slot == src_slot { Some(WrittenExtent(offset: place.offset, end)) } else { None }
 }
 
 fn writes_within_copy(
   draft: ssa.Draft,
-  refined: Map[ssa.ValueId, addresses.Address],
   step: ssa.Step,
   src_slot: ssa.SlotId,
   src_region: ssa.RegionId,
@@ -667,14 +669,13 @@ fn writes_within_copy(
   slot_info: ssa.Slot,
 ) -> Bool {
   let Some(address) = find_written_address(draft.values, step, src_region) else { return false }
-  if escapes.find_slot(draft.values, addresses.locate(draft.values, refined, address)) != Some(src_slot) { return false }
+  if escapes.find_slot(draft.values, addresses.locate(draft.values, address)) != Some(src_slot) { return false }
   byte_count == slot_info.bytes
-    || (find_written_extent(draft, refined, step, src_slot, src_region) is Some(extent) && extent.end <= byte_count)
+    || (find_written_extent(draft, step, src_slot, src_region) is Some(extent) && extent.end <= byte_count)
 }
 
 fn returns_into_slot(
   draft: ssa.Draft,
-  refined: Map[ssa.ValueId, addresses.Address],
   callee: ssa.Callee,
   arguments: List[ssa.ValueId],
   slot: ssa.SlotId,
@@ -692,7 +693,7 @@ fn returns_into_slot(
   })
   if !called.has_indirect_result() || !covers_slot { return false }
   for index, argument in arguments.enumerate() {
-    let is_slot = escapes.find_slot(draft.values, addresses.locate(draft.values, refined, address: argument)) == Some(slot)
+    let is_slot = escapes.find_slot(draft.values, addresses.locate(draft.values, address: argument)) == Some(slot)
     if is_slot != (index == 0) { return false }
   }
   !arguments.is_empty()
@@ -700,7 +701,6 @@ fn returns_into_slot(
 
 fn find_entering_contents(
   draft: ssa.Draft,
-  refined: Map[ssa.ValueId, addresses.Address],
   accessed: List[step_flags.StepPosition],
   copied_at: step_flags.StepPosition,
   src_slot: ssa.SlotId,
@@ -716,13 +716,13 @@ fn find_entering_contents(
     if step is Absent(_) | Discard(_) | Dead(..) && entering is Some(_) { return None }
     if step is Call(callee, arguments, effects, ..) {
       let write = effects.writes.find(fn(write) { value_has_region(draft.values, write.input, src_region) })?
-      let is_result = returns_into_slot(draft, refined, callee, arguments, src_slot, byte_count)
+      let is_result = returns_into_slot(draft, callee, arguments, src_slot, byte_count)
       if !is_result && covered < byte_count { return None }
       entering = entering.or(Some(write.input))
       covered = byte_count
     } else if step is Store(contents, ..) | Copy(contents, ..) && value_has_region(draft.values, contents.input, src_region) {
       entering = entering.or(Some(contents.input))
-      if find_written_extent(draft, refined, step, src_slot, src_region) is Some(extent) && extent.offset <= covered {
+      if find_written_extent(draft, step, src_slot, src_region) is Some(extent) && extent.offset <= covered {
         covered = ordering.max(covered, extent.end)
       }
     }
@@ -734,10 +734,10 @@ fn analyze_slot_copy(
   draft: ssa.Draft,
   flow: graph.Graph,
   index: SlotCopyIndex,
-  refined: Map[ssa.ValueId, addresses.Address],
   escaped: List[Bool],
   isolated_slots: List[Option[ssa.SlotId]],
   demands: step_flags.StepFlags,
+  is_endless: List[Bool],
   block_index: UInt64,
   copy_index: UInt64,
   scratch: mut List[compaction.NumberingState],
@@ -758,7 +758,7 @@ fn analyze_slot_copy(
   if byte_count == 0 {
     return None
   }
-  let source_place = slot_cells.locate_place(draft, refined, address: source)?
+  let source_place = slot_cells.locate_place(draft, address: source)?
   if source_place.offset != 0 || dead_stores.is_slot_marked(escaped, source_place.slot) {
     return None
   }
@@ -816,10 +816,9 @@ fn analyze_slot_copy(
     if position.block == block_index && position.index >= copy_index {
       return None
     }
-    if !writes_within_copy(draft, refined, other_step, source_place.slot, src_region, byte_count, slot_info)
+    if !writes_within_copy(draft, other_step, source_place.slot, src_region, byte_count, slot_info)
       && !call_writes_slot_exclusively(
         draft,
-        refined,
         other_step,
         source_place.slot,
         src_region,
@@ -866,7 +865,6 @@ fn analyze_slot_copy(
   let overwritten = if anchor == copy_block {
     find_entering_contents(
       draft,
-      refined,
       accessed: accesses.steps,
       copied_at: step_flags.StepPosition(block: block_index, index: copy_index),
       source_place.slot,
@@ -902,10 +900,11 @@ fn analyze_slot_copy(
       anchor_start_index = write_pos.index
     }
   }
-  if has_aborting_block(draft.blocks, region_blocks, last: copy_block)
+  let start = step_flags.StepPosition(block: anchor.index, index: anchor_start_index)
+  let copied_at = step_flags.StepPosition(block: block_index, index: copy_index)
+  if may_stop_between(draft.blocks, is_endless, region_blocks, first: start, last: copied_at)
     && !points_to_bytes_at(
-      draft, dominators, index, addresses.locate(draft.values, refined, address: target), byte_count,
-      position: step_flags.StepPosition(block: anchor.index, index: anchor_start_index),
+      draft, dominators, index, addresses.locate(draft.values, address: target), byte_count, position: start,
     )
   {
     return None
@@ -1033,7 +1032,6 @@ fn analyze_slot_copy(
 
 type SelectedSlotCopies(
   candidates: List[SlotCopyCandidate],
-  refined: Map[ssa.ValueId, addresses.Address],
   layout: step_flags.StepLayout,
 )
 
@@ -1070,8 +1068,7 @@ fn ClaimedRegions.claim(mut self, candidate: SlotCopyCandidate) {
 
 internal fn find_slot_copy_candidates(function: checker.Function, positions: List[step_flags.StepPosition]) -> Option[SelectedSlotCopies] {
   let draft = function.draft()
-  let refined = addresses.locate_refinements(draft)
-  let escaped = escapes.find_escaped_slots_dense(draft, refined, calls: escapes.EscapingArguments.Ignored)
+  let escaped = escapes.find_escaped_slots_dense(draft, calls: escapes.EscapingArguments.Ignored)
   let isolated_slots = dead_stores.find_isolated_single_slots(draft, dead_stores.map_slot_owners(draft, storage_only: true))
   var eligible: List[step_flags.StepPosition] = []
   for position in positions {
@@ -1087,7 +1084,7 @@ internal fn find_slot_copy_candidates(function: checker.Function, positions: Lis
     if byte_count == 0 {
       continue
     }
-    let Some(source_place) = slot_cells.locate_place(draft, refined, address: source) else {
+    let Some(source_place) = slot_cells.locate_place(draft, address: source) else {
       continue
     }
     if source_place.offset != 0 || dead_stores.is_slot_marked(escaped, source_place.slot) {
@@ -1112,7 +1109,8 @@ internal fn find_slot_copy_candidates(function: checker.Function, positions: Lis
   }
   let layout = step_flags.build_step_layout(draft.blocks)?
   let demands = unused_steps.find_demands_with_layout(draft, own layout)
-  let index = index_slot_copies(draft, refined)
+  let index = index_slot_copies(draft)
+  let is_endless = progress.find_endless_latches(function)
   var claimed = ClaimedRegions(
     sources: List.filled(false, count: draft.regions.length()),
     destinations: List.filled(false, count: draft.regions.length()),
@@ -1129,10 +1127,10 @@ internal fn find_slot_copy_candidates(function: checker.Function, positions: Lis
       draft,
       function.graph(),
       index,
-      refined,
       escaped,
       isolated_slots,
       demands,
+      is_endless,
       block_index: position.block,
       copy_index: position.index,
       mut scratch,
@@ -1157,7 +1155,7 @@ internal fn find_slot_copy_candidates(function: checker.Function, positions: Lis
   if selected.is_empty() {
     None
   } else {
-    Some(SelectedSlotCopies(candidates: own selected, own refined, layout: own demands.layout))
+    Some(SelectedSlotCopies(candidates: own selected, layout: own demands.layout))
   }
 }
 
@@ -1241,7 +1239,6 @@ fn apply_slot_copy_candidates(
   selected_copies: own SelectedSlotCopies,
 ) -> Result[checker.Function, ssa.Violation] {
   let candidates = own selected_copies.candidates
-  let refined = own selected_copies.refined
   let layout = own selected_copies.layout
   let draft = function.draft()
   let slots = copy draft.header.slots
@@ -1407,7 +1404,7 @@ fn apply_slot_copy_candidates(
           Store(address, ..) => address
           Copy(target, ..) => target
         }
-        let located = addresses.locate(values, refined, address: written)
+        let located = addresses.locate(values, address: written)
         let address = rewriting.rebase_address(mut values, mut zeros, base: candidate.target, located)
         let contents = ssa.Write(input: dst_in, output: dst_out)
         let rewritten = match step {
@@ -1459,7 +1456,7 @@ fn apply_slot_copy_candidates(
         var rewritten_arguments: List[ssa.ValueId] = List.with_capacity(arguments.length())
         var rewritten_pointees = own pointees
         for position, argument in arguments.enumerate() {
-          if slot_cells.locate_place_in(values, slots, refined, address: argument) is Some(place)
+          if slot_cells.locate_place_in(values, slots, address: argument) is Some(place)
             && place.offset == 0
             && slot_candidates.get(place.slot) is Some(candidate_index)
             && candidates.get(candidate_index) is Some(candidate)

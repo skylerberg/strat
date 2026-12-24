@@ -2,9 +2,8 @@ use backend.scalar
 use backend.signature
 use backend.ssa
 
-public type ClaimedOperation: ssa.Operation.Binary | ssa.Operation.Convert
-
 public type LoweredStep =
+  | indirect Trap(output: ssa.ValueId, operation: ssa.TrappingOperation)
   | Load(output: ssa.ValueId, address: ssa.ValueId)
   | Store(address: ssa.ValueId, value: ssa.ValueId)
   | Copy(target: ssa.ValueId, source: ssa.ValueId, bytes: ssa.ValueId, is_disjoint: Bool)
@@ -18,7 +17,6 @@ public type LoweredStep =
   | indirect Call(
     callee: ssa.Callee, arguments: List[ssa.ValueId], results: List[ssa.ValueId], site: Option[ssa.SiteId],
   )
-  | indirect Compute(output: ssa.ValueId, operation: ClaimedOperation)
 
 public type LoweredBlock(parameters: List[ssa.ValueId], steps: List[LoweredStep], terminator: ssa.Terminator)
 
@@ -59,6 +57,7 @@ public fn lowered_step_refers_below(step: LoweredStep, count: UInt64) -> Bool
   ensures result == (forall value: ssa.ValueId in step => value.index < count)
 {
   match step {
+    Trap(output, operation) => output.index < count && ssa.trapping_refers_below(operation, count)
     Load(output, address) | AtomicLoad(output, address) => output.index < count && address.index < count
     Store(address, value) => address.index < count && value.index < count
     Copy(target, source, bytes, ..) => target.index < count && source.index < count && bytes.index < count
@@ -69,7 +68,6 @@ public fn lowered_step_refers_below(step: LoweredStep, count: UInt64) -> Bool
       output.index < count && address.index < count && expected.index < count && desired.index < count
     Call(callee, arguments, results, ..) =>
       ssa.callee_refers_below(callee, count) && ssa.all_below(arguments, count) && ssa.all_below(results, count)
-    Compute(output, operation) => output.index < count && ssa.operation_refers_below(operation, count)
   }
 }
 
@@ -192,12 +190,12 @@ public fn LoweredStep.definitions(self) -> List[ssa.ValueId]
   ensures forall count: UInt64 => lowered_step_refers_below(self, count) ==> ssa.all_below(result, count)
 {
   match self {
-    Load(output, ..)
+    Trap(output, ..)
+    | Load(output, ..)
     | Allocate(address: output, ..)
     | AtomicLoad(output, ..)
     | AtomicUpdate(output, ..)
-    | AtomicCompareExchange(output, ..)
-    | Compute(output, ..) => [output]
+    | AtomicCompareExchange(output, ..) => [output]
     Store(..) | Copy(..) | Free(..) => []
     Call(results, ..) => copy results
   }
@@ -207,6 +205,7 @@ public fn LoweredStep.operands(self) -> List[ssa.ValueId]
   ensures forall count: UInt64 => lowered_step_refers_below(self, count) ==> ssa.all_below(result, count)
 {
   match self {
+    Trap(operation, ..) => operation.operands()
     Load(address, ..) | AtomicLoad(address, ..) => [address]
     Store(address, value) | AtomicUpdate(address, value, ..) => [address, value]
     Copy(target, source, bytes, ..) => [target, source, bytes]
@@ -218,14 +217,13 @@ public fn LoweredStep.operands(self) -> List[ssa.ValueId]
       if callee is Address(address, ..) { mut operands.push(address) }
       operands
     }
-    Compute(operation: Binary(left, right, ..), ..) => [left, right]
-    Compute(operation: Convert(value, ..), ..) => [value]
   }
 }
 
-internal fn lower_effect(values: List[ssa.Value], step: ssa.Step) -> Option[LoweredStep] {
+internal fn lower_step(values: List[ssa.Value], step: ssa.Step) -> Option[LoweredStep] {
   match step {
-    Refine(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) => None
+    Assume(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) => None
+    Trap(output, operation) => Some(LoweredStep.Trap(output, operation: copy operation))
     Load(output, address, ..) => Some(LoweredStep.Load(output, address))
     Store(address, value, ..) => Some(LoweredStep.Store(address, value))
     Copy(target, source, bytes, contents, source_contents) => Some(LoweredStep.Copy(
@@ -243,16 +241,10 @@ internal fn lower_effect(values: List[ssa.Value], step: ssa.Step) -> Option[Lowe
   }
 }
 
-fn rename_claimed_operation(operation: ClaimedOperation, rename: fn(ssa.ValueId) -> ssa.ValueId) -> ClaimedOperation {
-  match ssa.rename_operation(operation, rename) {
-    Binary as claimed => copy claimed
-    Convert as claimed => copy claimed
-    _ => unreachable
-  }
-}
-
 internal fn LoweredStep.rename(self, rename: fn(ssa.ValueId) -> ssa.ValueId) -> LoweredStep {
   match self {
+    Trap(output, operation) =>
+      LoweredStep.Trap(output: rename(output), operation: ssa.rename_trapping(operation, rename))
     Load(output, address) => LoweredStep.Load(output: rename(output), address: rename(address))
     Store(address, value) => LoweredStep.Store(address: rename(address), value: rename(value))
     Copy(target, source, bytes, is_disjoint) =>
@@ -269,8 +261,6 @@ internal fn LoweredStep.rename(self, rename: fn(ssa.ValueId) -> ssa.ValueId) -> 
     Call(callee, arguments, results, site) => LoweredStep.Call(
       callee: ssa.rename_callee(callee, rename), arguments: arguments.map(rename), results: results.map(rename), site,
     )
-    Compute(output, operation) =>
-      LoweredStep.Compute(output: rename(output), operation: rename_claimed_operation(operation, rename))
   }
 }
 
@@ -288,8 +278,14 @@ fn lower_terminator(terminator: ssa.Terminator, is_scalar: fn(ssa.ValueId) -> Bo
 }
 
 internal fn lower_block(
-  block: ssa.Block, steps: own List[LoweredStep], is_scalar: fn(ssa.ValueId) -> Bool, rename: fn(ssa.ValueId) -> ssa.ValueId,
+  values: List[ssa.Value], block: ssa.Block, is_scalar: fn(ssa.ValueId) -> Bool, rename: fn(ssa.ValueId) -> ssa.ValueId,
 ) -> LoweredBlock {
+  let steps = block.steps.filter_map(fn(step) {
+    match lower_step(values, step) {
+      Some(lowered) => Some(lowered.rename(rename))
+      None => None
+    }
+  })
   var terminator = lower_terminator(block.terminator, is_scalar)
   ssa.rename_terminator(mut terminator, rename)
   LoweredBlock(parameters: block.parameters.filter(is_scalar).map(rename), own steps, own terminator)
