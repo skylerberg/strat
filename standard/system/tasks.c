@@ -1,5 +1,7 @@
 #include "tasks.strat.h"
 
+#include "descriptors.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -37,7 +39,7 @@ struct links {
 };
 
 struct task {
-  uint64_t fiber, group, next, cancellable, thread, blocking, timer_position, state, parked_slot, awaited_key;
+  uint64_t fiber, group, next, cancellable, thread, blocking_depth, timer_position, state, parked_slot, awaited_key;
   struct links siblings, waiters;
 };
 
@@ -115,7 +117,7 @@ FIELD(task_group, task, group)
 FIELD(task_next, task, next)
 FIELD(task_cancellable, task, cancellable)
 FIELD(task_thread, task, thread)
-FIELD(task_blocking, task, blocking)
+FIELD(task_blocking_depth, task, blocking_depth)
 FIELD(task_timer_position, task, timer_position)
 FIELD(task_state, task, state)
 FIELD(task_parked_slot, task, parked_slot)
@@ -449,11 +451,11 @@ static void record_signal(int number) {
 
 bool open_signal_pipe(void) {
   int ends[2];
-  if (pipe(ends) != 0) return false;
+  if (open_private_pipe(ends) != 0) return false;
   sigemptyset(&signal_set);
   for (int index = 0; index < 2; index++) {
     int flags = fcntl(ends[index], F_GETFL);
-    if (flags < 0 || fcntl(ends[index], F_SETFL, flags | O_NONBLOCK) != 0 || fcntl(ends[index], F_SETFD, FD_CLOEXEC) != 0) {
+    if (flags < 0 || fcntl(ends[index], F_SETFL, flags | O_NONBLOCK) != 0) {
       close(ends[0]);
       close(ends[1]);
       return false;
