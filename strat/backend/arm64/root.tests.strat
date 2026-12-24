@@ -13,7 +13,6 @@ use backend.arm64.rematerializable as rematerializable_module
 use backend.arm64.rendering
 use backend.arm64.routines
 use backend.arm64.stack_frame
-use backend.arm64.switch_selection
 use backend.arm64.value_definitions
 use backend.block_layout
 use backend.examples
@@ -21,6 +20,7 @@ use backend.meaning
 use backend.object
 use backend.registers
 use backend.scalar
+use backend.selection.calls
 use backend.selection.dominator_tree
 use backend.selection.spills
 use backend.signature
@@ -152,7 +152,7 @@ test "the register allocator accepts the constraints of every example" uses Pani
 fn render_exits(program: own machine.Program) -> List[rendering.RenderedBlock]
   uses Panic
 {
-  let (blocks, ..) = (expect_separated(own program, callee_saved: registers.mask_of_registers(conventions.list_preserved_registers()))).code
+  let (blocks, ..) = (expect_separated(own program, callee_saved: conventions.native.preserved)).code
   var rendered: List[rendering.RenderedBlock] = []
   for (exit, ..) in own blocks {
     let word = rendering.RenderedWord(bits: rendering.break_point, reference: None, call_sites: [])
@@ -163,21 +163,21 @@ fn render_exits(program: own machine.Program) -> List[rendering.RenderedBlock]
 
 test "the layout of a selected loop tests its condition once, after its body" uses Panic {
   let program = select_sample(examples.lower_row_sum(loads_row_once: true), platform.Os.Macos, modern_features)
-  let (order, frequencies) = (copy program.order, copy program.frequencies)
+  let frequencies = program.blocks.map(fn(block) { block.heat.frequency })
   let rendered = render_exits(own program)
   assert rendered.length() == frequencies.length()
   let described = assembly_module.describe_blocks(rendered, frequencies)
   assert !described.any(fn(block) { block.is_empty })
-  assert block_layout.arrange(described, order).order == [0, 2, 1, 3]
+  assert block_layout.arrange(described).order == [0, 2, 1, 3]
 }
 
 test "the layout sees every target of a selected switch" uses Panic {
-  let program = select_switch([0, 100])
-  let frequencies = copy program.frequencies
+  let program = select_switch([0, 100], has_one_target: false)
+  let frequencies = program.blocks.map(fn(block) { block.heat.frequency })
   let rendered = render_exits(own program)
   assert rendered.length() == frequencies.length()
   let described = assembly_module.describe_blocks(rendered, frequencies)
-  assert described[0].successors.length() == 2
+  assert described[0].successors.length() == 3
   assert described.all(fn(block) { block.successors.all(fn(target) { target < described.length() }) })
 }
 
@@ -490,7 +490,7 @@ test "a frame larger than a page touches each page" uses Panic {
 }
 
 test "a frame larger than every stack has no layout" {
-  assert stack_frame.plan_frame(stack_bytes: 2 * machine.largest_frame, plan: no_spills(), saved: []) == Err(stack_frame.FrameError.LargerThanStack)
+  assert stack_frame.plan_frame(stack_bytes: 2 * machine.largest_frame, plan: no_spills(), saved: []) is None
 }
 
 test "slots above the outgoing arguments start at an aligned offset" uses Panic {
@@ -525,6 +525,27 @@ test "a branch to the next block tests the inverted condition" {
     measure: fn(_) { 0 },
   )
   assert endings == [rendering.Ending.Branch(bits: 0x5400_0001, field: rendering.BranchField.Medium, target: 2)]
+}
+
+fn expand_order(next: UInt64) -> List[rendering.Ending] {
+  rendering.expand_exit(
+    machine.CodeExit.Order(equal: 1, below: 2, above: 3),
+    register: 0,
+    next: Some(next),
+    resolve: fn(target) { target },
+    is_colder: fn(_, _) { false },
+    measure: fn(_) { 0 },
+  )
+}
+
+fn branch_medium(bits: UInt32, target: UInt64) -> rendering.Ending {
+  rendering.Ending.Branch(bits, field: rendering.BranchField.Medium, target)
+}
+
+test "a three-way branch uses one comparison and falls through to the next block" {
+  assert expand_order(next: 1) == [branch_medium(0x5400_0003, target: 2), branch_medium(0x5400_0008, target: 3)]
+  assert expand_order(next: 2) == [branch_medium(0x5400_0000, target: 1), branch_medium(0x5400_0002, target: 3)]
+  assert expand_order(next: 3) == [branch_medium(0x5400_0000, target: 1), branch_medium(0x5400_0003, target: 2)]
 }
 
 test "a branch between two distant blocks takes one branch to the hot one" {
@@ -786,10 +807,10 @@ fn assemble_sample(draft: own ssa.Draft, system: platform.Os) -> rendering.Assem
   let stack_bytes = program.stack_bytes
   let (problem, code, constants) = expect_separated(
     own program,
-    callee_saved: registers.mask_of_registers(conventions.list_preserved_registers()),
+    callee_saved: conventions.native.preserved,
   )
   let proposal = keep_in_slots(problem)
-  let saved = rendering.list_saved_registers(problem, proposal, conventions.list_preserved_registers())
+  let saved = registers.list_saved(problem, proposal)
   let frame = stack_frame.plan_frame(stack_bytes, spills.plan_spills(proposal), own saved).expect("the frame fits")
   assembly_module.emit_program(problem, own code, proposal, constants, frame, tested_symbol).expect("the proposal is encodable")
 }
@@ -1019,84 +1040,88 @@ test "a division stays in the block that proves its divisor" uses Panic {
 test "an edge that passes a register from a branch has a block of its own" uses Panic {
   let program = select_sample(examples.lower_list_push(), platform.Os.Macos, modern_features)
   assert program.blocks.length() == 4
-  assert program.blocks[3].source == 0 && program.blocks[3].exit is Goto(target: 2, ..)
+  assert program.blocks[1].exit is Goto(target: 3, ..)
 }
 
-fn select_switch(values: List[UInt64]) -> machine.Program
+fn select_switch(values: List[UInt64], has_one_target: Bool) -> machine.Program
   uses Panic
 {
   var sample = Sample.with_signature([word], [], signature.Convention.Native)
   let parameter = mut sample.parameter(word)
-  let target = mut sample.builder.add_block()
-  mut sample.builder.finish_block(target, ssa.Terminator.Return(values: [], contents: [sample.contents]))
-  let edge = ssa.Edge(target, arguments: [])
+  let returning = ssa.Terminator.Return(values: [], contents: [sample.contents])
+  let otherwise = mut sample.builder.add_block()
+  mut sample.builder.finish_block(otherwise, copy returning)
+  var target = otherwise
+  var cases: List[ssa.SwitchCase] = []
+  for value in values {
+    if !has_one_target || cases.is_empty() {
+      target = mut sample.builder.add_block()
+      mut sample.builder.finish_block(target, copy returning)
+    }
+    mut cases.push(ssa.SwitchCase(value, edge: ssa.Edge(target, arguments: [])))
+  }
   mut sample.builder.finish_block(
     sample.entry,
-    ssa.Terminator.Switch(
-      value: parameter,
-      cases: values.map(fn(value) { ssa.SwitchCase(value, edge: copy edge) }),
-      otherwise: copy edge,
-    ),
+    ssa.Terminator.Switch(value: parameter, own cases, otherwise: ssa.Edge(target: otherwise, arguments: [])),
   )
   select_sample(finish_draft(own sample.builder), platform.Os.Macos, modern_features)
 }
 
+test "a switch whose cases share a target tests a bit of a set" uses Panic {
+  let program = select_switch([4, 5, 7, 9], has_one_target: true)
+  assert program.blocks[0].exit is Conditional(test: OnFlags(condition), ..) && condition == machine.unsigned_higher
+  assert program.blocks.any(fn(block) { block.exit is Conditional(test: OnBit(bit: 0, is_set: true, ..), ..) })
+}
+
+test "a switch over a range with one target compares once" uses Panic {
+  let program = select_switch([4, 5, 6, 7], has_one_target: true)
+  assert program.blocks.count_where(fn(block) { block.exit is Conditional(..) }) == 1
+}
+
 test "a switch over adjacent values reads a table" uses Panic {
-  assert select_switch([4, 5, 6, 8]).blocks.any(fn(block) { block.exit is Table(targets, ..) && targets.length() == 5 })
+  assert select_switch([4, 5, 6, 8], has_one_target: false).blocks.any(fn(block) { block.exit is Table(targets, ..) && targets.length() == 5 })
 }
 
 test "a switch over distant values compares them" uses Panic {
-  assert !select_switch([1, 1000, 2000, 5000]).blocks.any(fn(block) { block.exit is Table(..) })
+  assert !select_switch([1, 1000, 2000, 5000], has_one_target: false).blocks.any(fn(block) { block.exit is Table(..) })
 }
 
-fn assign(count: UInt64, type: scalar.Scalar, first_on_stack: Option[UInt64], packing: conventions.StackPacking) -> List[conventions.ValuePlace]
+fn assign(
+  convention: signature.Convention, parameters: List[scalar.Scalar], system: platform.Os,
+) -> List[calls.Location]
   uses Panic
+  requires signature.admits(convention, parameters.length())
 {
-  let passed = List.generate(count, fn(index) { ssa.ValueId(index) })
-  let assignment = conventions.assign_places(
-    passed,
-    fn(_) { Some(type) },
-    general_limit: 8,
-    float_limit: 8,
-    first_on_stack,
-    packing,
-    indirect_result: false,
-  ).expect("the frame fits")
-  assignment.values.map(fn(placed) { placed.place })
+  let described = examples.describe_as(convention, parameters, [])
+  let layout = conventions.convention_of(described, system).lay_out(
+    described, argument_count: parameters.length(), result_count: 0,
+  ).expect("the arguments fit")
+  layout.arguments.places.map(fn(place) { copy place.location })
 }
 
 test "the ninth argument of a class is on the stack" uses Panic {
-  assert assign(9, word, None, conventions.StackPacking.WordSlots)[8] == conventions.ValuePlace.OnStack(0)
+  let locations = assign(signature.Convention.Native, List.filled(word, count: 9), platform.Os.Macos)
+  assert locations[8] == calls.Location.OnStack(0)
 }
 
 test "Apple packs the stack arguments of a foreign function by size" uses Panic {
-  assert assign(10, byte, None, conventions.StackPacking.NaturalSlots)[9] == conventions.ValuePlace.OnStack(1)
+  let locations = assign(signature.Convention.Foreign, List.filled(byte, count: 10), platform.Os.Macos)
+  assert locations[9] == calls.Location.OnStack(1)
 }
 
 test "a native function has a word for each stack argument" uses Panic {
-  assert assign(10, byte, None, conventions.StackPacking.WordSlots)[9] == conventions.ValuePlace.OnStack(8)
-}
-
-fn call_variadic(system: platform.Os) -> conventions.Assignment
-  uses Panic
-{
-  let convention = signature.Convention.Variadic(fixed_count: 1)
-  call_selection.assign_arguments(
-    fn(_) { Some(word) },
-    convention,
-    [ssa.ValueId(0), ssa.ValueId(1), ssa.ValueId(2)],
-    system,
-    indirect_result: false,
-  ).expect("the frame fits")
+  let locations = assign(signature.Convention.Native, List.filled(byte, count: 10), platform.Os.Macos)
+  assert locations[9] == calls.Location.OnStack(8)
 }
 
 test "Apple passes variadic arguments on the stack" uses Panic {
-  let assignment = call_variadic(platform.Os.Macos)
-  assert assignment.values[1].place == conventions.ValuePlace.OnStack(0) && assignment.values[2].place == conventions.ValuePlace.OnStack(8)
+  let locations = assign(signature.Convention.Variadic(fixed_count: 1), [word, word, word], platform.Os.Macos)
+  assert locations[1] == calls.Location.OnStack(0) && locations[2] == calls.Location.OnStack(8)
 }
 
 test "Linux passes variadic arguments in registers" uses Panic {
-  assert call_variadic(platform.Os.Linux).stack_bytes == 0
+  let locations = assign(signature.Convention.Variadic(fixed_count: 1), [word, word, word], platform.Os.Linux)
+  assert locations.all(fn(location) { location is InRegister(_) })
 }
 
 test "a narrow parameter of a foreign function is extended on entry" uses Panic {
@@ -1157,10 +1182,12 @@ fn choose_registers(problem: registers.Problem, step: registers.Step) -> List[re
   for operand in step.registers {
     let register = operand.input().or(operand.output()).expect("an operand has a register")
     let available = match problem.classes[register.index] {
-      General => conventions.list_general_registers()
-      FloatingPoint => conventions.list_float_registers()
+      General => conventions.general_registers
+      FloatingPoint => conventions.float_registers
     }
-    let free = available.find(fn(candidate) { !registers.has_register(reserved, candidate) }).expect("a register is free")
+    let index = integers.trailing_zeros(available & ~reserved)
+    if index >= 64 { Panic.crash("no register is free") }
+    let free = registers.PhysicalRegister(integers.from_integer[UInt8, UInt64](index))
     reserved = reserved | registers.mask_of(free)
     mut chosen.push(registers.FixedOperand(operand, register: free))
   }
@@ -1395,35 +1422,31 @@ test "a multi-instruction 64-bit constant used repeatedly is materialized once" 
   assert materialized.length() == 1
 }
 
+fn return_in(convention: signature.Convention, results: List[scalar.Scalar]) -> List[calls.Location]
+  uses Panic
+  requires signature.admits(convention, 0)
+{
+  let described = examples.describe_as(convention, [], results)
+  let layout = conventions.convention_of(described, platform.Os.Macos).lay_out(
+    described, argument_count: 0, result_count: results.length(),
+  ).expect("the results fit")
+  layout.results.places.map(fn(place) { copy place.location })
+}
+
 test "a native function returns up to four words or four doubles in registers while foreign keeps two words" uses Panic {
-  let ids = [ssa.ValueId(0), ssa.ValueId(1), ssa.ValueId(2), ssa.ValueId(3)]
-  let native_words = call_selection.assign_results(fn(_) { Some(word) }, signature.Convention.Native, ids).expect("the frame fits")
-  assert native_words.stack_bytes == 0
-    && native_words.values.map(fn(placed) { placed.place })
-      == [
-        conventions.ValuePlace.InRegister(registers.PhysicalRegister(0)),
-        conventions.ValuePlace.InRegister(registers.PhysicalRegister(1)),
-        conventions.ValuePlace.InRegister(registers.PhysicalRegister(2)),
-        conventions.ValuePlace.InRegister(registers.PhysicalRegister(3)),
-      ]
-  let native_floats = call_selection.assign_results(fn(_) { Some(scalar.Scalar.Float64) }, signature.Convention.Native, ids).expect(
-    "the frame fits",
-  )
-  assert native_floats.stack_bytes == 0
-    && native_floats.values.map(fn(placed) { placed.place })
-      == [
-        conventions.ValuePlace.InRegister(registers.PhysicalRegister(machine.first_float_register)),
-        conventions.ValuePlace.InRegister(registers.PhysicalRegister(machine.first_float_register + 1)),
-        conventions.ValuePlace.InRegister(registers.PhysicalRegister(machine.first_float_register + 2)),
-        conventions.ValuePlace.InRegister(registers.PhysicalRegister(machine.first_float_register + 3)),
-      ]
-  let foreign_words = call_selection.assign_results(fn(_) { Some(word) }, signature.Convention.Foreign, ids).expect("the frame fits")
-  assert foreign_words.values.map(fn(placed) { placed.place })
+  let in_registers = fn(first: UInt8) {
+    List.generate(4, fn(index) {
+      calls.Location.InRegister(registers.PhysicalRegister((first + integers.from_integer[UInt8, UInt64](index % 4)) % 64))
+    })
+  }
+  assert return_in(signature.Convention.Native, List.filled(word, count: 4)) == in_registers(0)
+  assert return_in(signature.Convention.Native, List.filled(scalar.Scalar.Float64, count: 4)) == in_registers(machine.first_float_register)
+  assert return_in(signature.Convention.Foreign, List.filled(word, count: 4))
     == [
-      conventions.ValuePlace.InRegister(registers.PhysicalRegister(0)),
-      conventions.ValuePlace.InRegister(registers.PhysicalRegister(1)),
-      conventions.ValuePlace.OnStack(0),
-      conventions.ValuePlace.OnStack(8),
+      calls.Location.InRegister(registers.PhysicalRegister(0)),
+      calls.Location.InRegister(registers.PhysicalRegister(1)),
+      calls.Location.OnStack(0),
+      calls.Location.OnStack(8),
     ]
 }
 
@@ -1498,12 +1521,10 @@ test "a cold call clobbers only the link register and caller-saved float registe
   })
   assert calls.length() == 1
   let clobbers = calls[0].instruction.clobbers
-  assert clobbers.contains(machine.link_register)
-  assert !clobbers.any(fn(register) { register.index < machine.first_float_register && register != machine.link_register })
-  assert !clobbers.any(fn(register) { 40 <= register.index && register.index < 48 })
-  assert clobbers.contains(registers.PhysicalRegister(machine.first_float_register))
-  assert clobbers.contains(registers.PhysicalRegister(63))
-  assert clobbers.length() == 25
+  assert registers.has_register(clobbers, machine.link_register)
+  assert (clobbers & conventions.general_registers) == 0
+  assert (clobbers & registers.mask_of_range(first: 40, end: 48)) == 0
+  assert (clobbers & conventions.cold.clobbered) == conventions.cold.clobbered
 }
 
 test "a cold call clobbers its unused return register in addition to the link register and caller-saved floats" uses Panic {
@@ -1525,13 +1546,10 @@ test "a cold call clobbers its unused return register in addition to the link re
   })
   assert calls.length() == 1
   let clobbers = calls[0].instruction.clobbers
-  assert clobbers.contains(machine.link_register)
-  assert clobbers.contains(registers.PhysicalRegister(0))
-  assert !clobbers.any(fn(register) {
-    register.index < machine.first_float_register && register != machine.link_register && register != registers.PhysicalRegister(0)
-  })
-  assert !clobbers.any(fn(register) { 40 <= register.index && register.index < 48 })
-  assert clobbers.length() == 26
+  assert registers.has_register(clobbers, machine.link_register)
+  assert (clobbers & conventions.general_registers) == registers.mask_of(registers.PhysicalRegister(0))
+  assert (clobbers & registers.mask_of_range(first: 40, end: 48)) == 0
+  assert (clobbers & conventions.cold.clobbered) == conventions.cold.clobbered
 }
 
 test "a cold callee saves and restores occupied general registers except its return register and saves no caller-saved floats" uses Panic {
@@ -1551,14 +1569,11 @@ test "a cold callee saves and restores occupied general registers except its ret
   let lowered = function_lowering.lower(own function)
   let program = select_program(lowered, slots, platform.Os.Macos, modern_features).expect("the program is selected")
   let stack_bytes = program.stack_bytes
-  let (problem, ..) = expect_separated(
-    own program,
-    callee_saved: registers.mask_of_registers(conventions.list_preserved_registers_of(lowered.header().function.signature)),
-  )
+  let callee_saved = conventions.cold.saved_registers(program.layout)
+  let (problem, ..) = expect_separated(own program, callee_saved)
   let allocation = registers.allocate(problem).expect("the allocation succeeds")
   let proposal = allocation.accepted()
-  let saved = rendering.list_saved_registers(problem, proposal, conventions.list_preserved_registers_of(lowered.header().function.signature),
-  )
+  let saved = registers.list_saved(problem, proposal)
   assert !saved.contains(registers.PhysicalRegister(0))
   assert saved.contains(registers.PhysicalRegister(1))
   assert saved.contains(registers.PhysicalRegister(15))
@@ -1599,7 +1614,7 @@ test "a caller preserves live general registers across a cold call without spill
   )
   let (problem: general_problem, ..) = expect_separated(
     own general_program,
-    callee_saved: registers.mask_of_registers(conventions.list_preserved_registers()),
+    callee_saved: conventions.native.preserved,
   )
   let general_proposal = registers.allocate(general_problem).expect("the general allocation succeeds").accepted()
   assert general_proposal.spill_slots == 0
@@ -1635,7 +1650,7 @@ test "a caller preserves live general registers across a cold call without spill
   )
   let (problem: float_problem, ..) = expect_separated(
     own float_program,
-    callee_saved: registers.mask_of_registers(conventions.list_preserved_registers()),
+    callee_saved: conventions.native.preserved,
   )
   let float_proposal = registers.allocate(float_problem).expect("the float allocation succeeds").accepted()
   assert float_proposal.spill_slots >= 1
@@ -1717,62 +1732,39 @@ test "a tail call from a framed function restores its frame before branching" us
   assert !words.contains(stack_frame.return_to_caller)
 }
 
-test "a tail call with more than eight integer arguments lowers to a call and return instead of trapping" uses Panic {
-  let nine_words = List.filled(word, count: 9)
-  var sample = Sample.with_signature(copy nine_words, [word], signature.Convention.Native)
-  var arguments: List[ssa.ValueId] = []
-  for _ in 0..9 {
-    mut arguments.push(mut sample.parameter(word))
-  }
-  let callee_symbol = symbol.Symbol.Item(high: 7, low: 4)
+fn select_tail_call_of(parameter_count: UInt64, argument_count: UInt64) -> machine.Program
+  uses Panic
+  requires parameter_count >= 1
+{
+  var sample = Sample.with_signature(List.filled(word, count: parameter_count), [word], signature.Convention.Native)
+  let first = mut sample.parameter(word)
+  for _ in 1..parameter_count { let _ = mut sample.parameter(word) }
   let callee = mut sample.builder.declare(
-    examples.define_function(callee_symbol, examples.describe(copy nine_words, [word])),
+    examples.define_function(
+      symbol.Symbol.Item(high: 7, low: 4), examples.describe(List.filled(word, count: argument_count), [word]),
+    ),
   )
-  let first = arguments[0]
-  let draft = (own sample).finish([first])
-  let lowered = accept(own draft)
-  let header = lowered.header()
-  let defined_values = lowered.values()
-  assert header.slots.is_empty()
-  let values = value_definitions.define_values(lowered, slots: [], checked_products: [:])
-  var supply = machine.RegisterSupply(
-    classes: defined_values.map(fn(value) {
-      match value {
-        Computed(operation) => conventions.register_class(operation.result())
-        Parameter(Scalar(type)) | Output(Scalar(type)) => conventions.register_class(type)
-        Parameter(Contents(_)) | Output(Contents(_)) => registers.RegisterClass.General
-      }
-    }),
-    rematerializable: [:],
-    demanded: [],
-    copies_static_values: false,
+  mut sample.builder.finish_block(
+    sample.entry,
+    ssa.Terminator.TailCall(
+      callee,
+      arguments: List.filled(first, count: argument_count),
+      pointees: ssa.no_pointees(),
+      contents: [sample.contents],
+      site: None,
+    ),
   )
-  let lowered_arguments = copy lowered.blocks()[0].parameters
-  let assignment = call_selection.assign_arguments(
-    fn(value) { values.scalar(value) },
-    signature.Convention.Native,
-    lowered_arguments,
-    platform.Os.Macos,
-    indirect_result: false,
-  ).expect("the assignment succeeds")
-  assert assignment.stack_bytes == 8
-  assert header.knows(callee)
-  var code: List[machine.Instruction] = []
-  let exit = call_selection.select_tail_call_as_call(
-    values,
-    mut supply,
-    mut code,
-    header,
-    callee,
-    assignment,
-    called_convention: signature.Convention.Native,
-    caller_convention: signature.Convention.Native,
-    platform.Os.Macos,
-  ).expect("the tail call lowers to a call and return")
-  assert exit is Leave(operands) && operands.length() == 1 && operands[0].register == registers.PhysicalRegister(0)
-  let emitted_words = code.flat_map(fn(instruction) { instruction.words.map(fn(word) { word.bits }) })
-  assert emitted_words.contains(machine.branch_with_link)
-  assert emitted_words != stack_frame.exhaust_stack()
+  select_sample(finish_draft(own sample.builder), platform.Os.Macos, modern_features)
+}
+
+test "a tail call whose stack arguments fit into the incoming ones is a jump" uses Panic {
+  assert select_tail_call_of(parameter_count: 9, argument_count: 9).blocks[0].exit is TailCall(..)
+}
+
+test "a tail call that needs more stack than the incoming arguments is a call and a return" uses Panic {
+  let program = select_tail_call_of(parameter_count: 1, argument_count: 9)
+  assert program.blocks[0].exit is Leave(operands) && operands.length() == 1
+  assert list_words(program.blocks[0]).contains(machine.branch_with_link)
 }
 
 test "a foreign indirect result uses x8 without shifting x0 through x7" uses Panic {
@@ -1784,24 +1776,12 @@ test "a foreign indirect result uses x8 without shifting x0 through x7" uses Pan
   )
   assert !described.parameters().is_empty() && described.parameters()[0] is Pointer
   mut described.mark_indirect_result()
-  var ids: List[ssa.ValueId] = []
-  for index: UInt64 in 0..parameters.length() {
-    mut ids.push(ssa.ValueId(index))
-  }
-  let scalar_of = fn(id: ssa.ValueId) { parameters.get(id.index) }
-  let assignment = call_selection.assign_arguments(
-    scalar_of,
-    described.convention(),
-    ids,
-    platform.Os.Macos,
-    indirect_result: call_selection.uses_indirect_result_register(described),
-  ).expect("the assignment succeeds")
-  assert assignment.stack_bytes == 0
-  assert assignment.values[0].place == conventions.ValuePlace.InRegister(machine.indirect_result_register)
-  for index: UInt64 in 0..8 {
-    assert assignment.values[index + 1].place
-      == conventions.ValuePlace.InRegister(registers.PhysicalRegister(integers.from_integer[UInt8, UInt64](index)))
-  }
+  let layout = conventions.foreign_on_macos.lay_out(described, parameters.length(), result_count: 0).expect("the arguments fit")
+  assert layout.arguments.stack_bytes == 0
+  let locations = layout.arguments.places.map(fn(place) { copy place.location })
+  assert locations.first() == Some(calls.Location.InRegister(registers.PhysicalRegister(8)))
+  assert locations[1..]
+    == conventions.native.arguments.general.map(fn(register) { calls.Location.InRegister(register) })
 }
 
 test "a native indirect result stays in x0" uses Panic {
@@ -1813,17 +1793,8 @@ test "a native indirect result stays in x0" uses Panic {
   )
   assert !described.parameters().is_empty() && described.parameters()[0] is Pointer
   mut described.mark_indirect_result()
-  let ids = [ssa.ValueId(0), ssa.ValueId(1)]
-  let scalar_of = fn(id: ssa.ValueId) { parameters.get(id.index) }
-  let assignment = call_selection.assign_arguments(
-    scalar_of,
-    described.convention(),
-    ids,
-    platform.Os.Macos,
-    indirect_result: call_selection.uses_indirect_result_register(described),
-  ).expect("the assignment succeeds")
-  assert assignment.values[0].place == conventions.ValuePlace.InRegister(registers.PhysicalRegister(0))
-  assert assignment.values[1].place == conventions.ValuePlace.InRegister(registers.PhysicalRegister(1))
+  let layout = conventions.native.lay_out(described, parameters.length(), result_count: 0).expect("the arguments fit")
+  assert layout.arguments.places.first() is Some((location: InRegister(register), ..)) && register == general(0)
 }
 
 test "a dense six-case switch emits a relative jump table with exact offsets" uses Panic {
@@ -1881,12 +1852,6 @@ test "a dense six-case switch emits a relative jump table with exact offsets" us
   assert targets.length() == 6
 }
 
-test "a switch whose span exceeds the table limit does not emit a table" uses Panic {
-  let edge = ssa.Edge(target: ssa.BlockId(0), arguments: [])
-  let cases = List.generate(switch_selection.largest_table + 1, fn(index) { ssa.SwitchCase(value: index, edge: copy edge) })
-  assert !switch_selection.is_dense(cases)
-}
-
 test "a disjoint copy ends its final vector at the last byte" uses Panic {
   let target = memory_selection.CopyPlace(base: machine.Base.Value(virtual(0)), displacement: 0)
   let source = memory_selection.CopyPlace(base: machine.Base.Value(virtual(1)), displacement: 0)
@@ -1900,7 +1865,7 @@ test "vector pairs scale signed displacements and declare both scratch registers
   let target = memory_selection.CopyPlace(base: machine.Base.Value(virtual(0)), displacement: 192)
   let source = memory_selection.CopyPlace(base: machine.Base.Value(virtual(1)), displacement: -256)
   let instruction = memory_selection.copy_inline(target, source, bytes: 64, can_overlap: false)
-  assert instruction.clobbers == [registers.PhysicalRegister(62), registers.PhysicalRegister(63)]
+  assert instruction.clobbers == registers.mask_of_range(first: 62, end: 64)
   expect_words(encode_with(instruction, [1, 0]), [0xAD78_7C3E, 0xAD06_7C1E, 0xAD79_7C3E, 0xAD07_7C1E])
 }
 
@@ -1908,7 +1873,7 @@ test "a short disjoint copy uses one scratch register at the displacement limits
   let target = memory_selection.CopyPlace(base: machine.Base.Value(virtual(0)), displacement: 253)
   let source = memory_selection.CopyPlace(base: machine.Base.Value(virtual(1)), displacement: -256)
   let instruction = memory_selection.copy_inline(target, source, bytes: 3, can_overlap: false)
-  assert instruction.clobbers == [registers.PhysicalRegister(63)]
+  assert instruction.clobbers == registers.mask_of(registers.PhysicalRegister(63))
   expect_words(encode_with(instruction, [1, 0]), [0x7C50_003F, 0x7C0F_D01F, 0x3C50_203F, 0x3C0F_F01F])
 }
 
@@ -2021,16 +1986,16 @@ test "a caller with callee clobbers keeps live values in untouched caller-saved 
   })
   assert calls.length() == 1
   let clobbers = calls[0].instruction.clobbers
-  assert clobbers.contains(machine.link_register)
-  assert !clobbers.contains(registers.PhysicalRegister(9))
-  assert !clobbers.contains(registers.PhysicalRegister(10))
+  assert registers.has_register(clobbers, machine.link_register)
+  assert !registers.has_register(clobbers, registers.PhysicalRegister(9))
+  assert !registers.has_register(clobbers, registers.PhysicalRegister(10))
   let (problem, ..) = expect_separated(
-    own program, callee_saved: registers.mask_of_registers(conventions.list_preserved_registers()),
+    own program, callee_saved: conventions.native.preserved,
   )
   let allocation = registers.allocate(problem).expect("the allocation succeeds")
   let proposal = allocation.accepted()
   assert proposal.spill_slots == 0
-  let saved = rendering.list_saved_registers(problem, proposal, conventions.list_preserved_registers())
+  let saved = registers.list_saved(problem, proposal)
   assert saved.is_empty()
 }
 
@@ -2058,7 +2023,7 @@ test "a function with an indirect call conservatively reports full caller-saved 
     modern_features,
     callee_clobbers: [:],
   )
-  let full = conventions.full_native_clobber_mask()
+  let full = conventions.native.clobbered
   assert (generated.clobbers & full) == full
 }
 
@@ -2096,7 +2061,7 @@ test "a multi-word constant live across a call under high pressure is rematerial
   let lowered = function_lowering.lower(own checked)
   let program = select_program(lowered, placement, platform.Os.Macos, modern_features).expect("the program is selected")
   let (problem, ..) = expect_separated(
-    own program, callee_saved: registers.mask_of_registers(conventions.list_preserved_registers()),
+    own program, callee_saved: conventions.native.preserved,
   )
   let allocation = registers.allocate(problem).expect("the allocation succeeds")
   assert allocation.accepted().transfers.any(fn(insertion) {
@@ -2117,7 +2082,7 @@ test "compute_clobbers and list_saved_registers include registers written by rem
   let program = select_program(lowered, placement, platform.Os.Macos, modern_features).expect("the program is selected")
   let stack_bytes = program.stack_bytes
   let (problem, code, ..) = expect_separated(
-    own program, callee_saved: registers.mask_of_registers(conventions.list_preserved_registers()),
+    own program, callee_saved: conventions.native.preserved,
   )
   let allocation = registers.allocate(problem).expect("the allocation succeeds")
   let caller_saved_target = registers.PhysicalRegister(11)
@@ -2138,11 +2103,10 @@ test "compute_clobbers and list_saved_registers include registers written by rem
     ),
   ]
   let proposal = (copy allocation.accepted()) with (transfers: own transfers)
-  let described = lowered.header().function.signature
-  let saved = rendering.list_saved_registers(problem, proposal, conventions.list_preserved_registers_of(described))
+  let saved = registers.list_saved(problem, proposal)
   assert saved.contains(callee_saved_target)
   let frame = stack_frame.plan_frame(stack_bytes, spills.plan_spills(proposal), own saved).expect("the frame fits")
-  let clobbers = assembly_module.compute_clobbers(problem, code, proposal, frame, described, callee_clobbers: [:])
+  let clobbers = assembly_module.compute_clobbers(problem, code, proposal, frame, returned: 0, callee_clobbers: [:])
   assert (clobbers & registers.mask_of(caller_saved_target)) != 0
   assert (clobbers & registers.mask_of(callee_saved_target)) == 0
 }
@@ -2151,7 +2115,7 @@ test "compute_clobbers falls back to full clobbers for non-tail unknown, importe
   let one_word = [word]
   let signature_one = examples.describe_as(signature.Convention.Native, one_word, one_word)
   let effects = ssa.MemoryEffects(reads: [], writes: [], consumes: [], creates: [])
-  let full = conventions.full_native_clobber_mask()
+  let full = conventions.native.clobbered
 
   var unknown_sample = Sample.with_signature(one_word, one_word, signature.Convention.Native)
   let unknown_arg = mut unknown_sample.parameter(word)
@@ -2624,41 +2588,19 @@ test "callee-saved SIMD registers save and restore all 128 bits without overlapp
   assert triple_frame.bytes == 48
 }
 
-test "foreign calls clobber v8 through v15 while native calls preserve them" uses Panic {
-  let native_clobbers = conventions.list_call_clobbers([])
-  let foreign_clobbers = conventions.list_foreign_call_clobbers([])
-  for index: UInt8 in 40..48 {
-    let register = registers.PhysicalRegister(index)
-    assert !native_clobbers.contains(register)
-    assert foreign_clobbers.contains(register)
-  }
+test "foreign calls clobber v8 through v15 while native calls preserve them" {
+  let upper_halves = registers.mask_of_range(first: 40, end: 48)
+  assert (conventions.native.clobbered & upper_halves) == 0
+  assert (conventions.foreign_on_linux.clobbered & upper_halves) == upper_halves
 }
 
-test "separate_block collapses a single-target jump table to Goto and deduplicates multi-target successors" uses Panic {
-  let index = registers.VirtualRegister(0)
-  let ranks: List[UInt64] = [0, 1, 2]
-  let single_block = machine.MachineBlock(
-    source: 0,
-    parameters: [],
-    code: [],
-    exit: machine.Exit.Table(index, targets: [1, 1, 1, 1]),
-  )
-  let single_separated = rendering.separate_block(own single_block, ranks, rank: 0, frequency: 1.0, rematerializable: [:])
-  assert single_separated.code.exit is Goto(target: 1)
-  assert single_separated.operands.successors.length() == 1
-  assert single_separated.operands.successors[0].block == 1
-
-  let multi_block = machine.MachineBlock(
-    source: 0,
-    parameters: [],
-    code: [],
-    exit: machine.Exit.Table(index, targets: [1, 1, 2, 1]),
-  )
-  let multi_separated = rendering.separate_block(own multi_block, ranks, rank: 0, frequency: 1.0, rematerializable: [:])
-  assert multi_separated.code.exit is Table(targets) && targets == [1, 1, 2, 1]
-  assert multi_separated.operands.successors.length() == 2
-  assert multi_separated.operands.successors[0].block == 1
-  assert multi_separated.operands.successors[1].block == 2
+test "each convention preserves or clobbers every allocatable register" {
+  let allocatable = conventions.general_registers | conventions.float_registers
+  for convention in [conventions.native, conventions.cold, conventions.foreign_on_linux, conventions.foreign_on_macos] {
+    assert (allocatable & ~convention.preserved & ~convention.clobbered) == 0
+  }
+  assert (conventions.native.preserved & conventions.native.clobbered) == 0
+  assert (conventions.cold.preserved & conventions.cold.clobbered) == 0
 }
 
 test "pair fusion handles 32-bit general and FP/SIMD S, D, and Q adjacent accesses" uses Panic {
@@ -2683,30 +2625,29 @@ test "pair fusion handles 32-bit general and FP/SIMD S, D, and Q adjacent access
   expect_words(mismatched, [0xB940_0001, 0xBD40_0402])
 }
 
+fn combine_with_complement(operator: meaning.IntegerBinary, is_exclusive_or: Bool) -> List[UInt32]
+  uses Panic
+{
+  var sample = Sample.with_signature([word, word], [word], signature.Convention.Native)
+  let left = mut sample.parameter(word)
+  let right = mut sample.parameter(word)
+  let complement = if is_exclusive_or {
+    let ones = mut sample.integer(word, bits: UInt64.maximum)
+    mut sample.combine(meaning.IntegerBinary.ExclusiveOr, scalar.Width.Bits64, right, ones)
+  } else {
+    let inversion = meaning.Unary.OnInteger(operator: meaning.IntegerUnary.Complement, width: scalar.Width.Bits64)
+    mut sample.builder.compute(ssa.Operation.Unary(operator: inversion, value: right))
+  }
+  let combined = mut sample.combine(operator, scalar.Width.Bits64, left, complement)
+  select_words(own sample.finish([combined]))
+}
+
 test "logical operations with a single-use bitwise complement lower to BIC, ORN, and EON" uses Panic {
-  var bic_sample = Sample.with_signature([word, word], [word], signature.Convention.Native)
-  let bic_left = mut bic_sample.parameter(word)
-  let bic_right = mut bic_sample.parameter(word)
-  let bic_ones = mut bic_sample.integer(word, bits: UInt64.maximum)
-  let bic_not = mut bic_sample.combine(meaning.IntegerBinary.ExclusiveOr, scalar.Width.Bits64, bic_right, bic_ones)
-  let bic = mut bic_sample.combine(meaning.IntegerBinary.And, scalar.Width.Bits64, bic_left, bic_not)
-  expect_words(select_words(own bic_sample.finish([bic])), [0x8A20_0000])
-
-  var orn_sample = Sample.with_signature([word, word], [word], signature.Convention.Native)
-  let orn_left = mut orn_sample.parameter(word)
-  let orn_right = mut orn_sample.parameter(word)
-  let orn_ones = mut orn_sample.integer(word, bits: UInt64.maximum)
-  let orn_not = mut orn_sample.combine(meaning.IntegerBinary.ExclusiveOr, scalar.Width.Bits64, orn_right, orn_ones)
-  let orn = mut orn_sample.combine(meaning.IntegerBinary.Or, scalar.Width.Bits64, orn_left, orn_not)
-  expect_words(select_words(own orn_sample.finish([orn])), [0xAA20_0000])
-
-  var eon_sample = Sample.with_signature([word, word], [word], signature.Convention.Native)
-  let eon_left = mut eon_sample.parameter(word)
-  let eon_right = mut eon_sample.parameter(word)
-  let eon_ones = mut eon_sample.integer(word, bits: UInt64.maximum)
-  let eon_not = mut eon_sample.combine(meaning.IntegerBinary.ExclusiveOr, scalar.Width.Bits64, eon_right, eon_ones)
-  let eon = mut eon_sample.combine(meaning.IntegerBinary.ExclusiveOr, scalar.Width.Bits64, eon_left, eon_not)
-  expect_words(select_words(own eon_sample.finish([eon])), [0xCA20_0000])
+  for is_exclusive_or in [false, true] {
+    expect_words(combine_with_complement(meaning.IntegerBinary.And, is_exclusive_or), [0x8A20_0000])
+    expect_words(combine_with_complement(meaning.IntegerBinary.Or, is_exclusive_or), [0xAA20_0000])
+    expect_words(combine_with_complement(meaning.IntegerBinary.ExclusiveOr, is_exclusive_or), [0xCA20_0000])
+  }
 }
 
 test "subtracting from zero lowers to NEG" uses Panic {
@@ -2808,7 +2749,7 @@ test "arm64 wires callee-saved registers into the register allocation problem" u
   let program = select_program_with_clobbers(
     function, placement, platform.Os.Macos, modern_features, callee_clobbers: [:],
   ).expect("selected")
-  let preserved_mask = registers.mask_of_registers(conventions.list_preserved_registers())
+  let preserved_mask = conventions.native.preserved
   let separation = expect_separated(own program, callee_saved: preserved_mask)
   assert separation.problem.callee_saved == preserved_mask
   for index: UInt8 in 19..29 {
@@ -2819,25 +2760,6 @@ test "arm64 wires callee-saved registers into the register allocation problem" u
   }
   assert (separation.problem.callee_saved & registers.mask_of(registers.PhysicalRegister(0))) == 0
   assert (separation.problem.callee_saved & registers.mask_of(registers.PhysicalRegister(48))) == 0
-}
-
-test "arm64 native calls return three and four words in registers without stack slots" uses Panic {
-  let type_of = fn(_: ssa.ValueId) { Some(word) }
-  let three = call_selection.assign_results(type_of, signature.Convention.Native, [ssa.ValueId(0), ssa.ValueId(1), ssa.ValueId(2)]).expect("three words")
-  assert three.stack_bytes == 0
-  assert three.values.map(fn(placed) { placed.place }) == [
-    conventions.ValuePlace.InRegister(general(0)),
-    conventions.ValuePlace.InRegister(general(1)),
-    conventions.ValuePlace.InRegister(general(2)),
-  ]
-  let four = call_selection.assign_results(type_of, signature.Convention.Native, [ssa.ValueId(0), ssa.ValueId(1), ssa.ValueId(2), ssa.ValueId(3)]).expect("four words")
-  assert four.stack_bytes == 0
-  assert four.values.map(fn(placed) { placed.place }) == [
-    conventions.ValuePlace.InRegister(general(0)),
-    conventions.ValuePlace.InRegister(general(1)),
-    conventions.ValuePlace.InRegister(general(2)),
-    conventions.ValuePlace.InRegister(general(3)),
-  ]
 }
 
 test "tail-position Free before Return([]) lowers to TailCall to BufferRoutine.Free" uses Panic {
@@ -2988,11 +2910,6 @@ test "SymbolAddress passed to a Cold call inside a loop is materialized only in 
     }
   }
   assert call_blocks == 1
-}
-
-test "the split edge that stays in a loop precedes the split edge that leaves the loop" {
-  let blocks = List.filled(machine.MachineBlock(source: 0, parameters: [], code: [], exit: machine.Exit.Stop(traps: true)), count: 3)
-  assert block_drafts.order_blocks(blocks, frequencies: [10.0, 10.0, 1.0], source_count: 1) == [0, 1, 2]
 }
 
 fn widen_imported_result(convention: signature.Convention) -> List[UInt32]
@@ -3215,7 +3132,7 @@ test "operands of adjacent stores are computed before both stores" uses Panic {
 }
 
 test "a switch on zero tests the register" uses Panic {
-  let program = select_switch([0, 100])
+  let program = select_switch([0], has_one_target: true)
   expect_words(list_words(program.blocks[0]), [])
   assert program.blocks[0].exit is Conditional(test: OnZero(is_zero: true, ..), ..)
 }
@@ -3563,11 +3480,11 @@ test "a comparison shifts its second operand and reverses if the first is shifte
 
 test "the operands of each instruction fit into the general registers beside the most that a call fixes" {
   let arguments: UInt64 = 8
-  let fixed = arguments + [machine.indirect_result_register, conventions.tail_call_register].length()
-  assert machine.most_operands + fixed <= conventions.list_general_registers().length()
+  let fixed = arguments + [registers.PhysicalRegister(8), conventions.tail_call_register].length()
+  assert machine.most_operands + fixed <= integers.count_ones(conventions.general_registers)
 }
 
 test "the operands of each instruction fit into the vector registers beside the arguments of a call" {
   let arguments: UInt64 = 8
-  assert machine.most_operands + arguments <= conventions.list_float_registers().length()
+  assert machine.most_operands + arguments <= integers.count_ones(conventions.float_registers)
 }
