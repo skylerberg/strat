@@ -258,6 +258,9 @@ test "overflow handling" {
 - A call supplies every argument in parameter order. Arguments evaluate from
   left to right. A label on an argument is optional and must name the
   parameter at its position, as in `resize(image, width: 800, 600)`.
+- An assignment evaluates the indices of its target, then its value, and then
+  selects the element that it writes. `place += value` reads `place` before it
+  evaluates `value`.
 - Clauses (`uses`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
 - Definition order in a file does not matter. Functions cannot be overloaded.
@@ -672,7 +675,7 @@ test "sum types and Option" {
 | `name` | Anything, binds `name` (bare names *always* bind variables, never constants) |
 | `200`, `true`, `"text"` | That literal |
 | `400..=499` | Inclusive integer or character range |
-| `301 \| 302` | Either pattern (both branches must bind the same names) |
+| `301 \| 302` | Either pattern (both branches must bind the same names, with the same types and modes) |
 | `Some(v)`, `Move(x, y)` | Variant, binding fields by name (`Move(x: col, ..)` renames / skips) |
 | `(x, y)` / `low, high` | Record fields by name, or tuple type fields by position (`(low: a, ..)` by name) |
 | `http.ok`, `Config.quiet` | Constant, qualified by its module or type |
