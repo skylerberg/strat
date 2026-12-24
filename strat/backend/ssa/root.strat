@@ -719,7 +719,8 @@ fn check_terminator(
       require_types(draft.values, values, types)?
       check_outgoing_contents(draft, initial, contents, survivors.returned, listed, returns: true)?
     }
-    TailCall(callee, arguments, pointees, contents: listed) => {
+    TailCall(callee, arguments, pointees, contents: listed, site) => {
+      if !draft.header.knows_site(site) { return Err(Violation.UnknownDeclaration(contents.user)) }
       if callee is Address(address, ..) {
         require_type(draft.values, address, scalar.Scalar.Pointer)?
       }
@@ -1099,31 +1100,6 @@ fn store_value(table: mut List[Option[ValueId]], value: ValueId, replacement: Va
   cost allocations == 0
 {
   table[value.index] = Some(replacement)
-}
-
-fn is_marked(marks: List[Bool], value: ValueId) -> Bool
-  ensures result == (value.index < marks.length() && marks[value.index])
-  cost time O(1)
-  cost allocations == 0
-{
-  value.index < marks.length() && marks[value.index]
-}
-
-fn mark_value(marks: mut List[Bool], value: ValueId) -> Bool
-  ensures marks.length() == old(marks).length()
-  ensures value.index < marks.length() ==> marks[value.index]
-  ensures result == (value.index < marks.length() && !old(marks)[value.index])
-  ensures !result ==> identical(marks.model(), old(marks).model())
-  ensures forall i in 0..marks.length() => i == value.index || marks[i] == old(marks)[i]
-  cost time O(1)
-  cost allocations == 0
-{
-  if value.index < marks.length() && !marks[value.index] {
-    marks[value.index] = true
-    true
-  } else {
-    false
-  }
 }
 
 theorem count_flags_after_flip(
@@ -1607,6 +1583,12 @@ public fn compact(code: own Code) -> Code
   ensures keep_steps(before: old(code).blocks, after: result.blocks, retained: list_reachable_blocks(old(code).blocks))
 {
   substitute(own code, Renaming.empty())
+}
+
+public fn Draft.compact(own self) -> Draft {
+  let (header, regions, values, blocks) = own self
+  let retained = compact(Code(own values, own blocks))
+  Draft(own header, own regions, values: own retained.values, blocks: own retained.blocks)
 }
 
 public fn remove_unreachable_blocks(code: own Code) -> Code
@@ -2421,7 +2403,13 @@ public type Terminator =
   | Branch(condition: ValueId, yes: Edge, no: Edge)
   | Switch(value: ValueId, cases: List[SwitchCase], otherwise: Edge)
   | Return(values: List[ValueId], contents: List[ValueId])
-  | indirect TailCall(callee: Callee, arguments: List[ValueId], pointees: Pointees, contents: List[ValueId])
+  | indirect TailCall(
+    callee: Callee,
+    arguments: List[ValueId],
+    pointees: Pointees,
+    contents: List[ValueId],
+    site: Option[SiteId],
+  )
   | Unreachable(contents: List[ValueId])
 
 public type Block(parameters: List[ValueId], steps: List[Step], terminator: Terminator)
@@ -5997,8 +5985,8 @@ fn remap_terminator(
       Terminator.Switch(value, cases: own remapped_cases, otherwise: remap_edge(own otherwise, remap))
     }
     Return(values, contents) => Terminator.Return(own values, own contents)
-    TailCall(callee, arguments, pointees, contents) =>
-      Terminator.TailCall(callee, own arguments, own pointees, own contents)
+    TailCall(callee, arguments, pointees, contents, site) =>
+      Terminator.TailCall(callee, own arguments, own pointees, own contents, site)
     Unreachable(contents) => Terminator.Unreachable(own contents)
   }
 }
@@ -8153,6 +8141,7 @@ fn print_vector_binary(operator: meaning.VectorBinary) -> String {
   match operator {
     Add => "add"
     Subtract => "subtract"
+    MultiplyFloat64 => "multiply"
     And => "and"
     Or => "or"
     ExclusiveOr => "exclusive_or"
@@ -9149,11 +9138,12 @@ fn Renumbering.terminator(self, terminator: Terminator, proof header: Header, pr
       Terminator.Switch(value: self.value(value), cases: own renumbered, otherwise: self.edge(otherwise))
     }
     Return(values, contents) => Terminator.Return(values: self.values(values), contents: self.values(contents))
-    TailCall(callee, arguments, pointees, contents) => Terminator.TailCall(
+    TailCall(callee, arguments, pointees, contents, site) => Terminator.TailCall(
       callee: self.callee(callee),
       arguments: self.values(arguments),
       pointees: copy pointees,
       contents: self.values(contents),
+      site,
     )
     Unreachable(contents) => Terminator.Unreachable(self.values(contents))
   }
@@ -9470,23 +9460,6 @@ fn SlotSet.insert(mut self, slot: SlotId)
 
 type SlotReach(value: UInt64, slot: SlotId)
 
-public fn find_slot_addresses(draft: Draft) -> Map[ValueId, Set[SlotId]]
-  requires forall i in 0..draft.blocks.length() => block_is_declared(draft.header, draft.blocks[i])
-{
-  let table = find_slot_address_table(draft)
-  var addresses: Map[ValueId, Set[SlotId]] = [:]
-  for index, slots in table.enumerate() {
-    if !slots.is_empty() {
-      var reached: Set[SlotId] = Set.with_capacity(slots.length())
-      for slot in slots {
-        mut reached.insert(slot)
-      }
-      mut addresses.insert(ValueId(index), own reached)
-    }
-  }
-  addresses
-}
-
 public transparent proof fn value_reaches_slot(slot_addresses: List[List[SlotId]], value: ValueId) -> Bool {
   value.index < slot_addresses.length() && !slot_addresses[value.index].is_empty()
 }
@@ -9767,6 +9740,8 @@ fn check_call_access_covered(
   Ok(Unit)
 }
 
+let no_referents: List[Referent] = []
+
 fn list_regions_by_slot(draft: Draft) -> List[List[RegionId]] {
   var by_slot: List[List[RegionId]] = List.filled([], count: draft.header.slots.length())
   for index, region in draft.regions.enumerate() {
@@ -9842,7 +9817,11 @@ fn check_step_slot_accesses(
           let argument = arguments[index]
           if value_reaches_slot_in_table(slot_addresses, argument) && has_effect_within_parameter(described, index) {
             check_call_access_covered(draft, region_slots, slot_addresses, address: argument, effects, user)?
-            if pointees.arguments.get(index) is Some(referents) && slot_addresses.get(argument.index) is Some(slots) {
+            if slot_addresses.get(argument.index) is Some(slots) {
+              let referents = match pointees.arguments.get(index) {
+                Some(listed) => listed
+                None => no_referents
+              }
               check_referents_cover_slots(draft, regions_by_slot, slots, referents, user)?
             }
           }
