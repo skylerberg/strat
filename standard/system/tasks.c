@@ -33,13 +33,19 @@ struct storage {
   uint64_t length, capacity;
 };
 
+struct links {
+  uint64_t next, incoming;
+};
+
 struct task {
-  uint64_t fiber, group, next, cancellable, sibling, thread, blocking, timer_position, state;
+  uint64_t fiber, group, next, cancellable, thread, blocking, timer_position, state, parked_slot, awaited_key;
+  struct links siblings, waiters;
 };
 
 struct group {
   pthread_mutex_t lock;
-  uint64_t cancelled, ended, parent, tasks, children, next, joiner, interrupted, stopped;
+  uint64_t cancelled, ended, parent, tasks, children, joiner, stopped;
+  struct links siblings, interrupted;
 };
 
 struct caller {
@@ -48,8 +54,7 @@ struct caller {
 
 struct wait_slot {
   pthread_mutex_t lock;
-  uint64_t wakes;
-  struct storage parked;
+  uint64_t wakes, first, last, prepared;
 };
 
 static pthread_mutex_t pool_mutex = PTHREAD_MUTEX_INITIALIZER, monitor_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -61,7 +66,8 @@ static uint64_t started_monitor, asleep = 1, callers, clock_tick = 1;
 static uint64_t interrupted_groups, pending_interrupt, started_poller, started_signals, handled_signals;
 static uint64_t pending_signals;
 static struct storage timer_heap;
-static struct wait_slot wait_slots[WAIT_SLOTS] = { [0 ... WAIT_SLOTS - 1] = { .lock = PTHREAD_MUTEX_INITIALIZER } };
+static pthread_mutex_t wait_slots_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct wait_slot wait_slots[WAIT_SLOTS];
 static pthread_once_t caller_once = PTHREAD_ONCE_INIT;
 static pthread_key_t caller_key;
 static sigset_t signal_set;
@@ -109,29 +115,48 @@ GLOBAL(signals_pending, pending_signals)
 FIELD(task_group, task, group)
 FIELD(task_next, task, next)
 FIELD(task_cancellable, task, cancellable)
-FIELD(task_sibling, task, sibling)
 FIELD(task_thread, task, thread)
 FIELD(task_blocking, task, blocking)
 FIELD(task_timer_position, task, timer_position)
 FIELD(task_state, task, state)
+FIELD(task_parked_slot, task, parked_slot)
+FIELD(task_awaited_key, task, awaited_key)
+FIELD(task_siblings, task, siblings)
+FIELD(task_waiters, task, waiters)
 FIELD(group_lock, group, lock)
 FIELD(group_cancelled, group, cancelled)
 FIELD(group_ended, group, ended)
 FIELD(group_parent, group, parent)
 FIELD(group_tasks, group, tasks)
 FIELD(group_children, group, children)
-FIELD(group_next, group, next)
 FIELD(group_joiner, group, joiner)
-FIELD(group_interrupted, group, interrupted)
 FIELD(group_stopped, group, stopped)
+FIELD(group_siblings, group, siblings)
+FIELD(group_interrupted, group, interrupted)
+FIELD(link_next, links, next)
+FIELD(link_incoming, links, incoming)
 FIELD(caller_since, caller, since)
 FIELD(caller_next, caller, next)
 FIELD(caller_listed, caller, listed)
 FIELD(wait_slot_lock, wait_slot, lock)
 FIELD(wait_slot_wakes, wait_slot, wakes)
-FIELD(wait_slot_parked, wait_slot, parked)
+FIELD(wait_slot_first, wait_slot, first)
+FIELD(wait_slot_last, wait_slot, last)
 
-uint64_t select_wait_slot(uint64_t hash) { return (uint64_t)(uintptr_t)&wait_slots[hash % WAIT_SLOTS]; }
+static void prepare_wait_slot(struct wait_slot *slot) {
+  if (pthread_mutex_lock(&wait_slots_mutex) != 0) abort();
+  if (!slot->prepared) {
+    if (pthread_mutex_init(&slot->lock, NULL) != 0) abort();
+    __atomic_store_n(&slot->prepared, 1, __ATOMIC_RELEASE);
+  }
+  if (pthread_mutex_unlock(&wait_slots_mutex) != 0) abort();
+}
+
+uint64_t select_wait_slot(uint64_t hash) {
+  struct wait_slot *slot = &wait_slots[hash % WAIT_SLOTS];
+  if (!__atomic_load_n(&slot->prepared, __ATOMIC_ACQUIRE)) prepare_wait_slot(slot);
+  return (uint64_t)(uintptr_t)slot;
+}
 
 static void create_caller_key(void) {
   if (pthread_key_create(&caller_key, free) != 0) abort();
