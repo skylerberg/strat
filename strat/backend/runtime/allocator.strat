@@ -65,10 +65,6 @@ let depot_fresh_end: UInt64 = 96
 
 let depot_size: UInt64 = 128
 
-let retained_chains: UInt64 = 128
-
-let retained_chains_share_shift: UInt64 = 6
-
 let heap_run_classes: UInt64 = 64
 
 internal let heap_dirty_granules: UInt64 = 72
@@ -79,7 +75,9 @@ let heap_newest_chunk: UInt64 = 88
 
 let heap_runs: UInt64 = 96
 
-let heap_size: UInt64 = 416
+internal let heap_chain_granules: UInt64 = 416
+
+let heap_size: UInt64 = 424
 
 let class_bytes: UInt64 = 0
 
@@ -89,7 +87,9 @@ let class_span_granules: UInt64 = 16
 
 let class_span_blocks: UInt64 = 24
 
-let class_size: UInt64 = 32
+let class_chain_granules: UInt64 = 32
+
+let class_size: UInt64 = 40
 
 type BlockSize(bytes: UInt64)
   invariant 16 <= bytes && bytes <= 32768
@@ -115,7 +115,9 @@ internal fn list_block_class_words() -> List[UInt64] {
   var words: List[UInt64] = []
   for size in block_sizes {
     let granules: UInt64 = if size.bytes <= 8192 { 4 } else { 16 }
-    mut words.append([size.bytes, size.batch(), granules, granules * granule_bytes / size.bytes])
+    let batch = size.batch()
+    let chain_granules = (batch * size.bytes + granule_bytes - 1) / granule_bytes
+    mut words.append([size.bytes, batch, granules, granules * granule_bytes / size.bytes, chain_granules])
   }
   own words
 }
@@ -632,17 +634,17 @@ internal fn lower_run_free(body: mut runtime.Body) {
   let merged = merge_neighbor(mut body, with_before, Side.After)
   insert_run(mut body, merged.entry, merged.granules, merged.dirty)
   let dirty = mut body.load_field(word, heap, heap_dirty_granules)
-  let limit = find_retained(mut body, retained_granules, retained_share_shift)
-  let is_excessive = mut body.is_less(limit, dirty)
+  let is_excessive = exceeds_retained(mut body, dirty)
   when(mut body, is_excessive, fn(purging) { run(mut purging, routines.Routine.PurgeHeap, []) })
   unlock(mut body, heap)
   mut body.return_values([])
 }
 
-fn find_retained(body: mut runtime.Body, least: UInt64, share_shift: UInt64) -> ssa.ValueId {
+fn exceeds_retained(body: mut runtime.Body, granules: ssa.ValueId) -> ssa.ValueId {
   let heap = mut body.static_address(routines.StaticObject.RunHeap)
   let mapped = mut body.load_field(word, heap, heap_mapped_granules)
-  increase(mut body, shift_right(mut body, mapped, share_shift), least)
+  let share = shift_right(mut body, mapped, retained_share_shift)
+  mut body.is_less(increase(mut body, share, retained_granules), granules)
 }
 
 fn free_run(body: mut runtime.Body, address: ssa.ValueId, granules: ssa.ValueId) {
@@ -769,6 +771,8 @@ internal fn lower_chain_acquisition(body: mut runtime.Body) {
   let count = mut body.load_field(word, depot, depot_chain_count)
   mut body.store_field(depot, depot_chain_count, value: decrease(mut body, count, 1))
   unlock(mut body, depot)
+  let granules = load_class_word(mut body, class, class_chain_granules)
+  let _ = change_chain_granules(mut body, subtract(mut body, left: mut body.word(0), right: granules))
   let from_depot = body.leave([chain, batch])
 
   mut body.enter(chains.yes)
@@ -949,51 +953,120 @@ internal fn lower_slow_free(body: mut runtime.Body) {
   return_pushed(mut body, bin, block, room: mut body.load(word, bin.room))
 }
 
+fn change_chain_granules(body: mut runtime.Body, difference: ssa.ValueId) -> ssa.ValueId {
+  let heap = mut body.static_address(routines.StaticObject.RunHeap)
+  let retained = mut body.field(heap, heap_chain_granules)
+  let previous = mut body.update(ssa.AtomicOperator.Add, address: retained, value: difference)
+  add(mut body, left: previous, right: difference)
+}
+
 internal fn lower_chain_storage(body: mut runtime.Body) {
   let class = mut body.parameter()
   let chain = mut body.parameter()
+  let granules = load_class_word(mut body, class, class_chain_granules)
+  let retained = change_chain_granules(mut body, granules)
   let depot = locate_depot(mut body, class)
   lock(mut body, depot)
-  let count = mut body.load_field(word, depot, depot_chain_count)
-  let limit = find_retained(mut body, retained_chains, retained_chains_share_shift)
-  let rooms = mut body.branch(mut body.is_less(count, limit))
-  mut body.enter(rooms.yes)
   let first = mut body.load_field(pointer, depot, depot_chains)
   mut body.store_field(chain, next_chain, value: first)
   mut body.store_field(depot, depot_chains, value: chain)
+  let count = mut body.load_field(word, depot, depot_chain_count)
   mut body.store_field(depot, depot_chain_count, value: increase(mut body, count, 1))
-  let stored = body.leave([])
-  mut body.enter(rooms.no)
-  disperse_chain(mut body, class, depot, chain)
-  let dispersed = body.leave([])
-  mut body.join([own stored, own dispersed])
   unlock(mut body, depot)
+  let is_excessive = exceeds_retained(mut body, retained)
+  when(mut body, is_excessive, fn(trimming) { run(mut trimming, routines.Routine.TrimDepots, []) })
   mut body.return_values([])
 }
 
-fn disperse_chain(body: mut runtime.Body, class: ssa.ValueId, depot: ssa.ValueId, chain: ssa.ValueId) {
+internal fn lower_depot_trim(body: mut runtime.Body) {
+  for_each_class(mut body, fn(trimming, class) {
+    let depot = locate_depot(mut trimming, class)
+    lock(mut trimming, depot)
+    let first = mut trimming.load_field(pointer, depot, depot_chains)
+    let count = mut trimming.load_field(word, depot, depot_chain_count)
+    mut trimming.store_field(depot, depot_chains, value: mut trimming.null())
+    mut trimming.store_field(depot, depot_chain_count, value: mut trimming.word(0))
+    unlock(mut trimming, depot)
+    let chain_granules = load_class_word(mut trimming, class, class_chain_granules)
+    let granules = mut trimming.binary(meaning.IntegerBinary.Multiply, left: count, right: chain_granules)
+    let _ = change_chain_granules(mut trimming, subtract(mut trimming, left: mut trimming.word(0), right: granules))
+    let walk = mut trimming.writer.start_loop([first], [pointer])
+    let chain = walk.parameters[0]
+    let steps = mut trimming.branch(mut trimming.is_null(chain))
+    mut trimming.enter(steps.no)
+    let next = mut trimming.load_field(pointer, chain, next_chain)
+    disperse_chain(mut trimming, class, chain)
+    mut trimming.writer.repeat(walk.loop, [next])
+    mut trimming.enter(steps.yes)
+  })
+  mut body.return_values([])
+}
+
+fn load_owner(body: mut runtime.Body, block: ssa.ValueId) -> ssa.ValueId {
+  mut body.load_field(pointer, find_entry(mut body, block), entry_owner)
+}
+
+type SpanBlocks(span: ssa.ValueId, chain: Chain, last: ssa.ValueId, rest: ssa.ValueId)
+
+fn split_span_blocks(body: mut runtime.Body, head: ssa.ValueId) -> SpanBlocks {
+  let span = load_owner(mut body, head)
+  let walk = mut body.writer.start_loop([head, mut body.word(1)], [pointer, word])
+  let last = walk.parameters[0]
+  let length = walk.parameters[1]
+  let next = mut body.load_field(pointer, last, next_block)
+  let ends = mut body.branch(mut body.is_null(next))
+  mut body.enter(ends.yes)
+  let at_end = body.leave([])
+  mut body.enter(ends.no)
+  let owner = load_owner(mut body, next)
+  let is_same = is_equal(mut body, left: mut body.to_word(owner), right: mut body.to_word(span))
+  let owners = mut body.branch(is_same)
+  mut body.enter(owners.yes)
+  mut body.writer.repeat(walk.loop, [next, increase(mut body, length, 1)])
+  mut body.enter(owners.no)
+  let at_other_span = body.leave([])
+  mut body.join([own at_end, own at_other_span])
+  SpanBlocks(span, chain: Chain(head, length), last, rest: next)
+}
+
+fn return_to_span(body: mut runtime.Body, class: ssa.ValueId, returned: SpanBlocks) {
+  let depot = locate_depot(mut body, class)
   let spans = mut body.field(depot, depot_spans)
-  let granules = load_class_word(mut body, class, class_span_granules)
-  let walk = mut body.writer.start_loop([chain], [pointer])
-  let block = walk.parameters[0]
-  let steps = mut body.branch(mut body.is_null(block))
-  mut body.enter(steps.no)
-  let next = mut body.load_field(pointer, block, next_block)
-  let span = mut body.load_field(pointer, find_entry(mut body, block), entry_owner)
+  let span = returned.span
+  lock(mut body, depot)
   let freed = mut body.load_field(pointer, span, entry_free_blocks)
-  mut body.store_field(block, next_block, value: freed)
-  mut body.store_field(span, entry_free_blocks, value: block)
+  mut body.store_field(returned.last, next_block, value: freed)
+  mut body.store_field(span, entry_free_blocks, value: returned.chain.head)
   let was_exhausted = mut body.is_null(freed)
   when(mut body, was_exhausted, fn(linking) { link_entry(mut linking, spans, span) })
-  let used = decrease(mut body, load_count(mut body, span, entry_used_blocks), 1)
-  store_count(mut body, span, entry_used_blocks, count: used)
-  let is_unused = is_zero(mut body, used)
+  let used = load_count(mut body, span, entry_used_blocks)
+  let still_used = subtract(mut body, left: used, right: returned.chain.length)
+  store_count(mut body, span, entry_used_blocks, count: still_used)
+  let is_unused = is_zero(mut body, still_used)
+  when(mut body, is_unused, fn(unlinking) { unlink_entry(mut unlinking, spans, span) })
+  unlock(mut body, depot)
   when(mut body, is_unused, fn(releasing) {
-    unlink_entry(mut releasing, spans, span)
+    let granules = load_class_word(mut releasing, class, class_span_granules)
     free_run(mut releasing, find_run(mut releasing, span), granules)
   })
-  mut body.writer.repeat(walk.loop, [next])
+}
+
+internal fn lower_chain_dispersal(body: mut runtime.Body) {
+  let class = mut body.parameter()
+  let chain = mut body.parameter()
+  let walk = mut body.writer.start_loop([chain], [pointer])
+  let head = walk.parameters[0]
+  let steps = mut body.branch(mut body.is_null(head))
   mut body.enter(steps.yes)
+  mut body.return_values([])
+  mut body.enter(steps.no)
+  let returned = split_span_blocks(mut body, head)
+  return_to_span(mut body, class, returned)
+  mut body.writer.repeat(walk.loop, [returned.rest])
+}
+
+fn disperse_chain(body: mut runtime.Body, class: ssa.ValueId, chain: ssa.ValueId) {
+  run(mut body, routines.Routine.DisperseChain, [class, chain])
 }
 
 fn for_each_class(body: mut runtime.Body, write: fn(mut runtime.Body, ssa.ValueId)) {
@@ -1025,10 +1098,7 @@ internal fn drain_bins(body: mut runtime.Body, thread: ssa.ValueId) {
     let bin = locate_bin(mut draining, thread, class)
     let partial = mut draining.load(pointer, bin.head)
     empty_bin(mut draining, bin, room: mut draining.word(0))
-    let depot = locate_depot(mut draining, class)
-    lock(mut draining, depot)
-    disperse_chain(mut draining, class, depot, partial)
-    unlock(mut draining, depot)
+    disperse_chain(mut draining, class, chain: partial)
   })
 }
 
