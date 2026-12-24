@@ -324,6 +324,18 @@ removes the directory of a link that was interrupted. The `thinlto` directory
 holds the linker's ThinLTO cache, which the linker prunes by the policy that
 `link_flags` passes it.
 
+## Solver statistics
+
+`STRAT_SOLVER_STATS=<path>` makes a command that proves write a census of the
+queries that reached the solver. The file holds tab-separated rows, one for
+each combination of query kind, budget, outcome, and theory fragments. A row
+sums the sizes of its queries and the time spent on them. `repeated` counts
+queries whose rendered text occurred earlier in the run. `render_us` is the
+time of one rendering to SMT-LIB, measured apart from `solve_us`.
+
+A query reaches the solver only when its definition has no stored proof, so set
+`STRAT_DATABASE` to an empty directory to measure a whole package.
+
 ## God objects
 
 God objects like `Context`, `State`, or `Environment` destroy encapsulation by
