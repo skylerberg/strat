@@ -1386,6 +1386,49 @@ fn charge_delegated_time(
   )
 }
 
+internal fn charge_direct_call_allocations(
+  symbols: mut symbols_module.SymbolTable,
+  path: mut path_module.Path,
+  model: lowering.ProgramModel,
+  frame: verify.BodyFrame,
+  resolved: callees.ResolvedCallee,
+  transition: contracts_module.CallTransition,
+)
+  uses Panic, RunForever
+{
+  if !path.is_live() || !path.tracks_costs {
+    return
+  }
+  let called = resolved.primary.declared.declaration
+  if called is Function(kind: Foreign(binding: (form: Constant, ..)), ..) {
+    return
+  }
+  let metric_resource = store_module.Charge.Metric(language.Metric.Allocations)
+  let is_recursive = model.recursion.cyclic_groups.same_component(frame.scope.home, resolved.id)
+  match select_and_denote_contract_cost(
+    mut symbols,
+    mut path,
+    model,
+    resolved.contracts(),
+    transition,
+    fn(_, resource) { resource is Metric(Allocations) },
+    prefer_amortized: false,
+  ) {
+    Some((relation, bound_term, _)) => charge_bound_kind(
+      mut symbols,
+      mut path,
+      model,
+      resource: metric_resource,
+      relation,
+      bound_term: bound_term,
+      is_recursive: is_recursive,
+      summary: CostSummary.Call,
+      potential_credit: logic.zero_term(),
+    )
+    None => charge_resource(mut symbols, mut path, resource: metric_resource, amount: None)
+  }
+}
+
 internal fn charge_direct_call(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
@@ -1395,6 +1438,7 @@ internal fn charge_direct_call(
   transition: contracts_module.CallTransition,
   potential_change: logic.Term,
   passes_recursive_lambda: Bool,
+  allocations_charged: Bool,
 )
   uses Panic, RunForever
 {
@@ -1423,6 +1467,9 @@ internal fn charge_direct_call(
   }
   let is_recursive = model.recursion.cyclic_groups.same_component(scope.home, resolved.id)
   for metric in language.Metric.all() {
+    if allocations_charged && metric is Allocations {
+      continue
+    }
     let metric_resource = store_module.Charge.Metric(metric)
     if passes_recursive_lambda && metric is Time {
       charge_resource(mut symbols, mut path, resource: metric_resource, amount: None)
@@ -3014,6 +3061,149 @@ fn convert_type_resource(resource: types.CostResource) -> store_module.Charge
     Capability(capability) => store_module.Charge.Calls(target: store_module.Counter.Capability(capability))
     Operation(method_id) =>
       store_module.Charge.Calls(target: store_module.Counter.Operation(method_id))
+  }
+}
+
+fn is_zero_allocation_cost(cost: core.Cost) -> Bool {
+  !cost.expected && !cost.amortized
+    && cost.resource is Metric(Allocations)
+    && cost.bound is AtMost(value) | Exactly(value)
+    && value.kind is Integer(limit) && limit.is_zero()
+}
+
+fn is_zero_allocation_summary(cost: types.CostSummary) -> Bool {
+  !cost.amortized
+    && cost.resource is Metric(Allocations)
+    && cost.bound is AtMost(limit) | Exactly(limit) && limit.is_zero()
+}
+
+internal fn has_zero_allocation_bound(returns: verify.ReturnTarget) -> Bool {
+  match returns {
+    NoReturn => false
+    FunctionReturn(costs, inherited, ..) =>
+      costs.any(is_zero_allocation_cost)
+        || (inherited is Some(parent) && parent.contract.declared.contract.costs.any(is_zero_allocation_cost))
+    LambdaReturn(promise, function_type, ..) =>
+      function_type.costs.any(is_zero_allocation_summary)
+        || (promise is Some(bound) && bound.costs().expressions.any(is_zero_allocation_cost))
+  }
+}
+
+fn check_zero_allocation_clauses(
+  symbols: mut symbols_module.SymbolTable,
+  path: mut path_module.Path,
+  model: lowering.ProgramModel,
+  allowed: analysis.AllowedCapabilities,
+  scope: analysis.TypeScope,
+  costs: List[core.Cost],
+  kind: CostCheckKind,
+  entry_ledger: store_module.CostLedger,
+  current_ledger: store_module.CostLedger,
+)
+  uses Panic, RunForever
+{
+  let resource = store_module.Charge.Metric(language.Metric.Allocations)
+  for cost in costs {
+    if !is_zero_allocation_cost(cost) {
+      continue
+    }
+    let relation = relate_bound(cost.bound)
+    let spent = logic.subtract(
+      mut symbols.arena,
+      left: read_ledger_spent(model.core_definitions, mut symbols.arena, current_ledger, resource, relation),
+      right: read_ledger_spent(model.core_definitions, mut symbols.arena, entry_ledger, resource, relation),
+    )
+    let goal = build_cost_comparison_goal(
+      mut symbols.arena,
+      relation,
+      spent,
+      bound_term: logic.zero_term(),
+      potential_before: logic.zero_term(),
+      potential_after: logic.zero_term(),
+      allows_base: true,
+    )
+    let (location, obligation) = build_cost_obligation(model.core_definitions, scope, cost, kind)
+    mut path.assert_check(
+      allowed,
+      check: ir.Check(location, obligation: own obligation, goal: goal, kind: ir.CheckKind.Refutable),
+    )
+  }
+}
+
+internal fn check_zero_allocations_at_site(
+  symbols: mut symbols_module.SymbolTable,
+  path: mut path_module.Path,
+  model: lowering.ProgramModel,
+  allowed: analysis.AllowedCapabilities,
+  frame: verify.BodyFrame,
+  returns: verify.ReturnTarget,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  if !path.is_live() || !path.tracks_costs {
+    return
+  }
+  let current_ledger = match path.view_store() {
+    Some(store) => copy store.ledger
+    None => return
+  }
+  match returns {
+    NoReturn => {}
+    FunctionReturn(costs, entry_ledger, inherited, ..) => {
+      check_zero_allocation_clauses(
+        mut symbols, mut path, model, allowed, frame.scope, costs,
+        kind: CostCheckKind.ReturnCost, entry_ledger, current_ledger,
+      )
+      if inherited is Some(parent) {
+        check_zero_allocation_clauses(
+          mut symbols, mut path, model, allowed, parent.contract.scope, parent.contract.declared.contract.costs,
+          kind: CostCheckKind.ReturnCost, entry_ledger, current_ledger,
+        )
+      }
+    }
+    LambdaReturn(promise, function_type, ..) => {
+      let location = verification.locate(frame.scope.source, origin)
+      if promise is Some(bound) {
+        check_zero_allocation_clauses(
+          mut symbols, mut path, model, allowed, bound.costs().frame.scope, bound.costs().expressions,
+          kind: CostCheckKind.CallbackCost(location), entry_ledger: store_module.CostLedger.empty(), current_ledger,
+        )
+      }
+      let resource = store_module.Charge.Metric(language.Metric.Allocations)
+      for cost in function_type.costs {
+        if !is_zero_allocation_summary(cost) {
+          continue
+        }
+        let (relation, counting) = match cost.bound {
+          AtMost(_) => (CostBoundRelation.AtMostBound, verification.Counting.UpperBound)
+          Exactly(_) => (CostBoundRelation.ExactBound, verification.Counting.Exact)
+          OrderOf => continue
+        }
+        let spent = read_ledger_spent(model.core_definitions, mut symbols.arena, current_ledger, resource, relation)
+        let goal = build_cost_comparison_goal(
+          mut symbols.arena,
+          relation,
+          spent,
+          bound_term: logic.zero_term(),
+          potential_before: logic.zero_term(),
+          potential_after: logic.zero_term(),
+          allows_base: true,
+        )
+        mut path.assert_check(
+          allowed,
+          ir.Check(
+            location,
+            obligation: verification.Obligation.LambdaCost(
+              counting,
+              type_value: types.Type.Function(signature: copy function_type),
+            ),
+            goal: goal,
+            kind: ir.CheckKind.Refutable,
+          ),
+        )
+      }
+    }
   }
 }
 

@@ -36,12 +36,11 @@ The last column is the kind of the stored edge, if the database stores one.
 | Inference | References | The typed definition and its evidence refer to these declarations. | `Signature`, `Body` |
 | Inference | Body lookups | A `provide` expression depends on each selected implementation. Monitor checks depend on the capability and its methods. | `Body` |
 | Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. | `Evaluation` |
-| Proof analysis | References and non-aborting calls | These direct graph edges support recursion, evaluation, cost and abort analysis. | `Reference`, `NonAbortingCall` |
+| Proof analysis | References | These direct graph edges support recursion, evaluation and cost analysis. | `Reference` |
 | Proof | Contracts | The proof relies on these specifications. | `ProofContract` |
 | Proof | Bodies | The proof needs bodies such as constants, recursive peers and method bodies. | `ProofBody` |
 | Proof | Evaluation roots | A change to a reachable executable body can change an evaluated result. | `ProofEvaluation` |
 | Proof | Cost roots | A change to a reachable cost input can change the bound. | `ProofCost` |
-| Proof | Non-aborting roots | A change to reachable run sites can invalidate a non-abortion assumption. | `ProofNonAbortion` |
 
 The pipeline computes bindings from resolved targets and source positions.
 The database stores the binding edges. Resolved names, brackets and holes

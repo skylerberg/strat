@@ -2,6 +2,7 @@ use core
 use core.identity
 use core.types
 use core.walk
+use standard_library.intrinsic
 use standard_library.well_known
 use support.diagnostic
 use support.language
@@ -287,8 +288,68 @@ internal fn permits(required: types.FunctionType, supplied: types.FunctionType) 
 type Availability(
   types: view Map[identity.DefinitionId.Type, core.Definition.Type],
   implementations: view Map[identity.DefinitionId.Implementation, core.Definition.Implementation],
+  program: Option[view core.Program],
+  callees: Option[view type_checker.Callees],
   loaded: view core.Program,
 )
+
+fn is_zero_allocation_cost(cost: core.Cost) -> Bool {
+  !cost.expected && !cost.amortized
+    && cost.resource is Metric(Allocations)
+    && cost.bound is AtMost(value) | Exactly(value)
+    && value.kind is Integer(limit) && limit.is_zero()
+}
+
+fn definition_may_allocate(program: core.Program, target: core.CallableId) -> Option[Bool] {
+  match target {
+    Theorem(_) => Some(false)
+    Function(_) => {
+      let Some(entry) = program.functions.get(target) else { return None }
+      if entry.body is Written(phase: Proof, ..) | TransparentProof(_) { return Some(false) }
+      if entry.kind is Foreign(binding: (form: Constant, ..)) { return Some(false) }
+      Some(!entry.contract.costs.any(is_zero_allocation_cost))
+    }
+    ImplementationMethod(_) => {
+      let Some(entry) = program.implementation_methods.get(target) else { return None }
+      if entry.body is Written(phase: Proof, ..) | TransparentProof(_) { return Some(false) }
+      Some(!entry.contract.costs.any(is_zero_allocation_cost))
+    }
+    Helper(_) => {
+      let Some(entry) = program.helpers.get(target) else { return None }
+      if entry.body is Written(phase: Proof, ..) | TransparentProof(_) { return Some(false) }
+      Some(!entry.contract.costs.any(is_zero_allocation_cost))
+    }
+  }
+}
+
+fn callee_may_allocate(declarations: Availability, target: core.CallableId) -> Bool
+  uses Panic
+{
+  if target is Theorem(_) { return false }
+  if target is Function(_) && identity.find_intrinsic_operation(target.stable_key()) is Some(operation) {
+    if operation is Structural(_) { return false }
+    return !(intrinsic.classify_cost(operation).allocations is NoAllocations)
+  }
+  if declarations.program is Some(program) {
+    if definition_may_allocate(program, target) is Some(result) { return result }
+  }
+  if declarations.callees is Some(callees) {
+    if callees.pending_may_allocate(target) is Some(result) { return result }
+  }
+  match definition_may_allocate(declarations.loaded, target) {
+    Some(result) => result
+    None => true
+  }
+}
+
+fn function_type_may_allocate(signature: types.FunctionType) -> Bool {
+  if signature.result.contains_proof_type() || signature.parameters.any(fn(input) { input.type.contains_proof_type() }) {
+    return false
+  }
+  !signature.costs.any(fn(cost) {
+    !cost.amortized && cost.resource is Metric(Allocations) && cost.bound is AtMost(limit) | Exactly(limit) && limit.is_zero()
+  })
+}
 
 type Permission =
   | Declared(uses: types.CapabilitySet, implementation: Option[types.Capability])
@@ -454,6 +515,21 @@ fn UseChecker.visit(
             let nested = if invocation.proof_arguments.contains(index) { specification } else { restriction }
             mut self.visit(declarations, nested, provided, walk.Part.Expression(argument))?
           }
+          if restriction is Some(limit) && limit is Specification | Proof | QuantifierBody {
+            let allocates = match invocation.callee {
+              Direct(target, ..) => callee_may_allocate(declarations, target)
+              Indirect(value) => match types.strip_wrappers(value.type) {
+                Function(signature) => function_type_may_allocate(signature)
+                _ => true
+              }
+              Capability(..) => false
+            }
+            if allocates {
+              return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.MayAllocate(
+                origin: origin.node(), restriction: limit,
+              )]))
+            }
+          }
           if self.permission is Declared(implementation: Some(capability), ..)
             && (invocation.callee is Indirect(_)
               || (invocation.callee is Direct(target, ..) && identity.find_intrinsic_operation(target.stable_key()) is Some(_)))
@@ -534,7 +610,10 @@ internal fn lambda(
 ) -> Result[types.CapabilitySet, type_checker.Failure]
   uses Panic, RunForever
 {
-  let declarations = Availability(types: callees.types, implementations: callees.implementations, loaded: cache.program)
+  let declarations = Availability(
+    types: callees.types, implementations: callees.implementations,
+    program: None, callees: Some(callees), loaded: cache.program,
+  )
   let allowed = expected.map(fn(signature) { copy signature.effects.uses })
   var checker = UseChecker(
     permission: Permission.Lambda(origin, own allowed, enclosing_uses: copy enclosing_uses),
@@ -568,7 +647,10 @@ internal fn check(
 ) -> Result[Unit, type_checker.Failure]
   uses Panic, RunForever
 {
-  let declarations = Availability(types: program.types, implementations: program.implementations, loaded)
+  let declarations = Availability(
+    types: program.types, implementations: program.implementations,
+    program: Some(program), callees: None, loaded,
+  )
   var checker = UseChecker(permission: Permission.Declared(uses: types.capability_set([]), implementation: None), inferred: [])
   var contract: Result[Unit, type_checker.Failure] = Ok(Unit)
   walk.walk_contract_children(fn(part) modifies checker, contract {
