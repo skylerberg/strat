@@ -1,0 +1,238 @@
+use core
+use core.types
+use core.walk
+use prover.encoding
+use prover.logic
+use prover.lowering.cost_bounds
+use prover.lowering.places
+use prover.lowering.store
+use prover.lowering.uniform_costs
+use prover.quantification
+use support.language
+
+internal type LoopInfo(
+  id: UInt64,
+  writes: List[places.WriteFootprint],
+  clauses: view List[core.LoopClause],
+  schedule: language.LoopMode,
+  origin: core.Origin,
+)
+
+internal type Indices =
+  | Range(pattern: Option[view core.Pattern], start: encoding.TypedTerm, ranged_type: types.Type)
+  | Elements(elements: view core.Iteration.Elements, pattern: view core.Pattern, entry_count: logic.Term)
+
+internal type Loop =
+  | While(condition: view core.Expression)
+  | Counted(indices: Indices, count: logic.Term, element_type: types.Type)
+  | Cursor(
+    cursor: view core.Place,
+    next: view core.Expression,
+    pattern: view core.Pattern,
+    cursor_type: types.Type,
+    element_type: types.Type,
+    option_type: types.Type,
+    entry_model: Option[logic.Term],
+  )
+
+internal fn Loop.tracked_element_type(self, mentions_visited: Bool) -> Option[view types.Type]
+  views self
+{
+  match self {
+    Cursor(element_type, ..) => Some(element_type)
+    Counted(element_type, ..) if mentions_visited => Some(element_type)
+    Counted(..) | While(_) => None
+  }
+}
+
+internal type Head =
+  | Guarded(condition: view core.Expression)
+  | Indexed(counted: view Loop.Counted, index: logic.Term, visited: Option[encoding.TypedTerm])
+  | Pulled(source: view Loop.Cursor, visited: encoding.TypedTerm)
+
+internal type HeadPosition =
+  | NextIteration
+  | Exit
+
+internal type Step =
+  | NoStep
+  | NextIndex(pattern: view core.Pattern, index: encoding.TypedTerm)
+  | CheckElementCount(count: view core.Expression, entry_count: logic.Term)
+
+internal fn Head.step(self, arena: mut logic.Arena) -> Step
+  uses Panic
+  views in self
+{
+  let Indexed(counted, index, ..) = self else { return Step.NoStep }
+  match counted.indices {
+    Range(pattern: Some(pattern), start, ranged_type) => {
+      let offset = logic.add(mut arena, left: index, right: logic.one_term())
+      let term = encoding.offset_value(mut arena, value_type: ranged_type, low: start.term, offset)
+      Step.NextIndex(pattern, index: encoding.TypedTerm(value_type: copy counted.element_type, term))
+    }
+    Elements(elements, entry_count, ..) if elements.mode is Mut => Step.CheckElementCount(count: elements.count, entry_count)
+    _ => Step.NoStep
+  }
+}
+
+internal fn Head.uniform_bound(self, arena: logic.Arena) -> uniform_costs.UniformBound
+  uses Panic
+{
+  if self is Indexed(counted, index, ..) && counted.indices is Range(..) && arena.read_term(index) is Symbol(step) {
+    return uniform_costs.UniformBound.RangeStep(step, count: counted.count)
+  }
+  uniform_costs.UniformBound.Unbounded
+}
+
+internal type LoopClauses(
+  mentions_visited: Bool,
+  invariants: List[view core.Expression],
+  decreases: List[view core.Expression],
+  defaults: List[view core.Expression],
+  costs: List[store.CostClause],
+  weights: List[store.CostWeight],
+)
+
+internal fn LoopClauses.of(clauses: view List[core.LoopClause], enclosing_weights: List[store.CostWeight]) -> LoopClauses
+  views clauses, in enclosing_weights
+{
+  var invariants: List[view core.Expression] = []
+  var decreases: List[view core.Expression] = []
+  var defaults: List[view core.Expression] = []
+  var costs: List[store.CostClause] = []
+  var weights = copy enclosing_weights
+  for clause in clauses {
+    match clause {
+      Invariant(expression) => mut invariants.push(expression)
+      Decreases(origin: Desugared(reason: DefaultMeasure, ..), expressions) => for measure in expressions { mut defaults.push(measure) }
+      Decreases(expressions, ..) => for measure in expressions { mut decreases.push(measure) }
+      Cost(cost) => {
+        if cost.resource is Calls(Parameter(local, weight: Some(_))) {
+          for weight in enclosing_weights {
+            if weight.resource is Calls(Parameter(local: target, ..)) && target == local {
+              mut costs.push(store.CostClause(cost, resource: copy weight.resource))
+            }
+          }
+        }
+        mut costs.push(store.CostClause(cost, resource: store.charge_key(cost.resource)))
+        store.append_weight(mut weights, cost)
+      }
+    }
+  }
+  LoopClauses(mentions_visited: clauses_mention_visited(clauses), own invariants, own decreases, own defaults, own costs, own weights)
+}
+
+internal fn LoopClauses.is_amortized(self) -> Bool {
+  self.costs.any(fn(clause) { clause.cost.amortized })
+}
+
+fn expression_mentions_visited(expression: core.Expression) -> Bool {
+  var mentions_visited: Bool = false
+  walk.walk_expression(walk.Reach.Everything, fn(node) modifies mentions_visited {
+    match node {
+      Expression(expression) => {
+        if expression.kind is Specification(Visited) {
+          mentions_visited = true
+        }
+      }
+      _ => {}
+    }
+  }, expression)
+  mentions_visited
+}
+
+fn clauses_mention_visited(clauses: List[core.LoopClause]) -> Bool {
+  for clause in clauses {
+    match clause {
+      Invariant(expression) => if expression_mentions_visited(expression) { return true }
+      Decreases(expressions, ..) => for measure in expressions { if expression_mentions_visited(measure) { return true } }
+      Cost(cost) => if expression_mentions_visited(quantification.limit(cost.bound)) { return true }
+    }
+  }
+  false
+}
+
+internal type PreservedLocal(
+  local: core.LocalId,
+  valid_on_entry: logic.Term,
+)
+
+internal type LoopEntry(
+  valuation: store.Valuation,
+  ledger: store.CostLedger,
+  potential: logic.Term,
+  changed_places: List[places.ChangedPlace],
+  changed_locals: List[core.LocalId],
+  preserved_locals: List[PreservedLocal],
+)
+
+internal type LoopMeasure(expressions: List[view core.Expression], entry: logic.Measure)
+  invariant expressions.length() == entry.length()
+
+internal fn LoopMeasure.single(self) -> Option[logic.Term] {
+  if self.entry.length() == 1 { Some(self.entry[0]) } else { None }
+}
+
+internal type ActiveLoop(
+  origin: core.Origin,
+  clauses: view LoopClauses,
+  entry: view LoopEntry,
+  measure: Option[LoopMeasure],
+  amortized_locals: List[core.LocalId],
+  body_depth: store.ScopeDepth,
+  step: Step,
+)
+
+internal type EntryMeasure(value: logic.Term, is_nonnegative: Bool, condition: Option[logic.Term])
+
+internal type IterationBound(completed: logic.Term, with_break: logic.Term)
+
+internal fn EntryMeasure.bound_iterations(
+  self, arena: mut logic.Arena, head_measure: Option[logic.Term], guard: Option[logic.Term],
+) -> IterationBound
+  uses Panic
+{
+  let initial = logic.at_least_zero(mut arena, self.value)
+  if guard is Some(condition) && head_measure is Some(head) && guard_implies_positive(arena, condition, measure: head) {
+    return IterationBound(completed: initial, with_break: initial)
+  }
+  let least_head = if self.is_nonnegative { logic.one_term() } else { logic.zero_term() }
+  let completed = if self.is_nonnegative { initial } else {
+    let bound = logic.add(mut arena, left: initial, right: logic.one_term())
+    if self.condition is Some(condition) {
+      logic.ite(mut arena, condition, then_branch: bound, else_branch: logic.zero_term())
+    } else { bound }
+  }
+  let breaking = if head_measure is Some(head) {
+    let is_counted = logic.less_equal(mut arena, left: least_head, right: head)
+    logic.ite(mut arena, condition: is_counted, then_branch: logic.zero_term(), else_branch: logic.one_term())
+  } else { logic.one_term() }
+  IterationBound(completed, with_break: logic.add(mut arena, left: completed, right: breaking))
+}
+
+fn guard_implies_positive(arena: logic.Arena, condition: logic.Term, measure: logic.Term) -> Bool
+  uses Panic
+  cost time O(1)
+{
+  let Some((low, high, true)) = logic.ordered_operands(arena.read_term(condition)) else { return false }
+  arena.read_term(measure) is Binary(operator: Subtract, left, right) && left == high && right == low
+}
+
+internal type IterationCosts(
+  completed: Map[store.Charge, cost_bounds.Cost],
+  with_break: Map[store.Charge, cost_bounds.Cost],
+)
+
+internal fn IterationCosts.of(
+  arena: mut logic.Arena, completed: own Map[store.Charge, cost_bounds.Cost], broken: Map[store.Charge, cost_bounds.Cost],
+) -> IterationCosts {
+  let free = cost_bounds.Cost.exactly(logic.zero_term())
+  var with_break: Map[store.Charge, cost_bounds.Cost] = [:]
+  for resource, cost in completed {
+    mut with_break.insert(copy resource, value: cost.larger(mut arena, broken.get(resource).unwrap_or(free)))
+  }
+  for resource, cost in broken {
+    if !completed.contains(resource) { mut with_break.insert(copy resource, value: cost.larger(mut arena, free)) }
+  }
+  IterationCosts(own completed, own with_break)
+}
