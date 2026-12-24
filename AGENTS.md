@@ -329,6 +329,8 @@ holds the linker's ThinLTO cache, which the linker prunes by the policy that
 `STRAT_SOLVER` selects what proves a query:
 
 - `z3`, the default, sends each query to Z3.
+- `native` sends no query to Z3, so its diagnostics show what the native solver
+  cannot prove.
 - `native-fast` runs the solver of `prover.solver.native` first and sends the
   queries that it does not prove to Z3.
 - `differential` runs both on each query, and fails when one proves a query
