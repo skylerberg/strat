@@ -1,0 +1,1684 @@
+use kv
+use kv.platform
+use standard.checksum
+use standard.files
+use standard.streams
+
+let cow_page_size: UInt64 = 4096
+let cow_magic: Array[UInt8, 8] = [83, 84, 82, 65, 84, 75, 86, 49]
+let max_key_size: UInt64 = 1000
+let max_inline_value_size: UInt64 = 512
+let max_freelist_entries: UInt64 = 510
+let max_overflow_chunk: UInt64 = 4072
+let max_table_roots: UInt64 = 512
+
+let page_kind_leaf: UInt8 = 1
+let page_kind_branch: UInt8 = 2
+let page_kind_overflow: UInt8 = 3
+
+let value_tag_inline: UInt8 = 0
+let value_tag_overflow: UInt8 = 1
+
+let superblock_size: UInt64 = 68
+
+fn zero_page() -> List[UInt8]
+  ensures result.length() == cow_page_size
+{
+  var bytes: List[UInt8] = List.with_capacity(cow_page_size)
+  var count: UInt64 = 0
+  while count < cow_page_size
+    invariant bytes.length() == count && count <= cow_page_size
+    decreases cow_page_size - count
+  {
+    mut bytes.push(0)
+    count += 1
+  }
+  bytes
+}
+
+fn write_u64_be(page: mut List[UInt8], offset: UInt64, value: UInt64)
+  requires offset <= page.length() && page.length() - offset >= 8
+  ensures page.length() == old(page.length())
+{
+  let bytes = value.to_big_endian_bytes()
+  for index: UInt64 in 0..8
+    invariant page.length() == old(page.length())
+  {
+    page[offset + index] = bytes[index]
+  }
+}
+
+fn read_u64_be(page: List[UInt8], offset: UInt64) -> Result[UInt64, kv.Error] {
+  if offset > page.length() || page.length() - offset < 8 {
+    return Err(kv.error(kv.ErrorKind.Corrupt, "truncated uint64 in page"))
+  }
+  Ok(UInt64.from_big_endian_bytes([
+    page[offset], page[offset + 1], page[offset + 2], page[offset + 3],
+    page[offset + 4], page[offset + 5], page[offset + 6], page[offset + 7],
+  ]))
+}
+
+fn write_u32_be(page: mut List[UInt8], offset: UInt64, value: UInt32)
+  requires offset <= page.length() && page.length() - offset >= 4
+  ensures page.length() == old(page.length())
+{
+  let bytes = value.to_big_endian_bytes()
+  for index: UInt64 in 0..4
+    invariant page.length() == old(page.length())
+  {
+    page[offset + index] = bytes[index]
+  }
+}
+
+fn read_u32_be(page: List[UInt8], offset: UInt64) -> Result[UInt32, kv.Error] {
+  if offset > page.length() || page.length() - offset < 4 {
+    return Err(kv.error(kv.ErrorKind.Corrupt, "truncated uint32 in page"))
+  }
+  Ok(UInt32.from_big_endian_bytes([page[offset], page[offset + 1], page[offset + 2], page[offset + 3]]))
+}
+
+fn u64_to_u8(value: UInt64) -> UInt8 {
+  value.to_big_endian_bytes()[7]
+}
+
+fn u8_to_u64(value: UInt8) -> UInt64 {
+  UInt64.from_big_endian_bytes([0, 0, 0, 0, 0, 0, 0, value])
+}
+
+fn u32_to_u64(value: UInt32) -> UInt64 {
+  let bytes = value.to_big_endian_bytes()
+  UInt64.from_big_endian_bytes([0, 0, 0, 0, bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn u64_to_u32(value: UInt64) -> Result[UInt32, kv.Error] {
+  if value > 4294967295 {
+    return Err(kv.error(kv.ErrorKind.InvalidArgument, "length exceeds UInt32 maximum"))
+  }
+  let bytes = value.to_big_endian_bytes()
+  Ok(UInt32.from_big_endian_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]))
+}
+
+fn write_u16_be(page: mut List[UInt8], offset: UInt64, value: UInt64)
+  requires offset <= page.length() && page.length() - offset >= 2
+  ensures page.length() == old(page.length())
+{
+  page[offset] = u64_to_u8((value >> 8) & 255)
+  page[offset + 1] = u64_to_u8(value & 255)
+}
+
+fn read_u16_be(page: List[UInt8], offset: UInt64) -> Result[UInt64, kv.Error] {
+  if offset > page.length() || page.length() - offset < 2 {
+    return Err(kv.error(kv.ErrorKind.Corrupt, "truncated uint16 in page"))
+  }
+  let high = u8_to_u64(page[offset])
+  let low = u8_to_u64(page[offset + 1])
+  Ok((high << 8) | low)
+}
+
+fn write_slice(page: mut List[UInt8], offset: UInt64, data: view List[UInt8])
+  requires offset <= page.length() && page.length() - offset >= data.length()
+  ensures page.length() == old(page.length())
+{
+  for index in 0..data.length()
+    invariant page.length() == old(page.length())
+  {
+    page[offset + index] = data[index]
+  }
+}
+
+fn write_magic(page: mut List[UInt8])
+  requires page.length() >= 8
+  ensures page.length() == old(page.length())
+{
+  for index: UInt64 in 0..8
+    invariant page.length() == old(page.length())
+  {
+    page[index] = cow_magic[index]
+  }
+}
+
+fn read_slice(page: List[UInt8], offset: UInt64, length: UInt64) -> Result[List[UInt8], kv.Error] {
+  if offset > page.length() || page.length() - offset < length {
+    return Err(kv.error(kv.ErrorKind.Corrupt, "truncated byte slice in page"))
+  }
+  Ok(copy page[offset..offset + length])
+}
+
+type Superblock(
+  format_version: UInt64,
+  page_size: UInt64,
+  txn_id: UInt64,
+  page_count: UInt64,
+  table_count: UInt64,
+  roots_page: UInt64,
+  freelist_page: UInt64,
+)
+
+fn encode_superblock(block: Superblock) -> List[UInt8] {
+  var page = zero_page()
+  write_magic(mut page)
+  write_u64_be(mut page, 8, block.format_version)
+  write_u64_be(mut page, 16, block.page_size)
+  write_u64_be(mut page, 24, block.txn_id)
+  write_u64_be(mut page, 32, block.page_count)
+  write_u64_be(mut page, 40, block.table_count)
+  write_u64_be(mut page, 48, block.roots_page)
+  write_u64_be(mut page, 56, block.freelist_page)
+  let sum = checksum.crc32c(page[0..64])
+  write_u32_be(mut page, 64, sum)
+  page
+}
+
+fn decode_superblock(page: List[UInt8]) -> Result[Superblock, kv.Error] {
+  if page.length() < superblock_size {
+    return Err(kv.error(kv.ErrorKind.Corrupt, "superblock page too short"))
+  }
+  for index: UInt64 in 0..8 {
+    if page[index] != cow_magic[index] {
+      return Err(kv.error(kv.ErrorKind.FormatMismatch, "invalid database magic"))
+    }
+  }
+  let stored_sum = read_u32_be(page, 64)?
+  let computed_sum = checksum.crc32c(page[0..64])
+  if stored_sum != computed_sum {
+    return Err(kv.error(kv.ErrorKind.Corrupt, "superblock checksum mismatch"))
+  }
+  let format_version = read_u64_be(page, 8)?
+  let page_size = read_u64_be(page, 16)?
+  if page_size != cow_page_size {
+    return Err(kv.error(kv.ErrorKind.FormatMismatch, "unsupported page size ${page_size}"))
+  }
+  let txn_id = read_u64_be(page, 24)?
+  let page_count = read_u64_be(page, 32)?
+  if page_count < 2 {
+    return Err(kv.error(kv.ErrorKind.Corrupt, "invalid page count ${page_count}"))
+  }
+  let table_count = read_u64_be(page, 40)?
+  let roots_page = read_u64_be(page, 48)?
+  let freelist_page = read_u64_be(page, 56)?
+  Ok(Superblock(format_version, page_size, txn_id, page_count, table_count, roots_page, freelist_page))
+}
+
+type PageStore =
+  | Memory(pages: List[List[UInt8]])
+  | Disk(file: files.File, path: files.Path, lock: platform.FileLock, read_only: Bool)
+  | DiskRead(reader: files.FileReader, path: files.Path, lock: platform.FileLock)
+
+fn read_all_at(file: mut files.File, offset: UInt64, length: UInt64) -> Result[List[UInt8], kv.Error]
+  requires offset <= UInt64.maximum - length
+  uses Handles, RunForever
+{
+  var buffer: List[UInt8] = List.with_capacity(length)
+  while buffer.length() < length
+    invariant buffer.length() <= length
+  {
+    let remaining = length - buffer.length()
+    let read_result = mut file.read_at(offset: offset + buffer.length(), buffer: mut buffer, limit: remaining)
+    let count = match read_result {
+      Ok(n) => n
+      Err(_) => return Err(kv.error(kv.ErrorKind.Io, "page read failed"))
+    }
+    if count == 0 {
+      return Err(kv.error(kv.ErrorKind.Corrupt, "unexpected end of database file"))
+    }
+    if buffer.length() > length {
+      return Err(kv.error(kv.ErrorKind.Io, "page read exceeded requested length"))
+    }
+  }
+  Ok(own buffer)
+}
+
+fn read_all_reader(reader: mut files.FileReader, offset: UInt64, length: UInt64) -> Result[List[UInt8], kv.Error]
+  uses Handles, RunForever
+{
+  if mut reader.seek(streams.Position.FromStart(offset)) is Err(_) {
+    return Err(kv.error(kv.ErrorKind.Io, "page seek failed"))
+  }
+  var buffer: List[UInt8] = List.with_capacity(length)
+  while buffer.length() < length
+    invariant buffer.length() <= length
+  {
+    let remaining = length - buffer.length()
+    let count = match mut reader.read(buffer: mut buffer, limit: remaining) {
+      Ok(n) => n
+      Err(_) => return Err(kv.error(kv.ErrorKind.Io, "page read failed"))
+    }
+    if count == 0 {
+      return Err(kv.error(kv.ErrorKind.Corrupt, "unexpected end of database file"))
+    }
+    if buffer.length() > length {
+      return Err(kv.error(kv.ErrorKind.Io, "page read exceeded requested length"))
+    }
+  }
+  Ok(own buffer)
+}
+
+fn write_all_at(file: mut files.File, offset: UInt64, bytes: List[UInt8]) -> Result[Unit, kv.Error]
+  requires offset <= UInt64.maximum - bytes.length()
+  uses Handles, RunForever
+{
+  var done: UInt64 = 0
+  while done < bytes.length()
+    invariant done <= bytes.length()
+  {
+    let slice = copy bytes[done..]
+    let count = match mut file.write_at(offset: offset + done, bytes: slice) {
+      Ok(n) => n
+      Err(_) => return Err(kv.error(kv.ErrorKind.Io, "page write failed"))
+    }
+    if count == 0 {
+      return Err(kv.error(kv.ErrorKind.Io, "short page write"))
+    }
+    if count > bytes.length() - done {
+      return Err(kv.error(kv.ErrorKind.Io, "invalid page write count"))
+    }
+    done += count
+  }
+  Ok(Unit)
+}
+
+fn PageStore.page_count(mut self) -> Result[UInt64, kv.Error]
+  uses Handles
+{
+  match mut self {
+    Memory(pages) => Ok(pages.length())
+    Disk(file, ..) => {
+      let metadata = match file.metadata() {
+        Ok(m) => m
+        Err(_) => return Err(kv.error(kv.ErrorKind.Io, "stat database file failed"))
+      }
+      if metadata.length % cow_page_size != 0 && metadata.length > 0 {
+        return Err(kv.error(kv.ErrorKind.Corrupt, "database file length is not a multiple of page size"))
+      }
+      Ok(metadata.length / cow_page_size)
+    }
+    DiskRead(reader, ..) => {
+      let metadata = match reader.metadata() {
+        Ok(m) => m
+        Err(_) => return Err(kv.error(kv.ErrorKind.Io, "stat database file failed"))
+      }
+      if metadata.length % cow_page_size != 0 && metadata.length > 0 {
+        return Err(kv.error(kv.ErrorKind.Corrupt, "database file length is not a multiple of page size"))
+      }
+      Ok(metadata.length / cow_page_size)
+    }
+  }
+}
+
+fn PageStore.read_page(mut self, page_id: UInt64) -> Result[List[UInt8], kv.Error]
+  uses Handles, RunForever
+{
+  match mut self {
+    Memory(pages) => {
+      if page_id >= pages.length() {
+        return Err(kv.error(kv.ErrorKind.Corrupt, "page ${page_id} out of bounds"))
+      }
+      Ok(copy pages[page_id])
+    }
+    Disk(file, ..) => {
+      if page_id > (UInt64.maximum - cow_page_size) / cow_page_size {
+        return Err(kv.error(kv.ErrorKind.Corrupt, "page offset overflow"))
+      }
+      read_all_at(mut file, offset: page_id * cow_page_size, length: cow_page_size)
+    }
+    DiskRead(reader, ..) => {
+      if page_id > UInt64.maximum / cow_page_size {
+        return Err(kv.error(kv.ErrorKind.Corrupt, "page offset overflow"))
+      }
+      read_all_reader(mut reader, offset: page_id * cow_page_size, length: cow_page_size)
+    }
+  }
+}
+
+fn PageStore.write_page(mut self, page_id: UInt64, data: List[UInt8]) -> Result[Unit, kv.Error]
+  uses Handles, RunForever
+{
+  if data.length() != cow_page_size {
+    return Err(kv.error(kv.ErrorKind.InvalidArgument, "page must be exactly ${cow_page_size} bytes"))
+  }
+  match mut self {
+    Memory(pages) => {
+      while pages.length() <= page_id {
+        mut pages.push(zero_page())
+      }
+      pages[page_id] = copy data
+      Ok(Unit)
+    }
+    Disk(file, read_only, ..) => {
+      if read_only {
+        return Err(kv.error(kv.ErrorKind.InvalidArgument, "cannot write to read-only database"))
+      }
+      if page_id > (UInt64.maximum - cow_page_size) / cow_page_size {
+        return Err(kv.error(kv.ErrorKind.Io, "page offset overflow"))
+      }
+      write_all_at(mut file, offset: page_id * cow_page_size, bytes: data)
+    }
+    DiskRead(..) => Err(kv.error(kv.ErrorKind.InvalidArgument, "cannot write to read-only database"))
+  }
+}
+
+fn PageStore.set_page_count(mut self, count: UInt64) -> Result[Unit, kv.Error]
+  uses Handles, RunForever
+{
+  match mut self {
+    Memory(pages) => {
+      while pages.length() < count {
+        mut pages.push(zero_page())
+      }
+      Ok(Unit)
+    }
+    Disk(file, read_only, ..) => {
+      if read_only {
+        return Err(kv.error(kv.ErrorKind.InvalidArgument, "cannot resize read-only database"))
+      }
+      if count > UInt64.maximum / cow_page_size {
+        return Err(kv.error(kv.ErrorKind.Io, "file size overflow"))
+      }
+      match mut file.set_length(count * cow_page_size) {
+        Ok(_) => Ok(Unit)
+        Err(_) => Err(kv.error(kv.ErrorKind.Io, "failed to resize database file"))
+      }
+    }
+    DiskRead(..) => Err(kv.error(kv.ErrorKind.InvalidArgument, "cannot resize read-only database"))
+  }
+}
+
+fn PageStore.sync(mut self) -> Result[Unit, kv.Error]
+  uses Handles
+{
+  match mut self {
+    Memory(_) => Ok(Unit)
+    Disk(file, ..) => match mut file.synchronize() {
+      Ok(_) => Ok(Unit)
+      Err(_) => Err(kv.error(kv.ErrorKind.Io, "failed to synchronize database file"))
+    }
+    DiskRead(..) => Ok(Unit)
+  }
+}
+
+fn PageStore.lock_shared(self) -> Result[Unit, kv.Error] {
+  match self {
+    Memory(_) => Ok(Unit)
+    Disk(lock, ..) => lock.lock_shared()
+    DiskRead(lock, ..) => lock.lock_shared()
+  }
+}
+
+fn PageStore.lock_exclusive(self) -> Result[Unit, kv.Error] {
+  match self {
+    Memory(_) => Ok(Unit)
+    Disk(lock, ..) => lock.lock_exclusive()
+    DiskRead(lock, ..) => lock.lock_exclusive()
+  }
+}
+
+fn PageStore.unlock(self) {
+  match self {
+    Memory(_) => {}
+    Disk(lock, ..) => lock.unlock()
+    DiskRead(lock, ..) => lock.unlock()
+  }
+}
+
+type StoredValue =
+  | Inline(bytes: List[UInt8])
+  | Overflow(total_len: UInt64, first_page: UInt64)
+
+type LeafEntry(key: List[UInt8], value: StoredValue)
+
+type LeafNode(entries: List[LeafEntry])
+
+type BranchChild(separator: List[UInt8], child: UInt64)
+
+type BranchNode(left_child: UInt64, entries: List[BranchChild])
+
+type Node =
+  | Leaf(node: LeafNode)
+  | Branch(node: BranchNode)
+
+fn advance_offset(offset: UInt64, delta: UInt64, limit: UInt64) -> Result[UInt64, kv.Error]
+  ensures match result {
+    Ok(next) => offset <= limit && delta <= limit - offset && next == offset + delta && next <= limit
+    Err(_) => true
+  }
+{
+  if offset > limit || delta > limit - offset {
+    return Err(kv.error(kv.ErrorKind.Corrupt, "page field exceeds page boundary"))
+  }
+  Ok(offset + delta)
+}
+
+fn decode_leaf(page: List[UInt8]) -> Result[LeafNode, kv.Error] {
+  if page.length() < cow_page_size || page[0] != page_kind_leaf {
+    return Err(kv.error(kv.ErrorKind.Corrupt, "invalid leaf page header"))
+  }
+  let count = read_u16_be(page, 2)?
+  var offset: UInt64 = 16
+  var entries: List[LeafEntry] = List.with_capacity(count)
+  var index: UInt64 = 0
+  while index < count
+    decreases count - index
+  {
+    let key_len = u32_to_u64(read_u32_be(page, offset)?)
+    offset = advance_offset(offset, 4, page.length())?
+    let key = read_slice(page, offset, key_len)?
+    offset = advance_offset(offset, key_len, page.length())?
+    if offset >= page.length() {
+      return Err(kv.error(kv.ErrorKind.Corrupt, "truncated value tag"))
+    }
+    let tag = page[offset]
+    offset += 1
+    let value = if tag == value_tag_inline {
+      let val_len = u32_to_u64(read_u32_be(page, offset)?)
+      offset = advance_offset(offset, 4, page.length())?
+      let bytes = read_slice(page, offset, val_len)?
+      offset = advance_offset(offset, val_len, page.length())?
+      StoredValue.Inline(own bytes)
+    } else if tag == value_tag_overflow {
+      let total_len = read_u64_be(page, offset)?
+      offset = advance_offset(offset, 8, page.length())?
+      let first_page = read_u64_be(page, offset)?
+      offset = advance_offset(offset, 8, page.length())?
+      StoredValue.Overflow(total_len, first_page)
+    } else {
+      return Err(kv.error(kv.ErrorKind.Corrupt, "unknown value tag ${tag}"))
+    }
+    mut entries.push(LeafEntry(own key, own value))
+    index += 1
+  }
+  Ok(LeafNode(own entries))
+}
+
+fn leaf_entry_encoded_size(entry: LeafEntry) -> Result[UInt64, kv.Error] {
+  let val_size: UInt64 = match entry.value {
+    Inline(bytes) => {
+      if bytes.length() > cow_page_size {
+        return Err(kv.error(kv.ErrorKind.InvalidArgument, "inline value too large"))
+      }
+      5 + bytes.length()
+    }
+    Overflow(..) => 17
+  }
+  if entry.key.length() > max_key_size {
+    return Err(kv.error(kv.ErrorKind.InvalidArgument, "key too large"))
+  }
+  Ok(4 + entry.key.length() + val_size)
+}
+
+fn leaf_encoded_size(node: LeafNode) -> Result[UInt64, kv.Error] {
+  var total: UInt64 = 16
+  for entry in node.entries {
+    let entry_size = leaf_entry_encoded_size(entry)?
+    if total > cow_page_size || entry_size > cow_page_size - total {
+      return Ok(cow_page_size + 1)
+    }
+    total += entry_size
+  }
+  Ok(total)
+}
+
+fn encode_leaf(node: LeafNode) -> Result[List[UInt8], kv.Error] {
+  if leaf_encoded_size(node)? > cow_page_size {
+    return Err(kv.error(kv.ErrorKind.InvalidArgument, "leaf node exceeds page size"))
+  }
+  var page = zero_page()
+  page[0] = page_kind_leaf
+  write_u16_be(mut page, 2, node.entries.length())
+  var offset: UInt64 = 16
+  for entry in node.entries
+    invariant page.length() == cow_page_size
+  {
+    let next_key_off = advance_offset(offset, 4, cow_page_size)?
+    write_u32_be(mut page, offset, u64_to_u32(entry.key.length())?)
+    offset = next_key_off
+    let after_key = advance_offset(offset, entry.key.length(), cow_page_size)?
+    write_slice(mut page, offset, entry.key)
+    offset = after_key
+    if offset >= cow_page_size {
+      return Err(kv.error(kv.ErrorKind.InvalidArgument, "leaf node exceeds page size"))
+    }
+    match entry.value {
+      Inline(bytes) => {
+        page[offset] = value_tag_inline
+        offset += 1
+        let next_val_off = advance_offset(offset, 4, cow_page_size)?
+        write_u32_be(mut page, offset, u64_to_u32(bytes.length())?)
+        offset = next_val_off
+        let after_val = advance_offset(offset, bytes.length(), cow_page_size)?
+        write_slice(mut page, offset, bytes)
+        offset = after_val
+      }
+      Overflow(total_len, first_page) => {
+        page[offset] = value_tag_overflow
+        offset += 1
+        let after_len = advance_offset(offset, 8, cow_page_size)?
+        write_u64_be(mut page, offset, total_len)
+        offset = after_len
+        let after_page = advance_offset(offset, 8, cow_page_size)?
+        write_u64_be(mut page, offset, first_page)
+        offset = after_page
+      }
+    }
+  }
+  Ok(own page)
+}
+
+fn decode_branch(page: List[UInt8]) -> Result[BranchNode, kv.Error] {
+  if page.length() < cow_page_size || page[0] != page_kind_branch {
+    return Err(kv.error(kv.ErrorKind.Corrupt, "invalid branch page header"))
+  }
+  let count = read_u16_be(page, 2)?
+  let left_child = read_u64_be(page, 8)?
+  var offset: UInt64 = 16
+  var entries: List[BranchChild] = List.with_capacity(count)
+  var index: UInt64 = 0
+  while index < count
+    decreases count - index
+  {
+    let key_len = u32_to_u64(read_u32_be(page, offset)?)
+    offset = advance_offset(offset, 4, page.length())?
+    let separator = read_slice(page, offset, key_len)?
+    offset = advance_offset(offset, key_len, page.length())?
+    let child = read_u64_be(page, offset)?
+    offset = advance_offset(offset, 8, page.length())?
+    mut entries.push(BranchChild(own separator, child))
+    index += 1
+  }
+  Ok(BranchNode(left_child, own entries))
+}
+
+fn branch_encoded_size(node: BranchNode) -> Result[UInt64, kv.Error] {
+  var total: UInt64 = 16
+  for entry in node.entries {
+    if entry.separator.length() > max_key_size {
+      return Err(kv.error(kv.ErrorKind.InvalidArgument, "separator key too large"))
+    }
+    let entry_size = 12 + entry.separator.length()
+    if total > cow_page_size || entry_size > cow_page_size - total {
+      return Ok(cow_page_size + 1)
+    }
+    total += entry_size
+  }
+  Ok(total)
+}
+
+fn encode_branch(node: BranchNode) -> Result[List[UInt8], kv.Error] {
+  if branch_encoded_size(node)? > cow_page_size {
+    return Err(kv.error(kv.ErrorKind.InvalidArgument, "branch node exceeds page size"))
+  }
+  var page = zero_page()
+  page[0] = page_kind_branch
+  write_u16_be(mut page, 2, node.entries.length())
+  write_u64_be(mut page, 8, node.left_child)
+  var offset: UInt64 = 16
+  for entry in node.entries
+    invariant page.length() == cow_page_size
+  {
+    let next_key_off = advance_offset(offset, 4, cow_page_size)?
+    write_u32_be(mut page, offset, u64_to_u32(entry.separator.length())?)
+    offset = next_key_off
+    let after_key = advance_offset(offset, entry.separator.length(), cow_page_size)?
+    write_slice(mut page, offset, entry.separator)
+    offset = after_key
+    let after_child = advance_offset(offset, 8, cow_page_size)?
+    write_u64_be(mut page, offset, entry.child)
+    offset = after_child
+  }
+  Ok(own page)
+}
+
+fn decode_node(page: List[UInt8]) -> Result[Node, kv.Error] {
+  if page.length() < cow_page_size {
+    return Err(kv.error(kv.ErrorKind.Corrupt, "node page too short"))
+  }
+  if page[0] == page_kind_leaf {
+    Ok(Node.Leaf(decode_leaf(page)?))
+  } else if page[0] == page_kind_branch {
+    Ok(Node.Branch(decode_branch(page)?))
+  } else {
+    Err(kv.error(kv.ErrorKind.Corrupt, "unknown node page kind ${page[0]}"))
+  }
+}
+
+fn encode_roots_page(roots: List[UInt64]) -> List[UInt8] {
+  var page = zero_page()
+  let limit = if roots.length() > max_table_roots { max_table_roots } else { roots.length() }
+  for index in 0..limit
+    invariant page.length() == cow_page_size
+  {
+    write_u64_be(mut page, index * 8, roots[index])
+  }
+  page
+}
+
+fn decode_roots_page(page: List[UInt8], count: UInt64) -> Result[List[UInt64], kv.Error] {
+  if count > max_table_roots {
+    return Err(kv.error(kv.ErrorKind.Corrupt, "table count exceeds roots page"))
+  }
+  var roots: List[UInt64] = List.with_capacity(count)
+  for index in 0..count {
+    mut roots.push(read_u64_be(page, index * 8)?)
+  }
+  Ok(own roots)
+}
+
+fn search_leaf(entries: List[LeafEntry], key: view List[UInt8]) -> Result[UInt64, UInt64]
+  ensures match result {
+    Ok(position) => position < entries.length()
+    Err(insertion) => insertion <= entries.length()
+  }
+{
+  var low: UInt64 = 0
+  var high = entries.length()
+  while low < high
+    invariant low <= high && high <= entries.length()
+    decreases high - low
+  {
+    let mid = low + (high - low) / 2
+    match kv.compare_bytes(entries[mid].key, key) {
+      Less => low = mid + 1
+      Greater => high = mid
+      Equal => return Ok(mid)
+    }
+  }
+  Err(low)
+}
+
+fn find_branch_child_index(entries: List[BranchChild], key: view List[UInt8]) -> UInt64
+  ensures result <= entries.length()
+{
+  var low: UInt64 = 0
+  var high = entries.length()
+  while low < high
+    invariant low <= high && high <= entries.length()
+    decreases high - low
+  {
+    let mid = low + (high - low) / 2
+    match kv.compare_bytes(entries[mid].separator, key) {
+      Greater => high = mid
+      Less | Equal => low = mid + 1
+    }
+  }
+  low
+}
+
+fn branch_child_at(node: BranchNode, index: UInt64) -> UInt64
+  requires index <= node.entries.length()
+{
+  if index == 0 {
+    node.left_child
+  } else {
+    node.entries[index - 1].child
+  }
+}
+
+fn read_page_overlay(
+  store: mut PageStore,
+  dirty: Map[UInt64, List[UInt8]],
+  page_id: UInt64,
+) -> Result[List[UInt8], kv.Error]
+  uses Handles, RunForever
+{
+  if dirty.get(page_id) is Some(bytes) {
+    return Ok(copy bytes)
+  }
+  mut store.read_page(page_id)
+}
+
+fn read_overflow_chain(
+  store: mut PageStore,
+  dirty: Map[UInt64, List[UInt8]],
+  total_len: UInt64,
+  first_page: UInt64,
+) -> Result[List[UInt8], kv.Error]
+  uses Handles, RunForever
+{
+  var result: List[UInt8] = List.with_capacity(total_len)
+  var current = first_page
+  while current != 0 {
+    let page = read_page_overlay(mut store, dirty, current)?
+    if page.length() < cow_page_size || page[0] != page_kind_overflow {
+      return Err(kv.error(kv.ErrorKind.Corrupt, "invalid overflow page"))
+    }
+    let next_page = read_u64_be(page, 8)?
+    let chunk_len = read_u64_be(page, 16)?
+    if chunk_len > max_overflow_chunk {
+      return Err(kv.error(kv.ErrorKind.Corrupt, "overflow chunk exceeds page capacity"))
+    }
+    for index in 0..chunk_len {
+      mut result.push(page[24 + index])
+    }
+    current = next_page
+  }
+  if result.length() != total_len {
+    return Err(kv.error(kv.ErrorKind.Corrupt, "overflow chain length mismatch"))
+  }
+  Ok(own result)
+}
+
+fn load_stored_value(
+  store: mut PageStore,
+  dirty: Map[UInt64, List[UInt8]],
+  stored: StoredValue,
+) -> Result[List[UInt8], kv.Error]
+  uses Handles, RunForever
+{
+  match stored {
+    Inline(bytes) => Ok(copy bytes)
+    Overflow(total_len, first_page) => read_overflow_chain(mut store, dirty, total_len, first_page)
+  }
+}
+
+fn tree_get(
+  store: mut PageStore,
+  dirty: Map[UInt64, List[UInt8]],
+  root: UInt64,
+  key: view List[UInt8],
+) -> Result[Option[List[UInt8]], kv.Error]
+  uses Handles, RunForever
+{
+  var current = root
+  while current != 0 {
+    let page = read_page_overlay(mut store, dirty, current)?
+    match decode_node(page)? {
+      Leaf(leaf) => match search_leaf(leaf.entries, key) {
+        Ok(position) => return Ok(Some(load_stored_value(mut store, dirty, leaf.entries[position].value)?))
+        Err(_) => return Ok(None)
+      }
+      Branch(branch) => {
+        let child_index = find_branch_child_index(branch.entries, key)
+        current = branch_child_at(branch, child_index)
+      }
+    }
+  }
+  Ok(None)
+}
+
+fn tree_contains(
+  store: mut PageStore,
+  dirty: Map[UInt64, List[UInt8]],
+  root: UInt64,
+  key: view List[UInt8],
+) -> Result[Bool, kv.Error]
+  uses Handles, RunForever
+{
+  var current = root
+  while current != 0 {
+    let page = read_page_overlay(mut store, dirty, current)?
+    match decode_node(page)? {
+      Leaf(leaf) => return Ok(search_leaf(leaf.entries, key) is Ok(_))
+      Branch(branch) => {
+        let child_index = find_branch_child_index(branch.entries, key)
+        current = branch_child_at(branch, child_index)
+      }
+    }
+  }
+  Ok(false)
+}
+
+fn tree_scan_recursive(
+  store: mut PageStore,
+  dirty: Map[UInt64, List[UInt8]],
+  page_id: UInt64,
+  start: kv.Bound,
+  end: kv.Bound,
+  visit: (fn(List[UInt8], List[UInt8]) -> kv.Control modifies captures),
+) -> Result[kv.Control, kv.Error]
+  uses Handles, RunForever
+{
+  if page_id == 0 {
+    return Ok(kv.Control.Continue)
+  }
+  let page = read_page_overlay(mut store, dirty, page_id)?
+  match decode_node(page)? {
+    Leaf(leaf) => {
+      let start_index: UInt64 = match start {
+        Unbounded => 0
+        Included(key) => match search_leaf(leaf.entries, key) {
+          Ok(pos) => pos
+          Err(pos) => pos
+        }
+        Excluded(key) => match search_leaf(leaf.entries, key) {
+          Ok(pos) => pos + 1
+          Err(pos) => pos
+        }
+      }
+      var index = start_index
+      while index < leaf.entries.length() {
+        let entry = leaf.entries[index]
+        if !kv.is_below_end(entry.key, end) {
+          return Ok(kv.Control.Stop)
+        }
+        let value = load_stored_value(mut store, dirty, entry.value)?
+        if visit(copy entry.key, value) is Stop {
+          return Ok(kv.Control.Stop)
+        }
+        index += 1
+      }
+      Ok(kv.Control.Continue)
+    }
+    Branch(branch) => {
+      let first_index: UInt64 = match start {
+        Unbounded => 0
+        Included(key) | Excluded(key) => find_branch_child_index(branch.entries, key)
+      }
+      var index = first_index
+      while index <= branch.entries.length() {
+        if index > 0 && !kv.is_below_end(branch.entries[index - 1].separator, end) {
+          return Ok(kv.Control.Stop)
+        }
+        let child_id = branch_child_at(branch, index)
+        if tree_scan_recursive(mut store, dirty, child_id, start, end, visit)? is Stop {
+          return Ok(kv.Control.Stop)
+        }
+        index += 1
+      }
+      Ok(kv.Control.Continue)
+    }
+  }
+}
+
+type Allocator(
+  next_page: UInt64,
+  available: List[UInt64],
+  freed: List[UInt64],
+  dirty: Map[UInt64, List[UInt8]],
+)
+
+fn Allocator.allocate(mut self) -> Result[UInt64, kv.Error] {
+  if self.available.length() > 0 {
+    Ok(mut self.available.pop())
+  } else {
+    if self.next_page == UInt64.maximum {
+      return Err(kv.error(kv.ErrorKind.Io, "page count exhausted"))
+    }
+    let page_id = self.next_page
+    self.next_page += 1
+    Ok(page_id)
+  }
+}
+
+fn Allocator.stage(mut self, page_id: UInt64, data: own List[UInt8]) {
+  mut self.dirty.insert(page_id, own data)
+}
+
+fn Allocator.retire(mut self, page_id: UInt64) {
+  if page_id >= 2 {
+    if self.dirty.get(page_id) is Some(_) {
+      let _ = mut self.dirty.take(page_id)
+    }
+    mut self.freed.push(page_id)
+  }
+}
+
+fn load_freelist(store: mut PageStore, head: UInt64) -> Result[(List[UInt64], List[UInt64]), kv.Error]
+  uses Handles, RunForever
+{
+  var available: List[UInt64] = []
+  var list_pages: List[UInt64] = []
+  var current = head
+  while current != 0 {
+    mut list_pages.push(current)
+    let page = mut store.read_page(current)?
+    let next = read_u64_be(page, 0)?
+    let count = read_u64_be(page, 8)?
+    if count > max_freelist_entries {
+      return Err(kv.error(kv.ErrorKind.Corrupt, "freelist page count out of range"))
+    }
+    for index in 0..count {
+      mut available.push(read_u64_be(page, 16 + index * 8)?)
+    }
+    current = next
+  }
+  Ok((own available, own list_pages))
+}
+
+fn store_freelist(allocator: mut Allocator, pages: List[UInt64]) -> Result[UInt64, kv.Error] {
+  if pages.is_empty() {
+    return Ok(0)
+  }
+  var next_page: UInt64 = 0
+  var cursor = pages.length()
+  while cursor > 0
+    invariant cursor <= pages.length()
+    decreases cursor
+  {
+    let chunk_size = if cursor > max_freelist_entries { max_freelist_entries } else { cursor }
+    let start = cursor - chunk_size
+    var page = zero_page()
+    write_u64_be(mut page, 0, next_page)
+    write_u64_be(mut page, 8, chunk_size)
+    for index in 0..chunk_size
+      invariant page.length() == cow_page_size
+    {
+      write_u64_be(mut page, 16 + index * 8, pages[start + index])
+    }
+    if allocator.next_page == UInt64.maximum {
+      return Err(kv.error(kv.ErrorKind.Io, "page count exhausted"))
+    }
+    let page_id = allocator.next_page
+    allocator.next_page += 1
+    mut allocator.stage(page_id, own page)
+    next_page = page_id
+    cursor = start
+  }
+  Ok(next_page)
+}
+
+fn retire_overflow_chain(
+  store: mut PageStore,
+  allocator: mut Allocator,
+  stored: StoredValue,
+) -> Result[Unit, kv.Error]
+  uses Handles, RunForever
+{
+  let Overflow(total_len: _, first_page) = stored else { return Ok(Unit) }
+  var current = first_page
+  while current != 0 {
+    let page = read_page_overlay(mut store, allocator.dirty, current)?
+    if page.length() < cow_page_size || page[0] != page_kind_overflow {
+      return Err(kv.error(kv.ErrorKind.Corrupt, "invalid overflow page"))
+    }
+    let next_page = read_u64_be(page, 8)?
+    mut allocator.retire(current)
+    current = next_page
+  }
+  Ok(Unit)
+}
+
+fn store_value(allocator: mut Allocator, bytes: List[UInt8]) -> Result[StoredValue, kv.Error] {
+  if bytes.length() <= max_inline_value_size {
+    return Ok(StoredValue.Inline(bytes: copy bytes))
+  }
+  var next_page: UInt64 = 0
+  var cursor = bytes.length()
+  while cursor > 0
+    invariant cursor <= bytes.length()
+    decreases cursor
+  {
+    let chunk_len = if cursor > max_overflow_chunk { max_overflow_chunk } else { cursor }
+    let start = cursor - chunk_len
+    var page = zero_page()
+    page[0] = page_kind_overflow
+    write_u64_be(mut page, 8, next_page)
+    write_u64_be(mut page, 16, chunk_len)
+    write_slice(mut page, 24, copy bytes[start..cursor])
+    let page_id = mut allocator.allocate()?
+    mut allocator.stage(page_id, own page)
+    next_page = page_id
+    cursor = start
+  }
+  Ok(StoredValue.Overflow(total_len: bytes.length(), first_page: next_page))
+}
+
+type PutResult =
+  | Replaced(page: UInt64)
+  | Split(left: UInt64, separator: List[UInt8], right: UInt64)
+
+fn insert_leaf_entry(entries: mut List[LeafEntry], position: UInt64, entry: own LeafEntry)
+  requires position <= entries.length()
+{
+  mut entries.push(own entry)
+  var index = entries.length() - 1
+  while index > position
+    invariant position < entries.length() && index >= position && index < entries.length()
+    decreases index - position
+  {
+    mut entries.swap(index, index - 1)
+    index -= 1
+  }
+}
+
+fn remove_leaf_entry(entries: mut List[LeafEntry], position: UInt64)
+  requires position < entries.length()
+{
+  var index = position
+  while index < entries.length() - 1
+    invariant position < entries.length() && index >= position && index < entries.length()
+    decreases entries.length() - 1 - index
+  {
+    mut entries.swap(index, index + 1)
+    index += 1
+  }
+  let _ = mut entries.pop()
+}
+
+fn insert_branch_entry(entries: mut List[BranchChild], position: UInt64, entry: own BranchChild)
+  requires position <= entries.length()
+{
+  mut entries.push(own entry)
+  var index = entries.length() - 1
+  while index > position
+    invariant position < entries.length() && index >= position && index < entries.length()
+    decreases index - position
+  {
+    mut entries.swap(index, index - 1)
+    index -= 1
+  }
+}
+
+fn remove_branch_entry(entries: mut List[BranchChild], position: UInt64)
+  requires position < entries.length()
+{
+  var index = position
+  while index < entries.length() - 1
+    invariant position < entries.length() && index >= position && index < entries.length()
+    decreases entries.length() - 1 - index
+  {
+    mut entries.swap(index, index + 1)
+    index += 1
+  }
+  let _ = mut entries.pop()
+}
+
+fn tree_put_recursive(
+  store: mut PageStore,
+  allocator: mut Allocator,
+  page_id: UInt64,
+  key: List[UInt8],
+  value: StoredValue,
+) -> Result[PutResult, kv.Error]
+  uses Handles, RunForever
+{
+  let page = read_page_overlay(mut store, allocator.dirty, page_id)?
+  match decode_node(page)? {
+    Leaf(leaf_in) => {
+      var entries = own leaf_in.entries
+      match search_leaf(entries, key) {
+        Ok(position) => {
+          retire_overflow_chain(mut store, mut allocator, entries[position].value)?
+          entries[position] = LeafEntry(key: copy key, value: copy value)
+        }
+        Err(insertion) => {
+          insert_leaf_entry(mut entries, insertion, LeafEntry(key: copy key, value: copy value))
+        }
+      }
+      mut allocator.retire(page_id)
+      let candidate = LeafNode(entries: copy entries)
+      if leaf_encoded_size(candidate)? <= cow_page_size {
+        let new_id = mut allocator.allocate()?
+        mut allocator.stage(new_id, encode_leaf(candidate)?)
+        return Ok(PutResult.Replaced(page: new_id))
+      }
+      let split_at = entries.length() / 2
+      if split_at >= entries.length() {
+        return Err(kv.error(kv.ErrorKind.InvalidArgument, "leaf node cannot split"))
+      }
+      let left_entries = copy entries[0..split_at]
+      let right_entries = copy entries[split_at..]
+      let separator = copy right_entries[0].key
+      let left_id = mut allocator.allocate()?
+      let right_id = mut allocator.allocate()?
+      mut allocator.stage(left_id, encode_leaf(LeafNode(entries: own left_entries))?)
+      mut allocator.stage(right_id, encode_leaf(LeafNode(entries: own right_entries))?)
+      Ok(PutResult.Split(left: left_id, separator: own separator, right: right_id))
+    }
+    Branch(branch_in) => {
+      let child_index = find_branch_child_index(branch_in.entries, key)
+      let child_id = branch_child_at(branch_in, child_index)
+      let outcome = tree_put_recursive(mut store, mut allocator, child_id, key, value)?
+      mut allocator.retire(page_id)
+      var left_child = branch_in.left_child
+      var entries = own branch_in.entries
+      match own outcome {
+        Replaced(new_child) => {
+          if child_index == 0 {
+            left_child = new_child
+          } else {
+            entries[child_index - 1].child = new_child
+          }
+        }
+        Split(left, separator, right) => {
+          if child_index == 0 {
+            left_child = left
+          } else {
+            entries[child_index - 1].child = left
+          }
+          insert_branch_entry(mut entries, child_index, BranchChild(separator: own separator, child: right))
+        }
+      }
+      let candidate = BranchNode(left_child, entries: copy entries)
+      if branch_encoded_size(candidate)? <= cow_page_size {
+        let new_id = mut allocator.allocate()?
+        mut allocator.stage(new_id, encode_branch(candidate)?)
+        return Ok(PutResult.Replaced(page: new_id))
+      }
+      let split_at = entries.length() / 2
+      if split_at >= entries.length() {
+        return Err(kv.error(kv.ErrorKind.InvalidArgument, "branch node cannot split"))
+      }
+      let promoted = copy entries[split_at].separator
+      let right_left_child = entries[split_at].child
+      let left_entries = copy entries[0..split_at]
+      let right_entries = copy entries[split_at + 1..]
+      let left_id = mut allocator.allocate()?
+      let right_id = mut allocator.allocate()?
+      mut allocator.stage(left_id, encode_branch(BranchNode(left_child, entries: own left_entries))?)
+      mut allocator.stage(right_id, encode_branch(BranchNode(left_child: right_left_child, entries: own right_entries))?)
+      Ok(PutResult.Split(left: left_id, separator: own promoted, right: right_id))
+    }
+  }
+}
+
+fn tree_put(
+  store: mut PageStore,
+  allocator: mut Allocator,
+  root: UInt64,
+  key: List[UInt8],
+  value: List[UInt8],
+) -> Result[UInt64, kv.Error]
+  uses Handles, RunForever
+{
+  if key.length() > max_key_size {
+    return Err(kv.error(kv.ErrorKind.InvalidArgument, "key length ${key.length()} exceeds ${max_key_size} bytes"))
+  }
+  let stored = store_value(mut allocator, value)?
+  if root == 0 {
+    let new_id = mut allocator.allocate()?
+    mut allocator.stage(new_id, encode_leaf(LeafNode(entries: [LeafEntry(key: copy key, value: own stored)]))?)
+    return Ok(new_id)
+  }
+  match tree_put_recursive(mut store, mut allocator, root, key, stored)? {
+    Replaced(new_root) => Ok(new_root)
+    Split(left, separator, right) => {
+      let new_root = mut allocator.allocate()?
+      mut allocator.stage(new_root, encode_branch(BranchNode(left_child: left, entries: [BranchChild(separator: own separator, child: right)]))?)
+      Ok(new_root)
+    }
+  }
+}
+
+type DeleteResult(new_page: UInt64, deleted: Bool)
+
+fn tree_delete_recursive(
+  store: mut PageStore,
+  allocator: mut Allocator,
+  page_id: UInt64,
+  key: view List[UInt8],
+) -> Result[DeleteResult, kv.Error]
+  uses Handles, RunForever
+{
+  let page = read_page_overlay(mut store, allocator.dirty, page_id)?
+  match decode_node(page)? {
+    Leaf(leaf_in) => {
+      var entries = own leaf_in.entries
+      let Ok(position) = search_leaf(entries, key) else {
+        return Ok(DeleteResult(new_page: page_id, deleted: false))
+      }
+      retire_overflow_chain(mut store, mut allocator, entries[position].value)?
+      remove_leaf_entry(mut entries, position)
+      mut allocator.retire(page_id)
+      if entries.is_empty() {
+        return Ok(DeleteResult(new_page: 0, deleted: true))
+      }
+      let new_id = mut allocator.allocate()?
+      mut allocator.stage(new_id, encode_leaf(LeafNode(entries: own entries))?)
+      Ok(DeleteResult(new_page: new_id, deleted: true))
+    }
+    Branch(branch_in) => {
+      let child_index = find_branch_child_index(branch_in.entries, key)
+      let child_id = branch_child_at(branch_in, child_index)
+      let child_result = tree_delete_recursive(mut store, mut allocator, child_id, key)?
+      if !child_result.deleted {
+        return Ok(DeleteResult(new_page: page_id, deleted: false))
+      }
+      mut allocator.retire(page_id)
+      var left_child = branch_in.left_child
+      var entries = own branch_in.entries
+      if child_result.new_page == 0 {
+        if child_index == 0 {
+          if entries.is_empty() {
+            return Ok(DeleteResult(new_page: 0, deleted: true))
+          }
+          left_child = entries[0].child
+          remove_branch_entry(mut entries, 0)
+        } else {
+          remove_branch_entry(mut entries, child_index - 1)
+        }
+      } else if child_index == 0 {
+        left_child = child_result.new_page
+      } else {
+        entries[child_index - 1].child = child_result.new_page
+      }
+      if entries.is_empty() {
+        return Ok(DeleteResult(new_page: left_child, deleted: true))
+      }
+      let new_id = mut allocator.allocate()?
+      mut allocator.stage(new_id, encode_branch(BranchNode(left_child, entries: own entries))?)
+      Ok(DeleteResult(new_page: new_id, deleted: true))
+    }
+  }
+}
+
+public opaque type CowBTreeKv(
+  store: PageStore,
+  format_version: UInt64,
+  table_count: UInt64,
+  is_read_only: Bool,
+)
+
+fn load_active_superblock(store: mut PageStore) -> Result[Superblock, kv.Error]
+  uses Handles, RunForever
+{
+  let count = mut store.page_count()?
+  if count < 2 {
+    return Err(kv.error(kv.ErrorKind.Corrupt, "database file has fewer than two superblock pages"))
+  }
+  let first = decode_superblock(mut store.read_page(0)?)
+  let second = decode_superblock(mut store.read_page(1)?)
+  match (own first, own second) {
+    (Ok(a), Ok(b)) => if a.txn_id >= b.txn_id { Ok(own a) } else { Ok(own b) }
+    (Ok(a), Err(_)) => Ok(own a)
+    (Err(_), Ok(b)) => Ok(own b)
+    (Err(err), Err(_)) => Err(own err)
+  }
+}
+
+fn initialize_store(store: mut PageStore, table_count: UInt64, format_version: UInt64) -> Result[Unit, kv.Error]
+  uses Handles, RunForever
+{
+  var roots: List[UInt64] = List.with_capacity(table_count)
+  for _ in 0..table_count {
+    mut roots.push(0)
+  }
+  let roots_page: UInt64 = 2
+  mut store.set_page_count(3)?
+  mut store.write_page(roots_page, encode_roots_page(roots))?
+  mut store.sync()?
+  let block = Superblock(
+    format_version,
+    page_size: cow_page_size,
+    txn_id: 1,
+    page_count: 3,
+    table_count,
+    roots_page,
+    freelist_page: 0,
+  )
+  let encoded = encode_superblock(block)
+  mut store.write_page(0, copy encoded)?
+  mut store.write_page(1, encoded)?
+  mut store.sync()
+}
+
+fn validate_existing_store(store: mut PageStore, table_count: UInt64, format_version: UInt64) -> Result[Unit, kv.Error]
+  uses Handles, RunForever
+{
+  let block = load_active_superblock(mut store)?
+  if block.format_version != format_version {
+    return Err(kv.error(kv.ErrorKind.FormatMismatch, "expected format version ${format_version}, got ${block.format_version}"))
+  }
+  if block.table_count != table_count {
+    return Err(kv.error(kv.ErrorKind.FormatMismatch, "expected ${table_count} tables, got ${block.table_count}"))
+  }
+  Ok(Unit)
+}
+
+public fn CowBTreeKv.open_memory(tables: List[kv.Table], format_version: UInt64) -> Result[CowBTreeKv, kv.Error]
+  uses Handles, RunForever
+{
+  kv.validate_tables(tables)?
+  if tables.length() > max_table_roots {
+    return Err(kv.error(kv.ErrorKind.InvalidArgument, "too many tables"))
+  }
+  var store = PageStore.Memory(pages: [])
+  initialize_store(mut store, tables.length(), format_version)?
+  Ok(CowBTreeKv(store: own store, format_version, table_count: tables.length(), is_read_only: false))
+}
+
+fn open_disk_impl(
+  path: files.Path,
+  tables: List[kv.Table],
+  format_version: UInt64,
+  read_only: Bool,
+) -> Result[CowBTreeKv, kv.Error]
+  uses FileRead, FileWrite, Handles, RunForever
+{
+  kv.validate_tables(tables)?
+  if tables.length() > max_table_roots {
+    return Err(kv.error(kv.ErrorKind.InvalidArgument, "too many tables"))
+  }
+  let is_present = files.is_present(path)
+  if read_only && !is_present {
+    return Err(kv.error(kv.ErrorKind.NotFound, "database file does not exist"))
+  }
+  let lock = platform.open_lock(path, read_only)?
+  var store = if read_only {
+    match FileRead.open(path) {
+      Ok(reader) => PageStore.DiskRead(reader: own reader, path: copy path, lock: own lock)
+      Err(_) => {
+        own lock.close()
+        return Err(kv.error(kv.ErrorKind.Io, "failed to open database file"))
+      }
+    }
+  } else {
+    match FileWrite.open(path, mode: files.WriteMode.Update) {
+      Ok(opened) => PageStore.Disk(file: own opened, path: copy path, lock: own lock, read_only: false)
+      Err(_) => {
+        own lock.close()
+        return Err(kv.error(kv.ErrorKind.Io, "failed to open database file"))
+      }
+    }
+  }
+  let lock_result = if read_only { store.lock_shared() } else { store.lock_exclusive() }
+  if own lock_result is Err(err) {
+    return Err(own err)
+  }
+  let count_result = mut store.page_count()
+  let setup_result: Result[Unit, kv.Error] = match own count_result {
+    Ok(0) => {
+      if read_only {
+        Err(kv.error(kv.ErrorKind.Corrupt, "empty database file"))
+      } else {
+        initialize_store(mut store, tables.length(), format_version)
+      }
+    }
+    Ok(_) => validate_existing_store(mut store, tables.length(), format_version)
+    Err(err) => Err(own err)
+  }
+  store.unlock()
+  setup_result?
+  Ok(CowBTreeKv(store: own store, format_version, table_count: tables.length(), is_read_only: read_only))
+}
+
+public fn CowBTreeKv.open(path: files.Path, tables: List[kv.Table], format_version: UInt64) -> Result[CowBTreeKv, kv.Error]
+  uses FileRead, FileWrite, Handles, RunForever
+{
+  open_disk_impl(path, tables, format_version, read_only: false)
+}
+
+public fn CowBTreeKv.open_read_only(path: files.Path, tables: List[kv.Table], format_version: UInt64) -> Result[CowBTreeKv, kv.Error]
+  uses FileRead, FileWrite, Handles, RunForever
+{
+  open_disk_impl(path, tables, format_version, read_only: true)
+}
+
+type CowReader(store: mut PageStore, roots: List[UInt64])
+
+impl capability kv.Read for CowReader
+  uses Handles, RunForever
+{
+  fn get(mut self, table: kv.Table, key: List[UInt8]) -> Result[Option[List[UInt8]], kv.Error]
+    uses Handles, RunForever
+  {
+    if table.index >= self.roots.length() {
+      return Err(kv.error(kv.ErrorKind.InvalidArgument, "table index out of bounds"))
+    }
+    let empty: Map[UInt64, List[UInt8]] = [:]
+    tree_get(mut self.store, empty, self.roots[table.index], key)
+  }
+
+  fn contains(mut self, table: kv.Table, key: List[UInt8]) -> Result[Bool, kv.Error]
+    uses Handles, RunForever
+  {
+    if table.index >= self.roots.length() {
+      return Err(kv.error(kv.ErrorKind.InvalidArgument, "table index out of bounds"))
+    }
+    let empty: Map[UInt64, List[UInt8]] = [:]
+    tree_contains(mut self.store, empty, self.roots[table.index], key)
+  }
+
+  fn scan_range(
+    mut self,
+    table: kv.Table,
+    start: kv.Bound,
+    end: kv.Bound,
+    visit: (fn(List[UInt8], List[UInt8]) -> kv.Control modifies captures),
+  ) -> Result[Unit, kv.Error]
+    uses Handles, RunForever
+  {
+    if table.index >= self.roots.length() {
+      return Err(kv.error(kv.ErrorKind.InvalidArgument, "table index out of bounds"))
+    }
+    let empty: Map[UInt64, List[UInt8]] = [:]
+    let _ = tree_scan_recursive(mut self.store, empty, self.roots[table.index], start, end, visit)?
+    Ok(Unit)
+  }
+}
+
+type CowWriter(store: mut PageStore, roots: mut List[UInt64], allocator: mut Allocator)
+
+impl capability kv.Read for CowWriter
+  uses Handles, RunForever
+{
+  fn get(mut self, table: kv.Table, key: List[UInt8]) -> Result[Option[List[UInt8]], kv.Error]
+    uses Handles, RunForever
+  {
+    if table.index >= self.roots.length() {
+      return Err(kv.error(kv.ErrorKind.InvalidArgument, "table index out of bounds"))
+    }
+    tree_get(mut self.store, self.allocator.dirty, self.roots[table.index], key)
+  }
+
+  fn contains(mut self, table: kv.Table, key: List[UInt8]) -> Result[Bool, kv.Error]
+    uses Handles, RunForever
+  {
+    if table.index >= self.roots.length() {
+      return Err(kv.error(kv.ErrorKind.InvalidArgument, "table index out of bounds"))
+    }
+    tree_contains(mut self.store, self.allocator.dirty, self.roots[table.index], key)
+  }
+
+  fn scan_range(
+    mut self,
+    table: kv.Table,
+    start: kv.Bound,
+    end: kv.Bound,
+    visit: (fn(List[UInt8], List[UInt8]) -> kv.Control modifies captures),
+  ) -> Result[Unit, kv.Error]
+    uses Handles, RunForever
+  {
+    if table.index >= self.roots.length() {
+      return Err(kv.error(kv.ErrorKind.InvalidArgument, "table index out of bounds"))
+    }
+    let _ = tree_scan_recursive(mut self.store, self.allocator.dirty, self.roots[table.index], start, end, visit)?
+    Ok(Unit)
+  }
+}
+
+impl capability kv.Write for CowWriter
+  uses Handles, RunForever
+{
+  fn put(mut self, table: kv.Table, key: List[UInt8], value: List[UInt8]) -> Result[Unit, kv.Error]
+    uses Handles, RunForever
+  {
+    if table.index >= self.roots.length() {
+      return Err(kv.error(kv.ErrorKind.InvalidArgument, "table index out of bounds"))
+    }
+    let updated = tree_put(mut self.store, mut self.allocator, self.roots[table.index], key, value)?
+    self.roots[table.index] = updated
+    Ok(Unit)
+  }
+
+  fn delete(mut self, table: kv.Table, key: List[UInt8]) -> Result[Bool, kv.Error]
+    uses Handles, RunForever
+  {
+    if table.index >= self.roots.length() {
+      return Err(kv.error(kv.ErrorKind.InvalidArgument, "table index out of bounds"))
+    }
+    let current_root = self.roots[table.index]
+    if current_root == 0 {
+      return Ok(false)
+    }
+    let outcome = tree_delete_recursive(mut self.store, mut self.allocator, current_root, key)?
+    self.roots[table.index] = outcome.new_page
+    Ok(outcome.deleted)
+  }
+}
+
+public fn CowBTreeKv.read_snapshot[Output: Storable](
+  mut self,
+  body: (fn() -> Result[Output, kv.Error] uses kv.Read),
+) -> Result[Output, kv.Error]
+  uses Handles, RunForever
+{
+  self.store.lock_shared()?
+  let block_result = load_active_superblock(mut self.store)
+  let block = match own block_result {
+    Ok(b) => b
+    Err(err) => {
+      self.store.unlock()
+      return Err(own err)
+    }
+  }
+  let roots_result = match mut self.store.read_page(block.roots_page) {
+    Ok(page) => decode_roots_page(page, block.table_count)
+    Err(err) => Err(own err)
+  }
+  let roots = match own roots_result {
+    Ok(r) => own r
+    Err(err) => {
+      self.store.unlock()
+      return Err(own err)
+    }
+  }
+  let outcome = provide kv.Read from CowReader(store: mut self.store, roots: own roots) {
+    body()
+  }
+  self.store.unlock()
+  outcome
+}
+
+public fn CowBTreeKv.write_transaction[Output: Storable](
+  mut self,
+  body: (fn() -> Result[Output, kv.Error] uses kv.Read, kv.Write),
+) -> Result[Output, kv.Error]
+  uses Handles, RunForever
+{
+  if self.is_read_only {
+    return Err(kv.error(kv.ErrorKind.InvalidArgument, "cannot write to a read-only database"))
+  }
+  self.store.lock_exclusive()?
+  let block = match load_active_superblock(mut self.store) {
+    Ok(b) => b
+    Err(err) => {
+      self.store.unlock()
+      return Err(own err)
+    }
+  }
+  var roots = match mut self.store.read_page(block.roots_page) {
+    Ok(page) => match decode_roots_page(page, block.table_count) {
+      Ok(r) => own r
+      Err(err) => {
+        self.store.unlock()
+        return Err(own err)
+      }
+    }
+    Err(err) => {
+      self.store.unlock()
+      return Err(own err)
+    }
+  }
+  let available, freelist_pages = match load_freelist(mut self.store, block.freelist_page) {
+    Ok(pair) => own pair
+    Err(err) => {
+      self.store.unlock()
+      return Err(own err)
+    }
+  }
+  var allocator = Allocator(next_page: block.page_count, available: own available, freed: [], dirty: [:])
+  let outcome = provide kv.Read, kv.Write from CowWriter(store: mut self.store, roots: mut roots, allocator: mut allocator) {
+    body()
+  }
+  let result: Result[Output, kv.Error] = match own outcome {
+    Err(err) => Err(own err)
+    Ok(value) => {
+      if block.txn_id == UInt64.maximum {
+        self.store.unlock()
+        return Err(kv.error(kv.ErrorKind.Io, "transaction identifier exhausted"))
+      }
+      let roots_page = match mut allocator.allocate() {
+        Ok(id) => id
+        Err(err) => {
+          self.store.unlock()
+          return Err(own err)
+        }
+      }
+      mut allocator.stage(roots_page, encode_roots_page(roots))
+      mut allocator.retire(block.roots_page)
+      for old_freelist_page in freelist_pages {
+        mut allocator.retire(old_freelist_page)
+      }
+      var next_freelist = copy allocator.available
+      for freed_id in allocator.freed {
+        mut next_freelist.push(freed_id)
+      }
+      let freelist_page = match store_freelist(mut allocator, next_freelist) {
+        Ok(id) => id
+        Err(err) => {
+          self.store.unlock()
+          return Err(own err)
+        }
+      }
+      let commit_result = commit_pages(
+        mut self.store,
+        allocator,
+        Superblock(
+          format_version: self.format_version,
+          page_size: cow_page_size,
+          txn_id: block.txn_id + 1,
+          page_count: allocator.next_page,
+          table_count: self.table_count,
+          roots_page,
+          freelist_page,
+        ),
+      )
+      match own commit_result {
+        Ok(_) => Ok(own value)
+        Err(err) => Err(own err)
+      }
+    }
+  }
+  self.store.unlock()
+  result
+}
+
+fn commit_pages(store: mut PageStore, allocator: Allocator, block: Superblock) -> Result[Unit, kv.Error]
+  uses Handles, RunForever
+{
+  mut store.set_page_count(block.page_count)?
+  for page_id, bytes in allocator.dirty {
+    mut store.write_page(page_id, copy bytes)?
+  }
+  mut store.sync()?
+  let target_slot: UInt64 = block.txn_id % 2
+  mut store.write_page(target_slot, encode_superblock(block))?
+  mut store.sync()
+}
+
+public fn CowBTreeKv.clone_to(self, destination: files.Path) -> Result[Unit, kv.Error] {
+  match self.store {
+    Memory(_) => Err(kv.error(kv.ErrorKind.InvalidArgument, "cannot clone in-memory database to a path"))
+    Disk(path, lock, ..) | DiskRead(path, lock, ..) => {
+      lock.lock_shared()?
+      let outcome = platform.clone_file(path, destination)
+      lock.unlock()
+      outcome
+    }
+  }
+}
+
+public fn CowBTreeKv.format_version(self) -> UInt64 {
+  self.format_version
+}
+
+public fn CowBTreeKv.close(own self) -> Result[Unit, kv.Error]
+  uses Handles
+{
+  match own self.store {
+    Memory(_) => Ok(Unit)
+    Disk(file, lock, ..) => {
+      own lock.close()
+      match own file.close() {
+        Ok(_) => Ok(Unit)
+        Err(_) => Err(kv.error(kv.ErrorKind.Io, "failed to close database file"))
+      }
+    }
+    DiskRead(reader, lock, ..) => {
+      own lock.close()
+      match own reader.close() {
+        Ok(_) => Ok(Unit)
+        Err(_) => Err(kv.error(kv.ErrorKind.Io, "failed to close database file"))
+      }
+    }
+  }
+}

@@ -1,0 +1,352 @@
+use kv
+use kv.cow
+use kv.lmdb
+use kv.memory
+use standard.files
+
+let table_alpha: kv.Table = kv.Table(index: 0, name: "alpha")
+let table_beta: kv.Table = kv.Table(index: 1, name: "beta")
+let conformance_tables: List[kv.Table] = [table_alpha, table_beta]
+
+fn push_first_byte(target: mut List[UInt8], bytes: List[UInt8]) {
+  if bytes.length() > 0 {
+    mut target.push(bytes[0])
+  }
+}
+
+fn make_key(index: UInt64) -> List[UInt8] {
+  copy index.to_big_endian_bytes()[..]
+}
+
+fn u64_byte(value: UInt64) -> UInt8 {
+  value.to_big_endian_bytes()[7]
+}
+
+fn make_payload(length: UInt64, seed: UInt8) -> List[UInt8] {
+  var bytes: List[UInt8] = List.with_capacity(length)
+  for index in 0..length {
+    mut bytes.push(u64_byte(index % 251) ^ seed)
+  }
+  bytes
+}
+
+test "cow btree memory pages passes CRUD, rollback, scan, splits, and overflow values"
+  uses Handles, Panic, RunForever
+{
+  var db = cow.CowBTreeKv.open_memory(conformance_tables, format_version: 3).expect("open cow memory")
+  let _ = mut db.write_transaction[Unit](fn() {
+    kv.Write.put(table_alpha, [], [])?
+    kv.Write.put(table_alpha, [0], [])?
+    kv.Write.put(table_alpha, [1], [10])?
+    kv.Write.put(table_beta, [2], [20])?
+    Ok(Unit)
+  }).expect("seed")
+  let failed: Result[Unit, kv.Error] = mut db.write_transaction[Unit](fn() {
+    kv.Write.put(table_alpha, [1], [99])?
+    kv.Write.put(table_beta, [3], [30])?
+    Err(kv.error(kv.ErrorKind.InvalidArgument, "abort"))
+  })
+  assert failed is Err(_)
+  let empty_k, zero_k, one_k, two_k, three_k = mut db.read_snapshot[
+    (Option[List[UInt8]], Option[List[UInt8]], Option[List[UInt8]], Option[List[UInt8]], Option[List[UInt8]])
+  ](fn() {
+    Ok((
+      kv.Read.get(table_alpha, [])?,
+      kv.Read.get(table_alpha, [0])?,
+      kv.Read.get(table_alpha, [1])?,
+      kv.Read.get(table_beta, [2])?,
+      kv.Read.get(table_beta, [3])?,
+    ))
+  }).expect("verify rollback")
+  assert empty_k == Some([])
+  assert zero_k == Some([])
+  assert one_k == Some([10])
+  assert two_k == Some([20])
+  assert three_k is None
+
+  let large = make_payload(12000, seed: 42)
+  let _ = mut db.write_transaction[Unit](fn() {
+    var index: UInt64 = 300
+    while index > 0 {
+      index -= 1
+      kv.Write.put(table_alpha, make_key(index), make_payload(24, seed: u64_byte(index % 255)))?
+    }
+    kv.Write.put(table_beta, [9, 9], copy large)?
+    Ok(Unit)
+  }).expect("bulk put and overflow")
+  let _ = mut db.write_transaction[Unit](fn() {
+    var index: UInt64 = 0
+    while index < 150 {
+      let _ = kv.Write.delete(table_alpha, make_key(index))?
+      index += 1
+    }
+    Ok(Unit)
+  }).expect("bulk delete")
+  let count, first_remaining, large_read = mut db.read_snapshot[(UInt64, Option[List[UInt8]], Option[List[UInt8]])](fn() {
+    var seen: UInt64 = 0
+    kv.scan_all(table_alpha, fn(key, _) modifies seen {
+      if key.length() == 8 && seen < UInt64.maximum { seen += 1 }
+      kv.Control.Continue
+    })?
+    Ok((seen, kv.Read.get(table_alpha, make_key(150))?, kv.Read.get(table_beta, [9, 9])?))
+  }).expect("verify splits and overflow")
+  assert count == 150
+  assert first_remaining == Some(make_payload(24, seed: 150))
+  assert large_read == Some(own large)
+}
+
+test "cow btree file backend persists, clones, rejects format mismatch, and matches memory"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Random, RunForever
+{
+  let directory = files.create_temporary_directory(files.temporary_root(), prefix: "strat-kv-cow-").expect("temp dir")
+  let path = directory.join("store.db")
+  let clone_path = directory.join("clone.db")
+  var db = cow.CowBTreeKv.open(path, conformance_tables, format_version: 5).expect("open cow file")
+  let large = make_payload(9500, seed: 7)
+  match mut db.write_transaction[Unit](fn() {
+    kv.Write.put(table_alpha, [0, 1], [1])?
+    kv.Write.put(table_alpha, [0, 2], [2])?
+    kv.Write.put(table_alpha, [0, 255], [3])?
+    kv.Write.put(table_alpha, [1, 0], [4])?
+    kv.Write.put(table_alpha, [255, 1], [5])?
+    kv.Write.put(table_alpha, [255, 2], [6])?
+    kv.Write.put(table_beta, [7], copy large)?
+    Ok(Unit)
+  }) {
+    Ok(_) => {}
+    Err(err) => Panic.crash("seed file: ${err.message}")
+  }
+  db.clone_to(clone_path).expect("clone file")
+  let _ = own db.close()
+
+  let wrong_version = cow.CowBTreeKv.open(path, conformance_tables, format_version: 6)
+  assert wrong_version is Err(err) && err.kind is FormatMismatch
+
+  var cloned = cow.CowBTreeKv.open(clone_path, conformance_tables, format_version: 5).expect("open clone")
+  let _ = mut cloned.write_transaction[Unit](fn() {
+    kv.Write.put(table_alpha, [0, 1], [99])?
+    Ok(Unit)
+  }).expect("mutate clone")
+  let cloned_value = mut cloned.read_snapshot[Option[List[UInt8]]](fn() {
+    kv.Read.get(table_alpha, [0, 1])
+  }).expect("read clone")
+  let _ = own cloned.close()
+  assert cloned_value == Some([99])
+
+  var reopened = cow.CowBTreeKv.open_read_only(path, conformance_tables, format_version: 5).expect("open read only")
+  let orig_value, orig_large = mut reopened.read_snapshot[(Option[List[UInt8]], Option[List[UInt8]])](fn() {
+    Ok((kv.Read.get(table_alpha, [0, 1])?, kv.Read.get(table_beta, [7])?))
+  }).expect("read original")
+  let read_only_write: Result[Unit, kv.Error] = mut reopened.write_transaction[Unit](fn() { Ok(Unit) })
+  let _ = own reopened.close()
+  assert orig_value == Some([1])
+  assert orig_large == Some(own large)
+  assert read_only_write is Err(err) && err.kind is InvalidArgument
+  let _ = files.remove_all(directory)
+}
+
+test "lmdb backend persists, rolls back, scans, resizes, clones, and rejects format mismatch"
+  uses Environment, FileRead, FileWrite, Panic, Random, RunForever
+{
+  let directory = files.create_temporary_directory(files.temporary_root(), prefix: "strat-kv-lmdb-").expect("temp dir")
+  let path = directory.join("store.lmdb")
+  let clone_path = directory.join("clone.lmdb")
+  var db = lmdb.LmdbKv.open(path, conformance_tables, format_version: 5).expect("open lmdb")
+  let large = make_payload(12000, seed: 19)
+  match mut db.write_transaction[Unit](fn() {
+    kv.Write.put(table_alpha, [], [])?
+    kv.Write.put(table_alpha, [0, 1], [1])?
+    kv.Write.put(table_alpha, [0, 2], [2])?
+    kv.Write.put(table_alpha, [0, 255], [3])?
+    kv.Write.put(table_alpha, [1, 0], [4])?
+    kv.Write.put(table_alpha, [255, 1], [5])?
+    kv.Write.put(table_alpha, [255, 2], [6])?
+    kv.Write.put(table_beta, [7], copy large)?
+    Ok(Unit)
+  }) {
+    Ok(_) => {}
+    Err(err) => Panic.crash("seed lmdb: ${err.message}")
+  }
+  let aborted: Result[Unit, kv.Error] = mut db.write_transaction[Unit](fn() {
+    kv.Write.put(table_alpha, [0, 1], [88])?
+    kv.Write.put(table_beta, [8], [88])?
+    Err(kv.error(kv.ErrorKind.InvalidArgument, "rollback"))
+  })
+  assert aborted is Err(_)
+  db.clone_to(clone_path).expect("clone lmdb")
+  let _ = own db.close()
+
+  let wrong_version = lmdb.LmdbKv.open(path, conformance_tables, format_version: 6)
+  assert wrong_version is Err(err) && err.kind is FormatMismatch
+
+  var cloned = lmdb.LmdbKv.open(clone_path, conformance_tables, format_version: 5).expect("open lmdb clone")
+  let _ = mut cloned.write_transaction[Unit](fn() {
+    kv.Write.put(table_alpha, [0, 1], [99])?
+    Ok(Unit)
+  }).expect("mutate lmdb clone")
+  let cloned_value = mut cloned.read_snapshot[Option[List[UInt8]]](fn() {
+    kv.Read.get(table_alpha, [0, 1])
+  }).expect("read lmdb clone")
+  let _ = own cloned.close()
+  assert cloned_value == Some([99])
+
+  var reopened = lmdb.LmdbKv.open_read_only(path, conformance_tables, format_version: 5).expect("open lmdb ro")
+  let empty_k, orig_one, orig_eight, orig_large, zero_prefix, max_prefix, bounded, stopped = mut reopened.read_snapshot[
+    (Option[List[UInt8]], Option[List[UInt8]], Option[List[UInt8]], Option[List[UInt8]], List[UInt8], List[UInt8], List[UInt8], List[UInt8])
+  ](fn() {
+    var zero_prefix: List[UInt8] = []
+    kv.scan_prefix(table_alpha, [0], fn(_, value) modifies zero_prefix {
+      push_first_byte(mut zero_prefix, value)
+      kv.Control.Continue
+    })?
+    var max_prefix: List[UInt8] = []
+    kv.scan_prefix(table_alpha, [255], fn(_, value) modifies max_prefix {
+      push_first_byte(mut max_prefix, value)
+      kv.Control.Continue
+    })?
+    var bounded: List[UInt8] = []
+    kv.Read.scan_range(
+      table_alpha,
+      start: kv.Bound.Excluded(key: [0, 1]),
+      end: kv.Bound.Included(key: [1, 0]),
+      fn(_, value) modifies bounded {
+        push_first_byte(mut bounded, value)
+        kv.Control.Continue
+      },
+    )?
+    var stopped: List[UInt8] = []
+    kv.scan_all(table_alpha, fn(_, value) modifies stopped {
+      push_first_byte(mut stopped, value)
+      if stopped.length() == 2 { kv.Control.Stop } else { kv.Control.Continue }
+    })?
+    Ok((
+      kv.Read.get(table_alpha, [])?,
+      kv.Read.get(table_alpha, [0, 1])?,
+      kv.Read.get(table_beta, [8])?,
+      kv.Read.get(table_beta, [7])?,
+      own zero_prefix,
+      own max_prefix,
+      own bounded,
+      own stopped,
+    ))
+  }).expect("verify lmdb")
+  let read_only_write: Result[Unit, kv.Error] = mut reopened.write_transaction[Unit](fn() { Ok(Unit) })
+  let _ = own reopened.close()
+  assert empty_k == Some([])
+  assert orig_one == Some([1])
+  assert orig_eight is None
+  assert orig_large == Some(own large)
+  assert zero_prefix == [1, 2, 3]
+  assert max_prefix == [5, 6]
+  assert bounded == [2, 3, 4]
+  assert stopped == [1, 2]
+  assert read_only_write is Err(err) && err.kind is InvalidArgument
+  let _ = files.remove_all(directory)
+}
+
+test "cow btree and lmdb match memory kv across mixed mutations and scans"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Random, RunForever
+{
+  let directory = files.create_temporary_directory(files.temporary_root(), prefix: "strat-kv-diff-").expect("temp dir")
+  var mem = memory.MemoryKv.open(conformance_tables, format_version: 1).expect("open memory")
+  var cw = cow.CowBTreeKv.open(directory.join("cow.db"), conformance_tables, format_version: 1).expect("open cow")
+  var lm = lmdb.LmdbKv.open(directory.join("lmdb.db"), conformance_tables, format_version: 1).expect("open lmdb")
+
+  var index: UInt64 = 0
+  while index < 200 {
+    let key = make_key((index * 73) % 211)
+    let value = make_payload(16 + (index % 5) * 200, seed: u64_byte(index % 251))
+    let _ = mut mem.write_transaction[Unit](fn() {
+      kv.Write.put(table_alpha, copy key, copy value)?
+      Ok(Unit)
+    }).expect("mem put")
+    match mut cw.write_transaction[Unit](fn() {
+      kv.Write.put(table_alpha, copy key, copy value)?
+      Ok(Unit)
+    }) {
+      Ok(_) => {}
+      Err(err) => Panic.crash("cow put: ${err.message}")
+    }
+    let _ = mut lm.write_transaction[Unit](fn() {
+      kv.Write.put(table_alpha, copy key, copy value)?
+      Ok(Unit)
+    }).expect("lmdb put")
+    if index % 3 == 0 {
+      let del_key = make_key((index * 19) % 211)
+      let _ = mut mem.write_transaction[Bool](fn() { kv.Write.delete(table_alpha, copy del_key) }).expect("mem del")
+      let _ = mut cw.write_transaction[Bool](fn() { kv.Write.delete(table_alpha, copy del_key) }).expect("cow del")
+      let _ = mut lm.write_transaction[Bool](fn() { kv.Write.delete(table_alpha, copy del_key) }).expect("lmdb del")
+    }
+    index += 1
+  }
+
+  let mem_rows = mut mem.read_snapshot[List[(List[UInt8], List[UInt8])]](fn() {
+    var rows: List[(List[UInt8], List[UInt8])] = []
+    kv.scan_all(table_alpha, fn(k, v) modifies rows {
+      mut rows.push((copy k, copy v))
+      kv.Control.Continue
+    })?
+    Ok(own rows)
+  }).expect("mem scan")
+  let cow_rows = mut cw.read_snapshot[List[(List[UInt8], List[UInt8])]](fn() {
+    var rows: List[(List[UInt8], List[UInt8])] = []
+    kv.scan_all(table_alpha, fn(k, v) modifies rows {
+      mut rows.push((copy k, copy v))
+      kv.Control.Continue
+    })?
+    Ok(own rows)
+  }).expect("cow scan")
+  let lmdb_rows = mut lm.read_snapshot[List[(List[UInt8], List[UInt8])]](fn() {
+    var rows: List[(List[UInt8], List[UInt8])] = []
+    kv.scan_all(table_alpha, fn(k, v) modifies rows {
+      mut rows.push((copy k, copy v))
+      kv.Control.Continue
+    })?
+    Ok(own rows)
+  }).expect("lmdb scan")
+
+  let _ = own mem.close()
+  let _ = own cw.close()
+  let _ = own lm.close()
+  let _ = files.remove_all(directory)
+
+  assert cow_rows == mem_rows
+  assert lmdb_rows == mem_rows
+}
+
+test "cow btree falls back to valid superblock when newer slot is corrupted"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Random, RunForever
+{
+  let directory = files.create_temporary_directory(files.temporary_root(), prefix: "strat-kv-corrupt-").expect("temp dir")
+  let path = directory.join("store.db")
+  var db = cow.CowBTreeKv.open(path, conformance_tables, format_version: 2).expect("open")
+  let _ = mut db.write_transaction[Unit](fn() {
+    kv.Write.put(table_alpha, [1], [10])?
+    Ok(Unit)
+  }).expect("tx 2")
+  let _ = mut db.write_transaction[Unit](fn() {
+    kv.Write.put(table_alpha, [1], [20])?
+    Ok(Unit)
+  }).expect("tx 3")
+  let _ = own db.close()
+
+  var raw = FileWrite.open(path, mode: files.WriteMode.Update).expect("open raw")
+  let _ = mut raw.write_at(offset: 4096 + 64, bytes: [255]).expect("corrupt slot 1")
+  let _ = own raw.close()
+
+  var recovered = cow.CowBTreeKv.open_read_only(path, conformance_tables, format_version: 2).expect("recover")
+  let value = mut recovered.read_snapshot[Option[List[UInt8]]](fn() {
+    kv.Read.get(table_alpha, [1])
+  }).expect("read recovered")
+  let _ = own recovered.close()
+
+  var raw_both = FileWrite.open(path, mode: files.WriteMode.Update).expect("open raw both")
+  let _ = mut raw_both.write_at(offset: 64, bytes: [255]).expect("corrupt slot 0")
+  let _ = own raw_both.close()
+
+  let broken = cow.CowBTreeKv.open_read_only(path, conformance_tables, format_version: 2)
+  let _ = files.remove_all(directory)
+
+  assert value == Some([10])
+  assert broken is Err(err) && err.kind is Corrupt
+}
