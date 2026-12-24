@@ -2384,6 +2384,9 @@ linked.
 | Foreign type | Its C type | The same |
 | Result `Option` of a foreign type | Its C type, where `NULL` or a negative integer is `None` | The same |
 
+C converts each number that it gives to a `Bool`: every number but zero is
+`true`.
+
 Callers prove `requires`. The compiler trusts `ensures`, `modifies`, `cost`,
 and `uses`, so a wrong clause can make a false proof. C must not keep a
 pointer that it receives after it returns, except a function that captures
@@ -2502,8 +2505,9 @@ it, and a false `ensures` in it can make a false proof anywhere in the project.
 
 A manifest names no directory, because a library's location differs between
 machines. For a library outside the C compiler's search path, name its
-directories in `STRAT_CFLAGS`. A program loads the shared library that `strat`
-finds there, so it holds the path of that directory. On macOS the
+directories in `STRAT_CFLAGS`. A directory may hold a shared library or an
+archive of the name, and `strat` prefers the shared one. A program loads a shared
+library, so it holds the path of the directory where `strat` finds it. On macOS the
 library names itself: its install name must be an absolute path or start with
 `@rpath/`, else the program does not start. Foreign code cannot declare a
 thread-local variable.
@@ -2525,7 +2529,8 @@ The flags that `strat` requires come after them, so `-std=gnu11` in
 file.
 
 Every command compiles the foreign code of the packages that it checks. A
-change to a header or a companion runs the tests that reach its module again.
+change to a header, a companion, or a file that inline assembly embeds runs the
+tests that reach its module again.
 
 ## Appendix: The strat Command
 
