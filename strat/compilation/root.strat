@@ -25,6 +25,7 @@ use schedule
 use specialization
 use standard.binary
 use standard.graph
+use standard.ordering
 use standard_library.intrinsic
 use standard_library.well_known
 use support.diagnostic
@@ -64,6 +65,23 @@ fn list_prover_roots() -> List[identity.DefinitionId] {
   own roots
 }
 
+fn list_required(
+  store: mut database.Store,
+  roots: List[identity.DefinitionId],
+  compiled: Set[specialization.Instance],
+) -> Result[List[identity.StableKey], kv.Error]
+  uses Panic, RunForever
+{
+  let unspecialized = compiled.filter_map(fn(instance) {
+    if instance.arguments.is_empty() { Some(instance.definition.stable_key()) } else { None }
+  })
+  mut store.list_requirements(roots.map(fn(id) { id.stable_key() }), Set.from_elements(own unspecialized))
+}
+
+fn list_loaded(definitions: core.Program, keys: List[identity.StableKey]) -> List[identity.DefinitionId] {
+  keys.filter_map(fn(key) { definitions.find_key(key).map(fn(definition) { definition.id() }) })
+}
+
 public fn prepare_inputs(
   store: mut database.Store,
   definitions: mut core.Program,
@@ -72,12 +90,38 @@ public fn prepare_inputs(
 ) -> Result[List[identity.DefinitionId], kv.Error]
   uses Panic, RunForever
 {
-  let unspecialized = compiled.filter_map(fn(instance) {
-    if instance.arguments.is_empty() { Some(instance.definition.stable_key()) } else { None }
-  })
-  let required = mut store.list_requirements(roots.map(fn(id) { id.stable_key() }), Set.from_elements(own unspecialized))?
+  let required = list_required(mut store, roots, compiled)?
   workspace.load_required(mut store, mut definitions, required)?
-  Ok(required.filter_map(fn(key) { definitions.find_key(key).map(fn(definition) { definition.id() }) }))
+  Ok(list_loaded(definitions, required))
+}
+
+let definitions_per_job: UInt64 = 64
+
+fn decode_definitions(rows: List[database.StageBlob]) -> Result[List[core.Definition], kv.Error] {
+  var decoded: List[core.Definition] = List.with_capacity(rows.length())
+  for row in rows { mut decoded.push(workspace.decode_definition(row.definition_id, row.blob)?) }
+  Ok(own decoded)
+}
+
+fn load_closure_definitions(
+  store: mut database.Store,
+  definitions: mut core.Program,
+  roots: List[identity.DefinitionId],
+  worker_count: UInt64,
+) -> Result[List[identity.DefinitionId], kv.Error]
+  uses Panic, RunForever, Tasks
+{
+  let required = list_required(mut store, roots, compiled: [])?
+  let rows = workspace.read_required(mut store, mut definitions, required)?
+  let job_count = (rows.length() + definitions_per_job - 1) / definitions_per_job
+  let decoded = schedule.run_each(List.generate(job_count, fn(job) { job }), worker_count, weigh: fn(_) { 1 }, work: fn(job) {
+    let start = job * definitions_per_job
+    decode_definitions(rows[start..ordering.min(start + definitions_per_job, rows.length())])
+  })
+  for listed in own decoded {
+    for definition in own listed? { mut definitions.insert(own definition) }
+  }
+  Ok(list_loaded(definitions, required))
 }
 
 public fn expand_code(
@@ -131,7 +175,7 @@ public fn load_run_closure(
 {
   var seeds = mut store.declared_ids(program_roots.list_standard_definitions(includes_tests))?
   mut seeds.append_items(entries)
-  let definitions = prepare_inputs(mut store, mut core_definitions, seeds, compiled: [])?
+  let definitions = load_closure_definitions(mut store, mut core_definitions, seeds, worker_count)?
   let roots = program_roots.list_run_roots(core_definitions, entries, includes_tests)
   mut evaluations.load_constants(mut store, core_definitions, fresh: [])?
   workspace.load_diagnostic_sources(mut store, mut file_table, core_definitions, definitions)?
@@ -420,15 +464,8 @@ public fn lower_and_check(
   Ok(Lowered(own mir_table, own ownership_facts, own status, own evaluations))
 }
 
-fn instantiate(
-  core_definitions: core.Program, code: mir.Code, instance: specialization.Instance,
-) -> Option[mir.ExpandedBody]
-  uses Panic, RunForever
-{
-  let is_normalized = !instance.arguments.is_empty() || !code.mentions_plain_view
-  if is_normalized && !instance.has_concrete_arguments() { return None }
-  let graph, dependencies = builder.instantiate(core_definitions, instance)
-  Some(mir.ExpandedBody(own graph, own dependencies))
+fn is_instantiated(instance: specialization.Instance, code: mir.Code) -> Bool {
+  instance.has_concrete_arguments() || (instance.arguments.is_empty() && code.mentions_plain_view)
 }
 
 public fn expand_instance(
@@ -440,55 +477,67 @@ public fn expand_instance(
 {
   if mir_table.instances.contains(instance) { return }
   let Some(code) = mir_table.find_code(instance.definition) else { return }
-  if instantiate(core_definitions, code, instance) is Some(expanded) {
+  if is_instantiated(instance, code) && builder.instantiate(core_definitions, instance) is Some(expanded) {
     mut mir_table.instances.insert(copy instance, own expanded)
   }
 }
 
 type ReachedCode(
   instance: specialization.Instance,
+  template: Option[mir.BodyPart],
   expanded: Option[mir.ExpandedBody],
   references: Set[specialization.Instance],
 )
+
+fn list_references(
+  core_definitions: core.Program, instance: specialization.Instance, graph: mir.Graph,
+) -> Set[specialization.Instance]
+  uses Panic, RunForever
+{
+  var references: Set[specialization.Instance] = []
+  for reference in callee.list_body_references(core_definitions, instance.arguments, graph) {
+    mut references.insert(specialization.canonicalize(core_definitions, reference))
+  }
+  own references
+}
+
+fn expand_concrete(core_definitions: core.Program, instance: own specialization.Instance) -> ReachedCode
+  uses Panic, RunForever
+{
+  let expanded = builder.instantiate(core_definitions, instance)
+  let references = match expanded {
+    Some(body) => list_references(core_definitions, instance, body.graph)
+    None => []
+  }
+  ReachedCode(own instance, template: None, own expanded, own references)
+}
 
 fn expand_reached(
   core_definitions: core.Program, mir_table: mir.MirTable, instance: own specialization.Instance,
 ) -> ReachedCode
   uses Panic, RunForever
 {
-  var references: Set[specialization.Instance] = []
-  let Some(code) = mir_table.find_code(instance.definition) else {
-    return ReachedCode(own instance, expanded: None, own references)
+  if instance.has_concrete_arguments() { return expand_concrete(core_definitions, own instance) }
+  var lowered: Option[mir.BodyPart] = None
+  if mir_table.find_body_part(instance.definition) is None {
+    let definition = core_definitions.find(instance.definition).expect("missing Core definition for MIR lowering")
+    lowered = Some(builder.lower_definition(core_definitions, definition))
   }
-  let expanded = instantiate(core_definitions, code, instance)
-  let listed = match expanded {
-    Some(body) => callee.list_body_references(core_definitions, instance.arguments, body.graph)
-    None => match code.graph {
-      Some(graph) => callee.list_body_references(core_definitions, instance.arguments, graph)
-      None => []
-    }
+  let part = match lowered {
+    Some(fresh) => fresh
+    None => mir_table.find_body_part(instance.definition).expect("a reached definition has no MIR")
   }
-  for reference in listed { mut references.insert(specialization.canonicalize(core_definitions, reference)) }
-  ReachedCode(own instance, own expanded, own references)
-}
-
-fn lower_reached_bodies(
-  core_definitions: core.Program,
-  mir_table: mut mir.MirTable,
-  instances: List[specialization.Instance],
-  worker_count: UInt64,
-)
-  uses Panic, RunForever, Tasks
-{
-  var missing = instances.filter_map(fn(instance) {
-    if mir_table.find_body_part(instance.definition) is None { Some(instance.definition) } else { None }
-  })
-  mut missing.sort_unique()
-  let lowered = schedule.run_each(own missing, worker_count, weigh: fn(_) { 1 }, work: fn(id) {
-    let definition = core_definitions.find(id).expect("missing Core definition for MIR lowering")
-    (id, builder.lower_definition(core_definitions, definition))
-  })
-  for (id, part) in own lowered { mut mir_table.insert_body_part(id, own part) }
+  let Body(code) | Initializer(code) = part else {
+    return ReachedCode(own instance, template: own lowered, expanded: None, references: [])
+  }
+  if is_instantiated(instance, code) {
+    return expand_concrete(core_definitions, own instance) with (template: own lowered)
+  }
+  let references = match code.graph {
+    Some(graph) => list_references(core_definitions, instance, graph)
+    None => []
+  }
+  ReachedCode(own instance, template: own lowered, expanded: None, own references)
 }
 
 fn reach_code(
@@ -511,13 +560,13 @@ fn reach_code(
         if !(instance.definition is Constant(_)) { mut instances.push(own instance) }
       }
     }
-    lower_reached_bodies(definitions, mut mir_table, instances, worker_count)
     let expansions = schedule.run_each(own instances, worker_count, weigh: fn(_) { 1 }, work: fn(instance) {
       expand_reached(definitions, mir_table, own instance)
     })
     frontier = []
     for code in own expansions {
-      let (instance, expanded, references) = own code
+      let (instance, template, expanded, references) = own code
+      if own template is Some(part) { mut mir_table.insert_body_part(instance.definition, own part) }
       if own expanded is Some(body) { mut mir_table.instances.insert(own instance, own body) }
       for reference in own references { if !known.contains(reference) { mut frontier.push(own reference) } }
     }
