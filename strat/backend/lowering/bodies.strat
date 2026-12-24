@@ -1,0 +1,541 @@
+use backend.emission
+use backend.expansion
+use backend.interfaces
+use backend.lowering.assignments
+use backend.lowering.calls
+use backend.lowering.operands
+use backend.lowering.places
+use backend.lowering.provenance
+use backend.lowering.scalars
+use backend.lowering.structures
+use backend.layout
+use backend.numbers
+use backend.routines
+use backend.scalar
+use backend.ssa
+use backend.structural_plans
+use backend.symbol
+use backend.type_layouts
+use backend.values
+use core
+use core.identity
+use core.types
+use mir.mir
+use mir.signature as callable
+use standard.math
+use standard_library.well_known
+use support.source
+
+public type LoweredBody(
+  body: emission.Body,
+  texts: expansion.Texts,
+  positions: List[source.NodeId],
+  literals: List[places.LiteralData],
+  callees: List[structural_plans.Callee],
+)
+
+type OpenLoop(loop: emission.Loop, counted: Option[(expansion.Counting, expansion.Counter)])
+
+type Flow(arrivals: Map[UInt64, List[emission.Arrival]], loops: Map[UInt64, OpenLoop], headers: Set[UInt64])
+
+type Function(
+  dependencies: view mir.BodyDependencies,
+  drops: structures.Drops,
+  returned: Option[layout.Layout],
+  returned_type: types.Type,
+  result_address: Option[ssa.ValueId],
+  returned_local: Option[UInt64],
+)
+
+fn Flow.jump(mut self, writer: emission.Writer, target: UInt64) {
+  mut self.arrivals.get_or_insert(target, default: []).push(writer.leave([]))
+}
+
+fn Flow.repeat(self, writer: mut emission.Writer, head: UInt64)
+  uses Panic
+{
+  let open = self.loops.get(head).expect("a jump repeats a loop that is not open")
+  let arguments = match open.counted {
+    Some((counting, counter)) => counting.advance(mut writer, counter).arguments()
+    None => []
+  }
+  mut writer.repeat(open.loop, arguments)
+}
+
+fn find_returned_local(body: mir.GraphBody) -> Option[UInt64] {
+  var returned: Option[UInt64] = None
+  for basic in body.blocks {
+    if basic.terminator is Return(value) {
+      let Some(Use(place: (root: Local(local), projections), ..)) = value else { return None }
+      if !projections.is_empty() || body.parameters.contains(local) || (returned is Some(other) && other != local) {
+        return None
+      }
+      returned = Some(local)
+    }
+  }
+  returned
+}
+
+fn list_bound_locals(body: mir.GraphBody) -> Set[UInt64] {
+  var bound: Set[UInt64] = []
+  for basic in body.blocks {
+    for statement in basic.statements {
+      if statement.kind is Basic(Bind(local, ..)) { mut bound.insert(local) }
+    }
+  }
+  own bound
+}
+
+fn reserve_locals(
+  layouts: mut type_layouts.TypeLayouts, output: mut places.Output, locals: mut places.Locals,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let bound = list_bound_locals(locals.body)
+  for local, info in locals.body.locals.enumerate() {
+    if locals.bindings.contains(local) || info.kind is Source(storage: Proof, ..) { continue }
+    if bound.contains(local) {
+      if info.has_several_bindings {
+        let pointer = layout.lay_out_pointer(layout.PointerKind.Environment, scalar.PointerWidth.Bits64)
+        mut locals.bindings.insert(local, places.Binding.Through(values.reserve_storage(mut output.writer, pointer)))
+      }
+      continue
+    }
+    let contents = places.laid_out(mut layouts.find(info.local_type))?
+    let location = if contents.size > 0 {
+      values.reserve_storage(mut output.writer, contents)
+    } else {
+      let address = numbers.make_constant(mut output.writer, scalar.Scalar.Pointer, bits: contents.alignment)
+      values.locate_memory(mut output.writer.enter_memory(ssa.RegionRoot.StaticData, address))
+    }
+    mut locals.bindings.insert(local, places.Binding.At(own location))
+  }
+  Ok(Unit)
+}
+
+fn bind(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: mut places.Locals,
+  local: UInt64,
+  source: mir.Place,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let located = places.locate(mut layouts, mut output, locals, source)?
+  let expected = locals.body.locals[local].local_type
+  let entered = if located.type != expected && located.type is View(_) && !(expected is View(_)) {
+    places.enter_view(layouts, mut output.writer, located)?
+  } else if located.type is Mut(inner) && !(expected is Mut(_)) {
+    places.TypedLocation(location: places.follow(mut output.writer, located.location)?, type: copy inner)
+  } else {
+    own located
+  }
+  if locals.bindings.get(local) is Some(Through(pointer)) {
+    let contents = places.laid_out(mut layouts.find(entered.type))?
+    let address = values.address_of(mut output.writer, entered.location, bytes: contents.size)
+    return places.accept(pointer.store(mut output.writer, scalar.Scalar.Pointer, address))
+  }
+  mut locals.bindings.insert(local, places.Binding.At(own entered.location))
+  Ok(Unit)
+}
+
+fn lower_basic(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: mut places.Locals,
+  capabilities: calls.Capabilities,
+  basic: mir.Basic,
+  origin: core.Origin,
+) -> Result[calls.Completion, places.LoweringError]
+  uses Panic, RunForever
+{
+  match basic {
+    Assign(target, value, ..) => {
+      let site = mut output.enter(origin)
+      assignments.assign(mut layouts, mut output, locals, target, value, site)?
+    }
+    Call(destination, call) =>
+      return calls.lower_call(mut layouts, mut output, locals, capabilities, call, destination)
+    Bind(local, source, ..) => if !(locals.body.locals[local].kind is Source(storage: Proof, ..)) {
+      bind(mut layouts, mut output, mut locals, local, source)?
+    }
+    Assert(condition, message) => {
+      let holds = scalars.read_number(mut layouts, mut output, locals, condition)?
+      let site = mut output.enter(origin)
+      expansion.check_assertion(mut output.writer, mut output.failures, holds.value, copy message, site)
+    }
+    Echo(text) => {
+      let located = operands.locate_operand(mut layouts, mut output, locals, text)?
+      let stored = places.open_storage(mut layouts, places.enter_view(layouts, mut output.writer, located)?)?
+      let site = mut output.enter(origin)
+      places.accept(expansion.echo_text(layouts.layouts(), mut output.writer, stored, site))?
+    }
+    Live(_) | Dead(_) | LoanStart(..) | LoanEnd(_) => {}
+  }
+  Ok(calls.Completion.Completes)
+}
+
+fn lower_statement(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: mut places.Locals,
+  capabilities: calls.Capabilities,
+  statement: mir.GraphStatement,
+) -> Result[calls.Completion, places.LoweringError]
+  uses Panic, RunForever
+{
+  match statement.kind {
+    Basic(basic) => return lower_basic(mut layouts, mut output, mut locals, capabilities, basic, statement.origin)
+    ProofWrite(..) => {}
+    ProvideStart(..) | ProvideEnd => todo
+    Drop(place) => {
+      let located = places.locate(mut layouts, mut output, locals, place)?
+      structures.drop_located(mut layouts, mut output, located)?
+    }
+    DropVariantStorage(place, variant) => {
+      let located = places.locate(mut layouts, mut output, locals, place)?
+      structures.free_variant_box(mut layouts, mut output, located, variant)?
+    }
+  }
+  Ok(calls.Completion.Completes)
+}
+
+fn count_iterations(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  flow: mut Flow,
+  head: mir.LoopHead,
+  range: mir.Iteration.Range,
+  index: UInt64,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let first = scalars.read_number(mut layouts, mut output, locals, range.start)?
+  let stop = scalars.read_number(mut layouts, mut output, locals, range.stop)?
+  let Integer(type) = first.numeric else { Panic.crash("a loop counts through floats") }
+  let counted_type = type_layouts.strip_refinements(layouts.definitions(), mir.extract_operand_type(range.start))
+  let counting = expansion.Counting(
+    stop: stop.value, type, is_inclusive: range.is_inclusive, skips_surrogates: counted_type is Primitive(Character),
+  )
+  let initial = counting.start(mut output.writer, first.value)
+  let entry = mut output.writer.start_loop(initial.arguments(), counting.types())
+  let counter = counting.receive(entry.parameters).expect("a loop does not receive its counter")
+  mut flow.loops.insert(index, OpenLoop(loop: entry.loop, counted: Some((counting, counter))))
+  let arms = mut output.writer.branch(counting.has_next(mut output.writer, counter))
+  mut output.writer.resume(arms.no)
+  mut flow.jump(output.writer, head.after)
+  mut output.writer.resume(arms.yes)
+  let part = locals.locate(mut output.writer, head.part)?
+  places.accept(part.store(mut output.writer, first.numeric.scalar(), values.hold_number(counter.position)))?
+  mut flow.jump(output.writer, head.body.entry)
+  Ok(Unit)
+}
+
+fn pull_iterations(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: mut places.Locals,
+  capabilities: calls.Capabilities,
+  flow: mut Flow,
+  head: mir.LoopHead,
+  pull: mir.Iteration.Pull,
+  index: UInt64,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let entry = mut output.writer.start_loop([], types: [])
+  mut flow.loops.insert(index, OpenLoop(loop: entry.loop, counted: None))
+  let origin = mut output.enter(pull.next_origin)
+  let pulled = calls.pull(mut layouts, mut output, locals, capabilities, pull.next, pull.cursor, origin)?
+  let option = places.laid_out(mut layouts.find(pulled.type))?
+  let selection = places.accept(values.switch_variant(
+    layouts.layouts(), mut output.writer, pulled.location, option,
+    targets: [Some(head.body.entry), Some(head.after)],
+  ))?
+  for arm in selection {
+    mut output.writer.resume(arm.point)
+    let target = arm.target.expect("an option has a third variant")
+    if target == head.body.entry {
+      let present = types.VariantIndex(well_known.Variant.OptionSome.index())
+      let element = places.locate_variant_field(
+        mut layouts, mut output.writer, pulled, present, types.FieldIndex(0),
+      )?
+      let part_type = locals.body.locals[head.part].local_type
+      if element.type != part_type && element.type is View(_) && !(part_type is View(_)) {
+        let viewed = places.enter_view(layouts, mut output.writer, element)?
+        mut locals.bindings.insert(head.part, places.Binding.At(own viewed.location))
+      } else {
+        let value = operands.read_as(mut layouts, mut output.writer, element, part_type)?
+        if !(value is Nothing) {
+          let part = locals.locate(mut output.writer, head.part)?
+          places.accept(values.write_value(layouts.layouts(), mut output.writer, part, value, is_move: true))?
+        }
+      }
+    }
+    mut flow.jump(output.writer, target)
+  }
+  Ok(Unit)
+}
+
+fn switch_integer(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  flow: mut Flow,
+  choice: mir.Choice[mir.Operand, math.BigInteger],
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let subject = scalars.read_number(mut layouts, mut output, locals, choice.subject)?
+  let subject_type = mir.extract_operand_type(choice.subject)
+  var bits: List[UInt64] = []
+  var targets: List[UInt64] = []
+  for tested, target in choice.cases {
+    mut bits.push(scalars.encode_constant(layouts.definitions(), mir.Constant.Integer(copy tested), subject_type))
+    mut targets.push(target)
+  }
+  let selection = mut output.writer.switch(subject.value, bits)
+  for point, target in selection.cases.zip(targets) {
+    mut output.writer.resume(point)
+    mut flow.jump(output.writer, target)
+  }
+  mut output.writer.resume(selection.otherwise)
+  match choice.rest {
+    Some(target) => mut flow.jump(output.writer, target)
+    None => mut output.writer.end_unreachable()
+  }
+  Ok(Unit)
+}
+
+fn switch_variant(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  flow: mut Flow,
+  choice: mir.Choice[mir.Place, types.VariantIndex],
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let sum = places.locate(mut layouts, mut output, locals, choice.subject)?
+  let contents = places.laid_out(mut layouts.find(sum.type))?
+  let Sum(payloads, ..) = places.accept(values.read_parts(layouts.layouts(), contents))? else {
+    Panic.crash("a switch selects a variant of a type without variants")
+  }
+  var targets: List[Option[UInt64]] = List.with_capacity(payloads.length())
+  for index in 0..payloads.length() {
+    mut targets.push(match choice.cases.get(types.VariantIndex(index)) {
+      Some(target) => Some(target)
+      None => choice.rest
+    })
+  }
+  let arms = places.accept(values.switch_variant(
+    layouts.layouts(), mut output.writer, sum.location, contents, targets,
+  ))?
+  for arm in arms {
+    mut output.writer.resume(arm.point)
+    match arm.target {
+      Some(target) => mut flow.jump(output.writer, target)
+      None => mut output.writer.end_unreachable()
+    }
+  }
+  Ok(Unit)
+}
+
+fn return_operand(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  function: Function,
+  returned: Option[mir.Operand],
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let Some(contents) = function.returned else {
+    mut output.writer.end_unreachable()
+    return Ok(Unit)
+  }
+  if function.returned_local is Some(_) {
+    mut output.writer.return_values([])
+    return Ok(Unit)
+  }
+  let value = match returned {
+    Some(operand) => operands.read_operand_as(mut layouts, mut output, locals, operand, function.returned_type)?.value
+    None => values.Value.Nothing
+  }
+  places.accept(values.return_value(
+    layouts.layouts(), mut output.writer, contents, function.result_address, value,
+  ))
+}
+
+fn end_block(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: mut places.Locals,
+  capabilities: calls.Capabilities,
+  flow: mut Flow,
+  function: Function,
+  index: UInt64,
+  basic: mir.BasicBlock,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  match basic.terminator {
+    Goto(target) if target <= index => flow.repeat(mut output.writer, target)
+    Goto(target) => mut flow.jump(output.writer, target)
+    While(header, ..) => {
+      mut flow.headers.insert(header.entry)
+      mut flow.jump(output.writer, header.entry)
+    }
+    IterationEnd(head) => flow.repeat(mut output.writer, head)
+    Branch(condition, yes, no) => {
+      let holds = scalars.read_number(mut layouts, mut output, locals, condition)?
+      let arms = mut output.writer.branch(holds.value)
+      mut output.writer.resume(arms.yes)
+      mut flow.jump(output.writer, yes)
+      mut output.writer.resume(arms.no)
+      mut flow.jump(output.writer, no)
+    }
+    Switch(choice) => return switch_variant(mut layouts, mut output, locals, mut flow, choice)
+    SwitchInteger(choice) => return switch_integer(mut layouts, mut output, locals, mut flow, choice)
+    For(head) if head.loop.schedule is Sequential => return match head.iteration {
+      Range as range => count_iterations(mut layouts, mut output, locals, mut flow, head, range, index)
+      Pull as pull => pull_iterations(mut layouts, mut output, mut locals, capabilities, mut flow, head, pull, index)
+    }
+    Return(value) => return return_operand(mut layouts, mut output, locals, function, value)
+    Unreachable => mut output.writer.end_unreachable()
+    Todo(_) => {
+      let origin = mut output.enter(basic.terminator_origin)
+      let message = expansion.define_text(mut output.writer, mut output.texts, "todo reached")
+      return places.accept(expansion.report(
+        layouts.layouts(), mut output.writer, routines.Routine.ReachTodo, own message, origin,
+      ))
+    }
+    For(_) | Fork(..) | BranchEnd(_) | Cancel(..) => todo
+  }
+  Ok(Unit)
+}
+
+fn lower_block(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: mut places.Locals,
+  capabilities: calls.Capabilities,
+  flow: mut Flow,
+  function: Function,
+  next_drop: mut UInt64,
+  index: UInt64,
+  basic: mir.BasicBlock,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  for step, statement in basic.statements.enumerate() {
+    function.drops.reach(mut layouts, mut output, locals, mut next_drop, index, step)?
+    let completion = lower_statement(mut layouts, mut output, mut locals, capabilities, statement)?
+    if completion is Diverges { return Ok(Unit) }
+    if statement.kind is Basic(Bind(local, ..)) && locals.bindings.get(local) is Some(At(_)) {
+      provenance.relate_local(mut layouts, mut output.writer, locals, function.dependencies, local)?
+    }
+    mut output.writer.end_statement()
+  }
+  function.drops.reach(mut layouts, mut output, locals, mut next_drop, index, basic.statements.length())?
+  end_block(mut layouts, mut output, mut locals, capabilities, mut flow, function, index, basic)
+}
+
+fn receive(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: mut places.Locals,
+  local: UInt64,
+  value: values.Value,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  if value is Stored(location, ..) {
+    mut locals.bindings.insert(local, places.Binding.At(copy location))
+    return Ok(Unit)
+  }
+  let contents = places.laid_out(mut layouts.find(locals.body.locals[local].local_type))?
+  if contents.size == 0 { return Ok(Unit) }
+  let location = values.reserve_storage(mut output.writer, contents)
+  places.accept(values.write_value(layouts.layouts(), mut output.writer, location, value, is_move: false))?
+  mut locals.bindings.insert(local, places.Binding.At(own location))
+  Ok(Unit)
+}
+
+public fn lower_function(
+  layouts: mut type_layouts.TypeLayouts,
+  dispatch: view callable.Dispatch,
+  name: symbol.Symbol,
+  signature: callable.Signature,
+  body: view mir.GraphBody,
+  ownership: view mir.BodyOwnership,
+) -> Result[LoweredBody, places.LoweringError]
+  uses Panic, RunForever
+{
+  let interface = places.laid_out(interfaces.describe(mut layouts, interfaces.Entry.Direct, signature))?
+  let opened = places.accept(values.open_function(layouts.layouts(), name, interface))?
+  let (writer, parameters, returned, result_address) = own opened
+  var output = places.Output.create(own writer, name, can_panic: interfaces.can_panic(signature.uses))
+  var locals = places.Locals(body, bindings: [:])
+  var next_parameter: UInt64 = 0
+  for local, parameter in body.parameters.zip(signature.parameters) {
+    if parameter.is_proof { continue }
+    receive(mut layouts, mut output, mut locals, local, parameters[next_parameter])?
+    next_parameter += 1
+  }
+  var records: List[(identity.DefinitionId.Capability, values.Held)] = []
+  for capability in interfaces.list_capabilities(signature.uses) {
+    let Scalar(held, ..) = parameters[next_parameter] else { Panic.crash("a capability is received as no pointer") }
+    mut records.push((capability, copy held))
+    next_parameter += 1
+  }
+  let capabilities = calls.Capabilities(dispatch, own records)
+  var returned_local: Option[UInt64] = None
+  if result_address is Some(address) && find_returned_local(body) is Some(local) {
+    let memory = mut output.writer.enter_memory(ssa.RegionRoot.ParameterMemory(0), address)
+    mut locals.bindings.insert(local, places.Binding.At(values.locate_memory(memory)))
+    returned_local = Some(local)
+  }
+  reserve_locals(mut layouts, mut output, mut locals)?
+  for local in 0..body.locals.length() {
+    provenance.relate_local(mut layouts, mut output.writer, locals, ownership.dependencies, local)?
+  }
+  let function = Function(
+    dependencies: ownership.dependencies,
+    drops: structures.Drops.create(mut output, ownership.drops),
+    returned,
+    returned_type: copy signature.output,
+    result_address,
+    returned_local,
+  )
+  var flow = Flow(arrivals: [:], loops: [:], headers: [])
+  var next_drop: UInt64 = 0
+  for index, basic in body.blocks.enumerate() {
+    if index > 0 {
+      let Some(arrivals) = mut flow.arrivals.take(index) else { continue }
+      let _ = mut output.writer.join(arrivals, types: [])
+    }
+    if flow.headers.contains(index) {
+      let entry = mut output.writer.start_loop([], types: [])
+      mut flow.loops.insert(index, OpenLoop(loop: entry.loop, counted: None))
+    }
+    lower_block(mut layouts, mut output, mut locals, capabilities, mut flow, function, mut next_drop, index, basic)?
+  }
+  finish(layouts, own output)
+}
+
+fn finish(layouts: type_layouts.TypeLayouts, output: own places.Output) -> Result[LoweredBody, places.LoweringError] {
+  let (writer, failures, texts, sites, literals, callees, ..) = own output
+  var closing = own writer
+  var messages = own texts
+  places.accept(expansion.write_failures(layouts.layouts(), mut closing, mut messages, own failures))?
+  match own closing.finish() {
+    Ok(body) => Ok(LoweredBody(
+      own body, texts: own messages, positions: (own sites).to_list(),
+      literals: (own literals).to_list(), callees: (own callees).to_list(),
+    ))
+    Err(error) => Err(places.LoweringError.Unfinished(own error))
+  }
+}

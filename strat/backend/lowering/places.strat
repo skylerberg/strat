@@ -5,6 +5,8 @@ use backend.numbers
 use backend.scalar
 use backend.sites
 use backend.ssa
+use backend.structural
+use backend.structural_plans
 use backend.symbol
 use backend.type_layouts
 use backend.values
@@ -21,6 +23,8 @@ use type_properties
 public type LoweringError =
   | InvalidLayout(error: layout.LayoutError)
   | InvalidValue(error: values.ValueError)
+  | InvalidStructure(error: structural.StructuralError)
+  | Unfinished(error: emission.EmissionError)
 
 internal fn laid_out[Outcome](outcome: own Result[Outcome, layout.LayoutError]) -> Result[Outcome, LoweringError] {
   (own outcome).map_error(fn(error) { LoweringError.InvalidLayout(own error) })
@@ -28,6 +32,10 @@ internal fn laid_out[Outcome](outcome: own Result[Outcome, layout.LayoutError]) 
 
 internal fn accept[Outcome](outcome: own Result[Outcome, values.ValueError]) -> Result[Outcome, LoweringError] {
   (own outcome).map_error(fn(error) { LoweringError.InvalidValue(own error) })
+}
+
+internal fn planned[Outcome](outcome: own Result[Outcome, structural.StructuralError]) -> Result[Outcome, LoweringError] {
+  (own outcome).map_error(fn(error) { LoweringError.InvalidStructure(own error) })
 }
 
 public fn constant_symbol(constant: identity.DefinitionId.Constant) -> symbol.Symbol {
@@ -43,18 +51,22 @@ public fn LiteralData.symbol(self) -> symbol.Symbol {
 internal type Output(
   writer: emission.Writer,
   failures: expansion.Failures,
+  texts: expansion.Texts,
   function: symbol.Symbol,
   sites: collections.Interner[source.NodeId],
   literals: collections.Interner[LiteralData],
+  callees: collections.Interner[structural_plans.Callee],
 )
 
 internal fn Output.create(writer: own emission.Writer, function: symbol.Symbol, can_panic: Bool) -> Output {
   Output(
     own writer,
     failures: expansion.Failures.create(are_checked: can_panic),
+    texts: expansion.Texts.empty(),
     function: copy function,
     sites: collections.Interner.default(),
     literals: collections.Interner.default(),
+    callees: collections.Interner.default(),
   )
 }
 
@@ -62,7 +74,21 @@ internal fn Output.enter(mut self, origin: core.Origin) -> ssa.Origin {
   ssa.Origin(sites: sites.sites_symbol(self.function), index: mut self.sites.intern(origin.node()))
 }
 
-internal type Locals(body: view mir.GraphBody, locations: Map[UInt64, values.Location])
+internal type Binding =
+  | At(location: values.Location)
+  | Through(pointer: values.Location)
+
+internal type Locals(body: view mir.GraphBody, bindings: Map[UInt64, Binding])
+
+internal fn Locals.locate(self, writer: mut emission.Writer, local: UInt64) -> Result[values.Location, LoweringError]
+  uses Panic
+{
+  match self.bindings.get(local) {
+    Some(At(location)) => Ok(copy location)
+    Some(Through(pointer)) => follow(mut writer, pointer)
+    None => Panic.crash("a place reads local ${local}, which has no storage")
+  }
+}
 
 internal type TypedLocation(location: values.Location, type: types.Type)
 
@@ -74,7 +100,7 @@ internal fn locate(
 ) -> Result[TypedLocation, LoweringError]
   uses Panic, RunForever
 {
-  var reached = locate_root(layouts.definitions(), mut output, locals, place.root)
+  var reached = locate_root(layouts.definitions(), mut output, locals, place.root)?
   for projection in place.projections {
     reached = match projection {
       Field(field) => locate_field(mut layouts, reached, field.index)?
@@ -84,7 +110,7 @@ internal fn locate(
       DerefMut => TypedLocation(
         location: follow(mut output.writer, reached.location)?, type: copy types.strip_mut(reached.type),
       )
-      DerefView => enter_view(layouts.definitions(), mut output.writer, reached)?
+      DerefView => enter_view(layouts, mut output.writer, reached)?
       Element(index, origin, ..) => {
         let position = read_index(mut layouts, mut output, locals, index)?
         let element = find_element_type(reached.type)
@@ -116,13 +142,12 @@ internal fn locate(
 
 fn locate_root(
   definitions: core.Program, output: mut Output, locals: Locals, root: mir.Root,
-) -> TypedLocation
+) -> Result[TypedLocation, LoweringError]
   uses Panic
 {
-  match root {
+  Ok(match root {
     Local(local) => TypedLocation(
-      location: (copy locals.locations.get(local)).expect("a place reads a local without storage"),
-      type: copy locals.body.locals[local].local_type,
+      location: locals.locate(mut output.writer, local)?, type: copy locals.body.locals[local].local_type,
     )
     Constant(constant) => {
       let memory = values.enter_static(mut output.writer, constant_symbol(constant))
@@ -134,21 +159,18 @@ fn locate_root(
       let _ = mut output.literals.intern(own literal)
       TypedLocation(location: values.locate_memory(memory), type: copy literal_type)
     }
-  }
+  })
 }
 
 internal fn follow(writer: mut emission.Writer, pointer: values.Location) -> Result[values.Location, LoweringError] {
   accept(accept(pointer.load(mut writer, scalar.Scalar.Pointer))?.follow())
 }
 
-fn enter_view(
-  definitions: core.Program, writer: mut emission.Writer, reached: TypedLocation,
-) -> Result[TypedLocation, LoweringError]
-  uses Panic
-{
+internal fn enter_view(
+  layouts: type_layouts.TypeLayouts, writer: mut emission.Writer, reached: TypedLocation,
+) -> Result[TypedLocation, LoweringError] {
   let View(inner) = reached.type else { return Ok(copy reached) }
-  let copies_header = type_properties.is_header(fn(id) { Some(definitions.types.get(id)?.facts) }, inner)
-  let location = if copies_header { copy reached.location } else { follow(mut writer, reached.location)? }
+  let location = if layouts.is_header(inner) { copy reached.location } else { follow(mut writer, reached.location)? }
   Ok(TypedLocation(own location, type: copy inner))
 }
 
@@ -163,7 +185,7 @@ fn locate_field(
   Ok(TypedLocation(location: accept(base.location.field(offset))?, type: copy fields[index]))
 }
 
-fn locate_variant_field(
+internal fn locate_variant_field(
   layouts: mut type_layouts.TypeLayouts,
   writer: mut emission.Writer,
   base: TypedLocation,
@@ -194,18 +216,26 @@ fn find_element_type(sequence: types.Type) -> types.Type
   copy type_properties.find_sequence_element(base).expect("a place selects an element of no sequence")
 }
 
+internal fn open_storage(
+  layouts: mut type_layouts.TypeLayouts, sequence: TypedLocation,
+) -> Result[expansion.Place, LoweringError]
+  uses Panic, RunForever
+{
+  var contents = laid_out(mut layouts.find(sequence.type))?
+  while accept(values.read_parts(layouts.layouts(), contents))? is Record(fields) {
+    if fields.length() != 1 { Panic.crash("a sequence is a record of more than its storage") }
+    contents = fields[0].layout
+  }
+  Ok(values.Value.Stored(location: copy sequence.location, layout: contents))
+}
+
 fn open_buffer(
   layouts: mut type_layouts.TypeLayouts, sequence: TypedLocation, element: types.Type,
 ) -> Result[expansion.Buffer, LoweringError]
   uses Panic, RunForever
 {
-  var contents = laid_out(mut layouts.find(sequence.type))?
+  let stored = open_storage(mut layouts, sequence)?
   let held = laid_out(mut layouts.find(element))?
-  while accept(values.read_parts(layouts.layouts(), contents))? is Record(fields) {
-    if fields.length() != 1 { Panic.crash("a sequence is a record of more than its storage") }
-    contents = fields[0].layout
-  }
-  let stored = values.Value.Stored(location: copy sequence.location, layout: contents)
   accept(expansion.open_buffer(layouts.layouts(), stored, held))
 }
 

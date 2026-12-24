@@ -1,0 +1,204 @@
+use backend.expansion
+use backend.layout
+use backend.lowering.operands
+use backend.lowering.places
+use backend.lowering.scalars
+use backend.lowering.structures
+use backend.meaning
+use backend.numbers
+use backend.ssa
+use backend.type_layouts
+use backend.values
+use core.types
+use mir.mir
+
+fn write_number(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  target: places.TypedLocation,
+  value: ssa.ValueId,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let type = scalars.find_numeric(layouts.definitions(), target.type).scalar()
+  places.accept(target.location.store(mut output.writer, type, values.hold_number(value)))
+}
+
+fn write_fields(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  target: values.Location,
+  produced: layout.Layout,
+  components: List[values.Component],
+) -> Result[Unit, places.LoweringError] {
+  let table = layouts.layouts()
+  let is_disjoint = components.all(fn(component) {
+    values.is_disjoint_from(output.writer, target, target_bytes: produced.size, component.value)
+  })
+  if is_disjoint {
+    return places.accept(values.write_record(table, mut output.writer, target, produced, components))
+  }
+  let built = places.accept(values.construct_record(table, mut output.writer, produced, components))?
+  places.accept(values.write_value(table, mut output.writer, target, built, is_move: true))
+}
+
+fn read_fields(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  constructed: types.Type,
+  variant: Option[types.VariantIndex],
+  fields: List[mir.ConstructField],
+) -> Result[List[values.Component], places.LoweringError]
+  uses Panic, RunForever
+{
+  let field_types = type_layouts.list_field_types(layouts.definitions(), constructed, variant)
+  var components = List.filled(values.Component(value: values.Value.Nothing, is_moved: false), count: field_types.length())
+  for field in fields {
+    let index = field.field.index
+    components[index] = operands.read_operand_as(mut layouts, mut output, locals, field.value, field_types[index])?
+  }
+  Ok(own components)
+}
+
+fn write_variant(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  target: places.TypedLocation,
+  constructed: types.Type,
+  variant: types.VariantIndex,
+  components: List[values.Component],
+  origin: ssa.Origin,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let sum = places.laid_out(mut layouts.find(constructed))?
+  let Sum(payloads, ..) = places.accept(values.read_parts(layouts.layouts(), sum))? else {
+    Panic.crash("a variant is constructed for a type without variants")
+  }
+  if payloads[variant.index] is Boxed(_) {
+    let base = type_layouts.strip_refinements(layouts.definitions(), constructed)
+    let contents = places.laid_out(mut layouts.find_box(type_layouts.BoxedVariant(sum: own base, variant)))?
+    let box = places.accept(expansion.allocate_box_record(
+      layouts.layouts(), mut output.writer, contents, components, origin,
+    ))?
+    let pointer = values.Component(value: operands.hold_pointer(own box), is_moved: true)
+    return places.accept(values.write_variant(
+      layouts.layouts(), mut output.writer, target.location, sum, variant.index, components: [own pointer],
+    ))
+  }
+  let table = layouts.layouts()
+  let is_disjoint = components.all(fn(component) {
+    values.is_disjoint_from(output.writer, target.location, target_bytes: sum.size, component.value)
+  })
+  if is_disjoint {
+    return places.accept(values.write_variant(
+      table, mut output.writer, target.location, sum, variant.index, components,
+    ))
+  }
+  let built = places.accept(values.construct_variant(table, mut output.writer, sum, variant.index, components))?
+  places.accept(values.write_value(table, mut output.writer, target.location, built, is_move: true))
+}
+
+internal fn assign(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  written: mir.Place,
+  value: mir.Rvalue,
+  origin: ssa.Origin,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let target = places.locate(mut layouts, mut output, locals, written)?
+  match value {
+    Operand(operand) => write_operand(mut layouts, mut output, locals, operand, target)
+    Operation(expression) => {
+      let computed = scalars.evaluate(mut layouts, mut output, locals, expression, target.type, origin)?
+      write_number(mut layouts, mut output, target, computed)
+    }
+    Compare(comparison, left, right) => {
+      let first = scalars.read_number(mut layouts, mut output, locals, left)?
+      let second = scalars.read_number(mut layouts, mut output, locals, right)?
+      let holds = scalars.compare(mut output, comparison, first, second)
+      write_number(mut layouts, mut output, target, holds)
+    }
+    Not(operand) => {
+      let condition = scalars.read_number(mut layouts, mut output, locals, operand)?
+      let negated = numbers.negate_truth(mut output.writer, condition.value)
+      write_number(mut layouts, mut output, target, negated)
+    }
+    Construct(variant, fields, constructed_type) => {
+      let components = read_fields(mut layouts, mut output, locals, constructed_type, variant, fields)?
+      if variant is Some(selected) {
+        return write_variant(mut layouts, mut output, target, constructed_type, selected, components, origin)
+      }
+      let produced = places.laid_out(mut layouts.find(constructed_type))?
+      if produced.size == 0 { return Ok(Unit) }
+      write_fields(mut layouts, mut output, target.location, produced, components)
+    }
+    Array(elements) => {
+      let Array(element, ..) = type_layouts.strip_refinements(layouts.definitions(), target.type) else {
+        Panic.crash("elements are assigned to no array")
+      }
+      write_elements(mut layouts, mut output, locals, elements, target, elements.map(fn(_) { copy element }))
+    }
+    Tuple(elements) => {
+      let Tuple(element_types) = type_layouts.strip_refinements(layouts.definitions(), target.type) else {
+        Panic.crash("elements are assigned to no tuple")
+      }
+      write_elements(mut layouts, mut output, locals, elements, target, element_types)
+    }
+    ToView(operand) => {
+      let source = operands.locate_operand(mut layouts, mut output, locals, operand)?
+      let viewed = operands.read_as(mut layouts, mut output.writer, source, target.type)?
+      write_component(layouts, mut output, target, values.Component(value: own viewed, is_moved: false))
+    }
+    Copy(operand) => {
+      let source = operands.locate_operand(mut layouts, mut output, locals, operand)?
+      structures.copy_located(mut layouts, mut output, source, target)
+    }
+    FunctionValue(..) | Lambda(..) => todo
+  }
+}
+
+fn write_elements(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  elements: List[mir.Operand],
+  target: places.TypedLocation,
+  element_types: List[types.Type],
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  var components: List[values.Component] = List.with_capacity(elements.length())
+  for element, expected in elements.zip(element_types) {
+    mut components.push(operands.read_operand_as(mut layouts, mut output, locals, element, expected)?)
+  }
+  let produced = places.laid_out(mut layouts.find(target.type))?
+  if produced.size == 0 { return Ok(Unit) }
+  write_fields(mut layouts, mut output, target.location, produced, components)
+}
+
+fn write_component(
+  layouts: type_layouts.TypeLayouts, output: mut places.Output, target: places.TypedLocation, component: values.Component,
+) -> Result[Unit, places.LoweringError] {
+  if component.value is Nothing { return Ok(Unit) }
+  places.accept(values.write_value(
+    layouts.layouts(), mut output.writer, target.location, component.value, is_move: component.is_moved,
+  ))
+}
+
+internal fn write_operand(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  operand: mir.Operand,
+  target: places.TypedLocation,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let component = operands.read_operand_as(mut layouts, mut output, locals, operand, target.type)?
+  write_component(layouts, mut output, target, component)
+}
