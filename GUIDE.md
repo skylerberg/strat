@@ -2335,6 +2335,7 @@ returns.
 | `mut` number | A pointer | The same |
 | `List` of numbers | `strat_uint8_list`, with `data` and `length` | A pointer to the elements |
 | `mut List` of numbers | A pointer to a `strat_uint8_buffer`, whose elements C may change and whose `length` C may set up to `capacity` | A pointer to the elements |
+| `c_string.CString` | `const char *` | The same |
 | A function of numbers | A struct such as `strat_callback_int32_int32`, called as `f.call(f.context, x)` | |
 | Foreign type | Its C type | The same |
 | Result `Option` of a foreign type | Its C type, where `NULL` or a negative integer is `None` | The same |
@@ -2343,6 +2344,23 @@ Callers prove `requires`. The compiler trusts `ensures`, `modifies`, `cost`,
 and `uses`, so a wrong clause can make a false proof. C must not keep a
 pointer that it receives after it returns, except a function that captures
 nothing.
+
+### Text
+
+A companion receives text as the `List[UInt8]` that `text.bytes()` views,
+without a copy. A C function that reads up to a zero byte receives a
+`CString`, which ends with the only zero byte in it:
+
+```text
+use standard.c_string
+
+foreign fn measure(text: c_string.CString) -> UInt64 = "strlen" from "string.h"
+```
+
+`CString.from_text(text)` copies the text, and is `None` when the text
+contains a zero byte, at which C would cut it short. C returns no text,
+because its encoding and its owner are unknown: let C fill a
+`mut List[UInt8]`, and read that with `String.from_utf8`.
 
 ### Foreign types
 
