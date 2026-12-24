@@ -3,6 +3,7 @@ use backend.object
 use backend.registers
 use backend.registers.frames
 use backend.scalar
+use backend.scalar.pieces
 use backend.signature
 use backend.ssa
 use backend.stack_slots
@@ -680,6 +681,7 @@ fn describe_problem(
   constants: own List[Option[registers.MovePoint]],
   blocks: own List[registers.Block],
   callee_saved: UInt64,
+  needs: own List[frames.Need],
 ) -> registers.Problem
   ensures result.constants.length() == old(constants.length())
 {
@@ -690,6 +692,7 @@ fn describe_problem(
     general: mask_of_registers(list_general_registers()),
     floating_point: mask_of_registers(list_vector_registers()),
     callee_saved,
+    own needs,
   )
 }
 
@@ -2456,6 +2459,15 @@ fn emit_immediate_sum(
   }
 }
 
+fn piece_width(bytes: UInt64) -> scalar.Width {
+  match bytes {
+    1 => scalar.Width.Bits8
+    2 => scalar.Width.Bits16
+    4 => scalar.Width.Bits32
+    _ => wide
+  }
+}
+
 fn copy_part(code: mut encoding.Code, source: BoundedMemory, target: BoundedMemory, width: scalar.Width, copied: UInt64)
   requires copied <= largest_disjoint_inline_copy
 {
@@ -2463,24 +2475,23 @@ fn copy_part(code: mut encoding.Code, source: BoundedMemory, target: BoundedMemo
   mut code.store(width, advance(target, copied), encoding.r11)
 }
 
-fn copy_overlapping_vectors(
-  code: mut encoding.Code,
-  source: BoundedMemory,
-  target: BoundedMemory,
-  count: UInt64,
-  registers: List[encoding.Register],
-)
-  requires 16 <= count && count <= largest_inline_copy
-  requires registers.length() == (count + 15) / 16
+fn load_piece(code: mut encoding.Code, bytes: UInt64, register: encoding.Register, memory: encoding.Memory)
+  requires bytes == 4 || bytes == 8 || bytes == 16
 {
-  let chunk_count = registers.length()
-  for index in 0..chunk_count {
-    let offset = if index + 1 == chunk_count { count - 16 } else { index * 16 }
-    mut code.load_vector(registers[index], advance(source, offset))
+  match bytes {
+    16 => mut code.load_vector(register, memory)
+    4 => mut code.load_float(meaning.Precision.Single, register, memory)
+    _ => mut code.load_float(meaning.Precision.Double, register, memory)
   }
-  for index in 0..chunk_count {
-    let offset = if index + 1 == chunk_count { count - 16 } else { index * 16 }
-    mut code.store_vector(advance(target, offset), registers[index])
+}
+
+fn store_piece(code: mut encoding.Code, bytes: UInt64, memory: encoding.Memory, register: encoding.Register)
+  requires bytes == 4 || bytes == 8 || bytes == 16
+{
+  match bytes {
+    16 => mut code.store_vector(memory, register)
+    4 => mut code.store_float(meaning.Precision.Single, memory, register)
+    _ => mut code.store_float(meaning.Precision.Double, memory, register)
   }
 }
 
@@ -2493,51 +2504,17 @@ fn copy_bytes(
   let count = spec.length.bytes
   match spec.mode {
     Disjoint(block) => {
-      if count == 0 {
-        return
-      }
-      if count >= 16 {
-        var offset: UInt64 = 0
-        while offset + 16 <= count
-          invariant offset <= count
-          decreases count - offset
-        {
-          mut code.load_vector(block, advance(source, offset))
-          mut code.store_vector(advance(target, offset), block)
-          offset += 16
+      if count == 0 { return }
+      for piece in pieces.cut(count, most_in_tail: 2) {
+        if piece.bytes == pieces.largest_piece {
+          mut code.load_vector(block, advance(source, piece.offset))
+          mut code.store_vector(advance(target, piece.offset), block)
+        } else {
+          copy_part(mut code, source, target, piece_width(piece.bytes), copied: piece.offset)
         }
-        if offset < count {
-          mut code.load_vector(block, advance(source, count - 16))
-          mut code.store_vector(advance(target, count - 16), block)
-        }
-      } else if count >= 8 {
-        copy_part(mut code, source, target, wide, copied: 0)
-        if count > 8 {
-          copy_part(mut code, source, target, wide, copied: count - 8)
-        }
-      } else if count >= 4 {
-        copy_part(mut code, source, target, scalar.Width.Bits32, copied: 0)
-        if count > 4 {
-          copy_part(mut code, source, target, scalar.Width.Bits32, copied: count - 4)
-        }
-      } else if count >= 2 {
-        copy_part(mut code, source, target, scalar.Width.Bits16, copied: 0)
-        if count > 2 {
-          copy_part(mut code, source, target, scalar.Width.Bits8, copied: 2)
-        }
-      } else {
-        copy_part(mut code, source, target, scalar.Width.Bits8, copied: 0)
       }
     }
-    OverlapOne => {
-      let width = match count {
-        1 => scalar.Width.Bits8
-        2 => scalar.Width.Bits16
-        4 => scalar.Width.Bits32
-        _ => wide
-      }
-      copy_part(mut code, source, target, width, copied: 0)
-    }
+    OverlapOne => copy_part(mut code, source, target, piece_width(count), copied: 0)
     OverlapThree(extra) => {
       mut code.load(scalar.Width.Bits16, encoding.r11, advance(source, 0))
       mut code.load(scalar.Width.Bits8, extra, advance(source, 2))
@@ -2551,7 +2528,11 @@ fn copy_bytes(
       mut code.store_float(precision, advance(target, 0), first)
       mut code.store_float(precision, advance(target, tail), second)
     }
-    OverlapVectors(registers) => copy_overlapping_vectors(mut code, source, target, count, registers)
+    OverlapVectors(registers) => {
+      let cut = pieces.cut(count, most_in_tail: 1)
+      for register, piece in registers.zip(cut) { load_piece(mut code, piece.bytes, register, advance(source, piece.offset)) }
+      for register, piece in registers.zip(cut) { store_piece(mut code, piece.bytes, advance(target, piece.offset), register) }
+    }
   }
 }
 
@@ -3415,7 +3396,7 @@ fn describe_need(block: CodeBlock) -> frames.Need {
 }
 
 fn find_extent(selection: Selection, proposal: registers.Proposal, frame: Frame) -> Option[frames.Extent] {
-  var needs = selection.blocks.map(describe_need)
+  var needs = copy selection.problem.needs
   for insertion in proposal.transfers {
     for transfer in insertion.transfers {
       if transfer is Rematerialize(register, ..)
@@ -5667,6 +5648,66 @@ fn list_reads(check: Check[registers.VirtualRegister, Operand]) -> registers.Rea
   reads
 }
 
+type ZeroExtended(register: registers.VirtualRegister, width: scalar.Width)
+
+fn find_zero_extended(
+  instruction: Instruction[registers.VirtualRegister, Operand, Address[registers.VirtualRegister], TiedRegisters],
+) -> Option[ZeroExtended] {
+  match instruction {
+    Load(width, target, ..) | Extend(signedness: Unsigned, width, target, ..) =>
+      Some(ZeroExtended(register: target, width))
+    Arithmetic(
+      operator: Add | Or | AddWithCarry | And | Subtract | ExclusiveOr,
+      width: Bits32,
+      left: result,
+      ..
+    )
+    | Transform(operator: Complement | Negate, width: Bits32, value: result)
+    | Multiply(is_wide: false, left: result, ..)
+    | Shift(width: Bits32, value: result, ..)
+    | ShiftImmediate(width: Bits32, value: result, ..)
+    | SwapBytes(is_wide: false, value: result) => Some(ZeroExtended(register: result.output, width: scalar.Width.Bits32))
+    Add(width: Bits32, target, ..)
+    | AddImmediate(width: Bits32, target, ..)
+    | MultiplyImmediate(is_wide: false, target, ..)
+    | ShiftWithoutFlags(is_wide: false, target, ..)
+    | RotateRightWithoutFlags(is_wide: false, target, ..)
+    | ZeroHighBits(is_wide: false, target, ..)
+    | AndNot(is_wide: false, target, ..)
+    | BitManipulation(is_wide: false, target, ..)
+    | CountBits(operator: Ones | LeadingZeros | TrailingZeros, is_wide: false, target, ..)
+    | FloatToInteger(is_wide: false, target, ..)
+    | MoveFromFloat(precision: Single, target, ..) => Some(ZeroExtended(register: target, width: scalar.Width.Bits32))
+    _ => None
+  }
+}
+
+type ZeroExtensions(widths: Map[registers.VirtualRegister, scalar.Width])
+
+fn ZeroExtensions.simplify(
+  self,
+  instruction: own Instruction[registers.VirtualRegister, Operand, Address[registers.VirtualRegister], TiedRegisters],
+) -> Instruction[registers.VirtualRegister, Operand, Address[registers.VirtualRegister], TiedRegisters] {
+  if instruction is Extend(signedness: Unsigned, width, source: Located(source), target)
+    && self.widths.get(source) is Some(held)
+    && held.bytes() <= width.bytes()
+  {
+    copy_register(registers.RegisterClass.General, source, target)
+  } else {
+    own instruction
+  }
+}
+
+fn ZeroExtensions.record(mut self, step: registers.Step, zero_extended: Option[ZeroExtended]) {
+  for operand in step.registers {
+    if operand.output() is Some(redefined) { let _ = mut self.widths.remove(redefined) }
+  }
+  for fixed in step.fixed {
+    if fixed.operand.output() is Some(redefined) { let _ = mut self.widths.remove(redefined) }
+  }
+  if zero_extended is Some((register, width)) { mut self.widths.insert(register, width) }
+}
+
 type BlockConstant(definition: ConstantDefinition, before_step: UInt64)
 
 type BlockDraft(code: CodeBlock, operands: registers.Block, constants: List[BlockConstant])
@@ -5681,13 +5722,19 @@ fn close_block(
   var code: List[CodeStep] = []
   var described: List[registers.Step] = []
   var constants: List[BlockConstant] = []
-  for (instruction, pinned, clobbers, origins) in own steps {
+  var extensions = ZeroExtensions(widths: [:])
+  for (instruction: selected, pinned, clobbers, origins) in own steps {
+    let zero_extended = find_zero_extended(selected)
+    let instruction = extensions.simplify(own selected)
     if find_constant(instruction) is Some(definition) {
+      let _ = mut extensions.widths.remove(definition.register)
       mut constants.push(BlockConstant(definition: copy definition, before_step: described.length()))
       continue
     }
     let (registers: located, places) = list_operands(instruction)
-    mut described.push(registers.Step(registers: own located, own places, fixed: own pinned, clobbers: mask_of_registers(clobbers)))
+    let step = registers.Step(registers: own located, own places, fixed: own pinned, clobbers: mask_of_registers(clobbers))
+    mut extensions.record(step, zero_extended)
+    mut described.push(own step)
     mut code.push(CodeStep(own instruction, own origins))
   }
   let operands, code_exit = match own exit {
@@ -7191,7 +7238,7 @@ fn select_with_clobbers(
   let callee_saved = mask_of_registers(preserved)
   Some(
     Selection(
-      problem: describe_problem(own uses.classes, constants: own constants.homes, own operands, callee_saved),
+      problem: describe_problem(own uses.classes, constants: own constants.homes, own operands, callee_saved, needs: code_blocks.map(describe_need)),
       blocks: own code_blocks,
       constants: own constants.values,
       outgoing_bytes: uses.outgoing_bytes,
