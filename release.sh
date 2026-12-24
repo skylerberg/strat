@@ -98,7 +98,12 @@ command -v tar >/dev/null 2>&1 || fail "tar is required"
 
 bootstrap_strat="${prefix}/bin/strat"
 bootstrap_standard="${prefix}/share/strat/standard"
-bootstrap_archive="${prefix}/share/strat/standard.sqlite"
+bootstrap_archive=""
+for name in standard.sqlite standard.db; do
+  if [ -f "${prefix}/share/strat/${name}" ]; then
+    bootstrap_archive="${prefix}/share/strat/${name}"
+  fi
+done
 [ -x "$bootstrap_strat" ] || fail "bootstrap compiler not found at $bootstrap_strat; run ./install.sh first"
 [ -d "$bootstrap_standard" ] || fail "bootstrap standard library not found at $bootstrap_standard"
 
