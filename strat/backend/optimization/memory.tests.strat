@@ -461,6 +461,14 @@ test "stores on two paths join in a block parameter" uses Panic, RunForever {
   assert run(promoted, [3]) == Ok([3]) && run(promoted, [30]) == Ok([10])
 }
 
+test "a cell is passed to a join only when a later step reads it" uses Panic {
+  let function = build_conditional_store(stores_on_both_paths: true)
+  let definitions = [ssa.BlockId(1), ssa.BlockId(2)]
+  let read_later = CellBlocks(definitions: copy definitions, exposed_reads: [ssa.BlockId(3)])
+  let never_read = CellBlocks(definitions: own definitions, exposed_reads: [])
+  assert place_parameters(function, [read_later, never_read]) == [[], [], [], [CellId(0)]]
+}
+
 test "a slot that some path leaves unwritten becomes a block parameter" uses Panic, RunForever {
   let promoted = accept_rewriting(promote_slots(build_conditional_store(stores_on_both_paths: false)))
   assert count_loads(promoted) == 0 && count_stores(promoted) == 0
@@ -3230,6 +3238,128 @@ test "an unpromotable slot does not prevent promoting an unrelated slot in the s
   assert count_stores(promoted) == 1
   assert count_loads(promoted) == 1
   assert run(promoted, [0, 42]) == Ok([42])
+}
+
+type SharedRegionUse =
+  | PassOtherSlot
+  | PassSlot
+  | LoadAtomically
+  | CopyToOtherSlot
+  | CopyToElement
+
+fn build_slots_shared_with_external(purpose: SharedRegionUse) -> ssa.Function
+  uses Panic
+{
+  var builder = start([word, word], results: [word])
+  let slot = add_word_slot(mut builder)
+  let other = add_word_slot(mut builder)
+  let shared = mut builder.add_region(
+    ssa.Region(places: [
+      ssa.Place(root: ssa.RegionRoot.External, path: [], extent: signature.Extent.Exact),
+      ssa.Place(root: ssa.RegionRoot.SlotMemory(slot), path: [], extent: signature.Extent.Exact),
+      ssa.Place(root: ssa.RegionRoot.SlotMemory(other), path: [], extent: signature.Extent.Exact),
+    ]),
+  )
+  let entry = mut builder.add_block()
+  let argument = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let index = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let external = mut builder.add_parameter(entry, ssa.ValueType.Contents(shared))
+  let address = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let other_address = mut builder.compute(ssa.Operation.SlotAddress(other))
+  let written = store(mut builder, entry, shared, address, value: argument, contents: external)
+  let (loaded_address, contents) = match purpose {
+    PassOtherSlot => (address, call_with_slot(mut builder, entry, shared, passed: other_address, contents: written))
+    PassSlot => (address, call_with_slot(mut builder, entry, shared, passed: address, contents: written))
+    LoadAtomically => {
+      let output = mut builder.output(ssa.ValueType.Scalar(word))
+      let after = mut builder.output(ssa.ValueType.Contents(shared))
+      mut builder.add_step(
+        entry,
+        ssa.Step.AtomicLoad(output, address, contents: ssa.Write(input: written, output: after)),
+      )
+      (address, after)
+    }
+    CopyToOtherSlot => (
+      other_address,
+      copy_word(
+        mut builder, entry, shared, target: other_address, source: address, contents: written, source_contents: written,
+      ),
+    )
+    CopyToElement => {
+      let element = mut builder.compute(
+        ssa.Operation.ElementAddress(base: other_address, index, stride: 8, offset: 0),
+      )
+      (
+        other_address,
+        copy_word(
+          mut builder, entry, shared, target: element, source: address, contents: written, source_contents: written,
+        ),
+      )
+    }
+  }
+  let value = load(mut builder, entry, loaded_address, contents)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [value], contents: [contents]))
+  finish(own builder)
+}
+
+fn call_with_slot(
+  builder: mut ssa.Builder,
+  block: ssa.BlockId,
+  region: ssa.RegionId,
+  passed: ssa.ValueId,
+  contents: ssa.ValueId,
+) -> ssa.ValueId
+  requires block.index < builder.block_count()
+  ensures builder.block_count() == old(builder.block_count())
+{
+  let callee = declare_out_writer(mut builder, name: symbol.LinkName("fill"))
+  let output = mut builder.output(ssa.ValueType.Contents(region))
+  mut builder.add_step(
+    block,
+    ssa.Step.Call(
+      callee,
+      arguments: [passed],
+      results: [],
+      pointees: ssa.no_pointees(),
+      effects: ssa.MemoryEffects(
+        reads: [],
+        writes: [ssa.Write(input: contents, output)],
+        consumes: [],
+        creates: [],
+      ),
+      site: None,
+    ),
+  )
+  output
+}
+
+test "a slot whose address does not escape is promoted across a call that writes its region" uses Panic {
+  let promoted = accept_rewriting(promote_slots(build_slots_shared_with_external(SharedRegionUse.PassOtherSlot)))
+  assert count_loads(promoted) == 0 && count_stores(promoted) == 0
+  assert count_steps(promoted, matches: fn(step) { step is Call(..) }) == 1
+}
+
+test "a slot in a shared region stays in memory when a call takes its address" uses Panic {
+  let promoted = accept_rewriting(promote_slots(build_slots_shared_with_external(SharedRegionUse.PassSlot)))
+  assert count_loads(promoted) == 1 && count_stores(promoted) == 1
+}
+
+test "a slot that an atomic load reads stays in memory" uses Panic {
+  let promoted = accept_rewriting(promote_slots(build_slots_shared_with_external(SharedRegionUse.LoadAtomically)))
+  assert count_loads(promoted) == 1 && count_stores(promoted) == 1
+}
+
+test "a copy between two slots of one region promotes out of memory" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_slots_shared_with_external(SharedRegionUse.CopyToOtherSlot)))
+  assert count_loads(promoted) == 0 && count_stores(promoted) == 0
+  assert count_steps(promoted, matches: fn(step) { step is Copy(..) }) == 0
+  assert run(promoted, [7, 0]) == Ok([7])
+}
+
+test "a slot that a copy writes at an index stays in memory" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_slots_shared_with_external(SharedRegionUse.CopyToElement)))
+  assert count_loads(promoted) == 1
+  assert run(promoted, [7, 0]) == Ok([7])
 }
 
 test "a copy destination kills an overwritten prior store in dead store elimination" uses Panic {
