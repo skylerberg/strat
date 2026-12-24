@@ -12,15 +12,18 @@ use backend.ssa
 use backend.symbol
 use core
 use core.identity
+use database
 use diagnostics.locations
 use foreign.adapters
 use foreign.c_compiler
 use foreign.shared_libraries
 use foreign.units
+use kv
 use program_build.preparation
 use program_build.refusals
 use program_build.test_results
 use program_build.tests
+use standard.binary
 use standard.files
 use standard.json
 use support.format
@@ -125,6 +128,7 @@ fn render_sites(
     let (definition, starts) = match origin {
       Written(definition, nodes) => (definition, nodes.map(fn(node) { files.locate(definition, node).start }))
       Wrapper(definition) => (definition, [files.locate_definition(definition).start])
+      Structural(_) => continue
     }
     let file = files.read_file_of(definition)
     let shown = files.show_file(file.file_path)
@@ -191,33 +195,87 @@ fn lower_program(prepared: preparation.Prepared, output: Output) -> Result[progr
   })
 }
 
+fn find_stored_code(
+  store: mut database.Store, origins: Map[symbol.Symbol, program.Origin],
+) -> Result[Map[symbol.Symbol, generation.StoredCode], kv.Error]
+  uses Panic, RunForever
+{
+  var owners: List[identity.StableKey] = List.with_capacity(origins.length())
+  for origin in origins.values() { mut owners.push(origin.definition().stable_key()) }
+  mut owners.sort_unique()
+  let rows = mut store.list_machine_code(owners)?
+  var stored: Map[symbol.Symbol, generation.StoredCode] = Map.with_capacity(rows.length())
+  for row in own rows {
+    let (symbol: encoded, input_digest, fragment, ..) = own row
+    let Ok(function) = binary.decode[symbol.Symbol](encoded) else { return Err(database.corrupt("Invalid symbol of machine code")) }
+    mut stored.insert(function, generation.StoredCode(function, own input_digest, own fragment))
+  }
+  Ok(own stored)
+}
+
+fn store_code(
+  store: mut database.Store, origins: Map[symbol.Symbol, program.Origin], fresh: own List[generation.StoredCode],
+) -> Result[Unit, kv.Error]
+  uses Panic, RunForever
+{
+  var writes: List[database.MachineCode] = List.with_capacity(fresh.length())
+  for code in own fresh {
+    let (function, input_digest, fragment) = own code
+    if origins.get(function) is Some(origin) {
+      mut writes.push(database.MachineCode(
+        owner: origin.definition().stable_key(), symbol: binary.encode(function), own input_digest, own fragment,
+      ))
+    }
+  }
+  mut store.write_machine_code(writes)
+}
+
+fn generate_code(
+  store: mut database.Store,
+  target: build.Target,
+  build_profile: profile.Profile,
+  code: own generation.Program,
+  origins: Map[symbol.Symbol, program.Origin],
+) -> Result[List[object.Fragment], preparation.Failure]
+  uses Environment, Panic, RunForever, Tasks
+{
+  let worker_count = Environment.platform().processor_count
+  if build_profile is Release { return Ok(generation.generate_release(target, own code, worker_count)) }
+  let stored = find_stored_code(mut store, origins).map_error(fn(error) { preparation.Failure.Store(own error) })?
+  let (fragments, fresh) = own generation.generate_development(target, own code, stored, worker_count)
+  store_code(mut store, origins, own fresh).map_error(fn(error) { preparation.Failure.Store(own error) })?
+  Ok(own fragments)
+}
+
 public fn build_executable(
+  store: mut database.Store,
   prepared: preparation.Prepared,
   compiler: c_compiler.Compiler,
   output: Output,
   report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> Result[Unit, String]
+) -> Result[Unit, preparation.Failure]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
-  let target = build.Target.from_system(compiler.system, compiler.x86_64_level).ok_or("this system has no native backend")?
+  let target = build.Target.from_system(compiler.system, compiler.x86_64_level)
+    .ok_or(preparation.Failure.FailedBuild("this system has no native backend"))?
   let goal = if output.entries is Tests(..) { build.Goal.TestRunner } else { build.Goal.Program }
   report_progress(workspace.Progress.Activity(text: "lowering code"))
-  let lowered = lower_program(prepared, output)?
+  let lowered = lower_program(prepared, output).map_error(fn(message) { preparation.Failure.FailedBuild(own message) })?
   let runtime = build.lower_runtime(target, goal)
-  let linked = link_foreign(target, compiler, prepared.foreign_units, runtime)?
+  let linked = link_foreign(target, compiler, prepared.foreign_units, runtime)
+    .map_error(fn(message) { preparation.Failure.FailedBuild(own message) })?
   let site_tables = render_sites(prepared.files, lowered.origins)
   let traced = list_traced_tables(lowered.origins)
   var walked: Set[symbol.Symbol] = []
-  for function in lowered.origins.keys() { mut walked.insert(function) }
+  for function, origin in lowered.origins { if !(origin is Structural(_)) { mut walked.insert(function) } }
   let names = list_names(prepared.definitions, lowered, runtime, linked.fragments)
   let (fragments: linked_fragments, undefined) = own linked
+  let origins = copy lowered.origins
   let code = collect_program(own lowered, own runtime, goal, own linked_fragments)
   var fragments = copy code.fragments
   report_progress(workspace.Progress.StageEnded)
   report_progress(workspace.Progress.Activity(text: "generating code"))
-  let workers = Environment.platform().processor_count
-  let is_release = output.build_profile is Release
-  for generated in own generation.generate(target, is_release, own code, workers) {
+  for generated in own generate_code(mut store, target, output.build_profile, own code, origins)? {
     var fragment = own generated
     let is_lowered = walked.contains(fragment.symbol)
     if !is_lowered { fragment.lines = None }
@@ -228,7 +286,7 @@ public fn build_executable(
   report_progress(workspace.Progress.StageEnded)
   report_progress(workspace.Progress.Activity(text: "linking"))
   build.link_executable(output.path, target, goal, own fragments)
-    .map_error(fn(error) { describe_build_error(error, names, undefined) })?
+    .map_error(fn(error) { preparation.Failure.FailedBuild(describe_build_error(error, names, undefined)) })?
   report_progress(workspace.Progress.StageEnded)
   Ok(Unit)
 }
