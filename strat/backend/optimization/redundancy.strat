@@ -2,32 +2,14 @@ use backend.meaning
 use backend.optimization.block_order
 use backend.optimization.facts
 use backend.optimization.steady
+use backend.optimization.values as table
 use backend.rules.bounds
 use backend.scalar
 use backend.ssa
 use backend.ssa.checker
-use backend.ssa.dominance
+use backend.ssa.compaction
+use backend.ssa.graph
 use standard.ordering
-
-type EdgeName(source: UInt64, position: UInt64)
-
-type Incoming(forward: List[EdgeName], back: List[EdgeName])
-
-fn collect_incoming(blocks: List[ssa.Block]) -> List[Incoming] {
-  var incoming = List.generate(blocks.length(), fn(_) { Incoming(forward: [], back: []) })
-  for source, block in blocks.enumerate() {
-    for position in 0..block.terminator.edge_count() {
-      let target = block.terminator.edge(position).target.index
-      if target >= incoming.length() { continue }
-      if source < target {
-        mut incoming[target].forward.push(EdgeName(source, position))
-      } else {
-        mut incoming[target].back.push(EdgeName(source, position))
-      }
-    }
-  }
-  own incoming
-}
 
 type Motion = Stays | Rises(amount: UInt64) | Falls(amount: UInt64)
 
@@ -42,8 +24,9 @@ type Induction(
 type Arrival = Single(argument: ssa.ValueId) | Mixed
 
 type Walk(
+  values: table.Values,
   known: facts.Facts,
-  incoming: List[Incoming],
+  flow: view graph.Graph,
   joined: List[Option[bounds.Bounds]],
   is_reached: List[Bool],
   is_defined: List[Bool],
@@ -59,12 +42,12 @@ fn mark(flags: mut List[Bool], index: UInt64) {
 
 fn Walk.assume_edge(mut self, terminator: ssa.Terminator, position: UInt64) {
   match terminator {
-    Branch(condition, ..) => mut self.known.assume(condition, holds: position == 0, depth: facts.query_depth)
+    Branch(condition, ..) => mut self.known.assume(self.values, condition, holds: position == 0, depth: facts.query_depth)
     Switch(value, cases, ..) => {
-      let Some(width) = self.known.width_of(value) else { return }
+      let Some(width) = self.values.table.width_of(value) else { return }
       match cases.get(position) {
-        Some(case) => mut self.known.learn_bounds(value, bounds.exactly(width, case.value))
-        None => for case in cases { mut self.known.exclude(value, case.value) }
+        Some(case) => mut self.known.learn_bounds(self.values, value, bounds.exactly(width, case.value))
+        None => for case in cases { mut self.known.exclude(self.values, value, case.value) }
       }
     }
     Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => {}
@@ -72,25 +55,23 @@ fn Walk.assume_edge(mut self, terminator: ssa.Terminator, position: UInt64) {
 }
 
 fn Walk.collect_repeated_tests(
-  self, blocks: List[ssa.Block], dominators: dominance.Dominators, latch: EdgeName, header: UInt64,
-) -> Map[ssa.ValueId, List[facts.IntegerTest]]
-  requires latch.source < dominators.block_count()
-{
+  self, blocks: List[ssa.Block], latch: graph.IncomingEdge, header: UInt64,
+) -> Map[ssa.ValueId, List[facts.IntegerTest]] {
   var tests: List[facts.IntegerTest] = []
-  if blocks.get(latch.source) is Some(source) && source.terminator is Branch(condition, ..) {
-    self.known.collect_tests(condition, holds: latch.position == 0, depth: facts.query_depth, mut tests)
+  if blocks.get(latch.source.index) is Some(source) && source.terminator is Branch(condition, ..) {
+    self.known.collect_tests(self.values, condition, holds: latch.position == 0, depth: facts.query_depth, mut tests)
   }
   var current = latch.source
-  while current > header && current < dominators.block_count()
-    decreases current
+  while current.index > header && current.index < self.flow.block_count()
+    decreases current.index
   {
     if self.find_entrance(current) is Some(entrance)
-      && blocks.get(entrance.source) is Some(source)
+      && blocks.get(entrance.source.index) is Some(source)
       && source.terminator is Branch(condition, ..)
     {
-      self.known.collect_tests(condition, holds: entrance.position == 0, depth: facts.query_depth, mut tests)
+      self.known.collect_tests(self.values, condition, holds: entrance.position == 0, depth: facts.query_depth, mut tests)
     }
-    current = dominators.immediate_dominator(ssa.BlockId(current)).index
+    current = self.flow.dominators().immediate_dominator(current)
   }
   var by_operand: Map[ssa.ValueId, List[facts.IntegerTest]] = [:]
   for test in tests {
@@ -102,19 +83,26 @@ fn Walk.collect_repeated_tests(
   own by_operand
 }
 
-fn Walk.find_entrance(self, block: UInt64) -> Option[EdgeName] {
-  let entering = self.incoming.get(block)?
-  if entering.back.is_empty() && entering.forward.length() == 1 { Some(entering.forward[0]) } else { None }
+fn Walk.find_entrance(self, block: ssa.BlockId) -> Option[graph.IncomingEdge] {
+  if block.index >= self.flow.block_count() || !self.flow.back_edges(block).is_empty() { return None }
+  self.find_only_entrance(block)
+}
+
+fn Walk.find_only_entrance(self, block: ssa.BlockId) -> Option[graph.IncomingEdge]
+  requires block.index < self.flow.block_count()
+{
+  let entering = self.flow.forward_edges(block)
+  if entering.length() == 1 { Some(entering[0]) } else { None }
 }
 
 fn Walk.find_motion(self, parameter: ssa.ValueId, argument: ssa.ValueId, width: scalar.Width) -> Option[Motion] {
   let moved = self.known.root_of(argument)
   if moved == parameter { return Some(Motion.Stays) }
-  let Binary(operator: OnIntegers(operator, width: defined_width), left, right) = self.known.definition_of(moved)? else {
+  let Binary(operator: OnIntegers(operator, width: defined_width), left, right) = self.values.table.operation_of(moved)? else {
     return None
   }
   if defined_width != width || self.known.root_of(left) != parameter { return None }
-  let amount = self.known.constant_of(right)?
+  let amount = self.values.table.constant_of(right)?
   match operator {
     Add => {
       let opposite = meaning.truncate(width, meaning.wrapping_difference(0, amount))
@@ -134,11 +122,11 @@ fn Walk.keeps_order(
     Rises(_) => facts.IntegerTest(comparison, width, left: parameter, right: argument)
     Falls(_) => facts.IntegerTest(comparison, width, left: argument, right: parameter)
   }
-  self.known.decide_test(ordered) == Some(true)
+  self.known.decide_test(self.values, ordered) == Some(true)
 }
 
 fn Walk.keeps_signed_order(self, width: scalar.Width, motion: Motion, parameter: ssa.ValueId) -> Bool {
-  let Some(known) = self.known.bounds_of(parameter, depth: 0) else { return false }
+  let Some(known) = self.known.bounds_of(self.values, parameter, depth: 0) else { return false }
   match motion {
     Stays => true
     Rises(amount) => {
@@ -170,7 +158,7 @@ fn Walk.holds_for(
   self, general: facts.IntegerTest, parameter: ssa.ValueId, argument: ssa.ValueId,
 ) -> Bool {
   self.known.replace_operand(general, operand: parameter, replacement: argument) is Some(instance)
-    && self.known.decide_test(instance) == Some(true)
+    && self.known.decide_test(self.values, instance) == Some(true)
 }
 
 fn Walk.include_latch(
@@ -196,17 +184,15 @@ fn Walk.include_latch(
 }
 
 fn Walk.record_back_edge(
-  mut self, blocks: List[ssa.Block], dominators: dominance.Dominators, name: EdgeName, edge: ssa.Edge,
-)
-  requires name.source < dominators.block_count()
-{
+  mut self, blocks: List[ssa.Block], name: graph.IncomingEdge, edge: ssa.Edge,
+) {
   let header = edge.target.index
   let Some(target) = blocks.get(header) else { return }
   let is_first = !target.parameters.any(fn(parameter) { self.inductions.contains_key(parameter) })
   let tests: Map[ssa.ValueId, List[facts.IntegerTest]] =
-    if is_first { self.collect_repeated_tests(blocks, dominators, latch: name, header) } else { [:] }
+    if is_first { self.collect_repeated_tests(blocks, latch: name, header) } else { [:] }
   for position, parameter in target.parameters.enumerate() {
-    let Some(width) = self.known.width_of(parameter) else { continue }
+    let Some(width) = self.values.table.width_of(parameter) else { continue }
     let Some(argument) = edge.arguments.get(position) else { continue }
     let earlier = match mut self.inductions.take(parameter) {
       Some(recorded) => own recorded
@@ -218,21 +204,20 @@ fn Walk.record_back_edge(
 
 type LoopScope(depth: UInt64, scope: facts.Scope)
 
-fn Walk.record_inductions(
-  mut self, blocks: List[ssa.Block], dominators: dominance.Dominators, order: List[UInt64],
-) {
-  let Some(first_header) = self.incoming.find_index(fn(entering) { !entering.back.is_empty() }) else { return }
+fn Walk.record_inductions(mut self, blocks: List[ssa.Block], order: List[ssa.BlockId]) {
+  if !self.flow.loops().has_loops() { return }
   var scopes: List[LoopScope] = []
-  for index in order {
-    if index < first_header || index >= blocks.length() || index >= dominators.block_count() { continue }
-    let depth = dominators.depth(ssa.BlockId(index))
+  for block in order {
+    let index = block.index
+    if index >= blocks.length() || index >= self.flow.block_count() { continue }
+    let depth = self.flow.dominators().depth(block)
     while scopes.last() is Some(enclosing) && enclosing.depth >= depth
       decreases scopes.length()
     {
       if mut scopes.try_pop() is Some(closed) { mut self.known.close_scope(closed.scope) }
     }
     mut scopes.push(LoopScope(depth, scope: self.known.open_scope()))
-    if self.find_entrance(index) is Some(entrance) && blocks.get(entrance.source) is Some(source) {
+    if self.find_entrance(block) is Some(entrance) && blocks.get(entrance.source.index) is Some(source) {
       mut self.assume_edge(source.terminator, entrance.position)
     }
     let terminator = blocks[index].terminator
@@ -241,7 +226,7 @@ fn Walk.record_inductions(
       if edge.target.index > index { continue }
       let scope = self.known.open_scope()
       mut self.assume_edge(terminator, position)
-      mut self.record_back_edge(blocks, dominators, name: EdgeName(source: index, position), edge)
+      mut self.record_back_edge(blocks, name: graph.IncomingEdge(source: block, position), edge)
       mut self.known.close_scope(scope)
     }
   }
@@ -255,7 +240,7 @@ fn Walk.record_inductions(
 fn Walk.is_outside(self, value: ssa.ValueId, depth: UInt64) -> Bool
   decreases depth
 {
-  match self.known.definition_of(value) {
+  match self.values.table.operation_of(value) {
     None => self.is_defined.get(value.index).unwrap_or(false)
     Some(operation) => {
       if depth == 0 { return operation.operand_count() == 0 }
@@ -267,17 +252,17 @@ fn Walk.is_outside(self, value: ssa.ValueId, depth: UInt64) -> Bool
   }
 }
 
-fn Walk.holds_on_entry(mut self, blocks: List[ssa.Block], entrance: EdgeName, test: facts.IntegerTest) -> Bool {
-  let Some(source) = blocks.get(entrance.source) else { return false }
+fn Walk.holds_on_entry(mut self, blocks: List[ssa.Block], entrance: graph.IncomingEdge, test: facts.IntegerTest) -> Bool {
+  let Some(source) = blocks.get(entrance.source.index) else { return false }
   let scope = self.known.open_scope()
   mut self.assume_edge(source.terminator, entrance.position)
-  let outcome = self.known.decide_test(test)
+  let outcome = self.known.decide_test(self.values, test)
   mut self.known.close_scope(scope)
   outcome == Some(true)
 }
 
 fn Walk.learn_repeated_tests(
-  mut self, blocks: List[ssa.Block], entrance: EdgeName, repeated: List[facts.IntegerTest],
+  mut self, blocks: List[ssa.Block], entrance: graph.IncomingEdge, repeated: List[facts.IntegerTest],
   parameter: ssa.ValueId, started: ssa.ValueId,
 ) {
   for general in repeated {
@@ -286,7 +271,7 @@ fn Walk.learn_repeated_tests(
     if self.known.replace_operand(general, operand: parameter, replacement: started) is Some(initial)
       && mut self.holds_on_entry(blocks, entrance, initial)
     {
-      mut self.known.assume_test(general)
+      mut self.known.assume_test(self.values, general)
     }
   }
 }
@@ -296,20 +281,14 @@ fn Walk.learn_start(
   parameter: ssa.ValueId, started: ssa.ValueId,
 ) {
   let comparison = meaning.IntegerComparison.LessOrEqual(signedness)
-  if rises { mut self.known.assume_test(facts.IntegerTest(comparison, width, left: started, right: parameter)) }
-  if falls { mut self.known.assume_test(facts.IntegerTest(comparison, width, left: parameter, right: started)) }
-}
-
-fn Walk.find_start(self, blocks: List[ssa.Block], entrance: EdgeName, position: UInt64) -> Option[ssa.ValueId] {
-  let terminator = blocks.get(entrance.source)?.terminator
-  if entrance.position >= terminator.edge_count() { return None }
-  copy terminator.edge(entrance.position).arguments.get(position)
+  if rises { mut self.known.assume_test(self.values, facts.IntegerTest(comparison, width, left: started, right: parameter)) }
+  if falls { mut self.known.assume_test(self.values, facts.IntegerTest(comparison, width, left: parameter, right: started)) }
 }
 
 fn Walk.learn_motion(
   mut self, induction: Induction, parameter: ssa.ValueId, width: scalar.Width, started: Option[ssa.ValueId],
 ) {
-  let Some(known) = self.known.bounds_of(parameter, depth: 0) else { return }
+  let Some(known) = self.known.bounds_of(self.values, parameter, depth: 0) else { return }
   let maximum = meaning.maximum_of(width)
   let rise = meaning.to_signed(width, induction.largest_rise)
   let fall = meaning.to_signed(width, induction.largest_fall)
@@ -323,7 +302,7 @@ fn Walk.learn_motion(
   let only_rises = induction.largest_fall == 0
   let only_falls = induction.largest_rise == 0
   if self.joined.get(parameter.index) is Some(Some(initial)) {
-    mut self.known.learn_bounds(parameter, initial.extend(
+    mut self.known.learn_bounds(self.values, parameter, initial.extend(
       width, keeps_low: stays_in_range && only_rises, keeps_high: stays_in_range && only_falls,
       keeps_least: stays_in_signed_range && only_rises, keeps_greatest: stays_in_signed_range && only_falls,
     ))
@@ -340,13 +319,12 @@ fn Walk.learn_motion(
 
 fn Walk.learn_induction(mut self, blocks: List[ssa.Block], header: UInt64) {
   let Some(block) = blocks.get(header) else { return }
-  let Some(entering) = self.incoming.get(header) else { return }
-  let entrance = if entering.forward.length() == 1 { Some(entering.forward[0]) } else { None }
+  let entrance = if header < self.flow.block_count() { self.find_only_entrance(ssa.BlockId(header)) } else { None }
   for position, parameter in block.parameters.enumerate() {
-    let Some(width) = self.known.width_of(parameter) else { continue }
+    let Some(width) = self.values.table.width_of(parameter) else { continue }
     let Some(induction) = mut self.inductions.take(parameter) else { continue }
     let started = match entrance {
-      Some(entered) => self.find_start(blocks, entered, position)
+      Some(entered) => entered.find_argument(blocks, position)
       None => None
     }
     if entrance is Some(entered) && started is Some(start) {
@@ -357,20 +335,20 @@ fn Walk.learn_induction(mut self, blocks: List[ssa.Block], header: UInt64) {
 }
 
 fn Walk.enter(mut self, blocks: List[ssa.Block], index: UInt64) {
-  let Some(entering) = copy self.incoming.get(index) else { return }
   let Some(block) = blocks.get(index) else { return }
-  if entering.back.is_empty() {
-    if entering.forward.length() == 1 && blocks.get(entering.forward[0].source) is Some(source) {
-      mut self.assume_edge(source.terminator, entering.forward[0].position)
+  if index >= self.flow.block_count() { return }
+  if self.flow.back_edges(ssa.BlockId(index)).is_empty() {
+    if self.find_only_entrance(ssa.BlockId(index)) is Some(entrance) && blocks.get(entrance.source.index) is Some(source) {
+      mut self.assume_edge(source.terminator, entrance.position)
     }
     for parameter in block.parameters {
-      if self.joined.get(parameter.index) is Some(Some(arrived)) { mut self.known.learn_bounds(parameter, arrived) }
-      if self.arrivals.get(parameter) is Some(Single(argument)) { mut self.known.learn_equal(parameter, argument) }
+      if self.joined.get(parameter.index) is Some(Some(arrived)) { mut self.known.learn_bounds(self.values, parameter, arrived) }
+      if self.arrivals.get(parameter) is Some(Single(argument)) { mut self.known.learn_equal(self.values, parameter, argument) }
     }
   } else {
     mut self.learn_induction(blocks, header: index)
     for parameter in block.parameters {
-      if self.assumed.get(parameter) is Some(value) { mut self.known.learn_equal(parameter, value) }
+      if self.assumed.get(parameter) is Some(value) { mut self.known.learn_equal(self.values, parameter, value) }
     }
   }
   for parameter in block.parameters { mark(mut self.is_defined, parameter.index) }
@@ -388,10 +366,10 @@ fn Walk.define_outputs(mut self, step: ssa.Step) {
 
 fn Walk.learn_claim(mut self, output: ssa.ValueId, claim: ssa.Claim) {
   if claim is Within(range)
-    && self.known.width_of(output) is Some(width)
+    && self.values.table.width_of(output) is Some(width)
     && bounds.of_range(width, range) is Some(claimed)
   {
-    mut self.known.learn_bounds(output, claimed)
+    mut self.known.learn_bounds(self.values, output, claimed)
   }
 }
 
@@ -405,7 +383,7 @@ fn Walk.simplify_step(mut self, step: ssa.Step) -> Option[ssa.Step] {
   var is_changed = false
   for position in 0..step.operand_count() {
     let operand = step.operand(position)
-    let simplified = mut self.known.simplify_use(operand, depth: facts.query_depth)
+    let simplified = mut self.known.simplify_use(mut self.values, operand, depth: facts.query_depth)
     if simplified != operand {
       mut replaced.insert(operand, simplified)
       is_changed = true
@@ -420,7 +398,7 @@ fn Walk.simplify_step(mut self, step: ssa.Step) -> Option[ssa.Step] {
 fn Walk.simplify_switch(
   self, value: ssa.ValueId, cases: List[ssa.SwitchCase], otherwise: ssa.Edge,
 ) -> Option[ssa.Terminator] {
-  let known = self.known.bounds_of(value, facts.query_depth)?
+  let known = self.known.bounds_of(self.values, value, facts.query_depth)?
   let has_impossible = cases.any(fn(case) { case.value < known.low || known.high < case.value })
   let may_be_exhaustive = known.high - known.low < cases.length()
   if !has_impossible && !may_be_exhaustive { return None }
@@ -437,11 +415,11 @@ fn Walk.simplify_switch(
 fn Walk.is_scrutinee_on_edge(
   mut self, terminator: ssa.Terminator, position: UInt64, value: ssa.ValueId, argument: ssa.ValueId,
 ) -> Bool {
-  let Some(bits) = self.known.constant_of(argument) else { return false }
-  if self.known.width_of(value) != self.known.width_of(argument) { return false }
+  let Some(bits) = self.values.table.constant_of(argument) else { return false }
+  if self.values.table.width_of(value) != self.values.table.width_of(argument) { return false }
   let scope = self.known.open_scope()
   mut self.assume_edge(terminator, position)
-  let bounded = self.known.bounds_of(value, depth: 0)
+  let bounded = self.known.bounds_of(self.values, value, depth: 0)
   mut self.known.close_scope(scope)
   bounded is Some(exact) && exact.low == bits && exact.high == bits
 }
@@ -474,10 +452,10 @@ fn Walk.join_switch(mut self, terminator: ssa.Terminator, value: ssa.ValueId) ->
 
 fn Walk.simplify_terminator(mut self, terminator: ssa.Terminator) -> Option[ssa.Terminator] {
   match terminator {
-    Branch(condition, yes, no) => match self.known.decide(condition, facts.query_depth) {
+    Branch(condition, yes, no) => match self.known.decide(self.values, condition, facts.query_depth) {
       Some(holds) => Some(ssa.Terminator.Jump(if holds { copy yes } else { copy no }))
       None => {
-        let simplified = mut self.known.simplify_use(condition, facts.query_depth)
+        let simplified = mut self.known.simplify_use(mut self.values, condition, facts.query_depth)
         if simplified == condition { return None }
         Some(ssa.Terminator.Branch(condition: simplified, yes: copy yes, no: copy no))
       }
@@ -488,7 +466,7 @@ fn Walk.simplify_terminator(mut self, terminator: ssa.Terminator) -> Option[ssa.
     }
     Return(values, contents) => {
       var simplified: List[ssa.ValueId] = List.with_capacity(values.length())
-      for value in values { mut simplified.push(mut self.known.simplify_use(value, facts.query_depth)) }
+      for value in values { mut simplified.push(mut self.known.simplify_use(mut self.values, value, facts.query_depth)) }
       if simplified == values { return None }
       Some(ssa.Terminator.Return(values: own simplified, contents: copy contents))
     }
@@ -498,7 +476,7 @@ fn Walk.simplify_terminator(mut self, terminator: ssa.Terminator) -> Option[ssa.
 
 fn Walk.join_argument(mut self, parameter: ssa.ValueId, argument: ssa.ValueId) {
   if parameter.index >= self.joined.length() { return }
-  let Some(passed) = self.known.bounds_of(argument, facts.query_depth) else { return }
+  let Some(passed) = self.known.bounds_of(self.values, argument, facts.query_depth) else { return }
   self.joined[parameter.index] = Some(match self.joined[parameter.index] {
     Some(earlier) => earlier.join(passed)
     None => passed
@@ -513,7 +491,7 @@ fn Walk.test_assumptions(mut self, target: ssa.Block, edge: ssa.Edge) {
       None => Some(value)
     }
     let holds = expected is Some(passed) && edge.arguments.get(position) is Some(argument)
-      && self.known.are_equal(argument, passed, facts.query_depth)
+      && self.known.are_equal(self.values, argument, passed, facts.query_depth)
     if !holds { mut self.refuted.insert(parameter) }
   }
 }
@@ -521,7 +499,7 @@ fn Walk.test_assumptions(mut self, target: ssa.Block, edge: ssa.Edge) {
 fn Walk.record_arrival(mut self, parameter: ssa.ValueId, argument: ssa.ValueId) {
   let arrival = match self.arrivals.get(parameter) {
     None => Arrival.Single(argument)
-    Some(Single(argument: earlier)) if self.known.are_equal(earlier, argument, depth: 0) => Arrival.Single(earlier)
+    Some(Single(argument: earlier)) if self.known.are_equal(self.values, earlier, argument, depth: 0) => Arrival.Single(earlier)
     Some(_) => Arrival.Mixed
   }
   mut self.arrivals.insert(parameter, arrival)
@@ -538,11 +516,11 @@ fn Walk.leave(
     let target = if edge.target.index > source { blocks.get(edge.target.index) } else { None }
     if target is Some(_) { mark(mut self.is_reached, edge.target.index) }
     let scope = self.known.open_scope()
-    if !self.assumed.is_empty() || edge.arguments.any(fn(argument) { self.known.is_variable(argument) }) {
+    if !self.assumed.is_empty() || edge.arguments.any(fn(argument) { self.known.is_variable(self.values, argument) }) {
       mut self.assume_edge(terminator, index)
     }
     for position, argument in edge.arguments.enumerate() {
-      let simplified = mut self.known.simplify_use(argument, facts.query_depth)
+      let simplified = mut self.known.simplify_use(mut self.values, argument, facts.query_depth)
       if simplified != argument { mut replaced.push(ReplacedArgument(edge: index, position, argument: simplified)) }
       if target is Some(entered) && entered.parameters.get(position) is Some(parameter) {
         mut self.join_argument(parameter, simplified)
@@ -578,27 +556,6 @@ fn replace_arguments(terminator: ssa.Terminator, replaced: List[ReplacedArgument
   }
 }
 
-fn list_in_preorder(dominators: dominance.Dominators) -> List[UInt64] {
-  let count = dominators.block_count()
-  var first_child: List[Option[UInt64]] = List.filled(None, count)
-  var next_sibling: List[Option[UInt64]] = List.filled(None, count)
-  for distance in 1..count {
-    let index = count - distance
-    let parent = dominators.immediate_dominator(ssa.BlockId(index)).index
-    next_sibling[index] = first_child[parent]
-    first_child[parent] = Some(index)
-  }
-  var order: List[UInt64] = List.with_capacity(count)
-  var pending: List[UInt64] = [0]
-  for _ in 0..count {
-    let Some(index) = mut pending.try_pop() else { break }
-    mut order.push(index)
-    if next_sibling.get(index) is Some(Some(sibling)) { mut pending.push(sibling) }
-    if first_child.get(index) is Some(Some(child)) { mut pending.push(child) }
-  }
-  own order
-}
-
 type ReplacedStep(position: UInt64, step: ssa.Step)
 
 fn Walk.resolve_block(mut self, blocks: List[ssa.Block], index: UInt64) -> Option[ssa.Block]
@@ -631,7 +588,8 @@ fn Walk.over(function: view checker.Function, assumed: own Map[ssa.ValueId, ssa.
   let draft = function.draft()
   let count = draft.blocks.length()
   var walk = Walk(
-    known: facts.Facts.create(draft.values, draft.blocks), incoming: collect_incoming(draft.blocks),
+    values: table.Values.describe(copy draft.values), known: facts.Facts.create(draft.values.length(), draft.blocks),
+    flow: function.graph(),
     joined: List.filled(None, count: draft.values.length()), is_reached: List.filled(false, count),
     is_defined: List.filled(false, count: draft.values.length()), inductions: [:], own assumed, refuted: [], arrivals: [:],
   )
@@ -641,15 +599,15 @@ fn Walk.over(function: view checker.Function, assumed: own Map[ssa.ValueId, ssa.
 
 fn Walk.resolve_blocks(mut self, function: checker.Function) -> Map[UInt64, ssa.Block] {
   let draft = function.draft()
-  let dominators = function.dominators()
   var replaced: Map[UInt64, ssa.Block] = [:]
   var scopes: List[facts.Scope] = []
-  let order = list_in_preorder(dominators)
-  mut self.record_inductions(draft.blocks, dominators, order)
-  for index in order {
-    if index >= draft.blocks.length() || index >= dominators.block_count() { continue }
+  let order = self.flow.dominators().list_in_preorder()
+  mut self.record_inductions(draft.blocks, order)
+  for block in order {
+    let index = block.index
+    if index >= draft.blocks.length() || index >= self.flow.block_count() { continue }
     if !self.is_reached.get(index).unwrap_or(false) { continue }
-    let depth = dominators.depth(ssa.BlockId(index))
+    let depth = self.flow.dominators().depth(block)
     while scopes.length() > depth
       decreases scopes.length()
     {
@@ -664,7 +622,7 @@ fn Walk.resolve_blocks(mut self, function: checker.Function) -> Map[UInt64, ssa.
 let max_assumption_rounds: UInt64 = 4
 
 fn find_equal_parameters(function: checker.Function) -> Map[ssa.ValueId, ssa.ValueId] {
-  var assumed = steady.propose_equal_parameters(function.draft())
+  var assumed = steady.propose_equal_parameters(function.draft(), function.graph())
   for _ in 0..max_assumption_rounds {
     if assumed.is_empty() { return assumed }
     var walk = Walk.over(function, copy assumed)
@@ -676,21 +634,15 @@ fn find_equal_parameters(function: checker.Function) -> Map[ssa.ValueId, ssa.Val
 }
 
 internal fn resolve_tests(original: own checker.Function) -> Result[checker.Function, ssa.Violation] {
-  if original.draft().blocks.length() == 1 && !facts.converts_unsigned_words(original.draft().values) {
-    return Ok(own original)
-  }
+  if original.draft().blocks.length() == 1 { return Ok(own original) }
   let equal = find_equal_parameters(original)
   let function = if equal.is_empty() { own original } else { steady.unify_parameters(own original, equal)? }
   var walk = Walk.over(function, assumed: [:])
   let replaced = mut walk.resolve_blocks(function)
-  let signed_conversions = walk.known.list_signed_conversions()
-  if replaced.is_empty() && signed_conversions.is_empty() { return Ok(own function) }
-  let added = (own walk.known).added_values()
-  var (shell, code) = (own function).open()
-  for (index, conversion) in own signed_conversions {
-    if index < code.values.length() { code.values[index] = own conversion }
-  }
-  mut code.values.append(own added)
-  for index, resolved in own replaced { if index < code.blocks.length() { code.blocks[index] = own resolved } }
-  (own shell).close(ssa.compact(block_order.restore_order(own code)))
+  if replaced.is_empty() { return Ok(own function) }
+  let values = (own walk.values.table).into_values()
+  let (shell, code) = (own function).open()
+  var blocks = own code.blocks
+  for index, resolved in own replaced { if index < blocks.length() { blocks[index] = own resolved } }
+  (own shell).close(compaction.compact(block_order.restore_order(ssa.Code(own values, own blocks))))
 }
