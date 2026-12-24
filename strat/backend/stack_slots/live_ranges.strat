@@ -1,0 +1,182 @@
+use backend.ssa
+use backend.stack_slots.timeline
+use standard.numbers.integers
+use standard.ordering
+
+type Point(block: UInt64, time: UInt64)
+
+type Accesses(definitions: List[Option[Point]], uses: List[List[Point]])
+
+fn Accesses.define(mut self, value: ssa.ValueId, point: Point) {
+  if mut self.definitions.get_mut(value.index) is Some(definition) {
+    definition = Some(point)
+  }
+}
+
+fn Accesses.record_use(mut self, contents: ssa.ValueId, point: Point) {
+  if mut self.uses.get_mut(contents.index) is Some(points) {
+    mut points.push(point)
+  }
+}
+
+internal fn accesses_memory(step: ssa.Step) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  !(step is Absent(_) | Discard(_) | Refine(..))
+}
+
+fn list_direct_accesses(draft: ssa.Draft, points: timeline.Timeline) -> Option[Accesses] {
+  let count = draft.values.length()
+  var accesses = Accesses(definitions: List.filled(None, count), uses: List.filled([], count))
+  for index, block in draft.blocks.enumerate() {
+    var time = points.starts.get(index)?
+    for parameter in block.parameters {
+      mut accesses.define(parameter, Point(block: index, time))
+    }
+    for step in block.steps {
+      time = integers.checked_add(time, 1)?
+      if accesses_memory(step) {
+        let point = Point(block: index, time)
+        for definition in step.definitions() {
+          mut accesses.define(definition, point)
+          mut accesses.record_use(definition, point)
+        }
+        for contents in step.input_contents() {
+          mut accesses.record_use(contents, point)
+        }
+      }
+    }
+    for contents in block.terminator.input_contents() {
+      mut accesses.record_use(contents, Point(block: index, time: points.ends.get(index)?))
+    }
+  }
+  Some(own accesses)
+}
+
+fn list_accesses(draft: ssa.Draft, points: timeline.Timeline) -> Option[Accesses] {
+  var accesses = list_direct_accesses(draft, points)?
+  var accessed: List[ssa.ValueId] = []
+  for index, points in accesses.uses.enumerate() {
+    if !points.is_empty() {
+      mut accessed.push(ssa.ValueId(index))
+    }
+  }
+  let reaching = ssa.reach(accessed, ssa.map_incoming_arguments(draft.blocks))
+  for index, block in draft.blocks.enumerate() {
+    let exit = Point(block: index, time: points.ends.get(index)?)
+    for edge in block.terminator.edges() {
+      if draft.blocks.get(edge.target.index) is Some(target) {
+        for position, argument in edge.arguments.enumerate() {
+          if target.parameters.get(position) is Some(parameter) && reaching.contains(parameter) {
+            mut accesses.record_use(argument, exit)
+          }
+        }
+      }
+    }
+  }
+  Some(own accesses)
+}
+
+fn trace_contents(
+  walk: mut ssa.MarkedWalk,
+  predecessors: Map[ssa.BlockId, List[ssa.BlockId]],
+  points: timeline.Timeline,
+  contents: ssa.ValueId,
+  definition: Point,
+  uses: List[Point],
+) -> Option[List[timeline.Segment]] {
+  var segments: List[timeline.Segment] = []
+  for used in uses {
+    let is_local = used.block == definition.block && used.time >= definition.time
+    let first = if is_local { definition.time } else { points.starts.get(used.block)? }
+    mut segments.push(timeline.span(first, used.time)?)
+    if !is_local {
+      mut walk.enter(used.block, contents.index)
+    }
+  }
+  while mut walk.advance(contents.index) is Some(block)
+    decreases walk.remaining(contents.index)
+  {
+    if predecessors.get(ssa.BlockId(block)) is Some(sources) {
+      proof let remaining = walk.remaining(contents.index)
+      for source in sources
+        invariant walk.remaining(contents.index) == remaining
+      {
+        let is_defining = source.index == definition.block
+        let first = if is_defining { definition.time } else { points.starts.get(source.index)? }
+        mut segments.push(timeline.span(first, points.ends.get(source.index)?)?)
+        if !is_defining {
+          mut walk.enter(source.index, contents.index)
+        }
+      }
+    }
+  }
+  Some(timeline.merge_segments(own segments))
+}
+
+internal type LiveRanges(
+  by_slot: List[List[timeline.Segment]],
+  points: timeline.Timeline,
+)
+
+internal fn list_region_slots(draft: ssa.Draft) -> List[List[UInt64]] {
+  draft.regions.map(fn(region) {
+    region.places.filter_map(fn(place) { place.slot().map(fn(slot) { slot.index }) }).sorted_unique()
+  })
+}
+
+fn list_slot_segments(
+  slot_count: UInt64,
+  region_slots: List[List[UInt64]],
+  regions: List[List[timeline.Segment]],
+) -> List[List[timeline.Segment]] {
+  var by_slot: List[List[timeline.Segment]] = List.filled([], count: slot_count)
+  for region, slots in region_slots.enumerate() {
+    for slot in slots {
+      if regions.get(region) is Some(segments) && mut by_slot.get_mut(slot) is Some(listed) {
+        mut listed.append_items(segments)
+      }
+    }
+  }
+  by_slot.map(fn(segments) { timeline.merge_segments(copy segments) })
+}
+
+type RegionSegments(segments: List[timeline.Segment], merged_length: UInt64)
+
+fn RegionSegments.add(mut self, segments: own List[timeline.Segment]) {
+  mut self.segments.append(own segments)
+  if self.segments.length() / 2 > self.merged_length {
+    self.segments = timeline.merge_segments(copy self.segments)
+    self.merged_length = self.segments.length()
+  }
+}
+
+internal fn find_live_ranges(draft: ssa.Draft) -> Option[LiveRanges] {
+  let points = timeline.Timeline.over(draft.blocks)?
+  let accesses = list_accesses(draft, points)?
+  let region_slots = list_region_slots(draft)
+  let predecessors = ssa.map_predecessors(draft.blocks)
+  var walk: ssa.MarkedWalk = ssa.MarkedWalk.over(draft.blocks.length())
+  var regions: List[RegionSegments] = List.filled(
+    RegionSegments(segments: [], merged_length: 0),
+    count: draft.regions.length(),
+  )
+  for index, uses in accesses.uses.enumerate() {
+    let contents = ssa.ValueId(index)
+    if !uses.is_empty()
+      && ssa.find_region(draft.values, contents) is Some(region)
+      && region_slots.get(region.index) is Some(slots)
+      && !slots.is_empty()
+      && mut regions.get_mut(region.index) is Some(live)
+    {
+      mut live.add(match accesses.definitions.get(index) {
+        Some(Some(definition)) => trace_contents(mut walk, predecessors, points, contents, definition, uses)?
+        _ => uses.map(fn(used) { timeline.Segment(first: used.time, last: used.time) })
+      })
+    }
+  }
+  let merged = regions.map(fn(live) { timeline.merge_segments(copy live.segments) })
+  let by_slot = list_slot_segments(slot_count: draft.header.slots.length(), region_slots, regions: merged)
+  Some(LiveRanges(own by_slot, own points))
+}
