@@ -17,11 +17,18 @@ type Section(
   holds_instructions: Bool,
 )
 
-type NamedSymbol(name: String, section: UInt64, address: UInt64, is_external: Bool, starts_atom: Bool)
+type NamedSymbol(
+  name: String,
+  section: UInt64,
+  address: UInt64,
+  is_external: Bool,
+  is_weak: Bool,
+  starts_atom: Bool,
+)
 
 type SymbolTable(offset: UInt64, count: UInt64, names: UInt64)
 
-type Atom(symbol: symbol.Symbol, section: UInt64, start: UInt64, end: UInt64)
+type Atom(symbol: symbol.Symbol, name: String, section: UInt64, start: UInt64, end: UInt64)
 
 type Placement(target: symbol.Symbol, addend: Int64)
 
@@ -41,6 +48,11 @@ let relocation_size: UInt64 = 8
 let section_type_mask: UInt64 = 0xFF
 let zero_filled: UInt64 = 1
 let initializers: UInt64 = 9
+let terminators: UInt64 = 10
+let initializer_offsets: UInt64 = 0x16
+let thread_local_variables: UInt64 = 0x13
+let thread_local_page: UInt64 = 8
+let thread_local_offset: UInt64 = 9
 let first_thread_local: UInt64 = 0x11
 let last_thread_local: UInt64 = 0x15
 let debug: UInt64 = 0x0200_0000
@@ -52,6 +64,9 @@ let in_section: UInt64 = 0x0E
 let undefined_symbol: UInt64 = 0
 let external_symbol: UInt64 = 1
 let alternate_entry: UInt64 = 0x200
+let weak_reference: UInt64 = 0x40
+
+let destructor_registration: String = "__GLOBAL_init_"
 
 fn read_segment(
   command: contents.Bytes, sections: mut List[Section],
@@ -102,11 +117,16 @@ fn read_symbols(
     if placement != in_section && placement != undefined_symbol {
       return Err(contents.ObjectError.UnsupportedSymbol(own name))
     }
+    let is_external = (kind & external_symbol) != 0
+    if placement == undefined_symbol && is_external && entry.read_word(8)? != 0 {
+      return Err(contents.ObjectError.UnsupportedFeature(feature: contents.Feature.CommonSymbol, own name))
+    }
     mut symbols.push(Some(NamedSymbol(
       own name,
       section: if placement == in_section { entry.read(5, width: 1)? } else { 0 },
       address: entry.read_word(8)?,
-      is_external: (kind & external_symbol) != 0,
+      is_external,
+      is_weak: entry.has_flag(6, width: 2, weak_reference)?,
       starts_atom: !entry.has_flag(6, width: 2, alternate_entry)?,
     )))
   }
@@ -125,12 +145,16 @@ fn list_atoms(
   for index, section in sections.enumerate() {
     if !is_loaded(section) { continue }
     var names: Map[UInt64, symbol.Symbol] = [:]
+    var shown: Map[UInt64, String] = [:]
     var starts: Set[UInt64] = [section.start]
     for entry in symbols {
       if entry is Some(named) && named.section == index + 1 && section.start <= named.address
         && named.address < section.end
       {
-        if named.starts_atom { mut starts.insert(named.address) }
+        if named.starts_atom {
+          mut starts.insert(named.address)
+          mut shown.insert(named.address, copy named.name)
+        }
         if named.is_external {
           if !named.starts_atom || names.contains_key(named.address) {
             return Err(contents.ObjectError.UnsupportedSymbol(copy named.name))
@@ -151,7 +175,8 @@ fn list_atoms(
         Some(next) => next
         None => section.end
       }
-      mut atoms.push(Atom(symbol: own name, section: index, start, end: limit))
+      let shown_name = (copy shown.get(start)).unwrap_or("${section.name}")
+      mut atoms.push(Atom(symbol: own name, name: own shown_name, section: index, start, end: limit))
     }
   }
   Ok(own atoms)
@@ -181,12 +206,8 @@ fn extend_addend(bits: UInt64) -> Int64 {
   shifted / 0x100_0000_0000
 }
 
-fn classify(section: Section) -> Result[object.Section, contents.ObjectError] {
-  let is_thread_local = first_thread_local <= section.kind && section.kind <= last_thread_local
-  if section.kind == initializers || is_thread_local {
-    return Err(contents.ObjectError.UnsupportedSection("${section.segment},${section.name}"))
-  }
-  Ok(if section.kind == zero_filled {
+fn classify(section: Section) -> object.Section {
+  if section.kind == zero_filled {
     object.Section.ZeroedData
   } else if section.holds_instructions {
     object.Section.Code
@@ -194,7 +215,79 @@ fn classify(section: Section) -> Result[object.Section, contents.ObjectError] {
     object.Section.ReadOnlyData
   } else {
     object.Section.WritableData
-  })
+  }
+}
+
+fn find_feature(section: Section) -> Option[contents.Feature] {
+  if section.kind == initializers || section.kind == initializer_offsets {
+    Some(contents.Feature.Constructor)
+  } else if section.kind == terminators {
+    Some(contents.Feature.Destructor)
+  } else if first_thread_local <= section.kind && section.kind <= last_thread_local {
+    Some(contents.Feature.ThreadLocalVariable)
+  } else {
+    None
+  }
+}
+
+fn list_targets(
+  bytes: contents.Bytes, section: Section, symbols: List[Option[NamedSymbol]],
+) -> Result[List[NamedSymbol], contents.ObjectError] {
+  let entries = bytes.enter(section.relocations)?
+  var targets: List[NamedSymbol] = []
+  for index in 0..section.relocation_count {
+    let packed = entries.entry(index, relocation_size)?.read_half(4)?
+    let is_symbol = ((packed >> 27) & 1) == 1
+    if is_symbol && symbols.get(packed & 0xFF_FFFF) is Some(Some(named)) { mut targets.push(copy named) }
+  }
+  Ok(own targets)
+}
+
+fn find_registered_function(
+  bytes: contents.Bytes, sections: List[Section], symbols: List[Option[NamedSymbol]], registration: NamedSymbol,
+) -> Result[Option[String], contents.ObjectError] {
+  let Some(index) = integers.checked_subtract(registration.section, 1) else { return Ok(None) }
+  let Some(section) = sections.get(index) else { return Ok(None) }
+  for target in list_targets(bytes, section, symbols)? {
+    if target.section != 0 && target.name != registration.name { return Ok(Some(copy target.name)) }
+  }
+  Ok(None)
+}
+
+fn find_thread_local_name(sections: List[Section], symbols: List[Option[NamedSymbol]]) -> Option[String] {
+  for index, section in sections.enumerate() {
+    if section.kind != thread_local_variables { continue }
+    for entry in symbols {
+      if entry is Some(named) && named.section == index + 1 && !named.name.starts_with("ltmp") {
+        return Some(copy named.name)
+      }
+    }
+  }
+  None
+}
+
+fn refuse_features(
+  bytes: contents.Bytes, sections: List[Section], symbols: List[Option[NamedSymbol]],
+) -> Result[Unit, contents.ObjectError] {
+  for section in sections {
+    if section.start == section.end { continue }
+    let Some(feature) = find_feature(section) else { continue }
+    let unnamed = "${section.name}"
+    if feature is ThreadLocalVariable {
+      let name = find_thread_local_name(sections, symbols).unwrap_or(own unnamed)
+      return Err(contents.ObjectError.UnsupportedFeature(feature, own name))
+    }
+    let targets = list_targets(bytes, section, symbols)?
+    let Some(target) = targets.first() else {
+      return Err(contents.ObjectError.UnsupportedFeature(feature, name: own unnamed))
+    }
+    if target.name.starts_with(destructor_registration) {
+      let name = find_registered_function(bytes, sections, symbols, target)?.unwrap_or("${target.name}")
+      return Err(contents.ObjectError.UnsupportedFeature(feature: contents.Feature.Destructor, own name))
+    }
+    return Err(contents.ObjectError.UnsupportedFeature(feature, name: copy target.name))
+  }
+  Ok(Unit)
 }
 
 fn read_references(
@@ -220,6 +313,11 @@ fn read_references(
     if kind == 10 {
       pending_addend = extend_addend(number)
       continue
+    }
+    if (kind == thread_local_page || kind == thread_local_offset) && symbols.get(number) is Some(Some(named)) {
+      return Err(contents.ObjectError.UnsupportedFeature(
+        feature: contents.Feature.ThreadLocalVariable, name: copy named.name,
+      ))
     }
     let (field, goes_through_table) = match kind {
       0 if length == 3 => (object.Field.Absolute64, false)
@@ -287,6 +385,7 @@ public fn read(contents_of_file: List[UInt8]) -> Result[contents.CObject, conten
   }
   let digest = symbol.digest_symbol(contents_of_file)
   let symbols = read_symbols(bytes, table)?
+  refuse_features(bytes, sections, symbols)?
   let atoms = list_atoms(digest, sections, symbols)?
   var undefined: Set[String] = []
   var references: Map[UInt64, List[object.Reference]] = [:]
@@ -298,7 +397,7 @@ public fn read(contents_of_file: List[UInt8]) -> Result[contents.CObject, conten
   var fragments: List[object.Fragment] = []
   for atom in atoms {
     let section = sections.get(atom.section).ok_or(contents.ObjectError.Truncated)?
-    let kind = classify(section)?
+    let kind = classify(section)
     let size = contents.measure(atom.start, atom.end)?
     let held: List[UInt8] = if kind is ZeroedData {
       List.filled(0, count: size)
@@ -308,9 +407,16 @@ public fn read(contents_of_file: List[UInt8]) -> Result[contents.CObject, conten
     let listed = (mut references.take(atom.start)).unwrap_or([])
     contents.hold_references(held, listed)?
     mut fragments.push(object.Fragment(
-      symbol: copy atom.symbol, name: "${section.name}", section: own kind,
+      symbol: copy atom.symbol, name: copy atom.name, section: own kind,
       alignment: find_alignment(section, atom.start), bytes: own held, references: own listed, lines: None,
     ))
   }
-  Ok(contents.CObject(own fragments, own undefined))
+  var definitions: List[String] = []
+  var weakly_undefined: Set[String] = []
+  for entry in symbols {
+    let Some(named) = entry else { continue }
+    if named.is_external && named.section != 0 { mut definitions.push(copy named.name) }
+    if named.is_weak && named.section == 0 { mut weakly_undefined.insert(copy named.name) }
+  }
+  Ok(contents.CObject(own fragments, own definitions, own undefined, own weakly_undefined))
 }
