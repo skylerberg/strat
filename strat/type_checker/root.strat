@@ -3,6 +3,7 @@ use core.foreign
 use core.identity
 use core.intrinsics
 use core.types
+use core.walk
 use declarations.names
 use standard_library.intrinsic
 use standard_library.well_known
@@ -306,7 +307,7 @@ public fn check_batch(
     if id is Constant(_) {
       let outcome = match declarations.find_declaration(id), files.find_definition(id), resolutions.find(id) {
         Some(declaration), Some((syntax: Constant(name, type, is_proof_only, ..), ..)), Some(resolution) =>
-          prepare_constant(available, declaration.header, name, type, is_proof_only, resolution.resolved)
+          prepare_constant(available, declarations, declaration.header, name, type, is_proof_only, resolution.resolved)
         _, _, _ => Err(Failure.MissingInput)
       }
       match own outcome {
@@ -318,7 +319,7 @@ public fn check_batch(
     if !(id is Function(_) | Operation(_) | Theorem(_) | ImplementationMethod(_) | Helper(_)) { continue }
     let outcome = match declarations.find_declaration(id), files.find_definition(id), resolutions.find(id) {
       Some(declaration), Some(definition), Some(resolution) =>
-        prepare_callable(available, implementations, inputs.program, id, declaration, definition.syntax, resolution.resolved)
+        prepare_callable(available, declarations, implementations, inputs.program, id, declaration, definition.syntax, resolution.resolved)
       _, _, _ => Err(Failure.MissingInput)
     }
     mut prepared.insert(id, own outcome)
@@ -414,6 +415,8 @@ public fn check_batch(
     }
     if requirements.check(program, inputs.program, caller) is Err(reason) {
       mut failures.push(CheckFailure(id, own reason))
+    } else if check_public_clauses(program, inputs.program, declarations, caller) is Err(reason) {
+      mut failures.push(CheckFailure(id, own reason))
     }
   }
   if !failures.is_empty() { return CheckedBatch(program: Err(own failures), own selections) }
@@ -486,8 +489,97 @@ fn method_owner(
   Ok((Some(definition), Some(own owner), own aliases.bounds))
 }
 
+fn origin_node_id(origin: core.Origin) -> source.NodeId {
+  match origin {
+    Written(node) => node
+    Desugared(construct, ..) => construct
+  }
+}
+
+fn hidden_in_expression(
+  program: core.Program,
+  loaded: core.Program,
+  declarations: names.DeclarationTable,
+  caller_name: String,
+  expression: core.Expression,
+) -> Option[inference.InferenceDiagnostic] {
+  var hidden: Option[inference.InferenceDiagnostic] = None
+  walk.walk_expression(walk.Reach.Everything, fn(part) modifies hidden {
+    if hidden is Some(_) { return }
+    let Expression(item) = part else { return }
+    let target: Option[identity.DefinitionId] = match item.kind {
+      Call(call: (callee: Direct(target: Function(id), ..), ..)) => Some(identity.DefinitionId.Function(id))
+      Call(call: (callee: Direct(target: Helper(id), ..), ..)) => Some(identity.DefinitionId.Helper(id))
+      Call(call: (callee: Direct(target: ImplementationMethod(id), ..), ..)) => Some(identity.DefinitionId.ImplementationMethod(id))
+      FunctionValue(target: Function(id), ..) => Some(identity.DefinitionId.Function(id))
+      Read((root: Static(value: Constant(id), ..), ..)) => Some(id)
+      _ => None
+    }
+    let Some(definition) = target else { return }
+    let is_public = match declarations.find_declaration(definition) {
+      Some(declaration) => visibility.is_public(declaration.header.visibility)
+      None => match program.find(definition).or(loaded.find(definition)) {
+        Some(resolved_definition) => visibility.is_public(resolved_definition.visibility())
+        None => true
+      }
+    }
+    if !is_public {
+      hidden = Some(inference.InferenceDiagnostic.HiddenInPublicClause(
+        origin: origin_node_id(item.origin),
+        name: copy caller_name,
+        hidden: definition,
+      ))
+    }
+  }, expression)
+  own hidden
+}
+
+fn check_public_clauses(
+  program: core.Program,
+  loaded: core.Program,
+  declarations: names.DeclarationTable,
+  caller: core.Definition,
+) -> Result[Unit, Failure]
+  uses Panic, RunForever
+{
+  if !visibility.is_public(caller.visibility()) { return Ok(Unit) }
+  let preconditions: Option[view List[core.Expression]] = match caller {
+    Function(contract, ..) | Operation(contract, ..) | ImplementationMethod(contract, ..) | Helper(contract, ..) =>
+      Some(contract.preconditions)
+    _ => None
+  }
+  let Some(clauses) = preconditions else { return Ok(Unit) }
+  let caller_name = declarations.show(caller.id())
+  for expression in clauses {
+    if hidden_in_expression(program, loaded, declarations, caller_name, expression) is Some(diagnostic) {
+      return Err(Failure.Rejected([own diagnostic]))
+    }
+  }
+  Ok(Unit)
+}
+
+fn is_public_definition(
+  available: view records.Records,
+  declarations: names.DeclarationTable,
+  id: identity.DefinitionId,
+) -> Bool {
+  if id is Type(_) {
+    if available.pending.get(id) is Some(record) {
+      return visibility.is_public(record.header.visibility)
+    }
+    if available.loaded.get(id) is Some(record) && record.header.id == id {
+      return visibility.is_public(record.header.visibility)
+    }
+  }
+  match declarations.find_declaration(id) {
+    Some(declaration) => visibility.is_public(declaration.header.visibility)
+    None => true
+  }
+}
+
 fn prepare_constant(
   available: view records.Records,
+  declarations: names.DeclarationTable,
   header: core.Header[identity.DefinitionId],
   name: syntax.DefinitionName,
   annotation: syntax.Node[syntax.TypeExpression],
@@ -504,6 +596,10 @@ fn prepare_constant(
   let type = available.check_annotation(resolved, owner_type, annotation)?
   if !is_proof_only {
     records.reject_proof_only_type(annotation.id, interface.ProofOnlyTypePlace.ConstantPlace, type)?
+  }
+  if visibility.is_public(header.visibility) {
+    let is_public_type = fn(target: identity.DefinitionId.Type) { is_public_definition(available, declarations, target) }
+    records.reject_private_type(annotation.id, type, is_public_type)?
   }
   Ok(Constant(
     owner: id,
@@ -576,6 +672,7 @@ fn callable_generics(
 
 fn prepare_callable(
   available: view records.Records,
+  declarations: names.DeclarationTable,
   implementations: Map[identity.DefinitionId.Implementation, core.Definition.Implementation],
   loaded: core.Program,
   id: Target,
@@ -655,6 +752,32 @@ fn prepare_callable(
     fn(index: UInt64) { parameters.get(index).map(fn(parameter) { parameter.type }) },
     signature.clauses, modifies_captures: false,
   )?
+  if visibility.is_public(header.visibility) && !(id is ImplementationMethod(_)) {
+    let is_public_type = fn(target: identity.DefinitionId.Type) { is_public_definition(available, declarations, target) }
+    if receiver is Some(self_parameter) {
+      records.reject_private_type(parsed.extract_signature_name(signature).id, self_parameter.type, is_public_type)?
+    }
+    for index, parameter in parameters.enumerate() {
+      let origin = match signature.parameters.get(index) {
+        Some(written) => written.id
+        None => parsed.extract_signature_name(signature).id
+      }
+      records.reject_private_type(origin, parameter.type.type, is_public_type)?
+    }
+    let result_origin = match signature.output {
+      Some(annotation) => annotation.id
+      None => parsed.extract_signature_name(signature).id
+    }
+    records.reject_private_type(result_origin, result_type, is_public_type)?
+    for used in effects.uses.members {
+      if used.capability is Named(capability) && !is_public_definition(available, declarations, capability) {
+        return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.PrivateInPublic(
+          origin: parsed.extract_signature_name(signature).id,
+          definition: capability,
+        )))
+      }
+    }
+  }
   let binding = match definition {
     ForeignFunction(form, c_name, source: foreign_source, ..) => {
       let exported_name = match c_name {
@@ -1199,6 +1322,36 @@ fn reset_local_type(
   }
 }
 
+fn is_proof_place(
+  available: view records.Records,
+  locals: view locals.Locals,
+  place: view core.Place,
+) -> Bool {
+  var current: Option[view types.Type] = None
+  match place.root {
+    Local(local: id, ..) => {
+      if locals.declarations.get(id.index) is Some(local) {
+        if local.is_proof { return true }
+        current = Some(local.type)
+      }
+    }
+    _ => {}
+  }
+  for projection in place.projections {
+    if projection.kind is Field(variant, index) {
+      if current is Some(owner) && types.strip_wrappers(owner) is Named(applied)
+        && available.find(applied.definition) is Some(record)
+        && type_properties.fields_for(record.shape, variant) is Some(fields)
+        && fields.get(index.index) is Some((is_proof: true, ..))
+      {
+        return true
+      }
+    }
+    current = Some(projection.result)
+  }
+  false
+}
+
 fn assignment(
   callees: Callees,
   cache: mut Inputs,
@@ -1242,6 +1395,11 @@ fn assignment(
     mut place.projections.push(core.Projection(origin: target_origin, own result, kind: core.ProjectionKind.Deref))
   }
   mut body.locals.write(place, target.id, inference.Mutation.Assignment)?
+  if scope.phase is Proof(_) && !is_proof_place(callees.records(cache), body.locals, place) {
+    return Err(Failure.Rejected([inference.InferenceDiagnostic.MutationInFormula(
+      origin: target.id, mutation: inference.Mutation.Assignment,
+    )]))
+  }
   let input = infer_expression(callees, mut cache, scope, value, expected: Some(place.value_type()), mut body)?
   check_type(input.origin, input.type, place.value_type())?
   let destination = core.Target(own place, origin: target_origin)
@@ -1301,6 +1459,11 @@ fn infer_statement(
       core.StatementKind.Evaluate(own expression)
     }
     Let(is_proof, is_var, pattern, annotation, value, ..) => {
+      if is_var && !is_proof && scope.phase is Proof(_) {
+        return Err(Failure.Rejected([inference.InferenceDiagnostic.RunsInFormula(
+          origin: statement.id, construct: inference.FormulaConstruct.VarBinding,
+        )]))
+      }
       let declared = match annotation {
         Some(written) => Some(body_annotation(callees, mut cache, scope, written, mut body)?)
         None => None
@@ -1345,7 +1508,9 @@ fn infer_statement(
     }
     Assert(value, by) => {
       let enclosing_locals = body.locals.declarations.length()
-      let condition = if (scope.phase is Test(..) && by is None) || by is Some(Evaluation) {
+      let condition = if by is Some(Evaluation) {
+        infer_expression(callees, mut cache, scope with (phase: Phase.Runtime), value, Some(bool_type()), mut body)?
+      } else if scope.phase is Test(..) && by is None {
         infer_expression(callees, mut cache, scope, value, Some(bool_type()), mut body)?
       } else {
         infer_expression(callees, mut cache, scope.in_phase(is_proof: true), value, Some(bool_type()), mut body)?
@@ -1373,6 +1538,11 @@ fn infer_statement(
       core.StatementKind.Choose(binder: own binding, condition: own predicate)
     }
     Concurrent(block) => {
+      if scope.phase is Proof(_) {
+        return Err(Failure.Rejected([inference.InferenceDiagnostic.RunsInFormula(
+          origin: statement.id, construct: inference.FormulaConstruct.ConcurrentBlock,
+        )]))
+      }
       var branches: List[core.Statement] = []
       for branch in block.syntax.statements {
         mut branches.push(infer_statement(callees, mut cache, scope, branch, mut body)?)
@@ -1381,8 +1551,22 @@ fn infer_statement(
     }
     For(iterable, ..) if reflection.binding(scope.resolved, iterable) is Some(collection) =>
       reflection.iteration(callees, mut cache, scope, statement.syntax, collection, statement.id, mut body)?
-    For(..) => loops.for_loop(callees, mut cache, scope, statement.id, statement.syntax, mut body)?
-    While(..) => loops.while_loop(callees, mut cache, scope, statement.id, statement.syntax, mut body)?
+    For(..) => {
+      if scope.phase is Proof(_) {
+        return Err(Failure.Rejected([inference.InferenceDiagnostic.RunsInFormula(
+          origin: statement.id, construct: inference.FormulaConstruct.ForStatement,
+        )]))
+      }
+      loops.for_loop(callees, mut cache, scope, statement.id, statement.syntax, mut body)?
+    }
+    While(..) => {
+      if scope.phase is Proof(_) {
+        return Err(Failure.Rejected([inference.InferenceDiagnostic.RunsInFormula(
+          origin: statement.id, construct: inference.FormulaConstruct.WhileStatement,
+        )]))
+      }
+      loops.while_loop(callees, mut cache, scope, statement.id, statement.syntax, mut body)?
+    }
   }
   Ok(core.Statement(
     node: mut body.fresh_node(),
@@ -1655,7 +1839,7 @@ internal fn infer_value(
       if binding is OverType(..) | OverSubterms(..) && !(scope.phase is Proof(_)) {
         return Err(Failure.Rejected([inference.InferenceDiagnostic.QuantifierOverTypeInCode(origin: value.id, quantifier)]))
       }
-      let condition = infer_expression(callees, mut cache, scope, predicate, Some(bool_type()), mut body)?
+      let condition = infer_expression(callees, mut cache, scope.in_phase(is_proof: true), predicate, Some(bool_type()), mut body)?
       check_type(condition.origin, condition.type, bool_type())?
       let term = core.Term.Quantified(quantifier, binder: own binding, body: own condition)
       Ok(core.Expression(
@@ -1672,10 +1856,20 @@ internal fn infer_value(
         type: block_type(result), kind: core.ExpressionKind.Block(own result),
       ))
     }
-    Break | Continue => Ok(core.Expression(
-      node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id), type: types.Type.Never,
-      kind: if value.syntax is Break { core.ExpressionKind.Break } else { core.ExpressionKind.Continue },
-    ))
+    Break | Continue => {
+      if scope.phase is Proof(_) {
+        let construct = if value.syntax is Break {
+          inference.FormulaConstruct.BreakExpression
+        } else {
+          inference.FormulaConstruct.ContinueExpression
+        }
+        return Err(Failure.Rejected([inference.InferenceDiagnostic.RunsInFormula(origin: value.id, construct)]))
+      }
+      Ok(core.Expression(
+        node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id), type: types.Type.Never,
+        kind: if value.syntax is Break { core.ExpressionKind.Break } else { core.ExpressionKind.Continue },
+      ))
+    }
     Echo(inner) => {
       let input = infer_expression(callees, mut cache, scope, inner, expected, mut body)?
       Ok(core.Expression(
@@ -1691,10 +1885,17 @@ internal fn infer_value(
       ))
     }
     String(literal) => strings.infer(callees, mut cache, scope, literal.syntax, value.id, expected, mut body)
-    Unreachable => Ok(core.Expression(
-      node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id),
-      type: types.Type.Never, kind: core.ExpressionKind.Unreachable,
-    ))
+    Unreachable => {
+      if scope.phase is Proof(_) {
+        return Err(Failure.Rejected([inference.InferenceDiagnostic.RunsInFormula(
+          origin: value.id, construct: inference.FormulaConstruct.UnreachableExpression,
+        )]))
+      }
+      Ok(core.Expression(
+        node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id),
+        type: types.Type.Never, kind: core.ExpressionKind.Unreachable,
+      ))
+    }
     Todo => {
       let Some(type) = expected else {
         return Err(Failure.Rejected([inference.InferenceDiagnostic.TypesUndetermined(origin: value.id)]))
@@ -1705,6 +1906,11 @@ internal fn infer_value(
       ))
     }
     Return(value: returned) => {
+      if scope.phase is Proof(_) {
+        return Err(Failure.Rejected([inference.InferenceDiagnostic.RunsInFormula(
+          origin: value.id, construct: inference.FormulaConstruct.ReturnExpression,
+        )]))
+      }
       let result = body.locals.result(scope.result).map(fn(type) { copy type })
       let context: Option[view types.Type] = match result {
         Some(type) => Some(type)
@@ -1932,6 +2138,11 @@ fn infer_try(
 ) -> Result[core.Expression, Failure]
   uses Panic, RunForever, CoreInput
 {
+  if scope.phase is Proof(_) {
+    return Err(Failure.Rejected([inference.InferenceDiagnostic.RunsInFormula(
+      origin, construct: inference.FormulaConstruct.TryExpression,
+    )]))
+  }
   let context = propagation.operand_type(body.locals.result(scope.result), expected)
   let target: Option[view types.Type] = match context {
     Some(type) => Some(type)
@@ -2760,6 +2971,13 @@ internal fn check_argument(
   if mode is Mut && !(input.type is Mut(_)) {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.TemporaryPassedMut(origin, own recipient)]))
   }
+  if mode is Mut && scope.phase is Proof(_) {
+    if !(input.kind is BorrowMut(place) && is_proof_place(callees.records(cache), body.locals, place)) {
+      return Err(Failure.Rejected([inference.InferenceDiagnostic.MutationInFormula(
+        origin, mutation: inference.Mutation.PassedMut,
+      )]))
+    }
+  }
   let input = if mode is Read && input.type is View(_) && expected is Some(target) && !(target is View(_))
     && target is Named(_) | Variants(..)
   {
@@ -3269,8 +3487,10 @@ fn infer_if(
           && positive.value is Some((kind: Read(place), ..)) && place.value_type() == inner
         let negative_expected: Option[view types.Type] = if can_move_positive && !needs_context(alternative) {
           None
+        } else if expected is Some(_) {
+          expected
         } else {
-          as_context(positive_type).or(expected)
+          as_context(positive_type)
         }
         let negative_first = body.locals.declarations.length()
         let saved_negative = mut body.locals.narrow(facts.when_false)

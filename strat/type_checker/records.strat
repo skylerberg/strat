@@ -15,6 +15,7 @@ use type_checker.integers
 use type_checker.parsed
 use type_checker.resolve
 use type_checker.requirements
+use type_checker.visibility
 use type_properties
 
 internal type Records(
@@ -489,6 +490,55 @@ internal fn find_proof_only_type(value_type: view types.Type) -> Option[types.Ty
   own proof_type
 }
 
+internal fn find_private_type(
+  value_type: view types.Type,
+  is_public_type: fn(identity.DefinitionId.Type) -> Bool,
+) -> Option[identity.DefinitionId.Type] {
+  match value_type {
+    Named(applied) | Variants(applied, ..) => {
+      if !is_public_type(applied.definition) { return Some(applied.definition) }
+      for argument in applied.arguments {
+        if find_private_type(argument, is_public_type) is Some(private_id) {
+          return Some(private_id)
+        }
+      }
+      None
+    }
+    Array(element, ..) | Storage(element) | Shared(element) | View(element) | Mut(element) =>
+      find_private_type(element, is_public_type)
+    Tuple(elements) => {
+      for element in elements {
+        if find_private_type(element, is_public_type) is Some(private_id) {
+          return Some(private_id)
+        }
+      }
+      None
+    }
+    Function(signature) => {
+      for parameter in signature.parameters {
+        if find_private_type(parameter.type, is_public_type) is Some(private_id) {
+          return Some(private_id)
+        }
+      }
+      find_private_type(signature.result, is_public_type)
+    }
+    Primitive(_) | Integer | Never | Parameter(_) => None
+  }
+}
+
+internal fn reject_private_type(
+  origin: source.NodeId,
+  value_type: view types.Type,
+  is_public_type: fn(identity.DefinitionId.Type) -> Bool,
+) -> Result[Unit, type_checker.Failure] {
+  match find_private_type(value_type, is_public_type) {
+    None => Ok(Unit)
+    Some(private_id) => Err(type_checker.Failure.InvalidDeclaration(
+      interface.InterfaceDiagnostic.PrivateInPublic(origin, definition: private_id),
+    ))
+  }
+}
+
 internal fn reject_proof_only_type(
   origin: source.NodeId,
   place: interface.ProofOnlyTypePlace,
@@ -595,6 +645,8 @@ internal fn prepare_types(
       return Err([type_checker.CheckFailure(id, reason: type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.RecordInPlace))])
     }
   }
+  let positivity_errors = check_strict_positivity(ids, prepared, loaded, declarations)
+  if !positivity_errors.is_empty() { return Err(own positivity_errors) }
   var completed: Map[identity.DefinitionId.Type, core.Definition.Type] = [:]
   for id, record in own prepared {
     let Some(properties) = mut facts.take(id) else { return Err([type_checker.CheckFailure(id, reason: type_checker.Failure.MissingInput)]) }
@@ -613,6 +665,258 @@ internal fn prepare_types(
     }
   }
   Ok(own completed)
+}
+
+fn origin_node(origin: core.Origin) -> source.NodeId {
+  match origin {
+    Written(node) => node
+    Desugared(construct, ..) => construct
+  }
+}
+
+fn type_parameter_count(generics: core.Generics) -> UInt64 {
+  var count: UInt64 = 0
+  for binder in generics.parameters
+    invariant count <= visited.length()
+  {
+    if binder.id is TypeSlot(..) { count += 1 }
+  }
+  count
+}
+
+fn type_parameter_index(generics: core.Generics, target: identity.GenericParameter.TypeSlot | identity.GenericParameter.ReflectionSlot) -> Option[UInt64] {
+  var index: UInt64 = 0
+  for binder in generics.parameters
+    invariant index <= visited.length()
+  {
+    if binder.id is TypeSlot(..) {
+      if binder.id == target { return Some(index) }
+      index += 1
+    }
+  }
+  None
+}
+
+fn shape_type_references(shape: core.Shape) -> List[identity.DefinitionId.Type] {
+  var collected: List[identity.DefinitionId.Type] = []
+  for field_type in type_properties.list_field_types(shape, runtime_only: false) {
+    type_properties.collect_mentioned_definitions(field_type, mut collected)
+  }
+  if shape is Refinement(base) {
+    type_properties.collect_mentioned_definitions(base, mut collected)
+  }
+  own collected
+}
+
+fn is_terminating_function(signature: types.FunctionType) -> Bool {
+  !signature.effects.uses.members.any(fn(used) { used.capability is Builtin(RunForever) })
+}
+
+fn mark_negative_parameters(
+  value: types.Type,
+  generics: core.Generics,
+  in_negative_position: Bool,
+  flags: mut List[Bool],
+  negative_map: Map[identity.DefinitionId.Type, List[Bool]],
+) -> Bool {
+  var changed = false
+  match value {
+    Parameter(parameter) => if in_negative_position {
+      if type_parameter_index(generics, parameter) is Some(index) && index < flags.length() && !flags[index] {
+        flags[index] = true
+        changed = true
+      }
+    }
+    Function(signature) => {
+      let parameter_position = in_negative_position || is_terminating_function(signature)
+      for parameter in signature.parameters {
+        if mark_negative_parameters(parameter.type, generics, parameter_position, mut flags, negative_map) {
+          changed = true
+        }
+      }
+      if mark_negative_parameters(signature.result, generics, in_negative_position, mut flags, negative_map) {
+        changed = true
+      }
+    }
+    Named(applied) | Variants(applied, ..) => {
+      let callee_flags = negative_map.get(applied.definition)
+      for index, argument in applied.arguments.enumerate() {
+        let argument_position = in_negative_position
+          || (callee_flags is Some(entries) && entries.get(index) == Some(true))
+        if mark_negative_parameters(argument, generics, argument_position, mut flags, negative_map) {
+          changed = true
+        }
+      }
+    }
+    Array(element, ..) | Storage(element) | Shared(element) | View(element) | Mut(element) =>
+      changed = mark_negative_parameters(element, generics, in_negative_position, mut flags, negative_map)
+    Tuple(elements) => for element in elements {
+      if mark_negative_parameters(element, generics, in_negative_position, mut flags, negative_map) {
+        changed = true
+      }
+    }
+    Primitive(_) | Integer | Never => {}
+  }
+  changed
+}
+
+fn compute_negative_parameters(
+  ids: List[identity.DefinitionId.Type],
+  prepared: Map[identity.DefinitionId.Type, PendingType],
+  loaded: Map[identity.DefinitionId.Type, core.Definition.Type],
+) -> Map[identity.DefinitionId.Type, List[Bool]]
+  uses Panic, RunForever
+{
+  var negative_map: Map[identity.DefinitionId.Type, List[Bool]] = [:]
+  for id, record in loaded {
+    if record.header.id != id { continue }
+    let count = type_parameter_count(record.generics)
+    mut negative_map.insert(id, List.filled(false, count))
+  }
+  for id in ids {
+    let count = type_parameter_count(prepared[id].generics)
+    mut negative_map.insert(id, List.filled(false, count))
+  }
+  var changed = true
+  while changed {
+    changed = false
+    for id, record in loaded {
+      if record.header.id != id { continue }
+      var flags = copy negative_map[id]
+      for field_type in type_properties.list_field_types(record.shape, runtime_only: false) {
+        if mark_negative_parameters(field_type, record.generics, false, mut flags, negative_map) {
+          changed = true
+        }
+      }
+      if record.shape is Refinement(base) {
+        if mark_negative_parameters(base, record.generics, false, mut flags, negative_map) {
+          changed = true
+        }
+      }
+      mut negative_map.insert(id, own flags)
+    }
+    for id in ids {
+      let record = prepared[id]
+      var flags = copy negative_map[id]
+      for field_type in type_properties.list_field_types(record.shape, runtime_only: false) {
+        if mark_negative_parameters(field_type, record.generics, false, mut flags, negative_map) {
+          changed = true
+        }
+      }
+      if record.shape is Refinement(base) {
+        if mark_negative_parameters(base, record.generics, false, mut flags, negative_map) {
+          changed = true
+        }
+      }
+      mut negative_map.insert(id, own flags)
+    }
+  }
+  own negative_map
+}
+
+fn find_negative_cycle_member(
+  value: types.Type,
+  in_negative_position: Bool,
+  component: Set[identity.DefinitionId.Type],
+  negative_map: Map[identity.DefinitionId.Type, List[Bool]],
+) -> Option[identity.DefinitionId.Type] {
+  match value {
+    Function(signature) => {
+      let parameter_position = in_negative_position || is_terminating_function(signature)
+      for parameter in signature.parameters {
+        if find_negative_cycle_member(parameter.type, parameter_position, component, negative_map) is Some(target) {
+          return Some(target)
+        }
+      }
+      find_negative_cycle_member(signature.result, in_negative_position, component, negative_map)
+    }
+    Named(applied) | Variants(applied, ..) => {
+      if in_negative_position && component.contains(applied.definition) {
+        return Some(applied.definition)
+      }
+      let callee_flags = negative_map.get(applied.definition)
+      for index, argument in applied.arguments.enumerate() {
+        let argument_position = in_negative_position
+          || (callee_flags is Some(entries) && entries.get(index) == Some(true))
+        if find_negative_cycle_member(argument, argument_position, component, negative_map) is Some(target) {
+          return Some(target)
+        }
+      }
+      None
+    }
+    Array(element, ..) | Storage(element) | Shared(element) | View(element) | Mut(element) =>
+      find_negative_cycle_member(element, in_negative_position, component, negative_map)
+    Tuple(elements) => {
+      for element in elements {
+        if find_negative_cycle_member(element, in_negative_position, component, negative_map) is Some(target) {
+          return Some(target)
+        }
+      }
+      None
+    }
+    Primitive(_) | Integer | Never | Parameter(_) => None
+  }
+}
+
+fn check_strict_positivity(
+  ids: List[identity.DefinitionId.Type],
+  prepared: Map[identity.DefinitionId.Type, PendingType],
+  loaded: Map[identity.DefinitionId.Type, core.Definition.Type],
+  declarations: names.DeclarationTable,
+) -> List[type_checker.CheckFailure]
+  uses Panic, RunForever
+{
+  let negative_map = compute_negative_parameters(ids, prepared, loaded)
+  let successors = fn(id: identity.DefinitionId.Type) {
+    shape_type_references(prepared[id].shape).filter(fn(target) { prepared.contains(target) })
+  }
+  var errors: List[type_checker.CheckFailure] = []
+  for component in graph.strongly_connected_components(ids, successors) {
+    if component.length() == 1 && !successors(component[0]).contains(component[0]) { continue }
+    var members: Set[identity.DefinitionId.Type] = []
+    for member in component { mut members.insert(member) }
+    for id in component {
+      let record = prepared[id]
+      match record.shape {
+        Record(fields, ..) => for field in fields {
+          if find_negative_cycle_member(field.type, false, members, negative_map) is Some(target) {
+            mut errors.push(type_checker.CheckFailure(
+              id,
+              reason: type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.FunctionParameterField(
+                field: origin_node(field.origin),
+                type_name: declarations.show(target),
+              )),
+            ))
+          }
+        }
+        Sum(variants) => for variant in variants {
+          let Some(fields) = variant.fields else { continue }
+          for field in fields {
+            if find_negative_cycle_member(field.type, false, members, negative_map) is Some(target) {
+              mut errors.push(type_checker.CheckFailure(
+                id,
+                reason: type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.FunctionParameterField(
+                  field: origin_node(field.origin),
+                  type_name: declarations.show(target),
+                )),
+              ))
+            }
+          }
+        }
+        Refinement(base) => if find_negative_cycle_member(base, false, members, negative_map) is Some(target) {
+          mut errors.push(type_checker.CheckFailure(
+            id,
+            reason: type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.FunctionParameterField(
+              field: origin_node(record.header.origin),
+              type_name: declarations.show(target),
+            )),
+          ))
+        }
+        Foreign(_) => {}
+      }
+    }
+  }
+  own errors
 }
 
 fn field_effects(
