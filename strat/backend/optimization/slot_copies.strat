@@ -1,11 +1,12 @@
 use backend.optimization.addresses
 use backend.optimization.dead_stores
 use backend.optimization.escapes
+use backend.optimization.expressions
+use backend.optimization.progress
 use backend.optimization.rewriting
 use backend.optimization.slot_cells
 use backend.optimization.step_flags
 use backend.optimization.unused_steps
-use backend.scalar
 use backend.ssa
 use backend.ssa.checker
 use backend.ssa.compaction
@@ -14,6 +15,7 @@ use backend.ssa.graph
 use backend.ssa.graph_walks
 use backend.ssa.memory_flow
 use backend.ssa.value_replacement
+use backend.ssa.value_table
 use standard.numbers.integers
 use standard.ordering
 
@@ -467,9 +469,17 @@ fn collect_region_blocks(
   RegionBlocks(own members, blocks: own collected)
 }
 
-fn has_aborting_block(blocks: List[ssa.Block], region: RegionBlocks, last: ssa.BlockId) -> Bool {
+fn may_stop_between(
+  blocks: List[ssa.Block], is_endless: List[Bool], region: RegionBlocks, first: step_flags.StepPosition,
+  last: step_flags.StepPosition,
+) -> Bool {
   region.blocks.any(fn(index) {
-    index != last.index && blocks.get(index) is Some(block) && block.terminator is Unreachable(_)
+    let Some(block) = blocks.get(index) else { return false }
+    let count = block.steps.length()
+    let end = if index == last.block { ordering.min(last.index, count) } else { count }
+    let start = if index == first.block { ordering.min(first.index, end) } else { 0 }
+    (index != last.block && (block.terminator is Unreachable(_) || is_endless.get(index) == Some(true)))
+      || progress.may_stop_within(block.steps[start..end])
   })
 }
 
@@ -728,6 +738,7 @@ fn analyze_slot_copy(
   escaped: List[Bool],
   isolated_slots: List[Option[ssa.SlotId]],
   demands: step_flags.StepFlags,
+  is_endless: List[Bool],
   block_index: UInt64,
   copy_index: UInt64,
   scratch: mut List[compaction.NumberingState],
@@ -890,10 +901,11 @@ fn analyze_slot_copy(
       anchor_start_index = write_pos.index
     }
   }
-  if has_aborting_block(draft.blocks, region_blocks, last: copy_block)
+  let start = step_flags.StepPosition(block: anchor.index, index: anchor_start_index)
+  let copied_at = step_flags.StepPosition(block: block_index, index: copy_index)
+  if may_stop_between(draft.blocks, is_endless, region_blocks, first: start, last: copied_at)
     && !points_to_bytes_at(
-      draft, dominators, index, addresses.locate(draft.values, address: target), byte_count,
-      position: step_flags.StepPosition(block: anchor.index, index: anchor_start_index),
+      draft, dominators, index, addresses.locate(draft.values, address: target), byte_count, position: start,
     )
   {
     return None
@@ -1099,6 +1111,7 @@ internal fn find_slot_copy_candidates(function: checker.Function, positions: Lis
   let layout = step_flags.build_step_layout(draft.blocks)?
   let demands = unused_steps.find_demands_with_layout(draft, own layout)
   let index = index_slot_copies(draft)
+  let is_endless = progress.find_endless_latches(function)
   var claimed = ClaimedRegions(
     sources: List.filled(false, count: draft.regions.length()),
     destinations: List.filled(false, count: draft.regions.length()),
@@ -1118,6 +1131,7 @@ internal fn find_slot_copy_candidates(function: checker.Function, positions: Lis
       escaped,
       isolated_slots,
       demands,
+      is_endless,
       block_index: position.block,
       copy_index: position.index,
       mut scratch,
@@ -1221,6 +1235,16 @@ fn record_step_action(actions: mut List[StepAction], layout: step_flags.StepLayo
   }
 }
 
+fn rebase_address(
+  simplifier: mut expressions.Simplifier, base: ssa.ValueId, located: addresses.Address,
+) -> ssa.ValueId {
+  var address = mut simplifier.displace(base, located.offset)
+  for (index, stride) in located.indices {
+    address = mut simplifier.simplify(ssa.Operation.ElementAddress(base: address, index, stride, offset: 0))
+  }
+  address
+}
+
 fn apply_slot_copy_candidates(
   function: own checker.Function,
   selected_copies: own SelectedSlotCopies,
@@ -1285,16 +1309,16 @@ fn apply_slot_copy_candidates(
     }
   }
   let opened = (own function).open()
-  var values = own opened.code.values
+  var simplifier = expressions.Simplifier.over(value_table.ValueTable.describe(own opened.code.values))
   let original_blocks = own opened.code.blocks
   for block_index, block in original_blocks.enumerate() {
     for parameter in block.parameters {
-      if ssa.find_region(values, parameter) is Some(region)
+      if ssa.find_region(simplifier.defined(), parameter) is Some(region)
         && lookup_region_index(by_joined_region, region) is Some(candidate_index)
         && candidates.get(candidate_index) is Some(candidate)
         && parameter.index < dst_map.length()
       {
-        let replacement = ssa.add_value(mut values, ssa.Value.Parameter(ssa.ValueType.Contents(candidate.dst_region)))
+        let replacement = mut simplifier.values.add(ssa.Value.Parameter(ssa.ValueType.Contents(candidate.dst_region)))
         dst_map[parameter.index] = Some(replacement)
       }
     }
@@ -1307,32 +1331,32 @@ fn apply_slot_copy_candidates(
         continue
       }
       if step is Store(contents, ..) | Copy(contents, ..)
-        && ssa.find_region(values, contents.input) is Some(region)
+        && ssa.find_region(simplifier.defined(), contents.input) is Some(region)
         && lookup_region_index(by_src_region, region) is Some(candidate_index)
         && candidates.get(candidate_index) is Some(candidate)
         && contents.output.index < dst_map.length()
       {
-        let replacement = ssa.add_value(mut values, ssa.Value.Output(ssa.ValueType.Contents(candidate.dst_region)))
+        let replacement = mut simplifier.values.add(ssa.Value.Output(ssa.ValueType.Contents(candidate.dst_region)))
         dst_map[contents.output.index] = Some(replacement)
       }
       if step is Call(effects, ..) {
         for write in effects.writes {
-          if ssa.find_region(values, write.input) is Some(region)
+          if ssa.find_region(simplifier.defined(), write.input) is Some(region)
             && lookup_region_index(by_src_region, region) is Some(candidate_index)
             && candidates.get(candidate_index) is Some(candidate)
             && write.output.index < dst_map.length()
           {
-            let replacement = ssa.add_value(mut values, ssa.Value.Output(ssa.ValueType.Contents(candidate.dst_region)))
+            let replacement = mut simplifier.values.add(ssa.Value.Output(ssa.ValueType.Contents(candidate.dst_region)))
             dst_map[write.output.index] = Some(replacement)
           }
         }
         for created in effects.creates {
-          if ssa.find_region(values, created) is Some(region)
+          if ssa.find_region(simplifier.defined(), created) is Some(region)
             && lookup_region_index(by_src_region, region) is Some(candidate_index)
             && candidates.get(candidate_index) is Some(candidate)
             && created.index < dst_map.length()
           {
-            let replacement = ssa.add_value(mut values, ssa.Value.Output(ssa.ValueType.Contents(candidate.dst_region)))
+            let replacement = mut simplifier.values.add(ssa.Value.Output(ssa.ValueType.Contents(candidate.dst_region)))
             dst_map[created.index] = Some(replacement)
           }
         }
@@ -1344,7 +1368,6 @@ fn apply_slot_copy_candidates(
       mut derivations.push(rewriting.Derivation(value: candidate.dst_output, source: final_dst))
     }
   }
-  var zeros: Map[scalar.Scalar, ssa.ValueId] = [:]
   var blocks: List[ssa.Block] = List.with_capacity(original_blocks.length())
   var block_index: UInt64 = 0
   for block in own original_blocks
@@ -1352,7 +1375,7 @@ fn apply_slot_copy_candidates(
   {
     var parameters: List[ssa.ValueId] = List.with_capacity(block.parameters.length())
     for parameter in block.parameters {
-      mut parameters.push(remap_region_value(values, by_joined_region, dst_map, parameter))
+      mut parameters.push(remap_region_value(simplifier.defined(), by_joined_region, dst_map, parameter))
     }
     var steps: List[ssa.Step] = List.with_capacity(block.steps.length())
     var step_index: UInt64 = 0
@@ -1381,7 +1404,7 @@ fn apply_slot_copy_candidates(
         Keep => {}
       }
       if step is Store(contents, ..) | Copy(contents, ..)
-        && ssa.find_region(values, contents.input) is Some(region)
+        && ssa.find_region(simplifier.defined(), contents.input) is Some(region)
         && lookup_region_index(by_src_region, region) is Some(candidate_index)
         && candidates.get(candidate_index) is Some(candidate)
         && lookup_value_id(dst_map, contents.input) is Some(dst_in)
@@ -1391,8 +1414,8 @@ fn apply_slot_copy_candidates(
           Store(address, ..) => address
           Copy(target, ..) => target
         }
-        let located = addresses.locate(values, address: written)
-        let address = rewriting.rebase_address(mut values, mut zeros, base: candidate.target, located)
+        let located = addresses.locate(simplifier.defined(), address: written)
+        let address = rebase_address(mut simplifier, base: candidate.target, located)
         let contents = ssa.Write(input: dst_in, output: dst_out)
         let rewritten = match step {
           Store(value, ..) => ssa.Step.Store(address, value, contents)
@@ -1403,10 +1426,10 @@ fn apply_slot_copy_candidates(
       }
       if step is Call(effects, ..)
         && (effects.writes.any(fn(write) {
-          ssa.find_region(values, write.input) is Some(region) && lookup_region_index(by_src_region, region) is Some(_)
+          ssa.find_region(simplifier.defined(), write.input) is Some(region) && lookup_region_index(by_src_region, region) is Some(_)
         })
           || effects.creates.any(fn(created) {
-            ssa.find_region(values, created) is Some(region) && lookup_region_index(by_src_region, region) is Some(_)
+            ssa.find_region(simplifier.defined(), created) is Some(region) && lookup_region_index(by_src_region, region) is Some(_)
           }))
       {
         let Call(callee, arguments, results, pointees, effects, site) = own step else {
@@ -1415,7 +1438,7 @@ fn apply_slot_copy_candidates(
         var slot_candidates: Map[ssa.SlotId, UInt64] = [:]
         var rewritten_writes: List[ssa.Write] = []
         for write in effects.writes {
-          if ssa.find_region(values, write.input) is Some(region)
+          if ssa.find_region(simplifier.defined(), write.input) is Some(region)
             && lookup_region_index(by_src_region, region) is Some(candidate_index)
             && candidates.get(candidate_index) is Some(candidate)
             && lookup_value_id(dst_map, write.input) is Some(dst_in)
@@ -1429,7 +1452,7 @@ fn apply_slot_copy_candidates(
         }
         var rewritten_creates: List[ssa.ValueId] = []
         for created in effects.creates {
-          if ssa.find_region(values, created) is Some(region)
+          if ssa.find_region(simplifier.defined(), created) is Some(region)
             && lookup_region_index(by_src_region, region) is Some(candidate_index)
             && candidates.get(candidate_index) is Some(candidate)
             && lookup_value_id(dst_map, created) is Some(dst_out)
@@ -1443,7 +1466,7 @@ fn apply_slot_copy_candidates(
         var rewritten_arguments: List[ssa.ValueId] = List.with_capacity(arguments.length())
         var rewritten_pointees = own pointees
         for position, argument in arguments.enumerate() {
-          if slot_cells.locate_place_in(values, slots, address: argument) is Some(place)
+          if slot_cells.locate_place_in(simplifier.defined(), slots, address: argument) is Some(place)
             && place.offset == 0
             && slot_candidates.get(place.slot) is Some(candidate_index)
             && candidates.get(candidate_index) is Some(candidate)
@@ -1482,12 +1505,13 @@ fn apply_slot_copy_candidates(
         mut steps.push(ssa.Step.Absent(absent_value))
       }
     }
-    let terminator = rewrite_terminator_arguments(own block.terminator, values, by_joined_region, dst_map)
+    let terminator = rewrite_terminator_arguments(own block.terminator, simplifier.defined(), by_joined_region, dst_map)
     mut blocks.push(ssa.Block(own parameters, own steps, own terminator))
     block_index += 1
   }
-  let replacements = value_replacement.find_replacements(rewriting.link_derivations(derivations, value_count: values.length()))
-  (own opened.shell).close(compaction.substitute(ssa.Code(own values, own blocks), replacements))
+  let sources = rewriting.link_derivations(derivations, value_count: simplifier.defined().length())
+  let code = ssa.Code(values: (own simplifier).into_values(), own blocks)
+  (own opened.shell).close(compaction.substitute(own code, value_replacement.find_replacements(sources)))
 }
 
 internal fn optimize_private_slots(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {

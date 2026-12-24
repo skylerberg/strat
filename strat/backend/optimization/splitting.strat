@@ -1,11 +1,12 @@
 use backend.meaning
-use backend.optimization.rewriting
+use backend.optimization.expressions
+use backend.optimization.substitution
 use backend.optimization.value_classes
 use backend.rules.words
 use backend.scalar
 use backend.ssa
 use backend.ssa.checker
-use backend.ssa.compaction
+use backend.ssa.value_table
 use standard.numbers.integers
 
 type Span(start: UInt64, bits: UInt64)
@@ -233,24 +234,16 @@ fn Split.pieces(self) -> List[Piece] {
 }
 
 type Rewriting(
-  values: List[ssa.Value],
+  simplifier: expressions.Simplifier,
   splits: Map[ssa.ValueId, Split],
   packed_floats: Map[ssa.ValueId, Split],
   replacements: ssa.Renaming,
 )
 
-fn Rewriting.compute(mut self, operation: own ssa.Operation) -> ssa.ValueId {
-  ssa.add_operation(mut self.values, own operation)
-}
-
-fn Rewriting.number(mut self, width: scalar.Width, bits: UInt64) -> ssa.ValueId {
-  mut self.compute(ssa.Operation.Constant(type: scalar.Scalar.Integer(width), bits))
-}
-
 fn Rewriting.combine(
   mut self, operator: meaning.IntegerBinary, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
 ) -> ssa.ValueId {
-  mut self.compute(ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width), left, right))
+  mut self.simplifier.simplify(ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width), left, right))
 }
 
 fn Rewriting.pack(mut self, width: scalar.Width, split: Split) -> ssa.ValueId {
@@ -258,11 +251,11 @@ fn Rewriting.pack(mut self, width: scalar.Width, split: Split) -> ssa.ValueId {
   for (piece, value: held) in split.held {
     let bits = match meaning.find_precision(piece.type) {
       Some(precision) =>
-        mut self.compute(ssa.Operation.Convert(conversion: meaning.Conversion.FloatToBits(precision), value: held))
+        mut self.simplifier.simplify(ssa.Operation.Convert(conversion: meaning.Conversion.FloatToBits(precision), value: held))
       None => held
     }
     let extended = match words.width_of_bits(piece.span.bits) {
-      Some(narrow) if narrow != width => mut self.compute(ssa.Operation.Convert(
+      Some(narrow) if narrow != width => mut self.simplifier.simplify(ssa.Operation.Convert(
         conversion: meaning.Conversion.ZeroExtend(source: narrow, target: width), value: bits,
       ))
       _ => bits
@@ -270,7 +263,7 @@ fn Rewriting.pack(mut self, width: scalar.Width, split: Split) -> ssa.ValueId {
     let raised = if piece.span.start == 0 {
       extended
     } else {
-      let amount = mut self.number(width, bits: piece.span.start)
+      let amount = mut self.simplifier.values.constant(scalar.Scalar.Integer(width), bits: piece.span.start)
       mut self.combine(meaning.IntegerBinary.ShiftLeft, width, left: extended, right: amount)
     }
     packed = Some(match packed {
@@ -278,25 +271,25 @@ fn Rewriting.pack(mut self, width: scalar.Width, split: Split) -> ssa.ValueId {
       None => raised
     })
   }
-  packed.unwrap_or(mut self.number(width, bits: 0))
+  packed.unwrap_or(mut self.simplifier.values.compute(ssa.zero_of(scalar.Scalar.Integer(width))))
 }
 
 fn Rewriting.unpack(mut self, width: scalar.Width, value: ssa.ValueId, piece: Piece) -> ssa.ValueId {
   let lowered = if piece.span.start == 0 {
     value
   } else {
-    let amount = mut self.number(width, bits: piece.span.start)
+    let amount = mut self.simplifier.values.constant(scalar.Scalar.Integer(width), bits: piece.span.start)
     mut self.combine(meaning.IntegerBinary.ShiftRight(scalar.Signedness.Unsigned), width, left: value, right: amount)
   }
   let bits = match words.width_of_bits(piece.span.bits) {
-    Some(narrow) if narrow != width => mut self.compute(ssa.Operation.Convert(
+    Some(narrow) if narrow != width => mut self.simplifier.simplify(ssa.Operation.Convert(
       conversion: meaning.Conversion.TruncateInteger(source: width, target: narrow), value: lowered,
     ))
     _ => lowered
   }
   match meaning.find_precision(piece.type) {
     Some(precision) =>
-      mut self.compute(ssa.Operation.Convert(conversion: meaning.Conversion.BitsToFloat(precision), value: bits))
+      mut self.simplifier.simplify(ssa.Operation.Convert(conversion: meaning.Conversion.BitsToFloat(precision), value: bits))
     None => bits
   }
 }
@@ -305,7 +298,7 @@ fn Rewriting.add_split(mut self, value: ssa.ValueId, width: scalar.Width, pieces
   var held: List[HeldPiece] = []
   for piece in pieces {
     let type = ssa.ValueType.Scalar(piece.type)
-    let value = ssa.add_value(mut self.values, if is_load { ssa.Value.Output(type) } else { ssa.Value.Parameter(type) })
+    let value = mut self.simplifier.values.add(if is_load { ssa.Value.Output(type) } else { ssa.Value.Parameter(type) })
     mut held.push(HeldPiece(piece, value))
   }
   let split = Split(own held)
@@ -337,19 +330,11 @@ fn Rewriting.split_arguments(
   own passed
 }
 
-fn Rewriting.address_piece(mut self, address: ssa.ValueId, span: Span) -> ssa.ValueId {
-  if span.start == 0 { return address }
-  let zero = mut self.number(scalar.Width.Bits64, bits: 0)
-  mut self.compute(ssa.Operation.ElementAddress(
-    base: address, index: zero, stride: 1, offset: (span.start / 8).to_signed_bits(),
-  ))
-}
-
 fn Rewriting.split_load(
   mut self, address: ssa.ValueId, contents: ssa.ValueId, split: Split, steps: mut List[ssa.Step],
 ) {
   for (piece, value: held) in split.held {
-    let start = mut self.address_piece(address, piece.span)
+    let start = mut self.simplifier.displace(address, piece.span.start / 8)
     mut steps.push(ssa.Step.Load(output: held, address: start, contents))
   }
 }
@@ -359,11 +344,11 @@ fn Rewriting.split_store(
 ) {
   var input = contents.input
   for index, (piece, value: held) in split.held.enumerate() {
-    let start = mut self.address_piece(address, piece.span)
+    let start = mut self.simplifier.displace(address, piece.span.start / 8)
     let output = if index + 1 == split.held.length() {
       contents.output
     } else {
-      ssa.add_value(mut self.values, copy written)
+      mut self.simplifier.values.add(copy written)
     }
     mut steps.push(ssa.Step.Store(address: start, value: held, contents: ssa.Write(input, output)))
     input = output
@@ -459,7 +444,8 @@ fn Splitter.list_packed_floats(self, blocks: List[ssa.Block]) -> Map[ssa.ValueId
 
 fn Splitter.list_splits(self, blocks: List[ssa.Block]) -> Rewriting {
   var rewriting = Rewriting(
-    values: copy self.values, splits: [:], packed_floats: self.list_packed_floats(blocks),
+    simplifier: expressions.Simplifier.over(value_table.ValueTable.describe(copy self.values)),
+    splits: [:], packed_floats: self.list_packed_floats(blocks),
     replacements: ssa.Renaming.empty(),
   )
   for index, block in blocks.enumerate() {
@@ -493,7 +479,7 @@ internal fn split_words(function: own checker.Function) -> Result[checker.Functi
   if rewriting.splits.is_empty() && rewriting.packed_floats.is_empty() { return Ok(own function) }
   var blocks: List[ssa.Block] = List.with_capacity(draft.blocks.length())
   for block in draft.blocks { mut blocks.push(mut rewriting.rewrite_block(draft.values, draft.blocks, block)) }
-  let (values, replacements, ..) = own rewriting
+  let code = ssa.Code(values: (own rewriting.simplifier).into_values(), own blocks)
   let opened = (own function).open()
-  (own opened.shell).close(compaction.substitute(ssa.Code(own values, own blocks), replacements))
+  (own opened.shell).close(substitution.substitute(own code, rewriting.replacements))
 }

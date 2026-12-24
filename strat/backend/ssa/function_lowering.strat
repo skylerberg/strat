@@ -2,6 +2,7 @@ use backend.profile
 use backend.ssa
 use backend.ssa.checker
 use backend.ssa.cold_code
+use backend.ssa.defining_blocks
 use backend.ssa.dominance
 use backend.ssa.graph
 use backend.ssa.latencies
@@ -11,7 +12,6 @@ use backend.ssa.printing
 use backend.ssa.updates
 use backend.ssa.value_numbers
 use backend.symbol
-use standard.ordering
 
 public opaque type LoweredFunction(
   header: ssa.Header,
@@ -25,9 +25,9 @@ public opaque type LoweredFunction(
   invariant ssa.values_are_ordered(values)
   invariant ssa.slot_addresses_name_slots(values, count: header.slots.length())
   invariant ssa.symbol_addresses_name_referents(values, count: header.referents.length())
-  invariant forall i in 0..blocks.length() =>
-    lowered_forms.lowered_block_refers_below(blocks[i], value_count: values.length(), block_count: blocks.length())
-  invariant forall i in 0..blocks.length() => lowered_forms.lowered_block_is_declared(header, blocks[i])
+  invariant lowered_forms.have_scalar_types(values)
+  invariant lowered_forms.are_known(header, values, blocks, block_count: blocks.length())
+  invariant blocks[0].parameters.length() == header.function.signature.parameters().length()
 
 public fn LoweredFunction.header(self) -> view ssa.Header
   views self
@@ -40,7 +40,7 @@ public fn LoweredFunction.header(self) -> view ssa.Header
 public fn LoweredFunction.values(self) -> view List[ssa.Value]
   views self
   ensures identical(result, self.values)
-  ensures ssa.values_are_ordered(result)
+  ensures ssa.values_are_ordered(result) && lowered_forms.have_scalar_types(result)
   ensures ssa.slot_addresses_name_slots(result, count: self.header().slots.length())
   ensures ssa.symbol_addresses_name_referents(result, count: self.header().referents.length())
   cost time O(1)
@@ -53,9 +53,8 @@ public fn LoweredFunction.blocks(self) -> view List[lowered_forms.LoweredBlock]
   ensures identical(result, self.blocks)
   ensures result.length() >= 1
   ensures result.length() == self.graph().block_count()
-  ensures forall i in 0..result.length() =>
-    lowered_forms.lowered_block_refers_below(result[i], value_count: self.values().length(), block_count: result.length())
-  ensures forall i in 0..result.length() => lowered_forms.lowered_block_is_declared(self.header(), result[i])
+  ensures lowered_forms.are_known(self.header(), self.values(), result, block_count: result.length())
+  ensures result[0].parameters.length() == self.header().function.signature.parameters().length()
   cost time O(1)
 {
   self.blocks
@@ -76,56 +75,46 @@ public fn LoweredFunction.symbol(self) -> symbol.Symbol
 }
 
 public fn LoweredFunction.retain_steps(
-  own self, is_retained: fn(List[ssa.Value], lowered_forms.LoweredStep) -> Bool,
+  own self,
+  is_retained: (fn(values: List[ssa.Value], step: lowered_forms.LoweredStep) -> Bool requires
+    identical(values, old(self).values()) && lowered_forms.lowered_step_refers_below(step, count: values.length())),
 ) -> LoweredFunction
   ensures identical(result.header(), old(self).header())
 {
   let (header, values, blocks, flow, heat) = own self
   let block_count = blocks.length()
+  proof let entry_parameters = blocks[0].parameters
   var retained: List[lowered_forms.LoweredBlock] = List.with_capacity(block_count)
   for (parameters, steps, terminator) in own blocks
     invariant retained.length() == visited.length()
-    invariant forall i in 0..retained.length() =>
-      lowered_forms.lowered_block_refers_below(retained[i], value_count: values.length(), block_count)
-        && lowered_forms.lowered_block_is_declared(header, retained[i])
+    invariant lowered_forms.are_known(header, values, retained, block_count)
+    invariant retained.length() > 0 ==> identical(retained[0].parameters, entry_parameters)
   {
     var remaining: List[lowered_forms.LoweredStep] = List.with_capacity(steps.length())
     for step in own steps
       invariant forall i in 0..remaining.length() =>
-        ssa.step_refers_below(remaining[i], count: values.length())
-          && ssa.step_is_declared(header, remaining[i])
+        lowered_forms.lowered_step_refers_below(remaining[i], count: values.length())
+          && lowered_forms.lowered_step_is_declared(header, remaining[i])
     {
-      if !is_retained(values, step) { continue }
-      mut remaining.push(own step)
+      if is_retained(values, step) { mut remaining.push(own step) }
     }
     mut retained.push(lowered_forms.LoweredBlock(own parameters, steps: own remaining, own terminator))
   }
   LoweredFunction(own header, own values, blocks: own retained, own flow, own heat)
 }
 
-fn lower_block(block: ssa.Block, rename: fn(ssa.ValueId) -> ssa.ValueId) -> lowered_forms.LoweredBlock {
-  lowered_forms.LoweredBlock(
-    parameters: copy block.parameters, steps: block.steps.filter_map(lowered_forms.find_lowered_step),
-    terminator: copy block.terminator,
-  ).rename(rename)
-}
-
-fn collect_numbers(numbers: List[Option[ssa.ValueId]]) -> Result[List[ssa.ValueId], ssa.Violation] {
-  var collected: List[ssa.ValueId] = List.with_capacity(numbers.length())
-  for index, number in numbers.enumerate() {
-    match number {
-      Some(assigned) => mut collected.push(assigned)
-      None => return Err(ssa.Violation.OperandNotEarlier(ssa.ValueId(index)))
+fn lower_blocks(draft: ssa.Draft, numbered: value_numbers.NumberedValues) -> List[lowered_forms.LoweredBlock]
+  ensures result.length() == draft.blocks.length()
+{
+  let unnumbered = ssa.ValueId(numbered.values.length())
+  let rename = fn(value: ssa.ValueId) {
+    match numbered.numbers.get(value.index) {
+      Some(Some(number)) => number
+      _ => unnumbered
     }
   }
-  Ok(own collected)
-}
-
-fn lower_blocks(blocks: List[ssa.Block], numbers: List[ssa.ValueId]) -> List[lowered_forms.LoweredBlock]
-  ensures result.length() == blocks.length()
-{
-  let rename = fn(value: ssa.ValueId) { numbers.get(value.index).unwrap_or(value) }
-  blocks.map(fn(block) { lower_block(block, rename) })
+  let is_scalar = fn(value: ssa.ValueId) { ssa.find_region(draft.values, value) is None }
+  draft.blocks.map(fn(block) { lowered_forms.lower_block(draft.values, block, is_scalar, rename) })
 }
 
 internal fn is_cheap_cloneable_operation(operation: ssa.Operation) -> Bool {
@@ -414,11 +403,11 @@ transparent proof fn replace_below(replacements: List[List[ValueReplacement]], o
 type ClonedValues(values: List[ssa.Value], replacements: List[List[ValueReplacement]])
 
 fn clone_values(header: ssa.Header, initial_values: own List[ssa.Value], cloned_in: List[List[UInt64]]) -> ClonedValues
-  requires ssa.values_are_ordered(initial_values)
+  requires ssa.values_are_ordered(initial_values) && lowered_forms.have_scalar_types(initial_values)
   requires ssa.slot_addresses_name_slots(initial_values, count: header.slots.length())
   requires ssa.symbol_addresses_name_referents(initial_values, count: header.referents.length())
   ensures result.values.length() >= old(initial_values).length()
-  ensures ssa.values_are_ordered(result.values)
+  ensures ssa.values_are_ordered(result.values) && lowered_forms.have_scalar_types(result.values)
   ensures ssa.slot_addresses_name_slots(result.values, count: header.slots.length())
   ensures ssa.symbol_addresses_name_referents(result.values, count: header.referents.length())
   ensures result.replacements.length() == cloned_in.length()
@@ -431,7 +420,7 @@ fn clone_values(header: ssa.Header, initial_values: own List[ssa.Value], cloned_
   for originals in cloned_in
     invariant replacements.length() == visited.length()
     invariant values.length() >= original_count && numbers.length() == original_count
-    invariant ssa.values_are_ordered(values)
+    invariant ssa.values_are_ordered(values) && lowered_forms.have_scalar_types(values)
     invariant ssa.slot_addresses_name_slots(values, count: header.slots.length())
     invariant ssa.symbol_addresses_name_referents(values, count: header.referents.length())
     invariant forall i in 0..original_count => value_numbers.is_numbered(numbers, ssa.ValueId(i), count: values.length())
@@ -440,7 +429,7 @@ fn clone_values(header: ssa.Header, initial_values: own List[ssa.Value], cloned_
     var cloned: List[ValueReplacement] = List.with_capacity(originals.length())
     for original in originals
       invariant values.length() >= original_count && numbers.length() == original_count
-      invariant ssa.values_are_ordered(values)
+      invariant ssa.values_are_ordered(values) && lowered_forms.have_scalar_types(values)
       invariant ssa.slot_addresses_name_slots(values, count: header.slots.length())
       invariant ssa.symbol_addresses_name_referents(values, count: header.referents.length())
       invariant forall i in 0..original_count => value_numbers.is_numbered(numbers, ssa.ValueId(i), count: values.length())
@@ -476,18 +465,17 @@ fn clone_shared_operations(
   heat: Profile,
 ) -> Result[SunkLowering, ssa.Violation]
   requires blocks.length() >= 1 && blocks.length() == flow.block_count() && heat.block_count() == blocks.length()
-  requires ssa.values_are_ordered(initial_values)
+  requires ssa.values_are_ordered(initial_values) && lowered_forms.have_scalar_types(initial_values)
   requires ssa.slot_addresses_name_slots(initial_values, count: header.slots.length())
   requires ssa.symbol_addresses_name_referents(initial_values, count: header.referents.length())
-  requires forall i in 0..blocks.length() =>
-    lowered_forms.lowered_block_refers_below(blocks[i], value_count: initial_values.length(), block_count: blocks.length())
-  requires forall i in 0..blocks.length() => lowered_forms.lowered_block_is_declared(header, blocks[i])
+  requires lowered_forms.are_known(header, initial_values, blocks, block_count: blocks.length())
   ensures result is Ok(sunk) ==>
     sunk.blocks.length() == old(blocks).length()
       && ssa.values_are_ordered(sunk.values)
+      && lowered_forms.have_scalar_types(sunk.values)
       && ssa.slot_addresses_name_slots(sunk.values, count: header.slots.length())
       && ssa.symbol_addresses_name_referents(sunk.values, count: header.referents.length())
-      && lowered_forms.are_known(header, sunk.blocks, value_count: sunk.values.length(), block_count: sunk.blocks.length())
+      && lowered_forms.are_known(header, sunk.values, sunk.blocks, block_count: sunk.blocks.length())
 {
   let original_count = initial_values.length()
   let cold_entries = heat.find_cold_entries(flow.dominators())
@@ -514,7 +502,7 @@ fn clone_shared_operations(
       names[entry.original.index] = entry.original
     }
   }
-  lowered_forms.require_known(header, renamed, value_count: values.length(), block_count: blocks.length())?
+  lowered_forms.require_known(header, values, renamed, block_count: blocks.length())?
   Ok(SunkLowering(own values, blocks: own renamed))
 }
 
@@ -522,17 +510,20 @@ fn try_lower(function: own checker.Function) -> Result[LoweredFunction, ssa.Viol
   ensures result is Ok(lowered) ==> identical(lowered.header(), old(function).draft().header)
 {
   let numbered = value_numbers.number_by_schedule(function)
-  let value_count = numbered.values.length()
-  let blocks = lower_blocks(function.draft().blocks, collect_numbers(numbered.numbers)?)
-  lowered_forms.require_known(function.draft().header, blocks, value_count, block_count: blocks.length())?
+  let blocks = lower_blocks(function.draft(), numbered)
+  let values = own numbered.values
+  lowered_forms.require_known(function.draft().header, values, blocks, block_count: blocks.length())?
   let laid_out = cold_code.place_cold_blocks_last(
-    function.draft.header, own blocks, own function.facts.flow, value_count,
+    function.draft.header, own blocks, own function.facts.flow, values,
   )?
-  let is_cold = cold_code.find_cold_blocks(function.draft.header, laid_out.blocks, laid_out.flow, includes_loops: true)
+  let is_cold = cold_code.find_cold_blocks(function.draft.header, laid_out.blocks, laid_out.flow, includes_loops: true, values)
   let heat = Profile.of(laid_out.flow.loops(), own is_cold)
   let sunk = clone_shared_operations(
-    function.draft.header, own numbered.values, own laid_out.blocks, laid_out.flow, heat,
+    function.draft.header, own values, own laid_out.blocks, laid_out.flow, heat,
   )?
+  if sunk.blocks[0].parameters.length() != function.draft.header.function.signature.parameters().length() {
+    return Err(ssa.Violation.WrongArity(ssa.BlockId(0)))
+  }
   Ok(LoweredFunction(
     header: own function.draft.header, values: own sunk.values, blocks: own sunk.blocks, flow: own laid_out.flow, own heat,
   ))
@@ -549,53 +540,23 @@ public fn lower(function: own checker.Function) -> LoweredFunction
   }
 }
 
-fn record_home(homes: mut List[UInt64], value: ssa.ValueId, home: UInt64)
-  ensures homes.length() == old(homes.length())
-{
-  if value.index < homes.length() {
-    homes[value.index] = home
-  }
-}
-
-fn find_latest_home(homes: List[UInt64], operation: ssa.Operation) -> UInt64 {
-  var latest: UInt64 = 0
-  for operand in operation.operands() {
-    if homes.get(operand.value.index) is Some(home) {
-      latest = ordering.max(latest, home)
-    }
-  }
-  latest
-}
-
 public fn LoweredFunction.find_homes(self) -> List[UInt64]
   ensures result.length() == self.values().length()
 {
   let values = self.values()
-  var homes: List[UInt64] = List.filled(0, count: values.length())
-  for index, block in self.blocks().enumerate()
-    invariant homes.length() == values.length()
-  {
-    for parameter in block.parameters
-      invariant homes.length() == values.length()
-    {
-      record_home(mut homes, parameter, index)
-    }
-    for step in block.steps
-      invariant homes.length() == values.length()
-    {
-      for definition in step.definitions()
-        invariant homes.length() == values.length()
-      {
-        record_home(mut homes, definition, index)
-      }
+  var defining = defining_blocks.DefiningBlocks.over(values.length())
+  for index, block in self.blocks().enumerate() {
+    for parameter in block.parameters { mut defining.define(parameter, ssa.BlockId(index)) }
+    for step in block.steps {
+      for definition in step.definitions() { mut defining.define(definition, ssa.BlockId(index)) }
     }
   }
+  var homes: List[UInt64] = List.with_capacity(values.length())
   for index, value in values.enumerate()
-    invariant homes.length() == values.length()
+    invariant homes.length() == visited.length()
   {
-    if value is Computed(operation) {
-      homes[index] = find_latest_home(homes, operation)
-    }
+    if value is Computed(operation) { mut defining.compute(ssa.ValueId(index), operation) }
+    mut homes.push(defining.block_of(ssa.ValueId(index)).unwrap_or(ssa.BlockId(0)).index)
   }
   homes
 }

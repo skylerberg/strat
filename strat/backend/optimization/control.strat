@@ -3,9 +3,11 @@ use backend.optimization.addresses
 use backend.optimization.block_order
 use backend.optimization.escapes
 use backend.optimization.exposure
+use backend.optimization.expressions
 use backend.optimization.if_conversion
 use backend.optimization.memory_walks
 use backend.optimization.recurrences
+use backend.optimization.substitution
 use backend.scalar
 use backend.ssa
 use backend.ssa.block_states
@@ -16,6 +18,7 @@ use backend.ssa.graph_walks
 use backend.ssa.loop_nests
 use backend.ssa.memory_flow
 use backend.ssa.value_replacement
+use backend.ssa.value_table
 use standard.numbers.integers
 
 fn choose_case(cases: List[ssa.SwitchCase], bits: UInt64) -> Option[ssa.Edge] {
@@ -50,25 +53,37 @@ fn collect_selected_constants(
   }
 }
 
-fn branch_on_cases(values: mut List[ssa.Value], terminator: own ssa.Terminator) -> ssa.Terminator {
+fn branch(values: List[ssa.Value], condition: ssa.ValueId, yes: ssa.Edge, no: ssa.Edge) -> ssa.Terminator {
+  if yes == no { return ssa.Terminator.Jump(copy yes) }
+  match ssa.constant_of(values, condition) {
+    Some(bits) => ssa.Terminator.Jump(if bits != 0 { copy yes } else { copy no })
+    None => ssa.Terminator.Branch(condition, yes: copy yes, no: copy no)
+  }
+}
+
+fn branch_on_cases(simplifier: mut expressions.Simplifier, terminator: own ssa.Terminator) -> ssa.Terminator {
   let Switch(value: scrutinee, cases, otherwise) = terminator else { return own terminator }
   let Some(first) = cases.first() else { return ssa.Terminator.Jump(copy otherwise) }
   if cases.any(fn(case) { case.edge != first.edge }) { return own terminator }
   var constants: List[UInt64] = []
-  if !collect_selected_constants(values, scrutinee, depth: max_selected_constant_depth, mut constants) { return own terminator }
-  let Some(Integer(width)) = ssa.find_scalar_type(values, scrutinee) else { return own terminator }
+  if !collect_selected_constants(
+    simplifier.defined(), scrutinee, depth: max_selected_constant_depth, mut constants,
+  ) {
+    return own terminator
+  }
+  let Some(width) = simplifier.values.table.width_of(scrutinee) else { return own terminator }
   var condition: Option[ssa.ValueId] = None
   for case in cases {
     if !constants.contains(case.value) { continue }
-    let is_case = if_conversion.test_case(mut values, scrutinee, width, bits: case.value)
+    let is_case = if_conversion.test_case(mut simplifier, scrutinee, width, bits: case.value)
     let either = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Or, width: scalar.Width.Bits8)
     condition = Some(match condition {
-      Some(earlier) => ssa.add_operation(mut values, ssa.Operation.Binary(operator: either, left: earlier, right: is_case))
+      Some(earlier) => mut simplifier.simplify(ssa.Operation.Binary(operator: either, left: earlier, right: is_case))
       None => is_case
     })
   }
   match condition {
-    Some(is_selected) => ssa.Terminator.Branch(condition: is_selected, yes: copy first.edge, no: copy otherwise)
+    Some(is_selected) => branch(simplifier.defined(), is_selected, yes: first.edge, no: otherwise)
     None => ssa.Terminator.Jump(copy otherwise)
   }
 }
@@ -85,33 +100,33 @@ fn simplify_switch(value: ssa.ValueId, cases: List[ssa.SwitchCase], otherwise: s
 fn fold_terminator(
   code: ssa.Code,
   block: ssa.BlockId,
-  values: mut List[ssa.Value],
+  simplifier: mut expressions.Simplifier,
   predictions: Option[if_conversion.Predictions],
   terminator: ssa.Terminator,
 ) -> ssa.Terminator {
   match terminator {
     Branch(condition, yes, no) => {
-      if yes == no { return ssa.Terminator.Jump(copy yes) }
-      if values.get(condition.index) is Some(Computed(Constant(bits, ..))) {
-        return ssa.Terminator.Jump(if bits != 0 { copy yes } else { copy no })
-      }
-      if predictions is Some(known) && known.convert(code, mut values, source: block, terminator) is Some(edge) {
+      let decided = branch(simplifier.defined(), condition, yes, no)
+      if decided is Branch(..)
+        && predictions is Some(known)
+        && known.convert(code, mut simplifier, source: block, terminator) is Some(edge)
+      {
         return ssa.Terminator.Jump(own edge)
       }
-      copy terminator
+      own decided
     }
     Switch(value, cases, otherwise) => {
-      if values.get(value.index) is Some(Computed(Constant(bits, ..))) {
+      if simplifier.values.table.constant_of(value) is Some(bits) {
         return ssa.Terminator.Jump(choose_case(cases, bits).unwrap_or(copy otherwise))
       }
       let reduced = simplify_switch(value, cases: cases.distinct_by_key(fn(case) { case.value }), otherwise)
       if predictions is Some(known)
         && recurrences.find_choice(terminator) is Some(_)
-        && known.convert(code, mut values, source: block, reduced) is Some(edge)
+        && known.convert(code, mut simplifier, source: block, reduced) is Some(edge)
       {
         return ssa.Terminator.Jump(own edge)
       }
-      branch_on_cases(mut values, own reduced)
+      branch_on_cases(mut simplifier, own reduced)
     }
     Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => copy terminator
   }
@@ -153,16 +168,17 @@ fn fold_terminators(code: own ssa.Code, recursive: Option[ssa.Callee]) -> ssa.Co
   if !may_fold_any(code.values, code.blocks) { return own code }
   let has_choice = code.blocks.any(fn(block) { recurrences.find_choice(block.terminator) is Some(_) })
   let predictions = if has_choice { Some(if_conversion.Predictions.of(code, recursive)) } else { None }
-  var values = copy code.values
+  var simplifier = expressions.Simplifier.over(value_table.ValueTable.describe(copy code.values))
+  mut simplifier.describe_defined()
   var folded: List[DecidedTest] = []
   for index, block in code.blocks.enumerate() {
-    let terminator = fold_terminator(code, block: ssa.BlockId(index), mut values, predictions, block.terminator)
+    let terminator = fold_terminator(code, block: ssa.BlockId(index), mut simplifier, predictions, block.terminator)
     if terminator != block.terminator { mut folded.push(DecidedTest(block: index, own terminator)) }
   }
   if folded.is_empty() { return own code }
   var blocks = own code.blocks
   replace_terminators(mut blocks, own folded)
-  restore_blocks(ssa.Code(own values, own blocks))
+  restore_blocks(ssa.Code(values: (own simplifier).into_values(), own blocks))
 }
 
 fn collect_value_set(values: List[ssa.ValueId]) -> Set[ssa.ValueId] {
@@ -575,12 +591,15 @@ fn isolate_joins(code: own ssa.Code, decided: List[ssa.BlockId]) -> Result[ssa.C
     }
   }
   let sets = exposure.BlockSets.over(own isolated, block_count: code.blocks.length())
-  Ok(exposure.isolate(own code, sets, flow))
+  let (values, blocks) = own exposure.isolate(
+    value_table.ValueTable.describe(own code.values), own code.blocks, sets, flow,
+  )
+  Ok(ssa.Code(values: (own values).into_values(), own blocks))
 }
 
 fn thread_joins(code: own ssa.Code, decided: List[ssa.BlockId]) -> Result[ssa.Code, ssa.Violation] {
   let exposed = isolate_joins(own code, decided)?
-  let incoming = value_replacement.link_incoming_arguments(exposed.blocks, value_count: exposed.values.length())
+  let incoming = value_replacement.link_incoming_arguments(exposed.blocks, value_count: exposed.values.length(), is_linked: fn(_) { true })
   Ok(compaction.compact(thread_jumps(own exposed, incoming)))
 }
 
@@ -774,14 +793,14 @@ fn restore_blocks(code: own ssa.Code) -> ssa.Code {
 
 fn replace_parameters(code: own ssa.Code) -> ssa.Code {
   let replacements = value_replacement.find_replacements(
-    value_replacement.link_incoming_arguments(code.blocks, value_count: code.values.length()),
+    value_replacement.link_incoming_arguments(code.blocks, value_count: code.values.length(), is_linked: fn(_) { true }),
   )
-  if replacements.is_empty() { own code } else { compaction.substitute(own code, replacements) }
+  if replacements.is_empty() { own code } else { substitution.substitute(own code, replacements) }
 }
 
 fn is_settled(values: List[ssa.Value], blocks: List[ssa.Block]) -> Bool {
   if !find_hosts(blocks).is_empty() { return false }
-  let incoming = value_replacement.link_incoming_arguments(blocks, value_count: values.length())
+  let incoming = value_replacement.link_incoming_arguments(blocks, value_count: values.length(), is_linked: fn(_) { true })
   value_replacement.find_replacements(incoming).is_empty()
     && !may_thread(values, blocks, incoming)
     && list_decided_joins(values, blocks, incoming).is_empty()
@@ -791,14 +810,14 @@ fn is_settled(values: List[ssa.Value], blocks: List[ssa.Block]) -> Bool {
 
 fn simplify(code: own ssa.Code, recursive: Option[ssa.Callee]) -> Result[ssa.Code, ssa.Violation] {
   let threaded = thread_and_replace(own code)
-  let incoming = value_replacement.link_incoming_arguments(threaded.blocks, value_count: threaded.values.length())
+  let incoming = value_replacement.link_incoming_arguments(threaded.blocks, value_count: threaded.values.length(), is_linked: fn(_) { true })
   let decided = list_decided_joins(threaded.values, threaded.blocks, incoming)
   let settled = if decided.is_empty() { own threaded } else { thread_and_replace(thread_joins(own threaded, decided)?) }
   Ok(compaction.compact(merge_blocks(replace_parameters(fold_terminators(own settled, recursive)))))
 }
 
 fn thread_and_replace(code: own ssa.Code) -> ssa.Code {
-  let incoming = value_replacement.link_incoming_arguments(code.blocks, value_count: code.values.length())
+  let incoming = value_replacement.link_incoming_arguments(code.blocks, value_count: code.values.length(), is_linked: fn(_) { true })
   replace_parameters(thread_jumps(own code, incoming))
 }
 
@@ -1325,7 +1344,7 @@ fn loopify_self_tail_calls(function: checker.Function) -> Option[ssa.Code] {
   }
   var changed = false
   var rewritten: List[ssa.Block] = List.with_capacity(block_count + 1)
-  var values = copy draft.values
+  var values = value_table.ValueTable.describe(copy draft.values)
   var entry_contents: List[EntryContents] = []
   var is_local: List[Bool] = List.filled(true, count: draft.regions.length())
   var preheader_parameters: List[ssa.ValueId] = List.with_capacity(entry.parameters.length())
@@ -1338,7 +1357,7 @@ fn loopify_self_tail_calls(function: checker.Function) -> Option[ssa.Code] {
       is_local_region = false
       mut entry_contents.push(EntryContents(region, initial: parameter))
     }
-    let fresh = ssa.add_value(mut values, ssa.Value.Parameter(copy value_type))
+    let fresh = mut values.add(ssa.Value.Parameter(copy value_type))
     mut preheader_parameters.push(fresh)
     mut preheader_arguments.push(fresh)
   }
@@ -1405,7 +1424,7 @@ fn loopify_self_tail_calls(function: checker.Function) -> Option[ssa.Code] {
     mut rewritten.push(ssa.Block(parameters: copy block.parameters, steps: copy block.steps, own terminator))
     mut live_contents.leave()
   }
-  if changed { Some(ssa.Code(own values, blocks: own rewritten)) } else { None }
+  if changed { Some(ssa.Code(values: (own values).into_values(), blocks: own rewritten)) } else { None }
 }
 
 fn find_recursive_callee(draft: ssa.Draft) -> Option[ssa.Callee] {
@@ -1429,7 +1448,7 @@ internal fn simplify_control_flow(function: own checker.Function) -> Result[chec
   }
   let ended = end_slots_early(own simplified)?
   match loopify_self_tail_calls(ended) {
-    Some(code) => (own ended).rewrite(compaction.compact(block_order.restore_order(own code)))
+    Some(code) => (own ended).rewrite(compaction.compact(replace_parameters(block_order.restore_order(own code))))
     None => Ok(own ended)
   }
 }
