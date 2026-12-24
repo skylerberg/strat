@@ -50,9 +50,11 @@ Appendix: [The strat Command](#appendix-the-strat-command).
 
 ### Setup and commands
 
-The `strat` binary checks, tests, builds, and runs Strat code on Linux and macOS
-(x86-64 and ARM64). It requires a C compiler for foreign code (`clang` or `cc`,
-override with `STRAT_CC`) and Z3 5.3.3 (`z3`, override with `STRAT_Z3`) on `PATH`.
+The `strat` binary checks, tests, builds, and runs Strat code on Linux (x86-64
+and ARM64) and macOS (ARM64). It requires a C compiler for foreign code (`clang`
+or `cc`, override with `STRAT_CC`) and Z3 5.3.3 (`z3`, override with `STRAT_Z3`)
+on `PATH`. A program for Linux needs glibc 2.34 or later; systems with musl, such
+as Alpine, are not supported.
 `install.sh` installs the latest release into `~/.strat`:
 
 ```text
@@ -2319,6 +2321,9 @@ The scheduler lets other tasks run while a foreign function blocks. Write
 `foreign nonblocking fn` for a short function that never waits, which saves
 the cost of telling the scheduler.
 
+C code that forks a running program may only call `exec` or `_exit` in the
+child. Running Strat code there is not supported.
+
 A foreign function without `from` is defined in the module's *companion*, the
 C file beside it. The companion of `sound/device.strat` is `sound/device.c`.
 It includes the declarations that Strat generates from the signatures, so the
@@ -2353,9 +2358,12 @@ The compiler refuses these features of C in foreign code:
 | A thread-local variable | A task can move to another thread between two calls, and would find another value |
 | A common symbol, from the attribute `common` | Several C files would share one variable by its name |
 | An `ifunc` on Linux | The system would select its code when the program starts, before `main` |
+| Code that needs an executable stack, such as the address of gcc's nested function | The stacks of a program are not executable |
 
 Two C files of a program cannot define the same function or variable. Declare
-it `static` where only its own file uses it.
+it `static` where only its own file uses it. A definition with the attribute
+`weak` gives way to an ordinary one, and of several weak ones the first is
+linked.
 
 | Strat | In a companion | From a header |
 |---|---|---|
@@ -2495,6 +2503,9 @@ export STRAT_CFLAGS="-I/opt/homebrew/include -L/opt/homebrew/lib"
 
 The flags apply to all C that `strat` compiles, so a change of them compiles
 everything again.
+The flags that `strat` requires come after them, so `-std=gnu11` in
+`STRAT_CFLAGS` has no effect, and a macro such as `_GNU_SOURCE` belongs in the C
+file.
 
 Every command compiles the foreign code of the packages that it checks. A
 change to a header or a companion runs the tests that reach its module again.
