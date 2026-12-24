@@ -1,0 +1,275 @@
+use backend.emission
+use backend.emission.held_addresses
+use backend.examples
+use backend.interpreter
+use backend.meaning
+use backend.optimization
+use backend.optimization.statics
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.symbol
+
+let word: scalar.Scalar = meaning.word
+let pointer: scalar.Scalar = scalar.Scalar.Pointer
+let observer_symbol: symbol.Symbol = symbol.Symbol.Item(high: 60, low: 1)
+
+fn no_foreign(imported: symbol.Import, arguments: List[UInt64], memory: mut interpreter.Memory) -> List[UInt64]
+  uses Panic
+{
+  Panic.crash("${imported.name.text} is not provided")
+}
+
+fn number(writer: mut emission.Writer, bits: UInt64) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Constant(type: word, bits))
+}
+
+fn add(writer: mut emission.Writer, left: ssa.ValueId, right: ssa.ValueId) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Binary(
+    operator: meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Add, width: scalar.Width.Bits64), left, right,
+  ))
+}
+
+fn compare(
+  writer: mut emission.Writer, comparison: meaning.IntegerComparison, left: ssa.ValueId, right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Compare(
+    comparison: meaning.Comparison.OfIntegers(comparison, width: scalar.Width.Bits64), left, right,
+  ))
+}
+
+fn describe_observer(convention: signature.Convention) -> signature.Function.Defined uses Panic {
+  let place = signature.Place(root: signature.Root.Parameter(0), path: [], extent: signature.Extent.Exact)
+  let outcome = signature.Outcome.Returns([])
+  var described = signature.Signature.create(convention, parameters: [pointer], outcome)
+  mut described.add_effect(signature.Effect(own place, access: signature.Access.Write))
+  signature.Function.Defined(symbol: observer_symbol, signature: own described)
+}
+
+fn double_cell() -> ssa.Draft uses Panic {
+  let entry = emission.enter(describe_observer(signature.Convention.Native))
+  var writer = own entry.writer
+  let cell = mut writer.enter_memory(ssa.RegionRoot.ParameterMemory(0), entry.parameters[0])
+  let held = mut writer.load(word, cell)
+  mut writer.store(cell, add(mut writer, held, held))
+  mut writer.return_values([])
+  emission.build_memory_ssa(finish(own writer))
+}
+
+fn finish(writer: own emission.Writer) -> emission.Body uses Panic {
+  match own writer.finish() {
+    Ok(written) => own written
+    Err(_) => Panic.crash("the writer reports an error")
+  }
+}
+
+type Counting(is_claimed: Bool, observer: Option[signature.Convention], reads_through: Option[UInt64], aborts: Bool)
+
+let plain_counting: Counting = Counting(is_claimed: true, observer: None, reads_through: None, aborts: false)
+
+fn count_through(counting: Counting) -> emission.Body uses Panic {
+  let place = signature.Place(root: signature.Root.Parameter(0), path: [], extent: signature.Extent.Exact)
+  var described = examples.describe([pointer, word, pointer], results: [])
+  mut described.add_effect(signature.Effect(own place, access: signature.Access.Write))
+  if counting.reads_through is Some(parameter) {
+    let first = signature.Place(root: signature.Root.Parameter(0), path: [], extent: signature.Extent.Exact)
+    let second = signature.Place(root: signature.Root.Parameter(parameter), path: [], extent: signature.Extent.Exact)
+    mut described.add_effect(signature.Effect(place: copy second, access: signature.Access.Read))
+    mut described.add_entry_alias(signature.Alias(own first, own second))
+  }
+  let entry = emission.enter(signature.Function.Defined(symbol: examples.entry_symbol, signature: own described))
+  var writer = own entry.writer
+  let address = entry.parameters[0]
+  if counting.is_claimed { let _ = mut writer.refine(address, pointer, ssa.Claim.Dereferenceable(8)) }
+  let cell = mut writer.enter_memory(ssa.RegionRoot.ParameterMemory(0), address)
+  let loop = mut writer.start_loop([number(mut writer, 0)], [word])
+  let index = loop.parameters[0]
+  let continues = compare(
+    mut writer, meaning.IntegerComparison.Less(scalar.Signedness.Unsigned), left: index, right: entry.parameters[1],
+  )
+  let arms = mut writer.branch(continues)
+  mut writer.resume(arms.yes)
+  let step = if counting.reads_through is Some(parameter) {
+    let other = mut writer.enter_memory(ssa.RegionRoot.ParameterMemory(parameter), entry.parameters[parameter])
+    mut writer.load(word, other)
+  } else {
+    number(mut writer, 1)
+  }
+  let sum = add(mut writer, mut writer.load(word, cell), step)
+  mut writer.store(cell, sum)
+  if counting.aborts {
+    let is_full = compare(mut writer, meaning.IntegerComparison.Equal, left: sum, right: number(mut writer, 1_000))
+    let checked = mut writer.branch(is_full)
+    mut writer.resume(checked.yes)
+    mut writer.end_unreachable()
+    mut writer.resume(checked.no)
+  }
+  if counting.observer is Some(convention) {
+    let is_second = compare(mut writer, meaning.IntegerComparison.Equal, left: index, right: number(mut writer, 1))
+    let observed = mut writer.branch(is_second)
+    mut writer.resume(observed.yes)
+    let _ = mut writer.call(
+      emission.Callee.Declared(describe_observer(convention)),
+      [emission.Argument.Pointing(value: cell.address(), referents: [emission.Referent.Start(cell.place())])],
+      results: [], origin: None,
+    )
+    let returned = writer.leave([])
+    mut writer.resume(observed.no)
+    let _ = mut writer.join([own returned, writer.leave([])], types: [])
+  }
+  mut writer.repeat(loop.loop, [add(mut writer, index, number(mut writer, 1))])
+  mut writer.resume(arms.no)
+  mut writer.return_values([])
+  finish(own writer)
+}
+
+fn optimize(body: own emission.Body) -> ssa.Draft uses Panic, RunForever {
+  let Ok(checked) = ssa.check(emission.build_memory_ssa(own body)) else { Panic.crash("the body is not well formed") }
+  let passes = optimization.list_passes(is_release: true)
+  copy optimization.optimize(own checked, passes, statics.Statics.empty()).draft()
+}
+
+fn touches_memory(step: ssa.Step) -> Bool { step is Load(..) | Store(..) }
+
+fn list_loop_blocks(draft: ssa.Draft) -> List[UInt64] {
+  var members: List[UInt64] = []
+  for index, block in draft.blocks.enumerate() {
+    for position in 0..block.terminator.edge_count() {
+      let head = block.terminator.edge(position).target.index
+      if head <= index { for member in head..index + 1 { mut members.push(member) } }
+    }
+  }
+  members.sorted_unique()
+}
+
+fn loads_or_stores_in_loop(draft: ssa.Draft) -> Bool uses Panic {
+  let members = list_loop_blocks(draft)
+  if members.is_empty() { Panic.crash("the function has no loop") }
+  members.any(fn(member) { draft.blocks.get(member) is Some(block) && block.steps.any(touches_memory) })
+}
+
+fn run_counting(body: own emission.Body, start: UInt64, rounds: UInt64) -> Option[UInt64] uses Panic, RunForever {
+  var memory = interpreter.Memory.empty()
+  let cell = mut memory.allocate(8)
+  mut memory.write(cell, word: start)
+  let functions = [examples.entry_symbol: optimize(own body), observer_symbol: double_cell()]
+  match interpreter.run(functions, no_foreign, mut memory, examples.entry_symbol, [cell, rounds, cell]) {
+    Ok(_) => memory.read(cell)
+    Err(_) => Panic.crash("the program faults")
+  }
+}
+
+test "a cell of a `mut` parameter that a loop counts in is in a register" uses Panic, RunForever {
+  assert !loads_or_stores_in_loop(optimize(keep_in_registers(count_through(plain_counting))))
+}
+
+test "a cell that a loop kept in a register is stored after the loop" uses Panic, RunForever {
+  assert run_counting(keep_in_registers(count_through(plain_counting)), start: 10, rounds: 3) == Some(13)
+}
+
+test "a cold call in a loop reads and changes the cell that the loop keeps in a register" uses Panic, RunForever {
+  let body = count_through(plain_counting with (observer: Some(signature.Convention.Cold)))
+  assert keep_in_registers(copy body) != body
+  assert run_counting(keep_in_registers(own body), start: 10, rounds: 3) == Some(25)
+}
+
+test "a cell that a hot call in a loop may change stays in memory" uses Panic, RunForever {
+  let body = count_through(plain_counting with (observer: Some(signature.Convention.Native)))
+  assert keep_in_registers(copy body) == body
+}
+
+test "a cell that a loop reaches through a second address stays in memory" uses Panic, RunForever {
+  let body = count_through(plain_counting with (reads_through: Some(2)))
+  assert keep_in_registers(copy body) == body
+}
+
+test "a cell that nothing shows to be mapped is not loaded before the loop" uses Panic, RunForever {
+  let body = count_through(plain_counting with (is_claimed: false))
+  assert keep_in_registers(copy body) == body
+}
+
+test "a loop that aborts does not store the cell on the way out" uses Panic, RunForever {
+  let draft = optimize(keep_in_registers(count_through(plain_counting with (aborts: true))))
+  assert !draft.blocks.any(fn(block) { block.terminator is Unreachable(_) && block.steps.any(touches_memory) })
+  assert !loads_or_stores_in_loop(draft)
+}
+
+let provider_path: List[signature.PathStep] = [signature.PathStep.Bytes(offset: 0, length: 8), signature.PathStep.Pointee]
+
+fn describe_record_observer() -> signature.Function.Defined uses Panic {
+  let reached = signature.Place(
+    root: signature.Root.Parameter(0), path: copy provider_path, extent: signature.Extent.Reachable,
+  )
+  var observing = signature.Signature.create(
+    signature.Convention.Cold, parameters: [pointer], signature.Outcome.Returns([]),
+  )
+  mut observing.add_effect(signature.Effect(
+    place: signature.Place(root: signature.Root.Parameter(0), path: [], extent: signature.Extent.Exact),
+    access: signature.Access.Read,
+  ))
+  mut observing.add_effect(signature.Effect(place: own reached, access: signature.Access.Write))
+  signature.Function.Defined(symbol: observer_symbol, signature: own observing)
+}
+
+fn double_provider() -> ssa.Draft uses Panic {
+  let entry = emission.enter(describe_record_observer())
+  var writer = own entry.writer
+  let record = mut writer.enter_memory(ssa.RegionRoot.ParameterMemory(0), entry.parameters[0])
+  let cell = mut writer.load_pointee(record, offset: 0, provider_path)
+  let held = mut writer.load(word, cell)
+  mut writer.store(cell, add(mut writer, held, held))
+  mut writer.return_values([])
+  emission.build_memory_ssa(finish(own writer))
+}
+
+fn count_beside_record() -> emission.Body uses Panic {
+  let entry = emission.enter(signature.Function.Defined(
+    symbol: examples.entry_symbol, signature: examples.describe([word], results: [word]),
+  ))
+  var writer = own entry.writer
+  let total = mut writer.reserve(ssa.Slot(bytes: 8, alignment: 8))
+  mut writer.store(total, number(mut writer, 10))
+  let record = mut writer.reserve_constant(ssa.Slot(bytes: 8, alignment: 8))
+  let beneath = mut writer.extend(record.place(), provider_path)
+  mut writer.relate(mut writer.reach(beneath), mut writer.reach(total.place()))
+  mut writer.store(record, total.address())
+  let loop = mut writer.start_loop([number(mut writer, 0)], [word])
+  let index = loop.parameters[0]
+  let continues = compare(
+    mut writer, meaning.IntegerComparison.Less(scalar.Signedness.Unsigned), left: index, right: entry.parameters[0],
+  )
+  let arms = mut writer.branch(continues)
+  mut writer.resume(arms.yes)
+  let provider = mut writer.load_pointee(record, offset: 0, provider_path)
+  mut writer.store(provider, add(mut writer, mut writer.load(word, provider), number(mut writer, 1)))
+  let is_second = compare(mut writer, meaning.IntegerComparison.Equal, left: index, right: number(mut writer, 1))
+  let observed = mut writer.branch(is_second)
+  mut writer.resume(observed.yes)
+  let _ = mut writer.call(
+    emission.Callee.Declared(describe_record_observer()),
+    [emission.Argument.Pointing(value: record.address(), referents: [emission.Referent.Start(record.place())])],
+    results: [], origin: None,
+  )
+  let returned = writer.leave([])
+  mut writer.resume(observed.no)
+  let _ = mut writer.join([own returned, writer.leave([])], types: [])
+  mut writer.repeat(loop.loop, [add(mut writer, index, number(mut writer, 1))])
+  mut writer.resume(arms.no)
+  mut writer.return_values([mut writer.load(word, total)])
+  finish(own writer)
+}
+
+test "a provider's cell reaches memory in a loop only where a cold call receives the provider" uses Panic, RunForever {
+  let draft = optimize(keep_in_registers(held_addresses.resolve(count_beside_record())))
+  assert list_loop_blocks(draft).all(fn(member) {
+    let steps = draft.blocks[member].steps
+    !steps.any(touches_memory) || steps.any(fn(step) { step is Call(..) })
+  })
+}
+
+test "a cold call sees the cell of a provider that a loop keeps in a register" uses Panic, RunForever {
+  let draft = optimize(keep_in_registers(held_addresses.resolve(count_beside_record())))
+  let functions = [examples.entry_symbol: own draft, observer_symbol: double_provider()]
+  var memory = interpreter.Memory.empty()
+  assert interpreter.run(functions, no_foreign, mut memory, examples.entry_symbol, [3]) == Ok([25])
+}
