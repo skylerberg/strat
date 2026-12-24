@@ -1,0 +1,170 @@
+use backend.structural_plans
+use backend.symbol
+use compilation
+use core.identity
+use core.types
+use mir.signature as callable
+use packages.project
+use pipeline.codegen_database
+use pipeline.frontend
+use pipeline.frontend_database
+use program_closure
+use specialization
+use standard.tasks
+use support.path
+use support.testing
+
+type Closed(definitions: List[String], functions: Set[symbol.Symbol])
+
+fn app_key(name: String) -> identity.StableKey {
+  let module = path.ModulePath(package: path.Package(parts: ["app"]), modules: [])
+  identity.make_definition_key(path.ItemPath.Top(module_path: own module, name: copy name))
+}
+
+fn request_app(name: String) -> specialization.Instance {
+  specialization.root(identity.DefinitionId.Function(app_key(name)))
+}
+
+fn close_app(text: String, roots: List[specialization.Instance]) -> Closed
+  uses Panic, RunForever
+{
+  close_stored([codegen_database.make_minimal_runnable_standard_package(), frontend.make_source_package("app", text)], roots)
+}
+
+fn close_stored(packages: List[project.Package], roots: List[specialization.Instance]) -> Closed
+  uses Panic, RunForever
+{
+  var store = frontend_database.open_memory_store()
+  let _ = codegen_database.check_and_lower_for_codegen(mut store, packages)
+  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
+  let inputs = codegen_database.load_run_inputs(
+    mut store, mut checked, roots.map(fn(root) { root.definition }), includes_tests: false,
+  )
+  let definitions = checked.core_definitions
+  let evaluate = fn(constant: identity.DefinitionId) {
+    match checked.evaluations.find_constant(constant) {
+      Some(Evaluated(value)) => Some(program_closure.ConstantOutcome.Value(value))
+      Some(Unfinished(TodoReached(site: Some(site), ..))) =>
+        Some(program_closure.ConstantOutcome.Todo(definition: site.definition, node: site.node))
+      _ => None
+    }
+  }
+  let lowered = provide Tasks from tasks.SeededTasks.new(1) {
+    program_closure.lower(
+      definitions, roots, inputs.recorded_ownership, None, evaluate, callable.Implementations.empty(),
+      trusts_proofs: false, worker_count: 1, generate: fn(_) { Unit },
+    )
+  }
+  var reached = lowered.facts.map(fn(facts) { definitions.show(facts.definition) })
+  mut reached.sort()
+  Closed(definitions: own reached, functions: Set.from_elements(lowered.functions.map(fn(entry) { copy entry.key })))
+}
+
+test "a function is lowered with the functions that it reaches" uses Panic, RunForever {
+  let text = "fn first() -> UInt8 { 1 }\nfn second() -> UInt8 { first() }\nfn third() -> UInt8 { second() }\n"
+  testing.expect_strings(
+    "reached definitions", expected: ["app.first", "app.second"], actual: close_app(text, [request_app("second")]).definitions,
+  )
+}
+
+test "the callees of a function that is compiled already are not loaded" uses Panic, RunForever {
+  let app = frontend.make_source_package("app", """
+    use standard.helper
+
+    fn main(arguments: List[String]) -> ExitCode { ExitCode(code: helper.outer()) }
+    """)
+  let packages = [codegen_database.make_standard_with_helper("1"), own app]
+  let key_of = fn(name: String) { identity.make_definition_key(path.make_standard_path(["helper"], copy name)) }
+  var store = frontend_database.open_memory_store()
+  let _ = codegen_database.check_and_lower_for_codegen(mut store, packages)
+  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
+  let outer = specialization.root(identity.DefinitionId.Function(key_of("outer")))
+  let _ = compilation.prepare_inputs(
+    mut store, mut checked.core_definitions, [request_app("main").definition], compiled: [own outer],
+  ).expect("prepare requested definitions")
+  let is_loaded = fn(name: String) { checked.core_definitions.functions.contains(identity.DefinitionId.Function(key_of(name))) }
+  assert is_loaded("outer") && !is_loaded("inner")
+}
+
+let metered: String = """
+  capability Meter {
+    fn read() -> UInt8
+    fn limit() -> UInt8
+  }
+  type Fixed(value: UInt8)
+  impl capability Meter for Fixed {
+    fn read(self) -> UInt8 { self.value }
+    fn limit(self) -> UInt8 { 9 }
+  }
+  fn measure() -> UInt8 uses Meter { Meter.read() }
+  fn run() -> UInt8 {
+    let fixed = Fixed(value: 1)
+    provide Meter from fixed { measure() }
+  }
+  """
+
+test "a function that provides a capability reaches each method of the provider" uses Panic, RunForever {
+  let reached = close_app(metered, [request_app("run")]).definitions
+  assert reached.length() == 4 && reached.contains("app.run") && reached.contains("app.measure")
+}
+
+test "a constant reaches the function that it holds" uses Panic, RunForever {
+  let text = """
+    fn double(value: UInt8) -> UInt8 { value }
+    let handler: fn(UInt8) -> UInt8 = double
+    fn run() -> UInt8 { handler(1) }
+    """
+  testing.expect_strings(
+    "reached definitions", expected: ["app.double", "app.handler", "app.run"],
+    actual: close_app(text, [request_app("run")]).definitions,
+  )
+}
+
+test "a reflecting function is expanded for the reached instance only" uses Panic, RunForever {
+  let text = """
+    type First(value: Bool)
+    type Second(value: Bool)
+    fn is_record[T]() -> Bool {
+      reflect T {
+        Record(fields) => true
+        _ => false
+      }
+    }
+    fn run() -> Bool { is_record[First]() }
+    fn other() -> Bool { is_record[Second]() }
+    """
+  let definition = identity.DefinitionId.Function(app_key("is_record"))
+  let argument = types.Argument.Type(
+    parameter: identity.GenericParameter.TypeSlot(owner: definition, index: 0),
+    value: types.Type.Named(types.AppliedType(definition: identity.DefinitionId.Type(app_key("First")), arguments: [])),
+  )
+  let instance = specialization.Instance(definition, arguments: [own argument])
+  let run = request_app("run")
+  assert close_app(text, [copy run]).functions
+    == [structural_plans.instance_symbol(run), structural_plans.instance_symbol(instance)]
+}
+
+test "a function that reads an unfinished constant reaches nothing behind the constant" uses Panic, RunForever {
+  let text = """
+    let limit: UInt8 = todo
+    fn after(value: UInt8) -> UInt8 { value }
+    fn run() -> UInt8 { after(limit) }
+    """
+  let closed = close_app(text, [request_app("run")])
+  testing.expect_strings("reached definitions", expected: ["app.run"], actual: closed.definitions)
+}
+
+test "a stored caller specializes both subjects of an encoder" uses Panic, RunForever {
+  let app = frontend.make_source_package("app", """
+    use standard.binary
+
+    type Marker[Value]()
+    fn run(x: Marker[Int64], y: Marker[Bool]) {
+      binary.encode(x)
+      binary.encode(y)
+    }
+
+    """)
+  let closed = close_stored([frontend_database.encoder_standard(), own app], [request_app("run")])
+  assert closed.definitions.filter(fn(name) { name == "standard.binary.write_record" }).length() == 2
+}
