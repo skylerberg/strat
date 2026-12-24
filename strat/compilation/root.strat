@@ -86,8 +86,9 @@ public fn expand_code(
   evaluations: mut Evaluations,
   requests: List[specialization.Instance],
   known: Set[specialization.Instance],
+  worker_count: UInt64,
 ) -> RunClosure
-  uses Panic, RunForever
+  uses Panic, RunForever, Tasks
 {
   var reached_table = own mir_table
   var requested = copy requests
@@ -95,7 +96,7 @@ public fn expand_code(
   var definitions: List[identity.DefinitionId] = []
   var todo_constants: Set[identity.DefinitionId] = []
   while !requested.is_empty() {
-    let reached = expand_instances(core_definitions, mut reached_table, requested, mut loaded, known, for_evaluation: false)
+    let reached = reach_code(core_definitions, mut reached_table, requested, mut loaded, known, worker_count)
     requested = evaluation_pass.evaluate_constants(
       core_definitions, mut reached_table, mut evaluations, reached, mut todo_constants,
     )
@@ -124,8 +125,9 @@ public fn load_run_closure(
   store: mut database.Store,
   entries: List[identity.DefinitionId],
   includes_tests: Bool,
+  worker_count: UInt64,
 ) -> Result[RunClosure, kv.Error]
-  uses Panic, RunForever
+  uses Panic, RunForever, Tasks
 {
   var seeds = mut store.declared_ids(program_roots.list_standard_definitions(includes_tests))?
   mut seeds.append_items(entries)
@@ -133,7 +135,7 @@ public fn load_run_closure(
   let roots = program_roots.list_run_roots(core_definitions, entries, includes_tests)
   mut evaluations.load_constants(mut store, core_definitions, fresh: [])?
   workspace.load_diagnostic_sources(mut store, mut file_table, core_definitions, definitions)?
-  var closure = expand_code(core_definitions, own mir_table, mut evaluations, roots, known: [])
+  var closure = expand_code(core_definitions, own mir_table, mut evaluations, roots, known: [], worker_count)
   closure.definitions = own definitions
   Ok(own closure)
 }
@@ -422,6 +424,17 @@ public fn lower_and_check(
   Ok(Lowered(own mir_table, own ownership_facts, own status, own evaluations))
 }
 
+fn instantiate(
+  core_definitions: core.Program, code: mir.Code, instance: specialization.Instance,
+) -> Option[mir.ExpandedBody]
+  uses Panic, RunForever
+{
+  let is_normalized = !instance.arguments.is_empty() || !code.mentions_plain_view
+  if is_normalized && !instance.has_concrete_arguments() { return None }
+  let graph, dependencies = builder.instantiate(core_definitions, instance)
+  Some(mir.ExpandedBody(own graph, own dependencies))
+}
+
 public fn expand_instance(
   core_definitions: core.Program,
   mir_table: mut mir.MirTable,
@@ -431,66 +444,117 @@ public fn expand_instance(
 {
   if mir_table.instances.contains(instance) { return }
   let Some(code) = mir_table.find_code(instance.definition) else { return }
-  let is_normalized = !instance.arguments.is_empty() || !code.mentions_plain_view
-  if is_normalized && !instance.has_concrete_arguments() { return }
-  let graph, dependencies = builder.instantiate(core_definitions, instance)
-  mut mir_table.instances.insert(copy instance, mir.ExpandedBody(own graph, own dependencies))
+  if instantiate(core_definitions, code, instance) is Some(expanded) {
+    mut mir_table.instances.insert(copy instance, own expanded)
+  }
 }
 
-internal fn expand_instances(
+type ReachedCode(
+  instance: specialization.Instance,
+  expanded: Option[mir.ExpandedBody],
+  references: Set[specialization.Instance],
+)
+
+fn expand_reached(
+  core_definitions: core.Program, mir_table: mir.MirTable, instance: own specialization.Instance,
+) -> ReachedCode
+  uses Panic, RunForever
+{
+  var references: Set[specialization.Instance] = []
+  let Some(code) = mir_table.find_code(instance.definition) else {
+    return ReachedCode(own instance, expanded: None, own references)
+  }
+  let expanded = instantiate(core_definitions, code, instance)
+  let listed = match expanded {
+    Some(body) => callee.list_body_references(core_definitions, instance.arguments, body.graph)
+    None => match code.graph {
+      Some(graph) => callee.list_body_references(core_definitions, instance.arguments, graph)
+      None => []
+    }
+  }
+  for reference in listed { mut references.insert(specialization.canonicalize(core_definitions, reference)) }
+  ReachedCode(own instance, own expanded, own references)
+}
+
+fn lower_reached_bodies(
+  core_definitions: core.Program,
+  mir_table: mut mir.MirTable,
+  instances: List[specialization.Instance],
+  worker_count: UInt64,
+)
+  uses Panic, RunForever, Tasks
+{
+  var missing = instances.filter_map(fn(instance) {
+    if mir_table.find_body_part(instance.definition) is None { Some(instance.definition) } else { None }
+  })
+  mut missing.sort_unique()
+  let lowered = schedule.run_each(own missing, worker_count, weigh: fn(_) { 1 }, work: fn(id) {
+    let definition = core_definitions.find(id).expect("missing Core definition for MIR lowering")
+    (id, builder.lower_definition(core_definitions, definition))
+  })
+  for (id, part) in own lowered { mut mir_table.insert_body_part(id, own part) }
+}
+
+fn reach_code(
+  definitions: core.Program,
+  mir_table: mut mir.MirTable,
+  requests: List[specialization.Instance],
+  seen: mut Set[specialization.Instance],
+  known: Set[specialization.Instance],
+  worker_count: UInt64,
+) -> List[identity.DefinitionId]
+  uses Panic, RunForever, Tasks
+{
+  var reached: List[identity.DefinitionId] = []
+  var frontier = requests.map(fn(request) { specialization.canonicalize(definitions, request) })
+  while !frontier.is_empty() {
+    var instances: List[specialization.Instance] = []
+    for instance in own frontier {
+      if mut seen.insert_new(copy instance) {
+        mut reached.push(instance.definition)
+        if !(instance.definition is Constant(_)) { mut instances.push(own instance) }
+      }
+    }
+    lower_reached_bodies(definitions, mut mir_table, instances, worker_count)
+    let expansions = schedule.run_each(own instances, worker_count, weigh: fn(_) { 1 }, work: fn(instance) {
+      expand_reached(definitions, mir_table, own instance)
+    })
+    frontier = []
+    for code in own expansions {
+      let (instance, expanded, references) = own code
+      if own expanded is Some(body) { mut mir_table.instances.insert(own instance, own body) }
+      for reference in own references { if !known.contains(reference) { mut frontier.push(own reference) } }
+    }
+  }
+  mut reached.sort_unique()
+  own reached
+}
+
+internal fn expand_evaluated(
   definitions: core.Program,
   mir_table: mut mir.MirTable,
   seeds: List[specialization.Instance],
   seen: mut Set[specialization.Instance],
-  known: Set[specialization.Instance],
-  for_evaluation: Bool,
-) -> List[identity.DefinitionId]
+)
   uses Panic, RunForever
 {
-  var bodies: List[identity.DefinitionId] = []
   var frontier = copy seeds
-  var requested = true
   while !frontier.is_empty() {
     var instances: List[specialization.Instance] = []
-    for reached in own frontier {
-      let instance = if for_evaluation { own reached } else { specialization.canonicalize(definitions, reached) }
-      if (requested || !known.contains(instance)) && mut seen.insert_new(copy instance) {
-        mut bodies.push(instance.definition)
-        mut instances.push(own instance)
+    for instance in own frontier {
+      if mut seen.insert_new(copy instance) { mut instances.push(own instance) }
+    }
+    var bodies = instances.map(fn(instance) { instance.definition })
+    mut bodies.sort_unique()
+    lower_bodies(bodies, definitions, mut mir_table)
+    frontier = []
+    for instance in instances {
+      if mir_table.find_code(instance.definition) is Some((reflects: true, ..)) {
+        expand_instance(definitions, mut mir_table, instance)
       }
+      mut frontier.append(callee.list_evaluated_references(definitions, mir_table, instance))
     }
-    requested = false
-    frontier = lower_instances(definitions, mut mir_table, instances, for_evaluation)
   }
-  mut bodies.sort_unique()
-  own bodies
-}
-
-fn lower_instances(
-  core_definitions: core.Program,
-  mir_table: mut mir.MirTable,
-  instances: List[specialization.Instance],
-  for_evaluation: Bool,
-) -> List[specialization.Instance]
-  uses Panic, RunForever
-{
-  var bodies = instances.map(fn(instance) { instance.definition })
-  if !for_evaluation {
-    mut bodies.retain(fn(id) { !(id is Constant(_)) })
-  }
-  mut bodies.sort_unique()
-  lower_bodies(bodies, core_definitions, mut mir_table)
-  var references: List[specialization.Instance] = []
-  for instance in instances {
-    if !for_evaluation && instance.definition is Constant(_) { continue }
-    if !for_evaluation || mir_table.find_code(instance.definition) is Some((reflects: true, ..)) {
-      expand_instance(core_definitions, mut mir_table, instance)
-    }
-    mut references.append(callee.list_graph_references(
-      core_definitions, mir_table, instance, includes_evaluated_asserts: for_evaluation,
-    ))
-  }
-  own references
 }
 
 public type Lowered(
