@@ -1,0 +1,276 @@
+use backend.callables.arrangement
+use backend.callables.ownership
+use backend.layout
+use backend.scalar
+use backend.signature
+use backend.symbol
+use backend.type_layouts
+use core
+use core.identity
+use core.types
+use mir.signature as callable
+use specialization
+use standard.binary
+use type_properties
+
+public type Entry = Direct | Method | Closure
+
+public type Callable(
+  signature: signature.Signature,
+  parameters: List[arrangement.Parameter],
+  returned: Option[arrangement.Returned],
+)
+
+public type Function(symbol: symbol.Symbol, callable: Callable)
+
+public let environment_layout: layout.Layout = layout.lay_out_pointer(layout.PointerKind.Environment, pointee: None)
+let capability_table: layout.Layout = layout.lay_out_pointer(
+  layout.PointerKind.View(layout.Beneath(owned: layout.OwnedBeneath.Nothing, borrowed: layout.BorrowedBeneath.Mutable)),
+  pointee: None,
+)
+
+let foreign_layout: String = "a layout belongs to another table"
+
+public fn list_capabilities(uses: types.CapabilitySet) -> List[identity.DefinitionId.Capability] {
+  var capabilities: List[identity.DefinitionId.Capability] = []
+  for requirement in uses.members {
+    if requirement.capability is Named(definition) { mut capabilities.push(definition) }
+  }
+  own capabilities
+}
+
+public fn is_conditional(uses: types.CapabilitySet, capability: identity.DefinitionId.Capability) -> Bool {
+  uses.members.any(fn(requirement) {
+    requirement.capability == types.Capability.Named(capability) && !(requirement.condition is Always)
+  })
+}
+
+public fn can_panic(uses: types.CapabilitySet) -> Bool {
+  uses.members.any(fn(requirement) { requirement.capability is Builtin(Panic) })
+}
+
+public fn instance_symbol(instance: specialization.Instance) -> symbol.Symbol {
+  symbol.derive_symbol("instance", symbol.digest_symbol(binary.encode(instance)), offset: 0)
+}
+
+public fn Function.declare(self) -> signature.Function.Defined {
+  signature.Function.Defined(symbol: self.symbol, signature: copy self.callable.signature)
+}
+
+public fn Callable.of_scalars(described: own signature.Signature) -> Callable
+  uses Panic
+{
+  var parameters: List[arrangement.Parameter] = List.with_capacity(described.parameters().length())
+  for index, type in described.parameters().enumerate() {
+    let (layout: contents, passing) = hold_scalar(type)
+    mut parameters.push(arrangement.Parameter(layout: contents, access: arrangement.Access.Read, first: index, own passing))
+  }
+  let returned: Option[arrangement.Returned] = match described.outcome() {
+    Diverges => None
+    Returns(results) => match results.length() {
+      0 => Some(arrangement.Returned(layout: layout.lay_out_nothing(), passing: arrangement.Passing.Erased))
+      1 => Some(hold_scalar(results[0].scalar()))
+      _ => Panic.crash("a function of scalars returns several of them")
+    }
+  }
+  Callable(signature: own described, own parameters, own returned)
+}
+
+fn hold_scalar(type: scalar.Scalar) -> arrangement.Returned {
+  if type is Pointer {
+    let part = layout.pass_pointer(layout.PointerKind.Raw, pointee: None)
+    arrangement.Returned(
+      layout: layout.lay_out_pointer(layout.PointerKind.Raw, pointee: None),
+      passing: arrangement.Passing.InRegisters([own part]),
+    )
+  } else {
+    let part = layout.RegisterPart(offset: 0, scalar: type, pointers: [])
+    arrangement.Returned(layout: layout.lay_out_scalar(type), passing: arrangement.Passing.InRegisters([own part]))
+  }
+}
+
+public fn describe_operation(
+  layouts: layout.Layouts,
+  received: List[arrangement.Received],
+  produced: layout.Layout,
+  external: signature.ExternalAccess,
+) -> Callable
+  uses Panic
+{
+  if !layouts.holds(produced) || !(forall i in 0..received.length() => layouts.holds(received[i].layout)) {
+    Panic.crash(foreign_layout)
+  }
+  let returned = arrangement.Returned(layout: produced, passing: arrangement.pass_result(layouts, produced))
+  let arranged = arrangement.arrange(layouts, received, has_result_address: returned.passing is ByAddress)
+  let scalar_count = arranged.scalars.length()
+  var lent: List[ownership.Loan] = []
+  for index in 0..arranged.parameters.length()
+    invariant ownership.are_loans_known(lent, scalar_count)
+  {
+    mut lent.push(ownership.lend_storage(arranged.parameters[index], scalar_count))
+  }
+  let sources = ownership.borrow_from(viewed: lent, changed: lent, scalar_count)
+  complete(layouts, own arranged, Some(own returned), sources, external)
+}
+
+public fn describe(
+  types: mut type_layouts.TypeLayouts, entry: Entry, written: callable.Signature,
+) -> Callable
+  uses Panic, RunForever
+{
+  let environment = arrangement.Received(layout: environment_layout, access: arrangement.Access.Read)
+  var received: List[arrangement.Received] = if entry is Direct { [] } else { [environment] }
+  let hidden = match entry {
+    Direct => List.filled(environment, count: list_capabilities(written.uses).length())
+    Closure => [arrangement.Received(layout: capability_table, access: arrangement.Access.Read)]
+    Method => []
+  }
+  let environment_count = received.length()
+  for parameter in written.parameters {
+    if !parameter.is_proof { mut received.push(receive(mut types, parameter)) }
+  }
+  let first_hidden = received.length()
+  mut received.append_items(hidden)
+  let produced: Option[layout.Layout] = if written.output is Never { None } else { Some(mut types.find(written.output)) }
+  let layouts = types.layouts()
+  if !(forall i in 0..received.length() => layouts.holds(received[i].layout)) { Panic.crash(foreign_layout) }
+  let returned: Option[arrangement.Returned] = match produced {
+    Some(contents) => {
+      if !layouts.holds(contents) { Panic.crash(foreign_layout) }
+      Some(arrangement.Returned(layout: contents, passing: arrangement.pass_result(layouts, contents)))
+    }
+    None => None
+  }
+  let has_result_address = returned is Some(result) && result.passing is ByAddress
+  let arranged = arrangement.arrange(layouts, received, has_result_address)
+  let scalar_count = arranged.scalars.length()
+  var viewed: List[ownership.Loan] = []
+  var changed: List[ownership.Loan] = []
+  var next_index = environment_count
+  for position, parameter in written.parameters.enumerate()
+    invariant ownership.are_loans_known(viewed, scalar_count) && ownership.are_loans_known(changed, scalar_count)
+  {
+    if parameter.is_proof { continue }
+    let lender = arranged.parameters[next_index]
+    next_index += 1
+    let Some(lent) = find_lent_part(types.definitions(), written.views, position, parameter) else { continue }
+    if !reaches_memory(layouts, lender) { continue }
+    mut viewed.push(match lent {
+      Storage => ownership.lend_storage(lender, scalar_count)
+      Contents => ownership.lend_contents(layouts, lender, scalar_count)
+    })
+    if parameter.mode is Mut && lent is Storage {
+      mut changed.push(ownership.lend_storage(lender, scalar_count))
+    } else if lends_mutable_borrow(layouts, lender) {
+      mut changed.push(ownership.lend_contents(layouts, lender, scalar_count))
+    }
+  }
+  if written.views is None {
+    for index, lender in arranged.parameters.enumerate()
+      invariant ownership.are_loans_known(viewed, scalar_count) && ownership.are_loans_known(changed, scalar_count)
+    {
+      if index < environment_count || index >= first_hidden {
+        let lent = ownership.lend_storage(lender, scalar_count)
+        mut viewed.push(copy lent)
+        mut changed.push(own lent)
+      }
+    }
+  }
+  let sources = ownership.borrow_from(viewed, changed, scalar_count)
+  complete(layouts, own arranged, own returned, sources, signature.ExternalAccess.Written)
+}
+
+fn receive(types: mut type_layouts.TypeLayouts, parameter: types.ParameterType) -> arrangement.Received
+  uses Panic, RunForever
+{
+  let access = match parameter.mode {
+    Read => arrangement.Access.Read
+    Mut => arrangement.Access.Change
+    Own => arrangement.Access.Consume
+  }
+  let contents = mut types.find(parameter.type)
+  arrangement.receive(types.layouts(), contents, access).expect("a parameter holds a raw pointer")
+}
+
+type LentPart = Storage | Contents
+
+fn find_lent_part(
+  definitions: core.Program,
+  views: Option[List[callable.ViewedParameter]],
+  position: UInt64,
+  parameter: types.ParameterType,
+) -> Option[LentPart]
+  uses Panic
+{
+  let carried_only = match views {
+    Some(listed) => {
+      let viewed = listed.filter(fn(entry) { entry.position == position })
+      if viewed.is_empty() { return None }
+      viewed.all(fn(entry) { entry.carried_only })
+    }
+    None => false
+  }
+  let is_borrowed = match parameter.mode {
+    Own => false
+    Mut => true
+    Read => type_properties.read_effect(
+      fn(id) { Some(definitions.types.get(id)?.facts) }, type_properties.Bounds.none(), parameter.type,
+    ) is Borrow
+  }
+  Some(if is_borrowed && !carried_only { LentPart.Storage } else { LentPart.Contents })
+}
+
+fn reaches_memory(layouts: layout.Layouts, parameter: arrangement.Parameter) -> Bool
+  requires layouts.holds(parameter.layout)
+{
+  parameter.passing is ByAddress || layouts.any_pointer(parameter.layout, fn(_) { true })
+}
+
+fn lends_mutable_borrow(layouts: layout.Layouts, parameter: arrangement.Parameter) -> Bool
+  requires layouts.holds(parameter.layout)
+{
+  layouts.any_pointer(parameter.layout, fn(target) {
+    match target {
+      Mutable(_) | Environment => true
+      Elements(hold, beneath) | Box(hold, beneath) | Shared(hold, beneath) => hold is Owned && beneath.borrowed is Mutable
+      View(_) | Code | Raw => false
+    }
+  })
+}
+
+fn complete(
+  layouts: layout.Layouts,
+  arranged: own arrangement.Arrangement,
+  returned: own Option[arrangement.Returned],
+  sources: ownership.ResultSources,
+  external: signature.ExternalAccess,
+) -> Callable
+  requires forall i in 0..arranged.parameters.length() => layouts.holds(arranged.parameters[i].layout)
+  requires forall i in 0..arranged.parameters.length() =>
+    arrangement.is_arranged(arranged.parameters[i], arranged.scalars.length())
+  requires returned is Some(result) ==> layouts.holds(result.layout)
+  requires returned is Some(result) && result.passing is ByAddress ==>
+    !arranged.scalars.is_empty() && arranged.scalars[0] is Pointer
+  requires ownership.are_known(sources, arranged.scalars.length())
+{
+  let (scalars, parameters) = own arranged
+  let scalar_count = scalars.length()
+  let outcome = match returned {
+    Some(result) => ownership.describe_results(result.passing, sources, scalar_count)
+    None => signature.Outcome.Diverges
+  }
+  var described = signature.Signature.create(signature.Convention.Native, scalars, outcome)
+  if returned is Some(result) && result.passing is ByAddress { mut described.mark_indirect_result() }
+  let keeps_function = ownership.consumes_function(layouts, parameters)
+  for index in 0..parameters.length()
+    invariant described.parameters().length() == scalar_count
+    invariant identical(described.outcome(), outcome)
+  {
+    ownership.describe_value(layouts, mut described, parameters[index], keeps_function)
+  }
+  mut described.access_external(external)
+  if returned is Some(result) {
+    ownership.add_result_effects(layouts, mut described, result.passing, result.layout, sources)
+  }
+  Callable(signature: own described, own parameters, own returned)
+}
