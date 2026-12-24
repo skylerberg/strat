@@ -173,8 +173,8 @@ fn list_distinct(origins: Map[symbol.Symbol, program_closure.Origin], linked: Li
 
 fn list_roots(entry: symbol.Symbol) -> List[symbol.Symbol] {
   var roots = [entry]
-  for routine in [symbol.BufferRoutine.Allocate, symbol.BufferRoutine.Free] {
-    mut roots.push(symbol.buffer_routine_symbol(routine))
+  for routine in [routines.allocate_buffer, routines.free_buffer] {
+    mut roots.push(routine)
   }
   own roots
 }
@@ -194,9 +194,8 @@ public fn lower_program[Code: Storable](
   inputs: compilation.RunInputs,
   start: program_closure.Start,
   build_profile: profile.Profile,
-  trusts_proofs: Bool,
   worker_count: UInt64,
-  generate: (fn(own function_bodies.Function) -> Code uses Panic, RunForever),
+  generate: (fn(own function_bodies.Function, identity.DefinitionId) -> Code uses Panic, RunForever),
 ) -> program_closure.LoweredProgram[Code]
   uses Panic, RunForever, Tasks
 {
@@ -216,7 +215,7 @@ public fn lower_program[Code: Storable](
   }
   program_closure.lower(
     definitions, inputs.roots, inputs.recorded_ownership, Some(copy start), evaluate, own implementations,
-    trusts_proofs, worker_count, generate,
+    worker_count, generate,
   )
 }
 
@@ -224,7 +223,7 @@ type LoweredBuild[Code: Storable](
   functions: Map[symbol.Symbol, Code],
   linking: linker.Input,
   origins: Map[symbol.Symbol, program_closure.Origin],
-  directories: Map[String, symbol.SearchDirectory],
+  directories: Map[String, object.SearchDirectory],
   undefined: List[resolution.Undefined],
 )
 
@@ -250,15 +249,14 @@ fn lower_loaded[Code: Storable](
   compiler: c_compiler.Compiler,
   target: build.Target,
   build_profile: profile.Profile,
-  generate: (fn(own function_bodies.Function) -> Code uses Panic, RunForever),
+  generate: (fn(own function_bodies.Function, identity.DefinitionId) -> Code uses Panic, RunForever),
 ) -> Result[LoweredBuild[Code], preparation.Failure]
   uses Environment, FileRead, Panic, Processes, RunForever, Tasks
 {
-  let (definitions, evaluations, inputs, entries: started, foreign_units, are_proved) = own loaded
-  let trusts_proofs = are_proved && build_profile is Release
+  let (definitions, evaluations, inputs, entries: started, foreign_units) = own loaded
   let start = program_closure.Start(entries: own started, system: target.system())
   let (functions, origins, fragments: static_data, facts, failure) = own lower_program(
-    definitions, evaluations, inputs, start, build_profile, trusts_proofs,
+    definitions, evaluations, inputs, start, build_profile,
     worker_count: Environment.platform().processor_count, generate,
   )
   if build_profile is Release { refuse_unfinished(definitions, files, proof_graph, facts, start.entries)? }
@@ -290,17 +288,19 @@ fn list_owners(definitions: core.Program) -> List[identity.StableKey] {
   own owners
 }
 
+type StoredKey(owner: identity.StableKey, function: symbol.Symbol)
+
 fn load_stored_code(
   store: mut database.Store, owners: List[identity.StableKey],
-) -> Result[Map[symbol.Symbol, compiling.StoredCode], kv.Error]
+) -> Result[Map[StoredKey, compiling.StoredCode], kv.Error]
   uses Panic, RunForever
 {
   let rows = mut store.list_machine_code(owners)?
-  var stored: Map[symbol.Symbol, compiling.StoredCode] = Map.with_capacity(rows.length())
+  var stored: Map[StoredKey, compiling.StoredCode] = Map.with_capacity(rows.length())
   for row in own rows {
-    let (symbol: encoded, input_digest, fragment, ..) = own row
+    let (owner, symbol: encoded, input_digest, fragment) = own row
     let Ok(function) = binary.decode[symbol.Symbol](encoded) else { return Err(database.corrupt("Invalid symbol of machine code")) }
-    mut stored.insert(function, compiling.StoredCode(own input_digest, own fragment))
+    mut stored.insert(StoredKey(owner, function), compiling.StoredCode(own input_digest, own fragment))
   }
   Ok(own stored)
 }
@@ -320,7 +320,7 @@ fn store_compiled(
   store: mut database.Store,
   origins: Map[symbol.Symbol, program_closure.Origin],
   functions: own Map[symbol.Symbol, compiling.Compiled],
-  stored: own Map[symbol.Symbol, compiling.StoredCode],
+  stored: own Map[StoredKey, compiling.StoredCode],
   worker_count: UInt64,
 ) -> Result[List[object.Fragment], kv.Error]
   uses Panic, RunForever, Tasks
@@ -330,17 +330,17 @@ fn store_compiled(
   var writes: List[database.MachineCode] = []
   var unchanged: List[List[UInt8]] = []
   for entry in own functions {
+    let owner = origins[entry.key].definition().stable_key()
     match own entry.value {
       Unchanged => {
-        let code = mut remaining.take(entry.key)
+        let code = mut remaining.take(StoredKey(owner, function: entry.key))
         mut unchanged.push(own code.expect("an unchanged function has stored code").fragment)
       }
       Generated(fragment, code) => {
         let (input_digest, fragment: encoded) = own code
         mut fragments.push(own fragment)
         mut writes.push(database.MachineCode(
-          owner: origins[entry.key].definition().stable_key(), symbol: binary.encode(entry.key), own input_digest,
-          fragment: own encoded,
+          owner, symbol: binary.encode(entry.key), own input_digest, fragment: own encoded,
         ))
       }
     }
@@ -369,11 +369,11 @@ public fn build_executable(
     Release => {
       report_progress(workspace.Progress.Activity(text: "lowering code"))
       let (functions, linking, origins, directories, undefined) = own lower_loaded(
-        own loaded, files, proof_graph, compiler, target, build_profile, generate: fn(function) { own function },
+        own loaded, files, proof_graph, compiler, target, build_profile, generate: fn(function, _) { own function },
       )?
       report_progress(workspace.Progress.StageEnded)
       report_progress(workspace.Progress.Activity(text: "generating code"))
-      let whole = generation.Program(own functions, fragments: linking.fragments, roots: list_roots(linking.entry))
+      let whole = generation.Program(own functions, fragments: linking.fragments, aliases: linking.aliases, roots: list_roots(linking.entry))
       let generated = generation.compile_program(target, own whole, worker_count)
       (own generated, own linking, own origins, own directories, own undefined)
     }
@@ -383,9 +383,9 @@ public fn build_executable(
         .map_error(fn(error) { preparation.Failure.Store(own error) })?
       let (functions, linking, origins, directories, undefined) = own lower_loaded(
         own loaded, files, proof_graph, compiler, target, build_profile,
-        generate: fn(function) {
-          let name = function.symbol()
-          compiling.compile_alone(target, own function, stored.get(name))
+        generate: fn(function, owner) {
+          let key = StoredKey(owner: owner.stable_key(), function: function.symbol())
+          compiling.compile_alone(target, own function, stored.get(key))
         },
       )?
       let generated = store_compiled(mut store, origins, own functions, own stored, worker_count)
