@@ -1,0 +1,174 @@
+use backend.registers
+use backend.registers.checking
+use backend.registers.flow
+use backend.registers.sequencing
+
+type LocationSet(words: List[UInt64])
+
+fn LocationSet.contains(self, location: registers.Location) -> Bool
+  uses Panic
+{
+  let index = sequencing.index_of(location)
+  (self.words[index / 64] >> (index % 64)) % 2 == 1
+}
+
+fn LocationSet.add(mut self, location: registers.Location)
+  uses Panic
+{
+  let index = sequencing.index_of(location)
+  self.words[index / 64] = self.words[index / 64] | (1 << (index % 64))
+}
+
+fn LocationSet.remove(mut self, location: registers.Location)
+  uses Panic
+{
+  let index = sequencing.index_of(location)
+  self.words[index / 64] = self.words[index / 64] & ~(1 << (index % 64))
+}
+
+fn LocationSet.precede_step(mut self, step: registers.Step, locations: registers.StepLocations)
+  uses Panic
+{
+  self.words[0] = self.words[0] & ~step.clobbers
+  for operand, register in step.registers.zip(locations.registers) {
+    if operand.output() is Some(_) { mut self.remove(registers.Location.InRegister(register)) }
+  }
+  for (operand, register) in step.fixed {
+    if operand.output() is Some(_) { mut self.remove(registers.Location.InRegister(register)) }
+  }
+  for operand, register in step.registers.zip(locations.registers) {
+    if operand.input() is Some(_) { mut self.add(registers.Location.InRegister(register)) }
+  }
+  for (operand, register) in step.fixed {
+    if operand.input() is Some(_) { mut self.add(registers.Location.InRegister(register)) }
+  }
+  for location in locations.places { mut self.add(location) }
+}
+
+fn LocationSet.precede_transfer(mut self, transfer: registers.Transfer) -> Bool
+  uses Panic
+{
+  let target = match transfer {
+    Copy(move) => move.target
+    Rematerialize(target, ..) => registers.Location.InRegister(target)
+  }
+  if !self.contains(target) { return false }
+  mut self.remove(target)
+  if transfer is Copy(move) { mut self.add(move.source) }
+  true
+}
+
+type Reads(width: UInt64, live_entries: List[UInt64], first_transfers: List[UInt64], is_read: List[Bool])
+
+fn Reads.visit_block(
+  mut self,
+  problem: registers.Problem,
+  operands: List[List[registers.StepLocations]],
+  insertions: List[registers.InsertedTransfers],
+  block: UInt64,
+  live: mut LocationSet,
+)
+  uses Panic
+  modifies self.is_read, live
+{
+  let steps = problem.blocks[block].steps
+  let first = registers.find_first_insertion(insertions, registers.MovePoint(block, before_step: 0))
+  var end = registers.find_first_insertion(insertions, registers.MovePoint(block: block + 1, before_step: 0))
+  for distance in 0..steps.length() + 1 {
+    let before_step = steps.length() - distance
+    if end > first && insertions[end - 1].point.before_step == before_step {
+      end -= 1
+      let transfers = insertions[end].transfers
+      for offset in 1..transfers.length() + 1 {
+        let index = transfers.length() - offset
+        self.is_read[self.first_transfers[end] + index] = mut live.precede_transfer(transfers[index])
+      }
+    }
+    if before_step > 0 { mut live.precede_step(steps[before_step - 1], operands[block][before_step - 1]) }
+  }
+}
+
+fn find_reads(
+  problem: registers.Problem,
+  graph: flow.Graph,
+  order: List[UInt64],
+  operands: List[List[registers.StepLocations]],
+  insertions: List[registers.InsertedTransfers],
+  slot_count: UInt64,
+) -> Reads
+  uses Panic
+{
+  var first_transfers: List[UInt64] = List.with_capacity(insertions.length())
+  var transfer_count: UInt64 = 0
+  for insertion in insertions {
+    mut first_transfers.push(transfer_count)
+    transfer_count += insertion.transfers.length()
+  }
+  let width = (registers.physical_count + slot_count + 63) / 64
+  var reads = Reads(
+    width,
+    live_entries: List.filled(0, count: width * problem.blocks.length()),
+    own first_transfers,
+    is_read: List.filled(false, count: transfer_count),
+  )
+  var live = LocationSet(words: List.filled(0, count: width))
+  var pending = copy order
+  while mut pending.try_pop() is Some(block)
+    decreases flow.count_missing_bits(reads.live_entries.model()), pending.length()
+  {
+    proof let missing: Integer = flow.count_missing_bits(reads.live_entries.model())
+    for word in 0..width {
+      live.words[word] = graph.successors.at(block).fold[UInt64](0, fn(united, successor) {
+        united | reads.live_entries[width * successor + word]
+      })
+    }
+    mut reads.visit_block(problem, operands, insertions, block, mut live)
+    var has_grown = false
+    for word in 0..width
+      invariant has_grown ==> flow.count_missing_bits(reads.live_entries.model()) < missing
+      invariant !has_grown ==> flow.count_missing_bits(reads.live_entries.model()) == missing
+    {
+      if flow.add_bits(mut reads.live_entries, index: width * block + word, mask: live.words[word]) { has_grown = true }
+    }
+    if has_grown {
+      for predecessor in graph.predecessors.at(block)
+        invariant flow.count_missing_bits(reads.live_entries.model()) < missing
+      {
+        mut pending.push(predecessor)
+      }
+    }
+  }
+  reads
+}
+
+internal type Retained(transfers: List[registers.InsertedTransfers], entries: List[List[checking.Holding]])
+
+internal fn retain_read(
+  problem: registers.Problem,
+  graph: flow.Graph,
+  order: List[UInt64],
+  operands: List[List[registers.StepLocations]],
+  insertions: own List[registers.InsertedTransfers],
+  entries: own List[List[checking.Holding]],
+  slot_count: UInt64,
+) -> Retained
+  uses Panic
+{
+  let (width, live_entries, is_read, ..) = find_reads(problem, graph, order, operands, insertions, slot_count)
+  var retained: List[registers.InsertedTransfers] = List.with_capacity(insertions.length())
+  var next: UInt64 = 0
+  for (point, transfers) in own insertions {
+    var read: List[registers.Transfer] = List.with_capacity(transfers.length())
+    for transfer in own transfers {
+      if is_read[next] { mut read.push(own transfer) }
+      next += 1
+    }
+    if !read.is_empty() { mut retained.push(registers.InsertedTransfers(point, transfers: own read)) }
+  }
+  var held: List[List[checking.Holding]] = List.with_capacity(entries.length())
+  for entry in own entries {
+    let live = LocationSet(words: copy live_entries[width * held.length()..width * (held.length() + 1)])
+    mut held.push(entry.filter(fn(holding) { live.contains(holding.location) }))
+  }
+  Retained(transfers: own retained, entries: own held)
+}
