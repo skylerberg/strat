@@ -159,7 +159,12 @@ fn AccessLog.add(mut self, place: view ssa.Place, action: Action, block: ssa.Blo
   if mut self.seen.insert_new(TracedAccess(place, action)) { mut self.accesses.push(Access(place, action, block)) }
 }
 
-type Trace(accesses: List[Access], created: List[view ssa.Place], taken_over: List[view ssa.Place])
+type Trace(
+  accesses: List[Access],
+  created: List[view ssa.Place],
+  replaced: List[view ssa.Place],
+  taken_over: List[view ssa.Place],
+)
 
 type Footprint(accessed: ssa.Footprint, block: ssa.BlockId)
 
@@ -180,14 +185,30 @@ fn list_footprints(names: naming.Names, blocks: List[instructions.Block]) -> Lis
   own footprints
 }
 
+internal type Lent(place: naming.PlaceId, block: ssa.BlockId)
+
+internal transparent proof fn are_lent_places_named(lent: List[Lent], count: UInt64) -> Bool {
+  forall i in 0..lent.length() => lent[i].place.index < count
+}
+
+fn is_held_by_constant(place: ssa.Place, constants: Set[ssa.SlotId]) -> Bool {
+  place.root is SlotMemory(slot) && constants.contains(slot) && ssa.dereferences(place.path, depth: 0)
+}
+
 fn trace_accesses(
-  names: naming.Names, blocks: List[instructions.Block], footprints: List[Footprint],
+  names: naming.Names,
+  blocks: List[instructions.Block],
+  footprints: List[Footprint],
+  lent: List[Lent],
+  constants: Set[ssa.SlotId],
 ) -> Trace
   views names, footprints
+  requires are_lent_places_named(lent, count: names.places.length())
   requires forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
 {
   var log = AccessLog(accesses: [], seen: [])
   var created: List[view ssa.Place] = []
+  var replaced: List[view ssa.Place] = []
   var taken_over: List[view ssa.Place] = []
   for index in 0..blocks.length() {
     let steps = blocks[index].steps
@@ -230,19 +251,26 @@ fn trace_accesses(
       }
     }
   }
+  for index in 0..lent.length() {
+    mut log.add(place: names.place(lent[index].place), action: Action.Change, block: lent[index].block)
+  }
   for (accessed: (reads, writes, consumes, creates), block) in footprints {
-    for place in reads { mut log.add(place, action: Action.Read, block) }
-    for place in writes { mut log.add(place, action: Action.Change, block) }
-    for place in consumes { mut log.add(place, action: Action.End, block) }
+    for (places, action) in [(reads, Action.Read), (writes, Action.Change), (consumes, Action.End)] {
+      for place in places {
+        if !is_held_by_constant(place, constants) { mut log.add(place, action, block) }
+      }
+    }
     for place in creates {
       if is_of_caller(place) {
         mut log.add(place, action: Action.Change, block)
-      } else if !consumes.contains(place) {
+      } else if consumes.contains(place) {
+        mut replaced.push(place)
+      } else {
         mut created.push(place)
       }
     }
   }
-  Trace(accesses: own log.accesses, own created, own taken_over)
+  Trace(accesses: own log.accesses, own created, own replaced, own taken_over)
 }
 
 fn is_behind_pointer(place: ssa.Place) -> Bool
@@ -328,6 +356,7 @@ fn divide_flow(pointings: List[Pointing], trace: Trace) -> Flow
     let _ = mut named.intern(copy origin)
   }
   for place in trace.created { let _ = mut named.intern(copy place) }
+  for place in trace.replaced { let _ = mut named.intern(copy place) }
   for (place, ..) in trace.accesses { if is_behind_pointer(place) { let _ = mut named.intern(copy place) } }
   let count = named.length()
   let partition = regions.divide(named, List.filled(true, count)).number_regions()
@@ -398,11 +427,68 @@ fn Flow.list_followed(self, reached: graph_walks.Walk) -> List[Pointing]
   own followed
 }
 
-fn Flow.find_undeclared_access(self, suspects: List[Suspect], trace: Trace) -> Option[Undeclared] {
+fn group_by_origin(pointers: List[Pointer]) -> Map[ssa.RegionRoot, List[UInt64]] {
+  var grouped: Map[ssa.RegionRoot, List[UInt64]] = [:]
+  for index in 0..pointers.length() { mut grouped.get_or_insert(pointers[index].places.origin.root, default: []).push(index) }
+  own grouped
+}
+
+fn Flow.list_borrowed_whole(self, refused: Set[view ssa.Place]) -> List[view ssa.Place]
+  views self
+{
+  let by_origin = group_by_origin(self.pointers)
+  var walk = graph_walks.Walk.over(self.pointers.length())
+  for index in 0..self.pointers.length() {
+    let (origin, ..) = self.pointers[index].places
+    if refused.contains(origin) { mut walk.enter(index) }
+  }
+  var seen: Set[view ssa.Place] = []
+  var borrowed: List[view ssa.Place] = []
+  while mut walk.advance() is Some(index)
+    decreases walk.remaining()
+  {
+    if index >= self.pointers.length() { continue }
+    let (holder, ..) = self.pointers[index].places
+    if !mut seen.insert_new(holder) { continue }
+    mut borrowed.push(holder)
+    let Some(followers) = by_origin.get(holder.root) else { continue }
+    proof let remaining = walk.remaining()
+    for follower in followers
+      invariant walk.remaining() == remaining
+    {
+      if follower < self.pointers.length() {
+        let (origin, ..) = self.pointers[follower].places
+        if regions.contains(holder, origin) { mut walk.enter(follower) }
+      }
+    }
+  }
+  own borrowed
+}
+
+fn Flow.list_own_replaced(self, refused: Set[view ssa.Place], replaced: List[view ssa.Place]) -> List[UInt64] {
+  let borrowed = self.list_borrowed_whole(refused)
+  var seen: Set[view ssa.Place] = []
+  var cells: List[UInt64] = []
+  for place in replaced {
+    if mut seen.insert_new(place)
+      && self.find_cell(place) is Some(cell)
+      && !borrowed.any(fn(holder) { regions.contains(holder, place) })
+    {
+      mut cells.push(cell)
+    }
+  }
+  own cells
+}
+
+fn Flow.find_undeclared_access(
+  self, suspects: List[Suspect], trace: Trace, partly_owned: List[view ssa.Place],
+) -> Option[Undeclared] {
   if suspects.is_empty() { return None }
   let to_holders = self.link(Direction.ToHolders)
   var own_cells = self.list_holders(naming.is_own_memory)
-  for place in trace.created { if self.find_cell(place) is Some(cell) { mut own_cells.push(cell) } }
+  for places in [trace.created, partly_owned] {
+    for place in places { if self.find_cell(place) is Some(cell) { mut own_cells.push(cell) } }
+  }
   for action in [Action.Read, Action.Change, Action.End] {
     var refused: Set[view ssa.Place] = []
     for suspect in suspects { if suspect.action == action { mut refused.insert(suspect.origin) } }
@@ -412,6 +498,7 @@ fn Flow.find_undeclared_access(self, suspects: List[Suspect], trace: Trace) -> O
     mut admitted_cells.append(
       self.list_holders(fn(origin) { is_changed_by_caller(origin) && !refused.contains(origin) }),
     )
+    mut admitted_cells.append(self.list_own_replaced(refused, trace.replaced))
     let admitted = walk_from(to_holders, admitted_cells)
     for access in trace.accesses {
       if access.action == action
@@ -462,23 +549,31 @@ fn find_undeclared_return(described: signature.Signature, blocks: List[instructi
 }
 
 internal fn find_undeclared(
-  names: naming.Names, relations: List[naming.Relation], blocks: List[instructions.Block],
+  names: naming.Names,
+  relations: List[naming.Relation],
+  partly_owned: List[naming.PlaceId],
+  lent: List[Lent],
+  constant_slots: List[ssa.SlotId],
+  blocks: List[instructions.Block],
 ) -> Option[Undeclared]
   requires naming.relations_are_named(relations, count: names.places.length())
+  requires naming.are_named(partly_owned, names.places.length())
+  requires are_lent_places_named(lent, count: names.places.length())
   requires forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
 {
   let function = names.header.function
   if find_undeclared_return(function.signature, blocks) is Some(returned) { return Some(own returned) }
   let declared = declare(function)
   let footprints = list_footprints(names, blocks)
-  let trace = trace_accesses(names, blocks, footprints)
+  let trace = trace_accesses(names, blocks, footprints, lent, constants: Set.from_elements(copy constant_slots))
   if find_direct_access(declared, trace) is Some(access) { return Some(own access) }
   let pointings = list_pointings(names, relations)
   let suspects = list_suspects(pointings, declared, trace)
   let holders = list_returned(pointings, function.signature.has_indirect_result())
   if suspects.is_empty() && holders.is_empty() { return None }
   let flow = divide_flow(pointings, trace)
-  if flow.find_undeclared_access(suspects, trace) is Some(access) { return Some(own access) }
+  let shared_with_owned = partly_owned.map(fn(place) { names.place(place) })
+  if flow.find_undeclared_access(suspects, trace, shared_with_owned) is Some(access) { return Some(own access) }
   for holder in holders {
     if flow.find_undeclared_pointer(holder, declared, trace) is Some(pointer) { return Some(own pointer) }
   }
