@@ -1,0 +1,243 @@
+use backend.linker
+use backend.object
+use backend.symbol
+use standard.binary
+use standard.numbers.integers
+use support.platform
+
+public type Graph(
+  fragments: List[object.Fragment],
+  targets: List[List[Option[UInt64]]],
+  reached: List[UInt64],
+)
+
+public fn Graph.add(mut self, fragment: own object.Fragment, targets: own List[Option[UInt64]]) -> UInt64 {
+  let index = self.fragments.length()
+  mut self.fragments.push(own fragment)
+  mut self.targets.push(own targets)
+  index
+}
+
+type Pointee =
+  | Fragment(index: UInt64, offset: Int64)
+  | Import(name: symbol.LinkName, offset: Int64)
+
+type Resolver(
+  architecture: platform.Architecture,
+  aliases: Map[symbol.Symbol, object.Alias],
+  indices: Map[symbol.Symbol, UInt64],
+  slots: Map[Pointee, UInt64],
+  stubs: Map[symbol.LinkName, UInt64],
+  is_reached: List[Bool],
+  pending: List[UInt64],
+  synthesized: List[UInt64],
+  graph: Graph,
+)
+
+fn render_slot(target: symbol.Referent, offset: Int64) -> object.Fragment {
+  object.Fragment(
+    symbol: symbol.derive_symbol("slot", symbol.digest_symbol(binary.encode(target)), offset: offset.to_unsigned_bits()),
+    name: "slot",
+    section: object.Section.ReadOnlyData,
+    alignment: 8,
+    bytes: [0, 0, 0, 0, 0, 0, 0, 0],
+    references: [
+      object.Reference(
+        offset: 0, field: object.Field.Absolute64, access: object.Access.Direct, target: copy target, addend: offset,
+      ),
+    ],
+    lines: None,
+  )
+}
+
+type JumpTarget = Function | Slot
+
+fn render_arm64_jump(
+  held: own symbol.Symbol, name: own String, destination: symbol.Symbol, target: JumpTarget,
+) -> object.Fragment {
+  let is_slot = target is Slot
+  object.Fragment(
+    symbol: own held,
+    own name,
+    section: object.Section.Code,
+    alignment: 4,
+    bytes: if is_slot {
+      [0x10, 0, 0, 0x90, 0x10, 2, 0x40, 0xF9, 0, 2, 0x1F, 0xD6]
+    } else {
+      [0x10, 0, 0, 0x90, 0x10, 2, 0, 0x91, 0, 2, 0x1F, 0xD6]
+    },
+    references: [
+      object.Reference(
+        offset: 0, field: object.Field.Arm64PageHigh21, access: object.Access.Direct,
+        target: symbol.Referent.Defined(copy destination), addend: 0,
+      ),
+      object.Reference(
+        offset: 4, field: object.Field.Arm64PageLow12(scale: if is_slot { 3 } else { 0 }), access: object.Access.Direct,
+        target: symbol.Referent.Defined(copy destination), addend: 0,
+      ),
+    ],
+    lines: None,
+  )
+}
+
+public let arm64_stub_length: UInt64 = 12
+
+public fn render_far_stub(callee: object.Fragment, region: UInt64) -> object.Fragment {
+  render_arm64_jump(
+    symbol.derive_symbol("stub", callee.symbol, offset: region), "${callee.name}@stub", callee.symbol, JumpTarget.Function,
+  )
+}
+
+fn render_import_stub(name: String, slot: symbol.Symbol, architecture: platform.Architecture) -> object.Fragment {
+  let held = symbol.derive_symbol("import stub", slot, offset: 0)
+  match architecture {
+    X8664 => object.Fragment(
+      symbol: held,
+      name: "${name}@stub",
+      section: object.Section.Code,
+      alignment: 16,
+      bytes: [0xFF, 0x25, 0, 0, 0, 0],
+      references: [
+        object.Reference(
+          offset: 2, field: object.Field.Relative32, access: object.Access.Direct,
+          target: symbol.Referent.Defined(copy slot), addend: -4,
+        ),
+      ],
+      lines: None,
+    )
+    Arm64 => render_arm64_jump(held, "${name}@stub", slot, JumpTarget.Slot)
+  }
+}
+
+fn redirect(reference: object.Reference, alias: object.Alias) -> object.Reference
+  ensures result.offset == reference.offset && identical(result.field, reference.field)
+{
+  let distance = alias.offset.to_signed_bits()
+  match reference.access {
+    Direct => (copy reference) with (target: copy alias.target, addend: integers.wrapping_add(reference.addend, distance))
+    ThroughSlot(target_offset) => (copy reference) with (
+      target: copy alias.target,
+      access: object.Access.ThroughSlot(target_offset: integers.wrapping_add(target_offset, distance)),
+    )
+  }
+}
+
+fn Resolver.synthesize(mut self, fragment: own object.Fragment, targets: own List[Option[UInt64]]) -> UInt64 {
+  let index = mut self.graph.add(own fragment, own targets)
+  mut self.synthesized.push(index)
+  index
+}
+
+fn Resolver.find_slot(mut self, pointee: Pointee, target: symbol.Referent) -> UInt64 {
+  if self.slots.get(pointee) is Some(slot) { return slot }
+  let (pointed, offset): (Option[UInt64], Int64) = match pointee {
+    Fragment(index, offset) => (Some(index), offset)
+    Import(offset, ..) => (None, offset)
+  }
+  let slot = mut self.synthesize(render_slot(target, offset), targets: [pointed])
+  mut self.slots.insert(copy pointee, slot)
+  slot
+}
+
+fn Resolver.find_stub(mut self, import: symbol.Import) -> UInt64
+  uses Panic
+{
+  if self.stubs.get(import.name) is Some(stub) { return stub }
+  let pointee = Pointee.Import(name: copy import.name, offset: 0)
+  let slot = mut self.find_slot(pointee, symbol.Referent.Imported(copy import))
+  let stub = render_import_stub(import.name.text, slot: self.graph.fragments[slot].symbol, self.architecture)
+  let targets = stub.references.map(fn(_) { Some(slot) })
+  let index = mut self.synthesize(own stub, own targets)
+  mut self.stubs.insert(copy import.name, index)
+  index
+}
+
+fn Resolver.reach(mut self, index: UInt64)
+  uses Panic
+{
+  if !self.is_reached[index] {
+    self.is_reached[index] = true
+    mut self.pending.push(index)
+  }
+}
+
+type Located(reference: object.Reference, index: Option[UInt64])
+
+fn Resolver.locate(mut self, referrer: UInt64, position: UInt64) -> Located
+  uses Panic
+{
+  let reference = copy self.graph.fragments[referrer].references[position]
+  let Defined(named) = reference.target else { return Located(own reference, index: None) }
+  let index = copy self.indices.get(named)
+  if index is None && self.aliases.get(named) is Some(alias) {
+    let redirected = redirect(reference, alias)
+    self.graph.fragments[referrer].references[position] = copy redirected
+    let aliased: Option[UInt64] = if redirected.target is Defined(held) { copy self.indices.get(held) } else { None }
+    return Located(reference: own redirected, index: aliased)
+  }
+  Located(own reference, index)
+}
+
+fn is_filled_by_loader(reference: object.Reference, section: object.Section) -> Bool {
+  reference.field is Absolute64 && !(section is Code)
+}
+
+fn Resolver.resolve_reference(
+  mut self, referrer: UInt64, position: UInt64,
+) -> Result[Option[UInt64], linker.LinkError]
+  uses Panic
+{
+  let (reference, index: located) = mut self.locate(referrer, position)
+  match reference.target {
+    Defined(named) => {
+      let Some(index) = located else {
+        let referring = copy self.graph.fragments[referrer].name
+        return Err(linker.LinkError.Undefined(symbol: named, referrer: Some(own referring)))
+      }
+      mut self.reach(index)
+      Ok(Some(match reference.access {
+        Direct => index
+        ThroughSlot(target_offset) =>
+          mut self.find_slot(Pointee.Fragment(index, offset: target_offset), reference.target)
+      }))
+    }
+    Imported(import) => Ok(match reference.access {
+      ThroughSlot(target_offset) =>
+        Some(mut self.find_slot(Pointee.Import(name: copy import.name, offset: target_offset), reference.target))
+      Direct if is_filled_by_loader(reference, self.graph.fragments[referrer].section) => None
+      Direct => Some(mut self.find_stub(import))
+    })
+  }
+}
+
+public fn resolve(
+  fragments: own List[object.Fragment], aliases: own Map[symbol.Symbol, object.Alias], entry: symbol.Symbol,
+  architecture: platform.Architecture,
+) -> Result[Graph, linker.LinkError]
+  uses Panic, RunForever
+{
+  var indices: Map[symbol.Symbol, UInt64] = Map.with_capacity(fragments.length())
+  for index, fragment in fragments.enumerate() { mut indices.insert(fragment.symbol, index) }
+  let Some(root) = copy indices.get(entry) else {
+    return Err(linker.LinkError.Undefined(symbol: entry, referrer: None))
+  }
+  let count = fragments.length()
+  var resolver = Resolver(
+    architecture, own aliases, own indices, slots: [:], stubs: [:], is_reached: List.filled(false, count), pending: [],
+    synthesized: [], graph: Graph(own fragments, targets: List.filled([], count), reached: []),
+  )
+  mut resolver.reach(root)
+  while mut resolver.pending.try_pop() is Some(referrer) {
+    mut resolver.graph.reached.push(referrer)
+    let reference_count = resolver.graph.fragments[referrer].references.length()
+    var targets: List[Option[UInt64]] = List.with_capacity(reference_count)
+    for position in 0..reference_count {
+      mut targets.push(mut resolver.resolve_reference(referrer, position)?)
+    }
+    resolver.graph.targets[referrer] = own targets
+  }
+  let (synthesized, graph, ..) = own resolver
+  var resolved = own graph
+  mut resolved.reached.append(own synthesized)
+  Ok(own resolved)
+}

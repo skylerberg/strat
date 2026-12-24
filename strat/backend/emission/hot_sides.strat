@@ -1,0 +1,144 @@
+use backend.emission.block_hotness
+use backend.emission.function_bodies
+use backend.emission.instructions
+use backend.emission.naming
+use backend.emission.splicing
+use backend.emission.tracing
+use backend.signature
+use backend.ssa
+use backend.symbol
+use standard.collections
+
+fn is_own_slot(places: collections.Interner[ssa.Place], location: naming.Location) -> Bool
+  requires location.is_named(places.length())
+{
+  match location {
+    One(place) => naming.is_own_memory(places.at(place.index)) && places.at(place.index).root is SlotMemory(_)
+    OneOf(_) => false
+  }
+}
+
+fn is_repeatable(places: collections.Interner[ssa.Place], step: instructions.Step) -> Bool
+  requires instructions.step_names_places(step, places.length())
+{
+  match step {
+    Refine(..) | Load(..) => true
+    Store(target, ..) | Copy(target, ..) => is_own_slot(places, target.location)
+    Discard(memory) => is_own_slot(places, memory)
+    Allocate(..) | Adopt(..) | Free(..) | AccessAtomically(..) | Call(..) => false
+  }
+}
+
+type ColdEdge(block: UInt64, is_yes: Bool)
+
+fn find_cold_edges(names: naming.Names, blocks: List[instructions.Block]) -> List[ColdEdge]
+  requires forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
+{
+  let hotness = block_hotness.classify_blocks(names, blocks)
+  var edges: List[ColdEdge] = []
+  var index: UInt64 = 0
+  while index < blocks.length() && hotness[index] is Normal
+    decreases blocks.length() - index
+  {
+    for position in 0..blocks[index].steps.length() {
+      if !is_repeatable(names.places, blocks[index].steps[position]) { return own edges }
+    }
+    let next = match blocks[index].ending {
+      Jump(target, ..) => target.index
+      Branch(yes, no, ..) if hotness.get(yes.index) is Some(Cold) => {
+        mut edges.push(ColdEdge(block: index, is_yes: true))
+        no.index
+      }
+      Branch(yes, no, ..) if hotness.get(no.index) is Some(Cold) => {
+        mut edges.push(ColdEdge(block: index, is_yes: false))
+        yes.index
+      }
+      Branch(..) | Switch(..) | Return(_) | Unreachable => return own edges
+    }
+    if next <= index { return own edges }
+    index = next
+  }
+  own edges
+}
+
+fn redirect_cold_edge(ending: instructions.Ending, is_yes: Bool, original: ssa.BlockId) -> instructions.Ending
+  requires instructions.ending_targets_blocks(ending, original.index) && 1 <= original.index && original.index < UInt64.maximum
+  ensures instructions.ending_targets_blocks(result, original.index + 1)
+{
+  match ending {
+    Branch(condition, no, ..) if is_yes => instructions.Ending.Branch(condition, yes: original, no)
+    Branch(condition, yes, ..) => instructions.Ending.Branch(condition, yes, no: original)
+    _ => copy ending
+  }
+}
+
+fn pass_own_parameters(body: mut function_bodies.Body) -> List[naming.Argument]
+  ensures result.length() == body.parameters.length()
+  ensures naming.arguments_are_named(result, body.names.places.length())
+{
+  let scalars = copy body.names.header.function.signature.parameters()
+  var passed: List[naming.Argument] = List.with_capacity(body.parameters.length())
+  for index in 0..body.parameters.length() {
+    let value = body.parameters[index]
+    if scalars.get(index) is Some(Pointer) {
+      let root = ssa.RegionRoot.ParameterMemory(index)
+      let place = naming.name_place(mut body.names.places, ssa.Place(root, path: [], extent: signature.Extent.Exact))
+      mut passed.push(naming.Argument.Pointing(value, referents: [naming.Referent.Start(place)]))
+    } else {
+      mut passed.push(naming.Argument.Plain(value))
+    }
+  }
+  own passed
+}
+
+fn receive_own_results(body: mut function_bodies.Body) -> List[naming.CallResult]
+  ensures naming.results_are_named(result, body.names.places.length())
+{
+  var produced: List[naming.CallResult] = []
+  for index, type in body.names.header.function.signature.results().enumerate() {
+    let value = ssa.ValueId(body.values.length())
+    mut body.values.push(instructions.Value.Output(type))
+    let places = if type is Pointer {
+      let root = ssa.RegionRoot.ResultMemory(index)
+      [naming.name_place(mut body.names.places, ssa.Place(root, path: [], extent: signature.Extent.Exact))]
+    } else {
+      []
+    }
+    mut produced.push(naming.CallResult(value, own places))
+  }
+  own produced
+}
+
+public fn keep(body: function_bodies.Body) -> Option[function_bodies.Body]
+  uses RunForever
+{
+  let edges = find_cold_edges(body.names, body.blocks)
+  if edges.is_empty() { return None }
+  var hot_side = copy body
+  let arguments = pass_own_parameters(mut hot_side)
+  let results = receive_own_results(mut hot_side)
+  let function = copy hot_side.names.header.function
+  let related = tracing.relate_call(hot_side.names.places, function.signature, arguments, results)
+  mut hot_side.relations.append(tracing.name_relations(mut hot_side.names.places, related))
+  let ending = if function.signature.outcome() is Diverges {
+    instructions.Ending.Unreachable
+  } else {
+    instructions.Ending.Return(values: results.map(fn(result) { result.value }))
+  }
+  let callee = mut hot_side.names.header.declare(copy function)
+  hot_side.names.header.function = signature.Function.Defined(
+    symbol: symbol.derive_symbol("hot side", function.symbol, 0), signature: copy function.signature,
+  )
+  let original = ssa.BlockId(hot_side.blocks.length())
+  mut hot_side.blocks.push(
+    instructions.Block(parameters: [], steps: [instructions.Step.Call(callee, own arguments, own results, site: None)], own ending),
+  )
+  for edge in edges {
+    hot_side.blocks[edge.block].ending = redirect_cold_edge(hot_side.blocks[edge.block].ending, edge.is_yes, original)
+  }
+  let (names, parameters, relations, values, blocks, constant_slots, known_parameters) = own hot_side
+  let reached = splicing.drop_unreachable_blocks(names, own blocks)
+  Some(function_bodies.Body(
+    own names, own parameters, own relations, own values, blocks: own reached, own constant_slots, own known_parameters,
+  ))
+}

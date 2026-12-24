@@ -28,6 +28,7 @@ use prover.lowering.terms
 use prover.lowering.uniform_costs
 use prover.lowering.verify_calls
 use prover.lowering.verify_loops
+use prover.mutable_captures
 use prover.quantification
 use prover.size_change
 use prover.verification
@@ -37,15 +38,16 @@ use standard_library.well_known
 use support.language
 use type_properties
 
-fn BodyFrame.writes_for(self, task: mir.Task, statement: core.Statement) -> List[places_module.WriteFootprint]
+fn BodyFrame.writes_for(
+  self, core_definitions: core.Program, task: mir.Task, statement: core.Statement,
+) -> List[places_module.WriteFootprint]
   uses Panic
 {
   if self.effects.writes.get(task) is Some(writes) {
     return copy writes
   }
-  call_edges.list_written_locals(call_edges.Code.Statement(statement), walk.Reach.Everything).map(fn(local) {
-    places_module.WriteFootprint(local: copy local, steps: [], is_elements: false)
-  })
+  let code = call_edges.Code.Statement(statement)
+  self.effects.captures.list_written_locals(core_definitions, code, walk.Reach.Everything).map(places_module.whole_footprint)
 }
 
 internal type InheritedContract(
@@ -107,7 +109,7 @@ internal type ActiveProvider(
   impl_uses: types.CapabilitySet,
 )
 
-internal let no_effects: places_module.BodyEffects = places_module.BodyEffects.default()
+internal let no_effects: places_module.BodyEffects = places_module.BodyEffects.of_captures(mutable_captures.MutableCaptures.none())
 
 internal let no_return: ReturnTarget = ReturnTarget.NoReturn
 
@@ -921,7 +923,7 @@ fn verify_fork(
   for branch_index in 0..branches.length() {
     let branch = branches[branch_index]
     let task = mir.Task.Branch(branch: mir.BranchId(fork, index: branch_index))
-    let writes = frame.writes_for(task, branch)
+    let writes = frame.writes_for(model.core_definitions, task, branch)
     mut branch_changed_places.push(places_module.evaluate_region_writes(mut symbols.arena, writes, pre_store.valuation))
     let may_exit = call_edges.may_exit(call_edges.Code.Statement(branch), includes_loop_exits: true)
     mut branch_may_exits.push(may_exit)
@@ -1353,11 +1355,11 @@ fn verify_statement(
     )
     ForVariants(subject, clauses, body, ..) => verify_loops.verify_members(
       mut symbols, mut path, mut lexical, model, allowed, frame, returns, execution, active_loop,
-      frame.loop_info(statement, clauses, language.LoopMode.Sequential), subject, None, call_edges.Code.Block(body),
+      frame.loop_info(model.core_definitions, statement, clauses, language.LoopMode.Sequential), subject, None, call_edges.Code.Block(body),
     )
     ForFields(subject, iteration, body) => verify_loops.verify_members(
       mut symbols, mut path, mut lexical, model, allowed, frame, returns, execution, active_loop,
-      frame.loop_info(statement, iteration.clauses, language.LoopMode.Sequential), subject, iteration.variant, call_edges.Code.Block(body),
+      frame.loop_info(model.core_definitions, statement, iteration.clauses, language.LoopMode.Sequential), subject, iteration.variant, call_edges.Code.Block(body),
     )
     For(pattern, iteration, clauses, body, mode) => verify_loops.verify_for_loop(
       mut symbols, mut path, mut lexical, model, allowed, frame, returns, execution, active_loop,
@@ -2385,7 +2387,10 @@ fn verify_borrow_mut(
 
 type DeferredStep =
   | Step(step: places_module.HeldStep)
-  | Borrow(method: view core.SelectedMethod, key: encoding.TypedTerm, element_type: types.Type, origin: core.Origin)
+  | Borrow(
+      method: view core.SelectedMethod, key: encoding.TypedTerm, changed: List[mutable_captures.ChangedCapture],
+      element_type: types.Type, origin: core.Origin,
+    )
 
 type DeferredWrite(base: places_module.HeldPlace, steps: List[DeferredStep])
 
@@ -2417,14 +2422,14 @@ fn call_index_method(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
   lexical: store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   frame: BodyFrame, returns: ReturnTarget, execution: Execution, active_loop: Option[ActiveLoop], receiver: places_module.HeldPlace, method: core.SelectedMethod,
-  key: own encoding.TypedTerm, borrows_receiver: Bool, element_type: types.Type, origin: core.Origin,
+  key: own encoding.TypedTerm, changed: List[mutable_captures.ChangedCapture], borrows_receiver: Bool, element_type: types.Type, origin: core.Origin,
 ) -> Option[places_module.HeldPlace]
   uses Panic, RunForever
 {
   let accessed = access_held(mut symbols, mut path, model.core_definitions, allowed, frame, receiver)?
   let element = verify_calls.verify_index_method(
     mut symbols, mut path, lexical, model, allowed, frame, returns, execution, active_loop, method,
-    receiver: own accessed, own key, borrows_receiver, element_type, origin,
+    receiver: own accessed, own key, changed, borrows_receiver, element_type, origin,
   )?
   if !borrows_receiver { return Some(places_module.HeldPlace(root: terms.PlaceRoot.Value(own element), steps: [])) }
   Some(places_module.HeldPlace(
@@ -2467,14 +2472,16 @@ fn hold_place(
           Update(read, write: writer) => {
             if write is None { write = Some(DeferredWrite(base: copy held, steps: [])) }
             if mut write is Some(deferred) {
-              mut deferred.steps.push(DeferredStep.Borrow(method: writer, key: copy key, element_type: copy value_type, origin))
+              let changed = frame.effects.captures.list_changed_by_index(model.core_definitions, place, index, writer)
+              mut deferred.steps.push(DeferredStep.Borrow(method: writer, key: copy key, own changed, element_type: copy value_type, origin))
             }
             (read, false)
           }
         }
         held = call_index_method(
           mut symbols, mut path, lexical, model, allowed, frame, returns, execution, active_loop, held, method,
-          own key, borrows_receiver, value_type, origin,
+          own key, frame.effects.captures.list_changed_by_index(model.core_definitions, place, index, method),
+          borrows_receiver, value_type, origin,
         )?
         continue
       }
@@ -2516,10 +2523,10 @@ fn borrow_written_place(
   for deferred in write.steps {
     match deferred {
       Step(step) => mut held.steps.push(copy step)
-      Borrow(method, key, element_type, origin) => {
+      Borrow(method, key, changed, element_type, origin) => {
         held = call_index_method(
           mut symbols, mut path, lexical, model, allowed, frame, returns, execution, active_loop, held, method,
-          copy key, borrows_receiver: true, element_type, origin,
+          copy key, changed, borrows_receiver: true, element_type, origin,
         )?
       }
     }
@@ -2791,8 +2798,6 @@ internal fn verify_expr(
     }
     Lambda as lambda => {
       let closure = evaluate_lambda(mut symbols, mut path, model, frame, expr)?
-      var written_captures: Set[core.LocalId] = Set.with_capacity(0)
-      verify_calls.collect_lambda_written_locals(lambda, mut written_captures)
       let expected = if closure.value_type is Function(_)
         && quantification.lookup(model.core_definitions, frame.scope.source) is Some(declaration)
         && types.substitute_erased(frame.scope.substitution, declaration.result_type()) == closure.value_type
@@ -2802,7 +2807,7 @@ internal fn verify_expr(
       } else { None }
       let _ = verify_calls.verify_lambda_body(
         mut symbols, mut path, model, frame, closure,
-        lambda_origin: expr.origin, lambda, expected, written_captures,
+        lambda_origin: expr.origin, lambda, expected,
       )
       if expected is Some(bound)
         && closure.value_type is Function(signature)
@@ -2857,7 +2862,7 @@ internal fn verify_expr(
     }
     CheckedConstruct(target, initializer: ForFields(iteration, value)) => {
       let body = call_edges.Code.Value(value)
-      let writes = places_module.list_written_footprints(model.core_definitions, frame.scope, body)
+      let writes = places_module.list_written_footprints(model.core_definitions, frame.scope, frame.effects.captures, body)
       let info = verify_loops.LoopInfo(
         id: expr.node.index, own writes, clauses: iteration.clauses, schedule: language.LoopMode.Sequential, origin: expr.origin,
       )
@@ -3035,6 +3040,7 @@ internal fn verify_expr(
 
 internal fn BodyFrame.loop_info(
   self,
+  core_definitions: core.Program,
   statement: core.Statement,
   clauses: view List[core.LoopClause],
   schedule: language.LoopMode,
@@ -3044,7 +3050,7 @@ internal fn BodyFrame.loop_info(
 {
   verify_loops.LoopInfo(
     id: statement.node.index,
-    writes: self.writes_for(mir.Task.Iteration(loop_node: statement.node.index), statement),
+    writes: self.writes_for(core_definitions, mir.Task.Iteration(loop_node: statement.node.index), statement),
     clauses,
     schedule,
     origin: statement.origin,

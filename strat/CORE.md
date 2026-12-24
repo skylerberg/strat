@@ -816,8 +816,8 @@ generic parameter can change which operations the concrete type supports.
 | `Forward` | The capture can pass mutation through to a callback's environment while leaving the binding unchanged. |
 | `Written` | The lambda or a nested lambda may write the binding, including through a mutable argument. |
 
-The [prover](prover/lowering/verify_calls.strat) uses potential writes
-across sibling callbacks to determine which values can change.
+The [prover](prover/mutable_captures.strat) derives the closures that
+each call can reach. The call can change their mutable captures.
 [Ownership](ownership_kernel/kernel.strat) distinguishes invoking a
 captured callback from modifying the binding that holds it.
 

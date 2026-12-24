@@ -430,7 +430,7 @@ type Activation(
   stack: UInt64,
   slots: List[UInt64],
   occupants: Set[ssa.SlotId],
-  named_slots: List[List[ssa.SlotId]],
+  named_slots: slot_reach.SlotAddresses,
   block: ssa.BlockId,
   position: UInt64,
   contract: declared_effects.Contract,
@@ -462,7 +462,7 @@ fn activate(
   if !(forall i in 0..function.blocks.length() => ssa.block_is_declared(function.header, function.blocks[i])) {
     return Err(Fault.UndeclaredReference(symbol))
   }
-  let named_slots = slot_reach.find_slot_address_table(function)
+  let named_slots = slot_reach.find_slot_addresses(function)
   for value in function.values {
     if value is Computed(SymbolAddress(referent, ..)) {
       let _ = mut memory.address_of(function.header.referents.at(referent.index))
@@ -505,7 +505,7 @@ fn scalar_of(function: ssa.Draft, value: ssa.ValueId) -> Result[scalar.Scalar, F
 }
 
 fn size_of(function: ssa.Draft, value: ssa.ValueId) -> Result[UInt64, Fault] {
-  Ok(scalar_of(function, value)?.bytes(scalar.PointerWidth.Bits64))
+  Ok(scalar_of(function, value)?.bytes())
 }
 
 fn run_atomic(
@@ -521,7 +521,7 @@ fn run_atomic(
   mut frame.replace_contents(function, contents)?
   let location = frame.word(address)?
   let previous = memory.load(meaning.word, location)?
-  let count = meaning.word.bytes(scalar.PointerWidth.Bits64)
+  let count = meaning.word.bytes()
   mut frame.claim(function, memory, contents.input, location, count, is_written: true)?
   mut frame.set_word(output, previous)
   Ok((location, previous))
@@ -815,12 +815,12 @@ fn Stack.leave(
 {
   let finished = (mut self.activations.try_pop()).expect("a stack has no activation to leave")
   mut memory.release_slot(finished.stack)
-  finished.contract.verify_effects(memory, finished.frame.owners)?
+  let touched = finished.contract.verify_effects(memory, finished.frame.owners)?
   if returned is Some(values) {
     finished.contract.verify_return(memory, functions[finished.symbol].signature(), values)?
   }
   if self.activations.is_empty() { return Ok(Unit) }
-  mut self.include_callee(functions, finished.frame.owners, memory)
+  mut self.include_callee(functions, touched, memory)
 }
 
 fn Stack.call_foreign(
@@ -880,7 +880,6 @@ public fn run(
           let suspension = Suspension.Unstarted(entry: passed[1], argument: passed[2])
           Some([suspend(mut memory, own suspension)])
         }
-        Defined(Machine(RequireFeatures)) => Some([])
         Defined(symbol) => {
           mut stack.activations.push(activate(functions, mut memory, symbol, passed, origin)?)
           None
@@ -1099,13 +1098,13 @@ public fn Memory.write_bytes(mut self, address: UInt64, bytes: List[UInt8]) {
   for offset, byte in bytes.enumerate() {
     let location = integers.wrapping_add(address, offset)
     mut self.bytes.insert(location, byte)
-    if self.is_allocated(location) && mut self.observed is Some(touched) { mut touched.include(location, is_written: true) }
+    if self.is_allocated(location) && mut self.observed is Some(touched) { mut touched.include(location, is_written: true, is_private: false) }
   }
 }
 
 public fn Memory.read_scalar(self, type: scalar.Scalar, address: UInt64) -> Option[UInt64] {
   var bits: UInt64 = 0
-  for byte in self.read_bytes(address, count: type.bytes(scalar.PointerWidth.Bits64))?.reversed() {
+  for byte in self.read_bytes(address, count: type.bytes())?.reversed() {
     bits = integers.wrapping_add(integers.wrapping_multiply(bits, 256), integers.from_integer(byte))
   }
   Some(bits)
@@ -1114,7 +1113,7 @@ public fn Memory.read_scalar(self, type: scalar.Scalar, address: UInt64) -> Opti
 public fn Memory.write_scalar(mut self, type: scalar.Scalar, address: UInt64, bits: UInt64) {
   let count = match type {
     Vector(..) => return
-    _ => type.bytes(scalar.PointerWidth.Bits64)
+    _ => type.bytes()
   }
   let bytes = bits.to_little_endian_bytes().to_list()
   mut self.write_bytes(address, copy bytes[..count])
@@ -1180,14 +1179,14 @@ fn Memory.require_access(self, address: UInt64, length: UInt64, access: AccessKi
 }
 
 fn Memory.load(self, type: scalar.Scalar, address: UInt64) -> Result[UInt64, Fault] {
-  let length = type.bytes(scalar.PointerWidth.Bits64)
+  let length = type.bytes()
   self.require_access(address, length, AccessKind.Reading)?
   self.require_written(address, length)?
   self.read_scalar(type, address).ok_or(Fault.UnwrittenAddress(address))
 }
 
 fn Memory.store(mut self, type: scalar.Scalar, address: UInt64, bits: UInt64) -> Result[Unit, Fault] {
-  self.require_access(address, length: type.bytes(scalar.PointerWidth.Bits64), AccessKind.Writing)?
+  self.require_access(address, length: type.bytes(), AccessKind.Writing)?
   mut self.write_scalar(type, address, bits)
   Ok(Unit)
 }
@@ -1263,7 +1262,7 @@ fn Activation.begin_slots(mut self, function: ssa.Draft, memory: mut Memory, ste
   uses Panic
 {
   for operand in step.operands() {
-    for slot in (copy self.named_slots.get(operand.index)).unwrap_or([]) {
+    for slot in copy self.named_slots.slots_of(operand) {
       let bytes = function.header.slots[slot.index].bytes
       if bytes > 0 && !self.occupants.contains(slot) {
         let start = self.slots[slot.index]
@@ -1314,7 +1313,7 @@ internal type Owner(region: ssa.RegionId, generation: UInt64)
 
 internal type Claim(owner: Owner, is_written: Bool)
 
-internal type Touch(claims: List[Claim], is_written: Bool)
+internal type Touch(claims: List[Claim], is_written: Bool, is_private: Bool)
 
 internal type Owners(
   touches: Map[UInt64, Touch], generations: Map[ssa.RegionId, UInt64], abandoned: Set[Owner], freed: List[UInt64],
@@ -1324,9 +1323,10 @@ fn Owners.empty() -> Owners {
   Owners(touches: [:], generations: [:], abandoned: [], freed: [])
 }
 
-fn Owners.include(mut self, address: UInt64, is_written: Bool) {
-  let touch = mut self.touches.get_or_insert(address, default: Touch(claims: [], is_written: false))
+fn Owners.include(mut self, address: UInt64, is_written: Bool, is_private: Bool) {
+  let touch = mut self.touches.get_or_insert(address, default: Touch(claims: [], is_written: false, is_private: true))
   touch.is_written = touch.is_written || is_written
+  touch.is_private = touch.is_private && is_private
 }
 
 fn Owners.generation(self, region: ssa.RegionId) -> UInt64 {
@@ -1393,9 +1393,8 @@ fn Owners.claim(
     var claims = live.filter(fn(claim) { claim.owner != owner })
     let was_written = live.any(fn(claim) { claim.owner == owner && claim.is_written })
     mut claims.push(Claim(owner, is_written: is_written || was_written))
-    let touch = mut self.touches.get_or_insert(address, default: Touch(claims: [], is_written: false))
-    touch.claims = own claims
-    touch.is_written = touch.is_written || is_written
+    mut self.include(address, is_written, is_private: false)
+    if mut self.touches.get_mut(address) is Some(touch) { touch.claims = own claims }
   }
   Ok(Unit)
 }
@@ -1418,7 +1417,7 @@ fn Owners.include_callee(mut self, callee: Owners, memory: Memory, listed: List[
       }
     }
     if !memory.is_released_slot(address) {
-      mut self.include(address, reached.is_written)
+      mut self.include(address, reached.is_written, reached.is_private)
     }
   }
   mut self.freed.append_items(callee.freed)

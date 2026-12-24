@@ -2,9 +2,11 @@ use backend.arm64.address_plans
 use backend.arm64.assembly as assembly_module
 use backend.arm64.bit_selection
 use backend.arm64.block_drafts
+use backend.arm64.call_selection
 use backend.arm64.comparison_selection
 use backend.arm64.conventions
 use backend.arm64.demands
+use backend.arm64.exit_selection
 use backend.arm64.flags
 use backend.arm64.float_selection
 use backend.arm64.integer_selection
@@ -15,12 +17,13 @@ use backend.arm64.rematerializable as rematerializable_module
 use backend.arm64.rendering
 use backend.arm64.routines
 use backend.arm64.stack_frame
-use backend.arm64.switch_selection
 use backend.arm64.value_definitions
 use backend.arm64.vector_selection
 use backend.object
 use backend.registers
 use backend.scalar.pieces
+use backend.selection.calls
+use backend.selection.control_flow
 use backend.selection.spills
 use backend.selection.tail_frees
 use backend.ssa
@@ -47,20 +50,23 @@ public fn generate_with_clobbers(
   let Some(slots) = placement else {
     return object.Generated(
       fragment: rendering.seal(rendering.assemble_words(stack_frame.exhaust_stack()), identity, name),
-      clobbers: conventions.full_native_clobber_mask(),
+      clobbers: conventions.native.clobbered,
     )
   }
   let selected = select_program_with_clobbers(function, slots, system, features, callee_clobbers)
-  let Ok(program) = own selected else {
-    return object.Generated(
+  let program = match own selected {
+    Ok(program) => own program
+    Err(LargerThanStack) => return object.Generated(
       fragment: rendering.seal(rendering.assemble_words(stack_frame.exhaust_stack()), identity, name),
-      clobbers: conventions.full_native_clobber_mask(),
+      clobbers: conventions.native.clobbered,
     )
+    Err(WrongArity) => Panic.crash("${name} passes a value that no signature describes")
   }
-  let described = function.header().function.signature
-  let preserved = conventions.list_preserved_registers_of(described)
+  let convention = conventions.convention_of(function.header().function.signature, system)
   let stack_bytes = program.stack_bytes
-  let separated = rendering.separate(own program, callee_saved: registers.mask_of_registers(preserved))
+  let returned = program.layout.results.registers()
+  let callee_saved = convention.saved_registers(program.layout)
+  let separated = rendering.separate(own program, callee_saved)
   let Some((problem, code, constants)) = own separated else {
     Panic.crash("instruction selection for arm64 defines a constant of ${name} twice")
   }
@@ -69,15 +75,15 @@ public fn generate_with_clobbers(
     Err(violation) => Panic.crash("the register allocation of ${name} is invalid: ${violation.describe()}")
   }
   let proposal = allocation.accepted()
-  let saved = rendering.list_saved_registers(problem, proposal, preserved)
+  let saved = registers.list_saved(problem, proposal)
   let planned = stack_frame.plan_frame(stack_bytes, spills.plan_spills(proposal), own saved)
-  let Ok(frame) = own planned else {
+  let Some(frame) = own planned else {
     return object.Generated(
       fragment: rendering.seal(rendering.assemble_words(stack_frame.exhaust_stack()), identity, name),
-      clobbers: conventions.full_native_clobber_mask(),
+      clobbers: conventions.native.clobbered,
     )
   }
-  let clobbers = assembly_module.compute_clobbers(problem, code, proposal, frame, described, callee_clobbers)
+  let clobbers = assembly_module.compute_clobbers(problem, code, proposal, frame, returned, callee_clobbers)
   let emitted = assembly_module.emit_program(problem, own code, proposal, constants, frame, identity)
   let Some(assembly) = own emitted else {
     Panic.crash("the emission of arm64 code has no encoding for ${name}")
@@ -100,8 +106,6 @@ public fn generate(
 
 public fn generate_machine_routine(
   routine: symbol.AssembledRoutine,
-  system: platform.Os,
-  features: machine.Features,
 ) -> object.Fragment {
   let identity = symbol.Symbol.Machine(routine)
   match routine {
@@ -109,7 +113,6 @@ public fn generate_machine_routine(
     StartStack => rendering.seal(rendering.assemble_words(routines.encode_stack_start()), identity, "strat_start_stack")
     ReadFramePointer =>
       rendering.seal(rendering.assemble_words([routines.read_frame_pointer, stack_frame.return_to_caller]), identity, "strat_read_frame_pointer")
-    RequireFeatures => rendering.seal(routines.assemble_feature_check(system, features), identity, "strat_require_features")
   }
 }
 
@@ -197,7 +200,7 @@ fn select_steps(
   system: platform.Os,
   features: machine.Features,
   callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> Result[Unit, stack_frame.FrameError]
+) -> Result[Unit, calls.LayoutError]
   requires forall i in 0..steps.length() => lowered_forms.lowered_step_is_declared(header, steps[i])
 {
   mut schedule.sort_by_stable(fn(first, second) { ordering.compare(second.position, first.position) })
@@ -270,33 +273,38 @@ fn select_steps(
   Ok(Unit)
 }
 
+let fewest_table_cases: UInt64 = 4
+
 fn select_program_with_clobbers(
   function: function_lowering.LoweredFunction,
   placement: stack_slots.Placement,
   system: platform.Os,
   features: machine.Features,
   callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> Result[machine.Program, stack_frame.FrameError]
+) -> Result[machine.Program, calls.LayoutError]
   requires placement.offsets.length() == function.header().slots.length()
 {
   let header = function.header()
   let defined_values = function.values()
   let source_blocks = function.blocks()
   let count = source_blocks.length()
-  let loops = function.find_loops()
-  let depths = loops.depths()
-  let shared_targets = block_drafts.find_shared_targets(source_blocks)
+  let profile = function.find_profile()
+  let flow = control_flow.lower(function, profile, fewest_table_cases)
   let checked_products = joined_values.find_checked_products(defined_values)
-  var schedule = joined_values.schedule_operations(function, depths, checked_products)
-  let slots = stack_frame.place_above(placement, start: block_drafts.measure_outgoing(function, system)?)?
+  var schedule = joined_values.schedule_operations(function, checked_products)
+  let described = header.function.signature
+  let layout = conventions.convention_of(described, system).lay_out(
+    described, described.parameters().length(), described.results().length(),
+  )?
+  let slots = stack_frame.place_above(placement, start: block_drafts.measure_outgoing(function, layout, system)?)?
   var values = value_definitions.define_values(function, slots.offsets, own checked_products)
   block_drafts.count_users(mut values, function, schedule)
-  values.flag_sources = flags.select_flag_sources(values, function, shared_targets, mut schedule)
+  values.flag_sources = flags.select_flag_sources(values, function, flow.shared_targets, mut schedule)
   var supply = machine.RegisterSupply(
     classes: defined_values.map(fn(value) {
       match value {
-        Computed(operation) => conventions.register_class(operation.result())
-        Parameter(Scalar(type)) | Output(Scalar(type)) => conventions.register_class(type)
+        Computed(operation) => calls.class_of(operation.result())
+        Parameter(Scalar(type)) | Output(Scalar(type)) => calls.class_of(type)
         Parameter(Contents(_)) | Output(Contents(_)) => registers.RegisterClass.General
       }
     }),
@@ -304,100 +312,81 @@ fn select_program_with_clobbers(
     demanded: [],
     copies_static_values: false,
   )
-  var added = rendering.AddedBlocks(blocks: [], first: count)
-  var reversed_blocks: List[machine.MachineBlock] = []
-  var index = count
-  while index > 0
-    invariant index <= count && added.first == count && reversed_blocks.length() + index == count
-    invariant forall i in 0..reversed_blocks.length() => machine.exit_targets_below(reversed_blocks[i].exit, count: added.end())
+  var positions: Map[control_flow.Position, registers.VirtualRegister] = [:]
+  var blocks: List[machine.MachineBlock] = List.with_capacity(flow.blocks.length())
+  for distance in 0..flow.blocks.length()
+    invariant schedule.length() == source_blocks.length() && blocks.length() == distance
   {
-    index -= 1
+    let (source, is_added, exit: lowered_exit, heat) = flow.blocks[flow.blocks.length() - 1 - distance]
+    let index = source.index
     let block = source_blocks[index]
     supply.copies_static_values = block.terminator is Unreachable(_)
-    let tail_free = tail_frees.find_tail_free(source_blocks, header.function.signature, block, is_slot_address: fn(address) {
-      values.definition(address) is Some(StackAddress(_))
-    })
-    var ending: List[machine.Instruction] = []
-    let exit = if tail_free is Some(freeing) {
-      let buffer = demands.use_value(values, mut supply, code: mut ending, value: freeing.address)
-      let count = demands.use_value(values, mut supply, code: mut ending, value: freeing.bytes)
-      let operands = memory_selection.pass_integers(mut supply, code: mut ending, [buffer, count])
-      let target = symbol.Referent.Defined(symbol.buffer_routine_symbol(symbol.BufferRoutine.Free))
-      machine.Exit.TailCall(target: machine.TailCallTarget.Symbol(own target), own operands)
+    let tail_free: Option[tail_frees.TailFree] = if is_added {
+      None
     } else {
-      switch_selection.select_exit(
+      tail_frees.find_tail_free(source_blocks, described, block, is_slot_address: fn(address) {
+        values.definition(address) is Some(StackAddress(_))
+      })
+    }
+    var ending: List[machine.Instruction] = []
+    let exit = match tail_free {
+      Some(freeing) => {
+        let buffer = demands.use_value(values, mut supply, code: mut ending, value: freeing.address)
+        let count = demands.use_value(values, mut supply, code: mut ending, value: freeing.bytes)
+        call_selection.select_tail_free(mut supply, code: mut ending, address: buffer, bytes: count)
+      }
+      None => exit_selection.select_exit(
         values,
         mut supply,
         code: mut ending,
-        mut added,
-        source: index,
-        header,
+        mut positions,
         system,
+        header,
+        layout,
         block,
-        shared_targets,
+        lowered_exit,
+        callee_clobbers,
       )?
     }
     var pieces = [stack_frame.locate(own ending, origins: [])]
-    let skip_step = match tail_free {
-      Some(freeing) => Some(freeing.step_index)
-      None => None
-    }
-    select_steps(
-      values,
-      mut supply,
-      mut pieces,
-      header,
-      block.steps,
-      skip_step,
-      mut schedule[index],
-      system,
-      features,
-      callee_clobbers,
-    )?
     var parameters: List[registers.VirtualRegister] = []
-    if index == 0 {
-      let entry = block_drafts.select_parameters(mut supply, header.function.signature, block.parameters, values, system)?
-      mut pieces.push(stack_frame.locate(own entry, origins: []))
-    } else {
-      for parameter in block.parameters {
-        if values.scalar(parameter) is Some(_) {
-          mut parameters.push(registers.VirtualRegister(parameter.index))
+    if !is_added {
+      select_steps(
+        values,
+        mut supply,
+        mut pieces,
+        header,
+        block.steps,
+        skip_step: tail_free.map(fn(freeing) { freeing.step_index }),
+        mut schedule[index],
+        system,
+        features,
+        callee_clobbers,
+      )?
+      if index == 0 {
+        let entry = call_selection.select_parameters(values, mut supply, system, described, layout, block.parameters)?
+        mut pieces.push(stack_frame.locate(own entry, origins: []))
+      } else {
+        for parameter in block.parameters {
+          if values.scalar(parameter) is Some(_) {
+            mut parameters.push(registers.VirtualRegister(parameter.index))
+          }
         }
       }
     }
-    mut reversed_blocks.push(machine.MachineBlock(source: index, own parameters, code: block_drafts.join_reversed(own pieces), own exit))
+    mut blocks.push(machine.MachineBlock(own parameters, code: block_drafts.join_reversed(own pieces), own exit, heat))
   }
-  let total = added.end()
-  var blocks: List[machine.MachineBlock] = []
-  while mut reversed_blocks.try_pop() is Some(block)
-    invariant blocks.length() + reversed_blocks.length() == count
-    invariant forall i in 0..blocks.length() => machine.exit_targets_below(blocks[i].exit, count: total)
-    invariant forall i in 0..reversed_blocks.length() => machine.exit_targets_below(reversed_blocks[i].exit, count: total)
-    decreases reversed_blocks.length()
-  {
-    mut blocks.push(own block)
-  }
-  for block in own added.blocks
-    invariant blocks.length() == count + visited.length()
-    invariant forall i in 0..blocks.length() => machine.exit_targets_below(blocks[i].exit, count: total)
-  {
-    mut blocks.push(own block)
-  }
-  let profile = function.find_profile()
-  let heats = block_drafts.find_heats(blocks, profile, source_count: count)
-  let frequencies = heats.map(fn(heat) { heat.frequency })
+  mut blocks.reverse()
   Ok(
     machine.Program(
       classes: own supply.classes,
       rematerializable: own supply.rematerializable,
-      order: block_drafts.order_blocks(blocks, frequencies, source_count: count),
-      own frequencies,
-      loop_headers: heats.map(fn(heat) { heat.loop_header.map(fn(header) { header.index }) }),
+      blocks: flow.arrange(own blocks),
       loops: profile.list_loops().map(fn(nested) {
         registers.Loop(enclosing: nested.enclosing, frequency: nested.frequency)
       }),
-      own blocks,
       stack_bytes: slots.end,
+      own layout,
     ),
   )
 }
@@ -407,7 +396,7 @@ fn select_program(
   placement: stack_slots.Placement,
   system: platform.Os,
   features: machine.Features,
-) -> Result[machine.Program, stack_frame.FrameError]
+) -> Result[machine.Program, calls.LayoutError]
   requires placement.offsets.length() == function.header().slots.length()
 {
   select_program_with_clobbers(function, placement, system, features, callee_clobbers: [:])
@@ -422,7 +411,7 @@ fn select_step(
   header: ssa.Header,
   step: lowered_forms.LoweredStep,
   callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> Result[Unit, stack_frame.FrameError]
+) -> Result[Unit, calls.LayoutError]
   requires lowered_forms.lowered_step_is_declared(header, step)
 {
   match step {
