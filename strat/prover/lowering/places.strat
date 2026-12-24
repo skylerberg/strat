@@ -8,6 +8,7 @@ use mir.mir
 use mir.moves
 use prover.encoding
 use prover.call_edges
+use prover.captures as captures_module
 use prover.ir
 use prover.logic
 use prover.lowering
@@ -1405,10 +1406,11 @@ fn source_write(
 internal type BodyEffects(
   writes: Map[mir.Task, List[WriteFootprint]],
   resolutions: Map[mir.ProgramPoint, Map[core.LocalId, List[List[moves.PlaceProjection]]]],
+  captures: captures_module.CaptureFlow,
 )
 
 internal fn BodyEffects.default() -> BodyEffects {
-  BodyEffects(writes: Map.default(), resolutions: Map.default())
+  BodyEffects(writes: Map.default(), resolutions: Map.default(), captures: captures_module.CaptureFlow.empty())
 }
 
 fn list_body_regions(body: mir.GraphBody) -> List[(mir.Task, mir.RegionId)] {
@@ -1439,7 +1441,7 @@ fn collect_body_region_writes(
     let changes = tree.list_changed_places(body, region, list_modified: fn(called, position) {
       callee.contract(core_definitions, called).modified(position)
     })
-    var places = mut collector.proof_writes.take(task).unwrap_or([])
+    var places = mut collector.source_writes.take(task).unwrap_or([])
     for change in changes {
       if source_write(core_definitions, scope, body.locals, change, collector.indices) is Some(place) {
         mut places.push(own place)
@@ -1456,7 +1458,8 @@ internal fn collect_body_effects(
 ) -> BodyEffects
   uses Panic, RunForever
 {
-  let Some(graph) = executable else { return BodyEffects.default() }
+  let captures = captures_module.collect_capture_flow(core_definitions, source_body)
+  let Some(graph) = executable else { return BodyEffects.default() with (captures: own captures) }
   var resolutions: Map[mir.ProgramPoint, Map[core.LocalId, List[List[moves.PlaceProjection]]]] = [:]
   for resolution in borrow_resolutions {
     let endings = mut resolutions.get_or_insert(resolution.point, default: [:])
@@ -1465,11 +1468,11 @@ internal fn collect_body_effects(
   let root_regions = list_body_regions(graph.root)
   let lambda_regions = graph.lambdas.map(fn(lambda) { list_body_regions(lambda.body) })
   if root_regions.is_empty() && !lambda_regions.any(fn(regions) { !regions.is_empty() }) {
-    return BodyEffects(writes: [:], resolutions: own resolutions)
+    return BodyEffects(writes: [:], resolutions: own resolutions, own captures)
   }
   var collector = RegionWriteCollector(
-    regions: [],
-    proof_writes: [:], indices: [:], pattern_bindings: [:],
+    own captures, regions: [],
+    source_writes: [:], indices: [:], pattern_bindings: [:],
   )
   match source_body {
     Block(block) => walk.walk_block_children(walk.Reach.Executed, fn(node) modifies collector {
@@ -1483,7 +1486,7 @@ internal fn collect_body_effects(
   for lambda, regions in graph.lambdas.zip(lambda_regions) {
     collect_body_region_writes(core_definitions, scope, lambda.body, regions, mut collector, mut writes)
   }
-  BodyEffects(writes: own writes, resolutions: own resolutions)
+  BodyEffects(writes: own writes, resolutions: own resolutions, captures: own collector.captures)
 }
 
 internal fn written_footprint(core_definitions: core.Program, scope: analysis.TypeScope, place: core.Place) -> Option[WriteFootprint]
@@ -1506,10 +1509,16 @@ internal fn written_footprint(core_definitions: core.Program, scope: analysis.Ty
   Some(WriteFootprint(local, own steps, is_elements: false))
 }
 
-internal fn list_written_footprints(core_definitions: core.Program, scope: analysis.TypeScope, code: call_edges.Code) -> List[WriteFootprint]
+internal fn whole_footprint(local: core.LocalId) -> WriteFootprint {
+  WriteFootprint(local, steps: [], is_elements: false)
+}
+
+internal fn list_written_footprints(
+  core_definitions: core.Program, scope: analysis.TypeScope, captures: captures_module.CaptureFlow, code: call_edges.Code,
+) -> List[WriteFootprint]
   uses Panic, RunForever
 {
-  var footprints: List[WriteFootprint] = []
+  var footprints = captures.list_written(core_definitions, code, walk.Reach.Everything).map(fn(local) { whole_footprint(local) })
   call_edges.visit_writes(code, walk.Reach.Everything, fn(place) modifies footprints {
     if written_footprint(core_definitions, scope, place) is Some(footprint) { mut footprints.push(own footprint) }
   })
@@ -1527,9 +1536,10 @@ internal fn changed_place(
 internal type PatternWriteTarget(footprint: WriteFootprint, region_depth: UInt64)
 
 type RegionWriteCollector(
+  captures: captures_module.CaptureFlow,
   regions: List[mir.Task],
   indices: Map[UInt64, core.LocalId],
-  proof_writes: Map[mir.Task, List[WriteFootprint]],
+  source_writes: Map[mir.Task, List[WriteFootprint]],
   pattern_bindings: Map[core.LocalId, PatternWriteTarget],
 )
 
@@ -1638,9 +1648,17 @@ fn RegionWriteCollector.record_changes(mut self, changes: List[WriteFootprint]) 
   if changes.is_empty() { return }
   for task_index, task in self.regions.enumerate() {
     let resolved_changes = changes.map(fn(change) { self.resolve_footprint(change, task_index) })
-    let writes = mut self.proof_writes.get_or_insert(copy task, default: [])
+    let writes = mut self.source_writes.get_or_insert(copy task, default: [])
     mut writes.append_items(resolved_changes)
   }
+}
+
+fn RegionWriteCollector.record_captures(mut self, core_definitions: core.Program, task: mir.Task, statement: core.Statement)
+  uses Panic, RunForever
+{
+  let written = self.captures.list_written(core_definitions, call_edges.Code.Statement(statement), walk.Reach.Executed)
+  if written.is_empty() { return }
+  mut self.source_writes.get_or_insert(copy task, default: []).append(written.map(fn(local) { whole_footprint(local) }))
 }
 
 fn RegionWriteCollector.visit(mut self, core_definitions: core.Program, scope: analysis.TypeScope, node: walk.Part)
@@ -1660,17 +1678,21 @@ fn RegionWriteCollector.visit(mut self, core_definitions: core.Program, scope: a
     Statement(statement) => {
       match statement.kind {
         While(..) | For(..) | ForFields(..) | ForVariants(..) => {
-          mut self.regions.push(mir.Task.Iteration(loop_node: statement.node.index))
+          let task = mir.Task.Iteration(loop_node: statement.node.index)
+          mut self.record_captures(core_definitions, task, statement)
+          mut self.regions.push(own task)
           walk.walk_statement_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, node) }, statement)
           let _ = mut self.regions.try_pop()
         }
         Concurrent(branches) => for index, branch in branches.enumerate() {
-          mut self.regions.push(mir.Task.Branch(branch: mir.BranchId(fork: statement.node.index, index)))
+          let task = mir.Task.Branch(branch: mir.BranchId(fork: statement.node.index, index))
+          mut self.record_captures(core_definitions, task, branch)
+          mut self.regions.push(own task)
           mut self.visit(core_definitions, scope, walk.Part.Statement(branch))
           let _ = mut self.regions.try_pop()
         }
         Proof(block) if !self.regions.is_empty() => {
-          let changes = list_written_footprints(core_definitions, scope, call_edges.Code.Block(block))
+          let changes = list_written_footprints(core_definitions, scope, self.captures, call_edges.Code.Block(block))
           mut self.record_changes(changes)
         }
         _ => walk.walk_statement_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, node) }, statement)
@@ -1704,11 +1726,7 @@ fn RegionWriteCollector.visit(mut self, core_definitions: core.Program, scope: a
           Lambda(captures, ..) => {
             let changes = captures.filter_map(fn(capture) {
               if capture.is_proof && !(capture.access is Read) {
-                Some(WriteFootprint(
-                  local: copy capture.local,
-                  steps: [],
-                  is_elements: false,
-                ))
+                Some(whole_footprint(capture.local))
               } else {
                 None
               }
