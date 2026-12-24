@@ -1,7 +1,9 @@
 use codegen.backend
 use codegen.c_compiler
+use codegen.foreign_code
 use compilation
-use core.program
+use compilation.foreign_pass
+use core
 use database
 use diagnostics.locations
 use integration_tests.discovery
@@ -21,7 +23,6 @@ use standard.processes
 use standard.sqlite
 use standard.tasks
 use standard.time
-use standard_library.libc
 use support.diagnostic
 use support.format
 use support.path
@@ -119,7 +120,6 @@ fn seed_standard_into_store(
 ) -> Result[Unit, String]
   uses Environment, Panic, RunForever
 {
-  let system = libc.from_platform(Environment.platform())?
   let database_context = pipeline.DatabaseContext(
     workspace_root: copy "integration-seed",
     compiler_version: copy compiler_version,
@@ -139,7 +139,6 @@ fn seed_standard_into_store(
   }
   match compilation.lower_and_check(
     mut core_definitions, mut sources,
-    system,
     proves: true, run: None,
     mut store,
     session,
@@ -220,7 +219,7 @@ fn open_worker_store(seed: StandardSeed) -> Result[(database.Store, WorkerStanda
   }
 }
 
-fn load_test_packages(test_case: discovery.IntegrationTest) -> Result[(List[project.Package], List[path.Package]), String]
+fn load_test_packages(test_case: discovery.IntegrationTest) -> Result[(files.Path, List[project.Package], List[path.Package]), String]
   uses FileRead, RunForever
 {
   let loaded = match test_case.source {
@@ -239,7 +238,7 @@ fn load_test_packages(test_case: discovery.IntegrationTest) -> Result[(List[proj
     return Err("project manifest errors:\n${messages}")
   }
   let targets: List[path.Package] = loaded.packages.map(fn(package) { copy package.name })
-  Ok((own loaded.packages, own targets))
+  Ok((own loaded.root, own loaded.packages, own targets))
 }
 
 fn format_code_list(codes: List[String]) -> String {
@@ -262,11 +261,12 @@ fn execute_compiled_test(
   store: mut database.Store,
   session: workspace.DatabaseSession,
   file_table: mut locations.SourceMap,
-  core_definitions: mut program.Program,
+  core_definitions: mut core.Program,
   mir_table: own mir.MirTable,
   evaluations: own compilation.Evaluations,
   entries: pipeline.EntryPoints,
   compiler: c_compiler.Compiler,
+  foreign_units: List[foreign_code.ForeignUnit],
   time_limit_ms: UInt64,
 ) -> TestOutcome
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks
@@ -283,6 +283,8 @@ fn execute_compiled_test(
       mut core_definitions, mut file_table,
       own mir_table, own evaluations,
       compiler,
+      foreign_units,
+      remaining_foreign: foreign_pass.Declarations.empty(),
       build_profile: profile.Profile.Development,
       program_path: directory.join("tests"),
       time_limit_ms,
@@ -305,17 +307,22 @@ fn execute_compiled_test(
           TestOutcome.Failed(message: format.join(failures, separator: "\n"))
         }
       }
+      TestForeignRejected(reported) => TestOutcome.Failed(
+        message: match reported.first() {
+          Some(item) => copy item.diagnostic.message
+          None => "foreign code rejected"
+        },
+      )
       TestBackendFailed(message) => TestOutcome.Failed(own message)
       TestStoreError(error) => TestOutcome.Failed(message: "integration database test store error: ${format.sqlite_error(error)}")
     }
   } else if entries.mains.first() is Some(main_id) {
     var owned_evaluations = own evaluations
-    let closure = match compilation.load_run_closure(
+    var closure = match compilation.load_run_closure(
       mut core_definitions,
       mut file_table,
       own mir_table,
       mut owned_evaluations,
-      compiler.system,
       mut store,
       session,
       [main_id],
@@ -327,11 +334,21 @@ fn execute_compiled_test(
         return TestOutcome.Failed(message: "integration database codegen store error: ${format.sqlite_error(error)}")
       }
     }
-    let checked = match own closure.check(core_definitions, mut store, session, stored: [:]) {
-      Ok(result) => own result
+    let stored = match compilation.load_stored_code(
+      mut store, session, compiler.system, core_definitions, mut closure, profile.Profile.Development,
+      compiler.x86_64_level, report_progress: fn(_) {},
+    ) {
+      Ok(code) => own code
       Err(error) => {
         let _ = files.remove_all(directory)
         return TestOutcome.Failed(message: "integration database codegen store error: ${format.sqlite_error(error)}")
+      }
+    }
+    let checked = match own closure.check(core_definitions, own stored.facts) {
+      Ok(result) => own result
+      Err(_) => {
+        let _ = files.remove_all(directory)
+        return TestOutcome.Failed(message: "Mismatched ownership facts")
       }
     }
     let constants = own owned_evaluations.into_constants(core_definitions)
@@ -341,7 +358,7 @@ fn execute_compiled_test(
       checked.mir_table,
       checked.wrappers,
       constants: constants,
-      stored: [:],
+      stored: own stored.fragments,
     )
     let program_path = directory.join("program")
     let program = match mut lowerer.link_program(main_id, fn(_) {}) {
@@ -353,8 +370,9 @@ fn execute_compiled_test(
     }
     if backend.build_program(
       lowerer,
-      fn(site) { compilation.resolve_position(file_table, site) },
+      fn(site) { Some(compilation.resolve_position(file_table, site)) },
       compiler,
+      foreign_units,
       profile.Profile.Development,
       own program,
       output: program_path,
@@ -399,7 +417,7 @@ fn evaluate_single_test(
   standard: WorkerStandard,
   compiler_version: String,
   workspace_root: String,
-  compiler: Option[c_compiler.Compiler],
+  compiler: c_compiler.Compiler,
   time_limit_ms: UInt64,
 ) -> TestResult
   uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks, solver.SolveProof
@@ -425,12 +443,12 @@ fn run_single_test_outcome(
   standard: WorkerStandard,
   compiler_version: String,
   workspace_root: String,
-  compiler: Option[c_compiler.Compiler],
+  compiler: c_compiler.Compiler,
   time_limit_ms: UInt64,
 ) -> TestOutcome
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks, solver.SolveProof
 {
-  let case_packages, target_packages = match load_test_packages(test_case) {
+  let project_root, case_packages, target_packages = match load_test_packages(test_case) {
     Ok(loaded) => own loaded
     Err(message) => return TestOutcome.Failed(own message)
   }
@@ -442,7 +460,10 @@ fn run_single_test_outcome(
   match standard {
     PrebuiltStandard(package_id) => {
       mut prebuilt_packages.insert(copy path.standard_package(), value: package_id)
-      mut all_packages.push(standard_sources.make_prebuilt_standard_package())
+      match standard_sources.load_prebuilt_standard_package() {
+        Ok(package) => mut all_packages.push(own package)
+        Err(message) => return TestOutcome.Failed(own message)
+      }
     }
     SourceStandard(package) => mut all_packages.push(copy package)
   }
@@ -465,10 +486,6 @@ fn run_single_test_outcome(
     Err(Rejected(errors, ..)) => return compare_reported_codes(test_case.expected_codes, errors.diagnostics)
     Err(Store(error)) => return TestOutcome.Failed(message: "integration database store error: ${format.sqlite_error(error)}")
   }
-  let system = match libc.from_platform(Environment.platform()) {
-    Ok(resolved) => resolved
-    Err(message) => return TestOutcome.Failed(own message)
-  }
   let run = if test_case.mode is Run {
     Some(if entries.tests.is_empty() {
       compilation.RunTarget(entries: copy entries.mains, includes_tests: false)
@@ -481,7 +498,6 @@ fn run_single_test_outcome(
   var lowered = match compilation.lower_and_check(
     mut core_definitions,
     mut file_table,
-    system,
     proves: true, run,
     mut store,
     session,
@@ -511,25 +527,33 @@ fn run_single_test_outcome(
     Err(Solver(message)) => return TestOutcome.Failed(message: "prover failed: ${message}")
     Err(Store(error)) => return TestOutcome.Failed(message: "integration database proof store error: ${format.sqlite_error(error)}")
   }
-  let check_outcome = compare_reported_codes(test_case.expected_codes, proof_reported)
+  if !proof_reported.is_empty() { return compare_reported_codes(test_case.expected_codes, proof_reported) }
+  let foreign_declarations = match foreign_pass.load(mut store, session, project_root, all_packages) {
+    Ok(loaded) => own loaded
+    Err(error) => return TestOutcome.Failed(message: "could not load foreign declarations: ${format.sqlite_error(error)}")
+  }
+  let foreign_units = match foreign_pass.compile(mut store, session, mut file_table, compiler, profile.Profile.Development, foreign_declarations) {
+    Ok(units) => own units
+    Err(Rejected(reported)) => return compare_reported_codes(test_case.expected_codes, reported)
+    Err(Store(error)) => return TestOutcome.Failed(message: "integration database foreign code error: ${format.sqlite_error(error)}")
+  }
+  let check_outcome = compare_reported_codes(test_case.expected_codes, [])
   if !(check_outcome is Passed) {
     return check_outcome
   }
   match test_case.mode {
     Check => TestOutcome.Passed
-    Run => match compiler {
-      Some(resolved_compiler) => execute_compiled_test(
-        mut store,
-        session,
-        mut file_table, mut core_definitions,
-        own mir_table,
-        own evaluations,
-        entries,
-        resolved_compiler,
-        time_limit_ms,
-      )
-      None => TestOutcome.Failed(message: copy "no C compiler configured for codegen test")
-    }
+    Run => execute_compiled_test(
+      mut store,
+      session,
+      mut file_table, mut core_definitions,
+      own mir_table,
+      own evaluations,
+      entries,
+      compiler,
+      foreign_units,
+      time_limit_ms,
+    )
   }
 }
 
@@ -565,11 +589,7 @@ internal fn run_all_tests(
     return Ok([])
   }
   let seed = prepare_standard_seed()?
-  let compiler: Option[c_compiler.Compiler] = if cases.any(fn(entry) { entry.mode is Run }) {
-    Some(c_compiler.find(files.temporary_root(), x86_64_level.default, touch_time: Some(Clock.now()))?)
-  } else {
-    None
-  }
+  let compiler = c_compiler.find(files.temporary_root(), x86_64_level.default, touch_time: Some(Clock.now()))?
   let available_workers = match requested_workers {
     Some(count) => ordering.max(count, 1)
     None => ordering.max(Environment.platform().processor_count, 1)

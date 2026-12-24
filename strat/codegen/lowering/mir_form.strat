@@ -1,3 +1,4 @@
+use codegen.abi
 use codegen.convention
 use codegen.ground
 use codegen.lowered
@@ -57,24 +58,43 @@ fn provide_capabilities(
   let panic_trace = state.find_panic_trace(evidence.entries)
   var impl_evidences: List[List[state.EvidenceEntry]] = []
   for implementation in provided {
-    let place = match implementation.value {
-      Use(place: written, ..) | Borrow(place: written, ..) => mir_places.lower_mir_place(
+    let implementation_pointer = match implementation.value {
+      Use(operand_type: Mut(_), ..) => mir_places.lower_mir_operand(
         context,
         mut frame,
         mut cleanups,
         mut layout_env,
         mut builder,
-        written,
+        implementation.value,
         panic_trace,
       )
-      other => mir_places.lower_mir_operand_place(
-        context,
-        mut frame,
-        mut cleanups,
-        mut layout_env,
-        mut builder,
-        other,
-        panic_trace,
+      Use(place: written, ..) | Borrow(place: written, ..) => {
+        let typed = mir_places.lower_typed_mir_place(
+          context,
+          mut frame,
+          mut cleanups,
+          mut layout_env,
+          mut builder,
+          written,
+          panic_trace,
+        )
+        if mut layout_env.views_by_pointer(typed.place_type) {
+          lowered.Operand.Copy(place: own typed.place)
+        } else {
+          lowered.Operand.Address(place: own typed.place, is_writable: true)
+        }
+      }
+      other => lowered.Operand.Address(
+        place: mir_places.lower_mir_operand_place(
+          context,
+          mut frame,
+          mut cleanups,
+          mut layout_env,
+          mut builder,
+          other,
+          panic_trace,
+        ),
+        is_writable: true,
       )
     }
     let provided_evidence = targets.lower_provided_evidence(
@@ -82,13 +102,13 @@ fn provide_capabilities(
       frame.code,
       evidence,
       mut builder,
-      implementation: lowered.Operand.Address(place: own place, is_writable: true),
+      implementation: implementation_pointer,
       site: site,
       provides: implementation.provides,
     )
     mut impl_evidences.push(own provided_evidence)
   }
-  let tasks_capability = identity.make_well_known_id(well_known.Item.Tasks)
+  let tasks_capability = identity.DefinitionId.Capability(identity.make_well_known_key(well_known.Item.Tasks))
   var tasks_evidence: Option[lowered.Operand] = None
   if can_use_tasks {
     for ev_list in impl_evidences {
@@ -130,19 +150,6 @@ internal fn emit_todo_failure(builder: mut lowered.Builder, message: String, sit
   mut builder.start(mut builder.allocate_block())
 }
 
-fn find_frame_todo_type(context: lowering_module.LoweringContext, frame: state.MirFrame) -> Option[identity.DefinitionId]
-  uses Panic, RunForever
-{
-  for local in frame.body.locals {
-    if local.kind is Source(storage: Proof, ..) { continue }
-    let local_type = state.ground_in_code(context, frame.code, local.local_type)
-    if monomorphic.find_todo_type(context.core_definitions, local_type) is Some(todo_type) {
-      return Some(todo_type)
-    }
-  }
-  None
-}
-
 fn lower_body(
   context: lowering_module.LoweringContext,
   checked: mir.CheckedGraph,
@@ -152,18 +159,6 @@ fn lower_body(
 )
   uses Panic, RunForever
 {
-  if find_frame_todo_type(context, lowering.frame) is Some(todo_type) {
-    emit_todo_failure(
-      mut builder,
-      message: "the type `${context.core_definitions.show(todo_type)}` is defined as todo",
-      site: lowered.Site(
-        definition: todo_type,
-        source_definition: todo_type,
-        position: lowered.SitePosition.Definition,
-      ),
-    )
-    return
-  }
   let region_id = mir_regions.make_region(mut lowering, enclosing: None)
   run_region(context, checked, mut lowering, mut layout_env, mut builder, region_id, entry_block: 0)
 }
@@ -799,15 +794,26 @@ fn lower_rvalue_into(
       )
     }
     Copy(source) => {
-      let copied = mir_places.lower_typed_mir_operand_place(
-        context,
-        mut frame,
-        mut cleanups,
-        mut layout_env,
-        mut builder,
-        source,
-        panic_trace,
-      )
+      let copied = match source {
+        Use(place, ..) => mir_places.lower_typed_mir_place(
+          context,
+          mut frame,
+          mut cleanups,
+          mut layout_env,
+          mut builder,
+          place,
+          panic_trace,
+        )
+        _ => mir_places.lower_typed_mir_operand_place(
+          context,
+          mut frame,
+          mut cleanups,
+          mut layout_env,
+          mut builder,
+          source,
+          panic_trace,
+        )
+      }
       mir_calls.rebuild_from_view(
         mut layout_env,
         mut builder,
@@ -883,11 +889,11 @@ fn lower_lambda(
         field: capture_field,
         type: lowered.Type.Pointer(
           target: lowered.Type.Value(type: copy capture_type),
-          is_writable: capture.access.is_mutable(),
+          is_writable: !(capture.access is Read),
         ),
       ),
     )
-    mut captured.push(CapturedPlace(field: capture_field, place: own place, is_writable: capture.access.is_mutable()))
+    mut captured.push(CapturedPlace(field: capture_field, place: own place, is_writable: !(capture.access is Read)))
   }
   let lambda = checked.graph().lambda_body(index)
   let environment_local = lowered.make_local_place(mut builder.temporary(lowered.Type.Environment(nested_index: nested_index)))
@@ -942,6 +948,7 @@ fn lower_lambda(
     mut nested_builder,
     lowered.make_local_copy(capabilities),
     function_type.used_capabilities,
+    conditional: function_type.conditional_capabilities,
   )
   let final_body = mir_places.write_drops(context, layout_env, frame.code, lambda.body, checked.ownership().lambdas[index].drops)
   var inner = state.enter_body(own final_body, frame.code, inner_result, state.create_evidence(own inner_evidence), own inner_cleanups)
@@ -995,11 +1002,11 @@ fn lower_call_into(
   match call.callee.target {
     Operation((operation, subject: operand)) => {
       let subject = specialization.substitute_type(context.core_definitions, frame.code.substitution, operand)
-      let grounded = monomorphic.ground_type(context.core_definitions, types.Substitution.default(), subject)
+      let grounded = monomorphic.ground_type(context.core_definitions, [], subject)
       let item, signature = lowering_module.value_callee(context, operation, grounded)
       let arguments = mir_calls.evaluate_call_arguments(
         context, mut frame, mut cleanups, mut layout_env, mut builder,
-        signature.parameters, types.Substitution.default(), call, panic_trace,
+        signature.parameters, [], call, panic_trace,
       )
       let places = arguments.map(fn(argument) { copy argument.place })
       state.require_equal_lengths(signature.parameters.length(), places.length())
@@ -1051,17 +1058,19 @@ fn lower_call_into(
         site: mir_places.locate_site(frame.code, origin),
       )
     }
-    CapabilityMethod(capability: capability_definition, slot, ..) => {
-      let method = context.core_definitions.capability_method(capability_definition, slot)
-      let signature = context.core_definitions.read_signature(method)
+    CapabilityMethod(operation: method, instantiation) => {
+      let capability_definition = context.core_definitions.operations[method].owner
+      let slot = context.dispatch.slot(capability_definition, method)
+      let substitution = instantiation.map(fn(argument) { types.substitute_argument(frame.code.substitution, argument) })
+      let signature = abi.signature(context.core_definitions, method)
       let arguments = mir_calls.evaluate_call_arguments(
         context,
         mut frame,
         mut cleanups,
         mut layout_env,
         mut builder,
-        parameters: signature.named_parameters(),
-        substitution: types.Substitution.default(),
+        parameters: signature.parameters,
+        substitution,
         call: call,
         panic_trace: panic_trace,
       )
@@ -1508,6 +1517,6 @@ internal fn lower_frame_body(
   for parameter_local, parameter in parameter_locals.zip(parameters) {
     mir_places.bind_local(mut lowering.frame, parameter_local, parameter)
   }
-  lowering.evidence.self_place = mir_places.find_self_place(lowering.frame)
+  lowering.evidence.self_place = mir_places.find_self_place(context, lowering.frame)
   lower_body(context, checked, mut lowering, mut layout_env, mut builder)
 }

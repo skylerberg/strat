@@ -42,6 +42,7 @@ with diagnostics.
 8. [Lambdas and Function Types](#8-lambdas-and-function-types)
 9. [Concurrency](#9-concurrency)
 10. [Proof Engineering and Cost Bounds](#10-proof-engineering-and-cost-bounds)
+11. [Calling C](#11-calling-c)
 
 Appendix: [The strat Command](#appendix-the-strat-command).
 
@@ -1005,13 +1006,18 @@ checking because `power` could be `0`.
   `RunForever` receives no real OS capabilities and is cached until code it
   reaches changes. A test naming any other capability (`test "..." uses Clock`)
   is *external*: it receives the real capability and is never cached.
-- **Commands:** `strat test [PATH...]`, `--match TEXT`, `--release`.
+- **Commands:** `strat test [PATH...]`, `--match TEXT`, `--release`, `--verbose`.
+  The report counts the passing tests and details each failing test.
+  `--verbose` (`-v`) also lists the passing tests with their times.
   Default per-test time limit is 10 seconds (configurable under `[test]`).
-- **`todo`** acts as a typed hole (expression, body, or type definition) that
-  passes `strat check` so you can build top-down or debug a proof temporarily.
-  The `hole` lint of `strat-lint` reports each one: a value's type and the
-  bindings in scope, or a proof's goal, its `ensures` to prove and its
-  `requires` to assume. Tests reaching a `todo` report *incomplete*. A constant
+- **`todo`** stands for an expression whose type the context supplies.
+  A function signature gives `fn read() -> Int64 { todo }` its result type.
+  An annotation makes `let x: Int64 = todo` valid. The compiler rejects
+  `var x = todo` because the initializer must determine the variable's type.
+  Use an empty record such as `type Database()` for a placeholder type.
+  The `hole` lint of `strat-lint` reports the expected type and bindings in
+  scope for a value, or the goal and assumptions for a proof.
+  Tests reaching a `todo` report *incomplete*. A constant
   whose value reaches a `todo` behaves like a function with one: `strat run`
   and `strat build --dev` build the program, which stops at the `todo` only
   when it uses the constant. `strat build` rejects any program whose `main`
@@ -1702,8 +1708,7 @@ fn Cents.add(self, other: Cents) -> Cents
 
 test "JSON checks the account invariant" {
   let account = Account(owner: "Ada", balance: 10)
-  let decoded: Result[Account, json.Error] = json.decode(json.encode(account))
-  assert decoded == Ok(own account)
+  assert json.encode(account) is Ok(text) && json.decode[Account](text) == Ok(own account)
   let overdrawn: Result[Account, json.Error] = json.decode("""{"owner": "Ada", "balance": -5}""")
   assert overdrawn.is_err()
 }
@@ -1788,6 +1793,15 @@ test "a lambda reads one field while the call mutates another" {
   postcondition relation via `callback.ensures(input, output)` (use a direct
   call `callback(input)` in specifications only when `callback` is pure).
   Lambdas have no explicit contract clauses; their body is their contract.
+- **Conditional capabilities** survive an inferred binding. If `half` declares
+  `uses Panic unless x > 0`, then `let halve = half` lets you call `halve(5)`
+  without `Panic`. A callback parameter or function result can state the same
+  guarantee as `(fn(x: Int64) -> Int64 uses Panic unless x > 0)`. The supplied
+  function must exclude `Panic` whenever the declared guard holds under the
+  callback's preconditions. A callback that omits `Panic` must exclude it on
+  every permitted input. For example, `values.map(half)` needs no `Panic`
+  when the caller proves that every element is positive. Widening the type
+  to `(fn(Int64) -> Int64 uses Panic)` drops the guarantee.
 - **Returning and storing functions:** a function value carries the dependencies
   of its captures. You can store it, pass it as `own`, or return it as long as
   the captured bindings remain live. Moving or copying the function preserves
@@ -2039,7 +2053,32 @@ its arguments' values after the call.
 | `cost allocations == 0` | Zero heap allocations |
 | `cost allocated_bytes <= n` | At most `n` bytes allocated |
 | `cost calls(visit) == items.length()` | Exact callback invocation count |
+| `cost calls(visit, weight: fn(call) { call.entry.child }) <= size - 1` | Upper bound on the sum of child sizes |
 | `cost amortized time O(1)` | Amortized bound on a type declaring `cost potential` (such as `List.push`), or a function with a `mut`/`own` parameter of such a type |
+
+A weighted invocation count sums an integer expression over calls to a
+callback. The verifier proves the expression nonnegative at each invocation.
+The parameter names come from the callback type. For a parameter named
+`inner`, use `call.entry.inner` for the input and `call.exit.inner` for
+the value at return. An `own` parameter has only an entry value.
+Use `call.result` for the return value, including an error result.
+The weight can be zero. Every invocation still contributes one to
+`calls(visit)`. The compiler erases the weight and its argument.
+
+A function can separate local time from delegated time. For example,
+`cost time O(1) + total_time(visit)` bounds local work by a constant.
+Each invocation of `visit` contributes its inclusive time once. A second
+`+ total_time(other)` accounts for a second parameter. The same function
+can occupy both positions. A wrapper can forward a parameter and its
+time to another combinator.
+
+For recursive calls, pair the local time bound with an invocation count
+and a weighted count. If the recursive bound is `A * child + B`, two
+calls whose child sizes sum to at most `size - 1` contribute at most
+`A * (size - 1) + 2 * B`. The prover keeps the recursive coefficient
+and charges the additive constant for each call. The
+[recursive traversal](integration-tests/prover/cost/delegated_recursive_siblings.strat)
+uses this rule.
 
 A function type can require several cost bounds. The argument must imply
 each bound on the same resource. For example, `cost allocations == 1`
@@ -2237,15 +2276,136 @@ test "theorems, bit_vector, and evaluation" {
 }
 ```
 
+## 11. Calling C
+
+A foreign declaration gives a C declaration a Strat signature. Use one for a
+system or a device that Strat code cannot reach. Prefer Strat for everything
+else: nothing proves C, and one wrong pointer can corrupt the whole program.
+
+### Foreign functions and constants
+
+`from` names the header that declares the C function. A quoted name after `=`
+gives the C name when it differs from the Strat name:
+
+```text
+foreign fn cbrt(x: Float64) -> Float64 from "math.h"
+  cost time O(1)
+
+foreign fn absolute(value: Int32) -> Int32 = "abs" from "stdlib.h"
+
+foreign let row: Int32 = "SQLITE_ROW" from "sqlite3.h"
+```
+
+A foreign constant is read like any other constant. Constant evaluation does
+not know its value, so it is no pattern and no part of another constant.
+
+The scheduler lets other tasks run while a foreign function blocks. Write
+`foreign nonblocking fn` for a short function that never waits, which saves
+the cost of telling the scheduler.
+
+A foreign function without `from` is defined in the module's *companion*, the
+C file beside it. The companion of `sound/device.strat` is `sound/device.c`.
+It includes the declarations that Strat generates from the signatures, so the
+C compiler rejects a definition that disagrees with its signature:
+
+```text
+foreign fn count_byte(bytes: List[UInt8], byte: UInt8) -> UInt64
+  ensures result <= bytes.length()
+```
+
+```c
+#include "device.strat.h"
+
+uint64_t count_byte(strat_uint8_list bytes, uint8_t byte) {
+  uint64_t count = 0;
+  for (uint64_t index = 0; index < bytes.length; index++) {
+    if (bytes.data[index] == byte) count++;
+  }
+  return count;
+}
+```
+
+Use a companion for macros, structs, variadic functions, declarations that
+only one operating system has, and `errno`, which C must read before it
+returns.
+
+| Strat | In a companion | From a header |
+|---|---|---|
+| A number or `Bool` | The C type of the same width, `bool` | The same |
+| `mut` number | A pointer | The same |
+| `List` of numbers | `strat_uint8_list`, with `data` and `length` | A pointer to the elements |
+| `mut List` of numbers | A pointer to a `strat_uint8_buffer`, whose elements C may change and whose `length` C may set up to `capacity` | A pointer to the elements |
+| A function of numbers | A struct such as `strat_callback_int32_int32`, called as `f.call(f.context, x)` | |
+| Foreign type | Its C type | The same |
+| Result `Option` of a foreign type | Its C type, where `NULL` or a negative integer is `None` | The same |
+
+Callers prove `requires`. The compiler trusts `ensures`, `modifies`, `cost`,
+and `uses`, so a wrong clause can make a false proof. C must not keep a
+pointer that it receives after it returns, except a function that captures
+nothing.
+
+### Foreign types
+
+A foreign type is a pointer to a quoted C type, or an `Int32` or `Int64` that
+names a resource. `released by` names the C function that receives the value
+when Strat drops it:
+
+```text
+foreign type Statement: "sqlite3_stmt" from "sqlite3.h"
+  released by "sqlite3_finalize"
+
+foreign type Descriptor: Int32 from "unistd.h"
+  released by "close"
+
+foreign fn sqlite3_step(statement: mut Statement) -> Int32 from "sqlite3.h"
+```
+
+Only C creates a foreign value, and no code can copy one. Pass it as `mut` to
+a function that may change the state behind it, and as `own` to transfer it to
+C without a release. A function that receives it for reading claims that it
+changes nothing, that several tasks may call it at once, and that its result
+stays the same until a call receives the same value as `mut`. The prover
+relies on that claim. A value does not keep another one alive.
+When C requires one resource to outlive a second, store both in one opaque
+type and declare the dependent field first.
+
+### Effects, manifests, and tests
+
+A foreign function that reaches outside its arguments declares
+`uses capabilities.System`, after `use standard.capabilities`. Nothing can
+fake `System`, so wrap it in a capability that tests can provide, and
+implement that capability in `main`. A foreign function without `System`
+claims that its result depends on its arguments alone. C receives no other
+capability, so a foreign function uses only `System`, `Panic`, and
+`RunForever`.
+
+A package that contains foreign code lists the headers that it uses, each
+with the libraries to link. The project approves each such package except
+the one at its own root:
+
+```toml
+[foreign]
+"math.h" = ["m"]
+"sqlite3.h" = ["sqlite3"]
+```
+
+```toml
+[project]
+foreign = ["acme.sqlite"]
+```
+
+Every command compiles the foreign code of the packages that it checks. A
+change to a header or a companion runs the tests that reach its module again.
+
 ## Appendix: The strat Command
 
 | Command | Effect |
 |---|---|
 | `strat new NAME` | Create package `NAME` in a new directory |
 | `strat check [FILE]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
-| `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`, `--native`) |
-| `strat run [--release \| --native] [FILE] [ARG...]` | Build and run (use `--` before args starting with `-` or ending in `.strat`) |
-| `strat build [-o PATH] [--dev [--native]] [FILE]` | Release build; rejects reachable `todo` or `echo` |
+| `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`, `--native`, `--verbose`) |
+| `strat run [--release] [--native] [FILE] [ARG...]` | Build and run (use `--` before args starting with `-` or ending in `.strat`) |
+| `strat build [-o PATH] [--dev] [--native] [FILE]` | Release build; rejects reachable `todo` or `echo` |
 | `strat install [DIRECTORY \| FILE]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
 
 - **Single-file mode:** passing a `.strat` file runs the command on that file

@@ -1,17 +1,20 @@
 use codegen.backend
 use codegen.c_compiler
+use codegen.foreign_code
 use compilation
+use compilation.foreign_pass
+use core
 use core.identity
-use core.program
 use database
 use diagnostics.locations
 use driver as driver_module
+use driver.diagnostics as diagnostics_module
 use driver.shown_path
 use driver.status_line
+use driver.test_report
 use mir.mir
 use packages.project_diagnostics
 use standard.files
-use standard.json
 use standard.processes
 use standard.sqlite
 use support.format
@@ -19,7 +22,7 @@ use support.profile
 use support.x86_64_level
 use workspace
 
-fn describe_refusal(definitions: program.Program, refusal: compilation.Refusal) -> String {
+fn describe_refusal(definitions: core.Program, refusal: compilation.Refusal) -> String {
   project_diagnostics.describe(
     project_diagnostics.Problem.Unshippable(
       unshippable: refusal.unshippable,
@@ -29,7 +32,7 @@ fn describe_refusal(definitions: program.Program, refusal: compilation.Refusal) 
   )
 }
 
-internal fn report_database_error(error: sqlite.Error) -> ExitCode
+fn report_database_error(error: sqlite.Error) -> ExitCode
   uses Console, status_line.StatusLine
 {
   status_line.StatusLine.abandon_stage()
@@ -38,7 +41,7 @@ internal fn report_database_error(error: sqlite.Error) -> ExitCode
   driver_module.exit_cannot_run
 }
 
-internal fn prepare_temporary_program_path(project_root: files.Path, prefix: String) -> Result[files.Path, String]
+fn prepare_temporary_program_path(project_root: files.Path, prefix: String) -> Result[files.Path, String]
   uses Environment, FileRead, FileWrite
 {
   let programs_dir = project_root.join("_build").join("driver").join("programs")
@@ -46,7 +49,7 @@ internal fn prepare_temporary_program_path(project_root: files.Path, prefix: Str
   Ok(programs_dir.join("${prefix}-${Environment.platform().process_identifier}"))
 }
 
-fn find_c_compiler(project_root: files.Path, x86_64: x86_64_level.Level) -> Result[c_compiler.Compiler, ExitCode]
+internal fn find_c_compiler(project_root: files.Path, x86_64: x86_64_level.Level) -> Result[c_compiler.Compiler, ExitCode]
   uses Clock, Console, Environment, FileRead, FileWrite, Processes, RunForever, status_line.StatusLine
 {
   match c_compiler.find(project_root, x86_64, touch_time: Some(Clock.now())) {
@@ -62,7 +65,10 @@ fn find_c_compiler(project_root: files.Path, x86_64: x86_64_level.Level) -> Resu
 fn with_prepared_lowerer[Output: Storable](
   project_root: files.Path,
   x86_64: x86_64_level.Level,
-  core_definitions: mut program.Program,
+  foreign_declarations: foreign_pass.Declarations,
+  is_colored: Bool,
+  is_json: Bool,
+  core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
   mir_table: own mir.MirTable,
   evaluations: own compilation.Evaluations,
@@ -75,23 +81,22 @@ fn with_prepared_lowerer[Output: Storable](
     fn(
       lowerer: mut backend.Lowerer,
       compiler: c_compiler.Compiler,
-      definitions: program.Program,
+      foreign_units: List[foreign_code.ForeignUnit],
+      definitions: core.Program,
       sources: locations.SourceMap,
     ) -> Result[Output, ExitCode]
       uses Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, status_line.StatusLine, Tasks
-      requires lowerer.system == compiler.system
   ),
 ) -> Result[Output, ExitCode]
   uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, status_line.StatusLine, Tasks
 {
   let compiler = find_c_compiler(project_root, x86_64)?
   var run_evaluations = own evaluations
-  let closure = match compilation.load_run_closure(
+  var closure = match compilation.load_run_closure(
     mut core_definitions,
     mut file_table,
     own mir_table,
     mut run_evaluations,
-    compiler.system,
     mut store,
     session,
     roots,
@@ -100,12 +105,28 @@ fn with_prepared_lowerer[Output: Storable](
     Ok(definitions) => own definitions
     Err(error) => return Err(report_database_error(error))
   }
+  let reached_foreign = foreign_declarations.reached(closure.definitions)
+  let foreign_units: List[foreign_code.ForeignUnit] = if reached_foreign.is_empty() {
+    []
+  } else {
+    status_line.StatusLine.show_activity("compiling foreign code")
+    match foreign_pass.compile(mut store, session, mut file_table, compiler, build_profile, reached_foreign) {
+      Ok(units) => own units
+      Err(Store(error)) => return Err(report_database_error(error))
+      Err(Rejected(reported)) => {
+        status_line.StatusLine.end_table()
+        let rendered = workspace.render_errors(file_table, own reported)
+        diagnostics_module.print_report(sources: rendered.sources, reported: own rendered.diagnostics, is_colored, is_json)
+        return Err(ExitCode.failure)
+      }
+    }
+  }
   let stored = match compilation.load_stored_code(
     mut store,
     session,
     compiler.system,
-    closure.definitions,
-    closure.todo_constants,
+    core_definitions,
+    mut closure,
     build_profile,
     compiler.x86_64_level,
     report_progress: fn(progress) { status_line.show_pipeline_progress(progress) },
@@ -113,9 +134,9 @@ fn with_prepared_lowerer[Output: Storable](
     Ok(code) => own code
     Err(error) => return Err(report_database_error(error))
   }
-  let checked = match own closure.check(core_definitions, mut store, session, stored.fragments) {
+  let checked = match own closure.check(core_definitions, own stored.facts) {
     Ok(result) => own result
-    Err(error) => return Err(report_database_error(error))
+    Err(_) => return Err(report_database_error(database.corrupt_row_error("Mismatched ownership facts")))
   }
   let constants = own run_evaluations.into_constants(core_definitions)
   var lowerer = backend.Lowerer.create(
@@ -126,7 +147,7 @@ fn with_prepared_lowerer[Output: Storable](
     constants: constants,
     stored: own stored.fragments,
   )
-  let output = build(mut lowerer, compiler, core_definitions, file_table)?
+  let output = build(mut lowerer, compiler, foreign_units, core_definitions, file_table)?
   match compilation.persist_lowered(
     mut store,
     session,
@@ -141,28 +162,13 @@ fn with_prepared_lowerer[Output: Storable](
   }
 }
 
-internal fn report_refusals(
-  definitions: program.Program,
-  trace: own backend.ProgramTrace,
-  proof_graph: compilation.ProofGraph,
-) -> Result[Unit, ExitCode]
-  uses Console, status_line.StatusLine
-{
-  let refusals = compilation.list_refusals(own trace, proof_graph)
-  if refusals.is_empty() {
-    return Ok(Unit)
-  }
-  status_line.StatusLine.end_table()
-  for refusal in refusals {
-    Console.print_error("${describe_refusal(definitions, refusal)}\n")
-  }
-  Err(ExitCode.failure)
-}
-
 internal fn build_main(
   project_root: files.Path,
+  foreign_declarations: foreign_pass.Declarations,
+  is_colored: Bool,
+  is_json: Bool,
   x86_64: x86_64_level.Level,
-  core_definitions: mut program.Program,
+  core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
   mir_table: own mir.MirTable,
   evaluations: own compilation.Evaluations,
@@ -179,6 +185,9 @@ internal fn build_main(
   with_prepared_lowerer(
     project_root,
     x86_64,
+    foreign_declarations,
+    is_colored,
+    is_json,
     mut core_definitions,
     mut file_table,
     own mir_table,
@@ -188,7 +197,7 @@ internal fn build_main(
     roots: [main],
     includes_tests: false,
     build_profile,
-    build: fn(lowerer, compiler, definitions, sources) {
+    build: fn(lowerer, compiler, foreign_units, definitions, sources) {
       let program = match mut lowerer.link_program(main, fn(progress) { status_line.show_backend_progress(progress) }) {
         Ok(linked) => own linked
         Err(message) => {
@@ -199,11 +208,17 @@ internal fn build_main(
         }
       }
       if build_profile is Release {
-        report_refusals(
-          definitions,
+        let refusals = compilation.list_refusals(
           lowerer.trace_program(fn(site) { compilation.resolve_position(sources, site) }, program),
           proof_graph,
-        )?
+        )
+        if !refusals.is_empty() {
+          status_line.StatusLine.end_table()
+          for refusal in refusals {
+            Console.print_error("${describe_refusal(definitions, refusal)}\n")
+          }
+          return Err(ExitCode.failure)
+        }
       }
       let program_path = match output_path {
         Some(requested_path) => copy requested_path
@@ -218,8 +233,9 @@ internal fn build_main(
       }
       match backend.build_program(
         lowerer,
-        fn(site) { compilation.resolve_position(sources, site) },
+        fn(site) { Some(compilation.resolve_position(sources, site)) },
         compiler,
+        foreign_units,
         build_profile,
         own program,
         program_path,
@@ -286,13 +302,24 @@ fn is_directory_on_path(directory: files.Path) -> Bool
   })
 }
 
-internal fn install_built_program(
+internal fn run_install_command(
+  project_root: files.Path,
+  foreign_declarations: foreign_pass.Declarations,
+  is_colored: Bool,
+  x86_64: x86_64_level.Level,
+  core_definitions: mut core.Program,
+  file_table: mut locations.SourceMap,
+  mir_table: own mir.MirTable,
+  evaluations: own compilation.Evaluations,
+  store: mut database.Store,
+  session: workspace.DatabaseSession,
+  main: identity.DefinitionId,
+  proof_graph: compilation.ProofGraph,
   bin_directory: files.Path,
   binary_name: String,
   is_json: Bool,
-  build_staging: (fn(files.Path) -> Result[Unit, ExitCode] uses generic Building modifies captures),
 ) -> ExitCode
-  uses Console, Environment, FileRead, FileWrite, status_line.StatusLine, generic Building
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, status_line.StatusLine, Tasks
 {
   if files.create_directories(bin_directory) is Err(error) {
     status_line.StatusLine.end_table()
@@ -301,7 +328,25 @@ internal fn install_built_program(
   }
   let destination = bin_directory.join(binary_name)
   let staging = bin_directory.join(".${binary_name}.${Environment.platform().process_identifier}.partial")
-  if build_staging(staging) is Err(code) {
+  let built = build_main(
+    project_root,
+    foreign_declarations,
+    is_colored,
+    is_json,
+    x86_64,
+    mut core_definitions,
+    mut file_table,
+    own mir_table,
+    own evaluations,
+    mut store,
+    session,
+    main,
+    proof_graph,
+    build_profile: profile.Profile.Release,
+    output_path: Some(copy staging),
+    is_kept: false,
+  )
+  if built is Err(code) {
     let _ = FileWrite.remove(staging)
     return code
   }
@@ -351,109 +396,10 @@ internal fn run_program(program_path: files.Path, program_arguments: List[String
   }
 }
 
-internal fn show_test_timing(record: backend.TestRecord) -> String {
-  let duration = status_line.show_microseconds(record.microseconds)
-  if record.cached {
-    "${duration}, cached"
-  } else {
-    duration
-  }
-}
-
-fn encode_test_record_json(test_label: String, record: backend.TestRecord) -> String {
-  let outcome = backend.show_outcome(record.outcome)
-  let cached_flag = if record.cached { "true" } else { "false" }
-  var object = "{\"name\":${json.quote(test_label)},\"outcome\":${json.quote(outcome)},\"microseconds\":${record.microseconds},\"cached\":${cached_flag}"
-  if record.message is Some(message) && !message.is_empty() {
-    mut object.push(",\"message\":${json.quote(message)}")
-  }
-  if record.output is Some(output) && !output.is_empty() {
-    mut object.push(",\"output\":${json.quote(String.from_utf8_lossy(output))}")
-  }
-  if record.echoed is Some(echoed) && !echoed.is_empty() {
-    mut object.push(",\"echoed\":${json.quote(echoed)}")
-  }
-  mut object.push("}")
-  object
-}
-
-internal fn render_test_records_json(results: List[(String, backend.TestRecord)]) -> String {
-  var passed_count: UInt64 = 0
-  var failed_count: UInt64 = 0
-  var encoded_tests: List[String] = List.with_capacity(results.length())
-  for entry in results
-    invariant passed_count <= visited.length()
-    invariant failed_count <= visited.length()
-  {
-    let (test_label, record) = entry
-    if record.outcome is Passed {
-      passed_count += 1
-    } else {
-      failed_count += 1
-    }
-    mut encoded_tests.push(encode_test_record_json(test_label, record))
-  }
-  let ok_flag = if failed_count == 0 { "true" } else { "false" }
-  "{\"ok\":${ok_flag},\"diagnostics\":[],\"passed\":${passed_count},\"failed\":${failed_count},\"tests\":[${format.join(encoded_tests, separator: ",")}]}"
-}
-
-internal fn report_test_records(results: List[(String, backend.TestRecord)], is_json: Bool) -> ExitCode
-  uses Console
-{
-  if is_json {
-    Console.print_line(render_test_records_json(results))
-    let has_failure = results.any(fn(entry) {
-      let (_, record) = entry
-      !(record.outcome is Passed)
-    })
-    if has_failure {
-      return ExitCode.failure
-    }
-    return ExitCode.success
-  }
-  if results.is_empty() {
-    Console.print_line("0 tests passed")
-    return ExitCode.success
-  }
-  var passed_count: UInt64 = 0
-  var failed_count: UInt64 = 0
-  for entry in results
-    invariant passed_count <= visited.length()
-    invariant failed_count <= visited.length()
-  {
-    let (test_label, record) = entry
-    let timing = show_test_timing(record)
-    if record.outcome is Passed {
-      passed_count += 1
-      Console.print_line("pass ${test_label} (${timing})")
-    } else {
-      failed_count += 1
-      let outcome_label = backend.show_outcome(record.outcome)
-      Console.print_line("${outcome_label} ${test_label} (${timing})")
-      if record.message is Some(message) && !message.is_empty() {
-        Console.print_line("  ${message}")
-      }
-      if record.output is Some(output) && !output.is_empty() {
-        Console.print_line("  output:")
-        Console.print(String.from_utf8_lossy(output))
-      }
-    }
-    if record.echoed is Some(echoed) && !echoed.is_empty() {
-      Console.print(echoed)
-    }
-  }
-  Console.print_line("${passed_count} passed, ${failed_count} failed")
-  if failed_count == 0 {
-    ExitCode.success
-  } else {
-    ExitCode.failure
-  }
-}
-
 internal fn run_prebuilt_tests_command(
   binary_path: files.Path,
   share: Option[driver_module.Share],
-  is_json: Bool,
+  report_format: test_report.ReportFormat,
 ) -> ExitCode
   uses Console, Handles, Panic, Processes, RunForever, status_line.StatusLine, Tasks
 {
@@ -473,14 +419,17 @@ internal fn run_prebuilt_tests_command(
       return ExitCode.failure
     }
   }
-  report_test_records(results, is_json: is_json)
+  test_report.report_test_records(results, report_format)
 }
 
 internal fn build_tests_command(
   project_root: files.Path,
+  foreign_declarations: foreign_pass.Declarations,
+  is_colored: Bool,
+  is_json: Bool,
   x86_64: x86_64_level.Level,
   time_limit_ms: UInt64,
-  core_definitions: mut program.Program,
+  core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
   mir_table: own mir.MirTable,
   evaluations: own compilation.Evaluations,
@@ -495,6 +444,9 @@ internal fn build_tests_command(
   match with_prepared_lowerer[Unit](
     project_root,
     x86_64,
+    foreign_declarations,
+    is_colored,
+    is_json,
     mut core_definitions,
     mut file_table,
     own mir_table,
@@ -504,7 +456,7 @@ internal fn build_tests_command(
     roots: tests,
     includes_tests: true,
     build_profile,
-    build: fn(lowerer, compiler, definitions, sources) {
+    build: fn(lowerer, compiler, foreign_units, definitions, sources) {
       if output_path.parent() is Some(parent_directory) {
         if files.create_directories(parent_directory) is Err(error) {
           status_line.StatusLine.end_table()
@@ -514,8 +466,9 @@ internal fn build_tests_command(
       }
       match backend.build_tests_binary(
         mut lowerer,
-        fn(site) { compilation.resolve_position(sources, site) },
+        fn(site) { Some(compilation.resolve_position(sources, site)) },
         compiler,
+        foreign_units,
         build_profile,
         time_limit_ms,
         tests,
@@ -542,9 +495,11 @@ internal fn build_tests_command(
 
 internal fn run_tests_command(
   project_root: files.Path,
+  foreign_units: List[foreign_code.ForeignUnit],
+  remaining_foreign: foreign_pass.Declarations,
   x86_64: x86_64_level.Level,
   time_limit_ms: UInt64,
-  core_definitions: mut program.Program,
+  core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
   mir_table: own mir.MirTable,
   evaluations: own compilation.Evaluations,
@@ -552,13 +507,13 @@ internal fn run_tests_command(
   session: workspace.DatabaseSession,
   tests: List[identity.DefinitionId],
   build_profile: profile.Profile,
-  is_json: Bool,
+  report_format: test_report.ReportFormat,
 ) -> ExitCode
   uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, status_line.StatusLine, Tasks
 {
   if tests.is_empty() {
     status_line.StatusLine.end_table()
-    return report_test_records([], is_json)
+    return test_report.report_test_records([], report_format)
   }
   let compiler = match find_c_compiler(project_root, x86_64) {
     Ok(resolved) => own resolved
@@ -580,6 +535,8 @@ internal fn run_tests_command(
     own mir_table,
     own evaluations,
     compiler,
+    foreign_units,
+    remaining_foreign,
     build_profile,
     program_path,
     time_limit_ms,
@@ -590,6 +547,21 @@ internal fn run_tests_command(
     RanTestsInDatabase(records, ..) => {
       status_line.StatusLine.end_table()
       own records
+    }
+    TestForeignRejected(reported) => {
+      status_line.StatusLine.end_table()
+      let rendered = workspace.render_errors(file_table, own reported)
+      let is_colored = match report_format {
+        Json => false
+        Text(is_colored: colored, ..) => colored
+      }
+      diagnostics_module.print_report(
+        sources: rendered.sources,
+        reported: own rendered.diagnostics,
+        is_colored,
+        is_json: report_format is Json,
+      )
+      return ExitCode.failure
     }
     TestBackendFailed(message) => {
       status_line.StatusLine.abandon_stage()
@@ -603,5 +575,5 @@ internal fn run_tests_command(
   for index in 0..records.length() {
     mut labeled.push((core_definitions.show(tests[index]), copy records[index]))
   }
-  report_test_records(labeled, is_json)
+  test_report.report_test_records(labeled, report_format)
 }

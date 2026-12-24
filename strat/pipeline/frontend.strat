@@ -1,13 +1,19 @@
+use core
 use core.identity
-use core.program
 use database
+use declarations.names
 use packages.project
 use pipeline
 use pipeline.frontend_database
-use pipeline.inference as inference_module
-use pipeline.stored_names
 use standard.binary
+use standard.sqlite
 use support.path
+use type_checker
+use type_checker.grants
+use type_checker.inference_diagnostics as inference
+use type_checker.interface_diagnostics as interface
+use type_checker.parsed
+use type_checker.resolve
 use type_checker.visibility
 use workspace
 
@@ -24,95 +30,300 @@ internal fn make_package_graph(all_packages: List[project.Package]) -> visibilit
   package_graph
 }
 
-internal type Checked(prepared: frontend_database.Prepared, stages: frontend_database.CheckedStages)
+fn resolution_errors(
+  prepared: frontend_database.Prepared,
+  failures: List[resolve.ResolveFailure],
+) -> pipeline.Failure
+  uses Panic
+{
+  let sources = prepared.file_table.sources
+  var reports: List[workspace.Reported] = []
+  for id, description in resolve.describe_failures(prepared.declaration_table, failures) {
+    mut reports.push(workspace.render_report(sources, id, description, workspace.Pass.Resolution))
+  }
+  pipeline.Failure.Rejected(
+    errors: workspace.render_errors(sources, own reports),
+    definitions: failures.map(fn(failure) { failure.definition_id }),
+  )
+}
 
-internal fn run_frontend(
+fn check_errors(
+  prepared: frontend_database.Prepared,
+  failures: List[type_checker.CheckFailure],
+) -> pipeline.Failure
+  uses Panic
+{
+  let sources = prepared.file_table.sources
+  var reports: List[workspace.Reported] = []
+  for failure in failures {
+    let id = failure.id
+    match failure.reason {
+      InvalidDeclaration(item) => {
+        let description = interface.describe_interface(prepared.declaration_table, item)
+        mut reports.push(workspace.render_report(sources, id, description, workspace.Pass.Interfaces))
+      }
+      Rejected(items) => {
+        for description in inference.describe_unique(prepared.declaration_table, items) {
+          mut reports.push(workspace.render_report(sources, id, description, workspace.Pass.Inference))
+        }
+      }
+      Blocked(_) => continue
+      MissingInput => return pipeline.Failure.Store(database.corrupt_row_error("Incomplete inputs for ${prepared.declaration_table.show(id)}"))
+    }
+  }
+  pipeline.Failure.Rejected(
+    errors: workspace.render_errors(sources, own reports),
+    definitions: failures.map(fn(failure) { failure.id }),
+  )
+}
+
+type Selection(query: mut sqlite.Query, failure: mut Option[sqlite.Error])
+
+impl capability type_checker.CoreInput for Selection
+  uses RunForever
+{
+  fn read(mut self, key: identity.StableKey) -> Result[Option[core.Definition], Unit]
+    uses RunForever
+  {
+    if self.failure is Some(_) { return Err(Unit) }
+    match database.read_input(mut self.query, key) {
+      Ok(Some(row)) => match workspace.decode_definition(row.definition_id, row.blob) {
+        Ok(definition) => return Ok(Some(own definition))
+        Err(error) => self.failure = Some(own error)
+      }
+      Ok(None) => return Ok(None)
+      Err(error) => self.failure = Some(own error)
+    }
+    Err(Unit)
+  }
+}
+
+fn required_members(
+  prepared: mut frontend_database.Prepared,
+  resolutions: mut resolve.ResolutionTable,
+  query: mut sqlite.Query,
+  pending: Set[identity.StableKey],
+) -> Result[Set[identity.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
+{
+  var owners: Set[identity.DefinitionId] = []
+  var capabilities: Set[identity.DefinitionId.Capability] = []
+  var modules: Set[path.ModulePath] = []
+  var test_modules: Set[path.ModulePath] = []
+  for id in prepared.pending {
+    if !(id is Implementation(_) | Test(_) | TestProvider(_) | Function(_)) { continue }
+    let header = prepared.declaration_table.read_declaration(id).header
+    if id is Function(_) {
+      if header.path is Member(owner: CapabilityImpl(capability, ..), ..) {
+        mut capabilities.insert(identity.DefinitionId.Capability(identity.make_definition_key(capability)))
+        mut modules.insert(copy header.module)
+      }
+      continue
+    }
+    if header.path is CapabilityImpl(capability, ..) {
+      mut modules.insert(copy header.module)
+      mut owners.insert(id)
+      let key = identity.make_definition_key(capability)
+      let target = identity.DefinitionId.Capability(key)
+      if pending.contains(key) {
+        mut owners.insert(target)
+        mut modules.insert(copy capability.module())
+      } else {
+        mut capabilities.insert(target)
+      }
+    } else {
+      mut test_modules.insert(copy header.module)
+    }
+  }
+  var members: Set[identity.DefinitionId] = []
+  for module in test_modules {
+    let file = identity.module_file_id(module, is_test: false)
+    for provider in database.read_test_providers(mut query, file)? {
+      if !pending.contains(provider.stable_key()) { mut members.insert(provider) }
+    }
+  }
+  for capability in capabilities {
+    for operation in database.read_operations(mut query, capability)? {
+      if !pending.contains(operation.stable_key()) { mut members.insert(operation) }
+    }
+  }
+  if !capabilities.is_empty() {
+    mut resolutions.bind_implementation_members(
+      mut prepared.pending, mut prepared.declaration_table, mut prepared.file_table, modules, capabilities, members,
+    )
+  }
+  for module in modules {
+    for id in prepared.declaration_table.list_module_definitions(module) {
+      if pending.contains(id.stable_key()) { continue }
+      if id is Operation(_) | ImplementationMethod(_) {
+        if prepared.declaration_table.read_declaration(id).container is Some(owner) && owners.contains(owner) {
+          mut members.insert(id)
+        }
+      }
+    }
+  }
+  Ok(own members)
+}
+
+fn infer(
+  prepared: mut frontend_database.Prepared,
+  resolutions: mut resolve.ResolutionTable,
+  query: mut sqlite.Query,
+) -> Result[Result[type_checker.CheckedBatch, List[resolve.ResolveFailure]], sqlite.Error]
+  uses Panic, RunForever
+{
+  var inputs = type_checker.Inputs.empty()
+  let pending = Set.from_elements(prepared.pending.map(fn(id) { id.stable_key() }))
+  let members = required_members(mut prepared, mut resolutions, mut query, pending)?
+  var failure: Option[sqlite.Error] = None
+  provide type_checker.CoreInput from Selection(query: mut query, failure: mut failure) {
+    for key in resolutions.input_keys() {
+      if pending.contains(key) || workspace.is_intrinsic(key) { continue }
+      if mut inputs.load(key) is Err(_) { break }
+    }
+    for member in members {
+      if mut inputs.load(member.stable_key()) is Err(_) { break }
+    }
+  }
+  if failure is Some(error) { return Err(copy error) }
+  for member in members {
+    if inputs.program.find(member) is None {
+      return Err(database.corrupt_row_error("Missing member ${member.stable_key().to_string()}"))
+    }
+  }
+  match mut resolutions.bind_inputs(
+    prepared.pending, prepared.declaration_table, prepared.package_graph, inputs.program, inputs.selected,
+  ) {
+    Err(MissingInput(key)) => return Err(database.corrupt_row_error("Missing selected input ${key.to_string()}"))
+    Err(Rejected(errors)) => {
+      mut prepared.declaration_table.name_inputs(inputs.program)
+      return Ok(Err(own errors))
+    }
+    Ok(_) => {}
+  }
+  let checked = provide type_checker.CoreInput from Selection(query: mut query, failure: mut failure) {
+    type_checker.check_batch(
+      prepared.pending, prepared.declaration_table, prepared.file_table, resolutions, mut inputs,
+    )
+  }
+  if own failure is Some(error) { return Err(own error) }
+  let program: Result[core.Program, List[type_checker.CheckFailure]] = match own checked.program {
+    Ok(program) => match grants.check(program, inputs.program, prepared.package_grants, prepared.pending) {
+      Ok(_) => Ok(own program)
+      Err(errors) => Err(own errors)
+    }
+    Err(errors) => Err(own errors)
+  }
+  if program is Err(_) { mut prepared.declaration_table.name_inputs(inputs.program) }
+  Ok(Ok(type_checker.CheckedBatch(own program, selections: own checked.selections)))
+}
+
+fn signature_hash(definition: core.Definition, encoded: List[UInt8]) -> List[UInt8] {
+  let Function(header, kind, generics, parameters, result, effects, contract, body: Written(phase, ..)) = definition else {
+    return workspace.sha256_bytes(encoded)
+  }
+  var encoder = binary.Encoder.new()
+  binary.write_value(header.id, mut encoder)
+  binary.write_value(header.visibility, mut encoder)
+  binary.write_value(header.test_only, mut encoder)
+  binary.write_value(kind, mut encoder)
+  binary.write_value(generics, mut encoder)
+  binary.write_value(parameters, mut encoder)
+  binary.write_value(result, mut encoder)
+  binary.write_value(effects, mut encoder)
+  binary.write_value(contract, mut encoder)
+  binary.write_value(phase, mut encoder)
+  workspace.sha256_bytes(own encoder.finish())
+}
+
+fn publish(
+  store: mut database.Store,
+  prepared: frontend_database.Prepared,
+  program: core.Program,
+  selections: Map[identity.DefinitionId, type_checker.Selections],
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  var writes: List[database.CoreWrite] = List.with_capacity(prepared.pending.length())
+  for id in prepared.pending {
+    let Some(definition) = program.find(id) else {
+      return Err(database.corrupt_row_error("No checked definition for ${id.stable_key().to_string()}"))
+    }
+    let module, _ = definition.source()
+    let selected = selections[id]
+    let encoded = binary.encode(definition)
+    let interface_hash = signature_hash(definition, encoded)
+    mut writes.push(database.CoreWrite(
+      package_id: prepared.session.package_ids[module.package], definition_id: id,
+      definition: own encoded, own interface_hash,
+      container: match definition {
+        Operation(owner, ..) => Some(owner)
+        ImplementationMethod(owner, ..) => Some(owner)
+        _ => None
+      },
+      signature_inputs: copy selected.signature, contract_inputs: copy selected.contract, references: copy selected.body,
+    ))
+  }
+  mut store.write_core(writes)
+}
+
+public type Analysis(
+  symbol_table: resolve.SymbolTable,
+  package_graph: visibility.PackageGraph,
+  file_table: parsed.Files,
+  declaration_table: names.DeclarationTable,
+  resolutions: resolve.ResolutionTable,
+  definitions: core.Program,
+  session: workspace.DatabaseSession,
+)
+
+public fn analyze(
   all_packages: List[project.Package],
   target_packages: List[path.Package],
   store: mut database.Store,
   database_context: pipeline.DatabaseContext,
   report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> Result[Checked, pipeline.Failure]
+) -> Result[Analysis, pipeline.Failure]
   uses Panic, RunForever, generic Granted
 {
-  var prefetched: Map[identity.DefinitionId, database.StageBlob] = [:]
   var prepared = frontend_database.prepare_and_sync_frontend(
-    all_packages,
-    target_packages,
-    mut store,
-    mut prefetched,
-    database_context,
-    report_progress,
+    all_packages, target_packages, mut store, database_context, report_progress,
   )?
-  var ready = frontend_database.run_resolve_and_interfaces_in_database(
-    prepared.pending,
-    mut store,
-    mut prefetched,
-    prepared.session,
-    mut prepared.symbol_table,
-    prepared.package_graph,
-    mut prepared.file_table,
-    mut prepared.declaration_table,
-    prepared.package_grants,
-    report_progress,
-  )?
-  var stages = own ready.stages
-  let inputs = own ready.inputs
-  var writes: List[database.CoreWrite] = []
+  var resolutions = resolve.ResolutionTable.empty()
+  var definitions = core.Program.empty()
   if !prepared.pending.is_empty() {
-    inference_module.check_bodies(
-      mut store, mut prefetched, prepared.session, mut ready.interfaces, mut stages.checked,
-      ready.grants,
-      prepared.package_graph,
-      prepared.file_table,
-      mut prepared.declaration_table,
-      stages.resolutions,
-      mut stages.definitions,
-      prepared.pending,
-      report_progress,
-    )?
-    report_progress(workspace.Progress.Activity(text: "encoding core"))
-    for input in own inputs {
-      let id = input.definition_id
-      let Some(definition) = stages.definitions.find_definition(id) else {
-        return Err(pipeline.Failure.Store(database.corrupt_row_error("Missing Core for ${id.to_string()}")))
-      }
-      var references = frontend_database.body_dependencies(stages.definitions, definition)
-      let Some(package_id) = prepared.session.find_declaration_package_id(stages.definitions, id) else {
-        return Err(pipeline.Failure.Store(database.corrupt_row_error("Missing package for inferred definition ${id.to_string()}")))
-      }
-      let resolution = stages.resolutions.read(id)
-      for dependency in resolution.body_dependencies {
-        if prepared.declaration_table.has_definition(dependency) { mut references.insert(dependency) }
-      }
-      if stages.checked.get(id) is Some(monitor_dependencies) {
-        for dependency in monitor_dependencies {
-          mut references.insert(dependency)
-        }
-      }
-      mut references.remove(id)
-      var signature_inputs = own input.dependencies
-      if definition is Type(..) {
-        for reference in references { mut signature_inputs.insert(reference) }
-      }
-      mut writes.push(database.CoreWrite(
-        package_id, definition_id: id,
-        definition: binary.encode(definition),
-        interface_hash: own input.interface_hash,
-        own signature_inputs,
-        names: stored_names.write_names(id, definition, mentioned: references),
-      ))
+    if resolve.resolve_into(
+      mut resolutions, prepared.symbol_table, prepared.package_graph, prepared.file_table, prepared.declaration_table,
+      prepared.pending, fn(activity, completed, total) {
+        report_progress(workspace.Progress.Step(activity: copy activity, completed, total, stored: None))
+      },
+    ) is Err(errors) { return Err(resolution_errors(prepared, errors)) }
+    report_progress(workspace.Progress.Step(
+      activity: "checking definitions", completed: 0, total: prepared.pending.length(), stored: None,
+    ))
+    let packages = copy prepared.session.active_package_ids
+    let checked = match mut store.infer(packages, fn(query) modifies resolutions, prepared {
+      infer(mut prepared, mut resolutions, mut query)
+    }) {
+      Err(error) => return Err(pipeline.Failure.Store(own error))
+      Ok(Err(errors)) => return Err(resolution_errors(prepared, errors))
+      Ok(Ok(batch)) => own batch
     }
-  } else {
-    report_progress(workspace.Progress.Step(activity: "checking bodies", completed: 0, total: 0, stored: None))
+    definitions = match own checked.program {
+      Err(errors) => return Err(check_errors(prepared, errors))
+      Ok(program) => own program
+    }
+    report_progress(workspace.Progress.Step(
+      activity: "checking definitions", completed: prepared.pending.length(), total: prepared.pending.length(), stored: None,
+    ))
+    report_progress(workspace.Progress.Activity(text: "storing Core"))
+    publish(mut store, prepared, definitions, checked.selections)
+      .map_error(fn(error) { pipeline.Failure.Store(own error) })?
   }
   report_progress(workspace.Progress.StageEnded)
-  if !writes.is_empty() {
-    report_progress(workspace.Progress.Activity(text: "storing core"))
-    if mut store.write_core(writes) is Err(error) {
-      return Err(pipeline.Failure.Store(own error))
-    }
-    report_progress(workspace.Progress.StageEnded)
-  }
-  Ok(Checked(own prepared, own stages))
+  Ok(Analysis(
+    symbol_table: own prepared.symbol_table, package_graph: own prepared.package_graph,
+    file_table: own prepared.file_table, declaration_table: own prepared.declaration_table,
+    own resolutions, own definitions, session: own prepared.session,
+  ))
 }

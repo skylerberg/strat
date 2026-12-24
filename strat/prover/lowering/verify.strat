@@ -1,8 +1,9 @@
 use core
-use core.core_walk
 use core.identity
 use core.types
+use core.walk
 use mir.mir
+use operations
 use prover
 use prover.call_edges
 use prover.encoding
@@ -10,20 +11,23 @@ use prover.ir
 use prover.logic
 use prover.lowering
 use prover.lowering.analysis
+use prover.lowering.comparison as comparison_module
 use prover.lowering.contracts as contracts_module
 use prover.lowering.costs as costs_module
 use prover.lowering.formula as formula_module
 use prover.lowering.invariants as invariants_module
-use prover.lowering.lower
 use prover.lowering.path as path_module
 use prover.lowering.places as places_module
 use prover.lowering.scalar as scalar_module
+use prover.lowering.sizes
 use prover.lowering.spec
 use prover.lowering.store as store_module
 use prover.lowering.symbols as symbols_module
 use prover.lowering.terms
+use prover.lowering.uniform_costs
 use prover.lowering.verify_calls
 use prover.lowering.verify_loops
+use prover.quantification
 use prover.size_change
 use prover.verification
 use standard.math
@@ -38,13 +42,20 @@ fn BodySpec.writes_for(self, task: mir.Task, statement: core.Statement) -> List[
   if self.tables.effects.writes.get(task) is Some(writes) {
     return copy writes
   }
-  call_edges.list_written_locals(statement, reach: core_walk.Reach.Everything).map(fn(local) {
+  call_edges.list_written_locals(statement, reach: walk.Reach.Everything).map(fn(local) {
     places_module.WriteFootprint(local: copy local, projections: [], is_elements: false)
   })
 }
 
+internal type InheritedContract(
+  scope: analysis.TypeScope,
+  contract: quantification.Inputs,
+  locals: List[core.LocalId],
+  entry: store_module.Valuation,
+)
+
 internal type InheritedReturn(
-  parent: view lower.InheritedContract,
+  parent: view InheritedContract,
   postconditions: List[core.Expression],
   costs: List[core.Cost],
 )
@@ -54,7 +65,7 @@ internal type ReturnTarget =
   | FunctionReturn(
     postconditions: List[core.Expression],
     costs: List[core.Cost],
-    mut_params: List[core.Local],
+    mut_params: List[core.LocalId],
     entry_ledger: store_module.CostLedger,
     entry_potential: logic.Term,
     inherited: Option[InheritedReturn],
@@ -68,15 +79,15 @@ internal type ReturnTarget =
   )
 
 internal fn has_amortized_bound(costs: List[core.Cost], inherited: Option[InheritedReturn]) -> Bool {
-  costs.any(fn(cost) { cost.is_amortized })
-    || (inherited is Some(parent) && parent.costs.any(fn(cost) { cost.is_amortized }))
+  costs.any(fn(cost) { cost.amortized })
+    || (inherited is Some(parent) && parent.costs.any(fn(cost) { cost.amortized }))
 }
 
 internal fn ReturnTarget.is_amortized(self) -> Bool {
   match self {
     FunctionReturn(costs, inherited, ..) => has_amortized_bound(costs, inherited)
-    LambdaReturn(function_type, promise, ..) => function_type.costs.any(fn(cost) { cost.is_amortized })
-      || (promise is Some(contract) && contract.costs.expressions.any(fn(cost) { cost.is_amortized }))
+    LambdaReturn(function_type, promise, ..) => function_type.costs.any(fn(cost) { cost.amortized })
+      || (promise is Some(contract) && contract.costs.expressions.any(fn(cost) { cost.amortized }))
     NoReturn => false
   }
 }
@@ -88,34 +99,21 @@ internal fn ReturnTarget.return_costs(self) -> List[core.Cost] {
   }
 }
 
-fn ReturnTarget.mut_params(self) -> List[core.Local] {
+fn ReturnTarget.mut_params(self) -> List[core.LocalId] {
   match self {
     FunctionReturn(mut_params, ..) => copy mut_params
     NoReturn | LambdaReturn(..) => []
   }
 }
 
-internal type SizeValue(variable: size_change.ValueSize, term: logic.Term)
-
-internal type RecursionSpec(
-  home: identity.DefinitionId,
-  entry_sizes: List[SizeValue],
-)
-
-internal fn RecursionSpec.without_sizes(home: identity.DefinitionId) -> RecursionSpec
-  cost time O(1)
-{
-  RecursionSpec(home, entry_sizes: [])
-}
-
 internal type BodyTables(
-  callbacks: Map[core.Local, contracts_module.BoundCallback],
+  callbacks: Map[core.LocalId, contracts_module.BoundCallback],
   effects: view places_module.BodyEffects,
-  disjoint_pairs: view List[core.DisjointPair],
+  disjoint_pairs: view List[mir.DisjointPair],
 )
 
 internal type ActiveProvider(
-  capability: identity.DefinitionId,
+  capability: identity.DefinitionId.Capability,
   impl_uses: types.CapabilitySet,
 )
 
@@ -133,7 +131,7 @@ internal type BodySpec(
   scope: view analysis.TypeScope,
   entry: view store_module.Valuation,
   returns: view ReturnTarget,
-  recursion: view RecursionSpec,
+  recursion: view sizes.RecursionSpec,
   tables: view BodyTables,
   providers: view List[ActiveProvider],
   erasure: Erasure,
@@ -144,7 +142,7 @@ internal fn BodySpec.create(
   scope: analysis.TypeScope,
   entry: store_module.Valuation,
   returns: ReturnTarget,
-  recursion: RecursionSpec,
+  recursion: sizes.RecursionSpec,
   tables: BodyTables,
 ) -> BodySpec
   views scope, entry, returns, recursion, tables
@@ -181,7 +179,7 @@ fn BodySpec.with_no_return(self) -> BodySpec
 }
 
 internal type PreservedLocal(
-  local: core.Local,
+  local: core.LocalId,
   valid_on_entry: logic.Term,
 )
 
@@ -196,8 +194,8 @@ internal type ActiveLoop(
   costs: List[core.Cost],
   entry_ledger: store_module.CostLedger,
   entry_potential: logic.Term,
-  changed_locals: List[core.Local],
-  amortized_locals: List[core.Local],
+  changed_locals: List[core.LocalId],
+  amortized_locals: List[core.LocalId],
   preserved_locals: List[PreservedLocal],
   body_depth: store_module.ScopeDepth,
   step: LoopStep,
@@ -206,8 +204,8 @@ internal type ActiveLoop(
 internal fn tracked_amortized_locals(
   body_spec: BodySpec,
   active_loop: Option[ActiveLoop],
-) -> List[core.Local] {
-  var tracked: List[core.Local] = []
+) -> List[core.LocalId] {
+  var tracked: List[core.LocalId] = []
   if body_spec.returns.is_amortized() {
     match body_spec.returns {
       FunctionReturn(mut_params, ..) => tracked = copy mut_params
@@ -242,23 +240,36 @@ internal fn spec_env(body_spec: BodySpec, current: store_module.Valuation) -> sp
   spec.SpecEnv(scope: body_spec.scope, entry: body_spec.entry, current)
 }
 
+internal fn match_pattern_on_path(symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel, body_spec: BodySpec, scrutinee: encoding.TypedTerm, pattern: core.Pattern) -> places_module.BoundPattern
+  uses Panic, RunForever
+{
+  let Some(valuation) = path.view_valuation() else { return places_module.BoundPattern(input: copy scrutinee, locals: [:], bindings: []) }
+  var builder = formula_module.FormulaBuilder.create()
+  let (condition, bound_locals, bindings) = spec.match_pattern(mut symbols, mut builder, model, env: spec_env(body_spec, valuation), scrutinee: scrutinee, pattern: pattern)
+  let cond_term = builder.finish(condition).emit(mut symbols, mut path)
+  mut path.assume_condition(symbols.arena, cond_term)
+  mut path.bind_all(bound_locals)
+  bindings.note_valid(mut symbols, mut path, model, body_spec.scope, premise: logic.true_term())
+  bindings
+}
+
 fn emit_scalar_check(
-  path: mut path_module.Path, scope: analysis.TypeScope, allowed: symbols_module.AllowedCapabilities, origin: core.Origin,
+  path: mut path_module.Path, scope: analysis.TypeScope, allowed: analysis.AllowedCapabilities, origin: core.Origin,
   obligation: own verification.Obligation, goal: logic.Term,
 ) {
-  mut path.assert_check(allowed, check: ir.Check(location: symbols_module.locate(scope.source, origin), obligation: own obligation, goal, kind: ir.CheckKind.Refutable))
+  mut path.assert_check(allowed, check: ir.Check(location: verification.locate(scope.source, origin), obligation: own obligation, goal, kind: ir.CheckKind.Refutable))
 }
 
 internal fn verify_scalar_intrinsic(
-  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, scope: analysis.TypeScope, allowed: symbols_module.AllowedCapabilities,
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, scope: analysis.TypeScope, allowed: analysis.AllowedCapabilities,
   origin: core.Origin, application: scalar_module.ScalarApplication,
 ) -> logic.Term
   uses Panic
 {
   let operand_type = application.operand_type
   let resolved_result = application.result_type
-  let quoted = symbols_module.quote(scope.source, origin)
-  if operand_type is GenericParameter(_) || resolved_result is GenericParameter(_) {
+  let quoted = verification.quote(scope.source, origin)
+  if operand_type is Parameter(_) || resolved_result is Parameter(_) {
     Panic.crash("`intrinsic.${intrinsic.show_operation(intrinsic.Operation.Scalar(scalar: application.expression.operation()))}` has no encoding at a type parameter")
   }
   let result_term = application.evaluate(mut symbols)
@@ -314,7 +325,7 @@ internal fn verify_scalar_intrinsic(
           obligation: verification.Obligation.Panic(check: verification.PanicCheck.OutOfRange(at: quoted, type_value: copy resolved_result)),
           goal: fits,
         )
-      } else if !is_float && types.is_builtin(language.BuiltinType.Character, resolved_result) {
+      } else if !is_float && resolved_result is Primitive(Character) {
         let in_range = encoding.make_in_range(mut symbols.arena, resolved_result, term: operand.term)
         emit_scalar_check(mut path, scope, allowed, origin, obligation: verification.Obligation.NotAScalarValue(at: quoted), goal: in_range)
       }
@@ -347,56 +358,10 @@ internal fn verify_scalar_intrinsic(
   result_term
 }
 
-fn collect_hole_commands(commands: List[ir.Command], out: mut List[ir.Command])
-{
-  for command in commands {
-    match command {
-      RecordHole(_) => mut out.push(copy command)
-      Branch(then_branch, else_branch, ..) => {
-        collect_hole_commands(then_branch, mut out)
-        collect_hole_commands(else_branch, mut out)
-      }
-      Scope(body) | CatchBreak(body) => collect_hole_commands(body, mut out)
-      Project(..) | Assume(_) | Define(..) | Assert(_) | Compare(..) | Break | Stop => {}
-    }
-  }
-}
-
-internal fn make_hole_task(commands: List[ir.Command]) -> Option[ir.Task]
-{
-  var hole_commands: List[ir.Command] = []
-  collect_hole_commands(commands, mut hole_commands)
-  if hole_commands.is_empty() {
-    return None
-  }
-  Some(
-    ir.Task(
-      builtins: [],
-      commands: own hole_commands,
-    ),
-  )
-}
-
-internal fn commands_have_outcome(commands: List[ir.Command], include_holes: Bool) -> Bool
-{
-  for command in commands {
-    match command {
-      Project(..) | Assert(_) | Compare(..) => return true
-      RecordHole(_) => if include_holes { return true }
-      Branch(then_branch, else_branch, ..) =>
-        if commands_have_outcome(then_branch, include_holes) || commands_have_outcome(else_branch, include_holes) {
-          return true
-        }
-      Scope(body) | CatchBreak(body) => if commands_have_outcome(body, include_holes) { return true }
-      Assume(_) | Define(..) | Break | Stop => {}
-    }
-  }
-  false
-}
-
 internal fn append_checked_commands(target: mut path_module.Path, commands: List[ir.Command])
+  ensures target.is_live() == old(target.is_live())
 {
-  if !target.is_live() || !commands_have_outcome(commands, include_holes: true) {
+  if !target.is_live() || !ir.commands_have_outcome(commands, include_holes: true) {
     return
   }
   mut target.commands.push(ir.Command.Scope(body: copy commands))
@@ -411,7 +376,7 @@ fn run_spec_expr_checks(
   var scratch_lexical = store_module.LexicalScope.empty()
   let _ = verify_expr(
     mut symbols, mut scratch_path, mut scratch_lexical, model,
-    allowed: symbols_module.AllowedCapabilities.none(), body_spec: body_spec.with_no_return().as_erased(), active_loop: None, expr: expression,
+    allowed: analysis.AllowedCapabilities.none(), body_spec: body_spec.with_no_return().as_erased(), active_loop: None, expr: expression,
   )
 }
 
@@ -422,18 +387,18 @@ internal fn verify_spec_expr_checks(
   uses Panic, RunForever
 {
   match expression.kind {
-    Integer(_) | Float(_) | Boolean(_) | Literal(_) | MemberCount(_) | Member(..) | TypeName(_) | Specification(Result | Visited) => return
+    Integer(_) | Float(_) | Boolean(_) | Literal(_) | MemberCount(_) | Member(..) | TypeName(_) | FieldCount(_) | Specification(Result | Visited) => return
     Specification(term) if term is Final(_) | Identical(..) | Apply(..) => {
-      verify_spec_operands(mut symbols, mut path, model, symbols_module.AllowedCapabilities.none(), body_spec.with_no_return().as_erased(), term)
+      verify_spec_operands(mut symbols, mut path, model, analysis.AllowedCapabilities.none(), body_spec.with_no_return().as_erased(), term)
       return
     }
     _ => {}
   }
   let Some(forked_scratch) = path.fork_branch() else { return }
   var scratch_path = own forked_scratch
-  if expression.kind is Quantified(binder, body, ..) {
+  if expression.kind is Specification(Quantified(binder, body, ..)) {
     verify_quantifier_checks(
-      mut symbols, mut scratch_path, model, symbols_module.AllowedCapabilities.none(),
+      mut symbols, mut scratch_path, model, analysis.AllowedCapabilities.none(),
       body_spec.with_no_return().as_erased(), binder, body, assertion_goal: None,
     )
   } else {
@@ -442,13 +407,11 @@ internal fn verify_spec_expr_checks(
   append_checked_commands(target: mut path, commands: scratch_path.commands)
 }
 
-fn return_mut_param_moment(local: core.Local) -> verification.InvariantMoment {
-  match local {
-    SelfLocal => verification.InvariantMoment.SelfAtReturn
-    _ => match local.name() {
-      Some(name) => verification.InvariantMoment.MutParameterAtReturn(own name)
-      None => verification.InvariantMoment.WhenBorrowEnds
-    }
+fn return_mut_param_moment(model: lowering.ProgramModel, scope: analysis.TypeScope, local: core.LocalId) -> verification.InvariantMoment {
+  match places_module.describe_open_var(model, scope, local) {
+    SelfValue => verification.InvariantMoment.SelfAtReturn
+    Named(name) => verification.InvariantMoment.MutParameterAtReturn(copy name)
+    Temporary => verification.InvariantMoment.WhenBorrowEnds
   }
 }
 
@@ -466,22 +429,23 @@ fn verify_spec_expr_with_result(
 }
 
 fn definition_owner(model: lowering.ProgramModel, source: identity.DefinitionId) -> identity.DefinitionId {
-  match model.core_definitions.find_method_owner(source) {
-    Some(owner) => owner
-    None => source
+  match model.core_definitions.find(source) {
+    Some(Operation(owner, ..)) => owner
+    Some(ImplementationMethod(owner, ..)) => owner
+    _ => source
   }
 }
 
 internal fn inherited_valuation(
   valuation: store_module.Valuation,
   inherited_parameters: List[core.Parameter],
-  body_parameters: List[core.Local],
+  body_parameters: List[core.LocalId],
 ) -> store_module.Valuation {
   let offset = contracts_module.contract_parameter_alignment_offset(inherited_parameters, body_parameters.length())
   var inherited = store_module.Valuation.empty()
   for index, parameter in inherited_parameters.enumerate() {
     if body_parameters.get(index + offset) is Some(local) && valuation.read_local(local) is Some(bound) {
-      mut inherited.bind_local(parameter.local, value_type: bound.value_type, term: bound.term)
+      mut inherited.bind_local(parameter.binding.id, value_type: bound.value_type, term: bound.term)
     }
   }
   inherited
@@ -489,7 +453,7 @@ internal fn inherited_valuation(
 
 fn check_postconditions(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities, body_spec: BodySpec,
+  model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities, body_spec: BodySpec,
   env: spec.SpecEnv, postconditions: List[core.Expression], return_value: Option[encoding.TypedTerm],
   inherited_site: Option[verification.Location],
 )
@@ -516,12 +480,12 @@ fn check_postconditions(
       }
       None => {
         mut scratch.set_result(copy return_value)
-        symbols_module.locate(source, postcondition.origin)
+        verification.locate(source, postcondition.origin)
       }
     }
     run_spec_expr_checks(mut symbols, mut scratch, model, body_spec, expression: postcondition)
     let goal = spec.denote_spec_expr(mut symbols, model, env, expression: postcondition).emit(mut symbols, mut scratch)
-    let clause = symbols_module.quote(source, postcondition.origin)
+    let clause = verification.quote(source, postcondition.origin)
     mut scratch.assert_check(allowed, ir.Check(
       location, obligation: verification.Obligation.Postcondition(clause, promiser), goal, kind: ir.CheckKind.Refutable,
     ))
@@ -532,7 +496,7 @@ fn check_postconditions(
 
 internal fn check_return_obligations(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, return_value: Option[encoding.TypedTerm], return_origin: core.Origin,
   active_loop: Option[ActiveLoop],
 )
@@ -550,7 +514,7 @@ internal fn check_return_obligations(
     if bound_opt is Some(bound) {
       places_module.check_valid(
         mut symbols, mut path, model, scope: body_spec.scope, allowed: allowed,
-        origin: return_origin, value_type: bound.value_type, term: bound.term, moment: return_mut_param_moment(mut_param),
+        origin: return_origin, value_type: bound.value_type, term: bound.term, moment: return_mut_param_moment(model, body_spec.scope, mut_param),
       )
     }
   }
@@ -581,12 +545,12 @@ internal fn check_return_obligations(
               mut symbols, mut path, model, scope: body_spec.scope,
               value_type: bound.value_type, term: bound.term,
             )
-            costs_module.charge_potential_delta(mut symbols, mut path, before: logic.zero_term(), after: ret_pot, force_charge: false)
+            costs_module.charge_potential_delta(mut symbols, mut path, model, scope: body_spec.scope, before: logic.zero_term(), after: ret_pot, force_charge: false)
           }
         }
       }
       for cost in costs {
-        verify_spec_expr_with_result(mut symbols, mut path, model, body_spec, return_value, expression: cost.bound.expression())
+        verify_spec_expr_with_result(mut symbols, mut path, model, body_spec, return_value, expression: quantification.limit(cost.bound))
       }
       var potential_after = costs_module.sum_valuation_potential(mut symbols, mut path, model, scope: body_spec.scope, valuation: post_valuation, locals: mut_params)
       if return_value is Some(returned) && is_amortized_return {
@@ -613,15 +577,25 @@ internal fn check_return_obligations(
         }
       }
       check_postconditions(mut symbols, mut path, model, allowed, body_spec, post_env, postconditions, return_value, inherited_site: None)
-      if return_value is Some(returned) {
+      if return_value is Some(returned) && returned.value_type is Function(actual)
+        && quantification.lookup(model.core_definitions, body_spec.scope.source) is Some(contract)
+        && quantification.lookup(model.core_definitions, body_spec.scope.source) is Some(signature)
+        && contracts_module.callback_spec(signature.result_type(), contract.contract.returned_callback) is Some(callback)
+        && types.substitute_erased(body_spec.scope.substitution, signature.result_type()) is Function(promised)
+      {
+        let bound = callback.bind(body_spec.scope, body_spec.entry)
+        verify_calls.check_callback_uses(
+          mut symbols, mut path, model, body_spec.scope, returned, actual, promised.effects.uses, Some(own bound),
+          call_location: verification.locate(body_spec.scope.source, return_origin),
+        )
       }
       if inherited is Some(clauses) && !clauses.postconditions.is_empty() && inherited_return is Some(current) {
         let parent = clauses.parent
-        var callbacks: Map[core.Local, contracts_module.BoundCallback] = Map.with_capacity(body_spec.tables.callbacks.length())
+        var callbacks: Map[core.LocalId, contracts_module.BoundCallback] = Map.with_capacity(body_spec.tables.callbacks.length())
         let offset = contracts_module.contract_parameter_alignment_offset(parent.contract.parameters, parent.locals.length())
         for index, parameter in parent.contract.parameters.enumerate() {
           if parent.locals.get(index + offset) is Some(local) && body_spec.tables.callbacks.get(local) is Some(callback) {
-            mut callbacks.insert(copy parameter.local, value: copy callback)
+            mut callbacks.insert(copy parameter.binding.id, value: copy callback)
           }
         }
         let tables = (copy body_spec.tables) with (callbacks: own callbacks)
@@ -631,7 +605,7 @@ internal fn check_return_obligations(
         )
         check_postconditions(
           mut symbols, mut path, model, allowed, inherited_spec, spec_env(inherited_spec, current),
-          clauses.postconditions, return_value, inherited_site: Some(symbols_module.locate(body_spec.scope.source, return_origin)),
+          clauses.postconditions, return_value, inherited_site: Some(verification.locate(body_spec.scope.source, return_origin)),
         )
       }
     }
@@ -651,7 +625,7 @@ internal fn check_return_obligations(
         if !argument.bindings.is_empty() {
           let binding = argument.bindings[0]
           let moment = if binding.path.steps.is_empty() {
-            return_mut_param_moment(binding.local)
+            return_mut_param_moment(model, body_spec.scope, binding.local)
           } else {
             verification.InvariantMoment.WhenBorrowEnds
           }
@@ -678,11 +652,11 @@ internal fn check_return_obligations(
           let goal = spec.denote_spec_expr(mut symbols, model, env: cb_post_env, expression: post).emit(
             mut symbols, mut path,
           )
-          let clause = symbols_module.quote(contract.scope.source, post.origin)
+          let clause = verification.quote(contract.scope.source, post.origin)
           mut path.assert_check(
             allowed,
             check: ir.Check(
-              location: symbols_module.locate(body_spec.scope.source, return_origin),
+              location: verification.locate(body_spec.scope.source, return_origin),
               obligation: verification.Obligation.LambdaPromise(promise: clause),
               goal,
               kind: ir.CheckKind.Refutable,
@@ -703,7 +677,7 @@ internal fn check_return_obligations(
       }
       let change = if body_spec.returns.is_amortized() {
         actual.potential_change(
-          mut symbols, mut path, model, body_spec.scope, function_type.parameters, function_type.return_type,
+          mut symbols, mut path, model, body_spec.scope, function_type.parameters, function_type.result,
           call: None, amortized: true,
         )
       } else { logic.zero_term() }
@@ -711,14 +685,20 @@ internal fn check_return_obligations(
         let env = bound.costs.at_return(actual)
         costs_module.check_cost_clauses(
           mut symbols, mut path, model, allowed, env.env(), bound.costs.expressions,
-          kind: costs_module.CostCheckKind.CallbackCost(location: symbols_module.locate(body_spec.scope.source, return_origin)),
+          kind: costs_module.CostCheckKind.CallbackCost(location: verification.locate(body_spec.scope.source, return_origin)),
           entry_ledger: store_module.CostLedger.empty(),
           potential_before: logic.zero_term(), potential_after: change,
         )
       }
+      let promised_costs: List[core.Cost] = match promise {
+        Some(bound) => copy bound.costs.expressions
+        None => []
+      }
       costs_module.check_function_type_costs(
+        model.core_definitions,
         mut symbols, path: mut path, allowed: allowed,
-        source: body_spec.scope.source, origin: return_origin, function_type: function_type, potential_change: change,
+        source: body_spec.scope.source, origin: return_origin, function_type: function_type,
+        promised_costs, potential_change: change,
       )
       if transition is Some(summary) {
         for equality in summary.equalities(mut symbols.arena, actual) {
@@ -732,7 +712,7 @@ internal fn check_return_obligations(
 
 internal fn verify_body_block(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, block: core.Block, end_origin: core.Origin,
 )
   uses Panic, RunForever
@@ -749,7 +729,7 @@ internal type MatchedBindings =
 
 internal fn open_bindings(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, lexical: mut store_module.LexicalScope,
-  model: lowering.ProgramModel, scope: analysis.TypeScope, bindings: List[MatchedBindings], tracked: List[core.Local],
+  model: lowering.ProgramModel, scope: analysis.TypeScope, bindings: List[MatchedBindings], tracked: List[core.LocalId],
 )
   uses Panic, RunForever
 {
@@ -758,7 +738,7 @@ internal fn open_bindings(
       Active(opened) => mut lexical.bindings.append_items(opened)
       Pattern(pattern, target, origin) => {
         pattern.note_valid(mut symbols, mut path, model, scope, premise: logic.true_term())
-        pattern.open(mut symbols, mut path, mut lexical, model, scope, target, origin, tracked, binding: store_module.OpenBinding.LocalVar)
+        pattern.open(mut symbols, mut path, mut lexical, model, scope, target, origin, tracked)
       }
     }
   }
@@ -817,39 +797,12 @@ fn join_typed_branches(
   }
 }
 
-type ReturnFinder(include_loop_exits: Bool, has_exit: Bool)
-
-fn ReturnFinder.visit(mut self, node: core_walk.Part) {
-  match node {
-    Expression(expression) => {
-      if expression.kind is Return(_)
-        || (self.include_loop_exits && expression.kind is Break | Continue)
-      {
-        self.has_exit = true
-      }
-    }
-    _ => {}
-  }
-}
-
-internal fn block_may_return(block: core.Block) -> Bool {
-  var finder = ReturnFinder(include_loop_exits: false, has_exit: false)
-  core_walk.walk_block(core_walk.Reach.Run, fn(node) modifies finder { mut finder.visit(node) }, block)
-  finder.has_exit
-}
-
-fn statement_may_exit(statement: core.Statement) -> Bool {
-  var finder = ReturnFinder(include_loop_exits: true, has_exit: false)
-  core_walk.walk_statement(core_walk.Reach.Run, fn(node) modifies finder { mut finder.visit(node) }, statement)
-  finder.has_exit
-}
-
 internal type PotentialSpend(may_allocate: Bool, may_spend_any: Bool)
 
-fn PotentialSpend.visit(mut self, node: core_walk.Part) {
+fn PotentialSpend.visit(mut self, node: walk.Part) {
   match node {
     Statement(statement) => {
-      if statement.kind is While(..) | For(..) | Concurrent(..) {
+      if statement.kind is While(..) | For(..) | ForFields(..) | ForVariants(..) | Concurrent(..) {
         self.may_allocate = true
         self.may_spend_any = true
       }
@@ -860,7 +813,7 @@ fn PotentialSpend.visit(mut self, node: core_walk.Part) {
           self.may_allocate = true
           self.may_spend_any = true
         }
-        CheckedConstruct(..) | CheckedRefine(..) | ForMembers(..) => {
+        CheckedConstruct(..) | ThreeWayCompare(..) | Encode(..) | Hash(..) => {
           self.may_allocate = true
           self.may_spend_any = true
         }
@@ -874,13 +827,13 @@ fn PotentialSpend.visit(mut self, node: core_walk.Part) {
 
 internal fn PotentialSpend.of_block(block: core.Block) -> PotentialSpend {
   var spend = PotentialSpend(may_allocate: false, may_spend_any: false)
-  core_walk.walk_block(core_walk.Reach.Run, fn(node) modifies spend { mut spend.visit(node) }, block)
+  walk.walk_block(walk.Reach.Run, fn(node) modifies spend { mut spend.visit(node) }, block)
   spend
 }
 
 fn PotentialSpend.of_statement(statement: core.Statement) -> PotentialSpend {
   var spend = PotentialSpend(may_allocate: false, may_spend_any: false)
-  core_walk.walk_statement(core_walk.Reach.Run, fn(node) modifies spend { mut spend.visit(node) }, statement)
+  walk.walk_statement(walk.Reach.Run, fn(node) modifies spend { mut spend.visit(node) }, statement)
   spend
 }
 
@@ -888,16 +841,16 @@ internal fn PotentialSpend.charge_unbounded(self, symbols: mut symbols_module.Sy
   uses Panic
 {
   if self.may_allocate {
-    costs_module.charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.Allocations), amount: None)
-    costs_module.charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.AllocatedBytes), amount: None)
+    costs_module.charge_resource(mut symbols, mut path, resource: store_module.Charge.Metric(metric: language.Metric.Allocations), amount: None)
+    costs_module.charge_resource(mut symbols, mut path, resource: store_module.Charge.Metric(metric: language.Metric.AllocatedBytes), amount: None)
   }
   if self.may_spend_any {
-    costs_module.charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.Time), amount: None)
+    costs_module.charge_resource(mut symbols, mut path, resource: store_module.Charge.Metric(metric: language.Metric.Time), amount: None)
     for cost_clause in body_spec.returns.return_costs() {
       let already_charged = cost_clause.resource is Metric(metric: Time)
         || (self.may_allocate && cost_clause.resource is Metric(metric: Allocations | AllocatedBytes))
       if !already_charged {
-        costs_module.charge_resource(mut symbols, mut path, resource: cost_clause.resource, amount: None)
+        costs_module.charge_resource(mut symbols, mut path, resource: store_module.charge_key(cost_clause.resource), amount: None)
       }
     }
   }
@@ -905,7 +858,7 @@ internal fn PotentialSpend.charge_unbounded(self, symbols: mut symbols_module.Sy
 
 fn charge_sibling_spend(
   symbols: mut symbols_module.SymbolTable, target_path: mut path_module.Path, body_spec: BodySpec,
-  sibling_dry_costs: List[Option[Map[core.Resource, costs_module.UniformCost]]], branches: List[core.Statement], self_index: UInt64,
+  sibling_dry_costs: List[Option[Map[store_module.Charge, costs_module.UniformCost]]], branches: List[core.Statement], self_index: UInt64,
 )
   uses Panic
 {
@@ -928,16 +881,16 @@ internal fn check_concurrent_tasks_allowed(
   path: mut path_module.Path,
   model: lowering.ProgramModel,
   scope: analysis.TypeScope,
-  allowed: symbols_module.AllowedCapabilities,
+  allowed: analysis.AllowedCapabilities,
   origin: core.Origin,
 )
   uses Panic, RunForever
 {
-  let tasks_cap = types.Capability.Capability(identity.make_well_known_id(well_known.Item.Tasks))
+  let tasks_cap = types.Capability.Named(identity.DefinitionId.Capability(identity.make_well_known_key(well_known.Item.Tasks)))
   if !path.is_live() || allowed.permits(tasks_cap) {
     return
   }
-  let location = symbols_module.locate(scope.source, origin)
+  let location = verification.locate(scope.source, origin)
   mut path.assert_check(
     allowed,
     check: ir.Check(
@@ -955,7 +908,7 @@ internal fn check_concurrent_tasks_allowed(
 
 fn verify_fork_branch(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], branch: core.Statement,
 )
   uses Panic, RunForever
@@ -968,7 +921,7 @@ fn verify_fork_branch(
 
 fn verify_fork(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], fork: UInt64, origin: core.Origin, branches: List[core.Statement],
 )
   uses Panic, RunForever
@@ -990,13 +943,13 @@ fn verify_fork(
     let task = mir.Task.Branch(branch: mir.BranchId(fork, index: branch_index))
     let writes = body_spec.writes_for(task, branch)
     mut branch_changed_places.push(places_module.evaluate_region_writes(mut symbols.arena, writes, pre_store.valuation))
-    let may_exit = statement_may_exit(branch)
+    let may_exit = call_edges.statement_may_exit(branch)
     mut branch_may_exits.push(may_exit)
     if may_exit {
       any_branch_may_exit = true
     }
   }
-  var sibling_dry_costs: List[Option[Map[core.Resource, costs_module.UniformCost]]] = List.with_capacity(branches.length())
+  var sibling_dry_costs: List[Option[Map[store_module.Charge, costs_module.UniformCost]]] = List.with_capacity(branches.length())
   if any_branch_may_exit {
     for dry_index in 0..branches.length() {
       let symbols_before_dry = symbols.arena.symbol_count()
@@ -1015,12 +968,12 @@ fn verify_fork(
         dry_ledger = path_module.combine_exit_costs(mut symbols, condition: None, first: own dry_ledger, second: Some(copy break_exit.store.ledger))
       }
       let dry_costs = match own dry_ledger {
-        Some(ledger) => Some(verify_loops.uniform_costs(
+        Some(ledger) => Some(uniform_costs.uniform_costs(
           mut symbols.arena,
           after: ledger,
           before: pre_store.ledger,
           max_symbol_count: symbols_before_dry,
-          bound: verify_loops.UniformBound.Unbounded,
+          bound: uniform_costs.UniformBound.Unbounded,
         ))
         None => None
       }
@@ -1116,14 +1069,14 @@ fn verify_choose_statement(
 {
   if !path.is_live() { return }
   let exists_expr = core.Expression(
-    id: 0,
+    node: condition.node,
     origin,
-    expression_type: types.bool_type(),
-    kind: core.ExpressionKind.Quantified(quantifier: language.Quantifier.Exists, binder: copy binder, body: copy condition),
+    type: types.Type.Primitive(language.Primitive.Bool),
+    kind: core.ExpressionKind.Specification(core.Term.Quantified(quantifier: language.Quantifier.Exists, binder: copy binder, body: copy condition)),
   )
-  let clause = symbols_module.quote(body_spec.scope.source, origin)
+  let clause = verification.quote(body_spec.scope.source, origin)
   let goal = AssertionGoal(
-    location: symbols_module.locate(body_spec.scope.source, origin),
+    location: verification.locate(body_spec.scope.source, origin),
     obligation: verification.Obligation.ChooseWitnessMayNotExist(clause),
     kind: ir.CheckKind.Refutable,
   )
@@ -1132,14 +1085,14 @@ fn verify_choose_statement(
     var scratch_lexical = store_module.LexicalScope.empty()
     prove_assertion_body(
       mut symbols, mut scratch_path, mut scratch_lexical,
-      model, allowed: symbols_module.AllowedCapabilities.none(),
+      model, allowed: analysis.AllowedCapabilities.none(),
       body_spec: body_spec.with_no_return().as_erased(),
       expr: exists_expr,
       goal,
     )
     append_checked_commands(target: mut path, commands: scratch_path.commands)
   }
-  let bound_type = types.substitute_erased(body_spec.scope.substitution, binder.bound_type())
+  let bound_type = types.substitute_erased(body_spec.scope.substitution, quantification.bound_type(binder))
   let (witness, witness_term) = mut path.arrive_variable(mut symbols, label: "choose", value_type: bound_type)
   places_module.assume_valid(mut symbols, mut path, model, scope: body_spec.scope, value_type: bound_type, term: witness_term)
   let Some(current_valuation) = path.copy_valuation() else { return }
@@ -1171,11 +1124,11 @@ fn verify_proof_assertion(
     var scratch_lexical = store_module.LexicalScope.empty()
     prove_assertion_body(
       mut symbols, mut scratch_path, mut scratch_lexical,
-      model, allowed: symbols_module.AllowedCapabilities.none(), body_spec: body_spec.with_no_return().as_erased(),
+      model, allowed: analysis.AllowedCapabilities.none(), body_spec: body_spec.with_no_return().as_erased(),
       expr: condition,
       goal: AssertionGoal(
-        location: symbols_module.locate(body_spec.scope.source, condition.origin),
-        obligation: verification.Obligation.AssertionMayFail(clause: symbols_module.quote(body_spec.scope.source, condition.origin)),
+        location: verification.locate(body_spec.scope.source, condition.origin),
+        obligation: verification.Obligation.AssertionMayFail(clause: verification.quote(body_spec.scope.source, condition.origin)),
         kind: ir.CheckKind.Refutable,
       ),
     )
@@ -1184,7 +1137,7 @@ fn verify_proof_assertion(
   let Some(current_valuation) = path.view_valuation() else { return }
   let env = spec_env(body_spec, current: current_valuation)
   let denoted_goal = spec.denote_spec_expr(mut symbols, model, env, expression: condition).emit(mut symbols, mut path)
-  let goal = if condition.kind is Quantified(..) {
+  let goal = if condition.kind is Specification(Quantified(..)) {
     logic.mark_written_forall(mut symbols.arena, denoted_goal)
   } else {
     denoted_goal
@@ -1194,7 +1147,7 @@ fn verify_proof_assertion(
 
 internal fn verify_point(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, point: mir.ProgramPoint,
 )
   uses Panic, RunForever
@@ -1217,7 +1170,7 @@ fn verify_evaluated_assert(
     let eval_spec = body_spec.with_no_return().as_erased()
     let _ = verify_expr(
       mut symbols, mut eval_path, mut eval_lexical,
-      model, allowed: symbols_module.AllowedCapabilities.none(), body_spec: eval_spec, active_loop: None, expr: condition_expr,
+      model, allowed: analysis.AllowedCapabilities.none(), body_spec: eval_spec, active_loop: None, expr: condition_expr,
     )
     append_checked_commands(target: mut path, commands: eval_path.commands)
   }
@@ -1226,12 +1179,12 @@ fn verify_evaluated_assert(
   let eval_symbol = mut symbols.arena.intern_symbol(logic.SymbolNode.EvaluatedAssertion(definition: body_spec.scope.source, condition: eval_origin.node()))
   mut symbols.declare_constant(eval_symbol, sort: logic.bool_sort())
   let eval_term = mut symbols.arena.symbol_term(eval_symbol)
-  let clause = symbols_module.quote(body_spec.scope.source, eval_origin)
-  let eval_location = symbols_module.locate(body_spec.scope.source, eval_origin)
+  let clause = verification.quote(body_spec.scope.source, eval_origin)
+  let eval_location = verification.locate(body_spec.scope.source, eval_origin)
   let eval_obligation = match condition_expr.kind {
-    Call(callee, ..) => match analysis.resolve_call(model.core_definitions, body_spec.scope, callee) {
+    Call(call) => match analysis.resolve_call(model.core_definitions, body_spec.scope, call) {
       Some(resolved) => {
-        if model.core_definitions.read_declaration(resolved.contracts.callee).item_path is Member(name: "is_valid_template", ..) {
+        if model.core_definitions.read_path(resolved.contracts.callee) is Member(name: "is_valid_template", ..) {
           verification.Obligation.DesugaredAssertionMayFail(
             call: verification.Call(at: eval_location, callee: Some(resolved.contracts.callee)),
           )
@@ -1246,14 +1199,14 @@ fn verify_evaluated_assert(
   match model.runs.get(evaluation) {
     Some(Evaluated(BooleanValue(false))) => {
       mut path.assert_check(
-        symbols_module.AllowedCapabilities.none(),
+        analysis.AllowedCapabilities.none(),
         check: ir.Check(location: eval_location, obligation: own eval_obligation, goal: logic.false_term(), kind: ir.CheckKind.ProvenByEvaluation),
       )
       mut path.stop()
     }
     Some(Evaluated(BooleanValue(true))) => {
       mut path.assert_check(
-        symbols_module.AllowedCapabilities.none(),
+        analysis.AllowedCapabilities.none(),
         check: ir.Check(location: eval_location, obligation: own eval_obligation, goal: eval_term, kind: ir.CheckKind.ProvenByEvaluation),
       )
       let eval_env = spec.SpecEnv(scope: copy body_spec.scope, entry: store_module.Valuation.empty(), current: store_module.Valuation.empty())
@@ -1262,14 +1215,14 @@ fn verify_evaluated_assert(
     }
     Some(Failed(_)) | Some(Unfinished(_)) => {
       mut path.assert_check(
-        symbols_module.AllowedCapabilities.none(),
+        analysis.AllowedCapabilities.none(),
         check: ir.Check(location: eval_location, obligation: own eval_obligation, goal: eval_term, kind: ir.CheckKind.ProvenByEvaluation),
       )
       mut path.stop()
     }
     _ => {
       mut path.assert_check(
-        symbols_module.AllowedCapabilities.none(),
+        analysis.AllowedCapabilities.none(),
         check: ir.Check(location: eval_location, obligation: own eval_obligation, goal: eval_term, kind: ir.CheckKind.ProvenByEvaluation),
       )
     }
@@ -1298,38 +1251,23 @@ internal fn verify_erased_expr(
   uses Panic, RunForever
 {
   verify_erased(mut path, body_spec, verify: fn(inner_path, erased) modifies symbols, lexical {
-    verify_expr(mut symbols, mut inner_path, mut lexical, model, symbols_module.AllowedCapabilities.none(), erased, None, expr)
+    verify_expr(mut symbols, mut inner_path, mut lexical, model, analysis.AllowedCapabilities.none(), erased, None, expr)
   })
 }
 
 fn verify_let_statement(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop],
-  pattern: core.Pattern, value: core.Operand, else_branch: Option[core.Block],
+  pattern: core.Pattern, value: core.Expression, else_branch: Option[core.Block],
 )
   uses Panic, RunForever
 {
-  var target: Option[terms.EvaluatedPlace] = None
-  let (rhs, binding) = match value {
-    Value(val_expr) if val_expr.kind is BorrowMut(place) => {
-      let result_type = types.substitute_erased(body_spec.scope.substitution, val_expr.expression_type)
-      let Some((borrow_typed, checks)) = verify_borrow_mut(
-        mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop,
-        result_type: own result_type, origin: val_expr.origin, place: place, assume_final_valid: false,
-      ) else { return }
-      (own borrow_typed, store_module.OpenBinding.MutBorrow(own checks))
-    }
-    _ => {
-      let Some((evaluated_rhs, place)) = evaluate_operand(
-        mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop,
-        operand: value,
-      ) else { return }
-      target = own place
-      let named_term = places_module.name_compound_binding(mut symbols, mut path, value_type: evaluated_rhs.value_type, term: evaluated_rhs.term)
-      (encoding.TypedTerm(value_type: copy evaluated_rhs.value_type, term: named_term), store_module.OpenBinding.LocalVar)
-    }
-  }
+  let Some((evaluated_rhs, target)) = evaluate_operand(
+    mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, operand: value,
+  ) else { return }
+  let named_term = places_module.name_compound_binding(mut symbols, mut path, value_type: evaluated_rhs.value_type, term: evaluated_rhs.term)
+  let rhs = encoding.TypedTerm(value_type: own evaluated_rhs.value_type, term: named_term)
   let Some(valuation) = path.view_valuation() else { return }
   var builder = formula_module.FormulaBuilder.create()
   let (condition, bound_locals, bound) = spec.match_pattern(mut symbols, mut builder, model, spec_env(body_spec, valuation), rhs, pattern)
@@ -1351,12 +1289,12 @@ fn verify_let_statement(
   }
   mut path.bind_all(bound_locals)
   bound.note_valid(mut symbols, mut path, model, body_spec.scope, premise: logic.true_term())
-  bound.open(mut symbols, mut path, mut lexical, model, body_spec.scope, target, pattern.origin, tracked_amortized_locals(body_spec, active_loop), binding)
+  bound.open(mut symbols, mut path, mut lexical, model, body_spec.scope, target, pattern.origin, tracked_amortized_locals(body_spec, active_loop))
 }
 
 fn commit_assignment(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], place: terms.EvaluatedPlace, rhs: encoding.TypedTerm, origin: core.Origin,
 )
   uses Panic, RunForever
@@ -1373,7 +1311,7 @@ fn commit_assignment(
 
 fn verify_statement(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], statement: core.Statement,
 )
   uses Panic, RunForever
@@ -1381,15 +1319,15 @@ fn verify_statement(
   if !path.is_live() {
     return
   }
-  verify_point(mut symbols, mut path, mut lexical, model, allowed, body_spec, mir.ProgramPoint.BeforeStatement(node: statement.id))
+  verify_point(mut symbols, mut path, mut lexical, model, allowed, body_spec, mir.ProgramPoint.BeforeStatement(node: statement.node.index))
   if !path.is_live() { return }
   match statement.kind {
-    Let(pattern, value, else_branch, is_proof) => {
+    Let(pattern, value, otherwise: else_branch, is_proof) => {
       if is_proof {
         verify_erased(mut path, body_spec, verify: fn(inner_path, erased) modifies symbols, lexical {
           verify_let_statement(
             mut symbols, mut inner_path, mut lexical, model,
-            symbols_module.AllowedCapabilities.none(), erased, None, pattern, value, else_branch,
+            analysis.AllowedCapabilities.none(), erased, None, pattern, value, else_branch,
           )
         })
       } else {
@@ -1399,26 +1337,85 @@ fn verify_statement(
     Evaluate(expression) => {
       let _ = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: expression)
     }
+    IndexAssign(receiver, index, value, setter, target_origin) => {
+      let call = core.Call(
+        callee: core.Callee.Direct(target: setter.target, substitution: copy setter.substitution),
+        arguments: [copy receiver, copy index, copy value], uses: copy setter.uses, proof_arguments: [],
+      )
+      let _ = verify_calls.verify_call(
+        mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop,
+        target_origin, call, types.Type.Primitive(language.Primitive.Unit),
+      )
+    }
+    CompoundAssign(target, operator, value) => {
+      let Some(accessed) = verify_place(mut symbols, mut path, mut lexical, model, allowed, body_spec, target.place, active_loop) else { return }
+      let Some(rhs) = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: value) else { return }
+      if !path.is_live() { return }
+      let result_type = copy accessed.value.value_type
+      let (lhs, refinement_chain) = terms.unwrap_refinement_chain(mut symbols.arena, model.core_definitions, accessed.value)
+      let scalar_rhs = terms.unwrap_refinements(mut symbols.arena, model.core_definitions, rhs)
+      let scalar_type = copy lhs.value_type
+      let expression: intrinsic.ScalarExpression[encoding.TypedTerm, types.Type] = intrinsic.ScalarExpression.Binary(operation: operator, left: own lhs, right: own scalar_rhs)
+      let application = scalar_module.ScalarApplication.create(own expression, scalar_type, body_spec.scope.substitution)
+      var term = verify_scalar_intrinsic(mut symbols, mut path, body_spec.scope, allowed, statement.origin, application)
+      var index = refinement_chain.length()
+      while index > 0
+        invariant index <= refinement_chain.length()
+        decreases index
+      {
+        index -= 1
+        let wrapper_type = copy refinement_chain[index]
+        term = terms.eval_construct(mut symbols.arena, wrapper_type, None, [(types.FieldIndex(index: 0), term)])
+        places_module.check_valid(mut symbols, mut path, model, body_spec.scope, allowed, statement.origin, wrapper_type, term, verification.InvariantMoment.BuiltHere)
+        places_module.assume_valid(mut symbols, mut path, model, body_spec.scope, wrapper_type, term)
+      }
+      let updated = encoding.TypedTerm(value_type: own result_type, term)
+      commit_assignment(mut symbols, mut path, lexical, model, allowed, body_spec, active_loop, accessed.evaluated, updated, target.origin)
+    }
     Assign(target, value) => {
+      var index_values: List[Option[encoding.TypedTerm]] = []
+      if target.place.projections.any(fn(proj) { proj.kind is Index(access: Builtin, ..) }) {
+        for projection in target.place.projections {
+          let evaluated_index = match projection.kind {
+            Index(index, access: Builtin, ..) => {
+              let Some(index_value) = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: index) else { return }
+              if !path.is_live() {
+                return
+              }
+              Some(own index_value)
+            }
+            _ => None
+          }
+          mut index_values.push(own evaluated_index)
+        }
+      }
       let Some(rhs) = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: value) else { return }
       if !path.is_live() {
         return
       }
-      let Some(accessed) = verify_place(mut symbols, mut path, mut lexical, model, allowed, body_spec, target, active_loop) else { return }
-      commit_assignment(mut symbols, mut path, lexical, model, allowed, body_spec, active_loop, accessed.evaluated, rhs, target.origin())
+      let Some(accessed) = verify_place_with_indices(mut symbols, mut path, mut lexical, model, allowed, body_spec, target.place, index_values, active_loop) else { return }
+      commit_assignment(mut symbols, mut path, lexical, model, allowed, body_spec, active_loop, accessed.evaluated, rhs, target.origin)
     }
     While(condition, clauses, body) => verify_loops.verify_while_loop(
       mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop,
       statement, clauses: clauses, condition: condition, body: body,
     )
+    ForVariants(subject, clauses, body, ..) => verify_loops.verify_members(
+      mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop,
+      body_spec.loop_info(statement, clauses, language.LoopMode.Sequential), subject, None, body,
+    )
+    ForFields(subject, iteration, body) => verify_loops.verify_members(
+      mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop,
+      body_spec.loop_info(statement, iteration.clauses, language.LoopMode.Sequential), subject, iteration.variant, body,
+    )
     For(pattern, iteration, clauses, body, mode) => verify_loops.verify_for_loop(
       mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop,
       statement, clauses: clauses, schedule: mode, pattern: pattern, iteration: iteration, body: body,
     )
-    Concurrent(statements) => verify_fork(mut symbols, mut path, lexical, model, allowed, body_spec, active_loop, fork: statement.id, origin: statement.origin, branches: statements)
+    Concurrent(statements) => verify_fork(mut symbols, mut path, lexical, model, allowed, body_spec, active_loop, fork: statement.node.index, origin: statement.origin, branches: statements)
     Proof(block) => {
       verify_erased(mut path, body_spec, verify: fn(inner_path, erased) modifies symbols, lexical {
-        let _ = verify_block(mut symbols, mut inner_path, mut lexical, model, symbols_module.AllowedCapabilities.none(), erased, active_loop, block, borrows: [])
+        let _ = verify_block(mut symbols, mut inner_path, mut lexical, model, analysis.AllowedCapabilities.none(), erased, active_loop, block, borrows: [])
       })
     }
     Choose(binder, condition) => verify_choose_statement(
@@ -1427,27 +1424,27 @@ fn verify_statement(
     )
     Assert(assertion) => match assertion {
       Evaluated(condition) => verify_evaluated_assert(mut symbols, mut path, model, body_spec, condition_expr: condition)
-      Proof(condition, is_bit_vector: false) => verify_proof_assertion(mut symbols, mut path, model, body_spec, condition)
-      Compiled(condition, is_bit_vector, ..) | Proof(condition, is_bit_vector) => {
+      Proof(condition, bit_vector: false) => verify_proof_assertion(mut symbols, mut path, model, body_spec, condition)
+      Compiled(condition, bit_vector: is_bit_vector, ..) | Proof(condition, bit_vector: is_bit_vector) => {
         let Some(saved_ledger) = path.copy_ledger() else { return }
         let assert_origin = condition.origin
         let is_runtime_test = !is_bit_vector && body_spec.erasure is Runtime
-          && model.core_definitions.find_definition(body_spec.scope.home) is Some(Test(..) | Function(kind: TestProvider(..), ..))
+          && model.core_definitions.find(body_spec.scope.home) is Some(Test(..) | TestProvider(..))
         let assert_spec = if is_runtime_test { body_spec } else { body_spec.as_erased() }
-        let assert_allowed = if is_bit_vector { symbols_module.AllowedCapabilities.none() } else { allowed }
+        let assert_allowed = if is_bit_vector { analysis.AllowedCapabilities.none() } else { allowed }
         let assertion_goal: Option[AssertionGoal] = if is_runtime_test {
           None
         } else {
-          let clause = symbols_module.quote(body_spec.scope.source, assert_origin)
+          let clause = verification.quote(body_spec.scope.source, assert_origin)
           let obligation = if is_bit_vector {
             verification.Obligation.BitVectorAssertionMayFail(clause)
           } else {
             verification.Obligation.AssertionMayFail(clause)
           }
           let check_kind = if is_bit_vector { ir.CheckKind.BitVector } else { ir.CheckKind.Refutable }
-          Some(AssertionGoal(location: symbols_module.locate(body_spec.scope.source, assert_origin), own obligation, kind: own check_kind))
+          Some(AssertionGoal(location: verification.locate(body_spec.scope.source, assert_origin), own obligation, kind: own check_kind))
         }
-        if !is_runtime_test && condition.kind is Quantified(quantifier: Forall, binder, body) {
+        if !is_runtime_test && condition.kind is Specification(Quantified(quantifier: Forall, binder, body)) {
           verify_quantifier_checks(
             mut symbols, mut path, model,
             allowed: assert_allowed, body_spec: assert_spec, binder, body,
@@ -1468,7 +1465,7 @@ fn verify_statement(
           if cond_opt is Some(cond_typed) && path.is_live() {
             match own assertion_goal {
               Some(goal) => mut path.assert_check(
-                symbols_module.AllowedCapabilities.none(),
+                analysis.AllowedCapabilities.none(),
                 check: ir.Check(location: goal.location, obligation: own goal.obligation, goal: cond_typed.term, kind: own goal.kind),
               )
               None => mut path.assume(cond_typed.term)
@@ -1478,12 +1475,12 @@ fn verify_statement(
       }
     }
   }
-  verify_point(mut symbols, mut path, mut lexical, model, allowed, body_spec, mir.ProgramPoint.AfterStatement(node: statement.id))
+  verify_point(mut symbols, mut path, mut lexical, model, allowed, body_spec, mir.ProgramPoint.AfterStatement(node: statement.node.index))
 }
 
 internal fn verify_block(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], block: core.Block, borrows: List[MatchedBindings],
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
@@ -1496,9 +1493,13 @@ internal fn verify_block(
   }
   let result = match block.value {
     Some(value_expr) if path.is_live() => {
-      verify_point(mut symbols, mut path, mut lexical, model, allowed, body_spec, mir.ProgramPoint.BeforeBlockValue(node: value_expr.id))
+      verify_point(mut symbols, mut path, mut lexical, model, allowed, body_spec, mir.ProgramPoint.BeforeBlockValue(node: value_expr.node.index))
       verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: value_expr)
     }
+    None if path.is_live() => Some(encoding.TypedTerm(
+      value_type: types.Type.Primitive(language.Primitive.Unit),
+      term: mut symbols.arena.apply(symbol: logic.unit_symbol(), arguments: []),
+    ))
     _ => None
   }
   places_module.exit_scope(mut symbols, mut path, mut lexical, to_depth: saved_depth, model: model, scope: body_spec.scope, allowed: allowed)
@@ -1507,13 +1508,13 @@ internal fn verify_block(
 
 internal fn verify_condition(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], expr: core.Expression, borrows: mut List[MatchedBindings],
 ) -> Option[logic.Term]
   uses Panic, RunForever
 {
   match expr.kind {
-    Connective(connective, left, right) => verify_connective(
+    Connective(operator: connective, left, right) => verify_connective(
       mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, connective, left, right, mut borrows,
     )
     Matches(value, pattern) => {
@@ -1541,7 +1542,7 @@ internal fn verify_condition(
 
 fn verify_connective(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop],
   connective: language.Connective, left: core.Expression, right: core.Expression, borrows: mut List[MatchedBindings],
 ) -> Option[logic.Term]
@@ -1635,7 +1636,7 @@ fn verify_connective(
 
 fn check_escaping_callback_expr(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, expr: core.Expression, evaluated: encoding.TypedTerm, origin: core.Origin,
 )
   uses Panic, RunForever
@@ -1646,28 +1647,31 @@ fn check_escaping_callback_expr(
   if verify_calls.find_callback_for_operand(
     path,
     body_spec.tables.callbacks,
-    operand: core.Operand.Value(expression: copy expr),
+    operand: expr,
     evaluated_term: Some(evaluated.term),
   ) is Some((cb_local, supplied_cb)) && !supplied_cb.pre.expressions.is_empty() {
-    let cb_name = cb_local.name().unwrap_or("callback")
+    let cb_name = match places_module.describe_open_var(model, body_spec.scope, cb_local) {
+      Named(name) => copy name
+      _ => copy "callback"
+    }
     contracts_module.check_callback_contract_implication(
       mut symbols, mut path, model, allowed: allowed,
-      expected: verify_calls.make_empty_callback_for_type(body_spec.scope, expr_type: evaluated.value_type),
-      expected_return_type: ft.return_type,
+      expected: verify_calls.make_empty_callback_for_type(body_spec.scope, expr_type: evaluated.value_type, origin),
+      expected_return_type: ft.result,
       supplied: contracts_module.SuppliedCallbackContract.CallbackParam(
         callback: own supplied_cb,
         name: own cb_name,
         function_type: Some(copy ft),
       ),
       use_kind: verification.FunctionUse.UsedAsValue(type_value: copy evaluated.value_type),
-      call_location: symbols_module.locate(body_spec.scope.source, origin),
+      call_location: verification.locate(body_spec.scope.source, origin),
     )
   }
 }
 
 fn verify_record_input(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], expr: core.Expression,
   is_proof: Bool,
 ) -> Option[encoding.TypedTerm]
@@ -1683,7 +1687,7 @@ fn verify_record_input(
 
 fn verify_construct_expr(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], origin: core.Origin, result_type: types.Type,
   variant: Option[types.VariantIndex], fields: List[core.FieldValue],
 ) -> Option[logic.Term]
@@ -1695,18 +1699,16 @@ fn verify_construct_expr(
       mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop,
       field.value, field.is_proof,
     )?
-    mut field_pairs.push((field.field, value.term))
+    mut field_pairs.push((field.index, value.term))
   }
   let constructed = terms.eval_construct(mut symbols.arena, target_type: result_type, variant: variant, fields: field_pairs)
   if analysis.is_indirect_variant(model.core_definitions, result_type, variant) {
     costs_module.charge_indirect_variant_allocation(mut symbols, mut path, value_type: result_type)
   }
-  if types.erase_views(result_type) is Declared(definition, ..) | VariantUnion(definition, ..) {
-    if model.core_definitions.find_type(definition) is Some(declared) {
-      for requirement in declared.clauses.invariants {
-        for todo_origin in contracts_module.list_expression_todo_origins(requirement) {
-          mut path.record_hole(prover.Hole(definition_id: definition, origin: todo_origin))
-        }
+  if types.erase_views(result_type) is Named((definition, ..)) | Variants(applied: (definition, ..), ..) {
+    for requirement in quantification.invariants(model.core_definitions.types[definition].clauses) {
+      for todo_origin in contracts_module.list_expression_todo_origins(requirement) {
+        mut path.record_hole(prover.Hole(definition_id: definition, origin: todo_origin))
       }
     }
   }
@@ -1719,20 +1721,20 @@ fn verify_construct_expr(
     var transferred = logic.zero_term()
     for field in fields {
       if field.is_proof { continue }
-      let value_type = types.substitute_erased(body_spec.scope.substitution, field.value.expression_type)
+      let value_type = types.substitute_erased(body_spec.scope.substitution, field.value.type)
       let component = terms.select_projected_field(
-        mut symbols.arena, encoding.TypedTerm(value_type: copy result_type, term: constructed), variant, field.field, value_type,
+        mut symbols.arena, encoding.TypedTerm(value_type: copy result_type, term: constructed), variant, field.index, value_type,
       )
       let credit = costs_module.transferred_potential(mut symbols.arena, model, constructed_potential, component)
       transferred = logic.add(mut symbols.arena, transferred, credit)
     }
-    costs_module.charge_potential_delta(mut symbols, mut path, before: transferred, after: constructed_potential, force_charge: false)
+    costs_module.charge_potential_delta(mut symbols, mut path, model, scope: body_spec.scope, before: transferred, after: constructed_potential, force_charge: false)
   }
   Some(constructed)
 }
 
 internal fn check_map_key(
-  arena: mut logic.Arena, path: mut path_module.Path, allowed: symbols_module.AllowedCapabilities,
+  arena: mut logic.Arena, path: mut path_module.Path, allowed: analysis.AllowedCapabilities,
   source: identity.DefinitionId, origin: core.Origin,
   entries: List[(logic.Term, logic.Term)], key: logic.Term,
 ) {
@@ -1746,8 +1748,8 @@ internal fn check_map_key(
     mut path.assert_check(
       allowed,
       check: ir.Check(
-        location: symbols_module.locate(source, origin),
-        obligation: verification.Obligation.DuplicateKey(key: symbols_module.quote(source, origin)),
+        location: verification.locate(source, origin),
+        obligation: verification.Obligation.DuplicateKey(key: verification.quote(source, origin)),
         goal: distinct,
         kind: ir.CheckKind.Refutable,
       ),
@@ -1757,7 +1759,7 @@ internal fn check_map_key(
 
 fn verify_sequence_literal_expr(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], result_type: own types.Type,
   elements: List[core.Expression],
 ) -> Option[encoding.TypedTerm]
@@ -1770,6 +1772,14 @@ fn verify_sequence_literal_expr(
     places_module.check_valid(mut symbols, mut path, model, scope: body_spec.scope, allowed: allowed, origin: element.origin, value_type: elem_typed.value_type, term: elem_typed.term, moment: verification.InvariantMoment.BuiltHere)
     mut elem_terms.push(elem_typed.term)
   }
+  if !elements.is_empty() && path.tracks_costs && type_properties.known_type(types.erase_views(result_type)) is Some(List) {
+    let elem_type = match types.erase_views(result_type) {
+      Named(applied) if !applied.arguments.is_empty() => copy applied.arguments[0]
+      _ => types.Type.Primitive(language.Primitive.Unit)
+    }
+    let count_term = mut symbols.arena.integer(math.BigInteger.from_integer(elements.length()))
+    costs_module.charge_buffer_allocation(mut symbols, mut path, element_type: elem_type, count: count_term)
+  }
   let array_term = mut path.arrive(mut symbols, label: "array", value_type: result_type)
   for fact in spec.make_collection_facts(mut symbols, result_type, array_term, elem_terms) {
     mut path.assume(fact)
@@ -1780,9 +1790,9 @@ fn verify_sequence_literal_expr(
 
 fn verify_finite_map_literal_expr(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], result_type: types.Type,
-  entries: List[core.MapEntry],
+  entries: List[core.Entry],
 ) -> Option[logic.Term]
   uses Panic, RunForever
 {
@@ -1806,7 +1816,7 @@ fn verify_finite_map_literal_expr(
 
 fn verify_arm_guard(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], guard: core.Expression,
   valuation: mut store_module.Valuation, bindings: mut List[MatchedBindings],
 ) -> Option[logic.Term]
@@ -1828,7 +1838,7 @@ fn verify_arm_guard(
 
 fn verify_reflection(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop],
   arms: List[core.ReflectionArm], index: UInt64, result_type: types.Type,
 ) -> Option[encoding.TypedTerm]
@@ -1854,7 +1864,7 @@ fn verify_reflection(
 
 fn verify_match_arms(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], scrutinees: List[(encoding.TypedTerm, Option[terms.EvaluatedPlace])],
   arms: List[core.Arm], arm_index: UInt64, result_type: types.Type,
 ) -> Option[encoding.TypedTerm]
@@ -1947,7 +1957,7 @@ fn verify_match_arms(
 
 fn verify_if_branch(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop],
   block_opt: Option[core.Block], result_type: types.Type, end_point: mir.ProgramPoint, borrows: own List[MatchedBindings],
 ) -> Option[encoding.TypedTerm]
@@ -1963,7 +1973,7 @@ fn verify_if_branch(
 
 fn verify_if_expr(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop],
   expr_id: UInt64, result_type: types.Type,
   condition: core.Expression, then_branch: core.Block, else_branch: Option[core.Block],
@@ -2009,9 +2019,9 @@ fn verify_if_expr(
 
 fn verify_provide_expr(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop],
-  implementations: List[core.Implementation], body: core.Block,
+  implementations: List[core.Provider], body: core.Block,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
@@ -2021,11 +2031,11 @@ fn verify_provide_expr(
     let (value, _) = evaluate_operand(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, item.value)?
     places_module.check_valid(mut symbols, mut path, model, body_spec.scope, allowed, item.origin, value.value_type, value.term, verification.InvariantMoment.PartBorrowed)
     for prov in item.provides {
-      body_allowed = body_allowed.with_added(types.Capability.Capability(definition: prov.capability))
-      let provider_interface = model.core_definitions.read_provider(prov.impl)
-      let prov_sub = types.compose_substitutions(outer: body_spec.scope.substitution, inner: prov.arguments)
+      let provider_interface = model.core_definitions.implementations[prov.implementation]
+      body_allowed = body_allowed.with_added(types.Capability.Named(definition: provider_interface.capability))
+      let prov_sub = quantification.specialize(outer: body_spec.scope.substitution, inner: prov.substitution)
       let impl_uses = types.substitute_capabilities(prov_sub, provider_interface.uses)
-      mut body_providers.push(ActiveProvider(capability: prov.capability, impl_uses: own impl_uses))
+      mut body_providers.push(ActiveProvider(capability: provider_interface.capability, impl_uses: own impl_uses))
     }
   }
   for mut_place in call_edges.list_mut_provided_places(implementations) {
@@ -2037,11 +2047,11 @@ fn verify_provide_expr(
   verify_block(mut symbols, mut path, mut lexical, model, allowed: body_allowed, body_spec: provide_spec, active_loop: active_loop, block: body, borrows: [])
 }
 
-type SpecOperands: core.SpecificationTerm.Final | core.SpecificationTerm.Identical | core.SpecificationTerm.Apply
+type SpecOperands: core.Term.Final | core.Term.Identical | core.Term.Apply
 
 fn verify_spec_operands(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities, body_spec: BodySpec, kind: SpecOperands,
+  model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities, body_spec: BodySpec, kind: SpecOperands,
 )
   uses Panic, RunForever
 {
@@ -2067,7 +2077,7 @@ type AssertionGoal(
 
 fn prove_assertion_block(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, block: core.Block, goal: AssertionGoal,
 )
   uses Panic, RunForever
@@ -2092,7 +2102,7 @@ fn prove_assertion_block(
 
 fn prove_assertion_body(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, expr: core.Expression, goal: AssertionGoal,
 )
   uses Panic, RunForever
@@ -2101,14 +2111,14 @@ fn prove_assertion_body(
     return
   }
   match expr.kind {
-    Quantified(quantifier: Forall, binder, body) => {
+    Specification(Quantified(quantifier: Forall, binder, body)) => {
       verify_quantifier_checks(
         mut symbols, mut path, model,
         allowed: allowed, body_spec: body_spec, binder: binder, body: body,
         assertion_goal: Some(copy goal),
       )
     }
-    Connective(connective: Implies, left, right) => {
+    Connective(operator: Implies, left, right) => {
       if verify_expr(mut symbols, mut path, mut lexical, model, allowed: allowed, body_spec: body_spec, active_loop: None, expr: left) is Some(lhs_typed) {
         if lhs_typed.term != logic.false_term() && path.fork_branch() is Some(forked_then) {
           var then_path = own forked_then
@@ -2124,7 +2134,7 @@ fn prove_assertion_body(
         }
       }
     }
-    Connective(connective: Or, left, right) => {
+    Connective(operator: Or, left, right) => {
       if verify_expr(mut symbols, mut path, mut lexical, model, allowed: allowed, body_spec: body_spec, active_loop: None, expr: left) is Some(lhs_typed) {
         if lhs_typed.term != logic.true_term() && path.fork_branch() is Some(forked_else) {
           var else_path = own forked_else
@@ -2145,7 +2155,7 @@ fn prove_assertion_body(
       mut symbols, mut path, mut lexical,
       model, allowed: allowed, body_spec: body_spec, block: block, goal,
     )
-    If(condition, then_branch, else_branch: Some(else_branch)) => {
+    If(condition, then_branch, otherwise: Some(else_branch)) => {
       if verify_expr(mut symbols, mut path, mut lexical, model, allowed: allowed, body_spec: body_spec, active_loop: None, expr: condition) is Some(cond_typed) {
         if path.fork_branch() is Some(forked_then) && path.fork_branch() is Some(forked_else) {
           var then_path = own forked_then
@@ -2170,7 +2180,7 @@ fn prove_assertion_body(
     _ => {
       if verify_expr(mut symbols, mut path, mut lexical, model, allowed: allowed, body_spec: body_spec, active_loop: None, expr: expr) is Some(result_typed) && path.is_live() {
         mut path.assert_check(
-          symbols_module.AllowedCapabilities.none(),
+          analysis.AllowedCapabilities.none(),
           check: ir.Check(location: goal.location, obligation: copy goal.obligation, goal: result_typed.term, kind: copy goal.kind),
         )
       }
@@ -2180,19 +2190,20 @@ fn prove_assertion_body(
 
 fn verify_quantifier_checks(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities, body_spec: BodySpec, binder: core.Binder, body: core.Expression,
+  model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities, body_spec: BodySpec, binder: core.Binder, body: core.Expression,
   assertion_goal: Option[AssertionGoal],
 )
   uses Panic, RunForever
 {
+  let scratch_spec = body_spec.with_no_return()
+  var domain_lexical = store_module.LexicalScope.empty()
+  let domain = verify_binder_domain(mut symbols, mut path, mut domain_lexical, model, allowed, scratch_spec, binder)
   let Some(pre_ledger) = path.copy_ledger() else { return }
   let Some(forked_scratch) = path.fork_branch() else { return }
   var scratch_path = own forked_scratch
-  let scratch_spec = body_spec.with_no_return()
-  var scratch_lexical = store_module.LexicalScope.empty()
+  var scratch_lexical = own domain_lexical
   let symbols_before_quant = symbols.arena.symbol_count()
-  let domain = verify_binder_domain(mut symbols, mut scratch_path, mut scratch_lexical, model, allowed, scratch_spec, binder)
-  let bound_type = types.substitute_erased(body_spec.scope.substitution, binder.bound_type())
+  let bound_type = types.substitute_erased(body_spec.scope.substitution, quantification.bound_type(binder))
   let bound_term = mut scratch_path.arrive(mut symbols, label: "quant", value_type: bound_type)
   places_module.assume_valid(mut symbols, mut scratch_path, model, scope: body_spec.scope, value_type: bound_type, term: bound_term)
   var range_count: Option[logic.Term] = None
@@ -2202,20 +2213,16 @@ fn verify_quantifier_checks(
     range_guard = checked_domain.membership(mut symbols.arena, bound_type, bound_term)
   }
   match binder {
-    OverType(local, ..) | OverSubterms(local, ..) => mut scratch_path.bind_local(local, value_type: bound_type, term: bound_term)
+    OverType(binding: (id: local, ..), ..) | OverSubterms(binding: (id: local, ..), ..) => mut scratch_path.bind_local(local, value_type: bound_type, term: bound_term)
     OverRange(pattern, ..) => {
       let condition = match_binder_pattern(
         mut symbols, mut scratch_path, model, scratch_spec, pattern,
-        encoding.TypedTerm(value_type: types.substitute_erased(body_spec.scope.substitution, pattern.pattern_type), term: bound_term),
+        encoding.TypedTerm(value_type: types.substitute_erased(body_spec.scope.substitution, pattern.type), term: bound_term),
       )
       range_guard = logic.conjoin_condition(mut symbols.arena, range_guard, condition)
     }
     OverElements(pattern, elements) => {
-      let position_condition = match_binder_pattern(
-        mut symbols, mut scratch_path, model, scratch_spec, elements.position,
-        encoding.TypedTerm(value_type: types.substitute_erased(body_spec.scope.substitution, elements.position.pattern_type), term: bound_term),
-      )
-      range_guard = logic.conjoin_condition(mut symbols.arena, range_guard, position_condition)
+      mut scratch_path.bind_local(elements.position.id, value_type: types.Type.Primitive(language.Primitive.UInt64), term: bound_term)
       if scratch_path.fork_branch() is Some(forked_element) {
         var element_path = own forked_element
         let element = verify_place(mut symbols, mut element_path, mut scratch_lexical, model, allowed, scratch_spec, elements.element, active_loop: None)
@@ -2242,7 +2249,7 @@ fn verify_quantifier_checks(
 
 fn verify_binder_domain(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, lexical: mut store_module.LexicalScope,
-  model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities, body_spec: BodySpec, binder: core.Binder,
+  model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities, body_spec: BodySpec, binder: core.Binder,
 ) -> Option[spec.BinderDomain]
   uses Panic, RunForever
 {
@@ -2252,7 +2259,7 @@ fn verify_binder_domain(
       let checked = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop: None, expr: container)?
       Some(spec.BinderDomain.Subterms(container: own checked))
     }
-    OverRange(start, stop, is_inclusive, ..) => {
+    OverRange(range: (start, stop, inclusive: is_inclusive), ..) => {
       let low = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop: None, expr: start)
       let high = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop: None, expr: stop)
       Some(spec.BinderDomain.Interval(low: (own low)?.term, high: (own high)?.term, is_inclusive))
@@ -2281,7 +2288,7 @@ fn match_binder_pattern(
 fn finish_quantifier_body_checks(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
   scratch_path: mut path_module.Path, scratch_lexical: mut store_module.LexicalScope,
-  model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities, scratch_spec: BodySpec,
+  model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities, scratch_spec: BodySpec,
   pre_ledger: store_module.CostLedger, symbols_before_quant: UInt64,
   range_count: Option[logic.Term], range_guard: logic.Term,
   body: core.Expression, assertion_goal: Option[AssertionGoal],
@@ -2315,19 +2322,19 @@ fn finish_quantifier_body_checks(
     }
   }
   if own after_ledger_opt is Some(after_ledger) {
-    var spent_resources: List[core.Resource] = []
+    var spent_resources: List[store_module.Charge] = []
     for resource, cost_entry in after_ledger.entries {
       if cost_entry.exact != pre_ledger.read(resource) {
         mut spent_resources.push(copy resource)
       }
     }
     if !spent_resources.is_empty() {
-      let uniform_uppers = verify_loops.uniform_costs(
+      let uniform_uppers = uniform_costs.uniform_costs(
         mut symbols.arena,
         after: after_ledger,
         before: pre_ledger,
         max_symbol_count: symbols_before_quant,
-        bound: verify_loops.UniformBound.Unbounded,
+        bound: uniform_costs.UniformBound.Unbounded,
       )
       costs_module.charge_iterations(
         mut symbols,
@@ -2354,7 +2361,7 @@ fn denote_verified_spec_expr(
   let env = spec_env(body_spec, current: current_valuation)
   let result = spec.denote_expr(mut symbols, mut builder, model, env, expression: expr, in_old: body_spec.in_old)
   let _ = builder.finish(logic.true_term()).emit(mut symbols, mut path)
-  if expr.kind is Quantified(..) && result is Some(quant_typed) {
+  if expr.kind is Specification(Quantified(..)) && result is Some(quant_typed) {
     Some(encoding.TypedTerm(value_type: copy quant_typed.value_type, term: logic.mark_written_forall(mut symbols.arena, quant_typed.term)))
   } else {
     result
@@ -2363,58 +2370,109 @@ fn denote_verified_spec_expr(
 
 fn verify_borrow_mut(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], result_type: own types.Type, origin: core.Origin, place: core.Place,
-  assume_final_valid: Bool,
-) -> Option[(encoding.TypedTerm, List[places_module.BorrowCheck])]
+) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
   let accessed = verify_place(mut symbols, mut path, mut lexical, model, allowed, body_spec, place, active_loop)?
   places_module.check_valid(mut symbols, mut path, model, scope: body_spec.scope, allowed: allowed, origin: origin, value_type: accessed.value.value_type, term: accessed.value.term, moment: verification.InvariantMoment.PartBorrowed)
-  let final_term = if assume_final_valid {
-    verify_calls.arrive_valid(mut symbols, mut path, model, scope: body_spec.scope, label: "mut.final", value_type: accessed.value.value_type)
-  } else {
-    mut path.arrive(mut symbols, label: "mut.final", value_type: accessed.value.value_type)
-  }
+  let final_term = places_module.arrive_valid(
+    mut symbols, mut path, model, scope: body_spec.scope, label: "mut.final", value_type: accessed.value.value_type,
+  )
   let covered = costs_module.tracked_root(
     mut symbols, mut path, model, body_spec.scope, lexical, tracked_amortized_locals(body_spec, active_loop), accessed.evaluated,
   )
-  var checks = places_module.update_evaluated_place(mut symbols, mut path, model, body_spec.scope, accessed.evaluated, final_term, Some(covered), write: places_module.PlaceWrite.Update)
-  if assume_final_valid {
-    places_module.discharge_borrow_checks(mut symbols, mut path, model, body_spec.scope, allowed, checks)
-  } else if !accessed.evaluated.projections.is_empty() {
-    mut checks.push(places_module.BorrowCheck.Owner(origin, place: own accessed.evaluated))
-  }
+  let checks = places_module.update_evaluated_place(
+    mut symbols, mut path, model, body_spec.scope, accessed.evaluated, final_term, Some(covered), write: places_module.PlaceWrite.Update,
+  )
+  places_module.discharge_borrow_checks(mut symbols, mut path, model, body_spec.scope, allowed, checks)
   let mut_ctor = encoding.make_constructor_symbol(mut symbols.arena, value_type: result_type, variant: None)
   let borrow_term = mut symbols.arena.apply(symbol: mut_ctor, arguments: [accessed.value.term, final_term])
-  Some((encoding.TypedTerm(value_type: own result_type, term: borrow_term), own checks))
+  Some(encoding.TypedTerm(value_type: own result_type, term: borrow_term))
+}
+
+internal fn rewrite_method_index(place: core.Place) -> Option[core.Place] {
+  var position = place.projections.length()
+  while position > 0
+    invariant position <= place.projections.length()
+    decreases position
+  {
+    position -= 1
+    let projection = place.projections[position]
+    let Index(node, index, access) = projection.kind else { continue }
+    let (method, is_mut) = match access {
+      Read(method) => (method, false)
+      Mut(method) | Update(write: method, ..) => (method, true)
+      Builtin => continue
+    }
+    let prefix = core.Place(root: copy place.root, projections: copy place.projections[..position])
+    let origin = projection.origin
+    let receiver_type = copy prefix.value_type()
+    let receiver = if is_mut {
+      core.Expression(node: copy node, origin, type: types.make_mut(receiver_type), kind: core.ExpressionKind.BorrowMut(own prefix))
+    } else {
+      core.Expression(node: copy node, origin, type: own receiver_type, kind: core.ExpressionKind.Read(own prefix))
+    }
+    let call_type = if is_mut { types.make_mut(copy projection.result) } else { copy projection.result }
+    let call = core.Call(
+      callee: core.Callee.Direct(target: method.target, substitution: copy method.substitution),
+      arguments: [own receiver, copy index],
+      uses: copy method.uses,
+      proof_arguments: [],
+    )
+    let call_expr = core.Expression(node: copy node, origin, type: own call_type, kind: core.ExpressionKind.Call(own call))
+    var projections: List[core.Projection] = []
+    if is_mut {
+      mut projections.push(core.Projection(origin, result: copy projection.result, kind: core.ProjectionKind.Deref))
+    }
+    for step in place.projections[position + 1..] {
+      mut projections.push(copy step)
+    }
+    return Some(core.Place(root: core.Root.Temporary(value: own call_expr), own projections))
+  }
+  None
 }
 
 internal fn verify_place(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, place: core.Place, active_loop: Option[ActiveLoop],
 ) -> Option[places_module.AccessedPlace]
   uses Panic, RunForever
 {
+  verify_place_with_indices(mut symbols, mut path, mut lexical, model, allowed, body_spec, place, pre_evaluated_indices: [], active_loop)
+}
+
+fn verify_place_with_indices(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
+  body_spec: BodySpec, place: core.Place, pre_evaluated_indices: List[Option[encoding.TypedTerm]], active_loop: Option[ActiveLoop],
+) -> Option[places_module.AccessedPlace]
+  uses Panic, RunForever
+{
+  if rewrite_method_index(place) is Some(rewritten) {
+    return verify_place_with_indices(mut symbols, mut path, mut lexical, model, allowed, body_spec, rewritten, pre_evaluated_indices, active_loop)
+  }
   places_module.access_place(
     mut symbols, mut path, model, body_spec.scope, allowed, body_spec.tables.disjoint_pairs, body_spec.entry, place,
     eval_expr: fn(inner_symbols: mut symbols_module.SymbolTable, inner_path: mut path_module.Path, expr: core.Expression) modifies lexical {
       verify_expr(mut inner_symbols, mut inner_path, mut lexical, model, allowed, body_spec, active_loop, expr)
     },
     in_old: body_spec.in_old,
+    pre_evaluated_indices,
   )
 }
 
 internal fn evaluate_operand(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
-  body_spec: BodySpec, active_loop: Option[ActiveLoop], operand: core.Operand,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], operand: core.Expression,
 ) -> Option[(encoding.TypedTerm, Option[terms.EvaluatedPlace])]
   uses Panic, RunForever
 {
-  if operand is Value(expression) && !(expression.kind is Use(_)) {
-    let value = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expression)?
+  if call_edges.find_operand_place(operand) is None {
+    let value = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, operand)?
     return if path.is_live() { Some((own value, None)) } else { None }
   }
   let place = call_edges.find_operand_place(operand)?
@@ -2431,13 +2489,18 @@ internal fn evaluate_function_value(
   let fn_term = spec.denote_function_value(
     mut symbols, model, scope: body_spec.scope, function: function, instantiation: instantiation, result_type: result_type,
   )
-  let substituted_inst = types.substitute_arguments_erased(body_spec.scope.substitution, instantiation)
-  let supplied_sub = if model.core_definitions.find_signature(function) is Some(signature) {
-    signature.make_substitution(substituted_inst)
-  } else {
-    types.Substitution.default()
+  let substituted_inst = quantification.erase_arguments(body_spec.scope.substitution, instantiation)
+  let contracts = analysis.function_contracts(model.core_definitions, function, own substituted_inst)
+  for source, substitution in contracts.clauses() {
+    let Some(contract) = quantification.lookup(model.core_definitions, source) else { continue }
+    if contract.contract.conditions.is_empty() { continue }
+    let guards = contracts_module.CallbackClauses(
+      scope: analysis.make_clause_scope(body_spec.scope, source, substitution),
+      base: store_module.Valuation.empty(), parameters: copy contract.parameters,
+      expressions: copy contract.contract.conditions,
+    )
+    contracts_module.assume_callback_guards(mut symbols, mut path, model, encoding.TypedTerm(value_type: copy result_type, term: fn_term), guards)
   }
-  let contracts = analysis.function_contracts(model.core_definitions, function, own supplied_sub)
   costs_module.assume_named_function_costs(
     mut symbols, mut path, model, scope: body_spec.scope,
     contracts, fn_type: result_type, fn_term: fn_term,
@@ -2467,7 +2530,7 @@ internal fn evaluate_lambda(
 
 fn convert_integer_value(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  allowed: symbols_module.AllowedCapabilities, body_spec: BodySpec, origin: core.Origin,
+  allowed: analysis.AllowedCapabilities, body_spec: BodySpec, origin: core.Origin,
   conversion: core.IntegerConversion, val_typed: encoding.TypedTerm, result_type: own types.Type,
 ) -> Option[encoding.TypedTerm]
   uses Panic
@@ -2476,7 +2539,7 @@ fn convert_integer_value(
     let in_range = encoding.make_in_range(mut symbols.arena, result_type, term: val_typed.term)
     emit_scalar_check(
       mut path, body_spec.scope, allowed, origin: origin,
-      obligation: verification.Obligation.Panic(check: verification.PanicCheck.OutOfRange(at: symbols_module.quote(body_spec.scope.source, origin), type_value: copy result_type)),
+      obligation: verification.Obligation.Panic(check: verification.PanicCheck.OutOfRange(at: verification.quote(body_spec.scope.source, origin), type_value: copy result_type)),
       goal: in_range,
     )
   }
@@ -2486,7 +2549,7 @@ fn convert_integer_value(
 
 fn convert_value(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities, body_spec: BodySpec, origin: core.Origin,
+  model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities, body_spec: BodySpec, origin: core.Origin,
   conversion: core.Conversion, val_typed: encoding.TypedTerm, result_type: own types.Type,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
@@ -2495,8 +2558,8 @@ fn convert_value(
     let term = terms.refinement_value(mut symbols.arena, val_typed)
     return Some(encoding.TypedTerm(value_type: own result_type, term))
   }
-  if conversion is Widen && types.erase_views(val_typed.value_type) is GenericParameter(_) {
-    let term = verify_calls.arrive_valid(mut symbols, mut path, model, body_spec.scope, label: "base", value_type: result_type)
+  if conversion is Widen && types.erase_views(val_typed.value_type) is Parameter(_) {
+    let term = places_module.arrive_valid(mut symbols, mut path, model, body_spec.scope, label: "base", value_type: result_type)
     return Some(encoding.TypedTerm(value_type: own result_type, term))
   }
   if conversion is Refine && type_properties.refinement_base(fn(id) { type_properties.program_type_shape(model.core_definitions, id) }, result_type) is Some(_) {
@@ -2505,23 +2568,29 @@ fn convert_value(
     places_module.assume_valid(mut symbols, mut path, model, body_spec.scope, result_type, term)
     return Some(encoding.TypedTerm(value_type: own result_type, term))
   }
+  let source = types.erase_views(val_typed.value_type)
+  let is_valid = match path.view_store() {
+    Some(store) => store.is_known_valid(symbols.arena, value_type: source, term: val_typed.term)
+    None => false
+  }
   if conversion is Refine {
-    let source = types.erase_views(val_typed.value_type)
     let goal = invariants_module.variant_membership(mut symbols.arena, model, body_spec.scope, source, result_type, val_typed.term)
     emit_scalar_check(
       mut path, body_spec.scope, allowed, origin,
-      verification.Obligation.VariantNotProven(at: symbols_module.quote(body_spec.scope.source, origin), type_value: copy result_type),
+      verification.Obligation.VariantNotProven(at: verification.quote(body_spec.scope.source, origin), type_value: copy result_type),
       goal,
     )
+    if is_valid { mut path.note_valid(types.erase_views(result_type), val_typed.term) }
     return Some(encoding.TypedTerm(value_type: own result_type, term: val_typed.term))
   }
   let term = terms.eval_conversion(conversion, value: val_typed.term)
+  if is_valid && term == val_typed.term { mut path.note_valid(types.erase_views(result_type), term) }
   Some(encoding.TypedTerm(value_type: own result_type, term))
 }
 
 internal fn verify_expr(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: symbols_module.AllowedCapabilities,
+  lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   body_spec: BodySpec, active_loop: Option[ActiveLoop], expr: core.Expression,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
@@ -2529,7 +2598,7 @@ internal fn verify_expr(
   if !path.is_live() {
     return None
   }
-  let result_type = types.substitute_erased(body_spec.scope.substitution, expr.expression_type)
+  let result_type = types.substitute_erased(body_spec.scope.substitution, expr.type)
   match expr.kind {
     Integer(value) => Some(encoding.TypedTerm(value_type: own result_type, term: mut symbols.arena.integer(copy value)))
     Float(value) => {
@@ -2538,23 +2607,19 @@ internal fn verify_expr(
     }
     Boolean(value) => Some(encoding.TypedTerm(value_type: own result_type, term: logic.boolean(value)))
     Echo(inner) => verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: inner)
-    Use(place) => {
+    Read(place) | Move(place) => {
       let accessed = verify_place(mut symbols, mut path, mut lexical, model, allowed, body_spec, place, active_loop)?
       Some(own accessed.value)
     }
-    BorrowMut(place) => match verify_borrow_mut(
+    BorrowMut(place) => verify_borrow_mut(
       mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop,
       result_type: own result_type, origin: expr.origin, place: place,
-      assume_final_valid: true,
-    ) {
-      Some((borrow_typed, _)) => Some(own borrow_typed)
-      None => None
-    }
-    Copy(operand, ..) => {
+    )
+    Copy(operand) => {
       let (copied, _) = evaluate_operand(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, operand: operand)?
-      let declared_copy_type = type_properties.normalize(fn(id) { model.core_definitions.find_type_facts(id) },
+      let declared_copy_type = type_properties.normalize(fn(id) { Some(model.core_definitions.types.get(id)?.facts) },
         body_spec.scope.bounds,
-        type_value: types.substitute(body_spec.scope.substitution, operand.value_type()),
+        type_value: types.substitute(body_spec.scope.substitution, operand.type),
       )
       if costs_module.is_constant_copy_operand(model, scope: body_spec.scope, operand: operand) {
         costs_module.charge_atomic_operation(mut symbols, mut path)
@@ -2563,42 +2628,53 @@ internal fn verify_expr(
       }
       Some(own copied)
     }
-    FunctionValue(function, instantiation, ..) => {
+    FunctionValue(target: function, substitution: instantiation) => {
       let (fn_term, contracts) = evaluate_function_value(mut symbols, mut path, model, body_spec, function, instantiation, result_type)
-      let expected_callback = verify_calls.make_empty_callback_for_type(body_spec.scope, expr_type: result_type)
+      let expected_callback = verify_calls.make_empty_callback_for_type(body_spec.scope, expr_type: result_type, origin: expr.origin)
       let fn_ret_type = match types.erase_views(result_type) {
-        Function(ft) => copy ft.return_type
-        _ => types.unit_type()
+        Function(ft) => copy ft.result
+        _ => types.Type.Primitive(language.Primitive.Unit)
       }
       contracts_module.check_callback_contract_implication(
         mut symbols, mut path, model, allowed: allowed,
         expected: expected_callback, expected_return_type: fn_ret_type,
         supplied: contracts_module.SuppliedCallbackContract.NamedFunction(
           contracts,
-          required_uses: types.no_capabilities(),
           caller_scope: copy body_spec.scope,
           recursion: copy body_spec.recursion,
           origin: expr.origin,
         ),
         use_kind: verification.FunctionUse.UsedAsValue(type_value: copy result_type),
-        call_location: symbols_module.locate(body_spec.scope.source, expr.origin),
+        call_location: verification.locate(body_spec.scope.source, expr.origin),
       )
       Some(encoding.TypedTerm(value_type: own result_type, term: fn_term))
     }
     Lambda as lambda => {
       let closure = evaluate_lambda(mut symbols, mut path, model, body_spec, expr)?
-      var written_captures: Set[core.Local] = Set.with_capacity(0)
+      var written_captures: Set[core.LocalId] = Set.with_capacity(0)
       verify_calls.collect_lambda_written_locals(lambda, mut written_captures)
+      let expected = if closure.value_type is Function(_)
+        && quantification.lookup(model.core_definitions, body_spec.scope.source) is Some(contract)
+        && quantification.lookup(model.core_definitions, body_spec.scope.source) is Some(declaration)
+        && types.substitute_erased(body_spec.scope.substitution, declaration.result_type()) == closure.value_type
+        && contracts_module.callback_spec(declaration.result_type(), contract.contract.returned_callback) is Some(callback)
+      {
+        Some(callback.bind(body_spec.scope, body_spec.entry))
+      } else { None }
       let _ = verify_calls.verify_lambda_body(
         mut symbols, mut path, model, body_spec, closure,
-        lambda_origin: expr.origin, lambda,
-        expected: None,
-        written_captures,
+        lambda_origin: expr.origin, lambda, expected, written_captures,
       )
+      if expected is Some(bound)
+        && closure.value_type is Function(signature)
+        && signature.effects.uses.members.any(fn(item) { item.condition is UnlessValues })
+      {
+        contracts_module.assume_callback_guards(mut symbols, mut path, model, closure, bound.guards)
+      }
       Some(own closure)
     }
-    Call(callee, arguments, ..) => verify_calls.verify_call(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr.origin, callee, arguments, result_type)
-    Operator(operator) => {
+    Call(call) => verify_calls.verify_call(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr.origin, call, result_type)
+    Scalar(operator) => {
       let evaluated = operator.try_map[encoding.TypedTerm](fn(operand) modifies symbols, path, lexical {
         let (value, _) = evaluate_operand(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, operand)?
         Some(own value)
@@ -2607,11 +2683,27 @@ internal fn verify_expr(
       let term = verify_scalar_intrinsic(mut symbols, mut path, body_spec.scope, allowed, expr.origin, application)
       Some(encoding.TypedTerm(value_type: own result_type, term))
     }
-    Compare(comparison, left, right) => {
-      let left_typed = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: left)?
-      let right_typed = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: right)?
-      let term = terms.eval_comparison(mut symbols.arena, comparison, operand_type: left_typed.value_type, left: left_typed.term, right: right_typed.term)
-      Some(encoding.TypedTerm(value_type: own result_type, term))
+    ThreeWayCompare(subject, left, right) | Hash(subject, value: left, hasher: right) => {
+      let first = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, left)?
+      let second = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, right)?
+      let operation = if expr.kind is Hash(..) { language.StructuralOperation.Hash } else { language.StructuralOperation.Ordered }
+      verify_calls.verify_structural(mut symbols, mut path, model, allowed, body_spec, expr.origin, operation, subject, [own first, own second], result_type)
+    }
+    Encode(subject, value) => {
+      let argument = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, value)?
+      verify_calls.verify_structural(mut symbols, mut path, model, allowed, body_spec, expr.origin, language.StructuralOperation.Encode, subject, [own argument], result_type)
+    }
+    Compare(operator, subject, left, right) => {
+      let first = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, left)?
+      let second = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, right)?
+      let resolved = types.substitute_erased(body_spec.scope.substitution, subject)
+      if operations.comparison(resolved, operator) is Some(operation) {
+        verify_calls.check_structural(mut symbols, mut path, model, allowed, body_spec.scope, expr.origin, operation, [copy first, copy second])
+      }
+      var builder = formula_module.FormulaBuilder.create()
+      let term = comparison_module.predicate(mut symbols, mut builder, model, body_spec.scope, operator, resolved, first, second)?
+      let compared = builder.finish(term).emit(mut symbols, mut path)
+      Some(encoding.TypedTerm(value_type: own result_type, term: compared))
     }
     Not(value) => {
       let val_typed = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: value)?
@@ -2626,16 +2718,22 @@ internal fn verify_expr(
       let val_typed = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: value)?
       convert_value(mut symbols, mut path, model, allowed, body_spec, expr.origin, conversion, val_typed, own result_type)
     }
-    ForMembers as iteration => {
-      let statement = core.member_loop(expr, iteration)
-      verify_statement(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, statement)
+    CheckedConstruct(target, initializer: ForFields(iteration, value)) => {
+      let body = core.Block(statements: [], value: Some(copy value))
+      let writes = call_edges.list_block_writes(body).filter_map(fn(place) {
+        places_module.changed_place(body_spec.scope, place).map(fn(change) { change.to_footprint() })
+      })
+      let info = verify_loops.LoopInfo(
+        id: expr.node.index, own writes, clauses: copy iteration.clauses, schedule: language.LoopMode.Sequential, origin: expr.origin,
+      )
+      verify_loops.verify_members(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, info, target, iteration.variant, body)
       if !path.is_live() { return None }
-      if path.tracks_costs && iteration.action is Initialize(..) {
+      if path.tracks_costs {
         for metric in language.Metric.all() {
-          costs_module.charge_resource(mut symbols, mut path, core.Resource.Metric(metric), amount: None)
+          costs_module.charge_resource(mut symbols, mut path, store_module.Charge.Metric(metric), amount: None)
         }
       }
-      let term = verify_calls.arrive_valid(mut symbols, mut path, model, body_spec.scope, label: "members", value_type: result_type)
+      let term = places_module.arrive_valid(mut symbols, mut path, model, body_spec.scope, label: "members", value_type: result_type)
       Some(encoding.TypedTerm(value_type: own result_type, term))
     }
     VariantMatches(value, ..) => {
@@ -2643,29 +2741,29 @@ internal fn verify_expr(
       let term = mut symbols.declare_fresh("variant", sort: logic.bool_sort())
       Some(encoding.TypedTerm(value_type: own result_type, term))
     }
-    CheckedRefine(value, ..) => {
+    CheckedConstruct(initializer: Base(value), ..) => {
       let _ = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: value)?
       if path.tracks_costs {
         for metric in language.Metric.all() {
-          costs_module.charge_resource(mut symbols, mut path, core.Resource.Metric(metric), amount: None)
+          costs_module.charge_resource(mut symbols, mut path, store_module.Charge.Metric(metric), amount: None)
         }
       }
-      let term = verify_calls.arrive_valid(mut symbols, mut path, model, body_spec.scope, label: "construction", value_type: result_type)
+      let term = places_module.arrive_valid(mut symbols, mut path, model, body_spec.scope, label: "construction", value_type: result_type)
       Some(encoding.TypedTerm(value_type: own result_type, term))
     }
-    CheckedConstruct(fields, ..) => {
+    CheckedConstruct(initializer: Fields(fields, ..), ..) => {
       for field in fields {
         let _ = verify_record_input(
           mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop,
-          field.value, is_proof: false,
+          field.value, is_proof: field.is_proof,
         )?
       }
       if path.tracks_costs {
         for metric in language.Metric.all() {
-          costs_module.charge_resource(mut symbols, mut path, core.Resource.Metric(metric), amount: None)
+          costs_module.charge_resource(mut symbols, mut path, store_module.Charge.Metric(metric), amount: None)
         }
       }
-      let term = verify_calls.arrive_valid(mut symbols, mut path, model, body_spec.scope, label: "construction", value_type: result_type)
+      let term = places_module.arrive_valid(mut symbols, mut path, model, body_spec.scope, label: "construction", value_type: result_type)
       Some(encoding.TypedTerm(value_type: own result_type, term))
     }
     Construct(variant, fields, ..) => {
@@ -2698,14 +2796,14 @@ internal fn verify_expr(
           model,
           home: body_spec.scope.home,
           target_type: result_type,
-          field_path: update.field_path(),
+          field_path: update.path.map(fn(selector) { selector.field }),
         )
         let previous = (copy base_typed) with (term: updated)
         updated = encoding.replace_field_path(mut symbols.arena, updated, steps, value.term)
         if path.tracks_costs {
           costs_module.charge_projection_changes(
             mut symbols, mut path, model, body_spec.scope, previous, updated,
-            costs_module.field_projections(steps, value.value_type), tracked: logic.false_term(), write: if update.is_proof { places_module.PlaceWrite.ProofAssignment } else { places_module.PlaceWrite.Assignment },
+            terms.field_projections(steps, value.value_type), tracked: logic.false_term(), write: if update.is_proof { places_module.PlaceWrite.ProofAssignment } else { places_module.PlaceWrite.Assignment },
           )
         }
       }
@@ -2713,9 +2811,9 @@ internal fn verify_expr(
       places_module.assume_valid(mut symbols, mut path, model, scope: body_spec.scope, value_type: result_type, term: updated)
       Some(encoding.TypedTerm(value_type: own result_type, term: updated))
     }
-    If(condition, then_branch, else_branch) => verify_if_expr(
+    If(condition, then_branch, otherwise: else_branch) => verify_if_expr(
       mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop,
-      expr_id: expr.id, result_type: result_type, condition: condition, then_branch: then_branch, else_branch: else_branch,
+      expr_id: expr.node.index, result_type: result_type, condition: condition, then_branch: then_branch, else_branch: else_branch,
     )
     Reflect(arms, ..) => verify_reflection(
       mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, arms, 0, result_type,
@@ -2731,7 +2829,7 @@ internal fn verify_expr(
       verify_match_arms(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, evaluated, arms, 0, result_type)
     }
     Block(block) => verify_block(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, block, borrows: [])
-    Provide(implementations, body) => verify_provide_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, implementations, body)
+    Provide(providers: implementations, body) => verify_provide_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, implementations, body)
     Return(returned) => {
       let ret_val = match returned {
         Some(val_expr) => {
@@ -2741,7 +2839,7 @@ internal fn verify_expr(
           }
           val
         }
-        None => Some(encoding.TypedTerm(value_type: types.unit_type(), term: mut symbols.arena.apply(symbol: logic.unit_symbol(), arguments: [])))
+        None => Some(encoding.TypedTerm(value_type: types.Type.Primitive(language.Primitive.Unit), term: mut symbols.arena.apply(symbol: logic.unit_symbol(), arguments: [])))
       }
       check_return_obligations(mut symbols, mut path, mut lexical, model, allowed, body_spec, return_value: ret_val, return_origin: expr.origin, active_loop: active_loop)
       None
@@ -2770,18 +2868,18 @@ internal fn verify_expr(
     Unreachable => {
       mut path.assert_check(
         allowed,
-        check: ir.Check(location: symbols_module.locate(body_spec.scope.source, expr.origin), obligation: verification.Obligation.UnreachableReached, goal: logic.false_term(), kind: ir.CheckKind.Unreachable),
+        check: ir.Check(location: verification.locate(body_spec.scope.source, expr.origin), obligation: verification.Obligation.UnreachableReached, goal: logic.false_term(), kind: ir.CheckKind.Unreachable),
       )
       mut path.stop()
       None
     }
-    Quantified(binder, body, ..) => {
-      verify_quantifier_checks(mut symbols, mut path, model, allowed, body_spec, binder, body, assertion_goal: None)
-      denote_verified_spec_expr(mut symbols, mut path, model, body_spec, expr)
-    }
-    Literal(_) | MemberCount(_) | Member(..) | TypeName(_) =>
+    Literal(_) | MemberCount(_) | Member(..) | TypeName(_) | FieldCount(_) =>
       denote_verified_spec_expr(mut symbols, mut path, model, body_spec, expr)
     Specification(term) => match term {
+      Quantified(binder, body, ..) => {
+        verify_quantifier_checks(mut symbols, mut path, model, allowed, body_spec, binder, body, assertion_goal: None)
+        denote_verified_spec_expr(mut symbols, mut path, model, body_spec, expr)
+      }
       Old(inner) => verify_expr(
         mut symbols, mut path, mut lexical, model, allowed,
         body_spec: body_spec with (in_old: true), active_loop: active_loop, expr: inner,
@@ -2813,8 +2911,8 @@ internal fn BodySpec.loop_info(
   uses Panic, RunForever
 {
   verify_loops.LoopInfo(
-    id: statement.id,
-    writes: self.writes_for(mir.Task.Iteration(loop_node: statement.id), statement),
+    id: statement.node.index,
+    writes: self.writes_for(mir.Task.Iteration(loop_node: statement.node.index), statement),
     clauses: copy clauses,
     schedule,
     origin: statement.origin,

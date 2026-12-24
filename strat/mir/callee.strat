@@ -1,29 +1,29 @@
+use core
 use core.identity
-use core.program
 use core.types
 use mir.mir
+use operations
 use specialization
 use standard_library.intrinsic
-use standard_library.well_known
-use operations
-use type_properties
-use core
+use support.language
 
 public type Contract =
-  | Named(definition: identity.DefinitionId, signature: view types.Signature)
+  | Named(definition: view core.Definition)
   | Indirect(signature: view types.FunctionType, place: view mir.Place)
   | Operation
+  | Invariant
   | Intrinsic(operation: intrinsic.Operation)
 
-public fn contract(core_definitions: program.Program, called: mir.Callee) -> Contract
+public fn contract(definitions: core.Program, called: mir.Callee) -> Contract
   uses Panic
-  views core_definitions, called
+  views definitions, called
 {
-  let definition = match called.target {
-    Function(callee, ..) => callee
-    CapabilityMethod(capability, slot, ..) => core_definitions.capability_method(capability, slot)
-    Operation(_) => return Contract.Operation
-    Intrinsic(operation, ..) => return Contract.Intrinsic(copy operation)
+  match called.target {
+    Function(callee: Type(_), ..) => Contract.Invariant
+    Function(callee, ..) => Contract.Named(definitions.find(callee).expect("missing callee"))
+    CapabilityMethod(operation, ..) => Contract.Named(definitions.operations[operation])
+    Operation(_) => Contract.Operation
+    Intrinsic(operation, ..) => Contract.Intrinsic(copy operation)
     Indirect(operand) => {
       let Use(place, ..) | Borrow(place, ..) = operand else {
         Panic.crash("compiler bug in MIR: indirect call of an immediate")
@@ -31,25 +31,75 @@ public fn contract(core_definitions: program.Program, called: mir.Callee) -> Con
       let Function(signature) = types.strip_wrappers(mir.extract_operand_type(operand)) else {
         Panic.crash("compiler bug in MIR: indirect callee has no function type")
       }
-      return Contract.Indirect(signature, place)
+      Contract.Indirect(signature, place)
     }
   }
-  Contract.Named(definition, signature: core_definitions.read_signature(definition))
 }
 
-public fn Contract.modified(self, position: UInt64) -> Option[List[types.Modified]] {
-  match self {
-    Named(signature, ..) => types.list_modified_parts(signature.modifies, position)
-    Indirect(signature, ..) => types.list_modified_parts(signature.modifies, position)
-    Intrinsic(Buffer(StorageSwap)) | Intrinsic(Vector(operation: Store, ..)) if position == 0 =>
-      Some([types.Modified(position, field_path: [], is_elements: true)])
-    Operation | Intrinsic(_) => None
+public fn receiver(definition: view core.Definition) -> Option[view core.Receiver] {
+  match definition {
+    Function(kind: Method(receiver, ..), ..) | ImplementationMethod(receiver, ..)
+      | Helper(receiver: Some(receiver), ..) => Some(receiver)
+    _ => None
   }
+}
+
+public fn effects(definition: view core.Definition) -> view types.Effects
+  uses Panic
+{
+  match definition {
+    Function(effects, ..) | ImplementationMethod(effects, ..)
+    | Helper(effects, ..) | Operation(effects, ..) => effects
+    _ => Panic.crash("expected an executable callee")
+  }
+}
+
+public fn parameter(definition: view core.Definition, position: UInt64) -> (language.Mode, view types.Type)
+  uses Panic
+{
+  let parameters = match definition {
+    Function(parameters, ..) | ImplementationMethod(parameters, ..)
+    | Helper(parameters, ..) | Operation(parameters, ..) => parameters
+    _ => Panic.crash("expected an executable callee")
+  }
+  let index = match receiver(definition) {
+    Some(input) => {
+      if position == 0 { return (input.mode, input.type) }
+      position - 1
+    }
+    None => position
+  }
+  let input = parameters[index].type
+  (input.mode, input.type)
+}
+
+public fn argument_index(input: types.Input, has_receiver: Bool) -> UInt64
+  uses Panic
+{
+  match input {
+    Receiver => 0
+    Parameter(position) => if has_receiver { position + 1 } else { position }
+  }
+}
+
+public fn Contract.modified(self, position: UInt64) -> Option[List[types.Modified]]
+  uses Panic
+{
+  let parts, has_receiver = match self {
+    Named(definition) => (effects(definition).modifies, receiver(definition) is Some(_))
+    Indirect(signature, ..) => (signature.effects.modifies, false)
+    Intrinsic(Buffer(StorageSwap)) | Intrinsic(Vector(operation: Store, ..)) if position == 0 =>
+      return Some([types.Modified(input: types.Input.Parameter(position), path: [], elements: true)])
+    Invariant => return Some([])
+    Operation | Intrinsic(_) => return None
+  }
+  if parts.is_empty() { return None }
+  Some(parts.filter(fn(part) { argument_index(part.input, has_receiver) == position }))
 }
 
 fn collect_call(
-  definitions: program.Program,
-  substitution: types.Substitution, called: mir.Callee, references: mut List[specialization.Instance],
+  definitions: core.Program,
+  substitution: List[types.Argument], called: mir.Callee, references: mut List[specialization.Instance],
 )
   uses Panic, RunForever
 {
@@ -60,8 +110,8 @@ fn collect_call(
     }
     Operation(call) => {
       let subject = specialization.substitute_type(definitions, substitution, call.subject)
-      for target in operations.calls(definitions, core.OperationCall(operation: call.operation, subject: own subject)) {
-        if target is Function(callee, instantiation) {
+      for target in operations.calls(definitions, call.operation, subject).expect("Missing structural operand type") {
+        if target is Function(callee, substitution: instantiation) {
           mut references.push(specialization.Instance(definition: callee, arguments: copy instantiation))
         }
       }
@@ -71,16 +121,16 @@ fn collect_call(
 }
 
 public fn list_graph_references(
-  definitions: program.Program,
+  definitions: core.Program,
   mir_table: mir.MirTable, instance: specialization.Instance, includes_evaluated_asserts: Bool,
-  signatures: mut List[identity.DefinitionId],
 ) -> List[specialization.Instance]
   uses Panic, RunForever
 {
-  let Some(template) = mir_table.find_code(instance.definition) else { return [] }
-  let substitution = if instance.arguments.is_empty() { types.Substitution.default() } else {
-    definitions.read_signature(instance.definition).make_substitution(instance.arguments)
+  let template = match mir_table.find_body_part(instance.definition).expect("missing MIR for a reached definition") {
+    Body(code) | Initializer(code) => code
+    NoCode => return []
   }
+  let substitution = instance.arguments
   let graph: Option[view mir.Graph] = if template.reflects && instance.has_concrete_arguments() {
     Some(mir_table.instances[instance].graph)
   } else {
@@ -90,7 +140,7 @@ public fn list_graph_references(
     }
   }
   var references: List[specialization.Instance] = []
-  let visit = fn(body: mir.GraphBody) modifies references, signatures {
+  let visit = fn(body: mir.GraphBody) modifies references {
     mir.visit_accessed_places(body, fn(place) modifies references {
       if place.root is Constant(constant) { mut references.push(specialization.root(constant)) }
     })
@@ -102,31 +152,20 @@ public fn list_graph_references(
             mut references.push(specialization.Instance(definition: function, own arguments))
           }
           Basic(Call(call, ..)) => collect_call(definitions, substitution, call.callee, mut references)
-          ProvideStart(provided, can_use_tasks, ..) => for implementation in provided {
-            if can_use_tasks && implementation.requires_lock() {
-              mut signatures.push(identity.make_well_known_method_id(well_known.Method.TasksLock))
-              mut signatures.push(identity.make_well_known_method_id(well_known.Method.TasksUnlock))
-            }
+          ProvideStart(provided, ..) => for implementation in provided {
             for binding in implementation.provides {
-              let provider = definitions.read_provider(binding.impl)
-              let arguments = types.list_bound_types(provider.generics, binding.arguments).map(fn(argument) {
-                types.Argument.Type(specialization.substitute_type(definitions, substitution, argument))
+              let arguments = binding.substitution.map(fn(argument) {
+                specialization.substitute_argument(definitions, substitution, argument)
               })
-              for method in provider.slots {
-                mut references.push(specialization.Instance(definition: method, arguments: copy arguments))
+              for method, declaration in definitions.implementation_methods {
+                if declaration.owner == binding.implementation && declaration.body is Written(phase: Runtime, ..) {
+                  mut references.push(specialization.Instance(definition: method, arguments: copy arguments))
+                }
               }
             }
           }
           Basic(_) | ProofWrite(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
         }
-      }
-      if basic.terminator is Fork(..) | For((loop: (schedule: Concurrent(..), ..), ..)) {
-        mut signatures.push(identity.make_well_known_method_id(well_known.Method.TasksOpen))
-        mut signatures.push(identity.make_well_known_method_id(well_known.Method.TasksSpawn))
-        mut signatures.push(identity.make_well_known_method_id(well_known.Method.TasksJoin))
-      }
-      if basic.terminator is Cancel(..) {
-        mut signatures.push(identity.make_well_known_method_id(well_known.Method.TasksCancel))
       }
       if basic.terminator is For(head) && head.iteration is Pull(next, ..) {
         collect_call(definitions, substitution, next, mut references)
@@ -138,4 +177,16 @@ public fn list_graph_references(
     for assertion in template.evaluated_asserts { assertion.graph.visit_bodies(visit) }
   }
   own references
+}
+
+public fn invariant_receiver(definition: core.Definition.Type) -> types.Type {
+  match definition.shape {
+    Refinement(base) => copy base
+    _ => {
+      let arguments = definition.generics.parameters.filter_map(fn(binder) {
+        if binder.id is TypeSlot(..) { Some(types.Type.Parameter(binder.id)) } else { None }
+      })
+      types.Type.Named(types.AppliedType(definition: definition.header.id, own arguments))
+    }
+  }
 }

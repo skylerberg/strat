@@ -1,134 +1,49 @@
 use core
 use core.identity
-use core.program
 use core.types
 use mir.mir
 use prover
+use prover.call_edges
 use prover.encoding
 use prover.ir
 use prover.logic
 use prover.lowering.analysis as analysis_module
 use prover.lowering.graph_obligations
 use prover.lowering.lower
+use prover.lowering.recursion as recursion_module
 use prover.lowering.sizes
 use prover.lowering.symbols as symbols_module
 use prover.lowering.termination as termination_module
-use prover.call_edges
+use prover.quantification
 use prover.reachable
 use prover.size_change
 use prover.verification
-use standard.graph as graphs
 use support.path
-use type_properties
-
-internal type RecursionAnalysis(
-  cyclic_groups: reachable.CyclicComponents,
-  delegation_depths: Map[identity.DefinitionId, UInt64],
-  cycle_facts: Map[identity.DefinitionId, call_edges.CycleFacts],
-  proof_groups: reachable.CyclicComponents,
-  aborting: Set[identity.DefinitionId],
-)
 
 internal type ProgramModel(
-  core_definitions: view program.Program,
-  recursion: view RecursionAnalysis,
+  core_definitions: view core.Program,
+  recursion: view recursion_module.RecursionAnalysis,
   runs: Map[prover.Evaluation, prover.EvaluationRun],
 )
 
 internal fn ProgramModel.home_module(self, home: identity.DefinitionId) -> view path.ModulePath
   uses Panic
-  cost time O(1)
 {
-  self.core_definitions.read_declaration(home).module_path
-}
-
-fn collect_delegates(expression: core.Expression, targets: mut List[identity.DefinitionId]) {
-  match expression.kind {
-    Call(callee: (target: Function(callee, ..), ..), ..) => mut targets.push(callee)
-    Return(value: Some(value)) => collect_delegates(value, mut targets)
-    Match(scrutinees, ..) => {
-      for scrutinee in scrutinees {
-        if scrutinee is Value(value) { collect_delegates(value, mut targets) }
-      }
-    }
-    _ => {}
-  }
-}
-
-fn delegated_calls(
-  definitions: program.Program, groups: reachable.CyclicComponents, caller: identity.DefinitionId,
-) -> List[identity.DefinitionId] {
-  let Some(Function(body: Some(body), ..)) = definitions.find_definition(caller) else { return [] }
-  var targets: List[identity.DefinitionId] = []
-  for statement in body.statements {
-    match statement.kind {
-      Let(value: Value(expression), is_proof: false, ..) | Evaluate(expression) | Assign(value: expression, ..) => {
-        collect_delegates(expression, mut targets)
-      }
-      _ => {}
-    }
-  }
-  if body.value is Some(value) { collect_delegates(value, mut targets) }
-  mut targets.retain(fn(target) { groups.same_component(caller, target) })
-  targets
-}
-
-fn delegation_depths(definitions: program.Program, groups: reachable.CyclicComponents) -> Map[identity.DefinitionId, UInt64]
-  uses Panic, RunForever
-{
-  var depths: Map[identity.DefinitionId, UInt64] = [:]
-  for members in groups.members {
-    if members.length() < 2 { continue }
-    var edges: Map[identity.DefinitionId, List[identity.DefinitionId]] = [:]
-    for caller in members {
-      mut edges.insert(caller, delegated_calls(definitions, groups, caller))
-    }
-    for component in graphs.strongly_connected_components(members, fn(caller) { copy edges[caller] }) {
-      var depth: UInt64 = 0
-      for caller in component {
-        for target in edges[caller] {
-          if depths.get(target) is Some(child) && child >= depth { depth = child + 1 }
-        }
-      }
-      for caller in component { mut depths.insert(caller, depth) }
-    }
-  }
-  depths
-}
-
-internal fn RecursionAnalysis.build(
-  definitions: program.Program, graph: reachable.DependencyGraph, facts: own Map[identity.DefinitionId, call_edges.NodeFacts],
-) -> RecursionAnalysis
-  uses Panic, RunForever
-{
-  let proof_groups = reachable.CyclicComponents.build(graph.nodes, graph.proof_dependencies)
-  var cycle_facts: Map[identity.DefinitionId, call_edges.CycleFacts] = [:]
-  for id, node in own facts {
-    if proof_groups.contains(id) { mut cycle_facts.insert(id, own node.cycles) }
-  }
-  let cyclic_groups = reachable.CyclicComponents.build(graph.nodes, graph.references)
-  RecursionAnalysis(
-    delegation_depths: delegation_depths(definitions, cyclic_groups),
-    own cyclic_groups,
-    own cycle_facts,
-    own proof_groups,
-    aborting: reachable.list_aborting_definitions(graph),
-  )
+  let home_module, _ = self.core_definitions.find(home).expect("Missing proof owner").source()
+  home_module
 }
 
 internal fn lower_unit(
   model: ProgramModel,
   termination: TerminationAnalysis,
   graph: reachable.DependencyGraph,
-  mir_table: mir.MirTable,
+  executable: Option[view mir.Graph],
   ownership_facts: mir.OwnershipFacts,
-  definition_id: identity.DefinitionId,
+  definition: core.Definition,
 ) -> ir.ProofUnit
   uses Panic, RunForever
 {
-  let Some(definition) = model.core_definitions.find_definition(definition_id) else {
-    return ir.ProofUnit.empty(arena: logic.Arena.create())
-  }
+  let definition_id = definition.id()
   if definition is Capability(..) {
     return ir.ProofUnit.empty(arena: logic.Arena.create())
   }
@@ -149,11 +64,11 @@ internal fn lower_unit(
     Type as declared_type =>
       mut tasks.append(lower.verify_type_clauses(mut symbols, model, declared_type))
     Constant as constant =>
-      mut tasks.append(lower.verify_constant_initializer(mut symbols, model, mir_table, ownership_facts, constant))
-    Capability(..) | Provider(..) => {}
-    Function(..) | Test(..) => {
+      mut tasks.append(lower.verify_constant_initializer(mut symbols, model, executable, ownership_facts, constant))
+    Capability(..) | Implementation(..) | Operation(..) => {}
+    Function(..) | Helper(..) | ImplementationMethod(..) | Theorem(..) | Test(..) | TestProvider(..) => {
       mut tasks.append(lower.verify_function_definition(
-        mut symbols, model, graph, mir_table, ownership_facts, definition,
+        mut symbols, model, graph, executable, ownership_facts, definition,
         needs_comparisons: termination.needs_comparisons.contains(definition_id),
       ))
     }
@@ -245,7 +160,7 @@ internal fn list_termination_failures(
           let has_measure = sizes.has_measure(model, definition: call.caller)
           verification.Failure(
             site: verification.Site(
-              location: symbols_module.locate(call.caller, call.origin),
+              location: verification.locate(call.caller, call.origin),
               builtins: [],
               obligation: termination_module.call_obligation(call, has_measure),
             ),

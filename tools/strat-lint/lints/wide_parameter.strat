@@ -1,107 +1,54 @@
 use core
-use core.core_walk
 use core.identity
-use core.program
 use core.types
+use core.walk as core_walk
 use declarations.names
-use standard.numbers.integers
-use strat_lint.lints.table_lookup
+use strat_lint.lints.unused_parameter
 use support.format
-use type_checker.parsed
+use support.source
 
 internal let largest_reported_read_count: UInt64 = 2
 
 type ParameterReads(
-  local: core.Local,
+  binding: core.Binding,
   record_type: types.Type,
   field_names: List[String],
-  local_use_count: UInt64,
-  field_read_count: UInt64,
-  recursive_pass_count: UInt64,
+  is_used_whole: Bool,
   read_fields: List[types.FieldIndex],
 )
 
-internal fn ParameterReads.is_used_whole(self) -> Bool {
-  self.local_use_count > integers.saturating_add(self.field_read_count, self.recursive_pass_count)
-}
-
-type FieldReadCollector(function: identity.DefinitionId, parameter_locals: List[core.Local], parameters: List[ParameterReads])
-
-fn FieldReadCollector.visit(mut self, node: core_walk.Part) {
-  match node {
-    Expression(expression) => {
-      let Call(callee: called, arguments, ..) = expression.kind else {
-        return
-      }
-      let Function(callee, ..) = called.target else {
-        return
-      }
-      if callee != self.function {
-        return
-      }
-      for position, argument in arguments.enumerate() {
-        if table_lookup.find_operand_local(argument.value) is Some(local) && self.parameter_locals.get(position) == Some(local) {
-          for reads in mut self.parameters {
-            if reads.local == local {
-              reads.recursive_pass_count = integers.saturating_add(reads.recursive_pass_count, 1)
-            }
-          }
-        }
-      }
+fn record_read(parameters: mut List[ParameterReads], forwarded: Set[source.NodeId], node: core_walk.Part) {
+  let Place(place) = node else { return }
+  let Local(local, origin, ..) = place.root else { return }
+  if origin is Written(id) && forwarded.contains(id) { return }
+  for reads in mut parameters {
+    if reads.binding.id != local { continue }
+    if place.projections.first() is Some((kind: Field(index: field, ..), ..)) {
+      if !reads.read_fields.contains(field) { mut reads.read_fields.push(field) }
+    } else {
+      reads.is_used_whole = true
     }
-    Place(place) => {
-      let Local(local, ..) = place.root else {
-        return
-      }
-      for reads in mut self.parameters {
-        if reads.local == local {
-          reads.local_use_count = integers.saturating_add(reads.local_use_count, 1)
-          if place.projections.get(0) is Some(Field(selection: (field, ..), ..)) {
-            reads.field_read_count = integers.saturating_add(reads.field_read_count, 1)
-            if !reads.read_fields.contains(field) {
-              mut reads.read_fields.push(field)
-            }
-          }
-        }
-      }
-    }
-    _ => {}
   }
 }
 
-fn list_record_field_names(definitions: program.Program, parameter_type: types.Type) -> List[String] {
-  let Declared(definition, ..) = types.strip_view(parameter_type) else {
+fn list_record_field_names(definitions: core.Program, parameter_type: types.Type) -> List[String] {
+  let Named((definition, ..)) = types.strip_view(parameter_type) else {
     return []
   }
-  match definitions.find_type(definition) {
-    Some(type_interface) => match type_interface.shape {
-      Record(fields, ..) => fields.map(fn(field) { copy field.field_name })
+  match definitions.types.get(definition) {
+    Some(type_interface) if !(type_interface.clauses is Checked(..)) => match type_interface.shape {
+      Record(fields, ..) => fields.map(fn(field) { copy field.name })
       _ => []
     }
-    None => []
+    _ => []
   }
 }
 
-internal fn is_opaque_to_callers(declaration_table: names.DeclarationTable, function: core.Declaration, record_type: types.Type) -> Bool {
-  let Declared(definition, ..) = record_type else {
+internal fn is_opaque_to_callers(declaration_table: names.DeclarationTable, function: names.Declaration, record_type: types.Type) -> Bool {
+  let Named((definition, ..)) = record_type else {
     return false
   }
-  function.visibility is Public && declaration_table.find_declaration(definition) is Some(record) && record.visibility is PublicOpaque
-}
-
-internal fn may_declare_invariant(file_table: parsed.Files, record_type: types.Type) -> Bool {
-  let Declared(definition, ..) = record_type else {
-    return true
-  }
-  match file_table.find_definition(definition) {
-    Some(written) => match written.syntax {
-      TypeDefinition(body, clauses, ..) =>
-        clauses.any(fn(clause) { clause.syntax is TypeInvariant(_) })
-          || (body is Variants(variants) && variants.any(fn(variant) { !variant.syntax.invariants.is_empty() }))
-      _ => true
-    }
-    None => true
-  }
+  function.header.visibility is Public && declaration_table.find_declaration(definition) is Some(record) && record.header.visibility is PublicOpaque
 }
 
 fn has_same_fields(first: List[types.FieldIndex], second: List[types.FieldIndex]) -> Bool {
@@ -111,8 +58,8 @@ fn has_same_fields(first: List[types.FieldIndex], second: List[types.FieldIndex]
 internal fn is_relation_operand(all_reads: List[ParameterReads], reads: ParameterReads) -> Bool {
   reads.read_fields.length() > 1
     && all_reads.any(fn(other) {
-      other.local != reads.local
-        && !other.is_used_whole()
+      other.binding.id != reads.binding.id
+        && !other.is_used_whole
         && other.record_type == reads.record_type
         && has_same_fields(other.read_fields, reads.read_fields)
     })
@@ -130,32 +77,31 @@ internal fn show_field_list(field_names: List[String], fields: List[types.FieldI
 }
 
 internal fn list_parameter_reads(
-  definitions: program.Program,
+  definitions: core.Program,
   function: identity.DefinitionId,
   parameters: List[core.Parameter],
   form: core.Definition,
 ) -> List[ParameterReads] {
-  var collector = FieldReadCollector(function, parameter_locals: parameters.map(fn(parameter) { copy parameter.local }), parameters: [])
+  var reads: List[ParameterReads] = []
   for parameter in parameters {
-    if !(parameter.local is SelfLocal) {
-      let field_names = list_record_field_names(definitions, parameter.type)
+    if parameter.binding.name is Some(_) {
+      let field_names = list_record_field_names(definitions, parameter.type.type)
       if field_names.length() > 1 {
-        mut collector.parameters.push(
+        mut reads.push(
           ParameterReads(
-            local: copy parameter.local,
-            record_type: copy types.strip_view(parameter.type),
+            binding: copy parameter.binding,
+            record_type: copy types.strip_view(parameter.type.type),
             own field_names,
-            local_use_count: 0,
-            field_read_count: 0,
-            recursive_pass_count: 0,
+            is_used_whole: false,
             read_fields: [],
           ),
         )
       }
     }
   }
-  if !collector.parameters.is_empty() {
-    core_walk.walk_definition(core_walk.Reach.Everything, fn(node) modifies collector { mut collector.visit(node) }, form)
+  if !reads.is_empty() {
+    let forwarded = unused_parameter.list_forwarded_reads(function, form)
+    core_walk.walk_definition(core_walk.Reach.Everything, fn(node) modifies reads { record_read(mut reads, forwarded, node) }, form)
   }
-  own collector.parameters
+  own reads
 }

@@ -4,6 +4,8 @@ use database.schema
 use database.statements
 use database.store
 use standard.sqlite
+use support.language
+use support.profile
 
 internal fn add_dependency(
   edges: mut sqlite.Rows,
@@ -14,26 +16,8 @@ internal fn add_dependency(
 ) {
   statements.add_key(mut edges, package_id, definition_id)
   mut edges.integer(kind.code())
-  mut edges.blob(schema.encode_id_pair(target_id.high, target_id.low))
-  mut edges.integer(0)
-  mut edges.null()
+  mut edges.blob(schema.encode_definition_id(target_id))
   mut edges.end_row()
-}
-
-fn add_names(
-  edges: mut sqlite.Rows,
-  package_id: UInt64,
-  definition_id: identity.DefinitionId,
-  names: List[database.NameWrite],
-) {
-  for ordinal, name in names.enumerate() {
-    statements.add_key(mut edges, package_id, definition_id)
-    mut edges.integer(schema.DependencyKind.Name(name.kind).code())
-    mut edges.blob(schema.encode_id_pair(name.target.high, name.target.low))
-    mut edges.integer(ordinal.to_signed_bits())
-    mut edges.blob(name.detail)
-    mut edges.end_row()
-  }
 }
 
 internal fn select_writes(arguments: List[sqlite.Value]) -> Result[Unit, sqlite.Error]
@@ -54,16 +38,14 @@ internal fn select_writes(arguments: List[sqlite.Value]) -> Result[Unit, sqlite.
 internal fn delete_obsolete_dependencies_sql(roles: List[schema.DependencyKind]) -> String {
   """
   WITH obsolete AS MATERIALIZED (
-    SELECT written.package_id, written.def_id, edge.input_kind, edge.target_def_id, edge.ordinal, edge.detail
+    SELECT written.package_id, written.def_id, edge.input_kind, edge.target_def_id
     FROM temp.written_declaration written CROSS JOIN declaration_dependency edge
       ON edge.dependent_package_id = written.package_id AND edge.dependent_def_id = written.def_id
     WHERE edge.input_kind IN (${schema.dependency_codes(roles)})
-    EXCEPT SELECT c0, c1, c2, c3, c4, c5 FROM strat_rows(?1)
+    EXCEPT SELECT c0, c1, c2, c3 FROM strat_rows(?1)
   )
   DELETE FROM declaration_dependency
-  WHERE (dependent_package_id, dependent_def_id, input_kind, target_def_id, ordinal) IN (
-    SELECT package_id, def_id, input_kind, target_def_id, ordinal FROM obsolete
-  )
+  WHERE (dependent_package_id, dependent_def_id, input_kind, target_def_id) IN obsolete
   """
 }
 
@@ -81,12 +63,12 @@ fn insert_dependencies(arguments: List[sqlite.Value]) -> Result[Unit, sqlite.Err
 {
   let _ = statements.Sql.execute(
     """
-    INSERT INTO declaration_dependency (dependent_package_id, dependent_def_id, input_kind, target_def_id, ordinal, detail)
-    SELECT c0, c1, c2, c3, c4, c5 FROM strat_rows(?1)
+    INSERT INTO declaration_dependency (dependent_package_id, dependent_def_id, input_kind, target_def_id)
+    SELECT c0, c1, c2, c3 FROM strat_rows(?1)
     CROSS JOIN declaration d ON d.package_id = c0 AND d.def_id = c1
     WHERE NOT EXISTS (
       SELECT 1 FROM declaration_dependency
-      WHERE dependent_package_id = c0 AND dependent_def_id = c1 AND input_kind = c2 AND target_def_id = c3 AND ordinal = c4
+      WHERE dependent_package_id = c0 AND dependent_def_id = c1 AND input_kind = c2 AND target_def_id = c3
     )
     """,
     arguments,
@@ -136,7 +118,6 @@ internal fn persist_proofs(
   for entry in writes {
     statements.add_key(mut batch, entry.package_id, entry.definition_id)
     mut batch.blob(entry.proof_bytes)
-    statements.add_optional_blob(mut batch, entry.comparisons)
     mut batch.end_row()
     for target in entry.contracts {
       add_dependency(mut edges, entry.package_id, entry.definition_id, schema.DependencyKind.Contract, target)
@@ -158,9 +139,9 @@ internal fn persist_proofs(
   select_writes(arguments)?
   let _ = statements.Sql.execute(
     """
-    ${statements.batch_sql(["proof", "comparisons"])}
-    INSERT INTO declaration_proof (package_id, def_id, proof, comparisons)
-    SELECT package_id, def_id, proof, comparisons FROM batch JOIN temp.written_declaration USING (package_id, def_id)
+    ${statements.batch_sql(["proof"])}
+    INSERT INTO declaration_proof (package_id, def_id, proof)
+    SELECT package_id, def_id, proof FROM batch JOIN temp.written_declaration USING (package_id, def_id)
     """,
     arguments,
   )?
@@ -220,6 +201,22 @@ internal fn persist_artifacts(writes: List[database.ProfileArtifactWrite]) -> Re
   Ok(Unit)
 }
 
+let volatile_dependents_sql: String = execution_dependents_sql(
+  seeds: "SELECT c0, c1 FROM strat_rows(?2)",
+  package_ctes: store.package_dependency_ctes_sql(dependent_packages_sql: "SELECT package_id FROM batch"),
+)
+
+internal let insert_test_results_sql: String =
+  """
+  ${statements.batch_sql(["profile", "test_result", "uses_positions"])},
+  ${volatile_dependents_sql}
+  INSERT INTO profile_artifact (package_id, def_id, profile, test_result, uses_positions)
+  SELECT package_id, def_id, profile, test_result, uses_positions FROM batch
+  WHERE (package_id, def_id) NOT IN affected
+  ON CONFLICT (package_id, def_id, profile) DO UPDATE SET
+    test_result = excluded.test_result, uses_positions = excluded.uses_positions
+  """
+
 internal fn persist_test_results(writes: List[database.TestResultWrite], volatile: List[database.PackageDeclaration]) -> Result[Unit, sqlite.Error]
   uses statements.Sql
   cost calls(statements.Sql) <= 1
@@ -232,17 +229,36 @@ internal fn persist_test_results(writes: List[database.TestResultWrite], volatil
     mut batch.integer(if entry.uses_positions { 1 } else { 0 })
     mut batch.end_row()
   }
+  let _ = statements.Sql.execute(insert_test_results_sql, [own batch.argument(), store.declarations_value(volatile)])?
+  Ok(Unit)
+}
+
+internal fn persist_foreign_digests(writes: List[database.ForeignDigestWrite], build_profile: profile.Profile) -> Result[Unit, sqlite.Error]
+  uses statements.Sql
+  cost calls(statements.Sql) <= 2
+{
+  var batch = sqlite.Rows.new()
+  for entry in writes {
+    statements.add_key(mut batch, entry.package_id, entry.definition_id)
+    mut batch.blob(entry.digest)
+    mut batch.end_row()
+  }
+  let arguments = [own batch.argument(), sqlite.Value.Integer(value: schema.profile_code(build_profile))]
+  invalidate_tests(
+    """
+    SELECT c0, c1 FROM strat_rows(?1)
+    LEFT JOIN profile_artifact stored ON stored.package_id = c0 AND stored.def_id = c1 AND stored.profile = ?2
+    WHERE stored.foreign_digest IS NOT c2
+    """,
+    arguments, filter: TestFilter.InProfile,
+  )?
   let _ = statements.Sql.execute(
     """
-    ${statements.batch_sql(["profile", "test_result", "uses_positions"])},
-    ${execution_dependents_sql("SELECT c0, c1 FROM strat_rows(?2)")}
-    INSERT INTO profile_artifact (package_id, def_id, profile, test_result, uses_positions)
-    SELECT package_id, def_id, profile, test_result, uses_positions FROM batch
-    WHERE (package_id, def_id) NOT IN affected
-    ON CONFLICT (package_id, def_id, profile) DO UPDATE SET
-      test_result = excluded.test_result, uses_positions = excluded.uses_positions
+    INSERT INTO profile_artifact (package_id, def_id, profile, foreign_digest)
+    SELECT c0, c1, ?2, c2 FROM strat_rows(?1) WHERE true
+    ON CONFLICT (package_id, def_id, profile) DO UPDATE SET foreign_digest = excluded.foreign_digest
     """,
-    [own batch.argument(), store.declarations_value(volatile)],
+    arguments,
   )?
   Ok(Unit)
 }
@@ -278,27 +294,38 @@ internal let changed_interface_users_sql: String = declaration_dependents_sql(re
 
 internal let removed_declaration_users_sql: String = declaration_dependents_sql(removed: true)
 
-internal let execution_inputs: List[schema.DependencyKind] =
-  schema.with_names([schema.DependencyKind.Evaluation, schema.DependencyKind.Interface])
+internal let execution_inputs: List[schema.DependencyKind] = [
+  schema.DependencyKind.BodyReference, schema.DependencyKind.Evaluation, schema.DependencyKind.Interface, schema.DependencyKind.ContractReference,
+]
 
-fn execution_dependents_sql(seeds: String) -> String {
+fn execution_dependents_sql(seeds: String, package_ctes: String) -> String {
   """
   roots(package_id, def_id) AS (${seeds}),
-  ${store.package_dependent_ctes_sql(seed_packages_sql: "SELECT DISTINCT package_id FROM roots")},
+  ${package_ctes},
   ${store.reaches_by_edges_sql(closure: "affected", seeds: "roots", kinds: execution_inputs)}
   """
 }
 
-internal fn invalidate_tests(seeds: String, arguments: List[sqlite.Value], positions_only: Bool) -> Result[Unit, sqlite.Error]
+internal type TestFilter = All | UsesPositions | InProfile
+
+internal fn invalidate_tests(seeds: String, arguments: List[sqlite.Value], filter: TestFilter) -> Result[Unit, sqlite.Error]
   uses statements.Sql
   cost calls(statements.Sql) <= 1
 {
-  let filter = if positions_only { "test_result IS NOT NULL AND uses_positions" } else { "test_result IS NOT NULL" }
+  let condition = match filter {
+    All => "true"
+    UsesPositions => "uses_positions"
+    InProfile => "profile = ?2"
+  }
+  let dependents = execution_dependents_sql(
+    seeds,
+    package_ctes: store.package_dependent_ctes_sql(seed_packages_sql: "SELECT DISTINCT package_id FROM roots"),
+  )
   let _ = statements.Sql.execute(
     """
-    WITH RECURSIVE ${execution_dependents_sql(seeds)}
+    WITH RECURSIVE ${dependents}
     UPDATE profile_artifact SET test_result = NULL
-    WHERE ${filter} AND (package_id, def_id) IN affected
+    WHERE test_result IS NOT NULL AND ${condition} AND (package_id, def_id) IN affected
     """,
     arguments,
   )?
@@ -314,7 +341,7 @@ internal fn invalidate_users() -> Result[Unit, sqlite.Error]
     SELECT package_id, def_id FROM temp.changed_declaration
     UNION SELECT package_id, def_id FROM temp.affected_declaration
     """,
-    [], positions_only: false,
+    [], filter: TestFilter.All,
   )?
   let _ = statements.Sql.execute(
     """
@@ -330,21 +357,47 @@ internal fn invalidate_users() -> Result[Unit, sqlite.Error]
 
 internal fn persist_core(writes: List[database.CoreWrite]) -> Result[Unit, sqlite.Error]
   uses statements.Sql
-  cost calls(statements.Sql) <= 15
+  cost calls(statements.Sql) <= 16
 {
   var batch = sqlite.Rows.new()
   var edges = sqlite.Rows.new()
+  var members = sqlite.Rows.new()
   for entry in writes {
+    if entry.definition_id is ImplementationMethod(key) | Helper(key) {
+      statements.add_key(mut members, entry.package_id, entry.definition_id)
+      mut members.blob(schema.encode_id_pair(key.high, key.low))
+      mut members.end_row()
+    }
     statements.add_key(mut batch, entry.package_id, entry.definition_id)
     mut batch.blob(entry.interface_hash)
     mut batch.blob(entry.definition)
-    add_names(mut edges, entry.package_id, entry.definition_id, entry.names)
+    for target in entry.references {
+      add_dependency(mut edges, entry.package_id, entry.definition_id, schema.DependencyKind.BodyReference, target)
+    }
     mut batch.end_row()
+    if entry.container is Some(owner) {
+      add_dependency(mut edges, entry.package_id, entry.definition_id, schema.DependencyKind.Membership, owner)
+    }
+    for target in entry.contract_inputs {
+      add_dependency(mut edges, entry.package_id, entry.definition_id, schema.DependencyKind.ContractReference, target)
+    }
     for target in entry.signature_inputs {
       add_dependency(mut edges, entry.package_id, entry.definition_id, schema.DependencyKind.Interface, target)
     }
   }
   let arguments = [own batch.argument()]
+  if !members.is_empty() {
+    let _ = statements.Sql.execute(
+      """
+      UPDATE declaration AS d SET def_id = member.c1
+      FROM strat_rows(?1) member
+      WHERE d.package_id = member.c0 AND substr(d.def_id, 2) = member.c2
+        AND d.kind = ${schema.definition_kind_code(language.DefinitionKind.Method)}
+        AND d.invalid = 1 AND d.def_id != member.c1
+      """,
+      [own members.argument()],
+    )?
+  }
   select_writes(arguments)?
   let changed = statements.Sql.execute(
     """
@@ -387,7 +440,9 @@ internal fn persist_core(writes: List[database.CoreWrite]) -> Result[Unit, sqlit
     invalidate_users()?
     let _ = statements.Sql.execute("DELETE FROM temp.changed_declaration", [])?
   }
-  replace_dependencies(dependencies, schema.with_names([schema.DependencyKind.Interface]))?
+  replace_dependencies(dependencies, [
+    schema.DependencyKind.Interface, schema.DependencyKind.ContractReference, schema.DependencyKind.BodyReference, schema.DependencyKind.Membership,
+  ])?
   clear_writes()
 }
 
@@ -436,22 +491,23 @@ fn persist_run_sites(batch: own sqlite.Rows) -> Result[Unit, sqlite.Error]
   Ok(Unit)
 }
 
+internal let discard_changed_code_sql: String =
+  """
+  UPDATE declaration SET code_revision = NULL FROM (
+    SELECT package_id, def_id FROM temp.changed_declaration WHERE body_changed
+    UNION
+    SELECT package_id, def_id FROM temp.affected_declaration WHERE invalidates_lowered
+  ) discarded
+  WHERE declaration.package_id = discarded.package_id AND declaration.def_id = discarded.def_id
+  """
+
 fn invalidate_proof_inputs() -> Result[Unit, sqlite.Error]
   uses statements.Sql
   cost calls(statements.Sql) <= 7
 {
-  invalidate_tests("SELECT package_id, def_id FROM temp.changed_declaration WHERE body_changed", [], positions_only: false)?
+  invalidate_tests("SELECT package_id, def_id FROM temp.changed_declaration WHERE body_changed", [], filter: TestFilter.All)?
   invalidate_proofs(store.select_proof_dependents_sql)?
-  let _ = statements.Sql.execute(
-    """
-    UPDATE declaration SET code_revision = NULL WHERE (package_id, def_id) IN (
-      SELECT package_id, def_id FROM temp.changed_declaration WHERE body_changed
-      UNION ALL
-      SELECT package_id, def_id FROM temp.affected_declaration WHERE invalidates_lowered
-    )
-    """,
-    [],
-  )?
+  let _ = statements.Sql.execute(discard_changed_code_sql, [])?
   let _ = statements.Sql.execute("DELETE FROM temp.affected_declaration", [])?
   store.remove_edges_of_changed(schema.DependencyKind.Reference)?
   let _ = statements.Sql.execute("DELETE FROM temp.changed_declaration", [])?
