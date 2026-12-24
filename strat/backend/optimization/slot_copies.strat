@@ -1,4 +1,5 @@
 use backend.optimization.addresses
+use backend.optimization.contents_origins
 use backend.optimization.dead_stores
 use backend.optimization.escapes
 use backend.optimization.expressions
@@ -14,14 +15,11 @@ use backend.ssa.dominance
 use backend.ssa.graph
 use backend.ssa.graph_walks
 use backend.ssa.memory_flow
+use backend.ssa.value_homes
 use backend.ssa.value_replacement
 use backend.ssa.value_table
 use standard.numbers.integers
 use standard.ordering
-
-type DefinitionPoint =
-  | ParameterBlock(block: ssa.BlockId)
-  | StepPoint(block: ssa.BlockId, index: UInt64)
 
 type EdgePair(source: UInt64, target: UInt64)
 
@@ -260,12 +258,12 @@ type RegionAccesses(
 
 type AddressBase(root: ssa.ValueId, indices: List[addresses.ScaledIndex])
 
-type StatedBytes(position: step_flags.StepPosition, offset: UInt64, end: UInt64)
+type StatedBytes(stated_at: dominance.Point, offset: UInt64, end: UInt64)
 
 let max_claims_of_address: UInt64 = 32
 
 type SlotCopyIndex(
-  definitions: List[Option[DefinitionPoint]],
+  origins: contents_origins.ContentsOrigins,
   stated: Map[AddressBase, List[StatedBytes]],
   regions: List[RegionAccesses],
   calls: List[List[step_flags.StepPosition]],
@@ -280,17 +278,11 @@ fn SlotCopyIndex.record_step(mut self, values: List[ssa.Value], value: ssa.Value
   }
 }
 
-fn SlotCopyIndex.record_definition(mut self, value: ssa.ValueId, point: DefinitionPoint) {
-  if value.index < self.definitions.length() {
-    self.definitions[value.index] = Some(point)
-  }
-}
-
-fn SlotCopyIndex.record_claim(mut self, address: addresses.Address, bytes: UInt64, position: step_flags.StepPosition) {
+fn SlotCopyIndex.record_claim(mut self, address: addresses.Address, bytes: UInt64, stated_at: dominance.Point) {
   let Some(end) = integers.checked_add(address.offset, bytes) else { return }
   let base = AddressBase(root: address.root, indices: copy address.indices)
   let stated = mut self.stated.get_or_insert(own base, default: [])
-  if stated.length() < max_claims_of_address { mut stated.push(StatedBytes(position, offset: address.offset, end)) }
+  if stated.length() < max_claims_of_address { mut stated.push(StatedBytes(stated_at, offset: address.offset, end)) }
 }
 
 fn SlotCopyIndex.record_call_operand(
@@ -309,13 +301,11 @@ fn SlotCopyIndex.record_call_operand(
 internal fn index_slot_copies(draft: ssa.Draft) -> SlotCopyIndex {
   var index = SlotCopyIndex(
     calls: List.filled([], count: draft.header.slots.length()),
-    definitions: List.filled(None, count: draft.values.length()), stated: [:],
+    origins: contents_origins.find_contents_origins(draft), stated: [:],
     regions: draft.regions.map(fn(_) { RegionAccesses(parameters: [], steps: [], edges: [], used_by_terminator: false) }),
   )
   for block_index, block in draft.blocks.enumerate() {
-    let block_id = ssa.BlockId(block_index)
     for parameter in block.parameters {
-      mut index.record_definition(parameter, DefinitionPoint.ParameterBlock(block: block_id))
       if ssa.find_region(draft.values, parameter) is Some(region)
         && mut index.regions.get_mut(region.index) is Some(accesses)
       {
@@ -324,50 +314,33 @@ internal fn index_slot_copies(draft: ssa.Draft) -> SlotCopyIndex {
     }
     for step_index, step in block.steps.enumerate() {
       let position = step_flags.StepPosition(block: block_index, index: step_index)
-      let point = DefinitionPoint.StepPoint(block: block_id, index: step_index)
       match step {
-        Assume(value, claim) =>
-          mut index.record_claim(addresses.locate(draft.values, address: value), bytes: claim.readable_bytes(), position)
-        Trap(output, ..) => mut index.record_definition(output, point)
-        Load(output, contents, ..) => {
-          mut index.record_step(draft.values, value: contents, position)
-          mut index.record_definition(output, point)
-        }
+        Assume(value, claim) => mut index.record_claim(
+          addresses.locate(draft.values, address: value), bytes: claim.readable_bytes(),
+          stated_at: dominance.Point(block: ssa.BlockId(block_index), position: step_index + 1),
+        )
+        Trap(..) => {}
+        Load(contents, ..) => mut index.record_step(draft.values, value: contents, position)
         Store(contents, ..) | Dead(contents, ..) => {
           mut index.record_step(draft.values, value: contents.input, position)
-          mut index.record_definition(contents.output, point)
           mut index.record_step(draft.values, value: contents.output, position)
         }
         Copy(contents, source_contents, ..) => {
           mut index.record_step(draft.values, value: contents.input, position)
           mut index.record_step(draft.values, value: source_contents, position)
-          mut index.record_definition(contents.output, point)
           mut index.record_step(draft.values, value: contents.output, position)
         }
-        Allocate(address, contents, ..) => {
-          mut index.record_definition(address, point)
-          mut index.record_definition(contents, point)
+        Allocate(contents, ..) | Free(contents, ..) | Discard(contents) | Absent(contents) =>
           mut index.record_step(draft.values, value: contents, position)
-        }
-        Free(contents, ..) | Discard(contents) => mut index.record_step(draft.values, value: contents, position)
         Adopt(output, contents) => {
           mut index.record_step(draft.values, value: contents, position)
-          mut index.record_definition(output, point)
           mut index.record_step(draft.values, value: output, position)
         }
-        Absent(contents) => {
-          mut index.record_definition(contents, point)
-          mut index.record_step(draft.values, value: contents, position)
-        }
-        AtomicLoad(output, contents, ..)
-        | AtomicUpdate(output, contents, ..)
-        | AtomicCompareExchange(output, contents, ..) => {
+        AtomicLoad(contents, ..) | AtomicUpdate(contents, ..) | AtomicCompareExchange(contents, ..) => {
           mut index.record_step(draft.values, value: contents.input, position)
-          mut index.record_definition(output, point)
-          mut index.record_definition(contents.output, point)
           mut index.record_step(draft.values, value: contents.output, position)
         }
-        Call(callee, arguments, results, effects, ..) => {
+        Call(callee, arguments, effects, ..) => {
           for argument in arguments {
             mut index.record_call_operand(draft.values, argument, position)
           }
@@ -383,15 +356,10 @@ internal fn index_slot_copies(draft: ssa.Draft) -> SlotCopyIndex {
           for write in effects.writes {
             mut index.record_step(draft.values, value: write.input, position)
           }
-          for result in results {
-            mut index.record_definition(result, point)
-          }
           for write in effects.writes {
-            mut index.record_definition(write.output, point)
             mut index.record_step(draft.values, value: write.output, position)
           }
           for created in effects.creates {
-            mut index.record_definition(created, point)
             mut index.record_step(draft.values, value: created, position)
           }
         }
@@ -416,31 +384,6 @@ internal fn index_slot_copies(draft: ssa.Draft) -> SlotCopyIndex {
     }
   }
   own index
-}
-
-fn is_available_at(
-  values: List[ssa.Value],
-  dominators: dominance.Dominators,
-  definitions: List[Option[DefinitionPoint]],
-  block: ssa.BlockId,
-  step_index: UInt64,
-  value: ssa.ValueId,
-  scratch: mut List[compaction.NumberingState],
-) -> Bool
-  requires block.index < dominators.block_count()
-{
-  if value.index >= values.length() { return false }
-  let needed = value_replacement.list_operands_first(values, mut scratch, root: value, is_known: fn(_) { false })
-  needed.all(fn(operand) {
-    match values.get(operand.index) {
-      Some(Computed(_)) => true
-      Some(Parameter(_)) => definitions.get(operand.index) is Some(Some(ParameterBlock(block: home)))
-        && dominators.dominates(home, block)
-      Some(Output(_)) => definitions.get(operand.index) is Some(Some(StepPoint(block: home, index)))
-        && (if home == block { index < step_index } else { dominators.dominates(home, block) })
-      None => false
-    }
-  })
 }
 
 type RegionBlocks(members: graph_walks.Walk, blocks: List[UInt64])
@@ -472,35 +415,24 @@ fn collect_region_blocks(
 }
 
 fn may_stop_between(
-  blocks: List[ssa.Block], is_endless: List[Bool], region: RegionBlocks, first: step_flags.StepPosition,
+  blocks: List[ssa.Block], is_endless: List[Bool], region: RegionBlocks, start: dominance.Point,
   last: step_flags.StepPosition,
 ) -> Bool {
   region.blocks.any(fn(index) {
     let Some(block) = blocks.get(index) else { return false }
     let count = block.steps.length()
     let end = if index == last.block { ordering.min(last.index, count) } else { count }
-    let start = if index == first.block { ordering.min(first.index, end) } else { 0 }
+    let first = if index == start.block.index { ordering.min(start.position, end) } else { 0 }
     (index != last.block && (block.terminator is Unreachable(_) || is_endless.get(index) == Some(true)))
-      || progress.may_stop_within(block.steps[start..end])
+      || progress.may_stop_within(block.steps[first..end])
   })
 }
 
-fn is_before(dominators: dominance.Dominators, first: step_flags.StepPosition, second: step_flags.StepPosition) -> Bool
-  requires second.block < dominators.block_count()
-{
-  if first.block == second.block {
-    first.index < second.index
-  } else {
-    dominators.dominates(ssa.BlockId(first.block), block: ssa.BlockId(second.block))
-  }
-}
-
 fn points_to_bytes_at(
-  draft: ssa.Draft, dominators: dominance.Dominators, index: SlotCopyIndex, address: addresses.Address,
-  byte_count: UInt64, position: step_flags.StepPosition,
-) -> Bool
-  requires position.block < dominators.block_count()
-{
+  function: checker.Function, index: SlotCopyIndex, address: addresses.Address, byte_count: UInt64, contents: ssa.ValueId,
+  user: dominance.Point,
+) -> Bool {
+  let draft = function.draft()
   let Some(end) = integers.checked_add(address.offset, byte_count) else { return false }
   let is_exact = address.indices.is_empty()
   if address.origin is Slot(slot) {
@@ -510,8 +442,13 @@ fn points_to_bytes_at(
     && draft.header.function.signature.has_indirect_result()
     && draft.blocks.get(0) is Some(entry)
     && entry.parameters.get(0) == Some(address.root)
-  is_result || index.stated.get(AddressBase(root: address.root, indices: copy address.indices)).unwrap_or([]).any(fn(stated) {
-    stated.offset <= address.offset && end <= stated.end && is_before(dominators, stated.position, position)
+  if is_result { return true }
+  let Some(since) = function.homes().get(index.origins.of(contents).index).unwrap_or(None) else { return false }
+  let dominators = function.graph().dominators()
+  index.stated.get(AddressBase(root: address.root, indices: copy address.indices)).unwrap_or([]).any(fn(stated) {
+    stated.offset <= address.offset && end <= stated.end
+      && dominance.precedes(dominators, since, stated.stated_at)
+      && dominance.precedes(dominators, stated.stated_at, user)
   })
 }
 
@@ -734,8 +671,7 @@ fn find_entering_contents(
 }
 
 fn analyze_slot_copy(
-  draft: ssa.Draft,
-  flow: graph.Graph,
+  function: checker.Function,
   index: SlotCopyIndex,
   escaped: List[Bool],
   isolated_slots: List[Option[ssa.SlotId]],
@@ -743,11 +679,9 @@ fn analyze_slot_copy(
   is_endless: List[Bool],
   block_index: UInt64,
   copy_index: UInt64,
-  scratch: mut List[compaction.NumberingState],
-) -> Option[SlotCopyCandidate]
-  requires ssa.values_are_ordered(draft.values)
-  requires draft.blocks.length() == flow.block_count()
-{
+) -> Option[SlotCopyCandidate] {
+  let draft = function.draft()
+  let flow = function.graph()
   let dominators = flow.dominators()
   let block = draft.blocks.get(block_index)?
   let step = block.steps.get(copy_index)?
@@ -903,11 +837,11 @@ fn analyze_slot_copy(
       anchor_start_index = write_pos.index
     }
   }
-  let start = step_flags.StepPosition(block: anchor.index, index: anchor_start_index)
+  let start = dominance.Point(block: anchor, position: anchor_start_index)
   let copied_at = step_flags.StepPosition(block: block_index, index: copy_index)
-  if may_stop_between(draft.blocks, is_endless, region_blocks, first: start, last: copied_at)
+  if may_stop_between(draft.blocks, is_endless, region_blocks, start, last: copied_at)
     && !points_to_bytes_at(
-      draft, dominators, index, addresses.locate(draft.values, address: target), byte_count, position: start,
+      function, index, addresses.locate(draft.values, address: target), byte_count, contents: contents.input, user: start,
     )
   {
     return None
@@ -952,16 +886,7 @@ fn analyze_slot_copy(
       mut removed_steps.push(discard.position)
     }
   }
-  if !is_available_at(
-    draft.values,
-    dominators,
-    definitions: index.definitions,
-    block: anchor,
-    step_index: anchor_start_index,
-    value: target,
-    mut scratch,
-  )
-  {
+  if !value_homes.is_available(function.homes(), dominators, target, user: start) {
     return None
   }
   var hoisted_absent: Option[step_flags.StepPosition] = None
@@ -997,15 +922,7 @@ fn analyze_slot_copy(
     }
   }
   if hoisted_absent is None
-    && !is_available_at(
-      draft.values,
-      dominators,
-      definitions: index.definitions,
-      block: anchor,
-      step_index: anchor_start_index,
-      value: contents.input,
-    mut scratch,
-    )
+    && !value_homes.is_available(function.homes(), dominators, contents.input, user: start)
   {
     return None
   }
@@ -1120,15 +1037,13 @@ internal fn find_slot_copy_candidates(function: checker.Function, positions: Lis
     filled_until: [:],
   )
   var claimed_steps: List[Bool] = List.filled(false, count: demands.layout.total)
-  var scratch: List[compaction.NumberingState] = List.filled(compaction.NumberingState.Unseen, count: draft.values.length())
   var selected: List[SlotCopyCandidate] = []
   for position in eligible {
     if !demands.has_step(position.block, position.index) {
       continue
     }
     let Some(candidate) = analyze_slot_copy(
-      draft,
-      function.graph(),
+      function,
       index,
       escaped,
       isolated_slots,
@@ -1136,7 +1051,6 @@ internal fn find_slot_copy_candidates(function: checker.Function, positions: Lis
       is_endless,
       block_index: position.block,
       copy_index: position.index,
-      mut scratch,
     ) else {
       continue
     }

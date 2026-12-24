@@ -1,0 +1,157 @@
+use backend.examples
+use backend.interpreter
+use backend.optimization.loops
+use backend.optimization.memory
+use backend.optimization.slot_copies
+use backend.scalar
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.drafting
+
+type Freed(
+  region: ssa.RegionId, address: ssa.ValueId, count: ssa.ValueId, is_retained: ssa.ValueId, joined: ssa.BlockId,
+  contents: ssa.ValueId,
+)
+
+fn free_claimed_object(builder: mut drafting.Builder) -> Freed
+  ensures result.joined.index < builder.block_count()
+{
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.Allocated(0))
+  let entry = mut builder.add_block()
+  let frees = mut builder.add_block()
+  let retains = mut builder.add_block()
+  let joined = mut builder.add_block()
+  let is_freed = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let count = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let bytes = memory.number(mut builder, bits: 8)
+  let one = memory.number(mut builder, bits: 1)
+  let address = mut builder.output(ssa.ValueType.Scalar(memory.pointer))
+  let allocated = mut builder.output(ssa.ValueType.Contents(region))
+  mut builder.add_step(entry, ssa.Step.Allocate(address, bytes, contents: allocated, site: None))
+  let stored = memory.store(mut builder, entry, region, address, value: count, contents: allocated)
+  mut builder.add_step(entry, examples.assume_readable(address, bytes: 8))
+  let is_retained = memory.is_less(mut builder, is_freed, right: one)
+  mut builder.finish_block(entry, memory.branch(is_retained, yes: retains, no: frees))
+  mut builder.add_step(frees, ssa.Step.Free(address, bytes, contents: stored, site: None))
+  mut builder.finish_block(frees, memory.jump(joined, [memory.absent(mut builder, frees, region)]))
+  mut builder.finish_block(retains, memory.jump(joined, [stored]))
+  let contents = mut builder.add_parameter(joined, ssa.ValueType.Contents(region))
+  Freed(region, address, count, is_retained, joined, contents)
+}
+
+fn build_guarded_read() -> checker.Function
+  uses Panic
+{
+  var builder = memory.start([memory.word, memory.word], results: [memory.word])
+  let (address, count, is_retained, joined, contents, ..) = free_claimed_object(mut builder)
+  let head = mut builder.add_block()
+  let reads = mut builder.add_block()
+  let latch = mut builder.add_block()
+  let done = mut builder.add_block()
+  let zero = memory.number(mut builder, bits: 0)
+  let one = memory.number(mut builder, bits: 1)
+  mut builder.finish_block(joined, memory.jump(head, [zero, zero]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  mut builder.finish_block(head, ssa.Terminator.Branch(
+    condition: is_retained, yes: ssa.Edge(target: reads, arguments: []), no: ssa.Edge(target: latch, arguments: [total]),
+  ))
+  let value = memory.load(mut builder, reads, address, contents)
+  let sum = memory.add(mut builder, total, right: value)
+  mut builder.finish_block(reads, memory.jump(latch, [sum]))
+  let next_total = mut builder.add_parameter(latch, ssa.ValueType.Scalar(memory.word))
+  let next = memory.add(mut builder, index, right: one)
+  let continues = memory.is_less(mut builder, next, right: count)
+  mut builder.finish_block(latch, ssa.Terminator.Branch(
+    condition: continues, yes: ssa.Edge(target: head, arguments: [next, next_total]), no: ssa.Edge(target: done, arguments: []),
+  ))
+  mut builder.add_step(done, ssa.Step.Discard(contents))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [next_total], contents: []))
+  memory.finish(own builder)
+}
+
+test "a read does not move out of a loop on a claim that precedes the free of the object" uses Panic, RunForever {
+  let hoisted = memory.accept_rewriting(loops.hoist_invariants(build_guarded_read()))
+  assert memory.run(hoisted, [1, 3]) == Ok([0])
+  assert memory.run(hoisted, [0, 3]) == Ok([9])
+}
+
+fn build_guarded_copy() -> checker.Function
+  uses Panic
+{
+  var builder = memory.start([memory.word, memory.word], results: [memory.word])
+  let slot = memory.add_word_slot(mut builder)
+  let slot_memory = memory.add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let (region, address, count, is_retained, joined, contents) = free_claimed_object(mut builder)
+  let waits = mut builder.add_block()
+  let copies = mut builder.add_block()
+  let source = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let empty = memory.absent(mut builder, joined, slot_memory)
+  let built = memory.store(mut builder, joined, slot_memory, address: source, value: count, contents: empty)
+  mut builder.finish_block(joined, memory.jump(waits, []))
+  mut builder.finish_block(waits, memory.branch(is_retained, yes: copies, no: waits))
+  let bytes = memory.number(mut builder, bits: 8)
+  let output = mut builder.output(ssa.ValueType.Contents(region))
+  mut builder.add_step(copies, ssa.Step.Copy(
+    target: address, source, bytes, contents: ssa.Write(input: contents, output), source_contents: built,
+  ))
+  let read = memory.load(mut builder, copies, address, contents: output)
+  mut builder.add_step(copies, ssa.Step.Discard(output))
+  mut builder.finish_block(copies, ssa.Terminator.Return(values: [read], contents: []))
+  memory.finish(own builder)
+}
+
+test "a value is not built in an object on a claim that precedes the free of the object" uses Panic, RunForever {
+  let built = memory.accept_rewriting(slot_copies.optimize_private_slots(build_guarded_copy()))
+  var limited = interpreter.Memory.empty()
+  mut limited.limit_edges(20)
+  assert memory.run_in(built, mut limited, [1, 3]) is Err(StillRunning(_))
+}
+
+fn build_read_in_nested_loop() -> checker.Function
+  uses Panic
+{
+  var builder = memory.start([memory.pointer, memory.word, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let outer = mut builder.add_block()
+  let entrance = mut builder.add_block()
+  let inner = mut builder.add_block()
+  let reads = mut builder.add_block()
+  let latch = mut builder.add_block()
+  let done = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let rows = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let columns = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let zero = memory.number(mut builder, bits: 0)
+  let one = memory.number(mut builder, bits: 1)
+  mut builder.add_step(entry, examples.assume_readable(base, bytes: 8))
+  mut builder.finish_block(entry, memory.jump(outer, [zero, zero, initial]))
+  let row = mut builder.add_parameter(outer, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(outer, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(outer, ssa.ValueType.Contents(region))
+  mut builder.finish_block(outer, memory.branch(memory.is_less(mut builder, row, right: rows), yes: entrance, no: done))
+  mut builder.finish_block(entrance, memory.jump(inner, [zero, total]))
+  let column = mut builder.add_parameter(inner, ssa.ValueType.Scalar(memory.word))
+  let sum = mut builder.add_parameter(inner, ssa.ValueType.Scalar(memory.word))
+  mut builder.finish_block(inner, memory.branch(memory.is_less(mut builder, column, right: columns), yes: reads, no: latch))
+  let value = memory.load(mut builder, reads, address: base, contents)
+  let next_column = memory.add(mut builder, column, right: one)
+  let next_sum = memory.add(mut builder, sum, right: value)
+  mut builder.finish_block(reads, memory.jump(inner, [next_column, next_sum]))
+  let stored = memory.store(mut builder, latch, region, address: base, value: sum, contents)
+  let next_row = memory.add(mut builder, row, right: one)
+  mut builder.finish_block(latch, memory.jump(outer, [next_row, sum, stored]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: [contents]))
+  memory.finish(own builder)
+}
+
+test "a read moves out of an inner loop on a claim that precedes an outer loop that stores to the object" uses Panic, RunForever {
+  let hoisted = memory.accept_rewriting(loops.hoist_invariants(build_read_in_nested_loop()))
+  assert hoisted.draft().blocks[2].steps.any(fn(step) { step is Load(..) })
+  var heap = interpreter.Memory.empty()
+  let base = mut heap.allocate(8)
+  mut heap.write(base, word: 1)
+  assert memory.run_in(hoisted, mut heap, [base, 3, 2]) == Ok([18])
+}

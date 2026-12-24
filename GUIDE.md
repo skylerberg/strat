@@ -1033,7 +1033,8 @@ checking because `power` could be `0`.
 - **`echo expression`** prints a value of any type with its source location
   (attached to test output or stderr) and returns the value unchanged. Wrap
   `echo` in parentheses when used as an operand (`cents + (echo cents / 10)`).
-  `strat build` rejects reachable `echo` expressions.
+  `strat build` rejects reachable `echo` expressions, including one that the
+  evaluation of a reachable constant runs.
 
 ## 5. Error Handling and Capabilities
 
@@ -1892,9 +1893,12 @@ immediately (`Err(SystemError.Cancelled)`, `None`, or `Unit`);
   that every copy views and none changes; copying it takes constant time), `Counter`
   (atomic-like counter; terminates), `Limiter` (concurrency cap), and `Pool`
   (resource reuse).
-- **Shared mutable capabilities:** a provider with a `mut self` method serializes
-  the calls of `Tasks` code with a lock and forbids effectful callbacks,
-  preventing deadlock. Read-only capabilities need no lock.
+- **Shared mutable capabilities:** where `Tasks` is in scope, or may be through
+  a capability parameter, a provider with a `mut self` method serializes its
+  calls with a lock. Its operations must take no effectful callback, alone or
+  inside another value, which prevents deadlock. If only the body of `provide`
+  provides `Tasks`, the provider is rejected. A read-only provider needs no
+  lock.
 
 ```strat
 use standard.files
