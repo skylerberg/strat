@@ -59,6 +59,7 @@ type CheckedCommand =
 internal type CommandOutcome =
   | Exit(code: ExitCode)
   | RunProgram(program: files.Path, arguments: List[String])
+  | StoreFailed(error: kv.Error)
 
 type CliOptions(
   directory: Option[String],
@@ -614,6 +615,20 @@ type CheckedProgram(
 type CheckFailure =
   | Rejected(errors: workspace.Errors)
   | CannotRun(message: String)
+  | Store(error: kv.Error)
+
+fn report_check_failure(failure: own CheckFailure, is_colored: Bool, is_json: Bool) -> CommandOutcome
+  uses Console, Panic, status_line_module.StatusLine
+{
+  match own failure {
+    Rejected(errors) => {
+      diagnostics_module.print_report(sources: errors.sources, reported: own errors.diagnostics, is_colored, is_json)
+      CommandOutcome.Exit(ExitCode.failure)
+    }
+    CannotRun(message) => report_cannot_run(message)
+    Store(error) => CommandOutcome.StoreFailed(own error)
+  }
+}
 
 type EntryKind = Main | Test
 
@@ -642,12 +657,12 @@ fn run_checked_stages(
     Ok(program) =>
       (own program.sources, own program.session, own program.entries, own program.definitions)
     Err(Rejected(errors, ..)) => return Err(CheckFailure.Rejected(own errors))
-    Err(Store(error)) => return Err(CheckFailure.CannotRun("code database error: ${error.message}"))
+    Err(Store(error)) => return Err(CheckFailure.Store(own error))
   }
   let foreign_declarations = match foreign_pass.load(mut store, session, mut file_table, project_root, all_packages) {
     Ok(loaded) => own loaded
     Err(Rejected(reported)) => return Err(CheckFailure.Rejected(workspace.render_errors(file_table, own reported)))
-    Err(Store(error)) => return Err(CheckFailure.CannotRun("code database error: ${error.message}"))
+    Err(Store(error)) => return Err(CheckFailure.Store(own error))
   }
   let run = match entry_kind {
     Some(Main) => Some(compilation.RunTarget(entries: copy entries.mains, includes_tests: false))
@@ -663,7 +678,7 @@ fn run_checked_stages(
     report_progress: fn(progress) { status_line_module.show_pipeline_progress(progress) },
   ) {
     Ok(lowered) => own lowered
-    Err(error) => return Err(CheckFailure.CannotRun("code database error: ${error.message}"))
+    Err(error) => return Err(CheckFailure.Store(own error))
   }
   if own lowered.status is Err(errors) {
     return Err(CheckFailure.Rejected(workspace.render_errors(file_table, own errors)))
@@ -701,7 +716,7 @@ fn run_checked_stages(
       }
       Err(Store(error)) => {
         status_line_module.StatusLine.abandon_stage()
-        return Err(CheckFailure.CannotRun("code database error: ${error.message}"))
+        return Err(CheckFailure.Store(own error))
       }
     }
   }
@@ -750,7 +765,25 @@ fn resolve_standard_project_root(standard_root: files.Path) -> files.Path {
 
 let standard_test_time_limit_ms: UInt64 = 10000
 
+let maximum_repeats: UInt64 = 5
+
 fn run_command(options: CliOptions, is_colored: Bool) -> CommandOutcome
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, status_line_module.StatusLine, Tasks, capabilities.System
+{
+  var outcome = run_once(options, is_colored)
+  for _ in 0..maximum_repeats {
+    if !(outcome is StoreFailed((kind: Outdated, ..))) { break }
+    status_line_module.StatusLine.abandon_stage()
+    outcome = run_once(options, is_colored)
+  }
+  if outcome is StoreFailed(_) {
+    status_line_module.StatusLine.abandon_stage()
+    status_line_module.StatusLine.end_table()
+  }
+  own outcome
+}
+
+fn run_once(options: CliOptions, is_colored: Bool) -> CommandOutcome
   uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, status_line_module.StatusLine, Tasks, capabilities.System
 {
   let working_directory = match resolve_working_directory(options.directory) {
@@ -908,7 +941,7 @@ fn compile_foreign_code(
   uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, status_line_module.StatusLine, Tasks
 {
   let report_store = fn(error: own kv.Error) {
-    ForeignCodeFailure.Check(CheckFailure.CannotRun("code database error: ${error.message}"))
+    ForeignCodeFailure.Check(CheckFailure.Store(own error))
   }
   if declarations.is_empty() { return Ok([]) }
   let compiler = codegen_pass.find_c_compiler(target.project_root, target.x86_64).map_error(fn(code) { ForeignCodeFailure.Exited(code) })?
@@ -984,16 +1017,7 @@ fn execute_checked_command(
   )
   var program, foreign_declarations, session, evaluations = match own checked_stages {
     Ok(checked) => own checked
-    Err(Rejected(errors)) => {
-      diagnostics_module.print_report(
-        sources: errors.sources,
-        reported: own errors.diagnostics,
-        is_colored: is_colored,
-        is_json: options.is_json,
-      )
-      return CommandOutcome.Exit(ExitCode.failure)
-    }
-    Err(CannotRun(message)) => return report_cannot_run(message)
+    Err(failure) => return report_check_failure(own failure, is_colored, options.is_json)
   }
 
   let report_empty_json = fn() {
@@ -1008,11 +1032,7 @@ fn execute_checked_command(
       match compile_foreign_code(mut store, mut program.file_table, target, profile.Profile.Development, checked_foreign) {
         Ok(_) => {}
         Err(Exited(code)) => return CommandOutcome.Exit(code)
-        Err(Check(CannotRun(message))) => return report_cannot_run(message)
-        Err(Check(Rejected(errors))) => {
-          diagnostics_module.print_report(sources: errors.sources, reported: own errors.diagnostics, is_colored, is_json: options.is_json)
-          return CommandOutcome.Exit(ExitCode.failure)
-        }
+        Err(Check(failure)) => return report_check_failure(own failure, is_colored, options.is_json)
       }
       report_empty_json()
       let Some(written_path) = copy export_package else {
@@ -1053,12 +1073,12 @@ fn execute_checked_command(
         build_profile,
         output_path: Some(own output_path),
       )
-      match built {
+      match own built {
         Ok(_) => {
           report_empty_json()
           CommandOutcome.Exit(ExitCode.success)
         }
-        Err(code) => CommandOutcome.Exit(code)
+        Err(outcome) => own outcome
       }
     }
     RunCommand(build_profile, program_arguments) => {
@@ -1086,7 +1106,7 @@ fn execute_checked_command(
             arguments: copy program_arguments,
           )
         }
-        Err(code) => CommandOutcome.Exit(code)
+        Err(outcome) => own outcome
       }
     }
     TestCommand(name_filter, share, build_profile, output, is_verbose, ..) => {
@@ -1101,7 +1121,7 @@ fn execute_checked_command(
       mut tests.retain(fn(id) { in_share(share, program.core_definitions, id) })
       match output {
         Some(written_output) => {
-          let code = codegen_pass.build_tests_command(
+          let outcome = codegen_pass.build_tests_command(
             project_root,
             foreign_declarations,
             is_colored,
@@ -1114,8 +1134,8 @@ fn execute_checked_command(
             output_path: shown_path.place_path(working_directory, written_output),
             build_profile,
           )
-          if code == ExitCode.success { report_empty_json() }
-          CommandOutcome.Exit(code)
+          if outcome is Exit(code) && code == ExitCode.success { report_empty_json() }
+          own outcome
         }
         None => {
           let eager_foreign = mut foreign_declarations.take_packages(fn(package) {
@@ -1124,26 +1144,20 @@ fn execute_checked_command(
           let foreign_units = match compile_foreign_code(mut store, mut program.file_table, target, build_profile, eager_foreign) {
             Ok(units) => own units
             Err(Exited(code)) => return CommandOutcome.Exit(code)
-            Err(Check(CannotRun(message))) => return report_cannot_run(message)
-            Err(Check(Rejected(errors))) => {
-              diagnostics_module.print_report(sources: errors.sources, reported: own errors.diagnostics, is_colored, is_json: options.is_json)
-              return CommandOutcome.Exit(ExitCode.failure)
-            }
+            Err(Check(failure)) => return report_check_failure(own failure, is_colored, options.is_json)
           }
-          CommandOutcome.Exit(
-            codegen_pass.run_tests_command(
-              project_root,
-              foreign_units,
-              foreign_declarations,
-              x86_64,
-              target.time_limit_ms,
-              take_sources(own program, own evaluations, are_proved: !options.skip_proofs),
-              mut store,
-              session,
-              tests,
-              build_profile,
-              report_format: test_report.choose_report_format(options.is_json, is_verbose),
-            ),
+          codegen_pass.run_tests_command(
+            project_root,
+            foreign_units,
+            foreign_declarations,
+            x86_64,
+            target.time_limit_ms,
+            take_sources(own program, own evaluations, are_proved: !options.skip_proofs),
+            mut store,
+            session,
+            tests,
+            build_profile,
+            report_format: test_report.choose_report_format(options.is_json, is_verbose),
           )
         }
       }
@@ -1158,7 +1172,7 @@ fn execute_checked_command(
         Err(message) => return report_cannot_run(message)
       }
       let installed_name = codegen_pass.name_installed_program(target.name_program(entry), binary_name)
-      let code = codegen_pass.run_install_command(
+      let outcome = codegen_pass.run_install_command(
         project_root,
         foreign_declarations,
         is_colored,
@@ -1170,8 +1184,8 @@ fn execute_checked_command(
         binary_name: installed_name,
         is_json: options.is_json,
       )
-      if code == ExitCode.success { report_empty_json() }
-      CommandOutcome.Exit(code)
+      if outcome is Exit(code) && code == ExitCode.success { report_empty_json() }
+      own outcome
     }
   }
 }
@@ -1194,5 +1208,9 @@ fn main(arguments: List[String]) -> ExitCode
   match own outcome {
     Exit(code) => code
     RunProgram(program, arguments: program_arguments) => codegen_pass.run_program(program, program_arguments)
+    StoreFailed(error) => {
+      Console.print_error("error: code database error: ${error.message}\n")
+      exit_cannot_run
+    }
   }
 }
