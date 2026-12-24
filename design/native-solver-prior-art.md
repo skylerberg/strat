@@ -104,7 +104,21 @@ always states a lemma. *Read.*
 ## Tests of prior art
 
 The regressions of Z3 and cvc5 state the expected answer of each query. A
-corpus outside the repository will hold those that use the theories of Strat.
-A failure becomes a focused unit test. The satisfiable queries matter most,
-because the queries of the standard library are nearly all valid and so say
-little about soundness.
+converter keeps those that use only integers, propositions, uninterpreted
+functions and quantifiers, which leaves 659 queries. They stay outside the
+repository, and a failure becomes a focused unit test.
+
+| Expected answer | Queries | Native | Z3 |
+|---|---|---|---|
+| Satisfiable | 227 | proves none of them, refutes the claim of 136 | proves none of them |
+| Unsatisfiable | 432 | proves 268 | proves 385 |
+
+The 121 queries that Z3 proves and the native solver does not fall into these
+groups.
+
+| Group | Queries | Relevance to Strat |
+|---|---|---|
+| Quantifiers without a term to match | 87 | Low. The compiler infers triggers, and such a fact seldom holds in a program. |
+| Ground functions, mostly large puzzles | 15 | Mixed. Three small ones show a defect: a proposition that is an argument is never decided. |
+| Ground nonlinear arithmetic | 11 | High. One is that `x * m * y` is divisible by `m`. |
+| Ground linear arithmetic, with and without functions | 8 | Mixed. Most are puzzles that need a fast search. |
