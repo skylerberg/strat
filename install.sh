@@ -146,7 +146,7 @@ main() {
 
   if [ -z "${STRAT_CC:-}" ] && ! command -v clang >/dev/null 2>&1 && ! command -v cc >/dev/null 2>&1; then
     echo
-    echo "strat builds programs with a C compiler, and neither clang nor cc is on PATH. Install one,"
+    echo "strat compiles foreign C code with a C compiler, and neither clang nor cc is on PATH. Install one,"
     echo "or set STRAT_CC to its path."
   fi
 }
