@@ -51,8 +51,9 @@ ordinary type arguments. The body walk follows calls, evidence,
 substitutions, patterns and places. The frontend publishes the resulting
 references with the checked definitions.
 The evaluator receives the pattern constants from the same walk.
-Code generation starts from the reached definitions of each build and stores
-nothing.
+Code generation publishes no dependency. A development build stores the
+machine code of each function beside the digest of its lowered body, and a
+later build uses the code only if it lowers the function to the same digest.
 
 The C files of a package are part of its source hash. After the check, the
 foreign pass compiles the C of each module and records a digest of the
