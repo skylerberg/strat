@@ -2205,6 +2205,12 @@ test "cost bounds" {
   from compiled code.
 - **`assert cond by bit_vector`**: proves bitwise integer and boolean assertions
   with Z3's bit-vector theory, using the assumptions from the surrounding path.
+  An assertion over bounded integers stays in bit vectors if it uses only
+  bitwise operators, shifts, comparisons, sums, differences, and products,
+  quotients and remainders by a power of two, such as `power(2, exponent)`. It
+  then uses only the assumptions of the same form. Integers do not wrap in it.
+  Bound a value in an enclosing `requires` or `if`: a bound in the premise of
+  the assertion does not count.
 - **`assert cond by evaluation`**: evaluates a pure compile-time constant
   expression during `strat check` and makes the verified fact available to the
   prover (useful for compile-time lookup tables; prefer `ensures` for ordinary
@@ -2338,6 +2344,18 @@ uint64_t count_byte(strat_uint8_list bytes, uint8_t byte) {
 Use a companion for macros, structs, variadic functions, declarations that
 only one operating system has, and `errno`, which C must read before it
 returns.
+
+The compiler refuses these features of C in foreign code:
+
+| Feature | Reason |
+|---|---|
+| A constructor or destructor function | C would run it before or after `main`, where no capability shows its effects |
+| A thread-local variable | A task can move to another thread between two calls, and would find another value |
+| A common symbol, from the attribute `common` | Several C files would share one variable by its name |
+| An `ifunc` on Linux | The system would select its code when the program starts, before `main` |
+
+Two C files of a program cannot define the same function or variable. Declare
+it `static` where only its own file uses it.
 
 | Strat | In a companion | From a header |
 |---|---|---|
