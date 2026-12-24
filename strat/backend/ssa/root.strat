@@ -1,6 +1,7 @@
 use backend.meaning
 use backend.scalar
 use backend.signature
+use backend.ssa.updates
 use backend.symbol
 use standard.collections
 use standard.core
@@ -2167,6 +2168,21 @@ public fn Dominators.immediate_dominator(self, block: BlockId) -> BlockId
   cost time O(1)
 {
   BlockId(index: self.parents[block.index])
+}
+
+internal fn Dominators.join(self, first: BlockId, second: BlockId) -> BlockId
+  requires first.index < self.block_count() && second.index < self.block_count()
+  ensures result.index < self.block_count()
+{
+  BlockId(index: find_common_dominator(self.parents, self.depths, first.index, second.index))
+}
+
+internal type Subtree(first: UInt64, end: UInt64)
+
+internal fn Dominators.subtree(self, block: BlockId) -> Subtree
+  requires block.index < self.block_count()
+{
+  Subtree(first: self.numbering.starts[block.index], end: self.numbering.ends[block.index])
 }
 
 public proof fn Dominators.has_ancestor(self, block: BlockId, ancestor: BlockId) -> Bool
@@ -6259,7 +6275,7 @@ fn place_cold_blocks_last(
   LoweredLayout(blocks: own hot_blocks, dominators: own remapped_dominators)
 }
 
-fn is_cheap_cloneable_operation(operation: Operation) -> Bool {
+internal fn is_cheap_cloneable_operation(operation: Operation) -> Bool {
   match operation {
     Binary(
       operator: OnIntegers(
@@ -6361,26 +6377,27 @@ public fn Profile.list_loops(self) -> List[Loop] {
   })
 }
 
-let maximum_cold_clone_blocks: UInt64 = 4
+let maximum_clone_blocks: UInt64 = 4
 
-fn record_cold_block_use(
+fn record_cloneable_use(
   is_eligible: mut List[Bool],
   use_blocks: mut List[List[UInt64]],
-  is_cold: List[Bool],
+  is_cloneable: Bool,
   operand: ValueId,
   block_index: UInt64,
+  proof block_count: UInt64,
 )
-  requires is_eligible.length() == use_blocks.length() && block_index < is_cold.length()
+  requires is_eligible.length() == use_blocks.length() && block_index < block_count
   requires forall i in 0..use_blocks.length() =>
-    forall j in 0..use_blocks[i].length() => use_blocks[i][j] < is_cold.length()
+    forall j in 0..use_blocks[i].length() => use_blocks[i][j] < block_count
   ensures is_eligible.length() == old(is_eligible).length() && use_blocks.length() == old(use_blocks).length()
   ensures forall i in 0..use_blocks.length() =>
-    forall j in 0..use_blocks[i].length() => use_blocks[i][j] < is_cold.length()
+    forall j in 0..use_blocks[i].length() => use_blocks[i][j] < block_count
 {
   if operand.index >= is_eligible.length() || !is_eligible[operand.index] {
     return
   }
-  if !is_cold[block_index] {
+  if !is_cloneable {
     is_eligible[operand.index] = false
     return
   }
@@ -6388,42 +6405,57 @@ fn record_cold_block_use(
   if !recorded.is_empty() && recorded[recorded.length() - 1] == block_index {
     return
   }
-  if recorded.length() >= maximum_cold_clone_blocks {
+  if recorded.length() >= maximum_clone_blocks {
     is_eligible[operand.index] = false
     return
   }
   mut use_blocks[operand.index].push(block_index)
 }
 
-fn claimed_operation_operands(operation: ClaimedOperation) -> List[ValueId] {
+internal fn claimed_operation_operands(operation: ClaimedOperation) -> List[ValueId] {
   match operation {
     Binary(left, right, ..) => [left, right]
     Convert(value, ..) => [value]
   }
 }
 
-fn is_cloning_within_loop_depth(
+fn join_blocks(dominators: Dominators, blocks: List[UInt64]) -> BlockId
+  requires blocks.length() >= 1
+  requires forall i in 0..blocks.length() => blocks[i] < dominators.block_count()
+  ensures result.index < dominators.block_count()
+{
+  var joined = BlockId(blocks[0])
+  for block in blocks
+    invariant joined.index < dominators.block_count()
+  {
+    joined = dominators.join(joined, BlockId(block))
+  }
+  joined
+}
+
+fn is_only_cold(is_cold: List[Bool], blocks: List[UInt64]) -> Bool {
+  blocks.all(fn(block) { is_cold.get(block) == Some(true) })
+}
+
+fn is_cloning_worthwhile(
   dominators: Dominators,
   loop_depths: List[UInt64],
+  is_cold: List[Bool],
+  parameter_updates: updates.Updates,
+  readers: updates.Readers,
+  value: UInt64,
   blocks: List[UInt64],
 ) -> Bool
   requires dominators.block_count() == loop_depths.length()
-  requires blocks.length() >= 2
   requires forall i in 0..blocks.length() => blocks[i] < dominators.block_count()
 {
-  var lca = blocks[0]
-  for position in 1..blocks.length()
-    invariant lca < dominators.block_count()
-  {
-    lca = find_common_dominator(dominators.parents, dominators.depths, first: lca, second: blocks[position])
+  if blocks.length() < 2 {
+    return false
   }
-  let lca_depth = loop_depths[lca]
-  for block_index in blocks {
-    if loop_depths[block_index] > lca_depth {
-      return false
-    }
-  }
-  true
+  let origin = join_blocks(dominators, blocks)
+  let origin_depth = loop_depths[origin.index]
+  blocks.all(fn(block) { loop_depths.get(block) is Some(depth) && depth <= origin_depth })
+    && (is_only_cold(is_cold, blocks) || readers.read_parameter_below(parameter_updates, dominators, value, block: origin))
 }
 
 type ValueReplacement(original: ValueId, replacement: ValueId)
@@ -6476,7 +6508,7 @@ fn rewrite_lowered_block(
 
 type SunkLowering(values: List[Value], blocks: List[LoweredBlock])
 
-fn clone_shared_cold_operations(
+fn clone_shared_operations(
   header: Header,
   initial_values: own List[Value],
   blocks: own List[LoweredBlock],
@@ -6501,6 +6533,7 @@ fn clone_shared_cold_operations(
   let original_count = values.length()
   let block_count = blocks.length()
   let is_cold = find_cold_use_blocks(header, blocks, dominators.parents)
+  let parameter_updates = updates.find_updates(values, blocks)
   var is_eligible: List[Bool] = List.filled(false, count: original_count)
   for index in 0..original_count
     invariant is_eligible.length() == original_count
@@ -6541,7 +6574,7 @@ fn clone_shared_cold_operations(
             invariant forall i in 0..original_count =>
               forall j in 0..use_blocks[i].length() => use_blocks[i][j] < block_count
           {
-            record_cold_block_use(mut is_eligible, mut use_blocks, is_cold, operand, block_index)
+            record_cloneable_use(mut is_eligible, mut use_blocks, is_cloneable: is_cold[block_index], operand, block_index, block_count)
           }
         }
         Compute(operation, ..) => {
@@ -6550,7 +6583,7 @@ fn clone_shared_cold_operations(
             invariant forall i in 0..original_count =>
               forall j in 0..use_blocks[i].length() => use_blocks[i][j] < block_count
           {
-            record_cold_block_use(mut is_eligible, mut use_blocks, is_cold, operand, block_index)
+            record_cloneable_use(mut is_eligible, mut use_blocks, is_cloneable: is_cold[block_index], operand, block_index, block_count)
           }
         }
       }
@@ -6560,7 +6593,7 @@ fn clone_shared_cold_operations(
       invariant forall i in 0..original_count =>
         forall j in 0..use_blocks[i].length() => use_blocks[i][j] < block_count
     {
-      record_cold_block_use(mut is_eligible, mut use_blocks, is_cold, operand, block_index)
+      record_cloneable_use(mut is_eligible, mut use_blocks, is_cloneable: is_cold[block_index], operand, block_index, block_count)
     }
     for edge_position in 0..block.terminator.edge_count()
       invariant is_eligible.length() == original_count && use_blocks.length() == original_count
@@ -6573,11 +6606,31 @@ fn clone_shared_cold_operations(
         invariant forall i in 0..original_count =>
           forall j in 0..use_blocks[i].length() => use_blocks[i][j] < block_count
       {
-        record_cold_block_use(mut is_eligible, mut use_blocks, is_cold, argument, block_index)
+        let replaces_a_move = block.terminator is Jump(_)
+          && parameter_updates.ends_parameter(dominators, value: argument, target: edge.target)
+        record_cloneable_use(
+          mut is_eligible,
+          mut use_blocks,
+          is_cloneable: is_cold[block_index] || replaces_a_move,
+          operand: argument,
+          block_index,
+          block_count,
+        )
       }
     }
   }
   let loop_depths = find_loop_nest(blocks.map(fn(block) { list_successors(block.terminator) })).depths
+  var has_shared_update = false
+  for index, sharing in use_blocks.enumerate() {
+    if is_eligible.get(index) == Some(true) && sharing.length() >= 2 && !is_only_cold(is_cold, sharing) {
+      has_shared_update = true
+    }
+  }
+  let readers = if has_shared_update {
+    parameter_updates.list_readers(values, blocks, dominators)
+  } else {
+    updates.Readers(ordered: [])
+  }
   var block_replacements: List[List[ValueReplacement]] = List.filled([], count: block_count)
   var has_any_clone = false
   for value_index in 0..original_count
@@ -6592,8 +6645,15 @@ fn clone_shared_cold_operations(
           && block_replacements[b][r].replacement.index < values.length()
   {
     if is_eligible[value_index]
-      && use_blocks[value_index].length() >= 2
-      && is_cloning_within_loop_depth(dominators, loop_depths, blocks: use_blocks[value_index])
+      && is_cloning_worthwhile(
+        dominators,
+        loop_depths,
+        is_cold,
+        parameter_updates,
+        readers,
+        value: value_index,
+        blocks: use_blocks[value_index],
+      )
     {
       let targets = use_blocks[value_index]
       for position in 1..targets.length()
@@ -6679,7 +6739,7 @@ public fn lower(function: own Function) -> LoweredFunction
     own function.facts.dominators,
     value_count: numbered.values.length(),
   )
-  let sunk = clone_shared_cold_operations(
+  let sunk = clone_shared_operations(
     function.draft.header,
     own numbered.values,
     own laid_out.blocks,
