@@ -1,5 +1,6 @@
 use backend.meaning
 use backend.optimization.block_order
+use backend.optimization.loop_state
 use backend.rules
 use backend.scalar
 use backend.ssa
@@ -147,24 +148,69 @@ fn can_select_branch_arguments(
   true
 }
 
-fn arguments_are_trivial_to_select(
+fn takes_one_cycle(operation: ssa.Operation) -> Bool
+  cost time O(1)
+{
+  match operation {
+    Binary(operator: OnIntegers(operator, ..), ..) => !(operator is Multiply | MultiplyHigh(_) | Divide(_) | Remainder(_))
+    Unary(operator: OnInteger(operator, ..), ..) => operator is Complement
+    Compare(comparison: OfIntegers(..) | OfPointers(_), ..) => true
+    Convert(
+      conversion: ZeroExtend(..) | SignExtend(..) | TruncateInteger(..) | PointerToInteger | IntegerToPointer, ..,
+    ) => true
+    Select(..) | ElementAddress(..) => true
+    _ => false
+  }
+}
+
+let max_operations_ahead: UInt64 = 4
+
+fn spend_operations(
+  values: List[ssa.Value], use_counts: List[UInt64], value: ssa.ValueId, budget: UInt64,
+) -> Option[UInt64]
+  ensures result is Some(remaining) ==> remaining <= budget
+  decreases budget
+{
+  match values.get(value.index) {
+    Some(Computed(Constant(..) | SymbolAddress(..) | SlotAddress(..))) => Some(budget)
+    Some(Computed(operation)) => {
+      if budget == 0 || !takes_one_cycle(operation) { return None }
+      var remaining = budget - 1
+      for position in 0..operation.operand_count()
+        invariant remaining < budget
+      {
+        let operand = operation.operand(position)
+        if use_counts.get(operand.index).unwrap_or(0) <= 1 {
+          remaining = spend_operations(values, use_counts, operand, budget: remaining)?
+        }
+      }
+      Some(remaining)
+    }
+    _ => Some(budget)
+  }
+}
+
+fn list_computed_ahead(
   values: List[ssa.Value],
   use_counts: List[UInt64],
+  parameters: List[ssa.ValueId],
   yes_arguments: List[ssa.ValueId],
   no_arguments: List[ssa.ValueId],
-) -> Bool
-  requires yes_arguments.length() == no_arguments.length()
-{
-  for yes_argument, no_argument in yes_arguments.zip(no_arguments) {
-    if yes_argument != no_argument {
-      if !is_trivial_branch_argument(values, use_counts, yes_argument)
-        || !is_trivial_branch_argument(values, use_counts, no_argument)
-      {
-        return false
+) -> Option[List[ssa.ValueId]] {
+  var remaining = max_operations_ahead
+  var chosen: List[ssa.ValueId] = []
+  for position, parameter in parameters.enumerate() {
+    let yes_argument = copy yes_arguments.get(position)?
+    let no_argument = copy no_arguments.get(position)?
+    if yes_argument == no_argument { continue }
+    for argument in [yes_argument, no_argument] {
+      if !is_trivial_branch_argument(values, use_counts, argument) {
+        remaining = spend_operations(values, use_counts, argument, budget: remaining)?
+        mut chosen.push(parameter)
       }
     }
   }
-  true
+  Some(own chosen)
 }
 
 fn select_branch_edge(
@@ -467,25 +513,28 @@ fn find_constant_bits(values: List[ssa.Value], value: ssa.ValueId) -> Option[UIn
   }
 }
 
+type SelectionFacts(use_counts: List[UInt64], state: Option[ssa.Walk])
+
 fn can_if_convert(
-  blocks: List[ssa.Block],
+  code: ssa.Code,
   values: List[ssa.Value],
-  use_counts: List[UInt64],
+  facts: mut SelectionFacts,
   yes: ssa.Edge,
   no: ssa.Edge,
 ) -> Bool {
   if yes.target != no.target || yes.arguments.length() != no.arguments.length() {
     return false
   }
-  if !arguments_are_trivial_to_select(values, use_counts, yes.arguments, no.arguments) {
+  let Some(target) = code.blocks.get(yes.target.index) else { return false }
+  let Some(chosen) = list_computed_ahead(
+    values, facts.use_counts, target.parameters, yes.arguments, no.arguments,
+  ) else { return false }
+  if target_branches_on_selection(values, target.parameters, target.terminator, yes.arguments, no.arguments) {
     return false
   }
-  if blocks.get(yes.target.index) is Some(target_block)
-    && target_branches_on_selection(values, target_block.parameters, target_block.terminator, yes.arguments, no.arguments)
-  {
-    return false
-  }
-  true
+  if chosen.is_empty() { return true }
+  if facts.state is None { facts.state = Some(loop_state.find_loop_state(code)) }
+  facts.state is Some(state) && !chosen.any(fn(parameter) { state.has_entered(parameter.index) })
 }
 
 fn IncomingEdges.fold_terminator(
@@ -493,7 +542,7 @@ fn IncomingEdges.fold_terminator(
   code: ssa.Code,
   block: ssa.BlockId,
   values: mut List[ssa.Value],
-  use_counts: mut Option[List[UInt64]],
+  facts: mut Option[SelectionFacts],
   terminator: ssa.Terminator,
 ) -> ssa.Terminator {
   match terminator {
@@ -503,9 +552,9 @@ fn IncomingEdges.fold_terminator(
         return ssa.Terminator.Jump(if bits != 0 { copy yes } else { copy no })
       }
       if yes.target != no.target || yes.arguments.length() != no.arguments.length() { return copy terminator }
-      if use_counts is None { use_counts = Some(count_value_uses(code)) }
-      let Some(counts) = use_counts else { unreachable }
-      if !can_if_convert(code.blocks, values, counts, yes, no) { return copy terminator }
+      if facts is None { facts = Some(SelectionFacts(use_counts: count_value_uses(code), state: None)) }
+      let Some(known) = mut facts else { unreachable }
+      if !can_if_convert(code, values, mut known, yes, no) { return copy terminator }
       match select_branch_edge(mut values, condition, yes, no) {
         Some(edge) => ssa.Terminator.Jump(own edge)
         None => copy terminator
@@ -1029,7 +1078,7 @@ fn propagate_constants(code: own ssa.Code) -> StepResult
 
 fn fold_terminators(code: own ssa.Code) -> StepResult {
   let block_count = code.blocks.length()
-  var use_counts: Option[List[UInt64]] = None
+  var facts: Option[SelectionFacts] = None
   var values = copy code.values
   let original_value_count = values.length()
   var incoming = IncomingEdges(predecessors: summarize_predecessors(code.blocks), targets: [])
@@ -1038,7 +1087,7 @@ fn fold_terminators(code: own ssa.Code) -> StepResult {
   for index in 0..block_count {
     let original_terminator = code.blocks[index].terminator
     let terminator = mut incoming.fold_terminator(
-      code, block: ssa.BlockId(index), mut values, mut use_counts, original_terminator,
+      code, block: ssa.BlockId(index), mut values, mut facts, original_terminator,
     )
     if terminator != original_terminator {
       if !changed {
