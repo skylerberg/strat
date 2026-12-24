@@ -1,0 +1,397 @@
+use backend.arm64.machine
+use backend.arm64.stack_frame
+use backend.registers
+use backend.scalar
+use backend.signature
+use backend.ssa
+use standard.ordering
+use support.platform
+
+internal let tail_call_register: registers.PhysicalRegister = registers.PhysicalRegister(15)
+
+internal type ValuePlace =
+  | InRegister(register: registers.PhysicalRegister)
+  | OnStack(offset: UInt64)
+  invariant match self {
+    OnStack(offset) => offset <= machine.largest_frame
+    InRegister(_) => true
+  }
+
+internal type StackPacking = WordSlots | NaturalSlots
+
+internal type PlacedValue(value: ssa.ValueId, type: scalar.Scalar, place: ValuePlace)
+
+internal type Assignment(values: List[PlacedValue], stack_bytes: UInt64)
+  invariant stack_bytes <= machine.largest_frame + 8
+
+internal fn register_class(type: scalar.Scalar) -> registers.RegisterClass {
+  match type {
+    Integer(_) | Pointer => registers.RegisterClass.General
+    Float32 | Float64 | Vector(..) => registers.RegisterClass.FloatingPoint
+  }
+}
+
+internal fn choose_packing(convention: signature.Convention, system: platform.Os) -> StackPacking {
+  match convention, system {
+    Foreign | Variadic(_), Macos => StackPacking.NaturalSlots
+    _, _ => StackPacking.WordSlots
+  }
+}
+
+internal fn assign_places(
+  passed: List[ssa.ValueId],
+  scalar_of: fn(ssa.ValueId) -> Option[scalar.Scalar],
+  general_limit: UInt8,
+  float_limit: UInt8,
+  first_on_stack: Option[UInt64],
+  packing: StackPacking,
+  indirect_result: Bool,
+) -> Result[Assignment, stack_frame.FrameError]
+  requires general_limit <= 8 && float_limit <= 8
+{
+  var next_general: UInt8 = 0
+  var next_float: UInt8 = 0
+  var stack_bytes: UInt64 = 0
+  var placed: List[PlacedValue] = []
+  for index, value in passed.enumerate()
+    invariant next_general <= general_limit && next_float <= float_limit && stack_bytes <= machine.largest_frame + 8
+  {
+    let is_forced_to_stack = first_on_stack is Some(first) && index >= first
+    let Some(type) = scalar_of(value) else {
+      continue
+    }
+    let place = if indirect_result && index == 0 {
+      ValuePlace.InRegister(machine.indirect_result_register)
+    } else {
+      match register_class(type) {
+        General if !is_forced_to_stack && next_general < general_limit => {
+          next_general += 1
+          ValuePlace.InRegister(registers.PhysicalRegister(next_general - 1))
+        }
+        FloatingPoint if !is_forced_to_stack && next_float < float_limit => {
+          next_float += 1
+          ValuePlace.InRegister(registers.PhysicalRegister(machine.first_float_register + next_float - 1))
+        }
+        _ => {
+          let slot_bytes = if packing is WordSlots || is_forced_to_stack {
+            ordering.max(scalar.Width.Bits64.bytes(), type.bytes(scalar.PointerWidth.Bits64))
+          } else {
+            type.bytes(scalar.PointerWidth.Bits64)
+          }
+          let offset = (stack_bytes + slot_bytes - 1) / slot_bytes * slot_bytes
+          if offset > machine.largest_frame || slot_bytes > machine.largest_frame + 8 - offset {
+            return Err(stack_frame.FrameError.LargerThanStack)
+          }
+          stack_bytes = offset + slot_bytes
+          ValuePlace.OnStack(offset)
+        }
+      }
+    }
+    mut placed.push(PlacedValue(value, type, place))
+  }
+  Ok(Assignment(values: own placed, stack_bytes))
+}
+
+internal let scratch_clobber_mask: UInt64 =
+  registers.mask_of(registers.PhysicalRegister(16))
+    | registers.mask_of(registers.PhysicalRegister(17))
+    | registers.mask_of(registers.PhysicalRegister(63))
+
+internal fn full_native_clobber_mask() -> UInt64 {
+  var mask = scratch_clobber_mask
+  for index: UInt8 in 0..16 {
+    mask = mask | registers.mask_of(registers.PhysicalRegister(index))
+  }
+  for index: UInt8 in 32..64 {
+    if index < 40 || index >= 48 {
+      mask = mask | registers.mask_of(registers.PhysicalRegister(index))
+    }
+  }
+  mask
+}
+
+internal fn list_narrowed_call_clobbers(
+  returned: Assignment,
+  outputs: List[registers.PhysicalRegister],
+  mask: UInt64,
+) -> List[registers.PhysicalRegister] {
+  var clobbers: List[registers.PhysicalRegister] = [machine.link_register]
+  for placed in returned.values {
+    if placed.place is InRegister(register) && !outputs.contains(register) && !clobbers.contains(register) {
+      mut clobbers.push(register)
+    }
+  }
+  for index: UInt8 in 0..16 {
+    let register = registers.PhysicalRegister(index)
+    if (mask & registers.mask_of(register)) != 0 && !outputs.contains(register) && !clobbers.contains(register) {
+      mut clobbers.push(register)
+    }
+  }
+  for index: UInt8 in 32..64 {
+    if index < 40 || index >= 48 {
+      let register = registers.PhysicalRegister(index)
+      if (mask & registers.mask_of(register)) != 0 && !outputs.contains(register) && !clobbers.contains(register) {
+        mut clobbers.push(register)
+      }
+    }
+  }
+  clobbers
+}
+
+internal fn list_narrowed_direct_clobbers(
+  outputs: List[registers.PhysicalRegister],
+  mask: UInt64,
+) -> List[registers.PhysicalRegister] {
+  var clobbers: List[registers.PhysicalRegister] = [machine.link_register]
+  for index: UInt8 in 0..16 {
+    let register = registers.PhysicalRegister(index)
+    if (mask & registers.mask_of(register)) != 0 && !outputs.contains(register) && !clobbers.contains(register) {
+      mut clobbers.push(register)
+    }
+  }
+  for index: UInt8 in 32..64 {
+    if index < 40 || index >= 48 {
+      let register = registers.PhysicalRegister(index)
+      if (mask & registers.mask_of(register)) != 0 && !outputs.contains(register) && !clobbers.contains(register) {
+        mut clobbers.push(register)
+      }
+    }
+  }
+  clobbers
+}
+
+internal fn list_call_clobbers(results: List[registers.PhysicalRegister]) -> List[registers.PhysicalRegister] {
+  var clobbers: List[registers.PhysicalRegister] = [machine.link_register]
+  for index: UInt8 in 0..16 {
+    mut clobbers.push(registers.PhysicalRegister(index))
+  }
+  for index: UInt8 in 32..64 {
+    if index < 40 || index >= 48 {
+      mut clobbers.push(registers.PhysicalRegister(index))
+    }
+  }
+  mut clobbers.retain(fn(register) { !results.contains(register) })
+  clobbers
+}
+
+internal fn list_foreign_call_clobbers(results: List[registers.PhysicalRegister]) -> List[registers.PhysicalRegister] {
+  var clobbers: List[registers.PhysicalRegister] = [machine.link_register]
+  for index: UInt8 in 0..16 {
+    mut clobbers.push(registers.PhysicalRegister(index))
+  }
+  for index: UInt8 in 32..64 {
+    mut clobbers.push(registers.PhysicalRegister(index))
+  }
+  mut clobbers.retain(fn(register) { !results.contains(register) })
+  clobbers
+}
+
+internal fn list_cold_call_clobbers(
+  returned: Assignment,
+  outputs: List[registers.PhysicalRegister],
+) -> List[registers.PhysicalRegister]
+  ensures result.contains(machine.link_register)
+  ensures forall i in 0..returned.values.length() =>
+    match returned.values[i].place {
+      InRegister(register) => outputs.contains(register) || result.contains(register)
+      OnStack(_) => true
+    }
+  ensures forall register: registers.PhysicalRegister =>
+    (32 <= register.index && (register.index < 40 || register.index >= 48)) ==>
+      (outputs.contains(register) || result.contains(register))
+  ensures forall i in 0..result.length() =>
+    result[i] == machine.link_register
+      || (exists j in 0..returned.values.length() => returned.values[j].place == ValuePlace.InRegister(result[i]))
+      || (result[i].index >= machine.first_float_register && (result[i].index < 40 || result[i].index >= 48))
+{
+  var clobbers: List[registers.PhysicalRegister] = [machine.link_register]
+  for index: UInt64 in 0..returned.values.length()
+    invariant clobbers.contains(machine.link_register)
+    invariant forall i in 0..index =>
+      match returned.values[i].place {
+        InRegister(register) => outputs.contains(register) || clobbers.contains(register)
+        OnStack(_) => true
+      }
+    invariant forall i in 0..clobbers.length() =>
+      clobbers[i] == machine.link_register
+        || (exists j in 0..returned.values.length() => returned.values[j].place == ValuePlace.InRegister(clobbers[i]))
+  {
+    if returned.values[index].place is InRegister(register) && !outputs.contains(register) && !clobbers.contains(register) {
+      mut clobbers.push(register)
+    }
+  }
+  for index: UInt8 in 32..64
+    invariant clobbers.contains(machine.link_register)
+    invariant forall i in 0..returned.values.length() =>
+      match returned.values[i].place {
+        InRegister(register) => outputs.contains(register) || clobbers.contains(register)
+        OnStack(_) => true
+      }
+    invariant forall register: registers.PhysicalRegister =>
+      (32 <= register.index && register.index < index && (register.index < 40 || register.index >= 48)) ==>
+        (outputs.contains(register) || clobbers.contains(register))
+    invariant forall i in 0..clobbers.length() =>
+      clobbers[i] == machine.link_register
+        || (exists j in 0..returned.values.length() => returned.values[j].place == ValuePlace.InRegister(clobbers[i]))
+        || (clobbers[i].index >= machine.first_float_register && (clobbers[i].index < 40 || clobbers[i].index >= 48))
+  {
+    if index < 40 || index >= 48 {
+      let register = registers.PhysicalRegister(index)
+      if !outputs.contains(register) && !clobbers.contains(register) {
+        mut clobbers.push(register)
+      }
+    }
+  }
+  clobbers
+}
+
+internal fn list_general_registers() -> List[registers.PhysicalRegister]
+  ensures result.length() == 26
+  ensures forall i in 0..result.length() => result[i].index < 29
+{
+  var available: List[registers.PhysicalRegister] = []
+  for index: UInt8 in 0..16
+    invariant available.length() == index
+    invariant forall i in 0..available.length() => available[i].index < index
+  {
+    mut available.push(registers.PhysicalRegister(index))
+  }
+  for index: UInt8 in 19..29
+    invariant available.length() + 3 == index
+    invariant forall i in 0..available.length() => available[i].index < index
+  {
+    mut available.push(registers.PhysicalRegister(index))
+  }
+  available
+}
+
+internal fn list_float_registers() -> List[registers.PhysicalRegister]
+  ensures result.length() == 31
+  ensures forall i in 0..result.length() =>
+    result[i].index >= machine.first_float_register && result[i].index < 63
+{
+  var available: List[registers.PhysicalRegister] = []
+  for index: UInt8 in 32..63
+    invariant available.length() + 32 == index
+    invariant forall i in 0..available.length() =>
+      available[i].index >= machine.first_float_register && available[i].index < index
+  {
+    mut available.push(registers.PhysicalRegister(index))
+  }
+  available
+}
+
+internal fn list_preserved_registers() -> List[registers.PhysicalRegister] {
+  var preserved: List[registers.PhysicalRegister] = []
+  for index: UInt8 in 19..29 {
+    mut preserved.push(registers.PhysicalRegister(index))
+  }
+  for index: UInt8 in 40..48 {
+    mut preserved.push(registers.PhysicalRegister(index))
+  }
+  preserved
+}
+
+internal fn list_result_registers(results: List[scalar.Scalar]) -> List[registers.PhysicalRegister] {
+  var general_count: UInt8 = 0
+  var float_count: UInt8 = 0
+  var assigned: List[registers.PhysicalRegister] = []
+  for type in results
+    invariant general_count <= 4 && float_count <= 4
+  {
+    match register_class(type) {
+      General if general_count < 4 => {
+        mut assigned.push(registers.PhysicalRegister(general_count))
+        general_count += 1
+      }
+      FloatingPoint if float_count < 4 => {
+        mut assigned.push(registers.PhysicalRegister(machine.first_float_register + float_count))
+        float_count += 1
+      }
+      _ => {}
+    }
+  }
+  assigned
+}
+
+fn list_cold_preserved_registers(returned: List[registers.PhysicalRegister]) -> List[registers.PhysicalRegister]
+  ensures forall i in 0..list_general_registers().length() =>
+    returned.contains(list_general_registers()[i]) || result.contains(list_general_registers()[i])
+  ensures forall register: registers.PhysicalRegister =>
+    (40 <= register.index && register.index < 48) ==>
+      (returned.contains(register) || result.contains(register))
+  ensures forall i in 0..result.length() =>
+    !returned.contains(result[i])
+      && (result[i].index < 29 || (40 <= result[i].index && result[i].index < 48))
+{
+  let general = list_general_registers()
+  var preserved: List[registers.PhysicalRegister] = []
+  for index: UInt64 in 0..general.length()
+    invariant forall i in 0..index =>
+      returned.contains(general[i]) || preserved.contains(general[i])
+    invariant forall i in 0..preserved.length() =>
+      !returned.contains(preserved[i]) && preserved[i].index < 29
+  {
+    let register = general[index]
+    if !returned.contains(register) {
+      mut preserved.push(register)
+    }
+  }
+  for index: UInt8 in 40..48
+    invariant forall i in 0..general.length() =>
+      returned.contains(general[i]) || preserved.contains(general[i])
+    invariant forall register: registers.PhysicalRegister =>
+      (40 <= register.index && register.index < index) ==>
+        (returned.contains(register) || preserved.contains(register))
+    invariant forall i in 0..preserved.length() =>
+      !returned.contains(preserved[i])
+        && (preserved[i].index < 29 || (40 <= preserved[i].index && preserved[i].index < 48))
+  {
+    let register = registers.PhysicalRegister(index)
+    if !returned.contains(register) {
+      mut preserved.push(register)
+    }
+  }
+  preserved
+}
+
+internal fn list_preserved_registers_of(described: signature.Signature) -> List[registers.PhysicalRegister] {
+  if !(described.convention() is Cold) {
+    return list_preserved_registers()
+  }
+  list_cold_preserved_registers(list_result_registers(described.results()))
+}
+
+fn cold_convention_is_consistent(
+  returned: Assignment,
+  returned_registers: List[registers.PhysicalRegister],
+  outputs: List[registers.PhysicalRegister],
+)
+  requires forall candidate: registers.PhysicalRegister =>
+    returned_registers.contains(candidate)
+      == (exists i in 0..returned.values.length() => returned.values[i].place == ValuePlace.InRegister(candidate))
+  ensures forall i in 0..list_general_registers().length() =>
+    outputs.contains(list_general_registers()[i])
+      || list_cold_preserved_registers(returned_registers).contains(list_general_registers()[i])
+      || list_cold_call_clobbers(returned, outputs).contains(list_general_registers()[i])
+  ensures forall i in 0..list_float_registers().length() =>
+    outputs.contains(list_float_registers()[i])
+      || list_cold_preserved_registers(returned_registers).contains(list_float_registers()[i])
+      || list_cold_call_clobbers(returned, outputs).contains(list_float_registers()[i])
+  ensures forall i in 0..list_cold_preserved_registers(returned_registers).length() =>
+    forall j in 0..list_cold_call_clobbers(returned, outputs).length() =>
+      list_cold_preserved_registers(returned_registers)[i] != list_cold_call_clobbers(returned, outputs)[j]
+{
+  let general = list_general_registers()
+  let floats = list_float_registers()
+  let preserved = list_cold_preserved_registers(returned_registers)
+  let clobbers = list_cold_call_clobbers(returned, outputs)
+  proof {
+    assert forall i in 0..general.length() =>
+      outputs.contains(general[i]) || preserved.contains(general[i]) || clobbers.contains(general[i])
+    assert forall i in 0..floats.length() =>
+      outputs.contains(floats[i]) || preserved.contains(floats[i]) || clobbers.contains(floats[i])
+    assert forall i in 0..preserved.length() =>
+      forall j in 0..clobbers.length() => preserved[i] != clobbers[j]
+  }
+}

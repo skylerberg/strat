@@ -1,0 +1,348 @@
+use backend.arm64.bit_selection
+use backend.arm64.comparison_selection
+use backend.arm64.demands
+use backend.arm64.flags
+use backend.arm64.machine
+use backend.arm64.rematerializable
+use backend.arm64.value_definitions
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.ssa
+use standard.numbers.integers
+
+internal type Product(first: ssa.ValueId, second: ssa.ValueId)
+
+type ShiftedProduct(shift: UInt64, adds_input: Bool)
+
+fn shifted_product(factor: UInt64) -> Option[ShiftedProduct] {
+  if integers.count_ones(factor) == 1 {
+    return Some(ShiftedProduct(shift: integers.trailing_zeros(factor), adds_input: false))
+  }
+  if factor > 1 && integers.count_ones(factor - 1) == 1 {
+    return Some(ShiftedProduct(shift: integers.trailing_zeros(factor - 1), adds_input: true))
+  }
+  None
+}
+
+fn find_product(values: value_definitions.Values, width: scalar.Width, value: ssa.ValueId) -> Option[Product] {
+  let Some(Binary(operator: OnIntegers(operator: Multiply, width: product_width), left, right)) = values.operation(value)
+    else { return None }
+  if product_width != width || !values.has_one_user(value) {
+    return None
+  }
+  let factor = values.integer_constant(right).or_else(fn() { values.integer_constant(left) })
+  if factor is Some(bits) && shifted_product(bits) is Some(_) {
+    return None
+  }
+  Some(Product(first: left, second: right))
+}
+
+fn select_multiply_add(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  bits: UInt32,
+  destination: registers.VirtualRegister,
+  product: Product,
+  addend: ssa.ValueId,
+) {
+  let first = demands.use_value(values, mut supply, mut code, product.first)
+  let second = demands.use_value(values, mut supply, mut code, product.second)
+  let third = demands.use_value(values, mut supply, mut code, addend)
+  mut code.push(machine.ternary(bits, destination, first, second, third))
+}
+
+fn select_counted_sum(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  size: machine.OperandSize,
+  destination: registers.VirtualRegister,
+  counted: flags.CountedCondition,
+) {
+  let width = machine.size_width(size)
+  if comparison_selection.find_counted_carry(values, counted.condition) is Some(source) {
+    var sources: List[machine.Part] = []
+    var bits = size.bits() | comparison_selection.add_with_carry
+    match values.operation(counted.addend) {
+      Some(Binary(operator: OnIntegers(operator: Add, width: inner_width), left, right)) if inner_width == width
+        && values.has_one_user(counted.addend) =>
+      {
+        mut sources.push(machine.reads(demands.use_value(values, mut supply, mut code, left), machine.first_field))
+        mut sources.push(machine.reads(demands.use_value(values, mut supply, mut code, right), machine.second_field))
+      }
+      _ => {
+        mut sources.push(machine.reads(demands.use_value(values, mut supply, mut code, counted.addend), machine.first_field))
+        bits = bits | (machine.zero_register << machine.second_field)
+      }
+    }
+    let _ = comparison_selection.select_flag_source(values, mut supply, mut code, source)
+    mut code.push(comparison_selection.write_or_discard(bits, destination: Some(destination), own sources))
+    return
+  }
+  let addend = demands.use_value(values, mut supply, mut code, counted.addend)
+  let condition = comparison_selection.select_condition(values, mut supply, mut code, counted.condition)
+  mut code.push(
+    machine.encode_parts(
+      size.bits() | machine.conditional_increment | (condition.inverted().code << 12),
+      [machine.writes(destination), machine.reads(addend, machine.first_field), machine.reads(addend, machine.second_field)],
+      reference: None,
+    ),
+  )
+}
+
+fn select_sum(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  is_subtraction: Bool,
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) {
+  let size = machine.operand_size(width)
+  if is_subtraction && values.integer_constant(left) == Some(0) {
+    let source = demands.use_value(values, mut supply, mut code, right)
+    mut code.push(
+      machine.encode_parts(size.bits() | machine.negate, [machine.writes(destination), machine.reads(source, machine.second_field)], reference: None),
+    )
+    return
+  }
+  if comparison_selection.encode_sum_immediate(values, is_subtraction, width, right) is Some(encoded) {
+    let source = demands.use_value(values, mut supply, mut code, left)
+    mut code.push(machine.unary(size.bits() | encoded, destination, source))
+    return
+  }
+  if !is_subtraction
+    && flags.find_counted_condition(values, width, left, right) is Some(counted)
+    && values.has_only_conditional_users(counted.condition)
+  {
+    select_counted_sum(values, mut supply, mut code, size, destination, counted)
+    return
+  }
+  if find_product(values, width, right) is Some(product) {
+    select_multiply_add(
+      values,
+      mut supply,
+      mut code,
+      bits: size.bits() | (if is_subtraction { machine.multiply_subtract } else { machine.multiply_add_word }),
+      destination,
+      product,
+      addend: left,
+    )
+    return
+  }
+  if !is_subtraction && find_product(values, width, left) is Some(product) {
+    select_multiply_add(
+      values,
+      mut supply,
+      mut code,
+      bits: size.bits() | machine.multiply_add_word,
+      destination,
+      product,
+      addend: right,
+    )
+    return
+  }
+  let is_swapped = !is_subtraction && demands.find_shifted_operand(values, width, left) is Some(_)
+  demands.select_registers(
+    values,
+    mut supply,
+    mut code,
+    bits: if is_subtraction { machine.subtract } else { machine.add },
+    width,
+    destination,
+    left: if is_swapped { right } else { left },
+    right: if is_swapped { left } else { right },
+  )
+}
+
+fn select_multiply(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) {
+  let size = machine.operand_size(width)
+  let bit_count = 8 * machine.size_width(size).bytes()
+  if values.integer_constant(right) is Some(factor) {
+    if factor == 0 {
+      rematerializable.emit_constant(mut supply, mut code, destination, words: machine.materialize_integer(0))
+      return
+    }
+    if factor == 1 {
+      let first = demands.use_value(values, mut supply, mut code, left)
+      mut code.push(demands.copy_register(destination, first))
+      return
+    }
+    if shifted_product(factor) is Some((shift, adds_input)) && shift < bit_count {
+      let first = demands.use_value(values, mut supply, mut code, left)
+      if adds_input {
+        mut code.push(machine.binary(size.bits() | machine.add | demands.encode_shift(shift), destination, first, second: first))
+      } else {
+        let bits = demands.encode_field(machine.unsigned_field, size, lowest: (bit_count - shift) % bit_count, highest: bit_count - 1 - shift)
+        mut code.push(machine.unary(bits, destination, source: first))
+      }
+      return
+    }
+    let ones = integers.trailing_zeros(~factor)
+    if factor > 3 && integers.count_ones(integers.wrapping_add(factor, 1)) == 1 && ones < bit_count {
+      let first = demands.use_value(values, mut supply, mut code, left)
+      let negated = mut supply.add_general()
+      mut code.push(demands.shift_subtract(size, destination: negated, source: first, shift: ones))
+      mut code.push(
+        machine.encode_parts(size.bits() | machine.negate, [machine.writes(destination), machine.reads(negated, machine.second_field)], reference: None),
+      )
+      return
+    }
+  }
+  let first = demands.use_value(values, mut supply, mut code, left)
+  let second = demands.use_value(values, mut supply, mut code, right)
+  mut code.push(machine.binary(size.bits() | machine.multiply, destination, first, second))
+}
+
+fn select_multiply_high(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  signedness: scalar.Signedness,
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) {
+  let first = demands.use_extended(values, mut supply, mut code, signedness, width, value: left)
+  let second = demands.use_extended(values, mut supply, mut code, signedness, width, value: right)
+  if width is Bits64 {
+    let bits = if signedness is Signed { machine.multiply_high_signed } else { machine.multiply_high_unsigned }
+    mut code.push(machine.binary(bits, destination, first, second))
+    return
+  }
+  let product = mut supply.add_general()
+  let bits = if width is Bits32 {
+    if signedness is Signed { machine.multiply_long_signed } else { machine.multiply_long_unsigned }
+  } else {
+    machine.multiply
+  }
+  mut code.push(machine.binary(bits, destination: product, first, second))
+  let bit_count = 8 * width.bytes()
+  mut code.push(
+    machine.unary(
+      demands.encode_field(
+        machine.unsigned_field,
+        size: if width is Bits32 { machine.OperandSize.Word64 } else { machine.OperandSize.Word32 },
+        lowest: bit_count,
+        highest: 2 * bit_count - 1,
+      ),
+      destination,
+      source: product,
+    ),
+  )
+}
+
+fn select_division(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  signedness: scalar.Signedness,
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  wants_remainder: Bool,
+) {
+  let size = machine.operand_size(width)
+  let bits = size.bits() | (if signedness is Signed { machine.divide_signed } else { machine.divide_unsigned })
+  let dividend = demands.use_extended(values, mut supply, mut code, signedness, width, value: left)
+  let divisor = demands.use_extended(values, mut supply, mut code, signedness, width, value: right)
+  if !wants_remainder {
+    mut code.push(machine.binary(bits, destination, first: dividend, second: divisor))
+    return
+  }
+  let quotient = mut supply.add_general()
+  mut code.push(machine.binary(bits, destination: quotient, first: dividend, second: divisor))
+  mut code.push(
+    machine.ternary(size.bits() | machine.multiply_subtract, destination, first: quotient, second: divisor, third: dividend),
+  )
+}
+
+fn is_zero_extended(operator: meaning.IntegerBinary) -> Bool {
+  match operator {
+    And | Or | ExclusiveOr | MultiplyHigh(_) => true
+    Divide(signedness) | Remainder(signedness) | ShiftRight(signedness) => signedness is Unsigned
+    Add | Subtract | Multiply | ShiftLeft | RotateLeft => false
+  }
+}
+
+internal fn select_integers(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  first: ssa.ValueId,
+  second: ssa.ValueId,
+) {
+  let is_swapped = value_definitions.is_commutative(operator) && values.integer_constant(first) is Some(_)
+  let left = if is_swapped { second } else { first }
+  let right = if is_swapped { first } else { second }
+  let is_exact = is_zero_extended(operator)
+  let result = if is_exact { destination } else { demands.choose_result(mut supply, width, destination) }
+  match operator {
+    And => bit_selection.select_mask(values, mut supply, mut code, width, destination, left, right)
+    Or => bit_selection.select_union(values, mut supply, mut code, width, destination, left, right)
+    ExclusiveOr => bit_selection.select_logical(
+      values,
+      mut supply,
+      mut code,
+      bit_selection.exclusive_or,
+      machine.exclusive_or_immediate,
+      width,
+      destination,
+      left,
+      right,
+    )
+    MultiplyHigh(signedness) =>
+      select_multiply_high(values, mut supply, mut code, signedness, width, destination, left, right)
+    Add => select_sum(values, mut supply, mut code, is_subtraction: false, width, destination: result, left, right)
+    Subtract => select_sum(values, mut supply, mut code, is_subtraction: true, width, destination: result, left, right)
+    Multiply => select_multiply(values, mut supply, mut code, width, destination: result, left, right)
+    Divide(signedness) => select_division(
+      values,
+      mut supply,
+      mut code,
+      signedness,
+      width,
+      destination: result,
+      left,
+      right,
+      wants_remainder: false,
+    )
+    Remainder(signedness) => select_division(
+      values,
+      mut supply,
+      mut code,
+      signedness,
+      width,
+      destination: result,
+      left,
+      right,
+      wants_remainder: true,
+    )
+    ShiftLeft => bit_selection.select_shift(values, mut supply, mut code, bit_selection.Shift.Left, width, destination: result, left, right)
+    ShiftRight(Unsigned) =>
+      bit_selection.select_shift(values, mut supply, mut code, bit_selection.Shift.RightUnsigned, width, destination: result, left, right)
+    ShiftRight(Signed) =>
+      bit_selection.select_shift(values, mut supply, mut code, bit_selection.Shift.RightSigned, width, destination: result, left, right)
+    RotateLeft => bit_selection.select_rotation(values, mut supply, mut code, width, destination: result, left, right)
+  }
+  if !is_exact {
+    demands.finish_result(mut code, width, destination, unextended: result)
+  }
+}

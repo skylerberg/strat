@@ -1,0 +1,1434 @@
+use backend.meaning
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.ssa.dominance
+use backend.ssa.memory_effects
+use backend.ssa.typed_values
+use backend.ssa.value_homes
+use standard.set
+
+public opaque type BlockStates(
+  current: List[Option[ssa.ValueId]],
+  changes: List[memory_effects.Change],
+  position: UInt64,
+  trails: List[Trail],
+  comparison: Comparison,
+  proof start: Sequence[Option[ssa.ValueId]],
+  proof trace: Sequence[Passage],
+)
+  invariant comparison.first.entries.length() == current.length()
+  invariant all_follow(trails, trace)
+  invariant start.length() == current.length() && memory_effects.is_log(start, changes)
+  invariant identical(current.model(), memory_effects.replayed(start, changes, changes.length()))
+  invariant position < trails.length() || trails.is_empty()
+  invariant position < trails.length() ==> identical(start, trace[position].left)
+  invariant forall i in 0..trace.length() => trace[i].left.length() == current.length()
+
+public fn BlockStates.create(variable_count: UInt64) -> BlockStates
+  ensures result.block_count() == 0
+{
+  let current: List[Option[ssa.ValueId]] = List.filled(None, count: variable_count)
+  proof let start = current.model()
+  BlockStates(
+    own current,
+    changes: [],
+    position: 0,
+    trails: [],
+    comparison: Comparison.over(variable_count),
+    start,
+    trace: Sequence[Passage].empty(),
+  )
+}
+
+public fn BlockStates.block_count(self) -> UInt64
+  ensures result == self.trails.length()
+  cost time O(1)
+{
+  self.trails.length()
+}
+
+public fn BlockStates.get(self, variable: UInt64) -> Option[ssa.ValueId] {
+  copy self.current.get(variable)?
+}
+
+public fn BlockStates.set(mut self, variable: UInt64, held: Option[ssa.ValueId])
+  ensures self.block_count() == old(self.block_count())
+{
+  if variable >= self.current.length() {
+    return
+  }
+  var current = own self.current
+  var changes = own self.changes
+  memory_effects.log_change(mut changes, memory_effects.Change(region: variable, before: current[variable], after: held), self.start)
+  current[variable] = held
+  proof {
+    assert identical(current.model(), memory_effects.replayed(self.start, changes, changes.length()))
+  }
+  self = BlockStates(
+    own current,
+    own changes,
+    position: self.position,
+    trails: own self.trails,
+    comparison: own self.comparison,
+    start: self.start,
+    trace: self.trace,
+  )
+}
+
+public fn BlockStates.revisit(mut self, block: UInt64)
+  requires block < self.block_count()
+  ensures self.block_count() == old(self.block_count())
+{
+  var current = own self.current
+  rewind(mut current, self.changes, self.start)
+  visit(mut current, self.trails, source: self.position, target: block, self.trace)
+  self = BlockStates(
+    own current,
+    changes: [],
+    position: block,
+    trails: own self.trails,
+    comparison: own self.comparison,
+    start: self.trace[block].left,
+    trace: self.trace,
+  )
+}
+
+public fn BlockStates.leave(mut self)
+  ensures self.block_count() == old(self.block_count()) + 1
+{
+  let index = self.trails.length()
+  proof let passage = Passage(inherited: self.start, entered: self.start, left: self.current.model())
+  proof let followed = self.trails
+  var trails = own self.trails
+  mut trails.push(Trail(parent: self.position, changes: own self.changes))
+  proof {
+    assert follows(trails[index], self.trace.append(passage), block: index)
+    followed_trails_extend(followed, trails, self.trace, passage)
+  }
+  let current = own self.current
+  self = BlockStates(
+    own current,
+    changes: [],
+    position: index,
+    own trails,
+    comparison: own self.comparison,
+    start: passage.left,
+    trace: self.trace.append(passage),
+  )
+}
+
+public fn BlockStates.find_common_dominator(self, first: UInt64, second: UInt64) -> UInt64
+  requires first < self.block_count() && second < self.block_count()
+  ensures result < self.block_count()
+{
+  var position = first
+  var other = second
+  while position != other
+    invariant position < self.trails.length() && other < self.trails.length()
+    decreases position, other
+  {
+    proof {
+      assert follows(self.trails[position], self.trace, block: position)
+      assert follows(self.trails[other], self.trace, block: other)
+    }
+    if position > other {
+      position = self.trails[position].parent
+    } else {
+      other = self.trails[other].parent
+    }
+  }
+  position
+}
+
+public fn BlockStates.list_differing_variables(mut self, first: UInt64, second: UInt64) -> List[UInt64]
+  requires first < self.block_count() && second < self.block_count()
+  ensures self.block_count() == old(self.block_count())
+{
+  proof var common = self.start
+  mut self.comparison.follow(self.trails, first, second, self.trace, mut common)
+  var differing: List[UInt64] = []
+  for listed in [self.comparison.first.regions, self.comparison.second.regions] {
+    for variable in listed {
+      if variable < self.current.length()
+        && !self.comparison.agrees(variable, common, self.trace[first].left, self.trace[second].left)
+      {
+        mut differing.push(variable)
+      }
+    }
+  }
+  own differing
+}
+
+type Survivors(returned: List[UInt64], aborted: List[UInt64])
+
+transparent proof fn lists_survivors(listed: List[UInt64], regions: List[ssa.Region], returns: Bool) -> Bool {
+  (forall i in 0..listed.length() => listed[i] < regions.length())
+    && (forall i in 0..regions.length() => survives(regions[i], returns) ==> listed.model().contains(i))
+}
+
+fn list_survivors(regions: List[ssa.Region], returns: Bool) -> List[UInt64]
+  ensures lists_survivors(result, regions, returns)
+{
+  var listed: List[UInt64] = []
+  for index in 0..regions.length()
+    invariant forall i in 0..listed.length() => listed[i] < regions.length()
+    invariant forall i in 0..index => survives(regions[i], returns) ==> listed.model().contains(i)
+  {
+    if survives(regions[index], returns) {
+      mut listed.push(index)
+    }
+  }
+  own listed
+}
+
+fn check_outgoing_contents(
+  draft: ssa.Draft,
+  initial: List[Option[ssa.ValueId]],
+  contents: memory_effects.Contents,
+  survivors: List[UInt64],
+  listed: List[ssa.ValueId],
+  proof returns: Bool,
+) -> Result[Unit, ssa.Violation]
+  requires initial.length() == draft.regions.length() && contents.current.length() == draft.regions.length()
+  requires lists_survivors(survivors, draft.regions, returns)
+  ensures result is Ok(_) ==>
+    ssa.are_contents(draft.values, listed)
+      && memory_effects.are_current(draft.values, contents.current.model(), listed)
+      && lists_changes(initial.model(), contents.current.model(), draft.regions, listed, returns)
+{
+  contents.require_each(draft.values, listed)?
+  if survivors.is_empty() {
+    return Ok(Unit)
+  }
+  let use_set = listed.length() > 4
+  var listed_set: Set[ssa.ValueId] = []
+  if use_set {
+    listed_set = Set.with_capacity(listed.length())
+    for index in 0..listed.length()
+      invariant forall i in 0..index => listed_set.model().contains(listed[i])
+      invariant forall value: ssa.ValueId =>
+        set.contains_equal(listed_set.model(), value) ==> listed.model().contains(value)
+    {
+      mut listed_set.insert(listed[index])
+    }
+  }
+  for position in 0..survivors.length()
+    invariant forall i in 0..position =>
+      contents.current[survivors[i]] is Some(current) && initial[survivors[i]] != Some(current) ==>
+        listed.model().contains(current)
+  {
+    let region = survivors[position]
+    if contents.current[region] is Some(current) && initial[region] != Some(current) {
+      let present = if use_set { listed_set.contains(current) } else { listed.contains(current) }
+      if !present {
+        return Err(ssa.Violation.UnreturnedContents(region: ssa.RegionId(region), block: contents.user))
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn check_terminator(
+  draft: ssa.Draft,
+  initial: List[Option[ssa.ValueId]],
+  contents: memory_effects.Contents,
+  survivors: Survivors,
+  terminator: ssa.Terminator,
+) -> Result[Unit, ssa.Violation]
+  requires initial.length() == draft.regions.length() && contents.current.length() == draft.regions.length()
+  requires lists_survivors(survivors.returned, draft.regions, returns: true)
+  requires lists_survivors(survivors.aborted, draft.regions, returns: false)
+  requires ssa.terminator_is_declared(draft.header, terminator)
+  ensures result is Ok(_) ==> ssa.terminator_is_typed(draft.header, draft.values, terminator, draft.signature().results())
+  ensures result is Ok(_) ==>
+    exit_is_linear(draft.values, initial.model(), contents.current.model(), draft.regions, terminator)
+{
+  match terminator {
+    Jump(_) => {}
+    Branch(condition, ..) => typed_values.require_type(draft.values, condition, meaning.truth)?
+    Switch(value, ..) => {
+      if !(typed_values.require_scalar(draft.values, value)? is Integer(_)) {
+        return Err(ssa.Violation.WrongType(value))
+      }
+    }
+    Return(values, contents: listed) => {
+      let types = draft.signature().results()
+      if values.length() != types.length() {
+        return Err(ssa.Violation.WrongArity(block: contents.user))
+      }
+      typed_values.require_types(draft.values, values, types)?
+      check_outgoing_contents(draft, initial, contents, survivors.returned, listed, returns: true)?
+    }
+    TailCall(callee, arguments, pointees, contents: listed, site) => {
+      if !draft.header.knows_site(site) { return Err(ssa.Violation.UnknownDeclaration(contents.user)) }
+      if callee is Address(address, ..) {
+        typed_values.require_type(draft.values, address, scalar.Scalar.Pointer)?
+      }
+      let called = draft.header.signature(callee)
+      if !ssa.is_tail_callable(draft.signature(), called) {
+        return Err(ssa.Violation.InvalidTailCall(block: contents.user))
+      }
+      if arguments.length() != called.parameters().length() {
+        return Err(ssa.Violation.WrongArity(block: contents.user))
+      }
+      typed_values.require_types(draft.values, arguments, called.parameters())?
+      let result_count = signature.result_count(called.outcome())
+      memory_effects.check_pointees(draft.header, pointees, arguments.length(), result_count, contents.user)?
+      check_outgoing_contents(draft, initial, contents, survivors.returned, listed, returns: true)?
+    }
+    Unreachable(contents: listed) =>
+      check_outgoing_contents(draft, initial, contents, survivors.aborted, listed, returns: false)?
+  }
+  Ok(Unit)
+}
+
+fn check_arguments(draft: ssa.Draft, contents: memory_effects.Contents, edge: ssa.Edge) -> Result[Unit, ssa.Violation]
+  ensures result is Ok(_) ==> typed_values.edge_is_typed(draft.values, draft.blocks, edge)
+  ensures result is Ok(_) ==> passes_current_contents(draft.values, contents.current.model(), edge)
+{
+  let Some(target) = draft.blocks.get(edge.target.index) else {
+    return Err(ssa.Violation.UnknownTarget(source: contents.user))
+  }
+  if target.parameters.length() != edge.arguments.length() {
+    return Err(ssa.Violation.WrongArity(edge.target))
+  }
+  for index in 0..edge.arguments.length()
+    invariant forall i in 0..index => typed_values.have_same_type(draft.values, target.parameters[i], edge.arguments[i])
+    invariant forall i in 0..index =>
+      ssa.find_region(draft.values, edge.arguments[i]) is Some(_) ==>
+        memory_effects.is_current(draft.values, contents.current.model(), edge.arguments[i])
+  {
+    let argument = edge.arguments[index]
+    let argument_type = typed_values.type_of(draft.values, argument)?
+    if typed_values.type_of(draft.values, target.parameters[index])? != argument_type {
+      return Err(ssa.Violation.WrongType(argument))
+    }
+    if argument_type is Contents(_) {
+      let _ = contents.require_current(draft.values, argument)?
+    }
+  }
+  Ok(Unit)
+}
+
+fn check_edge_departure(
+  draft: ssa.Draft,
+  placement: value_homes.Placement,
+  contents: memory_effects.Contents,
+  edge: ssa.Edge,
+  user: dominance.Point,
+) -> Result[Unit, ssa.Violation]
+  ensures result is Ok(_) ==> typed_values.edge_is_typed(draft.values, draft.blocks, edge)
+  ensures result is Ok(_) ==> passes_current_contents(draft.values, contents.current.model(), edge)
+  ensures result is Ok(_) ==> value_homes.arguments_are_available(placement.homes, placement.dominators, draft.values, edge, user)
+{
+  placement.require_arguments(draft.values, edge, user)?
+  check_arguments(draft, contents, edge)
+}
+
+fn check_departure(draft: ssa.Draft, placement: value_homes.Placement, contents: memory_effects.Contents, index: UInt64) -> Result[Unit, ssa.Violation]
+  requires index < draft.blocks.length()
+  ensures result is Ok(_) ==> typed_values.edges_are_typed(draft.values, draft.blocks, draft.blocks[index])
+  ensures result is Ok(_) ==>
+    (forall i in 0..ssa.edges_of(draft.blocks[index].terminator).length() =>
+      passes_current_contents(draft.values, contents.current.model(), ssa.edges_of(draft.blocks[index].terminator)[i]))
+  ensures result is Ok(_) ==>
+    has_available_arguments(
+      placement.homes,
+      placement.dominators,
+      draft.values,
+      draft.blocks[index],
+      identifier: ssa.BlockId(index),
+    )
+{
+  let user = dominance.Point(block: ssa.BlockId(index), position: draft.blocks[index].steps.length())
+  match draft.blocks[index].terminator {
+    Jump(edge) => check_edge_departure(draft, placement, contents, edge, user)?
+    Branch(yes, no, ..) => {
+      check_edge_departure(draft, placement, contents, edge: yes, user)?
+      check_edge_departure(draft, placement, contents, edge: no, user)?
+    }
+    Switch(cases, otherwise, ..) => {
+      for case_index in 0..cases.length()
+        invariant forall i in 0..case_index =>
+          typed_values.edge_is_typed(draft.values, draft.blocks, cases[i].edge)
+            && passes_current_contents(draft.values, contents.current.model(), cases[i].edge)
+            && value_homes.arguments_are_available(placement.homes, placement.dominators, draft.values, cases[i].edge, user)
+      {
+        check_edge_departure(draft, placement, contents, edge: cases[case_index].edge, user)?
+      }
+      check_edge_departure(draft, placement, contents, edge: otherwise, user)?
+      proof {
+        let edges = ssa.list_case_edges(cases, cases.length()).append(otherwise)
+        assert identical(edges, ssa.edges_of(draft.blocks[index].terminator))
+        assert forall i in 0..edges.length() =>
+          {
+            if i < cases.length() {
+              assert identical(edges[i], cases[i].edge)
+            } else {
+              assert identical(edges[i], otherwise)
+            }
+            typed_values.edge_is_typed(draft.values, draft.blocks, edges[i])
+              && passes_current_contents(draft.values, contents.current.model(), edges[i])
+              && value_homes.arguments_are_available(placement.homes, placement.dominators, draft.values, edges[i], user)
+          }
+      }
+    }
+    Return(..) | TailCall(..) | Unreachable(_) => {}
+  }
+  Ok(Unit)
+}
+
+internal fn check_entry(draft: ssa.Draft) -> Result[Unit, ssa.Violation]
+  ensures result is Ok(_) ==>
+    draft.blocks.length() >= 1
+      && ssa.list_scalar_types(draft.values, draft.blocks[0].parameters) == draft.signature().parameters()
+{
+  let Some(entry) = draft.blocks.first() else {
+    return Err(ssa.Violation.NoEntryBlock)
+  }
+  if ssa.list_scalar_types(draft.values, entry.parameters) == draft.signature().parameters() {
+    Ok(Unit)
+  } else {
+    Err(ssa.Violation.WrongArity(block: ssa.BlockId(0)))
+  }
+}
+
+fn trace_block(
+  draft: ssa.Draft,
+  placement: value_homes.Placement,
+  contents: mut memory_effects.Contents,
+  index: UInt64,
+  proof entered: mut Sequence[Option[ssa.ValueId]],
+) -> Result[Unit, ssa.Violation]
+  requires index < draft.blocks.length() && ssa.block_is_declared(draft.header, draft.blocks[index])
+  requires contents.current.length() == draft.regions.length() && contents.changes.is_empty()
+  ensures identical(contents.start, old(contents.start))
+  ensures result is Ok(_) ==>
+    records(draft, Passage(inherited: contents.start, entered, left: contents.current.model()), index)
+  ensures result is Ok(_) ==>
+    value_homes.has_available_operands(placement.homes, placement.dominators, draft.blocks[index], identifier: ssa.BlockId(index))
+  ensures result is Ok(_) ==>
+    (forall i in 0..draft.blocks[index].steps.length() =>
+      ssa.step_is_typed(draft.header, draft.values, draft.blocks[index].steps[i]))
+{
+  let block = draft.blocks[index]
+  placement.require_operands(block, identifier: ssa.BlockId(index))?
+  mut contents.enter(draft.values, block.parameters)?
+  proof {
+    entered = contents.current.model()
+  }
+  for position in 0..block.steps.length()
+    invariant contents.current.length() == draft.regions.length()
+    invariant identical(contents.start, old(contents.start))
+    invariant forall i in 0..position => ssa.step_is_typed(draft.header, draft.values, block.steps[i])
+    invariant forall i in 0..position =>
+      memory_effects.step_is_linear(draft.values, contents_before(draft.values, entered, block.steps, count: i), block.steps[i])
+    invariant identical(contents.current.model(), contents_before(draft.values, entered, block.steps, position))
+  {
+    memory_effects.check_step(draft.header, draft.values, mut contents, block.steps[position])?
+  }
+  Ok(Unit)
+}
+
+fn enter_function(draft: ssa.Draft, proof start: Sequence[Option[ssa.ValueId]]) -> Result[List[Option[ssa.ValueId]], ssa.Violation]
+  requires draft.blocks.length() >= 1
+  requires start.length() == draft.regions.length() && (forall i in 0..start.length() => start[i] is None)
+  ensures result is Ok(initial) ==>
+    initial.length() == draft.regions.length()
+      && identical(initial.model(), contents_entered(draft.values, start, draft.blocks[0]))
+{
+  let nothing: List[Option[ssa.ValueId]] = List.filled(None, count: draft.regions.length())
+  proof {
+    assert identical(nothing.model(), start)
+  }
+  var contents = memory_effects.Contents.begin(own nothing, ssa.BlockId(0))
+  mut contents.enter(draft.values, draft.blocks[0].parameters)?
+  Ok(own contents.current)
+}
+
+internal type Traced(trails: List[Trail], proof trace: Sequence[Passage])
+
+internal transparent proof fn departs_linearly(draft: ssa.Draft, passage: Passage, block: UInt64) -> Bool
+  requires block < draft.blocks.length()
+{
+  forall i in 0..ssa.edges_of(draft.blocks[block].terminator).length() =>
+    passes_current_contents(draft.values, passage.left, ssa.edges_of(draft.blocks[block].terminator)[i])
+}
+
+transparent proof fn leaves_linearly(
+  draft: ssa.Draft,
+  initial: Sequence[Option[ssa.ValueId]],
+  passage: Passage,
+  block: UInt64,
+) -> Bool
+  requires block < draft.blocks.length()
+{
+  exit_is_linear(draft.values, initial, passage.left, draft.regions, draft.blocks[block].terminator)
+}
+
+transparent proof fn passes_linearly(
+  draft: ssa.Draft,
+  initial: Sequence[Option[ssa.ValueId]],
+  passage: Passage,
+  block: UInt64,
+) -> Bool
+  requires block < draft.blocks.length()
+{
+  records(draft, passage, block)
+    && leaves_linearly(draft, initial, passage, block)
+    && departs_linearly(draft, passage, block)
+}
+
+theorem followed_trails_extend(shorter: List[Trail], longer: List[Trail], earlier: Sequence[Passage], passage: Passage)
+  requires all_follow(shorter, earlier) && longer.length() == shorter.length() + 1
+  requires forall i in 0..shorter.length() => identical(longer[i], shorter[i])
+  requires follows(longer[shorter.length()], earlier.append(passage), block: shorter.length())
+  ensures all_follow(longer, earlier.append(passage))
+{
+  assert forall i in 0..longer.length() =>
+    {
+      if i < shorter.length() {
+        assert follows(shorter[i], earlier, block: i) && identical(earlier.append(passage)[i], earlier[i])
+      }
+      follows(longer[i], earlier.append(passage), block: i)
+    }
+}
+
+theorem linear_passages_extend(
+  draft: ssa.Draft,
+  initial: Sequence[Option[ssa.ValueId]],
+  earlier: Sequence[Passage],
+  passage: Passage,
+)
+  requires earlier.length() < draft.blocks.length()
+  requires forall i in 0..earlier.length() => passes_linearly(draft, initial, earlier[i], block: i)
+  requires passes_linearly(draft, initial, passage, block: earlier.length())
+  ensures forall i in 0..earlier.length() + 1 => passes_linearly(draft, initial, earlier.append(passage)[i], block: i)
+{
+  assert forall i in 0..earlier.length() + 1 =>
+    {
+      if i < earlier.length() {
+        assert identical(earlier.append(passage)[i], earlier[i])
+        assert passes_linearly(draft, initial, earlier[i], block: i)
+      }
+      passes_linearly(draft, initial, earlier.append(passage)[i], block: i)
+    }
+}
+
+internal fn trace_blocks(draft: ssa.Draft, placement: value_homes.Placement) -> Result[Traced, ssa.Violation]
+  requires forall i in 0..draft.blocks.length() => ssa.block_is_declared(draft.header, draft.blocks[i])
+  requires draft.blocks.length() >= 1
+  ensures result is Ok(traced) ==>
+    traced.trace.length() == draft.blocks.length()
+      && all_follow(traced.trails, traced.trace)
+      && (forall region in 0..traced.trace[0].inherited.length() => traced.trace[0].inherited[region] is None)
+      && (forall i in 0..draft.blocks.length() => records(draft, traced.trace[i], block: i))
+      && (forall i in 0..draft.blocks.length() => exits_linearly(draft, traced.trace[0], traced.trace[i], block: i))
+      && (forall i in 0..draft.blocks.length() => departs_linearly(draft, traced.trace[i], block: i))
+  ensures result is Ok(_) ==>
+    (forall i in 0..draft.blocks.length() =>
+      value_homes.has_available_operands(placement.homes, placement.dominators, draft.blocks[i], identifier: ssa.BlockId(i)))
+  ensures result is Ok(_) ==>
+    (forall i in 0..draft.blocks.length() =>
+      has_available_arguments(
+        placement.homes,
+        placement.dominators,
+        draft.values,
+        draft.blocks[i],
+        identifier: ssa.BlockId(i),
+      ))
+  ensures result is Ok(_) ==>
+    (forall i in 0..draft.blocks.length() =>
+      typed_values.block_is_typed(draft.header, draft.values, draft.blocks[i], draft.signature().results()))
+  ensures result is Ok(_) ==>
+    (forall i in 0..draft.blocks.length() => typed_values.edges_are_typed(draft.values, draft.blocks, draft.blocks[i]))
+{
+  let predecessors = list_forward_predecessors(draft.blocks)?
+  let survivors = Survivors(
+    returned: list_survivors(draft.regions, returns: true),
+    aborted: list_survivors(draft.regions, returns: false),
+  )
+  var current: List[Option[ssa.ValueId]] = List.filled(None, count: draft.regions.length())
+  let initial = enter_function(draft, current.model())?
+  var trails: List[Trail] = List.with_capacity(draft.blocks.length())
+  proof var trace = Sequence[Passage].empty()
+  for index in 0..draft.blocks.length()
+    invariant trace.length() == index && all_follow(trails, trace)
+    invariant current.length() == draft.regions.length()
+    invariant index == 0 ==>
+      (forall region in 0..current.length() => current[region] is None)
+        && identical(initial.model(), contents_entered(draft.values, current.model(), draft.blocks[0]))
+    invariant index > 0 ==> identical(current.model(), trace[index - 1].left)
+    invariant index > 0 ==>
+      (forall region in 0..trace[0].inherited.length() => trace[0].inherited[region] is None)
+        && identical(trace[0].entered, initial.model())
+    invariant forall i in 0..index => passes_linearly(draft, initial.model(), trace[i], block: i)
+    invariant forall i in 0..index =>
+      value_homes.has_available_operands(placement.homes, placement.dominators, draft.blocks[i], identifier: ssa.BlockId(i))
+    invariant forall i in 0..index =>
+      has_available_arguments(
+        placement.homes,
+        placement.dominators,
+        draft.values,
+        draft.blocks[i],
+        identifier: ssa.BlockId(i),
+      )
+    invariant forall i in 0..index =>
+      typed_values.block_is_typed(draft.header, draft.values, draft.blocks[i], draft.signature().results())
+    invariant forall i in 0..index => typed_values.edges_are_typed(draft.values, draft.blocks, draft.blocks[i])
+  {
+    var parent: UInt64 = 0
+    if index > 0 {
+      let Some(predecessor) = predecessors[index] else {
+        return Err(ssa.Violation.NoEarlierPredecessor(block: ssa.BlockId(index)))
+      }
+      parent = predecessor
+      if current.length() > 0 {
+        visit(mut current, trails, source: index - 1, target: parent, trace)
+      }
+      proof {
+        assert passes_linearly(draft, initial.model(), trace[parent], block: parent)
+      }
+    }
+    var contents = memory_effects.Contents.begin(own current, ssa.BlockId(index))
+    proof var entered = contents.current.model()
+    trace_block(draft, placement, mut contents, index, mut entered)?
+    check_terminator(draft, initial, contents, survivors, draft.blocks[index].terminator)?
+    check_departure(draft, placement, contents, index)?
+    proof let passage = Passage(inherited: contents.start, entered, left: contents.current.model())
+    proof let earlier = trace
+    proof let followed = trails
+    mut trails.push(Trail(parent, changes: own contents.changes))
+    current = own contents.current
+    proof {
+      assert follows(trails[index], earlier.append(passage), block: index)
+      followed_trails_extend(followed, trails, earlier, passage)
+      linear_passages_extend(draft, initial.model(), earlier, passage)
+      trace = earlier.append(passage)
+    }
+  }
+  proof {
+    assert forall i in 0..draft.blocks.length() =>
+      {
+        assert passes_linearly(draft, initial.model(), trace[i], block: i)
+        records(draft, trace[i], block: i)
+          && exits_linearly(draft, trace[0], trace[i], block: i)
+          && departs_linearly(draft, trace[i], block: i)
+      }
+  }
+  Ok(Traced(own trails, trace))
+}
+
+fn record_forward_edge(
+  predecessors: mut List[Option[UInt64]],
+  source: UInt64,
+  target: UInt64,
+) -> Result[Unit, ssa.Violation]
+  requires forall i in 0..predecessors.length() => predecessors[i] is Some(earlier) ==> earlier < i
+  ensures predecessors.length() == old(predecessors.length())
+  ensures forall i in 0..predecessors.length() => predecessors[i] is Some(earlier) ==> earlier < i
+  cost time O(1)
+  cost allocations == 0
+{
+  if target >= predecessors.length() {
+    return Err(ssa.Violation.UnknownTarget(source: ssa.BlockId(source)))
+  }
+  if target == 0 {
+    return Err(ssa.Violation.EntryHasPredecessor(predecessor: ssa.BlockId(source)))
+  }
+  if source < target && predecessors[target] is None {
+    predecessors[target] = Some(source)
+  }
+  Ok(Unit)
+}
+
+fn list_forward_predecessors(blocks: List[ssa.Block]) -> Result[List[Option[UInt64]], ssa.Violation]
+  ensures result is Ok(predecessors) ==>
+    predecessors.length() == blocks.length()
+      && (forall i in 0..blocks.length() => predecessors[i] is Some(earlier) ==> earlier < i)
+{
+  var predecessors: List[Option[UInt64]] = List.filled(None, count: blocks.length())
+  for index, block in blocks.enumerate()
+    invariant predecessors.length() == blocks.length()
+    invariant forall i in 0..blocks.length() => predecessors[i] is Some(earlier) ==> earlier < i
+  {
+    match block.terminator {
+      Jump(edge) => record_forward_edge(mut predecessors, source: index, target: edge.target.index)?
+      Branch(yes, no, ..) => {
+        record_forward_edge(mut predecessors, source: index, target: yes.target.index)?
+        record_forward_edge(mut predecessors, source: index, target: no.target.index)?
+      }
+      Switch(cases, otherwise, ..) => {
+        for case_index in 0..cases.length()
+          invariant predecessors.length() == blocks.length()
+          invariant forall i in 0..blocks.length() => predecessors[i] is Some(earlier) ==> earlier < i
+        {
+          record_forward_edge(mut predecessors, source: index, target: cases[case_index].edge.target.index)?
+        }
+        record_forward_edge(mut predecessors, source: index, target: otherwise.target.index)?
+      }
+      Return(..) | TailCall(..) | Unreachable(_) => {}
+    }
+  }
+  Ok(own predecessors)
+}
+
+public transparent proof fn has_available_arguments(
+  homes: List[Option[dominance.Point]],
+  dominators: dominance.Dominators,
+  values: List[ssa.Value],
+  block: ssa.Block,
+  identifier: ssa.BlockId,
+) -> Bool {
+  forall i in 0..ssa.edges_of(block.terminator).length() =>
+    value_homes.arguments_are_available(
+      homes,
+      dominators,
+      values,
+      ssa.edges_of(block.terminator)[i],
+      user: dominance.Point(block: identifier, position: block.steps.length()),
+    )
+}
+
+internal type Span(earliest: Option[ssa.ValueId], latest: Option[ssa.ValueId])
+
+internal type Spans(regions: List[UInt64], entries: List[Option[Span]])
+  invariant forall i in 0..entries.length() => entries[i] is Some(_) ==> regions.model().contains(i)
+
+internal fn Spans.over(region_count: UInt64) -> Spans
+  ensures result.entries.length() == region_count && result.is_clear()
+{
+  Spans(regions: [], entries: List.filled(None, count: region_count))
+}
+
+internal transparent proof fn Spans.is_clear(self) -> Bool {
+  self.regions.is_empty() && (forall i in 0..self.entries.length() => self.entries[i] is None)
+}
+
+fn Spans.clear(mut self)
+  ensures self.is_clear() && self.entries.length() == old(self.entries.length())
+{
+  var entries = own self.entries
+  let regions = own self.regions
+  proof let before = entries
+  for index in 0..regions.length()
+    invariant entries.length() == before.length()
+    invariant forall i in 0..entries.length() => entries[i] is None || entries[i] == before[i]
+    invariant forall i in 0..index => regions[i] < entries.length() ==> entries[regions[i]] is None
+  {
+    if regions[index] < entries.length() { entries[regions[index]] = None }
+  }
+  proof {
+    assert forall i in 0..entries.length() =>
+      {
+        if before[i] is Some(_) {
+          choose k in 0..regions.length() where regions[k] == i
+          assert entries[regions[k]] is None
+        }
+        entries[i] is None
+      }
+  }
+  self = Spans(regions: [], own entries)
+}
+
+transparent proof fn spans_region(
+  spans: Spans,
+  region: UInt64,
+  earliest: Sequence[Option[ssa.ValueId]],
+  latest: Sequence[Option[ssa.ValueId]],
+) -> Bool
+  requires region < earliest.length() && earliest.length() == latest.length()
+{
+  if region < spans.entries.length() && spans.entries[region] is Some(span) {
+    spans.regions.model().contains(region)
+      && span.earliest == earliest[region]
+      && span.latest == latest[region]
+  } else {
+    earliest[region] == latest[region]
+  }
+}
+
+transparent proof fn connects(
+  spans: Spans,
+  earliest: Sequence[Option[ssa.ValueId]],
+  latest: Sequence[Option[ssa.ValueId]],
+) -> Bool {
+  earliest.length() == latest.length()
+    && spans.entries.length() == latest.length()
+    && (forall i in 0..spans.regions.length() => spans.regions[i] < latest.length())
+    && (forall region: UInt64 => region < latest.length() ==> spans_region(spans, region, earliest, latest))
+}
+
+fn Spans.include(
+  mut self,
+  change: memory_effects.Change,
+  proof later: Sequence[Option[ssa.ValueId]],
+  proof latest: Sequence[Option[ssa.ValueId]],
+)
+  requires connects(self, later, latest)
+  requires change.region < later.length() && later[change.region] == change.after
+  ensures connects(self, later.update(change.region, change.before), latest)
+{
+  proof {
+    assert spans_region(self, change.region, later, latest)
+  }
+  var regions = own self.regions
+  var entries = own self.entries
+  let end = match entries[change.region] {
+    Some(span) => span.latest
+    None => {
+      mut regions.push(change.region)
+      change.after
+    }
+  }
+  entries[change.region] = Some(Span(earliest: change.before, latest: end))
+  self = Spans(own regions, own entries)
+  proof {
+    assert forall region: UInt64 =>
+      {
+        if region < latest.length() && region != change.region {
+          assert spans_region(old(self), region, later, latest)
+        }
+        region < latest.length() ==> spans_region(self, region, later.update(change.region, change.before), latest)
+      }
+  }
+}
+
+fn Spans.include_trail(
+  mut self,
+  changes: List[memory_effects.Change],
+  proof start: Sequence[Option[ssa.ValueId]],
+  proof latest: Sequence[Option[ssa.ValueId]],
+)
+  requires memory_effects.is_log(start, changes) && connects(self, memory_effects.replayed(start, changes, changes.length()), latest)
+  ensures connects(self, start, latest)
+{
+  var remaining = changes.length()
+  while remaining > 0
+    invariant remaining <= changes.length()
+    invariant connects(self, memory_effects.replayed(start, changes, remaining), latest)
+    decreases remaining
+  {
+    remaining -= 1
+    proof {
+      assert changes[remaining].before == memory_effects.replayed(start, changes, remaining)[changes[remaining].region]
+      assert identical(
+        memory_effects.replayed(start, changes, remaining + 1).update(changes[remaining].region, changes[remaining].before),
+        memory_effects.replayed(start, changes, remaining),
+      )
+    }
+    mut self.include(changes[remaining], memory_effects.replayed(start, changes, remaining + 1), latest)
+  }
+}
+
+internal type Comparison(first: Spans, second: Spans)
+  invariant first.entries.length() == second.entries.length()
+
+internal fn Comparison.over(region_count: UInt64) -> Comparison
+  ensures result.first.entries.length() == region_count
+{
+  Comparison(first: Spans.over(region_count), second: Spans.over(region_count))
+}
+
+fn Comparison.is_same(self) -> Bool
+  ensures result == (self.first.regions.length() == 0 && self.second.regions.length() == 0)
+  cost time O(1)
+  cost allocations == 0
+{
+  self.first.regions.length() == 0 && self.second.regions.length() == 0
+}
+
+fn Comparison.agrees(
+  self,
+  region: UInt64,
+  proof common: Sequence[Option[ssa.ValueId]],
+  proof first: Sequence[Option[ssa.ValueId]],
+  proof second: Sequence[Option[ssa.ValueId]],
+) -> Bool
+  requires connects(self.first, common, first) && connects(self.second, common, second)
+  requires region < common.length()
+  ensures result == (first[region] == second[region])
+{
+  proof {
+    assert spans_region(self.first, region, common, first)
+    assert spans_region(self.second, region, common, second)
+  }
+  match self.first.entries[region], self.second.entries[region] {
+    Some(one), Some(other) => one.latest == other.latest
+    Some(only), None => only.latest == only.earliest
+    None, Some(only) => only.latest == only.earliest
+    None, None => true
+  }
+}
+
+fn Comparison.find_disagreement(
+  self,
+  regions: List[UInt64],
+  passed: List[Bool],
+  proof common: Sequence[Option[ssa.ValueId]],
+  proof first: Sequence[Option[ssa.ValueId]],
+  proof second: Sequence[Option[ssa.ValueId]],
+) -> Option[UInt64]
+  requires connects(self.first, common, first) && connects(self.second, common, second)
+  requires forall i in 0..regions.length() => regions[i] < common.length()
+  ensures result is None ==>
+    (forall i in 0..regions.length() => has_mark(passed, regions[i]) || first[regions[i]] == second[regions[i]])
+{
+  for index in 0..regions.length()
+    invariant forall i in 0..index => has_mark(passed, regions[i]) || first[regions[i]] == second[regions[i]]
+  {
+    let region = regions[index]
+    if !self.agrees(region, common, first, second) && !has_mark(passed, region) {
+      return Some(region)
+    }
+  }
+  None
+}
+
+fn Comparison.follow(
+  mut self,
+  trails: List[Trail],
+  first: UInt64,
+  second: UInt64,
+  proof trace: Sequence[Passage],
+  proof common: mut Sequence[Option[ssa.ValueId]],
+)
+  requires all_follow(trails, trace) && first < trails.length() && second < trails.length()
+  requires self.first.entries.length() == trace[first].left.length()
+  requires self.second.entries.length() == trace[second].left.length()
+  ensures connects(self.first, common, trace[first].left) && connects(self.second, common, trace[second].left)
+  ensures self.first.entries.length() == old(self.first.entries.length())
+{
+  mut self.first.clear()
+  mut self.second.clear()
+  var position = first
+  var other = second
+  while position != other
+    invariant position < trails.length() && other < trails.length()
+    invariant self.first.entries.length() == old(self.first.entries.length())
+    invariant connects(self.first, trace[position].left, trace[first].left)
+    invariant connects(self.second, trace[other].left, trace[second].left)
+    decreases position, other
+  {
+    if position > other {
+      proof {
+        assert follows(trails[position], trace, block: position)
+      }
+      mut self.first.include_trail(trails[position].changes, trace[position].inherited, trace[first].left)
+      position = trails[position].parent
+    } else {
+      proof {
+        assert follows(trails[other], trace, block: other)
+      }
+      mut self.second.include_trail(trails[other].changes, trace[other].inherited, trace[second].left)
+      other = trails[other].parent
+    }
+  }
+  proof {
+    common = trace[position].left
+  }
+}
+
+transparent proof fn names_region(values: List[ssa.Value], listed: List[ssa.ValueId], region: Integer) -> Bool {
+  exists i in 0..listed.length() => ssa.find_region(values, listed[i]) is Some(named) && named.index == region
+}
+
+theorem entering_keeps_other_regions(
+  values: List[ssa.Value],
+  inherited: Sequence[Option[ssa.ValueId]],
+  parameters: List[ssa.ValueId],
+  count: UInt64,
+  region: UInt64,
+)
+  requires count <= parameters.length() && region < inherited.length()
+  requires !names_region(values, parameters, region)
+  ensures memory_effects.after_creations(values, inherited, parameters, count)[region] == inherited[region]
+  decreases count
+{
+  if count > 0 {
+    entering_keeps_other_regions(values, inherited, parameters, count - 1, region)
+    assert !(ssa.find_region(values, parameters[count - 1]) is Some(named) && named.index == region)
+  }
+}
+
+fn has_mark(marks: List[Bool], region: UInt64) -> Bool
+  ensures result == (region < marks.length() && marks[region])
+  cost time O(1)
+  cost allocations == 0
+{
+  region < marks.length() && marks[region]
+}
+
+transparent proof fn is_unmarked(marks: List[Bool]) -> Bool {
+  forall i in 0..marks.length() => !marks[i]
+}
+
+fn mark_passed_regions(marks: mut List[Bool], values: List[ssa.Value], arguments: List[ssa.ValueId])
+  requires is_unmarked(marks)
+  ensures marks.length() == old(marks.length())
+  ensures forall region: UInt64 => has_mark(marks, region) ==> names_region(values, arguments, region)
+{
+  for index in 0..arguments.length()
+    invariant marks.length() == old(marks.length())
+    invariant forall region: UInt64 => has_mark(marks, region) ==> names_region(values, arguments, region)
+  {
+    if ssa.find_region(values, arguments[index]) is Some(region) && region.index < marks.length() {
+      marks[region.index] = true
+    }
+  }
+}
+
+fn unmark_passed_regions(marks: mut List[Bool], values: List[ssa.Value], arguments: List[ssa.ValueId])
+  requires forall region: UInt64 => has_mark(marks, region) ==> names_region(values, arguments, region)
+  ensures marks.length() == old(marks.length()) && is_unmarked(marks)
+{
+  proof let before = marks
+  for index in 0..arguments.length()
+    invariant marks.length() == before.length()
+    invariant forall i in 0..marks.length() => marks[i] ==> before[i]
+    invariant forall i in 0..index =>
+      ssa.find_region(values, arguments[i]) is Some(region) && region.index < marks.length() ==> !marks[region.index]
+  {
+    if ssa.find_region(values, arguments[index]) is Some(region) && region.index < marks.length() {
+      marks[region.index] = false
+    }
+  }
+  proof {
+    assert forall i in 0..marks.length() =>
+      {
+        if before[i] {
+          assert has_mark(before, i) && names_region(values, arguments, i)
+          choose k in 0..arguments.length() where ssa.find_region(values, arguments[k]) is Some(named) && named.index == i
+          assert !marks[i]
+        }
+        !marks[i]
+      }
+  }
+}
+
+theorem unmarked_regions_agree(
+  comparison: Comparison,
+  passed: List[Bool],
+  common: Sequence[Option[ssa.ValueId]],
+  first: Sequence[Option[ssa.ValueId]],
+  second: Sequence[Option[ssa.ValueId]],
+  region: UInt64,
+)
+  requires connects(comparison.first, common, first) && connects(comparison.second, common, second)
+  requires region < common.length()
+  requires forall i in 0..comparison.first.regions.length() =>
+    has_mark(passed, comparison.first.regions[i])
+      || first[comparison.first.regions[i]] == second[comparison.first.regions[i]]
+  requires forall i in 0..comparison.second.regions.length() =>
+    has_mark(passed, comparison.second.regions[i])
+      || first[comparison.second.regions[i]] == second[comparison.second.regions[i]]
+  ensures has_mark(passed, region) || first[region] == second[region]
+{
+  assert spans_region(comparison.first, region, common, first)
+  assert spans_region(comparison.second, region, common, second)
+  if comparison.first.entries[region] is Some(_) {
+    choose i in 0..comparison.first.regions.length() where comparison.first.regions[i] == region
+    assert has_mark(passed, comparison.first.regions[i]) || first[region] == second[region]
+  } else if comparison.second.entries[region] is Some(_) {
+    choose i in 0..comparison.second.regions.length() where comparison.second.regions[i] == region
+    assert has_mark(passed, comparison.second.regions[i]) || first[region] == second[region]
+  }
+}
+
+theorem agreeing_regions_join(
+  draft: ssa.Draft,
+  trace: Sequence[Passage],
+  source: UInt64,
+  parent: UInt64,
+  edge: ssa.Edge,
+  comparison: Comparison,
+  passed: List[Bool],
+  common: Sequence[Option[ssa.ValueId]],
+  region: UInt64,
+)
+  requires source < trace.length() && parent < trace.length() && trace.length() == draft.blocks.length()
+  requires edge.target.index < trace.length() && region < draft.regions.length()
+  requires records(draft, trace[source], source) && records(draft, trace[edge.target.index], edge.target.index)
+  requires identical(trace[edge.target.index].inherited, trace[parent].left)
+  requires typed_values.edge_is_typed(draft.values, draft.blocks, edge)
+  requires connects(comparison.first, common, trace[source].left)
+  requires connects(comparison.second, common, trace[parent].left)
+  requires forall other: UInt64 => has_mark(passed, other) ==> names_region(draft.values, edge.arguments, other)
+  requires forall i in 0..comparison.first.regions.length() =>
+    has_mark(passed, comparison.first.regions[i])
+      || trace[source].left[comparison.first.regions[i]] == trace[parent].left[comparison.first.regions[i]]
+  requires forall i in 0..comparison.second.regions.length() =>
+    has_mark(passed, comparison.second.regions[i])
+      || trace[source].left[comparison.second.regions[i]] == trace[parent].left[comparison.second.regions[i]]
+  ensures passes_region(draft.values, edge, region)
+    || trace[source].left[region] == trace[edge.target.index].entered[region]
+{
+  unmarked_regions_agree(comparison, passed, common, trace[source].left, trace[parent].left, region)
+  if !names_region(draft.values, edge.arguments, region) {
+    let parameters = draft.blocks[edge.target.index].parameters
+    assert forall i in 0..parameters.length() =>
+      {
+        assert typed_values.have_same_type(draft.values, parameters[i], edge.arguments[i])
+        !(ssa.find_region(draft.values, parameters[i]) is Some(named) && named.index == region)
+      }
+    entering_keeps_other_regions(
+      draft.values,
+      trace[edge.target.index].inherited,
+      parameters,
+      parameters.length(),
+      region,
+    )
+    assert trace[edge.target.index].entered[region] == trace[parent].left[region]
+    assert trace[source].left[region] == trace[parent].left[region]
+  }
+}
+
+fn check_join(
+  draft: ssa.Draft,
+  trails: List[Trail],
+  comparison: mut Comparison,
+  passed: mut List[Bool],
+  source: UInt64,
+  edge: ssa.Edge,
+  proof trace: Sequence[Passage],
+) -> Result[Unit, ssa.Violation]
+  requires comparison.first.entries.length() == draft.regions.length() && is_unmarked(passed)
+  ensures comparison.first.entries.length() == old(comparison.first.entries.length())
+  ensures passed.length() == old(passed.length())
+  ensures result is Ok(_) ==> is_unmarked(passed)
+  requires all_follow(trails, trace) && trace.length() == draft.blocks.length()
+  requires source < trace.length()
+  requires forall i in 0..trace.length() => records(draft, trace[i], block: i)
+  requires typed_values.edge_is_typed(draft.values, draft.blocks, edge)
+  requires passes_current_contents(draft.values, trace[source].left, edge)
+  ensures result is Ok(_) ==> joins_linearly(draft, trace, source, edge)
+{
+  let target = edge.target.index
+  if target == 0 {
+    return Err(ssa.Violation.EntryHasPredecessor(predecessor: ssa.BlockId(source)))
+  }
+  proof {
+    assert follows(trails[target], trace, block: target)
+    assert records(draft, trace[target], block: target)
+    assert records(draft, trace[source], block: source)
+  }
+  let parent = trails[target].parent
+  proof {
+    assert records(draft, trace[parent], block: parent)
+  }
+  proof var common = trace[source].left
+  mut comparison.follow(trails, first: source, second: parent, trace, mut common)
+  if !comparison.is_same() { mark_passed_regions(mut passed, draft.values, edge.arguments) }
+  let first_disagreement = comparison.find_disagreement(
+    comparison.first.regions,
+    passed,
+    common,
+    trace[source].left,
+    trace[parent].left,
+  )
+  let disagreement = match first_disagreement {
+    Some(region) => Some(region)
+    None =>
+      comparison.find_disagreement(comparison.second.regions, passed, common, trace[source].left, trace[parent].left)
+  }
+  if disagreement is Some(region) {
+    return Err(ssa.Violation.DisagreeingContents(region: ssa.RegionId(region), source: ssa.BlockId(source), target: edge.target))
+  }
+  proof {
+    assert forall region: UInt64 =>
+      {
+        if region < draft.regions.length() {
+          agreeing_regions_join(draft, trace, source, parent, edge, comparison, passed, common, region)
+        }
+        region < draft.regions.length() ==>
+          passes_region(draft.values, edge, region) || trace[source].left[region] == trace[target].entered[region]
+      }
+  }
+  if !comparison.is_same() { unmark_passed_regions(mut passed, draft.values, edge.arguments) }
+  Ok(Unit)
+}
+
+internal fn check_joins(draft: ssa.Draft, traced: Traced) -> Result[Unit, ssa.Violation]
+  requires traced.trace.length() == draft.blocks.length() && all_follow(traced.trails, traced.trace)
+  requires forall i in 0..draft.blocks.length() => records(draft, traced.trace[i], block: i)
+  requires forall i in 0..draft.blocks.length() => departs_linearly(draft, traced.trace[i], block: i)
+  requires forall i in 0..draft.blocks.length() => typed_values.edges_are_typed(draft.values, draft.blocks, draft.blocks[i])
+  ensures result is Ok(_) ==> (forall i in 0..draft.blocks.length() => edges_are_linear(draft, traced.trace, block: i))
+{
+  var comparison = Comparison.over(draft.regions.length())
+  var passed: List[Bool] = List.filled(false, count: draft.regions.length())
+  for index in 0..draft.blocks.length()
+    invariant comparison.first.entries.length() == draft.regions.length() && is_unmarked(passed)
+    invariant forall i in 0..index => edges_are_linear(draft, traced.trace, block: i)
+  {
+    let terminator = draft.blocks[index].terminator
+    proof {
+      assert departs_linearly(draft, traced.trace[index], block: index)
+      assert typed_values.edges_are_typed(draft.values, draft.blocks, draft.blocks[index])
+    }
+    for position in 0..terminator.edge_count()
+      invariant comparison.first.entries.length() == draft.regions.length() && is_unmarked(passed)
+      invariant forall i in 0..position => joins_linearly(draft, traced.trace, index, ssa.edges_of(terminator)[i])
+    {
+      check_join(draft, traced.trails, mut comparison, mut passed, source: index, terminator.edge(position), traced.trace)?
+    }
+  }
+  Ok(Unit)
+}
+
+public proof fn contents_before(
+  values: List[ssa.Value],
+  entered: Sequence[Option[ssa.ValueId]],
+  steps: List[ssa.Step],
+  count: UInt64,
+) -> Sequence[Option[ssa.ValueId]]
+  requires count <= steps.length()
+  ensures result.length() == entered.length()
+  ensures count == 0 ==> identical(result, entered)
+  ensures count > 0 ==>
+    identical(result, memory_effects.after_step(values, contents_before(values, entered, steps, count - 1), steps[count - 1]))
+  decreases count
+{
+  if count == 0 {
+    entered
+  } else {
+    memory_effects.after_step(values, contents_before(values, entered, steps, count - 1), steps[count - 1])
+  }
+}
+
+public transparent proof fn contents_entered(
+  values: List[ssa.Value],
+  inherited: Sequence[Option[ssa.ValueId]],
+  block: ssa.Block,
+) -> Sequence[Option[ssa.ValueId]] {
+  memory_effects.after_creations(values, inherited, block.parameters, block.parameters.length())
+}
+
+public transparent proof fn contents_left(
+  values: List[ssa.Value],
+  inherited: Sequence[Option[ssa.ValueId]],
+  block: ssa.Block,
+) -> Sequence[Option[ssa.ValueId]] {
+  contents_before(values, contents_entered(values, inherited, block), block.steps, block.steps.length())
+}
+
+public transparent proof fn steps_are_linear(
+  values: List[ssa.Value],
+  inherited: Sequence[Option[ssa.ValueId]],
+  block: ssa.Block,
+) -> Bool {
+  forall i in 0..block.steps.length() =>
+    memory_effects.step_is_linear(
+      values,
+      contents_before(values, contents_entered(values, inherited, block), block.steps, count: i),
+      block.steps[i],
+    )
+}
+
+public transparent proof fn passes_region(values: List[ssa.Value], edge: ssa.Edge, region: Integer) -> Bool {
+  exists i in 0..edge.arguments.length() =>
+    ssa.find_region(values, edge.arguments[i]) is Some(passed) && passed.index == region
+}
+
+internal transparent proof fn passes_current_contents(values: List[ssa.Value], left: Sequence[Option[ssa.ValueId]], edge: ssa.Edge) -> Bool {
+  forall i in 0..edge.arguments.length() =>
+    ssa.find_region(values, edge.arguments[i]) is Some(_) ==> memory_effects.is_current(values, left, edge.arguments[i])
+}
+
+public transparent proof fn edge_is_linear(
+  values: List[ssa.Value],
+  left: Sequence[Option[ssa.ValueId]],
+  entered: Sequence[Option[ssa.ValueId]],
+  edge: ssa.Edge,
+) -> Bool {
+  left.length() == entered.length()
+    && (forall i in 0..edge.arguments.length() =>
+      ssa.find_region(values, edge.arguments[i]) is Some(_) ==> memory_effects.is_current(values, left, edge.arguments[i]))
+    && (forall region in 0..left.length() => passes_region(values, edge, region) || left[region] == entered[region])
+}
+
+fn survives_return(region: ssa.Region) -> Bool {
+  region.places.any(fn(place) { place.root is External | StaticData | ParameterMemory(_) | ResultMemory(_) })
+    || region.places.all(is_heap_place)
+}
+
+fn survives_abort(region: ssa.Region) -> Bool {
+  region.places.any(fn(place) { place.root is External })
+}
+
+public fn survives(region: ssa.Region, returns: Bool) -> Bool {
+  if returns { survives_return(region) } else { survives_abort(region) }
+}
+
+fn is_heap_place(place: ssa.Place) -> Bool {
+  place.root is Allocated(_) || place.path.contains(signature.PathStep.Pointee)
+}
+
+public transparent proof fn lists_changes(
+  initial: Sequence[Option[ssa.ValueId]],
+  left: Sequence[Option[ssa.ValueId]],
+  regions: List[ssa.Region],
+  listed: List[ssa.ValueId],
+  returns: Bool,
+) -> Bool {
+  initial.length() == regions.length()
+    && left.length() == regions.length()
+    && (forall i in 0..regions.length() =>
+      survives(regions[i], returns) && left[i] is Some(current) && initial[i] != Some(current) ==>
+        listed.model().contains(current))
+}
+
+public transparent proof fn exit_is_linear(
+  values: List[ssa.Value],
+  initial: Sequence[Option[ssa.ValueId]],
+  left: Sequence[Option[ssa.ValueId]],
+  regions: List[ssa.Region],
+  terminator: ssa.Terminator,
+) -> Bool {
+  match terminator {
+    Return(contents, ..) | TailCall(contents, ..) =>
+      memory_effects.are_current(values, left, contents) && lists_changes(initial, left, regions, contents, returns: true)
+    Unreachable(contents) =>
+      memory_effects.are_current(values, left, contents) && lists_changes(initial, left, regions, contents, returns: false)
+    Jump(_) | Branch(..) | Switch(..) => true
+  }
+}
+
+public type Passage(
+  proof inherited: Sequence[Option[ssa.ValueId]],
+  proof entered: Sequence[Option[ssa.ValueId]],
+  proof left: Sequence[Option[ssa.ValueId]],
+)
+
+public transparent proof fn records(draft: ssa.Draft, passage: Passage, block: UInt64) -> Bool
+  requires block < draft.blocks.length()
+{
+  passage.entered.length() == draft.regions.length()
+    && passage.left.length() == draft.regions.length()
+    && identical(passage.entered, contents_entered(draft.values, passage.inherited, draft.blocks[block]))
+    && identical(passage.left, contents_left(draft.values, passage.inherited, draft.blocks[block]))
+    && steps_are_linear(draft.values, passage.inherited, draft.blocks[block])
+}
+
+public transparent proof fn exits_linearly(draft: ssa.Draft, first: Passage, passage: Passage, block: UInt64) -> Bool
+  requires block < draft.blocks.length()
+{
+  exit_is_linear(draft.values, first.entered, passage.left, draft.regions, draft.blocks[block].terminator)
+}
+
+public transparent proof fn joins_linearly(draft: ssa.Draft, trace: Sequence[Passage], source: UInt64, edge: ssa.Edge) -> Bool
+  requires source < trace.length()
+{
+  edge.target.index < trace.length()
+    && edge_is_linear(draft.values, trace[source].left, trace[edge.target.index].entered, edge)
+}
+
+public transparent proof fn edges_are_linear(draft: ssa.Draft, trace: Sequence[Passage], block: UInt64) -> Bool
+  requires block < draft.blocks.length() && trace.length() == draft.blocks.length()
+{
+  forall i in 0..ssa.edges_of(draft.blocks[block].terminator).length() =>
+    joins_linearly(draft, trace, block, ssa.edges_of(draft.blocks[block].terminator)[i])
+}
+
+fn rewind(current: mut List[Option[ssa.ValueId]], changes: List[memory_effects.Change], proof start: Sequence[Option[ssa.ValueId]])
+  requires memory_effects.is_log(start, changes)
+  requires identical(current.model(), memory_effects.replayed(start, changes, changes.length()))
+  ensures identical(current.model(), start)
+{
+  var remaining = changes.length()
+  while remaining > 0
+    invariant remaining <= changes.length()
+    invariant identical(current.model(), memory_effects.replayed(start, changes, remaining))
+    decreases remaining
+  {
+    remaining -= 1
+    let change = changes[remaining]
+    if change.region < current.length() {
+      current[change.region] = change.before
+    }
+  }
+}
+
+fn replay(current: mut List[Option[ssa.ValueId]], changes: List[memory_effects.Change], proof start: Sequence[Option[ssa.ValueId]])
+  requires identical(current.model(), start)
+  ensures identical(current.model(), memory_effects.replayed(start, changes, changes.length()))
+{
+  for index in 0..changes.length()
+    invariant identical(current.model(), memory_effects.replayed(start, changes, count: index))
+  {
+    let change = changes[index]
+    if change.region < current.length() {
+      current[change.region] = change.after
+    }
+  }
+}
+
+internal type Trail(parent: UInt64, changes: List[memory_effects.Change])
+
+internal transparent proof fn follows(trail: Trail, trace: Sequence[Passage], block: UInt64) -> Bool
+  requires block < trace.length()
+{
+  (block > 0 ==> trail.parent < block && identical(trace[block].inherited, trace[trail.parent].left))
+    && memory_effects.is_log(trace[block].inherited, trail.changes)
+    && identical(trace[block].left, memory_effects.replayed(trace[block].inherited, trail.changes, trail.changes.length()))
+}
+
+internal transparent proof fn all_follow(trails: List[Trail], trace: Sequence[Passage]) -> Bool {
+  trails.length() == trace.length() && (forall i in 0..trails.length() => follows(trails[i], trace, block: i))
+}
+
+fn visit(
+  current: mut List[Option[ssa.ValueId]],
+  trails: List[Trail],
+  source: UInt64,
+  target: UInt64,
+  proof trace: Sequence[Passage],
+)
+  requires all_follow(trails, trace)
+  requires source < trails.length() && target < trails.length()
+  requires identical(current.model(), trace[source].left)
+  ensures identical(current.model(), trace[target].left)
+{
+  var position = source
+  var ancestor = target
+  var path: List[UInt64] = []
+  while position != ancestor
+    invariant position < trails.length() && ancestor < trails.length()
+    invariant identical(current.model(), trace[position].left)
+    invariant path.is_empty() ==> ancestor == target
+    invariant !path.is_empty() ==> path[0] == target && trails[path[path.length() - 1]].parent == ancestor
+    invariant forall i in 0..path.length() => 0 < path[i] && path[i] < trails.length()
+    invariant forall i in 0..path.length() => i > 0 ==> trails[path[i - 1]].parent == path[i]
+    decreases position, ancestor
+  {
+    if position > ancestor {
+      proof {
+        assert follows(trails[position], trace, block: position)
+      }
+      rewind(mut current, trails[position].changes, trace[position].inherited)
+      position = trails[position].parent
+    } else {
+      proof {
+        assert follows(trails[ancestor], trace, block: ancestor)
+      }
+      mut path.push(ancestor)
+      ancestor = trails[ancestor].parent
+    }
+  }
+  while mut path.try_pop() is Some(next)
+    invariant position < trails.length()
+    invariant identical(current.model(), trace[position].left)
+    invariant path.is_empty() ==> position == target
+    invariant !path.is_empty() ==> path[0] == target && trails[path[path.length() - 1]].parent == position
+    invariant forall i in 0..path.length() => 0 < path[i] && path[i] < trails.length()
+    invariant forall i in 0..path.length() => i > 0 ==> trails[path[i - 1]].parent == path[i]
+    decreases path.length()
+  {
+    proof {
+      assert follows(trails[next], trace, block: next)
+    }
+    replay(mut current, trails[next].changes, trace[next].inherited)
+    position = next
+  }
+}

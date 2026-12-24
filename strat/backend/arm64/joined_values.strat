@@ -1,0 +1,150 @@
+use backend.arm64.integer_selection
+use backend.arm64.value_definitions
+use backend.selection.dominator_tree
+use backend.selection.register_operands
+use backend.ssa
+use backend.ssa.function_lowering
+use standard.ordering
+
+type LatestSites(sites: List[Option[value_definitions.Site]], block_count: UInt64)
+  invariant forall i in 0..sites.length() =>
+    match sites[i] {
+      Some(site) => site.block < block_count
+      None => true
+    }
+
+fn LatestSites.record(mut self, dominators: dominator_tree.DominatorTree, value: ssa.ValueId, user: value_definitions.Site, ends: List[UInt64])
+  requires value.index < self.sites.length()
+  requires dominators.block_count() == self.block_count && ends.length() == self.block_count
+  requires user.block < self.block_count
+  ensures self.sites.length() == old(self.sites.length()) && self.block_count == old(self.block_count)
+{
+  let Some(latest) = copy self.sites[value.index] else {
+    self.sites[value.index] = Some(user)
+    return
+  }
+  let common = dominators.common_dominator(first: latest.block, second: user.block)
+  let position = if common == latest.block && common == user.block {
+    ordering.min(latest.position, user.position)
+  } else if common == latest.block {
+    latest.position
+  } else if common == user.block {
+    user.position
+  } else {
+    ends[common]
+  }
+  self.sites[value.index] = Some(value_definitions.Site(block: common, position))
+}
+
+internal fn choose_site(
+  dominators: dominator_tree.DominatorTree,
+  depths: List[UInt64],
+  ends: List[UInt64],
+  home: UInt64,
+  latest: value_definitions.Site,
+) -> value_definitions.Site
+  requires latest.block < dominators.block_count()
+  requires depths.length() == dominators.block_count() && ends.length() == dominators.block_count()
+  ensures result.block < dominators.block_count()
+  cost time O(1 + dominators.ancestors.length())
+  cost allocations == 0
+{
+  let block = dominators.find_shallowest_block(depths, latest: latest.block, earliest: home)
+  if block == latest.block { latest } else { value_definitions.Site(block, position: ends[block]) }
+}
+
+internal fn find_checked_products(values: List[ssa.Value]) -> Map[ssa.ValueId, ssa.ValueId] {
+  var products: Map[integer_selection.Product, ssa.ValueId] = [:]
+  for index, value in values.enumerate() {
+    if value is Computed(Binary(operator: OnIntegers(operator: Multiply, width: Bits64), left, right)) {
+      let _ = mut products.get_or_insert(integer_selection.Product(first: left, second: right), default: ssa.ValueId(index))
+    }
+  }
+  var checked: Map[ssa.ValueId, ssa.ValueId] = [:]
+  for index, value in values.enumerate() {
+    if value is Computed(Compare(comparison: SignedOverflow(operator: Multiply, width: Bits64), left, right))
+      && products.get(integer_selection.Product(first: left, second: right)) is Some(product)
+    {
+      mut checked.insert(ssa.ValueId(index), product)
+    }
+  }
+  checked
+}
+
+fn order_users_first(count: UInt64, checked_products: Map[ssa.ValueId, ssa.ValueId]) -> List[UInt64]
+  ensures forall i in 0..result.length() => result[i] < count
+{
+  var earliest_checks: Map[ssa.ValueId, UInt64] = [:]
+  for index in 0..count {
+    if checked_products.get(ssa.ValueId(index)) is Some(product) {
+      let _ = mut earliest_checks.get_or_insert(product, default: index)
+    }
+  }
+  var order: List[UInt64] = []
+  for distance in 0..count
+    invariant forall i in 0..order.length() => order[i] < count
+  {
+    let index = count - 1 - distance
+    let waits_for_check = earliest_checks.get(ssa.ValueId(index)) is Some(check) && check < index
+    if !waits_for_check { mut order.push(index) }
+    if checked_products.get(ssa.ValueId(index)) is Some(product)
+      && index < product.index && product.index < count
+      && earliest_checks.get(product) == Some(index)
+    {
+      mut order.push(product.index)
+    }
+  }
+  order
+}
+
+internal fn schedule_operations(
+  function: function_lowering.LoweredFunction, depths: List[UInt64], checked_products: Map[ssa.ValueId, ssa.ValueId],
+) -> List[List[value_definitions.Scheduled]]
+  requires depths.length() == function.blocks().length()
+  ensures result.length() == function.blocks().length()
+{
+  let values = function.values()
+  let blocks = function.blocks()
+  let dominators = dominator_tree.DominatorTree.build(function.dominators(), loop_depths: depths)
+  let count = values.length()
+  let ends = blocks.map(fn(block) { block.steps.length() })
+  let homes = dominator_tree.find_homes(function)
+  var latest = LatestSites(sites: List.filled(None, count), block_count: blocks.length())
+  for index, block in blocks.enumerate()
+    invariant latest.sites.length() == count && latest.block_count == blocks.length()
+  {
+    for position, step in block.steps.enumerate()
+      invariant latest.sites.length() == count && latest.block_count == blocks.length()
+    {
+      for operand in register_operands.list_step_operands(step, count)
+        invariant latest.sites.length() == count && latest.block_count == blocks.length()
+      {
+        mut latest.record(dominators, operand, user: value_definitions.Site(block: index, position), ends)
+      }
+    }
+    for operand in register_operands.list_terminator_operands(block.terminator, count)
+      invariant latest.sites.length() == count && latest.block_count == blocks.length()
+    {
+      mut latest.record(dominators, operand, user: value_definitions.Site(block: index, position: ends[index]), ends)
+    }
+  }
+  var schedule: List[List[value_definitions.Scheduled]] = List.filled([], count: blocks.length())
+  for index in order_users_first(count, checked_products)
+    invariant latest.sites.length() == count && latest.block_count == blocks.length()
+    invariant schedule.length() == blocks.length()
+  {
+    if values[index] is Computed(operation) && latest.sites[index] is Some(user) {
+      let site = choose_site(dominators, depths, ends, home: homes[index], latest: user)
+      mut schedule[site.block].push(value_definitions.Scheduled(value: ssa.ValueId(index), position: site.position))
+      for operand in register_operands.list_operation_operands(operation, count: index)
+        invariant latest.sites.length() == count && latest.block_count == blocks.length()
+      {
+        mut latest.record(dominators, operand, user: site, ends)
+      }
+      if checked_products.get(ssa.ValueId(index)) is Some(product) && product.index < count {
+        mut latest.record(dominators, product, user: site, ends)
+      }
+    }
+  }
+  schedule
+}

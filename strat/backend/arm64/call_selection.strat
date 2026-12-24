@@ -1,0 +1,405 @@
+use backend.arm64.address_plans
+use backend.arm64.conventions
+use backend.arm64.demands
+use backend.arm64.machine
+use backend.arm64.stack_frame
+use backend.arm64.value_definitions
+use backend.object
+use backend.registers
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.symbol
+use standard.numbers.integers
+use support.platform
+
+internal fn select_tail_call_as_call(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  header: ssa.Header,
+  callee: ssa.Callee,
+  assignment: conventions.Assignment,
+  called_convention: signature.Convention,
+  caller_convention: signature.Convention,
+  system: platform.Os,
+) -> Result[machine.Exit, stack_frame.FrameError]
+  requires header.knows(callee)
+  ensures result is Ok(exit) ==> exit is Leave(_)
+{
+  let inputs = place_values(
+    values,
+    mut supply,
+    mut code,
+    assignment,
+    packing: conventions.choose_packing(called_convention, system),
+    base: machine.Base.StackPointer,
+    base_offset: 0,
+  )
+  let result_scalars = header.signature(callee).results()
+  let callee_general_limit: UInt8 = match called_convention {
+    Native | Cold => 4
+    Foreign | Variadic(_) => 2
+  }
+  let caller_general_limit: UInt8 = match caller_convention {
+    Native | Cold => 4
+    Foreign | Variadic(_) => 2
+  }
+  var next_callee_general: UInt8 = 0
+  var next_callee_float: UInt8 = 0
+  var next_caller_general: UInt8 = 0
+  var next_caller_float: UInt8 = 0
+  var call_outputs: List[registers.FixedOperand] = []
+  var return_operands: List[registers.FixedOperand] = []
+  for type in result_scalars
+    invariant next_callee_general <= callee_general_limit && next_callee_float <= 4
+    invariant next_caller_general <= caller_general_limit && next_caller_float <= 4
+  {
+    let register = mut supply.add(conventions.register_class(type))
+    let callee_register = match conventions.register_class(type) {
+      General if next_callee_general < callee_general_limit => {
+        next_callee_general += 1
+        registers.PhysicalRegister(next_callee_general - 1)
+      }
+      FloatingPoint if next_callee_float < 4 => {
+        next_callee_float += 1
+        registers.PhysicalRegister(machine.first_float_register + next_callee_float - 1)
+      }
+      _ => return Err(stack_frame.FrameError.LargerThanStack)
+    }
+    let caller_register = match conventions.register_class(type) {
+      General if next_caller_general < caller_general_limit => {
+        next_caller_general += 1
+        registers.PhysicalRegister(next_caller_general - 1)
+      }
+      FloatingPoint if next_caller_float < 4 => {
+        next_caller_float += 1
+        registers.PhysicalRegister(machine.first_float_register + next_caller_float - 1)
+      }
+      _ => return Err(stack_frame.FrameError.LargerThanStack)
+    }
+    mut call_outputs.push(machine.fixed_output(register, callee_register))
+    mut return_operands.push(machine.fixed_input(register, caller_register))
+  }
+  let output_registers = list_fixed_registers(call_outputs)
+  let clobbers = conventions.list_call_clobbers(output_registers)
+  match callee {
+    Declared(function) => {
+      let target = match header.function(function) {
+        Defined(symbol: defined, ..) => symbol.Referent.Defined(defined)
+        Imported(symbol: imported, ..) => symbol.Referent.Imported(copy imported)
+      }
+      mut code.push(call_symbol(own target, own inputs, outputs: own call_outputs, own clobbers))
+    }
+    Address(address, ..) => {
+      let register = demands.use_value(values, mut supply, mut code, value: address)
+      mut code.push(call_address(address: register, own inputs, outputs: own call_outputs, own clobbers))
+    }
+  }
+  Ok(machine.Exit.Leave(own return_operands))
+}
+
+internal fn uses_indirect_result_register(described: signature.Signature) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  described.has_indirect_result() && !(described.convention() is Native | Cold)
+}
+
+fn list_fixed_registers(operands: List[registers.FixedOperand]) -> List[registers.PhysicalRegister] {
+  operands.map(fn(operand) { operand.register })
+}
+
+internal fn call_symbol(
+  target: own symbol.Referent,
+  inputs: own List[registers.FixedOperand],
+  outputs: own List[registers.FixedOperand],
+  clobbers: own List[registers.PhysicalRegister],
+) -> machine.Instruction {
+  var fixed = own inputs
+  mut fixed.append(own outputs)
+  machine.Instruction(
+    operands: [],
+    own fixed,
+    own clobbers,
+    stack: machine.StackUse.Unused,
+    words: [
+      machine.Word(
+        bits: machine.branch_with_link,
+        fields: [],
+        reference: Some(machine.WordReference(field: object.Field.Arm64Branch26, own target, addend: 0)),
+      ),
+    ],
+  )
+}
+
+fn call_address(
+  address: registers.VirtualRegister,
+  inputs: own List[registers.FixedOperand],
+  outputs: own List[registers.FixedOperand],
+  clobbers: own List[registers.PhysicalRegister],
+) -> machine.Instruction {
+  var fixed = own inputs
+  mut fixed.append(own outputs)
+  machine.Instruction(
+    operands: [machine.reads(address, machine.first_field).operand],
+    own fixed,
+    own clobbers,
+    stack: machine.StackUse.Unused,
+    words: [
+      machine.Word(
+        bits: machine.branch_with_link_to_register,
+        fields: [machine.RegisterField(operand: 0, shift: machine.first_field)],
+        reference: None,
+      ),
+    ],
+  )
+}
+
+fn move_register(
+  class: registers.RegisterClass,
+  destination: registers.VirtualRegister,
+  source: registers.VirtualRegister,
+) -> machine.Instruction {
+  match class {
+    General => demands.copy_register(destination, source)
+    FloatingPoint => machine.binary(machine.vector_or, destination, first: source, second: source)
+  }
+}
+
+fn slot_type(type: scalar.Scalar, packing: conventions.StackPacking) -> scalar.Scalar {
+  match type, packing {
+    Integer(_), WordSlots => scalar.Scalar.Integer(scalar.Width.Bits64)
+    _, _ => type
+  }
+}
+
+internal fn place_values(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  assignment: conventions.Assignment,
+  packing: conventions.StackPacking,
+  base: machine.Base,
+  base_offset: UInt64,
+) -> List[registers.FixedOperand]
+  requires base_offset <= machine.frame_record_bytes
+{
+  var operands: List[registers.FixedOperand] = []
+  var placed: Set[registers.VirtualRegister] = []
+  for passed in assignment.values {
+    let type = passed.type
+    match passed.place {
+      InRegister(target) => {
+        let register = demands.use_value(values, mut supply, mut code, passed.value)
+        if placed.contains(register) {
+          let duplicate = mut supply.add(conventions.register_class(type))
+          mut code.push(move_register(conventions.register_class(type), destination: duplicate, source: register))
+          mut operands.push(machine.fixed_input(duplicate, target))
+        } else {
+          mut placed.insert(register)
+          mut operands.push(machine.fixed_input(register, target))
+        }
+      }
+      OnStack(offset) => {
+        let stored = slot_type(type, packing)
+        let address = demands.displace(
+          mut supply,
+          mut code,
+          base,
+          displacement: integers.from_integer[Int64, UInt64](base_offset + offset),
+          bytes: stored.bytes(scalar.PointerWidth.Bits64),
+        )
+        let source: Option[registers.VirtualRegister] = if values.integer_constant(passed.value) == Some(0) {
+          None
+        } else {
+          Some(demands.use_value(values, mut supply, mut code, passed.value))
+        }
+        mut code.push(address_plans.store(stored, source, address))
+      }
+    }
+  }
+  operands
+}
+
+internal fn receive_values(
+  supply: mut machine.RegisterSupply,
+  assignment: conventions.Assignment,
+  convention: signature.Convention,
+  base: machine.Base,
+  base_offset: UInt64,
+) -> Received
+  requires base_offset <= machine.frame_record_bytes
+{
+  var operands: List[registers.FixedOperand] = []
+  var after: List[machine.Instruction] = []
+  for received in assignment.values {
+    if !supply.demanded.contains(received.value) {
+      continue
+    }
+    let type = received.type
+    let register = registers.VirtualRegister(received.value.index)
+    match received.place {
+      InRegister(source) => match type, convention {
+        Integer(width), Foreign | Variadic(_) if width != scalar.Width.Bits64 => {
+          let unextended = mut supply.add_general()
+          mut operands.push(machine.fixed_output(unextended, source))
+          mut after.push(demands.zero_extend(width, destination: register, source: unextended))
+        }
+        _, _ => mut operands.push(machine.fixed_output(register, source))
+      }
+      OnStack(offset) => {
+        let address = demands.displace(
+          mut supply,
+          mut after,
+          base,
+          displacement: integers.from_integer[Int64, UInt64](base_offset + offset),
+          bytes: type.bytes(scalar.PointerWidth.Bits64),
+        )
+        mut after.push(address_plans.load(type, destination: register, address))
+      }
+    }
+  }
+  Received(own operands, own after)
+}
+
+internal type Received(operands: List[registers.FixedOperand], after: List[machine.Instruction])
+
+let read_writable_thread_register: UInt32 = 0xD53B_D040
+
+let read_only_thread_register: UInt32 = 0xD53B_D060
+
+let clear_processor_bits: UInt32 = 0x927D_F000
+
+fn read_thread_pointer(
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  system: platform.Os,
+  destination: registers.VirtualRegister,
+) {
+  match system {
+    Linux => mut code.push(machine.encode_parts(read_writable_thread_register, [machine.writes(destination)], reference: None))
+    Macos => {
+      let tagged = mut supply.add_general()
+      mut code.push(machine.encode_parts(read_only_thread_register, [machine.writes(tagged)], reference: None))
+      mut code.push(machine.unary(clear_processor_bits, destination, source: tagged))
+    }
+  }
+}
+
+internal fn assign_arguments(
+  scalar_of: fn(ssa.ValueId) -> Option[scalar.Scalar],
+  convention: signature.Convention,
+  arguments: List[ssa.ValueId],
+  system: platform.Os,
+  indirect_result: Bool,
+) -> Result[conventions.Assignment, stack_frame.FrameError] {
+  let first_on_stack = match convention, system {
+    Variadic(fixed_count), Macos => Some(fixed_count)
+    _, _ => None
+  }
+  conventions.assign_places(
+    arguments,
+    scalar_of,
+    general_limit: 8,
+    float_limit: 8,
+    first_on_stack,
+    packing: conventions.choose_packing(convention, system),
+    indirect_result,
+  )
+}
+
+internal fn assign_results(
+  scalar_of: fn(ssa.ValueId) -> Option[scalar.Scalar],
+  convention: signature.Convention,
+  results: List[ssa.ValueId],
+) -> Result[conventions.Assignment, stack_frame.FrameError] {
+  let general_limit: UInt8 = match convention {
+    Native | Cold => 4
+    Foreign | Variadic(_) => 2
+  }
+  conventions.assign_places(
+    results,
+    scalar_of,
+    general_limit,
+    float_limit: 4,
+    first_on_stack: None,
+    packing: conventions.StackPacking.WordSlots,
+    indirect_result: false,
+  )
+}
+
+internal fn select_call(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  system: platform.Os,
+  header: ssa.Header,
+  callee: ssa.Callee,
+  arguments: List[ssa.ValueId],
+  results: List[ssa.ValueId],
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> Result[Unit, stack_frame.FrameError]
+  requires header.knows(callee)
+{
+  if header.find_defined(callee) == Some(symbol.Symbol.Machine(symbol.MachineRoutine.ReadThreadPointer))
+    && results.first() is Some(output)
+  {
+    read_thread_pointer(mut supply, mut code, system, destination: demands.value_register(values, output))
+    return Ok(Unit)
+  }
+  let called_signature = header.signature(callee)
+  let convention = called_signature.convention()
+  let scalar_of = fn(value: ssa.ValueId) { values.scalar(value) }
+  let passed = assign_arguments(
+    scalar_of,
+    convention,
+    arguments,
+    system,
+    indirect_result: uses_indirect_result_register(called_signature),
+  )?
+  let returned = assign_results(scalar_of, convention, results)?
+  let received = receive_values(mut supply, returned, convention, base: machine.Base.StackPointer, base_offset: 0)
+  let previous_copies = supply.copies_static_values
+  if convention is Cold {
+    supply.copies_static_values = true
+  }
+  let inputs = place_values(
+    values,
+    mut supply,
+    mut code,
+    passed,
+    packing: conventions.choose_packing(convention, system),
+    base: machine.Base.StackPointer,
+    base_offset: 0,
+  )
+  supply.copies_static_values = previous_copies
+  let output_registers = list_fixed_registers(received.operands)
+  let clobbers = match callee, convention {
+    Declared(function), Native => match header.function(function) {
+      Defined(symbol: defined, ..) => match callee_clobbers.get(defined) {
+        Some(mask) => conventions.list_narrowed_call_clobbers(returned, output_registers, mask)
+        None => conventions.list_call_clobbers(output_registers)
+      }
+      Imported(..) => conventions.list_foreign_call_clobbers(output_registers)
+    }
+    _, Cold => conventions.list_cold_call_clobbers(returned, output_registers)
+    _, Foreign | Variadic(_) => conventions.list_foreign_call_clobbers(output_registers)
+    _, Native => conventions.list_call_clobbers(output_registers)
+  }
+  match callee {
+    Declared(function) => {
+      let target = match header.function(function) {
+        Defined(symbol: defined, ..) => symbol.Referent.Defined(defined)
+        Imported(symbol: imported, ..) => symbol.Referent.Imported(copy imported)
+      }
+      mut code.push(call_symbol(own target, own inputs, outputs: own received.operands, own clobbers))
+    }
+    Address(address, ..) => {
+      let register = demands.use_value(values, mut supply, mut code, value: address)
+      mut code.push(call_address(address: register, own inputs, outputs: own received.operands, own clobbers))
+    }
+  }
+  mut code.append(own received.after)
+  Ok(Unit)
+}

@@ -1,0 +1,287 @@
+use backend.arm64.machine
+use backend.registers
+use backend.registers.frames
+use backend.selection.spills
+use backend.ssa
+use backend.stack_slots
+use standard.numbers.integers
+
+internal type FrameError = LargerThanStack
+
+internal fn describe_need(block: machine.CodeBlock) -> frames.Need {
+  var need = copy frames.no_need
+  need.leaves = block.exit is Leave | TailCall(..)
+  for step in block.steps {
+    match step.stack {
+      Unused | CallerArea(Some(_)) => {}
+      Accessed => need.accesses_stack = true
+      Exposed => need.exposes_stack = true
+      CallerArea(None) => need.needs_record = true
+    }
+    if step.is_call {
+      need.needs_record = true
+    }
+  }
+  need
+}
+
+internal fn find_extent(
+  problem: registers.Problem,
+  proposal: registers.Proposal,
+  constants: List[Option[machine.Constant]],
+  frame: Frame,
+) -> Option[frames.Extent] {
+  frames.find_extent(
+    problem,
+    proposal,
+    saved: registers.mask_of_registers(frame.saved),
+    stack_pointer: registers.PhysicalRegister(31),
+    is_slot_address: fn(register) {
+      constants.get(register.index) is Some(Some(constant)) && constant.stack is Exposed
+    },
+  )
+}
+
+let probe_interval: UInt64 = 4096
+let largest_unprobed_frame: UInt64 = 3072
+internal let address_scratch: UInt32 = 16
+internal let stack_register: UInt32 = 31
+internal let store_frame_record: UInt32 = 0xA9BF_7BFD
+internal let load_frame_record: UInt32 = 0xA8C1_7BFD
+internal let set_frame_pointer: UInt32 = 0x9100_03FD
+let restore_stack_pointer: UInt32 = 0x9100_03BF
+internal let return_to_caller: UInt32 = 0xD65F_03C0
+let subtract_from_stack: UInt32 = 0xD100_03FF
+let find_probe_limit: UInt32 = 0xCB30_63F0
+let compare_stack_with_scratch: UInt32 = 0xEB30_63FF
+let probe_stack: UInt32 = 0xF900_03FF
+let repeat_probe: UInt32 = 0x54FF_FFA1
+let store_general_pair: UInt32 = 0xA900_03A0
+let load_general_pair: UInt32 = 0xA940_03A0
+let store_float_pair: UInt32 = 0xAD00_03A0
+let load_float_pair: UInt32 = 0xAD40_03A0
+let store_float_single: UInt32 = 0x3C80_03A0
+let load_float_single: UInt32 = 0x3CC0_03A0
+
+internal type Frame(saved: List[registers.PhysicalRegister], spill_offsets: List[UInt64], bytes: UInt64)
+
+type SavedSlot =
+  | GeneralPair(first: UInt32, second: UInt32)
+  | FloatPair(first: UInt32, second: UInt32)
+  | FloatSingle(register: UInt32)
+  invariant match self {
+    GeneralPair(first, second) | FloatPair(first, second) => first < 32 && second < 32
+    FloatSingle(register) => register < 32
+  }
+
+fn saved_slot_bytes(slot: SavedSlot) -> UInt64
+  ensures result == 16 || result == 32
+  cost time O(1)
+{
+  match slot {
+    GeneralPair(..) | FloatSingle(..) => 16
+    FloatPair(..) => 32
+  }
+}
+
+fn saved_slots_bytes(slots: List[SavedSlot]) -> UInt64 {
+  var total: UInt64 = 0
+  for slot in slots {
+    let size = saved_slot_bytes(slot)
+    if total > 512 {
+      return total
+    }
+    total += size
+  }
+  total
+}
+
+internal fn plan_frame(
+  stack_bytes: UInt64,
+  plan: spills.SpillPlan,
+  saved: own List[registers.PhysicalRegister],
+) -> Result[Frame, FrameError]
+  requires stack_bytes <= 2 * machine.largest_frame
+{
+  let saved_bytes = saved_slots_bytes(list_saved_slots(saved))
+  if plan.places.length() > machine.largest_frame || saved_bytes > 512 {
+    return Err(FrameError.LargerThanStack)
+  }
+  let first_spill = round_up(stack_bytes, alignment: stack_alignment)
+  let bytes = round_up(first_spill + plan.bytes() + saved_bytes, alignment: stack_alignment)
+  if bytes > machine.largest_frame {
+    return Err(FrameError.LargerThanStack)
+  }
+  Ok(Frame(own saved, spill_offsets: plan.list_offsets(start: first_spill, end: bytes - saved_bytes), bytes))
+}
+
+fn list_general_slots(numbers: List[UInt32]) -> List[SavedSlot] {
+  var slots: List[SavedSlot] = []
+  for pair in numbers.chunks(2) {
+    mut slots.push(
+      SavedSlot.GeneralPair(
+        first: (copy pair.first()).unwrap_or(machine.zero_register) % 32,
+        second: (copy pair.get(1)).unwrap_or(machine.zero_register) % 32,
+      ),
+    )
+  }
+  slots
+}
+
+fn list_float_slots(numbers: List[UInt32]) -> List[SavedSlot] {
+  var slots: List[SavedSlot] = []
+  var start: UInt64 = 0
+  if numbers.length() % 2 == 1 {
+    if numbers.first() is Some(first) {
+      mut slots.push(SavedSlot.FloatSingle(register: first % 32))
+      start = 1
+    }
+  }
+  for pair in numbers[start..].chunks(2) {
+    if pair.first() is Some(first) {
+      match pair.get(1) {
+        Some(second) => mut slots.push(SavedSlot.FloatPair(first: first % 32, second: second % 32))
+        None => mut slots.push(SavedSlot.FloatSingle(register: first % 32))
+      }
+    }
+  }
+  slots
+}
+
+fn list_saved_slots(saved: List[registers.PhysicalRegister]) -> List[SavedSlot] {
+  let general = saved.filter(fn(register) { register.index < machine.first_float_register })
+  let floats = saved.filter(fn(register) { register.index >= machine.first_float_register })
+  var slots = list_float_slots(floats.map(machine.register_number))
+  mut slots.append(list_general_slots(general.map(machine.register_number)))
+  slots
+}
+
+internal fn encode_saved_slots(saved: List[registers.PhysicalRegister], is_load: Bool) -> List[UInt32] {
+  var words: List[UInt32] = []
+  var offset: UInt64 = 0
+  for slot in list_saved_slots(saved) {
+    offset = integers.wrapping_add(offset, saved_slot_bytes(slot))
+    match slot {
+      GeneralPair(first, second) => {
+        let bits = if is_load { load_general_pair } else { store_general_pair }
+        let displacement = 128 - integers.from_integer[UInt32, UInt64]((offset / 8) % 128)
+        mut words.push(bits | (displacement << 15) | (second << 10) | first)
+      }
+      FloatPair(first, second) => {
+        let bits = if is_load { load_float_pair } else { store_float_pair }
+        let displacement = 128 - integers.from_integer[UInt32, UInt64]((offset / 16) % 128)
+        mut words.push(bits | (displacement << 15) | (second << 10) | first)
+      }
+      FloatSingle(register) => {
+        let bits = if is_load { load_float_single } else { store_float_single }
+        let displacement = 512 - integers.from_integer[UInt32, UInt64](offset % 512)
+        mut words.push(bits | (displacement << 12) | register)
+      }
+    }
+  }
+  words
+}
+
+fn encode_stack_subtraction(bytes: UInt64) -> UInt32
+  requires bytes < probe_interval
+  cost time O(1)
+{
+  subtract_from_stack | (integers.from_integer[UInt32, UInt64](bytes) << 10)
+}
+
+internal fn allocate_stack(bytes: UInt64) -> List[UInt32] {
+  if bytes == 0 {
+    return []
+  }
+  if bytes <= largest_unprobed_frame {
+    return [encode_stack_subtraction(bytes)]
+  }
+  let remainder = bytes % probe_interval
+  let whole_pages = bytes - remainder
+  let subtract_page = subtract_from_stack | machine.shifted_immediate | (1 << 10)
+  var words: List[UInt32] = []
+  if whole_pages > 0 {
+    mut words.append(machine.materialize_integer(whole_pages).map(fn(word) { word | address_scratch }))
+    mut words.append_items([find_probe_limit, subtract_page, probe_stack, compare_stack_with_scratch, repeat_probe])
+  }
+  if remainder > 0 {
+    mut words.append_items([encode_stack_subtraction(remainder), probe_stack])
+  }
+  words
+}
+
+let repeat_two_words_earlier: UInt32 = 0x17FF_FFFE
+
+internal fn exhaust_stack() -> List[UInt32] {
+  let subtract_page = subtract_from_stack | machine.shifted_immediate | (1 << 10)
+  [subtract_page, probe_stack, repeat_two_words_earlier]
+}
+
+internal fn encode_prologue(frame: Frame, is_restored: Bool) -> List[UInt32] {
+  var words = [store_frame_record, set_frame_pointer]
+  mut words.append(allocate_stack(frame.bytes))
+  if is_restored {
+    mut words.append(encode_saved_slots(frame.saved, is_load: false))
+  }
+  words
+}
+
+internal fn encode_restore_frame(frame: Frame) -> List[UInt32] {
+  var words = encode_saved_slots(frame.saved, is_load: true)
+  if frame.bytes > 0 {
+    mut words.push(restore_stack_pointer)
+  }
+  mut words.push(load_frame_record)
+  words
+}
+
+internal fn locate(code: own List[machine.Instruction], origins: own List[ssa.Origin]) -> List[machine.LocatedInstruction] {
+  var remaining = own origins
+  var located: List[machine.LocatedInstruction] = []
+  for instruction in own code {
+    var call_sites: List[ssa.Origin] = []
+    if instruction.is_call() {
+      call_sites = own remaining
+      remaining = []
+    }
+    mut located.push(machine.LocatedInstruction(own instruction, own call_sites))
+  }
+  located
+}
+
+let stack_alignment: UInt64 = 16
+
+internal type SlotOffset(bytes: UInt64)
+  invariant bytes <= machine.largest_frame
+
+internal type SlotLayout(offsets: List[SlotOffset], end: UInt64)
+  invariant end <= machine.largest_frame
+
+fn round_up(value: UInt64, alignment: UInt64) -> UInt64
+  requires alignment > 0 && value + alignment <= UInt64.maximum
+  ensures value <= result && result < value + alignment && result % alignment == 0
+{
+  (value + alignment - 1) / alignment * alignment
+}
+
+internal fn place_above(placement: stack_slots.Placement, start: UInt64) -> Result[SlotLayout, FrameError]
+  ensures result is Ok(layout) ==> layout.offsets.length() == placement.offsets.length()
+{
+  if start > machine.largest_frame {
+    return Err(FrameError.LargerThanStack)
+  }
+  let base = round_up(start, alignment: stack_alignment)
+  if base > machine.largest_frame || placement.bytes > machine.largest_frame - base {
+    return Err(FrameError.LargerThanStack)
+  }
+  var offsets: List[SlotOffset] = []
+  for offset in placement.offsets
+    invariant offsets.length() == visited.length()
+  {
+    if offset > machine.largest_frame - base {
+      return Err(FrameError.LargerThanStack)
+    }
+    mut offsets.push(SlotOffset(base + offset))
+  }
+  Ok(SlotLayout(own offsets, end: base + placement.bytes))
+}

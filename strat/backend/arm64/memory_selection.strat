@@ -1,0 +1,703 @@
+use backend.arm64.address_plans
+use backend.arm64.call_selection
+use backend.arm64.conventions
+use backend.arm64.demands
+use backend.arm64.machine
+use backend.arm64.stack_frame
+use backend.arm64.value_definitions
+use backend.registers
+use backend.scalar
+use backend.scalar.pieces
+use backend.ssa
+use backend.ssa.lowered_forms
+use backend.symbol
+use standard.numbers.integers
+use standard.ordering
+use support.platform
+
+let load_acquire: UInt32 = 0xC8DF_FC00
+let swap_atomically: UInt32 = 0xF8E0_8000
+let add_atomically: UInt32 = 0xF8E0_0000
+let set_atomically: UInt32 = 0xF8E0_3000
+let compare_and_swap: UInt32 = 0xC8E0_FC00
+let load_exclusive: UInt32 = 0xC85F_FC00
+let store_exclusive_with_status: UInt32 = 0xC810_FC00
+let status_register: UInt32 = 16
+let updated_register: UInt32 = 17
+
+fn encode_retry(word_count: UInt32) -> UInt32
+  requires 1 <= word_count && word_count < 16
+{
+  0x3500_0000 | ((0x8_0000 - word_count) << 5) | status_register
+}
+
+internal fn atomic_update(
+  operator: ssa.AtomicOperator,
+  has_large_system_extensions: Bool,
+  output: registers.VirtualRegister,
+  address: registers.VirtualRegister,
+  value: registers.VirtualRegister,
+) -> machine.Instruction {
+  if has_large_system_extensions {
+    let bits = match operator {
+      Exchange => swap_atomically
+      Add => add_atomically
+      Or => set_atomically
+    }
+    return machine.binary(bits, destination: output, first: address, second: value)
+  }
+  let output_field = machine.RegisterField(operand: 0, shift: machine.destination_field)
+  let address_field = machine.RegisterField(operand: 1, shift: machine.first_field)
+  var words = [machine.Word(bits: load_exclusive, fields: [output_field, address_field], reference: None)]
+  if operator is Exchange {
+    mut words.push(
+      machine.Word(
+        bits: store_exclusive_with_status,
+        fields: [machine.RegisterField(operand: 2, shift: machine.destination_field), address_field],
+        reference: None,
+      ),
+    )
+    mut words.push(machine.fixed_word(encode_retry(2)))
+  } else {
+    mut words.push(
+      machine.Word(
+        bits: machine.OperandSize.Word64.bits() | (if operator is Add { machine.add } else { machine.or }) | updated_register,
+        fields: [machine.RegisterField(operand: 0, shift: machine.first_field), machine.RegisterField(operand: 2, shift: machine.second_field)],
+        reference: None,
+      ),
+    )
+    mut words.push(machine.Word(bits: store_exclusive_with_status | updated_register, fields: [address_field], reference: None))
+    mut words.push(machine.fixed_word(encode_retry(3)))
+  }
+  machine.Instruction(
+    operands: [machine.early_output(output), machine.late_input(address), machine.late_input(value)],
+    fixed: [],
+    clobbers: [],
+    own words,
+    stack: machine.StackUse.Unused,
+  )
+}
+
+internal fn atomic_compare_exchange(
+  has_large_system_extensions: Bool,
+  output: registers.VirtualRegister,
+  address: registers.VirtualRegister,
+  expected: registers.VirtualRegister,
+  desired: registers.VirtualRegister,
+) -> machine.Instruction {
+  if has_large_system_extensions {
+    return machine.Instruction(
+      operands: [
+        registers.Operand.Tied(input: expected, output),
+        machine.reads(address, machine.first_field).operand,
+        machine.reads(desired, machine.destination_field).operand,
+      ],
+      fixed: [],
+      clobbers: [],
+      stack: machine.StackUse.Unused,
+      words: [
+        machine.Word(
+          bits: compare_and_swap,
+          fields: [
+            machine.RegisterField(operand: 0, shift: machine.second_field),
+            machine.RegisterField(operand: 1, shift: machine.first_field),
+            machine.RegisterField(operand: 2, shift: machine.destination_field),
+          ],
+          reference: None,
+        ),
+      ],
+    )
+  }
+  let skip_store: UInt32 = 3
+  machine.Instruction(
+    operands: [machine.early_output(output), machine.late_input(address), machine.late_input(expected), machine.late_input(desired)],
+    fixed: [],
+    clobbers: [],
+    stack: machine.StackUse.Unused,
+    words: [
+      machine.Word(
+        bits: load_exclusive,
+        fields: [machine.RegisterField(operand: 0, shift: machine.destination_field), machine.RegisterField(operand: 1, shift: machine.first_field)],
+        reference: None,
+      ),
+      machine.Word(
+        bits: machine.OperandSize.Word64.bits() | machine.compare_integers,
+        fields: [machine.RegisterField(operand: 0, shift: machine.first_field), machine.RegisterField(operand: 2, shift: machine.second_field)],
+        reference: None,
+      ),
+      machine.fixed_word(machine.branch_on_condition | (skip_store << 5) | machine.not_equal.code),
+      machine.Word(
+        bits: store_exclusive_with_status,
+        fields: [machine.RegisterField(operand: 3, shift: machine.destination_field), machine.RegisterField(operand: 1, shift: machine.first_field)],
+        reference: None,
+      ),
+      machine.fixed_word(encode_retry(4)),
+    ],
+  )
+}
+
+internal let store_scratch_pair: UInt32 =
+  0xAD00_0000 | (machine.register_number(copy_scratch_register(3)) << 10) | machine.register_number(copy_scratch_register(2))
+internal let load_scratch_pair: UInt32 = store_scratch_pair | machine.load_access
+
+internal type CopyPlace(base: machine.Base, displacement: Int64)
+  invariant -256 <= displacement && displacement <= 255
+
+internal fn copy_scratch_register(index: UInt64) -> registers.PhysicalRegister
+  requires index < 4
+{
+  registers.PhysicalRegister(60 + integers.from_integer[UInt8, UInt64](index))
+}
+
+fn select_copy_place(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  address: ssa.ValueId,
+  bytes: UInt64,
+  paired: Bool,
+) -> CopyPlace
+  requires 1 <= bytes && bytes <= machine.largest_disjoint_inline_copy
+  ensures paired ==> result.displacement % 16 == 0
+  ensures result.displacement <= 256 - integers.from_integer[Int64, UInt64](bytes)
+{
+  let place = demands.find_displacement(values, address)
+  let origin = address_plans.select_origin(values, mut supply, mut code, address: place.base)
+  let base = origin.base
+  let displacement = integers.wrapping_add(place.bytes, origin.displacement)
+  if -256 <= displacement && displacement <= 256 - integers.from_integer[Int64, UInt64](bytes)
+    && (!paired || displacement % 16 == 0)
+  {
+    return CopyPlace(base, displacement)
+  }
+  let start = mut supply.add_general()
+  demands.add_displacement(mut supply, mut code, destination: start, base, displacement)
+  CopyPlace(base: machine.Base.Value(start), displacement: 0)
+}
+
+fn encode_chunk_access(chunk: UInt64, is_load: Bool) -> UInt32 {
+  let store_bits: UInt32 = match chunk {
+    1 => 0x3C00_0000
+    2 => 0x7C00_0000
+    4 => 0xBC00_0000
+    8 => 0xFC00_0000
+    _ => 0x3C80_0000
+  }
+  if is_load { store_bits | machine.load_access } else { store_bits }
+}
+
+fn copy_chunk(
+  place: CopyPlace,
+  fields: List[machine.RegisterField],
+  chunk: UInt64,
+  is_load: Bool,
+  offset: UInt64,
+  index: UInt64,
+) -> machine.Word
+  requires offset < machine.largest_disjoint_inline_copy && index < 4
+  requires place.displacement + integers.from_integer[Int64, UInt64](offset) <= 255
+{
+  let displacement = (place.displacement + integers.from_integer[Int64, UInt64](offset)).to_unsigned_bits() % 512
+  machine.Word(
+    bits: encode_chunk_access(chunk, is_load)
+      | place.base.bits()
+      | (integers.from_integer[UInt32, UInt64](displacement) << 12)
+      | machine.register_number(copy_scratch_register(index)),
+    fields: copy fields,
+    reference: None,
+  )
+}
+
+fn list_base_fields(base: machine.Base, operand: UInt64) -> List[machine.RegisterField] {
+  match base {
+    StackPointer | FramePointer => []
+    Value(_) => [machine.RegisterField(operand, shift: machine.first_field)]
+  }
+}
+
+internal fn pass_integers(
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  arguments: List[registers.VirtualRegister],
+) -> List[registers.FixedOperand] {
+  var operands: List[registers.FixedOperand] = []
+  for index, argument in arguments.enumerate() {
+    if index >= 8 {
+      break
+    }
+    let register = if arguments[..index].contains(argument) {
+      let duplicate = mut supply.add_general()
+      mut code.push(demands.copy_register(destination: duplicate, source: argument))
+      duplicate
+    } else {
+      argument
+    }
+    mut operands.push(
+      machine.fixed_input(register, place: registers.PhysicalRegister(integers.from_integer[UInt8, UInt64](index))),
+    )
+  }
+  operands
+}
+
+fn find_region(values: value_definitions.Values, contents: ssa.ValueId) -> Option[ssa.RegionId] {
+  match values.definition(contents) {
+    Some(Pinned(Contents(region))) => Some(region)
+    _ => None
+  }
+}
+
+fn copy_pair_word(
+  place: CopyPlace,
+  fields: List[machine.RegisterField],
+  is_load: Bool,
+  offset: UInt64,
+) -> machine.Word
+  requires offset < machine.largest_disjoint_inline_copy && offset % 32 == 0 && place.displacement % 16 == 0
+{
+  let total = place.displacement + integers.from_integer[Int64, UInt64](offset)
+  let scaled = (total / 16).to_unsigned_bits() % 128
+  machine.Word(
+    bits: (if is_load { load_scratch_pair } else { store_scratch_pair })
+      | place.base.bits()
+      | (integers.from_integer[UInt32, UInt64](scaled) << 15),
+    fields: copy fields,
+    reference: None,
+  )
+}
+
+internal fn copy_inline(target: CopyPlace, source: CopyPlace, bytes: UInt64, can_overlap: Bool) -> machine.Instruction
+  requires 1 <= bytes && bytes <= machine.largest_disjoint_inline_copy
+  requires can_overlap ==> bytes <= machine.largest_inline_copy
+  requires !can_overlap && bytes >= 32 ==> target.displacement % 16 == 0 && source.displacement % 16 == 0
+  requires target.displacement <= 256 - integers.from_integer[Int64, UInt64](bytes)
+  requires source.displacement <= 256 - integers.from_integer[Int64, UInt64](bytes)
+{
+  let source_parts = source.base.parts()
+  let target_parts = target.base.parts()
+  let source_fields = list_base_fields(source.base, operand: 0)
+  let target_fields = list_base_fields(target.base, operand: source_parts.length())
+  var words: List[machine.Word] = []
+  var offset: UInt64 = 0
+  if !can_overlap {
+    while bytes - offset >= 32
+      invariant offset <= bytes && offset % 32 == 0
+      decreases bytes - offset
+    {
+      mut words.push(copy_pair_word(place: source, fields: source_fields, is_load: true, offset))
+      mut words.push(copy_pair_word(place: target, fields: target_fields, is_load: false, offset))
+      offset += 32
+    }
+  }
+  let cut = pieces.cut(bytes, most_in_tail: if can_overlap { 1 } else { 2 })
+  var deferred: List[machine.Word] = []
+  for index, piece in cut[offset / pieces.largest_piece..].enumerate() {
+    let scratch = if can_overlap { index } else { 3 }
+    mut words.push(copy_chunk(place: source, fields: source_fields, chunk: piece.bytes, is_load: true, offset: piece.offset, index: scratch))
+    let store = copy_chunk(place: target, fields: target_fields, chunk: piece.bytes, is_load: false, offset: piece.offset, index: scratch)
+    if can_overlap {
+      mut deferred.push(own store)
+    } else {
+      mut words.push(own store)
+    }
+  }
+  mut words.append(own deferred)
+  var operands = source_parts.map(fn(part) { part.operand })
+  mut operands.append(target_parts.map(fn(part) { part.operand }))
+  machine.Instruction(
+    own operands,
+    fixed: [],
+    clobbers: if can_overlap {
+      [copy_scratch_register(0), copy_scratch_register(1), copy_scratch_register(2), copy_scratch_register(3)]
+    } else if bytes >= 32 {
+      [copy_scratch_register(2), copy_scratch_register(3)]
+    } else {
+      [copy_scratch_register(3)]
+    },
+    words: own words,
+    stack: if source.base is Value(_) && target.base is Value(_) { machine.StackUse.Unused } else { machine.StackUse.Accessed },
+  )
+}
+
+fn select_copy(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  target: ssa.ValueId,
+  source: ssa.ValueId,
+  bytes: ssa.ValueId,
+  can_overlap: Bool,
+) {
+  if values.integer_constant(bytes) is Some(count) {
+    if count == 0 {
+      return
+    }
+    if count <= machine.largest_inline_copy || (!can_overlap && count <= machine.largest_disjoint_inline_copy) {
+      let paired = !can_overlap && count >= 32
+      let from = select_copy_place(values, mut supply, mut code, address: source, bytes: count, paired)
+      let to = select_copy_place(values, mut supply, mut code, address: target, bytes: count, paired)
+      mut code.push(copy_inline(target: to, source: from, bytes: count, can_overlap))
+      return
+    }
+  }
+  let target_register = demands.use_value(values, mut supply, mut code, value: target)
+  let source_register = demands.use_value(values, mut supply, mut code, value: source)
+  let count_register = demands.use_value(values, mut supply, mut code, value: bytes)
+  let inputs = pass_integers(mut supply, mut code, [target_register, source_register, count_register])
+  mut code.push(
+    call_selection.call_symbol(
+      symbol.Referent.Imported(
+        symbol.Import(
+          library: None,
+          name: symbol.LinkName(if can_overlap { "memmove" } else { "memcpy" }),
+          version: None,
+        ),
+      ),
+      own inputs,
+      outputs: [],
+      clobbers: conventions.list_foreign_call_clobbers([]),
+    ),
+  )
+}
+
+let store_zero_pair_bits: UInt32 = 0xA900_7C1F
+
+fn store_zero_pair(base: machine.Base, displacement: Int64) -> machine.Instruction
+  requires -512 <= displacement && displacement <= 504 && displacement % 8 == 0
+{
+  let scaled = (displacement / 8).to_unsigned_bits() % 128
+  let bits = store_zero_pair_bits | (integers.from_integer[UInt32, UInt64](scaled) << 15)
+  machine.access(store_zero_pair_bits, machine.Address(base, index: None, bits, frameless_bits: None), base.parts())
+}
+
+type ZeroStore(base: ssa.ValueId, offset: Int64, bytes: UInt64)
+
+fn zero_store_of(values: value_definitions.Values, step: lowered_forms.LoweredStep) -> Option[ZeroStore] {
+  let Perform(Store(address, value, ..)) = step else {
+    return None
+  }
+  if !(values.operation(value) is Some(Constant(bits: 0, ..))) {
+    return None
+  }
+  let type = values.scalar(value)?
+  let bytes = type.bytes(scalar.PointerWidth.Bits64)
+  let place = demands.find_displacement(values, address)
+  Some(ZeroStore(base: place.base, offset: place.bytes, bytes))
+}
+
+internal fn select_zero_run(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  base_value: ssa.ValueId,
+  start_offset: Int64,
+  total_bytes: UInt64,
+)
+  requires total_bytes >= 16
+{
+  let origin = address_plans.select_origin(values, mut supply, mut code, address: base_value)
+  var base = origin.base
+  var displacement = integers.wrapping_add(start_offset, origin.displacement)
+  if displacement % 8 != 0 || displacement < -512 || displacement > 504 {
+    let start = mut supply.add_general()
+    demands.add_displacement(mut supply, mut code, destination: start, base, displacement)
+    base = machine.Base.Value(start)
+    displacement = 0
+  }
+  var remaining = total_bytes
+  while remaining >= 16
+    invariant -512 <= displacement && displacement <= 520 && displacement % 8 == 0
+    decreases remaining
+  {
+    if displacement > 504 {
+      let next_base = mut supply.add_general()
+      demands.add_displacement(mut supply, mut code, destination: next_base, base, displacement)
+      base = machine.Base.Value(next_base)
+      displacement = 0
+    }
+    mut code.push(store_zero_pair(base, displacement))
+    displacement += 16
+    remaining -= 16
+  }
+  if remaining >= 8 {
+    mut code.push(
+      address_plans.store(
+        scalar.Scalar.Integer(scalar.Width.Bits64),
+        source: None,
+        address: demands.displace(mut supply, mut code, base, displacement, bytes: 8),
+      ),
+    )
+    displacement += 8
+    remaining -= 8
+  }
+  if remaining >= 4 {
+    mut code.push(
+      address_plans.store(
+        scalar.Scalar.Integer(scalar.Width.Bits32),
+        source: None,
+        address: demands.displace(mut supply, mut code, base, displacement, bytes: 4),
+      ),
+    )
+    displacement += 4
+    remaining -= 4
+  }
+  if remaining >= 2 {
+    mut code.push(
+      address_plans.store(
+        scalar.Scalar.Integer(scalar.Width.Bits16),
+        source: None,
+        address: demands.displace(mut supply, mut code, base, displacement, bytes: 2),
+      ),
+    )
+    displacement += 2
+    remaining -= 2
+  }
+  if remaining == 1 {
+    mut code.push(
+      address_plans.store(
+        scalar.Scalar.Integer(scalar.Width.Bits8),
+        source: None,
+        address: demands.displace(mut supply, mut code, base, displacement, bytes: 1),
+      ),
+    )
+  }
+}
+
+internal fn find_zero_store_run(
+  values: value_definitions.Values,
+  steps: List[lowered_forms.LoweredStep],
+  end: UInt64,
+) -> Option[(UInt64, ssa.ValueId, Int64, UInt64)]
+  requires 0 < end && end <= steps.length()
+  ensures match result {
+    Some((start, _, _, total_bytes)) => start < end && total_bytes >= 16
+    None => true
+  }
+{
+  let last = zero_store_of(values, steps[end - 1])?
+  var start = end - 1
+  var start_offset = last.offset
+  var total_bytes = last.bytes
+  while start > 0
+    invariant start < end
+    decreases start
+  {
+    let Some(previous) = zero_store_of(values, steps[start - 1]) else {
+      break
+    }
+    let Some(previous_width) = integers.try_from_integer[Int64, UInt64](previous.bytes).ok() else {
+      break
+    }
+    if previous.base != last.base || integers.checked_add(previous.offset, previous_width) != Some(start_offset) {
+      break
+    }
+    let Some(extended) = integers.checked_add(total_bytes, previous.bytes) else {
+      break
+    }
+    start -= 1
+    start_offset = previous.offset
+    total_bytes = extended
+  }
+  if total_bytes >= 16 { Some((start, last.base, start_offset, total_bytes)) } else { None }
+}
+
+internal type StorePair(first_operands: List[machine.Instruction], second_operands: List[machine.Instruction], stores: List[machine.Instruction])
+
+fn are_adjacent(values: value_definitions.Values, first: machine.Accessed, second: machine.Accessed) -> Bool {
+  let Some(first_type) = values.scalar(first.value) else {
+    return false
+  }
+  let Some(second_type) = values.scalar(second.value) else {
+    return false
+  }
+  let bytes = first_type.bytes(scalar.PointerWidth.Bits64)
+  let first_place = demands.find_displacement(values, first.address)
+  let second_place = demands.find_displacement(values, second.address)
+  let distance = integers.wrapping_subtract(second_place.bytes, first_place.bytes).to_unsigned_bits()
+  bytes >= 4
+    && bytes == second_type.bytes(scalar.PointerWidth.Bits64)
+    && conventions.register_class(first_type) == conventions.register_class(second_type)
+    && first_place.base == second_place.base
+    && (distance == bytes || distance == machine.find_twos_complement(bytes))
+}
+
+let max_steps_between_loads: UInt64 = 4
+
+internal fn find_adjacent_load(values: value_definitions.Values, steps: List[lowered_forms.LoweredStep], position: UInt64) -> Option[UInt64]
+  requires position < steps.length()
+  ensures result is Some(earlier) ==> earlier < position
+{
+  let Perform(Load(output, address, ..)) = steps[position] else { return None }
+  let later = machine.Accessed(address, value: output)
+  for distance in 1..ordering.min(position, max_steps_between_loads) + 1 {
+    match steps[position - distance] {
+      Perform(Load(output: earlier_output, address: earlier_address, ..)) => {
+        if are_adjacent(values, first: machine.Accessed(address: earlier_address, value: earlier_output), second: later) {
+          return Some(position - distance)
+        }
+      }
+      Perform(Refine(..)) => {}
+      _ => return None
+    }
+  }
+  None
+}
+
+internal fn select_store_pair(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  first: lowered_forms.LoweredStep,
+  second: lowered_forms.LoweredStep,
+) -> Option[StorePair] {
+  let Perform(Store(address: first_address, value: first_value, ..)) = first else {
+    return None
+  }
+  let Perform(Store(address: second_address, value: second_value, ..)) = second else {
+    return None
+  }
+  let earlier = machine.Accessed(address: first_address, value: first_value)
+  if !are_adjacent(values, first: earlier, second: machine.Accessed(address: second_address, value: second_value)) {
+    return None
+  }
+  var second_operands: List[machine.Instruction] = []
+  select_store(values, mut supply, mut second_operands, address: second_address, value: second_value)
+  var first_operands: List[machine.Instruction] = []
+  select_store(values, mut supply, mut first_operands, address: first_address, value: first_value)
+  let first_store = mut first_operands.try_pop()?
+  let second_store = mut second_operands.try_pop()?
+  Some(StorePair(own first_operands, own second_operands, stores: [own first_store, own second_store]))
+}
+
+fn select_store(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  address: ssa.ValueId,
+  value: ssa.ValueId,
+) {
+  let Some(type) = values.scalar(value) else {
+    return
+  }
+  let bytes = type.bytes(scalar.PointerWidth.Bits64)
+  let place = address_plans.select_address(values, mut supply, mut code, address, bytes)
+  match values.operation(value) {
+    Some(Constant(bits: 0, ..)) => {
+      let integer = match type {
+        Float32 => scalar.Scalar.Integer(scalar.Width.Bits32)
+        Float64 => scalar.Scalar.Integer(scalar.Width.Bits64)
+        Integer(_) | Pointer | Vector(..) => type
+      }
+      mut code.push(address_plans.store(integer, source: None, address: place))
+    }
+    Some(Convert(conversion: TruncateInteger(target, ..), value: wide)) if target.bytes() == bytes => {
+      let source = demands.use_value(values, mut supply, mut code, value: wide)
+      mut code.push(address_plans.store(type, source: Some(source), address: place))
+    }
+    _ => {
+      let source = demands.use_value(values, mut supply, mut code, value)
+      mut code.push(address_plans.store(type, source: Some(source), address: place))
+    }
+  }
+}
+
+internal fn select_effect(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  system: platform.Os,
+  features: machine.Features,
+  header: ssa.Header,
+  step: lowered_forms.EffectStep,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> Result[Unit, stack_frame.FrameError]
+  requires ssa.step_is_declared(header, step)
+{
+  match step {
+    Adopt(..) | Absent(_) | Discard(_) | Dead(..) => {}
+    Load(output, address, ..) => {
+      if supply.demanded.contains(output) && values.scalar(output) is Some(type) {
+        let place = address_plans.select_address(values, mut supply, mut code, address, bytes: type.bytes(scalar.PointerWidth.Bits64))
+        mut code.push(address_plans.load(type, destination: demands.value_register(values, output), address: place))
+      }
+    }
+    Store(address, value, ..) => select_store(values, mut supply, mut code, address, value)
+    Copy(target, source, bytes, contents, source_contents) => select_copy(
+      values,
+      mut supply,
+      mut code,
+      target,
+      source,
+      bytes,
+      can_overlap: find_region(values, contents.input) == find_region(values, source_contents),
+    )
+    Allocate(address, bytes, ..) => {
+      let count = demands.use_value(values, mut supply, mut code, value: bytes)
+      let output_register = registers.PhysicalRegister(0)
+      let inputs = pass_integers(mut supply, mut code, [count])
+      let target_symbol = symbol.buffer_routine_symbol(symbol.BufferRoutine.Allocate)
+      let clobbers = match callee_clobbers.get(target_symbol) {
+        Some(mask) => conventions.list_narrowed_direct_clobbers([output_register], mask)
+        None => conventions.list_call_clobbers([output_register])
+      }
+      mut code.push(
+        call_selection.call_symbol(
+          symbol.Referent.Defined(target_symbol),
+          own inputs,
+          outputs: [machine.fixed_output(demands.value_register(values, address), place: output_register)],
+          own clobbers,
+        ),
+      )
+    }
+    Free(address, bytes, ..) => {
+      let buffer = demands.use_value(values, mut supply, mut code, value: address)
+      let count = demands.use_value(values, mut supply, mut code, value: bytes)
+      let inputs = pass_integers(mut supply, mut code, [buffer, count])
+      let target_symbol = symbol.buffer_routine_symbol(symbol.BufferRoutine.Free)
+      let clobbers = match callee_clobbers.get(target_symbol) {
+        Some(mask) => conventions.list_narrowed_direct_clobbers([], mask)
+        None => conventions.list_call_clobbers([])
+      }
+      mut code.push(
+        call_selection.call_symbol(
+          symbol.Referent.Defined(target_symbol),
+          own inputs,
+          outputs: [],
+          own clobbers,
+        ),
+      )
+    }
+    AtomicLoad(output, address, ..) => {
+      let place = demands.use_value(values, mut supply, mut code, value: address)
+      mut code.push(machine.unary(load_acquire, destination: demands.value_register(values, output), source: place))
+    }
+    AtomicUpdate(output, operator, address, value, ..) => {
+      let place = demands.use_value(values, mut supply, mut code, value: address)
+      let operand = demands.use_value(values, mut supply, mut code, value)
+      mut code.push(
+        atomic_update(
+          operator,
+          features.has_large_system_extensions,
+          output: demands.value_register(values, output),
+          address: place,
+          value: operand,
+        ),
+      )
+    }
+    AtomicCompareExchange(output, address, expected, desired, ..) => {
+      let place = demands.use_value(values, mut supply, mut code, value: address)
+      let expected_register = demands.use_value(values, mut supply, mut code, value: expected)
+      let desired_register = demands.use_value(values, mut supply, mut code, value: desired)
+      mut code.push(
+        atomic_compare_exchange(
+          features.has_large_system_extensions,
+          output: demands.value_register(values, output),
+          address: place,
+          expected: expected_register,
+          desired: desired_register,
+        ),
+      )
+    }
+    Call(callee, arguments, results, ..) =>
+      call_selection.select_call(values, mut supply, mut code, system, header, callee, arguments, results, callee_clobbers)?
+  }
+  Ok(Unit)
+}
