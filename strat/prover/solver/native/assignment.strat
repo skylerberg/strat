@@ -1,16 +1,35 @@
 use prover.congruence
 use prover.logic
 use prover.solver.native.atoms
+use prover.solver.native.calculus
 use prover.solver.native.formula
 use prover.solver.native.linear
 use prover.solver.native.rational
 use prover.solver.native.satisfiability
+
+type Progress(
+  merges: UInt64,
+  bounds: UInt64,
+  registered: UInt64,
+  asserted: UInt64,
+  truths: UInt64,
+  falsehoods: UInt64,
+  reported_merges: UInt64,
+)
+
+internal type Event =
+  | Contradiction(premises: List[satisfiability.Literal])
+  | Assigned(literal: satisfiability.Literal)
+  | Settled
 
 internal type Assignment(
   sat: satisfiability.Sat,
   atoms: atoms.Atoms,
   classes: congruence.Congruence,
   linear: linear.Linear,
+  registered: List[logic.Term],
+  progress: Progress,
+  decisions: List[Progress],
 )
 
 internal fn Assignment.create() -> Assignment {
@@ -19,6 +38,11 @@ internal fn Assignment.create() -> Assignment {
     atoms: atoms.Atoms.create(),
     classes: congruence.Congruence.create(),
     linear: linear.Linear.create(),
+    registered: [],
+    progress: Progress(
+      merges: 0, bounds: 0, registered: 0, asserted: 0, truths: 0, falsehoods: 0, reported_merges: 0,
+    ),
+    decisions: [],
   )
 }
 
@@ -183,4 +207,191 @@ internal fn Assignment.choose_decision(mut self, formulas: formula.Formulas) -> 
     let value = holds(formulas, self.classes, self.linear, self.atoms.kind_of(literal), self.atoms.term_of(literal))
     Some(value? == literal.is_positive())
   })
+}
+
+fn Assignment.equate_truth(mut self, formulas: mut formula.Formulas, term: logic.Term, literal: satisfiability.Literal)
+  uses Panic, RunForever
+{
+  let atom = self.atoms.term_of(literal)
+  let reason = if literal.is_positive() { atom } else { logic.not(mut formulas.arena, atom) }
+  mut self.classes.equate(mut formulas.arena, term, logic.boolean(literal.is_positive()), reason)
+  if literal.is_positive()
+    && copy formulas.read(term) is Binary(operator: Equal, left, right)
+    && self.classes.contains(left)
+  {
+    mut self.classes.equate(mut formulas.arena, left, right, reason)
+  }
+}
+
+fn Assignment.place(mut self, formulas: mut formula.Formulas, term: logic.Term)
+  uses Panic, RunForever
+{
+  mut self.classes.register(mut formulas.arena, term)
+  if self.atoms.find_literal(formulas.arena, term) is Some(literal) && self.sat.value(literal) is Some(value) {
+    mut self.equate_truth(mut formulas, term, if value { literal } else { literal.negate() })
+  }
+}
+
+internal fn Assignment.register(mut self, formulas: mut formula.Formulas, term: logic.Term)
+  uses Panic, RunForever
+{
+  mut self.registered.push(term)
+  mut self.place(mut formulas, term)
+}
+
+internal fn Assignment.decide(mut self, literal: satisfiability.Literal)
+  uses Panic
+{
+  var reached = copy self.progress
+  reached.merges = self.classes.change_count()
+  reached.bounds = self.linear.tableau.change_count()
+  reached.registered = self.registered.length()
+  mut self.decisions.push(own reached)
+  mut self.sat.decide(literal)
+}
+
+fn Assignment.restore(mut self, formulas: mut formula.Formulas)
+  uses Panic, RunForever
+{
+  let level = self.sat.level()
+  if self.decisions.length() <= level {
+    return
+  }
+  let reached = copy self.decisions[level]
+  mut self.decisions.truncate(level)
+  mut self.classes.revert(reached.merges)
+  mut self.linear.tableau.revert(reached.bounds)
+  self.progress = copy reached
+  for index in reached.registered..self.registered.length() {
+    mut self.place(mut formulas, self.registered[index])
+  }
+}
+
+internal fn Assignment.retreat(mut self, formulas: mut formula.Formulas, premises: List[satisfiability.Literal])
+  uses Panic, RunForever
+{
+  mut self.sat.resolve_conflict(atoms.negate_all(premises), fn(literal) {
+    var reasons: Set[logic.Term] = []
+    let value = logic.boolean(literal.is_positive())
+    self.classes.explain(formulas.arena, self.atoms.term_of(literal), value, mut reasons)
+    atoms.negate_all(self.atoms.list_literals(formulas.arena, reasons))
+  })
+  mut self.restore(mut formulas)
+}
+
+fn Assignment.find_guard(self, premises: List[satisfiability.Literal]) -> Option[satisfiability.Literal]
+  uses Panic
+{
+  let premise = copy premises.first()?
+  let is_definition = premises.length() == 1
+    && self.atoms.kind_of(premise) is Connective
+    && !self.classes.contains(self.atoms.term_of(premise))
+  if is_definition { Some(premise.negate()) } else { None }
+}
+
+internal fn Assignment.add_clause(
+  mut self,
+  formulas: mut formula.Formulas,
+  premises: List[satisfiability.Literal],
+  disjuncts: List[satisfiability.Literal],
+  rule: calculus.Rule,
+) -> Option[UInt64]
+  uses Panic, RunForever
+{
+  var literals = atoms.negate_all(premises)
+  mut literals.append_items(disjuncts)
+  let clause = self.sat.clauses.length()
+  let falsified = match self.find_guard(premises) {
+    Some(guard) => mut self.sat.add_definition(guard, literals)
+    None if rule.depends_on_world() => mut self.sat.add_lemma(literals)
+    None => mut self.sat.add_clause(literals)
+  }
+  let is_stored = self.sat.clauses.length() > clause
+  if own falsified is Some(conflict) {
+    mut self.retreat(mut formulas, atoms.negate_all(conflict))
+  }
+  mut self.restore(mut formulas)
+  if is_stored { Some(clause) } else { None }
+}
+
+fn Assignment.assert_bound(mut self, literal: satisfiability.Literal) -> Option[List[satisfiability.Literal]]
+  uses Panic
+{
+  let Bounded(column, limit) = copy self.atoms.kind_of(literal) else { return None }
+  if literal.is_positive() {
+    mut self.linear.tableau.assert_upper(column, limit, literal)
+  } else {
+    mut self.linear.tableau.assert_lower(column, limit.add(rational.Rational.one), literal)
+  }
+}
+
+fn Assignment.assert_next(mut self, formulas: mut formula.Formulas) -> Event
+  uses Panic, RunForever
+{
+  let literal = self.sat.trail[self.progress.asserted]
+  self.progress.asserted += 1
+  if mut self.assert_bound(literal) is Some(premises) {
+    return Event.Contradiction(own premises)
+  }
+  let term = self.atoms.term_of(literal)
+  if !(self.atoms.kind_of(literal) is Quantified) && self.classes.contains(term) {
+    mut self.equate_truth(mut formulas, term, literal)
+  }
+  Event.Assigned(literal)
+}
+
+fn Assignment.imply_members(mut self, value: Bool)
+  uses Panic
+{
+  let members = copy self.classes.members(logic.boolean(value))
+  let reported = if value { self.progress.truths } else { self.progress.falsehoods }
+  for index in reported..members.length() {
+    if self.atoms.variables.get(members[index]) is Some(variable) {
+      mut self.sat.imply(satisfiability.Literal.of(variable, is_positive: value))
+    }
+  }
+  if value {
+    self.progress.truths = members.length()
+  } else {
+    self.progress.falsehoods = members.length()
+  }
+}
+
+internal fn Assignment.advance(mut self, formulas: mut formula.Formulas) -> Event
+  uses Panic, RunForever
+{
+  while !self.sat.is_unsatisfiable {
+    if mut self.sat.propagate() is Some(falsified) {
+      return Event.Contradiction(atoms.negate_all(falsified))
+    }
+    if self.progress.asserted < self.sat.trail.length() {
+      return mut self.assert_next(mut formulas)
+    }
+    if self.classes.explain_contradiction(formulas.arena) is Some(reasons) {
+      return Event.Contradiction(self.atoms.list_literals(formulas.arena, reasons))
+    }
+    mut self.imply_members(true)
+    mut self.imply_members(false)
+    if self.progress.asserted == self.sat.trail.length() {
+      break
+    }
+  }
+  Event.Settled
+}
+
+internal fn Assignment.take_merged(mut self) -> List[logic.Term]
+  uses Panic
+{
+  let absorbed = self.classes.list_absorbed_since(self.progress.reported_merges)
+  self.progress.reported_merges = self.classes.change_count()
+  absorbed
+}
+
+internal fn Assignment.solve_bounds(mut self, pivot_limit: UInt64) -> Event
+  uses Panic, RunForever
+{
+  match mut self.linear.tableau.check(pivot_limit) {
+    Infeasible(reasons) => Event.Contradiction(premises: copy reasons)
+    Feasible | Exhausted => Event.Settled
+  }
 }
