@@ -1,7 +1,9 @@
 use backend.examples
 use backend.interpreter
 use backend.meaning
+use backend.optimization
 use backend.optimization.addresses
+use backend.optimization.statics
 use backend.scalar
 use backend.signature
 use backend.ssa
@@ -1668,6 +1670,11 @@ fn copies_through_loop(function: ssa.Function) -> Bool
 
 type SlotCall = ReturnsInto(bytes: UInt64) | ReturnsIntoTwice | Changes
 
+fn point_to_slot(slot: ssa.SlotId) -> ssa.Pointees {
+  let whole = ssa.Place(root: ssa.RegionRoot.SlotMemory(slot), path: [], extent: signature.Extent.Exact)
+  ssa.Pointees(arguments: [[ssa.Referent.Start(own whole)]], results: [])
+}
+
 fn build_loop_with_call(call: SlotCall) -> ssa.Function
   uses Panic
 {
@@ -1717,7 +1724,7 @@ fn build_loop_with_call(call: SlotCall) -> ssa.Function
       callee: producer,
       arguments: [first],
       results: [],
-      pointees: ssa.no_pointees(),
+      pointees: point_to_slot(first_slot),
       effects: ssa.MemoryEffects(
         reads: [],
         writes: [ssa.Write(input: produced, output: written)],
@@ -1748,7 +1755,7 @@ fn build_loop_with_call(call: SlotCall) -> ssa.Function
     callee: changer,
     arguments: [second],
     results: [],
-    pointees: ssa.no_pointees(),
+    pointees: point_to_slot(second_slot),
     effects: ssa.MemoryEffects(
       reads: [],
       writes: [
@@ -3766,6 +3773,96 @@ test "a private slot with a separate pointee region still eliminates its copy to
     Panic.crash("expected rewritten producer call")
   }
   assert arguments == [draft.blocks[0].parameters[0]]
+}
+
+type WordUse = IsRead(half_count: UInt64) | IsReturned
+
+fn build_word_moved_from_halves(purpose: WordUse) -> ssa.Function
+  uses Panic
+{
+  let half = scalar.Scalar.Integer(scalar.Width.Bits32)
+  let narrow = meaning.Conversion.TruncateInteger(source: scalar.Width.Bits64, target: scalar.Width.Bits32)
+  let widen = meaning.Conversion.ZeroExtend(source: scalar.Width.Bits32, target: scalar.Width.Bits64)
+  var builder = start([word, word], results: [word])
+  let entry = mut builder.add_block()
+  let first = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let second = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let source = add_word_slot(mut builder)
+  let target = add_word_slot(mut builder)
+  let source_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(source))
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(target))
+  let source_address = mut builder.compute(ssa.Operation.SlotAddress(source))
+  let target_address = mut builder.compute(ssa.Operation.SlotAddress(target))
+  var written = absent(mut builder, entry, source_memory)
+  for index, value in [first, second].enumerate()
+    invariant entry.index < builder.block_count()
+  {
+    let part = mut builder.compute(ssa.Operation.Convert(conversion: narrow, value))
+    let address = field(mut builder, source_address, offset: if index == 0 { 0 } else { 4 })
+    written = store(mut builder, entry, source_memory, address, value: part, contents: written)
+  }
+  let whole = load(mut builder, entry, source_address, contents: written)
+  let target_absent = absent(mut builder, entry, target_memory)
+  let moved = store(mut builder, entry, target_memory, target_address, value: whole, contents: target_absent)
+  let returned = match purpose {
+    IsReturned => load(mut builder, entry, target_address, contents: moved)
+    IsRead(half_count) => {
+      var sum = number(mut builder, bits: 0)
+      let offsets: List[Int64] = [4, 0]
+      for index, offset in offsets.enumerate()
+        invariant entry.index < builder.block_count()
+      {
+        if index < half_count {
+          let address = field(mut builder, target_address, offset)
+          let output = mut builder.output(ssa.ValueType.Scalar(half))
+          mut builder.add_step(entry, ssa.Step.Load(output, address, contents: moved))
+          let widened = mut builder.compute(ssa.Operation.Convert(conversion: widen, value: output))
+          sum = add(mut builder, sum, right: widened)
+        }
+      }
+      sum
+    }
+  }
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [returned], contents: []))
+  finish(own builder)
+}
+
+fn count_operations(function: ssa.Function, operator: meaning.IntegerBinary) -> UInt64 {
+  function.draft().values.filter(fn(value) {
+    value is Computed(Binary(operator: OnIntegers(operator: applied, ..), ..)) && applied == operator
+  }).length()
+}
+
+fn promote_moved_word(purpose: WordUse) -> ssa.Function
+  uses Panic
+{
+  let promoted = optimization.optimize(
+    build_word_moved_from_halves(purpose),
+    [optimization.Pass.PromoteSlots, optimization.Pass.SimplifyExpressions, optimization.Pass.RemoveUnusedSteps],
+    statics.Statics.empty(),
+  )
+  if count_steps(promoted, matches: fn(step) { step is Load(..) | Store(..) }) != 0 {
+    Panic.crash("a slot stays in memory")
+  }
+  promoted
+}
+
+test "a word that only moves between slots stays apart in the halves that are read" uses Panic, RunForever {
+  let promoted = promote_moved_word(WordUse.IsRead(half_count: 2))
+  assert count_operations(promoted, meaning.IntegerBinary.Or) == 0
+  assert count_operations(promoted, meaning.IntegerBinary.And) == 0
+  assert run(promoted, [0xAAAA_0000_0005, 0xBBBB_0000_0007]) == Ok([12])
+}
+
+test "a moved word of which only one half is read promotes out of memory" uses Panic, RunForever {
+  assert run(promote_moved_word(WordUse.IsRead(half_count: 1)), [5, 7]) == Ok([7])
+}
+
+test "a returned word joins the halves that were written" uses Panic, RunForever {
+  let promoted = promote_moved_word(WordUse.IsReturned)
+  assert count_operations(promoted, meaning.IntegerBinary.Or) == 1
+  assert count_operations(promoted, meaning.IntegerBinary.And) == 0
+  assert run(promoted, [0xAAAA_0000_0005, 0xBBBB_0000_0007]) == Ok([0x7_0000_0005])
 }
 
 type SlotTraffic = AddressInSlot | AddressInParameter | WriteOutsideInLoop | CopyOutside
