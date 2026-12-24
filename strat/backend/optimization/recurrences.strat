@@ -1,0 +1,292 @@
+use backend.ssa
+use backend.ssa.graph_walks
+use backend.ssa.latencies
+use standard.specification
+
+internal type Choice(tested: ssa.ValueId, target: ssa.BlockId, cycles: Float64, alternatives: List[List[ssa.ValueId]])
+
+internal fn find_choice(terminator: ssa.Terminator) -> Option[Choice] {
+  let (tested, cycles) = match terminator {
+    Branch(condition, ..) => (condition, 1.0)
+    Switch(value, cases, ..) => {
+      var chained = 1.0
+      for _ in cases { chained += 1.0 }
+      (value, chained)
+    }
+    Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => return None
+  }
+  let edges = terminator.edges()
+  let first = edges.first()?
+  if edges.any(fn(edge) { edge.target != first.target || edge.arguments.length() != first.arguments.length() }) {
+    return None
+  }
+  Some(Choice(tested, target: first.target, cycles, alternatives: edges.map(fn(edge) { copy edge.arguments })))
+}
+
+internal fn Choice.list_differing_positions(self) -> List[UInt64] {
+  let Some(first) = self.alternatives.first() else { return [] }
+  List.generate(first.length(), fn(position) { position }).filter(fn(position) { self.differs_at(position) })
+}
+
+internal fn Choice.arguments_at(self, position: UInt64) -> List[ssa.ValueId] {
+  self.alternatives.filter_map(fn(arguments) { copy arguments.get(position) })
+}
+
+internal fn Choice.differs_at(self, position: UInt64) -> Bool {
+  let arguments = self.arguments_at(position)
+  arguments.first() is Some(first) && arguments.any(fn(argument) { argument != first })
+}
+
+type Dependence(source: ssa.ValueId, cycles: Float64, is_repeated: Bool)
+
+type Dependences(links: graph_walks.Links[Dependence], repeats: Bool)
+
+fn Dependences.add(mut self, value: ssa.ValueId, dependence: Dependence)
+  ensures self.links.owner_count() == old(self.links.owner_count())
+{
+  if value.index < self.links.owner_count() {
+    mut self.links.add(value.index, dependence)
+    if dependence.is_repeated { self.repeats = true }
+  }
+}
+
+fn Dependences.enter_again(mut self, values: List[ssa.Value], blocks: List[ssa.Block], arguments: List[ssa.ValueId]) {
+  let Some(entry) = blocks.first() else { return }
+  let parameters = entry.parameters.filter(fn(parameter) { ssa.find_scalar_type(values, parameter) is Some(_) })
+  if parameters.length() != arguments.length() { return }
+  for parameter, argument in parameters.zip(arguments) {
+    mut self.add(parameter, Dependence(source: argument, cycles: 0.0, is_repeated: true))
+  }
+}
+
+fn Dependences.add_step(mut self, step: ssa.Step) {
+  match step {
+    Refine(output, value, ..) => mut self.add(output, Dependence(source: value, cycles: 0.0, is_repeated: false))
+    Load(output, address, ..) =>
+      mut self.add(output, Dependence(source: address, cycles: latencies.cycles_of_load, is_repeated: false))
+    _ => for result in 0..step.defined_scalar_count() {
+      let output = step.defined_scalar(result)
+      for position in 0..step.operand_count() {
+        mut self.add(output, Dependence(source: step.operand(position), cycles: latencies.cycles_of_division, is_repeated: false))
+      }
+    }
+  }
+}
+
+fn Dependences.add_terminator(mut self, blocks: List[ssa.Block], index: UInt64, terminator: ssa.Terminator) {
+  for position in 0..terminator.edge_count() {
+    let edge = terminator.edge(position)
+    let Some(target) = blocks.get(edge.target.index) else { continue }
+    if target.parameters.length() != edge.arguments.length() { continue }
+    for parameter, argument in target.parameters.zip(edge.arguments) {
+      mut self.add(parameter, Dependence(source: argument, cycles: 0.0, is_repeated: edge.target.index <= index))
+    }
+  }
+  if find_choice(terminator) is Some(choice) && blocks.get(choice.target.index) is Some(target) {
+    for position in choice.list_differing_positions() {
+      if target.parameters.get(position) is Some(parameter) {
+        mut self.add(parameter, Dependence(
+          source: choice.tested, cycles: choice.cycles, is_repeated: choice.target.index <= index,
+        ))
+      }
+    }
+  }
+}
+
+fn find_dependences(code: ssa.Code, recursive: Option[ssa.Callee]) -> Dependences {
+  var dependences = Dependences(links: graph_walks.Links.over(code.values.length()), repeats: false)
+  for index, value in code.values.enumerate() {
+    if value is Computed(operation) {
+      for position in 0..operation.operand_count() {
+        mut dependences.add(ssa.ValueId(index), Dependence(
+          source: operation.operand(position), cycles: latencies.cycles_of(operation), is_repeated: false,
+        ))
+      }
+    }
+  }
+  for index, block in code.blocks.enumerate() {
+    for step in block.steps {
+      mut dependences.add_step(step)
+      if step is Call(callee, arguments, ..) && recursive == Some(callee) {
+        mut dependences.enter_again(code.values, code.blocks, arguments)
+      }
+    }
+    mut dependences.add_terminator(code.blocks, index, block.terminator)
+    if block.terminator is TailCall(callee, arguments, ..) && recursive == Some(callee) {
+      mut dependences.enter_again(code.values, code.blocks, arguments)
+    }
+  }
+  own dependences
+}
+
+transparent proof fn count_unread(cursors: Sequence[UInt64]) -> Integer {
+  cursors.sum(fn(cursor) { cursor })
+}
+
+fn list_sources_first(links: graph_walks.Links[Dependence]) -> List[UInt64]
+  ensures forall i in 0..result.length() => result[i] < links.owner_count()
+{
+  let count = links.owner_count()
+  var cursors: List[UInt64] = List.with_capacity(count)
+  for value in 0..count
+    invariant cursors.length() == value && (forall i in 0..value => cursors[i] <= links.link_count())
+  {
+    mut cursors.push(links.first(value))
+  }
+  var is_entered: List[Bool] = List.filled(false, count)
+  var listed: List[UInt64] = List.with_capacity(count)
+  for root in 0..count
+    invariant cursors.length() == count && is_entered.length() == count
+    invariant forall i in 0..count => cursors[i] <= links.link_count()
+    invariant forall i in 0..listed.length() => listed[i] < count
+  {
+    if is_entered[root] { continue }
+    is_entered[root] = true
+    var open = [root]
+    while open.last() is Some(last)
+      invariant cursors.length() == count && is_entered.length() == count
+      invariant forall i in 0..count => cursors[i] <= links.link_count()
+      invariant forall i in 0..open.length() => open[i] < count
+      invariant forall i in 0..listed.length() => listed[i] < count
+      decreases count_unread(cursors.model()), open.length()
+    {
+      proof { specification.sum_is_at_least_zero(cursors.model(), measure: fn(cursor) { cursor }) }
+      let value = copy last
+      let cursor = cursors[value]
+      if cursor == 0 {
+        let _ = mut open.pop()
+        mut listed.push(value)
+        continue
+      }
+      let link = links.at(cursor)
+      let source = link.item.source.index
+      cursors[value] = link.next
+      if source < count && !is_entered[source] {
+        is_entered[source] = true
+        mut open.push(source)
+      }
+    }
+  }
+  own listed
+}
+
+fn find_components(links: graph_walks.Links[Dependence]) -> List[UInt64]
+  ensures result.length() == links.owner_count()
+{
+  let count = links.owner_count()
+  var users: graph_walks.Links[UInt64] = graph_walks.Links.over(count)
+  for value in 0..count
+    invariant users.owner_count() == count
+  {
+    for dependence in links.list(value)
+      invariant users.owner_count() == count
+    {
+      if dependence.source.index < count { mut users.add(dependence.source.index, value) }
+    }
+  }
+  var components: List[UInt64] = List.filled(0, count)
+  var walk = graph_walks.Walk.over(count)
+  for root in list_sources_first(links).reversed()
+    invariant components.length() == count && users.owner_count() == count
+  {
+    mut walk.enter(root)
+    while mut walk.advance() is Some(member)
+      invariant components.length() == count && users.owner_count() == count
+      decreases walk.remaining()
+    {
+      if member >= count { continue }
+      components[member] = root
+      proof let remaining = walk.remaining()
+      for user in users.list(member)
+        invariant walk.remaining() == remaining
+      {
+        mut walk.enter(user)
+      }
+    }
+  }
+  own components
+}
+
+fn retain_rounds(links: graph_walks.Links[Dependence], components: List[UInt64]) -> graph_walks.Links[Dependence]
+  requires components.length() == links.owner_count()
+  ensures result.owner_count() == links.owner_count()
+{
+  let count = links.owner_count()
+  var retained: graph_walks.Links[Dependence] = graph_walks.Links.over(count)
+  for value in 0..count
+    invariant retained.owner_count() == count
+  {
+    for dependence in links.list(value)
+      invariant retained.owner_count() == count
+    {
+      if !dependence.is_repeated && components.get(dependence.source.index) == Some(components[value]) {
+        mut retained.add(value, dependence)
+      }
+    }
+  }
+  own retained
+}
+
+fn postpone(times: mut List[Float64], value: UInt64, time: Float64)
+  ensures times.length() == old(times.length())
+{
+  if value < times.length() && times[value] < time { times[value] = time }
+}
+
+fn time_at(times: List[Float64], value: UInt64) -> Float64 {
+  (copy times.get(value)).unwrap_or(0.0)
+}
+
+internal type Recurrences(components: List[UInt64], arrivals: List[Float64], departures: List[Float64])
+
+internal fn find_recurrences(code: ssa.Code, recursive: Option[ssa.Callee]) -> Recurrences {
+  let dependences = find_dependences(code, recursive)
+  if !dependences.repeats { return Recurrences(components: [], arrivals: [], departures: []) }
+  let components = find_components(dependences.links)
+  let rounds = retain_rounds(dependences.links, components)
+  let count = rounds.owner_count()
+  var arrivals: List[Float64] = List.filled(0.0, count)
+  var departures: List[Float64] = List.filled(0.0, count)
+  let order = list_sources_first(rounds)
+  for value in order {
+    for dependence in rounds.list(value) {
+      let arrival = time_at(arrivals, dependence.source.index) + dependence.cycles
+      postpone(mut arrivals, value, arrival)
+    }
+  }
+  for distance in 0..order.length()
+    invariant forall i in 0..order.length() => order[i] < rounds.owner_count()
+  {
+    let value = order[order.length() - 1 - distance]
+    for dependence in rounds.list(value) {
+      let departure = time_at(departures, value) + dependence.cycles
+      postpone(mut departures, dependence.source.index, departure)
+    }
+  }
+  Recurrences(own components, own arrivals, own departures)
+}
+
+internal fn Recurrences.repeats_with(self, value: ssa.ValueId, parameter: ssa.ValueId) -> Bool {
+  self.components.get(value.index) is Some(component) && self.components.get(parameter.index) == Some(component)
+}
+
+internal fn Recurrences.measure_delay(
+  self, choice: Choice, parameter: ssa.ValueId, position: UInt64, is_repeated: Bool,
+) -> Float64 {
+  let rest = if is_repeated { 0.0 } else { time_at(self.departures, parameter.index) }
+  let waits_for_test = self.repeats_with(choice.tested, parameter)
+  var longest = if waits_for_test { time_at(self.arrivals, choice.tested.index) } else { 0.0 }
+  var is_carried = waits_for_test
+  var shortest: Option[Float64] = None
+  for argument in choice.arguments_at(position) {
+    var branched = 0.0
+    if self.repeats_with(argument, parameter) {
+      let arrival = time_at(self.arrivals, argument.index)
+      branched = arrival + rest
+      if arrival > longest { longest = arrival }
+      is_carried = true
+    }
+    if !(shortest is Some(known) && known <= branched) { shortest = Some(branched) }
+  }
+  if is_carried { longest + choice.cycles + rest - shortest.unwrap_or(0.0) } else { 0.0 }
+}
