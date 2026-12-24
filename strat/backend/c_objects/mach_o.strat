@@ -1,6 +1,8 @@
 use backend.c_objects.contents
 use backend.object
 use backend.symbol
+use standard.collections
+use standard.map
 use standard.numbers.integers
 
 type Section(
@@ -28,7 +30,9 @@ type NamedSymbol(
 
 type SymbolTable(offset: UInt64, count: UInt64, names: UInt64)
 
-type Atom(symbol: symbol.Symbol, name: String, section: UInt64, start: UInt64, end: UInt64)
+type AtomStart(section: UInt64, address: UInt64)
+
+type Atom(symbol: symbol.Symbol, name: String, end: UInt64)
 
 type Placement(target: symbol.Symbol, addend: Int64)
 
@@ -44,6 +48,8 @@ let segment_size: UInt64 = 72
 let section_size: UInt64 = 80
 let symbol_size: UInt64 = 16
 let relocation_size: UInt64 = 8
+
+let page_exponent: UInt64 = 14
 
 let section_type_mask: UInt64 = 0xFF
 let zero_filled: UInt64 = 1
@@ -68,6 +74,7 @@ let weak_reference: UInt64 = 0x40
 let weak_definition: UInt64 = 0x80
 
 let destructor_registration: String = "__GLOBAL_init_"
+let assembler_label: String = "ltmp"
 
 fn read_segment(
   command: contents.Bytes, sections: mut List[Section],
@@ -76,11 +83,12 @@ fn read_segment(
   for index in 0..command.read_half(64)? {
     let header = headers.entry(index, section_size)?
     let exponent = header.read_half(52)?
-    if exponent > 15 { return Err(contents.ObjectError.Truncated) }
+    let name = header.read_padded_name(0, width: 16)?
+    if exponent > page_exponent { return Err(contents.ObjectError.UnsupportedAlignment(section: own name)) }
     let address = header.read_word(32)?
     let size = header.read_word(40)?
     mut sections.push(Section(
-      name: header.read_padded_name(0, width: 16)?,
+      own name,
       segment: header.read_padded_name(16, width: 16)?,
       start: address,
       end: integers.checked_add(address, size).ok_or(contents.ObjectError.Truncated)?,
@@ -135,14 +143,20 @@ fn read_symbols(
 }
 
 fn is_loaded(section: Section) -> Bool {
-  section.start < section.end && !section.is_debug && section.segment != "__LD" && section.segment != "__DWARF"
+  !section.is_debug && section.segment != "__LD" && section.segment != "__DWARF"
     && section.name != "__eh_frame"
+}
+
+fn is_end_label(sections: List[Section], named: NamedSymbol) -> Bool {
+  let Some(index) = integers.checked_subtract(named.section, 1) else { return false }
+  let Some(section) = sections.get(index) else { return false }
+  section.start < section.end && named.address == section.end
 }
 
 fn list_atoms(
   digest: symbol.Symbol, sections: List[Section], symbols: List[Option[NamedSymbol]],
-) -> Result[List[Atom], contents.ObjectError] {
-  var atoms: List[Atom] = []
+) -> Result[collections.SortedMap[AtomStart, Atom], contents.ObjectError] {
+  var atoms: collections.SortedMap[AtomStart, Atom] = [:]
   for index, section in sections.enumerate() {
     if !is_loaded(section) { continue }
     var names: Map[UInt64, symbol.Symbol] = [:]
@@ -150,11 +164,14 @@ fn list_atoms(
     var starts: Set[UInt64] = [section.start]
     for entry in symbols {
       if entry is Some(named) && named.section == index + 1 && section.start <= named.address
-        && named.address < section.end
+        && named.address <= section.end && !is_end_label(sections, named)
       {
         if named.starts_atom {
           mut starts.insert(named.address)
-          mut shown.insert(named.address, copy named.name)
+          if !named.name.starts_with(assembler_label) {
+            if shown.contains_key(named.address) { return Err(contents.ObjectError.UnsupportedSymbol(copy named.name)) }
+            mut shown.insert(named.address, copy named.name)
+          }
         }
         if named.is_external {
           if !named.starts_atom || names.contains_key(named.address) {
@@ -170,34 +187,47 @@ fn list_atoms(
     for position, start in ordered.enumerate() {
       let name = match names.get(start) {
         Some(external) => copy external
-        None => symbol.derive_symbol("c atom", digest, offset: start)
+        None => symbol.derive_symbol("c atom ${index}", digest, offset: start)
       }
       let limit = match ordered.get(position + 1) {
         Some(next) => next
         None => section.end
       }
       let shown_name = (copy shown.get(start)).unwrap_or("${section.name}")
-      mut atoms.push(Atom(symbol: own name, name: own shown_name, section: index, start, end: limit))
+      mut atoms.insert(AtomStart(section: index, address: start), Atom(symbol: own name, name: own shown_name, end: limit))
     }
   }
   Ok(own atoms)
 }
 
-fn find_atom(atoms: List[Atom], address: UInt64) -> Option[view Atom] {
-  atoms.find(fn(atom) { atom.start <= address && address < atom.end })
+fn find_atom(
+  atoms: collections.SortedMap[AtomStart, Atom], position: AtomStart,
+) -> Result[map.Entry[view AtomStart, view Atom], contents.ObjectError]
+  views atoms
+  cost time O(log(atoms.length()))
+{
+  let entry = atoms.at_or_before(position).ok_or(contents.ObjectError.Truncated)?
+  if entry.key.section != position.section || position.address > entry.value.end {
+    return Err(contents.ObjectError.Truncated)
+  }
+  Ok(entry)
 }
 
-fn place_address(atoms: List[Atom], address: UInt64) -> Result[Placement, contents.ObjectError] {
-  let atom = find_atom(atoms, address).ok_or(contents.ObjectError.Truncated)?
-  let distance = contents.measure(atom.start, address)?
+fn place_address(
+  atoms: collections.SortedMap[AtomStart, Atom], position: AtomStart,
+) -> Result[Placement, contents.ObjectError] {
+  let (key: start, value: atom) = find_atom(atoms, position)?
+  let distance = contents.measure(start.address, position.address)?
   let addend = integers.try_from_integer[Int64, UInt64](distance).map_error(fn(_) { contents.ObjectError.Truncated })?
   Ok(Placement(target: copy atom.symbol, addend))
 }
 
 fn place_symbol(
-  atoms: List[Atom], named: NamedSymbol, undefined: mut Set[String],
+  atoms: collections.SortedMap[AtomStart, Atom], named: NamedSymbol, undefined: mut Set[String],
 ) -> Result[Placement, contents.ObjectError] {
-  if named.section != 0 { return place_address(atoms, named.address) }
+  if integers.checked_subtract(named.section, 1) is Some(section) {
+    return place_address(atoms, AtomStart(section, address: named.address))
+  }
   mut undefined.insert(copy named.name)
   Ok(Placement(target: symbol.c_symbol(named.name), addend: 0))
 }
@@ -207,9 +237,9 @@ fn extend_addend(bits: UInt64) -> Int64 {
   shifted / 0x100_0000_0000
 }
 
-fn classify(section: Section) -> object.Section {
+fn classify(section: Section, size: UInt64) -> object.Section {
   if section.kind == zero_filled {
-    object.Section.ZeroedData
+    object.Section.ZeroedData(length: size)
   } else if section.holds_instructions {
     object.Section.Code
   } else if section.segment == "__TEXT" {
@@ -259,7 +289,7 @@ fn find_thread_local_name(sections: List[Section], symbols: List[Option[NamedSym
   for index, section in sections.enumerate() {
     if section.kind != thread_local_variables { continue }
     for entry in symbols {
-      if entry is Some(named) && named.section == index + 1 && !named.name.starts_with("ltmp") {
+      if entry is Some(named) && named.section == index + 1 && !named.name.starts_with(assembler_label) {
         return Some(copy named.name)
       }
     }
@@ -293,11 +323,15 @@ fn refuse_features(
 
 fn read_references(
   bytes: contents.Bytes,
+  digest: symbol.Symbol,
+  section_index: UInt64,
+  sections: List[Section],
   section: Section,
-  atoms: List[Atom],
+  atoms: collections.SortedMap[AtomStart, Atom],
   symbols: List[Option[NamedSymbol]],
   undefined: mut Set[String],
-  references: mut Map[UInt64, List[object.Reference]],
+  references: mut Map[AtomStart, List[object.Reference]],
+  table_entries: mut collections.SortedMap[UInt64, object.Fragment],
 ) -> Result[Unit, contents.ObjectError] {
   var pending_addend: Int64 = 0
   let entries = bytes.enter(section.relocations)?
@@ -332,7 +366,16 @@ fn read_references(
     let placed = if is_symbol {
       let Some(Some(named)) = symbols.get(number) else { return Err(contents.ObjectError.Truncated) }
       let held = if kind == 0 { held_bytes.read_word(offset)?.to_signed_bits() } else { pending_addend }
-      if goes_through_table {
+      if goes_through_table && named.section != 0 && (!named.is_external || is_end_label(sections, named)) {
+        let entry_symbol = contents.local_table_entry_symbol(digest, symbol_index: number)
+        if !table_entries.contains_key(number) {
+          let (target, addend) = place_symbol(atoms, named, mut undefined)?
+          mut table_entries.insert(number, contents.render_table_entry(
+            copy entry_symbol, named.name, symbol.Referent.Defined(target), addend,
+          ))
+        }
+        Placement(target: own entry_symbol, addend: 0)
+      } else if goes_through_table {
         mut undefined.insert(copy named.name)
         Placement(target: contents.global_offset_symbol(named.name), addend: 0)
       } else {
@@ -340,15 +383,21 @@ fn read_references(
         Placement(own target, addend: integers.wrapping_add(addend, held))
       }
     } else if kind == 0 {
-      place_address(atoms, held_bytes.read_word(offset)?)?
+      let target = integers.checked_subtract(number, 1).ok_or(contents.ObjectError.Truncated)?
+      place_address(atoms, AtomStart(section: target, address: held_bytes.read_word(offset)?))?
     } else {
       return Err(own unsupported)
     }
     pending_addend = 0
     let address = integers.checked_add(section.start, offset).ok_or(contents.ObjectError.Truncated)?
-    let holder = find_atom(atoms, address).ok_or(contents.ObjectError.Truncated)?
-    mut references.get_or_insert(holder.start, default: []).push(object.Reference(
-      offset: contents.measure(holder.start, address)?, own field, target: symbol.Referent.Defined(placed.target),
+    let (key: holder, value: atom) = find_atom(atoms, AtomStart(section: section_index, address))?
+    if field is Absolute64 && (address % field.width() != 0 || find_alignment(section, holder.address) < field.width()) {
+      return Err(contents.ObjectError.UnsupportedFeature(
+        feature: contents.Feature.MisplacedPointer, name: copy atom.name,
+      ))
+    }
+    mut references.get_or_insert(copy holder, default: []).push(object.Reference(
+      offset: contents.measure(holder.address, address)?, own field, target: symbol.Referent.Defined(placed.target),
       addend: placed.addend,
     ))
   }
@@ -389,37 +438,43 @@ public fn read(contents_of_file: List[UInt8]) -> Result[contents.CObject, conten
   refuse_features(bytes, sections, symbols)?
   let atoms = list_atoms(digest, sections, symbols)?
   var undefined: Set[String] = []
-  var references: Map[UInt64, List[object.Reference]] = [:]
-  for section in sections {
+  var references: Map[AtomStart, List[object.Reference]] = [:]
+  var table_entries: collections.SortedMap[UInt64, object.Fragment] = [:]
+  for index, section in sections.enumerate() {
     if is_loaded(section) {
-      read_references(bytes, section, atoms, symbols, mut undefined, mut references)?
+      read_references(
+        bytes, digest, index, sections, section, atoms, symbols, mut undefined, mut references, mut table_entries,
+      )?
     }
   }
   var fragments: List[object.Fragment] = []
-  for atom in atoms {
-    let section = sections.get(atom.section).ok_or(contents.ObjectError.Truncated)?
-    let kind = classify(section)
-    let size = contents.measure(atom.start, atom.end)?
-    let held: List[UInt8] = if kind is ZeroedData {
-      List.filled(0, count: size)
+  for start, atom in atoms {
+    let section = sections.get(start.section).ok_or(contents.ObjectError.Truncated)?
+    let size = contents.measure(start.address, atom.end)?
+    let kind = classify(section, size)
+    let held: List[UInt8] = if kind is ZeroedData(_) {
+      []
     } else {
-      bytes.enter(section.offset)?.slice(contents.measure(section.start, atom.start)?, size)?
+      bytes.enter(section.offset)?.slice(contents.measure(section.start, start.address)?, size)?
     }
-    let listed = (mut references.take(atom.start)).unwrap_or([])
-    contents.hold_references(held, listed)?
-    mut fragments.push(object.Fragment(
-      symbol: copy atom.symbol, name: copy atom.name, section: own kind,
-      alignment: find_alignment(section, atom.start), bytes: own held, references: own listed, lines: None,
-    ))
+    let listed = (mut references.take(start)).unwrap_or([])
+    let alignment = find_alignment(section, start.address)
+    mut fragments.push(contents.make_fragment(atom.symbol, atom.name, kind, alignment, own held, own listed)?)
   }
+  for _, entry in table_entries { mut fragments.push(copy entry) }
   var definitions: List[contents.CDefinition] = []
   var weakly_undefined: Set[String] = []
+  var end_labels: Set[String] = []
   for entry in symbols {
     let Some(named) = entry else { continue }
     if named.is_external && named.section != 0 {
-      mut definitions.push(contents.CDefinition(name: copy named.name, is_weak: named.is_weak))
+      if is_end_label(sections, named) {
+        mut end_labels.insert(copy named.name)
+      } else {
+        mut definitions.push(contents.CDefinition(name: copy named.name, is_weak: named.is_weak))
+      }
     }
     if named.is_weak && named.section == 0 { mut weakly_undefined.insert(copy named.name) }
   }
-  Ok(contents.CObject(own fragments, own definitions, own undefined, own weakly_undefined))
+  Ok(contents.CObject(own fragments, own definitions, own undefined, own weakly_undefined, own end_labels))
 }

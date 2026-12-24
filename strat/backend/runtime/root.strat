@@ -714,6 +714,25 @@ internal fn Body.map_memory(
   mut self.null_if_failed(mapping)
 }
 
+internal fn Body.release_pages(mut self, start: ssa.ValueId, bytes: ssa.ValueId) {
+  let page = mut self.load_static(word, routines.StaticObject.PageBytes)
+  let position = mut self.to_word(start)
+  let first = mut self.round_up(position, power_of_two: page)
+  let end = mut self.add(position, bytes)
+  let page_offsets = mut self.subtract(page, mut self.word(1))
+  let excess = mut self.binary(meaning.IntegerBinary.And, left: end, right: page_offsets)
+  let last = mut self.subtract(end, excess)
+  let ranges = mut self.branch(mut self.is_less(first, last))
+  mut self.enter(ranges.yes)
+  let pages = mut self.to_pointer(first)
+  let advice = mut self.system_constant(system_library.Constant.ReleasePages)
+  mut self.run_libc(system_library.RuntimeCall.Madvise(start: pages, size: mut self.subtract(last, first), advice))
+  let released = self.leave([])
+  mut self.enter(ranges.no)
+  let without_whole_page = self.leave([])
+  mut self.join([released, without_whole_page])
+}
+
 internal fn Body.null_if_failed(mut self, mapping: ssa.ValueId) -> ssa.ValueId {
   let failure = mut self.constant(pointer, bits: UInt64.maximum)
   let is_failed = mut self.writer.compute(
@@ -1121,6 +1140,64 @@ fn Body.locate_registers(mut self, context: ssa.ValueId) -> ssa.ValueId {
   }
 }
 
+fn Body.protect_guard(mut self, guard: StackGuard, protections: List[system_library.Constant]) -> ssa.ValueId {
+  let protection = mut self.combine_constants(protections)
+  mut self.call_libc(system_library.RuntimeCall.Mprotect(start: guard.start, size: guard.bytes, protection))
+}
+
+fn Body.advise_guard(mut self, guard: StackGuard, advice: system_library.Constant) -> ssa.ValueId {
+  let requested = mut self.system_constant(advice)
+  mut self.call_libc(system_library.RuntimeCall.Madvise(start: guard.start, size: guard.bytes, advice: requested))
+}
+
+fn Body.mark_guard(mut self, guard: StackGuard, advice: system_library.Constant) -> ssa.ValueId {
+  let has_markers = mut self.load_static(word, routines.StaticObject.HasGuardMarkers)
+  let guards = mut self.branch(mut self.is_zero(scalar.Width.Bits64, has_markers))
+  mut self.enter(guards.no)
+  let marked = mut self.is_zero(scalar.Width.Bits32, mut self.advise_guard(guard, advice))
+  let with_markers = self.leave([marked])
+  mut self.enter(guards.yes)
+  let unmarked = mut self.constant(byte, bits: 0)
+  let without_markers = self.leave([unmarked])
+  mut self.join_value([with_markers, without_markers], byte)
+}
+
+fn Body.install_guard(mut self, guard: StackGuard) -> ssa.ValueId {
+  let no_access = [system_library.Constant.ProtectNone]
+  if self.system.os is Macos {
+    return mut self.is_zero(scalar.Width.Bits32, mut self.protect_guard(guard, no_access))
+  }
+  let guards = mut self.branch(mut self.mark_guard(guard, system_library.Constant.InstallGuard))
+  mut self.enter(guards.yes)
+  let installed = mut self.constant(byte, bits: 1)
+  let with_marker = self.leave([installed])
+  mut self.enter(guards.no)
+  let protected = mut self.is_zero(scalar.Width.Bits32, mut self.protect_guard(guard, no_access))
+  let with_protection = self.leave([protected])
+  mut self.join_value([with_marker, with_protection], byte)
+}
+
+fn Body.remove_guard(mut self, guard: StackGuard) -> ssa.ValueId {
+  let access = [system_library.Constant.ProtectRead, system_library.Constant.ProtectWrite]
+  let unprotected = mut self.is_zero(scalar.Width.Bits32, mut self.protect_guard(guard, access))
+  if self.system.os is Macos { return unprotected }
+  let has_markers = mut self.load_static(word, routines.StaticObject.HasGuardMarkers)
+  let is_unmarked = mut self.is_zero(scalar.Width.Bits64, has_markers)
+  let unmarked = mut self.mark_guard(guard, system_library.Constant.RemoveGuard)
+  let has_no_marker = mut self.select(byte, condition: is_unmarked, yes: is_unmarked, no: unmarked)
+  mut self.select(byte, condition: unprotected, yes: has_no_marker, no: unprotected)
+}
+
+fn Body.detect_guard_markers(mut self) {
+  let nothing = StackGuard(start: mut self.null(), bytes: mut self.word(0))
+  let is_accepted = mut self.is_zero(scalar.Width.Bits32, mut self.advise_guard(nothing, system_library.Constant.InstallGuard))
+  let is_unchecked = mut self.is_zero(scalar.Width.Bits32, mut self.advise_guard(nothing, system_library.Constant.UnknownAdvice))
+  let none = mut self.word(0)
+  let accepted = mut self.select(word, condition: is_accepted, yes: mut self.word(1), no: none)
+  let has_markers = mut self.select(word, condition: is_unchecked, yes: none, no: accepted)
+  mut self.store_static(routines.StaticObject.HasGuardMarkers, value: has_markers)
+}
+
 type PendingFrame(is_pending: ssa.ValueId, return_address: ssa.ValueId)
 
 fn Body.find_pending_frame(mut self, registers: ssa.ValueId) -> PendingFrame {
@@ -1149,13 +1226,12 @@ fn Body.find_pending_frame(mut self, registers: ssa.ValueId) -> PendingFrame {
 }
 
 fn Body.find_interrupted_frame(mut self, context: ssa.ValueId, guard: StackGuard) -> ssa.ValueId {
-  let protection = mut self.combine_constants([system_library.Constant.ProtectRead, system_library.Constant.ProtectWrite])
-  let guard_page = mut self.to_pointer(guard.start)
-  mut self.run_libc(system_library.RuntimeCall.Mprotect(start: guard_page, size: guard.bytes, protection))
+  let is_accessible = mut self.remove_guard(guard)
   let registers = mut self.locate_registers(context)
   let entered = mut self.load_field(word, registers, self.offset_of(system_library.Field.InterruptedFrame))
   let pending = mut self.find_pending_frame(registers)
-  let frames = mut self.branch(pending.is_pending)
+  let is_completed = mut self.select(byte, condition: is_accessible, yes: pending.is_pending, no: is_accessible)
+  let frames = mut self.branch(is_completed)
   mut self.enter(frames.yes)
   let stack_pointer = mut self.load_field(word, registers, self.offset_of(system_library.Field.InterruptedStack))
   let completed = mut self.subtract(stack_pointer, mut self.word(frame_record_bytes))
@@ -1167,7 +1243,11 @@ fn Body.find_interrupted_frame(mut self, context: ssa.ValueId, guard: StackGuard
   let without_completion = self.leave([entered])
   let frame = mut self.join_value([after_completion, without_completion], word)
   let stack_bytes = mut self.load_static(word, routines.StaticObject.StackBytes)
-  let is_on_stack = mut self.is_less(mut self.subtract(frame, guard.start), mut self.add(guard.bytes, stack_bytes))
+  let guard_start = mut self.to_word(guard.start)
+  let stack_start = mut self.add(guard_start, guard.bytes)
+  let stack_end = mut self.add(stack_start, stack_bytes)
+  let lowest = mut self.select(word, condition: is_accessible, yes: guard_start, no: stack_start)
+  let is_on_stack = mut self.is_less(mut self.subtract(frame, lowest), mut self.subtract(stack_end, lowest))
   let is_aligned = mut self.is_zero(scalar.Width.Bits64, mut self.mask(frame, bits: frame_alignment - 1))
   let address = mut self.to_pointer(frame)
   let no_frame = mut self.null()
@@ -1495,6 +1575,8 @@ let thread_mapping: UInt64 = 24
 
 let thread_is_adopted: UInt64 = 32
 
+let thread_root: UInt64 = 40
+
 internal let thread_heads: UInt64 = 48
 
 internal let thread_rooms: UInt64 = 368
@@ -1525,7 +1607,9 @@ let begin_hook: UInt64 = 16
 
 let end_hook: UInt64 = 32
 
-let hook_words: UInt64 = 6
+let root_hook: UInt64 = 48
+
+let hook_words: UInt64 = 8
 
 let coroutine_stack_pointer: UInt64 = 0
 
@@ -1623,6 +1707,7 @@ public fn lower_routine(
     ResumeFiber => lower_fiber_resume(mut body)
     SuspendFiber => lower_fiber_suspend(mut body)
     AdoptFiber => lower_fiber_adoption(mut body)
+    AdoptRoot => lower_root_adoption(mut body)
     FindFiberOwner => lower_fiber_owner(mut body)
     EnterFiber => lower_fiber_entry(mut body)
     RunRoot => lower_root_run(mut body)
@@ -1770,7 +1855,7 @@ fn lower_fault_handler(body: mut Body) {
   let fault_pointer = mut body.load_field(pointer, information, body.offset_of(system_library.Field.SignalAddress))
   let fault_address = mut body.to_word(fault_pointer)
   let low = mut body.to_word(stack)
-  let guard = mut body.load_static(word, routines.StaticObject.StackGuard)
+  let guard = mut body.load_static(word, routines.StaticObject.PageBytes)
   let guard_start = mut body.binary(meaning.IntegerBinary.Subtract, left: low, right: guard)
   let distance = mut body.binary(meaning.IntegerBinary.Subtract, left: fault_address, right: guard_start)
   let is_overflow = mut body.is_less(distance, guard)
@@ -1779,7 +1864,7 @@ fn lower_fault_handler(body: mut Body) {
   let acquired = mut body.try_lock_failure_text()
   let locks = mut body.branch(acquired)
   mut body.enter(locks.yes)
-  let frame = mut body.find_interrupted_frame(context, StackGuard(start: guard_start, bytes: guard))
+  let frame = mut body.find_interrupted_frame(context, StackGuard(start: mut body.to_pointer(guard_start), bytes: guard))
   mut body.report_overflow(frame)
   mut body.enter(locks.no)
   let stderr = mut body.constant(int, bits: 2)
@@ -1841,7 +1926,8 @@ fn lower_stack_measurement(body: mut Body) {
   let current_offset = body.offset_of(system_library.Field.LimitCurrent)
   let page_size_name = mut body.system_constant(system_library.Constant.PageSizeName)
   let page = mut body.call_libc(system_library.RuntimeCall.Sysconf(name: page_size_name))
-  mut body.store_static(routines.StaticObject.StackGuard, value: page)
+  mut body.store_static(routines.StaticObject.PageBytes, value: page)
+  if body.system.os is Linux { mut body.detect_guard_markers() }
   let limit = mut body.slot(body.size_of(system_library.Record.ResourceLimit))
   let default_bytes = mut body.word(default_stack_bytes)
   mut body.store_field(limit, current_offset, value: default_bytes)
@@ -1894,28 +1980,58 @@ fn lower_stack_acquisition(body: mut Body) {
 
   mut body.enter(caches.yes)
   mut body.unlock_static(routines.StaticObject.StackLock)
-  let guard = mut body.load_static(word, routines.StaticObject.StackGuard)
+  let guard = mut body.load_static(word, routines.StaticObject.PageBytes)
   let bytes = mut body.load_static(word, routines.StaticObject.StackBytes)
   let mapped_bytes = mut body.binary(meaning.IntegerBinary.Add, left: guard, right: bytes)
   let mapping = mut body.map_memory(
     hint: mut body.null(),
     bytes: mapped_bytes,
-    [system_library.Constant.MapPrivate, system_library.Constant.MapAnonymous, system_library.Constant.MapNoReserve],
+    [
+      system_library.Constant.MapPrivate, system_library.Constant.MapAnonymous, system_library.Constant.MapNoReserve,
+      system_library.Constant.MapStack,
+    ],
   )
-  mut body.require_memory(mapping)
-  let no_access = mut body.system_constant(system_library.Constant.ProtectNone)
-  let status = mut body.call_libc(system_library.RuntimeCall.Mprotect(start: mapping, size: guard, protection: no_access))
-  let is_protected = mut body.is_zero(scalar.Width.Bits32, status)
+  let is_missing = mut body.is_null(mapping)
+  let mappings = mut body.branch(is_missing)
+  mut body.enter(mappings.yes)
+  mut body.panic(out_of_stacks)
+  mut body.enter(mappings.no)
+  let is_protected = mut body.install_guard(StackGuard(start: mapping, bytes: guard))
   let protections = mut body.branch(is_protected)
   mut body.enter(protections.no)
-  mut body.panic(out_of_memory)
+  mut body.panic(out_of_stacks)
   mut body.enter(protections.yes)
   let stack = mut body.element(mapping, index: guard, stride: 1)
   mut body.return_values([stack])
 }
 
+fn Body.release_deep_pages(mut self, stack: ssa.ValueId) {
+  let stack_bytes = mut self.load_static(word, routines.StaticObject.StackBytes)
+  let deep_bytes = mut self.subtract(stack_bytes, mut self.word(retained_stack_bytes))
+  let stacks = mut self.branch(mut self.is_zero(scalar.Width.Bits64, deep_bytes))
+  mut self.enter(stacks.yes)
+  let without_deep_part = self.leave([])
+  mut self.enter(stacks.no)
+  let sample = mut self.element(stack, index: mut self.subtract(deep_bytes, mut self.word(sampled_stack_words * 8)), stride: 1)
+  let zero = mut self.word(0)
+  var written = zero
+  for index in 0..sampled_stack_words {
+    let content = mut self.load_field(word, sample, index * 8)
+    written = mut self.binary(meaning.IntegerBinary.Or, left: written, right: content)
+  }
+  let uses = mut self.branch(mut self.is_zero(scalar.Width.Bits64, written))
+  mut self.enter(uses.yes)
+  let without_deep_use = self.leave([])
+  mut self.enter(uses.no)
+  for index in 0..sampled_stack_words { mut self.store_field(sample, index * 8, value: zero) }
+  mut self.release_pages(start: stack, bytes: deep_bytes)
+  let released = self.leave([])
+  mut self.join([without_deep_part, without_deep_use, released])
+}
+
 fn lower_stack_release(body: mut Body) {
   let stack = mut body.parameter()
+  mut body.release_deep_pages(stack)
   mut body.lock_static(routines.StaticObject.StackLock)
   let cached = mut body.load_static(word, routines.StaticObject.StackCacheLength)
   let capacity = mut body.word(stack_cache_capacity)
@@ -1932,7 +2048,7 @@ fn lower_stack_release(body: mut Body) {
   mut body.return_values([])
   mut body.enter(caches.no)
   mut body.unlock_static(routines.StaticObject.StackLock)
-  let guard = mut body.load_static(word, routines.StaticObject.StackGuard)
+  let guard = mut body.load_static(word, routines.StaticObject.PageBytes)
   let bytes = mut body.load_static(word, routines.StaticObject.StackBytes)
   let zero = mut body.word(0)
   let distance = mut body.binary(meaning.IntegerBinary.Subtract, left: zero, right: guard)
@@ -1947,6 +2063,10 @@ let failure_text_capacity: UInt64 = 65536
 let trace_capacity: UInt64 = 16384
 
 let stack_cache_capacity: UInt64 = 64
+
+let retained_stack_bytes: UInt64 = 65536
+
+let sampled_stack_words: UInt64 = 16
 
 fn encode_words(words: List[UInt64]) -> List[UInt8] {
   var bytes: List[UInt8] = []
@@ -1981,7 +2101,8 @@ fn render_static_bytes(static_object: routines.StaticObject, system: platform.Sy
     | FailureTextLock
     | StackCacheLength
     | StackBytes
-    | StackGuard
+    | PageBytes
+    | HasGuardMarkers
     | Testing
     | HasHooks => encode_words([0])
   }
@@ -2016,6 +2137,8 @@ let line_end: String = "\n"
 
 internal let out_of_memory: String = "out of memory"
 
+let out_of_stacks: String = "out of memory: the system refuses another stack; it limits the memory maps or the address space of a process"
+
 internal let wrong_free: String = "compiler bug: a block is freed with another size than it was allocated with"
 
 let stack_overflow: String = "stack overflow"
@@ -2032,6 +2155,7 @@ public fn list_runtime_texts() -> List[String] {
     copy echo_separator,
     copy line_end,
     copy out_of_memory,
+    copy out_of_stacks,
     copy wrong_free,
     copy stack_overflow,
     copy compiler_bug,
@@ -2248,6 +2372,29 @@ fn lower_fiber_adoption(body: mut Body) {
   mut body.return_values([])
 }
 
+fn lower_root_adoption(body: mut Body) {
+  let owner = mut body.parameter()
+  let thread = mut body.find_thread()
+  let has_no_thread = mut body.is_null(thread)
+  let threads = mut body.branch(has_no_thread)
+  mut body.enter(threads.yes)
+  let without_thread = body.leave([])
+  mut body.enter(threads.no)
+  let fiber = mut body.load_field(pointer, thread, thread_fiber)
+  let has_no_fiber = mut body.is_null(fiber)
+  let fibers = mut body.branch(has_no_fiber)
+  mut body.enter(fibers.no)
+  mut body.store_field(fiber, fiber_owner, value: owner)
+  mut body.store_field(thread, thread_root, value: owner)
+  let handle = mut body.to_word(fiber)
+  mut body.return_values([handle])
+  mut body.enter(fibers.yes)
+  let without_fiber = body.leave([])
+  mut body.join([without_thread, without_fiber])
+  let none = mut body.word(0)
+  mut body.return_values([none])
+}
+
 fn lower_fiber_owner(body: mut Body) {
   let thread = mut body.find_thread()
   let has_no_thread = mut body.is_null(thread)
@@ -2268,13 +2415,17 @@ fn lower_fiber_owner(body: mut Body) {
   mut body.return_values([nobody])
 }
 
-fn Body.run_hook(mut self, offset: UInt64)
-  requires offset <= end_hook
+fn Body.run_hook(mut self, offset: UInt64, arguments: List[ssa.ValueId], parameters: List[scalar.Scalar])
+  requires offset <= root_hook
 {
   let hooks = mut self.static_address(routines.StaticObject.Hooks)
   let code = mut self.load_field(pointer, hooks, offset)
   let context = mut self.load_field(pointer, hooks, offset + 8)
-  mut self.run_code(signature.Convention.Foreign, code, [context], parameters: [pointer])
+  var passed = [context]
+  mut passed.append_items(arguments)
+  var types = [pointer]
+  mut types.append_items(parameters)
+  mut self.run_code(signature.Convention.Foreign, code, passed, parameters: types)
 }
 
 fn Body.lacks_hooks(mut self) -> ssa.ValueId {
@@ -2289,7 +2440,7 @@ fn lower_fiber_entry(body: mut Body) {
   let lacks_hooks = mut body.lacks_hooks()
   let hooks = mut body.branch(lacks_hooks)
   mut body.enter(hooks.no)
-  mut body.run_hook(finish_hook)
+  mut body.run_hook(finish_hook, [], parameters: [])
   let ran = body.leave([])
   mut body.enter(hooks.yes)
   let skipped = body.leave([])
@@ -2305,7 +2456,17 @@ fn lower_root_run(body: mut Body) {
   let environment = mut body.parameter()
   let item = mut body.parameter()
   let fiber = mut body.call(Target.Routine(routines.Routine.StartFiber), [code, environment, item])
-  mut body.run(Target.Program(routines.ProgramFunction.RunScheduler), [fiber])
+  let suspended = mut body.call(Target.Routine(routines.Routine.ResumeFiber), [fiber])
+  let thread = mut body.find_thread()
+  let root = mut body.load_field(word, thread, thread_root)
+  let has_no_root = mut body.is_zero(scalar.Width.Bits64, root)
+  let roots = mut body.branch(has_no_root)
+  mut body.enter(roots.yes)
+  mut body.return_values([])
+  mut body.enter(roots.no)
+  let zero = mut body.word(0)
+  mut body.store_field(thread, thread_root, value: zero)
+  mut body.run_hook(root_hook, [root, suspended], parameters: [word, int])
   mut body.return_values([])
 }
 
@@ -2316,8 +2477,9 @@ fn lower_hook_installation(body: mut Body) {
   mut body.return_values([])
   mut body.enter(hooks.yes)
   let installed = mut body.static_address(routines.StaticObject.Hooks)
+  let supplied = mut body.parameter()
   for index in 0..hook_words {
-    let part = mut body.parameter()
+    let part = mut body.load_field(word, supplied, index * 8)
     mut body.store_field(installed, index * 8, value: part)
   }
   let flag = mut body.static_address(routines.StaticObject.HasHooks)
@@ -2346,6 +2508,6 @@ fn lower_blocking(body: mut Body, offset: UInt64)
   mut body.enter(fibers.yes)
   mut body.return_values([])
   mut body.enter(fibers.no)
-  mut body.run_hook(offset)
+  mut body.run_hook(offset, [], parameters: [])
   mut body.return_values([])
 }

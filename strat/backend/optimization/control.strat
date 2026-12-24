@@ -1,9 +1,10 @@
 use backend.meaning
 use backend.optimization.addresses
 use backend.optimization.block_order
+use backend.optimization.escapes
 use backend.optimization.joins
 use backend.optimization.loop_state
-use backend.optimization.memory
+use backend.optimization.memory_walks
 use backend.rules
 use backend.scalar
 use backend.ssa
@@ -34,14 +35,10 @@ fn is_step(values: List[ssa.Value], operator: meaning.Binary, left: ssa.ValueId,
 
 fn is_trivial_branch_argument(
   values: List[ssa.Value],
-  use_counts: List[UInt64],
   argument: ssa.ValueId,
 ) -> Bool
   cost time O(1)
 {
-  if use_counts.get(argument.index).unwrap_or(0) > 1 {
-    return true
-  }
   match values.get(argument.index) {
     Some(Parameter(_) | Output(_)) => true
     Some(Computed(Constant(..) | SymbolAddress(..) | SlotAddress(..))) => true
@@ -155,52 +152,35 @@ fn can_select_branch_arguments(
 
 let max_operations_ahead: UInt64 = 4
 
-fn spend_operations(
-  values: List[ssa.Value], use_counts: List[UInt64], value: ssa.ValueId, budget: UInt64,
-) -> Option[UInt64]
-  ensures result is Some(remaining) ==> remaining <= budget
-  decreases budget
-{
-  match values.get(value.index) {
-    Some(Computed(Constant(..) | SymbolAddress(..) | SlotAddress(..))) => Some(budget)
-    Some(Computed(operation)) => {
-      if budget == 0 || !loop_state.takes_one_cycle(operation) { return None }
-      var remaining = budget - 1
-      for position in 0..operation.operand_count()
-        invariant remaining < budget
-      {
-        let operand = operation.operand(position)
-        if use_counts.get(operand.index).unwrap_or(0) <= 1 {
-          remaining = spend_operations(values, use_counts, operand, budget: remaining)?
-        }
-      }
-      Some(remaining)
-    }
-    _ => Some(budget)
-  }
-}
-
-fn list_computed_ahead(
-  values: List[ssa.Value],
-  use_counts: List[UInt64],
-  parameters: List[ssa.ValueId],
-  yes_arguments: List[ssa.ValueId],
-  no_arguments: List[ssa.ValueId],
-) -> Option[List[ssa.ValueId]] {
+fn can_compute_ahead(values: List[ssa.Value], use_counts: List[UInt64], arguments: List[ssa.ValueId]) -> Bool {
   var remaining = max_operations_ahead
-  var chosen: List[ssa.ValueId] = []
-  for position, parameter in parameters.enumerate() {
-    let yes_argument = copy yes_arguments.get(position)?
-    let no_argument = copy no_arguments.get(position)?
-    if yes_argument == no_argument { continue }
-    for argument in [yes_argument, no_argument] {
-      if !is_trivial_branch_argument(values, use_counts, argument) {
-        remaining = spend_operations(values, use_counts, argument, budget: remaining)?
-        mut chosen.push(parameter)
-      }
+  var pending: List[ssa.ValueId] = []
+  for argument in arguments {
+    if !is_trivial_branch_argument(values, argument) {
+      mut pending.push(argument)
+    } else if use_counts.get(argument.index) == Some(1) && values.get(argument.index) is Some(Computed(operation)) {
+      for position in 0..operation.operand_count() { mut pending.push(operation.operand(position)) }
     }
   }
-  Some(own chosen)
+  var uses_left: Map[ssa.ValueId, UInt64] = [:]
+  while mut pending.try_pop() is Some(value)
+    decreases remaining, pending.length()
+  {
+    let Some(Computed(operation)) = values.get(value.index) else { continue }
+    if operation is Constant(..) | SymbolAddress(..) | SlotAddress(..) { continue }
+    let uses = match uses_left.get(value) {
+      Some(left) => copy left
+      None => (copy use_counts.get(value.index)).unwrap_or(1)
+    }
+    if uses > 1 {
+      mut uses_left.insert(value, uses - 1)
+      continue
+    }
+    if remaining == 0 || !loop_state.takes_one_cycle(operation) { return false }
+    remaining -= 1
+    for position in 0..operation.operand_count() { mut pending.push(operation.operand(position)) }
+  }
+  true
 }
 
 fn select_branch_edge(
@@ -522,9 +502,18 @@ fn can_if_convert(
     return false
   }
   let Some(target) = code.blocks.get(yes.target.index) else { return false }
-  let Some(chosen) = list_computed_ahead(
-    values, facts.use_counts, target.parameters, yes.arguments, no.arguments,
-  ) else { return false }
+  var arguments: List[ssa.ValueId] = []
+  var chosen: List[ssa.ValueId] = []
+  for position, parameter in target.parameters.enumerate() {
+    if yes.arguments.get(position) is Some(yes_argument)
+      && no.arguments.get(position) is Some(no_argument)
+      && yes_argument != no_argument
+    {
+      mut arguments.append([yes_argument, no_argument])
+      mut chosen.push(parameter)
+    }
+  }
+  if !can_compute_ahead(values, facts.use_counts, arguments) { return false }
   if target_branches_on_selection(values, target.parameters, target.terminator, yes.arguments, no.arguments) {
     return false
   }
@@ -1789,7 +1778,7 @@ fn effects_touch_slot(draft: ssa.Draft, escaped: List[Bool], effects: ssa.Memory
 
 fn find_escaped_slots(draft: ssa.Draft) -> List[Bool] {
   if draft.header.slots.is_empty() { return [] }
-  memory.find_escaped_slots(draft, addresses.locate_refinements(draft))
+  escapes.find_escaped_slots(draft, addresses.locate_refinements(draft))
 }
 
 fn build_tail_call_contents(return_contents: List[ssa.ValueId], effects: ssa.MemoryEffects) -> List[ssa.ValueId] {
@@ -1863,7 +1852,7 @@ fn find_tail_call_index(steps: List[ssa.Step]) -> Option[UInt64]
   {
     index -= 1
     match steps[index] {
-      Discard(_) | Absent(_) | Refine(..) => {}
+      Discard(_) | Dead(..) | Absent(_) | Refine(..) => {}
       Call(..) => return Some(index)
       _ => return None
     }
@@ -1919,7 +1908,7 @@ fn trailing_steps_avoid_effects(
   let effect_regions = collect_effect_regions(values, effects)
   for index in start..steps.length() {
     match steps[index] {
-      Discard(contents) | Absent(contents) => {
+      Discard(contents) | Absent(contents) | Dead(contents: (output: contents, ..), ..) => {
         let Some(touched) = ssa.find_region(values, contents) else {
           return false
         }
@@ -1934,6 +1923,87 @@ fn trailing_steps_avoid_effects(
   true
 }
 
+type PassedContents(regions: Set[ssa.RegionId], reads: Map[ssa.RegionId, UInt64], writes: Map[ssa.RegionId, UInt64])
+
+fn PassedContents.of(values: List[ssa.Value], effects: ssa.MemoryEffects) -> PassedContents {
+  var passed = PassedContents(regions: collect_effect_regions(values, effects), reads: [:], writes: [:])
+  for index, read in effects.reads.enumerate() {
+    if ssa.find_region(values, read) is Some(region) { mut passed.reads.insert(region, value: index) }
+  }
+  for index, write in effects.writes.enumerate() {
+    if ssa.find_region(values, write.output) is Some(region) { mut passed.writes.insert(region, value: index) }
+  }
+  passed
+}
+
+fn PassedContents.end_before(
+  self, values: List[ssa.Value], effects: mut ssa.MemoryEffects, contents: ssa.Write,
+) -> Option[ssa.Write] {
+  let region = ssa.find_region(values, contents.input)?
+  if !self.regions.contains(region) { return Some(contents) }
+  match (self.reads.get(region), self.writes.get(region)) {
+    (Some(index), None) if effects.reads.get(index) == Some(contents.input) => {
+      let read = mut effects.reads.get_mut(index)?
+      read = contents.output
+      Some(contents)
+    }
+    (None, Some(index)) => {
+      let write = mut effects.writes.get_mut(index)?
+      if write.output != contents.input { return None }
+      let entering = write.input
+      write = contents
+      Some(ssa.Write(input: entering, output: contents.input))
+    }
+    _ => None
+  }
+}
+
+fn end_slots_before_call(values: List[ssa.Value], escaped: List[Bool], block: ssa.Block) -> Option[ssa.Block] {
+  let call_index = find_tail_call_index(block.steps)?
+  let Call(callee, arguments, results, pointees, effects, site) = block.steps[call_index] else {
+    return None
+  }
+  let passed = PassedContents.of(values, effects)
+  var advanced = copy effects
+  var steps: List[ssa.Step] = copy block.steps[..call_index]
+  var behind: List[ssa.Step] = []
+  var defined_behind: Set[ssa.ValueId] = []
+  for step in block.steps[call_index + 1..] {
+    if step is Dead(slot, contents) && escaped.get(slot.index) == Some(false) && !defined_behind.contains(contents.input)
+      && passed.end_before(values, mut advanced, contents) is Some(moved)
+    {
+      mut steps.push(ssa.Step.Dead(slot, contents: moved))
+      continue
+    }
+    for definition in step.definitions() { mut defined_behind.insert(definition) }
+    mut behind.push(copy step)
+  }
+  if steps.length() == call_index { return None }
+  mut steps.push(ssa.Step.Call(
+    callee: copy callee, arguments: copy arguments, results: copy results, pointees: copy pointees, effects: own advanced, site,
+  ))
+  mut steps.append(own behind)
+  Some(ssa.Block(parameters: copy block.parameters, own steps, terminator: copy block.terminator))
+}
+
+fn end_slots_before_calls(function: ssa.Function) -> Option[ssa.Code] {
+  let draft = function.draft()
+  if draft.header.slots.is_empty() { return None }
+  let escaped = find_escaped_slots(draft)
+  var changed = false
+  var blocks: List[ssa.Block] = List.with_capacity(draft.blocks.length())
+  for block in draft.blocks {
+    match end_slots_before_call(draft.values, escaped, block) {
+      Some(advanced) => {
+        changed = true
+        mut blocks.push(own advanced)
+      }
+      None => mut blocks.push(copy block)
+    }
+  }
+  if changed { Some(ssa.Code(values: copy draft.values, own blocks)) } else { None }
+}
+
 type ResolvedReturn(values: List[ssa.ValueId], contents: List[ssa.ValueId])
 
 fn resolve_tail_return(blocks: List[ssa.Block], terminator: ssa.Terminator) -> Option[ResolvedReturn] {
@@ -1943,7 +2013,7 @@ fn resolve_tail_return(blocks: List[ssa.Block], terminator: ssa.Terminator) -> O
       let Some(target) = blocks.get(edge.target.index) else {
         return None
       }
-      if !target.steps.is_empty() || target.parameters.length() != edge.arguments.length() {
+      if target.parameters.length() != edge.arguments.length() {
         return None
       }
       let Return(values, contents) = target.terminator else {
@@ -1952,6 +2022,12 @@ fn resolve_tail_return(blocks: List[ssa.Block], terminator: ssa.Terminator) -> O
       var substitution = ssa.Renaming.empty()
       for parameter, argument in target.parameters.zip(edge.arguments) {
         mut substitution.insert(parameter, argument)
+      }
+      for step in target.steps {
+        let Dead(contents: (input, output), ..) = step else {
+          return None
+        }
+        mut substitution.insert(output, substitution.rename(input))
       }
       Some(ResolvedReturn(
         values: values.map(fn(value) { substitution.rename(value) }),
@@ -2267,7 +2343,7 @@ fn loopify_self_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
     invariant live_contents.block_count() == index
   {
     let block = draft.blocks[index]
-    memory.inherit_contents(mut live_contents, predecessors, block: ssa.BlockId(index)).ok()?
+    memory_walks.inherit_contents(mut live_contents, predecessors, block: ssa.BlockId(index)).ok()?
     for parameter in block.parameters
       invariant live_contents.block_count() == index
     {
@@ -2282,7 +2358,7 @@ fn loopify_self_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
     for step in called.steps
       invariant live_contents.block_count() == index
     {
-      memory.record_live_contents(mut live_contents, draft.values, step)
+      memory_walks.record_live_contents(mut live_contents, draft.values, step)
     }
     if self_calls.get(index) is Some(Some(self_call)) {
       let looped = loop_back(draft, is_used, entry.parameters, local_regions, called, live_contents)
@@ -2290,7 +2366,7 @@ fn loopify_self_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
         invariant live_contents.block_count() == index
       {
         if self_call.dropped.contains(step_index) {
-          memory.record_live_contents(mut live_contents, draft.values, step)
+          memory_walks.record_live_contents(mut live_contents, draft.values, step)
         }
       }
       if own looped is Some(repeated) {
@@ -2326,9 +2402,13 @@ fn loopify_self_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
 internal fn simplify_control_flow(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
   let opened = (own function).open()
   let simplified = (own opened.shell).close(simplify(own opened.code)?)?
-  let repeated = match loopify_self_tail_calls(simplified) {
-    Some(code) => (own simplified).rewrite(ssa.compact(block_order.restore_order(own code)))?
+  let ended = match end_slots_before_calls(simplified) {
+    Some(code) => (own simplified).rewrite(own code)?
     None => own simplified
+  }
+  let repeated = match loopify_self_tail_calls(ended) {
+    Some(code) => (own ended).rewrite(ssa.compact(block_order.restore_order(own code)))?
+    None => own ended
   }
   match recognize_tail_calls(repeated) {
     Some(code) => (own repeated).rewrite(ssa.compact(own code))

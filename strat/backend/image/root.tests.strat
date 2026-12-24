@@ -30,6 +30,7 @@ fn place(
   references: own List[object.Reference],
 ) -> object.Fragment
   requires forall i in 0..references.length() => references[i].offset + references[i].field.width() <= bytes.length()
+  requires section is ZeroedData(_) ==> bytes.is_empty() && references.is_empty()
 {
   object.Fragment(
     symbol, name: copy name, section, alignment: 8, own bytes, own references, lines: None,
@@ -43,7 +44,10 @@ fn refer(offset: UInt64, field: object.Field, target: symbol.Symbol) -> object.R
 }
 
 fn list_fragments(format: Format, version: Option[symbol.LinkName]) -> List[object.Fragment] {
-  let import = symbol.Import(library: None, name: symbol.LinkName("write"), version: copy version)
+  list_importing_fragments(format, symbol.Import(library: None, name: symbol.LinkName("write"), version: copy version))
+}
+
+fn list_importing_fragments(format: Format, import: symbol.Import) -> List[object.Fragment] {
   let near = if format.machine() is Arm64 { object.Field.Arm64PageHigh21 } else { object.Field.Relative32 }
   let targets = [reader_symbol, table_symbol, constant_symbol, counter_symbol, room_symbol]
   let code: List[UInt8] = List.filled(0, count: 24)
@@ -54,7 +58,7 @@ fn list_fragments(format: Format, version: Option[symbol.LinkName]) -> List[obje
     if 4 * index + near.width() <= code.length() { mut references.push(refer(4 * index, near, target)) }
   }
   let slot = object.Reference(
-    offset: 0x18, field: object.Field.Absolute64, target: symbol.Referent.Imported(own import), addend: 0,
+    offset: 0x18, field: object.Field.Absolute64, target: symbol.Referent.Imported(copy import), addend: 0,
   )
   [
     place(main_symbol, "app.main", object.Section.Code, own code, own references),
@@ -65,13 +69,13 @@ fn list_fragments(format: Format, version: Option[symbol.LinkName]) -> List[obje
     ),
     place(constant_symbol, "constant", object.Section.ReadOnlyData, [9, 9], references: []),
     place(counter_symbol, "counter", object.Section.WritableData, [7], references: []),
-    place(room_symbol, "room", object.Section.ZeroedData, List.filled(0, count: room_length), references: []),
+    place(room_symbol, "room", object.Section.ZeroedData(length: room_length), [], references: []),
   ]
 }
 
 type Rendered(file: List[UInt8], linked: linker.Linked)
 
-fn render_fragments(format: Format, fragments: own List[object.Fragment]) -> Rendered
+fn render_fragments(format: Format, fragments: own List[object.Fragment], directories: Map[String, symbol.SearchDirectory]) -> Rendered
   uses Panic, RunForever, Tasks
 {
   var placed = own fragments
@@ -79,15 +83,15 @@ fn render_fragments(format: Format, fragments: own List[object.Fragment]) -> Ren
   if start is Some(fragment) { mut placed.push(copy fragment) }
   let linked = linker.arrange(
     linker.Input(fragments: own placed, entry, distinct: [], files: []), format.machine(),
-    describe_space: fn(imports) { format.describe_space(imports) }, locate: fn(_) { None },
+    describe_space: fn(imports) { format.describe_space(imports, directories) }, locate: fn(_) { None },
   ).ok().expect("the fragments link")
-  Rendered(file: format.render(copy linked, thread_bytes: 48, worker_count: 2), own linked)
+  Rendered(file: format.render(copy linked, directories, thread_bytes: 48, worker_count: 2), own linked)
 }
 
 fn rendered(format: Format) -> Rendered
   uses Panic, RunForever, Tasks
 {
-  render_fragments(format, list_fragments(format, version: None))
+  render_fragments(format, list_fragments(format, version: None), directories: [:])
 }
 
 fn word_at(file: List[UInt8], offset: UInt64) -> UInt64
@@ -225,7 +229,7 @@ test "a file with other contents has another identifier" uses Panic, RunForever,
     let file = rendered(format).file
     var fragments = list_fragments(format, version: None)
     fragments[1] = place(reader_symbol, "app.read", object.Section.Code, [4, 3, 2, 1], references: [])
-    let changed = render_fragments(format, own fragments).file
+    let changed = render_fragments(format, own fragments, directories: [:]).file
     let identifier = if format is MachO { 40 } else { word_at(file, program_headers(file, 4)[0] + 8) + 16 }
     assert file[identifier..identifier + 16] != changed[identifier..identifier + 16]
   }
@@ -290,7 +294,7 @@ test "an ELF file without a versioned import has no version tables" uses Panic, 
 
 test "an ELF file counts the libraries that need versions" uses Panic, RunForever, Tasks {
   let fragments = list_fragments(x86_linux, version: Some(symbol.LinkName("GLIBC_2.3")))
-  assert dynamic_value(render_fragments(x86_linux, own fragments).file, 0x6FFF_FFFF) == 1
+  assert dynamic_value(render_fragments(x86_linux, own fragments, directories: [:]).file, 0x6FFF_FFFF) == 1
 }
 
 test "the hash table of an ELF file counts its symbols and offers none" uses Panic, RunForever, Tasks {
@@ -345,6 +349,43 @@ fn read_symbols(file: List[UInt8], format: Format) -> List[NamedAddress]
     mut symbols.push(NamedAddress(own name, address: word_at(file, entry + 8)))
   }
   own symbols
+}
+
+fn read_run_path(file: List[UInt8], format: Format) -> String
+  uses Panic
+{
+  if format is MachO { return read_name(file, start: find_command(file, 0x8000_001C, skipped: 0) + 12) }
+  read_name(file, start: file_offset(file, dynamic_value(file, 5) + dynamic_value(file, 29)))
+}
+
+test "a program searches the directory of a library that it uses, and no other" uses Panic, RunForever, Tasks {
+  let library = symbol.Library.Named(symbol.LinkName("@rpath/libused.so"))
+  let import = symbol.Import(library: Some(own library), name: symbol.LinkName("work"), version: None)
+  let directories: Map[String, symbol.SearchDirectory] = [
+    "@rpath/libused.so": symbol.SearchDirectory(rank: 1, path: "/opt/used"),
+    "@rpath/libother.so": symbol.SearchDirectory(rank: 0, path: "/opt/other"),
+  ]
+  for format in formats {
+    let file = render_fragments(format, list_importing_fragments(format, import), directories).file
+    assert read_run_path(file, format) == "/opt/used"
+  }
+}
+
+test "the directories of libraries are searched in the order of their flags, each once" {
+  let import = fn(library: String) {
+    symbol.Import(library: Some(symbol.Library.Named(symbol.LinkName("${library}"))), name: symbol.LinkName("work"), version: None)
+  }
+  let directories: Map[String, symbol.SearchDirectory] = [
+    "libone.so": symbol.SearchDirectory(rank: 1, path: "/second"),
+    "libtwo.so": symbol.SearchDirectory(rank: 0, path: "/first"),
+    "libthree.so": symbol.SearchDirectory(rank: 1, path: "/second"),
+  ]
+  let imports = [import("libone.so"), import("libtwo.so"), import("libthree.so")]
+  assert list_search_directories(imports, directories) == ["/first", "/second"]
+}
+
+test "an ELF file without an added library directory has no run path" uses Panic, RunForever, Tasks {
+  assert find_dynamic_value(rendered(x86_linux).file, 29) is None
 }
 
 test "a debugger finds the name and the address of each function" uses Panic, RunForever, Tasks {

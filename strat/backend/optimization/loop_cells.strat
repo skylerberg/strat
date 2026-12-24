@@ -1,0 +1,699 @@
+use backend.optimization.addresses
+use backend.optimization.borrow_costs
+use backend.optimization.dominance
+use backend.optimization.forwarding
+use backend.optimization.loops
+use backend.optimization.promotion
+use backend.optimization.rewriting
+use backend.optimization.slot_cells
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.symbol
+use standard.numbers.integers
+
+let greatest_private_bytes: UInt64 = 4096
+
+type LoopRegion(header: ssa.BlockId, region: ssa.RegionId)
+
+type LoopAccess(block: UInt64, step_index: UInt64, offset: UInt64, type: scalar.Scalar, is_store: Bool)
+
+type Observer(block: UInt64, callee: Option[ssa.Callee], writes: Bool)
+
+type RegionUse(
+  address: Option[addresses.Address],
+  accesses: List[LoopAccess],
+  observers: List[Observer],
+  is_refused: Bool,
+)
+
+fn RegionUse.empty() -> RegionUse {
+  RegionUse(address: None, accesses: [], observers: [], is_refused: false)
+}
+
+fn RegionUse.record_access(mut self, address: addresses.Address, access: LoopAccess) {
+  let has_same_base = match self.address {
+    Some(base) => base.root == address.root
+    None => true
+  }
+  if !has_same_base || !address.indices.is_empty() {
+    self.is_refused = true
+    return
+  }
+  if self.address is None { self.address = Some(copy address) }
+  mut self.accesses.push(access)
+}
+
+fn has_private_root(place: ssa.Place) -> Bool {
+  place.root is ParameterMemory(_) | SlotMemory(_) | Allocated(_)
+}
+
+type RegionTouch = Accessed(region: ssa.RegionId) | Observed(region: ssa.RegionId, writes: Bool) | Ended(region: ssa.RegionId)
+
+fn list_touched(values: List[ssa.Value], step: ssa.Step) -> List[RegionTouch] {
+  let regions_of = fn(listed: List[ssa.ValueId]) { listed.filter_map(fn(contents) { ssa.find_region(values, contents) }) }
+  let observe = fn(read: List[ssa.ValueId], written: List[ssa.Write]) {
+    var touched = regions_of(read).map(fn(region) { RegionTouch.Observed(region, writes: false) })
+    mut touched.append(
+      regions_of(written.map(fn(write) { write.input })).map(fn(region) { RegionTouch.Observed(region, writes: true) }),
+    )
+    own touched
+  }
+  match step {
+    Load(contents, ..) | Store(contents: (input: contents, ..), ..) =>
+      regions_of([contents]).map(fn(region) { RegionTouch.Accessed(region) })
+    Copy(contents, source_contents, ..) => observe([source_contents], [contents])
+    Call(effects, ..) => {
+      var touched = observe(effects.reads, effects.writes)
+      mut touched.append(regions_of(effects.consumes).map(fn(region) { RegionTouch.Ended(region) }))
+      mut touched.append(regions_of(effects.creates).map(fn(region) { RegionTouch.Ended(region) }))
+      own touched
+    }
+    Refine(..) => []
+    Allocate(..)
+    | Free(..)
+    | Adopt(..)
+    | Absent(_)
+    | Discard(_)
+    | Dead(..)
+    | AtomicLoad(..)
+    | AtomicUpdate(..)
+    | AtomicCompareExchange(..) => {
+      var touched = step.input_contents()
+      mut touched.append(step.definitions())
+      regions_of(touched).map(fn(region) { RegionTouch.Ended(region) })
+    }
+  }
+}
+
+fn list_region_uses(
+  function: ssa.Function, refined: Map[ssa.ValueId, addresses.Address], nest: ssa.LoopNest,
+) -> Map[LoopRegion, RegionUse] {
+  let draft = function.draft()
+  let is_eligible = draft.regions.map(fn(region) { region.places.all(has_private_root) })
+  var uses: Map[LoopRegion, RegionUse] = [:]
+  for block_index, block in draft.blocks.enumerate() {
+    let headers = nest.list_headers(ssa.BlockId(block_index))
+    if headers.is_empty() { continue }
+    for step_index, step in block.steps.enumerate() {
+      for touched in list_touched(draft.values, step) {
+        let Accessed(region) | Observed(region, ..) | Ended(region) = touched
+        if is_eligible.get(region.index) != Some(true) { continue }
+        for header in headers {
+          let used = mut uses.get_or_insert(LoopRegion(header, region), default: RegionUse.empty())
+          match touched {
+            Accessed(_) => {
+              let Load(output: value, address, ..) | Store(address, value, ..) = step else { continue }
+              let holds_slot_address = step is Store(..) && function.reaches_slot(value)
+              match ssa.find_scalar_type(draft.values, value) {
+                Some(type) if !holds_slot_address => {
+                  let located = addresses.locate(draft.values, refined, address)
+                  mut used.record_access(
+                    located,
+                    LoopAccess(block: block_index, step_index, offset: located.offset, type, is_store: step is Store(..)),
+                  )
+                }
+                _ => used.is_refused = true
+              }
+            }
+            Observed(writes, ..) => {
+              let callee = if step is Call(callee, ..) { Some(callee) } else { None }
+              mut used.observers.push(Observer(block: block_index, callee, writes))
+            }
+            Ended(_) => used.is_refused = true
+          }
+        }
+      }
+    }
+  }
+  own uses
+}
+
+type PrivateCells(
+  scope: LoopRegion,
+  slot: ssa.SlotId,
+  bytes: UInt64,
+  root: ssa.ValueId,
+  lowest_offset: UInt64,
+  table: slot_cells.CellTable,
+  is_written: List[Bool],
+)
+
+fn PrivateCells.offset_in_region(self, cell: slot_cells.Cell) -> UInt64 {
+  integers.wrapping_add(self.lowest_offset, cell.place.offset)
+}
+
+fn PrivateCells.count_written(self) -> UInt64 {
+  self.is_written.count_where(fn(written) { written })
+}
+
+fn arrange_cells(scope: LoopRegion, used: RegionUse, slot: ssa.SlotId) -> Option[PrivateCells] {
+  let Some(address) = used.address else { return None }
+  var lowest = address.offset.to_signed_bits()
+  for access in used.accesses { lowest = if access.offset.to_signed_bits() < lowest { access.offset.to_signed_bits() } else { lowest } }
+  let lowest_offset = lowest.to_unsigned_bits()
+  var table = slot_cells.CellTable(cells: [], by_slot: [:], vacant_places: greatest_private_bytes)
+  var bytes: UInt64 = 0
+  let sizes: List[UInt64] = [16, 8, 4, 2, 1]
+  for size in sizes {
+    for access in used.accesses {
+      if slot_cells.size_of(access.type) != size { continue }
+      let offset = integers.wrapping_subtract(access.offset, lowest_offset)
+      let end = integers.checked_add(offset, size)?
+      if end > greatest_private_bytes { return None }
+      if end > bytes { bytes = end }
+      let cell = slot_cells.Cell(region: scope.region, place: slot_cells.Place(slot, offset), type: access.type)
+      if mut table.add(cell) is Conflicting { return None }
+    }
+  }
+  if table.cells.any(fn(cell) { table.find_crossing(slot, cell.place.offset) is Some(_) }) { return None }
+  var is_written: List[Bool] = List.filled(false, count: table.cells.length())
+  for access in used.accesses {
+    let place = slot_cells.Place(slot, offset: integers.wrapping_subtract(access.offset, lowest_offset))
+    let accessed = table.find_access(slot_cells.Cell(region: scope.region, place, type: access.type))?
+    if access.is_store && mut is_written.get_mut(accessed.cell.index) is Some(written) { written = true }
+  }
+  Some(PrivateCells(
+    scope,
+    slot,
+    bytes,
+    root: address.root,
+    lowest_offset,
+    own table,
+    own is_written,
+  ))
+}
+
+type LoopExit(source: ssa.BlockId, target: ssa.BlockId)
+
+fn map_loop_exits(blocks: List[ssa.Block], nest: ssa.LoopNest) -> Map[ssa.BlockId, List[LoopExit]] {
+  var exits: Map[ssa.BlockId, List[LoopExit]] = [:]
+  for index, block in blocks.enumerate() {
+    let source = ssa.BlockId(index)
+    let headers = nest.list_headers(source)
+    for edge in block.terminator.edges() {
+      for header in headers {
+        if !loops.is_in_loop(nest, block: edge.target, header) {
+          mut exits.get_or_insert(header, default: []).push(LoopExit(source, target: edge.target))
+        }
+      }
+    }
+  }
+  own exits
+}
+
+fn list_reading_blocks(draft: ssa.Draft, region: ssa.RegionId) -> List[ssa.BlockId] {
+  let names_region = fn(listed: List[ssa.ValueId]) {
+    listed.any(fn(contents) { ssa.find_region(draft.values, contents) == Some(region) })
+  }
+  var reading: List[ssa.BlockId] = []
+  for index, block in draft.blocks.enumerate() {
+    if names_region(block.terminator.input_contents()) || block.steps.any(fn(step) { names_region(step.input_contents()) }) {
+      mut reading.push(ssa.BlockId(index))
+    }
+  }
+  own reading
+}
+
+fn weigh_cells(
+  draft: ssa.Draft,
+  depths: List[UInt64],
+  is_cold: List[Bool],
+  least_work: Map[symbol.Symbol, UInt64],
+  cells: PrivateCells,
+  region_use: RegionUse,
+  live_exits: List[LoopExit],
+) -> Option[borrow_costs.Balance] {
+  let weigh = fn(block: UInt64) {
+    borrow_costs.weigh_block(depth: depths.get(block).unwrap_or(0), is_cold: is_cold.get(block) == Some(true))
+  }
+  let cell_count = cells.table.cells.length()
+  let written_count = cells.count_written()
+  var balance = borrow_costs.Balance(saved: 0, spent: 0)
+  for access in region_use.accesses { mut balance.save(weigh(access.block))? }
+  let depth = depths.get(cells.scope.header.index).unwrap_or(1)
+  let outer_depth = if depth > 0 { depth - 1 } else { 0 }
+  mut balance.spend(cell_count, weight: borrow_costs.weigh_block(outer_depth, is_cold: false))?
+  for exit in live_exits { mut balance.spend(written_count, weight: weigh(exit.target.index))? }
+  for observer in region_use.observers {
+    let transferred = integers.checked_add(written_count, if observer.writes { cell_count } else { 0 })?
+    let work = match observer.callee {
+      Some(callee) => borrow_costs.find_least_work(draft, callee, least_work)
+      None => 0
+    }
+    if integers.checked_multiply(transferred, borrow_costs.greatest_loss)? <= work { continue }
+    mut balance.spend(transferred, weight: weigh(observer.block))?
+  }
+  Some(balance)
+}
+
+type EntrySafety(
+  safety: loops.LoadSafety,
+  overwrites: loops.Overwrites,
+  post_dominators: loops.PostDominators,
+)
+
+fn EntrySafety.is_certain(self, function: ssa.Function, header: ssa.BlockId, access: LoopAccess) -> Bool {
+  let blocks = function.draft().blocks
+  header.index < self.post_dominators.block_count()
+    && access.block < self.post_dominators.block_count()
+    && self.post_dominators.is_guaranteed_to_reach(start: header, goal: ssa.BlockId(access.block))
+    && blocks.get(access.block) is Some(block)
+    && !loops.has_call_before(block, limit_index: access.step_index)
+}
+
+fn EntrySafety.permits(
+  self,
+  function: ssa.Function,
+  cells: PrivateCells,
+  region_use: RegionUse,
+  entering: ssa.ValueId,
+) -> Bool {
+  let (header, region) = cells.scope
+  let Some(base) = region_use.address else { return false }
+  if header.index >= function.dominators().block_count() { return false }
+  let is_reached_through_pointer = function.draft().regions.get(region.index) is Some(described)
+    && described.places.any(fn(place) { place.path.contains(signature.PathStep.Pointee) })
+  if is_reached_through_pointer
+    && !region_use.accesses.any(fn(access) { access.is_store && self.is_certain(function, header, access) })
+  {
+    return false
+  }
+  cells.table.cells.all(fn(cell) {
+    let offset = cells.offset_in_region(cell)
+    let address = addresses.Address(root: base.root, origin: base.origin, indices: [], offset)
+    let access = addresses.Access(own address, type: cell.type)
+    self.safety.is_dereferenceable_at(
+      function.dominators(),
+      self.overwrites,
+      access,
+      contents: entering,
+      region,
+      target: header,
+    ) || region_use.accesses.any(fn(candidate) {
+      candidate.offset == offset
+        && slot_cells.size_of(candidate.type) == slot_cells.size_of(cell.type)
+        && self.is_certain(function, header, candidate)
+    })
+  })
+}
+
+fn find_entering_contents(
+  function: ssa.Function, entrances: loops.Loops, scope: LoopRegion,
+) -> Option[ssa.ValueId] {
+  let draft = function.draft()
+  let parameters = draft.blocks.get(scope.header.index)?.parameters
+  let position = parameters.find_index(fn(parameter) { ssa.find_region(draft.values, parameter) == Some(scope.region) })?
+  Some(loops.find_only_entrance(function, entrances, scope.header, position)?.argument)
+}
+
+type Selection(cells: PrivateCells, live_exits: Set[LoopExit])
+
+fn select_cells(
+  function: ssa.Function,
+  refined: Map[ssa.ValueId, addresses.Address],
+  nest: own ssa.LoopNest,
+  least_work: Map[symbol.Symbol, UInt64],
+) -> List[Selection] {
+  let draft = function.draft()
+  let uses = list_region_uses(function, refined, nest)
+  var scopes: List[LoopRegion] = []
+  for scope, region_use in uses {
+    if !region_use.is_refused && region_use.accesses.any(fn(access) { access.is_store }) { mut scopes.push(scope) }
+  }
+  if scopes.is_empty() { return [] }
+  mut scopes.sort_by_key(fn(scope) { scope.region.index })
+  mut scopes.sort_by_key_stable(fn(scope) { scope.header.index })
+  let exits = map_loop_exits(draft.blocks, nest)
+  let is_cold = borrow_costs.find_cold_blocks(draft)
+  let entry_safety = EntrySafety(
+    safety: loops.find_load_safety(draft, refined),
+    overwrites: loops.find_overwrites(function, refined),
+    post_dominators: loops.find_post_dominators(draft),
+  )
+  let entrances = loops.Loops(own nest, predecessors: ssa.map_predecessors(draft.blocks))
+  var homes = loops.find_homes(draft)
+  var live_blocks: Map[ssa.RegionId, List[Bool]] = [:]
+  var selected: List[Selection] = []
+  var chosen: Set[LoopRegion] = []
+  for scope in scopes {
+    let is_covered = entrances.nest.list_headers(scope.header).any(fn(header) {
+      chosen.contains(LoopRegion(header, region: scope.region))
+    })
+    if is_covered { continue }
+    let Some(region_use) = uses.get(scope) else { continue }
+    let Some(slot_index) = integers.checked_add(draft.header.slots.length(), selected.length()) else { continue }
+    let Some(cells) = arrange_cells(scope, region_use, ssa.SlotId(slot_index)) else { continue }
+    let is_defined_outside = mut homes.find(draft.values, cells.root) is Some(home)
+      && home != scope.header
+      && function.dominators().dominates(home, block: scope.header)
+    if !is_defined_outside { continue }
+    let Some(entering) = find_entering_contents(function, entrances, scope) else { continue }
+    if !live_blocks.contains_key(scope.region) {
+      let reading = list_reading_blocks(draft, scope.region)
+      mut live_blocks.insert(scope.region, dominance.find_blocks_reaching(draft.blocks, reading))
+    }
+    let is_live = live_blocks.get(scope.region).unwrap_or([])
+    let live_exits = exits.get(scope.header).unwrap_or([]).filter(fn(exit) { is_live.get(exit.target.index) == Some(true) })
+    let balance = weigh_cells(
+      draft,
+      entrances.nest.depths(),
+      is_cold,
+      least_work,
+      cells,
+      region_use,
+      live_exits,
+    )
+    let pays = balance is Some(weighed) && weighed.saved > weighed.spent
+    if !pays || !entry_safety.permits(function, cells, region_use, entering) { continue }
+    mut chosen.insert(scope)
+    mut selected.push(Selection(own cells, live_exits: Set.from_elements(own live_exits)))
+  }
+  own selected
+}
+
+type Private(
+  cells: PrivateCells,
+  live_exits: Set[LoopExit],
+  region: ssa.RegionId,
+  contents: ssa.ValueId,
+  region_contents: ssa.ValueId,
+)
+
+type Emitter(values: List[ssa.Value], zeros: Map[scalar.Scalar, ssa.ValueId])
+
+fn Emitter.define_contents(mut self, region: ssa.RegionId) -> ssa.ValueId {
+  rewriting.add_value(mut self.values, ssa.Value.Output(ssa.ValueType.Contents(region)))
+}
+
+fn Emitter.address_in_slot(mut self, place: slot_cells.Place) -> ssa.ValueId {
+  let base = rewriting.add_value(mut self.values, ssa.Value.Computed(ssa.Operation.SlotAddress(place.slot)))
+  rewriting.offset_address(mut self.values, mut self.zeros, base, place.offset)
+}
+
+fn Emitter.load_cells(mut self, steps: mut List[ssa.Step], private: Private) {
+  for cell in private.cells.table.cells {
+    let value = rewriting.add_value(mut self.values, ssa.Value.Output(ssa.ValueType.Scalar(cell.type)))
+    let source = rewriting.offset_address(
+      mut self.values, mut self.zeros, base: private.cells.root, offset: private.cells.offset_in_region(cell),
+    )
+    let target = mut self.address_in_slot(cell.place)
+    let output = mut self.define_contents(private.region)
+    mut steps.push(ssa.Step.Load(output: value, address: source, contents: private.region_contents))
+    mut steps.push(ssa.Step.Store(address: target, value, contents: ssa.Write(input: private.contents, output)))
+  }
+}
+
+fn Emitter.store_written_cells(mut self, steps: mut List[ssa.Step], private: Private) {
+  for index, cell in private.cells.table.cells.enumerate() {
+    if private.cells.is_written.get(index) != Some(true) { continue }
+    let value = rewriting.add_value(mut self.values, ssa.Value.Output(ssa.ValueType.Scalar(cell.type)))
+    let source = mut self.address_in_slot(cell.place)
+    let target = rewriting.offset_address(
+      mut self.values, mut self.zeros, base: private.cells.root, offset: private.cells.offset_in_region(cell),
+    )
+    let output = mut self.define_contents(private.cells.scope.region)
+    mut steps.push(ssa.Step.Load(output: value, address: source, contents: private.contents))
+    mut steps.push(
+      ssa.Step.Store(address: target, value, contents: ssa.Write(input: private.region_contents, output)),
+    )
+  }
+}
+
+fn Emitter.redirect_access(
+  mut self, refined: Map[ssa.ValueId, addresses.Address], private: Private, step: ssa.Step,
+) -> ssa.Step {
+  let Load(address, ..) | Store(address, ..) = step else { return copy step }
+  let located = addresses.locate(self.values, refined, address)
+  let offset = integers.wrapping_subtract(located.offset, private.cells.lowest_offset)
+  let slot = private.cells.slot
+  let private_address = mut self.address_in_slot(slot_cells.Place(slot, offset))
+  match step {
+    Store(value, ..) => {
+      let output = mut self.define_contents(private.region)
+      ssa.Step.Store(address: private_address, value, contents: ssa.Write(input: private.contents, output))
+    }
+    Load(output, ..) => ssa.Step.Load(output, address: private_address, contents: private.contents)
+    _ => copy step
+  }
+}
+
+fn Emitter.rewrite_step(
+  mut self,
+  steps: mut List[ssa.Step],
+  refined: Map[ssa.ValueId, addresses.Address],
+  enclosing: List[Private],
+  step: ssa.Step,
+) {
+  var reloaded: List[Private] = []
+  for touched in list_touched(self.values, step) {
+    let Accessed(region) | Observed(region, ..) | Ended(region) = touched
+    let Some(private) = enclosing.find(fn(candidate) { candidate.cells.scope.region == region }) else { continue }
+    match touched {
+      Accessed(_) => {
+        mut steps.push(mut self.redirect_access(refined, private, step))
+        return
+      }
+      Observed(writes, ..) => {
+        mut self.store_written_cells(mut steps, private)
+        if writes { mut reloaded.push(copy private) }
+      }
+      Ended(_) => {}
+    }
+  }
+  mut steps.push(copy step)
+  for private in reloaded { mut self.load_cells(mut steps, private) }
+}
+
+fn Emitter.build_edge_steps(
+  mut self, privates: List[Private], nest: ssa.LoopNest, source: ssa.BlockId, target: ssa.BlockId,
+) -> List[ssa.Step] {
+  var steps: List[ssa.Step] = []
+  for private in privates {
+    if private.live_exits.contains(LoopExit(source, target)) { mut self.store_written_cells(mut steps, private) }
+  }
+  for private in privates {
+    let header = private.cells.scope.header
+    if target == header && !loops.is_in_loop(nest, block: source, header) { mut self.load_cells(mut steps, private) }
+  }
+  own steps
+}
+
+type SplitEdge(source: ssa.BlockId, target: ssa.BlockId)
+
+type SplitEdges(blocks: List[ssa.Block], positions: Map[SplitEdge, UInt64])
+
+fn Emitter.split_edges(
+  mut self, blocks: List[ssa.Block], privates: List[Private], nest: ssa.LoopNest,
+) -> SplitEdges {
+  var split = SplitEdges(blocks: [], positions: [:])
+  for index, block in blocks.enumerate() {
+    let source = ssa.BlockId(index)
+    for edge in block.terminator.edges() {
+      let crossed = SplitEdge(source, target: edge.target)
+      if split.positions.contains_key(crossed) { continue }
+      let steps = mut self.build_edge_steps(privates, nest, source, edge.target)
+      let Some((parameters: entered, ..)) = blocks.get(edge.target.index) else { continue }
+      if steps.is_empty() { continue }
+      let parameters = entered.filter_map(fn(parameter) { copy self.values.get(parameter.index) })
+      var passed: List[ssa.ValueId] = []
+      for parameter in own parameters { mut passed.push(rewriting.add_value(mut self.values, own parameter)) }
+      mut split.positions.insert(crossed, split.blocks.length())
+      mut split.blocks.push(ssa.Block(
+        parameters: copy passed,
+        own steps,
+        terminator: ssa.Terminator.Jump(ssa.Edge(target: edge.target, arguments: own passed)),
+      ))
+    }
+  }
+  own split
+}
+
+type PlacedBlock = Original(index: UInt64) | Split(position: UInt64)
+
+fn order_blocks(count: UInt64, split: SplitEdges) -> List[PlacedBlock] {
+  var before: List[List[UInt64]] = List.filled([], count)
+  var after: List[List[UInt64]] = List.filled([], count)
+  for crossed, position in split.positions {
+    let (source, target) = crossed
+    if source.index < target.index {
+      if mut before.get_mut(target.index) is Some(listed) { mut listed.push(position) }
+    } else if mut after.get_mut(source.index) is Some(listed) {
+      mut listed.push(position)
+    }
+  }
+  var order: List[PlacedBlock] = []
+  for index in 0..count {
+    mut order.append(before.get(index).unwrap_or([]).sorted().map(fn(position) { PlacedBlock.Split(position) }))
+    mut order.push(PlacedBlock.Original(index))
+    mut order.append(after.get(index).unwrap_or([]).sorted().map(fn(position) { PlacedBlock.Split(position) }))
+  }
+  own order
+}
+
+fn place_split_edges(blocks: List[ssa.Block], split: SplitEdges) -> List[ssa.Block] {
+  let order = order_blocks(blocks.length(), split)
+  var identifiers: Map[PlacedBlock, ssa.BlockId] = Map.with_capacity(order.length())
+  for index, placed in order.enumerate() { mut identifiers.insert(placed, ssa.BlockId(index)) }
+  order.filter_map(fn(placed) {
+    let block = match placed {
+      Original(index) => blocks.get(index)?
+      Split(position) => split.blocks.get(position)?
+    }
+    let terminator = ssa.map_edges(block.terminator, change: fn(edge) {
+      let crossed = if placed is Original(index) {
+        split.positions.get(SplitEdge(source: ssa.BlockId(index), target: edge.target))
+      } else {
+        None
+      }
+      let destination = match crossed {
+        Some(position) => PlacedBlock.Split(position)
+        None => PlacedBlock.Original(edge.target.index)
+      }
+      ssa.Edge(target: identifiers.get(destination).unwrap_or(edge.target), arguments: copy edge.arguments)
+    })
+    Some(ssa.Block(parameters: copy block.parameters, steps: copy block.steps, own terminator))
+  })
+}
+
+fn list_changed_blocks(
+  values: List[ssa.Value], blocks: List[ssa.Block], original_count: UInt64, region: ssa.RegionId,
+) -> dominance.VariableBlocks {
+  var variable = dominance.VariableBlocks(definitions: [], exposed_reads: [])
+  for index, block in blocks.enumerate() {
+    mut variable.exposed_reads.push(ssa.BlockId(index))
+    let changes = block.steps.any(fn(step) {
+      step.definitions().any(fn(definition) {
+        definition.index >= original_count && ssa.find_region(values, definition) == Some(region)
+      })
+    })
+    if changes { mut variable.define(ssa.BlockId(index)) }
+  }
+  own variable
+}
+
+fn thread_contents(
+  values: mut List[ssa.Value], blocks: List[ssa.Block], original_count: UInt64, regions: List[ssa.RegionId],
+) -> Result[List[ssa.Block], ssa.Violation] {
+  let dominators = ssa.find_dominators(blocks)?
+  let variables = regions.map(fn(region) { list_changed_blocks(values, blocks, original_count, region) })
+  let placed = dominance.place_parameters(dominators, blocks, variables)
+  var added: List[List[ssa.ValueId]] = []
+  for index, block in blocks.enumerate() {
+    var parameters: List[ssa.ValueId] = []
+    for variable in placed.get(index).unwrap_or([]) {
+      let Some(region) = regions.get(variable) else { continue }
+      if block.parameters.any(fn(parameter) { ssa.find_region(values, parameter) == Some(region) }) { continue }
+      mut parameters.push(rewriting.add_value(mut values, ssa.Value.Parameter(ssa.ValueType.Contents(region))))
+    }
+    mut added.push(own parameters)
+  }
+  var variable_of: Map[ssa.RegionId, UInt64] = [:]
+  for variable, region in regions.enumerate() { mut variable_of.insert(region, variable) }
+  let find_variable = fn(value: ssa.ValueId) {
+    ssa.find_region(values, value).and_then(fn(region) { variable_of.get(region) })
+  }
+  var held = ssa.BlockStates.create(regions.length())
+  var threaded: List[ssa.Block] = List.with_capacity(blocks.length())
+  for index, block in blocks.enumerate()
+    invariant held.block_count() == visited.length()
+  {
+    if index > 0 { mut held.revisit(dominators.immediate_dominator(ssa.BlockId(index)).index) }
+    var parameters = copy block.parameters
+    mut parameters.append_items(added.get(index).unwrap_or([]))
+    for parameter in parameters
+      invariant held.block_count() == index
+    {
+      if find_variable(parameter) is Some(variable) { mut held.set(variable, Some(parameter)) }
+    }
+    var steps = copy block.steps
+    for step in mut steps
+      invariant held.block_count() == index
+    {
+      let rename = fn(value: ssa.ValueId) {
+        find_variable(value).and_then(fn(variable) { held.get(variable) }).unwrap_or(value)
+      }
+      ssa.rename_step(mut step, rename_use: rename, rename_definition: fn(value) { value })
+      for definition in step.definitions()
+        invariant held.block_count() == index
+      {
+        if find_variable(definition) is Some(variable) { mut held.set(variable, Some(definition)) }
+      }
+    }
+    let rename = fn(value: ssa.ValueId) {
+      find_variable(value).and_then(fn(variable) { held.get(variable) }).unwrap_or(value)
+    }
+    var renamed = copy block.terminator
+    ssa.rename_terminator(mut renamed, rename)
+    let terminator = ssa.map_edges(renamed, change: fn(edge) {
+      var arguments = copy edge.arguments
+      mut arguments.append(added.get(edge.target.index).unwrap_or([]).map(rename))
+      ssa.Edge(target: edge.target, own arguments)
+    })
+    mut threaded.push(ssa.Block(own parameters, own steps, own terminator))
+    mut held.leave()
+  }
+  Ok(own threaded)
+}
+
+fn move_into_slots(
+  function: ssa.Function,
+  refined: Map[ssa.ValueId, addresses.Address],
+  nest: ssa.LoopNest,
+  selected: own List[Selection],
+) -> Result[ssa.Function, ssa.Violation] {
+  let draft = function.draft()
+  var header = copy draft.header
+  var regions = copy draft.regions
+  let original_count = draft.values.length()
+  var emitter = Emitter(values: copy draft.values, zeros: [:])
+  var privates: List[Private] = []
+  var threaded_regions: List[ssa.RegionId] = []
+  for selection in own selected {
+    let (cells, live_exits) = own selection
+    mut header.slots.push(ssa.Slot(bytes: cells.bytes, alignment: 16))
+    let region = ssa.RegionId(regions.length())
+    mut regions.push(ssa.Region(places: [
+      ssa.Place(root: ssa.RegionRoot.SlotMemory(cells.slot), path: [], extent: signature.Extent.Exact),
+    ]))
+    let contents = mut emitter.define_contents(region)
+    let region_contents = mut emitter.define_contents(cells.scope.region)
+    mut threaded_regions.push(region)
+    if !threaded_regions.contains(cells.scope.region) { mut threaded_regions.push(cells.scope.region) }
+    mut privates.push(Private(own cells, own live_exits, region, contents, region_contents))
+  }
+  var blocks: List[ssa.Block] = List.with_capacity(draft.blocks.length())
+  for index, block in draft.blocks.enumerate() {
+    let enclosing = privates.filter(fn(private) {
+      loops.is_in_loop(nest, block: ssa.BlockId(index), header: private.cells.scope.header)
+    })
+    var steps: List[ssa.Step] = []
+    if index == 0 { for private in privates { mut steps.push(ssa.Step.Absent(contents: private.contents)) } }
+    for step in block.steps {
+      if enclosing.is_empty() {
+        mut steps.push(copy step)
+      } else {
+        mut emitter.rewrite_step(mut steps, refined, enclosing, step)
+      }
+    }
+    mut blocks.push(ssa.Block(parameters: copy block.parameters, own steps, terminator: copy block.terminator))
+  }
+  let split = mut emitter.split_edges(blocks, privates, nest)
+  let arranged = place_split_edges(blocks, split)
+  let threaded = thread_contents(mut emitter.values, arranged, original_count, threaded_regions)?
+  let moved = ssa.Draft(own header, own regions, values: own emitter.values, blocks: own threaded)
+  ssa.check((own moved).compact())
+}
+
+internal fn keep_loop_cells(
+  function: own ssa.Function, least_work: Map[symbol.Symbol, UInt64],
+) -> Result[ssa.Function, ssa.Violation] {
+  let draft = function.draft()
+  if !loops.has_back_edge(draft.blocks) { return Ok(own function) }
+  let refined = addresses.locate_refinements(draft)
+  let nest = function.find_loops()
+  let selected = select_cells(function, refined, copy nest, least_work)
+  if selected.is_empty() { return Ok(own function) }
+  let moved = move_into_slots(function, refined, nest, own selected)?
+  forwarding.forward_loads(promotion.promote_slots(own moved, least_work)?)
+}
