@@ -505,11 +505,6 @@ public fn Body.callees(self) -> List[symbol.Symbol] {
 public fn Body.references(self) -> List[symbol.Symbol] {
   var references: List[symbol.Symbol] = []
   var seen: Set[symbol.Symbol] = []
-  for index in 0..self.names.header.functions.length() {
-    if self.names.header.functions.at(index) is Defined(symbol, ..) && mut seen.insert_new(symbol) {
-      mut references.push(symbol)
-    }
-  }
   for value in self.values {
     if value is Computed(SymbolAddress(referent, ..))
       && referent.index < self.names.header.referents.length()
@@ -522,6 +517,21 @@ public fn Body.references(self) -> List[symbol.Symbol] {
   own references
 }
 
+public fn Body.list_called(self) -> List[symbol.Symbol] {
+  var called: List[symbol.Symbol] = []
+  for block in self.blocks {
+    for step in block.steps {
+      if step is Call(callee: Declared(function), ..)
+        && function.index < self.names.header.functions.length()
+        && self.names.header.functions.at(function.index) is Defined(symbol, ..)
+      {
+        mut called.push(symbol)
+      }
+    }
+  }
+  own called
+}
+
 fn is_slot_location(places: collections.Interner[ssa.Place], location: Location) -> Bool
   requires location.is_named(places.length())
 {
@@ -531,11 +541,13 @@ fn is_slot_location(places: collections.Interner[ssa.Place], location: Location)
   }
 }
 
+public let call_cost: UInt64 = 4
+
 fn step_inline_cost(places: collections.Interner[ssa.Place], step: Step) -> UInt64
   requires step_names_places(step, places.length())
 {
   match step {
-    Call(..) => 4
+    Call(..) => call_cost
     Allocate(..) | Free(..) | Copy(..) | AccessAtomically(..) => 2
     Load(source, ..) => if is_slot_location(places, source.location) { 0 } else { 1 }
     Store(target, ..) => if is_slot_location(places, target.location) { 0 } else { 1 }
@@ -598,7 +610,7 @@ fn is_slot_contents(draft: ssa.Draft, value: ssa.ValueId) -> Bool {
 
 fn draft_step_inline_cost(draft: ssa.Draft, step: ssa.Step) -> UInt64 {
   match step {
-    Call(..) => 4
+    Call(..) => call_cost
     Allocate(..) | Free(..) | Copy(..) | AtomicLoad(..) | AtomicUpdate(..) | AtomicCompareExchange(..) => 2
     Load(contents, ..) => if is_slot_contents(draft, contents) { 0 } else { 1 }
     Store(contents, ..) => if is_slot_contents(draft, contents.output) { 0 } else { 1 }
@@ -616,7 +628,7 @@ fn draft_value_inline_cost(value: ssa.Value) -> UInt64 {
 fn draft_terminator_inline_cost(terminator: ssa.Terminator) -> UInt64 {
   match terminator {
     Branch(..) | Switch(..) => 1
-    TailCall(..) => 4
+    TailCall(..) => call_cost
     Jump(_) | Return(..) | Unreachable(_) => 0
   }
 }
@@ -653,20 +665,6 @@ public fn draft_frame_bytes(draft: ssa.Draft) -> Option[UInt64] {
     }
   }
   Some(total)
-}
-
-public fn draft_has_calls(draft: ssa.Draft) -> Bool {
-  for block in draft.blocks {
-    for step in block.steps {
-      if step is Call(..) {
-        return true
-      }
-    }
-    if block.terminator is TailCall(..) {
-      return true
-    }
-  }
-  false
 }
 
 public fn draft_calls_symbol(draft: ssa.Draft, target: symbol.Symbol) -> Bool {
@@ -3908,44 +3906,7 @@ type Plan(blocks: List[PlannedBlock], written: List[ssa.BlockId], total_blocks: 
   invariant forall i in 1..written.length() => 1 <= written[i].index && written[i].index < total_blocks
   invariant forall i in 0..blocks.length() => ending_targets_blocks(blocks[i].ending, blocks.length())
 
-public type CallHotness = Cold | Normal | Loop
-
-public type CallSite(
-  constant_arguments: UInt64,
-  slot_address_arguments: UInt64,
-  hotness: CallHotness,
-)
-
-fn is_constant_value(values: List[Value], value: ssa.ValueId) -> Bool {
-  values.get(value.index) is Some(Computed(Constant(..)))
-}
-
-fn is_slot_address(values: List[Value], value: ssa.ValueId) -> Bool
-  decreases value.index
-{
-  match values.get(value.index) {
-    Some(Computed(SlotAddress(_))) => true
-    Some(Computed(ElementAddress(base, ..))) => base.index < value.index && is_slot_address(values, base)
-    _ => false
-  }
-}
-
-fn summarize_call_site(values: List[Value], arguments: List[Argument], hotness: CallHotness) -> CallSite {
-  var constant_arguments: UInt64 = 0
-  var slot_address_arguments: UInt64 = 0
-  for argument in arguments
-    invariant constant_arguments <= visited.length()
-    invariant slot_address_arguments <= visited.length()
-  {
-    let value = argument.value()
-    if is_constant_value(values, value) {
-      constant_arguments += 1
-    } else if is_slot_address(values, value) {
-      slot_address_arguments += 1
-    }
-  }
-  CallSite(constant_arguments, slot_address_arguments, hotness)
-}
+public type Hotness = Cold | Normal | Loop
 
 fn list_ending_targets(ending: Ending) -> List[UInt64] {
   match ending {
@@ -3963,55 +3924,29 @@ fn list_ending_targets(ending: Ending) -> List[UInt64] {
   }
 }
 
-fn compute_block_hotness(blocks: List[Block]) -> List[CallHotness]
+fn has_cold_call(names: Names, steps: List[Step]) -> Bool {
+  steps.any(fn(step) {
+    step is Call(callee, ..) && names.header.knows(callee) && names.header.signature(callee).convention() is Cold
+  })
+}
+
+fn classify_blocks(names: Names, blocks: List[Block]) -> List[Hotness]
   ensures result.length() == blocks.length()
 {
   let count = blocks.length()
-  var is_cold: List[Bool] = List.filled(false, count)
-  var is_loop: List[Bool] = List.filled(false, count)
-  for index in 0..count
-    invariant is_cold.length() == count
+  let successors: List[List[UInt64]] = blocks.map(fn(block) { list_ending_targets(block.ending) })
+  let loops = ssa.find_loop_nest(successors)
+  var hotness: List[Hotness] = loops.depths().map(fn(depth) { if depth > 0 { Hotness.Loop } else { Hotness.Normal } })
+  for processed in 0..count
+    invariant hotness.length() == count
   {
-    if blocks[index].ending is Unreachable {
-      is_cold[index] = true
+    let index = count - 1 - processed
+    let targets = successors[index]
+    let only_reaches_cold = !targets.is_empty()
+      && targets.all(fn(target) { target > index && hotness.get(target) is Some(Cold) })
+    if blocks[index].ending is Unreachable || only_reaches_cold || has_cold_call(names, blocks[index].steps) {
+      hotness[index] = Hotness.Cold
     }
-  }
-  var reverse_index = count
-  while reverse_index > 0
-    invariant reverse_index <= count
-    invariant is_cold.length() == count
-    invariant is_loop.length() == count
-    decreases reverse_index
-  {
-    reverse_index -= 1
-    let targets = list_ending_targets(blocks[reverse_index].ending)
-    if !targets.is_empty() && targets.all(fn(target) { target > reverse_index && target < count && is_cold[target] }) {
-      is_cold[reverse_index] = true
-    }
-    for target in targets
-      invariant is_loop.length() == count
-    {
-      if target <= reverse_index && target < count {
-        for member in target..reverse_index + 1
-          invariant is_loop.length() == count
-        {
-          is_loop[member] = true
-        }
-      }
-    }
-  }
-  var hotness: List[CallHotness] = List.with_capacity(count)
-  for index in 0..count
-    invariant hotness.length() == index
-  {
-    let rank = if is_cold[index] {
-      CallHotness.Cold
-    } else if is_loop[index] {
-      CallHotness.Loop
-    } else {
-      CallHotness.Normal
-    }
-    mut hotness.push(rank)
   }
   own hotness
 }
@@ -4020,9 +3955,9 @@ fn plan_step(
   names: Names,
   values: List[Value],
   step: own Step,
-  hotness: CallHotness,
+  hotness: Hotness,
   candidates: Map[symbol.Symbol, view Body],
-  accepts: (fn(Body, CallSite) -> Bool uses generic Granted modifies captures),
+  accepts: (fn(Body, Hotness) -> Bool uses generic Granted modifies captures),
   offset: mut UInt64,
   total: mut UInt64,
 ) -> PlannedStep
@@ -4039,8 +3974,7 @@ fn plan_step(
   let Call(arguments, ..) = step else {
     return PlannedStep.Retained(own step)
   }
-  let call_site = summarize_call_site(values, arguments, hotness)
-  if !accepts(callee, call_site) {
+  if !accepts(callee, hotness) {
     return PlannedStep.Retained(own step)
   }
   let Some(grown) = integers.checked_add(total, callee.blocks.length()) else {
@@ -4061,9 +3995,9 @@ fn plan_block(
   names: Names,
   values: List[Value],
   block: own Block,
-  hotness: CallHotness,
+  hotness: Hotness,
   candidates: Map[symbol.Symbol, view Body],
-  accepts: (fn(Body, CallSite) -> Bool uses generic Granted modifies captures),
+  accepts: (fn(Body, Hotness) -> Bool uses generic Granted modifies captures),
   offset: mut UInt64,
   total: mut UInt64,
 ) -> PlannedBlock
@@ -4108,7 +4042,7 @@ fn plan_blocks(
   values: List[Value],
   blocks: own List[Block],
   candidates: Map[symbol.Symbol, view Body],
-  accepts: (fn(Body, CallSite) -> Bool uses generic Granted modifies captures),
+  accepts: (fn(Body, Hotness) -> Bool uses generic Granted modifies captures),
 ) -> Plan
   views candidates
   uses generic Granted
@@ -4119,7 +4053,7 @@ fn plan_blocks(
   ensures forall i in 0..result.blocks.length() => block_is_planned_in(names, result.blocks[i], result.total_blocks)
 {
   let count = blocks.length()
-  let hotness = compute_block_hotness(blocks)
+  let hotness = classify_blocks(names, blocks)
   var total = count
   var extra: UInt64 = 0
   var written: List[ssa.BlockId] = List.with_capacity(count)
@@ -4379,7 +4313,7 @@ fn Splicer.splice_block(mut self, block: own PlannedBlock)
 public fn inline(
   body: own Body,
   candidates: Map[symbol.Symbol, view Body],
-  accepts: (fn(Body, CallSite) -> Bool uses generic Granted modifies captures),
+  accepts: (fn(Body, Hotness) -> Bool uses generic Granted modifies captures),
 ) -> Body
   uses generic Granted
 {
