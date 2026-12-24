@@ -2,11 +2,12 @@ use backend.meaning
 use backend.object
 use backend.registers
 use backend.selection.calls
+use backend.selection.constants as constants_module
 use backend.selection.control_flow
+use backend.selection.frame_layout
 use backend.selection.tail_frees
 use backend.ssa
 use backend.ssa.frame_size
-use backend.ssa.function_lowering
 use backend.ssa.lowered_forms
 use backend.stack_slots.placed_functions
 use backend.symbol
@@ -207,20 +208,25 @@ fn select_values(
 let fewest_table_cases: UInt64 = 5
 
 fn select_with_clobbers(
-  function: view function_lowering.LoweredFunction,
+  placed: view placed_functions.PlacedFunction,
   level: x86_64_level.Level,
   callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> Result[stack_frame.Selection, frame_size.FrameTooLarge]
   uses Panic
 {
+  let function = placed.function()
   let blocks = function.blocks()
   let described = function.header().function.signature
-  let definitions = value_definitions.define(function)
   let homes = function.find_homes()
   let flow = control_flow.lower(function, fewest_table_cases)
   let convention = conventions.convention_of(described)
   let layout = convention.lay_out(described)?
   let layouts = calls.lay_out_calls(function.header(), convention_of: fn(called) { copy conventions.convention_of(called) })?
+  let outgoing_bytes = calls.measure_outgoing(
+    function, layout, layouts, convention_of: fn(called) { copy conventions.convention_of(called) },
+  )
+  let slots = frame_layout.place_slots(placed.placement(), outgoing_bytes)?
+  let definitions = value_definitions.define(function, slots.offsets)
   var uses = demands.Uses.over(definitions)
   var code = block_drafts.SelectedCode.empty()
   var positions: Map[control_flow.Position, registers.VirtualRegister] = [:]
@@ -264,17 +270,26 @@ fn select_with_clobbers(
   }
   select_values(definitions, mut uses, mut code, level, homes)
   let received = call_selection.receive_parameters(definitions, mut uses, layout, blocks[0].parameters)
+  let regions = function.profile().regions()
   let drafts = block_drafts.arrange_blocks(
-    definitions, mut uses, own code, blocks, flow, own received, own endings,
+    definitions, mut uses, own code, blocks, flow, own received, own endings, regions.regions.length(),
   )
   var code_blocks: List[machine.CodeBlock] = []
   var operands: List[registers.Block] = []
-  var constants = block_drafts.Constants.none(uses.supply.classes.length())
+  var constants: constants_module.Constants[machine.Rematerializable] =
+    constants_module.Constants.none(uses.supply.classes.length())
   for (code: block, operands: described, constants: defined, ..) in own drafts
-    invariant code_blocks.length() == operands.length()
+    invariant code_blocks.length() == operands.length() && constants.homes.length() == uses.supply.classes.length()
+    invariant forall i in 0..operands.length() => stack_frame.describes(operands[i], code_blocks[i])
+    invariant forall i in 0..operands.length() => operands[i].region.index < regions.regions.length()
   {
-    for constant in own defined {
-      mut constants.define(own constant, block: operands.length())
+    for constant in own defined
+      invariant constants.homes.length() == uses.supply.classes.length()
+    {
+      let exposes_stack = constant.value.stack is Exposed
+      if mut constants.define(own constant, block: operands.length(), exposes_stack) is Err(redefinition) {
+        Panic.crash("instruction selection for x86-64: ${redefinition.describe()}")
+      }
     }
     mut code_blocks.push(own block)
     mut operands.push(own described)
@@ -287,21 +302,21 @@ fn select_with_clobbers(
         own operands,
         callee_saved: convention.saved_registers(layout),
         needs: code_blocks.map(stack_frame.describe_need),
-        regions: copy function.profile().regions(),
+        regions: copy regions,
       ),
       blocks: own code_blocks,
       constants: own constants.values,
-      outgoing_bytes: uses.outgoing_bytes,
+      slots_end: slots.end,
     ),
   )
 }
 
 fn select(
-  function: view function_lowering.LoweredFunction, level: x86_64_level.Level,
+  placed: view placed_functions.PlacedFunction, level: x86_64_level.Level,
 ) -> Result[stack_frame.Selection, frame_size.FrameTooLarge]
   uses Panic
 {
-  select_with_clobbers(function, level, callee_clobbers: [:])
+  select_with_clobbers(placed, level, callee_clobbers: [:])
 }
 
 fn select_step(
@@ -336,7 +351,7 @@ fn select_value(
   value: ssa.ValueId,
   operation: ssa.Operation,
 )
-  requires value_definitions.names_referent(definitions.header, operation)
+  requires definitions.names_objects(operation)
   requires demands.is_selecting(definitions, uses, selected)
   requires definitions.knows(value) && !(operation is Constant(type: Vector(..), ..))
   requires ssa.operation_refers_below(operation, count: definitions.values.length())
@@ -416,25 +431,24 @@ public fn generate_with_clobbers(
 ) -> Result[object.Generated, frame_size.FrameTooLarge]
   uses Panic
 {
-  let selection = select_with_clobbers(placed.function(), level, callee_clobbers)?
+  let selection = select_with_clobbers(placed, level, callee_clobbers)?
   let allocation = match registers.allocate(selection.problem) {
     Ok(allocation) => own allocation
     Err(refusal) => Panic.crash("${name} has no register allocation: ${refusal.describe()}")
   }
-  let proposal = allocation.accepted()
-  let frame = stack_frame.arrange_frame(selection, placed.placement(), proposal)?
+  let frame = stack_frame.arrange_frame(selection.slots_end, allocation)?
   let assembled = assembly.assemble(
     placed.function().symbol(),
     name,
     selection,
+    allocation,
     frame,
-    proposal,
     options: encoding.Options(use_vex: level.has_three_operand_floats(), has_fixed_addresses: true),
   )
-  let Some(generated) = own assembled else {
-    Panic.crash("the emission of x86-64 code has no encoding for ${name}")
+  match own assembled {
+    Ok(generated) => Ok(own generated)
+    Err(failure) => Panic.crash("${name} has no machine code: ${failure.describe()}")
   }
-  Ok(own generated)
 }
 
 public fn generate(
@@ -449,8 +463,8 @@ public fn generate_machine_routine(routine: symbol.AssembledRoutine) -> object.F
   uses Panic
 {
   let assembled = routines.assemble_routine(routine)
-  let Some(fragment) = own assembled else {
-    Panic.crash("the emission of x86-64 code has no encoding for ${routines.routine_name(routine)}")
+  match own assembled {
+    Ok(fragment) => own fragment
+    Err(refusal) => Panic.crash("${routines.routine_name(routine)} has no machine code: ${refusal.describe()}")
   }
-  fragment
 }
