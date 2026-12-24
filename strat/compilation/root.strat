@@ -131,22 +131,19 @@ fn decode_rows[Decoded: Storable](
 fn decode_executable(row: database.StageBlob) -> Result[core.Definition, kv.Error]
   uses Panic, RunForever
 {
-  Ok(erasure.erase_generic_proofs(workspace.decode_definition(row.definition_id, row.blob)?))
+  Ok(erasure.erase_proofs(workspace.decode_definition(row.definition_id, row.blob)?))
 }
 
-fn load_closure_definitions(
-  store: mut database.Store,
-  definitions: mut core.Program,
-  roots: List[identity.DefinitionId],
-  worker_count: UInt64,
-) -> Result[List[identity.DefinitionId], kv.Error]
+fn load_executable_program(
+  store: mut database.Store, definitions: List[identity.StableKey], worker_count: UInt64,
+) -> Result[core.Program, kv.Error]
   uses Panic, RunForever, Tasks
 {
-  let required = list_required(mut store, roots, compiled: [])?
-  let rows = workspace.read_required(mut store, mut definitions, required)?
+  var program = core.Program.empty()
+  let rows = workspace.read_required(mut store, mut program, definitions)?
   let decoded = decode_rows(rows, worker_count, decode_executable)?
-  for definition in own decoded { mut definitions.insert(own definition) }
-  Ok(list_loaded(definitions, required))
+  for definition in own decoded { mut program.insert(own definition) }
+  Ok(own program)
 }
 
 fn load_closure_sources(
@@ -168,7 +165,9 @@ fn load_closure_sources(
 }
 
 public type RunInputs(
-  definitions: List[identity.DefinitionId],
+  definitions: core.Program,
+  evaluations: Evaluations,
+  reached: List[identity.DefinitionId],
   roots: List[specialization.Instance],
   recorded_ownership: Map[identity.DefinitionId, List[UInt8]],
 )
@@ -203,10 +202,8 @@ fn load_recorded_ownership(
 }
 
 public fn load_run_inputs(
-  core_definitions: mut core.Program,
-  file_table: mut locations.SourceMap,
-  evaluations: mut Evaluations,
   store: mut database.Store,
+  file_table: mut locations.SourceMap,
   started: entries.Entries,
   worker_count: UInt64,
 ) -> Result[RunInputs, kv.Error]
@@ -214,13 +211,16 @@ public fn load_run_inputs(
 {
   var seeds = mut store.declared_ids(program_roots.list_standard_definitions(started))?
   mut seeds.append(started.list_definitions())
-  let definitions = load_closure_definitions(mut store, mut core_definitions, seeds, worker_count)?
-  mut evaluations.load_constants(mut store, core_definitions, fresh: [])?
-  evaluation_pass.evaluate_constants(core_definitions, definitions, mut evaluations)
-  load_closure_sources(mut store, mut file_table, core_definitions, definitions, worker_count)?
-  let recorded_ownership = load_recorded_ownership(mut store, core_definitions, definitions)?
-  let roots = program_roots.list_run_roots(core_definitions, started)
-  Ok(RunInputs(own definitions, own roots, own recorded_ownership))
+  let required = list_required(mut store, seeds, compiled: [])?
+  let definitions = load_executable_program(mut store, required, worker_count)?
+  let reached = list_loaded(definitions, required)
+  var evaluations = Evaluations.empty()
+  mut evaluations.load_constants(mut store, definitions, fresh: [])?
+  evaluation_pass.evaluate_constants(definitions, reached, mut evaluations)
+  load_closure_sources(mut store, mut file_table, definitions, reached, worker_count)?
+  let recorded_ownership = load_recorded_ownership(mut store, definitions, reached)?
+  let roots = program_roots.list_run_roots(definitions, started)
+  Ok(RunInputs(own definitions, own evaluations, own reached, own roots, own recorded_ownership))
 }
 
 public type Evaluations(outcomes: Map[prover.Evaluation, evaluator.Evaluation])
@@ -348,39 +348,6 @@ internal type Finding(
   description: diagnostic.Description[front_diagnostics.Node],
 )
 
-internal fn analyze(
-  core_definitions: core.Program,
-  unchecked_ids: List[identity.DefinitionId],
-  mir_table: mut mir.MirTable,
-  ownership_facts: mut Map[identity.DefinitionId, mir.OwnershipFacts],
-  evaluations: mut Evaluations,
-  report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> (Set[identity.DefinitionId], List[Finding], Map[identity.DefinitionId, Set[identity.DefinitionId]])
-  uses Panic, RunForever, generic Granted
-{
-  let lowered_parts = ownership_pass.lower_graph_checked(
-    core_definitions,
-    unchecked_ids,
-    report_progress: report_progress,
-  )
-  report_progress(workspace.Progress.StageEnded)
-  var failed, reported = ownership_pass.check_ownership(
-    core_definitions,
-    lowered_parts,
-    mut ownership_facts,
-    report_progress: report_progress,
-  )
-  for lowered in own lowered_parts {
-    mut mir_table.insert_body_part(lowered.definition, own lowered.part)
-  }
-  report_progress(workspace.Progress.StageEnded)
-  let evaluation_dependencies, evaluation_diagnostics = evaluation_pass.evaluate_and_check_patterns(
-    core_definitions, mut mir_table, unchecked_ids, mut evaluations, mut failed, report_progress,
-  )
-  mut reported.append(own evaluation_diagnostics)
-  (own failed, own reported, own evaluation_dependencies)
-}
-
 public fn lower_and_check(
   core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
@@ -389,7 +356,7 @@ public fn lower_and_check(
   store: mut database.Store,
   session: workspace.DatabaseSession,
   report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> Result[Lowered, kv.Error]
+) -> Result[Analyzed, kv.Error]
   uses Panic, RunForever, generic Granted
 {
   var optional = if proves { list_prover_roots() } else { [] }
@@ -407,15 +374,10 @@ public fn lower_and_check(
     mut unchecked.append(own external)
   }
   let unchecked_ids = own unchecked
-  var mir_table = mir.MirTable.default()
-  var ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts] = Map.with_capacity(unchecked_ids.length())
-
   if unchecked_ids.is_empty() {
-    report_progress(workspace.Progress.Step(activity: "building MIR", completed: 0, total: 0, stored: None))
-    report_progress(workspace.Progress.StageEnded)
     report_progress(workspace.Progress.Step(activity: "checking ownership", completed: 0, total: 0, stored: None))
     report_progress(workspace.Progress.StageEnded)
-    return Ok(Lowered(own mir_table, own ownership_facts, status: Ok(Unit), evaluations: Evaluations.empty()))
+    return Ok(Analyzed(status: Ok(Unit), evaluations: Evaluations.empty()))
   }
 
   let analysis_roots = mut store.declared_ids(list_analysis_roots())?
@@ -427,19 +389,22 @@ public fn lower_and_check(
   if instantiation_pass.check_instantiation_cycles(
     mut store, core_definitions, mut file_table, unchecked_ids, report_progress,
   )? is Some(diagnostics) {
-    return Ok(Lowered(own mir_table, own ownership_facts, status: Err(own diagnostics), evaluations: Evaluations.empty()))
+    return Ok(Analyzed(status: Err(own diagnostics), evaluations: Evaluations.empty()))
   }
 
   var evaluations = Evaluations.empty()
   mut evaluations.load_constants(mut store, core_definitions, Set.from_elements(copy unchecked_ids))?
-  let failed, reported, evaluation_dependencies = analyze(
-    core_definitions, unchecked_ids, mut mir_table, mut ownership_facts, mut evaluations, report_progress,
+  var (ownership_facts, failed, reported) = own ownership_pass.check_bodies(core_definitions, unchecked_ids, report_progress)
+  report_progress(workspace.Progress.StageEnded)
+  let evaluation_dependencies, evaluation_findings = evaluation_pass.evaluate_and_check_patterns(
+    core_definitions, unchecked_ids, mut evaluations, mut failed, report_progress,
   )
+  mut reported.append(own evaluation_findings)
   mir_database.persist_analysis(
     mut store,
     core_definitions,
     definition_ids: unchecked_ids,
-    ownership_facts: ownership_facts,
+    own ownership_facts,
     failed: failed,
     evaluation_dependencies: evaluation_dependencies,
     evaluations: evaluations.encode_by_owner(unchecked_ids),
@@ -450,7 +415,7 @@ public fn lower_and_check(
   } else {
     Err(reported.map(fn(item) { workspace.render_report(file_table, item.definition, item.description, item.pass) }))
   }
-  Ok(Lowered(own mir_table, own ownership_facts, own status, own evaluations))
+  Ok(Analyzed(own status, own evaluations))
 }
 
 public fn expand_instance(
@@ -495,9 +460,7 @@ internal fn expand_evaluated(
   }
 }
 
-public type Lowered(
-  mir_table: mir.MirTable,
-  ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts],
+public type Analyzed(
   status: Result[Unit, List[workspace.Reported]],
   evaluations: Evaluations,
 )
@@ -518,7 +481,7 @@ internal fn proof_obligations(
 
 internal fn evaluate_proofs(
   core_definitions: core.Program,
-  mir_table: mut mir.MirTable,
+  mir_table: own mir.MirTable,
   ownership_facts: own Map[identity.DefinitionId, mir.OwnershipFacts],
   checked_evaluations: mut Evaluations,
   closure: own prover.Closure,
@@ -526,8 +489,9 @@ internal fn evaluate_proofs(
 ) -> ProofClosure
   uses Panic, RunForever
 {
+  var bodies = own mir_table
   let _ = evaluation_pass.evaluate_batch(
-    core_definitions, mut mir_table, evaluations, mut checked_evaluations, report_progress: fn(_) {},
+    core_definitions, mut bodies, evaluations, mut checked_evaluations, report_progress: fn(_) {},
   )
   var runs: Map[prover.Evaluation, prover.EvaluationRun] = Map.with_capacity(evaluations.length())
   for evaluation in evaluations {
@@ -537,6 +501,7 @@ internal fn evaluate_proofs(
   }
   ProofClosure(
     own closure,
+    mir_table: own bodies,
     own ownership_facts,
     own evaluations,
     own runs,
@@ -546,18 +511,13 @@ internal fn evaluate_proofs(
 fn prepare_proofs(
   core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
-  mir_table: mut mir.MirTable,
-  ownership_facts: own Map[identity.DefinitionId, mir.OwnershipFacts],
   checked_evaluations: mut Evaluations,
   store: mut database.Store,
-  session: workspace.DatabaseSession,
   root_ids: List[identity.DefinitionId],
   report_progress: (fn(workspace.Progress) uses generic Granted),
 ) -> Result[ProofClosure, kv.Error]
   uses Panic, RunForever, generic Granted
 {
-  var working_ownership_facts = own ownership_facts
-
   report_progress(workspace.Progress.Activity(text: "loading proof dependencies"))
   let standard = mut store.declared_ids(list_prover_roots())?
   var seeds = copy root_ids
@@ -568,8 +528,9 @@ fn prepare_proofs(
     .map_error(fn(id) { database.corrupt("Missing proof input ${id.stable_key().to_string()}") })?
   let targets = closure.proof_targets(root_ids)
   report_progress(workspace.Progress.Activity(text: "preparing proof bodies"))
+  var mir_table = mir.MirTable.default()
   lower_bodies(targets, core_definitions, mut mir_table)
-  load_ownership_facts(mut store, targets, mut working_ownership_facts)?
+  let ownership_facts = load_ownership_facts(mut store, targets)?
   report_progress(workspace.Progress.Activity(text: "loading proof sources"))
   workspace.load_diagnostic_sources(mut store, mut file_table, core_definitions, closure.nodes())?
   report_progress(workspace.Progress.Activity(text: "preparing proof evaluations"))
@@ -578,7 +539,7 @@ fn prepare_proofs(
   })
   mut checked_evaluations.load(mut store, owners)?
   Ok(evaluate_proofs(
-    core_definitions, mut mir_table, own working_ownership_facts, mut checked_evaluations, own closure, own evaluations,
+    core_definitions, own mir_table, own ownership_facts, mut checked_evaluations, own closure, own evaluations,
   ))
 }
 
@@ -589,8 +550,6 @@ public type ProofFailure =
 public fn prove(
   core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
-  mir_table: mut mir.MirTable,
-  ownership_facts: own Map[identity.DefinitionId, mir.OwnershipFacts],
   checked_evaluations: mut Evaluations,
   store: mut database.Store,
   session: workspace.DatabaseSession,
@@ -625,11 +584,8 @@ public fn prove(
   let proof_closure = match prepare_proofs(
     mut core_definitions,
     mut file_table,
-    mut mir_table,
-    own ownership_facts,
     mut checked_evaluations,
     mut store,
-    session,
     root_ids: unproved_ids,
     report_progress,
   ) {
@@ -638,7 +594,6 @@ public fn prove(
   }
   let analysis = prover_pass.prepare_prover(
     core_definitions,
-    mir_table,
     closure: proof_closure,
     definition_ids: unproved_ids,
     report_progress: report_progress,
@@ -681,22 +636,22 @@ fn require_facts(
 }
 
 public fn load_ownership_facts(
-  store: mut database.Store,
-  definition_ids: List[identity.DefinitionId],
-  ownership_facts: mut Map[identity.DefinitionId, mir.OwnershipFacts],
-) -> Result[Unit, kv.Error]
+  store: mut database.Store, definition_ids: List[identity.DefinitionId],
+) -> Result[Map[identity.DefinitionId, mir.OwnershipFacts], kv.Error]
   uses Panic, RunForever
 {
-  let required = definition_ids.filter(fn(id) { !ownership_facts.contains(id) })
-  for row in mut store.list_ownership_facts(required)? {
+  var ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts] = Map.with_capacity(definition_ids.length())
+  for row in mut store.list_ownership_facts(definition_ids)? {
     let (definition, facts) = decode_facts(row)?
     mut ownership_facts.insert(definition, own facts)
   }
-  require_facts(definition_ids, ownership_facts)
+  require_facts(definition_ids, ownership_facts)?
+  Ok(own ownership_facts)
 }
 
 public type ProofClosure(
   closure: prover.Closure,
+  mir_table: mir.MirTable,
   ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts],
   evaluations: List[prover.Evaluation],
   runs: Map[prover.Evaluation, prover.EvaluationRun],
