@@ -1,0 +1,415 @@
+use backend.emission
+use backend.expansion
+use backend.lowering.operands
+use backend.lowering.places
+use backend.lowering.scalars
+use backend.lowering.structures
+use backend.meaning
+use backend.numbers
+use backend.scalar
+use backend.ssa
+use backend.type_layouts
+use core.constant_value
+use core.identity
+use core.types
+use mir.constructors
+use mir.mir
+use standard.collections
+use standard.math
+use standard.numbers.integers
+use support.big_integers
+use support.language
+use type_properties.program_types
+
+internal type Exit(target: UInt64, arrival: emission.Arrival)
+
+type Case(value: constructors.TestedValue, target: UInt64)
+
+type Exits(rest: Option[UInt64], reached: List[Exit])
+
+fn Exits.leave(mut self, writer: emission.Writer, target: UInt64) {
+  mut self.reached.push(Exit(target, arrival: writer.leave([])))
+}
+
+fn Exits.leave_untested(mut self, writer: mut emission.Writer) {
+  match self.rest {
+    Some(target) => mut self.leave(writer, target)
+    None => mut writer.end_unreachable()
+  }
+}
+
+internal type FindConstant(find: fn(identity.DefinitionId.Constant) -> Option[view constant_value.ConstantValue])
+
+fn FindConstant.find_tested(
+  self, unrefined: types.Type, constant: identity.DefinitionId.Constant,
+) -> Option[constructors.TestedValue] {
+  constructors.of_value(unrefined, (self.find)(constant)?)
+}
+
+fn FindConstant.resolve(self, unrefined: types.Type, tested: constructors.TestedValue) -> constructors.TestedValue {
+  match tested {
+    Constant(constant) => self.find_tested(unrefined, constant).unwrap_or(copy tested)
+    ConstantRange(start, stop, is_inclusive) => constructors.of_range(start, stop, is_inclusive, fn(constant) {
+      match self.find_tested(unrefined, constant) {
+        Some(Interval(low, ..)) => Some(copy low)
+        _ => None
+      }
+    })
+    Boolean(_) | Interval(..) | Text(_) => copy tested
+  }
+}
+
+type Segment(range: types.IntegerRange, target: UInt64)
+
+fn Segment.is_single(self) -> Bool {
+  self.range.low == self.range.high
+}
+
+fn Segment.count_values(self) -> math.BigInteger {
+  self.range.high.subtract(self.range.low).add(math.BigInteger.from_integer(1))
+}
+
+fn read_tested_range(tested: constructors.TestedValue) -> types.IntegerRange
+  uses Panic
+{
+  match tested {
+    Interval(low, high) => types.IntegerRange(low: copy low, high: copy high)
+    Boolean(holds) => {
+      let bit = math.BigInteger.from_integer(if holds { 1 } else { 0 })
+      types.IntegerRange(low: copy bit, high: own bit)
+    }
+    Text(_) | Constant(_) | ConstantRange(..) => Panic.crash("a switch on a number tests a value that is no number")
+  }
+}
+
+fn list_number_ranges(unrefined: types.Type) -> List[types.IntegerRange] {
+  if unrefined is Primitive(Bool) {
+    return [types.IntegerRange(low: math.BigInteger.zero(), high: math.BigInteger.from_integer(1))]
+  }
+  types.list_value_ranges(unrefined)
+}
+
+fn list_segments(value_ranges: List[types.IntegerRange], cases: List[Case], rest: Option[UInt64]) -> List[Segment]
+  uses Panic, RunForever
+{
+  let tested = cases.map(fn(case) { read_tested_range(case.value) })
+  var by_start = List.generate(tested.length(), fn(index) { index })
+  mut by_start.sort_by(fn(first, second) { big_integers.compare(tested[first].low, tested[second].low) })
+  var next: UInt64 = 0
+  var open: collections.Heap[UInt64] = collections.Heap.smallest_first()
+  var segments: List[Segment] = []
+  for part in value_ranges.flat_map(fn(range) { constructors.split_range(range, tested) }) {
+    while next < by_start.length()
+      && big_integers.compare(tested[by_start[next]].low, part.low) != Ordering.Greater
+    {
+      mut open.push(by_start[next])
+      next += 1
+    }
+    while open.peek() is Some(first) && big_integers.compare(tested[first].high, part.low) == Ordering.Less {
+      let _ = mut open.pop()
+    }
+    let covering = match open.peek() {
+      Some(first) => Some(cases[first].target)
+      None => rest
+    }
+    let Some(target) = covering else { continue }
+    let low = if segments.last() is Some(previous) && previous.target == target {
+      copy previous.range.low
+    } else {
+      copy part.low
+    }
+    if segments.last() is Some(previous) && previous.target == target { let _ = mut segments.try_pop() }
+    mut segments.push(Segment(range: types.IntegerRange(own low, high: copy part.high), target))
+  }
+  own segments
+}
+
+type SwitchedNumber(value: ssa.ValueId, type: scalar.IntegerType, encoding: types.IntegerBits)
+
+fn SwitchedNumber.make_constant(self, writer: mut emission.Writer, number: math.BigInteger) -> ssa.ValueId {
+  numbers.make_integer(mut writer, self.type.width, bits: self.encoding.unsigned_bits(number))
+}
+
+fn SwitchedNumber.is_equal(self, writer: mut emission.Writer, number: math.BigInteger) -> ssa.ValueId {
+  let constant = self.make_constant(mut writer, number)
+  numbers.compare_integers(mut writer, meaning.IntegerComparison.Equal, self.type.width, left: self.value, right: constant)
+}
+
+fn SwitchedNumber.is_below(self, writer: mut emission.Writer, limit: math.BigInteger) -> ssa.ValueId {
+  let constant = self.make_constant(mut writer, limit)
+  let less = meaning.IntegerComparison.Less(self.type.signedness)
+  numbers.compare_integers(mut writer, less, self.type.width, left: self.value, right: constant)
+}
+
+fn SwitchedNumber.is_inside(self, writer: mut emission.Writer, segment: Segment) -> ssa.ValueId {
+  let (low, high) = segment.range
+  if low == high { return self.is_equal(mut writer, low) }
+  let start = self.make_constant(mut writer, low)
+  let subtract = meaning.IntegerBinary.Subtract
+  let offset = numbers.combine_integers(mut writer, subtract, self.type.width, left: self.value, right: start)
+  let last = self.make_constant(mut writer, high.subtract(low))
+  let at_most = meaning.IntegerComparison.LessOrEqual(scalar.Signedness.Unsigned)
+  numbers.compare_integers(mut writer, at_most, self.type.width, left: offset, right: last)
+}
+
+fn find_widest(segments: List[Segment]) -> UInt64
+  uses Panic
+{
+  var widest: UInt64 = 0
+  for index, segment in segments.enumerate() {
+    if big_integers.compare(segment.count_values(), segments[widest].count_values()) == Ordering.Greater { widest = index }
+  }
+  segments[widest].target
+}
+
+let most_cases_per_segment: UInt64 = 16
+
+fn has_few_cases(segments: List[Segment], default: UInt64) -> Bool {
+  var count = math.BigInteger.zero()
+  for segment in segments { if segment.target != default { count = count.add(segment.count_values()) } }
+  let most = math.BigInteger.from_integer(segments.length()).multiply(math.BigInteger.from_integer(most_cases_per_segment))
+  big_integers.compare(count, most) != Ordering.Greater
+}
+
+fn SwitchedNumber.switch_cases(
+  self, writer: mut emission.Writer, segments: List[Segment], default: UInt64, exits: mut Exits,
+)
+  uses Panic
+{
+  var values: List[UInt64] = []
+  var targets: List[UInt64] = []
+  for segment in segments {
+    if segment.target == default { continue }
+    let count = segment.count_values().to_uint64().expect("a switch lists a range that is too wide")
+    for distance in 0..count {
+      let number = segment.range.low.add(math.BigInteger.from_integer(distance))
+      mut values.push(self.encoding.unsigned_bits(number))
+      mut targets.push(segment.target)
+    }
+  }
+  let selection = mut writer.switch(self.value, values)
+  for point, target in selection.cases.zip(targets) {
+    mut writer.resume(point)
+    mut exits.leave(writer, target)
+  }
+  mut writer.resume(selection.otherwise)
+  mut exits.leave(writer, default)
+}
+
+fn SwitchedNumber.search(self, writer: mut emission.Writer, segments: List[Segment], exits: mut Exits)
+  uses Panic, RunForever
+{
+  let count = segments.length()
+  let first = segments[0]
+  if count == 1 { return mut exits.leave(writer, first.target) }
+  let second = segments[1]
+  if count == 2 || (count == 3 && first.target == segments[2].target) {
+    let (holds, yes, no) = if count == 3 || second.is_single() {
+      (self.is_inside(mut writer, second), second.target, first.target)
+    } else if first.is_single() {
+      (self.is_equal(mut writer, first.range.low), first.target, second.target)
+    } else {
+      (self.is_below(mut writer, second.range.low), first.target, second.target)
+    }
+    let arms = mut writer.branch(holds)
+    mut writer.resume(arms.yes)
+    mut exits.leave(writer, yes)
+    mut writer.resume(arms.no)
+    return mut exits.leave(writer, no)
+  }
+  let default = find_widest(segments)
+  if has_few_cases(segments, default) {
+    return self.switch_cases(mut writer, segments, default, mut exits)
+  }
+  let middle = count / 2
+  let arms = mut writer.branch(self.is_below(mut writer, segments[middle].range.low))
+  mut writer.resume(arms.yes)
+  self.search(mut writer, segments[..middle], mut exits)
+  mut writer.resume(arms.no)
+  self.search(mut writer, segments[middle..], mut exits)
+}
+
+fn switch_number(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  subject: mir.Operand,
+  unrefined: types.Type,
+  cases: List[Case],
+  exits: mut Exits,
+)
+  uses Panic, RunForever
+{
+  let segments = list_segments(list_number_ranges(unrefined), cases, exits.rest)
+  if segments.is_empty() { return mut output.writer.end_unreachable() }
+  let (value, numeric) = scalars.read_number(mut layouts, mut output, locals, subject)
+  let Integer(type) = numeric else { Panic.crash("a switch tests a float") }
+  let encoding = match unrefined {
+    Primitive(Bool) => types.uint8_bits
+    Primitive(Character) => types.uint32_bits
+    _ => types.find_integer_bits(unrefined).expect("a switch tests a number of another type")
+  }
+  SwitchedNumber(value, type, encoding).search(mut output.writer, segments, mut exits)
+}
+
+type TextCase(bytes: view List[UInt8], target: UInt64)
+
+type Chunk(offset: UInt64, width: scalar.Width)
+
+fn list_chunks(length: UInt64) -> List[Chunk] {
+  let width = if length >= 8 {
+    scalar.Width.Bits64
+  } else if length >= 4 {
+    scalar.Width.Bits32
+  } else if length >= 2 {
+    scalar.Width.Bits16
+  } else if length == 1 {
+    scalar.Width.Bits8
+  } else {
+    return []
+  }
+  let bytes = width.bytes()
+  var chunks = List.generate(length / bytes, fn(index) { Chunk(offset: index * bytes, width) })
+  if length % bytes != 0 { mut chunks.push(Chunk(offset: length - bytes, width)) }
+  own chunks
+}
+
+fn Chunk.read(self, bytes: List[UInt8]) -> UInt64
+  uses Panic
+{
+  var word: UInt64 = 0
+  for distance in 0..self.width.bytes() {
+    let byte: UInt64 = integers.from_integer(bytes[self.offset + distance])
+    word = word | (byte << (8 * distance))
+  }
+  word
+}
+
+type TextGroups(numbers: List[UInt64], groups: List[List[TextCase]])
+
+fn TextGroups.of(texts: List[TextCase], number_of: (fn(TextCase) -> UInt64 uses Panic)) -> TextGroups
+  views in texts
+  uses Panic
+{
+  var by_number: Map[UInt64, List[TextCase]] = [:]
+  for text in texts { mut by_number.get_or_insert(number_of(text), default: []).push(copy text) }
+  var grouped = TextGroups(numbers: [], groups: [])
+  for entry in own by_number {
+    mut grouped.numbers.push(entry.key)
+    mut grouped.groups.push(own entry.value)
+  }
+  own grouped
+}
+
+type PendingTexts(point: emission.Point, texts: List[TextCase], chunk_count: UInt64)
+
+fn switch_bytes(
+  writer: mut emission.Writer, buffer: expansion.Buffer, chunks: List[Chunk], texts: List[TextCase], exits: mut Exits,
+)
+  uses Panic, RunForever
+{
+  var pending = [PendingTexts(point: writer.leave([]).point, texts: copy texts, chunk_count: 0)]
+  while mut pending.try_pop() is Some((point, texts: candidates, chunk_count)) {
+    mut writer.resume(point)
+    let Some(chunk) = chunks.get(chunk_count) else {
+      mut exits.leave(writer, candidates[0].target)
+      continue
+    }
+    let index = numbers.make_constant(mut writer, meaning.word, bits: chunk.offset)
+    let held = buffer.locate_element(mut writer, index).load(mut writer, scalar.Scalar.Integer(chunk.width))
+    let (numbers: words, groups) = own TextGroups.of(candidates, fn(candidate) { chunk.read(candidate.bytes) })
+    let selection = mut writer.switch(held.value(), words)
+    for selected, agreeing in selection.cases.zip(groups) {
+      mut pending.push(PendingTexts(point: selected, texts: copy agreeing, chunk_count: chunk_count + 1))
+    }
+    mut writer.resume(selection.otherwise)
+    mut exits.leave_untested(mut writer)
+  }
+}
+
+fn list_texts(cases: List[Case]) -> List[TextCase]
+  views cases
+  uses Panic
+{
+  var listed: Set[view String] = []
+  var texts: List[TextCase] = []
+  for (value, target) in cases {
+    let Text(text) = value else { Panic.crash("a switch on a text tests a value that is no text") }
+    if mut listed.insert_new(text) { mut texts.push(TextCase(bytes: text.bytes(), target)) }
+  }
+  own texts
+}
+
+fn switch_text(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  subject: mir.Operand,
+  cases: List[Case],
+  exits: mut Exits,
+)
+  uses Panic, RunForever
+{
+  let held = operands.locate_operand(mut layouts, mut output, locals, subject)
+  let text = places.enter_borrows(layouts, mut output, own held)
+  let buffer = places.open_buffer(mut layouts, text, types.Type.Primitive(language.Primitive.UInt8))
+  let (numbers: lengths, groups) = own TextGroups.of(list_texts(cases), fn(candidate) { candidate.bytes.length() })
+  let length = buffer.sequence.length(mut output.writer)
+  let selection = mut output.writer.switch(length, lengths)
+  for index, texts in groups.enumerate() {
+    mut output.writer.resume(selection.cases[index])
+    switch_bytes(mut output.writer, buffer, list_chunks(lengths[index]), texts, mut exits)
+  }
+  mut output.writer.resume(selection.otherwise)
+  mut exits.leave_untested(mut output.writer)
+}
+
+fn compare_constants(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  subject: mir.Operand,
+  cases: List[Case],
+  exits: mut Exits,
+)
+  uses Panic, RunForever
+{
+  let Use(operand_type, origin, ..) = subject else { Panic.crash("a switch on a constructed value reads no place") }
+  let type = program_types.normalize(layouts.definitions(), types.strip_wrappers(operand_type))
+  for (value, target) in cases {
+    let Constant(constant) = value else { Panic.crash("a switch on a constructed value tests a number or a text") }
+    let place = mir.Place(root: mir.Root.Constant(constant), projections: [])
+    let tested = mir.Operand.Borrow(own place, operand_type: copy type, mode: language.Mode.Read, origin)
+    let left, right = operands.locate_compared(mut layouts, mut output, locals, subject, tested, type)
+    let arms = mut output.writer.branch(structures.compare_equal(mut layouts, mut output, left, right))
+    mut output.writer.resume(arms.yes)
+    mut exits.leave(output.writer, target)
+    mut output.writer.resume(arms.no)
+  }
+  mut exits.leave_untested(mut output.writer)
+}
+
+internal fn switch_value(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  constants: FindConstant,
+  choice: mir.Choice[mir.Operand, constructors.TestedValue],
+  rest: Option[UInt64],
+) -> List[Exit]
+  uses Panic, RunForever
+{
+  let operand_type = mir.extract_operand_type(choice.subject)
+  let unrefined = program_types.strip_refinements(layouts.definitions(), types.strip_wrappers(operand_type))
+  var cases: List[Case] = List.with_capacity(choice.cases.length())
+  for tested, target in choice.cases { mut cases.push(Case(value: constants.resolve(unrefined, tested), target)) }
+  var exits = Exits(rest, reached: [])
+  if unrefined == types.string_type() {
+    switch_text(mut layouts, mut output, locals, choice.subject, cases, mut exits)
+  } else if unrefined is Primitive(primitive) && !(primitive is Unit) {
+    switch_number(mut layouts, mut output, locals, choice.subject, unrefined, cases, mut exits)
+  } else {
+    compare_constants(mut layouts, mut output, locals, choice.subject, cases, mut exits)
+  }
+  own exits.reached
+}

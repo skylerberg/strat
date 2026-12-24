@@ -2,9 +2,11 @@ use backend.meaning
 use backend.optimization.buffer_uses
 use backend.optimization.promotion
 use backend.optimization.redundancy
+use backend.optimization.rewriting
 use backend.optimization.statics
 use backend.ssa
 use backend.ssa.checker
+use backend.ssa.compaction
 use backend.ssa.graph_walks
 use backend.ssa.value_replacement
 use backend.symbol
@@ -16,12 +18,10 @@ let largest_total: UInt64 = 2048
 
 let largest_recursive_total: UInt64 = 256
 
-let max_static_rounds: UInt64 = 4
-
 fn has_small_allocation(draft: ssa.Draft) -> Bool {
   draft.blocks.any(fn(block) {
     block.steps.any(fn(step) {
-      step is Allocate(bytes, ..) && buffer_uses.find_constant(draft.values, bytes) is Some(size) && size <= largest_buffer
+      step is Allocate(bytes, ..) && ssa.constant_of(draft.values, bytes) is Some(size) && size <= largest_buffer
     })
   })
 }
@@ -65,7 +65,7 @@ fn Rewriting.forget_writes(mut self, writes: List[ssa.Write]) {
 
 fn Rewriting.finish(own self, shell: own checker.Shell) -> Result[checker.Function, ssa.Violation] {
   let replacements = value_replacement.find_replacements(self.sources)
-  (own shell).close(ssa.substitute(ssa.Code(values: own self.values, blocks: own self.blocks), replacements))
+  (own shell).close(compaction.substitute(ssa.Code(values: own self.values, blocks: own self.blocks), replacements))
 }
 
 fn list_absent_contents(draft: ssa.Draft) -> Set[ssa.ValueId] {
@@ -78,20 +78,29 @@ fn list_absent_contents(draft: ssa.Draft) -> Set[ssa.ValueId] {
 
 type FreshBuffer(bytes: UInt64, contents: ssa.ValueId)
 
+fn measure_resized(draft: ssa.Draft, arguments: List[ssa.ValueId]) -> Option[UInt64] {
+  if ssa.constant_of(draft.values, copy arguments.get(1)?)? != 0 { return None }
+  let capacity = ssa.constant_of(draft.values, copy arguments.get(2)?)?
+  integers.checked_multiply(capacity, ssa.constant_of(draft.values, copy arguments.get(3)?)?)
+}
+
 fn find_fresh_buffer(draft: ssa.Draft, absent: Set[ssa.ValueId], step: ssa.Step) -> Option[FreshBuffer] {
   let Call(callee, arguments, effects, ..) = step else { return None }
-  if draft.header.find_defined(callee)? != symbol.buffer_routine_symbol(symbol.BufferRoutine.Resize) { return None }
-  if buffer_uses.find_constant(draft.values, copy arguments.get(1)?)? != 0 || !effects.reads.is_empty() { return None }
+  let called = draft.header.find_defined(callee)?
+  let bytes = if called == symbol.buffer_routine_symbol(symbol.BufferRoutine.Allocate) {
+    ssa.constant_of(draft.values, copy arguments.first()?)?
+  } else if called == symbol.buffer_routine_symbol(symbol.BufferRoutine.Resize) && effects.reads.is_empty() {
+    measure_resized(draft, arguments)?
+  } else {
+    return None
+  }
   if effects.creates.length() != 1 || !effects.consumes.all(fn(contents) { absent.contains(contents) }) { return None }
-  let capacity = buffer_uses.find_constant(draft.values, copy arguments.get(2)?)?
-  let bytes = integers.checked_multiply(capacity, buffer_uses.find_constant(draft.values, copy arguments.get(3)?)?)?
   if bytes == 0 || !buffer_uses.writes_only_external(draft, effects.writes) { return None }
   Some(FreshBuffer(bytes, contents: copy effects.creates.first()?))
 }
 
 fn allocate_fresh_buffers(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
   let absent = list_absent_contents(function.draft())
-  if absent.is_empty() { return Ok(own function) }
   var rewriting = Rewriting.over(function.draft())
   var has_changed = false
   for block in function.draft().blocks {
@@ -103,8 +112,8 @@ fn allocate_fresh_buffers(function: own checker.Function) -> Result[checker.Func
         has_changed = true
         mut rewriting.forget_writes(effects.writes)
         for contents in effects.consumes { mut steps.push(ssa.Step.Discard(contents)) }
-        let bytes = ssa.ValueId(rewriting.values.length())
-        mut rewriting.values.push(ssa.Value.Computed(ssa.Operation.Constant(type: meaning.word, bits: fresh.bytes)))
+        let size = ssa.Operation.Constant(type: meaning.word, bits: fresh.bytes)
+        let bytes = ssa.add_operation(mut rewriting.values, own size)
         mut steps.push(ssa.Step.Allocate(address, bytes, contents: fresh.contents, site))
       } else {
         mut steps.push(copy step)
@@ -177,16 +186,54 @@ fn find_changing_regions(values: List[ssa.Value]) -> Set[ssa.RegionId] {
 }
 
 fn find_static_source(
-  draft: ssa.Draft, known: statics.Statics, changing: Set[ssa.RegionId], buffer: buffer_uses.Buffer,
+  draft: ssa.Draft, known: statics.Statics, changing: Set[ssa.RegionId], source: ssa.ValueId, contents: ssa.ValueId,
 ) -> Option[StaticSource] {
-  let Some(Copied(target, source, contents)) = buffer.fill else { return None }
-  if !buffer.starts_at(target) { return None }
   let Computed(operation) = draft.values.get(source.index)? else { return None }
   let SymbolAddress(referent, ..) = operation else { return None }
   if referent.index >= draft.header.referents.length() { return None }
   let Defined(object) = draft.header.referents.at(referent.index) else { return None }
   if !known.objects.contains_key(object) || changing.contains(ssa.find_region(draft.values, contents)?) { return None }
   Some(StaticSource(address: copy operation, contents))
+}
+
+fn find_static_sources(
+  draft: ssa.Draft, known: statics.Statics, buffers: List[buffer_uses.Buffer],
+) -> Map[ssa.RegionId, StaticSource] {
+  let changing = find_changing_regions(draft.values)
+  var starting: Map[ssa.ValueId, UInt64] = [:]
+  for index, buffer in buffers.enumerate() {
+    mut starting.insert(buffer.address, index)
+    for address in buffer.repeated { mut starting.insert(address, index) }
+  }
+  var copies: graph_walks.Links[UInt64] = graph_walks.Links.over(buffers.length())
+  var filled = graph_walks.Walk.over(buffers.length())
+  var sources: Map[ssa.RegionId, StaticSource] = [:]
+  for index, buffer in buffers.enumerate()
+    invariant copies.owner_count() == buffers.length()
+  {
+    let Some(Copied(target, source, contents)) = buffer.fill else { continue }
+    if !buffer.starts_at(target) { continue }
+    if starting.get(source) is Some(copied) {
+      if copied < buffers.length() { mut copies.add(copied, index) }
+    } else if find_static_source(draft, known, changing, source, contents) is Some(static_source) {
+      mut sources.insert(buffer.region, own static_source)
+      mut filled.enter(index)
+    }
+  }
+  while mut filled.advance() is Some(index)
+    decreases filled.remaining()
+  {
+    if index >= buffers.length() { continue }
+    let Some(source) = copy sources.get(buffers[index].region) else { continue }
+    proof let remaining = filled.remaining()
+    for copied in copies.list(index)
+      invariant filled.remaining() == remaining
+    {
+      if buffers.get(copied) is Some(buffer) { mut sources.insert(buffer.region, copy source) }
+      mut filled.enter(copied)
+    }
+  }
+  own sources
 }
 
 fn read_through(step: ssa.Step, sources: Map[ssa.RegionId, StaticSource], values: List[ssa.Value]) -> ssa.Step {
@@ -243,22 +290,11 @@ fn copies_static_data(draft: ssa.Draft) -> Bool {
   })
 }
 
-fn forward_static_data(original: own checker.Function, known: statics.Statics) -> Result[checker.Function, ssa.Violation] {
-  var function = own original
-  for _ in 0..max_static_rounds {
-    if !copies_static_data(function.draft()) { return Ok(own function) }
-    let buffers = buffer_uses.find_private_buffers(function.draft(), includes_slots: true)
-    let changing = find_changing_regions(function.draft().values)
-    var sources: Map[ssa.RegionId, StaticSource] = [:]
-    for buffer in buffers {
-      if find_static_source(function.draft(), known, changing, buffer) is Some(source) {
-        mut sources.insert(buffer.region, own source)
-      }
-    }
-    if sources.is_empty() { return Ok(own function) }
-    function = read_static_data(own function, sources, buffers)?
-  }
-  Ok(own function)
+fn forward_static_data(function: own checker.Function, known: statics.Statics) -> Result[checker.Function, ssa.Violation] {
+  if !copies_static_data(function.draft()) { return Ok(own function) }
+  let buffers = buffer_uses.find_private_buffers(function.draft(), includes_slots: true)
+  let sources = find_static_sources(function.draft(), known, buffers)
+  if sources.is_empty() { Ok(own function) } else { read_static_data(own function, sources, buffers) }
 }
 
 internal fn place_buffers(

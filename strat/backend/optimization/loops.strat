@@ -1,15 +1,16 @@
 use backend.meaning
 use backend.optimization.addresses
-use backend.optimization.rewriting
-use backend.optimization.rotation
 use backend.scalar
 use backend.ssa
 use backend.ssa.checker
+use backend.ssa.compaction
 use backend.ssa.dominance
+use backend.ssa.graph
 use backend.ssa.graph_walks
 use backend.ssa.loop_nests
 use backend.ssa.value_replacement
 use standard.numbers.integers
+use standard.ordering
 
 type Placement(block: ssa.BlockId, contents: ssa.ValueId)
 
@@ -29,54 +30,71 @@ fn WriteRange.is_disjoint_from(self, access: addresses.Access) -> Bool {
 internal type Overwrites(
   sources: Map[ssa.RegionId, Map[ssa.ValueId, List[ssa.ValueId]]],
   stored: Map[ssa.ValueId, WriteRange],
+  origins: List[ssa.ValueId],
 )
 
-type KnownDereferenceable(block: ssa.BlockId, address: addresses.Address, bytes: UInt64)
+type AccessedObject(root: ssa.ValueId, indices: List[addresses.ScaledIndex], origin: Option[ssa.ValueId])
 
-type KnownLoad(block: ssa.BlockId, address: addresses.Address, contents: ssa.ValueId, bytes: UInt64)
+type KnownObject(number: UInt64, size_classes: UInt64)
+
+type RangeKey(object: UInt64, size_class: UInt64, bucket: UInt64)
+
+type KnownRange(block: ssa.BlockId, offset: UInt64, end: UInt64)
 
 internal type LoadSafety(
-  slots: List[ssa.Slot],
-  dereferenceable: Map[ssa.ValueId, List[KnownDereferenceable]],
-  loads: Map[ssa.ValueId, List[KnownLoad]],
+  slots: List[ssa.Slot], objects: Map[AccessedObject, KnownObject], ranges: Map[RangeKey, List[KnownRange]],
 )
 
-internal fn find_load_safety(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address]) -> LoadSafety {
-  var dereferenceable: Map[ssa.ValueId, List[KnownDereferenceable]] = [:]
-  var loads: Map[ssa.ValueId, List[KnownLoad]] = [:]
+fn find_size_class(bytes: UInt64) -> UInt64
+  ensures result < 64
+{
+  63 - integers.leading_zeros(bytes | 1)
+}
+
+fn KnownRange.covers(self, offset: UInt64, end: UInt64) -> Bool {
+  self.offset <= offset && end <= self.end
+}
+
+fn LoadSafety.record(
+  mut self, dominators: dominance.Dominators, block: ssa.BlockId, address: addresses.Address, bytes: UInt64,
+  origin: Option[ssa.ValueId],
+)
+  requires block.index < dominators.block_count()
+{
+  let Some(end) = integers.checked_add(address.offset, bytes) else { return }
+  let size_class = find_size_class(bytes)
+  let number = self.objects.length()
+  let object = mut self.objects.get_or_insert(
+    AccessedObject(root: address.root, indices: copy address.indices, origin), default: KnownObject(number, size_classes: 0),
+  )
+  object.size_classes = object.size_classes | (1 << size_class)
+  let key = RangeKey(object: object.number, size_class, bucket: address.offset >> size_class)
+  let known = mut self.ranges.get_or_insert(key, default: [])
+  let is_known = known.any(fn(range) { range.covers(address.offset, end) && dominators.dominates(range.block, block) })
+  if !is_known { mut known.push(KnownRange(block, offset: address.offset, end)) }
+}
+
+internal fn find_load_safety(
+  draft: ssa.Draft, dominators: dominance.Dominators, overwrites: Overwrites, refined: Map[ssa.ValueId, addresses.Address],
+) -> LoadSafety {
+  var safety = LoadSafety(slots: copy draft.header.slots, objects: [:], ranges: [:])
   for index, block in draft.blocks.enumerate() {
+    if index >= dominators.block_count() { continue }
     let home = ssa.BlockId(index)
     for step in block.steps {
       match step {
-        Refine(output, claim: Dereferenceable(bytes), ..) => {
-          let address = addresses.locate(draft.values, refined, output)
-          mut dereferenceable
-            .get_or_insert(address.root, default: [])
-            .push(KnownDereferenceable(block: home, own address, bytes))
-        }
-        Load(output, address, contents) if ssa.find_scalar_type(draft.values, output) is Some(type) => {
-          let located = addresses.locate(draft.values, refined, address)
-          let bytes = type.bytes()
-          mut loads
-            .get_or_insert(located.root, default: [])
-            .push(KnownLoad(block: home, address: own located, contents, bytes))
-        }
+        Refine(output, claim: Dereferenceable(bytes), ..) => mut safety.record(
+          dominators, home, addresses.locate(draft.values, refined, output), bytes, origin: None,
+        )
+        Load(output, address, contents) if ssa.find_scalar_type(draft.values, output) is Some(type) => mut safety.record(
+          dominators, home, addresses.locate(draft.values, refined, address),
+          bytes: type.bytes(), origin: Some(overwrites.origin_of(contents)),
+        )
         _ => {}
       }
     }
   }
-  LoadSafety(slots: copy draft.header.slots, own dereferenceable, own loads)
-}
-
-fn covers_access(claimed: addresses.Address, bytes: UInt64, access: addresses.Access) -> Bool {
-  if access.address.root != claimed.root || access.address.indices != claimed.indices {
-    return false
-  }
-  if access.address.offset < claimed.offset {
-    return false
-  }
-  let relative = access.address.offset - claimed.offset
-  integers.checked_add(relative, access.largest_size()) is Some(end) && end <= bytes
+  own safety
 }
 
 fn LoadSafety.is_within_slot(self, access: addresses.Access) -> Bool {
@@ -87,36 +105,49 @@ fn LoadSafety.is_within_slot(self, access: addresses.Access) -> Bool {
     && end <= described.bytes
 }
 
-internal fn LoadSafety.is_dereferenceable_at(
-  self,
-  dominators: dominance.Dominators,
-  overwrites: Overwrites,
-  access: addresses.Access,
-  contents: ssa.ValueId,
-  region: ssa.RegionId,
-  target: ssa.BlockId,
-) -> Bool
-  requires target.index < dominators.block_count()
+fn LoadSafety.find_highest_known_block(
+  self, dominators: dominance.Dominators, access: addresses.Access, origin: Option[ssa.ValueId], user: ssa.BlockId,
+) -> Option[ssa.BlockId]
+  requires user.index < dominators.block_count()
 {
-  if self.is_within_slot(access) { return true }
-  if self.dereferenceable.get(access.address.root) is Some(claims) {
-    for claim in claims {
-      if dominators.dominates(claim.block, block: target) && covers_access(claim.address, claim.bytes, access) {
-        return true
+  let object = self.objects.get(
+    AccessedObject(root: access.address.root, indices: copy access.address.indices, origin),
+  )?
+  let offset = access.address.offset
+  let end = integers.checked_add(offset, access.largest_size())?
+  var highest: Option[ssa.BlockId] = None
+  for size_class: UInt64 in 0..64 {
+    if ((object.size_classes >> size_class) & 1) == 0 { continue }
+    let bucket = offset >> size_class
+    for distance in 0..ordering.min(bucket, 2) + 1 {
+      let key = RangeKey(object: object.number, size_class, bucket: bucket - distance)
+      for range in self.ranges.get(key).unwrap_or([]) {
+        let is_higher = match highest {
+          Some(block) => range.block.index < block.index
+          None => true
+        }
+        if is_higher && range.covers(offset, end) && dominators.dominates(range.block, block: user) {
+          highest = Some(range.block)
+        }
       }
     }
   }
-  if self.loads.get(access.address.root) is Some(known_loads) {
-    for known in known_loads {
-      if dominators.dominates(known.block, block: target)
-        && covers_access(known.address, known.bytes, access)
-        && overwrites.derives_without_free(target: contents, ancestor: known.contents, region)
-      {
-        return true
-      }
-    }
+  highest
+}
+
+internal fn LoadSafety.find_highest_block(
+  self, dominators: dominance.Dominators, overwrites: Overwrites, access: addresses.Access, contents: ssa.ValueId,
+  user: ssa.BlockId,
+) -> Option[ssa.BlockId]
+  requires user.index < dominators.block_count()
+{
+  if self.is_within_slot(access) { return Some(ssa.BlockId(0)) }
+  let claimed = self.find_highest_known_block(dominators, access, origin: None, user)
+  let loaded = self.find_highest_known_block(dominators, access, origin: Some(overwrites.origin_of(contents)), user)
+  match claimed, loaded {
+    Some(first), Some(second) => Some(if first.index < second.index { first } else { second })
+    _, _ => claimed.or(loaded)
   }
-  false
 }
 
 fn may_not_return(block: ssa.Block) -> Bool {
@@ -228,29 +259,6 @@ internal fn PostDominators.is_guaranteed_to_reach(self, start: ssa.BlockId, goal
 
 type TraversalFrame = Enter(node: UInt64) | Exit(node: UInt64)
 
-fn list_reversed_predecessors(blocks: List[ssa.Block]) -> List[List[UInt64]]
-  ensures result.length() == blocks.length()
-  ensures forall i in 0..blocks.length() => forall j in 0..result[i].length() => result[i][j] < blocks.length()
-{
-  let count = blocks.length()
-  var predecessors: List[List[UInt64]] = List.filled([], count)
-  for source in 0..count
-    invariant predecessors.length() == count
-    invariant forall i in 0..count => forall j in 0..predecessors[i].length() => predecessors[i][j] < count
-  {
-    for edge_position in 0..blocks[source].terminator.edge_count()
-      invariant predecessors.length() == count
-      invariant forall i in 0..count => forall j in 0..predecessors[i].length() => predecessors[i][j] < count
-    {
-      let edge = blocks[source].terminator.edge(edge_position)
-      if edge.target.index < count {
-        mut predecessors[edge.target.index].push(source)
-      }
-    }
-  }
-  predecessors
-}
-
 theorem decrease_lowers_sum_from(
   before: Sequence[UInt64],
   after: Sequence[UInt64],
@@ -271,13 +279,13 @@ theorem decrease_lowers_sum_from(
   }
 }
 
-fn compute_reverse_postorder(blocks: List[ssa.Block]) -> List[UInt64]
+fn compute_reverse_postorder(blocks: List[ssa.Block], flow: graph.Graph) -> List[UInt64]
+  requires flow.block_count() == blocks.length()
   ensures result.length() <= blocks.length() + 1
   ensures forall i in 0..result.length() => result[i] < blocks.length() + 1
 {
   let count = blocks.length()
   let total = count + 1
-  let predecessors = list_reversed_predecessors(blocks)
   var seen: List[Bool] = List.filled(false, total)
   seen[count] = true
   var stack: List[TraversalFrame] = [TraversalFrame.Enter(count)]
@@ -334,7 +342,7 @@ fn compute_reverse_postorder(blocks: List[ssa.Block]) -> List[UInt64]
             }
           }
         } else {
-          for predecessor in predecessors[node]
+          for (source: (index: predecessor), ..) in flow.incoming(ssa.BlockId(node))
             invariant seen.length() == total
             invariant postorder.length() + exit_count + enter_count + unseen == total
             invariant unseen * 3 + enter_count * 2 + exit_count < outer_measure
@@ -343,7 +351,7 @@ fn compute_reverse_postorder(blocks: List[ssa.Block]) -> List[UInt64]
                 Enter(item) | Exit(item) => item < total
               }
           {
-            if !seen[predecessor] && unseen > 0 {
+            if predecessor < count && !seen[predecessor] && unseen > 0 {
               seen[predecessor] = true
               unseen -= 1
               enter_count += 1
@@ -422,12 +430,13 @@ fn intersect_post_dominators(
   left
 }
 
-internal fn find_post_dominators(draft: ssa.Draft) -> PostDominators
+internal fn find_post_dominators(draft: ssa.Draft, flow: graph.Graph) -> PostDominators
+  requires flow.block_count() == draft.blocks.length()
   ensures result.block_count() == draft.blocks.length()
 {
   let count = draft.blocks.length()
   let total = count + 1
-  let rpo_order = compute_reverse_postorder(draft.blocks)
+  let rpo_order = compute_reverse_postorder(draft.blocks, flow)
   var rpo_rank: List[UInt64] = List.filled(total, total)
   for rank, node in rpo_order.enumerate()
     invariant rpo_rank.length() == total
@@ -576,25 +585,6 @@ internal fn find_post_dominators(draft: ssa.Draft) -> PostDominators
   PostDominators(own exit_parents, own starts, own ends)
 }
 
-fn is_safe_to_hoist(
-  function: checker.Function,
-  overwrites: Overwrites,
-  safety: LoadSafety,
-  post_dominators: PostDominators,
-  access: addresses.Access,
-  contents: ssa.ValueId,
-  region: ssa.RegionId,
-  target: ssa.BlockId,
-  source: ssa.BlockId,
-) -> Bool
-  requires target.index < function.draft().blocks.length()
-  requires source.index < function.draft().blocks.length()
-  requires post_dominators.block_count() == function.draft().blocks.length()
-{
-  safety.is_dereferenceable_at(function.dominators(), overwrites, access, contents, region, target)
-    || post_dominators.is_guaranteed_to_reach(start: target, goal: source)
-}
-
 internal fn find_overwrites(function: checker.Function, refined: Map[ssa.ValueId, addresses.Address]) -> Overwrites {
   let draft = function.draft()
   var sources: Map[ssa.RegionId, Map[ssa.ValueId, List[ssa.ValueId]]] = [:]
@@ -628,7 +618,7 @@ internal fn find_overwrites(function: checker.Function, refined: Map[ssa.ValueId
           if ssa.find_region(draft.values, contents.output) is Some(region) {
             mut sources.get_or_insert(region, default: [:]).insert(contents.output, [contents.input])
             let located = addresses.locate(draft.values, refined, address: target)
-            let range = match addresses.constant_of(draft.values, bytes) {
+            let range = match ssa.constant_of(draft.values, bytes) {
               Some(length) => WriteRange.Known(address: own located, bytes: length)
               None => WriteRange.Root(origin: located.origin)
             }
@@ -643,19 +633,24 @@ internal fn find_overwrites(function: checker.Function, refined: Map[ssa.ValueId
       }
     }
   }
-  Overwrites(own sources, own stored)
+  var overwrites = Overwrites(
+    own sources, own stored, origins: List.generate(draft.values.length(), fn(index) { ssa.ValueId(index) }),
+  )
+  for index in 0..draft.values.length() {
+    let contents = ssa.ValueId(index)
+    if ssa.find_region(draft.values, contents) is Some(region)
+      && overwrites.find_overwritten(contents, region) is Some(input)
+      && input.index < index
+      && index < overwrites.origins.length()
+    {
+      overwrites.origins[index] = overwrites.origins[input.index]
+    }
+  }
+  own overwrites
 }
 
-fn Overwrites.derives_without_free(self, target: ssa.ValueId, ancestor: ssa.ValueId, region: ssa.RegionId) -> Bool {
-  var contents = target
-  while contents != ancestor
-    decreases contents.index
-  {
-    let Some(input) = self.find_overwritten(contents, region) else { return false }
-    if input.index >= contents.index { return false }
-    contents = input
-  }
-  true
+fn Overwrites.origin_of(self, contents: ssa.ValueId) -> ssa.ValueId {
+  self.origins.get(contents.index).unwrap_or(contents)
 }
 
 fn Overwrites.find_overwritten(self, contents: ssa.ValueId, region: ssa.RegionId) -> Option[ssa.ValueId] {
@@ -677,29 +672,13 @@ fn Overwrites.skip_stores(self, access: addresses.Access, contents: ssa.ValueId,
   earliest
 }
 
-internal type Loops(nest: loop_nests.LoopNest, predecessors: Map[ssa.BlockId, List[ssa.BlockId]])
-
 internal type Entrance(block: ssa.BlockId, argument: ssa.ValueId)
 
-internal fn find_only_entrance(function: checker.Function, loops: Loops, header: ssa.BlockId, position: UInt64) -> Option[Entrance] {
-  let dominators = function.dominators()
-  let block_count = dominators.block_count()
-  if header.index >= block_count {
-    return None
-  }
-  let entrances = loops.predecessors.get(header)?.filter(fn(source) {
-    source.index < block_count && !dominators.dominates(header, block: source)
-  })
-  let block = entrances.first()?
-  if entrances.length() != 1 {
-    return None
-  }
-  let terminator = function.draft().blocks.get(block.index)?.terminator
-  for edge_position in 0..terminator.edge_count() {
-    let edge = terminator.edge(edge_position)
-    if edge.target == header { return Some(Entrance(block, argument: edge.arguments.get(position)?)) }
-  }
-  None
+internal fn find_only_entrance(function: checker.Function, header: ssa.BlockId, position: UInt64) -> Option[Entrance] {
+  if header.index >= function.graph().block_count() { return None }
+  let entrances = function.graph().forward_edges(header)
+  if entrances.length() != 1 { return None }
+  Some(Entrance(block: entrances[0].source, argument: entrances[0].find_argument(function.draft().blocks, position)?))
 }
 
 type RepeatedStores =
@@ -744,7 +723,6 @@ fn RepeatedStores.leave_unchanged(self, access: addresses.Access) -> Bool {
 fn find_loop_entrance(
   function: checker.Function,
   overwrites: Overwrites,
-  loops: Loops,
   repeated: mut Map[ssa.ValueId, RepeatedStores],
   access: addresses.Access,
   parameter: ssa.ValueId,
@@ -752,51 +730,15 @@ fn find_loop_entrance(
   user: ssa.BlockId,
 ) -> Option[Entrance] {
   let draft = function.draft()
-  let header = loops.nest.list_headers(user).find(fn(header) {
+  let header = function.graph().loops().list_headers(user).find(fn(header) {
     draft.blocks.get(header.index) is Some(block) && block.parameters.contains(parameter)
   })?
   let position = draft.blocks.get(header.index)?.parameters.index_of(parameter)?
-  let entrance = find_only_entrance(function, loops, header, position)?
+  let entrance = find_only_entrance(function, header, position)?
   if !repeated.contains_key(parameter) {
     mut repeated.insert(parameter, overwrites.list_repeated_stores(region, parameter, entering: entrance.argument))
   }
   if repeated.get(parameter)?.leave_unchanged(access) { Some(entrance) } else { None }
-}
-
-fn choose_shallowest_dominator(
-  function: checker.Function,
-  overwrites: Overwrites,
-  safety: LoadSafety,
-  post_dominators: PostDominators,
-  depths: List[UInt64],
-  access: addresses.Access,
-  contents: ssa.ValueId,
-  region: ssa.RegionId,
-  source: ssa.BlockId,
-  block: ssa.BlockId,
-  limit: ssa.BlockId,
-) -> ssa.BlockId
-  requires block.index < function.draft().blocks.length()
-  requires source.index < function.draft().blocks.length()
-  requires depths.length() == function.draft().blocks.length()
-  requires post_dominators.block_count() == function.draft().blocks.length()
-  ensures result.index <= block.index
-{
-  let dominators = function.dominators()
-  var shallowest = block
-  var candidate = block
-  while candidate.index > limit.index
-    invariant candidate.index <= block.index && shallowest.index <= block.index
-    decreases candidate.index
-  {
-    candidate = dominators.immediate_dominator(candidate)
-    if depths[candidate.index] < depths[shallowest.index]
-      && is_safe_to_hoist(function, overwrites, safety, post_dominators, access, contents, region, target: candidate, source)
-    {
-      shallowest = candidate
-    }
-  }
-  shallowest
 }
 
 fn place_load(
@@ -804,7 +746,6 @@ fn place_load(
   overwrites: Overwrites,
   safety: LoadSafety,
   post_dominators: PostDominators,
-  loops: Loops,
   repeated: mut Map[ssa.ValueId, RepeatedStores],
   homes: mut Homes,
   access: addresses.Access,
@@ -815,75 +756,47 @@ fn place_load(
 ) -> Placement
   requires current.block.index < function.draft().blocks.length()
   requires source.index < function.draft().blocks.length()
-  requires loops.nest.depths().length() == function.draft().blocks.length()
   requires post_dominators.block_count() == function.draft().blocks.length()
   ensures result.block.index <= current.block.index
   decreases current.block.index
 {
   let draft = function.draft()
+  let dominators = function.graph().dominators()
   let Some(contents_home) = mut homes.find(draft.values, current.contents) else {
     return current
   }
   let limit = if contents_home.index > address_home.index { contents_home } else { address_home }
+  let is_safe = fn(highest: Option[ssa.BlockId], target: ssa.BlockId) {
+    target.index < dominators.block_count()
+      && target.index < post_dominators.block_count()
+      && ((highest is Some(block) && dominators.dominates(block, block: target))
+        || post_dominators.is_guaranteed_to_reach(start: target, goal: source))
+  }
+  let known = safety.find_highest_block(dominators, overwrites, access, current.contents, user: current.block)
   let moved = Placement(
-    block: choose_shallowest_dominator(
-      function,
-      overwrites,
-      safety,
-      post_dominators,
-      loops.nest.depths(),
-      access,
-      current.contents,
-      region,
-      source,
-      current.block,
-      limit,
-    ),
+    block: function.graph().climb_out_of_loops(current.block, may_enter: fn(outside) {
+      limit.index <= outside.index && is_safe(known, outside)
+    }),
     contents: current.contents,
   )
   let earlier = overwrites.skip_stores(access, contents: current.contents, region)
-  match find_loop_entrance(
-    function,
-    overwrites,
-    loops,
-    mut repeated,
-    access,
-    parameter: earlier,
-    region,
-    user: current.block,
-  ) {
-    Some(entrance) if entrance.block.index < current.block.index
-      && function.dominators().dominates(address_home, block: entrance.block)
-      && is_safe_to_hoist(
-        function,
-        overwrites,
-        safety,
-        post_dominators,
-        access,
-        contents: entrance.argument,
-        region,
-        target: entrance.block,
-        source,
-      ) =>
-      place_load(
-        function,
-        overwrites,
-        safety,
-        post_dominators,
-        loops,
-        mut repeated,
-        mut homes,
-        access,
-        address_home,
-        region,
-        source,
-        current: Placement(block: entrance.block, contents: entrance.argument),
-      )
-    _ => moved
+  let Some(entrance) = find_loop_entrance(
+    function, overwrites, mut repeated, access, parameter: earlier, region, user: current.block,
+  ) else { return moved }
+  if entrance.block.index >= current.block.index || !dominators.dominates(address_home, block: entrance.block) {
+    return moved
   }
+  let known_on_entry = safety.find_highest_block(
+    dominators, overwrites, access, entrance.argument, user: entrance.block,
+  )
+  if !is_safe(known_on_entry, entrance.block) { return moved }
+  place_load(
+    function, overwrites, safety, post_dominators, mut repeated, mut homes, access, address_home, region, source,
+    current: Placement(block: entrance.block, contents: entrance.argument),
+  )
 }
 
-internal type Homes(blocks: Map[ssa.ValueId, ssa.BlockId], states: List[ssa.NumberingState])
+internal type Homes(blocks: Map[ssa.ValueId, ssa.BlockId], states: List[compaction.NumberingState])
 
 internal fn find_homes(draft: ssa.Draft) -> Homes {
   var blocks: Map[ssa.ValueId, ssa.BlockId] = [:]
@@ -898,7 +811,7 @@ internal fn find_homes(draft: ssa.Draft) -> Homes {
       }
     }
   }
-  Homes(own blocks, states: List.filled(ssa.NumberingState.Unseen, count: draft.values.length()))
+  Homes(own blocks, states: List.filled(compaction.NumberingState.Unseen, count: draft.values.length()))
 }
 
 fn Homes.move(mut self, value: ssa.ValueId, block: ssa.BlockId) {
@@ -927,41 +840,11 @@ fn Homes.find_latest_operand(self, operation: ssa.Operation) -> Option[ssa.Block
 
 type PlacedStep(block: ssa.BlockId, step: ssa.Step)
 
-fn choose_shallowest_refine_dominator(
-  function: checker.Function,
-  post_dominators: PostDominators,
-  depths: List[UInt64],
-  source: ssa.BlockId,
-  limit: ssa.BlockId,
-) -> ssa.BlockId
-  requires source.index < function.draft().blocks.length()
-  requires depths.length() == function.draft().blocks.length()
-  requires post_dominators.block_count() == function.draft().blocks.length()
-  ensures result.index <= source.index
-{
-  let dominators = function.dominators()
-  var shallowest = source
-  var candidate = source
-  while candidate.index > limit.index
-    invariant candidate.index <= source.index && shallowest.index <= source.index
-    decreases candidate.index
-  {
-    candidate = dominators.immediate_dominator(candidate)
-    if depths[candidate.index] < depths[shallowest.index]
-      && post_dominators.is_guaranteed_to_reach(start: candidate, goal: source)
-    {
-      shallowest = candidate
-    }
-  }
-  shallowest
-}
-
 fn place_step(
   function: checker.Function,
   overwrites: Overwrites,
   safety: LoadSafety,
   post_dominators: PostDominators,
-  loops: Loops,
   repeated: mut Map[ssa.ValueId, RepeatedStores],
   refined: Map[ssa.ValueId, addresses.Address],
   homes: mut Homes,
@@ -970,7 +853,6 @@ fn place_step(
   step: ssa.Step,
 ) -> PlacedStep
   requires block.index < function.draft().blocks.length()
-  requires loops.nest.depths().length() == function.draft().blocks.length()
   requires post_dominators.block_count() == function.draft().blocks.length()
   ensures result.block.index <= block.index
 {
@@ -990,7 +872,6 @@ fn place_step(
           overwrites,
           safety,
           post_dominators,
-          loops,
           mut repeated,
           mut homes,
           access,
@@ -1014,13 +895,11 @@ fn place_step(
           }
           _ => value_home
         }
-        let target = choose_shallowest_refine_dominator(
-          function,
-          post_dominators,
-          loops.nest.depths(),
-          source: block,
-          limit,
-        )
+        let target = function.graph().climb_out_of_loops(block, may_enter: fn(outside) {
+          limit.index <= outside.index
+            && outside.index < post_dominators.block_count()
+            && post_dominators.is_guaranteed_to_reach(start: outside, goal: block)
+        })
         if target != block {
           mut homes.move(output, target)
           return PlacedStep(block: target, step: copy step)
@@ -1032,66 +911,16 @@ fn place_step(
   PlacedStep(block, step: copy step)
 }
 
-fn has_back_edge_in_terminator(terminator: ssa.Terminator, source_index: UInt64, min_header: UInt64) -> Bool
-  cost allocations == 0
-{
-  match terminator {
-    Jump(edge) => edge.target.index >= min_header && edge.target.index <= source_index
-    Branch(yes, no, ..) =>
-      (yes.target.index >= min_header && yes.target.index <= source_index)
-        || (no.target.index >= min_header && no.target.index <= source_index)
-    Switch(cases, otherwise, ..) => {
-      if otherwise.target.index >= min_header && otherwise.target.index <= source_index {
-        return true
-      }
-      var index: UInt64 = 0
-      while index < cases.length()
-        decreases cases.length() - index
-      {
-        let target = cases[index].edge.target.index
-        if target >= min_header && target <= source_index {
-          return true
-        }
-        index += 1
-      }
-      false
-    }
-    Return(..) | TailCall(..) | Unreachable(_) => false
-  }
-}
-
-fn has_back_edge_from(blocks: List[ssa.Block], min_header: UInt64) -> Bool
-  cost allocations == 0
-{
-  var source_index = min_header
-  while source_index < blocks.length()
-    decreases blocks.length() - source_index
-  {
-    if has_back_edge_in_terminator(blocks[source_index].terminator, source_index, min_header) {
-      return true
-    }
-    source_index += 1
-  }
-  false
-}
-
-internal fn has_back_edge(blocks: List[ssa.Block]) -> Bool
-  cost allocations == 0
-{
-  has_back_edge_from(blocks, min_header: 0)
-}
-
 internal fn hoist_invariants(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
   let draft = function.draft()
   let block_count = draft.blocks.length()
-  if !has_back_edge(draft.blocks) {
+  if !function.graph().loops().has_loops() {
     return Ok(own function)
   }
-  let loops = Loops(nest: function.find_loops(), predecessors: ssa.map_predecessors(draft.blocks))
   let refined = addresses.locate_refinements(draft)
   let overwrites = find_overwrites(function, refined)
-  let safety = find_load_safety(draft, refined)
-  let post_dominators = find_post_dominators(draft)
+  let safety = find_load_safety(draft, function.graph().dominators(), overwrites, refined)
+  let post_dominators = find_post_dominators(draft, function.graph())
   var homes = find_homes(draft)
   var repeated: Map[ssa.ValueId, RepeatedStores] = [:]
   var retained: List[List[ssa.Step]] = List.filled([], count: block_count)
@@ -1108,7 +937,6 @@ internal fn hoist_invariants(function: own checker.Function) -> Result[checker.F
         overwrites,
         safety,
         post_dominators,
-        loops,
         mut repeated,
         refined,
         mut homes,
@@ -1124,25 +952,20 @@ internal fn hoist_invariants(function: own checker.Function) -> Result[checker.F
       }
     }
   }
-  let hoisted_function = if moved_any {
-    let opened = (own function).open()
-    var blocks: List[ssa.Block] = List.with_capacity(block_count)
-    var index: UInt64 = 0
-    for block in own opened.code.blocks
-      invariant index == visited.length()
-    {
-      var steps = copy retained[index]
-      mut steps.append_items(hoisted[index])
-      mut blocks.push(ssa.Block(parameters: own block.parameters, own steps, terminator: own block.terminator))
-      index += 1
-    }
-    let code = ssa.compact(ssa.Code(values: own opened.code.values, own blocks))
-    (own opened.shell).close(own code)?
-  } else {
-    own function
+  if !moved_any { return Ok(own function) }
+  let opened = (own function).open()
+  var blocks: List[ssa.Block] = List.with_capacity(block_count)
+  var index: UInt64 = 0
+  for block in own opened.code.blocks
+    invariant index == visited.length()
+  {
+    var steps = copy retained[index]
+    mut steps.append_items(hoisted[index])
+    mut blocks.push(ssa.Block(parameters: own block.parameters, own steps, terminator: own block.terminator))
+    index += 1
   }
-  let reduced = reduce_induction_addresses(mask_tested_bits(own hoisted_function)?)?
-  rotation.rotate_loops(own reduced)
+  let code = compaction.compact(ssa.Code(values: own opened.code.values, own blocks))
+  (own opened.shell).close(own code)
 }
 
 type TestedBit(
@@ -1151,13 +974,6 @@ type TestedBit(
   word: ssa.ValueId,
   position: ssa.ValueId,
 )
-
-fn find_integer_constant(values: List[ssa.Value], value: ssa.ValueId) -> Option[UInt64] {
-  match values.get(value.index) {
-    Some(Computed(Constant(type: Integer(_), bits))) => Some(bits)
-    _ => None
-  }
-}
 
 fn find_tested_bit(values: List[ssa.Value], tested: ssa.Value) -> Option[TestedBit] {
   let Computed(Compare(comparison: OfIntegers(comparison, width), left: masked, right: zero)) = tested else { return None }
@@ -1170,22 +986,22 @@ fn find_tested_bit(values: List[ssa.Value], tested: ssa.Value) -> Option[TestedB
     values.get(masked.index)? else { return None }
   let Computed(Binary(operator: OnIntegers(operator: ShiftRight(_), width: shift_width), left: word, right: position)) =
     values.get(shifted.index)? else { return None }
-  let tests_one_bit = find_integer_constant(values, zero) == Some(0) && find_integer_constant(values, one) == Some(1)
-  if tests_one_bit && mask_width == width && shift_width == width && find_integer_constant(values, position) is None {
+  let tests_one_bit = ssa.constant_of(values, zero) == Some(0) && ssa.constant_of(values, one) == Some(1)
+  if tests_one_bit && mask_width == width && shift_width == width && ssa.constant_of(values, position) is None {
     Some(TestedBit(comparison: equality, width, word, position))
   } else {
     None
   }
 }
 
-fn mask_tested_bits(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
+internal fn mask_tested_bits(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
   let draft = function.draft()
   var tested: List[(ssa.ValueId, TestedBit)] = []
   for index, value in draft.values.enumerate() {
     if find_tested_bit(draft.values, value) is Some(bit) { mut tested.push((ssa.ValueId(index), bit)) }
   }
   if tested.is_empty() { return Ok(own function) }
-  let nest = function.find_loops()
+  let nest = function.graph().loops()
   var homes = find_homes(draft)
   var masked: List[(ssa.ValueId, TestedBit)] = []
   for (value, bit) in tested {
@@ -1204,20 +1020,18 @@ fn mask_tested_bits(function: own checker.Function) -> Result[checker.Function, 
   var renaming = ssa.Renaming.empty()
   for (value, (comparison, width, word, position)) in masked {
     let type = scalar.Scalar.Integer(width)
-    let one = rewriting.add_value(mut values, ssa.Value.Computed(ssa.Operation.Constant(type, bits: 1)))
-    let zero = rewriting.add_value(mut values, ssa.Value.Computed(ssa.Operation.Constant(type, bits: 0)))
+    let one = ssa.add_operation(mut values, ssa.Operation.Constant(type, bits: 1))
+    let zero = ssa.add_operation(mut values, ssa.Operation.Constant(type, bits: 0))
     let shift_left = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.ShiftLeft, width)
-    let mask = rewriting.add_value(mut values, ssa.Value.Computed(ssa.Operation.Binary(operator: shift_left, left: one, right: position)))
+    let mask = ssa.add_operation(mut values, ssa.Operation.Binary(operator: shift_left, left: one, right: position))
     let conjunction = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.And, width)
-    let bit = rewriting.add_value(mut values, ssa.Value.Computed(ssa.Operation.Binary(operator: conjunction, left: word, right: mask)))
+    let bit = ssa.add_operation(mut values, ssa.Operation.Binary(operator: conjunction, left: word, right: mask))
     let test = meaning.Comparison.OfIntegers(comparison, width)
     let masked_test = ssa.Operation.Compare(comparison: test, left: bit, right: zero)
-    mut renaming.insert(value, rewriting.add_value(mut values, ssa.Value.Computed(masked_test)))
+    mut renaming.insert(value, ssa.add_operation(mut values, masked_test))
   }
-  (own opened.shell).close(ssa.compact(ssa.substitute(ssa.Code(own values, blocks: own opened.code.blocks), renaming)))
+  (own opened.shell).close(compaction.substitute(ssa.Code(own values, blocks: own opened.code.blocks), renaming))
 }
-
-type HeaderEdges(entries: List[ssa.Edge], back_edges: List[ssa.Edge])
 
 type InductionVariable(header: ssa.BlockId, position: UInt64, step: Int64)
 
@@ -1253,24 +1067,6 @@ type AddedPointer(
   stride: UInt64,
   next: ssa.ValueId,
 )
-
-fn collect_header_edges(blocks: List[ssa.Block]) -> Map[ssa.BlockId, HeaderEdges] {
-  var edges_by_header: Map[ssa.BlockId, HeaderEdges] = [:]
-  for source_index, block in blocks.enumerate() {
-    for edge_position in 0..block.terminator.edge_count() {
-      let edge = block.terminator.edge(edge_position)
-      if edge.target.index > 0 {
-        let grouped = mut edges_by_header.get_or_insert(edge.target, default: HeaderEdges(entries: [], back_edges: []))
-        if source_index < edge.target.index {
-          mut grouped.entries.push(copy edge)
-        } else {
-          mut grouped.back_edges.push(copy edge)
-        }
-      }
-    }
-  }
-  edges_by_header
-}
 
 fn max_added_pointers_per_header() -> UInt64
   cost time O(1)
@@ -1316,9 +1112,9 @@ fn constant_step(values: List[ssa.Value], parameter: ssa.ValueId, argument: ssa.
   match values.get(argument.index) {
     Some(Computed(Binary(operator: OnIntegers(operator: Add, width), left, right))) => {
       let bits = if left == parameter {
-        addresses.constant_of(values, right)?
+        ssa.constant_of(values, right)?
       } else if right == parameter {
-        addresses.constant_of(values, left)?
+        ssa.constant_of(values, left)?
       } else {
         return None
       }
@@ -1329,7 +1125,7 @@ fn constant_step(values: List[ssa.Value], parameter: ssa.ValueId, argument: ssa.
       if left != parameter {
         return None
       }
-      let bits = addresses.constant_of(values, right)?
+      let bits = ssa.constant_of(values, right)?
       let positive = sign_extend_step(bits, width)
       let step = integers.checked_subtract(0, positive)?
       if step == 0 { None } else { Some(step) }
@@ -1338,38 +1134,26 @@ fn constant_step(values: List[ssa.Value], parameter: ssa.ValueId, argument: ssa.
   }
 }
 
-fn common_back_edge_step(
-  values: List[ssa.Value],
-  parameter: ssa.ValueId,
-  position: UInt64,
-  back_edges: List[ssa.Edge],
+fn find_common_step(
+  draft: ssa.Draft, back_edges: List[graph.IncomingEdge], parameter: ssa.ValueId, position: UInt64,
 ) -> Option[Int64] {
   var agreed: Option[Int64] = None
   for edge in back_edges {
-    let argument = edge.arguments.get(position)?
-    let step = constant_step(values, parameter, argument)?
-    match agreed {
-      None => agreed = Some(step)
-      Some(expected) if expected != step => return None
-      Some(_) => {}
-    }
+    let step = constant_step(draft.values, parameter, argument: edge.find_argument(draft.blocks, position)?)?
+    if agreed is Some(expected) && expected != step { return None }
+    agreed = Some(step)
   }
   agreed
 }
 
-fn find_induction_variables(draft: ssa.Draft) -> Map[ssa.ValueId, InductionVariable] {
-  let edges_by_header = collect_header_edges(draft.blocks)
+fn find_induction_variables(draft: ssa.Draft, flow: graph.Graph) -> Map[ssa.ValueId, InductionVariable] {
   var variables: Map[ssa.ValueId, InductionVariable] = [:]
-  for header, grouped in edges_by_header {
-    if grouped.entries.is_empty() || grouped.back_edges.is_empty() {
-      continue
-    }
-    let Some(block) = draft.blocks.get(header.index) else {
-      continue
-    }
+  for index, block in draft.blocks.enumerate() {
+    let header = ssa.BlockId(index)
+    if index >= flow.block_count() || !flow.loops().heads_loop(header) { continue }
     for position, parameter in block.parameters.enumerate() {
-      if ssa.find_scalar_type(draft.values, parameter) is Some(Integer(_))
-        && common_back_edge_step(draft.values, parameter, position, grouped.back_edges) is Some(step)
+      if ssa.width_of(draft.values, parameter) is Some(_)
+        && find_common_step(draft, flow.back_edges(header), parameter, position) is Some(step)
       {
         mut variables.insert(parameter, InductionVariable(header, position, step))
       }
@@ -1449,19 +1233,12 @@ fn append_edge_arguments(
   for item in added {
     if is_entry {
       if edge.arguments.get(item.index_position) is Some(initial_index) {
-        let initial_pointer = if addresses.constant_of(values, initial_index) == Some(0) {
+        let initial_pointer = if ssa.constant_of(values, initial_index) == Some(0) {
           item.base
         } else {
-          let computed = ssa.ValueId(values.length())
-          mut values.push(
-            ssa.Value.Computed(
-              ssa.Operation.ElementAddress(
-                base: item.base,
-                index: initial_index,
-                stride: item.stride,
-                offset: 0,
-              ),
-            ),
+          let computed = ssa.add_operation(
+            mut values,
+            ssa.Operation.ElementAddress(base: item.base, index: initial_index, stride: item.stride, offset: 0),
           )
           computed
         }
@@ -1508,9 +1285,9 @@ fn append_terminator_arguments(
   }
 }
 
-fn reduce_induction_addresses(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
+internal fn reduce_induction_addresses(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
   let draft = function.draft()
-  let induction_variables = find_induction_variables(draft)
+  let induction_variables = find_induction_variables(draft, function.graph())
   if induction_variables.is_empty() {
     return Ok(own function)
   }
@@ -1518,9 +1295,9 @@ fn reduce_induction_addresses(function: own checker.Function) -> Result[checker.
   for _, induction in induction_variables {
     mut active_headers.insert(induction.header)
   }
-  let nest = function.find_loops()
+  let nest = function.graph().loops()
   let used_by_header = find_loop_uses(draft, nest, active_headers)
-  let dominators = function.dominators()
+  let dominators = function.graph().dominators()
   let refined = addresses.locate_refinements(draft)
   var homes = find_homes(draft)
   var candidates: List[ReducedAddress] = []
@@ -1578,20 +1355,13 @@ fn reduce_induction_addresses(function: own checker.Function) -> Result[checker.
   }
   let opened = (own function).open()
   var values = own opened.code.values
-  let zero = ssa.ValueId(values.length())
-  mut values.push(
-    ssa.Value.Computed(ssa.Operation.Constant(type: scalar.Scalar.Integer(scalar.Width.Bits64), bits: 0)),
-  )
+  let zero = ssa.add_operation(mut values, ssa.Operation.Constant(type: scalar.Scalar.Integer(scalar.Width.Bits64), bits: 0))
   var added_by_header: Map[ssa.BlockId, List[AddedPointer]] = [:]
   var renaming = ssa.Renaming.empty()
   for candidate in candidates {
-    let pointer = ssa.ValueId(values.length())
-    mut values.push(ssa.Value.Parameter(ssa.ValueType.Scalar(scalar.Scalar.Pointer)))
-    let next_pointer = ssa.ValueId(values.length())
-    mut values.push(
-      ssa.Value.Computed(
-        ssa.Operation.ElementAddress(base: pointer, index: zero, stride: 1, offset: candidate.step_bytes),
-      ),
+    let pointer = ssa.add_value(mut values, ssa.Value.Parameter(ssa.ValueType.Scalar(scalar.Scalar.Pointer)))
+    let next_pointer = ssa.add_operation(
+      mut values, ssa.Operation.ElementAddress(base: pointer, index: zero, stride: 1, offset: candidate.step_bytes),
     )
     mut added_by_header
       .get_or_insert(candidate.header, default: [])
@@ -1608,11 +1378,8 @@ fn reduce_induction_addresses(function: own checker.Function) -> Result[checker.
       if original.offset == 0 {
         mut renaming.insert(original.value, pointer)
       } else {
-        let shifted = ssa.ValueId(values.length())
-        mut values.push(
-          ssa.Value.Computed(
-            ssa.Operation.ElementAddress(base: pointer, index: zero, stride: 1, offset: original.offset),
-          ),
+        let shifted = ssa.add_operation(
+          mut values, ssa.Operation.ElementAddress(base: pointer, index: zero, stride: 1, offset: original.offset),
         )
         mut renaming.insert(original.value, shifted)
       }
@@ -1643,6 +1410,6 @@ fn reduce_induction_addresses(function: own checker.Function) -> Result[checker.
   let keep_definition = fn(value: ssa.ValueId) { value }
   let renamed_values = values.map(fn(value) { ssa.rename_value(value, rename_use) })
   for block in mut blocks { ssa.rename_block(mut block, rename_use, rename_definition: keep_definition) }
-  let code = ssa.compact(ssa.Code(values: own renamed_values, own blocks))
+  let code = compaction.compact(ssa.Code(values: own renamed_values, own blocks))
   (own opened.shell).close(own code)
 }

@@ -1,20 +1,15 @@
 use backend.signature
 use backend.ssa
+use backend.ssa.compaction
 use backend.ssa.dominance
-use backend.ssa.loop_nests
+use backend.ssa.graph
 use backend.ssa.memory_flow
 use backend.ssa.memory_places
 use backend.ssa.slot_reach
-use backend.ssa.typed_values
 use backend.ssa.value_homes
 use backend.symbol
 
-internal type Facts(
-  dominators: dominance.Dominators,
-  slot_addresses: List[List[ssa.SlotId]],
-  proof homes: List[Option[dominance.Point]],
-  proof trace: Sequence[memory_flow.Passage],
-)
+internal type Facts(flow: graph.Graph, slot_addresses: slot_reach.SlotAddresses, homes: List[Option[dominance.Point]])
 
 internal transparent proof fn names_known_parts(draft: ssa.Draft) -> Bool {
   draft.blocks.length() >= 1
@@ -29,56 +24,39 @@ internal transparent proof fn names_known_parts(draft: ssa.Draft) -> Bool {
     && (forall i in 0..draft.regions.length() => memory_places.is_apart_from_earlier(draft.regions, index: i))
 }
 
-internal transparent proof fn is_placed(draft: ssa.Draft, facts: Facts) -> Bool
-  requires ssa.values_are_ordered(draft.values)
-{
-  facts.dominators.block_count() == draft.blocks.length()
-    && value_homes.place_values(draft.values, draft.blocks, facts.dominators) is Ok(homes)
-    && identical(homes, facts.homes)
-    && value_homes.are_placed(facts.homes, facts.dominators, draft.values, draft.blocks)
+internal transparent proof fn is_placed(draft: ssa.Draft, facts: Facts) -> Bool {
+  let dominators = facts.flow.dominators()
+  facts.flow.block_count() == draft.blocks.length()
+    && value_homes.are_placed(facts.homes, dominators, draft.values, draft.blocks)
     && (forall i in 0..draft.blocks.length() =>
-      value_homes.has_available_operands(facts.homes, facts.dominators, draft.blocks[i], identifier: ssa.BlockId(i)))
-    && (forall i in 0..draft.blocks.length() =>
-      memory_flow.has_available_arguments(facts.homes, facts.dominators, draft.values, draft.blocks[i], identifier: ssa.BlockId(i)))
-    && (forall i in 0..draft.blocks.length() => dominance.follows_tree(facts.dominators, draft.blocks[i], identifier: ssa.BlockId(i)))
+      value_homes.has_available_operands(facts.homes, dominators, draft.blocks[i], identifier: ssa.BlockId(i))
+        && value_homes.has_available_arguments(
+          facts.homes, dominators, draft.values, draft.blocks[i], identifier: ssa.BlockId(i),
+        ))
 }
 
-internal transparent proof fn is_typed(draft: ssa.Draft) -> Bool
-  requires draft.blocks.length() >= 1
-{
-  ssa.list_scalar_types(draft.values, draft.blocks[0].parameters) == draft.signature().parameters()
-    && (forall i in 0..draft.blocks.length() =>
-      typed_values.block_is_typed(draft.header, draft.values, draft.blocks[i], draft.signature().results()))
-    && (forall i in 0..draft.blocks.length() => typed_values.edges_are_typed(draft.values, draft.blocks, draft.blocks[i]))
-    && (forall i in 0..draft.values.length() => typed_values.computed_value_is_typed(draft.values, value: ssa.ValueId(i)))
-}
+type Checking = AfterEachRewrite | Deferred
 
-internal transparent proof fn is_traced(draft: ssa.Draft, facts: Facts) -> Bool
-  requires draft.blocks.length() >= 1
-{
-  facts.trace.length() == draft.blocks.length()
-    && (forall region in 0..facts.trace[0].inherited.length() => facts.trace[0].inherited[region] is None)
-    && (forall i in 0..draft.blocks.length() => memory_flow.records(draft, facts.trace[i], block: i))
-    && (forall i in 0..draft.blocks.length() => memory_flow.exits_linearly(draft, facts.trace[0], facts.trace[i], block: i))
-    && (forall i in 0..draft.blocks.length() => memory_flow.edges_are_linear(draft, facts.trace, block: i))
-}
-
-public opaque type Function(draft: ssa.Draft, region_facts: memory_flow.RegionFacts, facts: Facts)
+public opaque type Function(
+  draft: ssa.Draft, region_facts: memory_flow.RegionFacts, facts: Facts, checking: Checking,
+)
   invariant region_facts.describe(draft.regions)
   invariant names_known_parts(draft)
   invariant is_placed(draft, facts)
-  invariant is_typed(draft)
-  invariant is_traced(draft, facts)
-  invariant slot_reach.slot_accesses_covered(draft, facts.slot_addresses)
 
-fn examine(draft: ssa.Draft, region_facts: memory_flow.RegionFacts) -> Result[Facts, ssa.Violation]
-  requires region_facts.describe(draft.regions)
+fn describe_flow(blocks: List[ssa.Block], earlier: own Option[graph.Graph]) -> Result[graph.Graph, ssa.Violation]
+  ensures result is Ok(flow) ==> flow.block_count() == blocks.length()
+{
+  if own earlier is Some(known) && known.describes(blocks) { return Ok(own known) }
+  graph.Graph.of(graph.list_successors(blocks))
+}
+
+fn establish_facts(
+  draft: ssa.Draft, earlier: own Option[graph.Graph],
+) -> Result[Facts, ssa.Violation]
   requires forall i in 0..draft.regions.length() => memory_places.is_apart_from_earlier(draft.regions, index: i)
   ensures result is Ok(_) ==> names_known_parts(draft)
   ensures result is Ok(facts) ==> is_placed(draft, facts)
-  ensures result is Ok(_) ==> draft.blocks.length() >= 1 && is_typed(draft)
-  ensures result is Ok(facts) ==> draft.blocks.length() >= 1 && is_traced(draft, facts)
-  ensures result is Ok(facts) ==> slot_reach.slot_accesses_covered(draft, facts.slot_addresses)
 {
   if draft.blocks.is_empty() {
     return Err(ssa.Violation.NoEntryBlock)
@@ -133,24 +111,43 @@ fn examine(draft: ssa.Draft, region_facts: memory_flow.RegionFacts) -> Result[Fa
   proof {
     assert names_known_parts(draft)
   }
+  let flow = describe_flow(draft.blocks, own earlier)?
+  let homes = value_homes.place_values(draft.values, draft.blocks, flow.dominators())?
+  value_homes.require_uses(homes, flow.dominators(), draft.values, draft.blocks)?
+  Ok(Facts(own flow, slot_addresses: slot_reach.find_slot_addresses(draft), own homes))
+}
+
+fn check_memory(draft: ssa.Draft, region_facts: memory_flow.RegionFacts, facts: Facts) -> Result[Unit, ssa.Violation]
+  requires region_facts.describe(draft.regions) && facts.flow.block_count() == draft.blocks.length()
+  requires forall i in 0..draft.blocks.length() => ssa.block_is_declared(draft.header, draft.blocks[i])
+{
   memory_flow.check_entry(draft)?
-  let slot_addresses = slot_reach.check_slot_accesses(draft, region_facts.slots)?
-  let dominators = dominance.find_dominators(draft.blocks)?
-  let homes = value_homes.place_values(draft.values, draft.blocks, dominators)?
-  let placement = value_homes.Placement(own homes, own dominators)
-  let traced = memory_flow.trace_blocks(draft, region_facts, placement)?
-  memory_flow.check_joins(draft, traced)?
-  Ok(Facts(dominators: own placement.dominators, own slot_addresses, homes: placement.homes, trace: traced.trace))
+  slot_reach.check_slot_accesses(draft, region_facts.slots, facts.slot_addresses)?
+  memory_flow.check_contents(draft, region_facts, facts.flow)
 }
 
 public fn check(draft: own ssa.Draft) -> Result[Function, ssa.Violation] {
   memory_places.check_regions(draft.regions)?
   let region_facts = memory_flow.RegionFacts.of(draft.regions)
-  let facts = examine(draft, region_facts)?
-  Ok(Function(own draft, own region_facts, own facts))
+  let facts = establish_facts(draft, earlier: None)?
+  check_memory(draft, region_facts, facts)?
+  Ok(Function(own draft, own region_facts, own facts, checking: Checking.AfterEachRewrite))
 }
 
-public opaque type Shell(header: ssa.Header, regions: List[ssa.Region], region_facts: memory_flow.RegionFacts)
+public fn Function.defer_memory_checks(own self) -> Function {
+  Function(
+    draft: own self.draft, region_facts: own self.region_facts, facts: own self.facts, checking: Checking.Deferred,
+  )
+}
+
+public fn Function.check_deferred(self) -> Result[Unit, ssa.Violation] {
+  if self.checking is Deferred { check_memory(self.draft, self.region_facts, self.facts) } else { Ok(Unit) }
+}
+
+public opaque type Shell(
+  header: ssa.Header, regions: List[ssa.Region], region_facts: memory_flow.RegionFacts, flow: graph.Graph,
+  checking: Checking,
+)
   invariant region_facts.describe(regions)
   invariant forall i in 0..regions.length() => memory_places.is_apart_from_earlier(regions, index: i)
 
@@ -162,6 +159,7 @@ public fn Function.open(own self) -> Opened
   Opened(
     shell: Shell(
       header: own self.draft.header, regions: own self.draft.regions, region_facts: own self.region_facts,
+      flow: own self.facts.flow, checking: self.checking,
     ),
     code: ssa.Code(values: own self.draft.values, blocks: own self.draft.blocks),
   )
@@ -172,7 +170,7 @@ public fn Shell.name_referent(mut self, referent: own symbol.Referent) -> ssa.Re
 }
 
 public fn Shell.place_in_slots(own self, placements: List[ssa.SlotPlacement]) -> Result[Shell, ssa.Violation] {
-  let (header, regions, ..) = own self
+  let (header, regions, flow, checking, ..) = own self
   var extended = own header
   var placed = own regions
   for (region, slot) in placements {
@@ -184,7 +182,7 @@ public fn Shell.place_in_slots(own self, placements: List[ssa.SlotPlacement]) ->
   }
   memory_places.check_regions(placed)?
   let region_facts = memory_flow.RegionFacts.of(placed)
-  Ok(Shell(header: own extended, regions: own placed, own region_facts))
+  Ok(Shell(header: own extended, regions: own placed, own region_facts, own flow, checking))
 }
 
 public fn Shell.close(own self, code: own ssa.Code) -> Result[Function, ssa.Violation] {
@@ -195,8 +193,10 @@ public fn Shell.close(own self, code: own ssa.Code) -> Result[Function, ssa.Viol
     blocks: own code.blocks,
   )
   let region_facts = own self.region_facts
-  let facts = examine(draft, region_facts)?
-  Ok(Function(own draft, own region_facts, own facts))
+  let checking = self.checking
+  let facts = establish_facts(draft, earlier: Some(own self.flow))?
+  if checking is AfterEachRewrite { check_memory(draft, region_facts, facts)? }
+  Ok(Function(own draft, own region_facts, own facts, checking))
 }
 
 public fn Shell.call_known_functions(mut self, code: own ssa.Code) -> ssa.Code {
@@ -218,21 +218,21 @@ public fn Function.rewrite(own self, code: own ssa.Code) -> Result[Function, ssa
 
 internal fn Function.is_compact(self) -> Bool {
   let (values, blocks, ..) = self.draft
-  ssa.list_reachable_blocks(blocks).length() == blocks.length()
-    && ssa.find_used(values, blocks, ssa.Renaming.empty()).has_entered_all()
+  compaction.list_reachable_blocks(blocks).length() == blocks.length()
+    && compaction.find_used(values, blocks, ssa.Renaming.empty()).has_entered_all()
 }
 
 public fn Function.substitute(own self, replacements: ssa.Renaming) -> Result[Function, ssa.Violation] {
   if replacements.is_empty() && self.is_compact() { return Ok(own self) }
   let opened = (own self).open()
-  (own opened.shell).close(ssa.substitute(own opened.code, replacements))
+  (own opened.shell).close(compaction.substitute(own opened.code, replacements))
 }
 
 public fn Function.draft(self) -> view ssa.Draft
   views self
   ensures identical(result, self.draft)
   ensures result.blocks.length() >= 1
-  ensures result.blocks.length() == self.dominators().block_count()
+  ensures result.blocks.length() == self.graph().block_count()
   ensures ssa.values_are_ordered(result.values)
   ensures ssa.contents_name_regions(result.values, count: result.regions.length())
   ensures ssa.slot_addresses_name_slots(result.values, count: result.header.slots.length())
@@ -247,73 +247,16 @@ public fn Function.draft(self) -> view ssa.Draft
 }
 
 public fn Function.reaches_slot(self, value: ssa.ValueId) -> Bool
-  ensures result == slot_reach.value_reaches_slot(self.facts.slot_addresses, value)
 {
-  value.index < self.facts.slot_addresses.length() && !self.facts.slot_addresses[value.index].is_empty()
+  !self.facts.slot_addresses.slots_of(value).is_empty()
 }
 
-public fn Function.dominators(self) -> view dominance.Dominators
+public fn Function.graph(self) -> view graph.Graph
   views self
-  ensures identical(result, self.facts.dominators)
+  ensures identical(result, self.facts.flow)
   cost time O(1)
 {
-  self.facts.dominators
-}
-
-public proof fn Function.homes(self) -> List[Option[dominance.Point]]
-  ensures identical(result, self.facts.homes)
-  ensures result.length() == self.draft().values.length()
-{
-  self.facts.homes
-}
-
-internal fn Function.find_homes(self) -> List[Option[dominance.Point]]
-  ensures identical(result, self.homes())
-{
-  let placed = value_homes.place_values(self.draft.values, self.draft.blocks, self.facts.dominators)
-  match own placed {
-    Ok(homes) => own homes
-    Err(_) => unreachable
-  }
-}
-
-public theorem uses_are_available(function: Function, block: ssa.BlockId)
-  requires block.index < function.draft().blocks.length()
-  ensures value_homes.has_available_operands(
-    function.homes(),
-    function.dominators(),
-    function.draft().blocks[block.index],
-    identifier: block,
-  )
-  ensures memory_flow.has_available_arguments(
-    function.homes(),
-    function.dominators(),
-    function.draft().values,
-    function.draft().blocks[block.index],
-    identifier: block,
-  )
-{}
-
-public theorem computed_values_follow_their_operands(function: Function, value: ssa.ValueId)
-  requires value.index < function.draft().values.length()
-  ensures value_homes.is_placed_after_operands(function.homes(), function.dominators(), function.draft().values, value)
-{}
-
-public theorem definitions_are_homes(function: Function, block: ssa.BlockId)
-  requires block.index < function.draft().blocks.length()
-  ensures value_homes.defines_values(function.homes(), function.draft().blocks[block.index], identifier: block)
-{}
-
-public theorem regions_are_separate(function: Function, region: ssa.RegionId)
-  requires region.index < function.draft().regions.length()
-  ensures memory_places.is_apart_from_earlier(function.draft().regions, region.index)
-{}
-
-public proof fn Function.trace(self) -> Sequence[memory_flow.Passage]
-  ensures identical(result, self.facts.trace)
-  ensures result.length() == self.draft().blocks.length()
-{
-  self.facts.trace
+  self.facts.flow
 }
 
 public fn Function.symbol(self) -> symbol.Symbol
@@ -322,8 +265,10 @@ public fn Function.symbol(self) -> symbol.Symbol
   self.draft.header.function.symbol
 }
 
-public fn Function.find_loops(self) -> loop_nests.LoopNest
-  ensures result.depths().length() == self.draft().blocks.length()
+internal fn Function.homes(self) -> view List[Option[dominance.Point]]
+  views self
+  ensures result.length() == self.draft().values.length()
+  cost time O(1)
 {
-  loop_nests.find_loops(self.draft().blocks)
+  self.facts.homes
 }
