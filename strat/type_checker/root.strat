@@ -7,6 +7,7 @@ use core.walk
 use declarations.names
 use standard_library.intrinsic
 use standard_library.well_known
+use support.diagnostic
 use support.language
 use support.path
 use support.source
@@ -437,11 +438,29 @@ public fn check_batch(
     }
     for id in ids {
       if !(id is Test(_)) { continue }
-      let declaration = mut program.tests[id]
-      declaration.providers = groups.select(declaration)
-      for provider in declaration.providers { mut selections[id].signature.insert(provider) }
+      let providers_for_test = groups.select(program.tests[id])
+      for provider in providers_for_test { mut selections[id].signature.insert(provider) }
+      program.tests[id].providers = own providers_for_test
+      let declaration = program.tests[id]
+      if check_entry_uses(
+        declaration.uses, declaration.header.origin.node(), interface.Recipient.Test,
+        program, inputs.program, groups.modules.get(declaration.header.module),
+      ) is Err(reason) {
+        mut failures.push(CheckFailure(id, own reason))
+      }
+    }
+    if !failures.is_empty() { return CheckedBatch(program: Err(own failures), own selections) }
+  }
+  for id, function in program.functions {
+    if !function.header.path.is_entry_point() { continue }
+    if check_entry_uses(
+      function.effects.uses, function.header.origin.node(), interface.Recipient.Main,
+      program, inputs.program, None,
+    ) is Err(reason) {
+      mut failures.push(CheckFailure(id, own reason))
     }
   }
+  if !failures.is_empty() { return CheckedBatch(program: Err(own failures), own selections) }
   CheckedBatch(program: Ok(own program), own selections)
 }
 
@@ -642,12 +661,44 @@ fn check_parameter(
   ))
 }
 
+fn has_real_implementation(
+  capability: identity.DefinitionId.Capability,
+  program: core.Program,
+  loaded: core.Program,
+) -> Bool {
+  if identity.find_builtin_capability(capability.stable_key()) is Some(_) { return true }
+  if program.capabilities.get(capability) is Some((system_provider: Some(_), ..)) { return true }
+  if loaded.capabilities.get(capability) is Some((system_provider: Some(_), ..)) { return true }
+  false
+}
+
+fn check_entry_uses(
+  uses: types.CapabilitySet,
+  origin: source.NodeId,
+  recipient: interface.Recipient,
+  program: core.Program,
+  loaded: core.Program,
+  module_providers: Option[view Map[identity.DefinitionId.Capability, identity.DefinitionId.TestProvider]],
+) -> Result[Unit, Failure] {
+  for entry in uses.members {
+    let Named(capability) = entry.capability else { continue }
+    if has_real_implementation(capability, program, loaded) { continue }
+    if module_providers is Some(available) && available.contains(capability) { continue }
+    return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.NoRealImplementation(
+      origin,
+      written: diagnostic.NodeRange(first: origin, rest: []),
+      recipient,
+    )))
+  }
+  Ok(Unit)
+}
+
 fn valid_main(parameters: List[core.Parameter], output: types.Type) -> Bool {
   if !(output is Primitive(Unit)) &&
     !(output is Named((definition, ..)) && identity.find_well_known_item(definition.stable_key()) is Some(ExitCode))
   { return false }
   if parameters.is_empty() { return true }
-  let Some((type: (type: Named((definition, arguments)), is_proof: false, mode: Read | Own), ..)) = parameters.first() else { return false }
+  let Some((type: (type: Named((definition, arguments)), is_proof: false, mode: Read), ..)) = parameters.first() else { return false }
   parameters.length() == 1 && identity.find_well_known_item(definition.stable_key()) is Some(List)
     && arguments.first() is Some(Named((definition: element, ..)))
     && identity.find_well_known_item(element.stable_key()) is Some(String)
@@ -754,6 +805,16 @@ fn prepare_callable(
   )?
   let has_run_forever = effects.uses.members.any(fn(entry) { entry.capability is Builtin(RunForever) })
   for clause in signature.clauses {
+    if id is Operation(_) && clause.syntax is Uses(capabilities) {
+      for entry in capabilities {
+        if !entry.unless_values.is_empty() {
+          let target = requirements.reference(resolved, entry.capability)?
+          if !(target is Builtin(RunForever)) {
+            return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.MisplacedValueCondition(origin: entry.capability.id)))
+          }
+        }
+      }
+    }
     let Cost(cost) = clause.syntax else { continue }
     if has_run_forever && cost.resource is Metric(Time) {
       return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.TimeOfRunForever(origin: clause.id)))
@@ -1076,6 +1137,17 @@ fn check_block(
     }
     _ => return Err(Failure.MissingInput)
   }
+  if function.receiver is Some(self_parameter) {
+    constraints.check_annotation(callees, mut cache, bounds, self_parameter.type, self_parameter.binding.origin.node(), mut body)?
+  }
+  for parameter in function.parameters {
+    constraints.check_annotation(callees, mut cache, bounds, parameter.type.type, parameter.binding.origin.node(), mut body)?
+  }
+  let result_origin = match output {
+    Some(annotation) => annotation.id
+    None => function.declaration.header.origin.node()
+  }
+  constraints.check_annotation(callees, mut cache, bounds, function.result, result_origin, mut body)?
   var callbacks: List[(UInt64, core.CallbackContract)] = []
   let offset: UInt64 = if receiver is Some(_) { 1 } else { 0 }
   if parameters.length() < offset { return Err(Failure.MissingInput) }
@@ -1089,6 +1161,14 @@ fn check_block(
       }
     }
   }
+  let records = callees.records(cache)
+  let receiver_has_potential = receiver is Some(self_parameter)
+    && self_parameter.mode is Mut | Own
+    && records.has_potential(self_parameter.type)
+  let has_potential_parameter = receiver_has_potential || function.parameters.any(fn(parameter) {
+    !parameter.type.is_proof && parameter.type.mode is Mut | Own && records.has_potential(parameter.type.type)
+  })
+  contracts.check_amortized(function.clauses, has_potential_parameter)?
   var contract = infer_contract(callees, mut cache, scope, function.clauses, mut body)?
   if output is Some(annotation) {
     contract.returned_callback = contracts.callback(callees, mut cache, scope, annotation, function.result, mut body)?
@@ -1277,9 +1357,22 @@ internal fn body_annotation(
   uses Panic, RunForever, CoreInput
 {
   let available = callees.records(cache)
+  let owner_storage: Option[types.Type] = match scope.receiver {
+    Some(_) => None
+    None => match scope.owner {
+      Some(id) => match available.find(id) {
+        Some(record) => Some(records.self_type(id, record.generics)?)
+        None => None
+      }
+      None => None
+    }
+  }
   let owner: Option[view types.Type] = match scope.receiver {
     Some(receiver) => Some(receiver.type)
-    _ => None
+    None => match owner_storage {
+      Some(type) => Some(type)
+      None => None
+    }
   }
   let type = available.check_annotation(scope.resolved, owner, annotation)?
   constraints.check_annotation(callees, mut cache, scope.bounds, type, annotation.id, mut body)?
@@ -1371,19 +1464,28 @@ fn assignment(
 ) -> Result[core.StatementKind, Failure]
   uses Panic, RunForever, CoreInput
 {
-  let left = if operator is Assign && target.syntax is Bracket(base, items)
-    && scope.resolved.find_bracket(target) is Some(Index | MethodBracket)
-  {
-    let input = write_expression(callees, mut cache, scope, base, sequences.Access.Mut, mut body)?
-    if type_properties.known_type(types.strip_wrappers(input.type)) is Some(item)
-      && item.collection_method(well_known.CollectionOperation.Assign) is Some(name)
-    {
-      return sequences.assign(callees, mut cache, scope, own input, name, items, value, target.id, mut body)
+  let left = if operator is Assign {
+    let inner = match target.syntax {
+      Mode(mode: Mut, inner) => inner
+      _ => target
     }
-    sequences.project(callees, mut cache, scope, own input, items, target.id, sequences.Access.Mut, mut body)?
+    if inner.syntax is Bracket(base, items) && scope.resolved.find_bracket(inner) is Some(Index | MethodBracket) {
+      let input = if target.syntax is Mode(mode: Mut, ..) {
+        infer_mode(callees, mut cache, scope, base, target.id, language.Mode.Mut, None, mut body)?
+      } else {
+        write_expression(callees, mut cache, scope, base, sequences.Access.Mut, mut body)?
+      }
+      if type_properties.known_type(types.strip_wrappers(input.type)) is Some(item)
+        && item.collection_method(well_known.CollectionOperation.Assign) is Some(name)
+      {
+        return sequences.assign(callees, mut cache, scope, own input, name, items, value, inner.id, mut body)
+      }
+      sequences.project(callees, mut cache, scope, own input, items, inner.id, sequences.Access.Mut, mut body)?
+    } else {
+      write_expression(callees, mut cache, scope, target, sequences.Access.Mut, mut body)?
+    }
   } else {
-    let access = if operator is Assign { sequences.Access.Mut } else { sequences.Access.Update }
-    write_expression(callees, mut cache, scope, target, access, mut body)?
+    write_expression(callees, mut cache, scope, target, sequences.Access.Update, mut body)?
   }
   let target_origin = left.origin
   var place = if left.kind is Read(_) {
@@ -1413,6 +1515,7 @@ fn assignment(
   Ok(match operator {
     Assign => core.StatementKind.Assign(target: own destination, value: own input)
     Compound(operation) => {
+      let input = refinements.operand(callees, mut cache, scope, own input, mut body)?
       let scalar = operators.scalar(scope.bounds, operation, input.type, origin)?
       core.StatementKind.CompoundAssign(target: own destination, operator: scalar, value: own input)
     }
@@ -2170,6 +2273,7 @@ fn infer_try(
     Read => infer_expression(callees, mut cache, scope, inner, target, mut body)?
     Mut | Own => infer_mode(callees, mut cache, scope, inner, inner.id, mode, target, mut body)?
   }
+  let input = refinements.operand(callees, mut cache, scope, own input, mut body)?
   let Some(output) = body.locals.result(scope.result).map(fn(type) { copy type }) else {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.TypesUndetermined(origin)]))
   }
@@ -3294,7 +3398,8 @@ fn block_needs_context(block: syntax.Node[syntax.Block]) -> Bool {
 }
 
 fn contains_variant(type: types.Type) -> Bool {
-  match types.strip_view(type) {
+  match type {
+    View(inner) => contains_variant(inner)
     Variants(..) => true
     Tuple(elements) => elements.any(contains_variant)
     _ => false
@@ -3861,7 +3966,10 @@ fn infer_lambda(
     parameters: inputs.map(fn(parameter) { copy parameter.type }),
     own result,
     own effects,
-    costs: [],
+    costs: match signature {
+      Some(expected_callback) => copy expected_callback.costs
+      None => []
+    },
   )
   Ok(core.Expression(
     node: mut body.fresh_node(), origin: core.Origin.Written(node: origin),
@@ -3966,11 +4074,15 @@ fn function_value(
   for parameter in parameters { mut inputs.push(copy parameter.type) }
   let Some(output) = output else { return Err(Failure.MissingInput) }
   let Some(effects) = effects else { return Err(Failure.MissingInput) }
+  let costs: List[types.CostSummary] = match callees.pending.get(target) {
+    Some(Ok(pending)) => records.summarize_cost_clauses(pending.resolved, pending.clauses)?
+    _ => []
+  }
   let type = types.Type.Function(types.FunctionType(
     parameters: own inputs,
     result: copy output,
     effects: if receiver is Some(_) { positional_effects(effects) } else { copy effects },
-    costs: [],
+    own costs,
   ))
   callees.require_types(mut cache, type, origin, mut body)?
   if expected is Some(context) { mut solutions.infer(type, context) }
