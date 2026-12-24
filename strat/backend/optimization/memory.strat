@@ -1439,68 +1439,242 @@ fn ranges_may_overlap(first: WrittenRange, second: WrittenRange) -> Bool {
   !(first.address.relate(first.bytes, second.address, second.bytes) is Disjoint)
 }
 
-fn is_isolated_private_slot_region(draft: ssa.Draft, escaped: Set[ssa.SlotId], region: ssa.RegionId) -> Bool {
-  let Some(described) = draft.regions.get(region.index) else {
-    return false
-  }
-  if described.places.is_empty() {
-    return false
-  }
-  var slots: Set[ssa.SlotId] = []
-  for place in described.places {
-    let SlotMemory(slot) = place.root else {
+fn is_exit_terminator(terminator: ssa.Terminator) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  terminator is Return(..) | TailCall(..) | Unreachable(..)
+}
+
+fn is_region_isolated(isolated: List[Bool], region: ssa.RegionId) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  if region.index < isolated.length() { isolated[region.index] } else { false }
+}
+
+fn is_byte_offset_path(path: List[signature.PathStep]) -> Bool
+  cost time O(path.length())
+  cost allocations == 0
+{
+  for step in path {
+    if !(step is Bytes(..)) {
       return false
-    }
-    if escaped.contains(slot) || !place.path.all(fn(step) { step is Bytes(..) }) {
-      return false
-    }
-    mut slots.insert(slot)
-  }
-  for index, other in draft.regions.enumerate() {
-    if index != region.index {
-      for place in other.places {
-        if place.root is SlotMemory(slot) && slots.contains(slot) {
-          return false
-        }
-      }
     }
   }
   true
 }
 
+fn block_can_eliminate_store(block: ssa.Block) -> Bool
+  cost time O(block.steps.length())
+  cost allocations == 0
+{
+  var has_store = false
+  var can_kill = is_exit_terminator(block.terminator)
+  for step in block.steps {
+    match step {
+      Store(..) => {
+        if has_store {
+          return true
+        }
+        has_store = true
+        if can_kill {
+          return true
+        }
+      }
+      Copy(..) | Discard(..) => {
+        if has_store {
+          return true
+        }
+        can_kill = true
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
+fn function_can_eliminate_store(draft: ssa.Draft) -> Bool
+  cost allocations == 0
+{
+  for block in draft.blocks {
+    if block_can_eliminate_store(block) {
+      return true
+    }
+  }
+  false
+}
+
+fn has_dead_region_candidate(draft: ssa.Draft) -> Bool
+  cost allocations == 0
+{
+  for block in draft.blocks {
+    if block_can_eliminate_store(block) {
+      if is_exit_terminator(block.terminator) {
+        return true
+      }
+      for step in block.steps {
+        if step is Discard(..) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+type IsolatedRegions(flags: List[Bool], any_isolated: Bool)
+
+fn find_isolated_private_regions(draft: ssa.Draft, escaped: Set[ssa.SlotId]) -> IsolatedRegions {
+  let region_count = draft.regions.length()
+  if region_count == 0 {
+    return IsolatedRegions(flags: [], any_isolated: false)
+  }
+  var slot_owner: Map[ssa.SlotId, UInt64] = [:]
+  for region_index, region in draft.regions.enumerate() {
+    for place in region.places {
+      if place.root is SlotMemory(slot) {
+        match slot_owner.get(slot) {
+          None => mut slot_owner.insert(slot, region_index)
+          Some(existing) => {
+            if existing != region_index {
+              mut slot_owner.insert(slot, region_count)
+            }
+          }
+        }
+      }
+    }
+  }
+  var flags: List[Bool] = []
+  var any_isolated = false
+  for region_index, region in draft.regions.enumerate() {
+    var isolated = !region.places.is_empty()
+    if isolated {
+      for place in region.places {
+        let SlotMemory(slot) = place.root else {
+          isolated = false
+          break
+        }
+        if escaped.contains(slot)
+          || !is_byte_offset_path(place.path)
+          || slot_owner.get(slot) != Some(region_index)
+        {
+          isolated = false
+          break
+        }
+      }
+    }
+    if isolated {
+      any_isolated = true
+    }
+    mut flags.push(isolated)
+  }
+  IsolatedRegions(own flags, any_isolated)
+}
+
+type DeadRegionState(default_dead: Bool, overrides: Map[ssa.RegionId, Bool])
+
+fn DeadRegionState.may_have_dead(self) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  self.default_dead || !self.overrides.is_empty()
+}
+
+fn DeadRegionState.is_dead(self, isolated: List[Bool], region: ssa.RegionId) -> Bool {
+  if !is_region_isolated(isolated, region) {
+    return false
+  }
+  match self.overrides.get(region) {
+    Some(dead) => dead
+    None => self.default_dead
+  }
+}
+
+fn DeadRegionState.mark_dead(mut self, isolated: List[Bool], region: ssa.RegionId) {
+  if is_region_isolated(isolated, region) {
+    if self.default_dead {
+      if !self.overrides.is_empty() {
+        mut self.overrides.remove(region)
+      }
+    } else {
+      mut self.overrides.insert(region, true)
+    }
+  }
+}
+
+fn DeadRegionState.mark_alive(mut self, isolated: List[Bool], region: ssa.RegionId) {
+  if !self.may_have_dead() {
+    return
+  }
+  if self.default_dead {
+    if is_region_isolated(isolated, region) {
+      mut self.overrides.insert(region, false)
+    }
+  } else {
+    mut self.overrides.remove(region)
+  }
+}
+
+fn filter_overlapping_ranges(
+  overwritten: mut Map[ssa.RegionId, List[WrittenRange]],
+  region: ssa.RegionId,
+  read_range: WrittenRange,
+) {
+  if overwritten.get(region) is Some(entries) {
+    if !entries.any(fn(entry) { ranges_may_overlap(entry, read_range) }) {
+      return
+    }
+    let retained = entries.filter(fn(entry) { !ranges_may_overlap(entry, read_range) })
+    if retained.is_empty() {
+      mut overwritten.remove(region)
+    } else {
+      mut overwritten.insert(region, own retained)
+    }
+  }
+}
+
 fn clear_overwritten_region(
   overwritten: mut Map[ssa.RegionId, List[WrittenRange]],
-  dead_regions: mut Set[ssa.RegionId],
+  dead: mut DeadRegionState,
+  isolated: List[Bool],
   values: List[ssa.Value],
   contents: ssa.ValueId,
 ) {
+  if overwritten.is_empty() && !dead.may_have_dead() {
+    return
+  }
   if ssa.find_region(values, contents) is Some(region) {
-    mut overwritten.insert(region, [])
-    mut dead_regions.remove(region)
+    if !overwritten.is_empty() {
+      mut overwritten.remove(region)
+    }
+    mut dead.mark_alive(isolated, region)
   }
 }
 
 fn eliminate_dead_stores(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
   let draft = function.draft()
+  if !function_can_eliminate_store(draft) {
+    return Ok(own function)
+  }
   let refined = addresses.locate_refinements(draft)
-  let escaped = find_escaped_slots(draft, refined)
-  var private_isolated: List[ssa.RegionId] = []
-  for index in 0..draft.regions.length() {
-    let region = ssa.RegionId(index)
-    if is_isolated_private_slot_region(draft, escaped, region) {
-      mut private_isolated.push(region)
-    }
+  let isolated = if has_dead_region_candidate(draft) {
+    let escaped = find_escaped_slots(draft, refined)
+    find_isolated_private_regions(draft, escaped)
+  } else {
+    IsolatedRegions(flags: [], any_isolated: false)
   }
   var dead_stores: Set[StepPosition] = []
   var sources: Map[ssa.ValueId, List[ssa.ValueId]] = [:]
   for block_index, block in draft.blocks.enumerate() {
-    var overwritten: Map[ssa.RegionId, List[WrittenRange]] = [:]
-    var dead_regions: Set[ssa.RegionId] = []
-    if block.terminator is Return(..) | TailCall(..) | Unreachable(..) {
-      for region in private_isolated {
-        mut dead_regions.insert(region)
-      }
+    if !block_can_eliminate_store(block) {
+      continue
     }
+    var overwritten: Map[ssa.RegionId, List[WrittenRange]] = [:]
+    var dead = DeadRegionState(
+      default_dead: isolated.any_isolated && is_exit_terminator(block.terminator),
+      overrides: [:],
+    )
     var remaining = block.steps.length()
     while remaining > 0
       invariant remaining <= block.steps.length()
@@ -1513,14 +1687,14 @@ fn eliminate_dead_stores(function: own ssa.Function) -> Result[ssa.Function, ssa
           if ssa.find_region(draft.values, contents.output) is Some(region)
             && ssa.find_scalar_type(draft.values, value) is Some(scalar_type)
           {
-            let written = WrittenRange(
-              address: addresses.locate(draft.values, refined, address),
-              bytes: scalar_type.bytes(scalar.PointerWidth.Bits64),
-            )
-            if dead_regions.contains(region) {
+            if dead.is_dead(isolated.flags, region) {
               mut dead_stores.insert(StepPosition(block: block_index, index: remaining))
               ssa.link(mut sources, contents.output, contents.input)
             } else {
+              let written = WrittenRange(
+                address: addresses.locate(draft.values, refined, address),
+                bytes: scalar_type.bytes(scalar.PointerWidth.Bits64),
+              )
               let later_writes = mut overwritten.get_or_insert(region, default: [])
               if later_writes.any(fn(covering) { range_covered_by(written, covering) }) {
                 mut dead_stores.insert(StepPosition(block: block_index, index: remaining))
@@ -1532,20 +1706,19 @@ fn eliminate_dead_stores(function: own ssa.Function) -> Result[ssa.Function, ssa
           }
         }
         Load(output, address, contents) => {
-          if ssa.find_region(draft.values, contents) is Some(region) {
-            mut dead_regions.remove(region)
+          if (!overwritten.is_empty() || dead.may_have_dead())
+            && ssa.find_region(draft.values, contents) is Some(region)
+          {
+            mut dead.mark_alive(isolated.flags, region)
             if overwritten.contains(region) {
               if ssa.find_scalar_type(draft.values, output) is Some(scalar_type) {
                 let read_range = WrittenRange(
                   address: addresses.locate(draft.values, refined, address),
                   bytes: scalar_type.bytes(scalar.PointerWidth.Bits64),
                 )
-                if overwritten.get(region) is Some(entries) {
-                  let retained = entries.filter(fn(entry) { !ranges_may_overlap(entry, read_range) })
-                  mut overwritten.insert(region, own retained)
-                }
+                filter_overlapping_ranges(mut overwritten, region, read_range)
               } else {
-                mut overwritten.insert(region, [])
+                mut overwritten.remove(region)
               }
             }
           }
@@ -1556,37 +1729,55 @@ fn eliminate_dead_stores(function: own ssa.Function) -> Result[ssa.Function, ssa
             let dst_range = WrittenRange(address: addresses.locate(draft.values, refined, address: target), bytes: count)
             mut overwritten.get_or_insert(dst_region, default: []).push(own dst_range)
           }
-          if ssa.find_region(draft.values, source_contents) is Some(src_region) {
-            mut dead_regions.remove(src_region)
-            if byte_count is Some(count) {
-              if overwritten.get(src_region) is Some(entries) {
+          if (!overwritten.is_empty() || dead.may_have_dead())
+            && ssa.find_region(draft.values, source_contents) is Some(src_region)
+          {
+            mut dead.mark_alive(isolated.flags, src_region)
+            if overwritten.contains(src_region) {
+              if byte_count is Some(count) {
                 let src_range = WrittenRange(
                   address: addresses.locate(draft.values, refined, address: source),
                   bytes: count,
                 )
-                let retained = entries.filter(fn(entry) { !ranges_may_overlap(entry, src_range) })
-                mut overwritten.insert(src_region, own retained)
+                filter_overlapping_ranges(mut overwritten, src_region, src_range)
+              } else {
+                mut overwritten.remove(src_region)
               }
-            } else {
-              mut overwritten.insert(src_region, [])
             }
           }
         }
         Discard(contents) => {
-          if ssa.find_region(draft.values, contents) is Some(region)
-            && is_isolated_private_slot_region(draft, escaped, region)
-          {
-            mut dead_regions.insert(region)
-          } else {
-            clear_overwritten_region(mut overwritten, mut dead_regions, draft.values, contents)
+          if ssa.find_region(draft.values, contents) is Some(region) {
+            if is_region_isolated(isolated.flags, region) {
+              mut dead.mark_dead(isolated.flags, region)
+            } else {
+              if !overwritten.is_empty() {
+                mut overwritten.remove(region)
+              }
+              mut dead.mark_alive(isolated.flags, region)
+            }
           }
         }
-        _ => {
-          for value in step.input_contents() {
-            clear_overwritten_region(mut overwritten, mut dead_regions, draft.values, value)
-          }
-          for value in step.definitions() {
-            clear_overwritten_region(mut overwritten, mut dead_regions, draft.values, value)
+        Refine(..) => {}
+        Allocate(contents, ..) | Free(contents, ..) | Adopt(contents, ..) | Absent(contents) => {
+          clear_overwritten_region(mut overwritten, mut dead, isolated.flags, draft.values, contents)
+        }
+        AtomicLoad(contents, ..) | AtomicUpdate(contents, ..) | AtomicCompareExchange(contents, ..) => {
+          clear_overwritten_region(mut overwritten, mut dead, isolated.flags, draft.values, contents.input)
+          clear_overwritten_region(mut overwritten, mut dead, isolated.flags, draft.values, contents.output)
+        }
+        Call(effects, ..) => {
+          if !overwritten.is_empty() || dead.may_have_dead() {
+            for value in effects.consumes {
+              clear_overwritten_region(mut overwritten, mut dead, isolated.flags, draft.values, value)
+            }
+            for value in effects.reads {
+              clear_overwritten_region(mut overwritten, mut dead, isolated.flags, draft.values, value)
+            }
+            for write in effects.writes {
+              clear_overwritten_region(mut overwritten, mut dead, isolated.flags, draft.values, write.input)
+              clear_overwritten_region(mut overwritten, mut dead, isolated.flags, draft.values, write.output)
+            }
           }
         }
       }
