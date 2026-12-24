@@ -6,9 +6,15 @@ use standard.numbers.integers
 
 type Span(start: UInt64, bits: UInt64)
 
-type Demand(bits: List[Span], floats: List[Span], is_whole: Bool, is_packed: Bool)
+type Demand(bits: List[Span], floats: List[Span], is_whole: Bool, is_packed: Bool, is_stored: Bool)
 
 type Piece(span: Span, type: scalar.Scalar)
+
+let too_many_spans: UInt64 = 9
+
+let halvings_to_byte: UInt64 = 3
+
+let max_stored_pieces: UInt64 = 2
 
 type Splitter(
   values: view List[ssa.Value],
@@ -83,11 +89,11 @@ fn Splitter.flatten_classes(mut self) {
 }
 
 fn empty_demand() -> Demand {
-  Demand(bits: [], floats: [], is_whole: false, is_packed: false)
+  Demand(bits: [], floats: [], is_whole: false, is_packed: false, is_stored: false)
 }
 
 fn add_span(spans: mut List[Span], span: Span) {
-  if spans.length() <= words.max_part_count && !spans.contains(span) { mut spans.push(span) }
+  if spans.length() < too_many_spans && !spans.contains(span) { mut spans.push(span) }
 }
 
 fn Splitter.demand_part(mut self, part: words.Part, is_float: Bool) {
@@ -107,6 +113,12 @@ fn Splitter.consume(mut self, value: ssa.ValueId, is_float: Bool) {
   let Some(word) = self.word_of(value) else { return }
   let is_single = word.parts.length() == 1 && word.parts[0].offset == 0
   for part in word.parts { mut self.demand_part(part, is_float: is_float && is_single) }
+}
+
+fn Splitter.mark_stored(mut self, value: ssa.ValueId) {
+  let class = self.class_of(value)
+  let demand = mut self.demands.get_or_insert(class, default: empty_demand())
+  demand.is_stored = true
 }
 
 fn is_float_bits(values: List[ssa.Value], value: ssa.ValueId) -> Bool {
@@ -163,6 +175,11 @@ fn Splitter.collect_demands(mut self, blocks: List[ssa.Block]) {
   }
   for block in blocks {
     for step in block.steps {
+      if step is Store(address, value, ..) && self.is_splittable(value) {
+        mut self.consume(address, is_float: false)
+        mut self.mark_stored(value)
+        continue
+      }
       for position in 0..step.operand_count() {
         mut self.consume(step.operand(position), is_float: false)
       }
@@ -187,7 +204,7 @@ fn Splitter.collect_demands(mut self, blocks: List[ssa.Block]) {
 
 fn cut(width: scalar.Width, spans: List[Span]) -> List[Span] {
   var pieces = [Span(start: 0, bits: words.bit_count(width))]
-  for _ in 0..3 {
+  for _ in 0..halvings_to_byte {
     var halved: List[Span] = []
     for piece in pieces {
       let is_crossed = spans.any(fn(span) {
@@ -208,11 +225,15 @@ fn cut(width: scalar.Width, spans: List[Span]) -> List[Span] {
   own pieces
 }
 
+fn are_worth_storing_apart(pieces: List[Piece]) -> Bool {
+  pieces.length() <= max_stored_pieces && pieces.any(fn(piece) { precision_of(piece.type) is Some(_) })
+}
+
 fn Demand.find_pieces(self, width: scalar.Width, is_load: Bool) -> Option[List[Piece]] {
   if self.is_whole || !(is_load || self.is_packed) { return None }
   var spans = copy self.bits
   mut spans.append_items(self.floats)
-  if spans.is_empty() || spans.length() > words.max_part_count { return None }
+  if spans.is_empty() || spans.length() >= too_many_spans { return None }
   let cuts = cut(width, spans)
   if !spans.all(fn(span) { cuts.contains(span) }) { return None }
   var pieces: List[Piece] = []
@@ -229,7 +250,9 @@ fn Demand.find_pieces(self, width: scalar.Width, is_load: Bool) -> Option[List[P
       _ => scalar.Scalar.Integer(narrow)
     }))
   }
-  if pieces.length() == 1 && pieces[0].type is Integer(_) { None } else { Some(own pieces) }
+  if pieces.length() == 1 && pieces[0].type is Integer(_) { return None }
+  if self.is_stored && !(self.is_packed && are_worth_storing_apart(pieces)) { return None }
+  Some(own pieces)
 }
 
 type HeldPiece(piece: Piece, value: ssa.ValueId)
@@ -244,7 +267,12 @@ fn Split.pieces(self) -> List[Piece] {
   self.held.map(fn(entry) { entry.piece })
 }
 
-type Rewriting(values: List[ssa.Value], splits: Map[ssa.ValueId, Split], replacements: ssa.Renaming)
+type Rewriting(
+  values: List[ssa.Value],
+  splits: Map[ssa.ValueId, Split],
+  packed_floats: Map[ssa.ValueId, Split],
+  replacements: ssa.Renaming,
+)
 
 fn Rewriting.compute(mut self, operation: own ssa.Operation) -> ssa.ValueId {
   let computed = ssa.ValueId(self.values.length())
@@ -354,19 +382,45 @@ fn Rewriting.split_arguments(
   own passed
 }
 
+fn Rewriting.address_piece(mut self, address: ssa.ValueId, span: Span) -> ssa.ValueId {
+  if span.start == 0 { return address }
+  let zero = mut self.number(scalar.Width.Bits64, bits: 0)
+  mut self.compute(ssa.Operation.ElementAddress(
+    base: address, index: zero, stride: 1, offset: (span.start / 8).to_signed_bits(),
+  ))
+}
+
 fn Rewriting.split_load(
   mut self, address: ssa.ValueId, contents: ssa.ValueId, split: Split, steps: mut List[ssa.Step],
 ) {
   for (piece, value: held) in split.held {
-    let start = if piece.span.start == 0 {
-      address
-    } else {
-      let zero = mut self.number(scalar.Width.Bits64, bits: 0)
-      mut self.compute(ssa.Operation.ElementAddress(
-        base: address, index: zero, stride: 1, offset: (piece.span.start / 8).to_signed_bits(),
-      ))
-    }
+    let start = mut self.address_piece(address, piece.span)
     mut steps.push(ssa.Step.Load(output: held, address: start, contents))
+  }
+}
+
+fn Rewriting.split_store(
+  mut self, address: ssa.ValueId, contents: ssa.Write, written: ssa.Value, split: Split, steps: mut List[ssa.Step],
+) {
+  var input = contents.input
+  for index, (piece, value: held) in split.held.enumerate() {
+    let start = mut self.address_piece(address, piece.span)
+    let output = if index + 1 == split.held.length() {
+      contents.output
+    } else {
+      let between = ssa.ValueId(self.values.length())
+      mut self.values.push(copy written)
+      between
+    }
+    mut steps.push(ssa.Step.Store(address: start, value: held, contents: ssa.Write(input, output)))
+    input = output
+  }
+}
+
+fn Rewriting.stored_split(self, value: ssa.ValueId) -> Option[Split] {
+  match self.splits.get(value) {
+    Some(split) => Some(copy split)
+    None => copy self.packed_floats.get(value)
   }
 }
 
@@ -380,11 +434,12 @@ fn Rewriting.rewrite_block(mut self, values: List[ssa.Value], blocks: List[ssa.B
   }
   var steps: List[ssa.Step] = List.with_capacity(block.steps.length())
   for step in block.steps {
-    let split = if step is Load(output, ..) { copy self.splits.get(output) } else { None }
-    if step is Load(address, contents, ..) && own split is Some(taken_apart) {
-      mut self.split_load(address, contents, taken_apart, mut steps)
-    } else {
-      mut steps.push(copy step)
+    match step {
+      Load(output, address, contents) if self.splits.get(output) is Some(split) =>
+        mut self.split_load(address, contents, copy split, mut steps)
+      Store(address, value, contents) if self.stored_split(value) is Some(split) && values.get(contents.output.index) is Some(written) =>
+        mut self.split_store(address, contents, written, split, mut steps)
+      _ => mut steps.push(copy step)
     }
   }
   var edges: List[ssa.Edge] = []
@@ -421,8 +476,39 @@ fn Splitter.find_pieces(self, value: ssa.ValueId, is_load: Bool) -> Option[List[
   self.demands.get(self.class_of(value))?.find_pieces(width_of(self.values, value)?, is_load)
 }
 
+fn Splitter.find_packed_floats(self, value: ssa.ValueId) -> Option[Split] {
+  let word = self.described.get(value)?
+  let width = width_of(self.values, value)?
+  if word.parts.length() != max_stored_pieces { return None }
+  var held: List[HeldPiece] = []
+  var start: UInt64 = 0
+  for part in word.parts {
+    let Some(Computed(Convert(conversion: FloatToBits(precision), value: float))) = self.values.get(part.source.index) else {
+      return None
+    }
+    let source = width_of(self.values, part.source)?
+    if part.start != 0 || part.bits != words.bit_count(source) || part.offset != start { return None }
+    mut held.push(HeldPiece(piece: Piece(span: Span(start, bits: part.bits), type: precision.scalar()), value: float))
+    start = integers.checked_add(start, part.bits)?
+  }
+  if start == words.bit_count(width) { Some(Split(own held)) } else { None }
+}
+
+fn Splitter.list_packed_floats(self, blocks: List[ssa.Block]) -> Map[ssa.ValueId, Split] {
+  var packed: Map[ssa.ValueId, Split] = [:]
+  for block in blocks {
+    for step in block.steps {
+      if step is Store(value, ..) && self.find_packed_floats(value) is Some(split) { mut packed.insert(value, own split) }
+    }
+  }
+  own packed
+}
+
 fn Splitter.list_splits(self, blocks: List[ssa.Block]) -> Rewriting {
-  var rewriting = Rewriting(values: copy self.values, splits: [:], replacements: ssa.Renaming.empty())
+  var rewriting = Rewriting(
+    values: copy self.values, splits: [:], packed_floats: self.list_packed_floats(blocks),
+    replacements: ssa.Renaming.empty(),
+  )
   for index, block in blocks.enumerate() {
     for parameter in block.parameters {
       if index > 0 && self.find_pieces(parameter, is_load: false) is Some(pieces) && width_of(self.values, parameter) is Some(width) {
@@ -451,7 +537,7 @@ internal fn split_words(function: own ssa.Function) -> Result[ssa.Function, ssa.
   mut splitter.flatten_classes()
   mut splitter.collect_demands(draft.blocks)
   var rewriting = splitter.list_splits(draft.blocks)
-  if rewriting.splits.is_empty() { return Ok(own function) }
+  if rewriting.splits.is_empty() && rewriting.packed_floats.is_empty() { return Ok(own function) }
   var blocks: List[ssa.Block] = List.with_capacity(draft.blocks.length())
   for block in draft.blocks { mut blocks.push(mut rewriting.rewrite_block(draft.values, draft.blocks, block)) }
   let (values, replacements, ..) = own rewriting
