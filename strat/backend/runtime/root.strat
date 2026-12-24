@@ -21,6 +21,16 @@ let decimal_length_limit: UInt64 = 24
 
 let frame_alignment: UInt64 = 16
 
+let frame_record_bytes: UInt64 = 16
+
+let overflow_frame_limit: UInt64 = 64
+
+let relative_call: UInt64 = 0xE8
+
+let relative_call_length: UInt64 = 5
+
+let store_frame_record: UInt64 = 0xA9BF_7BFD
+
 fn Body.load_count(mut self, base: ssa.ValueId, offset: UInt64) -> ssa.ValueId {
   let address = mut self.field(base, offset)
   let count = mut self.writer.load(int, mut self.writer.enter_memory(ssa.RegionRoot.StaticData, address))
@@ -1088,19 +1098,86 @@ fn Body.unlock_static(mut self, object: routines.StaticObject) {
   mut self.run_libc(system_library.RuntimeCall.PthreadMutexUnlock(mutex))
 }
 
-fn Body.report_failure(mut self, outcome: Outcome, message: Text, frame: emission.Argument) {
+fn Body.report_failure(mut self, outcome: Outcome, message: Text, frame: emission.Argument, frame_limit: UInt64) {
   let code = mut self.constant(byte, outcome_code(outcome))
+  let limit = mut self.word(frame_limit)
   let _ = mut self.call_passing(
     Target.Routine(routines.Routine.ReportFailure),
-    [emission.Argument.Plain(code), message.argument(), emission.Argument.Plain(message.length), copy frame],
+    [
+      emission.Argument.Plain(code), message.argument(), emission.Argument.Plain(message.length), copy frame,
+      emission.Argument.Plain(limit),
+    ],
   )
   mut self.end_unreachable()
 }
 
-fn Body.report_overflow(mut self) {
-  let text = mut self.text(stack_overflow)
+type StackGuard(start: ssa.ValueId, bytes: ssa.ValueId)
+
+fn Body.locate_registers(mut self, context: ssa.ValueId) -> ssa.ValueId {
+  let registers = mut self.field(context, self.offset_of(system_library.Field.MachineContext))
+  match self.system.os {
+    Linux => registers
+    Macos => mut self.load(pointer, registers)
+  }
+}
+
+type PendingFrame(is_pending: ssa.ValueId, return_address: ssa.ValueId)
+
+fn Body.find_pending_frame(mut self, registers: ssa.ValueId) -> PendingFrame {
+  let instruction = mut self.load_field(
+    pointer, registers, self.offset_of(system_library.Field.InterruptedInstruction),
+  )
+  match self.system.architecture {
+    X8664 => {
+      let opcode = mut self.load(byte, instruction)
+      let expected = mut self.constant(byte, relative_call)
+      let is_pending = mut self.compare(
+        meaning.IntegerComparison.Equal, scalar.Width.Bits8, left: opcode, right: expected,
+      )
+      PendingFrame(is_pending, return_address: mut self.to_word(mut self.field(instruction, relative_call_length)))
+    }
+    Arm64 => {
+      let encoded = mut self.load(int, instruction)
+      let expected = mut self.constant(int, store_frame_record)
+      let is_pending = mut self.compare(
+        meaning.IntegerComparison.Equal, scalar.Width.Bits32, left: encoded, right: expected,
+      )
+      let frame_record = mut self.field(registers, self.offset_of(system_library.Field.InterruptedFrame))
+      PendingFrame(is_pending, return_address: mut self.load_field(word, frame_record, return_address_offset))
+    }
+  }
+}
+
+fn Body.find_interrupted_frame(mut self, context: ssa.ValueId, guard: StackGuard) -> ssa.ValueId {
+  let protection = mut self.combine_constants([system_library.Constant.ProtectRead, system_library.Constant.ProtectWrite])
+  let guard_page = mut self.to_pointer(guard.start)
+  mut self.run_libc(system_library.RuntimeCall.Mprotect(start: guard_page, size: guard.bytes, protection))
+  let registers = mut self.locate_registers(context)
+  let entered = mut self.load_field(word, registers, self.offset_of(system_library.Field.InterruptedFrame))
+  let pending = mut self.find_pending_frame(registers)
+  let frames = mut self.branch(pending.is_pending)
+  mut self.enter(frames.yes)
+  let stack_pointer = mut self.load_field(word, registers, self.offset_of(system_library.Field.InterruptedStack))
+  let completed = mut self.subtract(stack_pointer, mut self.word(frame_record_bytes))
+  let record = mut self.to_pointer(completed)
+  mut self.store_field(record, caller_frame_offset, value: entered)
+  mut self.store_field(record, return_address_offset, value: pending.return_address)
+  let after_completion = self.leave([completed])
+  mut self.enter(frames.no)
+  let without_completion = self.leave([entered])
+  let frame = mut self.join_value([after_completion, without_completion], word)
+  let stack_bytes = mut self.load_static(word, routines.StaticObject.StackBytes)
+  let is_on_stack = mut self.is_less(mut self.subtract(frame, guard.start), mut self.add(guard.bytes, stack_bytes))
+  let is_aligned = mut self.is_zero(scalar.Width.Bits64, mut self.mask(frame, bits: frame_alignment - 1))
+  let address = mut self.to_pointer(frame)
   let no_frame = mut self.null()
-  mut self.report_failure(Outcome.Panicked, text, frame: self.point_outside(no_frame))
+  let aligned = mut self.select(pointer, condition: is_aligned, yes: address, no: no_frame)
+  mut self.select(pointer, condition: is_on_stack, yes: aligned, no: no_frame)
+}
+
+fn Body.report_overflow(mut self, frame: ssa.ValueId) {
+  let text = mut self.text(stack_overflow)
+  mut self.report_failure(Outcome.Panicked, text, frame: self.point_outside(frame), frame_limit: overflow_frame_limit)
 }
 
 fn Body.find_frame(mut self) -> emission.Argument {
@@ -1149,7 +1226,8 @@ fn lower_failure(body: mut Body, outcome: Outcome) {
   let message = mut body.passed_text(index: 0)
   mut body.lock_failure_text()
   let frame = mut body.find_frame()
-  mut body.report_failure(outcome, message, frame)
+  let frame_limit = if outcome is Panicked { failure_text_capacity } else { 1 }
+  mut body.report_failure(outcome, message, frame, frame_limit)
 }
 
 fn Body.append_frames(
@@ -1169,8 +1247,11 @@ fn lower_failure_report(body: mut Body) {
   let outcome = mut body.parameter()
   let message = mut body.passed_text(index: 1)
   let frame = point_to(mut body.parameter(), mut body.reachable_place(ssa.RegionRoot.ParameterMemory(3)))
+  let limit = mut body.parameter()
   let zero = mut body.word(0)
-  let with_message = mut body.append_text(zero, message)
+  let message_capacity = mut body.word(failure_text_capacity - trace_capacity)
+  let message_length = mut body.minimum(message.length, message_capacity)
+  let with_message = mut body.append_text(zero, Text(address: message.address, place: message.place, length: message_length))
   let panicked = mut body.constant(byte, outcome_code(Outcome.Panicked))
   let is_panicked = mut body.compare(
     meaning.IntegerComparison.Equal,
@@ -1178,9 +1259,6 @@ fn lower_failure_report(body: mut Body) {
     left: outcome,
     right: panicked,
   )
-  let every_frame = mut body.word(failure_text_capacity)
-  let one_frame = mut body.word(1)
-  let limit = mut body.select(word, condition: is_panicked, yes: every_frame, no: one_frame)
   let origin_length = mut body.word(origin_heading.length())
   let length = mut body.append_frames(with_message, origin_length, frame, limit)
   let failed = mut body.constant(byte, outcome_code(Outcome.Failed))
@@ -1247,6 +1325,22 @@ fn Body.write_part(mut self, descriptor: ssa.ValueId, part: Text) -> ssa.ValueId
   mut self.require_result(results)
 }
 
+fn Body.is_error(mut self, error: ssa.ValueId, constant: system_library.Constant) -> ssa.ValueId {
+  let expected = mut self.system_constant(constant)
+  mut self.compare(meaning.IntegerComparison.Equal, scalar.Width.Bits32, left: error, right: expected)
+}
+
+fn Body.await_writable(mut self, descriptor: ssa.ValueId) {
+  let request = mut self.slot(self.size_of(system_library.Record.PollRequest))
+  let writable = system_library.evaluate_constant(system_library.Constant.PollWritable, self.system.os)
+  let events = mut self.constant(scalar.Scalar.Integer(scalar.Width.Bits16), bits: writable.to_unsigned_bits())
+  mut self.store_field(request, self.offset_of(system_library.Field.PolledDescriptor), value: descriptor)
+  mut self.store_field(request, self.offset_of(system_library.Field.PolledEvents), value: events)
+  let count = mut self.constant(if self.system.os is Macos { int } else { word }, bits: 1)
+  let forever = mut self.constant(int, bits: meaning.maximum_of(scalar.Width.Bits32))
+  mut self.run_libc(system_library.RuntimeCall.Poll(requests: request, count, timeout: forever))
+}
+
 fn lower_text_write(body: mut Body) {
   let descriptor = mut body.parameter()
   let text = mut body.passed_text(index: 1)
@@ -1272,18 +1366,15 @@ fn lower_text_write(body: mut Body) {
   mut body.enter(outcomes.yes)
   let error_address = mut body.call_libc(system_library.RuntimeCall.Errno)
   let error = mut body.load(int, error_address)
-  let interrupted_code = system_library.evaluate_constant(system_library.Constant.Interrupted, body.system.os).to_unsigned_bits()
-  let interrupted = mut body.constant(int, meaning.truncate(scalar.Width.Bits32, interrupted_code))
-  let is_interrupted = mut body.compare(
-    meaning.IntegerComparison.Equal,
-    width: scalar.Width.Bits32,
-    left: error,
-    right: interrupted,
-  )
-  let errors = mut body.branch(is_interrupted)
-  mut body.enter(errors.yes)
+  let interruptions = mut body.branch(mut body.is_error(error, system_library.Constant.Interrupted))
+  mut body.enter(interruptions.yes)
   mut body.writer.repeat(head.loop, [remaining.address, remaining.length])
-  mut body.enter(errors.no)
+  mut body.enter(interruptions.no)
+  let refusals = mut body.branch(mut body.is_error(error, system_library.Constant.WouldBlock))
+  mut body.enter(refusals.yes)
+  mut body.await_writable(descriptor)
+  mut body.writer.repeat(head.loop, [remaining.address, remaining.length])
+  mut body.enter(refusals.no)
   mut body.return_values([failure])
 
   mut body.enter(outcomes.no)
@@ -1652,6 +1743,7 @@ fn Body.forget_handler(mut self, number: ssa.ValueId) {
 fn lower_fault_handler(body: mut Body) {
   let number = mut body.parameter()
   let information = mut body.parameter()
+  let context = mut body.parameter()
   let thread = mut body.find_thread()
   let is_foreign = mut body.is_null(thread)
   let threads = mut body.branch(is_foreign)
@@ -1687,7 +1779,8 @@ fn lower_fault_handler(body: mut Body) {
   let acquired = mut body.try_lock_failure_text()
   let locks = mut body.branch(acquired)
   mut body.enter(locks.yes)
-  mut body.report_overflow()
+  let frame = mut body.find_interrupted_frame(context, StackGuard(start: guard_start, bytes: guard))
+  mut body.report_overflow(frame)
   mut body.enter(locks.no)
   let stderr = mut body.constant(int, bits: 2)
   let heading = mut body.text(panic_heading)
@@ -1757,10 +1850,14 @@ fn lower_stack_measurement(body: mut Body) {
   let current = mut body.load_field(word, limit, current_offset)
   let least = mut body.word(least_stack_bytes)
   let greatest = mut body.word(ssa.greatest_stack_bytes)
+  let unlimited = mut body.word(
+    system_library.evaluate_constant(system_library.Constant.UnlimitedResource, body.system.os).to_unsigned_bits(),
+  )
   let is_small = mut body.is_less(current, least)
-  let is_large = mut body.is_less(greatest, current)
-  let without_large = mut body.select(word, condition: is_large, yes: default_bytes, no: current)
-  let requested = mut body.select(word, condition: is_small, yes: default_bytes, no: without_large)
+  let is_unlimited = mut body.equals(current, unlimited)
+  let bounded = mut body.minimum(current, greatest)
+  let limited = mut body.select(word, condition: is_unlimited, yes: default_bytes, no: bounded)
+  let requested = mut body.select(word, condition: is_small, yes: default_bytes, no: limited)
   let bytes = mut body.round_up(requested, power_of_two: page)
   mut body.store_static(routines.StaticObject.StackBytes, value: bytes)
   mut body.return_values([])
@@ -1846,6 +1943,8 @@ fn lower_stack_release(body: mut Body) {
 }
 
 let failure_text_capacity: UInt64 = 65536
+
+let trace_capacity: UInt64 = 16384
 
 let stack_cache_capacity: UInt64 = 64
 
