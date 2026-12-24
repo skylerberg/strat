@@ -7,6 +7,8 @@ use core
 use database
 use diagnostics.locations
 use integration_tests.discovery
+use kv
+use kv_stores.file_pages
 use mir.mir
 use packages.manifest
 use packages.project
@@ -14,13 +16,14 @@ use packages.standard_sources
 use pipeline
 use prover.solver
 use standard.binary
+use standard.capabilities
 use standard.cryptography
 use standard.environment
 use standard.files
+use standard.hex
 use standard.json
 use standard.ordering
 use standard.processes
-use standard.sqlite
 use standard.tasks
 use standard.time
 use support.diagnostic
@@ -29,10 +32,6 @@ use support.path
 use support.profile
 use support.x86_64_level
 use workspace
-
-let database_busy_timeout_ms: UInt64 = 60000
-
-let seed_busy_timeout_ms: UInt64 = 300000
 
 internal type TestOutcome =
   | Passed
@@ -46,13 +45,7 @@ internal type TestResult(
 
 type StandardFileDigest(path: String, hash: List[UInt8])
 
-type StandardSeed =
-  | PrebuiltArchive(archive_path: files.Path, compiler_version: String)
-  | SeededDatabase(database_path: files.Path, standard_package: project.Package, compiler_version: String)
-
-type WorkerStandard =
-  | PrebuiltStandard(package_id: UInt64)
-  | SourceStandard(package: project.Package)
+type PreparedStandard(archive: files.Path, package: project.Package)
 
 type WorkerBatch(
   worker_index: UInt64,
@@ -78,7 +71,7 @@ fn resolve_compiler_version() -> String
   }
 }
 
-fn resolve_database_path(standard_package: project.Package) -> files.Path
+fn resolve_database_directory(standard_package: project.Package) -> files.Path
   uses Environment, FileRead
 {
   if Environment.variable("STRAT_INTEGRATION_DATABASE") is Some(written) && !written.is_empty() {
@@ -90,10 +83,12 @@ fn resolve_database_path(standard_package: project.Package) -> files.Path
   } else {
     resolved_standard
   }
-  project_root.join("_build").join("integration-tests").join("code.sqlite")
+  project_root.join("_build").join("integration-tests")
 }
 
-fn compute_standard_digest(standard_package: project.Package) -> List[UInt8] {
+fn identify_standard(standard_package: project.Package) -> String
+  uses Environment, FileRead
+{
   var ordered: List[StandardFileDigest] = List.with_capacity(standard_package.files.length())
   for file in standard_package.files {
     let file_hash = cryptography.sha256(file.bytes)
@@ -101,6 +96,7 @@ fn compute_standard_digest(standard_package: project.Package) -> List[UInt8] {
   }
   mut ordered.sort_by_stable(fn(left, right) { ordering.compare(left.path, right.path) })
   var encoder = binary.Encoder.new()
+  binary.write_text(resolve_compiler_version(), sink: mut encoder)
   mut encoder.variable_uint64(ordered.length())
   for entry in ordered {
     let path_bytes = entry.path.bytes()
@@ -110,32 +106,22 @@ fn compute_standard_digest(standard_package: project.Package) -> List[UInt8] {
     mut encoder.bytes(entry.hash)
   }
   let digest = cryptography.sha256(own encoder.finish())
-  copy digest[..]
+  hex.encode(digest[..16])
 }
 
-fn seed_standard_into_store(
-  standard_package: project.Package,
-  compiler_version: String,
-  store: mut database.Store,
-) -> Result[Unit, String]
-  uses Environment, Panic, RunForever
+fn check_standard(standard_package: project.Package, store: mut database.Store) -> Result[Unit, String]
+  uses Panic, RunForever
 {
-  let database_context = pipeline.DatabaseContext(
-    workspace_root: copy "integration-seed",
-    compiler_version: copy compiler_version,
-    prebuilt_packages: [:],
-    now: 0,
-  )
   var core_definitions, sources, session = match pipeline.check_program(
     [copy standard_package],
     [copy path.standard_package()],
     mut store,
-    database_context,
+    prebuilt_packages: [],
     report_progress: fn(_) {},
   ) {
     Ok(program) => (own program.definitions, own program.sources, own program.session)
     Err(Rejected(errors, ..)) => return Err("standard library failed frontend during integration database setup: ${errors.diagnostics.length()} diagnostics")
-    Err(Store(error)) => return Err("integration database store error during setup: ${format.sqlite_error(error)}")
+    Err(Store(error)) => return Err("integration database store error during setup: ${error.message}")
   }
   match compilation.lower_and_check(
     mut core_definitions, mut sources,
@@ -148,75 +134,55 @@ fn seed_standard_into_store(
       Ok(_) => Ok(Unit)
       Err(errors) => Err("standard library failed MIR checking during integration database setup: ${errors.length()} diagnostics")
     }
-    Err(error) => Err("integration database MIR store error during setup: ${format.sqlite_error(error)}")
+    Err(error) => Err("integration database MIR store error during setup: ${error.message}")
   }
 }
 
-fn prepare_standard_seed() -> Result[StandardSeed, String]
-  uses Environment, FileRead, FileWrite, Panic, RunForever
+fn create_standard_archive(directory: files.Path, archive: files.Path, standard_package: project.Package) -> Result[Unit, String]
+  uses Environment, FileRead, FileWrite, Panic, RunForever, capabilities.System
 {
-  let compiler_version = resolve_compiler_version()
+  let draft = directory.join("draft-${Environment.platform().process_identifier}.db")
+  let _ = FileWrite.remove(draft)
+  let checked = {
+    var store = database.Store.open(draft, access: kv.Access.ReadWrite)
+      .map_error(fn(error) { "could not create integration database ${format.path(draft)}: ${error.message}" })?
+    check_standard(standard_package, mut store)
+  }
+  let published = match own checked {
+    Ok(_) => FileWrite.rename(from: draft, to: archive).map_error(fn(error) {
+      "could not store integration database ${format.path(archive)}: ${format.system_error(error)}"
+    })
+    Err(message) => Err(own message)
+  }
+  let _ = FileWrite.remove(draft)
+  let _ = FileWrite.remove(directory.join("draft-${Environment.platform().process_identifier}.db-lock"))
+  published
+}
+
+fn prepare_standard() -> Result[PreparedStandard, String]
+  uses Environment, FileRead, FileWrite, Panic, RunForever, capabilities.System
+{
   if Environment.variable("STRAT_STANDARD_ARCHIVE") is Some(written) && !written.is_empty() {
-    return Ok(StandardSeed.PrebuiltArchive(archive_path: files.Path.new(written), own compiler_version))
+    return Ok(PreparedStandard(archive: files.Path.new(written), package: standard_sources.load_prebuilt_standard_package()?))
   }
-  let standard_package = standard_sources.load_standard_package()?
-  let database_path = resolve_database_path(standard_package)
-  if database_path.parent() is Some(parent_directory) {
-    if files.create_directories(parent_directory) is Err(error) {
-      return Err("could not create integration database directory ${format.path(parent_directory)}: ${format.system_error(error)}")
-    }
-  }
-  let digest = compute_standard_digest(standard_package)
-  let lock_path = database_path.with_file_name("seed.lock.sqlite")
-  var lock_database = sqlite.Database.open(lock_path, busy_timeout_ms: seed_busy_timeout_ms)
-    .map_error(fn(error) { "could not open integration database seed lock ${format.path(lock_path)}: ${format.sqlite_error(error)}" })?
-  let transaction_result = mut lock_database.write_transaction[Result[Unit, String]](fn(_) {
-    var seed_store = database.Store.open(database_path, busy_timeout_ms: database_busy_timeout_ms)?
-    let outcome: Result[Result[Unit, String], sqlite.Error] = match mut seed_store.is_package_seeded(key: compiler_version, digest: digest) {
-      Ok(true) => Ok(Ok(Unit))
-      Ok(false) => match seed_standard_into_store(standard_package, compiler_version, mut seed_store) {
-        Ok(_) => match mut seed_store.mark_package_seeded(key: compiler_version, digest: digest) {
-          Ok(_) => Ok(Ok(Unit))
-          Err(error) => Err(own error)
-        }
-        Err(message) => Ok(Err(own message))
-      }
-      Err(error) => Err(own error)
-    }
-    let _ = own seed_store.close()
-    outcome
-  })
-  let _ = own lock_database.close()
-  match own transaction_result {
-    Ok(Ok(_)) => Ok(StandardSeed.SeededDatabase(own database_path, own standard_package, own compiler_version))
-    Ok(Err(message)) => Err(own message)
-    Err(error) => Err("could not seed integration database ${format.path(database_path)}: ${format.sqlite_error(error)}")
-  }
+  let package = standard_sources.load_standard_package()?
+  let directory = resolve_database_directory(package)
+  files.create_directories(directory).map_error(fn(error) {
+    "could not create integration database directory ${format.path(directory)}: ${format.system_error(error)}"
+  })?
+  let archive = directory.join("standard-${identify_standard(package)}.db")
+  if !files.is_present(archive) { create_standard_archive(directory, archive, package)? }
+  Ok(PreparedStandard(own archive, package: own package with (files: [])))
 }
 
-fn open_worker_store(seed: StandardSeed) -> Result[(database.Store, WorkerStandard, String), String]
-  uses FileRead, FileWrite, RunForever
+fn open_worker_store(standard: PreparedStandard, directory: files.Path, worker_index: UInt64) -> Result[database.Store, String]
+  uses Environment, FileRead, FileWrite, RunForever, capabilities.System
 {
-  match seed {
-    PrebuiltArchive(archive_path, compiler_version) => {
-      var store = database.Store.open_memory()
-        .map_error(fn(error) { "could not open in-memory integration database: ${format.sqlite_error(error)}" })?
-      let imported = mut store.import_package(archive_path, compiler_version, now: 0)
-        .map_error(fn(error) { "could not import standard archive ${format.path(archive_path)}: ${format.sqlite_error(error)}" })?
-      for entry in imported {
-        if entry.name == path.standard_package().to_string() {
-          return Ok((own store, WorkerStandard.PrebuiltStandard(package_id: entry.package_id), copy compiler_version))
-        }
-      }
-      let _ = own store.close()
-      Err("standard archive ${format.path(archive_path)} does not contain standard")
-    }
-    SeededDatabase(database_path, standard_package, compiler_version) => {
-      let store = database.Store.open(database_path, busy_timeout_ms: database_busy_timeout_ms)
-        .map_error(fn(error) { "could not open integration database ${format.path(database_path)}: ${format.sqlite_error(error)}" })?
-      Ok((own store, WorkerStandard.SourceStandard(package: copy standard_package), copy compiler_version))
-    }
-  }
+  let path = directory.join("worker-${worker_index}.db")
+  file_pages.clone_file(standard.archive, destination: path)
+    .map_error(fn(error) { "could not clone integration database ${format.path(standard.archive)}: ${error.message}" })?
+  database.Store.open(path, access: kv.Access.ReadWrite)
+    .map_error(fn(error) { "could not open integration database ${format.path(path)}: ${error.message}" })
 }
 
 fn load_test_packages(test_case: discovery.IntegrationTest) -> Result[(files.Path, List[project.Package], List[path.Package]), String]
@@ -315,7 +281,7 @@ fn execute_compiled_test(
         },
       )
       TestBackendFailed(message) => TestOutcome.Failed(own message)
-      TestStoreError(error) => TestOutcome.Failed(message: "integration database test store error: ${format.sqlite_error(error)}")
+      TestStoreError(error) => TestOutcome.Failed(message: "integration database test store error: ${error.message}")
     }
   } else if entries.mains.first() is Some(main_id) {
     var owned_evaluations = own evaluations
@@ -325,24 +291,23 @@ fn execute_compiled_test(
       own mir_table,
       mut owned_evaluations,
       mut store,
-      session,
       [main_id],
       includes_tests: false,
     ) {
       Ok(loaded) => own loaded
       Err(error) => {
         let _ = files.remove_all(directory)
-        return TestOutcome.Failed(message: "integration database codegen store error: ${format.sqlite_error(error)}")
+        return TestOutcome.Failed(message: "integration database codegen store error: ${error.message}")
       }
     }
     let stored = match compilation.load_stored_code(
-      mut store, session, compiler.system, core_definitions, mut closure, profile.Profile.Development,
+      mut store, compiler.system, core_definitions, mut closure, profile.Profile.Development,
       compiler.x86_64_level, report_progress: fn(_) {},
     ) {
       Ok(code) => own code
       Err(error) => {
         let _ = files.remove_all(directory)
-        return TestOutcome.Failed(message: "integration database codegen store error: ${format.sqlite_error(error)}")
+        return TestOutcome.Failed(message: "integration database codegen store error: ${error.message}")
       }
     }
     let checked = match own closure.check(core_definitions, own stored.facts) {
@@ -415,9 +380,7 @@ fn execute_compiled_test(
 fn evaluate_single_test(
   test_case: discovery.IntegrationTest,
   store: mut database.Store,
-  standard: WorkerStandard,
-  compiler_version: String,
-  workspace_root: String,
+  standard_package: project.Package,
   compiler: c_compiler.Compiler,
   time_limit_ms: UInt64,
 ) -> TestResult
@@ -427,9 +390,7 @@ fn evaluate_single_test(
   let outcome = run_single_test_outcome(
     test_case,
     mut store,
-    standard,
-    compiler_version,
-    workspace_root,
+    standard_package,
     compiler,
     time_limit_ms,
   )
@@ -441,9 +402,7 @@ fn evaluate_single_test(
 fn run_single_test_outcome(
   test_case: discovery.IntegrationTest,
   store: mut database.Store,
-  standard: WorkerStandard,
-  compiler_version: String,
-  workspace_root: String,
+  standard_package: project.Package,
   compiler: c_compiler.Compiler,
   time_limit_ms: UInt64,
 ) -> TestOutcome
@@ -453,44 +412,27 @@ fn run_single_test_outcome(
     Ok(loaded) => own loaded
     Err(message) => return TestOutcome.Failed(own message)
   }
-  if mut store.delete_workspace(compiler_version, workspace_root) is Err(error) {
-    return TestOutcome.Failed(message: "could not clear integration workspace ${workspace_root}: ${format.sqlite_error(error)}")
+  if mut store.retain_packages([path.standard_package().to_string()]) is Err(error) {
+    return TestOutcome.Failed(message: "could not clear the integration database: ${error.message}")
   }
-  var all_packages: List[project.Package] = List.with_capacity(case_packages.length() + 1)
-  var prebuilt_packages: Map[path.Package, UInt64] = Map.with_capacity(1)
-  match standard {
-    PrebuiltStandard(package_id) => {
-      mut prebuilt_packages.insert(copy path.standard_package(), value: package_id)
-      match standard_sources.load_prebuilt_standard_package() {
-        Ok(package) => mut all_packages.push(own package)
-        Err(message) => return TestOutcome.Failed(own message)
-      }
-    }
-    SourceStandard(package) => mut all_packages.push(copy package)
-  }
+  var all_packages: List[project.Package] = [copy standard_package]
   mut all_packages.append(own case_packages)
-  let database_context = pipeline.DatabaseContext(
-    workspace_root: copy workspace_root,
-    compiler_version: copy compiler_version,
-    prebuilt_packages: own prebuilt_packages,
-    now: 0,
-  )
   var file_table, session, entries, core_definitions = match pipeline.check_program(
     all_packages,
     target_packages,
     mut store,
-    database_context,
+    prebuilt_packages: [copy path.standard_package()],
     report_progress: fn(_) {},
   ) {
     Ok(program) =>
       (own program.sources, own program.session, own program.entries, own program.definitions)
     Err(Rejected(errors, ..)) => return compare_reported_codes(test_case.expected_codes, errors.diagnostics)
-    Err(Store(error)) => return TestOutcome.Failed(message: "integration database store error: ${format.sqlite_error(error)}")
+    Err(Store(error)) => return TestOutcome.Failed(message: "integration database store error: ${error.message}")
   }
   let foreign_declarations = match foreign_pass.load(mut store, session, mut file_table, project_root, all_packages) {
     Ok(loaded) => own loaded
     Err(Rejected(reported)) => return compare_reported_codes(test_case.expected_codes, reported)
-    Err(Store(error)) => return TestOutcome.Failed(message: "could not load foreign declarations: ${format.sqlite_error(error)}")
+    Err(Store(error)) => return TestOutcome.Failed(message: "could not load foreign declarations: ${error.message}")
   }
   let run = if test_case.mode is Run {
     Some(if entries.tests.is_empty() {
@@ -510,7 +452,7 @@ fn run_single_test_outcome(
     report_progress: fn(_) {},
   ) {
     Ok(lowered) => own lowered
-    Err(error) => return TestOutcome.Failed(message: "integration database MIR store error: ${format.sqlite_error(error)}")
+    Err(error) => return TestOutcome.Failed(message: "integration database MIR store error: ${error.message}")
   }
   if lowered.status is Err(errors) {
     return compare_reported_codes(test_case.expected_codes, errors)
@@ -531,13 +473,13 @@ fn run_single_test_outcome(
   ) {
     Ok(proved) => (own proved.status).err().unwrap_or([])
     Err(Solver(message)) => return TestOutcome.Failed(message: "prover failed: ${message}")
-    Err(Store(error)) => return TestOutcome.Failed(message: "integration database proof store error: ${format.sqlite_error(error)}")
+    Err(Store(error)) => return TestOutcome.Failed(message: "integration database proof store error: ${error.message}")
   }
   if !proof_reported.is_empty() { return compare_reported_codes(test_case.expected_codes, proof_reported) }
-  let foreign_units = match foreign_pass.compile(mut store, session, mut file_table, compiler, profile.Profile.Development, foreign_declarations) {
+  let foreign_units = match foreign_pass.compile(mut store, mut file_table, compiler, profile.Profile.Development, foreign_declarations) {
     Ok(units) => own units
     Err(Rejected(reported)) => return compare_reported_codes(test_case.expected_codes, reported)
-    Err(Store(error)) => return TestOutcome.Failed(message: "integration database foreign code error: ${format.sqlite_error(error)}")
+    Err(Store(error)) => return TestOutcome.Failed(message: "integration database foreign code error: ${error.message}")
   }
   let check_outcome = compare_reported_codes(test_case.expected_codes, [])
   if !(check_outcome is Passed) {
@@ -584,20 +526,34 @@ internal fn run_all_tests(
   requested_workers: Option[UInt64],
   time_limit_ms: UInt64,
 ) -> Result[List[TestResult], String]
-  uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks
+  uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks, capabilities.System
+{
+  let directory = files.create_temporary_directory(files.temporary_root(), prefix: "strat-integration-")
+    .map_error(fn(error) { "could not create a directory for the integration databases: ${format.system_error(error)}" })?
+  let outcome = run_workers(cases, requested_workers, time_limit_ms, directory)
+  let _ = files.remove_all(directory)
+  outcome
+}
+
+fn run_workers(
+  cases: List[discovery.IntegrationTest],
+  requested_workers: Option[UInt64],
+  time_limit_ms: UInt64,
+  directory: files.Path,
+) -> Result[List[TestResult], String]
+  uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks, capabilities.System
 {
   let total = cases.length()
   if total == 0 {
     return Ok([])
   }
-  let seed = prepare_standard_seed()?
+  let standard = prepare_standard()?
   let compiler = c_compiler.find(files.temporary_root(), x86_64_level.default, touch_time: Some(Clock.now()))?
   let available_workers = match requested_workers {
     Some(count) => ordering.max(count, 1)
     None => ordering.max(Environment.platform().processor_count, 1)
   }
   let worker_count = ordering.min(available_workers, total)
-  let process_id = Environment.platform().process_identifier
   let next_index: tasks.Cell[UInt64] = tasks.Cell.new(0)
   var batches: List[WorkerBatch] = List.with_capacity(worker_count)
   for worker_index in 0..worker_count {
@@ -605,11 +561,10 @@ internal fn run_all_tests(
   }
   concurrent for batch in mut batches {
     let worker_index = batch.worker_index
-    match open_worker_store(seed) {
+    match open_worker_store(standard, directory, worker_index) {
       Err(message) => batch.error = Some(own message)
-      Ok((opened_store, worker_standard, compiler_version)) => {
+      Ok(opened_store) => {
         var worker_store = own opened_store
-        let workspace_root = "integration:${process_id}:${worker_index}"
         let solver_instance = solver.create(worker_count: 1)
         provide solver.SolveProof from solver_instance {
           while true {
@@ -629,9 +584,7 @@ internal fn run_all_tests(
               let outcome = evaluate_single_test(
                 cases[case_index],
                 mut worker_store,
-                worker_standard,
-                compiler_version,
-                workspace_root,
+                standard.package,
                 compiler,
                 time_limit_ms,
               )
@@ -640,7 +593,6 @@ internal fn run_all_tests(
           }
         }
         solver.stop(solver_instance)
-        let _ = own worker_store.close()
       }
     }
   }

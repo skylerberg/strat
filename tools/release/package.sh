@@ -78,10 +78,10 @@ find standard -type f \( -name '*.strat' -o -name '*.c' -o -name '*.h' -o -name 
   cp "$file" "$destination"
 done
 
-STRAT_DATABASE="${work_dir}/release-standard-code.sqlite" \
+STRAT_DATABASE="${work_dir}/code-database" \
   STRAT_STANDARD="${stage_dir}/share/strat/standard" \
   "${stage_dir}/bin/strat" check --standard --skip-proofs \
-  --export-package "${stage_dir}/share/strat/standard.sqlite"
+  --export-package "${stage_dir}/share/strat/standard.db"
 
 smoketest_dir="${work_dir}/smoketest"
 cp -R smoketest "$smoketest_dir"

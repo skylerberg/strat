@@ -26,9 +26,8 @@ Core records the types, choices and obligations needed to check the
 program. Ownership determines loan conflicts and transfers. The prover
 determines validity. Neither result is an input to inference. Passes
 consume complete definitions with proven coverage for their reads.
-A pass cannot fetch a missing row. The [query budget](DEPENDENCY_LOADING.md#query-budget)
-is a constraint on batch preparation. This design does not establish
-that one SQL statement can meet it.
+A pass cannot fetch a missing definition. The [query budget](DEPENDENCY_LOADING.md#query-budget)
+is a constraint on batch preparation.
 
 ## Identity, evaluation and scopes
 
