@@ -13,6 +13,7 @@ trap 'rm -rf "$scratch"' EXIT
 build() {
   STRAT_STANDARD="$2" STRAT_DATABASE="$scratch/$4-database" "$1" build "$corpus/$3.strat" -o "$scratch/$4" \
     >"$scratch/log" 2>&1 || { cat "$scratch/log" >&2; exit 1; }
+  rm -rf "$scratch/$4-database"
 }
 
 count_instructions() {
