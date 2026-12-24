@@ -130,13 +130,19 @@ fn build_frames(simulation: mut Simulation, return_addresses: List[UInt64]) -> U
   uses Panic
 {
   let stack = mut simulation.memory.allocate_aligned(16 * return_addresses.length(), alignment: 16)
+  write_frames(mut simulation, stack, return_addresses)
+  stack
+}
+
+fn write_frames(simulation: mut Simulation, stack: UInt64, return_addresses: List[UInt64])
+  uses Panic
+{
   for index, return_address in return_addresses.enumerate() {
     let frame = stack + 16 * index
     let next_frame = if index + 1 < return_addresses.length() { frame + 16 } else { 0 }
     mut simulation.memory.write(frame + caller_frame_offset, word: next_frame)
     mut simulation.memory.write(frame + return_address_offset, word: return_address)
   }
-  stack
 }
 
 fn TracedProgram.panic_at(mut self, frame: UInt64)
@@ -632,12 +638,12 @@ test "a panic under the test runner writes a record" uses Panic, RunForever {
   expect_record(program.simulation, kind: 2, text: "index 4\n  at main.strat:1:1\n  called at main.strat:2:1")
 }
 
-test "a message beyond the capacity of the failure text is truncated" uses Panic, RunForever {
+test "a message beyond its room in the failure text is truncated" uses Panic, RunForever {
   var simulation = Simulation.create()
   mut simulation.set_static(routines.StaticObject.ReportDescriptor, 5)
   let address = mut simulation.text("long")
   let _ = mut simulation.run(routines.Routine.Panic, [address, failure_text_capacity + 1])
-  assert simulation.output()[..5] == record_header(kind: 2, failure_text_capacity)
+  assert simulation.output()[..5] == record_header(kind: 2, failure_text_capacity - trace_capacity)
 }
 
 fn run_echo(program: mut TracedProgram)
@@ -678,6 +684,41 @@ test "a write continues after an interruption" uses Panic, RunForever {
   let address = mut simulation.text("abc")
   assert mut simulation.run(routines.Routine.WriteText, [2, address, 3]) == Ok([1])
   assert simulation.output() == units_of("abc")
+}
+
+test "a write waits for a full descriptor and continues" uses Panic, RunForever {
+  var simulation = Simulation.create()
+  mut simulation.memory.write(is_full_cell, word: 1)
+  let address = mut simulation.text("abc")
+  assert mut simulation.run(routines.Routine.WriteText, [2, address, 3]) == Ok([1])
+  assert simulation.output() == units_of("abc")
+}
+
+test "a message larger than the failure text leaves room for the trace" uses Panic, RunForever {
+  var program = traced_program()
+  mut program.simulation.set_frame(build_frames(mut program.simulation, [program.failing + 0x100]))
+  let message = mut program.simulation.text("a".repeated(failure_text_capacity + 1))
+  expect_unreachable(mut program.simulation.run(routines.Routine.Panic, [message, failure_text_capacity + 1]))
+  let output = program.simulation.output()
+  let trace = units_of("\n  at main.strat:1:1\n")
+  assert output[output.length() - trace.length()..] == trace
+}
+
+fn measure_stack(limit: UInt64) -> UInt64
+  uses Panic, RunForever
+{
+  var simulation = Simulation.create()
+  mut simulation.memory.write(stack_limit_cell, word: limit)
+  if mut simulation.run(routines.Routine.MeasureStack, []) != Ok([]) { Panic.crash("the stack is not measured") }
+  mut simulation.static_word(routines.StaticObject.StackBytes)
+}
+
+test "a stack is at most as large as the greatest supported stack" uses Panic, RunForever {
+  assert measure_stack(limit: 2 * ssa.greatest_stack_bytes) == ssa.greatest_stack_bytes
+}
+
+test "a stack without a limit has the default size" uses Panic, RunForever {
+  assert measure_stack(limit: UInt64.maximum) == default_stack_bytes
 }
 
 fn capability_table(simulation: mut Simulation, entries: List[(UInt64, UInt64, UInt64)]) -> UInt64
@@ -812,6 +853,10 @@ let interruptions_cell: UInt64 = 0x60
 
 let errno_cell: UInt64 = 0x70
 
+let is_full_cell: UInt64 = 0xC0
+
+let stack_limit_cell: UInt64 = 0xC8
+
 let thread_cell: UInt64 = 0x80
 
 let advised_bytes_cell: UInt64 = 0x90
@@ -879,6 +924,8 @@ fn Simulation.create() -> Simulation
     refuses_memory_cell,
     write_limit_cell,
     interruptions_cell,
+    is_full_cell,
+    stack_limit_cell,
     signal_stack_status_cell,
     signal_stack_flags_cell,
   ] {
@@ -1044,6 +1091,10 @@ fn write_output(memory: mut interpreter.Memory, address: UInt64, length: UInt64)
     mut memory.write(errno_cell, word: 4)
     return UInt64.maximum
   }
+  if read_cell(memory, is_full_cell) != 0 {
+    mut memory.write(errno_cell, word: 11)
+    return UInt64.maximum
+  }
   let limit = read_cell(memory, write_limit_cell)
   let written = if limit != 0 && limit < length { limit } else { length }
   for index in 0..written {
@@ -1075,6 +1126,15 @@ fn simulate_libc(imported: symbol.Import, arguments: List[UInt64], memory: mut i
       Panic.crash("the text has no terminator")
     }
     "write" => [write_output(mut memory, arguments[1], arguments[2])]
+    "poll" => {
+      mut memory.write(is_full_cell, word: 0)
+      [1]
+    }
+    "sysconf" => [4096]
+    "getrlimit" => {
+      mut memory.write(arguments[1], word: read_cell(memory, stack_limit_cell))
+      [0]
+    }
     "__errno_location" => [errno_cell]
     "_exit" => {
       mut memory.write(exit_status_cell, word: arguments[0])
@@ -1251,18 +1311,80 @@ test "a suspension outside a coroutine reports a compiler bug" uses Panic, RunFo
   expect_failure(simulation, "panic: ${compiler_bug}\n", status: 101)
 }
 
+type Registers(instruction: UInt64, stack_pointer: UInt64, frame: UInt64)
+
+fn Simulation.handle_fault(mut self, stack: UInt64, address: UInt64, registers: Registers)
+  -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  let thread = mut self.enter_new_thread()
+  let coroutine = mut self.memory.allocate(coroutine_size)
+  mut self.memory.write(coroutine + coroutine_stack, word: stack)
+  mut self.memory.write(thread + thread_coroutine, word: coroutine)
+  let information = mut self.memory.allocate(128)
+  mut self.memory.write(field_address(information, system_library.Field.SignalAddress), word: address)
+  let context = mut self.memory.allocate(system_library.size_of(system_library.Record.SignalContext, test_system))
+  let machine = field_address(context, system_library.Field.MachineContext)
+  mut self.memory.write(field_address(machine, system_library.Field.InterruptedInstruction), word: registers.instruction)
+  mut self.memory.write(field_address(machine, system_library.Field.InterruptedStack), word: registers.stack_pointer)
+  mut self.memory.write(field_address(machine, system_library.Field.InterruptedFrame), word: registers.frame)
+  mut self.run(routines.Routine.HandleFault, [11, information, context])
+}
+
 fn handle_fault_at(address_below_stack: UInt64) -> (Simulation, Result[List[UInt64], interpreter.Fault])
   uses Panic, RunForever
 {
   var simulation = Simulation.create()
-  let thread = mut simulation.enter_new_thread()
-  let coroutine = mut simulation.memory.allocate(coroutine_size)
-  mut simulation.memory.write(coroutine + coroutine_stack, word: 0x500000)
-  mut simulation.memory.write(thread + thread_coroutine, word: coroutine)
-  let information = mut simulation.memory.allocate(128)
-  mut simulation.memory.write(information + 16, word: 0x500000 - address_below_stack)
-  let result = mut simulation.run(routines.Routine.HandleFault, [11, information, 0])
+  let instruction = mut simulation.memory.allocate(8)
+  mut simulation.memory.write(instruction, word: 0)
+  let result = mut simulation.handle_fault(
+    stack: 0x500000, address: 0x500000 - address_below_stack,
+    Registers(instruction, stack_pointer: 0x500000, frame: 0),
+  )
   (own simulation, own result)
+}
+
+fn overflow_in(opcode: UInt8, callers: List[UInt64], traced: own TracedProgram) -> Simulation
+  uses Panic, RunForever
+{
+  var program = own traced
+  let guard = mut program.simulation.memory.allocate_aligned(4096 + simulated_stack_bytes, alignment: 4096)
+  let stack = guard + 4096
+  write_frames(mut program.simulation, stack, callers)
+  let instruction = program.failing + 0x100 - relative_call_length
+  mut program.simulation.memory.write_bytes(instruction, [opcode])
+  expect_unreachable(
+    mut program.simulation.handle_fault(
+      stack, address: stack - 8, Registers(instruction, stack_pointer: stack, frame: stack),
+    ),
+  )
+  own program.simulation
+}
+
+test "a stack overflow at a call prints that call and its callers" uses Panic, RunForever {
+  let program = traced_program()
+  let caller = program.calling + 0x20
+  expect_failure(
+    overflow_in(opcode: 0xE8, [caller], own program),
+    "panic: stack overflow\n  at main.strat:1:1\n  called at main.strat:2:1\n",
+    status: 101,
+  )
+}
+
+test "a stack overflow inside a frame prints the callers of that frame" uses Panic, RunForever {
+  let program = traced_program()
+  let caller = program.calling + 0x20
+  expect_failure(
+    overflow_in(opcode: 0, [caller], own program), "panic: stack overflow\n  at main.strat:2:1\n", status: 101,
+  )
+}
+
+test "the trace of a stack overflow ends after its innermost frames" uses Panic, RunForever {
+  let program = traced_program()
+  let callers = List.filled(program.calling + 0x20, count: overflow_frame_limit + 6)
+  let simulation = overflow_in(opcode: 0, callers, own program)
+  let line_ends = simulation.output().filter(fn(unit) { unit == 10 }).length()
+  assert line_ends == overflow_frame_limit + 1
 }
 
 test "a fault in the guard of the current stack reports a stack overflow" uses Panic, RunForever {
@@ -1277,13 +1399,9 @@ test "a fault in the guard when the failure text is locked writes directly witho
   var simulation = Simulation.create()
   mut simulation.set_static(routines.StaticObject.FailureTextLock, 1)
   let text_address = mut simulation.static(routines.StaticObject.FailureText)
-  let thread = mut simulation.enter_new_thread()
-  let coroutine = mut simulation.memory.allocate(coroutine_size)
-  mut simulation.memory.write(coroutine + coroutine_stack, word: 0x500000)
-  mut simulation.memory.write(thread + thread_coroutine, word: coroutine)
-  let information = mut simulation.memory.allocate(128)
-  mut simulation.memory.write(information + 16, word: 0x500000 - 8)
-  let result = mut simulation.run(routines.Routine.HandleFault, [11, information, 0])
+  let result = mut simulation.handle_fault(
+    stack: 0x500000, address: 0x500000 - 8, Registers(instruction: 0, stack_pointer: 0, frame: 0),
+  )
   assert result == Err(interpreter.Fault.ReachedUnreachable)
   expect_failure(simulation, "panic: stack overflow\n", status: 101)
   assert simulation.memory.read_scalar(byte, text_address) == Some(0)
