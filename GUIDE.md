@@ -1880,9 +1880,9 @@ immediately (`Err(SystemError.Cancelled)`, `None`, or `Unit`);
   use `RunForever`), `Cell` (synchronized value; terminates), `Counter`
   (atomic-like counter; terminates), `Limiter` (concurrency cap), and `Pool`
   (resource reuse).
-- **Shared `mut` capabilities:** a capability provided `mut` to `Tasks` code
-  serializes calls with a lock and forbids effectful callbacks, preventing
-  deadlock. Read-only capabilities need no lock.
+- **Shared mutable capabilities:** a provider with a `mut self` method serializes
+  the calls of `Tasks` code with a lock and forbids effectful callbacks,
+  preventing deadlock. Read-only capabilities need no lock.
 
 ```strat
 use standard.files
