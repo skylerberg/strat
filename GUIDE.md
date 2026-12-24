@@ -2205,6 +2205,12 @@ test "cost bounds" {
   from compiled code.
 - **`assert cond by bit_vector`**: proves bitwise integer and boolean assertions
   with Z3's bit-vector theory, using the assumptions from the surrounding path.
+  An assertion over bounded integers stays in bit vectors if it uses only
+  bitwise operators, shifts, comparisons, sums, differences, and products,
+  quotients and remainders by a power of two, such as `power(2, exponent)`. It
+  then uses only the assumptions of the same form. Integers do not wrap in it.
+  Bound a value in an enclosing `requires` or `if`: a bound in the premise of
+  the assertion does not count.
 - **`assert cond by evaluation`**: evaluates a pure compile-time constant
   expression during `strat check` and makes the verified fact available to the
   prover (useful for compile-time lookup tables; prefer `ensures` for ordinary
