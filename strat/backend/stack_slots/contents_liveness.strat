@@ -116,7 +116,7 @@ fn trace_uses(draft: ssa.Draft, points: timeline.Timeline) -> Option[Trace] {
   Some(own trace)
 }
 
-type LiveWords(used: List[UInt64], defined: List[UInt64], entered: List[UInt64], left: List[UInt64])
+type LiveWords(defined: List[UInt64], entered: List[UInt64], left: List[UInt64], reached: List[UInt64])
 
 fn read_word(words: List[UInt64], index: UInt64) -> UInt64
   cost time O(1)
@@ -133,48 +133,89 @@ fn add_bits(words: mut List[UInt64], index: UInt64, mask: UInt64) {
   }
 }
 
-fn LiveWords.over(batch: List[LiveContents], block_count: UInt64) -> LiveWords {
-  var words = LiveWords(
-    used: List.filled(0, count: block_count),
+fn LiveWords.over(block_count: UInt64) -> LiveWords {
+  LiveWords(
     defined: List.filled(0, count: block_count),
     entered: List.filled(0, count: block_count),
     left: List.filled(0, count: block_count),
+    reached: [],
   )
+}
+
+fn LiveWords.reach(mut self, block: UInt64) {
+  if (read_word(self.defined, block) | read_word(self.entered, block) | read_word(self.left, block)) == 0 {
+    mut self.reached.push(block)
+  }
+}
+
+fn LiveWords.begin(mut self, batch: List[LiveContents]) {
   for bit, contents in batch.enumerate() {
     if bit < values_per_word {
       let mask: UInt64 = 1 << bit
-      add_bits(mut words.defined, contents.block, mask)
+      mut self.reach(contents.block)
+      add_bits(mut self.defined, contents.block, mask)
       for used in contents.uses {
         if !contents.has_local_use(used) {
-          add_bits(mut words.used, used.block, mask)
+          mut self.reach(used.block)
+          add_bits(mut self.entered, used.block, mask)
         }
       }
     }
   }
-  words
+  mut self.reached.sort_unique()
 }
 
-fn LiveWords.propagate(mut self, successors: List[List[UInt64]]) -> Bool {
-  var is_changed = false
-  var remaining = successors.length()
-  while remaining > 0
-    invariant remaining <= successors.length()
-    decreases remaining
+fn LiveWords.leave(mut self, block: UInt64, live: UInt64) -> Bool {
+  let passed = live & ~read_word(self.defined, block) & ~read_word(self.entered, block)
+  mut self.reach(block)
+  add_bits(mut self.left, block, live)
+  add_bits(mut self.entered, block, passed)
+  passed != 0
+}
+
+fn LiveWords.trace_back(mut self, predecessors: List[List[UInt64]])
+  uses Panic
+{
+  var pending = copy self.reached
+  let changes = integers.checked_multiply(predecessors.length(), values_per_word)
+  var steps = changes.and_then(fn(count) { integers.checked_add(count, pending.length()) })
+    .expect("compiler bug: a function has too many blocks for the liveness of its contents")
+  while mut pending.try_pop() is Some(block)
+    decreases steps
   {
-    remaining -= 1
-    let block = remaining
-    var left: UInt64 = 0
-    for target in successors[block] {
-      left = left | read_word(self.entered, target)
+    if steps == 0 {
+      Panic.crash("compiler bug: the live contents of a function do not reach a fixpoint")
     }
-    let entered = read_word(self.used, block) | (left & ~read_word(self.defined, block))
-    if left != read_word(self.left, block) || entered != read_word(self.entered, block) {
-      is_changed = true
-      add_bits(mut self.left, block, left)
-      add_bits(mut self.entered, block, entered)
+    steps -= 1
+    let live = read_word(self.entered, block)
+    if live != 0 && predecessors.get(block) is Some(sources) {
+      for source in sources {
+        if mut self.leave(source, live) { mut pending.push(source) }
+      }
     }
   }
-  is_changed
+  mut self.reached.sort_unique()
+}
+
+fn LiveWords.clear(mut self) {
+  for block in self.reached {
+    if mut self.defined.get_mut(block) is Some(word) { word = 0 }
+    if mut self.entered.get_mut(block) is Some(word) { word = 0 }
+    if mut self.left.get_mut(block) is Some(word) { word = 0 }
+  }
+  self.reached = []
+}
+
+fn list_predecessors(blocks: List[ssa.Block]) -> List[List[UInt64]] {
+  var predecessors: List[List[UInt64]] = List.filled([], count: blocks.length())
+  for index, block in blocks.enumerate() {
+    for edge in block.terminator.edges() {
+      if mut predecessors.get_mut(edge.target.index) is Some(sources) && sources.last() != Some(index) {
+        mut sources.push(index)
+      }
+    }
+  }
+  own predecessors
 }
 
 fn list_absent_reads(draft: ssa.Draft, points: timeline.Timeline, trace: Trace) -> Option[List[List[timeline.Segment]]] {
@@ -225,44 +266,61 @@ fn LiveWords.list_uses(
   Some(Unit)
 }
 
+type Crossing(begun: List[UInt64], live: UInt64)
+
+fn Crossing.change(
+  mut self,
+  sink: mut SegmentSink,
+  batch: List[LiveContents],
+  current: UInt64,
+  last_end: UInt64,
+  start: UInt64,
+) -> Option[Unit] {
+  var changed = current ^ self.live
+  for _ in 0..integers.count_ones(changed) {
+    let bit = integers.trailing_zeros(changed)
+    if bit >= values_per_word {
+      break
+    }
+    let mask: UInt64 = 1 << bit
+    changed = changed & ~mask
+    if (current & mask) != 0 {
+      if mut self.begun.get_mut(bit) is Some(first) {
+        first = start
+      }
+    } else {
+      mut sink.add(batch.get(bit)?, first: self.begun.get(bit)?, last: last_end)?
+    }
+  }
+  self.live = current
+  Some(Unit)
+}
+
 fn LiveWords.list_crossings(
   self,
   sink: mut SegmentSink,
   batch: List[LiveContents],
   points: timeline.Timeline,
 ) -> Option[Unit] {
-  var crossing: UInt64 = 0
-  var begun: List[UInt64] = List.filled(0, count: values_per_word)
-  let block_count = self.entered.length()
-  for block in 0..=block_count {
-    let current = read_word(self.entered, block) & read_word(self.left, block) & ~read_word(self.defined, block)
-    var changed = current ^ crossing
-    for _ in 0..integers.count_ones(changed) {
-      let bit = integers.trailing_zeros(changed)
-      if bit >= values_per_word {
-        break
-      }
-      let mask: UInt64 = 1 << bit
-      changed = changed & ~mask
-      if (current & mask) != 0 {
-        if mut begun.get_mut(bit) is Some(first) {
-          first = points.starts.get(block)?
-        }
-      } else {
-        let last = points.ends.get(integers.checked_subtract(block, 1)?)?
-        mut sink.add(batch.get(bit)?, first: begun.get(bit)?, last)?
-      }
+  var crossing = Crossing(begun: List.filled(0, count: values_per_word), live: 0)
+  var last_end: UInt64 = 0
+  for block in self.reached {
+    let start = points.starts.get(block)?
+    if start > integers.checked_add(last_end, 1)? {
+      mut crossing.change(mut sink, batch, current: 0, last_end, start)?
     }
-    crossing = current
+    let current = read_word(self.entered, block) & read_word(self.left, block) & ~read_word(self.defined, block)
+    mut crossing.change(mut sink, batch, current, last_end, start)?
+    last_end = points.ends.get(block)?
   }
-  Some(Unit)
+  mut crossing.change(mut sink, batch, current: 0, last_end, start: last_end)
 }
 
 internal fn list_region_liveness(draft: ssa.Draft, points: timeline.Timeline) -> Option[List[List[timeline.Segment]]]
   uses Panic
 {
   let trace = trace_uses(draft, points)?
-  let successors = draft.blocks.map(fn(block) { block.terminator.edges().map(fn(edge) { edge.target.index }) })
+  let predecessors = list_predecessors(draft.blocks)
   var sink = SegmentSink(by_region: list_absent_reads(draft, points, trace)?)
   var tracked: List[LiveContents] = []
   for contents in trace.contents {
@@ -274,23 +332,17 @@ internal fn list_region_liveness(draft: ssa.Draft, points: timeline.Timeline) ->
       }
     }
   }
+  var words = LiveWords.over(block_count: draft.blocks.length())
   for batch in tracked.chunks(values_per_word) {
-    var words = LiveWords.over(batch, block_count: draft.blocks.length())
-    var rounds = draft.blocks.length()
-    while mut words.propagate(successors)
-      decreases rounds
-    {
-      if rounds == 0 {
-        Panic.crash("compiler bug: the live contents of a function do not reach a fixpoint")
-      }
-      rounds -= 1
-    }
+    mut words.begin(batch)
+    mut words.trace_back(predecessors)
     for bit, contents in batch.enumerate() {
       if bit < values_per_word {
         words.list_uses(mut sink, contents, bit, points)?
       }
     }
     words.list_crossings(mut sink, batch, points)?
+    mut words.clear()
   }
   Some(sink.by_region.map(fn(segments) { timeline.merge_segments(copy segments) }))
 }
