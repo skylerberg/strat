@@ -1,10 +1,13 @@
 use backend.meaning
+use backend.optimization.statics
 use backend.rules
 use backend.rules.division
+use backend.rules.orders
 use backend.scalar
 use backend.ssa
+use standard.numbers.integers
 
-fn Numbering.compare_integers(
+fn Numbering.compute_comparison(
   mut self,
   comparison: meaning.IntegerComparison,
   width: scalar.Width,
@@ -19,6 +22,22 @@ fn Numbering.compare_integers(
       right: operands.right,
     ),
   )
+}
+
+fn Numbering.compare_integers(
+  mut self,
+  comparison: meaning.IntegerComparison,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  let boundary = rules.find_boundary_test(
+    comparison, width, left: self.constant_of(left), right: self.constant_of(right),
+  )
+  let Some(test) = boundary else { return mut self.compute_comparison(comparison, width, left, right) }
+  let bound = mut self.constant(scalar.Scalar.Integer(width), bits: test.constant)
+  let equality = if test.is_equal { meaning.IntegerComparison.Equal } else { meaning.IntegerComparison.NotEqual }
+  mut self.compute_comparison(equality, width, left: if test.tests_left { left } else { right }, right: bound)
 }
 
 fn Numbering.is_boolean(self, value: ssa.ValueId) -> Bool {
@@ -54,11 +73,23 @@ fn Numbering.negate(mut self, condition: ssa.ValueId) -> Option[ssa.ValueId] {
 }
 
 fn Numbering.compare(mut self, comparison: meaning.Comparison, left: ssa.ValueId, right: ssa.ValueId) -> ssa.ValueId {
+  mut self.compare_selected(comparison, left, right, depth: max_distribution_depth)
+}
+
+fn Numbering.compare_selected(
+  mut self, comparison: meaning.Comparison, left: ssa.ValueId, right: ssa.ValueId, depth: UInt64,
+) -> ssa.ValueId
+  decreases depth, 1
+{
   if rules.simplify_comparison(comparison, left: self.operand(left), right: self.operand(right)) is Some(outcome) {
     return mut self.truth(outcome)
   }
   match comparison {
     OfIntegers(comparison: integer_comparison, width) => {
+      if mut self.compare_ordered(comparison, left, right) is Some(expressed) { return expressed }
+      if depth > 0 && mut self.distribute_comparison(comparison, left, right, depth) is Some(selected) {
+        return selected
+      }
       let ordered = self.order_operands(left, right)
       if integer_comparison is Equal
         && width is Bits8
@@ -147,6 +178,15 @@ fn Numbering.convert(mut self, conversion: meaning.Conversion, value: ssa.ValueI
   {
     return folded
   }
+  if current_conversion is ZeroExtend(..) | SignExtend(..) | TruncateInteger(..)
+    && self.order_function_of(current_value) is Some(function)
+  {
+    let outcomes = function.outcomes.map(fn(bits) { meaning.evaluate_conversion(current_conversion, bits) })
+    return mut self.compute_ordered(
+      current_conversion.target(), orders.OrderFunction(pair: function.pair, outcomes),
+      ssa.Operation.Convert(conversion: current_conversion, value: current_value),
+    )
+  }
   mut self.compute(ssa.Operation.Convert(conversion: current_conversion, value: current_value))
 }
 
@@ -178,11 +218,13 @@ fn Renaming.rename_operation(self, operation: ssa.Operation) -> ssa.Operation {
 }
 
 fn Renaming.rename_block(self, block: ssa.Block) -> ssa.Block {
+  var renamed = copy block
   ssa.rename_block(
-    copy block,
+    mut renamed,
     rename_use: fn(value) { self.use_of(value) },
     rename_definition: fn(value) { self.definition_of(value) },
   )
+  own renamed
 }
 
 fn lookup_input(items: List[Option[ssa.ValueId]], value: ssa.ValueId) -> Option[ssa.ValueId]
@@ -225,6 +267,121 @@ fn collect_refined_inputs(blocks: List[ssa.Block], value_count: UInt64) -> List[
   own inputs
 }
 
+fn may_be_static(values: List[ssa.Value], inputs: List[Option[ssa.ValueId]], address: ssa.ValueId) -> Bool {
+  match values.get(address.index) {
+    Some(Computed(SymbolAddress(..))) => true
+    Some(Computed(ElementAddress(base, ..))) =>
+      lookup_input(inputs, base) is Some(_) || values.get(base.index) is Some(Computed(SymbolAddress(..)))
+    Some(Output(_)) => lookup_input(inputs, address) is Some(_)
+    _ => false
+  }
+}
+
+fn collect_load_addresses(
+  values: List[ssa.Value], blocks: List[ssa.Block], inputs: List[Option[ssa.ValueId]],
+) -> Map[ssa.ValueId, ssa.ValueId] {
+  var addresses: Map[ssa.ValueId, ssa.ValueId] = [:]
+  for block in blocks {
+    for step in block.steps {
+      if step is Load(output, address, ..) && may_be_static(values, inputs, address) {
+        mut addresses.insert(output, address)
+      }
+    }
+  }
+  own addresses
+}
+
+type StaticLoads(
+  reads: statics.StaticReads,
+  addresses: Map[ssa.ValueId, ssa.ValueId],
+  refined: Map[ssa.ValueId, statics.StaticAddress],
+  folded: Set[ssa.ValueId],
+)
+
+fn StaticLoads.locate(self, numbering: Numbering, address: ssa.ValueId) -> Option[statics.StaticAddress] {
+  if self.refined.get(address) is Some(located) { return Some(located) }
+  match numbering.definition_of(address)? {
+    SymbolAddress(referent, offset) => Some(statics.StaticAddress(referent, offset))
+    ElementAddress(base, index, offset: displacement, ..) => {
+      if numbering.constant_of(index) != Some(0) || displacement < 0 { return None }
+      let (referent, offset) = match self.refined.get(base) {
+        Some(located) => located
+        None => {
+          let SymbolAddress(referent, offset) = numbering.definition_of(base)? else { return None }
+          statics.StaticAddress(referent, offset)
+        }
+      }
+      let total = integers.checked_add(offset, displacement.to_unsigned_bits())?
+      Some(statics.StaticAddress(referent, offset: total))
+    }
+    _ => None
+  }
+}
+
+fn StaticLoads.fold(
+  mut self, numbering: mut Numbering, renaming: Renaming, output: ssa.ValueId, type: ssa.ValueType,
+) -> Option[ssa.ValueId]
+  uses Panic
+{
+  let address = self.addresses.get(output)?
+  let Scalar(loaded) = type else { return None }
+  if address.index >= output.index { return None }
+  let located = self.locate(numbering, renaming.use_of(address))?
+  let held = mut self.reads.read(located, loaded)?
+  mut self.folded.insert(output)
+  Some(mut numbering.compute(held))
+}
+
+fn find_copied_width(numbering: Numbering, bytes: ssa.ValueId) -> Option[scalar.Width] {
+  match numbering.constant_of(bytes)? {
+    1 => Some(scalar.Width.Bits8)
+    2 => Some(scalar.Width.Bits16)
+    4 => Some(scalar.Width.Bits32)
+    8 => Some(scalar.Width.Bits64)
+    _ => None
+  }
+}
+
+fn StaticLoads.copies_static_scalar(
+  self, numbering: Numbering, renaming: Renaming, blocks: List[ssa.Block],
+) -> Bool {
+  blocks.any(fn(block) {
+    block.steps.any(fn(step) {
+      step is Copy(source, bytes, ..)
+        && find_copied_width(numbering, renaming.use_of(bytes)) is Some(_)
+        && self.locate(numbering, renaming.use_of(source)) is Some(_)
+    })
+  })
+}
+
+fn StaticLoads.fold_copy(mut self, numbering: mut Numbering, step: ssa.Step) -> Option[ssa.Step]
+  uses Panic
+{
+  let Copy(target, source, bytes, contents, ..) = step else { return None }
+  let located = self.locate(numbering, source)?
+  let width = find_copied_width(numbering, bytes)?
+  let held = match mut self.reads.read(located, scalar.Scalar.Integer(width)) {
+    Some(number) => own number
+    None if width is Bits64 => mut self.reads.read(located, scalar.Scalar.Pointer)?
+    None => return None
+  }
+  Some(ssa.Step.Store(address: target, value: mut numbering.compute(held), contents))
+}
+
+fn StaticLoads.rename_block(mut self, numbering: mut Numbering, renaming: Renaming, block: ssa.Block) -> ssa.Block
+  uses Panic
+{
+  var retained = copy block
+  if !self.folded.is_empty() {
+    mut retained.steps.retain(fn(step) { !(step is Load(output, ..) && self.folded.contains(output)) })
+  }
+  var renamed = renaming.rename_block(retained)
+  for index in 0..renamed.steps.length() {
+    if mut self.fold_copy(mut numbering, renamed.steps[index]) is Some(stored) { renamed.steps[index] = own stored }
+  }
+  own renamed
+}
+
 fn constant_in(values: List[ssa.Value], value: ssa.ValueId) -> Option[UInt64]
   cost allocations == 0
 {
@@ -253,9 +410,18 @@ fn collect_refined_constants(values: List[ssa.Value], inputs: List[Option[ssa.Va
   own constants
 }
 
-internal fn simplify_expressions(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
+internal fn simplify_expressions(
+  function: own ssa.Function, known: statics.Statics,
+) -> Result[ssa.Function, ssa.Violation]
+  uses Panic
+{
   let draft = function.draft()
   let inputs = collect_refined_inputs(draft.blocks, value_count: draft.values.length())
+  var loads = StaticLoads(
+    reads: statics.StaticReads.create(known, draft.header),
+    addresses: collect_load_addresses(draft.values, draft.blocks, inputs),
+    refined: [:], folded: [],
+  )
   let draft_constants = collect_refined_constants(draft.values, inputs)
   var numbering = Numbering.empty()
   var renaming = Renaming(uses: [], definitions: [])
@@ -287,6 +453,12 @@ internal fn simplify_expressions(function: own ssa.Function) -> Result[ssa.Funct
       continue
     }
     let identifier = ssa.ValueId(index)
+    if value is Output(type) && mut loads.fold(mut numbering, renaming, identifier, type) is Some(folded) {
+      changed = true
+      mut renaming.uses.push(folded)
+      mut renaming.definitions.push(folded)
+      continue
+    }
     let pinned = mut numbering.add(copy value)
     let used = match lookup_constant(draft_constants, identifier) {
       Some(bits) => {
@@ -310,14 +482,26 @@ internal fn simplify_expressions(function: own ssa.Function) -> Result[ssa.Funct
     if pinned.index != index || used.index != index {
       changed = true
     }
+    if lookup_input(inputs, identifier) is Some(input)
+      && input.index < index
+      && loads.locate(numbering, renaming.use_of(input)) is Some(located)
+    {
+      mut loads.refined.insert(pinned, located)
+    }
     mut renaming.uses.push(used)
     mut renaming.definitions.push(pinned)
   }
-  if !changed && numbering.values.length() == draft.values.length() {
+  if !changed && !loads.copies_static_scalar(numbering, renaming, draft.blocks) && !draft.calls_known_address() {
     return Ok(own function)
   }
-  let blocks = draft.blocks.map(fn(block) { renaming.rename_block(block) })
-  (own function).rewrite(ssa.Code(values: (own numbering).into_values(), own blocks))
+  var blocks: List[ssa.Block] = List.with_capacity(draft.blocks.length())
+  for block in draft.blocks { mut blocks.push(mut loads.rename_block(mut numbering, renaming, block)) }
+  let added = (own loads.reads).added_referents()
+  let opened = (own function).open()
+  var shell = own opened.shell
+  for referent in own added { let _ = mut shell.name_referent(own referent) }
+  let direct = mut shell.call_known_functions(ssa.Code(values: (own numbering).into_values(), own blocks))
+  (own shell).close(own direct)
 }
 
 type Operands(left: ssa.ValueId, right: ssa.ValueId)
@@ -614,6 +798,12 @@ fn Numbering.combine_integers(
   if !rules.is_commutative(operator) {
     return mut self.simplify_integers(operator, width, Operands(left, right))
   }
+  if width is Bits8
+    && operator is And | Or | ExclusiveOr
+    && mut self.combine_ordered(operator, width, left, right) is Some(expressed)
+  {
+    return expressed
+  }
   let ordered = self.order_operands(left, right)
   if operator is Add && mut self.simplify_add(width, left: ordered.left, right: ordered.right) is Some(simplified) {
     return simplified
@@ -628,14 +818,127 @@ fn Numbering.combine_integers(
   mut self.simplify_integers(operator, width, mut self.reassociate(operator, width, ordered))
 }
 
+type TypedFunction(type: scalar.Scalar, function: orders.OrderFunction)
+
 type Numbering(
   values: List[ssa.Value],
   computed: Map[ssa.Operation, ssa.ValueId],
   refined_constants: List[Option[UInt64]],
+  order_functions: Map[ssa.ValueId, orders.OrderFunction],
+  by_function: Map[TypedFunction, ssa.ValueId],
 )
 
 fn Numbering.empty() -> Numbering {
-  Numbering(values: [], computed: [:], refined_constants: [])
+  Numbering(values: [], computed: [:], refined_constants: [], order_functions: [:], by_function: [:])
+}
+
+fn Numbering.order_function_of(self, value: ssa.ValueId) -> Option[orders.OrderFunction] {
+  match self.values.get(value.index)? {
+    Computed(Compare(comparison: OfIntegers(comparison, width), left, right)) =>
+      Some(orders.describe_comparison(comparison, width, left, right))
+    Computed(Select(..) | Convert(..)) => copy self.order_functions.get(value)
+    _ => None
+  }
+}
+
+fn Numbering.outcomes_over(self, pair: orders.Pair, value: ssa.ValueId) -> Option[orders.Outcomes] {
+  if self.constant_of(value) is Some(bits) { return Some(orders.Outcomes.always(bits)) }
+  self.order_function_of(value)?.over(pair)
+}
+
+fn Numbering.find_pair(self, operands: List[ssa.ValueId]) -> Option[orders.Pair] {
+  let functions = operands.filter_map(fn(operand) { self.order_function_of(operand) })
+  let first = functions.first()?
+  match functions.find(fn(function) { !function.is_symmetric() }) {
+    Some(directed) => Some(directed.pair)
+    None => Some(first.pair)
+  }
+}
+
+fn Numbering.express(mut self, type: scalar.Scalar, function: orders.OrderFunction) -> Option[ssa.ValueId] {
+  let (pair, outcomes) = function
+  if outcomes == orders.Outcomes.always(outcomes.equal) { return Some(mut self.constant(type, bits: outcomes.equal)) }
+  if type == meaning.truth && orders.find_test(outcomes, pair.signedness) is Some(Compares(comparison, is_swapped)) {
+    let (left, right) = if is_swapped { (pair.right, pair.left) } else { (pair.left, pair.right) }
+    return Some(mut self.compare_integers(comparison, pair.width, left, right))
+  }
+  copy self.by_function.get(TypedFunction(type, function: function.normalize()))
+}
+
+fn Numbering.compute_ordered(
+  mut self, type: scalar.Scalar, function: orders.OrderFunction, operation: ssa.Operation,
+) -> ssa.ValueId {
+  if mut self.express(type, function) is Some(expressed) { return expressed }
+  let computed = mut self.compute(operation)
+  mut self.order_functions.insert(computed, function)
+  mut self.by_function.insert(TypedFunction(type, function: function.normalize()), computed)
+  computed
+}
+
+fn Numbering.compare_ordered(
+  mut self, comparison: meaning.Comparison, left: ssa.ValueId, right: ssa.ValueId,
+) -> Option[ssa.ValueId] {
+  let pair = self.find_pair([left, right])?
+  let first = self.outcomes_over(pair, left)?
+  let second = self.outcomes_over(pair, right)?
+  let outcomes = first.combine(second, fn(former, latter) {
+    if meaning.evaluate_comparison(comparison, former, latter) { 1 } else { 0 }
+  })
+  mut self.express(meaning.truth, orders.OrderFunction(pair, outcomes))
+}
+
+fn Numbering.combine_ordered(
+  mut self, operator: meaning.IntegerBinary.And | meaning.IntegerBinary.Or | meaning.IntegerBinary.ExclusiveOr,
+  width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
+) -> Option[ssa.ValueId] {
+  let pair = self.find_pair([left, right])?
+  let first = self.outcomes_over(pair, left)?
+  let second = self.outcomes_over(pair, right)?
+  let outcomes = first.combine(second, fn(former, latter) { meaning.evaluate_integers(operator, width, former, latter) })
+  mut self.express(scalar.Scalar.Integer(width), orders.OrderFunction(pair, outcomes))
+}
+
+fn Numbering.select_ordered(
+  mut self, type: scalar.Scalar, condition: ssa.ValueId, yes: ssa.ValueId, no: ssa.ValueId,
+) -> Option[ssa.ValueId] {
+  let _ = self.order_function_of(condition)?
+  let pair = self.find_pair([condition, yes, no])?
+  let tested = self.outcomes_over(pair, condition)?
+  let outcomes = tested.choose(yes: self.outcomes_over(pair, yes)?, no: self.outcomes_over(pair, no)?)
+  Some(mut self.compute_ordered(
+    type, orders.OrderFunction(pair, outcomes), ssa.Operation.Select(type, condition, yes, no),
+  ))
+}
+
+let max_distribution_depth: UInt64 = 3
+
+fn Numbering.distribute_comparison(
+  mut self, comparison: meaning.Comparison, left: ssa.ValueId, right: ssa.ValueId, depth: UInt64,
+) -> Option[ssa.ValueId]
+  requires depth > 0
+  decreases depth, 0
+{
+  let is_right_constant = self.constant_of(right) is Some(_)
+  if !is_right_constant && self.constant_of(left) is None { return None }
+  let selected = if is_right_constant { left } else { right }
+  let Select(condition, yes, no, ..) = self.definition_of(selected)? else { return None }
+  if !self.is_finite(selected, depth) { return None }
+  let (from_yes, from_no) = if is_right_constant {
+    (mut self.compare_selected(comparison, yes, right, depth - 1), mut self.compare_selected(comparison, no, right, depth - 1))
+  } else {
+    (mut self.compare_selected(comparison, left, yes, depth - 1), mut self.compare_selected(comparison, left, no, depth - 1))
+  }
+  Some(mut self.select(meaning.truth, condition, yes: from_yes, no: from_no))
+}
+
+fn Numbering.is_finite(self, value: ssa.ValueId, depth: UInt64) -> Bool
+  decreases depth
+{
+  if self.constant_of(value) is Some(_) || self.order_function_of(value) is Some(_) { return true }
+  depth > 0
+    && self.definition_of(value) is Some(Select(yes, no, ..))
+    && self.is_finite(yes, depth - 1)
+    && self.is_finite(no, depth - 1)
 }
 
 fn Numbering.record_refined_constant(mut self, value: ssa.ValueId, bits: UInt64) {
@@ -778,6 +1081,7 @@ fn Numbering.select(
   if self.operand(current_condition).constant is Some(bits) {
     return if bits != 0 { current_yes } else { current_no }
   }
+  if mut self.select_ordered(type, current_condition, current_yes, current_no) is Some(expressed) { return expressed }
   if type is Integer(width) && self.is_boolean(current_condition) {
     if self.operand(current_yes).constant == Some(1) && self.operand(current_no).constant == Some(0) {
       return mut self.widen_truth(width, current_condition)

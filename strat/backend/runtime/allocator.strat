@@ -1,0 +1,1229 @@
+use backend.emission
+use backend.meaning
+use backend.routines
+use backend.runtime
+use backend.scalar
+use backend.ssa
+use backend.system_library
+use standard.ordering
+
+let word: scalar.Scalar = meaning.word
+
+let pointer: scalar.Scalar = scalar.Scalar.Pointer
+
+let int: scalar.Scalar = scalar.Scalar.Integer(scalar.Width.Bits32)
+
+internal let largest_block: UInt64 = 32768
+
+internal let granule_bytes: UInt64 = 16384
+
+let granule_shift: UInt64 = 14
+
+internal let chunk_bytes: UInt64 = 16777216
+
+let chunk_granules: UInt64 = 1024
+
+let header_granules: UInt64 = 4
+
+internal let largest_run: UInt64 = 8388608
+
+let retained_granules: UInt64 = 2048
+
+let retained_share_shift: UInt64 = 6
+
+let entry_owner: UInt64 = 0
+
+let entry_free_blocks: UInt64 = 8
+
+let entry_dirty_granules: UInt64 = 8
+
+let entry_next: UInt64 = 16
+
+let entry_previous: UInt64 = 24
+
+let entry_free_length: UInt64 = 32
+
+let entry_used_blocks: UInt64 = 36
+
+let entry_class: UInt64 = 40
+
+let entry_size: UInt64 = 48
+
+let next_block: UInt64 = 0
+
+let next_chain: UInt64 = 8
+
+let depot_chains: UInt64 = 64
+
+let depot_chain_count: UInt64 = 72
+
+let depot_spans: UInt64 = 80
+
+let depot_fresh: UInt64 = 88
+
+let depot_fresh_end: UInt64 = 96
+
+let depot_size: UInt64 = 128
+
+let heap_run_classes: UInt64 = 64
+
+internal let heap_dirty_granules: UInt64 = 72
+
+internal let heap_mapped_granules: UInt64 = 80
+
+let heap_newest_chunk: UInt64 = 88
+
+let heap_runs: UInt64 = 96
+
+internal let heap_chain_granules: UInt64 = 416
+
+let heap_size: UInt64 = 424
+
+let class_bytes: UInt64 = 0
+
+let class_batch: UInt64 = 8
+
+let class_span_granules: UInt64 = 16
+
+let class_span_blocks: UInt64 = 24
+
+let class_chain_granules: UInt64 = 32
+
+let class_size: UInt64 = 40
+
+type BlockSize(bytes: UInt64)
+  invariant 16 <= bytes && bytes <= 32768
+
+let block_sizes: List[BlockSize] = [
+  BlockSize(16), BlockSize(32), BlockSize(48), BlockSize(64),
+  BlockSize(80), BlockSize(96), BlockSize(112), BlockSize(128),
+  BlockSize(160), BlockSize(192), BlockSize(224), BlockSize(256),
+  BlockSize(320), BlockSize(384), BlockSize(448), BlockSize(512),
+  BlockSize(640), BlockSize(768), BlockSize(896), BlockSize(1024),
+  BlockSize(1280), BlockSize(1536), BlockSize(1792), BlockSize(2048),
+  BlockSize(2560), BlockSize(3072), BlockSize(3584), BlockSize(4096),
+  BlockSize(5120), BlockSize(6144), BlockSize(7168), BlockSize(8192),
+  BlockSize(10240), BlockSize(12288), BlockSize(14336), BlockSize(16384),
+  BlockSize(20480), BlockSize(24576), BlockSize(28672), BlockSize(32768),
+]
+
+fn BlockSize.batch(self) -> UInt64
+  ensures 2 <= result && result <= 256
+{
+  ordering.max(2, ordering.min(256, granule_bytes / self.bytes))
+}
+
+internal fn list_block_class_words() -> List[UInt64] {
+  var words: List[UInt64] = []
+  for size in block_sizes {
+    let granules: UInt64 = if size.bytes <= 8192 { 4 } else { 16 }
+    let batch = size.batch()
+    let chain_granules = (batch * size.bytes + granule_bytes - 1) / granule_bytes
+    mut words.append([size.bytes, batch, granules, granules * granule_bytes / size.bytes, chain_granules])
+  }
+  own words
+}
+
+fn render_locked(lock: List[UInt8], size: UInt64) -> List[UInt8] {
+  var bytes = copy lock
+  for _ in lock.length()..size { mut bytes.push(0) }
+  own bytes
+}
+
+internal fn render_depots(lock: List[UInt8]) -> List[UInt8] {
+  var bytes: List[UInt8] = []
+  for _ in block_sizes { mut bytes.append(render_locked(lock, size: depot_size)) }
+  own bytes
+}
+
+internal fn render_heap(lock: List[UInt8]) -> List[UInt8] {
+  render_locked(lock, size: heap_size)
+}
+
+fn add(body: mut runtime.Body, left: ssa.ValueId, right: ssa.ValueId) -> ssa.ValueId {
+  mut body.binary(meaning.IntegerBinary.Add, left, right)
+}
+
+fn subtract(body: mut runtime.Body, left: ssa.ValueId, right: ssa.ValueId) -> ssa.ValueId {
+  mut body.binary(meaning.IntegerBinary.Subtract, left, right)
+}
+
+fn shift_left(body: mut runtime.Body, value: ssa.ValueId, amount: UInt64) -> ssa.ValueId {
+  let right = mut body.word(amount)
+  mut body.binary(meaning.IntegerBinary.ShiftLeft, left: value, right)
+}
+
+fn shift_right(body: mut runtime.Body, value: ssa.ValueId, amount: UInt64) -> ssa.ValueId {
+  let right = mut body.word(amount)
+  mut body.shift_right_unsigned(value, right)
+}
+
+fn increase(body: mut runtime.Body, value: ssa.ValueId, amount: UInt64) -> ssa.ValueId {
+  let right = mut body.word(amount)
+  add(mut body, left: value, right)
+}
+
+fn decrease(body: mut runtime.Body, value: ssa.ValueId, amount: UInt64) -> ssa.ValueId {
+  let right = mut body.word(amount)
+  subtract(mut body, left: value, right)
+}
+
+fn mask(body: mut runtime.Body, value: ssa.ValueId, bits: UInt64) -> ssa.ValueId {
+  let right = mut body.word(bits)
+  mut body.binary(meaning.IntegerBinary.And, left: value, right)
+}
+
+fn measure_bits(body: mut runtime.Body, operator: meaning.IntegerUnary, value: ssa.ValueId) -> ssa.ValueId {
+  mut body.writer.compute(
+    ssa.Operation.Unary(operator: meaning.Unary.OnInteger(operator, width: scalar.Width.Bits64), value),
+  )
+}
+
+fn is_equal(body: mut runtime.Body, left: ssa.ValueId, right: ssa.ValueId) -> ssa.ValueId {
+  mut body.compare(meaning.IntegerComparison.Equal, width: scalar.Width.Bits64, left, right)
+}
+
+fn is_zero(body: mut runtime.Body, value: ssa.ValueId) -> ssa.ValueId {
+  mut body.is_zero(scalar.Width.Bits64, value)
+}
+
+fn is_above(body: mut runtime.Body, value: ssa.ValueId, limit: UInt64) -> ssa.ValueId {
+  let left = mut body.word(limit)
+  mut body.is_less(left, value)
+}
+
+fn load_count(body: mut runtime.Body, base: ssa.ValueId, offset: UInt64) -> ssa.ValueId {
+  let count = mut body.load_field(int, base, offset)
+  mut body.widen(count)
+}
+
+fn store_count(body: mut runtime.Body, base: ssa.ValueId, offset: UInt64, count: ssa.ValueId) {
+  let narrowed = mut body.convert(
+    meaning.Conversion.TruncateInteger(source: scalar.Width.Bits64, target: scalar.Width.Bits32),
+    value: count,
+  )
+  mut body.store_field(base, offset, value: narrowed)
+}
+
+fn when(body: mut runtime.Body, condition: ssa.ValueId, write: fn(mut runtime.Body)) {
+  let arms = mut body.branch(condition)
+  mut body.enter(arms.yes)
+  write(mut body)
+  let written = body.leave([])
+  mut body.enter(arms.no)
+  let skipped = body.leave([])
+  mut body.join([own written, own skipped])
+}
+
+fn unless(body: mut runtime.Body, condition: ssa.ValueId, write: fn(mut runtime.Body)) {
+  let arms = mut body.branch(condition)
+  mut body.enter(arms.no)
+  write(mut body)
+  let written = body.leave([])
+  mut body.enter(arms.yes)
+  let skipped = body.leave([])
+  mut body.join([own written, own skipped])
+}
+
+fn call(body: mut runtime.Body, routine: routines.Routine, arguments: List[ssa.ValueId]) -> ssa.ValueId {
+  mut body.call(runtime.Target.Routine(routine), arguments)
+}
+
+fn run(body: mut runtime.Body, routine: routines.Routine, arguments: List[ssa.ValueId]) {
+  mut body.run(runtime.Target.Routine(routine), arguments)
+}
+
+fn lock(body: mut runtime.Body, mutex: ssa.ValueId) {
+  mut body.run_libc(system_library.RuntimeCall.PthreadMutexLock(mutex))
+}
+
+fn unlock(body: mut runtime.Body, mutex: ssa.ValueId) {
+  mut body.run_libc(system_library.RuntimeCall.PthreadMutexUnlock(mutex))
+}
+
+fn round_to_granules(body: mut runtime.Body, bytes: ssa.ValueId) -> ssa.ValueId {
+  let raised = increase(mut body, bytes, granule_bytes - 1)
+  shift_right(mut body, raised, granule_shift)
+}
+
+type Magnitude = Block | Run
+
+type Quarter(shift: ssa.ValueId, first_class: ssa.ValueId)
+
+fn find_quarter(body: mut runtime.Body, value: ssa.ValueId, magnitude: Magnitude) -> Quarter {
+  let (least, unit_shift): (UInt64, UInt64) = match magnitude {
+    Block => (64, 4)
+    Run => (4, 0)
+  }
+  let least_bit = mut body.word(least)
+  let raised = mut body.binary(meaning.IntegerBinary.Or, left: value, right: least_bit)
+  let zeros = measure_bits(mut body, meaning.IntegerUnary.LeadingZeros, raised)
+  let greatest_shift = mut body.word(61)
+  let shift = subtract(mut body, left: greatest_shift, right: zeros)
+  let doublings = decrease(mut body, shift, unit_shift)
+  Quarter(shift, first_class: shift_left(mut body, doublings, 2))
+}
+
+fn find_class(body: mut runtime.Body, value: ssa.ValueId, magnitude: Magnitude) -> ssa.ValueId {
+  let quarter = find_quarter(mut body, value, magnitude)
+  let mantissa = mut body.shift_right_unsigned(value, quarter.shift)
+  add(mut body, left: quarter.first_class, right: mantissa)
+}
+
+fn find_fitting_run_class(body: mut runtime.Body, granules: ssa.ValueId) -> ssa.ValueId {
+  let quarter = find_quarter(mut body, granules, Magnitude.Run)
+  let one = mut body.word(1)
+  let step = mut body.binary(meaning.IntegerBinary.ShiftLeft, left: one, right: quarter.shift)
+  let raised = add(mut body, left: granules, right: step)
+  let rounded = decrease(mut body, raised, 1)
+  find_class(mut body, rounded, Magnitude.Run)
+}
+
+type Bin(head: ssa.ValueId, room: ssa.ValueId)
+
+fn locate_class_word(
+  body: mut runtime.Body, thread: ssa.ValueId, words_offset: UInt64, class: ssa.ValueId,
+) -> ssa.ValueId {
+  let words = mut body.field(thread, words_offset)
+  mut body.element(words, index: class, stride: 8)
+}
+
+fn locate_bin(body: mut runtime.Body, thread: ssa.ValueId, class: ssa.ValueId) -> Bin {
+  Bin(
+    head: locate_class_word(mut body, thread, runtime.thread_heads, class),
+    room: locate_class_word(mut body, thread, runtime.thread_rooms, class),
+  )
+}
+
+fn locate_spare(body: mut runtime.Body, thread: ssa.ValueId, class: ssa.ValueId) -> ssa.ValueId {
+  locate_class_word(mut body, thread, runtime.thread_spare_chains, class)
+}
+
+fn locate_depot(body: mut runtime.Body, class: ssa.ValueId) -> ssa.ValueId {
+  let depots = mut body.static_address(routines.StaticObject.BlockDepots)
+  mut body.element(depots, index: class, stride: depot_size)
+}
+
+fn load_class_word(body: mut runtime.Body, class: ssa.ValueId, offset: UInt64) -> ssa.ValueId {
+  let classes = mut body.static_address(routines.StaticObject.BlockClasses)
+  let described = mut body.element(classes, index: class, stride: class_size)
+  mut body.load_field(word, described, offset)
+}
+
+type ChunkPosition(chunk: ssa.ValueId, offset: ssa.ValueId)
+
+fn find_chunk(body: mut runtime.Body, address: ssa.ValueId) -> ChunkPosition {
+  let position = mut body.to_word(address)
+  let offset = mask(mut body, position, bits: chunk_bytes - 1)
+  let start = subtract(mut body, left: position, right: offset)
+  ChunkPosition(chunk: mut body.to_pointer(start), offset)
+}
+
+fn find_entry(body: mut runtime.Body, address: ssa.ValueId) -> ssa.ValueId {
+  let position = find_chunk(mut body, address)
+  let index = shift_right(mut body, position.offset, granule_shift)
+  mut body.element(position.chunk, index, stride: entry_size)
+}
+
+fn find_run(body: mut runtime.Body, entry: ssa.ValueId) -> ssa.ValueId {
+  let position = find_chunk(mut body, address: entry)
+  let size = mut body.word(entry_size)
+  let index = mut body.binary(
+    meaning.IntegerBinary.Divide(scalar.Signedness.Unsigned), left: position.offset, right: size,
+  )
+  mut body.element(position.chunk, index, stride: granule_bytes)
+}
+
+fn find_last_entry(body: mut runtime.Body, entry: ssa.ValueId, granules: ssa.ValueId) -> ssa.ValueId {
+  let last = decrease(mut body, granules, 1)
+  mut body.element(entry, index: last, stride: entry_size)
+}
+
+fn link_entry(body: mut runtime.Body, list: ssa.ValueId, entry: ssa.ValueId) {
+  let first = mut body.load(pointer, list)
+  let null = mut body.null()
+  mut body.store_field(entry, entry_next, value: first)
+  mut body.store_field(entry, entry_previous, value: null)
+  let is_only = mut body.is_null(first)
+  unless(mut body, is_only, fn(linking) { mut linking.store_field(first, entry_previous, value: entry) })
+  mut body.store(list, value: entry)
+}
+
+fn unlink_entry(body: mut runtime.Body, list: ssa.ValueId, entry: ssa.ValueId) {
+  let next = mut body.load_field(pointer, entry, entry_next)
+  let previous = mut body.load_field(pointer, entry, entry_previous)
+  let is_last = mut body.is_null(next)
+  unless(mut body, is_last, fn(linking) { mut linking.store_field(next, entry_previous, value: previous) })
+  let is_first = mut body.is_null(previous)
+  when(mut body, is_first, fn(linking) { mut linking.store(list, value: next) })
+  unless(mut body, is_first, fn(linking) { mut linking.store_field(previous, entry_next, value: next) })
+}
+
+fn locate_runs(body: mut runtime.Body, heap: ssa.ValueId, class: ssa.ValueId) -> ssa.ValueId {
+  let runs = mut body.field(heap, heap_runs)
+  mut body.element(runs, index: class, stride: 8)
+}
+
+fn toggle_run_class_if_empty(
+  body: mut runtime.Body, heap: ssa.ValueId, class: ssa.ValueId, list: ssa.ValueId,
+) {
+  let first = mut body.load(pointer, list)
+  let is_empty = mut body.is_null(first)
+  when(mut body, is_empty, fn(toggling) {
+    let one = mut toggling.word(1)
+    let bit = mut toggling.binary(meaning.IntegerBinary.ShiftLeft, left: one, right: class)
+    let classes = mut toggling.load_field(word, heap, heap_run_classes)
+    let toggled = mut toggling.binary(meaning.IntegerBinary.ExclusiveOr, left: classes, right: bit)
+    mut toggling.store_field(heap, heap_run_classes, value: toggled)
+  })
+}
+
+fn store_free_length(
+  body: mut runtime.Body, entry: ssa.ValueId, granules: ssa.ValueId, free_length: ssa.ValueId,
+) {
+  store_count(mut body, entry, entry_free_length, count: free_length)
+  let last = find_last_entry(mut body, entry, granules)
+  store_count(mut body, last, entry_free_length, count: free_length)
+}
+
+internal fn lower_run_insertion(body: mut runtime.Body) {
+  let entry = mut body.parameter()
+  let granules = mut body.parameter()
+  let dirty = mut body.parameter()
+  let heap = mut body.static_address(routines.StaticObject.RunHeap)
+  mut body.store_field(entry, entry_dirty_granules, value: dirty)
+  store_free_length(mut body, entry, granules, free_length: granules)
+  let all_dirty = mut body.load_field(word, heap, heap_dirty_granules)
+  let more_dirty = add(mut body, left: all_dirty, right: dirty)
+  mut body.store_field(heap, heap_dirty_granules, value: more_dirty)
+  let class = find_class(mut body, granules, Magnitude.Run)
+  let list = locate_runs(mut body, heap, class)
+  toggle_run_class_if_empty(mut body, heap, class, list)
+  link_entry(mut body, list, entry)
+  mut body.return_values([])
+}
+
+internal fn lower_run_removal(body: mut runtime.Body) {
+  let entry = mut body.parameter()
+  let granules = mut body.parameter()
+  let heap = mut body.static_address(routines.StaticObject.RunHeap)
+  let dirty = mut body.load_field(word, entry, entry_dirty_granules)
+  let all_dirty = mut body.load_field(word, heap, heap_dirty_granules)
+  let less_dirty = subtract(mut body, left: all_dirty, right: dirty)
+  mut body.store_field(heap, heap_dirty_granules, value: less_dirty)
+  let class = find_class(mut body, granules, Magnitude.Run)
+  let list = locate_runs(mut body, heap, class)
+  unlink_entry(mut body, list, entry)
+  toggle_run_class_if_empty(mut body, heap, class, list)
+  mut body.return_values([dirty])
+}
+
+fn insert_run(body: mut runtime.Body, entry: ssa.ValueId, granules: ssa.ValueId, dirty: ssa.ValueId) {
+  run(mut body, routines.Routine.InsertRun, [entry, granules, dirty])
+}
+
+fn remove_run(body: mut runtime.Body, entry: ssa.ValueId, granules: ssa.ValueId) -> ssa.ValueId {
+  call(mut body, routines.Routine.RemoveRun, [entry, granules])
+}
+
+internal fn lower_run_carving(body: mut runtime.Body) {
+  let entry = mut body.parameter()
+  let granules = mut body.parameter()
+  let length = load_count(mut body, entry, entry_free_length)
+  let dirty = remove_run(mut body, entry, length)
+  let zero = mut body.word(0)
+  store_free_length(mut body, entry, granules, free_length: zero)
+  let rest = subtract(mut body, left: length, right: granules)
+  let is_exact = is_zero(mut body, rest)
+  unless(mut body, is_exact, fn(splitting) {
+    let remaining_dirty = mut splitting.minimum(dirty, rest)
+    let remainder = mut splitting.element(entry, index: granules, stride: entry_size)
+    insert_run(mut splitting, remainder, rest, remaining_dirty)
+  })
+  mut body.return_values([])
+}
+
+fn carve_run(body: mut runtime.Body, entry: ssa.ValueId, granules: ssa.ValueId) {
+  run(mut body, routines.Routine.CarveRun, [entry, granules])
+}
+
+internal fn lower_page_mapping(body: mut runtime.Body) {
+  let hint = mut body.parameter()
+  let bytes = mut body.parameter()
+  let mapping = mut body.map_memory(
+    hint, bytes, [system_library.Constant.MapPrivate, system_library.Constant.MapAnonymous],
+  )
+  mut body.return_values([mapping])
+}
+
+internal fn map_pages(body: mut runtime.Body, hint: ssa.ValueId, bytes: ssa.ValueId) -> ssa.ValueId {
+  call(mut body, routines.Routine.MapPages, [hint, bytes])
+}
+
+fn unmap(body: mut runtime.Body, start: ssa.ValueId, bytes: ssa.ValueId) {
+  mut body.run_libc(system_library.RuntimeCall.Munmap(start, size: bytes))
+}
+
+fn map_aligned_chunk(body: mut runtime.Body) -> ssa.ValueId {
+  let null = mut body.null()
+  let doubled = mut body.word(2 * chunk_bytes)
+  let mapping = map_pages(mut body, null, doubled)
+  mut body.require_memory(mapping)
+  let start = mut body.to_word(mapping)
+  let alignment = mut body.word(chunk_bytes)
+  let aligned = mut body.round_up(start, power_of_two: alignment)
+  let chunk = mut body.to_pointer(aligned)
+  let before = subtract(mut body, left: aligned, right: start)
+  let starts_aligned = is_zero(mut body, before)
+  unless(mut body, starts_aligned, fn(trimming) { unmap(mut trimming, mapping, before) })
+  let after = subtract(mut body, left: alignment, right: before)
+  let end = mut body.element(chunk, index: alignment, stride: 1)
+  unmap(mut body, end, after)
+  chunk
+}
+
+fn map_chunk_below(body: mut runtime.Body, newest: ssa.ValueId) -> ssa.ValueId {
+  let bytes = mut body.word(chunk_bytes)
+  let position = mut body.to_word(newest)
+  let below = subtract(mut body, left: position, right: bytes)
+  let hint = mut body.to_pointer(below)
+  let mapping = map_pages(mut body, hint, bytes)
+  mut body.require_memory(mapping)
+  let start = mut body.to_word(mapping)
+  let misalignment = mask(mut body, start, bits: chunk_bytes - 1)
+  let is_aligned = is_zero(mut body, misalignment)
+  let alignments = mut body.branch(is_aligned)
+  mut body.enter(alignments.yes)
+  let hinted = body.leave([mapping])
+  mut body.enter(alignments.no)
+  unmap(mut body, mapping, bytes)
+  let elsewhere = map_aligned_chunk(mut body)
+  let trimmed = body.leave([elsewhere])
+  mut body.join_value([own hinted, own trimmed], pointer)
+}
+
+internal fn lower_heap_extension(body: mut runtime.Body) {
+  let heap = mut body.static_address(routines.StaticObject.RunHeap)
+  let newest = mut body.load_field(pointer, heap, heap_newest_chunk)
+  let is_first = mut body.is_null(newest)
+  let chunks = mut body.branch(is_first)
+  mut body.enter(chunks.yes)
+  let first_chunk = map_aligned_chunk(mut body)
+  let first = body.leave([first_chunk])
+  mut body.enter(chunks.no)
+  let later_chunk = map_chunk_below(mut body, newest)
+  let later = body.leave([later_chunk])
+  let chunk = mut body.join_value([own first, own later], pointer)
+  mut body.store_field(heap, heap_newest_chunk, value: chunk)
+  let mapped = mut body.load_field(word, heap, heap_mapped_granules)
+  let granules = mut body.word(chunk_granules - header_granules)
+  let extended = add(mut body, left: mapped, right: granules)
+  mut body.store_field(heap, heap_mapped_granules, value: extended)
+  let entry = mut body.field(chunk, header_granules * entry_size)
+  let clean = mut body.word(0)
+  insert_run(mut body, entry, granules, dirty: clean)
+  mut body.return_values([])
+}
+
+internal fn lower_run_allocation(body: mut runtime.Body) {
+  let granules = mut body.parameter()
+  let heap = mut body.static_address(routines.StaticObject.RunHeap)
+  lock(mut body, heap)
+  let class = find_fitting_run_class(mut body, granules)
+  let all = mut body.word(UInt64.maximum)
+  let fitting = mut body.binary(meaning.IntegerBinary.ShiftLeft, left: all, right: class)
+  let search = mut body.writer.start_loop([], [])
+  let classes = mut body.load_field(word, heap, heap_run_classes)
+  let candidates = mut body.binary(meaning.IntegerBinary.And, left: classes, right: fitting)
+  let is_exhausted = is_zero(mut body, candidates)
+  let outcomes = mut body.branch(is_exhausted)
+  mut body.enter(outcomes.yes)
+  run(mut body, routines.Routine.ExtendHeap, [])
+  mut body.writer.repeat(search.loop, [])
+  mut body.enter(outcomes.no)
+  let selected = measure_bits(mut body, meaning.IntegerUnary.TrailingZeros, candidates)
+  let entry = mut body.load(pointer, locate_runs(mut body, heap, selected))
+  carve_run(mut body, entry, granules)
+  unlock(mut body, heap)
+  mut body.return_values([find_run(mut body, entry)])
+}
+
+fn allocate_run(body: mut runtime.Body, granules: ssa.ValueId) -> ssa.ValueId {
+  call(mut body, routines.Routine.AllocateRun, [granules])
+}
+
+internal fn lower_heap_purge(body: mut runtime.Body) {
+  let heap = mut body.static_address(routines.StaticObject.RunHeap)
+  let advice = mut body.system_constant(system_library.Constant.ReleasePages)
+  let zero = mut body.word(0)
+  let occupied = mut body.load_field(word, heap, heap_run_classes)
+  let classes = mut body.writer.start_loop([occupied], [word])
+  let remaining = classes.parameters[0]
+  let scans = mut body.branch(is_zero(mut body, remaining))
+  mut body.enter(scans.yes)
+  mut body.store_field(heap, heap_dirty_granules, value: zero)
+  mut body.return_values([])
+  mut body.enter(scans.no)
+  let class = measure_bits(mut body, meaning.IntegerUnary.TrailingZeros, remaining)
+  let first = mut body.load(pointer, locate_runs(mut body, heap, class))
+  let runs = mut body.writer.start_loop([first], [pointer])
+  let entry = runs.parameters[0]
+  let visits = mut body.branch(mut body.is_null(entry))
+  mut body.enter(visits.no)
+  let dirty = mut body.load_field(word, entry, entry_dirty_granules)
+  let is_clean = is_zero(mut body, dirty)
+  unless(mut body, is_clean, fn(purging) {
+    let granules = load_count(mut purging, entry, entry_free_length)
+    let bytes = shift_left(mut purging, granules, granule_shift)
+    let start = find_run(mut purging, entry)
+    mut purging.run_libc(system_library.RuntimeCall.Madvise(start, size: bytes, advice))
+    mut purging.store_field(entry, entry_dirty_granules, value: zero)
+  })
+  let next = mut body.load_field(pointer, entry, entry_next)
+  mut body.writer.repeat(runs.loop, [next])
+  mut body.enter(visits.yes)
+  let below = decrease(mut body, remaining, 1)
+  let others = mut body.binary(meaning.IntegerBinary.And, left: remaining, right: below)
+  mut body.writer.repeat(classes.loop, [others])
+}
+
+type Released(entry: ssa.ValueId, granules: ssa.ValueId, dirty: ssa.ValueId)
+
+type Side = Before | After
+
+fn merge_neighbor(body: mut runtime.Body, released: Released, side: Side) -> Released {
+  let zero = mut body.word(0)
+  let boundary = match side {
+    Before => mut body.element(released.entry, index: decrease(mut body, zero, 1), stride: entry_size)
+    After => mut body.element(released.entry, index: released.granules, stride: entry_size)
+  }
+  let length = load_count(mut body, boundary, entry_free_length)
+  let neighbors = mut body.branch(is_zero(mut body, length))
+  mut body.enter(neighbors.yes)
+  let alone = body.leave([released.entry, released.granules, released.dirty])
+  mut body.enter(neighbors.no)
+  let neighbor = match side {
+    Before => {
+      let distance = subtract(mut body, left: zero, right: length)
+      mut body.element(released.entry, index: distance, stride: entry_size)
+    }
+    After => boundary
+  }
+  let neighbor_dirty = remove_run(mut body, neighbor, length)
+  let granules = add(mut body, left: released.granules, right: length)
+  let dirty = add(mut body, left: released.dirty, right: neighbor_dirty)
+  let first = match side {
+    Before => neighbor
+    After => released.entry
+  }
+  let merged = body.leave([first, granules, dirty])
+  let joined = mut body.writer.join([own alone, own merged], [pointer, word, word])
+  Released(entry: joined[0], granules: joined[1], dirty: joined[2])
+}
+
+internal fn lower_run_free(body: mut runtime.Body) {
+  let address = mut body.parameter()
+  let granules = mut body.parameter()
+  let heap = mut body.static_address(routines.StaticObject.RunHeap)
+  lock(mut body, heap)
+  let released = Released(entry: find_entry(mut body, address), granules, dirty: granules)
+  let with_before = merge_neighbor(mut body, released, Side.Before)
+  let merged = merge_neighbor(mut body, with_before, Side.After)
+  insert_run(mut body, merged.entry, merged.granules, merged.dirty)
+  let dirty = mut body.load_field(word, heap, heap_dirty_granules)
+  let is_excessive = exceeds_retained(mut body, dirty)
+  when(mut body, is_excessive, fn(purging) { run(mut purging, routines.Routine.PurgeHeap, []) })
+  unlock(mut body, heap)
+  mut body.return_values([])
+}
+
+fn exceeds_retained(body: mut runtime.Body, granules: ssa.ValueId) -> ssa.ValueId {
+  let heap = mut body.static_address(routines.StaticObject.RunHeap)
+  let mapped = mut body.load_field(word, heap, heap_mapped_granules)
+  let share = shift_right(mut body, mapped, retained_share_shift)
+  mut body.is_less(increase(mut body, share, retained_granules), granules)
+}
+
+fn free_run(body: mut runtime.Body, address: ssa.ValueId, granules: ssa.ValueId) {
+  run(mut body, routines.Routine.FreeRun, [address, granules])
+}
+
+internal fn lower_run_extension(body: mut runtime.Body) {
+  let address = mut body.parameter()
+  let granules = mut body.parameter()
+  let added = mut body.parameter()
+  let heap = mut body.static_address(routines.StaticObject.RunHeap)
+  lock(mut body, heap)
+  let entry = find_entry(mut body, address)
+  let after = mut body.element(entry, index: granules, stride: entry_size)
+  let available = load_count(mut body, after, entry_free_length)
+  let is_short = mut body.is_less(available, added)
+  unless(mut body, is_short, fn(extending) { carve_run(mut extending, after, added) })
+  unlock(mut body, heap)
+  mut body.return_values([is_short])
+}
+
+fn allocate_span(body: mut runtime.Body, class: ssa.ValueId, depot: ssa.ValueId) {
+  let granules = load_class_word(mut body, class, class_span_granules)
+  let address = allocate_run(mut body, granules)
+  let owner = find_entry(mut body, address)
+  let zero = mut body.word(0)
+  let entries = mut body.writer.start_loop([zero], [word])
+  let index = entries.parameters[0]
+  let marks = mut body.branch(mut body.is_less(index, granules))
+  mut body.enter(marks.yes)
+  let entry = mut body.element(owner, index, stride: entry_size)
+  mut body.store_field(entry, entry_owner, value: owner)
+  mut body.writer.repeat(entries.loop, [increase(mut body, index, 1)])
+  mut body.enter(marks.no)
+  let blocks = load_class_word(mut body, class, class_span_blocks)
+  let size = load_class_word(mut body, class, class_bytes)
+  let bytes = mut body.binary(meaning.IntegerBinary.Multiply, left: blocks, right: size)
+  let null = mut body.null()
+  mut body.store_field(owner, entry_free_blocks, value: null)
+  mut body.store_field(owner, entry_class, value: class)
+  store_count(mut body, owner, entry_used_blocks, count: blocks)
+  mut body.store_field(depot, depot_fresh, value: address)
+  mut body.store_field(depot, depot_fresh_end, value: mut body.element(address, index: bytes, stride: 1))
+}
+
+type Chain(head: ssa.ValueId, length: ssa.ValueId)
+
+fn take_freed_blocks(
+  body: mut runtime.Body, depot: ssa.ValueId, span: ssa.ValueId, batch: ssa.ValueId,
+) -> Chain {
+  let head = mut body.load_field(pointer, span, entry_free_blocks)
+  let one = mut body.word(1)
+  let walk = mut body.writer.start_loop([head, one], [pointer, word])
+  let last = walk.parameters[0]
+  let length = walk.parameters[1]
+  let next = mut body.load_field(pointer, last, next_block)
+  let ends = mut body.branch(mut body.is_null(next))
+  mut body.enter(ends.yes)
+  unlink_entry(mut body, list: mut body.field(depot, depot_spans), entry: span)
+  let exhausted = body.leave([])
+  mut body.enter(ends.no)
+  let rooms = mut body.branch(mut body.is_less(length, batch))
+  mut body.enter(rooms.yes)
+  mut body.writer.repeat(walk.loop, [next, increase(mut body, length, 1)])
+  mut body.enter(rooms.no)
+  let full = body.leave([])
+  mut body.join([own exhausted, own full])
+  let null = mut body.null()
+  mut body.store_field(span, entry_free_blocks, value: next)
+  mut body.store_field(last, next_block, value: null)
+  let used = load_count(mut body, span, entry_used_blocks)
+  store_count(mut body, span, entry_used_blocks, count: add(mut body, left: used, right: length))
+  Chain(head, length)
+}
+
+type FreshBlocks(start: ssa.ValueId, bytes: ssa.ValueId)
+
+fn reserve_fresh_blocks(
+  body: mut runtime.Body, class: ssa.ValueId, depot: ssa.ValueId, batch: ssa.ValueId, size: ssa.ValueId,
+) -> FreshBlocks {
+  let previous = mut body.load_field(word, depot, depot_fresh)
+  let previous_end = mut body.load_field(word, depot, depot_fresh_end)
+  let is_exhausted = is_equal(mut body, left: previous, right: previous_end)
+  when(mut body, is_exhausted, fn(filling) { allocate_span(mut filling, class, depot) })
+  let start = mut body.load_field(pointer, depot, depot_fresh)
+  let end = mut body.load_field(word, depot, depot_fresh_end)
+  let available = subtract(mut body, left: end, right: mut body.to_word(start))
+  let wanted = mut body.binary(meaning.IntegerBinary.Multiply, left: batch, right: size)
+  let bytes = mut body.minimum(available, wanted)
+  mut body.store_field(depot, depot_fresh, value: mut body.element(start, index: bytes, stride: 1))
+  FreshBlocks(start, bytes)
+}
+
+fn link_fresh_blocks(body: mut runtime.Body, fresh: FreshBlocks, size: ssa.ValueId) -> Chain {
+  let one = mut body.word(1)
+  let walk = mut body.writer.start_loop([fresh.start, size, one], [pointer, word, word])
+  let block = walk.parameters[0]
+  let end = walk.parameters[1]
+  let length = walk.parameters[2]
+  let steps = mut body.branch(mut body.is_less(end, fresh.bytes))
+  mut body.enter(steps.yes)
+  let next = mut body.element(block, index: size, stride: 1)
+  mut body.store_field(block, next_block, value: next)
+  mut body.writer.repeat(
+    walk.loop, [next, add(mut body, left: end, right: size), increase(mut body, length, 1)],
+  )
+  mut body.enter(steps.no)
+  let null = mut body.null()
+  mut body.store_field(block, next_block, value: null)
+  Chain(head: fresh.start, length)
+}
+
+internal fn lower_chain_acquisition(body: mut runtime.Body) {
+  let class = mut body.parameter()
+  let room = mut body.parameter()
+  let depot = locate_depot(mut body, class)
+  let batch = load_class_word(mut body, class, class_batch)
+  lock(mut body, depot)
+  let chain = mut body.load_field(pointer, depot, depot_chains)
+  let chains = mut body.branch(mut body.is_null(chain))
+  mut body.enter(chains.no)
+  let next = mut body.load_field(pointer, chain, next_chain)
+  mut body.store_field(depot, depot_chains, value: next)
+  let count = mut body.load_field(word, depot, depot_chain_count)
+  mut body.store_field(depot, depot_chain_count, value: decrease(mut body, count, 1))
+  unlock(mut body, depot)
+  let granules = load_class_word(mut body, class, class_chain_granules)
+  let _ = change_chain_granules(mut body, subtract(mut body, left: mut body.word(0), right: granules))
+  let from_depot = body.leave([chain, batch])
+
+  mut body.enter(chains.yes)
+  let span = mut body.load_field(pointer, depot, depot_spans)
+  let spans = mut body.branch(mut body.is_null(span))
+  mut body.enter(spans.no)
+  let freed = take_freed_blocks(mut body, depot, span, batch)
+  unlock(mut body, depot)
+  let from_span = body.leave([freed.head, freed.length])
+
+  mut body.enter(spans.yes)
+  let size = load_class_word(mut body, class, class_bytes)
+  let reserved = reserve_fresh_blocks(mut body, class, depot, batch, size)
+  unlock(mut body, depot)
+  let linked = link_fresh_blocks(mut body, reserved, size)
+  let from_reserved = body.leave([linked.head, linked.length])
+
+  let acquired = mut body.writer.join([own from_depot, own from_span, own from_reserved], [pointer, word])
+  mut body.store(room, value: subtract(mut body, left: batch, right: acquired[1]))
+  mut body.return_values([acquired[0]])
+}
+
+fn return_popped(body: mut runtime.Body, bin: Bin, block: ssa.ValueId) {
+  let next = mut body.load_field(pointer, block, next_block)
+  mut body.store(bin.head, value: next)
+  let room = mut body.load(word, bin.room)
+  mut body.store(bin.room, value: increase(mut body, room, 1))
+  mut body.return_values([block])
+}
+
+fn return_pushed(body: mut runtime.Body, bin: Bin, block: ssa.ValueId, room: ssa.ValueId) {
+  let head = mut body.load(pointer, bin.head)
+  mut body.store_field(block, next_block, value: head)
+  mut body.store(bin.head, value: block)
+  mut body.store(bin.room, value: decrease(mut body, room, 1))
+  mut body.return_values([])
+}
+
+type FastPath(class: ssa.ValueId, bin: Bin, leaves: List[emission.Arrival])
+
+fn enter_fast_path(body: mut runtime.Body, bytes: ssa.ValueId) -> FastPath {
+  let last_byte = decrease(mut body, bytes, 1)
+  let sizes = mut body.branch(is_above(mut body, last_byte, limit: largest_block - 1))
+  mut body.enter(sizes.yes)
+  var leaves = [body.leave([])]
+  mut body.enter(sizes.no)
+  let class = find_class(mut body, last_byte, Magnitude.Block)
+  let thread = mut body.find_thread()
+  if body.system.os is Macos {
+    let threads = mut body.branch(mut body.is_null(thread))
+    mut body.enter(threads.yes)
+    mut leaves.push(body.leave([]))
+    mut body.enter(threads.no)
+  }
+  FastPath(class, bin: locate_bin(mut body, thread, class), own leaves)
+}
+
+internal fn lower_block_allocation(body: mut runtime.Body, counts_blocks: Bool) {
+  let bytes = mut body.parameter()
+  mut body.record_allocation(counts_blocks)
+  let (bin, leaves: slow_paths, ..) = enter_fast_path(mut body, bytes)
+  var leaves = own slow_paths
+  let block = mut body.load(pointer, bin.head)
+  let bins = mut body.branch(mut body.is_null(block))
+  mut body.enter(bins.no)
+  return_popped(mut body, bin, block)
+  mut body.enter(bins.yes)
+  mut leaves.push(body.leave([]))
+  mut body.join(leaves)
+  mut body.return_values([call(mut body, routines.Routine.AllocateSlowly, [bytes])])
+}
+
+fn require_class(body: mut runtime.Body, block: ssa.ValueId, class: ssa.ValueId) {
+  let owner = mut body.load_field(pointer, find_entry(mut body, block), entry_owner)
+  let allocated_class = mut body.load_field(word, owner, entry_class)
+  let classes = mut body.branch(is_equal(mut body, left: allocated_class, right: class))
+  mut body.enter(classes.no)
+  mut body.panic(runtime.wrong_free)
+  mut body.enter(classes.yes)
+}
+
+internal fn lower_block_free(body: mut runtime.Body, counts_blocks: Bool) {
+  let block = mut body.parameter()
+  let bytes = mut body.parameter()
+  mut body.writer.discard(mut body.elements_place(ssa.RegionRoot.ParameterMemory(0)))
+  mut body.record_free(counts_blocks)
+  let (class, bin, leaves: slow_paths) = enter_fast_path(mut body, bytes)
+  if counts_blocks { require_class(mut body, block, class) }
+  var leaves = own slow_paths
+  let room = mut body.load(word, bin.room)
+  let rooms = mut body.branch(is_zero(mut body, room))
+  mut body.enter(rooms.no)
+  return_pushed(mut body, bin, block, room)
+  mut body.enter(rooms.yes)
+  mut leaves.push(body.leave([]))
+  mut body.join(leaves)
+  run(mut body, routines.Routine.FreeSlowly, [block, bytes])
+  mut body.return_values([])
+}
+
+fn adopt_thread(body: mut runtime.Body) -> ssa.ValueId {
+  run(mut body, routines.Routine.AdoptThread, [])
+  mut body.find_thread()
+}
+
+internal fn lower_slow_allocation(body: mut runtime.Body) {
+  let requested = mut body.parameter()
+  let bytes = mut body.at_least_one(requested)
+  let mappings = mut body.branch(is_above(mut body, bytes, limit: largest_run))
+  mut body.enter(mappings.yes)
+  let null = mut body.null()
+  let mapping = map_pages(mut body, null, bytes)
+  mut body.require_memory(mapping)
+  mut body.return_values([mapping])
+  mut body.enter(mappings.no)
+  let runs = mut body.branch(is_above(mut body, bytes, limit: largest_block))
+  mut body.enter(runs.yes)
+  mut body.return_values([allocate_run(mut body, round_to_granules(mut body, bytes))])
+
+  mut body.enter(runs.no)
+  let class = find_class(mut body, decrease(mut body, bytes, 1), Magnitude.Block)
+  let thread = adopt_thread(mut body)
+  let bin = locate_bin(mut body, thread, class)
+  let head = mut body.load(pointer, bin.head)
+  let bins = mut body.branch(mut body.is_null(head))
+  mut body.enter(bins.no)
+  return_popped(mut body, bin, head)
+
+  mut body.enter(bins.yes)
+  let spare = locate_spare(mut body, thread, class)
+  let chain = mut body.load(pointer, spare)
+  let spares = mut body.branch(mut body.is_null(chain))
+  mut body.enter(spares.no)
+  mut body.store(spare, value: null)
+  mut body.store(bin.room, value: mut body.word(0))
+  return_popped(mut body, bin, chain)
+
+  mut body.enter(spares.yes)
+  return_popped(mut body, bin, call(mut body, routines.Routine.AcquireChain, [class, bin.room]))
+}
+
+fn empty_bin(body: mut runtime.Body, bin: Bin, room: ssa.ValueId) {
+  let null = mut body.null()
+  mut body.store(bin.head, value: null)
+  mut body.store(bin.room, value: room)
+}
+
+fn park_chain(body: mut runtime.Body, thread: ssa.ValueId, class: ssa.ValueId, bin: Bin) {
+  let spare = locate_spare(mut body, thread, class)
+  let full = mut body.load(pointer, bin.head)
+  let previous = mut body.load(pointer, spare)
+  mut body.store(spare, value: full)
+  empty_bin(mut body, bin, room: load_class_word(mut body, class, class_batch))
+  let had_no_spare = mut body.is_null(previous)
+  unless(mut body, had_no_spare, fn(storing) { run(mut storing, routines.Routine.StoreChain, [class, previous]) })
+}
+
+internal fn lower_slow_free(body: mut runtime.Body) {
+  let block = mut body.parameter()
+  let requested = mut body.parameter()
+  let bytes = mut body.at_least_one(requested)
+  let mappings = mut body.branch(is_above(mut body, bytes, limit: largest_run))
+  mut body.enter(mappings.yes)
+  unmap(mut body, block, bytes)
+  mut body.return_values([])
+  mut body.enter(mappings.no)
+  let runs = mut body.branch(is_above(mut body, bytes, limit: largest_block))
+  mut body.enter(runs.yes)
+  free_run(mut body, block, round_to_granules(mut body, bytes))
+  mut body.return_values([])
+
+  mut body.enter(runs.no)
+  let class = find_class(mut body, decrease(mut body, bytes, 1), Magnitude.Block)
+  let thread = adopt_thread(mut body)
+  let bin = locate_bin(mut body, thread, class)
+  let is_full = is_zero(mut body, mut body.load(word, bin.room))
+  when(mut body, is_full, fn(parking) { park_chain(mut parking, thread, class, bin) })
+  return_pushed(mut body, bin, block, room: mut body.load(word, bin.room))
+}
+
+fn change_chain_granules(body: mut runtime.Body, difference: ssa.ValueId) -> ssa.ValueId {
+  let heap = mut body.static_address(routines.StaticObject.RunHeap)
+  let retained = mut body.field(heap, heap_chain_granules)
+  let previous = mut body.update(ssa.AtomicOperator.Add, address: retained, value: difference)
+  add(mut body, left: previous, right: difference)
+}
+
+internal fn lower_chain_storage(body: mut runtime.Body) {
+  let class = mut body.parameter()
+  let chain = mut body.parameter()
+  let granules = load_class_word(mut body, class, class_chain_granules)
+  let retained = change_chain_granules(mut body, granules)
+  let depot = locate_depot(mut body, class)
+  lock(mut body, depot)
+  let first = mut body.load_field(pointer, depot, depot_chains)
+  mut body.store_field(chain, next_chain, value: first)
+  mut body.store_field(depot, depot_chains, value: chain)
+  let count = mut body.load_field(word, depot, depot_chain_count)
+  mut body.store_field(depot, depot_chain_count, value: increase(mut body, count, 1))
+  unlock(mut body, depot)
+  let is_excessive = exceeds_retained(mut body, retained)
+  when(mut body, is_excessive, fn(trimming) { run(mut trimming, routines.Routine.TrimDepots, []) })
+  mut body.return_values([])
+}
+
+internal fn lower_depot_trim(body: mut runtime.Body) {
+  for_each_class(mut body, fn(trimming, class) {
+    let depot = locate_depot(mut trimming, class)
+    lock(mut trimming, depot)
+    let first = mut trimming.load_field(pointer, depot, depot_chains)
+    let count = mut trimming.load_field(word, depot, depot_chain_count)
+    mut trimming.store_field(depot, depot_chains, value: mut trimming.null())
+    mut trimming.store_field(depot, depot_chain_count, value: mut trimming.word(0))
+    unlock(mut trimming, depot)
+    let chain_granules = load_class_word(mut trimming, class, class_chain_granules)
+    let granules = mut trimming.binary(meaning.IntegerBinary.Multiply, left: count, right: chain_granules)
+    let _ = change_chain_granules(mut trimming, subtract(mut trimming, left: mut trimming.word(0), right: granules))
+    let walk = mut trimming.writer.start_loop([first], [pointer])
+    let chain = walk.parameters[0]
+    let steps = mut trimming.branch(mut trimming.is_null(chain))
+    mut trimming.enter(steps.no)
+    let next = mut trimming.load_field(pointer, chain, next_chain)
+    disperse_chain(mut trimming, class, chain)
+    mut trimming.writer.repeat(walk.loop, [next])
+    mut trimming.enter(steps.yes)
+  })
+  mut body.return_values([])
+}
+
+fn load_owner(body: mut runtime.Body, block: ssa.ValueId) -> ssa.ValueId {
+  mut body.load_field(pointer, find_entry(mut body, block), entry_owner)
+}
+
+type SpanBlocks(span: ssa.ValueId, chain: Chain, last: ssa.ValueId, rest: ssa.ValueId)
+
+fn split_span_blocks(body: mut runtime.Body, head: ssa.ValueId) -> SpanBlocks {
+  let span = load_owner(mut body, head)
+  let walk = mut body.writer.start_loop([head, mut body.word(1)], [pointer, word])
+  let last = walk.parameters[0]
+  let length = walk.parameters[1]
+  let next = mut body.load_field(pointer, last, next_block)
+  let ends = mut body.branch(mut body.is_null(next))
+  mut body.enter(ends.yes)
+  let at_end = body.leave([])
+  mut body.enter(ends.no)
+  let owner = load_owner(mut body, next)
+  let is_same = is_equal(mut body, left: mut body.to_word(owner), right: mut body.to_word(span))
+  let owners = mut body.branch(is_same)
+  mut body.enter(owners.yes)
+  mut body.writer.repeat(walk.loop, [next, increase(mut body, length, 1)])
+  mut body.enter(owners.no)
+  let at_other_span = body.leave([])
+  mut body.join([own at_end, own at_other_span])
+  SpanBlocks(span, chain: Chain(head, length), last, rest: next)
+}
+
+fn return_to_span(body: mut runtime.Body, class: ssa.ValueId, returned: SpanBlocks) {
+  let depot = locate_depot(mut body, class)
+  let spans = mut body.field(depot, depot_spans)
+  let span = returned.span
+  lock(mut body, depot)
+  let freed = mut body.load_field(pointer, span, entry_free_blocks)
+  mut body.store_field(returned.last, next_block, value: freed)
+  mut body.store_field(span, entry_free_blocks, value: returned.chain.head)
+  let was_exhausted = mut body.is_null(freed)
+  when(mut body, was_exhausted, fn(linking) { link_entry(mut linking, spans, span) })
+  let used = load_count(mut body, span, entry_used_blocks)
+  let still_used = subtract(mut body, left: used, right: returned.chain.length)
+  store_count(mut body, span, entry_used_blocks, count: still_used)
+  let is_unused = is_zero(mut body, still_used)
+  when(mut body, is_unused, fn(unlinking) { unlink_entry(mut unlinking, spans, span) })
+  unlock(mut body, depot)
+  when(mut body, is_unused, fn(releasing) {
+    let granules = load_class_word(mut releasing, class, class_span_granules)
+    free_run(mut releasing, find_run(mut releasing, span), granules)
+  })
+}
+
+internal fn lower_chain_dispersal(body: mut runtime.Body) {
+  let class = mut body.parameter()
+  let chain = mut body.parameter()
+  let walk = mut body.writer.start_loop([chain], [pointer])
+  let head = walk.parameters[0]
+  let steps = mut body.branch(mut body.is_null(head))
+  mut body.enter(steps.yes)
+  mut body.return_values([])
+  mut body.enter(steps.no)
+  let returned = split_span_blocks(mut body, head)
+  return_to_span(mut body, class, returned)
+  mut body.writer.repeat(walk.loop, [returned.rest])
+}
+
+fn disperse_chain(body: mut runtime.Body, class: ssa.ValueId, chain: ssa.ValueId) {
+  run(mut body, routines.Routine.DisperseChain, [class, chain])
+}
+
+fn for_each_class(body: mut runtime.Body, write: fn(mut runtime.Body, ssa.ValueId)) {
+  let zero = mut body.word(0)
+  let count = mut body.word(block_sizes.length())
+  let classes = mut body.writer.start_loop([zero], [word])
+  let class = classes.parameters[0]
+  let steps = mut body.branch(mut body.is_less(class, count))
+  mut body.enter(steps.yes)
+  write(mut body, class)
+  mut body.writer.repeat(classes.loop, [increase(mut body, class, 1)])
+  mut body.enter(steps.no)
+}
+
+internal fn open_bins(body: mut runtime.Body, thread: ssa.ValueId) {
+  for_each_class(mut body, fn(opening, class) {
+    let batch = load_class_word(mut opening, class, class_batch)
+    empty_bin(mut opening, locate_bin(mut opening, thread, class), room: batch)
+  })
+}
+
+internal fn drain_bins(body: mut runtime.Body, thread: ssa.ValueId) {
+  for_each_class(mut body, fn(draining, class) {
+    let spare = locate_spare(mut draining, thread, class)
+    let chain = mut draining.load(pointer, spare)
+    mut draining.store(spare, value: mut draining.null())
+    let has_no_spare = mut draining.is_null(chain)
+    unless(mut draining, has_no_spare, fn(storing) { run(mut storing, routines.Routine.StoreChain, [class, chain]) })
+    let bin = locate_bin(mut draining, thread, class)
+    let partial = mut draining.load(pointer, bin.head)
+    empty_bin(mut draining, bin, room: mut draining.word(0))
+    disperse_chain(mut draining, class, chain: partial)
+  })
+}
+
+internal type Resize(
+  buffer: ssa.ValueId,
+  old_capacity: ssa.ValueId,
+  capacity: ssa.ValueId,
+  stride: ssa.ValueId,
+)
+
+fn measure(body: mut runtime.Body, capacity: ssa.ValueId, stride: ssa.ValueId) -> ssa.ValueId {
+  mut body.binary(meaning.IntegerBinary.Multiply, left: capacity, right: stride)
+}
+
+fn return_in_place_if_same_class(
+  body: mut runtime.Body, resize: Resize, old_bytes: ssa.ValueId, bytes: ssa.ValueId,
+) {
+  let old_last_byte = decrease(mut body, old_bytes, 1)
+  let last_byte = decrease(mut body, bytes, 1)
+  let either = mut body.binary(meaning.IntegerBinary.Or, left: old_last_byte, right: last_byte)
+  let blocks = mut body.branch(is_above(mut body, either, limit: largest_block - 1))
+  mut body.enter(blocks.yes)
+  let outside_blocks = body.leave([])
+  mut body.enter(blocks.no)
+  let old_class = find_class(mut body, old_last_byte, Magnitude.Block)
+  let class = find_class(mut body, last_byte, Magnitude.Block)
+  let classes = mut body.branch(is_equal(mut body, left: old_class, right: class))
+  mut body.enter(classes.yes)
+  mut body.return_values([resize.buffer])
+  mut body.enter(classes.no)
+  let between_classes = body.leave([])
+  mut body.join([own outside_blocks, own between_classes])
+}
+
+fn return_resized_run(body: mut runtime.Body, resize: Resize, old_bytes: ssa.ValueId, bytes: ssa.ValueId) {
+  let granules = round_to_granules(mut body, bytes)
+  let old_granules = round_to_granules(mut body, old_bytes)
+  let shrinks = mut body.is_less(granules, old_granules)
+  let directions = mut body.branch(shrinks)
+  mut body.enter(directions.yes)
+  let entry = find_entry(mut body, resize.buffer)
+  store_free_length(mut body, entry, granules, free_length: mut body.word(0))
+  let end = mut body.element(resize.buffer, index: granules, stride: granule_bytes)
+  free_run(mut body, end, granules: subtract(mut body, left: old_granules, right: granules))
+  mut body.return_values([resize.buffer])
+  mut body.enter(directions.no)
+  let added = subtract(mut body, left: granules, right: old_granules)
+  let lengths = mut body.branch(is_zero(mut body, added))
+  mut body.enter(lengths.yes)
+  mut body.return_values([resize.buffer])
+  mut body.enter(lengths.no)
+  let is_short = call(mut body, routines.Routine.ExtendRun, [resize.buffer, old_granules, added])
+  let outcomes = mut body.branch(is_short)
+  mut body.enter(outcomes.no)
+  mut body.return_values([resize.buffer])
+  mut body.enter(outcomes.yes)
+}
+
+fn is_run(body: mut runtime.Body, bytes: ssa.ValueId) -> ssa.ValueId {
+  let distance = decrease(mut body, bytes, largest_block + 1)
+  mut body.is_less(distance, mut body.word(largest_run - largest_block))
+}
+
+fn remap(body: mut runtime.Body, resize: Resize, old_bytes: ssa.ValueId, bytes: ssa.ValueId) {
+  let old_mappings = mut body.branch(is_above(mut body, old_bytes, limit: largest_run))
+  mut body.enter(old_mappings.no)
+  let from_heap = body.leave([])
+  mut body.enter(old_mappings.yes)
+  let mappings = mut body.branch(is_above(mut body, bytes, limit: largest_run))
+  mut body.enter(mappings.no)
+  let to_heap = body.leave([])
+  mut body.enter(mappings.yes)
+  let may_move = mut body.system_constant(system_library.Constant.MayMoveMapping)
+  let mapping = mut body.call_libc(
+    system_library.RuntimeCall.Mremap(start: resize.buffer, old_size: old_bytes, size: bytes, flags: may_move),
+  )
+  let moved = mut body.null_if_failed(mapping)
+  mut body.require_memory(moved)
+  mut body.return_values([moved])
+  mut body.join([own from_heap, own to_heap])
+}
+
+fn move_buffer(
+  body: mut runtime.Body, resize: Resize, old_bytes: ssa.ValueId, bytes: ssa.ValueId,
+) {
+  let target = call(mut body, routines.Routine.AllocateBuffer, [bytes])
+  let copying = system_library.RuntimeCall.Memcpy(
+    target, source: resize.buffer, size: mut body.minimum(old_bytes, bytes),
+  )
+  mut body.run_libc(copying)
+  run(mut body, routines.Routine.FreeBuffer, [resize.buffer, old_bytes])
+  mut body.return_values([target])
+}
+
+internal fn lower_resize(body: mut runtime.Body, resize: Resize) {
+  let unallocated = mut body.constant(pointer, bits: 16)
+  let was_unallocated = is_zero(mut body, resize.old_capacity)
+  let targets = mut body.branch(is_zero(mut body, resize.capacity))
+  mut body.enter(targets.yes)
+  let old_bytes = measure(mut body, resize.old_capacity, resize.stride)
+  unless(mut body, was_unallocated, fn(freeing) {
+    run(mut freeing, routines.Routine.FreeBuffer, [resize.buffer, old_bytes])
+  })
+  mut body.return_values([unallocated])
+
+  mut body.enter(targets.no)
+  let high = mut body.binary(
+    meaning.IntegerBinary.MultiplyHigh(scalar.Signedness.Unsigned), left: resize.capacity, right: resize.stride,
+  )
+  let sizes = mut body.branch(is_zero(mut body, high))
+  mut body.enter(sizes.no)
+  mut body.panic(runtime.out_of_memory)
+
+  mut body.enter(sizes.yes)
+  let bytes = measure(mut body, resize.capacity, resize.stride)
+  let origins = mut body.branch(was_unallocated)
+  mut body.enter(origins.yes)
+  mut body.return_values([call(mut body, routines.Routine.AllocateBuffer, [bytes])])
+
+  mut body.enter(origins.no)
+  let previous_bytes = measure(mut body, resize.old_capacity, resize.stride)
+  return_in_place_if_same_class(mut body, resize, previous_bytes, bytes)
+  let was_run = is_run(mut body, previous_bytes)
+  let is_still_run = mut body.select(
+    scalar.Scalar.Integer(scalar.Width.Bits8), condition: was_run, yes: is_run(mut body, bytes),
+    no: mut body.constant(scalar.Scalar.Integer(scalar.Width.Bits8), bits: 0),
+  )
+  when(mut body, is_still_run, fn(resizing) { return_resized_run(mut resizing, resize, previous_bytes, bytes) })
+  if body.system.os is Linux { remap(mut body, resize, previous_bytes, bytes) }
+  move_buffer(mut body, resize, previous_bytes, bytes)
+}
