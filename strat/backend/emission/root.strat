@@ -7631,11 +7631,87 @@ fn Value.type(self) -> scalar.Scalar {
   }
 }
 
-type ConstantWords(by_slot: Map[ssa.SlotId, List[Option[ssa.ValueId]]])
+type ConstantWords(by_slot: Map[ssa.SlotId, List[Option[ssa.ValueId]]], borrowers: Set[ssa.SlotId])
 
-fn ConstantWords.find(self, location: SlotAddressOffset) -> Option[ssa.ValueId] {
+type StoredWord = Never | Only(value: ssa.ValueId) | Several
+
+fn StoredWord.include(self, value: ssa.ValueId) -> StoredWord {
+  match self {
+    Never => StoredWord.Only(value)
+    Only(earlier) => if earlier == value { self } else { StoredWord.Several }
+    Several => self
+  }
+}
+
+fn holds_word(values: List[Value], value: ssa.ValueId) -> Bool {
+  values.get(value.index) is Some(held) && held.type().bytes(scalar.PointerWidth.Bits64) == record_word_bytes
+}
+
+fn list_escaping_operands(body: Body, step: Step) -> List[ssa.ValueId] {
+  match step {
+    Store(target, value) => if holds_word(body.values, value) { [value] } else { [value, target.address] }
+    Load(output, source) => if holds_word(body.values, output) { [] } else { [source.address] }
+    _ => list_step_operands(step)
+  }
+}
+
+fn find_escaping_slots(body: Body) -> Set[ssa.SlotId] {
+  var escaping: Set[ssa.SlotId] = []
+  let mark = fn(value: ssa.ValueId) modifies escaping {
+    if extract_slot_offset(body.values, value) is Some(location) { mut escaping.insert(location.slot) }
+  }
+  for value in body.values {
+    if value is Computed(operation) && !(operation is ElementAddress(..)) {
+      for operand in operation.operands() { mark(operand.value) }
+    }
+  }
+  for block in body.blocks {
+    for step in block.steps {
+      for operand in list_escaping_operands(body, step) { mark(operand) }
+    }
+    for value in list_ending_values(block.ending) { mark(value) }
+  }
+  own escaping
+}
+
+fn index_borrowers(body: Body) -> Map[ssa.SlotId, List[Option[ssa.ValueId]]] {
+  let escaping = find_escaping_slots(body)
+  var stored: Map[ssa.SlotId, List[StoredWord]] = [:]
+  for block in body.blocks {
+    for step in block.steps {
+      if step is Store(target, value) && extract_slot_offset(body.values, target.address) is Some(location)
+        && !escaping.contains(location.slot) && location.offset % record_word_bytes == 0
+        && body.names.header.slots.get(location.slot.index) is Some(slot)
+      {
+        let count = slot.bytes / record_word_bytes
+        let words = mut stored.get_or_insert(location.slot, default: List.filled(StoredWord.Never, count))
+        if mut words.get_mut(location.offset / record_word_bytes) is Some(word) { word = word.include(value) }
+      }
+    }
+  }
+  var borrowed: Map[ssa.SlotId, List[Option[ssa.ValueId]]] = [:]
+  for slot, words in stored {
+    mut borrowed.insert(slot, words.map(fn(word) { if word is Only(value) { Some(value) } else { None } }))
+  }
+  own borrowed
+}
+
+fn ConstantWords.index(body: Body) -> ConstantWords {
+  var by_slot = index_borrowers(body)
+  for slot in body.constant_slots { mut by_slot.remove(slot) }
+  var borrowers: Set[ssa.SlotId] = []
+  for slot in by_slot.keys() { mut borrowers.insert(slot) }
+  for entry in index_constant_slots(body) { mut by_slot.insert(entry.key, own entry.value) }
+  ConstantWords(own by_slot, own borrowers)
+}
+
+fn ConstantWords.find(
+  self, body: Body, replacements: Map[ssa.ValueId, ssa.ValueId], location: SlotAddressOffset,
+) -> Option[ssa.ValueId] {
   if location.offset % record_word_bytes != 0 { return None }
-  copy self.by_slot.get(location.slot)?.get(location.offset / record_word_bytes)?
+  let held = copy self.by_slot.get(location.slot)?.get(location.offset / record_word_bytes)?
+  if self.borrowers.contains(location.slot) && locate_in_slot(body.values, replacements, held?) is None { return None }
+  held
 }
 
 fn ConstantWords.replace_loads(self, body: Body) -> Map[ssa.ValueId, ssa.ValueId]
@@ -7653,7 +7729,7 @@ fn ConstantWords.replace_loads(self, body: Body) -> Map[ssa.ValueId, ssa.ValueId
             && self.by_slot.contains_key(location.slot) => Some((output, value))
           Load(output, source) if !replacements.contains_key(output)
             && locate_in_slot(body.values, replacements, source.address) is Some(location)
-            && self.find(location) is Some(held)
+            && self.find(body, replacements, location) is Some(held)
             && body.values.get(held.index) is Some(stored)
             && body.values.get(output.index) is Some(loaded)
             && stored.type() == loaded.type() => Some((output, held))
@@ -7720,7 +7796,16 @@ fn ConstantWords.include_needed(self, body: Body, needed: mut Set[ssa.SlotId], n
 }
 
 fn ConstantWords.fills(self, body: Body, address: ssa.ValueId) -> Bool {
-  extract_slot_offset(body.values, address) is Some(location) && self.by_slot.contains_key(location.slot)
+  extract_slot_offset(body.values, address) is Some(location) && self.find(body, replacements: [:], location) is Some(_)
+}
+
+fn ConstantWords.discards(self, body: Body, step: Step) -> Bool {
+  step is Discard(memory) && memory.places().all(fn(named) {
+    find_place(body.names.places, named) is Some(place)
+      && place.root is SlotMemory(slot)
+      && !place.path.contains(signature.PathStep.Pointee)
+      && self.by_slot.contains_key(slot)
+  })
 }
 
 fn ConstantWords.follow(self, body: Body, place: ssa.Place) -> ssa.Place
@@ -7731,7 +7816,7 @@ fn ConstantWords.follow(self, body: Body, place: ssa.Place) -> ssa.Place
     && place.path[0] is Bytes(offset, length)
     && length == record_word_bytes
     && place.path[1] is Pointee
-    && self.find(SlotAddressOffset(slot, offset)) is Some(held)
+    && self.find(body, replacements: [:], SlotAddressOffset(slot, offset)) is Some(held)
     && extract_slot_offset(body.values, held) is Some((slot: target, offset: 0))
   {
     let beneath = ssa.Place(root: ssa.RegionRoot.SlotMemory(target), path: copy place.path[2..], extent: place.extent)
@@ -7868,7 +7953,7 @@ fn Body.remove_steps(mut self, is_removed: fn(Step) -> Bool) {
 fn ConstantWords.exclude(self, slots: Set[ssa.SlotId]) -> ConstantWords {
   var unused: Map[ssa.SlotId, List[Option[ssa.ValueId]]] = [:]
   for slot, words in self.by_slot { if !slots.contains(slot) { mut unused.insert(slot, copy words) } }
-  ConstantWords(by_slot: own unused)
+  ConstantWords(by_slot: own unused, borrowers: copy self.borrowers)
 }
 
 fn ConstantWords.list_unfollowed(self, body: Body) -> List[ssa.SlotId] {
@@ -7945,17 +8030,16 @@ fn Body.follow_places(own self, words: ConstantWords) -> Body {
   )
 }
 
-public fn Body.resolve_constant_slots(own self) -> Body
+public fn Body.resolve_held_addresses(own self) -> Body
   uses RunForever
 {
-  if self.constant_slots.is_empty() { return own self }
   var body = own self
-  let replacements = (ConstantWords(by_slot: index_constant_slots(body))).replace_loads(body)
+  let replacements = ConstantWords.index(body).replace_loads(body)
   mut body.replace_values(replacements)
   mut body.remove_steps(fn(step) {
     step is Load(output, ..) | Refine(output, ..) && replacements.contains_key(output)
   })
-  let words = ConstantWords(by_slot: index_constant_slots(body))
+  let words = ConstantWords.index(body)
   var needed: Set[ssa.SlotId] = []
   var named = words.list_named_slots(body)
   while true {
@@ -7963,7 +8047,9 @@ public fn Body.resolve_constant_slots(own self) -> Body
     let unused = words.exclude(needed)
     if unused.by_slot.is_empty() { return own body }
     var remaining = copy body
-    mut remaining.remove_steps(fn(step) { step is Store(target, ..) && unused.fills(body, target.address) })
+    mut remaining.remove_steps(fn(step) {
+      unused.discards(body, step) || (step is Store(target, ..) && unused.fills(body, target.address))
+    })
     named = unused.list_unfollowed(remaining)
     if named.is_empty() {
       return own remaining.follow_places(unused)
