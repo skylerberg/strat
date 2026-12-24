@@ -1,12 +1,13 @@
 use backend.meaning
-use backend.optimization.addresses
+use backend.optimization.expressions
+use backend.optimization.linear
 use backend.optimization.loop_motion
-use backend.optimization.loops
 use backend.optimization.splitting
 use backend.scalar
 use backend.ssa
 use backend.ssa.checker
 use backend.ssa.compaction
+use backend.ssa.defining_blocks
 use backend.ssa.graph
 use backend.ssa.graph_walks
 use backend.ssa.value_table
@@ -19,7 +20,7 @@ type ScaledPointer(base: ssa.ValueId, base_home: Option[ssa.BlockId], index: ssa
 type Displacements = Only(displacement: UInt64) | Several
 
 type AddressTable(
-  values: value_table.ValueTable,
+  simplifier: expressions.Simplifier,
   located: Map[ssa.ValueId, LocatedAddress],
   scaled: Map[ssa.ValueId, ScaledPointer],
 )
@@ -36,7 +37,7 @@ fn is_memory_scale(stride: UInt64) -> Bool
   cost time O(1)
   cost allocations == 0
 {
-  stride == 1 || stride == 2 || stride == 4 || stride == 8
+  scalar.width_of_bytes(stride) is Some(_)
 }
 
 fn is_near(displacement: UInt64) -> Bool {
@@ -69,34 +70,30 @@ fn LoopPointers.try_add(mut self, header: ssa.BlockId, pointer: ssa.ValueId) -> 
   true
 }
 
+fn AddressTable.values(self) -> view List[ssa.Value]
+  views self
+{
+  self.simplifier.defined()
+}
+
+fn AddressTable.scale_index(mut self, index: ssa.ValueId, factor: UInt64) -> ssa.ValueId {
+  mut self.simplifier.scale(scalar.Width.Bits64, value: index, factor)
+}
+
 fn AddressTable.displace(mut self, pointer: ssa.ValueId, displacement: UInt64) -> ssa.ValueId {
   if displacement == 0 { return pointer }
-  if self.values.operation_of(pointer) is Some(ElementAddress(base, index, offset, ..))
-    && self.values.constant_of(index) == Some(0)
+  if self.simplifier.values.table.operation_of(pointer) is Some(ElementAddress(base, index, offset, ..))
+    && self.simplifier.values.table.constant_of(index) == Some(0)
   {
     let total = integers.wrapping_add(offset.to_unsigned_bits(), displacement)
     if total == 0 { return base }
-    return mut self.values.compute(
+    return mut self.simplifier.values.compute(
       ssa.Operation.ElementAddress(base, index, stride: 1, offset: total.to_signed_bits()),
     )
   }
-  let zero = mut self.values.constant(meaning.word, bits: 0)
-  mut self.values.compute(
+  let zero = mut self.simplifier.values.constant(meaning.word, bits: 0)
+  mut self.simplifier.values.compute(
     ssa.Operation.ElementAddress(base: pointer, index: zero, stride: 1, offset: displacement.to_signed_bits()),
-  )
-}
-
-fn AddressTable.scale_index(mut self, source: ssa.ValueId, factor: UInt64) -> ssa.ValueId {
-  let (operator, bits) = if integers.count_ones(factor) == 1 {
-    (meaning.IntegerBinary.ShiftLeft, integers.trailing_zeros(factor))
-  } else {
-    (meaning.IntegerBinary.Multiply, factor)
-  }
-  let right = mut self.values.constant(meaning.word, bits)
-  mut self.values.compute(
-    ssa.Operation.Binary(
-      operator: meaning.Binary.OnIntegers(operator, width: scalar.Width.Bits64), left: source, right,
-    ),
   )
 }
 
@@ -105,17 +102,22 @@ type Term(index: ssa.ValueId, stride: UInt64, displacement: UInt64)
 fn AddressTable.choose_term(
   mut self, numbers: Set[ssa.ValueId], index: ssa.ValueId, stride: UInt64, offset: UInt64,
 ) -> Term {
-  let linear = addresses.split_index(self.values.values(), index)
-  let displacement = integers.wrapping_add(integers.wrapping_multiply(linear.constant, stride), offset)
-  let total = integers.wrapping_multiply(linear.factor, stride)
-  if total == 0 { return Term(index: linear.source, stride: 0, displacement) }
+  let (term, constant) = linear.split(self.values(), scalar.Width.Bits64, index)
+  let displacement = integers.wrapping_add(integers.wrapping_multiply(constant, stride), offset)
+  let Some((value, factor)) = term else { return Term(index, stride: 0, displacement) }
+  let total = integers.wrapping_multiply(factor, stride)
+  if total == 0 { return Term(index: value, stride: 0, displacement) }
   if !is_near(displacement) || (is_memory_scale(stride) && numbers.contains(index)) {
     return Term(index, stride, displacement: offset)
   }
   if is_memory_scale(stride) && !is_memory_scale(total) {
-    return Term(index: mut self.scale_index(linear.source, linear.factor), stride, displacement)
+    return Term(index: mut self.scale_index(value, factor), stride, displacement)
   }
-  Term(index: linear.source, stride: total, displacement)
+  if total.to_signed_bits() < 0 {
+    let opposite = mut self.scale_index(value, factor: UInt64.maximum)
+    return Term(index: opposite, stride: integers.wrapping_subtract(0, total), displacement)
+  }
+  Term(index: value, stride: total, displacement)
 }
 
 fn AddressTable.add_term(mut self, base: LocatedAddress, term: Term, home: Option[ssa.BlockId]) -> LocatedAddress {
@@ -125,7 +127,7 @@ fn AddressTable.add_term(mut self, base: LocatedAddress, term: Term, home: Optio
   let keeps_displacement = is_memory_scale(term.stride)
   let start = if keeps_displacement { mut self.displace(base.pointer, base.displacement) } else { base.pointer }
   if start != base.pointer { mut self.located.insert(start, base) }
-  let pointer = mut self.values.compute(
+  let pointer = mut self.simplifier.values.compute(
     ssa.Operation.ElementAddress(base: start, index: term.index, stride: term.stride, offset: 0),
   )
   mut self.scaled.insert(
@@ -140,15 +142,14 @@ fn AddressTable.add_term(mut self, base: LocatedAddress, term: Term, home: Optio
 }
 
 fn AddressTable.split_sum(self, index: ssa.ValueId) -> Option[(ssa.ValueId, ssa.ValueId)] {
-  let Binary(operator: OnIntegers(operator: Add, width: Bits64), left, right) = self.values.operation_of(index)? else {
-    return None
-  }
+  let Binary(operator: OnIntegers(operator: Add, width: Bits64), left, right) =
+    self.simplifier.values.table.operation_of(index)? else { return None }
   Some((left, right))
 }
 
 fn AddressTable.add_element(
   mut self,
-  homes: mut loops.Homes,
+  homes: mut defining_blocks.DefiningBlocks,
   loop_pointers: mut LoopPointers,
   numbers: Set[ssa.ValueId],
   base: LocatedAddress,
@@ -160,7 +161,7 @@ fn AddressTable.add_element(
   decreases remaining_sums
 {
   let term = mut self.choose_term(numbers, index, stride, offset)
-  let home = mut homes.find(self.values.values(), addresses.split_index(self.values.values(), term.index).source)
+  let home = mut homes.find(self.values(), term.index)
   let is_free = !is_memory_scale(term.stride) || !numbers.contains(term.index)
   if remaining_sums > 0
     && is_free
@@ -168,8 +169,8 @@ fn AddressTable.add_element(
     && loop_pointers.find_loop(home) is Some(header)
     && loop_pointers.is_outside(base.home, header)
   {
-    let is_left_outside = loop_pointers.is_outside(mut homes.find(self.values.values(), left), header)
-    let is_right_outside = loop_pointers.is_outside(mut homes.find(self.values.values(), right), header)
+    let is_left_outside = loop_pointers.is_outside(mut homes.find(self.values(), left), header)
+    let is_right_outside = loop_pointers.is_outside(mut homes.find(self.values(), right), header)
     if is_left_outside != is_right_outside {
       let (outer, inner) = if is_left_outside { (left, right) } else { (right, left) }
       let row = mut self.add_element(
@@ -210,7 +211,7 @@ fn AddressTable.form(
     && is_memory_scale(scaled.stride)
   {
     let start = mut self.displace(scaled.base, located.displacement)
-    return mut self.values.compute(
+    return mut self.simplifier.values.compute(
       ssa.Operation.ElementAddress(base: start, index: scaled.index, stride: scaled.stride, offset: 0),
     )
   }
@@ -218,12 +219,8 @@ fn AddressTable.form(
 }
 
 fn is_linear_step(values: List[ssa.Value], operation: ssa.Operation) -> Bool {
-  match operation {
-    Binary(operator: OnIntegers(operator: Add, width: Bits64), ..) => true
-    Binary(operator: OnIntegers(operator: Subtract | ShiftLeft | Multiply, width: Bits64), right, ..) =>
-      ssa.constant_of(values, right) is Some(_)
-    _ => false
-  }
+  operation is Binary(operator: OnIntegers(operator: Add, width: Bits64), ..)
+    || linear.is_step(values, scalar.Width.Bits64, operation)
 }
 
 fn find_numbers(draft: ssa.Draft) -> Set[ssa.ValueId] {
@@ -264,11 +261,11 @@ fn collect_claimed_pointers(draft: ssa.Draft) -> Map[ssa.ValueId, ssa.ValueId] {
 }
 
 fn AddressTable.locate(
-  self, homes: mut loops.Homes, pointer: ssa.ValueId,
+  self, homes: mut defining_blocks.DefiningBlocks, pointer: ssa.ValueId,
 ) -> LocatedAddress {
   match self.located.get(pointer) {
     Some(located) => located
-    None => LocatedAddress(pointer, displacement: 0, home: mut homes.find(self.values.values(), pointer))
+    None => LocatedAddress(pointer, displacement: 0, home: mut homes.find(self.values(), pointer))
   }
 }
 
@@ -314,7 +311,7 @@ fn list_loop_operands(
 }
 
 fn find_loop_uses(
-  draft: ssa.Draft, flow: graph.Graph, homes: mut loops.Homes, headers: Set[ssa.BlockId],
+  draft: ssa.Draft, flow: graph.Graph, homes: mut defining_blocks.DefiningBlocks, headers: Set[ssa.BlockId],
 ) -> Map[ssa.BlockId, Set[ssa.ValueId]] {
   var uses_in: Map[ssa.BlockId, Set[ssa.ValueId]] = [:]
   var walk = graph_walks.MarkedWalk.over(draft.values.length())
@@ -359,7 +356,7 @@ fn AddressTable.move_pointers(
   mut self,
   draft: ssa.Draft,
   addressed: List[ssa.ValueId],
-  homes: mut loops.Homes,
+  homes: mut defining_blocks.DefiningBlocks,
   loop_pointers: mut LoopPointers,
   replacements: mut ssa.Renaming,
 ) -> Map[ssa.BlockId, List[MovingPointer]] {
@@ -382,7 +379,7 @@ fn AddressTable.move_pointers(
     let Some(scaled) = self.scaled.get(located.pointer) else { continue }
     if !(uses_in.get(induction.header) is Some(used) && used.contains(address)) { continue }
     if !(mut loop_pointers.try_add(induction.header, located.pointer)) { continue }
-    let parameter = mut self.values.add(ssa.Value.Parameter(ssa.ValueType.Scalar(scalar.Scalar.Pointer)))
+    let parameter = mut self.simplifier.values.add(ssa.Value.Parameter(ssa.ValueType.Scalar(scalar.Scalar.Pointer)))
     let next = mut self.displace(parameter, integers.wrapping_multiply(induction.step, scaled.stride))
     mut replacements.insert(located.pointer, parameter)
     mut moving.get_or_insert(induction.header, default: []).push(MovingPointer(
@@ -437,37 +434,40 @@ internal fn form_addresses(function: own checker.Function) -> Result[checker.Fun
   if !draft.values.any(fn(value) { value is Computed(ElementAddress(..)) }) { return Ok(own function) }
   let numbers = find_numbers(draft)
   let claimed = collect_claimed_pointers(draft)
-  var homes = loops.find_homes(draft)
+  var homes = defining_blocks.DefiningBlocks.of(draft)
   var loop_pointers = LoopPointers(flow: function.graph(), of_headers: [:])
-  var table = AddressTable(values: value_table.ValueTable.describe(copy draft.values), located: [:], scaled: [:])
+  var forms = AddressTable(
+    simplifier: expressions.Simplifier.over(value_table.ValueTable.describe(copy draft.values)),
+    located: [:], scaled: [:],
+  )
   var addressed: List[ssa.ValueId] = []
   for index, value in draft.values.enumerate() {
     let address = ssa.ValueId(index)
     if claimed.get(address) is Some(pointer) {
-      let located = table.locate(mut homes, pointer)
-      mut table.located.insert(address, located)
+      let located = forms.locate(mut homes, pointer)
+      mut forms.located.insert(address, located)
       continue
     }
     let Computed(ElementAddress(base, index: element, stride, offset)) = value else { continue }
-    let start = table.locate(mut homes, base)
-    let located = mut table.add_element(
+    let start = forms.locate(mut homes, base)
+    let located = mut forms.add_element(
       mut homes, mut loop_pointers, numbers, base: start, index: element, stride, offset: offset.to_unsigned_bits(),
       remaining_sums: max_split_sums,
     )
-    mut table.located.insert(address, located)
+    mut forms.located.insert(address, located)
     mut addressed.push(address)
   }
-  let displacements = table.count_displacements(addressed)
+  let displacements = forms.count_displacements(addressed)
   var replacements = ssa.Renaming.empty()
-  let moving = mut table.move_pointers(draft, addressed, mut homes, mut loop_pointers, mut replacements)
-  for address, located in copy table.located {
+  let moving = mut forms.move_pointers(draft, addressed, mut homes, mut loop_pointers, mut replacements)
+  for address, located in copy forms.located {
     if claimed.contains_key(address) || replacements.contains(address) { continue }
-    let formed = replacements.rename(mut table.form(located, displacements))
+    let formed = replacements.rename(mut forms.form(located, displacements))
     if formed != address { mut replacements.insert(address, formed) }
   }
   if replacements.is_empty() { return Ok(own function) }
   let opened = (own function).open()
-  let blocks = mut table.enter_blocks(numbers, moving, own opened.code.blocks)
-  let code = compaction.substitute(ssa.Code(values: (own table.values).into_values(), own blocks), replacements)
-  (own opened.shell).close(own code)
+  let blocks = mut forms.enter_blocks(numbers, moving, own opened.code.blocks)
+  let formed = ssa.Code(values: (own forms.simplifier).into_values(), own blocks)
+  (own opened.shell).close(compaction.substitute(own formed, replacements))
 }

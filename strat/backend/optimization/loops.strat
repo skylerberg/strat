@@ -1,14 +1,16 @@
 use backend.meaning
 use backend.optimization.addresses
-use backend.optimization.values as table
+use backend.optimization.expressions
 use backend.scalar
 use backend.ssa
 use backend.ssa.checker
 use backend.ssa.compaction
+use backend.ssa.defining_blocks
 use backend.ssa.dominance
 use backend.ssa.graph
 use backend.ssa.graph_walks
 use backend.ssa.value_replacement
+use backend.ssa.value_table
 use standard.numbers.integers
 use standard.ordering
 
@@ -589,7 +591,10 @@ internal fn find_overwrites(function: checker.Function, refined: Map[ssa.ValueId
   let draft = function.draft()
   var sources: Map[ssa.RegionId, Map[ssa.ValueId, List[ssa.ValueId]]] = [:]
   var stored: Map[ssa.ValueId, WriteRange] = [:]
-  let incoming = value_replacement.link_incoming_arguments(draft.blocks, value_count: draft.values.length())
+  let incoming = value_replacement.link_incoming_arguments(
+    draft.blocks, value_count: draft.values.length(),
+    is_linked: fn(parameter) { ssa.find_region(draft.values, parameter) is Some(_) },
+  )
   for index in 0..incoming.owner_count() {
     let parameter = ssa.ValueId(index)
     let arguments = incoming.list(index)
@@ -747,7 +752,7 @@ fn place_load(
   safety: LoadSafety,
   post_dominators: PostDominators,
   repeated: mut Map[ssa.ValueId, RepeatedStores],
-  homes: mut Homes,
+  homes: mut defining_blocks.DefiningBlocks,
   access: addresses.Access,
   address_home: ssa.BlockId,
   region: ssa.RegionId,
@@ -796,48 +801,6 @@ fn place_load(
   )
 }
 
-internal type Homes(blocks: Map[ssa.ValueId, ssa.BlockId], states: List[compaction.NumberingState])
-
-internal fn find_homes(draft: ssa.Draft) -> Homes {
-  var blocks: Map[ssa.ValueId, ssa.BlockId] = [:]
-  for index, block in draft.blocks.enumerate() {
-    let home = ssa.BlockId(index)
-    for parameter in block.parameters {
-      mut blocks.insert(parameter, home)
-    }
-    for step in block.steps {
-      for definition in step.definitions() {
-        mut blocks.insert(definition, home)
-      }
-    }
-  }
-  Homes(own blocks, states: List.filled(compaction.NumberingState.Unseen, count: draft.values.length()))
-}
-
-fn Homes.move(mut self, value: ssa.ValueId, block: ssa.BlockId) {
-  mut self.blocks.insert(value, block)
-}
-
-internal fn Homes.find(mut self, values: List[ssa.Value], value: ssa.ValueId) -> Option[ssa.BlockId] {
-  let blocks = self.blocks
-  let listed = value_replacement.list_operands_first(values, mut self.states, root: value, is_known: fn(known) { blocks.contains_key(known) })
-  for computed in listed {
-    if values.get(computed.index) is Some(Computed(operation)) && self.find_latest_operand(operation) is Some(latest) {
-      mut self.blocks.insert(computed, latest)
-    }
-  }
-  self.blocks.get(value)
-}
-
-fn Homes.find_latest_operand(self, operation: ssa.Operation) -> Option[ssa.BlockId] {
-  var latest = ssa.BlockId(0)
-  for position in 0..operation.operand_count() {
-    let home = self.blocks.get(operation.operand(position))?
-    if home.index > latest.index { latest = home }
-  }
-  Some(latest)
-}
-
 type PlacedStep(block: ssa.BlockId, step: ssa.Step)
 
 fn place_step(
@@ -847,7 +810,7 @@ fn place_step(
   post_dominators: PostDominators,
   repeated: mut Map[ssa.ValueId, RepeatedStores],
   refined: Map[ssa.ValueId, addresses.Address],
-  homes: mut Homes,
+  homes: mut defining_blocks.DefiningBlocks,
   block: ssa.BlockId,
   step_index: UInt64,
   step: ssa.Step,
@@ -881,7 +844,7 @@ fn place_step(
           current: Placement(block, contents),
         )
         if placement.block != block {
-          mut homes.move(output, placement.block)
+          mut homes.define(output, placement.block)
           return PlacedStep(block: placement.block, step: ssa.Step.Load(output, address, contents: placement.contents))
         }
       }
@@ -901,7 +864,7 @@ fn place_step(
             && post_dominators.is_guaranteed_to_reach(start: outside, goal: block)
         })
         if target != block {
-          mut homes.move(output, target)
+          mut homes.define(output, target)
           return PlacedStep(block: target, step: copy step)
         }
       }
@@ -921,7 +884,7 @@ internal fn hoist_invariants(function: own checker.Function) -> Result[checker.F
   let overwrites = find_overwrites(function, refined)
   let safety = find_load_safety(draft, function.graph().dominators(), overwrites, refined)
   let post_dominators = find_post_dominators(draft, function.graph())
-  var homes = find_homes(draft)
+  var homes = defining_blocks.DefiningBlocks.of(draft)
   var repeated: Map[ssa.ValueId, RepeatedStores] = [:]
   var retained: List[List[ssa.Step]] = List.filled([], count: block_count)
   var hoisted: List[List[ssa.Step]] = List.filled([], count: block_count)
@@ -1002,7 +965,7 @@ internal fn mask_tested_bits(function: own checker.Function) -> Result[checker.F
   }
   if tested.is_empty() { return Ok(own function) }
   let nest = function.graph().loops()
-  var homes = find_homes(draft)
+  var homes = defining_blocks.DefiningBlocks.of(draft)
   var masked: List[(ssa.ValueId, TestedBit)] = []
   for (value, bit) in tested {
     if mut homes.find(draft.values, bit.position) is Some(position)
@@ -1016,19 +979,20 @@ internal fn mask_tested_bits(function: own checker.Function) -> Result[checker.F
   }
   if masked.is_empty() { return Ok(own function) }
   let opened = (own function).open()
-  var values = own opened.code.values
-  var renaming = ssa.Renaming.empty()
+  var simplifier = expressions.Simplifier.over(value_table.ValueTable.describe(own opened.code.values))
+  var masked_tests = ssa.Renaming.empty()
   for (value, (comparison, width, word, position)) in masked {
     let type = scalar.Scalar.Integer(width)
-    let one = ssa.add_operation(mut values, ssa.Operation.Constant(type, bits: 1))
-    let zero = ssa.add_operation(mut values, ssa.Operation.Constant(type, bits: 0))
+    let one = mut simplifier.values.constant(type, bits: 1)
+    let zero = mut simplifier.values.constant(type, bits: 0)
     let shift_left = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.ShiftLeft, width)
-    let mask = ssa.add_operation(mut values, ssa.Operation.Binary(operator: shift_left, left: one, right: position))
+    let mask = mut simplifier.simplify(ssa.Operation.Binary(operator: shift_left, left: one, right: position))
     let conjunction = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.And, width)
-    let bit = ssa.add_operation(mut values, ssa.Operation.Binary(operator: conjunction, left: word, right: mask))
+    let bit = mut simplifier.simplify(ssa.Operation.Binary(operator: conjunction, left: word, right: mask))
     let test = meaning.Comparison.OfIntegers(comparison, width)
-    let masked_test = ssa.Operation.Compare(comparison: test, left: bit, right: zero)
-    mut renaming.insert(value, ssa.add_operation(mut values, masked_test))
+    let masked_test = mut simplifier.simplify(ssa.Operation.Compare(comparison: test, left: bit, right: zero))
+    mut masked_tests.insert(value, masked_test)
   }
-  (own opened.shell).close(compaction.substitute(ssa.Code(own values, blocks: own opened.code.blocks), renaming))
+  let code = ssa.Code(values: (own simplifier).into_values(), blocks: own opened.code.blocks)
+  (own opened.shell).close(compaction.substitute(own code, masked_tests))
 }
