@@ -1,0 +1,318 @@
+use kv
+use kv_bench.stress
+use kv_bench.workload
+use kv_stores.backend
+use kv_stores.durability
+use standard.capabilities
+use standard.environment
+use standard.files
+use standard.numbers.float_math
+use standard.numbers.integers
+use standard.processes
+
+let edits: UInt64 = 200
+let lookups: UInt64 = 20000
+let worker_count: UInt64 = 4
+let increments: UInt64 = 300
+
+type Store(backend: backend.Backend, durability: durability.Durability, path: files.Path)
+
+fn name_durability(level: durability.Durability) -> view String {
+  match level {
+    PowerLoss => "power-loss"
+    ProcessCrash => "process-crash"
+  }
+}
+
+fn Store.use_database[Output: Storable](
+  self,
+  body: (fn() -> Result[Output, kv.Error] uses kv.Database, Clock, Panic modifies captures),
+) -> Output
+  uses Clock, FileRead, FileWrite, Handles, Panic, RunForever, capabilities.System
+{
+  let schema = workload.make_schema().expect("the schema is valid")
+  let outcome = self.backend.with_database(
+    self.path,
+    own schema,
+    access: kv.Access.ReadWrite,
+    durability: self.durability,
+    body,
+  )
+  match own outcome {
+    Ok(Ok(output)) => own output
+    Ok(Err(error)) | Err(error) => Panic.crash("${self.backend.name()}: ${error.message}")
+  }
+}
+
+fn measure(
+  repetitions: UInt64,
+  action: (fn(UInt64) -> Result[Unit, kv.Error] uses kv.Database modifies captures),
+) -> Result[Float64, kv.Error]
+  uses Clock, kv.Database
+{
+  let started = Clock.monotonic().to_seconds()
+  for repetition in 0..repetitions {
+    action(repetition)?
+  }
+  Ok((Clock.monotonic().to_seconds() - started) * 1_000_000.0 / integers.to_float64(repetitions))
+}
+
+fn show(microseconds: Float64) -> String {
+  if microseconds >= 10_000.0 {
+    "${float_math.to_fixed(microseconds / 1000.0, decimals: 0)} ms"
+  } else {
+    "${float_math.to_fixed(microseconds, decimals: 1)} us"
+  }
+}
+
+fn expect_no_missing(missing: UInt64) -> Result[Unit, kv.Error] {
+  if missing == 0 {
+    return Ok(Unit)
+  }
+  Err(kv.Error(kind: kv.ErrorKind.Corrupt, message: "${missing} symbols have no payload"))
+}
+
+fn file_size(path: files.Path) -> UInt64
+  uses FileRead, Panic
+{
+  FileRead.metadata(path).expect("the database exists").length
+}
+
+fn start_worker(store: Store, command: String, arguments: List[String]) -> processes.Child
+  uses Environment, Panic, Processes
+{
+  var path = ""
+  store.path.display(mut path)
+  var parts = [copy command, copy store.backend.name(), copy name_durability(store.durability), own path]
+  mut parts.append_items(arguments)
+  let program = Environment.location(environment.Location.Executable).expect("the executable has a path")
+  var program_text = ""
+  program.display(mut program_text)
+  Processes.spawn(processes.Command.new(program_text).arguments(parts)).expect("the worker starts")
+}
+
+fn wait_for(workers: own List[processes.Child])
+  uses Handles, Panic
+{
+  for worker in own workers {
+    var running = own worker
+    if !mut running.wait().expect("the worker is awaited").is_success() {
+      Panic.crash("a worker failed")
+    }
+  }
+}
+
+fn time_workers(stores: List[Store]) -> Float64
+  uses Clock, Environment, Handles, Panic, Processes
+{
+  let started = Clock.monotonic().to_seconds()
+  var workers: List[processes.Child] = []
+  for index, store in stores.enumerate() {
+    mut workers.push(start_worker(store, command: "edit", arguments: ["${index}"]))
+  }
+  wait_for(own workers)
+  integers.to_float64(edits * stores.length()) / (Clock.monotonic().to_seconds() - started)
+}
+
+fn run_benchmark(store: Store, directory: files.Path)
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, capabilities.System
+{
+  let load = store.use_database(fn() { measure(1, action: fn(_) { workload.load() }) })
+  let size = file_size(store.path)
+  let open = {
+    let started = Clock.monotonic().to_seconds()
+    for _ in 0..20 {
+      store.use_database[Unit](fn() { expect_no_missing(workload.read_symbols(1, count: 1)?) })
+    }
+    (Clock.monotonic().to_seconds() - started) * 50_000.0
+  }
+  let cold, warm, scan = store.use_database[(Float64, Float64, Float64)](fn() {
+    let first = measure(1, action: fn(_) { expect_no_missing(workload.read_symbols(2, count: lookups)?) })?
+    let second = measure(1, action: fn(_) { expect_no_missing(workload.read_symbols(2, count: lookups)?) })?
+    let dependents = measure(1, action: fn(_) {
+      let _ = workload.scan_dependents(3, count: lookups)?
+      Ok(Unit)
+    })?
+    Ok((first, second, dependents))
+  })
+  let body, signature = store.use_database[(Float64, Float64)](fn() {
+    let bodies = measure(edits, action: fn(index) { workload.edit_body(index, version: 1) })?
+    let signatures = measure(edits, action: fn(index) { workload.edit_signature(index) })?
+    Ok((bodies, signatures))
+  })
+  let clones = list_indexes().map(fn(index) {
+    Store(
+      backend: store.backend,
+      durability: store.durability,
+      path: directory.join("clone-${store.backend.name()}-${name_durability(store.durability)}-${index}.db"),
+    )
+  })
+  let clone = store.use_database[Float64](fn() {
+    let started = Clock.monotonic().to_seconds()
+    for copied in clones {
+      kv.Database.clone_to(copied.path)?
+    }
+    Ok((Clock.monotonic().to_seconds() - started) * 1_000_000.0 / integers.to_float64(clones.length()))
+  })
+  let separate = time_workers(clones)
+  let shared = time_workers(clones.map(fn(_) { copy store }))
+  let per_lookup = integers.to_float64(lookups)
+  Console.print_line(
+    "| ${store.backend.name()} | ${name_durability(store.durability)} | ${show(load)} | ${size / 1048576} MB | ${show(open)} | ${show(cold / per_lookup)} | ${show(warm / per_lookup)} | ${show(scan / per_lookup)} | ${show(body)} | ${show(signature)} | ${show(clone)} | ${float_math.to_fixed(separate, decimals: 0)} | ${float_math.to_fixed(shared, decimals: 0)} |",
+  )
+}
+
+fn list_indexes() -> List[UInt64] {
+  var indexes: List[UInt64] = []
+  for index in 0..worker_count {
+    mut indexes.push(index)
+  }
+  own indexes
+}
+
+fn remove_stores(directory: files.Path)
+  uses FileRead, FileWrite, Panic, RunForever
+{
+  for entry in FileRead.list(directory).expect("the directory is listed") {
+    files.remove_all(directory.join(entry.name)).expect("the store is removed")
+  }
+}
+
+fn run_benchmarks(directory: files.Path)
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, capabilities.System
+{
+  Console.print_line(
+    "| backend | survives | load | size | open and read | cold lookup | warm lookup | prefix scan | body edit | signature edit | clone | edits/s, ${worker_count} databases | edits/s, 1 database |",
+  )
+  Console.print_line("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+  for selected in [backend.Backend.Cow, backend.Backend.Lmdb] {
+    for level in [durability.Durability.ProcessCrash, durability.Durability.PowerLoss] {
+      let path = directory.join("${selected.name()}-${name_durability(level)}.db")
+      run_benchmark(Store(backend: selected, durability: level, own path), directory)
+      remove_stores(directory)
+    }
+  }
+}
+
+fn stress_backend(store: Store)
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, capabilities.System
+{
+  store.use_database(fn() { stress.increment(workload.declarations, second: workload.payloads, key: stress.total_key) })
+  var killed = start_worker(store, command: "increment", arguments: ["1", "1000000"])
+  var workers: List[processes.Child] = []
+  for _ in 0..worker_count {
+    mut workers.push(start_worker(store, command: "increment", arguments: ["0", "${increments}"]))
+    mut workers.push(start_worker(store, command: "observe", arguments: ["${increments}"]))
+  }
+  Clock.sleep(Duration.milliseconds(150))
+  mut killed.signal(processes.Signal.Kill).expect("the worker is killed")
+  let _ = mut killed.wait().expect("the killed worker is awaited")
+  wait_for(own workers)
+  let counts = store.use_database(fn() {
+    stress.read_counts(workload.declarations, second: workload.payloads, key: stress.total_key)
+  })
+  let expected = worker_count * increments + 1
+  if counts != stress.Counts(first: expected, second: expected) {
+    Panic.crash("${store.backend.name()}: expected ${expected} increments, got ${counts.first} and ${counts.second}")
+  }
+  Console.print_line(
+    "${store.backend.name()}: ${expected} increments survive ${worker_count} writers, ${worker_count} readers, and a killed writer",
+  )
+}
+
+fn observe(store: Store, count: UInt64)
+  uses Clock, FileRead, FileWrite, Handles, Panic, RunForever, capabilities.System
+{
+  store.use_database[Unit](fn() {
+    var previous: UInt64 = 0
+    for _ in 0..count {
+      let counts = stress.read_counts(workload.declarations, second: workload.payloads, key: stress.total_key)?
+      if counts.first != counts.second || counts.first < previous {
+        Panic.crash("a snapshot saw ${counts.first} and ${counts.second} after ${previous}")
+      }
+      previous = counts.first
+    }
+    Ok(Unit)
+  })
+}
+
+fn parse_number(text: String) -> UInt64
+  uses Panic
+{
+  UInt64.parse(text).ok().expect("the argument is a number")
+}
+
+fn run_worker(arguments: List[String])
+  uses Clock, FileRead, FileWrite, Handles, Panic, RunForever, capabilities.System
+{
+  let store = Store(
+    backend: backend.Backend.parse(arguments[2]).expect("the backend is known"),
+    durability: if arguments[3] == "power-loss" {
+      durability.Durability.PowerLoss
+    } else {
+      durability.Durability.ProcessCrash
+    },
+    path: files.Path.new(arguments[4]),
+  )
+  let number = parse_number(arguments[5])
+  if arguments[1] == "observe" {
+    return observe(store, count: number)
+  }
+  if arguments[1] == "edit" {
+    return store.use_database[Unit](fn() {
+      for index in 0..edits {
+        workload.edit_body(number * 2000 + index, version: 1)?
+      }
+      Ok(Unit)
+    })
+  }
+  let count = parse_number(arguments[6])
+  store.use_database[Unit](fn() {
+    for _ in 0..count {
+      stress.increment(workload.declarations, second: workload.payloads, key: [number.to_big_endian_bytes()[7]])?
+    }
+    Ok(Unit)
+  })
+}
+
+fn main(arguments: List[String]) -> ExitCode
+  uses Clock,
+    Console,
+    Environment,
+    FileRead,
+    FileWrite,
+    Handles,
+    Panic,
+    Processes,
+    Random,
+    RunForever,
+    capabilities.System
+{
+  if arguments.length() >= 6 {
+    run_worker(arguments)
+    return ExitCode.success
+  }
+  let command = if arguments.length() == 2 { arguments[1] } else { "" }
+  if !(command is "run" | "stress") {
+    Console.print_error("usage: kv_bench <run | stress>\n")
+    return ExitCode(2)
+  }
+  let directory = files.create_temporary_directory(files.temporary_root(), prefix: "kv-bench-").expect(
+    "the directory is created",
+  )
+  if command == "run" {
+    run_benchmarks(directory)
+  } else {
+    for selected in [backend.Backend.Cow, backend.Backend.Lmdb] {
+      stress_backend(
+        Store(
+          backend: selected,
+          durability: durability.Durability.ProcessCrash,
+          path: directory.join("${selected.name()}.db"),
+        ),
+      )
+    }
+  }
+  files.remove_all(directory).expect("the directory is removed")
+  ExitCode.success
+}

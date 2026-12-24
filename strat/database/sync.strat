@@ -1,372 +1,367 @@
 use core.identity
 use database
-use database.schema
-use database.statements
-use database.store
-use database.writes
-use standard.sqlite
-use support.language
-use support.path
+use database.graph
+use database.invalidation
+use database.tables
+use kv
 
-internal type ExistingDeclarationRow(
-  key: database.PackageDeclaration,
-  file_id: identity.FileId,
-  kind: language.DefinitionKind,
-  visibility: language.Visibility,
-  text_hash: List[UInt8],
-  signature_hash: List[UInt8],
-)
-
-internal fn read_existing_declaration_row(row: sqlite.Row) -> Result[ExistingDeclarationRow, sqlite.Error] {
-  let definition_id = schema.row_definition_id(row, column: 0)?
-  let kind = schema.row_definition_kind(row, column: 1)?
-  let visibility = schema.row_visibility(row, column: 2)?
-  let text_hash = schema.row_blob(row, column: 3)?
-  let signature_hash = schema.row_blob(row, column: 4)?
-  let file_id = schema.row_file_id(row, column: 5)?
-  let package_id = schema.row_uint64(row, column: 6)?
-  Ok(ExistingDeclarationRow(
-    key: database.PackageDeclaration(package_id, definition_id),
-    file_id,
-    kind,
-    visibility,
-    own text_hash,
-    own signature_hash,
-  ))
+fn is_same_declaration(stored: identity.DefinitionId, written: identity.DefinitionId) -> Bool {
+  stored == written || (written is Function(_) && stored is ImplementationMethod(_) | Helper(_))
 }
 
-fn add_declaration(
-  rows: mut sqlite.Rows,
-  key: database.PackageDeclaration,
-  file_id: identity.FileId,
-  declaration: database.DeclarationInput,
-) {
-  statements.add_key(mut rows, key.package_id, key.definition_id)
-  mut rows.integer(schema.definition_kind_code(declaration.kind))
-  mut rows.blob(schema.encode_id_pair(file_id.high, file_id.low))
-  mut rows.blob(declaration.text_hash)
-  mut rows.blob(declaration.signature_hash)
-  mut rows.integer(schema.visibility_code(declaration.visibility))
-  mut rows.end_row()
+fn differs_in_signature(stored: tables.DeclarationRow, file_id: identity.FileId, written: database.DeclarationInput) -> Bool {
+  stored.file_id != file_id || stored.visibility != written.visibility || stored.kind != written.kind
+    || stored.signature_hash != written.signature_hash
 }
 
-fn remove_declarations() -> Result[Unit, sqlite.Error]
-  uses statements.Sql
-  cost calls(statements.Sql) <= 3
+fn delete_declaration(row: tables.DeclarationRow) -> Result[Unit, kv.Error]
+  uses kv.Read, kv.Write
 {
-  let _ = statements.Sql.execute(
-    """
-    WITH RECURSIVE ${store.changed_package_ctes_sql}
-    DELETE FROM declaration_dependency
-    WHERE (target_def_id, dependent_package_id) IN (
-      SELECT changed.def_id, pd.package_id
-      FROM temp.changed_declaration changed
-      JOIN package_dependent pd ON pd.source_package_id = changed.package_id
-    )
-    """,
-    [],
-  )?
-  let _ = statements.Sql.execute(
-    "DELETE FROM declaration WHERE (package_id, def_id) IN (SELECT package_id, def_id FROM temp.changed_declaration)",
-    [],
-  )?
-  let _ = statements.Sql.execute("DELETE FROM temp.changed_declaration", [])?
+  let id = row.definition_id.stable_key()
+  graph.remove_dependencies_on(id)?
+  graph.replace_dependencies(id, roles: graph.all_kinds, added: [])?
+  tables.delete_listing(row)?
+  let key = tables.definition_key(id)
+  for table in [tables.declarations, tables.positions, tables.core, tables.analysis, tables.proofs] {
+    let _ = kv.Write.delete(table, key)?
+  }
+  tables.delete_prefix(tables.artifacts, prefix: key)?
+  tables.delete_prefix(tables.items, prefix: key)
+}
+
+fn delete_file(package: UInt64, file: identity.FileId) -> Result[Unit, kv.Error]
+  uses kv.Read, kv.Write
+{
+  let key = tables.package_file_key(package, file)
+  if tables.read_row[tables.FileRow](tables.files, key)? is Some(stored) {
+    for module in stored.imports {
+      let _ = kv.Write.delete(tables.importers, key: tables.importer_key(module, file))?
+    }
+  }
+  let _ = kv.Write.delete(tables.files, key)?
+  let _ = kv.Write.delete(tables.sources, key: tables.file_key(file))?
   Ok(Unit)
 }
 
-internal fn add_file(
-  rows: mut sqlite.Rows,
-  package_id: UInt64,
-  file_id: identity.FileId,
-  module: String,
-  path: String,
-  source_hash: List[UInt8],
-  source: String,
-  source_index: List[UInt8],
-) {
-  statements.add_identifier(mut rows, package_id, file_id.high, file_id.low)
-  mut rows.blob(module.bytes())
-  mut rows.blob(path.bytes())
-  mut rows.blob(source_hash)
-  mut rows.blob(source.bytes())
-  mut rows.blob(source_index)
-  mut rows.end_row()
-}
-
-internal fn add_import(
-  rows: mut sqlite.Rows, package_id: UInt64, file: identity.FileId, imported: identity.FileId,
-) {
-  statements.add_identifier(mut rows, package_id, file.high, file.low)
-  mut rows.blob(schema.encode_id_pair(imported.high, imported.low))
-  mut rows.end_row()
-}
-
-internal fn persist_imports(rows: own sqlite.Rows) -> Result[Unit, sqlite.Error]
-  uses statements.Sql
-  cost calls(statements.Sql) <= 1
+fn write_file(package: UInt64, file: database.FileInput) -> Result[Unit, kv.Error]
+  uses kv.Read, kv.Write
 {
-  if rows.is_empty() { return Ok(Unit) }
-  let _ = statements.Sql.execute(
-    """
-    INSERT INTO file_import (module_id, content_id)
-    SELECT batch.c2, f.content_id
-    FROM strat_rows(?1) batch
-    CROSS JOIN file f ON f.package_id = batch.c0 AND f.file_id = batch.c1
-    ON CONFLICT (module_id, content_id) DO NOTHING
-    """,
-    [own rows.argument()],
-  )?
+  delete_file(package, file.file_id)?
+  tables.write_row(tables.files, key: tables.package_file_key(package, file.file_id), row: tables.FileRow(
+    module: copy file.module, path: copy file.path, source_hash: copy file.source_hash, imports: copy file.imports,
+  ))?
+  tables.write_row(tables.sources, key: tables.file_key(file.file_id), row: tables.SourceRow(
+    path: copy file.path, source: copy file.source, source_index: copy file.source_index,
+  ))?
+  for module in file.imports {
+    tables.write_row(tables.importers, key: tables.importer_key(module, file.file_id), row: package)?
+  }
   Ok(Unit)
 }
 
-internal let insert_files_sql: String =
-  """
-  ${statements.batch_sql(["module", "path", "source_hash", "source", "source_index"])}
-  INSERT INTO stored_file (package_id, file_id, module, path, source_hash, source, source_index)
-  SELECT package_id, def_id, CAST(module AS TEXT), CAST(path AS TEXT), source_hash, CAST(source AS TEXT), source_index
-  FROM batch
-  """
-
-fn remove_files(removed: own sqlite.Rows) -> Result[Unit, sqlite.Error]
-  uses statements.Sql
-  cost calls(statements.Sql) <= 2
+fn read_stored(updates: List[database.PackageUpdate]) -> Result[Map[identity.StableKey, tables.DeclarationRow], kv.Error]
+  uses kv.Read
 {
-  if removed.is_empty() { return Ok(Unit) }
-  let arguments = [own removed.argument()]
-  let selection = "(package_id, file_id) IN (SELECT c0, c1 FROM strat_rows(?1))"
-  let _ = statements.Sql.execute("UPDATE declaration SET file_id = NULL WHERE ${selection}", arguments)?
-  let _ = statements.Sql.execute("DELETE FROM file WHERE ${selection}", arguments)?
-  Ok(Unit)
-}
-
-fn invalidate_relocated_tests(arguments: List[sqlite.Value]) -> Result[Unit, sqlite.Error]
-  uses statements.Sql
-  cost calls(statements.Sql) <= 3
-{
-  let changed = statements.Sql.execute(
-    """
-    ${statements.batch_sql(["positions", "text_hash"])}
-    INSERT INTO temp.changed_declaration (package_id, def_id)
-    SELECT batch.package_id, batch.def_id FROM batch
-    CROSS JOIN declaration d ON d.package_id = batch.package_id AND d.def_id = batch.def_id
-    LEFT JOIN positions_result p ON p.id = d.positions_id
-    WHERE EXISTS (
-      SELECT 1 FROM profile_artifact INDEXED BY index_position_sensitive_test
-      WHERE test_result IS NOT NULL AND uses_positions
-    )
-      AND (p.positions IS NOT batch.positions OR d.text_hash IS NOT batch.text_hash)
-    """,
-    arguments,
-  )?
-  if changed == 0 { return Ok(Unit) }
-  writes.invalidate_tests("SELECT package_id, def_id FROM temp.changed_declaration", [], filter: writes.TestFilter.UsesPositions)?
-  let _ = statements.Sql.execute("DELETE FROM temp.changed_declaration", [])?
-  Ok(Unit)
-}
-
-internal fn persist_positions(arguments: List[sqlite.Value]) -> Result[Unit, sqlite.Error]
-  uses statements.Sql
-  cost calls(statements.Sql) <= 1
-{
-  let _ = statements.Sql.execute(
-    """
-    ${statements.batch_sql(["positions"])}
-    INSERT INTO declaration_positions (package_id, def_id, positions)
-    SELECT package_id, def_id, positions FROM batch
-    """,
-    arguments,
-  )?
-  Ok(Unit)
-}
-
-fn persist_declarations(changes: own sqlite.Rows, positions: List[sqlite.Value]) -> Result[Unit, sqlite.Error]
-  uses statements.Sql
-  cost calls(statements.Sql) <= 2
-{
-  let declarations = statements.batch_sql([
-    "kind", "file_id", "text_hash", "signature_hash",
-    "visibility",
-  ])
-  let _ = statements.Sql.execute(
-    """
-    ${declarations}
-    INSERT INTO declaration (
-      package_id, def_id, kind, file_id, visibility, text_hash, signature_hash,
-      invalid
-    )
-    SELECT package_id, def_id, kind, file_id, visibility,
-           text_hash, signature_hash, 1
-    FROM batch WHERE true
-    ON CONFLICT (package_id, def_id) DO UPDATE SET
-      kind = excluded.kind, file_id = excluded.file_id,
-      visibility = excluded.visibility, text_hash = excluded.text_hash,
-      signature_hash = excluded.signature_hash,
-      analysis_status = max(analysis_status, ${schema.stale_analysis}), may_change_run_sites = 1,
-      invalid = 1
-    """,
-    [own changes.argument()],
-  )?
-  persist_positions(positions)
-}
-
-fn publish_packages(updates: List[database.PackageUpdate]) -> Result[Unit, sqlite.Error]
-  uses statements.Sql
-  cost calls(statements.Sql) <= 1
-{
-  var batch = sqlite.Rows.new()
+  var stored: Map[identity.StableKey, tables.DeclarationRow] = [:]
   for update in updates {
-    mut batch.integer(update.package_id.to_signed_bits())
-    let identity = update.content_identity
-    mut batch.blob(identity.version.bytes())
-    mut batch.blob(identity.source_hash)
-    mut batch.blob(identity.content_key)
-    mut batch.end_row()
-  }
-  let _ = statements.Sql.execute(
-    """
-    WITH batch(package_id, version, source_hash, content_key) AS (SELECT c0, c1, c2, c3 FROM strat_rows(?1))
-    UPDATE package SET
-      version = CAST(batch.version AS TEXT),
-      source_hash = batch.source_hash,
-      content_key = CASE WHEN NOT EXISTS (
-        SELECT 1 FROM package other WHERE other.content_key = batch.content_key AND other.id != batch.package_id
-      ) THEN batch.content_key END
-    FROM batch WHERE package.id = batch.package_id
-    """,
-    [own batch.argument()],
-  )?
-  Ok(Unit)
-}
-
-type FileDelta(
-  imports: sqlite.Rows,
-  files: sqlite.Rows,
-  declarations: sqlite.Rows,
-  positions: sqlite.Rows,
-  invalidated: List[database.PackageDeclaration],
-  provider_files: sqlite.Rows,
-  removed: List[database.PackageDeclaration],
-)
-
-fn source_declaration(key: database.PackageDeclaration) -> database.PackageDeclaration {
-  match key.definition_id {
-    ImplementationMethod(id) | Helper(id) => database.PackageDeclaration(package_id: key.package_id, definition_id: identity.DefinitionId.Function(id))
-    _ => key
-  }
-}
-
-fn diff_files(updates: List[database.PackageUpdate], rows: own List[ExistingDeclarationRow]) -> FileDelta {
-  var existing: Map[database.PackageDeclaration, ExistingDeclarationRow] = Map.with_capacity(rows.length())
-  for row in own rows {
-    let key = row.key
-    mut existing.insert(source_declaration(key), own row)
-  }
-  var files = sqlite.Rows.new()
-  var imports = sqlite.Rows.new()
-  var declarations = sqlite.Rows.new()
-  var positions = sqlite.Rows.new()
-  var invalidated: List[database.PackageDeclaration] = []
-  var provider_files = sqlite.Rows.new()
-  for update in updates {
-    let package_id = update.package_id
-    for file in update.files {
-      for imported in file.imports { add_import(mut imports, package_id, file.file_id, imported) }
-      add_file(mut files, package_id, file.file_id, file.module, file.path, file.source_hash, file.source, file.source_index)
-      for declaration in file.declarations {
-        let source = database.PackageDeclaration(package_id, definition_id: declaration.definition_id)
-        let previous = mut existing.take(source_declaration(source))
-        let key = if previous is Some(stored) { stored.key } else { source }
-        let id = key.definition_id
-        statements.add_key(mut positions, package_id, id)
-        mut positions.blob(declaration.positions)
-        mut positions.blob(declaration.text_hash)
-        mut positions.end_row()
-        if previous is Some(stored) {
-          let signature_changed = stored.file_id != file.file_id
-            || stored.visibility != declaration.visibility
-            || stored.kind != declaration.kind
-            || stored.signature_hash != declaration.signature_hash
-          if signature_changed { mut invalidated.push(key) }
-          if signature_changed || stored.text_hash != declaration.text_hash {
-            add_declaration(mut declarations, key, file.file_id, declaration)
-          }
-        } else {
-          if id is TestProvider(_) {
-            for file_id in [file.file_id, file.file_id.companion()] {
-              statements.add_identifier(mut provider_files, package_id, file_id.high, file_id.low)
-              mut provider_files.end_row()
-            }
-          }
-          add_declaration(mut declarations, key, file.file_id, declaration)
+    var files = copy update.removed_files
+    for file in update.files { mut files.push(file.file_id) }
+    for file in files {
+      for listing in tables.list_file(update.package_id, file)? {
+        let key = listing.definition_id.stable_key()
+        match tables.read_declaration(key)? {
+          Some(row) => mut stored.insert(key, value: own row)
+          None => return Err(tables.corrupt("no declaration for the listed ${key.to_string()}"))
         }
       }
     }
   }
-  var removed: List[database.PackageDeclaration] = []
-  for stored in existing.values() {
-    mut removed.push(stored.key)
-    mut invalidated.push(stored.key)
-  }
-  FileDelta(own imports, own files, own declarations, own positions, own invalidated, own provider_files, own removed)
+  Ok(own stored)
 }
 
-internal fn sync_files_in_transaction(updates: List[database.PackageUpdate]) -> Result[Unit, sqlite.Error]
-  uses statements.Sql
-  cost calls(statements.Sql) <= 32
+type Changes(
+  removed: List[tables.DeclarationRow],
+  invalidated: Set[identity.StableKey],
+  relocated: Set[identity.StableKey],
+  provider_files: List[(UInt64, identity.FileId)],
+)
+
+fn compare_declarations(
+  updates: List[database.PackageUpdate],
+  stored: mut Map[identity.StableKey, tables.DeclarationRow],
+) -> Result[Changes, kv.Error]
+  uses kv.Read
 {
-  var affected = sqlite.Rows.new()
-  var removed = sqlite.Rows.new()
+  var changes = Changes(removed: [], invalidated: [], relocated: [], provider_files: [])
+  var written: Set[identity.StableKey] = []
   for update in updates {
     for file in update.files {
-      statements.add_identifier(mut affected, update.package_id, file.file_id.high, file.file_id.low)
-      mut affected.end_row()
+      for declaration in file.declarations {
+        let key = declaration.definition_id.stable_key()
+        let is_retained = stored.get(key) is Some(row) && is_same_declaration(row.definition_id, declaration.definition_id)
+        if !is_retained {
+          if declaration.definition_id is TestProvider(_) {
+            mut changes.provider_files.push((update.package_id, file.file_id))
+            mut changes.provider_files.push((update.package_id, file.file_id.companion()))
+          }
+          continue
+        }
+        mut written.insert(key)
+        let row = stored[key]
+        if differs_in_signature(row, file.file_id, declaration) { mut changes.invalidated.insert(key) }
+        let stored_positions = kv.get(tables.positions, key: tables.definition_key(key))?
+        if stored_positions != Some(copy declaration.positions) || row.text_hash != declaration.text_hash {
+          mut changes.relocated.insert(key)
+        }
+      }
     }
-    for id in update.removed_files {
-      statements.add_identifier(mut affected, update.package_id, id.high, id.low)
-      mut affected.end_row()
-      statements.add_identifier(mut removed, update.package_id, id.high, id.low)
-      mut removed.end_row()
+  }
+  var keys: List[identity.StableKey] = []
+  for key in stored.keys() {
+    if !written.contains(key) { mut keys.push(key) }
+  }
+  for key in keys {
+    if mut stored.take(key) is Some(row) {
+      mut changes.invalidated.insert(key)
+      mut changes.removed.push(own row)
     }
   }
-  if affected.is_empty() { return publish_packages(updates) }
-  let rows = statements.Sql.existing(
-    """
-    SELECT d.def_id, d.kind, d.visibility, d.text_hash, d.signature_hash, d.file_id, d.package_id
-    FROM strat_rows(?1) input
-    CROSS JOIN declaration d ON d.package_id = input.c0 AND d.file_id = input.c1
-    """,
-    [own affected.argument()],
-  )?
-  let has_previous = !rows.is_empty()
-  let delta = diff_files(updates, own rows)
-  let positions = [own delta.positions.argument()]
-  if has_previous { invalidate_relocated_tests(positions)? }
-  if !delta.removed.is_empty() {
-    let _ = statements.Sql.execute(
-      "INSERT INTO temp.changed_declaration (package_id, def_id) SELECT c0, c1 FROM strat_rows(?1)",
-      [store.declarations_value(delta.removed)],
-    )?
-    let _ = statements.Sql.execute(writes.removed_declaration_users_sql, [])?
+  Ok(own changes)
+}
+
+fn find_invalid_roots(changes: Changes) -> Result[Set[identity.StableKey], kv.Error]
+  uses kv.Read
+{
+  var roots = copy changes.invalidated
+  for entry in changes.provider_files {
+    let package, file = entry
+    for listing in tables.list_file(package, file)? {
+      if listing.kind is Test | TestProvide { mut roots.insert(listing.definition_id.stable_key()) }
+    }
   }
-  if !delta.invalidated.is_empty() || !delta.provider_files.is_empty() {
-    let _ = statements.Sql.execute(
-      store.invalidate_signatures_sql("""
-        SELECT c0, c1 FROM strat_rows(?1)
-        UNION
-        SELECT d.package_id, d.def_id FROM strat_rows(?2) input
-        CROSS JOIN declaration d ON d.package_id = input.c0 AND d.file_id = input.c1
-        WHERE d.kind IN (${schema.definition_kind_code(language.DefinitionKind.Test)}, ${schema.definition_kind_code(language.DefinitionKind.TestProvide)})
-        """),
-      [store.declarations_value(delta.invalidated), own delta.provider_files.argument()],
-    )?
-    writes.invalidate_users()?
+  Ok(own roots)
+}
+
+fn write_declarations(
+  updates: List[database.PackageUpdate],
+  stored: Map[identity.StableKey, tables.DeclarationRow],
+) -> Result[Unit, kv.Error]
+  uses kv.Read, kv.Write
+{
+  for update in updates {
+    for file in update.files {
+      for declaration in file.declarations {
+        let key = declaration.definition_id.stable_key()
+        let encoded = tables.definition_key(key)
+        if kv.get(tables.positions, key: encoded)? != Some(copy declaration.positions) {
+          kv.Write.put(tables.positions, key: encoded, value: declaration.positions)?
+        }
+        let previous = if stored.contains(key) { tables.read_declaration(key)? } else { None }
+        if previous is Some(row) && row.text_hash == declaration.text_hash
+          && !differs_in_signature(row, file.file_id, declaration)
+        {
+          continue
+        }
+        var status = tables.Status(
+          invalid: true, analysis: tables.AnalysisState.Unbuilt, needs_proof: true, may_change_run_sites: false,
+          failed_ownership: false,
+        )
+        if previous is Some(row) {
+          status = row.status
+          status.invalid = true
+          status.may_change_run_sites = true
+          invalidation.mark_stale(mut status)
+          tables.delete_listing(row)?
+        }
+        tables.write_declaration(tables.DeclarationRow(
+          definition_id: match previous {
+            Some(row) => row.definition_id
+            None => declaration.definition_id
+          },
+          package_id: update.package_id,
+          file_id: file.file_id,
+          kind: declaration.kind,
+          visibility: declaration.visibility,
+          text_hash: copy declaration.text_hash,
+          signature_hash: copy declaration.signature_hash,
+          interface_hash: match previous {
+            Some(row) => copy row.interface_hash
+            None => None
+          },
+          run_sites_hash: match previous {
+            Some(row) => copy row.run_sites_hash
+            None => None
+          },
+          status,
+        ))?
+      }
+    }
   }
-  if !delta.removed.is_empty() {
-    remove_declarations()?
+  Ok(Unit)
+}
+
+internal fn sync_files(updates: List[database.PackageUpdate]) -> Result[Unit, kv.Error]
+  uses kv.Read, kv.Write, RunForever
+{
+  var stored = read_stored(updates)?
+  let changes = compare_declarations(updates, mut stored)?
+  invalidation.clear_test_results(changes.relocated, filter: invalidation.TestFilter.UsesPositions)?
+  let removed = Set.from_elements(changes.removed.map(fn(row) { row.definition_id.stable_key() }))
+  let roots = find_invalid_roots(changes)?
+  if !roots.is_empty() {
+    var effects = invalidation.find_declaration_users(removed, removed: true)?
+    invalidation.merge_effects(mut effects, invalidation.find_signature_users(roots)?)
+    invalidation.invalidate_users(removed, effects)?
   }
-  remove_files(own removed)?
-  let _ = statements.Sql.execute(insert_files_sql, [own delta.files.argument()])?
-  persist_imports(own delta.imports)?
-  persist_declarations(own delta.declarations, positions)?
-  publish_packages(updates)
+  for row in changes.removed { delete_declaration(row)? }
+  for update in updates {
+    for file in update.removed_files { delete_file(update.package_id, file)? }
+    for file in update.files { write_file(update.package_id, file)? }
+  }
+  write_declarations(updates, stored)?
+  for update in updates {
+    let key = tables.package_key(update.package_id)
+    let Some(stored_package) = tables.read_row[tables.PackageRow](tables.packages, key)? else {
+      return Err(tables.corrupt("no package for the files of ${update.package_id}"))
+    }
+    var package = own stored_package
+    package.source_hash = Some(copy update.source_hash)
+    tables.write_row(tables.packages, key, package)?
+  }
+  Ok(Unit)
+}
+
+fn list_stored_packages() -> Result[Map[UInt64, tables.PackageRow], kv.Error]
+  uses kv.Read
+{
+  var stored: Map[UInt64, tables.PackageRow] = [:]
+  for entry in tables.list_rows[tables.PackageRow](tables.packages, prefix: [])? {
+    let _, row = own entry
+    mut stored.insert(tables.package_id(row.name), value: own row)
+  }
+  Ok(own stored)
+}
+
+fn find_dependent_packages(stored: Map[UInt64, tables.PackageRow], package: UInt64) -> Set[UInt64]
+  uses RunForever
+{
+  var reached: Set[UInt64] = [package]
+  var unvisited: List[UInt64] = [package]
+  while mut unvisited.try_pop() is Some(required) {
+    for id, row in stored {
+      if row.dependencies.contains(required) && mut reached.insert_new(id) { mut unvisited.push(id) }
+    }
+  }
+  reached
+}
+
+fn list_changed_dependencies(previous: Map[UInt64, List[UInt8]], current: Map[UInt64, List[UInt8]]) -> Set[UInt64] {
+  var changed: Set[UInt64] = []
+  for id, grants in previous {
+    if !(current.get(id) is Some(others) && others == grants) { mut changed.insert(id) }
+  }
+  for id in current.keys() {
+    if !previous.contains(id) { mut changed.insert(id) }
+  }
+  changed
+}
+
+fn find_users_of_packages(users: Set[UInt64], used: Set[UInt64]) -> Result[Set[identity.StableKey], kv.Error]
+  uses kv.Read
+{
+  var found: Set[identity.StableKey] = []
+  for user in users {
+    for listing in tables.list_package(user)? {
+      let key = listing.definition_id.stable_key()
+      for dependency in graph.read_dependencies(key)? {
+        if tables.read_declaration(dependency.target.stable_key())? is Some(target) && used.contains(target.package_id) {
+          mut found.insert(key)
+          break
+        }
+      }
+    }
+  }
+  Ok(own found)
+}
+
+fn link_dependencies(dependencies: List[database.SourceDependency]) -> Map[UInt64, List[UInt8]] {
+  var linked: Map[UInt64, List[UInt8]] = [:]
+  for dependency in dependencies {
+    mut linked.insert(tables.package_id(dependency.name), value: copy dependency.grants)
+  }
+  linked
+}
+
+internal fn sync_packages(packages: List[database.PackageSource]) -> Result[List[database.PackageSyncResult], kv.Error]
+  uses kv.Read, kv.Write, RunForever
+{
+  var stored = list_stored_packages()?
+  var results: List[database.PackageSyncResult] = []
+  var relinked: List[(UInt64, Set[UInt64])] = []
+  for package in packages {
+    let id = tables.package_id(package.name)
+    let dependencies = link_dependencies(package.dependencies)
+    match stored.get(id) {
+      Some(previous) if previous.dependencies == dependencies => {
+        mut results.push(database.PackageSyncResult(package_id: id, is_current: previous.source_hash == Some(copy package.source_hash)))
+        continue
+      }
+      Some(previous) => mut relinked.push((id, list_changed_dependencies(previous.dependencies, dependencies)))
+      None => {}
+    }
+    let row = tables.PackageRow(name: copy package.name, source_hash: None, own dependencies)
+    tables.write_row(tables.packages, key: tables.package_key(id), row)?
+    mut stored.insert(id, value: own row)
+    mut results.push(database.PackageSyncResult(package_id: id, is_current: false))
+  }
+  for entry in relinked {
+    let id, changed = entry
+    let users = find_users_of_packages(find_dependent_packages(stored, id), changed)?
+    if !users.is_empty() {
+      invalidation.invalidate_users([], invalidation.find_signature_users(users)?)?
+    }
+  }
+  Ok(own results)
+}
+
+internal fn compare_packages(packages: List[database.PackageSource]) -> Result[Option[List[database.PackageSyncResult]], kv.Error]
+  uses kv.Read
+{
+  var results: List[database.PackageSyncResult] = []
+  for package in packages {
+    let id = tables.package_id(package.name)
+    let Some(stored) = tables.read_row[tables.PackageRow](tables.packages, key: tables.package_key(id))? else {
+      return Ok(None)
+    }
+    if stored.dependencies != link_dependencies(package.dependencies) { return Ok(None) }
+    mut results.push(database.PackageSyncResult(package_id: id, is_current: stored.source_hash == Some(copy package.source_hash)))
+  }
+  Ok(Some(own results))
+}
+
+internal fn retain_packages(names: List[String]) -> Result[Unit, kv.Error]
+  uses kv.Read, kv.Write, Panic, RunForever
+{
+  for id, row in list_stored_packages()? {
+    if names.contains(row.name) { continue }
+    let removed_files = list_files(id)?.map(fn(entry) {
+      let file, _ = entry
+      file
+    })
+    sync_files([database.PackageUpdate(package_id: id, source_hash: [], files: [], own removed_files)])?
+    let _ = kv.Write.delete(tables.packages, key: tables.package_key(id))?
+  }
+  Ok(Unit)
+}
+
+internal fn list_files(package: UInt64) -> Result[List[(identity.FileId, tables.FileRow)], kv.Error]
+  uses kv.Read
+{
+  var listed: List[(identity.FileId, tables.FileRow)] = []
+  for entry in tables.list_rows[tables.FileRow](tables.files, prefix: tables.package_key(package))? {
+    let key, row = own entry
+    let high, low = tables.read_pair(key, offset: 8)?
+    mut listed.push((identity.FileId(high, low), own row))
+  }
+  Ok(own listed)
 }

@@ -1,11 +1,19 @@
+use core.identity
 use database
 use driver.codegen_pass
 use driver.shown_path
+use kv
+use kv_stores.backend
+use kv_stores.file_pages
 use packages.manifest
+use packages.project
+use standard.binary
+use standard.capabilities
+use standard.cryptography
 use standard.environment
 use standard.files
+use standard.hex
 use standard.numbers.integers
-use standard.sqlite
 use standard.time
 use support.format
 
@@ -13,7 +21,9 @@ internal let nanoseconds_per_hour: Int64 = 3_600_000_000_000
 
 let replaced_compiler_grace_nanoseconds: Int64 = nanoseconds_per_hour
 
-let stale_database_age_nanoseconds: Int64 = 24 * nanoseconds_per_hour
+let removed_workspace_grace_nanoseconds: Int64 = nanoseconds_per_hour
+
+let retention_nanoseconds: Int64 = 30 * 24 * nanoseconds_per_hour
 
 internal type CompilerBinary(executable: files.Path, length: UInt64, modified_nanoseconds: Int64)
 
@@ -77,88 +87,193 @@ internal fn is_workspace_dead(root: String) -> Bool
   FileRead.metadata(files.Path.new(root)) is Err(NotFound)
 }
 
-fn prune_dead_packages(store: mut database.Store, now: time.Instant) -> Result[UInt64, sqlite.Error]
-  uses FileRead, RunForever
+internal type Workspace(root: String, compiler_version: String, standard: String, format_version: UInt64, backend: String)
+
+fn Workspace.directory_name(self) -> String {
+  let digest = cryptography.sha256(binary.encode(self))
+  hex.encode(digest[..16])
+}
+
+fn identify_standard(archive: Option[files.Path]) -> Result[String, String]
+  uses FileRead
 {
-  var dead_compilers = mut store.list_compiler_versions()?
-  mut dead_compilers.retain(fn(version) { is_compiler_dead(version, now) })
-  var dead_workspaces = mut store.list_workspace_roots()?
-  mut dead_workspaces.retain(is_workspace_dead)
-  mut store.prune_dead_packages(compiler_versions: dead_compilers, workspace_roots: dead_workspaces)
+  let Some(path) = archive else { return Ok("source") }
+  let metadata = FileRead.metadata(path).map_error(fn(error) {
+    "could not inspect standard package archive ${format.path(path)}: ${format.system_error(error)}"
+  })?
+  Ok("${format.path(path)}:${metadata.length}:${metadata.modified.unix_nanoseconds()}")
 }
 
-fn is_database_file_name(name: String) -> Bool {
-  name.starts_with("code") && (name.ends_with(".sqlite") || name.ends_with(".sqlite-wal") || name.ends_with(".sqlite-shm"))
-}
-
-internal fn remove_stale_databases(directory: files.Path, current_name: String, cutoff_nanoseconds: Int64)
-  uses FileRead, FileWrite
-{
-  let Ok(entries) = FileRead.list(directory) else {
-    return
-  }
-  for entry in entries {
-    if !is_database_file_name(entry.name) || entry.name.starts_with(current_name) {
-      continue
-    }
-    let path = directory.join(entry.name)
-    if FileRead.metadata(path) is Ok(metadata) && metadata.modified.unix_nanoseconds() < cutoff_nanoseconds {
-      let _ = FileWrite.remove(path)
-    }
-  }
-}
-
-internal fn resolve_database_path(working_directory: files.Path) -> Option[files.Path]
+internal fn resolve_database_directory(working_directory: files.Path) -> Option[files.Path]
   uses Environment
 {
-  if codegen_pass.read_nonempty_variable("STRAT_DATABASE") is Some(database_file) {
-    return Some(shown_path.place_path(working_directory, database_file).normalized())
+  if codegen_pass.read_nonempty_variable("STRAT_DATABASE") is Some(directory) {
+    return Some(shown_path.place_path(working_directory, directory).normalized())
   }
-  Environment.location(environment.Location.Data).map(fn(data_root) { data_root.join("strat").join(database.name_database_file()) })
+  Environment.location(environment.Location.Data).map(fn(data_root) { data_root.join("strat").join("workspaces") })
 }
 
-fn open_code_database(working_directory: files.Path, now: time.Instant) -> Result[database.Store, String]
-  uses Environment, FileRead, FileWrite, RunForever
-{
-  let Some(database_path) = resolve_database_path(working_directory) else {
-    return Err("could not determine code database path")
-  }
-  if database_path.parent() is Some(parent_directory) {
-    if files.create_directories(parent_directory) is Err(error) {
-      return Err("could not create code database directory ${format.path(parent_directory)}: ${format.system_error(error)}")
-    }
-    let is_managed = codegen_pass.read_nonempty_variable("STRAT_DATABASE") is None
-    if is_managed && integers.checked_subtract(now.unix_nanoseconds(), stale_database_age_nanoseconds) is Some(cutoff) {
-      remove_stale_databases(parent_directory, current_name: database.name_database_file(), cutoff_nanoseconds: cutoff)
-    }
-  }
-  database.Store.open(database_path, busy_timeout_ms: database.default_busy_timeout_ms).map_error(fn(error) { "could not open code database ${format.path(database_path)}: ${format.sqlite_error(error)}" })
+type StoredWorkspace(directory: files.Path, workspace: Workspace, last_used_nanoseconds: Int64)
+
+fn describe_path(directory: files.Path) -> files.Path {
+  directory.join("workspace")
 }
 
-internal fn open_database_for_command(working_directory: files.Path) -> Result[(database.Store, String), String]
-  uses Clock, Environment, FileRead, FileWrite, RunForever
+fn database_path(directory: files.Path) -> files.Path {
+  directory.join("code.db")
+}
+
+fn list_workspaces(root: files.Path) -> List[StoredWorkspace]
+  uses FileRead
 {
-  let compiler_version = resolve_compiler_version()?
-  var store = open_code_database(working_directory, now: Clock.now())?
-  if codegen_pass.read_nonempty_variable("STRAT_QUERY_LOG") is Some(log_file) {
-    match mut store.log_queries(shown_path.place_path(working_directory, log_file).normalized()) {
-      Ok(_) => {}
-      Err(error) => {
-        let _ = own store.close()
-        return Err("${format.sqlite_error(error)}")
+  let Ok(entries) = FileRead.list(root) else { return [] }
+  var stored: List[StoredWorkspace] = []
+  for entry in entries {
+    let directory = root.join(entry.name)
+    if FileRead.metadata(describe_path(directory)) is Ok(metadata) && FileRead.read(describe_path(directory)) is Ok(bytes)
+      && binary.decode[Workspace](bytes) is Ok(workspace)
+    {
+      mut stored.push(StoredWorkspace(
+        directory: copy directory, workspace: copy workspace, last_used_nanoseconds: metadata.modified.unix_nanoseconds(),
+      ))
+    }
+  }
+  stored
+}
+
+fn has_elapsed(since: Int64, now: time.Instant, duration: Int64) -> Bool {
+  match integers.checked_subtract(now.unix_nanoseconds(), since) {
+    Some(elapsed) => elapsed > duration
+    None => false
+  }
+}
+
+internal fn remove_dead_workspaces(root: files.Path, now: time.Instant)
+  uses FileRead, FileWrite, RunForever
+{
+  for stored in list_workspaces(root) {
+    let is_dead = has_elapsed(stored.last_used_nanoseconds, now, retention_nanoseconds)
+      || (has_elapsed(stored.last_used_nanoseconds, now, removed_workspace_grace_nanoseconds)
+        && (is_workspace_dead(stored.workspace.root) || is_compiler_dead(stored.workspace.compiler_version, now)))
+    if is_dead { let _ = files.remove_all(stored.directory) }
+  }
+}
+
+internal type Target(workspace_root: files.Path, packages: List[project.Package], standard_archive: Option[files.Path])
+
+internal fn list_source_stamps(packages: List[project.Package]) -> List[database.SourceStamp] {
+  var stamps: List[database.SourceStamp] = []
+  for package in packages {
+    for file in package.files {
+      let digest = cryptography.sha256(file.bytes)
+      mut stamps.push(database.SourceStamp(
+        package: package.name.to_string(), file_id: identity.make_file_id(file.file), source_hash: copy digest[..],
+      ))
+    }
+  }
+  stamps
+}
+
+fn clone_closest(root: files.Path, workspace: Workspace, target: Target, destination: files.Path) -> Bool
+  uses Environment, FileRead, FileWrite, Handles, Panic, RunForever, capabilities.System
+{
+  let stamps = list_source_stamps(target.packages)
+  var closest: Option[database.Store] = None
+  var closest_count: UInt64 = 0
+  for stored in list_workspaces(root) {
+    let others = (copy stored.workspace) with (root: copy workspace.root)
+    if others != workspace { continue }
+    let path = database_path(stored.directory)
+    if !files.is_present(path) { continue }
+    if own database.Store.open(path, access: kv.Access.ReadWrite) is Ok(opened) {
+      var candidate = own opened
+      if mut candidate.count_current_files(stamps) is Ok(count) && count > closest_count {
+        closest_count = count
+        closest = Some(own candidate)
       }
     }
   }
-  Ok((own store, own compiler_version))
+  match mut closest {
+    Some(store) => mut store.write_clone(destination) is Ok(_)
+    None => false
+  }
 }
 
-internal fn close_database_with_gc(store: own database.Store)
-  uses Clock, FileRead, RunForever
+fn create_database(root: files.Path, directory: files.Path, workspace: Workspace, target: Target) -> Result[Unit, kv.Error]
+  uses Environment, FileRead, FileWrite, Handles, Panic, RunForever, capabilities.System
 {
-  var owned_store = own store
-  let now = Clock.now()
-  let _ = prune_dead_packages(mut owned_store, now)
-  let _ = mut owned_store.maybe_prune_unused_packages(now: now.unix_seconds())
-  let _ = mut owned_store.reclaim_free_pages()
-  let _ = own owned_store.close()
+  let draft = directory.join("draft-${Environment.platform().process_identifier}.db")
+  let _ = FileWrite.remove(draft)
+  let is_clone = clone_closest(root, workspace, target, destination: draft)
+  if !is_clone && target.standard_archive is Some(archive) { file_pages.clone_file(archive, destination: draft)? }
+  {
+    var store = database.Store.open(draft, access: kv.Access.ReadWrite)?
+    if is_clone { mut store.retain_packages(target.packages.map(fn(package) { package.name.to_string() }))? }
+  }
+  let published = FileWrite.link(target: draft, link: database_path(directory), kind: files.LinkKind.Hard)
+  let _ = FileWrite.remove(draft)
+  let _ = FileWrite.remove(directory.join("draft-${Environment.platform().process_identifier}.db-lock"))
+  match published {
+    Ok(_) | Err(AlreadyExists) => Ok(Unit)
+    Err(error) => Err(kv.Error.from_system(error, path: database_path(directory)))
+  }
+}
+
+fn open_or_create(root: files.Path, directory: files.Path, workspace: Workspace, target: Target) -> Result[database.Store, kv.Error]
+  uses Environment, FileRead, FileWrite, Handles, Panic, RunForever, capabilities.System
+{
+  let path = database_path(directory)
+  if files.is_present(path) {
+    match own database.Store.open(path, access: kv.Access.ReadWrite) {
+      Err(error) if error.kind is Corrupt | FormatMismatch => { let _ = FileWrite.remove(path) }
+      outcome => return own outcome
+    }
+  }
+  create_database(root, directory, workspace, target)?
+  database.Store.open(path, access: kv.Access.ReadWrite)
+}
+
+internal fn open_workspace(
+  working_directory: files.Path,
+  target: Target,
+  now: time.Instant,
+) -> Result[database.Store, String]
+  uses Environment, FileRead, FileWrite, Handles, Panic, RunForever, capabilities.System
+{
+  let Some(root) = resolve_database_directory(working_directory) else {
+    return Err("could not determine code database path")
+  }
+  let workspace = Workspace(
+    root: format.path(target.workspace_root),
+    compiler_version: resolve_compiler_version()?,
+    standard: identify_standard(target.standard_archive)?,
+    format_version: database.format_version(),
+    backend: (codegen_pass.read_nonempty_variable(backend.backend_variable)).unwrap_or(""),
+  )
+  let directory = root.join(workspace.directory_name())
+  files.create_directories(directory).map_error(fn(error) {
+    "could not create code database directory ${format.path(directory)}: ${format.system_error(error)}"
+  })?
+  let description = describe_path(directory)
+  let is_recent = FileRead.metadata(description) is Ok(metadata)
+    && !has_elapsed(metadata.modified.unix_nanoseconds(), now, removed_workspace_grace_nanoseconds)
+  if !is_recent {
+    FileWrite.write(description, contents: binary.encode(workspace)).map_error(fn(error) {
+      "could not write ${format.path(description)}: ${format.system_error(error)}"
+    })?
+  }
+  remove_dead_workspaces(root, now)
+  open_or_create(root, directory, workspace, target).map_error(fn(error) {
+    "could not open code database ${format.path(database_path(directory))}: ${error.message}"
+  })
+}
+
+internal fn export_package(store: mut database.Store, name: String, output: files.Path) -> Result[Unit, kv.Error]
+  uses Environment, FileRead, FileWrite, Panic, RunForever, capabilities.System
+{
+  let lock = output.with_file_name("${output.file_name().unwrap_or("")}-lock")
+  let _ = FileWrite.remove(output)
+  let outcome = mut store.export_packages([copy name], destination: output)
+  let _ = FileWrite.remove(lock)
+  own outcome
 }

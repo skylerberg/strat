@@ -1,0 +1,263 @@
+use kv
+use standard.binary
+use standard.checksum
+use standard.collections
+use standard.core
+use standard.files
+use standard.map
+
+public opaque type MemoryKv(access: kv.Access, storage: Storage)
+
+type Change(table: UInt64, key: List[UInt8], previous: Option[List[UInt8]])
+
+internal type Storage(
+  schema: kv.Schema,
+  tables: List[collections.SortedMap[List[UInt8], List[UInt8]]],
+  changes: List[Change],
+)
+  invariant tables.length() == schema.tables().length()
+  invariant forall change in changes => change.table < tables.length()
+
+type Image(format_version: UInt64, tables: List[kv.Table], entries: List[List[map.Entry[List[UInt8], List[UInt8]]]])
+
+public fn MemoryKv.new(schema: own kv.Schema) -> MemoryKv {
+  var tables: List[collections.SortedMap[List[UInt8], List[UInt8]]] = []
+  let count = schema.tables().length()
+  for index in 0..count
+    invariant tables.length() == index
+  {
+    mut tables.push(collections.SortedMap.default())
+  }
+  MemoryKv(access: kv.Access.ReadWrite, storage: Storage(schema: own schema, tables: own tables, changes: []))
+}
+
+public fn MemoryKv.load(path: files.Path, schema: own kv.Schema, access: kv.Access) -> Result[MemoryKv, kv.Error]
+  uses FileRead
+{
+  let bytes = match FileRead.read(path) {
+    Ok(contents) => own contents
+    Err(error) => return Err(kv.Error.from_system(error, path))
+  }
+  let image = decode_image(bytes)?
+  if image.format_version != schema.format_version() || image.tables != schema.tables() {
+    return Err(
+      kv.Error(
+        kind: kv.ErrorKind.FormatMismatch,
+        message: "the image has format version ${image.format_version} or tables that differ from the schema",
+      ),
+    )
+  }
+  var tables: List[collections.SortedMap[List[UInt8], List[UInt8]]] = []
+  for entries in own image.entries {
+    mut tables.push(sort_entries(own entries)?)
+  }
+  if tables.length() != schema.tables().length() {
+    return Err(corrupt_image("the image has entries for ${tables.length()} tables"))
+  }
+  Ok(MemoryKv(access, storage: Storage(schema: own schema, tables: own tables, changes: [])))
+}
+
+fn corrupt_image(message: String) -> kv.Error {
+  kv.Error(kind: kv.ErrorKind.Corrupt, message: copy message)
+}
+
+fn encode_image(image: Image) -> List[UInt8] {
+  let body = binary.encode(image)
+  var encoder = binary.Encoder.new()
+  mut encoder.uint32(checksum.crc32c(body), order: binary.ByteOrder.BigEndian)
+  mut encoder.bytes(body)
+  own encoder.finish()
+}
+
+fn Storage.to_image(self) -> Image {
+  var entries: List[List[map.Entry[List[UInt8], List[UInt8]]]] = []
+  for table in self.tables {
+    var table_entries: List[map.Entry[List[UInt8], List[UInt8]]] = List.with_capacity(table.length())
+    for key, value in table {
+      mut table_entries.push(map.Entry(copy key, value: copy value))
+    }
+    mut entries.push(own table_entries)
+  }
+  Image(format_version: self.schema.format_version(), tables: copy self.schema.tables(), entries: own entries)
+}
+
+fn write_new(path: files.Path, contents: List[UInt8]) -> Result[Unit, SystemError]
+  uses FileWrite, Handles
+{
+  var file = FileWrite.open(path, mode: files.WriteMode.CreateNew)?
+  let written = mut file.write_all(contents)
+  let closed = own file.close()
+  written?
+  closed
+}
+
+fn decode_image(bytes: List[UInt8]) -> Result[Image, kv.Error] {
+  var decoder = binary.Decoder.new(bytes)
+  let Ok(expected) = mut decoder.uint32(order: binary.ByteOrder.BigEndian) else {
+    return Err(corrupt_image("the image has no checksum"))
+  }
+  if checksum.crc32c(decoder.remaining()) != expected {
+    return Err(corrupt_image("the checksum of the image does not match its contents"))
+  }
+  match own binary.decode[Image](decoder.remaining()) {
+    Ok(image) => Ok(own image)
+    Err(error) => {
+      var message = ""
+      error.display(mut message)
+      Err(corrupt_image(message))
+    }
+  }
+}
+
+fn sort_entries(
+  entries: own List[map.Entry[List[UInt8], List[UInt8]]],
+) -> Result[collections.SortedMap[List[UInt8], List[UInt8]], kv.Error] {
+  var sorted: collections.SortedMap[List[UInt8], List[UInt8]] = collections.SortedMap.default()
+  for key, value in own entries {
+    if mut sorted.replace(own key, value: own value) is Some(_) {
+      return Err(corrupt_image("the image repeats a key"))
+    }
+  }
+  Ok(own sorted)
+}
+
+fn select_range(
+  entries: collections.SortedMap[List[UInt8], List[UInt8]],
+  start: kv.Bound,
+  end: kv.Bound,
+) -> view List[map.Entry[List[UInt8], List[UInt8]]]
+  views entries
+{
+  let first: List[UInt8] = match start {
+    Unbounded => []
+    Included(key) => copy key
+    Excluded(key) => {
+      var successor = copy key
+      mut successor.push(0)
+      own successor
+    }
+  }
+  match end {
+    Included(key) => entries.in_range(core.Range(start: own first, stop: copy key, inclusive: true))
+    Excluded(key) => entries.in_range(core.Range(start: own first, stop: copy key, inclusive: false))
+    Unbounded => match entries.last() {
+      Some(last) => entries.in_range(core.Range(start: own first, stop: copy last.key, inclusive: true))
+      None => entries.in_range(core.Range(start: own first, stop: [], inclusive: false))
+    }
+  }
+}
+
+impl capability kv.Read for Storage {
+  fn read_value(
+    self,
+    table: kv.Table,
+    key: List[UInt8],
+    read: (fn(Option[view List[UInt8]]) modifies captures),
+  ) -> Result[Unit, kv.Error] {
+    read(self.tables[self.schema.locate_key(table, key)?].get(key))
+    Ok(Unit)
+  }
+
+  fn scan_range(
+    self,
+    table: kv.Table,
+    start: kv.Bound,
+    end: kv.Bound,
+    visit: (fn(key: List[UInt8], value: List[UInt8]) -> kv.Control modifies captures),
+  ) -> Result[Unit, kv.Error] {
+    for key, value in select_range(self.tables[self.schema.locate_range(table, start, end)?], start, end) {
+      if visit(key, value) is Stop {
+        break
+      }
+    }
+    Ok(Unit)
+  }
+}
+
+impl capability kv.Write for Storage {
+  fn put(mut self, table: kv.Table, key: List[UInt8], value: List[UInt8]) -> Result[Unit, kv.Error] {
+    let index = self.schema.locate_key(table, key)?
+    let previous = mut self.tables[index].replace(copy key, value: copy value)
+    mut self.changes.push(Change(table: index, key: copy key, previous: own previous))
+    Ok(Unit)
+  }
+
+  fn delete(mut self, table: kv.Table, key: List[UInt8]) -> Result[Bool, kv.Error] {
+    let index = self.schema.locate_key(table, key)?
+    let Some(previous) = mut self.tables[index].take(key) else {
+      return Ok(false)
+    }
+    mut self.changes.push(Change(table: index, key: copy key, previous: Some(own previous)))
+    Ok(true)
+  }
+}
+
+fn Storage.roll_back(mut self) {
+  while mut self.changes.try_pop() is Some(change)
+    decreases self.changes.length()
+  {
+    match own change.previous {
+      Some(value) => mut self.tables[change.table].insert(own change.key, value: own value)
+      None => mut self.tables[change.table].remove(change.key)
+    }
+  }
+}
+
+public fn MemoryKv.read_snapshot[Output: Storable](
+  self,
+  body: (fn() -> Result[Output, kv.Error] uses kv.Read, Panic, RunForever modifies captures),
+) -> Result[Output, kv.Error]
+  uses Panic, RunForever
+{
+  provide kv.Read from self.storage {
+    body()
+  }
+}
+
+public fn MemoryKv.write_transaction[Output: Storable](
+  mut self,
+  body: (fn() -> Result[Output, kv.Error] uses kv.Read, kv.Write, Panic, RunForever modifies captures),
+) -> Result[Output, kv.Error]
+  uses Panic, RunForever
+{
+  if self.access is ReadOnly {
+    return Err(kv.Error(kind: kv.ErrorKind.Misuse, message: "the database is open for reading only"))
+  }
+  let outcome = provide kv.Read, kv.Write from mut self.storage {
+    body()
+  }
+  match outcome {
+    Ok(_) => mut self.storage.changes.clear()
+    Err(_) => mut self.storage.roll_back()
+  }
+  own outcome
+}
+
+public fn MemoryKv.write_clone(self, destination: files.Path) -> Result[Unit, kv.Error]
+  uses FileWrite, Handles
+{
+  match write_new(destination, contents: encode_image(self.storage.to_image())) {
+    Ok(_) => Ok(Unit)
+    Err(error) => Err(kv.Error.from_system(error, path: destination))
+  }
+}
+
+impl capability kv.Database for MemoryKv uses FileWrite, Handles, Panic, RunForever {
+  fn run_snapshot(
+    self,
+    body: (fn() -> Result[Unit, kv.Error] uses kv.Read modifies captures),
+  ) -> Result[Unit, kv.Error] {
+    self.read_snapshot(body)
+  }
+
+  fn run_transaction(
+    mut self,
+    body: (fn() -> Result[Unit, kv.Error] uses kv.Read, kv.Write modifies captures),
+  ) -> Result[Unit, kv.Error] {
+    mut self.write_transaction(body)
+  }
+
+  fn clone_to(self, destination: files.Path) -> Result[Unit, kv.Error] {
+    self.write_clone(destination)
+  }
+}

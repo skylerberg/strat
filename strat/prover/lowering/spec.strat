@@ -7,6 +7,7 @@ use prover.call_edges
 use prover.encoding
 use prover.logic
 use prover.lowering
+use prover.lowering.callees
 use prover.lowering.analysis
 use prover.lowering.comparison as comparison_module
 use prover.lowering.contracts as contracts_module
@@ -48,7 +49,7 @@ fn Denoter.denote_lambda_value(
     && analysis.is_pure_function_value(function_type)
     && function_type.effects.uses.members.is_empty()
     && types.erase_views(function_type.result) != types.Type.Primitive(language.Primitive.Unit)
-    && !call_edges.block_may_return(body) && !block_has_mutation(body)
+    && !call_edges.may_exit(call_edges.Code.Block(body), includes_loop_exits: false) && !block_has_mutation(body)
   {
     var lambda_captures: List[lambdas.LambdaCapture] = []
     var premises: List[logic.Term] = []
@@ -168,18 +169,17 @@ internal fn denote_constant_root(
 internal fn resolve_pure_call_symbol(
   symbols: mut symbols_module.SymbolTable,
   model: lowering.ProgramModel,
-  scope: analysis.TypeScope,
-  resolved: analysis.ResolvedCall,
+  resolved: callees.ResolvedCallee,
   arg_types: List[types.Type],
   result_type: types.Type,
 ) -> logic.Symbol
   uses Panic, RunForever
 {
-  let callee_id = resolved.contracts.callee
-  let type_arguments = resolved.contracts.substitution.filter(fn(argument) { argument is Type(..) })
+  let scope = resolved.primary.scope
+  let type_arguments = scope.substitution.filter(fn(argument) { argument is Type(..) })
   let interned_arguments = mut symbols.arena.intern_arguments(type_arguments)
   let symbol = mut symbols.arena.intern_symbol(
-    logic.SymbolNode.Function(callee: callee_id, type_arguments: own interned_arguments),
+    logic.SymbolNode.Function(callee: resolved.id, type_arguments: own interned_arguments),
   )
   if encoding.find_symbol_signature(mut symbols.arena, symbol) is None {
     var input_sorts: List[logic.Sort] = List.with_capacity(arg_types.length())
@@ -194,13 +194,14 @@ internal fn resolve_pure_call_symbol(
   if !involves_float && analysis.may_emit_callee_axiom_ignoring_recursion(
     model.core_definitions,
     model.recursion,
-    callee: resolved.contracts.callee,
+    callee: resolved.id,
     uses_set: resolved.uses,
   ) {
     mut symbols.axioms.enqueue_symbol(
       symbols_module.AxiomRequest.Callee(
         symbol,
-        contracts: copy resolved.contracts,
+        callee: resolved.id,
+        substitution: copy scope.substitution,
         home: scope.home,
         bounds: copy scope.bounds,
         arg_types: copy arg_types,
@@ -636,19 +637,17 @@ internal fn absorb_guarded(symbols: mut symbols_module.SymbolTable, target: mut 
 type PureApplication(term: logic.Term, operands: List[encoding.TypedTerm], involves_float: Bool)
 
 internal fn apply_pure_call(
-  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, scope: analysis.TypeScope,
-  resolved: analysis.ResolvedCall, inputs: List[encoding.TypedTerm], result_type: types.Type,
+  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel,
+  resolved: callees.ResolvedCallee, inputs: List[encoding.TypedTerm], result_type: types.Type,
 ) -> PureApplication
   uses Panic, RunForever
 {
-  let operands = terms_module.widen_call_operands(
-    mut symbols.arena, model.core_definitions, resolved.contracts.callee, resolved.contracts.substitution, inputs,
-  )
+  let operands = resolved.primary.widen(mut symbols.arena, model.core_definitions, inputs)
   let arg_types = operands.map(fn(operand) { copy operand.value_type })
   let involves_float = encoding.find_float_format(types.erase_views(result_type)) is Some(_)
     || arg_types.any(fn(param_type) { encoding.find_float_format(types.erase_views(param_type)) is Some(_) })
   let symbol = resolve_pure_call_symbol(
-    mut symbols, model, scope, resolved, arg_types, result_type,
+    mut symbols, model, resolved, arg_types, result_type,
   )
   let term = mut symbols.arena.apply(symbol, arguments: operands.map(fn(operand) { operand.term }))
   PureApplication(term, own operands, involves_float)
@@ -658,35 +657,26 @@ fn assume_spec_call_postconditions(
   symbols: mut symbols_module.SymbolTable,
   builder: mut formula_module.FormulaBuilder,
   model: lowering.ProgramModel,
-  scope: analysis.TypeScope,
-  resolved: analysis.ResolvedCall,
+  resolved: callees.ResolvedCallee,
   inputs: List[encoding.TypedTerm],
   result_type: types.Type,
   result_term: logic.Term,
 )
   uses Panic, RunForever
 {
-  if analysis.is_definition_aborting(model.recursion, definition_id: resolved.contracts.callee)
-    || model.recursion.cyclic_groups.same_component(scope.home, resolved.contracts.callee)
-    || model.recursion.cyclic_groups.contains(resolved.contracts.callee)
+  if analysis.is_definition_aborting(model.recursion, definition_id: resolved.id)
+    || model.recursion.cyclic_groups.same_component(resolved.primary.scope.home, resolved.id)
+    || model.recursion.cyclic_groups.contains(resolved.id)
   {
     return
   }
   let result_typed = encoding.TypedTerm(value_type: copy result_type, term: result_term)
-  for entry in resolved.contracts.clauses() {
-    let (clause_source, clause_sub) = entry
-    let Some(function_contract) = quantification.lookup(model.core_definitions, clause_source) else { continue }
-    let contract = function_contract.contract
-    if !contract.preconditions.is_empty() {
-      continue
-    }
-    let transition = contracts_module.CallTransition(inputs, outputs: inputs, returned: Some(copy result_typed))
-    let post_env = transition.contract_environment(
-      scope, clause_source, clause_sub, function_contract.parameters,
-    ).env()
-    for post in contracts_module.visible_postconditions(model, scope.home, clause_source, contract) {
-      let closed = denote_spec_expr(mut symbols, model, env: post_env, expression: post).close(mut symbols.arena)
-      mut builder.assume(closed.term)
+  let transition = contracts_module.CallTransition(inputs, outputs: inputs, returned: Some(own result_typed))
+  for contract in resolved.contracts() {
+    if !contract.declared.contract.preconditions.is_empty() { continue }
+    let env = contract.at_return(mut symbols.arena, model.core_definitions, transition)
+    for formula in contracts_module.denote_visible_postconditions(mut symbols, model, env.env(), resolved.primary.scope.home, contract.declared) {
+      mut builder.assume(formula.close(mut symbols.arena).term)
     }
   }
 }
@@ -1323,7 +1313,7 @@ fn Denoter.denote_place(
       }
       Index(index, access: Read(method) | Update(read: method, ..), ..) => {
         let key = self.denote_expr(mut symbols, mut builder, current, expression: index)?
-        let resolved = analysis.resolve_method(self.model.core_definitions, self.scope, method)
+        let resolved = callees.resolve_method(self.model.core_definitions, self.scope, method)
         let term = self.denote_direct_call(mut symbols, mut builder, resolved, operands: [copy evaluated, own key], result_type: result)?
         evaluated = encoding.TypedTerm(value_type: own result, term)
         continue
@@ -1437,8 +1427,9 @@ fn Denoter.denote_call_expr(
       None => return None
     }
     Direct(target, ..) => match quantification.lookup(self.model.core_definitions, target) {
-      Some(signature) => signature.parameters.map(fn(param) { param.type.mode })
-      None => []
+      Some(signature) => signature.parameters.map(fn(param) { param.mode })
+      None if quantification.intrinsic_call(target) is Some(_) => []
+      None => Panic.crash("Prover: missing contract of ${self.model.core_definitions.show(target)}")
     }
     Capability(..) => []
   }
@@ -1477,7 +1468,7 @@ fn Denoter.denote_call_expr(
     }
     Capability(..) => Some(mut builder.fresh_value(mut symbols, label: "cap.result", value_type: result_type))
     Direct(..) => {
-      let resolved = analysis.resolve_call(self.model.core_definitions, self.scope, call)?
+      let resolved = callees.resolve_call(self.model.core_definitions, self.scope, call)?
       self.denote_direct_call(mut symbols, mut builder, resolved, operands, result_type)
     }
   }
@@ -1487,7 +1478,7 @@ fn Denoter.denote_direct_call(
   self,
   symbols: mut symbols_module.SymbolTable,
   builder: mut formula_module.FormulaBuilder,
-  resolved: analysis.ResolvedCall,
+  resolved: callees.ResolvedCallee,
   operands: List[encoding.TypedTerm],
   result_type: types.Type,
 ) -> Option[logic.Term]
@@ -1496,15 +1487,15 @@ fn Denoter.denote_direct_call(
   if analysis.has_effectful_capability(resolved.uses) {
     return Some(mut builder.fresh_value(mut symbols, label: "call.result", value_type: result_type))
   }
-  if resolved.contracts.callee is Theorem(..) {
+  if resolved.id is Theorem(..) {
     return Some(mut symbols.arena.symbol_term(logic.unit_symbol()))
   }
-  let application = apply_pure_call(mut symbols, self.model, self.scope, resolved, operands, result_type)
+  let application = apply_pure_call(mut symbols, self.model, resolved, operands, result_type)
   let has_callee_axiom = !application.involves_float
     && analysis.may_emit_callee_axiom_ignoring_recursion(
       self.model.core_definitions,
       self.model.recursion,
-      callee: resolved.contracts.callee,
+      callee: resolved.id,
       uses_set: resolved.uses,
     )
   let applied = application.term
@@ -1513,7 +1504,7 @@ fn Denoter.denote_direct_call(
   }
   if application.involves_float {
     assume_spec_call_postconditions(
-      mut symbols, mut builder, self.model, self.scope, resolved,
+      mut symbols, mut builder, self.model, resolved,
       application.operands, result_type, result_term: applied,
     )
   }
@@ -2273,6 +2264,28 @@ internal fn denote_spec_expr(
   builder.finish(term)
 }
 
+internal fn denote_quantified(
+  symbols: mut symbols_module.SymbolTable, builder: mut formula_module.FormulaBuilder, model: lowering.ProgramModel, env: SpecEnv,
+  quantifier: language.Quantifier, binder: core.Binder, body: core.Expression,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  Denoter.of_env(model, env).eval_quantified_spec(mut symbols, mut builder, env.current, quantifier, binder, body)
+}
+
+internal fn denote_transparent_result(
+  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, env: SpecEnv, body: core.Block,
+) -> Option[formula_module.Formula]
+  uses Panic, RunForever
+{
+  let returned = env.current.read(store.LocalKey.ResultSlot)?
+  let denoter = Denoter.of_env(model, env)
+  var builder = formula_module.FormulaBuilder.create()
+  let value = mut builder.absorb(denoter.denote_block(mut symbols, env.current, body)?)
+  denoter.assume_extensional_equality(mut symbols, mut builder, value_type: returned.value_type, left: returned.term, right: value)
+  Some(builder.finish(logic.equal(mut symbols.arena, returned.term, value)))
+}
+
 internal fn denote_spec_expressions(
   symbols: mut symbols_module.SymbolTable,
   model: lowering.ProgramModel,
@@ -2301,36 +2314,6 @@ internal fn denote_spec_clauses(
   for entry in denote_spec_expressions(mut symbols, model, env, expressions) {
     let (origin, formula) = entry
     mut results.push((origin, formula.close(mut symbols.arena)))
-  }
-  results
-}
-
-internal fn denote_expressions(
-  symbols: mut symbols_module.SymbolTable,
-  model: lowering.ProgramModel,
-  env: SpecEnv,
-  clauses: List[core.Expression],
-) -> List[(core.Origin, formula_module.Formula)]
-  uses Panic, RunForever
-{
-  var results: List[(core.Origin, formula_module.Formula)] = List.with_capacity(clauses.length())
-  for clause in clauses {
-    mut results.push((clause.origin, denote_spec_expr(mut symbols, model, env, expression: clause)))
-  }
-  results
-}
-
-internal fn denote_clauses(
-  symbols: mut symbols_module.SymbolTable,
-  model: lowering.ProgramModel,
-  env: SpecEnv,
-  clauses: List[core.Expression],
-) -> List[(core.Origin, formula_module.ClosedTerm)]
-  uses Panic, RunForever
-{
-  var results: List[(core.Origin, formula_module.ClosedTerm)] = List.with_capacity(clauses.length())
-  for clause in clauses {
-    mut results.push((clause.origin, denote_spec_expr(mut symbols, model, env, expression: clause).close(mut symbols.arena)))
   }
   results
 }
