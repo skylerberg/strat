@@ -41,16 +41,23 @@ void report_tests_to(int32_t descriptor) { strat_runtime_report_tests_to(descrip
 bool open_pipe(int32_t *reader, int32_t *writer) {
   int ends[2];
   if (pipe(ends) != 0) return false;
+  if (fcntl(ends[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(ends[1], F_SETFD, FD_CLOEXEC) != 0) return false;
   *reader = ends[0];
   *writer = ends[1];
   return true;
+}
+
+bool fill_standard_descriptors(void) {
+  int descriptor;
+  do descriptor = open("/dev/null", O_RDWR); while (descriptor >= 0 && descriptor <= STDERR_FILENO);
+  return descriptor >= 0 && close(descriptor) == 0;
 }
 
 static int coordinator_life[2] = { -1, -1 };
 
 static bool open_coordinator_life(void) {
   if (coordinator_life[1] >= 0) return true;
-  return signal(SIGCHLD, SIG_DFL) != SIG_ERR && pipe(coordinator_life) == 0 && fcntl(coordinator_life[0], F_SETFD, FD_CLOEXEC) == 0
+  return pipe(coordinator_life) == 0 && fcntl(coordinator_life[0], F_SETFD, FD_CLOEXEC) == 0
     && fcntl(coordinator_life[1], F_SETFD, FD_CLOEXEC) == 0;
 }
 
