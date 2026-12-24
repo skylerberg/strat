@@ -42,7 +42,7 @@ The last column is the kind of the stored edge, if the database stores one.
 | Proof | Evaluation roots | A change to a reachable executable body can change an evaluated result. | `ProofEvaluation` |
 | Proof | Cost roots | A change to a reachable cost input can change the bound. | `ProofCost` |
 | Proof | Non-aborting roots | A change to reachable run sites can invalidate a non-abortion assumption. | `ProofNonAbortion` |
-| Code generation | Item metadata | A fragment depends on its layouts, instantiations, links, source sites, the types of its owner and the definitions that its expansion read. | |
+| Code generation | Fragment metadata | A fragment depends on its layouts, instantiations, links, source sites, the types of its owner and the definitions that its expansion read. | |
 
 The pipeline computes bindings from resolved targets and source positions.
 The database stores the binding edges. Resolved names, brackets and holes
