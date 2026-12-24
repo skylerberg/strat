@@ -28,41 +28,27 @@ use backend.selection.frame_layout
 use backend.selection.spills
 use backend.selection.tail_frees
 use backend.ssa
+use backend.ssa.frame_size
 use backend.ssa.function_lowering
 use backend.ssa.lowered_forms
-use backend.stack_slots
+use backend.stack_slots.placed_functions
 use backend.symbol
 use standard.numbers.integers
 use standard.ordering
 use support.platform
 
 public fn generate_with_clobbers(
-  function: function_lowering.LoweredFunction,
-  placement: Option[stack_slots.Placement],
+  placed: placed_functions.PlacedFunction,
   name: String,
   system: platform.Os,
   features: machine.Features,
   callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> object.Generated
+) -> Result[object.Generated, frame_size.FrameTooLarge]
   uses Panic
-  requires placement is Some(slots) ==> slots.offsets.length() == function.header().slots.length()
 {
+  let function = placed.function()
   let identity = function.symbol()
-  let Some(slots) = placement else {
-    return object.Generated(
-      fragment: rendering.seal(rendering.assemble_words(stack_frame.exhaust_stack()), identity, name),
-      clobbers: conventions.native.clobbered,
-    )
-  }
-  let selected = select_program_with_clobbers(function, slots, system, features, callee_clobbers)
-  let program = match own selected {
-    Ok(program) => own program
-    Err(LargerThanStack) => return object.Generated(
-      fragment: rendering.seal(rendering.assemble_words(stack_frame.exhaust_stack()), identity, name),
-      clobbers: conventions.native.clobbered,
-    )
-    Err(WrongArity) => Panic.crash("${name} passes a value that no signature describes")
-  }
+  let program = select_program_with_clobbers(placed, system, features, callee_clobbers)?
   let convention = conventions.convention_of(function.header().function.signature, system)
   let slot_area = copy program.slots
   let callee_saved = convention.saved_registers(program.layout)
@@ -76,32 +62,21 @@ public fn generate_with_clobbers(
   }
   let proposal = allocation.accepted()
   let saved = proposal.list_saved(callee_saved)
-  let planned = stack_frame.lay_out_frame(own slot_area, spills.plan_spills(proposal), own saved)
-  let Some(frame) = own planned else {
-    return object.Generated(
-      fragment: rendering.seal(rendering.assemble_words(stack_frame.exhaust_stack()), identity, name),
-      clobbers: conventions.native.clobbered,
-    )
-  }
+  let frame = stack_frame.lay_out_frame(own slot_area, spills.plan_spills(proposal), own saved)?
   let clobbers = frame.find_clobbers(proposal, conventions.written_by_each_function)
   let emitted = assembly_module.emit_program(problem, own code, proposal, constants, frame, identity)
   let Some(assembly) = own emitted else {
     Panic.crash("the emission of arm64 code has no encoding for ${name}")
   }
-  object.Generated(fragment: rendering.seal(own assembly, identity, name), clobbers)
+  Ok(object.Generated(fragment: rendering.seal(own assembly, identity, name), clobbers))
 }
 
 public fn generate(
-  function: function_lowering.LoweredFunction,
-  placement: Option[stack_slots.Placement],
-  name: String,
-  system: platform.Os,
-  features: machine.Features,
-) -> object.Fragment
+  placed: placed_functions.PlacedFunction, name: String, system: platform.Os, features: machine.Features,
+) -> Result[object.Fragment, frame_size.FrameTooLarge]
   uses Panic
-  requires placement is Some(slots) ==> slots.offsets.length() == function.header().slots.length()
 {
-  generate_with_clobbers(function, placement, name, system, features, callee_clobbers: [:]).fragment
+  Ok(generate_with_clobbers(placed, name, system, features, callee_clobbers: [:])?.fragment)
 }
 
 public fn generate_machine_routine(
@@ -120,11 +95,13 @@ fn select_operation(
   values: value_definitions.Values,
   supply: mut machine.RegisterSupply,
   code: mut List[machine.Instruction],
-  destination: registers.VirtualRegister,
+  output: ssa.ValueId,
   operation: ssa.Operation,
 )
   requires !(operation is SlotAddress(_) | SymbolAddress(..))
+  requires values.knows(output) && ssa.operation_refers_below(operation, count: values.count())
 {
+  let destination = registers.VirtualRegister(output.index)
   match operation {
     Constant(type, bits) => demands.select_constant(mut supply, mut code, destination, type, bits)
     SymbolAddress(..) | SlotAddress(_) => unreachable
@@ -156,7 +133,7 @@ fn select_operation(
       )
     }
     Compare(comparison, left, right) => {
-      let computed = values.product_of(check: ssa.ValueId(destination.index))
+      let computed = values.product_of(check: output)
       let condition = comparison_selection.select_comparison(values, mut supply, mut code, comparison, left, right, computed)
       mut code.push(machine.encode_sequence(destination, [machine.set_condition | (condition.inverted().code << 12)]))
     }
@@ -173,19 +150,21 @@ fn select_operation(
   }
 }
 
-fn select_definition(values: value_definitions.Values, supply: mut machine.RegisterSupply, code: mut List[machine.Instruction], value: ssa.ValueId) {
+fn select_definition(values: value_definitions.Values, supply: mut machine.RegisterSupply, code: mut List[machine.Instruction], value: ssa.ValueId)
+  requires values.knows(value)
+{
   let destination = registers.VirtualRegister(value.index)
   match values.definition(value) {
-    Some(Pure(operation)) => select_operation(values, mut supply, mut code, destination, operation)
-    Some(StackAddress(offset)) => demands.add_displacement(
+    Pure(operation) => select_operation(values, mut supply, mut code, output: value, operation)
+    StackAddress(offset) => demands.add_displacement(
       mut supply,
       mut code,
       destination,
       base: machine.Base.StackPointer,
       displacement: integers.from_integer[Int64, UInt64](offset.bytes),
     )
-    Some(StaticAddress(target, offset)) => demands.select_symbol_address(mut supply, mut code, destination, target, offset)
-    Some(Pinned(_)) | None => {}
+    StaticAddress(target, offset) => demands.select_symbol_address(mut supply, mut code, destination, target, offset)
+    Pinned(_) => {}
   }
 }
 
@@ -194,14 +173,20 @@ fn select_steps(
   supply: mut machine.RegisterSupply,
   pieces: mut List[List[machine.LocatedInstruction]],
   header: ssa.Header,
+  layouts: calls.CallLayouts,
   steps: List[lowered_forms.LoweredStep],
   skip_step: Option[UInt64],
   schedule: mut List[value_definitions.Scheduled],
   system: platform.Os,
   features: machine.Features,
   callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> Result[Unit, calls.LayoutError]
-  requires forall i in 0..steps.length() => lowered_forms.lowered_step_is_declared(header, steps[i])
+)
+  requires forall i in 0..steps.length() =>
+    lowered_forms.lowered_step_is_declared(header, steps[i])
+      && lowered_forms.lowered_step_refers_below(steps[i], count: values.count())
+  requires layouts.describe(header)
+  requires forall i in 0..schedule.length() => values.knows(schedule[i].value)
+  ensures forall i in 0..schedule.length() => values.knows(schedule[i].value)
 {
   mut schedule.sort_by_stable(fn(first, second) { ordering.compare(second.position, first.position) })
   var next: UInt64 = 0
@@ -210,6 +195,7 @@ fn select_steps(
   var joined_loads: Map[UInt64, UInt64] = [:]
   while true
     invariant position <= steps.length() && next <= schedule.length()
+    invariant forall i in 0..schedule.length() => values.knows(schedule[i].value)
     decreases position
   {
     while next < schedule.length()
@@ -264,26 +250,23 @@ fn select_steps(
       continue
     }
     var code: List[machine.Instruction] = []
-    select_step(values, mut supply, mut code, system, features, header, step, callee_clobbers)?
+    select_step(values, mut supply, mut code, system, features, header, layouts, step, callee_clobbers)
     if joined is Some(later) && later < steps.length() {
-      select_step(values, mut supply, mut code, system, features, header, step: steps[later], callee_clobbers)?
+      select_step(values, mut supply, mut code, system, features, header, layouts, step: steps[later], callee_clobbers)
     }
     mut pieces.push(stack_frame.locate(own code, origins: step.trace(header)))
   }
-  Ok(Unit)
 }
 
 let fewest_table_cases: UInt64 = 4
 
 fn select_program_with_clobbers(
-  function: function_lowering.LoweredFunction,
-  placement: stack_slots.Placement,
+  placed: placed_functions.PlacedFunction,
   system: platform.Os,
   features: machine.Features,
   callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> Result[machine.Program, calls.LayoutError]
-  requires placement.offsets.length() == function.header().slots.length()
-{
+) -> Result[machine.Program, frame_size.FrameTooLarge] {
+  let function = placed.function()
   let header = function.header()
   let defined_values = function.values()
   let source_blocks = function.blocks()
@@ -292,21 +275,18 @@ fn select_program_with_clobbers(
   let checked_products = joined_values.find_checked_products(defined_values)
   var schedule = joined_values.schedule_operations(function, checked_products)
   let described = header.function.signature
-  let layout = conventions.convention_of(described, system).lay_out(
-    described, described.parameters().length(), described.results().length(),
+  let layout = conventions.convention_of(described, system).lay_out(described)?
+  let layouts = calls.lay_out_calls(
+    header, convention_of: fn(called) { copy conventions.convention_of(called, system) },
   )?
-  let outgoing_bytes = block_drafts.measure_outgoing(function, layout, system)?
-  let Some(slots) = frame_layout.place_slots(placement, outgoing_bytes) else { return Err(calls.LayoutError.LargerThanStack) }
+  let outgoing_bytes = block_drafts.measure_outgoing(function, layout, layouts, system)
+  let slots = frame_layout.place_slots(placed.placement(), outgoing_bytes)?
   var values = value_definitions.define_values(function, slots.offsets, own checked_products)
   block_drafts.count_users(mut values, function, schedule)
   values.flag_sources = flags.select_flag_sources(values, function, flow.shared_targets, mut schedule)
   var supply = machine.RegisterSupply(
-    classes: defined_values.map(fn(value) {
-      match value {
-        Computed(operation) => calls.class_of(operation.result())
-        Parameter(Scalar(type)) | Output(Scalar(type)) => calls.class_of(type)
-        Parameter(Contents(_)) | Output(Contents(_)) => registers.RegisterClass.General
-      }
+    classes: List.generate(defined_values.length(), fn(index) {
+      calls.class_of(lowered_forms.type_of(defined_values, ssa.ValueId(index)))
     }),
     rematerializable: [:],
     demanded: [],
@@ -316,6 +296,7 @@ fn select_program_with_clobbers(
   var blocks: List[machine.MachineBlock] = List.with_capacity(flow.blocks.length())
   for distance in 0..flow.blocks.length()
     invariant schedule.length() == source_blocks.length() && blocks.length() == distance
+    invariant value_definitions.are_scheduled_below(schedule, count: values.count())
   {
     let (source, is_added, exit: lowered_exit, region) = flow.blocks[flow.blocks.length() - 1 - distance]
     let index = source.index
@@ -324,8 +305,8 @@ fn select_program_with_clobbers(
     let tail_free: Option[tail_frees.TailFree] = if is_added {
       None
     } else {
-      tail_frees.find_tail_free(source_blocks, described, block, is_slot_address: fn(address) {
-        values.definition(address) is Some(StackAddress(_))
+      tail_frees.find_tail_free(source_blocks, described, block, defined_values.length(), is_slot_address: fn(address) {
+        values.definition(address) is StackAddress(_)
       })
     }
     var ending: List[machine.Instruction] = []
@@ -343,10 +324,11 @@ fn select_program_with_clobbers(
         system,
         header,
         layout,
+        layouts,
         block,
         lowered_exit,
         callee_clobbers,
-      )?
+      )
     }
     var pieces = [stack_frame.locate(own ending, origins: [])]
     var parameters: List[registers.VirtualRegister] = []
@@ -356,22 +338,19 @@ fn select_program_with_clobbers(
         mut supply,
         mut pieces,
         header,
+        layouts,
         block.steps,
         skip_step: tail_free.map(fn(freeing) { freeing.step_index }),
         mut schedule[index],
         system,
         features,
         callee_clobbers,
-      )?
+      )
       if index == 0 {
-        let entry = call_selection.select_parameters(values, mut supply, system, described, layout, block.parameters)?
+        let entry = call_selection.select_parameters(values, mut supply, system, described, layout, block.parameters)
         mut pieces.push(stack_frame.locate(own entry, origins: []))
       } else {
-        for parameter in block.parameters {
-          if values.scalar(parameter) is Some(_) {
-            mut parameters.push(registers.VirtualRegister(parameter.index))
-          }
-        }
+        parameters = block.parameters.map(fn(parameter) { registers.VirtualRegister(parameter.index) })
       }
     }
     mut blocks.push(machine.MachineBlock(own parameters, code: block_drafts.join_reversed(own pieces), own exit, region))
@@ -390,14 +369,11 @@ fn select_program_with_clobbers(
 }
 
 fn select_program(
-  function: function_lowering.LoweredFunction,
-  placement: stack_slots.Placement,
+  placed: placed_functions.PlacedFunction,
   system: platform.Os,
   features: machine.Features,
-) -> Result[machine.Program, calls.LayoutError]
-  requires placement.offsets.length() == function.header().slots.length()
-{
-  select_program_with_clobbers(function, placement, system, features, callee_clobbers: [:])
+) -> Result[machine.Program, frame_size.FrameTooLarge] {
+  select_program_with_clobbers(placed, system, features, callee_clobbers: [:])
 }
 
 fn select_step(
@@ -407,19 +383,21 @@ fn select_step(
   system: platform.Os,
   features: machine.Features,
   header: ssa.Header,
+  layouts: calls.CallLayouts,
   step: lowered_forms.LoweredStep,
   callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> Result[Unit, calls.LayoutError]
-  requires lowered_forms.lowered_step_is_declared(header, step)
+)
+  requires lowered_forms.lowered_step_is_declared(header, step) && layouts.describe(header)
+  requires lowered_forms.lowered_step_refers_below(step, count: values.count())
 {
   match step {
-    Perform(performed) =>
-      memory_selection.select_effect(values, mut supply, mut code, system, features, header, performed, callee_clobbers)
     Compute(output, operation) => {
       if supply.demanded.contains(output) {
-        select_operation(values, mut supply, mut code, destination: demands.value_register(values, output), operation)
+        select_operation(values, mut supply, mut code, output: values.root(output), operation)
       }
-      Ok(Unit)
     }
+    _ => memory_selection.select_effect(
+      values, mut supply, mut code, system, features, header, layouts, step, callee_clobbers,
+    )
   }
 }

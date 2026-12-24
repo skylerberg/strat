@@ -1,12 +1,14 @@
 use backend.meaning
 use backend.object
 use backend.registers
+use backend.selection.calls
 use backend.selection.control_flow
 use backend.selection.tail_frees
 use backend.ssa
+use backend.ssa.frame_size
 use backend.ssa.function_lowering
 use backend.ssa.lowered_forms
-use backend.stack_slots
+use backend.stack_slots.placed_functions
 use backend.symbol
 use backend.x86_64.address_plans
 use backend.x86_64.assembly
@@ -35,20 +37,27 @@ fn select_steps(
   definitions: value_definitions.Definitions,
   uses: mut demands.Uses,
   code: mut block_drafts.SelectedCode,
+  layouts: calls.CallLayouts,
   level: x86_64_level.Level,
   index: UInt64,
   block: lowered_forms.LoweredBlock,
   skip_step: Option[UInt64],
   callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> Option[Unit]
-  requires lowered_forms.lowered_block_is_declared(definitions.header, block)
+)
+  requires index < uses.block_count && layouts.describe(definitions.header)
+  requires forall i in 0..block.steps.length() =>
+    lowered_forms.lowered_step_is_declared(definitions.header, block.steps[i])
+      && lowered_forms.lowered_step_refers_below(block.steps[i], count: definitions.values.length())
+  requires uses.fits(definitions)
+  ensures uses.fits(definitions)
 {
   var position: UInt64 = 0
   while position < block.steps.length()
+    invariant uses.fits(definitions)
     decreases block.steps.length() - position
   {
     let step = block.steps[position]
-    if step is Perform(Load(..)) || skip_step == Some(position) {
+    if step is Load(..) || skip_step == Some(position) {
       position += 1
       continue
     }
@@ -56,18 +65,17 @@ fn select_steps(
     var selected = demands.SelectedSteps.start(point)
     let consumed = memory_selection.select_zero_store_run(
       definitions, mut uses, mut selected, block.steps, start: position,
-    )?
+    )
     if consumed > 0 {
-      mut code.set_steps(point, own selected.steps)
+      mut code.add_steps(point, own selected.steps)
       position += consumed
       continue
     }
-    select_step(definitions, mut uses, mut selected, level, step, callee_clobbers)?
+    select_step(definitions, mut uses, mut selected, layouts, level, step, callee_clobbers)
     mut selected.locate_calls(step.trace(definitions.header))
-    mut code.set_steps(point, own selected.steps)
+    mut code.add_steps(point, own selected.steps)
     position += 1
   }
-  Some(Unit)
 }
 
 fn select_demanded_value(
@@ -77,15 +85,18 @@ fn select_demanded_value(
   level: x86_64_level.Level,
   homes: List[UInt64],
   value: ssa.ValueId,
-) -> Option[Unit] {
-  if definitions.values.get(value.index) is Some(Computed(operation))
+)
+  requires uses.fits(definitions) && homes.length() == definitions.values.length()
+  requires definitions.knows(value)
+  ensures uses.fits(definitions)
+{
+  if definitions.values[value.index] is Computed(operation)
     && joined_values.find_selection_point(definitions, uses, homes, value) is Some(point)
   {
     var selected = demands.SelectedSteps.start(point)
-    select_value(definitions, mut uses, mut selected, level, value, operation)?
+    select_value(definitions, mut uses, mut selected, level, value, operation)
     mut code.add_value(point, own selected.steps)
   }
-  Some(Unit)
 }
 
 fn select_carry_chain(
@@ -95,24 +106,30 @@ fn select_carry_chain(
   level: x86_64_level.Level,
   homes: List[UInt64],
   chain: carry_chains.CarryChain,
-) -> Option[Unit] {
+)
+  requires uses.fits(definitions) && homes.length() == definitions.values.length()
+  requires forall value: ssa.ValueId in chain => definitions.knows(value)
+  ensures uses.fits(definitions)
+{
   var additions = copy chain.additions
   while !additions.is_empty()
+    invariant uses.fits(definitions)
+    invariant forall value: ssa.ValueId in additions => definitions.knows(value)
     decreases additions.length()
   {
     if joined_values.place_carry_chain(definitions, uses, homes, chain.low_sum, additions) is Some((point, defines_low_sum)) {
       var selected = demands.SelectedSteps.start(point)
-      carry_chains.add_carry_chain(definitions, mut uses, mut selected, chain, additions, defines_low_sum)?
+      carry_chains.add_carry_chain(definitions, mut uses, mut selected, chain, additions, defines_low_sum)
       mut code.add_value(point, own selected.steps)
-      return if defines_low_sum {
-        Some(Unit)
-      } else {
-        select_demanded_value(definitions, mut uses, mut code, level, homes, chain.low_sum)
-      }
+      if !defines_low_sum { select_demanded_value(definitions, mut uses, mut code, level, homes, chain.low_sum) }
+      return
     }
     if mut additions.try_pop() is Some(separate) {
-      for value in separate.joined_values() {
-        select_demanded_value(definitions, mut uses, mut code, level, homes, value)?
+      let joined = separate.joined_values(definitions.values.length())
+        for index in 0..joined.length()
+        invariant uses.fits(definitions)
+      {
+        select_demanded_value(definitions, mut uses, mut code, level, homes, joined[index])
       }
     }
   }
@@ -125,32 +142,42 @@ fn select_values(
   code: mut block_drafts.SelectedCode,
   level: x86_64_level.Level,
   homes: List[UInt64],
-) -> Option[Unit] {
+)
+  requires uses.fits(definitions) && homes.length() == definitions.values.length()
+  ensures uses.fits(definitions)
+{
   let checked_branches = joined_values.find_checked_branches(definitions, uses)
   uses.is_selecting_values = true
   var ordered = joined_values.order_selection(definitions)
   mut ordered.reverse()
-  for entry in ordered {
-    for value in entry.joined_values() {
-      if checked_branches.get(value) is Some((condition, ..)) {
-        let _ = joined_values.select_overflow_branches(
-          definitions, mut uses, mut code, homes, condition, computed: None,
-        )?
+  for position in 0..ordered.length()
+    invariant uses.fits(definitions)
+    invariant forall value: ssa.ValueId in ordered => definitions.knows(value)
+  {
+    let entry = ordered[position]
+    let joined = entry.joined_values(definitions.values.length())
+    for index in 0..joined.length()
+      invariant uses.fits(definitions)
+    {
+      if checked_branches.get(joined[index]) is Some((branches, ..)) {
+        let _ = joined_values.select_overflow_branches(definitions, mut uses, mut code, homes, branches, computed: None)
       }
     }
     match entry {
       Single(value) => {
-        if checked_branches.get(value) is Some((condition, computed))
-          && joined_values.select_overflow_branches(definitions, mut uses, mut code, homes, condition, computed)?
+        if checked_branches.get(value) is Some((branches, defines_result))
+          && joined_values.select_overflow_branches(
+            definitions, mut uses, mut code, homes, branches, computed: if defines_result { Some(value) } else { None },
+          )
         {
           continue
         }
-        select_demanded_value(definitions, mut uses, mut code, level, homes, value)?
+        select_demanded_value(definitions, mut uses, mut code, level, homes, value)
       }
       Product(pair) => match joined_values.find_product_point(definitions, uses, homes, pair) {
         Some(point) => {
-          let low_output = mut uses.register_of(definitions, pair.low)?
-          let high_output = mut uses.register_of(definitions, pair.high)?
+          let low_output = mut uses.register_of(definitions, pair.low)
+          let high_output = mut uses.register_of(definitions, pair.high)
           var selected = demands.SelectedSteps.start(point)
           joined_values.select_wide_product(
             definitions,
@@ -163,17 +190,18 @@ fn select_values(
             pair.right,
             low_output,
             high_output,
-          )?
+          )
           mut code.add_value(point, own selected.steps)
         }
-        None => for value in entry.joined_values() {
-          select_demanded_value(definitions, mut uses, mut code, level, homes, value)?
+        None => for index in 0..joined.length()
+          invariant uses.fits(definitions)
+        {
+          select_demanded_value(definitions, mut uses, mut code, level, homes, joined[index])
         }
       }
-      Carrying(chain) => select_carry_chain(definitions, mut uses, mut code, level, homes, chain)?
+      Carrying(chain) => select_carry_chain(definitions, mut uses, mut code, level, homes, chain)
     }
   }
-  Some(Unit)
 }
 
 let fewest_table_cases: UInt64 = 5
@@ -182,73 +210,79 @@ fn select_with_clobbers(
   function: view function_lowering.LoweredFunction,
   level: x86_64_level.Level,
   callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> Option[stack_frame.Selection] {
+) -> Result[stack_frame.Selection, frame_size.FrameTooLarge]
+  uses Panic
+{
   let blocks = function.blocks()
   let described = function.header().function.signature
   let definitions = value_definitions.define(function)
   let homes = function.find_homes()
   let flow = control_flow.lower(function, fewest_table_cases)
   let convention = conventions.convention_of(described)
-  let Ok(layout) = convention.lay_out(described, described.parameters().length(), described.results().length()) else {
-    return None
-  }
-  var uses = demands.Uses.over(function.values().length())
-  var code = block_drafts.SelectedCode.over(blocks)
+  let layout = convention.lay_out(described)?
+  let layouts = calls.lay_out_calls(function.header(), convention_of: fn(called) { copy conventions.convention_of(called) })?
+  var uses = demands.Uses.over(definitions)
+  var code = block_drafts.SelectedCode.empty()
   var positions: Map[control_flow.Position, registers.VirtualRegister] = [:]
   var endings: List[exit_selection.Ending] = List.with_capacity(flow.blocks.length())
-  for index, block in blocks.enumerate() {
-    memory_selection.select_loads(definitions, mut uses, mut code, index, block)?
+  for index in 0..blocks.length()
+    invariant uses.fits(definitions)
+  {
+    memory_selection.select_loads(definitions, mut uses, mut code, index, blocks[index])
   }
-  for (source, is_added, exit, ..) in flow.blocks {
+  for position in 0..flow.blocks.length()
+    invariant uses.fits(definitions) && endings.length() == position
+  {
+    let (source, is_added, exit, ..) = flow.blocks[position]
     let index = source.index
-    let block = blocks.get(index)?
+    let block = blocks[index]
     let point = demands.Point(block: source, position: demands.Position.AtTerminator)
     let tail_free: Option[tail_frees.TailFree] = if is_added {
       None
     } else {
-      tail_frees.find_tail_free(blocks, described, block, is_slot_address: fn(address) {
+      tail_frees.find_tail_free(blocks, described, block, definitions.values.length(), is_slot_address: fn(address) {
         definitions.operation(address) is Some(SlotAddress(_))
       })
     }
     if !is_added {
       let skip_step = tail_free.map(fn(freeing) { freeing.step_index })
-      select_steps(definitions, mut uses, mut code, level, index, block, skip_step, callee_clobbers)?
+      select_steps(definitions, mut uses, mut code, layouts, level, index, block, skip_step, callee_clobbers)
     }
     let ending = match tail_free {
       Some(freeing) => {
         var selected = demands.SelectedSteps.start(point)
-        let freed = demands.use_value(definitions, mut uses, mut selected, freeing.address)?
-        let count = demands.use_value(definitions, mut uses, mut selected, freeing.bytes)?
-        call_selection.select_tail_free(mut uses, mut selected, address: freed, bytes: count, callee_clobbers)?
+        let freed = demands.use_value(definitions, mut uses, mut selected, freeing.address)
+        let count = demands.use_value(definitions, mut uses, mut selected, freeing.bytes)
+        call_selection.select_tail_free(mut uses, mut selected, address: freed, bytes: count, callee_clobbers)
         exit_selection.Ending(steps: own selected.steps, exit: machine.Exit.Stop)
       }
       None => exit_selection.select_exit(
-        definitions, mut uses, mut positions, layout, block, exit, point, callee_clobbers,
-      )?
+        definitions, mut uses, mut positions, layout, block, exit, layouts, point, callee_clobbers,
+      )
     }
     mut endings.push(own ending)
   }
-  select_values(definitions, mut uses, mut code, level, homes)?
-  let received = call_selection.receive_parameters(definitions, mut uses, layout, blocks[0].parameters)?
+  select_values(definitions, mut uses, mut code, level, homes)
+  let received = call_selection.receive_parameters(definitions, mut uses, layout, blocks[0].parameters)
   let drafts = block_drafts.arrange_blocks(
     definitions, mut uses, own code, blocks, flow, own received, own endings,
-  )?
+  )
   var code_blocks: List[machine.CodeBlock] = []
   var operands: List[registers.Block] = []
-  var constants = block_drafts.Constants.none(uses.classes.length())
+  var constants = block_drafts.Constants.none(uses.supply.classes.length())
   for (code: block, operands: described, constants: defined, ..) in own drafts
     invariant code_blocks.length() == operands.length()
   {
     for constant in own defined {
-      mut constants.define(own constant, block: operands.length())?
+      mut constants.define(own constant, block: operands.length())
     }
     mut code_blocks.push(own block)
     mut operands.push(own described)
   }
-  Some(
+  Ok(
     stack_frame.Selection(
       problem: stack_frame.describe_problem(
-        own uses.classes,
+        own uses.supply.classes,
         constants: own constants.homes,
         own operands,
         callee_saved: convention.saved_registers(layout),
@@ -264,12 +298,15 @@ fn select_with_clobbers(
 
 fn select(
   function: view function_lowering.LoweredFunction, level: x86_64_level.Level,
-) -> Option[stack_frame.Selection] {
+) -> Result[stack_frame.Selection, frame_size.FrameTooLarge]
+  uses Panic
+{
   select_with_clobbers(function, level, callee_clobbers: [:])
 }
 
 fn is_computed_at_uses(definitions: value_definitions.Definitions, operation: ssa.Operation) -> Bool
   requires value_definitions.names_referent(definitions.header, operation)
+  requires ssa.operation_refers_below(operation, count: definitions.values.length())
 {
   demands.constant_of(definitions, operation) is Some(constant) && !(constant is Integer(_))
 }
@@ -278,20 +315,23 @@ fn select_step(
   definitions: value_definitions.Definitions,
   uses: mut demands.Uses,
   selected: mut demands.SelectedSteps,
+  layouts: calls.CallLayouts,
   level: x86_64_level.Level,
   step: lowered_forms.LoweredStep,
   callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> Option[Unit]
-  requires lowered_forms.lowered_step_is_declared(definitions.header, step)
+)
+  requires lowered_forms.lowered_step_is_declared(definitions.header, step) && layouts.describe(definitions.header)
+  requires lowered_forms.lowered_step_refers_below(step, count: definitions.values.length())
+  requires demands.is_selecting(definitions, uses, selected)
+  ensures demands.is_selecting(definitions, uses, selected)
 {
   match step {
-    Perform(performed) => memory_selection.select_effect(
-      definitions, mut uses, mut selected, performed, callee_clobbers,
-    )
-    Compute(output, ..) if definitions.usage(output) is Unused => Some(Unit)
-    Compute(operation, ..) if is_computed_at_uses(definitions, operation) => Some(Unit)
-    Compute(output, operation) =>
-      select_value(definitions, mut uses, mut selected, level, value: output, operation)
+    Compute(output, operation) => {
+      if !(definitions.usage(output) is Unused) && !is_computed_at_uses(definitions, operation) {
+        select_value(definitions, mut uses, mut selected, level, value: output, operation)
+      }
+    }
+    _ => memory_selection.select_effect(definitions, mut uses, mut selected, layouts, step, callee_clobbers)
   }
 }
 
@@ -302,13 +342,17 @@ fn select_value(
   level: x86_64_level.Level,
   value: ssa.ValueId,
   operation: ssa.Operation,
-) -> Option[Unit]
+)
   requires value_definitions.names_referent(definitions.header, operation)
+  requires demands.is_selecting(definitions, uses, selected)
+  requires definitions.knows(value) && !(operation is Constant(type: Vector(..), ..))
+  requires ssa.operation_refers_below(operation, count: definitions.values.length())
+  ensures demands.is_selecting(definitions, uses, selected)
 {
-  let output = mut uses.register_of(definitions, value)?
+  let output = mut uses.register_of(definitions, value)
   if demands.constant_of(definitions, operation) is Some(constant) {
     mut selected.add(instructions.load_constant(constant, target: output))
-    return Some(Unit)
+    return
   }
   match operation {
     Constant(type: Float32, bits) =>
@@ -325,19 +369,19 @@ fn select_value(
       address_plans.add_constant(mut uses, mut selected, start, addend: offset, output)
     }
     Unary(operator: OnInteger(operator, width), value: operand) =>
-      bit_selection.select_integer(definitions, mut uses, mut selected, level, operator, width, operand, output)?
+      bit_selection.select_integer(definitions, mut uses, mut selected, level, operator, width, operand, output)
     Unary(operator: OnFloat(operator, precision), value: operand) =>
       float_selection.select_float(
         definitions, mut uses, mut selected, level, operator, precision, operand, output,
-      )?
+      )
     Binary(operator: OnIntegers(operator, width), left, right) =>
       integer_selection.select_integers(
         definitions, mut uses, mut selected, level, operator, width, left, right, output,
-      )?
+      )
     Binary(operator: OnFloats(operator, precision), left, right) =>
       float_selection.select_floats(
         definitions, mut uses, mut selected, level, operator, precision, left, right, output,
-      )?
+      )
     FusedMultiplyAdd(precision, first, second, addend) => float_selection.select_fused_multiply_add(
       definitions,
       mut uses,
@@ -348,71 +392,63 @@ fn select_value(
       second,
       addend,
       output,
-    )?
+    )
     Compare(comparison, left, right) => {
-      let check = comparison_selection.check_comparison(definitions, mut uses, mut selected, comparison, left, right)?
+      let check = comparison_selection.check_comparison(definitions, mut uses, mut selected, comparison, left, right)
       mut selected.add(instructions.set_if(check: own check.check, test: check.test, target: output))
     }
     Convert(conversion, value: operand) =>
-      float_selection.select_conversion(definitions, mut uses, mut selected, conversion, operand, output)?
+      float_selection.select_conversion(definitions, mut uses, mut selected, conversion, operand, output)
     Select(type, condition, yes, no) =>
-      comparison_selection.select_choice(definitions, mut uses, mut selected, type, condition, yes, no, output)?
+      comparison_selection.select_choice(definitions, mut uses, mut selected, type, condition, yes, no, output)
     ElementAddress(base, index, stride, offset) =>
       address_plans.select_element_address(
         definitions, mut uses, mut selected, address: value, base, index, stride, offset, output,
-      )?
+      )
     VectorConstant(bits, ..) => vector_selection.select_vector_constant(mut uses, mut selected, bits, output)
     VectorUnary(operator, lane, value: operand, ..) =>
-      vector_selection.select_vector_unary(definitions, mut uses, mut selected, operator, lane, operand, output)?
+      vector_selection.select_vector_unary(definitions, mut uses, mut selected, operator, lane, operand, output)
     VectorBinary(operator, lane, left, right, ..) =>
-      vector_selection.select_vector_binary(definitions, mut uses, mut selected, operator, lane, left, right, output)?
-    Constant(type: Integer(_) | Pointer | Vector(..), ..) | SlotAddress(_) => return None
+      vector_selection.select_vector_binary(definitions, mut uses, mut selected, operator, lane, left, right, output)
+    Constant(type: Integer(_) | Pointer | Vector(..), ..) | SlotAddress(_) => unreachable
   }
-  Some(Unit)
 }
 
 public fn generate_with_clobbers(
-  function: function_lowering.LoweredFunction,
-  placement: Option[stack_slots.Placement],
+  placed: placed_functions.PlacedFunction,
   name: String,
   level: x86_64_level.Level,
   callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> object.Generated
+) -> Result[object.Generated, frame_size.FrameTooLarge]
   uses Panic
-  requires placement is Some(slots) ==> slots.offsets.length() == function.header().slots.length()
 {
-  let selected = select_with_clobbers(function, level, callee_clobbers)
-  let Some(selection) = own selected else {
-    Panic.crash("instruction selection for x86-64 has no code for ${name}")
-  }
+  let selection = select_with_clobbers(placed.function(), level, callee_clobbers)?
   let allocation = match registers.allocate(selection.problem) {
     Ok(allocation) => own allocation
     Err(refusal) => Panic.crash("${name} has no register allocation: ${refusal.describe()}")
   }
+  let proposal = allocation.accepted()
+  let frame = stack_frame.arrange_frame(selection, placed.placement(), proposal)?
   let assembled = assembly.assemble(
-    function.symbol(),
+    placed.function().symbol(),
     name,
     selection,
-    placement,
-    allocation.accepted(),
+    frame,
+    proposal,
     options: encoding.Options(use_vex: level.has_three_operand_floats(), has_fixed_addresses: true),
   )
   let Some(generated) = own assembled else {
     Panic.crash("the emission of x86-64 code has no encoding for ${name}")
   }
-  generated
+  Ok(own generated)
 }
 
 public fn generate(
-  function: function_lowering.LoweredFunction,
-  placement: Option[stack_slots.Placement],
-  name: String,
-  level: x86_64_level.Level,
-) -> object.Fragment
+  placed: placed_functions.PlacedFunction, name: String, level: x86_64_level.Level,
+) -> Result[object.Fragment, frame_size.FrameTooLarge]
   uses Panic
-  requires placement is Some(slots) ==> slots.offsets.length() == function.header().slots.length()
 {
-  generate_with_clobbers(function, placement, name, level, callee_clobbers: [:]).fragment
+  Ok(generate_with_clobbers(placed, name, level, callee_clobbers: [:])?.fragment)
 }
 
 public fn generate_machine_routine(routine: symbol.AssembledRoutine) -> object.Fragment
