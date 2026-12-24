@@ -75,6 +75,32 @@ public fn LoweredFunction.symbol(self) -> symbol.Symbol
   self.header.function.symbol
 }
 
+public fn LoweredFunction.retain_steps(
+  own self, is_retained: fn(List[ssa.Value], lowered_forms.EffectStep) -> Bool,
+) -> LoweredFunction {
+  let (header, values, blocks, flow, heat) = own self
+  let block_count = blocks.length()
+  var retained: List[lowered_forms.LoweredBlock] = List.with_capacity(block_count)
+  for (parameters, steps, terminator) in own blocks
+    invariant retained.length() == visited.length()
+    invariant forall i in 0..retained.length() =>
+      lowered_forms.lowered_block_refers_below(retained[i], value_count: values.length(), block_count)
+        && lowered_forms.lowered_block_is_declared(header, retained[i])
+  {
+    var remaining: List[lowered_forms.LoweredStep] = List.with_capacity(steps.length())
+    for step in own steps
+      invariant forall i in 0..remaining.length() =>
+        lowered_forms.lowered_step_refers_below(remaining[i], count: values.length())
+          && lowered_forms.lowered_step_is_declared(header, remaining[i])
+    {
+      if step is Perform(performed) && !is_retained(values, performed) { continue }
+      mut remaining.push(own step)
+    }
+    mut retained.push(lowered_forms.LoweredBlock(own parameters, steps: own remaining, own terminator))
+  }
+  LoweredFunction(own header, own values, blocks: own retained, own flow, own heat)
+}
+
 type ComputationCursor(computations: List[value_numbers.PlacedComputation], position: UInt64)
 
 fn ComputationCursor.append_at(mut self, steps: mut List[lowered_forms.LoweredStep], point: dominance.Point) {
@@ -217,39 +243,27 @@ public fn LoweredFunction.profile(self) -> view Profile
   self.heat
 }
 
-let maximum_clone_blocks: UInt64 = 4
+let maximum_clones: UInt64 = 4
 
-fn record_cloneable_use(
-  is_eligible: mut List[Bool],
-  use_blocks: mut List[List[UInt64]],
-  is_cloneable: Bool,
-  operand: ssa.ValueId,
-  block_index: UInt64,
-  proof block_count: UInt64,
-)
-  requires is_eligible.length() == use_blocks.length() && block_index < block_count
-  requires forall i in 0..use_blocks.length() =>
-    forall j in 0..use_blocks[i].length() => use_blocks[i][j] < block_count
-  ensures is_eligible.length() == old(is_eligible).length() && use_blocks.length() == old(use_blocks).length()
-  ensures forall i in 0..use_blocks.length() =>
-    forall j in 0..use_blocks[i].length() => use_blocks[i][j] < block_count
+type UseSites(blocks: List[UInt64], is_confined: Bool)
+
+transparent proof fn lie_below(sites: List[UseSites], block_count: UInt64) -> Bool {
+  forall i in 0..sites.length() => forall j in 0..sites[i].blocks.length() => sites[i].blocks[j] < block_count
+}
+
+fn record_use(sites: mut List[UseSites], operand: ssa.ValueId, block: Option[UInt64], proof block_count: UInt64)
+  requires lie_below(sites, block_count)
+  requires block is Some(index) ==> index < block_count
+  ensures sites.length() == old(sites).length() && lie_below(sites, block_count)
 {
-  if operand.index >= is_eligible.length() || !is_eligible[operand.index] {
+  if operand.index >= sites.length() || !sites[operand.index].is_confined {
     return
   }
-  if !is_cloneable {
-    is_eligible[operand.index] = false
-    return
+  match block {
+    Some(index) if sites[operand.index].blocks.contains(index) => {}
+    Some(index) if sites[operand.index].blocks.length() < maximum_clones => mut sites[operand.index].blocks.push(index)
+    _ => sites[operand.index].is_confined = false
   }
-  let recorded = use_blocks[operand.index]
-  if !recorded.is_empty() && recorded[recorded.length() - 1] == block_index {
-    return
-  }
-  if recorded.length() >= maximum_clone_blocks {
-    is_eligible[operand.index] = false
-    return
-  }
-  mut use_blocks[operand.index].push(block_index)
 }
 
 internal fn claimed_operation_operands(operation: lowered_forms.ClaimedOperation) -> List[ssa.ValueId] {
@@ -259,13 +273,89 @@ internal fn claimed_operation_operands(operation: lowered_forms.ClaimedOperation
   }
 }
 
-fn is_only_cold(is_cold: List[Bool], blocks: List[UInt64]) -> Bool {
-  blocks.all(fn(block) { is_cold.get(block) == Some(true) })
+fn Profile.are_cold(self, blocks: List[UInt64]) -> Bool {
+  blocks.all(fn(block) { self.is_cold.get(block) == Some(true) })
+}
+
+fn Profile.find_cold_entries(self, dominators: dominance.Dominators) -> List[Option[UInt64]]
+  requires dominators.block_count() == self.block_count()
+  ensures result.length() == self.block_count()
+  ensures forall i in 0..result.length() => result[i] is Some(entry) ==> entry < result.length()
+{
+  var entries: List[Option[UInt64]] = List.with_capacity(self.block_count())
+  for block in 0..self.block_count()
+    invariant entries.length() == block
+    invariant forall i in 0..block => entries[i] is Some(entry) ==> entry <= i
+  {
+    let parent = dominators.immediate_dominator(ssa.BlockId(block)).index
+    mut entries.push(
+      if !self.is_cold[block] {
+        None
+      } else if parent < block && entries[parent] is Some(entry) {
+        Some(entry)
+      } else {
+        Some(block)
+      },
+    )
+  }
+  own entries
+}
+
+fn find_direct_uses(
+  values: List[ssa.Value],
+  blocks: List[lowered_forms.LoweredBlock],
+  dominators: dominance.Dominators,
+  cold_entries: List[Option[UInt64]],
+  parameter_updates: updates.Updates,
+) -> List[UseSites]
+  requires cold_entries.length() == blocks.length()
+  requires forall i in 0..cold_entries.length() => cold_entries[i] is Some(entry) ==> entry < blocks.length()
+  ensures result.length() == values.length() && lie_below(result, block_count: blocks.length())
+{
+  var sites = values.map(fn(value) { UseSites(blocks: [], is_confined: value is Computed(_)) })
+  for block_index in 0..blocks.length()
+    invariant sites.length() == values.length() && lie_below(sites, block_count: blocks.length())
+  {
+    let block = blocks[block_index]
+    let entry = cold_entries[block_index]
+    for step in block.steps
+      invariant sites.length() == values.length() && lie_below(sites, block_count: blocks.length())
+    {
+      let operands = match step {
+        Perform(performed) => performed.operands()
+        Compute(operation, ..) => claimed_operation_operands(operation)
+      }
+      for operand in operands
+        invariant sites.length() == values.length() && lie_below(sites, block_count: blocks.length())
+      {
+        record_use(mut sites, operand, entry, block_count: blocks.length())
+      }
+    }
+    for operand in block.terminator.operands()
+      invariant sites.length() == values.length() && lie_below(sites, block_count: blocks.length())
+    {
+      record_use(mut sites, operand, entry, block_count: blocks.length())
+    }
+    for edge_position in 0..block.terminator.edge_count()
+      invariant sites.length() == values.length() && lie_below(sites, block_count: blocks.length())
+    {
+      let edge = block.terminator.edge(edge_position)
+      for argument in edge.arguments
+        invariant sites.length() == values.length() && lie_below(sites, block_count: blocks.length())
+      {
+        let replaces_a_move = block.terminator is Jump(_)
+          && parameter_updates.ends_parameter(dominators, value: argument, target: edge.target)
+        let site = if replaces_a_move { Some(entry.unwrap_or(block_index)) } else { entry }
+        record_use(mut sites, argument, site, block_count: blocks.length())
+      }
+    }
+  }
+  own sites
 }
 
 fn is_cloning_worthwhile(
   flow: graph.Graph,
-  is_cold: List[Bool],
+  heat: Profile,
   parameter_updates: updates.Updates,
   readers: updates.Readers,
   value: UInt64,
@@ -282,8 +372,136 @@ fn is_cloning_worthwhile(
   }
   let depths = flow.loop_depths()
   blocks.all(fn(block) { depths.get(block) is Some(depth) && depth <= depths[origin.index] })
-    && (is_only_cold(is_cold, blocks)
+    && (heat.are_cold(blocks)
       || readers.read_parameter_below(parameter_updates, flow.dominators(), value, block: origin))
+}
+
+fn choose_cloned_values(
+  values: List[ssa.Value],
+  blocks: List[lowered_forms.LoweredBlock],
+  flow: graph.Graph,
+  heat: Profile,
+  cold_entries: List[Option[UInt64]],
+) -> List[List[UInt64]]
+  requires blocks.length() == flow.block_count() && cold_entries.length() == blocks.length()
+  requires forall i in 0..cold_entries.length() => cold_entries[i] is Some(entry) ==> entry < blocks.length()
+  ensures result.length() == blocks.length()
+{
+  let parameter_updates = updates.find_updates(values, blocks)
+  var sites = find_direct_uses(values, blocks, flow.dominators(), cold_entries, parameter_updates)
+  let readers = if sites.any(fn(used) { used.is_confined && used.blocks.length() >= 2 && !heat.are_cold(used.blocks) }) {
+    parameter_updates.list_readers(values, blocks, flow.dominators())
+  } else {
+    updates.Readers(ordered: [])
+  }
+  var is_cloned: List[Bool] = List.filled(false, count: values.length())
+  for distance in 0..values.length()
+    invariant is_cloned.length() == values.length() && sites.length() == values.length()
+    invariant lie_below(sites, block_count: blocks.length())
+  {
+    let index = values.length() - 1 - distance
+    let Computed(operation) = values[index] else { continue }
+    let (blocks: used_in, is_confined) = copy sites[index]
+    if is_confined && used_in.is_empty() { continue }
+    is_cloned[index] = is_confined
+      && (is_cheap_cloneable_operation(operation) || (operation.operand_count() > 0 && heat.are_cold(used_in)))
+      && is_cloning_worthwhile(flow, heat, parameter_updates, readers, value: index, blocks: used_in)
+    for operand in operation.operands()
+      invariant sites.length() == values.length() && lie_below(sites, block_count: blocks.length())
+    {
+      if is_cloned[index] || (is_confined && used_in.length() == 1) {
+        for block in used_in
+          invariant sites.length() == values.length() && lie_below(sites, block_count: blocks.length())
+        {
+          record_use(mut sites, operand.value, Some(block), block_count: blocks.length())
+        }
+      } else {
+        record_use(mut sites, operand.value, None, block_count: blocks.length())
+      }
+    }
+  }
+  var cloned_in: List[List[UInt64]] = List.filled([], count: blocks.length())
+  for index in 0..values.length()
+    invariant is_cloned.length() == values.length() && sites.length() == values.length()
+    invariant cloned_in.length() == blocks.length()
+  {
+    let Computed(operation) = values[index] else { continue }
+    let reads_clone = sites[index].is_confined
+      && sites[index].blocks.length() == 1
+      && operation.operands().any(fn(operand) { is_cloned.get(operand.value.index) == Some(true) })
+    if reads_clone { is_cloned[index] = true }
+    if is_cloned[index] {
+      for block in sites[index].blocks
+        invariant cloned_in.length() == blocks.length()
+      {
+        if mut cloned_in.get_mut(block) is Some(cloned) { mut cloned.push(index) }
+      }
+    }
+  }
+  own cloned_in
+}
+
+type ValueReplacement(original: ssa.ValueId, replacement: ssa.ValueId)
+
+transparent proof fn replace_below(replacements: List[List[ValueReplacement]], original_count: UInt64, count: UInt64) -> Bool {
+  forall b in 0..replacements.length() =>
+    forall r in 0..replacements[b].length() =>
+      replacements[b][r].original.index < original_count && replacements[b][r].replacement.index < count
+}
+
+type ClonedValues(values: List[ssa.Value], replacements: List[List[ValueReplacement]])
+
+fn clone_values(header: ssa.Header, initial_values: own List[ssa.Value], cloned_in: List[List[UInt64]]) -> ClonedValues
+  requires ssa.values_are_ordered(initial_values)
+  requires ssa.slot_addresses_name_slots(initial_values, count: header.slots.length())
+  requires ssa.symbol_addresses_name_referents(initial_values, count: header.referents.length())
+  ensures result.values.length() >= old(initial_values).length()
+  ensures ssa.values_are_ordered(result.values)
+  ensures ssa.slot_addresses_name_slots(result.values, count: header.slots.length())
+  ensures ssa.symbol_addresses_name_referents(result.values, count: header.referents.length())
+  ensures result.replacements.length() == cloned_in.length()
+  ensures replace_below(result.replacements, original_count: old(initial_values).length(), count: result.values.length())
+{
+  var values = own initial_values
+  let original_count = values.length()
+  var numbers: List[Option[ssa.ValueId]] = List.generate(original_count, fn(index) { Some(ssa.ValueId(index)) })
+  var replacements: List[List[ValueReplacement]] = List.with_capacity(cloned_in.length())
+  for originals in cloned_in
+    invariant replacements.length() == visited.length()
+    invariant values.length() >= original_count && numbers.length() == original_count
+    invariant ssa.values_are_ordered(values)
+    invariant ssa.slot_addresses_name_slots(values, count: header.slots.length())
+    invariant ssa.symbol_addresses_name_referents(values, count: header.referents.length())
+    invariant forall i in 0..original_count => value_numbers.is_numbered(numbers, ssa.ValueId(i), count: values.length())
+    invariant replace_below(replacements, original_count, count: values.length())
+  {
+    var cloned: List[ValueReplacement] = List.with_capacity(originals.length())
+    for original in originals
+      invariant values.length() >= original_count && numbers.length() == original_count
+      invariant ssa.values_are_ordered(values)
+      invariant ssa.slot_addresses_name_slots(values, count: header.slots.length())
+      invariant ssa.symbol_addresses_name_referents(values, count: header.referents.length())
+      invariant forall i in 0..original_count => value_numbers.is_numbered(numbers, ssa.ValueId(i), count: values.length())
+      invariant forall r in 0..cloned.length() =>
+        cloned[r].original.index < original_count && cloned[r].replacement.index < values.length()
+      invariant replace_below(replacements, original_count, count: values.length())
+    {
+      if original < original_count && copy values[original] is Computed(operation) {
+        let replacement = ssa.ValueId(values.length())
+        mut values.push(ssa.Value.Computed(value_numbers.renumber_operation(numbers, operation, count: values.length())))
+        numbers[original] = Some(replacement)
+        mut cloned.push(ValueReplacement(original: ssa.ValueId(original), replacement))
+      }
+    }
+    for entry in cloned
+      invariant numbers.length() == original_count
+      invariant forall i in 0..original_count => value_numbers.is_numbered(numbers, ssa.ValueId(i), count: values.length())
+    {
+      numbers[entry.original.index] = Some(entry.original)
+    }
+    mut replacements.push(own cloned)
+  }
+  ClonedValues(own values, own replacements)
 }
 
 type SunkLowering(values: List[ssa.Value], blocks: List[lowered_forms.LoweredBlock])
@@ -293,9 +511,9 @@ fn clone_shared_operations(
   initial_values: own List[ssa.Value],
   blocks: own List[lowered_forms.LoweredBlock],
   flow: graph.Graph,
-  is_cold: List[Bool],
+  heat: Profile,
 ) -> Result[SunkLowering, ssa.Violation]
-  requires blocks.length() >= 1 && blocks.length() == flow.block_count() && is_cold.length() == blocks.length()
+  requires blocks.length() >= 1 && blocks.length() == flow.block_count() && heat.block_count() == blocks.length()
   requires ssa.values_are_ordered(initial_values)
   requires ssa.slot_addresses_name_slots(initial_values, count: header.slots.length())
   requires ssa.symbol_addresses_name_referents(initial_values, count: header.referents.length())
@@ -309,149 +527,33 @@ fn clone_shared_operations(
       && ssa.symbol_addresses_name_referents(sunk.values, count: header.referents.length())
       && lowered_forms.are_known(header, sunk.blocks, value_count: sunk.values.length(), block_count: sunk.blocks.length())
 {
-  var values = own initial_values
-  let original_count = values.length()
-  let block_count = blocks.length()
-  let parameter_updates = updates.find_updates(values, blocks)
-  var is_eligible: List[Bool] = List.filled(false, count: original_count)
-  for index in 0..original_count
-    invariant is_eligible.length() == original_count
+  let original_count = initial_values.length()
+  let cold_entries = heat.find_cold_entries(flow.dominators())
+  let cloned_in = choose_cloned_values(initial_values, blocks, flow, heat, cold_entries)
+  if cloned_in.all(fn(originals) { originals.is_empty() }) { return Ok(SunkLowering(values: own initial_values, own blocks)) }
+  let (values, replacements) = clone_values(header, own initial_values, cloned_in)
+  var names = List.generate(original_count, fn(index) { ssa.ValueId(index) })
+  var renamed: List[lowered_forms.LoweredBlock] = List.with_capacity(blocks.length())
+  for index in 0..blocks.length()
+    invariant renamed.length() == index && names.length() == original_count
   {
-    if values[index] is Computed(operation) && is_cheap_cloneable_operation(operation) {
-      is_eligible[index] = true
-    }
-  }
-  for index in 0..original_count
-    invariant is_eligible.length() == original_count
-  {
-    if values[index] is Computed(operation) {
-      for operand in operation.operands()
-        invariant is_eligible.length() == original_count
-      {
-        if operand.value.index < original_count {
-          is_eligible[operand.value.index] = false
-        }
-      }
-    }
-  }
-  var use_blocks: List[List[UInt64]] = List.filled([], count: original_count)
-  for block_index in 0..block_count
-    invariant is_eligible.length() == original_count && use_blocks.length() == original_count
-    invariant forall i in 0..original_count =>
-      forall j in 0..use_blocks[i].length() => use_blocks[i][j] < block_count
-  {
-    let block = blocks[block_index]
-    for step in block.steps
-      invariant is_eligible.length() == original_count && use_blocks.length() == original_count
-      invariant forall i in 0..original_count =>
-        forall j in 0..use_blocks[i].length() => use_blocks[i][j] < block_count
+    let replaced = replacements[cold_entries[index].unwrap_or(index)]
+    for entry in replaced
+      invariant names.length() == original_count
     {
-      match step {
-        Perform(performed) => {
-          for operand in performed.operands()
-            invariant is_eligible.length() == original_count && use_blocks.length() == original_count
-            invariant forall i in 0..original_count =>
-              forall j in 0..use_blocks[i].length() => use_blocks[i][j] < block_count
-          {
-            record_cloneable_use(mut is_eligible, mut use_blocks, is_cloneable: is_cold[block_index], operand, block_index, block_count)
-          }
-        }
-        Compute(operation, ..) => {
-          for operand in claimed_operation_operands(operation)
-            invariant is_eligible.length() == original_count && use_blocks.length() == original_count
-            invariant forall i in 0..original_count =>
-              forall j in 0..use_blocks[i].length() => use_blocks[i][j] < block_count
-          {
-            record_cloneable_use(mut is_eligible, mut use_blocks, is_cloneable: is_cold[block_index], operand, block_index, block_count)
-          }
-        }
-      }
+      names[entry.original.index] = entry.replacement
     }
-    for operand in block.terminator.operands()
-      invariant is_eligible.length() == original_count && use_blocks.length() == original_count
-      invariant forall i in 0..original_count =>
-        forall j in 0..use_blocks[i].length() => use_blocks[i][j] < block_count
-    {
-      record_cloneable_use(mut is_eligible, mut use_blocks, is_cloneable: is_cold[block_index], operand, block_index, block_count)
-    }
-    for edge_position in 0..block.terminator.edge_count()
-      invariant is_eligible.length() == original_count && use_blocks.length() == original_count
-      invariant forall i in 0..original_count =>
-        forall j in 0..use_blocks[i].length() => use_blocks[i][j] < block_count
-    {
-      let edge = block.terminator.edge(edge_position)
-      for argument in edge.arguments
-        invariant is_eligible.length() == original_count && use_blocks.length() == original_count
-        invariant forall i in 0..original_count =>
-          forall j in 0..use_blocks[i].length() => use_blocks[i][j] < block_count
-      {
-        let replaces_a_move = block.terminator is Jump(_)
-          && parameter_updates.ends_parameter(flow.dominators(), value: argument, target: edge.target)
-        record_cloneable_use(
-          mut is_eligible,
-          mut use_blocks,
-          is_cloneable: is_cold[block_index] || replaces_a_move,
-          operand: argument,
-          block_index,
-          block_count,
-        )
-      }
-    }
-  }
-  var has_shared_update = false
-  for index, sharing in use_blocks.enumerate() {
-    if is_eligible.get(index) == Some(true) && sharing.length() >= 2 && !is_only_cold(is_cold, sharing) {
-      has_shared_update = true
-    }
-  }
-  let readers = if has_shared_update {
-    parameter_updates.list_readers(values, blocks, flow.dominators())
-  } else {
-    updates.Readers(ordered: [])
-  }
-  var block_replacements: List[ssa.Renaming] = List.filled(ssa.Renaming.empty(), count: block_count)
-  var has_any_clone = false
-  for value_index in 0..original_count
-    invariant values.length() >= original_count && block_replacements.length() == block_count
-    invariant ssa.values_are_ordered(values)
-    invariant ssa.slot_addresses_name_slots(values, count: header.slots.length())
-    invariant ssa.symbol_addresses_name_referents(values, count: header.referents.length())
-  {
-    let targets = use_blocks[value_index]
-    let is_cloned = is_eligible[value_index]
-      && is_cloning_worthwhile(flow, is_cold, parameter_updates, readers, value: value_index, blocks: targets)
-    if !is_cloned { continue }
-    for position in 1..targets.length()
-      invariant values.length() >= original_count && block_replacements.length() == block_count
-      invariant ssa.values_are_ordered(values)
-      invariant ssa.slot_addresses_name_slots(values, count: header.slots.length())
-      invariant ssa.symbol_addresses_name_referents(values, count: header.referents.length())
-    {
-      let clone = ssa.ValueId(values.length())
-      let cloned = copy values[value_index]
-      proof {
-        if cloned is Computed(operation) {
-          assert ssa.operation_refers_below(operation, count: value_index)
-          assert value_index < clone.index
-        }
-      }
-      mut values.push(own cloned)
-      mut block_replacements[targets[position]].insert(ssa.ValueId(value_index), clone)
-      has_any_clone = true
-    }
-  }
-  if !has_any_clone { return Ok(SunkLowering(own values, own blocks)) }
-  var rewritten: List[lowered_forms.LoweredBlock] = List.with_capacity(block_count)
-  for index in 0..block_count
-    invariant rewritten.length() == index
-  {
-    let replacements = block_replacements[index]
-    mut rewritten.push(
-      if replacements.is_empty() { copy blocks[index] } else { blocks[index].rename(fn(value) { replacements.rename(value) }) },
+    mut renamed.push(
+      if replaced.is_empty() { copy blocks[index] } else { blocks[index].rename(fn(value) { names.get(value.index).unwrap_or(value) }) },
     )
+    for entry in replaced
+      invariant names.length() == original_count
+    {
+      names[entry.original.index] = entry.original
+    }
   }
-  lowered_forms.require_known(header, rewritten, value_count: values.length(), block_count)?
-  Ok(SunkLowering(own values, blocks: own rewritten))
+  lowered_forms.require_known(header, renamed, value_count: values.length(), block_count: blocks.length())?
+  Ok(SunkLowering(own values, blocks: own renamed))
 }
 
 fn try_lower(function: own checker.Function) -> Result[LoweredFunction, ssa.Violation]
@@ -465,10 +567,10 @@ fn try_lower(function: own checker.Function) -> Result[LoweredFunction, ssa.Viol
     function.draft.header, own blocks, own function.facts.flow, value_count,
   )?
   let is_cold = cold_code.find_cold_blocks(function.draft.header, laid_out.blocks, laid_out.flow, includes_loops: true)
-  let sunk = clone_shared_operations(
-    function.draft.header, own numbered.values, own laid_out.blocks, laid_out.flow, is_cold,
-  )?
   let heat = Profile.of(laid_out.flow.loops(), own is_cold)
+  let sunk = clone_shared_operations(
+    function.draft.header, own numbered.values, own laid_out.blocks, laid_out.flow, heat,
+  )?
   Ok(LoweredFunction(
     header: own function.draft.header, values: own sunk.values, blocks: own sunk.blocks, flow: own laid_out.flow, own heat,
   ))
