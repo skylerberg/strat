@@ -1,0 +1,202 @@
+use backend.block_layout
+use backend.object
+use backend.registers
+use backend.registers.frames
+use backend.scalar.pieces
+use backend.signature
+use backend.stack_slots
+use backend.symbol
+use backend.x86_64.conventions
+use backend.x86_64.emission
+use backend.x86_64.encoding
+use backend.x86_64.flag_states
+use backend.x86_64.rendering
+use backend.x86_64.stack_frame
+use standard.numbers.integers
+
+fn describe_blocks(
+  selection: stack_frame.Selection,
+  transfers: List[registers.InsertedTransfers],
+  extent: frames.Extent,
+) -> List[block_layout.Block] {
+  var described: List[block_layout.Block] = []
+  for block, operands in selection.blocks.zip(selection.problem.blocks) {
+    let index = described.length()
+    let is_empty = block.exit is Jump(_)
+      && block.steps.is_empty()
+      && extent.at_start.get(index) == Some(None)
+      && extent.at_end.get(index) == Some(None)
+      && registers.find_transfers(transfers, registers.MovePoint(block: index, before_step: 0)) is None
+    let successors = operands.successors.map(fn(successor) { successor.block })
+    mut described.push(block_layout.Block(own successors, frequency: operands.frequency, is_empty))
+  }
+  described
+}
+
+internal fn emit_blocks(
+  selection: stack_frame.Selection,
+  proposal: registers.Proposal,
+  frame: stack_frame.Frame,
+  extent: frames.Extent,
+  options: encoding.Options,
+) -> Option[List[rendering.Piece]] {
+  let transfers = proposal.transfers
+  if proposal.operands.length() != selection.blocks.length() {
+    return None
+  }
+  let described = describe_blocks(selection, transfers, extent)
+  let layout = block_layout.arrange(described, order: List.generate(described.length(), fn(index) { index }))
+  if layout.destinations.length() != selection.blocks.length() || !layout.places_each_block_once() { return None }
+  var pieces: List[rendering.Piece] = []
+  var tables: List[rendering.Piece] = []
+  let first_table = selection.blocks.length()
+  for placed, number in layout.order.enumerate() {
+    let next = copy layout.order.get(placed + 1)
+    let (steps, exit) = selection.blocks.get(number)?
+    let step_count = steps.length()
+    mut pieces.push(rendering.Piece.Label(number))
+    let is_framed = copy extent.is_framed.get(number)?
+    mut pieces.push(rendering.Piece.Straight(stack_frame.cross_boundary(frame, copy extent.at_start.get(number)?)?))
+    let table = integers.checked_add(first_table, number)?
+    let block_locations = proposal.operands.get(number)?
+    var position: UInt64 = 0
+    var zero_flag: Option[flag_states.FlagState] = None
+    for (instruction, origins) in steps {
+      let point = registers.MovePoint(block: number, before_step: position)
+      mut pieces.push(rendering.Piece.Straight(emission.emit_transfers(frame, transfers, selection.constants, point, zero_flag, options)?))
+      zero_flag = emission.update_flag_for_transfers(zero_flag, frame, transfers, selection.constants, point)?
+      let located = stack_frame.locate(frame, is_framed, instruction, block_locations.get(position)?).ok()?
+      position = integers.checked_add(position, 1)?
+      if is_framed && located is Return | TailCall(_) {
+        mut pieces.push(rendering.Piece.Straight(stack_frame.restore_frame(frame)?))
+      }
+      zero_flag = emission.emit_instruction(mut pieces, located, table, zero_flag, options)?
+      if located is LoadTableTarget(targets, ..) {
+        var landings: List[UInt64] = []
+        for target in targets {
+          mut landings.push(layout.destinations.get(target)?)
+        }
+        mut tables.push(rendering.Piece.Label(table))
+        mut tables.push(rendering.Piece.Offsets(base: table, targets: own landings))
+      }
+      if !origins.is_empty() {
+        mut pieces.push(rendering.Piece.ReturnAddress(copy origins))
+      }
+    }
+    let exit_point = registers.MovePoint(block: number, before_step: step_count)
+    let final_transfers = emission.emit_transfers(
+      frame, transfers, selection.constants, exit_point, zero_flag, options,
+    )?
+    if exit is Stop && final_transfers.length() > 0 {
+      return None
+    }
+    mut pieces.push(rendering.Piece.Straight(own final_transfers))
+    zero_flag = emission.update_flag_for_transfers(zero_flag, frame, transfers, selection.constants, exit_point)?
+    let boundary = stack_frame.cross_boundary(frame, copy extent.at_end.get(number)?)?
+    if boundary.length() > 0 { zero_flag = None }
+    mut pieces.push(rendering.Piece.Straight(own boundary))
+    match exit {
+      Stop => {}
+      Jump(target) => {
+        let destination = layout.destinations.get(target)?
+        if next != Some(destination) {
+          mut pieces.push(rendering.Piece.Jump(jump: encoding.Jump.Always, target: destination))
+        }
+      }
+      Branch(check, test, yes, no) => {
+        let located = stack_frame.locate_check(frame, is_framed, check, block_locations.get(step_count)?).ok()?
+        let effective_test = match flag_states.reuse_flag_test(zero_flag, located, test) {
+          Some(reused) => reused
+          None => {
+            var code = encoding.Code.empty_with(options)
+            emission.emit_check(mut code, located)?
+            mut pieces.push(rendering.Piece.Straight(own code))
+            test
+          }
+        }
+        rendering.emit_branch(
+          mut pieces, effective_test, yes: layout.destinations.get(yes)?, no: layout.destinations.get(no)?, next,
+        )
+      }
+      BranchOrder(check, equal, below, above) => {
+        let located = stack_frame.locate_check(frame, is_framed, check, block_locations.get(step_count)?).ok()?
+        if !(zero_flag is Some(Compared(saved)) && flag_states.flag_check_of(located) == Some(saved)) {
+          var code = encoding.Code.empty_with(options)
+          emission.emit_check(mut code, located)?
+          mut pieces.push(rendering.Piece.Straight(own code))
+        }
+        rendering.emit_branch_order(
+          mut pieces,
+          equal: layout.destinations.get(equal)?,
+          below: layout.destinations.get(below)?,
+          above: layout.destinations.get(above)?,
+          next,
+        )
+      }
+      JumpThroughTable => {
+        let address = block_locations.get(step_count)?.registers.first()?
+        var code = encoding.Code.empty()
+        mut code.jump_indirect(stack_frame.register_from(address))
+        mut pieces.push(rendering.Piece.Straight(own code))
+      }
+    }
+  }
+  mut pieces.append(own tables)
+  Some(own pieces)
+}
+
+internal fn assemble(
+  item: symbol.Symbol,
+  name: String,
+  described: signature.Signature,
+  selection: stack_frame.Selection,
+  placement: Option[stack_slots.Placement],
+  proposal: registers.Proposal,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+  options: encoding.Options,
+) -> Option[object.Generated] {
+  let arranged: Result[stack_frame.Frame, stack_frame.FrameError] = match placement {
+    Some(slots) => stack_frame.arrange_frame(selection, slots, proposal)
+    None => Err(stack_frame.FrameError.LargerThanStack)
+  }
+  let (pieces, clobbers) = match own arranged {
+    Ok(frame) => {
+      let clobbers = compute_clobbers(selection, proposal, frame, described, callee_clobbers)
+      let extent = stack_frame.find_extent(selection, proposal, frame)?
+      (emit_blocks(selection, proposal, frame, extent, options)?, clobbers)
+    }
+    Err(LargerThanStack) => (stack_frame.exhaust_stack(), conventions.full_native_clobber_mask())
+  }
+  Some(object.Generated(fragment: rendering.finish_fragment(item, name, rendering.render(pieces)?), clobbers))
+}
+
+internal fn compute_clobbers(
+  selection: stack_frame.Selection,
+  proposal: registers.Proposal,
+  frame: stack_frame.Frame,
+  described: signature.Signature,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> UInt64 {
+  let clobbers_of = fn(callee: symbol.Symbol) {
+    match callee_clobbers.get(callee) {
+      Some(mask) => mask
+      None => conventions.full_native_clobber_mask()
+    }
+  }
+  var called: UInt64 = 0
+  var tail_called: UInt64 = 0
+  for block in selection.blocks {
+    for step in block.steps {
+      match step.instruction {
+        Call(Function(callee)) => called = called | clobbers_of(callee)
+        Call(_) => called = called | conventions.full_native_clobber_mask()
+        TailCall(Function(callee)) => tail_called = tail_called | clobbers_of(callee)
+        TailCall(_) => tail_called = tail_called | conventions.full_native_clobber_mask()
+        _ => {}
+      }
+    }
+  }
+  let written = registers.list_occupied(selection.problem, proposal) | registers.mask_of(conventions.scratch_register)
+  let returned = registers.mask_of_registers(conventions.list_result_registers(described))
+  ((written | called) & ~registers.mask_of_registers(frame.saved)) | tail_called | returned
+}

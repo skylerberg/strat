@@ -677,7 +677,7 @@ fn SlotCells.partition_boundary_copy(self, boundary: BoundaryCopy) -> Option[Lis
 
 fn list_named_contents(step: ssa.Step) -> List[ssa.ValueId] {
   match step {
-    Refine(..) | Absent(_) | Discard(_) => []
+    Refine(..) | Absent(_) | Discard(_) | Dead(..) => []
     Load(contents, ..)
     | Store(contents: (input: contents, ..), ..)
     | Allocate(contents, ..) => [contents]
@@ -702,7 +702,7 @@ fn list_addresses(step: ssa.Step) -> List[ssa.ValueId] {
     | AtomicUpdate(address, ..)
     | AtomicCompareExchange(address, ..) => [address]
     Copy(target, source, ..) => [target, source]
-    Refine(..) | Adopt(..) | Absent(_) | Discard(_) | Call(..) => []
+    Refine(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) | Call(..) => []
   }
 }
 
@@ -925,6 +925,7 @@ type Predecessor =
       source_contents: ssa.ValueId,
     )
   | Moved(input: ssa.ValueId)
+  | Ended(slot: addresses.Address, bytes: UInt64, input: ssa.ValueId)
 
 type CopyOrigin(source: addresses.Address, base: ssa.ValueId, offset: UInt64, source_contents: ssa.ValueId)
 
@@ -947,36 +948,52 @@ fn CopyOrigin.address_value(self, numbering: mut ssa.Numbering) -> ssa.ValueId {
   )
 }
 
+fn locate_slot(slot: ssa.SlotId, contents: ssa.Write) -> addresses.Address {
+  addresses.Address(root: contents.output, origin: addresses.RootOrigin.Slot(slot), indices: [], offset: 0)
+}
+
+fn count_slot_bytes(header: ssa.Header, slot: ssa.SlotId) -> UInt64 {
+  match header.slots.get(slot.index) {
+    Some(described) => described.bytes
+    None => 0
+  }
+}
+
+fn describe_ended(header: ssa.Header, slot: ssa.SlotId, contents: ssa.Write) -> Predecessor {
+  Predecessor.Ended(slot: locate_slot(slot, contents), bytes: count_slot_bytes(header, slot), input: contents.input)
+}
+
 fn find_copy_origin(
   predecessors: Map[ssa.ValueId, Predecessor],
   address: addresses.Address,
   bytes: UInt64,
   contents: ssa.ValueId,
-) -> Option[CopyOrigin]
-  decreases contents.index
-{
-  match predecessors.get(contents) {
-    Some(Copied(target, source, source_value, bytes: copied_bytes, input, source_contents)) => {
-      let relation = address.relate(bytes, target, copied_bytes)
-      if relation is Within(offset) {
-        return Some(CopyOrigin(source: source.displaced(offset), base: source_value, offset, source_contents))
+) -> Option[CopyOrigin] {
+  var position = contents
+  while true
+    decreases position.index
+  {
+    let earlier = match predecessors.get(position)? {
+      Copied(target, source, source_value, bytes: copied_bytes, input, source_contents) => {
+        let relation = address.relate(bytes, target, copied_bytes)
+        if relation is Within(offset) {
+          return Some(CopyOrigin(source: source.displaced(offset), base: source_value, offset, source_contents))
+        }
+        if !(relation is Disjoint) { return None }
+        input
       }
-      if input.index < contents.index && relation is Disjoint {
-        return find_copy_origin(predecessors, address, bytes, contents: input)
+      Stored(access, input, ..) => {
+        if !(address.relate(bytes, access.address, access.largest_size()) is Disjoint) { return None }
+        input
       }
-      None
+      Ended(slot, bytes: slot_bytes, input) => {
+        if !(address.relate(bytes, slot, slot_bytes) is Disjoint) { return None }
+        input
+      }
+      Moved(input) => input
     }
-    Some(Stored(access, input, ..)) => {
-      if input.index < contents.index
-        && address.relate(bytes, access.address, access.largest_size()) is Disjoint
-      {
-        return find_copy_origin(predecessors, address, bytes, contents: input)
-      }
-      None
-    }
-    Some(Moved(input)) if input.index < contents.index =>
-      find_copy_origin(predecessors, address, bytes, contents: input)
-    _ => None
+    if earlier.index >= position.index { return None }
+    position = earlier
   }
 }
 
@@ -1074,6 +1091,25 @@ fn bitcast_conversion(source: scalar.Scalar, target: scalar.Scalar) -> Option[me
   }
 }
 
+fn read_stored_value(
+  stored: addresses.Access, value: ssa.ValueId, is_zero: Bool, access: addresses.Access, offset: UInt64,
+) -> Option[LoadedValue] {
+  if is_zero { return Some(LoadedValue.Zero(access.type)) }
+  if offset == 0 && stored.largest_size() == access.largest_size() {
+    if bitcast_conversion(stored.type, access.type) is Some(conversion) {
+      return Some(LoadedValue.Bitcast(value, conversion))
+    }
+  }
+  if stored.type is Integer(source_width)
+    && access.type is Integer(target_width)
+    && target_width.bytes() < source_width.bytes()
+    && offset <= source_width.bytes() - target_width.bytes()
+  {
+    return Some(LoadedValue.Subword(value, source_width, target_width, byte_offset: offset))
+  }
+  None
+}
+
 fn find_loaded_value(
   predecessors: Map[ssa.ValueId, Predecessor],
   values: List[ssa.Value],
@@ -1081,62 +1117,43 @@ fn find_loaded_value(
   access: own addresses.Access,
   contents: ssa.ValueId,
   origin: own Option[CopyOrigin],
-) -> LoadedValue
-  decreases contents.index
-{
-  match predecessors.get(contents) {
-    Some(Stored(access: stored, value, input, is_zero)) => {
-      if stored == access {
-        return LoadedValue.Known(value)
-      }
-      let relation = access.address.relate(access.largest_size(), stored.address, stored.largest_size())
-      if relation is Within(offset) {
-        if is_zero {
-          return LoadedValue.Zero(access.type)
+) -> LoadedValue {
+  var sought = own access
+  var position = contents
+  var readable_origin = own origin
+  while predecessors.get(position) is Some(predecessor)
+    decreases position.index
+  {
+    let earlier = match predecessor {
+      Stored(access: stored, value, input, is_zero) => {
+        if stored == sought { return LoadedValue.Known(value) }
+        let relation = sought.address.relate(sought.largest_size(), stored.address, stored.largest_size())
+        if relation is Within(offset) && read_stored_value(stored, value, is_zero, access: sought, offset) is Some(loaded) {
+          return loaded
         }
-        if offset == 0 && stored.largest_size() == access.largest_size() {
-          if bitcast_conversion(stored.type, access.type) is Some(conversion) {
-            return LoadedValue.Bitcast(value, conversion)
+        if relation is Disjoint { input } else { position }
+      }
+      Copied(target, source, source_value, bytes, input, source_contents) => {
+        let relation = sought.address.relate(sought.largest_size(), target, bytes)
+        if relation is Within(offset) {
+          if source_contents.index < position.index {
+            let crossed = CopyOrigin(source: source.displaced(offset), base: source_value, offset, source_contents)
+            sought = addresses.Access(address: source.displaced(offset), type: sought.type)
+            if crossed.is_readable(values, live_contents) { readable_origin = Some(own crossed) }
           }
-        }
-        if stored.type is Integer(source_width)
-          && access.type is Integer(target_width)
-          && target_width.bytes() < source_width.bytes()
-          && offset <= source_width.bytes() - target_width.bytes()
-        {
-          return LoadedValue.Subword(value, source_width, target_width, byte_offset: offset)
+          source_contents
+        } else if relation is Disjoint {
+          input
+        } else {
+          position
         }
       }
-      if input.index < contents.index && relation is Disjoint {
-        return find_loaded_value(predecessors, values, live_contents, own access, contents: input, own origin)
-      }
-      LoadedValue.HeldBy(read: Read(own access, contents), own origin)
+      Moved(input) | Ended(input, ..) => input
     }
-    Some(Copied(target, source, source_value, bytes, input, source_contents)) => {
-      let size = access.largest_size()
-      let relation = access.address.relate(size, target, bytes)
-      if relation is Within(offset) {
-        if source_contents.index < contents.index {
-          let crossed = CopyOrigin(source: source.displaced(offset), base: source_value, offset, source_contents)
-          let is_readable = crossed.is_readable(values, live_contents)
-          return find_loaded_value(
-            predecessors,
-            values,
-            live_contents,
-            access: addresses.Access(address: source.displaced(offset), type: access.type),
-            contents: source_contents,
-            origin: if is_readable { Some(own crossed) } else { own origin },
-          )
-        }
-      } else if input.index < contents.index && relation is Disjoint {
-        return find_loaded_value(predecessors, values, live_contents, own access, contents: input, own origin)
-      }
-      LoadedValue.HeldBy(read: Read(own access, contents), own origin)
-    }
-    Some(Moved(input)) if input.index < contents.index =>
-      find_loaded_value(predecessors, values, live_contents, own access, contents: input, own origin)
-    _ => LoadedValue.HeldBy(read: Read(own access, contents), own origin)
+    if earlier.index >= position.index { break }
+    position = earlier
   }
+  LoadedValue.HeldBy(read: Read(access: own sought, contents: position), origin: own readable_origin)
 }
 
 type AvailableLoad(output: ssa.ValueId, block: ssa.BlockId)
@@ -1202,38 +1219,27 @@ fn crosses_deeper_loop(
   false
 }
 
-fn number_value(numbering: mut ssa.Numbering, values: List[ssa.Value], value: ssa.ValueId) -> ssa.ValueId
-  requires ssa.values_are_ordered(values)
-  requires value.index < values.length()
-  decreases value.index
-{
-  if !numbering.contains(value) {
-    if values[value.index] is Computed(operation) {
-      for operand in operation.operands() {
-        let _ = number_value(mut numbering, values, operand.value)
-      }
-    }
-    return mut numbering.define(value, values[value.index])
-  }
-  numbering.rename(value)
-}
-
-fn number_all(numbering: mut ssa.Numbering, values: List[ssa.Value], numbered: List[ssa.ValueId])
-  requires ssa.values_are_ordered(values)
-{
-  for value in numbered {
-    if value.index < values.length() {
-      let _ = number_value(mut numbering, values, value)
+fn number_all(
+  numbering: mut ssa.Numbering,
+  states: mut List[ssa.NumberingState],
+  values: List[ssa.Value],
+  numbered: List[ssa.ValueId],
+) {
+  for root in numbered {
+    let listed = ssa.list_operands_first(values, mut states, root, is_known: fn(value) { numbering.contains(value) })
+    for value in listed {
+      if values.get(value.index) is Some(definition) { let _ = mut numbering.define(value, definition) }
     }
   }
 }
 
-fn number_step(numbering: mut ssa.Numbering, values: List[ssa.Value], step: ssa.Step) -> ssa.Step
+fn number_step(
+  numbering: mut ssa.Numbering, states: mut List[ssa.NumberingState], values: List[ssa.Value], step: ssa.Step) -> ssa.Step
   requires ssa.values_are_ordered(values)
 {
-  number_all(mut numbering, values, step.operands())
-  number_all(mut numbering, values, step.input_contents())
-  number_all(mut numbering, values, step.definitions())
+  number_all(mut numbering, mut states, values, step.operands())
+  number_all(mut numbering, mut states, values, step.input_contents())
+  number_all(mut numbering, mut states, values, step.definitions())
   let rename = fn(value: ssa.ValueId) { numbering.rename(value) }
   var renamed = copy step
   ssa.rename_step(mut renamed, rename_use: rename, rename_definition: rename)
@@ -1242,15 +1248,16 @@ fn number_step(numbering: mut ssa.Numbering, values: List[ssa.Value], step: ssa.
 
 fn number_terminator(
   numbering: mut ssa.Numbering,
+  states: mut List[ssa.NumberingState],
   values: List[ssa.Value],
   terminator: ssa.Terminator,
 ) -> ssa.Terminator
   requires ssa.values_are_ordered(values)
 {
-  number_all(mut numbering, values, terminator.operands())
-  number_all(mut numbering, values, terminator.input_contents())
+  number_all(mut numbering, mut states, values, terminator.operands())
+  number_all(mut numbering, mut states, values, terminator.input_contents())
   for edge in terminator.edges() {
-    number_all(mut numbering, values, edge.arguments)
+    number_all(mut numbering, mut states, values, edge.arguments)
   }
   var renamed = copy terminator
   ssa.rename_terminator(mut renamed, rename: fn(value) { numbering.rename(value) })
@@ -1267,6 +1274,7 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
   let has_loops = depths.any(fn(depth) { depth > 0 })
   let cfg_predecessors = ssa.map_predecessors(draft.blocks)
   var numbering = ssa.Numbering.empty()
+  var states: List[ssa.NumberingState] = List.filled(ssa.NumberingState.Unseen, count: values.length())
   var refined: Map[ssa.ValueId, addresses.Address] = [:]
   var predecessors: Map[ssa.ValueId, Predecessor] = [:]
   var available: Map[Read, List[AvailableLoad]] = [:]
@@ -1282,7 +1290,7 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
       invariant live_contents.block_count() == block_index
     {
       let representative = replacements.rename(parameter)
-      number_all(mut numbering, values, [representative])
+      number_all(mut numbering, mut states, values, [representative])
       let renamed = numbering.rename(representative)
       mut numbering.substitute(parameter, renamed)
       if ssa.find_region(numbering.values(), renamed) is Some(region) {
@@ -1294,7 +1302,7 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
       invariant live_contents.block_count() == block_index
     {
       if step is Load(output, address, contents) && ssa.find_scalar_type(values, output) is Some(type) {
-        number_all(mut numbering, values, [address, contents])
+        number_all(mut numbering, mut states, values, [address, contents])
         let location = numbering.rename(address)
         let current = numbering.rename(contents)
         let access = addresses.Access(address: addresses.locate(numbering.values(), refined, location), type)
@@ -1341,7 +1349,7 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
           mut numbering.substitute(output, earlier.output)
           continue
         }
-        number_all(mut numbering, values, [output])
+        number_all(mut numbering, mut states, values, [output])
         let renamed = numbering.rename(output)
         mut loads.push(AvailableLoad(output: renamed, block: user))
         mut steps.push(match origin {
@@ -1355,7 +1363,7 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
         continue
       }
       if step is Copy(target, source, bytes, contents, source_contents) {
-        number_all(mut numbering, values, [target, source, bytes, contents.input, source_contents])
+        number_all(mut numbering, mut states, values, [target, source, bytes, contents.input, source_contents])
         let target_value = numbering.rename(target)
         var source_value = numbering.rename(source)
         let bytes_value = numbering.rename(bytes)
@@ -1391,7 +1399,7 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
             }
           }
         }
-        number_all(mut numbering, values, [contents.output])
+        number_all(mut numbering, mut states, values, [contents.output])
         let target_output = numbering.rename(contents.output)
         let emitted = ssa.Step.Copy(
           target: target_value,
@@ -1417,7 +1425,7 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
         mut steps.push(own emitted)
         continue
       }
-      let numbered = number_step(mut numbering, values, step)
+      let numbered = number_step(mut numbering, mut states, values, step)
       match numbered {
         Refine(output, value, ..) =>
           mut refined.insert(output, addresses.locate(numbering.values(), refined, address: value))
@@ -1435,6 +1443,7 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
           }
         }
         Adopt(output, contents) => mut predecessors.insert(output, Predecessor.Moved(input: contents))
+        Dead(slot, contents) => mut predecessors.insert(contents.output, describe_ended(draft.header, slot, contents))
         _ => {}
       }
       record_live_contents(mut live_contents, numbering.values(), numbered)
@@ -1445,7 +1454,7 @@ internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ss
       ssa.Block(
         parameters: retained[block_index].parameters.map(fn(parameter) { numbering.rename(parameter) }),
         own steps,
-        terminator: number_terminator(mut numbering, values, retained[block_index].terminator),
+        terminator: number_terminator(mut numbering, mut states, values, retained[block_index].terminator),
       ),
     )
   }
@@ -1468,29 +1477,23 @@ fn contents_equivalent_for_access(
   access: addresses.Access,
   target_contents: ssa.ValueId,
   original_contents: ssa.ValueId,
-) -> Bool
-  decreases target_contents.index
-{
-  if target_contents == original_contents {
-    return true
+) -> Bool {
+  var contents = target_contents
+  while contents.index > original_contents.index
+    decreases contents.index
+  {
+    let (input, is_disjoint) = match predecessors.get(contents) {
+      Some(Stored(access: stored, input, ..)) => (input, access.is_disjoint_from(stored))
+      Some(Copied(target, bytes, input, ..)) =>
+        (input, access.address.relate(access.largest_size(), target, bytes) is Disjoint)
+      Some(Ended(slot, bytes, input)) => (input, access.address.relate(access.largest_size(), slot, bytes) is Disjoint)
+      Some(Moved(input)) => (input, true)
+      None => return false
+    }
+    if !is_disjoint || input.index >= contents.index { return false }
+    contents = input
   }
-  if target_contents.index <= original_contents.index {
-    return false
-  }
-  match predecessors.get(target_contents) {
-    Some(Stored(access: stored, input, ..)) =>
-      input.index < target_contents.index
-        && access.is_disjoint_from(stored)
-        && contents_equivalent_for_access(predecessors, access, target_contents: input, original_contents)
-    Some(Copied(target, bytes, input, ..)) =>
-      input.index < target_contents.index
-        && access.address.relate(access.largest_size(), target, bytes) is Disjoint
-        && contents_equivalent_for_access(predecessors, access, target_contents: input, original_contents)
-    Some(Moved(input)) =>
-      input.index < target_contents.index
-        && contents_equivalent_for_access(predecessors, access, target_contents: input, original_contents)
-    _ => false
-  }
+  contents == original_contents
 }
 
 fn collect_predecessors(
@@ -1527,6 +1530,7 @@ fn collect_predecessors(
           }
         }
         Adopt(output, contents) => mut predecessors.insert(output, Predecessor.Moved(input: contents))
+        Dead(slot, contents) => mut predecessors.insert(contents.output, describe_ended(draft.header, slot, contents))
         _ => {}
       }
     }
@@ -1837,7 +1841,7 @@ fn block_can_eliminate_store(block: ssa.Block) -> Bool
           return true
         }
       }
-      Copy(..) | Discard(..) => {
+      Copy(..) | Discard(..) | Dead(..) => {
         if has_store {
           return true
         }
@@ -2169,6 +2173,10 @@ fn eliminate_dead_stores(function: own ssa.Function) -> Result[ssa.Function, ssa
             }
           }
         }
+        Dead(slot, contents) => if ssa.find_region(draft.values, contents.output) is Some(region) {
+          let ended = WrittenRange(address: locate_slot(slot, contents), bytes: count_slot_bytes(draft.header, slot))
+          mut overwritten.get_or_insert(region, default: []).push(own ended)
+        }
         Refine(..) => {}
         Allocate(contents, ..) | Free(contents, ..) | Adopt(contents, ..) | Absent(contents) => {
           clear_overwritten_region(mut overwritten, mut dead, isolated.flags, draft.values, contents)
@@ -2486,7 +2494,7 @@ fn step_touches_region(values: List[ssa.Value], step: ssa.Step, region: ssa.Regi
   match step {
     Refine(..) => false
     Load(contents, ..) => value_has_region(values, contents, region)
-    Store(contents, ..) =>
+    Store(contents, ..) | Dead(contents, ..) =>
       value_has_region(values, contents.input, region) || value_has_region(values, contents.output, region)
     Copy(contents, source_contents, ..) =>
       value_has_region(values, contents.input, region)
@@ -2627,7 +2635,7 @@ fn index_slot_copies(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Addre
           mut index.record_step(draft.values, value: contents, position)
           mut index.record_definition(output, point)
         }
-        Store(contents, ..) => {
+        Store(contents, ..) | Dead(contents, ..) => {
           mut index.record_step(draft.values, value: contents.input, position)
           mut index.record_definition(contents.output, point)
           mut index.record_step(draft.values, value: contents.output, position)
@@ -2718,53 +2726,22 @@ fn is_available_at(
   block: ssa.BlockId,
   step_index: UInt64,
   value: ssa.ValueId,
+  scratch: mut List[ssa.NumberingState],
 ) -> Bool
-  requires ssa.values_are_ordered(values)
   requires block.index < dominators.block_count()
-  decreases value.index
 {
-  if value.index >= values.length() {
-    return false
-  }
-  match values[value.index] {
-    Computed(operation) => match operation {
-      Constant(..) | SymbolAddress(..) | SlotAddress(_) | VectorConstant(..) => true
-      Unary(value: operand, ..) | Convert(value: operand, ..) | VectorUnary(value: operand, ..) =>
-        is_available_at(values, dominators, definitions, block, step_index, operand)
-      Binary(left, right, ..) | Compare(left, right, ..) | VectorBinary(left, right, ..) =>
-        is_available_at(values, dominators, definitions, block, step_index, left)
-          && is_available_at(values, dominators, definitions, block, step_index, right)
-      FusedMultiplyAdd(first, second, addend, ..) =>
-        is_available_at(values, dominators, definitions, block, step_index, first)
-          && is_available_at(values, dominators, definitions, block, step_index, second)
-          && is_available_at(values, dominators, definitions, block, step_index, addend)
-      Select(condition, yes, no, ..) =>
-        is_available_at(values, dominators, definitions, block, step_index, condition)
-          && is_available_at(values, dominators, definitions, block, step_index, yes)
-          && is_available_at(values, dominators, definitions, block, step_index, no)
-      ElementAddress(base, index, ..) =>
-        is_available_at(values, dominators, definitions, block, step_index, base)
-          && is_available_at(values, dominators, definitions, block, step_index, index)
+  if value.index >= values.length() { return false }
+  let needed = ssa.list_operands_first(values, mut scratch, root: value, is_known: fn(_) { false })
+  needed.all(fn(operand) {
+    match values.get(operand.index) {
+      Some(Computed(_)) => true
+      Some(Parameter(_)) => definitions.get(operand.index) is Some(Some(ParameterBlock(block: home)))
+        && dominators.dominates(home, block)
+      Some(Output(_)) => definitions.get(operand.index) is Some(Some(StepPoint(block: home, index)))
+        && (if home == block { index < step_index } else { dominators.dominates(home, block) })
+      None => false
     }
-    Parameter(_) => if value.index < definitions.length() {
-      match definitions[value.index] {
-        Some(ParameterBlock(block: def_block)) => dominators.dominates(def_block, block)
-        _ => false
-      }
-    } else {
-      false
-    }
-    Output(_) => if value.index < definitions.length() {
-      match definitions[value.index] {
-        Some(StepPoint(block: def_block, index)) =>
-          (def_block == block && index < step_index)
-            || (def_block != block && dominators.dominates(def_block, block))
-        _ => false
-      }
-    } else {
-      false
-    }
-  }
+  })
 }
 
 fn common_dominator(dominators: ssa.Dominators, first: ssa.BlockId, second: ssa.BlockId) -> ssa.BlockId
@@ -3060,7 +3037,7 @@ fn find_entering_contents(
   for position in accessed {
     if position.block != copied_at.block || position.index >= copied_at.index { continue }
     let step = block.steps.get(position.index)?
-    if step is Absent(_) | Discard(_) && entering is Some(_) { return None }
+    if step is Absent(_) | Discard(_) | Dead(..) && entering is Some(_) { return None }
     if step is Call(callee, arguments, effects, ..) {
       let write = effects.writes.find(fn(write) { value_has_region(draft.values, write.input, src_region) })?
       let is_result = returns_into_slot(draft, refined, callee, arguments, src_slot, byte_count)
@@ -3087,6 +3064,7 @@ fn analyze_slot_copy(
   demands: StepFlags,
   block_index: UInt64,
   copy_index: UInt64,
+  scratch: mut List[ssa.NumberingState],
 ) -> Option[SlotCopyCandidate]
   requires ssa.values_are_ordered(draft.values)
   requires draft.blocks.length() == dominators.block_count()
@@ -3120,6 +3098,7 @@ fn analyze_slot_copy(
   var write_positions: List[StepPosition] = []
   var discards: List[DiscardSite] = []
   var dead_copies: List[StepPosition] = []
+  var ends_within_region = false
   let accesses = index.regions.get(src_region.index)?
   if accesses.used_by_terminator {
     return None
@@ -3143,6 +3122,10 @@ fn analyze_slot_copy(
     }
     if other_step is Discard(discarded) {
       mut discards.push(DiscardSite(position, contents: discarded))
+      continue
+    }
+    if other_step is Dead(..) {
+      ends_within_region = true
       continue
     }
     if other_step is Copy(contents: dead_contents, source_contents: dead_source, ..)
@@ -3214,6 +3197,9 @@ fn analyze_slot_copy(
     None
   }
   let is_local = overwritten is Some(_)
+  if ends_within_region && !is_local {
+    return None
+  }
   let entered_blocks: List[UInt64] = if is_local { [] } else { copy accesses.parameters }
   let crossed_edges: List[EdgePair] = if is_local { [] } else { copy accesses.edges }
   for param_block in entered_blocks {
@@ -3283,6 +3269,7 @@ fn analyze_slot_copy(
     block: anchor,
     step_index: anchor_start_index,
     value: target,
+    mut scratch,
   )
   {
     return None
@@ -3327,6 +3314,7 @@ fn analyze_slot_copy(
       block: anchor,
       step_index: anchor_start_index,
       value: contents.input,
+    mut scratch,
     )
   {
     return None
@@ -3432,6 +3420,7 @@ fn find_slot_copy_candidates(function: ssa.Function, positions: List[StepPositio
     filled: [],
   )
   var claimed_steps: List[Bool] = List.filled(false, count: demands.layout.total)
+  var scratch: List[ssa.NumberingState] = List.filled(ssa.NumberingState.Unseen, count: draft.values.length())
   var selected: List[SlotCopyCandidate] = []
   for position in eligible {
     if !demands.has_step(position.block, position.index) {
@@ -3448,6 +3437,7 @@ fn find_slot_copy_candidates(function: ssa.Function, positions: List[StepPositio
       demands,
       block_index: position.block,
       copy_index: position.index,
+      mut scratch,
     ) else {
       continue
     }
@@ -4102,7 +4092,7 @@ fn is_observable(draft: ssa.Draft, step: ssa.Step) -> Bool {
       }
       false
     }
-    Refine(..) | Load(..) | Store(..) | Copy(..) | Allocate(..) | Absent(_) => false
+    Refine(..) | Load(..) | Store(..) | Copy(..) | Dead(..) | Allocate(..) | Absent(_) => false
   }
 }
 
@@ -4156,6 +4146,7 @@ fn mark_step_inputs(
     }
     Adopt(contents, ..) | Discard(contents) => mark_value_and_queue(mut name_marks, mut pending_names, contents)
     Absent(_) => {}
+    Dead(contents, ..) => mark_value_and_queue(mut byte_marks, mut pending_bytes, contents.input)
     AtomicLoad(address, contents, ..) => {
       mark_value_and_queue(mut word_marks, mut pending_words, address)
       mark_value_and_queue(mut byte_marks, mut pending_bytes, contents.input)
@@ -4197,6 +4188,16 @@ fn record_flat_definition(definitions: mut List[Option[UInt64]], value: ssa.Valu
   if value.index < definitions.length() {
     definitions[value.index] = Some(step)
   }
+}
+
+fn list_addressed_slots(draft: ssa.Draft, is_demanded: List[Bool]) -> Set[ssa.SlotId] {
+  var addressed: Set[ssa.SlotId] = []
+  for index, value in draft.values.enumerate() {
+    if value is Computed(SlotAddress(slot)) && is_demanded.get(index) == Some(true) {
+      mut addressed.insert(slot)
+    }
+  }
+  addressed
 }
 
 fn find_demands_with_layout(draft: ssa.Draft, layout: own StepLayout) -> StepFlags {
@@ -4272,7 +4273,7 @@ fn find_demands_with_layout(draft: ssa.Draft, layout: own StepLayout) -> StepFla
       match step {
         Refine(output, ..) | Load(output, ..) | Adopt(output, ..) =>
           record_flat_definition(mut definitions, output, current_step)
-        Store(contents, ..) | Copy(contents, ..) =>
+        Store(contents, ..) | Copy(contents, ..) | Dead(contents, ..) =>
           record_flat_definition(mut definitions, contents.output, current_step)
         Allocate(address, contents, ..) => {
           record_flat_definition(mut definitions, address, current_step)
@@ -4393,6 +4394,9 @@ fn find_demands_with_layout(draft: ssa.Draft, layout: own StepLayout) -> StepFla
             if step is Adopt(contents, ..) {
               mark_value_and_queue(mut byte_marks, mut pending_bytes, contents)
             }
+            if step is Dead(contents, ..) {
+              mark_value_and_queue(mut byte_marks, mut pending_bytes, contents.input)
+            }
           }
         }
       }
@@ -4408,7 +4412,7 @@ fn find_demands_with_layout(draft: ssa.Draft, layout: own StepLayout) -> StepFla
             is Some(step)
         {
           match step {
-            Store(contents, ..) | Copy(contents, ..) if contents.output == value =>
+            Store(contents, ..) | Copy(contents, ..) | Dead(contents, ..) if contents.output == value =>
               mark_value_and_queue(mut name_marks, mut pending_names, contents.input)
             Call(effects, ..) => {
               var overwritten = false
@@ -4430,6 +4434,23 @@ fn find_demands_with_layout(draft: ssa.Draft, layout: own StepLayout) -> StepFla
           }
         }
       }
+    }
+  }
+  let accessed_slots = list_addressed_slots(draft, word_marks)
+  for index in 0..value_count
+    invariant step_marks.length() == step_count
+  {
+    if byte_marks[index]
+      && definitions[index] is Some(position)
+      && position < step_blocks.length() && position < step_indices.length() && position < step_count
+      && draft.blocks.get(step_blocks[position])
+        .and_then(fn(block) { block.steps.get(step_indices[position]) })
+        is Some(Dead(slot, ..))
+      && accessed_slots.contains(slot)
+      && marked_steps < step_count
+    {
+      step_marks[position] = true
+      marked_steps += 1
     }
   }
   StepFlags(own layout, marks: own step_marks, marked_count: marked_steps)
@@ -4509,6 +4530,9 @@ fn Promoted.removes(
       self.cells.copies.get(contents) is Some(copied) && self.cells.is_slot_promoted(copied.target.slot)
     Absent(contents) | Discard(contents) =>
       ssa.find_region(draft.values, contents) is Some(region) && self.cells.is_region_promoted(draft, region)
+    Dead(slot, contents) =>
+      self.cells.is_slot_promoted(slot)
+        || (ssa.find_region(draft.values, contents.output) is Some(region) && self.cells.is_region_promoted(draft, region))
     _ => false
   }
 }
@@ -4583,7 +4607,7 @@ internal fn promote_slots(function: own ssa.Function) -> Result[ssa.Function, ss
   for block in draft.blocks {
     for step in block.steps {
       if promoted.removes(draft, refined, step)
-        && step is Store(contents, ..) | Copy(contents, ..)
+        && step is Store(contents, ..) | Copy(contents, ..) | Dead(contents, ..)
         && ssa.find_region(draft.values, contents.output) is Some(region)
         && !promoted.cells.is_region_promoted(draft, region)
       {
@@ -4722,7 +4746,7 @@ fn find_escaped_slots_dense(
         Call(arguments, ..) => if include_calls {
           mark_slots_if_addresses(draft.values, refined, mut escaped, arguments)
         }
-        Refine(..) | Load(..) | Copy(..) | Allocate(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) | AtomicLoad(..) => {}
+        Refine(..) | Load(..) | Copy(..) | Allocate(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) | AtomicLoad(..) => {}
       }
     }
     match block.terminator {

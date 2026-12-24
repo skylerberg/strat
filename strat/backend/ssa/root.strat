@@ -582,6 +582,7 @@ fn check_step(header: Header, values: List[Value], contents: mut Contents, step:
     }
     Absent(contents: absent) => mut contents.define(values, absent)?
     Discard(contents: discarded) => mut contents.consume(values, discarded)?
+    Dead(contents: write, ..) => mut contents.replace(values, write)?
     AtomicLoad(output, address, contents: write) => {
       require_type(values, output, meaning.word)?
       require_type(values, address, pointer)?
@@ -1514,9 +1515,9 @@ public fn drop_parameters(blocks: mut List[Block], is_dropped: fn(ValueId) -> Bo
   }
 }
 
-type NumberingState = Unseen | Open | Numbered
+public type NumberingState = Unseen | Open | Numbered
 
-transparent proof fn count_unseen(states: Sequence[NumberingState]) -> Integer {
+public transparent proof fn count_unseen(states: Sequence[NumberingState]) -> Integer {
   states.sum(fn(state) { if state is Unseen { 1 } else { 0 } })
 }
 
@@ -2376,6 +2377,7 @@ public type Step =
   | Adopt(output: ValueId, contents: ValueId)
   | Absent(contents: ValueId)
   | Discard(contents: ValueId)
+  | Dead(slot: SlotId, contents: Write)
   | AtomicLoad(output: ValueId, address: ValueId, contents: Write)
   | indirect AtomicUpdate(output: ValueId, operator: AtomicOperator, address: ValueId, value: ValueId, contents: Write)
   | indirect AtomicCompareExchange(
@@ -3861,6 +3863,8 @@ theorem agreeing_regions_join(
       parameters.length(),
       region,
     )
+    assert trace[edge.target.index].entered[region] == trace[parent].left[region]
+    assert trace[source].left[region] == trace[parent].left[region]
   }
 }
 
@@ -4145,6 +4149,7 @@ public transparent proof fn after_step(
     Refine(..) | Load(..) => current
     Store(contents, ..)
     | Copy(contents, ..)
+    | Dead(contents, ..)
     | AtomicLoad(contents, ..)
     | AtomicUpdate(contents, ..)
     | AtomicCompareExchange(contents, ..) => put(values, current, contents.output, held: Some(contents.output))
@@ -4163,8 +4168,11 @@ public transparent proof fn step_is_linear(
   match step {
     Refine(..) => true
     Load(contents, ..) | Free(contents, ..) | Discard(contents) => is_current(values, current, contents)
-    Store(contents, ..) | AtomicLoad(contents, ..) | AtomicUpdate(contents, ..) | AtomicCompareExchange(contents, ..) =>
-      is_current(values, current, contents.input)
+    Store(contents, ..)
+    | Dead(contents, ..)
+    | AtomicLoad(contents, ..)
+    | AtomicUpdate(contents, ..)
+    | AtomicCompareExchange(contents, ..) => is_current(values, current, contents.input)
     Copy(contents, source_contents, ..) =>
       is_current(values, current, contents.input) && is_current(values, current, source_contents)
     Allocate(contents, ..) | Absent(contents) => holds(values, current, contents, held: None)
@@ -4358,7 +4366,7 @@ public transparent proof fn operands_of(step: Step) -> Sequence[ValueId] {
     Copy(target, source, bytes, ..) => [target, source, bytes].model()
     Allocate(bytes, ..) => [bytes].model()
     Free(address, bytes, ..) => [address, bytes].model()
-    Adopt(..) | Absent(_) | Discard(_) => Sequence[ValueId].empty()
+    Adopt(..) | Absent(_) | Discard(_) | Dead(..) => Sequence[ValueId].empty()
     AtomicCompareExchange(address, expected, desired, ..) => [address, expected, desired].model()
     Call(callee, arguments, ..) =>
       if callee is Address(address, ..) { arguments.model().append(address) } else { arguments.model() }
@@ -4388,7 +4396,7 @@ public proof fn list_outputs(writes: List[Write], count: UInt64) -> Sequence[Val
 public transparent proof fn definitions_of(step: Step) -> Sequence[ValueId] {
   match step {
     Refine(output, ..) | Load(output, ..) | Adopt(output, ..) => [output].model()
-    Store(contents, ..) | Copy(contents, ..) => [contents.output].model()
+    Store(contents, ..) | Copy(contents, ..) | Dead(contents, ..) => [contents.output].model()
     Absent(contents) => [contents].model()
     Free(..) | Discard(_) => Sequence[ValueId].empty()
     Allocate(address, contents, ..) => [address, contents].model()
@@ -4482,6 +4490,15 @@ public fn LoopNest.list_headers(self, block: BlockId) -> List[BlockId] {
     inner = outer
   }
   headers
+}
+
+public fn LoopNest.innermost_loop(self, block: BlockId) -> Option[BlockId] {
+  if self.is_header.get(block.index) == Some(true) { Some(block) } else { self.enclosing_header(block) }
+}
+
+fn LoopNest.common_loop(self, first: BlockId, second: BlockId) -> Option[BlockId] {
+  let others = self.list_headers(second)
+  copy self.list_headers(first).find(fn(header) { others.contains(header) })
 }
 
 fn find_loop_nest(successors: List[List[UInt64]]) -> LoopNest
@@ -4668,7 +4685,7 @@ fn is_constant(values: List[Value], value: ValueId) -> Bool {
   values.get(value.index) is Some(Computed(Constant(..)))
 }
 
-fn needs_claim(values: List[Value], operation: Operation) -> Bool {
+public fn needs_claim(values: List[Value], operation: Operation) -> Bool {
   match operation {
     Binary(operator: OnIntegers(operator: Divide(_) | Remainder(_), ..), right, ..) => !is_constant(values, right)
     Convert(conversion: FloatToInteger(..), value) => !is_constant(values, value)
@@ -5381,78 +5398,247 @@ theorem operand_numbered_via_reordering(
   assert is_numbered(numbers, ordered[i], count)
 }
 
-fn emit_value(
+fn NumberedValues.has_number(self, value: ValueId) -> Bool
+  ensures result == is_numbered(self.numbers, value, count: self.values.length())
+  cost time O(1)
+  cost allocations == 0
+{
+  value.index < self.numbers.length()
+    && self.numbers[value.index] is Some(number)
+    && number.index < self.values.length()
+}
+
+transparent proof fn has_numbered_dependencies(
+  function: Function,
+  inputs: List[Option[ValueId]],
+  numbered: NumberedValues,
+  value: ValueId,
+) -> Bool
+  requires value.index < inputs.length() && value.index < function.draft().values.length()
+{
+  match inputs[value.index] {
+    Some(input) => is_numbered(numbered.numbers, input, count: numbered.values.length())
+    None => match function.draft().values[value.index] {
+      Computed(operation) => forall i in 0..operation_operands_of(operation).length() =>
+        is_numbered(numbered.numbers, operation_operands_of(operation)[i], count: numbered.values.length())
+      _ => true
+    }
+  }
+}
+
+theorem operations_have_three_operands_at_most(operation: Operation)
+  ensures operation_operands_of(operation).length() <= 3
+{
+}
+
+theorem listed_operands_have_homes(function: Function, value: ValueId, operation: Operation, operands: List[TypedOperand])
+  requires value.index < function.draft().values.length()
+  requires function.draft().values[value.index] is Computed(computed) && identical(computed, operation)
+  requires operands.length() == operation_operands_of(operation).length()
+  requires forall i in 0..operands.length() => operands[i].value == operation_operands_of(operation)[i]
+  ensures forall i in 0..operands.length() => operands[i].value.index < function.homes().length()
+{
+  assert forall i in 0..operands.length() =>
+    {
+      operands_rank_lower(function, value, operation, position: i)
+      operands[i].value.index < function.homes().length()
+    }
+}
+
+theorem lower_rank_comes_before(
+  positions: List[UInt64],
+  order: List[Rank],
+  homes: List[Option[Point]],
+  value: ValueId,
+  position: UInt64,
+)
+  requires positions_match_order(positions, order, homes)
+  requires value.index < homes.length() && position < order.length()
+  requires rank(homes, value) < order[position]
+  ensures positions[value.index] < position
+{
+  let earlier = positions[value.index]
+  assert order[earlier] == rank(homes, value)
+  if position <= earlier { sorted_ranks_increase(order, first: position, second: earlier) }
+}
+
+transparent proof fn are_numbered_before(
+  order: List[Rank], numbered: NumberedValues, position: UInt64,
+) -> Bool
+  requires position <= order.length()
+{
+  forall i in 0..position => is_numbered(numbered.numbers, ValueId(order[i].value), count: numbered.values.length())
+}
+
+theorem earlier_value_is_numbered(
+  positions: List[UInt64],
+  order: List[Rank],
+  homes: List[Option[Point]],
+  numbered: NumberedValues,
+  value: ValueId,
+  position: UInt64,
+)
+  requires positions_match_order(positions, order, homes) && is_order_of(order, homes)
+  requires value.index < homes.length() && position <= order.length()
+  requires are_numbered_before(order, numbered, position)
+  requires positions[value.index] < position
+  ensures is_numbered(numbered.numbers, value, count: numbered.values.length())
+{
+  let earlier = positions[value.index]
+  assert order[earlier] == rank(homes, value)
+  assert order[earlier].value == value.index
+  assert is_numbered(numbered.numbers, ValueId(order[earlier].value), count: numbered.values.length())
+}
+
+theorem earlier_operands_are_numbered(
+  function: Function,
+  positions: List[UInt64],
+  order: List[Rank],
+  homes: List[Option[Point]],
+  numbered: NumberedValues,
+  operation: Operation,
+  value: ValueId,
+  position: UInt64,
+)
+  requires identical(homes, function.homes()) && value.index < function.draft().values.length()
+  requires function.draft().values[value.index] is Computed(computed) && identical(computed, operation)
+  requires positions_match_order(positions, order, homes) && is_order_of(order, homes)
+  requires position < order.length() && order[position] == rank(homes, value)
+  requires are_numbered_before(order, numbered, position)
+  ensures forall i in 0..operation_operands_of(operation).length() =>
+    is_numbered(numbered.numbers, operation_operands_of(operation)[i], count: numbered.values.length())
+{
+  assert forall i in 0..operation_operands_of(operation).length() =>
+    {
+      let operand = operation_operands_of(operation)[i]
+      operands_rank_lower(function, value, operation, position: i)
+      lower_rank_comes_before(positions, order, homes, value: operand, position)
+      earlier_value_is_numbered(positions, order, homes, numbered, value: operand, position)
+      is_numbered(numbered.numbers, operation_operands_of(operation)[i], count: numbered.values.length())
+    }
+}
+
+theorem earlier_dependencies_are_numbered(
+  function: Function,
+  inputs: List[Option[ValueId]],
+  positions: List[UInt64],
+  order: List[Rank],
+  homes: List[Option[Point]],
+  numbered: NumberedValues,
+  value: ValueId,
+  position: UInt64,
+)
+  requires identical(homes, function.homes()) && follow_inputs(inputs, homes)
+  requires value.index < homes.length() && homes.length() == function.draft().values.length()
+  requires positions_match_order(positions, order, homes) && is_order_of(order, homes)
+  requires position < order.length() && order[position] == rank(homes, value)
+  requires are_numbered_before(order, numbered, position)
+  ensures has_numbered_dependencies(function, inputs, numbered, value)
+{
+  match inputs[value.index] {
+    Some(input) => {
+      assert follows_input(inputs[value.index], homes, output: value)
+      lower_rank_comes_before(positions, order, homes, value: input, position)
+      earlier_value_is_numbered(positions, order, homes, numbered, value: input, position)
+    }
+    None => if function.draft().values[value.index] is Computed(operation) {
+      earlier_operands_are_numbered(function, positions, order, homes, numbered, operation, value, position)
+    }
+  }
+}
+
+fn list_dependencies(
+  function: Function,
+  inputs: List[Option[ValueId]],
+  profile: TreeProfile,
+  value: ValueId,
+) -> List[ValueId]
+  requires inputs.length() == function.homes().length() && value.index < function.homes().length()
+  requires profile.heights.length() == inputs.length() && profile.has_shared.length() == inputs.length()
+  ensures result.length() <= 3
+{
+  if inputs[value.index] is Some(input) { return [input] }
+  let Computed(operation) = function.draft().values[value.index] else { return [] }
+  let operands = operation.operands()
+  proof {
+    listed_operands_have_homes(function, value, operation, operands)
+    operations_have_three_operands_at_most(operation)
+  }
+  order_operands(operands, profile)
+}
+
+fn append_after_dependencies(
+  function: Function,
+  inputs: List[Option[ValueId]],
+  profile: TreeProfile,
+  states: mut List[NumberingState],
+  listed: mut List[ValueId],
+  root: ValueId,
+)
+  requires inputs.length() == function.homes().length() && states.length() == inputs.length()
+  requires profile.heights.length() == inputs.length() && profile.has_shared.length() == inputs.length()
+  ensures states.length() == old(states.length())
+{
+  var pending = [root]
+  while mut pending.try_pop() is Some(value)
+    invariant states.length() == inputs.length()
+    decreases 5 * count_unseen(states.model()) + pending.length()
+  {
+    proof {
+      specification.sum_is_at_least_zero(states.model(), measure: fn(state) { if state is Unseen { 1 } else { 0 } })
+    }
+    if value.index >= states.length() || states[value.index] is Numbered { continue }
+    if states[value.index] is Open {
+      states[value.index] = NumberingState.Numbered
+      mut listed.push(value)
+      continue
+    }
+    states[value.index] = NumberingState.Open
+    let dependencies = list_dependencies(function, inputs, profile, value)
+    proof let base = pending.length()
+    mut pending.push(value)
+    for distance in 0..dependencies.length()
+      invariant pending.length() == base + 1 + distance
+    {
+      mut pending.push(dependencies[dependencies.length() - 1 - distance])
+    }
+  }
+}
+
+fn number_after_dependencies(
   function: Function,
   homes: List[Option[Point]],
   inputs: List[Option[ValueId]],
-  profile: TreeProfile,
-  positions: List[UInt64],
-  proof home_order: List[Rank],
   value: ValueId,
   numbered: mut NumberedValues,
 )
   requires identical(homes, function.homes()) && follow_inputs(inputs, homes)
-  requires positions_match_order(positions, home_order, homes)
-  requires profile.heights.length() == homes.length() && profile.has_shared.length() == homes.length()
   requires value.index < homes.length()
   requires numbered.numbers.length() == homes.length() && is_well_numbered(numbered, function.draft().header)
   ensures numbered.numbers.length() == old(numbered).numbers.length()
   ensures is_well_numbered(numbered, function.draft().header)
-  ensures is_numbered(numbered.numbers, value, count: numbered.values.length())
+  ensures has_numbered_dependencies(function, inputs, old(numbered), value) ==>
+    is_numbered(numbered.numbers, value, count: numbered.values.length())
   ensures forall other: ValueId =>
     is_numbered(old(numbered).numbers, other, count: old(numbered).values.length()) ==>
       is_numbered(numbered.numbers, other, count: numbered.values.length())
-  decreases positions[value.index]
 {
-  if numbered.numbers[value.index] is Some(_) {
-    return
-  }
+  if numbered.numbers[value.index] is Some(_) { return }
   let draft = function.draft()
   if inputs[value.index] is Some(input) {
-    proof {
-      assert follows_input(inputs[value.index], homes, output: value)
-      lower_rank_has_lower_position(positions, home_order, homes, first: input, second: value)
-    }
-    emit_value(function, homes, inputs, profile, positions, home_order, value: input, mut numbered)
-    mut numbered.share_number(value, input, draft.header)
+    if numbered.has_number(input) { mut numbered.share_number(value, input, draft.header) }
     return
   }
   match draft.values[value.index] {
     Computed(operation) => {
-      let operands = operation.operands()
-      proof {
-        assert forall i in 0..operands.length() =>
-          {
-            operands_rank_lower(function, value, operation, position: i)
-            operands[i].value.index < profile.heights.length()
-          }
-      }
-      let ordered = order_operands(operands, profile)
-      for position in 0..ordered.length()
-        invariant numbered.numbers.length() == homes.length() && is_well_numbered(numbered, draft.header)
-        invariant forall i in 0..position => is_numbered(numbered.numbers, ordered[i], count: numbered.values.length())
-        invariant forall other: ValueId =>
-          is_numbered(old(numbered).numbers, other, count: old(numbered).values.length()) ==>
-            is_numbered(numbered.numbers, other, count: numbered.values.length())
+      for position in 0..operation.operand_count()
+        invariant forall i in 0..position =>
+          is_numbered(numbered.numbers, operation_operands_of(operation)[i], count: numbered.values.length())
       {
-        let operand = ordered[position]
-        proof {
-          assert is_operand_value(operands, operand)
-          choose source in 0..operands.length() where operand == operands[source].value
-          operands_rank_lower(function, value, operation, position: source)
-          lower_rank_has_lower_position(positions, home_order, homes, first: operand, second: value)
-        }
-        emit_value(function, homes, inputs, profile, positions, home_order, value: operand, mut numbered)
+        if !numbered.has_number(operation.operand(position)) { return }
       }
       proof {
-        let count = numbered.values.length()
-        assert forall j in 0..operation_operands_of(operation).length() =>
-          {
-            assert operation_operands_of(operation)[j] == operands[j].value
-            operand_numbered_via_reordering(numbered.numbers, operand: operation_operands_of(operation)[j], ordered, count)
-            is_numbered(numbered.numbers, operation_operands_of(operation)[j], count)
-          }
-        listed_operands_are_numbered(numbered.numbers, operation, count)
+        listed_operands_are_numbered(numbered.numbers, operation, numbered.values.length())
       }
       mut numbered.define(draft.values, value, operation, homes[value.index], draft.header)
     }
@@ -5521,25 +5707,41 @@ fn number_by_home(function: Function) -> NumberedValues
   let profile = compute_tree_profile(draft.values, inputs, home_order, uses)
   let schedule = order_by_schedule(demands, profile, max_height: home_order.length())
   var numbered = NumberedValues.empty(count: homes.length(), draft.header)
-  for index in 0..schedule.length()
-    invariant numbered.numbers.length() == homes.length() && is_well_numbered(numbered, draft.header)
+  var states: List[NumberingState] = List.filled(NumberingState.Unseen, count: homes.length())
+  var listed: List[ValueId] = List.with_capacity(homes.length())
+  for scheduled in schedule
+    invariant states.length() == homes.length()
   {
-    emit_value(
-      function,
-      homes,
-      inputs,
-      profile,
-      positions,
-      home_order,
-      value: ValueId(schedule[index].value),
-      mut numbered,
-    )
+    append_after_dependencies(function, inputs, profile, mut states, mut listed, root: ValueId(scheduled.value))
   }
   for index in 0..homes.length()
-    invariant numbered.numbers.length() == homes.length() && is_well_numbered(numbered, draft.header)
-    invariant forall i in 0..index => is_numbered(numbered.numbers, ValueId(i), count: numbered.values.length())
+    invariant states.length() == homes.length()
   {
-    emit_value(function, homes, inputs, profile, positions, home_order, value: ValueId(index), mut numbered)
+    append_after_dependencies(function, inputs, profile, mut states, mut listed, root: ValueId(index))
+  }
+  for value in listed
+    invariant numbered.numbers.length() == homes.length() && is_well_numbered(numbered, draft.header)
+  {
+    if value.index < homes.length() { number_after_dependencies(function, homes, inputs, value, mut numbered) }
+  }
+  for position in 0..home_order.length()
+    invariant numbered.numbers.length() == homes.length() && is_well_numbered(numbered, draft.header)
+    invariant are_numbered_before(home_order, numbered, position)
+  {
+    let value = ValueId(home_order[position].value)
+    proof {
+      earlier_dependencies_are_numbered(function, inputs, positions, order: home_order, homes, numbered, value, position)
+    }
+    number_after_dependencies(function, homes, inputs, value, mut numbered)
+  }
+  proof {
+    assert forall i in 0..homes.length() =>
+      {
+        earlier_value_is_numbered(
+          positions, order: home_order, homes, numbered, value: ValueId(i), position: home_order.length(),
+        )
+        is_numbered(numbered.numbers, ValueId(i), count: numbered.values.length())
+      }
   }
   let sorted_computations = sort_computations(own numbered.computations, count: numbered.values.length())
   NumberedValues(numbers: own numbered.numbers, values: own numbered.values, computations: own sorted_computations)
@@ -5656,6 +5858,15 @@ public fn LoweredFunction.symbol(self) -> symbol.Symbol
   cost time O(1)
 {
   self.header.function.symbol
+}
+
+public fn LoweredStep.trace(self, header: Header) -> List[Origin]
+  requires lowered_step_is_declared(header, self)
+{
+  match self {
+    Perform(Allocate(site, ..) | Free(site, ..) | Call(site, ..)) => header.trace(site)
+    _ => []
+  }
 }
 
 public fn LoweredStep.definitions(self) -> List[ValueId] {
@@ -6081,7 +6292,7 @@ fn is_cheap_cloneable_operation(operation: Operation) -> Bool {
       ..,
     ) => true
     ElementAddress(..) => true
-    Compare(comparison: OfIntegers(..) | OfPointers(_), ..) => true
+    Compare(comparison, ..) => comparison.takes_one_cycle()
     Select(..) => true
     SymbolAddress(..) => true
     _ => false
@@ -6128,19 +6339,44 @@ fn frequency_of(loop_depth: UInt64, is_cold: Bool) -> Float64 {
   frequency
 }
 
-public fn LoweredFunction.find_frequencies(self) -> List[Float64]
-  ensures result.length() == self.blocks().length()
-{
+public type Heat(frequency: Float64, loop_header: Option[BlockId])
+
+public opaque type Profile(is_cold: List[Bool], nest: LoopNest)
+
+public fn LoweredFunction.find_profile(self) -> Profile {
   let is_cold = find_cold_use_blocks(self.header(), self.blocks(), self.dominators().parents)
-  let depths = self.find_loops().depths()
-  var frequencies: List[Float64] = List.with_capacity(is_cold.length())
-  for index in 0..is_cold.length()
-    invariant frequencies.length() == index
-  {
-    let loop_depth = (copy depths.get(index)).unwrap_or(0)
-    mut frequencies.push(frequency_of(loop_depth, is_cold[index]))
+  Profile(own is_cold, nest: self.find_loops())
+}
+
+fn Profile.frequency_in(self, loop_header: Option[BlockId], is_cold: Bool) -> Float64 {
+  let loop_depth = match loop_header {
+    Some(header) => (copy self.nest.depths.get(header.index)).unwrap_or(0)
+    None => 0
   }
-  own frequencies
+  frequency_of(loop_depth, is_cold)
+}
+
+public fn Profile.heat_of_block(self, block: BlockId) -> Heat {
+  let loop_header = self.nest.innermost_loop(block)
+  Heat(frequency: self.frequency_in(loop_header, is_cold: self.is_cold.get(block.index) == Some(true)), loop_header)
+}
+
+public fn Profile.heat_of_edge(self, source: BlockId, target: BlockId) -> Heat {
+  let loop_header = self.nest.common_loop(source, target)
+  let is_cold = self.is_cold.get(source.index) == Some(true) || self.is_cold.get(target.index) == Some(true)
+  Heat(frequency: self.frequency_in(loop_header, is_cold), loop_header)
+}
+
+public type Loop(enclosing: Option[UInt64], frequency: Float64)
+
+public fn Profile.list_loops(self) -> List[Loop] {
+  List.generate(self.is_cold.length(), fn(index) {
+    let enclosing = match self.nest.enclosing_header(BlockId(index)) {
+      Some(header) => Some(header.index)
+      None => None
+    }
+    Loop(enclosing, frequency: self.frequency_in(Some(BlockId(index)), is_cold: false))
+  })
 }
 
 let maximum_cold_clone_blocks: UInt64 = 4
@@ -6561,6 +6797,46 @@ public fn Numbering.compute(mut self, operation: own Operation) -> ValueId {
   }
 }
 
+public fn list_operands_first(
+  values: List[Value],
+  scratch: mut List[NumberingState],
+  root: ValueId,
+  is_known: fn(ValueId) -> Bool,
+) -> List[ValueId]
+  ensures scratch.length() == old(scratch.length())
+{
+  var listed: List[ValueId] = []
+  var pending = [root]
+  while mut pending.try_pop() is Some(value)
+    invariant scratch.length() == old(scratch.length())
+    decreases 5 * count_unseen(scratch.model()) + pending.length()
+  {
+    proof {
+      specification.sum_is_at_least_zero(scratch.model(), measure: fn(state) { if state is Unseen { 1 } else { 0 } })
+    }
+    if value.index >= scratch.length() || scratch[value.index] is Numbered || is_known(value) { continue }
+    if scratch[value.index] is Unseen && values.get(value.index) is Some(Computed(operation)) {
+      scratch[value.index] = NumberingState.Open
+      proof let base = pending.length()
+      mut pending.push(value)
+      for distance in 0..operation.operand_count()
+        invariant pending.length() == base + 1 + distance
+      {
+        mut pending.push(operation.operand(operation.operand_count() - 1 - distance))
+      }
+      continue
+    }
+    scratch[value.index] = NumberingState.Numbered
+    mut listed.push(value)
+  }
+  for value in listed
+    invariant scratch.length() == old(scratch.length())
+  {
+    if value.index < scratch.length() { scratch[value.index] = NumberingState.Unseen }
+  }
+  listed
+}
+
 public fn Numbering.define(mut self, value: ValueId, definition: Value) -> ValueId {
   let identifier = match definition {
     Parameter(_) | Output(_) => mut self.add_value(copy definition)
@@ -6641,7 +6917,7 @@ public fn Step.definitions(self) -> List[ValueId]
 {
   match self {
     Refine(output, ..) | Load(output, ..) | Adopt(output, ..) => [output]
-    Store(contents, ..) | Copy(contents, ..) => [contents.output]
+    Store(contents, ..) | Copy(contents, ..) | Dead(contents, ..) => [contents.output]
     Allocate(address, contents, ..) => [address, contents]
     Absent(contents) => [contents]
     Free(..) | Discard(_) => []
@@ -6760,7 +7036,7 @@ public fn Step.operand_count(self) -> UInt64
     Load(..) | AtomicLoad(..) | Allocate(..) => 1
     Store(..) | AtomicUpdate(..) | Free(..) => 2
     Copy(..) | AtomicCompareExchange(..) => 3
-    Adopt(..) | Absent(_) | Discard(_) => 0
+    Adopt(..) | Absent(_) | Discard(_) | Dead(..) => 0
     Call(callee, arguments, ..) => if callee is Address(..) { arguments.length() + 1 } else { arguments.length() }
   }
 }
@@ -6786,7 +7062,7 @@ public fn Step.operand(self, position: UInt64) -> ValueId
       } else {
         third
       }
-    Adopt(..) | Absent(_) | Discard(_) => unreachable
+    Adopt(..) | Absent(_) | Discard(_) | Dead(..) => unreachable
     Call(callee, arguments, ..) =>
       if position < arguments.length() {
         arguments[position]
@@ -6802,7 +7078,7 @@ public fn Step.defined_scalar_count(self) -> UInt64
   ensures result <= definitions_of(self).length()
   ensures result == (match self {
       Refine(..) | Load(..) | Allocate(..) | AtomicLoad(..) | AtomicUpdate(..) | AtomicCompareExchange(..) => 1
-      Store(..) | Copy(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) => 0
+      Store(..) | Copy(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) => 0
       Call(results, ..) => results.length()
     })
   cost time O(1)
@@ -6810,7 +7086,7 @@ public fn Step.defined_scalar_count(self) -> UInt64
 {
   match self {
     Refine(..) | Load(..) | Allocate(..) | AtomicLoad(..) | AtomicUpdate(..) | AtomicCompareExchange(..) => 1
-    Store(..) | Copy(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) => 0
+    Store(..) | Copy(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) => 0
     Call(results, ..) => results.length()
   }
 }
@@ -6828,7 +7104,7 @@ public fn Step.defined_scalar(self, position: UInt64) -> ValueId
     | AtomicLoad(output, ..)
     | AtomicUpdate(output, ..)
     | AtomicCompareExchange(output, ..) => output
-    Store(..) | Copy(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) => unreachable
+    Store(..) | Copy(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) => unreachable
     Call(results, ..) => results[position]
   }
 }
@@ -6839,6 +7115,7 @@ public fn Step.defined_contents_count(self) -> UInt64
       Refine(..) | Load(..) | Free(..) | Discard(_) => 0
       Store(..)
       | Copy(..)
+      | Dead(..)
       | Allocate(..)
       | Adopt(..)
       | Absent(_)
@@ -6854,6 +7131,7 @@ public fn Step.defined_contents_count(self) -> UInt64
     Refine(..) | Load(..) | Free(..) | Discard(_) => 0
     Store(..)
     | Copy(..)
+    | Dead(..)
     | Allocate(..)
     | Adopt(..)
     | Absent(_)
@@ -6874,6 +7152,7 @@ public fn Step.defined_contents(self, position: UInt64) -> ValueId
     Refine(..) | Load(..) | Free(..) | Discard(_) => unreachable
     Store(contents, ..)
     | Copy(contents, ..)
+    | Dead(contents, ..)
     | AtomicLoad(contents, ..)
     | AtomicUpdate(contents, ..)
     | AtomicCompareExchange(contents, ..) => contents.output
@@ -6891,6 +7170,7 @@ public fn Step.replaced_contents_count(self) -> UInt64
       Refine(..) | Load(..) | Allocate(..) | Absent(_) => 0
       Store(..)
       | Copy(..)
+      | Dead(..)
       | Free(..)
       | Adopt(..)
       | Discard(_)
@@ -6906,6 +7186,7 @@ public fn Step.replaced_contents_count(self) -> UInt64
     Refine(..) | Load(..) | Allocate(..) | Absent(_) => 0
     Store(..)
     | Copy(..)
+    | Dead(..)
     | Free(..)
     | Adopt(..)
     | Discard(_)
@@ -6925,6 +7206,7 @@ public fn Step.replaced_contents(self, position: UInt64) -> ValueId
     Refine(..) | Load(..) | Allocate(..) | Absent(_) => unreachable
     Store(contents, ..)
     | Copy(contents, ..)
+    | Dead(contents, ..)
     | AtomicLoad(contents, ..)
     | AtomicUpdate(contents, ..)
     | AtomicCompareExchange(contents, ..) => contents.input
@@ -7367,7 +7649,7 @@ fn Placement.require_step_operands(self, step: Step, user: Point) -> Result[Unit
       self.require_one_available(address, user)?
       self.require_one_available(bytes, user)?
     }
-    Adopt(..) | Absent(_) | Discard(_) => {}
+    Adopt(..) | Absent(_) | Discard(_) | Dead(..) => {}
     AtomicCompareExchange(address, expected, desired, ..) => {
       self.require_one_available(address, user)?
       self.require_one_available(expected, user)?
@@ -8122,6 +8404,11 @@ fn print_comparison(comparison: meaning.Comparison) -> String {
       NotLessOrEqual => "not_less_or_equal"
     }
     OfPointers(is_equal) => if is_equal { "equal" } else { "not_equal" }
+    SignedOverflow(operator, ..) => match operator {
+      Add => "add_overflows"
+      Subtract => "subtract_overflows"
+      Multiply => "multiply_overflows"
+    }
   }
 }
 
@@ -8275,6 +8562,7 @@ public fn print_step(values: List[Value], step: Step) -> String {
     Adopt(output, contents) => "${print_definition(values, output)} = adopt ${print_value(contents)}"
     Absent(contents) => "${print_definition(values, contents)} = absent"
     Discard(contents) => "discard ${print_value(contents)}"
+    Dead(slot, contents) => "dead s${slot.index} [${print_write(contents)}]"
     AtomicLoad(output, address, contents) =>
       "${print_definition(values, output)} = atomic_load ${print_value(address)} [${print_write(contents)}]"
     AtomicUpdate(output, operator, address, value, contents) =>
@@ -8637,6 +8925,7 @@ public fn step_refers_below(step: Step, count: UInt64) -> Bool
     Free(address, bytes, contents, ..) => address.index < count && bytes.index < count && contents.index < count
     Adopt(output, contents) => output.index < count && contents.index < count
     Absent(contents) | Discard(contents) => contents.index < count
+    Dead(contents, ..) => write_refers_below(contents, count)
     AtomicLoad(output, address, contents) =>
       output.index < count && address.index < count && write_refers_below(contents, count)
     AtomicUpdate(output, address, value, contents, ..) =>
@@ -8911,6 +9200,7 @@ public fn rename_step(
     }
     Absent(contents) => contents = rename_definition(contents)
     Discard(contents) => contents = rename_use(contents)
+    Dead(contents, ..) => rename_write(mut contents, rename_use, rename_definition)
     AtomicLoad(output, address, contents) => {
       output = rename_definition(output)
       address = rename_use(address)
@@ -9164,7 +9454,7 @@ fn Renumbering.terminator(self, terminator: Terminator, proof header: Header, pr
   }
 }
 
-public type EffectStep: Step.Load | Step.Store | Step.Copy | Step.Allocate | Step.Free | Step.Adopt | Step.Absent | Step.Discard | Step.AtomicLoad | Step.AtomicUpdate | Step.AtomicCompareExchange | Step.Call
+public type EffectStep: Step.Load | Step.Store | Step.Copy | Step.Allocate | Step.Free | Step.Adopt | Step.Absent | Step.Discard | Step.Dead | Step.AtomicLoad | Step.AtomicUpdate | Step.AtomicCompareExchange | Step.Call
 
 fn Renumbering.step(self, step: EffectStep, header: Header) -> EffectStep
   requires step_refers_below(step, self.numbers.length()) && step_is_declared(header, step)
@@ -9197,6 +9487,7 @@ fn Renumbering.step(self, step: EffectStep, header: Header) -> EffectStep
     Adopt(output, contents) => Step.Adopt(output: self.value(output), contents: self.value(contents))
     Absent(contents) => Step.Absent(self.value(contents))
     Discard(contents) => Step.Discard(self.value(contents))
+    Dead(slot, contents) => Step.Dead(slot, contents: self.write(contents))
     AtomicLoad(output, address, contents) =>
       Step.AtomicLoad(output: self.value(output), address: self.value(address), contents: self.write(contents))
     AtomicUpdate(output, operator, address, value, contents) => Step.AtomicUpdate(
@@ -9558,7 +9849,7 @@ public transparent proof fn step_slot_accesses_covered(
     Copy(target, source, contents, source_contents, ..) =>
       access_slot_covered(draft, slot_addresses, address: target, content: contents.input)
         && access_slot_covered(draft, slot_addresses, address: source, content: source_contents)
-    Call(..) | Refine(..) | Allocate(..) | Adopt(..) | Absent(_) | Discard(_) => true
+    Call(..) | Refine(..) | Allocate(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) => true
   }
 }
 
@@ -9586,7 +9877,7 @@ transparent proof fn count_unseen_slots(seen: Sequence[SlotSet], slot_count: Int
   })
 }
 
-fn find_slot_address_table(draft: Draft) -> List[List[SlotId]]
+public fn find_slot_address_table(draft: Draft) -> List[List[SlotId]]
   requires forall i in 0..draft.blocks.length() => block_is_declared(draft.header, draft.blocks[i])
 {
   var distinct_slots = SlotSet.Empty
@@ -9850,6 +10141,9 @@ fn check_step_slot_accesses(
           }
         }
       }
+    }
+    Dead(slot, contents) => if !content_covers_slot(draft, region_slots, contents.input, slot) {
+      return Err(Violation.SlotOutsideRegion(slot, user))
     }
     Refine(..) | Allocate(..) | Adopt(..) | Absent(_) | Discard(_) => {}
   }
@@ -10141,6 +10435,7 @@ public transparent proof fn step_is_typed(header: Header, values: List[Value], s
       && is_contents(values, contents)
     Adopt(output, contents) => is_contents(values, output) && is_contents(values, contents)
     Absent(contents) | Discard(contents) => is_contents(values, contents)
+    Dead(contents, ..) => keeps_region(values, contents)
     AtomicLoad(output, address, contents) => has_type(values, output, meaning.word)
       && has_type(values, address, scalar.Scalar.Pointer)
       && keeps_region(values, contents)
@@ -10293,7 +10588,7 @@ public fn Step.operands(self) -> List[ValueId]
     Copy(target, source, bytes, ..) => [target, source, bytes]
     Allocate(bytes, ..) => [bytes]
     Free(address, bytes, ..) => [address, bytes]
-    Adopt(..) | Absent(_) | Discard(_) => []
+    Adopt(..) | Absent(_) | Discard(_) | Dead(..) => []
     AtomicCompareExchange(address, expected, desired, ..) => [address, expected, desired]
     Call(callee, arguments, ..) => {
       var operands = copy arguments
@@ -10309,6 +10604,7 @@ public fn Step.writes(self) -> List[Write] {
   match self {
     Store(contents, ..)
     | Copy(contents, ..)
+    | Dead(contents, ..)
     | AtomicLoad(contents, ..)
     | AtomicUpdate(contents, ..)
     | AtomicCompareExchange(contents, ..) => [contents]
@@ -10325,6 +10621,7 @@ public fn Step.consumed_contents(self) -> List[ValueId] {
     | Load(..)
     | Store(..)
     | Copy(..)
+    | Dead(..)
     | Allocate(..)
     | Absent(_)
     | AtomicLoad(..)

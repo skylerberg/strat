@@ -1,0 +1,338 @@
+use backend.registers
+use backend.scalar
+use backend.ssa
+use backend.x86_64.comparison_selection
+use backend.x86_64.demands
+use backend.x86_64.machine
+use backend.x86_64.memory_selection
+use backend.x86_64.rematerializable
+use backend.x86_64.switch_selection
+use backend.x86_64.value_definitions
+use standard.numbers.integers
+
+internal type ZeroExtended(register: registers.VirtualRegister, width: scalar.Width)
+
+fn find_zero_extended(
+  instruction: machine.Instruction[registers.VirtualRegister, machine.Operand, machine.Address[registers.VirtualRegister], machine.TiedRegisters],
+) -> Option[ZeroExtended] {
+  match instruction {
+    Load(width, target, ..) | Extend(signedness: Unsigned, width, target, ..) =>
+      Some(ZeroExtended(register: target, width))
+    Arithmetic(
+      operator: Add | Or | AddWithCarry | And | Subtract | ExclusiveOr,
+      width: Bits32,
+      left: result,
+      ..
+    )
+    | Transform(operator: Complement | Negate, width: Bits32, value: result)
+    | Multiply(is_wide: false, left: result, ..)
+    | Shift(width: Bits32, value: result, ..)
+    | ShiftImmediate(width: Bits32, value: result, ..)
+    | SwapBytes(is_wide: false, value: result) => Some(ZeroExtended(register: result.output, width: scalar.Width.Bits32))
+    Add(width: Bits32, target, ..)
+    | AddImmediate(width: Bits32, target, ..)
+    | MultiplyImmediate(is_wide: false, target, ..)
+    | ShiftWithoutFlags(is_wide: false, target, ..)
+    | RotateRightWithoutFlags(is_wide: false, target, ..)
+    | ZeroHighBits(is_wide: false, target, ..)
+    | AndNot(is_wide: false, target, ..)
+    | BitManipulation(is_wide: false, target, ..)
+    | CountBits(operator: Ones | LeadingZeros | TrailingZeros, is_wide: false, target, ..)
+    | FloatToInteger(is_wide: false, target, ..)
+    | MoveFromFloat(precision: Single, target, ..) => Some(ZeroExtended(register: target, width: scalar.Width.Bits32))
+    _ => None
+  }
+}
+
+internal type ZeroExtensions(widths: Map[registers.VirtualRegister, scalar.Width])
+
+internal fn ZeroExtensions.simplify(
+  self,
+  instruction: own machine.Instruction[registers.VirtualRegister, machine.Operand, machine.Address[registers.VirtualRegister], machine.TiedRegisters],
+) -> machine.Instruction[registers.VirtualRegister, machine.Operand, machine.Address[registers.VirtualRegister], machine.TiedRegisters] {
+  if instruction is Extend(signedness: Unsigned, width, source: Located(source), target)
+    && self.widths.get(source) is Some(held)
+    && held.bytes() <= width.bytes()
+  {
+    demands.copy_register(registers.RegisterClass.General, source, target)
+  } else {
+    own instruction
+  }
+}
+
+internal fn ZeroExtensions.record(mut self, step: registers.Step, zero_extended: Option[ZeroExtended]) {
+  for operand in step.registers {
+    if operand.output() is Some(redefined) { let _ = mut self.widths.remove(redefined) }
+  }
+  for fixed in step.fixed {
+    if fixed.operand.output() is Some(redefined) { let _ = mut self.widths.remove(redefined) }
+  }
+  if zero_extended is Some((register, width)) { mut self.widths.insert(register, width) }
+}
+
+type BlockConstant(definition: rematerializable.ConstantDefinition, before_step: UInt64)
+
+type BlockDraft(
+  code: machine.CodeBlock,
+  operands: registers.Block,
+  constants: List[BlockConstant],
+  loop_header: Option[UInt64],
+)
+
+internal fn close_block(
+  parameters: own List[registers.VirtualRegister],
+  steps: own List[machine.MachineStep],
+  exit: own machine.Exit,
+  heat: ssa.Heat,
+) -> BlockDraft {
+  let frequency = heat.frequency
+  var code: List[machine.CodeStep] = []
+  var described: List[registers.Step] = []
+  var constants: List[BlockConstant] = []
+  var extensions = ZeroExtensions(widths: [:])
+  for (instruction: selected, pinned, clobbers, origins) in own steps {
+    let zero_extended = find_zero_extended(selected)
+    let instruction = extensions.simplify(own selected)
+    if rematerializable.find_constant(instruction) is Some(definition) {
+      let _ = mut extensions.widths.remove(definition.register)
+      mut constants.push(BlockConstant(definition: copy definition, before_step: described.length()))
+      continue
+    }
+    let (registers: located, places) = machine.list_operands(instruction)
+    let step = registers.Step(registers: own located, own places, fixed: own pinned, clobbers: registers.mask_of_registers(clobbers))
+    mut extensions.record(step, zero_extended)
+    mut described.push(own step)
+    mut code.push(machine.CodeStep(own instruction, own origins))
+  }
+  let operands, code_exit = match own exit {
+    Stop => (registers.Block.leave(own parameters, own described, frequency), machine.CodeExit.Stop)
+    Jump(target, arguments) => {
+      let successor = registers.Successor(block: target, own arguments)
+      (registers.Block.jump(own parameters, own described, own successor, frequency), machine.CodeExit.Jump(target))
+    }
+    Branch(check, test, yes, no) => {
+      let successors = [successor_of(yes), successor_of(no)]
+      (
+        registers.Block.branch(
+          own parameters, own described, machine.list_reads(check), own successors, frequency,
+        ),
+        machine.CodeExit.Branch(own check, test, yes, no),
+      )
+    }
+    BranchOrder(check, equal, below, above) => {
+      let successors = [successor_of(equal), successor_of(below), successor_of(above)]
+      (
+        registers.Block.branch(
+          own parameters, own described, machine.list_reads(check), own successors, frequency,
+        ),
+        machine.CodeExit.BranchOrder(own check, equal, below, above),
+      )
+    }
+    JumpThroughTable(address, targets) => {
+      let reads = registers.Reads(registers: [address], places: [])
+      (
+        registers.Block.branch(own parameters, own described, reads, targets.map(successor_of), frequency),
+        machine.CodeExit.JumpThroughTable,
+      )
+    }
+  }
+  BlockDraft(code: machine.CodeBlock(steps: own code, exit: own code_exit), own operands, own constants, loop_header: heat.loop_header.map(fn(header) { header.index }))
+}
+
+fn successor_of(block: UInt64) -> registers.Successor {
+  registers.Successor(block, arguments: [])
+}
+
+internal type BranchCheck(steps: List[machine.MachineStep], selected: comparison_selection.SelectedCheck)
+
+type SelectedPoint(values: List[List[machine.MachineStep]], steps: List[machine.MachineStep])
+
+internal type SelectedCode(points: List[List[SelectedPoint]], checks: Map[UInt64, BranchCheck])
+
+internal fn SelectedCode.over(blocks: List[ssa.LoweredBlock]) -> SelectedCode {
+  SelectedCode(
+    points: blocks.map(fn(block) {
+      List.generate(block.steps.length() + 1, fn(_) { SelectedPoint(values: [], steps: []) })
+    }),
+    checks: [:],
+  )
+}
+
+internal fn SelectedCode.at(mut self, point: demands.Point) -> Option[mut SelectedPoint] {
+  let selected = mut self.points.get_mut(point.block.index)?
+  let index = match point.position {
+    BeforeStep(position) => position
+    AtTerminator => integers.checked_subtract(selected.length(), 1)?
+  }
+  mut selected.get_mut(index)
+}
+
+internal fn SelectedCode.set_steps(mut self, point: demands.Point, steps: own List[machine.MachineStep]) {
+  if mut self.at(point) is Some(selected) {
+    selected.steps = own steps
+  }
+}
+
+internal fn SelectedCode.add_value(mut self, point: demands.Point, steps: own List[machine.MachineStep]) {
+  if mut self.at(point) is Some(selected) {
+    mut selected.values.push(own steps)
+  }
+}
+
+fn arrange_steps(
+  definitions: value_definitions.Definitions, uses: demands.Uses, points: own List[SelectedPoint], block: ssa.LoweredBlock,
+) -> List[machine.MachineStep] {
+  var arranged: List[machine.MachineStep] = []
+  var position: UInt64 = 0
+  for (values, steps) in own points {
+    var ordered = own values
+    mut ordered.reverse()
+    for value_steps in own ordered {
+      mut arranged.append(own value_steps)
+    }
+    mut arranged.append(own steps)
+    if block.steps.get(position) is Some(step) {
+      memory_selection.finish_load(definitions, uses, mut arranged, step)
+      position += 1
+    }
+  }
+  own arranged
+}
+
+fn list_parameters(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  block: ssa.LoweredBlock,
+) -> Option[List[registers.VirtualRegister]] {
+  var parameters: List[registers.VirtualRegister] = []
+  for parameter in block.parameters {
+    if definitions.type(parameter) is Some(_) {
+      mut parameters.push(mut uses.register_of(definitions, parameter)?)
+    }
+  }
+  Some(own parameters)
+}
+
+fn renumber_targets(targets: List[UInt64], numbers: List[UInt64]) -> Option[List[UInt64]] {
+  var renumbered: List[UInt64] = []
+  for target in targets {
+    mut renumbered.push(numbers.get(target)?)
+  }
+  Some(own renumbered)
+}
+
+fn renumber_steps(steps: mut List[machine.MachineStep], numbers: List[UInt64]) -> Option[Unit] {
+  for step in mut steps {
+    if step.instruction is LoadTableTarget(targets, position, target: address) {
+      let renumbered = renumber_targets(targets, numbers)?
+      step.instruction = machine.Instruction.LoadTableTarget(targets: own renumbered, position, target: address)
+    }
+  }
+  Some(Unit)
+}
+
+fn renumber_exit(exit: own machine.Exit, numbers: List[UInt64]) -> Option[machine.Exit] {
+  Some(match own exit {
+    Stop => machine.Exit.Stop
+    Jump(target, arguments) => machine.Exit.Jump(target: numbers.get(target)?, own arguments)
+    Branch(check, test, yes, no) => machine.Exit.Branch(
+      own check, test, yes: numbers.get(yes)?, no: numbers.get(no)?,
+    )
+    BranchOrder(check, equal, below, above) =>
+      machine.Exit.BranchOrder(
+        own check, equal: numbers.get(equal)?, below: numbers.get(below)?, above: numbers.get(above)?,
+      )
+    JumpThroughTable(address, targets) => machine.Exit.JumpThroughTable(
+      address, targets: renumber_targets(targets, numbers)?,
+    )
+  })
+}
+
+type FollowingBlock(index: UInt64, frequency: Float64)
+
+internal fn number_blocks(count: UInt64, extras: switch_selection.ExtraBlocks) -> Option[List[UInt64]] {
+  var following: Map[UInt64, List[FollowingBlock]] = [:]
+  for position, block in extras.blocks.enumerate() {
+    let index = integers.checked_add(count, position)?
+    mut following.get_or_insert(block.follows, default: []).push(FollowingBlock(index, frequency: block.heat.frequency))
+  }
+  var order: List[UInt64] = []
+  for index in 0..count {
+    mut order.push(index)
+    if mut following.get_mut(index) is Some(blocks) {
+      mut blocks.sort_by_key_stable(fn(extra) { extra.frequency })
+      for block in blocks.reversed() {
+        mut order.push(block.index)
+      }
+    }
+  }
+  var numbers: List[UInt64] = List.filled(0, count: order.length())
+  for number, block in order.enumerate() {
+    if block >= numbers.length() {
+      return None
+    }
+    numbers[block] = number
+  }
+  Some(own numbers)
+}
+
+internal fn arrange_blocks(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  code: own SelectedCode,
+  blocks: List[ssa.LoweredBlock],
+  received: own List[machine.MachineStep],
+  endings: own List[switch_selection.Ending],
+  extras: own switch_selection.ExtraBlocks,
+) -> Option[List[BlockDraft]] {
+  let numbers = number_blocks(blocks.length(), extras)?
+  var arranged: List[Option[BlockDraft]] = []
+  for _ in numbers {
+    mut arranged.push(None)
+  }
+  var (points, checks) = own code
+  mut points.reverse()
+  var steps = own received
+  var index: UInt64 = 0
+  for ending in own endings {
+    let block = blocks.get(index)?
+    mut steps.append(arrange_steps(definitions, uses, (mut points.try_pop())?, block))
+    var closing = own ending
+    if mut checks.take(index) is Some(check) {
+      mut steps.append(copy check.steps)
+      if mut closing.exit is Branch(check: branch_check, test, ..) {
+        branch_check = copy check.selected.check
+        test = check.selected.test
+      }
+    }
+    mut steps.append(own closing.steps)
+    renumber_steps(mut steps, numbers)?
+    let parameters: List[registers.VirtualRegister] = if index == 0 {
+      []
+    } else {
+      list_parameters(definitions, mut uses, block)?
+    }
+    let exit = renumber_exit(own closing.exit, numbers)?
+    let place = mut arranged.get_mut(numbers.get(index)?)?
+    let heat = definitions.profile.heat_of_block(ssa.BlockId(index))
+    place = Some(close_block(own parameters, own steps, own exit, heat))
+    steps = []
+    index = integers.checked_add(index, 1)?
+  }
+  for (ending, heat, ..) in own extras.blocks {
+    var extra_steps = own ending.steps
+    renumber_steps(mut extra_steps, numbers)?
+    let exit = renumber_exit(own ending.exit, numbers)?
+    let place = mut arranged.get_mut(numbers.get(index)?)?
+    place = Some(close_block(parameters: [], own extra_steps, own exit, heat))
+    index = integers.checked_add(index, 1)?
+  }
+  var complete: List[BlockDraft] = []
+  for draft in own arranged {
+    let Some(block) = own draft else {
+      return None
+    }
+    mut complete.push(own block)
+  }
+  Some(own complete)
+}

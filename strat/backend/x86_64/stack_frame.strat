@@ -1,0 +1,417 @@
+use backend.registers
+use backend.registers.frames
+use backend.scalar
+use backend.selection.spills
+use backend.ssa
+use backend.stack_slots
+use backend.symbol
+use backend.x86_64.conventions
+use backend.x86_64.encoding
+use backend.x86_64.machine
+use backend.x86_64.rematerializable
+use backend.x86_64.rendering
+use standard.numbers.integers
+
+internal fn describe_problem(
+  classes: own List[registers.RegisterClass],
+  constants: own List[Option[registers.MovePoint]],
+  blocks: own List[registers.Block],
+  callee_saved: UInt64,
+  needs: own List[frames.Need],
+  loop_headers: own List[Option[UInt64]],
+  loops: own List[registers.Loop],
+) -> registers.Problem
+  ensures result.constants.length() == old(constants.length())
+  ensures result.blocks.length() == old(blocks.length())
+{
+  registers.Problem(
+    own classes,
+    own constants,
+    own blocks,
+    general: registers.mask_of_registers(conventions.list_general_registers()),
+    floating_point: registers.mask_of_registers(conventions.list_vector_registers()),
+    callee_saved,
+    own needs,
+    own loop_headers,
+    own loops,
+  )
+}
+
+let page_bytes: UInt64 = 4096
+
+let largest_unprobed_frame: UInt64 = 3072
+
+let saved_register_bytes: UInt64 = 8
+
+internal type SlotOffset(bytes: UInt64)
+  invariant bytes <= ssa.greatest_stack_bytes
+
+internal type Frame(
+  slots: List[SlotOffset],
+  spills: List[SlotOffset],
+  saved: List[registers.PhysicalRegister],
+  bytes: UInt64,
+)
+  invariant bytes + saved_register_bytes * saved.length() <= ssa.greatest_stack_bytes
+
+internal fn Frame.pointer_distance(self) -> UInt64
+  ensures result <= ssa.greatest_stack_bytes
+{
+  self.bytes + saved_register_bytes * self.saved.length()
+}
+
+internal type FrameError = LargerThanStack
+
+internal fn align_up(offset: UInt64, alignment: UInt64) -> UInt64
+  requires alignment >= 1 && offset + alignment <= UInt64.maximum
+  ensures offset <= result && result < offset + alignment
+  cost time O(1)
+{
+  let excess = offset % alignment
+  if excess == 0 { offset } else { offset + (alignment - excess) }
+}
+
+internal fn register_from(physical: registers.PhysicalRegister) -> encoding.Register
+  cost time O(1)
+{
+  encoding.Register(physical.index % 16)
+}
+
+internal fn describe_need(block: machine.CodeBlock) -> frames.Need {
+  var need = frames.Need(needs_record: false, accesses_stack: false, exposes_stack: false, leaves: false)
+  for step in block.steps {
+    match step.instruction {
+      Call(_) => need.needs_record = true
+      Return | TailCall(_) => need.leaves = true
+      LoadAddress(address: (base: SlotBase(..), ..), ..) => need.exposes_stack = true
+      _ => {}
+    }
+  }
+  need.accesses_stack = machine.list_block_addresses(block).any(fn(address) {
+    address.base is SlotBase(..) | OutgoingArguments
+  })
+  need
+}
+
+internal fn find_extent(selection: Selection, proposal: registers.Proposal, frame: Frame) -> Option[frames.Extent] {
+  frames.find_extent(
+    selection.problem,
+    proposal,
+    saved: registers.mask_of_registers(frame.saved),
+    stack_pointer: conventions.general(encoding.rsp.code),
+    is_slot_address: fn(register) { selection.constants.get(register.index) is Some(Some(SlotAddress(..))) },
+  )
+}
+
+internal fn arrange_frame(
+  selection: Selection,
+  placement: stack_slots.Placement,
+  proposal: registers.Proposal,
+) -> Result[Frame, FrameError] {
+  let occupied = registers.list_occupied(selection.problem, proposal)
+  var saved: List[registers.PhysicalRegister] = []
+  for register in selection.preserved {
+    if registers.has_register(occupied, register) {
+      mut saved.push(register)
+    }
+  }
+  if selection.outgoing_bytes > ssa.greatest_stack_bytes
+    || proposal.spill_slots > ssa.greatest_stack_bytes
+    || saved.length() > ssa.greatest_stack_bytes / saved_register_bytes
+  {
+    return Err(FrameError.LargerThanStack)
+  }
+  let base = align_up(selection.outgoing_bytes, alignment: 16)
+  if base > ssa.greatest_stack_bytes || placement.bytes > ssa.greatest_stack_bytes - base {
+    return Err(FrameError.LargerThanStack)
+  }
+  var slots: List[SlotOffset] = []
+  for offset in placement.offsets {
+    if offset > ssa.greatest_stack_bytes - base {
+      return Err(FrameError.LargerThanStack)
+    }
+    mut slots.push(SlotOffset(base + offset))
+  }
+  let plan = spills.plan_spills(proposal)
+  let first_spill = align_up(base + placement.bytes, alignment: 16)
+  let saved_bytes = saved_register_bytes * saved.length()
+  let total = align_up(first_spill + plan.bytes() + saved_bytes, alignment: 16)
+  if total > ssa.greatest_stack_bytes {
+    return Err(FrameError.LargerThanStack)
+  }
+  let bytes = total - saved_bytes
+  var spill_offsets: List[SlotOffset] = []
+  for offset in plan.list_offsets(start: first_spill, end: bytes) {
+    mut spill_offsets.push(SlotOffset(offset))
+  }
+  Ok(Frame(own slots, spills: own spill_offsets, own saved, bytes))
+}
+
+internal fn enter_frame(frame: Frame, is_restored: Bool) -> Option[encoding.Code] {
+  var code = encoding.Code.empty()
+  mut code.push_register(encoding.rbp)
+  mut code.move(encoding.rbp, encoding.rsp)
+  var bytes = frame.bytes
+  if is_restored {
+    for register in frame.saved {
+      mut code.push_register(register_from(register))
+    }
+  } else if bytes > 0 {
+    bytes = frame.pointer_distance()
+  }
+  if bytes > largest_unprobed_frame {
+    mut code.append(probe_pages(bytes)?)
+  } else if bytes > 0 {
+    lower_stack(mut code, bytes)
+  }
+  Some(own code)
+}
+
+fn lower_stack(code: mut encoding.Code, bytes: UInt64)
+  requires bytes <= ssa.greatest_stack_bytes
+{
+  mut code.arithmetic_immediate(
+    encoding.Arithmetic.Subtract,
+    scalar.Width.Bits64,
+    encoding.Place.InRegister(encoding.rsp),
+    integers.from_integer[Int32, UInt64](bytes),
+  )
+}
+
+fn touch_stack(code: mut encoding.Code) {
+  mut code.arithmetic_immediate(
+    encoding.Arithmetic.Or,
+    scalar.Width.Bits32,
+    encoding.Place.InMemory(encoding.Memory.Based(base: encoding.rsp, index: None, displacement: 0)),
+    0,
+  )
+}
+
+internal fn exhaust_stack() -> List[rendering.Piece] {
+  let probe: UInt64 = 0
+  var code = encoding.Code.empty()
+  lower_stack(mut code, page_bytes)
+  touch_stack(mut code)
+  [rendering.Piece.Label(probe), rendering.Piece.Straight(own code), rendering.Piece.Jump(jump: encoding.Jump.Always, target: probe)]
+}
+
+fn probe_pages(bytes: UInt64) -> Option[encoding.Code] {
+  let pages = bytes / page_bytes
+  var code = encoding.Code.empty()
+  touch_stack(mut code)
+  if pages > 0 {
+    var page = encoding.Code.empty()
+    lower_stack(mut page, page_bytes)
+    touch_stack(mut page)
+    mut page.arithmetic_immediate(
+      encoding.Arithmetic.Subtract,
+      scalar.Width.Bits64,
+      encoding.Place.InRegister(encoding.r11),
+      1,
+    )
+    mut code.load_immediate(encoding.r11, pages)
+    mut code.repeat_while(encoding.Condition.NotEqual, page)?
+  }
+  if bytes % page_bytes > 0 {
+    lower_stack(mut code, bytes % page_bytes)
+    touch_stack(mut code)
+  }
+  Some(own code)
+}
+
+internal fn restore_frame(frame: Frame) -> Option[encoding.Code] {
+  var code = encoding.Code.empty()
+  let is_lowered = frame.bytes > 0
+  if is_lowered && frame.saved.is_empty() {
+    mut code.move(encoding.rsp, encoding.rbp)
+  } else if is_lowered {
+    let saved_bytes = integers.try_from_integer[Int32, UInt64](
+      integers.checked_multiply(frame.saved.length(), 8)?,
+    ).ok()?
+    mut code.load_address(
+      encoding.rsp,
+      encoding.Memory.Based(
+        base: encoding.rbp,
+        index: None,
+        displacement: integers.checked_subtract(0, saved_bytes)?,
+      ),
+    )
+  }
+  for register in frame.saved.reversed() {
+    mut code.pop_register(register_from(register))
+  }
+  mut code.pop_register(encoding.rbp)
+  Some(own code)
+}
+
+internal fn cross_boundary(frame: Frame, crossing: Option[frames.Crossing]) -> Option[encoding.Code] {
+  match crossing {
+    Some(Enter(is_restored)) => enter_frame(frame, is_restored)
+    Some(Leave) => restore_frame(frame)
+    None => Some(encoding.Code.empty())
+  }
+}
+
+let largest_memory_offset: Int32 = 0x6000_0000
+
+internal fn Frame.locate(self, displacement: Int32, index: Option[encoding.Index]) -> BoundedMemory
+  requires -machine.largest_displacement <= displacement && displacement <= largest_memory_offset
+{
+  let from_stack = encoding.Memory.Based(base: encoding.rsp, index, displacement)
+  let from_pointer = encoding.Memory.Based(
+    base: encoding.rbp,
+    index,
+    displacement: displacement - integers.from_integer[Int32, UInt64](self.pointer_distance()),
+  )
+  if from_pointer.trailing_bytes() < from_stack.trailing_bytes() { from_pointer } else { from_stack }
+}
+
+internal fn Frame.spill_memory(self, slot: UInt64) -> Option[encoding.Memory] {
+  let offset = self.spills.get(slot)?
+  Some(self.locate(integers.from_integer[Int32, UInt64](offset.bytes), index: None))
+}
+
+internal fn Frame.place(self, location: registers.Location) -> Result[encoding.Place, LocationError] {
+  match location {
+    InRegister(physical) => Ok(encoding.Place.InRegister(register_from(physical)))
+    InSpillSlot(slot) => match self.spill_memory(slot) {
+      Some(memory) => Ok(encoding.Place.InMemory(own memory))
+      None => Err(LocationError.UnknownSpillSlot(slot))
+    }
+  }
+}
+
+internal type BoundedMemory: encoding.Memory
+  invariant self.displacement() <= largest_memory_offset
+
+type LocationError =
+  | MissingLocation
+  | StackPointerIndex
+  | UnknownSlot(slot: UInt64)
+  | UnknownSpillSlot(slot: UInt64)
+
+fn encode_index(
+  index: Option[machine.AddressIndex[encoding.Register]],
+) -> Result[Option[encoding.Index], LocationError] {
+  match index {
+    Some(index) => {
+      if index.register.code == 4 {
+        return Err(LocationError.StackPointerIndex)
+      }
+      Ok(Some(encoding.Index(register: index.register, scale: index.scale)))
+    }
+    None => Ok(None)
+  }
+}
+
+internal fn Frame.locate_slot(
+  self,
+  slot: UInt64,
+  index: Option[encoding.Index],
+  displacement: machine.Displacement,
+) -> Result[BoundedMemory, LocationError] {
+  let start = self.slots.get(slot).ok_or(LocationError.UnknownSlot(slot))?
+  Ok(self.locate(integers.from_integer[Int32, UInt64](start.bytes) + displacement.bytes, index))
+}
+
+internal fn Frame.resolve(
+  self, is_framed: Bool, address: machine.Address[encoding.Register],
+) -> Result[BoundedMemory, LocationError] {
+  let displacement = address.displacement.bytes
+  match address.base {
+    InRegister(register: base, index) =>
+      Ok(encoding.Memory.Based(base, index: encode_index(index)?, displacement).with_shortest_base())
+    SlotBase(slot, index) => self.locate_slot(slot, index: encode_index(index)?, address.displacement)
+    SymbolBase(item) => Ok(encoding.Memory.AtSymbol(referent: symbol.Referent.Defined(item), offset: displacement))
+    IncomingArguments if is_framed =>
+      Ok(encoding.Memory.Based(base: encoding.rbp, index: None, displacement: displacement + 16))
+    IncomingArguments => Ok(encoding.Memory.Based(base: encoding.rsp, index: None, displacement: displacement + 8))
+    OutgoingArguments => Ok(encoding.Memory.Based(base: encoding.rsp, index: None, displacement))
+  }
+}
+
+type Cursor(register: UInt64, place: UInt64)
+
+internal fn Cursor.take_register(
+  mut self, locations: registers.StepLocations,
+) -> Result[encoding.Register, LocationError] {
+  if self.register >= locations.registers.length() {
+    return Err(LocationError.MissingLocation)
+  }
+  self.register += 1
+  Ok(register_from(locations.registers[self.register - 1]))
+}
+
+internal fn Cursor.take_place(
+  mut self, locations: registers.StepLocations,
+) -> Result[registers.Location, LocationError] {
+  if self.place >= locations.places.length() {
+    return Err(LocationError.MissingLocation)
+  }
+  self.place += 1
+  Ok(locations.places[self.place - 1])
+}
+
+internal fn Cursor.take_memory(
+  mut self,
+  frame: Frame,
+  is_framed: Bool,
+  locations: registers.StepLocations,
+  address: machine.Address[registers.VirtualRegister],
+) -> Result[BoundedMemory, LocationError] {
+  frame.resolve(is_framed, address.map(fn(_) modifies self { mut self.take_register(locations) })?)
+}
+
+internal fn Cursor.locate_operand(
+  mut self,
+  frame: Frame,
+  is_framed: Bool,
+  locations: registers.StepLocations,
+  operand: machine.Operand,
+) -> Result[encoding.Place, LocationError] {
+  match operand {
+    Located(_) => frame.place(mut self.take_place(locations)?)
+    Loaded(address) => Ok(encoding.Place.InMemory(mut self.take_memory(frame, is_framed, locations, address)?))
+  }
+}
+
+internal fn locate(
+  frame: Frame,
+  is_framed: Bool,
+  instruction: machine.Instruction[registers.VirtualRegister, machine.Operand, machine.Address[registers.VirtualRegister], machine.TiedRegisters],
+  locations: registers.StepLocations,
+) -> Result[machine.Instruction[encoding.Register, encoding.Place, BoundedMemory, encoding.Register], LocationError] {
+  var cursor = Cursor(register: 0, place: 0)
+  machine.map_operands(
+    instruction,
+    map_register: fn(_, _) modifies cursor { mut cursor.take_register(locations) },
+    map_place: fn(operand) modifies cursor { mut cursor.locate_operand(frame, is_framed, locations, operand) },
+    map_memory: fn(address) modifies cursor { mut cursor.take_memory(frame, is_framed, locations, address) },
+    map_tied: fn(_) modifies cursor { mut cursor.take_register(locations) },
+  )
+}
+
+internal fn locate_check(
+  frame: Frame,
+  is_framed: Bool,
+  check: machine.Check[registers.VirtualRegister, machine.Operand],
+  locations: registers.StepLocations,
+) -> Result[machine.Check[encoding.Register, encoding.Place], LocationError] {
+  var cursor = Cursor(register: 0, place: 0)
+  machine.map_check(
+    check,
+    map_register: fn(_, _) modifies cursor { mut cursor.take_register(locations) },
+    map_place: fn(operand) modifies cursor { mut cursor.locate_operand(frame, is_framed, locations, operand) },
+  )
+}
+
+internal type Selection(
+  problem: registers.Problem,
+  blocks: List[machine.CodeBlock],
+  constants: List[Option[rematerializable.Rematerializable]],
+  outgoing_bytes: UInt64,
+  preserved: List[registers.PhysicalRegister],
+)
+  invariant blocks.length() == problem.blocks.length()
+  invariant constants.length() == problem.constants.length()
+  invariant forall i in 0..preserved.length() => preserved[i].index < 16

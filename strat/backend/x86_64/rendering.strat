@@ -1,0 +1,361 @@
+use backend.object
+use backend.scalar.pieces
+use backend.ssa
+use backend.symbol
+use backend.x86_64.encoding
+use backend.x86_64.machine
+use standard.numbers.integers
+use standard.ordering
+
+fn emit_jump(pieces: mut List[Piece], jump: encoding.Jump, target: UInt64) {
+  mut pieces.push(Piece.Jump(jump, target))
+}
+
+fn emit_conditional_branch(
+  pieces: mut List[Piece], condition: encoding.Condition, yes: UInt64, no: UInt64, next: Option[UInt64],
+) {
+  if next == Some(yes) { return emit_jump(mut pieces, encoding.Jump.When(condition.inverted()), target: no) }
+  emit_jump(mut pieces, encoding.Jump.When(condition), target: yes)
+  if next != Some(no) { emit_jump(mut pieces, encoding.Jump.Always, target: no) }
+}
+
+fn emit_float_equality_branch(pieces: mut List[Piece], same: UInt64, other: UInt64, next: Option[UInt64]) {
+  emit_jump(mut pieces, encoding.Jump.When(encoding.Condition.Parity), target: other)
+  emit_conditional_branch(mut pieces, encoding.Condition.Equal, yes: same, no: other, next)
+}
+
+internal fn emit_branch(
+  pieces: mut List[Piece], test: machine.FlagTest, yes: UInt64, no: UInt64, next: Option[UInt64],
+) {
+  match test {
+    When(condition) => emit_conditional_branch(mut pieces, condition, yes, no, next)
+    WhenOrderedEqual => emit_float_equality_branch(mut pieces, same: yes, other: no, next)
+    WhenUnorderedOrNotEqual => emit_float_equality_branch(mut pieces, same: no, other: yes, next)
+  }
+}
+
+internal fn emit_branch_order(
+  pieces: mut List[Piece], equal: UInt64, below: UInt64, above: UInt64, next: Option[UInt64],
+) {
+  if next == Some(equal) {
+    mut pieces.push(Piece.Jump(jump: encoding.Jump.When(encoding.Condition.Below), target: below))
+    mut pieces.push(Piece.Jump(jump: encoding.Jump.When(encoding.Condition.Above), target: above))
+    return
+  }
+  mut pieces.push(Piece.Jump(jump: encoding.Jump.When(encoding.Condition.Equal), target: equal))
+  if next == Some(below) {
+    mut pieces.push(Piece.Jump(jump: encoding.Jump.When(encoding.Condition.Above), target: above))
+    return
+  }
+  mut pieces.push(Piece.Jump(jump: encoding.Jump.When(encoding.Condition.Below), target: below))
+  if next != Some(above) {
+    mut pieces.push(Piece.Jump(jump: encoding.Jump.Always, target: above))
+  }
+}
+
+internal fn finish_fragment(item: symbol.Symbol, name: String, rendered: own Rendered) -> object.Fragment {
+  let (code, lines) = own rendered
+  object.Fragment(
+    symbol: item,
+    name: copy name,
+    section: object.Section.Code,
+    alignment: 16,
+    bytes: own code.bytes,
+    references: own code.references,
+    lines: Some(own lines),
+  )
+}
+
+internal type Piece =
+  | Straight(code: encoding.Code)
+  | Label(label: UInt64)
+  | Jump(jump: encoding.Jump, target: UInt64)
+  | LabelAddress(register: encoding.Register, target: UInt64)
+  | Offsets(base: UInt64, targets: List[UInt64])
+  | ReturnAddress(origins: List[ssa.Origin])
+
+type Rendered(code: encoding.Code, lines: List[object.LineEntry])
+
+fn measure(piece: Piece, is_long: Bool) -> Option[UInt64] {
+  match piece {
+    Straight(code) => Some(code.length())
+    Label(_) | ReturnAddress(_) => Some(0)
+    Jump(jump, ..) => Some(if is_long { jump.long_length() } else { encoding.short_jump_length })
+    LabelAddress(..) => Some(encoding.relative_address_length)
+    Offsets(targets, ..) => integers.checked_multiply(targets.length(), 4)
+  }
+}
+
+fn locate_labels(pieces: List[Piece], long_jumps: Set[UInt64]) -> Option[Map[UInt64, UInt64]] {
+  var labels: Map[UInt64, UInt64] = [:]
+  var offset: UInt64 = 0
+  for index, piece in pieces.enumerate() {
+    if piece is Label(label) {
+      mut labels.insert(label, offset)
+    }
+    offset = integers.checked_add(offset, measure(piece, is_long: long_jumps.contains(index))?)?
+  }
+  Some(own labels)
+}
+
+fn distance_between(end: UInt64, target: UInt64) -> Option[Int64] {
+  integers.checked_subtract(
+    integers.try_from_integer[Int64, UInt64](target).ok()?,
+    integers.try_from_integer[Int64, UInt64](end).ok()?,
+  )
+}
+
+type PendingJump(piece: UInt64, target_label: UInt64, growth: UInt64)
+
+type RelaxJump(piece: UInt64, target_piece: UInt64, growth: UInt64)
+
+transparent proof fn count_short(is_long: List[Bool], count: UInt64) -> UInt64
+  requires count <= is_long.length()
+  ensures result <= count
+  decreases count
+{
+  if count == 0 {
+    0
+  } else {
+    count_short(is_long, count: count - 1) + (if is_long[count - 1] { 0 } else { 1 })
+  }
+}
+
+theorem setting_long_decreases_short(before: List[Bool], after: List[Bool], target: UInt64, count: UInt64)
+  requires before.length() == after.length()
+  requires target < before.length() && count <= before.length()
+  requires !before[target] && after[target]
+  requires forall i in 0..before.length() => i != target ==> after[i] == before[i]
+  ensures count_short(after, count) + (if target < count { 1 } else { 0 }) == count_short(before, count)
+  decreases count
+{
+  if count > 0 {
+    if count - 1 != target {
+      assert after[count - 1] == before[count - 1]
+    }
+    setting_long_decreases_short(before, after, target, count: count - 1)
+  }
+}
+
+fn fenwick_add(tree: mut List[UInt64], index: UInt64, delta: UInt64) -> Option[Unit]
+  requires index + 1 < tree.length()
+  ensures tree.length() == old(tree.length())
+  cost allocations == 0
+{
+  var position = index + 1
+  while position < tree.length()
+    invariant position > 0
+    invariant tree.length() == old(tree.length())
+    decreases tree.length() - position
+    cost allocations == 0
+  {
+    tree[position] = integers.checked_add(tree[position], delta)?
+    let step = position - (position & (position - 1))
+    let Some(next) = integers.checked_add(position, step) else {
+      break
+    }
+    position = next
+  }
+  Some(Unit)
+}
+
+fn fenwick_sum(tree: List[UInt64], index: UInt64) -> Option[UInt64]
+  requires index + 1 < tree.length()
+  cost allocations == 0
+{
+  var total: UInt64 = 0
+  var position = index + 1
+  while position > 0
+    invariant position < tree.length()
+    decreases position
+    cost allocations == 0
+  {
+    total = integers.checked_add(total, tree[position])?
+    position = position & (position - 1)
+  }
+  Some(total)
+}
+
+fn first_jump_after(jumps: List[RelaxJump], piece: UInt64) -> UInt64
+  ensures result <= jumps.length()
+  cost time O(log(jumps.length()))
+  cost allocations == 0
+{
+  var low: UInt64 = 0
+  var high = jumps.length()
+  while low < high
+    invariant low <= high && high <= jumps.length()
+    decreases high - low
+    cost time O(log(jumps.length()) - log(high - low))
+    cost allocations == 0
+  {
+    let middle = low + (high - low) / 2
+    if jumps[middle].piece <= piece {
+      low = middle + 1
+    } else {
+      high = middle
+    }
+  }
+  low
+}
+
+fn jump_is_distant(
+  base_ends: List[UInt64],
+  added: List[UInt64],
+  jump: RelaxJump,
+) -> Option[Bool]
+  requires added.length() == base_ends.length() + 1
+  requires jump.piece < base_ends.length() && jump.target_piece < base_ends.length()
+{
+  let end = integers.checked_add(base_ends[jump.piece], fenwick_sum(added, index: jump.piece)?)?
+  let target = integers.checked_add(base_ends[jump.target_piece], fenwick_sum(added, index: jump.target_piece)?)?
+  let distance = distance_between(end, target)?
+  Some(integers.try_from_integer[Int8, Int64](distance).is_err())
+}
+
+fn relax(pieces: List[Piece]) -> Option[Set[UInt64]] {
+  let piece_count = pieces.length()
+  let tree_length = integers.checked_add(piece_count, 1)?
+  var base_ends: List[UInt64] = []
+  var label_pieces: Map[UInt64, UInt64] = [:]
+  var raw_jumps: List[PendingJump] = []
+  var offset: UInt64 = 0
+  for index, piece in pieces.enumerate()
+    invariant base_ends.length() == visited.length()
+    invariant forall i in 0..raw_jumps.length() => raw_jumps[i].piece < piece_count
+  {
+    if piece is Label(label) {
+      mut label_pieces.insert(label, index)
+    } else if piece is Jump(jump, target) {
+      mut raw_jumps.push(PendingJump(piece: index, target_label: target, growth: jump.long_length() - encoding.short_jump_length))
+    }
+    offset = integers.checked_add(offset, measure(piece, is_long: false)?)?
+    mut base_ends.push(offset)
+  }
+  if raw_jumps.is_empty() {
+    return Some([])
+  }
+  var jumps: List[RelaxJump] = []
+  for entry in raw_jumps
+    invariant forall i in 0..jumps.length() =>
+      jumps[i].piece < piece_count && jumps[i].target_piece < piece_count
+  {
+    let target_piece = label_pieces.get(entry.target_label)?
+    if target_piece >= piece_count {
+      return None
+    }
+    mut jumps.push(RelaxJump(piece: entry.piece, target_piece, growth: entry.growth))
+  }
+  let jump_count = jumps.length()
+  var is_long: List[Bool] = List.filled(false, count: jump_count)
+  var added: List[UInt64] = List.filled(0, count: tree_length)
+  var worklist: List[UInt64] = []
+  var watchers: List[List[UInt64]] = List.filled([], count: jump_count)
+  for index in 0..jump_count
+    invariant is_long.length() == jump_count
+    invariant added.length() == tree_length
+    invariant watchers.length() == jump_count
+    invariant forall i in 0..worklist.length() => worklist[i] < jump_count
+    invariant forall i in 0..watchers.length() =>
+      forall j in 0..watchers[i].length() => watchers[i][j] < jump_count
+  {
+    let jump = jumps[index]
+    let distance = distance_between(end: base_ends[jump.piece], target: base_ends[jump.target_piece])?
+    if integers.try_from_integer[Int8, Int64](distance).is_err() {
+      is_long[index] = true
+      offset = integers.checked_add(offset, jump.growth)?
+      fenwick_add(mut added, index: jump.piece, delta: jump.growth)?
+      mut worklist.push(index)
+    } else {
+      let low = ordering.min(jump.piece, jump.target_piece)
+      let high = ordering.max(jump.piece, jump.target_piece)
+      var other = first_jump_after(jumps, piece: low)
+      while other < jump_count && jumps[other].piece < high
+        invariant watchers.length() == jump_count
+        invariant forall i in 0..watchers.length() =>
+          forall j in 0..watchers[i].length() => watchers[i][j] < jump_count
+        decreases jump_count - other
+      {
+        mut watchers[other].push(index)
+        other += 1
+      }
+    }
+  }
+  while !worklist.is_empty()
+    invariant is_long.length() == jump_count
+    invariant added.length() == tree_length
+    invariant forall i in 0..worklist.length() => worklist[i] < jump_count
+    decreases 2 * count_short(is_long, count: jump_count) + worklist.length()
+  {
+    proof let entry_measure = 2 * count_short(is_long, count: jump_count) + worklist.length()
+    let lengthened = mut worklist.pop()
+    for watcher in watchers[lengthened]
+      invariant is_long.length() == jump_count
+      invariant added.length() == tree_length
+      invariant forall i in 0..worklist.length() => worklist[i] < jump_count
+      invariant 2 * count_short(is_long, count: jump_count) + worklist.length() < entry_measure
+    {
+      if !is_long[watcher] && jump_is_distant(base_ends, added, jump: jumps[watcher])? {
+        proof let before = is_long
+        is_long[watcher] = true
+        proof {
+          setting_long_decreases_short(before, after: is_long, target: watcher, count: jump_count)
+        }
+        offset = integers.checked_add(offset, jumps[watcher].growth)?
+        fenwick_add(mut added, index: jumps[watcher].piece, delta: jumps[watcher].growth)?
+        mut worklist.push(watcher)
+      }
+    }
+  }
+  var long_jumps: Set[UInt64] = []
+  for index, jump in jumps.enumerate() {
+    if is_long[index] {
+      mut long_jumps.insert(jump.piece)
+    }
+  }
+  Some(own long_jumps)
+}
+
+fn push_distance(code: mut encoding.Code, distance: Int64) -> Option[Unit] {
+  mut code.push_word(integers.try_from_integer[Int32, Int64](distance).ok()?.to_unsigned_bits())
+  Some(Unit)
+}
+
+internal fn render(pieces: List[Piece]) -> Option[Rendered] {
+  let long_jumps = relax(pieces)?
+  let labels = locate_labels(pieces, long_jumps)?
+  var code = encoding.Code.empty()
+  var lines: List[object.LineEntry] = []
+  for index, piece in pieces.enumerate() {
+    let is_long = long_jumps.contains(index)
+    let end = integers.checked_add(code.length(), measure(piece, is_long)?)?
+    match piece {
+      Straight(code: straight) => mut code.append(straight)
+      Label(_) => {}
+      Jump(jump, target) => {
+        let distance = distance_between(end, target: labels.get(target)?)?
+        if is_long {
+          mut code.jump_long(jump, integers.try_from_integer[Int32, Int64](distance).ok()?)
+        } else {
+          mut code.jump_short(jump, integers.try_from_integer[Int8, Int64](distance).ok()?)
+        }
+      }
+      LabelAddress(register, target) => {
+        let distance = distance_between(end, target: labels.get(target)?)?
+        mut code.load_relative_address(register, integers.try_from_integer[Int32, Int64](distance).ok()?)
+      }
+      Offsets(base, targets) => {
+        let start = labels.get(base)?
+        for target in targets {
+          push_distance(mut code, distance_between(end: start, target: labels.get(target)?)?)?
+        }
+      }
+      ReturnAddress(origins) => {
+        for origin in origins {
+          mut lines.push(object.LineEntry(offset: end, sites: origin.sites, site_index: origin.index))
+        }
+      }
+    }
+  }
+  Some(Rendered(own code, own lines))
+}
