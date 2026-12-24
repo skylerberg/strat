@@ -61,7 +61,6 @@ type Function(
   nested: Nested,
   task: Option[tasks.Entered],
   returned: Option[layout.Layout],
-  returned_type: types.Type,
   result_address: Option[ssa.ValueId],
   returned_local: Option[UInt64],
 )
@@ -88,7 +87,7 @@ fn Flow.end_iteration(self, writer: mut emission.Writer, head: UInt64)
   mut writer.repeat(open.loop, arguments)
 }
 
-fn find_returned_local(body: mir.GraphBody) -> Option[UInt64]
+fn find_returned_local(body: mir.Body[mir.Executable]) -> Option[UInt64]
   uses Panic
 {
   var returned: Option[UInt64] = None
@@ -118,8 +117,8 @@ fn reserve_locals(
     let info = locals.body.locals[local]
     if locals.bindings.contains(local) { continue }
     match info.holding {
-      Place | Viewed => {}
-      Pointer => {
+      Place | ViewedPlace => {}
+      PlaceAddress => {
         mut locals.bindings.insert(local, places.Binding.Through(mut locals.reserve(mut output.writer, local, callables.environment_layout)))
       }
       Value => {
@@ -141,11 +140,8 @@ fn bind_viewed(
 )
   uses Panic, RunForever
 {
-  let View(viewed) = locals.body.locals[local].local_type else { Panic.crash("a local that names a place is no view") }
   let located = places.locate(mut layouts, mut output, locals, source)
-  let entered = places.enter_borrows(mut layouts, mut output, own located)
-  let named = places.TypedLocation(location: own entered.location, type: copy viewed)
-  mut locals.bindings.insert(local, places.Binding.Viewed(own named))
+  mut locals.bindings.insert(local, places.Binding.Viewed(own located))
 }
 
 fn bind(
@@ -157,41 +153,32 @@ fn bind(
 )
   uses Panic, RunForever
 {
-  if locals.body.locals[local].holding is Viewed { return bind_viewed(mut layouts, mut output, mut locals, local, source) }
-  let located = places.locate(mut layouts, mut output, locals, source)
-  let expected = locals.body.locals[local].local_type
-  let entered = places.enter_as(mut layouts, mut output.writer, own located, expected)
-  let contents = mut layouts.find(expected)
-  let is_unwrapped = expected is View(viewed) && !(entered.type is View(_)) && !layouts.is_header(viewed)
-  let location = if is_unwrapped {
-    let slot = mut locals.reserve(mut output.writer, local, contents)
-    let held = operands.read_as(mut layouts, mut output, entered, expected)
-    values.write_value(layouts.layouts(), mut output.writer, slot, held, is_move: false)
-    own slot
-  } else {
-    own entered.location
+  if locals.body.locals[local].holding is ViewedPlace {
+    return bind_viewed(mut layouts, mut output, mut locals, local, source: holdings.enter_viewed(source))
   }
+  let located = places.locate(mut layouts, mut output, locals, source)
   if locals.bindings.get(local) is Some(Through(pointer)) {
-    let address = values.address_of(mut output.writer, location, bytes: contents.size)
+    let contents = mut layouts.find(located.type)
+    let address = values.address_of(mut output.writer, located.location, bytes: contents.size)
     return pointer.store(mut output.writer, scalar.Scalar.Pointer, address)
   }
-  mut locals.bindings.insert(local, places.Binding.At(own location))
+  mut locals.bindings.insert(local, places.Binding.At(own located.location))
 }
 
-fn lower_basic(
+fn lower_instruction(
   layouts: mut type_layouts.TypeLayouts,
   callees: mut callable_table.CallableTable,
   output: mut places.Output,
   locals: mut places.Locals,
-  capabilities: capabilities_module.Capabilities,
-  basic: mir.Basic,
+  capabilities: mut capabilities_module.Capabilities,
+  instruction: mir.Instruction,
   origin: core.Origin,
 ) -> calls.Completion
   uses Panic, RunForever
 {
-  match basic {
-    Assign(target, value, ..) if target.whole_local() is Some(local) && locals.body.locals[local].holding is Viewed => {
-      let source = holdings.find_read_place(value).expect("a local that names a place is assigned a value")
+  match instruction {
+    Assign(target, value, ..) if target.whole_local() is Some(local) && locals.body.locals[local].holding is ViewedPlace => {
+      let source = holdings.find_viewed_place(value).expect("a local that names a place is assigned a value")
       bind_viewed(mut layouts, mut output, mut locals, local, source)
     }
     Assign(target, value, ..) => {
@@ -200,9 +187,7 @@ fn lower_basic(
     }
     Call(destination, call) =>
       return calls.lower_call(mut layouts, mut callees, mut output, locals, capabilities, call, destination)
-    Bind(local, source, ..) => if !(locals.body.locals[local].kind is Source(storage: Proof, ..)) {
-      bind(mut layouts, mut output, mut locals, local, source)
-    }
+    Bind(local, source, ..) => bind(mut layouts, mut output, mut locals, local, source)
     Assert(condition, message) => {
       let holds = scalars.read_number(mut layouts, mut output, locals, condition)
       let site = mut output.enter(origin)
@@ -210,11 +195,13 @@ fn lower_basic(
     }
     Echo(text) => {
       let located = operands.locate_operand(mut layouts, mut output, locals, text)
-      let stored = places.open_storage(mut layouts, places.enter_view(mut layouts, mut output.writer, located))
+      let stored = places.open_storage(mut layouts, located)
       let site = mut output.enter(origin)
       expansion.echo_text(layouts.layouts(), mut output.writer, stored, site)
     }
-    Live(_) | Dead(_) | LoanStart(..) | LoanEnd(_) => {}
+    ProvideStart(provided, can_use_tasks, ..) =>
+      mut capabilities.start_provide(mut layouts, mut output, locals, provided, can_use_tasks)
+    ProvideEnd => mut capabilities.end_provide()
   }
   calls.Completion.Completes
 }
@@ -225,21 +212,19 @@ fn lower_statement(
   output: mut places.Output,
   locals: mut places.Locals,
   capabilities: mut capabilities_module.Capabilities,
-  statement: mir.GraphStatement,
+  statement: mir.Statement[mir.Executable],
 ) -> calls.Completion
   uses Panic, RunForever
 {
   match statement.kind {
-    Basic(basic) => return lower_basic(mut layouts, mut callees, mut output, mut locals, capabilities, basic, statement.origin)
-    ProofWrite(..) => {}
-    ProvideStart(provided, can_use_tasks, ..) =>
-      mut capabilities.start_provide(mut layouts, mut output, locals, provided, can_use_tasks)
-    ProvideEnd => mut capabilities.end_provide()
-    Drop(place) => {
+    Run(instruction) =>
+      return lower_instruction(mut layouts, mut callees, mut output, mut locals, mut capabilities, instruction, statement.origin)
+    Added(EndStorage(_)) => {}
+    Added(Drop(place)) => {
       let dropped = places.locate(mut layouts, mut output, locals, place)
       structures.drop_located(mut layouts, mut callees, mut output, dropped)
     }
-    DropVariantStorage(place, variant) => {
+    Added(DropVariantStorage(place, variant)) => {
       let sum = places.locate(mut layouts, mut output, locals, place)
       structures.free_variant_box(mut layouts, mut output, sum, variant)
     }
@@ -295,21 +280,15 @@ fn pull_iterations(
   mut flow.jump(output.writer, head.after)
   mut output.writer.resume(arms.element)
   let element = iterations.locate_element(mut layouts, mut output.writer, pulled)
-  let part_type = locals.body.locals[head.part].local_type
-  if element.type != part_type && element.type is View(_) && !(part_type is View(_)) {
-    let viewed = places.enter_view(mut layouts, mut output.writer, element)
-    mut locals.bindings.insert(head.part, places.Binding.At(own viewed.location))
-  } else {
-    let value = operands.read_as(mut layouts, mut output, element, part_type)
-    if !(value is Nothing) {
-      let part = locals.locate(mut layouts, mut output.writer, head.part)
-      values.write_value(layouts.layouts(), mut output.writer, part, value, is_move: true)
-    }
+  let value = operands.read_located(mut layouts, mut output.writer, element)
+  if !(value is Nothing) {
+    let part = locals.locate(mut layouts, mut output.writer, head.part)
+    values.write_value(layouts.layouts(), mut output.writer, part, value, is_move: true)
   }
   mut flow.jump(output.writer, head.body.entry)
 }
 
-fn find_reachable_rest(body: mir.GraphBody, rest: Option[UInt64]) -> Option[UInt64]
+fn find_reachable_rest(body: mir.Body[mir.Executable], rest: Option[UInt64]) -> Option[UInt64]
   uses Panic
 {
   let block = body.blocks[rest?]
@@ -325,8 +304,7 @@ fn switch_variant(
 )
   uses Panic, RunForever
 {
-  let borrowed = places.locate(mut layouts, mut output, locals, choice.subject)
-  let sum = places.enter_borrows(mut layouts, mut output, own borrowed)
+  let sum = places.locate(mut layouts, mut output, locals, choice.subject)
   let contents = mut layouts.find(sum.type)
   let Sum(payloads, ..) = values.read_parts(layouts.layouts(), contents) else {
     Panic.crash("a switch selects a variant of a type without variants")
@@ -369,7 +347,7 @@ fn return_operand(
     return
   }
   let value = match returned {
-    Some(operand) => operands.read_operand_as(mut layouts, mut output, locals, operand, function.returned_type).value
+    Some(operand) => operands.read_operand(mut layouts, mut output, locals, operand).value
     None => values.Value.Nothing
   }
   values.return_value(
@@ -431,7 +409,7 @@ fn run_group(
   continue_after(mut output)
 }
 
-fn ends_task(function: Function, body: mir.GraphBody, head: UInt64) -> Bool
+fn ends_task(function: Function, body: mir.Body[mir.Executable], head: UInt64) -> Bool
   uses Panic
 {
   function.task is Some(entered) && body.blocks[head].terminator is For(looped)
@@ -447,7 +425,7 @@ fn end_block(
   flow: mut Flow,
   function: Function,
   index: UInt64,
-  basic: mir.BasicBlock,
+  basic: mir.BasicBlock[mir.Executable],
   lowered: mut List[places.Lowered],
 )
   uses Panic, RunForever
@@ -534,7 +512,7 @@ fn lower_block(
   flow: mut Flow,
   function: Function,
   index: UInt64,
-  basic: mir.BasicBlock,
+  basic: mir.BasicBlock[mir.Executable],
   lowered: mut List[places.Lowered],
 )
   uses Panic, RunForever
@@ -546,11 +524,11 @@ fn lower_block(
       lower_statement(mut layouts, mut callees, mut output, mut locals, mut capabilities, statement)
     }
     if completion is Diverges { return }
-    if statement.kind is Basic(Bind(local, ..)) && locals.bindings.get(local) is Some(At(_)) {
+    if statement.kind is Run(Bind(local, ..)) && locals.bindings.get(local) is Some(At(_)) {
       provenance.relate_local(mut layouts, mut output.writer, locals, function.nested.dependencies, local)
     }
     mut output.writer.end_statement()
-    if statement.kind is Basic(Dead(dead)) { locals.end_storage(mut output.writer, dead) }
+    if statement.kind is Added(EndStorage(ended)) { locals.end_storage(mut output.writer, ended) }
   }
   end_block(mut layouts, mut callees, mut output, mut locals, capabilities, mut flow, function, index, basic, mut lowered)
 }
@@ -628,7 +606,7 @@ fn lower_body(
   dispatch: view callable.Dispatch,
   root: symbol.Symbol,
   entry: own Entry,
-  body: view mir.GraphBody,
+  body: view mir.Body[mir.Executable],
   dependencies: view mir.BodyDependencies,
   constants: choices.FindConstant,
   lowered: mut List[places.Lowered],
@@ -675,7 +653,6 @@ fn lower_body(
     nested: Nested(dispatch, root: copy root, dependencies, own entry_locals, are_checked, constants),
     task: None,
     returned,
-    returned_type: copy signature.output,
     result_address,
     returned_local,
   )
@@ -686,7 +663,7 @@ fn lower_body(
 fn lower_task(
   layouts: mut type_layouts.TypeLayouts,
   callees: mut callable_table.CallableTable,
-  body: view mir.GraphBody,
+  body: view mir.Body[mir.Executable],
   nested: Nested,
   name: symbol.Symbol,
   work: tasks.Work,
@@ -697,7 +674,6 @@ fn lower_task(
 {
   let entered = mut callees.find_closure(mut layouts, tasks.find_work_type(layouts.definitions()))
   let opened = values.open_function(name, entered.callable)
-  let returned_type = copy entered.written.output
   let (writer, parameters, returned, result_address) = own opened
   let environment = parameters[0].held()
   var output = places.Output.create(own writer, nested.root, name, nested.are_checked)
@@ -714,7 +690,6 @@ fn lower_task(
     nested: copy nested,
     task: Some(tasks.Entered(task: copy work.task, group: received.group)),
     returned,
-    own returned_type,
     result_address,
     returned_local: None,
   )
