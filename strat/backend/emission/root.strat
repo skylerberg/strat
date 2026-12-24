@@ -421,6 +421,8 @@ public opaque type Body(
   relations: List[Relation],
   values: List[Value],
   blocks: List[Block],
+  constant_slots: List[ssa.SlotId],
+  known_parameters: List[ParameterBinding],
 )
   invariant !blocks.is_empty()
   invariant parameters.length() == names.header.function.signature.parameters().length()
@@ -1481,7 +1483,7 @@ public fn strip_memory_ssa(draft: ssa.Draft) -> Option[Body] {
   if blocks.length() != total_count {
     return None
   }
-  Some(Body(own names, own parameters, own relations, own values, own blocks))
+  Some(Body(own names, own parameters, own relations, own values, own blocks, constant_slots: [], known_parameters: []))
 }
 
 fn restore_value(value: own Value) -> ssa.Value {
@@ -2082,6 +2084,8 @@ public type EmissionError =
   | AlreadyEndedBlock(block: ssa.BlockId)
   | UnknownBlock(block: ssa.BlockId)
   | UnknownPlace
+  | ChangedConstant(slot: ssa.SlotId)
+  | UndeclaredChange(parameter: UInt64)
 
 public type AtomicOperation =
   | Load
@@ -2099,6 +2103,7 @@ public opaque type Writer(
   blocks: List[OpenBlock],
   relations: List[Relation],
   temporaries: List[PlaceId],
+  constant_slots: List[ssa.SlotId],
   failure: Option[EmissionError],
 )
   invariant block.index < blocks.length()
@@ -2155,6 +2160,7 @@ public fn enter(function: own signature.Function.Defined) -> Entry
     blocks: [OpenBlock(parameters: [], steps: [], ending: None)],
     own relations,
     temporaries: [],
+    constant_slots: [],
     failure: None,
   )
   Entry(own writer, own parameters)
@@ -2417,6 +2423,11 @@ public fn Writer.reserve(mut self, slot: ssa.Slot) -> Memory {
   let address = mut self.compute(ssa.Operation.SlotAddress(identifier))
   let root = ssa.RegionRoot.SlotMemory(identifier)
   Memory(address, place: mut self.name_root(root))
+}
+
+public fn Writer.reserve_constant(mut self, slot: ssa.Slot) -> Memory {
+  mut self.constant_slots.push(ssa.SlotId(self.names.header.slots.length()))
+  mut self.reserve(slot)
 }
 
 public fn Writer.reserve_for_statement(mut self, slot: ssa.Slot) -> Memory {
@@ -2878,6 +2889,116 @@ fn RegionParameters.drop(mut self, source: UInt64, region: ssa.RegionId) {
   }
 }
 
+type ConstantFill(block: UInt64, offsets: Set[UInt64], is_named: Bool)
+
+type ConstantFills(by_slot: Map[ssa.SlotId, ConstantFill])
+
+fn ConstantFills.accepts_store(mut self, location: SlotAddressOffset, block: UInt64) -> Bool {
+  if location.offset % record_word_bytes != 0 { return false }
+  if !self.by_slot.contains_key(location.slot) {
+    mut self.by_slot.insert(location.slot, ConstantFill(block, offsets: [location.offset], is_named: false))
+    return true
+  }
+  let Some(fill) = mut self.by_slot.get_mut(location.slot) else { return false }
+  fill.block == block && !fill.is_named && mut fill.offsets.insert_new(location.offset)
+}
+
+fn ConstantFills.name(mut self, values: List[Value], value: ssa.ValueId, block: UInt64) {
+  if extract_slot_offset(values, value) is Some(location) {
+    mut self.by_slot.get_or_insert(location.slot, default: ConstantFill(block, offsets: [], is_named: true)).is_named = true
+  }
+}
+
+fn list_step_operands(step: Step) -> List[ssa.ValueId] {
+  match step {
+    Refine(value, ..) => [value]
+    Load(source, ..) => [source.address]
+    Store(value, ..) => [value]
+    Copy(target, source, ..) => [target.address, source.address]
+    Allocate(..) | Adopt(..) | Discard(_) => []
+    Free(memory, ..) => [memory.address]
+    AccessAtomically(target, ..) => [target.address]
+    Call(arguments, ..) => arguments.map(fn(argument) { argument.value() })
+  }
+}
+
+fn list_changed_places(names: Names, step: Step) -> List[ssa.Place]
+  requires step_is_declared(names, step)
+{
+  if step is Call(callee, arguments, results, ..) {
+    let (writes, consumes, creates, ..) = list_effects(names.places, names.header.signature(callee), arguments, results)
+    var changed = own writes
+    mut changed.append(own consumes)
+    mut changed.append(own creates)
+    return own changed
+  }
+  let changed = match step {
+    Store(target, ..) | Copy(target, ..) | AccessAtomically(target, ..) => target.location.places()
+    Allocate(memory, ..) | Free(memory, ..) => memory.location.places()
+    Adopt(memory, owner) => {
+      var moved = memory.places()
+      mut moved.append(owner.places())
+      own moved
+    }
+    Discard(memory) => memory.places()
+    Refine(..) | Load(..) | Call(..) => []
+  }
+  changed.filter_map(fn(named) {
+    match find_place(names.places, named) {
+      Some(place) => Some(copy place)
+      None => None
+    }
+  })
+}
+
+fn find_improper_change(
+  names: Names, values: List[Value], constant_slots: List[ssa.SlotId], blocks: List[Block],
+) -> Option[EmissionError]
+  requires forall i in 0..blocks.length() => steps_are_declared(names, blocks[i].steps)
+{
+  let constants = Set.from_elements(copy constant_slots)
+  let described = names.header.function.signature
+  var declared: List[ssa.Place] = []
+  for effect in described.effects() {
+    if !(effect.access is Read) { mut declared.push(ssa.name_in_callee(effect.place)) }
+  }
+  for alias in described.entry_aliases() {
+    mut declared.push(ssa.name_in_callee(alias.first))
+    mut declared.push(ssa.name_in_callee(alias.second))
+  }
+  var fills = ConstantFills(by_slot: [:])
+  for block_index in 0..blocks.length() {
+    let steps = blocks[block_index].steps
+    for step_index in 0..steps.length() {
+      let step = steps[step_index]
+      let filled = match step {
+        Store(target, ..) => match extract_slot_offset(values, target.address) {
+          Some(location) if constants.contains(location.slot) => Some(location)
+          _ => None
+        }
+        _ => None
+      }
+      if filled is Some(location) && !(mut fills.accepts_store(location, block_index)) {
+        return Some(EmissionError.ChangedConstant(location.slot))
+      }
+      for place in list_changed_places(names, step) {
+        if place.path.contains(signature.PathStep.Pointee) { continue }
+        match place.root {
+          SlotMemory(slot) => if constants.contains(slot) && !(filled is Some(location) && location.slot == slot) {
+            return Some(EmissionError.ChangedConstant(slot))
+          }
+          ParameterMemory(parameter) => if !declared.any(fn(permitted) { ssa.overlaps(permitted, place) }) {
+            return Some(EmissionError.UndeclaredChange(parameter))
+          }
+          _ => {}
+        }
+      }
+      for operand in list_step_operands(step) { mut fills.name(values, operand, block_index) }
+    }
+  }
+  None
+}
+
 public fn Writer.finish(own self) -> Result[Body, EmissionError] {
   if own self.failure is Some(error) {
     return Err(own error)
@@ -2895,13 +3016,18 @@ public fn Writer.finish(own self) -> Result[Body, EmissionError] {
     }
     mut blocks.push(Block(parameters: own open.parameters, steps: own open.steps, own ending))
   }
+  let values = own self.values
+  let constant_slots = own self.constant_slots
+  if find_improper_change(names, values, constant_slots, blocks) is Some(error) { return Err(copy error) }
   Ok(
     Body(
       own names,
       parameters: own self.parameters,
       relations: own self.relations,
-      values: own self.values,
+      own values,
       own blocks,
+      own constant_slots,
+      known_parameters: [],
     ),
   )
 }
@@ -4412,6 +4538,8 @@ public fn inline(
     relations: own splicer.relations,
     values: own splicer.values,
     own blocks,
+    constant_slots: own body.constant_slots,
+    known_parameters: own body.known_parameters,
   )
 }
 
@@ -6613,7 +6741,11 @@ fn trace_blocks(names: mut Names, blocks: List[Block]) -> List[TracedBlock]
   own traced
 }
 
-public type ParameterBinding(parameter: UInt64, target: symbol.Symbol)
+public type Shape =
+  | Static(target: symbol.Symbol)
+  | Record(words: List[Option[Shape]])
+
+public type ParameterBinding(parameter: UInt64, shape: Shape)
 
 public type SpecializationSite(callee: symbol.Symbol, bindings: List[ParameterBinding])
 
@@ -6638,29 +6770,39 @@ fn constant_bits(values: List[Value], value: ssa.ValueId) -> Option[UInt64] {
   }
 }
 
-fn extract_slot_offset(values: List[Value], address: ssa.ValueId) -> Option[SlotAddressOffset]
+type AddressParts(base: ssa.ValueId, offset: UInt64)
+
+fn split_address(
+  values: List[Value], replacements: Map[ssa.ValueId, ssa.ValueId], address: ssa.ValueId,
+) -> AddressParts
   decreases address.index
 {
-  let Some(value) = values.get(address.index) else {
-    return None
+  if replacements.get(address) is Some(replacement) && replacement.index < address.index {
+    return split_address(values, replacements, replacement)
   }
-  match value {
-    Computed(SlotAddress(slot)) => Some(SlotAddressOffset(slot, offset: 0))
-    Computed(ElementAddress(base, index, stride, offset)) => {
-      if base.index >= address.index {
-        return None
-      }
-      let base_location = extract_slot_offset(values, base)?
-      let bits = constant_bits(values, index)?
-      let scaled = integers.wrapping_multiply(bits, stride)
-      let total = integers.wrapping_add(
-        integers.wrapping_add(base_location.offset, scaled),
-        offset.to_unsigned_bits(),
-      )
-      Some(SlotAddressOffset(slot: base_location.slot, offset: total))
-    }
+  if values.get(address.index) is Some(Computed(ElementAddress(base, index, stride, offset)))
+    && base.index < address.index
+    && constant_bits(values, index) is Some(bits)
+  {
+    let parts = split_address(values, replacements, base)
+    let distance = integers.wrapping_add(integers.wrapping_multiply(bits, stride), offset.to_unsigned_bits())
+    return AddressParts(base: parts.base, offset: integers.wrapping_add(parts.offset, distance))
+  }
+  AddressParts(base: address, offset: 0)
+}
+
+fn locate_in_slot(
+  values: List[Value], replacements: Map[ssa.ValueId, ssa.ValueId], address: ssa.ValueId,
+) -> Option[SlotAddressOffset] {
+  let (base, offset) = split_address(values, replacements, address)
+  match values.get(base.index) {
+    Some(Computed(SlotAddress(slot))) => Some(SlotAddressOffset(slot, offset))
     _ => None
   }
+}
+
+fn extract_slot_offset(values: List[Value], address: ssa.ValueId) -> Option[SlotAddressOffset] {
+  locate_in_slot(values, replacements: [:], address)
 }
 
 fn mark_slot_unknown[Fact: Storable](states: mut Map[ssa.SlotId, SlotFact[Fact]], slot: ssa.SlotId) {
@@ -6732,32 +6874,18 @@ fn propagate_slot_copies[Fact: Storable + Copyable + Equal](
   }
 }
 
-fn has_store_and_load(blocks: List[Block]) -> Bool {
-  var saw_store = false
-  var saw_load = false
-  for block in blocks {
-    for step in block.steps {
-      if step is Store(..) {
-        saw_store = true
-      } else if step is Load(..) {
-        saw_load = true
-      }
-      if saw_store && saw_load {
-        return true
-      }
-    }
+fn mark_place_unknown[Fact: Storable](
+  states: mut Map[ssa.SlotId, SlotFact[Fact]], places: collections.Interner[ssa.Place], named: PlaceId,
+) {
+  if find_place(places, named) is Some(place) && place.root is SlotMemory(slot) && is_own_memory(place) {
+    mark_slot_unknown(mut states, slot)
   }
-  false
 }
 
 fn mark_location_unknown[Fact: Storable](
   states: mut Map[ssa.SlotId, SlotFact[Fact]], places: collections.Interner[ssa.Place], location: Location,
 ) {
-  for named in location.places() {
-    if find_place(places, named) is Some(place) && place.root is SlotMemory(slot) && is_own_memory(place) {
-      mark_slot_unknown(mut states, slot)
-    }
-  }
+  for named in location.places() { mark_place_unknown(mut states, places, named) }
 }
 
 fn propagate_slot_facts[Fact: Storable + Copyable + Equal](
@@ -6765,12 +6893,10 @@ fn propagate_slot_facts[Fact: Storable + Copyable + Equal](
   values: List[Value],
   blocks: List[Block],
   resolved: mut List[Option[Fact]],
+  derive_load: fn(ssa.ValueId, List[Option[Fact]]) -> Option[Fact],
 )
   uses RunForever
 {
-  if !has_store_and_load(blocks) {
-    return
-  }
   var changed = true
   while changed {
     changed = false
@@ -6823,6 +6949,9 @@ fn propagate_slot_facts[Fact: Storable + Copyable + Equal](
               if extract_slot_offset(values, argument.value()) is Some(escaped) {
                 mark_slot_unknown(mut states, escaped.slot)
               }
+              if argument is Pointing(referents, ..) {
+                for referent in referents { mark_place_unknown(mut states, places, referent.place()) }
+              }
             }
           }
           _ => {}
@@ -6832,14 +6961,25 @@ fn propagate_slot_facts[Fact: Storable + Copyable + Equal](
     propagate_slot_copies(mut states, copies)
     for block in blocks {
       for step in block.steps {
-        if step is Load(output, source)
-          && output.index < resolved.length()
-          && resolved[output.index] is None
-          && extract_slot_offset(values, source.address) is Some(location)
-          && location.offset == 0
-          && states.get(location.slot) is Some(Unique(slot_value))
-        {
-          resolved[output.index] = Some(copy slot_value)
+        let derived = match step {
+          Load(output, source) => if extract_slot_offset(values, source.address) is Some(location)
+            && location.offset == 0
+            && states.get(location.slot) is Some(Unique(slot_value))
+          {
+            Some((output, copy slot_value))
+          } else if derive_load(source.address, resolved) is Some(fact) {
+            Some((output, own fact))
+          } else {
+            None
+          }
+          Refine(output, value, ..) => match resolved.get(value.index) {
+            Some(Some(fact)) => Some((output, copy fact))
+            _ => None
+          }
+          _ => None
+        }
+        if own derived is Some((output, fact)) && output.index < resolved.length() && resolved[output.index] is None {
+          resolved[output.index] = Some(own fact)
           changed = true
         }
       }
@@ -6847,22 +6987,96 @@ fn propagate_slot_facts[Fact: Storable + Copyable + Equal](
   }
 }
 
-fn resolve_value_symbols(names: Names, values: List[Value], blocks: List[Block]) -> List[Option[symbol.Symbol]]
-  uses RunForever
-{
-  var resolved: List[Option[symbol.Symbol]] = List.filled(None, count: values.length())
-  var has_symbol = false
-  for index in 0..values.length() {
-    if values[index] is Computed(SymbolAddress(referent, offset: 0))
-      && referent.index < names.header.referents.length()
-      && names.header.referent(referent) is Defined(target)
-    {
-      resolved[index] = Some(target)
-      has_symbol = true
+let record_word_bytes: UInt64 = 8
+
+let deepest_record: UInt64 = 4
+
+fn index_constant_slots(body: Body) -> Map[ssa.SlotId, List[Option[ssa.ValueId]]] {
+  var stored: Map[ssa.SlotId, List[Option[ssa.ValueId]]] = [:]
+  for slot in body.constant_slots {
+    if body.names.header.slots.get(slot.index) is Some(described) {
+      mut stored.insert(slot, List.filled(None, count: described.bytes / record_word_bytes))
     }
   }
-  if has_symbol {
-    propagate_slot_facts(names.places, values, blocks, mut resolved)
+  if stored.is_empty() { return own stored }
+  for block in body.blocks {
+    for step in block.steps {
+      if step is Store(target, value)
+        && extract_slot_offset(body.values, target.address) is Some(location)
+        && location.offset % record_word_bytes == 0
+        && mut stored.get_mut(location.slot) is Some(words)
+        && mut words.get_mut(location.offset / record_word_bytes) is Some(word)
+      {
+        word = Some(value)
+      }
+    }
+  }
+  own stored
+}
+
+fn find_shape(
+  values: List[Value],
+  constant_slots: Map[ssa.SlotId, List[Option[ssa.ValueId]]],
+  resolved: List[Option[Shape]],
+  value: ssa.ValueId,
+  depth: UInt64,
+) -> Option[Shape]
+  decreases depth
+{
+  if resolved.get(value.index) is Some(Some(shape)) { return Some(copy shape) }
+  if depth == 0 { return None }
+  let Some(Computed(SlotAddress(slot))) = values.get(value.index) else { return None }
+  let stored = constant_slots.get(slot)?
+  let words = stored.map(fn(word) {
+    if word is Some(held) { find_shape(values, constant_slots, resolved, held, depth: depth - 1) } else { None }
+  })
+  if words.all(fn(word) { word is None }) { None } else { Some(Shape.Record(own words)) }
+}
+
+fn shape_of(shapes: List[Option[Shape]], value: ssa.ValueId) -> Option[Shape] {
+  copy shapes.get(value.index)?
+}
+
+fn Body.resolve_shapes(self, read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol]) -> List[Option[Shape]]
+  uses RunForever
+{
+  var resolved: List[Option[Shape]] = List.filled(None, count: self.values.length())
+  for index in 0..self.values.length() {
+    if self.values[index] is Computed(SymbolAddress(referent, offset: 0))
+      && referent.index < self.names.header.referents.length()
+      && self.names.header.referent(referent) is Defined(target)
+    {
+      resolved[index] = Some(Shape.Static(target))
+    }
+  }
+  for binding in self.known_parameters {
+    if self.parameters.get(binding.parameter) is Some(parameter) && parameter.index < resolved.length() {
+      resolved[parameter.index] = Some(copy binding.shape)
+    }
+  }
+  let constant_slots = index_constant_slots(self)
+  let derive_load = fn(address: ssa.ValueId, known: List[Option[Shape]]) {
+    let (base, offset) = split_address(self.values, replacements: [:], address)
+    match find_shape(self.values, constant_slots, known, base, depth: deepest_record) {
+      Some(Static(target)) => match read_static(target, offset) {
+        Some(function) => Some(Shape.Static(function))
+        None => None
+      }
+      Some(Record(words)) if offset % record_word_bytes == 0 => match words.get(offset / record_word_bytes) {
+        Some(Some(shape)) => Some(copy shape)
+        _ => None
+      }
+      _ => None
+    }
+  }
+  propagate_slot_facts(self.names.places, self.values, self.blocks, mut resolved, derive_load)
+  let count = resolved.length()
+  for index in 0..count
+    invariant resolved.length() == count
+  {
+    if self.values.get(index) is Some(Computed(SlotAddress(_))) && resolved[index] is None {
+      resolved[index] = find_shape(self.values, constant_slots, resolved, ssa.ValueId(index), depth: deepest_record)
+    }
   }
   own resolved
 }
@@ -6884,23 +7098,24 @@ fn resolve_value_parameters(
     }
   }
   if has_parameter {
-    propagate_slot_facts(places, values, blocks, mut resolved)
+    propagate_slot_facts(places, values, blocks, mut resolved, derive_load: fn(address, known) {
+      copy known.get(split_address(values, replacements: [:], address).base.index)?
+    })
   }
   own resolved
 }
 
 fn collect_call_bindings(
   arguments: List[Argument],
-  resolved: List[Option[symbol.Symbol]],
+  shapes: List[Option[Shape]],
   useful: List[Bool],
 ) -> List[ParameterBinding] {
   var bindings: List[ParameterBinding] = []
   let limit = if arguments.length() < useful.length() { arguments.length() } else { useful.length() }
   for argument_index in 0..limit {
     if useful[argument_index] {
-      let value = arguments[argument_index].value()
-      if value.index < resolved.length() && resolved[value.index] is Some(target) {
-        mut bindings.push(ParameterBinding(parameter: argument_index, target))
+      if shape_of(shapes, arguments[argument_index].value()) is Some(shape) {
+        mut bindings.push(ParameterBinding(parameter: argument_index, own shape))
       }
     }
   }
@@ -6910,7 +7125,7 @@ fn collect_call_bindings(
 fn bindings_match_call(
   bindings: List[ParameterBinding],
   arguments: List[Argument],
-  resolved: List[Option[symbol.Symbol]],
+  shapes: List[Option[Shape]],
 ) -> Bool {
   if bindings.is_empty() {
     return false
@@ -6919,8 +7134,7 @@ fn bindings_match_call(
     if binding.parameter >= arguments.length() {
       return false
     }
-    let value = arguments[binding.parameter].value()
-    if value.index >= resolved.length() || resolved[value.index] != Some(binding.target) {
+    if shape_of(shapes, arguments[binding.parameter].value()) != Some(copy binding.shape) {
       return false
     }
   }
@@ -6968,10 +7182,11 @@ public fn Body.parameter_usage(self) -> ParameterUsage
 public fn Body.find_specialization_sites(
   self,
   useful_parameters: Map[symbol.Symbol, List[Bool]],
+  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
 ) -> List[SpecializationSite]
   uses RunForever
 {
-  let resolved = resolve_value_symbols(self.names, self.values, self.blocks)
+  let shapes = self.resolve_shapes(read_static)
   var sites: List[SpecializationSite] = []
   var seen: Set[SpecializationSite] = []
   for block in self.blocks {
@@ -6980,7 +7195,7 @@ public fn Body.find_specialization_sites(
         && self.names.header.functions.at(function.index) is Defined(symbol: callee_symbol, ..)
         && useful_parameters.get(callee_symbol) is Some(useful)
       {
-        let bindings = collect_call_bindings(arguments, resolved, useful)
+        let bindings = collect_call_bindings(arguments, shapes, useful)
         if !bindings.is_empty() {
           let site = SpecializationSite(callee: callee_symbol, own bindings)
           if mut seen.insert_new(copy site) {
@@ -7048,10 +7263,11 @@ fn Body.replace_call_callee(
 public fn Body.devirtualize(
   mut self,
   functions: Map[symbol.Symbol, signature.Function.Defined],
+  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
 ) -> Bool
   uses RunForever
 {
-  let resolved = resolve_value_symbols(self.names, self.values, self.blocks)
+  let shapes = self.resolve_shapes(read_static)
   let block_count = self.blocks.length()
   var changed = false
   for block_index in 0..block_count
@@ -7064,8 +7280,7 @@ public fn Body.devirtualize(
     {
       let target_match = match self.blocks[block_index].steps[step_index] {
         Call(callee: Address(address, ..), arguments, results, ..) => {
-          if address.index < resolved.length()
-            && resolved[address.index] is Some(target_symbol)
+          if shape_of(shapes, address) is Some(Static(target_symbol))
             && functions.get(target_symbol) is Some(target_function)
             && takes(target_function.signature(), arguments.length(), results.length())
           {
@@ -7088,10 +7303,11 @@ public fn Body.devirtualize(
 public fn Body.rewrite_calls(
   mut self,
   specializations: Map[symbol.Symbol, List[SpecializationTarget]],
+  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
 ) -> Bool
   uses RunForever
 {
-  let resolved = resolve_value_symbols(self.names, self.values, self.blocks)
+  let shapes = self.resolve_shapes(read_static)
   let block_count = self.blocks.length()
   var changed = false
   for block_index in 0..block_count
@@ -7114,7 +7330,7 @@ public fn Body.rewrite_calls(
                 None => true
               }
             {
-              if bindings_match_call(target.bindings, arguments, resolved)
+              if bindings_match_call(target.bindings, arguments, shapes)
                 && takes(target.function.signature(), arguments.length(), results.length())
               {
                 matched = Some(copy target.function)
@@ -7380,11 +7596,384 @@ fn replace_ending_values(replacements: Map[ssa.ValueId, ssa.ValueId], ending: En
   }
 }
 
+fn Body.replace_values(mut self, replacements: Map[ssa.ValueId, ssa.ValueId]) {
+  if replacements.is_empty() { return }
+  for value_index in 0..self.values.length() {
+    if self.values[value_index] is Computed(operation) {
+      let updated = replace_operation_values(replacements, operation)
+      self.values[value_index] = Value.Computed(updated)
+    }
+  }
+  for block_index in 0..self.blocks.length() {
+    for step_index in 0..self.blocks[block_index].steps.length() {
+      let original = self.blocks[block_index].steps[step_index]
+      let updated = replace_step_values(replacements, original)
+      proof {
+        assert step_is_declared(self.names, original)
+        assert step_names_places(updated, self.names.places.length())
+        assert step_names_calls(self.names.header, updated)
+        assert step_is_declared(self.names, updated)
+      }
+      self.blocks[block_index].steps[step_index] = own updated
+    }
+    let updated_ending = replace_ending_values(replacements, self.blocks[block_index].ending)
+    self.blocks[block_index].ending = own updated_ending
+  }
+}
+
+fn Value.type(self) -> scalar.Scalar {
+  match self {
+    Computed(operation) => operation.result()
+    Parameter(type) | Output(type) => type
+  }
+}
+
+type ConstantWords(by_slot: Map[ssa.SlotId, List[Option[ssa.ValueId]]])
+
+fn ConstantWords.find(self, location: SlotAddressOffset) -> Option[ssa.ValueId] {
+  if location.offset % record_word_bytes != 0 { return None }
+  copy self.by_slot.get(location.slot)?.get(location.offset / record_word_bytes)?
+}
+
+fn ConstantWords.replace_loads(self, body: Body) -> Map[ssa.ValueId, ssa.ValueId]
+  uses RunForever
+{
+  var replacements: Map[ssa.ValueId, ssa.ValueId] = [:]
+  var changed = true
+  while changed {
+    changed = false
+    for block in body.blocks {
+      for step in block.steps {
+        let replaced = match step {
+          Refine(output, value, claim: Dereferenceable(_)) if !replacements.contains_key(output)
+            && locate_in_slot(body.values, replacements, value) is Some(location)
+            && self.by_slot.contains_key(location.slot) => Some((output, value))
+          Load(output, source) if !replacements.contains_key(output)
+            && locate_in_slot(body.values, replacements, source.address) is Some(location)
+            && self.find(location) is Some(held)
+            && body.values.get(held.index) is Some(stored)
+            && body.values.get(output.index) is Some(loaded)
+            && stored.type() == loaded.type() => Some((output, held))
+          _ => None
+        }
+        if replaced is Some((output, value)) {
+          let source = replace_value_id(replacements, value)
+          if source.index < output.index {
+            mut replacements.insert(output, source)
+            changed = true
+          }
+        }
+      }
+    }
+  }
+  own replacements
+}
+
+fn ConstantWords.mark_named(self, body: Body, named: mut List[ssa.SlotId], value: ssa.ValueId) {
+  if extract_slot_offset(body.values, value) is Some(location) && self.by_slot.contains_key(location.slot) {
+    mut named.push(location.slot)
+  }
+}
+
+fn list_ending_values(ending: Ending) -> List[ssa.ValueId] {
+  match ending {
+    Jump(arguments, ..) => copy arguments
+    Branch(condition, ..) => [condition]
+    Switch(value, ..) => [value]
+    Return(values) => copy values
+    Unreachable => []
+  }
+}
+
+fn ConstantWords.list_named_slots(self, body: Body) -> List[ssa.SlotId] {
+  var pending: List[ssa.SlotId] = []
+  for value in body.values {
+    if value is Computed(operation) && !(operation is ElementAddress(..)) {
+      for operand in operation.operands() { self.mark_named(body, mut pending, operand.value) }
+    }
+  }
+  for block in body.blocks {
+    for step in block.steps {
+      if !(step is Store(target, ..) && self.fills(body, target.address)) {
+        for operand in list_step_operands(step) { self.mark_named(body, mut pending, operand) }
+      }
+    }
+    for value in list_ending_values(block.ending) { self.mark_named(body, mut pending, value) }
+  }
+  own pending
+}
+
+fn ConstantWords.include_needed(self, body: Body, needed: mut Set[ssa.SlotId], named: own List[ssa.SlotId])
+  uses RunForever
+{
+  var pending = own named
+  while mut pending.try_pop() is Some(slot) {
+    if mut needed.insert_new(slot) && self.by_slot.get(slot) is Some(words) {
+      for word in words {
+        if word is Some(held) { self.mark_named(body, mut pending, held) }
+      }
+    }
+  }
+}
+
+fn ConstantWords.fills(self, body: Body, address: ssa.ValueId) -> Bool {
+  extract_slot_offset(body.values, address) is Some(location) && self.by_slot.contains_key(location.slot)
+}
+
+fn ConstantWords.follow(self, body: Body, place: ssa.Place) -> ssa.Place
+  decreases place.path.length()
+{
+  if place.root is SlotMemory(slot)
+    && place.path.length() >= 2
+    && place.path[0] is Bytes(offset, length)
+    && length == record_word_bytes
+    && place.path[1] is Pointee
+    && self.find(SlotAddressOffset(slot, offset)) is Some(held)
+    && extract_slot_offset(body.values, held) is Some((slot: target, offset: 0))
+  {
+    let beneath = ssa.Place(root: ssa.RegionRoot.SlotMemory(target), path: copy place.path[2..], extent: place.extent)
+    return self.follow(body, beneath)
+  }
+  copy place
+}
+
+fn rename_place(renamed: List[PlaceId], place: PlaceId) -> PlaceId
+  ensures forall count: UInt64 =>
+    are_named(renamed, count) && place.index < renamed.length() ==> result.index < count
+{
+  match renamed.get(place.index) {
+    Some(target) => target
+    None => place
+  }
+}
+
+fn rename_each_place(renamed: List[PlaceId], places: List[PlaceId]) -> List[PlaceId]
+  ensures result.length() == places.length()
+  ensures forall count: UInt64 =>
+    are_named(renamed, count) && are_named(places, renamed.length()) ==> are_named(result, count)
+{
+  places.map(fn(place) { rename_place(renamed, place) })
+}
+
+fn Location.rename_places(self, renamed: List[PlaceId]) -> Location
+  ensures forall count: UInt64 =>
+    are_named(renamed, count) && self.is_named(renamed.length()) ==> result.is_named(count)
+{
+  match self {
+    One(place) => Location.One(rename_place(renamed, place))
+    OneOf(places) => Location.OneOf(rename_each_place(renamed, places))
+  }
+}
+
+fn Access.rename_places(self, renamed: List[PlaceId]) -> Access
+  ensures forall count: UInt64 =>
+    are_named(renamed, count) && self.location.is_named(renamed.length()) ==> result.location.is_named(count)
+{
+  Access(address: self.address, location: self.location.rename_places(renamed))
+}
+
+fn Referent.rename_places(self, renamed: List[PlaceId]) -> Referent
+  ensures forall count: UInt64 =>
+    are_named(renamed, count) && self.place().index < renamed.length() ==> result.place().index < count
+{
+  match self {
+    Start(place) => Referent.Start(rename_place(renamed, place))
+    Inside(place) => Referent.Inside(rename_place(renamed, place))
+  }
+}
+
+fn Argument.rename_places(self, renamed: List[PlaceId]) -> Argument
+  ensures (result is Pointing(..)) == (self is Pointing(..))
+  ensures forall count: UInt64 =>
+    are_named(renamed, count) && self.is_named(renamed.length()) ==> result.is_named(count)
+{
+  match self {
+    Plain(value) => Argument.Plain(value)
+    Pointing(value, referents) =>
+      Argument.Pointing(value, referents: referents.map(fn(referent) { referent.rename_places(renamed) }))
+  }
+}
+
+fn Step.rename_places(self, renamed: List[PlaceId]) -> Step
+  ensures forall header: ssa.Header => step_names_calls(header, self) ==> step_names_calls(header, result)
+  ensures forall count: UInt64 =>
+    are_named(renamed, count) && step_names_places(self, renamed.length()) ==> step_names_places(result, count)
+{
+  match self {
+    Refine(..) => copy self
+    Load(output, source) => Step.Load(output, source: source.rename_places(renamed))
+    Store(target, value) => Step.Store(target: target.rename_places(renamed), value)
+    Copy(target, source, bytes) =>
+      Step.Copy(target: target.rename_places(renamed), source: source.rename_places(renamed), bytes)
+    Allocate(memory, bytes, site) => Step.Allocate(memory: memory.rename_places(renamed), bytes, site)
+    Adopt(memory, owner) => Step.Adopt(memory: memory.rename_places(renamed), owner: owner.rename_places(renamed))
+    Free(memory, bytes, site) => Step.Free(memory: memory.rename_places(renamed), bytes, site)
+    Discard(memory) => Step.Discard(memory: memory.rename_places(renamed))
+    AccessAtomically(output, target, operation) =>
+      Step.AccessAtomically(output, target: target.rename_places(renamed), operation: copy operation)
+    Call(callee, arguments, results, site) => Step.Call(
+      callee: copy callee,
+      arguments: arguments.map(fn(argument) { argument.rename_places(renamed) }),
+      results: results.map(fn(produced) {
+        CallResult(value: produced.value, places: rename_each_place(renamed, produced.places))
+      }),
+      site,
+    )
+  }
+}
+
+fn list_step_places(step: Step) -> List[PlaceId] {
+  match step {
+    Refine(..) => []
+    Load(source: access, ..) | Store(target: access, ..) | Allocate(memory: access, ..) | Free(memory: access, ..)
+    | AccessAtomically(target: access, ..) => access.location.places()
+    Copy(target, source, ..) => {
+      var places = target.location.places()
+      mut places.append(source.location.places())
+      own places
+    }
+    Adopt(memory, owner) => {
+      var places = memory.places()
+      mut places.append(owner.places())
+      own places
+    }
+    Discard(memory) => memory.places()
+    Call(arguments, results, ..) => {
+      var places: List[PlaceId] = []
+      for argument in arguments {
+        if argument is Pointing(referents, ..) { for referent in referents { mut places.push(referent.place()) } }
+      }
+      for produced in results { mut places.append_items(produced.places) }
+      own places
+    }
+  }
+}
+
+fn Body.remove_steps(mut self, is_removed: fn(Step) -> Bool) {
+  let names = self.names
+  for index in 0..self.blocks.length() {
+    var retained: List[Step] = List.with_capacity(self.blocks[index].steps.length())
+    for step in self.blocks[index].steps
+      invariant steps_are_declared(names, retained)
+    {
+      if !is_removed(step) { mut retained.push(copy step) }
+    }
+    self.blocks[index].steps = own retained
+  }
+}
+
+fn ConstantWords.exclude(self, slots: Set[ssa.SlotId]) -> ConstantWords {
+  var unused: Map[ssa.SlotId, List[Option[ssa.ValueId]]] = [:]
+  for slot, words in self.by_slot { if !slots.contains(slot) { mut unused.insert(slot, copy words) } }
+  ConstantWords(by_slot: own unused)
+}
+
+fn ConstantWords.list_unfollowed(self, body: Body) -> List[ssa.SlotId] {
+  var places: Set[PlaceId] = []
+  for block in body.blocks {
+    for step in block.steps { for place in list_step_places(step) { mut places.insert(place) } }
+  }
+  for relation in body.relations {
+    mut places.insert(relation.first)
+    mut places.insert(relation.second)
+  }
+  var unfollowed: List[ssa.SlotId] = []
+  for named in places {
+    if find_place(body.names.places, named) is Some(place)
+      && self.follow(body, place).root is SlotMemory(slot) && self.by_slot.contains_key(slot)
+    {
+      mut unfollowed.push(slot)
+    }
+  }
+  own unfollowed
+}
+
+fn name_same_object(places: collections.Interner[ssa.Place], first: PlaceId, second: PlaceId) -> Bool {
+  find_place(places, first) is Some(left)
+    && find_place(places, second) is Some(right)
+    && left.root == right.root
+    && left.path == right.path
+}
+
+fn Body.follow_places(own self, words: ConstantWords) -> Body {
+  let count = self.names.places.length()
+  var followed: List[ssa.Place] = List.with_capacity(count)
+  for index in 0..count
+    invariant followed.length() == index
+  {
+    mut followed.push(words.follow(self, self.names.places.at(index)))
+  }
+  var names = copy self.names
+  let renamed = name_each(mut names.places, followed)
+  var blocks: List[Block] = List.with_capacity(self.blocks.length())
+  for block_index in 0..self.blocks.length()
+    invariant blocks.length() == block_index
+    invariant forall i in 0..block_index => steps_are_declared(names, blocks[i].steps)
+    invariant forall i in 0..block_index => ending_targets_blocks(blocks[i].ending, self.blocks.length())
+  {
+    let (parameters, steps: written, ending) = self.blocks[block_index]
+    var steps: List[Step] = List.with_capacity(written.length())
+    for index in 0..written.length()
+      invariant steps_are_declared(names, steps)
+    {
+      let step = written[index].rename_places(renamed)
+      proof {
+        assert step_is_declared(self.names, written[index])
+        assert step_names_places(written[index], renamed.length())
+        assert step_names_places(step, names.places.length())
+        assert step_names_calls(names.header, step)
+        assert step_is_declared(names, step)
+      }
+      mut steps.push(own step)
+    }
+    mut blocks.push(Block(parameters: copy parameters, own steps, ending: copy ending))
+  }
+  var relations: List[Relation] = List.with_capacity(self.relations.length())
+  for index in 0..self.relations.length()
+    invariant relations_are_named(relations, count: names.places.length())
+  {
+    let first = rename_place(renamed, self.relations[index].first)
+    let second = rename_place(renamed, self.relations[index].second)
+    if !name_same_object(names.places, first, second) { mut relations.push(Relation(first, second)) }
+  }
+  let (parameters, values, constant_slots, known_parameters, ..) = own self
+  Body(
+    own names, own parameters, own relations, own values, own blocks, own constant_slots, own known_parameters,
+  )
+}
+
+public fn Body.resolve_constant_slots(own self) -> Body
+  uses RunForever
+{
+  if self.constant_slots.is_empty() { return own self }
+  var body = own self
+  let replacements = (ConstantWords(by_slot: index_constant_slots(body))).replace_loads(body)
+  mut body.replace_values(replacements)
+  mut body.remove_steps(fn(step) {
+    step is Load(output, ..) | Refine(output, ..) && replacements.contains_key(output)
+  })
+  let words = ConstantWords(by_slot: index_constant_slots(body))
+  var needed: Set[ssa.SlotId] = []
+  var named = words.list_named_slots(body)
+  while true {
+    words.include_needed(body, mut needed, own named)
+    let unused = words.exclude(needed)
+    if unused.by_slot.is_empty() { return own body }
+    var remaining = copy body
+    mut remaining.remove_steps(fn(step) { step is Store(target, ..) && unused.fills(body, target.address) })
+    named = unused.list_unfollowed(remaining)
+    if named.is_empty() {
+      return own remaining.follow_places(unused)
+    }
+  }
+}
+
 public fn Body.specialize(
   self,
   new_symbol: symbol.Symbol,
   bindings: List[ParameterBinding],
   functions: Map[symbol.Symbol, signature.Function.Defined],
+  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
 ) -> Body
   uses RunForever
 {
@@ -7393,6 +7982,7 @@ public fn Body.specialize(
     symbol: new_symbol,
     signature: copy specialized.names.header.function.signature,
   )
+  specialized.known_parameters = copy bindings
   var replacements: Map[ssa.ValueId, ssa.ValueId] = [:]
   for binding in bindings
     invariant !specialized.blocks.is_empty()
@@ -7402,11 +7992,11 @@ public fn Body.specialize(
     invariant forall i in 0..specialized.blocks.length() => ending_targets_blocks(specialized.blocks[i].ending, specialized.blocks.length())
     invariant forall i in 0..specialized.values.length() => names_referent(specialized.values[i], count: specialized.names.header.referents.length())
   {
-    if binding.parameter < specialized.parameters.length() {
+    if binding.shape is Static(target) && binding.parameter < specialized.parameters.length() {
       let parameter_value = specialized.parameters[binding.parameter]
       if parameter_value.index < specialized.values.length() {
         proof let before = specialized.names
-        let referent = mut specialized.names.header.name_referent(symbol.Referent.Defined(binding.target))
+        let referent = mut specialized.names.header.name_referent(symbol.Referent.Defined(target))
         let replacement = ssa.ValueId(specialized.values.length())
         proof {
           declared_blocks_stay_declared(before, specialized.names, specialized.blocks)
@@ -7421,29 +8011,7 @@ public fn Body.specialize(
       }
     }
   }
-  if !replacements.is_empty() {
-    for value_index in 0..specialized.values.length() {
-      if specialized.values[value_index] is Computed(operation) {
-        let updated = replace_operation_values(replacements, operation)
-        specialized.values[value_index] = Value.Computed(updated)
-      }
-    }
-    for block_index in 0..specialized.blocks.length() {
-      for step_index in 0..specialized.blocks[block_index].steps.length() {
-        let original = specialized.blocks[block_index].steps[step_index]
-        let updated = replace_step_values(replacements, original)
-        proof {
-          assert step_is_declared(specialized.names, original)
-          assert step_names_places(updated, specialized.names.places.length())
-          assert step_names_calls(specialized.names.header, updated)
-          assert step_is_declared(specialized.names, updated)
-        }
-        specialized.blocks[block_index].steps[step_index] = own updated
-      }
-      let updated_ending = replace_ending_values(replacements, specialized.blocks[block_index].ending)
-      specialized.blocks[block_index].ending = own updated_ending
-    }
-  }
-  let _ = mut specialized.devirtualize(functions)
+  mut specialized.replace_values(replacements)
+  let _ = mut specialized.devirtualize(functions, read_static)
   own specialized
 }

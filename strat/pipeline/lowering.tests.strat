@@ -265,9 +265,17 @@ fn make_standard_package() -> project.Package {
   (copy package) with (files: own extended)
 }
 
-type LoweredEntry(symbol: symbol.Symbol, program: program.LoweredProgram, release: program.LoweredProgram)
+type LoweredEntry(symbol: symbol.Symbol, program: program.LoweredProgram)
 
 fn lower_named(source: String, name: String, seed: UInt64, worker_count: UInt64) -> LoweredEntry
+  uses Panic, RunForever
+{
+  lower_entry(source, name, seed, worker_count, knows_implementations: false)
+}
+
+fn lower_entry(
+  source: String, name: String, seed: UInt64, worker_count: UInt64, knows_implementations: Bool,
+) -> LoweredEntry
   uses Panic, RunForever
 {
   var store = database.Store.open_memory().expect("a store in memory")
@@ -292,23 +300,22 @@ fn lower_named(source: String, name: String, seed: UInt64, worker_count: UInt64)
       _ => None
     }
   }
-  let lower = fn(implementations: own callable.Implementations) {
-    let outcome = provide Tasks from tasks.SeededTasks.new(seed) {
-      program.lower(
-        checked.core_definitions, bodies, instances, None, evaluate, own implementations, trusts_proofs: false, worker_count,
-      )
-    }
-    match own outcome {
-      Ok(lowered) => own lowered
-      Err(Unlowered(name, error)) => Panic.crash("${name} is not lowered: ${json.encode(error).unwrap_or("")}")
-      Err(Unevaluated(reason, ..)) => Panic.crash("a constant has no value: ${reason}")
-    }
+  let implementations = if knows_implementations {
+    implementations_module.find_implementations(checked.core_definitions, bodies, instances, entry)
+  } else {
+    callable.Implementations.empty()
   }
-  LoweredEntry(
-    symbol: structural_plans.instance_symbol(specialization.root(entry)),
-    program: lower(callable.Implementations.empty()),
-    release: lower(implementations_module.find_implementations(checked.core_definitions, bodies, instances, entry)),
-  )
+  let outcome = provide Tasks from tasks.SeededTasks.new(seed) {
+    program.lower(
+      checked.core_definitions, bodies, instances, None, evaluate, own implementations, trusts_proofs: false, worker_count,
+    )
+  }
+  match own outcome {
+    Ok(lowered) =>
+      LoweredEntry(symbol: structural_plans.instance_symbol(specialization.root(entry)), program: own lowered)
+    Err(Unlowered(name, error)) => Panic.crash("${name} is not lowered: ${json.encode(error).unwrap_or("")}")
+    Err(Unevaluated(reason, ..)) => Panic.crash("a constant has no value: ${reason}")
+  }
 }
 
 fn encode_lowered(source: String, seed: UInt64, worker_count: UInt64) -> List[UInt8]
@@ -323,23 +330,31 @@ fn encode_lowered(source: String, seed: UInt64, worker_count: UInt64) -> List[UI
   own encoder.finish()
 }
 
-fn build_functions(lowered: program.LoweredProgram) -> Map[symbol.Symbol, ssa.Draft]
-  uses Panic
+fn build_functions(lowered: program.LoweredProgram, is_release: Bool) -> Map[symbol.Symbol, ssa.Draft]
+  uses Panic, RunForever
 {
   var functions = lower_runtime()
-  for name, body in lowered.bodies { mut functions.insert(copy name, emission.build_memory_ssa(copy body)) }
+  for name, body in lowered.bodies {
+    let written = if is_release { (copy body).resolve_constant_slots() } else { copy body }
+    mut functions.insert(copy name, emission.build_memory_ssa(own written))
+  }
   own functions
 }
 
 fn run_named(source: String, name: String, arguments: List[UInt64]) -> Run
   uses Panic, RunForever
 {
-  let (symbol: root, program: development, release) = lower_named(source, name, seed: 1, worker_count: 2)
-  let written = interpret(build_functions(development), render_statics(development), root, arguments)
+  run_entry(lower_named(source, name, seed: 1, worker_count: 2), arguments)
+}
+
+fn run_entry(entry: LoweredEntry, arguments: List[UInt64]) -> Run
+  uses Panic, RunForever
+{
+  let (symbol: root, program: lowered) = entry
+  let fragments = render_statics(lowered)
+  let written = interpret(build_functions(lowered, is_release: false), fragments, root, arguments)
   for is_release in [false, true] {
-    let lowered = if is_release { release } else { development }
-    let fragments = render_statics(lowered)
-    let functions = optimize_each(build_functions(lowered), fragments, is_release)
+    let functions = optimize_each(build_functions(lowered, is_release), fragments, is_release)
     let optimized = interpret(functions, fragments, root, arguments)
     let is_same = match written.outcome, optimized.outcome {
       Ok(words), Ok(others) => words == others
@@ -479,7 +494,18 @@ test "a generic function is lowered for each of its instances" uses Panic, RunFo
 fn expect_clean(source: String, arguments: List[UInt64], returned: List[UInt64])
   uses Panic, RunForever
 {
-  let run = run_named("${source}\nfn main() {}\n", name: "subject", arguments)
+  expect_returned(run_named("${source}\nfn main() {}\n", name: "subject", arguments), returned)
+}
+
+fn lower_release(source: String) -> LoweredEntry
+  uses Panic, RunForever
+{
+  lower_entry("${source}\nfn main() {}\n", name: "subject", seed: 1, worker_count: 2, knows_implementations: true)
+}
+
+fn expect_returned(run: Run, returned: List[UInt64])
+  uses Panic
+{
   match run.outcome {
     Ok(words) => if words != returned { Panic.crash("got ${words.length()} words, the first ${words[0]}") }
     Err(fault) => Panic.crash("the program stopped: ${describe_fault(run.memory, fault)}")
@@ -627,28 +653,29 @@ let reading_capability: String = """
 """
 
 test "a release calls the only implementation of a capability directly" uses Panic, RunForever {
-  let lowered = lower_named("""
+  let lowered = lower_release("""
     ${reading_capability}
     fn subject(value: UInt64) -> UInt64 { provide Reading from Fixed(value) { read_twice() } }
-    """, "subject", seed: 1, worker_count: 2)
-  assert calls_indirectly(lowered.program, "app.read_twice") && !calls_indirectly(lowered.release, "app.read_twice")
+    """)
+  assert !calls_indirectly(lowered.program, "app.read_twice")
+  expect_returned(run_entry(lowered, [5]), [10])
 }
 
 test "a capability with two implementations is called through its record" uses Panic, RunForever {
-  let source = """
+  let lowered = lower_release("""
     ${reading_capability}
     type Doubled()
     impl capability Reading for Doubled uses Reading { fn read(self) -> UInt64 { Reading.read() * 2 } }
     fn subject(value: UInt64) -> UInt64 {
       provide Reading from Fixed(value) { read_twice() + provide Reading from Doubled() { read_twice() } }
     }
-    """
-  assert calls_indirectly(lower_named(source, "subject", seed: 1, worker_count: 2).release, "app.read_twice")
-  expect_clean(source, [5], [30])
+    """)
+  assert calls_indirectly(lowered.program, "app.read_twice")
+  expect_returned(run_entry(lowered, [5]), [30])
 }
 
 test "two instances of a generic provider are two implementations" uses Panic, RunForever {
-  let source = """
+  let lowered = lower_release("""
     capability Counting { fn count() -> UInt64 }
     type Items[Item](items: List[Item])
     impl capability Counting for Items[Item] { fn count(self) -> UInt64 { self.items.length() } }
@@ -657,9 +684,9 @@ test "two instances of a generic provider are two implementations" uses Panic, R
       let numbers = provide Counting from Items([value, value]) { total() }
       numbers * 10 + provide Counting from Items([true]) { total() }
     }
-    """
-  assert calls_indirectly(lower_named(source, "subject", seed: 1, worker_count: 2).release, "app.total")
-  expect_clean(source, [5], [21])
+    """)
+  assert calls_indirectly(lowered.program, "app.total")
+  expect_returned(run_entry(lowered, [5]), [21])
 }
 
 test "a provided capability runs the method of its provider" uses Panic, RunForever {
@@ -768,7 +795,7 @@ test "a concurrent loop that ignores its element runs a task for each element" u
 }
 
 test "a provider that tasks lock is called through its record" uses Panic, RunForever {
-  let lowered = lower_named("""
+  let lowered = lower_release("""
     use standard.tasks
     capability Counter { fn count() }
     type Tally(total: UInt64)
@@ -780,8 +807,9 @@ test "a provider that tasks lock is called through its record" uses Panic, RunFo
       provide Tasks from tasks.Eager.create(), Counter from mut tally { visit(limit) }
       tally.total
     }
-    """, "subject", seed: 1, worker_count: 2)
-  assert calls_indirectly(lowered.release, "app.count_once")
+    """)
+  assert calls_indirectly(lowered.program, "app.count_once")
+  expect_returned(run_entry(lowered, [3]), [3])
 }
 
 test "a concurrent loop over a list hands each element to its task" uses Panic, RunForever {
