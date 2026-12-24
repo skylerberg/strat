@@ -1006,6 +1006,9 @@ checking because `power` could be `0`.
   `RunForever` receives no real OS capabilities and is cached until code it
   reaches changes. A test naming any other capability (`test "..." uses Clock`)
   is *external*: it receives the real capability and is never cached.
+  `strat test` runs every test with the same hash seed. `STRAT_SEED` sets
+  another seed, as three comma-separated numbers below 2^61 - 1, and a result
+  is reused only for the seed that produced it.
 - **Commands:** `strat test [PATH...]`, `--match TEXT`, `--release`, `--verbose`.
   The report counts the passing tests and details each failing test.
   `--verbose` (`-v`) also lists the passing tests with their times.
