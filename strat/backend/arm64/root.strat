@@ -1,4 +1,5 @@
 use backend.arm64.bitfields
+use backend.arm64.flags
 use backend.block_layout
 use backend.meaning
 use backend.object
@@ -863,9 +864,9 @@ fn select_exit(
       Ok(Exit.Goto(target: edge.target.index, own arguments))
     }
     Branch(condition, yes, no) => {
-      let test = select_test(values, mut supply, mut code, condition)
       let yes_target = select_edge(values, mut supply, mut added, source, edge: yes, shared_targets)
       let no_target = select_edge(values, mut supply, mut added, source, edge: no, shared_targets)
+      let test = select_test(values, mut supply, mut code, condition)
       Ok(Exit.Conditional(test, yes: yes_target, no: no_target))
     }
     Switch(value, cases, otherwise) => {
@@ -1254,7 +1255,7 @@ fn compare_with_immediate(bits: UInt32, register: registers.VirtualRegister) -> 
   encode_parts(bits, [reads(register, first_field)], reference: None)
 }
 
-fn is_signed(comparison: meaning.IntegerComparison) -> Bool
+internal fn is_signed(comparison: meaning.IntegerComparison) -> Bool
   cost time O(1)
 {
   match comparison {
@@ -1359,13 +1360,21 @@ fn select_integer_comparison(
   left: ssa.ValueId,
   right: ssa.ValueId,
 ) -> Condition {
-  let is_reversed = values.integer_constant(left) is Some(_) && values.integer_constant(right) is None
+  let is_reversed = values.integer_constant(right) is None
+    && (values.integer_constant(left) is Some(_)
+      || (find_shifted_operand(values, width, left) is Some(_) && find_shifted_operand(values, width, right) is None))
   let first = if is_reversed { right } else { left }
   let second = if is_reversed { left } else { right }
   let condition = choose_condition(comparison, is_reversed)
   let is_signed = is_signed(comparison)
   let size = operand_size(width)
   if values.integer_constant(second) is Some(constant) {
+    if constant == 0
+      && (comparison is Equal | NotEqual)
+      && select_joined_tests(values, mut supply, mut code, value: first) is Some(joined)
+    {
+      return if comparison is Equal { joined.inverted() } else { joined }
+    }
     if constant == 0
       && (comparison is Equal | NotEqual)
       && select_mask_test(values, mut supply, mut code, value: first)
@@ -1376,21 +1385,29 @@ fn select_integer_comparison(
     compare_with_constant(mut supply, mut code, register, constant: extend_constant(width, is_signed, constant), size)
   } else {
     let first_register = use_comparison_operand(values, mut supply, mut code, width, is_signed, value: first)
-    let second_register = use_comparison_operand(values, mut supply, mut code, width, is_signed, value: second)
-    mut code.push(compare_registers(size.bits() | compare_integers, first: first_register, second: second_register))
+    let shifted = find_shifted_operand(values, width, second).unwrap_or(ShiftedOperand(value: second, bits: 0))
+    let second_register = use_comparison_operand(values, mut supply, mut code, width, is_signed, value: shifted.value)
+    let bits = size.bits() | compare_integers | shifted.bits
+    mut code.push(compare_registers(bits, first: first_register, second: second_register))
   }
   condition
 }
 
 let compare_negated_integers: UInt32 = 0x2B00_001F
 
+let extended_register: UInt32 = 0x0020_0000
+
 fn compare_with_represented(
-  supply: mut RegisterSupply, code: mut List[Instruction], width: scalar.Width, size: OperandSize,
-  exact: registers.VirtualRegister,
+  code: mut List[Instruction], width: scalar.Width, size: OperandSize, exact: registers.VirtualRegister,
 ) -> Condition {
-  let represented = mut supply.add_general()
-  mut code.push(sign_extend(width, size, destination: represented, source: exact))
-  mut code.push(compare_registers(size.bits() | compare_integers, first: exact, second: represented))
+  let sign_extension: UInt32 = match width {
+    Bits8 => 0x8000
+    Bits16 => 0xA000
+    Bits32 => 0xC000
+    Bits64 => 0xE000
+  }
+  let bits = size.bits() | compare_integers | extended_register | sign_extension
+  mut code.push(compare_registers(bits, first: exact, second: exact))
   not_equal
 }
 
@@ -1414,7 +1431,7 @@ fn select_signed_overflow(
       Multiply => multiply
     }
     mut code.push(binary(bits, destination: exact, first, second))
-    return compare_with_represented(mut supply, mut code, width, size: OperandSize.Word32, exact)
+    return compare_with_represented(mut code, width, size: OperandSize.Word32, exact)
   }
   let size = operand_size(width)
   if operator is Multiply {
@@ -1422,7 +1439,7 @@ fn select_signed_overflow(
     if width is Bits32 {
       let exact = mut supply.add_general()
       mut code.push(binary(multiply_long_signed, destination: exact, first, second))
-      return compare_with_represented(mut supply, mut code, width, size: OperandSize.Word64, exact)
+      return compare_with_represented(mut code, width, size: OperandSize.Word64, exact)
     }
     let product = if computed is Some(value) {
       use_value(values, mut supply, mut code, value)
@@ -1498,17 +1515,116 @@ fn select_comparison(
   }
 }
 
+fn flags_that_decide(condition: Condition, holds: Bool) -> UInt32 {
+  let is_inverted = condition.code % 2 == 1
+  let (set, clear): (UInt32, UInt32) = match condition.code / 2 {
+    0 => (4, 0)
+    1 => (2, 0)
+    2 => (8, 0)
+    3 => (1, 0)
+    4 => (2, 0)
+    5 => (0, 8)
+    _ => (0, 4)
+  }
+  if holds != is_inverted { set } else { clear }
+}
+
+let compare_if: UInt32 = 0x7A40_0000
+let compare_small_immediate: UInt32 = 0x0800
+
+fn select_comparison_if(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  joined: Condition,
+  is_conjunction: Bool,
+  comparison: meaning.IntegerComparison,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> Condition {
+  let is_reversed = values.integer_constant(left) is Some(_) && values.integer_constant(right) is None
+  let first = if is_reversed { right } else { left }
+  let second = if is_reversed { left } else { right }
+  let is_signed = is_signed(comparison)
+  let condition = choose_condition(comparison, is_reversed)
+  let performed_if = if is_conjunction { joined } else { joined.inverted() }
+  let bits = operand_size(width).bits()
+    | compare_if
+    | (performed_if.code << 12)
+    | flags_that_decide(condition, holds: !is_conjunction)
+  let first_register = use_comparison_operand(values, mut supply, mut code, width, is_signed, value: first)
+  match values.integer_constant(second) {
+    Some(constant) if constant < 32 => {
+      let small = integers.from_integer[UInt32, UInt64](constant)
+      mut code.push(compare_with_immediate(bits | compare_small_immediate | (small << second_field), first_register))
+    }
+    _ => {
+      let second_register = use_comparison_operand(values, mut supply, mut code, width, is_signed, value: second)
+      mut code.push(compare_registers(bits, first: first_register, second: second_register))
+    }
+  }
+  condition
+}
+
+fn select_joined_tests(
+  values: Values, supply: mut RegisterSupply, code: mut List[Instruction], value: ssa.ValueId,
+) -> Option[Condition] {
+  let tests = flags.find_joined_tests(values, value)?
+  let Some(Compare(comparison, left, right)) = values.operation(tests.first) else { return None }
+  let computed = values.product_of(check: tests.first)
+  var joined = select_comparison(values, mut supply, mut code, comparison, left, right, computed)
+  for (is_conjunction, test) in tests.rest {
+    joined = match values.operation(test) {
+      Some(Compare(comparison: OfIntegers(comparison: next, width), left: next_left, right: next_right)) => select_comparison_if(
+        values, mut supply, mut code, joined, is_conjunction, comparison: next, width, left: next_left, right: next_right,
+      )
+      Some(Compare(comparison: OfPointers(is_equal), left: next_left, right: next_right)) => select_comparison_if(
+        values,
+        mut supply,
+        mut code,
+        joined,
+        is_conjunction,
+        comparison: if is_equal { meaning.IntegerComparison.Equal } else { meaning.IntegerComparison.NotEqual },
+        width: scalar.Width.Bits64,
+        left: next_left,
+        right: next_right,
+      )
+      _ => return None
+    }
+  }
+  Some(joined)
+}
+
 fn select_condition(
   values: Values,
   supply: mut RegisterSupply,
   code: mut List[Instruction],
   condition: ssa.ValueId,
 ) -> Condition {
+  if values.flag_sources.get(values.root(condition)) is Some(source) {
+    return match select_flag_source(values, mut supply, mut code, source) {
+      OnFlags(chosen) => chosen
+      OnZero(register, size, is_zero) => {
+        mut code.push(compare_with_immediate(size.bits() | compare_immediate, register))
+        if is_zero { equal } else { not_equal }
+      }
+      OnBit(register, bit, is_set) => {
+        select_bit_test(mut supply, mut code, register, bit)
+        if is_set { not_equal } else { equal }
+      }
+    }
+  }
   if values.has_only_conditional_users(condition)
     && values.operation(condition) is Some(Compare(comparison, left, right))
   {
     let computed = values.product_of(check: condition)
     return select_comparison(values, mut supply, mut code, comparison, left, right, computed)
+  }
+  if values.has_only_conditional_users(condition)
+    && select_joined_tests(values, mut supply, mut code, value: condition) is Some(joined)
+  {
+    return joined
   }
   let register = use_value(values, mut supply, mut code, value: condition)
   mut code.push(compare_with_immediate(compare_immediate, register))
@@ -1532,6 +1648,9 @@ fn select_zero_test(
   value: ssa.ValueId,
   is_zero: Bool,
 ) -> Test[registers.VirtualRegister] {
+  if select_joined_tests(values, mut supply, mut code, value) is Some(joined) {
+    return Test.OnFlags(if is_zero { joined.inverted() } else { joined })
+  }
   if values.has_one_user(value)
     && values.operation(value) is Some(Binary(operator: OnIntegers(operator: And, ..), left, right))
   {
@@ -1559,6 +1678,15 @@ fn select_test(
   code: mut List[Instruction],
   condition: ssa.ValueId,
 ) -> Test[registers.VirtualRegister] {
+  if values.flag_sources.get(values.root(condition)) is Some(source) {
+    return select_flag_source(values, mut supply, mut code, source)
+  }
+  if values.has_only_conditional_users(condition)
+    && !(values.operation(condition) is Some(Compare(..)))
+    && select_joined_tests(values, mut supply, mut code, value: condition) is Some(joined)
+  {
+    return Test.OnFlags(joined)
+  }
   if !values.has_only_conditional_users(condition) || !(values.operation(condition) is Some(Compare(..))) {
     let register = use_value(values, mut supply, mut code, value: condition)
     return Test.OnZero(register, size: OperandSize.Word32, is_zero: false)
@@ -4241,6 +4369,179 @@ fn select_multiply_add(
   mut code.push(ternary(bits, destination, first, second, third))
 }
 
+fn encode_sum_immediate(
+  values: Values,
+  is_subtraction: Bool,
+  width: scalar.Width,
+  value: ssa.ValueId,
+) -> Option[UInt32] {
+  let constant = values.integer_constant(value)?
+  let unit = if is_narrow(width) { scalar.Width.Bits32 } else { width }
+  let negated = meaning.truncate(unit, find_twos_complement(constant))
+  let direct = if is_subtraction { subtract_small_immediate } else { add_small_immediate }
+  let opposite = if is_subtraction { add_small_immediate } else { subtract_small_immediate }
+  match encode_arithmetic_immediate(constant), encode_arithmetic_immediate(negated) {
+    Some(immediate), _ => Some(direct | immediate)
+    None, Some(immediate) => Some(opposite | immediate)
+    None, None => None
+  }
+}
+
+let set_flags: UInt32 = 0x2000_0000
+let add_with_carry: UInt32 = 0x1A00_0000
+
+fn select_bit_test(
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  register: registers.VirtualRegister,
+  bit: UInt32,
+) {
+  let mask: UInt64 = 1 << integers.from_integer[UInt64, UInt32](bit % 64)
+  match encode_logical_immediate(mask, OperandSize.Word64) {
+    Some(immediate) =>
+      mut code.push(compare_with_immediate(OperandSize.Word64.bits() | test_immediate | immediate, register))
+    None => {
+      let second = load_integer(mut supply, mut code, bits: mask)
+      mut code.push(compare_registers(OperandSize.Word64.bits() | test_registers, first: register, second))
+    }
+  }
+}
+
+fn write_or_discard(bits: UInt32, destination: Option[registers.VirtualRegister], sources: own List[Part]) -> Instruction {
+  match destination {
+    Some(register) => {
+      var parts = [writes(register)]
+      mut parts.append(own sources)
+      encode_parts(bits, parts, reference: None)
+    }
+    None => encode_parts(bits | zero_register, parts: sources, reference: None)
+  }
+}
+
+fn select_flag_arithmetic(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  source: flags.FlagSource,
+  destination: Option[registers.VirtualRegister],
+) {
+  let size = operand_size(source.width)
+  if encode_sum_immediate(values, source.is_subtraction, source.width, source.right) is Some(immediate) {
+    let first = use_value(values, mut supply, mut code, source.left)
+    mut code.push(
+      write_or_discard(size.bits() | set_flags | immediate, destination, sources: [reads(first, first_field)]),
+    )
+    return
+  }
+  let is_swapped = !source.is_subtraction && find_shifted_operand(values, source.width, source.left) is Some(_)
+  let left = if is_swapped { source.right } else { source.left }
+  let right = if is_swapped { source.left } else { source.right }
+  let shifted = find_shifted_operand(values, source.width, right).unwrap_or(ShiftedOperand(value: right, bits: 0))
+  let first = use_value(values, mut supply, mut code, value: left)
+  let second = use_value(values, mut supply, mut code, shifted.value)
+  let operation = if source.is_subtraction { subtract } else { add }
+  mut code.push(
+    write_or_discard(
+      size.bits() | set_flags | operation | shifted.bits,
+      destination,
+      sources: [reads(first, first_field), reads(second, second_field)],
+    ),
+  )
+}
+
+fn find_counted_carry(values: Values, condition: ssa.ValueId) -> Option[view flags.FlagSource] {
+  match values.flag_sources.get(values.root(condition)) {
+    Some(source) if source.flag is Carry(is_set: true) && !is_narrow(source.width) => Some(source)
+    _ => None
+  }
+}
+
+fn select_flag_source(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  source: flags.FlagSource,
+) -> Test[registers.VirtualRegister]
+  decreases source.arithmetic.index
+{
+  let width = source.width
+  let is_demanded = supply.demanded.contains(source.arithmetic)
+  mut supply.demanded.remove(source.arithmetic)
+  let destination = if is_demanded { Some(value_register(values, source.arithmetic)) } else { None }
+  if is_narrow(width) {
+    let unextended = mut supply.add_general()
+    select_flag_arithmetic(values, mut supply, mut code, source, destination: Some(unextended))
+    if destination is Some(register) {
+      mut code.push(zero_extend(width, destination: register, source: unextended))
+    }
+    if source.flag is Carry(is_set) {
+      return Test.OnBit(register: unextended, bit: integers.from_integer[UInt32, UInt64](8 * width.bytes()), is_set)
+    }
+  } else if !source.is_subtraction
+    && flags.find_counted_condition(values, width, source.left, source.right) is Some(counted)
+    && find_counted_carry(values, counted.condition) is Some(lower)
+    && lower.arithmetic.index < source.arithmetic.index
+  {
+    let addend = use_value(values, mut supply, mut code, counted.addend)
+    let _ = select_flag_source(values, mut supply, mut code, source: lower)
+    mut code.push(
+      write_or_discard(
+        operand_size(width).bits() | set_flags | add_with_carry | (zero_register << second_field),
+        destination,
+        sources: [reads(addend, first_field)],
+      ),
+    )
+  } else {
+    select_flag_arithmetic(values, mut supply, mut code, source, destination)
+  }
+  Test.OnFlags(
+    match source.flag {
+      Carry(is_set) => if is_set { unsigned_higher_or_same } else { unsigned_lower }
+      SignedOverflow => overflow
+      Difference(comparison, is_reversed) => choose_condition(comparison, is_reversed)
+    },
+  )
+}
+
+fn select_counted_sum(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  size: OperandSize,
+  destination: registers.VirtualRegister,
+  counted: flags.CountedCondition,
+) {
+  let width = size_width(size)
+  if find_counted_carry(values, counted.condition) is Some(source) {
+    var sources: List[Part] = []
+    var bits = size.bits() | add_with_carry
+    match values.operation(counted.addend) {
+      Some(Binary(operator: OnIntegers(operator: Add, width: inner_width), left, right)) if inner_width == width
+        && values.has_one_user(counted.addend) =>
+      {
+        mut sources.push(reads(use_value(values, mut supply, mut code, left), first_field))
+        mut sources.push(reads(use_value(values, mut supply, mut code, right), second_field))
+      }
+      _ => {
+        mut sources.push(reads(use_value(values, mut supply, mut code, counted.addend), first_field))
+        bits = bits | (zero_register << second_field)
+      }
+    }
+    let _ = select_flag_source(values, mut supply, mut code, source)
+    mut code.push(write_or_discard(bits, destination: Some(destination), own sources))
+    return
+  }
+  let addend = use_value(values, mut supply, mut code, counted.addend)
+  let condition = select_condition(values, mut supply, mut code, counted.condition)
+  mut code.push(
+    encode_parts(
+      size.bits() | conditional_increment | (condition.inverted().code << 12),
+      [writes(destination), reads(addend, first_field), reads(addend, second_field)],
+      reference: None,
+    ),
+  )
+}
+
 fn select_sum(
   values: Values,
   supply: mut RegisterSupply,
@@ -4259,21 +4560,17 @@ fn select_sum(
     )
     return
   }
-  if values.integer_constant(right) is Some(constant) {
-    let unit = if is_narrow(width) { scalar.Width.Bits32 } else { width }
-    let negated = meaning.truncate(unit, find_twos_complement(constant))
-    let direct = if is_subtraction { subtract_small_immediate } else { add_small_immediate }
-    let opposite = if is_subtraction { add_small_immediate } else { subtract_small_immediate }
-    let bits = match encode_arithmetic_immediate(constant), encode_arithmetic_immediate(negated) {
-      Some(immediate), _ => Some(direct | immediate)
-      None, Some(immediate) => Some(opposite | immediate)
-      None, None => None
-    }
-    if bits is Some(encoded) {
-      let source = use_value(values, mut supply, mut code, left)
-      mut code.push(unary(size.bits() | encoded, destination, source))
-      return
-    }
+  if encode_sum_immediate(values, is_subtraction, width, right) is Some(encoded) {
+    let source = use_value(values, mut supply, mut code, left)
+    mut code.push(unary(size.bits() | encoded, destination, source))
+    return
+  }
+  if !is_subtraction
+    && flags.find_counted_condition(values, width, left, right) is Some(counted)
+    && values.has_only_conditional_users(counted.condition)
+  {
+    select_counted_sum(values, mut supply, mut code, size, destination, counted)
+    return
   }
   if find_product(values, width, right) is Some(product) {
     select_multiply_add(
@@ -5925,7 +6222,7 @@ fn select_definition(values: Values, supply: mut RegisterSupply, code: mut List[
   }
 }
 
-type Site(block: UInt64, position: UInt64)
+internal type Site(block: UInt64, position: UInt64)
 
 type LatestSites(sites: List[Option[Site]], block_count: UInt64)
   invariant forall i in 0..sites.length() =>
@@ -6180,7 +6477,7 @@ fn find_homes(function: ssa.LoweredFunction) -> List[UInt64]
   homes
 }
 
-type Scheduled(value: ssa.ValueId, position: UInt64)
+internal type Scheduled(value: ssa.ValueId, position: UInt64)
 
 fn find_checked_products(values: List[ssa.Value]) -> Map[ssa.ValueId, ssa.ValueId] {
   var products: Map[Product, ssa.ValueId] = [:]
@@ -6365,6 +6662,11 @@ fn count_users(values: mut Values, function: ssa.LoweredFunction, schedule: List
           mut values.record_user(condition, needs_register: false)
           mut values.record_user(yes, needs_register: true)
           mut values.record_user(no, needs_register: true)
+        } else if operation is Binary(operator: OnIntegers(operator: Add, width), left, right)
+          && flags.find_counted_condition(values, width, left, right) is Some(counted)
+        {
+          mut values.record_user(counted.addend, needs_register: true)
+          mut values.record_user(counted.condition, needs_register: false)
         } else {
           for operand in operation.operands() {
             mut values.record_user(operand.value, needs_register: true)
@@ -6644,22 +6946,18 @@ fn find_tail_free(
 
 type StorePair(first_operands: List[Instruction], second_operands: List[Instruction], stores: List[Instruction])
 
-fn are_paired(values: Values, first: ssa.LoweredStep, second: ssa.LoweredStep) -> Bool {
-  let Perform(Store(address: first_address, value: first_value, ..)) = first else {
+type Accessed(address: ssa.ValueId, value: ssa.ValueId)
+
+fn are_adjacent(values: Values, first: Accessed, second: Accessed) -> Bool {
+  let Some(first_type) = values.scalar(first.value) else {
     return false
   }
-  let Perform(Store(address: second_address, value: second_value, ..)) = second else {
-    return false
-  }
-  let Some(first_type) = values.scalar(first_value) else {
-    return false
-  }
-  let Some(second_type) = values.scalar(second_value) else {
+  let Some(second_type) = values.scalar(second.value) else {
     return false
   }
   let bytes = first_type.bytes(scalar.PointerWidth.Bits64)
-  let first_place = find_displacement(values, first_address)
-  let second_place = find_displacement(values, second_address)
+  let first_place = find_displacement(values, first.address)
+  let second_place = find_displacement(values, second.address)
   let distance = integers.wrapping_subtract(second_place.bytes, first_place.bytes).to_unsigned_bits()
   bytes >= 4
     && bytes == second_type.bytes(scalar.PointerWidth.Bits64)
@@ -6668,19 +6966,42 @@ fn are_paired(values: Values, first: ssa.LoweredStep, second: ssa.LoweredStep) -
     && (distance == bytes || distance == find_twos_complement(bytes))
 }
 
+let max_steps_between_loads: UInt64 = 4
+
+fn find_adjacent_load(values: Values, steps: List[ssa.LoweredStep], position: UInt64) -> Option[UInt64]
+  requires position < steps.length()
+  ensures result is Some(earlier) ==> earlier < position
+{
+  let Perform(Load(output, address, ..)) = steps[position] else { return None }
+  let later = Accessed(address, value: output)
+  for distance in 1..ordering.min(position, max_steps_between_loads) + 1 {
+    match steps[position - distance] {
+      Perform(Load(output: earlier_output, address: earlier_address, ..)) => {
+        if are_adjacent(values, first: Accessed(address: earlier_address, value: earlier_output), second: later) {
+          return Some(position - distance)
+        }
+      }
+      Perform(Refine(..)) => {}
+      _ => return None
+    }
+  }
+  None
+}
+
 fn select_store_pair(
   values: Values,
   supply: mut RegisterSupply,
   first: ssa.LoweredStep,
   second: ssa.LoweredStep,
 ) -> Option[StorePair] {
-  if !are_paired(values, first, second) {
-    return None
-  }
   let Perform(Store(address: first_address, value: first_value, ..)) = first else {
     return None
   }
   let Perform(Store(address: second_address, value: second_value, ..)) = second else {
+    return None
+  }
+  let earlier = Accessed(address: first_address, value: first_value)
+  if !are_adjacent(values, first: earlier, second: Accessed(address: second_address, value: second_value)) {
     return None
   }
   var second_operands: List[Instruction] = []
@@ -6710,6 +7031,7 @@ fn select_steps(
   var next: UInt64 = 0
   var position = steps.length()
   var paired_store_operands: List[List[Instruction]] = []
+  var joined_loads: Map[UInt64, UInt64] = [:]
   while true
     invariant position <= steps.length() && next <= schedule.length()
     decreases position
@@ -6757,8 +7079,19 @@ fn select_steps(
       mut paired_store_operands.push(own pair.first_operands)
       continue
     }
+    let joined = mut joined_loads.take(position)
+    if joined is None
+      && find_adjacent_load(values, steps, position) is Some(earlier)
+      && !joined_loads.contains_key(earlier)
+    {
+      mut joined_loads.insert(earlier, position)
+      continue
+    }
     var code: List[Instruction] = []
     select_step(values, mut supply, mut code, system, features, header, step, callee_clobbers)?
+    if joined is Some(later) && later < steps.length() {
+      select_step(values, mut supply, mut code, system, features, header, step: steps[later], callee_clobbers)?
+    }
     mut pieces.push(locate(own code, origins: trace_step(header, step)))
   }
   Ok(Unit)
@@ -6851,6 +7184,7 @@ fn select_program_with_clobbers(
   let slots = place_above(placement, start: measure_outgoing(function, system)?)?
   var values = define_values(function, slots.offsets, own checked_products)
   count_users(mut values, function, schedule)
+  values.flag_sources = flags.select_flag_sources(values, function, shared_targets, mut schedule)
   var supply = RegisterSupply(
     classes: defined_values.map(fn(value) {
       match value {
@@ -7453,6 +7787,7 @@ internal type Values(
   roots: List[ssa.ValueId],
   checked_products: Map[ssa.ValueId, ssa.ValueId],
   users: Map[ssa.ValueId, Users],
+  flag_sources: Map[ssa.ValueId, flags.FlagSource],
 )
 
 fn find_alias(operation: ssa.Operation) -> Option[ssa.ValueId] {
@@ -7500,7 +7835,7 @@ fn define_values(
       Computed(operation) => Definition.Pure(operation)
     })
   }
-  Values(own definitions, own roots, own checked_products, users: [:])
+  Values(own definitions, own roots, own checked_products, users: [:], flag_sources: [:])
 }
 
 internal fn Values.root(self, value: ssa.ValueId) -> ssa.ValueId {
