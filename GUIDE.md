@@ -2358,9 +2358,12 @@ The compiler refuses these features of C in foreign code:
 | A thread-local variable | A task can move to another thread between two calls, and would find another value |
 | A common symbol, from the attribute `common` | Several C files would share one variable by its name |
 | An `ifunc` on Linux | The system would select its code when the program starts, before `main` |
+| Code that needs an executable stack, such as the address of gcc's nested function | The stacks of a program are not executable |
 
 Two C files of a program cannot define the same function or variable. Declare
-it `static` where only its own file uses it.
+it `static` where only its own file uses it. A definition with the attribute
+`weak` gives way to an ordinary one, and of several weak ones the first is
+linked.
 
 | Strat | In a companion | From a header |
 |---|---|---|
@@ -2500,6 +2503,9 @@ export STRAT_CFLAGS="-I/opt/homebrew/include -L/opt/homebrew/lib"
 
 The flags apply to all C that `strat` compiles, so a change of them compiles
 everything again.
+The flags that `strat` requires come after them, so `-std=gnu11` in
+`STRAT_CFLAGS` has no effect, and a macro such as `_GNU_SOURCE` belongs in the C
+file.
 
 Every command compiles the foreign code of the packages that it checks. A
 change to a header or a companion runs the tests that reach its module again.
