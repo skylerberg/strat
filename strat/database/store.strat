@@ -8,6 +8,7 @@ use standard.files
 use standard.numbers.integers
 use standard.sqlite
 use support.format
+use support.language
 
 let create_batch_tables_sql: String =
   """
@@ -203,7 +204,7 @@ internal fn invalidate_signatures_sql(seeds: String) -> String {
   WITH RECURSIVE
   roots(package_id, def_id) AS (${seeds}),
   ${package_dependent_ctes_sql(seed_packages_sql: "SELECT DISTINCT package_id FROM roots")},
-  ${reaches_by_edges_sql(closure: "signatures", seeds: "roots", kinds: schema.interface_inputs)},
+  ${reaches_by_edges_sql(closure: "signatures", seeds: "roots", kinds: schema.signature_inputs)},
   invalidated(package_id, def_id) AS (
     SELECT package_id, def_id FROM signatures
     UNION
@@ -763,7 +764,7 @@ internal let proof_reports_sql: String =
 
 internal let invalid_definitions_sql: String =
   """
-  SELECT declaration.def_id
+  SELECT declaration.def_id, declaration.file_id
   FROM (SELECT DISTINCT c0 AS id FROM strat_rows(?1)) ap
   CROSS JOIN declaration INDEXED BY index_invalid_definitions ON declaration.package_id = ap.id
   WHERE declaration.invalid = 1
@@ -774,7 +775,7 @@ internal fn declarations_value(requested: List[database_module.PackageDeclaratio
   var rows = sqlite.Rows.new()
   for entry in requested {
     mut rows.integer(entry.package_id.to_signed_bits())
-    mut rows.blob(schema.encode_id_pair(entry.definition_id.high, entry.definition_id.low))
+    mut rows.blob(schema.encode_definition_id(entry.definition_id))
     mut rows.end_row()
   }
   own rows.argument()
@@ -874,10 +875,49 @@ internal let unchecked_sql: String =
 internal fn definition_ids_value(ids: List[identity.DefinitionId]) -> sqlite.Value {
   var rows = sqlite.Rows.new()
   for id in ids {
-    mut rows.blob(schema.encode_id_pair(id.high, id.low))
+    mut rows.blob(schema.encode_definition_id(id))
     mut rows.end_row()
   }
   own rows.argument()
+}
+
+internal let inference_sql: String =
+  """
+  SELECT d.def_id, CASE WHEN length(strat_rows.c0) = 17 THEN (
+    SELECT CAST(group_concat(member.dependent_def_id, x'') AS BLOB)
+    FROM reverse_dependency member
+    WHERE member.target_def_id = strat_rows.c0
+      AND member.input_kind = ${schema.DependencyKind.Membership.code()}
+      AND member.dependent_package_id IN (SELECT c0 FROM strat_rows(?1))
+  ) WHEN length(strat_rows.c0) = 32 THEN (
+    SELECT CAST(group_concat(provider.def_id, x'') AS BLOB)
+    FROM declaration provider INDEXED BY index_declaration_file
+    WHERE provider.package_id IN (SELECT c0 FROM strat_rows(?1))
+      AND provider.file_id IN (substr(strat_rows.c0, 1, 16), substr(strat_rows.c0, 17, 16))
+      AND provider.kind = ${schema.definition_kind_code(language.DefinitionKind.TestProvide)}
+  ) ELSE stored.definition END
+  FROM strat_rows(?2)
+  LEFT JOIN declaration AS d INDEXED BY index_declaration_symbol
+    ON substr(d.def_id, 2) = strat_rows.c0 AND d.package_id IN (SELECT c0 FROM strat_rows(?1))
+  LEFT JOIN core_result AS stored ON stored.id = d.core_id AND d.invalid = 0
+  """
+
+internal fn infer[Output: Storable](
+  package_ids: List[UInt64],
+  body: (fn(mut sqlite.Query) -> Result[Output, sqlite.Error] modifies captures uses Panic, RunForever),
+) -> Result[Output, sqlite.Error]
+  uses statements.Inference, Panic, RunForever
+  cost calls(statements.Inference) <= 1
+{
+  var output: Option[Output] = None
+  statements.Inference.run(package_ids, fn(rows) modifies output, body {
+    output = Some(body(mut rows)?)
+    Ok(Unit)
+  })?
+  match own output {
+    Some(value) => Ok(own value)
+    None => Err(database_module.corrupt_row_error("Inference query did not run"))
+  }
 }
 
 internal let selected_definitions: String =
@@ -937,10 +977,6 @@ internal fn load_blobs(
   statements.Sql.blobs(sql, [definition_ids_value(ids), package_ids_value(package_ids)])
 }
 
-internal let declaration_sources_sql: String = selected_blobs_sql(
-  "core", "stored.definition, d.kind", condition: "AND d.file_id NOT IN (SELECT c0 FROM strat_rows(?3))",
-)
-
 internal let stamps_sql: String =
   """
   ${selected_definitions}
@@ -948,7 +984,7 @@ internal let stamps_sql: String =
   FROM seed
   CROSS JOIN declaration d ON d.def_id = seed.def_id
   CROSS JOIN core_result c ON c.id = d.core_id
-  WHERE d.package_id IN (SELECT c0 FROM strat_rows(?2))
+  WHERE d.package_id IN (SELECT c0 FROM strat_rows(?2)) AND d.invalid = 0
   """
 
 internal fn read_lowered_payload(
@@ -1015,7 +1051,7 @@ internal fn declaration_closure_sql(includes_body_edges: Bool) -> String {
   let edge_filter = if includes_body_edges {
     copy declaration_requirement
   } else {
-    "edge.input_kind = ${schema.DependencyKind.Interface.code()}"
+    "edge.input_kind IN (${schema.dependency_codes(schema.signature_inputs)})"
   }
   """
   WITH RECURSIVE active(id) AS MATERIALIZED (SELECT c0 FROM strat_rows(?1)),
@@ -1028,6 +1064,12 @@ internal fn declaration_closure_sql(includes_body_edges: Bool) -> String {
     CROSS JOIN declaration_dependency edge
       ON edge.dependent_package_id = active.id AND edge.dependent_def_id = reached.def_id
     WHERE ${edge_filter} AND edge.target_def_id NOT IN (SELECT c0 FROM strat_rows(?3))
+    UNION
+    SELECT member.dependent_def_id
+    FROM reached CROSS JOIN reverse_dependency member ON member.target_def_id = reached.def_id
+    WHERE member.input_kind = ${schema.DependencyKind.Membership.code()}
+      AND member.dependent_package_id IN active
+      AND member.dependent_def_id NOT IN (SELECT c0 FROM strat_rows(?3))
   )
   SELECT def_id FROM reached ORDER BY def_id
   """
@@ -1048,7 +1090,7 @@ internal let body_requirements_sql: String =
     FROM reached CROSS JOIN active
     CROSS JOIN declaration_dependency edge
       ON edge.dependent_package_id = active.id AND edge.dependent_def_id = reached.def_id
-    WHERE edge.input_kind = ${schema.DependencyKind.Interface.code()}
+    WHERE edge.input_kind IN (${schema.dependency_codes(schema.signature_inputs)})
   )
   SELECT def_id FROM reached ORDER BY def_id
   """

@@ -246,7 +246,9 @@ public type CoreWrite(
   definition_id: identity.DefinitionId,
   definition: List[UInt8],
   interface_hash: List[UInt8],
+  container: Option[identity.DefinitionId.Capability | identity.DefinitionId.Implementation],
   signature_inputs: Set[identity.DefinitionId],
+  contract_inputs: Set[identity.DefinitionId],
   references: Set[identity.DefinitionId],
 )
 
@@ -267,7 +269,6 @@ public type ProofWrite(
   package_id: UInt64,
   definition_id: identity.DefinitionId,
   proof_bytes: List[UInt8],
-  comparisons: Option[List[UInt8]],
   contracts: List[identity.DefinitionId],
   bodies: List[identity.DefinitionId],
   evaluation_roots: List[identity.DefinitionId],
@@ -416,13 +417,40 @@ public fn Store.file_indexes(
   }
 }
 
-public fn Store.test_ids(mut self, package_ids: List[UInt64]) -> Result[List[identity.DefinitionId], sqlite.Error]
+public fn Store.declared_ids(
+  mut self, package_ids: List[UInt64], candidates: List[identity.DefinitionId],
+) -> Result[List[identity.DefinitionId], sqlite.Error]
+  uses RunForever
+{
+  if candidates.is_empty() || package_ids.is_empty() { return Ok([]) }
+  provide statements.Sql from statements.Connection(database: mut self.database) {
+    statements.Sql.identifiers(
+      """
+      SELECT def_id FROM declaration INDEXED BY index_declaration_def
+      WHERE def_id IN (SELECT c0 FROM strat_rows(?1))
+        AND package_id IN (SELECT c0 FROM strat_rows(?2))
+      """,
+      [store.definition_ids_value(candidates), store.package_ids_value(package_ids)],
+    )
+  }
+}
+
+public fn Store.entry_ids(mut self, package_ids: List[UInt64], mains: List[identity.DefinitionId]) -> Result[List[identity.DefinitionId], sqlite.Error]
   uses RunForever
 {
   provide statements.Sql from statements.Connection(database: mut self.database) {
     statements.Sql.identifiers(
-      "SELECT def_id FROM declaration WHERE package_id IN (SELECT c0 FROM strat_rows(?1)) AND kind = ${schema.definition_kind_code(language.DefinitionKind.Test)}",
-      [store.package_ids_value(package_ids)],
+      """
+      SELECT def_id FROM declaration
+      WHERE package_id IN (SELECT c0 FROM strat_rows(?1))
+        AND kind = ${schema.definition_kind_code(language.DefinitionKind.Test)}
+      UNION ALL
+      SELECT def_id FROM declaration
+      WHERE package_id IN (SELECT c0 FROM strat_rows(?1))
+        AND def_id IN (SELECT c0 FROM strat_rows(?2))
+        AND kind = ${schema.definition_kind_code(language.DefinitionKind.Function)}
+      """,
+      [store.package_ids_value(package_ids), store.definition_ids_value(mains)],
     )
   }
 }
@@ -457,6 +485,8 @@ public fn Store.file_stamps(
   Ok(own snapshots)
 }
 
+public type PendingDefinition(key: identity.DefinitionId, file: identity.FileId)
+
 public fn Store.list_foreign_definitions(
   mut self,
   package_ids: List[UInt64],
@@ -477,15 +507,19 @@ public fn Store.list_foreign_definitions(
 public fn Store.list_invalid_definitions(
   mut self,
   package_ids: List[UInt64],
-) -> Result[List[identity.DefinitionId], sqlite.Error]
+) -> Result[List[PendingDefinition], sqlite.Error]
   uses RunForever
 {
-  if package_ids.is_empty() {
-    return Ok([])
-  }
-  provide statements.Sql from statements.Connection(database: mut self.database) {
-    statements.Sql.identifiers(store.invalid_definitions_sql, [store.package_ids_value(package_ids)])
-  }
+  if package_ids.is_empty() { return Ok([]) }
+  schema.query_all_checked(
+    mut self.database, store.invalid_definitions_sql, [store.package_ids_value(package_ids)],
+    fn(row) {
+      Ok(PendingDefinition(
+        key: schema.row_definition_id(row, column: 0)?,
+        file: schema.row_file_id(row, column: 1)?,
+      ))
+    },
+  )
 }
 
 public fn Store.proof_reports(
@@ -614,28 +648,6 @@ public fn Store.list_analysis_for_ids(
   }
 }
 
-public fn Store.list_comparisons(
-  mut self,
-  requested: List[PackageDeclaration],
-) -> Result[List[StageBlob], sqlite.Error]
-  uses RunForever
-{
-  if requested.is_empty() {
-    return Ok([])
-  }
-  provide statements.Sql from statements.Connection(database: mut self.database) {
-    statements.Sql.blobs(
-      """
-      SELECT stored.def_id, stored.comparisons
-      FROM strat_rows(?1) seed
-      CROSS JOIN declaration_proof stored ON stored.package_id = seed.c0 AND stored.def_id = seed.c1
-      WHERE stored.comparisons IS NOT NULL
-      """,
-      [store.declarations_value(requested)],
-    )
-  }
-}
-
 public fn Store.list_positions_for_ids(
   mut self,
   active_package_ids: List[UInt64],
@@ -660,24 +672,77 @@ public fn Store.list_clean_evaluations_for_ids(
   }
 }
 
-public fn Store.load_declaration_sources(
-  mut self,
-  package_ids: List[UInt64],
-  ids: List[identity.DefinitionId],
-  replaced: List[identity.FileId],
-) -> Result[List[(StageBlob, language.DefinitionKind)], sqlite.Error]
+public fn read_input(query: mut sqlite.Query, key: identity.StableKey) -> Result[Option[StageBlob], sqlite.Error]
   uses RunForever
 {
-  if ids.is_empty() || package_ids.is_empty() { return Ok([]) }
-  schema.query_all_checked(
-    mut self.database, store.declaration_sources_sql,
-    [store.definition_ids_value(ids), store.package_ids_value(package_ids), store.file_ids_value(replaced)],
-    fn(row) {
-      let source = store.read_stage_blob(row)?
-      let kind = schema.row_definition_kind(row, column: 2)?
-      Ok((own source, kind))
-    },
-  )
+  mut query.read[Result[Option[StageBlob], sqlite.Error]](schema.encode_id_pair(key.high, key.low), fn(row) {
+    if row.column_count() != 2 { return Err(corrupt_row_error("Invalid inference result columns")) }
+    if row.is_null(0) { return Ok(None) }
+    let id = schema.row_definition_id(row, column: 0)?
+    if id.stable_key() != key || row.is_null(1) {
+      return Err(corrupt_row_error("Missing valid Core for ${key.to_string()}"))
+    }
+    Ok(Some(StageBlob(definition_id: id, blob: schema.row_blob(row, column: 1)?)))
+  })?
+}
+
+fn read_members[Member: Plain](
+  query: mut sqlite.Query,
+  key: List[UInt8],
+  select: fn(identity.DefinitionId) -> Option[Member],
+) -> Result[List[Member], sqlite.Error]
+  uses RunForever
+{
+  let encoded = mut query.read[Result[List[UInt8], sqlite.Error]](key, fn(row) {
+    if row.column_count() != 2 { return Err(corrupt_row_error("Invalid member query columns")) }
+    if row.is_null(1) { return Ok([]) }
+    schema.row_blob(row, column: 1)
+  })?
+  let bytes = encoded?
+  var members: List[Member] = []
+  for entry in bytes.chunks(17) {
+    let Some(member) = select(schema.decode_definition_id(entry)?) else {
+      return Err(corrupt_row_error("Invalid member kind"))
+    }
+    mut members.push(own member)
+  }
+  Ok(own members)
+}
+
+public fn read_operations(
+  query: mut sqlite.Query,
+  capability: identity.DefinitionId.Capability,
+) -> Result[List[identity.DefinitionId.Operation], sqlite.Error]
+  uses RunForever
+{
+  read_members[identity.DefinitionId.Operation](mut query, schema.encode_definition_id(capability), fn(id) {
+    if id is Operation(_) { Some(id) } else { None }
+  })
+}
+
+public fn read_test_providers(
+  query: mut sqlite.Query,
+  file: identity.FileId,
+) -> Result[List[identity.DefinitionId.TestProvider], sqlite.Error]
+  uses RunForever
+{
+  let companion = file.companion()
+  var key = schema.encode_id_pair(file.high, file.low)
+  mut key.append(schema.encode_id_pair(companion.high, companion.low))
+  read_members[identity.DefinitionId.TestProvider](mut query, key, fn(id) {
+    if id is TestProvider(_) { Some(id) } else { None }
+  })
+}
+
+public fn Store.infer[Output: Storable](
+  mut self, package_ids: List[UInt64],
+  body: (fn(mut sqlite.Query) -> Result[Output, sqlite.Error] modifies captures uses Panic, RunForever),
+) -> Result[Output, sqlite.Error]
+  uses Panic, RunForever
+{
+  provide statements.Inference from statements.Connection(database: mut self.database) {
+    store.infer(package_ids, body)
+  }
 }
 
 public fn Store.load_definitions(

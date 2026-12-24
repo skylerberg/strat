@@ -1,11 +1,11 @@
 use codegen.backend
 use codegen.c_compiler
 use codegen.lowered
-use compilation
 use codegen.foreign_code
+use compilation
 use compilation.foreign_pass
+use core
 use core.identity
-use core.program
 use database
 use diagnostics.locations
 use mir.mir
@@ -19,10 +19,10 @@ use standard.environment
 use standard.files
 use support.format
 use support.path
+use support.platform
 use support.profile
 use support.testing
 use support.x86_64_level
-use type_properties
 use workspace as build
 
 internal fn make_standard_file(modules: List[String], name: String, text: String) -> project.PackageFile {
@@ -46,6 +46,8 @@ internal fn make_minimal_runnable_standard_package() -> project.Package {
     public type ExitCode(code: UInt8)
 
     public type Hasher(state: UInt64)
+
+    public proof fn Hasher.after_words(self, words: Sequence[UInt64]) -> Hasher { todo }
 
     public fn Hasher.write(self, value: UInt64) -> Hasher {
       Hasher(intrinsic.wrapping_add(self.state, right: value))
@@ -547,7 +549,7 @@ internal fn create_test_workspace(tag: String) -> files.Path
 
 internal type CheckedCodegenState(
   entries: pipeline.EntryPoints,
-  core_definitions: program.Program,
+  core_definitions: core.Program,
   sources: locations.SourceMap,
   session: build.DatabaseSession,
   mir_table: mir.MirTable,
@@ -602,7 +604,7 @@ internal fn find_app_tests(checked: CheckedCodegenState) -> List[identity.Defini
 
 fn encode_lowered_snapshot(
   lowerer: backend.Lowerer,
-  definitions: program.Program,
+  definitions: core.Program,
 ) -> Map[String, List[UInt8]] {
   var snapshot: Map[String, List[UInt8]] = Map.with_capacity(lowerer.lowered_entries().length())
   for entry in lowerer.lowered_entries() {
@@ -640,6 +642,20 @@ internal fn lower_checked_entries(
   }
 }
 
+internal fn check_uncompiled(
+  store: mut database.Store,
+  session: build.DatabaseSession,
+  definitions: core.Program,
+  closure: own compilation.RunClosure,
+) -> Result[compilation.CheckedClosure, mir.UncheckedBody]
+  uses Panic, RunForever
+{
+  let reached = closure.ordinary_bodies(definitions)
+  var facts: Map[identity.DefinitionId, mir.OwnershipFacts] = [:]
+  compilation.load_ownership_facts(mut store, session.active_package_ids, reached, mut facts).expect("load ownership facts")
+  own closure.check(definitions, own facts)
+}
+
 internal fn find_test_compiler(workspace: files.Path) -> c_compiler.Compiler
   uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
 {
@@ -659,15 +675,17 @@ fn lower_main_with_database(
 {
   var checked = check_and_lower_for_codegen(mut store, packages, database_context: database_context)
   let main_id = checked.entries.mains.first().expect("expected app.main")
-  let closure = lower_checked_entries(mut store, mut checked, [main_id])
+  var closure = lower_checked_entries(mut store, mut checked, [main_id])
+  let system = platform.System(os: platform.Os.Linux, architecture: platform.Architecture.Arm64)
   let stored = compilation.load_stored_code(
-    mut store, checked.session, closure.definitions, closure.todo_constants, build_profile,
+    mut store, checked.session, system, checked.core_definitions, mut closure, build_profile,
     x86_64_level.default, report_progress: fn(_) {},
   ).expect("stored code")
-  let compiled = own closure.check(checked.core_definitions, mut store, checked.session, stored.fragments)
+  let compiled = own closure.check(checked.core_definitions, own stored.facts)
     .expect("a checked closure")
   let constants = own checked.evaluations.into_constants(checked.core_definitions)
   var lowerer = backend.Lowerer.create(
+    system,
     checked.core_definitions,
     compiled.mir_table,
     compiled.wrappers,
@@ -1795,10 +1813,7 @@ test "warm generic dependency loads stored positions from the database"
   ]
   var checked_v2 = check_and_lower_for_codegen(mut store, packages_v2, database_context: database_context)
   let main_id = checked_v2.entries.mains.first().expect("expected app.main")
-  let helper_identity_id = identity.make_definition_id(path.ItemPath.Top(
-    module_path: path.ModulePath(package: copy path.standard_package(), modules: ["helper"]),
-    name: "identity",
-  ))
+  let helper_identity_id = identity.DefinitionId.Function(identity.make_definition_key(path.make_standard_path(["helper"], name: "identity")))
   assert checked_v2.sources.find_positions(helper_identity_id) is None
   let _ = lower_checked_entries(mut store, mut checked_v2, [main_id])
   assert checked_v2.sources.find_positions(helper_identity_id) is Some(_)
@@ -1922,7 +1937,7 @@ fn count_definitions_lowered_for_call(tag: String, standard_files: List[project.
   snapshot.stats.lowered_computed
 }
 
-test "lowering a program infers a stored body that calls a prelude method"
+test "a new call reaches a stored body that invokes a prelude method"
   uses Panic, RunForever
 {
   let floats = """
@@ -1948,7 +1963,7 @@ test "lowering a program infers a stored body that calls a prelude method"
   assert lowered_count > 0
 }
 
-test "lowering a program infers a stored body that calls a method on a type that only its file imports"
+test "a new call reaches a stored body that invokes a method on an imported type"
   uses Panic, RunForever
 {
   let scaling = """
@@ -2159,7 +2174,7 @@ test "tests with the same name in distinct modules both execute and cache indepe
   let _ = files.remove_all(workspace)
 }
 
-test "warm load_run_closure computes method signatures on lazy interface loads"
+test "a warm build reuses code for calls between methods in a dependency"
   uses Panic, RunForever
 {
   var store = frontend_database.open_memory_store()
@@ -2212,6 +2227,7 @@ test "warm load_run_closure computes method signatures on lazy interface loads"
     build_profile: profile.Profile.Development,
   )
   assert warm.stats.lowered_loaded > 0
+  assert warm.fragments == cold.fragments
 
   let _ = own store.close()
 }
@@ -2358,8 +2374,8 @@ test "a method named default on SystemClock is not a runtime root" uses Panic, R
   var program = check_and_lower_for_codegen(mut store, [own standard, own app], frontend_database.make_database_context("/workspace/clock-default"))
   let tests = find_app_tests(program)
   let closure = lower_checked_entries(mut store, mut program, tests)
-  let clock = identity.make_definition_id(path.make_standard_path(["system", "clock"], name: "SystemClock"))
-  if closure.definitions.contains(identity.member_id(clock, "default")) {
+  let clock = identity.make_definition_key(path.make_standard_path(["system", "clock"], name: "SystemClock"))
+  if closure.definitions.contains(identity.DefinitionId.Function(identity.member_key(clock, "default"))) {
     Panic.crash("Expected a stateless Clock provider, got SystemClock.default in the run closure")
   }
   own store.close().expect("close store")
@@ -2396,11 +2412,11 @@ test "a prebuilt test runner loads the system provider for its own capability" u
   var program = check_and_lower_for_codegen(mut store, [own standard with (files: []), own app], consumer)
   let tests = find_app_tests(program)
   let _ = lower_checked_entries(mut store, mut program, tests)
-  let clock = identity.make_definition_id(path.make_standard_path(["capabilities"], name: "Clock"))
-  let Some(provider) = program.core_definitions.read_capability(clock).system_provider else {
+  let clock = identity.DefinitionId.Capability(identity.make_definition_key(path.make_standard_path(["capabilities"], name: "Clock")))
+  let Some(provider) = program.core_definitions.capabilities[clock].system_provider else {
     Panic.crash("Expected the system Clock provider")
   }
-  if program.core_definitions.find_provider(provider.implementation) is None {
+  if !program.core_definitions.implementations.contains(provider.implementation) {
     Panic.crash("The test runner did not load its system Clock provider")
   }
   own store.close().expect("close store")
@@ -2412,13 +2428,13 @@ fn list_compiled_bodies(store: mut database.Store, source: String) -> List[Strin
   let packages = [make_minimal_runnable_standard_package(), frontend_module.make_source_package("app", text: source)]
   var checked = check_and_lower_for_codegen(mut store, packages, frontend_database.make_database_context("/workspace/compiled-bodies"))
   let main_id = checked.entries.mains.first().expect("expected app.main")
-  let closure = lower_checked_entries(mut store, mut checked, [main_id])
+  var closure = lower_checked_entries(mut store, mut checked, [main_id])
   let stored = compilation.load_stored_code(
-    mut store, checked.session, closure.definitions,
-    closure.todo_constants, profile.Profile.Development,
+    mut store, checked.session, platform.System(os: platform.Os.Linux, architecture: platform.Architecture.Arm64),
+    checked.core_definitions, mut closure, profile.Profile.Development,
     x86_64_level.default, report_progress: fn(_) {},
   ).expect("stored code")
-  let compiled = own closure.check(checked.core_definitions, mut store, checked.session, stored.fragments)
+  let compiled = own closure.check(checked.core_definitions, own stored.facts)
     .expect("a checked closure")
   var names: List[String] = []
   for id, _ in compiled.mir_table.bodies {
@@ -2472,9 +2488,9 @@ fn compiles_helper(store: mut database.Store, standard: own project.Package) -> 
     """)
   var checked = check_and_lower_for_codegen(mut store, [own standard, own app], frontend_database.make_database_context("/workspace/reached-by-main"))
   let main_id = checked.entries.mains.first().expect("expected app.main")
-  let inner = identity.make_definition_id(path.make_standard_path(["helper"], name: "inner"))
+  let inner = identity.DefinitionId.Function(identity.make_definition_key(path.make_standard_path(["helper"], name: "inner")))
   let closure = lower_checked_entries(mut store, mut checked, [main_id])
-  let compiled = own closure.check(checked.core_definitions, mut store, checked.session, stored: [:])
+  let compiled = check_uncompiled(mut store, checked.session, checked.core_definitions, own closure)
     .expect("ownership facts for every reached body")
   compiled.mir_table.bodies.contains(inner)
 }
@@ -2500,7 +2516,7 @@ fn compiles_on_a_fresh_store(standard: own project.Package, text: String) -> Boo
   var checked = check_and_lower_for_codegen(mut store, packages, frontend_database.make_database_context("/workspace/fresh-store"))
   let main_id = checked.entries.mains.first().expect("expected app.main")
   let closure = lower_checked_entries(mut store, mut checked, [main_id])
-  let compiled = own closure.check(checked.core_definitions, mut store, checked.session, stored: [:])
+  let compiled = check_uncompiled(mut store, checked.session, checked.core_definitions, own closure)
   let _ = own store.close()
   compiled is Ok(_)
 }
@@ -2569,10 +2585,17 @@ test "a body without stored ownership facts cannot be compiled" uses Panic, RunF
   }
   var evaluations = compilation.Evaluations.empty()
   let main_id = entries.mains.first().expect("expected app.main")
-  let closure = compilation.load_run_closure(
+  let system = platform.System(os: platform.Os.Linux, architecture: platform.Architecture.Arm64)
+  var closure = compilation.load_run_closure(
     mut core_definitions, mut sources, mir.MirTable.default(), mut evaluations,
     mut store, session, [main_id], includes_tests: false,
   ).expect("a run closure")
-  assert own closure.check(core_definitions, mut store, session, stored: [:]) is Err(_)
+  let loaded = compilation.load_stored_code(
+    mut store, session, system, core_definitions, mut closure, profile.Profile.Development, x86_64_level.default, fn(_) {},
+  )
+  if !(loaded is Err((kind: Corrupt, ..))) { Panic.crash("expected missing ownership facts to reject the stored code") }
+  if !(own closure.check(core_definitions, facts: [:]) is Err(_)) {
+    Panic.crash("expected a missing ownership graph to prevent compilation")
+  }
   let _ = own store.close()
 }

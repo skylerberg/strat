@@ -1,72 +1,47 @@
 use core
-use core.core_walk
 use core.identity
-use core.program
 use prover.call_edges
+use prover.lowering.contracts
+use prover.quantification
 use prover.reachable
-use standard.graph as graph_module
+use standard.graph
 
 internal type RecursionAnalysis(
   cyclic_groups: reachable.CyclicComponents,
   constant_time_groups: Set[identity.DefinitionId],
   delegation_depths: Map[identity.DefinitionId, UInt64],
   cycle_facts: Map[identity.DefinitionId, call_edges.CycleFacts],
+  reads: Map[identity.DefinitionId, call_edges.Reads],
   proof_groups: reachable.CyclicComponents,
   aborting: Set[identity.DefinitionId],
 )
 
-internal fn RecursionAnalysis.build(
-  definitions: program.Program, graph: reachable.DependencyGraph, facts: own Map[identity.DefinitionId, call_edges.NodeFacts],
-) -> RecursionAnalysis
-  uses Panic, RunForever
-{
-  let proof_groups = reachable.CyclicComponents.build(graph.nodes, graph.proof_dependencies)
-  var cycle_facts: Map[identity.DefinitionId, call_edges.CycleFacts] = [:]
-  for id, node in own facts {
-    if proof_groups.contains(id) { mut cycle_facts.insert(id, own node.cycles) }
-  }
-  let cyclic_groups = reachable.CyclicComponents.build(graph.nodes, graph.references)
-  var constant_time_groups: Set[identity.DefinitionId] = []
-  for group in cyclic_groups.members {
-    if group.all(fn(member) { constant_amortized_time(definitions, member) }) {
-      for member in group { mut constant_time_groups.insert(member) }
-    }
-  }
-  RecursionAnalysis(
-    delegation_depths: delegation_depths(definitions, cyclic_groups, facts: cycle_facts, constant_time_groups),
-    own constant_time_groups,
-    own cyclic_groups,
-    own cycle_facts,
-    own proof_groups,
-    aborting: reachable.list_aborting_definitions(graph),
-  )
-}
-
 type Delegation =
   | Direct(callee: identity.DefinitionId, conditional: Bool)
   | Callback(callee: identity.DefinitionId, conditional: Bool, combinator: identity.DefinitionId, argument: UInt64, arity: UInt64)
-  | Parameter(local: core.Local)
+  | Parameter(local: core.LocalId)
 
 fn collect_delegates(expression: core.Expression, conditional: Bool, calls: mut List[Delegation]) {
   match expression.kind {
-    Call(callee, arguments, ..) => {
+    Call((callee, arguments, proof_arguments, ..)) => {
       for index, argument in arguments.enumerate() {
-        if !argument.is_proof && argument.value is Value(value) {
-          collect_delegates(value, conditional, mut calls)
-          if value.kind is FunctionValue(function, ..) && callee.target is Function(callee: combinator, ..) {
-            mut calls.push(Delegation.Callback(callee: function, conditional, combinator, argument: index, arity: arguments.length()))
-          }
+        if proof_arguments.contains(index) { continue }
+        collect_delegates(argument, conditional, mut calls)
+        if argument.kind is FunctionValue(target, ..) && callee is Direct(target: combinator, ..) {
+          mut calls.push(Delegation.Callback(callee: target, conditional, combinator, argument: index, arity: arguments.length()))
         }
       }
-      if callee.target is Function(callee, ..) {
-        mut calls.push(Delegation.Direct(callee, conditional))
-      } else if callee.target is Indirect(operand) && core_walk.find_operand_place(operand) is Some(place)
+      if callee is Direct(target, ..) {
+        mut calls.push(Delegation.Direct(callee: target, conditional))
+      } else if callee is Indirect(operand) && call_edges.find_operand_place(operand) is Some(place)
         && place.projections.is_empty() && place.root is Local(local, ..)
       {
-        mut calls.push(Delegation.Parameter(copy local))
+        mut calls.push(Delegation.Parameter(local))
       }
     }
-    Construct(fields, ..) | CheckedConstruct(fields, ..) => {
+    Copy(value) | Convert(value, ..) => collect_delegates(value, conditional, mut calls)
+    CheckedConstruct(initializer: Base(value), ..) => collect_delegates(value, conditional, mut calls)
+    Construct(fields, ..) | CheckedConstruct(initializer: Fields(fields, ..), ..) => {
       for field in fields {
         if !field.is_proof { collect_delegates(field.value, conditional, mut calls) }
       }
@@ -76,14 +51,14 @@ fn collect_delegates(expression: core.Expression, conditional: Bool, calls: mut 
     }
     Return(value: Some(value)) => collect_delegates(value, conditional, mut calls)
     Block(body) => collect_block_delegates(body, conditional, mut calls)
-    If(condition, then_branch, else_branch) => {
+    If(condition, then_branch, otherwise: else_branch) => {
       collect_delegates(condition, conditional, mut calls)
       collect_block_delegates(then_branch, conditional: true, mut calls)
       if else_branch is Some(branch) { collect_block_delegates(branch, conditional: true, mut calls) }
     }
     Match(scrutinees, arms) => {
       for scrutinee in scrutinees {
-        if scrutinee is Value(value) { collect_delegates(value, conditional, mut calls) }
+        collect_delegates(scrutinee, conditional, mut calls)
       }
       for arm in arms {
         if arm.guard is Some(guard) { collect_delegates(guard, conditional: true, mut calls) }
@@ -101,7 +76,7 @@ fn collect_block_delegates(body: core.Block, conditional: Bool, calls: mut List[
       While(condition, body: iteration, ..) if condition.kind is Boolean(value) && value => {
         collect_block_delegates(iteration, conditional, mut calls)
       }
-      Let(value: Value(expression), is_proof: false, ..) | Evaluate(expression) | Assign(value: expression, ..) => {
+      Let(value: expression, is_proof: false, ..) | Evaluate(expression) | Assign(value: expression, ..) => {
         collect_delegates(expression, conditional, mut calls)
       }
       _ => {}
@@ -110,16 +85,17 @@ fn collect_block_delegates(body: core.Block, conditional: Bool, calls: mut List[
   if body.value is Some(value) { collect_delegates(value, conditional, mut calls) }
 }
 
-fn invokes_parameter(definitions: program.Program, combinator: identity.DefinitionId, argument: UInt64, arity: UInt64) -> Bool
+fn invokes_parameter(definitions: core.Program, combinator: identity.DefinitionId, argument: UInt64, arity: UInt64) -> Bool
   uses Panic
 {
-  let Some(Function(specification, body: Some(body), ..)) = definitions.find_definition(combinator) else { return false }
-  let offset = core.contract_parameter_alignment_offset(specification.parameters, argument_count: arity)
-  if !core.delegated_arguments(specification, offset).contains(argument) || argument < offset { return false }
+  let Some(specification) = quantification.lookup(definitions, combinator) else { return false }
+  let Some(body) = quantification.block(specification.declaration) else { return false }
+  let offset = contracts.contract_parameter_alignment_offset(specification.parameters, argument_count: arity)
+  if !contracts.delegated_arguments(specification, offset).contains(argument) || argument < offset { return false }
   let Some(parameter) = specification.parameters.get(argument - offset) else { return false }
   var calls: List[Delegation] = []
   collect_block_delegates(body, conditional: false, mut calls)
-  calls.contains(Delegation.Parameter(copy parameter.local))
+  calls.contains(Delegation.Parameter(copy parameter.binding.id))
 }
 
 fn rank_delegates(
@@ -129,7 +105,14 @@ fn rank_delegates(
 )
   uses Panic, RunForever
 {
-  for component in graph_module.strongly_connected_components(members, fn(caller) { copy edges[caller] }) {
+  var call_graph: graph.Graph[identity.DefinitionId] = graph.Graph.new()
+  for caller in members {
+    mut call_graph.add_node(caller)
+    for target in edges[caller] {
+      mut call_graph.add_edge(from: caller, to: target)
+    }
+  }
+  for component in call_graph.strongly_connected_components(members) {
     var depth: UInt64 = 0
     for caller in component {
       for target in edges[caller] {
@@ -141,7 +124,7 @@ fn rank_delegates(
 }
 
 fn delegation_depths(
-  definitions: program.Program, groups: reachable.CyclicComponents,
+  definitions: core.Program, groups: reachable.CyclicComponents,
   facts: Map[identity.DefinitionId, call_edges.CycleFacts], constant_time_groups: Set[identity.DefinitionId],
 ) -> Map[identity.DefinitionId, UInt64]
   uses Panic, RunForever
@@ -157,7 +140,7 @@ fn delegation_depths(
         targets = cycles.code_dependencies.filter_map(fn(edge) {
           if edge.kind is DirectCall && groups.same_component(caller, edge.definition) { Some(edge.definition) } else { None }
         })
-      } else if definitions.find_definition(caller) is Some(Function(body: Some(body), ..)) {
+      } else if quantification.block(definitions.require(caller).expect("Missing recursive caller")) is Some(body) {
         var calls: List[Delegation] = []
         collect_block_delegates(body, conditional: false, mut calls)
         for call in calls {
@@ -189,16 +172,47 @@ fn delegation_depths(
   depths
 }
 
-fn constant_amortized_time(definitions: program.Program, member: identity.DefinitionId) -> Bool {
-  let Some(signature) = definitions.find_function_contract(member) else { return false }
+fn constant_amortized_time(definitions: core.Program, member: identity.DefinitionId) -> Bool {
+  let Some(signature) = quantification.lookup(definitions, member) else { return false }
   var amortized = false
   for cost in signature.contract.costs {
-    if cost.is_expected { continue }
-    if cost.resource is Metric(Time) && cost.is_amortized && cost.bound is OrderOf((kind: Integer(_), ..)) {
+    if cost.expected { continue }
+    if cost.resource is Metric(Time) && cost.amortized && cost.bound is OrderOf((kind: Integer(_), ..)) {
       amortized = true
-    } else if cost.is_amortized || cost.resource is Metric(Time) {
+    } else if cost.amortized || cost.resource is Metric(Time) {
       return false
     }
   }
   amortized
 }
+
+internal fn RecursionAnalysis.build(
+  definitions: core.Program, graph: reachable.DependencyGraph, facts: own Map[identity.DefinitionId, call_edges.NodeFacts],
+) -> RecursionAnalysis
+  uses Panic, RunForever
+{
+  let proof_groups = reachable.CyclicComponents.build(graph.nodes, graph.proof_dependencies)
+  var cycle_facts: Map[identity.DefinitionId, call_edges.CycleFacts] = [:]
+  var reads: Map[identity.DefinitionId, call_edges.Reads] = [:]
+  for id, node in own facts {
+    mut reads.insert(id, own node.reads)
+    if proof_groups.contains(id) { mut cycle_facts.insert(id, own node.cycles) }
+  }
+  let cyclic_groups = reachable.CyclicComponents.build(graph.nodes, graph.references)
+  var constant_time_groups: Set[identity.DefinitionId] = []
+  for group in cyclic_groups.members {
+    if group.all(fn(member) { constant_amortized_time(definitions, member) }) {
+      for member in group { mut constant_time_groups.insert(member) }
+    }
+  }
+  RecursionAnalysis(
+    delegation_depths: delegation_depths(definitions, cyclic_groups, facts: cycle_facts, constant_time_groups),
+    own constant_time_groups,
+    own cyclic_groups,
+    own cycle_facts,
+    own reads,
+    own proof_groups,
+    aborting: reachable.list_aborting_definitions(graph),
+  )
+}
+
