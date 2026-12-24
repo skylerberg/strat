@@ -2213,6 +2213,8 @@ test "cost bounds" {
   then uses only the assumptions of the same form. Integers do not wrap in it.
   Bound a value in an enclosing `requires` or `if`: a bound in the premise of
   the assertion does not count.
+  Each call counts as a value of its own there: `x == y` does not give
+  `f(x) == f(y)`. Assert that equation before.
 - **`assert cond by evaluation`**: evaluates a pure compile-time constant
   expression during `strat check` and makes the verified fact available to the
   prover (useful for compile-time lookup tables; prefer `ensures` for ordinary
