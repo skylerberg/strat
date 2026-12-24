@@ -2,7 +2,6 @@ use backend.meaning
 use backend.object
 use backend.registers
 use backend.selection.control_flow
-use backend.selection.dominator_tree
 use backend.selection.tail_frees
 use backend.ssa
 use backend.ssa.function_lowering
@@ -23,9 +22,9 @@ use backend.x86_64.exit_selection
 use backend.x86_64.float_selection
 use backend.x86_64.integer_selection
 use backend.x86_64.joined_values
+use backend.x86_64.instructions
 use backend.x86_64.machine
 use backend.x86_64.memory_selection
-use backend.x86_64.rematerializable
 use backend.x86_64.routines
 use backend.x86_64.stack_frame
 use backend.x86_64.value_definitions
@@ -187,8 +186,8 @@ fn select_with_clobbers(
   let blocks = function.blocks()
   let described = function.header().function.signature
   let definitions = value_definitions.define(function)
-  let homes = dominator_tree.find_homes(function)
-  let flow = control_flow.lower(function, definitions.profile, fewest_table_cases)
+  let homes = function.find_homes()
+  let flow = control_flow.lower(function, fewest_table_cases)
   let convention = conventions.convention_of(described)
   let Ok(layout) = convention.lay_out(described, described.parameters().length(), described.results().length()) else {
     return None
@@ -236,17 +235,12 @@ fn select_with_clobbers(
   )?
   var code_blocks: List[machine.CodeBlock] = []
   var operands: List[registers.Block] = []
-  var constants = rematerializable.Constants.none(uses.classes.length())
-  let loop_headers = drafts.map(fn(draft) { draft.loop_header })
-  let loops = definitions.profile.list_loops().map(fn(nested) {
-    registers.Loop(enclosing: nested.enclosing, frequency: nested.frequency)
-  })
+  var constants = block_drafts.Constants.none(uses.classes.length())
   for (code: block, operands: described, constants: defined, ..) in own drafts
     invariant code_blocks.length() == operands.length()
   {
-    for constant in defined {
-      let home = registers.MovePoint(block: operands.length(), before_step: constant.before_step)
-      mut constants.define(constant.definition, home)?
+    for constant in own defined {
+      mut constants.define(own constant, block: operands.length())?
     }
     mut code_blocks.push(own block)
     mut operands.push(own described)
@@ -259,8 +253,7 @@ fn select_with_clobbers(
         own operands,
         callee_saved: convention.saved_registers(layout),
         needs: code_blocks.map(stack_frame.describe_need),
-        own loop_headers,
-        own loops,
+        regions: copy function.profile().regions(),
       ),
       blocks: own code_blocks,
       constants: own constants.values,
@@ -276,20 +269,10 @@ fn select(
   select_with_clobbers(function, level, callee_clobbers: [:])
 }
 
-fn is_always_rematerializable(definitions: value_definitions.Definitions, operation: ssa.Operation) -> Bool
+fn is_computed_at_uses(definitions: value_definitions.Definitions, operation: ssa.Operation) -> Bool
   requires value_definitions.names_referent(definitions.header, operation)
 {
-  match operation {
-    Constant(type: Float32 | Float64, bits: 0) => true
-    VectorConstant(bits, ..) =>
-      bits == meaning.VectorBits.zero() || (bits.low == UInt64.maximum && bits.high == UInt64.maximum)
-    SlotAddress(_) => true
-    SymbolAddress(referent, offset) => match definitions.header.referent(referent) {
-      Defined(_) => machine.offset_by(machine.Displacement(0), offset) is Some(_)
-      Imported(_) => offset == 0
-    }
-    _ => false
-  }
+  demands.constant_of(definitions, operation) is Some(constant) && !(constant is Integer(_))
 }
 
 fn select_step(
@@ -307,7 +290,7 @@ fn select_step(
       definitions, mut uses, mut selected, performed, callee_clobbers,
     )
     Compute(output, ..) if definitions.usage(output) is Unused => Some(Unit)
-    Compute(operation, ..) if is_always_rematerializable(definitions, operation) => Some(Unit)
+    Compute(operation, ..) if is_computed_at_uses(definitions, operation) => Some(Unit)
     Compute(output, operation) =>
       select_value(definitions, mut uses, mut selected, level, value: output, operation)
   }
@@ -324,42 +307,23 @@ fn select_value(
   requires value_definitions.names_referent(definitions.header, operation)
 {
   let output = mut uses.register_of(definitions, value)?
+  if demands.constant_of(definitions, operation) is Some(constant) {
+    mut selected.add(instructions.load_constant(constant, target: output))
+    return Some(Unit)
+  }
   match operation {
     Constant(type: Float32, bits) =>
-      mut selected.add(
-        machine.Instruction.LoadFloatConstant(precision: meaning.Precision.Single, bits, target: output),
-      )
+      mut selected.add(instructions.load_float_constant(meaning.Precision.Single, bits, target: output))
     Constant(type: Float64, bits) =>
-      mut selected.add(
-        machine.Instruction.LoadFloatConstant(precision: meaning.Precision.Double, bits, target: output),
-      )
-    Constant(type: Integer(_) | Pointer, bits) => mut selected.add(
-      machine.Instruction.LoadInteger(value: bits, target: output),
-    )
-    SlotAddress(slot) => mut selected.add(
-      machine.Instruction.LoadAddress(
-        address: demands.plain_address(machine.AddressBase.SlotBase(slot: slot.index, index: None)),
-        target: output,
-      ),
-    )
-    SymbolAddress(referent, offset) => match definitions.header.referent(referent) {
-      Defined(symbol) if machine.offset_by(machine.Displacement(0), offset) is Some(displacement) =>
-        mut selected.add(
-          machine.Instruction.LoadAddress(address: machine.Address(base: machine.AddressBase.SymbolBase(symbol), displacement), target: output),
-        )
-      Defined(symbol) => {
-        let start = demands.general_register(mut uses)
-        mut selected.add(machine.Instruction.LoadAddress(address: demands.plain_address(machine.AddressBase.SymbolBase(symbol)), target: start))
-        address_plans.add_constant(mut uses, mut selected, start, addend: offset, output)
+      mut selected.add(instructions.load_float_constant(meaning.Precision.Double, bits, target: output))
+    SymbolAddress(referent, offset) => {
+      let base = match definitions.header.referent(referent) {
+        Defined(item) => instructions.Constant.Address(demands.plain_address(machine.AddressBase.SymbolBase(item)))
+        Imported(imported) => instructions.Constant.Import(copy imported)
       }
-      Imported(symbol) if offset == 0 => mut selected.add(
-        machine.Instruction.LoadImport(symbol: copy symbol, target: output),
-      )
-      Imported(symbol) => {
-        let start = demands.general_register(mut uses)
-        mut selected.add(machine.Instruction.LoadImport(symbol: copy symbol, target: start))
-        address_plans.add_constant(mut uses, mut selected, start, addend: offset, output)
-      }
+      let start = demands.general_register(mut uses)
+      mut selected.add(instructions.load_constant(base, target: start))
+      address_plans.add_constant(mut uses, mut selected, start, addend: offset, output)
     }
     Unary(operator: OnInteger(operator, width), value: operand) =>
       bit_selection.select_integer(definitions, mut uses, mut selected, level, operator, width, operand, output)?
@@ -388,7 +352,7 @@ fn select_value(
     )?
     Compare(comparison, left, right) => {
       let check = comparison_selection.check_comparison(definitions, mut uses, mut selected, comparison, left, right)?
-      mut selected.add(machine.Instruction.SetIf(check: check.check, test: check.test, target: output))
+      mut selected.add(instructions.set_if(check: own check.check, test: check.test, target: output))
     }
     Convert(conversion, value: operand) =>
       float_selection.select_conversion(definitions, mut uses, mut selected, conversion, operand, output)?
@@ -403,7 +367,7 @@ fn select_value(
       vector_selection.select_vector_unary(definitions, mut uses, mut selected, operator, lane, operand, output)?
     VectorBinary(operator, lane, left, right, ..) =>
       vector_selection.select_vector_binary(definitions, mut uses, mut selected, operator, lane, left, right, output)?
-    Constant(type: Vector(..), ..) => return None
+    Constant(type: Integer(_) | Pointer | Vector(..), ..) | SlotAddress(_) => return None
   }
   Some(Unit)
 }
@@ -424,7 +388,7 @@ public fn generate_with_clobbers(
   }
   let allocation = match registers.allocate(selection.problem) {
     Ok(allocation) => own allocation
-    Err(violation) => Panic.crash("the register allocation of ${name} is invalid: ${violation.describe()}")
+    Err(refusal) => Panic.crash("${name} has no register allocation: ${refusal.describe()}")
   }
   let assembled = assembly.assemble(
     function.symbol(),
