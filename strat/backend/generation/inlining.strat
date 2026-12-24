@@ -5,10 +5,10 @@ use backend.symbol
 use standard.numbers.integers
 use standard.ordering
 
-let cold_frequency: Float64 = 0.01
-let loop_frequency: Float64 = 10.0
-let size_price: Float64 = 0.25
-let block_price: Float64 = 1.0
+let loop_frequency: UInt64 = 10
+let gain_per_price: UInt64 = 4
+let block_price: UInt64 = 4
+let function_size_limit: UInt64 = 9600
 let frame_growth_limit: UInt64 = 4096
 let recursive_frame_growth_limit: UInt64 = 256
 
@@ -16,40 +16,59 @@ public type Demand(call_count: UInt64, is_retained: Bool)
 
 public type Candidate(body: emission.Body, size: UInt64, frame_bytes: UInt64, demand: Demand)
 
-fn frequency_of(hotness: emission.Hotness) -> Float64 {
+fn frequency_of(hotness: emission.Hotness) -> UInt64 {
   match hotness {
-    Cold => cold_frequency
-    Normal => 1.0
+    Cold => 0
+    Normal => 1
     Loop => loop_frequency
   }
 }
 
-fn count_call_overhead(called: signature.Signature) -> Float64 {
-  integers.to_float64(emission.call_cost)
-    + integers.to_float64(called.parameters().length())
-    + integers.to_float64(signature.result_count(called.outcome()))
+fn count_call_overhead(called: signature.Signature) -> Option[UInt64] {
+  let passed = integers.checked_add(called.parameters().length(), signature.result_count(called.outcome()))?
+  integers.checked_add(emission.call_cost, passed)
 }
 
 fn price_copy(
-  size: UInt64, block_count: UInt64, call_overhead: Float64, demand: Demand, copy_number: UInt64,
-) -> Float64 {
-  let call_count = ordering.max(demand.call_count, 1)
-  let copied = integers.to_float64(size)
-  let removed = if demand.is_retained { 0.0 } else { copied / integers.to_float64(call_count) }
-  let doublings = integers.to_float64(64 - integers.leading_zeros(call_count))
-  size_price * integers.to_float64(copy_number) * doublings * (copied - removed - call_overhead)
-    + block_price * integers.to_float64(block_count)
+  caller_size: UInt64, size: UInt64, block_count: UInt64, call_overhead: UInt64, demand: Demand, copy_number: UInt64,
+) -> Option[UInt64] {
+  let moves_body = demand.call_count == 1 && !demand.is_retained && size <= caller_size
+  let growth = if moves_body || size <= call_overhead { 0 } else { size - call_overhead }
+  let doublings = 64 - integers.leading_zeros(ordering.max(demand.call_count, 1))
+  let scarcity = integers.checked_multiply(copy_number, doublings)?
+  let size_part = integers.checked_multiply(scarcity, growth)?
+  integers.checked_add(size_part, integers.checked_multiply(block_price, block_count)?)
+}
+
+fn pays_for_copy(
+  caller_size: UInt64, size: UInt64, block_count: UInt64, called: signature.Signature, demand: Demand,
+  copy_number: UInt64, frequency: UInt64,
+) -> Bool {
+  let Some(call_overhead) = count_call_overhead(called) else { return false }
+  let Some(gain) = integers.checked_multiply(gain_per_price * frequency, call_overhead) else { return false }
+  price_copy(caller_size, size, block_count, call_overhead, demand, copy_number) is Some(price) && gain > price
+}
+
+fn fits_caller(caller_size: UInt64, size: UInt64, called: signature.Signature) -> Bool {
+  if count_call_overhead(called) is Some(call_overhead) && size <= call_overhead { return true }
+  integers.checked_add(caller_size, size) is Some(grown) && grown <= function_size_limit
 }
 
 internal fn make_candidate(function: symbol.Symbol, draft: ssa.Draft, demand: Demand) -> Option[Candidate]
   uses Panic
 {
   let frame_reader = symbol.Symbol.Machine(symbol.MachineRoutine.ReadFramePointer)
+  if draft.header.function.signature.convention() is Cold { return None }
   if emission.draft_calls_symbol(draft, function) || emission.draft_calls_symbol(draft, frame_reader) { return None }
   let size = emission.draft_inline_cost(draft)?
   let frame_bytes = emission.draft_frame_bytes(draft)?
-  let call_overhead = count_call_overhead(draft.header.function.signature)
-  if loop_frequency * call_overhead <= price_copy(size, draft.blocks.length(), call_overhead, demand, copy_number: 1) {
+  let called = draft.header.function.signature
+  if !fits_caller(caller_size: 0, size, called)
+    || !pays_for_copy(
+      caller_size: function_size_limit, size, draft.blocks.length(), called, demand, copy_number: 1,
+      frequency: loop_frequency,
+    )
+  {
     return None
   }
   let body = emission.strip_memory_ssa(draft).expect("a checked function has a place for each of its accesses")
@@ -61,22 +80,31 @@ internal fn inline_calls(
 ) -> emission.Body {
   if candidates.is_empty() { return own body }
   let caller = body.function().symbol
+  var grown_size: Option[UInt64] = body.inline_cost()
   var bodies: Map[symbol.Symbol, view emission.Body] = Map.with_capacity(candidates.length())
   for callee, candidate in candidates { mut bodies.insert(callee, candidate.body) }
   let frame_limit = if is_recursive { recursive_frame_growth_limit } else { frame_growth_limit }
   var copies: Map[symbol.Symbol, UInt64] = [:]
   var added_frame: UInt64 = 0
-  emission.inline(own body, candidates: bodies, accepts: fn(callee, hotness) modifies copies, added_frame {
+  emission.inline(own body, candidates: bodies, accepts: fn(callee, hotness) modifies copies, grown_size, added_frame {
     let called = callee.function().symbol
     if called == caller { return false }
     let Some(candidate) = candidates.get(called) else { return false }
     let Some(copy_number) = integers.checked_add((copy copies.get(called)).unwrap_or(0), 1) else { return false }
-    let call_overhead = count_call_overhead(callee.function().signature)
-    let price = price_copy(candidate.size, callee.block_count(), call_overhead, candidate.demand, copy_number)
-    if frequency_of(hotness) * call_overhead <= price { return false }
+    let signature = callee.function().signature
+    let Some(current_size) = grown_size else { return false }
+    if !fits_caller(current_size, candidate.size, signature)
+      || !pays_for_copy(
+        current_size, candidate.size, callee.block_count(), signature, candidate.demand, copy_number,
+        frequency: frequency_of(hotness),
+      )
+    {
+      return false
+    }
     let Some(grown_frame) = integers.checked_add(added_frame, candidate.frame_bytes) else { return false }
     if grown_frame > frame_limit { return false }
     mut copies.insert(called, copy_number)
+    grown_size = integers.checked_add(current_size, candidate.size)
     added_frame = grown_frame
     true
   })
