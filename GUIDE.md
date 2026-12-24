@@ -2495,7 +2495,8 @@ it, and a false `ensures` in it can make a false proof anywhere in the project.
 A manifest names no directory, because a library's location differs between
 machines. For a library outside the C compiler's search path, name its
 directories in `STRAT_CFLAGS`. A program loads the shared library that `strat`
-finds there. Foreign code cannot declare a thread-local variable.
+finds there, so it holds the path of that directory. Foreign code cannot
+declare a thread-local variable.
 
 ```sh
 export STRAT_CFLAGS="-I/opt/homebrew/include -L/opt/homebrew/lib"
