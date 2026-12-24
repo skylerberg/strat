@@ -2,6 +2,9 @@ use backend.convention
 use backend.expansion
 use backend.interfaces
 use backend.layout
+use backend.lowering.buffers
+use backend.lowering.capabilities as capabilities_module
+use backend.lowering.intrinsics
 use backend.lowering.operands
 use backend.lowering.places
 use backend.lowering.structures
@@ -15,38 +18,10 @@ use core.types
 use mir.mir
 use mir.signature as callable
 use specialization
+use standard_library.intrinsic
 use support.language
 
 internal type Completion = Completes | Diverges
-
-internal type Capabilities(dispatch: view callable.Dispatch, records: List[(identity.DefinitionId.Capability, values.Held)])
-
-internal fn Capabilities.find(self, capability: identity.DefinitionId.Capability) -> values.Held
-  uses Panic
-{
-  for (provided, record) in self.records {
-    if provided == capability { return copy record }
-  }
-  Panic.crash("a call needs a capability that its function does not receive")
-}
-
-fn enter_borrows(
-  layouts: type_layouts.TypeLayouts, output: mut places.Output, located: own places.TypedLocation,
-) -> Result[places.TypedLocation, places.LoweringError]
-  uses RunForever
-{
-  var reached = own located
-  while true {
-    match reached.type {
-      Mut(inner) => reached = places.TypedLocation(
-        location: places.follow(mut output.writer, reached.location)?, type: copy inner,
-      )
-      View(_) => reached = places.enter_view(layouts, mut output.writer, reached)?
-      _ => break
-    }
-  }
-  Ok(own reached)
-}
 
 fn find_moved_local(layouts: type_layouts.TypeLayouts, locals: places.Locals, operand: mir.Operand) -> Option[UInt64]
   uses Panic
@@ -71,7 +46,7 @@ fn pass(
   if parameter.mode is Mut {
     let located = operands.locate_operand(mut layouts, mut output, locals, operand)?
     let target = if located.type is Mut(_) && !(parameter.type is Mut(_)) {
-      enter_borrows(layouts, mut output, own located)?
+      places.enter_borrows(layouts, mut output, own located)?
     } else {
       own located
     }
@@ -120,7 +95,7 @@ fn pass_each(
   Ok(own passed)
 }
 
-fn pass_record(record: own values.Held) -> values.Component {
+internal fn pass_record(record: own values.Held) -> values.Component {
   values.Component(value: operands.hold_pointer(own record), is_moved: false)
 }
 
@@ -165,7 +140,7 @@ fn call_function(
   layouts: mut type_layouts.TypeLayouts,
   output: mut places.Output,
   locals: places.Locals,
-  capabilities: Capabilities,
+  capabilities: capabilities_module.Capabilities,
   written: specialization.Instance,
   call: mir.Call,
   destination: Option[places.TypedLocation],
@@ -188,7 +163,7 @@ fn call_method(
   layouts: mut type_layouts.TypeLayouts,
   output: mut places.Output,
   locals: places.Locals,
-  capabilities: Capabilities,
+  capabilities: capabilities_module.Capabilities,
   method: identity.DefinitionId.Operation,
   instantiation: List[types.Argument],
   call: mir.Call,
@@ -200,7 +175,7 @@ fn call_method(
   let owner = layouts.definitions().operations[method].owner
   if identity.find_builtin_capability(owner.key) is Some(Panic) {
     let message = operands.locate_operand(mut layouts, mut output, locals, call.arguments[0].value)?
-    let text = places.open_storage(mut layouts, enter_borrows(layouts, mut output, own message)?)?
+    let text = places.open_storage(mut layouts, places.enter_borrows(layouts, mut output, own message)?)?
     places.accept(expansion.report_text(layouts.layouts(), mut output.writer, text, origin))?
     return Ok(Completion.Diverges)
   }
@@ -208,7 +183,7 @@ fn call_method(
   let signature = callable.of_instance(layouts.definitions(), instance)
   let interface = places.laid_out(interfaces.describe(mut layouts, interfaces.Entry.Method, signature))?
   let record = capabilities.find(owner)
-  let slot = capabilities.dispatch.slot(owner, method)
+  let slot = capabilities.dispatch().slot(owner, method)
   let code = places.accept(expansion.load_method(mut output.writer, record, slot))?
   var arguments = [pass_record(own record)]
   mut arguments.append(pass_each(mut layouts, mut output, locals, signature, call)?)
@@ -219,7 +194,7 @@ fn call_value(
   layouts: mut type_layouts.TypeLayouts,
   output: mut places.Output,
   locals: places.Locals,
-  capabilities: Capabilities,
+  capabilities: capabilities_module.Capabilities,
   function: mir.Operand,
   call: mir.Call,
   destination: Option[places.TypedLocation],
@@ -228,7 +203,7 @@ fn call_value(
   uses Panic, RunForever
 {
   let located = operands.locate_operand(mut layouts, mut output, locals, function)?
-  let closure = enter_borrows(layouts, mut output, own located)?
+  let closure = places.enter_borrows(layouts, mut output, own located)?
   let Function(function_type) = closure.type else { Panic.crash("a call calls a value that is no function") }
   let signature = callable.of_function(function_type)
   let interface = places.laid_out(interfaces.describe(mut layouts, interfaces.Entry.Closure, signature))?
@@ -257,9 +232,9 @@ fn apply_operation(
   uses Panic, RunForever
 {
   let first = operands.locate_operand(mut layouts, mut output, locals, call.arguments[0].value)?
-  let left = enter_borrows(layouts, mut output, own first)? with (type: copy operation.subject)
+  let left = places.enter_borrows(layouts, mut output, own first)? with (type: copy operation.subject)
   let second = operands.locate_operand(mut layouts, mut output, locals, call.arguments[1].value)?
-  let right = enter_borrows(layouts, mut output, own second)?
+  let right = places.enter_borrows(layouts, mut output, own second)?
   match operation.operation {
     Equal => {
       let equal = structures.compare_equal(mut layouts, mut output, left, right)?
@@ -272,11 +247,48 @@ fn apply_operation(
   }
 }
 
+fn lower_intrinsic(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  operation: intrinsic.Operation.Buffer | intrinsic.Operation.Vector | intrinsic.Operation.Runtime
+    | intrinsic.Operation.IntegerProperty,
+  type_arguments: List[types.Type],
+  arguments: List[mir.Argument],
+  destination: Option[places.TypedLocation],
+  origin: ssa.Origin,
+) -> Result[Completion, places.LoweringError]
+  uses Panic, RunForever
+{
+  match operation {
+    Buffer(buffer) => buffers.lower_buffer(
+      mut layouts, mut output, locals, buffer, type_arguments, arguments, destination, origin,
+    )?
+    Vector(kind, operation: applied) =>
+      intrinsics.lower_vector(mut layouts, mut output, locals, kind, applied, arguments, destination)?
+    IntegerProperty(property) =>
+      intrinsics.lower_integer_property(mut layouts, mut output, property, type_arguments[0], destination)?
+    Runtime(applied) => match applied {
+      Crash => {
+        let text = buffers.open_argument(mut layouts, mut output, locals, arguments[0].value)?
+        places.accept(expansion.report_text(layouts.layouts(), mut output.writer, text, origin))?
+        return Ok(Completion.Diverges)
+      }
+      SeedPart | SharedNew | SharedKey | ExchangeStorage => intrinsics.lower_runtime(
+        mut layouts, mut output, locals, applied, type_arguments, arguments, destination, origin,
+      )?
+      RunTest | RunTestGroup | RunRoot | CoroutineStart | CoroutineResume | CoroutineSuspend | TasksSpawn
+        | SharedUpdate => todo
+    }
+  }
+  Ok(Completion.Completes)
+}
+
 internal fn pull(
   layouts: mut type_layouts.TypeLayouts,
   output: mut places.Output,
   locals: places.Locals,
-  capabilities: Capabilities,
+  capabilities: capabilities_module.Capabilities,
   next: mir.Callee,
   cursor: mir.Place,
   origin: ssa.Origin,
@@ -289,7 +301,7 @@ internal fn pull(
   let signature = callable.of_instance(layouts.definitions(), instance)
   let interface = places.laid_out(interfaces.describe(mut layouts, interfaces.Entry.Direct, signature))?
   let located = places.locate(mut layouts, mut output, locals, cursor)?
-  let receiver = enter_borrows(layouts, mut output, own located)?
+  let receiver = places.enter_borrows(layouts, mut output, own located)?
   let held = places.laid_out(mut layouts.find(signature.parameters[0].type))?
   var arguments = [values.Component(value: values.Value.Stored(location: own receiver.location, layout: held), is_moved: false)]
   for capability in interfaces.list_capabilities(signature.uses) {
@@ -308,7 +320,7 @@ internal fn lower_call(
   layouts: mut type_layouts.TypeLayouts,
   output: mut places.Output,
   locals: places.Locals,
-  capabilities: Capabilities,
+  capabilities: capabilities_module.Capabilities,
   call: mir.Call,
   written: Option[mir.Place],
 ) -> Result[Completion, places.LoweringError]
@@ -333,6 +345,8 @@ internal fn lower_call(
       apply_operation(mut layouts, mut output, locals, operation, call, target)?
       Ok(Completion.Completes)
     }
-    Intrinsic(..) => todo
+    Intrinsic(operation, type_arguments) => {
+      lower_intrinsic(mut layouts, mut output, locals, operation, type_arguments, call.arguments, destination, origin)
+    }
   }
 }

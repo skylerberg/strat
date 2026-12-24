@@ -3,6 +3,8 @@ use backend.expansion
 use backend.interfaces
 use backend.lowering.assignments
 use backend.lowering.calls
+use backend.lowering.capabilities as capabilities_module
+use backend.lowering.generated
 use backend.lowering.operands
 use backend.lowering.places
 use backend.lowering.provenance
@@ -12,6 +14,7 @@ use backend.layout
 use backend.numbers
 use backend.routines
 use backend.scalar
+use backend.sites
 use backend.ssa
 use backend.structural_plans
 use backend.symbol
@@ -27,10 +30,11 @@ use standard_library.well_known
 use support.source
 
 public type LoweredBody(
+  name: symbol.Symbol,
   body: emission.Body,
   texts: expansion.Texts,
   positions: List[source.NodeId],
-  literals: List[places.LiteralData],
+  generated: List[generated.Generated],
   callees: List[structural_plans.Callee],
 )
 
@@ -124,13 +128,7 @@ fn bind(
 {
   let located = places.locate(mut layouts, mut output, locals, source)?
   let expected = locals.body.locals[local].local_type
-  let entered = if located.type != expected && located.type is View(_) && !(expected is View(_)) {
-    places.enter_view(layouts, mut output.writer, located)?
-  } else if located.type is Mut(inner) && !(expected is Mut(_)) {
-    places.TypedLocation(location: places.follow(mut output.writer, located.location)?, type: copy inner)
-  } else {
-    own located
-  }
+  let entered = places.enter_as(layouts, mut output.writer, own located, expected)?
   if locals.bindings.get(local) is Some(Through(pointer)) {
     let contents = places.laid_out(mut layouts.find(entered.type))?
     let address = values.address_of(mut output.writer, entered.location, bytes: contents.size)
@@ -144,7 +142,7 @@ fn lower_basic(
   layouts: mut type_layouts.TypeLayouts,
   output: mut places.Output,
   locals: mut places.Locals,
-  capabilities: calls.Capabilities,
+  capabilities: capabilities_module.Capabilities,
   basic: mir.Basic,
   origin: core.Origin,
 ) -> Result[calls.Completion, places.LoweringError]
@@ -180,7 +178,7 @@ fn lower_statement(
   layouts: mut type_layouts.TypeLayouts,
   output: mut places.Output,
   locals: mut places.Locals,
-  capabilities: calls.Capabilities,
+  capabilities: mut capabilities_module.Capabilities,
   statement: mir.GraphStatement,
 ) -> Result[calls.Completion, places.LoweringError]
   uses Panic, RunForever
@@ -188,7 +186,9 @@ fn lower_statement(
   match statement.kind {
     Basic(basic) => return lower_basic(mut layouts, mut output, mut locals, capabilities, basic, statement.origin)
     ProofWrite(..) => {}
-    ProvideStart(..) | ProvideEnd => todo
+    ProvideStart(provided, can_use_tasks, ..) =>
+      mut capabilities.start_provide(mut layouts, mut output, locals, provided, can_use_tasks)?
+    ProvideEnd => mut capabilities.end_provide()
     Drop(place) => {
       let located = places.locate(mut layouts, mut output, locals, place)?
       structures.drop_located(mut layouts, mut output, located)?
@@ -237,7 +237,7 @@ fn pull_iterations(
   layouts: mut type_layouts.TypeLayouts,
   output: mut places.Output,
   locals: mut places.Locals,
-  capabilities: calls.Capabilities,
+  capabilities: capabilities_module.Capabilities,
   flow: mut Flow,
   head: mir.LoopHead,
   pull: mir.Iteration.Pull,
@@ -373,7 +373,7 @@ fn end_block(
   layouts: mut type_layouts.TypeLayouts,
   output: mut places.Output,
   locals: mut places.Locals,
-  capabilities: calls.Capabilities,
+  capabilities: capabilities_module.Capabilities,
   flow: mut Flow,
   function: Function,
   index: UInt64,
@@ -421,7 +421,7 @@ fn lower_block(
   layouts: mut type_layouts.TypeLayouts,
   output: mut places.Output,
   locals: mut places.Locals,
-  capabilities: calls.Capabilities,
+  capabilities: mut capabilities_module.Capabilities,
   flow: mut Flow,
   function: Function,
   next_drop: mut UInt64,
@@ -432,7 +432,7 @@ fn lower_block(
 {
   for step, statement in basic.statements.enumerate() {
     function.drops.reach(mut layouts, mut output, locals, mut next_drop, index, step)?
-    let completion = lower_statement(mut layouts, mut output, mut locals, capabilities, statement)?
+    let completion = lower_statement(mut layouts, mut output, mut locals, mut capabilities, statement)?
     if completion is Diverges { return Ok(Unit) }
     if statement.kind is Basic(Bind(local, ..)) && locals.bindings.get(local) is Some(At(_)) {
       provenance.relate_local(mut layouts, mut output.writer, locals, function.dependencies, local)?
@@ -464,34 +464,79 @@ fn receive(
   Ok(Unit)
 }
 
-public fn lower_function(
+fn receive_captures(
+  writer: mut emission.Writer, locals: mut places.Locals, environment: values.Value, captures: List[UInt64],
+) -> Result[Unit, places.LoweringError]
+  uses Panic
+{
+  let Scalar(held, ..) = environment else { Panic.crash("a closure receives no environment") }
+  for position, local in captures.enumerate() {
+    let address = places.accept(expansion.read_word(mut writer, held, index: position, scalar.Scalar.Pointer))?
+    mut locals.bindings.insert(local, places.Binding.At(places.accept(address.follow())?))
+  }
+  Ok(Unit)
+}
+
+public fn lower_graph(
   layouts: mut type_layouts.TypeLayouts,
   dispatch: view callable.Dispatch,
   name: symbol.Symbol,
   signature: callable.Signature,
+  checked: view mir.CheckedGraph,
+) -> Result[List[LoweredBody], places.LoweringError]
+  uses Panic, RunForever
+{
+  let graph = checked.graph()
+  let ownership = checked.ownership()
+  var lowered = [
+    lower_body(mut layouts, dispatch, name, name, signature, captures: None, graph.root, ownership.root)?,
+  ]
+  for index, lambda in graph.lambdas.enumerate() {
+    let closure = callable.of_function(lambda.function_type)
+    mut lowered.push(lower_body(
+      mut layouts, dispatch, name, places.lambda_symbol(name, index), closure, Some(lambda.captures), lambda.body,
+      ownership.lambdas[index],
+    )?)
+  }
+  Ok(own lowered)
+}
+
+fn lower_body(
+  layouts: mut type_layouts.TypeLayouts,
+  dispatch: view callable.Dispatch,
+  root: symbol.Symbol,
+  name: symbol.Symbol,
+  signature: callable.Signature,
+  captures: Option[view List[UInt64]],
   body: view mir.GraphBody,
   ownership: view mir.BodyOwnership,
 ) -> Result[LoweredBody, places.LoweringError]
   uses Panic, RunForever
 {
-  let interface = places.laid_out(interfaces.describe(mut layouts, interfaces.Entry.Direct, signature))?
+  let entry = if captures is Some(_) { interfaces.Entry.Closure } else { interfaces.Entry.Direct }
+  let interface = places.laid_out(interfaces.describe(mut layouts, entry, signature))?
   let opened = places.accept(values.open_function(layouts.layouts(), name, interface))?
   let (writer, parameters, returned, result_address) = own opened
-  var output = places.Output.create(own writer, name, can_panic: interfaces.can_panic(signature.uses))
+  var output = places.Output.create(own writer, root, name, can_panic: interfaces.can_panic(signature.uses))
   var locals = places.Locals(body, bindings: [:])
   var next_parameter: UInt64 = 0
+  if captures is Some(captured) {
+    receive_captures(mut output.writer, mut locals, parameters[0], captured)?
+    next_parameter = 1
+  }
   for local, parameter in body.parameters.zip(signature.parameters) {
     if parameter.is_proof { continue }
     receive(mut layouts, mut output, mut locals, local, parameters[next_parameter])?
     next_parameter += 1
   }
-  var records: List[(identity.DefinitionId.Capability, values.Held)] = []
-  for capability in interfaces.list_capabilities(signature.uses) {
-    let Scalar(held, ..) = parameters[next_parameter] else { Panic.crash("a capability is received as no pointer") }
-    mut records.push((capability, copy held))
-    next_parameter += 1
+  let hidden = parameters[next_parameter..]
+  let records = if captures is Some(_) {
+    let origin = ssa.Origin(sites: sites.sites_symbol(name), index: 0)
+    capabilities_module.find_records(layouts.layouts(), mut output.writer, hidden[0], signature.uses, origin)?
+  } else {
+    capabilities_module.receive_records(hidden, signature.uses)
   }
-  let capabilities = calls.Capabilities(dispatch, own records)
+  var capabilities = capabilities_module.Capabilities.receive(dispatch, own records)
   var returned_local: Option[UInt64] = None
   if result_address is Some(address) && find_returned_local(body) is Some(local) {
     let memory = mut output.writer.enter_memory(ssa.RegionRoot.ParameterMemory(0), address)
@@ -512,6 +557,7 @@ public fn lower_function(
   )
   var flow = Flow(arrivals: [:], loops: [:], headers: [])
   var next_drop: UInt64 = 0
+  var scopes: Map[UInt64, UInt64] = [:]
   for index, basic in body.blocks.enumerate() {
     if index > 0 {
       let Some(arrivals) = mut flow.arrivals.take(index) else { continue }
@@ -521,20 +567,24 @@ public fn lower_function(
       let entry = mut output.writer.start_loop([], types: [])
       mut flow.loops.insert(index, OpenLoop(loop: entry.loop, counted: None))
     }
-    lower_block(mut layouts, mut output, mut locals, capabilities, mut flow, function, mut next_drop, index, basic)?
+    if scopes.get(index) is Some(scope) { mut capabilities.enter_scope(scope) }
+    lower_block(mut layouts, mut output, mut locals, mut capabilities, mut flow, function, mut next_drop, index, basic)?
+    let scope = capabilities.scope()
+    basic.terminator.visit_direct_successors(fn(target) modifies scopes { mut scopes.insert(target, scope) })
   }
   finish(layouts, own output)
 }
 
 fn finish(layouts: type_layouts.TypeLayouts, output: own places.Output) -> Result[LoweredBody, places.LoweringError] {
-  let (writer, failures, texts, sites, literals, callees, ..) = own output
+  let (writer, failures, texts, function, sites, generated: requested, callees, ..) = own output
   var closing = own writer
   var messages = own texts
   places.accept(expansion.write_failures(layouts.layouts(), mut closing, mut messages, own failures))?
   match own closing.finish() {
     Ok(body) => Ok(LoweredBody(
+      name: own function,
       own body, texts: own messages, positions: (own sites).to_list(),
-      literals: (own literals).to_list(), callees: (own callees).to_list(),
+      generated: (own requested).to_list(), callees: (own callees).to_list(),
     ))
     Err(error) => Err(places.LoweringError.Unfinished(own error))
   }

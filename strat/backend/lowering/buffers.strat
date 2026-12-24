@@ -1,0 +1,273 @@
+use backend.expansion
+use backend.layout
+use backend.lowering.operands
+use backend.lowering.places
+use backend.lowering.scalars
+use backend.lowering.structures
+use backend.meaning
+use backend.scalar
+use backend.ssa
+use backend.type_layouts
+use backend.values
+use core.types
+use mir.mir
+use standard_library.intrinsic
+
+let word: scalar.Scalar = scalar.Scalar.Integer(scalar.Width.Bits64)
+
+internal fn write_result(
+  layouts: type_layouts.TypeLayouts,
+  output: mut places.Output,
+  destination: Option[places.TypedLocation],
+  value: values.Value,
+) -> Result[Unit, places.LoweringError] {
+  let Some(target) = destination else { return Ok(Unit) }
+  if value is Nothing { return Ok(Unit) }
+  places.accept(values.write_value(layouts.layouts(), mut output.writer, target.location, value, is_move: true))
+}
+
+internal fn hold_word(value: ssa.ValueId) -> values.Value {
+  values.Value.Scalar(held: values.hold_number(value), type: word)
+}
+
+internal fn locate_argument(
+  layouts: mut type_layouts.TypeLayouts, output: mut places.Output, locals: places.Locals, operand: mir.Operand,
+) -> Result[places.TypedLocation, places.LoweringError]
+  uses Panic, RunForever
+{
+  let located = operands.locate_operand(mut layouts, mut output, locals, operand)?
+  places.enter_borrows(layouts, mut output, own located)
+}
+
+internal fn open_argument(
+  layouts: mut type_layouts.TypeLayouts, output: mut places.Output, locals: places.Locals, operand: mir.Operand,
+) -> Result[expansion.Place, places.LoweringError]
+  uses Panic, RunForever
+{
+  places.open_storage(mut layouts, locate_argument(mut layouts, mut output, locals, operand)?)
+}
+
+fn read_word(
+  layouts: mut type_layouts.TypeLayouts, output: mut places.Output, locals: places.Locals, operand: mir.Operand,
+) -> Result[ssa.ValueId, places.LoweringError]
+  uses Panic, RunForever
+{
+  Ok(scalars.read_number(mut layouts, mut output, locals, operand)?.value)
+}
+
+fn create(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  arguments: List[mir.Argument],
+  destination: Option[places.TypedLocation],
+  origin: ssa.Origin,
+  element: types.Type,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let target = (copy destination).expect("new storage has no destination")
+  let stored = places.open_storage(mut layouts, target)?
+  let contents = places.laid_out(mut layouts.find(element))?
+  match arguments.first() {
+    Some(capacity) => {
+      let count = read_word(mut layouts, mut output, locals, capacity.value)?
+      let _ = places.accept(expansion.allocate_buffer(
+        layouts.layouts(), mut output.writer, stored, contents, count, origin,
+      ))?
+      Ok(Unit)
+    }
+    None => {
+      let empty = places.accept(expansion.make_empty(mut output.writer, contents, stored.layout))?
+      write_result(layouts, mut output, destination, empty)
+    }
+  }
+}
+
+fn find_array(layouts: type_layouts.TypeLayouts, type: types.Type) -> (types.Type, UInt64)
+  uses Panic, RunForever
+{
+  let Array(element, length) = type_layouts.strip_refinements(layouts.definitions(), type) else {
+    Panic.crash("an array operation has no array type")
+  }
+  (copy element, length)
+}
+
+fn collect_array(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  arguments: List[mir.Argument],
+  destination: Option[places.TypedLocation],
+  origin: ssa.Origin,
+  array_type: types.Type,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let (element, count) = find_array(layouts, array_type)
+  let array = locate_argument(mut layouts, mut output, locals, arguments[0].value)?
+  let held = places.laid_out(mut layouts.find(array_type))?
+  let contents = places.laid_out(mut layouts.find(element))?
+  let target = places.open_storage(mut layouts, (copy destination).expect("new storage has no destination"))?
+  let source = values.Value.Stored(location: own array.location, layout: held)
+  places.accept(expansion.collect_array(
+    layouts.layouts(), mut output.writer, target, source, contents, count, origin,
+  ))
+}
+
+fn fill_array(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  arguments: List[mir.Argument],
+  destination: Option[places.TypedLocation],
+  origin: ssa.Origin,
+  array_type: types.Type,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let (element, count) = find_array(layouts, array_type)
+  let held = places.laid_out(mut layouts.find(array_type))?
+  if held.size == 0 { return Ok(Unit) }
+  let contents = places.laid_out(mut layouts.find(element))?
+  let target = (copy destination).expect("a filled array has no destination")
+  let array = values.Value.Stored(location: own target.location, layout: held)
+  if layouts.is_plain(element) {
+    let repeated = operands.read_operand_as(mut layouts, mut output, locals, arguments[0].value, element)?
+    let filling = places.accept(expansion.start_filling(layouts.layouts(), mut output.writer, array, contents, count))?
+    return places.accept(filling.fill(layouts.layouts(), mut output.writer, repeated.value))
+  }
+  let source = locate_argument(mut layouts, mut output, locals, arguments[0].value)?
+  let filling = places.accept(expansion.start_filling(layouts.layouts(), mut output.writer, array, contents, count))?
+  let copied = places.TypedLocation(
+    location: values.reserve_storage(mut output.writer, contents), type: copy element,
+  )
+  structures.copy_located(mut layouts, mut output, source, copied)?
+  let value = operands.read_located(mut layouts, mut output.writer, copied)?
+  places.accept(filling.fill(layouts.layouts(), mut output.writer, value))
+}
+
+fn view_as(
+  layouts: mut type_layouts.TypeLayouts, output: mut places.Output, locals: places.Locals,
+  arguments: List[mir.Argument], destination: Option[places.TypedLocation],
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let located = locate_argument(mut layouts, mut output, locals, arguments[0].value)?
+  let target = (copy destination).expect("a view of storage has no destination")
+  let held = places.laid_out(mut layouts.find(located.type))?
+  let value = places.accept(values.read_value(
+    mut output.writer, values.Value.Stored(location: own located.location, layout: held),
+  ))?
+  write_result(layouts, mut output, Some(own target), value)
+}
+
+fn apply(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  arguments: List[mir.Argument],
+  destination: Option[places.TypedLocation],
+  origin: ssa.Origin,
+  operation: intrinsic.Buffer,
+  element: types.Type,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let located = locate_argument(mut layouts, mut output, locals, arguments[0].value)?
+  let buffer = places.open_buffer(mut layouts, located, element)?
+  let produced = match operation {
+    StorageLength => hold_word(places.accept(buffer.sequence.length(mut output.writer))?)
+    StorageCapacity => hold_word(places.accept(buffer.sequence.capacity(mut output.writer))?)
+    StorageAddress => {
+      let start = places.accept(buffer.sequence.start(mut output.writer))?
+      let exposed = places.accept(values.convert(mut output.writer, meaning.Conversion.PointerToInteger, start))?
+      hold_word(exposed.value())
+    }
+    StoragePop =>
+      places.accept(buffer.pop(layouts.layouts(), mut output.writer, mut output.failures, origin))?
+    StoragePush => {
+      let pushed = operands.read_operand_as(mut layouts, mut output, locals, arguments[1].value, element)?
+      return places.accept(buffer.push(
+        layouts.layouts(), mut output.writer, mut output.failures, pushed, origin,
+      ))
+    }
+    _ => {
+      let first = read_word(mut layouts, mut output, locals, arguments[1].value)?
+      match operation {
+        StorageSetCapacity => return places.accept(buffer.set_capacity(
+          layouts.layouts(), mut output.writer, mut output.failures, first, origin,
+        ))
+        StorageLengthen => return places.accept(expansion.lengthen(
+          buffer.sequence, mut output.writer, mut output.failures, first, origin,
+        ))
+        StorageShorten => return places.accept(expansion.shorten(
+          buffer.sequence, mut output.writer, mut output.failures, first, origin,
+        ))
+        StorageRemove => places.accept(buffer.remove(
+          layouts.layouts(), mut output.writer, mut output.failures, first, origin,
+        ))?
+        StorageAt => {
+          let location = places.accept(buffer.locate(mut output.writer, mut output.failures, first, origin))?
+          let target = (copy destination).expect("a view of an element has no destination")
+          let selected = places.TypedLocation(own location, type: copy element)
+          operands.read_as(mut layouts, mut output.writer, selected, target.type)?
+        }
+        StorageInsert => {
+          let inserted = operands.read_operand_as(mut layouts, mut output, locals, arguments[2].value, element)?
+          return places.accept(buffer.insert(
+            layouts.layouts(), mut output.writer, mut output.failures, first, inserted, origin,
+          ))
+        }
+        StorageSwap | StorageRange => {
+          let second = read_word(mut layouts, mut output, locals, arguments[2].value)?
+          if operation is StorageSwap {
+            return places.accept(buffer.swap(
+              layouts.layouts(), mut output.writer, mut output.failures, first, second, origin,
+            ))
+          }
+          let header = places.laid_out(mut layouts.find(types.Type.Storage(copy element)))?
+          places.accept(buffer.slice(mut output.writer, mut output.failures, first, second, header, origin))?
+        }
+        _ => Panic.crash("a storage operation without an element type")
+      }
+    }
+  }
+  write_result(layouts, mut output, destination, produced)
+}
+
+internal fn lower_buffer(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  operation: intrinsic.Buffer,
+  type_arguments: List[types.Type],
+  arguments: List[mir.Argument],
+  destination: Option[places.TypedLocation],
+  origin: ssa.Origin,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  match operation {
+    CompareBytes => {
+      let left = open_argument(mut layouts, mut output, locals, arguments[0].value)?
+      let right = open_argument(mut layouts, mut output, locals, arguments[1].value)?
+      let order = places.accept(expansion.compare_bytes(layouts.layouts(), mut output.writer, left, right, origin))?
+      let byte = scalar.Scalar.Integer(scalar.Width.Bits8)
+      write_result(
+        layouts, mut output, destination, values.Value.Scalar(held: values.hold_number(order), type: byte),
+      )
+    }
+    FindByte => {
+      let bytes = open_argument(mut layouts, mut output, locals, arguments[0].value)?
+      let sought = read_word(mut layouts, mut output, locals, arguments[1].value)?
+      let position = places.accept(expansion.find_byte(layouts.layouts(), mut output.writer, bytes, sought, origin))?
+      write_result(layouts, mut output, destination, hold_word(position))
+    }
+    StorageEmpty | StorageWithCapacity => create(mut layouts, mut output, locals, arguments, destination, origin, type_arguments[0])
+    StorageFromArray => collect_array(mut layouts, mut output, locals, arguments, destination, origin, type_arguments[0])
+    ArrayFilled => fill_array(mut layouts, mut output, locals, arguments, destination, origin, type_arguments[0])
+    StorageAs => view_as(mut layouts, mut output, locals, arguments, destination)
+    _ => apply(mut layouts, mut output, locals, arguments, destination, origin, operation, type_arguments[0])
+  }
+}
