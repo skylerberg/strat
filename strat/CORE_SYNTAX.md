@@ -162,7 +162,8 @@ Input = Receiver | Parameter(position: UInt64)
 Modified(input: Input, path: FieldIndex*, elements: Bool)
 Viewed(input: Input, path: FieldIndex*, carriedOnly: Bool)
 Contract(conditions: Condition*, requires: Expression*, ensures: Expression*,
-         decreases: Expression*, costs: Cost*, returned_callback: CallbackContract?)
+         decreases: Expression*, costs: Cost*, returned_callback: CallbackContract?, narrowings: Narrowing*)
+Narrowing(input: Input, matched: VariantIndex*, excluded: VariantIndex*)
 Condition(capability: Capability, unless: Expression+)
 CallbackContract(parameters: Binding*, conditions: Condition*, requires: Expression*,
                  ensures: Expression*, costs: Cost*)
