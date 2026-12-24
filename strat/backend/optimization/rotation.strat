@@ -1,251 +1,41 @@
-use backend.optimization.exposure
-use backend.optimization.loop_copies
+use backend.optimization.block_copies
+use backend.optimization.innermost_loops
 use backend.ssa
 use backend.ssa.checker
-use backend.ssa.compaction
 use backend.ssa.graph
-use backend.ssa.graph_walks
-use backend.ssa.loop_nests
-use backend.ssa.value_numbers
-use backend.ssa.value_replacement
-
-type CloneSafety =
-  | Invariant
-  | VariantSafe
-  | VariantGuarded
-
-fn is_in_loop(nest: loop_nests.LoopNest, block: ssa.BlockId, header: ssa.BlockId) -> Bool {
-  nest.list_headers(block).contains(header)
-}
 
 let greatest_rotated_step_count: UInt64 = 6
 
-fn is_duplicable_header_step(step: ssa.Step) -> Bool
-  cost time O(1)
-  cost allocations == 0
-{
-  match step {
-    Refine(..) | Load(..) => true
-    Store(..)
-    | Copy(..)
-    | Allocate(..)
-    | Free(..)
-    | Adopt(..)
-    | Absent(..)
-    | Discard(..)
-    | Dead(..)
-    | AtomicLoad(..)
-    | AtomicUpdate(..)
-    | AtomicCompareExchange(..)
-    | Call(..) => false
-  }
-}
+type RotatableLoop(header: ssa.BlockId, latch: ssa.BlockId)
 
-fn guarded_operand_of(operation: ssa.Operation) -> Option[ssa.ValueId]
-  cost time O(1)
-  cost allocations == 0
-{
-  match operation {
-    Binary(operator: OnIntegers(operator: Divide(_) | Remainder(_), ..), right, ..) => Some(right)
-    Convert(conversion: FloatToInteger(..), value, ..) => Some(value)
-    _ => None
-  }
-}
-
-type CloneSafetyCache(known: Map[ssa.ValueId, CloneSafety])
-
-fn CloneSafetyCache.for_header(definitions: Set[ssa.ValueId]) -> CloneSafetyCache {
-  var known: Map[ssa.ValueId, CloneSafety] = [:]
-  for definition in definitions { mut known.insert(definition, CloneSafety.VariantSafe) }
-  CloneSafetyCache(own known)
-}
-
-fn CloneSafetyCache.classify_operation(self, values: List[ssa.Value], operation: ssa.Operation) -> CloneSafety {
-  var depends_on_header = false
-  for position in 0..operation.operand_count() {
-    match self.known.get(operation.operand(position)).unwrap_or(CloneSafety.Invariant) {
-      Invariant => {}
-      VariantSafe => depends_on_header = true
-      VariantGuarded => return CloneSafety.VariantGuarded
-    }
-  }
-  if !depends_on_header {
-    CloneSafety.Invariant
-  } else if value_numbers.needs_claim(values, operation) {
-    CloneSafety.VariantGuarded
-  } else {
-    CloneSafety.VariantSafe
-  }
-}
-
-fn CloneSafetyCache.classify(
-  mut self, values: List[ssa.Value], value: ssa.ValueId, scratch: mut List[compaction.NumberingState],
-) -> CloneSafety
-  ensures scratch.length() == old(scratch.length())
-{
-  let known = self.known
-  let listed = value_replacement.list_operands_first(values, mut scratch, root: value, is_known: fn(operand) { known.contains_key(operand) })
-  for operand in listed {
-    let safety = if values.get(operand.index) is Some(Computed(operation)) {
-      self.classify_operation(values, operation)
-    } else {
-      CloneSafety.Invariant
-    }
-    mut self.known.insert(operand, safety)
-  }
-  self.known.get(value).unwrap_or(CloneSafety.Invariant)
-}
-
-type RotatableLoop(
-  header: ssa.BlockId, body: ssa.BlockId, latch: ssa.BlockId, exit: ssa.BlockId, exit_receives_definitions: Bool,
-)
-
-type LoopSearch(
-  flow: view graph.Graph,
-  dominated: graph_walks.Links[UInt64],
-  guarded_operands: Set[ssa.ValueId],
-)
-
-fn LoopSearch.has_one_entrance(self, block: ssa.BlockId) -> Bool {
-  block.index < self.flow.block_count() && self.flow.incoming(block).length() == 1
-}
-
-fn list_guarded_operands(values: List[ssa.Value]) -> Set[ssa.ValueId] {
-  var guarded: Set[ssa.ValueId] = []
-  for value in values {
-    if value is Computed(operation) && guarded_operand_of(operation) is Some(operand) { mut guarded.insert(operand) }
-  }
-  guarded
-}
-
-fn is_cloned_safely(
-  values: List[ssa.Value], header: ssa.Block, exit_edge: ssa.Edge, scratch: mut List[compaction.NumberingState],
-) -> Bool
-  ensures scratch.length() == old(scratch.length())
-{
-  var definitions = Set.from_elements(copy header.parameters)
-  var cloned = header.terminator.operands()
-  mut cloned.append_items(exit_edge.arguments)
-  for step in header.steps {
-    for output in step.definitions() { mut definitions.insert(output) }
-    mut cloned.append(step.operands())
-  }
-  var safety = CloneSafetyCache.for_header(definitions)
-  for value in cloned
-    invariant scratch.length() == old(scratch.length())
-  {
-    if mut safety.classify(values, value, mut scratch) is VariantGuarded { return false }
-  }
-  true
-}
-
-fn LoopSearch.find_rotatable_loop(
-  self, values: List[ssa.Value], blocks: List[ssa.Block], header: ssa.BlockId, scratch: mut List[compaction.NumberingState],
-) -> Option[RotatableLoop]
-  ensures scratch.length() == old(scratch.length())
-{
-  if header.index >= self.flow.block_count() || self.flow.back_edges(header).length() != 1 { return None }
-  let latch = self.flow.back_edges(header).first()?.source
-  if latch == header { return None }
-  let nest = self.flow.loops()
-  let dominators = self.flow.dominators()
+fn find_rotatable_loop(blocks: List[ssa.Block], flow: graph.Graph, header: ssa.BlockId) -> Option[RotatableLoop] {
+  if header.index >= flow.block_count() || flow.back_edges(header).length() != 1 { return None }
+  let latch = flow.back_edges(header).first()?.source
+  if latch == header || latch.index >= flow.block_count() { return None }
   let entered = blocks.get(header.index)?
-  if entered.steps.length() > greatest_rotated_step_count || !entered.steps.all(is_duplicable_header_step) { return None }
-  let Branch(yes, no, ..) = entered.terminator else { return None }
+  if entered.steps.length() > greatest_rotated_step_count || !entered.steps.all(fn(step) { step is Refine(..) | Load(..) }) {
+    return None
+  }
   let repeating = blocks.get(latch.index)?
-  if !(repeating.terminator is Jump(_)) { return None }
-  let only_joins_paths = repeating.steps.is_empty() && !self.has_one_entrance(latch)
-  if only_joins_paths { return None }
-  let stays_on_yes = yes.target != header && is_in_loop(nest, yes.target, header)
-  let stays_on_no = no.target != header && is_in_loop(nest, no.target, header)
-  if stays_on_yes == stays_on_no { return None }
-  let body = if stays_on_yes { yes.target } else { no.target }
-  let exit_edge = if stays_on_yes { no } else { yes }
-  let exit = exit_edge.target
-  if body.index <= header.index || body.index > latch.index || exit.index <= latch.index || body == exit { return None }
-  if !self.has_one_entrance(body) || !blocks.get(body.index)?.parameters.is_empty() { return None }
-  let exit_receives_definitions = self.has_one_entrance(exit)
-  if header.index >= self.dominated.owner_count() || exit.index >= dominators.block_count() { return None }
-  if !exit_receives_definitions && dominators.dominates(header, block: exit) { return None }
-  let is_partitioned = self.dominated.list(header.index).all(fn(child) {
-    child == body.index || (exit_receives_definitions && child == exit.index)
-  })
-  if !is_partitioned { return None }
-  let guards_use = entered.steps.any(fn(step) {
-    step.definitions().any(fn(output) { self.guarded_operands.contains(output) })
-  })
-  if guards_use || !is_cloned_safely(values, entered, exit_edge, mut scratch) { return None }
-  Some(RotatableLoop(header, body, latch, exit, exit_receives_definitions))
-}
-
-fn find_parameter_of_region(values: List[ssa.Value], block: ssa.Block, definition: ssa.ValueId) -> Option[ssa.ValueId] {
-  let region = ssa.find_region(values, definition)?
-  copy block.parameters.find(fn(parameter) { ssa.find_region(values, parameter) == Some(region) })
-}
-
-fn expose_header_definitions(
-  values: mut List[ssa.Value], blocks: List[ssa.Block], rotated: List[RotatableLoop],
-) -> List[List[exposure.Exposure]] {
-  var exposures: List[List[exposure.Exposure]] = List.filled([], count: blocks.length())
-  for (header, body, exit, exit_receives_definitions, ..) in rotated {
-    let Some(entered) = blocks.get(header.index) else { continue }
-    for definition in loop_copies.list_definitions(entered) {
-      if exposure.add_parameter(mut values, definition) is Some(exposed) && mut exposures.get_mut(body.index) is Some(listed) {
-        mut listed.push(exposed)
-      }
-    }
-    if !exit_receives_definitions { continue }
-    let Some(left) = blocks.get(exit.index) else { continue }
-    for definition in loop_copies.list_definitions(entered) {
-      let received = match find_parameter_of_region(values, left, definition) {
-        Some(parameter) => Some(exposure.Exposure(value: definition, replacement: parameter, adds_parameter: false))
-        None => exposure.add_parameter(mut values, definition)
-      }
-      if received is Some(exposed) && mut exposures.get_mut(exit.index) is Some(listed) { mut listed.push(exposed) }
-    }
-  }
-  own exposures
-}
-
-fn repeat_test(
-  values: mut List[ssa.Value], states: mut List[compaction.NumberingState], header: ssa.Block, latch: mut ssa.Block,
-) {
-  let Jump(back_edge) = latch.terminator else { return }
-  if back_edge.arguments.length() != header.parameters.length() { return }
-  var received: Map[ssa.ValueId, ssa.ValueId] = [:]
-  for parameter, argument in header.parameters.zip(back_edge.arguments) { mut received.insert(parameter, argument) }
-  let copied = loop_copies.copy_blocks(mut values, mut states, [copy header], own received)
-  for test in own copied {
-    mut latch.steps.append(own test.steps)
-    latch.terminator = own test.terminator
-  }
+  let only_joins_paths = repeating.steps.is_empty() && flow.incoming(latch).length() != 1
+  if only_joins_paths || !(repeating.terminator is Jump(_)) { return None }
+  let _ = innermost_loops.find_header_test(entered.terminator, is_inside: fn(target) {
+    target != header && flow.loops().list_headers(target).contains(header)
+  })?
+  Some(RotatableLoop(header, latch))
 }
 
 internal fn rotate_loops(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
-  let draft = function.draft()
-  var states: List[compaction.NumberingState] = List.filled(compaction.NumberingState.Unseen, count: draft.values.length())
-  let search = LoopSearch(
-    flow: function.graph(),
-    dominated: function.graph().dominators().link_dominated(),
-    guarded_operands: list_guarded_operands(draft.values),
-  )
+  let blocks = function.draft().blocks
   var rotated: List[RotatableLoop] = []
-  for index in 1..draft.blocks.length() {
-    if search.find_rotatable_loop(draft.values, draft.blocks, header: ssa.BlockId(index), mut states) is Some(candidate) {
-      mut rotated.push(candidate)
-    }
+  for index in 1..blocks.length() {
+    if find_rotatable_loop(blocks, function.graph(), header: ssa.BlockId(index)) is Some(loop) { mut rotated.push(loop) }
   }
   if rotated.is_empty() { return Ok(own function) }
-  let dominators = copy function.graph().dominators()
-  let (shell, code) = (own function).open()
-  var values = own code.values
-  let exposures = expose_header_definitions(mut values, code.blocks, rotated)
-  var exposed = exposure.expose(ssa.Code(own values, blocks: own code.blocks), dominators, exposures)
-  for (header, latch, ..) in rotated {
-    let Some(entered) = copy exposed.blocks.get(header.index) else { continue }
-    if mut exposed.blocks.get_mut(latch.index) is Some(repeating) {
-      repeat_test(mut exposed.values, mut states, entered, mut repeating)
-    }
+  let headers = rotated.map(fn(loop) { [loop.header.index] })
+  var copies = block_copies.isolate_sets(function, headers, entrances: block_copies.Entrances.OfAdjacentSets)?
+  for set, loop in rotated.enumerate() {
+    mut copies.repeat_in(set, block: copies.locate(loop.header), source: copies.locate(loop.latch))
   }
-  (own shell).close(compaction.compact(own exposed))
+  (own copies).finish(own function)
 }

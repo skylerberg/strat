@@ -12,12 +12,11 @@ use backend.optimization
 use backend.optimization.statics
 use backend.routines
 use backend.runtime
-use backend.sites
-use backend.ssa
 use backend.ssa.checker
 use backend.ssa.compaction
 use backend.ssa.function_lowering
 use backend.stack_slots
+use backend.stack_slots.settled_copies
 use backend.symbol
 use backend.x86_64
 use standard.files
@@ -28,28 +27,19 @@ public type BuildError =
   | FailedLink(error: linker.LinkError)
   | FailedWrite(error: image_file.ImageFileError)
 
-public type Unlinked(
-  fragments: List[object.Fragment],
-  distinct: Set[symbol.Symbol],
-  aliases: Map[symbol.Symbol, object.Alias],
-  files: List[String],
-  frames: Map[symbol.Symbol, List[sites.Frame]],
-  directories: Map[String, symbol.SearchDirectory],
-)
-
 public fn link_executable(
   executable: files.Path,
   target: Target,
-  goal: Goal,
-  unlinked: own Unlinked,
+  unlinked: own linker.Input,
+  directories: Map[String, symbol.SearchDirectory],
 ) -> Result[Unit, BuildError]
   uses Environment, FileWrite, Handles, Panic, RunForever, Tasks
 {
   let format = target.format()
-  var (fragments, distinct, aliases, files, frames, directories) = own unlinked
-  let (entry, fragment: start) = format.render_start(goal.entry())
-  if own start is Some(fragment) { mut fragments.push(own fragment) }
-  let input = linker.Input(own fragments, entry, own distinct, own aliases, own files, own frames)
+  var input = own unlinked
+  let (entry, fragment: start) = format.render_start(input.entry)
+  if own start is Some(fragment) { mut input.fragments.push(own fragment) }
+  input.entry = entry
   let folded = linker.fold(own input, format.architecture()).map_error(fn(error) { BuildError.FailedLink(own error) })?
   let space = format.describe_space(folded.list_imports(), directories)
   let linked = (own folded).write(space).map_error(fn(error) { BuildError.FailedLink(own error) })?
@@ -59,54 +49,22 @@ public fn link_executable(
     .map_error(fn(error) { BuildError.FailedWrite(own error) })
 }
 
-public type Goal = Program | TestRunner
-
-public fn Goal.entry(self) -> symbol.Symbol {
-  routines.routine_symbol(match self {
-    Program => routines.Routine.StartProgram
-    TestRunner => routines.Routine.StartTestRunner
-  })
-}
-
-fn Goal.includes(self, routine: routines.Routine) -> Bool
-  cost time O(1)
-  cost allocations == 0
-{
-  match self {
-    Program => !routines.is_for_tests(routine)
-    TestRunner => !(routine is StartProgram)
-  }
-}
-
-public type RuntimeRoutine(symbol: symbol.Symbol, name: String, body: function_bodies.Body)
-
-public type Runtime(routines: List[RuntimeRoutine], fragments: List[object.Fragment])
-
-public fn lower_runtime(target: Target, goal: Goal) -> Runtime
+public fn Target.render_runtime(self) -> List[object.Fragment]
   uses Panic
 {
-  var lowered: List[RuntimeRoutine] = []
-  for routine in routines.list_routines() {
-    if !goal.includes(routine) { continue }
-    let name = "runtime.${routines.routine_name(routine)}"
-    match runtime.lower_routine(routine, target.system(), counts_blocks: goal is TestRunner) {
-      Ok(body) => mut lowered.push(RuntimeRoutine(symbol: routines.routine_symbol(routine), own name, own body))
-      Err(_) => Panic.crash("the body of ${name} is incomplete")
-    }
-  }
   var fragments: List[object.Fragment] = []
   for routine in [
     symbol.MachineRoutine.SwitchStack,
     symbol.MachineRoutine.StartStack,
     symbol.MachineRoutine.ReadFramePointer,
   ] {
-    mut fragments.push(target.generate_machine_routine(routine))
+    mut fragments.push(self.generate_machine_routine(routine))
   }
   for static_object in routines.list_static_objects() {
-    mut fragments.push(runtime.render_static_object(static_object, target.system()))
+    mut fragments.push(runtime.render_static_object(static_object, self.system()))
   }
   for text in runtime.list_runtime_texts() { mut fragments.push(data.render_text(text)) }
-  Runtime(routines: own lowered, own fragments)
+  own fragments
 }
 
 public type Target =
@@ -163,59 +121,41 @@ fn Target.format(self) -> image.Format {
   }
 }
 
-fn check_body(name: String, draft: own ssa.Draft) -> checker.Function
-  uses Panic
-{
-  match checker.check(own draft) {
-    Ok(function) => (own function).defer_memory_checks()
-    Err(violation) => Panic.crash("compiler bug: the code of ${name} is invalid: ${violation.print()}")
-  }
-}
-
-public fn canonicalize_body(
-  name: String, body: own function_bodies.Body, known: statics.Statics, least_work: Map[symbol.Symbol, UInt64],
+public fn canonicalize(
+  function: own function_bodies.Function, is_release: Bool, known: statics.Statics,
+  least_work: Map[symbol.Symbol, UInt64],
 ) -> checker.Function
   uses Panic
 {
-  let checked = check_body(name, compaction.compact_draft(assembly.build_memory_ssa(own body)))
-  optimization.optimize(own checked, optimization.list_canonical_passes(), known, least_work)
+  let (name, body) = own function
+  let checked = match checker.check(compaction.compact_draft(assembly.build_memory_ssa(own body))) {
+    Ok(valid) => (own valid).defer_memory_checks()
+    Err(violation) => Panic.crash("compiler bug: the code of ${name} is invalid: ${violation.print()}")
+  }
+  optimization.optimize(own checked, optimization.list_canonical_passes(is_release), known, least_work)
 }
 
-public fn finish(canonical: own checker.Function, known: statics.Statics) -> checker.Function
+public fn finish(canonical: own checker.Function, is_release: Bool, known: statics.Statics) -> checker.Function
   uses Panic
 {
-  optimization.optimize(own canonical, optimization.list_finishing_passes(), known, least_work: [:])
+  optimization.optimize(own canonical, optimization.list_finishing_passes(is_release), known, least_work: [:])
 }
 
-public fn optimize_body(name: String, body: own function_bodies.Body) -> checker.Function
-  uses Panic
-{
-  let checked = check_body(name, assembly.build_memory_ssa(own body))
-  optimization.optimize(
-    own checked, optimization.list_passes(is_release: false), statics.Statics.empty(), least_work: [:],
-  )
-}
-
-public fn Target.generate_with_clobbers(
+public fn Target.generate(
   self,
   name: String,
-  optimized: own checker.Function,
+  finished: own checker.Function,
   callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> object.Generated
   uses Panic
 {
-  let placement = stack_slots.place_slots(optimized.draft())
-  let lowered = function_lowering.lower(own optimized)
+  let placement = stack_slots.place_slots(finished.draft())
+  var lowered = function_lowering.lower(own finished)
+  if placement is Some(placed) { lowered = settled_copies.omit_settled_copies(own lowered, placed) }
   match self.machine() {
     Arm64(system, features) => arm64.generate_with_clobbers(lowered, placement, name, system, features, callee_clobbers)
     X8664(level) => x86_64.generate_with_clobbers(lowered, placement, name, level, callee_clobbers)
   }
-}
-
-public fn Target.generate(self, name: String, optimized: own checker.Function) -> object.Fragment
-  uses Panic
-{
-  self.generate_with_clobbers(name, own optimized, callee_clobbers: [:]).fragment
 }
 
 fn Target.generate_machine_routine(self, routine: symbol.AssembledRoutine) -> object.Fragment

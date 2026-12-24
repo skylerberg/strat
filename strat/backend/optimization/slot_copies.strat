@@ -625,6 +625,23 @@ fn call_writes_slot_exclusively(
   passed_at_zero
 }
 
+fn find_written_address(values: List[ssa.Value], step: ssa.Step, src_region: ssa.RegionId) -> Option[ssa.ValueId] {
+  match step {
+    Store(address, contents, ..) if value_has_region(values, contents.input, src_region) => Some(address)
+    Copy(target, contents, source_contents, ..) if value_has_region(values, contents.input, src_region) =>
+      if value_has_region(values, source_contents, src_region) { None } else { Some(target) }
+    _ => None
+  }
+}
+
+fn count_written_bytes(values: List[ssa.Value], step: ssa.Step) -> Option[UInt64] {
+  match step {
+    Store(value, ..) => Some(ssa.find_scalar_type(values, value)?.bytes())
+    Copy(bytes, ..) => ssa.constant_of(values, bytes)
+    _ => None
+  }
+}
+
 type WrittenExtent(offset: UInt64, end: UInt64)
 
 fn find_written_extent(
@@ -633,39 +650,26 @@ fn find_written_extent(
   step: ssa.Step,
   src_slot: ssa.SlotId,
   src_region: ssa.RegionId,
-  byte_count: UInt64,
 ) -> Option[WrittenExtent] {
-  match step {
-    Store(address, value, contents) => {
-      if !value_has_region(draft.values, contents.input, src_region) {
-        return None
-      }
-      let place = slot_cells.locate_place(draft, refined, address)?
-      let scalar_type = ssa.find_scalar_type(draft.values, value)?
-      let end = integers.checked_add(place.offset, scalar_type.bytes(scalar.PointerWidth.Bits64))?
-      if place.slot == src_slot && end <= byte_count {
-        Some(WrittenExtent(offset: place.offset, end))
-      } else {
-        None
-      }
-    }
-    Copy(target, bytes, contents, source_contents, ..) => {
-      if !value_has_region(draft.values, contents.input, src_region)
-        || value_has_region(draft.values, source_contents, src_region)
-      {
-        return None
-      }
-      let place = slot_cells.locate_place(draft, refined, address: target)?
-      let sub_bytes = ssa.constant_of(draft.values, bytes)?
-      let end = integers.checked_add(place.offset, sub_bytes)?
-      if place.slot == src_slot && end <= byte_count {
-        Some(WrittenExtent(offset: place.offset, end))
-      } else {
-        None
-      }
-    }
-    _ => None
-  }
+  let address = find_written_address(draft.values, step, src_region)?
+  let place = slot_cells.locate_place(draft, refined, address)?
+  let end = integers.checked_add(place.offset, count_written_bytes(draft.values, step)?)?
+  if place.slot == src_slot { Some(WrittenExtent(offset: place.offset, end)) } else { None }
+}
+
+fn writes_within_copy(
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  step: ssa.Step,
+  src_slot: ssa.SlotId,
+  src_region: ssa.RegionId,
+  byte_count: UInt64,
+  slot_info: ssa.Slot,
+) -> Bool {
+  let Some(address) = find_written_address(draft.values, step, src_region) else { return false }
+  if escapes.find_slot(draft.values, addresses.locate(draft.values, refined, address)) != Some(src_slot) { return false }
+  byte_count == slot_info.bytes
+    || (find_written_extent(draft, refined, step, src_slot, src_region) is Some(extent) && extent.end <= byte_count)
 }
 
 fn returns_into_slot(
@@ -717,9 +721,10 @@ fn find_entering_contents(
       entering = entering.or(Some(write.input))
       covered = byte_count
     } else if step is Store(contents, ..) | Copy(contents, ..) && value_has_region(draft.values, contents.input, src_region) {
-      let extent = find_written_extent(draft, refined, step, src_slot, src_region, byte_count)?
       entering = entering.or(Some(contents.input))
-      if extent.offset <= covered { covered = ordering.max(covered, extent.end) }
+      if find_written_extent(draft, refined, step, src_slot, src_region) is Some(extent) && extent.offset <= covered {
+        covered = ordering.max(covered, extent.end)
+      }
     }
   }
   if covered >= byte_count { entering } else { None }
@@ -811,7 +816,7 @@ fn analyze_slot_copy(
     if position.block == block_index && position.index >= copy_index {
       return None
     }
-    if find_written_extent(draft, refined, other_step, source_place.slot, src_region, byte_count) is None
+    if !writes_within_copy(draft, refined, other_step, source_place.slot, src_region, byte_count, slot_info)
       && !call_writes_slot_exclusively(
         draft,
         refined,
@@ -841,6 +846,14 @@ fn analyze_slot_copy(
     }
     anchor = dominators.join(anchor, ssa.BlockId(write_pos.block))
   }
+  let depths = flow.loop_depths()
+  let common_depth = match flow.loops().common_loop(anchor, copy_block) {
+    Some(header) => copy depths.get(header.index)?
+    None => 0
+  }
+  anchor = flow.climb_out_of_loops(anchor, may_enter: fn(outside) {
+    depths.get(outside.index) is Some(depth) && depth >= common_depth
+  })
   let region_blocks = collect_region_blocks(draft.blocks, anchor, copy_block)
   if !region_is_single_entry_single_exit(draft, flow, anchor, copy_block, region_blocks, destination: dst_region) {
     return None
@@ -1148,23 +1161,6 @@ internal fn find_slot_copy_candidates(function: checker.Function, positions: Lis
   }
 }
 
-fn rewrite_slot_write(
-  values: mut List[ssa.Value],
-  zeros: mut Map[scalar.Scalar, ssa.ValueId],
-  step: ssa.Step,
-  target: ssa.ValueId,
-  offset: UInt64,
-  contents: ssa.Write,
-) -> ssa.Step {
-  let address = rewriting.offset_address(mut values, mut zeros, base: target, offset)
-  match step {
-    Store(value, ..) => ssa.Step.Store(address, value, contents)
-    Copy(source, bytes, source_contents, ..) =>
-      ssa.Step.Copy(target: address, source, bytes, contents, source_contents)
-    _ => copy step
-  }
-}
-
 fn remap_region_value(
   values: List[ssa.Value],
   by_src_region: List[Option[UInt64]],
@@ -1407,20 +1403,17 @@ fn apply_slot_copy_candidates(
         && lookup_value_id(dst_map, contents.input) is Some(dst_in)
         && lookup_value_id(dst_map, contents.output) is Some(dst_out)
       {
-        let offset = match step {
-          Store(address, ..) => slot_cells.locate_place_in(values, slots, refined, address).map(fn(place) { place.offset }).unwrap_or(0)
-          Copy(target, ..) =>
-            slot_cells.locate_place_in(values, slots, refined, address: target).map(fn(place) { place.offset }).unwrap_or(0)
-          _ => 0
+        let written = match step {
+          Store(address, ..) => address
+          Copy(target, ..) => target
         }
-        let rewritten = rewrite_slot_write(
-          mut values,
-          mut zeros,
-          step,
-          target: candidate.target,
-          offset,
-          contents: ssa.Write(input: dst_in, output: dst_out),
-        )
+        let located = addresses.locate(values, refined, address: written)
+        let address = rewriting.rebase_address(mut values, mut zeros, base: candidate.target, located)
+        let contents = ssa.Write(input: dst_in, output: dst_out)
+        let rewritten = match step {
+          Store(value, ..) => ssa.Step.Store(address, value, contents)
+          Copy(source, bytes, source_contents, ..) => ssa.Step.Copy(target: address, source, bytes, contents, source_contents)
+        }
         mut steps.push(own rewritten)
         continue
       }

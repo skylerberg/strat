@@ -259,7 +259,7 @@ fn Simplifier.convert(mut self, conversion: meaning.Conversion, value: ssa.Value
 type FoldedValue(value: ssa.ValueId, constant: ssa.Operation)
 
 fn list_folded_values(values: List[ssa.Value]) -> List[FoldedValue] {
-  var simplifier = Simplifier.create(expands_divisions: false)
+  var simplifier = Simplifier.create(table.Values.empty(), expands_divisions: false)
   var constants = ssa.Renaming.empty()
   var folded: List[FoldedValue] = []
   for index, value in values.enumerate() {
@@ -299,7 +299,7 @@ fn divides_by_constant(values: List[ssa.Value], value: ssa.Value) -> Bool {
 internal fn expand_divisions(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
   let draft = function.draft()
   if !draft.values.any(fn(value) { divides_by_constant(draft.values, value) }) { return Ok(own function) }
-  var simplifier = Simplifier.create(expands_divisions: true)
+  var simplifier = Simplifier.create(table.Values.empty(), expands_divisions: true)
   var renaming = ssa.Renaming.with_count(draft.values.length())
   for index, value in draft.values.enumerate() {
     let expanded = match ssa.rename_value(value, fn(operand) { renaming.rename(operand) }) {
@@ -536,12 +536,18 @@ fn Simplifier.simplify_subtract(
   left: ssa.ValueId,
   right: ssa.ValueId,
 ) -> Option[ssa.ValueId] {
-  if self.operand(left).constant == Some(0)
-    && self.values.table.operation_of(right) is Some(Binary(operator: OnIntegers(operator: Subtract, width: inner_width), left: inner_left, right: inner_right))
+  if self.values.table.operation_of(right) is Some(Binary(operator: OnIntegers(operator: Subtract, width: inner_width), left: inner_left, right: inner_right))
     && inner_width == width
-    && self.operand(inner_left).constant == Some(0)
   {
-    return Some(inner_right)
+    match rules.simplify_nested_difference(width, self.operand(left), self.operand(inner_left)) {
+      Some(Subtrahend) => return Some(inner_right)
+      Some(SumWith(bits)) => {
+        let constant = mut self.values.table.constant(scalar.Scalar.Integer(width), bits)
+        let reassociated = mut self.reassociate(meaning.IntegerBinary.Add, width, Operands(left: inner_right, right: constant))
+        return Some(mut self.simplify_integers(meaning.IntegerBinary.Add, width, reassociated))
+      }
+      None => {}
+    }
   }
   if self.values.table.operation_of(left) is Some(Binary(operator: OnIntegers(operator: inner_op, width: inner_width), left: inner_left, right: inner_right))
     && inner_width == width
@@ -654,13 +660,9 @@ internal type Simplifier(
 
 type TypedWord(width: scalar.Width, word: words.Word)
 
-internal fn Simplifier.create(expands_divisions: Bool) -> Simplifier {
-  Simplifier.over([], expands_divisions)
-}
-
-internal fn Simplifier.over(defined: own List[ssa.Value], expands_divisions: Bool) -> Simplifier {
+internal fn Simplifier.create(values: own table.Values, expands_divisions: Bool) -> Simplifier {
   Simplifier(
-    values: table.Values.describe(own defined), order_functions: [:], by_function: [:], words: [:], by_word: [:],
+    own values, order_functions: [:], by_function: [:], words: [:], by_word: [:],
     depends_only_on_word: [], expands_divisions,
   )
 }
@@ -754,6 +756,14 @@ fn Simplifier.select_ordered(
   ))
 }
 
+fn ignore_sign(comparison: meaning.IntegerComparison) -> meaning.IntegerComparison {
+  match comparison {
+    Less(_) => meaning.IntegerComparison.Less(scalar.Signedness.Unsigned)
+    LessOrEqual(_) => meaning.IntegerComparison.LessOrEqual(scalar.Signedness.Unsigned)
+    Equal | NotEqual => comparison
+  }
+}
+
 let max_distribution_depth: UInt64 = 3
 
 fn Simplifier.distribute_comparison(
@@ -768,6 +778,18 @@ fn Simplifier.distribute_comparison(
   if !self.is_finite(selected, depth) { return None }
   let (condition, yes, no) = match self.values.table.operation_of(selected)? {
     Select(condition, yes, no, ..) => (condition, yes, no)
+    Convert(conversion: ZeroExtend(source, ..), value: narrow) if !self.is_boolean(narrow) => {
+      let OfIntegers(comparison: extended_comparison, ..) = comparison else { return None }
+      let bits = self.values.table.constant_of(if is_right_constant { right } else { left })?
+      if bits > meaning.maximum_of(source) { return None }
+      let narrowed = meaning.Comparison.OfIntegers(comparison: ignore_sign(extended_comparison), width: source)
+      let constant = mut self.values.constant(scalar.Scalar.Integer(source), bits)
+      return Some(if is_right_constant {
+        mut self.compare_selected(narrowed, narrow, constant, depth - 1)
+      } else {
+        mut self.compare_selected(narrowed, constant, narrow, depth - 1)
+      })
+    }
     Convert(conversion: ZeroExtend(target, ..), value: truth) => {
       let type = scalar.Scalar.Integer(target)
       (truth, mut self.values.constant(type, bits: 1), mut self.values.constant(type, bits: 0))
@@ -788,7 +810,8 @@ fn Simplifier.is_finite(self, value: ssa.ValueId, depth: UInt64) -> Bool
   if self.values.table.constant_of(value) is Some(_) || self.order_function_of(value) is Some(_) { return true }
   match self.values.table.operation_of(value) {
     Some(Select(yes, no, ..)) => depth > 0 && self.is_finite(yes, depth - 1) && self.is_finite(no, depth - 1)
-    Some(Convert(conversion: ZeroExtend(..), value: extended)) => self.is_boolean(extended)
+    Some(Convert(conversion: ZeroExtend(..), value: extended)) =>
+      self.is_boolean(extended) || (depth > 0 && self.is_finite(extended, depth - 1))
     _ => false
   }
 }
@@ -1016,6 +1039,10 @@ internal fn Simplifier.simplify(mut self, operation: ssa.Operation) -> ssa.Value
 
 fn Simplifier.simplify_operation(mut self, operation: ssa.Operation) -> ssa.ValueId {
   match operation {
+    VectorUnary(operator: Splat, lane, width, value) if self.values.table.constant_of(value) is Some(bits) =>
+      mut self.values.table.compute(
+        ssa.Operation.VectorConstant(lane, width, bits: meaning.evaluate_vector_splat(lane, width, value: bits)),
+      )
     Constant(..) | SymbolAddress(..) | SlotAddress(_) | FusedMultiplyAdd(..) | VectorConstant(..) | VectorUnary(..) | VectorBinary(..) =>
       mut self.values.compute(operation)
     Unary(operator, value) => mut self.simplify_unary(operator, value)

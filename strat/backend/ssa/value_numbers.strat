@@ -3,6 +3,7 @@ use backend.ssa.checker
 use backend.ssa.compaction
 use backend.ssa.dominance
 use backend.ssa.graph
+use backend.ssa.graph_walks
 use backend.ssa.lowered_forms
 use standard.specification
 
@@ -22,14 +23,10 @@ fn find_refined_inputs(blocks: List[ssa.Block], count: UInt64) -> List[Option[ss
   own inputs
 }
 
-fn is_constant(values: List[ssa.Value], value: ssa.ValueId) -> Bool {
-  values.get(value.index) is Some(Computed(Constant(..)))
-}
-
 public fn needs_claim(values: List[ssa.Value], operation: ssa.Operation) -> Bool {
   match operation {
-    Binary(operator: OnIntegers(operator: Divide(_) | Remainder(_), ..), right, ..) => !is_constant(values, right)
-    Convert(conversion: FloatToInteger(..), value) => !is_constant(values, value)
+    Binary(operator: OnIntegers(operator: Divide(_) | Remainder(_), ..), right, ..) => ssa.constant_of(values, right) is None
+    Convert(conversion: FloatToInteger(..), value) => ssa.constant_of(values, value) is None
     _ => false
   }
 }
@@ -505,13 +502,70 @@ fn list_dependencies(
   operands.map(fn(operand) { operand.value })
 }
 
+type ConditionGroups(
+  selects: graph_walks.Links[ssa.ValueId],
+  is_listed: List[Bool],
+  points: List[Option[dominance.Point]],
+)
+
+fn group_by_condition(values: List[ssa.Value], points: own List[Option[dominance.Point]]) -> ConditionGroups {
+  let count = values.length()
+  var selects: graph_walks.Links[ssa.ValueId] = graph_walks.Links.over(count)
+  for distance in 0..count
+    invariant selects.owner_count() == count
+  {
+    let index = count - 1 - distance
+    if values[index] is Computed(Select(condition, ..)) && condition.index < count {
+      mut selects.add(condition.index, ssa.ValueId(index))
+    }
+  }
+  ConditionGroups(own selects, is_listed: List.filled(false, count), own points)
+}
+
+fn ConditionGroups.list_with(
+  mut self,
+  values: List[ssa.Value],
+  states: mut List[compaction.NumberingState],
+  listed: mut List[ssa.ValueId],
+  value: ssa.ValueId,
+)
+  requires ssa.all_below(listed, count: states.length())
+  ensures states.length() == old(states.length()) && ssa.all_below(listed, count: states.length())
+  ensures compaction.count_unseen(states.model()) <= old(compaction.count_unseen(states.model()))
+{
+  let Some(Computed(Select(condition, ..))) = values.get(value.index) else { return }
+  if condition.index >= self.is_listed.length() || self.is_listed[condition.index] { return }
+  if condition.index >= self.selects.owner_count() { return }
+  self.is_listed[condition.index] = true
+  for other in self.selects.list(condition.index)
+    invariant states.length() == old(states.length()) && ssa.all_below(listed, count: states.length())
+    invariant compaction.count_unseen(states.model()) <= old(compaction.count_unseen(states.model()))
+  {
+    if other.index >= states.length() || !(states[other.index] is Unseen) { continue }
+    if self.points.get(other.index) != self.points.get(value.index) { continue }
+    let Some(Computed(Select(yes, no, ..))) = values.get(other.index) else { continue }
+    if ![yes, no].all(fn(arm) { ssa.constant_of(values, arm) is Some(_) || states.get(arm.index) is Some(Numbered) }) { continue }
+    for ready in [yes, no, other]
+      invariant states.length() == old(states.length()) && ssa.all_below(listed, count: states.length())
+      invariant compaction.count_unseen(states.model()) <= old(compaction.count_unseen(states.model()))
+    {
+      if ready.index < states.length() && states[ready.index] is Unseen {
+        states[ready.index] = compaction.NumberingState.Numbered
+        mut listed.push(ready)
+      }
+    }
+  }
+}
+
+type Preferences(shape: TreeProfile, groups: ConditionGroups)
+
 fn append_after_dependencies(
   states: mut List[compaction.NumberingState],
   listed: mut List[ssa.ValueId],
   root: ssa.ValueId,
   values: List[ssa.Value],
   inputs: List[Option[ssa.ValueId]],
-  profile: Option[TreeProfile],
+  preferences: mut Option[Preferences],
 )
   requires ssa.all_below(listed, count: states.length())
   ensures states.length() == old(states.length()) && ssa.all_below(listed, count: states.length())
@@ -528,12 +582,13 @@ fn append_after_dependencies(
     if states[value.index] is Open {
       states[value.index] = compaction.NumberingState.Numbered
       mut listed.push(value)
+      if mut preferences is Some(preferred) { mut preferred.groups.list_with(values, mut states, mut listed, value) }
       continue
     }
     states[value.index] = compaction.NumberingState.Open
     let named = list_dependencies(values, inputs, value)
-    let dependencies = match profile {
-      Some(shape) => order_dependencies(own named, shape)
+    let dependencies = match preferences {
+      Some(preferred) => order_dependencies(own named, preferred.shape)
       None => own named
     }
     proof let base = pending.length()
@@ -646,22 +701,23 @@ internal fn number_by_schedule(function: checker.Function) -> NumberedValues
   let count = draft.values.length()
   let inputs = find_refined_inputs(draft.blocks, count)
   var order: List[ssa.ValueId] = List.with_capacity(count)
+  var unordered: Option[Preferences] = None
   var reached: List[compaction.NumberingState] = List.filled(compaction.NumberingState.Unseen, count)
   for index in 0..count
     invariant reached.length() == count && ssa.all_below(order, count)
   {
-    append_after_dependencies(mut reached, mut order, root: ssa.ValueId(index), draft.values, inputs, profile: None)
+    append_after_dependencies(mut reached, mut order, root: ssa.ValueId(index), draft.values, inputs, mut unordered)
   }
   let demands = find_demands(draft, homes, inputs, order, function.graph())
   let shape = compute_tree_profile(draft.values, inputs, order, count_uses(draft, inputs, order))
   let schedule = order_by_schedule(demands, shape, max_height: order.length())
-  let profile = Some(own shape)
+  var preferences = Some(Preferences(own shape, groups: group_by_condition(draft.values, points: own demands)))
   var states: List[compaction.NumberingState] = List.filled(compaction.NumberingState.Unseen, count)
   var listed: List[ssa.ValueId] = List.with_capacity(count)
   for scheduled in schedule
     invariant states.length() == count && ssa.all_below(listed, count)
   {
-    append_after_dependencies(mut states, mut listed, root: ssa.ValueId(scheduled.value), draft.values, inputs, profile)
+    append_after_dependencies(mut states, mut listed, root: ssa.ValueId(scheduled.value), draft.values, inputs, mut preferences)
   }
   var numbered = NumberedValues.empty(count, draft.header)
   for index in 0..listed.length()
@@ -695,7 +751,7 @@ internal fn number_of(numbers: List[Option[ssa.ValueId]], value: ssa.ValueId, pr
   }
 }
 
-fn renumber_operation(numbers: List[Option[ssa.ValueId]], operation: ssa.Operation, proof count: UInt64) -> ssa.Operation
+internal fn renumber_operation(numbers: List[Option[ssa.ValueId]], operation: ssa.Operation, proof count: UInt64) -> ssa.Operation
   requires operands_are_numbered(numbers, operation, count)
   ensures ssa.operation_refers_below(result, count)
   ensures operation is SlotAddress(slot) ==> result == ssa.Operation.SlotAddress(slot)
@@ -740,4 +796,3 @@ fn renumber_operation(numbers: List[Option[ssa.ValueId]], operation: ssa.Operati
     )
   }
 }
-

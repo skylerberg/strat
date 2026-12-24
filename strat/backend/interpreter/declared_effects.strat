@@ -1,0 +1,231 @@
+use backend.interpreter
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.symbol
+use standard.numbers.integers
+use standard.ordering
+
+type Span(start: UInt64, end: UInt64, is_offset_known: Bool)
+
+fn span_from(memory: interpreter.Memory, address: UInt64) -> Option[Span] {
+  let object = memory.find_object(address)?
+  Some(Span(start: address, end: object.end, is_offset_known: true))
+}
+
+fn list_pointed_spans(memory: interpreter.Memory, span: Span) -> List[Span] {
+  var pointed: List[Span] = []
+  var address = span.start
+  while address < span.end && span.end - address >= scalar.pointer_bytes
+    decreases span.end - address
+  {
+    if memory.read(address) is Some(word) && span_from(memory, word) is Some(target) { mut pointed.push(target) }
+    address += scalar.pointer_bytes
+  }
+  pointed
+}
+
+fn narrow(span: Span, offset: UInt64, length: UInt64) -> Option[Span] {
+  if !span.is_offset_known { return Some(span) }
+  let start = integers.checked_add(span.start, offset)?
+  let end = integers.checked_add(start, length)?
+  if start < span.end { Some(Span(start, end: ordering.min(end, span.end), is_offset_known: true)) } else { None }
+}
+
+fn follow_step(memory: interpreter.Memory, spans: List[Span], step: signature.PathStep) -> List[Span] {
+  match step {
+    Bytes(offset, length) => spans.filter_map(fn(span) { narrow(span, offset, length) })
+    Elements => spans.map(fn(span) { span with (is_offset_known: false) })
+    Pointee => spans.flat_map(fn(span) { list_pointed_spans(memory, span) })
+  }
+}
+
+fn list_reachable_spans(memory: interpreter.Memory, roots: List[Span]) -> List[Span]
+  uses RunForever
+{
+  var visited: Set[UInt64] = []
+  var reached: List[Span] = []
+  var pending = copy roots
+  while mut pending.try_pop() is Some(span) {
+    if memory.find_object(span.start) is Some(object) && mut visited.insert_new(object.start) {
+      let whole = Span(start: object.start, end: object.end, is_offset_known: true)
+      mut reached.push(whole)
+      mut pending.append(list_pointed_spans(memory, whole))
+    }
+  }
+  reached
+}
+
+fn contains(spans: List[Span], address: UInt64) -> Bool {
+  spans.any(fn(span) { span.start <= address && address < span.end })
+}
+
+fn find_root(root: signature.Root, arguments: List[UInt64], returned: List[UInt64]) -> Option[UInt64] {
+  match root {
+    Parameter(index) => copy arguments.get(index)
+    Result(index) => copy returned.get(index)
+    External | StaticData => None
+  }
+}
+
+fn locate(
+  memory: interpreter.Memory, place: signature.Place, arguments: List[UInt64], returned: List[UInt64],
+) -> List[Span]
+  uses RunForever
+{
+  let root = find_root(place.root, arguments, returned).and_then(fn(address) { span_from(memory, address) })
+  var spans = match root {
+    Some(span) => [span]
+    None => return []
+  }
+  for step in place.path { spans = follow_step(memory, spans, step) }
+  match place.extent {
+    Exact => spans
+    Reachable => list_reachable_spans(memory, spans)
+  }
+}
+
+fn changes(access: signature.Access) -> Bool { !(access is Read) }
+
+type Permission(root: signature.Root, access: signature.Access, spans: List[Span])
+
+type EntryReach(parameter: UInt64, spans: List[Span])
+
+internal type Contract(
+  symbol: symbol.Symbol,
+  arguments: List[UInt64],
+  first_created: UInt64,
+  permissions: List[Permission],
+  reached: List[EntryReach],
+  shared: List[Span],
+  hides_state: Bool,
+)
+
+fn list_related(described: signature.Signature, root: signature.Root) -> List[signature.Place] {
+  var related: List[signature.Place] = []
+  for aliases in [described.entry_aliases(), described.return_aliases()] {
+    for alias in aliases {
+      if alias.first.root == root { mut related.push(copy alias.second) }
+      if alias.second.root == root { mut related.push(copy alias.first) }
+    }
+  }
+  if root is Result(index) && described.outcome() is Returns(results)
+    && results.get(index) is Some(Pointing(sources, ..))
+  {
+    for source in sources { if source is Within(place) { mut related.push(copy place) } }
+  }
+  own related
+}
+
+internal fn open_contract(memory: interpreter.Memory, function: ssa.Draft, arguments: List[UInt64]) -> Contract
+  uses RunForever
+{
+  let described = function.signature()
+  let permissions = described.effects().map(fn(effect) {
+    Permission(root: effect.place.root, access: effect.access, spans: locate(memory, effect.place, arguments, returned: []))
+  })
+  var reached: List[EntryReach] = []
+  for parameter, type in described.parameters().enumerate() {
+    if type is Pointer && arguments.get(parameter) is Some(address) && span_from(memory, address) is Some(span) {
+      mut reached.push(EntryReach(parameter, spans: list_reachable_spans(memory, [span])))
+    }
+  }
+  var shared: List[Span] = []
+  for place in list_related(described, signature.Root.External) {
+    mut shared.append(locate(memory, place, arguments, returned: []))
+  }
+  Contract(
+    symbol: function.header.function.symbol, arguments: copy arguments, first_created: memory.allocation_count(),
+    own permissions, own reached, own shared,
+    hides_state: symbol.is_buffer_routine(function.header.function.symbol),
+  )
+}
+
+fn Contract.may_be_external(self, address: UInt64) -> Bool {
+  contains(self.shared, address) || !self.reached.any(fn(entry) { contains(entry.spans, address) })
+}
+
+fn Contract.permits(self, address: UInt64, admits: fn(Permission) -> Bool) -> Bool {
+  self.permissions.any(fn(permission) {
+    admits(permission)
+      && (contains(permission.spans, address) || (permission.root is External && self.may_be_external(address)))
+  })
+}
+
+fn Contract.releases(self, address: UInt64) -> Bool {
+  self.permits(address, fn(permission) {
+    permission.access is Consume | FreePart || (permission.root is External && changes(permission.access))
+  })
+}
+
+fn Contract.undeclared(self, address: UInt64) -> interpreter.Fault {
+  interpreter.Fault.UndeclaredEffect(symbol: self.symbol, address)
+}
+
+internal fn Contract.verify_effects(
+  self, memory: interpreter.Memory, owners: interpreter.Owners,
+) -> Result[interpreter.Owners, interpreter.Fault] {
+  var visible = copy owners
+  for address, touch in owners.touches {
+    if touch.is_private || memory.is_created_since(address, self.first_created) { continue }
+    if self.permits(address, fn(permission) { !touch.is_written || changes(permission.access) }) { continue }
+    if !self.hides_state || !self.may_be_external(address) { return Err(self.undeclared(address)) }
+    if mut visible.touches.get_mut(address) is Some(hidden) { hidden.is_private = true }
+  }
+  for block in owners.freed {
+    if memory.is_created_since(block, self.first_created) { continue }
+    if !self.releases(block) { return Err(self.undeclared(block)) }
+  }
+  Ok(own visible)
+}
+
+internal fn Contract.verify_return(
+  self, memory: interpreter.Memory, described: signature.Signature, returned: List[UInt64],
+) -> Result[Unit, interpreter.Fault]
+  uses RunForever
+{
+  for parameter, type in described.parameters().enumerate() {
+    if type is Pointer { self.verify_reach(memory, described, signature.Root.Parameter(parameter), returned)? }
+  }
+  if described.outcome() is Returns(results) {
+    for index, produced in results.enumerate() {
+      if produced is Pointing(..) { self.verify_reach(memory, described, signature.Root.Result(index), returned)? }
+    }
+  }
+  Ok(Unit)
+}
+
+fn Contract.verify_reach(
+  self, memory: interpreter.Memory, described: signature.Signature, root: signature.Root, returned: List[UInt64],
+) -> Result[Unit, interpreter.Fault]
+  uses RunForever
+{
+  let Some(start) = find_root(root, self.arguments, returned).and_then(fn(address) { span_from(memory, address) }) else {
+    return Ok(Unit)
+  }
+  let earlier = self.reached.find(fn(entry) { root == signature.Root.Parameter(entry.parameter) })
+  let related = list_related(described, root)
+  let is_shared = related.any(fn(place) { place.root is External })
+  let is_filled = described.effects().any(fn(effect) { effect.place.root == root && changes(effect.access) })
+  var origins: List[Span] = []
+  for place in related {
+    let reachable = (copy place) with (extent: signature.Extent.Reachable)
+    mut origins.append(locate(memory, reachable, self.arguments, returned))
+    if place.root is Parameter(parameter) && self.reached.find(fn(entry) { entry.parameter == parameter }) is Some(entry) {
+      mut origins.append_items(entry.spans)
+    }
+  }
+  for object in list_reachable_spans(memory, [start]) {
+    let address = object.start
+    if memory.is_constant(address) || contains(origins, address) { continue }
+    if earlier is Some(entry) && contains(entry.spans, address) { continue }
+    if memory.is_created_since(address, self.first_created) {
+      if is_filled || is_shared { continue }
+      return Err(interpreter.Fault.UndeclaredCreation(symbol: self.symbol, address))
+    }
+    let is_moved = is_filled && self.releases(address)
+    if is_moved || (is_shared && self.may_be_external(address)) { continue }
+    return Err(interpreter.Fault.UndeclaredAlias(symbol: self.symbol, address))
+  }
+  Ok(Unit)
+}
