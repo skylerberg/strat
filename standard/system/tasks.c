@@ -158,7 +158,7 @@ uint64_t select_wait_slot(uint64_t hash) {
 }
 
 static void create_caller_key(void) {
-  if (pthread_key_create(&caller_key, free) != 0) abort();
+  if (pthread_key_create(&caller_key, NULL) != 0) abort();
 }
 
 uint64_t current_caller(void) {
