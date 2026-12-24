@@ -6,6 +6,8 @@ use backend.generation
 use backend.generation.compiling
 use backend.linker
 use backend.object
+use backend.object.definitions as definitions_module
+use backend.object.libraries
 use backend.routines
 use backend.sites
 use backend.ssa
@@ -18,6 +20,7 @@ use database
 use diagnostics.locations
 use evaluator
 use foreign.c_compiler
+use foreign.object_errors
 use foreign.shared_libraries
 use foreign.units
 use kv
@@ -41,6 +44,17 @@ use workspace
 
 public type Output(path: files.Path, build_profile: profile.Profile)
 
+fn describe_duplicate_symbol(duplicate: definitions_module.Duplicate) -> String {
+  "compiler bug: two different definitions have the symbol ${printing.print_symbol(duplicate.symbol)}"
+}
+
+fn describe_referent(referent: symbol.Referent) -> String {
+  match referent {
+    Defined(target) => "the symbol ${printing.print_symbol(target)}"
+    Imported(import) => "`${import.name.text}` of a library"
+  }
+}
+
 fn describe_build_error(
   error: build.BuildError, undefined: List[resolution.Undefined],
 ) -> String {
@@ -48,7 +62,7 @@ fn describe_build_error(
     for (name, is_weak, refusal) in undefined {
       if target == symbol.c_symbol(name) {
         if refusal is Some(reason) {
-          return "foreign code refers to `${name}`, which cannot be linked: ${units.describe_object_error(reason)}"
+          return "foreign code refers to `${name}`, which cannot be linked: ${object_errors.describe(reason)}"
         }
         let kind = if is_weak { "weak function" } else { "function" }
         let reason = if is_weak { "; Strat gives a missing function no null address" } else { "" }
@@ -64,50 +78,68 @@ fn describe_build_error(
       }
       "compiler bug: ${user} the symbol ${printing.print_symbol(target)}, which was not generated"
     }
+    FailedLink(Duplicate(symbol: duplicated)) => describe_duplicate_symbol(definitions_module.Duplicate(symbol: duplicated))
+    FailedLink(Unexported(symbol: import, referrer)) =>
+      "`${referrer}` refers to `${import.name.text}`, which the C library of this system does not export"
     FailedLink(MisplacedPointer(symbol: holder, offset)) =>
       "compiler bug: the pointer at byte ${offset} of the symbol ${printing.print_symbol(holder)} is not aligned"
     FailedLink(DistantImport(symbol: import, offset)) =>
       "foreign code refers to byte ${offset} of `${import.name.text}` of a library, which macOS cannot bind"
-    FailedLink(TooLarge | OutOfReach(..)) => "the program is too large"
+    FailedLink(TooLarge) => "the program is too large: its code and its data take 2 GiB or more"
+    FailedLink(UnlocatedTraces) => "compiler bug: the trace table cannot hold the distance to the program's code"
+    FailedLink(Unencodable(cause, target, referrer)) => {
+      let place = describe_referent(target)
+      match cause {
+        OutOfReach => "compiler bug: `${referrer}` refers to ${place}, which its instruction cannot reach"
+        Misaligned => "`${referrer}` refers to ${place} through an instruction that needs a greater alignment"
+      }
+    }
     FailedWrite(FailedAccess(error)) => "cannot write the program: ${format.system_error(error)}"
   }
 }
 
+type Foreign(linkage: resolution.Linkage, undefined: List[resolution.Undefined])
+
 fn link_foreign(
   compiler: c_compiler.Compiler,
+  system: libraries.SystemLibraries,
   foreign_units: own List[units.ForeignUnit],
   origins: Map[symbol.Symbol, program_closure.Origin],
-) -> Result[resolution.Linkage, String]
+) -> Result[Foreign, String]
   uses Environment, FileRead, Processes, RunForever
 {
   var names: List[String] = foreign_units.flat_map(fn(unit) { copy unit.libraries })
   mut names.sort_unique()
-  var objects: List[contents.CObject] = []
+  var objects: List[contents.CompiledObject] = []
   for unit in own foreign_units {
     let (objects: compiled, ..) = own unit
-    for (object, ..) in own compiled { mut objects.push(own object) }
+    mut objects.append(own compiled)
   }
-  if objects.is_empty() { return Ok(resolution.Linkage(fragments: [], undefined: [], directories: [:], aliases: [:])) }
+  if objects.is_empty() {
+    let nothing = resolution.Linkage(definitions: definitions_module.Definitions.empty(), directories: [:])
+    return Ok(Foreign(linkage: own nothing, undefined: []))
+  }
   let working_directory = Environment.current_directory()
     .map_error(fn(error) { "cannot find the working directory: ${format.system_error(error)}" })?
-  let libraries = shared_libraries.find(compiler, names, working_directory)?
+  var (shared, archives) = own (shared_libraries.find(compiler, system, names, working_directory)?)
   var defined: Set[symbol.Symbol] = []
   for function, origin in origins { if origin is Runtime(..) { mut defined.insert(function) } }
-  var refusals: Map[String, contents.ObjectError] = [:]
-  if !resolution.resolve(objects, defined, libraries).undefined.is_empty() {
-    let archives = shared_libraries.find_archives(compiler)?
-    refusals = resolution.add_archive_members(
-      mut objects, defined, libraries, archives, fn(bytes) { units.parse_object(compiler, bytes) },
+  var undefined = resolution.list_undefined(objects, defined, shared)
+  if !undefined.is_empty() {
+    mut archives.append(shared_libraries.find_archives(compiler)?)
+    let refusals = resolution.add_archive_members(
+      mut objects, defined, shared, archives, fn(member, bytes) { units.parse_object(compiler, unit_identity: member, bytes) },
     )
+    undefined = resolution.list_undefined(objects, defined, shared)
+    for entry in mut undefined { entry.refusal = copy refusals.get(entry.name) }
   }
-  var linkage = resolution.resolve(objects, defined, libraries)
-  for entry in mut linkage.undefined {
-    if refusals.get(entry.name) is Some(error) { entry.refusal = Some(copy error) }
-  }
-  let (fragments, aliases) = own resolution.select_definitions(own objects)
-  mut linkage.fragments.append(own fragments)
-  for entry in own aliases { mut linkage.aliases.insert(own entry.key, own entry.value) }
-  Ok(own linkage)
+  let linkage = resolution.resolve(own objects, defined, shared).map_error(fn(error) {
+    match error {
+      DuplicateName(duplicate) => object_errors.describe_duplicate(duplicate)
+      DuplicateSymbol(duplicate) => describe_duplicate_symbol(duplicate)
+    }
+  })?
+  Ok(Foreign(own linkage, own undefined))
 }
 
 type SiteTable(
@@ -262,15 +294,18 @@ fn lower_loaded[Code: Storable](
     worker_count: Environment.platform().processor_count, generate,
   )
   if build_profile is Release { refuse_unfinished(definitions, files, proof_graph, facts, start.entries)? }
-  let (fragments: linked, undefined, directories, aliases) = own link_foreign(compiler, own foreign_units, origins)
-    .map_error(fn(message) { preparation.Failure.FailedBuild(own message) })?
+  let fail = fn(message: own String) { preparation.Failure.FailedBuild(own message) }
+  let system = shared_libraries.find_system(compiler).map_error(fail)?
+  let (linkage, undefined) = own (link_foreign(compiler, system, own foreign_units, origins).map_error(fail)?)
+  let (definitions: linked, directories) = own linkage
   if own failure is Some(unlowered) { return Err(describe_failure(definitions, own unlowered)) }
-  let distinct = list_distinct(origins, linked)
-  var fragments = own linked
-  mut fragments.append(target.render_runtime())
-  for _, fragment in own static_data { mut fragments.push(own fragment) }
+  let distinct = list_distinct(origins, linked.list_fragments())
+  var defined = own linked
+  let contradict = fn(duplicate: own definitions_module.Duplicate) { fail(describe_duplicate_symbol(duplicate)) }
+  mut defined.define_all(target.render_runtime()).map_error(contradict)?
+  for _, fragment in own static_data { mut defined.define(own fragment).map_error(contradict)? }
   let entry = routines.routine_symbol(runtime_routines.find_start(start.entries))
-  let linking = linker.Input(own fragments, entry, own distinct, own aliases, files: [], frames: [:])
+  let linking = linker.Input(definitions: own defined, entry, own distinct, own system, files: [], frames: [:])
   Ok(LoweredBuild(own functions, own linking, own origins, own directories, own undefined))
 }
 
@@ -420,7 +455,7 @@ public fn build_executable(
       )?
       report_progress(workspace.Progress.StageEnded)
       report_progress(workspace.Progress.Activity(text: "generating code"))
-      let whole = generation.Program(own functions, fragments: linking.fragments, aliases: linking.aliases, roots: list_roots(linking.entry))
+      let whole = generation.Program(own functions, linked: linking.definitions, roots: list_roots(linking.entry))
       let generated = generation.compile_program(target, own whole, worker_count)
         .map_error(fn(refused) { refuse_oversized(files, origins, refused) })?
       (own generated, own linking, own origins, own directories, own undefined)
@@ -447,7 +482,8 @@ public fn build_executable(
   var unlinked = own linking
   unlinked.files = copy site_tables.files
   unlinked.frames = site_tables.trace(code, origins)
-  mut unlinked.fragments.append(own code)
+  mut unlinked.definitions.define_all(own code)
+    .map_error(fn(duplicate) { preparation.Failure.FailedBuild(describe_duplicate_symbol(duplicate)) })?
   report_progress(workspace.Progress.Activity(text: "linking"))
   build.link_executable(path, target, own unlinked, directories)
     .map_error(fn(error) { preparation.Failure.FailedBuild(describe_build_error(error, undefined)) })?
