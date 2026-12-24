@@ -2,7 +2,7 @@ use core
 use core.identity
 use core.types
 use mir.moves
-use mir.pushed_templates
+use mir.elaboration
 use type_properties
 use specialization
 use standard.collections
@@ -166,7 +166,7 @@ internal fn visit_statement(statement: GraphStatement, visit: (fn(Place, Option[
       }
     }
     ProofWrite(place, ..) | Drop(place) | DropVariantStorage(place, ..) => visit_untyped_place(place, visit)
-    Basic(Live(_) | Dead(_) | LoanEnd(_)) | ProvideEnd => {}
+    Basic(Live(_) | Dead(_) | LoanEnd(_)) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
   }
 }
 
@@ -226,7 +226,7 @@ public fn BasicBlock.visit_accessed_places(self, visit: (fn(Place) uses generic 
   visit_block(self, fn(place, _) modifies visit { visit(place) })
 }
 
-internal fn visit_typed_places(blocks: List[BasicBlock], visit: (fn(Place, Option[view types.Type]) uses generic Granted modifies captures))
+fn visit_typed_places(blocks: List[BasicBlock], visit: (fn(Place, Option[view types.Type]) uses generic Granted modifies captures))
   uses generic Granted
 {
   for block in blocks {
@@ -241,10 +241,10 @@ public fn visit_accessed_places(body: GraphBody, visit: (fn(Place) uses generic 
 }
 
 public type DropAction =
-  | Whole(place: Place, value_type: types.Type)
+  | Whole(place: Place)
   | Conditional(flag: UInt64, actions: List[DropAction])
-  | Sum(place: Place, value_type: types.Type, variants: List[VariantDrop])
-  | VariantStorage(place: Place, value_type: types.Type, variant: types.VariantIndex)
+  | Sum(place: Place, variants: List[VariantDrop])
+  | VariantStorage(place: Place, variant: types.VariantIndex)
 
 public type VariantDrop(variant: types.VariantIndex, actions: List[DropAction])
 
@@ -258,10 +258,12 @@ public type DropPoint(
   copy_source: Option[Place],
 )
 
-public type BodyDrops(flagged_locals: List[UInt64], points: List[DropPoint])
+public type DropFlag(local: UInt64, holds_at_entry: Bool)
+
+public type BodyDrops(flags: List[DropFlag], points: List[DropPoint])
 
 public fn BodyDrops.none() -> BodyDrops {
-  BodyDrops(flagged_locals: [], points: [])
+  BodyDrops(flags: [], points: [])
 }
 
 public type PlacePart =
@@ -290,22 +292,12 @@ public type BodyOwnership(dependencies: BodyDependencies, drops: BodyDrops)
 
 public type GraphOwnership(root: BodyOwnership, lambdas: List[BodyOwnership])
 
-public opaque type CheckedGraph(graph: Graph, ownership: GraphOwnership)
-  invariant graph.root.locals.length() == ownership.root.dependencies.locals.length()
-  invariant graph.lambdas.length() == ownership.lambdas.length()
-  invariant forall i in 0..graph.lambdas.length() =>
-    graph.lambdas[i].body.locals.length() == ownership.lambdas[i].dependencies.locals.length()
+public type GraphDependencies(root: BodyDependencies, lambdas: List[BodyDependencies])
 
-public fn Graph.with_ownership(own self, ownership: own GraphOwnership) -> Option[CheckedGraph] {
-  if self.root.locals.length() == ownership.root.dependencies.locals.length()
-    && self.lambdas.length() == ownership.lambdas.length()
-    && (forall i in 0..self.lambdas.length() =>
-      self.lambdas[i].body.locals.length() == ownership.lambdas[i].dependencies.locals.length())
-  {
-    Some(CheckedGraph(graph: own self, own ownership))
-  } else {
-    None
-  }
+public opaque type CheckedGraph(graph: Graph, dependencies: GraphDependencies)
+
+internal fn CheckedGraph.create(graph: own Graph, dependencies: own GraphDependencies) -> CheckedGraph {
+  CheckedGraph(own graph, own dependencies)
 }
 
 public fn CheckedGraph.graph(self) -> view Graph
@@ -315,11 +307,11 @@ public fn CheckedGraph.graph(self) -> view Graph
   self.graph
 }
 
-public fn CheckedGraph.ownership(self) -> view GraphOwnership
+public fn CheckedGraph.dependencies(self) -> view GraphDependencies
   views self
   cost time O(1)
 {
-  self.ownership
+  self.dependencies
 }
 
 fn Dependency.covers(self, other: Dependency) -> Bool {
@@ -337,62 +329,6 @@ public fn include_dependency(dependencies: mut List[Dependency], added: own Depe
   mut dependencies.push(own added)
 }
 
-public fn BodyDependencies.follow_views(
-  self,
-  holds_views: (fn(Source) -> Bool uses generic Granted),
-) -> BodyDependencies
-  uses RunForever, generic Granted
-  ensures result.locals.length() == self.locals.length()
-{
-  BodyDependencies(locals: self.locals.map(fn(local) {
-    LocalDependencies(
-      held: self.follow_dependencies(local.held, holds_views),
-      behind: self.follow_dependencies(local.behind, holds_views),
-    )
-  }))
-}
-
-fn BodyDependencies.follow_dependencies(
-  self,
-  direct: List[Dependency],
-  holds_views: (fn(Source) -> Bool uses generic Granted),
-) -> List[Dependency]
-  uses RunForever, generic Granted
-{
-  var complete = copy direct
-  for dependency in direct {
-    var pending = [copy dependency.source]
-    var visited: Set[Source] = []
-    while !pending.is_empty() {
-      let source = mut pending.pop()
-      if !(mut visited.insert_new(copy source)) || !holds_views(source) {
-        continue
-      }
-      for carried in self.list_carried(source) {
-        mut pending.push(copy carried.source)
-        include_dependency(
-          mut complete,
-          Dependency(path: copy dependency.path, source: copy carried.source, access: carried.access),
-        )
-      }
-    }
-  }
-  complete
-}
-
-fn BodyDependencies.list_carried(self, source: Source) -> List[Dependency] {
-  match source.root {
-    Storage(local) => match self.locals.get(local) {
-      Some(dependencies) => copy dependencies.held
-      None => []
-    }
-    Incoming(local) => match self.locals.get(local) {
-      Some(dependencies) => copy dependencies.behind
-      None => []
-    }
-    Static | External => []
-  }
-}
 public type GraphEarlyExit(resume: UInt64, returned: Option[UInt64])
 
 public type RegionId(entry: UInt64)
@@ -643,6 +579,18 @@ public fn Graph.visit_bodies(
   for lambda in self.lambdas {
     visit(lambda.body)
   }
+}
+
+public fn GraphBody.list_task_regions(self) -> List[RegionId] {
+  var regions: List[RegionId] = []
+  for basic in self.blocks {
+    match basic.terminator {
+      For(head) if !(head.loop.schedule is Sequential) => mut regions.push(copy head.body)
+      Fork(branches, ..) => mut regions.append_items(branches)
+      _ => {}
+    }
+  }
+  own regions
 }
 
 public opaque type RegionTree(
@@ -942,11 +890,7 @@ fn Choice[Subject, Key: Hash].renumber(mut self, renumbered: List[Option[UInt64]
   }
 }
 
-fn renumber_terminator(
-  renumbered: List[Option[UInt64]],
-  terminator: mut Terminator,
-  split_headers: Map[UInt64, UInt64],
-)
+fn renumber_terminator(renumbered: List[Option[UInt64]], terminator: mut Terminator)
   uses Panic
 {
   match mut terminator {
@@ -954,10 +898,7 @@ fn renumber_terminator(
       header.entry = read_renumbered_target(renumbered, block: header.entry)
     }
     Goto(target) => { target = read_renumbered_target(renumbered, block: target) }
-    IterationEnd(loop_block) => {
-      let header = split_headers.get(loop_block).unwrap_or(loop_block)
-      loop_block = read_renumbered_target(renumbered, block: header)
-    }
+    IterationEnd(loop_block) => { loop_block = read_renumbered_target(renumbered, block: loop_block) }
     Branch(yes, no, ..) => {
       yes = read_renumbered_target(renumbered, block: yes)
       no = read_renumbered_target(renumbered, block: no)
@@ -986,10 +927,7 @@ fn renumber_terminator(
 
 public let entry_block: UInt64 = 0
 
-internal fn canonicalize(
-  blocks: own List[Option[BasicBlock]],
-  split_headers: Map[UInt64, UInt64],
-) -> List[BasicBlock]
+internal fn canonicalize(blocks: own List[Option[BasicBlock]]) -> List[BasicBlock]
   uses Panic
 {
   let count = blocks.length()
@@ -1002,7 +940,7 @@ internal fn canonicalize(
   for block in order {
     var basic = take_closed_block(mut unplaced, block)
     basic.region.entry = read_renumbered_target(renumbered, block: basic.region.entry)
-    renumber_terminator(renumbered, mut basic.terminator, split_headers)
+    renumber_terminator(renumbered, mut basic.terminator)
     mut canonical.push(own basic)
   }
   canonical
@@ -1072,7 +1010,7 @@ public fn GraphBody.delegations(self) -> Delegations {
 
 fn Delegations.record(mut self, locals: List[LocalInfo], instruction: Basic) {
   match instruction {
-    Bind(local, source, mode: Mut, ..) if local < locals.length() && !locals[local].has_several_bindings =>
+    Bind(local, source, mode: Mut, ..) if local < locals.length() && !(locals[local].holding is Pointer) =>
       mut self.targets.insert(local, Delegation.Binding(copy source))
     Assign(target, value, is_initialization: true) if target.root is Local(local)
       && local < locals.length() && (locals[local].local_type is Mut(_)) => {
@@ -1174,11 +1112,13 @@ public type LocalKind =
   | Temporary
   | Alias(target: Place)
 
+public type Holding = Value | Place | Pointer | Viewed
+
 public type LocalInfo(
   kind: LocalKind,
   local_type: types.Type,
   origin: core.Origin,
-  has_several_bindings: Bool,
+  holding: Holding,
 )
 
 public fn GraphBody.access_mode(self, local: UInt64) -> language.Mode
@@ -1543,7 +1483,7 @@ fn PlaceWrites.note_basic(
   mut self.bindings.record(locals, basic)
   match basic {
     Bind(local, source, mode, ..) => if mode is Mut {
-      if local < locals.length() && locals[local].has_several_bindings {
+      if local < locals.length() && locals[local].holding is Pointer {
         mut self.changes.push(Changed(origin, place: copy source, is_elements: false))
       }
     }
@@ -1717,6 +1657,7 @@ public type UncheckedBody(definition: identity.DefinitionId)
 
 public fn MirTable.into_checked(
   own self,
+  program: core.Program,
   definitions: List[identity.DefinitionId],
   ownership: own Map[identity.DefinitionId, GraphOwnership],
   instances: own Map[specialization.Instance, CheckedExpansion],
@@ -1730,15 +1671,8 @@ public fn MirTable.into_checked(
     let Some(Body(code)) = mut parts.take(definition) else { return Err(UncheckedBody(definition)) }
     if code.reflects { return Err(UncheckedBody(definition)) }
     let Some(written) = own code.graph else { return Err(UncheckedBody(definition)) }
-    var entry = match mut recorded.take(definition) {
-      Some(facts) => own facts
-      None => return Err(UncheckedBody(definition))
-    }
-    var graph = own written
-    mut entry.stop_with(graph)
-    pushed_templates.rewrite(mut graph, mut entry)
-    let Some(checked) = own graph.with_ownership(own entry) else { return Err(UncheckedBody(definition)) }
-    mut bodies.insert(definition, own checked)
+    let Some(facts) = mut recorded.take(definition) else { return Err(UncheckedBody(definition)) }
+    mut bodies.insert(definition, elaboration.elaborate(program, own written, own facts))
   }
   Ok(CheckedTable(own bodies, own instances))
 }
@@ -1783,7 +1717,7 @@ fn stores_borrow(value: Rvalue) -> Bool {
   }
 }
 
-internal fn stores_borrowed_part(blocks: List[BasicBlock]) -> Bool {
+fn stores_borrowed_part(blocks: List[BasicBlock]) -> Bool {
   blocks.any(fn(block) {
     block.statements.any(fn(statement) { statement.kind is Basic(Assign(value, ..)) && stores_borrow(value) })
   })
@@ -1856,109 +1790,6 @@ internal fn allocate_block(blocks: mut List[Option[BasicBlock]]) -> UInt64
   let index = blocks.length()
   mut blocks.push(None)
   index
-}
-
-internal type BlockRewrite(
-  blocks: List[Option[BasicBlock]],
-  split_headers: Map[UInt64, UInt64],
-  region: RegionId,
-  current: OpenBlock,
-)
-
-internal fn BlockRewrite.create(body: GraphBody) -> BlockRewrite {
-  BlockRewrite(
-    blocks: List.filled(None, count: body.blocks.length()),
-    split_headers: [:],
-    region: RegionId(entry: entry_block),
-    current: OpenBlock.empty(entry_block),
-  )
-}
-
-internal fn BlockRewrite.start(mut self, block: UInt64, basic: BasicBlock)
-  cost time O(1)
-{
-  self.region = basic.region
-  self.current = OpenBlock.empty(block)
-}
-
-internal fn BlockRewrite.continuation(mut self) -> UInt64 {
-  allocate_block(mut self.blocks)
-}
-
-internal fn BlockRewrite.branch(mut self, condition: own Operand, origin: core.Origin) -> UInt64
-  uses Panic
-{
-  let yes = allocate_block(mut self.blocks)
-  let no = allocate_block(mut self.blocks)
-  own self.current.close(
-    mut self.blocks,
-    self.region,
-    Terminator.Branch(condition: own condition, yes: yes, no: no),
-    origin,
-  )
-  self.current = OpenBlock.empty(yes)
-  no
-}
-
-internal type VariantBlocks(cases: List[UInt64], rest: UInt64)
-
-internal fn BlockRewrite.switch(
-  mut self, place: Place, variants: List[types.VariantIndex], origin: core.Origin,
-) -> VariantBlocks
-  requires !variants.is_empty()
-  ensures result.cases.length() == variants.length()
-  uses Panic
-{
-  let first = allocate_block(mut self.blocks)
-  var cases: Map[types.VariantIndex, UInt64] = [variants[0]: first]
-  var blocks = [first]
-  for variant in variants[1..]
-    invariant blocks.length() == visited.length() + 1
-    invariant cases.length() > 0
-  {
-    let block = allocate_block(mut self.blocks)
-    mut cases.insert(variant, block)
-    mut blocks.push(block)
-  }
-  let rest = allocate_block(mut self.blocks)
-  own self.current.close(
-    mut self.blocks,
-    self.region,
-    Terminator.Switch(choice: Choice(subject: copy place, own cases, rest: Some(rest))),
-    origin,
-  )
-  self.current = OpenBlock.empty(blocks[0])
-  VariantBlocks(cases: own blocks, rest)
-}
-
-internal fn BlockRewrite.jump(mut self, target: UInt64, resume: UInt64, origin: core.Origin)
-  uses Panic
-{
-  own self.current.close(mut self.blocks, self.region, Terminator.Goto(target: target), origin)
-  self.current = OpenBlock.empty(resume)
-}
-
-internal fn BlockRewrite.finish(mut self, block: UInt64, basic: BasicBlock)
-  uses Panic
-{
-  if self.current.index != block && basic.terminator is For(_) {
-    mut self.split_headers.insert(block, self.current.index)
-  }
-  own self.current.close(mut self.blocks, self.region, copy basic.terminator, basic.terminator_origin)
-  self.current = OpenBlock.empty(block)
-}
-
-internal fn BlockRewrite.into_body(own self, body: GraphBody, locals: own List[LocalInfo]) -> GraphBody
-  uses Panic
-{
-  if locals.length() < body.locals.length() {
-    Panic.crash("compiler bug in MIR: block rewriting removed locals")
-  }
-  GraphBody.from_fields(
-    parameters: copy body.parameters,
-    locals: own locals,
-    blocks: canonicalize(own self.blocks, self.split_headers),
-  ).unwrap_or_else(fn(message) { Panic.crash("compiler bug in MIR: ${message}") })
 }
 
 type ConstantRead(step: UInt64, constant: identity.DefinitionId, origin: core.Origin)
@@ -2101,59 +1932,4 @@ internal fn BlockSuccessors.reversed(self) -> BlockSuccessors
     }
   }
   BlockSuccessors(edges: own incoming)
-}
-
-fn BodyDrops.stop_with(mut self, body: GraphBody) {
-  mut self.points.retain(fn(point) {
-    match body.blocks.get(point.block) {
-      Some((terminator: Todo(Some(_)), statements, ..)) => point.step <= statements.length()
-      _ => true
-    }
-  })
-}
-
-fn GraphOwnership.stop_with(mut self, graph: Graph) {
-  mut self.root.drops.stop_with(graph.root)
-  for index in 0..self.lambdas.length() {
-    if graph.lambdas.get(index) is Some(lambda) && mut self.lambdas.get_mut(index) is Some(ownership) {
-      mut ownership.drops.stop_with(lambda.body)
-    }
-  }
-}
-
-fn DropAction.collect_types(self, dropped: mut Set[types.Type])
-  decreases self
-{
-  match self {
-    Whole(value_type, ..) => mut dropped.insert(copy value_type)
-    Conditional(actions, ..) => for action in actions {
-      action.collect_types(mut dropped)
-    }
-    Sum(value_type, variants, ..) => {
-      mut dropped.insert(copy value_type)
-      for variant in variants {
-        for action in variant.actions {
-          action.collect_types(mut dropped)
-        }
-      }
-    }
-    VariantStorage(value_type, ..) => mut dropped.insert(copy value_type)
-  }
-}
-
-fn BodyDrops.collect_types(self, dropped: mut Set[types.Type]) {
-  for point in self.points {
-    for action in point.actions {
-      action.collect_types(mut dropped)
-    }
-  }
-}
-
-public fn GraphOwnership.list_dropped_types(self) -> List[types.Type] {
-  var dropped: Set[types.Type] = []
-  self.root.drops.collect_types(mut dropped)
-  for lambda in self.lambdas {
-    lambda.drops.collect_types(mut dropped)
-  }
-  dropped.map(fn(value_type) { copy value_type })
 }
