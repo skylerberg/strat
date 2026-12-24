@@ -10,6 +10,7 @@ use prover.solver.native.budget
 use prover.solver.native.calculus
 use prover.solver.native.countermodel
 use prover.solver.native.elimination
+use prover.solver.native.equality
 use prover.solver.native.floats
 use prover.solver.native.formula
 use prover.solver.native.identities
@@ -25,13 +26,12 @@ use prover.solver.native.rounding
 use prover.solver.native.satisfiability
 use prover.solver.native.schedule
 use prover.solver.native.simplex
-use prover.solver.native.support
 use prover.solver.native.translation
+use prover.solver.native.universe
 use prover.solver.native.world
 use standard.math
 use standard.ordering
 
-let algebra_steps_per_work: UInt64 = 5
 let variable_work: UInt64 = 5
 let maximum_residue: Int64 = 16
 
@@ -50,11 +50,6 @@ type Search(
   world: world.World,
   datatypes: laws.Datatypes,
   defined: Set[satisfiability.Literal],
-  entered: List[logic.Term],
-  visited: Set[logic.Term],
-  depths: Map[logic.Term, UInt64],
-  distances: support.Distances,
-  integers: List[logic.Term],
   products: multiplication.Multiplication,
   bits: bits.Bits,
   accepted: Map[(List[satisfiability.Literal], logic.Term), List[UInt64]],
@@ -62,8 +57,7 @@ type Search(
   expected: List[logic.Term],
   quantifiers: quantifiers.Quantifiers,
   scopes: List[Scope],
-  linked_changes: UInt64,
-  scanned_merges: UInt64,
+  equality: equality.Equality,
   schedule: schedule.Schedule,
   processed: UInt64,
   true_members: UInt64,
@@ -254,10 +248,10 @@ fn Search.synchronize(mut self)
     self.false_members = scope.false_members
     mut self.quantifiers.active.truncate(scope.active)
     mut self.scopes.truncate(level)
-    self.linked_changes = scope.linked_changes
-    self.scanned_merges = 0
-    for index in scope.entered..self.entered.length() {
-      mut self.register(self.entered[index])
+    self.equality.linked_changes = scope.linked_changes
+    self.equality.linked_merges = 0
+    for index in scope.entered..self.world.universe.terms.length() {
+      mut self.register(self.world.universe.terms[index])
     }
   }
 }
@@ -280,8 +274,8 @@ fn Search.decide(mut self, literal: satisfiability.Literal)
   mut self.scopes.push(Scope(
     class_changes: self.world.assignment.classes.change_count(),
     bound_changes: self.world.assignment.linear.tableau.change_count(),
-    linked_changes: self.linked_changes,
-    entered: self.entered.length(),
+    linked_changes: self.equality.linked_changes,
+    entered: self.world.universe.terms.length(),
     processed: self.processed,
     active: self.quantifiers.active.length(),
     true_members: self.true_members,
@@ -303,30 +297,16 @@ fn Search.expect(mut self, laws: List[logic.Term]) {
   mut self.expected.append_items(laws)
 }
 
-fn Search.measure_depth(self, term: logic.Term, rule: calculus.Rule) -> UInt64
-  uses Panic
-{
-  if rule.depth() is Some(depth) {
-    return depth
-  }
-  if self.world.formulas.read(term) is Symbol(symbol) {
-    return self.distances.of(symbol)
-  }
-  let operands = logic.list_operands(self.world.formulas.arena, term)
-  operands.filter_map(fn(operand) { copy self.depths.get(operand) }).minimum().unwrap_or(support.unsupported)
-}
-
 fn Search.enter(mut self, term: logic.Term, rule: calculus.Rule)
   uses Panic, RunForever
 {
-  if !mut self.visited.insert_new(term) || self.world.formulas.arena.has_quantifier(term) {
+  if !mut self.world.universe.visit(term) || self.world.formulas.arena.has_quantifier(term) {
     return
   }
   for operand in logic.list_operands(self.world.formulas.arena, term) {
     mut self.enter(operand, rule)
   }
-  mut self.depths.insert(term, value: self.measure_depth(term, rule))
-  mut self.entered.push(term)
+  mut self.world.universe.include(self.world.formulas, term, rule)
   mut self.register(term)
   mut self.watch(term, rule)
 }
@@ -521,7 +501,7 @@ fn Search.accept_laws(mut self) -> Bool
 fn Search.accept_merges(mut self) -> Bool
   uses Panic, RunForever
 {
-  let inferences = mut self.link_merged()
+  let inferences = mut self.equality.link_merged(mut self.world)
   for inference in inferences { mut self.accept(inference) }
   !inferences.is_empty()
 }
@@ -577,12 +557,11 @@ fn Search.skolemize(mut self, term: logic.Term, literal: satisfiability.Literal)
     Exists(variables, body) => (own variables, body, false)
     _ => return
   }
-  let distance = self.distances.nearest(logic.list_free_constants(self.world.formulas.arena, term)).unwrap_or(0)
   var bindings: List[formula.Binding] = List.with_capacity(variables.length())
   for position, variable in variables.enumerate() {
     let symbol = logic.make_arbitrary_symbol(mut self.world.formulas.arena, term, position)
     mut self.world.formulas.declare(symbol, variable.sort)
-    mut self.distances.by_symbol.insert(symbol, value: distance)
+    mut self.world.universe.include_witness(self.world.formulas, term, symbol)
     mut bindings.push(formula.Binding(
       symbol: variable.symbol,
       value: mut self.world.formulas.arena.symbol_term(symbol),
@@ -616,11 +595,10 @@ fn Search.watch(mut self, term: logic.Term, rule: calculus.Rule)
     _ => {}
   }
   match self.world.formulas.kind_of(term) {
-    Integer => mut self.integers.push(term)
     Boolean => if term != logic.true_term() && term != logic.false_term() {
       for is_positive in [true, false] { let _ = mut self.encode(term, is_positive, rule) }
     }
-    Other => {}
+    Integer | Other => {}
   }
 }
 
@@ -677,200 +655,16 @@ fn Search.imply_members(mut self, value: Bool)
   }
 }
 
-type Containment(construction: logic.Term, argument: logic.Term)
-
-fn Search.find_cycle_from(
-  self,
-  term: logic.Term,
-  path: mut List[Containment],
-  finished: mut Set[logic.Term],
-) -> Option[Set[logic.Term]]
-  uses Panic, RunForever
-{
-  let root = self.world.assignment.classes.root(term)
-  if path.find_index(fn(step) { self.world.assignment.classes.root(step.construction) == root }) is Some(start) {
-    var reasons: Set[logic.Term] = []
-    for index in start..path.length() {
-      let next = if index + 1 < path.length() { path[index + 1].construction } else { path[start].construction }
-      self.world.assignment.classes.explain(self.world.formulas.arena, path[index].argument, next, mut reasons)
-    }
-    return Some(own reasons)
-  }
-  if finished.contains(root) {
-    return None
-  }
-  if self.world.assignment.classes.construction(term) is Some(construction) {
-    for argument in logic.list_operands(self.world.formulas.arena, construction) {
-      mut path.push(Containment(construction, argument))
-      let cycle = self.find_cycle_from(argument, mut path, mut finished)
-      let _ = mut path.pop()
-      if cycle is Some(_) {
-        return own cycle
-      }
-    }
-  }
-  mut finished.insert(root)
-  None
-}
-
-type Operation =
-  | Application(symbol: logic.Symbol)
-  | Arithmetic(operator: logic.BinaryOperator)
-
-type Candidate(operation: Operation, position: UInt64, value: rational.Rational)
-
-fn Search.list_shared_values(self) -> List[(logic.Term, logic.Term)]
-  uses Panic
-{
-  var representatives: Map[Candidate, logic.Term] = [:]
-  var pairs: List[(logic.Term, logic.Term)] = []
-  for application in self.entered {
-    let operation = match self.world.formulas.read(application) {
-      Apply(symbol, ..) => Operation.Application(symbol)
-      Binary(operator, ..) if operator is Multiply | Div | Mod | TruncatedDivide | TruncatedRemainder =>
-        Operation.Arithmetic(operator)
-      _ => continue
-    }
-    for position, argument in logic.list_operands(self.world.formulas.arena, application).enumerate() {
-      if !(self.world.formulas.kind_of(argument) is Integer) || !self.world.assignment.classes.contains(argument) {
-        continue
-      }
-      let Some(value) = self.world.assignment.linear.evaluate(self.world.formulas, argument) else { continue }
-      let other = mut representatives.get_or_insert(Candidate(operation, position, own value), default: argument)
-      if !self.world.assignment.classes.are_equal(argument, other) {
-        mut pairs.push((other, argument))
-      }
-    }
-  }
-  pairs.distinct()
-}
-
-fn Search.infer_identity(mut self, identity: identities.Identity) -> Option[calculus.Inference]
-  uses Panic, RunForever
-{
-  let is_expressible = identity.polynomial.list_products(mut self.world.formulas).all(fn(product) {
-    self.products.terms.contains(product)
-  })
-  if !identity.is_nonlinear_consequence || !is_expressible {
-    return None
-  }
-  let polynomial = identity.polynomial.to_term(mut self.world.formulas)
-  let conclusion = mut self.world.formulas.equal(polynomial, logic.zero_term())
-  Some(calculus.Inference(premises: copy identity.reasons, conclusion, rule: calculus.Rule.Algebra))
-}
-
-fn Search.infer_algebra(mut self) -> List[calculus.Inference]
-  uses Panic, RunForever
-{
-  let solution = algebra.solve(self.world.formulas, self.world.assignment, self.integers)
-  mut self.world.budget.charge(solution.cost / algebra_steps_per_work)
-  match solution.outcome {
-    Conflict(literals) => [calculus.refute(atoms.negate_all(literals), calculus.Rule.Algebra)]
-    Identities(identities) => {
-      var inferences: List[calculus.Inference] = []
-      for identity in identities {
-        if mut self.infer_identity(identity) is Some(inference) { mut inferences.push(own inference) }
-      }
-      inferences
-    }
-  }
-}
-
-fn Search.link_member(mut self, term: logic.Term) -> Option[calculus.Inference]
-  uses Panic, RunForever
-{
-  if !(self.world.formulas.kind_of(term) is Integer)
-    || !self.world.assignment.classes.contains(term)
-    || !self.world.assignment.linear.values(self.world.formulas, term)
-  {
-    return None
-  }
-  let representative = copy self.world.assignment.classes.members(term).find(fn(member) {
-    self.world.assignment.linear.values(self.world.formulas, member)
-  })?
-  if representative == term {
-    return None
-  }
-  let conclusion = mut self.world.formulas.equal(term, representative)
-  if conclusion == logic.true_term() || self.world.assignment.is_asserted(self.world.formulas, conclusion) {
-    return None
-  }
-  let premises = self.world.assignment.explain_equality(self.world.formulas, term, representative)
-  Some(calculus.Inference(own premises, conclusion, rule: calculus.Rule.Congruence))
-}
-
-fn Search.link_members(mut self, terms: List[logic.Term]) -> List[calculus.Inference]
-  uses Panic, RunForever
-{
-  mut self.world.budget.charge(terms.length())
-  var inferences: List[calculus.Inference] = []
-  for term in terms {
-    if mut self.link_member(term) is Some(inference) { mut inferences.push(own inference) }
-  }
-  inferences
-}
-
-fn Search.link_merged(mut self) -> List[calculus.Inference]
-  uses Panic, RunForever
-{
-  let absorbed = self.world.assignment.classes.list_absorbed_since(self.linked_changes)
-  self.linked_changes = self.world.assignment.classes.change_count()
-  mut self.link_members(absorbed)
-}
-
-fn Search.link_integers(mut self) -> List[calculus.Inference]
-  uses Panic, RunForever
-{
-  if self.scanned_merges == self.world.assignment.classes.merges() {
-    return []
-  }
-  self.scanned_merges = self.world.assignment.classes.merges()
-  let integers = copy self.integers
-  mut self.link_members(integers)
-}
-
-fn Search.refute_cycle(self) -> List[calculus.Inference]
-  uses Panic, RunForever
-{
-  var finished: Set[logic.Term] = []
-  for term in self.entered {
-    if self.world.formulas.arena.constructor_of(term) is Some(_) && self.world.assignment.classes.contains(term) {
-      var path: List[Containment] = []
-      if self.find_cycle_from(term, mut path, mut finished) is Some(reasons) {
-        let premises = self.world.assignment.atoms.list_literals(self.world.formulas.arena, reasons)
-        return [calculus.refute(premises, calculus.Rule.Congruence)]
-      }
-    }
-  }
-  []
-}
-
-fn Search.expand_values(mut self) -> List[calculus.Inference]
-  uses Panic
-{
-  var theorems: List[logic.Term] = []
-  for term in copy self.entered {
-    if self.world.assignment.classes.contains(term) && self.world.assignment.classes.construction(term) is None {
-      mut theorems.append(laws.laws_of_value(mut self.world.formulas, self.datatypes, term))
-    }
-  }
-  calculus.derive(theorems, calculus.Rule.Law)
-}
-
 fn Search.expand_bits(mut self) -> List[calculus.Inference]
   uses Panic, RunForever
 {
-  calculus.derive(mut self.bits.expand(mut self.world.formulas, self.entered), calculus.Rule.Law)
+  calculus.derive(mut self.bits.expand(mut self.world.formulas, self.world.universe.terms), calculus.Rule.Law)
 }
 
 fn Search.arrange_equality(mut self) -> Option[calculus.Step]
   uses Panic, RunForever
 {
-  for (left, right) in self.list_shared_values() {
-    let equation = logic.equal(mut self.world.formulas.arena, left, right)
-    if equation == logic.true_term() || equation == logic.false_term() {
-      continue
-    }
+  for equation in equality.arrange(mut self.world) {
     let literal = mut self.encode(equation, is_positive: true, calculus.Rule.Congruence)
     if self.world.assignment.sat.value(literal) is None {
       return Some(calculus.Step.Decide(literal))
@@ -912,16 +706,16 @@ fn Search.reconcile(mut self) -> Option[calculus.Step]
   if mut self.admit(mut self.products.propagate(mut self.world)) is Some(step) {
     return Some(own step)
   }
-  if mut self.admit(self.refute_cycle()) is Some(step) {
+  if mut self.admit(equality.refute_cycle(self.world)) is Some(step) {
     return Some(own step)
   }
-  if mut self.admit(mut self.link_integers()) is Some(step) {
+  if mut self.admit(mut self.equality.link_all(mut self.world)) is Some(step) {
     return Some(own step)
   }
   if mut self.arrange_equality() is Some(step) {
     return Some(own step)
   }
-  mut self.admit(mut self.expand_values())
+  mut self.admit(equality.expand_values(mut self.world, self.datatypes))
 }
 
 fn Search.refute_products(mut self) -> Option[calculus.Step]
@@ -951,8 +745,8 @@ fn Search.pursue(mut self, strategy: schedule.Strategy) -> Option[calculus.Step]
     Cut => mut self.admit(integers.cut(mut self.world, integers.Approach.Vertex))
     Tighten => mut self.admit(integers.cut(mut self.world, integers.Approach.Residue))
     Branch => mut self.split_integer()
-    Instantiate => mut self.admit(mut self.quantifiers.instantiate_outward(mut self.world, self.depths))
-    Algebra => mut self.admit(mut self.infer_algebra())
+    Instantiate => mut self.admit(mut self.quantifiers.instantiate_outward(mut self.world))
+    Algebra => mut self.admit(algebra.refute(mut self.world, self.products.terms))
     Products => mut self.refute_products()
   }
 }
@@ -980,7 +774,6 @@ fn Search.infer_from_facts(mut self) -> Option[calculus.Step]
   }
   mut self.admit(mut self.quantifiers.instantiate(
     mut self.world,
-    self.depths,
     depth_limit: 1,
     quantifiers.Selection.Any,
   ))
@@ -1010,7 +803,7 @@ fn Search.next_step(mut self) -> calculus.Step
   if mut self.admit(mut self.expand_bits()) is Some(step) {
     return own step
   }
-  if mut self.admit(mut self.quantifiers.instantiate_satisfied(mut self.world, self.depths)) is Some(step) {
+  if mut self.admit(mut self.quantifiers.instantiate_satisfied(mut self.world)) is Some(step) {
     return own step
   }
   calculus.Step.Conclude(calculus.Verdict.Saturated)
@@ -1032,21 +825,17 @@ fn Search.run(mut self) -> calculus.Verdict
 fn create_search(
   translated: own translation.TranslatedQuery,
   allowance: own budget.Budget,
-  distances: own support.Distances,
+  universe: own universe.Universe,
 ) -> Search {
   Search(
     world: world.World(
       formulas: own translated.formulas,
+      own universe,
       assignment: assignment.Assignment.create(),
       budget: own allowance,
     ),
     datatypes: laws.Datatypes(by_sort: own translated.datatypes),
     defined: [],
-    entered: [],
-    visited: [],
-    depths: [:],
-    own distances,
-    integers: [],
     products: multiplication.Multiplication.create(),
     bits: bits.Bits.create(),
     accepted: [:],
@@ -1054,8 +843,7 @@ fn create_search(
     expected: [],
     quantifiers: quantifiers.Quantifiers.create(own translated.functions),
     scopes: [],
-    linked_changes: 0,
-    scanned_merges: 0,
+    equality: equality.Equality.create(),
     schedule: schedule.Schedule.create(),
     processed: 0,
     true_members: 0,
@@ -1077,7 +865,7 @@ fn is_falsified(
     datatypes: search.datatypes.by_sort,
     assignment: search.world.assignment,
   )
-  let Some(partial) = candidate.build_model(search.entered) else { return false }
+  let Some(partial) = candidate.build_model(search.world.universe.terms) else { return false }
   let completed = countermodel.complete_definitions(search.world.formulas.arena, own partial, definitions)
   match countermodel.restore(arena, query, symbols, completed) {
     Some(restored) => model.check_model(arena, query, restored)
@@ -1091,10 +879,10 @@ public fn solve(arena: logic.Arena, request: solver.Request) -> Result[solver.An
   var translated = translation.translate_query(arena, request.query)
   let stated = translated.assertions
   let position = stated.length() - 1
-  let distances = support.measure_distances(translated.formulas.arena, stated[..position], goal: stated[position])
+  let universe = universe.Universe.around(translated.formulas.arena, facts: stated[..position], goal: stated[position])
   let eliminated = elimination.eliminate_definitions(mut translated.formulas, copy translated.assertions)
   let symbols = copy translated.symbols
-  var search = create_search(own translated, budget.Budget.of(request), own distances)
+  var search = create_search(own translated, budget.Budget.of(request), own universe)
   mut search.enter(logic.true_term(), calculus.Rule.Law)
   mut search.enter(logic.false_term(), calculus.Rule.Law)
   for offset in 0..eliminated.assertions.length() {
