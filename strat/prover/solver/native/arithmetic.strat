@@ -1,0 +1,357 @@
+use prover.logic
+use prover.solver.native.algebra
+use prover.solver.native.budget
+use prover.solver.native.formula
+use prover.solver.native.identities
+use prover.solver.native.inequality
+use prover.solver.native.products
+use prover.solver.native.rational
+use prover.solver.native.relaxation
+use prover.solver.native.satisfiability
+use prover.solver.native.simplex
+use prover.solver.native.world
+use standard.math
+
+type Known(
+  inequalities: List[inequality.Inequality],
+  equations: List[inequality.Equation],
+  disequalities: List[inequality.Equation],
+)
+
+fn read_literal(known: mut Known, world: world.World, formulas: formula.Formulas, literal: satisfiability.Literal)
+  uses Panic
+{
+  match formulas.read(world.assignment.atoms.term_of(literal)) {
+    Binary(operator: LessEqual, left, right) => {
+      let nonpositive = if literal.is_positive() {
+        identities.polynomial_of(formulas, left, right)
+      } else {
+        identities.polynomial_of(formulas, right, left).plus_one()
+      }
+      mut known.inequalities.push(inequality.Inequality.given(nonpositive, [literal]))
+    }
+    Binary(operator: Equal, left, right) if !literal.is_positive() && formulas.kind_of(left) is Integer =>
+      mut known.disequalities.push(
+        inequality.Equation(zero: identities.polynomial_of(formulas, left, right), premises: [literal]),
+      )
+    _ => {}
+  }
+}
+
+fn list_met_bounds(inequalities: List[inequality.Inequality]) -> List[inequality.Equation]
+  uses Panic
+{
+  var by_polynomial: Map[identities.Polynomial, inequality.Inequality] = [:]
+  var met: List[inequality.Equation] = []
+  for bound in inequalities {
+    if by_polynomial.get(bound.nonpositive.negate()) is Some(opposite) {
+      let premises = inequality.join_premises(bound.premises, opposite.premises)
+      mut met.push(inequality.Equation(zero: copy bound.nonpositive, own premises))
+    }
+    mut by_polynomial.insert(copy bound.nonpositive, value: copy bound)
+  }
+  met
+}
+
+fn Known.is_nonlinear(self) -> Bool {
+  self.inequalities.any(fn(bound) { bound.nonpositive.is_nonlinear() })
+    || self.disequalities.any(fn(disequality) { disequality.zero.is_nonlinear() })
+}
+
+fn read_known(world: world.World, formulas: formula.Formulas) -> Known
+  uses Panic, RunForever
+{
+  var known = Known(inequalities: [], equations: [], disequalities: [])
+  for literal in world.assignment.sat.trail { read_literal(mut known, world, formulas, literal) }
+  if known.is_nonlinear() {
+    var polynomials = known.inequalities.map(fn(bound) { copy bound.nonpositive })
+    mut polynomials.append(known.disequalities.map(fn(disequality) { copy disequality.zero }))
+    known.equations = algebra.collect_identities(world, formulas, polynomials).map(fn(identity) {
+      inequality.Equation(zero: copy identity.polynomial, premises: copy identity.reasons)
+    })
+    mut known.equations.append(list_met_bounds(known.inequalities))
+  }
+  known
+}
+
+fn Known.substitute_definitions(self, budget: mut budget.Budget) -> Known
+  uses Panic
+{
+  let system = identities.solve(self.equations.map(fn(equation) {
+    identities.Identity(
+      polynomial: copy equation.zero,
+      reasons: copy equation.premises,
+      is_nonlinear_consequence: false,
+    )
+  }))
+  mut budget.charge(system.cost)
+  var substituted = Known(inequalities: [], equations: [], disequalities: [])
+  for bound in self.inequalities {
+    let expansion = system.expand(bound.nonpositive)
+    mut budget.charge(expansion.cost)
+    let premises = inequality.join_premises(bound.premises, expansion.reasons)
+    mut substituted.inequalities.push(inequality.Inequality.given(expansion.polynomial, premises))
+  }
+  for disequality in self.disequalities {
+    let expansion = system.expand(disequality.zero)
+    mut budget.charge(expansion.cost)
+    let premises = inequality.join_premises(disequality.premises, expansion.reasons)
+    mut substituted.disequalities.push(inequality.Equation(zero: copy expansion.polynomial, own premises))
+  }
+  for identity in system.remaining {
+    mut substituted.equations.push(
+      inequality.Equation(zero: copy identity.polynomial, premises: copy identity.reasons),
+    )
+  }
+  substituted
+}
+
+fn list_multipliers(valuation: inequality.Valuation) -> List[List[logic.Term]]
+  uses Panic
+{
+  valuation.list_inconsistent().flat_map(fn(monomial) {
+    var divisors: List[List[logic.Term]] = []
+    for divisor in identities.list_divisors(monomial) { mut divisors.push(copy divisor) }
+    divisors
+  }).distinct()
+}
+
+fn divide(valuation: inequality.Valuation, multiplier: List[logic.Term], bound: inequality.Inequality) -> inequality.Valuation
+  uses Panic
+{
+  var quotients: Map[List[logic.Term], rational.Rational] = [:]
+  let Some(distance) = valuation.evaluate(bound.nonpositive) else { return inequality.Valuation(own quotients) }
+  if distance.sign() == 0 {
+    return inequality.Valuation(own quotients)
+  }
+  for monomial, _ in valuation.values {
+    if identities.divide_monomial(monomial, multiplier) is Some(cofactor)
+      && valuation.values.contains(cofactor)
+      && valuation.evaluate(bound.nonpositive.multiply(identities.Polynomial.of_monomial(cofactor))) is Some(product)
+    {
+      mut quotients.insert(copy cofactor, value: product.divide(distance))
+    }
+  }
+  inequality.Valuation(own quotients)
+}
+
+fn list_bounds(known: relaxation.Relaxation, monomial: List[logic.Term]) -> List[inequality.Inequality]
+  uses Panic
+{
+  var bounds: List[inequality.Inequality] = []
+  if known.find_sign(monomial) is Some(sign) {
+    mut bounds.push(copy sign)
+  }
+  for side in simplex.sides {
+    if known.find_bound(monomial, side) is Some(tightest) && tightest.is_given()
+      && bounds.all(fn(bound) { bound.nonpositive != tightest.nonpositive })
+    {
+      mut bounds.push(copy tightest)
+    }
+  }
+  bounds
+}
+
+fn multiply_violated(
+  known: relaxation.Relaxation,
+  valuation: inequality.Valuation,
+  budget: mut budget.Budget,
+) -> List[inequality.Inequality]
+  uses Panic, RunForever
+{
+  var products: List[inequality.Inequality] = []
+  for multiplier in list_multipliers(valuation) {
+    for bound in list_bounds(known, multiplier) {
+      let quotients = divide(valuation, multiplier, bound)
+      if quotients.agrees_with(valuation) || budget.is_exhausted() {
+        continue
+      }
+      if known.find_violated(quotients, multiplier, mut budget) is Some(violated) {
+        mut products.push(violated.multiply(bound, multiplier))
+      }
+    }
+  }
+  products
+}
+
+fn multiply_bounds(
+  known: relaxation.Relaxation,
+  valuation: inequality.Valuation,
+  budget: mut budget.Budget,
+) -> List[inequality.Inequality]
+  uses Panic, RunForever
+{
+  var products: List[inequality.Inequality] = []
+  for monomial in valuation.list_inconsistent() {
+    for multiplier in identities.list_divisors(monomial) {
+      let Some(cofactor) = identities.divide_monomial(monomial, multiplier) else { continue }
+      for first in list_bounds(known, multiplier) {
+        for second in list_bounds(known, cofactor) {
+          mut budget.charge(1)
+          let product = first.multiply(second, multiplier)
+          if valuation.violates(product) {
+            mut products.push(own product)
+          }
+        }
+      }
+    }
+  }
+  products
+}
+
+fn square_difference(valuation: inequality.Valuation, monomial: List[logic.Term]) -> Option[identities.Polynomial]
+  uses Panic, RunForever
+{
+  if monomial.length() != 2 {
+    return None
+  }
+  let (left, right) = (monomial[0], monomial[1])
+  if left == right {
+    return Some(identities.Polynomial.of_monomial(monomial))
+  }
+  let product = valuation.values.get(monomial)?
+  let sign = math.BigInteger.from_integer(if product.sign() < 0 { -1 } else { 1 })
+  let ratio = products.find_negative_square(
+    valuation.values.get([left, left])?,
+    product.multiply(rational.Rational.from_integer(sign)),
+    valuation.values.get([right, right])?,
+  )?
+  let difference = identities.Polynomial.of_terms([
+    identities.Term(monomial: [left], coefficient: copy ratio.numerator),
+    identities.Term(monomial: [right], coefficient: ratio.denominator.multiply(sign).negate()),
+  ])
+  Some(difference.multiply(difference))
+}
+
+fn list_violated_squares(valuation: inequality.Valuation) -> List[inequality.Inequality]
+  uses Panic, RunForever
+{
+  let squares = valuation.list_inconsistent().filter_map(fn(monomial) { square_difference(valuation, monomial) })
+  squares.map(fn(square) { inequality.Inequality.given(square.negate(), []) })
+    .filter(fn(natural) { valuation.violates(natural) })
+}
+
+fn introduce_products(
+  known: relaxation.Relaxation,
+  valuation: inequality.Valuation,
+  budget: mut budget.Budget,
+) -> List[inequality.Inequality]
+  uses Panic
+{
+  let degree = valuation.list_inconsistent().map(fn(monomial) { monomial.length() }).maximum().unwrap_or(0)
+  let multipliers = list_multipliers(valuation)
+  var products: List[inequality.Inequality] = []
+  for multiplier in multipliers {
+    for bound in list_bounds(known, multiplier) {
+      for given in known.inequalities {
+        mut budget.charge(1)
+        let is_related = given.nonpositive.list_terms().any(fn(term) { multipliers.contains(term.monomial) })
+        if given.is_given() && is_related && given.nonpositive.degree() + multiplier.length() <= degree
+          && !budget.is_exhausted()
+        {
+          mut products.push(given.multiply(bound, multiplier))
+        }
+      }
+    }
+  }
+  products
+}
+
+internal type Split(monomial: List[logic.Term], limit: math.BigInteger)
+
+internal type Outcome =
+  | Refuted(premises: List[satisfiability.Literal])
+  | Open(split: Split)
+  | Inconclusive
+
+fn choose_split(known: relaxation.Relaxation, valuation: inequality.Valuation) -> Option[Split]
+  uses Panic
+{
+  let factors = valuation.list_inconsistent().flat_map(fn(monomial) { monomial.map(fn(factor) { [factor] }) }).distinct()
+  let zero = math.BigInteger.zero()
+  let below_zero = math.BigInteger.from_integer(-1)
+  for factor in factors {
+    if !known.settles(factor, zero) && !known.settles(factor, below_zero) {
+      return Some(Split(monomial: copy factor, limit: copy zero))
+    }
+  }
+  for factor in factors {
+    if valuation.values.get(factor) is Some(value) && !known.settles(factor, value.floor()) {
+      return Some(Split(monomial: copy factor, limit: value.floor()))
+    }
+  }
+  None
+}
+
+internal fn Split.state(self, formulas: mut formula.Formulas) -> logic.Term
+  uses Panic
+{
+  let term = identities.Polynomial.of_monomial(self.monomial).to_term(mut formulas)
+  mut formulas.at_most(term, mut formulas.arena.integer(copy self.limit))
+}
+
+fn derive(
+  known: relaxation.Relaxation,
+  valuation: inequality.Valuation,
+  budget: mut budget.Budget,
+) -> List[inequality.Inequality]
+  uses Panic, RunForever
+{
+  let multiplied = multiply_violated(known, valuation, mut budget)
+  if !multiplied.is_empty() {
+    return multiplied
+  }
+  let bounded = multiply_bounds(known, valuation, mut budget)
+  if bounded.is_empty() { list_violated_squares(valuation) } else { bounded }
+}
+
+internal type Scope = MentionedProducts | AllProducts
+
+fn saturate(given: List[inequality.Inequality], budget: mut budget.Budget, scope: Scope) -> Outcome
+  uses Panic, RunForever
+{
+  var known = relaxation.Relaxation.create()
+  var added = copy given
+  var may_introduce = scope is AllProducts
+  while !budget.is_exhausted() {
+    let valuation = match mut known.solve(added, mut budget) {
+      Refuted(premises) => return Outcome.Refuted(own premises)
+      Abandoned => return Outcome.Inconclusive
+      Satisfied(valuation) => own valuation
+    }
+    added = derive(known, valuation, mut budget)
+    if added.is_empty() && may_introduce {
+      may_introduce = false
+      added = introduce_products(known, valuation, mut budget)
+    }
+    if added.is_empty() {
+      return match choose_split(known, valuation) {
+        Some(split) => Outcome.Open(copy split)
+        None => Outcome.Inconclusive
+      }
+    }
+  }
+  Outcome.Inconclusive
+}
+
+internal fn examine(
+  world: world.World,
+  formulas: formula.Formulas,
+  budget: mut budget.Budget,
+  scope: Scope,
+) -> Outcome
+  uses Panic, RunForever
+{
+  let stated = read_known(world, formulas)
+  mut budget.charge(stated.inequalities.length())
+  if !stated.is_nonlinear() {
+    return Outcome.Inconclusive
+  }
+  let known = stated.substitute_definitions(mut budget)
+  if known.disequalities.find(fn(disequality) { disequality.zero.is_zero() }) is Some(contradiction) {
+    return Outcome.Refuted(premises: copy contradiction.premises)
+  }
+  var given = copy known.inequalities
+  mut given.append(known.equations.flat_map(fn(equation) { equation.as_inequalities() }))
+  saturate(given, mut budget, scope)
+}
