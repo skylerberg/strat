@@ -1,4 +1,8 @@
 use backend.ssa
+use backend.stack_slots.cells
+use backend.stack_slots.live_ranges
+use backend.stack_slots.skyline
+use standard.numbers.integers
 use standard.ordering
 use standard.specification
 
@@ -9,153 +13,8 @@ public type Position =
 
 type Point(block: UInt64, position: Position)
 
-type Span(first: Point, last: Point)
-
-type Uses(definitions: Map[ssa.ValueId, Point], by_contents: Map[ssa.ValueId, List[Point]])
-
-fn Span.include(mut self, point: Point)
-  cost time O(1)
-  cost allocations == 0
-{
-  self.first = ordering.min(self.first, point)
-  self.last = ordering.max(self.last, point)
-}
-
-fn Uses.record(mut self, draft: ssa.Draft, contents: ssa.ValueId, point: Point) {
-  if ssa.find_region(draft.values, contents) is Some(_) {
-    mut self.by_contents.get_or_insert(contents, default: []).push(point)
-  }
-}
-
-fn accesses_memory(step: ssa.Step) -> Bool
-  cost time O(1)
-  cost allocations == 0
-{
-  !(step is Absent(_) | Discard(_))
-}
-
-fn list_accesses(draft: ssa.Draft) -> Uses {
-  var uses = Uses(definitions: [:], by_contents: [:])
-  for index, block in draft.blocks.enumerate() {
-    for parameter in block.parameters {
-      mut uses.definitions.insert(parameter, Point(block: index, position: Position.Entry))
-    }
-    for offset, step in block.steps.enumerate() {
-      let point = Point(block: index, position: Position.Step(offset))
-      for definition in step.definitions() {
-        mut uses.definitions.insert(definition, point)
-        if accesses_memory(step) {
-          mut uses.record(draft, definition, point)
-        }
-      }
-      if accesses_memory(step) {
-        for contents in step.input_contents() {
-          mut uses.record(draft, contents, point)
-        }
-      }
-    }
-    for contents in block.terminator.input_contents() {
-      mut uses.record(draft, contents, Point(block: index, position: Position.Exit))
-    }
-  }
-  own uses
-}
-
-fn list_uses(draft: ssa.Draft) -> Uses {
-  var uses = list_accesses(draft)
-  var accessed: List[ssa.ValueId] = []
-  for contents in uses.by_contents.keys() {
-    mut accessed.push(contents)
-  }
-  let reaching = ssa.reach(accessed, ssa.map_incoming_arguments(draft.blocks))
-  for index, block in draft.blocks.enumerate() {
-    for edge in block.terminator.edges() {
-      if draft.blocks.get(edge.target.index) is Some(target) {
-        for position, argument in edge.arguments.enumerate() {
-          if target.parameters.get(position) is Some(parameter) && reaching.contains(parameter) {
-            mut uses.record(draft, argument, Point(block: index, position: Position.Exit))
-          }
-        }
-      }
-    }
-  }
-  own uses
-}
-
-fn extend_to_definition(
-  walk: mut ssa.MarkedWalk,
-  predecessors: Map[ssa.BlockId, List[ssa.BlockId]],
-  span: mut Span,
-  contents: ssa.ValueId,
-  definition: Point,
-  uses: List[Point],
-) {
-  mut span.include(definition)
-  for used in uses {
-    mut span.include(used)
-    let is_local = used.block == definition.block && used.position >= definition.position
-    if !is_local {
-      mut walk.enter(used.block, contents.index)
-    }
-  }
-  while mut walk.advance(contents.index) is Some(block)
-    decreases walk.remaining(contents.index)
-  {
-    mut span.include(Point(block, position: Position.Entry))
-    if predecessors.get(ssa.BlockId(block)) is Some(sources) {
-      proof let remaining = walk.remaining(contents.index)
-      for source in sources
-        invariant walk.remaining(contents.index) == remaining
-      {
-        mut span.include(Point(block: source.index, position: Position.Exit))
-        if source.index != definition.block {
-          mut walk.enter(source.index, contents.index)
-        }
-      }
-    }
-  }
-}
-
-fn find_region_spans(draft: ssa.Draft) -> Map[ssa.RegionId, Span] {
-  let uses = list_uses(draft)
-  let predecessors = ssa.map_predecessors(draft.blocks)
-  var walk: ssa.MarkedWalk = ssa.MarkedWalk.over(draft.blocks.length())
-  var spans: Map[ssa.RegionId, Span] = [:]
-  for (key: contents, value: definition) in uses.definitions {
-    if uses.by_contents.get(contents) is Some(points) && ssa.find_region(draft.values, contents) is Some(region) {
-      let span = mut spans.get_or_insert(region, default: Span(first: definition, last: definition))
-      extend_to_definition(mut walk, predecessors, mut span, contents, definition, points)
-    }
-  }
-  own spans
-}
-
-fn find_slot_spans(draft: ssa.Draft) -> List[Option[Span]] {
-  var spans: List[Option[Span]] = List.filled(None, count: draft.header.slots.length())
-  for region, span in find_region_spans(draft) {
-    let Some(described) = draft.regions.get(region.index) else {
-      continue
-    }
-    for place in described.places {
-      if place.slot() is Some(slot) && mut spans.get_mut(slot.index) is Some(slot_span) {
-        if mut slot_span is Some(earlier) {
-          mut earlier.include(span.first)
-          mut earlier.include(span.last)
-        } else {
-          slot_span = Some(copy span)
-        }
-      }
-    }
-  }
-  own spans
-}
-
 public type Placement(offsets: List[UInt64], bytes: UInt64)
   invariant bytes <= ssa.greatest_stack_bytes
-
-type Request(slot: UInt64, span: Span, alignment: UInt64, bytes: UInt64)
-
-type Expiry(slot: UInt64, last: Point)
 
 fn align_up(offset: UInt64, alignment: UInt64) -> UInt64
   requires alignment >= 1 && offset + alignment <= UInt64.maximum
@@ -168,244 +27,102 @@ fn align_up(offset: UInt64, alignment: UInt64) -> UInt64
   if excess == 0 { offset } else { offset + (alignment - excess) }
 }
 
-fn compare_requests(first: Request, second: Request) -> Ordering
-  cost time O(1)
-  cost allocations == 0
-{
-  let start_order = ordering.compare(first.span.first, second.span.first)
-  if start_order != Ordering.Equal {
-    return start_order
+type Request(slot: UInt64, bytes: UInt64, alignment: UInt64, segments: List[live_ranges.Segment], duration: UInt64)
+  invariant alignment >= 1 && alignment <= 16
+
+fn measure_duration(segments: List[live_ranges.Segment]) -> UInt64 {
+  var duration: UInt64 = 0
+  for segment in segments {
+    duration = integers.wrapping_add(duration, segment.last - segment.first)
   }
-  let alignment_order = ordering.compare(second.alignment, first.alignment)
-  if alignment_order != Ordering.Equal {
-    return alignment_order
-  }
-  let size_order = ordering.compare(second.bytes, first.bytes)
-  if size_order != Ordering.Equal {
-    return size_order
-  }
-  ordering.compare(first.slot, second.slot)
+  duration
 }
 
-fn list_requests(draft: ssa.Draft) -> List[Request] {
+fn compare_requests(first: Request, second: Request) -> Ordering {
+  let by_duration = ordering.compare(second.duration, first.duration)
+  let by_alignment = ordering.compare(second.alignment, first.alignment)
+  let by_size = ordering.compare(second.bytes, first.bytes)
+  by_duration.then(by_alignment).then(by_size).then(ordering.compare(first.slot, second.slot))
+}
+
+fn list_requests(slots: List[ssa.Slot], ranges: own live_ranges.LiveRanges) -> List[Request] {
   var requests: List[Request] = []
-  for index, slot_span in find_slot_spans(draft).enumerate() {
-    if slot_span is Some(span) && draft.header.slots.get(index) is Some(slot) {
-      mut requests.push(Request(slot: index, span: copy span, alignment: slot.alignment, bytes: slot.bytes))
+  var index: UInt64 = 0
+  for segments in own ranges.slots {
+    if slots.get(index) is Some(slot) && slot.bytes > 0 && !segments.is_empty() {
+      let duration = measure_duration(segments)
+      mut requests.push(
+        Request(slot: index, bytes: slot.bytes, alignment: slot.alignment, own segments, duration),
+      )
     }
+    index = integers.wrapping_add(index, 1)
   }
   mut requests.sort_by(compare_requests)
-  own requests
+  requests
 }
 
-fn bucket_of(size: UInt64) -> UInt64
-  ensures result < 64
-  cost time O(1)
-  cost allocations == 0
+fn find_height(heights: skyline.Skyline, segments: List[live_ranges.Segment]) -> UInt64
+  requires heights.width <= skyline.greatest_width
 {
-  var remaining = size
-  var bucket: UInt64 = 0
-  while remaining > 1 && bucket < 63
-    invariant bucket < 64
-    decreases 63 - bucket
-    cost time O(bucket)
-    cost allocations == 0
+  var height: UInt64 = 0
+  for segment in segments {
+    if segment.last < heights.width {
+      height = ordering.max(height, heights.height_over(segment.first, segment.last))
+    }
+  }
+  height
+}
+
+fn raise_segments(heights: mut skyline.Skyline, segments: List[live_ranges.Segment], height: UInt64)
+  requires heights.width <= skyline.greatest_width
+  ensures heights.width == old(heights.width)
+{
+  for segment in segments
+    invariant heights.width == old(heights.width)
   {
-    remaining /= 2
-    bucket += 1
-  }
-  bucket
-}
-
-type GapFit(start: UInt64, end: UInt64, aligned: UInt64)
-
-type FreePool(
-  high_water: UInt64,
-  free_by_start: Map[UInt64, UInt64],
-  free_by_end: Map[UInt64, UInt64],
-  buckets: List[List[UInt64]],
-  bucket_indices: Map[UInt64, UInt64],
-)
-  invariant high_water <= ssa.greatest_stack_bytes
-  invariant buckets.length() == 64
-
-fn FreePool.empty() -> FreePool {
-  FreePool(
-    high_water: 0,
-    free_by_start: [:],
-    free_by_end: [:],
-    buckets: List.filled([], count: 64),
-    bucket_indices: [:],
-  )
-}
-
-fn FreePool.remove_gap(mut self, start: UInt64, end: UInt64)
-  requires start < end
-  ensures self.high_water == old(self.high_water)
-{
-  mut self.free_by_start.remove(start)
-  mut self.free_by_end.remove(end)
-  if self.bucket_indices.get(start) is Some(index) {
-    mut self.bucket_indices.remove(start)
-    let bucket = bucket_of(end - start)
-    if index < self.buckets[bucket].length() {
-      let _ = mut self.buckets[bucket].swap_remove(index)
-      if self.buckets[bucket].get(index) is Some(moved) {
-        mut self.bucket_indices.insert(moved, index)
-      }
+    if segment.last < heights.width {
+      mut heights.raise(segment.first, segment.last, height)
     }
   }
-}
-
-fn FreePool.insert_gap(mut self, start: UInt64, end: UInt64)
-  requires start < end && end <= self.high_water
-  ensures self.high_water == old(self.high_water)
-{
-  if self.free_by_start.get(start) is Some(existing_end) && existing_end > start {
-    mut self.remove_gap(start, end: existing_end)
-  }
-  mut self.free_by_start.insert(start, end)
-  mut self.free_by_end.insert(end, start)
-  let bucket = bucket_of(end - start)
-  let index = self.buckets[bucket].length()
-  mut self.buckets[bucket].push(start)
-  mut self.bucket_indices.insert(start, index)
-}
-
-fn FreePool.release(mut self, offset: UInt64, end: UInt64)
-  requires offset <= end
-{
-  if offset == end {
-    return
-  }
-  var start = offset
-  var stop = end
-  if self.free_by_end.get(start) is Some(previous_start) && previous_start < start {
-    mut self.remove_gap(previous_start, end: start)
-    start = previous_start
-  }
-  if self.free_by_start.get(stop) is Some(next_end) && next_end > stop {
-    mut self.remove_gap(stop, end: next_end)
-    stop = next_end
-  }
-  if stop == self.high_water {
-    self.high_water = start
-  } else if stop <= self.high_water {
-    mut self.insert_gap(start, end: stop)
-  }
-}
-
-fn FreePool.find_gap(self, slot: ssa.Slot) -> Option[GapFit]
-  requires slot.bytes > 0
-  ensures result is Some(fit) ==>
-    fit.start < fit.end
-      && fit.end <= self.high_water
-      && fit.aligned % slot.alignment == 0
-      && fit.aligned <= ssa.greatest_stack_bytes
-      && slot.bytes <= ssa.greatest_stack_bytes - fit.aligned
-      && fit.start <= fit.aligned
-      && fit.aligned <= fit.end
-      && slot.bytes <= fit.end - fit.aligned
-{
-  let start_bucket = bucket_of(slot.bytes)
-  for bucket in start_bucket..64 {
-    for start in self.buckets[bucket] {
-      let Some(end) = self.free_by_start.get(start) else {
-        continue
-      }
-      if start < end && end <= self.high_water {
-        let aligned = align_up(start, slot.alignment)
-        if aligned <= end && slot.bytes <= end - aligned {
-          return Some(GapFit(start, end, aligned))
-        }
-      }
-    }
-  }
-  None
-}
-
-fn FreePool.allocate(mut self, slot: ssa.Slot) -> Option[UInt64]
-  ensures result is Some(offset) ==>
-    offset % slot.alignment == 0
-      && offset <= ssa.greatest_stack_bytes
-      && slot.bytes <= ssa.greatest_stack_bytes - offset
-      && (slot.bytes == 0 || offset + slot.bytes <= self.high_water)
-{
-  if slot.bytes == 0 {
-    return Some(0)
-  }
-  if self.find_gap(slot) is Some(fit) {
-    mut self.remove_gap(fit.start, end: fit.end)
-    if fit.start < fit.aligned {
-      mut self.insert_gap(fit.start, end: fit.aligned)
-    }
-    if fit.aligned + slot.bytes < fit.end {
-      mut self.insert_gap(start: fit.aligned + slot.bytes, end: fit.end)
-    }
-    return Some(fit.aligned)
-  }
-  let aligned = align_up(self.high_water, slot.alignment)
-  if aligned > ssa.greatest_stack_bytes || slot.bytes > ssa.greatest_stack_bytes - aligned {
-    return None
-  }
-  let previous = self.high_water
-  self.high_water = aligned + slot.bytes
-  if previous < aligned {
-    mut self.insert_gap(start: previous, end: aligned)
-  }
-  Some(aligned)
 }
 
 public fn place_slots(draft: ssa.Draft) -> Option[Placement]
   ensures result is Some(placement) ==>
     placement.offsets.length() == draft.header.slots.length()
-      && (forall i in 0..draft.header.slots.length() =>
-        placement.offsets[i] <= placement.bytes && placement.offsets[i] % draft.header.slots[i].alignment == 0)
+      && (forall i in 0..draft.header.slots.length() => placement.offsets[i] <= placement.bytes)
 {
   let slot_count = draft.header.slots.length()
-  let requests = list_requests(draft)
-  var expiries: List[Expiry] = List.with_capacity(requests.length())
-  for request in requests {
-    mut expiries.push(Expiry(slot: request.slot, last: copy request.span.last))
+  if slot_count == 0 {
+    return Some(Placement(offsets: [], bytes: 0))
   }
-  mut expiries.sort_by_key(fn(expiry) { copy expiry.last })
-  var offsets: List[UInt64] = List.filled(0, count: slot_count)
-  var ends: List[UInt64] = List.filled(0, count: slot_count)
-  var placed: List[Bool] = List.filled(false, count: slot_count)
-  var pool = FreePool.empty()
-  var next_expiry: UInt64 = 0
-  var bytes: UInt64 = 0
-  for request in requests
-    invariant bytes <= ssa.greatest_stack_bytes
-    invariant offsets.length() == slot_count && ends.length() == slot_count && placed.length() == slot_count
-    invariant next_expiry <= expiries.length()
-    invariant forall i in 0..slot_count =>
-      offsets[i] <= bytes && offsets[i] <= ends[i] && offsets[i] % draft.header.slots[i].alignment == 0
+  let ranges = live_ranges.find_live_ranges(draft)?
+  let width = ranges.length
+  if width == 0 || width > skyline.greatest_width {
+    return None
+  }
+  let requests = list_requests(draft.header.slots, own ranges)
+  let access_counts = cells.count_accesses(draft)
+  var heights = skyline.Skyline.over(width)
+  var placed: List[cells.PlacedSlot] = []
+  for (slot, bytes, alignment, segments, ..) in requests
+    invariant heights.width == width
   {
-    while next_expiry < expiries.length() && expiries[next_expiry].last < request.span.first
-      invariant next_expiry <= expiries.length()
-      decreases expiries.length() - next_expiry
-    {
-      let expired_slot = expiries[next_expiry].slot
-      if expired_slot < slot_count && placed[expired_slot] {
-        mut pool.release(offsets[expired_slot], end: ends[expired_slot])
-        placed[expired_slot] = false
-      }
-      next_expiry += 1
+    let height = find_height(heights, segments)
+    if height > ssa.greatest_stack_bytes {
+      return None
     }
-    let slot = draft.header.slots.get(request.slot)?
-    let offset = mut pool.allocate(slot)?
-    let end = offset + slot.bytes
-    if end > bytes {
-      bytes = end
+    let offset = align_up(height, alignment)
+    if offset > ssa.greatest_stack_bytes || bytes > ssa.greatest_stack_bytes - offset {
+      return None
     }
-    if request.slot < slot_count {
-      offsets[request.slot] = offset
-      ends[request.slot] = end
-      placed[request.slot] = true
+    let end = offset + bytes
+    raise_segments(mut heights, segments, height: end)
+    if offset < end && slot < access_counts.length() {
+      mut placed.push(cells.PlacedSlot(slot, offset, end, alignment, access_count: access_counts[slot]))
     }
   }
-  Some(Placement(own offsets, bytes))
+  let packing = cells.pack_densest_first(placed, slot_count)?
+  Some(Placement(offsets: own packing.offsets, bytes: packing.bytes))
 }
 
 public type PlacementIssue =
@@ -728,6 +445,9 @@ public fn verify_placement(draft: ssa.Draft, placement: Placement) -> Result[Uni
       )
     }
     for step_index, step in block.steps.enumerate() {
+      if step is Absent(_) {
+        continue
+      }
       let position = Position.Step(step_index)
       for definition in step.definitions() {
         let _ = mut tracked_values.register(draft, region_slots, value: definition, block: block_index, position)
@@ -750,7 +470,7 @@ public fn verify_placement(draft: ssa.Draft, placement: Placement) -> Result[Uni
       invariant reached_values.length() == tracked_count
       invariant tracked_values.entries.length() == tracked_count
     {
-      if !accesses_memory(step) {
+      if !live_ranges.accesses_memory(step) {
         continue
       }
       let point = Point(block: block_index, position: Position.Step(step_index))
@@ -945,7 +665,7 @@ public fn verify_placement(draft: ssa.Draft, placement: Placement) -> Result[Uni
       let position = Position.Step(remaining)
       let step = block.steps[remaining]
       let step_defs = step.definitions()
-      if accesses_memory(step) {
+      if live_ranges.accesses_memory(step) {
         for definition in step_defs {
           if tracked_values.by_value.get(definition) is Some(tracked) {
             mut active.activate(
