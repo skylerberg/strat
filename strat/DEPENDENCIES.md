@@ -5,9 +5,18 @@ definition that consumes an input, the input role and the target definition.
 The database of a workspace holds one version of each package, so the key of a
 definition identifies it.
 
-The `dependencies` table of the [database](database/tables.strat) maps each
-definition to its inputs, and the `dependents` table maps each target and role
-to its consumers. `graph.replace_dependencies` writes both in one transaction.
+The [database](database/tables.strat) stores one edge for each definition and
+each definition that it uses, with the set of `Kind`s of the use:
+
+| Table | Key | Value |
+|---|---|---|
+| `dependencies` | source | each target, with the kinds of its edge |
+| `dependents` | target, source | the kinds of the edge |
+
+Loading reads the targets of a source, and invalidation reads the sources of a
+target. `graph.write_dependencies` writes both tables in one transaction. An
+edge names definitions by `StableKey`. The Core of a definition holds its
+`DefinitionId`.
 
 The write types in [the root of the database](database/root.strat) restrict
 which relations each producer can publish. The binary codec encodes values.
@@ -16,21 +25,24 @@ cannot introduce a dependency.
 
 ## Producers
 
-| Producer | Published relation | Meaning |
-|---|---|---|
-| Resolution | Header bindings | A name in the signature resolves to this target. A generic parameter refers to its owner. |
-| Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. |
-| Declaration checking | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
-| Inference | References | The typed definition and its evidence refer to these declarations. |
-| Inference | Body lookups | A `provide` expression depends on each selected implementation. Monitor checks depend on the capability and its methods. |
-| Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. |
-| Proof analysis | References and non-aborting calls | These direct graph edges support recursion, evaluation, cost and abort analysis. |
-| Proof | Contracts | The proof relies on these specifications. |
-| Proof | Bodies | The proof needs bodies such as constants, recursive peers and method bodies. |
-| Proof | Evaluation roots | A change to a reachable executable body can change an evaluated result. |
-| Proof | Cost roots | A change to a reachable cost input can change the bound. |
-| Proof | Non-aborting roots | A change to reachable run sites can invalidate a non-abortion assumption. |
-| Code generation | Item metadata | A fragment depends on its layouts, instantiations, links, source sites, the types of its owner and the definitions that its expansion read. |
+The last column is the kind of the stored edge, if the database stores one.
+
+| Producer | Published relation | Meaning | Kind |
+|---|---|---|---|
+| Resolution | Header bindings | A name in the signature resolves to this target. A generic parameter refers to its owner. | |
+| Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. | |
+| Declaration checking | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. | `Signature` |
+| Declaration checking | Operations | A capability has this operation. The operation's Core adds the edge to its capability. | `Member` |
+| Inference | References | The typed definition and its evidence refer to these declarations. | `Signature`, `Body` |
+| Inference | Body lookups | A `provide` expression depends on each selected implementation. Monitor checks depend on the capability and its methods. | `Body` |
+| Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. | `Evaluation` |
+| Proof analysis | References and non-aborting calls | These direct graph edges support recursion, evaluation, cost and abort analysis. | `Reference`, `NonAbortingCall` |
+| Proof | Contracts | The proof relies on these specifications. | `ProofContract` |
+| Proof | Bodies | The proof needs bodies such as constants, recursive peers and method bodies. | `ProofBody` |
+| Proof | Evaluation roots | A change to a reachable executable body can change an evaluated result. | `ProofEvaluation` |
+| Proof | Cost roots | A change to a reachable cost input can change the bound. | `ProofCost` |
+| Proof | Non-aborting roots | A change to reachable run sites can invalidate a non-abortion assumption. | `ProofNonAbortion` |
+| Code generation | Item metadata | A fragment depends on its layouts, instantiations, links, source sites, the types of its owner and the definitions that its expansion read. | |
 
 The pipeline computes bindings from resolved targets and source positions.
 The database stores the binding edges. Resolved names, brackets and holes
