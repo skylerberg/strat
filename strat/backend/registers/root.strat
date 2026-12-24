@@ -1656,7 +1656,7 @@ fn PendingTransfers.append_from(mut self, other: PendingTransfers) {
 
 type Edge(source: UInt64, successor: UInt64)
 
-type SlotWrite(bundle: UInt64, cells: StepCells)
+type SlotWrite(bundle: UInt64, cells: StepCells, source_bundle: Option[UInt64])
 
 type EdgeMoves(
   at_start: List[List[Holding]],
@@ -1803,18 +1803,17 @@ fn EdgeMoves.add(
         }
         return Some(Unit)
       }
+      let source = mut values.read_source(value, branch.early, block: edge.source)?
       if destination is InSpillSlot(bundle) {
+        let source_bundle = match source {
+          FromLocation(InSpillSlot(other)) if other != bundle => Some(other)
+          _ => None
+        }
+        mut self.slot_writes.push(SlotWrite(bundle, cells: branch, source_bundle))
         mut self.slot_writes.push(
-          SlotWrite(
-            bundle,
-            cells: StepCells(
-              early: ordering.min(branch.early, target_entry),
-              late: ordering.max(branch.late, target_entry),
-            ),
-          ),
+          SlotWrite(bundle, cells: StepCells(early: target_entry, late: target_entry), source_bundle: None),
         )
       }
-      let source = mut values.read_source(value, branch.early, block: edge.source)?
       append_transfer_at(mut self.before_branch, edge.source, source, destination, class)
     }
   }
@@ -1941,7 +1940,9 @@ fn EdgeMoves.carry_argument(
     arrival = home_of_bundle(slot)
     arrival_slot = Some(slot)
     self.arrival_count = integers.checked_add(self.arrival_count, 1)?
-    mut self.slot_writes.push(SlotWrite(bundle: slot, cells: StepCells(early: target_entry, late: target_entry)))
+    mut self.slot_writes.push(
+      SlotWrite(bundle: slot, cells: StepCells(early: target_entry, late: target_entry), source_bundle: None),
+    )
     append_transfer_at(mut self.at_entry, target, ValueSource.FromLocation(arrival), destination, class)?
   }
   var start = arrival
@@ -1950,7 +1951,9 @@ fn EdgeMoves.carry_argument(
     let kind = classify_argument_edge(problem, numbered, values, entering, edge.source, argument)?
     let source_last = numbered.get(edge.source)?.last
     if arrival_slot is Some(slot) && kind is Exit {
-      mut self.slot_writes.push(SlotWrite(bundle: slot, cells: StepCells(early: source_last, late: source_last)))
+      mut self.slot_writes.push(
+        SlotWrite(bundle: slot, cells: StepCells(early: source_last, late: source_last), source_bundle: None),
+      )
     }
     mut self.add(mut values, kind, edge, target, target_entry, argument, source_last, arrival, class)?
     if kind is SoleEntry {
@@ -4708,7 +4711,14 @@ fn propose_with_rematerialization(
   let sunk = plan_sunk_stores(problem, loop_depths, numbered, live, values, groups)?
   retain_needed_stores(mut groups, values.spilled, sunk.sunk_registers)
   groups = insert_sunk_exit_stores(problem, values.assignment, numbered, own groups, sunk.exit_moves)?
-  let colored = color_slots(values.coalescing.bundles, edges.slot_writes, list_mentioned_slots(groups, operands))?
+  let mentioned = list_mentioned_slots(groups, operands)
+  let slot_affinities = build_slot_affinities(
+    values.coalescing.bundle_of,
+    values.coalescing.unmerged,
+    groups,
+    mentioned,
+  )
+  let colored = color_slots(values.coalescing.bundles, edges.slot_writes, mentioned, slot_affinities)?
   var frame = copy colored.frame
   let transfers = sequence_groups(problem, mut frame, colored.colors, groups)?
   let moves = extract_moves(transfers)
@@ -6282,27 +6292,106 @@ fn list_mentioned_slots(groups: List[MoveGroup], operands: List[List[List[Locati
   slots
 }
 
-type WriteExtent(first: UInt64, last: UInt64)
+type SlotPair(first: UInt64, second: UInt64)
 
-fn aggregate_writes(writes: List[SlotWrite]) -> Map[UInt64, WriteExtent] {
-  var extents: Map[UInt64, WriteExtent] = [:]
-  for write in writes {
-    let extent = match extents.get(write.bundle) {
-      Some(existing) => WriteExtent(
-        first: ordering.min(existing.first, write.cells.early),
-        last: ordering.max(existing.last, write.cells.late),
-      )
-      None => WriteExtent(first: write.cells.early, last: write.cells.late)
-    }
-    mut extents.insert(write.bundle, value: extent)
+type SlotPartner(bundle: UInt64, weight: Float64)
+
+type ConditionalWrite(cells: SlotSpan, source_bundle: UInt64)
+
+fn add_slot_affinity(
+  weights: mut Map[SlotPair, Float64],
+  mentioned: Set[UInt64],
+  first: UInt64,
+  second: UInt64,
+  weight: Float64,
+) {
+  if first == second || !mentioned.contains(first) || !mentioned.contains(second) {
+    return
   }
-  extents
+  let pair = if first < second {
+    SlotPair(first, second)
+  } else {
+    SlotPair(first: second, second: first)
+  }
+  let total = match weights.get(pair) {
+    Some(existing) => existing + weight
+    None => weight
+  }
+  mut weights.insert(pair, value: total)
+}
+
+fn build_slot_affinities(
+  bundle_of: List[UInt64],
+  unmerged: List[Affinity],
+  groups: List[MoveGroup],
+  mentioned: Set[UInt64],
+) -> Map[UInt64, List[SlotPartner]] {
+  var weights: Map[SlotPair, Float64] = [:]
+  for affinity in unmerged {
+    if bundle_of.get(affinity.first.index) is Some(first)
+      && bundle_of.get(affinity.second.index) is Some(second)
+    {
+      add_slot_affinity(mut weights, mentioned, first, second, affinity.weight)
+    }
+  }
+  for group in groups {
+    for move in group.moves {
+      if move.source is InSpillSlot(source) && move.target is InSpillSlot(target) {
+        add_slot_affinity(mut weights, mentioned, first: source, second: target, weight: 1.0)
+      }
+    }
+  }
+  var partners: Map[UInt64, List[SlotPartner]] = [:]
+  for entry in weights {
+    let pair = entry.key
+    let weight = entry.value
+    mut partners.get_or_insert(pair.first, default: []).push(SlotPartner(bundle: pair.second, weight))
+    mut partners.get_or_insert(pair.second, default: []).push(SlotPartner(bundle: pair.first, weight))
+  }
+  var sorted_partners: Map[UInt64, List[SlotPartner]] = [:]
+  for (bundle, list) in own partners {
+    var ordered = own list
+    mut ordered.sort_by_stable(fn(left, right) {
+      let by_weight = ordering.compare(right.weight, left.weight)
+      if by_weight is Equal {
+        ordering.compare(left.bundle, right.bundle)
+      } else {
+        by_weight
+      }
+    })
+    mut sorted_partners.insert(bundle, value: own ordered)
+  }
+  sorted_partners
+}
+
+fn group_write_spans(writes: List[SlotWrite]) -> Map[UInt64, List[SlotSpan]] {
+  var grouped: Map[UInt64, List[SlotSpan]] = [:]
+  for write in writes {
+    if write.source_bundle is None && write.cells.early <= write.cells.late {
+      mut grouped.get_or_insert(write.bundle, default: []).push(
+        SlotSpan(first: write.cells.early, last: write.cells.late),
+      )
+    }
+  }
+  grouped
+}
+
+fn group_conditional_writes(writes: List[SlotWrite]) -> Map[UInt64, List[ConditionalWrite]] {
+  var grouped: Map[UInt64, List[ConditionalWrite]] = [:]
+  for write in writes {
+    if write.source_bundle is Some(source_bundle) && write.cells.early <= write.cells.late {
+      mut grouped.get_or_insert(write.bundle, default: []).push(
+        ConditionalWrite(cells: SlotSpan(first: write.cells.early, last: write.cells.late), source_bundle),
+      )
+    }
+  }
+  grouped
 }
 
 type SlotSpan(first: UInt64, last: UInt64)
   invariant first <= last
 
-type SlotIntervals(first: UInt64, bundle: UInt64, spans: List[SlotSpan])
+type SlotIntervals(first: UInt64, bundle: UInt64, spans: List[SlotSpan], conditional: List[ConditionalWrite])
 
 fn merge_slot_spans(spans: mut List[SlotSpan]) -> List[SlotSpan] {
   mut spans.sort_by_key_stable(fn(span) { span.first })
@@ -6323,7 +6412,8 @@ fn merge_slot_spans(spans: mut List[SlotSpan]) -> List[SlotSpan] {
 
 fn find_slot_intervals(
   bundles: List[Bundle],
-  write_extents: Map[UInt64, WriteExtent],
+  write_spans: Map[UInt64, List[SlotSpan]],
+  conditional_writes: Map[UInt64, List[ConditionalWrite]],
   slot: UInt64,
 ) -> Option[SlotIntervals] {
   var raw: List[SlotSpan] = []
@@ -6334,45 +6424,126 @@ fn find_slot_intervals(
       }
     }
   }
-  if write_extents.get(slot) is Some(extent) && extent.first <= extent.last {
-    mut raw.push(SlotSpan(first: extent.first, last: extent.last))
+  if write_spans.get(slot) is Some(spans) {
+    for span in spans {
+      mut raw.push(span)
+    }
   }
   let spans = merge_slot_spans(mut raw)
-  let first = spans.first()?.first
-  Some(SlotIntervals(first, bundle: slot, own spans))
+  let conditional = match conditional_writes.get(slot) {
+    Some(list) => copy list
+    None => []
+  }
+  var first_opt: Option[UInt64] = spans.first().map(fn(span) { span.first })
+  for write in conditional {
+    first_opt = match first_opt {
+      Some(existing) => Some(ordering.min(existing, write.cells.first))
+      None => Some(write.cells.first)
+    }
+  }
+  let first = first_opt?
+  Some(SlotIntervals(first, bundle: slot, own spans, own conditional))
+}
+
+fn spans_overlap(left: SlotSpan, right: SlotSpan) -> Bool {
+  left.first <= right.last && right.first <= left.last
+}
+
+fn span_conflicts_map(occupied: collections.SortedMap[UInt64, UInt64], span: SlotSpan) -> Bool {
+  if occupied.at_or_before(span.first) is Some(entry) && entry.value >= span.first {
+    return true
+  }
+  if occupied.after(span.first) is Some(entry) && entry.key <= span.last {
+    return true
+  }
+  false
 }
 
 fn spans_conflict(occupied: collections.SortedMap[UInt64, UInt64], spans: List[SlotSpan]) -> Bool {
   for span in spans {
-    if occupied.at_or_before(span.first) is Some(entry) && entry.value >= span.first {
-      return true
-    }
-    if occupied.after(span.first) is Some(entry) && entry.key <= span.last {
+    if span_conflicts_map(occupied, span) {
       return true
     }
   }
   false
 }
 
-fn color_slots(bundles: List[Bundle], writes: List[SlotWrite], mentioned: Set[UInt64]) -> Option[ColoredSlots] {
-  let write_extents = aggregate_writes(writes)
+fn item_conflicts_color(
+  occupied: collections.SortedMap[UInt64, UInt64],
+  conditional_on_color: List[ConditionalWrite],
+  colors: Map[UInt64, UInt64],
+  color: UInt64,
+  item: SlotIntervals,
+) -> Bool {
+  if spans_conflict(occupied, item.spans) {
+    return true
+  }
+  for active in conditional_on_color {
+    if active.source_bundle != item.bundle {
+      for span in item.spans {
+        if spans_overlap(span, active.cells) {
+          return true
+        }
+      }
+    }
+  }
+  for write in item.conditional {
+    if colors.get(write.source_bundle) != Some(color) {
+      if span_conflicts_map(occupied, write.cells) {
+        return true
+      }
+      for active in conditional_on_color {
+        if spans_overlap(write.cells, active.cells) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+fn color_slots(
+  bundles: List[Bundle],
+  writes: List[SlotWrite],
+  mentioned: Set[UInt64],
+  affinities: Map[UInt64, List[SlotPartner]],
+) -> Option[ColoredSlots] {
+  let write_spans = group_write_spans(writes)
+  let conditional_writes = group_conditional_writes(writes)
   var frame = Frame.new(0)
   var colors: Map[UInt64, UInt64] = [:]
   var intervals: List[SlotIntervals] = []
   for slot in mentioned {
-    match find_slot_intervals(bundles, write_extents, slot) {
+    match find_slot_intervals(bundles, write_spans, conditional_writes, slot) {
       Some(item) => mut intervals.push(own item)
       None => mut colors.insert(slot, value: mut frame.add_slot()?)
     }
   }
   mut intervals.sort_by_key_stable(fn(item) { item.first })
   var occupied_by_color: List[collections.SortedMap[UInt64, UInt64]] = []
+  var conditional_by_color: List[List[ConditionalWrite]] = []
   for item in own intervals {
     var chosen: Option[UInt64] = None
-    for color, occupied in occupied_by_color.enumerate() {
-      if !spans_conflict(occupied, item.spans) {
-        chosen = Some(color)
-        break
+    if affinities.get(item.bundle) is Some(partners) {
+      for partner in partners {
+        if colors.get(partner.bundle) is Some(color)
+          && occupied_by_color.get(color) is Some(occupied)
+          && conditional_by_color.get(color) is Some(conditional_on_color)
+          && !item_conflicts_color(occupied, conditional_on_color, colors, color, item)
+        {
+          chosen = Some(color)
+          break
+        }
+      }
+    }
+    if chosen is None {
+      for color, occupied in occupied_by_color.enumerate() {
+        if conditional_by_color.get(color) is Some(conditional_on_color)
+          && !item_conflicts_color(occupied, conditional_on_color, colors, color, item)
+        {
+          chosen = Some(color)
+          break
+        }
       }
     }
     let color = match chosen {
@@ -6380,12 +6551,18 @@ fn color_slots(bundles: List[Bundle], writes: List[SlotWrite], mentioned: Set[UI
       None => {
         let fresh = mut frame.add_slot()?
         mut occupied_by_color.push(collections.SortedMap.default())
+        mut conditional_by_color.push([])
         fresh
       }
     }
     if mut occupied_by_color.get_mut(color) is Some(occupied) {
       for span in item.spans {
         mut occupied.insert(span.first, value: span.last)
+      }
+    }
+    if mut conditional_by_color.get_mut(color) is Some(conditional_on_color) {
+      for write in item.conditional {
+        mut conditional_on_color.push(write)
       }
     }
     mut colors.insert(item.bundle, value: color)
