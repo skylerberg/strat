@@ -71,7 +71,7 @@ fn list_references(program: Program) -> Map[symbol.Symbol, List[symbol.Symbol]] 
   own references
 }
 
-fn retain_live(program: mut Program) -> liveness.Liveness
+public fn retain_live(program: mut Program) -> liveness.Liveness
   uses Panic, RunForever
 {
   let live = liveness.Liveness.create(list_references(program), program.roots)
@@ -92,7 +92,8 @@ fn measure_demand(program: Program) -> Map[symbol.Symbol, price.Demand]
   var demands: Map[symbol.Symbol, price.Demand] = Map.with_capacity(program.functions.length())
   for function, _ in program.functions {
     let call_count = (copy call_counts.get(function)).unwrap_or(0)
-    mut demands.insert(function, price.Demand(call_count, is_retained: retained.contains(function)))
+    let is_retained = retained.contains(function) || symbol.is_buffer_routine(function)
+    mut demands.insert(function, price.Demand(call_count, is_retained))
   }
   own demands
 }
@@ -203,6 +204,7 @@ fn optimize_component(
 
 fn generate_component(
   target: build.Target,
+  unread: Map[symbol.Symbol, List[Bool]],
   known: statics.Statics,
   members: own List[Optimized],
   summaries: own List[summary.Summary],
@@ -211,17 +213,12 @@ fn generate_component(
 {
   var callees = summary.Summary.join(own summaries)
   var produced = summary.Summary.empty()
-  for (canonical, unread, ..) in members {
-    if !unread.is_empty() {
-      mut callees.unread.insert(canonical.symbol(), copy unread)
-      mut produced.unread.insert(canonical.symbol(), copy unread)
-    }
-  }
   var fragments: List[object.Fragment] = List.with_capacity(members.length())
   for member in own members {
     let (name, canonical, ..) = own member
     let function = canonical.symbol()
-    let generated = compiling.generate(target, name, own canonical, is_release: true, callees, known)
+    let finished = compiling.finish(name, own canonical, is_release: true, unread, known)
+    let generated = target.generate(name, own finished, callees.clobbers)
     mut callees.clobbers.insert(function, generated.clobbers)
     mut produced.clobbers.insert(function, generated.clobbers)
     mut fragments.push(own generated.fragment)
@@ -258,7 +255,7 @@ fn Survivors.absorb(mut self, members: own List[Optimized])
   }
 }
 
-fn optimize_program(
+fn optimize_live(
   program: own Program, live: own liveness.Liveness, known: statics.Statics, worker_count: UInt64,
 ) -> Survivors
   uses Panic, RunForever, Tasks
@@ -296,26 +293,43 @@ fn list_addressed(
   own addressed
 }
 
+public opaque type OptimizedProgram(
+  functions: Map[symbol.Symbol, Optimized], unread: Map[symbol.Symbol, List[Bool]], known: statics.Statics,
+)
+
 fn settle(
-  survivors: own Survivors, fragments: List[object.Fragment], roots: List[symbol.Symbol],
-) -> Map[symbol.Symbol, Optimized]
+  survivors: own Survivors, fragments: List[object.Fragment], roots: List[symbol.Symbol], known: own statics.Statics,
+) -> OptimizedProgram
+  views in known
   uses Panic, RunForever
 {
   var (functions, live) = own survivors
   mut live.collect_cycles(roots)
   mut functions.retain(fn(function, _) { live.is_live(function) })
   let addressed = list_addressed(functions, fragments, live, roots)
-  for function in addressed {
-    if mut functions.get_mut(function) is Some(survivor) { survivor.unread = [] }
+  var unread_by_function: Map[symbol.Symbol, List[Bool]] = [:]
+  for function, (unread, ..) in functions {
+    if !unread.is_empty() && !addressed.contains(function) { mut unread_by_function.insert(function, copy unread) }
   }
-  own functions
+  OptimizedProgram(own functions, unread: own unread_by_function, own known)
 }
 
-fn generate_program(
-  target: build.Target, survivors: own Map[symbol.Symbol, Optimized], known: statics.Statics, worker_count: UInt64,
+public fn OptimizedProgram.finish_each(self) -> Map[symbol.Symbol, checker.Function]
+  uses Panic
+{
+  var finished: Map[symbol.Symbol, checker.Function] = Map.with_capacity(self.functions.length())
+  for function, (name, canonical, ..) in self.functions {
+    mut finished.insert(function, compiling.finish(name, copy canonical, is_release: true, self.unread, self.known))
+  }
+  own finished
+}
+
+public fn generate_program(
+  target: build.Target, optimized: own OptimizedProgram, worker_count: UInt64,
 ) -> List[object.Fragment]
   uses Panic, RunForever, Tasks
 {
+  let (functions: survivors, unread, known) = own optimized
   var callees: Map[symbol.Symbol, List[symbol.Symbol]] = Map.with_capacity(survivors.length())
   for function, member in survivors { mut callees.insert(function, copy member.callees) }
   let (members: components, dependencies) = group_components(callees)
@@ -323,7 +337,7 @@ fn generate_program(
   schedule.run_graph(
     take_members(components, own survivors), dependencies, worker_count, weigh: weigh_optimized,
     work: fn(members, summaries: own List[summary.Summary]) {
-      generate_component(target, known, own members, own summaries)
+      generate_component(target, unread, known, own members, own summaries)
     },
     absorb: fn(node, fragments) modifies outputs { mut outputs.insert(node, own fragments) },
   )
@@ -332,18 +346,23 @@ fn generate_program(
   own generated
 }
 
-public fn compile_program(target: build.Target, program: own Program, worker_count: UInt64) -> List[object.Fragment]
+public fn optimize_program(program: own Program, worker_count: UInt64) -> OptimizedProgram
   uses Panic, RunForever, Tasks
 {
-  var planned = own program
-  let fragments = planned.fragments
-  let roots = copy planned.roots
+  let (functions, fragments, roots) = own program
+  var planned = Program(own functions, fragments, roots: copy roots)
   let known = statics.Statics.index(fragments)
   let _ = retain_live(mut planned)
   shared_copies.share_copies(
     mut planned.functions, measure_demand(planned), read_static: fn(object, offset) { known.read_symbol(object, offset) },
   )
   let live = retain_live(mut planned)
-  let survivors = optimize_program(own planned, own live, known, worker_count)
-  generate_program(target, settle(own survivors, fragments, roots), known, worker_count)
+  let survivors = optimize_live(own planned, own live, known, worker_count)
+  settle(own survivors, fragments, roots, own known)
+}
+
+public fn compile_program(target: build.Target, program: own Program, worker_count: UInt64) -> List[object.Fragment]
+  uses Panic, RunForever, Tasks
+{
+  generate_program(target, optimize_program(own program, worker_count), worker_count)
 }
