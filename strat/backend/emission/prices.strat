@@ -1,11 +1,12 @@
 use backend.emission.instructions
 use backend.emission.naming
 use backend.meaning
-use backend.regions
 use backend.ssa
 use backend.symbol
 use standard.collections
 use standard.numbers.integers
+
+public let call_cost: UInt64 = 4
 
 fn is_slot_location(places: collections.Interner[ssa.Place], location: naming.Location) -> Bool
   requires location.is_named(places.length())
@@ -16,11 +17,11 @@ fn is_slot_location(places: collections.Interner[ssa.Place], location: naming.Lo
   }
 }
 
-internal fn step_inline_cost(places: collections.Interner[ssa.Place], step: instructions.Step) -> UInt64
+fn measure_step(places: collections.Interner[ssa.Place], step: instructions.Step) -> UInt64
   requires instructions.step_names_places(step, places.length())
 {
   match step {
-    Call(..) => 4
+    Call(..) => call_cost
     Allocate(..) | Free(..) | Copy(..) | AccessAtomically(..) => 2
     Load(source, ..) => if is_slot_location(places, source.location) { 0 } else { 1 }
     Store(target, ..) => if is_slot_location(places, target.location) { 0 } else { 1 }
@@ -28,49 +29,7 @@ internal fn step_inline_cost(places: collections.Interner[ssa.Place], step: inst
   }
 }
 
-internal fn value_inline_cost(value: instructions.Value) -> UInt64 {
-  match value {
-    Computed(Constant(..) | SlotAddress(_)) | Parameter(_) | Output(_) => 0
-    Computed(_) => 1
-  }
-}
-
-internal fn ending_inline_cost(ending: instructions.Ending) -> UInt64 {
-  match ending {
-    Branch(..) | Switch(..) => 1
-    Jump(..) | Return(_) | Unreachable => 0
-  }
-}
-
-fn is_slot_contents(draft: ssa.Draft, value: ssa.ValueId) -> Bool {
-  let Some(described) = draft.values.get(value.index) else {
-    return false
-  }
-  let region = match described {
-    Parameter(Contents(region)) | Output(Contents(region)) => region
-    _ => return false
-  }
-  let Some(partition) = draft.regions.get(region.index) else {
-    return false
-  }
-  partition.places.length() == 1 && partition.places[0].root is SlotMemory(_)
-}
-
-fn draft_step_inline_cost(draft: ssa.Draft, step: ssa.Step) -> UInt64 {
-  match step {
-    Call(..) => 4
-    Allocate(..) | Free(..) | Copy(..) | AtomicLoad(..) | AtomicUpdate(..) | AtomicCompareExchange(..) => 2
-    Load(contents, ..) => if is_slot_contents(draft, contents) { 0 } else { 1 }
-    Store(contents, ..) => if is_slot_contents(draft, contents.output) { 0 } else { 1 }
-    Refine(..) | Adopt(..) | Absent(..) | Discard(..) | Dead(..) => 0
-  }
-}
-
-fn is_constant_in(values: List[ssa.Value], value: ssa.ValueId) -> Bool {
-  values.get(value.index) is Some(Computed(Constant(..)))
-}
-
-fn constant_operand_inline_cost(operator: meaning.IntegerBinary) -> UInt64 {
+fn measure_constant_operand(operator: meaning.IntegerBinary) -> UInt64 {
   match operator {
     Divide(Unsigned) => 2
     Remainder(Unsigned) => 4
@@ -78,41 +37,54 @@ fn constant_operand_inline_cost(operator: meaning.IntegerBinary) -> UInt64 {
   }
 }
 
-fn draft_value_inline_cost(values: List[ssa.Value], value: ssa.Value) -> UInt64 {
+fn measure_value(values: List[instructions.Value], value: instructions.Value) -> UInt64 {
   match value {
     Computed(Constant(..) | SlotAddress(_)) | Parameter(_) | Output(_) => 0
-    Computed(Binary(operator: OnIntegers(operator, ..), right, ..)) if is_constant_in(values, right) => constant_operand_inline_cost(operator)
+    Computed(Binary(operator: OnIntegers(operator, ..), right, ..)) if instructions.constant_bits(values, right) is Some(_) =>
+      measure_constant_operand(operator)
     Computed(_) => 1
   }
 }
 
-fn draft_terminator_inline_cost(terminator: ssa.Terminator) -> UInt64 {
-  match terminator {
+fn measure_ending(ending: instructions.Ending) -> UInt64 {
+  match ending {
     Branch(..) | Switch(..) => 1
-    TailCall(..) => 4
-    Jump(_) | Return(..) | Unreachable(_) => 0
+    Jump(..) | Return(_) | Unreachable => 0
   }
 }
 
-public fn draft_inline_cost(draft: ssa.Draft) -> Option[UInt64] {
-  var total: UInt64 = 0
-  for value in draft.values {
-    let Some(next) = integers.checked_add(total, draft_value_inline_cost(draft.values, value)) else {
-      return None
-    }
-    total = next
+internal fn measure_block(places: collections.Interner[ssa.Place], block: instructions.Block) -> Option[UInt64]
+  requires forall i in 0..block.steps.length() => instructions.step_names_places(block.steps[i], places.length())
+{
+  var total = measure_ending(block.ending)
+  for index in 0..block.steps.length() {
+    total = integers.checked_add(total, measure_step(places, block.steps[index]))?
   }
-  for block in draft.blocks {
-    for step in block.steps {
-      let Some(next) = integers.checked_add(total, draft_step_inline_cost(draft, step)) else {
-        return None
-      }
-      total = next
+  Some(total)
+}
+
+fn find_used_values(values: List[instructions.Value], blocks: List[instructions.Block]) -> List[Bool] {
+  var is_used: List[Bool] = List.filled(false, count: values.length())
+  let use_value = fn(value: ssa.ValueId) modifies is_used {
+    if value.index < is_used.length() { is_used[value.index] = true }
+  }
+  for block in blocks {
+    for step in block.steps { for operand in instructions.list_step_operands(step) { use_value(operand) } }
+    for operand in instructions.list_ending_operands(block.ending) { use_value(operand) }
+  }
+  for processed in 0..values.length() {
+    let index = values.length() - 1 - processed
+    if is_used.get(index) == Some(true) && values[index] is Computed(operation) {
+      for operand in operation.operands() { use_value(operand.value) }
     }
-    let Some(next) = integers.checked_add(total, draft_terminator_inline_cost(block.terminator)) else {
-      return None
-    }
-    total = next
+  }
+  own is_used
+}
+
+internal fn measure_used_values(values: List[instructions.Value], blocks: List[instructions.Block]) -> Option[UInt64] {
+  var total: UInt64 = 0
+  for value, is_used in values.zip(find_used_values(values, blocks)) {
+    if is_used { total = integers.checked_add(total, measure_value(values, value))? }
   }
   Some(total)
 }
@@ -128,38 +100,8 @@ public fn draft_frame_bytes(draft: ssa.Draft) -> Option[UInt64] {
   Some(total)
 }
 
-public fn draft_has_calls(draft: ssa.Draft) -> Bool {
-  for block in draft.blocks {
-    for step in block.steps {
-      if step is Call(..) {
-        return true
-      }
-    }
-    if block.terminator is TailCall(..) {
-      return true
-    }
-  }
-  false
-}
-
 public fn draft_calls_symbol(draft: ssa.Draft, target: symbol.Symbol) -> Bool {
-  for block in draft.blocks {
-    for step in block.steps {
-      if step is Call(callee: Declared(function), ..)
-        && function.index < draft.header.functions.length()
-        && draft.header.functions.at(function.index) is Defined(symbol, ..)
-        && symbol == target
-      {
-        return true
-      }
-    }
-    if block.terminator is TailCall(callee: Declared(function), ..)
-      && function.index < draft.header.functions.length()
-      && draft.header.functions.at(function.index) is Defined(symbol, ..)
-      && symbol == target
-    {
-      return true
-    }
-  }
-  false
+  draft.blocks.any(fn(block) {
+    block.steps.any(fn(step) { step is Call(callee, ..) && draft.header.find_defined(callee) == Some(target) })
+  })
 }
