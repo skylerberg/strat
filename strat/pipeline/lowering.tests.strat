@@ -1,17 +1,14 @@
 use backend.build
 use backend.data
-use backend.emission
 use backend.emission.assembly
 use backend.emission.held_addresses
 use backend.generation
-use backend.generation.higher_order
+use backend.generation.shared_copies
 use backend.interpreter
 use backend.layout
 use backend.object
 use backend.optimization
 use backend.optimization.statics
-use backend.program
-use backend.program.implementations as implementations_module
 use backend.routines
 use backend.runtime
 use backend.scalar
@@ -32,9 +29,10 @@ use pipeline.codegen_database
 use pipeline.frontend
 use pipeline.mir_proof_database
 use pipeline.runtime_behavior
+use program_closure
+use program_closure.implementations as implementations_module
 use specialization
 use standard.binary
-use standard.json
 use standard.ordering
 use standard.tasks
 use support.platform
@@ -131,33 +129,24 @@ fn lower_runtime() -> Map[symbol.Symbol, ssa.Draft]
   own functions
 }
 
-fn write_forwarder(
-  routine: routines.Routine, name: own symbol.LinkName,
-) -> Result[emission.Writer, values.ValueError] {
-  let layouts = layout.Layouts.create(scalar.PointerWidth.Bits64)
-  let interface = routines.describe_routine(routine)
-  let called = routines.routine_symbol(routine)
-  let imported = values.CallTarget.Imported(symbol.Import(library: None, own name, version: None))
-  let (writer: opened, parameters, returned, result_address) = values.open_function(layouts, called, interface)?
-  var writer = own opened
-  let passed = parameters.map(fn(value) { values.Component(value: copy value, is_moved: false) })
-  let origin = ssa.Origin(sites: called, index: 0)
-  let produced = values.call_described(layouts, mut writer, own imported, interface, own passed, origin)?
-  if returned is Some(contents) { values.return_value(layouts, mut writer, contents, result_address, produced)? }
-  Ok(own writer)
-}
-
 fn forward_to_import(routine: routines.Routine) -> ssa.Draft
   uses Panic
 {
   let name = symbol.LinkName.create(routines.routine_name(routine)).expect("the name has no null byte")
-  match write_forwarder(routine, own name) {
-    Ok(writer) => assembly.build_memory_ssa((own writer).finish().expect("the routine is finished"))
-    Err(_) => Panic.crash("${routines.routine_name(routine)} cannot be forwarded")
-  }
+  let layouts = layout.Layouts.create(scalar.PointerWidth.Bits64)
+  let interface = routines.describe_routine(routine)
+  let called = routines.routine_symbol(routine)
+  let imported = values.CallTarget.Imported(symbol.Import(library: None, own name, version: None))
+  let (writer: opened, parameters, returned, result_address) = values.open_function(layouts, called, interface)
+  var writer = own opened
+  let passed = parameters.map(fn(value) { values.Component(value: copy value, is_moved: false) })
+  let origin = ssa.Origin(sites: called, index: 0)
+  let produced = values.call_described(layouts, mut writer, own imported, interface, own passed, origin)
+  if returned is Some(contents) { values.return_value(layouts, mut writer, contents, result_address, produced) }
+  assembly.build_memory_ssa((own writer).finish().expect("the routine is finished"))
 }
 
-fn render_statics(lowered: program.LoweredProgram[program.LoweredFunction]) -> List[object.Fragment]
+fn render_statics(lowered: program_closure.LoweredProgram[program_closure.LoweredFunction]) -> List[object.Fragment]
   uses Panic
 {
   let system = platform.System(os: platform.Os.Linux, architecture: platform.Architecture.X8664)
@@ -281,8 +270,8 @@ fn make_standard_package() -> project.Package {
 
 type LoweredEntry(
   symbol: symbol.Symbol,
-  program: program.LoweredProgram[program.LoweredFunction],
-  release: program.LoweredProgram[program.LoweredFunction],
+  program: program_closure.LoweredProgram[program_closure.LoweredFunction],
+  release: program_closure.LoweredProgram[program_closure.LoweredFunction],
 )
 
 fn check_source(store: mut database.Store, source: String) -> codegen_database.CheckedCodegenState
@@ -297,58 +286,51 @@ fn lower_named(source: String, name: String) -> LoweredEntry
   uses Panic, RunForever
 {
   var store = database.Store.open_memory().expect("a store in memory")
-  let checked = check_source(mut store, source)
-  lower_checked(mut store, checked, name, seed: 1, worker_count: 2)
+  var checked = check_source(mut store, source)
+  lower_checked(mut store, mut checked, name, seed: 1, worker_count: 2)
 }
 
 fn lower_checked(
-  store: mut database.Store, checked: codegen_database.CheckedCodegenState, name: String, seed: UInt64, worker_count: UInt64,
+  store: mut database.Store, checked: mut codegen_database.CheckedCodegenState, name: String, seed: UInt64, worker_count: UInt64,
 ) -> LoweredEntry
   uses Panic, RunForever
 {
-  var evaluations = copy checked.evaluations
   let entry = find_function(checked.core_definitions, shown: "app.${name}")
-  let closure = provide Tasks from tasks.SeededTasks.new(seed) {
-    compilation.expand_code(
-      checked.core_definitions, copy checked.mir_table, mut evaluations, [specialization.root(entry)],
-      known: [], worker_count,
-    )
-  }
-  let instances = copy closure.instances
-  let bodies = codegen_database.check_uncompiled(mut store, checked.core_definitions, own closure)
-    .expect("a reached body is unchecked")
+  let inputs = codegen_database.load_run_inputs(mut store, mut checked, [entry], includes_tests: false)
+  let definitions = checked.core_definitions
+  let evaluations = checked.evaluations
   let evaluate = fn(constant: identity.DefinitionId) {
     match evaluations.find_constant(constant) {
-      Some(Evaluated(value)) => Some(program.ConstantOutcome.Value(value))
+      Some(Evaluated(value)) => Some(program_closure.ConstantOutcome.Value(value))
       _ => None
     }
   }
   let lower = fn(implementations: own callable.Implementations) {
-    let outcome = provide Tasks from tasks.SeededTasks.new(seed) {
-      program.lower(
-        checked.core_definitions, bodies, instances, None, evaluate, own implementations, trusts_proofs: false, worker_count,
-        start_consumer: fn() { Unit }, consume: fn(_, function) { own function },
+    let lowered = provide Tasks from tasks.SeededTasks.new(seed) {
+      program_closure.lower(
+        definitions, [specialization.root(entry)], inputs.recorded_ownership, None, evaluate, own implementations,
+        trusts_proofs: false, worker_count, generate: fn(function) { own function },
       )
     }
-    match own outcome {
-      Ok(lowered) => own lowered
-      Err(Unlowered(name, error)) => Panic.crash("${name} is not lowered: ${json.encode(error).unwrap_or("")}")
-      Err(Unevaluated(reason, ..)) => Panic.crash("a constant has no value: ${reason}")
+    match lowered.failure {
+      None => own lowered
+      Some(Unevaluated(reason, ..)) => Panic.crash("a constant has no value: ${reason}")
+      Some(Unrecorded(definition)) => Panic.crash("${definitions.show(definition)} has no ownership facts")
     }
   }
   LoweredEntry(
     symbol: structural_plans.instance_symbol(specialization.root(entry)),
     program: lower(callable.Implementations.empty()),
-    release: lower(implementations_module.find_implementations(checked.core_definitions, bodies, instances, entry)),
+    release: lower(implementations_module.find_implementations(definitions, inputs.definitions, entry)),
   )
 }
 
 fn encode_lowered(
-  store: mut database.Store, checked: codegen_database.CheckedCodegenState, seed: UInt64, worker_count: UInt64,
+  store: mut database.Store, checked: mut codegen_database.CheckedCodegenState, seed: UInt64, worker_count: UInt64,
 ) -> List[UInt8]
   uses Panic, RunForever
 {
-  let lowered = lower_checked(mut store, checked, "subject", seed, worker_count).program
+  let lowered = lower_checked(mut store, mut checked, "subject", seed, worker_count).program
   var encoder = binary.Encoder.new()
   for name, (body, ..) in lowered.functions {
     binary.write_value(name, mut encoder)
@@ -358,7 +340,7 @@ fn encode_lowered(
 }
 
 fn build_functions(
-  lowered: program.LoweredProgram[program.LoweredFunction], is_release: Bool,
+  lowered: program_closure.LoweredProgram[program_closure.LoweredFunction], is_release: Bool,
 ) -> Map[symbol.Symbol, ssa.Draft]
   uses Panic, RunForever
 {
@@ -425,9 +407,9 @@ test "the schedule of the workers does not change a lowered program" uses Panic,
   for index: UInt64 in 0..100 { source = "${source}  result = step_${index}(result)\n" }
   source = "${source}  result\n}\n"
   var store = database.Store.open_memory().expect("a store in memory")
-  let checked = check_source(mut store, source)
-  let expected = encode_lowered(mut store, checked, seed: 0, worker_count: 1)
-  for seed: UInt64 in 1..4 { assert encode_lowered(mut store, checked, seed, worker_count: 3) == expected }
+  var checked = check_source(mut store, source)
+  let expected = encode_lowered(mut store, mut checked, seed: 0, worker_count: 1)
+  for seed: UInt64 in 1..4 { assert encode_lowered(mut store, mut checked, seed, worker_count: 3) == expected }
 }
 
 test "a loop over a range accumulates in a variable" uses Panic, RunForever {
@@ -672,7 +654,7 @@ test "a closure inside a closure reaches the outer captures" uses Panic, RunFore
   expect_clean(source, [1], [321])
 }
 
-fn calls_indirectly(lowered: program.LoweredProgram[program.LoweredFunction], name: String) -> Bool uses Panic {
+fn calls_indirectly(lowered: program_closure.LoweredProgram[program_closure.LoweredFunction], name: String) -> Bool uses Panic {
   for (name: shown, body, ..) in lowered.functions.values() {
     if shown == name {
       return assembly.build_memory_ssa(copy body).blocks.any(fn(block) {
@@ -725,6 +707,52 @@ test "two instances of a generic provider are two implementations" uses Panic, R
     """
   assert calls_indirectly(lower_named(source, "subject").release, "app.total")
   expect_clean(source, [5], [21])
+}
+
+test "a provider that no reached function provides leaves the calls of a release direct" uses Panic, RunForever {
+  let lowered = lower_named("""
+    ${reading_capability}
+    type Doubled()
+    impl capability Reading for Doubled { fn read(self) -> UInt64 { 2 } }
+    fn unreached() -> UInt64 { provide Reading from Doubled() { read_twice() } }
+    fn subject(value: UInt64) -> UInt64 { provide Reading from Fixed(value) { read_twice() } }
+    """, "subject")
+  assert !calls_indirectly(lowered.release, "app.read_twice")
+}
+
+test "a provider whose type depends on a parameter is called through its record" uses Panic, RunForever {
+  let source = """
+    capability Counting { fn count() -> UInt64 }
+    type Items[Item](items: List[Item])
+    impl capability Counting for Items[Item] { fn count(self) -> UInt64 { self.items.length() } }
+    fn total() -> UInt64 uses Counting { Counting.count() }
+    fn count_all[Item](items: own List[Item]) -> UInt64 { provide Counting from Items(own items) { total() } }
+    fn subject(value: UInt64) -> UInt64 { count_all([value, value]) }
+    """
+  assert calls_indirectly(lower_named(source, "subject").release, "app.total")
+  expect_clean(source, [5], [2])
+}
+
+test "a method that passes its own capability on leaves the calls of a release direct" uses Panic, RunForever {
+  let source = """
+    capability Counting {
+      fn count() -> UInt64
+      fn count_twice() -> UInt64
+    }
+    type Items[Item](items: List[Item])
+    impl capability Counting for Items[Item] {
+      fn count(self) -> UInt64 { self.items.length() }
+      fn count_twice(self) -> UInt64 {
+        let call = count_once
+        call() * 2
+      }
+    }
+    fn count_once() -> UInt64 uses Counting { Counting.count() }
+    fn total() -> UInt64 uses Counting { Counting.count_twice() }
+    fn subject(value: UInt64) -> UInt64 { provide Counting from Items([value, value]) { total() } }
+    """
+  assert !calls_indirectly(lower_named(source, "subject").release, "app.total")
+  expect_clean(source, [5], [4])
 }
 
 test "a provided capability runs the method of its provider" uses Panic, RunForever {
@@ -1500,9 +1528,9 @@ fn allocates_in_release(source: String) -> Bool
   uses Panic, RunForever
 {
   let (symbol: root, release, ..) = lower_named("${source}\nfn main() {}\n", name: "subject")
-  var bodies: Map[symbol.Symbol, higher_order.NamedBody] = [:]
+  var bodies: Map[symbol.Symbol, shared_copies.NamedBody] = [:]
   for function, (name, body, ..) in release.functions {
-    mut bodies.insert(function, higher_order.NamedBody(name: copy name, body: copy body))
+    mut bodies.insert(function, shared_copies.NamedBody(name: copy name, body: copy body))
   }
   let target = build.Target.LinuxX8664(level: x86_64_level.default)
   let whole = generation.Program(own bodies, fragments: render_statics(release), roots: [copy root])
@@ -1595,4 +1623,136 @@ test "constants that a function changes are the same at its next call" uses Pani
 
 test "a list that is returned is allocated in release" uses Panic, RunForever {
   assert allocates_in_release("fn subject(first: UInt64) -> List[UInt64] { [first, 2] }")
+}
+
+let list_consumer: String = "fn consume(items: own List[UInt64]) -> UInt64 { items.length() }\n"
+
+test "a view that two branches choose reads the list of the branch that ran" uses Panic, RunForever {
+  let source = """
+    fn choose(first: List[UInt64], second: List[UInt64], takes_first: Bool) -> UInt64 uses Panic {
+      let chosen: view List[UInt64] = if takes_first { first } else { second }
+      chosen[0] * 10 + first[0]
+    }
+    fn subject(value: UInt64) -> UInt64 uses Panic { choose([3], [4], takes_first: value == 1) }
+    """
+  expect_clean(source, [1], [33])
+  expect_clean(source, [2], [43])
+}
+
+test "a list that one path moves is dropped once on each path" uses Panic, RunForever {
+  let source = """
+    ${list_consumer}
+    fn subject(value: UInt64) -> UInt64 {
+      let items: List[UInt64] = [value, value]
+      if value > 3 { return consume(own items) }
+      items.length() + 10
+    }
+    """
+  expect_clean(source, [4], [2])
+  expect_clean(source, [1], [12])
+}
+
+test "a loop drops in each round what the round did not move" uses Panic, RunForever {
+  let source = """
+    ${list_consumer}
+    fn subject(rounds: UInt64) -> UInt64 {
+      var total: UInt64 = 0
+      for round in 0..rounds {
+        let items: List[UInt64] = [round]
+        if round % 2 == 0 { total += consume(own items) }
+      }
+      total
+    }
+    """
+  expect_clean(source, [5], [3])
+}
+
+test "a task drops what its own path did not move" uses Panic, RunForever {
+  let source = """
+    ${list_consumer}
+    fn visit(rounds: UInt64) uses RunForever, Tasks {
+      concurrent for round in 0..rounds {
+        let items: List[UInt64] = [round]
+        if round % 2 == 0 { let _ = consume(own items) }
+      }
+    }
+    fn subject(rounds: UInt64) -> UInt64 uses RunForever {
+      provide Tasks from tasks.Eager.create() { visit(rounds) }
+      rounds
+    }
+    """
+  expect_scheduled(source, [5], [5])
+}
+
+test "a value that a branch of a fork may move is dropped after the fork on the other path" uses Panic, RunForever {
+  let source = """
+    ${list_consumer}
+    fn work(items: own List[UInt64], moves: Bool) -> UInt64 uses RunForever, Tasks {
+      concurrent {
+        let taken = if moves { consume(own items) } else { 7 }
+        let other: UInt64 = 1
+      }
+      taken * 10 + other
+    }
+    fn subject(value: UInt64) -> UInt64 uses RunForever {
+      provide Tasks from tasks.Eager.create() { work([value, 1], moves: value == 1) }
+    }
+    """
+  expect_scheduled(source, [1], [21])
+  expect_scheduled(source, [2], [71])
+}
+
+test "a sum that lost a part of one variant is dropped by the variant that it holds" uses Panic, RunForever {
+  let source = """
+    type Held = Nothing | Pair(left: List[UInt64], right: List[UInt64]) | One(only: List[UInt64])
+    ${list_consumer}
+    fn split(held: own Held) -> UInt64 {
+      match own held {
+        Pair(left, ..) => consume(own left)
+        _ => 0
+      }
+    }
+    fn subject(value: UInt64) -> UInt64 {
+      split(Held.Pair(left: [value, 1], right: [2])) * 100 + split(Held.One([3])) * 10 + split(Held.Nothing)
+    }
+    """
+  expect_clean(source, [5], [200])
+}
+
+test "a part that is copied at the last use of its owner is moved, and the rest is dropped" uses Panic, RunForever {
+  let source = """
+    type Links(first: List[UInt64], second: List[UInt64])
+    fn subject(value: UInt64) -> UInt64 {
+      let links = Links(first: [value, 2], second: [3])
+      let first = copy links.first
+      first.length()
+    }
+    """
+  expect_clean(source, [5], [2])
+}
+
+test "a name of a part of a variable's view keeps the part when the variable changes" uses Panic, RunForever {
+  let source = """
+    type Wrapped(items: List[UInt64])
+    fn read(first: Wrapped, second: Wrapped) -> UInt64 uses Panic {
+      var current: view Wrapped = first
+      let items = current.items
+      current = second
+      items[0] * 10 + current.items[0]
+    }
+    fn subject(value: UInt64) -> UInt64 uses Panic { read(Wrapped([value]), Wrapped([value + 1])) }
+    """
+  expect_clean(source, [3], [34])
+}
+
+test "an array of constants holds the values that its variables had when it was written" uses Panic, RunForever {
+  expect_clean("""
+    fn subject(place: UInt64) -> UInt64 {
+      var first: UInt64 = 1
+      let second = first
+      first = 2
+      let listed: Array[UInt64, 4] = [second, first, second, first]
+      listed[place % 4] * 10 + listed[(place + 1) % 4]
+    }
+    """, [0], [12])
 }

@@ -1,0 +1,240 @@
+use backend.emission.block_hotness
+use backend.emission.body_uses
+use backend.emission.prices
+use backend.emission.splicing
+use backend.generation.price
+use backend.ssa
+use backend.ssa.dominance
+use backend.ssa.graph
+use standard.numbers.integers
+use standard.ordering
+
+internal type ParameterSavings(constant: price.Saving, function: price.Saving, slot: price.Saving)
+
+internal let no_savings: ParameterSavings = ParameterSavings(
+  constant: price.nothing, function: price.nothing, slot: price.nothing,
+)
+
+type Dependence = Fixed | OnParameter(index: UInt64) | Varying
+
+fn Dependence.join(self, other: Dependence) -> Dependence {
+  match self, other {
+    Fixed, _ => other
+    _, Fixed => self
+    OnParameter(first), OnParameter(second) if first == second => self
+    _, _ => Dependence.Varying
+  }
+}
+
+fn find_dependences(described: body_uses.BodyUses) -> List[Dependence] {
+  var dependences: List[Dependence] = List.with_capacity(described.operations.length())
+  for operation, parameter in described.operations.zip(described.received) {
+    mut dependences.push(match parameter, operation {
+      Some(index), _ => Dependence.OnParameter(index)
+      None, None | Some(SlotAddress(_)) => Dependence.Varying
+      None, Some(computed) => {
+        var joined = Dependence.Fixed
+        for operand in computed.operands() {
+          joined = joined.join((copy dependences.get(operand.value.index)).unwrap_or(Dependence.Varying))
+        }
+        joined
+      }
+    })
+  }
+  own dependences
+}
+
+fn find_bases(described: body_uses.BodyUses) -> List[ssa.ValueId] {
+  var bases: List[ssa.ValueId] = List.with_capacity(described.operations.length())
+  for index, operation in described.operations.enumerate() {
+    let base = if operation is Some(ElementAddress(base: address, index: offset, ..))
+      && described.operations.get(offset.index) is Some(Some(Constant(..)))
+    {
+      copy bases.get(address.index)
+    } else {
+      None
+    }
+    mut bases.push(base.unwrap_or(ssa.ValueId(index)))
+  }
+  own bases
+}
+
+fn measure_dominated_sizes(blocks: List[body_uses.BlockUse], successors: List[List[UInt64]]) -> Option[List[UInt64]]
+  uses Panic
+{
+  let dominators = dominance.list_immediate_dominators(successors)
+  var sizes: List[UInt64] = List.with_capacity(blocks.length())
+  for block in blocks { mut sizes.push(block.cost?) }
+  for processed in 1..sizes.length() {
+    let index = sizes.length() - processed
+    let dominator = dominators[index]
+    sizes[dominator] = integers.checked_add(sizes[dominator], sizes[index])?
+  }
+  Some(own sizes)
+}
+
+fn find_smaller_side(sizes: List[UInt64], incoming: List[List[graph.IncomingEdge]], successors: List[UInt64]) -> UInt64
+  uses Panic
+{
+  var smallest: Option[UInt64] = None
+  for target in successors {
+    let size = if incoming[target].length() == 1 { sizes[target] } else { 0 }
+    smallest = Some(ordering.min(smallest.unwrap_or(size), size))
+  }
+  smallest.unwrap_or(0)
+}
+
+fn list_operands(step: body_uses.StepUse) -> List[ssa.ValueId] {
+  match step {
+    Access(address, stored: Some(stored)) => [address, stored]
+    Access(address, stored: None) => [address]
+    Call(address, arguments, ..) => {
+      var operands = copy arguments
+      if address is Some(called) { mut operands.push(called) }
+      own operands
+    }
+    Other(operands) => copy operands
+  }
+}
+
+fn find_warm_values(described: body_uses.BodyUses) -> List[Bool] {
+  var is_warm: List[Bool] = List.filled(false, count: described.operations.length())
+  let warm = fn(value: ssa.ValueId) modifies is_warm {
+    if value.index < is_warm.length() { is_warm[value.index] = true }
+  }
+  for block in described.blocks {
+    if block.hotness is Cold { continue }
+    for step in block.steps { for operand in list_operands(step) { warm(operand) } }
+    for operand in block.operands { warm(operand) }
+  }
+  for processed in 0..described.operations.length() {
+    let index = described.operations.length() - 1 - processed
+    if is_warm[index] && described.operations[index] is Some(operation) {
+      for operand in operation.operands() { warm(operand.value) }
+    }
+  }
+  own is_warm
+}
+
+type Tally(savings: List[ParameterSavings], is_shared: List[Bool])
+
+fn Tally.save_constant(mut self, dependence: Dependence, saving: price.Saving) -> Option[Unit] {
+  if dependence is OnParameter(parameter) && mut self.savings.get_mut(parameter) is Some(savings) {
+    savings.constant = savings.constant.join(saving)?
+  }
+  Some(Unit)
+}
+
+fn Tally.save_access(mut self, parameter: Option[UInt64], saving: price.Saving) -> Option[Unit] {
+  if parameter is Some(index) && mut self.savings.get_mut(index) is Some(savings) {
+    savings.slot = savings.slot.join(saving)?
+  }
+  Some(Unit)
+}
+
+fn Tally.save_function(mut self, parameter: Option[UInt64], saving: price.Saving) -> Option[Unit] {
+  if parameter is Some(index) && mut self.savings.get_mut(index) is Some(savings) {
+    savings.function = savings.function.join(saving)?
+  }
+  Some(Unit)
+}
+
+fn Tally.share(mut self, parameter: Option[UInt64]) {
+  if parameter is Some(index) && index < self.is_shared.length() { self.is_shared[index] = true }
+}
+
+fn measure_known_call(argument_count: UInt64, hotness: block_hotness.Hotness) -> Option[price.Saving] {
+  let overhead = integers.checked_add(prices.call_cost, argument_count)?
+  price.Saving(once: integers.checked_multiply(overhead, 2)?, looping: 0, size: 0).repeat_at(hotness)
+}
+
+internal fn find_parameter(described: body_uses.BodyUses, value: ssa.ValueId) -> Option[UInt64] {
+  copy described.received.get(value.index)?
+}
+
+internal fn measure_savings(described: body_uses.BodyUses) -> Option[List[ParameterSavings]]
+  uses Panic, RunForever
+{
+  let dependences = find_dependences(described)
+  let successors: List[List[UInt64]] = described.blocks.map(fn(block) { copy block.successors })
+  let sizes = measure_dominated_sizes(described.blocks, successors)?
+  let incoming = graph.collect_incoming(successors)
+  let is_warm = find_warm_values(described)
+  let bases = find_bases(described)
+  let base_of = fn(address: ssa.ValueId) {
+    match bases.get(address.index) {
+      Some(base) => find_parameter(described, base)
+      None => None
+    }
+  }
+  var tally = Tally(
+    savings: List.filled(no_savings, count: described.parameter_count),
+    is_shared: List.filled(false, count: described.parameter_count),
+  )
+  for index, operation in described.operations.enumerate() {
+    if operation is Some(computed) && !(computed is Constant(..)) {
+      let time: UInt64 = if is_warm[index] { 1 } else { 0 }
+      mut tally.save_constant(dependences[index], price.Saving(once: time, looping: 0, size: 1))?
+      if bases[index].index == index {
+        for operand in computed.operands() { mut tally.share(base_of(operand.value)) }
+      }
+    }
+  }
+  for block in described.blocks {
+    let access = price.Saving(once: 1, looping: 0, size: 1).repeat_at(block.hotness)?
+    for step in block.steps {
+      match step {
+        Access(address, stored) => {
+          mut tally.save_access(base_of(address), access)?
+          if stored is Some(value) { mut tally.share(base_of(value)) }
+        }
+        Call(address, arguments, ..) => {
+          if address is Some(called) {
+            mut tally.save_function(copy described.loaded_through.get(called.index)?, measure_known_call(arguments.length(), block.hotness)?)?
+          }
+          for argument in arguments { mut tally.share(base_of(argument)) }
+        }
+        Other(operands) => for operand in operands { mut tally.share(base_of(operand)) }
+      }
+    }
+    if block.decided is Some(decided) && dependences.get(decided.index) is Some(dependence) {
+      let size = integers.checked_add(find_smaller_side(sizes, incoming, block.successors), 1)?
+      mut tally.save_constant(dependence, price.Saving(once: 1, looping: 0, size).repeat_at(block.hotness)?)?
+    }
+    for operand in block.operands { mut tally.share(base_of(operand)) }
+  }
+  let (savings, is_shared) = own tally
+  var measured: List[ParameterSavings] = List.with_capacity(savings.length())
+  for parameter, is_exposed in savings.zip(is_shared) {
+    mut measured.push(if is_exposed {
+      ParameterSavings(constant: parameter.constant, function: parameter.function, slot: price.nothing)
+    } else {
+      parameter
+    })
+  }
+  Some(own measured)
+}
+
+internal fn save_with(
+  measured: List[ParameterSavings], arguments: List[splicing.ArgumentFact],
+) -> Option[price.Saving] {
+  var total = price.nothing
+  for parameter, fact in measured.zip(arguments) {
+    total = match fact {
+      Unknown => total
+      Constant => total.join(parameter.constant)?
+      KnownFunction => total.join(parameter.function)?
+      SlotAddress => total.join(parameter.slot)?
+      ConstantSlot => total.join(parameter.slot)?.join(parameter.function)?
+    }
+  }
+  Some(total)
+}
+
+internal fn bound_savings(measured: List[ParameterSavings]) -> Option[price.Saving] {
+  var total = price.nothing
+  for savings in measured {
+    total = total.join(savings.constant.maximum(savings.slot.join(savings.function)?))?
+  }
+  Some(total)
+}
