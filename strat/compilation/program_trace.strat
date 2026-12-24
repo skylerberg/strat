@@ -1,0 +1,406 @@
+use codegen.backend
+use codegen.lowered
+use compilation
+use compilation.listed_names
+use core
+use core.identity
+use core.program
+use core.types
+use diagnostics.locations
+use mir.mir
+use prover
+use specialization
+use support.language
+use type_properties
+
+type TraceNode(
+  named: specialization.Named,
+  parent: Option[UInt64],
+  definition: Option[identity.DefinitionId],
+)
+
+type CalledSlot(slot: UInt64, node_index: UInt64)
+
+type TraceState(
+  nodes: List[TraceNode],
+  visited: Set[specialization.Named],
+  tables: Map[identity.DefinitionId, List[specialization.Provider]],
+  called_slots: Map[identity.DefinitionId, List[CalledSlot]],
+  reached_definitions: List[identity.DefinitionId],
+  reports: List[backend.Unshippable],
+)
+
+fn find_named_definition(named: specialization.Named) -> Option[identity.DefinitionId] {
+  match named {
+    ProgramEntry(main) => Some(main)
+    TestEntry(test_definition) => Some(test_definition)
+    Function(function) => Some(function.instance.definition)
+    Constant(constant) => Some(constant)
+    Part(..)
+    | Adapter(..)
+    | Routine(..)
+    | ProviderTable(..)
+    | ProviderEntry(..)
+    | LockedTable(..)
+    | LockedEntry(..)
+    | Callback(..)
+    | MethodTable(..)
+    | TestGroup(..)
+    | TestTable => None
+  }
+}
+
+fn find_todo_type_in_type(
+  core_definitions: program.Program,
+  type_value: types.Type,
+) -> Option[identity.DefinitionId]
+  uses Panic, RunForever
+{
+  let normalized = type_properties.normalize(
+    fn(id) { core_definitions.find_type_facts(id) },
+    bounds: type_properties.Bounds.none(),
+    type_value,
+  )
+  if type_properties.refinement_base(
+    fn(id) { type_properties.program_type_shape(core_definitions, id) },
+    normalized,
+  ) is Some(base) {
+    return find_todo_type_in_type(core_definitions, base)
+  }
+  match normalized {
+    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
+      if core_definitions.read_type(definition).shape is TodoType {
+        return Some(definition)
+      }
+      for argument in arguments {
+        if find_todo_type_in_type(core_definitions, argument) is Some(todo_type) {
+          return Some(todo_type)
+        }
+      }
+      None
+    }
+    Array(element, ..) | Storage(element) | Shared(element) | View(inner: element) | Mut(inner: element) =>
+      find_todo_type_in_type(core_definitions, element)
+    AnonymousTuple(elements) => {
+      for element in elements {
+        if find_todo_type_in_type(core_definitions, element) is Some(todo_type) {
+          return Some(todo_type)
+        }
+      }
+      None
+    }
+    Function(function_type) => {
+      for parameter in function_type.parameters {
+        if !parameter.is_proof && find_todo_type_in_type(core_definitions, parameter.type) is Some(todo_type) {
+          return Some(todo_type)
+        }
+      }
+      find_todo_type_in_type(core_definitions, function_type.return_type)
+    }
+    Primitive(_) | Never | GenericParameter(_) | Integer | Hole => None
+  }
+}
+
+fn find_body_todo_type(
+  core_definitions: program.Program,
+  substitution: types.Substitution,
+  body: mir.GraphBody,
+) -> Option[identity.DefinitionId]
+  uses Panic, RunForever
+{
+  for local in body.locals {
+    if local.kind is Source(storage: Proof, ..) {
+      continue
+    }
+    let concrete_type = specialization.canonicalize_type(
+      core_definitions,
+      specialization.substitute_type(core_definitions, substitution, local.local_type),
+    )
+    if find_todo_type_in_type(core_definitions, concrete_type) is Some(todo_type) {
+      return Some(todo_type)
+    }
+  }
+  None
+}
+
+fn locate_function_site(definition: identity.DefinitionId, origin: core.Origin) -> lowered.Site {
+  lowered.Site(
+    definition,
+    source_definition: definition,
+    position: lowered.SitePosition.Node(node: origin.node()),
+  )
+}
+
+fn TraceState.enqueue(mut self, named: specialization.Named, parent: Option[UInt64]) {
+  if mut self.visited.insert_new(copy named) {
+    let definition = find_named_definition(named)
+    mut self.nodes.push(TraceNode(named: copy named, parent, definition))
+  }
+}
+
+fn TraceState.enqueue_all(
+  mut self,
+  by_name: Map[specialization.Named, List[specialization.Named]],
+  named: specialization.Named,
+  parent: UInt64,
+) {
+  if by_name.get(named) is Some(targets) {
+    for target in targets {
+      mut self.enqueue(copy target, parent: Some(parent))
+    }
+  }
+}
+
+fn TraceState.reconstruct_way(self, node_index: UInt64) -> List[identity.DefinitionId]
+  uses Panic, RunForever
+{
+  var reversed: List[identity.DefinitionId] = []
+  var cursor: Option[UInt64] = Some(node_index)
+  while cursor is Some(index) {
+    let node = self.nodes[index]
+    if node.definition is Some(definition) {
+      if reversed.is_empty() || reversed[reversed.length() - 1] != definition {
+        mut reversed.push(definition)
+      }
+    }
+    cursor = node.parent
+  }
+  mut reversed.reverse()
+  reversed
+}
+
+fn TraceState.record_unfinished(
+  mut self,
+  file_table: locations.SourceMap,
+  node_index: UInt64,
+  unfinished: language.Unfinished,
+  site: lowered.Site,
+)
+  uses Panic, RunForever
+{
+  let position = compilation.resolve_position(file_table, site)
+  var way = self.reconstruct_way(node_index)
+  if way.is_empty() || way[way.length() - 1] != site.definition {
+    mut way.push(site.definition)
+  }
+  mut self.reports.push(
+    backend.Unshippable(
+      unfinished,
+      file: own position.file,
+      line: position.line,
+      column: position.column,
+      own way,
+    ),
+  )
+}
+
+fn TraceState.enqueue_provider_slot(
+  mut self,
+  by_name: Map[specialization.Named, List[specialization.Named]],
+  provider: specialization.Provider,
+  slot: UInt64,
+  caller_node: UInt64,
+) {
+  let entry_name = specialization.Named.ProviderEntry(provider: copy provider, slot)
+  mut self.enqueue_all(by_name, entry_name, parent: caller_node)
+}
+
+fn TraceState.record_provider_table(
+  mut self,
+  core_definitions: program.Program,
+  by_name: Map[specialization.Named, List[specialization.Named]],
+  provider: specialization.Provider,
+)
+  uses Panic
+{
+  let capability = core_definitions.read_provider(provider.implementation).capability
+  mut self.tables.get_or_insert(capability, default: []).push(copy provider)
+  let pending = match self.called_slots.get(capability) {
+    Some(slots) => copy slots
+    None => return
+  }
+  for called in pending {
+    mut self.enqueue_provider_slot(by_name, copy provider, called.slot, caller_node: called.node_index)
+  }
+}
+
+fn TraceState.record_capability_call(
+  mut self,
+  by_name: Map[specialization.Named, List[specialization.Named]],
+  capability: identity.DefinitionId,
+  slot: UInt64,
+  caller_node: UInt64,
+) {
+  let is_new = {
+    let slots = mut self.called_slots.get_or_insert(capability, default: [])
+    if slots.any(fn(entry) { entry.slot == slot }) {
+      false
+    } else {
+      mut slots.push(CalledSlot(slot, node_index: caller_node))
+      true
+    }
+  }
+  if !is_new {
+    return
+  }
+  let providers = match self.tables.get(capability) {
+    Some(entries) => copy entries
+    None => return
+  }
+  for provider in providers {
+    mut self.enqueue_provider_slot(by_name, provider, slot, caller_node)
+  }
+}
+
+fn TraceState.scan_body(
+  mut self,
+  file_table: locations.SourceMap,
+  by_name: Map[specialization.Named, List[specialization.Named]],
+  node_index: UInt64,
+  definition: identity.DefinitionId,
+  body: mir.GraphBody,
+)
+  uses Panic, RunForever
+{
+  for block in body.blocks {
+    for statement in block.statements {
+      match statement.kind {
+        Basic(Echo(_)) => mut self.record_unfinished(
+          file_table,
+          node_index,
+          language.Unfinished.Echo,
+          locate_function_site(definition, statement.origin),
+        )
+        Basic(Call(call, ..)) => {
+          if call.callee.target is CapabilityMethod(capability, slot, ..) {
+            mut self.record_capability_call(by_name, capability, slot, caller_node: node_index)
+          }
+        }
+        _ => {}
+      }
+    }
+    if block.terminator is Todo(None) {
+      mut self.record_unfinished(
+        file_table,
+        node_index,
+        language.Unfinished.Todo,
+        locate_function_site(definition, block.terminator_origin),
+      )
+    }
+  }
+}
+
+fn TraceState.visit_function(
+  mut self,
+  core_definitions: program.Program,
+  file_table: locations.SourceMap,
+  bodies: mir.CheckedTable,
+  by_name: Map[specialization.Named, List[specialization.Named]],
+  node_index: UInt64,
+  function: specialization.FunctionName,
+)
+  uses Panic, RunForever
+{
+  let Some(checked) = bodies.find_instance_body(function.instance) else {
+    return
+  }
+  let reader = listed_names.NameReader(definitions: core_definitions)
+  let substitution = reader.make_substitution(function.instance)
+  let definition = function.instance.definition
+  let graph = checked.graph()
+  if find_body_todo_type(core_definitions, substitution, graph.root) is Some(todo_type) {
+    mut self.record_unfinished(
+      file_table,
+      node_index,
+      language.Unfinished.Todo,
+      lowered.Site(
+        definition: todo_type,
+        source_definition: todo_type,
+        position: lowered.SitePosition.Definition,
+      ),
+    )
+    return
+  }
+  mut self.scan_body(file_table, by_name, node_index, definition, graph.root)
+  for lambda in graph.lambdas {
+    if find_body_todo_type(core_definitions, substitution, lambda.body) is Some(todo_type) {
+      mut self.record_unfinished(
+        file_table,
+        node_index,
+        language.Unfinished.Todo,
+        lowered.Site(
+          definition: todo_type,
+          source_definition: todo_type,
+          position: lowered.SitePosition.Definition,
+        ),
+      )
+    } else {
+      mut self.scan_body(file_table, by_name, node_index, definition, lambda.body)
+    }
+  }
+  mut self.enqueue_all(by_name, specialization.Named.Function(copy function), parent: node_index)
+}
+
+internal fn trace_program(
+  core_definitions: program.Program,
+  file_table: locations.SourceMap,
+  evaluations: compilation.Evaluations,
+  bodies: mir.CheckedTable,
+  listed: List[compilation.ListedName],
+  main: identity.DefinitionId,
+) -> backend.ProgramTrace
+  uses Panic, RunForever
+{
+  var by_name: Map[specialization.Named, List[specialization.Named]] = Map.with_capacity(listed.length())
+  for entry in listed {
+    mut by_name.insert(copy entry.named, copy entry.names)
+  }
+  var state = TraceState(
+    nodes: List.with_capacity(listed.length()),
+    visited: Set.with_capacity(listed.length()),
+    tables: Map.with_capacity(16),
+    called_slots: Map.with_capacity(16),
+    reached_definitions: List.with_capacity(listed.length()),
+    reports: [],
+  )
+  mut state.enqueue(specialization.Named.ProgramEntry(main), parent: None)
+  var head: UInt64 = 0
+  while head < state.nodes.length() {
+    let node_index = head
+    head += 1
+    let named = copy state.nodes[node_index].named
+    let definition = state.nodes[node_index].definition
+    if definition is Some(reached) {
+      mut state.reached_definitions.push(reached)
+    }
+    match named {
+      ProviderTable(provider) => mut state.record_provider_table(core_definitions, by_name, provider)
+      ProviderEntry(..) => {}
+      Function(function) => mut state.visit_function(
+        core_definitions,
+        file_table,
+        bodies,
+        by_name,
+        node_index,
+        function,
+      )
+      Constant(constant) => {
+        if evaluations.outcomes.get(prover.Evaluation.ConstantValue(constant)) is Some(Unfinished(TodoReached(site, ..))) {
+          mut state.record_unfinished(
+            file_table,
+            node_index,
+            language.Unfinished.Todo,
+            lowered.Site(
+              definition: site.definition,
+              source_definition: site.definition,
+              position: lowered.SitePosition.Node(site.node),
+            ),
+          )
+        }
+        mut state.enqueue_all(by_name, named, parent: node_index)
+      }
+      _ => mut state.enqueue_all(by_name, named, parent: node_index)
+    }
+  }
+  backend.ProgramTrace.finish(own state.reached_definitions, own state.reports)
+}
