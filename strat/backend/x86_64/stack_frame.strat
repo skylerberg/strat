@@ -1,6 +1,7 @@
 use backend.profile
 use backend.registers
 use backend.scalar
+use backend.selection.frame_layout
 use backend.selection.spills
 use backend.ssa
 use backend.stack_slots
@@ -34,39 +35,7 @@ internal fn describe_problem(
   )
 }
 
-let page_bytes: UInt64 = 4096
-
-let largest_unprobed_frame: UInt64 = 3072
-
 let saved_register_bytes: UInt64 = 8
-
-internal type SlotOffset(bytes: UInt64)
-  invariant bytes <= ssa.greatest_stack_bytes
-
-internal type Frame(
-  slots: List[SlotOffset],
-  spills: List[SlotOffset],
-  saved: List[registers.PhysicalRegister],
-  bytes: UInt64,
-)
-  invariant bytes + saved_register_bytes * saved.length() <= ssa.greatest_stack_bytes
-
-internal fn Frame.pointer_distance(self) -> UInt64
-  ensures result <= ssa.greatest_stack_bytes
-{
-  self.bytes + saved_register_bytes * self.saved.length()
-}
-
-internal type FrameError = LargerThanStack
-
-internal fn align_up(offset: UInt64, alignment: UInt64) -> UInt64
-  requires alignment >= 1 && offset + alignment <= UInt64.maximum
-  ensures offset <= result && result < offset + alignment
-  cost time O(1)
-{
-  let excess = offset % alignment
-  if excess == 0 { offset } else { offset + (alignment - excess) }
-}
 
 internal fn is_general(physical: registers.PhysicalRegister) -> Bool
   cost time O(1)
@@ -98,56 +67,26 @@ internal fn describe_need(block: machine.CodeBlock) -> registers.Need {
 }
 
 internal fn arrange_frame(
-  selection: Selection,
-  placement: stack_slots.Placement,
-  proposal: registers.Proposal,
-) -> Result[Frame, FrameError] {
+  selection: Selection, placement: stack_slots.Placement, proposal: registers.Proposal,
+) -> Option[frame_layout.Frame] {
   let saved = proposal.list_saved(selection.problem.callee_saved)
-  if selection.outgoing_bytes > ssa.greatest_stack_bytes
-    || proposal.spill_slots.length() > ssa.greatest_stack_bytes
-    || saved.length() > ssa.greatest_stack_bytes / saved_register_bytes
-  {
-    return Err(FrameError.LargerThanStack)
-  }
-  let base = align_up(selection.outgoing_bytes, alignment: 16)
-  if base > ssa.greatest_stack_bytes || placement.bytes > ssa.greatest_stack_bytes - base {
-    return Err(FrameError.LargerThanStack)
-  }
-  var slots: List[SlotOffset] = []
-  for offset in placement.offsets {
-    if offset > ssa.greatest_stack_bytes - base {
-      return Err(FrameError.LargerThanStack)
-    }
-    mut slots.push(SlotOffset(base + offset))
-  }
-  let plan = spills.plan_spills(proposal)
-  let first_spill = align_up(base + placement.bytes, alignment: 16)
-  let saved_bytes = saved_register_bytes * saved.length()
-  let total = align_up(first_spill + plan.bytes() + saved_bytes, alignment: 16)
-  if total > ssa.greatest_stack_bytes {
-    return Err(FrameError.LargerThanStack)
-  }
-  let bytes = total - saved_bytes
-  var spill_offsets: List[SlotOffset] = []
-  for offset in plan.list_offsets(start: first_spill, end: bytes) {
-    mut spill_offsets.push(SlotOffset(offset))
-  }
-  Ok(Frame(own slots, spills: own spill_offsets, own saved, bytes))
+  let saved_bytes = integers.checked_multiply(saved.length(), saved_register_bytes)?
+  let slots = frame_layout.place_slots(placement, selection.outgoing_bytes)?
+  frame_layout.lay_out(own slots, spills.plan_spills(proposal), own saved, saved_bytes)
 }
 
-internal fn enter_frame(frame: Frame, is_restored: Bool) -> Option[encoding.Code] {
+internal fn enter_frame(frame: frame_layout.Frame, is_restored: Bool) -> Option[encoding.Code] {
   var code = encoding.Code.empty()
   mut code.encode(encoding.push_register(encoding.rbp))
   mut code.encode(encoding.move(encoding.rbp, encoding.rsp))
-  var bytes = frame.bytes
+  let unsaved_bytes = frame.bytes - frame.saved_bytes
   if is_restored {
     for register in frame.saved {
       mut code.encode(encoding.push_register(register_from(register)))
     }
-  } else if bytes > 0 {
-    bytes = frame.pointer_distance()
   }
-  if bytes > largest_unprobed_frame {
+  let bytes = if is_restored || unsaved_bytes == 0 { unsaved_bytes } else { frame.bytes }
+  if bytes > frame_layout.largest_unprobed_frame {
     mut code.append(probe_pages(bytes)?)
   } else if bytes > 0 {
     lower_stack(mut code, bytes)
@@ -178,18 +117,18 @@ fn touch_stack(code: mut encoding.Code) {
 internal fn exhaust_stack() -> List[rendering.Piece] {
   let probe: UInt64 = 0
   var code = encoding.Code.empty()
-  lower_stack(mut code, page_bytes)
+  lower_stack(mut code, frame_layout.probe_interval)
   touch_stack(mut code)
   [rendering.Piece.Label(probe), rendering.Piece.Straight(own code), rendering.Piece.Jump(jump: encoding.Jump.Always, target: probe)]
 }
 
 fn probe_pages(bytes: UInt64) -> Option[encoding.Code] {
-  let pages = bytes / page_bytes
+  let pages = bytes / frame_layout.probe_interval
   var code = encoding.Code.empty()
   touch_stack(mut code)
   if pages > 0 {
     var page = encoding.Code.empty()
-    lower_stack(mut page, page_bytes)
+    lower_stack(mut page, frame_layout.probe_interval)
     touch_stack(mut page)
     mut page.encode(encoding.arithmetic_immediate(
       encoding.Arithmetic.Subtract,
@@ -200,28 +139,25 @@ fn probe_pages(bytes: UInt64) -> Option[encoding.Code] {
     mut code.encode(encoding.constant(encoding.Place.InRegister(encoding.r11), pages))
     mut code.repeat_while(encoding.Condition.NotEqual, page)?
   }
-  if bytes % page_bytes > 0 {
-    lower_stack(mut code, bytes % page_bytes)
+  if bytes % frame_layout.probe_interval > 0 {
+    lower_stack(mut code, bytes % frame_layout.probe_interval)
     touch_stack(mut code)
   }
   Some(own code)
 }
 
-internal fn restore_frame(frame: Frame) -> Option[encoding.Code] {
+internal fn restore_frame(frame: frame_layout.Frame) -> Option[encoding.Code] {
   var code = encoding.Code.empty()
-  let is_lowered = frame.bytes > 0
+  let is_lowered = frame.bytes > frame.saved_bytes
   if is_lowered && frame.saved.is_empty() {
     mut code.encode(encoding.move(encoding.rsp, encoding.rbp))
   } else if is_lowered {
-    let saved_bytes = integers.try_from_integer[Int32, UInt64](
-      integers.checked_multiply(frame.saved.length(), 8)?,
-    ).ok()?
     mut code.load_address(
       encoding.rsp,
       encoding.Memory.Based(
         base: encoding.rbp,
         index: None,
-        displacement: integers.checked_subtract(0, saved_bytes)?,
+        displacement: -integers.from_integer[Int32, UInt64](frame.saved_bytes),
       ),
     )
   }
@@ -232,7 +168,7 @@ internal fn restore_frame(frame: Frame) -> Option[encoding.Code] {
   Some(own code)
 }
 
-internal fn cross_boundary(frame: Frame, crossing: Option[registers.Crossing]) -> Option[encoding.Code] {
+internal fn cross_boundary(frame: frame_layout.Frame, crossing: Option[registers.Crossing]) -> Option[encoding.Code] {
   match crossing {
     Some(Enter(is_restored)) => enter_frame(frame, is_restored)
     Some(Leave) => restore_frame(frame)
@@ -242,24 +178,26 @@ internal fn cross_boundary(frame: Frame, crossing: Option[registers.Crossing]) -
 
 let largest_slot_offset: Int32 = 0x6000_0000
 
-internal fn Frame.locate(self, displacement: Int32, index: Option[encoding.Index]) -> encoding.Memory
+internal fn locate_in_frame(
+  frame: frame_layout.Frame, displacement: Int32, index: Option[encoding.Index],
+) -> encoding.Memory
   requires -machine.largest_displacement <= displacement && displacement <= largest_slot_offset
 {
   let from_stack = encoding.Memory.Based(base: encoding.rsp, index, displacement)
   let from_pointer = encoding.Memory.Based(
     base: encoding.rbp,
     index,
-    displacement: displacement - integers.from_integer[Int32, UInt64](self.pointer_distance()),
+    displacement: displacement - integers.from_integer[Int32, UInt64](frame.bytes),
   )
   if from_pointer.trailing_bytes() < from_stack.trailing_bytes() { from_pointer } else { from_stack }
 }
 
-internal fn Frame.place(self, location: registers.Location) -> Option[encoding.Place] {
+internal fn place_in_frame(frame: frame_layout.Frame, location: registers.Location) -> Option[encoding.Place] {
   match location {
     InRegister(physical) => Some(encoding.Place.InRegister(register_from(physical)))
     InSpillSlot(slot) => {
-      let offset = self.spills.get(slot)?
-      Some(encoding.Place.InMemory(self.locate(integers.from_integer[Int32, UInt64](offset.bytes), index: None)))
+      let offset = frame.spills.get(slot)?
+      Some(encoding.Place.InMemory(locate_in_frame(frame, integers.from_integer[Int32, UInt64](offset.bytes), index: None)))
     }
   }
 }
@@ -286,7 +224,7 @@ fn Cursor.take_index(
 }
 
 fn Cursor.take_memory(
-  mut self, frame: Frame, is_framed: Bool, locations: registers.StepLocations, address: machine.Address,
+  mut self, frame: frame_layout.Frame, is_framed: Bool, locations: registers.StepLocations, address: machine.Address,
 ) -> Option[encoding.Place] {
   let displacement = address.displacement.bytes
   let memory = match address.base {
@@ -296,9 +234,9 @@ fn Cursor.take_memory(
       encoding.Memory.Based(base, index: scaled, displacement).with_shortest_base()
     }
     SlotBase(slot, index) => {
-      let start = frame.slots.get(slot)?
+      let start = frame.slots.offsets.get(slot)?
       let scaled = mut self.take_index(locations, index)?
-      frame.locate(integers.from_integer[Int32, UInt64](start.bytes) + displacement, scaled)
+      locate_in_frame(frame, integers.from_integer[Int32, UInt64](start.bytes) + displacement, scaled)
     }
     SymbolBase(item) => encoding.Memory.AtSymbol(referent: symbol.Referent.Defined(item), offset: displacement)
     IncomingArguments if is_framed =>
@@ -314,7 +252,7 @@ internal type LocatedOperands(
 )
 
 internal fn locate(
-  frame: Frame, is_framed: Bool, operands: List[machine.Operand], locations: registers.StepLocations,
+  frame: frame_layout.Frame, is_framed: Bool, operands: List[machine.Operand], locations: registers.StepLocations,
 ) -> Option[LocatedOperands] {
   var cursor = Cursor(register: 0, place: 0)
   var located = LocatedOperands(places: List.with_capacity(operands.length()), written: [], writes_memory: false)
@@ -330,7 +268,7 @@ internal fn locate(
       Located(_) => {
         let location = locations.places.get(cursor.place)?
         cursor.place += 1
-        frame.place(location)?
+        place_in_frame(frame, location)?
       }
       Loaded(address) => mut cursor.take_memory(frame, is_framed, locations, address)?
       Stored(address) => {
@@ -356,7 +294,6 @@ internal type Selection(
   blocks: List[machine.CodeBlock],
   constants: List[Option[machine.Instruction]],
   outgoing_bytes: UInt64,
-  returned: UInt64,
 )
   invariant blocks.length() == problem.blocks.length()
   invariant constants.length() == problem.constants.length()
