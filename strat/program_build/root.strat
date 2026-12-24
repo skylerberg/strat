@@ -48,11 +48,14 @@ fn describe_object_error(error: contents.ObjectError) -> String {
 }
 
 fn list_names(
-  definitions: core.Program, lowered: program.LoweredProgram, runtime: build.Runtime, linked: List[object.Fragment],
+  definitions: core.Program,
+  functions: Map[symbol.Symbol, String],
+  runtime: build.Runtime,
+  linked: List[object.Fragment],
 ) -> Map[symbol.Symbol, String]
   uses Panic
 {
-  var names = copy lowered.names
+  var names = copy functions
   for routine in runtime.routines { mut names.insert(routine.symbol, copy routine.name) }
   for fragment in linked { mut names.insert(fragment.symbol, "`${fragment.name}` of foreign code") }
   for function in adapters.list_functions(definitions) {
@@ -152,50 +155,39 @@ fn list_traced_tables(origins: Map[symbol.Symbol, program.Origin]) -> Set[symbol
   own tables
 }
 
-fn list_unwalked(runtime: build.Runtime, lowered: program.LoweredProgram) -> Set[symbol.Symbol] {
+fn list_unwalked[Produced: Storable](
+  runtime: build.Runtime, lowered: program.LoweredProgram[Produced],
+) -> Set[symbol.Symbol] {
   var unwalked: Set[symbol.Symbol] = []
   for routine in runtime.routines { mut unwalked.insert(routine.symbol) }
-  for function in lowered.bodies.keys() {
+  for function in lowered.functions.keys() {
     if lowered.origins.get(function) is None | Some(Structural(_)) { mut unwalked.insert(function) }
   }
   own unwalked
 }
 
-fn collect_program(
-  lowered: own program.LoweredProgram, runtime: own build.Runtime, goal: build.Goal, linked: own List[object.Fragment],
-) -> generation.Program {
-  let (bodies, names, fragments: static_data, ..) = own lowered
-  var code: Map[symbol.Symbol, higher_order.NamedBody] = Map.with_capacity(bodies.length())
-  for function, body in own bodies {
-    let name = (copy names.get(function)).unwrap_or("")
-    mut code.insert(function, higher_order.NamedBody(own name, own body))
-  }
-  var assembled: Map[symbol.Symbol, generation.NamedDraft] = [:]
-  for routine in own runtime.routines {
-    let (symbol: function, name, lowered: written) = own routine
-    match own written {
-      Written(body) => mut code.insert(function, higher_order.NamedBody(own name, own body))
-      Assembled(draft) => mut assembled.insert(function, generation.NamedDraft(own name, own draft))
-    }
-  }
-  var fragments = own linked
-  mut fragments.append(own runtime.fragments)
-  for _, fragment in own static_data { mut fragments.push(own fragment) }
+fn list_roots(goal: build.Goal) -> List[symbol.Symbol] {
   var roots = [goal.entry()]
   for routine in [symbol.BufferRoutine.Allocate, symbol.BufferRoutine.Free] {
     mut roots.push(symbol.buffer_routine_symbol(routine))
   }
-  generation.Program(bodies: own code, own assembled, own fragments, own roots)
+  own roots
 }
 
-fn lower_program(
+fn name_body(function: own program.LoweredFunction) -> higher_order.NamedBody {
+  higher_order.NamedBody(name: own function.name, body: own function.body)
+}
+
+fn lower_program[State, Produced: Storable](
   definitions: core.Program,
   evaluations: compilation.Evaluations,
   instances: Set[specialization.Instance],
   bodies: mir.CheckedTable,
   entries: program.Entries,
   trusts_proofs: Bool,
-) -> Result[program.LoweredProgram, preparation.Failure]
+  start_consumer: (fn() -> State uses Panic),
+  consume: (fn(mut State, own program.LoweredFunction) -> Produced uses Panic),
+) -> Result[program.LoweredProgram[Produced], preparation.Failure]
   uses Environment, Panic, RunForever, Tasks
 {
   let evaluate = fn(constant: identity.DefinitionId) {
@@ -210,7 +202,7 @@ fn lower_program(
   }
   program.lower(
     definitions, bodies, instances, Some(copy entries), evaluate, trusts_proofs,
-    worker_count: Environment.platform().processor_count,
+    worker_count: Environment.platform().processor_count, start_consumer, consume,
   ).map_error(fn(failure) {
     preparation.Failure.FailedBuild(match own failure {
       Unlowered(name, error) => "compiler bug: ${name} cannot be lowered: ${json.encode(error).unwrap_or("")}"
@@ -220,37 +212,76 @@ fn lower_program(
   })
 }
 
-type LoweredBuild(
-  lowered: program.LoweredProgram,
-  linked: resolution.Linkage,
+fn split_routines(runtime: own build.Runtime) -> generation.Routines {
+  var bodies: Map[symbol.Symbol, higher_order.NamedBody] = [:]
+  var assembled: Map[symbol.Symbol, generation.NamedDraft] = [:]
+  for routine in own runtime.routines {
+    let (symbol: function, name, lowered: written) = own routine
+    match own written {
+      Written(body) => mut bodies.insert(function, higher_order.NamedBody(own name, own body))
+      Assembled(draft) => mut assembled.insert(function, generation.NamedDraft(own name, own draft))
+    }
+  }
+  generation.Routines(own bodies, own assembled)
+}
+
+type LoweredBuild[Produced: Storable](
+  lowered: program.LoweredProgram[Produced],
+  data: List[object.Fragment],
+  undefined: List[String],
   site_tables: List[object.Fragment],
   names: Map[symbol.Symbol, String],
 )
 
-fn lower_prepared(
-  prepared: own preparation.Prepared, target: build.Target, compiler: c_compiler.Compiler, runtime: build.Runtime,
+fn lower_prepared[State, Produced: Storable](
+  prepared: own preparation.Prepared,
+  target: build.Target,
+  compiler: c_compiler.Compiler,
+  runtime: build.Runtime,
   output: Output,
-) -> Result[LoweredBuild, preparation.Failure]
+  start_consumer: (fn() -> State uses Panic),
+  consume: (fn(mut State, own program.LoweredFunction) -> Produced uses Panic),
+) -> Result[LoweredBuild[Produced], preparation.Failure]
   uses Environment, FileRead, Panic, Processes, RunForever, Tasks
 {
   let (definitions, files, evaluations, instances, bodies, foreign_units, are_proved) = own prepared
   let trusts_proofs = are_proved && output.build_profile is Release
-  let lowered = lower_program(definitions, evaluations, instances, bodies, output.entries, trusts_proofs)?
-  let linked = link_foreign(target, compiler, foreign_units, runtime)
+  var lowered = lower_program(
+    definitions, evaluations, instances, bodies, output.entries, trusts_proofs, start_consumer, consume,
+  )?
+  let (fragments: linked, undefined) = own link_foreign(target, compiler, foreign_units, runtime)
     .map_error(fn(message) { preparation.Failure.FailedBuild(own message) })?
   let site_tables = render_sites(files, lowered.origins)
-  let names = list_names(definitions, lowered, runtime, linked.fragments)
-  Ok(LoweredBuild(own lowered, own linked, own site_tables, own names))
+  let names = list_names(definitions, lowered.names, runtime, linked)
+  var data = own linked
+  mut data.append_items(runtime.fragments)
+  let static_data = own lowered.fragments
+  lowered.fragments = [:]
+  for _, fragment in own static_data { mut data.push(own fragment) }
+  Ok(LoweredBuild(own lowered, own data, own undefined, own site_tables, own names))
 }
 
-fn find_stored_code(
-  store: mut database.Store, origins: Map[symbol.Symbol, program.Origin],
+fn list_owners(definitions: core.Program) -> List[identity.StableKey] {
+  var owners: List[identity.StableKey] = []
+  for id in definitions.types.keys() { mut owners.push(id.stable_key()) }
+  for id in definitions.constants.keys() { mut owners.push(id.stable_key()) }
+  for id in definitions.functions.keys() { mut owners.push(id.stable_key()) }
+  for id in definitions.tests.keys() { mut owners.push(id.stable_key()) }
+  for id in definitions.test_providers.keys() { mut owners.push(id.stable_key()) }
+  for id in definitions.capabilities.keys() { mut owners.push(id.stable_key()) }
+  for id in definitions.operations.keys() { mut owners.push(id.stable_key()) }
+  for id in definitions.implementations.keys() { mut owners.push(id.stable_key()) }
+  for id in definitions.implementation_methods.keys() { mut owners.push(id.stable_key()) }
+  for id in definitions.helpers.keys() { mut owners.push(id.stable_key()) }
+  mut owners.sort_unique()
+  own owners
+}
+
+fn load_stored_code(
+  store: mut database.Store, owners: List[identity.StableKey],
 ) -> Result[Map[symbol.Symbol, generation.StoredCode], kv.Error]
   uses Panic, RunForever
 {
-  var owners: List[identity.StableKey] = List.with_capacity(origins.length())
-  for origin in origins.values() { mut owners.push(origin.definition().stable_key()) }
-  mut owners.sort_unique()
   let rows = mut store.list_machine_code(owners)?
   var stored: Map[symbol.Symbol, generation.StoredCode] = Map.with_capacity(rows.length())
   for row in own rows {
@@ -278,21 +309,98 @@ fn store_code(
   mut store.write_machine_code(writes)
 }
 
-fn generate_code(
-  store: mut database.Store,
+type Compiled(
+  code: List[object.Fragment],
+  data: List[object.Fragment],
+  undefined: List[String],
+  names: Map[symbol.Symbol, String],
+)
+
+fn restrict_lines(
+  code: own List[object.Fragment], traced: Set[symbol.Symbol], unwalked: Set[symbol.Symbol],
+) -> List[object.Fragment] {
+  var fragments = own code
+  for fragment in mut fragments {
+    if unwalked.contains(fragment.symbol) { fragment.lines = None }
+    if mut fragment.lines is Some(lines) { mut lines.retain(fn(line) { traced.contains(line.sites) }) }
+  }
+  own fragments
+}
+
+fn compile_release(
+  prepared: own preparation.Prepared,
   target: build.Target,
-  build_profile: profile.Profile,
-  code: own generation.Program,
-  origins: Map[symbol.Symbol, program.Origin],
-) -> Result[List[object.Fragment], preparation.Failure]
-  uses Environment, Panic, RunForever, Tasks
+  compiler: c_compiler.Compiler,
+  goal: build.Goal,
+  output: Output,
+  report_progress: (fn(workspace.Progress) uses generic Granted),
+) -> Result[Compiled, preparation.Failure]
+  uses Environment, FileRead, Panic, Processes, RunForever, Tasks, generic Granted
 {
-  let worker_count = Environment.platform().processor_count
-  if build_profile is Release { return Ok(generation.generate_release(target, own code, worker_count)) }
-  let stored = find_stored_code(mut store, origins).map_error(fn(error) { preparation.Failure.Store(own error) })?
-  let (fragments, fresh) = own generation.generate_development(target, own code, own stored, worker_count)
+  report_progress(workspace.Progress.Activity(text: "lowering code"))
+  let runtime = build.lower_runtime(target, goal)
+  let (lowered, data, undefined, site_tables, names) = lower_prepared(
+    own prepared, target, compiler, runtime, output, start_consumer: fn() { Unit },
+    consume: fn(_, function) { name_body(own function) },
+  )?
+  let traced = list_traced_tables(lowered.origins)
+  let unwalked = list_unwalked(runtime, lowered)
+  let (bodies: runtime_bodies, assembled) = own split_routines(own runtime)
+  var bodies = own lowered.functions
+  for function, named in own runtime_bodies { mut bodies.insert(function, own named) }
+  report_progress(workspace.Progress.StageEnded)
+  report_progress(workspace.Progress.Activity(text: "generating code"))
+  let whole = generation.Program(own bodies, own assembled, fragments: copy data, roots: list_roots(goal))
+  let generated = generation.generate_release(target, own whole, Environment.platform().processor_count)
+  report_progress(workspace.Progress.StageEnded)
+  var fragments = own data
+  mut fragments.append(own site_tables)
+  Ok(Compiled(code: restrict_lines(own generated, traced, unwalked), data: own fragments, own undefined, own names))
+}
+
+fn compile_development(
+  store: mut database.Store,
+  prepared: own preparation.Prepared,
+  target: build.Target,
+  compiler: c_compiler.Compiler,
+  goal: build.Goal,
+  output: Output,
+  report_progress: (fn(workspace.Progress) uses generic Granted),
+) -> Result[Compiled, preparation.Failure]
+  uses Environment, FileRead, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  report_progress(workspace.Progress.Activity(text: "generating code"))
+  let stored = load_stored_code(mut store, list_owners(prepared.definitions))
+    .map_error(fn(error) { preparation.Failure.Store(own error) })?
+  let start_consumer = fn() {
+    let buffer: List[UInt8] = []
+    buffer
+  }
+  let generate = fn(buffer: mut List[UInt8], function: own program.LoweredFunction) {
+    let name = copy function.symbol
+    generation.generate_function(target, name, name_body(own function), stored, mut buffer)
+  }
+  let runtime = build.lower_runtime(target, goal)
+  let (lowered, data, undefined, site_tables, names) = lower_prepared(
+    own prepared, target, compiler, runtime, output, start_consumer, consume: generate,
+  )?
+  let traced = list_traced_tables(lowered.origins)
+  let unwalked = list_unwalked(runtime, lowered)
+  let (functions, origins, ..) = own lowered
+  var generated: List[object.Fragment] = List.with_capacity(functions.length())
+  var fresh: List[generation.StoredCode] = []
+  for _, function in own functions {
+    mut generated.push(own function.fragment)
+    if own function.fresh is Some(code) { mut fresh.push(own code) }
+  }
   store_code(mut store, origins, own fresh).map_error(fn(error) { preparation.Failure.Store(own error) })?
-  Ok(own fragments)
+  let worker_count = Environment.platform().processor_count
+  mut generated.append(generation.generate_routines(target, split_routines(own runtime), worker_count))
+  let code = generation.retain_reached(own generated, data, list_roots(goal))
+  report_progress(workspace.Progress.StageEnded)
+  var fragments = own data
+  mut fragments.append(own site_tables)
+  Ok(Compiled(code: restrict_lines(own code, traced, unwalked), data: own fragments, own undefined, own names))
 }
 
 public fn build_executable(
@@ -307,25 +415,12 @@ public fn build_executable(
   let target = build.Target.from_system(compiler.system, compiler.x86_64_level)
     .ok_or(preparation.Failure.FailedBuild("this system has no native backend"))?
   let goal = if output.entries is Tests(..) { build.Goal.TestRunner } else { build.Goal.Program }
-  report_progress(workspace.Progress.Activity(text: "lowering code"))
-  let runtime = build.lower_runtime(target, goal)
-  let (lowered, linked, site_tables, names) = lower_prepared(own prepared, target, compiler, runtime, output)?
-  let traced = list_traced_tables(lowered.origins)
-  let unwalked = list_unwalked(runtime, lowered)
-  let (fragments: linked_fragments, undefined) = own linked
-  let origins = copy lowered.origins
-  let code = collect_program(own lowered, own runtime, goal, own linked_fragments)
-  var fragments = copy code.fragments
-  report_progress(workspace.Progress.StageEnded)
-  report_progress(workspace.Progress.Activity(text: "generating code"))
-  for generated in own generate_code(mut store, target, output.build_profile, own code, origins)? {
-    var fragment = own generated
-    if unwalked.contains(fragment.symbol) { fragment.lines = None }
-    if mut fragment.lines is Some(lines) { mut lines.retain(fn(line) { traced.contains(line.sites) }) }
-    mut fragments.push(own fragment)
+  let (code, data, undefined, names) = match output.build_profile {
+    Release => compile_release(own prepared, target, compiler, goal, output, report_progress)?
+    Development => compile_development(mut store, own prepared, target, compiler, goal, output, report_progress)?
   }
-  mut fragments.append(own site_tables)
-  report_progress(workspace.Progress.StageEnded)
+  var fragments = own data
+  mut fragments.append(own code)
   report_progress(workspace.Progress.Activity(text: "linking"))
   build.link_executable(output.path, target, goal, own fragments)
     .map_error(fn(error) { preparation.Failure.FailedBuild(describe_build_error(error, names, undefined)) })?
