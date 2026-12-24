@@ -1088,6 +1088,9 @@ and exit with status 101 plus a stack trace.
   shifts, out-of-bounds indexing or slicing, and missing map keys panic at
   runtime instead of requiring a proof. Loop iteration and specification
   expressions remain proven.
+- A function without `uses Panic` is proved free of these failures, so a
+  release build omits its checks. A development build and a build with
+  `--skip-proofs` keep every check.
 
 ```strat
 fn largest(items: List[Int64]) -> Int64
