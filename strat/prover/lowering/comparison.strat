@@ -7,7 +7,6 @@ use prover.logic
 use prover.lowering
 use prover.lowering.callees
 use prover.lowering.analysis
-use prover.lowering.formula
 use prover.lowering.hash_encoding
 use prover.lowering.invariants
 use prover.lowering.spec
@@ -33,6 +32,220 @@ fn equality_is_identity(model: lowering.ProgramModel, subject: types.Type) -> Bo
   operations.has_componentwise_equality(fn(id) { type_properties.program_type_shape(model.core_definitions, id) }, subject, fn(leaf) { encoding.is_equality_identity(leaf) })
 }
 
+fn structural_subject(value_type: types.Type) -> types.Type {
+  let subject = types.erase_views(value_type).widen()
+  if terms.SequenceModel.of_builtin(subject) is Some(sequence) { return encoding.sequence_type(sequence.element_type) }
+  let model = match type_properties.known_type(subject) {
+    Some(Map) => well_known.Item.FiniteMap
+    Some(Set) => well_known.Item.FiniteSet
+    _ => return copy subject
+  }
+  let Named(applied) = subject else { return copy subject }
+  types.Type.Named(types.AppliedType(
+    definition: identity.DefinitionId.Type(identity.make_well_known_key(model)), arguments: copy applied.arguments,
+  ))
+}
+
+fn list_compared_parts(
+  model: lowering.ProgramModel, operation: language.StructuralOperation.Equal | language.StructuralOperation.Ordered, subject: types.Type,
+) -> List[types.Type]
+  uses Panic
+{
+  if encoding.sequence_element(subject) is Some(element) {
+    let head = structural_subject(element)
+    return if operation is Ordered { [own head, copy subject] } else { [own head] }
+  }
+  let find_type = fn(id: identity.DefinitionId.Type) { type_properties.program_type_shape(model.core_definitions, id) }
+  let bound = if operation is Ordered { language.Bound.Ordered } else { language.Bound.Equal }
+  match operations.components(find_type, subject, bound) {
+    Ok(Some(parts)) => parts.map(fn(part) { structural_subject(part) })
+    _ => []
+  }
+}
+
+fn depends_on(
+  model: lowering.ProgramModel, operation: language.StructuralOperation.Equal | language.StructuralOperation.Ordered,
+  subject: types.Type, dependency: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  var pending = list_compared_parts(model, operation, subject)
+  var visited: Set[types.Type] = []
+  while mut pending.try_pop() is Some(part) {
+    if part == dependency { return true }
+    if mut visited.insert_new(copy part) { mut pending.append(list_compared_parts(model, operation, part)) }
+  }
+  false
+}
+
+fn class_representative(
+  arena: mut logic.Arena, model: lowering.ProgramModel, subject: types.Type, value: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let is_identity = match encoding.sequence_element(subject) {
+    Some(element) => equality_is_identity(model, element)
+    None => equality_is_identity(model, subject)
+  }
+  if is_identity { value } else { terms.equivalence_class(mut arena, subject, value) }
+}
+
+type OrderRelation(equal: logic.Term, less: logic.Term)
+
+fn relate_primitives(arena: mut logic.Arena, subject: types.Type, left: logic.Term, right: logic.Term) -> OrderRelation {
+  let equal = terms.eval_equality(mut arena, subject, left, right)
+  let less = if subject == types.Type.Primitive(language.Primitive.Bool) {
+    logic.and(mut arena, logic.not(mut arena, left), right)
+  } else if subject == types.Type.Primitive(language.Primitive.Unit) {
+    logic.false_term()
+  } else {
+    terms.eval_comparison(mut arena, language.Comparison.Less, subject, left, right)
+  }
+  OrderRelation(equal, less)
+}
+
+fn OrderRelation.ordering(self, arena: mut logic.Arena) -> logic.Term {
+  let not_less = logic.ite(
+    mut arena, self.equal, ordering(mut arena, well_known.Variant.OrderingEqual), ordering(mut arena, well_known.Variant.OrderingGreater),
+  )
+  logic.ite(mut arena, self.less, ordering(mut arena, well_known.Variant.OrderingLess), not_less)
+}
+
+fn precedes(
+  arena: mut logic.Arena, kind: logic.OrderSymbolKind, subject: types.Type, left_class: logic.Term, right_class: logic.Term,
+) -> logic.Term {
+  let value_type = mut arena.intern_type(subject)
+  let symbol = mut arena.intern_symbol(logic.SymbolNode.Precedes(kind, value_type))
+  mut arena.apply(symbol, [left_class, right_class])
+}
+
+fn relate(
+  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, scope: analysis.TypeScope,
+  value_type: types.Type, left: logic.Term, right: logic.Term, defined_type: Option[types.Type],
+) -> OrderRelation
+  uses Panic, RunForever
+{
+  let operand_type = types.erase_views(value_type).widen()
+  if encoding.is_equality_identity(operand_type) || encoding.find_float_format(operand_type) is Some(_) {
+    return relate_primitives(mut symbols.arena, operand_type, left, right)
+  }
+  let (left_value, right_value) = match terms.SequenceModel.of_builtin(operand_type) {
+    Some(sequence) => (sequence.declare_model_term(mut symbols, left), sequence.declare_model_term(mut symbols, right))
+    None => (left, right)
+  }
+  let subject = structural_subject(operand_type)
+  let symbol_type = mut symbols.arena.intern_type(subject)
+  let symbol = mut symbols.arena.intern_symbol(
+    logic.SymbolNode.Precedes(kind: logic.OrderSymbolKind.Defined, value_type: symbol_type),
+  )
+  mut symbols.axioms.enqueue_symbol(
+    symbols_module.AxiomRequest.Comparison(
+      symbol, operation: language.StructuralOperation.Ordered, home: scope.home, bounds: copy scope.bounds, value_type: copy subject,
+    ),
+  )
+  let kind = if defined_type is Some(defined) && (subject == defined || depends_on(model, language.StructuralOperation.Ordered, subject, defined)) {
+    logic.OrderSymbolKind.Limited
+  } else {
+    logic.OrderSymbolKind.Defined
+  }
+  let left_class = class_representative(mut symbols.arena, model, subject, left_value)
+  let right_class = class_representative(mut symbols.arena, model, subject, right_value)
+  let less = precedes(mut symbols.arena, kind, subject, left_class, right_class)
+  let equal = equality_term(mut symbols, model, scope, subject, left_value, right_value, defined_type)
+  OrderRelation(equal, less)
+}
+
+fn order_sequences(
+  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, scope: analysis.TypeScope,
+  subject: types.Type, element: types.Type, left: logic.Term, right: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let left_length = encoding.sequence_length_term(mut symbols.arena, element, left)
+  let right_length = encoding.sequence_length_term(mut symbols.arena, element, right)
+  let both_nonempty = logic.and(
+    mut symbols.arena,
+    logic.less(mut symbols.arena, logic.zero_term(), left_length),
+    logic.less(mut symbols.arena, logic.zero_term(), right_length),
+  )
+  let lengths = relate_primitives(mut symbols.arena, types.Type.Integer, left_length, right_length).ordering(mut symbols.arena)
+  let left_head = terms.sequence_get_term(mut symbols, element, left, logic.zero_term())
+  let right_head = terms.sequence_get_term(mut symbols, element, right, logic.zero_term())
+  let heads = relate(mut symbols, model, scope, element, left_head, right_head, Some(copy subject)).ordering(mut symbols.arena)
+  let left_tail = terms.sequence_range_term(mut symbols.arena, element, left, logic.one_term(), None)
+  let right_tail = terms.sequence_range_term(mut symbols.arena, element, right, logic.one_term(), None)
+  let tails = relate(mut symbols, model, scope, subject, left_tail, right_tail, Some(copy subject)).ordering(mut symbols.arena)
+  let tied = logic.equal(mut symbols.arena, heads, ordering(mut symbols.arena, well_known.Variant.OrderingEqual))
+  let nonempty = logic.ite(mut symbols.arena, tied, tails, heads)
+  logic.ite(mut symbols.arena, both_nonempty, nonempty, lengths)
+}
+
+fn order_constructors(
+  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, scope: analysis.TypeScope,
+  subject: types.Type, constructors: List[encoding.ConstructorShape], left: logic.Term, right: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let equal = ordering(mut symbols.arena, well_known.Variant.OrderingEqual)
+  let earlier = ordering(mut symbols.arena, well_known.Variant.OrderingLess)
+  let later = ordering(mut symbols.arena, well_known.Variant.OrderingGreater)
+  var comparison = equal
+  for constructor in constructors.reversed() {
+    var payload = equal
+    for field in constructor.fields.reversed() {
+      let first = encoding.select_field(mut symbols.arena, subject, constructor.variant, field.field, left)
+      let second = encoding.select_field(mut symbols.arena, subject, constructor.variant, field.field, right)
+      let field_order = relate(mut symbols, model, scope, field.field_type, first, second, Some(copy subject)).ordering(mut symbols.arena)
+      let tied = logic.equal(mut symbols.arena, field_order, equal)
+      payload = logic.ite(mut symbols.arena, tied, payload, field_order)
+    }
+    let Some(variant) = constructor.variant else { return payload }
+    let first = encoding.test_variant(mut symbols.arena, subject, variant, left, is_hidden: false)
+    let second = encoding.test_variant(mut symbols.arena, subject, variant, right, is_hidden: false)
+    let when_first = logic.ite(mut symbols.arena, second, payload, earlier)
+    let otherwise = logic.ite(mut symbols.arena, second, later, comparison)
+    comparison = logic.ite(mut symbols.arena, first, when_first, otherwise)
+  }
+  comparison
+}
+
+internal fn list_order_definitions(
+  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, scope: analysis.TypeScope, subject: types.Type,
+) -> List[logic.Term]
+  uses Panic, RunForever
+{
+  let sort = encoding.sort_of(mut symbols.arena, subject)
+  let first = logic.BoundVariable(symbol: logic.make_variable_symbol(mut symbols.arena, "order.left"), sort)
+  let second = logic.BoundVariable(symbol: logic.make_variable_symbol(mut symbols.arena, "order.right"), sort)
+  let left = mut symbols.arena.symbol_term(first.symbol)
+  let right = mut symbols.arena.symbol_term(second.symbol)
+  let left_class = class_representative(mut symbols.arena, model, subject, left)
+  let right_class = class_representative(mut symbols.arena, model, subject, right)
+  let less = precedes(mut symbols.arena, logic.OrderSymbolKind.Defined, subject, left_class, right_class)
+  var facts: List[logic.Term] = []
+  if depends_on(model, language.StructuralOperation.Ordered, subject, subject) {
+    let limited = precedes(mut symbols.arena, logic.OrderSymbolKind.Limited, subject, left_class, right_class)
+    mut facts.push(logic.equal(mut symbols.arena, less, limited))
+  }
+  let expansion = if encoding.sequence_element(subject) is Some(element) {
+    Some(order_sequences(mut symbols, model, scope, subject, element, left, right))
+  } else if encoding.find_constructor_shapes(scope.home, model.core_definitions, subject, runtime_only: true) is Some(constructors) {
+    Some(order_constructors(mut symbols, model, scope, subject, constructors, left, right))
+  } else {
+    None
+  }
+  if expansion is Some(expanded) {
+    let equal = equality_term(mut symbols, model, scope, subject, left, right, None)
+    let named = OrderRelation(equal, less).ordering(mut symbols.arena)
+    mut facts.push(logic.equal(mut symbols.arena, named, expanded))
+  }
+  var definitions: List[logic.Term] = []
+  for fact in facts {
+    mut definitions.push(logic.make_forall(mut symbols.arena, [copy first, copy second], fact, trigger: [less]))
+  }
+  definitions
+}
+
 internal fn collection_model(
   symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, scope: analysis.TypeScope, subject: types.Type, term: logic.Term,
 ) -> Option[encoding.TypedTerm]
@@ -54,154 +267,136 @@ internal fn collection_model(
   Some(encoding.TypedTerm(value_type: own output, term: modeled.term))
 }
 
-internal fn compare_component(
-  symbols: mut symbols_module.SymbolTable,
-  model: lowering.ProgramModel,
-  scope: analysis.TypeScope,
-  operation: language.StructuralOperation.Equal | language.StructuralOperation.Ordered,
-  value_type: types.Type,
-  left: logic.Term,
-  right: logic.Term,
-  parents: List[types.Type],
-) -> Option[logic.Term]
+fn equal_symbol(arena: mut logic.Arena, subject: types.Type) -> logic.Symbol {
+  let value_type = mut arena.intern_type(subject)
+  mut arena.intern_symbol(logic.SymbolNode.StructuralEqual(value_type))
+}
+
+internal fn equality_term(
+  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, scope: analysis.TypeScope,
+  value_type: types.Type, left: logic.Term, right: logic.Term, defined_type: Option[types.Type],
+) -> logic.Term
   uses Panic, RunForever
 {
-  let subject = types.erase_views(value_type).widen()
-  if encoding.is_equality_identity(subject) || encoding.find_float_format(subject) is Some(_) {
-    let equal = terms.eval_equality(mut symbols.arena, subject, left, right)
-    if operation is Equal {
-      return Some(equal)
-    }
-    let less = if subject == types.Type.Primitive(language.Primitive.Bool) {
-      logic.and(mut symbols.arena, logic.not(mut symbols.arena, left), right)
-    } else if subject == types.Type.Primitive(language.Primitive.Unit) {
-      logic.false_term()
-    } else {
-      terms.eval_comparison(mut symbols.arena, language.Comparison.Less, subject, left, right)
-    }
-    let unequal = logic.ite(
-      mut symbols.arena, less,
-      ordering(mut symbols.arena, well_known.Variant.OrderingLess),
-      ordering(mut symbols.arena, well_known.Variant.OrderingGreater),
-    )
-    return Some(logic.ite(mut symbols.arena, equal, ordering(mut symbols.arena, well_known.Variant.OrderingEqual), unequal))
+  let operand_type = types.erase_views(value_type).widen()
+  if encoding.is_equality_identity(operand_type) || encoding.find_float_format(operand_type) is Some(_) {
+    return terms.eval_equality(mut symbols.arena, operand_type, left, right)
   }
-  if operation is Equal && equality_is_identity(model, subject) {
-    return Some(logic.equal(mut symbols.arena, left, right))
-  }
-  if operation is Equal && !parents.contains(subject)
-    && collection_model(mut symbols, model, scope, subject, left) is Some(first)
-    && collection_model(mut symbols, model, scope, subject, right) is Some(second)
+  if equality_is_identity(model, operand_type) { return logic.equal(mut symbols.arena, left, right) }
+  let subject = structural_subject(operand_type)
+  let (left_value, right_value) = if collection_model(mut symbols, model, scope, operand_type, left) is Some(first)
+    && collection_model(mut symbols, model, scope, operand_type, right) is Some(second)
   {
-    var path = copy parents
-    mut path.push(own subject)
-    return compare_component(mut symbols, model, scope, operation, first.value_type, first.term, second.term, path)
-  }
-  if operation is Equal && type_properties.known_type(subject) is Some(String) && terms.SequenceModel.of_builtin(subject) is Some(bytes) {
-    let first = bytes.declare_model_term(mut symbols, left)
-    let second = bytes.declare_model_term(mut symbols, right)
-    return Some(logic.equal(mut symbols.arena, first, second))
-  }
-  if operation is Ordered && terms.SequenceModel.of_builtin(subject) is Some(sequence) && equality_is_identity(model, sequence.element_type) {
-    let first = sequence.declare_model_term(mut symbols, left)
-    let second = sequence.declare_model_term(mut symbols, right)
-    return Some(compare_classes(mut symbols.arena, operation, encoding.sequence_type(sequence.element_type), first, second))
-  }
-  if !parents.contains(subject) && operation is Equal {
-    if spec.finite_equality(mut symbols, model, scope, subject, left, right, spec.EntryEquality.Logical(copy parents)) is Some(equal) {
-      return Some(equal)
-    }
-    if terms.SequenceModel.of_builtin(subject) is Some(seq) {
-      let element = seq.element_type
-      let length = seq.length_term(mut symbols.arena, left)
-      let other_length = seq.length_term(mut symbols.arena, right)
-      let index_sym = logic.make_variable_symbol(mut symbols.arena, "sequence.index")
-      let index_term = mut symbols.arena.symbol_term(index_sym)
-      let left_elem = seq.element_at(mut symbols, left, index: index_term)
-      let right_elem = seq.element_at(mut symbols, right, index: index_term)
-      var path = copy parents
-      mut path.push(copy subject)
-      let elem_eq = compare_component(mut symbols, model, scope, operation, element, left_elem, right_elem, path)?
-      let in_range = logic.and(
-        mut symbols.arena,
-        left: logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: index_term),
-        right: logic.less(mut symbols.arena, left: index_term, right: length),
-      )
-      let body = logic.implies(mut symbols.arena, premise: in_range, conclusion: elem_eq)
-      let elements_equal = logic.make_forall(
-          mut symbols.arena,
-          [logic.BoundVariable(symbol: index_sym, sort: logic.int_sort())],
-          body,
-          trigger: [left_elem],
-        )
-      return Some(logic.and(mut symbols.arena, logic.equal(mut symbols.arena, length, other_length), elements_equal))
-    }
-  }
-  let shapes = if !parents.contains(subject) {
-    encoding.find_constructor_shapes(scope.home, model.core_definitions, subject, runtime_only: true)
+    (first.term, second.term)
+  } else if terms.SequenceModel.of_builtin(operand_type) is Some(sequence) {
+    (sequence.declare_model_term(mut symbols, left), sequence.declare_model_term(mut symbols, right))
   } else {
-    None
+    (left, right)
   }
-  let Some(constructors) = shapes else {
-    if equality_is_identity(model, subject) {
-      return Some(compare_classes(mut symbols.arena, operation, subject, left, right))
-    }
-    let first = terms.equivalence_class(mut symbols.arena, subject, left)
-    let second = terms.equivalence_class(mut symbols.arena, subject, right)
-    return Some(compare_classes(mut symbols.arena, operation, subject, first, second))
+  let is_recursive = defined_type is Some(defined)
+    && (subject == defined || depends_on(model, language.StructuralOperation.Equal, subject, defined))
+  if is_recursive || !has_equality_definition(model, scope, subject) {
+    let left_class = class_representative(mut symbols.arena, model, subject, left_value)
+    let right_class = class_representative(mut symbols.arena, model, subject, right_value)
+    return logic.equal(mut symbols.arena, left_class, right_class)
   }
-  var path = copy parents
-  mut path.push(copy subject)
-  let equal = if operation is Equal { logic.true_term() } else { ordering(mut symbols.arena, well_known.Variant.OrderingEqual) }
-  var comparison = equal
+  let symbol = equal_symbol(mut symbols.arena, subject)
+  mut symbols.axioms.enqueue_symbol(
+    symbols_module.AxiomRequest.Comparison(
+      symbol, operation: language.StructuralOperation.Equal, home: scope.home, bounds: copy scope.bounds, value_type: copy subject,
+    ),
+  )
+  mut symbols.arena.apply(symbol, [left_value, right_value])
+}
+
+fn has_equality_definition(model: lowering.ProgramModel, scope: analysis.TypeScope, subject: types.Type) -> Bool
+  uses Panic
+{
+  encoding.sequence_element(subject) is Some(_)
+    || type_properties.known_type(subject) is Some(FiniteMap | FiniteSet)
+    || encoding.find_constructor_shapes(scope.home, model.core_definitions, subject, runtime_only: true) is Some(_)
+}
+
+fn equate_sequences(
+  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, scope: analysis.TypeScope,
+  subject: types.Type, element: types.Type, left: logic.Term, right: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let left_length = encoding.sequence_length_term(mut symbols.arena, element, left)
+  let right_length = encoding.sequence_length_term(mut symbols.arena, element, right)
+  let index = logic.make_variable_symbol(mut symbols.arena, "sequence.index")
+  let position = mut symbols.arena.symbol_term(index)
+  let left_element = terms.sequence_get_term(mut symbols, element, left, position)
+  let right_element = terms.sequence_get_term(mut symbols, element, right, position)
+  let same_element = equality_term(mut symbols, model, scope, element, left_element, right_element, Some(copy subject))
+  let in_range = logic.and(
+    mut symbols.arena,
+    logic.less_equal(mut symbols.arena, logic.zero_term(), position),
+    logic.less(mut symbols.arena, position, left_length),
+  )
+  let same_elements = logic.make_forall(
+    mut symbols.arena,
+    [logic.BoundVariable(symbol: index, sort: logic.int_sort())],
+    logic.implies(mut symbols.arena, in_range, same_element),
+    trigger: [left_element],
+  )
+  logic.and(mut symbols.arena, logic.equal(mut symbols.arena, left_length, right_length), same_elements)
+}
+
+fn equate_constructors(
+  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, scope: analysis.TypeScope,
+  subject: types.Type, constructors: List[encoding.ConstructorShape], left: logic.Term, right: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  var equal = logic.true_term()
   for constructor in constructors.reversed() {
-    var payload = equal
+    var payload = logic.true_term()
     for field in constructor.fields.reversed() {
       let first = encoding.select_field(mut symbols.arena, subject, constructor.variant, field.field, left)
       let second = encoding.select_field(mut symbols.arena, subject, constructor.variant, field.field, right)
-      let result = compare_component(
-        mut symbols, model, scope, operation, field.field_type, first, second, path,
-      )?
-      payload = if operation is Equal {
-        logic.and(mut symbols.arena, result, payload)
-      } else {
-        let tied = logic.equal(mut symbols.arena, result, equal)
-        logic.ite(mut symbols.arena, tied, payload, result)
-      }
+      let same_field = equality_term(mut symbols, model, scope, field.field_type, first, second, Some(copy subject))
+      payload = logic.and(mut symbols.arena, same_field, payload)
     }
-    if constructor.variant is Some(variant) {
-      let first = encoding.test_variant(mut symbols.arena, subject, variant, left, is_hidden: false)
-      let second = encoding.test_variant(mut symbols.arena, subject, variant, right, is_hidden: false)
-      comparison = if operation is Equal {
-        logic.ite(mut symbols.arena, first, logic.and(mut symbols.arena, second, payload), comparison)
-      } else {
-        let earlier = ordering(mut symbols.arena, well_known.Variant.OrderingLess)
-        let later = ordering(mut symbols.arena, well_known.Variant.OrderingGreater)
-        let when_first = logic.ite(mut symbols.arena, second, payload, earlier)
-        let otherwise = logic.ite(mut symbols.arena, second, later, comparison)
-        logic.ite(mut symbols.arena, first, when_first, otherwise)
-      }
-    } else {
-      return Some(payload)
-    }
+    let Some(variant) = constructor.variant else { return payload }
+    let first = encoding.test_variant(mut symbols.arena, subject, variant, left, is_hidden: false)
+    let second = encoding.test_variant(mut symbols.arena, subject, variant, right, is_hidden: false)
+    equal = logic.ite(mut symbols.arena, first, logic.and(mut symbols.arena, second, payload), equal)
   }
-  Some(comparison)
+  equal
 }
 
-fn compare_classes(
-  arena: mut logic.Arena,
-  operation: language.StructuralOperation.Equal | language.StructuralOperation.Ordered,
-  subject: types.Type,
-  first: logic.Term,
-  second: logic.Term,
-) -> logic.Term {
-  let equal = logic.equal(mut arena, first, second)
-  if operation is Equal { return equal }
-  let value_type = mut arena.intern_type(subject)
-  let relation = mut arena.intern_symbol(logic.SymbolNode.Precedes(value_type))
-  let less = mut arena.apply(relation, [first, second])
-  let unequal = logic.ite(mut arena, less, ordering(mut arena, well_known.Variant.OrderingLess), ordering(mut arena, well_known.Variant.OrderingGreater))
-  logic.ite(mut arena, equal, ordering(mut arena, well_known.Variant.OrderingEqual), unequal)
+internal fn list_equality_definitions(
+  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, scope: analysis.TypeScope, subject: types.Type,
+) -> List[logic.Term]
+  uses Panic, RunForever
+{
+  let shapes = encoding.find_constructor_shapes(scope.home, model.core_definitions, subject, runtime_only: true)
+  let sort = encoding.sort_of(mut symbols.arena, subject)
+  let first = logic.BoundVariable(symbol: logic.make_variable_symbol(mut symbols.arena, "equal.left"), sort)
+  let second = logic.BoundVariable(symbol: logic.make_variable_symbol(mut symbols.arena, "equal.right"), sort)
+  let left = mut symbols.arena.symbol_term(first.symbol)
+  let right = mut symbols.arena.symbol_term(second.symbol)
+  let expanded = if encoding.sequence_element(subject) is Some(element) {
+    equate_sequences(mut symbols, model, scope, subject, element, left, right)
+  } else if spec.equate_finite_collections(mut symbols, model, scope, subject, left, right) is Some(same_entries) {
+    same_entries
+  } else if shapes is Some(constructors) {
+    equate_constructors(mut symbols, model, scope, subject, constructors, left, right)
+  } else {
+    return []
+  }
+  let left_class = class_representative(mut symbols.arena, model, subject, left)
+  let right_class = class_representative(mut symbols.arena, model, subject, right)
+  let same_class = logic.equal(mut symbols.arena, left_class, right_class)
+  let named = mut symbols.arena.apply(equal_symbol(mut symbols.arena, subject), [left, right])
+  let class_fact = logic.equal(mut symbols.arena, named, same_class)
+  let definition = logic.equal(mut symbols.arena, named, expanded)
+  [
+    logic.make_forall(mut symbols.arena, [copy first, copy second], class_fact, trigger: [named]),
+    logic.make_forall(mut symbols.arena, [first, second], definition, trigger: [named]),
+  ]
 }
 
 fn is_prefix(symbols: mut symbols_module.SymbolTable, prefix: logic.Term, words: logic.Term) -> logic.Term
@@ -298,7 +493,7 @@ fn encoding_laws(
   let y = mut symbols.arena.symbol_term(second.symbol)
   let left = mut symbols.arena.apply(encode, [x])
   let right = mut symbols.arena.apply(encode, [y])
-  let Some(equal) = compare_component(mut symbols, model, scope, language.StructuralOperation.Equal, subject, x, y, []) else { return [] }
+  let equal = equality_term(mut symbols, model, scope, subject, x, y, None)
   let first_valid = invariants.valid_or_range_term(mut symbols, model, scope, subject, x).unwrap_or(logic.true_term())
   let second_valid = invariants.valid_or_range_term(mut symbols, model, scope, subject, y).unwrap_or(logic.true_term())
   let valid = logic.and(mut symbols.arena, first_valid, second_valid)
@@ -326,49 +521,12 @@ fn encoding_laws(
   ]
 }
 
-fn sequence_order(
-  symbols: mut symbols_module.SymbolTable, builder: mut formula.FormulaBuilder, model: lowering.ProgramModel, scope: analysis.TypeScope,
-  sequence: terms.SequenceModel, left: logic.Term, right: logic.Term,
-) -> Option[logic.Term]
-  uses Panic, RunForever
-{
-  let element = sequence.element_type
-  let first = sequence.declare_model_term(mut symbols, left)
-  let second = sequence.declare_model_term(mut symbols, right)
-  mut builder.assume(spec.sequence_extensionality(mut symbols, element, first, second))
-  let sequence_type = encoding.sequence_type(element)
-  let ordered = language.StructuralOperation.Ordered
-  let comparison = compare_classes(mut symbols.arena, ordered, sequence_type, first, second)
-  let left_length = encoding.sequence_length_term(mut symbols.arena, element, first)
-  let right_length = encoding.sequence_length_term(mut symbols.arena, element, second)
-  let both_nonempty = logic.and(
-    mut symbols.arena,
-    logic.less(mut symbols.arena, logic.zero_term(), left_length),
-    logic.less(mut symbols.arena, logic.zero_term(), right_length),
-  )
-  let lengths = compare_component(mut symbols, model, scope, ordered, types.Type.Integer, left_length, right_length, [])?
-  let heads = compare_component(
-    mut symbols, model, scope, ordered, element,
-    terms.sequence_get_term(mut symbols, element, first, logic.zero_term()),
-    terms.sequence_get_term(mut symbols, element, second, logic.zero_term()), [],
-  )?
-  let tied = logic.equal(mut symbols.arena, heads, ordering(mut symbols.arena, well_known.Variant.OrderingEqual))
-  let first_tail = terms.sequence_range_term(mut symbols.arena, element, first, logic.one_term(), None)
-  let second_tail = terms.sequence_range_term(mut symbols.arena, element, second, logic.one_term(), None)
-  let tails = compare_classes(mut symbols.arena, ordered, sequence_type, first_tail, second_tail)
-  let nonempty = logic.ite(mut symbols.arena, tied, tails, heads)
-  let result = logic.ite(mut symbols.arena, both_nonempty, nonempty, lengths)
-  mut builder.assume(logic.equal(mut symbols.arena, comparison, result))
-  Some(comparison)
-}
-
 internal fn operation_term(
-  symbols: mut symbols_module.SymbolTable, builder: mut formula.FormulaBuilder, model: lowering.ProgramModel, scope: analysis.TypeScope,
-  call: language.StructuralOperation, operand_type: types.Type, operands: List[encoding.TypedTerm],
+  symbols: mut symbols_module.SymbolTable, model: lowering.ProgramModel, scope: analysis.TypeScope,
+  operation: language.StructuralOperation, operand_type: types.Type, operands: List[encoding.TypedTerm],
 ) -> Option[logic.Term]
   uses Panic, RunForever
 {
-  let operation = call
   let subject = types.substitute_erased(scope.substitution, operand_type).widen()
   if operation is Encode | Hash {
     let value_type = mut symbols.arena.intern_type(subject)
@@ -384,16 +542,14 @@ internal fn operation_term(
   if !(operation is Equal | Ordered) { return None }
   let left = operands[0].term
   let right = operands[1].term
-  if operation is Ordered && terms.SequenceModel.of_builtin(subject) is Some(sequence)
-    && equality_is_identity(model, sequence.element_type)
-  {
-    return sequence_order(mut symbols, mut builder, model, scope, sequence, left, right)
+  if operation is Ordered {
+    return Some(relate(mut symbols, model, scope, subject, left, right, None).ordering(mut symbols.arena))
   }
-  compare_component(mut symbols, model, scope, operation, subject, left, right, [])
+  Some(equality_term(mut symbols, model, scope, subject, left, right, None))
 }
 
 internal fn predicate(
-  symbols: mut symbols_module.SymbolTable, builder: mut formula.FormulaBuilder,
+  symbols: mut symbols_module.SymbolTable,
   model: lowering.ProgramModel, scope: analysis.TypeScope, operator: language.Comparison,
   subject: types.Type, left: encoding.TypedTerm, right: encoding.TypedTerm,
 ) -> Option[logic.Term]
@@ -402,15 +558,11 @@ internal fn predicate(
   let Some(operation) = operations.comparison(subject, operator) else {
     return Some(terms.eval_comparison(mut symbols.arena, operator, subject, left.term, right.term))
   }
-  let compared = operation_term(mut symbols, mut builder, model, scope, operation, subject, [copy left, copy right])?
-  let test = match operator {
-    Equal | NotEqual => compared
-    Less | GreaterEqual => encoding.test_variant(
-      mut symbols.arena, ordering_type(), types.VariantIndex(well_known.Variant.OrderingLess.index()), compared, is_hidden: false,
-    )
-    Greater | LessEqual => encoding.test_variant(
-      mut symbols.arena, ordering_type(), types.VariantIndex(well_known.Variant.OrderingGreater.index()), compared, is_hidden: false,
-    )
+  if operation is Equal {
+    let equal = equality_term(mut symbols, model, scope, subject, left.term, right.term, None)
+    return Some(if operator is NotEqual { logic.not(mut symbols.arena, equal) } else { equal })
   }
-  Some(if operator is NotEqual | GreaterEqual | LessEqual { logic.not(mut symbols.arena, test) } else { test })
+  let (first, second) = if operator is Less | GreaterEqual { (left.term, right.term) } else { (right.term, left.term) }
+  let less = relate(mut symbols, model, scope, subject, first, second, None).less
+  Some(if operator is GreaterEqual | LessEqual { logic.not(mut symbols.arena, less) } else { less })
 }
