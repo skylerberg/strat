@@ -256,8 +256,15 @@ type RegionAccesses(
   used_by_terminator: Bool,
 )
 
+type AddressBase(root: ssa.ValueId, indices: List[addresses.ScaledIndex])
+
+type StatedBytes(position: step_flags.StepPosition, offset: UInt64, end: UInt64)
+
+let max_claims_of_address: UInt64 = 32
+
 type SlotCopyIndex(
   definitions: List[Option[DefinitionPoint]],
+  stated: Map[AddressBase, List[StatedBytes]],
   regions: List[RegionAccesses],
   calls: List[List[step_flags.StepPosition]],
 )
@@ -277,6 +284,13 @@ fn SlotCopyIndex.record_definition(mut self, value: ssa.ValueId, point: Definiti
   }
 }
 
+fn SlotCopyIndex.record_claim(mut self, address: addresses.Address, bytes: UInt64, position: step_flags.StepPosition) {
+  let Some(end) = integers.checked_add(address.offset, bytes) else { return }
+  let base = AddressBase(root: address.root, indices: copy address.indices)
+  let stated = mut self.stated.get_or_insert(own base, default: [])
+  if stated.length() < max_claims_of_address { mut stated.push(StatedBytes(position, offset: address.offset, end)) }
+}
+
 fn SlotCopyIndex.record_call_operand(
   mut self,
   values: List[ssa.Value],
@@ -294,7 +308,7 @@ fn SlotCopyIndex.record_call_operand(
 internal fn index_slot_copies(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address]) -> SlotCopyIndex {
   var index = SlotCopyIndex(
     calls: List.filled([], count: draft.header.slots.length()),
-    definitions: List.filled(None, count: draft.values.length()),
+    definitions: List.filled(None, count: draft.values.length()), stated: [:],
     regions: draft.regions.map(fn(_) { RegionAccesses(parameters: [], steps: [], edges: [], used_by_terminator: false) }),
   )
   for block_index, block in draft.blocks.enumerate() {
@@ -311,7 +325,12 @@ internal fn index_slot_copies(draft: ssa.Draft, refined: Map[ssa.ValueId, addres
       let position = step_flags.StepPosition(block: block_index, index: step_index)
       let point = DefinitionPoint.StepPoint(block: block_id, index: step_index)
       match step {
-        Refine(output, ..) => mut index.record_definition(output, point)
+        Refine(output, value, claim) => {
+          mut index.record_definition(output, point)
+          if claim is Dereferenceable(bytes) {
+            mut index.record_claim(addresses.locate(draft.values, refined, address: value), bytes, position)
+          }
+        }
         Load(output, contents, ..) => {
           mut index.record_step(draft.values, value: contents, position)
           mut index.record_definition(output, point)
@@ -458,31 +477,34 @@ fn has_aborting_block(blocks: List[ssa.Block], region: RegionBlocks, last: ssa.B
   })
 }
 
-fn points_to_bytes_wherever_available(
-  draft: ssa.Draft,
-  definitions: List[Option[DefinitionPoint]],
-  address: ssa.ValueId,
-  byte_count: UInt64,
-) -> Bool {
-  let located = addresses.locate(draft.values, refined: [:], address)
-  let Some(end) = integers.checked_add(located.offset, byte_count) else { return false }
-  if !located.indices.is_empty() { return false }
-  match located.origin {
-    Slot(slot) => draft.header.slots.get(slot.index) is Some(described) && end <= described.bytes
-    Symbol(_) => false
-    Value(root) => match definitions.get(root.index) {
-      Some(Some(ParameterBlock(block))) =>
-        block.index == 0
-          && draft.header.function.signature.has_indirect_result()
-          && draft.blocks.get(0) is Some(entry)
-          && entry.parameters.get(0) == Some(root)
-      Some(Some(StepPoint(block, index))) =>
-        draft.blocks.get(block.index).and_then(fn(home) { home.steps.get(index) })
-          is Some(Refine(claim: Dereferenceable(bytes), ..))
-          && end <= bytes
-      _ => false
-    }
+fn is_before(dominators: dominance.Dominators, first: step_flags.StepPosition, second: step_flags.StepPosition) -> Bool
+  requires second.block < dominators.block_count()
+{
+  if first.block == second.block {
+    first.index < second.index
+  } else {
+    dominators.dominates(ssa.BlockId(first.block), block: ssa.BlockId(second.block))
   }
+}
+
+fn points_to_bytes_at(
+  draft: ssa.Draft, dominators: dominance.Dominators, index: SlotCopyIndex, address: addresses.Address,
+  byte_count: UInt64, position: step_flags.StepPosition,
+) -> Bool
+  requires position.block < dominators.block_count()
+{
+  let Some(end) = integers.checked_add(address.offset, byte_count) else { return false }
+  let is_exact = address.indices.is_empty()
+  if address.origin is Slot(slot) {
+    return is_exact && draft.header.slots.get(slot.index) is Some(described) && end <= described.bytes
+  }
+  let is_result = is_exact
+    && draft.header.function.signature.has_indirect_result()
+    && draft.blocks.get(0) is Some(entry)
+    && entry.parameters.get(0) == Some(address.root)
+  is_result || index.stated.get(AddressBase(root: address.root, indices: copy address.indices)).unwrap_or([]).any(fn(stated) {
+    stated.offset <= address.offset && end <= stated.end && is_before(dominators, stated.position, position)
+  })
 }
 
 fn region_is_single_entry_single_exit(
@@ -836,11 +858,6 @@ fn analyze_slot_copy(
   if !region_is_single_entry_single_exit(draft, flow, anchor, copy_block, region_blocks, destination: dst_region) {
     return None
   }
-  if has_aborting_block(draft.blocks, region_blocks, last: copy_block)
-    && !points_to_bytes_wherever_available(draft, index.definitions, address: target, byte_count)
-  {
-    return None
-  }
   for write_pos in write_positions {
     if !region_blocks.members.has_entered(write_pos.block) {
       return None
@@ -884,6 +901,14 @@ fn analyze_slot_copy(
     if write_pos.block == anchor.index && write_pos.index < anchor_start_index {
       anchor_start_index = write_pos.index
     }
+  }
+  if has_aborting_block(draft.blocks, region_blocks, last: copy_block)
+    && !points_to_bytes_at(
+      draft, dominators, index, addresses.locate(draft.values, refined, address: target), byte_count,
+      position: step_flags.StepPosition(block: anchor.index, index: anchor_start_index),
+    )
+  {
+    return None
   }
   var kept_src_absent: Option[ssa.ValueId] = None
   var removed_steps: List[step_flags.StepPosition] = []
