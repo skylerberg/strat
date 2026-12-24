@@ -10,6 +10,7 @@ use backend.x86_64.conventions
 use backend.x86_64.emission
 use backend.x86_64.encoding
 use backend.x86_64.flag_states
+use backend.x86_64.machine
 use backend.x86_64.rendering
 use backend.x86_64.stack_frame
 use standard.numbers.integers
@@ -60,18 +61,20 @@ internal fn emit_blocks(
     let table = integers.checked_add(first_table, number)?
     let block_locations = proposal.operands.get(number)?
     var position: UInt64 = 0
-    var zero_flag: Option[flag_states.FlagState] = None
-    for (instruction, origins) in steps {
+    var flag: Option[flag_states.FlagState] = None
+    for step in steps {
       let point = registers.MovePoint(block: number, before_step: position)
-      mut pieces.push(rendering.Piece.Straight(emission.emit_transfers(frame, transfers, selection.constants, point, zero_flag, options)?))
-      zero_flag = emission.update_flag_for_transfers(zero_flag, frame, transfers, selection.constants, point)?
-      let located = stack_frame.locate(frame, is_framed, instruction, block_locations.get(position)?).ok()?
+      let (code: moves, flag: after_moves) = emission.emit_transfers(
+        frame, transfers, selection.constants, point, own flag, options,
+      )?
+      mut pieces.push(rendering.Piece.Straight(own moves))
+      let located = stack_frame.locate(frame, is_framed, step.operands, block_locations.get(position)?)?
       position = integers.checked_add(position, 1)?
-      if is_framed && located is Return | TailCall(_) {
+      if is_framed && step.stack is TailCalls | Returns {
         mut pieces.push(rendering.Piece.Straight(stack_frame.restore_frame(frame)?))
       }
-      zero_flag = emission.emit_instruction(mut pieces, located, table, zero_flag, options)?
-      if located is LoadTableTarget(targets, ..) {
+      flag = emission.emit_instruction(mut pieces, step, located, table, own after_moves, options)?
+      if step.templates.first() is Some(TableTarget(targets, ..)) {
         var landings: List[UInt64] = []
         for target in targets {
           mut landings.push(layout.destinations.get(target)?)
@@ -79,21 +82,20 @@ internal fn emit_blocks(
         mut tables.push(rendering.Piece.Label(table))
         mut tables.push(rendering.Piece.Offsets(base: table, targets: own landings))
       }
-      if !origins.is_empty() {
-        mut pieces.push(rendering.Piece.ReturnAddress(copy origins))
+      if !step.origins.is_empty() {
+        mut pieces.push(rendering.Piece.ReturnAddress(copy step.origins))
       }
     }
     let exit_point = registers.MovePoint(block: number, before_step: step_count)
-    let final_transfers = emission.emit_transfers(
-      frame, transfers, selection.constants, exit_point, zero_flag, options,
+    let (code: final_moves, flag: final_flag) = emission.emit_transfers(
+      frame, transfers, selection.constants, exit_point, own flag, options,
     )?
-    if exit is Stop && final_transfers.length() > 0 {
+    if exit is Stop && final_moves.length() > 0 {
       return None
     }
-    mut pieces.push(rendering.Piece.Straight(own final_transfers))
-    zero_flag = emission.update_flag_for_transfers(zero_flag, frame, transfers, selection.constants, exit_point)?
+    mut pieces.push(rendering.Piece.Straight(own final_moves))
     let boundary = stack_frame.cross_boundary(frame, copy extent.at_end.get(number)?)?
-    if boundary.length() > 0 { zero_flag = None }
+    let exit_flag: Option[flag_states.FlagState] = if boundary.length() > 0 { None } else { own final_flag }
     mut pieces.push(rendering.Piece.Straight(own boundary))
     match exit {
       Stop => {}
@@ -104,25 +106,21 @@ internal fn emit_blocks(
         }
       }
       Branch(check, test, yes, no) => {
-        let located = stack_frame.locate_check(frame, is_framed, check, block_locations.get(step_count)?).ok()?
-        let effective_test = match flag_states.reuse_flag_test(zero_flag, located, test) {
-          Some(reused) => reused
-          None => {
-            var code = encoding.Code.empty_with(options)
-            emission.emit_check(mut code, located)?
-            mut pieces.push(rendering.Piece.Straight(own code))
-            test
-          }
-        }
+        let located = stack_frame.locate(frame, is_framed, check.operands, block_locations.get(step_count)?)?
+        var code = encoding.Code.empty_with(options)
+        let compared = machine.Check(comparison: check.comparison, operands: own located.places)
+        let tested = emission.test_flags(mut code, own compared, test, own exit_flag)?
+        mut pieces.push(rendering.Piece.Straight(own code))
         rendering.emit_branch(
-          mut pieces, effective_test, yes: layout.destinations.get(yes)?, no: layout.destinations.get(no)?, next,
+          mut pieces, tested.test, yes: layout.destinations.get(yes)?, no: layout.destinations.get(no)?, next,
         )
       }
       BranchOrder(check, equal, below, above) => {
-        let located = stack_frame.locate_check(frame, is_framed, check, block_locations.get(step_count)?).ok()?
-        if !(zero_flag is Some(Compared(saved)) && flag_states.flag_check_of(located) == Some(saved)) {
+        let located = stack_frame.locate(frame, is_framed, check.operands, block_locations.get(step_count)?)?
+        let compared = machine.Check(comparison: check.comparison, operands: own located.places)
+        if !(exit_flag is Some(Compared(saved)) && compared == saved) {
           var code = encoding.Code.empty_with(options)
-          emission.emit_check(mut code, located)?
+          emission.emit_check(mut code, compared)?
           mut pieces.push(rendering.Piece.Straight(own code))
         }
         rendering.emit_branch_order(
@@ -136,7 +134,7 @@ internal fn emit_blocks(
       JumpThroughTable => {
         let address = block_locations.get(step_count)?.registers.first()?
         var code = encoding.Code.empty()
-        mut code.jump_indirect(stack_frame.register_from(address))
+        mut code.encode(encoding.jump_indirect(emission.place_of(stack_frame.register_from(address))))
         mut pieces.push(rendering.Piece.Straight(own code))
       }
     }
@@ -177,22 +175,23 @@ internal fn compute_clobbers(
   described: signature.Signature,
   callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> UInt64 {
-  let clobbers_of = fn(callee: symbol.Symbol) {
-    match callee_clobbers.get(callee) {
-      Some(mask) => mask
-      None => conventions.full_native_clobber_mask()
+  let clobbers_of = fn(call: machine.Instruction) {
+    if call.templates.first() is Some(Call(Defined(callee))) | Some(TailCall(Defined(callee)))
+      && callee_clobbers.get(callee) is Some(mask)
+    {
+      mask
+    } else {
+      conventions.full_native_clobber_mask()
     }
   }
   var called: UInt64 = 0
   var tail_called: UInt64 = 0
   for block in selection.blocks {
     for step in block.steps {
-      match step.instruction {
-        Call(Function(callee)) => called = called | clobbers_of(callee)
-        Call(_) => called = called | conventions.full_native_clobber_mask()
-        TailCall(Function(callee)) => tail_called = tail_called | clobbers_of(callee)
-        TailCall(_) => tail_called = tail_called | conventions.full_native_clobber_mask()
-        _ => {}
+      match step.stack {
+        Calls => called = called | clobbers_of(step)
+        TailCalls => tail_called = tail_called | clobbers_of(step)
+        Unused | Accessed | Exposed | Returns => {}
       }
     }
   }

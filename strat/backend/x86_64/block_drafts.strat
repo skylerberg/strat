@@ -3,60 +3,29 @@ use backend.scalar
 use backend.ssa
 use backend.x86_64.comparison_selection
 use backend.x86_64.demands
+use backend.x86_64.encoding
 use backend.x86_64.machine
 use backend.x86_64.memory_selection
-use backend.x86_64.rematerializable
 use backend.x86_64.switch_selection
 use backend.x86_64.value_definitions
 use standard.numbers.integers
 
 internal type ZeroExtended(register: registers.VirtualRegister, width: scalar.Width)
 
-fn find_zero_extended(
-  instruction: machine.Instruction[registers.VirtualRegister, machine.Operand, machine.Address[registers.VirtualRegister], machine.TiedRegisters],
-) -> Option[ZeroExtended] {
-  match instruction {
-    Load(width, target, ..) | Extend(signedness: Unsigned, width, target, ..) =>
-      Some(ZeroExtended(register: target, width))
-    Arithmetic(
-      operator: Add | Or | AddWithCarry | And | Subtract | ExclusiveOr,
-      width: Bits32,
-      left: result,
-      ..
-    )
-    | Transform(operator: Complement | Negate, width: Bits32, value: result)
-    | Multiply(is_wide: false, left: result, ..)
-    | Shift(width: Bits32, value: result, ..)
-    | ShiftImmediate(width: Bits32, value: result, ..)
-    | SwapBytes(is_wide: false, value: result) => Some(ZeroExtended(register: result.output, width: scalar.Width.Bits32))
-    Add(width: Bits32, target, ..)
-    | AddImmediate(width: Bits32, target, ..)
-    | MultiplyImmediate(is_wide: false, target, ..)
-    | ShiftWithoutFlags(is_wide: false, target, ..)
-    | RotateRightWithoutFlags(is_wide: false, target, ..)
-    | ZeroHighBits(is_wide: false, target, ..)
-    | AndNot(is_wide: false, target, ..)
-    | BitManipulation(is_wide: false, target, ..)
-    | CountBits(operator: Ones | LeadingZeros | TrailingZeros, is_wide: false, target, ..)
-    | FloatToInteger(is_wide: false, target, ..)
-    | MoveFromFloat(precision: Single, target, ..) => Some(ZeroExtended(register: target, width: scalar.Width.Bits32))
-    _ => None
-  }
-}
-
 internal type ZeroExtensions(widths: Map[registers.VirtualRegister, scalar.Width])
 
-internal fn ZeroExtensions.simplify(
-  self,
-  instruction: own machine.Instruction[registers.VirtualRegister, machine.Operand, machine.Address[registers.VirtualRegister], machine.TiedRegisters],
-) -> machine.Instruction[registers.VirtualRegister, machine.Operand, machine.Address[registers.VirtualRegister], machine.TiedRegisters] {
-  if instruction is Extend(signedness: Unsigned, width, source: Located(source), target)
+internal fn ZeroExtensions.simplify(self, selected: own machine.Instruction) -> machine.Instruction {
+  if selected.zero_above is Some(width)
+    && selected.operands.first() is Some(Located(source))
     && self.widths.get(source) is Some(held)
     && held.bytes() <= width.bytes()
+    && selected.templates.first() is Some(Encode(form))
+    && form == encoding.load(width, 1, 0)
+    && machine.find_result(selected) is Some(target)
   {
-    demands.copy_register(registers.RegisterClass.General, source, target)
+    demands.copy_register(registers.RegisterClass.General, source, target) with (zero_above: Some(width))
   } else {
-    own instruction
+    own selected
   }
 }
 
@@ -70,7 +39,25 @@ internal fn ZeroExtensions.record(mut self, step: registers.Step, zero_extended:
   if zero_extended is Some((register, width)) { mut self.widths.insert(register, width) }
 }
 
-type BlockConstant(definition: rematerializable.ConstantDefinition, before_step: UInt64)
+type BlockConstant(register: registers.VirtualRegister, value: machine.Instruction, before_step: UInt64)
+
+internal type Constants(homes: List[Option[registers.MovePoint]], values: List[Option[machine.Instruction]])
+  invariant homes.length() == values.length()
+
+internal fn Constants.none(count: UInt64) -> Constants {
+  Constants(homes: List.filled(None, count), values: List.filled(None, count))
+}
+
+internal fn Constants.define(mut self, constant: own BlockConstant, block: UInt64) -> Option[Unit] {
+  let home = mut self.homes.get_mut(constant.register.index)?
+  if home is Some(_) {
+    return None
+  }
+  home = Some(registers.MovePoint(block, before_step: constant.before_step))
+  let value = mut self.values.get_mut(constant.register.index)?
+  value = Some(own constant.value)
+  Some(Unit)
+}
 
 type BlockDraft(
   code: machine.CodeBlock,
@@ -81,28 +68,35 @@ type BlockDraft(
 
 internal fn close_block(
   parameters: own List[registers.VirtualRegister],
-  steps: own List[machine.MachineStep],
+  steps: own List[machine.Instruction],
   exit: own machine.Exit,
   heat: ssa.Heat,
 ) -> BlockDraft {
   let frequency = heat.frequency
-  var code: List[machine.CodeStep] = []
+  var code: List[machine.Instruction] = []
   var described: List[registers.Step] = []
   var constants: List[BlockConstant] = []
   var extensions = ZeroExtensions(widths: [:])
-  for (instruction: selected, pinned, clobbers, origins) in own steps {
-    let zero_extended = find_zero_extended(selected)
-    let instruction = extensions.simplify(own selected)
-    if rematerializable.find_constant(instruction) is Some(definition) {
-      let _ = mut extensions.widths.remove(definition.register)
-      mut constants.push(BlockConstant(definition: copy definition, before_step: described.length()))
+  for selected in own steps {
+    let step = extensions.simplify(own selected)
+    let result = machine.find_result(step)
+    if step.is_rematerializable && result is Some(register) {
+      let _ = mut extensions.widths.remove(register)
+      mut constants.push(BlockConstant(register, value: own step, before_step: described.length()))
       continue
     }
-    let (registers: located, places) = machine.list_operands(instruction)
-    let step = registers.Step(registers: own located, own places, fixed: own pinned, clobbers: registers.mask_of_registers(clobbers))
-    mut extensions.record(step, zero_extended)
-    mut described.push(own step)
-    mut code.push(machine.CodeStep(own instruction, own origins))
+    let (registers: located, places) = machine.list_allocated(step.operands)
+    let operands = registers.Step(
+      registers: own located, own places, fixed: copy step.fixed, clobbers: step.clobbers,
+    )
+    let zero_extended = if result is Some(register) && step.zero_above is Some(width) {
+      Some(ZeroExtended(register, width))
+    } else {
+      None
+    }
+    mut extensions.record(operands, zero_extended)
+    mut described.push(own operands)
+    mut code.push(own step)
   }
   let operands, code_exit = match own exit {
     Stop => (registers.Block.leave(own parameters, own described, frequency), machine.CodeExit.Stop)
@@ -143,9 +137,9 @@ fn successor_of(block: UInt64) -> registers.Successor {
   registers.Successor(block, arguments: [])
 }
 
-internal type BranchCheck(steps: List[machine.MachineStep], selected: comparison_selection.SelectedCheck)
+internal type BranchCheck(steps: List[machine.Instruction], selected: comparison_selection.SelectedCheck)
 
-type SelectedPoint(values: List[List[machine.MachineStep]], steps: List[machine.MachineStep])
+type SelectedPoint(values: List[List[machine.Instruction]], steps: List[machine.Instruction])
 
 internal type SelectedCode(points: List[List[SelectedPoint]], checks: Map[UInt64, BranchCheck])
 
@@ -167,13 +161,13 @@ internal fn SelectedCode.at(mut self, point: demands.Point) -> Option[mut Select
   mut selected.get_mut(index)
 }
 
-internal fn SelectedCode.set_steps(mut self, point: demands.Point, steps: own List[machine.MachineStep]) {
+internal fn SelectedCode.set_steps(mut self, point: demands.Point, steps: own List[machine.Instruction]) {
   if mut self.at(point) is Some(selected) {
     selected.steps = own steps
   }
 }
 
-internal fn SelectedCode.add_value(mut self, point: demands.Point, steps: own List[machine.MachineStep]) {
+internal fn SelectedCode.add_value(mut self, point: demands.Point, steps: own List[machine.Instruction]) {
   if mut self.at(point) is Some(selected) {
     mut selected.values.push(own steps)
   }
@@ -181,8 +175,8 @@ internal fn SelectedCode.add_value(mut self, point: demands.Point, steps: own Li
 
 fn arrange_steps(
   definitions: value_definitions.Definitions, uses: demands.Uses, points: own List[SelectedPoint], block: ssa.LoweredBlock,
-) -> List[machine.MachineStep] {
-  var arranged: List[machine.MachineStep] = []
+) -> List[machine.Instruction] {
+  var arranged: List[machine.Instruction] = []
   var position: UInt64 = 0
   for (values, steps) in own points {
     var ordered = own values
@@ -221,11 +215,12 @@ fn renumber_targets(targets: List[UInt64], numbers: List[UInt64]) -> Option[List
   Some(own renumbered)
 }
 
-fn renumber_steps(steps: mut List[machine.MachineStep], numbers: List[UInt64]) -> Option[Unit] {
+fn renumber_steps(steps: mut List[machine.Instruction], numbers: List[UInt64]) -> Option[Unit] {
   for step in mut steps {
-    if step.instruction is LoadTableTarget(targets, position, target: address) {
-      let renumbered = renumber_targets(targets, numbers)?
-      step.instruction = machine.Instruction.LoadTableTarget(targets: own renumbered, position, target: address)
+    for template in mut step.templates {
+      if mut template is TableTarget(targets, ..) {
+        targets = renumber_targets(targets, numbers)?
+      }
     }
   }
   Some(Unit)
@@ -281,7 +276,7 @@ internal fn arrange_blocks(
   uses: mut demands.Uses,
   code: own SelectedCode,
   blocks: List[ssa.LoweredBlock],
-  received: own List[machine.MachineStep],
+  received: own List[machine.Instruction],
   endings: own List[switch_selection.Ending],
   extras: own switch_selection.ExtraBlocks,
 ) -> Option[List[BlockDraft]] {
