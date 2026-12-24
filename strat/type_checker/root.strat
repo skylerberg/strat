@@ -404,6 +404,21 @@ public fn check_batch(
     let Some(Ok(function)) = mut prepared.take(id) else {
       return CheckedBatch(program: Err([CheckFailure(id, reason: Failure.MissingInput)]), own selections)
     }
+    var function = own function
+    if id is ImplementationMethod(_) && function.effects.modifies.is_empty()
+      && resolve.provider_method_target(function.declaration) is Some(operation)
+    {
+      let inherited = match program.operations.get(operation) {
+        Some(declared) => Some(copy declared.effects.modifies)
+        None => match inputs.program.operations.get(operation) {
+          Some(declared) => Some(copy declared.effects.modifies)
+          None => None
+        }
+      }
+      if inherited is Some(entries) && !entries.is_empty() {
+        function.effects.modifies = copy entries
+      }
+    }
     match complete_callable(id, own function, own contract, own callbacks, own body) {
       Ok(item) => mut program.insert(own item)
       Err(reason) => mut failures.push(CheckFailure(id, own reason))
@@ -1594,6 +1609,16 @@ fn infer_statement(
         let plain = plain_value(callees.records(cache), scope.bounds, own input)
         if plain.kind is Construct(..) { refinements.widen_sum(own plain, mut body) } else { own plain }
       } else { own input }
+      let is_viewed_text = !is_var && expected is None && input.kind is Literal(Text(_))
+      let input = if is_viewed_text {
+        let origin = input.origin
+        core.Expression(
+          node: mut body.fresh_node(),
+          origin,
+          type: types.make_view(types.string_type()),
+          kind: core.ExpressionKind.Convert(conversion: core.Conversion.ToView, value: own input),
+        )
+      } else { own input }
       let matched = patterns.matched_type(input)
       let bound: view types.Type = match expected {
         Some(type) if !is_var && input.kind is Read(place) && place.value_type() == type => matched
@@ -1605,11 +1630,9 @@ fn infer_statement(
           && matched is View(inner) && inner == place.value_type() => inner
         None => matched
       }
-      let mode = if input.kind is BorrowMut(_) { language.Mode.Mut } else if !is_var && matched is View(_) {
-        language.Mode.Read
-      } else {
-        language.Mode.Own
-      }
+      let mode = if input.kind is BorrowMut(_) { language.Mode.Mut }
+        else if !is_var && (matched is View(_) || is_viewed_text) { language.Mode.Read }
+        else { language.Mode.Own }
       let binding = bind_let(callees, mut cache, scope, statement.syntax, bound, mode, mut body)?
       core.StatementKind.Let(pattern: own binding.pattern, value: own input, otherwise: own binding.otherwise, is_proof)
     }
@@ -2500,7 +2523,16 @@ fn written_arguments(
   uses Panic
 {
   var written: List[types.Type] = []
-  for item in items { mut written.push(type_argument(available, scope, item)?) }
+  for item in items {
+    let type = type_argument(available, scope, item)?
+    if !(scope.phase is Proof(_)) {
+      let origin = match item {
+        Item((id, ..)) | ItemType((id, ..)) => id
+      }
+      records.reject_proof_only_type(origin, interface.ProofOnlyTypePlace.SignaturePlace, type)?
+    }
+    mut written.push(own type)
+  }
   Ok(own written)
 }
 
@@ -2735,6 +2767,7 @@ fn infer_call(
         let slice = sequences.slice(callees, mut cache, scope, into_place(own receiver), None, None, base.id, mut body)?
         (own slice, mode)
       } else { (own receiver, mode) }
+      let receiver = if mode is Read { sequences.as_viewed_list(callees, mut cache, scope, own receiver, mut body)? } else { own receiver }
       let carrier = refinements.underlying(callees, mut cache, types.strip_wrappers(source_type(receiver)), name.id, mut body)?
       CallForm.Method(own receiver, own carrier, mode, selector: name)
     }
@@ -2906,7 +2939,7 @@ fn apply_function(
     _, _, _ => return Err(Failure.MissingInput)
   }
   mut solutions.introduce(binders, explicit, origin)?
-  if expected is Some(type) && output is Some(result_type) { mut solutions.infer(result_type, type) }
+  if expected is Some(type) && output is Some(result_type) { let _ = mut solutions.infer(result_type, type) }
   if qualified_receiver && receiver is Some(receiver) {
     let type = copy receiver.type
     let mode = receiver.mode
@@ -3078,7 +3111,7 @@ internal fn check_argument(
   }
   let input = if value.syntax is Lambda(..) && formal is Function(_) {
     infer_lambda(callees, mut cache, scope, value.syntax, value.id, Some(formal), solutions, mut body)?
-  } else if mode is Read && expected is Some(target) && value.syntax is If(..) | Match(..) | Block(_) {
+  } else if mode is Read && expected is Some(target) && value.syntax is If(..) | Match(..) | Block(_) | List(_) {
     let borrowed = read_type(callees.records(cache), scope.bounds, target)
     infer_expression(callees, mut cache, scope, value, Some(borrowed), mut body)?
   } else {
@@ -3088,6 +3121,14 @@ internal fn check_argument(
     && type_properties.known_type(types.strip_wrappers(formal)) is Some(List)
   {
     sequences.slice(callees, mut cache, scope, into_place(own input), None, None, origin, mut body)?
+  } else if types.strip_wrappers(formal) is Array(length, ..)
+    && input.kind is SequenceLiteral(elements) && elements.length() == length
+    && type_properties.known_type(input.type) is Some(List)
+    && input.type is Named(applied) && applied.arguments.first() is Some(element)
+  {
+    let array_type = types.Type.Array(element: copy element, length)
+    callees.require_types(mut cache, array_type, origin, mut body)?
+    (own input) with (type: own array_type)
   } else { own input }
   if input.type is Never { return Ok(own input) }
   if mode is Mut && !(input.type is Mut(_)) {
@@ -3119,8 +3160,13 @@ internal fn check_argument(
     Read => if formal is View(_) || expected is Some(View(_)) { input.type } else { types.strip_view(source_type(input)) }
     Own => input.type
   }
-  mut solutions.infer(formal, actual)
+  let compatible = mut solutions.infer(formal, actual)
   let Some(type) = solutions.apply(formal) else {
+    if !compatible {
+      return Err(Failure.Rejected([inference.InferenceDiagnostic.Mismatch(
+        origin, mismatch: inference.Mismatch.Expected(expected: copy formal, actual: copy actual, holds_view: false),
+      )]))
+    }
     return Err(Failure.Rejected([inference.InferenceDiagnostic.TypesUndetermined(origin)]))
   }
   let target = normalize(callees.records(cache), scope.bounds, type)
@@ -3282,7 +3328,7 @@ internal fn construct(
   mut solutions.introduce(record.generics, explicit, origin)?
   if expected is Some(result) {
     let target = if result is View(_) { read_type(callees.records(cache), scope.bounds, types.strip_view(result)) } else { copy result }
-    mut solutions.infer(type, target)
+    let _ = mut solutions.infer(type, target)
   }
   var seen: Set[UInt64] = []
   var values: List[core.FieldValue] = []
@@ -3350,7 +3396,7 @@ fn variant_value(
   mut solutions.introduce(record.generics, explicit, origin)?
   if expected is Some(result) {
     let target = if result is View(_) { read_type(callees.records(cache), scope.bounds, types.strip_view(result)) } else { copy result }
-    mut solutions.infer(type, target)
+    let _ = mut solutions.infer(type, target)
   }
   finish_constructor(callees, mut cache, scope, type, Some(types.VariantIndex(index)), solutions, values: [], origin, mut body)
 }
@@ -3989,9 +4035,11 @@ fn indirect_call(
 ) -> Result[core.Expression, Failure]
   uses Panic, RunForever, CoreInput
 {
-  let Function(signature) = callee.type else {
+  let callee_type = refinements.underlying(callees, mut cache, callee.type, origin, mut body)?
+  let Function(signature) = callee_type else {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.NotCallable(origin, callee: copy callee.type)]))
   }
+  let callee = refinements.convert(callees, mut cache, scope, own callee, callee_type, mut body)?
   if signature.parameters.length() != arguments.length() {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.ArgumentCount(
       origin, has_receiver: false, expected: signature.parameters.length(), supplied: arguments.length(),
@@ -4085,7 +4133,7 @@ fn function_value(
     own costs,
   ))
   callees.require_types(mut cache, type, origin, mut body)?
-  if expected is Some(context) { mut solutions.infer(type, context) }
+  if expected is Some(context) { let _ = mut solutions.infer(type, context) }
   let substitution = solutions.finish(callees, mut cache, scope.bounds, origin, mut body)?
   let result = normalize(callees.records(cache), scope.bounds, types.substitute(substitution, type))
   Ok(core.Expression(
