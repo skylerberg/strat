@@ -11,6 +11,7 @@ use database
 use mir.mir
 use specialization
 use standard.binary
+use standard.graph
 use support.platform
 use support.profile
 use support.x86_64_level
@@ -25,17 +26,9 @@ type CompilerFingerprint(
   build_profile: profile.Profile,
 )
 
-internal type DefinitionSourceStamp(
-  definition_id: identity.DefinitionId,
-  text_hash: List[UInt8],
-)
-
-internal type LoweredMetadata(
-  x86_64: x86_64_level.Level,
-  site_source_stamps: List[DefinitionSourceStamp],
-  dependency_definitions: List[identity.DefinitionId],
-  dependencies_interface_hash: List[UInt8],
-  constants: List[identity.DefinitionId],
+internal type InputHashes(
+  interfaces: Map[identity.StableKey, List[UInt8]],
+  sources: Map[identity.StableKey, List[UInt8]],
 )
 
 internal type StoredTestResult(
@@ -58,45 +51,92 @@ internal fn make_compiler_fingerprint(
   )
 }
 
-internal fn validate_site_source_stamps(
-  stamps: Map[identity.DefinitionId, database.DeclarationStamp],
-  stored_stamps: List[DefinitionSourceStamp],
-) -> Bool {
-  for stored in stored_stamps {
-    let Some(current) = stamps.get(stored.definition_id) else {
-      return false
-    }
-    if current.text_hash != stored.text_hash {
-      return false
-    }
-  }
-  true
+fn list_field_types(definitions: core.Program, id: identity.DefinitionId) -> List[identity.DefinitionId] {
+  let Some(Type(shape, ..)) = definitions.find(id) else { return [] }
+  var field_types: List[identity.DefinitionId] = type_properties.list_field_type_definitions(shape).filter_map(fn(field_type) {
+    if identity.find_builtin_type(field_type.stable_key()) is Some(_) { None } else { Some(field_type) }
+  })
+  mut field_types.sort_unique()
+  field_types
 }
 
-internal fn compute_dependencies_interface_hash(
-  dependency_definitions: List[identity.DefinitionId],
+fn hash_component(
+  members: List[identity.DefinitionId],
+  definitions: core.Program,
   stamps: Map[identity.DefinitionId, database.DeclarationStamp],
+  hashed: Map[identity.StableKey, List[UInt8]],
 ) -> Option[List[UInt8]] {
   var encoder = binary.Encoder.new()
-  mut encoder.variable_uint64(dependency_definitions.length())
-  for definition_id in dependency_definitions {
-    let Some(stamp) = stamps.get(definition_id) else {
-      return None
-    }
-    binary.write_value(definition_id, mut encoder)
+  for id in members {
+    let stamp = stamps.get(id)?
+    binary.write_value(id, mut encoder)
     workspace.write_length_prefixed_bytes(mut encoder, stamp.interface_hash)
     binary.write_value(stamp.operations, mut encoder)
+    for field_type in list_field_types(definitions, id) {
+      if members.contains(field_type) { continue }
+      workspace.write_length_prefixed_bytes(mut encoder, hashed.get(field_type.stable_key())?)
+    }
   }
   Some(workspace.sha256_bytes(own encoder.finish()))
 }
 
-internal fn collect_fragment_site_definitions(fragment: emit_c.Fragment) -> List[identity.DefinitionId] {
-  var definitions: List[identity.DefinitionId] = []
-  for site in fragment.all_sites() {
-    mut definitions.push(site.definition)
-    mut definitions.push(site.source_definition)
+internal fn hash_inputs(
+  definitions: core.Program,
+  stamps: Map[identity.DefinitionId, database.DeclarationStamp],
+  todo_constants: Set[identity.DefinitionId],
+) -> InputHashes
+  uses RunForever
+{
+  var interfaces: Map[identity.StableKey, List[UInt8]] = Map.with_capacity(stamps.length())
+  var sources: Map[identity.StableKey, List[UInt8]] = Map.with_capacity(stamps.length())
+  for id, stamp in stamps { mut sources.insert(id.stable_key(), value: copy stamp.text_hash) }
+  let roots = stamps.map(fn(entry) { entry.key })
+  for members in graph.strongly_connected_components(roots, successors: fn(id) { list_field_types(definitions, id) }) {
+    if members.any(fn(id) { todo_constants.contains(id) }) { continue }
+    if hash_component(members, definitions, stamps, interfaces) is Some(hash) {
+      for id in members { mut interfaces.insert(id.stable_key(), value: copy hash) }
+    }
   }
-  definitions.sorted_unique()
+  InputHashes(own interfaces, own sources)
+}
+
+fn list_fragment_inputs(fragment: emit_c.Fragment, sources: Set[identity.DefinitionId]) -> Set[identity.StableKey] {
+  var inputs: Set[identity.StableKey] = []
+  for id in fragment.inputs() { mut inputs.insert(id.stable_key()) }
+  for id in sources { mut inputs.insert(id.stable_key()) }
+  if lowered.find_definition(fragment.symbol()) is Some(owner) { mut inputs.insert(owner.stable_key()) }
+  own inputs
+}
+
+internal fn list_extra_inputs(fragment: emit_c.Fragment, required: Set[identity.DefinitionId]) -> List[identity.StableKey] {
+  let known = list_fragment_inputs(fragment, fragment.source_definitions())
+  var extra: List[identity.StableKey] = required.filter_map(fn(id) {
+    let key = id.stable_key()
+    if known.contains(key) || identity.find_builtin_type(key) is Some(_) { None } else { Some(key) }
+  })
+  mut extra.sort()
+  extra
+}
+
+internal fn InputHashes.hash_fragment(
+  self,
+  fragment: emit_c.Fragment,
+  extra_inputs: List[identity.StableKey],
+  x86_64: x86_64_level.Level,
+) -> Option[List[UInt8]] {
+  let source_definitions = fragment.source_definitions()
+  var inputs: List[identity.StableKey] = list_fragment_inputs(fragment, source_definitions).filter_map(fn(key) {
+    if identity.find_builtin_type(key) is Some(_) { None } else { Some(key) }
+  })
+  mut inputs.append_items(extra_inputs)
+  mut inputs.sort()
+  var sources = source_definitions.map(fn(id) { id.stable_key() })
+  mut sources.sort()
+  var encoder = binary.Encoder.new()
+  binary.write_value(x86_64, mut encoder)
+  for key in inputs { workspace.write_length_prefixed_bytes(mut encoder, self.interfaces.get(key)?) }
+  for key in sources { workspace.write_length_prefixed_bytes(mut encoder, self.sources.get(key)?) }
+  Some(workspace.sha256_bytes(own encoder.finish()))
 }
 
 fn collect_type_definitions(type_value: types.Type, targets: mut Set[identity.DefinitionId])
@@ -150,29 +190,12 @@ internal fn stops_at_constant(graph: mir.Graph) -> Bool {
   stops
 }
 
-internal fn list_constants(graph: mir.Graph) -> List[identity.DefinitionId] {
-  var constants: List[identity.DefinitionId] = []
-  graph.visit_bodies(fn(body) modifies constants {
-    mir.visit_accessed_places(body, fn(place) modifies constants {
-      if place.root is Constant(constant) { mut constants.push(constant) }
+internal fn collect_constants(graph: mir.Graph, targets: mut Set[identity.DefinitionId]) {
+  graph.visit_bodies(fn(body) modifies targets {
+    mir.visit_accessed_places(body, fn(place) modifies targets {
+      if place.root is Constant(constant) { mut targets.insert(constant) }
     })
   })
-  constants.distinct()
-}
-
-internal fn expand_field_types(
-  definitions: core.Program,
-  dependencies: mut Set[identity.DefinitionId],
-)
-  uses RunForever
-{
-  var pending = dependencies.map(fn(id) { id })
-  while mut pending.try_pop() is Some(id) {
-    let Some(Type(shape, ..)) = definitions.find(id) else { continue }
-    for field_type in type_properties.list_field_type_definitions(shape) {
-      if mut dependencies.insert_new(field_type) { mut pending.push(field_type) }
-    }
-  }
 }
 
 internal fn list_stored_instances(
