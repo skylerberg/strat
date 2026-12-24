@@ -2,6 +2,7 @@ use backend.lowering.tasks
 use backend.type_layouts
 use core.types
 use mir.mir
+use support.language
 
 internal fn find_read_place(value: mir.Rvalue) -> Option[view mir.Place] {
   let Operand(operand) | ToView(operand) = value else { return None }
@@ -11,43 +12,109 @@ internal fn find_read_place(value: mir.Rvalue) -> Option[view mir.Place] {
   }
 }
 
+type Initialization(local: UInt64, source: view mir.Place, held: view types.Type)
+
 type Definitions(
-  defined: Set[UInt64], redefined: Set[UInt64], from_places: Set[UInt64], captured: Set[UInt64],
+  counts: Map[UInt64, UInt64],
+  initialized: Map[UInt64, UInt64],
+  from_places: Set[UInt64],
+  captured: Set[UInt64],
+  changed: Set[UInt64],
+  borrowed: Set[UInt64],
+  iterated: Set[UInt64],
+  initializations: List[Initialization],
 )
 
-fn Definitions.define(mut self, local: UInt64) {
-  if !(mut self.defined.insert_new(local)) { mut self.redefined.insert(local) }
+fn count_once_more(counts: mut Map[UInt64, UInt64], local: UInt64)
+  uses Panic
+{
+  mut counts.get_or_insert(local, default: 0) += 1
 }
 
-fn Definitions.visit(mut self, basic: mir.Basic) {
+fn Definitions.define(mut self, local: UInt64)
+  uses Panic
+{
+  count_once_more(mut self.counts, local)
+  count_once_more(mut self.initialized, local)
+}
+
+fn Definitions.change(mut self, place: mir.Place) {
+  if place.root is Local(local) { mut self.changed.insert(local) }
+}
+
+fn Definitions.lend(mut self, operand: mir.Operand, mode: language.Mode) {
+  if mode is Mut && operand is Borrow(place, ..) | Use(place, ..) { mut self.change(place) }
+}
+
+fn Definitions.write(mut self, target: mir.Place, is_initialization: Bool)
+  uses Panic
+{
+  match target.whole_local() {
+    Some(local) if is_initialization => mut self.define(local)
+    Some(local) => count_once_more(mut self.counts, local)
+    None => mut self.change(target)
+  }
+}
+
+fn Definitions.visit(mut self, basic: view mir.Basic)
+  uses Panic
+{
   match basic {
-    Assign(target, value, ..) => {
+    Assign(target, value, is_initialization) => {
+      mut self.write(target, is_initialization)
       if target.whole_local() is Some(local) {
-        mut self.define(local)
         if find_read_place(value) is Some(_) { mut self.from_places.insert(local) }
-      }
-      if value is Lambda(captures, ..) {
-        for capture in captures {
-          if capture.place.whole_local() is Some(local) { mut self.captured.insert(local) }
+        if is_initialization && value is Operand(Use(place: source, operand_type: held, ..)) {
+          mut self.initializations.push(Initialization(local, source, held))
         }
       }
+      value.visit_inputs(
+        visit_operand: fn(operand, _) modifies self { if operand is Borrow(mode, ..) { mut self.lend(operand, mode) } },
+        visit_capture: fn(capture) modifies self {
+          if capture.place.whole_local() is Some(local) { mut self.captured.insert(local) }
+          if !(capture.access is Read) { mut self.change(capture.place) }
+        },
+      )
     }
-    Call(destination: Some(target), ..) => if target.whole_local() is Some(local) { mut self.define(local) }
-    Bind(local, ..) => {
+    Call(destination, call) => {
+      if destination is Some(target) { mut self.write(target, is_initialization: true) }
+      for argument in call.arguments { mut self.lend(argument.value, argument.mode) }
+    }
+    Bind(local, source, mode, ..) => {
       mut self.define(local)
       mut self.from_places.insert(local)
+      mut self.borrowed.insert(local)
+      if mode is Mut { mut self.change(source) }
     }
+    LoanStart(borrowed, mode, ..) => mut self.lend(borrowed, mode)
     _ => {}
   }
 }
 
-fn list_definitions(body: mir.GraphBody) -> Definitions {
-  var definitions = Definitions(defined: [], redefined: [], from_places: [], captured: [])
+fn list_definitions(body: view mir.GraphBody) -> Definitions
+  uses Panic
+{
+  var definitions = Definitions(
+    counts: [:], initialized: [:], from_places: [], captured: [], changed: [], borrowed: [], iterated: [], initializations: [],
+  )
   for local in body.parameters { mut definitions.define(local) }
   for block in body.blocks {
-    for statement in block.statements { if statement.kind is Basic(basic) { mut definitions.visit(basic) } }
+    for statement in block.statements {
+      match statement.kind {
+        Basic(basic) => mut definitions.visit(basic)
+        ProvideStart(provided, ..) => for provider in provided {
+          if provider.receiver is Mutable(_) { mut definitions.lend(provider.value, language.Mode.Mut) }
+        }
+        ProofWrite(place, ..) => mut definitions.change(place)
+        ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
+      }
+    }
     match block.terminator {
-      For(head) => mut definitions.define(head.part)
+      For(head) => {
+        mut definitions.define(head.part)
+        mut definitions.iterated.insert(head.part)
+        if head.iteration is Pull(cursor, ..) { mut definitions.change(cursor) }
+      }
       Cancel(returned: Some(sent), ..) => mut definitions.define(sent.local)
       _ => {}
     }
@@ -55,15 +122,16 @@ fn list_definitions(body: mir.GraphBody) -> Definitions {
   own definitions
 }
 
-internal fn list_view_aliases(
-  layouts: type_layouts.TypeLayouts, body: mir.GraphBody, drops: mir.BodyDrops,
+internal type Aliases(views: Set[UInt64], successors: Map[UInt64, view mir.Place])
+
+fn list_view_aliases(
+  definitions: Definitions, layouts: type_layouts.TypeLayouts, body: mir.GraphBody, drops: mir.BodyDrops,
 ) -> Set[UInt64]
   uses Panic
 {
-  let definitions = list_definitions(body)
   var aliases: Set[UInt64] = []
   for local in definitions.from_places {
-    if !definitions.redefined.contains(local) && !definitions.captured.contains(local)
+    if definitions.counts.get(local) == Some(1) && !definitions.captured.contains(local)
       && body.locals[local].local_type is View(viewed) && !layouts.is_header(viewed)
     {
       mut aliases.insert(local)
@@ -71,4 +139,67 @@ internal fn list_view_aliases(
   }
   for local in tasks.list_escaping(body, drops, aliases) { mut aliases.remove(local) }
   own aliases
+}
+
+fn add_inspected(action: mir.DropAction, inspected: mut Set[UInt64])
+  decreases action
+{
+  match action {
+    Whole(..) => {}
+    Conditional(actions, ..) => for inner in actions { add_inspected(inner, mut inspected) }
+    Sum(place, ..) | VariantStorage(place, ..) => if place.root is Local(local) { mut inspected.insert(local) }
+  }
+}
+
+fn Definitions.is_constant(self, local: UInt64) -> Bool {
+  self.counts.get(local) == Some(1) && !self.changed.contains(local)
+}
+
+fn Definitions.is_superseded(
+  self, layouts: type_layouts.TypeLayouts, body: mir.GraphBody, inspected: Set[UInt64], initialization: Initialization,
+) -> Bool
+  uses Panic
+{
+  let (local, source, held) = initialization
+  let Local(origin) = source.root else { return false }
+  if self.initialized.get(local) != Some(1) || self.counts.get(origin) != Some(1) || self.borrowed.contains(origin) {
+    return false
+  }
+  if layouts.is_plain(held) {
+    return layouts.is_plain(body.locals[origin].local_type) && !self.iterated.contains(origin)
+      && self.is_constant(local) && self.is_constant(origin)
+  }
+  source.projections.is_empty() || !(self.changed.contains(origin) || inspected.contains(origin))
+}
+
+fn list_successors(
+  definitions: view Definitions, layouts: type_layouts.TypeLayouts, body: mir.GraphBody, drops: mir.BodyDrops,
+) -> Map[UInt64, view mir.Place]
+  views in definitions
+  uses Panic
+{
+  var successors: Map[UInt64, view mir.Place] = [:]
+  if tasks.has_tasks(body) { return own successors }
+  var inspected: Set[UInt64] = []
+  for point in drops.points { for action in point.actions { add_inspected(action, mut inspected) } }
+  for initialization in definitions.initializations {
+    if definitions.is_superseded(layouts, body, inspected, initialization) {
+      mut successors.insert(initialization.local, initialization.source)
+    }
+  }
+  for local in drops.flagged_locals { let _ = mut successors.remove(local) }
+  own successors
+}
+
+internal fn list_aliases(
+  layouts: type_layouts.TypeLayouts, body: view mir.GraphBody, drops: mir.BodyDrops,
+) -> Aliases
+  views body
+  uses Panic
+{
+  let definitions = list_definitions(body)
+  let views = list_view_aliases(definitions, layouts, body, drops)
+  var successors = list_successors(definitions, layouts, body, drops)
+  for local in views { let _ = mut successors.remove(local) }
+  Aliases(own views, own successors)
 }
