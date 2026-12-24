@@ -602,10 +602,13 @@ fn start_counting(writer: mut emission.Writer, limit: ssa.ValueId, entry: emissi
   Counted(loop: entry.loop, index, done: arms.no)
 }
 
+fn count_between(writer: mut emission.Writer, start: ssa.ValueId, stop: ssa.ValueId) -> Counted {
+  let entry = mut writer.start_loop([start], types: [meaning.word])
+  start_counting(mut writer, limit: stop, entry)
+}
+
 fn count_to(writer: mut emission.Writer, limit: ssa.ValueId) -> Counted {
-  let zero = word_constant(mut writer, 0)
-  let entry = mut writer.start_loop([zero], types: [meaning.word])
-  start_counting(mut writer, limit, entry)
+  count_between(mut writer, start: word_constant(mut writer, 0), stop: limit)
 }
 
 fn accumulate_to(writer: mut emission.Writer, limit: ssa.ValueId, initial: ssa.ValueId) -> Accumulated {
@@ -1021,7 +1024,9 @@ public fn write_relation[Callee: Copyable + Equal](
   mut exits.join(mut writer, relation)
 }
 
-public type HeapPart = Buffer | Box | Value
+public type CursorLayout(position: UInt64, stride: UInt64)
+
+public type HeapPart = Buffer | Box | Value | Cursor(layout: CursorLayout)
 
 public type Algorithm[Callee] =
   | Drop(component: Component[DropLeaf[Callee]])
@@ -1038,6 +1043,8 @@ public type Routine[Callee](
 )
 
 type OpenBuffer(block: emission.Memory, elements: emission.Memory, length: ssa.ValueId, capacity: ssa.ValueId)
+
+type OpenCursor(buffer: OpenBuffer, position: ssa.ValueId)
 
 fn OpenBuffer.with_block(self, block: emission.Memory) -> layout.Header[ssa.ValueId] {
   layout.Header(address: block.address(), length: self.length, capacity: self.capacity)
@@ -1142,6 +1149,46 @@ fn load_result(
   load_at(mut writer, part.scalar, source, part.offset)
 }
 
+fn CursorLayout.receive(
+  self, writer: mut emission.Writer, received: Received, index: UInt64, cursor: layout.Layout,
+) -> OpenCursor uses Panic {
+  let parameter = received.arranged[index]
+  if parameter.passing is InRegisters(parts) {
+    let register = parts.find_index(fn(part) { part.offset == self.position }).expect("a cursor is passed without its position")
+    let buffer = receive_buffer(mut writer, received, index)
+    return OpenCursor(own buffer, position: received.scalars[parameter.first + register])
+  }
+  let memory = receive_value(mut writer, received, index, cursor)
+  let buffer = open_buffer(mut writer, mut writer.narrow(memory, header_path))
+  OpenCursor(own buffer, position: load_at(mut writer, meaning.word, memory, self.position))
+}
+
+fn CursorLayout.lend_rest(self, writer: mut emission.Writer, opened: OpenCursor, cursor: layout.Layout) -> emission.Memory {
+  let (buffer, position) = opened
+  let rest = mut writer.step(buffer.elements, position, self.stride)
+  let count = combine_words(mut writer, meaning.IntegerBinary.Subtract, left: buffer.length, right: position)
+  let lent = mut writer.reserve(ssa.Slot(bytes: cursor.size, alignment: cursor.alignment))
+  let header = mut writer.narrow(lent, header_path)
+  let elements = mut writer.extend(header.place(), [bytes_step(address_range()), signature.PathStep.Pointee])
+  mut writer.relate(mut writer.reach(elements), mut writer.reach(buffer.block.place()))
+  store_header(mut writer, header, layout.Header(address: rest.address(), length: count, capacity: count))
+  store_at(mut writer, lent, self.position, word_constant(mut writer, 0))
+  lent
+}
+
+fn receive_subject(
+  writer: mut emission.Writer,
+  received: Received,
+  index: UInt64,
+  part: HeapPart.Value | HeapPart.Cursor,
+  value: layout.Layout,
+) -> emission.Memory uses Panic {
+  match part {
+    Value => receive_value(mut writer, received, index, value)
+    Cursor(cursor) => cursor.lend_rest(mut writer, cursor.receive(mut writer, received, index, value), value)
+  }
+}
+
 fn receive_value(
   writer: mut emission.Writer,
   received: Received,
@@ -1195,12 +1242,13 @@ public fn drop_elements[Callee: Copyable + Equal](
   element: Component[DropLeaf[Callee]],
   stride: UInt64,
   elements: emission.Memory,
-  count: ssa.ValueId,
+  start: ssa.ValueId,
+  stop: ssa.ValueId,
 ) uses Panic {
   if element.is_nothing() {
     return
   }
-  let counted = count_to(mut writer, limit: count)
+  let counted = count_between(mut writer, start, stop)
   let item = mut writer.step(elements, counted.index, stride)
   write_drop(mut writer, find, element, size: stride, item)
   continue_counting(mut writer, counted)
@@ -1269,6 +1317,24 @@ fn drop_contents_of_box[Callee: Copyable + Equal](
   }
 }
 
+fn drop_buffer[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  element: Component[DropLeaf[Callee]],
+  stride: UInt64,
+  buffer: OpenBuffer,
+  start: ssa.ValueId,
+  consumed: List[naming.PlaceId],
+) uses Panic {
+  drop_elements(mut writer, find, element, stride, buffer.elements, start, stop: buffer.length)
+  let arms = branch_if_allocated(mut writer, buffer.capacity)
+  mut writer.resume(arms.yes)
+  mut writer.free(buffer.block, bytes: measure_elements(mut writer, buffer.capacity, stride), origin: None)
+  return_dropped(mut writer, consumed)
+  mut writer.resume(arms.no)
+  return_dropped(mut writer, consumed)
+}
+
 fn write_drop_of_part[Callee: Copyable + Equal](
   writer: mut emission.Writer,
   find: (fn(Callee) -> view callables.Function uses Panic),
@@ -1295,13 +1361,12 @@ fn write_drop_of_part[Callee: Copyable + Equal](
     }
     Buffer => {
       let buffer = receive_buffer(mut writer, received, index: 0)
-      drop_elements(mut writer, find, element: component, contents.size, buffer.elements, count: buffer.length)
-      let arms = branch_if_allocated(mut writer, buffer.capacity)
-      mut writer.resume(arms.yes)
-      mut writer.free(buffer.block, bytes: measure_elements(mut writer, buffer.capacity, contents.size), origin: None)
-      return_dropped(mut writer, consumed)
-      mut writer.resume(arms.no)
-      return_dropped(mut writer, consumed)
+      let start = word_constant(mut writer, 0)
+      drop_buffer(mut writer, find, element: component, contents.size, buffer, start, consumed)
+    }
+    Cursor(cursor) => {
+      let (buffer, position) = cursor.receive(mut writer, received, index: 0, contents)
+      drop_buffer(mut writer, find, element: component, cursor.stride, buffer, start: position, consumed)
     }
   }
 }
@@ -1435,8 +1500,8 @@ fn write_copy_of_part[Callee: Copyable + Equal](
       let memory = receive_pointee(mut writer, received, index: 0, path: [])
       write_copy_of_box(mut writer, find, component, contents.size, memory)
     }
-    Value => {
-      let memory = receive_value(mut writer, received, index: 0, contents)
+    Value | Cursor(..) => {
+      let memory = receive_subject(mut writer, received, index: 0, part, contents)
       write_copy_of_value(mut writer, find, component, contents, returned, received.scalars, memory)
     }
     Buffer => {
@@ -1467,9 +1532,9 @@ fn write_relation_of_part[Callee: Copyable + Equal](
       let right = receive_pointee(mut writer, received, index: 1, path: [])
       compare(mut writer, find, relation, component, contents.size, mut exits, Pair(own left, own right))
     }
-    Value => {
-      let left = receive_value(mut writer, received, index: 0, contents)
-      let right = receive_value(mut writer, received, index: 1, contents)
+    Value | Cursor(..) => {
+      let left = receive_subject(mut writer, received, index: 0, part, contents)
+      let right = receive_subject(mut writer, received, index: 1, part, contents)
       compare(mut writer, find, relation, component, contents.size, mut exits, Pair(own left, own right))
     }
     Buffer => {
@@ -1515,8 +1580,8 @@ fn write_hash_of_part[Callee: Copyable + Equal](
       let memory = receive_pointee(mut writer, received, index: 0, path: [])
       write_hash(mut writer, find, word_writer, component, contents.size, memory, state)
     }
-    Value => {
-      let memory = receive_value(mut writer, received, index: 0, contents)
+    Value | Cursor(..) => {
+      let memory = receive_subject(mut writer, received, index: 0, part, contents)
       write_hash(mut writer, find, word_writer, component, contents.size, memory, state)
     }
     Buffer => {
