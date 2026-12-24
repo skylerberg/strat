@@ -95,9 +95,11 @@ fn DropFlags.write_effects(self, effects: moves.StatementEffects, writes: mut Li
   }
 }
 
-fn DropFlags.write_entry(self, initial: moves.State, writes: mut List[mir.FlagWrite])
+fn DropFlags.write_entry(self, states: moves.EntryStates, writes: mut List[mir.FlagWrite])
   uses Panic
 {
+  var initial = states.create_state()
+  mut initial.enter(states, mir.entry_block)
   for path_index in 0..initial.path_count() {
     if self.by_path.get(path_index) is Some(flag) {
       mut writes.push(mir.FlagWrite(flag, holds: initial.status(path_index) is Holds))
@@ -321,8 +323,6 @@ fn plan_return(
   plan_locals(mut flags, analysis, state, body.parameters, find_dropped_type, list_parts)
 }
 
-public type ProgramStep(block: UInt64, step: UInt64)
-
 type EarlyRelease(
   interval: moves.PathRange,
   place: mir.Place,
@@ -333,9 +333,7 @@ type EarlyRelease(
 fn check_early_release(
   analysis: moves.Analysis,
   state: moves.State,
-  live: moves.Liveness,
-  block: UInt64,
-  step: UInt64,
+  live_after: collections.BitSet,
   local: UInt64,
   find_dropped_type: (fn(moves.PlacePath) -> Option[types.Type] uses generic Granted),
   list_parts: (fn(types.Type) -> Parts uses generic Granted),
@@ -343,7 +341,7 @@ fn check_early_release(
   requires state.path_count() == analysis.path_count()
   uses Panic, RunForever, generic Granted
 {
-  if live.is_live_after(block, step, local) {
+  if live_after[local] {
     return None
   }
   if !(analysis.ownership_of(local) is Owner) {
@@ -394,10 +392,6 @@ fn locate_path(path: moves.PlacePath) -> mir.Place
   place
 }
 
-type Vacancy(moved_copy: Option[moves.PathRange], releases: List[EarlyRelease])
-
-fn Vacancy.is_empty(self) -> Bool { self.moved_copy is None && self.releases.is_empty() }
-
 type LaterReads(paths: Set[UInt64], ended_locals: Set[UInt64])
 
 fn LaterReads.precede(mut self, analysis: moves.Analysis, effect: moves.StatementEffects)
@@ -445,8 +439,8 @@ fn is_split_into_parts(
 
 fn list_last_copies(
   analysis: moves.Analysis,
-  live: moves.Liveness,
-  borrowed_after: Map[ProgramStep, Set[moves.PlacePath]],
+  live_out: collections.BitSet,
+  borrowed_after: Map[moves.ProgramStep, Set[moves.PlacePath]],
   block: UInt64,
   find_dropped_type: (fn(moves.PlacePath) -> Option[types.Type] uses generic Granted),
   list_parts: (fn(types.Type) -> Parts uses generic Granted),
@@ -458,7 +452,6 @@ fn list_last_copies(
   let effects = analysis.effects_in(block)
   let step_count = effects.statements.length()
   if !effects.statements.any(fn(effect) { effect.copied is Some(_) }) { return own last_copies }
-  let live_out = live.live_after(block, step_count)
   var later = LaterReads(paths: [], ended_locals: [])
   mut later.read(effects.terminator)
   for offset in 0..step_count {
@@ -467,7 +460,7 @@ fn list_last_copies(
     if effect.copied is Some(copied) && !later.reach(copied) {
       let path = analysis.find_path(copied)
       let is_read_in_later_block = live_out[path.local] && !later.ended_locals.contains(path.local)
-      if !is_read_in_later_block && borrowed_after.get(ProgramStep(block, step)) is Some(borrowed)
+      if !is_read_in_later_block && borrowed_after.get(moves.ProgramStep(block, step)) is Some(borrowed)
         && !borrowed.any(fn(lent) { lent.contains(path) || path.contains(lent) })
         && find_dropped_type(path) is Some(_) && is_split_into_parts(path, find_dropped_type, list_parts)
       {
@@ -487,6 +480,16 @@ public fn list_vacated_locals(analysis: moves.Analysis, effect: moves.StatementE
   locals
 }
 
+fn vacate_copy(state: mut moves.State, copied: moves.PathRange)
+  ensures state.path_count() == old(state.path_count())
+  uses Panic
+{
+  if copied.end_index() > state.path_count() || state.status(copied.start_index()) is Empty(_) | Maybe(_) {
+    Panic.crash("compiler bug in the drop plan: a copy moves a value that its source does not hold")
+  }
+  mut state.clear_range(copied)
+}
+
 fn find_moved_locals(operands: List[moves.Use]) -> List[UInt64] {
   var locals: List[UInt64] = []
   for operand in operands {
@@ -503,8 +506,8 @@ fn find_moved_locals(operands: List[moves.Use]) -> List[UInt64] {
 fn find_statement_releases(
   analysis: moves.Analysis,
   state: moves.State,
-  live: moves.Liveness,
-  borrowed_after: Map[ProgramStep, Set[moves.PlacePath]],
+  live_after: collections.BitSet,
+  borrowed_after: Map[moves.ProgramStep, Set[moves.PlacePath]],
   block: UInt64,
   step: UInt64,
   statement: mir.GraphStatement,
@@ -529,7 +532,7 @@ fn find_statement_releases(
   if moved_locals.is_empty() {
     return []
   }
-  let Some(borrowed) = borrowed_after.get(ProgramStep(block, step)) else { return [] }
+  let Some(borrowed) = borrowed_after.get(moves.ProgramStep(block, step)) else { return [] }
   var releases: List[EarlyRelease] = []
   for local in moved_locals {
     if borrowed.any(fn(lent) { lent.local == local }) { continue }
@@ -541,7 +544,7 @@ fn find_statement_releases(
       None => false
     }
     if !overwritten {
-      if check_early_release(analysis, state, live, block, step, local, find_dropped_type, list_parts) is Some(release) {
+      if check_early_release(analysis, state, live_after, local, find_dropped_type, list_parts) is Some(release) {
         mut releases.push(own release)
       }
     }
@@ -549,107 +552,25 @@ fn find_statement_releases(
   releases
 }
 
-fn vacate_copy(state: mut moves.State, copied: moves.PathRange)
+fn apply_releases(state: mut moves.State, releases: List[EarlyRelease])
   ensures state.path_count() == old(state.path_count())
   uses Panic
 {
-  if copied.end_index() > state.path_count() || state.status(copied.start_index()) is Empty(_) | Maybe(_) {
-    Panic.crash("compiler bug in the drop plan: a copy moves a value that its source does not hold")
-  }
-  mut state.clear_range(copied)
-}
-
-fn apply_releases(state: mut moves.State, releases: List[EarlyRelease]) -> List[EarlyRelease]
-  ensures state.path_count() == old(state.path_count())
-  uses Panic
-{
-  var applied: List[EarlyRelease] = []
   for release in releases
     invariant state.path_count() == old(state.path_count())
   {
-    if release.interval.end_index() <= state.path_count() && state.status(release.interval.start_index()) is Holds {
-      mut state.clear_range(release.interval)
-      mut applied.push(copy release)
+    if release.interval.end_index() > state.path_count() || !(state.status(release.interval.start_index()) is Holds) {
+      Panic.crash("compiler bug in the drop plan: storage is released twice")
     }
+    mut state.clear_range(release.interval)
   }
-  applied
-}
-
-fn propagate_entries(
-  analysis: moves.Analysis,
-  body: mir.GraphBody,
-  vacancies: List[List[Vacancy]],
-) -> List[moves.State]
-  requires analysis.block_count() == body.blocks.length()
-  requires vacancies.length() == body.blocks.length()
-  ensures result.length() == body.blocks.length()
-  ensures forall b in 0..result.length() => result[b].path_count() == analysis.path_count()
-  uses Panic, RunForever
-{
-  let successors = body.dataflow_successors()
-  let count = successors.block_count()
-  let path_count = analysis.path_count()
-  var entries = List.filled(moves.State.bottom(path_count), count: count)
-  entries[mir.entry_block] = copy moves.entry_state(analysis, mir.entry_block)
-  var reached = collections.BitSet.new(count)
-  reached[mir.entry_block] = true
-  var pending = successors.forward_worklist()
-  while mut pending.pop() is Some(block)
-    invariant pending.block_count() == count
-    invariant reached.length() == count
-    invariant entries.length() == count
-    invariant forall b in 0..count => entries[b].path_count() == path_count
-  {
-    var state = copy entries[block]
-    let basic = body.blocks[block]
-    let effects = analysis.effects_in(block)
-    for step in 0..basic.statements.length()
-      invariant state.path_count() == path_count
-    {
-      let effect = effects.statement(step)
-      mut state.apply_moves(effect.operands)
-      mut state.apply_writes(effect)
-      if block < vacancies.length() && step < vacancies[block].length() {
-        let vacancy = vacancies[block][step]
-        if vacancy.moved_copy is Some(copied) { vacate_copy(mut state, copied) }
-        let _ = apply_releases(mut state, vacancy.releases)
-      }
-    }
-    mut state.apply_moves(effects.terminator)
-    for successor in successors.of(block)
-      invariant pending.block_count() == count
-      invariant reached.length() == count
-      invariant entries.length() == count
-      invariant forall b in 0..count => entries[b].path_count() == path_count
-    {
-      let on_entry = analysis.effects_in(successor).on_entry
-      let changed = if !on_entry.is_empty() {
-        var entered = copy state
-        for interval in on_entry
-          invariant entered.path_count() == path_count
-        {
-          if interval.end_index() <= entered.path_count() {
-            mut entered.hold_range(interval)
-          }
-        }
-        mut entries[successor].join(entered)
-      } else {
-        mut entries[successor].join(state)
-      }
-      if changed || !reached[successor] {
-        reached[successor] = true
-        mut pending.enqueue(successor)
-      }
-    }
-  }
-  entries
 }
 
 public fn plan(
   analysis: moves.Analysis,
   body: mir.GraphBody,
   live: moves.Liveness,
-  borrowed_after: Map[ProgramStep, Set[moves.PlacePath]],
+  borrowed_after: Map[moves.ProgramStep, Set[moves.PlacePath]],
   find_dropped_type: (fn(moves.PlacePath) -> Option[types.Type] uses generic Granted),
   list_parts: (fn(types.Type) -> Parts uses generic Granted),
   needs_drop: (fn(types.Type) -> Bool uses generic Granted),
@@ -658,47 +579,65 @@ public fn plan(
   uses Panic, RunForever, generic Granted
 {
   let resources = body.delegations()
-  var vacancies: List[List[Vacancy]] = List.with_capacity(body.blocks.length())
-  var has_vacancies = false
+  let analysed = analysis.entry_states()
+  var state = analysed.create_state()
+  var cursor = live.start()
+  var exits = live.start()
+  var moved_copies: Map[moves.ProgramStep, moves.PathRange] = [:]
+  var releases: Map[moves.ProgramStep, List[EarlyRelease]] = [:]
+  var vacated: Map[moves.ProgramStep, List[moves.PathRange]] = [:]
   for block in 0..body.blocks.length()
-    invariant vacancies.length() == block
+    invariant state.path_count() == analysis.path_count()
+    invariant cursor.is_before(block, 0) || cursor.is_at(block, 0)
+    invariant exits.is_before(block, 0) || exits.is_at(block, 0)
   {
     let basic = body.blocks[block]
     let effects = analysis.effects_in(block)
-    var state = copy moves.entry_state(analysis, block)
-    var last_copies = list_last_copies(analysis, live, borrowed_after, block, find_dropped_type, list_parts)
-    var block_vacancies: List[Vacancy] = List.with_capacity(basic.statements.length())
+    let live_out = mut exits.live_at(block, basic.statements.length() + 1)
+    var last_copies = list_last_copies(analysis, live_out, borrowed_after, block, find_dropped_type, list_parts)
+    mut state.enter(analysed, block)
     for step, statement in basic.statements.enumerate()
       invariant state.path_count() == analysis.path_count()
+      invariant cursor.is_before(block, visited.length() + 1) || cursor.is_at(block, visited.length() + 1)
     {
       let effect = effects.statement(step)
       mut state.apply_moves(effect.operands)
       let moved_copy = (mut last_copies.take(step)).filter(fn(copied) { analysis.is_held(state, copied) })
       mut state.apply_writes(effect)
       if moved_copy is Some(copied) { vacate_copy(mut state, copied) }
-      let releases = find_statement_releases(
-        analysis, state, live, borrowed_after, block, step, statement, effect, moved_copy, find_dropped_type, list_parts,
+      let step_releases = find_statement_releases(
+        analysis, state, mut cursor.live_at(block, step + 1), borrowed_after, block, step, statement, effect, moved_copy, find_dropped_type, list_parts,
       )
-      let vacancy = Vacancy(own moved_copy, own releases)
-      if !vacancy.is_empty() { has_vacancies = true }
-      mut block_vacancies.push(own vacancy)
+      if moved_copy is None && step_releases.is_empty() { continue }
+      let point = moves.ProgramStep(block, step)
+      var step_vacated = step_releases.map(fn(release) { copy release.interval })
+      if own moved_copy is Some(copied) {
+        mut step_vacated.push(copy copied)
+        mut moved_copies.insert(point, own copied)
+      }
+      mut vacated.insert(point, own step_vacated)
+      if !step_releases.is_empty() { mut releases.insert(point, own step_releases) }
     }
-    mut vacancies.push(own block_vacancies)
   }
-  let entries = if has_vacancies {
-    propagate_entries(analysis, body, vacancies)
+  let released: Option[moves.EntryStates] = if vacated.is_empty() {
+    None
   } else {
-    []
+    Some(analysis.propagate_vacated(body.dataflow_successors(), vacated))
   }
+  let entries: view moves.EntryStates = match released {
+    Some(states) => states
+    None => analysed
+  }
+  state = entries.create_state()
   var flags = DropFlags(by_path: [:], flagged_locals: [])
   var planned: List[List[List[mir.DropAction]]] = List.with_capacity(body.blocks.length())
-  var applied_releases: List[List[List[EarlyRelease]]] = List.with_capacity(body.blocks.length())
-  for block in 0..body.blocks.length() {
+  for block in 0..body.blocks.length()
+    invariant state.path_count() == analysis.path_count()
+  {
     let basic = body.blocks[block]
     let effects = analysis.effects_in(block)
-    var state = if has_vacancies { copy entries[block] } else { copy moves.entry_state(analysis, block) }
+    mut state.enter(entries, block)
     var steps: List[List[mir.DropAction]] = List.with_capacity(basic.statements.length() + 1)
-    var block_applied: List[List[EarlyRelease]] = List.with_capacity(basic.statements.length())
     var pending_actions: List[mir.DropAction] = []
     for step, statement in basic.statements.enumerate()
       invariant state.path_count() == analysis.path_count()
@@ -710,13 +649,14 @@ public fn plan(
       mut step_actions.append_items(statement_actions)
       mut steps.push(own step_actions)
       mut state.apply_writes(effect)
-      let vacancy = vacancies[block][step]
-      if vacancy.moved_copy is Some(copied) { vacate_copy(mut state, copied) }
-      let step_applied = apply_releases(mut state, vacancy.releases)
-      pending_actions = step_applied.map(fn(release) {
-        mir.DropAction.VariantStorage(place: copy release.place, value_type: copy release.value_type, variant: release.variant)
-      })
-      mut block_applied.push(own step_applied)
+      if moved_copies.get(moves.ProgramStep(block, step)) is Some(copied) { vacate_copy(mut state, copied) }
+      pending_actions = []
+      if releases.get(moves.ProgramStep(block, step)) is Some(step_releases) {
+        apply_releases(mut state, step_releases)
+        pending_actions = step_releases.map(fn(release) {
+          mir.DropAction.VariantStorage(place: copy release.place, value_type: copy release.value_type, variant: release.variant)
+        })
+      }
     }
     var terminator_actions = own pending_actions
     if basic.terminator is Return(value) {
@@ -726,7 +666,6 @@ public fn plan(
     }
     mut steps.push(own terminator_actions)
     mut planned.push(own steps)
-    mut applied_releases.push(own block_applied)
   }
   var points: List[mir.DropPoint] = []
   var block: UInt64 = 0
@@ -737,7 +676,7 @@ public fn plan(
     let effects = analysis.effects_in(block)
     var flag_writes: List[mir.FlagWrite] = []
     if block == mir.entry_block {
-      flags.write_entry(moves.entry_state(analysis, block), mut flag_writes)
+      flags.write_entry(entries, mut flag_writes)
     }
     for interval in effects.on_entry {
       flags.write_range(interval, holds: true, mut flag_writes)
@@ -750,7 +689,7 @@ public fn plan(
       if is_terminator && !(basic.terminator is Return(_)) {
         flags.write_moves(effects.terminator, mut flag_writes)
       }
-      let moved_copy: view Option[moves.PathRange] = if is_terminator { None } else { vacancies[block][step].moved_copy }
+      let moved_copy = moved_copies.get(moves.ProgramStep(block, step))
       if !flag_writes.is_empty() || !actions.is_empty() || moved_copy is Some(_) {
         let copy_source = moved_copy.map(fn(copied) { locate_path(analysis.find_path(copied)) })
         mut points.push(mir.DropPoint(block, step, own flag_writes, own actions, own copy_source))
@@ -759,8 +698,8 @@ public fn plan(
       if !is_terminator {
         flags.write_effects(effects.statement(step), mut flag_writes)
         if moved_copy is Some(copied) { flags.write_range(copied, holds: false, mut flag_writes) }
-        for release in applied_releases[block][step] {
-          flags.write_range(release.interval, holds: false, mut flag_writes)
+        if releases.get(moves.ProgramStep(block, step)) is Some(step_releases) {
+          for release in step_releases { flags.write_range(release.interval, holds: false, mut flag_writes) }
         }
       }
       step += 1
