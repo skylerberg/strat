@@ -73,27 +73,57 @@ fn resolve_cell(
   Some(zero_for(mut values, mut zeros, described.type))
 }
 
-fn list_definitions(
+type CellBlocks(definitions: List[ssa.BlockId], exposed_reads: List[ssa.BlockId])
+
+fn CellBlocks.read(mut self, block: ssa.BlockId) {
+  if self.definitions.last() != Some(block) && self.exposed_reads.last() != Some(block) {
+    mut self.exposed_reads.push(block)
+  }
+}
+
+fn CellBlocks.define(mut self, block: ssa.BlockId) {
+  if self.definitions.last() != Some(block) { mut self.definitions.push(block) }
+}
+
+fn SlotCells.list_copied_sources(self, contents: ssa.ValueId) -> List[CellId] {
+  var sources = self.list_copied(contents).filter_map(fn(copied) { copied.source })
+  if self.boundary_copies.get(contents) is Some(boundary) && self.partition_boundary_copy(boundary) is Some(partition) {
+    for part in partition { mut sources.push(part.cell) }
+  }
+  own sources
+}
+
+fn SlotCells.list_retained(self, values: List[ssa.Value], access: CellAccess, stored: ssa.ValueId) -> List[CellId] {
+  let is_overwritten = self.table.type_of(access.cell) is Some(cell_type)
+    && ssa.find_scalar_type(values, stored) is Some(type) && size_of(type) == size_of(cell_type)
+  if is_overwritten { [] } else { [access.cell] }
+}
+
+fn list_cell_blocks(
   draft: ssa.Draft,
   refined: Map[ssa.ValueId, addresses.Address],
   cells: SlotCells,
-) -> List[List[ssa.BlockId]] {
-  var definitions: List[List[ssa.BlockId]] = List.filled([], count: cells.table.cells.length())
+) -> List[CellBlocks] {
+  var listed: List[CellBlocks] = List.filled(
+    CellBlocks(definitions: [], exposed_reads: []), count: cells.table.cells.length(),
+  )
   for index, block in draft.blocks.enumerate() {
     for step in block.steps {
-      let written = match step {
-        Copy(contents, ..) => cells.list_copied(contents.output).map(fn(copied) { copied.target })
-        Store(..) if cells.find_cell(draft, refined, step) is Some(access) => [access.cell]
-        _ => []
+      let (read, written): (List[CellId], List[CellId]) = match step {
+        Copy(contents, ..) => (
+          cells.list_copied_sources(contents.output),
+          cells.list_copied(contents.output).map(fn(copied) { copied.target }),
+        )
+        Load(..) if cells.find_cell(draft, refined, step) is Some(access) => ([access.cell], [])
+        Store(value, ..) if cells.find_cell(draft, refined, step) is Some(access) =>
+          (cells.list_retained(draft.values, access, stored: value), [access.cell])
+        _ => ([], [])
       }
-      for cell in written {
-        if mut definitions.get_mut(cell.index) is Some(blocks) && blocks.last() != Some(ssa.BlockId(index)) {
-          mut blocks.push(ssa.BlockId(index))
-        }
-      }
+      for cell in read { if mut listed.get_mut(cell.index) is Some(blocks) { mut blocks.read(ssa.BlockId(index)) } }
+      for cell in written { if mut listed.get_mut(cell.index) is Some(blocks) { mut blocks.define(ssa.BlockId(index)) } }
     }
   }
-  definitions
+  own listed
 }
 
 fn CellFlow.derive(
@@ -297,7 +327,7 @@ fn trace_cells(
   let draft = function.draft()
   var flow = CellFlow(parameters: [], arguments: [:], loads: [], derivations: [], boundary_stores: [:])
   var zeros: Map[scalar.Scalar, ssa.ValueId] = [:]
-  for placed in place_parameters(function, list_definitions(draft, refined, cells)) {
+  for placed in place_parameters(function, list_cell_blocks(draft, refined, cells)) {
     var parameters: List[HeldValue] = []
     for cell in placed {
       if cells.table.cells.get(cell.index) is Some((type, ..)) {
@@ -3849,42 +3879,61 @@ transparent proof fn count_unreached(reached: Sequence[UInt64], round: UInt64) -
   })
 }
 
-fn place_parameters(function: ssa.Function, definitions: List[List[ssa.BlockId]]) -> List[List[CellId]] {
-  let frontiers = find_frontiers(function)
-  let count = frontiers.length()
-  var placed: List[List[CellId]] = List.filled([], count)
-  var reached: List[UInt64] = List.filled(0, count)
-  for index, blocks in definitions.enumerate()
-    invariant placed.length() == count && reached.length() == count
+fn mark_live(
+  live: mut ssa.MarkedWalk, predecessors: Map[ssa.BlockId, List[ssa.BlockId]], blocks: CellBlocks, cell: UInt64,
+) {
+  let defining = Set.from_elements(copy blocks.definitions)
+  for reading in blocks.exposed_reads { mut live.enter(reading.index, cell) }
+  while mut live.advance(cell) is Some(block)
+    decreases live.remaining(cell)
   {
-    let round = index + 1
-    var pending = copy blocks
-    while mut pending.try_pop() is Some(block)
-      invariant placed.length() == count && reached.length() == count
-      decreases count_unreached(reached.model(), round) + pending.length()
-    {
-      proof {
-        specification.sum_is_at_least_zero(reached.model(), measure: fn(last_round) {
-          if last_round == round { 0 } else { 1 }
-        })
-      }
-      if block.index >= count {
-        continue
-      }
-      proof let remaining = count_unreached(reached.model(), round) + pending.length()
-      for join in frontiers[block.index]
-        invariant placed.length() == count && reached.length() == count
-        invariant count_unreached(reached.model(), round) + pending.length() == remaining
+    if predecessors.get(ssa.BlockId(block)) is Some(sources) {
+      proof let remaining = live.remaining(cell)
+      for source in sources
+        invariant live.remaining(cell) == remaining
       {
-        if join.index < count && reached[join.index] != round {
-          reached[join.index] = round
-          mut placed[join.index].push(CellId(index))
-          mut pending.push(join)
-        }
+        if !defining.contains(source) { mut live.enter(source.index, cell) }
       }
     }
   }
-  placed
+}
+
+fn place_parameters(function: ssa.Function, cells: List[CellBlocks]) -> List[List[CellId]] {
+  let frontiers = find_frontiers(function)
+  let predecessors = ssa.map_predecessors(function.draft().blocks)
+  let count = frontiers.length()
+  var placed: List[List[CellId]] = List.filled([], count)
+  var live = ssa.MarkedWalk.over(count)
+  var joins = ssa.MarkedWalk.over(count)
+  for cell, blocks in cells.enumerate()
+    invariant placed.length() == count
+  {
+    let reaches_join = blocks.definitions.any(fn(block) { block.index < count && !frontiers[block.index].is_empty() })
+    if !reaches_join { continue }
+    mark_live(mut live, predecessors, blocks, cell)
+    var defining = copy blocks.definitions
+    while true
+      invariant placed.length() == count
+      decreases joins.remaining(cell) + defining.length()
+    {
+      let block = if mut defining.try_pop() is Some(written) {
+        written.index
+      } else if mut joins.advance(cell) is Some(join) {
+        if mut placed.get_mut(join) is Some(passed) { mut passed.push(CellId(cell)) }
+        join
+      } else {
+        break
+      }
+      let Some(joined) = frontiers.get(block) else { continue }
+      proof let remaining = joins.remaining(cell)
+      for join in joined
+        invariant joins.remaining(cell) == remaining
+      {
+        if live.marks.get(join.index) == Some(Some(cell)) { mut joins.enter(join.index, cell) }
+      }
+    }
+  }
+  own placed
 }
 
 type StepPosition(block: UInt64, index: UInt64)
