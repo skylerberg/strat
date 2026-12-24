@@ -880,7 +880,7 @@ between definitions. Each of the following has its own `DefinitionId`.
 
 The [existing identity scheme](https://github.com/skylerberg/strat/blob/f25711fc204742c456e86d99bd514e1910c374e1/strat/core/identity.strat) can derive a member's
 ID from its owner and name. The result is a single key. A call identifies
-its operation directly. The [code generator](codegen/lowering/generated.strat)
+its operation directly. The [backend](mir/signature.strat)
 can assign dispatch slots when it needs a layout. Changing declaration
 order must never redirect a stored call to another operation.
 

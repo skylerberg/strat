@@ -62,7 +62,8 @@ static uint64_t interrupted_groups, pending_interrupt, started_poller, started_s
 static uint64_t pending_signals;
 static struct storage timer_heap;
 static struct wait_slot wait_slots[WAIT_SLOTS] = { [0 ... WAIT_SLOTS - 1] = { .lock = PTHREAD_MUTEX_INITIALIZER } };
-static _Thread_local struct caller this_caller;
+static pthread_once_t caller_once = PTHREAD_ONCE_INIT;
+static pthread_key_t caller_key;
 static sigset_t signal_set;
 static struct event {
   uint64_t key, readiness;
@@ -132,9 +133,18 @@ FIELD(wait_slot_parked, wait_slot, parked)
 
 uint64_t select_wait_slot(uint64_t hash) { return (uint64_t)(uintptr_t)&wait_slots[hash % WAIT_SLOTS]; }
 
-__attribute__((noinline)) uint64_t current_caller(void) {
-  __asm__ __volatile__("");
-  return (uint64_t)(uintptr_t)&this_caller;
+static void create_caller_key(void) {
+  if (pthread_key_create(&caller_key, free) != 0) abort();
+}
+
+uint64_t current_caller(void) {
+  if (pthread_once(&caller_once, create_caller_key) != 0) abort();
+  struct caller *caller = pthread_getspecific(caller_key);
+  if (caller == NULL) {
+    caller = calloc(1, sizeof *caller);
+    if (caller == NULL || pthread_setspecific(caller_key, caller) != 0) abort();
+  }
+  return (uint64_t)(uintptr_t)caller;
 }
 
 uint64_t load(uint64_t address) { return __atomic_load_n((uint64_t *)(uintptr_t)address, __ATOMIC_SEQ_CST); }

@@ -1,0 +1,137 @@
+use backend.program
+use compilation.foreign_pass
+use core.identity
+use database
+use foreign.c_compiler
+use foreign.units
+use program_build
+use program_build.preparation
+use program_build.test_results
+use standard.binary
+use standard.files
+use standard.processes
+use support.profile
+use test_runs
+use workspace
+
+public type Request(
+  tests: List[identity.DefinitionId],
+  checked_package_ids: List[UInt64],
+  time_limit: UInt64,
+  hash_seed: String,
+  build_profile: profile.Profile,
+  program_path: files.Path,
+)
+
+fn list_known_records(
+  store: mut database.Store, request: Request, compiler: test_results.CompilerFingerprint,
+) -> Result[Map[identity.DefinitionId, test_runs.TestRecord], preparation.Failure]
+  uses Panic, RunForever
+{
+  var records: Map[identity.DefinitionId, test_runs.TestRecord] = Map.with_capacity(request.tests.length())
+  let rows = mut store.list_test_results(request.checked_package_ids, profile: request.build_profile)
+    .map_error(fn(error) { preparation.Failure.Store(own error) })?
+  for row in own rows {
+    if binary.decode[test_results.StoredTestResult](row.blob) is Ok(stored) && stored.compiler == compiler
+      && stored.time_limit_ms == request.time_limit && stored.hash_seed == request.hash_seed
+    {
+      mut records.insert(row.definition_id, own stored.record with (cached: true))
+    }
+  }
+  Ok(own records)
+}
+
+fn run_pending(
+  store: mut database.Store,
+  prepared: preparation.Prepared,
+  compiler: c_compiler.Compiler,
+  request: Request,
+  pending: List[identity.DefinitionId.Test],
+  stored_count: UInt64,
+  report_progress: (fn(workspace.Progress) uses generic Granted),
+) -> Result[List[test_runs.TestRecord], preparation.Failure]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  let output = program_build.Output(
+    path: copy request.program_path,
+    entries: program.Entries.Tests(tests: copy pending, time_limit: request.time_limit),
+    build_profile: request.build_profile,
+  )
+  program_build.build_executable(mut store, prepared, compiler, output, report_progress)?
+  let total = pending.length()
+  let report = fn(ended: UInt64) {
+    report_progress(workspace.Progress.Step(
+      activity: "running tests", completed: ended, total, stored: Some(stored_count),
+    ))
+  }
+  report(0)
+  let program = request.program_path.text().unwrap_or("")
+  let command = processes.Command.new(program).variable(test_runs.seed_variable, value: request.hash_seed)
+  let outcome = test_runs.run_test_program(own command, total, report_ended: report)
+  let _ = FileWrite.remove(request.program_path)
+  report_progress(workspace.Progress.StageEnded)
+  (own outcome).map_error(fn(message) { preparation.Failure.FailedBuild(own message) })
+}
+
+fn store_records(
+  store: mut database.Store,
+  prepared: preparation.Prepared,
+  request: Request,
+  compiler: test_results.CompilerFingerprint,
+  fresh: Map[identity.DefinitionId, test_runs.TestRecord],
+) -> Result[Unit, preparation.Failure]
+  uses Panic, RunForever
+{
+  var writes: List[database.TestResultWrite] = []
+  for test, record in fresh {
+    if !test_results.is_storable_test_outcome(record.outcome)
+      || !test_results.is_deterministic_test(prepared.definitions, test)
+    {
+      continue
+    }
+    let stored = test_results.StoredTestResult(
+      compiler: copy compiler, time_limit_ms: request.time_limit, hash_seed: copy request.hash_seed,
+      record: copy record,
+    )
+    mut writes.push(database.TestResultWrite(
+      definition_id: test, profile: request.build_profile, test_result: binary.encode(stored),
+      uses_positions: !(record.outcome is Passed) || record.echoed is Some(_) || record.output is Some(_),
+    ))
+  }
+  if writes.is_empty() { return Ok(Unit) }
+  mut store.write_test_result(writes).map_error(fn(error) { preparation.Failure.Store(own error) })
+}
+
+public fn run(
+  store: mut database.Store,
+  sources: own preparation.Sources,
+  compiler: c_compiler.Compiler,
+  compiled_foreign: List[units.ForeignUnit],
+  remaining_foreign: foreign_pass.Declarations,
+  request: Request,
+  report_progress: (fn(workspace.Progress) uses generic Granted),
+) -> Result[List[test_runs.TestRecord], preparation.Failure]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  report_progress(workspace.Progress.Activity(text: "loading test results"))
+  let fingerprint = test_results.make_compiler_fingerprint(compiler, request.build_profile)
+  var records = list_known_records(mut store, request, fingerprint)?
+  report_progress(workspace.Progress.StageEnded)
+  var pending: List[identity.DefinitionId.Test] = []
+  for test in request.tests {
+    if test is Test(_) && !records.contains(test) { mut pending.push(test) }
+  }
+  if !pending.is_empty() {
+    let entries: List[identity.DefinitionId] = pending.map(fn(test) { test })
+    let prepared = preparation.prepare(
+      mut store, own sources, compiler, request.build_profile, entries, includes_tests: true, compiled_foreign,
+      remaining_foreign, report_progress,
+    )?
+    let results = run_pending(mut store, prepared, compiler, request, pending, records.length(), report_progress)?
+    var fresh: Map[identity.DefinitionId, test_runs.TestRecord] = Map.with_capacity(results.length())
+    for test, record in entries.zip(results) { mut fresh.insert(test, copy record) }
+    store_records(mut store, prepared, request, fingerprint, fresh)?
+    for test, record in own fresh { mut records.insert(test, own record) }
+  }
+  Ok(request.tests.map(fn(test) { copy records[test] }))
+}

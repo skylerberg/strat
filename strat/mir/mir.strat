@@ -203,14 +203,26 @@ fn visit_terminator(terminator: Terminator, visit: (fn(Place, Option[view types.
   }
 }
 
+fn visit_block(block: BasicBlock, visit: (fn(Place, Option[view types.Type]) uses generic Granted modifies captures))
+  uses generic Granted
+{
+  for statement in block.statements {
+    visit_statement(statement, visit)
+  }
+  visit_terminator(block.terminator, visit)
+}
+
+public fn BasicBlock.visit_accessed_places(self, visit: (fn(Place) uses generic Granted modifies captures))
+  uses generic Granted
+{
+  visit_block(self, fn(place, _) modifies visit { visit(place) })
+}
+
 internal fn visit_typed_places(blocks: List[BasicBlock], visit: (fn(Place, Option[view types.Type]) uses generic Granted modifies captures))
   uses generic Granted
 {
   for block in blocks {
-    for statement in block.statements {
-      visit_statement(statement, visit)
-    }
-    visit_terminator(block.terminator, visit)
+    visit_block(block, visit)
   }
 }
 
@@ -224,6 +236,7 @@ public type DropAction =
   | Whole(place: Place, value_type: types.Type)
   | Conditional(flag: UInt64, actions: List[DropAction])
   | Sum(place: Place, value_type: types.Type, variants: List[VariantDrop])
+  | VariantStorage(place: Place, value_type: types.Type, variant: types.VariantIndex)
 
 public type VariantDrop(variant: types.VariantIndex, actions: List[DropAction])
 
@@ -315,6 +328,62 @@ public fn include_dependency(dependencies: mut List[Dependency], added: own Depe
   mut dependencies.push(own added)
 }
 
+public fn BodyDependencies.follow_views(
+  self,
+  holds_views: (fn(Source) -> Bool uses generic Granted),
+) -> BodyDependencies
+  uses RunForever, generic Granted
+  ensures result.locals.length() == self.locals.length()
+{
+  BodyDependencies(locals: self.locals.map(fn(local) {
+    LocalDependencies(
+      held: self.follow_dependencies(local.held, holds_views),
+      behind: self.follow_dependencies(local.behind, holds_views),
+    )
+  }))
+}
+
+fn BodyDependencies.follow_dependencies(
+  self,
+  direct: List[Dependency],
+  holds_views: (fn(Source) -> Bool uses generic Granted),
+) -> List[Dependency]
+  uses RunForever, generic Granted
+{
+  var complete = copy direct
+  for dependency in direct {
+    var pending = [copy dependency.source]
+    var visited: Set[Source] = []
+    while !pending.is_empty() {
+      let source = mut pending.pop()
+      if !(mut visited.insert_new(copy source)) || !holds_views(source) {
+        continue
+      }
+      for carried in self.list_carried(source) {
+        mut pending.push(copy carried.source)
+        include_dependency(
+          mut complete,
+          Dependency(path: copy dependency.path, source: copy carried.source, access: carried.access),
+        )
+      }
+    }
+  }
+  complete
+}
+
+fn BodyDependencies.list_carried(self, source: Source) -> List[Dependency] {
+  match source.root {
+    Storage(local) => match self.locals.get(local) {
+      Some(dependencies) => copy dependencies.held
+      None => []
+    }
+    Incoming(local) => match self.locals.get(local) {
+      Some(dependencies) => copy dependencies.behind
+      None => []
+    }
+    Static | External => []
+  }
+}
 public type GraphEarlyExit(resume: UInt64, returned: Option[UInt64])
 
 public type RegionId(entry: UInt64)
@@ -648,11 +717,12 @@ public fn Terminator.visit_direct_successors(self, visit: (fn(UInt64) uses gener
     Switch(choice) => choice.visit_targets(visit)
     SwitchInteger(choice) => choice.visit_targets(visit)
     For(head) => head.visit_successors(visit)
-    Fork(branches, resumption, ..) => {
+    Fork(branches, join, resumption, ..) => {
       for branch in branches {
         visit(branch.entry)
       }
       visit_exits(resumption, visit)
+      if join is Some(join_block) { visit(join_block) }
     }
     BranchEnd(_) | IterationEnd(_) | Cancel(..) | Return(_) | Unreachable | Todo(_) => {}
   }
@@ -817,7 +887,7 @@ fn visit_closed_block(
     visited[block] = true
     proof let after_mark = count_unvisited(visited.model())
     proof let before_children = post_order.length()
-    for successor in direct_successors(read_closed_block(closed, block).terminator)
+    for successor in direct_successors(read_closed_block(closed, block).terminator).reversed()
       invariant visited.length() == closed.length()
       invariant count_unvisited(visited.model()) <= after_mark
       invariant post_order.length() >= before_children
@@ -827,25 +897,6 @@ fn visit_closed_block(
     }
     mut post_order.push(block)
   }
-}
-
-fn visit_closed_blocks_from(
-  closed: List[Option[BasicBlock]],
-  visited: mut List[Bool],
-  order: mut List[UInt64],
-  root: UInt64,
-)
-  requires visited.length() == closed.length()
-  ensures visited.length() == old(visited.length())
-  ensures count_unvisited(visited.model()) <= count_unvisited(old(visited.model()))
-  ensures order.length() >= old(order.length())
-  ensures order.length() - old(order.length()) <= count_unvisited(old(visited.model())) - count_unvisited(visited.model())
-  uses Panic
-{
-  var post_order: List[UInt64] = []
-  visit_closed_block(closed, mut visited, mut post_order, root)
-  mut post_order.reverse()
-  mut order.append(own post_order)
 }
 
 fn read_renumbered_target(renumbered: List[Option[UInt64]], block: UInt64) -> UInt64
@@ -871,8 +922,6 @@ fn renumber_resumption(renumbered: List[Option[UInt64]], resumption: mut Option[
   }
 }
 
-type PendingJoin(target: UInt64, remaining: UInt64)
-
 fn Choice[Subject, Key: Hash].renumber(mut self, renumbered: List[Option[UInt64]])
   uses Panic
 {
@@ -885,7 +934,6 @@ fn Choice[Subject, Key: Hash].renumber(mut self, renumbered: List[Option[UInt64]
 fn renumber_terminator(
   renumbered: List[Option[UInt64]],
   terminator: mut Terminator,
-  pending: Map[UInt64, PendingJoin],
   split_headers: Map[UInt64, UInt64],
 )
   uses Panic
@@ -912,13 +960,12 @@ fn renumber_terminator(
         renumber_resumption(renumbered, mut resumption)
       }
     }
-    Fork(fork, branches, join, resumption) => {
+    Fork(branches, join, resumption, ..) => {
       for branch in mut branches {
         branch.entry = read_renumbered_target(renumbered, block: branch.entry)
       }
-      join = match join {
-        Some(join_block) if !pending.contains(fork) => Some(read_renumbered_target(renumbered, join_block))
-        _ => None
+      if join is Some(join_block) {
+        join = Some(read_renumbered_target(renumbered, block: join_block))
       }
       renumber_resumption(renumbered, mut resumption)
     }
@@ -936,53 +983,17 @@ internal fn canonicalize(
 {
   let count = blocks.length()
   var visited = List.filled(false, count: count)
-  proof {
-    specification.sum_counts_each_element(visited.model(), measure: fn(seen) { if seen { 0 } else { 1 } })
-  }
   var order: List[UInt64] = []
-  visit_closed_blocks_from(blocks, mut visited, mut order, root: entry_block)
-  var pending: Map[UInt64, PendingJoin] = [:]
+  visit_closed_block(blocks, mut visited, mut order, block: entry_block)
+  mut order.reverse()
   var renumbered: List[Option[UInt64]] = List.filled(None, count: count)
-  var index: UInt64 = 0
-  while index < order.length()
-    invariant visited.length() == count
-    invariant order.length() + count_unvisited(visited.model()) <= count
-    invariant index <= order.length()
-    decreases count - index
-  {
-    proof {
-      specification.sum_is_at_least_zero(visited.model(), measure: fn(seen) { if seen { 0 } else { 1 } })
-    }
-    let block = order[index]
-    renumbered[block] = Some(index)
-    index += 1
-    match read_closed_block(blocks, block).terminator {
-      Fork(fork, branches, join: Some(target), ..) => {
-        if branches.is_empty() {
-          visit_closed_blocks_from(blocks, mut visited, mut order, root: target)
-        } else {
-          mut pending.insert(fork, PendingJoin(target: target, remaining: branches.length()))
-        }
-      }
-      BranchEnd(branch) => {
-        if mut pending.get_mut(branch.fork) is Some(join) {
-          if join.remaining > 1 {
-            join.remaining -= 1
-          } else {
-            visit_closed_blocks_from(blocks, mut visited, mut order, root: join.target)
-            mut pending.remove(branch.fork)
-          }
-        }
-      }
-      _ => {}
-    }
-  }
+  for index, block in order.enumerate() { renumbered[block] = Some(index) }
   var unplaced = own blocks
   var canonical: List[BasicBlock] = List.with_capacity(order.length())
   for block in order {
     var basic = take_closed_block(mut unplaced, block)
     basic.region.entry = read_renumbered_target(renumbered, block: basic.region.entry)
-    renumber_terminator(renumbered, mut basic.terminator, pending, split_headers)
+    renumber_terminator(renumbered, mut basic.terminator, split_headers)
     mut canonical.push(own basic)
   }
   canonical
@@ -1188,6 +1199,12 @@ public type Constant =
 
 public type Place(root: Root, projections: List[Projection])
 
+public fn Place.whole_local(self) -> Option[UInt64]
+  ensures result is Some(local) ==> self.root is Local(index) && index == local
+{
+  if self.root is Local(local) && self.projections.is_empty() { Some(local) } else { None }
+}
+
 public fn Place.local(local: UInt64) -> Place
   ensures result.root is Local(index) && index == local && result.projections.is_empty()
   cost time O(1)
@@ -1250,7 +1267,7 @@ public type Target =
     operation: identity.DefinitionId.Operation,
     instantiation: List[types.Argument],
   )
-  | Intrinsic(operation: intrinsic.Operation.Buffer | intrinsic.Operation.Runtime | intrinsic.Operation.IntegerProperty, type_arguments: List[types.Type])
+  | Intrinsic(operation: intrinsic.Operation.Buffer | intrinsic.Operation.Vector | intrinsic.Operation.Runtime | intrinsic.Operation.IntegerProperty, type_arguments: List[types.Type])
   | indirect Indirect(value: Operand)
 
 public type DirectTarget: Target.Function
@@ -1320,7 +1337,7 @@ public type Provided(
 )
 
 public fn Provided.requires_lock(self) -> Bool {
-  self.mode is Mut && !self.provides.is_empty()
+  self.receiver is Mutable(_)
     && !self.provides.any(fn(binding) { binding.capability.stable_key() == identity.make_well_known_key(well_known.Item.Tasks) })
 }
 
@@ -1572,6 +1589,7 @@ public fn OwnershipFacts.default() -> OwnershipFacts {
 
 public type Code(
   reflects: Bool,
+  mentions_plain_view: Bool,
   graph: Option[Graph],
   evaluated_asserts: List[EvaluatedAssert],
 )
@@ -1645,6 +1663,7 @@ public fn MirTable.stop_at_constants(own self, constants: Set[identity.Definitio
     let part = match own entry.value {
       Body(code) => BodyPart.Body(code: Code(
         reflects: code.reflects,
+        mentions_plain_view: code.mentions_plain_view,
         graph: match own code.graph {
           Some(graph) => Some(own graph.stop_at_constants(constants))
           None => None
@@ -2093,4 +2112,41 @@ fn GraphOwnership.stop_with(mut self, graph: Graph) {
       mut ownership.drops.stop_with(lambda.body)
     }
   }
+}
+
+fn DropAction.collect_types(self, dropped: mut Set[types.Type])
+  decreases self
+{
+  match self {
+    Whole(value_type, ..) => mut dropped.insert(copy value_type)
+    Conditional(actions, ..) => for action in actions {
+      action.collect_types(mut dropped)
+    }
+    Sum(value_type, variants, ..) => {
+      mut dropped.insert(copy value_type)
+      for variant in variants {
+        for action in variant.actions {
+          action.collect_types(mut dropped)
+        }
+      }
+    }
+    VariantStorage(value_type, ..) => mut dropped.insert(copy value_type)
+  }
+}
+
+fn BodyDrops.collect_types(self, dropped: mut Set[types.Type]) {
+  for point in self.points {
+    for action in point.actions {
+      action.collect_types(mut dropped)
+    }
+  }
+}
+
+public fn GraphOwnership.list_dropped_types(self) -> List[types.Type] {
+  var dropped: Set[types.Type] = []
+  self.root.drops.collect_types(mut dropped)
+  for lambda in self.lambdas {
+    lambda.drops.collect_types(mut dropped)
+  }
+  dropped.map(fn(value_type) { copy value_type })
 }

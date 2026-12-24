@@ -1,0 +1,1959 @@
+use backend.meaning
+use backend.rules.division
+use backend.scalar
+use backend.ssa
+use standard.numbers.integers
+
+public transparent proof fn element_address(base: UInt64, index: UInt64, stride: UInt64, offset: Int64) -> UInt64 {
+  integers.wrapping_add(
+    integers.wrapping_add(base, integers.wrapping_multiply(index, stride)),
+    offset.to_unsigned_bits(),
+  )
+}
+
+public fn fold_constant_index(index: UInt64, stride: UInt64, offset: Int64) -> Option[Int64]
+  ensures result is Some(displacement) ==>
+    (forall base: UInt64 =>
+      element_address(base, index, stride, offset) == element_address(base, index: 0, stride: 1, displacement))
+{
+  let bytes = integers.checked_multiply(index, stride)?
+  if bytes > UInt64.maximum / 2 {
+    return None
+  }
+  integers.checked_add(offset, bytes.to_signed_bits())
+}
+
+public fn combine_offsets(inner: Int64, outer: Int64) -> Option[Int64]
+  ensures result is Some(offset) ==>
+    (forall base: UInt64 =>
+      forall index: UInt64 =>
+        forall stride: UInt64 =>
+          element_address(base: element_address(base, index, stride, inner), index: 0, stride: 1, outer)
+            == element_address(base, index, stride, offset))
+{
+  integers.checked_add(inner, outer)
+}
+
+public transparent proof fn decides(
+  comparison: meaning.Comparison,
+  left: Operand,
+  right: Operand,
+  outcome: Bool,
+) -> Bool {
+  forall first: UInt64 =>
+    forall second: UInt64 =>
+      describes_operands(left, right, first, second) ==>
+        meaning.evaluate_comparison(comparison, first, second) == outcome
+}
+
+fn compare_same_operand(comparison: meaning.IntegerComparison) -> Bool
+  ensures forall width: scalar.Width =>
+    forall value: UInt64 => meaning.compare_integers(comparison, width, left: value, right: value) == result
+  cost time O(1)
+  cost allocations == 0
+{
+  comparison is Equal | LessOrEqual(_)
+}
+
+fn compare_boundary(
+  comparison: meaning.IntegerComparison,
+  width: scalar.Width,
+  left: Operand,
+  right: Operand,
+) -> Option[Bool]
+  ensures result is Some(outcome) ==>
+    (forall first: UInt64 =>
+      forall second: UInt64 =>
+        describes_operands(left, right, first, second) ==>
+          meaning.compare_integers(comparison, width, first, second) == outcome)
+  cost time O(1)
+  cost allocations == 0
+{
+  let maximum = meaning.maximum_of(width)
+  let max_signed = maximum / 2
+  let min_signed = max_signed + 1
+  match comparison {
+    Less(Unsigned) => match left.constant, right.constant {
+      _, Some(0) => Some(false)
+      Some(value), _ if value == maximum => Some(false)
+      _, _ => None
+    }
+    LessOrEqual(Unsigned) => match left.constant, right.constant {
+      Some(0), _ => Some(true)
+      _, Some(value) if value == maximum => Some(true)
+      _, _ => None
+    }
+    Less(Signed) => match left.constant, right.constant {
+      _, Some(value) if value == min_signed => Some(false)
+      Some(value), _ if value == max_signed => Some(false)
+      _, _ => None
+    }
+    LessOrEqual(Signed) => match left.constant, right.constant {
+      Some(value), _ if value == min_signed => Some(true)
+      _, Some(value) if value == max_signed => Some(true)
+      _, _ => None
+    }
+    Equal | NotEqual => None
+  }
+}
+
+public fn simplify_comparison(comparison: meaning.Comparison, left: Operand, right: Operand) -> Option[Bool]
+  ensures result is Some(outcome) ==> decides(comparison, left, right, outcome)
+{
+  if left.constant is Some(first) && right.constant is Some(second) {
+    return Some(meaning.evaluate_comparison(comparison, first, second))
+  }
+  match comparison {
+    OfIntegers(comparison: integer_comparison, width) if left.value == right.value =>
+      Some(compare_same_operand(integer_comparison))
+    OfIntegers(comparison: integer_comparison, width) => compare_boundary(integer_comparison, width, left, right)
+    OfPointers(is_equal) if left.value == right.value => Some(is_equal)
+    _ => None
+  }
+}
+
+public type Negation(comparison: meaning.IntegerComparison, is_swapped: Bool)
+
+public fn negate_comparison(comparison: meaning.IntegerComparison) -> Negation
+  ensures forall width: scalar.Width =>
+    forall left: UInt64 =>
+      forall right: UInt64 =>
+        meaning.compare_integers(comparison, width, left, right)
+          != (if result.is_swapped {
+            meaning.compare_integers(result.comparison, width, left: right, right: left)
+          } else {
+            meaning.compare_integers(result.comparison, width, left, right)
+          })
+  cost time O(1)
+  cost allocations == 0
+{
+  match comparison {
+    Equal => Negation(comparison: meaning.IntegerComparison.NotEqual, is_swapped: false)
+    NotEqual => Negation(comparison: meaning.IntegerComparison.Equal, is_swapped: false)
+    Less(signedness) => Negation(comparison: meaning.IntegerComparison.LessOrEqual(signedness), is_swapped: true)
+    LessOrEqual(signedness) => Negation(comparison: meaning.IntegerComparison.Less(signedness), is_swapped: true)
+  }
+}
+
+fn is_neutral(operator: meaning.IntegerBinary, constant: UInt64) -> Bool
+  ensures result
+    == (match operator {
+      Add | Subtract | Or | ExclusiveOr | ShiftLeft | ShiftRight(_) => constant == 0
+      Multiply | Divide(_) => constant == 1
+      _ => false
+    })
+  cost time O(1)
+  cost allocations == 0
+{
+  match operator {
+    Add | Subtract | Or | ExclusiveOr | ShiftLeft | ShiftRight(_) => constant == 0
+    Multiply | Divide(_) => constant == 1
+    _ => false
+  }
+}
+
+theorem neutral_constant_rule(
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: Operand,
+  right: Operand,
+  constant: UInt64,
+  first: UInt64,
+  second: UInt64,
+)
+  requires right.constant == Some(constant) && is_neutral(operator, constant)
+  ensures Replacement.LeftOperand.agrees(operator, width, left, right, first, second)
+{
+  zero_identities(meaning.truncate(width, first))
+  if operator is ShiftRight(Signed)
+    && constant == 0
+    && describes_operands(left, right, first, second)
+    && meaning.accepts(operator, width, first, second)
+  {
+    let expected = meaning.evaluate_integers(operator, width, left: first, right: second)
+    let truncated = meaning.truncate(width, first)
+    assert power(2, 0) == 1
+    assert meaning.to_signed(width, expected) == meaning.to_signed(width, truncated)
+  }
+  if operator is Divide(Signed)
+    && constant == 1
+    && describes_operands(left, right, first, second)
+    && meaning.accepts(operator, width, first, second)
+  {
+    let expected = meaning.evaluate_integers(operator, width, left: first, right: second)
+    let truncated = meaning.truncate(width, first)
+    assert meaning.to_signed(width, 1) == 1
+    assert meaning.to_signed(width, expected) == meaning.to_signed(width, truncated)
+  }
+}
+
+theorem absorbing_zero_rule(
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: Operand,
+  right: Operand,
+  first: UInt64,
+  second: UInt64,
+)
+  requires right.constant == Some(0) && operator is Multiply | MultiplyHigh(_) | And
+  ensures Replacement.Constant(0).agrees(operator, width, left, right, first, second)
+{
+  zero_identities(meaning.truncate(width, first))
+  if operator is MultiplyHigh(Signed)
+    && describes_operands(left, right, first, second)
+    && meaning.accepts(operator, width, first, second)
+  {
+    let expected = meaning.evaluate_integers(operator, width, left: first, right: second)
+    assert meaning.to_signed(width, 0) == 0
+    assert meaning.to_signed(width, expected) == 0
+  }
+}
+
+theorem unsigned_multiply_high_by_one_rule(
+  width: scalar.Width,
+  left: Operand,
+  right: Operand,
+  first: UInt64,
+  second: UInt64,
+)
+  requires right.constant == Some(1)
+  ensures Replacement.Constant(0).agrees(
+    meaning.IntegerBinary.MultiplyHigh(scalar.Signedness.Unsigned),
+    width,
+    left,
+    right,
+    first,
+    second,
+  )
+{}
+
+theorem signed_multiply_high_by_one_rule(
+  width: scalar.Width,
+  left: Operand,
+  right: Operand,
+  first: UInt64,
+  second: UInt64,
+)
+  requires right.constant == Some(1)
+  ensures Replacement.SignedRightShift(8 * width.bytes() - 1).agrees(
+    meaning.IntegerBinary.MultiplyHigh(scalar.Signedness.Signed),
+    width,
+    left,
+    right,
+    first,
+    second,
+  )
+{
+  if describes_operands(left, right, first, second) {
+    let shift = 8 * width.bytes() - 1
+    let expected = meaning.evaluate_integers(
+      meaning.IntegerBinary.MultiplyHigh(scalar.Signedness.Signed),
+      width,
+      left: first,
+      right: second,
+    )
+    let shifted = meaning.evaluate_integers(
+      meaning.IntegerBinary.ShiftRight(scalar.Signedness.Signed),
+      width,
+      left: first,
+      right: shift,
+    )
+    assert meaning.to_signed(width, 1) == 1
+    assert meaning.fits_signed(width, meaning.to_signed(width, first))
+    assert meaning.to_signed(width, expected) == meaning.to_signed(width, shifted)
+  }
+}
+
+theorem product_is_a_shift(value: UInt64, factor: UInt64, exponent: UInt64)
+  requires exponent < 64 && factor == power(2, exponent)
+  ensures integers.wrapping_multiply(value, factor) == (value << exponent)
+{}
+
+theorem multiplication_is_a_shift(width: scalar.Width, value: UInt64, factor: UInt64, exponent: UInt64)
+  requires exponent < 8 * width.bytes() && factor == power(2, exponent) && factor <= meaning.maximum_of(width)
+  ensures meaning.evaluate_integers(meaning.IntegerBinary.Multiply, width, value, right: factor)
+    == meaning.evaluate_integers(meaning.IntegerBinary.ShiftLeft, width, value, right: exponent)
+{
+  product_is_a_shift(value: meaning.truncate(width, value), factor, exponent)
+  assert meaning.truncate(width, exponent) % (8 * width.bytes()) == exponent
+}
+
+theorem multiply_by_power_of_two_rule(
+  width: scalar.Width,
+  left: Operand,
+  right: Operand,
+  constant: UInt64,
+  exponent: UInt64,
+  first: UInt64,
+  second: UInt64,
+)
+  requires right.constant == Some(constant) && constant <= meaning.maximum_of(width)
+  requires exponent < 8 * width.bytes() && constant == power(2, exponent)
+  ensures Replacement.LeftShift(exponent).agrees(meaning.IntegerBinary.Multiply, width, left, right, first, second)
+{
+  multiplication_is_a_shift(width, value: first, factor: constant, exponent)
+}
+
+theorem quotient_is_a_shift(value: UInt64, divisor: UInt64, exponent: UInt64)
+  requires exponent < 64 && divisor == power(2, exponent)
+  ensures value / divisor == (value >> exponent)
+{}
+
+theorem division_is_a_shift(width: scalar.Width, value: UInt64, divisor: UInt64, exponent: UInt64)
+  requires exponent < 8 * width.bytes() && divisor == power(2, exponent) && divisor <= meaning.maximum_of(width)
+  ensures meaning.evaluate_integers(
+    meaning.IntegerBinary.Divide(scalar.Signedness.Unsigned),
+    width,
+    value,
+    right: divisor,
+  )
+    == meaning.evaluate_integers(
+      meaning.IntegerBinary.ShiftRight(scalar.Signedness.Unsigned),
+      width,
+      value,
+      right: exponent,
+    )
+{
+  quotient_is_a_shift(value: meaning.truncate(width, value), divisor, exponent)
+  assert meaning.truncate(width, exponent) % (8 * width.bytes()) == exponent
+}
+
+theorem divide_by_power_of_two_rule(
+  width: scalar.Width,
+  left: Operand,
+  right: Operand,
+  constant: UInt64,
+  exponent: UInt64,
+  first: UInt64,
+  second: UInt64,
+)
+  requires right.constant == Some(constant) && constant <= meaning.maximum_of(width)
+  requires exponent < 8 * width.bytes() && constant == power(2, exponent)
+  ensures Replacement.UnsignedRightShift(exponent).agrees(
+    meaning.IntegerBinary.Divide(scalar.Signedness.Unsigned),
+    width,
+    left,
+    right,
+    first,
+    second,
+  )
+{
+  division_is_a_shift(width, value: first, divisor: constant, exponent)
+}
+
+theorem power_sum(first: UInt64, second: UInt64)
+  ensures power(2, first) * power(2, second) == power(2, first + second)
+  decreases first
+{
+  if first > 0 {
+    power_sum(first - 1, second)
+  }
+}
+
+theorem strip_top_bit_0(value: UInt64, exponent: UInt64)
+  requires exponent < 8 && value < power(2, exponent + 1)
+  ensures (value & (power(2, exponent) - 1)) == value % power(2, exponent)
+{
+  match exponent {
+    0 => {
+      assert (value & 0x0) == value % 0x1 by bit_vector
+      assert power(2, 0) == 0x1
+    }
+    1 => {
+      assert value < 0x4 ==> (value & 0x1) == value % 0x2 by bit_vector
+      assert power(2, 1) == 0x2
+    }
+    2 => {
+      assert value < 0x8 ==> (value & 0x3) == value % 0x4 by bit_vector
+      assert power(2, 2) == 0x4
+    }
+    3 => {
+      assert value < 0x10 ==> (value & 0x7) == value % 0x8 by bit_vector
+      assert power(2, 3) == 0x8
+    }
+    4 => {
+      assert value < 0x20 ==> (value & 0xF) == value % 0x10 by bit_vector
+      assert power(2, 4) == 0x10
+    }
+    5 => {
+      assert value < 0x40 ==> (value & 0x1F) == value % 0x20 by bit_vector
+      assert power(2, 5) == 0x20
+    }
+    6 => {
+      assert value < 0x80 ==> (value & 0x3F) == value % 0x40 by bit_vector
+      assert power(2, 6) == 0x40
+    }
+    7 => {
+      assert value < 0x100 ==> (value & 0x7F) == value % 0x80 by bit_vector
+      assert power(2, 7) == 0x80
+    }
+    _ => {}
+  }
+}
+
+theorem strip_top_bit_1(value: UInt64, exponent: UInt64)
+  requires 8 <= exponent && exponent < 16 && value < power(2, exponent + 1)
+  ensures (value & (power(2, exponent) - 1)) == value % power(2, exponent)
+{
+  match exponent {
+    8 => assert value < 0x200 ==> (value & 0xFF) == value % 0x100 by bit_vector
+    9 => assert value < 0x400 ==> (value & 0x1FF) == value % 0x200 by bit_vector
+    10 => assert value < 0x800 ==> (value & 0x3FF) == value % 0x400 by bit_vector
+    11 => assert value < 0x1000 ==> (value & 0x7FF) == value % 0x800 by bit_vector
+    12 => assert value < 0x2000 ==> (value & 0xFFF) == value % 0x1000 by bit_vector
+    13 => assert value < 0x4000 ==> (value & 0x1FFF) == value % 0x2000 by bit_vector
+    14 => assert value < 0x8000 ==> (value & 0x3FFF) == value % 0x4000 by bit_vector
+    15 => assert value < 0x10000 ==> (value & 0x7FFF) == value % 0x8000 by bit_vector
+    _ => {}
+  }
+  powers_of_two_are_literals()
+}
+
+theorem strip_top_bit_2(value: UInt64, exponent: UInt64)
+  requires 16 <= exponent && exponent < 24 && value < power(2, exponent + 1)
+  ensures (value & (power(2, exponent) - 1)) == value % power(2, exponent)
+{
+  match exponent {
+    16 => assert value < 0x20000 ==> (value & 0xFFFF) == value % 0x10000 by bit_vector
+    17 => assert value < 0x40000 ==> (value & 0x1FFFF) == value % 0x20000 by bit_vector
+    18 => assert value < 0x80000 ==> (value & 0x3FFFF) == value % 0x40000 by bit_vector
+    19 => assert value < 0x100000 ==> (value & 0x7FFFF) == value % 0x80000 by bit_vector
+    20 => assert value < 0x200000 ==> (value & 0xFFFFF) == value % 0x100000 by bit_vector
+    21 => assert value < 0x400000 ==> (value & 0x1FFFFF) == value % 0x200000 by bit_vector
+    22 => assert value < 0x800000 ==> (value & 0x3FFFFF) == value % 0x400000 by bit_vector
+    23 => assert value < 0x1000000 ==> (value & 0x7FFFFF) == value % 0x800000 by bit_vector
+    _ => {}
+  }
+  powers_of_two_are_literals()
+}
+
+theorem strip_top_bit_3(value: UInt64, exponent: UInt64)
+  requires 24 <= exponent && exponent < 32 && value < power(2, exponent + 1)
+  ensures (value & (power(2, exponent) - 1)) == value % power(2, exponent)
+{
+  match exponent {
+    24 => assert value < 0x2000000 ==> (value & 0xFFFFFF) == value % 0x1000000 by bit_vector
+    25 => assert value < 0x4000000 ==> (value & 0x1FFFFFF) == value % 0x2000000 by bit_vector
+    26 => assert value < 0x8000000 ==> (value & 0x3FFFFFF) == value % 0x4000000 by bit_vector
+    27 => assert value < 0x10000000 ==> (value & 0x7FFFFFF) == value % 0x8000000 by bit_vector
+    28 => assert value < 0x20000000 ==> (value & 0xFFFFFFF) == value % 0x10000000 by bit_vector
+    29 => assert value < 0x40000000 ==> (value & 0x1FFFFFFF) == value % 0x20000000 by bit_vector
+    30 => assert value < 0x80000000 ==> (value & 0x3FFFFFFF) == value % 0x40000000 by bit_vector
+    31 => assert value < 0x100000000 ==> (value & 0x7FFFFFFF) == value % 0x80000000 by bit_vector
+    _ => {}
+  }
+  powers_of_two_are_literals()
+}
+
+theorem strip_top_bit_4(value: UInt64, exponent: UInt64)
+  requires 32 <= exponent && exponent < 40 && value < power(2, exponent + 1)
+  ensures (value & (power(2, exponent) - 1)) == value % power(2, exponent)
+{
+  match exponent {
+    32 => assert value < 0x200000000 ==> (value & 0xFFFFFFFF) == value % 0x100000000 by bit_vector
+    33 => assert value < 0x400000000 ==> (value & 0x1FFFFFFFF) == value % 0x200000000 by bit_vector
+    34 => assert value < 0x800000000 ==> (value & 0x3FFFFFFFF) == value % 0x400000000 by bit_vector
+    35 => assert value < 0x1000000000 ==> (value & 0x7FFFFFFFF) == value % 0x800000000 by bit_vector
+    36 => assert value < 0x2000000000 ==> (value & 0xFFFFFFFFF) == value % 0x1000000000 by bit_vector
+    37 => assert value < 0x4000000000 ==> (value & 0x1FFFFFFFFF) == value % 0x2000000000 by bit_vector
+    38 => assert value < 0x8000000000 ==> (value & 0x3FFFFFFFFF) == value % 0x4000000000 by bit_vector
+    39 => assert value < 0x10000000000 ==> (value & 0x7FFFFFFFFF) == value % 0x8000000000 by bit_vector
+    _ => {}
+  }
+  powers_of_two_are_literals()
+}
+
+theorem strip_top_bit_42(value: UInt64)
+  ensures (value & 0x3FFFFFFFFFF) == value % 0x40000000000
+{
+  assert (value & 0x3FFFFFFFFFF) == value % 0x40000000000 by bit_vector
+}
+
+theorem strip_top_bit_5(value: UInt64, exponent: UInt64)
+  requires 40 <= exponent && exponent < 48 && value < power(2, exponent + 1)
+  ensures (value & (power(2, exponent) - 1)) == value % power(2, exponent)
+{
+  match exponent {
+    40 => assert value < 0x20000000000 ==> (value & 0xFFFFFFFFFF) == value % 0x10000000000 by bit_vector
+    41 => assert value < 0x40000000000 ==> (value & 0x1FFFFFFFFFF) == value % 0x20000000000 by bit_vector
+    42 => {
+      powers_of_two_are_literals()
+      strip_top_bit_42(value)
+    }
+    43 => assert value < 0x100000000000 ==> (value & 0x7FFFFFFFFFF) == value % 0x80000000000 by bit_vector
+    44 => assert value < 0x200000000000 ==> (value & 0xFFFFFFFFFFF) == value % 0x100000000000 by bit_vector
+    45 => assert value < 0x400000000000 ==> (value & 0x1FFFFFFFFFFF) == value % 0x200000000000 by bit_vector
+    46 => assert value < 0x800000000000 ==> (value & 0x3FFFFFFFFFFF) == value % 0x400000000000 by bit_vector
+    47 => assert value < 0x1000000000000 ==> (value & 0x7FFFFFFFFFFF) == value % 0x800000000000 by bit_vector
+    _ => {}
+  }
+  powers_of_two_are_literals()
+}
+
+theorem strip_top_bit_55(value: UInt64)
+  ensures (value & 0x7FFFFFFFFFFFFF) == value % 0x80000000000000
+{
+  assert (value & 0x7FFFFFFFFFFFFF) == value % 0x80000000000000 by bit_vector
+}
+
+theorem strip_top_bit_6(value: UInt64, exponent: UInt64)
+  requires 48 <= exponent && exponent < 56 && value < power(2, exponent + 1)
+  ensures (value & (power(2, exponent) - 1)) == value % power(2, exponent)
+{
+  match exponent {
+    48 => assert value < 0x2000000000000 ==> (value & 0xFFFFFFFFFFFF) == value % 0x1000000000000 by bit_vector
+    49 => assert value < 0x4000000000000 ==> (value & 0x1FFFFFFFFFFFF) == value % 0x2000000000000 by bit_vector
+    50 => assert value < 0x8000000000000 ==> (value & 0x3FFFFFFFFFFFF) == value % 0x4000000000000 by bit_vector
+    51 => assert value < 0x10000000000000 ==> (value & 0x7FFFFFFFFFFFF) == value % 0x8000000000000 by bit_vector
+    52 => assert value < 0x20000000000000 ==> (value & 0xFFFFFFFFFFFFF) == value % 0x10000000000000 by bit_vector
+    53 => assert value < 0x40000000000000 ==> (value & 0x1FFFFFFFFFFFFF) == value % 0x20000000000000 by bit_vector
+    54 => assert value < 0x80000000000000 ==> (value & 0x3FFFFFFFFFFFFF) == value % 0x40000000000000 by bit_vector
+    55 => {
+      powers_of_two_are_literals()
+      strip_top_bit_55(value)
+    }
+    _ => {}
+  }
+  powers_of_two_are_literals()
+}
+
+theorem strip_top_bit_59(value: UInt64)
+  ensures (value & 0x7FFFFFFFFFFFFFF) == value % 0x800000000000000
+{
+  assert (value & 0x7FFFFFFFFFFFFFF) == value % 0x800000000000000 by bit_vector
+}
+
+theorem mask_61_via_xor(value: UInt64)
+  ensures value < 0x2000000000000000 ==> (value & 0x1FFFFFFFFFFFFFFF) == value
+  ensures value >= 0x2000000000000000 && value < 0x4000000000000000
+    ==> (value & 0x1FFFFFFFFFFFFFFF) == (value ^ 0x2000000000000000)
+{
+  assert value < 0x2000000000000000 ==> (value & 0x1FFFFFFFFFFFFFFF) == value by bit_vector
+  assert value >= 0x2000000000000000 && value < 0x4000000000000000
+    ==> (value & 0x1FFFFFFFFFFFFFFF) == (value ^ 0x2000000000000000) by bit_vector
+}
+
+theorem xor_61_is_sub(value: UInt64)
+  requires value >= 0x2000000000000000 && value < 0x4000000000000000
+  ensures (value ^ 0x2000000000000000) == value - 0x2000000000000000
+{
+  let rest: UInt64 = value ^ 0x2000000000000000
+  assert value >= 0x2000000000000000 && value < 0x4000000000000000
+    ==> (value ^ 0x2000000000000000) < 0x2000000000000000 by bit_vector
+  assert value >= 0x2000000000000000 && value < 0x4000000000000000
+    ==> ((value ^ 0x2000000000000000) ^ 0x2000000000000000) == value by bit_vector
+  assert value >= 0x2000000000000000 && value < 0x4000000000000000
+    ==> integers.wrapping_add[UInt64](value ^ 0x2000000000000000, 0x2000000000000000) == value by bit_vector
+}
+
+theorem strip_top_bit_61(value: UInt64)
+  requires value < 0x4000000000000000
+  ensures (value & 0x1FFFFFFFFFFFFFFF) == value % 0x2000000000000000
+{
+  mask_61_via_xor(value)
+  if value >= 0x2000000000000000 {
+    xor_61_is_sub(value)
+    assert value % 0x2000000000000000 == value - 0x2000000000000000
+  }
+}
+
+theorem strip_top_bit_7(value: UInt64, exponent: UInt64)
+  requires 56 <= exponent && exponent < 64 && (exponent < 63 ==> value < power(2, exponent + 1))
+  ensures (value & (power(2, exponent) - 1)) == value % power(2, exponent)
+{
+  match exponent {
+    56 => assert (value & 0xFFFFFFFFFFFFFF) == value % 0x100000000000000 by bit_vector
+    57 => assert (value & 0x1FFFFFFFFFFFFFF) == value % 0x200000000000000 by bit_vector
+    58 => assert value < 0x800000000000000 ==> (value & 0x3FFFFFFFFFFFFFF) == value % 0x400000000000000 by bit_vector
+    59 => strip_top_bit_59(value)
+    60 => assert value < 0x2000000000000000 ==> (value & 0xFFFFFFFFFFFFFFF) == value % 0x1000000000000000 by bit_vector
+    61 => {
+      powers_of_two_are_literals()
+      strip_top_bit_61(value)
+    }
+    62 => assert value < 0x8000000000000000 ==> (value & 0x3FFFFFFFFFFFFFFF) == value % 0x4000000000000000 by bit_vector
+    63 => assert (value & 0x7FFFFFFFFFFFFFFF) == value % 0x8000000000000000 by bit_vector
+    _ => {}
+  }
+  powers_of_two_are_literals()
+}
+
+theorem strip_top_bit(value: UInt64, exponent: UInt64)
+  requires exponent < 64 && (exponent < 63 ==> value < power(2, exponent + 1))
+  ensures (value & (power(2, exponent) - 1)) == value % power(2, exponent)
+{
+  if exponent < 8 {
+    strip_top_bit_0(value, exponent)
+  } else if exponent < 16 {
+    strip_top_bit_1(value, exponent)
+  } else if exponent < 24 {
+    strip_top_bit_2(value, exponent)
+  } else if exponent < 32 {
+    strip_top_bit_3(value, exponent)
+  } else if exponent < 40 {
+    strip_top_bit_4(value, exponent)
+  } else if exponent < 48 {
+    strip_top_bit_5(value, exponent)
+  } else if exponent < 56 {
+    strip_top_bit_6(value, exponent)
+  } else {
+    strip_top_bit_7(value, exponent)
+  }
+}
+
+theorem remainder_of_power_multiple(value: UInt64, divisor: UInt64, exponent: UInt64, top: UInt64)
+  requires exponent < top && top < 64 && divisor == power(2, exponent)
+  ensures (value % power(2, top)) % divisor == value % divisor
+  ensures divisor < power(2, top)
+{
+  let modulus = power(2, top)
+  let reduced = value % modulus
+  power_sum(first: top - exponent, second: exponent)
+  let ratio = power(2, top - exponent)
+  assert ratio >= 2
+  assert modulus == ratio * divisor
+  let quotient = (value / modulus) * ratio + reduced / divisor
+  assert value == quotient * divisor + reduced % divisor
+  quotient_is_unique(dividend: value, divisor, quotient)
+}
+
+theorem remainder_below(value: UInt64, divisor: UInt64, exponent: UInt64, top: UInt64)
+  requires exponent <= top && top < 64 && divisor == power(2, exponent)
+  requires top < 63 ==> value < power(2, top + 1)
+  ensures value % divisor == (value & (divisor - 1))
+  decreases top - exponent
+{
+  strip_top_bit(value, exponent: top)
+  if top != exponent {
+    let modulus = power(2, top)
+    let reduced = value % modulus
+    remainder_of_power_multiple(value, divisor, exponent, top)
+    remainder_below(value: reduced, divisor, exponent, top: top - 1)
+    strip_top_bit(value: divisor - 1, exponent: top)
+    bitwise_operations_commute(first: modulus - 1, second: divisor - 1)
+    bitwise_operations_associate(value, first: modulus - 1, second: divisor - 1)
+  }
+}
+
+theorem remainder_is_a_mask(value: UInt64, divisor: UInt64, exponent: UInt64)
+  requires exponent < 64 && divisor == power(2, exponent)
+  ensures value % divisor == (value & (divisor - 1))
+{
+  remainder_below(value, divisor, exponent, top: 63)
+}
+
+theorem unsigned_remainder_is_a_mask(width: scalar.Width, value: UInt64, divisor: UInt64, exponent: UInt64)
+  requires exponent < 8 * width.bytes() && divisor == power(2, exponent) && divisor <= meaning.maximum_of(width)
+  ensures meaning.evaluate_integers(
+    meaning.IntegerBinary.Remainder(scalar.Signedness.Unsigned),
+    width,
+    value,
+    right: divisor,
+  ) == meaning.evaluate_integers(meaning.IntegerBinary.And, width, value, right: divisor - 1)
+{
+  remainder_is_a_mask(value: meaning.truncate(width, value), divisor, exponent)
+}
+
+theorem remainder_by_power_of_two_rule(
+  width: scalar.Width,
+  left: Operand,
+  right: Operand,
+  constant: UInt64,
+  exponent: UInt64,
+  first: UInt64,
+  second: UInt64,
+)
+  requires right.constant == Some(constant) && constant <= meaning.maximum_of(width)
+  requires exponent < 8 * width.bytes() && constant == power(2, exponent)
+  ensures Replacement.BitMask(constant - 1).agrees(
+    meaning.IntegerBinary.Remainder(scalar.Signedness.Unsigned),
+    width,
+    left,
+    right,
+    first,
+    second,
+  )
+{
+  unsigned_remainder_is_a_mask(width, value: first, divisor: constant, exponent)
+}
+
+theorem all_ones_identities(width: scalar.Width, value: UInt64)
+  ensures (meaning.truncate(width, value) & meaning.maximum_of(width)) == meaning.truncate(width, value)
+  ensures (meaning.truncate(width, value) | meaning.maximum_of(width)) == meaning.maximum_of(width)
+{
+  let truncated = meaning.truncate(width, value)
+  let maximum = meaning.maximum_of(width)
+  match width {
+    Bits8 => {
+      assert truncated <= 0xFF ==> (truncated & 0xFF) == truncated by bit_vector
+      assert truncated <= 0xFF ==> (truncated | 0xFF) == 0xFF by bit_vector
+    }
+    Bits16 => {
+      assert truncated <= 0xFFFF ==> (truncated & 0xFFFF) == truncated by bit_vector
+      assert truncated <= 0xFFFF ==> (truncated | 0xFFFF) == 0xFFFF by bit_vector
+    }
+    Bits32 => {
+      assert truncated <= 0xFFFF_FFFF ==> (truncated & 0xFFFF_FFFF) == truncated by bit_vector
+      assert truncated <= 0xFFFF_FFFF ==> (truncated | 0xFFFF_FFFF) == 0xFFFF_FFFF by bit_vector
+    }
+    Bits64 => {
+      assert (truncated & 0xFFFF_FFFF_FFFF_FFFF) == truncated by bit_vector
+      assert (truncated | 0xFFFF_FFFF_FFFF_FFFF) == 0xFFFF_FFFF_FFFF_FFFF by bit_vector
+    }
+  }
+}
+
+theorem multiply_by_negative_one(width: scalar.Width, value: UInt64)
+  ensures meaning.evaluate_integers(meaning.IntegerBinary.Multiply, width, left: value, right: meaning.maximum_of(width))
+    == meaning.evaluate_integers(meaning.IntegerBinary.Subtract, width, left: 0, right: value)
+{
+  let modulus: Integer = meaning.maximum_of(width) + 1
+  let truncated = meaning.truncate(width, value)
+  products_are_modular(width, first: value, second: meaning.maximum_of(width))
+  assert truncated * (modulus - 1) == truncated * modulus - truncated
+  if truncated == 0 {
+    assert (truncated * (modulus - 1)) % modulus == 0
+  } else {
+    assert (truncated - 1) * modulus + (modulus - truncated) == truncated * (modulus - 1)
+    quotient_is_unique(dividend: truncated * (modulus - 1), divisor: modulus, quotient: truncated - 1)
+  }
+}
+
+theorem same_operand_identities(value: UInt64)
+  ensures (value & value) == value && (value | value) == value && (value ^ value) == 0
+{
+  assert (value & value) == value && (value | value) == value && (value ^ value) == 0 by bit_vector
+}
+
+fn simplify_with_constant(
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: Operand,
+  right: Operand,
+  constant: UInt64,
+) -> Option[Replacement]
+  requires right.constant == Some(constant) && constant <= meaning.maximum_of(width)
+  ensures result is Some(replacement) ==> replacement.preserves(operator, width, left, right)
+{
+  let maximum = meaning.maximum_of(width)
+  if is_neutral(operator, constant) {
+    proof {
+      assert forall first: UInt64 =>
+        forall second: UInt64 =>
+          {
+            neutral_constant_rule(operator, width, left, right, constant, first, second)
+            Replacement.LeftOperand.agrees(operator, width, left, right, first, second)
+          }
+    }
+    return Some(Replacement.LeftOperand)
+  }
+  if constant == 0 && operator is Multiply | MultiplyHigh(_) | And {
+    proof {
+      assert forall first: UInt64 =>
+        forall second: UInt64 =>
+          {
+            absorbing_zero_rule(operator, width, left, right, first, second)
+            Replacement.Constant(0).agrees(operator, width, left, right, first, second)
+          }
+    }
+    return Some(Replacement.Constant(0))
+  }
+  if constant == maximum && operator is And {
+    proof {
+      assert forall first: UInt64 =>
+        forall second: UInt64 =>
+          {
+            all_ones_identities(width, value: first)
+            Replacement.LeftOperand.agrees(operator, width, left, right, first, second)
+          }
+    }
+    return Some(Replacement.LeftOperand)
+  }
+  if constant == maximum && operator is Or {
+    proof {
+      assert forall first: UInt64 =>
+        forall second: UInt64 =>
+          {
+            all_ones_identities(width, value: first)
+            Replacement.Constant(maximum).agrees(operator, width, left, right, first, second)
+          }
+    }
+    return Some(Replacement.Constant(maximum))
+  }
+  if constant == maximum && operator is Multiply {
+    proof {
+      assert forall first: UInt64 =>
+        forall second: UInt64 =>
+          {
+            multiply_by_negative_one(width, value: first)
+            Replacement.Negate.agrees(operator, width, left, right, first, second)
+          }
+    }
+    return Some(Replacement.Negate)
+  }
+  if constant == 1 && operator is Remainder(_) {
+    return Some(Replacement.Constant(0))
+  }
+  if constant == maximum && operator is Remainder(Signed) {
+    proof {
+      assert forall first: UInt64 =>
+        forall second: UInt64 =>
+          {
+            if describes_operands(left, right, first, second) && meaning.accepts(operator, width, first, second) {
+              assert meaning.to_signed(width, maximum) == -1
+            }
+            Replacement.Constant(0).agrees(operator, width, left, right, first, second)
+          }
+    }
+    return Some(Replacement.Constant(0))
+  }
+  if constant == maximum && operator is Divide(Signed) {
+    proof {
+      assert forall first: UInt64 =>
+        forall second: UInt64 =>
+          {
+            if describes_operands(left, right, first, second) && meaning.accepts(operator, width, first, second) {
+              assert meaning.to_signed(width, maximum) == -1
+              let negated = meaning.evaluate_integers(meaning.IntegerBinary.Subtract, width, left: 0, right: first)
+              let expected = meaning.evaluate_integers(operator, width, left: first, right: second)
+              assert expected == negated
+            }
+            Replacement.Negate.agrees(operator, width, left, right, first, second)
+          }
+    }
+    return Some(Replacement.Negate)
+  }
+  match operator {
+    MultiplyHigh(Unsigned) if constant == 1 => {
+      proof {
+        assert forall first: UInt64 =>
+          forall second: UInt64 =>
+            {
+              unsigned_multiply_high_by_one_rule(width, left, right, first, second)
+              Replacement.Constant(0).agrees(operator, width, left, right, first, second)
+            }
+      }
+      Some(Replacement.Constant(0))
+    }
+    MultiplyHigh(Signed) if constant == 1 => {
+      let shift = 8 * width.bytes() - 1
+      proof {
+        assert forall first: UInt64 =>
+          forall second: UInt64 =>
+            {
+              signed_multiply_high_by_one_rule(width, left, right, first, second)
+              Replacement.SignedRightShift(shift).agrees(operator, width, left, right, first, second)
+            }
+      }
+      Some(Replacement.SignedRightShift(shift))
+    }
+    Multiply => {
+      let exponent = find_exponent(constant, width)?
+      proof {
+        assert forall first: UInt64 =>
+          forall second: UInt64 =>
+            {
+              multiply_by_power_of_two_rule(width, left, right, constant, exponent, first, second)
+              Replacement.LeftShift(exponent).agrees(operator, width, left, right, first, second)
+            }
+      }
+      Some(Replacement.LeftShift(exponent))
+    }
+    Divide(Unsigned) => {
+      if find_exponent(constant, width) is Some(exponent) {
+        proof {
+          assert forall first: UInt64 =>
+            forall second: UInt64 =>
+              {
+                divide_by_power_of_two_rule(width, left, right, constant, exponent, first, second)
+                Replacement.UnsignedRightShift(exponent).agrees(operator, width, left, right, first, second)
+              }
+        }
+        return Some(Replacement.UnsignedRightShift(exponent))
+      }
+      let magic = division.unsigned_magic(width, divisor: constant)?
+      Some(Replacement.UnsignedMultiplyDivide(magic))
+    }
+    Remainder(Unsigned) => {
+      if find_exponent(constant, width) is Some(exponent) {
+        proof {
+          assert forall first: UInt64 =>
+            forall second: UInt64 =>
+              {
+                remainder_by_power_of_two_rule(width, left, right, constant, exponent, first, second)
+                Replacement.BitMask(constant - 1).agrees(operator, width, left, right, first, second)
+              }
+        }
+        return Some(Replacement.BitMask(constant - 1))
+      }
+      let magic = division.unsigned_magic(width, divisor: constant)?
+      proof {
+        assert forall first: UInt64 =>
+          forall second: UInt64 =>
+            {
+              if describes_operands(left, right, first, second) && meaning.accepts(operator, width, first, second) {
+                division.remainder_from_quotient(
+                  width,
+                  value: first,
+                  divisor: constant,
+                  quotient: magic.evaluate(width, first),
+                )
+              }
+              Replacement.UnsignedMultiplyRemainder(divisor: constant, magic).agrees(
+                operator,
+                width,
+                left,
+                right,
+                first,
+                second,
+              )
+            }
+      }
+      Some(Replacement.UnsignedMultiplyRemainder(divisor: constant, magic))
+    }
+    Divide(Signed) => {
+      let is_negative = constant > maximum / 2
+      let magnitude = if is_negative { meaning.truncate(width, meaning.wrapping_difference(0, constant)) } else { constant }
+      if magnitude <= 1 || magnitude > maximum / 2 {
+        return None
+      }
+      if find_exponent(magnitude, width) is Some(exponent) && exponent >= 1 && exponent < 8 * width.bytes() - 1 {
+        proof {
+          assert forall first: UInt64 =>
+            forall second: UInt64 =>
+              {
+                if describes_operands(left, right, first, second) && meaning.accepts(operator, width, first, second) {
+                  division.signed_power_of_two_division(width, value: first, divisor: magnitude, shift: exponent)
+                  if is_negative {
+                    division.signed_divide_by_negative(width, value: first, magnitude, divisor: constant)
+                  }
+                }
+                Replacement.SignedPowerOfTwoDivide(shift: exponent, is_negative).agrees(
+                  operator,
+                  width,
+                  left,
+                  right,
+                  first,
+                  second,
+                )
+              }
+        }
+        return Some(Replacement.SignedPowerOfTwoDivide(shift: exponent, is_negative))
+      }
+      let magic = division.signed_magic(width, divisor: magnitude)?
+      proof {
+        assert forall first: UInt64 =>
+          forall second: UInt64 =>
+            {
+              if describes_operands(left, right, first, second) && meaning.accepts(operator, width, first, second) {
+                if is_negative {
+                  division.signed_divide_by_negative(width, value: first, magnitude, divisor: constant)
+                }
+              }
+              Replacement.SignedMultiplyDivide(magic, is_negative).agrees(
+                operator,
+                width,
+                left,
+                right,
+                first,
+                second,
+              )
+            }
+      }
+      Some(Replacement.SignedMultiplyDivide(magic, is_negative))
+    }
+    Remainder(Signed) => {
+      let is_negative = constant > maximum / 2
+      let magnitude = if is_negative { meaning.truncate(width, meaning.wrapping_difference(0, constant)) } else { constant }
+      if magnitude <= 1 || magnitude > maximum / 2 {
+        return None
+      }
+      if find_exponent(magnitude, width) is Some(exponent) && exponent >= 1 && exponent < 8 * width.bytes() - 1 {
+        proof {
+          assert forall first: UInt64 =>
+            forall second: UInt64 =>
+              {
+                if describes_operands(left, right, first, second) && meaning.accepts(operator, width, first, second) {
+                  division.signed_power_of_two_division(width, value: first, divisor: magnitude, shift: exponent)
+                  division.signed_remainder_from_quotient(
+                    width,
+                    value: first,
+                    divisor: magnitude,
+                    quotient: division.evaluate_signed_power_of_two(width, value: first, shift: exponent),
+                  )
+                  if is_negative {
+                    division.signed_remainder_by_negative(width, value: first, magnitude, divisor: constant)
+                  }
+                }
+                Replacement.SignedPowerOfTwoRemainder(divisor: magnitude, shift: exponent).agrees(
+                  operator,
+                  width,
+                  left,
+                  right,
+                  first,
+                  second,
+                )
+              }
+        }
+        return Some(Replacement.SignedPowerOfTwoRemainder(divisor: magnitude, shift: exponent))
+      }
+      let magic = division.signed_magic(width, divisor: magnitude)?
+      proof {
+        assert forall first: UInt64 =>
+          forall second: UInt64 =>
+            {
+              if describes_operands(left, right, first, second) && meaning.accepts(operator, width, first, second) {
+                division.signed_remainder_from_quotient(
+                  width,
+                  value: first,
+                  divisor: magnitude,
+                  quotient: magic.evaluate(width, first),
+                )
+                if is_negative {
+                  division.signed_remainder_by_negative(width, value: first, magnitude, divisor: constant)
+                }
+              }
+              Replacement.SignedMultiplyRemainder(divisor: magnitude, magic).agrees(
+                operator,
+                width,
+                left,
+                right,
+                first,
+                second,
+              )
+            }
+      }
+      Some(Replacement.SignedMultiplyRemainder(divisor: magnitude, magic))
+    }
+    _ => None
+  }
+}
+
+theorem zero_identities(value: UInt64)
+  ensures (value & 0) == 0 && (value | 0) == value && (value ^ 0) == value
+{
+  assert (value & 0) == 0 && (value | 0) == value && (value ^ 0) == value by bit_vector
+}
+
+theorem bitwise_operations_commute(first: UInt64, second: UInt64)
+  ensures (first & second) == (second & first)
+  ensures (first | second) == (second | first)
+  ensures (first ^ second) == (second ^ first)
+{
+  assert (first & second) == (second & first) by bit_vector
+  assert (first | second) == (second | first) by bit_vector
+  assert (first ^ second) == (second ^ first) by bit_vector
+}
+
+transparent proof fn evaluates_modularly(
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  first: UInt64,
+  second: UInt64,
+  exact: Integer,
+) -> Bool {
+  !(operator is Divide(_) | Remainder(_))
+    && meaning.evaluate_integers(operator, width, left: first, right: second) == exact % (meaning.maximum_of(width) + 1)
+}
+
+theorem sums_are_modular(width: scalar.Width, first: UInt64, second: UInt64)
+  ensures evaluates_modularly(
+    meaning.IntegerBinary.Add,
+    width,
+    first,
+    second,
+    exact: meaning.truncate(width, first) + meaning.truncate(width, second),
+  )
+{
+  let left = meaning.truncate(width, first)
+  let right = meaning.truncate(width, second)
+  assert meaning.evaluate_integers(meaning.IntegerBinary.Add, width, left: first, right: second)
+    == meaning.truncate(width, integers.wrapping_add(left, right))
+  match width {
+    Bits8 => {}
+    Bits16 => {}
+    Bits32 => {}
+    Bits64 => {}
+  }
+}
+
+theorem products_are_modular(width: scalar.Width, first: UInt64, second: UInt64)
+  ensures evaluates_modularly(
+    meaning.IntegerBinary.Multiply,
+    width,
+    first,
+    second,
+    exact: meaning.truncate(width, first) * meaning.truncate(width, second),
+  )
+{
+  match width {
+    Bits8 => {}
+    Bits16 => {}
+    Bits32 => {}
+    Bits64 => {}
+  }
+}
+
+theorem commutative_operands(operator: meaning.IntegerBinary, width: scalar.Width, first: UInt64, second: UInt64)
+  requires operator is Add | Multiply | MultiplyHigh(_) | And | Or | ExclusiveOr
+  ensures meaning.evaluate_integers(operator, width, left: first, right: second)
+    == meaning.evaluate_integers(operator, width, left: second, right: first)
+{
+  match operator {
+    Add => {
+      sums_are_modular(width, first, second)
+      sums_are_modular(width, first: second, second: first)
+    }
+    Multiply => {
+      products_are_modular(width, first, second)
+      products_are_modular(width, first: second, second: first)
+    }
+    MultiplyHigh(Unsigned) => {}
+    MultiplyHigh(Signed) => {
+      let forward = meaning.evaluate_integers(operator, width, left: first, right: second)
+      let reversed = meaning.evaluate_integers(operator, width, left: second, right: first)
+      assert meaning.to_signed(width, forward) == meaning.to_signed(width, reversed)
+    }
+    _ => bitwise_operations_commute(first: meaning.truncate(width, first), second: meaning.truncate(width, second))
+  }
+}
+
+public fn is_commutative(operator: meaning.IntegerBinary) -> Bool
+  ensures result ==>
+    (forall width: scalar.Width =>
+      forall first: UInt64 =>
+        forall second: UInt64 =>
+          !(operator is Divide(_) | Remainder(_))
+            && meaning.evaluate_integers(operator, width, left: first, right: second)
+              == meaning.evaluate_integers(operator, width, left: second, right: first))
+{
+  if !(operator is Add | Multiply | MultiplyHigh(_) | And | Or | ExclusiveOr) {
+    return false
+  }
+  proof {
+    assert forall width: scalar.Width =>
+      forall first: UInt64 =>
+        forall second: UInt64 =>
+          {
+            commutative_operands(operator, width, first, second)
+            meaning.evaluate_integers(operator, width, left: first, right: second)
+              == meaning.evaluate_integers(operator, width, left: second, right: first)
+          }
+  }
+  true
+}
+
+public fn is_symmetric(comparison: meaning.IntegerComparison) -> Bool
+  ensures result ==>
+    (forall width: scalar.Width =>
+      forall left: UInt64 =>
+        forall right: UInt64 =>
+          meaning.compare_integers(comparison, width, left, right)
+            == meaning.compare_integers(comparison, width, left: right, right: left))
+{
+  comparison is Equal | NotEqual
+}
+
+theorem bitwise_operations_associate(value: UInt64, first: UInt64, second: UInt64)
+  ensures ((value & first) & second) == (value & (first & second))
+  ensures ((value | first) | second) == (value | (first | second))
+  ensures ((value ^ first) ^ second) == (value ^ (first ^ second))
+{
+  assert ((value & first) & second) == (value & (first & second)) by bit_vector
+  assert ((value | first) | second) == (value | (first | second)) by bit_vector
+  assert ((value ^ first) ^ second) == (value ^ (first ^ second)) by bit_vector
+}
+
+public transparent proof fn combines_to(
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  value: UInt64,
+  inner: UInt64,
+  outer: UInt64,
+  combined: UInt64,
+) -> Bool {
+  !(operator is Divide(_) | Remainder(_))
+    && meaning.evaluate_integers(
+      operator,
+      width,
+      left: meaning.evaluate_integers(operator, width, left: value, right: inner),
+      right: outer,
+    )
+      == meaning.evaluate_integers(operator, width, left: value, right: combined)
+}
+
+transparent proof fn associates(
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  value: UInt64,
+  first: UInt64,
+  second: UInt64,
+) -> Bool {
+  !(operator is Divide(_) | Remainder(_))
+    && combines_to(
+      operator,
+      width,
+      value,
+      first,
+      second,
+      combined: meaning.evaluate_integers(operator, width, left: first, right: second),
+    )
+}
+
+theorem quotient_is_unique(dividend: Integer, divisor: Integer, quotient: Integer)
+  requires divisor > 0 && dividend >= 0
+  requires quotient * divisor <= dividend && dividend < quotient * divisor + divisor
+  ensures dividend / divisor == quotient
+{}
+
+theorem remainder_absorbs_multiples(value: Integer, rest: Integer, modulus: Integer)
+  requires modulus > 0 && value >= 0 && rest >= 0
+  ensures (value % modulus + rest) % modulus == (value + rest) % modulus
+{
+  let inner = value / modulus
+  let sum = value % modulus + rest
+  let outer = sum / modulus
+  assert value + rest == (inner + outer) * modulus + sum % modulus
+  quotient_is_unique(dividend: value + rest, divisor: modulus, quotient: inner + outer)
+}
+
+theorem additions_associate(width: scalar.Width, value: UInt64, first: UInt64, second: UInt64)
+  ensures associates(meaning.IntegerBinary.Add, width, value, first, second)
+{
+  let modulus = meaning.maximum_of(width) + 1
+  let a = meaning.truncate(width, value)
+  let b = meaning.truncate(width, first)
+  let c = meaning.truncate(width, second)
+  let left_sum = meaning.evaluate_integers(meaning.IntegerBinary.Add, width, left: value, right: first)
+  let right_sum = meaning.evaluate_integers(meaning.IntegerBinary.Add, width, left: first, right: second)
+  sums_are_modular(width, first: value, second: first)
+  sums_are_modular(width, first, second)
+  sums_are_modular(width, first: left_sum, second)
+  sums_are_modular(width, first: value, second: right_sum)
+  remainder_absorbs_multiples(value: a + b, rest: c, modulus)
+  remainder_absorbs_multiples(value: b + c, rest: a, modulus)
+  assert meaning.truncate(width, left_sum) == (a + b) % modulus
+  assert meaning.truncate(width, right_sum) == (b + c) % modulus
+  assert meaning.evaluate_integers(meaning.IntegerBinary.Add, width, left: left_sum, right: second)
+    == (a + b + c) % modulus
+  assert meaning.evaluate_integers(meaning.IntegerBinary.Add, width, left: value, right: right_sum)
+    == (a + b + c) % modulus
+}
+
+theorem disjunctions_fit(width: scalar.Width, first: UInt64, second: UInt64)
+  requires first <= meaning.maximum_of(width) && second <= meaning.maximum_of(width)
+  ensures (first | second) <= meaning.maximum_of(width) && (first ^ second) <= meaning.maximum_of(width)
+{
+  powers_of_two_are_literals()
+  match width {
+    Bits8 => disjunction_stays_below_a_power(first, second, exponent: 8)
+    Bits16 => disjunction_stays_below_a_power(first, second, exponent: 16)
+    Bits32 => disjunction_stays_below_a_power(first, second, exponent: 32)
+    Bits64 => {}
+  }
+}
+
+theorem bitwise_evaluations_associate(
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  value: UInt64,
+  first: UInt64,
+  second: UInt64,
+)
+  requires operator is And | Or | ExclusiveOr
+  ensures associates(operator, width, value, first, second)
+{
+  disjunctions_fit(width, first: meaning.truncate(width, value), second: meaning.truncate(width, first))
+  disjunctions_fit(width, first: meaning.truncate(width, first), second: meaning.truncate(width, second))
+  bitwise_operations_associate(
+    value: meaning.truncate(width, value),
+    first: meaning.truncate(width, first),
+    second: meaning.truncate(width, second),
+  )
+}
+
+theorem remainder_absorbs_factors(first: Integer, second: Integer, modulus: Integer)
+  requires modulus > 0 && first >= 0 && second >= 0
+  ensures ((first % modulus) * second) % modulus == (first * second) % modulus
+{
+  let quotient = first / modulus
+  let rest = first % modulus
+  let product = rest * second
+  let outer = product / modulus
+  assert first == quotient * modulus + rest
+  assert first * second == (quotient * second + outer) * modulus + product % modulus
+  quotient_is_unique(dividend: first * second, divisor: modulus, quotient: quotient * second + outer)
+}
+
+theorem multiplications_associate(width: scalar.Width, value: UInt64, first: UInt64, second: UInt64)
+  ensures associates(meaning.IntegerBinary.Multiply, width, value, first, second)
+{
+  let modulus = meaning.maximum_of(width) + 1
+  let a = meaning.truncate(width, value)
+  let b = meaning.truncate(width, first)
+  let c = meaning.truncate(width, second)
+  let left_product = meaning.evaluate_integers(meaning.IntegerBinary.Multiply, width, left: value, right: first)
+  let right_product = meaning.evaluate_integers(meaning.IntegerBinary.Multiply, width, left: first, right: second)
+  products_are_modular(width, first: value, second: first)
+  products_are_modular(width, first, second)
+  products_are_modular(width, first: left_product, second)
+  products_are_modular(width, first: value, second: right_product)
+  remainder_absorbs_factors(first: a * b, second: c, modulus)
+  remainder_absorbs_factors(first: b * c, second: a, modulus)
+  assert meaning.truncate(width, left_product) == (a * b) % modulus
+  assert meaning.truncate(width, right_product) == (b * c) % modulus
+  assert meaning.evaluate_integers(meaning.IntegerBinary.Multiply, width, left: left_product, right: second)
+    == (a * b * c) % modulus
+  assert meaning.evaluate_integers(meaning.IntegerBinary.Multiply, width, left: value, right: right_product)
+    == (a * b * c) % modulus
+}
+
+theorem associative_operands(
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  value: UInt64,
+  first: UInt64,
+  second: UInt64,
+)
+  requires operator is Add | Multiply | And | Or | ExclusiveOr
+  ensures associates(operator, width, value, first, second)
+{
+  match operator {
+    Add => additions_associate(width, value, first, second)
+    Multiply => multiplications_associate(width, value, first, second)
+    _ => bitwise_evaluations_associate(operator, width, value, first, second)
+  }
+}
+
+public fn combine_constants(
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  inner: UInt64,
+  outer: UInt64,
+) -> Option[UInt64]
+  ensures result is Some(combined) ==>
+    combined <= meaning.maximum_of(width)
+      && (forall value: UInt64 => combines_to(operator, width, value, inner, outer, combined))
+{
+  if !(operator is Add | Multiply | And | Or | ExclusiveOr) {
+    return None
+  }
+  let combined = meaning.evaluate_integers(operator, width, left: inner, right: outer)
+  proof {
+    assert forall value: UInt64 =>
+      {
+        associative_operands(operator, width, value, first: inner, second: outer)
+        combines_to(operator, width, value, inner, outer, combined)
+      }
+  }
+  Some(combined)
+}
+
+theorem left_shifts_combine(width: scalar.Width, value: UInt64, first: UInt64, second: UInt64)
+  requires first + second < 8 * width.bytes()
+  ensures meaning.evaluate_integers(
+    meaning.IntegerBinary.ShiftLeft,
+    width,
+    left: meaning.evaluate_integers(meaning.IntegerBinary.ShiftLeft, width, left: value, right: first),
+    right: second,
+  ) == meaning.evaluate_integers(meaning.IntegerBinary.ShiftLeft, width, left: value, right: first + second)
+{
+  let modulus: Integer = meaning.maximum_of(width) + 1
+  let factor_first = power(2, first)
+  let factor_second = power(2, second)
+  power_sum(first, second)
+  division.width_modulus(width)
+  assert factor_first <= meaning.maximum_of(width)
+  assert factor_second <= meaning.maximum_of(width)
+  assert power(2, first + second) <= meaning.maximum_of(width)
+  let inner = meaning.evaluate_integers(meaning.IntegerBinary.ShiftLeft, width, left: value, right: first)
+  multiplication_is_a_shift(width, value, factor: factor_first, exponent: first)
+  multiplication_is_a_shift(width, value: inner, factor: factor_second, exponent: second)
+  multiplication_is_a_shift(width, value, factor: power(2, first + second), exponent: first + second)
+  products_are_modular(width, first: value, second: factor_first)
+  products_are_modular(width, first: inner, second: factor_second)
+  products_are_modular(width, first: value, second: power(2, first + second))
+  let truncated = meaning.truncate(width, value)
+  assert meaning.truncate(width, inner) == inner
+  assert meaning.truncate(width, factor_first) == factor_first
+  assert meaning.truncate(width, factor_second) == factor_second
+  assert meaning.truncate(width, power(2, first + second)) == power(2, first + second)
+  assert inner == (truncated * factor_first) % modulus
+  let outer = meaning.evaluate_integers(meaning.IntegerBinary.ShiftLeft, width, left: inner, right: second)
+  assert outer == (inner * factor_second) % modulus
+  let combined = meaning.evaluate_integers(meaning.IntegerBinary.ShiftLeft, width, left: value, right: first + second)
+  assert combined == (truncated * power(2, first + second)) % modulus
+  assert power(2, first + second) == factor_first * factor_second
+  assert combined == (truncated * (factor_first * factor_second)) % modulus
+  remainder_absorbs_factors(first: truncated * factor_first, second: factor_second, modulus)
+  assert ((truncated * factor_first) % modulus * factor_second) % modulus
+    == (truncated * factor_first * factor_second) % modulus
+  assert outer == combined
+}
+
+theorem unsigned_right_shifts_combine(width: scalar.Width, value: UInt64, first: UInt64, second: UInt64)
+  requires first + second < 8 * width.bytes()
+  ensures meaning.evaluate_integers(
+    meaning.IntegerBinary.ShiftRight(scalar.Signedness.Unsigned),
+    width,
+    left: meaning.evaluate_integers(
+      meaning.IntegerBinary.ShiftRight(scalar.Signedness.Unsigned),
+      width,
+      left: value,
+      right: first,
+    ),
+    right: second,
+  ) == meaning.evaluate_integers(
+    meaning.IntegerBinary.ShiftRight(scalar.Signedness.Unsigned),
+    width,
+    left: value,
+    right: first + second,
+  )
+{
+  let bits = 8 * width.bytes()
+  assert meaning.truncate(width, first) % bits == first
+  assert meaning.truncate(width, second) % bits == second
+  assert meaning.truncate(width, first + second) % bits == first + second
+  let truncated = meaning.truncate(width, value)
+  let divisor_first = power(2, first)
+  let divisor_second = power(2, second)
+  power_sum(first, second)
+  quotient_is_a_shift(value: truncated, divisor: divisor_first, exponent: first)
+  let inner = truncated / divisor_first
+  quotient_is_a_shift(value: inner, divisor: divisor_second, exponent: second)
+  quotient_is_a_shift(value: truncated, divisor: power(2, first + second), exponent: first + second)
+  let outer_quotient = inner / divisor_second
+  let inner_remainder = truncated % divisor_first
+  let outer_remainder = inner % divisor_second
+  let combined_remainder = outer_remainder * divisor_first + inner_remainder
+  assert truncated == outer_quotient * (divisor_first * divisor_second) + combined_remainder
+  assert 0 <= combined_remainder && combined_remainder < divisor_first * divisor_second
+  quotient_is_unique(dividend: truncated, divisor: divisor_first * divisor_second, quotient: outer_quotient)
+}
+
+public fn combine_shifts(
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  inner: UInt64,
+  outer: UInt64,
+) -> Option[UInt64]
+  ensures result is Some(combined) ==>
+    combined < 8 * width.bytes()
+      && (forall value: UInt64 => combines_to(operator, width, value, inner, outer, combined))
+{
+  if !(operator is ShiftLeft | ShiftRight(_)) {
+    return None
+  }
+  let bits = 8 * width.bytes()
+  let first = meaning.truncate(width, inner) % bits
+  let second = meaning.truncate(width, outer) % bits
+  if first + second >= bits {
+    return None
+  }
+  let combined = first + second
+  proof {
+    assert forall value: UInt64 =>
+      {
+        let step = meaning.evaluate_integers(operator, width, left: value, right: inner)
+        let norm_step = meaning.evaluate_integers(operator, width, left: value, right: first)
+        assert meaning.truncate(width, first) % bits == first
+        assert meaning.truncate(width, second) % bits == second
+        match operator {
+          ShiftLeft => {
+            assert step == norm_step
+            assert meaning.evaluate_integers(operator, width, left: step, right: outer)
+              == meaning.evaluate_integers(operator, width, left: norm_step, right: second)
+            left_shifts_combine(width, value, first, second)
+          }
+          ShiftRight(Unsigned) => {
+            assert step == norm_step
+            assert meaning.evaluate_integers(operator, width, left: step, right: outer)
+              == meaning.evaluate_integers(operator, width, left: norm_step, right: second)
+            unsigned_right_shifts_combine(width, value, first, second)
+          }
+          ShiftRight(Signed) => {
+            assert meaning.to_signed(width, step) == meaning.to_signed(width, norm_step)
+            assert step == norm_step
+            let chained = meaning.evaluate_integers(operator, width, left: step, right: outer)
+            let norm_chained = meaning.evaluate_integers(operator, width, left: norm_step, right: second)
+            assert meaning.to_signed(width, chained) == meaning.to_signed(width, norm_chained)
+            assert chained == norm_chained
+            division.signed_shift_right_combines(width, value, first, second)
+          }
+          _ => {}
+        }
+        combines_to(operator, width, value, inner, outer, combined)
+      }
+  }
+  Some(combined)
+}
+
+let one: UInt64 = 1
+
+fn find_exponent(value: UInt64, width: scalar.Width) -> Option[UInt64]
+  ensures result is Some(exponent) ==> exponent < 8 * width.bytes() && value == power(2, exponent)
+{
+  for exponent in 0..8 * width.bytes() {
+    if (one << exponent) == value {
+      return Some(exponent)
+    }
+  }
+  None
+}
+
+theorem powers_of_two_are_literals()
+  ensures power(2, 0) == 0x1
+  ensures power(2, 1) == 0x2
+  ensures power(2, 2) == 0x4
+  ensures power(2, 3) == 0x8
+  ensures power(2, 4) == 0x10
+  ensures power(2, 5) == 0x20
+  ensures power(2, 6) == 0x40
+  ensures power(2, 7) == 0x80
+  ensures power(2, 8) == 0x100
+  ensures power(2, 9) == 0x200
+  ensures power(2, 10) == 0x400
+  ensures power(2, 11) == 0x800
+  ensures power(2, 12) == 0x1000
+  ensures power(2, 13) == 0x2000
+  ensures power(2, 14) == 0x4000
+  ensures power(2, 15) == 0x8000
+  ensures power(2, 16) == 0x10000
+  ensures power(2, 17) == 0x20000
+  ensures power(2, 18) == 0x40000
+  ensures power(2, 19) == 0x80000
+  ensures power(2, 20) == 0x100000
+  ensures power(2, 21) == 0x200000
+  ensures power(2, 22) == 0x400000
+  ensures power(2, 23) == 0x800000
+  ensures power(2, 24) == 0x1000000
+  ensures power(2, 25) == 0x2000000
+  ensures power(2, 26) == 0x4000000
+  ensures power(2, 27) == 0x8000000
+  ensures power(2, 28) == 0x10000000
+  ensures power(2, 29) == 0x20000000
+  ensures power(2, 30) == 0x40000000
+  ensures power(2, 31) == 0x80000000
+  ensures power(2, 32) == 0x100000000
+  ensures power(2, 33) == 0x200000000
+  ensures power(2, 34) == 0x400000000
+  ensures power(2, 35) == 0x800000000
+  ensures power(2, 36) == 0x1000000000
+  ensures power(2, 37) == 0x2000000000
+  ensures power(2, 38) == 0x4000000000
+  ensures power(2, 39) == 0x8000000000
+  ensures power(2, 40) == 0x10000000000
+  ensures power(2, 41) == 0x20000000000
+  ensures power(2, 42) == 0x40000000000
+  ensures power(2, 43) == 0x80000000000
+  ensures power(2, 44) == 0x100000000000
+  ensures power(2, 45) == 0x200000000000
+  ensures power(2, 46) == 0x400000000000
+  ensures power(2, 47) == 0x800000000000
+  ensures power(2, 48) == 0x1000000000000
+  ensures power(2, 49) == 0x2000000000000
+  ensures power(2, 50) == 0x4000000000000
+  ensures power(2, 51) == 0x8000000000000
+  ensures power(2, 52) == 0x10000000000000
+  ensures power(2, 53) == 0x20000000000000
+  ensures power(2, 54) == 0x40000000000000
+  ensures power(2, 55) == 0x80000000000000
+  ensures power(2, 56) == 0x100000000000000
+  ensures power(2, 57) == 0x200000000000000
+  ensures power(2, 58) == 0x400000000000000
+  ensures power(2, 59) == 0x800000000000000
+  ensures power(2, 60) == 0x1000000000000000
+  ensures power(2, 61) == 0x2000000000000000
+  ensures power(2, 62) == 0x4000000000000000
+  ensures power(2, 63) == 0x8000000000000000
+{
+  assert power(2, 0) == 0x1
+  assert power(2, 1) == 0x2
+  assert power(2, 2) == 0x4
+  assert power(2, 3) == 0x8
+  assert power(2, 4) == 0x10
+  assert power(2, 5) == 0x20
+  assert power(2, 6) == 0x40
+  assert power(2, 7) == 0x80
+  assert power(2, 8) == 0x100
+  assert power(2, 9) == 0x200
+  assert power(2, 10) == 0x400
+  assert power(2, 11) == 0x800
+  assert power(2, 12) == 0x1000
+  assert power(2, 13) == 0x2000
+  assert power(2, 14) == 0x4000
+  assert power(2, 15) == 0x8000
+  assert power(2, 16) == 0x10000
+  assert power(2, 17) == 0x20000
+  assert power(2, 18) == 0x40000
+  assert power(2, 19) == 0x80000
+  assert power(2, 20) == 0x100000
+  assert power(2, 21) == 0x200000
+  assert power(2, 22) == 0x400000
+  assert power(2, 23) == 0x800000
+  assert power(2, 24) == 0x1000000
+  assert power(2, 25) == 0x2000000
+  assert power(2, 26) == 0x4000000
+  assert power(2, 27) == 0x8000000
+  assert power(2, 28) == 0x10000000
+  assert power(2, 29) == 0x20000000
+  assert power(2, 30) == 0x40000000
+  assert power(2, 31) == 0x80000000
+  assert power(2, 32) == 0x100000000
+  assert power(2, 33) == 0x200000000
+  assert power(2, 34) == 0x400000000
+  assert power(2, 35) == 0x800000000
+  assert power(2, 36) == 0x1000000000
+  assert power(2, 37) == 0x2000000000
+  assert power(2, 38) == 0x4000000000
+  assert power(2, 39) == 0x8000000000
+  assert power(2, 40) == 0x10000000000
+  assert power(2, 41) == 0x20000000000
+  assert power(2, 42) == 0x40000000000
+  assert power(2, 43) == 0x80000000000
+  assert power(2, 44) == 0x100000000000
+  assert power(2, 45) == 0x200000000000
+  assert power(2, 46) == 0x400000000000
+  assert power(2, 47) == 0x800000000000
+  assert power(2, 48) == 0x1000000000000
+  assert power(2, 49) == 0x2000000000000
+  assert power(2, 50) == 0x4000000000000
+  assert power(2, 51) == 0x8000000000000
+  assert power(2, 52) == 0x10000000000000
+  assert power(2, 53) == 0x20000000000000
+  assert power(2, 54) == 0x40000000000000
+  assert power(2, 55) == 0x80000000000000
+  assert power(2, 56) == 0x100000000000000
+  assert power(2, 57) == 0x200000000000000
+  assert power(2, 58) == 0x400000000000000
+  assert power(2, 59) == 0x800000000000000
+  assert power(2, 60) == 0x1000000000000000
+  assert power(2, 61) == 0x2000000000000000
+  assert power(2, 62) == 0x4000000000000000
+  assert power(2, 63) == 0x8000000000000000
+}
+
+theorem disjunction_stays_below_a_power(first: UInt64, second: UInt64, exponent: UInt64)
+  requires exponent < 64 && first < power(2, exponent) && second < power(2, exponent)
+  ensures (first | second) < power(2, exponent) && (first ^ second) < power(2, exponent)
+{}
+
+public type Operand(value: ssa.ValueId, constant: Option[UInt64])
+
+public transparent proof fn holds_constant(constant: Option[UInt64], value: UInt64) -> Bool {
+  constant is Some(bits) ==> value == bits
+}
+
+public type Replacement =
+  | LeftOperand
+  | Negate
+  | Constant(bits: UInt64)
+  | LeftShift(amount: UInt64)
+  | UnsignedRightShift(amount: UInt64)
+  | SignedRightShift(amount: UInt64)
+  | BitMask(mask: UInt64)
+  | UnsignedMultiplyDivide(magic: division.UnsignedMagic)
+  | UnsignedMultiplyRemainder(divisor: UInt64, magic: division.UnsignedMagic)
+  | SignedPowerOfTwoDivide(shift: UInt64, is_negative: Bool)
+  | SignedPowerOfTwoRemainder(divisor: UInt64, shift: UInt64)
+  | SignedMultiplyDivide(magic: division.SignedMagic, is_negative: Bool)
+  | SignedMultiplyRemainder(divisor: UInt64, magic: division.SignedMagic)
+
+public transparent proof fn describes_operands(left: Operand, right: Operand, first: UInt64, second: UInt64) -> Bool {
+  holds_constant(left.constant, first)
+    && holds_constant(right.constant, second)
+    && (left.value == right.value ==> first == second)
+}
+
+public transparent proof fn Replacement.equals(self, width: scalar.Width, value: UInt64, expected: UInt64) -> Bool {
+  match self {
+    LeftOperand => meaning.truncate(width, value) == expected
+    Negate => meaning.evaluate_integers(meaning.IntegerBinary.Subtract, width, left: 0, right: value) == expected
+    Constant(bits) => bits == expected
+    LeftShift(amount) => amount <= meaning.maximum_of(width)
+      && meaning.evaluate_integers(meaning.IntegerBinary.ShiftLeft, width, value, amount) == expected
+    UnsignedRightShift(amount) => amount <= meaning.maximum_of(width)
+      && meaning.evaluate_integers(
+        meaning.IntegerBinary.ShiftRight(scalar.Signedness.Unsigned),
+        width,
+        value,
+        amount,
+      ) == expected
+    SignedRightShift(amount) => amount <= meaning.maximum_of(width)
+      && meaning.evaluate_integers(
+        meaning.IntegerBinary.ShiftRight(scalar.Signedness.Signed),
+        width,
+        value,
+        amount,
+      ) == expected
+    BitMask(mask) => mask <= meaning.maximum_of(width)
+      && meaning.evaluate_integers(meaning.IntegerBinary.And, width, value, right: mask) == expected
+    UnsignedMultiplyDivide(magic) => magic.is_valid(width) && magic.evaluate(width, value) == expected
+    UnsignedMultiplyRemainder(divisor, magic) => divisor <= meaning.maximum_of(width)
+      && magic.is_valid(width)
+      && meaning.evaluate_integers(
+        meaning.IntegerBinary.Subtract,
+        width,
+        left: value,
+        right: meaning.evaluate_integers(
+          meaning.IntegerBinary.Multiply,
+          width,
+          left: magic.evaluate(width, value),
+          right: divisor,
+        ),
+      ) == expected
+    SignedPowerOfTwoDivide(shift, is_negative) => 1 <= shift
+      && shift < 8 * width.bytes() - 1
+      && (if is_negative {
+        meaning.evaluate_integers(
+          meaning.IntegerBinary.Subtract,
+          width,
+          left: 0,
+          right: division.evaluate_signed_power_of_two(width, value, shift),
+        )
+      } else {
+        division.evaluate_signed_power_of_two(width, value, shift)
+      }) == expected
+    SignedPowerOfTwoRemainder(divisor, shift) => divisor <= meaning.maximum_of(width)
+      && 1 <= shift
+      && shift < 8 * width.bytes() - 1
+      && meaning.evaluate_integers(
+        meaning.IntegerBinary.Subtract,
+        width,
+        left: value,
+        right: meaning.evaluate_integers(
+          meaning.IntegerBinary.Multiply,
+          width,
+          left: division.evaluate_signed_power_of_two(width, value, shift),
+          right: divisor,
+        ),
+      ) == expected
+    SignedMultiplyDivide(magic, is_negative) => magic.is_valid(width)
+      && (if is_negative {
+        meaning.evaluate_integers(
+          meaning.IntegerBinary.Subtract,
+          width,
+          left: 0,
+          right: magic.evaluate(width, value),
+        )
+      } else {
+        magic.evaluate(width, value)
+      }) == expected
+    SignedMultiplyRemainder(divisor, magic) => divisor <= meaning.maximum_of(width)
+      && magic.is_valid(width)
+      && meaning.evaluate_integers(
+        meaning.IntegerBinary.Subtract,
+        width,
+        left: value,
+        right: meaning.evaluate_integers(
+          meaning.IntegerBinary.Multiply,
+          width,
+          left: magic.evaluate(width, value),
+          right: divisor,
+        ),
+      ) == expected
+  }
+}
+
+public transparent proof fn Replacement.agrees(
+  self,
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: Operand,
+  right: Operand,
+  first: UInt64,
+  second: UInt64,
+) -> Bool {
+  describes_operands(left, right, first, second) && meaning.accepts(operator, width, first, second) ==>
+    self.equals(width, first, expected: meaning.evaluate_integers(operator, width, first, second))
+}
+
+public transparent proof fn Replacement.preserves(
+  self,
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: Operand,
+  right: Operand,
+) -> Bool {
+  forall first: UInt64 => forall second: UInt64 => self.agrees(operator, width, left, right, first, second)
+}
+
+fn accepts_operands(operator: meaning.IntegerBinary, width: scalar.Width, left: UInt64, right: UInt64) -> Bool
+  ensures result == meaning.accepts(operator, width, left, right)
+  cost time O(1)
+{
+  match operator {
+    Divide(signedness) | Remainder(signedness) => meaning.is_divisor(signedness, width, left, right)
+    _ => true
+  }
+}
+
+fn simplify_with_left_constant(
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: Operand,
+  right: Operand,
+  constant: UInt64,
+) -> Option[Replacement]
+  requires left.constant == Some(constant) && constant <= meaning.maximum_of(width)
+  ensures result is Some(replacement) ==> replacement.preserves(operator, width, left, right)
+{
+  let maximum = meaning.maximum_of(width)
+  if constant == 0 && operator is Divide(_) | Remainder(_) | ShiftLeft | ShiftRight(_) {
+    proof {
+      assert forall first: UInt64 =>
+        forall second: UInt64 =>
+          {
+            if describes_operands(left, right, first, second) && meaning.accepts(operator, width, first, second) {
+              match operator {
+                Divide(Signed) => {
+                  assert meaning.to_signed(width, 0) == 0
+                  if meaning.to_signed(width, second) == -1 {
+                    assert meaning.evaluate_integers(operator, width, left: first, right: second) == 0
+                  } else {
+                    assert meaning.evaluate_integers(operator, width, left: first, right: second) == 0
+                  }
+                }
+                Remainder(Signed) => {
+                  assert meaning.to_signed(width, 0) == 0
+                  if meaning.to_signed(width, second) == -1 {
+                    assert meaning.evaluate_integers(operator, width, left: first, right: second) == 0
+                  } else {
+                    assert meaning.evaluate_integers(operator, width, left: first, right: second) == 0
+                  }
+                }
+                ShiftRight(Signed) => {
+                  assert meaning.to_signed(width, 0) == 0
+                  assert meaning.evaluate_integers(operator, width, left: first, right: second) == 0
+                }
+                _ => {}
+              }
+            }
+            Replacement.Constant(0).agrees(operator, width, left, right, first, second)
+          }
+    }
+    return Some(Replacement.Constant(0))
+  }
+  if constant == maximum && operator is ShiftRight(Signed) {
+    proof {
+      assert forall first: UInt64 =>
+        forall second: UInt64 =>
+          {
+            if describes_operands(left, right, first, second) && meaning.accepts(operator, width, first, second) {
+              assert meaning.to_signed(width, maximum) == -1
+              assert meaning.evaluate_integers(operator, width, left: first, right: second) == maximum
+            }
+            Replacement.Constant(maximum).agrees(operator, width, left, right, first, second)
+          }
+    }
+    return Some(Replacement.Constant(maximum))
+  }
+  None
+}
+
+fn simplify_same_operand(
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: Operand,
+  right: Operand,
+) -> Option[Replacement]
+  requires left.value == right.value
+  ensures result is Some(replacement) ==> replacement.preserves(operator, width, left, right)
+{
+  match operator {
+    And | Or => {
+      proof {
+        assert forall first: UInt64 =>
+          forall second: UInt64 =>
+            {
+              same_operand_identities(meaning.truncate(width, first))
+              Replacement.LeftOperand.agrees(operator, width, left, right, first, second)
+            }
+      }
+      Some(Replacement.LeftOperand)
+    }
+    ExclusiveOr => {
+      proof {
+        assert forall first: UInt64 =>
+          forall second: UInt64 =>
+            {
+              same_operand_identities(meaning.truncate(width, first))
+              Replacement.Constant(0).agrees(operator, width, left, right, first, second)
+            }
+      }
+      Some(Replacement.Constant(0))
+    }
+    Subtract => Some(Replacement.Constant(0))
+    Divide(signedness) => {
+      proof {
+        assert forall first: UInt64 =>
+          forall second: UInt64 =>
+            {
+              if describes_operands(left, right, first, second) && meaning.accepts(operator, width, first, second) {
+                if signedness is Signed {
+                  if meaning.to_signed(width, second) == -1 {
+                    assert meaning.evaluate_integers(operator, width, left: first, right: second) == 1
+                  } else {
+                    assert meaning.to_signed(width, 1) == 1
+                    assert meaning.to_signed(
+                      width,
+                      meaning.evaluate_integers(operator, width, left: first, right: second),
+                    ) == 1
+                  }
+                } else {
+                  assert meaning.evaluate_integers(operator, width, left: first, right: second) == 1
+                }
+              }
+              Replacement.Constant(1).agrees(operator, width, left, right, first, second)
+            }
+      }
+      Some(Replacement.Constant(1))
+    }
+    Remainder(signedness) => {
+      proof {
+        assert forall first: UInt64 =>
+          forall second: UInt64 =>
+            {
+              if describes_operands(left, right, first, second) && meaning.accepts(operator, width, first, second) {
+                if signedness is Signed {
+                  if meaning.to_signed(width, second) == -1 {
+                    assert meaning.evaluate_integers(operator, width, left: first, right: second) == 0
+                  } else {
+                    assert meaning.to_signed(width, 0) == 0
+                    assert meaning.to_signed(
+                      width,
+                      meaning.evaluate_integers(operator, width, left: first, right: second),
+                    ) == 0
+                  }
+                } else {
+                  assert meaning.evaluate_integers(operator, width, left: first, right: second) == 0
+                }
+              }
+              Replacement.Constant(0).agrees(operator, width, left, right, first, second)
+            }
+      }
+      Some(Replacement.Constant(0))
+    }
+    _ => None
+  }
+}
+
+public fn simplify_binary(
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: Operand,
+  right: Operand,
+) -> Option[Replacement]
+  ensures result is Some(replacement) ==> replacement.preserves(operator, width, left, right)
+{
+  match left.constant, right.constant {
+    Some(first), Some(second) if accepts_operands(operator, width, first, second) =>
+      Some(Replacement.Constant(meaning.evaluate_integers(operator, width, first, second)))
+    None, Some(constant) if constant <= meaning.maximum_of(width) =>
+      simplify_with_constant(operator, width, left, right, constant)
+    Some(constant), None if constant <= meaning.maximum_of(width) =>
+      simplify_with_left_constant(operator, width, left, right, constant)
+    None, None if left.value == right.value => simplify_same_operand(operator, width, left, right)
+    _, _ => None
+  }
+}

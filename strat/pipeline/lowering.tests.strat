@@ -1,0 +1,833 @@
+use backend.data
+use backend.emission
+use backend.interpreter
+use backend.object
+use backend.optimization
+use backend.program
+use backend.routines
+use backend.runtime
+use backend.sites
+use backend.ssa
+use backend.structural_plans
+use backend.symbol
+use compilation
+use core
+use core.identity
+use database
+use packages.project
+use pipeline
+use pipeline.codegen_database
+use pipeline.frontend
+use pipeline.mir_proof_database
+use pipeline.runtime_behavior
+use specialization
+use standard.json
+use standard.tasks
+use standard.ordering
+use support.platform
+
+internal type Run(outcome: Result[List[UInt64], interpreter.Fault], memory: interpreter.Memory)
+
+internal fn run_main(source: String) -> Run
+  uses Panic, RunForever
+{
+  run_named(source, name: "main", arguments: [])
+}
+
+internal fn expect_exit(run: Run, code: UInt64)
+  uses Panic
+{
+  match run.outcome {
+    Ok(returned) => if returned != [code] { Panic.crash("the program returned ${returned.length()} words, not ${code}") }
+    Err(fault) => Panic.crash("the program stopped: ${describe_fault(run.memory, fault)}")
+  }
+}
+
+fn name_function(called: symbol.Symbol) -> String {
+  for routine in routines.list_routines() {
+    if routines.routine_symbol(routine) == called { return routines.routine_name(routine) }
+  }
+  "outside the runtime"
+}
+
+fn describe_fault(memory: interpreter.Memory, fault: interpreter.Fault) -> String {
+  if memory.read_report(fault) is Some(report) { return copy report.message }
+  match fault {
+    UnknownFunction(symbol: called, ..) => "no function ${name_function(called)}"
+    UndeclaredEffect(symbol: called, address) => "${name_function(called)} has an undeclared effect at ${address}"
+    FrameTooLarge(symbol: called) => "the frame of ${name_function(called)} is too large"
+    StaleContents(value) => "stale contents ${value.index}"
+    UndefinedValue(value) => "undefined value ${value.index}"
+    FalseClaim(value) => "false claim ${value.index}"
+    AliasedRegions(address, ..) => "aliased regions at ${address}"
+    AbandonedMemory(address) => "abandoned memory at ${address}"
+    UnlistedRegion(address, ..) => "unlisted region at ${address}"
+    UnwrittenAddress(address) => "unwritten address ${address}"
+    UnallocatedAddress(address) => "unallocated address ${address}"
+    ReadOnlyAddress(address) => "write to read-only address ${address}"
+    UseAfterFree(address) => "use after free at ${address}"
+    DoubleFree(address) => "double free of ${address}"
+    InvalidFree(address) => "invalid free of ${address}"
+    UnresolvedAddress(_) => "unresolved address"
+    UnknownCode(address) => "no code at ${address}"
+    UnknownStack(pointer) => "no stack at ${pointer}"
+    ReturnedFromStack => "returned from a stack"
+    WrongArity(_) => "wrong arity"
+    ReachedUnreachable => "reached unreachable code"
+  }
+}
+
+fn run_function(source: String, arguments: List[UInt64]) -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  run_named("${source}\nfn main() {}\n", name: "subject", arguments).outcome
+}
+
+fn find_function(definitions: core.Program, shown: String) -> identity.DefinitionId
+  uses Panic
+{
+  for id in definitions.functions.keys() {
+    if definitions.show(id) == shown { return id }
+  }
+  Panic.crash("the source declares no ${shown}")
+}
+
+fn lower_runtime() -> Map[symbol.Symbol, ssa.Draft]
+  uses Panic
+{
+  let system = platform.System(os: platform.Os.Linux, architecture: platform.Architecture.X8664)
+  var functions: Map[symbol.Symbol, ssa.Draft] = [:]
+  for routine in routines.list_routines() {
+    if routine is Panic | FailAssertion | ReachTodo | Echo { continue }
+    let draft = match runtime.lower_routine(routine, system, counts_blocks: false) {
+      Ok(Written(body)) => emission.build_memory_ssa(copy body)
+      Ok(Assembled(assembled)) => own assembled
+      Err(_) => Panic.crash("${routines.routine_name(routine)} is not lowered")
+    }
+    mut functions.insert(routines.routine_symbol(routine), own draft)
+  }
+  own functions
+}
+
+fn render_statics(lowered: program.LoweredProgram) -> List[object.Fragment] {
+  let system = platform.System(os: platform.Os.Linux, architecture: platform.Architecture.X8664)
+  var fragments = copy lowered.fragments
+  for item in routines.list_static_objects() {
+    let fragment = runtime.render_static_object(item, system)
+    mut fragments.insert(copy fragment.symbol, own fragment)
+  }
+  for text in runtime.list_runtime_texts() {
+    let fragment = data.render_text(text)
+    mut fragments.insert(copy fragment.symbol, own fragment)
+  }
+  var texts = sites.Texts.empty()
+  for name, origin in lowered.origins {
+    let count = if origin is Written(nodes, ..) { nodes.length() } else { 1 }
+    let numbered = List.generate(count, fn(index) { sites.Position(file: "app", line: index, column: 1) })
+    let rendered = mut texts.render_sites(name, numbered)
+    for fragment in rendered {
+      mut fragments.insert(copy fragment.symbol, copy fragment)
+    }
+  }
+  if texts.render_coordinates() is Some(fragment) { mut fragments.insert(copy fragment.symbol, own fragment) }
+  var rendered: List[object.Fragment] = []
+  for fragment in fragments.values() { mut rendered.push(copy fragment) }
+  own rendered
+}
+
+fn call_library(imported: symbol.Import, arguments: List[UInt64], memory: mut interpreter.Memory) -> List[UInt64]
+  uses Panic
+{
+  match imported.name.text {
+    "malloc" => [mut memory.allocate(arguments[0])]
+    "calloc" => {
+      let bytes = arguments[0] * arguments[1]
+      let block = mut memory.allocate(bytes)
+      mut memory.write_bytes(block, List.filled(0, count: bytes))
+      [block]
+    }
+    "realloc" => {
+      let resized = mut memory.allocate(arguments[1])
+      for offset in 0..ordering.min(memory.block_size(arguments[0]).unwrap_or(0), arguments[1]) {
+        if memory.read_bytes(arguments[0] + offset, count: 1) is Some(byte) {
+          mut memory.write_bytes(resized + offset, byte)
+        }
+      }
+      release_block(mut memory, arguments[0])
+      [resized]
+    }
+    "free" => {
+      release_block(mut memory, arguments[0])
+      []
+    }
+    "memcmp" => {
+      let left = memory.read_bytes(arguments[0], count: arguments[2]).expect("the first block is unwritten")
+      let right = memory.read_bytes(arguments[1], count: arguments[2]).expect("the second block is unwritten")
+      match ordering.compare(left, right) {
+        Less => [0xFFFF_FFFF]
+        Equal => [0]
+        Greater => [1]
+      }
+    }
+    "pthread_mutex_init" | "pthread_mutex_lock" | "pthread_mutex_unlock" | "pthread_mutex_destroy" => [0]
+    _ => Panic.crash("the program calls ${imported.name.text}")
+  }
+}
+
+fn release_block(memory: mut interpreter.Memory, block: UInt64)
+  uses Panic
+{
+  if mut memory.free(block) is Err(_) { Panic.crash("the program frees a block that is not live") }
+}
+
+fn make_standard_package() -> project.Package {
+  let package = runtime_behavior.make_runtime_standard_package()
+  let tasks = """
+
+    public capability Tasks {
+      fn open() -> UInt64
+      fn spawn(task_group: UInt64, work: own fn(UInt64), item: UInt64) -> Bool
+      fn join(task_group: UInt64)
+      fn cancel(task_group: UInt64) -> Bool
+      fn cancelled() -> Bool
+      fn lock(mutex: UInt64)
+      fn unlock(mutex: UInt64)
+    }
+    """
+  let scheduler = """
+    use standard.intrinsic
+
+    type State(opened: UInt64, winner: UInt64)
+
+    public opaque type Eager(state: intrinsic.Shared[State])
+
+    public fn Eager.create() -> Eager {
+      Eager(state: intrinsic.shared_new(State(opened: 0, winner: 0)))
+    }
+
+    impl capability Tasks for Eager uses RunForever {
+      fn open(self) -> UInt64 {
+        intrinsic.shared_update(self.state, input: 0, change: fn(state, _) {
+          state.opened += 1
+          state.opened
+        })
+      }
+      fn spawn(self, task_group: UInt64, work: own fn(UInt64), item: UInt64) -> Bool {
+        let is_won = intrinsic.shared_update(self.state, input: task_group, change: fn(state, group) {
+          state.winner == group
+        })
+        if is_won { return false }
+        work(item)
+        true
+      }
+      fn join(self, task_group: UInt64) {}
+      fn cancel(self, task_group: UInt64) -> Bool {
+        intrinsic.shared_update(self.state, input: task_group, change: fn(state, group) {
+          let is_first = state.winner != group
+          state.winner = group
+          is_first
+        })
+      }
+      fn cancelled(self) -> Bool { false }
+      fn lock(self, mutex: UInt64) {}
+      fn unlock(self, mutex: UInt64) {}
+    }
+    """
+  let files = package.files.map(fn(file) {
+    if file.file.name != "capabilities" { return copy file }
+    var bytes = copy file.bytes
+    mut bytes.append_items(tasks.bytes())
+    (copy file) with (own bytes)
+  })
+  var extended = own files
+  mut extended.push(codegen_database.make_standard_file(["tasks"], name: "tasks", text: scheduler))
+  (copy package) with (files: own extended)
+}
+
+fn run_named(source: String, name: String, arguments: List[UInt64]) -> Run
+  uses Panic, RunForever
+{
+  var store = database.Store.open_memory().expect("a store in memory")
+  let packages = [
+    make_standard_package(),
+    frontend.make_source_package("app", text: source),
+  ]
+  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
+  let entry = find_function(checked.core_definitions, shown: "app.${name}")
+  let closure = provide Tasks from tasks.SeededTasks.new(1) {
+    compilation.expand_code(
+      checked.core_definitions, copy checked.mir_table, mut checked.evaluations, [specialization.root(entry)],
+      known: [], worker_count: 1,
+    )
+  }
+  let instances = copy closure.instances
+  let bodies = codegen_database.check_uncompiled(mut store, checked.core_definitions, own closure)
+    .expect("a reached body is unchecked")
+  let evaluate = fn(constant: identity.DefinitionId) {
+    match checked.evaluations.find_constant(constant) {
+      Some(Evaluated(value)) => Some(program.ConstantOutcome.Value(value))
+      _ => None
+    }
+  }
+  let outcome = provide Tasks from tasks.SeededTasks.new(1) {
+    program.lower(
+      checked.core_definitions, bodies, instances, None, evaluate, trusts_proofs: false, worker_count: 2,
+    )
+  }
+  let lowered = match own outcome {
+    Ok(program) => own program
+    Err(Unlowered(name, error)) => Panic.crash("${name} is not lowered: ${json.encode(error).unwrap_or("")}")
+    Err(Unevaluated(reason, ..)) => Panic.crash("a constant has no value: ${reason}")
+  }
+  var functions = lower_runtime()
+  for name, body in lowered.bodies { mut functions.insert(copy name, emission.build_memory_ssa(copy body)) }
+  let fragments = render_statics(lowered)
+  let root = structural_plans.instance_symbol(specialization.root(entry))
+  let written = interpret(functions, fragments, root, arguments)
+  for is_release in [false, true] {
+    let optimized = interpret(optimize_each(functions, is_release), fragments, root, arguments)
+    let is_same = match written.outcome, optimized.outcome {
+      Ok(words), Ok(others) => words == others
+      Err(_), Err(_) => true
+      _, _ => false
+    }
+    if !is_same { Panic.crash("the passes of ${if is_release { "release" } else { "development" }} change the outcome") }
+  }
+  own written
+}
+
+fn interpret(
+  functions: Map[symbol.Symbol, ssa.Draft], fragments: List[object.Fragment], entry: symbol.Symbol, arguments: List[UInt64],
+) -> Run
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  mut memory.load_fragments(fragments)
+  let outcome = interpreter.run(functions, call_library, mut memory, entry, arguments)
+  Run(own outcome, own memory)
+}
+
+fn optimize_each(functions: Map[symbol.Symbol, ssa.Draft], is_release: Bool) -> Map[symbol.Symbol, ssa.Draft]
+  uses Panic
+{
+  var optimized: Map[symbol.Symbol, ssa.Draft] = Map.with_capacity(functions.length())
+  for name, draft in functions {
+    let checked = ssa.check(copy draft).expect("a lowered function is invalid")
+    let function = optimization.optimize(own checked, optimization.list_passes(is_release))
+    mut optimized.insert(name, copy function.draft())
+  }
+  own optimized
+}
+
+test "a loop over a range accumulates in a variable" uses Panic, RunForever {
+  let source = """
+    fn subject(count: UInt64) -> UInt64 {
+      var total: UInt64 = 0
+      for index in 0..count { total = total + index * index }
+      total
+    }
+    """
+  assert run_function(source, [5]) == Ok([30])
+}
+
+test "a while loop with a nested branch runs until its condition fails" uses Panic, RunForever {
+  let source = """
+    fn subject(start: UInt64) -> UInt64 uses RunForever {
+      var value = start
+      var steps: UInt64 = 0
+      while value != 1 {
+        value = if value % 2 == 0 { value / 2 } else { 3 * value + 1 }
+        steps += 1
+      }
+      steps
+    }
+    """
+  assert run_function(source, [6]) == Ok([8])
+}
+
+test "a loop evaluates a quantified condition before each round" uses Panic, RunForever {
+  let source = """
+    fn subject(limit: UInt64) -> UInt64 uses Panic, RunForever {
+      var remaining: List[UInt64] = [3, 5]
+      var rounds: UInt64 = 0
+      while exists i in 0..remaining.length() => remaining[i] > limit {
+        for index in 0..remaining.length() { if remaining[index] > limit { remaining[index] -= 1 } }
+        rounds += 1
+      }
+      rounds
+    }
+    """
+  assert run_function(source, [2]) == Ok([3])
+}
+
+test "a call passes a record and a mutable argument" uses Panic, RunForever {
+  let source = """
+    type Point(x: UInt64, y: UInt64)
+    fn shift(point: Point, by: mut UInt64) -> Point {
+      by += 1
+      Point(x: point.x + by, y: point.y)
+    }
+    fn subject(x: UInt64) -> UInt64 {
+      var by: UInt64 = 10
+      let moved = shift(Point(x, y: 7), mut by)
+      moved.x * 100 + moved.y * 10 + by
+    }
+    """
+  assert run_function(source, [2]) == Ok([1381])
+}
+
+test "a match selects the payload of its variant" uses Panic, RunForever {
+  let source = """
+    type Shape = Square(side: UInt64) | Rectangle(width: UInt64, height: UInt64) | Dot
+    fn area(shape: Shape) -> UInt64 {
+      match shape {
+        Square(side) => side * side
+        Rectangle(width, height) => width * height
+        Dot => 0
+      }
+    }
+    fn subject(n: UInt64) -> UInt64 {
+      area(Shape.Square(n)) + area(Shape.Rectangle(width: n, height: 3)) + area(Shape.Dot)
+    }
+    """
+  assert run_function(source, [4]) == Ok([28])
+}
+
+test "a generic function is lowered for each of its instances" uses Panic, RunForever {
+  let source = """
+    fn choose[T: Copyable](first: T, second: T, takes_first: Bool) -> T {
+      if takes_first { copy first } else { copy second }
+    }
+    fn subject(value: UInt64) -> UInt64 {
+      let narrow: UInt8 = choose(3, second: 4, takes_first: false)
+      choose(value, second: 9, takes_first: narrow == 4)
+    }
+    """
+  assert run_function(source, [21]) == Ok([21])
+}
+
+fn expect_clean(source: String, arguments: List[UInt64], returned: List[UInt64])
+  uses Panic, RunForever
+{
+  let run = run_named("${source}\nfn main() {}\n", name: "subject", arguments)
+  match run.outcome {
+    Ok(words) => if words != returned { Panic.crash("got ${words.length()} words, the first ${words[0]}") }
+    Err(fault) => Panic.crash("the program stopped: ${describe_fault(run.memory, fault)}")
+  }
+  if !run.memory.live_blocks().is_empty() { Panic.crash("${run.memory.live_blocks().length()} blocks leak") }
+}
+
+test "a list that grows is summed and freed" uses Panic, RunForever {
+  let source = """
+    fn subject(count: UInt64) -> UInt64 uses Panic {
+      var values: List[UInt64] = []
+      for index in 0..count { mut values.push(index * 3) }
+      var total: UInt64 = 0
+      for value in values { total += value }
+      total
+    }
+    """
+  expect_clean(source, [10], [135])
+}
+
+test "a list of lists frees each inner list" uses Panic, RunForever {
+  let source = """
+    fn subject(count: UInt64) -> UInt64 uses Panic {
+      var rows: List[List[UInt64]] = []
+      for index in 0..count { mut rows.push([index, index + 1]) }
+      rows[count - 1][1]
+    }
+    """
+  expect_clean(source, [4], [4])
+}
+
+test "a recursive sum of boxed variants is built, copied and dropped" uses Panic, RunForever {
+  let source = """
+    type Tree = Leaf(value: UInt64) | indirect Node(left: Tree, right: Tree)
+    fn total(tree: Tree) -> UInt64 uses Panic, RunForever {
+      match tree {
+        Leaf(value) => value
+        Node(left, right) => total(left) + total(right)
+      }
+    }
+    fn subject(value: UInt64) -> UInt64 uses Panic, RunForever {
+      let tree = Tree.Node(left: Tree.Leaf(value), right: Tree.Node(left: Tree.Leaf(5), right: Tree.Leaf(6)))
+      let copied = copy tree
+      total(tree) * 100 + total(copied)
+    }
+    """
+  expect_clean(source, [1], [1212])
+}
+
+test "lists are equal when their elements are" uses Panic, RunForever {
+  let source = """
+    fn subject(last: UInt64) -> UInt64 {
+      let first: List[UInt64] = [1, 2, last]
+      let second: List[UInt64] = [1, 2, 3]
+      if first == second { 1 } else if first < second { 2 } else { 3 }
+    }
+    """
+  expect_clean(source, [3], [1])
+  expect_clean(source, [2], [2])
+  expect_clean(source, [9], [3])
+}
+
+test "a constant list is read from static data" uses Panic, RunForever {
+  let source = """
+    let table: List[UInt64] = [10, 20, 30]
+    fn subject(index: UInt64) -> UInt64 uses Panic { table[index] }
+    """
+  expect_clean(source, [2], [30])
+}
+
+test "a moved field leaves the other field of its record to be dropped" uses Panic, RunForever {
+  let source = """
+    type Pair(left: List[UInt64], right: List[UInt64])
+    fn length(values: own List[UInt64]) -> UInt64 { values.length() }
+    fn subject(takes_left: UInt64) -> UInt64 {
+      let pair = Pair(left: [1, 2, 3], right: [4])
+      if takes_left == 1 { length(own pair.left) } else { 0 }
+    }
+    """
+  expect_clean(source, [1], [3])
+  expect_clean(source, [0], [0])
+}
+
+test "an index past the end reports its position" uses Panic, RunForever {
+  let source = """
+    fn subject(index: UInt64) -> UInt64 uses Panic {
+      let values: List[UInt64] = [1, 2]
+      values[index]
+    }
+    fn main() {}
+    """
+  let run = run_named(source, name: "subject", arguments: [7])
+  assert run.outcome is Err(fault) && run.memory.read_report(fault) is Some(report) && report.message == "index out of bounds"
+}
+
+test "a closure reads and changes the locals that it captures" uses Panic, RunForever {
+  let source = """
+    fn apply(action: (fn(UInt64) modifies captures), value: UInt64) { action(value) }
+    fn subject(value: UInt64) -> UInt64 {
+      var total: UInt64 = 5
+      let scale: UInt64 = 10
+      apply(fn(item) modifies total { total += item * scale }, value)
+      total
+    }
+    """
+  expect_clean(source, [3], [35])
+}
+
+test "a named function is passed as a value" uses Panic, RunForever {
+  let source = """
+    fn double(value: UInt64) -> UInt64 { value * 2 }
+    fn apply(action: fn(UInt64) -> UInt64, value: UInt64) -> UInt64 { action(value) }
+    fn subject(value: UInt64) -> UInt64 { apply(double, value) }
+    """
+  expect_clean(source, [21], [42])
+}
+
+test "a closure inside a closure reaches the outer captures" uses Panic, RunForever {
+  let source = """
+    fn apply(action: fn(UInt64) -> UInt64, value: UInt64) -> UInt64 { action(value) }
+    fn subject(value: UInt64) -> UInt64 {
+      apply(fn(outer) { apply(fn(inner) { inner * 100 + outer * 10 + value }, outer + 1) }, value + 1)
+    }
+    """
+  expect_clean(source, [1], [321])
+}
+
+test "a provided capability runs the method of its provider" uses Panic, RunForever {
+  let source = """
+    capability Counter {
+      fn advance(step: UInt64) -> UInt64
+      fn current() -> UInt64
+    }
+    type Total(count: UInt64)
+    impl capability Counter for Total {
+      fn advance(mut self, step: UInt64) -> UInt64 {
+        self.count += step
+        self.count
+      }
+      fn current(self) -> UInt64 { self.count }
+    }
+    fn climb(step: UInt64) -> UInt64 uses Counter {
+      let _ = Counter.advance(step)
+      Counter.advance(step) * 100 + Counter.current()
+    }
+    fn subject(step: UInt64) -> UInt64 {
+      var total = Total(count: 1)
+      let reached = provide Counter from mut total { climb(step) }
+      reached + total.count
+    }
+    """
+  expect_clean(source, [2], [510])
+}
+
+test "a provider calls the capability that its implementation uses" uses Panic, RunForever {
+  let source = """
+    capability Base { fn read() -> UInt64 }
+    capability Scaled { fn scale(by: UInt64) -> UInt64 }
+    type Fixed(value: UInt64)
+    impl capability Base for Fixed { fn read(self) -> UInt64 { self.value } }
+    type Scaler(offset: UInt64)
+    impl capability Scaled for Scaler uses Base {
+      fn scale(self, by: UInt64) -> UInt64 { Base.read() * by + self.offset }
+    }
+    fn apply(action: (fn(UInt64) -> UInt64 uses Scaled), value: UInt64) -> UInt64 uses Scaled { action(value) }
+    fn subject(value: UInt64) -> UInt64 {
+      provide Base from Fixed(value) {
+        provide Scaled from Scaler(offset: 3) { apply(fn(by) { Scaled.scale(by) }, 10) }
+      }
+    }
+    """
+  expect_clean(source, [4], [43])
+}
+
+fn expect_scheduled(source: String, arguments: List[UInt64], returned: List[UInt64])
+  uses Panic, RunForever
+{
+  expect_clean("use standard.tasks\n${source}", arguments, returned)
+}
+
+test "concurrent branches leave their results in the enclosing scope" uses Panic, RunForever {
+  let source = """
+    fn compute(value: UInt64) -> UInt64 uses RunForever, Tasks {
+      concurrent {
+        let left = value * 2
+        let right = value + 5
+      }
+      left * 100 + right
+    }
+    fn subject(value: UInt64) -> UInt64 uses RunForever {
+      provide Tasks from tasks.Eager.create() { compute(value) }
+    }
+    """
+  expect_scheduled(source, [7], [1412])
+}
+
+test "a concurrent loop over a range runs a task for each number" uses Panic, RunForever {
+  let source = """
+    fn find(limit: UInt64) -> UInt64 uses RunForever, Tasks {
+      concurrent for index in 0..limit {
+        let square = index * index
+        if square > 20 { return square }
+      }
+      0
+    }
+    fn subject(limit: UInt64) -> UInt64 uses RunForever {
+      provide Tasks from tasks.Eager.create() { find(limit) }
+    }
+    """
+  expect_scheduled(source, [9], [25])
+  expect_scheduled(source, [3], [0])
+}
+
+test "a concurrent loop that ignores its element runs a task for each element" uses Panic, RunForever {
+  let source = """
+    capability Counter { fn count() }
+    type Tally(total: UInt64)
+    impl capability Counter for Tally { fn count(mut self) { self.total += 1 } }
+
+    fn visit(limit: UInt64) uses Counter, RunForever, Tasks {
+      concurrent for _ in 0..limit { Counter.count() }
+    }
+    fn subject(limit: UInt64) -> UInt64 uses RunForever {
+      var tally = Tally(total: 0)
+      provide Tasks from tasks.Eager.create(), Counter from mut tally { visit(limit) }
+      tally.total
+    }
+    """
+  expect_scheduled(source, [7], [7])
+  expect_scheduled(source, [0], [0])
+}
+
+test "a concurrent loop over a list hands each element to its task" uses Panic, RunForever {
+  let source = """
+    fn longest(rows: List[List[UInt64]]) -> UInt64 uses Panic, RunForever, Tasks {
+      concurrent for row in rows {
+        if row.length() == 2 { return row[1] }
+      }
+      0
+    }
+    fn subject(value: UInt64) -> UInt64 uses Panic, RunForever {
+      let rows: List[List[UInt64]] = [[], [value], [value, value + 2], [value, value, value]]
+      provide Tasks from tasks.Eager.create() { longest(rows) }
+    }
+    """
+  expect_scheduled(source, [40], [42])
+}
+
+test "an option that is viewed becomes an option of a view" uses Panic, RunForever {
+  let source = """
+    type Wide(first: UInt64, second: UInt64, third: UInt64)
+    type Entry[T](stored: Option[T])
+    fn Entry[T].get(self) -> Option[view T] { self.stored }
+    fn read(entry: Entry[Wide]) -> UInt64 {
+      match entry.get() {
+        Some(wide) => wide.first * 100 + wide.second * 10 + wide.third
+        None => 7
+      }
+    }
+    fn subject(is_present: UInt64) -> UInt64 {
+      let wide = Wide(first: 1, second: 2, third: 3)
+      read(Entry(stored: if is_present == 1 { Some(own wide) } else { None }))
+    }
+    """
+  expect_clean(source, [1], [123])
+  expect_clean(source, [0], [7])
+}
+
+test "a foreign function passes numbers, lists and texts as C does" uses Panic, RunForever {
+  let source = """
+    foreign nonblocking fn negate(value: Int64) -> Int64
+    foreign nonblocking fn total(values: List[UInt64], scale: UInt32) -> UInt64
+    foreign nonblocking fn fill(values: mut List[UInt64], error: mut Int32) -> Bool
+
+    fn subject(value: UInt64) -> UInt64 {
+      let values: List[UInt64] = [value, value + 1]
+      total(values, scale: 3)
+    }
+    fn reach() -> Int64 {
+      var values: List[UInt64] = []
+      var error: Int32 = 0
+      if fill(mut values, mut error) { negate(5) } else { 0 }
+    }
+    """
+  let run = run_named("${source}\nfn main() {}\n", name: "subject", arguments: [7])
+  assert run.outcome is Err(UnknownFunction(arguments, ..)) && arguments[1] == 2 && arguments[2] == 3
+}
+
+test "a range of a list views its elements" uses Panic, RunForever {
+  let source = """
+    fn sum(values: List[UInt64]) -> UInt64 {
+      var total: UInt64 = 0
+      for value in values { total += value }
+      total
+    }
+    fn subject(start: UInt64, stop: UInt64) -> UInt64 uses Panic {
+      let values: List[UInt64] = [1, 20, 300, 4000]
+      sum(values[start..stop])
+    }
+    """
+  expect_clean(source, [1, 3], [320])
+  expect_clean(source, [4, 4], [0])
+}
+
+test "a character is compared with a literal" uses Panic, RunForever {
+  let source = """
+    fn is_letter(letter: Character) -> UInt64 { if letter == Character"a" { 1 } else { 0 } }
+    fn subject(offset: UInt64) -> UInt64 { is_letter(Character"a") * 10 + is_letter(Character"b") + offset }
+    """
+  expect_clean(source, [5], [15])
+}
+
+test "a number passed as a view is read through it" uses Panic, RunForever {
+  let source = """
+    fn plus(value: view UInt64, more: UInt64) -> UInt64 uses Panic { value + more }
+    fn is_answer(value: view UInt64) -> Bool { value == 42 }
+    fn subject(value: UInt64) -> UInt64 uses Panic {
+      if is_answer(42) && !is_answer(value) { plus(value, 1) + plus(40, 2) } else { 0 }
+    }
+    """
+  expect_clean(source, [7], [50])
+}
+
+test "a place that a branch binds is read after the block" uses Panic, RunForever {
+  let source = """
+    type Pair(items: List[UInt64], value: UInt64)
+    fn read(pair: Pair) -> UInt64 uses RunForever, Tasks {
+      concurrent {
+        let first = pair
+        let _: UInt64 = 222
+      }
+      first.value
+    }
+    fn subject(value: UInt64) -> UInt64 uses RunForever {
+      provide Tasks from tasks.Eager.create() { read(Pair(items: [1, 2], value)) }
+    }
+    """
+  expect_scheduled(source, [42], [42])
+}
+
+test "a provider passes the capability that it implements to a function that uses it" uses Panic, RunForever {
+  let source = """
+    capability Counter {
+      fn step() -> UInt64
+      fn twice() -> UInt64
+    }
+    type Total(count: UInt64)
+    fn take_two() -> UInt64 uses Counter { Counter.step() + Counter.step() }
+    impl capability Counter for Total {
+      fn step(self) -> UInt64 { self.count }
+      fn twice(self) -> UInt64 {
+        let call = take_two
+        call()
+      }
+    }
+    fn subject(count: UInt64) -> UInt64 {
+      provide Counter from Total(count) { Counter.twice() }
+    }
+    """
+  expect_clean(source, [21], [42])
+}
+
+test "a proof variable leaves no trace at run time" uses Panic, RunForever {
+  let source = """
+    fn subject(value: UInt64) -> UInt64 {
+      proof var steps: Integer = 0
+      proof { steps += 1 }
+      value
+    }
+    """
+  expect_clean(source, [9], [9])
+}
+
+test "a refined list is indexed as its base" uses Panic, RunForever {
+  let source = """
+    type NonEmpty: List[UInt64]
+      invariant self.length() > 0
+    fn first(items: NonEmpty) -> UInt64 { items[0] }
+    fn subject(value: UInt64) -> UInt64 { first([value, 4]) }
+    """
+  expect_clean(source, [3], [3])
+}
+
+test "results that hold a generic record are compared through views of the record" uses Panic, RunForever {
+  let source = """
+    type Pair[Value](label: String, value: Value)
+    fn are_equal(left: Result[Pair[UInt64], String], right: Result[Pair[UInt64], String]) -> Bool { left == right }
+    fn subject(value: UInt64) -> UInt64 {
+      let first = Pair[UInt64](label: "leaf", value)
+      if are_equal(Ok(own first), Ok(Pair[UInt64](label: "leaf", value: 5))) { 1 } else { 0 }
+    }
+    """
+  expect_clean(source, [5], [1])
+  expect_clean(source, [6], [0])
+}
+
+test "a view that a tuple pattern binds is passed on" uses Panic, RunForever {
+  let source = """
+    type Entry(name: String, value: UInt64, weights: Array[UInt64, 4])
+    fn pick(entries: List[Entry], index: UInt64) -> Option[view Entry] uses Panic views entries {
+      if index < entries.length() { Some(entries[index]) } else { None }
+    }
+    fn weigh(first: view Entry, second: view Entry, bias: UInt64) -> Result[UInt64, String] uses Panic {
+      if first.value > second.value { Ok(first.value * 100 + second.value + bias) } else { Err(copy first.name) }
+    }
+    fn make(value: UInt64) -> Entry { Entry(name: "entry", value, weights: [1, 2, 3, value]) }
+    fn subject(index: UInt64) -> UInt64 uses Panic {
+      let entries = [make(5), make(3), make(2)]
+      let outcome = match pick(entries, 0), pick(entries, index) {
+        Some(first), Some(second) => weigh(first, second, 1000)
+        _, _ => Err("missing")
+      }
+      match own outcome {
+        Ok(total) => total
+        Err(_) => 0
+      }
+    }
+    """
+  expect_clean(source, [1], [1503])
+  expect_clean(source, [9], [0])
+}
