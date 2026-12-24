@@ -1,28 +1,68 @@
 use prover.congruence
 use prover.logic
+use prover.solver.native.formula
+use standard.math
 
 internal type Pattern =
   | Variable(position: UInt64)
   | Ground(term: logic.Term)
+  | Shifted(position: UInt64, scale: math.BigInteger, offset: logic.Term)
   | indirect Compound(term: logic.Term, operands: List[Pattern])
 
 internal type Trigger: List[Pattern]
 
 internal type Substitution: List[Option[logic.Term]]
 
+fn is_arithmetic(arena: logic.Arena, term: logic.Term) -> Bool
+  uses Panic
+{
+  arena.read_term(term) is Binary(operator: Add | Subtract | Multiply, ..) | Unary(operator: Negate, ..)
+}
+
+fn compile_shift(
+  formulas: mut formula.Formulas,
+  variables: List[logic.BoundVariable],
+  term: logic.Term,
+) -> Option[Pattern]
+  uses Panic
+{
+  let form = formulas.linear_difference(term, logic.zero_term())
+  let names = variables.map(fn(variable) { variable.symbol })
+  let varying = form.terms.filter(fn(part) { logic.mentions(formulas.arena, names, part.atom) })
+  if varying.length() != 1 {
+    return None
+  }
+  let position = match formulas.read(varying[0].atom) {
+    Symbol(symbol) => names.index_of(symbol)?
+    _ => return None
+  }
+  let rest = form.terms.filter(fn(part) { part.atom != varying[0].atom })
+  let offset = logic.combine_linear(mut formulas.arena, logic.LinearForm(terms: own rest, constant: copy form.constant))
+  Some(Pattern.Shifted(position, scale: copy varying[0].coefficient, offset))
+}
+
 internal fn compile_pattern(
-  arena: logic.Arena,
+  formulas: mut formula.Formulas,
   variables: List[logic.BoundVariable],
   term: logic.Term,
 ) -> Pattern
   uses Panic, RunForever
 {
-  if arena.read_term(term) is Symbol(symbol)
+  if formulas.read(term) is Symbol(symbol)
     && variables.find_index(fn(variable) { variable.symbol == symbol }) is Some(position)
   {
     return Pattern.Variable(position)
   }
-  let operands = logic.list_operands(arena, term).map(fn(operand) { compile_pattern(arena, variables, operand) })
+  if is_arithmetic(formulas.arena, term)
+    && formulas.arena.has_quantifier(term) == false
+    && compile_shift(mut formulas, variables, term) is Some(shifted)
+  {
+    return own shifted
+  }
+  var operands: List[Pattern] = []
+  for operand in logic.list_operands(formulas.arena, term) {
+    mut operands.push(compile_pattern(mut formulas, variables, operand))
+  }
   if operands.all(fn(operand) { operand is Ground(_) }) {
     return Pattern.Ground(term)
   }
@@ -34,6 +74,7 @@ internal fn list_ground_terms(pattern: Pattern, terms: mut List[logic.Term])
 {
   match pattern {
     Variable(_) => {}
+    Shifted(offset, ..) => mut terms.push(offset)
     Ground(term) => mut terms.push(term)
     Compound(operands, ..) => for operand in operands { list_ground_terms(operand, mut terms) }
   }
@@ -71,8 +112,61 @@ fn bind(
   }
 }
 
+fn invert_shift(
+  formulas: mut formula.Formulas,
+  scale: math.BigInteger,
+  offset: logic.Term,
+  term: logic.Term,
+) -> Option[logic.Term]
+  uses Panic
+{
+  let form = formulas.linear_difference(term, offset)
+  if !form.constant.remainder(scale).is_zero()
+    || !form.terms.all(fn(part) { part.coefficient.remainder(scale).is_zero() })
+  {
+    return None
+  }
+  let terms = form.terms.map(fn(part) {
+    logic.LinearTerm(atom: part.atom, coefficient: part.coefficient.divide(scale))
+  })
+  Some(logic.combine_linear(
+    mut formulas.arena,
+    logic.LinearForm(own terms, constant: form.constant.divide(scale)),
+  ))
+}
+
+fn match_shift(
+  formulas: mut formula.Formulas,
+  classes: congruence.Congruence,
+  pattern: Pattern.Shifted,
+  term: logic.Term,
+  substitution: Substitution,
+) -> List[Substitution]
+  uses Panic
+{
+  var sources = [term]
+  if classes.literal(term) is Some(literal) && literal != term {
+    mut sources.push(literal)
+  }
+  for source in sources {
+    let Some(value) = invert_shift(mut formulas, pattern.scale, pattern.offset, source) else { continue }
+    match substitution[pattern.position] {
+      Some(bound) => {
+        let gap = formulas.linear_difference(bound, value)
+        if classes.are_equal(bound, value) || (gap.terms.is_empty() && gap.constant.is_zero()) {
+          return [copy substitution]
+        }
+      }
+      None => if bind(classes, substitution, pattern.position, value) is Some(extended) {
+        return [copy extended]
+      }
+    }
+  }
+  []
+}
+
 fn match_operands(
-  arena: logic.Arena,
+  formulas: mut formula.Formulas,
   classes: congruence.Congruence,
   patterns: List[Pattern],
   term: logic.Term,
@@ -81,10 +175,10 @@ fn match_operands(
   uses Panic, RunForever
 {
   var partial: List[Substitution] = [copy substitution]
-  for pattern, operand in patterns.zip(logic.list_operands(arena, term)) {
+  for pattern, operand in patterns.zip(logic.list_operands(formulas.arena, term)) {
     var extended: List[Substitution] = []
     for candidate in partial {
-      mut extended.append(match_pattern(arena, classes, pattern, operand, candidate))
+      mut extended.append(match_pattern(mut formulas, classes, pattern, operand, candidate))
     }
     if extended.is_empty() {
       return []
@@ -95,7 +189,7 @@ fn match_operands(
 }
 
 fn match_pattern(
-  arena: logic.Arena,
+  formulas: mut formula.Formulas,
   classes: congruence.Congruence,
   pattern: Pattern,
   term: logic.Term,
@@ -108,12 +202,13 @@ fn match_pattern(
       Some(extended) => [own extended]
       None => []
     }
+    Shifted as shifted => match_shift(mut formulas, classes, shifted, term, substitution)
     Ground(term: expected) => if classes.are_equal(expected, term) { [copy substitution] } else { [] }
     Compound(term: head, operands) => {
       var matches: List[Substitution] = []
       for member in classes.members(term) {
-        if has_same_head(arena, head, member) && classes.is_congruence_root(member) {
-          mut matches.append(match_operands(arena, classes, operands, member, substitution))
+        if has_same_head(formulas.arena, head, member) && classes.is_congruence_root(member) {
+          mut matches.append(match_operands(mut formulas, classes, operands, member, substitution))
         }
       }
       matches
@@ -151,7 +246,7 @@ internal fn Applications.count_candidates(self, arena: logic.Arena, trigger: Tri
 
 internal fn Applications.match_trigger(
   self,
-  arena: logic.Arena,
+  formulas: mut formula.Formulas,
   classes: congruence.Congruence,
   trigger: Trigger,
   variable_count: UInt64,
@@ -163,14 +258,64 @@ internal fn Applications.match_trigger(
   for pattern in trigger {
     let Compound(operands, ..) = pattern else { continue }
     var extended: List[Substitution] = []
-    for term in self.list_candidates(arena, pattern) {
+    let candidates = copy self.list_candidates(formulas.arena, pattern)
+    for term in candidates {
       if classes.contains(term) && classes.is_congruence_root(term) {
         for substitution in partial {
-          mut extended.append(match_operands(arena, classes, operands, term, substitution))
+          mut extended.append(match_operands(mut formulas, classes, operands, term, substitution))
         }
       }
     }
     partial = own extended
   }
   partial
+}
+
+fn is_usable(arena: logic.Arena, functions: Set[logic.Symbol], names: List[logic.Symbol], term: logic.Term) -> Bool
+  uses Panic, RunForever
+{
+  match arena.read_term(term) {
+    Symbol(_) | Integer(_) | Boolean(_) | Bits(..) => true
+    Apply(symbol, arguments) =>
+      logic.is_triggering_symbol(arena, functions, symbol)
+        && arguments.all(fn(argument) { is_usable(arena, functions, names, argument) })
+    _ => !logic.mentions(arena, names, term) || is_arithmetic(arena, term)
+  }
+}
+
+fn list_mentioned(arena: logic.Arena, names: List[logic.Symbol], term: logic.Term) -> List[logic.Symbol]
+  uses Panic
+{
+  names.filter(fn(name) { logic.mentions(arena, [name], term) })
+}
+
+internal fn infer_shifted_triggers(
+  arena: logic.Arena,
+  functions: Set[logic.Symbol],
+  variables: List[logic.BoundVariable],
+  body: logic.Term,
+) -> List[List[logic.Term]]
+  uses Panic, RunForever
+{
+  let names = variables.map(fn(variable) { variable.symbol })
+  var applications: List[logic.Term] = []
+  var seen: Set[logic.Term] = []
+  logic.collect_applications(arena, body, mut applications, mut seen)
+  let candidates = applications.filter(fn(term) {
+    !list_mentioned(arena, names, term).is_empty() && is_usable(arena, functions, names, term)
+  })
+  let covering = candidates.filter(fn(term) { list_mentioned(arena, names, term) == names })
+  if !covering.is_empty() {
+    return covering.map(fn(term) { [term] })
+  }
+  var group: List[logic.Term] = []
+  var covered: List[logic.Symbol] = []
+  for candidate in candidates {
+    let mentioned = list_mentioned(arena, names, candidate)
+    if mentioned.any(fn(name) { !covered.contains(name) }) {
+      mut covered.append_items(mentioned)
+      mut group.push(candidate)
+    }
+  }
+  if names.all(fn(name) { covered.contains(name) }) { [own group] } else { [] }
 }

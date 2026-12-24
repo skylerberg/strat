@@ -50,6 +50,7 @@ let refinement_work: UInt64 = 500
 let refinements_per_generation: UInt64 = 4
 let maximum_tightenings: UInt64 = 2
 let maximum_expansions: UInt64 = 8
+let cut_row_work: UInt64 = 5
 let maximum_cuts: UInt64 = 4
 let variable_work: UInt64 = 5
 let maximum_cut_bits: UInt64 = 80
@@ -828,15 +829,64 @@ fn Search.skolemize(mut self, term: logic.Term, literal: satisfiability.Literal)
   mut self.imply_formula([literal.negate()], witness, is_positive: !is_universal)
 }
 
+type Matrix(variables: List[logic.BoundVariable], triggers: List[logic.Term], body: logic.Term)
+
+fn Search.flatten_matrix(mut self, matrix: own Matrix) -> Matrix
+  uses Panic, RunForever
+{
+  let conclusion = logic.extract_conclusion(self.formulas.arena, matrix.body)
+  let Forall(variables, triggers, body: inner, ..) = copy self.formulas.read(conclusion) else { return own matrix }
+  let is_rebound = variables.any(fn(variable) {
+    matrix.variables.any(fn(outer) { outer.symbol == variable.symbol })
+      || logic.mentions(self.formulas.arena, [variable.symbol], matrix.body)
+  })
+  if is_rebound {
+    return own matrix
+  }
+  var premises: List[logic.Term] = []
+  var current = matrix.body
+  while current != conclusion && copy self.formulas.read(current) is Binary(operator: Implies, left, right) {
+    mut premises.push(left)
+    current = right
+  }
+  var body = inner
+  for premise in premises.reversed() {
+    body = mut self.formulas.binary(logic.BinaryOperator.Implies, premise, body)
+  }
+  var combined = copy matrix.variables
+  mut combined.append_items(variables)
+  mut self.flatten_matrix(Matrix(variables: own combined, own triggers, body))
+}
+
+fn Search.choose_groups(mut self, matrix: Matrix) -> List[List[logic.Term]]
+  uses Panic, RunForever
+{
+  let arena = self.formulas.arena
+  let chosen = logic.choose_triggers(arena, self.functions, matrix.variables, matrix.triggers, matrix.body)
+  if !chosen.is_empty() {
+    return chosen
+  }
+  matching.infer_shifted_triggers(arena, self.functions, matrix.variables, matrix.body)
+}
+
 fn Search.create_quantifier(mut self, term: logic.Term, literal: satisfiability.Literal) -> Quantifier
   uses Panic, RunForever
 {
-  let (variables, stated, body) = match copy self.formulas.read(term) {
-    Forall(variables, triggers, body, ..) => (own variables, own triggers, body)
-    Exists(variables, body) => (own variables, [], logic.not(mut self.formulas.arena, body))
+  let stated = match copy self.formulas.read(term) {
+    Forall(variables, triggers, body, ..) => Matrix(own variables, own triggers, body)
+    Exists(variables, body) =>
+      Matrix(own variables, triggers: [], body: logic.not(mut self.formulas.arena, body))
     _ => Panic.crash("NativeSolver: term ${term.index} is no quantifier")
   }
-  var groups = logic.choose_triggers(self.formulas.arena, self.functions, variables, stated, body)
+  var matrix = copy stated
+  var groups = mut self.choose_groups(matrix)
+  if groups.is_empty() {
+    matrix = mut self.flatten_matrix(own matrix)
+    groups = mut self.choose_groups(matrix)
+  }
+  let variables = matrix.variables
+  let body = matrix.body
+  let has_stated_triggers = !matrix.triggers.is_empty()
   let delay: UInt64 = if logic.triggers_have_growing_matching_loop(self.formulas.arena, variables, body, groups) {
     2
   } else if logic.is_implication_with_exists(self.formulas.arena, body) {
@@ -844,15 +894,19 @@ fn Search.create_quantifier(mut self, term: logic.Term, literal: satisfiability.
   } else {
     0
   }
-  if stated.is_empty() {
+  if !has_stated_triggers {
     let limited = logic.list_limited_triggers(mut self.formulas.arena, self.functions, variables, groups)
     mut groups.append(own limited)
   }
   var triggers: List[matching.Trigger] = List.with_capacity(groups.length())
   for group in groups {
-    mut triggers.push(group.map(fn(pattern) { matching.compile_pattern(self.formulas.arena, variables, pattern) }))
+    var trigger: List[matching.Pattern] = List.with_capacity(group.length())
+    for pattern in group {
+      mut trigger.push(matching.compile_pattern(mut self.formulas, variables, pattern))
+    }
+    mut triggers.push(own trigger)
   }
-  Quantifier(literal, own variables, body, own triggers, delay)
+  Quantifier(literal, variables: copy variables, body, own triggers, delay)
 }
 
 fn Search.activate(mut self, term: logic.Term, literal: satisfiability.Literal)
@@ -1089,7 +1143,7 @@ fn Search.list_new_instances(mut self, term: logic.Term, generation_limit: UInt6
       break
     }
     self.work += self.applications.count_candidates(self.formulas.arena, trigger)
-    for substitution in self.applications.match_trigger(self.formulas.arena, self.classes, trigger, variable_count) {
+    for substitution in self.applications.match_trigger(mut self.formulas, self.classes, trigger, variable_count) {
       self.work += variable_count
       let values: List[logic.Term] = substitution.filter_map(fn(value) { copy value })
       if values.length() != variable_count {
@@ -1217,7 +1271,8 @@ fn Search.state_cut(mut self, cut: simplex.Cut) -> Bool
     let shared = scale.greatest_common_divisor(denominator)
     scale = scale.multiply(denominator.divide(shared))
   }
-  if scale.bit_length() > maximum_cut_bits {
+  let is_large = cut.terms.any(fn(part) { part.coefficient.numerator().bit_length() > maximum_cut_bits })
+  if is_large || scale.bit_length() > maximum_cut_bits {
     return false
   }
   let factor = rational.Rational.from_integer(scale)
@@ -1238,6 +1293,7 @@ fn Search.cut_fractions(mut self) -> Bool
   uses Panic, RunForever
 {
   var has_cut = false
+  self.work += self.arithmetic.rows.length() * cut_row_work
   for cut in self.arithmetic.list_cuts(maximum_cuts) {
     if mut self.state_cut(cut) {
       self.work += refinement_work
@@ -1319,6 +1375,42 @@ fn Search.list_true_equations(self) -> List[products.Equation]
   equations
 }
 
+fn Search.substitute_literals(mut self, equation: products.Equation) -> Option[products.Equation]
+  uses Panic
+{
+  let form = self.formulas.linear_difference(equation.left, equation.right)
+  var premise = equation.term
+  var reduced = logic.LinearForm(terms: [], constant: copy form.constant)
+  for part in form.terms {
+    let literal = self.classes.literal(part.atom)
+    if literal is Some(known) && self.formulas.read(known) is Integer(value) {
+      reduced.constant = reduced.constant.add(part.coefficient.multiply(value))
+      let is_known = mut self.formulas.equal(part.atom, known)
+      premise = mut self.formulas.binary(logic.BinaryOperator.And, premise, is_known)
+    } else {
+      mut reduced.terms.push(copy part)
+    }
+  }
+  if premise == equation.term {
+    return None
+  }
+  let rest = logic.combine_linear(mut self.formulas.arena, own reduced)
+  Some(products.Equation(term: premise, left: rest, right: logic.zero_term()))
+}
+
+fn Search.list_known_equations(mut self) -> List[products.Equation]
+  uses Panic
+{
+  let stated = self.list_true_equations()
+  var equations = copy stated
+  for equation in stated {
+    if mut self.substitute_literals(equation) is Some(reduced) {
+      mut equations.push(copy reduced)
+    }
+  }
+  equations
+}
+
 fn Search.read_product(self, term: logic.Term) -> Option[products.Product]
   uses Panic
 {
@@ -1373,6 +1465,22 @@ fn Search.tighten_factors(mut self, product: products.Product) -> Bool
   false
 }
 
+fn Search.list_class_sums(mut self, product: products.Product) -> List[products.Equation]
+  uses Panic
+{
+  var equations: List[products.Equation] = []
+  for factor in [product.left.term, product.right.term] {
+    let sums = self.classes.members(factor).filter(fn(member) {
+      member != factor && self.formulas.read(member) is Binary(operator: Add | Subtract | Multiply, ..)
+    })
+    for sum in sums {
+      let equation = logic.equal(mut self.formulas.arena, factor, sum)
+      mut equations.push(products.Equation(term: equation, left: factor, right: sum))
+    }
+  }
+  equations
+}
+
 fn first_terms(terms: List[logic.Term], limit: UInt64) -> List[logic.Term]
   uses Panic
 {
@@ -1382,7 +1490,7 @@ fn first_terms(terms: List[logic.Term], limit: UInt64) -> List[logic.Term]
 fn Search.refine_products(mut self) -> Bool
   uses Panic, RunForever
 {
-  let equations = self.list_true_equations()
+  let equations = mut self.list_known_equations()
   let valued = self.products.filter_map(fn(term) { self.read_product(term) })
   var known: Set[logic.Term] = []
   for term in self.products { mut known.insert(term) }
@@ -1391,7 +1499,9 @@ fn Search.refine_products(mut self) -> Bool
     if product.is_consistent() {
       continue
     }
-    let expansions = products.expand_equations(mut self.formulas, product, equations, known)
+    var applicable = copy equations
+    mut applicable.append(mut self.list_class_sums(product))
+    let expansions = products.expand_equations(mut self.formulas, product, applicable, known)
     if mut self.refine(expansions.closed) {
       has_refined = true
       continue
