@@ -1,130 +1,168 @@
+use backend.emission.block_hotness
+use backend.emission.body_uses
 use backend.emission.function_bodies
+use backend.emission.hot_sides
+use backend.emission.origins
 use backend.emission.prices
 use backend.emission.splicing
 use backend.emission.stripping
+use backend.generation.price
+use backend.generation.savings
 use backend.ssa
 use backend.symbol
 use standard.numbers.integers
-use standard.ordering
 
-let inline_callee_cost_limit: UInt64 = 72
-let inline_callee_block_limit: UInt64 = 20
-let inline_leaf_cost_limit: UInt64 = 128
-let inline_leaf_block_limit: UInt64 = 24
-let inline_single_caller_cost_limit: UInt64 = 768
-let inline_single_caller_block_limit: UInt64 = 128
-let inline_constant_argument_bonus: UInt64 = 24
-let inline_constant_bonus_limit: UInt64 = 48
-let inline_slot_argument_bonus: UInt64 = 32
-let inline_slot_bonus_limit: UInt64 = 64
-let inline_loop_bonus: UInt64 = 32
-let inline_call_site_bonus_limit: UInt64 = inline_constant_bonus_limit + inline_slot_bonus_limit + inline_loop_bonus
-let inline_call_site_block_limit: UInt64 = 32
-let inline_caller_growth_limit: UInt64 = 768
-let inline_loop_growth_limit: UInt64 = 1024
-let inline_single_caller_growth_limit: UInt64 = 2048
-let inline_frame_growth_limit: UInt64 = 4096
-let inline_recursive_frame_growth_limit: UInt64 = 256
+let frame_growth_limit: UInt64 = 4096
+let recursive_frame_growth_limit: UInt64 = 256
 
-public type Candidate(
-  body: function_bodies.Body,
-  cost: UInt64,
-  blocks: UInt64,
-  frame_bytes: UInt64,
-  is_leaf: Bool,
-  is_single_caller: Bool,
-)
+public type Form(body: function_bodies.Body, size: UInt64, savings: List[savings.ParameterSavings])
 
-fn call_site_bonus(site: splicing.CallSite) -> UInt64
-  ensures result <= inline_call_site_bonus_limit
-  cost time O(1)
-  cost allocations == 0
-{
-  let constant_bonus = ordering.min(site.constant_arguments, 2) * inline_constant_argument_bonus
-  let slot_bonus = ordering.min(site.slot_address_arguments, 2) * inline_slot_argument_bonus
-  let hotness_bonus = if site.hotness is Loop { inline_loop_bonus } else { 0 }
-  constant_bonus + slot_bonus + hotness_bonus
+public type Candidate(whole: Option[Form], hot_side: Option[Form], frame_bytes: UInt64, demand: price.Demand)
+
+internal fn Candidate.has_only_call(self) -> Bool {
+  self.demand.has_only_call()
 }
 
-fn accepts_inline_cost(
-  cost: UInt64,
-  blocks: UInt64,
-  is_leaf: Bool,
-  is_single_caller: Bool,
-  bonus: UInt64,
-) -> Bool
-  requires bonus <= inline_call_site_bonus_limit
-  cost time O(1)
-  cost allocations == 0
+internal fn Candidate.follow_wrapper(self, wrapper: price.Demand) -> Candidate {
+  let demand = if wrapper.has_only_call() {
+    self.demand
+  } else {
+    price.Demand(call_count: wrapper.call_count, is_retained: true)
+  }
+  Candidate(whole: copy self.whole, hot_side: copy self.hot_side, frame_bytes: self.frame_bytes, demand)
+}
+
+fn Form.create(
+  body: own function_bodies.Body, read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> Option[Form]
+  uses Panic, RunForever
 {
-  let general_blocks = if bonus > 0 { inline_call_site_block_limit } else { inline_callee_block_limit }
-  if cost <= inline_callee_cost_limit + bonus && blocks <= general_blocks {
-    return true
-  }
-  let leaf_blocks = if bonus > 0 { inline_call_site_block_limit } else { inline_leaf_block_limit }
-  if is_leaf && cost <= inline_leaf_cost_limit + bonus && blocks <= leaf_blocks {
-    return true
-  }
-  is_single_caller
-    && cost <= inline_single_caller_cost_limit + bonus
-    && blocks <= inline_single_caller_block_limit
+  let size = body.inline_cost()?
+  let measured = savings.measure_savings(body_uses.describe(body, origins.trace(body, read_static)))?
+  Some(Form(own body, size, savings: own measured))
+}
+
+fn Form.surplus(
+  self, hotness: block_hotness.Hotness, saving: price.Saving, copy_number: UInt64, doublings: UInt64, moves_body: Bool,
+) -> Option[UInt64] {
+  let call_overhead = price.count_call_overhead(self.body.function().signature)?
+  let saved = saving.join(price.Saving(once: call_overhead, looping: 0, size: call_overhead))?
+  let growth = if moves_body || self.size <= saved.size { 0 } else { self.size - saved.size }
+  if hotness is Cold { return None }
+  price.measure_surplus(gain: saved.repeat_at(hotness)?.gain()?, copy_number, doublings, growth)
+}
+
+fn Form.can_pay(self, demand: price.Demand, moves_body: Bool) -> Bool {
+  savings.bound_savings(self.savings) is Some(bound)
+    && self.surplus(block_hotness.Hotness.Loop, bound, copy_number: 1, demand.doublings(), moves_body) is Some(_)
 }
 
 internal fn make_candidate(
-  function: symbol.Symbol,
-  draft: ssa.Draft,
-  is_single_caller: Bool,
+  function: symbol.Symbol, draft: ssa.Draft, demand: price.Demand,
+  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
 ) -> Option[Candidate]
-  uses Panic
+  uses Panic, RunForever
 {
   let frame_reader = symbol.Symbol.Machine(symbol.MachineRoutine.ReadFramePointer)
+  if draft.header.function.signature.convention() is Cold { return None }
   if prices.draft_calls_symbol(draft, function) || prices.draft_calls_symbol(draft, frame_reader) { return None }
-  let draft_cost = prices.draft_inline_cost(draft)?
   let frame_bytes = prices.draft_frame_bytes(draft)?
-  let draft_is_leaf = !prices.draft_has_calls(draft)
-  let blocks_of_draft = draft.blocks.length()
-  let bonus = inline_call_site_bonus_limit
-  if !accepts_inline_cost(draft_cost, blocks_of_draft, draft_is_leaf, is_single_caller, bonus) { return None }
   let body = stripping.strip_memory_ssa(draft).expect("a checked function has a place for each of its accesses")
-  if body.calls_symbol(function) { return None }
-  let cost = body.inline_cost()?
-  let blocks = body.block_count()
-  let is_leaf = !body.has_calls()
-  if !accepts_inline_cost(cost, blocks, is_leaf, is_single_caller, bonus) { return None }
-  Some(Candidate(own body, cost, blocks, frame_bytes, is_leaf, is_single_caller))
+  let warm_part: Option[function_bodies.Body] = if demand.has_only_call() { None } else { hot_sides.keep(body) }
+  let entire = Form.create(own body, read_static)?
+  var hot_side: Option[Form] = None
+  if own warm_part is Some(remainder) {
+    let form = Form.create(own remainder, read_static)?
+    if form.size < entire.size && form.can_pay(demand, moves_body: false) { hot_side = Some(own form) }
+  }
+  let whole = if entire.can_pay(demand, moves_body: demand.has_only_call()) { Some(own entire) } else { None }
+  if whole is None && hot_side is None { return None }
+  Some(Candidate(own whole, own hot_side, frame_bytes, demand))
 }
 
+type Allowance(frame_bytes: UInt64, growth: UInt64)
+
+fn Allowance.spend(self, frame_bytes: UInt64, growth: UInt64) -> Option[Allowance] {
+  Some(Allowance(
+    frame_bytes: integers.checked_subtract(self.frame_bytes, frame_bytes)?,
+    growth: integers.checked_subtract(self.growth, growth)?,
+  ))
+}
+
+type Inlined(body: function_bodies.Body, remaining: Allowance)
+
 internal fn inline_calls(
-  body: own function_bodies.Body, candidates: Map[symbol.Symbol, Candidate], is_recursive: Bool,
+  body: own function_bodies.Body, candidates: Map[symbol.Symbol, Candidate], companions: Map[symbol.Symbol, Candidate],
+  is_recursive: Bool,
 ) -> function_bodies.Body {
   if candidates.is_empty() { return own body }
+  let Some(size) = body.inline_cost() else { return own body }
+  let allowance = Allowance(
+    frame_bytes: if is_recursive { recursive_frame_growth_limit } else { frame_growth_limit },
+    growth: price.limit_growth(size),
+  )
+  var offered: Map[symbol.Symbol, view Candidate] = Map.with_capacity(candidates.length())
+  for callee, candidate in candidates { mut offered.insert(callee, candidate) }
+  let (body: inlined, remaining) = own inline_candidates(own body, offered, allowance)
+  var arrived: Map[symbol.Symbol, view Candidate] = [:]
+  for callee in inlined.list_called() {
+    if companions.get(callee) is Some(companion) { mut arrived.insert(callee, companion) }
+  }
+  (own inline_candidates(own inlined, arrived, remaining)).body
+}
+
+type Copied(choice: splicing.CopyChoice, size: UInt64)
+
+fn Form.surplus_at(
+  self, site: splicing.CallSite, copy_number: UInt64, doublings: UInt64, moves_body: Bool,
+) -> Option[UInt64] {
+  let saving = savings.save_with(self.savings, site.arguments)?
+  self.surplus(site.hotness, saving, copy_number, doublings, moves_body)
+}
+
+fn Candidate.choose(self, site: splicing.CallSite, copy_number: UInt64, greatest_size: UInt64) -> Option[Copied] {
+  let doublings = self.demand.doublings()
+  let moves_body = self.has_only_call() && copy_number == 1
+  var best: Option[Copied] = None
+  var greatest: UInt64 = 0
+  if self.whole is Some(form) && form.size <= greatest_size
+    && form.surplus_at(site, copy_number, doublings, moves_body) is Some(surplus)
+  {
+    best = Some(Copied(choice: splicing.CopyChoice.CopyWhole, size: form.size))
+    greatest = surplus
+  }
+  if self.hot_side is Some(form) && form.size <= greatest_size
+    && form.surplus_at(site, copy_number, doublings, moves_body: false) is Some(surplus)
+    && surplus > greatest
+  {
+    best = Some(Copied(choice: splicing.CopyChoice.CopyHotSide, size: form.size))
+  }
+  best
+}
+
+fn inline_candidates(
+  body: own function_bodies.Body, candidates: Map[symbol.Symbol, view Candidate], allowance: Allowance,
+) -> Inlined {
+  if candidates.is_empty() { return Inlined(own body, remaining: allowance) }
   let caller = body.function().symbol
-  var bodies: Map[symbol.Symbol, view function_bodies.Body] = Map.with_capacity(candidates.length())
-  for callee, candidate in candidates { mut bodies.insert(callee, candidate.body) }
-  let frame_growth_limit = if is_recursive { inline_recursive_frame_growth_limit } else { inline_frame_growth_limit }
-  var added_cost: UInt64 = 0
-  var added_frame: UInt64 = 0
-  splicing.inline(own body, candidates: bodies, accepts: fn(callee, site) modifies added_cost, added_frame {
-    let called = callee.function().symbol
-    if site.hotness is Cold || called == caller { return false }
-    let Some(candidate) = candidates.get(called) else { return false }
-    let bonus = call_site_bonus(site)
-    if !accepts_inline_cost(candidate.cost, candidate.blocks, candidate.is_leaf, candidate.is_single_caller, bonus) {
-      return false
-    }
-    let Some(next) = integers.checked_add(added_cost, candidate.cost) else { return false }
-    let growth_limit = if candidate.is_single_caller {
-      inline_single_caller_growth_limit
-    } else if site.hotness is Loop {
-      inline_loop_growth_limit
-    } else {
-      inline_caller_growth_limit
-    }
-    if next > growth_limit { return false }
-    let Some(grown_frame) = integers.checked_add(added_frame, candidate.frame_bytes) else { return false }
-    if grown_frame > frame_growth_limit { return false }
-    added_cost = next
-    added_frame = grown_frame
-    true
+  var whole: Map[symbol.Symbol, view function_bodies.Body] = Map.with_capacity(candidates.length())
+  var warm_parts: Map[symbol.Symbol, view function_bodies.Body] = [:]
+  for callee, candidate in candidates {
+    if candidate.whole is Some(form) { mut whole.insert(callee, form.body) }
+    if candidate.hot_side is Some(form) { mut warm_parts.insert(callee, form.body) }
+  }
+  var copies: Map[symbol.Symbol, UInt64] = [:]
+  var remaining = allowance
+  let inlined = splicing.inline(own body, whole, hot_sides: warm_parts, choose: fn(called, site) modifies copies, remaining {
+    let refused = splicing.CopyChoice.KeepCall
+    if called == caller { return refused }
+    let Some(candidate) = candidates.get(called) else { return refused }
+    let Some(copy_number) = integers.checked_add((copy copies.get(called)).unwrap_or(0), 1) else { return refused }
+    let Some((choice, size)) = candidate.choose(site, copy_number, greatest_size: remaining.growth) else { return refused }
+    let Some(reduced) = remaining.spend(candidate.frame_bytes, size) else { return refused }
+    mut copies.insert(called, copy_number)
+    remaining = reduced
+    choice
   })
+  Inlined(body: own inlined, remaining)
 }

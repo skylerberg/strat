@@ -1,0 +1,211 @@
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.ssa
+use backend.x86_64.demands
+use backend.x86_64.instructions
+use backend.x86_64.machine
+use backend.x86_64.value_definitions
+
+type WordCarry(
+  sum: ssa.ValueId,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  compared: ssa.ValueId,
+  extended: ssa.ValueId,
+)
+
+fn match_word_carry(definitions: value_definitions.Definitions, extended: ssa.ValueId) -> Option[WordCarry] {
+  if !(definitions.usage(extended) is Once) {
+    return None
+  }
+  let Some(Convert(conversion: ZeroExtend(source: Bits8, ..), value: carry)) = definitions.operation(extended) else {
+    return None
+  }
+  if !(definitions.usage(carry) is Once) {
+    return None
+  }
+  let Some(Compare(comparison: OfIntegers(comparison: Less(Unsigned), width), left: sum, right: addend)) =
+    definitions.operation(carry)
+  else {
+    return None
+  }
+  let Some(Binary(operator: OnIntegers(operator: Add, width: sum_width), left, right)) = definitions.operation(sum) else {
+    return None
+  }
+  let compared_addend = definitions.root(addend)
+  if value_definitions.is_narrow(width)
+    || sum_width != width
+    || (compared_addend != definitions.root(left) && compared_addend != definitions.root(right))
+  {
+    return None
+  }
+  Some(WordCarry(
+    sum: definitions.root(sum),
+    width,
+    left: definitions.root(left),
+    right: definitions.root(right),
+    compared: definitions.root(carry),
+    extended: definitions.root(extended),
+  ))
+}
+
+internal type Carry(value: ssa.ValueId, sum: ssa.ValueId, received: Option[ssa.ValueId], members: List[ssa.ValueId])
+
+fn match_carry_of_three(definitions: value_definitions.Definitions, value: ssa.ValueId) -> Option[Carry] {
+  if !(definitions.usage(value) is Once) {
+    return None
+  }
+  let Some(Binary(operator: OnIntegers(operator: Add, ..), left, right)) = definitions.operation(value) else {
+    return None
+  }
+  let first = match_word_carry(definitions, left)?
+  let second = match_word_carry(definitions, right)?
+  if first.width != second.width {
+    return None
+  }
+  let is_first_inner = first.sum == second.left || first.sum == second.right
+  let inner = if is_first_inner { first } else { second }
+  let outer = if is_first_inner { second } else { first }
+  let received = if outer.left == inner.sum {
+    outer.right
+  } else if outer.right == inner.sum {
+    outer.left
+  } else {
+    return None
+  }
+  Some(Carry(
+    value: definitions.root(value),
+    sum: outer.sum,
+    received: Some(received),
+    members: [definitions.root(value), first.extended, second.extended, first.compared, second.compared],
+  ))
+}
+
+fn match_carry(definitions: value_definitions.Definitions, value: ssa.ValueId) -> Option[Carry] {
+  match match_word_carry(definitions, value) {
+    Some(carry) => Some(
+      Carry(value: carry.extended, sum: carry.sum, received: None, members: [carry.extended, carry.compared]),
+    )
+    None => match_carry_of_three(definitions, value)
+  }
+}
+
+internal type CarryAddition(carry: Carry, width: scalar.Width, addend: ssa.ValueId, sum: ssa.ValueId)
+
+fn match_carry_additions(definitions: value_definitions.Definitions, sum: ssa.ValueId) -> List[CarryAddition] {
+  let Some(Computed(Binary(operator: OnIntegers(operator: Add, width), left, right))) =
+    definitions.values.get(sum.index)
+  else {
+    return []
+  }
+  if value_definitions.is_narrow(width) {
+    return []
+  }
+  [
+    match_carry(definitions, right).map(fn(carry) { CarryAddition(own carry, width, addend: definitions.root(left), sum) }),
+    match_carry(definitions, left).map(fn(carry) { CarryAddition(own carry, width, addend: definitions.root(right), sum) }),
+  ].filter_map(fn(matched) { copy matched })
+}
+
+type Addends(left: ssa.ValueId, right: Option[ssa.ValueId])
+
+fn split_sum(definitions: value_definitions.Definitions, value: ssa.ValueId) -> Addends {
+  match definitions.operation(value) {
+    Some(Binary(operator: OnIntegers(operator: Add, ..), left, right)) => {
+      let is_swapped = definitions.constant(left) is Some(_) && definitions.constant(right) is None
+      if is_swapped { Addends(left: right, right: Some(left)) } else { Addends(left, right: Some(right)) }
+    }
+    _ => Addends(left: value, right: None)
+  }
+}
+
+fn split_addend(definitions: value_definitions.Definitions, addition: CarryAddition, next: Option[view CarryAddition]) -> Addends {
+  let is_whole_carry_passed = next is Some(following) && following.carry.received is Some(_)
+  let is_folded = definitions.usage(addition.addend) is Once
+    && definitions.type(addition.addend) == Some(scalar.Scalar.Integer(addition.width))
+    && match_carry_additions(definitions, addition.addend).is_empty()
+  if is_whole_carry_passed || is_folded {
+    split_sum(definitions, addition.addend)
+  } else {
+    Addends(left: addition.addend, right: None)
+  }
+}
+
+type AddedWords(width: scalar.Width, left: machine.TiedRegisters, right: machine.Source[machine.Operand])
+
+fn use_addends(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  width: scalar.Width,
+  addends: Addends,
+  output: registers.VirtualRegister,
+) -> Option[AddedWords] {
+  let input = demands.use_value(definitions, mut uses, mut selected, addends.left)?
+  let right = match addends.right {
+    Some(value) => demands.use_immediate(definitions, mut uses, mut selected, width, value, is_foldable: fn(bytes) {
+      bytes >= width.bytes()
+    })?
+    None => machine.Source.Immediate(0)
+  }
+  Some(AddedWords(width, left: machine.TiedRegisters(input, output), own right))
+}
+
+internal type CarryChain(low_sum: ssa.ValueId, low_width: scalar.Width, additions: List[CarryAddition])
+
+internal fn CarryAddition.joined_values(self) -> List[ssa.ValueId] {
+  var joined = [self.sum]
+  mut joined.append_items(self.carry.members)
+  own joined
+}
+
+internal fn CarryChain.joined_values(self) -> List[ssa.ValueId] {
+  var joined = [self.low_sum]
+  for addition in self.additions { mut joined.append(addition.joined_values()) }
+  own joined
+}
+
+internal fn find_carry_additions(definitions: value_definitions.Definitions) -> Map[ssa.ValueId, List[CarryAddition]] {
+  var additions: Map[ssa.ValueId, List[CarryAddition]] = [:]
+  for index in 0..definitions.values.length() {
+    for addition in match_carry_additions(definitions, sum: ssa.ValueId(index)) {
+      mut additions.get_or_insert(addition.carry.sum, default: []).push(copy addition)
+    }
+  }
+  additions
+}
+
+fn define_sum(
+  definitions: value_definitions.Definitions, uses: mut demands.Uses, sum: ssa.ValueId,
+) -> Option[registers.VirtualRegister] {
+  if uses.points.get(sum) is Some(_) { mut uses.register_of(definitions, sum) } else { Some(demands.general_register(mut uses)) }
+}
+
+internal fn add_carry_chain(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  chain: CarryChain,
+  additions: List[CarryAddition],
+  defines_low_sum: Bool,
+) -> Option[Unit] {
+  let low_output = if defines_low_sum {
+    mut uses.register_of(definitions, chain.low_sum)?
+  } else {
+    demands.general_register(mut uses)
+  }
+  let low_addends = split_sum(definitions, chain.low_sum)
+  let low_words = use_addends(definitions, mut uses, mut selected, chain.low_width, low_addends, low_output)?
+  var high_words: List[AddedWords] = []
+  for index, addition in additions.enumerate() {
+    let addends = split_addend(definitions, addition, next: additions.get(index + 1))
+    let output = define_sum(definitions, mut uses, addition.sum)?
+    mut high_words.push(use_addends(definitions, mut uses, mut selected, addition.width, addends, output)?)
+  }
+  let (width, left, right) = own low_words
+  mut selected.add(instructions.add_and_carry(width, left, right))
+  for (width, left, right) in own high_words { mut selected.add(instructions.add_with_carry(width, left, right)) }
+  Some(Unit)
+}
