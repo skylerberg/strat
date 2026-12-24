@@ -1,0 +1,247 @@
+use backend.compilation_input
+use backend.scalar
+use backend.symbol
+use core
+use core.identity
+use core.types
+use specialization
+use standard.binary
+use standard_library.well_known
+use support.language
+use type_properties
+
+public opaque type TypeTable(
+  ids: Map[types.Type, compilation_input.TypeId],
+  declarations: compilation_input.TypeDeclarations,
+)
+
+public fn instance_symbol(instance: specialization.Instance) -> symbol.Symbol {
+  symbol.digest_symbol(binary.encode(instance))
+}
+
+public fn TypeTable.find(self, type: types.Type) -> Option[compilation_input.TypeId] {
+  copy self.ids.get(type)
+}
+
+public fn TypeTable.declarations(self) -> view compilation_input.TypeDeclarations
+  views self
+{
+  self.declarations
+}
+
+public fn TypeTable.describe(definitions: core.Program, roots: List[types.Type]) -> TypeTable
+  uses Panic, RunForever
+{
+  var draft = Draft(definitions, table: TypeTable(ids: [:], declarations: compilation_input.TypeDeclarations.empty()), unopened: [])
+  for root in roots {
+    let _ = mut draft.name(root)
+  }
+  while mut draft.unopened.try_pop() is Some(type) {
+    let _ = mut draft.open(type)
+  }
+  var table = own draft.table
+  mut table.declarations.propagate_shared()
+  own table
+}
+
+type Draft(definitions: view core.Program, table: TypeTable, unopened: List[types.Type])
+
+fn list_capabilities(uses: types.CapabilitySet) -> List[identity.DefinitionId.Capability]
+  uses Panic
+{
+  var capabilities: List[identity.DefinitionId.Capability] = []
+  for member in uses.members {
+    match member.capability {
+      Builtin(RunForever | System) => {}
+      Builtin(builtin) => mut capabilities.push(identity.DefinitionId.Capability(identity.make_builtin_capability_key(builtin)))
+      Named(definition) => mut capabilities.push(definition)
+      Parameter(_) => Panic.crash("a concrete type names a capability parameter")
+    }
+  }
+  mut capabilities.sort_unique()
+  own capabilities
+}
+
+fn list_runtime_types(fields: List[core.Field]) -> List[types.Type] {
+  fields.map(fn(field) {
+    if field.is_proof { types.Type.Primitive(language.Primitive.Unit) } else { copy field.type }
+  })
+}
+
+fn find_resource_width(representation: types.ForeignRepresentation) -> scalar.Width
+  uses Panic
+{
+  match representation {
+    Pointer(_) | Integer(Int64 | UInt64) => scalar.Width.Bits64
+    Integer(Int32 | UInt32) => scalar.Width.Bits32
+    Integer(Int16 | UInt16) => scalar.Width.Bits16
+    Integer(Int8 | UInt8) => scalar.Width.Bits8
+    Integer(primitive) => Panic.crash("a foreign type is represented by ${primitive.show()}")
+  }
+}
+
+fn Draft.find_facts(self, definition: identity.DefinitionId.Type) -> Option[view types.TypeFacts]
+  views self
+{
+  Some(self.definitions.types.get(definition)?.facts)
+}
+
+fn Draft.erase(self, type: types.Type) -> types.Type
+  uses Panic, RunForever
+{
+  let find_shape = fn(id: identity.DefinitionId.Type) { type_properties.program_type_shape(self.definitions, id) }
+  if type_properties.refinement_base(find_shape, type) is Some(base) { return self.erase(base) }
+  match type {
+    Primitive(_) | Never => copy type
+    Named(applied) => types.Type.Named(self.erase_applied(applied))
+    Variants(applied, indices) => types.Type.Variants(applied: self.erase_applied(applied), indices: copy indices)
+    Array(element, length) => types.Type.Array(element: self.erase(element), length)
+    Storage(element) => types.Type.Storage(self.erase(element))
+    Shared(element) => types.Type.Shared(self.erase(element))
+    Tuple(elements) => types.Type.Tuple(elements.map(fn(element) { self.erase(element) }))
+    View(inner) => types.make_view(self.erase(inner))
+    Mut(inner) => types.Type.Mut(self.erase(inner))
+    Function(signature) => types.Type.Function((copy signature) with (
+      parameters: signature.parameters.filter(fn(parameter) { !parameter.is_proof }).map(fn(parameter) {
+        (copy parameter) with (type: self.erase(parameter.type))
+      }),
+      result: self.erase(signature.result),
+    ))
+    Integer | Parameter(_) => Panic.crash("a concrete type names a type without a value at run time")
+  }
+}
+
+fn Draft.erase_applied(self, applied: types.AppliedType) -> types.AppliedType
+  uses Panic, RunForever
+{
+  types.AppliedType(definition: applied.definition, arguments: applied.arguments.map(fn(argument) { self.erase(argument) }))
+}
+
+fn Draft.describe_facts(self, type: types.Type) -> compilation_input.TypeFacts
+  uses Panic
+{
+  let find_facts = fn(id: identity.DefinitionId.Type) { self.find_facts(id) }
+  let carriers = type_properties.carriers(find_facts, type)
+  compilation_input.TypeFacts(
+    is_plain: type_properties.is_plain(find_facts, type_properties.Bounds.none(), type),
+    holds_mut: type_properties.holds_mut(find_facts, type),
+    holds_function: carriers.any(fn(carrier) { carrier is Function(..) }),
+    holds_shared: false,
+    carries_borrow: !carriers.is_empty(),
+  )
+}
+
+fn Draft.name(mut self, type: types.Type) -> compilation_input.TypeId
+  uses Panic, RunForever
+{
+  if self.table.ids.get(type) is Some(id) { return id }
+  let erased = self.erase(specialization.canonicalize_type(self.definitions, type))
+  let id = match copy self.table.ids.get(erased) {
+    Some(id) => id
+    None => {
+      let named = mut self.table.declarations.name(symbol.digest_symbol(binary.encode(erased)), self.describe_facts(erased))
+      mut self.table.ids.insert(copy erased, named)
+      mut self.unopened.push(own erased)
+      named
+    }
+  }
+  mut self.table.ids.insert(copy type, id)
+  id
+}
+
+fn Draft.name_each(mut self, listed: List[types.Type]) -> List[compilation_input.TypeId]
+  uses Panic, RunForever
+{
+  var ids: List[compilation_input.TypeId] = List.with_capacity(listed.length())
+  for type in listed { mut ids.push(mut self.name(type)) }
+  own ids
+}
+
+fn Draft.open_each(mut self, listed: List[types.Type]) -> List[compilation_input.TypeId]
+  uses Panic, RunForever
+{
+  var ids: List[compilation_input.TypeId] = List.with_capacity(listed.length())
+  for type in listed { mut ids.push(mut self.open(type)) }
+  own ids
+}
+
+fn Draft.open(mut self, type: types.Type) -> compilation_input.TypeId
+  uses Panic, RunForever
+{
+  let id = mut self.name(type)
+  if self.table.declarations.find(id) is Some((form: Some(_), ..)) { return id }
+  let erased = self.erase(specialization.canonicalize_type(self.definitions, type))
+  let form = mut self.describe_form(erased)
+  if mut self.table.declarations.open(id, own form) is Err(_) {
+    Panic.crash("a type stores itself without a box")
+  }
+  if erased is Named(applied) && identity.is_well_known(well_known.Item.Map, applied.definition.key) {
+    let equality = specialization.Instance(
+      definition: identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.MapHasEqualEntries)),
+      arguments: applied.substitution(),
+    )
+    mut self.table.declarations.compare_with(id, instance_symbol(equality))
+  }
+  id
+}
+
+fn Draft.describe_form(mut self, type: types.Type) -> compilation_input.Form
+  uses Panic, RunForever
+{
+  match type {
+    Primitive(primitive) => compilation_input.Form.Primitive(primitive)
+    Never => compilation_input.Form.Never
+    Array(element, length) => compilation_input.Form.Array(element: mut self.open(element), count: length)
+    Storage(element) => compilation_input.Form.Buffer(mut self.name(element))
+    Shared(element) => compilation_input.Form.Shared(mut self.name(element))
+    View(inner) => {
+      let copies_header = type_properties.is_header(fn(id) { self.find_facts(id) }, inner)
+      let viewed = if copies_header { mut self.open(inner) } else { mut self.name(inner) }
+      compilation_input.Form.View(viewed, copies_header)
+    }
+    Mut(inner) => compilation_input.Form.Mutable(mut self.name(inner))
+    Tuple(elements) => compilation_input.Form.Record(mut self.open_each(elements))
+    Function(signature) => {
+      var parameters: List[compilation_input.Parameter] = List.with_capacity(signature.parameters.length())
+      for parameter in signature.parameters {
+        mut parameters.push(compilation_input.Parameter(mode: parameter.mode, type: mut self.name(parameter.type)))
+      }
+      compilation_input.Form.Function(compilation_input.FunctionType(
+        own parameters,
+        result: mut self.name(signature.result),
+        capabilities: list_capabilities(signature.effects.uses),
+      ))
+    }
+    Named(applied) | Variants(applied, ..) => mut self.describe_declared(applied)
+    Integer | Parameter(_) => Panic.crash("a concrete type names a type without a value at run time")
+  }
+}
+
+fn Draft.describe_declared(mut self, applied: types.AppliedType) -> compilation_input.Form
+  uses Panic, RunForever
+{
+  let definitions = self.definitions
+  let find_shape = fn(id: identity.DefinitionId.Type) { type_properties.program_type_shape(definitions, id) }
+  match definitions.types[applied.definition].shape {
+    Foreign(resource) => compilation_input.Form.Resource(width: find_resource_width(resource.representation))
+    Record(..) => {
+      let fields = type_properties.find_fields(find_shape, applied, variant: None).expect("a record without fields")
+      compilation_input.Form.Record(mut self.open_each(list_runtime_types(fields)))
+    }
+    Sum(_) => {
+      let variants = type_properties.find_variants(find_shape, applied).expect("a sum without variants")
+      var described: List[compilation_input.Variant] = List.with_capacity(variants.length())
+      for variant in variants {
+        let is_boxed = type_properties.allocates_storage(variant)
+        let stored = match variant.fields {
+          Some(fields) => list_runtime_types(fields)
+          None => []
+        }
+        let fields = if is_boxed { mut self.name_each(stored) } else { mut self.open_each(stored) }
+        mut described.push(compilation_input.Variant(own fields, is_boxed))
+      }
+      compilation_input.Form.Sum(own described)
+    }
+    Refinement(_) => Panic.crash("a refinement remains in an erased type")
+  }
+}
