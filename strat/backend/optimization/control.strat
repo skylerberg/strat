@@ -42,6 +42,8 @@ fn is_trivial_branch_argument(
     Some(Parameter(_) | Output(_)) => true
     Some(Computed(Constant(..) | SymbolAddress(..) | SlotAddress(..))) => true
     Some(Computed(Binary(operator, left, right))) => is_step(values, operator, left, right)
+    Some(Computed(Compare(..))) => true
+    Some(Computed(Select(yes, no, ..))) => is_constant(values, yes) && is_constant(values, no)
     Some(Computed(_)) => false
     None => true
   }
@@ -83,7 +85,7 @@ fn target_branches_on_selection(
   {
     let yes = yes_arguments[position]
     let no = no_arguments[position]
-    if yes != no && (!repeats_loop || is_constant(values, yes) || is_constant(values, no)) {
+    if yes != no && !(is_constant(values, yes) && is_constant(values, no)) && (!repeats_loop || is_constant(values, yes) || is_constant(values, no)) {
       mut selected.push(target_parameters[position])
     }
     position = position + 1
@@ -192,6 +194,94 @@ fn select_branch_edge(
     }
   }
   Some(ssa.Edge(target: yes.target, own arguments))
+}
+
+fn compute(values: mut List[ssa.Value], operation: own ssa.Operation) -> ssa.ValueId {
+  let computed = ssa.ValueId(values.length())
+  mut values.push(ssa.Value.Computed(own operation))
+  computed
+}
+
+fn test_case(values: mut List[ssa.Value], scrutinee: ssa.ValueId, width: scalar.Width, bits: UInt64) -> ssa.ValueId {
+  let tested = add_constant(mut values, scalar.Scalar.Integer(width), bits)
+  let comparison = meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Equal, width)
+  compute(mut values, ssa.Operation.Compare(comparison, left: scrutinee, right: tested))
+}
+
+fn select_switch_edge(
+  values: mut List[ssa.Value], scrutinee: ssa.ValueId, cases: List[ssa.SwitchCase], otherwise: ssa.Edge,
+) -> Option[ssa.Edge] {
+  let Integer(width) = ssa.find_scalar_type(values, scrutinee)? else { return None }
+  var differing: UInt64 = 0
+  for case in cases {
+    if case.edge.target != otherwise.target || case.edge.arguments.length() != otherwise.arguments.length() { return None }
+    for argument, fallback in case.edge.arguments.zip(otherwise.arguments) {
+      if argument != fallback {
+        if differing >= max_branch_selects || !is_constant(values, argument) || !is_constant(values, fallback) { return None }
+        differing += 1
+      }
+    }
+  }
+  var arguments = copy otherwise.arguments
+  for distance in 0..cases.length() {
+    let case = cases[cases.length() - 1 - distance]
+    var is_case: Option[ssa.ValueId] = None
+    for position, argument in case.edge.arguments.enumerate() {
+      if position < arguments.length() && argument != arguments[position] {
+        let type = ssa.find_scalar_type(values, argument)?
+        let condition = match is_case {
+          Some(tested) => tested
+          None => test_case(mut values, scrutinee, width, bits: case.value)
+        }
+        is_case = Some(condition)
+        arguments[position] = compute(mut values, ssa.Operation.Select(type, condition, yes: argument, no: arguments[position]))
+      }
+    }
+  }
+  Some(ssa.Edge(target: otherwise.target, own arguments))
+}
+
+let max_selected_constant_depth: UInt64 = 3
+
+fn collect_selected_constants(
+  values: List[ssa.Value], value: ssa.ValueId, depth: UInt64, constants: mut List[UInt64],
+) -> Bool
+  decreases depth
+{
+  match values.get(value.index) {
+    Some(Computed(Constant(bits, ..))) => {
+      mut constants.push(bits)
+      true
+    }
+    Some(Computed(Select(yes, no, ..))) if depth > 0 =>
+      collect_selected_constants(values, yes, depth - 1, mut constants)
+        && collect_selected_constants(values, no, depth - 1, mut constants)
+    _ => false
+  }
+}
+
+fn branch_on_cases(values: mut List[ssa.Value], terminator: own ssa.Terminator) -> ssa.Terminator {
+  let Switch(value: scrutinee, cases, otherwise) = terminator else { return own terminator }
+  let Some(first) = cases.first() else { return ssa.Terminator.Jump(copy otherwise) }
+  if select_switch_edge(mut values, scrutinee, cases, otherwise) is Some(edge) { return ssa.Terminator.Jump(own edge) }
+  if cases.any(fn(case) { case.edge != first.edge }) { return own terminator }
+  var constants: List[UInt64] = []
+  if !collect_selected_constants(values, scrutinee, depth: max_selected_constant_depth, mut constants) { return own terminator }
+  let Some(Integer(width)) = ssa.find_scalar_type(values, scrutinee) else { return own terminator }
+  var condition: Option[ssa.ValueId] = None
+  for case in cases {
+    if !constants.contains(case.value) { continue }
+    let is_case = test_case(mut values, scrutinee, width, bits: case.value)
+    let either = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Or, width: scalar.Width.Bits8)
+    condition = Some(match condition {
+      Some(earlier) => compute(mut values, ssa.Operation.Binary(operator: either, left: earlier, right: is_case))
+      None => is_case
+    })
+  }
+  match condition {
+    Some(is_selected) => ssa.Terminator.Branch(condition: is_selected, yes: copy first.edge, no: copy otherwise)
+    None => ssa.Terminator.Jump(copy otherwise)
+  }
 }
 
 fn simplify_switch(value: ssa.ValueId, cases: List[ssa.SwitchCase], otherwise: ssa.Edge) -> ssa.Terminator {
@@ -498,7 +588,9 @@ fn fold_terminator(values: mut List[ssa.Value], terminator: ssa.Terminator) -> s
           None => copy otherwise
         })
       }
-      simplify_switch(value, cases: cases.distinct_by_key(fn(case) { case.value }), otherwise)
+      branch_on_cases(
+        mut values, simplify_switch(value, cases: cases.distinct_by_key(fn(case) { case.value }), otherwise),
+      )
     }
     Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => copy terminator
   }
@@ -765,7 +857,7 @@ fn IncomingEdges.fold_terminator(
         None => copy otherwise
       })
       None => match mut self.restrict_switch(code.blocks, block, value, cases, otherwise) {
-        Some(restricted) => own restricted
+        Some(restricted) => branch_on_cases(mut values, own restricted)
         None => fold_terminator(mut values, terminator)
       }
     }
