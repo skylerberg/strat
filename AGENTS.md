@@ -1,3 +1,27 @@
+# Frontend rebuild
+
+The lead agent owns the Core form in `strat/core/` and
+`strat/CORE_SYNTAX.md`. Read `strat/CORE.md` and
+`strat/CORE_DECISIONS.md` before working on the frontend. The form is
+frozen. A contributor must obtain explicit approval from the lead
+before changing a variant, field, identity, invariant or meaning.
+This includes changing the syntax document. Do not work around the
+form with a parallel tree, an interface projection, a side table of
+missing semantics or a conversion layer.
+
+The lead should deny changes by default. A proposal needs a minimal
+Strat program or a consumer obligation that the approved form cannot
+represent, evidence from the relevant passes, and the smallest correction.
+Convenience, an old interface or a failing migration test is insufficient.
+Continue independent work while the lead reviews the evidence.
+
+One agent implements a vertical slice at a time. Independent reviewers
+audit correctness, simplification and regression coverage. Preserve
+name resolution, invalidation and the released compiler as the bootstrap.
+Replace consumers at their use sites. Do not restore the retired checker
+or use its output as an input. Test changes require a named language
+decision and the exact claim being retired or replaced.
+
 # Instructions for agents
 
 ## Writing

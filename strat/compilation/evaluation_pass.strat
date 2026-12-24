@@ -1,21 +1,20 @@
 use compilation
 use compilation.exhaustiveness
 use core.constant_value
-use core.core_walk
+use core.walk
 use core.identity
-use core.program
+use core
 use core.types
-use database
-use diagnostics.locations
+use diagnostics.front_diagnostics
 use evaluator
 use mir.mir
 use prover
 use specialization
 use standard.math
 use standard.numbers.integers
-use standard.sqlite
 use standard_library.well_known
 use support.diagnostic
+use support.language
 use type_properties
 use workspace
 
@@ -37,8 +36,8 @@ fn list_evaluated_definitions(evaluations: List[prover.Evaluation]) -> Set[ident
 }
 
 fn make_evaluated_field(
-  definitions: program.Program,
-  declared: types.Field,
+  definitions: core.Program,
+  declared: core.Field,
   field: types.FieldIndex,
   values: List[constant_value.FieldValue],
 ) -> Option[prover.EvaluatedField]
@@ -48,13 +47,13 @@ fn make_evaluated_field(
     return Some(prover.EvaluatedField(field, value: prover.EvaluatedValue.UnstatedValue))
   }
   let Some(evaluated) = values.find(fn(entry) { entry.field == field }) else {
-    Panic.crash("an evaluation gave no value for the field `${declared.field_name}`")
+    Panic.crash("an evaluation gave no value for the field `${declared.name}`")
   }
   Some(prover.EvaluatedField(field, value: make_evaluated_value(definitions, declared.type, evaluated.value)?))
 }
 
 fn make_constructed_value(
-  definitions: program.Program,
+  definitions: core.Program,
   value_type: types.Type,
   variant: Option[types.VariantIndex],
   values: List[constant_value.FieldValue],
@@ -63,18 +62,15 @@ fn make_constructed_value(
 {
   var fields: List[prover.EvaluatedField] = List.with_capacity(values.length())
   match value_type {
-    AnonymousTuple(elements) => for entry in values {
+    Tuple(elements) => for entry in values {
       let element = elements.get(entry.field.index).expect("an evaluation gave a tuple an unknown element")
       mut fields.push(
         prover.EvaluatedField(field: entry.field, value: make_evaluated_value(definitions, element, entry.value)?),
       )
     }
-    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
-      let Some(declared) = definitions.find_type(definition) else {
-        return Some(prover.EvaluatedValue.UnstatedValue)
-      }
-      let field_types = types.instantiate_fields(declared.shape, declared.generics, arguments, variant)
-      for index, field_type in own field_types.unwrap_or([]).enumerate() {
+    Named(applied) | Variants(applied, ..) => {
+      let field_types = type_properties.find_fields(fn(id) { type_properties.program_type_shape(definitions, id) }, applied, variant)?
+      for index, field_type in field_types.enumerate() {
         mut fields.push(make_evaluated_field(definitions, field_type, types.FieldIndex(index), values)?)
       }
     }
@@ -84,7 +80,7 @@ fn make_constructed_value(
 }
 
 fn make_evaluated_value(
-  definitions: program.Program,
+  definitions: core.Program,
   type_of_value: types.Type,
   value: constant_value.ConstantValue,
 ) -> Option[prover.EvaluatedValue]
@@ -106,21 +102,17 @@ fn make_evaluated_value(
   })
 }
 
-fn read_evaluated_type(definitions: program.Program, evaluation: prover.Evaluation) -> types.Type
+fn read_evaluated_type(definitions: core.Program, evaluation: prover.Evaluation) -> types.Type
   uses Panic
 {
   match evaluation {
-    ConstantValue(constant) => match definitions.find_constant(constant) {
-      Some(declared) => copy declared.type
-      _ => Panic.crash("an evaluated constant has no declared type")
-    }
-    Assertion(..) => types.bool_type()
+    ConstantValue(constant) => copy definitions.constants[constant].type
+    Assertion(..) => types.Type.Primitive(language.Primitive.Bool)
   }
 }
 
 internal fn make_evaluation_run(
-  definitions: program.Program,
-  file_table: locations.SourceMap,
+  definitions: core.Program,
   evaluation: prover.Evaluation,
   run: evaluator.Evaluation,
 ) -> Option[prover.EvaluationRun]
@@ -131,36 +123,27 @@ internal fn make_evaluation_run(
       let evaluated = make_evaluated_value(definitions, read_evaluated_type(definitions, evaluation), value)?
       Some(prover.EvaluationRun.Evaluated(value: own evaluated))
     }
-    Unfinished(stop) => {
-      let reason = evaluator.describe_stop(definitions, stop)
-      if stop is TodoReached(site: Some(site), ..) {
-        let owner = site.definition
-        if file_table.find_positions(owner) is Some(positions) && positions.find(site.node) is Some(span) {
-          let file = file_table.read_file_of(owner)
-          return Some(prover.EvaluationRun.Unfinished(reason: "${reason} at ${file.file_source.show_location(span.start)}"))
-        }
-      }
-      Some(prover.EvaluationRun.Unfinished(own reason))
-    }
+    Unfinished(stop) =>
+      Some(prover.EvaluationRun.Unfinished(reason: evaluator.describe_stop(definitions, stop)))
     Stopped(stop) =>
       Some(prover.EvaluationRun.Failed(reason: evaluator.describe_stop(definitions, stop)))
   }
 }
 
 internal fn list_owned_evaluations(
-  core_table: program.Program,
+  core_table: core.Program,
   definition_id: identity.DefinitionId,
 ) -> List[prover.Evaluation] {
   var evaluations: List[prover.Evaluation] = []
-  if core_table.find_definition(definition_id) is Some(definition) {
-    if definition is Constant(is_proof_only: false, ..) {
-      mut evaluations.push(prover.Evaluation.ConstantValue(constant: definition_id))
+  if core_table.find(definition_id) is Some(definition) {
+    if definition is Constant(phase: Runtime, header, ..) {
+      mut evaluations.push(prover.Evaluation.ConstantValue(constant: header.id))
     }
-    mut evaluations.append(
-      core_walk.list_evaluated_assert_origins(definition).map(fn(condition) {
-        prover.Evaluation.Assertion(definition: definition_id, condition: condition)
-      }),
-    )
+    walk.walk_definition(walk.Reach.Everything, fn(node) modifies evaluations {
+      if node is Statement((kind: Assert(Evaluated(condition)), ..)) {
+        mut evaluations.push(prover.Evaluation.Assertion(definition: definition_id, condition: condition.origin.node()))
+      }
+    }, definition)
   }
   evaluations
 }
@@ -170,51 +153,18 @@ internal type StoredEvaluation(evaluation: prover.Evaluation, value: constant_va
 internal type StoredEvaluations(entries: List[StoredEvaluation])
 
 internal fn evaluate_batch(
-  core_definitions: mut program.Program,
+  core_definitions: core.Program,
   mir_table: mut mir.MirTable,
-  store: mut database.Store,
-  session: workspace.DatabaseSession,
   evaluations: List[prover.Evaluation],
   results: mut compilation.Evaluations,
-  fresh: List[identity.DefinitionId],
   report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> Result[Map[identity.DefinitionId, Set[identity.DefinitionId]], sqlite.Error]
+) -> Map[identity.DefinitionId, Set[identity.DefinitionId]]
   uses Panic, RunForever, generic Granted
 {
-  var excluded: Set[identity.DefinitionId] = Set.with_capacity(fresh.length())
-  for definition in fresh {
-    mut excluded.insert(definition)
-  }
-  var owners: List[identity.DefinitionId] = []
-  for evaluation in evaluations {
-    let owner = locate_evaluation(evaluation)
-    if !results.outcomes.contains(evaluation) && mut excluded.insert_new(owner) {
-      mut owners.push(owner)
-    }
-  }
-  mut results.load(mut store, session, owners)?
   let pending = evaluations.filter(fn(item) { !results.outcomes.contains(item) })
-  if !pending.is_empty() {
-    let evaluation_roots = pending.map(locate_evaluation)
-    var seeds = copy evaluation_roots
-    for item in [well_known.Item.Option, well_known.Item.Ordering] {
-      mut seeds.push(identity.make_well_known_id(item))
-    }
-    workspace.load_root_definitions(mut store, session, seeds, mut core_definitions)?
-    var visited: Set[specialization.Instance] = Set.with_capacity(evaluation_roots.length())
-    var expanded_definitions: Set[identity.DefinitionId] = Set.with_capacity(evaluation_roots.length())
-    let dependencies = compilation.load_mir_closure(
-      mut core_definitions,
-      mut mir_table,
-      mut store,
-      session,
-      seeds: evaluation_roots.map(specialization.root),
-      seen_closure: mut visited,
-      mut expanded_definitions,
-      for_evaluation: true,
-    )?
-    mut results.load_constants(mut store, session, mir_table, dependencies, excluded)?
-  }
+  let roots = pending.map(fn(item) { specialization.root(locate_evaluation(item)) })
+  var visited: Set[specialization.Instance] = []
+  let _ = compilation.expand_instances(core_definitions, mut mir_table, roots, mut visited, known: [], for_evaluation: true)
   let total = pending.length()
   let stored = Some(evaluations.length() - total)
   if total == 0 {
@@ -222,18 +172,17 @@ internal fn evaluate_batch(
       report_progress(workspace.Progress.Step(activity: "running evaluations", completed: 0, total: 0, stored))
       report_progress(workspace.Progress.StageEnded)
     }
-    return Ok([:])
+    return [:]
   }
-  var mir_evaluator = evaluator.Evaluator.create(
-    core_definitions,
-    mir_table,
-    step_limit: evaluator.default_step_limit,
-  )
+  var values: Map[identity.DefinitionId.Constant, constant_value.ConstantValue] = [:]
   for evaluation, outcome in results.outcomes {
     if evaluation is ConstantValue(constant) && outcome is Evaluated(value) {
-      mut mir_evaluator.preload_constant(constant, copy value)
+      mut values.insert(constant, copy value)
     }
   }
+  var mir_evaluator = evaluator.Evaluator.create(
+    core_definitions, mir_table, step_limit: evaluator.default_step_limit, own values,
+  )
   var dependencies: Map[identity.DefinitionId, Set[identity.DefinitionId]] = [:]
   for index, evaluation in pending.enumerate() {
     report_progress(workspace.Progress.Step(activity: "running evaluations", completed: index, total: total, stored))
@@ -253,7 +202,7 @@ internal fn evaluate_batch(
   }
   report_progress(workspace.Progress.Step(activity: "running evaluations", completed: total, total: total, stored))
   report_progress(workspace.Progress.StageEnded)
-  Ok(own dependencies)
+  own dependencies
 }
 
 fn pattern_text(value: constant_value.ConstantValue) -> Option[String] {
@@ -271,51 +220,12 @@ fn pattern_text(value: constant_value.ConstantValue) -> Option[String] {
   }
 }
 
-fn unwrap_refinements(
-  core_definitions: program.Program,
-  value_type: types.Type,
-) -> Option[types.Type]
-  uses Panic
-{
-  var current = copy types.strip_view(value_type)
-  var seen: Set[identity.DefinitionId] = []
-  let limit = core_definitions.definitions.length()
-  for _ in 0..limit {
-    match current {
-      Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
-        if identity.is_well_known(well_known.Item.String, definition) {
-          return Some(own current)
-        }
-        let declared = core_definitions.read_type(definition)
-        if declared.shape is Refinement(base) {
-          if !mut seen.insert_new(definition) {
-            return None
-          }
-          current = copy types.strip_view(
-            types.substitute(types.make_type_substitution(declared.generics, arguments), base),
-          )
-          continue
-        }
-        return Some(own current)
-      }
-      _ => return Some(own current)
-    }
-  }
-  if current is Declared(definition, ..) | VariantUnion(definition, ..)
-    && !identity.is_well_known(well_known.Item.String, definition)
-    && core_definitions.read_type(definition).shape is Refinement(_)
-  {
-    return None
-  }
-  Some(own current)
-}
-
 internal fn pattern_space(
-  core_definitions: program.Program,
+  core_definitions: core.Program,
   value_type: types.Type,
   value: constant_value.ConstantValue,
 ) -> Option[exhaustiveness.PatternSpace]
-  uses Panic
+  uses Panic, RunForever
 {
   match value {
     Unit => Some(exhaustiveness.PatternSpace.Constructed(constructor: exhaustiveness.PatternConstructor.Record, arguments: []))
@@ -323,9 +233,10 @@ internal fn pattern_space(
     Character(code_point) => Some(exhaustiveness.integer_space(math.BigInteger.from_integer(code_point)))
     Bool(flag) => Some(exhaustiveness.PatternSpace.Constructed(constructor: exhaustiveness.PatternConstructor.Boolean(value: flag), arguments: []))
     Construct(variant, fields) => {
-      let unwrapped = unwrap_refinements(core_definitions, value_type)?
+      let find_type = fn(id: identity.DefinitionId.Type) { type_properties.program_type_shape(core_definitions, id) }
+      let unwrapped = type_properties.unwrap_to_non_refinement(find_type, types.strip_wrappers(value_type))
       match unwrapped {
-        AnonymousTuple(elements) => {
+        Tuple(elements) => {
           var values = List.filled(exhaustiveness.PatternSpace.Wild, count: elements.length())
           for entry in fields {
             if entry.field.index < values.length() {
@@ -334,12 +245,11 @@ internal fn pattern_space(
           }
           Some(exhaustiveness.PatternSpace.Constructed(constructor: exhaustiveness.PatternConstructor.Tuple, arguments: own values))
         }
-        Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
-          if identity.is_well_known(well_known.Item.String, definition) {
+        Named(applied) | Variants(applied, ..) => {
+          if identity.is_well_known(well_known.Item.String, applied.definition.stable_key()) {
             return Some(exhaustiveness.PatternSpace.Constructed(constructor: exhaustiveness.PatternConstructor.Text(text: pattern_text(value)?), arguments: []))
           }
-          let declared = core_definitions.read_type(definition)
-          let field_types = types.instantiate_fields(declared.shape, declared.generics, arguments, variant).unwrap_or([])
+          let field_types = type_properties.find_fields(find_type, applied, variant)?
           var parts = List.filled(exhaustiveness.PatternSpace.Wild, count: field_types.length())
           for entry in fields {
             if entry.field.index < parts.length() {
@@ -347,7 +257,7 @@ internal fn pattern_space(
             }
           }
           let constructor = match variant {
-            Some(index) => exhaustiveness.PatternConstructor.Variant(name: core_definitions.find_variant_name(unwrapped, index)?)
+            Some(index) => exhaustiveness.PatternConstructor.Variant(index)
             None => exhaustiveness.PatternConstructor.Record
           }
           Some(exhaustiveness.PatternSpace.Constructed(own constructor, arguments: own parts))
@@ -360,37 +270,43 @@ internal fn pattern_space(
 }
 
 internal fn evaluate_and_check_patterns(
-  file_table: mut locations.SourceMap,
-  core_definitions: mut program.Program,
+  core_definitions: core.Program,
   mir_table: mut mir.MirTable,
   definition_ids: List[identity.DefinitionId],
-  store: mut database.Store,
-  session: workspace.DatabaseSession,
   results: mut compilation.Evaluations,
   failed: mut Set[identity.DefinitionId],
   report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> Result[(Map[identity.DefinitionId, Set[identity.DefinitionId]], List[workspace.Reported]), sqlite.Error]
+) -> (Map[identity.DefinitionId, Set[identity.DefinitionId]], List[compilation.Finding])
   uses Panic, RunForever, generic Granted
 {
-  var reported: List[workspace.Reported] = []
+  var reported: List[compilation.Finding] = []
   var dependencies: Map[identity.DefinitionId, Set[identity.DefinitionId]] = [:]
+  var constants: Set[identity.DefinitionId.Constant] = []
   for id in definition_ids {
-    var referenced: Set[identity.DefinitionId] = []
-    core_walk.walk_definition(
-      core_walk.Reach.Everything,
+    var referenced: Set[identity.DefinitionId.Constant] = []
+    walk.walk_definition(
+      walk.Reach.Everything,
       fn(node) modifies referenced {
-        if node is Pattern(pattern) { core_walk.collect_pattern_constants(pattern, mut referenced) }
+        if node is Pattern(pattern) {
+          match pattern.kind {
+            Literal(Named(id)) | EqualTo(Named(id)) => mut referenced.insert(id)
+            Range(start, stop, ..) => {
+              if start is Named(id) { mut referenced.insert(id) }
+              if stop is Named(id) { mut referenced.insert(id) }
+            }
+            _ => {}
+          }
+        }
       },
-      core_definitions.read_definition(id),
+      core_definitions.find(id).expect("missing checked definition"),
     )
-    if !referenced.is_empty() { mut dependencies.insert(id, own referenced) }
-  }
-  var constants: Set[identity.DefinitionId] = []
-  for entry in dependencies {
-    for constant in entry.value {
-      if !core_definitions.is_proof_only(constant) {
-        mut constants.insert(constant)
+    if !referenced.is_empty() {
+      var targets: Set[identity.DefinitionId] = []
+      for constant in referenced {
+        mut targets.insert(constant)
+        if core_definitions.constants[constant].phase is Runtime { mut constants.insert(constant) }
       }
+      mut dependencies.insert(id, own targets)
     }
   }
   var evaluations = definition_ids.flat_map(fn(id) { list_owned_evaluations(core_definitions, id) })
@@ -401,12 +317,12 @@ internal fn evaluate_and_check_patterns(
     }
     for definition in definition_ids {
       if dependencies.contains(definition)
-        || exhaustiveness.check_exhaustiveness(core_definitions, empty_spaces, core_definitions.read_definition(definition)) is Err(_)
+        || exhaustiveness.check_exhaustiveness(core_definitions, empty_spaces, core_definitions.find(definition).expect("missing checked definition")) is Err(_)
       {
         mut failed.insert(definition)
       }
     }
-    return Ok((own dependencies, own reported))
+    return (own dependencies, own reported)
   }
   let scheduled = list_evaluated_definitions(evaluations)
   for constant in constants {
@@ -416,11 +332,7 @@ internal fn evaluate_and_check_patterns(
   }
   if !evaluations.is_empty() {
     report_progress(workspace.Progress.Activity(text: "preparing evaluations"))
-    let recorded = evaluate_batch(
-      mut core_definitions,
-      mut mir_table, mut store, session, evaluations,
-      mut results, fresh: definition_ids, report_progress: report_progress,
-    )?
+    let recorded = evaluate_batch(core_definitions, mut mir_table, evaluations, mut results, report_progress)
     for owner, targets in recorded {
       for target in targets {
         mut dependencies.get_or_insert(owner, default: Set.with_capacity(0)).insert(target)
@@ -437,27 +349,73 @@ internal fn evaluate_and_check_patterns(
         NonData(_) => diagnostic.Code.Types(diagnostic.TypesCode.ConstantNotData)
         _ => diagnostic.Code.Prover(diagnostic.ProverCode.Evaluation)
       }
-      let span = match stop {
-        Arithmetic(site: Some(site), ..) if site.definition == owner =>
-          file_table.locate(owner, site.node)
-        _ => file_table.locate_definition(owner)
+      let location = match stop {
+        Arithmetic(site: Some(site), ..) if site.definition == owner => front_diagnostics.at(site.node)
+        _ => diagnostic.Location.At(front_diagnostics.Node.Definition)
       }
       mut failed.insert(owner)
-      mut reported.push(workspace.Reported(
+      mut reported.push(compilation.Finding(
+        definition: owner,
         pass: workspace.Pass.Evaluation,
-        file: copy file_table.read_file_of(owner).file_path,
-        diagnostic: diagnostic.Diagnostic(code, message: evaluator.describe_stop(core_definitions, stop), span, notes: []),
+        description: diagnostic.Description(code, own location, message: [diagnostic.Piece.Text(evaluator.describe_stop(core_definitions, stop))], notes: []),
       ))
     }
   }
   let spaces = results.list_pattern_spaces(core_definitions)
   for definition in definition_ids {
-    if exhaustiveness.check_exhaustiveness(core_definitions, spaces, core_definitions.read_definition(definition)) is Err(diagnostics) {
+    if exhaustiveness.check_exhaustiveness(core_definitions, spaces, core_definitions.find(definition).expect("missing checked definition")) is Err(diagnostics) {
       mut failed.insert(definition)
-      for description in diagnostics {
-        mut reported.push(workspace.render_report(file_table, definition, description, pass: workspace.Pass.Patterns))
+      for description in own diagnostics {
+        mut reported.push(compilation.Finding(definition, pass: workspace.Pass.Patterns, own description))
       }
     }
   }
-  Ok((own dependencies, own reported))
+  (own dependencies, own reported)
+}
+
+fn collect_constant_functions(value: constant_value.ConstantValue, functions: mut List[specialization.Instance])
+  uses RunForever
+{
+  match value {
+    Function(definition, instantiation) => mut functions.push(specialization.Instance(definition, arguments: copy instantiation))
+    Construct(fields, ..) => for field in fields {
+      collect_constant_functions(field.value, mut functions)
+    }
+    Array(elements) | Storage(elements, ..) => for element in elements {
+      collect_constant_functions(element, mut functions)
+    }
+    Unit | Bool(_) | Integer(..) | Float32(_) | Float64(_) | Character(_) => {}
+  }
+}
+
+internal fn evaluate_constants(
+  core_definitions: core.Program,
+  mir_table: mut mir.MirTable,
+  evaluations: mut compilation.Evaluations,
+  reached: List[identity.DefinitionId],
+  todo_constants: mut Set[identity.DefinitionId],
+) -> List[specialization.Instance]
+  uses Panic, RunForever
+{
+  var constants: List[prover.Evaluation] = []
+  for definition in reached {
+    if definition is Constant(_) && core_definitions.constants[definition].phase is Runtime {
+      mut constants.push(prover.Evaluation.ConstantValue(constant: definition))
+    }
+  }
+  var functions: List[specialization.Instance] = []
+  if constants.is_empty() {
+    return own functions
+  }
+  let _ = evaluate_batch(core_definitions, mut mir_table, constants, mut evaluations, fn(_) {})
+  for constant in constants {
+    match evaluations.outcomes[constant] {
+      Evaluated(value) => collect_constant_functions(value, mut functions)
+      Unfinished(TodoReached(..)) => {
+        mut todo_constants.insert(locate_evaluation(constant))
+      }
+      Unfinished(_) | Stopped(_) => {}
+    }
+  }
+  own functions
 }

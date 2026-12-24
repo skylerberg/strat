@@ -1,0 +1,249 @@
+use core
+use core.types
+use support.language
+use support.source
+use type_checker
+use type_checker.constraints
+use type_checker.records
+use type_properties
+
+fn immediate_base(available: view records.Records, type: types.Type) -> Option[types.Type]
+  uses Panic
+{
+  type_properties.refinement_base(fn(id) { records.find_shape(available.pending, available.loaded, id) }, types.strip_view(type))
+}
+
+fn next_base(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  type: types.Type,
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[Option[types.Type], type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let Some(base) = immediate_base(callees.records(cache), type) else { return Ok(None) }
+  if types.strip_view(type) is Named(applied) { mut body.select(applied.definition) }
+  callees.require_types(mut cache, base, origin, mut body)?
+  let result = if type is View(_) { types.make_view(base) } else { own base }
+  Ok(Some(own result))
+}
+
+internal fn underlying(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  type: types.Type,
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[types.Type, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  var current = copy type
+  while next_base(callees, mut cache, current, origin, mut body)? is Some(base) {
+    current = own base
+  }
+  Ok(own current)
+}
+
+internal fn step(
+  value: own core.Expression,
+  conversion: core.Conversion,
+  target: own types.Type,
+  body: mut type_checker.Body,
+) -> core.Expression
+  uses Panic
+{
+  core.Expression(
+    node: mut body.fresh_node(), origin: value.origin, type: own target,
+    kind: core.ExpressionKind.Convert(conversion, own value),
+  )
+}
+
+internal fn acquire(
+  available: view records.Records,
+  bounds: type_properties.Bounds,
+  input: own core.Expression,
+  body: mut type_checker.Body,
+) -> core.Expression
+  uses Panic
+{
+  let Read(place) = input.kind else { return own input }
+  let target = copy place.value_type()
+  if input.type == target || target is Mut(_) { return own input }
+  let value = (own input) with (type: copy target)
+  let is_plain = type_properties.is_plain(fn(id) { records.find_facts(available.pending, available.loaded, id) }, bounds, target)
+  if is_plain { return own value }
+  step(own value, core.Conversion.RequireCopy, own target, mut body)
+}
+
+internal fn acquire_as(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  input: own core.Expression,
+  target: types.Type,
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  if input.type == target || target is View(_) | Mut(_) { return Ok(own input) }
+  let owned = acquire(callees.records(cache), scope.bounds, own input, mut body)
+  convert(callees, mut cache, scope, own owned, target, mut body)
+}
+
+internal fn widen_sum(input: own core.Expression, body: mut type_checker.Body) -> core.Expression
+  uses Panic
+{
+  if input.kind is Tuple(_) {
+    let Tuple(elements) = own input.kind else { unreachable }
+    var widened: List[core.Expression] = List.with_capacity(elements.length())
+    for element in own elements {
+      mut widened.push(widen_sum(own element, mut body))
+    }
+    let type = types.Type.Tuple(elements: widened.map(fn(element) { copy element.type }))
+    return core.Expression(
+      node: input.node, origin: input.origin, own type,
+      kind: core.ExpressionKind.Tuple(elements: own widened),
+    )
+  }
+  let Variants(applied, ..) = types.strip_view(input.type) else { return own input }
+  let sum = types.Type.Named(copy applied)
+  let type = if input.type is View(_) { types.Type.View(own sum) } else { own sum }
+  step(own input, core.Conversion.Widen, own type, mut body)
+}
+
+internal fn operand(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  input: own core.Expression,
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  var value = own input
+  while next_base(callees, mut cache, value.type, value.origin.node(), mut body)? is Some(base) {
+    let type = type_checker.normalize(callees.records(cache), scope.bounds, base)
+    value = step(own value, core.Conversion.Widen, own type, mut body)
+  }
+  Ok(own value)
+}
+
+fn conversion(source: types.Type, target: types.Type) -> Option[core.Conversion] {
+  match source, target {
+    View(inner_source), View(inner_target) => conversion(inner_source, inner_target)
+    View(_), _ => None
+    _, View(_) => None
+    Variants(applied, ..), Named(owner) if owner == applied => Some(core.Conversion.Widen)
+    Named(applied), Variants(applied: owner, ..) if owner == applied => Some(core.Conversion.Refine)
+    Variants(applied, indices), Variants(applied: owner, indices: allowed) if owner == applied => {
+      if indices.all(fn(index) { allowed.contains(index) }) {
+        Some(core.Conversion.Widen)
+      } else { Some(core.Conversion.Refine) }
+    }
+    Tuple(elements: source_elements), Tuple(elements: target_elements) if source_elements.length() == target_elements.length() => {
+      var kind: Option[core.Conversion] = None
+      for index, source_element in source_elements.enumerate() {
+        if source_element == target_elements[index] { continue }
+        let Some(element_kind) = conversion(source_element, target_elements[index]) else { return None }
+        kind = match kind {
+          None => Some(element_kind)
+          Some(existing) if existing == element_kind => Some(existing)
+          _ => return None
+        }
+      }
+      kind
+    }
+    _, _ => None
+  }
+}
+
+internal fn to_integer(scope: type_checker.Scope, actual: types.Type, target: types.Type) -> Bool {
+  scope.phase is Proof(..) && target is Integer && constraints.is_numeric(scope.bounds, actual, language.Bound.FixedWidthInteger)
+}
+
+internal fn convert(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  input: own core.Expression,
+  target: types.Type,
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  if input.type == target || input.type is Never | Mut(_) || target is Mut(_) { return Ok(own input) }
+  if input.kind is Read(place) && target == place.value_type() {
+    return Ok(type_checker.plain_value(callees.records(cache), scope.bounds, own input))
+  }
+  let input = if input.kind is Read(_) && input.type is View(Variants(..)) && target is Named(_) | Variants(..) {
+    type_checker.plain_value(callees.records(cache), scope.bounds, own input)
+  } else { own input }
+  if target == type_checker.read_type(callees.records(cache), scope.bounds, input.type) {
+    return Ok(step(own input, core.Conversion.ToView, copy target, mut body))
+  }
+  if target is View(_) && type_checker.reads_as(callees.records(cache), input.type, target) {
+    return Ok(step(own input, core.Conversion.ToView, copy target, mut body))
+  }
+  if !(input.type is View(_)) && target is View(inner) {
+    let converted = convert(callees, mut cache, scope, own input, inner, mut body)?
+    if type_checker.read_type(callees.records(cache), scope.bounds, converted.type) == target {
+      return Ok(step(own converted, core.Conversion.ToView, copy target, mut body))
+    }
+    return Ok(own converted)
+  }
+  let origin = input.origin
+  let conversion = if to_integer(scope, input.type, target) {
+    Some(core.IntegerConversion.ToInteger)
+  } else if to_integer(scope, target, input.type) {
+    Some(core.IntegerConversion.FromInteger)
+  } else { None }
+  if conversion is Some(direction) {
+    return Ok(core.Expression(
+      node: mut body.fresh_node(), origin, type: copy target,
+      kind: core.ExpressionKind.Specification(core.Term.IntegerConvert(conversion: direction, value: own input)),
+    ))
+  }
+  let steps = conversion_steps(callees, mut cache, scope, input.type, target, origin.node(), mut body)?
+  var value = own input
+  for kind, type in own steps { value = step(own value, kind, own type, mut body) }
+  Ok(own value)
+}
+
+internal fn conversion_steps(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  actual: types.Type,
+  target: types.Type,
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[List[(core.Conversion, types.Type)], type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  var targets = [copy target]
+  while targets.last() is Some(current) {
+    let Some(base) = next_base(callees, mut cache, current, origin, mut body)? else { break }
+    mut targets.push(type_checker.normalize(callees.records(cache), scope.bounds, base))
+  }
+  var source = copy actual
+  var steps: List[(core.Conversion, types.Type)] = []
+  while true {
+    if targets.find_index(fn(candidate) { source == candidate || conversion(source, candidate) is Some(_) }) is Some(index) {
+      if targets[index] != source && conversion(source, targets[index]) is Some(kind) {
+        mut steps.push((kind, copy targets[index]))
+      }
+      var remaining = index
+      while remaining > 0
+        invariant remaining <= targets.length()
+      {
+        remaining -= 1
+        mut steps.push((core.Conversion.Refine, copy targets[remaining]))
+      }
+      return Ok(own steps)
+    }
+    let Some(base) = next_base(callees, mut cache, source, origin, mut body)? else { return Ok([]) }
+    source = type_checker.normalize(callees.records(cache), scope.bounds, base)
+    mut steps.push((core.Conversion.Widen, copy source))
+  }
+}

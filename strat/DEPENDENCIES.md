@@ -23,7 +23,7 @@ cannot introduce a dependency.
 |---|---|---|
 | Resolution | Header bindings | A name in the signature resolves to this target. A generic parameter refers to its owner. |
 | Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. |
-| Interfaces | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
+| Declaration checking | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
 | Inference | References | The typed definition and its evidence refer to these declarations. |
 | Inference | Body lookups | A `provide` expression depends on each selected implementation. Monitor checks depend on the capability and its methods. |
 | Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. |
@@ -40,8 +40,8 @@ The database stores the binding edges. Resolved names, brackets and holes
 exist only during frontend checking.
 The type walk visits bounds and capability conditions as well as
 ordinary type arguments. The body walk follows calls, evidence,
-substitutions, patterns and places. Inference supplies the resulting
-references to the scheduler and passes them to lowering for publication.
+substitutions, patterns and places. The frontend publishes the resulting
+references with the checked definitions.
 The evaluator receives the pattern constants from the same walk.
 Code generation supplies the inputs of each emitted fragment separately.
 
@@ -53,27 +53,17 @@ through body references, evaluations, and interfaces.
 
 ## Core
 
-The [Core package](core/strat.toml) defines declaration identities, types,
-checked definitions and their traversals. It depends on the standard library
-catalog and compiler support. The checker owns name resolution, visibility,
-grants, bound solving and exhaustiveness checking. The declarations package
-indexes headers by identity. Each header pairs a Core declaration with the
-definition kind needed for resolution. The database stores this kind in the
-declaration row so resolution can load a header without decoding the body.
-The frontend derives the same kind from a completed definition's variant
-and member relationship. Diagnostics use the source positions
-and declaration names. Specialization applies type arguments to checked
-signatures and contracts.
+The [Core program](core/root.strat) has a map per definition kind.
+The database indexes declarations by stable key. Resolution uses the
+source kind and owner to distinguish ordinary methods, capability
+operations, implementation methods and helpers. Changes to membership
+can alter that classification without changing the key.
 
-The frontend publishes a [Core program](core/program.strat)
-keyed by definition ID. Each variant of `core.Definition` starts
-with its declaration. Resolution reads the variant tag and declaration
-without decoding the remaining fields.
-A function owns its parameters, contract and optional body. A type owns its
-shape and invariants. A capability declares its operations. Compiler passes
-read the variants directly. The database hashes bodies and contracts
-independently. A parameter retains its declared type and mode when they
-differ from its binding.
+The [loading design](DEPENDENCY_LOADING.md) selects complete definitions.
+Reading a function's signature leaves references used only by its body
+outside the caller's required inputs. The database can track changes to
+public facts separately from body changes without storing another copy
+of the signature.
 
 The checker resolves each member to its owner and each implementation
 method to its capability method. The implementing type and capability
@@ -86,23 +76,17 @@ that substitution. The prover uses the same projection for size change
 analysis. The checker discards its lookup scopes and grant decisions
 before lowering.
 
-A warm check can leave both the signature and the implementation unloaded.
-The pipeline loads the required parts from the database as it prepares
-each pass. Proofs can use the contract independently of body invalidation.
-
 ## Propagation
 
-An edit schedules resolution, elaboration and inference for the whole
-definition. The database stores the Core signature. It compares signature
-hashes before propagating changes to dependent components. The hash
-includes type facts, bounds, merged method signatures and lookup keys.
-The compiler reconstructs these from Core when loading dependencies.
-Source annotations and application sites exist only during elaboration.
-When inference needs to recheck an unchanged definition, the frontend
-resolves its names and rebuilds its elaboration from syntax.
+The frontend resolves and checks the pending definitions together.
+A signature fingerprint covers type facts, bounds, effective method
+signatures and lookup keys. Changes to these facts can invalidate a
+caller with unchanged source. When rechecking it, recover its syntax
+and repeat resolution. A failure invalidates its previous success.
+Lookup facts can invalidate a previous rejection when the missing
+declaration appears.
 
-Separate pending sets retain unfinished signature, body and
-proof work across commands. The database stores Core bodies,
+The database stores Core bodies,
 typed contracts and ownership facts even when a check skips proofs. It compares
 the body and ownership facts independently of the contract. The contract
 includes the defining equation of a transparent proof function. Proofs
@@ -161,7 +145,7 @@ once the row of the baseline is pruned.
 
 ## Boundaries
 
-The scheduler uses forward requirements to prepare inputs. Reverse
+Each pass specifies which inputs it needs to read. Reverse
 invalidation uses the previous program's relations. An evaluation can
 require both branches to be available even though only one branch ran.
 A new call requires its current callee even when the previous definition

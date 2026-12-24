@@ -1,0 +1,173 @@
+use core
+use core.identity
+use core.types
+use support.source
+use type_checker
+use type_checker.constraints
+use type_properties
+use type_checker.inference_diagnostics as inference
+
+internal type Inference(
+  bounds: List[core.Constraint],
+  parameters: List[identity.GenericParameter.TypeSlot],
+  solutions: Map[identity.GenericParameter.TypeSlot, types.Type],
+  capabilities: Map[identity.GenericParameter.CapabilitySlot, List[types.Requirement]],
+)
+
+internal fn Inference.empty() -> Inference {
+  Inference(bounds: [], parameters: [], solutions: [:], capabilities: [:])
+}
+
+internal fn Inference.introduce(
+  mut self,
+  generics: core.Generics,
+  explicit: Option[view List[types.Type]],
+  origin: source.NodeId,
+) -> Result[Unit, type_checker.Failure] {
+  mut self.bounds.append(copy generics.bounds)
+  let arity = generics.parameters.filter(fn(entry) { entry.id is TypeSlot(..) }).length()
+  if explicit is Some(arguments) && arguments.length() != arity {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.TypeArgumentCount(
+      origin, expected: arity, supplied: arguments.length(),
+    )]))
+  }
+  for index, binder in generics.parameters.enumerate() {
+    let parameter = binder.id
+    if parameter is CapabilitySlot(..) {
+      mut self.capabilities.insert(parameter, [])
+      continue
+    }
+    mut self.parameters.push(parameter)
+    if explicit is Some(arguments) && arguments.get(index) is Some(argument) {
+      mut self.solutions.insert(parameter, copy argument)
+    }
+  }
+  Ok(Unit)
+}
+
+internal fn Inference.infer(mut self, formal: types.Type, actual: types.Type) -> Bool {
+  if actual is Never { return true }
+  mut self.match_type(formal, actual, collect_capabilities: true)
+}
+
+internal fn Inference.infer_expected(mut self, formal: types.Type, expected: types.Type) -> Bool {
+  if expected is Never { return true }
+  mut self.match_type(formal, expected, collect_capabilities: false)
+}
+
+fn Inference.match_type(mut self, formal: types.Type, actual: types.Type, collect_capabilities: Bool) -> Bool {
+  if self.parameters.length() == self.solutions.length() && (!collect_capabilities || self.capabilities.is_empty()) { return true }
+  match formal {
+    Parameter(parameter) if parameter is TypeSlot(..) && self.parameters.contains(parameter) => {
+      if !self.solutions.contains(parameter) { mut self.solutions.insert(parameter, copy actual) }
+      true
+    }
+    View(inner) => mut self.match_type(inner, types.strip_view(actual), collect_capabilities)
+    Mut(inner) => mut self.match_type(inner, types.strip_mut(actual), collect_capabilities)
+    Storage(element) => match actual {
+      Storage(other) => mut self.match_type(element, other, collect_capabilities)
+      _ => false
+    }
+    Shared(element) => match actual {
+      Shared(other) => mut self.match_type(element, other, collect_capabilities)
+      _ => false
+    }
+    Array(element, length) => match actual {
+      Array(element: other, length: count) if length == count => mut self.match_type(element, other, collect_capabilities)
+      _ => false
+    }
+    Function(signature) => match actual {
+      Function(callback) if signature.parameters.length() == callback.parameters.length() => {
+        if collect_capabilities {
+          for requirement in signature.effects.uses.members {
+            let Parameter(parameter) = requirement.capability else { continue }
+            let Some(inferred) = mut self.capabilities.get_mut(parameter) else { continue }
+            for actual in callback.effects.uses.members {
+              if !signature.effects.uses.members.any(fn(entry) { entry.capability == actual.capability && !(entry.capability is Parameter(parameter: slot) && slot == parameter) }) {
+                mut inferred.push(copy actual)
+              }
+            }
+          }
+        }
+        var compatible = true
+        for parameter, supplied in signature.parameters.zip(callback.parameters) {
+          if !mut self.match_type(parameter.type, supplied.type, collect_capabilities) { compatible = false }
+        }
+        if !mut self.match_type(signature.result, callback.result, collect_capabilities) { compatible = false }
+        compatible
+      }
+      _ => false
+    }
+    Tuple(elements) => match actual {
+      Tuple(elements: supplied) if elements.length() == supplied.length() => {
+        var compatible = true
+        for element, item in elements.zip(supplied) {
+          if !mut self.match_type(element, item, collect_capabilities) { compatible = false }
+        }
+        compatible
+      }
+      _ => false
+    }
+    Named(applied) => match actual {
+      Named(other) if applied.definition == other.definition && applied.arguments.length() == other.arguments.length() => {
+        var compatible = true
+        for parameter, argument in applied.arguments.zip(other.arguments) {
+          if !mut self.match_type(parameter, argument, collect_capabilities) { compatible = false }
+        }
+        compatible
+      }
+      _ => false
+    }
+    _ => true
+  }
+}
+
+fn Inference.arguments(self) -> List[types.Argument] {
+  var arguments: List[types.Argument] = List.with_capacity(self.solutions.length())
+  for parameter in self.parameters {
+    if self.solutions.get(parameter) is Some(value) {
+      mut arguments.push(types.Argument.Type(parameter, value: copy value))
+    }
+  }
+  for parameter, requirements in self.capabilities {
+    mut arguments.push(types.Argument.Capabilities(parameter, value: types.capability_set(requirements)))
+  }
+  own arguments
+}
+
+internal fn Inference.apply(self, formal: types.Type) -> Option[types.Type] {
+  if self.parameters.length() != self.solutions.length() {
+    var unresolved = false
+    types.walk_type(formal, fn(part) modifies unresolved {
+      if part is Parameter(parameter) && parameter is TypeSlot(..)
+        && self.parameters.contains(parameter) && !self.solutions.contains(parameter)
+      {
+        unresolved = true
+      }
+    })
+    if unresolved { return None }
+  }
+  Some(types.substitute(self.arguments(), formal))
+}
+
+internal fn Inference.finish(
+  self,
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  bounds: type_properties.Bounds,
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[List[types.Argument], type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  if self.solutions.length() != self.parameters.length() {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.TypesUndetermined(origin)]))
+  }
+  for constraint in self.bounds {
+    let parameter = constraint.parameter
+    if !(parameter is TypeSlot(..)) { return Err(type_checker.Failure.MissingInput) }
+    let Some(argument) = self.solutions.get(parameter) else { return Err(type_checker.Failure.MissingInput) }
+    constraints.check(callees, mut cache, bounds, argument, constraint.bound, origin, mut body)?
+  }
+  Ok(self.arguments())
+}
