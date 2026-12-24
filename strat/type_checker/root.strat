@@ -1242,7 +1242,8 @@ fn result_value(
     Inferred => false
     Lambda(storable) => storable || (place.root is Local(local, ..) && declarations.get(local.index) is Some((mode: Own, ..)))
     Arm(first_local) => place.root is Local(local, ..) && local.index >= first_local
-      && declarations.get(local.index) is Some((mode: Own, ..))
+      && declarations.get(local.index) is Some((mode: Own, type, ..))
+      && !(type is View(_) | Mut(_))
   }
   if !acquire && expected is None { return plain_value(available, bounds, own input) }
   let output = copy target
@@ -1671,7 +1672,10 @@ fn infer_statement(
           let Some(message) = file.slice(span) else { return Err(Failure.MissingInput) }
           core.Assertion.Compiled(own condition, bit_vector: false, message: "assert ${message}")
         }
-        _, _ => core.Assertion.Proof(own condition, bit_vector: by is Some(BitVector))
+        _, _ => {
+          if by is Some(BitVector) { assertions.bit_vector(condition)? }
+          core.Assertion.Proof(own condition, bit_vector: by is Some(BitVector))
+        }
       }
       core.StatementKind.Assert(own assertion)
     }
@@ -1986,6 +1990,24 @@ internal fn infer_value(
       }
       let condition = infer_expression(callees, mut cache, scope, predicate, Some(bool_type()), mut body)?
       check_type(condition.origin, condition.type, bool_type())?
+      var forbidden: Option[inference.InferenceDiagnostic] = None
+      walk.walk_expression(walk.Reach.Everything, fn(part) modifies forbidden {
+        if forbidden is Some(_) { return }
+        if part is Expression(expression) {
+          let construct: Option[inference.FormulaConstruct] = match expression.kind {
+            Break => Some(inference.FormulaConstruct.BreakExpression)
+            Continue => Some(inference.FormulaConstruct.ContinueExpression)
+            Return(_) => Some(inference.FormulaConstruct.ReturnExpression)
+            _ => None
+          }
+          if construct is Some(kind) {
+            forbidden = Some(inference.InferenceDiagnostic.RunsInFormula(
+              origin: expression.origin.node(), construct: kind,
+            ))
+          }
+        }
+      }, condition)
+      if own forbidden is Some(diagnostic) { return Err(Failure.Rejected([own diagnostic])) }
       let term = core.Term.Quantified(quantifier, binder: own binding, body: own condition)
       Ok(core.Expression(
         node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id), type: bool_type(),
@@ -4014,7 +4036,15 @@ fn infer_lambda(
   let storable = result_type is None && signature is Some((result: Parameter(parameter), ..))
     && solutions.bounds.any(fn(constraint) { constraint.parameter == parameter && constraint.bound is Storable })
   let checked = infer_block(callees, mut cache, scope, block, result_type, Tail.Lambda(storable), mut body)?
-  let captures, returned = mut body.locals.leave()
+  let (raw_captures, returned) = mut body.locals.leave()
+  var captures: List[core.Capture] = []
+  for capture in own raw_captures {
+    let access = match capture.access {
+      Modifies if capture.type is Function(sig) && sig.effects.modifies_captures => core.CaptureAccess.Forward
+      _ => capture.access
+    }
+    mut captures.push(core.Capture(local: capture.local, type: own capture.type, access, is_proof: capture.is_proof))
+  }
   let required = requirements.lambda(
     callees, cache, origin, signature, scope.enclosing_uses, checked, is_proof: scope.phase is Proof(_),
   )?
@@ -4061,6 +4091,9 @@ fn indirect_call(
   let callee_type = refinements.underlying(callees, mut cache, callee.type, origin, mut body)?
   let Function(signature) = callee_type else {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.NotCallable(origin, callee: copy callee.type)]))
+  }
+  if signature.effects.modifies_captures && callee.kind is Read(place) && place.root is Local(local, ..) {
+    body.locals.require_modifying_capture(local, origin)?
   }
   let callee = refinements.convert(callees, mut cache, scope, own callee, callee_type, mut body)?
   if signature.parameters.length() != arguments.length() {
@@ -4146,7 +4179,7 @@ fn function_value(
   let Some(output) = output else { return Err(Failure.MissingInput) }
   let Some(effects) = effects else { return Err(Failure.MissingInput) }
   let costs: List[types.CostSummary] = match callees.pending.get(target) {
-    Some(Ok(pending)) => records.summarize_cost_clauses(pending.resolved, pending.clauses)?
+    Some(Ok(pending)) => records.summarize_cost_clauses(pending.resolved, pending.clauses, allow_parameters: true)?
     _ => []
   }
   let type = types.Type.Function(types.FunctionType(
@@ -4316,10 +4349,10 @@ fn infer_provide(
 ) -> Result[core.Expression, Failure]
   uses Panic, RunForever, CoreInput
 {
-  var providers: List[core.Provider] = []
+  var entries: List[core.Provider] = []
   var selected: Set[identity.DefinitionId.Capability] = []
   for implementation in expression.implementations
-    invariant providers.length() == visited.length()
+    invariant entries.length() == visited.length()
   {
     let value = infer_expression(callees, mut cache, scope, implementation.value, None, mut body)?
     let mode = match implementation.value.syntax {
@@ -4372,13 +4405,44 @@ fn infer_provide(
     if mode is Mut && receiver is Shared {
       return Err(Failure.Rejected([inference.InferenceDiagnostic.ProvideNeedlessMut(implementation: site)]))
     }
-    mut providers.push(core.Provider(
+    mut entries.push(core.Provider(
       origin: core.Origin.Written(node: site), mode, own value, own receiver, own provides,
     ))
   }
   let checked = infer_block(callees, mut cache, scope, expression.body, expected, Tail.Inferred, mut body)?
+  if providers.uses_tasks_in_block(checked) {
+    let has_tasks = scope.enclosing_uses.members.any(fn(entry) { providers.is_tasks_capability(entry.capability) })
+    for provider in entries {
+      if !(provider.mode is Mut) { continue }
+      for provision in provider.provides {
+        let Some(implementation) = callees.provider(cache, provision.implementation) else { continue }
+        for operation_id, operation in cache.program.operations {
+          if operation.owner != implementation.capability { continue }
+          for parameter in operation.parameters {
+            if parameter.type.type is Function(signature) && !signature.effects.uses.members.is_empty() {
+              return Err(Failure.Rejected([inference.InferenceDiagnostic.CallbackMayDeadlock(
+                implementation: provider.origin.node(),
+                capability_definition: implementation.capability,
+                method_name: operation.header.path.show_name(),
+                parameter: match parameter.binding.name {
+                  Some(name) => copy name
+                  None => ""
+                },
+              )]))
+            }
+          }
+        }
+      }
+      if !has_tasks {
+        return Err(Failure.Rejected([inference.InferenceDiagnostic.MonitorNeedsTasks(
+          implementation: provider.origin.node(),
+          type_value: copy provider.value.type,
+        )]))
+      }
+    }
+  }
   Ok(core.Expression(
     node: mut body.fresh_node(), origin: core.Origin.Written(node: origin), type: block_type(checked),
-    kind: core.ExpressionKind.Provide(own providers, body: own checked),
+    kind: core.ExpressionKind.Provide(providers: own entries, body: own checked),
   ))
 }
