@@ -1,0 +1,421 @@
+use backend.arm64
+use backend.meaning
+use backend.scalar
+use backend.ssa
+
+internal type Flag =
+  | Carry(is_set: Bool)
+  | SignedOverflow
+  | Difference(comparison: meaning.IntegerComparison, is_reversed: Bool)
+
+internal type FlagSource(
+  arithmetic: ssa.ValueId,
+  is_subtraction: Bool,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  flag: Flag,
+)
+
+internal type CountedCondition(addend: ssa.ValueId, condition: ssa.ValueId)
+
+type Reader(value: ssa.ValueId, order: UInt64)
+
+type EarliestReaders(first: Reader, second: Option[Reader])
+
+fn record_reader(earliest: mut Map[ssa.ValueId, EarliestReaders], read: ssa.ValueId, reader: Reader) {
+  let readers = mut earliest.get_or_insert(read, EarliestReaders(first: reader, second: None))
+  mut readers.record(reader)
+}
+
+fn EarliestReaders.record(mut self, reader: Reader) {
+  if reader.value == self.first.value {
+    return
+  }
+  let is_earliest = reader.order < self.first.order
+  let later = if is_earliest { self.first } else { reader }
+  if is_earliest {
+    self.first = reader
+  }
+  if !(self.second is Some(second) && second.order <= later.order) {
+    self.second = Some(later)
+  }
+}
+
+fn EarliestReaders.reads_before(self, consumer: Option[Reader], limit: Option[UInt64]) -> Bool {
+  let is_consumer = consumer is Some(consuming) && consuming.value == self.first.value
+  let reader = if is_consumer { self.second } else { Some(self.first) }
+  match reader, limit {
+    Some(earlier), Some(later) => earlier.order < later
+    Some(_), None => true
+    None, _ => false
+  }
+}
+
+type Arithmetic(is_subtraction: Bool, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId)
+
+type Comparison(
+  comparison: meaning.IntegerComparison,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+)
+
+fn find_comparison(values: arm64.Values, condition: ssa.ValueId) -> Option[Comparison] {
+  match values.operation(condition) {
+    Some(Compare(comparison: OfIntegers(comparison, width), left, right)) =>
+      Some(Comparison(comparison, width, left: values.root(left), right: values.root(right)))
+    _ => None
+  }
+}
+
+fn find_sum_or_difference(values: arm64.Values, arithmetic: ssa.ValueId, flag: Flag) -> Option[FlagSource] {
+  match values.operation(arithmetic) {
+    Some(Binary(operator: OnIntegers(operator: Add, width), left, right)) => Some(
+      FlagSource(arithmetic, is_subtraction: false, width, left: values.root(left), right: values.root(right), flag),
+    )
+    Some(Binary(operator: OnIntegers(operator: Subtract, width), left, right)) => Some(
+      FlagSource(arithmetic, is_subtraction: true, width, left: values.root(left), right: values.root(right), flag),
+    )
+    _ => None
+  }
+}
+
+fn find_carry(values: arm64.Values, compared: Comparison) -> Option[FlagSource] {
+  let (sum, operand, is_set) = match compared.comparison {
+    Less(Unsigned) => (compared.left, compared.right, true)
+    LessOrEqual(Unsigned) => (compared.right, compared.left, false)
+    _ => return None
+  }
+  let source = find_sum_or_difference(values, arithmetic: sum, flag: Flag.Carry(is_set))?
+  if !source.is_subtraction
+    && source.width == compared.width
+    && (source.left == operand || source.right == operand)
+  {
+    Some(source)
+  } else {
+    None
+  }
+}
+
+fn match_difference(
+  values: arm64.Values,
+  compared: Comparison,
+  difference: ssa.ValueId,
+) -> Option[FlagSource] {
+  if arm64.is_narrow(compared.width) && arm64.is_signed(compared.comparison) {
+    return None
+  }
+  let flag = Flag.Difference(comparison: compared.comparison, is_reversed: false)
+  let source = find_sum_or_difference(values, arithmetic: difference, flag)?
+  if !source.is_subtraction || source.width != compared.width || values.integer_constant(source.left) == Some(0) {
+    return None
+  }
+  if source.left == compared.left && source.right == compared.right {
+    Some(source)
+  } else if source.left == compared.right && source.right == compared.left {
+    Some(source with (flag: Flag.Difference(comparison: compared.comparison, is_reversed: true)))
+  } else {
+    None
+  }
+}
+
+fn find_signed_check(values: arm64.Values, condition: ssa.ValueId) -> Option[Arithmetic] {
+  match values.operation(condition) {
+    Some(Compare(comparison: SignedOverflow(operator, width), left, right)) if !arm64.is_narrow(width) => match operator {
+      Add => Some(Arithmetic(is_subtraction: false, width, left: values.root(left), right: values.root(right)))
+      Subtract => Some(Arithmetic(is_subtraction: true, width, left: values.root(left), right: values.root(right)))
+      Multiply => None
+    }
+    _ => None
+  }
+}
+
+fn match_checked(checked: Arithmetic, source: FlagSource) -> Bool {
+  checked.is_subtraction == source.is_subtraction
+    && checked.width == source.width
+    && ((checked.left == source.left && checked.right == source.right)
+      || (!checked.is_subtraction && checked.left == source.right && checked.right == source.left))
+}
+
+fn match_arithmetic(
+  values: arm64.Values, condition: ssa.ValueId, arithmetic: ssa.ValueId,
+) -> Option[FlagSource] {
+  if find_signed_check(values, condition) is Some(checked) {
+    let source = find_sum_or_difference(values, arithmetic, flag: Flag.SignedOverflow)?
+    return if match_checked(checked, source) { Some(source) } else { None }
+  }
+  match_difference(values, compared: find_comparison(values, condition)?, difference: arithmetic)
+}
+
+internal fn find_counted_condition(
+  values: arm64.Values,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> Option[CountedCondition] {
+  if arm64.is_narrow(width) {
+    return None
+  }
+  if values.operation(right) is Some(Compare(..)) {
+    Some(CountedCondition(addend: left, condition: values.root(right)))
+  } else if values.operation(left) is Some(Compare(..)) {
+    Some(CountedCondition(addend: right, condition: values.root(left)))
+  } else {
+    None
+  }
+}
+
+fn find_consumed_condition(values: arm64.Values, value: ssa.ValueId) -> Option[ssa.ValueId] {
+  match values.operation(value) {
+    Some(Select(condition, ..)) => Some(values.root(condition))
+    Some(Binary(operator: OnIntegers(operator: Add, width), left, right)) =>
+      find_counted_condition(values, width, left, right).map(fn(counted) { counted.condition })
+    _ => None
+  }
+}
+
+fn hoist_arithmetic(
+  values: arm64.Values,
+  function: ssa.LoweredFunction,
+  shared_targets: Set[UInt64],
+  schedule: mut List[List[arm64.Scheduled]],
+)
+  ensures schedule.length() == old(schedule.length())
+{
+  for index, block in function.blocks().enumerate()
+    invariant schedule.length() == old(schedule.length())
+  {
+    let Branch(condition, yes, no) = block.terminator else {
+      continue
+    }
+    if !values.has_one_user(condition) {
+      continue
+    }
+    for target in [yes.target.index, no.target.index]
+      invariant schedule.length() == old(schedule.length())
+    {
+      if shared_targets.contains(target) || target >= schedule.length() || index >= schedule.length() {
+        continue
+      }
+      let place = schedule[target].find_index(fn(scheduled) {
+        match_arithmetic(values, condition, arithmetic: scheduled.value) is Some(_)
+      })
+      if place is Some(position) {
+        let hoisted = mut schedule[target].remove_at(position)
+        mut schedule[index].insert_at(0, arm64.Scheduled(value: hoisted.value, position: block.steps.length()))
+        break
+      }
+    }
+  }
+}
+
+type Place(site: arm64.Site, order: UInt64)
+
+fn find_places(count: UInt64, schedule: List[List[arm64.Scheduled]]) -> List[Option[Place]]
+  ensures result.length() == count
+{
+  var places: List[Option[Place]] = List.filled(None, count)
+  for block, operations in schedule.enumerate()
+    invariant places.length() == count
+  {
+    for distance in 0..operations.length()
+      invariant places.length() == count
+    {
+      let scheduled = operations[operations.length() - 1 - distance]
+      if scheduled.value.index < count {
+        places[scheduled.value.index] = Some(Place(site: arm64.Site(block, position: scheduled.position), order: distance))
+      }
+    }
+  }
+  places
+}
+
+fn index_arithmetic(values: arm64.Values, schedule: List[List[arm64.Scheduled]]) -> Map[Arithmetic, ssa.ValueId] {
+  var results: Map[Arithmetic, ssa.ValueId] = [:]
+  for operations in schedule {
+    for scheduled in operations {
+      if find_sum_or_difference(values, arithmetic: scheduled.value, flag: Flag.SignedOverflow)
+        is Some((is_subtraction, width, left, right, ..))
+      {
+        mut results.insert(Arithmetic(is_subtraction, width, left, right), scheduled.value)
+      }
+    }
+  }
+  results
+}
+
+fn find_result(results: Map[Arithmetic, ssa.ValueId], arithmetic: Arithmetic) -> Option[ssa.ValueId] {
+  match results.get(arithmetic) {
+    Some(ordered) => Some(ordered)
+    None => copy results.get(arithmetic with (left: arithmetic.right, right: arithmetic.left))
+  }
+}
+
+fn find_source(
+  values: arm64.Values,
+  results: Map[Arithmetic, ssa.ValueId],
+  condition: ssa.ValueId,
+) -> Option[FlagSource] {
+  let wanted = match find_signed_check(values, condition) {
+    Some(checked) => checked
+    None => {
+      let compared = find_comparison(values, condition)?
+      if find_carry(values, compared) is Some(source) {
+        return Some(source)
+      }
+      Arithmetic(is_subtraction: true, width: compared.width, left: compared.left, right: compared.right)
+    }
+  }
+  match_arithmetic(values, condition, arithmetic: find_result(results, wanted)?)
+}
+
+type Candidate(condition: ssa.ValueId, consumer: Option[Reader], source: FlagSource)
+
+fn list_candidates(
+  values: arm64.Values,
+  function: ssa.LoweredFunction,
+  schedule: List[List[arm64.Scheduled]],
+  places: List[Option[Place]],
+) -> List[Candidate] {
+  let results = index_arithmetic(values, schedule)
+  var candidates: List[Candidate] = []
+  for index, block in function.blocks().enumerate() {
+    if block.terminator is Branch(condition, ..)
+      && values.has_one_user(condition)
+      && find_source(values, results, condition) is Some(source)
+    {
+      let site = arm64.Site(block: index, position: block.steps.length())
+      if places.get(source.arithmetic.index) is Some(Some(place)) && place.site == site {
+        mut candidates.push(Candidate(condition: values.root(condition), consumer: None, source))
+      }
+    }
+  }
+  for operations in schedule {
+    for scheduled in operations {
+      if find_consumed_condition(values, scheduled.value) is Some(condition)
+        && values.has_one_user(condition)
+        && find_source(values, results, condition) is Some(source)
+        && places.get(scheduled.value.index) is Some(Some(consuming))
+        && places.get(source.arithmetic.index) is Some(Some(place))
+        && place.site == consuming.site
+        && place.order < consuming.order
+      {
+        let consumer = Reader(value: scheduled.value, order: consuming.order)
+        mut candidates.push(Candidate(condition, consumer: Some(consumer), source))
+      }
+    }
+  }
+  candidates
+}
+
+fn find_earliest_readers(
+  values: arm64.Values,
+  function: ssa.LoweredFunction,
+  places: List[Option[Place]],
+  candidates: List[Candidate],
+) -> Map[ssa.ValueId, EarliestReaders] {
+  var absorbed: Set[ssa.ValueId] = []
+  var earliest: Map[ssa.ValueId, EarliestReaders] = [:]
+  for candidate in candidates {
+    mut absorbed.insert(candidate.condition)
+    if candidate.consumer is Some(consumer) {
+      record_reader(mut earliest, read: candidate.source.arithmetic, reader: consumer)
+    }
+  }
+  for index, value in function.values().enumerate() {
+    let user = ssa.ValueId(index)
+    let Computed(operation) = value else {
+      continue
+    }
+    let Some(Some((site, order))) = places.get(index) else {
+      continue
+    }
+    if values.root(user) != user || absorbed.contains(user) {
+      continue
+    }
+    for operand in operation.operands() {
+      let read = values.root(operand.value)
+      if places.get(read.index) is Some(Some(place)) && place.site == site {
+        record_reader(mut earliest, read, reader: Reader(value: user, order))
+      }
+    }
+  }
+  earliest
+}
+
+fn find_flag_sources(
+  values: arm64.Values,
+  function: ssa.LoweredFunction,
+  schedule: List[List[arm64.Scheduled]],
+) -> Map[ssa.ValueId, FlagSource] {
+  let places = find_places(count: function.values().length(), schedule)
+  var candidates = list_candidates(values, function, schedule, places)
+  mut candidates.sort_by_key_stable(fn(candidate) {
+    match candidate.consumer {
+      Some(consumer) => UInt64.maximum - consumer.order
+      None => 0
+    }
+  })
+  let earliest = find_earliest_readers(values, function, places, candidates)
+  var sources: Map[ssa.ValueId, FlagSource] = [:]
+  var limits: Map[ssa.ValueId, Option[UInt64]] = [:]
+  for candidate in candidates {
+    let arithmetic = candidate.source.arithmetic
+    let limit = match candidate.consumer {
+      Some(consumer) => (copy limits.get(consumer.value)).unwrap_or(Some(consumer.order))
+      None => None
+    }
+    let is_read_before = earliest.get(arithmetic) is Some(readers) && readers.reads_before(candidate.consumer, limit)
+    if !is_read_before && !limits.contains_key(arithmetic) {
+      mut sources.insert(candidate.condition, copy candidate.source)
+      mut limits.insert(arithmetic, limit)
+    }
+  }
+  sources
+}
+
+internal fn select_flag_sources(
+  values: arm64.Values,
+  function: ssa.LoweredFunction,
+  shared_targets: Set[UInt64],
+  schedule: mut List[List[arm64.Scheduled]],
+) -> Map[ssa.ValueId, FlagSource]
+  ensures schedule.length() == old(schedule.length())
+{
+  hoist_arithmetic(values, function, shared_targets, mut schedule)
+  find_flag_sources(values, function, schedule)
+}
+
+internal type JoinedTest(is_conjunction: Bool, test: ssa.ValueId)
+
+internal type JoinedTests(first: ssa.ValueId, rest: List[JoinedTest])
+
+let max_joined_tests: UInt64 = 8
+
+fn is_single_comparison(values: arm64.Values, value: ssa.ValueId) -> Bool {
+  values.has_one_user(value) && values.operation(value) is Some(Compare(..))
+}
+
+fn is_single_integer_test(values: arm64.Values, value: ssa.ValueId) -> Bool {
+  values.has_one_user(value) && values.operation(value) is Some(Compare(comparison: OfIntegers(..) | OfPointers(_), ..))
+}
+
+internal fn find_joined_tests(values: arm64.Values, value: ssa.ValueId) -> Option[JoinedTests] {
+  var rest: List[JoinedTest] = []
+  var joined = value
+  for _ in 0..max_joined_tests {
+    if is_single_comparison(values, joined) {
+      mut rest.reverse()
+      return Some(JoinedTests(first: joined, own rest))
+    }
+    let Some(Binary(operator: OnIntegers(operator, width: Bits8), left, right)) = values.operation(joined) else { return None }
+    if !values.has_one_user(joined) || !(operator is And | Or) { return None }
+    let tests_right = is_single_integer_test(values, right)
+    let test = if tests_right { right } else { left }
+    if !is_single_integer_test(values, test) { return None }
+    mut rest.push(JoinedTest(is_conjunction: operator is And, test))
+    joined = if tests_right { left } else { right }
+  }
+  None
+}
