@@ -1,0 +1,983 @@
+use prover.congruence
+use prover.logic
+use prover.solver
+use prover.solver.native.formula
+use prover.solver.native.matching
+use prover.solver.native.rational
+use prover.solver.native.satisfiability
+use prover.solver.native.simplex
+use prover.solver.native.translation
+use standard.math
+use standard.ordering
+
+type Limits(instances: UInt64, conflicts: UInt64, pivots: UInt64, generation: UInt64)
+
+fn choose_limits(budget: solver.Budget) -> Limits
+  cost time O(1)
+{
+  match budget {
+    Full => Limits(instances: 2000, conflicts: 1000, pivots: 2000, generation: 6)
+    Reduced => Limits(instances: 400, conflicts: 200, pivots: 400, generation: 4)
+  }
+}
+
+type Atom =
+  | Bounded(column: UInt64, limit: rational.Rational)
+  | Quantified
+  | Uninterpreted
+
+type Quantifier(
+  literal: satisfiability.Literal,
+  variables: List[logic.BoundVariable],
+  body: logic.Term,
+  triggers: List[matching.Trigger],
+  delay: UInt64,
+)
+
+type Instance(quantifier: logic.Term, values: List[logic.Term])
+
+type Scope(
+  class_changes: UInt64,
+  bound_changes: UInt64,
+  entered: UInt64,
+  processed: UInt64,
+  active: UInt64,
+  true_members: UInt64,
+  false_members: UInt64,
+)
+
+type Search(
+  formulas: formula.Formulas,
+  datatypes: Map[logic.Sort, translation.Datatype],
+  functions: Set[logic.Symbol],
+  limits: Limits,
+  sat: satisfiability.Sat,
+  classes: congruence.Congruence,
+  arithmetic: simplex.Simplex,
+  applications: matching.Applications,
+  atoms: List[Atom],
+  atom_terms: List[logic.Term],
+  variables: Map[logic.Term, UInt64],
+  defined: Set[satisfiability.Literal],
+  columns: Map[logic.Term, UInt64],
+  entered: List[logic.Term],
+  generations: Map[logic.Term, UInt64],
+  generation: UInt64,
+  integers: List[logic.Term],
+  linked: Set[(logic.Term, logic.Term)],
+  compared: Set[(logic.Term, logic.Term)],
+  constructed: Set[logic.Term],
+  axioms: List[logic.Term],
+  quantifiers: Map[logic.Term, Quantifier],
+  active: List[logic.Term],
+  skolemized: Set[logic.Term],
+  instances: Set[Instance],
+  scopes: List[Scope],
+  processed: UInt64,
+  true_members: UInt64,
+  false_members: UInt64,
+)
+
+fn find_literal(variables: Map[logic.Term, UInt64], arena: logic.Arena, term: logic.Term) -> Option[satisfiability.Literal]
+  uses Panic
+{
+  match arena.read_term(term) {
+    Unary(operator: Not, operand) => Some(satisfiability.Literal.of(variables.get(operand)?, is_positive: false))
+    _ => Some(satisfiability.Literal.of(variables.get(term)?, is_positive: true))
+  }
+}
+
+fn falsify_reasons(
+  variables: Map[logic.Term, UInt64],
+  arena: logic.Arena,
+  reasons: Set[logic.Term],
+) -> List[satisfiability.Literal]
+  uses Panic
+{
+  var falsified: List[satisfiability.Literal] = List.with_capacity(reasons.length())
+  for reason in reasons {
+    match find_literal(variables, arena, reason) {
+      Some(literal) => mut falsified.push(literal.negate())
+      None => Panic.crash("NativeSolver: reason ${reason.index} has no literal")
+    }
+  }
+  falsified
+}
+
+fn explain_literal(
+  variables: Map[logic.Term, UInt64],
+  arena: logic.Arena,
+  classes: congruence.Congruence,
+  term: logic.Term,
+  value: Bool,
+) -> List[satisfiability.Literal]
+  uses Panic, RunForever
+{
+  var reasons: Set[logic.Term] = []
+  classes.explain(arena, term, logic.boolean(value), mut reasons)
+  falsify_reasons(variables, arena, reasons)
+}
+
+type Verdict = Refuted | Saturated | Exhausted
+
+fn Search.atom_literal(mut self, term: logic.Term, atom: own Atom) -> satisfiability.Literal
+  uses Panic
+{
+  let variable = mut self.sat.add_variable()
+  mut self.atoms.push(own atom)
+  mut self.atom_terms.push(term)
+  mut self.variables.insert(term, value: variable)
+  satisfiability.Literal.of(variable, is_positive: true)
+}
+
+fn Search.reason_term(mut self, literal: satisfiability.Literal) -> logic.Term
+  uses Panic
+{
+  let term = self.atom_terms[literal.variable()]
+  if literal.is_positive() { term } else { logic.not(mut self.formulas.arena, term) }
+}
+
+fn Search.column_of(mut self, atom: logic.Term) -> UInt64
+  uses Panic, RunForever
+{
+  if self.columns.get(atom) is Some(column) {
+    return column
+  }
+  let column = mut self.arithmetic.add_column()
+  mut self.columns.insert(atom, value: column)
+  mut self.enter(atom)
+  column
+}
+
+fn Search.column_of_sum(mut self, sum: logic.Term) -> UInt64
+  uses Panic, RunForever
+{
+  if self.columns.get(sum) is Some(column) {
+    return column
+  }
+  let form = self.formulas.linear_difference(sum, logic.zero_term())
+  if form.terms.length() == 1 && form.terms[0].atom == sum {
+    return mut self.column_of(sum)
+  }
+  var addends: List[simplex.Addend] = List.with_capacity(form.terms.length())
+  for term in form.terms {
+    mut addends.push(simplex.Addend(
+      column: mut self.column_of(term.atom),
+      coefficient: rational.Rational.from_integer(term.coefficient),
+    ))
+  }
+  let column = mut self.arithmetic.define(addends)
+  mut self.columns.insert(sum, value: column)
+  column
+}
+
+fn Search.bound_literal(mut self, term: logic.Term, sum: logic.Term, limit: math.BigInteger) -> satisfiability.Literal
+  uses Panic, RunForever
+{
+  let column = mut self.column_of_sum(sum)
+  mut self.atom_literal(term, Atom.Bounded(column, limit: rational.Rational.from_integer(limit)))
+}
+
+fn Search.state(mut self, axiom: logic.Term) {
+  if axiom != logic.true_term() {
+    mut self.axioms.push(axiom)
+  }
+}
+
+fn Search.state_implication(mut self, premise: logic.Term, conclusion: logic.Term)
+  uses Panic
+{
+  let axiom = mut self.formulas.binary(logic.BinaryOperator.Implies, premise, conclusion)
+  mut self.state(axiom)
+}
+
+fn Search.state_equation(mut self, equation: logic.Term, left: logic.Term, right: logic.Term)
+  uses Panic
+{
+  let upper = mut self.formulas.at_most(left, right)
+  let lower = mut self.formulas.at_most(right, left)
+  mut self.state_implication(equation, upper)
+  mut self.state_implication(equation, lower)
+  let both = mut self.formulas.binary(logic.BinaryOperator.And, upper, lower)
+  mut self.state_implication(both, equation)
+}
+
+fn Search.state_conditional(mut self, term: logic.Term, condition: logic.Term, first: logic.Term, second: logic.Term)
+  uses Panic
+{
+  mut self.state_implication(condition, mut self.formulas.equal(term, first))
+  let excluded = logic.not(mut self.formulas.arena, condition)
+  mut self.state_implication(excluded, mut self.formulas.equal(term, second))
+}
+
+fn Search.state_division(mut self, dividend: logic.Term, divisor: logic.Term, is_truncated: Bool)
+  uses Panic
+{
+  let arena = mut self.formulas.arena
+  let zero = logic.zero_term()
+  let (quotient_operator, remainder_operator) = if is_truncated {
+    (logic.BinaryOperator.TruncatedDivide, logic.BinaryOperator.TruncatedRemainder)
+  } else {
+    (logic.BinaryOperator.Div, logic.BinaryOperator.Mod)
+  }
+  let quotient = mut arena.binary(quotient_operator, dividend, divisor)
+  let remainder = mut arena.binary(remainder_operator, dividend, divisor)
+  let product = mut self.formulas.multiply(divisor, quotient)
+  let total = mut self.formulas.binary(logic.BinaryOperator.Add, product, remainder)
+  let decomposition = mut self.formulas.equal(dividend, total)
+  let is_positive = mut self.formulas.below(zero, divisor)
+  let is_negative = mut self.formulas.below(divisor, zero)
+  let opposite = mut self.formulas.unary(logic.UnaryOperator.Negate, divisor)
+  let opposite_remainder = mut self.formulas.unary(logic.UnaryOperator.Negate, remainder)
+  for (sign, magnitude) in [(is_positive, divisor), (is_negative, opposite)] {
+    mut self.state_implication(sign, decomposition)
+    mut self.state_implication(sign, mut self.formulas.below(remainder, magnitude))
+    if is_truncated {
+      mut self.state_implication(sign, mut self.formulas.below(opposite_remainder, magnitude))
+      let is_nonnegative = mut self.formulas.at_most(zero, dividend)
+      let is_nonpositive = mut self.formulas.at_most(dividend, zero)
+      let keeps_nonnegative = mut self.formulas.binary(
+        logic.BinaryOperator.Implies, is_nonnegative, mut self.formulas.at_most(zero, remainder),
+      )
+      let keeps_nonpositive = mut self.formulas.binary(
+        logic.BinaryOperator.Implies, is_nonpositive, mut self.formulas.at_most(remainder, zero),
+      )
+      mut self.state_implication(sign, keeps_nonnegative)
+      mut self.state_implication(sign, keeps_nonpositive)
+    } else {
+      mut self.state_implication(sign, mut self.formulas.at_most(zero, remainder))
+    }
+  }
+}
+
+fn Search.find_datatype(self, constructor: logic.Symbol) -> Option[view translation.Datatype] {
+  let sort = self.formulas.symbol_sort(constructor)?
+  self.datatypes.get(sort)
+}
+
+fn Search.construct(mut self, constructor: logic.Constructor, term: logic.Term) -> logic.Term
+  uses Panic
+{
+  var fields: List[logic.Term] = List.with_capacity(constructor.fields.length())
+  for field in constructor.fields {
+    mut fields.push(mut self.formulas.arena.apply(field.symbol, arguments: [term]))
+  }
+  mut self.formulas.arena.apply(constructor.symbol, own fields)
+}
+
+fn Search.state_constructors(mut self, tested: logic.Symbol, term: logic.Term)
+  uses Panic
+{
+  let Some(datatype) = copy self.find_datatype(tested) else { return }
+  if !mut self.constructed.insert_new(term) {
+    return
+  }
+  var covered = logic.false_term()
+  for constructor in datatype.constructors {
+    let is_built = mut self.formulas.arena.is_constructor(constructor.symbol, term)
+    covered = mut self.formulas.binary(logic.BinaryOperator.Or, covered, is_built)
+    let construction = mut self.construct(constructor, term)
+    mut self.state_implication(is_built, mut self.formulas.equal(term, construction))
+  }
+  mut self.state(covered)
+}
+
+fn Search.note_entered(mut self, term: logic.Term)
+  uses Panic, RunForever
+{
+  match copy self.formulas.read(term) {
+    Apply(symbol, arguments) => {
+      mut self.applications.add(symbol, term)
+      if arguments.length() == 1
+        && self.formulas.arena.read_symbol(symbol) is Field(..)
+        && self.find_field_owner(symbol) is Some(constructor)
+      {
+        mut self.state_constructors(constructor, arguments[0])
+      }
+    }
+    Is(constructor, argument) => mut self.state_constructors(constructor, argument)
+    Ternary(operator: Ite, first, second, third) => mut self.state_conditional(term, first, second, third)
+    Binary(operator: Div | Mod, left, right) => mut self.state_division(left, right, is_truncated: false)
+    Binary(operator: TruncatedDivide | TruncatedRemainder, left, right) =>
+      mut self.state_division(left, right, is_truncated: true)
+    _ => {}
+  }
+  match self.formulas.kind_of(term) {
+    Integer => mut self.integers.push(term)
+    Boolean => if term != logic.true_term() && term != logic.false_term() {
+      let _ = mut self.encode(term, is_positive: true)
+      let _ = mut self.encode(term, is_positive: false)
+    }
+    Other => {}
+  }
+}
+
+fn Search.find_field_owner(self, field: logic.Symbol) -> Option[logic.Symbol]
+  uses Panic
+{
+  let Field(value_type, variant: None, ..) = self.formulas.arena.read_symbol(field) else { return None }
+  let constructor = self.formulas.arena.find_symbol(logic.SymbolNode.Constructor(value_type, variant: None))?
+  let datatype = self.find_datatype(constructor)?
+  if datatype.constructors.length() == 1 { Some(constructor) } else { None }
+}
+
+fn Search.equate_truth(mut self, term: logic.Term, literal: satisfiability.Literal)
+  uses Panic, RunForever
+{
+  let reason = mut self.reason_term(literal)
+  mut self.classes.equate(mut self.formulas.arena, term, logic.boolean(literal.is_positive()), reason)
+  if literal.is_positive()
+    && copy self.formulas.read(term) is Binary(operator: Equal, left, right)
+    && self.classes.contains(left)
+  {
+    mut self.classes.equate(mut self.formulas.arena, left, right, reason)
+  }
+}
+
+fn Search.register(mut self, term: logic.Term)
+  uses Panic, RunForever
+{
+  mut self.classes.register(mut self.formulas.arena, term)
+  if find_literal(self.variables, self.formulas.arena, term) is Some(literal)
+    && self.sat.value(literal) is Some(value)
+  {
+    mut self.equate_truth(term, if value { literal } else { literal.negate() })
+  }
+}
+
+fn Search.enter(mut self, term: logic.Term)
+  uses Panic, RunForever
+{
+  if self.generations.contains(term) {
+    return
+  }
+  mut self.generations.insert(term, value: self.generation)
+  if self.formulas.arena.has_quantifier(term) {
+    return
+  }
+  for operand in logic.list_operands(self.formulas.arena, term) {
+    mut self.enter(operand)
+  }
+  mut self.entered.push(term)
+  mut self.register(term)
+  mut self.note_entered(term)
+}
+
+fn Search.create_atom(mut self, term: logic.Term) -> satisfiability.Literal
+  uses Panic, RunForever
+{
+  match copy self.formulas.read(term) {
+    Binary(operator: LessEqual, left, right) if copy self.formulas.read(right) is Integer(value) =>
+      mut self.bound_literal(term, sum: left, limit: value)
+    Forall(..) | Exists(..) => mut self.atom_literal(term, Atom.Quantified)
+    Binary(operator: Equal, left, right) => {
+      let literal = mut self.atom_literal(term, Atom.Uninterpreted)
+      if self.formulas.kind_of(left) is Integer || self.formulas.kind_of(right) is Integer {
+        mut self.state_equation(term, left, right)
+      }
+      mut self.enter(term)
+      literal
+    }
+    _ => {
+      let literal = mut self.atom_literal(term, Atom.Uninterpreted)
+      mut self.enter(term)
+      literal
+    }
+  }
+}
+
+fn Search.is_equivalence(self, term: logic.Term) -> Bool
+  uses Panic
+{
+  self.formulas.read(term) is Binary(operator: Equal, left, ..) && self.formulas.kind_of(left) is Boolean
+}
+
+fn Search.collect_disjuncts(
+  self,
+  term: logic.Term,
+  is_positive: Bool,
+  disjuncts: mut List[(logic.Term, Bool)],
+)
+  uses Panic
+  decreases term.index
+{
+  match self.formulas.read(term), is_positive {
+    Unary(operator: Not, operand), _ => self.collect_disjuncts(operand, !is_positive, mut disjuncts)
+    Binary(operator: Or, left, right), true => {
+      self.collect_disjuncts(left, true, mut disjuncts)
+      self.collect_disjuncts(right, true, mut disjuncts)
+    }
+    Binary(operator: And, left, right), false => {
+      self.collect_disjuncts(left, false, mut disjuncts)
+      self.collect_disjuncts(right, false, mut disjuncts)
+    }
+    Binary(operator: Implies, left, right), true => {
+      self.collect_disjuncts(left, false, mut disjuncts)
+      self.collect_disjuncts(right, true, mut disjuncts)
+    }
+    _, _ => mut disjuncts.push((term, is_positive))
+  }
+}
+
+fn Search.encode(mut self, term: logic.Term, is_positive: Bool) -> satisfiability.Literal
+  uses Panic, RunForever
+{
+  if self.formulas.read(term) is Unary(operator: Not, operand) {
+    return mut self.encode(operand, !is_positive)
+  }
+  let is_connective = self.formulas.read(term) is Binary(operator: And | Or | Implies, ..) | Ternary(operator: Ite, ..)
+    || self.is_equivalence(term)
+  let literal = match find_literal(self.variables, self.formulas.arena, term) {
+    Some(known) => known
+    None => if is_connective {
+      mut self.atom_literal(term, Atom.Uninterpreted)
+    } else {
+      mut self.create_atom(term)
+    }
+  }
+  let polar = if is_positive { literal } else { literal.negate() }
+  if is_connective && mut self.defined.insert_new(polar) {
+    mut self.imply_formula([polar.negate()], term, is_positive)
+  }
+  polar
+}
+
+fn Search.add_clause(mut self, literals: List[satisfiability.Literal])
+  uses Panic, RunForever
+{
+  if mut self.sat.add_clause(literals) is Some(conflict) {
+    mut self.resolve(conflict)
+  }
+  mut self.synchronize()
+}
+
+fn Search.imply_formula(
+  mut self,
+  guards: List[satisfiability.Literal],
+  term: logic.Term,
+  is_positive: Bool,
+)
+  uses Panic, RunForever
+{
+  match copy self.formulas.read(term), is_positive {
+    Boolean(value), _ => {
+      if value != is_positive {
+        mut self.add_clause(guards)
+      }
+      return
+    }
+    Unary(operator: Not, operand), _ => {
+      mut self.imply_formula(guards, operand, !is_positive)
+      return
+    }
+    Binary(operator: And, left, right), true => {
+      mut self.imply_formula(guards, left, true)
+      mut self.imply_formula(guards, right, true)
+      return
+    }
+    Binary(operator: Or, left, right), false => {
+      mut self.imply_formula(guards, left, false)
+      mut self.imply_formula(guards, right, false)
+      return
+    }
+    Binary(operator: Implies, left, right), false => {
+      mut self.imply_formula(guards, left, true)
+      mut self.imply_formula(guards, right, false)
+      return
+    }
+    Binary(operator: Equal, left, right), _ if self.is_equivalence(term) => {
+      for sign in [true, false] {
+        var clause = copy guards
+        mut clause.push(mut self.encode(left, !sign))
+        mut clause.push(mut self.encode(right, sign == is_positive))
+        mut self.add_clause(clause)
+      }
+      return
+    }
+    Ternary(operator: Ite, first, second, third), _ => {
+      for (is_chosen, branch) in [(true, second), (false, third)] {
+        var clause = copy guards
+        mut clause.push(mut self.encode(first, !is_chosen))
+        mut clause.push(mut self.encode(branch, is_positive))
+        mut self.add_clause(clause)
+      }
+      return
+    }
+    _, _ => {}
+  }
+  var disjuncts: List[(logic.Term, Bool)] = []
+  self.collect_disjuncts(term, is_positive, mut disjuncts)
+  if disjuncts.length() == 1 && self.is_conjunction(disjuncts[0]) {
+    let (single, sign) = disjuncts[0]
+    mut self.imply_formula(guards, single, sign)
+    return
+  }
+  var clause = copy guards
+  for (disjunct, sign) in disjuncts {
+    if disjunct == logic.boolean(sign) {
+      return
+    }
+    if disjunct != logic.boolean(!sign) {
+      mut clause.push(mut self.encode(disjunct, sign))
+    }
+  }
+  mut self.add_clause(clause)
+}
+
+fn Search.is_conjunction(self, disjunct: (logic.Term, Bool)) -> Bool
+  uses Panic
+{
+  let (term, sign) = disjunct
+  match self.formulas.read(term), sign {
+    Binary(operator: And, ..), true => true
+    Binary(operator: Or | Implies, ..), false => true
+    _, _ => false
+  }
+}
+
+fn Search.synchronize(mut self)
+  uses Panic, RunForever
+{
+  let level = self.sat.level()
+  if self.scopes.length() > level {
+    let scope = self.scopes[level]
+    mut self.classes.revert(scope.class_changes)
+    mut self.arithmetic.revert(scope.bound_changes)
+    self.processed = scope.processed
+    self.true_members = scope.true_members
+    self.false_members = scope.false_members
+    mut self.active.truncate(scope.active)
+    mut self.scopes.truncate(level)
+    for index in scope.entered..self.entered.length() {
+      mut self.register(self.entered[index])
+    }
+  }
+}
+
+fn Search.resolve(mut self, conflict: List[satisfiability.Literal])
+  uses Panic, RunForever
+{
+  mut self.sat.resolve_conflict(conflict, fn(literal) {
+    explain_literal(
+      self.variables,
+      self.formulas.arena,
+      self.classes,
+      self.atom_terms[literal.variable()],
+      literal.is_positive(),
+    )
+  })
+  mut self.synchronize()
+}
+
+fn Search.decide(mut self, literal: satisfiability.Literal)
+  uses Panic
+{
+  mut self.scopes.push(Scope(
+    class_changes: self.classes.change_count(),
+    bound_changes: self.arithmetic.change_count(),
+    entered: self.entered.length(),
+    processed: self.processed,
+    active: self.active.length(),
+    true_members: self.true_members,
+    false_members: self.false_members,
+  ))
+  mut self.sat.decide(literal)
+}
+
+fn Search.skolemize(mut self, term: logic.Term, literal: satisfiability.Literal)
+  uses Panic, RunForever
+{
+  if !mut self.skolemized.insert_new(term) {
+    return
+  }
+  let (variables, body, is_universal) = match copy self.formulas.read(term) {
+    Forall(variables, body, ..) => (own variables, body, true)
+    Exists(variables, body) => (own variables, body, false)
+    _ => return
+  }
+  var bindings: List[formula.Binding] = List.with_capacity(variables.length())
+  for position, variable in variables.enumerate() {
+    let symbol = logic.make_arbitrary_symbol(mut self.formulas.arena, term, position)
+    mut self.formulas.declare(symbol, variable.sort)
+    mut bindings.push(formula.Binding(
+      symbol: variable.symbol,
+      value: mut self.formulas.arena.symbol_term(symbol),
+    ))
+  }
+  let witness = mut self.formulas.substitute(bindings, body)
+  mut self.imply_formula([literal.negate()], witness, is_positive: !is_universal)
+}
+
+fn Search.create_quantifier(mut self, term: logic.Term, literal: satisfiability.Literal) -> Quantifier
+  uses Panic, RunForever
+{
+  let (variables, stated, body) = match copy self.formulas.read(term) {
+    Forall(variables, triggers, body, ..) => (own variables, own triggers, body)
+    Exists(variables, body) => (own variables, [], logic.not(mut self.formulas.arena, body))
+    _ => Panic.crash("NativeSolver: term ${term.index} is no quantifier")
+  }
+  let groups = logic.choose_triggers(self.formulas.arena, self.functions, variables, stated, body)
+  let delay: UInt64 = if logic.triggers_have_growing_matching_loop(self.formulas.arena, variables, body, groups) {
+    2
+  } else if logic.is_implication_with_exists(self.formulas.arena, body) {
+    1
+  } else {
+    0
+  }
+  var triggers: List[matching.Trigger] = List.with_capacity(groups.length())
+  for group in groups {
+    mut triggers.push(group.map(fn(pattern) { matching.compile_pattern(self.formulas.arena, variables, pattern) }))
+  }
+  Quantifier(literal, own variables, body, own triggers, delay)
+}
+
+fn Search.activate(mut self, term: logic.Term, literal: satisfiability.Literal)
+  uses Panic, RunForever
+{
+  mut self.active.push(term)
+  if self.quantifiers.contains(term) {
+    return
+  }
+  let quantifier = mut self.create_quantifier(term, literal)
+  var ground: List[logic.Term] = []
+  for trigger in quantifier.triggers {
+    for pattern in trigger { matching.list_ground_terms(pattern, mut ground) }
+  }
+  mut self.quantifiers.insert(term, value: own quantifier)
+  for operand in ground { mut self.enter(operand) }
+}
+
+fn Search.assert_literal(mut self, literal: satisfiability.Literal) -> Option[List[satisfiability.Literal]]
+  uses Panic, RunForever
+{
+  let term = self.atom_terms[literal.variable()]
+  let is_true = literal.is_positive()
+  match copy self.atoms[literal.variable()] {
+    Bounded(column, limit) => {
+      let conflict = if is_true {
+        mut self.arithmetic.assert_upper(column, limit, literal)
+      } else {
+        mut self.arithmetic.assert_lower(column, limit.add(rational.Rational.one), literal)
+      }
+      if own conflict is Some(reasons) {
+        return Some(reasons.map(fn(reason) { reason.negate() }))
+      }
+    }
+    Quantified => {
+      if is_true == (self.formulas.read(term) is Forall(..)) {
+        mut self.activate(term, literal)
+      } else {
+        mut self.skolemize(term, literal)
+      }
+      return None
+    }
+    Uninterpreted => {}
+  }
+  if self.classes.contains(term) {
+    mut self.equate_truth(term, literal)
+  }
+  None
+}
+
+fn Search.imply_members(mut self, value: Bool)
+  uses Panic
+{
+  let members = self.classes.members(logic.boolean(value))
+  let start = if value { self.true_members } else { self.false_members }
+  for index in start..members.length() {
+    if self.variables.get(members[index]) is Some(variable) {
+      mut self.sat.imply(satisfiability.Literal.of(variable, is_positive: value))
+    }
+  }
+  let count = self.classes.members(logic.boolean(value)).length()
+  if value {
+    self.true_members = count
+  } else {
+    self.false_members = count
+  }
+}
+
+fn Search.has_arithmetic_content(self, term: logic.Term) -> Bool
+  uses Panic
+{
+  self.formulas.linear_difference(term, logic.zero_term()).terms.all(fn(part) { self.columns.contains(part.atom) })
+}
+
+fn Search.link_integers(mut self) -> Bool
+  uses Panic, RunForever
+{
+  var has_linked = false
+  for index in 0..self.integers.length() {
+    let term = self.integers[index]
+    let root = self.classes.root(term)
+    if root == term || !self.classes.contains(term) || self.linked.contains((term, root)) {
+      continue
+    }
+    if !self.has_arithmetic_content(term) || !self.has_arithmetic_content(root) {
+      continue
+    }
+    mut self.linked.insert((term, root))
+    let equation = mut self.formulas.equal(term, root)
+    if equation == logic.true_term() {
+      continue
+    }
+    var reasons: Set[logic.Term] = []
+    self.classes.explain(self.formulas.arena, term, root, mut reasons)
+    let guards = falsify_reasons(self.variables, self.formulas.arena, reasons)
+    mut self.imply_formula(guards, equation, is_positive: true)
+    has_linked = true
+  }
+  has_linked
+}
+
+fn Search.assert_axioms(mut self) -> Bool
+  uses Panic, RunForever
+{
+  let has_axioms = !self.axioms.is_empty()
+  while mut self.axioms.try_pop() is Some(axiom) {
+    mut self.imply_formula([], axiom, is_positive: true)
+  }
+  has_axioms
+}
+
+fn Search.find_conflict(mut self) -> Option[List[satisfiability.Literal]]
+  uses Panic, RunForever
+{
+  while !self.sat.is_unsatisfiable {
+    if mut self.sat.propagate() is Some(conflict) {
+      return Some(own conflict)
+    }
+    if self.processed < self.sat.trail.length() {
+      let literal = self.sat.trail[self.processed]
+      self.processed += 1
+      if mut self.assert_literal(literal) is Some(conflict) {
+        return Some(own conflict)
+      }
+      continue
+    }
+    if self.classes.explain_contradiction(self.formulas.arena) is Some(reasons) {
+      return Some(falsify_reasons(self.variables, self.formulas.arena, reasons))
+    }
+    mut self.imply_members(true)
+    mut self.imply_members(false)
+    if self.processed < self.sat.trail.length() || mut self.assert_axioms() || mut self.link_integers() {
+      continue
+    }
+    match mut self.arithmetic.check(self.limits.pivots) {
+      Infeasible(reasons) => return Some(reasons.map(fn(reason) { reason.negate() }))
+      Feasible | Exhausted => return None
+    }
+  }
+  None
+}
+
+fn Search.generation_of(self, term: logic.Term) -> UInt64 {
+  copy self.generations.get(term).unwrap_or(0)
+}
+
+fn Search.instantiate_quantifier(mut self, term: logic.Term, generation_limit: UInt64) -> UInt64
+  uses Panic, RunForever
+{
+  let quantifier = copy self.quantifiers[term]
+  var count: UInt64 = 0
+  for trigger in quantifier.triggers {
+    let substitutions = self.applications.match_trigger(
+      self.formulas.arena, self.classes, trigger, variable_count: quantifier.variables.length(),
+    )
+    for substitution in substitutions {
+      let values: List[logic.Term] = substitution.filter_map(fn(value) { copy value })
+      if values.length() != quantifier.variables.length() {
+        continue
+      }
+      let generation = values.map(fn(value) { self.generation_of(value) }).maximum().unwrap_or(0) + 1 + quantifier.delay
+      if generation > generation_limit
+        || self.instances.length() >= self.limits.instances
+        || !mut self.instances.insert_new(Instance(quantifier: term, values: copy values))
+      {
+        continue
+      }
+      var bindings: List[formula.Binding] = List.with_capacity(values.length())
+      for variable, value in quantifier.variables.zip(values) {
+        mut bindings.push(formula.Binding(symbol: variable.symbol, value))
+      }
+      let instance = mut self.formulas.substitute(bindings, quantifier.body)
+      self.generation = generation
+      mut self.imply_formula([quantifier.literal.negate()], instance, is_positive: true)
+      self.generation = 0
+      count += 1
+    }
+  }
+  count
+}
+
+fn Search.instantiate(mut self, generation_limit: UInt64) -> Bool
+  uses Panic, RunForever
+{
+  var count: UInt64 = 0
+  let active = copy self.active
+  for term in active {
+    count += mut self.instantiate_quantifier(term, generation_limit)
+  }
+  count > 0
+}
+
+fn Search.is_exhausted(self) -> Bool
+  uses Panic
+{
+  self.instances.length() >= self.limits.instances
+    || self.sat.conflict_count >= self.limits.conflicts
+    || self.arithmetic.pivot_count >= self.limits.pivots
+}
+
+fn Search.branch_on_fraction(mut self) -> Bool
+  uses Panic, RunForever
+{
+  var fractional: Option[(logic.Term, math.BigInteger)] = None
+  for term, column in self.columns {
+    let value = self.arithmetic.value(column)
+    if !value.is_integer() {
+      fractional = Some((term, value.floor()))
+      break
+    }
+  }
+  let Some((term, floor)) = own fractional else { return false }
+  let limit = mut self.formulas.arena.integer(own floor)
+  let below = mut self.formulas.at_most(term, limit)
+  let literal = mut self.encode(below, is_positive: true)
+  if self.sat.value(literal) is None {
+    mut self.decide(literal)
+    return true
+  }
+  false
+}
+
+fn Search.model_value(self, term: logic.Term) -> Option[rational.Rational]
+  uses Panic
+{
+  let form = self.formulas.linear_difference(term, logic.zero_term())
+  var value = rational.Rational.from_integer(form.constant)
+  for part in form.terms {
+    let column = self.columns.get(part.atom)?
+    value = value.add(rational.Rational.from_integer(part.coefficient).multiply(self.arithmetic.value(column)))
+  }
+  Some(own value)
+}
+
+type Candidate(symbol: logic.Symbol, position: UInt64, value: rational.Rational)
+
+fn Search.find_shared_value(self) -> Option[(logic.Term, logic.Term)]
+  uses Panic
+{
+  var representatives: Map[Candidate, logic.Term] = [:]
+  for application in self.entered {
+    let Apply(symbol, arguments) = self.formulas.read(application) else { continue }
+    for position, argument in arguments.enumerate() {
+      if !(self.formulas.kind_of(argument) is Integer) {
+        continue
+      }
+      let Some(value) = self.model_value(argument) else { continue }
+      let other = mut representatives.get_or_insert(Candidate(symbol, position, own value), default: argument)
+      if !self.classes.are_equal(argument, other) && !self.compared.contains((other, argument)) {
+        return Some((other, argument))
+      }
+    }
+  }
+  None
+}
+
+fn Search.share_equality(mut self) -> Bool
+  uses Panic, RunForever
+{
+  let Some((left, right)) = self.find_shared_value() else { return false }
+  mut self.compared.insert((left, right))
+  let equation = mut self.formulas.equal(left, right)
+  if equation != logic.false_term() {
+    let _ = mut self.encode(equation, is_positive: true)
+  }
+  true
+}
+
+fn Search.run(mut self) -> Verdict
+  uses Panic, RunForever
+{
+  var generation_limit: UInt64 = 1
+  while !self.sat.is_unsatisfiable {
+    if mut self.find_conflict() is Some(conflict) {
+      mut self.resolve(conflict)
+      continue
+    }
+    if self.sat.is_unsatisfiable {
+      break
+    }
+    if self.is_exhausted() {
+      return Verdict.Exhausted
+    }
+    if self.sat.level() == 0 && mut self.instantiate(ordering.min(generation_limit, 2)) {
+      continue
+    }
+    if mut self.sat.find_decision() is Some(literal) {
+      mut self.decide(literal)
+      continue
+    }
+    if mut self.branch_on_fraction() || mut self.share_equality() || mut self.instantiate(generation_limit) {
+      continue
+    }
+    if generation_limit >= self.limits.generation {
+      return Verdict.Saturated
+    }
+    generation_limit += 1
+  }
+  Verdict.Refuted
+}
+
+fn create_search(translated: own translation.TranslatedQuery, limits: Limits) -> Search {
+  Search(
+    formulas: own translated.formulas,
+    datatypes: own translated.datatypes,
+    functions: own translated.functions,
+    limits,
+    sat: satisfiability.Sat.create(),
+    classes: congruence.Congruence.create(),
+    arithmetic: simplex.Simplex.create(),
+    applications: matching.Applications.create(),
+    atoms: [],
+    atom_terms: [],
+    variables: [:],
+    defined: [],
+    columns: [:],
+    entered: [],
+    generations: [:],
+    generation: 0,
+    integers: [],
+    linked: [],
+    compared: [],
+    constructed: [],
+    axioms: [],
+    quantifiers: [:],
+    active: [],
+    skolemized: [],
+    instances: [],
+    scopes: [],
+    processed: 0,
+    true_members: 0,
+    false_members: 0,
+  )
+}
+
+public fn solve(arena: logic.Arena, request: solver.Request) -> Result[solver.Answer, String]
+  uses Panic, RunForever
+{
+  var translated = translation.translate_query(arena, request.query)
+  let assertions = copy translated.assertions
+  var search = create_search(own translated, choose_limits(request.budget))
+  mut search.enter(logic.true_term())
+  mut search.enter(logic.false_term())
+  for assertion in assertions {
+    mut search.imply_formula([], assertion, is_positive: true)
+  }
+  match mut search.run() {
+    Refuted => Ok(solver.Answer.Proven)
+    Saturated => Ok(solver.Answer.Unknown(reason: solver.Unknown.Incomplete(reason: "NativeSolver: saturated")))
+    Exhausted => Ok(solver.Answer.Unknown(reason: solver.Unknown.OutOfSteps))
+  }
+}
