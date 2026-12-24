@@ -1,0 +1,213 @@
+use backend.ssa
+use backend.stack_slots.timeline
+use standard.numbers.integers
+
+internal type Event(item: UInt64, block: UInt64, time: UInt64, is_end: Bool)
+
+internal type BlockedEdge(item: UInt64, edge: UInt64)
+
+internal type Direction = Forward | Backward
+
+type Source(block: UInt64, edge: UInt64)
+
+type Flow(sources: List[List[Source]], points: timeline.Timeline)
+
+type BlockWords(begun: UInt64, ended: UInt64, entered: UInt64, left: UInt64)
+
+type Sweep(live: UInt64, begun: List[UInt64], segments: List[List[timeline.Segment]])
+
+let items_per_word: UInt64 = 64
+
+fn mask_of(item: UInt64) -> UInt64
+  cost time O(1)
+{
+  1 << (item % items_per_word)
+}
+
+fn holds(word: UInt64, item: UInt64) -> Bool
+  cost time O(1)
+{
+  (word & mask_of(item)) != 0
+}
+
+fn create_flow(blocks: List[ssa.Block], points: timeline.Timeline, direction: Direction) -> Option[Flow] {
+  let count = blocks.length()
+  var sources: List[List[Source]] = List.filled([], count)
+  var edge: UInt64 = 0
+  for index, block in blocks.enumerate() {
+    for position in 0..block.terminator.edge_count() {
+      let target = block.terminator.edge(position).target.index
+      let (reached, source) = match direction {
+        Forward => (target, index)
+        Backward => (timeline.mirror(index, count)?, timeline.mirror(target, count)?)
+      }
+      mut sources.get_mut(reached)?.push(Source(block: source, edge))
+      edge = integers.checked_add(edge, 1)?
+    }
+  }
+  Some(Flow(own sources, points: if direction is Backward { points.mirrored()? } else { copy points }))
+}
+
+fn mirror_event(event: Event, block_count: UInt64, length: UInt64) -> Option[Event] {
+  Some(event with (block: timeline.mirror(event.block, block_count)?, time: timeline.mirror(event.time, length)?))
+}
+
+fn group_by_word(
+  events: List[Event], item_count: UInt64, block_count: UInt64, length: UInt64, direction: Direction,
+) -> Option[List[List[Event]]] {
+  var by_word: List[List[Event]] = List.filled([], count: item_count / items_per_word + 1)
+  match direction {
+    Forward => for event in events { mut by_word.get_mut(event.item / items_per_word)?.push(event) }
+    Backward => for event in events.reversed() {
+      mut by_word.get_mut(event.item / items_per_word)?.push(mirror_event(event, block_count, length)?)
+    }
+  }
+  Some(own by_word)
+}
+
+fn summarize_blocks(events: List[Event], block_count: UInt64) -> List[BlockWords] {
+  var words = List.filled(BlockWords(begun: 0, ended: 0, entered: 0, left: 0), count: block_count)
+  for event in events {
+    if mut words.get_mut(event.block) is Some(block) {
+      let mask = mask_of(event.item)
+      if event.is_end {
+        block.begun = block.begun & ~mask
+        block.ended = block.ended | mask
+      } else {
+        block.begun = block.begun | mask
+      }
+    }
+  }
+  words
+}
+
+fn propagate(words: mut List[BlockWords], sources: List[List[Source]], blocked: Map[UInt64, UInt64]) -> Bool {
+  var is_changed = false
+  for index, listed in sources.enumerate() {
+    var entered: UInt64 = 0
+    for source in listed {
+      if words.get(source.block) is Some(leaving) {
+        entered = entered | (leaving.left & ~(copy blocked.get(source.edge)).unwrap_or(0))
+      }
+    }
+    if mut words.get_mut(index) is Some(block) {
+      let left = block.begun | (entered & ~block.ended)
+      is_changed = is_changed || entered != block.entered || left != block.left
+      block.entered = entered
+      block.left = left
+    }
+  }
+  is_changed
+}
+
+fn Sweep.begin(mut self, bit: UInt64, time: UInt64) {
+  if !holds(self.live, bit) && mut self.begun.get_mut(bit) is Some(first) {
+    first = time
+    self.live = self.live | mask_of(bit)
+  }
+}
+
+fn Sweep.end(mut self, bit: UInt64, last: UInt64) {
+  if holds(self.live, bit)
+    && self.begun.get(bit) is Some(first)
+    && timeline.span(first, last) is Some(segment)
+    && mut self.segments.get_mut(bit) is Some(listed)
+  {
+    mut listed.push(segment)
+  }
+  self.live = self.live & ~mask_of(bit)
+}
+
+fn Sweep.align(mut self, live: UInt64, start: UInt64) {
+  let changed = live ^ self.live
+  if changed == 0 { return }
+  for bit in 0..items_per_word {
+    if holds(changed, bit) {
+      if holds(live, bit) {
+        mut self.begin(bit, time: start)
+      } else if start > 0 {
+        mut self.end(bit, last: start - 1)
+      }
+    }
+  }
+}
+
+fn Flow.trace_word(
+  self, events: List[Event], blocked: Map[UInt64, UInt64],
+) -> Option[List[List[timeline.Segment]]]
+  uses Panic
+{
+  var words = summarize_blocks(events, block_count: self.sources.length())
+  var rounds = words.length()
+  while propagate(mut words, self.sources, blocked)
+    decreases rounds
+  {
+    if rounds == 0 { Panic.crash("compiler bug: the liveness of a function does not reach a fixpoint") }
+    rounds -= 1
+  }
+  var sweep = Sweep(
+    live: 0, begun: List.filled(0, count: items_per_word), segments: List.filled([], count: items_per_word),
+  )
+  var next: UInt64 = 0
+  for index, block in words.enumerate() {
+    mut sweep.align(live: block.entered, start: self.points.starts.get(index)?)
+    while events.get(next) is Some(event) && event.block == index
+      decreases events.length() - next
+    {
+      if event.is_end {
+        mut sweep.end(event.item % items_per_word, last: event.time)
+      } else {
+        mut sweep.begin(event.item % items_per_word, time: event.time)
+      }
+      next += 1
+    }
+  }
+  mut sweep.align(live: 0, start: self.points.length)
+  Some(own sweep.segments)
+}
+
+fn mirror_segments(segments: List[timeline.Segment], length: UInt64) -> Option[List[timeline.Segment]] {
+  var mirrored: List[timeline.Segment] = List.with_capacity(segments.length())
+  for segment in segments.reversed() {
+    mut mirrored.push(timeline.span(first: timeline.mirror(segment.last, length)?, last: timeline.mirror(segment.first, length)?)?)
+  }
+  Some(own mirrored)
+}
+
+internal fn trace_segments(
+  blocks: List[ssa.Block],
+  points: timeline.Timeline,
+  direction: Direction,
+  item_count: UInt64,
+  events: List[Event],
+  blocked: List[BlockedEdge],
+) -> Option[List[List[timeline.Segment]]]
+  uses Panic
+  ensures result is Some(by_item) ==> by_item.length() == item_count
+{
+  let flow = create_flow(blocks, points, direction)?
+  let by_word = group_by_word(events, item_count, block_count: blocks.length(), length: points.length, direction)?
+  var blocked_by_word: List[Map[UInt64, UInt64]] = List.filled([:], count: by_word.length())
+  for (item, edge) in blocked {
+    let masks = mut blocked_by_word.get_mut(item / items_per_word)?
+    let earlier = (copy masks.get(edge)).unwrap_or(0)
+    mut masks.insert(edge, earlier | mask_of(item))
+  }
+  var by_item: List[List[timeline.Segment]] = List.filled([], count: item_count)
+  for word, listed in by_word.enumerate()
+    invariant by_item.length() == item_count
+  {
+    if listed.is_empty() { continue }
+    let first = integers.checked_multiply(word, items_per_word)?
+    for bit, segments in flow.trace_word(listed, blocked_by_word.get(word)?)?.enumerate()
+      invariant by_item.length() == item_count
+    {
+      if mut by_item.get_mut(integers.checked_add(first, bit)?) is Some(traced) {
+        traced = timeline.merge_segments(
+          if direction is Backward { mirror_segments(segments, points.length)? } else { copy segments },
+        )
+      }
+    }
+  }
+  Some(own by_item)
+}

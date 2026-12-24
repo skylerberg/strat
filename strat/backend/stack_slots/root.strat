@@ -1,19 +1,12 @@
 use backend.ssa
 use backend.stack_slots.cells
 use backend.stack_slots.contents_liveness
+use backend.stack_slots.lifetimes
 use backend.stack_slots.live_ranges
-use backend.stack_slots.named_liveness
 use backend.stack_slots.skyline
 use backend.stack_slots.timeline
 use standard.numbers.integers
 use standard.ordering
-
-type Position =
-  | Entry
-  | Step(index: UInt64)
-  | Exit
-
-type Point(block: UInt64, position: Position)
 
 public type Placement(offsets: List[UInt64], bytes: UInt64)
   invariant bytes <= ssa.greatest_stack_bytes
@@ -34,9 +27,7 @@ type Request(slot: UInt64, bytes: UInt64, alignment: UInt64, segments: List[time
 
 fn measure_duration(segments: List[timeline.Segment]) -> Option[UInt64] {
   var duration: UInt64 = 0
-  for segment in segments {
-    duration = integers.checked_add(duration, segment.last - segment.first)?
-  }
+  for segment in segments { duration = integers.checked_add(duration, segment.last - segment.first)? }
   Some(duration)
 }
 
@@ -47,82 +38,56 @@ fn compare_requests(first: Request, second: Request) -> Ordering {
   by_duration.then(by_alignment).then(by_size)
 }
 
-fn list_requests(slots: List[ssa.Slot], ranges: live_ranges.LiveRanges) -> Option[List[Request]] {
+fn list_requests(slots: List[ssa.Slot], by_slot: List[List[timeline.Segment]]) -> Option[List[Request]] {
   var requests: List[Request] = []
-  for index, segments in ranges.by_slot.enumerate() {
-    if !segments.is_empty() && slots.get(index) is Some((bytes, alignment)) {
-      mut requests.push(
-        Request(slot: index, bytes, alignment, segments: copy segments, duration: measure_duration(segments)?),
-      )
+  for slot, segments in by_slot.enumerate() {
+    if !segments.is_empty() && slots.get(slot) is Some((bytes, alignment)) {
+      mut requests.push(Request(slot, bytes, alignment, segments: copy segments, duration: measure_duration(segments)?))
     }
   }
   mut requests.sort_by_stable(compare_requests)
   Some(own requests)
 }
 
-fn find_lowest_offset(heights: skyline.Skyline, segments: List[timeline.Segment]) -> UInt64
-  requires heights.width <= skyline.greatest_width
-{
-  var lowest: UInt64 = 0
-  for (first, last) in segments {
-    if last < heights.width {
-      lowest = ordering.max(lowest, heights.height_over(first, last))
-    }
-  }
-  lowest
-}
-
-fn occupy(heights: mut skyline.Skyline, segments: List[timeline.Segment], height: UInt64)
+fn choose_offsets(draft: ssa.Draft, by_slot: List[List[timeline.Segment]], width: UInt64) -> Option[Placement]
   uses Panic
-  requires heights.width <= skyline.greatest_width
-  ensures heights.width == old(heights.width)
-{
-  for (first, last) in segments
-    invariant heights.width == old(heights.width)
-  {
-    if last >= heights.width {
-      Panic.crash("compiler bug: a stack slot lives beyond the end of its function")
-    }
-    mut heights.raise(first, last, height)
-  }
-}
-
-fn choose_offsets(draft: ssa.Draft, ranges: live_ranges.LiveRanges) -> Option[Placement]
-  uses Panic
+  requires 1 <= width && width <= skyline.greatest_width
   ensures result is Some(placement) ==>
     placement.offsets.length() == draft.header.slots.length()
       && (forall i in 0..draft.header.slots.length() => placement.offsets[i] <= placement.bytes)
 {
-  let slots = draft.header.slots
-  if slots.is_empty() {
-    return Some(Placement(offsets: [], bytes: 0))
-  }
-  let width = ranges.points.length
-  if width == 0 || width > skyline.greatest_width {
-    return None
-  }
   let access_counts = cells.count_accesses(draft)?
   var heights = skyline.Skyline.over(width)
   var placed: List[cells.PlacedSlot] = []
-  for (slot, bytes, alignment, segments, ..) in list_requests(slots, ranges)?
+  for (slot, bytes, alignment, segments, ..) in list_requests(draft.header.slots, by_slot)?
     invariant heights.width == width
   {
-    let lowest = find_lowest_offset(heights, segments)
-    if lowest > ssa.greatest_stack_bytes {
-      return None
-    }
+    let lowest = heights.height_over(segments)
+    if lowest > ssa.greatest_stack_bytes { return None }
     let offset = align_up(lowest, alignment)
-    if offset > ssa.greatest_stack_bytes || bytes > ssa.greatest_stack_bytes - offset {
-      return None
-    }
+    if offset > ssa.greatest_stack_bytes || bytes > ssa.greatest_stack_bytes - offset { return None }
     let end = offset + bytes
-    occupy(mut heights, segments, height: end)
+    mut heights.raise(segments, height: end)
     if offset < end && slot < access_counts.length() {
       mut placed.push(cells.PlacedSlot(slot, offset, end, alignment, access_count: access_counts[slot]))
     }
   }
-  let packing = cells.pack_densest_first(placed, slot_count: slots.length())?
+  let packing = cells.pack_densest_first(placed, slot_count: draft.header.slots.length())?
   Some(Placement(offsets: own packing.offsets, bytes: packing.bytes))
+}
+
+fn trace_lifetimes(draft: ssa.Draft) -> Option[(timeline.Timeline, lifetimes.Lifetimes)]
+  uses Panic
+  ensures result is Some((points, _)) ==> 1 <= points.length && points.length <= skyline.greatest_width
+{
+  if !(forall i in 0..draft.blocks.length() => ssa.block_is_declared(draft.header, draft.blocks[i])) {
+    let named = ssa.print_symbol(draft.header.function.symbol)
+    Panic.crash("compiler bug: ${named} refers to a place that it does not declare")
+  }
+  let points = timeline.Timeline.over(draft.blocks)?
+  if points.length == 0 || points.length > skyline.greatest_width { return None }
+  let slot_lifetimes = lifetimes.find_lifetimes(draft, points)?
+  Some((own points, own slot_lifetimes))
 }
 
 public fn place_slots(draft: ssa.Draft) -> Option[Placement]
@@ -131,9 +96,11 @@ public fn place_slots(draft: ssa.Draft) -> Option[Placement]
     placement.offsets.length() == draft.header.slots.length()
       && (forall i in 0..draft.header.slots.length() => placement.offsets[i] <= placement.bytes)
 {
-  let ranges = live_ranges.find_live_ranges(draft)?
-  let placement = choose_offsets(draft, ranges)?
-  if verify_placement(draft, placement) is Err(issue) {
+  if draft.header.slots.is_empty() { return Some(Placement(offsets: [], bytes: 0)) }
+  let (points, slot_lifetimes) = trace_lifetimes(draft)?
+  let by_slot = live_ranges.find_live_ranges(draft, points, slot_lifetimes)?
+  let placement = choose_offsets(draft, by_slot, width: points.length)?
+  if check_placement(draft, placement, points, slot_lifetimes)? is Err(issue) {
     let named = ssa.print_symbol(draft.header.function.symbol)
     Panic.crash("compiler bug: invalid stack slot placement in ${named}: ${issue.describe()}")
   }
@@ -142,241 +109,74 @@ public fn place_slots(draft: ssa.Draft) -> Option[Placement]
 
 type PlacementIssue =
   | WrongSlotCount(expected: UInt64, actual: UInt64)
-  | UnknownPlace
   | Misaligned(slot: ssa.SlotId, offset: UInt64, alignment: UInt64)
   | OutOfBounds(slot: ssa.SlotId, offset: UInt64, bytes: UInt64, total: UInt64)
-  | Overlap(
-    first: ssa.SlotId,
-    second: ssa.SlotId,
-    block: ssa.BlockId,
-    position: Position,
-    first_offset: UInt64,
-    first_bytes: UInt64,
-    second_offset: UInt64,
-    second_bytes: UInt64,
-  )
-
-fn describe_position(position: Position) -> String {
-  match position {
-    Entry => "entry"
-    Step(index) => "step ${index}"
-    Exit => "exit"
-  }
-}
+  | Overlap(slot: ssa.SlotId, offset: UInt64, occupied: UInt64)
 
 fn PlacementIssue.describe(self) -> String {
   match self {
-    UnknownPlace => "a step or an edge refers to a place that the function lacks"
     WrongSlotCount(expected, actual) => "expected ${expected} slot offsets, got ${actual}"
     Misaligned(slot, offset, alignment) => "slot s${slot.index} at ${offset} is not aligned to ${alignment}"
     OutOfBounds(slot, offset, bytes, total) => "slot s${slot.index} at ${offset}..+${bytes} exceeds frame size ${total}"
-    Overlap(first, second, block, position, first_offset, first_bytes, second_offset, second_bytes) =>
-      "slots s${first.index} (${first_offset}..+${first_bytes}) and s${second.index} (${second_offset}..+${second_bytes}) overlap at b${block.index} ${describe_position(position)}"
+    Overlap(slot, offset, occupied) =>
+      "slot s${slot.index} at ${offset} overlaps a live slot that ends at ${occupied}"
   }
 }
 
-type SlotRange(slot: UInt64, offset: UInt64, end: UInt64)
-  invariant offset <= end
+type LiveSlot(slot: UInt64, offset: UInt64, end: UInt64, segments: List[timeline.Segment])
 
-type Frame(placement: view Placement, slots: view List[ssa.Slot])
-
-fn Frame.locate(self, slot: UInt64) -> Result[SlotRange, PlacementIssue] {
-  let named = ssa.SlotId(slot)
-  let total = self.placement.bytes
-  let (Some(offset), Some((bytes, alignment))) = (self.placement.offsets.get(slot), self.slots.get(slot)) else {
-    return Err(PlacementIssue.WrongSlotCount(expected: self.slots.length(), actual: self.placement.offsets.length()))
-  }
-  if offset % alignment != 0 {
-    return Err(PlacementIssue.Misaligned(slot: named, offset, alignment))
-  }
-  if offset > total || bytes > total - offset {
-    return Err(PlacementIssue.OutOfBounds(slot: named, offset, bytes, total))
-  }
-  Ok(SlotRange(slot, offset, end: offset + bytes))
-}
-
-fn find_overlap(first: SlotRange, second: SlotRange, block: UInt64, position: Position) -> Result[Unit, PlacementIssue] {
-  if first.end <= second.offset || second.end <= first.offset {
-    return Ok(Unit)
-  }
-  Err(
-    PlacementIssue.Overlap(
-      first: ssa.SlotId(first.slot),
-      second: ssa.SlotId(second.slot),
-      block: ssa.BlockId(block),
-      position,
-      first_offset: first.offset,
-      first_bytes: first.end - first.offset,
-      second_offset: second.offset,
-      second_bytes: second.end - second.offset,
-    ),
-  )
-}
-
-type ActiveSlots(frame: Frame, order: List[UInt64], ranks: List[UInt64], occupied: List[UInt64])
-
-fn ActiveSlots.empty(frame: Frame) -> ActiveSlots {
-  let count = frame.slots.length()
-  var order = List.generate(count, fn(slot) { slot })
-  mut order.sort_by_key_stable(fn(slot) { (copy frame.placement.offsets.get(slot)).unwrap_or(0) })
-  var ranks: List[UInt64] = List.filled(0, count)
-  for rank, slot in order.enumerate() {
-    if mut ranks.get_mut(slot) is Some(position) {
-      position = rank
-    }
-  }
-  ActiveSlots(frame, own order, own ranks, occupied: List.filled(0, count: count / 64 + 1))
-}
-
-fn ActiveSlots.find_before(self, rank: UInt64) -> Option[UInt64] {
-  var index = rank / 64
-  var word = self.occupied.get(index)? & ((1 << (rank % 64)) - 1)
-  while word == 0
-    decreases index
-  {
-    if index == 0 {
-      return None
-    }
-    index -= 1
-    word = self.occupied.get(index)?
-  }
-  copy self.order.get(integers.checked_add(integers.checked_multiply(index, 64)?, 63 - integers.leading_zeros(word))?)
-}
-
-fn ActiveSlots.find_after(self, rank: UInt64) -> Option[UInt64] {
-  var index = rank / 64
-  let through_rank: UInt64 = (1 << (rank % 64)) | ((1 << (rank % 64)) - 1)
-  var word = self.occupied.get(index)? & ~through_rank
-  while word == 0
-    decreases self.occupied.length() - index
-  {
-    index = integers.checked_add(index, 1)?
-    word = self.occupied.get(index)?
-  }
-  copy self.order.get(integers.checked_add(integers.checked_multiply(index, 64)?, integers.trailing_zeros(word))?)
-}
-
-fn ActiveSlots.require_disjoint(
-  self,
-  first: Option[UInt64],
-  second: Option[UInt64],
-  place: Place,
-) -> Result[Unit, PlacementIssue] {
-  if first is Some(lower) && second is Some(upper) {
-    find_overlap(self.frame.locate(lower)?, self.frame.locate(upper)?, place.block, place.position)?
-  }
-  Ok(Unit)
-}
-
-fn ActiveSlots.enter(mut self, slot: UInt64, place: Place) -> Result[Unit, PlacementIssue] {
-  let range = self.frame.locate(slot)?
-  if range.offset < range.end && self.ranks.get(slot) is Some(rank) {
-    self.require_disjoint(self.find_before(rank), Some(slot), place)?
-    self.require_disjoint(Some(slot), self.find_after(rank), place)?
-    if mut self.occupied.get_mut(rank / 64) is Some(word) {
-      word = word | (1 << (rank % 64))
-    }
-  }
-  Ok(Unit)
-}
-
-fn ActiveSlots.leave(mut self, slot: UInt64) {
-  if self.ranks.get(slot) is Some(rank) && mut self.occupied.get_mut(rank / 64) is Some(word) {
-    word = word & ~(1 << (rank % 64))
-  }
-}
-
-type Place(block: UInt64, position: Position)
-
-fn locate_time(points: timeline.Timeline, time: UInt64) -> Place {
-  var low: UInt64 = 0
-  var high = points.starts.length()
-  while high - low > 1
-    invariant low <= high && high <= points.starts.length()
-    decreases high - low
-  {
-    let middle = low + (high - low) / 2
-    if points.starts[middle] <= time {
-      low = middle
-    } else {
-      high = middle
-    }
-  }
-  let position = match (points.starts.get(low), points.ends.get(low)) {
-    (Some(start), Some(end)) => if time <= start {
-      Position.Entry
-    } else if time >= end {
-      Position.Exit
-    } else {
-      Position.Step(time - start - 1)
-    }
-    _ => Position.Entry
-  }
-  Place(block: low, position)
-}
-
-type Change(time: UInt64, is_end: Bool, slot: UInt64, is_named: Bool)
-
-type Liveness(changes: List[Change], ended: Set[UInt64])
-
-fn add_changes(changes: mut List[Change], slot: UInt64, segments: List[timeline.Segment], is_named: Bool) {
-  for (first, last) in segments {
-    mut changes.push(Change(time: first, is_end: false, slot, is_named))
-    mut changes.push(Change(time: last, is_end: true, slot, is_named))
-  }
-}
-
-fn find_liveness(draft: ssa.Draft, points: timeline.Timeline) -> Option[Liveness]
-  uses Panic
-  requires forall i in 0..draft.blocks.length() => ssa.block_is_declared(draft.header, draft.blocks[i])
-{
-  var by_slot: List[List[timeline.Segment]] = List.filled([], count: draft.header.slots.length())
-  for region, segments in contents_liveness.list_region_liveness(draft, points)?.enumerate() {
-    for place in draft.regions.get(region)?.places {
-      if place.slot() is Some(slot) {
-        mut by_slot.get_mut(slot.index)?.append_items(segments)
-      }
-    }
-  }
-  var changes: List[Change] = []
-  for slot, segments in by_slot.enumerate() {
-    add_changes(mut changes, slot, timeline.merge_segments(copy segments), is_named: false)
-  }
-  let named = named_liveness.trace_named_slots(draft, points)?
-  for slot, segments in named.by_slot.enumerate() {
-    add_changes(mut changes, slot, segments, is_named: true)
-  }
-  mut changes.sort_by(fn(first, second) {
-    ordering.compare(first.time, second.time).then(ordering.compare(first.is_end, second.is_end))
-  })
-  Some(Liveness(own changes, ended: copy named.ended))
-}
-
-fn verify_placement(draft: ssa.Draft, placement: Placement) -> Result[Unit, PlacementIssue]
-  uses Panic
-{
-  let slots = draft.header.slots
+fn locate_slots(
+  slots: List[ssa.Slot], placement: Placement, by_slot: List[List[timeline.Segment]],
+) -> Result[List[LiveSlot], PlacementIssue] {
   if placement.offsets.length() != slots.length() {
     return Err(PlacementIssue.WrongSlotCount(expected: slots.length(), actual: placement.offsets.length()))
   }
-  if !(forall i in 0..draft.blocks.length() => ssa.block_is_declared(draft.header, draft.blocks[i])) {
-    return Err(PlacementIssue.UnknownPlace)
-  }
-  let points = timeline.Timeline.over(draft.blocks).ok_or(PlacementIssue.UnknownPlace)?
-  let (changes, ended) = find_liveness(draft, points).ok_or(PlacementIssue.UnknownPlace)?
-  var holds_contents: List[Bool] = List.filled(false, count: slots.length())
-  var is_named: List[Bool] = List.generate(slots.length(), fn(slot) { !ended.contains(slot) })
-  var active = ActiveSlots.empty(Frame(placement, slots))
-  for change in changes {
-    let flags = if change.is_named { mut is_named } else { mut holds_contents }
-    if mut flags.get_mut(change.slot) is Some(flag) {
-      flag = !change.is_end
-    }
-    if change.is_end {
-      mut active.leave(change.slot)
-    } else if holds_contents.get(change.slot) == Some(true) && is_named.get(change.slot) == Some(true) {
-      mut active.enter(change.slot, locate_time(points, change.time))?
+  var located: List[LiveSlot] = []
+  for index, (bytes, alignment) in slots.enumerate()
+    invariant placement.offsets.length() == slots.length()
+  {
+    let offset = placement.offsets[index]
+    let slot = ssa.SlotId(index)
+    if by_slot.get(index) is Some(segments) && !segments.is_empty() {
+      if offset % alignment != 0 { return Err(PlacementIssue.Misaligned(slot, offset, alignment)) }
+      if offset > placement.bytes || bytes > placement.bytes - offset {
+        return Err(PlacementIssue.OutOfBounds(slot, offset, bytes, total: placement.bytes))
+      }
+      if bytes > 0 { mut located.push(LiveSlot(slot: index, offset, end: offset + bytes, segments: copy segments)) }
     }
   }
-  Ok(Unit)
+  mut located.sort_by_key_stable(fn(live) { live.offset })
+  Ok(own located)
+}
+
+fn find_overlap(located: List[LiveSlot], width: UInt64) -> Option[PlacementIssue]
+  uses Panic
+  requires 1 <= width && width <= skyline.greatest_width
+{
+  var heights = skyline.Skyline.over(width)
+  for (slot, offset, end, segments) in located
+    invariant heights.width == width
+  {
+    let occupied = heights.height_over(segments)
+    if occupied > offset { return Some(PlacementIssue.Overlap(slot: ssa.SlotId(slot), offset, occupied)) }
+    mut heights.raise(segments, height: end)
+  }
+  None
+}
+
+fn check_placement(
+  draft: ssa.Draft, placement: Placement, points: timeline.Timeline, slot_lifetimes: lifetimes.Lifetimes,
+) -> Option[Result[Unit, PlacementIssue]]
+  uses Panic
+  requires 1 <= points.length && points.length <= skyline.greatest_width
+{
+  let by_slot = slot_lifetimes.gather_slots(draft, contents_liveness.list_region_liveness(draft, points)?)
+  let located = match locate_slots(draft.header.slots, placement, by_slot) {
+    Ok(located) => own located
+    Err(issue) => return Some(Err(own issue))
+  }
+  match find_overlap(located, width: points.length) {
+    Some(issue) => Some(Err(own issue))
+    None => Some(Ok(Unit))
+  }
 }
