@@ -1,0 +1,192 @@
+use backend.emission
+use backend.expansion
+use backend.layout
+use backend.meaning
+use backend.numbers
+use backend.scalar
+use backend.scalar.pieces
+use backend.ssa
+use backend.values
+
+let word_width: scalar.Width = scalar.Width.Bits64
+let word: scalar.Scalar = scalar.Scalar.Integer(word_width)
+let vector: scalar.Scalar = scalar.Scalar.Vector(lane: scalar.VectorLane.Unsigned64, width: scalar.VectorWidth.Bits128)
+let most_separate_elements: UInt64 = 8
+let most_straight_bytes: UInt64 = 128
+
+public type Count = Known(count: UInt64) | Computed(count: ssa.ValueId)
+
+public type ElementLoop(target: values.Location, loop: emission.Loop, position: ssa.ValueId, done: emission.Point)
+
+public fn start_elements(
+  writer: mut emission.Writer, buffer: expansion.Buffer, first: ssa.ValueId, stop: ssa.ValueId,
+) -> ElementLoop uses Panic {
+  let entry = mut writer.start_loop([first], types: [word])
+  let position = entry.parameters[0]
+  let is_inside = numbers.compare_words(
+    mut writer, meaning.IntegerComparison.Less(scalar.Signedness.Unsigned), left: position, right: stop,
+  )
+  let arms = mut writer.branch(is_inside)
+  mut writer.resume(arms.yes)
+  ElementLoop(target: buffer.locate_element(mut writer, position), loop: entry.loop, position, done: arms.no)
+}
+
+fn ElementLoop.advance(self, writer: mut emission.Writer, distance: UInt64) {
+  let step = numbers.make_constant(mut writer, word, bits: distance)
+  mut writer.repeat(self.loop, [numbers.add_words(mut writer, left: self.position, right: step)])
+  mut writer.resume(self.done)
+}
+
+public fn ElementLoop.write(
+  self, layouts: layout.Layouts, writer: mut emission.Writer, value: values.Value,
+) uses Panic {
+  values.write_value(layouts, mut writer, self.target, value, is_move: true)
+  self.advance(mut writer, distance: 1)
+}
+
+fn convert_to_bits(writer: mut emission.Writer, precision: meaning.Precision, value: ssa.ValueId) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Convert(conversion: meaning.Conversion.FloatToBits(precision), value))
+}
+
+fn read_bits(writer: mut emission.Writer, value: ssa.ValueId, type: scalar.Scalar) -> Option[ssa.ValueId] {
+  let (stored, width) = match type {
+    Integer(width) => (value, width)
+    Float32 => (convert_to_bits(mut writer, meaning.Precision.Single, value), scalar.Width.Bits32)
+    Float64 => (convert_to_bits(mut writer, meaning.Precision.Double, value), scalar.Width.Bits64)
+    Pointer | Vector(..) => return None
+  }
+  let unsigned = scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width)
+  Some(numbers.resize_integer(mut writer, stored, source: unsigned, target: word_width))
+}
+
+fn pack_element(writer: mut emission.Writer, value: values.Value) -> Option[ssa.ValueId] {
+  match value {
+    Nothing | Stored(..) => None
+    Scalar(held, type) => read_bits(mut writer, held.value(), type)
+    Parts(parts, ..) => {
+      var packed = numbers.make_constant(mut writer, word, bits: 0)
+      for part in parts {
+        if part.offset() >= word_width.bytes() { return None }
+        let bits = read_bits(mut writer, part.value(), part.scalar())?
+        let distance = numbers.make_constant(mut writer, word, bits: 8 * part.offset())
+        let shifted = numbers.combine_integers(mut writer, meaning.IntegerBinary.ShiftLeft, word_width, left: bits, right: distance)
+        packed = numbers.combine_integers(mut writer, meaning.IntegerBinary.Or, word_width, left: packed, right: shifted)
+      }
+      Some(packed)
+    }
+  }
+}
+
+fn find_repetition(size: UInt64) -> Option[UInt64] {
+  match size {
+    1 => Some(0x0101_0101_0101_0101)
+    2 => Some(0x0001_0001_0001_0001)
+    4 => Some(0x0000_0001_0000_0001)
+    8 => Some(1)
+    _ => None
+  }
+}
+
+fn repeat_in_word(
+  layouts: layout.Layouts, writer: mut emission.Writer, value: values.Value, size: UInt64,
+) -> Option[ssa.ValueId] uses Panic {
+  let repetition = find_repetition(size)?
+  let packed = match value {
+    Stored(location, layout: stored) => pack_element(mut writer, values.load_value(layouts, mut writer, location, stored))
+    held => pack_element(mut writer, held)
+  }?
+  let ones = numbers.make_constant(mut writer, word, bits: repetition)
+  Some(numbers.combine_integers(mut writer, meaning.IntegerBinary.Multiply, word_width, left: packed, right: ones))
+}
+
+fn repeat_in_vector(writer: mut emission.Writer, repeated: ssa.ValueId) -> ssa.ValueId {
+  mut writer.compute(
+    ssa.Operation.VectorUnary(
+      operator: meaning.VectorUnary.Splat, lane: scalar.VectorLane.Unsigned64, width: scalar.VectorWidth.Bits128, value: repeated,
+    ),
+  )
+}
+
+fn store_piece(writer: mut emission.Writer, target: values.Location, bytes: UInt64, repeated: ssa.ValueId) uses Panic {
+  if bytes == pieces.largest_piece {
+    return target.store(mut writer, vector, values.make_number(repeat_in_vector(mut writer, repeated)))
+  }
+  let width = match bytes {
+    1 => scalar.Width.Bits8
+    2 => scalar.Width.Bits16
+    4 => scalar.Width.Bits32
+    _ => scalar.Width.Bits64
+  }
+  let unsigned = scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width: word_width)
+  let stored = numbers.resize_integer(mut writer, repeated, source: unsigned, target: width)
+  target.store(mut writer, scalar.Scalar.Integer(width), values.make_number(stored))
+}
+
+fn fill_with_vectors(
+  writer: mut emission.Writer, buffer: expansion.Buffer, first: ssa.ValueId, stop: ssa.ValueId, repeated: ssa.ValueId,
+) uses Panic {
+  let elements = pieces.largest_piece / buffer.element.size
+  let distance = numbers.make_constant(mut writer, word, bits: elements)
+  let last = numbers.subtract_words(mut writer, left: stop, right: distance)
+  let filling = start_elements(mut writer, buffer, first, stop: last)
+  store_piece(mut writer, filling.target, bytes: pieces.largest_piece, repeated)
+  filling.advance(mut writer, distance: elements)
+  store_piece(mut writer, buffer.locate_element(mut writer, last), bytes: pieces.largest_piece, repeated)
+}
+
+fn fill_separately(
+  layouts: layout.Layouts, writer: mut emission.Writer, buffer: expansion.Buffer, first: ssa.ValueId, stop: ssa.ValueId,
+  value: values.Value,
+) uses Panic {
+  start_elements(mut writer, buffer, first, stop).write(layouts, mut writer, value)
+}
+
+fn locate_from(
+  writer: mut emission.Writer, buffer: expansion.Buffer, first: ssa.ValueId, distance: UInt64,
+) -> values.Location uses Panic {
+  let offset = numbers.make_constant(mut writer, word, bits: distance)
+  buffer.locate_element(mut writer, numbers.add_words(mut writer, left: first, right: offset))
+}
+
+public fn fill_elements(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  buffer: expansion.Buffer,
+  first: ssa.ValueId,
+  count: Count,
+  value: values.Value,
+) uses Panic {
+  let size = buffer.element.size
+  if size == 0 { return }
+  if count is Known(known) && known <= most_separate_elements {
+    for index in 0..known {
+      values.write_value(layouts, mut writer, locate_from(mut writer, buffer, first, distance: index), value, is_move: true)
+    }
+    return
+  }
+  let counted = match count {
+    Known(known) => numbers.make_constant(mut writer, word, bits: known)
+    Computed(computed) => computed
+  }
+  let stop = numbers.add_words(mut writer, left: first, right: counted)
+  let Some(repeated) = repeat_in_word(layouts, mut writer, value, size) else {
+    return fill_separately(layouts, mut writer, buffer, first, stop, value)
+  }
+  if count is Known(known) {
+    let bytes = known * size
+    if bytes > most_straight_bytes { return fill_with_vectors(mut writer, buffer, first, stop, repeated) }
+    for piece in pieces.cut(bytes, most_in_tail: 1) {
+      let target = locate_from(mut writer, buffer, first, distance: piece.offset / size)
+      store_piece(mut writer, target, piece.bytes, repeated)
+    }
+    return
+  }
+  let fewest = numbers.make_constant(mut writer, word, bits: pieces.largest_piece / size)
+  let arms = mut writer.branch(numbers.compare_words(mut writer, numbers.is_at_most, left: fewest, right: counted))
+  mut writer.resume(arms.yes)
+  fill_with_vectors(mut writer, buffer, first, stop, repeated)
+  let filled = writer.leave([])
+  mut writer.resume(arms.no)
+  fill_separately(layouts, mut writer, buffer, first, stop, value)
+  let _ = mut writer.join([own filled, writer.leave([])], types: [])
+}

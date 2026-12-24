@@ -1,0 +1,213 @@
+use backend.meaning
+use backend.optimization.addresses
+use backend.optimization.expressions
+use backend.optimization.loop_crossings
+use backend.optimization.memory_walks
+use backend.optimization.scoped_map
+use backend.optimization.settled_memory
+use backend.optimization.statics
+use backend.scalar
+use backend.ssa
+use backend.ssa.block_states
+use backend.ssa.checker
+use backend.symbol
+
+type AvailableLoad(output: ssa.ValueId, block: ssa.BlockId)
+
+internal type Memory(
+  function: view checker.Function,
+  statics: statics.StaticReads,
+  settled: settled_memory.SettledMemory,
+  crossings: loop_crossings.LoopCrossings,
+  written: Map[ssa.ValueId, memory_walks.Predecessor],
+  loaded: scoped_map.ScopedMap[memory_walks.Read, AvailableLoad],
+  holding_slots: Set[ssa.ValueId],
+  current: block_states.BlockStates,
+  visited: List[Option[UInt64]],
+)
+
+internal fn Memory.over(function: view checker.Function, known: view statics.Statics) -> Memory
+  views function, known
+{
+  let draft = function.draft()
+  Memory(
+    function, statics: statics.StaticReads.create(known, draft.header),
+    settled: settled_memory.find_settled_memory(function),
+    crossings: loop_crossings.LoopCrossings.of(function.graph()), written: [:], loaded: scoped_map.ScopedMap.empty(),
+    holding_slots: [], current: block_states.BlockStates.create(draft.regions.length()),
+    visited: List.filled(None, count: draft.blocks.length()),
+  )
+}
+
+internal fn Memory.enter_from(mut self, source: UInt64) {
+  if self.visited.get(source) is Some(Some(position)) && position < self.current.block_count() {
+    mut self.current.revisit(position)
+  }
+}
+
+internal fn Memory.leave(mut self, block: UInt64) {
+  if block < self.visited.length() { self.visited[block] = Some(self.current.block_count()) }
+  mut self.current.leave()
+}
+
+internal fn Memory.hold(mut self, values: List[ssa.Value], contents: ssa.ValueId) {
+  if ssa.find_region(values, contents) is Some(region) { mut self.current.set(region.index, Some(contents)) }
+}
+
+internal fn Memory.added_referents(own self) -> List[symbol.Referent] {
+  (own self.statics).added_referents()
+}
+
+fn Memory.read_static(
+  mut self, simplifier: mut expressions.Simplifier, address: addresses.Address, type: scalar.Scalar,
+) -> Option[ssa.ValueId]
+  uses Panic
+{
+  let Symbol(referent) = address.origin else { return None }
+  if !address.indices.is_empty() { return None }
+  let held = mut self.statics.read(statics.StaticAddress(referent, offset: address.offset), type)?
+  Some(mut simplifier.simplify(held))
+}
+
+fn extract(
+  simplifier: mut expressions.Simplifier, value: ssa.ValueId, source: scalar.Width, target: scalar.Width, byte: UInt64,
+) -> ssa.ValueId
+  requires byte < 8
+{
+  let amount = mut simplifier.values.constant(scalar.Scalar.Integer(source), bits: 8 * byte)
+  let lowered = mut simplifier.simplify(ssa.Operation.Binary(
+    operator: meaning.Binary.OnIntegers(
+      operator: meaning.IntegerBinary.ShiftRight(scalar.Signedness.Unsigned), width: source,
+    ),
+    left: value, right: amount,
+  ))
+  mut simplifier.simplify(ssa.Operation.Convert(
+    conversion: meaning.Conversion.TruncateInteger(source, target), value: lowered,
+  ))
+}
+
+fn point_to(simplifier: mut expressions.Simplifier, origin: memory_walks.CopyOrigin) -> ssa.ValueId {
+  let zero = mut simplifier.values.constant(meaning.word, bits: 0)
+  mut simplifier.simplify(ssa.Operation.ElementAddress(
+    base: origin.base, index: zero, stride: 1, offset: origin.offset.to_signed_bits(),
+  ))
+}
+
+fn Memory.find_available(self, read: memory_walks.Read, user: ssa.BlockId) -> Option[ssa.ValueId] {
+  let earlier = self.loaded.get(read)?
+  if self.crossings.separate(self.function.graph(), definition: earlier.block, user) { None } else { Some(earlier.output) }
+}
+
+internal fn Memory.find_last_contents(self, address: ssa.ValueId, user: ssa.BlockId, step_index: UInt64) -> Option[ssa.ValueId] {
+  self.settled.find_last_contents(self.function, address, block: user, step_index)
+}
+
+fn zero_of(simplifier: mut expressions.Simplifier, type: scalar.Scalar) -> ssa.ValueId {
+  match type {
+    Vector(lane, width) =>
+      mut simplifier.values.compute(ssa.Operation.VectorConstant(lane, width, bits: meaning.VectorBits.zero()))
+    _ => mut simplifier.values.constant(type, bits: 0)
+  }
+}
+
+internal type LoadOutcome = Value(value: ssa.ValueId) | Read(step: ssa.Step)
+
+internal fn Memory.load(
+  mut self, simplifier: mut expressions.Simplifier, user: ssa.BlockId, type: scalar.Scalar, address: ssa.ValueId,
+  contents: ssa.ValueId, last_contents: Option[ssa.ValueId],
+) -> LoadOutcome
+  uses Panic
+{
+  let values = simplifier.values.table.values()
+  let access = addresses.Access(address: addresses.locate(values, refined: [:], address), type)
+  let searched = last_contents.unwrap_or(contents)
+  let loaded = memory_walks.find_loaded_value(self.written, values, self.current, copy access, contents: searched)
+  let (read, origin): (memory_walks.Read, Option[memory_walks.CopyOrigin]) = match own loaded {
+    Known(value) if !self.holding_slots.contains(value) => return LoadOutcome.Value(value)
+    Bitcast(value, conversion) if !self.holding_slots.contains(value) =>
+      return LoadOutcome.Value(mut simplifier.simplify(ssa.Operation.Convert(conversion, value)))
+    Subword(value, source_width, target_width, byte_offset) if !self.holding_slots.contains(value) && byte_offset < 8 =>
+      return LoadOutcome.Value(extract(mut simplifier, value, source_width, target_width, byte_offset))
+    Zero(zero) => return LoadOutcome.Value(zero_of(mut simplifier, zero))
+    HeldBy(read, origin) => (own read, own origin)
+    Known(..) | Bitcast(..) | Subword(..) => (memory_walks.Read(own access, contents: searched), None)
+  }
+  if mut self.read_static(mut simplifier, read.access.address, type) is Some(held) { return LoadOutcome.Value(held) }
+  if self.find_available(read, user) is Some(earlier) { return LoadOutcome.Value(earlier) }
+  let output = mut simplifier.values.add(ssa.Value.Output(ssa.ValueType.Scalar(type)))
+  mut self.loaded.insert(read, AvailableLoad(output, block: user))
+  LoadOutcome.Read(match origin {
+    Some(source) => ssa.Step.Load(output, address: point_to(mut simplifier, source), contents: source.source_contents)
+    None => ssa.Step.Load(output, address, contents)
+  })
+}
+
+internal type CopyOutcome =
+  | Redundant
+  | Constant(value: ssa.ValueId)
+  | From(address: ssa.ValueId, contents: ssa.ValueId)
+
+fn Memory.read_copied(
+  mut self, simplifier: mut expressions.Simplifier, source: addresses.Address, bytes: UInt64,
+) -> Option[ssa.ValueId]
+  uses Panic
+{
+  let width = match bytes {
+    1 => scalar.Width.Bits8
+    2 => scalar.Width.Bits16
+    4 => scalar.Width.Bits32
+    8 => scalar.Width.Bits64
+    _ => return None
+  }
+  let number = mut self.read_static(mut simplifier, source, scalar.Scalar.Integer(width))
+  if number is None && width is Bits64 {
+    mut self.read_static(mut simplifier, source, scalar.Scalar.Pointer)
+  } else {
+    number
+  }
+}
+
+internal fn Memory.copy(
+  mut self, simplifier: mut expressions.Simplifier, target: ssa.ValueId, source: ssa.ValueId, bytes: ssa.ValueId,
+  overwritten: ssa.ValueId, contents: ssa.ValueId,
+) -> CopyOutcome
+  uses Panic
+{
+  let values = simplifier.values.table.values()
+  let target_address = addresses.locate(values, refined: [:], address: target)
+  let source_address = addresses.locate(values, refined: [:], address: source)
+  let count = simplifier.values.table.constant_of(bytes)
+  if (target_address == source_address && overwritten == contents) || count == Some(0) { return CopyOutcome.Redundant }
+  let unchanged = CopyOutcome.From(address: source, contents)
+  let Some(size) = count else { return unchanged }
+  if memory_walks.find_copy_origin(self.written, address: target_address, bytes: size, contents: overwritten) is Some(held)
+    && held.source == source_address
+    && held.source_contents == contents
+  {
+    return CopyOutcome.Redundant
+  }
+  let origin = memory_walks.find_copy_origin(self.written, address: source_address, bytes: size, contents)
+  if origin is Some(held) && held.source == target_address && held.source_contents == overwritten {
+    return CopyOutcome.Redundant
+  }
+  let constant = match origin {
+    Some(held) => mut self.read_copied(mut simplifier, held.source, size)
+    None => mut self.read_copied(mut simplifier, source_address, size)
+  }
+  if constant is Some(value) { return CopyOutcome.Constant(value) }
+  match own origin {
+    Some(held) if held.is_readable(simplifier.values.table.values(), self.current) =>
+      CopyOutcome.From(address: point_to(mut simplifier, held), contents: held.source_contents)
+    _ => unchanged
+  }
+}
+
+internal fn Memory.record(mut self, values: List[ssa.Value], original: ssa.Step, step: ssa.Step) {
+  if original is Store(value: stored, ..) && step is Store(value, ..) && self.function.reaches_slot(stored) {
+    mut self.holding_slots.insert(value)
+  }
+  if memory_walks.describe_write(self.function.draft().header, values, refined: [:], step) is Some(write) {
+    mut self.written.insert(write.output, copy write.predecessor)
+  }
+  memory_walks.record_live_contents(mut self.current, values, step)
+}

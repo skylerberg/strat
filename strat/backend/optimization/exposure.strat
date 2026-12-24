@@ -1,17 +1,237 @@
 use backend.optimization.control
+use backend.optimization.memory_walks
 use backend.ssa
+use backend.ssa.block_states
 use backend.ssa.dominance
+use backend.ssa.graph
 use backend.ssa.graph_walks
 
-internal type Exposure(value: ssa.ValueId, replacement: ssa.ValueId, adds_parameter: Bool)
+internal type BlockSets(members: List[List[UInt64]], owners: List[Option[UInt64]])
 
-internal fn add_parameter(values: mut List[ssa.Value], value: ssa.ValueId) -> Option[Exposure] {
-  let type = match values.get(value.index)? {
+internal fn BlockSets.over(members: own List[List[UInt64]], block_count: UInt64) -> BlockSets {
+  var owners: List[Option[UInt64]] = List.filled(None, count: block_count)
+  for number, set in members.enumerate() {
+    for index in set { if index < owners.length() { owners[index] = Some(number) } }
+  }
+  BlockSets(own members, own owners)
+}
+
+internal fn BlockSets.owner_of(self, block: ssa.BlockId) -> Option[UInt64] {
+  self.owners.get(block.index).unwrap_or(None)
+}
+
+internal type SetUses(origins: List[Option[UInt64]], is_used_inside: List[Bool], is_used_outside: List[Bool])
+
+internal fn SetUses.varies_in(self, value: ssa.ValueId, set: UInt64) -> Bool {
+  self.origins.get(value.index) == Some(Some(set))
+}
+
+fn find_origins(values: List[ssa.Value], blocks: List[ssa.Block], sets: BlockSets) -> List[Option[UInt64]] {
+  var origins: List[Option[UInt64]] = List.filled(None, count: values.length())
+  for index, block in blocks.enumerate() {
+    let owner = sets.owner_of(ssa.BlockId(index))
+    if owner is None { continue }
+    for parameter in block.parameters { if parameter.index < origins.length() { origins[parameter.index] = owner } }
+    for step in block.steps {
+      for output in step.definitions() { if output.index < origins.length() { origins[output.index] = owner } }
+    }
+  }
+  for index, value in values.enumerate() {
+    let Computed(operation) = value else { continue }
+    var latest: Option[UInt64] = None
+    for position in 0..operation.operand_count() {
+      let Some(Some(origin)) = origins.get(operation.operand(position).index) else { continue }
+      if latest is Some(known) && known >= origin { continue }
+      latest = Some(origin)
+    }
+    if index < origins.length() { origins[index] = latest }
+  }
+  own origins
+}
+
+fn SetUses.record(mut self, value: ssa.ValueId, user: Option[UInt64]) {
+  let Some(Some(origin)) = self.origins.get(value.index) else { return }
+  if user == Some(origin) {
+    if value.index < self.is_used_inside.length() { self.is_used_inside[value.index] = true }
+  } else if value.index < self.is_used_outside.length() {
+    self.is_used_outside[value.index] = true
+  }
+}
+
+fn list_uses(block: ssa.Block) -> List[ssa.ValueId] {
+  var used = control.list_block_uses(block)
+  for position in 0..block.terminator.edge_count() { mut used.append_items(block.terminator.edge(position).arguments) }
+  own used
+}
+
+internal fn trace_uses(values: List[ssa.Value], blocks: List[ssa.Block], sets: BlockSets) -> SetUses {
+  let count = values.length()
+  var uses = SetUses(
+    origins: find_origins(values, blocks, sets), is_used_inside: List.filled(false, count),
+    is_used_outside: List.filled(false, count),
+  )
+  for index, block in blocks.enumerate() {
+    let user = sets.owner_of(ssa.BlockId(index))
+    for value in list_uses(block) { mut uses.record(value, user) }
+    for step in block.steps {
+      if step is Refine(claim: DivisorOf(dividend, ..), ..) { mut uses.record(dividend, user: None) }
+    }
+  }
+  for distance in 1..count + 1 {
+    let index = count - distance
+    let Computed(operation) = values[index] else { continue }
+    let origin = uses.origins.get(index).unwrap_or(None)
+    for position in 0..operation.operand_count() {
+      let operand = operation.operand(position)
+      if uses.is_used_inside.get(index) == Some(true) { mut uses.record(operand, user: origin) }
+      if uses.is_used_outside.get(index) == Some(true) { mut uses.record(operand, user: None) }
+    }
+  }
+  own uses
+}
+
+type Definition(value: ssa.ValueId, block: ssa.BlockId, claim: Option[ssa.Claim])
+
+fn list_definitions(blocks: List[ssa.Block], set: List[UInt64]) -> List[Definition] {
+  var definitions: List[Definition] = []
+  for index in set {
+    let Some(entered) = blocks.get(index) else { continue }
+    let block = ssa.BlockId(index)
+    for parameter in entered.parameters { mut definitions.push(Definition(value: parameter, block, claim: None)) }
+    for step in entered.steps {
+      if step is Refine(output, claim, ..) {
+        mut definitions.push(Definition(value: output, block, claim: Some(copy claim)))
+      } else {
+        for output in step.definitions() { mut definitions.push(Definition(value: output, block, claim: None)) }
+      }
+    }
+  }
+  own definitions
+}
+
+type SetExit(set: UInt64, block: ssa.BlockId)
+
+fn list_exits(sets: BlockSets, dominators: dominance.Dominators) -> List[SetExit] {
+  let dominated = dominators.link_dominated()
+  var exits: List[SetExit] = []
+  for number, set in sets.members.enumerate() {
+    for index in set {
+      if index >= dominated.owner_count() { continue }
+      for child in dominated.list(index) {
+        if child < dominators.block_count() && sets.owner_of(ssa.BlockId(child)) != Some(number) {
+          mut exits.push(SetExit(set: number, block: ssa.BlockId(child)))
+        }
+      }
+    }
+  }
+  own exits
+}
+
+fn list_changed_regions(values: List[ssa.Value], definitions: List[Definition]) -> List[ssa.RegionId] {
+  definitions.filter_map(fn(definition) { ssa.find_region(values, definition.value) }).distinct()
+}
+
+fn count_regions(values: List[ssa.Value]) -> UInt64 {
+  var count: UInt64 = 0
+  for value in values {
+    if value is Parameter(Contents(region)) | Output(Contents(region)) && region.index >= count && region.index < UInt64.maximum {
+      count = region.index + 1
+    }
+  }
+  count
+}
+
+fn find_entering_contents(
+  values: List[ssa.Value], blocks: List[ssa.Block], flow: graph.Graph, exits: List[SetExit],
+  changed: List[List[ssa.RegionId]],
+) -> Map[ssa.BlockId, List[ssa.ValueId]]
+  requires flow.block_count() == blocks.length()
+{
+  var entering: Map[ssa.BlockId, List[ssa.ValueId]] = [:]
+  if changed.all(fn(regions) { regions.is_empty() }) { return own entering }
+  var left: Map[ssa.BlockId, UInt64] = [:]
+  for (set, block) in exits { mut left.insert(block, set) }
+  var live = block_states.BlockStates.create(count_regions(values))
+  for index, block in blocks.enumerate()
+    invariant live.block_count() == visited.length()
+  {
+    let entered = ssa.BlockId(index)
+    memory_walks.inherit_contents(mut live, flow, block: entered)
+    var received: Set[ssa.RegionId] = []
+    for parameter in block.parameters
+      invariant live.block_count() == index
+    {
+      if ssa.find_region(values, parameter) is Some(region) {
+        mut received.insert(region)
+        mut live.set(region.index, Some(parameter))
+      }
+    }
+    if left.get(entered) is Some(set) && changed.get(set) is Some(regions) {
+      mut entering.insert(entered, regions.filter_map(fn(region) {
+        if received.contains(region) { None } else { live.get(region.index) }
+      }))
+    }
+    for step in block.steps
+      invariant live.block_count() == index
+    {
+      memory_walks.record_live_contents(mut live, values, step)
+    }
+    mut live.leave()
+  }
+  own entering
+}
+
+type Exposure(value: ssa.ValueId, parameter: ssa.ValueId, replacement: ssa.ValueId, claim: Option[ssa.Claim])
+
+fn expose_definition(values: mut List[ssa.Value], definition: Definition) -> Option[Exposure] {
+  let described = copy values.get(definition.value.index)?
+  let type = match described {
     Parameter(type) | Output(type) => copy type
     Computed(_) => return None
   }
-  let replacement = ssa.add_value(mut values, ssa.Value.Parameter(own type))
-  Some(Exposure(value, replacement, adds_parameter: true))
+  let parameter = ssa.add_value(mut values, ssa.Value.Parameter(copy type))
+  let replacement = if definition.claim is Some(_) { ssa.add_value(mut values, ssa.Value.Output(own type)) } else { parameter }
+  Some(Exposure(value: definition.value, parameter, replacement, claim: copy definition.claim))
+}
+
+fn list_exposures(
+  values: mut List[ssa.Value], blocks: List[ssa.Block], sets: BlockSets, flow: graph.Graph,
+) -> List[List[Exposure]]
+  requires flow.block_count() == blocks.length()
+{
+  let dominators = flow.dominators()
+  var by_block: List[List[Exposure]] = List.filled([], count: blocks.length())
+  let uses = trace_uses(values, blocks, sets)
+  let definitions = sets.members.map(fn(set) { list_definitions(blocks, set) })
+  let read_outside = definitions.map(fn(listed) {
+    listed.filter(fn(definition) {
+      uses.is_used_outside.get(definition.value.index) == Some(true) && ssa.find_region(values, definition.value) is None
+    })
+  })
+  let exits = list_exits(sets, dominators)
+  let changed = definitions.map(fn(listed) { list_changed_regions(values, listed) })
+  let entering = find_entering_contents(values, blocks, flow, exits, changed)
+  for (set, block) in exits {
+    var arriving: List[Exposure] = []
+    if read_outside.get(set) is Some(listed) && block.index < dominators.block_count() {
+      for definition in listed {
+        if dominators.dominates(definition.block, block) && expose_definition(mut values, definition) is Some(exposed) {
+          mut arriving.push(own exposed)
+        }
+      }
+    }
+    if entering.get(block) is Some(held) {
+      for contents in held {
+        if uses.varies_in(contents, set)
+          && expose_definition(mut values, Definition(value: contents, block, claim: None)) is Some(exposed)
+        {
+          mut arriving.push(own exposed)
+        }
+      }
+    }
+    if block.index < by_block.length() { by_block[block.index] = own arriving }
+  }
+  own by_block
 }
 
 type Substitute(value: ssa.ValueId, depth: UInt64)
@@ -164,26 +384,33 @@ fn Substitution.resolve(mut self, used: List[ssa.ValueId], round: UInt64) {
 fn append_exposed(substitution: Substitution, exposures: List[List[Exposure]], edge: ssa.Edge) -> ssa.Edge {
   var arguments = copy edge.arguments
   if exposures.get(edge.target.index) is Some(exposed) {
-    for exposure in exposed {
-      if exposure.adds_parameter { mut arguments.push(substitution.rename(exposure.value)) }
-    }
+    for exposure in exposed { mut arguments.push(substitution.rename(exposure.value)) }
   }
   ssa.Edge(target: edge.target, own arguments)
 }
 
-fn rewrite_block(
-  substitution: mut Substitution, exposures: List[List[Exposure]], block: mut ssa.Block, round: UInt64,
-) {
-  var used = control.list_block_uses(block)
-  for edge in block.terminator.edges() { mut used.append_items(edge.arguments) }
-  mut substitution.resolve(used, round)
+fn receive(block: mut ssa.Block, exposed: List[Exposure]) {
+  var steps: List[ssa.Step] = List.with_capacity(block.steps.length())
+  for exposure in exposed {
+    mut block.parameters.push(exposure.parameter)
+    if exposure.claim is Some(claim) {
+      mut steps.push(ssa.Step.Refine(output: exposure.replacement, value: exposure.parameter, claim: copy claim))
+    }
+  }
+  if steps.is_empty() { return }
+  mut steps.append_items(block.steps)
+  block.steps = own steps
+}
+
+fn rewrite_block(substitution: mut Substitution, exposures: List[List[Exposure]], block: mut ssa.Block, round: UInt64) {
+  mut substitution.resolve(list_uses(block), round)
   let rename = fn(value: ssa.ValueId) { substitution.rename(value) }
   for step in mut block.steps { ssa.rename_step(mut step, rename_use: rename, rename_definition: fn(value) { value }) }
   ssa.rename_terminator(mut block.terminator, rename)
   block.terminator = ssa.map_edges(block.terminator, change: fn(edge) { append_exposed(substitution, exposures, edge) })
 }
 
-internal fn expose(code: own ssa.Code, dominators: dominance.Dominators, exposures: List[List[Exposure]]) -> ssa.Code {
+fn expose(code: own ssa.Code, dominators: dominance.Dominators, exposures: List[List[Exposure]]) -> ssa.Code {
   var substitution = Substitution.create(own code.values, exposures)
   var blocks = own code.blocks
   var scopes: List[ssa.BlockId] = []
@@ -202,11 +429,19 @@ internal fn expose(code: own ssa.Code, dominators: dominance.Dominators, exposur
       mut scopes.push(entered)
     }
     if mut blocks.get_mut(entered.index) is Some(block) {
+      receive(mut block, exposed)
       rewrite_block(mut substitution, exposures, mut block, round: entered.index)
-      for exposure in exposed {
-        if exposure.adds_parameter { mut block.parameters.push(exposure.replacement) }
-      }
     }
   }
   ssa.Code(values: own substitution.values, own blocks)
+}
+
+internal type Isolated(code: ssa.Code, flow: graph.Graph)
+
+internal fn isolate(code: own ssa.Code, sets: BlockSets) -> Result[Isolated, ssa.Violation] {
+  let flow = graph.Graph.of(graph.list_successors(code.blocks))?
+  var values = own code.values
+  let exposures = list_exposures(mut values, code.blocks, sets, flow)
+  let exposed = expose(ssa.Code(own values, blocks: own code.blocks), flow.dominators(), exposures)
+  Ok(Isolated(code: own exposed, own flow))
 }
