@@ -1,15 +1,19 @@
 use backend.data
 use backend.emission
 use backend.interpreter
+use backend.layout
 use backend.object
 use backend.optimization
+use backend.optimization.statics
 use backend.program
 use backend.routines
 use backend.runtime
+use backend.scalar
 use backend.sites
 use backend.ssa
 use backend.structural_plans
 use backend.symbol
+use backend.values
 use compilation
 use core
 use core.identity
@@ -21,6 +25,7 @@ use pipeline.frontend
 use pipeline.mir_proof_database
 use pipeline.runtime_behavior
 use specialization
+use standard.binary
 use standard.json
 use standard.tasks
 use standard.ordering
@@ -99,6 +104,10 @@ fn lower_runtime() -> Map[symbol.Symbol, ssa.Draft]
   var functions: Map[symbol.Symbol, ssa.Draft] = [:]
   for routine in routines.list_routines() {
     if routine is Panic | FailAssertion | ReachTodo | Echo { continue }
+    if routine is AllocateBuffer | FreeBuffer | ResizeBuffer {
+      mut functions.insert(routines.routine_symbol(routine), forward_to_import(routine))
+      continue
+    }
     let draft = match runtime.lower_routine(routine, system, counts_blocks: false) {
       Ok(Written(body)) => emission.build_memory_ssa(copy body)
       Ok(Assembled(assembled)) => own assembled
@@ -107,6 +116,32 @@ fn lower_runtime() -> Map[symbol.Symbol, ssa.Draft]
     mut functions.insert(routines.routine_symbol(routine), own draft)
   }
   own functions
+}
+
+fn write_forwarder(
+  routine: routines.Routine, name: own symbol.LinkName,
+) -> Result[emission.Writer, values.ValueError] {
+  let layouts = layout.Layouts.create(scalar.PointerWidth.Bits64)
+  let interface = routines.describe_routine(routine)
+  let called = routines.routine_symbol(routine)
+  let imported = values.CallTarget.Imported(symbol.Import(library: None, own name, version: None))
+  let (writer: opened, parameters, returned, result_address) = values.open_function(layouts, called, interface)?
+  var writer = own opened
+  let passed = parameters.map(fn(value) { values.Component(value: copy value, is_moved: false) })
+  let origin = ssa.Origin(sites: called, index: 0)
+  let produced = values.call_described(layouts, mut writer, own imported, interface, own passed, origin)?
+  if returned is Some(contents) { values.return_value(layouts, mut writer, contents, result_address, produced)? }
+  Ok(own writer)
+}
+
+fn forward_to_import(routine: routines.Routine) -> ssa.Draft
+  uses Panic
+{
+  let name = symbol.LinkName.create(routines.routine_name(routine)).expect("the name has no null byte")
+  match write_forwarder(routine, own name) {
+    Ok(writer) => emission.build_memory_ssa((own writer).finish().expect("the routine is finished"))
+    Err(_) => Panic.crash("${routines.routine_name(routine)} cannot be forwarded")
+  }
 }
 
 fn render_statics(lowered: program.LoweredProgram) -> List[object.Fragment] {
@@ -139,26 +174,21 @@ fn call_library(imported: symbol.Import, arguments: List[UInt64], memory: mut in
   uses Panic
 {
   match imported.name.text {
-    "malloc" => [mut memory.allocate(arguments[0])]
-    "calloc" => {
-      let bytes = arguments[0] * arguments[1]
-      let block = mut memory.allocate(bytes)
-      mut memory.write_bytes(block, List.filled(0, count: bytes))
-      [block]
+    "allocate_buffer" => [mut memory.allocate(arguments[0])]
+    "free_buffer" => {
+      release_block(mut memory, arguments[0], arguments[1])
+      []
     }
-    "realloc" => {
-      let resized = mut memory.allocate(arguments[1])
-      for offset in 0..ordering.min(memory.block_size(arguments[0]).unwrap_or(0), arguments[1]) {
+    "resize_buffer" => {
+      let (old_bytes, bytes) = (arguments[1] * arguments[3], arguments[2] * arguments[3])
+      let resized = mut memory.allocate(bytes)
+      for offset in 0..ordering.min(old_bytes, bytes) {
         if memory.read_bytes(arguments[0] + offset, count: 1) is Some(byte) {
           mut memory.write_bytes(resized + offset, byte)
         }
       }
-      release_block(mut memory, arguments[0])
+      if arguments[1] > 0 { release_block(mut memory, arguments[0], old_bytes) }
       [resized]
-    }
-    "free" => {
-      release_block(mut memory, arguments[0])
-      []
     }
     "memcmp" => {
       let left = memory.read_bytes(arguments[0], count: arguments[2]).expect("the first block is unwritten")
@@ -174,10 +204,10 @@ fn call_library(imported: symbol.Import, arguments: List[UInt64], memory: mut in
   }
 }
 
-fn release_block(memory: mut interpreter.Memory, block: UInt64)
+fn release_block(memory: mut interpreter.Memory, block: UInt64, bytes: UInt64)
   uses Panic
 {
-  if mut memory.free(block) is Err(_) { Panic.crash("the program frees a block that is not live") }
+  if mut memory.free(block, bytes) is Err(_) { Panic.crash("the program frees no live block of ${bytes} bytes") }
 }
 
 fn make_standard_package() -> project.Package {
@@ -244,7 +274,9 @@ fn make_standard_package() -> project.Package {
   (copy package) with (files: own extended)
 }
 
-fn run_named(source: String, name: String, arguments: List[UInt64]) -> Run
+type LoweredEntry(symbol: symbol.Symbol, program: program.LoweredProgram)
+
+fn lower_named(source: String, name: String, seed: UInt64, worker_count: UInt64) -> LoweredEntry
   uses Panic, RunForever
 {
   var store = database.Store.open_memory().expect("a store in memory")
@@ -254,10 +286,10 @@ fn run_named(source: String, name: String, arguments: List[UInt64]) -> Run
   ]
   var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
   let entry = find_function(checked.core_definitions, shown: "app.${name}")
-  let closure = provide Tasks from tasks.SeededTasks.new(1) {
+  let closure = provide Tasks from tasks.SeededTasks.new(seed) {
     compilation.expand_code(
       checked.core_definitions, copy checked.mir_table, mut checked.evaluations, [specialization.root(entry)],
-      known: [], worker_count: 1,
+      known: [], worker_count,
     )
   }
   let instances = copy closure.instances
@@ -269,23 +301,39 @@ fn run_named(source: String, name: String, arguments: List[UInt64]) -> Run
       _ => None
     }
   }
-  let outcome = provide Tasks from tasks.SeededTasks.new(1) {
-    program.lower(
-      checked.core_definitions, bodies, instances, None, evaluate, trusts_proofs: false, worker_count: 2,
-    )
+  let outcome = provide Tasks from tasks.SeededTasks.new(seed) {
+    program.lower(checked.core_definitions, bodies, instances, None, evaluate, trusts_proofs: false, worker_count)
   }
-  let lowered = match own outcome {
-    Ok(program) => own program
+  match own outcome {
+    Ok(lowered) =>
+      LoweredEntry(symbol: structural_plans.instance_symbol(specialization.root(entry)), program: own lowered)
     Err(Unlowered(name, error)) => Panic.crash("${name} is not lowered: ${json.encode(error).unwrap_or("")}")
     Err(Unevaluated(reason, ..)) => Panic.crash("a constant has no value: ${reason}")
   }
+}
+
+fn encode_lowered(source: String, seed: UInt64, worker_count: UInt64) -> List[UInt8]
+  uses Panic, RunForever
+{
+  let lowered = lower_named(source, "subject", seed, worker_count).program
+  var encoder = binary.Encoder.new()
+  for name, body in lowered.bodies {
+    binary.write_value(name, mut encoder)
+    body.encode(mut encoder)
+  }
+  own encoder.finish()
+}
+
+fn run_named(source: String, name: String, arguments: List[UInt64]) -> Run
+  uses Panic, RunForever
+{
+  let (symbol: root, program: lowered) = lower_named(source, name, seed: 1, worker_count: 2)
   var functions = lower_runtime()
   for name, body in lowered.bodies { mut functions.insert(copy name, emission.build_memory_ssa(copy body)) }
   let fragments = render_statics(lowered)
-  let root = structural_plans.instance_symbol(specialization.root(entry))
   let written = interpret(functions, fragments, root, arguments)
   for is_release in [false, true] {
-    let optimized = interpret(optimize_each(functions, is_release), fragments, root, arguments)
+    let optimized = interpret(optimize_each(functions, fragments, is_release), fragments, root, arguments)
     let is_same = match written.outcome, optimized.outcome {
       Ok(words), Ok(others) => words == others
       Err(_), Err(_) => true
@@ -307,16 +355,31 @@ fn interpret(
   Run(own outcome, own memory)
 }
 
-fn optimize_each(functions: Map[symbol.Symbol, ssa.Draft], is_release: Bool) -> Map[symbol.Symbol, ssa.Draft]
+fn optimize_each(
+  functions: Map[symbol.Symbol, ssa.Draft], fragments: List[object.Fragment], is_release: Bool,
+) -> Map[symbol.Symbol, ssa.Draft]
   uses Panic
 {
+  let known = statics.Statics.index(fragments)
   var optimized: Map[symbol.Symbol, ssa.Draft] = Map.with_capacity(functions.length())
   for name, draft in functions {
     let checked = ssa.check(copy draft).expect("a lowered function is invalid")
-    let function = optimization.optimize(own checked, optimization.list_passes(is_release))
+    let function = optimization.optimize(own checked, optimization.list_passes(is_release), known)
     mut optimized.insert(name, copy function.draft())
   }
   own optimized
+}
+
+test "the schedule of the workers does not change a lowered program" uses Panic, RunForever {
+  var source = "fn pair[Item: Copyable](item: Item) -> (Item, Item) { (copy item, copy item) }\n"
+  for index: UInt64 in 0..100 {
+    source = "${source}fn step_${index}(value: UInt64) -> UInt64 {\n  let left, right = pair[UInt64](value)\n  let is_same, _ = pair[Bool](left == right)\n  if is_same { left } else { ${index} }\n}\n"
+  }
+  source = "${source}fn subject(value: UInt64) -> UInt64 {\n  var result = value\n"
+  for index: UInt64 in 0..100 { source = "${source}  result = step_${index}(result)\n" }
+  source = "${source}  result\n}\n"
+  let expected = encode_lowered(source, seed: 0, worker_count: 1)
+  for seed: UInt64 in 1..4 { assert encode_lowered(source, seed, worker_count: 3) == expected }
 }
 
 test "a loop over a range accumulates in a variable" uses Panic, RunForever {
@@ -696,6 +759,36 @@ test "a foreign function passes numbers, lists and texts as C does" uses Panic, 
     """
   let run = run_named("${source}\nfn main() {}\n", name: "subject", arguments: [7])
   assert run.outcome is Err(UnknownFunction(arguments, ..)) && arguments[1] == 2 && arguments[2] == 3
+}
+
+test "a narrow number reaches a foreign function extended to 32 bits by its signedness" uses Panic, RunForever {
+  let source = """
+    foreign nonblocking fn receive(a: Int8, b: Int16, c: UInt8, d: UInt16, e: Bool)
+
+    fn subject(value: UInt64) {
+      if value == 7 { receive(-5, -300, 251, 65000, true) }
+    }
+    """
+  let run = run_named("${source}\nfn main() {}\n", name: "subject", arguments: [7])
+  assert run.outcome is Err(UnknownFunction(arguments, ..)) && arguments == [0xFFFF_FFFB, 0xFFFF_FED4, 251, 65000, 1]
+}
+
+test "C enters a callback with its own convention and reads a narrow result as 32 bits" uses Panic, RunForever {
+  let source = """
+    foreign nonblocking fn apply(change: fn(Int8) -> Int8)
+
+    fn main() { apply(fn(number) { number }) }
+    """
+  let lowered = lower_named(source, name: "main", seed: 1, worker_count: 2).program
+  var entry_count: UInt64 = 0
+  for name, shown in lowered.names {
+    if shown != "entry of a callback of app.apply" { continue }
+    entry_count += 1
+    let signature = lowered.bodies[name].function().signature
+    assert signature.convention() is Foreign
+    assert signature.results().length() == 1 && signature.results()[0] is Integer(Bits32)
+  }
+  assert entry_count == 2
 }
 
 test "a range of a list views its elements" uses Panic, RunForever {

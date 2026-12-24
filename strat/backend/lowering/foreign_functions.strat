@@ -4,6 +4,8 @@ use backend.expansion
 use backend.interfaces
 use backend.layout
 use backend.lowering.adapters
+use backend.lowering.calls
+use backend.lowering.generated
 use backend.lowering.places
 use backend.meaning
 use backend.numbers
@@ -17,6 +19,7 @@ use backend.type_layouts
 use backend.values
 use core
 use core.foreign
+use core.identity
 use core.types
 use foreign.adapters as c_adapters
 use mir.signature as callable
@@ -38,6 +41,26 @@ fn find_scalar(primitive: language.Primitive) -> convention.NumberScalar
     Float64 => scalar.Scalar.Float64
     UInt8x16 | UInt32x4 | UInt64x2 | Float64x2 => Panic.crash("a vector is passed to a foreign function")
   }
+}
+
+fn find_promoted_scalar(primitive: language.Primitive) -> convention.NumberScalar
+  uses Panic
+{
+  find_scalar(c_adapters.find_promoted_primitive(primitive))
+}
+
+fn promote(
+  writer: mut emission.Writer, primitive: language.Primitive, number: own values.ScalarValue,
+) -> values.ScalarValue
+  uses Panic
+{
+  let promoted = c_adapters.find_promoted_primitive(primitive)
+  if promoted == primitive { return own number }
+  let Integer(width) = find_scalar(primitive) else { Panic.crash("a promoted number is no integer") }
+  let Integer(target) = find_scalar(promoted) else { Panic.crash("a number is promoted to no integer") }
+  let signedness = if promoted is Int32 { scalar.Signedness.Signed } else { scalar.Signedness.Unsigned }
+  let source = scalar.IntegerType(signedness, width)
+  values.make_number(numbers.resize_integer(mut writer, number.value(), source, target))
 }
 
 fn find_resource_scalar(resource: types.ForeignResource) -> convention.NumberScalar
@@ -78,39 +101,41 @@ fn locate_argument(
 fn ForeignCall.add(
   mut self,
   layouts: mut type_layouts.TypeLayouts,
-  writer: mut emission.Writer,
+  output: mut places.Output,
+  function: identity.DefinitionId,
   passing: foreign.Passing,
   type: types.Type,
   value: values.Value,
 ) -> Result[Unit, places.LoweringError]
   uses Panic, RunForever
 {
-  let located = locate_argument(mut layouts, mut writer, value, type)?
+  let located = locate_argument(mut layouts, mut output.writer, value, type)?
   let write = signature.Access.Write
   let word = scalar.Scalar.Integer(scalar.Width.Bits64)
   match passing {
     Value(primitive) => {
-      let number = find_scalar(primitive)
-      mut self.pass_number(number, places.accept(located.location.load(mut writer, number))?)
+      let number = places.accept(located.location.load(mut output.writer, find_scalar(primitive)))?
+      mut self.pass_number(find_promoted_scalar(primitive), promote(mut output.writer, primitive, own number))
     }
     Resource(resource) => {
       let handle = find_resource_scalar(resource)
-      mut self.pass_number(handle, places.accept(located.location.load(mut writer, handle))?)
+      mut self.pass_number(handle, places.accept(located.location.load(mut output.writer, handle))?)
     }
     Reference(primitive) => {
       let bytes = find_scalar(primitive).bytes(scalar.PointerWidth.Bits64)
-      let address = values.address_of(mut writer, located.location, bytes)
+      let address = values.address_of(mut output.writer, located.location, bytes)
       mut self.pass_pointer(convention.PointedMemory.Object(write), own address, is_retained: false)
     }
     Text => {
       let bytes = places.laid_out(mut layouts.find(types.Type.Primitive(language.Primitive.UInt8)))?
       let stored = places.open_storage(mut layouts, located)?
       let sequence = places.accept(expansion.open_buffer(layouts.layouts(), stored, bytes))?.sequence
-      let start = places.accept(sequence.start(mut writer))?
+      let start = places.accept(sequence.start(mut output.writer))?
       mut self.pass_pointer(convention.PointedMemory.Elements(signature.Access.Read), own start, is_retained: false)
     }
     Callback(..) => {
-      let (code, environment) = places.read_function(mut writer, located.location)?
+      let callback = build_callback(mut layouts, mut output, function, located)?
+      let (code, environment) = places.read_function(mut output.writer, callback)?
       mut self.pass_pointer(convention.PointedMemory.Untouched, own code, is_retained: true)
       mut self.pass_pointer(convention.PointedMemory.Reachable(write), own environment, is_retained: true)
     }
@@ -118,23 +143,105 @@ fn ForeignCall.add(
       let element = places.laid_out(mut layouts.find(types.Type.Primitive(primitive)))?
       let stored = places.open_storage(mut layouts, located)?
       let sequence = places.accept(expansion.open_buffer(layouts.layouts(), stored, element))?.sequence
-      let start = places.accept(sequence.start(mut writer))?
+      let start = places.accept(sequence.start(mut output.writer))?
       if is_writable {
         let header = layout.header_of(scalar.PointerWidth.Bits64)
         let length = places.accept(stored.location.field(header.length))?
-        let address = values.address_of(mut writer, length, bytes: 8)
-        let capacity = places.accept(sequence.capacity(mut writer))?
+        let address = values.address_of(mut output.writer, length, bytes: 8)
+        let capacity = places.accept(sequence.capacity(mut output.writer))?
         mut self.pass_pointer(convention.PointedMemory.Elements(write), own start, is_retained: false)
         mut self.pass_pointer(convention.PointedMemory.Object(write), own address, is_retained: false)
         mut self.pass_number(word, values.make_number(capacity))
       } else {
-        let length = places.accept(sequence.length(mut writer))?
+        let length = places.accept(sequence.length(mut output.writer))?
         mut self.pass_pointer(convention.PointedMemory.Elements(signature.Access.Read), own start, is_retained: false)
         mut self.pass_number(word, values.make_number(length))
       }
     }
   }
   Ok(Unit)
+}
+
+fn write_callback(
+  output: mut places.Output,
+  target: values.Location,
+  function: identity.DefinitionId,
+  function_type: types.FunctionType,
+  context: generated.CallbackContext,
+  passed: own values.ScalarValue,
+) -> Result[Unit, places.LoweringError] {
+  let entry = mut output.generate(generated.Generated.CallbackEntry(function, function_type: copy function_type, context))
+  places.write_function_words(mut output.writer, target, entry, own passed)
+}
+
+fn build_callback(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  function: identity.DefinitionId,
+  closure: places.TypedLocation,
+) -> Result[values.Location, places.LoweringError]
+  uses Panic, RunForever
+{
+  let Function(function_type) = types.strip_wrappers(closure.type) else {
+    Panic.crash("a callback is no function")
+  }
+  let contents = places.laid_out(mut layouts.find(closure.type))?
+  let callback = values.reserve_storage(mut output.writer, contents)
+  let (code, environment) = places.read_function(mut output.writer, closure.location)?
+  let null = expansion.make_null(mut output.writer)
+  let captures_nothing = mut output.writer.compute(ssa.Operation.Compare(
+    comparison: meaning.Comparison.OfPointers(is_equal: true), left: environment.value(), right: null.value(),
+  ))
+  let arms = mut output.writer.branch(captures_nothing)
+  mut output.writer.resume(arms.yes)
+  write_callback(mut output, callback, function, function_type, generated.CallbackContext.Code, own code)?
+  let without_captures = output.writer.leave([])
+  mut output.writer.resume(arms.no)
+  let address = values.address_of(mut output.writer, closure.location, bytes: contents.size)
+  write_callback(mut output, callback, function, function_type, generated.CallbackContext.Closure, own address)?
+  let _ = mut output.writer.join([own without_captures, output.writer.leave([])], types: [])
+  Ok(own callback)
+}
+
+public fn lower_callback_entry(
+  layouts: mut type_layouts.TypeLayouts,
+  name: symbol.Symbol,
+  function_type: types.FunctionType,
+  context: generated.CallbackContext,
+) -> Result[adapters.LoweredWrapper, places.LoweringError]
+  uses Panic, RunForever
+{
+  let signature = callable.of_function(function_type)
+  let closure = places.laid_out(interfaces.describe(mut layouts, interfaces.Entry.Closure, signature))?
+  let Primitive(output) = signature.output else { Panic.crash("a callback returns no number") }
+  let produced = if output is Unit {
+    convention.return_nothing()
+  } else {
+    convention.return_number(find_promoted_scalar(output))
+  }
+  let called = describe_foreign(copy closure.parameters[..signature.parameters.length() + 1], own produced)
+  var opened = adapters.open(layouts, name, called)?
+  let received = opened.receive_environment()
+  let (code, environment) = match context {
+    Code => places.FunctionWords(code: own received, environment: expansion.make_null(mut opened.output.writer))
+    Closure => places.read_function(mut opened.output.writer, places.accept(received.follow())?)?
+  }
+  var arguments = [calls.pass_record(own environment)]
+  for parameter in opened.parameters[1..] {
+    mut arguments.push(values.Component(value: copy parameter, is_moved: false))
+  }
+  mut arguments.push(calls.pass_record(expansion.make_null(mut opened.output.writer)))
+  let returned = places.accept(values.call_described(
+    layouts.layouts(), mut opened.output.writer, values.CallTarget.Address(code.value()), closure, own arguments,
+    opened.origin,
+  ))?
+  let promoted = if returned is Scalar(held, ..) {
+    let number = promote(mut opened.output.writer, output, copy held)
+    values.Value.Scalar(held: own number, type: find_promoted_scalar(output))
+  } else {
+    own returned
+  }
+  (own opened).finish(layouts, called, promoted)
 }
 
 fn construct_owned(
@@ -170,14 +277,21 @@ fn construct_owned(
   Ok(values.Value.Stored(location: own target, layout: contents))
 }
 
-fn describe_foreign(parameters: own List[convention.Parameter], output: foreign.Returning) -> convention.Interface
+fn describe_returned(output: foreign.Returning) -> convention.ReturnedValue
   uses Panic
 {
-  let produced = match output {
+  match output {
     Nothing => convention.return_nothing()
     Returned(primitive) => convention.return_number(find_scalar(primitive))
     Owned(resource) => convention.return_number(find_resource_scalar(resource))
   }
+}
+
+fn describe_foreign(
+  parameters: own List[convention.Parameter], produced: own convention.ReturnedValue,
+) -> convention.Interface
+  uses Panic
+{
   if !convention.parameters_are_known(parameters, produced) { Panic.crash("a foreign result names no parameter") }
   convention.Interface(
     convention: signature.Convention.Foreign, own parameters, own produced, external: convention.ExternalAccess.Write,
@@ -200,14 +314,14 @@ public fn lower_foreign(
   var call = ForeignCall(parameters: [], arguments: [])
   for index, passing in described.parameters.enumerate() {
     let type = signature.parameters[index].type
-    mut call.add(mut layouts, mut opened.output.writer, passing, type, opened.parameters[index])?
+    mut call.add(mut layouts, mut opened.output, function.header.id, passing, type, opened.parameters[index])?
   }
   let (parameters, arguments) = own call
   if binding.form is Blocking { call_hook(layouts, mut opened.output.writer, routines.Routine.BeginBlocking, origin)? }
   let target = values.CallTarget.Defined(symbol.c_symbol(c_adapters.make_c_name(described)))
   let returned = places.accept(values.call_described(
-    layouts.layouts(), mut opened.output.writer, own target, describe_foreign(own parameters, described.output),
-    own arguments, origin,
+    layouts.layouts(), mut opened.output.writer, own target,
+    describe_foreign(own parameters, describe_returned(described.output)), own arguments, origin,
   ))?
   if binding.form is Blocking { call_hook(layouts, mut opened.output.writer, routines.Routine.EndBlocking, origin)? }
   let produced = if described.output is Owned(resource) {
@@ -242,7 +356,8 @@ internal fn call_release(
   let (parameters, arguments) = own call
   let target = values.CallTarget.Defined(symbol.c_symbol(c_adapters.make_c_name(described)))
   let _ = places.accept(values.call_described(
-    layouts.layouts(), mut writer, own target, describe_foreign(own parameters, described.output), own arguments, origin,
+    layouts.layouts(), mut writer, own target, describe_foreign(own parameters, convention.return_nothing()),
+    own arguments, origin,
   ))?
   Ok(Unit)
 }
