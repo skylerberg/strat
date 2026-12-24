@@ -62,7 +62,8 @@ static void *follow_coordinator(void *unused) {
 }
 
 static bool lead_group(void) {
-  close(coordinator_life[1]);
+  if (coordinator_life[1] >= 0) close(coordinator_life[1]);
+  coordinator_life[1] = -1;
   if (setpgid(0, 0) != 0) return false;
   sigset_t every_signal, previous;
   sigfillset(&every_signal);
