@@ -2345,6 +2345,18 @@ Use a companion for macros, structs, variadic functions, declarations that
 only one operating system has, and `errno`, which C must read before it
 returns.
 
+The compiler refuses these features of C in foreign code:
+
+| Feature | Reason |
+|---|---|
+| A constructor or destructor function | C would run it before or after `main`, where no capability shows its effects |
+| A thread-local variable | A task can move to another thread between two calls, and would find another value |
+| A common symbol, from the attribute `common` | Several C files would share one variable by its name |
+| An `ifunc` on Linux | The system would select its code when the program starts, before `main` |
+
+Two C files of a program cannot define the same function or variable. Declare
+it `static` where only its own file uses it.
+
 | Strat | In a companion | From a header |
 |---|---|---|
 | A number or `Bool` | The C type of the same width, `bool` | The same |
