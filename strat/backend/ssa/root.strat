@@ -1,3 +1,4 @@
+use backend.claims
 use backend.meaning
 use backend.scalar
 use backend.signature
@@ -66,19 +67,10 @@ public type Value =
   | Parameter(type: ValueType)
   | Output(type: ValueType)
 
-public type Range =
-  | Unsigned(low: UInt64, high: UInt64)
-  | Signed(low: Int64, high: Int64)
-  invariant match self {
-    Unsigned(low, high) => low <= high
-    Signed(low, high) => low <= high
-  }
-
-public type Claim =
-  | Within(range: Range)
-  | Dereferenceable(bytes: UInt64)
-  | DivisorOf(dividend: ValueId, signedness: scalar.Signedness, width: scalar.Width)
-  | ConvertsTo(signedness: scalar.Signedness, width: scalar.Width)
+public type TrappingOperation =
+  | Divide(signedness: scalar.Signedness, width: scalar.Width, dividend: ValueId, divisor: ValueId)
+  | Remainder(signedness: scalar.Signedness, width: scalar.Width, dividend: ValueId, divisor: ValueId)
+  | FloatToInteger(signedness: scalar.Signedness, source: meaning.Precision, target: scalar.Width, value: ValueId)
 
 public type Write(input: ValueId, output: ValueId)
 
@@ -101,7 +93,8 @@ public type Callee =
 public type AtomicOperator = Exchange | Add | Or
 
 public type Step =
-  | indirect Refine(output: ValueId, value: ValueId, claim: Claim)
+  | Assume(value: ValueId, claim: claims.Claim)
+  | indirect Trap(output: ValueId, operation: TrappingOperation)
   | Load(output: ValueId, address: ValueId, contents: ValueId)
   | Store(address: ValueId, value: ValueId, contents: Write)
   | indirect Copy(target: ValueId, source: ValueId, bytes: ValueId, contents: Write, source_contents: ValueId)
@@ -194,7 +187,7 @@ public type Violation =
   | NotDominated(value: ValueId, user: BlockId)
   | WrongType(value: ValueId)
   | ConstantTooWide(value: ValueId)
-  | UnprovenOperand(value: ValueId)
+  | UnpinnedTrap(value: ValueId)
   | WrongArity(block: BlockId)
   | StaleContents(value: ValueId, user: BlockId)
   | ReplacedContents(value: ValueId, user: BlockId)
@@ -529,12 +522,17 @@ public transparent proof fn operation_operands_of(operation: Operation) -> Seque
   }
 }
 
+public transparent proof fn trapping_operands_of(operation: TrappingOperation) -> Sequence[ValueId] {
+  match operation {
+    Divide(dividend, divisor, ..) | Remainder(dividend, divisor, ..) => [dividend, divisor].model()
+    FloatToInteger(value, ..) => [value].model()
+  }
+}
+
 public transparent proof fn operands_of(step: Step) -> Sequence[ValueId] {
   match step {
-    Refine(value, claim, ..) => match claim {
-      DivisorOf(dividend, ..) => [value, dividend].model()
-      Within(_) | Dereferenceable(_) | ConvertsTo(..) => [value].model()
-    }
+    Assume(value, ..) => [value].model()
+    Trap(operation, ..) => trapping_operands_of(operation)
     Load(address, ..) | AtomicLoad(address, ..) => [address].model()
     Store(address, value, ..) | AtomicUpdate(address, value, ..) => [address, value].model()
     Copy(target, source, bytes, ..) => [target, source, bytes].model()
@@ -569,10 +567,10 @@ public proof fn list_outputs(writes: List[Write], count: UInt64) -> Sequence[Val
 
 public transparent proof fn definitions_of(step: Step) -> Sequence[ValueId] {
   match step {
-    Refine(output, ..) | Load(output, ..) | Adopt(output, ..) => [output].model()
+    Trap(output, ..) | Load(output, ..) | Adopt(output, ..) => [output].model()
     Store(contents, ..) | Copy(contents, ..) | Dead(contents, ..) => [contents.output].model()
     Absent(contents) => [contents].model()
-    Free(..) | Discard(_) => Sequence[ValueId].empty()
+    Assume(..) | Free(..) | Discard(_) => Sequence[ValueId].empty()
     Allocate(address, contents, ..) => [address, contents].model()
     AtomicLoad(output, contents, ..)
     | AtomicUpdate(output, contents, ..)
@@ -618,6 +616,43 @@ public fn Operation.result(self) -> scalar.Scalar
   }
 }
 
+public fn TrappingOperation.operand_count(self) -> UInt64
+  ensures result == trapping_operands_of(self).length()
+  cost time O(1)
+  cost allocations == 0
+{
+  if self is FloatToInteger(..) { 1 } else { 2 }
+}
+
+public fn TrappingOperation.operand(self, position: UInt64) -> ValueId
+  requires position < self.operand_count()
+  ensures result == trapping_operands_of(self)[position]
+  cost time O(1)
+  cost allocations == 0
+{
+  match self {
+    Divide(dividend, divisor, ..) | Remainder(dividend, divisor, ..) => if position == 0 { dividend } else { divisor }
+    FloatToInteger(value, ..) => value
+  }
+}
+
+public fn TrappingOperation.expression(self) -> Operation
+  ensures result is Binary(..) | Convert(..)
+{
+  match self {
+    Divide(signedness, width, dividend, divisor) => Operation.Binary(
+      operator: meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Divide(signedness), width),
+      left: dividend, right: divisor,
+    )
+    Remainder(signedness, width, dividend, divisor) => Operation.Binary(
+      operator: meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Remainder(signedness), width),
+      left: dividend, right: divisor,
+    )
+    FloatToInteger(signedness, source, target, value) =>
+      Operation.Convert(conversion: meaning.Conversion.FloatToInteger(signedness, source, target), value)
+  }
+}
+
 public fn Terminator.edge_count(self) -> UInt64
   ensures result == edges_of(self).length()
   cost time O(1)
@@ -650,6 +685,33 @@ public fn constant_of(values: List[Value], value: ValueId) -> Option[UInt64]
   cost allocations == 0
 {
   if value.index < values.length() && values[value.index] is Computed(Constant(bits, ..)) { Some(bits) } else { None }
+}
+
+public fn is_constant_divisor(signedness: scalar.Signedness, width: scalar.Width, bits: UInt64) -> Bool
+  cost time O(1)
+{
+  meaning.truncate(width, bits) != 0 && (signedness is Unsigned || meaning.to_signed(width, bits) != -1)
+}
+
+public fn may_trap(values: List[Value], operation: Operation) -> Bool {
+  match operation {
+    Binary(operator: OnIntegers(operator: Divide(signedness) | Remainder(signedness), width), right, ..) =>
+      !(constant_of(values, right) is Some(bits) && is_constant_divisor(signedness, width, bits))
+    Convert(conversion: FloatToInteger(signedness, source, target), value) =>
+      !(constant_of(values, value) is Some(bits)
+        && meaning.convert_to_integer(signedness, source, target, bits) is Some(_))
+    _ => false
+  }
+}
+
+public fn zero_of(type: scalar.Scalar) -> Operation
+  ensures !(result is SymbolAddress(..))
+{
+  if type is Vector(lane, width) {
+    Operation.VectorConstant(lane, width, bits: meaning.VectorBits.zero())
+  } else {
+    Operation.Constant(type, bits: 0)
+  }
 }
 
 public fn add_value(values: mut List[Value], value: own Value) -> ValueId
@@ -736,8 +798,8 @@ public fn Step.operand_count(self) -> UInt64
   cost allocations == 0
 {
   match self {
-    Refine(claim, ..) => if claim is DivisorOf(..) { 2 } else { 1 }
-    Load(..) | AtomicLoad(..) | Allocate(..) => 1
+    Trap(operation, ..) => operation.operand_count()
+    Assume(..) | Load(..) | AtomicLoad(..) | Allocate(..) => 1
     Store(..) | AtomicUpdate(..) | Free(..) => 2
     Copy(..) | AtomicCompareExchange(..) => 3
     Adopt(..) | Absent(_) | Discard(_) | Dead(..) => 0
@@ -752,7 +814,8 @@ public fn Step.operand(self, position: UInt64) -> ValueId
   cost allocations == 0
 {
   match self {
-    Refine(value, claim, ..) => if position > 0 && claim is DivisorOf(dividend, ..) { dividend } else { value }
+    Assume(value, ..) => value
+    Trap(operation, ..) => operation.operand(position)
     Load(address, ..) | AtomicLoad(address, ..) => address
     Allocate(bytes, ..) => bytes
     Free(address, bytes, ..) => if position == 0 { address } else { bytes }
@@ -781,16 +844,16 @@ public fn Step.operand(self, position: UInt64) -> ValueId
 public fn Step.defined_scalar_count(self) -> UInt64
   ensures result <= definitions_of(self).length()
   ensures result == (match self {
-      Refine(..) | Load(..) | Allocate(..) | AtomicLoad(..) | AtomicUpdate(..) | AtomicCompareExchange(..) => 1
-      Store(..) | Copy(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) => 0
+      Trap(..) | Load(..) | Allocate(..) | AtomicLoad(..) | AtomicUpdate(..) | AtomicCompareExchange(..) => 1
+      Assume(..) | Store(..) | Copy(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) => 0
       Call(results, ..) => results.length()
     })
   cost time O(1)
   cost allocations == 0
 {
   match self {
-    Refine(..) | Load(..) | Allocate(..) | AtomicLoad(..) | AtomicUpdate(..) | AtomicCompareExchange(..) => 1
-    Store(..) | Copy(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) => 0
+    Trap(..) | Load(..) | Allocate(..) | AtomicLoad(..) | AtomicUpdate(..) | AtomicCompareExchange(..) => 1
+    Assume(..) | Store(..) | Copy(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) => 0
     Call(results, ..) => results.length()
   }
 }
@@ -802,13 +865,13 @@ public fn Step.defined_scalar(self, position: UInt64) -> ValueId
   cost allocations == 0
 {
   match self {
-    Refine(output, ..)
+    Trap(output, ..)
     | Load(output, ..)
     | Allocate(address: output, ..)
     | AtomicLoad(output, ..)
     | AtomicUpdate(output, ..)
     | AtomicCompareExchange(output, ..) => output
-    Store(..) | Copy(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) => unreachable
+    Assume(..) | Store(..) | Copy(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) => unreachable
     Call(results, ..) => results[position]
   }
 }
@@ -816,7 +879,7 @@ public fn Step.defined_scalar(self, position: UInt64) -> ValueId
 public fn Step.defined_contents_count(self) -> UInt64
   ensures self.defined_scalar_count() + result == definitions_of(self).length()
   ensures result == (match self {
-      Refine(..) | Load(..) | Free(..) | Discard(_) => 0
+      Assume(..) | Trap(..) | Load(..) | Free(..) | Discard(_) => 0
       Store(..)
       | Copy(..)
       | Dead(..)
@@ -832,7 +895,7 @@ public fn Step.defined_contents_count(self) -> UInt64
   cost allocations == 0
 {
   match self {
-    Refine(..) | Load(..) | Free(..) | Discard(_) => 0
+    Assume(..) | Trap(..) | Load(..) | Free(..) | Discard(_) => 0
     Store(..)
     | Copy(..)
     | Dead(..)
@@ -853,7 +916,7 @@ public fn Step.defined_contents(self, position: UInt64) -> ValueId
   cost allocations == 0
 {
   match self {
-    Refine(..) | Load(..) | Free(..) | Discard(_) => unreachable
+    Assume(..) | Trap(..) | Load(..) | Free(..) | Discard(_) => unreachable
     Store(contents, ..)
     | Copy(contents, ..)
     | Dead(contents, ..)
@@ -871,7 +934,7 @@ public fn Step.defined_contents(self, position: UInt64) -> ValueId
 
 public fn Step.replaced_contents_count(self) -> UInt64
   ensures result == (match self {
-      Refine(..) | Load(..) | Allocate(..) | Absent(_) => 0
+      Assume(..) | Trap(..) | Load(..) | Allocate(..) | Absent(_) => 0
       Store(..)
       | Copy(..)
       | Dead(..)
@@ -887,7 +950,7 @@ public fn Step.replaced_contents_count(self) -> UInt64
   cost allocations == 0
 {
   match self {
-    Refine(..) | Load(..) | Allocate(..) | Absent(_) => 0
+    Assume(..) | Trap(..) | Load(..) | Allocate(..) | Absent(_) => 0
     Store(..)
     | Copy(..)
     | Dead(..)
@@ -907,7 +970,7 @@ public fn Step.replaced_contents(self, position: UInt64) -> ValueId
   cost allocations == 0
 {
   match self {
-    Refine(..) | Load(..) | Allocate(..) | Absent(_) => unreachable
+    Assume(..) | Trap(..) | Load(..) | Allocate(..) | Absent(_) => unreachable
     Store(contents, ..)
     | Copy(contents, ..)
     | Dead(contents, ..)
@@ -1084,17 +1147,6 @@ public fn print_operation(operation: Operation) -> String {
   }
 }
 
-fn print_claim(claim: Claim) -> String {
-  match claim {
-    Within(Unsigned(low, high)) => "in ${low}..=${high}"
-    Within(Signed(low, high)) => "in signed ${low}..=${high}"
-    Dereferenceable(bytes) => "dereferenceable ${bytes}"
-    DivisorOf(dividend, signedness, width) =>
-      "divisor of ${print_value(dividend)} in ${printing.print_sign(signedness)}i${printing.count_bits(width)}"
-    ConvertsTo(signedness, width) => "converts to ${printing.print_sign(signedness)}i${printing.count_bits(width)}"
-  }
-}
-
 fn print_write(write: Write) -> String {
   "${print_value(write.input)} -> ${print_value(write.output)}"
 }
@@ -1152,8 +1204,8 @@ fn print_atomic_operator(operator: AtomicOperator) -> String {
 
 public fn print_step(values: List[Value], step: Step) -> String {
   match step {
-    Refine(output, value, claim) =>
-      "${print_definition(values, output)} = refine ${print_value(value)} ${print_claim(claim)}"
+    Assume(value, claim) => "assume ${claim.readable_bytes()} bytes at ${print_value(value)} are readable"
+    Trap(output, operation) => "${print_definition(values, output)} = trap ${print_operation(operation.expression())}"
     Load(output, address, contents) =>
       "${print_definition(values, output)} = load ${print_value(address)} [${print_value(contents)}]"
     Store(address, value, contents) => "store ${print_value(address)}, ${print_value(value)} [${print_write(contents)}]"
@@ -1289,7 +1341,7 @@ public fn Violation.print(self) -> String {
     NotDominated(value, user) => "v${value.index} does not dominate its use in b${user.index}"
     WrongType(value) => "v${value.index} has the wrong type"
     ConstantTooWide(value) => "the constant v${value.index} is wider than its type"
-    UnprovenOperand(value) => "v${value.index} lacks the claim that its use needs"
+    UnpinnedTrap(value) => "v${value.index} may trap and has no fixed position"
     WrongArity(block) => "b${block.index} has a wrong number of arguments"
     StaleContents(value, user) => "b${user.index} names the stale contents v${value.index}"
     ReplacedContents(value, user) => "b${user.index} replaces live contents by v${value.index}"
@@ -1345,8 +1397,12 @@ public fn step_refers_below(step: Step, count: UInt64) -> Bool
   ensures result == (forall value: ValueId in step => value.index < count)
 {
   match step {
-    Refine(output, value, claim) =>
-      output.index < count && value.index < count && (claim is DivisorOf(dividend, ..) ==> dividend.index < count)
+    Assume(value, ..) => value.index < count
+    Trap(output, operation) => output.index < count
+      && match operation {
+        Divide(dividend, divisor, ..) | Remainder(dividend, divisor, ..) => dividend.index < count && divisor.index < count
+        FloatToInteger(value, ..) => value.index < count
+      }
     Load(output, address, contents) => output.index < count && address.index < count && contents.index < count
     Store(address, value, contents) =>
       address.index < count && value.index < count && write_refers_below(contents, count)
@@ -1551,8 +1607,6 @@ fn rename_write(write: mut Write, rename_use: fn(ValueId) -> ValueId, rename_def
 
 public fn rename_operation(operation: Operation, rename: fn(ValueId) -> ValueId) -> Operation
   ensures result is SymbolAddress(..) ==> result == operation
-  ensures operation is Binary(..) ==> result is Binary(..)
-  ensures operation is Convert(..) ==> result is Convert(..)
 {
   match operation {
     Constant(..) | SymbolAddress(..) | SlotAddress(_) | VectorConstant(..) => copy operation
@@ -1579,10 +1633,14 @@ public fn rename_value(value: Value, rename: fn(ValueId) -> ValueId) -> Value {
   }
 }
 
-public fn rename_claim(claim: Claim, rename: fn(ValueId) -> ValueId) -> Claim {
-  match claim {
-    DivisorOf(dividend, signedness, width) => Claim.DivisorOf(dividend: rename(dividend), signedness, width)
-    Within(_) | Dereferenceable(_) | ConvertsTo(..) => copy claim
+public fn rename_trapping(operation: TrappingOperation, rename: fn(ValueId) -> ValueId) -> TrappingOperation {
+  match operation {
+    Divide(signedness, width, dividend, divisor) =>
+      TrappingOperation.Divide(signedness, width, dividend: rename(dividend), divisor: rename(divisor))
+    Remainder(signedness, width, dividend, divisor) =>
+      TrappingOperation.Remainder(signedness, width, dividend: rename(dividend), divisor: rename(divisor))
+    FloatToInteger(signedness, source, target, value) =>
+      TrappingOperation.FloatToInteger(signedness, source, target, value: rename(value))
   }
 }
 
@@ -1603,13 +1661,13 @@ public fn rename_step(
   rename_use: fn(ValueId) -> ValueId,
   rename_definition: fn(ValueId) -> ValueId,
 )
-  ensures (step is Refine(..)) == (old(step) is Refine(..))
+  ensures (step is Assume(..)) == (old(step) is Assume(..))
 {
   match mut step {
-    Refine(output, value, claim) => {
+    Assume(value, ..) => value = rename_use(value)
+    Trap(output, operation) => {
       output = rename_definition(output)
-      value = rename_use(value)
-      claim = rename_claim(claim, rename_use)
+      operation = rename_trapping(operation, rename_use)
     }
     Load(output, address, contents) => {
       output = rename_definition(output)

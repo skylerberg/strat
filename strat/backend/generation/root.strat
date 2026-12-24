@@ -10,6 +10,7 @@ use backend.generation.shared_copies
 use backend.object
 use backend.optimization
 use backend.optimization.statics
+use backend.routines
 use backend.ssa
 use backend.ssa.checker
 use backend.symbol
@@ -19,6 +20,7 @@ use standard.graph
 public type Program(
   functions: Map[symbol.Symbol, function_bodies.Function],
   fragments: view List[object.Fragment],
+  aliases: view Map[symbol.Symbol, object.Alias],
   roots: List[symbol.Symbol],
 )
 
@@ -40,8 +42,8 @@ fn list_draft_callees(draft: ssa.Draft) -> List[symbol.Symbol] {
     for step in block.steps {
       match step {
         Call(callee, ..) => if draft.header.find_defined(callee) is Some(target) { mut callees.insert(target) }
-        Allocate(..) => mut callees.insert(symbol.buffer_routine_symbol(symbol.BufferRoutine.Allocate))
-        Free(..) => mut callees.insert(symbol.buffer_routine_symbol(symbol.BufferRoutine.Free))
+        Allocate(..) => mut callees.insert(routines.allocate_buffer)
+        Free(..) => mut callees.insert(routines.free_buffer)
         _ => {}
       }
     }
@@ -51,8 +53,11 @@ fn list_draft_callees(draft: ssa.Draft) -> List[symbol.Symbol] {
   own listed
 }
 
-fn list_fragment_references(fragments: List[object.Fragment]) -> Map[symbol.Symbol, List[symbol.Symbol]] {
+fn list_linked_references(
+  fragments: List[object.Fragment], aliases: Map[symbol.Symbol, object.Alias],
+) -> Map[symbol.Symbol, List[symbol.Symbol]] {
   var references: Map[symbol.Symbol, List[symbol.Symbol]] = Map.with_capacity(fragments.length())
+  for named, (target, ..) in aliases { if target is Defined(aliased) { mut references.insert(named, [aliased]) } }
   for fragment in fragments {
     mut references.insert(fragment.symbol, fragment.references.filter_map(fn(reference) {
       if reference.target is Defined(target) { Some(target) } else { None }
@@ -62,7 +67,7 @@ fn list_fragment_references(fragments: List[object.Fragment]) -> Map[symbol.Symb
 }
 
 fn list_references(program: Program) -> Map[symbol.Symbol, List[symbol.Symbol]] {
-  var references = list_fragment_references(program.fragments)
+  var references = list_linked_references(program.fragments, program.aliases)
   for function, (body, ..) in program.functions {
     var targets = body.references()
     mut targets.append(body.callees())
@@ -88,11 +93,11 @@ fn measure_demand(program: Program) -> Map[symbol.Symbol, price.Demand]
     for callee in body.list_called() { mut call_counts.get_or_insert(callee, default: 0) += 1 }
     for target in body.references() { mut retained.insert(target) }
   }
-  for _, targets in list_fragment_references(program.fragments) { for target in targets { mut retained.insert(target) } }
+  for _, targets in list_linked_references(program.fragments, program.aliases) { for target in targets { mut retained.insert(target) } }
   var demands: Map[symbol.Symbol, price.Demand] = Map.with_capacity(program.functions.length())
   for function, _ in program.functions {
     let call_count = (copy call_counts.get(function)).unwrap_or(0)
-    let is_retained = retained.contains(function) || symbol.is_buffer_routine(function)
+    let is_retained = retained.contains(function) || routines.is_buffer_routine(function)
     mut demands.insert(function, price.Demand(call_count, is_retained))
   }
   own demands
@@ -148,13 +153,13 @@ fn weigh_canonical(members: List[Canonical]) -> UInt64
 
 fn take_copied_callees(
   callees: mut callees_module.Callees, called: List[symbol.Symbol], decided: Set[symbol.Symbol], wrapper: price.Demand,
-) -> List[callees_module.Callable] {
-  var copied: List[callees_module.Callable] = []
+) -> List[callees_module.CalleeFacts] {
+  var copied: List[callees_module.CalleeFacts] = []
   for function in called {
     if callees.find_candidate(function) is Some(offered) && (offered.has_only_call() || !decided.contains(function))
       && mut callees.take_candidate(function) is Some(candidate)
     {
-      mut copied.push(callees_module.Callable(
+      mut copied.push(callees_module.CalleeFacts(
         function, candidate: Some((own candidate).follow_wrapper(wrapper)), least_work: None,
       ))
     }
@@ -172,7 +177,7 @@ fn optimize_component(
 {
   let read_static = fn(object: symbol.Symbol, offset: UInt64) { known.read_symbol(object, offset) }
   var callees = callees_module.Callees.gather(own finished)
-  var beneath: List[callees_module.Callable] = []
+  var beneath: List[callees_module.CalleeFacts] = []
   let is_cycle = members.length() > 1
   var optimized: List[Canonical] = List.with_capacity(members.length())
   for member in own members {
@@ -184,12 +189,12 @@ fn optimize_component(
     let called = list_draft_callees(draft)
     for callee in called {
       if callees.find_least_work(callee) is Some(amount) {
-        mut beneath.push(callees_module.Callable(function: callee, candidate: None, least_work: Some(amount)))
+        mut beneath.push(callees_module.CalleeFacts(function: callee, candidate: None, least_work: Some(amount)))
       }
     }
     let least_work: Option[UInt64] = if is_recursive { None } else { optimization.measure_least_work(draft, callees.list_least_work()) }
     let demand = demands[function]
-    let candidate: Option[inlining.Candidate] = if symbol.is_buffer_routine(function) {
+    let candidate: Option[inlining.Candidate] = if function == routines.allocate_buffer || function == routines.free_buffer {
       None
     } else {
       inlining.make_candidate(function, draft, demand, read_static)
@@ -198,7 +203,7 @@ fn optimize_component(
       mut beneath.append(take_copied_callees(mut callees, called, considered, demand))
     }
     mut callees.finish(callees_module.Callee(
-      callable: callees_module.Callable(function, own candidate, least_work), unread: [],
+      facts: callees_module.CalleeFacts(function, own candidate, least_work), unread: [],
     ))
     let referents = list_draft_referents(draft)
     mut optimized.push(Canonical(own name, function: own canonical, callees: own called, own referents, unread: []))
@@ -307,12 +312,12 @@ fn optimize_live(
 }
 
 fn list_addressed(
-  survivors: Map[symbol.Symbol, Canonical], fragments: List[object.Fragment], live: liveness.Liveness,
-  roots: List[symbol.Symbol],
+  survivors: Map[symbol.Symbol, Canonical], fragments: List[object.Fragment],
+  aliases: Map[symbol.Symbol, object.Alias], live: liveness.Liveness, roots: List[symbol.Symbol],
 ) -> Set[symbol.Symbol] {
   var addressed = Set.from_elements(copy roots)
-  for fragment, targets in list_fragment_references(fragments) {
-    if live.is_live(fragment) { for target in targets { mut addressed.insert(target) } }
+  for linked, targets in list_linked_references(fragments, aliases) {
+    if live.is_live(linked) { for target in targets { mut addressed.insert(target) } }
   }
   for _, (referents, ..) in survivors { for target in referents { mut addressed.insert(target) } }
   own addressed
@@ -323,7 +328,8 @@ public opaque type OptimizedProgram(
 )
 
 fn settle(
-  survivors: own Survivors, fragments: List[object.Fragment], roots: List[symbol.Symbol], known: own statics.Statics,
+  survivors: own Survivors, fragments: List[object.Fragment], aliases: Map[symbol.Symbol, object.Alias],
+  roots: List[symbol.Symbol], known: own statics.Statics,
 ) -> OptimizedProgram
   views in known
   uses Panic, RunForever
@@ -331,7 +337,7 @@ fn settle(
   var (functions, live) = own survivors
   mut live.collect_cycles(roots)
   mut functions.retain(fn(function, _) { live.is_live(function) })
-  let addressed = list_addressed(functions, fragments, live, roots)
+  let addressed = list_addressed(functions, fragments, aliases, live, roots)
   var unread_by_function: Map[symbol.Symbol, List[Bool]] = [:]
   for function, (unread, ..) in functions {
     if !unread.is_empty() && !addressed.contains(function) { mut unread_by_function.insert(function, copy unread) }
@@ -374,8 +380,8 @@ public fn generate_program(
 public fn optimize_program(program: own Program, worker_count: UInt64) -> OptimizedProgram
   uses Panic, RunForever, Tasks
 {
-  let (functions, fragments, roots) = own program
-  var planned = Program(own functions, fragments, roots: copy roots)
+  let (functions, fragments, aliases, roots) = own program
+  var planned = Program(own functions, fragments, aliases, roots: copy roots)
   let known = statics.Statics.index(fragments)
   let _ = retain_live(mut planned)
   shared_copies.share_copies(
@@ -383,7 +389,7 @@ public fn optimize_program(program: own Program, worker_count: UInt64) -> Optimi
   )
   let live = retain_live(mut planned)
   let survivors = optimize_live(own planned, own live, known, worker_count)
-  settle(own survivors, fragments, roots, own known)
+  settle(own survivors, fragments, aliases, roots, own known)
 }
 
 public fn compile_program(target: build.Target, program: own Program, worker_count: UInt64) -> List[object.Fragment]
