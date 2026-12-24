@@ -1,0 +1,154 @@
+use foreign.c_compiler
+use foreign.adapters
+use core.identity
+use standard.binary
+use standard.cryptography
+use standard.files
+use standard.ordering
+use standard.tasks
+use support.path
+use support.profile
+
+public type ForeignUnit(
+  module_path: path.ModulePath,
+  definitions: List[identity.DefinitionId],
+  objects: List[files.Path],
+  libraries: List[String],
+  digest: List[UInt8],
+)
+
+public type ForeignProblem =
+  | MissingCompanion(file: files.Path)
+  | MissingDeclarations(file: files.Path, directive: String)
+  | Rejected(output: String)
+
+public type ForeignFailure(definition: identity.DefinitionId, problem: ForeignProblem)
+
+public fn list_headers(functions: List[adapters.ForeignFunction]) -> List[(identity.DefinitionId, String)] {
+  var headers: List[(identity.DefinitionId, String)] = []
+  for function in functions {
+    if function.header is Some(header) { mut headers.push((function.definition, copy header)) }
+    for resource in adapters.list_resources(function) {
+      if resource.header is Some(header) { mut headers.push((function.definition, copy header)) }
+    }
+  }
+  headers
+}
+
+fn render_sources(
+  package: adapters.ForeignPackage,
+  module_path: path.ModulePath,
+  functions: List[adapters.ForeignFunction],
+) -> Result[List[c_compiler.CUnit], ForeignFailure] {
+  var sources: List[c_compiler.CUnit] = []
+  let direct = functions.filter(fn(function) { function.header is Some(_) })
+  if !direct.is_empty() {
+    mut sources.push(c_compiler.CUnit(
+      text: adapters.render_header_unit(direct),
+      quoted_directory: None,
+      name: "the foreign declarations of ${module_path.to_string()}",
+    ))
+  }
+  let implemented = functions.filter(fn(function) { function.header is None })
+  if implemented.first() is Some(first) {
+    let file = package.locate_companion(module_path)
+    let Some(text) = package.companions.get(file) else {
+      return Err(ForeignFailure(definition: first.definition, problem: ForeignProblem.MissingCompanion(own file)))
+    }
+    match adapters.render_companion_unit(file, text, implemented) {
+      Ok(unit) => mut sources.push(c_compiler.CUnit(text: own unit, quoted_directory: file.parent(), name: c_compiler.path_string(file)))
+      Err(directive) => return Err(ForeignFailure(
+        definition: first.definition, problem: ForeignProblem.MissingDeclarations(own file, own directive),
+      ))
+    }
+  }
+  Ok(own sources)
+}
+
+fn is_header_path(included: String, header: String, quoted_directory: Option[files.Path]) -> Bool {
+  if included == header || included.ends_with("/include/${header}") {
+    return true
+  }
+  match quoted_directory {
+    Some(directory) => included == c_compiler.path_string(directory.join(header))
+    None => false
+  }
+}
+
+fn compile_module(
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
+  package: adapters.ForeignPackage,
+  module_path: path.ModulePath,
+  functions: List[adapters.ForeignFunction],
+) -> Result[ForeignUnit, ForeignFailure]
+  requires !functions.is_empty()
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let owner = functions[0].definition
+  var libraries: List[String] = []
+  for (_, header) in list_headers(functions) {
+    mut libraries.append_items(package.headers.get(header).expect("a foreign header that the manifest does not list"))
+  }
+  let reject = fn(output: own String) { ForeignFailure(definition: owner, problem: ForeignProblem.Rejected(own output)) }
+  var encoder = binary.Encoder.new()
+  var objects: List[files.Path] = []
+  for unit in render_sources(package, module_path, functions)? {
+    let quoted_directory = copy unit.quoted_directory
+    let compiled = c_compiler.compile_unit(compiler, build_profile, unit).map_error(reject)?
+    mut encoder.bytes(compiled.digest.bytes())
+    mut objects.push(copy compiled.object)
+    if quoted_directory is Some(_) {
+      for (header, listed) in package.headers {
+        if !listed.is_empty() && compiled.included.any(fn(path) { is_header_path(path, header, quoted_directory) }) {
+          mut libraries.append_items(listed)
+        }
+      }
+    }
+  }
+  mut libraries.sort_unique()
+  let digest = cryptography.blake3(own encoder.finish())
+  Ok(ForeignUnit(
+    module_path: copy module_path,
+    definitions: functions.map(fn(function) { function.definition }),
+    own objects,
+    own libraries,
+    digest: copy digest[..],
+  ))
+}
+
+public fn compile(
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
+  packages: List[adapters.ForeignPackage],
+) -> Result[List[ForeignUnit], List[ForeignFailure]]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let units: tasks.Cell[List[ForeignUnit]] = tasks.Cell.new([])
+  let failures: tasks.Cell[List[ForeignFailure]] = tasks.Cell.new([])
+  let limiter = tasks.Limiter.new(permits: ordering.max(Environment.platform().processor_count, 1))
+  concurrent for package in packages {
+    var modules: Map[path.ModulePath, List[adapters.ForeignFunction]] = [:]
+    for function in package.functions {
+      mut modules.get_or_insert(copy function.module_path, default: []).push(copy function)
+    }
+    concurrent for (module_path, functions) in modules {
+      if !functions.is_empty() {
+        let _ = limiter.hold[Unit](fn() {
+          match compile_module(compiler, build_profile, package, module_path, functions) {
+            Ok(unit) => units.update(fn(list: mut List[ForeignUnit]) { mut list.push(copy unit) })
+            Err(failure) => failures.update(fn(list: mut List[ForeignFailure]) { mut list.push(copy failure) })
+          }
+        })
+      }
+    }
+  }
+  var rejected = failures.read(fn(list) { copy list })
+  if !rejected.is_empty() {
+    mut rejected.sort_by_key_stable(fn(failure) { failure.definition })
+    return Err(own rejected)
+  }
+  var compiled = units.read(fn(list) { copy list })
+  mut compiled.sort_by_key_stable(fn(unit) { copy unit.module_path })
+  Ok(own compiled)
+}

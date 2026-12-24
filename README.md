@@ -30,9 +30,10 @@ curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | 
 Run the script again to upgrade. `strat install` installs a program into the
 same `bin` directory, which `STRAT_HOME` also moves.
 
-The compiler builds programs with a C compiler, `clang` or `cc` on `PATH` or
-the one that `STRAT_CC` names, and proves them with Z3 5.3.3, `z3` on `PATH`
-or the one that `STRAT_Z3` names.
+The compiler generates and links machine code itself. It compiles the C of
+foreign functions, which the standard library has too, with a C compiler,
+`clang` or `cc` on `PATH` or the one that `STRAT_CC` names. It proves programs
+with Z3 5.3.3, `z3` on `PATH` or the one that `STRAT_Z3` names.
 
 ## Building the compiler
 
@@ -84,9 +85,16 @@ path. The pages link by absolute path, so preview them from a server:
 python3 -m http.server -d site/_build
 ```
 
-`site/logo.svg` and `site/wordmark.svg` are the logo, traced from its design.
+`site/logo.svg` is the logo, traced from its design, above a tagline set in
+Instrument Serif and converted to outlines. `site/giraffe.svg` is the logo's
+giraffe alone, and `site/wordmark.svg` is its lettering alone.
 `site/fonts/jost.woff2` is the Jost typeface, cut to the Latin characters, and
 `site/fonts/OFL.txt` is its license, the SIL Open Font License.
+`site/comparison.json` holds the scores and the text of the language comparison
+on the home page. `site/languages` holds the logos of the languages. The Java
+logo is from Devicon, under the MIT license in
+`site/languages/DEVICON_LICENSE.txt`, and the others are from Simple Icons, in
+the public domain.
 
 The Site workflow builds the site for each pull request that changes `site/`,
 GUIDE.md, or the workflow. A push of such a change to `main` uploads the site

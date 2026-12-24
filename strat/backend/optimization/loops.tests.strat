@@ -1,0 +1,1098 @@
+use backend.examples
+use backend.interpreter
+use backend.meaning
+use backend.optimization.addresses
+use backend.optimization.memory
+use backend.scalar
+use backend.ssa
+use backend.symbol
+
+fn sum_second_row(function: ssa.Function, columns: UInt64) -> Option[UInt64]
+  uses Panic, RunForever
+{
+  var heap = interpreter.Memory.empty()
+  let rows = mut heap.allocate(24)
+  let rows_buffer = mut heap.allocate(48)
+  let row_buffer = mut heap.allocate(24)
+  let total = mut heap.allocate(8)
+  mut heap.write(rows, word: rows_buffer)
+  mut heap.write(rows_buffer + 24, word: row_buffer)
+  for column: UInt64 in 0..3 {
+    mut heap.write(row_buffer + 8 * column, word: 5 + column)
+  }
+  mut heap.write(total, word: 100)
+  match memory.run_in(function, mut heap, [rows, total, 1, columns]) {
+    Ok(_) => heap.read(total)
+    Err(_) => None
+  }
+}
+
+fn count_loads_in(function: ssa.Function, block: UInt64) -> UInt64
+  uses Panic
+{
+  function.draft().blocks[block].steps.count_where(fn(step) { step is Load(..) })
+}
+
+test "the load of a row moves out of the loop over its columns" uses Panic, RunForever {
+  let function = memory.accept(examples.lower_row_sum(loads_row_once: false))
+  let hoisted = memory.accept_rewriting(hoist_invariants(copy function))
+  assert count_loads_in(function, block: 2) == 3 && count_loads_in(hoisted, block: 2) == 2
+  assert count_loads_in(hoisted, block: 0) == 3
+  assert sum_second_row(hoisted, columns: 3) == Some(118)
+}
+
+type StoredField = OtherField | LoadedField | OtherPointer
+
+fn build_loop_with_store(field: StoredField, loads_after_loop: Bool, is_dereferenceable: Bool) -> ssa.Function
+  uses Panic
+{
+  var builder = memory.start([memory.pointer, memory.pointer, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let other_base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let loaded_address = if is_dereferenceable {
+    let refined = mut builder.output(ssa.ValueType.Scalar(memory.pointer))
+    mut builder.add_step(entry, ssa.Step.Refine(output: refined, value: base, claim: ssa.Claim.Dereferenceable(8)))
+    refined
+  } else {
+    base
+  }
+  let next_field = memory.field(mut builder, base, offset: 8)
+  let stored_address = match field {
+    OtherField => next_field
+    LoadedField => base
+    OtherPointer => other_base
+  }
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [zero, zero, initial]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let continues = memory.is_less(mut builder, index, right: limit)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let value = memory.load(mut builder, body, address: loaded_address, contents)
+  let sum = memory.add(mut builder, total, right: value)
+  let stored = memory.store(mut builder, body, region, stored_address, value: sum, contents)
+  let one = memory.number(mut builder, bits: 1)
+  let next = memory.add(mut builder, index, right: one)
+  mut builder.finish_block(body, memory.jump(head, [next, sum, stored]))
+  let result = if loads_after_loop { memory.load(mut builder, done, address: loaded_address, contents) } else { total }
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [result], contents: [contents]))
+  memory.finish(own builder)
+}
+
+fn run_loop_with_store(function: ssa.Function) -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  var heap = interpreter.Memory.empty()
+  let base = mut heap.allocate(16)
+  mut heap.write(base, word: 5)
+  memory.run_in(function, mut heap, [base, base, 3])
+}
+
+test "a load moves out of a loop that stores to a different field" uses Panic, RunForever {
+  let hoisted = memory.accept_rewriting(
+    hoist_invariants(build_loop_with_store(StoredField.OtherField, loads_after_loop: false, is_dereferenceable: true)),
+  )
+  assert count_loads_in(hoisted, block: 0) == 1 && count_loads_in(hoisted, block: 2) == 0
+  assert run_loop_with_store(hoisted) == Ok([15])
+}
+
+test "a load in a zero-trip loop without a dereferenceable claim stays in the loop" uses Panic, RunForever {
+  let hoisted = memory.accept_rewriting(
+    hoist_invariants(build_loop_with_store(StoredField.OtherField, loads_after_loop: false, is_dereferenceable: false)),
+  )
+  assert count_loads_in(hoisted, block: 0) == 0 && count_loads_in(hoisted, block: 2) == 1
+  assert memory.run(hoisted, [0, 0, 0]) == Ok([0])
+}
+
+test "a load in a conditional branch without a dereferenceable claim is not hoisted" uses Panic, RunForever {
+  var builder = memory.start([memory.pointer, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let branch_block = mut builder.add_block()
+  let done = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let flag = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let zero = memory.number(mut builder, bits: 0)
+  let takes_branch = memory.is_less(mut builder, zero, right: flag)
+  mut builder.finish_block(
+    entry,
+    ssa.Terminator.Branch(
+      condition: takes_branch,
+      yes: ssa.Edge(target: branch_block, arguments: []),
+      no: ssa.Edge(target: done, arguments: [zero]),
+    ),
+  )
+  let loaded = memory.load(mut builder, branch_block, address: base, contents: initial)
+  mut builder.finish_block(branch_block, memory.jump(done, [loaded]))
+  let result = mut builder.add_parameter(done, ssa.ValueType.Scalar(memory.word))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [result], contents: [initial]))
+  let hoisted = memory.accept_rewriting(hoist_invariants(memory.finish(own builder)))
+  assert count_loads_in(hoisted, block: 0) == 0 && count_loads_in(hoisted, block: 1) == 1
+  assert memory.run(hoisted, [0, 0]) == Ok([0])
+}
+
+test "an unconditionally executed invariant load moves into the preheader" uses Panic, RunForever {
+  var builder = memory.start([memory.pointer, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let next_field = memory.field(mut builder, base, offset: 8)
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [zero, zero, initial]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let value = memory.load(mut builder, head, address: base, contents)
+  let continues = memory.is_less(mut builder, index, right: limit)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let sum = memory.add(mut builder, total, right: value)
+  let stored = memory.store(mut builder, body, region, address: next_field, value: sum, contents)
+  let one = memory.number(mut builder, bits: 1)
+  let next = memory.add(mut builder, index, right: one)
+  mut builder.finish_block(body, memory.jump(head, [next, sum, stored]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: [contents]))
+  let hoisted = memory.accept_rewriting(hoist_invariants(memory.finish(own builder)))
+  assert count_loads_in(hoisted, block: 0) == 1 && count_loads_in(hoisted, block: 1) == 0
+  var heap = interpreter.Memory.empty()
+  let allocated = mut heap.allocate(16)
+  mut heap.write(allocated, word: 5)
+  assert memory.run_in(hoisted, mut heap, [allocated, 3]) == Ok([15])
+}
+
+test "a load stays in a loop that may store to its address" uses Panic, RunForever {
+  for stored in [StoredField.LoadedField, StoredField.OtherPointer] {
+    let hoisted = memory.accept_rewriting(
+      hoist_invariants(build_loop_with_store(stored, loads_after_loop: false, is_dereferenceable: true)),
+    )
+    assert count_loads_in(hoisted, block: 2) == 1
+    assert run_loop_with_store(hoisted) == Ok([20])
+  }
+}
+
+test "a load after a loop stays below the loop" uses Panic {
+  let hoisted = memory.accept_rewriting(
+    hoist_invariants(build_loop_with_store(StoredField.OtherField, loads_after_loop: true, is_dereferenceable: true)),
+  )
+  assert count_loads_in(hoisted, block: 3) == 1
+}
+
+test "the passes over loops preserve pushing onto a list" uses Panic, RunForever {
+  let function = memory.accept(examples.lower_list_push())
+  let items: List[UInt64] = [10, 20, 30, 40, 50]
+  let expected = memory.push_items(function, items)
+  assert memory.push_items(memory.accept_rewriting(hoist_invariants(copy function)), items) == expected
+}
+
+test "a division stays below its guard" uses Panic, RunForever {
+  let function = memory.accept(examples.lower_guarded_division(divides_first: false))
+  let hoisted = memory.accept_rewriting(hoist_invariants(own function))
+  assert memory.run(hoisted, [12, 4]) == Ok([3]) && memory.run(hoisted, [12, 0]) == Ok([12])
+}
+
+test "a load stays between a lock and its unlock" uses Panic {
+  let function = memory.accept(examples.lower_locked_read(examples.LoadPlacement.InsideLock))
+  let hoisted = memory.accept_rewriting(hoist_invariants(copy function))
+  assert hoisted.draft().blocks[0].steps[1] is Load(..)
+}
+
+test "a row is loaded once when the passes run together" uses Panic, RunForever {
+  let lowered = memory.accept(examples.lower_row_sum(loads_row_once: false))
+  let forwarded = memory.accept_rewriting(memory.forward_loads(copy lowered))
+  let hoisted = memory.accept_rewriting(hoist_invariants(copy forwarded))
+  let optimized = memory.accept_rewriting(memory.remove_unused_steps(copy hoisted))
+  assert count_loads_in(optimized, block: 0) == 2 && count_loads_in(optimized, block: 2) == 2
+  assert sum_second_row(optimized, columns: 3) == Some(118)
+}
+
+fn has_element_address(function: ssa.Function, stride: UInt64, offset: Int64) -> Bool {
+  function.draft().values.any(fn(value) {
+    value is Computed(ElementAddress(stride: actual_stride, offset: actual_offset, ..))
+      && actual_stride == stride
+      && actual_offset == offset
+  })
+}
+
+fn build_struct_array_sum(stride: UInt64, offset: Int64) -> ssa.Function
+  uses Panic
+{
+  var builder = memory.start([memory.pointer, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [zero, zero, initial]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let continues = memory.is_less(mut builder, index, right: limit)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let element = mut builder.compute(ssa.Operation.ElementAddress(base, index, stride, offset))
+  let value = memory.load(mut builder, body, address: element, contents)
+  let sum = memory.add(mut builder, total, right: value)
+  let one = memory.number(mut builder, bits: 1)
+  let next = memory.add(mut builder, index, right: one)
+  mut builder.finish_block(body, memory.jump(head, [next, sum, contents]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: [contents]))
+  memory.finish(own builder)
+}
+
+fn run_struct_array_sum(function: ssa.Function, count: UInt64, offset: UInt64) -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  var heap = interpreter.Memory.empty()
+  let array = mut heap.allocate(72)
+  mut heap.write(array + offset, word: 10)
+  mut heap.write(array + 24 + offset, word: 20)
+  mut heap.write(array + 48 + offset, word: 30)
+  memory.run_in(function, mut heap, [array, count])
+}
+
+test "a strided element address in a loop reduces to a pointer increment" uses Panic, RunForever {
+  let original = build_struct_array_sum(stride: 24, offset: 0)
+  let reduced = memory.accept_rewriting(hoist_invariants(copy original))
+  assert has_element_address(original, stride: 24, offset: 0)
+  assert !has_element_address(reduced, stride: 24, offset: 0)
+  assert has_element_address(reduced, stride: 1, offset: 24)
+  assert run_struct_array_sum(original, count: 3, offset: 0) == Ok([60])
+  assert run_struct_array_sum(reduced, count: 3, offset: 0) == Ok([60])
+  assert run_struct_array_sum(reduced, count: 0, offset: 0) == Ok([0])
+}
+
+test "a strided element address with a field offset reduces to a pointer increment" uses Panic, RunForever {
+  let original = build_struct_array_sum(stride: 24, offset: 8)
+  let reduced = memory.accept_rewriting(hoist_invariants(copy original))
+  assert !has_element_address(reduced, stride: 24, offset: 8)
+  assert has_element_address(reduced, stride: 1, offset: 24)
+  assert run_struct_array_sum(original, count: 3, offset: 8) == Ok([60])
+  assert run_struct_array_sum(reduced, count: 3, offset: 8) == Ok([60])
+}
+
+test "a loop with a non-constant step keeps its strided element address" uses Panic, RunForever {
+  var builder = memory.start([memory.pointer, memory.word, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let step = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [zero, zero, initial]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let continues = memory.is_less(mut builder, index, right: limit)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let element = mut builder.compute(ssa.Operation.ElementAddress(base, index, stride: 24, offset: 0))
+  let value = memory.load(mut builder, body, address: element, contents)
+  let sum = memory.add(mut builder, total, right: value)
+  let next = memory.add(mut builder, index, right: step)
+  mut builder.finish_block(body, memory.jump(head, [next, sum, contents]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: [contents]))
+  let original = memory.finish(own builder)
+  let reduced = memory.accept_rewriting(hoist_invariants(copy original))
+  assert has_element_address(reduced, stride: 24, offset: 0)
+  var heap = interpreter.Memory.empty()
+  let array = mut heap.allocate(72)
+  mut heap.write(array, word: 10)
+  mut heap.write(array + 24, word: 20)
+  mut heap.write(array + 48, word: 30)
+  assert memory.run_in(reduced, mut heap, [array, 3, 2]) == Ok([40])
+}
+
+test "a loop with a loop-variant base keeps its strided element address" uses Panic, RunForever {
+  var builder = memory.start([memory.pointer, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let initial_base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [initial_base, zero, zero, initial]))
+  let base = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.pointer))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let continues = memory.is_less(mut builder, index, right: limit)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let element = mut builder.compute(ssa.Operation.ElementAddress(base, index, stride: 24, offset: 0))
+  let value = memory.load(mut builder, body, address: element, contents)
+  let sum = memory.add(mut builder, total, right: value)
+  let one = memory.number(mut builder, bits: 1)
+  let next = memory.add(mut builder, index, right: one)
+  let next_base = memory.field(mut builder, base, offset: 8)
+  mut builder.finish_block(body, memory.jump(head, [next_base, next, sum, contents]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: [contents]))
+  let original = memory.finish(own builder)
+  let reduced = memory.accept_rewriting(hoist_invariants(copy original))
+  assert has_element_address(reduced, stride: 24, offset: 0)
+  var heap = interpreter.Memory.empty()
+  let array = mut heap.allocate(88)
+  mut heap.write(array, word: 10)
+  mut heap.write(array + 32, word: 20)
+  mut heap.write(array + 64, word: 30)
+  assert memory.run_in(reduced, mut heap, [array, 3]) == Ok([60])
+}
+
+test "a strided element address with a non-zero start index moves its scaling to the entry edge" uses Panic, RunForever {
+  var builder = memory.start([memory.pointer, memory.word, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let start = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [start, zero, initial]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let continues = memory.is_less(mut builder, index, right: limit)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let element = mut builder.compute(ssa.Operation.ElementAddress(base, index, stride: 24, offset: 0))
+  let value = memory.load(mut builder, body, address: element, contents)
+  let sum = memory.add(mut builder, total, right: value)
+  let one = memory.number(mut builder, bits: 1)
+  let next = memory.add(mut builder, index, right: one)
+  mut builder.finish_block(body, memory.jump(head, [next, sum, contents]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: [contents]))
+  let original = memory.finish(own builder)
+  let reduced = memory.accept_rewriting(hoist_invariants(copy original))
+  assert has_element_address(reduced, stride: 1, offset: 24)
+  assert reduced.draft().blocks[2].steps[0] is Load(address, ..)
+    && reduced.draft().blocks[2].parameters.contains(address)
+  var heap = interpreter.Memory.empty()
+  let array = mut heap.allocate(72)
+  mut heap.write(array, word: 10)
+  mut heap.write(array + 24, word: 20)
+  mut heap.write(array + 48, word: 30)
+  assert memory.run_in(original, mut heap, [array, 1, 3]) == Ok([50])
+  assert memory.run_in(reduced, mut heap, [array, 1, 3]) == Ok([50])
+}
+
+fn build_counting_sum(invert_branch: Bool) -> ssa.Function
+  uses Panic
+{
+  var builder = memory.start([memory.word], results: [memory.word])
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [zero, zero]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  if invert_branch {
+    let finished = mut builder.compute(
+      ssa.Operation.Compare(
+        comparison: meaning.Comparison.OfIntegers(
+          comparison: meaning.IntegerComparison.LessOrEqual(scalar.Signedness.Unsigned),
+          width: scalar.Width.Bits64,
+        ),
+        left: limit,
+        right: index,
+      ),
+    )
+    mut builder.finish_block(head, memory.branch(finished, yes: done, no: body))
+  } else {
+    let continues = memory.is_less(mut builder, index, right: limit)
+    mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  }
+  let one = memory.number(mut builder, bits: 1)
+  let next = memory.add(mut builder, index, right: one)
+  let sum = memory.add(mut builder, total, right: next)
+  mut builder.finish_block(body, memory.jump(head, [next, sum]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: []))
+  memory.finish(own builder)
+}
+
+test "a counting loop rotates into a bottom-tested loop" uses Panic, RunForever {
+  let original = build_counting_sum(invert_branch: false)
+  let rotated = memory.accept_rewriting(hoist_invariants(copy original))
+  assert original.draft().blocks[2].terminator is Jump(edge) && edge.target == ssa.BlockId(1)
+  assert rotated.draft().blocks[2].terminator is Branch(yes, no, ..)
+    && yes.target == ssa.BlockId(2)
+    && no.target == ssa.BlockId(3)
+  assert memory.run(rotated, [0]) == Ok([0])
+  assert memory.run(rotated, [1]) == Ok([1])
+  assert memory.run(rotated, [10]) == Ok([55])
+}
+
+test "a counting loop with inverted branch polarity rotates into a bottom-tested loop" uses Panic, RunForever {
+  let original = build_counting_sum(invert_branch: true)
+  let rotated = memory.accept_rewriting(hoist_invariants(copy original))
+  assert rotated.draft().blocks[2].terminator is Branch(yes, no, ..)
+    && yes.target == ssa.BlockId(3)
+    && no.target == ssa.BlockId(2)
+  assert memory.run(rotated, [0]) == Ok([0])
+  assert memory.run(rotated, [1]) == Ok([1])
+  assert memory.run(rotated, [10]) == Ok([55])
+}
+
+test "a loop with side-effecting steps in its header is not rotated" uses Panic, RunForever {
+  var builder = memory.start([memory.pointer, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let counter = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [zero, initial]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let stored = memory.store(mut builder, head, region, address: counter, value: index, contents)
+  let continues = memory.is_less(mut builder, index, right: limit)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let one = memory.number(mut builder, bits: 1)
+  let next = memory.add(mut builder, index, right: one)
+  mut builder.finish_block(body, memory.jump(head, [next, stored]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [index], contents: [stored]))
+  let original = memory.finish(own builder)
+  let result = memory.accept_rewriting(hoist_invariants(copy original))
+  assert result.draft().blocks[2].terminator is Jump(edge) && edge.target == ssa.BlockId(1)
+  var heap = interpreter.Memory.empty()
+  let cell = mut heap.allocate(8)
+  mut heap.write(cell, word: 99)
+  assert memory.run_in(result, mut heap, [cell, 0]) == Ok([0])
+  assert heap.read(cell) == Some(0)
+  assert memory.run_in(result, mut heap, [cell, 4]) == Ok([4])
+  assert heap.read(cell) == Some(4)
+}
+
+test "a loop with a refine step in its header rotates into a bottom-tested loop" uses Panic, RunForever {
+  var builder = memory.start([memory.word], results: [memory.word])
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [zero, zero]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let refined_index = mut builder.output(ssa.ValueType.Scalar(memory.word))
+  mut builder.add_step(
+    head,
+    ssa.Step.Refine(
+      output: refined_index,
+      value: index,
+      claim: ssa.Claim.Within(ssa.Range.Unsigned(low: 0, high: 100)),
+    ),
+  )
+  let continues = memory.is_less(mut builder, refined_index, right: limit)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let one = memory.number(mut builder, bits: 1)
+  let next = memory.add(mut builder, refined_index, right: one)
+  let sum = memory.add(mut builder, total, right: next)
+  mut builder.finish_block(body, memory.jump(head, [next, sum]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: []))
+  let original = memory.finish(own builder)
+  let rotated = memory.accept_rewriting(hoist_invariants(copy original))
+  assert original.draft().blocks[2].terminator is Jump(edge) && edge.target == ssa.BlockId(1)
+  assert rotated.draft().blocks[2].terminator is Branch(yes, no, ..)
+    && yes.target == ssa.BlockId(2)
+    && no.target == ssa.BlockId(3)
+  assert rotated.draft().blocks[2].steps.any(fn(step) { step is Refine(..) })
+  assert memory.run(rotated, [0]) == Ok([0])
+  assert memory.run(rotated, [1]) == Ok([1])
+  assert memory.run(rotated, [10]) == Ok([55])
+}
+
+fn run_sentinel_sum(function: ssa.Function, items: List[UInt64]) -> Option[(UInt64, UInt64)]
+  uses Panic, RunForever
+{
+  var heap = interpreter.Memory.empty()
+  let array = mut heap.allocate(8 * (items.length() + 1))
+  let counter = mut heap.allocate(8)
+  for index, item in items.enumerate() {
+    mut heap.write(array + 8 * index, word: item)
+  }
+  mut heap.write(array + 8 * items.length(), word: 0)
+  mut heap.write(counter, word: 0)
+  match memory.run_in(function, mut heap, [array, counter]) {
+    Ok(results) => Some((results[0], heap.read(counter)?))
+    Err(_) => None
+  }
+}
+
+test "a loop with a load step in its header rotates into a bottom-tested loop" uses Panic, RunForever {
+  var builder = memory.start([memory.pointer, memory.pointer], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let array = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let counter = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [zero, zero, initial]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let element = mut builder.compute(ssa.Operation.ElementAddress(base: array, index, stride: 8, offset: 0))
+  let value = memory.load(mut builder, head, address: element, contents)
+  let continues = memory.is_less(mut builder, zero, right: value)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let sum = memory.add(mut builder, total, right: value)
+  let stored = memory.store(mut builder, body, region, address: counter, value: sum, contents)
+  let one = memory.number(mut builder, bits: 1)
+  let next = memory.add(mut builder, index, right: one)
+  mut builder.finish_block(body, memory.jump(head, [next, sum, stored]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: [contents]))
+  let original = memory.finish(own builder)
+  let rotated = memory.accept_rewriting(hoist_invariants(copy original))
+  assert original.draft().blocks[2].terminator is Jump(edge) && edge.target == ssa.BlockId(1)
+  assert rotated.draft().blocks[2].terminator is Branch(yes, no, ..)
+    && yes.target == ssa.BlockId(2)
+    && no.target == ssa.BlockId(3)
+  assert count_loads_in(rotated, block: 1) == 1 && count_loads_in(rotated, block: 2) == 1
+  assert run_sentinel_sum(rotated, []) == Some((0, 0))
+  assert run_sentinel_sum(rotated, [7]) == Some((7, 7))
+  assert run_sentinel_sum(rotated, [10, 20, 30]) == Some((60, 60))
+}
+
+test "a loop with a call step in its header is not rotated" uses Panic {
+  var builder = memory.start([memory.word], results: [memory.word])
+  let callee_symbol = symbol.Symbol.Item(high: 7, low: 1)
+  let callee = mut builder.declare(examples.define_function(callee_symbol, examples.describe([memory.word], results: [memory.word])))
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [zero]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let returned = mut builder.output(ssa.ValueType.Scalar(memory.word))
+  let effects = ssa.MemoryEffects(reads: [], writes: [], consumes: [], creates: [])
+  mut builder.add_step(
+    head,
+    ssa.Step.Call(callee, arguments: [index], results: [returned], own effects, site: None),
+  )
+  let continues = memory.is_less(mut builder, returned, right: limit)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let one = memory.number(mut builder, bits: 1)
+  let next = memory.add(mut builder, index, right: one)
+  mut builder.finish_block(body, memory.jump(head, [next]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [index], contents: []))
+  let original = memory.finish(own builder)
+  let result = memory.accept_rewriting(hoist_invariants(copy original))
+  assert result.draft().blocks[2].terminator is Jump(edge) && edge.target == ssa.BlockId(1)
+}
+
+test "a loop whose header refine guards a division in the body is not rotated" uses Panic, RunForever {
+  var builder = memory.start([memory.word], results: [memory.word])
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let one = memory.number(mut builder, bits: 1)
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [one, zero]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let divisor = mut builder.output(ssa.ValueType.Scalar(memory.word))
+  mut builder.add_step(
+    head,
+    ssa.Step.Refine(
+      output: divisor,
+      value: index,
+      claim: ssa.Claim.Within(ssa.Range.Unsigned(low: 1, high: 100)),
+    ),
+  )
+  let continues = memory.is_less(mut builder, divisor, right: limit)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let sixty = memory.number(mut builder, bits: 60)
+  let quotient = mut builder.compute(
+    ssa.Operation.Binary(
+      operator: meaning.Binary.OnIntegers(
+        operator: meaning.IntegerBinary.Divide(scalar.Signedness.Unsigned),
+        width: scalar.Width.Bits64,
+      ),
+      left: sixty,
+      right: divisor,
+    ),
+  )
+  let sum = memory.add(mut builder, total, right: quotient)
+  let next = memory.add(mut builder, divisor, right: one)
+  mut builder.finish_block(body, memory.jump(head, [next, sum]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: []))
+  let original = memory.finish(own builder)
+  let result = memory.accept_rewriting(hoist_invariants(copy original))
+  assert result.draft().blocks[2].terminator is Jump(edge) && edge.target == ssa.BlockId(1)
+  assert memory.run(result, [1]) == Ok([0])
+  assert memory.run(result, [2]) == Ok([60])
+  assert memory.run(result, [4]) == Ok([110])
+}
+
+test "a returning call blocks hoisting a later load above it" uses Panic {
+  var builder = memory.start([memory.pointer], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let callee_symbol = symbol.Symbol.Item(high: 9, low: 1)
+  let callee = mut builder.declare(examples.define_function(callee_symbol, examples.describe([], results: [])))
+  let entry = mut builder.add_block()
+  let middle = mut builder.add_block()
+  let load_block = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  mut builder.finish_block(entry, memory.jump(middle, []))
+  let effects = ssa.MemoryEffects(reads: [], writes: [], consumes: [], creates: [])
+  mut builder.add_step(middle, ssa.Step.Call(callee, arguments: [], results: [], own effects, site: None))
+  mut builder.finish_block(middle, memory.jump(load_block, []))
+  let value = memory.load(mut builder, load_block, address: base, contents: initial)
+  mut builder.finish_block(load_block, ssa.Terminator.Return(values: [value], contents: [initial]))
+  let hoisted = memory.accept_rewriting(hoist_invariants(memory.finish(own builder)))
+  assert count_loads_in(hoisted, block: 0) == 0
+}
+
+test "a returning call in the same block blocks hoisting a later load" uses Panic {
+  var builder = memory.start([memory.pointer], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let callee_symbol = symbol.Symbol.Item(high: 9, low: 2)
+  let callee = mut builder.declare(examples.define_function(callee_symbol, examples.describe([], results: [])))
+  let entry = mut builder.add_block()
+  let body = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  mut builder.finish_block(entry, memory.jump(body, []))
+  let effects = ssa.MemoryEffects(reads: [], writes: [], consumes: [], creates: [])
+  mut builder.add_step(body, ssa.Step.Call(callee, arguments: [], results: [], own effects, site: None))
+  let value = memory.load(mut builder, body, address: base, contents: initial)
+  mut builder.finish_block(body, ssa.Terminator.Return(values: [value], contents: [initial]))
+  let hoisted = memory.accept_rewriting(hoist_invariants(memory.finish(own builder)))
+  assert count_loads_in(hoisted, block: 0) == 0 && count_loads_in(hoisted, block: 1) == 1
+}
+
+test "a load moves out of a loop that copies to a disjoint field" uses Panic, RunForever {
+  var builder = memory.start([memory.pointer, memory.pointer, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let source = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let refined = mut builder.output(ssa.ValueType.Scalar(memory.pointer))
+  mut builder.add_step(entry, ssa.Step.Refine(output: refined, value: base, claim: ssa.Claim.Dereferenceable(8)))
+  let destination = memory.field(mut builder, base, offset: 8)
+  let eight = memory.number(mut builder, bits: 8)
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [zero, zero, initial]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let continues = memory.is_less(mut builder, index, right: limit)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let value = memory.load(mut builder, body, address: refined, contents)
+  let sum = memory.add(mut builder, total, right: value)
+  let copied = mut builder.output(ssa.ValueType.Contents(region))
+  mut builder.add_step(
+    body,
+    ssa.Step.Copy(
+      target: destination,
+      source,
+      bytes: eight,
+      contents: ssa.Write(input: contents, output: copied),
+      source_contents: contents,
+    ),
+  )
+  let one = memory.number(mut builder, bits: 1)
+  let next = memory.add(mut builder, index, right: one)
+  mut builder.finish_block(body, memory.jump(head, [next, sum, copied]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: [contents]))
+  let hoisted = memory.accept_rewriting(hoist_invariants(memory.finish(own builder)))
+  assert count_loads_in(hoisted, block: 0) == 1 && count_loads_in(hoisted, block: 2) == 0
+  var heap = interpreter.Memory.empty()
+  let buffer = mut heap.allocate(16)
+  let other = mut heap.allocate(8)
+  mut heap.write(buffer, word: 7)
+  mut heap.write(other, word: 99)
+  assert memory.run_in(hoisted, mut heap, [buffer, other, 3]) == Ok([21])
+}
+
+test "a guaranteed invariant refine in a loop header hoists to the preheader" uses Panic, RunForever {
+  var builder = memory.start([memory.word], results: [memory.word])
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [zero, zero]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let refined_limit = mut builder.output(ssa.ValueType.Scalar(memory.word))
+  mut builder.add_step(
+    head,
+    ssa.Step.Refine(
+      output: refined_limit,
+      value: limit,
+      claim: ssa.Claim.Within(ssa.Range.Unsigned(low: 0, high: 100)),
+    ),
+  )
+  let continues = memory.is_less(mut builder, index, right: refined_limit)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let one = memory.number(mut builder, bits: 1)
+  let next = memory.add(mut builder, index, right: one)
+  let sum = memory.add(mut builder, total, right: next)
+  mut builder.finish_block(body, memory.jump(head, [next, sum]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: []))
+  let hoisted = memory.accept_rewriting(hoist_invariants(memory.finish(own builder)))
+  assert hoisted.draft().blocks[0].steps.any(fn(step) { step is Refine(..) })
+  assert memory.run(hoisted, [4]) == Ok([10])
+}
+
+test "a load in an outer loop post-dominates an inner loop back-edge" uses Panic, RunForever {
+  var builder = memory.start([memory.pointer, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let outer_head = mut builder.add_block()
+  let inner_head = mut builder.add_block()
+  let inner_body = mut builder.add_block()
+  let outer_latch = mut builder.add_block()
+  let done = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let zero = memory.number(mut builder, bits: 0)
+  let one = memory.number(mut builder, bits: 1)
+  mut builder.finish_block(entry, memory.jump(outer_head, [zero, zero, initial]))
+  let outer_i = mut builder.add_parameter(outer_head, ssa.ValueType.Scalar(memory.word))
+  let outer_sum = mut builder.add_parameter(outer_head, ssa.ValueType.Scalar(memory.word))
+  let outer_contents = mut builder.add_parameter(outer_head, ssa.ValueType.Contents(region))
+  let outer_continues = memory.is_less(mut builder, outer_i, right: limit)
+  mut builder.finish_block(
+    outer_head,
+    ssa.Terminator.Branch(
+      condition: outer_continues,
+      yes: ssa.Edge(target: inner_head, arguments: [zero, zero]),
+      no: ssa.Edge(target: done, arguments: []),
+    ),
+  )
+  let inner_j = mut builder.add_parameter(inner_head, ssa.ValueType.Scalar(memory.word))
+  let inner_sum = mut builder.add_parameter(inner_head, ssa.ValueType.Scalar(memory.word))
+  let inner_continues = memory.is_less(mut builder, inner_j, right: limit)
+  mut builder.finish_block(inner_head, memory.branch(inner_continues, yes: inner_body, no: outer_latch))
+  let next_j = memory.add(mut builder, inner_j, right: one)
+  let loaded = memory.load(mut builder, inner_body, address: base, contents: outer_contents)
+  let next_inner_sum = memory.add(mut builder, inner_sum, right: loaded)
+  mut builder.finish_block(inner_body, memory.jump(inner_head, [next_j, next_inner_sum]))
+  let next_i = memory.add(mut builder, outer_i, right: one)
+  let combined = memory.add(mut builder, outer_sum, right: inner_sum)
+  mut builder.finish_block(outer_latch, memory.jump(outer_head, [next_i, combined, outer_contents]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [outer_sum], contents: [outer_contents]))
+  let post = find_post_dominators(memory.finish(own builder).draft())
+  assert inner_body.index < post.block_count()
+    && inner_head.index < post.block_count()
+    && outer_latch.index < post.block_count()
+  assert post.is_guaranteed_to_reach(start: inner_body, goal: inner_head)
+  assert post.is_guaranteed_to_reach(start: inner_head, goal: outer_latch)
+}
+
+test "a subtract induction variable reduces its strided element address" uses Panic, RunForever {
+  var builder = memory.start([memory.pointer, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let count = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [count, zero, initial]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let continues = memory.is_less(mut builder, zero, right: index)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let element = mut builder.compute(ssa.Operation.ElementAddress(base, index, stride: 24, offset: 0))
+  let value = memory.load(mut builder, body, address: element, contents)
+  let sum = memory.add(mut builder, total, right: value)
+  let one = memory.number(mut builder, bits: 1)
+  let next = mut builder.compute(
+    ssa.Operation.Binary(
+      operator: meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Subtract, width: scalar.Width.Bits64),
+      left: index,
+      right: one,
+    ),
+  )
+  mut builder.finish_block(body, memory.jump(head, [next, sum, contents]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: [contents]))
+  let original = memory.finish(own builder)
+  let reduced = memory.accept_rewriting(hoist_invariants(copy original))
+  assert has_element_address(reduced, stride: 1, offset: -24)
+  assert reduced.draft().blocks[2].steps[0] is Load(address, ..)
+    && reduced.draft().blocks[2].parameters.contains(address)
+  var heap = interpreter.Memory.empty()
+  let array = mut heap.allocate(96)
+  mut heap.write(array + 24, word: 10)
+  mut heap.write(array + 48, word: 20)
+  mut heap.write(array + 72, word: 30)
+  assert memory.run_in(original, mut heap, [array, 3]) == Ok([60])
+  assert memory.run_in(reduced, mut heap, [array, 3]) == Ok([60])
+}
+
+test "a loop with an unrelated division in the body still rotates" uses Panic, RunForever {
+  var builder = memory.start([memory.word, memory.word], results: [memory.word])
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let divisor = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let zero = memory.number(mut builder, bits: 0)
+  let one = memory.number(mut builder, bits: 1)
+  mut builder.finish_block(entry, memory.jump(head, [zero, zero]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let refined_index = mut builder.output(ssa.ValueType.Scalar(memory.word))
+  mut builder.add_step(
+    head,
+    ssa.Step.Refine(
+      output: refined_index,
+      value: index,
+      claim: ssa.Claim.Within(ssa.Range.Unsigned(low: 0, high: 100)),
+    ),
+  )
+  let continues = memory.is_less(mut builder, refined_index, right: limit)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let refined_divisor = mut builder.output(ssa.ValueType.Scalar(memory.word))
+  mut builder.add_step(
+    body,
+    ssa.Step.Refine(
+      output: refined_divisor,
+      value: divisor,
+      claim: ssa.Claim.Within(ssa.Range.Unsigned(low: 1, high: 100)),
+    ),
+  )
+  let sixty = memory.number(mut builder, bits: 60)
+  let quotient = mut builder.compute(
+    ssa.Operation.Binary(
+      operator: meaning.Binary.OnIntegers(
+        operator: meaning.IntegerBinary.Divide(scalar.Signedness.Unsigned),
+        width: scalar.Width.Bits64,
+      ),
+      left: sixty,
+      right: refined_divisor,
+    ),
+  )
+  let sum = memory.add(mut builder, total, right: quotient)
+  let next = memory.add(mut builder, refined_index, right: one)
+  mut builder.finish_block(body, memory.jump(head, [next, sum]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: []))
+  let original = memory.finish(own builder)
+  let rotated = memory.accept_rewriting(hoist_invariants(copy original))
+  assert rotated.draft().blocks[2].terminator is Branch(yes, no, ..)
+    && yes.target == ssa.BlockId(2)
+    && no.target == ssa.BlockId(3)
+  assert memory.run(rotated, [3, 4]) == Ok([45])
+}
+
+test "a branch with an infinite-loop successor does not post-dominate its returning sibling" uses Panic {
+  var builder = memory.start([memory.pointer, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let load_block = mut builder.add_block()
+  let infinite = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let flag = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let zero = memory.number(mut builder, bits: 0)
+  let takes_load = memory.is_less(mut builder, zero, right: flag)
+  mut builder.finish_block(entry, memory.branch(takes_load, yes: load_block, no: infinite))
+  let value = memory.load(mut builder, load_block, address: base, contents: initial)
+  mut builder.finish_block(load_block, ssa.Terminator.Return(values: [value], contents: [initial]))
+  mut builder.finish_block(infinite, memory.jump(infinite, []))
+  let function = memory.finish(own builder)
+  let post = find_post_dominators(function.draft())
+  assert entry.index < post.block_count() && load_block.index < post.block_count()
+  assert !post.is_guaranteed_to_reach(start: entry, goal: load_block)
+  let hoisted = memory.accept_rewriting(hoist_invariants(own function))
+  assert count_loads_in(hoisted, block: 0) == 0 && count_loads_in(hoisted, block: 1) == 1
+}
+
+test "a loop-invariant element load proven dereferenceable before an intervening store hoists out of the loop"
+  uses Panic, RunForever
+{
+  var builder = memory.start([memory.pointer, memory.word, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let index = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let element = mut builder.compute(ssa.Operation.ElementAddress(base, index, stride: 16, offset: 0))
+  let first_value = memory.load(mut builder, entry, address: element, contents: initial)
+  let other_field = mut builder.compute(ssa.Operation.ElementAddress(base, index, stride: 16, offset: 8))
+  let seeded = memory.store(mut builder, entry, region, address: other_field, value: first_value, contents: initial)
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(head, [zero, zero, seeded]))
+  let counter = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let continues = memory.is_less(mut builder, counter, right: limit)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let loop_element = mut builder.compute(ssa.Operation.ElementAddress(base, index, stride: 16, offset: 0))
+  let value = memory.load(mut builder, body, address: loop_element, contents)
+  let sum = memory.add(mut builder, total, right: value)
+  let stored = memory.store(mut builder, body, region, address: other_field, value: sum, contents)
+  let one = memory.number(mut builder, bits: 1)
+  let next = memory.add(mut builder, counter, right: one)
+  mut builder.finish_block(body, memory.jump(head, [next, sum, stored]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: [contents]))
+  let hoisted = memory.accept_rewriting(hoist_invariants(memory.finish(own builder)))
+  assert count_loads_in(hoisted, block: 0) == 2 && count_loads_in(hoisted, block: 2) == 0
+  var heap = interpreter.Memory.empty()
+  let buffer = mut heap.allocate(80)
+  mut heap.write(buffer + 16, word: 7)
+  assert memory.run_in(hoisted, mut heap, [buffer, 1, 3]) == Ok([21])
+}
+
+test "place_load does not hoist into a loop entrance not dominated by address_home" uses Panic {
+  var builder = memory.start([memory.pointer, memory.word, memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let sibling = mut builder.add_block()
+  let entrance = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let flag = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let zero = memory.number(mut builder, bits: 0)
+  let takes_sibling = memory.is_less(mut builder, zero, right: flag)
+  mut builder.finish_block(entry, memory.branch(takes_sibling, yes: sibling, no: entrance))
+  mut builder.finish_block(sibling, ssa.Terminator.Return(values: [zero], contents: [initial]))
+  mut builder.finish_block(entrance, memory.jump(head, [zero, zero, initial]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let value = memory.load(mut builder, head, address: base, contents)
+  let continues = memory.is_less(mut builder, index, right: limit)
+  mut builder.finish_block(head, memory.branch(continues, yes: body, no: done))
+  let sum = memory.add(mut builder, total, right: value)
+  let one = memory.number(mut builder, bits: 1)
+  let next = memory.add(mut builder, index, right: one)
+  mut builder.finish_block(body, memory.jump(head, [next, sum, contents]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [total], contents: [contents]))
+  let function = memory.finish(own builder)
+  assert entrance.index < function.dominators().block_count()
+  assert sibling.index < entrance.index && !function.dominators().dominates(sibling, block: entrance)
+  let draft = function.draft()
+  let loops = Loops(nest: function.find_loops(), predecessors: ssa.map_predecessors(draft.blocks))
+  let refined = addresses.locate_refinements(draft)
+  let overwrites = find_overwrites(function, refined)
+  let safety = find_load_safety(draft, refined)
+  let post_dominators = find_post_dominators(draft)
+  var homes = find_homes(draft)
+  var repeated: Map[ssa.ValueId, RepeatedStores] = [:]
+  let access = addresses.Access(address: addresses.locate(draft.values, refined, address: base), type: memory.word)
+  assert head.index < draft.blocks.length()
+  let placed = place_load(
+    function,
+    overwrites,
+    safety,
+    post_dominators,
+    loops,
+    mut repeated,
+    mut homes,
+    access,
+    address_home: sibling,
+    region,
+    source: head,
+    current: Placement(block: head, contents),
+  )
+  assert placed.block == head
+}
+
+test "has_back_edge distinguishes acyclic and cyclic control flow" uses Panic {
+  let acyclic = memory.accept(examples.lower_guarded_division(divides_first: false))
+  assert !has_back_edge(acyclic.draft().blocks)
+  let cyclic = build_counting_sum(invert_branch: false)
+  assert has_back_edge(cyclic.draft().blocks)
+  assert has_back_edge_from(cyclic.draft().blocks, min_header: 1)
+  assert !has_back_edge_from(cyclic.draft().blocks, min_header: 2)
+}
+
+test "two sequential counting loops both rotate and compact cleanly" uses Panic, RunForever {
+  var builder = memory.start([memory.word], results: [memory.word])
+  let entry = mut builder.add_block()
+  let first_head = mut builder.add_block()
+  let first_body = mut builder.add_block()
+  let first_done = mut builder.add_block()
+  let second_head = mut builder.add_block()
+  let second_body = mut builder.add_block()
+  let second_done = mut builder.add_block()
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let zero = memory.number(mut builder, bits: 0)
+  let one = memory.number(mut builder, bits: 1)
+  mut builder.finish_block(entry, memory.jump(first_head, [zero, zero]))
+  let first_index = mut builder.add_parameter(first_head, ssa.ValueType.Scalar(memory.word))
+  let first_total = mut builder.add_parameter(first_head, ssa.ValueType.Scalar(memory.word))
+  let first_continues = memory.is_less(mut builder, first_index, right: limit)
+  mut builder.finish_block(first_head, memory.branch(first_continues, yes: first_body, no: first_done))
+  let first_next = memory.add(mut builder, first_index, right: one)
+  let first_sum = memory.add(mut builder, first_total, right: first_next)
+  mut builder.finish_block(first_body, memory.jump(first_head, [first_next, first_sum]))
+  mut builder.finish_block(first_done, memory.jump(second_head, [zero, first_total]))
+  let second_index = mut builder.add_parameter(second_head, ssa.ValueType.Scalar(memory.word))
+  let second_total = mut builder.add_parameter(second_head, ssa.ValueType.Scalar(memory.word))
+  let second_continues = memory.is_less(mut builder, second_index, right: limit)
+  mut builder.finish_block(second_head, memory.branch(second_continues, yes: second_body, no: second_done))
+  let second_next = memory.add(mut builder, second_index, right: one)
+  let second_sum = memory.add(mut builder, second_total, right: second_next)
+  mut builder.finish_block(second_body, memory.jump(second_head, [second_next, second_sum]))
+  mut builder.finish_block(second_done, ssa.Terminator.Return(values: [second_total], contents: []))
+  let original = memory.finish(own builder)
+  let rotated = memory.accept_rewriting(hoist_invariants(own original))
+  assert rotated.draft().blocks[2].terminator is Branch(yes, no, ..)
+    && yes.target == ssa.BlockId(2)
+    && no.target == ssa.BlockId(3)
+  assert rotated.draft().blocks[5].terminator is Branch(yes, no, ..)
+    && yes.target == ssa.BlockId(5)
+    && no.target == ssa.BlockId(6)
+  assert memory.run(rotated, [0]) == Ok([0])
+  assert memory.run(rotated, [4]) == Ok([20])
+  assert memory.run(rotated, [10]) == Ok([110])
+}

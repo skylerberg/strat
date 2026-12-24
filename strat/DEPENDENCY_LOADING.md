@@ -320,7 +320,7 @@ equality. A supplied `fn(Int64) -> Positive` can serve as
 the supplied function's parameter type. Every result satisfies the
 caller's expected type.
 
-The [calling convention](codegen/convention.strat) depends on parameter
+The [calling convention](backend/convention/root.strat) depends on parameter
 modes and representation. Refinements share their carrier's runtime
 layout. Check that accepted conversions preserve the calling convention
 and that the callback satisfies its effect and contract requirements.

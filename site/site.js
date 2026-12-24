@@ -17,79 +17,6 @@ function addCopyButton(commandBlock) {
   commandBlock.parentElement.append(button);
 }
 
-function initializeTabset(tabset, tabsetIndex) {
-  const panels = Array.from(tabset.querySelectorAll(":scope > .tab-panel"));
-  if (panels.length === 0) {
-    return;
-  }
-
-  const tablist = document.createElement("div");
-  tablist.className = "tabs";
-  tablist.setAttribute("role", "tablist");
-  if (tabset.dataset.label) {
-    tablist.setAttribute("aria-label", tabset.dataset.label);
-  }
-
-  const tabs = panels.map((panel, panelIndex) => {
-    if (!panel.id) {
-      panel.id = `tabset-${tabsetIndex}-panel-${panelIndex}`;
-    }
-    const heading = panel.querySelector("h3");
-    const tab = document.createElement("button");
-    tab.type = "button";
-    tab.id = `${panel.id}-tab`;
-    tab.textContent = heading ? heading.textContent : `Example ${panelIndex + 1}`;
-    tab.setAttribute("role", "tab");
-    tab.setAttribute("aria-controls", panel.id);
-    if (panel.querySelector(".file-rejected")) {
-      tab.dataset.tone = "rejected";
-    } else if (panel.querySelector(".file-verified")) {
-      tab.dataset.tone = "verified";
-    }
-    panel.setAttribute("role", "tabpanel");
-    panel.setAttribute("aria-labelledby", tab.id);
-    tablist.append(tab);
-    return tab;
-  });
-
-  function select(selected) {
-    tabs.forEach((tab, index) => {
-      const isSelected = index === selected;
-      tab.setAttribute("aria-selected", String(isSelected));
-      tab.tabIndex = isSelected ? 0 : -1;
-      panels[index].hidden = !isSelected;
-    });
-  }
-
-  tablist.addEventListener("click", (event) => {
-    const button = event.target.closest("button");
-    const index = tabs.indexOf(button);
-    if (index >= 0) {
-      select(index);
-    }
-  });
-
-  tablist.addEventListener("keydown", (event) => {
-    const current = tabs.indexOf(document.activeElement);
-    const last = tabs.length - 1;
-    const next = {
-      ArrowRight: current === last ? 0 : current + 1,
-      ArrowLeft: current === 0 ? last : current - 1,
-      Home: 0,
-      End: last,
-    }[event.key];
-    if (current >= 0 && next !== undefined) {
-      event.preventDefault();
-      select(next);
-      tabs[next].focus();
-    }
-  });
-
-  tabset.prepend(tablist);
-  tabset.classList.add("tabbed");
-  select(0);
-}
-
 function trackGuideContents() {
   const contents = document.querySelector(".contents");
   if (!contents || typeof IntersectionObserver === "undefined") {
@@ -143,579 +70,506 @@ function createSvgElement(tagName, attributes) {
   return element;
 }
 
-function initializeLanguageComparison() {
-  const widget = document.getElementById("language-comparison");
-  const svg = document.getElementById("compare-svg");
-  const xSelect = document.getElementById("compare-x");
-  const ySelect = document.getElementById("compare-y");
-  const detail = document.getElementById("compare-detail");
-  if (!widget || !svg || !xSelect || !ySelect || !detail) {
+async function initializeGiraffe(image) {
+  const happyMilliseconds = 1900;
+  const response = await fetch(image.src);
+  if (!response.ok) {
     return;
   }
-
-  const dimensions = [
-    {
-      id: "bugPrevention",
-      label: "Bug Prevention",
-      summary: "Compile-time elimination of crashes, races, logic bugs, and resource bugs.",
-    },
-    {
-      id: "runtimeSpeed",
-      label: "Runtime Speed",
-      summary: "Native throughput, predictable memory, and erased runtime checks.",
-    },
-    {
-      id: "buildSpeed",
-      label: "Build & Test Speed",
-      summary: "Incremental rebuild and test turnaround on large codebases.",
-    },
-    {
-      id: "reviewability",
-      label: "Reviewability",
-      summary: "How much behavior is guaranteed by signatures and manifests alone.",
-    },
-    {
-      id: "supplyChain",
-      label: "Supply Chain Safety",
-      summary: "Compile-time capability fencing of third-party dependencies.",
-    },
-    {
-      id: "testDeterminism",
-      label: "Test Determinism",
-      summary: "Built-in isolation of I/O, clocks, randomness, and concurrency.",
-    },
-    {
-      id: "ecosystem",
-      label: "Ecosystem Maturity",
-      summary: "Available libraries, IDE tooling, and production track record.",
-    },
-  ];
-
-  const languages = [
-    {
-      id: "strat",
-      name: "Strat",
-      color: "#89c5d2",
-      featured: true,
-      note: "Proves contracts, termination, cost bounds, and capability grants per signature; incremental builds are fast when cached, while clean proofs and ecosystem maturity are still early.",
-      scores: {
-        bugPrevention: 8.8,
-        runtimeSpeed: 7.8,
-        buildSpeed: 6.8,
-        reviewability: 9.0,
-        supplyChain: 9.0,
-        testDeterminism: 9.0,
-        ecosystem: 1.5,
-      },
-    },
-    {
-      id: "rust",
-      name: "Rust",
-      color: "#e4572e",
-      featured: false,
-      note: "Memory and thread safety at native speed, without built-in effect fencing, cost proofs, or fast incremental builds.",
-      scores: {
-        bugPrevention: 8.2,
-        runtimeSpeed: 9.6,
-        buildSpeed: 3.5,
-        reviewability: 7.0,
-        supplyChain: 3.5,
-        testDeterminism: 4.5,
-        ecosystem: 8.6,
-      },
-    },
-    {
-      id: "go",
-      name: "Go",
-      color: "#00add8",
-      featured: false,
-      note: "Fast compilation and a mature backend ecosystem; relies on a garbage collector, runtime nil checks, and integration tests.",
-      scores: {
-        bugPrevention: 5.2,
-        runtimeSpeed: 7.2,
-        buildSpeed: 9.2,
-        reviewability: 6.4,
-        supplyChain: 3.2,
-        testDeterminism: 5.0,
-        ecosystem: 9.2,
-      },
-    },
-    {
-      id: "zig",
-      name: "Zig",
-      color: "#f7a41d",
-      featured: false,
-      note: "Explicit memory control and fast compilation; leaves aliasing, lifetimes, termination, and effects unchecked.",
-      scores: {
-        bugPrevention: 6.0,
-        runtimeSpeed: 9.5,
-        buildSpeed: 7.8,
-        reviewability: 5.8,
-        supplyChain: 3.5,
-        testDeterminism: 5.5,
-        ecosystem: 5.2,
-      },
-    },
-    {
-      id: "cpp",
-      name: "C++",
-      color: "#659ad2",
-      featured: false,
-      note: "Peak native throughput and vast libraries, paired with undefined behavior and slow clean and incremental builds.",
-      scores: {
-        bugPrevention: 3.4,
-        runtimeSpeed: 9.8,
-        buildSpeed: 2.8,
-        reviewability: 3.6,
-        supplyChain: 2.0,
-        testDeterminism: 3.5,
-        ecosystem: 9.6,
-      },
-    },
-    {
-      id: "typescript",
-      name: "TypeScript",
-      color: "#408ee0",
-      featured: false,
-      note: "Ubiquitous ecosystem with gradual static types; runtime checks, dynamic escapes, and unrestricted package scripts.",
-      scores: {
-        bugPrevention: 5.6,
-        runtimeSpeed: 4.8,
-        buildSpeed: 7.2,
-        reviewability: 5.5,
-        supplyChain: 1.8,
-        testDeterminism: 5.2,
-        ecosystem: 9.8,
-      },
-    },
-    {
-      id: "python",
-      name: "Python",
-      color: "#ffd43b",
-      featured: false,
-      note: "Immediate edit-run feedback and broad libraries; catches most errors only when tests execute the failing path.",
-      scores: {
-        bugPrevention: 2.8,
-        runtimeSpeed: 2.2,
-        buildSpeed: 9.5,
-        reviewability: 3.8,
-        supplyChain: 1.8,
-        testDeterminism: 4.8,
-        ecosystem: 9.8,
-      },
-    },
-    {
-      id: "java",
-      name: "Java",
-      color: "#e53e3e",
-      featured: false,
-      note: "Strong JIT throughput and enterprise tooling; nulls, unchecked exceptions, and reflection limit static guarantees.",
-      scores: {
-        bugPrevention: 5.8,
-        runtimeSpeed: 7.5,
-        buildSpeed: 6.0,
-        reviewability: 6.2,
-        supplyChain: 3.5,
-        testDeterminism: 5.5,
-        ecosystem: 9.7,
-      },
-    },
-    {
-      id: "ocaml",
-      name: "OCaml",
-      color: "#d9822b",
-      featured: false,
-      note: "Sound type inference and fast compilation; garbage-collected and without built-in verification or capability sandboxing.",
-      scores: {
-        bugPrevention: 7.4,
-        runtimeSpeed: 7.3,
-        buildSpeed: 8.6,
-        reviewability: 7.5,
-        supplyChain: 3.8,
-        testDeterminism: 5.8,
-        ecosystem: 5.8,
-      },
-    },
-  ];
-
-  const dimensionById = Object.fromEntries(dimensions.map((dimension) => [dimension.id, dimension]));
-
-  dimensions.forEach((dimension) => {
-    const xOption = document.createElement("option");
-    xOption.value = dimension.id;
-    xOption.textContent = dimension.label;
-    xSelect.append(xOption);
-
-    const yOption = document.createElement("option");
-    yOption.value = dimension.id;
-    yOption.textContent = dimension.label;
-    ySelect.append(yOption);
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "giraffe";
+  button.setAttribute("aria-label", `${image.alt}. Pet the giraffe`);
+  button.innerHTML = await response.text();
+  let calmTimer;
+  button.addEventListener("click", () => {
+    clearTimeout(calmTimer);
+    button.classList.remove("is-happy");
+    void button.offsetWidth;
+    button.classList.add("is-happy");
+    calmTimer = setTimeout(() => button.classList.remove("is-happy"), happyMilliseconds);
   });
+  image.replaceWith(button);
+}
 
-  let activeX = "runtimeSpeed";
-  let activeY = "bugPrevention";
-  let selectedLanguageId = "strat";
-  let isCompact = window.innerWidth < 640;
+function initializeTour(stage) {
+  const file = stage.querySelector(".file");
+  const lines = Array.from(file.querySelectorAll("pre code > span"));
+  const notes = Array.from(stage.querySelectorAll(".tour-note"));
+  const leaders = createSvgElement("svg", { class: "tour-leaders", "aria-hidden": "true" });
+  const diagramQuery = window.matchMedia("(min-width: 1180px)");
+  let active = null;
 
-  xSelect.value = activeX;
-  ySelect.value = activeY;
-
-  const chipStrip = document.createElement("div");
-  chipStrip.className = "compare-chips";
-  chipStrip.setAttribute("role", "group");
-  chipStrip.setAttribute("aria-label", "Inspect a language");
-
-  const chipButtons = languages.map((language) => {
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.textContent = language.name;
-    chip.dataset.language = language.id;
-    chip.style.setProperty("--lang-color", language.color);
-    if (language.featured) {
-      chip.className = "featured";
+  function findLine(code) {
+    const index = lines.findIndex((line) => line.textContent.includes(code));
+    if (index < 0) {
+      throw new Error(`No line of the tour contains ${code}`);
     }
-    chip.addEventListener("click", () => {
-      selectLanguage(language.id);
+    return index;
+  }
+
+  const callouts = notes.map((note, index) => {
+    const first = findLine(note.dataset.code);
+    const last = note.dataset.through ? findLine(note.dataset.through) : first;
+    const calledOut = lines.slice(first, last + 1);
+    const line = lines[first];
+    const isLeft = index % 2 === 0;
+    const leader = createSvgElement("g", {});
+    const path = createSvgElement("path", {});
+    const dot = createSvgElement("circle", { r: 2.5 });
+    leader.append(path, dot);
+    leaders.append(leader);
+    calledOut.forEach((element) => {
+      element.classList.add("tour-line");
+      element.style.setProperty("--mark-start", `${element.textContent.search(/\S/) - 0.5}ch`);
     });
-    chipStrip.append(chip);
-    return chip;
+    note.classList.add(isLeft ? "is-left" : "is-right");
+    return { note, line, calledOut, isLeft, leader, path, dot };
   });
-  detail.before(chipStrip);
+  stage.append(leaders);
 
-  const gridLayer = createSvgElement("g", { class: "chart-grid" });
-  const axisLayer = createSvgElement("g", { class: "chart-axes" });
-  const pointLayer = createSvgElement("g", { class: "chart-points" });
-  svg.append(gridLayer, axisLayer, pointLayer);
-
-  const pointNodes = languages.map((language) => {
-    const group = createSvgElement("g", {
-      class: language.featured ? "chart-point featured" : "chart-point",
-      tabindex: "0",
-      role: "button",
-      "aria-label": language.name,
-    });
-    group.style.setProperty("--lang-color", language.color);
-    if (language.featured) {
-      const halo = createSvgElement("circle", { class: "point-halo", r: "12" });
-      group.append(halo);
+  function activate(callout) {
+    if (callout === active) {
+      return;
     }
-    const hitArea = createSvgElement("circle", { class: "point-hit", r: "18" });
-    const dot = createSvgElement("circle", {
-      class: "point-dot",
-      r: language.featured ? "6.5" : "5.5",
-    });
-    const label = createSvgElement("text", { class: "point-label" });
-    label.textContent = language.name;
-    group.append(hitArea, dot, label);
-
-    group.addEventListener("click", () => {
-      selectLanguage(language.id);
-    });
-    group.addEventListener("mouseenter", () => {
-      if (window.matchMedia("(hover: hover)").matches) {
-        selectLanguage(language.id);
-      }
-    });
-    group.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        selectLanguage(language.id);
-      }
-    });
-
-    pointLayer.append(group);
-    return { language, group, label };
-  });
-
-  function computeLayout() {
-    const width = isCompact ? 360 : 540;
-    const height = isCompact ? 280 : 320;
-    const margin = isCompact
-      ? { top: 16, right: 18, bottom: 34, left: 32 }
-      : { top: 18, right: 24, bottom: 38, left: 38 };
-    const plotWidth = width - margin.left - margin.right;
-    const plotHeight = height - margin.top - margin.bottom;
-    return { width, height, margin, plotWidth, plotHeight };
-  }
-
-  function scoreToX(score, layout) {
-    return layout.margin.left + ((score - 1) / 9) * layout.plotWidth;
-  }
-
-  function scoreToY(score, layout) {
-    return layout.margin.top + layout.plotHeight - ((score - 1) / 9) * layout.plotHeight;
-  }
-
-  function renderGrid(layout) {
-    svg.setAttribute("viewBox", `0 0 ${layout.width} ${layout.height}`);
-    gridLayer.replaceChildren();
-    axisLayer.replaceChildren();
-
-    const frame = createSvgElement("rect", {
-      class: "chart-frame",
-      x: layout.margin.left,
-      y: layout.margin.top,
-      width: layout.plotWidth,
-      height: layout.plotHeight,
-    });
-    gridLayer.append(frame);
-
-    const gridSteps = [3.25, 5.5, 7.75];
-    gridSteps.forEach((step) => {
-      const x = scoreToX(step, layout);
-      const y = scoreToY(step, layout);
-      gridLayer.append(
-        createSvgElement("line", {
-          class: step === 5.5 ? "grid-line mid" : "grid-line",
-          x1: x,
-          y1: layout.margin.top,
-          x2: x,
-          y2: layout.margin.top + layout.plotHeight,
-        }),
-      );
-      gridLayer.append(
-        createSvgElement("line", {
-          class: step === 5.5 ? "grid-line mid" : "grid-line",
-          x1: layout.margin.left,
-          y1: y,
-          x2: layout.margin.left + layout.plotWidth,
-          y2: y,
-        }),
-      );
-    });
-
-    const xDimension = dimensionById[activeX];
-    const yDimension = dimensionById[activeY];
-
-    const xAxisTitle = createSvgElement("text", {
-      class: "axis-title",
-      x: layout.margin.left + layout.plotWidth / 2,
-      y: layout.height - 10,
-      "text-anchor": "middle",
-    });
-    xAxisTitle.textContent = `${xDimension.label} →`;
-    axisLayer.append(xAxisTitle);
-
-    const yAxisTitle = createSvgElement("text", {
-      class: "axis-title",
-      x: 15,
-      y: layout.margin.top + layout.plotHeight / 2,
-      "text-anchor": "middle",
-      transform: `rotate(-90 15 ${layout.margin.top + layout.plotHeight / 2})`,
-    });
-    yAxisTitle.textContent = `${yDimension.label} →`;
-    axisLayer.append(yAxisTitle);
-  }
-
-  function resolveLabelOffsets(positions, layout) {
-    const characterWidth = isCompact ? 6.4 : 7.0;
-    const labelHeight = isCompact ? 14 : 15;
-    const placedBoxes = [];
-
-    positions.forEach((position) => {
-      const labelWidth = position.language.name.length * characterWidth + 8;
-      const preferLeft = position.x > layout.margin.left + layout.plotWidth * 0.78;
-      const candidates = preferLeft
-        ? [
-            { dx: -10, dy: 4, anchor: "end" },
-            { dx: -10, dy: -11, anchor: "end" },
-            { dx: -10, dy: 18, anchor: "end" },
-            { dx: 10, dy: 4, anchor: "start" },
-          ]
-        : [
-            { dx: 10, dy: 4, anchor: "start" },
-            { dx: 10, dy: -11, anchor: "start" },
-            { dx: 10, dy: 18, anchor: "start" },
-            { dx: -10, dy: 4, anchor: "end" },
-            { dx: -10, dy: -11, anchor: "end" },
-            { dx: 0, dy: -14, anchor: "middle" },
-            { dx: 0, dy: 21, anchor: "middle" },
-          ];
-
-      let chosen = candidates[0];
-      let lowestOverlap = Infinity;
-
-      for (const candidate of candidates) {
-        const left =
-          candidate.anchor === "end"
-            ? position.x + candidate.dx - labelWidth
-            : candidate.anchor === "middle"
-              ? position.x + candidate.dx - labelWidth / 2
-              : position.x + candidate.dx;
-        const right = left + labelWidth;
-        const top = position.y + candidate.dy - labelHeight + 3;
-        const bottom = top + labelHeight;
-
-        let overlapPenalty = 0;
-        if (left < layout.margin.left + 2) {
-          overlapPenalty += (layout.margin.left + 2 - left) * 5;
-        }
-        if (right > layout.margin.left + layout.plotWidth - 2) {
-          overlapPenalty += (right - (layout.margin.left + layout.plotWidth - 2)) * 5;
-        }
-        if (top < layout.margin.top + 2) {
-          overlapPenalty += (layout.margin.top + 2 - top) * 5;
-        }
-        if (bottom > layout.margin.top + layout.plotHeight - 2) {
-          overlapPenalty += (bottom - (layout.margin.top + layout.plotHeight - 2)) * 5;
-        }
-
-        placedBoxes.forEach((box) => {
-          const overlapX = Math.max(0, Math.min(right, box.right) - Math.max(left, box.left));
-          const overlapY = Math.max(0, Math.min(bottom, box.bottom) - Math.max(top, box.top));
-          overlapPenalty += overlapX * overlapY;
-        });
-
-        positions.forEach((other) => {
-          if (other === position) {
-            return;
-          }
-          const nearX = Math.max(left, Math.min(other.x, right));
-          const nearY = Math.max(top, Math.min(other.y, bottom));
-          const distanceSquared = (other.x - nearX) ** 2 + (other.y - nearY) ** 2;
-          if (distanceSquared < 100) {
-            overlapPenalty += (100 - distanceSquared) * 3;
-          }
-        });
-
-        if (overlapPenalty < lowestOverlap) {
-          lowestOverlap = overlapPenalty;
-          chosen = candidate;
-        }
-        if (overlapPenalty === 0) {
-          break;
-        }
-      }
-
-      const finalLeft =
-        chosen.anchor === "end"
-          ? position.x + chosen.dx - labelWidth
-          : chosen.anchor === "middle"
-            ? position.x + chosen.dx - labelWidth / 2
-            : position.x + chosen.dx;
-      placedBoxes.push({
-        left: finalLeft,
-        right: finalLeft + labelWidth,
-        top: position.y + chosen.dy - labelHeight + 3,
-        bottom: position.y + chosen.dy + 3,
+    active = callout;
+    callouts.forEach((candidate) => {
+      [candidate.note, ...candidate.calledOut, candidate.leader].forEach((element) => {
+        element.classList.toggle("is-active", candidate === callout);
       });
-      position.offset = chosen;
     });
   }
 
-  function renderPoints(layout) {
-    const positions = pointNodes.map((node) => ({
-      node,
-      language: node.language,
-      x: scoreToX(node.language.scores[activeX], layout),
-      y: scoreToY(node.language.scores[activeY], layout),
-      offset: { dx: 10, dy: 4, anchor: "start" },
+  function textBounds(line) {
+    const range = document.createRange();
+    range.selectNodeContents(line);
+    const bounds = range.getBoundingClientRect();
+    const text = line.textContent;
+    const indentation = text.length - text.trimStart().length;
+    return {
+      left: bounds.left + (bounds.width * indentation) / text.length,
+      right: bounds.right,
+      middle: bounds.top + bounds.height / 2,
+    };
+  }
+
+  function placeNotes(side, stageHeight, stageTop) {
+    const gap = 22;
+    const titleMiddle = 11;
+    const placements = side.map(({ note, line }) => ({
+      note,
+      height: note.offsetHeight,
+      top: textBounds(line).middle - stageTop - titleMiddle,
     }));
-
-    resolveLabelOffsets(positions, layout);
-
-    positions.forEach((position) => {
-      const isSelected = position.language.id === selectedLanguageId;
-      position.node.group.style.transform = `translate(${position.x.toFixed(1)}px, ${position.y.toFixed(1)}px)`;
-      position.node.group.classList.toggle("selected", isSelected);
-      position.node.group.setAttribute("aria-label", position.language.name);
-      position.node.label.setAttribute("x", String(position.offset.dx));
-      position.node.label.setAttribute("y", String(position.offset.dy));
-      position.node.label.setAttribute("text-anchor", position.offset.anchor);
+    placements.forEach((placement, index) => {
+      const previous = placements[index - 1];
+      const minimum = previous ? previous.top + previous.height + gap : 0;
+      placement.top = Math.max(placement.top, minimum);
+    });
+    placements.reduceRight((limit, placement) => {
+      placement.top = Math.min(placement.top, limit - placement.height);
+      return placement.top - gap;
+    }, stageHeight);
+    placements.forEach(({ note, top }) => {
+      note.style.top = `${top}px`;
     });
   }
+
+  function layoutDiagram() {
+    const stageBounds = stage.getBoundingClientRect();
+    const fileBounds = file.getBoundingClientRect();
+    const margin = fileBounds.left - stageBounds.left;
+    const noteWidth = Math.min(margin - 56, 300);
+    stage.style.setProperty("--note-width", `${noteWidth}px`);
+    placeNotes(callouts.filter(({ isLeft }) => isLeft), fileBounds.height, stageBounds.top);
+    placeNotes(callouts.filter(({ isLeft }) => !isLeft), fileBounds.height, stageBounds.top);
+
+    callouts.forEach(({ note, line, isLeft, path, dot }) => {
+      const text = textBounds(line);
+      const direction = isLeft ? -1 : 1;
+      const x = (isLeft ? text.left : text.right) - stageBounds.left + direction * 8;
+      const y = text.middle - stageBounds.top;
+      const edge = (isLeft ? fileBounds.left : fileBounds.right) - stageBounds.left;
+      const noteBounds = note.getBoundingClientRect();
+      const noteEdge = (isLeft ? noteBounds.right : noteBounds.left) - stageBounds.left - direction * 10;
+      const noteY = noteBounds.top - stageBounds.top + 11;
+      path.setAttribute("d", `M${x} ${y}H${edge + direction * 6}L${noteEdge - direction * 10} ${noteY}H${noteEdge}`);
+      dot.setAttribute("cx", x);
+      dot.setAttribute("cy", y);
+    });
+  }
+
+  function followScroll() {
+    const codeBottom = file.getBoundingClientRect().bottom;
+    const readingLine = codeBottom + (window.innerHeight - codeBottom) * 0.35;
+    const fadeDistance = window.innerHeight - readingLine;
+    let current = callouts[0];
+    callouts.forEach((callout) => {
+      const distance = callout.note.getBoundingClientRect().top - readingLine;
+      const visibility = 1 - Math.min(Math.max(distance / fadeDistance, 0), 1);
+      callout.note.style.setProperty("--visibility", visibility.toFixed(2));
+      if (distance <= 0) {
+        current = callout;
+      }
+    });
+    activate(current);
+  }
+
+  function update() {
+    const isDiagram = diagramQuery.matches;
+    if (stage.classList.contains("tour-diagram") !== isDiagram) {
+      activate(null);
+    }
+    stage.classList.toggle("tour-diagram", isDiagram);
+    stage.classList.toggle("tour-scroll", !isDiagram);
+    leaders.style.display = isDiagram ? "" : "none";
+    if (isDiagram) {
+      layoutDiagram();
+    } else {
+      followScroll();
+    }
+  }
+
+  callouts.forEach((callout) => {
+    [callout.note, ...callout.calledOut].forEach((element) => {
+      element.addEventListener("pointerenter", () => diagramQuery.matches && activate(callout));
+      element.addEventListener("pointerleave", () => diagramQuery.matches && activate(null));
+    });
+  });
+  window.addEventListener("scroll", () => diagramQuery.matches || followScroll(), { passive: true });
+  new ResizeObserver(update).observe(stage);
+  window.addEventListener("resize", update);
+  document.fonts.ready.then(update);
+}
+
+function initializeTree(tree) {
+  const svg = tree.querySelector("svg");
+  const [rebuiltCount, reusedCount] = tree.querySelectorAll(".tree-count text:first-child");
+  const edges = Array.from(tree.querySelectorAll(".tree-edge"));
+  const nodes = Array.from(tree.querySelectorAll(".tree-node"), (circle) => ({
+    circle,
+    edge: circle.dataset.parent === undefined ? null : edges.shift(),
+    children: [],
+    x: circle.cx.baseVal.value,
+    y: circle.cy.baseVal.value,
+  }));
+  nodes.forEach((node) => {
+    if (node.edge) {
+      nodes[node.circle.dataset.parent].children.push(node);
+    }
+  });
+  let changed = nodes.find(({ circle }) => circle.classList.contains("is-changed"));
+
+  function collectDependents(node, distance, distances) {
+    distances.set(node, distance);
+    node.children.forEach((child) => collectDependents(child, distance + 1, distances));
+    return distances;
+  }
+
+  function change(node) {
+    changed = node;
+    const distances = collectDependents(node, 0, new Map());
+    nodes.forEach((candidate) => {
+      const { circle, edge } = candidate;
+      const isRebuilt = distances.has(candidate);
+      circle.classList.toggle("is-rebuilt", isRebuilt);
+      circle.classList.toggle("is-changed", candidate === node);
+      circle.style.setProperty("--distance", distances.get(candidate) ?? 0);
+      edge?.classList.toggle("is-rebuilt", isRebuilt && candidate !== node);
+      edge?.style.setProperty("--distance", distances.get(candidate) ?? 0);
+    });
+    rebuiltCount.textContent = distances.size;
+    reusedCount.textContent = nodes.length - distances.size;
+  }
+
+  function changeNearest(event) {
+    const reach = 60;
+    const pointer = new DOMPoint(event.clientX, event.clientY).matrixTransform(
+      svg.getScreenCTM().inverse(),
+    );
+    const distanceTo = (node) => Math.hypot(node.x - pointer.x, node.y - pointer.y);
+    const nearest = nodes.reduce((best, node) =>
+      distanceTo(node) < distanceTo(best) ? node : best,
+    );
+    if (nearest !== changed && distanceTo(nearest) < reach) {
+      change(nearest);
+    }
+  }
+
+  svg.addEventListener("click", changeNearest);
+  svg.addEventListener("pointermove", (event) => {
+    if (event.pointerType === "mouse") {
+      changeNearest(event);
+    }
+  });
+  tree.classList.add("is-interactive");
+}
+
+async function initializeLanguageComparison() {
+  const widget = document.getElementById("language-comparison");
+  if (!widget) {
+    return;
+  }
+  const button = document.getElementById("compare-button");
+  const listbox = document.getElementById("compare-options");
+  const body = document.getElementById("compare-body");
+  const list = document.getElementById("compare-rows");
+  const detail = document.getElementById("compare-detail");
+  const response = await fetch("/comparison.json");
+  const { dimensions, languages } = await response.json();
+  let selected = 0;
+  let highlighted = 0;
+  let expandedRow = null;
+  const slidesOver = window.matchMedia("(max-width: 860px)");
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+  function createElement(tagName, className, textContent = "") {
+    const element = document.createElement(tagName);
+    element.className = className;
+    element.textContent = textContent;
+    return element;
+  }
+
+  function createLogo(url, color) {
+    const logo = createElement("span", "compare-logo");
+    logo.style.setProperty("--logo", `url("${url}")`);
+    logo.style.setProperty("--logo-color", color);
+    return logo;
+  }
+
+  function languageLogo({ id, color }) {
+    return createLogo(`/languages/${id}.svg`, color);
+  }
+
+  function languageLabel(language) {
+    const label = createElement("span", "compare-language");
+    label.append(languageLogo(language), language.name);
+    return label;
+  }
+
+  function createBar(logo) {
+    const line = createElement("span", "compare-line");
+    const bar = createElement("span", "compare-bar");
+    line.append(logo, bar);
+    return { line, bar };
+  }
+
+  function showScore({ bar }, score) {
+    bar.style.setProperty("--score", String(score / 10));
+  }
+
+  function createParagraph(text) {
+    const paragraph = document.createElement("p");
+    text.split("`").forEach((part, index) => {
+      paragraph.append(index % 2 === 0 ? part : createElement("code", "", part));
+    });
+    return paragraph;
+  }
+
+  function createArgument(label, paragraphs) {
+    const section = createElement("section", "compare-argument");
+    const heading = document.createElement("h4");
+    heading.append(label);
+    section.append(heading, ...paragraphs.map(createParagraph));
+    return section;
+  }
+
+  function stratLabel() {
+    const label = createElement("span", "compare-language");
+    label.append(createLogo("/giraffe.svg", "var(--white)"), "Strat");
+    return label;
+  }
+
+  const rows = dimensions.map((dimension) => {
+    const item = document.createElement("li");
+    const toggle = createElement("button", "compare-row");
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.setAttribute("aria-controls", detail.id);
+    const label = createElement("strong", "compare-label", dimension.label);
+    const strat = createBar(createLogo("/giraffe.svg", "var(--white)"));
+    const other = createBar(languageLogo(languages[0]));
+    strat.bar.classList.add("is-strat");
+    showScore(strat, dimension.score);
+    const bars = createElement("span", "compare-bars");
+    bars.setAttribute("role", "img");
+    bars.append(strat.line, other.line);
+    toggle.append(label, bars, createElement("span", "chevron"));
+    item.append(toggle);
+    list.append(item);
+    const row = { dimension, toggle, bars, other };
+    toggle.addEventListener("click", () => (row === expandedRow ? collapse() : expand(row)));
+    return row;
+  });
 
   function renderDetail() {
-    const language = languages.find((item) => item.id === selectedLanguageId) || languages[0];
-    const xDimension = dimensionById[activeX];
-    const yDimension = dimensionById[activeY];
-    const xScore = language.scores[activeX];
-    const yScore = language.scores[activeY];
+    const { dimension } = expandedRow;
+    const language = languages[selected];
+    const content = createElement("div", "compare-detail-content");
+    const back = createElement("button", "compare-back");
+    back.type = "button";
+    back.setAttribute("aria-label", "Back to the chart");
+    back.append(createElement("span", "chevron"));
+    back.addEventListener("click", collapse);
+    const header = createElement("header", "");
+    header.append(back, createElement("h3", "", dimension.label));
+    const strat = createArgument(stratLabel(), dimension.details);
+    if (dimension.example) {
+      const example = document.createElement("pre");
+      example.append(createElement("code", "", dimension.example));
+      strat.append(example);
+    }
+    content.append(
+      header,
+      strat,
+      createArgument(languageLabel(language), [language.details[dimension.id]]),
+    );
+    detail.replaceChildren(content);
+  }
 
-    detail.style.setProperty("--lang-color", language.color);
-    detail.replaceChildren();
-
-    const header = document.createElement("div");
-    header.className = "compare-detail-head";
-
-    const name = document.createElement("strong");
-    name.textContent = language.name;
-    header.append(name);
-
-    const note = document.createElement("p");
-    note.className = "compare-detail-note";
-    note.textContent = language.note;
-
-    const metrics = document.createElement("div");
-    metrics.className = "compare-metrics";
-
-    const pairs = [
-      { label: xDimension.label, score: xScore },
-      { label: yDimension.label, score: yScore },
-    ];
-    pairs.forEach((pair) => {
-      const row = document.createElement("div");
-      row.className = "compare-metric";
-
-      const meta = document.createElement("div");
-      meta.className = "compare-metric-meta";
-      const metricLabel = document.createElement("span");
-      metricLabel.textContent = pair.label;
-      meta.append(metricLabel);
-
-      const track = document.createElement("div");
-      track.className = "compare-bar-track";
-      const fill = document.createElement("div");
-      fill.className = "compare-bar-fill";
-      fill.style.width = `${pair.score * 10}%`;
-      track.append(fill);
-
-      row.append(meta, track);
-      metrics.append(row);
+  function markExpanded() {
+    rows.forEach((row) => {
+      row.toggle.setAttribute("aria-expanded", String(row === expandedRow));
     });
-
-    detail.append(header, note, metrics);
-
-    chipButtons.forEach((chip) => {
-      chip.setAttribute("aria-pressed", String(chip.dataset.language === language.id));
-    });
+    body.classList.toggle("is-expanded", expandedRow !== null);
   }
 
-  function renderAll() {
-    const layout = computeLayout();
-    renderGrid(layout);
-    renderPoints(layout);
+  function expand(row) {
+    expandedRow = row;
     renderDetail();
+    detail.hidden = false;
+    void body.offsetWidth;
+    markExpanded();
+    if (slidesOver.matches) {
+      detail.querySelector(".compare-back").focus({ preventScroll: true });
+      if (widget.getBoundingClientRect().top < 0) {
+        widget.scrollIntoView();
+      }
+    }
   }
 
-  function selectLanguage(languageId) {
-    selectedLanguageId = languageId;
-    renderPoints(computeLayout());
-    renderDetail();
+  function collapse() {
+    const { toggle } = expandedRow;
+    expandedRow = null;
+    markExpanded();
+    toggle.focus({ preventScroll: true });
+    if (reducedMotion.matches) {
+      detail.hidden = true;
+    }
   }
 
-  xSelect.addEventListener("change", () => {
-    activeX = xSelect.value;
-    renderAll();
+  body.addEventListener("transitionend", (event) => {
+    if (event.target === body && expandedRow === null) {
+      detail.hidden = true;
+    }
   });
-
-  ySelect.addEventListener("change", () => {
-    activeY = ySelect.value;
-    renderAll();
-  });
-
-  window.addEventListener("resize", () => {
-    const nextCompact = window.innerWidth < 640;
-    if (nextCompact !== isCompact) {
-      isCompact = nextCompact;
-      renderAll();
+  body.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && expandedRow !== null) {
+      collapse();
     }
   });
 
-  renderAll();
+  function compareWith(language) {
+    rows.forEach(({ dimension, bars, other }) => {
+      other.line.firstChild.replaceWith(languageLogo(language));
+      const score = language.scores[dimension.id];
+      const leader = score > dimension.score ? language.name : "Strat";
+      showScore(other, score);
+      bars.setAttribute("aria-label", `${leader} leads`);
+    });
+    widget.style.setProperty("--other-color", language.color);
+    if (expandedRow !== null) {
+      renderDetail();
+    }
+  }
+
+  const options = languages.map((language, index) => {
+    const option = createElement("li", "compare-option");
+    option.id = `compare-option-${language.id}`;
+    option.setAttribute("role", "option");
+    option.append(languageLabel(language));
+    option.addEventListener("pointermove", () => highlight(index));
+    option.addEventListener("click", () => {
+      select(index);
+      close();
+    });
+    listbox.append(option);
+    return option;
+  });
+  function highlight(index) {
+    highlighted = index;
+    options.forEach((option, optionIndex) => {
+      option.classList.toggle("is-highlighted", optionIndex === index);
+    });
+    listbox.setAttribute("aria-activedescendant", options[index].id);
+  }
+
+  function select(index) {
+    selected = index;
+    options.forEach((option, optionIndex) => {
+      option.setAttribute("aria-selected", String(optionIndex === index));
+    });
+    button.replaceChildren(languageLabel(languages[index]));
+    button.setAttribute("aria-label", `Compare Strat with ${languages[index].name}`);
+    compareWith(languages[index]);
+  }
+
+  function open() {
+    listbox.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+    highlight(selected);
+    listbox.focus({ preventScroll: true });
+  }
+
+  function close() {
+    listbox.hidden = true;
+    button.setAttribute("aria-expanded", "false");
+    button.focus({ preventScroll: true });
+  }
+
+  button.addEventListener("click", open);
+  button.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      open();
+    }
+  });
+  listbox.addEventListener("keydown", (event) => {
+    const last = options.length - 1;
+    const next = {
+      ArrowDown: Math.min(highlighted + 1, last),
+      ArrowUp: Math.max(highlighted - 1, 0),
+      Home: 0,
+      End: last,
+    }[event.key];
+    if (next !== undefined) {
+      event.preventDefault();
+      highlight(next);
+    } else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      select(highlighted);
+      close();
+    } else if (event.key === "Escape") {
+      close();
+    } else if (event.key.length === 1) {
+      const match = languages.findIndex(({ name }) =>
+        name.toLowerCase().startsWith(event.key.toLowerCase()),
+      );
+      if (match >= 0) {
+        highlight(match);
+      }
+    }
+  });
+  listbox.addEventListener("focusout", () => {
+    listbox.hidden = true;
+    button.setAttribute("aria-expanded", "false");
+  });
+  select(selected);
 }
 
 document.querySelectorAll("pre.command, pre.commands").forEach(addCopyButton);
-document.querySelectorAll(".tabset").forEach(initializeTabset);
 trackGuideContents();
 initializeLanguageComparison();
+document.querySelectorAll(".tour-stage").forEach(initializeTour);
+document.querySelectorAll(".hero > p img").forEach(initializeGiraffe);
+document.querySelectorAll(".tree").forEach(initializeTree);

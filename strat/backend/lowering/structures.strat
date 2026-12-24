@@ -1,0 +1,304 @@
+use backend.emission
+use backend.expansion
+use backend.layout
+use backend.lowering.operands
+use backend.lowering.places
+use backend.meaning
+use backend.numbers
+use backend.scalar
+use backend.ssa
+use backend.structural
+use backend.structural_plans
+use backend.type_layouts
+use backend.values
+use core.identity
+use core.types
+use mir.mir
+use standard_library.well_known
+
+fn plan(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  operation: structural_plans.Operation,
+  type: types.Type,
+) -> Result[structural_plans.Plan, places.LoweringError]
+  uses Panic, RunForever
+{
+  let planned = places.laid_out(structural_plans.plan(mut layouts, operation, type))?
+  for callee in planned.list_callees() { let _ = mut output.callees.intern(copy callee) }
+  Ok(own planned)
+}
+
+internal fn drop_located(
+  layouts: mut type_layouts.TypeLayouts, output: mut places.Output, located: places.TypedLocation,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  if layouts.is_plain(located.type) { return Ok(Unit) }
+  let planned = plan(mut layouts, mut output, structural_plans.Operation.Drop, located.type)?
+  let contents = places.laid_out(mut layouts.find(located.type))?
+  let subject = places.accept(located.location.access(mut output.writer, contents.size))?
+  places.planned(structural.write_drop(
+    layouts.layouts(), mut output.writer, fn(callee) { planned.find(callee) }, planned.root(), contents, subject,
+  ))
+}
+
+internal fn copy_located(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  source: places.TypedLocation,
+  target: places.TypedLocation,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  if source.type is Mut(inner) {
+    let borrowed = places.TypedLocation(location: places.follow(mut output.writer, source.location)?, type: copy inner)
+    return copy_located(mut layouts, mut output, borrowed, target)
+  }
+  if source.type is View(_) && !(target.type is View(_)) {
+    return copy_located(mut layouts, mut output, places.enter_view(layouts, mut output.writer, source)?, target)
+  }
+  if !operands.reads_as(layouts, target.type, source.type) {
+    return operands.write_parts(mut layouts, mut output, source, target, copy_located)
+  }
+  let contents = places.laid_out(mut layouts.find(target.type))?
+  if contents.size == 0 { return Ok(Unit) }
+  let planned = plan(mut layouts, mut output, structural_plans.Operation.Copy, target.type)?
+  let from = places.accept(source.location.access(mut output.writer, contents.size))?
+  let to = places.accept(target.location.access(mut output.writer, contents.size))?
+  places.planned(structural.write_copy(
+    layouts.layouts(), mut output.writer, fn(callee) { planned.find(callee) }, planned.root(), contents, from, to,
+  ))
+}
+
+fn relate(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  relation: structural.Relation,
+  left: places.TypedLocation,
+  right: places.TypedLocation,
+) -> Result[ssa.ValueId, places.LoweringError]
+  uses Panic, RunForever
+{
+  let operation = match relation {
+    Equality => structural_plans.Operation.Equal
+    Order => structural_plans.Operation.Compare
+  }
+  let planned = plan(mut layouts, mut output, operation, left.type)?
+  let contents = places.laid_out(mut layouts.find(left.type))?
+  let first = places.accept(left.location.access(mut output.writer, contents.size))?
+  let second = places.accept(right.location.access(mut output.writer, contents.size))?
+  places.planned(structural.write_relation(
+    layouts.layouts(), mut output.writer, fn(callee) { planned.find(callee) },
+    relation, planned.root(), contents, left: own first, right: own second,
+  ))
+}
+
+internal fn compare_equal(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  left: places.TypedLocation,
+  right: places.TypedLocation,
+) -> Result[values.Value, places.LoweringError]
+  uses Panic, RunForever
+{
+  let is_equal = relate(mut layouts, mut output, structural.Relation.Equality, left, right)?
+  Ok(values.Value.Scalar(held: values.make_number(is_equal), type: meaning.truth))
+}
+
+fn variant_index(variant: well_known.Variant) -> UInt64 {
+  variant.index()
+}
+
+internal fn compare_order(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  left: places.TypedLocation,
+  right: places.TypedLocation,
+  target: places.TypedLocation,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let order = relate(mut layouts, mut output, structural.Relation.Order, left, right)?
+  let produced = places.laid_out(mut layouts.find(target.type))?
+  let selection = mut output.writer.switch(order, [structural.less_index, structural.equal_index])
+  let variants = [
+    variant_index(well_known.Variant.OrderingLess),
+    variant_index(well_known.Variant.OrderingEqual),
+    variant_index(well_known.Variant.OrderingGreater),
+  ]
+  var points = copy selection.cases
+  mut points.push(selection.otherwise)
+  var arrivals: List[emission.Arrival] = []
+  for point, variant in points.zip(variants) {
+    mut output.writer.resume(point)
+    places.accept(values.write_variant(
+      layouts.layouts(), mut output.writer, target.location, produced, variant, components: [],
+    ))?
+    mut arrivals.push(output.writer.leave([]))
+  }
+  let _ = mut output.writer.join(arrivals, types: [])
+  Ok(Unit)
+}
+
+fn find_state(layouts: mut type_layouts.TypeLayouts, hasher: types.Type) -> Result[UInt64, places.LoweringError]
+  uses Panic, RunForever
+{
+  let held = places.laid_out(mut layouts.find(hasher))?
+  let Record(fields) = places.accept(values.read_parts(layouts.layouts(), held))? else {
+    Panic.crash("a hasher is no record")
+  }
+  if fields.length() != 1 || fields[0].layout.scalar() != Some(meaning.word) {
+    Panic.crash("a hasher holds more than one word")
+  }
+  Ok(fields[0].offset)
+}
+
+internal fn hash_located(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  subject: places.TypedLocation,
+  hasher: places.TypedLocation,
+  target: places.TypedLocation,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let planned = plan(mut layouts, mut output, structural_plans.Operation.Hash, subject.type)?
+  let contents = places.laid_out(mut layouts.find(subject.type))?
+  let offset = find_state(mut layouts, hasher.type)?
+  let state = places.accept(places.accept(hasher.location.field(offset))?.load(mut output.writer, meaning.word))?.value()
+  let hashed = places.accept(subject.location.access(mut output.writer, contents.size))?
+  let extended = places.planned(structural.write_hash(
+    layouts.layouts(), mut output.writer, fn(callee) { planned.find(callee) },
+    Some(structural_plans.Callee.Function(structural_plans.find_word_writer())),
+    planned.root(), contents, hashed, state,
+  ))?
+  let stored = places.accept(target.location.field(find_state(mut layouts, target.type)?))?
+  places.accept(stored.store(mut output.writer, meaning.word, values.make_number(extended)))
+}
+
+internal fn free_variant_box(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  sum: places.TypedLocation,
+  variant: types.VariantIndex,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let held = places.laid_out(mut layouts.find(sum.type))?
+  let Sum(payloads, ..) = places.accept(values.read_parts(layouts.layouts(), held))? else {
+    Panic.crash("the storage of a variant belongs to no sum")
+  }
+  let Boxed(pointer) = payloads[variant.index] else { return Ok(Unit) }
+  let box = places.accept(sum.location.field(pointer.offset))?
+  places.accept(expansion.free_box(
+    mut output.writer, places.accept(box.load(mut output.writer, scalar.Scalar.Pointer))?,
+  ))
+}
+
+internal type Drops(planned: view mir.BodyDrops, flags: List[values.Location])
+
+fn Drops.write_flag(self, output: mut places.Output, write: mir.FlagWrite) -> Result[Unit, places.LoweringError]
+  uses Panic
+{
+  let bits: UInt64 = if write.holds { 1 } else { 0 }
+  let truth = numbers.make_constant(mut output.writer, meaning.truth, bits)
+  places.accept(self.flags[write.flag].store(mut output.writer, meaning.truth, values.make_number(truth)))
+}
+
+internal fn Drops.create(
+  output: mut places.Output, planned: view mir.BodyDrops, received: Map[UInt64, values.Location],
+) -> Drops
+  views planned
+{
+  var flags: List[values.Location] = List.with_capacity(planned.flagged_locals.length())
+  for index, _ in planned.flagged_locals.enumerate() {
+    mut flags.push(match received.get(index) {
+      Some(location) => copy location
+      None => values.reserve_storage(mut output.writer, layout.lay_out_truth())
+    })
+  }
+  Drops(planned, own flags)
+}
+
+fn is_unmanaged(layouts: type_layouts.TypeLayouts, action: mir.DropAction) -> Bool
+  decreases action
+  uses Panic
+{
+  match action {
+    Whole(value_type, ..) | Sum(value_type, ..) | VariantStorage(value_type, ..) => layouts.is_plain(value_type)
+    Conditional(actions, ..) => actions.all(fn(inner) { is_unmanaged(layouts, inner) })
+  }
+}
+
+fn Drops.perform(
+  self,
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  action: mir.DropAction,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  if is_unmanaged(layouts, action) { return Ok(Unit) }
+  match action {
+    Whole(place, ..) => {
+      let located = places.locate(mut layouts, mut output, locals, place)?
+      drop_located(mut layouts, mut output, located)
+    }
+    VariantStorage(place, variant, ..) => {
+      let located = places.locate(mut layouts, mut output, locals, place)?
+      free_variant_box(mut layouts, mut output, located, variant)
+    }
+    Conditional(flag, actions) => {
+      let holds = places.accept(self.flags[flag].load(mut output.writer, meaning.truth))?.value()
+      let arms = mut output.writer.branch(holds)
+      mut output.writer.resume(arms.yes)
+      for inner in actions { self.perform(mut layouts, mut output, locals, inner)? }
+      let dropped = output.writer.leave([])
+      mut output.writer.resume(arms.no)
+      let _ = mut output.writer.join([own dropped, output.writer.leave([])], types: [])
+      Ok(Unit)
+    }
+    Sum(place, variants, ..) => {
+      let sum = places.locate(mut layouts, mut output, locals, place)?
+      if variants.is_empty() { return drop_located(mut layouts, mut output, sum) }
+      let contents = places.laid_out(mut layouts.find(sum.type))?
+      let active = places.accept(values.read_variant(layouts.layouts(), mut output.writer, sum.location, contents))?
+      let selection = mut output.writer.switch(active, variants.map(fn(entry) { entry.variant.index }))
+      var arrivals: List[emission.Arrival] = []
+      for point, entry in selection.cases.zip(variants) {
+        mut output.writer.resume(point)
+        for inner in entry.actions { self.perform(mut layouts, mut output, locals, inner)? }
+        free_variant_box(mut layouts, mut output, sum, entry.variant)?
+        mut arrivals.push(output.writer.leave([]))
+      }
+      mut output.writer.resume(selection.otherwise)
+      drop_located(mut layouts, mut output, sum)?
+      mut arrivals.push(output.writer.leave([]))
+      let _ = mut output.writer.join(arrivals, types: [])
+      Ok(Unit)
+    }
+  }
+}
+
+internal fn Drops.reach(
+  self,
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  next_point: mut UInt64,
+  block: UInt64,
+  step: UInt64,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let points = self.planned.points
+  while points.get(next_point) is Some(point) && (point.block, point.step) < (block, step) { next_point += 1 }
+  if points.get(next_point) is Some(point) && point.block == block && point.step == step {
+    for write in point.flag_writes { self.write_flag(mut output, write)? }
+    for action in point.actions { self.perform(mut layouts, mut output, locals, action)? }
+    next_point += 1
+  }
+  Ok(Unit)
+}
