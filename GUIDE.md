@@ -1133,6 +1133,10 @@ one in a caller's argument. This includes views the implementation holds.
 The method can store an owned copy of an argument in the implementation.
 It cannot retain a dependency on the argument there.
 
+A capability method that omits `modifies` or `views` inherits the clause of the
+operation that it implements. A clause of its own can only narrow the
+operation's clause.
+
 | Capability | Purpose | Test fake |
 |---|---|---|
 | `Console` | Standard input, output, error | `console.CapturedConsole` |
