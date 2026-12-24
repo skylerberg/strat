@@ -1,0 +1,1532 @@
+use backend.optimization.addresses
+use backend.optimization.dead_stores
+use backend.optimization.dominance
+use backend.optimization.escapes
+use backend.optimization.rewriting
+use backend.optimization.slot_cells
+use backend.optimization.step_flags
+use backend.optimization.unused_steps
+use backend.scalar
+use backend.ssa
+use standard.numbers.integers
+use standard.ordering
+
+type DefinitionPoint =
+  | ParameterBlock(block: ssa.BlockId)
+  | StepPoint(block: ssa.BlockId, index: UInt64)
+
+type EdgePair(source: UInt64, target: UInt64)
+
+type AbsentSite(position: step_flags.StepPosition, contents: ssa.ValueId)
+
+type DiscardSite(position: step_flags.StepPosition, contents: ssa.ValueId)
+
+type SlotCopyCandidate(
+  anchor_block: UInt64,
+  anchor_start_index: UInt64,
+  copy_block: UInt64,
+  copy_index: UInt64,
+  crossed_blocks: List[UInt64],
+  target: ssa.ValueId,
+  dst_region: ssa.RegionId,
+  dst_input: ssa.ValueId,
+  dst_output: ssa.ValueId,
+  hoisted_absent: Option[step_flags.StepPosition],
+  src_slot: ssa.SlotId,
+  src_region: ssa.RegionId,
+  src_absents: List[ssa.ValueId],
+  kept_src_absent: Option[ssa.ValueId],
+  src_final: ssa.ValueId,
+  dead_copies: List[step_flags.StepPosition],
+  removed_steps: List[step_flags.StepPosition],
+  is_local: Bool,
+)
+
+type StepAction = Keep | Remove | DeadCopy | HoistAbsent
+
+fn lookup_step_action(actions: List[StepAction], position: UInt64) -> StepAction
+  cost time O(1)
+  cost allocations == 0
+{
+  if position < actions.length() { actions[position] } else { StepAction.Keep }
+}
+
+fn lookup_value_id(table: List[Option[ssa.ValueId]], value: ssa.ValueId) -> Option[ssa.ValueId]
+  cost time O(1)
+  cost allocations == 0
+{
+  if value.index < table.length() { table[value.index] } else { None }
+}
+
+fn lookup_region_index(table: List[Option[UInt64]], region: ssa.RegionId) -> Option[UInt64]
+  cost time O(1)
+  cost allocations == 0
+{
+  if region.index < table.length() { table[region.index] } else { None }
+}
+
+fn lookup_isolated_slot(isolated: List[Option[ssa.SlotId]], region: ssa.RegionId) -> Option[ssa.SlotId]
+  cost time O(1)
+  cost allocations == 0
+{
+  if region.index < isolated.length() { isolated[region.index] } else { None }
+}
+
+fn is_region_marked(marks: List[Bool], region: ssa.RegionId) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  region.index < marks.length() && marks[region.index]
+}
+
+fn region_single_slot(regions: List[ssa.Region], region: ssa.RegionId) -> Option[ssa.SlotId]
+  cost allocations == 0
+{
+  if region.index >= regions.length() {
+    return None
+  }
+  var matched: Option[ssa.SlotId] = None
+  for place in regions[region.index].places {
+    match place.root {
+      SlotMemory(slot) => {
+        match matched {
+          None => matched = Some(slot)
+          Some(existing) => {
+            if existing.index != slot.index {
+              return None
+            }
+          }
+        }
+        if !dead_stores.is_byte_offset_path(place.path) {
+          return None
+        }
+      }
+      _ => return None
+    }
+  }
+  matched
+}
+
+fn is_plausible_slot_copy(draft: ssa.Draft, step: ssa.Step) -> Bool
+  cost allocations == 0
+{
+  let Copy(bytes, contents, source_contents, ..) = step else {
+    return false
+  }
+  let Some(byte_count) = addresses.constant_of(draft.values, bytes) else {
+    return false
+  }
+  if byte_count == 0 {
+    return false
+  }
+  let Some(src_region) = ssa.find_region(draft.values, source_contents) else {
+    return false
+  }
+  let Some(dst_region) = ssa.find_region(draft.values, contents.output) else {
+    return false
+  }
+  if src_region == dst_region {
+    return false
+  }
+  let Some(slot) = region_single_slot(draft.regions, src_region) else {
+    return false
+  }
+  if slot.index < draft.header.slots.length() {
+    byte_count <= draft.header.slots[slot.index].bytes
+  } else {
+    false
+  }
+}
+
+internal fn collect_slot_copy_positions(draft: ssa.Draft) -> List[step_flags.StepPosition] {
+  var positions: List[step_flags.StepPosition] = []
+  for block, body in draft.blocks.enumerate() {
+    for index, step in body.steps.enumerate() {
+      if is_plausible_slot_copy(draft, step) {
+        mut positions.push(step_flags.StepPosition(block, index))
+      }
+    }
+  }
+  own positions
+}
+
+fn value_has_region(values: List[ssa.Value], value: ssa.ValueId, region: ssa.RegionId) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  ssa.find_region(values, value) == Some(region)
+}
+
+fn values_have_region(values: List[ssa.Value], listed: List[ssa.ValueId], region: ssa.RegionId) -> Bool
+  cost time O(listed.length())
+  cost allocations == 0
+{
+  for value in listed {
+    if value_has_region(values, value, region) {
+      return true
+    }
+  }
+  false
+}
+
+fn writes_have_region(values: List[ssa.Value], writes: List[ssa.Write], region: ssa.RegionId) -> Bool
+  cost time O(writes.length())
+  cost allocations == 0
+{
+  for write in writes {
+    if value_has_region(values, write.input, region) || value_has_region(values, write.output, region) {
+      return true
+    }
+  }
+  false
+}
+
+internal fn step_touches_region(values: List[ssa.Value], step: ssa.Step, region: ssa.RegionId) -> Bool
+  cost allocations == 0
+{
+  match step {
+    Refine(..) => false
+    Load(contents, ..) => value_has_region(values, contents, region)
+    Store(contents, ..) | Dead(contents, ..) =>
+      value_has_region(values, contents.input, region) || value_has_region(values, contents.output, region)
+    Copy(contents, source_contents, ..) =>
+      value_has_region(values, contents.input, region)
+        || value_has_region(values, contents.output, region)
+        || value_has_region(values, source_contents, region)
+    Allocate(contents, ..) | Free(contents, ..) | Absent(contents) | Discard(contents) =>
+      value_has_region(values, contents, region)
+    Adopt(output, contents) =>
+      value_has_region(values, output, region) || value_has_region(values, contents, region)
+    AtomicLoad(contents, ..) | AtomicUpdate(contents, ..) | AtomicCompareExchange(contents, ..) =>
+      value_has_region(values, contents.input, region) || value_has_region(values, contents.output, region)
+    Call(effects, ..) =>
+      values_have_region(values, effects.reads, region)
+        || values_have_region(values, effects.consumes, region)
+        || values_have_region(values, effects.creates, region)
+        || writes_have_region(values, effects.writes, region)
+  }
+}
+
+fn terminator_touches_region(values: List[ssa.Value], terminator: ssa.Terminator, region: ssa.RegionId) -> Bool
+  cost allocations == 0
+{
+  match terminator {
+    Jump(edge) => values_have_region(values, edge.arguments, region)
+    Branch(yes, no, ..) =>
+      values_have_region(values, yes.arguments, region) || values_have_region(values, no.arguments, region)
+    Switch(cases, otherwise, ..) => {
+      for item in cases {
+        if values_have_region(values, item.edge.arguments, region) {
+          return true
+        }
+      }
+      values_have_region(values, otherwise.arguments, region)
+    }
+    Return(contents, ..) | TailCall(contents, ..) | Unreachable(contents) =>
+      values_have_region(values, contents, region)
+  }
+}
+
+fn blocks_destination_writes(draft: ssa.Draft, step: ssa.Step, destination: ssa.RegionId) -> Bool {
+  match step {
+    AtomicLoad(..) | AtomicUpdate(..) | AtomicCompareExchange(..) => true
+    Call(callee, ..) => !draft.header.knows(callee)
+      || (draft.header.signature(callee).outcome() is Diverges && outlives_abort(draft, destination))
+    _ => false
+  }
+}
+
+fn outlives_abort(draft: ssa.Draft, region: ssa.RegionId) -> Bool {
+  match draft.regions.get(region.index) {
+    Some(described) => ssa.survives(described, returns: false)
+    None => true
+  }
+}
+
+fn build_predecessors(blocks: List[ssa.Block]) -> List[List[ssa.BlockId]] {
+  let count = blocks.length()
+  var predecessors: List[List[ssa.BlockId]] = List.filled([], count)
+  for block_index, block in blocks.enumerate()
+    invariant predecessors.length() == count
+  {
+    let source = ssa.BlockId(block_index)
+    for edge in block.terminator.edges()
+      invariant predecessors.length() == count
+    {
+      if edge.target.index < count {
+        mut predecessors[edge.target.index].push(source)
+      }
+    }
+  }
+  own predecessors
+}
+
+type RegionAccesses(
+  parameters: List[UInt64],
+  steps: List[step_flags.StepPosition],
+  edges: List[EdgePair],
+  used_by_terminator: Bool,
+)
+
+type SlotCopyIndex(
+  definitions: List[Option[DefinitionPoint]],
+  regions: List[RegionAccesses],
+  calls: List[List[step_flags.StepPosition]],
+)
+
+fn SlotCopyIndex.record_step(mut self, values: List[ssa.Value], value: ssa.ValueId, position: step_flags.StepPosition) {
+  if ssa.find_region(values, contents: value) is Some(region)
+    && mut self.regions.get_mut(region.index) is Some(accesses)
+    && accesses.steps.last() != Some(position)
+  {
+    mut accesses.steps.push(position)
+  }
+}
+
+fn SlotCopyIndex.record_definition(mut self, value: ssa.ValueId, point: DefinitionPoint) {
+  if value.index < self.definitions.length() {
+    self.definitions[value.index] = Some(point)
+  }
+}
+
+fn SlotCopyIndex.record_call_operand(
+  mut self,
+  values: List[ssa.Value],
+  refined: Map[ssa.ValueId, addresses.Address],
+  operand: ssa.ValueId,
+  position: step_flags.StepPosition,
+) {
+  if escapes.find_slot(values, addresses.locate(values, refined, address: operand)) is Some(slot)
+    && slot.index < self.calls.length()
+  {
+    mut self.calls[slot.index].push(position)
+  }
+}
+
+internal fn index_slot_copies(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address]) -> SlotCopyIndex {
+  var index = SlotCopyIndex(
+    calls: List.filled([], count: draft.header.slots.length()),
+    definitions: List.filled(None, count: draft.values.length()),
+    regions: draft.regions.map(fn(_) { RegionAccesses(parameters: [], steps: [], edges: [], used_by_terminator: false) }),
+  )
+  for block_index, block in draft.blocks.enumerate() {
+    let block_id = ssa.BlockId(block_index)
+    for parameter in block.parameters {
+      mut index.record_definition(parameter, DefinitionPoint.ParameterBlock(block: block_id))
+      if ssa.find_region(draft.values, parameter) is Some(region)
+        && mut index.regions.get_mut(region.index) is Some(accesses)
+      {
+        mut accesses.parameters.push(block_index)
+      }
+    }
+    for step_index, step in block.steps.enumerate() {
+      let position = step_flags.StepPosition(block: block_index, index: step_index)
+      let point = DefinitionPoint.StepPoint(block: block_id, index: step_index)
+      match step {
+        Refine(output, ..) => mut index.record_definition(output, point)
+        Load(output, contents, ..) => {
+          mut index.record_step(draft.values, value: contents, position)
+          mut index.record_definition(output, point)
+        }
+        Store(contents, ..) | Dead(contents, ..) => {
+          mut index.record_step(draft.values, value: contents.input, position)
+          mut index.record_definition(contents.output, point)
+          mut index.record_step(draft.values, value: contents.output, position)
+        }
+        Copy(contents, source_contents, ..) => {
+          mut index.record_step(draft.values, value: contents.input, position)
+          mut index.record_step(draft.values, value: source_contents, position)
+          mut index.record_definition(contents.output, point)
+          mut index.record_step(draft.values, value: contents.output, position)
+        }
+        Allocate(address, contents, ..) => {
+          mut index.record_definition(address, point)
+          mut index.record_definition(contents, point)
+          mut index.record_step(draft.values, value: contents, position)
+        }
+        Free(contents, ..) | Discard(contents) => mut index.record_step(draft.values, value: contents, position)
+        Adopt(output, contents) => {
+          mut index.record_step(draft.values, value: contents, position)
+          mut index.record_definition(output, point)
+          mut index.record_step(draft.values, value: output, position)
+        }
+        Absent(contents) => {
+          mut index.record_definition(contents, point)
+          mut index.record_step(draft.values, value: contents, position)
+        }
+        AtomicLoad(output, contents, ..)
+        | AtomicUpdate(output, contents, ..)
+        | AtomicCompareExchange(output, contents, ..) => {
+          mut index.record_step(draft.values, value: contents.input, position)
+          mut index.record_definition(output, point)
+          mut index.record_definition(contents.output, point)
+          mut index.record_step(draft.values, value: contents.output, position)
+        }
+        Call(callee, arguments, results, effects, ..) => {
+          for argument in arguments {
+            mut index.record_call_operand(draft.values, refined, argument, position)
+          }
+          if callee is Address(address, ..) {
+            mut index.record_call_operand(draft.values, refined, address, position)
+          }
+          for consumed in effects.consumes {
+            mut index.record_step(draft.values, value: consumed, position)
+          }
+          for read in effects.reads {
+            mut index.record_step(draft.values, value: read, position)
+          }
+          for write in effects.writes {
+            mut index.record_step(draft.values, value: write.input, position)
+          }
+          for result in results {
+            mut index.record_definition(result, point)
+          }
+          for write in effects.writes {
+            mut index.record_definition(write.output, point)
+            mut index.record_step(draft.values, value: write.output, position)
+          }
+          for created in effects.creates {
+            mut index.record_definition(created, point)
+            mut index.record_step(draft.values, value: created, position)
+          }
+        }
+      }
+    }
+    for input in block.terminator.input_contents() {
+      if ssa.find_region(draft.values, input) is Some(region)
+        && mut index.regions.get_mut(region.index) is Some(accesses)
+      {
+        accesses.used_by_terminator = true
+      }
+    }
+    for edge in block.terminator.edges() {
+      for argument in edge.arguments {
+        if ssa.find_region(draft.values, argument) is Some(region)
+          && mut index.regions.get_mut(region.index) is Some(accesses)
+        {
+          mut accesses.edges.push(EdgePair(source: block_index, target: edge.target.index))
+        }
+      }
+    }
+  }
+  own index
+}
+
+fn is_available_at(
+  values: List[ssa.Value],
+  dominators: ssa.Dominators,
+  definitions: List[Option[DefinitionPoint]],
+  block: ssa.BlockId,
+  step_index: UInt64,
+  value: ssa.ValueId,
+  scratch: mut List[ssa.NumberingState],
+) -> Bool
+  requires block.index < dominators.block_count()
+{
+  if value.index >= values.length() { return false }
+  let needed = ssa.list_operands_first(values, mut scratch, root: value, is_known: fn(_) { false })
+  needed.all(fn(operand) {
+    match values.get(operand.index) {
+      Some(Computed(_)) => true
+      Some(Parameter(_)) => definitions.get(operand.index) is Some(Some(ParameterBlock(block: home)))
+        && dominators.dominates(home, block)
+      Some(Output(_)) => definitions.get(operand.index) is Some(Some(StepPoint(block: home, index)))
+        && (if home == block { index < step_index } else { dominators.dominates(home, block) })
+      None => false
+    }
+  })
+}
+
+type RegionBlocks(members: List[Bool], blocks: List[UInt64])
+
+fn collect_region_blocks(
+  blocks: List[ssa.Block],
+  anchor: ssa.BlockId,
+  copy_block: ssa.BlockId,
+) -> RegionBlocks
+  requires anchor.index < blocks.length() && copy_block.index < blocks.length()
+{
+  let count = blocks.length()
+  var members: List[Bool] = List.filled(false, count)
+  members[anchor.index] = true
+  var collected: List[UInt64] = [anchor.index]
+  var pending: List[UInt64] = if anchor == copy_block { [] } else { [anchor.index] }
+  while mut pending.try_pop() is Some(block_index)
+    invariant members.length() == count
+    decreases unused_steps.queue_budget(members.model(), pending.length())
+  {
+    proof {
+      unused_steps.count_unmarked_nonnegative(members.model(), count)
+    }
+    if block_index >= count || block_index == copy_block.index {
+      continue
+    }
+    proof let budget = unused_steps.queue_budget(members.model(), pending.length())
+    for edge in blocks[block_index].terminator.edges()
+      invariant members.length() == count
+      invariant unused_steps.queue_budget(members.model(), pending.length()) == budget
+    {
+      let target = edge.target.index
+      proof let before = members.model()
+      if step_flags.mark_flag(mut members, target) {
+        proof {
+          unused_steps.count_unmarked_after_mark(before, members.model(), index: target, limit: count)
+        }
+        mut collected.push(target)
+        mut pending.push(target)
+      }
+    }
+  }
+  RegionBlocks(own members, blocks: own collected)
+}
+
+fn has_aborting_block(blocks: List[ssa.Block], region: RegionBlocks, last: ssa.BlockId) -> Bool {
+  region.blocks.any(fn(index) {
+    index != last.index && blocks.get(index) is Some(block) && block.terminator is Unreachable(_)
+  })
+}
+
+fn points_to_bytes_wherever_available(
+  draft: ssa.Draft,
+  definitions: List[Option[DefinitionPoint]],
+  address: ssa.ValueId,
+  byte_count: UInt64,
+) -> Bool {
+  let located = addresses.locate(draft.values, refined: [:], address)
+  let Some(end) = integers.checked_add(located.offset, byte_count) else { return false }
+  if !located.indices.is_empty() { return false }
+  match located.origin {
+    Slot(slot) => draft.header.slots.get(slot.index) is Some(described) && end <= described.bytes
+    Symbol(_) => false
+    Value(root) => match definitions.get(root.index) {
+      Some(Some(ParameterBlock(block))) =>
+        block.index == 0
+          && draft.header.function.signature.has_indirect_result()
+          && draft.blocks.get(0) is Some(entry)
+          && entry.parameters.get(0) == Some(root)
+      Some(Some(StepPoint(block, index))) =>
+        draft.blocks.get(block.index).and_then(fn(home) { home.steps.get(index) })
+          is Some(Refine(claim: Dereferenceable(bytes), ..))
+          && end <= bytes
+      _ => false
+    }
+  }
+}
+
+fn region_is_single_entry_single_exit(
+  draft: ssa.Draft,
+  dominators: ssa.Dominators,
+  predecessors: List[List[ssa.BlockId]],
+  anchor: ssa.BlockId,
+  copy_block: ssa.BlockId,
+  region_blocks: RegionBlocks,
+  destination: ssa.RegionId,
+) -> Bool
+  requires draft.blocks.length() == dominators.block_count()
+{
+  let may_abort = !outlives_abort(draft, destination)
+  if !step_flags.is_flag_set(region_blocks.members, copy_block.index) {
+    return false
+  }
+  for block_index in region_blocks.blocks {
+    if block_index >= draft.blocks.length() {
+      return false
+    }
+    let block_id = ssa.BlockId(block_index)
+    if !dominators.dominates(anchor, block: block_id) {
+      return false
+    }
+    if block_index != copy_block.index {
+      let terminator = draft.blocks[block_index].terminator
+      if terminator.edge_count() == 0 && !(may_abort && terminator is Unreachable(_)) {
+        return false
+      }
+      for position in 0..terminator.edge_count() {
+        let edge = terminator.edge(position)
+        if edge.target == anchor || !step_flags.is_flag_set(region_blocks.members, edge.target.index) {
+          return false
+        }
+      }
+    }
+    if block_index != anchor.index && block_index < predecessors.length() {
+      for predecessor in predecessors[block_index] {
+        if !step_flags.is_flag_set(region_blocks.members, predecessor.index) || predecessor == copy_block {
+          return false
+        }
+      }
+    }
+  }
+  true
+}
+
+fn call_writes_slot_exclusively(
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  step: ssa.Step,
+  src_slot: ssa.SlotId,
+  src_region: ssa.RegionId,
+  dst_region: ssa.RegionId,
+  target: ssa.ValueId,
+  byte_count: UInt64,
+  slot_info: ssa.Slot,
+) -> Bool {
+  let Call(callee, arguments, effects, ..) = step else {
+    return false
+  }
+  if byte_count != slot_info.bytes || blocks_destination_writes(draft, step, destination: dst_region) {
+    return false
+  }
+  if slot_cells.locate_place(draft, refined, address: target) is Some(dst_place)
+    && slot_info.alignment > 0
+    && dst_place.offset % slot_info.alignment != 0
+  {
+    return false
+  }
+  if callee is Address(address, ..)
+    && escapes.find_slot(draft.values, addresses.locate(draft.values, refined, address)) == Some(src_slot)
+  {
+    return false
+  }
+  if step_touches_region(draft.values, step, dst_region) {
+    return false
+  }
+  if effects.reads.any(fn(value) { value_has_region(draft.values, value, src_region) })
+    || effects.consumes.any(fn(value) { value_has_region(draft.values, value, src_region) })
+  {
+    return false
+  }
+  var has_src_write = false
+  for write in effects.writes {
+    if value_has_region(draft.values, write.input, src_region) {
+      if has_src_write {
+        return false
+      }
+      has_src_write = true
+    }
+  }
+  var has_src_create = false
+  for created in effects.creates {
+    if value_has_region(draft.values, created, src_region) {
+      if has_src_create {
+        return false
+      }
+      has_src_create = true
+    }
+  }
+  if has_src_write == has_src_create {
+    return false
+  }
+  var passed_at_zero = false
+  for argument in arguments {
+    let located = addresses.locate(draft.values, refined, address: argument)
+    if escapes.find_slot(draft.values, located) == Some(src_slot) {
+      let Some(place) = slot_cells.locate_place(draft, refined, address: argument) else {
+        return false
+      }
+      if place.slot != src_slot || place.offset != 0 {
+        return false
+      }
+      passed_at_zero = true
+    }
+  }
+  passed_at_zero
+}
+
+type WrittenExtent(offset: UInt64, end: UInt64)
+
+fn find_written_extent(
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  step: ssa.Step,
+  src_slot: ssa.SlotId,
+  src_region: ssa.RegionId,
+  byte_count: UInt64,
+) -> Option[WrittenExtent] {
+  match step {
+    Store(address, value, contents) => {
+      if !value_has_region(draft.values, contents.input, src_region) {
+        return None
+      }
+      let place = slot_cells.locate_place(draft, refined, address)?
+      let scalar_type = ssa.find_scalar_type(draft.values, value)?
+      let end = integers.checked_add(place.offset, scalar_type.bytes(scalar.PointerWidth.Bits64))?
+      if place.slot == src_slot && end <= byte_count {
+        Some(WrittenExtent(offset: place.offset, end))
+      } else {
+        None
+      }
+    }
+    Copy(target, bytes, contents, source_contents, ..) => {
+      if !value_has_region(draft.values, contents.input, src_region)
+        || value_has_region(draft.values, source_contents, src_region)
+      {
+        return None
+      }
+      let place = slot_cells.locate_place(draft, refined, address: target)?
+      let sub_bytes = addresses.constant_of(draft.values, bytes)?
+      let end = integers.checked_add(place.offset, sub_bytes)?
+      if place.slot == src_slot && end <= byte_count {
+        Some(WrittenExtent(offset: place.offset, end))
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+fn returns_into_slot(
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  callee: ssa.Callee,
+  arguments: List[ssa.ValueId],
+  slot: ssa.SlotId,
+  byte_count: UInt64,
+) -> Bool {
+  if !draft.header.knows(callee) { return false }
+  let called = draft.header.signature(callee)
+  let covers_slot = called.effects().any(fn(effect) {
+    effect.access is Write
+      && effect.place.root is Parameter(0)
+      && effect.place.extent is Exact
+      && effect.place.path.length() == 1
+      && effect.place.path[0] is Bytes(offset: 0, length)
+      && length >= byte_count
+  })
+  if !called.has_indirect_result() || !covers_slot { return false }
+  for index, argument in arguments.enumerate() {
+    let is_slot = escapes.find_slot(draft.values, addresses.locate(draft.values, refined, address: argument)) == Some(slot)
+    if is_slot != (index == 0) { return false }
+  }
+  !arguments.is_empty()
+}
+
+fn find_entering_contents(
+  draft: ssa.Draft,
+  refined: Map[ssa.ValueId, addresses.Address],
+  accessed: List[step_flags.StepPosition],
+  copied_at: step_flags.StepPosition,
+  src_slot: ssa.SlotId,
+  src_region: ssa.RegionId,
+  byte_count: UInt64,
+) -> Option[ssa.ValueId] {
+  let block = draft.blocks.get(copied_at.block)?
+  var entering: Option[ssa.ValueId] = None
+  var covered: UInt64 = 0
+  for position in accessed {
+    if position.block != copied_at.block || position.index >= copied_at.index { continue }
+    let step = block.steps.get(position.index)?
+    if step is Absent(_) | Discard(_) | Dead(..) && entering is Some(_) { return None }
+    if step is Call(callee, arguments, effects, ..) {
+      let write = effects.writes.find(fn(write) { value_has_region(draft.values, write.input, src_region) })?
+      let is_result = returns_into_slot(draft, refined, callee, arguments, src_slot, byte_count)
+      if !is_result && covered < byte_count { return None }
+      entering = entering.or(Some(write.input))
+      covered = byte_count
+    } else if step is Store(contents, ..) | Copy(contents, ..) && value_has_region(draft.values, contents.input, src_region) {
+      let extent = find_written_extent(draft, refined, step, src_slot, src_region, byte_count)?
+      entering = entering.or(Some(contents.input))
+      if extent.offset <= covered { covered = ordering.max(covered, extent.end) }
+    }
+  }
+  if covered >= byte_count { entering } else { None }
+}
+
+fn analyze_slot_copy(
+  draft: ssa.Draft,
+  dominators: ssa.Dominators,
+  predecessors: List[List[ssa.BlockId]],
+  index: SlotCopyIndex,
+  refined: Map[ssa.ValueId, addresses.Address],
+  escaped: List[Bool],
+  isolated_slots: List[Option[ssa.SlotId]],
+  demands: step_flags.StepFlags,
+  block_index: UInt64,
+  copy_index: UInt64,
+  scratch: mut List[ssa.NumberingState],
+) -> Option[SlotCopyCandidate]
+  requires ssa.values_are_ordered(draft.values)
+  requires draft.blocks.length() == dominators.block_count()
+{
+  let block = draft.blocks.get(block_index)?
+  let step = block.steps.get(copy_index)?
+  let Copy(target, source, bytes, contents, source_contents) = step else {
+    return None
+  }
+  if !demands.has_step(block_index, copy_index) {
+    return None
+  }
+  let byte_count = addresses.constant_of(draft.values, bytes)?
+  if byte_count == 0 {
+    return None
+  }
+  let source_place = slot_cells.locate_place(draft, refined, address: source)?
+  if source_place.offset != 0 || dead_stores.is_slot_marked(escaped, source_place.slot) {
+    return None
+  }
+  let slot_info = draft.header.slots.get(source_place.slot.index)?
+  if byte_count > slot_info.bytes {
+    return None
+  }
+  let src_region = ssa.find_region(draft.values, source_contents)?
+  let dst_region = ssa.find_region(draft.values, contents.output)?
+  if src_region == dst_region || lookup_isolated_slot(isolated_slots, src_region) != Some(source_place.slot) {
+    return None
+  }
+  var src_absents: List[AbsentSite] = []
+  var write_positions: List[step_flags.StepPosition] = []
+  var discards: List[DiscardSite] = []
+  var dead_copies: List[step_flags.StepPosition] = []
+  var ends_within_region = false
+  let accesses = index.regions.get(src_region.index)?
+  if accesses.used_by_terminator {
+    return None
+  }
+  if source_place.slot.index < index.calls.length() {
+    for position in index.calls[source_place.slot.index] {
+      let call = draft.blocks.get(position.block)?.steps.get(position.index)?
+      if !step_touches_region(draft.values, call, src_region) {
+        return None
+      }
+    }
+  }
+  for position in accesses.steps {
+    if position.block == block_index && position.index == copy_index {
+      continue
+    }
+    let other_step = draft.blocks.get(position.block)?.steps.get(position.index)?
+    if other_step is Absent(absent_contents) {
+      mut src_absents.push(AbsentSite(position, contents: absent_contents))
+      continue
+    }
+    if other_step is Discard(discarded) {
+      mut discards.push(DiscardSite(position, contents: discarded))
+      continue
+    }
+    if other_step is Dead(..) {
+      ends_within_region = true
+      continue
+    }
+    if other_step is Copy(contents: dead_contents, source_contents: dead_source, ..)
+      && !demands.has_step(position.block, position.index)
+      && value_has_region(draft.values, dead_source, src_region)
+      && !value_has_region(draft.values, dead_contents.output, src_region)
+    {
+      mut dead_copies.push(position)
+      continue
+    }
+    if position.block == block_index && position.index >= copy_index {
+      return None
+    }
+    if find_written_extent(draft, refined, other_step, source_place.slot, src_region, byte_count) is None
+      && !call_writes_slot_exclusively(
+        draft,
+        refined,
+        other_step,
+        source_place.slot,
+        src_region,
+        dst_region,
+        target,
+        byte_count,
+        slot_info,
+      )
+    {
+      return None
+    }
+    mut write_positions.push(position)
+  }
+  if write_positions.is_empty() || block_index >= draft.blocks.length() {
+    return None
+  }
+  let copy_block = ssa.BlockId(block_index)
+  var anchor = copy_block
+  for write_pos in write_positions
+    invariant anchor.index < dominators.block_count()
+  {
+    if write_pos.block >= dominators.block_count() {
+      return None
+    }
+    anchor = dominance.common_dominator(dominators, anchor, ssa.BlockId(write_pos.block))
+  }
+  let region_blocks = collect_region_blocks(draft.blocks, anchor, copy_block)
+  if !region_is_single_entry_single_exit(draft, dominators, predecessors, anchor, copy_block, region_blocks, destination: dst_region) {
+    return None
+  }
+  if has_aborting_block(draft.blocks, region_blocks, last: copy_block)
+    && !points_to_bytes_wherever_available(draft, index.definitions, address: target, byte_count)
+  {
+    return None
+  }
+  for write_pos in write_positions {
+    if !step_flags.is_flag_set(region_blocks.members, write_pos.block) {
+      return None
+    }
+  }
+  let overwritten = if anchor == copy_block {
+    find_entering_contents(
+      draft,
+      refined,
+      accessed: accesses.steps,
+      copied_at: step_flags.StepPosition(block: block_index, index: copy_index),
+      source_place.slot,
+      src_region,
+      byte_count,
+    )
+  } else {
+    None
+  }
+  let is_local = overwritten is Some(_)
+  if ends_within_region && !is_local {
+    return None
+  }
+  let entered_blocks: List[UInt64] = if is_local { [] } else { copy accesses.parameters }
+  let crossed_edges: List[EdgePair] = if is_local { [] } else { copy accesses.edges }
+  for param_block in entered_blocks {
+    if !step_flags.is_flag_set(region_blocks.members, param_block) || param_block == anchor.index {
+      return None
+    }
+  }
+  for edge_pair in crossed_edges {
+    if !step_flags.is_flag_set(region_blocks.members, edge_pair.source)
+      || edge_pair.source == block_index
+      || !step_flags.is_flag_set(region_blocks.members, edge_pair.target)
+      || edge_pair.target == anchor.index
+    {
+      return None
+    }
+  }
+  var anchor_start_index = draft.blocks[anchor.index].steps.length()
+  for write_pos in write_positions {
+    if write_pos.block == anchor.index && write_pos.index < anchor_start_index {
+      anchor_start_index = write_pos.index
+    }
+  }
+  var kept_src_absent: Option[ssa.ValueId] = None
+  var removed_steps: List[step_flags.StepPosition] = []
+  var src_absent_values: List[ssa.ValueId] = []
+  if overwritten is Some(entering) {
+    kept_src_absent = Some(entering)
+    mut src_absent_values.push(entering)
+  } else if src_absents.length() == 1
+    && dominators.dominates(ssa.BlockId(src_absents[0].position.block), block: anchor)
+    && (src_absents[0].position.block != anchor.index || src_absents[0].position.index < anchor_start_index)
+  {
+    kept_src_absent = Some(src_absents[0].contents)
+    mut src_absent_values.push(src_absents[0].contents)
+  } else {
+    for absent_site in src_absents {
+      if !step_flags.is_flag_set(region_blocks.members, absent_site.position.block) {
+        return None
+      }
+      if absent_site.position.block == block_index && absent_site.position.index >= copy_index {
+        return None
+      }
+      mut src_absent_values.push(absent_site.contents)
+      mut removed_steps.push(absent_site.position)
+    }
+  }
+  for discard in discards {
+    if is_local || (kept_src_absent is Some(absent_value) && discard.contents == absent_value) {
+      continue
+    }
+    if discard.contents != source_contents {
+      return None
+    }
+    if step_flags.is_flag_set(region_blocks.members, discard.position.block)
+      && (discard.position.block != block_index || discard.position.index <= copy_index)
+    {
+      return None
+    }
+    if kept_src_absent is None {
+      mut removed_steps.push(discard.position)
+    }
+  }
+  if !is_available_at(
+    draft.values,
+    dominators,
+    definitions: index.definitions,
+    block: anchor,
+    step_index: anchor_start_index,
+    value: target,
+    mut scratch,
+  )
+  {
+    return None
+  }
+  var hoisted_absent: Option[step_flags.StepPosition] = None
+  for region_block_index in region_blocks.blocks {
+    let region_block = draft.blocks.get(region_block_index)?
+    if region_block_index != anchor.index
+      && region_block.parameters.any(fn(parameter) { value_has_region(draft.values, parameter, dst_region) })
+    {
+      return None
+    }
+    if region_block_index != block_index
+      && terminator_touches_region(draft.values, region_block.terminator, dst_region)
+    {
+      return None
+    }
+    let start_step = if region_block_index == anchor.index { anchor_start_index } else { 0 }
+    let end_step = if region_block_index == block_index { copy_index } else { region_block.steps.length() }
+    if start_step > end_step || end_step > region_block.steps.length() {
+      return None
+    }
+    for index in start_step..end_step {
+      let between = region_block.steps[index]
+      if blocks_destination_writes(draft, between, destination: dst_region) {
+        return None
+      }
+      if step_touches_region(draft.values, between, dst_region) {
+        if between is Absent(absent_dst) && absent_dst == contents.input && hoisted_absent is None {
+          hoisted_absent = Some(step_flags.StepPosition(block: region_block_index, index))
+        } else {
+          return None
+        }
+      }
+    }
+  }
+  if hoisted_absent is None
+    && !is_available_at(
+      draft.values,
+      dominators,
+      definitions: index.definitions,
+      block: anchor,
+      step_index: anchor_start_index,
+      value: contents.input,
+    mut scratch,
+    )
+  {
+    return None
+  }
+  Some(
+    SlotCopyCandidate(
+      anchor_block: anchor.index,
+      anchor_start_index,
+      copy_block: block_index,
+      copy_index,
+      crossed_blocks: copy region_blocks.blocks,
+      target,
+      dst_region,
+      dst_input: contents.input,
+      dst_output: contents.output,
+      hoisted_absent,
+      src_slot: source_place.slot,
+      src_region,
+      src_absents: own src_absent_values,
+      kept_src_absent,
+      src_final: source_contents,
+      own dead_copies,
+      own removed_steps,
+      is_local,
+    ),
+  )
+}
+
+type SelectedSlotCopies(
+  candidates: List[SlotCopyCandidate],
+  refined: Map[ssa.ValueId, addresses.Address],
+  layout: step_flags.StepLayout,
+)
+
+type FilledBlock(region: ssa.RegionId, block: UInt64)
+
+type ClaimedRegions(sources: List[Bool], destinations: List[Bool], filled: Set[FilledBlock])
+
+fn ClaimedRegions.conflicts_with(self, candidate: SlotCopyCandidate) -> Bool {
+  is_region_marked(self.sources, candidate.src_region)
+    || is_region_marked(self.sources, candidate.dst_region)
+    || is_region_marked(self.destinations, candidate.src_region)
+    || (is_region_marked(self.destinations, candidate.dst_region)
+      && candidate.crossed_blocks.any(fn(block) { self.filled.contains(FilledBlock(region: candidate.dst_region, block)) }))
+}
+
+fn ClaimedRegions.claim(mut self, candidate: SlotCopyCandidate) {
+  let _ = step_flags.mark_flag(mut self.sources, candidate.src_region.index)
+  let _ = step_flags.mark_flag(mut self.destinations, candidate.dst_region.index)
+  for block in candidate.crossed_blocks { mut self.filled.insert(FilledBlock(region: candidate.dst_region, block)) }
+}
+
+internal fn find_slot_copy_candidates(function: ssa.Function, positions: List[step_flags.StepPosition]) -> Option[SelectedSlotCopies] {
+  let draft = function.draft()
+  let refined = addresses.locate_refinements(draft)
+  let escaped = escapes.find_escaped_slots_dense(draft, refined, calls: escapes.EscapingArguments.Ignored)
+  let isolated_slots = dead_stores.find_isolated_single_slots(draft, dead_stores.map_slot_owners(draft, storage_only: true))
+  var eligible: List[step_flags.StepPosition] = []
+  for position in positions {
+    let Some(block) = draft.blocks.get(position.block) else {
+      continue
+    }
+    let Some(Copy(source, bytes, source_contents, ..)) = block.steps.get(position.index) else {
+      continue
+    }
+    let Some(byte_count) = addresses.constant_of(draft.values, bytes) else {
+      continue
+    }
+    if byte_count == 0 {
+      continue
+    }
+    let Some(source_place) = slot_cells.locate_place(draft, refined, address: source) else {
+      continue
+    }
+    if source_place.offset != 0 || dead_stores.is_slot_marked(escaped, source_place.slot) {
+      continue
+    }
+    let Some(slot_info) = draft.header.slots.get(source_place.slot.index) else {
+      continue
+    }
+    if byte_count > slot_info.bytes {
+      continue
+    }
+    let Some(src_region) = ssa.find_region(draft.values, source_contents) else {
+      continue
+    }
+    if lookup_isolated_slot(isolated_slots, src_region) != Some(source_place.slot) {
+      continue
+    }
+    mut eligible.push(position)
+  }
+  if eligible.is_empty() {
+    return None
+  }
+  let layout = step_flags.build_step_layout(draft.blocks)?
+  let demands = unused_steps.find_demands_with_layout(draft, own layout)
+  let dominators = function.dominators()
+  let predecessors = build_predecessors(draft.blocks)
+  let index = index_slot_copies(draft, refined)
+  var claimed = ClaimedRegions(
+    sources: List.filled(false, count: draft.regions.length()),
+    destinations: List.filled(false, count: draft.regions.length()),
+    filled: [],
+  )
+  var claimed_steps: List[Bool] = List.filled(false, count: demands.layout.total)
+  var scratch: List[ssa.NumberingState] = List.filled(ssa.NumberingState.Unseen, count: draft.values.length())
+  var selected: List[SlotCopyCandidate] = []
+  for position in eligible {
+    if !demands.has_step(position.block, position.index) {
+      continue
+    }
+    let Some(candidate) = analyze_slot_copy(
+      draft,
+      dominators,
+      predecessors,
+      index,
+      refined,
+      escaped,
+      isolated_slots,
+      demands,
+      block_index: position.block,
+      copy_index: position.index,
+      mut scratch,
+    ) else {
+      continue
+    }
+    if claimed.conflicts_with(candidate)
+      || candidate.dead_copies.any(fn(dead) {
+        demands.layout.position_of(dead.block, dead.index) is Some(flat) && step_flags.is_flag_set(claimed_steps, flat)
+      })
+    {
+      continue
+    }
+    mut claimed.claim(candidate)
+    for dead in candidate.dead_copies {
+      if demands.layout.position_of(dead.block, dead.index) is Some(flat) {
+        let _ = step_flags.mark_flag(mut claimed_steps, flat)
+      }
+    }
+    mut selected.push(own candidate)
+  }
+  if selected.is_empty() {
+    None
+  } else {
+    Some(SelectedSlotCopies(candidates: own selected, own refined, layout: own demands.layout))
+  }
+}
+
+fn rewrite_slot_write(
+  values: mut List[ssa.Value],
+  zeros: mut Map[scalar.Scalar, ssa.ValueId],
+  step: ssa.Step,
+  target: ssa.ValueId,
+  offset: UInt64,
+  contents: ssa.Write,
+) -> ssa.Step {
+  let address = rewriting.offset_address(mut values, mut zeros, base: target, offset)
+  match step {
+    Store(value, ..) => ssa.Step.Store(address, value, contents)
+    Copy(source, bytes, source_contents, ..) =>
+      ssa.Step.Copy(target: address, source, bytes, contents, source_contents)
+    _ => copy step
+  }
+}
+
+fn remap_region_value(
+  values: List[ssa.Value],
+  by_src_region: List[Option[UInt64]],
+  dst_map: List[Option[ssa.ValueId]],
+  value: ssa.ValueId,
+) -> ssa.ValueId
+  cost time O(1)
+  cost allocations == 0
+{
+  if ssa.find_region(values, value) is Some(region) && lookup_region_index(by_src_region, region) is Some(_) {
+    match lookup_value_id(dst_map, value) {
+      Some(replacement) => replacement
+      None => value
+    }
+  } else {
+    value
+  }
+}
+
+fn rewrite_edge_arguments(
+  edge: own ssa.Edge,
+  values: List[ssa.Value],
+  by_src_region: List[Option[UInt64]],
+  dst_map: List[Option[ssa.ValueId]],
+) -> ssa.Edge {
+  var arguments: List[ssa.ValueId] = List.with_capacity(edge.arguments.length())
+  for argument in edge.arguments {
+    mut arguments.push(remap_region_value(values, by_src_region, dst_map, argument))
+  }
+  ssa.Edge(target: edge.target, own arguments)
+}
+
+fn rewrite_terminator_arguments(
+  terminator: own ssa.Terminator,
+  values: List[ssa.Value],
+  by_src_region: List[Option[UInt64]],
+  dst_map: List[Option[ssa.ValueId]],
+) -> ssa.Terminator {
+  match own terminator {
+    Jump(edge) => ssa.Terminator.Jump(rewrite_edge_arguments(own edge, values, by_src_region, dst_map))
+    Branch(condition, yes, no) => ssa.Terminator.Branch(
+      condition,
+      yes: rewrite_edge_arguments(own yes, values, by_src_region, dst_map),
+      no: rewrite_edge_arguments(own no, values, by_src_region, dst_map),
+    )
+    Switch(value, cases, otherwise) => {
+      var rewritten_cases: List[ssa.SwitchCase] = List.with_capacity(cases.length())
+      for item in own cases {
+        mut rewritten_cases.push(
+          ssa.SwitchCase(value: item.value, edge: rewrite_edge_arguments(own item.edge, values, by_src_region, dst_map)),
+        )
+      }
+      ssa.Terminator.Switch(
+        value,
+        cases: own rewritten_cases,
+        otherwise: rewrite_edge_arguments(own otherwise, values, by_src_region, dst_map),
+      )
+    }
+    Return(values: returned, contents) => ssa.Terminator.Return(values: own returned, contents: own contents)
+    TailCall(callee, arguments, pointees, contents, site) => ssa.Terminator.TailCall(
+      callee: own callee, arguments: own arguments, pointees: own pointees, contents: own contents, site,
+    )
+    Unreachable(contents) => ssa.Terminator.Unreachable(contents: own contents)
+  }
+}
+
+fn record_step_action(actions: mut List[StepAction], layout: step_flags.StepLayout, position: step_flags.StepPosition, action: StepAction)
+  cost time O(1)
+  cost allocations == 0
+{
+  if layout.position_of(position.block, position.index) is Some(flat) && flat < actions.length() {
+    actions[flat] = action
+  }
+}
+
+fn apply_slot_copy_candidates(
+  function: own ssa.Function,
+  selected_copies: own SelectedSlotCopies,
+) -> Result[ssa.Function, ssa.Violation] {
+  let candidates = own selected_copies.candidates
+  let refined = own selected_copies.refined
+  let layout = own selected_copies.layout
+  let draft = function.draft()
+  let slots = copy draft.header.slots
+  let target_places: List[List[ssa.Place]] = candidates.map(fn(candidate) {
+    match draft.regions.get(candidate.dst_region.index) {
+      Some(region) => copy region.places
+      None => []
+    }
+  })
+  let region_count = draft.regions.length()
+  let original_value_count = draft.values.length()
+  var by_src_region: List[Option[UInt64]] = List.filled(None, count: region_count)
+  var by_joined_region: List[Option[UInt64]] = List.filled(None, count: region_count)
+  var step_actions: List[StepAction] = List.filled(StepAction.Keep, count: layout.total)
+  var dst_map: List[Option[ssa.ValueId]] = List.filled(None, count: original_value_count)
+  var derivations: List[rewriting.Derivation] = []
+  var hoist_before: Map[UInt64, List[ssa.ValueId]] = [:]
+  var hoist_at_end: Map[UInt64, List[ssa.ValueId]] = [:]
+  var has_hoist_before = false
+  var has_hoist_at_end = false
+  for index, candidate in candidates.enumerate() {
+    if candidate.src_region.index < by_src_region.length() {
+      by_src_region[candidate.src_region.index] = Some(index)
+      if !candidate.is_local && candidate.src_region.index < by_joined_region.length() {
+        by_joined_region[candidate.src_region.index] = Some(index)
+      }
+    }
+    record_step_action(
+      mut step_actions,
+      layout,
+      step_flags.StepPosition(block: candidate.copy_block, index: candidate.copy_index),
+      StepAction.Remove,
+    )
+    for absent_value in candidate.src_absents {
+      if absent_value.index < dst_map.length() {
+        dst_map[absent_value.index] = Some(candidate.dst_input)
+      }
+    }
+    if candidate.kept_src_absent is Some(absent_value) && candidate.src_final != absent_value {
+      mut derivations.push(rewriting.Derivation(value: candidate.src_final, source: absent_value))
+    }
+    for removed_pos in candidate.removed_steps {
+      record_step_action(mut step_actions, layout, removed_pos, StepAction.Remove)
+    }
+    if candidate.hoisted_absent is Some(absent_pos) {
+      record_step_action(mut step_actions, layout, absent_pos, StepAction.HoistAbsent)
+      if layout.position_of(candidate.anchor_block, candidate.anchor_start_index) is Some(hoist_flat) {
+        mut hoist_before.get_or_insert(hoist_flat, default: []).push(candidate.dst_input)
+        has_hoist_before = true
+      } else {
+        mut hoist_at_end.get_or_insert(candidate.anchor_block, default: []).push(candidate.dst_input)
+        has_hoist_at_end = true
+      }
+    }
+    for dead_pos in candidate.dead_copies {
+      record_step_action(mut step_actions, layout, dead_pos, StepAction.DeadCopy)
+    }
+  }
+  let opened = (own function).open()
+  var values = own opened.code.values
+  let original_blocks = own opened.code.blocks
+  for block_index, block in original_blocks.enumerate() {
+    for parameter in block.parameters {
+      if ssa.find_region(values, parameter) is Some(region)
+        && lookup_region_index(by_joined_region, region) is Some(candidate_index)
+        && candidates.get(candidate_index) is Some(candidate)
+        && parameter.index < dst_map.length()
+      {
+        let replacement = rewriting.add_value(mut values, ssa.Value.Parameter(ssa.ValueType.Contents(candidate.dst_region)))
+        dst_map[parameter.index] = Some(replacement)
+      }
+    }
+    for step_index, step in block.steps.enumerate() {
+      let action = match layout.position_of(block_index, step_index) {
+        Some(flat) => lookup_step_action(step_actions, flat)
+        None => StepAction.Keep
+      }
+      if action is Remove | DeadCopy {
+        continue
+      }
+      if step is Store(contents, ..) | Copy(contents, ..)
+        && ssa.find_region(values, contents.input) is Some(region)
+        && lookup_region_index(by_src_region, region) is Some(candidate_index)
+        && candidates.get(candidate_index) is Some(candidate)
+        && contents.output.index < dst_map.length()
+      {
+        let replacement = rewriting.add_value(mut values, ssa.Value.Output(ssa.ValueType.Contents(candidate.dst_region)))
+        dst_map[contents.output.index] = Some(replacement)
+      }
+      if step is Call(effects, ..) {
+        for write in effects.writes {
+          if ssa.find_region(values, write.input) is Some(region)
+            && lookup_region_index(by_src_region, region) is Some(candidate_index)
+            && candidates.get(candidate_index) is Some(candidate)
+            && write.output.index < dst_map.length()
+          {
+            let replacement = rewriting.add_value(mut values, ssa.Value.Output(ssa.ValueType.Contents(candidate.dst_region)))
+            dst_map[write.output.index] = Some(replacement)
+          }
+        }
+        for created in effects.creates {
+          if ssa.find_region(values, created) is Some(region)
+            && lookup_region_index(by_src_region, region) is Some(candidate_index)
+            && candidates.get(candidate_index) is Some(candidate)
+            && created.index < dst_map.length()
+          {
+            let replacement = rewriting.add_value(mut values, ssa.Value.Output(ssa.ValueType.Contents(candidate.dst_region)))
+            dst_map[created.index] = Some(replacement)
+          }
+        }
+      }
+    }
+  }
+  for candidate in candidates {
+    if lookup_value_id(dst_map, candidate.src_final) is Some(final_dst) {
+      mut derivations.push(rewriting.Derivation(value: candidate.dst_output, source: final_dst))
+    }
+  }
+  var zeros: Map[scalar.Scalar, ssa.ValueId] = [:]
+  var blocks: List[ssa.Block] = List.with_capacity(original_blocks.length())
+  var block_index: UInt64 = 0
+  for block in own original_blocks
+    invariant block_index == visited.length()
+  {
+    var parameters: List[ssa.ValueId] = List.with_capacity(block.parameters.length())
+    for parameter in block.parameters {
+      mut parameters.push(remap_region_value(values, by_joined_region, dst_map, parameter))
+    }
+    var steps: List[ssa.Step] = List.with_capacity(block.steps.length())
+    var step_index: UInt64 = 0
+    for step in own block.steps
+      invariant step_index == visited.length()
+    {
+      let flat = layout.position_of(block_index, step_index)
+      step_index += 1
+      if has_hoist_before && flat is Some(current_flat) && hoist_before.get(current_flat) is Some(absent_values) {
+        for absent_value in absent_values {
+          mut steps.push(ssa.Step.Absent(absent_value))
+        }
+      }
+      let action = match flat {
+        Some(current_flat) => lookup_step_action(step_actions, current_flat)
+        None => StepAction.Keep
+      }
+      match action {
+        Remove | HoistAbsent => continue
+        DeadCopy => {
+          if step is Copy(contents, ..) {
+            mut derivations.push(rewriting.Derivation(value: contents.output, source: contents.input))
+          }
+          continue
+        }
+        Keep => {}
+      }
+      if step is Store(contents, ..) | Copy(contents, ..)
+        && ssa.find_region(values, contents.input) is Some(region)
+        && lookup_region_index(by_src_region, region) is Some(candidate_index)
+        && candidates.get(candidate_index) is Some(candidate)
+        && lookup_value_id(dst_map, contents.input) is Some(dst_in)
+        && lookup_value_id(dst_map, contents.output) is Some(dst_out)
+      {
+        let offset = match step {
+          Store(address, ..) => slot_cells.locate_place_in(values, slots, refined, address).map(fn(place) { place.offset }).unwrap_or(0)
+          Copy(target, ..) =>
+            slot_cells.locate_place_in(values, slots, refined, address: target).map(fn(place) { place.offset }).unwrap_or(0)
+          _ => 0
+        }
+        let rewritten = rewrite_slot_write(
+          mut values,
+          mut zeros,
+          step,
+          target: candidate.target,
+          offset,
+          contents: ssa.Write(input: dst_in, output: dst_out),
+        )
+        mut steps.push(own rewritten)
+        continue
+      }
+      if step is Call(effects, ..)
+        && (effects.writes.any(fn(write) {
+          ssa.find_region(values, write.input) is Some(region) && lookup_region_index(by_src_region, region) is Some(_)
+        })
+          || effects.creates.any(fn(created) {
+            ssa.find_region(values, created) is Some(region) && lookup_region_index(by_src_region, region) is Some(_)
+          }))
+      {
+        let Call(callee, arguments, results, pointees, effects, site) = own step else {
+          continue
+        }
+        var slot_candidates: Map[ssa.SlotId, UInt64] = [:]
+        var rewritten_writes: List[ssa.Write] = []
+        for write in effects.writes {
+          if ssa.find_region(values, write.input) is Some(region)
+            && lookup_region_index(by_src_region, region) is Some(candidate_index)
+            && candidates.get(candidate_index) is Some(candidate)
+            && lookup_value_id(dst_map, write.input) is Some(dst_in)
+            && lookup_value_id(dst_map, write.output) is Some(dst_out)
+          {
+            mut slot_candidates.insert(candidate.src_slot, candidate_index)
+            mut rewritten_writes.push(ssa.Write(input: dst_in, output: dst_out))
+          } else {
+            mut rewritten_writes.push(write)
+          }
+        }
+        var rewritten_creates: List[ssa.ValueId] = []
+        for created in effects.creates {
+          if ssa.find_region(values, created) is Some(region)
+            && lookup_region_index(by_src_region, region) is Some(candidate_index)
+            && candidates.get(candidate_index) is Some(candidate)
+            && lookup_value_id(dst_map, created) is Some(dst_out)
+          {
+            mut slot_candidates.insert(candidate.src_slot, candidate_index)
+            mut rewritten_writes.push(ssa.Write(input: candidate.dst_input, output: dst_out))
+          } else {
+            mut rewritten_creates.push(created)
+          }
+        }
+        var rewritten_arguments: List[ssa.ValueId] = List.with_capacity(arguments.length())
+        var rewritten_pointees = own pointees
+        for position, argument in arguments.enumerate() {
+          if slot_cells.locate_place_in(values, slots, refined, address: argument) is Some(place)
+            && place.offset == 0
+            && slot_candidates.get(place.slot) is Some(candidate_index)
+            && candidates.get(candidate_index) is Some(candidate)
+          {
+            mut rewritten_arguments.push(candidate.target)
+            if mut rewritten_pointees.arguments.get_mut(position) is Some(referents)
+              && target_places.get(candidate_index) is Some(places)
+            {
+              for place in places { mut referents.push(ssa.Referent.Inside(copy place)) }
+            }
+          } else {
+            mut rewritten_arguments.push(argument)
+          }
+        }
+        mut steps.push(
+          ssa.Step.Call(
+            callee: own callee,
+            arguments: own rewritten_arguments,
+            results: own results,
+            pointees: own rewritten_pointees,
+            effects: ssa.MemoryEffects(
+              reads: own effects.reads,
+              writes: own rewritten_writes,
+              consumes: own effects.consumes,
+              creates: own rewritten_creates,
+            ),
+            site,
+          ),
+        )
+        continue
+      }
+      mut steps.push(own step)
+    }
+    if has_hoist_at_end && hoist_at_end.get(block_index) is Some(absent_values) {
+      for absent_value in absent_values {
+        mut steps.push(ssa.Step.Absent(absent_value))
+      }
+    }
+    let terminator = rewrite_terminator_arguments(own block.terminator, values, by_joined_region, dst_map)
+    mut blocks.push(ssa.Block(own parameters, own steps, own terminator))
+    block_index += 1
+  }
+  let replacements = ssa.find_replacements(rewriting.link_derivations(derivations, value_count: values.length()))
+  (own opened.shell).close(ssa.substitute(ssa.Code(own values, own blocks), replacements))
+}
+
+internal fn optimize_private_slots(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
+  if function.draft().header.slots.is_empty() {
+    return Ok(own function)
+  }
+  var current = dead_stores.eliminate_dead_stores(own function)?
+  var positions = collect_slot_copy_positions(current.draft())
+  var changed = false
+  while !positions.is_empty()
+    decreases positions.length()
+  {
+    let Some(selected_copies) = find_slot_copy_candidates(current, positions) else {
+      break
+    }
+    current = apply_slot_copy_candidates(own current, own selected_copies)?
+    changed = true
+    let remaining = collect_slot_copy_positions(current.draft())
+    if remaining.length() >= positions.length() {
+      break
+    }
+    positions = own remaining
+  }
+  if changed { dead_stores.eliminate_dead_stores(own current) } else { Ok(own current) }
+}

@@ -1,0 +1,368 @@
+use backend.meaning
+use backend.optimization.addresses
+use backend.optimization.dominance
+use backend.optimization.memory_walks
+use backend.optimization.sinking
+use backend.optimization.slot_copies
+use backend.scalar
+use backend.ssa
+use standard.specification
+
+fn extract_subword(
+  numbering: mut ssa.Numbering,
+  value: ssa.ValueId,
+  source_width: scalar.Width,
+  target_width: scalar.Width,
+  byte_offset: UInt64,
+) -> ssa.ValueId
+  requires byte_offset < 8
+{
+  let shifted = if byte_offset > 0 {
+    let amount = mut numbering.compute(
+      ssa.Operation.Constant(type: scalar.Scalar.Integer(source_width), bits: byte_offset * 8),
+    )
+    mut numbering.compute(
+      ssa.Operation.Binary(
+        operator: meaning.Binary.OnIntegers(
+          operator: meaning.IntegerBinary.ShiftRight(scalar.Signedness.Unsigned),
+          width: source_width,
+        ),
+        left: value,
+        right: amount,
+      ),
+    )
+  } else {
+    value
+  }
+  mut numbering.compute(
+    ssa.Operation.Convert(
+      conversion: meaning.Conversion.TruncateInteger(source: source_width, target: target_width),
+      value: shifted,
+    ),
+  )
+}
+
+type AvailableLoad(output: ssa.ValueId, block: ssa.BlockId)
+
+type StatedClaim(value: ssa.ValueId, claim: ssa.Claim)
+
+type AvailableRefinement(output: ssa.ValueId, block: ssa.BlockId)
+
+fn crosses_deeper_loop(
+  dominators: ssa.Dominators,
+  predecessors: Map[ssa.BlockId, List[ssa.BlockId]],
+  depths: List[UInt64],
+  definition: ssa.BlockId,
+  user: ssa.BlockId,
+) -> Bool
+  requires depths.length() == dominators.block_count()
+{
+  let count = depths.length()
+  if definition.index >= count || user.index >= count {
+    return false
+  }
+  let definition_depth = depths[definition.index]
+  if definition == user || depths[user.index] > definition_depth {
+    return false
+  }
+  var ancestor = user
+  while ancestor != definition && ancestor.index > 0 && ancestor.index < count
+    decreases ancestor.index
+  {
+    ancestor = dominators.immediate_dominator(ancestor)
+    if ancestor.index < count && depths[ancestor.index] > definition_depth {
+      return true
+    }
+  }
+  var reached: List[UInt64] = List.filled(0, count)
+  reached[user.index] = 1
+  var pending: List[ssa.BlockId] = [user]
+  while mut pending.try_pop() is Some(block)
+    invariant reached.length() == count
+    decreases dominance.count_unreached(reached.model(), 1) + pending.length()
+  {
+    proof {
+      specification.sum_is_at_least_zero(reached.model(), measure: fn(last_round) {
+        if last_round == 1 { 0 } else { 1 }
+      })
+    }
+    if block.index >= count {
+      continue
+    }
+    proof let remaining = dominance.count_unreached(reached.model(), 1) + pending.length()
+    for predecessor in predecessors.get(block).unwrap_or([])
+      invariant reached.length() == count
+      invariant dominance.count_unreached(reached.model(), 1) + pending.length() == remaining
+    {
+      if predecessor == definition || predecessor.index >= count {
+        continue
+      }
+      if depths[predecessor.index] > definition_depth {
+        return true
+      }
+      if reached[predecessor.index] != 1 && dominators.dominates(definition, block: predecessor) {
+        reached[predecessor.index] = 1
+        mut pending.push(predecessor)
+      }
+    }
+  }
+  false
+}
+
+fn number_all(
+  numbering: mut ssa.Numbering,
+  states: mut List[ssa.NumberingState],
+  values: List[ssa.Value],
+  numbered: List[ssa.ValueId],
+) {
+  for root in numbered {
+    let listed = ssa.list_operands_first(values, mut states, root, is_known: fn(value) { numbering.contains(value) })
+    for value in listed {
+      if values.get(value.index) is Some(definition) { let _ = mut numbering.define(value, definition) }
+    }
+  }
+}
+
+fn number_step(
+  numbering: mut ssa.Numbering, states: mut List[ssa.NumberingState], values: List[ssa.Value], step: ssa.Step) -> ssa.Step
+  requires ssa.values_are_ordered(values)
+{
+  number_all(mut numbering, mut states, values, step.operands())
+  number_all(mut numbering, mut states, values, step.input_contents())
+  number_all(mut numbering, mut states, values, step.definitions())
+  let rename = fn(value: ssa.ValueId) { numbering.rename(value) }
+  var renamed = copy step
+  ssa.rename_step(mut renamed, rename_use: rename, rename_definition: rename)
+  own renamed
+}
+
+fn number_terminator(
+  numbering: mut ssa.Numbering,
+  states: mut List[ssa.NumberingState],
+  values: List[ssa.Value],
+  terminator: ssa.Terminator,
+) -> ssa.Terminator
+  requires ssa.values_are_ordered(values)
+{
+  number_all(mut numbering, mut states, values, terminator.operands())
+  number_all(mut numbering, mut states, values, terminator.input_contents())
+  for edge in terminator.edges() {
+    number_all(mut numbering, mut states, values, edge.arguments)
+  }
+  var renamed = copy terminator
+  ssa.rename_terminator(mut renamed, rename: fn(value) { numbering.rename(value) })
+  own renamed
+}
+
+internal fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
+  let draft = function.draft()
+  let values = draft.values
+  let replacements = ssa.find_replacements(ssa.link_incoming_arguments(draft.blocks, value_count: draft.values.length()))
+  var retained = copy draft.blocks
+  ssa.drop_parameters(mut retained, is_dropped: fn(value) { replacements.contains(value) })
+  let depths = function.find_loops().depths()
+  let has_loops = depths.any(fn(depth) { depth > 0 })
+  let cfg_predecessors = ssa.map_predecessors(draft.blocks)
+  var numbering = ssa.Numbering.empty()
+  var states: List[ssa.NumberingState] = List.filled(ssa.NumberingState.Unseen, count: values.length())
+  var refined: Map[ssa.ValueId, addresses.Address] = [:]
+  var predecessors: Map[ssa.ValueId, memory_walks.Predecessor] = [:]
+  var available: Map[memory_walks.Read, List[AvailableLoad]] = [:]
+  var refinements: Map[StatedClaim, List[AvailableRefinement]] = [:]
+  var reaches_slot: Set[ssa.ValueId] = []
+  var live_contents = ssa.BlockStates.create(draft.regions.length())
+  var blocks: List[ssa.Block] = []
+  for block_index, block in draft.blocks.enumerate()
+    invariant live_contents.block_count() == visited.length()
+  {
+    let user = ssa.BlockId(block_index)
+    memory_walks.inherit_contents(mut live_contents, predecessors: cfg_predecessors, block: user)?
+    for parameter in block.parameters
+      invariant live_contents.block_count() == block_index
+    {
+      let representative = replacements.rename(parameter)
+      number_all(mut numbering, mut states, values, [representative])
+      let renamed = numbering.rename(representative)
+      mut numbering.substitute(parameter, renamed)
+      if ssa.find_region(numbering.values(), renamed) is Some(region) {
+        mut live_contents.set(region.index, Some(renamed))
+      }
+    }
+    var steps: List[ssa.Step] = []
+    for step in block.steps
+      invariant live_contents.block_count() == block_index
+    {
+      if step is Load(output, address, contents) && ssa.find_scalar_type(values, output) is Some(type) {
+        number_all(mut numbering, mut states, values, [address, contents])
+        let location = numbering.rename(address)
+        let current = numbering.rename(contents)
+        let access = addresses.Access(address: addresses.locate(numbering.values(), refined, location), type)
+        let loaded = memory_walks.find_loaded_value(
+          predecessors,
+          numbering.values(),
+          live_contents,
+          own access,
+          contents: current,
+          origin: None,
+        )
+        let (read, origin): (memory_walks.Read, Option[memory_walks.CopyOrigin]) = match own loaded {
+          Known(value) if !reaches_slot.contains(value) => {
+            mut numbering.substitute(output, value)
+            continue
+          }
+          Bitcast(value, conversion) if !reaches_slot.contains(value) => {
+            let converted = mut numbering.compute(ssa.Operation.Convert(conversion, value))
+            mut numbering.substitute(output, converted)
+            continue
+          }
+          Subword(value, source_width, target_width, byte_offset) if !reaches_slot.contains(value) && byte_offset < 8 => {
+            let extracted = extract_subword(mut numbering, value, source_width, target_width, byte_offset)
+            mut numbering.substitute(output, extracted)
+            continue
+          }
+          Zero(zero_type) => {
+            let zero = mut numbering.compute(ssa.Operation.Constant(type: zero_type, bits: 0))
+            mut numbering.substitute(output, zero)
+            continue
+          }
+          HeldBy(read, origin) => (own read, own origin)
+          Known(..) | Bitcast(..) | Subword(..) => {
+            let address = addresses.locate(numbering.values(), refined, location)
+            (memory_walks.Read(access: addresses.Access(own address, type), contents: current), None)
+          }
+        }
+        let loads = mut available.get_or_insert(own read, default: [])
+        if loads.find(fn(load) {
+          function.dominators().dominates(load.block, block: user)
+            && (!has_loops
+              || !crosses_deeper_loop(function.dominators(), cfg_predecessors, depths, definition: load.block, user))
+        }) is Some(earlier) {
+          mut numbering.substitute(output, earlier.output)
+          continue
+        }
+        number_all(mut numbering, mut states, values, [output])
+        let renamed = numbering.rename(output)
+        mut loads.push(AvailableLoad(output: renamed, block: user))
+        mut steps.push(match origin {
+          Some(source) => ssa.Step.Load(
+            output: renamed,
+            address: source.address_value(mut numbering),
+            contents: source.source_contents,
+          )
+          None => ssa.Step.Load(output: renamed, address: location, contents: current)
+        })
+        continue
+      }
+      if step is Copy(target, source, bytes, contents, source_contents) {
+        number_all(mut numbering, mut states, values, [target, source, bytes, contents.input, source_contents])
+        let target_value = numbering.rename(target)
+        var source_value = numbering.rename(source)
+        let bytes_value = numbering.rename(bytes)
+        let target_input = numbering.rename(contents.input)
+        var current_source_contents = numbering.rename(source_contents)
+        let target_address = addresses.locate(numbering.values(), refined, address: target_value)
+        var source_address = addresses.locate(numbering.values(), refined, address: source_value)
+        let byte_count = addresses.constant_of(numbering.values(), bytes_value)
+        if (target_address == source_address && target_input == current_source_contents) || byte_count == Some(0) {
+          mut numbering.substitute(contents.output, target_input)
+          continue
+        }
+        if byte_count is Some(count) {
+          if memory_walks.find_copy_origin(predecessors, address: target_address, bytes: count, contents: target_input)
+            is Some(existing)
+            && existing.source == source_address
+            && existing.source_contents == current_source_contents
+          {
+            mut numbering.substitute(contents.output, target_input)
+            continue
+          }
+          if memory_walks.find_copy_origin(predecessors, address: source_address, bytes: count, contents: current_source_contents)
+            is Some(origin)
+          {
+            if origin.source == target_address && origin.source_contents == target_input {
+              mut numbering.substitute(contents.output, target_input)
+              continue
+            }
+            if origin.is_readable(numbering.values(), live_contents) {
+              source_value = origin.address_value(mut numbering)
+              source_address = own origin.source
+              current_source_contents = origin.source_contents
+            }
+          }
+        }
+        number_all(mut numbering, mut states, values, [contents.output])
+        let target_output = numbering.rename(contents.output)
+        let emitted = ssa.Step.Copy(
+          target: target_value,
+          source: source_value,
+          bytes: bytes_value,
+          contents: ssa.Write(input: target_input, output: target_output),
+          source_contents: current_source_contents,
+        )
+        if byte_count is Some(count) {
+          mut predecessors.insert(
+            target_output,
+            memory_walks.Predecessor.Copied(
+              target: own target_address,
+              source: own source_address,
+              source_value,
+              bytes: count,
+              input: target_input,
+              source_contents: current_source_contents,
+            ),
+          )
+        }
+        memory_walks.record_live_contents(mut live_contents, numbering.values(), emitted)
+        mut steps.push(own emitted)
+        continue
+      }
+      if step is Refine(output, value, claim) {
+        number_all(mut numbering, mut states, values, step.operands())
+        let renamed_claim = ssa.rename_claim(claim, fn(operand) { numbering.rename(operand) })
+        let stated = StatedClaim(value: numbering.rename(value), claim: own renamed_claim)
+        let stating = mut refinements.get_or_insert(own stated, default: [])
+        if stating.find(fn(refinement) { function.dominators().dominates(refinement.block, block: user) }) is Some(earlier) {
+          mut numbering.substitute(output, earlier.output)
+          continue
+        }
+        number_all(mut numbering, mut states, values, [output])
+        mut stating.push(AvailableRefinement(output: numbering.rename(output), block: user))
+      }
+      let numbered = number_step(mut numbering, mut states, values, step)
+      match numbered {
+        Refine(output, value, ..) =>
+          mut refined.insert(output, addresses.locate(numbering.values(), refined, address: value))
+        Store(address, value, contents) => {
+          if step is Store(value: orig_value, ..) && function.reaches_slot(orig_value) {
+            mut reaches_slot.insert(value)
+          }
+          if ssa.find_scalar_type(numbering.values(), value) is Some(type) {
+            let access = addresses.Access(address: addresses.locate(numbering.values(), refined, address), type)
+            let is_zero = addresses.constant_of(numbering.values(), value) == Some(0)
+            mut predecessors.insert(
+              contents.output,
+              memory_walks.Predecessor.Stored(own access, value, input: contents.input, is_zero),
+            )
+          }
+        }
+        Adopt(output, contents) => mut predecessors.insert(output, memory_walks.Predecessor.Moved(input: contents))
+        Dead(slot, contents) => mut predecessors.insert(contents.output, memory_walks.describe_ended(draft.header, slot, contents))
+        _ => {}
+      }
+      memory_walks.record_live_contents(mut live_contents, numbering.values(), numbered)
+      mut steps.push(own numbered)
+    }
+    mut live_contents.leave()
+    mut blocks.push(
+      ssa.Block(
+        parameters: retained[block_index].parameters.map(fn(parameter) { numbering.rename(parameter) }),
+        own steps,
+        terminator: number_terminator(mut numbering, mut states, values, retained[block_index].terminator),
+      ),
+    )
+  }
+  let code = ssa.Code(values: (own numbering).into_values(), own blocks)
+  let forwarded = (own function).rewrite(own code)?
+  let cleaned = slot_copies.optimize_private_slots(own forwarded)?
+  sinking.sink_loads(own cleaned)
+}
