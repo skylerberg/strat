@@ -1,0 +1,841 @@
+use prover.logic
+
+type TermPair(left: logic.Term, right: logic.Term)
+
+type Justification =
+  | Stated(reason: logic.Term)
+  | Congruent
+  | Implied(premises: List[TermPair])
+
+type ProofLink(target: logic.Term, justification: Justification)
+
+type Vertex(
+  root: logic.Term,
+  link: Option[ProofLink],
+  members: List[logic.Term],
+  uses: List[logic.Term],
+  construction: Option[logic.Term],
+  literal: Option[logic.Term],
+)
+
+type Change =
+  | Created(term: logic.Term)
+  | Merged(
+    retained: logic.Term,
+    absorbed: logic.Term,
+    linked: logic.Term,
+    member_count: UInt64,
+    use_count: UInt64,
+    construction: Option[logic.Term],
+    literal: Option[logic.Term],
+  )
+  | Used(root: logic.Term)
+  | Signed(compound: logic.Term, earlier: Option[logic.Term])
+  | Keyed(signature: logic.Term, earlier: Option[logic.Term])
+  | Contradicted
+
+type PendingMerge(left: logic.Term, right: logic.Term, justification: Justification)
+
+type NormalTrace(premises: List[TermPair], consulted: List[logic.Term])
+
+type Normalization(closure_length: UInt64, position: UInt64)
+
+type NormalEntry(form: Option[logic.Term], is_stale: Bool)
+
+type NormalForms(
+  entries: List[NormalEntry],
+  positions: Map[logic.Term, List[UInt64]],
+  readers: Map[logic.Term, List[UInt64]],
+  stale: List[UInt64],
+  normalizations: List[Normalization],
+)
+
+fn NormalForms.create() -> NormalForms
+  cost time O(1)
+{
+  NormalForms(entries: [], positions: [:], readers: [:], stale: [], normalizations: [])
+}
+
+fn NormalForms.expire(mut self, position: UInt64)
+  ensures self.normalizations.length() == old(self.normalizations.length())
+{
+  if position < self.entries.length() && !self.entries[position].is_stale {
+    self.entries[position].is_stale = true
+    mut self.stale.push(position)
+  }
+}
+
+fn NormalForms.expire_all(mut self) {
+  for position in 0..self.entries.length() {
+    mut self.expire(position)
+  }
+}
+
+fn NormalForms.expire_readers(mut self, term: logic.Term) {
+  let Some(readers) = mut self.readers.take(term) else { return }
+  for position in readers {
+    mut self.expire(position)
+  }
+}
+
+fn NormalForms.expire_normalized_after(mut self, closure_length: UInt64) {
+  while self.normalizations.last() is Some(normalization) && normalization.closure_length > closure_length
+    decreases self.normalizations.length()
+  {
+    let position = normalization.position
+    let _ = mut self.normalizations.pop()
+    mut self.expire(position)
+  }
+}
+
+fn NormalForms.forget_form(mut self, position: UInt64)
+  requires position < self.entries.length()
+  ensures self.entries.length() == old(self.entries.length())
+  ensures self.stale.length() == old(self.stale.length())
+{
+  let Some(form) = self.entries[position].form else { return }
+  var is_last = false
+  if mut self.positions.get_mut(form) is Some(positions) {
+    mut positions.retain(fn(other) { other != position })
+    is_last = positions.is_empty()
+  }
+  if is_last {
+    mut self.positions.remove(form)
+  }
+  self.entries[position].form = None
+}
+
+fn NormalForms.truncate(mut self, count: UInt64) {
+  while self.entries.length() > count
+    decreases self.entries.length()
+  {
+    mut self.forget_form(self.entries.length() - 1)
+    let _ = mut self.entries.pop()
+  }
+}
+
+internal type Congruence(
+  vertices: Map[logic.Term, Vertex],
+  signatures: Map[logic.Term, logic.Term],
+  signed: Map[logic.Term, logic.Term],
+  merge_count: UInt64,
+  contradiction: Option[TermPair],
+  changes: List[Change],
+  closed: List[UInt64],
+  normal: NormalForms,
+)
+
+internal fn Congruence.create() -> Congruence
+  cost time O(1)
+{
+  Congruence(
+    vertices: [:],
+    signatures: [:],
+    signed: [:],
+    merge_count: 0,
+    contradiction: None,
+    changes: [],
+    closed: [],
+    normal: NormalForms.create(),
+  )
+}
+
+internal fn Congruence.root(self, term: logic.Term) -> logic.Term {
+  match self.vertices.get(term) {
+    Some(vertex) => vertex.root
+    None => term
+  }
+}
+
+internal fn Congruence.are_equal(self, left: logic.Term, right: logic.Term) -> Bool {
+  self.root(left) == self.root(right)
+}
+
+fn Congruence.construction(self, term: logic.Term) -> Option[logic.Term] {
+  copy self.vertices.get(self.root(term))?.construction
+}
+
+fn Congruence.literal(self, term: logic.Term) -> Option[logic.Term] {
+  copy self.vertices.get(self.root(term))?.literal
+}
+
+fn is_literal(arena: logic.Arena, term: logic.Term) -> Bool
+  uses Panic
+{
+  arena.read_term(term) is Integer(_) | Boolean(_) | Bits(..)
+}
+
+fn Congruence.create_vertex(mut self, arena: logic.Arena, term: logic.Term)
+  uses Panic
+{
+  if self.vertices.contains(term) {
+    return
+  }
+  mut self.changes.push(Change.Created(term))
+  mut self.vertices.insert(term, value: Vertex(
+    root: term,
+    link: None,
+    members: [term],
+    uses: [],
+    construction: if arena.constructor_of(term) is Some(_) { Some(term) } else { None },
+    literal: if is_literal(arena, term) { Some(term) } else { None },
+  ))
+}
+
+fn Congruence.note_use(mut self, root: logic.Term, compound: logic.Term)
+  uses Panic
+{
+  mut self.changes.push(Change.Used(root))
+  mut self.vertices[root].uses.push(compound)
+}
+
+fn selects_from_construction(arena: logic.Arena, term: logic.Term) -> Bool
+  uses Panic
+{
+  match arena.read_term(term) {
+    Apply(symbol, arguments) =>
+      arguments.length() == 1 && arena.read_symbol(symbol) is Field(..) | ForType(kind: Discriminant, ..)
+    Is(..) => true
+    _ => false
+  }
+}
+
+fn rebuild_with_operand(arena: mut logic.Arena, selection: logic.Term, operand: logic.Term) -> logic.Term
+  uses Panic
+{
+  var empty = Unit
+  logic.map_children_with(mut arena, selection, mut empty, fn(_, _, _) { operand })
+}
+
+fn order_equality(arena: mut logic.Arena, term: logic.Term) -> logic.Term
+  uses Panic
+{
+  if arena.read_term(term) is Binary(operator: Equal, left, right) {
+    if left == right {
+      return logic.true_term()
+    }
+    if right.index < left.index {
+      return mut arena.binary(logic.BinaryOperator.Equal, right, left)
+    }
+  }
+  term
+}
+
+fn Congruence.signature(self, arena: mut logic.Arena, compound: logic.Term) -> logic.Term
+  uses Panic
+{
+  let is_selection = selects_from_construction(arena, compound)
+  var empty = Unit
+  let mapped = logic.map_children_with(mut arena, compound, mut empty, fn(_, _, child) {
+    if is_selection && self.construction(child) is Some(construction) { construction } else { self.root(child) }
+  })
+  order_equality(mut arena, mapped)
+}
+
+type Reduction(value: logic.Term, premises: List[TermPair])
+
+fn read_operand(arena: logic.Arena, selection: logic.Term) -> Option[logic.Term]
+  uses Panic
+{
+  match arena.read_term(selection) {
+    Apply(arguments, ..) => copy arguments.first()
+    Is(argument, ..) => Some(argument)
+    _ => None
+  }
+}
+
+fn Congruence.reduce_selection(self, arena: mut logic.Arena, selection: logic.Term) -> Option[Reduction]
+  uses Panic
+{
+  let operand = read_operand(arena, selection)?
+  let construction = self.construction(operand)?
+  let selected = rebuild_with_operand(mut arena, selection, construction)
+  if selects_from_construction(arena, selected) && read_operand(arena, selected) == Some(construction) {
+    return None
+  }
+  Some(Reduction(value: selected, premises: [TermPair(left: operand, right: construction)]))
+}
+
+fn Congruence.distinguish(self, arena: logic.Arena, left: logic.Term, right: logic.Term) -> Option[List[TermPair]] {
+  if self.literal(left) is Some(first) && self.literal(right) is Some(second) && first != second {
+    return Some([TermPair(left, right: first), TermPair(left: right, right: second)])
+  }
+  if self.construction(left) is Some(first) && self.construction(right) is Some(second)
+    && arena.constructor_of(first) != arena.constructor_of(second)
+  {
+    return Some([TermPair(left, right: first), TermPair(left: right, right: second)])
+  }
+  None
+}
+
+fn Congruence.reduce(self, arena: mut logic.Arena, compound: logic.Term) -> Option[Reduction]
+  uses Panic
+{
+  if selects_from_construction(arena, compound) {
+    return self.reduce_selection(mut arena, compound)
+  }
+  let Binary(operator: Equal, left, right) = arena.read_term(compound) else { return None }
+  if self.are_equal(left, right) {
+    return Some(Reduction(value: logic.true_term(), premises: [TermPair(left, right)]))
+  }
+  let premises = self.distinguish(arena, left, right)?
+  Some(Reduction(value: logic.false_term(), own premises))
+}
+
+fn Congruence.key(mut self, signature: logic.Term, compound: Option[logic.Term]) {
+  let earlier = copy self.signatures.get(signature)
+  mut self.changes.push(Change.Keyed(signature, earlier))
+  match compound {
+    Some(keyed) => mut self.signatures.insert(signature, value: keyed)
+    None => mut self.signatures.remove(signature)
+  }
+  mut self.normal.expire_readers(signature)
+}
+
+fn Congruence.sign(
+  mut self,
+  arena: mut logic.Arena,
+  compound: logic.Term,
+  pending: mut List[PendingMerge],
+)
+  uses Panic
+{
+  let signature = self.signature(mut arena, compound)
+  let earlier = copy self.signed.get(compound)
+  if earlier != Some(signature) {
+    if earlier is Some(replaced) && self.signatures.get(replaced) == Some(compound) {
+      mut self.key(replaced, compound: None)
+    }
+    mut self.changes.push(Change.Signed(compound, earlier))
+    mut self.signed.insert(compound, value: signature)
+  }
+  if self.reduce(mut arena, compound) is Some(reduction) {
+    if !self.are_equal(compound, reduction.value) {
+      mut self.create_vertex(arena, reduction.value)
+      mut pending.push(PendingMerge(
+        left: compound,
+        right: reduction.value,
+        justification: Justification.Implied(premises: copy reduction.premises),
+      ))
+    }
+    return
+  }
+  match copy self.signatures.get(signature) {
+    Some(other) => if !self.are_equal(other, compound) {
+      mut pending.push(PendingMerge(left: compound, right: other, justification: Justification.Congruent))
+    }
+    None => mut self.key(signature, compound: Some(compound))
+  }
+}
+
+fn Congruence.enter_term(
+  mut self,
+  arena: mut logic.Arena,
+  term: logic.Term,
+  pending: mut List[PendingMerge],
+)
+  uses Panic
+  decreases term.index
+{
+  if self.vertices.contains(term) && (self.signed.contains(term) || !logic.is_compound(arena, term)) {
+    return
+  }
+  mut self.create_vertex(arena, term)
+  let node = copy arena.read_term(term)
+  if !(node is Apply(..) | Is(..) | Unary(..) | Binary(..) | Ternary(..)) {
+    return
+  }
+  for argument in logic.operands(node) {
+    mut self.enter_term(mut arena, argument, mut pending)
+    mut self.note_use(self.root(argument), compound: term)
+  }
+  mut self.sign(mut arena, term, mut pending)
+}
+
+fn Congruence.link_of(self, term: logic.Term) -> Option[view ProofLink] {
+  match self.vertices.get(term) {
+    Some(vertex) => match vertex.link {
+      Some(link) => Some(link)
+      None => None
+    }
+    None => None
+  }
+}
+
+fn Congruence.reroot(mut self, term: logic.Term)
+  uses Panic, RunForever
+{
+  var current = term
+  var incoming: Option[ProofLink] = None
+  while true {
+    let vertex = mut self.vertices[current]
+    let outgoing = mut vertex.link.take()
+    vertex.link = own incoming
+    match own outgoing {
+      Some(link) => {
+        let target = link.target
+        incoming = Some(ProofLink(target: current, justification: own link.justification))
+        current = target
+      }
+      None => return
+    }
+  }
+}
+
+fn Congruence.contradict(mut self, left: logic.Term, right: logic.Term) {
+  if self.contradiction is None {
+    mut self.changes.push(Change.Contradicted)
+    self.contradiction = Some(TermPair(left, right))
+  }
+}
+
+fn Congruence.merge(
+  mut self,
+  arena: mut logic.Arena,
+  left: logic.Term,
+  right: logic.Term,
+  justification: own Justification,
+  pending: mut List[PendingMerge],
+)
+  uses Panic, RunForever
+{
+  let first = self.root(left)
+  let second = self.root(right)
+  if first == second {
+    return
+  }
+  let is_left_retained = first.index < second.index
+  let (retained, absorbed) = if is_left_retained { (first, second) } else { (second, first) }
+  let (anchor, linked) = if is_left_retained { (left, right) } else { (right, left) }
+  if self.merge_count == 0 {
+    mut self.normal.expire_all()
+  }
+  mut self.reroot(linked)
+  self.vertices[linked].link = Some(ProofLink(target: anchor, own justification))
+  let gained = copy self.vertices[absorbed]
+  let construction = copy self.vertices[retained].construction
+  let literal = copy self.vertices[retained].literal
+  mut self.changes.push(Change.Merged(
+    retained,
+    absorbed,
+    linked,
+    member_count: self.vertices[retained].members.length(),
+    use_count: self.vertices[retained].uses.length(),
+    construction,
+    literal,
+  ))
+  self.merge_count += 1
+  for member in gained.members {
+    self.vertices[member].root = retained
+  }
+  var compounds = copy gained.uses
+  if (construction is None && gained.construction is Some(_)) || (literal is None && gained.literal is Some(_)) {
+    mut compounds.append_items(self.vertices[retained].uses)
+  }
+  let vertex = mut self.vertices[retained]
+  mut vertex.members.append_items(gained.members)
+  mut vertex.uses.append_items(gained.uses)
+  vertex.construction = construction.or(gained.construction)
+  vertex.literal = literal.or(gained.literal)
+  mut self.normal.expire_readers(absorbed)
+  mut self.normal.expire_readers(retained)
+  if literal is Some(one) && gained.literal is Some(other) && one != other {
+    mut self.contradict(one, other)
+  }
+  if construction is Some(one) && gained.construction is Some(other) {
+    mut self.unify_constructions(arena, one, other, mut pending)
+  }
+  for compound in compounds {
+    mut self.sign(mut arena, compound, mut pending)
+  }
+}
+
+fn Congruence.unify_constructions(
+  mut self,
+  arena: logic.Arena,
+  one: logic.Term,
+  other: logic.Term,
+  pending: mut List[PendingMerge],
+)
+  uses Panic
+{
+  if arena.constructor_of(one) != arena.constructor_of(other) {
+    mut self.contradict(one, other)
+    return
+  }
+  if arena.read_term(one) is Apply(arguments: first, ..) && arena.read_term(other) is Apply(arguments: second, ..) {
+    for left, right in first.zip(second) {
+      if !self.are_equal(left, right) {
+        mut pending.push(PendingMerge(
+          left,
+          right,
+          justification: Justification.Implied(premises: [TermPair(left: one, right: other)]),
+        ))
+      }
+    }
+  }
+}
+
+fn Congruence.close(mut self, arena: mut logic.Arena, pending: mut List[PendingMerge])
+  uses Panic, RunForever
+{
+  while mut pending.try_pop() is Some(equality) {
+    mut self.merge(mut arena, equality.left, equality.right, own equality.justification, mut pending)
+  }
+}
+
+internal fn Congruence.register(mut self, arena: mut logic.Arena, term: logic.Term)
+  uses Panic, RunForever
+{
+  var pending: List[PendingMerge] = []
+  mut self.enter_term(mut arena, term, mut pending)
+  mut self.close(mut arena, mut pending)
+}
+
+internal fn Congruence.equate(
+  mut self,
+  arena: mut logic.Arena,
+  left: logic.Term,
+  right: logic.Term,
+  reason: logic.Term,
+)
+  uses Panic, RunForever
+{
+  var pending: List[PendingMerge] = []
+  mut self.enter_term(mut arena, left, mut pending)
+  mut self.enter_term(mut arena, right, mut pending)
+  mut pending.push(PendingMerge(left, right, justification: Justification.Stated(reason)))
+  mut self.close(mut arena, mut pending)
+}
+
+fn Congruence.assume(mut self, arena: mut logic.Arena, assumption: logic.Term)
+  uses Panic, RunForever
+{
+  mut self.closed.push(self.changes.length())
+  if arena.has_quantifier(assumption) {
+    return
+  }
+  for bound in logic.integer_bounds(arena, assumption) {
+    mut self.register(mut arena, bound.source.term)
+    mut self.register(mut arena, bound.target.term)
+  }
+  if copy arena.read_term(assumption) is Binary(operator: Equal, left, right) {
+    mut self.equate(mut arena, left, right, reason: assumption)
+  }
+}
+
+internal fn Congruence.extend(mut self, arena: mut logic.Arena, assumptions: List[logic.Term])
+  uses Panic, RunForever
+{
+  while self.closed.length() < assumptions.length() {
+    mut self.assume(mut arena, assumptions[self.closed.length()])
+  }
+}
+
+internal fn Congruence.change_count(self) -> UInt64
+  cost time O(1)
+{
+  self.changes.length()
+}
+
+internal fn Congruence.revert(mut self, change_count: UInt64)
+  uses Panic
+{
+  while self.changes.length() > change_count
+    decreases self.changes.length()
+  {
+    let change = mut self.changes.pop()
+    match change {
+      Created(term) => mut self.vertices.remove(term)
+      Merged(retained, absorbed, linked, member_count, use_count, construction, literal) => {
+        self.vertices[linked].link = None
+        let vertex = mut self.vertices[retained]
+        mut vertex.members.truncate(member_count)
+        mut vertex.uses.truncate(use_count)
+        vertex.construction = construction
+        vertex.literal = literal
+        let separated = copy self.vertices[absorbed].members
+        for member in separated {
+          self.vertices[member].root = absorbed
+        }
+        self.merge_count -= 1
+      }
+      Used(root) => { let _ = mut self.vertices[root].uses.try_pop() }
+      Signed(compound, earlier) => match earlier {
+        Some(signature) => mut self.signed.insert(compound, value: signature)
+        None => mut self.signed.remove(compound)
+      }
+      Keyed(signature, earlier) => match earlier {
+        Some(compound) => mut self.signatures.insert(signature, value: compound)
+        None => mut self.signatures.remove(signature)
+      }
+      Contradicted => self.contradiction = None
+    }
+  }
+}
+
+internal fn Congruence.truncate(mut self, count: UInt64)
+  uses Panic
+{
+  if count < self.closed.length() {
+    let length = self.closed[count]
+    mut self.revert(length)
+    mut self.closed.truncate(count)
+    mut self.normal.expire_normalized_after(length)
+  }
+  mut self.normal.truncate(count)
+}
+
+internal fn congruence_closure(arena: mut logic.Arena, equalities: List[logic.Term]) -> Congruence
+  uses Panic, RunForever
+{
+  var classes = Congruence.create()
+  mut classes.extend(mut arena, equalities)
+  classes
+}
+
+fn Congruence.find_common_ancestor(self, left: logic.Term, right: logic.Term) -> logic.Term
+  uses Panic, RunForever
+{
+  var ancestors: Set[logic.Term] = [left]
+  var current = left
+  while self.link_of(current) is Some(link) {
+    current = link.target
+    mut ancestors.insert(current)
+  }
+  current = right
+  while !ancestors.contains(current) {
+    match self.link_of(current) {
+      Some(link) => current = link.target
+      None => Panic.crash("Congruence: terms ${left.index} and ${right.index} are in different classes")
+    }
+  }
+  current
+}
+
+fn list_congruent_operands(arena: logic.Arena, left: logic.Term, right: logic.Term) -> List[TermPair]
+  uses Panic
+{
+  let first = logic.list_operands(arena, left)
+  let second = logic.list_operands(arena, right)
+  var premises: List[TermPair] = List.with_capacity(first.length())
+  for one, other in first.zip(second) {
+    mut premises.push(TermPair(left: one, right: other))
+  }
+  premises
+}
+
+fn Congruence.list_premises(self, arena: logic.Arena, left: logic.Term, right: logic.Term) -> List[TermPair]
+  uses Panic
+{
+  if arena.read_term(left) is Binary(operator: Equal, left: first, right: second)
+    && arena.read_term(right) is Binary(operator: Equal, left: third, right: fourth)
+  {
+    return if self.are_equal(first, third) && self.are_equal(second, fourth) {
+      [TermPair(left: first, right: third), TermPair(left: second, right: fourth)]
+    } else {
+      [TermPair(left: first, right: fourth), TermPair(left: second, right: third)]
+    }
+  }
+  list_congruent_operands(arena, left, right)
+}
+
+fn Congruence.explain_path(
+  self,
+  arena: logic.Arena,
+  start: logic.Term,
+  ancestor: logic.Term,
+  explained: mut Set[logic.Term],
+  pending: mut List[TermPair],
+  reasons: mut Set[logic.Term],
+)
+  uses Panic, RunForever
+{
+  var current = start
+  while current != ancestor {
+    let Some(link) = self.link_of(current) else {
+      Panic.crash("Congruence: term ${ancestor.index} is no ancestor of ${start.index}")
+    }
+    if mut explained.insert_new(current) {
+      match link.justification {
+        Stated(reason) => mut reasons.insert(reason)
+        Congruent => mut pending.append(self.list_premises(arena, current, link.target))
+        Implied(premises) => mut pending.append_items(premises)
+      }
+    }
+    current = link.target
+  }
+}
+
+fn Congruence.explain_pairs(
+  self,
+  arena: logic.Arena,
+  premises: own List[TermPair],
+  reasons: mut Set[logic.Term],
+)
+  uses Panic, RunForever
+{
+  var pending = own premises
+  var explained: Set[logic.Term] = []
+  while mut pending.try_pop() is Some(pair) {
+    if pair.left != pair.right {
+      let ancestor = self.find_common_ancestor(pair.left, pair.right)
+      self.explain_path(arena, pair.left, ancestor, mut explained, mut pending, mut reasons)
+      self.explain_path(arena, pair.right, ancestor, mut explained, mut pending, mut reasons)
+    }
+  }
+}
+
+internal fn Congruence.explain(
+  self,
+  arena: logic.Arena,
+  left: logic.Term,
+  right: logic.Term,
+  reasons: mut Set[logic.Term],
+)
+  uses Panic, RunForever
+{
+  self.explain_pairs(arena, [TermPair(left, right)], mut reasons)
+}
+
+internal fn Congruence.explain_contradiction(self, arena: logic.Arena) -> Option[Set[logic.Term]]
+  uses Panic, RunForever
+{
+  let pair = self.contradiction?
+  var reasons: Set[logic.Term] = []
+  self.explain(arena, pair.left, pair.right, mut reasons)
+  Some(own reasons)
+}
+
+fn Congruence.canonize(
+  self,
+  arena: mut logic.Arena,
+  term: logic.Term,
+  trace: mut NormalTrace,
+) -> logic.Term
+  uses Panic
+  decreases term.index
+{
+  let is_selection = selects_from_construction(arena, term)
+  let mapped = logic.map_children_with(mut arena, term, mut trace, fn(inner, state, child) {
+    let canonical = self.canonize(mut inner, child, mut state)
+    if is_selection && self.construction(canonical) is Some(construction) {
+      mut state.premises.push(TermPair(left: canonical, right: construction))
+      construction
+    } else {
+      canonical
+    }
+  })
+  let signature = order_equality(mut arena, mapped)
+  mut trace.consulted.push(signature)
+  let equivalent = if self.signatures.get(signature) is Some(original) {
+    if signature != original {
+      mut trace.premises.append(self.list_premises(arena, original, signature))
+    }
+    original
+  } else {
+    signature
+  }
+  let representative = self.root(equivalent)
+  mut trace.premises.push(TermPair(left: equivalent, right: representative))
+  mut trace.consulted.push(representative)
+  representative
+}
+
+fn Congruence.trace(self, arena: mut logic.Arena, term: logic.Term, trace: mut NormalTrace) -> logic.Term
+  uses Panic
+{
+  if self.merge_count == 0 || arena.has_quantifier(term) {
+    return term
+  }
+  self.canonize(mut arena, term, mut trace)
+}
+
+internal fn Congruence.normalize(
+  self,
+  arena: mut logic.Arena,
+  term: logic.Term,
+  reasons: mut Set[logic.Term],
+) -> logic.Term
+  uses Panic, RunForever
+{
+  var trace = NormalTrace(premises: [], consulted: [])
+  let normalized = self.trace(mut arena, term, mut trace)
+  self.explain_pairs(arena, own trace.premises, mut reasons)
+  normalized
+}
+
+internal fn Congruence.root_atom(self, atom: logic.SignedAtom) -> logic.SignedAtom {
+  atom.with_term(self.root(atom.term))
+}
+
+internal fn Congruence.normalize_atom(
+  self,
+  arena: mut logic.Arena,
+  atom: logic.SignedAtom,
+  reasons: mut Set[logic.Term],
+) -> logic.SignedAtom
+  uses Panic, RunForever
+{
+  atom.with_term(self.normalize(mut arena, atom.term, mut reasons))
+}
+
+fn Congruence.renormalize(
+  mut self,
+  arena: mut logic.Arena,
+  assumptions: List[logic.Term],
+  position: UInt64,
+)
+  requires position < self.normal.entries.length()
+  requires position < assumptions.length()
+  ensures self.normal.entries.length() == old(self.normal.entries.length())
+  ensures self.normal.stale.length() == old(self.normal.stale.length())
+  uses Panic
+{
+  self.normal.entries[position].is_stale = false
+  mut self.normal.forget_form(position)
+  let assumption = assumptions[position]
+  if arena.has_quantifier(assumption) {
+    return
+  }
+  var trace = NormalTrace(premises: [], consulted: [])
+  let form = self.trace(mut arena, assumption, mut trace)
+  self.normal.entries[position].form = Some(form)
+  mut self.normal.positions.get_or_insert(form, default: []).push(position)
+  for term in trace.consulted {
+    mut self.normal.readers.get_or_insert(term, default: []).push(position)
+  }
+  mut self.normal.normalizations.push(Normalization(closure_length: self.changes.length(), position))
+}
+
+internal fn Congruence.find_congruent(
+  mut self,
+  arena: mut logic.Arena,
+  assumptions: List[logic.Term],
+  normalized: logic.Term,
+) -> Option[UInt64]
+  uses Panic, RunForever
+{
+  mut self.extend(mut arena, assumptions)
+  while self.normal.entries.length() < assumptions.length()
+    decreases assumptions.length() - self.normal.entries.length()
+  {
+    let position = self.normal.entries.length()
+    mut self.normal.entries.push(NormalEntry(form: None, is_stale: false))
+    mut self.renormalize(mut arena, assumptions, position)
+  }
+  while mut self.normal.stale.try_pop() is Some(position)
+    decreases self.normal.stale.length()
+  {
+    if position < self.normal.entries.length()
+      && position < assumptions.length()
+      && self.normal.entries[position].is_stale
+    {
+      mut self.renormalize(mut arena, assumptions, position)
+    }
+  }
+  match self.normal.positions.get(normalized) {
+    Some(positions) => positions.minimum()
+    None => None
+  }
+}
