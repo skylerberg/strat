@@ -30,11 +30,10 @@ curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | 
 Run the script again to upgrade. `strat install` installs a program into the
 same `bin` directory, which `STRAT_HOME` also moves.
 
-The compiler builds programs with a C compiler, `clang` or `cc` on `PATH` or
-the one that `STRAT_CC` names, and proves them with Z3 5.3.3, `z3` on `PATH`
-or the one that `STRAT_Z3` names. With `--native`, `strat build --dev`,
-`strat run`, and `strat test` use the compiler's own backend and need no C
-compiler.
+The compiler generates and links machine code itself. It compiles the C of
+foreign functions, which the standard library has too, with a C compiler,
+`clang` or `cc` on `PATH` or the one that `STRAT_CC` names. It proves programs
+with Z3 5.3.3, `z3` on `PATH` or the one that `STRAT_Z3` names.
 
 ## Building the compiler
 

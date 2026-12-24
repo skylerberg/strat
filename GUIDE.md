@@ -51,8 +51,8 @@ Appendix: [The strat Command](#appendix-the-strat-command).
 ### Setup and commands
 
 The `strat` binary checks, tests, builds, and runs Strat code on Linux and macOS
-(x86-64 and ARM64). It requires a C compiler (`clang` or `cc`, override with
-`STRAT_CC`) and Z3 5.3.3 (`z3`, override with `STRAT_Z3`) on `PATH`.
+(x86-64 and ARM64). It requires a C compiler for foreign code (`clang` or `cc`,
+override with `STRAT_CC`) and Z3 5.3.3 (`z3`, override with `STRAT_Z3`) on `PATH`.
 `install.sh` installs the latest release into `~/.strat`:
 
 ```text
@@ -2461,7 +2461,8 @@ it, and a false `ensures` in it can make a false proof anywhere in the project.
 
 A manifest names no directory, because a library's location differs between
 machines. For a library outside the C compiler's search path, name its
-directories in `STRAT_CFLAGS`, which applies to compiling and linking:
+directories in `STRAT_CFLAGS`. A program loads the shared library that `strat`
+finds there. Foreign code cannot declare a thread-local variable.
 
 ```sh
 export STRAT_CFLAGS="-I/opt/homebrew/include -L/opt/homebrew/lib"
@@ -2479,26 +2480,21 @@ change to a header or a companion runs the tests that reach its module again.
 |---|---|
 | `strat new NAME` | Create package `NAME` in a new directory |
 | `strat check [FILE]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
-| `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`, `--native`, `--verbose`) |
-| `strat run [--release] [--native] [FILE] [ARG...]` | Build and run (use `--` before args starting with `-` or ending in `.strat`) |
-| `strat build [-o PATH] [--dev] [--native] [FILE]` | Release build; rejects reachable `todo` or `echo` |
+| `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`, `--verbose`) |
+| `strat run [--release] [FILE] [ARG...]` | Build and run (use `--` before args starting with `-` or ending in `.strat`) |
+| `strat build [-o PATH] [--dev] [FILE]` | Release build; rejects reachable `todo` or `echo` |
 | `strat install [DIRECTORY \| FILE]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
 
 - **Single-file mode:** passing a `.strat` file runs the command on that file
   as a standalone package depending only on `standard` (no manifest needed).
   For `strat test`, a `.strat` file inside the current project selects that
   file's tests instead.
-- **Native backend:** `--native` compiles with the compiler's own backend, which
-  needs no C compiler and after an edit compiles only what the edit changes. It
-  runs on arm64 macOS and x86-64 Linux and has only development builds, so
-  `strat build` takes it together with `--dev`. `strat test --native` runs every
-  selected test, since it caches no results.
 - **Common flags and exit codes:** every command accepts `-C DIRECTORY`, and
   every command except `new` accepts `--json` and `--skip-proofs`. Exit codes
   are `0` (ok), `1` (code error), and `2` (invocation/tool error).
 - **Environment variables:** `STRAT_CC`, `STRAT_CFLAGS`, and `STRAT_Z3`
-  override the C compiler, C compiler/linker flags, and Z3 path. Release builds
-  include debug line tables and frame pointers; set the x86-64 CPU level under
+  override the C compiler, the flags of foreign code, and the Z3 path. Builds
+  keep frame pointers and the names of functions; set the x86-64 CPU level under
   `[build]` ([Chapter 6](#packages-capability-grants-and-projects)).
 - **Inspecting signatures and the standard library:** `strat-show PATH...`
   prints signatures for any module, type, or definition (for example,

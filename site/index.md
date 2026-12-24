@@ -165,8 +165,8 @@ fn charge(balance: UInt64, total: UInt64) -> UInt64 {
 ## Develop Fast {#develop-fast-heading}
 
 Strat stores parses, interfaces, MIR, proofs, and deterministic test results in
-one SQLite code database shared across checkouts and worktrees, beside a shared
-C object cache.
+one code database for each workspace, which a new worktree clones, beside a shared
+cache of foreign objects.
 
 Callers depend only on signatures, never bodies. Editing a function body
 re-checks and re-proves only that single definition, leaving the rest of the

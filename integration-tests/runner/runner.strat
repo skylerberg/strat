@@ -1,20 +1,21 @@
 use test_runs
-use codegen.backend
+use backend.program
 use foreign.c_compiler
 use foreign.units
 use compilation
 use compilation.foreign_pass
-use core
 use database
 use diagnostics.locations
 use integration_tests.discovery
 use kv
 use kv_stores.file_pages
-use mir.mir
 use packages.manifest
 use packages.project
 use packages.standard_sources
 use pipeline
+use program_build
+use program_build.preparation
+use program_build.tests as test_program
 use prover.solver
 use standard.binary
 use standard.capabilities
@@ -224,155 +225,90 @@ fn format_reported_diagnostics(reported: List[workspace.Reported]) -> String {
   format.join(lines, separator: "\n")
 }
 
+fn describe_failure(failure: preparation.Failure) -> String {
+  match failure {
+    Store(error) => "integration database store error: ${error.message}"
+    FailedBuild(message) => copy message
+    RejectedForeign(reported) => match reported.first() {
+      Some(item) => copy item.diagnostic.message
+      None => "foreign code rejected"
+    }
+  }
+}
+
+fn judge_records(records: List[test_runs.TestRecord]) -> TestOutcome {
+  var failures: List[String] = []
+  for index, record in records.enumerate() {
+    if record.outcome is Passed { continue }
+    mut failures.push("test #${index} ${test_runs.show_outcome(record.outcome)}: ${(copy record.message).unwrap_or("")}")
+  }
+  if failures.is_empty() { TestOutcome.Passed } else { TestOutcome.Failed(message: format.join(failures, separator: "\n")) }
+}
+
+fn run_program(path: files.Path) -> TestOutcome
+  uses Processes
+{
+  let command = processes.Command.new(path.text().unwrap_or(""))
+    .output(processes.Redirect.Capture)
+    .error_output(processes.Redirect.Capture)
+  match Processes.run(command) {
+    Ok(output) => {
+      let errors = String.from_utf8_lossy(output.error_output)
+      match output.status {
+        Exited(code) if code == 0 => TestOutcome.Passed
+        Exited(code) => TestOutcome.Failed(message: "program exited with status ${code}: ${errors}")
+        Signaled(_) => TestOutcome.Failed(message: "program terminated by signal: ${errors}")
+      }
+    }
+    Err(error) => TestOutcome.Failed(message: "program failed to run: ${format.system_error(error)}")
+  }
+}
+
 fn execute_compiled_test(
   store: mut database.Store,
   session: workspace.DatabaseSession,
-  file_table: mut locations.SourceMap,
-  core_definitions: mut core.Program,
-  mir_table: own mir.MirTable,
-  evaluations: own compilation.Evaluations,
+  sources: own preparation.Sources,
   entries: pipeline.EntryPoints,
   compiler: c_compiler.Compiler,
   foreign_units: List[units.ForeignUnit],
-  time_limit_ms: UInt64,
+  time_limit: UInt64,
 ) -> TestOutcome
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks
 {
-  let tests = entries.tests
   let directory = match files.create_temporary_directory(files.temporary_root(), prefix: "strat-integration-") {
     Ok(created) => own created
     Err(error) => return TestOutcome.Failed(message: "could not create temporary directory: ${format.system_error(error)}")
   }
-  let outcome = if !tests.is_empty() {
-    let run_outcome = compilation.run_tests(
-      mut store,
-      session,
-      mut core_definitions, mut file_table,
-      own mir_table, own evaluations,
-      compiler,
-      foreign_units,
-      remaining_foreign: foreign_pass.Declarations.empty(),
-      build_profile: profile.Profile.Development,
-      program_path: directory.join("tests"),
-      time_limit_ms,
-      hash_seed: backend.resolve_test_seed(),
-      tests,
-      report_progress: fn(_) {},
-      report_building: fn(_) {},
+  let build_profile = profile.Profile.Development
+  let remaining_foreign = foreign_pass.Declarations.empty()
+  let program_path = directory.join("program")
+  let outcome = if !entries.tests.is_empty() {
+    let request = test_program.Request(
+      tests: copy entries.tests, checked_package_ids: copy session.checked_package_ids, time_limit,
+      hash_seed: test_runs.resolve_test_seed(), build_profile, own program_path,
     )
-    match own run_outcome {
-      RanTestsInDatabase(records, ..) => {
-        var failures: List[String] = []
-        for index, record in records.enumerate() {
-          if !(record.outcome is Passed) {
-            let detail = (copy record.message).unwrap_or(copy "")
-            mut failures.push("test #${index} ${test_runs.show_outcome(record.outcome)}: ${detail}")
-          }
-        }
-        if failures.is_empty() {
-          TestOutcome.Passed
-        } else {
-          TestOutcome.Failed(message: format.join(failures, separator: "\n"))
-        }
-      }
-      TestForeignRejected(reported) => TestOutcome.Failed(
-        message: match reported.first() {
-          Some(item) => copy item.diagnostic.message
-          None => "foreign code rejected"
-        },
-      )
-      TestBackendFailed(message) => TestOutcome.Failed(own message)
-      TestStoreError(error) => TestOutcome.Failed(message: "integration database test store error: ${error.message}")
-    }
-  } else if entries.mains.first() is Some(main_id) {
-    var owned_evaluations = own evaluations
-    var closure = match compilation.load_run_closure(
-      mut core_definitions,
-      mut file_table,
-      own mir_table,
-      mut owned_evaluations,
-      mut store,
-      [main_id],
-      includes_tests: false,
+    match test_program.run(
+      mut store, own sources, compiler, foreign_units, remaining_foreign, request, report_progress: fn(_) {},
     ) {
-      Ok(loaded) => own loaded
-      Err(error) => {
-        let _ = files.remove_all(directory)
-        return TestOutcome.Failed(message: "integration database codegen store error: ${error.message}")
-      }
+      Ok(records) => judge_records(records)
+      Err(failure) => TestOutcome.Failed(message: describe_failure(failure))
     }
-    let stored = match compilation.load_stored_code(
-      mut store, compiler.system, core_definitions, mut closure, profile.Profile.Development,
-      compiler.x86_64_level, report_progress: fn(_) {},
-    ) {
-      Ok(code) => own code
-      Err(error) => {
-        let _ = files.remove_all(directory)
-        return TestOutcome.Failed(message: "integration database codegen store error: ${error.message}")
-      }
-    }
-    let checked = match own closure.check(core_definitions, own stored.facts) {
-      Ok(result) => own result
-      Err(_) => {
-        let _ = files.remove_all(directory)
-        return TestOutcome.Failed(message: "Mismatched ownership facts")
-      }
-    }
-    let constants = own owned_evaluations.into_constants(core_definitions)
-    var lowerer = backend.Lowerer.create(
-      compiler.system,
-      core_definitions,
-      checked.mir_table,
-      checked.wrappers,
-      constants: constants,
-      stored: own stored.fragments,
+  } else if entries.mains.first() is Some(main) {
+    let output = program_build.Output(
+      path: copy program_path, entries: program.Entries.Program(main), build_profile,
     )
-    let program_path = directory.join("program")
-    let program = match mut lowerer.link_program(main_id, fn(_) {}) {
-      Ok(linked) => own linked
-      Err(message) => {
-        let _ = files.remove_all(directory)
-        return TestOutcome.Failed(own message)
-      }
-    }
-    if backend.build_program(
-      lowerer,
-      fn(site) { Some(compilation.resolve_position(file_table, site)) },
-      compiler,
-      foreign_units,
-      profile.Profile.Development,
-      own program,
-      output: program_path,
-      is_kept: true,
-      report_progress: fn(_) {},
-    ) is Err(message) {
-      TestOutcome.Failed(own message)
-    } else {
-      match program_path.text() {
-        Some(program_text) => {
-          let command = processes.Command.new(copy program_text)
-            .output(processes.Redirect.Capture)
-            .error_output(processes.Redirect.Capture)
-          match Processes.run(command) {
-            Ok(output) => match output.status {
-              Exited(code) if code == 0 => TestOutcome.Passed
-              Exited(code) => {
-                let error_text = String.from_utf8_lossy(output.error_output)
-                TestOutcome.Failed(message: "program exited with status ${code}: ${error_text}")
-              }
-              Signaled(_) => {
-                let error_text = String.from_utf8_lossy(output.error_output)
-                TestOutcome.Failed(message: "program terminated by signal: ${error_text}")
-              }
-            }
-            Err(error) => TestOutcome.Failed(message: "program failed to run: ${format.system_error(error)}")
-          }
-        }
-        None => TestOutcome.Failed(message: copy "program path is not valid text")
-      }
+    let built = preparation.prepare(
+      mut store, own sources, compiler, build_profile, entries: [main], includes_tests: false,
+      compiled_foreign: foreign_units, remaining_foreign, report_progress: fn(_) {},
+    ).map_error(fn(failure) { describe_failure(failure) }).and_then(fn(prepared) {
+      program_build.build_executable(prepared, compiler, output)
+    })
+    match built {
+      Ok(_) => run_program(program_path)
+      Err(message) => TestOutcome.Failed(copy message)
     }
   } else {
-    TestOutcome.Failed(message: copy "codegen test defines neither tests nor main")
+    TestOutcome.Failed(message: "codegen test defines neither tests nor main")
   }
   let _ = files.remove_all(directory)
   outcome
@@ -491,9 +427,9 @@ fn run_single_test_outcome(
     Run => execute_compiled_test(
       mut store,
       session,
-      mut file_table, mut core_definitions,
-      own mir_table,
-      own evaluations,
+      preparation.Sources(
+        definitions: own core_definitions, files: own file_table, own mir_table, own evaluations,
+      ),
       entries,
       compiler,
       foreign_units,
