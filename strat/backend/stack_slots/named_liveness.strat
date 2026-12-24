@@ -1,0 +1,197 @@
+use backend.ssa
+use backend.stack_slots.timeline
+use standard.numbers.integers
+
+type Mention(block: UInt64, time: UInt64, slot: UInt64, is_end: Bool)
+
+internal type NamedLiveness(ended: Set[UInt64], by_slot: List[List[timeline.Segment]])
+
+let slots_per_word: UInt64 = 64
+
+fn list_ended_slots(draft: ssa.Draft) -> Set[UInt64] {
+  var ended: Set[UInt64] = []
+  for block in draft.blocks {
+    for step in block.steps {
+      if step is Dead(slot, ..) {
+        mut ended.insert(slot.index)
+      }
+    }
+  }
+  ended
+}
+
+type MentionLog(
+  named: Map[ssa.ValueId, Set[ssa.SlotId]],
+  ended: Set[UInt64],
+  by_word: List[List[Mention]],
+)
+
+fn MentionLog.record(mut self, values: List[ssa.ValueId], block: UInt64, time: UInt64) {
+  for value in values {
+    if self.named.get(value) is Some(slots) {
+      for slot in slots {
+        if self.ended.contains(slot.index) && mut self.by_word.get_mut(slot.index / slots_per_word) is Some(mentions) {
+          mut mentions.push(Mention(block, time, slot: slot.index, is_end: false))
+        }
+      }
+    }
+  }
+}
+
+fn list_mentions(draft: ssa.Draft, points: timeline.Timeline, ended: Set[UInt64]) -> Option[List[List[Mention]]]
+  requires forall i in 0..draft.blocks.length() => ssa.block_is_declared(draft.header, draft.blocks[i])
+{
+  var log = MentionLog(
+    named: ssa.find_slot_addresses(draft),
+    ended: copy ended,
+    by_word: List.filled([], count: draft.header.slots.length() / slots_per_word + 1),
+  )
+  for index, block in draft.blocks.enumerate() {
+    var time = points.starts.get(index)?
+    for step in block.steps {
+      time = integers.checked_add(time, 1)?
+      mut log.record(step.operands(), index, time)
+      if step is Dead(slot, ..) && mut log.by_word.get_mut(slot.index / slots_per_word) is Some(mentions) {
+        mut mentions.push(Mention(block: index, time, slot: slot.index, is_end: true))
+      }
+    }
+    let exit = points.ends.get(index)?
+    mut log.record(block.terminator.operands(), index, time: exit)
+    for edge in block.terminator.edges() {
+      mut log.record(edge.arguments, index, time: exit)
+    }
+  }
+  Some(own log.by_word)
+}
+
+fn mask_of(slot: UInt64) -> UInt64
+  cost time O(1)
+{
+  1 << (slot % slots_per_word)
+}
+
+type BlockEffect(begun: UInt64, ended: UInt64)
+
+fn list_effects(mentions: List[Mention], block_count: UInt64) -> List[BlockEffect] {
+  var effects: List[BlockEffect] = List.filled(BlockEffect(begun: 0, ended: 0), count: block_count)
+  for (block, slot, is_end, ..) in mentions {
+    if mut effects.get_mut(block) is Some(effect) {
+      let mask = mask_of(slot)
+      effect = if is_end {
+        BlockEffect(begun: effect.begun & ~mask, ended: effect.ended | mask)
+      } else {
+        BlockEffect(begun: effect.begun | mask, ended: effect.ended & ~mask)
+      }
+    }
+  }
+  effects
+}
+
+fn spread_live_slots(draft: ssa.Draft, effects: List[BlockEffect], entered: mut List[UInt64]) -> Bool {
+  var is_changed = false
+  for index, block in draft.blocks.enumerate() {
+    if entered.get(index) is Some(live) && effects.get(index) is Some((begun, ended)) {
+      let left = begun | (live & ~ended)
+      for edge in block.terminator.edges() {
+        if mut entered.get_mut(edge.target.index) is Some(target) && (left & ~target) != 0 {
+          target = target | left
+          is_changed = true
+        }
+      }
+    }
+  }
+  is_changed
+}
+
+type SegmentSweep(first_slot: UInt64, live: UInt64, begun: List[UInt64], by_slot: List[List[timeline.Segment]])
+
+fn SegmentSweep.begin(mut self, bit: UInt64, time: UInt64) {
+  if bit < slots_per_word && mut self.begun.get_mut(bit) is Some(first) {
+    first = time
+    self.live = self.live | (1 << bit)
+  }
+}
+
+fn SegmentSweep.end(mut self, bit: UInt64, last: UInt64) -> Option[Unit] {
+  if bit < slots_per_word && (self.live & (1 << bit)) != 0 {
+    let slot = integers.checked_add(self.first_slot, bit)?
+    mut self.by_slot.get_mut(slot)?.push(timeline.span(first: self.begun.get(bit)?, last)?)
+    self.live = self.live & ~(1 << bit)
+  }
+  Some(Unit)
+}
+
+fn SegmentSweep.align(mut self, entered: UInt64, start: UInt64) -> Option[Unit] {
+  let changed = entered ^ self.live
+  for bit in 0..slots_per_word {
+    let mask: UInt64 = 1 << bit
+    if (changed & mask) != 0 {
+      if (entered & mask) != 0 {
+        mut self.begin(bit, start)
+      } else {
+        mut self.end(bit, last: integers.checked_subtract(start, 1)?)?
+      }
+    }
+  }
+  Some(Unit)
+}
+
+fn SegmentSweep.follow(
+  mut self,
+  mentions: List[Mention],
+  entered: List[UInt64],
+  points: timeline.Timeline,
+) -> Option[Unit] {
+  var next: UInt64 = 0
+  for block, live in entered.enumerate() {
+    if live != self.live {
+      mut self.align(live, start: points.starts.get(block)?)?
+    }
+    while next < mentions.length() && mentions[next].block == block
+      decreases mentions.length() - next
+    {
+      let (time, slot, is_end, ..) = mentions[next]
+      let bit = slot % slots_per_word
+      if is_end {
+        mut self.end(bit, last: integers.checked_subtract(time, 1)?)?
+      } else if (self.live & mask_of(slot)) == 0 {
+        mut self.begin(bit, time)
+      }
+      next += 1
+    }
+  }
+  mut self.align(entered: 0, start: points.length)
+}
+
+internal fn trace_named_slots(draft: ssa.Draft, points: timeline.Timeline) -> Option[NamedLiveness]
+  uses Panic
+  requires forall i in 0..draft.blocks.length() => ssa.block_is_declared(draft.header, draft.blocks[i])
+{
+  let ended = list_ended_slots(draft)
+  var by_slot: List[List[timeline.Segment]] = List.filled([], count: draft.header.slots.length())
+  if ended.is_empty() {
+    return Some(NamedLiveness(own ended, own by_slot))
+  }
+  for word, mentions in list_mentions(draft, points, ended)?.enumerate() {
+    let effects = list_effects(mentions, block_count: draft.blocks.length())
+    var entered: List[UInt64] = List.filled(0, count: draft.blocks.length())
+    var rounds = draft.blocks.length()
+    while spread_live_slots(draft, effects, mut entered)
+      decreases rounds
+    {
+      if rounds == 0 {
+        Panic.crash("compiler bug: the named slots of a function do not reach a fixpoint")
+      }
+      rounds -= 1
+    }
+    var sweep = SegmentSweep(
+      first_slot: integers.checked_multiply(word, slots_per_word)?,
+      live: 0,
+      begun: List.filled(0, count: slots_per_word),
+      own by_slot,
+    )
+    mut sweep.follow(mentions, entered, points)?
+    by_slot = own sweep.by_slot
+  }
+  Some(NamedLiveness(own ended, own by_slot))
+}
