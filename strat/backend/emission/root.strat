@@ -6885,10 +6885,10 @@ fn mark_place_unknown[Fact: Storable](
   }
 }
 
-fn mark_location_unknown[Fact: Storable](
-  states: mut Map[ssa.SlotId, SlotFact[Fact]], places: collections.Interner[ssa.Place], location: Location,
+fn mark_unresolved_unknown[Fact: Storable](
+  states: mut Map[ssa.SlotId, SlotFact[Fact]], places: collections.Interner[ssa.Place], values: List[Value], target: Access,
 ) {
-  for named in location.places() { mark_place_unknown(mut states, places, named) }
+  for slot in list_unresolved_slots(places, values, target) { mark_slot_unknown(mut states, slot) }
 }
 
 fn propagate_slot_facts[Fact: Storable + Copyable + Equal](
@@ -6920,7 +6920,7 @@ fn propagate_slot_facts[Fact: Storable + Copyable + Equal](
                 mark_slot_unknown(mut states, location.slot)
               }
             } else {
-              mark_location_unknown(mut states, places, target.location)
+              mark_unresolved_unknown(mut states, places, values, target)
             }
           }
           Copy(target, source, bytes) => {
@@ -6943,10 +6943,15 @@ fn propagate_slot_facts[Fact: Storable + Copyable + Equal](
                 mark_slot_unknown(mut states, target_location.slot)
               }
             } else {
-              mark_location_unknown(mut states, places, target.location)
+              mark_unresolved_unknown(mut states, places, values, target)
             }
           }
-          AccessAtomically(target, ..) => mark_location_unknown(mut states, places, target.location)
+          AccessAtomically(target, ..) => {
+            if extract_slot_offset(values, target.address) is Some(location) {
+              mark_slot_unknown(mut states, location.slot)
+            }
+            mark_unresolved_unknown(mut states, places, values, target)
+          }
           Call(arguments, ..) => {
             for argument in arguments {
               if extract_slot_offset(values, argument.value()) is Some(escaped) {
@@ -7647,11 +7652,31 @@ fn holds_word(values: List[Value], value: ssa.ValueId) -> Bool {
   values.get(value.index) is Some(held) && held.type().bytes(scalar.PointerWidth.Bits64) == record_word_bytes
 }
 
-fn list_escaping_operands(body: Body, step: Step) -> List[ssa.ValueId] {
+fn list_unresolved_slots(
+  places: collections.Interner[ssa.Place], values: List[Value], access: Access,
+) -> List[ssa.SlotId] {
+  if extract_slot_offset(values, access.address) is Some(_) { return [] }
+  access.location.places().filter_map(fn(named) {
+    match find_place(places, named) {
+      Some(place) => if place.root is SlotMemory(slot) && is_own_memory(place) { Some(slot) } else { None }
+      None => None
+    }
+  })
+}
+
+type SlotUse(escaping: List[ssa.ValueId], accesses: List[Access])
+
+fn describe_slot_use(body: Body, step: Step) -> SlotUse {
   match step {
-    Store(target, value) => if holds_word(body.values, value) { [value] } else { [value, target.address] }
-    Load(output, source) => if holds_word(body.values, output) { [] } else { [source.address] }
-    _ => list_step_operands(step)
+    Store(target, value) => SlotUse(
+      escaping: if holds_word(body.values, value) { [value] } else { [value, target.address] }, accesses: [copy target],
+    )
+    Load(output, source) =>
+      SlotUse(escaping: if holds_word(body.values, output) { [] } else { [source.address] }, accesses: [copy source])
+    Copy(target, source, ..) => SlotUse(escaping: list_step_operands(step), accesses: [copy target, copy source])
+    AccessAtomically(target, ..) => SlotUse(escaping: list_step_operands(step), accesses: [copy target])
+    Refine(..) | Allocate(..) | Adopt(..) | Free(..) | Discard(_) | Call(..) =>
+      SlotUse(escaping: list_step_operands(step), accesses: [])
   }
 }
 
@@ -7661,13 +7686,18 @@ fn find_escaping_slots(body: Body) -> Set[ssa.SlotId] {
     if extract_slot_offset(body.values, value) is Some(location) { mut escaping.insert(location.slot) }
   }
   for value in body.values {
-    if value is Computed(operation) && !(operation is ElementAddress(..)) {
+    if value is Computed(operation) {
+      if operation is ElementAddress(index, ..) && constant_bits(body.values, index) is Some(_) { continue }
       for operand in operation.operands() { mark(operand.value) }
     }
   }
   for block in body.blocks {
     for step in block.steps {
-      for operand in list_escaping_operands(body, step) { mark(operand) }
+      let slot_use = describe_slot_use(body, step)
+      for operand in slot_use.escaping { mark(operand) }
+      for access in slot_use.accesses {
+        for slot in list_unresolved_slots(body.names.places, body.values, access) { mut escaping.insert(slot) }
+      }
     }
     for value in list_ending_values(block.ending) { mark(value) }
   }
@@ -7714,9 +7744,51 @@ fn ConstantWords.find(
   held
 }
 
+fn include_merged(merged: mut Set[ssa.ValueId], sources: Map[ssa.ValueId, ssa.ValueId], value: ssa.ValueId)
+  uses RunForever
+{
+  var current = value
+  while mut merged.insert_new(current) {
+    if sources.get(current) is Some(source) { current = source }
+  }
+}
+
+fn index_address_sources(body: Body) -> Map[ssa.ValueId, ssa.ValueId] {
+  var sources: Map[ssa.ValueId, ssa.ValueId] = [:]
+  for index, value in body.values.enumerate() {
+    if value is Computed(ElementAddress(base, ..)) { mut sources.insert(ssa.ValueId(index), base) }
+  }
+  for block in body.blocks {
+    for step in block.steps {
+      if step is Refine(output, value, ..) { mut sources.insert(output, value) }
+    }
+  }
+  own sources
+}
+
+fn find_merged_values(body: Body, sources: Map[ssa.ValueId, ssa.ValueId]) -> Set[ssa.ValueId]
+  uses RunForever
+{
+  var merged: Set[ssa.ValueId] = []
+  for value in body.values {
+    if value is Computed(Select(yes, no, ..)) {
+      include_merged(mut merged, sources, yes)
+      include_merged(mut merged, sources, no)
+    }
+  }
+  for block in body.blocks {
+    if block.ending is Jump(arguments, ..) {
+      for argument in arguments { include_merged(mut merged, sources, argument) }
+    }
+  }
+  own merged
+}
+
 fn ConstantWords.replace_loads(self, body: Body) -> Map[ssa.ValueId, ssa.ValueId]
   uses RunForever
 {
+  let sources = index_address_sources(body)
+  var merged = find_merged_values(body, sources)
   var replacements: Map[ssa.ValueId, ssa.ValueId] = [:]
   var changed = true
   while changed {
@@ -7725,6 +7797,7 @@ fn ConstantWords.replace_loads(self, body: Body) -> Map[ssa.ValueId, ssa.ValueId
       for step in block.steps {
         let replaced = match step {
           Refine(output, value, claim: Dereferenceable(_)) if !replacements.contains_key(output)
+            && !merged.contains(output)
             && locate_in_slot(body.values, replacements, value) is Some(location)
             && self.by_slot.contains_key(location.slot) => Some((output, value))
           Load(output, source) if !replacements.contains_key(output)
@@ -7732,12 +7805,15 @@ fn ConstantWords.replace_loads(self, body: Body) -> Map[ssa.ValueId, ssa.ValueId
             && self.find(body, replacements, location) is Some(held)
             && body.values.get(held.index) is Some(stored)
             && body.values.get(output.index) is Some(loaded)
-            && stored.type() == loaded.type() => Some((output, held))
+            && stored.type() == loaded.type()
+            && !(merged.contains(output) && locate_in_slot(body.values, replacements, held) is Some(_)) =>
+            Some((output, held))
           _ => None
         }
         if replaced is Some((output, value)) {
           let source = replace_value_id(replacements, value)
           if source.index < output.index {
+            if merged.contains(output) { include_merged(mut merged, sources, source) }
             mut replacements.insert(output, source)
             changed = true
           }
