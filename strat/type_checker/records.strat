@@ -743,8 +743,8 @@ internal fn prepare_types(
       return Err([type_checker.CheckFailure(id, reason: type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.RecordInPlace))])
     }
   }
-  let positivity_errors = check_strict_positivity(ids, prepared, loaded, declarations)
-  if !positivity_errors.is_empty() { return Err(own positivity_errors) }
+  let shape_errors = check_shape_rules(ids, prepared, loaded, declarations)
+  if !shape_errors.is_empty() { return Err(own shape_errors) }
   var completed: Map[identity.DefinitionId.Type, core.Definition.Type] = [:]
   for id, record in own prepared {
     let Some(properties) = mut facts.take(id) else { return Err([type_checker.CheckFailure(id, reason: type_checker.Failure.MissingInput)]) }
@@ -1012,6 +1012,144 @@ fn check_strict_positivity(
         }
         Foreign(_) => {}
       }
+    }
+  }
+  own errors
+}
+
+fn collect_parameter_edges(
+  owner: identity.DefinitionId.Type,
+  type: view types.Type,
+  members: Set[identity.DefinitionId.Type],
+  edges: mut List[(identity.DefinitionId.Type, UInt64, identity.DefinitionId.Type, UInt64, Bool)],
+)
+  uses RunForever
+{
+  match type {
+    Named(applied) | Variants(applied, ..) => {
+      if members.contains(applied.definition) {
+        for argument_index, argument in applied.arguments.enumerate() {
+          let is_bare = argument is Parameter(_)
+          if argument is Parameter(TypeSlot(owner: param_owner, index)) && param_owner == owner {
+            mut edges.push((owner, index, applied.definition, argument_index, false))
+          } else if !is_bare {
+            for parameter in collect_type_parameters(argument, owner) {
+              mut edges.push((owner, parameter, applied.definition, argument_index, true))
+            }
+          }
+        }
+      }
+      for argument in applied.arguments {
+        collect_parameter_edges(owner, argument, members, mut edges)
+      }
+    }
+    Array(element, ..) | View(element) | Mut(element) | Storage(element) | Shared(element) =>
+      collect_parameter_edges(owner, element, members, mut edges)
+    Tuple(elements) => for element in elements {
+      collect_parameter_edges(owner, element, members, mut edges)
+    }
+    Function(signature) => {
+      for parameter in signature.parameters {
+        collect_parameter_edges(owner, parameter.type, members, mut edges)
+      }
+      collect_parameter_edges(owner, signature.result, members, mut edges)
+    }
+    Primitive(_) | Integer | Never | Parameter(_) => {}
+  }
+}
+
+fn collect_type_parameters(type: view types.Type, owner: identity.DefinitionId.Type) -> List[UInt64]
+  uses RunForever
+{
+  var result: List[UInt64] = []
+  var pending = [copy type]
+  while mut pending.try_pop() is Some(current) {
+    match current {
+      Parameter(TypeSlot(owner: param_owner, index)) if param_owner == owner => if !result.contains(index) {
+        mut result.push(index)
+      }
+      Named(applied) | Variants(applied, ..) => for argument in applied.arguments {
+        mut pending.push(copy argument)
+      }
+      Array(element, ..) | View(element) | Mut(element) | Storage(element) | Shared(element) =>
+        mut pending.push(copy element)
+      Tuple(elements) => for element in elements { mut pending.push(copy element) }
+      Function(signature) => {
+        for parameter in signature.parameters { mut pending.push(copy parameter.type) }
+        mut pending.push(copy signature.result)
+      }
+      Primitive(_) | Integer | Never | Parameter(_) => {}
+    }
+  }
+  own result
+}
+
+fn check_shape_rules(
+  ids: List[identity.DefinitionId.Type],
+  prepared: Map[identity.DefinitionId.Type, PendingType],
+  loaded: Map[identity.DefinitionId.Type, core.Definition.Type],
+  declarations: names.DeclarationTable,
+) -> List[type_checker.CheckFailure]
+  uses Panic, RunForever
+{
+  let positivity_errors = check_strict_positivity(ids, prepared, loaded, declarations)
+  if !positivity_errors.is_empty() { return own positivity_errors }
+  check_growing_types(ids, prepared)
+}
+
+fn check_growing_types(
+  ids: List[identity.DefinitionId.Type],
+  prepared: Map[identity.DefinitionId.Type, PendingType],
+) -> List[type_checker.CheckFailure]
+  uses Panic, RunForever
+{
+  let successors = fn(id: identity.DefinitionId.Type) {
+    shape_type_references(prepared[id].shape).filter(fn(target) { prepared.contains(target) })
+  }
+  var growing: Set[identity.DefinitionId.Type] = []
+  for component in graph.strongly_connected_components(ids, successors) {
+    if component.length() == 1 && !successors(component[0]).contains(component[0]) { continue }
+    var members: Set[identity.DefinitionId.Type] = []
+    for member in component { mut members.insert(member) }
+    var edges: List[(identity.DefinitionId.Type, UInt64, identity.DefinitionId.Type, UInt64, Bool)] = []
+    for id in component {
+      for field in type_properties.list_field_types(prepared[id].shape, runtime_only: true) {
+        collect_parameter_edges(id, field, members, mut edges)
+      }
+    }
+    var nodes: List[(identity.DefinitionId.Type, UInt64)] = []
+    for (src_id, src_idx, dst_id, dst_idx, _) in edges {
+      if !nodes.contains((src_id, src_idx)) { mut nodes.push((src_id, src_idx)) }
+      if !nodes.contains((dst_id, dst_idx)) { mut nodes.push((dst_id, dst_idx)) }
+    }
+    let param_successors = fn(node: (identity.DefinitionId.Type, UInt64)) {
+      let (node_id, node_idx) = node
+      var next: List[(identity.DefinitionId.Type, UInt64)] = []
+      for (src_id, src_idx, dst_id, dst_idx, _) in edges {
+        if src_id == node_id && src_idx == node_idx {
+          mut next.push((dst_id, dst_idx))
+        }
+      }
+      own next
+    }
+    for param_scc in graph.strongly_connected_components(nodes, param_successors) {
+      var scc_set: Set[(identity.DefinitionId.Type, UInt64)] = []
+      for node in param_scc { mut scc_set.insert(node) }
+      let has_growth = edges.any(fn((src_id, src_idx, dst_id, dst_idx, grows)) {
+        grows && scc_set.contains((src_id, src_idx)) && scc_set.contains((dst_id, dst_idx))
+      })
+      if has_growth {
+        for (owner, _) in param_scc { mut growing.insert(owner) }
+      }
+    }
+  }
+  var errors: List[type_checker.CheckFailure] = []
+  for id in ids {
+    if growing.contains(id) {
+      mut errors.push(type_checker.CheckFailure(
+        id,
+        reason: type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.GrowingType),
+      ))
     }
   }
   own errors
