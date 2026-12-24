@@ -42,7 +42,15 @@ fn scrutinee_of_pattern(place: mir.Place, pattern: core.Pattern) -> Scrutinee {
   Scrutinee(place: copy place, origin: pattern.origin, is_value: false)
 }
 
-type PatternBinding = AsWritten | OwningParts | GuardView | OwnedOnly | Proof
+internal type PatternBinding = AsWritten | OwningParts | GuardView | OwnedOnly | Proof
+
+fn PatternBinding.includes(self, mode: language.Mode, is_proof: Bool) -> Bool {
+  if is_proof || self is Proof {
+    mode is Mut && self is AsWritten | Proof
+  } else {
+    mode is Own || !(self is OwnedOnly)
+  }
+}
 
 type OperandLoans(
   count: UInt64,
@@ -1041,7 +1049,7 @@ fn branch_expression(
         yes: yes,
         refutation: decisions.Refutation.FailsTo(block: no),
         origin: node.origin,
-        binding: decisions.MatchBinding.AsWritten,
+        binding: PatternBinding.AsWritten,
         target_scope: emitter.scopes.top(),
       )
     }
@@ -1240,11 +1248,8 @@ fn bind_local_pattern(
 )
   uses Panic
 {
+  if !binding.includes(mode, is_proof) { return }
   let erased = is_proof || binding is Proof
-  if erased && (!(mode is Mut) || !(binding is AsWritten | Proof)) { return }
-  if binding is OwnedOnly && mode is Read | Mut {
-    return
-  }
   let is_guard_view = binding is GuardView && mode is Own
   let effective_mode = if is_guard_view {
     language.Mode.Read
@@ -1305,6 +1310,21 @@ fn bind_local_pattern(
   )
 }
 
+internal fn binds_locals(pattern: core.Pattern, binding: PatternBinding) -> Bool {
+  match pattern.kind {
+    Bind(mode, is_proof, ..) | VariantBinding(mode, is_proof, ..) => binding.includes(mode, is_proof)
+    Variant(fields, ..) | Record(fields) => fields.any(fn(field) {
+      if field.is_proof {
+        binding is AsWritten | Proof && binds_locals(field.pattern, PatternBinding.Proof)
+      } else {
+        binds_locals(field.pattern, binding)
+      }
+    })
+    Tuple(elements) | Alternatives(patterns: elements) => elements.any(fn(element) { binds_locals(element, binding) })
+    Wildcard | Literal(_) | Range(..) | EqualTo(..) => false
+  }
+}
+
 fn bind_field_patterns(
   inputs: Inputs,
   cfg: mut emitter_module.Cfg,
@@ -1313,10 +1333,11 @@ fn bind_field_patterns(
   matched: mir.Place,
   payload: Option[decisions.PayloadAccess],
   scrutinee_origin: core.Origin,
+  selection: Option[decisions.Selection],
   part_binding: PatternBinding,
   target_scope: Option[UInt64],
 )
-  uses Panic
+  uses Panic, RunForever
 {
   for field in fields {
     let projection = decisions.project_pattern_field(payload, field.field)
@@ -1329,6 +1350,7 @@ fn bind_field_patterns(
       field.pattern,
       projected,
       scrutinee_origin,
+      selection,
       if field.is_proof { PatternBinding.Proof } else { part_binding },
       target_scope,
     )
@@ -1342,10 +1364,11 @@ fn bind_pattern(
   pattern: core.Pattern,
   scrutinee: mir.Place,
   scrutinee_origin: core.Origin,
+  selection: Option[decisions.Selection],
   binding: PatternBinding,
   target_scope: Option[UInt64],
 )
-  uses Panic
+  uses Panic, RunForever
 {
   let (matched, _) = dereference_borrowed_scrutinee(pattern, scrutinee)
   let part_binding = match binding {
@@ -1353,20 +1376,20 @@ fn bind_pattern(
     _ => binding
   }
   match pattern.kind {
-    Wildcard if !(binding is OwnedOnly | Proof) && mir.is_in_sequence(scrutinee) => {
-      let _ = emitter_module.hold_operand(
-        mut cfg,
-        mut scopes,
-        mir.Operand.Borrow(
-          place: copy scrutinee,
-          operand_type: copy pattern.type,
-          mode: language.Mode.Read,
-          origin: scrutinee_origin,
-        ),
-        pattern.origin,
-      )
-    }
-    Wildcard | Literal(_) | Range(..) | EqualTo(..) => {}
+    Wildcard => hold_unbound_part(mut cfg, mut scopes, pattern, scrutinee, scrutinee_origin, binding)
+    Alternatives(patterns) => bind_alternatives(
+      inputs,
+      mut cfg,
+      mut scopes,
+      pattern,
+      patterns,
+      scrutinee,
+      scrutinee_origin,
+      selection,
+      binding,
+      target_scope,
+    )
+    Literal(_) | Range(..) | EqualTo(..) => {}
     Bind(binding: local, mutable: is_var, mode, is_proof) => bind_local_pattern(
       inputs,
       mut cfg,
@@ -1382,14 +1405,15 @@ fn bind_pattern(
       binding,
       target_scope,
     )
-    Variant(index: variant, fields, selection) => bind_field_patterns(
+    Variant(index: variant, fields, selection: access) => bind_field_patterns(
       inputs,
       mut cfg,
       mut scopes,
       fields,
       matched,
-      Some(decisions.PayloadAccess(variant, selection)),
+      Some(decisions.PayloadAccess(variant, selection: access)),
       scrutinee_origin,
+      selection,
       part_binding,
       target_scope,
     )
@@ -1416,6 +1440,7 @@ fn bind_pattern(
       matched,
       None,
       scrutinee_origin,
+      selection,
       part_binding,
       target_scope,
     )
@@ -1428,123 +1453,89 @@ fn bind_pattern(
           element,
           project_place(copy matched, mir.Projection.TupleElement(index: index)),
           scrutinee_origin,
+          selection,
           part_binding,
           target_scope,
         )
       }
     }
-    Alternatives(patterns) if binding is Proof => for alternative in patterns {
-      bind_pattern(inputs, mut cfg, mut scopes, alternative, scrutinee, scrutinee_origin, binding, target_scope)
-    }
-    Alternatives(_) =>
-      Panic.crash("compiler bug in MIR: alternatives are expanded before they are bound")
   }
 }
 
-fn replace_pattern_kind(pattern: core.Pattern, kind: own core.PatternKind) -> core.Pattern {
-  core.Pattern(
-    own kind,
-    annotation: copy pattern.annotation,
-    type: copy pattern.type,
-    origin: pattern.origin,
-  )
+fn hold_unbound_part(
+  cfg: mut emitter_module.Cfg,
+  scopes: mut emitter_module.Scopes,
+  pattern: core.Pattern,
+  scrutinee: mir.Place,
+  scrutinee_origin: core.Origin,
+  binding: PatternBinding,
+) {
+  if !(binding is OwnedOnly | Proof) && mir.is_in_sequence(scrutinee) {
+    let _ = emitter_module.hold_operand(
+      mut cfg,
+      mut scopes,
+      mir.Operand.Borrow(
+        place: copy scrutinee,
+        operand_type: copy pattern.type,
+        mode: language.Mode.Read,
+        origin: scrutinee_origin,
+      ),
+      pattern.origin,
+    )
+  }
 }
 
-fn expand_single_pattern(pattern: core.Pattern) -> List[core.Pattern]
-  ensures !result.is_empty()
+fn bind_alternatives(
+  inputs: Inputs,
+  cfg: mut emitter_module.Cfg,
+  scopes: mut emitter_module.Scopes,
+  pattern: core.Pattern,
+  alternatives: List[core.Pattern],
+  scrutinee: mir.Place,
+  scrutinee_origin: core.Origin,
+  selection: Option[decisions.Selection],
+  binding: PatternBinding,
+  target_scope: Option[UInt64],
+)
+  uses Panic, RunForever
 {
-  match pattern.kind {
-    Alternatives(alternatives) => {
-      var expanded: List[core.Pattern] = []
-      for alternative in alternatives
-        invariant visited.length() == 0 || !expanded.is_empty()
-      {
-        mut expanded.append(expand_single_pattern(alternative))
-      }
-      expanded
+  if binding is Proof {
+    for alternative in alternatives {
+      bind_pattern(inputs, mut cfg, mut scopes, alternative, scrutinee, scrutinee_origin, None, binding, target_scope)
     }
-    Variant(index: variant, fields, selection) => expand_field_patterns(fields).map(fn(expanded_fields) {
-      replace_pattern_kind(pattern, core.PatternKind.Variant(index: variant, fields: copy expanded_fields, selection))
-    })
-    Record(fields) => expand_field_patterns(fields).map(fn(expanded_fields) {
-      replace_pattern_kind(pattern, core.PatternKind.Record(fields: copy expanded_fields))
-    })
-    Tuple(elements) => expand_patterns(elements).map(fn(expanded_elements) {
-      replace_pattern_kind(pattern, core.PatternKind.Tuple(elements: copy expanded_elements))
-    })
-    _ => [copy pattern]
+  } else if !binds_locals(pattern, binding) {
+    hold_unbound_part(mut cfg, mut scopes, pattern, scrutinee, scrutinee_origin, binding)
+  } else if selection is Some(selected) && selected.alternatives == pattern.origin && selected.place == scrutinee {
+    bind_pattern(inputs, mut cfg, mut scopes, selected.chosen, scrutinee, scrutinee_origin, None, binding, target_scope)
+  } else {
+    match_patterns(
+      inputs,
+      mut cfg,
+      mut scopes,
+      [copy pattern],
+      [Scrutinee(place: copy scrutinee, origin: scrutinee_origin, is_value: true)],
+      decisions.Refutation.Irrefutable,
+      pattern.origin,
+      binding,
+      target_scope,
+    )
   }
 }
 
-fn extend_combinations[Part: Copyable](combinations: List[List[Part]], choices: List[Part]) -> List[List[Part]]
-  requires !combinations.is_empty() && !choices.is_empty()
-  ensures !result.is_empty()
-{
-  var extended: List[List[Part]] = []
-  for prefix in combinations
-    invariant visited.length() == 0 || !extended.is_empty()
-  {
-    for choice in choices
-      invariant visited.length() == 0 || !extended.is_empty()
-    {
-      var combination = copy prefix
-      mut combination.push(copy choice)
-      mut extended.push(own combination)
-    }
-  }
-  extended
-}
-
-fn expand_field_patterns(fields: List[core.FieldPattern]) -> List[List[core.FieldPattern]]
-  ensures !result.is_empty()
-{
-  var combinations: List[List[core.FieldPattern]] = [[]]
-  for field in fields
-    invariant !combinations.is_empty()
-  {
-    let choices = if field.is_proof {
-      [copy field]
-    } else {
-      expand_single_pattern(field.pattern).map(fn(inner) { (copy field) with (pattern: copy inner) })
-    }
-    combinations = extend_combinations(combinations, choices)
-  }
-  combinations
-}
-
-fn expand_patterns(patterns: List[core.Pattern]) -> List[List[core.Pattern]]
-  ensures !result.is_empty()
-{
-  var combinations: List[List[core.Pattern]] = [[]]
-  for pattern in patterns
-    invariant !combinations.is_empty()
-  {
-    combinations = extend_combinations(combinations, expand_single_pattern(pattern))
-  }
-  combinations
-}
-
-internal fn bind_matched_patterns(
+fn bind_patterns(
   inputs: Inputs,
   cfg: mut emitter_module.Cfg,
   scopes: mut emitter_module.Scopes,
   patterns: List[core.Pattern],
   scrutinees: List[Scrutinee],
-  binding: decisions.MatchBinding,
+  selection: Option[decisions.Selection],
+  binding: PatternBinding,
   target_scope: Option[UInt64],
 )
-  uses Panic
+  uses Panic, RunForever
 {
-  if patterns.length() != scrutinees.length() {
-    Panic.crash("compiler bug in MIR: pattern count does not match scrutinee count")
-  }
   for pattern, scrutinee in patterns.zip(scrutinees) {
-    let pattern_binding = match binding {
-      AsWritten => PatternBinding.AsWritten
-      OwningParts => PatternBinding.OwningParts
-      DeferredOwned if scrutinee.is_value => PatternBinding.GuardView
-      DeferredOwned | OwnedAfterGuard => PatternBinding.AsWritten
-    }
+    let scrutinee_binding = if binding is GuardView && !scrutinee.is_value { PatternBinding.AsWritten } else { binding }
     bind_pattern(
       inputs,
       mut cfg,
@@ -1552,26 +1543,54 @@ internal fn bind_matched_patterns(
       pattern,
       scrutinee.place,
       scrutinee.origin,
-      pattern_binding,
+      selection,
+      scrutinee_binding,
       target_scope,
     )
   }
 }
 
-fn list_candidates(
-  arm: UInt64,
-  alternatives: List[List[core.Pattern]],
+fn enter_goals(
+  inputs: Inputs,
+  cfg: mut emitter_module.Cfg,
+  scopes: mut emitter_module.Scopes,
+  goals: own List[decisions.Goal],
+  patterns: List[core.Pattern],
   scrutinees: List[Scrutinee],
-  is_guarded: Bool,
-  refutation: decisions.Refutation,
-) -> List[decisions.Candidate]
+  origin: core.Origin,
+  binding: PatternBinding,
+  target_scope: Option[UInt64],
+)
   uses Panic, RunForever
 {
-  var candidates: List[decisions.Candidate] = []
-  for alternative in alternatives {
-    mut candidates.push(decisions.Candidate.create(arm, alternative, scrutinees, awaits_guard: is_guarded, refutation))
+  var bound: List[mir.OpenBlock] = []
+  for goal in own goals {
+    let (selection, arrivals, ..) = own goal
+    if arrivals.is_empty() { continue }
+    mut cfg.join(own arrivals, origin)
+    bind_patterns(inputs, mut cfg, mut scopes, patterns, scrutinees, selection, binding, target_scope)
+    if mut cfg.suspend() is Some(open_block) { mut bound.push(own open_block) }
   }
-  candidates
+  mut cfg.join(own bound, origin)
+}
+
+fn match_patterns(
+  inputs: Inputs,
+  cfg: mut emitter_module.Cfg,
+  scopes: mut emitter_module.Scopes,
+  patterns: List[core.Pattern],
+  scrutinees: List[Scrutinee],
+  refutation: decisions.Refutation,
+  origin: core.Origin,
+  binding: PatternBinding,
+  target_scope: Option[UInt64],
+)
+  uses Panic, RunForever
+{
+  let candidate = decisions.Candidate.create(goal: 0, patterns, scrutinees, rejected: None, refutation)
+  var goals = [decisions.Goal(arm: 0, selection: None, arrivals: [])]
+  decisions.decide(mut cfg, mut scopes, mut goals, [own candidate], refutation, origin)
+  enter_goals(inputs, mut cfg, mut scopes, own goals, patterns, scrutinees, origin, binding, target_scope)
 }
 
 fn branch_match_patterns(
@@ -1583,49 +1602,13 @@ fn branch_match_patterns(
   yes: UInt64,
   refutation: decisions.Refutation,
   origin: core.Origin,
-  binding: decisions.MatchBinding,
+  binding: PatternBinding,
   target_scope: Option[UInt64],
 )
   uses Panic, RunForever
 {
-  let arm = decisions.ArmEntry(matched: yes, rejected: None, scope: None, target_scope, binding, origin)
-  let candidates = list_candidates(0, expand_patterns(patterns), scrutinees, is_guarded: false, refutation)
-  decisions.decide(inputs, mut cfg, mut scopes, [own arm], scrutinees, own candidates, refutation, origin)
-}
-
-fn match_patterns_covering(
-  inputs: Inputs,
-  cfg: mut emitter_module.Cfg,
-  scopes: mut emitter_module.Scopes,
-  patterns: List[core.Pattern],
-  scrutinees: List[Scrutinee],
-  origin: core.Origin,
-  binding: decisions.MatchBinding,
-  target_scope: Option[UInt64],
-)
-  uses Panic, RunForever
-{
-  let alternatives = expand_patterns(patterns)
-  if decisions.Candidate.create(0, alternatives[0], scrutinees, awaits_guard: false, decisions.Refutation.Irrefutable).pending.is_empty() {
-    bind_matched_patterns(inputs, mut cfg, mut scopes, alternatives[0], scrutinees, binding, target_scope)
-  } else {
-    let matched = mut cfg.allocate_block()
-    branch_match_patterns(
-      inputs,
-      mut cfg,
-      mut scopes,
-      patterns,
-      scrutinees,
-      yes: matched,
-      refutation: decisions.Refutation.Irrefutable,
-      origin: origin,
-      binding: binding,
-      target_scope: target_scope,
-    )
-    if cfg.is_block_reached(matched) {
-      mut cfg.start_block(matched)
-    }
-  }
+  match_patterns(inputs, mut cfg, mut scopes, patterns, scrutinees, refutation, origin, binding, target_scope)
+  mut cfg.close_current(mir.Terminator.Goto(target: yes), origin)
 }
 
 fn match_patterns_value(
@@ -1635,7 +1618,7 @@ fn match_patterns_value(
   patterns: List[core.Pattern],
   scrutinees: List[Scrutinee],
   origin: core.Origin,
-  binding: decisions.MatchBinding,
+  binding: PatternBinding,
   target_scope: Option[UInt64],
 ) -> Option[mir.Operand]
   uses Panic, RunForever
@@ -1680,35 +1663,6 @@ fn collect_owned_bindings(pattern: core.Pattern, locals: mut List[core.LocalId])
   }
 }
 
-internal fn bind_owned_alternative(
-  inputs: Inputs,
-  cfg: mut emitter_module.Cfg,
-  scopes: mut emitter_module.Scopes,
-  patterns: List[core.Pattern],
-  scrutinees: List[Scrutinee],
-  target_scope: Option[UInt64],
-)
-  uses Panic
-{
-  if patterns.length() != scrutinees.length() {
-    Panic.crash("compiler bug in MIR: pattern count does not match scrutinee count")
-  }
-  for pattern, scrutinee in patterns.zip(scrutinees) {
-    if scrutinee.is_value {
-      bind_pattern(
-        inputs,
-        mut cfg,
-        mut scopes,
-        pattern,
-        scrutinee.place,
-        scrutinee.origin,
-        PatternBinding.OwnedOnly,
-        target_scope,
-      )
-    }
-  }
-}
-
 fn lower_scrutinee(
   inputs: Inputs,
   emitter: mut emitter_module.GraphEmitter,
@@ -1744,10 +1698,15 @@ fn lower_scrutinee_place(
   }
 }
 
-type LoweredArm(entry: decisions.ArmEntry, scope: UInt64, deferred_locals: List[core.LocalId])
+type LoweredArm(
+  arm: view core.Arm,
+  goals: List[decisions.Goal],
+  rejected: Option[UInt64],
+  scope: UInt64,
+  deferred_locals: List[core.LocalId],
+)
 
 fn decide_arms(
-  inputs: Inputs,
   cfg: mut emitter_module.Cfg,
   scopes: mut emitter_module.Scopes,
   arms: List[core.Arm],
@@ -1755,45 +1714,32 @@ fn decide_arms(
   scrutinee_scope: UInt64,
   origin: core.Origin,
 ) -> List[LoweredArm]
+  views arms
   uses Panic, RunForever
 {
   var lowered: List[LoweredArm] = []
   var candidates: List[decisions.Candidate] = []
+  var goals: List[decisions.Goal] = []
   for index, arm in arms.enumerate() {
-    let is_guarded = arm.guard is Some(_)
+    let rejected = if arm.guard is Some(_) { Some(mut cfg.allocate_block()) } else { None }
     var deferred_locals: List[core.LocalId] = []
-    if is_guarded {
-      if arm.patterns.length() != scrutinees.length() {
-        Panic.crash("compiler bug in MIR: pattern count does not match scrutinee count")
-      }
+    if arm.guard is Some(_) {
       for pattern, scrutinee in arm.patterns.zip(scrutinees) {
         if scrutinee.is_value {
           collect_owned_bindings(pattern, mut deferred_locals)
         }
       }
     }
-    let scope = mut scopes.make_arm_scope(scrutinee_scope)
-    let entry = decisions.ArmEntry(
-      matched: mut cfg.allocate_block(),
-      rejected: if is_guarded { Some(mut cfg.allocate_block()) } else { None },
-      scope: Some(scope),
-      target_scope: Some(scope),
-      binding: if deferred_locals.is_empty() { decisions.MatchBinding.AsWritten } else { decisions.MatchBinding.DeferredOwned },
-      origin: arm.origin,
+    mut candidates.push(
+      decisions.Candidate.create(goal: index, arm.patterns, scrutinees, rejected, decisions.Refutation.Exhaustive),
     )
-    mut candidates.append(list_candidates(index, expand_patterns(arm.patterns), scrutinees, is_guarded, decisions.Refutation.Exhaustive))
-    mut lowered.push(LoweredArm(own entry, scope, own deferred_locals))
+    mut goals.push(decisions.Goal(arm: index, selection: None, arrivals: []))
+    mut lowered.push(LoweredArm(arm, goals: [], rejected, scope: mut scopes.make_arm_scope(scrutinee_scope), own deferred_locals))
   }
-  decisions.decide(
-    inputs,
-    mut cfg,
-    mut scopes,
-    lowered.map(fn(arm) { copy arm.entry }),
-    scrutinees,
-    own candidates,
-    decisions.Refutation.Exhaustive,
-    origin,
-  )
+  decisions.decide(mut cfg, mut scopes, mut goals, own candidates, decisions.Refutation.Exhaustive, origin)
+  for goal in own goals {
+    mut lowered[goal.arm].goals.push(own goal)
+  }
   lowered
 }
 
@@ -1827,67 +1773,70 @@ fn lower_match(
   let evaluated = (own scrutinee_values)?
   let result = allocate_value_local(mut emitter.cfg, mut emitter.scopes, destination, node)
   let join = Join.create(mut emitter.cfg, result)
-  let lowered_arms = decide_arms(inputs, mut emitter.cfg, mut emitter.scopes, arms, scrutinee_places, scrutinee_scope, origin)
-  for arm, lowered_arm in arms.zip(lowered_arms) {
-    let entry = lowered_arm.entry
-    let arm_scope = lowered_arm.scope
-    let deferred_locals = lowered_arm.deferred_locals
-    let defer_owned = !deferred_locals.is_empty()
+  let lowered_arms = decide_arms(mut emitter.cfg, mut emitter.scopes, arms, scrutinee_places, scrutinee_scope, origin)
+  for lowered_arm in own lowered_arms {
+    let (arm, goals, rejected: rejected_block, scope: arm_scope, deferred_locals) = own lowered_arm
+    mut emitter.scopes.push_scope(arm_scope)
+    enter_goals(
+      inputs,
+      mut emitter.cfg,
+      mut emitter.scopes,
+      own goals,
+      arm.patterns,
+      scrutinee_places,
+      arm.origin,
+      if deferred_locals.is_empty() { PatternBinding.AsWritten } else { PatternBinding.GuardView },
+      target_scope: Some(arm_scope),
+    )
+    mut emitter.scopes.pop_scope()
     var guard_loans: List[UInt64] = []
-    let arm_entry = match arm.guard, entry.rejected {
-      Some(guard_expr), Some(rejected) => {
-        let passed = mut emitter.cfg.allocate_block()
-        if emitter.cfg.is_block_reached(entry.matched) {
-          mut emitter.scopes.push_scope(arm_scope)
-          mut emitter.cfg.start_block(entry.matched)
-          for evaluated_operand, scrutinee_place in evaluated.zip(scrutinee_places) {
-            let loaned: Option[mir.Operand] = match evaluated_operand {
-              Immediate(..) => None
-              Borrow(..) => Some(copy evaluated_operand)
-              Use(place, operand_type, origin: operand_origin, ..) => Some(mir.Operand.Borrow(
-                place: copy place,
-                operand_type: copy operand_type,
-                mode: language.Mode.Read,
-                origin: operand_origin,
-              ))
-            }
-            if loaned is Some(operand) {
-              let loan = emitter_module.start_loan(
-                mut emitter.cfg,
-                mut emitter.scopes,
-                operand,
-                mode: language.Mode.Read,
-                duration: mir.LoanDuration.MatchGuard,
-                origin: arm.origin,
-              )
-              mut guard_loans.push(loan)
-            }
-          }
-          let failed = mut emitter.cfg.allocate_block()
-          branch_expression(inputs, mut emitter, mut lambdas, guard_expr, yes: passed, no: failed, origin: arm.origin)
-          mut emitter.scopes.remove_loans(guard_loans)
-          mut emitter.scopes.pop_scope()
-          if emitter.cfg.is_block_reached(failed) {
-            mut emitter.cfg.start_block(failed)
-            if !guard_loans.is_empty() {
-              mut emitter.cfg.emit_basic(mir.Basic.LoanEnd(loans: copy guard_loans), arm.origin)
-            }
-            mut emitter.cfg.emit_statements(
-              emitter.scopes.list_unmatched_ends(arm_scope, scrutinee_scope_id: scrutinee_scope, origin: arm.origin),
-            )
-            mut emitter.cfg.close_current(mir.Terminator.Goto(target: rejected), arm.origin)
-          }
+    if arm.guard is Some(guard_expr) && rejected_block is Some(rejected) && emitter.cfg.reaches() {
+      let passed = mut emitter.cfg.allocate_block()
+      mut emitter.scopes.push_scope(arm_scope)
+      for evaluated_operand, scrutinee_place in evaluated.zip(scrutinee_places) {
+        let loaned: Option[mir.Operand] = match evaluated_operand {
+          Immediate(..) => None
+          Borrow(..) => Some(copy evaluated_operand)
+          Use(place, operand_type, origin: operand_origin, ..) => Some(mir.Operand.Borrow(
+            place: copy place,
+            operand_type: copy operand_type,
+            mode: language.Mode.Read,
+            origin: operand_origin,
+          ))
         }
-        passed
+        if loaned is Some(operand) {
+          let loan = emitter_module.start_loan(
+            mut emitter.cfg,
+            mut emitter.scopes,
+            operand,
+            mode: language.Mode.Read,
+            duration: mir.LoanDuration.MatchGuard,
+            origin: arm.origin,
+          )
+          mut guard_loans.push(loan)
+        }
       }
-      _, _ => entry.matched
+      let failed = mut emitter.cfg.allocate_block()
+      branch_expression(inputs, mut emitter, mut lambdas, guard_expr, yes: passed, no: failed, origin: arm.origin)
+      mut emitter.scopes.remove_loans(guard_loans)
+      mut emitter.scopes.pop_scope()
+      if emitter.cfg.is_block_reached(failed) {
+        mut emitter.cfg.start_block(failed)
+        if !guard_loans.is_empty() {
+          mut emitter.cfg.emit_basic(mir.Basic.LoanEnd(loans: copy guard_loans), arm.origin)
+        }
+        mut emitter.cfg.emit_statements(
+          emitter.scopes.list_unmatched_ends(arm_scope, scrutinee_scope_id: scrutinee_scope, origin: arm.origin),
+        )
+        mut emitter.cfg.close_current(mir.Terminator.Goto(target: rejected), arm.origin)
+      }
+      if emitter.cfg.is_block_reached(passed) { mut emitter.cfg.start_block(passed) }
     }
-    if emitter.cfg.is_block_reached(arm_entry) {
-      mut emitter.cfg.start_block(arm_entry)
+    if emitter.cfg.reaches() {
       if !guard_loans.is_empty() {
         mut emitter.cfg.emit_basic(mir.Basic.LoanEnd(loans: own guard_loans), arm.origin)
       }
-      if defer_owned {
+      if !deferred_locals.is_empty() {
         var guard_views: List[UInt64] = []
         for local in deferred_locals {
           if emitter.scopes.find_source(local) is Some(bound) {
@@ -1900,31 +1849,20 @@ fn lower_match(
           mut emitter.cfg.emit_basic(mir.Basic.Dead(locals: own guard_views), arm.origin)
         }
         mut emitter.scopes.push_scope(arm_scope)
-        let alternatives = expand_patterns(arm.patterns)
-        if alternatives.length() == 1 {
-          bind_owned_alternative(
-            inputs,
-            mut emitter.cfg,
-            mut emitter.scopes,
-            alternatives[0],
-            scrutinee_places,
-            target_scope: Some(arm_scope),
-          )
-        } else {
-          let bound = mut emitter.cfg.allocate_block()
-          branch_match_patterns(
-            inputs,
-            mut emitter.cfg,
-            mut emitter.scopes,
-            arm.patterns,
-            scrutinee_places,
-            yes: bound,
-            refutation: decisions.Refutation.Irrefutable,
-            origin: arm.origin,
-            binding: decisions.MatchBinding.OwnedAfterGuard,
-            target_scope: Some(arm_scope),
-          )
-          mut emitter.cfg.start_block(bound)
+        for pattern, scrutinee in arm.patterns.zip(scrutinee_places) {
+          if scrutinee.is_value {
+            bind_pattern(
+              inputs,
+              mut emitter.cfg,
+              mut emitter.scopes,
+              pattern,
+              scrutinee.place,
+              scrutinee.origin,
+              None,
+              PatternBinding.OwnedOnly,
+              target_scope: Some(arm_scope),
+            )
+          }
         }
         mut emitter.scopes.pop_scope()
       }
@@ -2758,14 +2696,15 @@ fn lower_statement(
       match scrutinee, else_branch {
         None, _ => {}
         Some(place), None => {
-          match_patterns_covering(
+          match_patterns(
             inputs,
             mut emitter.cfg,
             mut emitter.scopes,
             [copy pattern],
             [scrutinee_of_operand(place, value)],
+            decisions.Refutation.Irrefutable,
             origin,
-            binding: decisions.MatchBinding.AsWritten,
+            binding: PatternBinding.AsWritten,
             target_scope: binding_scope,
           )
         }
@@ -2782,7 +2721,7 @@ fn lower_statement(
             yes: matched,
             refutation: decisions.Refutation.FailsTo(block: failed),
             origin: origin,
-            binding: decisions.MatchBinding.AsWritten,
+            binding: PatternBinding.AsWritten,
             target_scope: Some(matched_scope),
           )
           if emitter.cfg.is_block_reached(failed) {
@@ -3040,14 +2979,15 @@ fn lower_statement_for(
   }
   let body_scope = mut emitter.scopes.enter_scope()
   match iteration_kind {
-    Range(..) => match_patterns_covering(
+    Range(..) => match_patterns(
       inputs,
       mut emitter.cfg,
       mut emitter.scopes,
       [copy pattern],
       [scrutinee_of_pattern(mir.Place.local(part), pattern)],
+      decisions.Refutation.Irrefutable,
       origin,
-      binding: decisions.MatchBinding.OwningParts,
+      binding: PatternBinding.OwningParts,
       target_scope: Some(body_scope),
     )
     Elements as elements => {
@@ -3056,14 +2996,15 @@ fn lower_statement_for(
         is Some((element_place, loop_elements))
       {
         iterated_elements = Some(own loop_elements)
-        match_patterns_covering(
+        match_patterns(
           inputs,
           mut emitter.cfg,
           mut emitter.scopes,
           [copy pattern],
           [scrutinee_of_pattern(element_place, pattern)],
+          decisions.Refutation.Irrefutable,
           origin,
-          binding: decisions.MatchBinding.AsWritten,
+          binding: PatternBinding.AsWritten,
           target_scope: Some(body_scope),
         )
       }
@@ -3080,14 +3021,15 @@ fn lower_statement_for(
           origin: origin,
         )
       }
-      match_patterns_covering(
+      match_patterns(
         inputs,
         mut emitter.cfg,
         mut emitter.scopes,
         [copy pattern],
         [scrutinee_of_pattern(mir.Place.local(part), pattern)],
+        decisions.Refutation.Irrefutable,
         origin,
-        binding: decisions.MatchBinding.AsWritten,
+        binding: PatternBinding.AsWritten,
         target_scope: Some(body_scope),
       )
     }
@@ -3204,7 +3146,7 @@ fn lower_quantifier_loop(
       [copy pattern],
       [scrutinee_of_pattern(mir.Place.local(part), pattern)],
       origin,
-      binding: decisions.MatchBinding.OwningParts,
+      binding: PatternBinding.OwningParts,
       target_scope: Some(body_scope),
     )
     OverElements(pattern, elements) => {
@@ -3219,7 +3161,7 @@ fn lower_quantifier_loop(
             [copy pattern],
             [scrutinee_of_pattern(element_place, pattern)],
             origin,
-            binding: decisions.MatchBinding.AsWritten,
+            binding: PatternBinding.AsWritten,
             target_scope: Some(body_scope),
           )
         }
@@ -3389,14 +3331,15 @@ fn lower_lambda(
     let parameter_local = parameter_locals[index]
     let is_proof = parameters[index].type.is_proof
     if !is_proof && !(pattern.kind is Bind(..)) {
-      match_patterns_covering(
+      match_patterns(
         inputs,
         mut inner.cfg,
         mut inner.scopes,
         [copy pattern],
         [scrutinee_of_pattern(mir.Place.local(parameter_local), pattern)],
+        decisions.Refutation.Irrefutable,
         pattern.origin,
-        binding: decisions.MatchBinding.AsWritten,
+        binding: PatternBinding.AsWritten,
         target_scope: Some(body_scope),
       )
     }
