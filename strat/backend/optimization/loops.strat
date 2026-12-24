@@ -1005,9 +1005,61 @@ fn place_step(
   PlacedStep(block, step: copy step)
 }
 
+fn has_back_edge_in_terminator(terminator: ssa.Terminator, source_index: UInt64, min_header: UInt64) -> Bool
+  cost allocations == 0
+{
+  match terminator {
+    Jump(edge) => edge.target.index >= min_header && edge.target.index <= source_index
+    Branch(yes, no, ..) =>
+      (yes.target.index >= min_header && yes.target.index <= source_index)
+        || (no.target.index >= min_header && no.target.index <= source_index)
+    Switch(cases, otherwise, ..) => {
+      if otherwise.target.index >= min_header && otherwise.target.index <= source_index {
+        return true
+      }
+      var index: UInt64 = 0
+      while index < cases.length()
+        decreases cases.length() - index
+      {
+        let target = cases[index].edge.target.index
+        if target >= min_header && target <= source_index {
+          return true
+        }
+        index += 1
+      }
+      false
+    }
+    Return(..) | TailCall(..) | Unreachable(_) => false
+  }
+}
+
+fn has_back_edge_from(blocks: List[ssa.Block], min_header: UInt64) -> Bool
+  cost allocations == 0
+{
+  var source_index = min_header
+  while source_index < blocks.length()
+    decreases blocks.length() - source_index
+  {
+    if has_back_edge_in_terminator(blocks[source_index].terminator, source_index, min_header) {
+      return true
+    }
+    source_index += 1
+  }
+  false
+}
+
+fn has_back_edge(blocks: List[ssa.Block]) -> Bool
+  cost allocations == 0
+{
+  has_back_edge_from(blocks, min_header: 0)
+}
+
 internal fn hoist_invariants(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
   let draft = function.draft()
   let block_count = draft.blocks.length()
+  if !has_back_edge(draft.blocks) {
+    return Ok(own function)
+  }
   let loops = Loops(nest: function.find_loops(), predecessors: ssa.map_predecessors(draft.blocks))
   let refined = addresses.locate_refinements(draft)
   let overwrites = find_overwrites(function, refined)
@@ -1017,6 +1069,7 @@ internal fn hoist_invariants(function: own ssa.Function) -> Result[ssa.Function,
   var repeated: Map[ssa.ValueId, RepeatedStores] = [:]
   var retained: List[List[ssa.Step]] = List.filled([], count: block_count)
   var hoisted: List[List[ssa.Step]] = List.filled([], count: block_count)
+  var moved_any = false
   for index, block in draft.blocks.enumerate()
     invariant retained.length() == block_count && hoisted.length() == block_count
   {
@@ -1039,24 +1092,29 @@ internal fn hoist_invariants(function: own ssa.Function) -> Result[ssa.Function,
       if placed.block.index == index {
         mut retained[index].push(own placed.step)
       } else {
+        moved_any = true
         mut hoisted[placed.block.index].push(own placed.step)
       }
     }
   }
-  let opened = (own function).open()
-  var blocks: List[ssa.Block] = List.with_capacity(block_count)
-  var index: UInt64 = 0
-  for block in own opened.code.blocks
-    invariant index == visited.length()
-  {
-    var steps = copy retained[index]
-    mut steps.append_items(hoisted[index])
-    mut blocks.push(ssa.Block(parameters: own block.parameters, own steps, terminator: own block.terminator))
-    index += 1
+  let hoisted_function = if moved_any {
+    let opened = (own function).open()
+    var blocks: List[ssa.Block] = List.with_capacity(block_count)
+    var index: UInt64 = 0
+    for block in own opened.code.blocks
+      invariant index == visited.length()
+    {
+      var steps = copy retained[index]
+      mut steps.append_items(hoisted[index])
+      mut blocks.push(ssa.Block(parameters: own block.parameters, own steps, terminator: own block.terminator))
+      index += 1
+    }
+    let code = ssa.compact(ssa.Code(values: own opened.code.values, own blocks))
+    (own opened.shell).close(own code)?
+  } else {
+    own function
   }
-  let code = ssa.compact(ssa.Code(values: own opened.code.values, own blocks))
-  let hoisted = (own opened.shell).close(own code)?
-  let reduced = reduce_induction_addresses(own hoisted)?
+  let reduced = reduce_induction_addresses(own hoisted_function)?
   rotate_loops(own reduced)
 }
 
@@ -1760,7 +1818,7 @@ fn can_partition_dominated_blocks(
 fn find_rotatable_loop(function: ssa.Function, start_header: UInt64) -> Option[RotatableLoop] {
   let draft = function.draft()
   let block_count = draft.blocks.length()
-  if start_header >= block_count {
+  if start_header >= block_count || !has_back_edge_from(draft.blocks, min_header: start_header) {
     return None
   }
   let dominators = function.dominators()
@@ -1901,32 +1959,90 @@ fn find_rotatable_loop(function: ssa.Function, start_header: UInt64) -> Option[R
   None
 }
 
+type DenseMapping(
+  is_mapped: List[Bool],
+  targets: List[ssa.ValueId],
+)
+  invariant is_mapped.length() == targets.length()
+
+fn DenseMapping.empty(length: UInt64) -> DenseMapping
+  ensures result.is_mapped.length() == length
+{
+  DenseMapping(
+    is_mapped: List.filled(false, count: length),
+    targets: List.filled(ssa.ValueId(0), count: length),
+  )
+}
+
+fn DenseMapping.contains(self, value: ssa.ValueId) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  value.index < self.is_mapped.length() && self.is_mapped[value.index]
+}
+
+fn DenseMapping.rename(self, value: ssa.ValueId) -> ssa.ValueId
+  cost time O(1)
+  cost allocations == 0
+{
+  if value.index < self.is_mapped.length() && self.is_mapped[value.index] {
+    self.targets[value.index]
+  } else {
+    value
+  }
+}
+
+fn DenseMapping.insert(mut self, source: ssa.ValueId, target: ssa.ValueId)
+  requires source.index < self.is_mapped.length()
+  ensures self.is_mapped.length() == old(self.is_mapped.length())
+  cost time O(1)
+  cost allocations == 0
+{
+  self.is_mapped[source.index] = true
+  self.targets[source.index] = target
+}
+
+fn operation_uses_mapped(operation: ssa.Operation, mapping: DenseMapping) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  match operation {
+    Constant(..) | SymbolAddress(..) | SlotAddress(..) | VectorConstant(..) => false
+    Unary(value, ..) | Convert(value, ..) | VectorUnary(value, ..) => mapping.contains(value)
+    Binary(left, right, ..) | Compare(left, right, ..) | VectorBinary(left, right, ..) =>
+      mapping.contains(left) || mapping.contains(right)
+    ElementAddress(base, index, ..) => mapping.contains(base) || mapping.contains(index)
+    FusedMultiplyAdd(first, second, addend, ..) =>
+      mapping.contains(first) || mapping.contains(second) || mapping.contains(addend)
+    Select(condition, yes, no, ..) =>
+      mapping.contains(condition) || mapping.contains(yes) || mapping.contains(no)
+  }
+}
+
 fn extend_mapping(
   values: mut List[ssa.Value],
   original_count: UInt64,
-  mapping: mut Map[ssa.ValueId, ssa.ValueId],
+  mapping: mut DenseMapping,
 )
   requires original_count <= values.length()
+  requires original_count == mapping.is_mapped.length()
   ensures values.length() >= old(values.length())
+  ensures mapping.is_mapped.length() == old(mapping.is_mapped.length())
 {
   for index in 0..original_count
     invariant values.length() >= old(values.length())
+    invariant mapping.is_mapped.length() == original_count
   {
-    let identifier = ssa.ValueId(index)
-    if mapping.contains_key(identifier) {
+    if mapping.is_mapped[index] {
       continue
     }
-    if values[index] is Computed(operation) {
-      let copied_operation = copy operation
-      let has_mapped_operand = copied_operation.operands().any(fn(operand) { mapping.contains_key(operand.value) })
-      if has_mapped_operand {
-        let rewritten = ssa.rename_operation(copied_operation, fn(operand) {
-          mapping.get(operand).unwrap_or(operand)
-        })
-        let fresh = ssa.ValueId(values.length())
-        mut values.push(ssa.Value.Computed(own rewritten))
-        mut mapping.insert(identifier, fresh)
-      }
+    if values[index] is Computed(operation) && operation_uses_mapped(operation, mapping) {
+      let rewritten = ssa.rename_operation(copy operation, fn(operand) {
+        mapping.rename(operand)
+      })
+      let fresh = ssa.ValueId(values.length())
+      mut values.push(ssa.Value.Computed(own rewritten))
+      mut mapping.insert(ssa.ValueId(index), fresh)
     }
   }
 }
@@ -2089,10 +2205,14 @@ fn rotate_one_loop(function: own ssa.Function, candidate: RotatableLoop) -> Resu
   var body_parameters: List[ssa.ValueId] = List.with_capacity(header_parameters.length() + header_step_outputs.length())
   var added_exit_parameters: List[ssa.ValueId] = []
   var exit_argument_positions: List[UInt64] = []
-  var body_mapping: Map[ssa.ValueId, ssa.ValueId] = [:]
-  var exit_mapping: Map[ssa.ValueId, ssa.ValueId] = [:]
+  var body_mapping = DenseMapping.empty(original_value_count)
+  var exit_mapping = DenseMapping.empty(original_value_count)
+  var has_body_mapping = false
+  var has_exit_mapping = false
   for position, parameter in header_parameters.enumerate()
     invariant original_value_count <= values.length()
+    invariant body_mapping.is_mapped.length() == original_value_count
+    invariant exit_mapping.is_mapped.length() == original_value_count
   {
     let Some(Parameter(value_type)) = values.get(parameter.index) else {
       let code = ssa.Code(own values, blocks: own opened.code.blocks)
@@ -2102,24 +2222,35 @@ fn rotate_one_loop(function: own ssa.Function, candidate: RotatableLoop) -> Resu
     let body_parameter = ssa.ValueId(values.length())
     mut values.push(ssa.Value.Parameter(copy copied_type))
     mut body_parameters.push(body_parameter)
-    mut body_mapping.insert(parameter, body_parameter)
+    if parameter.index < original_value_count {
+      mut body_mapping.insert(parameter, body_parameter)
+      has_body_mapping = true
+    }
     if candidate.adds_exit_parameters {
       match copied_type {
         Contents(region) if exit_region_parameters.get(region) is Some(existing) => {
-          mut exit_mapping.insert(parameter, existing)
+          if parameter.index < original_value_count {
+            mut exit_mapping.insert(parameter, existing)
+            has_exit_mapping = true
+          }
         }
         _ => {
           let exit_parameter = ssa.ValueId(values.length())
           mut values.push(ssa.Value.Parameter(copied_type))
           mut added_exit_parameters.push(exit_parameter)
           mut exit_argument_positions.push(position)
-          mut exit_mapping.insert(parameter, exit_parameter)
+          if parameter.index < original_value_count {
+            mut exit_mapping.insert(parameter, exit_parameter)
+            has_exit_mapping = true
+          }
         }
       }
     }
   }
   for output in header_step_outputs
     invariant original_value_count <= values.length()
+    invariant body_mapping.is_mapped.length() == original_value_count
+    invariant exit_mapping.is_mapped.length() == original_value_count
   {
     let Some(Output(value_type)) = values.get(output.index) else {
       let code = ssa.Code(own values, blocks: own opened.code.blocks)
@@ -2129,22 +2260,30 @@ fn rotate_one_loop(function: own ssa.Function, candidate: RotatableLoop) -> Resu
     let body_parameter = ssa.ValueId(values.length())
     mut values.push(ssa.Value.Parameter(copy copied_type))
     mut body_parameters.push(body_parameter)
-    mut body_mapping.insert(output, body_parameter)
+    if output.index < original_value_count {
+      mut body_mapping.insert(output, body_parameter)
+      has_body_mapping = true
+    }
     if candidate.adds_exit_parameters {
       let exit_parameter = ssa.ValueId(values.length())
       mut values.push(ssa.Value.Parameter(copied_type))
       mut added_exit_parameters.push(exit_parameter)
-      mut exit_mapping.insert(output, exit_parameter)
+      if output.index < original_value_count {
+        mut exit_mapping.insert(output, exit_parameter)
+        has_exit_mapping = true
+      }
     }
   }
-  extend_mapping(mut values, original_value_count, mut body_mapping)
-  if candidate.adds_exit_parameters {
+  if has_body_mapping {
+    extend_mapping(mut values, original_value_count, mut body_mapping)
+  }
+  if candidate.adds_exit_parameters && has_exit_mapping {
     extend_mapping(mut values, original_value_count, mut exit_mapping)
   }
   var renamed_back_arguments: List[ssa.ValueId] = List.with_capacity(candidate.back_arguments.length())
   var latch_mapping: Map[ssa.ValueId, ssa.ValueId] = [:]
   for position, argument in candidate.back_arguments.enumerate() {
-    let renamed = body_mapping.get(argument).unwrap_or(argument)
+    let renamed = body_mapping.rename(argument)
     mut renamed_back_arguments.push(renamed)
     if position < header_parameters.length() {
       mut latch_mapping.insert(header_parameters[position], renamed)
@@ -2182,8 +2321,8 @@ fn rotate_one_loop(function: own ssa.Function, candidate: RotatableLoop) -> Resu
     mut latch_exit_arguments.append_items(latch_step_outputs)
   }
   let keep_definition = fn(value: ssa.ValueId) { value }
-  let rename_in_body = fn(value: ssa.ValueId) { body_mapping.get(value).unwrap_or(value) }
-  let rename_in_exit = fn(value: ssa.ValueId) { exit_mapping.get(value).unwrap_or(value) }
+  let rename_in_body = fn(value: ssa.ValueId) { body_mapping.rename(value) }
+  let rename_in_exit = fn(value: ssa.ValueId) { exit_mapping.rename(value) }
   var blocks: List[ssa.Block] = List.with_capacity(block_count)
   var block_index: UInt64 = 0
   for block in own opened.code.blocks
@@ -2239,26 +2378,33 @@ fn rotate_one_loop(function: own ssa.Function, candidate: RotatableLoop) -> Resu
     mut blocks.push(own rewritten)
     block_index += 1
   }
-  let code = ssa.compact(ssa.Code(own values, own blocks))
+  let code = ssa.Code(own values, own blocks)
   (own opened.shell).close(own code)
 }
 
 fn rotate_loops(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
   var current = own function
   var start_header: UInt64 = 1
+  var rotated_any = false
   var remaining = current.draft().blocks.length()
   while remaining > 0
     decreases remaining
   {
     let Some(candidate) = find_rotatable_loop(current, start_header) else {
-      return Ok(own current)
+      break
     }
     if candidate.header.index >= current.draft().blocks.length() {
-      return Ok(own current)
+      break
     }
     start_header = candidate.header.index + 1
     current = rotate_one_loop(own current, candidate)?
+    rotated_any = true
     remaining -= 1
   }
-  Ok(own current)
+  if !rotated_any {
+    return Ok(own current)
+  }
+  let opened = (own current).open()
+  let code = ssa.compact(own opened.code)
+  (own opened.shell).close(own code)
 }
