@@ -1,0 +1,240 @@
+use backend.convention
+use backend.emission
+use backend.expansion
+use backend.interfaces
+use backend.layout
+use backend.lowering.adapters
+use backend.lowering.places
+use backend.meaning
+use backend.numbers
+use backend.routines
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.structural_plans
+use backend.symbol
+use backend.type_layouts
+use backend.values
+use core
+use core.foreign
+use core.types
+use foreign.adapters as c_adapters
+use mir.signature as callable
+use specialization
+use standard_library.well_known
+use support.language
+
+type ForeignCall(parameters: List[convention.Parameter], arguments: List[values.Component])
+
+fn find_scalar(primitive: language.Primitive) -> convention.NumberScalar
+  uses Panic
+{
+  match primitive {
+    Bool | Unit | Int8 | UInt8 => scalar.Scalar.Integer(scalar.Width.Bits8)
+    Int16 | UInt16 => scalar.Scalar.Integer(scalar.Width.Bits16)
+    Int32 | UInt32 | Character => scalar.Scalar.Integer(scalar.Width.Bits32)
+    Int64 | UInt64 => scalar.Scalar.Integer(scalar.Width.Bits64)
+    Float32 => scalar.Scalar.Float32
+    Float64 => scalar.Scalar.Float64
+    UInt8x16 | UInt32x4 | UInt64x2 | Float64x2 => Panic.crash("a vector is passed to a foreign function")
+  }
+}
+
+fn find_resource_scalar(resource: types.ForeignResource) -> convention.NumberScalar
+  uses Panic
+{
+  match resource.representation {
+    Pointer(_) => scalar.Scalar.Integer(scalar.Width.Bits64)
+    Integer(primitive) => find_scalar(primitive)
+  }
+}
+
+fn ForeignCall.pass(mut self, parameter: own convention.Parameter, value: own values.Value) {
+  mut self.parameters.push(own parameter)
+  mut self.arguments.push(values.Component(own value, is_moved: false))
+}
+
+fn ForeignCall.pass_number(mut self, type: convention.NumberScalar, held: own values.Held) {
+  mut self.pass(convention.receive_number(type), values.Value.Scalar(own held, type))
+}
+
+fn ForeignCall.pass_pointer(mut self, memory: own convention.PointedMemory, held: own values.Held, is_retained: Bool) {
+  let parameter = convention.Parameter.Pointer(own memory, stored: convention.StoredPointer.NoPointer, is_retained)
+  mut self.pass(own parameter, values.Value.Scalar(own held, type: scalar.Scalar.Pointer))
+}
+
+fn locate_argument(
+  layouts: mut type_layouts.TypeLayouts, writer: mut emission.Writer, value: values.Value, type: types.Type,
+) -> Result[places.TypedLocation, places.LoweringError]
+  uses Panic, RunForever
+{
+  if value is Stored(location, ..) { return Ok(places.TypedLocation(location: copy location, type: copy type)) }
+  let contents = places.laid_out(mut layouts.find(type))?
+  let location = values.reserve_storage(mut writer, contents)
+  places.accept(values.write_value(layouts.layouts(), mut writer, location, value, is_move: false))?
+  Ok(places.TypedLocation(own location, type: copy type))
+}
+
+fn ForeignCall.add(
+  mut self,
+  layouts: mut type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  passing: foreign.Passing,
+  type: types.Type,
+  value: values.Value,
+) -> Result[Unit, places.LoweringError]
+  uses Panic, RunForever
+{
+  let located = locate_argument(mut layouts, mut writer, value, type)?
+  let write = signature.Access.Write
+  let word = scalar.Scalar.Integer(scalar.Width.Bits64)
+  match passing {
+    Value(primitive) => {
+      let number = find_scalar(primitive)
+      mut self.pass_number(number, places.accept(located.location.load(mut writer, number))?)
+    }
+    Resource(resource) => {
+      let handle = find_resource_scalar(resource)
+      mut self.pass_number(handle, places.accept(located.location.load(mut writer, handle))?)
+    }
+    Reference(primitive) => {
+      let bytes = find_scalar(primitive).bytes(scalar.PointerWidth.Bits64)
+      let address = values.address_of(mut writer, located.location, bytes)
+      mut self.pass_pointer(convention.PointedMemory.Object(write), own address, is_retained: false)
+    }
+    Callback(..) => {
+      let (code, environment) = places.read_function(mut writer, located.location)?
+      mut self.pass_pointer(convention.PointedMemory.Untouched, own code, is_retained: true)
+      mut self.pass_pointer(convention.PointedMemory.Reachable(write), own environment, is_retained: true)
+    }
+    Elements(primitive, is_writable) => {
+      let element = places.laid_out(mut layouts.find(types.Type.Primitive(primitive)))?
+      let stored = places.open_storage(mut layouts, located)?
+      let sequence = places.accept(expansion.open_buffer(layouts.layouts(), stored, element))?.sequence
+      let start = places.accept(sequence.start(mut writer))?
+      if is_writable {
+        let header = layout.header_of(scalar.PointerWidth.Bits64)
+        let length = places.accept(stored.location.field(header.length))?
+        let address = values.address_of(mut writer, length, bytes: 8)
+        let capacity = places.accept(sequence.capacity(mut writer))?
+        mut self.pass_pointer(convention.PointedMemory.Elements(write), own start, is_retained: false)
+        mut self.pass_pointer(convention.PointedMemory.Object(write), own address, is_retained: false)
+        mut self.pass_number(word, values.hold_number(capacity))
+      } else {
+        let length = places.accept(sequence.length(mut writer))?
+        mut self.pass_pointer(convention.PointedMemory.Elements(signature.Access.Read), own start, is_retained: false)
+        mut self.pass_number(word, values.hold_number(length))
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn construct_owned(
+  layouts: mut type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  resource: types.ForeignResource,
+  option: types.Type,
+  handle: values.Value,
+) -> Result[values.Value, places.LoweringError]
+  uses Panic, RunForever
+{
+  let Scalar(held, ..) = handle else { Panic.crash("a foreign function returns no handle") }
+  let contents = places.laid_out(mut layouts.find(option))?
+  let target = values.reserve_storage(mut writer, contents)
+  let type = find_resource_scalar(resource)
+  let Integer(width) = type else { Panic.crash("a foreign handle is no integer") }
+  let absent = numbers.make_constant(mut writer, type, bits: 0)
+  let is_absent = numbers.compare_integers(
+    mut writer, meaning.IntegerComparison.Equal, width, left: held.value(), right: absent,
+  )
+  let arms = mut writer.branch(is_absent)
+  mut writer.resume(arms.yes)
+  let none = well_known.Variant.OptionNone.index()
+  places.accept(values.write_variant(layouts.layouts(), mut writer, target, contents, none, components: []))?
+  let without = writer.leave([])
+  mut writer.resume(arms.no)
+  let some = well_known.Variant.OptionSome.index()
+  let owned = values.Component(value: copy handle, is_moved: true)
+  places.accept(values.write_variant(layouts.layouts(), mut writer, target, contents, some, [own owned]))?
+  let _ = mut writer.join([own without, writer.leave([])], types: [])
+  Ok(values.Value.Stored(location: own target, layout: contents))
+}
+
+fn describe_foreign(parameters: own List[convention.Parameter], output: foreign.Returning) -> convention.Interface
+  uses Panic
+{
+  let produced = match output {
+    Nothing => convention.return_nothing()
+    Returned(primitive) => convention.return_number(find_scalar(primitive))
+    Owned(resource) => convention.return_number(find_resource_scalar(resource))
+  }
+  if !convention.parameters_are_known(parameters, produced) { Panic.crash("a foreign result names no parameter") }
+  convention.Interface(
+    convention: signature.Convention.Foreign, own parameters, own produced, external: convention.ExternalAccess.Write,
+  )
+}
+
+public fn lower_foreign(
+  layouts: mut type_layouts.TypeLayouts,
+  function: core.Definition.Function,
+  binding: core.ForeignBinding,
+) -> Result[adapters.LoweredWrapper, places.LoweringError]
+  uses Panic, RunForever
+{
+  let instance = specialization.root(function.header.id)
+  let signature = callable.of_instance(layouts.definitions(), instance)
+  let called = places.laid_out(interfaces.describe(mut layouts, interfaces.Entry.Direct, signature))?
+  var opened = adapters.open(layouts, structural_plans.instance_symbol(instance), called)?
+  let origin = copy opened.origin
+  let described = c_adapters.describe_function(layouts.definitions(), function, binding)
+  var call = ForeignCall(parameters: [], arguments: [])
+  for index, passing in described.parameters.enumerate() {
+    let type = signature.parameters[index].type
+    mut call.add(mut layouts, mut opened.output.writer, passing, type, opened.parameters[index])?
+  }
+  let (parameters, arguments) = own call
+  if binding.form is Blocking { call_hook(layouts, mut opened.output.writer, routines.Routine.BeginBlocking, origin)? }
+  let target = values.CallTarget.Defined(symbol.c_symbol(c_adapters.make_symbol(described)))
+  let returned = places.accept(values.call_described(
+    layouts.layouts(), mut opened.output.writer, own target, describe_foreign(own parameters, described.output),
+    own arguments, origin,
+  ))?
+  if binding.form is Blocking { call_hook(layouts, mut opened.output.writer, routines.Routine.EndBlocking, origin)? }
+  let produced = if described.output is Owned(resource) {
+    construct_owned(mut layouts, mut opened.output.writer, resource, signature.output, returned)?
+  } else {
+    own returned
+  }
+  (own opened).finish(layouts, called, produced)
+}
+
+fn call_hook(
+  layouts: type_layouts.TypeLayouts, writer: mut emission.Writer, routine: routines.Routine, origin: ssa.Origin,
+) -> Result[Unit, places.LoweringError] {
+  let _ = places.accept(expansion.call_routine(layouts.layouts(), mut writer, routine, [], origin))?
+  Ok(Unit)
+}
+
+internal fn call_release(
+  layouts: type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  released: types.AppliedType,
+  resource: types.ForeignResource,
+  subject: values.Location,
+  origin: ssa.Origin,
+) -> Result[Unit, places.LoweringError]
+  uses Panic
+{
+  let header = layouts.definitions().types[released.definition].header
+  let described = c_adapters.describe_release(header.id, header.module, resource)
+  var call = ForeignCall(parameters: [], arguments: [])
+  let handle = find_resource_scalar(resource)
+  mut call.pass_number(handle, places.accept(subject.load(mut writer, handle))?)
+  let (parameters, arguments) = own call
+  let target = values.CallTarget.Defined(symbol.c_symbol(c_adapters.make_symbol(described)))
+  let _ = places.accept(values.call_described(
+    layouts.layouts(), mut writer, own target, describe_foreign(own parameters, described.output), own arguments, origin,
+  ))?
+  Ok(Unit)
+}
