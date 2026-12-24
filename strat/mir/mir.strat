@@ -1,6 +1,7 @@
 use core
 use core.identity
 use core.types
+use mir.constructors
 use mir.moves
 use mir.elaboration
 use type_properties
@@ -191,6 +192,19 @@ fn visit_loop_head(head: LoopHead, visit: (fn(Place, Option[view types.Type]) us
   }
 }
 
+fn visit_tested_constants(
+  choice: Choice[Operand, constructors.TestedValue],
+  visit: (fn(Place, Option[view types.Type]) uses generic Granted modifies captures),
+)
+  uses generic Granted
+{
+  for value in choice.cases.keys() {
+    for constant in constructors.list_constants(value) {
+      visit_untyped_place(Place(root: Root.Constant(constant), projections: []), visit)
+    }
+  }
+}
+
 fn visit_terminator(terminator: Terminator, visit: (fn(Place, Option[view types.Type]) uses generic Granted modifies captures))
   uses generic Granted
 {
@@ -198,7 +212,10 @@ fn visit_terminator(terminator: Terminator, visit: (fn(Place, Option[view types.
     Branch(condition: operand, ..) | Return(Some(operand)) => visit_operand(operand, visit)
     Cancel(returned: Some(cancel_return), ..) => visit_operand(cancel_return.value, visit)
     Switch(choice) => visit_untyped_place(choice.subject, visit)
-    SwitchInteger(choice) => visit_operand(choice.subject, visit)
+    SwitchValue(choice) => {
+      visit_operand(choice.subject, visit)
+      visit_tested_constants(choice, visit)
+    }
     For(head) => visit_loop_head(head, visit)
     Goto(_) | While(..)
     | Fork(..)
@@ -423,7 +440,7 @@ public type Terminator =
   | Goto(target: UInt64)
   | Branch(condition: Operand, yes: UInt64, no: UInt64)
   | Switch(choice: Choice[Place, types.VariantIndex])
-  | SwitchInteger(choice: Choice[Operand, math.BigInteger])
+  | SwitchValue(choice: Choice[Operand, constructors.TestedValue])
   | For(head: LoopHead)
   | Fork(
     fork: UInt64,
@@ -621,7 +638,7 @@ public fn GraphBody.region_tree(self) -> RegionTree {
         }
       }
       Fork(branches, ..) => mut children.get_or_insert(block.region, default: []).append_items(branches)
-      Goto(_) | Branch(..) | Switch(_) | SwitchInteger(_) | BranchEnd(_) | IterationEnd(_) | Return(_) | Cancel(..)
+      Goto(_) | Branch(..) | Switch(_) | SwitchValue(_) | BranchEnd(_) | IterationEnd(_) | Return(_) | Cancel(..)
       | Unreachable | Todo(_) => {}
     }
   }
@@ -679,7 +696,7 @@ public fn Terminator.visit_direct_successors(self, visit: (fn(UInt64) uses gener
       visit(no)
     }
     Switch(choice) => choice.visit_targets(visit)
-    SwitchInteger(choice) => choice.visit_targets(visit)
+    SwitchValue(choice) => choice.visit_targets(visit)
     For(head) => head.visit_successors(visit)
     Fork(branches, join, resumption, ..) => {
       for branch in branches {
@@ -911,7 +928,7 @@ fn renumber_terminator(renumbered: List[Option[UInt64]], terminator: mut Termina
       no = read_renumbered_target(renumbered, block: no)
     }
     Switch(choice) => mut choice.renumber(renumbered)
-    SwitchInteger(choice) => mut choice.renumber(renumbered)
+    SwitchValue(choice) => mut choice.renumber(renumbered)
     For(head) => {
       head.body.entry = read_renumbered_target(renumbered, block: head.body.entry)
       head.after = read_renumbered_target(renumbered, block: head.after)
@@ -991,7 +1008,7 @@ fn note_terminator_changes(
     | While(..)
     | Branch(..)
     | Switch(_)
-    | SwitchInteger(_)
+    | SwitchValue(_)
     | Fork(..)
     | BranchEnd(_)
     | IterationEnd(_)
@@ -1735,26 +1752,55 @@ fn BasicBlock.find_constant_read(self, constants: Set[identity.DefinitionId]) ->
     if read is Some(constant) { return Some(ConstantRead(step, constant, origin: statement.origin)) }
   }
   visit_terminator(self.terminator, fn(place, _) modifies read {
-    if place.root is Constant(constant) && constants.contains(constant) { read = Some(constant) }
+    if read is None && place.root is Constant(constant) && constants.contains(constant) { read = Some(constant) }
   })
   Some(ConstantRead(step: self.statements.length(), constant: read?, origin: self.terminator_origin))
+}
+
+fn BasicBlock.list_finished_cases(self, constants: Set[identity.DefinitionId]) -> Map[constructors.TestedValue, UInt64] {
+  var finished: Map[constructors.TestedValue, UInt64] = [:]
+  let SwitchValue(choice) = self.terminator else { return own finished }
+  if choice.subject is Use(place, ..) | Borrow(place, ..) && place.root is Constant(constant) && constants.contains(constant) {
+    return own finished
+  }
+  for tested, target in choice.cases {
+    if constructors.list_constants(tested).any(fn(constant) { constants.contains(constant) }) { break }
+    mut finished.insert(copy tested, target)
+  }
+  own finished
+}
+
+fn BasicBlock.stop_at_constants(
+  self, constants: Set[identity.DefinitionId], block_count: UInt64, stops: mut List[BasicBlock],
+) -> BasicBlock
+  uses Panic
+{
+  let Some(read) = self.find_constant_read(constants) else { return copy self }
+  let stop = BasicBlock(
+    region: self.region,
+    statements: copy self.statements[..read.step],
+    points: [],
+    terminator: Terminator.Todo(constant: Some(read.constant)),
+    terminator_origin: read.origin,
+  )
+  if read.step < self.statements.length() { return own stop }
+  let finished = self.list_finished_cases(constants)
+  let SwitchValue(choice) = self.terminator else { return own stop }
+  if finished.length() == 0 { return own stop }
+  let rest = block_count + stops.length()
+  mut stops.push((copy stop) with (statements: []))
+  own stop with (terminator: Terminator.SwitchValue(Choice(subject: copy choice.subject, cases: own finished, rest: Some(rest))))
 }
 
 fn GraphBody.stop_at_constants(self, constants: Set[identity.DefinitionId]) -> GraphBody
   uses Panic
 {
-  let blocks = self.blocks.map(fn(block) {
-    match block.find_constant_read(constants) {
-      Some(read) => Some(BasicBlock(
-        region: block.region,
-        statements: copy block.statements[..read.step],
-        points: [],
-        terminator: Terminator.Todo(constant: Some(read.constant)),
-        terminator_origin: read.origin,
-      ))
-      None => Some(copy block)
-    }
-  })
+  var stops: List[BasicBlock] = []
+  var blocks: List[Option[BasicBlock]] = List.with_capacity(self.blocks.length())
+  for block in self.blocks {
+    mut blocks.push(Some(block.stop_at_constants(constants, block_count: self.blocks.length(), mut stops)))
+  }
+  for stop in own stops { mut blocks.push(Some(own stop)) }
   GraphBody.from_fields(parameters: copy self.parameters, locals: copy self.locals, blocks: canonicalize(own blocks)).unwrap_or_else(
     fn(message) { Panic.crash("compiler bug in MIR: ${message}") },
   )
