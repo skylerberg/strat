@@ -2495,8 +2495,16 @@ it, and a false `ensures` in it can make a false proof anywhere in the project.
 A manifest names no directory, because a library's location differs between
 machines. For a library outside the C compiler's search path, name its
 directories in `STRAT_CFLAGS`. A program loads the shared library that `strat`
-finds there, so it holds the path of that directory. Foreign code cannot
-declare a thread-local variable.
+finds there, so it holds the path of that directory. On macOS the
+library names itself: its install name must be an absolute path or start with
+`@rpath/`, else the program does not start. Foreign code cannot declare a
+thread-local variable.
+
+On macOS each label of inline assembly starts a variable of its own, which the
+linker may place anywhere. A label that marks the end of embedded bytes needs
+the directive `.alt_entry` where the section continues after it. Without the
+directive, a loop to that label does not stop at the end of the bytes, and
+`strat` cannot detect the mistake. The number of the bytes needs no label.
 
 ```sh
 export STRAT_CFLAGS="-I/opt/homebrew/include -L/opt/homebrew/lib"
