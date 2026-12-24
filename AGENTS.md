@@ -275,7 +275,7 @@ another SDK is reused.
 ## The code database
 
 `strat` keeps the results of each workspace in a database of its own. A
-workspace is a project's root, checked by one version of the compiler with one
+workspace is a project's root, or a program that is one file, checked by one version of the compiler with one
 standard library. Its directory is under `workspaces/` in
 `~/Library/Application Support/strat/` on macOS, and in `strat/` under
 `$XDG_DATA_HOME`, else under `~/.local/share`, on Linux. `STRAT_DATABASE` names
