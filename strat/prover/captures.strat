@@ -1,0 +1,330 @@
+use core
+use core.identity
+use core.types
+use core.walk
+use prover.call_edges
+use prover.quantification
+use type_properties
+
+internal type Writer = Callee | Argument(position: UInt64)
+
+type Contents(writes: List[core.LocalId], holders: List[core.LocalId], borrowed: List[core.LocalId])
+
+internal type CaptureFlow(
+  written: List[core.LocalId],
+  writes: Map[core.LocalId, List[core.LocalId]],
+  holders: Map[core.LocalId, List[core.LocalId]],
+)
+
+internal fn CaptureFlow.empty() -> CaptureFlow {
+  CaptureFlow(written: [], writes: [:], holders: [:])
+}
+
+fn list_carriers(definitions: core.Program, value: types.Type) -> List[types.Carrier]
+  uses Panic
+{
+  type_properties.carriers(fn(id) { Some(definitions.types.get(id)?.facts) }, value)
+}
+
+internal fn holds_mutation(definitions: core.Program, value: types.Type) -> Bool
+  uses Panic
+{
+  type_properties.may_invoke_mut(list_carriers(definitions, value))
+}
+
+fn holds_mut(definitions: core.Program, value: types.Type) -> Bool
+  uses Panic
+{
+  type_properties.holds_mut(fn(id) { Some(definitions.types.get(id)?.facts) }, value)
+}
+
+internal fn receives_function(definitions: core.Program, target: identity.DefinitionId) -> Bool
+  uses Panic
+{
+  let Some(inputs) = quantification.lookup(definitions, target) else { return true }
+  inputs.parameters.any(fn(parameter) {
+    list_carriers(definitions, parameter.value_type).any(fn(carrier) { carrier is Function(..) })
+  })
+}
+
+fn Contents.empty() -> Contents { Contents(writes: [], holders: [], borrowed: []) }
+
+fn Contents.visit(mut self, definitions: core.Program, part: walk.Part)
+  uses Panic, RunForever
+{
+  match part {
+    Expression(expression) => {
+      if expression.kind is Lambda(captures, ..) {
+        for capture in captures {
+          if capture.access is Written { mut self.writes.push(capture.local) }
+          if holds_mutation(definitions, capture.type) { mut self.holders.push(capture.local) }
+        }
+        return
+      }
+      if expression.kind is BorrowMut(place) && place.root is Local(local, type: value_type, ..)
+        && holds_mutation(definitions, value_type)
+      {
+        mut self.borrowed.push(local)
+      }
+      walk.walk_expression_children(walk.Reach.Executed, fn(child) modifies self { mut self.visit(definitions, child) }, expression)
+    }
+    Statement(statement) =>
+      walk.walk_statement_children(walk.Reach.Executed, fn(child) modifies self { mut self.visit(definitions, child) }, statement)
+    Place(place) => {
+      if place.root is Local(local, type: value_type, ..) && holds_mutation(definitions, value_type) {
+        mut self.holders.push(local)
+        if holds_mut(definitions, value_type) { mut self.borrowed.push(local) }
+      }
+      walk.walk_place_children(walk.Reach.Executed, fn(child) modifies self { mut self.visit(definitions, child) }, place)
+    }
+    Pattern(_) | Callee(..) | Method(..) | LoopClause(_) => {}
+  }
+}
+
+fn list_contents(definitions: core.Program, operands: List[view core.Expression]) -> Contents
+  uses Panic, RunForever
+{
+  var contents = Contents.empty()
+  for operand in operands {
+    if holds_mutation(definitions, operand.type) {
+      mut contents.visit(definitions, walk.Part.Expression(operand))
+    }
+  }
+  own contents
+}
+
+fn list_call_operands(call: core.Call) -> List[view core.Expression]
+  views call
+{
+  var operands: List[view core.Expression] = []
+  if call.callee is Indirect(value) { mut operands.push(value) }
+  for argument in call.arguments { mut operands.push(argument) }
+  operands
+}
+
+fn list_written_captures(code: call_edges.Code) -> List[core.LocalId] {
+  var written: List[core.LocalId] = []
+  code.walk(walk.Reach.Executed, fn(part) modifies written {
+    if part is Expression(expression) && expression.kind is Lambda(captures, ..) {
+      for capture in captures {
+        if capture.access is Written { mut written.push(capture.local) }
+      }
+    }
+  })
+  mut written.sort_unique()
+  own written
+}
+
+internal fn collect_capture_flow(definitions: core.Program, code: call_edges.Code) -> CaptureFlow
+  uses Panic, RunForever
+{
+  var flow = CaptureFlow(written: list_written_captures(code), writes: [:], holders: [:])
+  if !flow.written.is_empty() {
+    code.walk(walk.Reach.Executed, fn(part) modifies flow { mut flow.record(definitions, part) })
+  }
+  own flow
+}
+
+fn CaptureFlow.add_holder(mut self, target: core.LocalId, source: core.LocalId) {
+  mut self.holders.get_or_insert(target, default: []).push(source)
+}
+
+fn CaptureFlow.store(mut self, target: core.LocalId, contents: Contents) {
+  mut self.writes.get_or_insert(target, default: []).append_items(contents.writes)
+  mut self.holders.get_or_insert(target, default: []).append_items(contents.holders)
+  for source in contents.borrowed { mut self.add_holder(source, target) }
+}
+
+fn CaptureFlow.store_any(mut self, target: core.LocalId) {
+  mut self.writes.get_or_insert(target, default: []).append_items(self.written)
+}
+
+fn CaptureFlow.bind(mut self, definitions: core.Program, pattern: core.Pattern, contents: Contents)
+  uses Panic
+{
+  match pattern.kind {
+    Bind(binding, mode, ..) | VariantBinding(binding, mode, ..) => if holds_mutation(definitions, pattern.type) {
+      mut self.store(binding.id, contents)
+      if mode is Mut {
+        for source in contents.holders { mut self.add_holder(source, binding.id) }
+      }
+    }
+    Variant(fields, ..) | Record(fields) => for field in fields { mut self.bind(definitions, field.pattern, contents) }
+    Tuple(elements) | Alternatives(patterns: elements) => for element in elements { mut self.bind(definitions, element, contents) }
+    Wildcard | Literal(_) | EqualTo(_) | Range(..) => {}
+  }
+}
+
+fn CaptureFlow.bind_any(mut self, definitions: core.Program, pattern: core.Pattern)
+  uses Panic
+{
+  mut self.bind(definitions, pattern, Contents(writes: copy self.written, holders: [], borrowed: []))
+}
+
+fn CaptureFlow.exchange(mut self, definitions: core.Program, operands: List[view core.Expression])
+  uses Panic, RunForever
+{
+  let contents = list_contents(definitions, operands)
+  for target in contents.borrowed { mut self.store(target, contents) }
+}
+
+fn CaptureFlow.record(mut self, definitions: core.Program, part: walk.Part)
+  uses Panic, RunForever
+{
+  match part {
+    Statement(statement) => match statement.kind {
+      Let(pattern, value, ..) => mut self.bind(definitions, pattern, list_contents(definitions, [value]))
+      Assign(target, value) => if target.place.root is Local(local, type: value_type, ..)
+        && holds_mutation(definitions, value_type)
+      {
+        mut self.store(local, list_contents(definitions, [value]))
+      }
+      IndexAssign(receiver, index, value, ..) => mut self.exchange(definitions, [receiver, index, value])
+      For(pattern, iteration: Elements(collection, mode, ..), ..) => {
+        var contents = Contents.empty()
+        mut contents.visit(definitions, walk.Part.Place(collection))
+        if mode is Mut { contents.borrowed = copy contents.holders }
+        mut self.bind(definitions, pattern, contents)
+      }
+      For(pattern, iteration: Cursor(next), ..) => mut self.bind(definitions, pattern, list_contents(definitions, [next]))
+      _ => {}
+    }
+    Expression(expression) => match expression.kind {
+      Matches(value, pattern) => mut self.bind(definitions, pattern, list_contents(definitions, [value]))
+      Match(scrutinees, arms) => for arm in arms {
+        for scrutinee, pattern in scrutinees.zip(arm.patterns) {
+          mut self.bind(definitions, pattern, list_contents(definitions, [scrutinee]))
+        }
+      }
+      Call(call) => mut self.exchange(definitions, list_call_operands(call))
+      Lambda(parameters, ..) => for parameter in parameters { mut self.bind_any(definitions, parameter.pattern) }
+      Provide(providers, ..) => for provider in providers {
+        let contents = list_contents(definitions, [provider.value])
+        for local in contents.borrowed { mut self.store_any(local) }
+        if provider.mode is Mut {
+          for local in contents.holders { mut self.store_any(local) }
+        }
+      }
+      _ => {}
+    }
+    _ => {}
+  }
+}
+
+fn CaptureFlow.close(self, contents: own Contents) -> List[core.LocalId]
+  uses RunForever
+{
+  var writes = own contents.writes
+  var pending = own contents.holders
+  var visited: Set[core.LocalId] = []
+  while mut pending.try_pop() is Some(holder) {
+    if !mut visited.insert_new(holder) { continue }
+    if self.writes.get(holder) is Some(written) { mut writes.append_items(written) }
+    if self.holders.get(holder) is Some(sources) { mut pending.append_items(sources) }
+  }
+  mut writes.sort_unique()
+  own writes
+}
+
+internal fn CaptureFlow.written_by(self, definitions: core.Program, operand: core.Expression) -> List[core.LocalId]
+  uses Panic, RunForever
+{
+  if self.written.is_empty() { return [] }
+  self.close(list_contents(definitions, [operand]))
+}
+
+internal fn CaptureFlow.argument_writers(
+  self, definitions: core.Program, target: identity.DefinitionId, arguments: List[view core.Expression],
+) -> Map[core.LocalId, List[Writer]]
+  uses Panic, RunForever
+{
+  var writers: Map[core.LocalId, List[Writer]] = [:]
+  if self.written.is_empty() || !receives_function(definitions, target) { return own writers }
+  self.add_argument_writers(definitions, arguments, mut writers)
+  own writers
+}
+
+fn CaptureFlow.add_argument_writers(
+  self, definitions: core.Program, arguments: List[view core.Expression], writers: mut Map[core.LocalId, List[Writer]],
+)
+  uses Panic, RunForever
+{
+  for position, argument in arguments.enumerate() {
+    for local in self.written_by(definitions, argument) {
+      mut writers.get_or_insert(local, default: []).push(Writer.Argument(position))
+    }
+  }
+}
+
+internal fn CaptureFlow.call_writers(self, definitions: core.Program, call: core.Call) -> Map[core.LocalId, List[Writer]]
+  uses Panic, RunForever
+{
+  let arguments = call.arguments.map(fn(argument) { argument })
+  match call.callee {
+    Direct(target, ..) => self.argument_writers(definitions, target, arguments)
+    Capability(operation, ..) => self.argument_writers(definitions, operation, arguments)
+    Indirect(value) => {
+      var writers: Map[core.LocalId, List[Writer]] = [:]
+      for local in self.written_by(definitions, value) { mut writers.insert(local, [Writer.Callee]) }
+      self.add_argument_writers(definitions, arguments, mut writers)
+      own writers
+    }
+  }
+}
+
+internal fn CaptureFlow.index_writers(
+  self, definitions: core.Program, method: core.SelectedMethod, receiver: Option[core.LocalId], key: types.Type,
+) -> Map[core.LocalId, List[Writer]]
+  uses Panic, RunForever
+{
+  var writers: Map[core.LocalId, List[Writer]] = [:]
+  if self.written.is_empty() || !receives_function(definitions, method.target) { return own writers }
+  let written = match receiver {
+    Some(local) if !holds_mutation(definitions, key) => self.close(Contents(writes: [], holders: [local], borrowed: []))
+    _ => copy self.written
+  }
+  for local in written { mut writers.insert(local, [Writer.Argument(0)]) }
+  own writers
+}
+
+internal fn CaptureFlow.written_by_part(self, definitions: core.Program, part: walk.Part) -> List[core.LocalId]
+  uses Panic, RunForever
+{
+  var written: List[core.LocalId] = []
+  if self.written.is_empty() { return own written }
+  match part {
+    Expression(expression) => match expression.kind {
+      Call(call) => for local in self.call_writers(definitions, call).keys() { mut written.push(local) }
+      Provide(providers, ..) => for provider in providers {
+        mut written.append(self.written_by(definitions, provider.value))
+      }
+      _ => {}
+    }
+    Statement((kind: IndexAssign(receiver, index, value, setter, ..), ..)) =>
+      for local in self.argument_writers(definitions, setter.target, [receiver, index, value]).keys() { mut written.push(local) }
+    Place(place) => for projection in place.projections {
+      let Index(index, access, ..) = projection.kind else { continue }
+      let methods: List[view core.SelectedMethod] = match access {
+        Builtin => []
+        Read(method) | Mut(method) => [method]
+        Update(read, write) => [read, write]
+      }
+      let receiver = if place.root is Local(local, ..) { Some(local) } else { None }
+      for method in methods {
+        for local in self.index_writers(definitions, method, receiver, index.type).keys() { mut written.push(local) }
+      }
+    }
+    _ => {}
+  }
+  own written
+}
+
+internal fn CaptureFlow.list_written(self, definitions: core.Program, code: call_edges.Code, reach: walk.Reach) -> List[core.LocalId]
+  uses Panic, RunForever
+{
+  var written: List[core.LocalId] = []
+  if self.written.is_empty() { return own written }
+  code.walk(reach, fn(part) modifies written { mut written.append(self.written_by_part(definitions, part)) })
+  mut written.sort_unique()
+  own written
+}
