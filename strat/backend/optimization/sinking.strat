@@ -9,6 +9,7 @@ use backend.ssa.dominance
 type LoadSinkCandidate(
   source_block: UInt64,
   step_index: UInt64,
+  output: ssa.ValueId,
   contents: ssa.ValueId,
   region: ssa.RegionId,
   access: addresses.Access,
@@ -72,6 +73,7 @@ fn compute_use_dominators(
           None => true
         }
     {
+      if step is Assume(..) { continue }
       for operand in step.operands()
         invariant use_dominators.length() == draft.values.length()
         invariant forall i in 0..use_dominators.length() =>
@@ -141,13 +143,75 @@ fn compute_use_dominators(
   use_dominators
 }
 
+type SunkSource =
+  | Unmoved
+  | Below(block: ssa.BlockId)
+  | OnSeparatePaths
+
+transparent proof fn SunkSource.is_below(self, block_count: UInt64) -> Bool {
+  self is Below(block) ==> block.index < block_count
+}
+
+fn SunkSource.join(self, other: SunkSource, dominators: dominance.Dominators) -> SunkSource
+  requires self.is_below(dominators.block_count()) && other.is_below(dominators.block_count())
+  ensures result.is_below(dominators.block_count())
+{
+  match self, other {
+    Unmoved, _ => other
+    _, Unmoved => self
+    Below(first), Below(second) => if dominators.dominates(first, second) {
+      other
+    } else if dominators.dominates(second, first) {
+      self
+    } else {
+      SunkSource.OnSeparatePaths
+    }
+    _, _ => SunkSource.OnSeparatePaths
+  }
+}
+
+fn SunkSource.reaches(self, dominators: dominance.Dominators, block: ssa.BlockId) -> Bool
+  requires block.index < dominators.block_count()
+{
+  match self {
+    Unmoved => true
+    Below(source) => dominators.dominates(source, block)
+    OnSeparatePaths => false
+  }
+}
+
+fn trace_sunk_sources(
+  values: List[ssa.Value], dominators: dominance.Dominators, targets: List[Option[ssa.BlockId]],
+) -> List[SunkSource]
+  requires targets.length() == values.length()
+  requires forall i in 0..targets.length() => targets[i] is Some(target) ==> target.index < dominators.block_count()
+{
+  var sources: List[SunkSource] = List.with_capacity(values.length())
+  for index, value in values.enumerate()
+    invariant forall i in 0..sources.length() => sources[i].is_below(dominators.block_count())
+  {
+    var source = match targets[index] {
+      Some(target) => SunkSource.Below(target)
+      None => SunkSource.Unmoved
+    }
+    if value is Computed(operation) {
+      for position in 0..operation.operand_count()
+        invariant source.is_below(dominators.block_count())
+      {
+        if sources.get(operation.operand(position).index) is Some(operand) { source = source.join(operand, dominators) }
+      }
+    }
+    mut sources.push(source)
+  }
+  own sources
+}
+
 internal fn sink_loads(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
   let draft = function.draft()
   let dominators = function.graph().dominators()
   let loops = function.graph().loops()
   let depths = function.graph().loop_depths()
   let use_dominators = compute_use_dominators(draft, dominators)
-  let refined = addresses.locate_refinements(draft)
   var candidates_by_target: List[List[LoadSinkCandidate]] = List.filled([], count: draft.blocks.length())
   var has_candidates = false
   for def_index, block in draft.blocks.enumerate()
@@ -185,9 +249,9 @@ internal fn sink_loads(function: own checker.Function) -> Result[checker.Functio
       let Some(load_type) = ssa.find_scalar_type(draft.values, output) else {
         continue
       }
-      let access = addresses.Access(address: addresses.locate(draft.values, refined, address), type: load_type)
+      let access = addresses.Access(address: addresses.locate(draft.values, address), type: load_type)
       mut candidates_by_target[target_block.index].push(
-        LoadSinkCandidate(source_block: def_index, step_index, contents, region, own access),
+        LoadSinkCandidate(source_block: def_index, step_index, output, contents, region, own access),
       )
       has_candidates = true
     }
@@ -195,13 +259,16 @@ internal fn sink_loads(function: own checker.Function) -> Result[checker.Functio
   if !has_candidates {
     return Ok(own function)
   }
-  let predecessors = memory_walks.collect_predecessors(draft, refined)
+  let predecessors = memory_walks.collect_predecessors(draft)
   var live_contents = block_states.BlockStates.create(draft.regions.length())
   var sunk_positions: Set[step_flags.StepPosition] = []
   var sunk_contents: Map[step_flags.StepPosition, ssa.ValueId] = [:]
+  var sunk_targets: List[Option[ssa.BlockId]] = List.filled(None, count: draft.values.length())
   var sunk_into: List[List[step_flags.StepPosition]] = List.filled([], count: draft.blocks.length())
   for block_index, block in draft.blocks.enumerate()
     invariant live_contents.block_count() == visited.length()
+    invariant sunk_targets.length() == draft.values.length()
+    invariant forall i in 0..sunk_targets.length() => sunk_targets[i] is Some(target) ==> target.index < draft.blocks.length()
     invariant sunk_into.length() == draft.blocks.length()
   {
     memory_walks.inherit_contents(mut live_contents, function.graph(), block: ssa.BlockId(block_index))
@@ -214,6 +281,8 @@ internal fn sink_loads(function: own checker.Function) -> Result[checker.Functio
     }
     for candidate in candidates_by_target[block_index]
       invariant live_contents.block_count() == block_index
+      invariant sunk_targets.length() == draft.values.length()
+      invariant forall i in 0..sunk_targets.length() => sunk_targets[i] is Some(target) ==> target.index < draft.blocks.length()
       invariant sunk_into.length() == draft.blocks.length()
     {
       if live_contents.get(candidate.region.index) is Some(current_contents)
@@ -227,6 +296,9 @@ internal fn sink_loads(function: own checker.Function) -> Result[checker.Functio
         let position = step_flags.StepPosition(block: candidate.source_block, index: candidate.step_index)
         mut sunk_positions.insert(position)
         mut sunk_contents.insert(position, current_contents)
+        if candidate.output.index < sunk_targets.length() {
+          sunk_targets[candidate.output.index] = Some(ssa.BlockId(block_index))
+        }
         mut sunk_into[block_index].push(position)
       }
     }
@@ -240,6 +312,7 @@ internal fn sink_loads(function: own checker.Function) -> Result[checker.Functio
   if sunk_positions.is_empty() {
     return Ok(own function)
   }
+  let sources = trace_sunk_sources(draft.values, dominators, sunk_targets)
   var blocks: List[ssa.Block] = []
   for block_index, block in draft.blocks.enumerate() {
     var steps: List[ssa.Step] = []
@@ -253,6 +326,11 @@ internal fn sink_loads(function: own checker.Function) -> Result[checker.Functio
       }
     }
     for step_index, step in block.steps.enumerate() {
+      if step is Assume(value, ..) && sources.get(value.index) is Some(source)
+        && !source.reaches(dominators, ssa.BlockId(block_index))
+      {
+        continue
+      }
       if !sunk_positions.contains(step_flags.StepPosition(block: block_index, index: step_index)) {
         mut steps.push(copy step)
       }
