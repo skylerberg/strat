@@ -493,6 +493,33 @@ fn check_claim(values: List[Value], value: ValueId, type: scalar.Scalar, claim: 
   if is_expected { Ok(Unit) } else { Err(Violation.WrongType(value)) }
 }
 
+fn is_declared_memory(header: Header, place: Place) -> Bool {
+  match place.root {
+    External | StaticData | Allocated(_) => true
+    ParameterMemory(parameter) => parameter < header.function.signature.parameters().length()
+    SlotMemory(slot) => slot.index < header.slots.length()
+    ResultMemory(result) => result < signature.result_count(header.function.signature.outcome())
+  }
+}
+
+fn check_pointees(
+  header: Header, pointees: Pointees, argument_count: UInt64, result_count: UInt64, user: BlockId,
+) -> Result[Unit, Violation] {
+  if !(pointees.arguments.is_empty() || pointees.arguments.length() == argument_count)
+    || !(pointees.results.is_empty() || pointees.results.length() == result_count)
+  {
+    return Err(Violation.WrongArity(user))
+  }
+  let is_declared = pointees.arguments.all(fn(referents) {
+    referents.all(fn(referent) {
+      match referent {
+        Start(place) | Inside(place) => is_declared_memory(header, place)
+      }
+    })
+  }) && pointees.results.all(fn(places) { places.all(fn(place) { is_declared_memory(header, place) }) })
+  if is_declared { Ok(Unit) } else { Err(Violation.UnknownDeclaration(user)) }
+}
+
 fn check_step(header: Header, values: List[Value], contents: mut Contents, step: Step) -> Result[Unit, Violation]
   requires step_is_declared(header, step)
   ensures contents.current.length() == old(contents.current.length()) && identical(contents.start, old(contents.start))
@@ -558,7 +585,7 @@ fn check_step(header: Header, values: List[Value], contents: mut Contents, step:
       require_type(values, desired, meaning.word)?
       mut contents.replace(values, write)?
     }
-    Call(callee, arguments, results, effects, ..) => {
+    Call(callee, arguments, results, pointees, effects, ..) => {
       if callee is Address(address, ..) {
         require_type(values, address, pointer)?
       }
@@ -570,6 +597,7 @@ fn check_step(header: Header, values: List[Value], contents: mut Contents, step:
       }
       require_types(values, arguments, called.parameters())?
       require_types(values, results, called.results())?
+      check_pointees(header, pointees, arguments.length(), results.length(), contents.user)?
       mut contents.perform(values, effects)?
     }
   }
@@ -676,7 +704,7 @@ fn check_terminator(
       require_types(draft.values, values, types)?
       check_outgoing_contents(draft, initial, contents, survivors.returned, listed, returns: true)?
     }
-    TailCall(callee, arguments, contents: listed) => {
+    TailCall(callee, arguments, pointees, contents: listed) => {
       if callee is Address(address, ..) {
         require_type(draft.values, address, scalar.Scalar.Pointer)?
       }
@@ -688,6 +716,8 @@ fn check_terminator(
         return Err(Violation.WrongArity(block: contents.user))
       }
       require_types(draft.values, arguments, called.parameters())?
+      let result_count = signature.result_count(called.outcome())
+      check_pointees(draft.header, pointees, arguments.length(), result_count, contents.user)?
       check_outgoing_contents(draft, initial, contents, survivors.returned, listed, returns: true)?
     }
     Unreachable(contents: listed) =>
@@ -2032,6 +2062,16 @@ public type Claim =
 
 public type Write(input: ValueId, output: ValueId)
 
+public type Referent =
+  | Start(place: Place)
+  | Inside(place: Place)
+
+public type Pointees(arguments: List[List[Referent]], results: List[List[Place]])
+
+public fn no_pointees() -> Pointees {
+  Pointees(arguments: [], results: [])
+}
+
 public type MemoryEffects(reads: List[ValueId], writes: List[Write], consumes: List[ValueId], creates: List[ValueId])
 
 public type Callee =
@@ -2063,6 +2103,7 @@ public type Step =
     callee: Callee,
     arguments: List[ValueId],
     results: List[ValueId],
+    pointees: Pointees,
     effects: MemoryEffects,
     site: Option[SiteId],
   )
@@ -2076,7 +2117,7 @@ public type Terminator =
   | Branch(condition: ValueId, yes: Edge, no: Edge)
   | Switch(value: ValueId, cases: List[SwitchCase], otherwise: Edge)
   | Return(values: List[ValueId], contents: List[ValueId])
-  | indirect TailCall(callee: Callee, arguments: List[ValueId], contents: List[ValueId])
+  | indirect TailCall(callee: Callee, arguments: List[ValueId], pointees: Pointees, contents: List[ValueId])
   | Unreachable(contents: List[ValueId])
 
 public type Block(parameters: List[ValueId], steps: List[Step], terminator: Terminator)
@@ -2297,6 +2338,41 @@ public fn Shell.close(own self, code: own Code) -> Result[Function, Violation] {
   )
   let facts = examine(draft)?
   Ok(Function(own draft, own facts))
+}
+
+fn Header.find_called_function(self, values: List[Value], callee: Callee) -> Option[signature.Function] {
+  let Address(address, signature: described) = callee else { return None }
+  let Some(Computed(SymbolAddress(referent, offset: 0))) = values.get(address.index) else { return None }
+  if referent.index >= self.referents.length() || described.index >= self.signatures.length() { return None }
+  let called = copy self.signatures.at(described.index)
+  Some(match self.referents.at(referent.index) {
+    Defined(symbol) => signature.Function.Defined(symbol: copy symbol, signature: own called)
+    Imported(symbol) => signature.Function.Imported(symbol: copy symbol, signature: own called)
+  })
+}
+
+public fn Draft.calls_known_address(self) -> Bool {
+  self.blocks.any(fn(block) {
+    block.steps.any(fn(step) {
+      step is Call(callee, ..) && self.header.find_called_function(self.values, callee) is Some(_)
+    }) || (block.terminator is TailCall(callee, ..) && self.header.find_called_function(self.values, callee) is Some(_))
+  })
+}
+
+fn Header.call_directly(mut self, values: List[Value], callee: mut Callee) {
+  if self.find_called_function(values, callee) is Some(function) { callee = mut self.declare(copy function) }
+}
+
+public fn Shell.call_known_functions(mut self, code: own Code) -> Code {
+  let (values, blocks) = own code
+  var direct = own blocks
+  for block in mut direct {
+    for step in mut block.steps {
+      if mut step is Call(callee, ..) { mut self.header.call_directly(values, mut callee) }
+    }
+    if mut block.terminator is TailCall(callee, ..) { mut self.header.call_directly(values, mut callee) }
+  }
+  Code(own values, blocks: own direct)
 }
 
 public fn Function.rewrite(own self, code: own Code) -> Result[Function, Violation] {
@@ -5467,7 +5543,8 @@ fn remap_terminator(
       Terminator.Switch(value, cases: own remapped_cases, otherwise: remap_edge(own otherwise, remap))
     }
     Return(values, contents) => Terminator.Return(own values, own contents)
-    TailCall(callee, arguments, contents) => Terminator.TailCall(callee, own arguments, own contents)
+    TailCall(callee, arguments, pointees, contents) =>
+      Terminator.TailCall(callee, own arguments, own pointees, own contents)
     Unreachable(contents) => Terminator.Unreachable(own contents)
   }
 }
@@ -7376,7 +7453,7 @@ public fn print_step(values: List[Value], step: Step) -> String {
       "${print_definition(values, output)} = ${print_atomic_operator(operator)} ${print_value(address)}, ${print_value(value)} [${print_write(contents)}]"
     AtomicCompareExchange(output, address, expected, desired, contents) =>
       "${print_definition(values, output)} = atomic_compare_exchange ${print_values([address, expected, desired])} [${print_write(contents)}]"
-    Call(callee, arguments, results, effects, site) => {
+    Call(callee, arguments, results, effects, site, ..) => {
       let defined = if results.is_empty() { "" } else { "${print_definitions(values, results)} = " }
       "${defined}call ${print_callee(callee)} (${print_values(arguments)})${print_effects(effects)}${print_site(site)}"
     }
@@ -7404,7 +7481,7 @@ fn print_terminator(terminator: Terminator) -> String {
       "switch ${print_value(value)} {${separate(listed)}} else ${print_edge(otherwise)}"
     }
     Return(values, contents) => "return (${print_values(values)})${print_outgoing(contents)}"
-    TailCall(callee, arguments, contents) =>
+    TailCall(callee, arguments, contents, ..) =>
       "tail_call ${print_callee(callee)} (${print_values(arguments)})${print_outgoing(contents)}"
     Unreachable(contents) => "unreachable${print_outgoing(contents)}"
   }
@@ -7841,7 +7918,7 @@ public fn terminator_refers_below(terminator: Terminator, count: UInt64) -> Bool
       && edge_refers_below(otherwise, count)
       && (forall i in 0..cases.length() => edge_refers_below(cases[i].edge, count))
     Return(values, contents) => all_below(values, count) && all_below(contents, count)
-    TailCall(callee, arguments, contents) =>
+    TailCall(callee, arguments, contents, ..) =>
       (callee is Address(address, ..) ==> address.index < count)
         && all_below(arguments, count)
         && all_below(contents, count)
@@ -8130,7 +8207,7 @@ public fn rename_terminator(terminator: own Terminator, rename: fn(ValueId) -> V
       rename_all(mut values, rename)
       rename_all(mut contents, rename)
     }
-    TailCall(callee, arguments, contents) => {
+    TailCall(callee, arguments, contents, ..) => {
       callee = rename_callee(callee, rename)
       rename_all(mut arguments, rename)
       rename_all(mut contents, rename)
@@ -8384,9 +8461,10 @@ fn Renumbering.terminator(self, terminator: Terminator, proof header: Header, pr
       Terminator.Switch(value: self.value(value), cases: own renumbered, otherwise: self.edge(otherwise))
     }
     Return(values, contents) => Terminator.Return(values: self.values(values), contents: self.values(contents))
-    TailCall(callee, arguments, contents) => Terminator.TailCall(
+    TailCall(callee, arguments, pointees, contents) => Terminator.TailCall(
       callee: self.callee(callee),
       arguments: self.values(arguments),
+      pointees: copy pointees,
       contents: self.values(contents),
     )
     Unreachable(contents) => Terminator.Unreachable(self.values(contents))
@@ -8438,10 +8516,11 @@ fn Renumbering.step(self, step: EffectStep, header: Header) -> EffectStep
       desired: self.value(desired),
       contents: self.write(contents),
     )
-    Call(callee, arguments, results, effects, site) => Step.Call(
+    Call(callee, arguments, results, pointees, effects, site) => Step.Call(
       callee: self.callee(callee),
       arguments: self.values(arguments),
       results: self.values(results),
+      pointees: copy pointees,
       effects: self.effects(effects),
       site,
     )
@@ -8993,6 +9072,34 @@ fn check_call_access_covered(
   Ok(Unit)
 }
 
+fn names_region_of_slot(draft: Draft, region_slots: List[SlotSet], place: Place, slot: SlotId) -> Bool {
+  if place.root == RegionRoot.SlotMemory(slot) { return true }
+  let reached = Place(root: place.root, path: copy place.path, extent: signature.Extent.Reachable)
+  for index, region in draft.regions.enumerate() {
+    if region_slots.get(index) is Some(slots)
+      && slots.contains(slot)
+      && region.places.any(fn(member) { overlaps(member, reached) })
+    {
+      return true
+    }
+  }
+  false
+}
+
+fn check_referents_cover_slots(
+  draft: Draft, region_slots: List[SlotSet], slots: List[SlotId], referents: List[Referent], user: BlockId,
+) -> Result[Unit, Violation] {
+  for slot in slots {
+    let is_covered = referents.any(fn(referent) {
+      match referent {
+        Start(place) | Inside(place) => names_region_of_slot(draft, region_slots, place, slot)
+      }
+    })
+    if !is_covered { return Err(Violation.SlotOutsideRegion(slot, user)) }
+  }
+  Ok(Unit)
+}
+
 fn check_step_slot_accesses(
   draft: Draft,
   region_slots: List[SlotSet],
@@ -9016,7 +9123,7 @@ fn check_step_slot_accesses(
       check_single_access_covered(draft, region_slots, slot_addresses, address: target, content: contents.input, user)?
       check_single_access_covered(draft, region_slots, slot_addresses, address: source, content: source_contents, user)?
     }
-    Call(callee, arguments, effects, ..) => {
+    Call(callee, arguments, pointees, effects, ..) => {
       var has_slot_argument = false
       for index in 0..arguments.length() {
         if value_reaches_slot_in_table(slot_addresses, arguments[index]) {
@@ -9030,6 +9137,9 @@ fn check_step_slot_accesses(
           let argument = arguments[index]
           if value_reaches_slot_in_table(slot_addresses, argument) && has_effect_within_parameter(described, index) {
             check_call_access_covered(draft, region_slots, slot_addresses, address: argument, effects, user)?
+            if pointees.arguments.get(index) is Some(referents) && slot_addresses.get(argument.index) is Some(slots) {
+              check_referents_cover_slots(draft, region_slots, slots, referents, user)?
+            }
           }
         }
       }
@@ -9351,7 +9461,7 @@ public transparent proof fn terminator_is_typed(
     Branch(condition, ..) => has_type(values, condition, meaning.truth)
     Switch(value, ..) => find_scalar_type(values, value) is Some(Integer(_))
     Return(values: returned, contents) => have_types(values, returned, results) && are_contents(values, contents)
-    TailCall(callee, arguments, contents) => (callee is Address(address, ..) ==>
+    TailCall(callee, arguments, contents, ..) => (callee is Address(address, ..) ==>
       has_type(values, address, scalar.Scalar.Pointer))
       && header.knows(callee)
       && is_tail_callable(header.function.signature, header.signature(callee))
