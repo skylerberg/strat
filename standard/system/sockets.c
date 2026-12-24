@@ -183,9 +183,9 @@ void free_addresses(address_list *addresses) {
   free(addresses);
 }
 
-address_list *resolve_host(strat_uint8_list name, int32_t *failure) {
+address_list *resolve_host(const char *name, int32_t *failure) {
   struct addrinfo hints = { .ai_socktype = SOCK_STREAM }, *first = NULL;
-  int error = getaddrinfo((const char *)name.data, NULL, &hints, &first);
+  int error = getaddrinfo(name, NULL, &hints, &first);
   bool is_unknown = error == EAI_NONAME;
 #ifdef EAI_NODATA
   is_unknown = is_unknown || error == EAI_NODATA;

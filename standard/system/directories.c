@@ -6,8 +6,8 @@
 
 #include "directories.strat.h"
 
-DIR *open_directory(strat_uint8_list path, int32_t *error) {
-  DIR *stream = opendir((const char *)path.data);
+DIR *open_directory(const char *path, int32_t *error) {
+  DIR *stream = opendir(path);
   *error = stream == NULL ? errno : 0;
   return stream;
 }
