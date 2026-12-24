@@ -1,6 +1,10 @@
 use backend.program
 use compilation.foreign_pass
+use core
+use core.identity
+use core.types
 use database
+use foreign.c_compiler
 use packages.manifest
 use packages.project
 use pipeline.codegen_database
@@ -284,6 +288,68 @@ fn require_record(records: Map[String, test_runs.TestRecord], name: String) -> t
   }
 }
 
+type PreparedMain(prepared: preparation.Prepared, main: identity.DefinitionId, compiler: c_compiler.Compiler)
+
+fn prepare_main(
+  store: mut database.Store, workspace: files.Path, source: String, build_profile: profile.Profile,
+) -> PreparedMain
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let packages = [make_runtime_standard_package(), frontend.make_source_package("app", text: source)]
+  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
+  let main = copy checked.entries.mains.first().expect("no app.main definition")
+  let compiler = codegen_database.find_test_compiler(workspace)
+  let foreign_units = codegen_database.compile_foreign_units(
+    mut store, mut checked, codegen_database.project_root, packages, compiler,
+  )
+  match preparation.prepare(
+    mut store, codegen_database.take_sources(own checked), compiler, build_profile, entries: [main],
+    includes_tests: false, compiled_foreign: foreign_units, remaining_foreign: foreign_pass.Declarations.empty(),
+    report_progress: fn(_) {},
+  ) {
+    Ok(prepared) => PreparedMain(own prepared, main, own compiler)
+    Err(failure) => Panic.crash(codegen_database.describe_failure(failure))
+  }
+}
+
+fn find_unloaded_type(definitions: core.Program) -> identity.DefinitionId.Type
+  uses Panic
+{
+  for id in definitions.types.keys() { if definitions.show(id) == "app.Unloaded" { return id } }
+  Panic.crash("the program declares no type Unloaded")
+}
+
+fn find_uncalled_foreign(program: preparation.CheckedProgram) -> identity.DefinitionId.Function
+  uses Panic
+{
+  var called: Set[identity.DefinitionId] = []
+  for instance in program.instances { mut called.insert(instance.definition) }
+  for id, function in program.definitions.functions { if function.kind is Foreign(_) && !called.contains(id) { return id } }
+  Panic.crash("the program calls each foreign function")
+}
+
+test "a foreign function that no code calls may have a result type that is not loaded" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    type Unloaded(value: Int64)
+
+    fn main() {}
+    """
+  let workspace = codegen_database.create_test_workspace("unloaded-foreign-type")
+  var store = database.Store.open_memory().expect("a store in memory")
+  let build_profile = profile.Profile.Development
+  let (prepared: complete, main, compiler) = own prepare_main(mut store, workspace, source, build_profile)
+  var prepared = own complete
+  let unloaded = find_unloaded_type(prepared.program.definitions)
+  let uncalled = find_uncalled_foreign(prepared.program)
+  prepared.program.definitions.functions[uncalled].result =
+    types.Type.Named(types.AppliedType(definition: unloaded, arguments: []))
+  let _ = mut prepared.program.definitions.types.take(unloaded)
+  let output = program_build.Output(path: workspace.join("program"), entries: program.Entries.Program(main), build_profile)
+  let built = program_build.build_executable(mut store, own prepared, compiler, output, report_progress: fn(_) {})
+  let _ = files.remove_all(workspace)
+  assert built is Ok(_)
+}
+
 fn run_runtime_main_each(
   tag: String,
   source: String,
@@ -294,21 +360,7 @@ fn run_runtime_main_each(
 {
   let workspace = codegen_database.create_test_workspace(tag)
   var store = database.Store.open_memory().expect("a store in memory")
-  let packages = [make_runtime_standard_package(), frontend.make_source_package("app", text: source)]
-  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
-  let main = copy checked.entries.mains.first().expect("no app.main definition")
-  let compiler = codegen_database.find_test_compiler(workspace)
-  let foreign_units = codegen_database.compile_foreign_units(
-    mut store, mut checked, codegen_database.project_root, packages, compiler,
-  )
-  let prepared = match preparation.prepare(
-    mut store, codegen_database.take_sources(own checked), compiler, build_profile, entries: [main],
-    includes_tests: false, compiled_foreign: foreign_units, remaining_foreign: foreign_pass.Declarations.empty(),
-    report_progress: fn(_) {},
-  ) {
-    Ok(ready) => own ready
-    Err(failure) => Panic.crash(codegen_database.describe_failure(failure))
-  }
+  let (prepared, main, compiler) = own prepare_main(mut store, workspace, source, build_profile)
   let program_path = workspace.join("program")
   let output = program_build.Output(
     path: copy program_path, entries: program.Entries.Program(main), build_profile,
@@ -533,7 +585,7 @@ test "a program with a todo constant reaches the todo only when it uses the cons
   )
 }
 
-test "unbounded recursion in main panics with stack overflow" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+test "unbounded recursion in main reports the recursive call" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
   let source = $$"""
     fn descend(depth: UInt64) -> UInt64
       uses Panic, RunForever
@@ -550,10 +602,10 @@ test "unbounded recursion in main panics with stack overflow" uses Environment, 
     }
     """
   let run = run_runtime_main("stack-overflow-main", source, arguments: [])
-  expect_runtime_panic(run, snippets: ["panic: stack overflow"])
+  expect_runtime_panic(run, snippets: ["panic: stack overflow\n  at app/app.strat:4:15\n  called at app/app.strat:4:15"])
 }
 
-test "unbounded recursion in test panics with stack overflow" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+test "unbounded recursion in a test reports the recursive call" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
   let source = """
     fn descend(depth: UInt64) -> UInt64
       uses Panic, RunForever
@@ -569,7 +621,7 @@ test "unbounded recursion in test panics with stack overflow" uses Environment, 
   let records = run_runtime_tests("stack-overflow-test", source)
   let record = require_record(records, "descend")
   assert record.outcome == test_runs.TestOutcome.Panicked
-  assert record.message is Some(message) && message.contains("stack overflow")
+  assert record.message is Some(message) && message.contains("stack overflow\n  at app/app.strat:4:15")
 }
 
 test "panic backtrace prints every call site leading to panic" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
@@ -687,6 +739,98 @@ test "panic backtrace continues through indirect function-value call" uses Envir
   )
 }
 
+test "a release backtrace lists inlined functions that end in a call" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    fn read_deep(values: List[UInt64], depth: UInt64) -> UInt64
+      uses Panic, RunForever
+    {
+      if depth == 0 { return values[values.length()] }
+      read_deep(values, depth - 1) / 2 + values[0]
+    }
+
+    fn relay(values: List[UInt64], depth: UInt64) -> UInt64
+      uses Panic, RunForever
+    {
+      read_deep(values, depth)
+    }
+
+    fn relay_twice(values: List[UInt64], depth: UInt64) -> UInt64
+      uses Panic, RunForever
+    {
+      relay(values, depth)
+    }
+
+    fn main(arguments: List[String]) -> ExitCode
+      uses Panic, RunForever
+    {
+      if relay_twice([1, 2], arguments.length()) / 3 == 0 { ExitCode.success } else { ExitCode.failure }
+    }
+    """
+  let runs = run_runtime_main_each(
+    "relayed-backtrace", source, build_profile: profile.Profile.Release, argument_lists: [[]],
+  )
+  expect_runtime_panic(
+    runs[0],
+    snippets: [
+      "panic: index out of bounds",
+      "  at app/app.strat:4:26",
+      "  called at app/app.strat:11:3",
+      "  called at app/app.strat:17:3",
+      "  called at app/app.strat:23:6",
+    ],
+  )
+}
+
+test "a release backtrace lists the arm of an inlined match that calls the failing function" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    fn read_row(values: List[UInt64], index: UInt64) -> UInt64
+      uses Panic, RunForever
+    {
+      if index > 100 { return read_row(values, index - 1) / 2 }
+      values[index] + 1
+    }
+
+    fn read_column(values: List[UInt64], index: UInt64) -> UInt64
+      uses Panic, RunForever
+    {
+      if index > 100 { return read_column(values, index - 1) / 3 }
+      values[index] + 2
+    }
+
+    fn choose(kind: UInt64, values: List[UInt64], index: UInt64) -> UInt64
+      uses Panic, RunForever
+    {
+      match kind {
+        0 => read_row(values, index)
+        1 => read_column(values, index)
+        2 => read_row(values, index + 1)
+        _ => 0
+      }
+    }
+
+    fn main(arguments: List[String]) -> ExitCode
+      uses Panic, RunForever
+    {
+      let values: List[UInt64] = [1, 2]
+      var total: UInt64 = 0
+      for kind: UInt64 in arguments.length() - 1..3 { total += choose(kind, values, 5) }
+      if total == 0 { ExitCode.success } else { ExitCode.failure }
+    }
+    """
+  let runs = run_runtime_main_each(
+    "chosen-backtrace", source, build_profile: profile.Profile.Release, argument_lists: [[], ["1"], ["1", "2"]],
+  )
+  let arms = [
+    ["  at app/app.strat:5:3", "  called at app/app.strat:19:10"],
+    ["  at app/app.strat:12:3", "  called at app/app.strat:20:10"],
+    ["  at app/app.strat:5:3", "  called at app/app.strat:21:10"],
+  ]
+  for run, arm in runs.zip(arms) {
+    expect_runtime_panic(run, snippets: arm)
+    expect_runtime_panic(run, snippets: ["  called at app/app.strat:31:60"])
+  }
+}
+
 test "a release backtrace lists the calls inside a function that is specialized for its argument" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
   let source = """
     fn descend(depth: UInt64, visit: (fn(UInt64) -> UInt64 uses Panic)) -> UInt64
@@ -720,6 +864,38 @@ test "a release backtrace lists the calls inside a function that is specialized 
       "  called at app/app.strat:6:15",
       "  called at app/app.strat:13:15",
     ],
+  )
+}
+
+test "a panic of a function that builds its frame only to panic reports the callers of the function" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    fn read_from_start(values: List[Int64], index: UInt64) -> Int64
+      uses Panic
+    {
+      values[index]
+    }
+
+    fn read_from_end(values: List[Int64], index: UInt64) -> Int64
+      uses Panic
+    {
+      values[values.length() - 1 - index]
+    }
+
+    fn main(arguments: List[String]) -> ExitCode
+      uses Panic
+    {
+      let values: List[Int64] = [0, 1]
+      let read = if arguments.length() == 1 { read_from_start } else { read_from_end }
+      let sum = read(values, 0) + read(values, arguments.length() + 2)
+      if sum == 0 { ExitCode.success } else { ExitCode.failure }
+    }
+    """
+  let runs = run_runtime_main_each(
+    "late-frame-backtrace", source, build_profile: profile.Profile.Release, argument_lists: [[]],
+  )
+  expect_runtime_panic(
+    runs[0],
+    snippets: ["panic: index out of bounds", "  at app/app.strat:4:3", "  called at app/app.strat:18:31"],
   )
 }
 
@@ -860,6 +1036,21 @@ test "failed huge allocation triggers out-of-memory panic" uses Environment, Fil
     """
   let run = run_runtime_main("oom-panic", source, arguments: [])
   expect_runtime_panic(run, snippets: ["panic: out of memory"])
+}
+
+test "a panic with a long message reports its position" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    fn main(arguments: List[String]) -> ExitCode
+      uses Panic
+    {
+      var message = "boom"
+      let count: UInt64 = 20000
+      for _ in 0..count { mut message.push("boom") }
+      Panic.crash(message)
+    }
+    """
+  let run = run_runtime_main("long-panic", source, arguments: [])
+  expect_runtime_panic(run, snippets: ["\n  at app/app.strat:7:3"])
 }
 
 test "main prints console output and returns custom exit code" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {

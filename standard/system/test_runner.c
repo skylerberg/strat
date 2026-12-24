@@ -41,35 +41,50 @@ void report_tests_to(int32_t descriptor) { strat_runtime_report_tests_to(descrip
 bool open_pipe(int32_t *reader, int32_t *writer) {
   int ends[2];
   if (pipe(ends) != 0) return false;
+  if (fcntl(ends[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(ends[1], F_SETFD, FD_CLOEXEC) != 0) return false;
   *reader = ends[0];
   *writer = ends[1];
   return true;
 }
 
+bool fill_standard_descriptors(void) {
+  int descriptor;
+  do descriptor = open("/dev/null", O_RDWR); while (descriptor >= 0 && descriptor <= STDERR_FILENO);
+  return descriptor >= 0 && close(descriptor) == 0;
+}
+
 static int coordinator_life[2] = { -1, -1 };
 
 static bool open_coordinator_life(void) {
-  if (coordinator_life[0] >= 0) return true;
+  if (coordinator_life[1] >= 0) return true;
   return pipe(coordinator_life) == 0 && fcntl(coordinator_life[0], F_SETFD, FD_CLOEXEC) == 0
     && fcntl(coordinator_life[1], F_SETFD, FD_CLOEXEC) == 0;
 }
 
-static void *follow_coordinator(void *unused) {
+static void *follow_coordinator(void *descriptor) {
   char byte;
-  while (read(coordinator_life[0], &byte, 1) < 0 && errno == EINTR) {}
+  while (read((int)(intptr_t)descriptor, &byte, 1) < 0 && errno == EINTR) {}
   kill(0, SIGKILL);
-  return unused;
+  return NULL;
+}
+
+static bool discard_input(void) {
+  int empty = open("/dev/null", O_RDONLY);
+  if (empty < 0 || dup2(empty, STDIN_FILENO) < 0) return false;
+  if (empty != STDIN_FILENO) close(empty);
+  return true;
 }
 
 static bool lead_group(void) {
-  if (coordinator_life[1] >= 0) close(coordinator_life[1]);
-  coordinator_life[1] = -1;
-  if (setpgid(0, 0) != 0) return false;
+  void *followed = (void *)(intptr_t)coordinator_life[0];
+  close(coordinator_life[1]);
+  coordinator_life[0] = coordinator_life[1] = -1;
+  if (setpgid(0, 0) != 0 || !discard_input()) return false;
   sigset_t every_signal, previous;
   sigfillset(&every_signal);
   pthread_sigmask(SIG_SETMASK, &every_signal, &previous);
   pthread_t watcher;
-  bool is_watched = pthread_create(&watcher, NULL, follow_coordinator, NULL) == 0 && pthread_detach(watcher) == 0;
+  bool is_watched = pthread_create(&watcher, NULL, follow_coordinator, followed) == 0 && pthread_detach(watcher) == 0;
   pthread_sigmask(SIG_SETMASK, &previous, NULL);
   return is_watched;
 }
@@ -94,8 +109,9 @@ void kill_worker(int32_t process) { kill(-process, SIGKILL); }
 
 void end_group(int32_t process) {
   siginfo_t ended;
-  while (waitid(P_PID, (id_t)process, &ended, WEXITED | WNOWAIT) != 0 && errno == EINTR) {}
-  kill(-process, SIGKILL);
+  int error;
+  while ((error = waitid(P_PID, (id_t)process, &ended, WEXITED | WNOWAIT)) != 0 && errno == EINTR) {}
+  if (error == 0) kill(-process, SIGKILL);
 }
 
 static int find_report_pipe(void) {

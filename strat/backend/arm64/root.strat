@@ -1,7 +1,11 @@
+use backend.arm64.bitfields
+use backend.block_layout
 use backend.meaning
 use backend.object
 use backend.registers
+use backend.registers.frames
 use backend.scalar
+use backend.scalar.pieces
 use backend.signature
 use backend.ssa
 use backend.stack_slots
@@ -754,10 +758,15 @@ fn select_search(
     return Exit.Conditional(test: Test.OnFlags(unsigned_higher), yes: outside, no: table)
   }
   if cases.length() < smallest_table {
-    compare_with_constant(mut supply, mut code, register: value, constant: first.value, OperandSize.Word64)
+    let test: Test[registers.VirtualRegister] = if first.value == 0 {
+      Test.OnZero(register: value, size: OperandSize.Word64, is_zero: true)
+    } else {
+      compare_with_constant(mut supply, mut code, register: value, constant: first.value, OperandSize.Word64)
+      Test.OnFlags(equal)
+    }
     let matching = split_edge(values, mut supply, mut added, source, edge: first.edge)
     let rest = select_search_block(values, mut supply, mut added, source, value, cases: cases[1..], otherwise)
-    return Exit.Conditional(test: Test.OnFlags(equal), yes: matching, no: rest)
+    return Exit.Conditional(test, yes: matching, no: rest)
   }
   let middle = cases.length() / 2
   compare_with_constant(mut supply, mut code, register: value, constant: cases[middle].value, OperandSize.Word64)
@@ -1101,9 +1110,9 @@ fn place_values(
   var placed: Set[registers.VirtualRegister] = []
   for passed in assignment.values {
     let type = passed.type
-    let register = use_value(values, mut supply, mut code, passed.value)
     match passed.place {
       InRegister(target) => {
+        let register = use_value(values, mut supply, mut code, passed.value)
         if placed.contains(register) {
           let duplicate = mut supply.add(register_class(type))
           mut code.push(move_register(register_class(type), destination: duplicate, source: register))
@@ -1122,7 +1131,12 @@ fn place_values(
           displacement: integers.from_integer[Int64, UInt64](base_offset + offset),
           bytes: stored.bytes(scalar.PointerWidth.Bits64),
         )
-        mut code.push(store(stored, source: Some(register), address))
+        let source: Option[registers.VirtualRegister] = if values.integer_constant(passed.value) == Some(0) {
+          None
+        } else {
+          Some(use_value(values, mut supply, mut code, passed.value))
+        }
+        mut code.push(store(stored, source, address))
       }
     }
   }
@@ -1180,6 +1194,7 @@ let not_equal: Condition = Condition(1)
 let unsigned_higher_or_same: Condition = Condition(2)
 let unsigned_lower: Condition = Condition(3)
 let negative: Condition = Condition(4)
+let overflow: Condition = Condition(6)
 let unsigned_higher: Condition = Condition(8)
 let unsigned_lower_or_same: Condition = Condition(9)
 let signed_greater_or_equal: Condition = Condition(10)
@@ -1338,6 +1353,75 @@ fn select_integer_comparison(
   condition
 }
 
+let compare_negated_integers: UInt32 = 0x2B00_001F
+
+fn compare_with_represented(
+  supply: mut RegisterSupply, code: mut List[Instruction], width: scalar.Width, size: OperandSize,
+  exact: registers.VirtualRegister,
+) -> Condition {
+  let represented = mut supply.add_general()
+  mut code.push(sign_extend(width, size, destination: represented, source: exact))
+  mut code.push(compare_registers(size.bits() | compare_integers, first: exact, second: represented))
+  not_equal
+}
+
+fn select_signed_overflow(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  operator: meaning.CheckedOperator,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  computed: Option[ssa.ValueId],
+) -> Condition {
+  let first = use_sign_extended(values, mut supply, mut code, width, left)
+  if is_narrow(width) {
+    let second = use_sign_extended(values, mut supply, mut code, width, right)
+    let exact = mut supply.add_general()
+    let bits = match operator {
+      Add => add
+      Subtract => subtract
+      Multiply => multiply
+    }
+    mut code.push(binary(bits, destination: exact, first, second))
+    return compare_with_represented(mut supply, mut code, width, size: OperandSize.Word32, exact)
+  }
+  let size = operand_size(width)
+  if operator is Multiply {
+    let second = use_value(values, mut supply, mut code, right)
+    if width is Bits32 {
+      let exact = mut supply.add_general()
+      mut code.push(binary(multiply_long_signed, destination: exact, first, second))
+      return compare_with_represented(mut supply, mut code, width, size: OperandSize.Word64, exact)
+    }
+    let product = if computed is Some(value) {
+      use_value(values, mut supply, mut code, value)
+    } else {
+      let fresh = mut supply.add_general()
+      mut code.push(binary(multiply | size.bits(), destination: fresh, first, second))
+      fresh
+    }
+    let high = mut supply.add_general()
+    mut code.push(binary(multiply_high_signed, destination: high, first, second))
+    let last_bit: UInt32 = 63
+    mut code.push(compare_registers(
+      size.bits() | compare_integers | shifted_right_signed | (last_bit << 10), first: high, second: product,
+    ))
+    return not_equal
+  }
+  let is_subtraction = operator is Subtract
+  if values.integer_constant(right) is Some(constant) && encode_arithmetic_immediate(constant) is Some(immediate) {
+    let compared = if is_subtraction { compare_immediate } else { compare_negated_immediate }
+    mut code.push(compare_with_immediate(size.bits() | compared | immediate, register: first))
+  } else {
+    let second = use_value(values, mut supply, mut code, right)
+    let compared = if is_subtraction { compare_integers } else { compare_negated_integers }
+    mut code.push(compare_registers(size.bits() | compared, first, second))
+  }
+  overflow
+}
+
 fn is_float_zero(values: Values, value: ssa.ValueId) -> Bool {
   values.operation(value) is Some(Constant(bits, ..)) && bits == 0
 }
@@ -1349,6 +1433,7 @@ fn select_comparison(
   comparison: meaning.Comparison,
   left: ssa.ValueId,
   right: ssa.ValueId,
+  computed: Option[ssa.ValueId],
 ) -> Condition {
   match comparison {
     OfIntegers(comparison: integer_comparison, width) =>
@@ -1362,6 +1447,8 @@ fn select_comparison(
       left,
       right,
     )
+    SignedOverflow(operator, width) =>
+      select_signed_overflow(values, mut supply, mut code, operator, width, left, right, computed)
     OfFloats(comparison: float_comparison, precision) => {
       let bits = if precision is Double { compare_doubles } else { compare_singles }
       let first = use_value(values, mut supply, mut code, left)
@@ -1391,7 +1478,8 @@ fn select_condition(
   if values.has_only_conditional_users(condition)
     && values.operation(condition) is Some(Compare(comparison, left, right))
   {
-    return select_comparison(values, mut supply, mut code, comparison, left, right)
+    let computed = values.product_of(check: condition)
+    return select_comparison(values, mut supply, mut code, comparison, left, right, computed)
   }
   let register = use_value(values, mut supply, mut code, value: condition)
   mut code.push(compare_with_immediate(compare_immediate, register))
@@ -1978,23 +2066,6 @@ fn select_copy_place(
   CopyPlace(base: Base.Value(start), displacement: 0)
 }
 
-fn choose_chunk(bytes: UInt64) -> UInt64
-  ensures bytes >= 1 ==> 1 <= result && result <= bytes
-  ensures result == 1 || result == 2 || result == 4 || result == 8 || result == 16
-{
-  if bytes >= 16 {
-    16
-  } else if bytes >= 8 {
-    8
-  } else if bytes >= 4 {
-    4
-  } else if bytes >= 2 {
-    2
-  } else {
-    1
-  }
-}
-
 fn encode_chunk_access(chunk: UInt64, is_load: Bool) -> UInt32 {
   let store_bits: UInt32 = match chunk {
     1 => 0x3C00_0000
@@ -2108,20 +2179,16 @@ fn copy_inline(target: CopyPlace, source: CopyPlace, bytes: UInt64, can_overlap:
       offset += 32
     }
   }
-  let chunk = choose_chunk(bytes)
+  let cut = pieces.cut(bytes, most_in_tail: if can_overlap { 1 } else { 2 })
   var deferred: List[Word] = []
-  for index: UInt64 in 0..4 {
-    let next = offset + index * chunk
-    if next < bytes {
-      let start = ordering.min(next, bytes - chunk)
-      let scratch = if can_overlap { index } else { 3 }
-      mut words.push(copy_chunk(place: source, fields: source_fields, chunk, is_load: true, offset: start, index: scratch))
-      let store = copy_chunk(place: target, fields: target_fields, chunk, is_load: false, offset: start, index: scratch)
-      if can_overlap {
-        mut deferred.push(own store)
-      } else {
-        mut words.push(own store)
-      }
+  for index, piece in cut[offset / pieces.largest_piece..].enumerate() {
+    let scratch = if can_overlap { index } else { 3 }
+    mut words.push(copy_chunk(place: source, fields: source_fields, chunk: piece.bytes, is_load: true, offset: piece.offset, index: scratch))
+    let store = copy_chunk(place: target, fields: target_fields, chunk: piece.bytes, is_load: false, offset: piece.offset, index: scratch)
+    if can_overlap {
+      mut deferred.push(own store)
+    } else {
+      mut words.push(own store)
     }
   }
   mut words.append(own deferred)
@@ -2246,7 +2313,8 @@ type CodeExit =
 
 type CodeBlock(steps: List[CodeStep], exit: CodeExit)
 
-type MachineCode(blocks: List[CodeBlock], order: List[UInt64])
+type MachineCode(blocks: List[CodeBlock], order: List[UInt64], frequencies: List[Float64])
+  invariant frequencies.length() == blocks.length()
   invariant forall i in 0..order.length() => order[i] < blocks.length()
 
 type SeparatedStep(operands: registers.Step, code: CodeStep)
@@ -2427,8 +2495,12 @@ fn separate(program: own Program, callee_saved: UInt64) -> Option[Separation] {
         general: mask_of_registers(list_general_registers()),
         floating_point: mask_of_registers(list_float_registers()),
         callee_saved,
+        needs: List.filled(
+          frames.Need(calls: true, accesses_stack: false, exposes_stack: false, leaves: false),
+          count: code.length(),
+        ),
       ),
-      code: MachineCode(blocks: own code, own order),
+      code: MachineCode(blocks: own code, own order, own frequencies),
       own constants,
     ),
   )
@@ -2520,112 +2592,38 @@ fn list_saved_registers(
   saved
 }
 
-fn find_destinations(rendered: List[RenderedBlock]) -> List[UInt64]
+fn list_exit_targets(exit: CodeExit) -> List[UInt64] {
+  match exit {
+    Goto(target) => [target]
+    Conditional(yes, no, ..) => [yes, no]
+    Table(targets) => copy targets
+    Leave | TailCall(..) | Stop => []
+  }
+}
+
+fn describe_blocks(rendered: List[RenderedBlock], frequencies: List[Float64]) -> List[block_layout.Block]
+  requires frequencies.length() == rendered.length()
   ensures result.length() == rendered.length()
 {
-  var destinations: List[UInt64] = []
+  var described: List[block_layout.Block] = []
   for index, block in rendered.enumerate()
-    invariant destinations.length() == visited.length()
+    invariant described.length() == visited.length()
   {
-    let destination = match block.exit {
-      Goto(target) if target < index && block.words.is_empty() => destinations[target]
-      _ => index
-    }
-    mut destinations.push(destination)
+    mut described.push(
+      block_layout.Block(
+        successors: list_exit_targets(block.exit),
+        frequency: frequencies[index],
+        is_empty: block.words.is_empty() && block.exit is Goto(_),
+      ),
+    )
   }
-  destinations
-}
-
-fn arrange_blocks(rendered: List[RenderedBlock], order: List[UInt64], destinations: List[UInt64]) -> List[UInt64]
-  requires destinations.length() == rendered.length()
-  requires forall i in 0..order.length() => order[i] < rendered.length()
-  ensures forall i in 0..result.length() => result[i] < rendered.length()
-{
-  var arranged: List[UInt64] = []
-  var unlikely: List[UInt64] = []
-  for position, block in order.enumerate()
-    invariant forall i in 0..arranged.length() => arranged[i] < rendered.length()
-    invariant forall i in 0..unlikely.length() => unlikely[i] < rendered.length()
-  {
-    if destinations[block] != block {
-      continue
-    }
-    if position > 0 && rendered[block].exit is Stop {
-      mut unlikely.push(block)
-    } else {
-      mut arranged.push(block)
-    }
-  }
-  var placed = rotate_loops(rendered, destinations, arranged)
-  for index in unlikely
-    invariant forall i in 0..placed.length() => placed[i] < rendered.length()
-  {
-    mut placed.push(index)
-  }
-  placed
-}
-
-fn find_rotated_headers(
-  rendered: List[RenderedBlock],
-  destinations: List[UInt64],
-  arranged: List[UInt64],
-) -> Map[UInt64, UInt64]
-  requires destinations.length() == rendered.length()
-  requires forall i in 0..arranged.length() => arranged[i] < rendered.length()
-{
-  var positions: Map[UInt64, UInt64] = [:]
-  for position, block in arranged.enumerate() {
-    mut positions.insert(block, position)
-  }
-  var latches: Map[UInt64, UInt64] = [:]
-  for position, block in arranged.enumerate() {
-    if rendered[block].exit is Goto(target)
-      && destinations.get(target) is Some(header)
-      && positions.get(header) is Some(header_position)
-      && 0 < header_position
-      && header_position < position
-      && rendered.get(header) is Some(header_block)
-      && header_block.exit is Conditional(..)
-    {
-      mut latches.insert(header, block)
-    }
-  }
-  latches
-}
-
-fn rotate_loops(rendered: List[RenderedBlock], destinations: List[UInt64], arranged: List[UInt64]) -> List[UInt64]
-  requires destinations.length() == rendered.length()
-  requires forall i in 0..arranged.length() => arranged[i] < rendered.length()
-  ensures forall i in 0..result.length() => result[i] < rendered.length()
-{
-  let latches = find_rotated_headers(rendered, destinations, arranged)
-  var headers: Map[UInt64, UInt64] = [:]
-  for header in arranged
-    invariant forall latch: UInt64 =>
-      headers.model().contains_key(latch) ==> headers.model().get(latch) < rendered.length()
-  {
-    if latches.get(header) is Some(latch) {
-      mut headers.insert(latch, header)
-    }
-  }
-  var rotated: List[UInt64] = []
-  for block in arranged
-    invariant forall i in 0..rotated.length() => rotated[i] < rendered.length()
-  {
-    if latches.contains_key(block) {
-      continue
-    }
-    mut rotated.push(block)
-    if headers.get(block) is Some(header) {
-      mut rotated.push(header)
-    }
-  }
-  rotated
+  described
 }
 
 fn expand_block(
   rendered: List[RenderedBlock],
   destinations: List[UInt64],
+  frequencies: List[Float64],
   epilogue: List[UInt32],
   index: UInt64,
   next: Option[UInt64],
@@ -2640,6 +2638,7 @@ fn expand_block(
     next,
     epilogue,
     resolve: fn(target) { (copy destinations.get(target)).unwrap_or(target) },
+    is_colder: fn(first, second) { block_layout.is_colder(frequencies, first, second) },
     measure,
   )
 }
@@ -2648,6 +2647,7 @@ fn find_latest_starts(
   rendered: List[RenderedBlock],
   arranged: List[UInt64],
   destinations: List[UInt64],
+  frequencies: List[Float64],
   epilogue: List[UInt32],
 ) -> Option[Map[UInt64, UInt64]]
   requires forall i in 0..arranged.length() => arranged[i] < rendered.length()
@@ -2656,7 +2656,7 @@ fn find_latest_starts(
   var position: UInt64 = 0
   for index in arranged {
     mut starts.insert(index, position)
-    let endings = expand_block(rendered, destinations, epilogue, index, next: None, measure: fn(_) { UInt64.maximum })
+    let endings = expand_block(rendered, destinations, frequencies, epilogue, index, next: None, measure: fn(_) { UInt64.maximum })
     position = integers.checked_add(integers.checked_add(position, rendered[index].words.length())?, endings.length())?
   }
   Some(own starts)
@@ -2672,13 +2672,17 @@ fn find_distance(starts: Map[UInt64, UInt64], source: UInt64, target: UInt64, so
   }
 }
 
-fn place_blocks(rendered: List[RenderedBlock], order: List[UInt64], epilogue: List[UInt32]) -> Option[List[PlacedBlock]]
-  requires forall i in 0..order.length() => order[i] < rendered.length()
+fn place_blocks(
+  rendered: List[RenderedBlock],
+  layout: block_layout.Layout,
+  frequencies: List[Float64],
+  epilogue: List[UInt32],
+) -> Option[List[PlacedBlock]]
+  requires forall i in 0..layout.order.length() => layout.order[i] < rendered.length()
   ensures result is Some(placed) ==> (forall i in 0..placed.length() => placed[i].block < rendered.length())
 {
-  let destinations = find_destinations(rendered)
-  let arranged = arrange_blocks(rendered, order, destinations)
-  let latest_starts = find_latest_starts(rendered, arranged, destinations, epilogue)?
+  let (destinations, order: arranged) = layout
+  let latest_starts = find_latest_starts(rendered, arranged, destinations, frequencies, epilogue)?
   var placed: List[PlacedBlock] = []
   var start: UInt64 = 0
   for position, block in arranged.enumerate()
@@ -2688,11 +2692,11 @@ fn place_blocks(rendered: List[RenderedBlock], order: List[UInt64], epilogue: Li
     let length = rendered[block].words.length()
     let source_length = integers.checked_add(
       length,
-      expand_block(rendered, destinations, epilogue, index: block, next: None, measure: fn(_) {
+      expand_block(rendered, destinations, frequencies, epilogue, index: block, next: None, measure: fn(_) {
         UInt64.maximum
       }).length(),
     )?
-    let endings = expand_block(rendered, destinations, epilogue, index: block, next, measure: fn(target) {
+    let endings = expand_block(rendered, destinations, frequencies, epilogue, index: block, next, measure: fn(target) {
       find_distance(latest_starts, source: block, target, source_length)
     })
     let end = integers.checked_add(integers.checked_add(start, length)?, endings.length())?
@@ -2937,7 +2941,7 @@ fn emit_program(
   let epilogue = if has_frame { encode_epilogue(frame) } else { [return_to_caller] }
   let ranks = rank_blocks(code.order, count: code.blocks.length())
   let insertions = proposal.transfers
-  let (blocks, order) = own code
+  let (blocks, order, frequencies) = own code
   let count = blocks.length()
   var rendered: List[RenderedBlock] = []
   for (steps, exit) in own blocks
@@ -2955,7 +2959,9 @@ fn emit_program(
     mut rendered.push(RenderedBlock(words: own fused, own exit, exit_register))
   }
   let reaching = reach_callees(own rendered, epilogue, limit: object.longest_branching_fragment)
-  let placed = place_blocks(reaching, order, epilogue)?
+  let layout = block_layout.arrange(blocks: describe_blocks(reaching, frequencies), order)
+  if !layout.places_each_block_once() { return None }
+  let placed = place_blocks(reaching, layout, frequencies, epilogue)?
   assemble(reaching, placed, function)
 }
 
@@ -3055,6 +3061,7 @@ fn expand_exit(
   next: Option[UInt64],
   epilogue: List[UInt32],
   resolve: fn(UInt64) -> UInt64,
+  is_colder: fn(UInt64, UInt64) -> Bool,
   measure: fn(UInt64) -> UInt64,
 ) -> List[Ending] {
   match exit {
@@ -3066,14 +3073,21 @@ fn expand_exit(
       let encoded = encode_test(test, register)
       let taken = resolve(yes)
       let skipped = resolve(no)
-      if next == Some(taken) {
-        return branch_when(
+      if taken == skipped {
+        return if next == Some(taken) { [] } else { jump_to(taken, distance: measure(taken)) }
+      }
+      if next == Some(taken) || (next != Some(skipped) && is_colder(taken, skipped)) {
+        var endings = branch_when(
           taken: encoded.inverted,
           inverted: encoded.taken,
           encoded.field,
           target: skipped,
           distance: measure(skipped),
         )
+        if next != Some(taken) {
+          mut endings.append(jump_to(taken, distance: measure(taken)))
+        }
+        return endings
       }
       var endings = branch_when(encoded.taken, encoded.inverted, encoded.field, target: taken, distance: measure(taken))
       if next != Some(skipped) {
@@ -3179,6 +3193,7 @@ fn exceeds_length(rendered: List[RenderedBlock], epilogue: List[UInt32], limit: 
       next: None,
       epilogue,
       resolve: fn(target) { target },
+      is_colder: fn(_, _) { false },
       measure: fn(_) { UInt64.maximum },
     )
     for length in [block.words.length(), endings.length()] {
@@ -3354,6 +3369,12 @@ fn select_conversion(
   value: ssa.ValueId,
 ) {
   match conversion {
+    TruncateInteger(source: wide, target) if bitfields.find_truncated_extraction(
+      values,
+      source: wide,
+      target,
+      value,
+    ) is Some(field) => select_extraction(values, mut supply, mut code, wide, destination, field)
     ZeroExtend(target, ..) | TruncateInteger(target, ..) => {
       let source = use_value(values, mut supply, mut code, value)
       mut code.push(zero_extend(target, destination, source))
@@ -3941,6 +3962,7 @@ let multiply_high_signed: UInt32 = 0x9B40_7C00
 let multiply_high_unsigned: UInt32 = 0x9BC0_7C00
 let signed_field: UInt32 = 0x1300_0000
 let unsigned_field: UInt32 = 0x5300_0000
+let insert_field: UInt32 = 0x3300_0000
 let extract: UInt32 = 0x1380_0000
 let negate: UInt32 = 0x4B00_03E0
 let complement: UInt32 = 0x2A20_03E0
@@ -3956,7 +3978,7 @@ let count_byte_ones: UInt32 = 0x0E20_5800
 let sum_bytes: UInt32 = 0x0E31_B800
 let move_single_to_word: UInt32 = 0x1E26_0000
 
-fn is_narrow(width: scalar.Width) -> Bool
+internal fn is_narrow(width: scalar.Width) -> Bool
   ensures result == (width is Bits8 | Bits16)
 {
   width is Bits8 | Bits16
@@ -4241,6 +4263,74 @@ fn find_complement(values: Values, width: scalar.Width, value: ssa.ValueId) -> O
     }
     _ => None
   }
+}
+
+fn select_extraction(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  field: bitfields.Field,
+) {
+  let source = use_value(values, mut supply, mut code, field.source)
+  let highest = field.start + field.length - 1
+  mut code.push(
+    unary(encode_field(unsigned_field, operand_size(width), lowest: field.start, highest), destination, source),
+  )
+}
+
+fn encode_placement(bits: UInt32, width: scalar.Width, field: bitfields.Field) -> UInt32 {
+  let size = operand_size(width)
+  let bit_count = 8 * size_width(size).bytes()
+  encode_field(bits, size, lowest: (bit_count - field.start % bit_count) % bit_count, highest: field.length - 1)
+}
+
+fn select_mask(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) {
+  if values.integer_constant(right) is Some(mask) {
+    if bitfields.find_masked_extraction(values, width, masked: left, mask) is Some(field) {
+      select_extraction(values, mut supply, mut code, width, destination, field)
+      return
+    }
+    if bitfields.find_masked_placement(values, width, masked: left, mask) is Some(field) {
+      let source = use_value(values, mut supply, mut code, field.source)
+      mut code.push(unary(encode_placement(unsigned_field, width, field), destination, source))
+      return
+    }
+  }
+  select_logical(values, mut supply, mut code, and, and_immediate, width, destination, left, right)
+}
+
+fn select_union(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) {
+  if bitfields.find_insertion(values, width, left, right) is Some((target, field)) {
+    let tied = registers.Operand.Tied(input: use_value(values, mut supply, mut code, target), output: destination)
+    let source = use_value(values, mut supply, mut code, field.source)
+    mut code.push(
+      encode_parts(
+        encode_placement(insert_field, width, field),
+        [Part(operand: tied, shift: destination_field), reads(source, first_field)],
+        reference: None,
+      ),
+    )
+    return
+  }
+  select_logical(values, mut supply, mut code, or, or_immediate, width, destination, left, right)
 }
 
 fn select_logical(
@@ -4568,8 +4658,8 @@ fn select_integers(
   let is_exact = is_zero_extended(operator)
   let result = if is_exact { destination } else { choose_result(mut supply, width, destination) }
   match operator {
-    And => select_logical(values, mut supply, mut code, and, and_immediate, width, destination, left, right)
-    Or => select_logical(values, mut supply, mut code, or, or_immediate, width, destination, left, right)
+    And => select_mask(values, mut supply, mut code, width, destination, left, right)
+    Or => select_union(values, mut supply, mut code, width, destination, left, right)
     ExclusiveOr => select_logical(
       values,
       mut supply,
@@ -5079,8 +5169,6 @@ fn select_symbol_address(
   }
 }
 
-let vector_move_zero: UInt32 = 0x4F00_E400
-let vector_move_ones: UInt32 = 0x4F07_E7E0
 let vector_insert_low_double: UInt32 = 0x4E08_1C00
 let vector_insert_high_double: UInt32 = 0x4E18_1C00
 let vector_duplicate_byte: UInt32 = 0x4E01_0C00
@@ -5095,6 +5183,7 @@ let vector_add: UInt32 = 0x4E20_8400
 let vector_subtract: UInt32 = 0x6E20_8400
 let vector_float_add: UInt32 = 0x4E60_D400
 let vector_float_subtract: UInt32 = 0x4EE0_D400
+let vector_float_multiply: UInt32 = 0x6E60_DC00
 let vector_and: UInt32 = 0x4E20_1C00
 let vector_or: UInt32 = 0x4EA0_1C00
 let vector_exclusive_or: UInt32 = 0x6E20_1C00
@@ -5435,6 +5524,7 @@ fn select_vector_binary(
     Add, _ => vector_add | vector_lane_size(lane)
     Subtract, Float64 => vector_float_subtract
     Subtract, _ => vector_subtract | vector_lane_size(lane)
+    MultiplyFloat64, _ => vector_float_multiply
     And, _ => vector_and
     Or, _ => vector_or
     ExclusiveOr, _ => vector_exclusive_or
@@ -5734,7 +5824,8 @@ fn select_operation(
       )
     }
     Compare(comparison, left, right) => {
-      let condition = select_comparison(values, mut supply, mut code, comparison, left, right)
+      let computed = values.product_of(check: ssa.ValueId(destination.index))
+      let condition = select_comparison(values, mut supply, mut code, comparison, left, right, computed)
       mut code.push(encode_sequence(destination, [set_condition | (condition.inverted().code << 12)]))
     }
     Convert(conversion, value) => select_conversion(values, mut supply, mut code, conversion, destination, value)
@@ -6023,7 +6114,53 @@ fn find_homes(function: ssa.LoweredFunction) -> List[UInt64]
 
 type Scheduled(value: ssa.ValueId, position: UInt64)
 
-fn schedule_operations(function: ssa.LoweredFunction, depths: List[UInt64]) -> List[List[Scheduled]]
+fn find_checked_products(values: List[ssa.Value]) -> Map[ssa.ValueId, ssa.ValueId] {
+  var products: Map[Product, ssa.ValueId] = [:]
+  for index, value in values.enumerate() {
+    if value is Computed(Binary(operator: OnIntegers(operator: Multiply, width: Bits64), left, right)) {
+      let _ = mut products.get_or_insert(Product(first: left, second: right), default: ssa.ValueId(index))
+    }
+  }
+  var checked: Map[ssa.ValueId, ssa.ValueId] = [:]
+  for index, value in values.enumerate() {
+    if value is Computed(Compare(comparison: SignedOverflow(operator: Multiply, width: Bits64), left, right))
+      && products.get(Product(first: left, second: right)) is Some(product)
+    {
+      mut checked.insert(ssa.ValueId(index), product)
+    }
+  }
+  checked
+}
+
+fn order_users_first(count: UInt64, checked_products: Map[ssa.ValueId, ssa.ValueId]) -> List[UInt64]
+  ensures forall i in 0..result.length() => result[i] < count
+{
+  var earliest_checks: Map[ssa.ValueId, UInt64] = [:]
+  for index in 0..count {
+    if checked_products.get(ssa.ValueId(index)) is Some(product) {
+      let _ = mut earliest_checks.get_or_insert(product, default: index)
+    }
+  }
+  var order: List[UInt64] = []
+  for distance in 0..count
+    invariant forall i in 0..order.length() => order[i] < count
+  {
+    let index = count - 1 - distance
+    let waits_for_check = earliest_checks.get(ssa.ValueId(index)) is Some(check) && check < index
+    if !waits_for_check { mut order.push(index) }
+    if checked_products.get(ssa.ValueId(index)) is Some(product)
+      && index < product.index && product.index < count
+      && earliest_checks.get(product) == Some(index)
+    {
+      mut order.push(product.index)
+    }
+  }
+  order
+}
+
+fn schedule_operations(
+  function: ssa.LoweredFunction, depths: List[UInt64], checked_products: Map[ssa.ValueId, ssa.ValueId],
+) -> List[List[Scheduled]]
   requires depths.length() == function.blocks().length()
   ensures result.length() == function.blocks().length()
 {
@@ -6053,13 +6190,10 @@ fn schedule_operations(function: ssa.LoweredFunction, depths: List[UInt64]) -> L
     }
   }
   var schedule: List[List[Scheduled]] = List.filled([], count: blocks.length())
-  var index = count
-  while index > 0
-    invariant index <= count
+  for index in order_users_first(count, checked_products)
     invariant latest.sites.length() == count && latest.block_count == blocks.length()
     invariant schedule.length() == blocks.length()
   {
-    index -= 1
     if values[index] is Computed(operation) && latest.sites[index] is Some(user) {
       let site = choose_site(dominators, depths, ends, home: homes[index], latest: user)
       mut schedule[site.block].push(Scheduled(value: ssa.ValueId(index), position: site.position))
@@ -6067,6 +6201,9 @@ fn schedule_operations(function: ssa.LoweredFunction, depths: List[UInt64]) -> L
         invariant latest.sites.length() == count && latest.block_count == blocks.length()
       {
         mut latest.record(dominators, operand, user: site, ends)
+      }
+      if checked_products.get(ssa.ValueId(index)) is Some(product) && product.index < count {
+        mut latest.record(dominators, product, user: site, ends)
       }
     }
   }
@@ -6161,6 +6298,9 @@ fn count_users(values: mut Values, function: ssa.LoweredFunction, schedule: List
         } else {
           for operand in operation.operands() {
             mut values.record_user(operand.value, needs_register: true)
+          }
+          if values.product_of(check: scheduled.value) is Some(product) {
+            mut values.record_user(product, needs_register: true)
           }
         }
       }
@@ -6432,6 +6572,56 @@ fn find_tail_free(
   None
 }
 
+type StorePair(first_operands: List[Instruction], second_operands: List[Instruction], stores: List[Instruction])
+
+fn are_paired(values: Values, first: ssa.LoweredStep, second: ssa.LoweredStep) -> Bool {
+  let Perform(Store(address: first_address, value: first_value, ..)) = first else {
+    return false
+  }
+  let Perform(Store(address: second_address, value: second_value, ..)) = second else {
+    return false
+  }
+  let Some(first_type) = values.scalar(first_value) else {
+    return false
+  }
+  let Some(second_type) = values.scalar(second_value) else {
+    return false
+  }
+  let bytes = first_type.bytes(scalar.PointerWidth.Bits64)
+  let first_place = find_displacement(values, first_address)
+  let second_place = find_displacement(values, second_address)
+  let distance = integers.wrapping_subtract(second_place.bytes, first_place.bytes).to_unsigned_bits()
+  bytes >= 4
+    && bytes == second_type.bytes(scalar.PointerWidth.Bits64)
+    && register_class(first_type) == register_class(second_type)
+    && first_place.base == second_place.base
+    && (distance == bytes || distance == find_twos_complement(bytes))
+}
+
+fn select_store_pair(
+  values: Values,
+  supply: mut RegisterSupply,
+  first: ssa.LoweredStep,
+  second: ssa.LoweredStep,
+) -> Option[StorePair] {
+  if !are_paired(values, first, second) {
+    return None
+  }
+  let Perform(Store(address: first_address, value: first_value, ..)) = first else {
+    return None
+  }
+  let Perform(Store(address: second_address, value: second_value, ..)) = second else {
+    return None
+  }
+  var second_operands: List[Instruction] = []
+  select_store(values, mut supply, mut second_operands, address: second_address, value: second_value)
+  var first_operands: List[Instruction] = []
+  select_store(values, mut supply, mut first_operands, address: first_address, value: first_value)
+  let first_store = mut first_operands.try_pop()?
+  let second_store = mut second_operands.try_pop()?
+  Some(StorePair(own first_operands, own second_operands, stores: [own first_store, own second_store]))
+}
+
 fn select_steps(
   values: Values,
   supply: mut RegisterSupply,
@@ -6449,6 +6639,7 @@ fn select_steps(
   mut schedule.sort_by_stable(fn(first, second) { ordering.compare(second.position, first.position) })
   var next: UInt64 = 0
   var position = steps.length()
+  var paired_store_operands: List[List[Instruction]] = []
   while true
     invariant position <= steps.length() && next <= schedule.length()
     decreases position
@@ -6470,6 +6661,11 @@ fn select_steps(
     if position == 0 {
       break
     }
+    if mut paired_store_operands.try_pop() is Some(operands) {
+      mut pieces.push(locate(own operands, origins: []))
+      position -= 1
+      continue
+    }
     if find_zero_store_run(values, steps, end: position) is Some((start, base, start_offset, total_bytes)) {
       var code: List[Instruction] = []
       select_zero_run(values, mut supply, mut code, base_value: base, start_offset, total_bytes)
@@ -6482,6 +6678,15 @@ fn select_steps(
       continue
     }
     let step = steps[position]
+    if position > 0
+      && find_zero_store_run(values, steps, end: position) is None
+      && select_store_pair(values, mut supply, first: steps[position - 1], second: step) is Some(pair)
+    {
+      mut pieces.push(locate(own pair.stores, origins: []))
+      mut pieces.push(locate(own pair.second_operands, origins: []))
+      mut paired_store_operands.push(own pair.first_operands)
+      continue
+    }
     var code: List[Instruction] = []
     select_step(values, mut supply, mut code, system, features, header, step, callee_clobbers)?
     mut pieces.push(locate(own code, origins: trace_step(header, step)))
@@ -6569,9 +6774,10 @@ fn select_program_with_clobbers(
   let loops = function.find_loops()
   let depths = loops.depths()
   let shared_targets = find_shared_targets(source_blocks)
-  var schedule = schedule_operations(function, depths)
+  let checked_products = find_checked_products(defined_values)
+  var schedule = schedule_operations(function, depths, checked_products)
   let slots = place_above(placement, start: measure_outgoing(function, system)?)?
-  var values = define_values(function, slots.offsets)
+  var values = define_values(function, slots.offsets, own checked_products)
   count_users(mut values, function, schedule)
   var supply = RegisterSupply(
     classes: defined_values.map(fn(value) {
@@ -7164,7 +7370,12 @@ type Definition =
 
 type Users(is_shared: Bool, needs_register: Bool)
 
-type Values(definitions: List[Definition], roots: List[ssa.ValueId], users: Map[ssa.ValueId, Users])
+internal type Values(
+  definitions: List[Definition],
+  roots: List[ssa.ValueId],
+  checked_products: Map[ssa.ValueId, ssa.ValueId],
+  users: Map[ssa.ValueId, Users],
+)
 
 fn find_alias(operation: ssa.Operation) -> Option[ssa.ValueId] {
   match operation {
@@ -7194,7 +7405,9 @@ fn find_roots(values: List[ssa.Value]) -> List[ssa.ValueId]
   roots
 }
 
-fn define_values(function: view ssa.LoweredFunction, slots: List[SlotOffset]) -> Values
+fn define_values(
+  function: view ssa.LoweredFunction, slots: List[SlotOffset], checked_products: own Map[ssa.ValueId, ssa.ValueId],
+) -> Values
   requires slots.length() == function.header().slots.length()
 {
   let header = function.header()
@@ -7209,32 +7422,36 @@ fn define_values(function: view ssa.LoweredFunction, slots: List[SlotOffset]) ->
       Computed(operation) => Definition.Pure(operation)
     })
   }
-  Values(own definitions, own roots, users: [:])
+  Values(own definitions, own roots, own checked_products, users: [:])
 }
 
-fn Values.root(self, value: ssa.ValueId) -> ssa.ValueId {
+internal fn Values.root(self, value: ssa.ValueId) -> ssa.ValueId {
   (copy self.roots.get(value.index)).unwrap_or(value)
+}
+
+fn Values.product_of(self, check: ssa.ValueId) -> Option[ssa.ValueId] {
+  copy self.checked_products.get(self.root(check))
 }
 
 fn Values.definition(self, value: ssa.ValueId) -> Option[view Definition] {
   self.definitions.get(self.root(value).index)
 }
 
-fn Values.operation(self, value: ssa.ValueId) -> Option[view ssa.Operation] {
+internal fn Values.operation(self, value: ssa.ValueId) -> Option[view ssa.Operation] {
   match self.definition(value) {
     Some(Pure(operation)) => Some(operation)
     _ => None
   }
 }
 
-fn Values.integer_constant(self, value: ssa.ValueId) -> Option[UInt64] {
+internal fn Values.integer_constant(self, value: ssa.ValueId) -> Option[UInt64] {
   match self.operation(value) {
     Some(Constant(type: Integer(_) | Pointer, bits)) => Some(bits)
     _ => None
   }
 }
 
-fn Values.scalar(self, value: ssa.ValueId) -> Option[scalar.Scalar] {
+internal fn Values.scalar(self, value: ssa.ValueId) -> Option[scalar.Scalar] {
   match self.definitions.get(value.index)? {
     Pinned(Scalar(type)) => Some(type)
     Pinned(Contents(_)) => None
@@ -7252,7 +7469,7 @@ fn Values.record_user(mut self, value: ssa.ValueId, needs_register: Bool) {
   mut self.users.insert(root, users)
 }
 
-fn Values.has_one_user(self, value: ssa.ValueId) -> Bool {
+internal fn Values.has_one_user(self, value: ssa.ValueId) -> Bool {
   self.users.get(self.root(value)) is Some(users) && !users.is_shared
 }
 
