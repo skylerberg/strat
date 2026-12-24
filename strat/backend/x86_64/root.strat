@@ -1023,6 +1023,7 @@ fn vector(code: UInt8) -> registers.PhysicalRegister
 let rax: registers.PhysicalRegister = general(0)
 let rcx: registers.PhysicalRegister = general(1)
 let rdx: registers.PhysicalRegister = general(2)
+let rsi: registers.PhysicalRegister = general(6)
 let rdi: registers.PhysicalRegister = general(7)
 
 let argument_registers: List[registers.PhysicalRegister] = [
@@ -2065,7 +2066,7 @@ fn find_roots(values: List[ssa.Value]) -> List[ssa.ValueId]
 fn visit_effect_operands(step: ssa.EffectStep, visit: (fn(ssa.ValueId) modifies captures)) {
   match step {
     Adopt(..) | Absent(_) | Discard(_) => {}
-    Load(address, ..) | AtomicLoad(address, ..) | Free(address, ..) => visit(address)
+    Load(address, ..) | AtomicLoad(address, ..) => visit(address)
     Store(address, value, ..) | AtomicUpdate(address, value, ..) => {
       visit(address)
       visit(value)
@@ -2076,6 +2077,10 @@ fn visit_effect_operands(step: ssa.EffectStep, visit: (fn(ssa.ValueId) modifies 
       visit(bytes)
     }
     Allocate(bytes, ..) => visit(bytes)
+    Free(address, bytes, ..) => {
+      visit(address)
+      visit(bytes)
+    }
     AtomicCompareExchange(address, expected, desired, ..) => {
       visit(address)
       visit(expected)
@@ -2748,6 +2753,10 @@ fn emit_instruction(
     LoadImport(symbol: imported, target) => {
       let slot = encoding.Memory.AtSymbol(referent: symbol.Referent.Imported(copy imported), offset: 0)
       mut code.load(wide, target, slot)
+      next_flag = invalidate_flag(flag, target)
+    }
+    LoadThreadPointer(target) => {
+      mut code.load_thread_pointer(target)
       next_flag = invalidate_flag(flag, target)
     }
     Load(width, address, target) => {
@@ -4984,6 +4993,7 @@ type Instruction[Register, Place, Memory, Tied] =
   | LoadFloatConstant(precision: meaning.Precision, bits: UInt64, target: Register)
   | LoadAddress(address: Memory, target: Register)
   | LoadImport(symbol: symbol.Import, target: Register)
+  | LoadThreadPointer(target: Register)
   | Load(width: scalar.Width, address: Memory, target: Register)
   | LoadFloat(precision: meaning.Precision, address: Memory, target: Register)
   | Store(width: scalar.Width, value: Register, address: Memory)
@@ -5242,6 +5252,7 @@ fn map_operands[Register, Place, Memory, Tied, Error](
       Instruction.LoadAddress(address: map_memory(address)?, target: map_register(target, Access.Written)?)
     LoadImport(symbol, target) =>
       Instruction.LoadImport(symbol: copy symbol, target: map_register(target, Access.Written)?)
+    LoadThreadPointer(target) => Instruction.LoadThreadPointer(map_register(target, Access.Written)?)
     Load(width, address, target) =>
       Instruction.Load(width, address: map_memory(address)?, target: map_register(target, Access.Written)?)
     LoadFloat(precision, address, target) =>
@@ -6261,7 +6272,7 @@ fn require_features(system: System, level: Level) -> Option[List[Piece]] {
   Some(own pieces)
 }
 
-fn routine_pieces(routine: symbol.MachineRoutine, system: System, level: Level) -> Option[List[Piece]] {
+fn routine_pieces(routine: symbol.AssembledRoutine, system: System, level: Level) -> Option[List[Piece]] {
   match routine {
     SwitchStack => Some(switch_stack())
     StartStack => Some(start_stack())
@@ -6270,7 +6281,7 @@ fn routine_pieces(routine: symbol.MachineRoutine, system: System, level: Level) 
   }
 }
 
-fn routine_name(routine: symbol.MachineRoutine) -> String {
+fn routine_name(routine: symbol.AssembledRoutine) -> String {
   match routine {
     SwitchStack => "strat_switch_stack"
     StartStack => "strat_start_stack"
@@ -6279,7 +6290,7 @@ fn routine_name(routine: symbol.MachineRoutine) -> String {
   }
 }
 
-fn assemble_routine(routine: symbol.MachineRoutine, system: System, level: Level) -> Option[object.Fragment] {
+fn assemble_routine(routine: symbol.AssembledRoutine, system: System, level: Level) -> Option[object.Fragment] {
   let rendered = render(routine_pieces(routine, system, level)?)?
   Some(finish_fragment(symbol.Symbol.Machine(routine), routine_name(routine), own rendered))
 }
@@ -6518,7 +6529,7 @@ fn is_tail_free_terminator(
   }
 }
 
-type TailFree(step_index: UInt64, address: ssa.ValueId)
+type TailFree(step_index: UInt64, address: ssa.ValueId, bytes: ssa.ValueId)
 
 fn find_tail_free(
   definitions: Definitions,
@@ -6539,8 +6550,8 @@ fn find_tail_free(
     if is_ignorable_step(step) {
       continue
     }
-    if step is Perform(Free(address, ..)) && !(definitions.operation(address) is Some(SlotAddress(_))) {
-      return Some(TailFree(step_index: position, address))
+    if step is Perform(Free(address, bytes, ..)) && !(definitions.operation(address) is Some(SlotAddress(_))) {
+      return Some(TailFree(step_index: position, address, bytes))
     }
     return None
   }
@@ -6989,8 +7000,9 @@ fn select_with_clobbers(
     let ending = match tail_free {
       Some(freeing) => {
         let freed = use_value(definitions, mut uses, mut selected, freeing.address)?
+        let count = use_value(definitions, mut uses, mut selected, freeing.bytes)?
         let target_symbol = symbol.buffer_routine_symbol(symbol.BufferRoutine.Free)
-        var pinned: List[registers.FixedOperand] = [reads_from(freed, rdi)]
+        var pinned: List[registers.FixedOperand] = [reads_from(freed, rdi), reads_from(count, rsi)]
         mut selected.add_pinned(
           Instruction.TailCall(target: TailCallTarget.Function(target_symbol)),
           own pinned,
@@ -7281,30 +7293,17 @@ fn select_allocation(
   selected: mut SelectedSteps,
   address: ssa.ValueId,
   bytes: ssa.ValueId,
-  alignment: UInt64,
   callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> Option[Unit] {
   let output = mut uses.register_of(definitions, address)?
   let count = use_value(definitions, mut uses, mut selected, bytes)?
-  if alignment <= symbol.malloc_alignment {
-    return select_call(
-      mut uses,
-      mut selected,
-      CallTarget.Function(symbol.buffer_routine_symbol(symbol.BufferRoutine.Allocate)),
-      arguments: [word_argument(count)],
-      results: [word_argument(output)],
-      convention: signature.Convention.Native,
-      callee_clobbers,
-    )
-  }
-  let boundary = load_integer(mut uses, mut selected, bits: alignment)
   select_call(
     mut uses,
     mut selected,
-    CallTarget.Function(symbol.buffer_routine_symbol(symbol.BufferRoutine.AllocateAligned)),
-    arguments: [word_argument(count), word_argument(boundary)],
+    CallTarget.Function(symbol.buffer_routine_symbol(symbol.BufferRoutine.Allocate)),
+    arguments: [word_argument(count)],
     results: [word_argument(output)],
-    convention: signature.Convention.Cold,
+    convention: signature.Convention.Native,
     callee_clobbers,
   )
 }
@@ -7355,6 +7354,10 @@ fn select_ssa_call(
 ) -> Option[Unit]
   requires definitions.header.knows(callee)
 {
+  if definitions.header.find_defined(callee) == Some(symbol.Symbol.Machine(symbol.MachineRoutine.ReadThreadPointer)) {
+    mut selected.add(Instruction.LoadThreadPointer(mut uses.register_of(definitions, results.first()?)?))
+    return Some(Unit)
+  }
   let passed = typed_registers(definitions, mut uses, mut selected, arguments)?
   let target: CallTarget[Operand] = match callee {
     Declared(function) => match definitions.header.function(function) {
@@ -7402,15 +7405,16 @@ fn select_effect(
       bytes,
       is_disjoint: definitions.region(contents.output)? != definitions.region(source_contents)?,
     )?
-    Allocate(address, bytes, alignment, ..) =>
-      select_allocation(definitions, mut uses, mut selected, address, bytes, alignment, callee_clobbers)?
-    Free(address, ..) => {
+    Allocate(address, bytes, ..) =>
+      select_allocation(definitions, mut uses, mut selected, address, bytes, callee_clobbers)?
+    Free(address, bytes, ..) => {
       let freed = use_value(definitions, mut uses, mut selected, address)?
+      let count = use_value(definitions, mut uses, mut selected, bytes)?
       select_call(
         mut uses,
         mut selected,
         CallTarget.Function(symbol.buffer_routine_symbol(symbol.BufferRoutine.Free)),
-        arguments: [word_argument(freed)],
+        arguments: [word_argument(freed), word_argument(count)],
         results: [],
         convention: signature.Convention.Native,
         callee_clobbers,
@@ -8771,7 +8775,7 @@ public fn generate(
   generate_with_clobbers(function, placement, name, system, level, callee_clobbers: [:]).fragment
 }
 
-public fn generate_machine_routine(routine: symbol.MachineRoutine, system: System, level: Level) -> object.Fragment
+public fn generate_machine_routine(routine: symbol.AssembledRoutine, system: System, level: Level) -> object.Fragment
   uses Panic
 {
   let assembled = assemble_routine(routine, system, level)

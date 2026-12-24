@@ -6,6 +6,7 @@ use backend.layout
 use backend.linker
 use backend.object
 use backend.routines
+use backend.runtime.allocator
 use backend.scalar
 use backend.signature
 use backend.sites
@@ -241,7 +242,7 @@ test "a size overflow while resizing a buffer prints the callers of the resize" 
     build_frames(mut program.simulation, [foreign_address, program.failing + 0x100, program.calling + 0x20]),
   )
   expect_unreachable(
-    mut program.simulation.run(routines.Routine.ResizeBuffer, [8, 0, UInt64.maximum, 8, 8, program.site]),
+    mut program.simulation.run(routines.Routine.ResizeBuffer, [8, 0, UInt64.maximum, 8, program.site]),
   )
   expect_failure(
     program.simulation,
@@ -260,32 +261,208 @@ test "a failed assertion prints no callers" uses Panic, RunForever {
   expect_failure(program.simulation, "assertion failed: boom\n  at main.strat:1:1\n", status: 1)
 }
 
-test "an allocation returns fresh memory" uses Panic, RunForever {
-  var simulation = Simulation.create()
-  assert mut simulation.call(routines.Routine.AllocateBuffer, [24]) != 0
-  assert simulation.cell(live_blocks_cell) == 1
+let megabyte: UInt64 = 1048576
+
+fn Simulation.allocate(mut self, bytes: UInt64) -> UInt64
+  uses Panic, RunForever
+{
+  mut self.call(routines.Routine.AllocateBuffer, [bytes])
 }
 
-test "an allocation beyond the alignment of malloc is aligned" uses Panic, RunForever {
-  var simulation = Simulation.create()
-  let address = mut simulation.call(routines.Routine.AllocateAligned, [24, 64])
-  assert address % 64 == 0
-  assert simulation.cell(live_blocks_cell) == 1
-  assert mut simulation.static_word(routines.StaticObject.LiveBlocks) == 1
+fn Simulation.free(mut self, block: UInt64, bytes: UInt64)
+  uses Panic, RunForever
+{
+  if mut self.run(routines.Routine.FreeBuffer, [block, bytes]) != Ok([]) { Panic.crash("the free did not return") }
 }
 
-test "buffer allocation uses no stack slot" uses Panic {
-  let Ok(lowered) = lower_routine(routines.Routine.AllocateBuffer, test_system, counts_blocks: false) else {
-    Panic.crash("the routine has no body")
+fn Simulation.allocate_each(mut self, bytes: UInt64, count: UInt64) -> List[UInt64]
+  uses Panic, RunForever
+{
+  var blocks: List[UInt64] = []
+  for _ in 0..count { mut blocks.push(mut self.allocate(bytes)) }
+  own blocks
+}
+
+fn Simulation.free_each(mut self, blocks: List[UInt64], bytes: UInt64)
+  uses Panic, RunForever
+{
+  for block in blocks { mut self.free(block, bytes) }
+}
+
+fn Simulation.resize(mut self, buffer: UInt64, old_bytes: UInt64, bytes: UInt64) -> UInt64
+  uses Panic, RunForever
+{
+  mut self.call(routines.Routine.ResizeBuffer, [buffer, old_bytes, bytes, 1, 0])
+}
+
+fn count_distinct(blocks: List[UInt64]) -> UInt64 {
+  var distinct: Set[UInt64] = []
+  for block in blocks { mut distinct.insert(block) }
+  distinct.length()
+}
+
+test "allocated blocks are aligned and do not overlap" uses Panic, RunForever {
+  var simulation = Simulation.create()
+  var blocks = mut simulation.allocate_each(bytes: 40, count: 200)
+  assert blocks.all(fn(block) { block % 16 == 0 })
+  mut blocks.sort()
+  for index in 1..blocks.length() { assert blocks[index] - blocks[index - 1] >= 48 }
+}
+
+test "a request of one more byte than a block size takes the next block size" uses Panic, RunForever {
+  let words = allocator.list_block_class_words()
+  let words_per_class: UInt64 = 4
+  var simulation = Simulation.create()
+  for class in 1..words.length() / words_per_class {
+    let smaller = words[(class - 1) * words_per_class]
+    let size = words[class * words_per_class]
+    let block = mut simulation.allocate(smaller + 1)
+    assert mut simulation.resize(block, old_bytes: smaller + 1, bytes: size) == block
+    assert mut simulation.resize(block, old_bytes: size, bytes: smaller) != block
   }
-  assert build_routine_ssa(lowered).header.slots.is_empty()
 }
 
-test "overaligned allocation without memory ends the program with status 101" uses Panic, RunForever {
+test "a freed block is the next one allocated" uses Panic, RunForever {
   var simulation = Simulation.create()
-  mut simulation.memory.write(refuses_memory_cell, word: 1)
-  assert mut simulation.run(routines.Routine.AllocateAligned, [24, 64]) == Err(interpreter.Fault.ReachedUnreachable)
-  expect_failure(simulation, "panic: out of memory\n", status: 101)
+  let block = mut simulation.allocate(24)
+  mut simulation.free(block, 24)
+  assert mut simulation.allocate(32) == block
+}
+
+test "an empty request has a block that can be freed" uses Panic, RunForever {
+  var simulation = Simulation.create()
+  let block = mut simulation.allocate(0)
+  mut simulation.free(block, 0)
+  assert mut simulation.allocate(1) == block
+}
+
+test "blocks freed by another thread serve that thread" uses Panic, RunForever {
+  var simulation = Simulation.create()
+  let blocks = mut simulation.allocate_each(bytes: 64, count: 300)
+  let _ = mut simulation.enter_new_thread()
+  mut simulation.free_each(blocks, 64)
+  let reused = mut simulation.allocate_each(bytes: 64, count: 300)
+  assert count_distinct(reused) == 300 && reused.all(fn(block) { blocks.contains(block) })
+}
+
+test "a thread that ends gives its free blocks to the others" uses Panic, RunForever {
+  var simulation = Simulation.create()
+  let ending = mut simulation.enter_new_thread()
+  let blocks = mut simulation.allocate_each(bytes: 2048, count: 8)
+  mut simulation.free_each(blocks, 2048)
+  assert mut simulation.run(routines.Routine.DestroyThread, [ending]) == Ok([])
+  let _ = mut simulation.enter_new_thread()
+  assert blocks.contains(mut simulation.allocate(2048))
+}
+
+test "a thread that frees after its end is adopted again" uses Panic, RunForever {
+  var simulation = Simulation.create()
+  let ending = mut simulation.enter_new_thread()
+  let block = mut simulation.allocate(100)
+  assert mut simulation.run(routines.Routine.DestroyThread, [ending]) == Ok([])
+  mut simulation.free(block, 100)
+  assert mut simulation.allocate(100) == block
+}
+
+test "adjacent free runs merge" uses Panic, RunForever {
+  var simulation = Simulation.create()
+  let runs = mut simulation.allocate_each(bytes: megabyte, count: 3)
+  let end = runs[2] + megabyte
+  for run in [runs[0], runs[2], runs[1]] { mut simulation.free(run, megabyte) }
+  let merged = mut simulation.allocate(6 * megabyte)
+  assert merged == runs[0] && merged + 6 * megabyte > end
+}
+
+test "the runs of a program that frees them all are allocated again without new mappings" uses Panic, RunForever {
+  var simulation = Simulation.create()
+  mut simulation.free_each(mut simulation.allocate_each(bytes: 5 * megabyte, count: 3), 5 * megabyte)
+  let mapped = simulation.cell(mapped_bytes_cell)
+  let _ = mut simulation.allocate_each(bytes: 5 * megabyte, count: 3)
+  assert simulation.cell(mapped_bytes_cell) == mapped
+}
+
+test "a chunk is aligned to its size and the rest of its mapping is returned" uses Panic, RunForever {
+  var simulation = Simulation.create()
+  let mapped = simulation.cell(mapped_bytes_cell)
+  let _ = mut simulation.allocate(allocator.granule_bytes * 3)
+  assert simulation.cell(mapped_bytes_cell) - mapped == allocator.chunk_bytes + signal_stack_size
+    || simulation.cell(mapped_bytes_cell) - mapped == allocator.chunk_bytes
+}
+
+test "free runs beyond the retained memory are purged" uses Panic, RunForever {
+  var simulation = Simulation.create()
+  let runs = mut simulation.allocate_each(bytes: 8 * megabyte, count: 6)
+  let advised = simulation.cell(advised_bytes_cell)
+  mut simulation.free_each(runs, 8 * megabyte)
+  assert simulation.cell(advised_bytes_cell) >= advised + 32 * megabyte
+}
+
+test "a mapping of its own is returned when it is freed" uses Panic, RunForever {
+  var simulation = Simulation.create()
+  let mapped = simulation.cell(mapped_bytes_cell)
+  let block = mut simulation.allocate(9 * megabyte)
+  assert simulation.cell(mapped_bytes_cell) == mapped + 9 * megabyte
+  mut simulation.free(block, 9 * megabyte)
+  assert simulation.cell(mapped_bytes_cell) == mapped
+}
+
+fn expect_retained(old_bytes: UInt64, bytes: UInt64)
+  uses Panic, RunForever
+{
+  var simulation = Simulation.create()
+  let buffer = mut simulation.allocate(old_bytes)
+  let last = ordering.min(old_bytes, bytes) - 8
+  mut simulation.memory.write(buffer, word: 5)
+  mut simulation.memory.write(buffer + last, word: 6)
+  let resized = mut simulation.resize(buffer, old_bytes, bytes)
+  if simulation.cell(resized) != 5 || simulation.cell(resized + last) != 6 {
+    Panic.crash("resizing from ${old_bytes} to ${bytes} bytes lost elements")
+  }
+}
+
+test "resizing between blocks, runs and mappings keeps the elements" uses Panic, RunForever {
+  expect_retained(old_bytes: 16, bytes: 64)
+  expect_retained(old_bytes: 64, bytes: 16)
+  expect_retained(old_bytes: 32768, bytes: 65536)
+  expect_retained(old_bytes: 65536, bytes: 1024)
+}
+
+test "a run grows in place into a free neighbor" uses Panic, RunForever {
+  var simulation = Simulation.create()
+  let run = mut simulation.allocate(megabyte)
+  assert mut simulation.resize(run, old_bytes: megabyte, bytes: 2 * megabyte) == run
+}
+
+test "a run that shrinks frees its end" uses Panic, RunForever {
+  var simulation = Simulation.create()
+  let run = mut simulation.allocate(2 * megabyte)
+  assert mut simulation.resize(run, old_bytes: 2 * megabyte, bytes: megabyte) == run
+  assert mut simulation.resize(run, old_bytes: megabyte, bytes: 4 * megabyte) == run
+}
+
+test "a mapping grows by moving its pages" uses Panic, RunForever {
+  var simulation = Simulation.create()
+  let mapped = simulation.cell(mapped_bytes_cell)
+  let buffer = mut simulation.allocate(9 * megabyte)
+  mut simulation.memory.write(buffer, word: 5)
+  let resized = mut simulation.resize(buffer, old_bytes: 9 * megabyte, bytes: 18 * megabyte)
+  assert simulation.cell(resized) == 5 && simulation.cell(mapped_bytes_cell) == mapped + 18 * megabyte
+}
+
+test "resizing a buffer to no capacity frees it" uses Panic, RunForever {
+  var simulation = Simulation.create()
+  let buffer = mut simulation.allocate(16)
+  assert mut simulation.resize(buffer, old_bytes: 16, bytes: 0) % 16 == 0
+  assert mut simulation.static_word(routines.StaticObject.LiveBlocks) == 0
+}
+
+test "the fast paths use no stack slot" uses Panic {
+  for routine in [routines.Routine.AllocateBuffer, routines.Routine.FreeBuffer] {
+    let Ok(lowered) = lower_routine(routine, test_system, counts_blocks: false) else {
+      Panic.crash("the routine has no body")
+    }
+    assert build_routine_ssa(lowered).header.slots.is_empty()
+  }
 }
 
 test "an allocation without memory ends the program with status 101" uses Panic, RunForever {
@@ -295,91 +472,39 @@ test "an allocation without memory ends the program with status 101" uses Panic,
   expect_failure(simulation, "panic: out of memory\n", status: 101)
 }
 
-fn filled_buffer(simulation: mut Simulation, alignment: UInt64) -> UInt64
-  uses Panic, RunForever
-{
-  let buffer = if alignment <= symbol.malloc_alignment {
-    mut simulation.call(routines.Routine.AllocateBuffer, [16])
-  } else {
-    mut simulation.call(routines.Routine.AllocateAligned, [16, alignment])
-  }
-  mut simulation.memory.write(buffer, word: 5)
-  mut simulation.memory.write(buffer + 8, word: 6)
-  buffer
-}
-
-test "growing a buffer keeps its elements" uses Panic, RunForever {
-  var simulation = Simulation.create()
-  let buffer = filled_buffer(mut simulation, alignment: 8)
-  let grown = mut simulation.call(routines.Routine.ResizeBuffer, [buffer, 2, 4, 8, 8, 0])
-  assert simulation.cell(grown) == 5 && simulation.cell(grown + 8) == 6
-  assert simulation.cell(live_blocks_cell) == 1
-}
-
-test "growing an overaligned buffer keeps its elements and frees the old memory" uses Panic, RunForever {
-  var simulation = Simulation.create()
-  let buffer = filled_buffer(mut simulation, alignment: 64)
-  let grown = mut simulation.call(routines.Routine.ResizeBuffer, [buffer, 2, 4, 8, 64, 0])
-  assert grown % 64 == 0 && simulation.cell(grown) == 5 && simulation.cell(grown + 8) == 6
-  assert simulation.cell(live_blocks_cell) == 1
-}
-
-test "resizing an empty buffer allocates" uses Panic, RunForever {
-  var simulation = Simulation.create()
-  let _ = mut simulation.call(routines.Routine.ResizeBuffer, [8, 0, 4, 8, 8, 0])
-  assert simulation.cell(live_blocks_cell) == 1
-}
-
-test "resizing a buffer to no capacity frees it and returns its alignment as the address" uses Panic, RunForever {
-  var simulation = Simulation.create()
-  let buffer = filled_buffer(mut simulation, alignment: 8)
-  assert mut simulation.call(routines.Routine.ResizeBuffer, [buffer, 2, 0, 8, 8, 0]) == 8
-  assert simulation.cell(live_blocks_cell) == 0
-}
-
 test "a buffer whose size exceeds the address space panics at the caller's site" uses Panic, RunForever {
   var simulation = Simulation.create()
   let site = mut simulation.site()
-  assert mut simulation.run(routines.Routine.ResizeBuffer, [8, 0, UInt64.maximum, 8, 8, site])
+  assert mut simulation.run(routines.Routine.ResizeBuffer, [8, 0, UInt64.maximum, 8, site])
     == Err(interpreter.Fault.ReachedUnreachable)
   expect_failure(simulation, "panic: out of memory\n  at main.strat:3:7\n", status: 101)
 }
 
-fn count_blocks_after(routine: routines.Routine, arguments: List[UInt64]) -> UInt64
-  uses Panic, RunForever
-{
+test "a mapping that is refused while resizing panics at the caller's site" uses Panic, RunForever {
   var simulation = Simulation.create()
-  let _ = mut simulation.run(routine, arguments)
-  mut simulation.static_word(routines.StaticObject.LiveBlocks)
+  let site = mut simulation.site()
+  mut simulation.memory.write(refuses_memory_cell, word: 1)
+  assert mut simulation.run(routines.Routine.ResizeBuffer, [8, 0, 9 * megabyte, 1, site])
+    == Err(interpreter.Fault.ReachedUnreachable)
+  expect_failure(simulation, "panic: out of memory\n  at main.strat:3:7\n", status: 101)
 }
 
-test "a test image counts an allocated buffer" uses Panic, RunForever {
-  assert count_blocks_after(routines.Routine.AllocateBuffer, [24]) == 1
-}
-
-test "a test image counts the first allocation of a resized buffer" uses Panic, RunForever {
-  assert count_blocks_after(routines.Routine.ResizeBuffer, [8, 0, 4, 8, 8, 0]) == 1
-}
-
-test "growing an allocated buffer leaves the count of a test image unchanged" uses Panic, RunForever {
+test "a test image counts the blocks that are allocated and not freed" uses Panic, RunForever {
   var simulation = Simulation.create()
-  let buffer = filled_buffer(mut simulation, alignment: 64)
-  let _ = mut simulation.call(routines.Routine.ResizeBuffer, [buffer, 2, 4, 8, 64, 0])
-  assert mut simulation.static_word(routines.StaticObject.LiveBlocks) == 1
-}
-
-test "a test image counts a freed buffer" uses Panic, RunForever {
-  var simulation = Simulation.create()
-  let buffer = filled_buffer(mut simulation, alignment: 8)
-  assert mut simulation.run(routines.Routine.FreeBuffer, [buffer]) == Ok([])
+  let block = mut simulation.allocate(24)
+  let buffer = mut simulation.resize(16, old_bytes: 0, bytes: 9 * megabyte)
+  let grown = mut simulation.resize(block, old_bytes: 24, bytes: 100)
+  assert mut simulation.static_word(routines.StaticObject.LiveBlocks) == 2
+  mut simulation.free(grown, 100)
+  mut simulation.free(buffer, 9 * megabyte)
   assert mut simulation.static_word(routines.StaticObject.LiveBlocks) == 0
 }
 
-test "freeing a buffer releases its memory" uses Panic, RunForever {
+test "a test image reports a block that is freed with the size of another class" uses Panic, RunForever {
   var simulation = Simulation.create()
-  let buffer = filled_buffer(mut simulation, alignment: 8)
-  assert mut simulation.run(routines.Routine.FreeBuffer, [buffer]) == Ok([])
-  assert simulation.cell(live_blocks_cell) == 0
+  let block = mut simulation.allocate(24)
+  expect_unreachable(mut simulation.run(routines.Routine.FreeBuffer, [block, 48]))
+  expect_failure(simulation, "panic: ${wrong_free}\n", status: 101)
 }
 
 fn fail_at_site(simulation: mut Simulation, routine: routines.Routine, message: String)
@@ -586,27 +711,15 @@ test "only a test image refers to the count of live blocks" uses Panic {
 
 test "only the last release of a shared value reports that it was the last" uses Panic, RunForever {
   var simulation = Simulation.create()
-  let value = mut simulation.call(routines.Routine.AllocateShared, [16, 8])
+  let value = mut simulation.call(routines.Routine.AllocateShared, [16])
   assert mut simulation.run(routines.Routine.RetainShared, [value]) == Ok([])
   assert mut simulation.call(routines.Routine.ReleaseShared, [value]) == 0
   assert mut simulation.call(routines.Routine.ReleaseShared, [value]) == 1
 }
 
-test "a shared value has the alignment that its type needs" uses Panic, RunForever {
-  var simulation = Simulation.create()
-  assert mut simulation.call(routines.Routine.AllocateShared, [16, 64]) % 64 == 0
-}
-
-test "freeing a shared value frees its block" uses Panic, RunForever {
-  var simulation = Simulation.create()
-  let value = mut simulation.call(routines.Routine.AllocateShared, [16, 8])
-  assert mut simulation.run(routines.Routine.FreeShared, [value]) == Ok([])
-  assert simulation.cell(live_blocks_cell) == 0
-}
-
 test "a test image counts the block of a shared value until it is freed" uses Panic, RunForever {
   var simulation = Simulation.create()
-  let value = mut simulation.call(routines.Routine.AllocateShared, [16, 8])
+  let value = mut simulation.call(routines.Routine.AllocateShared, [16])
   assert mut simulation.static_word(routines.StaticObject.LiveBlocks) == 1
   assert mut simulation.run(routines.Routine.FreeShared, [value]) == Ok([])
   assert mut simulation.static_word(routines.StaticObject.LiveBlocks) == 0
@@ -614,7 +727,7 @@ test "a test image counts the block of a shared value until it is freed" uses Pa
 
 let output_length_cell: UInt64 = 0x10
 
-let live_blocks_cell: UInt64 = 0x20
+let mapped_bytes_cell: UInt64 = 0x20
 
 let exit_status_cell: UInt64 = 0x30
 
@@ -627,6 +740,8 @@ let interruptions_cell: UInt64 = 0x60
 let errno_cell: UInt64 = 0x70
 
 let thread_cell: UInt64 = 0x80
+
+let advised_bytes_cell: UInt64 = 0x90
 
 let detached_cell: UInt64 = 0xB0
 
@@ -690,7 +805,8 @@ fn Simulation.create() -> Simulation
   }
   for cell in [
     output_length_cell,
-    live_blocks_cell,
+    mapped_bytes_cell,
+    advised_bytes_cell,
     refuses_memory_cell,
     write_limit_cell,
     interruptions_cell,
@@ -701,29 +817,44 @@ fn Simulation.create() -> Simulation
   }
   var simulation = Simulation(own functions, own memory)
   mut simulation.set_frame(0)
+  let _ = mut simulation.enter_new_thread()
   mut simulation.set_static(routines.StaticObject.StackBytes, 65536)
   mut simulation.set_static(routines.StaticObject.StackGuard, 4096)
   own simulation
 }
 
-fn return_frame(frame: UInt64) -> ssa.Draft
+fn return_pointer(routine: symbol.MachineRoutine, address: UInt64) -> ssa.Draft
   uses Panic
 {
   var body = Body.create(
     layout.Layouts.create(scalar.PointerWidth.Bits64),
-    define_native(symbol.Symbol.Machine(symbol.MachineRoutine.ReadFramePointer), [], returned: Some(pointer)),
+    define_native(symbol.Symbol.Machine(routine), [], returned: Some(pointer)),
     test_system,
   )
-  let address = mut body.constant(pointer, bits: frame)
-  mut body.return_values([address])
+  mut body.return_values([mut body.constant(pointer, bits: address)])
   build_finished_ssa(own body)
 }
 
 fn Simulation.set_frame(mut self, frame: UInt64)
   uses Panic
 {
-  let draft = return_frame(frame)
+  let draft = return_pointer(symbol.MachineRoutine.ReadFramePointer, address: frame)
   mut self.functions.insert(draft.header.function.symbol, copy draft)
+}
+
+fn Simulation.set_thread(mut self, thread: UInt64)
+  uses Panic
+{
+  let draft = return_pointer(symbol.MachineRoutine.ReadThreadPointer, address: thread + routines.thread_size)
+  mut self.functions.insert(draft.header.function.symbol, copy draft)
+}
+
+fn Simulation.enter_new_thread(mut self) -> UInt64
+  uses Panic
+{
+  let thread = mut self.memory.map(routines.thread_size, alignment: 16)
+  mut self.set_thread(thread)
+  thread
 }
 
 fn Simulation.static(mut self, object: routines.StaticObject) -> UInt64
@@ -843,23 +974,14 @@ fn copy_written(memory: mut interpreter.Memory, target: UInt64, source: UInt64, 
   }
 }
 
-fn allocate_block(memory: mut interpreter.Memory, bytes: UInt64, alignment: UInt64) -> UInt64
+fn map_memory(memory: mut interpreter.Memory, bytes: UInt64) -> UInt64
   uses Panic
 {
   if read_cell(memory, refuses_memory_cell) != 0 {
-    return 0
+    return UInt64.maximum
   }
-  change_cell(mut memory, live_blocks_cell, difference: 1)
-  mut memory.allocate_aligned(bytes, alignment)
-}
-
-fn free_block(memory: mut interpreter.Memory, address: UInt64)
-  uses Panic
-{
-  if mut memory.free(address) is Err(_) {
-    Panic.crash("address ${address} is not a live block")
-  }
-  change_cell(mut memory, live_blocks_cell, difference: UInt64.maximum)
+  change_cell(mut memory, mapped_bytes_cell, difference: bytes)
+  mut memory.map(bytes, alignment: space_page)
 }
 
 fn write_output(memory: mut interpreter.Memory, address: UInt64, length: UInt64) -> UInt64
@@ -884,36 +1006,6 @@ fn simulate_libc(imported: symbol.Import, arguments: List[UInt64], memory: mut i
   uses Panic
 {
   match imported.name.text {
-    "malloc" => [allocate_block(mut memory, arguments[0], alignment: 16)]
-    "calloc" => {
-      let bytes = arguments[0] * arguments[1]
-      let block = allocate_block(mut memory, bytes, alignment: 16)
-      if block != 0 {
-        mut memory.write_bytes(block, List.filled(0, count: bytes))
-      }
-      [block]
-    }
-    "realloc" => {
-      let block = allocate_block(mut memory, arguments[1], alignment: 16)
-      if block != 0 {
-        let previous_bytes = memory.block_size(arguments[0]).expect("the block is live")
-        copy_written(mut memory, target: block, source: arguments[0], count: ordering.min(previous_bytes, arguments[1]))
-        free_block(mut memory, arguments[0])
-      }
-      [block]
-    }
-    "posix_memalign" => {
-      let block = allocate_block(mut memory, arguments[2], alignment: arguments[1])
-      if block == 0 {
-        return [12]
-      }
-      mut memory.write(arguments[0], word: block)
-      [0]
-    }
-    "free" => {
-      free_block(mut memory, arguments[0])
-      []
-    }
     "memset" => {
       mut memory.write_bytes(arguments[0], List.filled(integers.from_integer(arguments[1] % 256), count: arguments[2]))
       [arguments[0]]
@@ -936,7 +1028,21 @@ fn simulate_libc(imported: symbol.Import, arguments: List[UInt64], memory: mut i
       mut memory.write(exit_status_cell, word: arguments[0])
       []
     }
-    "mmap" => [mut memory.allocate(arguments[1])]
+    "mmap" => [map_memory(mut memory, arguments[1])]
+    "munmap" => {
+      change_cell(mut memory, mapped_bytes_cell, difference: integers.wrapping_subtract(0, arguments[1]))
+      [0]
+    }
+    "madvise" => {
+      change_cell(mut memory, advised_bytes_cell, difference: arguments[1])
+      [0]
+    }
+    "mremap" => {
+      let moved = map_memory(mut memory, arguments[2])
+      copy_written(mut memory, target: moved, source: arguments[0], count: space_page)
+      change_cell(mut memory, mapped_bytes_cell, difference: integers.wrapping_subtract(0, arguments[1]))
+      [moved]
+    }
     "mprotect" => [0]
     "sigaltstack" => {
       if arguments[0] != 0 {
@@ -951,7 +1057,6 @@ fn simulate_libc(imported: symbol.Import, arguments: List[UInt64], memory: mut i
       mut memory.write(closed_cell, word: arguments[0])
       [0]
     }
-    "pthread_getspecific" => [read_cell(memory, thread_cell)]
     "pthread_self" => [77]
     "pthread_detach" => {
       mut memory.write(detached_cell, word: arguments[0])
@@ -969,8 +1074,7 @@ fn simulate_libc(imported: symbol.Import, arguments: List[UInt64], memory: mut i
     | "pthread_sigmask"
     | "sigfillset"
     | "sigdelset"
-    | "sigaction"
-    | "munmap" => [0]
+    | "sigaction" => [0]
     _ => Panic.crash("${imported.name.text} is not simulated")
   }
 }
@@ -1047,43 +1151,28 @@ fn suspend_coroutine(body: mut Body, environment: ssa.ValueId) {
   mut body.run(Target.Routine(routines.Routine.SuspendCoroutine), [])
 }
 
-fn adopt_simulated_thread(simulation: mut Simulation) -> UInt64
-  uses Panic
-{
-  let size = thread_size
-  let thread = mut simulation.memory.allocate(size)
-  for index in 0..size / 8 {
-    mut simulation.memory.write(thread + index * 8, word: 0)
-  }
-  mut simulation.memory.write(thread_cell, word: thread)
-  thread
-}
-
 test "a thread whose signal stack is refused goes on without one" uses Panic, RunForever {
   var simulation = Simulation.create()
   mut simulation.memory.write_scalar(int, signal_stack_status_cell, bits: 0xFFFF_FFFF)
   assert mut simulation.run(routines.Routine.AdoptThread, []) == Ok([])
-  assert simulation.cell(live_blocks_cell) == 1
-  assert simulation.cell(simulation.cell(thread_cell) + thread_signal_stack) == 0
 }
 
-test "a coroutine that suspends stays allocated and leaves its resumer current" uses Panic, RunForever {
+test "a coroutine that suspends keeps its stack and leaves its resumer current" uses Panic, RunForever {
   var simulation = Simulation.create()
-  let thread = adopt_simulated_thread(mut simulation)
+  let thread = mut simulation.enter_new_thread()
   let code = define_code(mut simulation, suspend_coroutine)
   let coroutine = mut simulation.call(routines.Routine.StartCoroutine, [code, 0, 13])
   assert mut simulation.call(routines.Routine.ResumeCoroutine, [coroutine]) == 1
-  assert simulation.cell(thread + thread_coroutine) == 0 && simulation.cell(live_blocks_cell) == 1
+  assert simulation.cell(thread + thread_coroutine) == 0
+  assert mut simulation.static_word(routines.StaticObject.StackCacheLength) == 0
 }
 
-test "a coroutine that ends frees its record and caches its stack" uses Panic, RunForever {
+test "a coroutine that ends caches its stack" uses Panic, RunForever {
   var simulation = Simulation.create()
-  let _ = adopt_simulated_thread(mut simulation)
   let code = define_code(mut simulation, suspend_coroutine)
   let coroutine = mut simulation.call(routines.Routine.StartCoroutine, [code, 0, 13])
   assert mut simulation.call(routines.Routine.ResumeCoroutine, [coroutine]) == 1
   assert mut simulation.call(routines.Routine.ResumeCoroutine, [coroutine]) == 0
-  assert simulation.cell(live_blocks_cell) == 0
   assert mut simulation.static_word(routines.StaticObject.StackCacheLength) == 1
 }
 
@@ -1100,7 +1189,6 @@ test "a released stack is acquired again" uses Panic, RunForever {
 
 test "a suspension outside a coroutine reports a compiler bug" uses Panic, RunForever {
   var simulation = Simulation.create()
-  let _ = adopt_simulated_thread(mut simulation)
   assert mut simulation.run(routines.Routine.SuspendCoroutine, []) == Err(interpreter.Fault.ReachedUnreachable)
   expect_failure(simulation, "panic: ${compiler_bug}\n", status: 101)
 }
@@ -1109,7 +1197,7 @@ fn handle_fault_at(address_below_stack: UInt64) -> (Simulation, Result[List[UInt
   uses Panic, RunForever
 {
   var simulation = Simulation.create()
-  let thread = adopt_simulated_thread(mut simulation)
+  let thread = mut simulation.enter_new_thread()
   let coroutine = mut simulation.memory.allocate(coroutine_size)
   mut simulation.memory.write(coroutine + coroutine_stack, word: 0x500000)
   mut simulation.memory.write(thread + thread_coroutine, word: coroutine)
@@ -1131,7 +1219,7 @@ test "a fault in the guard when the failure text is locked writes directly witho
   var simulation = Simulation.create()
   mut simulation.set_static(routines.StaticObject.FailureTextLock, 1)
   let text_address = mut simulation.static(routines.StaticObject.FailureText)
-  let thread = adopt_simulated_thread(mut simulation)
+  let thread = mut simulation.enter_new_thread()
   let coroutine = mut simulation.memory.allocate(coroutine_size)
   mut simulation.memory.write(coroutine + coroutine_stack, word: 0x500000)
   mut simulation.memory.write(thread + thread_coroutine, word: coroutine)
@@ -1165,40 +1253,26 @@ test "program start registers the thread destructor with pthread_key_create" use
   }
 }
 
-test "destroying an adopted thread disables its signal stack and frees both allocations" uses Panic, RunForever {
+test "destroying an adopted thread disables its signal stack and returns its mapping" uses Panic, RunForever {
   var simulation = Simulation.create()
+  let mapped = simulation.cell(mapped_bytes_cell)
+  let thread = mut simulation.enter_new_thread()
   assert mut simulation.run(routines.Routine.AdoptThread, []) == Ok([])
-  let thread = simulation.cell(thread_cell)
-  assert simulation.cell(live_blocks_cell) == 2
+  assert simulation.cell(mapped_bytes_cell) == mapped + signal_stack_size
   assert mut simulation.run(routines.Routine.DestroyThread, [thread]) == Ok([])
   assert simulation.cell(signal_stack_flags_cell)
     == system_library.evaluate_constant(system_library.Constant.DisableSignalStack, test_system.os).to_unsigned_bits()
-  assert simulation.cell(live_blocks_cell) == 0
+  assert simulation.cell(mapped_bytes_cell) == mapped
 }
 
-test "destroying a thread whose signal stack cannot be disabled frees only the thread record" uses Panic, RunForever {
+test "destroying a thread whose signal stack cannot be disabled leaves its mapping" uses Panic, RunForever {
   var simulation = Simulation.create()
+  let mapped = simulation.cell(mapped_bytes_cell)
+  let thread = mut simulation.enter_new_thread()
   assert mut simulation.run(routines.Routine.AdoptThread, []) == Ok([])
-  let thread = simulation.cell(thread_cell)
   mut simulation.memory.write_scalar(int, signal_stack_status_cell, bits: 0xFFFF_FFFF)
   assert mut simulation.run(routines.Routine.DestroyThread, [thread]) == Ok([])
-  assert simulation.cell(live_blocks_cell) == 1
-}
-
-test "destroying a thread without a signal stack frees its record" uses Panic, RunForever {
-  var simulation = Simulation.create()
-  mut simulation.memory.write_scalar(int, signal_stack_status_cell, bits: 0xFFFF_FFFF)
-  assert mut simulation.run(routines.Routine.AdoptThread, []) == Ok([])
-  let thread = simulation.cell(thread_cell)
-  assert simulation.cell(live_blocks_cell) == 1
-  assert mut simulation.run(routines.Routine.DestroyThread, [thread]) == Ok([])
-  assert simulation.cell(live_blocks_cell) == 0
-}
-
-test "destroying a null thread does nothing" uses Panic, RunForever {
-  var simulation = Simulation.create()
-  assert mut simulation.run(routines.Routine.DestroyThread, [0]) == Ok([])
-  assert simulation.cell(live_blocks_cell) == 0
+  assert simulation.cell(mapped_bytes_cell) == mapped + signal_stack_size
 }
 
 test "a fault below the guard returns to the default disposition" uses Panic, RunForever {
