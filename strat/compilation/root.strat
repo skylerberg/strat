@@ -95,11 +95,32 @@ public fn prepare_inputs(
   Ok(list_loaded(definitions, required))
 }
 
-let definitions_per_job: UInt64 = 64
+let rows_per_job: UInt64 = 64
 
-fn decode_definitions(rows: List[database.StageBlob]) -> Result[List[core.Definition], kv.Error] {
-  var decoded: List[core.Definition] = List.with_capacity(rows.length())
-  for row in rows { mut decoded.push(workspace.decode_definition(row.definition_id, row.blob)?) }
+fn decode_each[Decoded: Storable](
+  rows: List[database.StageBlob], decode: fn(database.StageBlob) -> Result[Decoded, kv.Error],
+) -> Result[List[Decoded], kv.Error] {
+  var decoded: List[Decoded] = List.with_capacity(rows.length())
+  for row in rows { mut decoded.push(decode(row)?) }
+  Ok(own decoded)
+}
+
+fn decode_rows[Decoded: Storable](
+  rows: List[database.StageBlob],
+  worker_count: UInt64,
+  decode: fn(database.StageBlob) -> Result[Decoded, kv.Error],
+) -> Result[List[Decoded], kv.Error]
+  uses Panic, RunForever, Tasks
+{
+  let job_count = (rows.length() + rows_per_job - 1) / rows_per_job
+  let jobs = List.generate(job_count, fn(job) { job })
+  var decoded: List[Decoded] = List.with_capacity(rows.length())
+  for listed in own schedule.run_each(own jobs, worker_count, weigh: fn(_) { 1 }, work: fn(job) {
+    let start = job * rows_per_job
+    decode_each(rows[start..ordering.min(start + rows_per_job, rows.length())], decode)
+  }) {
+    mut decoded.append(own listed?)
+  }
   Ok(own decoded)
 }
 
@@ -113,14 +134,10 @@ fn load_closure_definitions(
 {
   let required = list_required(mut store, roots, compiled: [])?
   let rows = workspace.read_required(mut store, mut definitions, required)?
-  let job_count = (rows.length() + definitions_per_job - 1) / definitions_per_job
-  let decoded = schedule.run_each(List.generate(job_count, fn(job) { job }), worker_count, weigh: fn(_) { 1 }, work: fn(job) {
-    let start = job * definitions_per_job
-    decode_definitions(rows[start..ordering.min(start + definitions_per_job, rows.length())])
-  })
-  for listed in own decoded {
-    for definition in own listed? { mut definitions.insert(own definition) }
-  }
+  let decoded = decode_rows(rows, worker_count, decode: fn(row) {
+    workspace.decode_definition(row.definition_id, row.blob)
+  })?
+  for definition in own decoded { mut definitions.insert(own definition) }
   Ok(list_loaded(definitions, required))
 }
 
@@ -154,6 +171,24 @@ public fn expand_code(
   RunClosure(own definitions, instances: own loaded, mir_table: own reached_table, own todo_constants)
 }
 
+fn load_closure_sources(
+  store: mut database.Store,
+  file_table: mut locations.SourceMap,
+  core_definitions: core.Program,
+  definitions: List[identity.DefinitionId],
+  worker_count: UInt64,
+) -> Result[Unit, kv.Error]
+  uses Panic, RunForever, Tasks
+{
+  let rows = workspace.load_source_files(mut store, mut file_table, core_definitions, definitions)?
+  let decode = fn(row: database.StageBlob) {
+    workspace.decode_positions(row).map(fn(positions) { (row.definition_id, own positions) })
+  }
+  let decoded = decode_rows(rows, worker_count, decode)?
+  for (definition, positions) in own decoded { workspace.insert_positions(mut file_table, definition, own positions)? }
+  Ok(Unit)
+}
+
 public type RunClosure(
   definitions: List[identity.DefinitionId],
   instances: Set[specialization.Instance],
@@ -178,7 +213,7 @@ public fn load_run_closure(
   let definitions = load_closure_definitions(mut store, mut core_definitions, seeds, worker_count)?
   let roots = program_roots.list_run_roots(core_definitions, entries, includes_tests)
   mut evaluations.load_constants(mut store, core_definitions, fresh: [])?
-  workspace.load_diagnostic_sources(mut store, mut file_table, core_definitions, definitions)?
+  load_closure_sources(mut store, mut file_table, core_definitions, definitions, worker_count)?
   var closure = expand_code(core_definitions, own mir_table, mut evaluations, roots, known: [], worker_count)
   closure.definitions = own definitions
   Ok(own closure)
@@ -769,6 +804,39 @@ public fn prove(
   Ok(Proved(status: own output.status, own proof_graph))
 }
 
+fn decode_facts(row: database.StageBlob) -> Result[(identity.DefinitionId, mir.OwnershipFacts), kv.Error] {
+  let Ok(facts) = binary.decode[mir.OwnershipFacts](row.blob) else {
+    return Err(database.corrupt("Invalid stored ownership facts for ${row.definition_id.stable_key().to_string()}"))
+  }
+  Ok((row.definition_id, own facts))
+}
+
+fn require_facts(
+  definition_ids: List[identity.DefinitionId], facts: Map[identity.DefinitionId, mir.OwnershipFacts],
+) -> Result[Unit, kv.Error] {
+  for definition_id in definition_ids {
+    if !facts.contains(definition_id) {
+      return Err(database.corrupt("Missing ownership facts for ${definition_id.stable_key().to_string()}"))
+    }
+  }
+  Ok(Unit)
+}
+
+public fn RunClosure.load_ownership_facts(
+  self, store: mut database.Store, core_definitions: core.Program, worker_count: UInt64,
+) -> Result[Map[identity.DefinitionId, mir.OwnershipFacts], kv.Error]
+  uses Panic, RunForever, Tasks
+{
+  let required = self.ordinary_bodies(core_definitions)
+  let rows = mut store.list_ownership_facts(required)?
+  var facts: Map[identity.DefinitionId, mir.OwnershipFacts] = Map.with_capacity(rows.length())
+  for (definition, recorded) in own decode_rows(rows, worker_count, decode_facts)? {
+    mut facts.insert(definition, own recorded)
+  }
+  require_facts(required, facts)?
+  Ok(own facts)
+}
+
 public fn load_ownership_facts(
   store: mut database.Store,
   definition_ids: List[identity.DefinitionId],
@@ -777,18 +845,11 @@ public fn load_ownership_facts(
   uses Panic, RunForever
 {
   let required = definition_ids.filter(fn(id) { !ownership_facts.contains(id) })
-  for record in mut store.list_ownership_facts(required)? {
-    let Ok(facts) = binary.decode[mir.OwnershipFacts](record.blob) else {
-      return Err(database.corrupt("Invalid stored ownership facts for ${record.definition_id.stable_key().to_string()}"))
-    }
-    mut ownership_facts.insert(record.definition_id, own facts)
+  for row in mut store.list_ownership_facts(required)? {
+    let (definition, facts) = decode_facts(row)?
+    mut ownership_facts.insert(definition, own facts)
   }
-  for definition_id in definition_ids {
-    if !ownership_facts.contains(definition_id) {
-      return Err(database.corrupt("Missing ownership facts for ${definition_id.stable_key().to_string()}"))
-    }
-  }
-  Ok(Unit)
+  require_facts(definition_ids, ownership_facts)
 }
 
 public type ProofClosure(
