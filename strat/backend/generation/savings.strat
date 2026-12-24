@@ -1,0 +1,197 @@
+use backend.emission
+use backend.ssa
+use standard.numbers.integers
+use standard.ordering
+
+internal type Saving(once: UInt64, looping: UInt64, size: UInt64)
+
+internal type ParameterSavings(constant: Saving, function: Saving, slot: Saving)
+
+let nothing: Saving = Saving(once: 0, looping: 0, size: 0)
+
+internal fn Saving.join(self, other: Saving) -> Option[Saving] {
+  Some(Saving(
+    once: integers.checked_add(self.once, other.once)?,
+    looping: integers.checked_add(self.looping, other.looping)?,
+    size: integers.checked_add(self.size, other.size)?,
+  ))
+}
+
+fn save_at(hotness: emission.Hotness, time: UInt64, size: UInt64) -> Saving {
+  match hotness {
+    Cold => Saving(once: 0, looping: 0, size)
+    Normal => Saving(once: time, looping: 0, size)
+    Loop => Saving(once: 0, looping: time, size)
+  }
+}
+
+type Dependence = Fixed | OnParameter(index: UInt64) | Varying
+
+fn Dependence.join(self, other: Dependence) -> Dependence {
+  match self, other {
+    Fixed, _ => other
+    _, Fixed => self
+    OnParameter(first), OnParameter(second) if first == second => self
+    _, _ => Dependence.Varying
+  }
+}
+
+fn find_dependences(draft: ssa.Draft, parameters: Map[ssa.ValueId, UInt64]) -> List[Dependence] {
+  var dependences: List[Dependence] = List.with_capacity(draft.values.length())
+  for index, value in draft.values.enumerate() {
+    mut dependences.push(match value {
+      Parameter(_) => match parameters.get(ssa.ValueId(index)) {
+        Some(parameter) => Dependence.OnParameter(parameter)
+        None => Dependence.Varying
+      }
+      Output(_) => Dependence.Varying
+      Computed(SlotAddress(_)) => Dependence.Varying
+      Computed(operation) => {
+        var joined = Dependence.Fixed
+        for operand in operation.operands() {
+          joined = joined.join((copy dependences.get(operand.value.index)).unwrap_or(Dependence.Varying))
+        }
+        joined
+      }
+    })
+  }
+  own dependences
+}
+
+fn find_base(draft: ssa.Draft, address: ssa.ValueId) -> ssa.ValueId
+  decreases address.index
+{
+  if draft.values.get(address.index) is Some(Computed(ElementAddress(base, index, ..)))
+    && base.index < address.index
+    && draft.values.get(index.index) is Some(Computed(Constant(..)))
+  {
+    return find_base(draft, base)
+  }
+  address
+}
+
+fn list_parameters(draft: ssa.Draft) -> Map[ssa.ValueId, UInt64] {
+  var parameters: Map[ssa.ValueId, UInt64] = [:]
+  if draft.blocks.first() is Some(entry) {
+    for value in entry.parameters {
+      if draft.values.get(value.index) is Some(Parameter(Scalar(_))) { mut parameters.insert(value, parameters.length()) }
+    }
+  }
+  own parameters
+}
+
+fn classify_draft(draft: ssa.Draft) -> List[emission.Hotness] {
+  emission.classify_graph(
+    successors: draft.blocks.map(fn(block) { ssa.list_successors(block.terminator) }),
+    ends_cold: draft.blocks.map(fn(block) {
+      block.terminator is Unreachable(_) || block.steps.any(fn(step) {
+        step is Call(callee, ..) && draft.header.knows(callee) && draft.header.signature(callee).convention() is Cold
+      })
+    }),
+  )
+}
+
+fn count_arrivals(draft: ssa.Draft) -> List[UInt64]
+  uses Panic
+{
+  var arrivals: List[UInt64] = List.filled(0, count: draft.blocks.length())
+  for block in draft.blocks {
+    for target in ssa.list_successors(block.terminator) { arrivals[target] += 1 }
+  }
+  own arrivals
+}
+
+fn size_of_smaller_side(draft: ssa.Draft, arrivals: List[UInt64], terminator: ssa.Terminator) -> Option[UInt64]
+  uses Panic
+{
+  var smallest: Option[UInt64] = None
+  for target in ssa.list_successors(terminator) {
+    let size = if arrivals[target] == 1 { emission.draft_block_cost(draft, draft.blocks[target])? } else { 0 }
+    smallest = Some(ordering.min(smallest.unwrap_or(size), size))
+  }
+  smallest
+}
+
+type Tally(savings: List[ParameterSavings], is_shared: List[Bool])
+
+fn Tally.add_constant(mut self, dependence: Dependence, saving: Saving) -> Option[Unit] {
+  if dependence is OnParameter(parameter) && mut self.savings.get_mut(parameter) is Some(savings) {
+    savings.constant = savings.constant.join(saving)?
+  }
+  Some(Unit)
+}
+
+fn Tally.access(mut self, parameter: Option[UInt64], saving: Saving) -> Option[Unit] {
+  if parameter is Some(index) && mut self.savings.get_mut(index) is Some(savings) {
+    savings.slot = savings.slot.join(saving)?
+  }
+  Some(Unit)
+}
+
+fn Tally.share(mut self, parameter: Option[UInt64]) {
+  if parameter is Some(index) && index < self.is_shared.length() { self.is_shared[index] = true }
+}
+
+internal fn measure_savings(draft: ssa.Draft) -> Option[List[ParameterSavings]]
+  uses Panic
+{
+  let parameters = list_parameters(draft)
+  let dependences = find_dependences(draft, parameters)
+  let hotness = classify_draft(draft)
+  let arrivals = count_arrivals(draft)
+  let parameter_of = fn(address: ssa.ValueId) { copy parameters.get(find_base(draft, address)) }
+  let dependence_of = fn(value: ssa.ValueId) { (copy dependences.get(value.index)).unwrap_or(Dependence.Varying) }
+  let unused = ParameterSavings(constant: nothing, function: nothing, slot: nothing)
+  var tally = Tally(
+    savings: List.filled(unused, count: parameters.length()), is_shared: List.filled(false, count: parameters.length()),
+  )
+  for index, value in draft.values.enumerate() {
+    if value is Computed(operation) {
+      mut tally.add_constant(dependences[index], Saving(once: 1, looping: 0, size: 1))?
+      if find_base(draft, ssa.ValueId(index)) != ssa.ValueId(index) { continue }
+      for operand in operation.operands() { mut tally.share(parameter_of(operand.value)) }
+    }
+  }
+  for index, block in draft.blocks.enumerate() {
+    let access = save_at(hotness[index], time: 1, size: 1)
+    for step in block.steps {
+      match step {
+        Load(address, ..) => mut tally.access(parameter_of(address), access)?
+        Store(address, value, ..) => {
+          mut tally.access(parameter_of(address), access)?
+          mut tally.share(parameter_of(value))
+        }
+        Refine(..) | Discard(_) | Absent(_) | Adopt(..) => {}
+        _ => for operand in step.operands() { mut tally.share(parameter_of(operand)) }
+      }
+      if step is Call(callee: Address(address, ..), arguments, ..)
+        && parameters.get(address) is Some(parameter)
+        && mut tally.savings.get_mut(parameter) is Some(savings)
+      {
+        let time = integers.checked_add(emission.call_cost, arguments.length())?
+        savings.function = savings.function.join(save_at(hotness[index], time, size: 0))?
+      }
+    }
+    if block.terminator is Branch(condition: decided, ..) | Switch(value: decided, ..) {
+      let size = integers.checked_add(size_of_smaller_side(draft, arrivals, block.terminator)?, 1)?
+      mut tally.add_constant(dependence_of(decided), save_at(hotness[index], time: 1, size))?
+    }
+    for operand in block.terminator.operands() { mut tally.share(parameter_of(operand)) }
+    for position in 0..block.terminator.edge_count() {
+      for argument in block.terminator.edge(position).arguments { mut tally.share(parameter_of(argument)) }
+    }
+  }
+  let (savings, is_shared) = own tally
+  Some(savings.enumerate().map(fn(entry) {
+    let (index, measured) = entry
+    if is_shared[index] { ParameterSavings(constant: measured.constant, function: measured.function, slot: nothing) } else { measured }
+  }))
+}
+
+internal fn find_greatest(measured: List[ParameterSavings]) -> Option[Saving] {
+  var total = nothing
+  for savings in measured {
+    for saving in [savings.constant, savings.function, savings.slot] { total = total.join(saving)? }
+  }
+  Some(total)
+}
