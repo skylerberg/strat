@@ -258,6 +258,9 @@ test "overflow handling" {
 - A call supplies every argument in parameter order. Arguments evaluate from
   left to right. A label on an argument is optional and must name the
   parameter at its position, as in `resize(image, width: 800, 600)`.
+- An assignment evaluates the indices of its target, then its value, and then
+  selects the element that it writes. `place += value` reads `place` before it
+  evaluates `value`.
 - Clauses (`uses`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
 - Definition order in a file does not matter. Functions cannot be overloaded.
@@ -672,7 +675,7 @@ test "sum types and Option" {
 | `name` | Anything, binds `name` (bare names *always* bind variables, never constants) |
 | `200`, `true`, `"text"` | That literal |
 | `400..=499` | Inclusive integer or character range |
-| `301 \| 302` | Either pattern (both branches must bind the same names) |
+| `301 \| 302` | Either pattern (both branches must bind the same names, with the same types and modes) |
 | `Some(v)`, `Move(x, y)` | Variant, binding fields by name (`Move(x: col, ..)` renames / skips) |
 | `(x, y)` / `low, high` | Record fields by name, or tuple type fields by position (`(low: a, ..)` by name) |
 | `http.ok`, `Config.quiet` | Constant, qualified by its module or type |
@@ -1030,7 +1033,8 @@ checking because `power` could be `0`.
 - **`echo expression`** prints a value of any type with its source location
   (attached to test output or stderr) and returns the value unchanged. Wrap
   `echo` in parentheses when used as an operand (`cents + (echo cents / 10)`).
-  `strat build` rejects reachable `echo` expressions.
+  `strat build` rejects reachable `echo` expressions, including one that the
+  evaluation of a reachable constant runs.
 
 ## 5. Error Handling and Capabilities
 
@@ -1885,7 +1889,8 @@ immediately (`Err(SystemError.Cancelled)`, `None`, or `Unit`);
   (panicking on deadlock and looping without a measure, so tests providing it
   declare `uses Panic, RunForever`).
 - **`standard.tasks` primitives:** `Channel` (message passing; `send`/`receive`
-  use `RunForever`), `Cell` (synchronized value; terminates), `Counter`
+  use `RunForever`), `Cell` (synchronized value; terminates), `Shared` (value
+  that every copy views and none changes; copying it takes constant time), `Counter`
   (atomic-like counter; terminates), `Limiter` (concurrency cap), and `Pool`
   (resource reuse).
 - **Shared mutable capabilities:** a provider with a `mut self` method serializes
@@ -2380,6 +2385,9 @@ linked.
 | Foreign type | Its C type | The same |
 | Result `Option` of a foreign type | Its C type, where `NULL` or a negative integer is `None` | The same |
 
+C converts each number that it gives to a `Bool`: every number but zero is
+`true`.
+
 Callers prove `requires`. The compiler trusts `ensures`, `modifies`, `cost`,
 and `uses`, so a wrong clause can make a false proof. C must not keep a
 pointer that it receives after it returns, except a function that captures
@@ -2498,8 +2506,9 @@ it, and a false `ensures` in it can make a false proof anywhere in the project.
 
 A manifest names no directory, because a library's location differs between
 machines. For a library outside the C compiler's search path, name its
-directories in `STRAT_CFLAGS`. A program loads the shared library that `strat`
-finds there, so it holds the path of that directory. On macOS the
+directories in `STRAT_CFLAGS`. A directory may hold a shared library or an
+archive of the name, and `strat` prefers the shared one. A program loads a shared
+library, so it holds the path of the directory where `strat` finds it. On macOS the
 library names itself: its install name must be an absolute path or start with
 `@rpath/`, else the program does not start. Foreign code cannot declare a
 thread-local variable.
@@ -2521,7 +2530,8 @@ The flags that `strat` requires come after them, so `-std=gnu11` in
 file.
 
 Every command compiles the foreign code of the packages that it checks. A
-change to a header or a companion runs the tests that reach its module again.
+change to a header, a companion, or a file that inline assembly embeds runs the
+tests that reach its module again.
 
 ## Appendix: The strat Command
 

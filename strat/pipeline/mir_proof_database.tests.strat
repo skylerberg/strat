@@ -32,18 +32,48 @@ internal type MirCheckResult(
   frontend: frontend_module.Analysis,
   frontend_stats: frontend_database.DatabaseStats,
   session: workspace.DatabaseSession,
-  lowered: compilation.Lowered,
+  lowered: Lowered,
 )
 
 type FullDatabaseCheckResult(
   frontend: frontend_module.Analysis,
-  mir_table: mir.MirTable,
   proof_graph: compilation.ProofGraph,
   frontend_stats: frontend_database.DatabaseStats,
   proof_stats: frontend_database.DatabaseStats,
   reported: List[workspace.Reported],
   package_ids: Map[path.Package, UInt64],
 )
+
+internal type Lowered(
+  mir_table: mir.MirTable,
+  ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts],
+  status: Result[Unit, List[workspace.Reported]],
+  evaluations: compilation.Evaluations,
+)
+
+fn list_unanalyzed(store: mut database.Store, session: workspace.DatabaseSession) -> List[identity.DefinitionId]
+  uses Panic, RunForever
+{
+  let pending = mut store.pending_analysis(session.active_package_ids, session.checked_package_ids, [])
+  (own pending).expect("list the definitions without an analysis").checked
+}
+
+fn restore_bodies(
+  store: mut database.Store, definitions: core.Program, analyzed_ids: List[identity.DefinitionId],
+  analyzed: own compilation.Analyzed,
+) -> Lowered
+  uses Panic, RunForever
+{
+  let (status, evaluations) = own analyzed
+  var mir_table = mir.MirTable.default()
+  compilation.lower_bodies(analyzed_ids, definitions, mut mir_table)
+  let ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts] = if status is Ok(_) {
+    compilation.load_ownership_facts(mut store, analyzed_ids).expect("load ownership facts")
+  } else {
+    [:]
+  }
+  Lowered(own mir_table, own ownership_facts, own status, own evaluations)
+}
 
 internal fn run_mir_database_check(
   store: mut database.Store,
@@ -66,7 +96,8 @@ internal fn run_mir_database_check(
     }
     Err(Store(error)) => Panic.crash("unexpected frontend store error: ${error.message}")
   }
-  let lowered = match compilation.lower_and_check(
+  let analyzed_ids = list_unanalyzed(mut store, session)
+  let analyzed = match compilation.lower_and_check(
     mut frontend.definitions,
     mut frontend.file_table.sources,
     proves: true, run: None,
@@ -74,9 +105,10 @@ internal fn run_mir_database_check(
     session,
     report_progress: fn(_) {},
   ) {
-    Ok(lowered) => own lowered
+    Ok(analyzed) => own analyzed
     Err(error) => Panic.crash("unexpected MIR store error: ${error.message}")
   }
+  let lowered = restore_bodies(mut store, frontend.definitions, analyzed_ids, own analyzed)
   MirCheckResult(own frontend, frontend_stats, own session, own lowered)
 }
 
@@ -100,7 +132,6 @@ fn prove_in_database(
 {
   var frontend = own checked.frontend
   var reported = (own checked.lowered.status).err().unwrap_or([])
-  var mir_table = own checked.lowered.mir_table
   var evaluations = own checked.lowered.evaluations
   let solver_instance = solver.create(worker_count: Environment.platform().processor_count)
   var log = frontend_database.ProgressLog.empty()
@@ -109,8 +140,6 @@ fn prove_in_database(
       compilation.prove(
         mut frontend.definitions,
         mut frontend.file_table.sources,
-        mut mir_table,
-        own checked.lowered.ownership_facts,
         mut evaluations,
         mut store,
         checked.session,
@@ -132,7 +161,6 @@ fn prove_in_database(
   if own proved.status is Err(errors) { mut reported.append(own errors) }
   FullDatabaseCheckResult(
     own frontend,
-    own mir_table,
     proof_graph: own proved.proof_graph,
     frontend_stats: checked.frontend_stats,
     proof_stats,
@@ -346,7 +374,7 @@ test "a warm check defers lowering and preserves core and ownership facts"
   let ids = [swap_id_first, find_definition_by_path(first.frontend, shown: "app.exchange")]
   var restored = core.Program.empty()
   workspace.load_required(mut store, mut restored, ids.map(fn(id) { id.stable_key() })).expect("load definitions")
-  compilation.load_ownership_facts(mut store, ids, mut second.lowered.ownership_facts).expect("load ownership facts")
+  second.lowered.ownership_facts = compilation.load_ownership_facts(mut store, ids).expect("load ownership facts")
   for id in ids {
     let expected = binary.encode(first.frontend.definitions.find(id).expect("expected checked definition"))
     let actual = binary.encode(restored.find(id).expect("expected restored definition"))
@@ -1436,7 +1464,7 @@ fn run_mir_and_proof_with_progress(
   }
   var log = frontend_database.ProgressLog.empty()
   provide frontend_database.RecordedProgress from mut log {
-    let lowered = match compilation.lower_and_check(
+    let analyzed = match compilation.lower_and_check(
       mut frontend.definitions,
       mut frontend.file_table.sources,
       proves: true, run: None,
@@ -1444,18 +1472,15 @@ fn run_mir_and_proof_with_progress(
       session,
       report_progress: fn(progress) { frontend_database.RecordedProgress.record(progress) },
     ) {
-      Ok(lowered) => own lowered
+      Ok(analyzed) => own analyzed
       _ => Panic.crash("unexpected MIR failure in progress test")
     }
-    var mir_table = own lowered.mir_table
-    var evaluations = own lowered.evaluations
+    var evaluations = own analyzed.evaluations
     let solver_instance = solver.create(worker_count: Environment.platform().processor_count)
     let proof_outcome = provide solver.SolveProof from solver_instance {
       compilation.prove(
         mut frontend.definitions,
         mut frontend.file_table.sources,
-        mut mir_table,
-        own lowered.ownership_facts,
         mut evaluations,
         mut store,
         session,
@@ -1473,7 +1498,7 @@ fn run_mir_and_proof_with_progress(
   log
 }
 
-test "MIR, ownership, and proving report work performed on cold, warm, and partial runs"
+test "ownership checking and proving report work performed on cold, warm, and partial runs"
   uses Environment, Handles, Panic, Processes, RunForever, Tasks
 {
   var store = frontend_database.open_memory_store()
@@ -1522,8 +1547,6 @@ test "MIR, ownership, and proving report work performed on cold, warm, and parti
     mut store,
     packages_v1,
   )
-  assert frontend_database.find_last_step(cold_log, activity: "building MIR")
-    == Some(frontend_database.RecordedStep(activity: "building MIR", completed: 2, total: 2, stored: None))
   assert frontend_database.find_last_step(cold_log, activity: "checking ownership")
     == Some(frontend_database.RecordedStep(activity: "checking ownership", completed: 2, total: 2, stored: None))
   assert frontend_database.find_last_step(cold_log, activity: "proving")
@@ -1533,8 +1556,6 @@ test "MIR, ownership, and proving report work performed on cold, warm, and parti
     mut store,
     packages_v1,
   )
-  assert frontend_database.find_last_step(warm_log, activity: "building MIR")
-    == Some(frontend_database.RecordedStep(activity: "building MIR", completed: 0, total: 0, stored: None))
   assert frontend_database.find_last_step(warm_log, activity: "checking ownership")
     == Some(frontend_database.RecordedStep(activity: "checking ownership", completed: 0, total: 0, stored: None))
   assert frontend_database.find_last_step(warm_log, activity: "proving")
@@ -1548,8 +1569,6 @@ test "MIR, ownership, and proving report work performed on cold, warm, and parti
     mut store,
     packages_v2,
   )
-  assert frontend_database.find_last_step(partial_log, activity: "building MIR")
-    == Some(frontend_database.RecordedStep(activity: "building MIR", completed: 1, total: 1, stored: None))
   assert frontend_database.find_last_step(partial_log, activity: "checking ownership")
     == Some(frontend_database.RecordedStep(activity: "checking ownership", completed: 1, total: 1, stored: None))
   assert frontend_database.find_last_step(partial_log, activity: "proving")
@@ -1618,7 +1637,7 @@ test "MIR and proof database passes report each read and write of the code datab
 type MirProgressCheckResult(
   frontend: frontend_module.Analysis,
   frontend_stats: frontend_database.DatabaseStats,
-  lowered: compilation.Lowered,
+  lowered: Lowered,
   log: frontend_database.ProgressLog,
 )
 
@@ -1644,7 +1663,8 @@ fn run_frontend_and_mir_with_progress(
       }
       Err(Store(error)) => Panic.crash("unexpected frontend store error: ${error.message}")
     }
-    let lowered = match compilation.lower_and_check(
+    let analyzed_ids = list_unanalyzed(mut store, session)
+    let analyzed = match compilation.lower_and_check(
       mut frontend.definitions,
       mut frontend.file_table.sources,
       proves: true, run: None,
@@ -1652,9 +1672,10 @@ fn run_frontend_and_mir_with_progress(
       session,
       report_progress: fn(progress) { frontend_database.RecordedProgress.record(progress) },
     ) {
-      Ok(lowered) => own lowered
+      Ok(analyzed) => own analyzed
       Err(error) => Panic.crash("unexpected MIR store error: ${error.message}")
     }
+    let lowered = restore_bodies(mut store, frontend.definitions, analyzed_ids, own analyzed)
     (own frontend, frontend_stats, own lowered)
   }
   MirProgressCheckResult(own frontend, frontend_stats, own lowered, own log)
@@ -2086,7 +2107,7 @@ test "lower_and_check skips non-target dependency MIR while prove loads only rea
     target: "app",
   )
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(full.reported, package: "app"))
-  assert full.mir_table.find_body_part(unused_id) is None
+  assert full.frontend.definitions.find(unused_id) is None
 }
 
 test "proving follows newly reachable transitive dependencies"
@@ -2147,7 +2168,6 @@ test "proving follows newly reachable transitive dependencies"
   testing.expect_no_diagnostics(frontend_module.list_package_diagnostics(full.reported, package: "app"))
   let unused_id = identity.DefinitionId.Function(identity.make_definition_key(path.ItemPath.Top(module_path: path.make_standard_module([]), name: "unused_helper")))
   assert full.frontend.definitions.find(unused_id) is None
-  assert full.mir_table.find_body_part(unused_id) is None
 
   let warm = run_full_database_check(
     mut store,
@@ -2417,11 +2437,8 @@ test "prepare_proof skips graph MIR and unrelated dependency core bodies and pos
   let prepared = match compilation.prepare_proof(
     own lowered_target.frontend.definitions,
     own lowered_target.frontend.file_table.sources,
-    own lowered_target.lowered.mir_table,
-    own lowered_target.lowered.ownership_facts,
     own lowered_target.lowered.evaluations,
     mut store,
-    lowered_target.session,
     definition_ids,
   ) {
     Ok(result) => own result
@@ -2437,7 +2454,7 @@ test "prepare_proof skips graph MIR and unrelated dependency core bodies and pos
   assert prepared.core_definitions.operations[emit_id].contract.preconditions.length() == 1
   assert prepared.file_table.find_positions(read_id) is Some(_)
   assert prepared.file_table.find_positions(emit_id) is Some(_)
-  assert prepared.mir_table.find_body_part(read_id) is None
+  assert prepared.closure.mir_table.find_body_part(read_id) is None
   assert prepared.core_definitions.find(unused_id) is None
   assert prepared.file_table.find_positions(unused_id) is None
 
@@ -2489,11 +2506,8 @@ test "prepare_proof skips unrelated methods of reached types"
   let prepared = match compilation.prepare_proof(
     own lowered_target.frontend.definitions,
     own lowered_target.frontend.file_table.sources,
-    own lowered_target.lowered.mir_table,
-    own lowered_target.lowered.ownership_facts,
     own lowered_target.lowered.evaluations,
     mut store,
-    lowered_target.session,
     definition_ids,
   ) {
     Ok(result) => own result
@@ -3717,7 +3731,7 @@ test "editing the callee of a reused constant gives its caller the clean value" 
   let owner = find_definition_by_path(second.frontend, shown: "app.flag")
   if !(owner is Constant(_)) { Panic.crash("expected a constant for flag") }
   let evaluation = prover.Evaluation.ConstantValue(owner)
-  if !(second.lowered.evaluations.outcomes.get(evaluation) is Some(Evaluated(Bool(true)))) {
+  if !(second.lowered.evaluations.outcomes.get(evaluation) is Some(Evaluated(value: Bool(true), ..))) {
     Panic.crash("expected flag to be true before editing leaf")
   }
   let edited = extended.replace("{ true }", replacement: "{ false }")
@@ -3726,7 +3740,7 @@ test "editing the callee of a reused constant gives its caller the clean value" 
   var fresh = frontend_database.open_memory_store()
   let clean = run_mir_database_check(mut fresh, packages, target: "app")
   let expected = clean.lowered.evaluations.outcomes.get(evaluation)
-  if !(expected is Some(Evaluated(Bool(false)))) || warm.lowered.evaluations.outcomes.get(evaluation) != expected {
+  if !(expected is Some(Evaluated(value: Bool(false), ..))) || warm.lowered.evaluations.outcomes.get(evaluation) != expected {
     Panic.crash("expected both clean and incremental checks to evaluate flag to false")
   }
 }
@@ -3755,7 +3769,7 @@ test "the database stores the evaluated assertion"
   var values: List[String] = []
   for evaluation, outcome in restored.outcomes {
     match evaluation, outcome {
-      Assertion(definition, ..), Evaluated(Bool(flag)) if definition == owner => mut values.push("assertion ${flag}")
+      Assertion(definition, ..), Evaluated(value: Bool(flag), ..) if definition == owner => mut values.push("assertion ${flag}")
       _, _ => mut values.push("unexpected evaluation")
     }
   }
@@ -3775,7 +3789,7 @@ test "an evaluated constant reuses its Core after its callee body changes" uses 
     Panic.crash("expected stored Core for selected, got syntax")
   }
   if !(owner is Constant(_)) { Panic.crash("expected a constant declaration for selected") }
-  if !(checked.lowered.evaluations.outcomes.get(prover.Evaluation.ConstantValue(owner)) is Some(Evaluated(Bool(false)))) {
+  if !(checked.lowered.evaluations.outcomes.get(prover.Evaluation.ConstantValue(owner)) is Some(Evaluated(value: Bool(false), ..))) {
     Panic.crash("expected selected to evaluate to false after editing flag")
   }
 }
@@ -3821,7 +3835,7 @@ test "the database restores the target of a function constant"
   var restored = compilation.Evaluations.empty()
   let _ = mut restored.load(mut store, [owner]).expect("load evaluations")
   var restored_functions: List[String] = []
-  if restored.find_constant(owner) is Some(Evaluated(Function(definition, ..))) {
+  if restored.find_constant(owner) is Some(Evaluated(value: Function(definition, ..), ..)) {
     mut restored_functions.push(checked.frontend.definitions.show(definition))
   }
   testing.expect_strings("function target", expected: ["app.identity"], actual: restored_functions)

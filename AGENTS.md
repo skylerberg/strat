@@ -316,6 +316,8 @@ user, `~/Library/Caches/strat/objects` on macOS and `strat/objects` under
 `$XDG_CACHE_HOME`, else under `~/.cache`, on Linux. `STRAT_OBJECTS` names
 another directory. An object is named after the digest of its C source, the C
 compiler, and the flags, so every checkout, worktree, and release shares it.
+The object of a unit whose inline assembly reads a file is not kept, because the
+C compiler does not report that file.
 
 A command that builds marks each object that it reuses as used. At most once
 an hour it evicts the least recently used objects beyond the cache's
