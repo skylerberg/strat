@@ -27,6 +27,7 @@ use core.identity
 use core.types
 use mir.mir
 use mir.signature as callable
+use specialization
 use standard.math
 use support.source
 
@@ -43,11 +44,26 @@ type OpenLoop(loop: emission.Loop, counted: Option[(expansion.Counting, expansio
 
 type Flow(arrivals: Map[UInt64, List[emission.Arrival]], loops: Map[UInt64, OpenLoop], headers: Set[UInt64])
 
-type Entry(name: symbol.Symbol, signature: callable.Signature, captures: Option[view List[UInt64]])
+type Entry(
+  name: symbol.Symbol,
+  signature: callable.Signature,
+  captures: Option[view List[UInt64]],
+  implemented: Option[mir.Provision],
+)
+
+fn find_implemented(definitions: core.Program, instance: specialization.Instance) -> Option[mir.Provision]
+  uses Panic
+{
+  let implementation = definitions.implementation_methods.get(instance.definition)?.owner
+  Some(mir.Provision(
+    capability: definitions.implementations[implementation].capability, implementation,
+    substitution: copy instance.arguments,
+  ))
+}
 
 type Nested(
   dispatch: view callable.Dispatch, root: symbol.Symbol, ownership: view mir.BodyOwnership, entry_locals: List[UInt64],
-  can_panic: Bool,
+  are_checked: Bool,
 )
 
 type Function(
@@ -103,16 +119,18 @@ fn reserve_locals(
   layouts: mut type_layouts.TypeLayouts,
   output: mut places.Output,
   locals: mut places.Locals,
+  drops: mir.BodyDrops,
   reserved: List[UInt64],
 ) -> Result[Unit, places.LoweringError]
   uses Panic, RunForever
 {
   let bound = list_bound_locals(locals.body)
+  let escaping = tasks.list_escaping(locals.body, drops, bound)
   for local in reserved {
     let info = locals.body.locals[local]
-    if locals.bindings.contains(local) || info.kind is Source(storage: Proof, ..) { continue }
+    if locals.bindings.contains(local) { continue }
     if bound.contains(local) {
-      if info.has_several_bindings {
+      if info.has_several_bindings || escaping.contains(local) {
         let pointer = layout.lay_out_pointer(layout.PointerKind.Environment, scalar.PointerWidth.Bits64)
         mut locals.bindings.insert(local, places.Binding.Through(values.reserve_storage(mut output.writer, pointer)))
       }
@@ -316,7 +334,8 @@ fn switch_variant(
 ) -> Result[Unit, places.LoweringError]
   uses Panic, RunForever
 {
-  let sum = places.locate(mut layouts, mut output, locals, choice.subject)?
+  let borrowed = places.locate(mut layouts, mut output, locals, choice.subject)?
+  let sum = places.enter_borrows(layouts, mut output, own borrowed)?
   let contents = places.laid_out(mut layouts.find(sum.type))?
   let Sum(payloads, ..) = places.accept(values.read_parts(layouts.layouts(), contents))? else {
     Panic.crash("a switch selects a variant of a type without variants")
@@ -570,23 +589,27 @@ fn receive_captures(
 public fn lower_graph(
   layouts: mut type_layouts.TypeLayouts,
   dispatch: view callable.Dispatch,
-  name: symbol.Symbol,
-  signature: callable.Signature,
+  instance: specialization.Instance,
   checked: view mir.CheckedGraph,
+  trusts_proofs: Bool,
 ) -> Result[List[LoweredBody], places.LoweringError]
   uses Panic, RunForever
 {
   let graph = checked.graph()
   let ownership = checked.ownership()
   var lowered: List[LoweredBody] = []
-  let entry = Entry(name: copy name, signature: copy signature, captures: None)
-  lower_body(mut layouts, dispatch, name, entry, graph.root, ownership.root, mut lowered)?
+  let name = structural_plans.instance_symbol(instance)
+  let entry = Entry(
+    name: copy name, signature: callable.of_instance(layouts.definitions(), instance), captures: None,
+    implemented: find_implemented(layouts.definitions(), instance),
+  )
+  lower_body(mut layouts, dispatch, name, entry, graph.root, ownership.root, trusts_proofs, mut lowered)?
   for index, lambda in graph.lambdas.enumerate() {
     let closure = Entry(
       name: places.lambda_symbol(name, index), signature: callable.of_function(lambda.function_type),
-      captures: Some(lambda.captures),
+      captures: Some(lambda.captures), implemented: None,
     )
-    lower_body(mut layouts, dispatch, name, closure, lambda.body, ownership.lambdas[index], mut lowered)?
+    lower_body(mut layouts, dispatch, name, closure, lambda.body, ownership.lambdas[index], trusts_proofs, mut lowered)?
   }
   Ok(own lowered)
 }
@@ -598,17 +621,18 @@ fn lower_body(
   entry: Entry,
   body: view mir.GraphBody,
   ownership: view mir.BodyOwnership,
+  trusts_proofs: Bool,
   lowered: mut List[LoweredBody],
 ) -> Result[Unit, places.LoweringError]
   uses Panic, RunForever
 {
-  let (name, signature, captures) = entry
+  let (name, signature, captures, implemented) = entry
   let kind = if captures is Some(_) { interfaces.Entry.Closure } else { interfaces.Entry.Direct }
   let interface = places.laid_out(interfaces.describe(mut layouts, kind, signature))?
   let opened = places.accept(values.open_function(layouts.layouts(), name, interface))?
   let (writer, parameters, returned, result_address) = own opened
-  let can_panic = interfaces.can_panic(signature.uses)
-  var output = places.Output.create(own writer, root, name, can_panic)
+  let are_checked = !trusts_proofs || interfaces.can_panic(signature.uses)
+  var output = places.Output.create(own writer, root, name, are_checked)
   var locals = places.Locals(body, bindings: [:])
   var entry_locals = copy body.parameters
   var next_parameter: UInt64 = 0
@@ -635,9 +659,15 @@ fn lower_body(
     mut locals.bindings.insert(local, places.Binding.At(values.locate_memory(memory)))
     returned_local = Some(local)
   }
-  reserve_locals(mut layouts, mut output, mut locals, List.generate(body.locals.length(), fn(local) { local }))?
+  let every_local = List.generate(body.locals.length(), fn(local) { local })
+  reserve_locals(mut layouts, mut output, mut locals, ownership.drops, every_local)?
+  var capabilities = capabilities_module.Capabilities.receive(dispatch, own records)
+  if implemented is Some(provision) {
+    let receiver = places.locate(mut layouts, mut output, locals, mir.Place.local(body.parameters[0]))?
+    mut capabilities.bind_receiver(mut layouts, mut output, own receiver, provision)?
+  }
   let function = Function(
-    nested: Nested(dispatch, root: copy root, ownership, own entry_locals, can_panic),
+    nested: Nested(dispatch, root: copy root, ownership, own entry_locals, are_checked),
     drops: structures.Drops.create(mut output, ownership.drops, received: [:]),
     task: None,
     returned,
@@ -645,7 +675,7 @@ fn lower_body(
     result_address,
     returned_local,
   )
-  lower_blocks(mut layouts, own output, own locals, own records, function, entry: 0, mut lowered)
+  lower_blocks(mut layouts, own output, own locals, own capabilities, function, entry: 0, mut lowered)
 }
 
 fn lower_task(
@@ -664,13 +694,15 @@ fn lower_task(
   let opened = places.accept(values.open_function(layouts.layouts(), name, interface))?
   let (writer, parameters, returned, result_address) = own opened
   let Scalar(held: environment, ..) = copy parameters[0] else { Panic.crash("a task receives no environment") }
-  var output = places.Output.create(own writer, nested.root, name, nested.can_panic)
+  var output = places.Output.create(own writer, nested.root, name, nested.are_checked)
   var locals = places.Locals(body, bindings: [:])
   let received = tasks.receive_environment(mut output.writer, mut locals, visible, environment, work)?
-  reserve_locals(mut layouts, mut output, mut locals, work.owned)?
+  reserve_locals(mut layouts, mut output, mut locals, nested.ownership.drops, work.owned)?
   if work.loop_block is Some(block) {
     let head = mir.read_loop_head(body, block)
-    tasks.receive_item(mut layouts, mut output.writer, locals, head, parameters[1])?
+    if work.owned.contains(head.part) {
+      tasks.receive_item(mut layouts, mut output.writer, locals, head, parameters[1])?
+    }
   }
   let function = Function(
     nested: copy nested,
@@ -681,14 +713,15 @@ fn lower_task(
     result_address,
     returned_local: None,
   )
-  lower_blocks(mut layouts, own output, own locals, copy received.records, function, work.entry, mut lowered)
+  let capabilities = capabilities_module.Capabilities.receive(nested.dispatch, copy received.records)
+  lower_blocks(mut layouts, own output, own locals, own capabilities, function, work.entry, mut lowered)
 }
 
 fn lower_blocks(
   layouts: mut type_layouts.TypeLayouts,
   output: own places.Output,
   locals: own places.Locals,
-  records: own List[capabilities_module.Record],
+  received: own capabilities_module.Capabilities,
   function: Function,
   entry: UInt64,
   lowered: mut List[LoweredBody],
@@ -703,7 +736,7 @@ fn lower_blocks(
       mut layouts, mut written.writer, bound, function.nested.ownership.dependencies, local,
     )?
   }
-  var capabilities = capabilities_module.Capabilities.receive(function.nested.dispatch, own records)
+  var capabilities = own received
   var flow = Flow(arrivals: [:], loops: [:], headers: [])
   var next_drop: UInt64 = 0
   var scopes: Map[UInt64, UInt64] = [:]

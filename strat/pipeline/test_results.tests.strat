@@ -1,0 +1,817 @@
+use compilation.foreign_pass
+use database
+use packages.project
+use pipeline.codegen_database
+use pipeline.frontend
+use pipeline.frontend_database
+use program_build.tests as test_program
+use standard.files
+use support.profile
+use support.testing
+use test_runs
+
+type TestStatistics(tests_loaded: UInt64, tests_computed: UInt64)
+
+type TestDatabaseRun(records: List[test_runs.TestRecord], stats: TestStatistics)
+
+fn run_tests_with_inputs(
+  store: mut database.Store,
+  workspace: files.Path,
+  packages: List[project.Package],
+  time_limit_ms: UInt64,
+  hash_seed: String,
+) -> (TestDatabaseRun, frontend_database.ProgressLog)
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
+  let tests = codegen_database.find_app_tests(checked)
+  let compiler = codegen_database.find_test_compiler(workspace)
+  let foreign_units = codegen_database.compile_foreign_units(mut store, mut checked, workspace, packages, compiler)
+  let request = test_program.Request(
+    own tests, checked_package_ids: copy checked.session.checked_package_ids, time_limit: time_limit_ms,
+    hash_seed: copy hash_seed, build_profile: profile.Profile.Development, program_path: workspace.join("tests"),
+  )
+  var log = frontend_database.ProgressLog.empty()
+  let records = provide frontend_database.RecordedProgress from mut log {
+    match test_program.run(
+      mut store, codegen_database.take_sources(own checked), compiler, foreign_units,
+      remaining_foreign: foreign_pass.Declarations.empty(), request,
+      report_progress: fn(progress) { frontend_database.RecordedProgress.record(progress) },
+    ) {
+      Ok(ended) => own ended
+      Err(failure) => Panic.crash(codegen_database.describe_failure(failure))
+    }
+  }
+  let loaded = records.filter(fn(record) { record.cached }).length()
+  let stats = TestStatistics(tests_loaded: loaded, tests_computed: records.length() - loaded)
+  (TestDatabaseRun(own records, stats), own log)
+}
+
+fn run_tests_with_database(
+  store: mut database.Store,
+  workspace: files.Path,
+  packages: List[project.Package],
+) -> TestDatabaseRun
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let run, _ = run_tests_with_inputs(mut store, workspace, packages, time_limit_ms: 10000, hash_seed: "1,2,3")
+  own run
+}
+
+fn list_as_computed(records: List[test_runs.TestRecord]) -> List[test_runs.TestRecord] {
+  records.map(fn(record) { (copy record) with (cached: false) })
+}
+
+fn make_foreign_package(one: String) -> project.Package {
+  let source_text = """
+    foreign fn one() -> Int32
+
+    fn next() -> Int32 { one() }
+
+    test "calls c" { assert next() == 1 }
+
+    test "calls no c" { assert 1 + 1 == 2 }
+
+    """
+  let companion = "#include \"root.strat.h\"\nint32_t one(void) { return ${one}; }\n"
+  let package = frontend.make_source_package("app", text: source_text)
+  let c_file = project.CFile(path: "${package.directory}/root.c", directory: copy package.directory, bytes: companion.to_bytes())
+  own package with (foreign: Some([]), c_files: [own c_file])
+}
+
+test "deterministic test stores result including echoed output and skips execution on warm run"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "det-test-warm")
+  var store = frontend_database.open_memory_store()
+  let app_source = """
+    test "adds and echoes" {
+      let total = echo (20 + 22)
+      assert total == 42
+    }
+
+    """
+  let packages = [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: app_source),
+  ]
+
+  let first = run_tests_with_database(mut store, workspace, packages)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 1
+  assert first.records.length() == 1
+  assert first.records[0].outcome is Passed
+  assert first.records[0].echoed is Some(echoed) && echoed.contains("42")
+
+  let second = run_tests_with_database(mut store, workspace, packages)
+  assert second.stats.tests_loaded == 1
+  assert second.stats.tests_computed == 0
+  assert list_as_computed(second.records) == first.records
+
+  let _ = files.remove_all(workspace)
+}
+
+test "a test result loaded from the code database is reported as cached"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "cached-flag")
+  var store = frontend_database.open_memory_store()
+  let app_source = """
+    test "adds" {
+      assert 20 + 22 == 42
+    }
+
+    """
+  let packages = [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: app_source),
+  ]
+  let first = run_tests_with_database(mut store, workspace, packages)
+  assert first.records.length() == 1
+  assert !first.records[0].cached
+  let second = run_tests_with_database(mut store, workspace, packages)
+  assert second.stats.tests_loaded == 1
+  assert second.records.length() == 1
+  if !second.records[0].cached {
+    Panic.crash("the test result loaded from the code database is reported as computed")
+  }
+  let _ = files.remove_all(workspace)
+}
+
+test "an edit of a companion reruns only the tests that reach its functions"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "companion")
+  var store = frontend_database.open_memory_store()
+  let run_with = fn(one: String) modifies store {
+    let packages = [codegen_database.make_minimal_runnable_standard_package(), make_foreign_package(one)]
+    let run = run_tests_with_database(mut store, workspace, packages)
+    run.records.map(fn(record) { (record.cached, record.outcome is Passed) })
+  }
+  assert run_with("1") == [(false, true), (false, true)]
+  assert run_with("1") == [(true, true), (true, true)]
+  assert run_with("2") == [(false, false), (true, true)]
+  let _ = files.remove_all(workspace)
+}
+
+test "editing a transitive callee reruns only the dependent test"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "helper-invalidation")
+  var store = frontend_database.open_memory_store()
+  let source_v1 = """
+    fn helper() -> Int64 {
+      10
+    }
+
+    fn forward() -> Int64 {
+      helper()
+    }
+
+    test "alpha uses helper" {
+      assert forward() == 10
+    }
+
+    test "beta is independent" {
+      assert 2 + 2 == 4
+    }
+
+    """
+  let source_v2 = """
+    fn helper() -> Int64 {
+      20
+    }
+
+    fn forward() -> Int64 {
+      helper()
+    }
+
+    test "alpha uses helper" {
+      assert forward() == 10
+    }
+
+    test "beta is independent" {
+      assert 2 + 2 == 4
+    }
+
+    """
+  let packages_v1 = [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: source_v1),
+  ]
+  let first = run_tests_with_database(mut store, workspace, packages_v1)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 2
+  assert first.records.length() == 2
+  assert first.records[0].outcome is Passed
+  assert first.records[1].outcome is Passed
+
+  let packages_v2 = [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: source_v2),
+  ]
+  let second = run_tests_with_database(mut store, workspace, packages_v2)
+  assert second.stats.tests_loaded == 1
+  assert second.stats.tests_computed == 1
+  assert second.records.length() == 2
+  assert second.records[0].outcome is Failed
+  assert second.records[1].outcome is Passed
+
+  let third = run_tests_with_database(mut store, workspace, packages_v2)
+  assert third.stats.tests_loaded == 2
+  assert third.stats.tests_computed == 0
+  assert list_as_computed(third.records) == list_as_computed(second.records)
+
+  let _ = files.remove_all(workspace)
+}
+
+test "non-deterministic test using Clock is never stored and always executes"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "nondet-clock")
+  var store = frontend_database.open_memory_store()
+  let app_source = """
+    use standard.capabilities
+
+    test "reads clock capability" uses capabilities.Clock {
+      assert capabilities.Clock.tick() == 1
+    }
+
+    """
+  let packages = [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: app_source),
+  ]
+
+  let first = run_tests_with_database(mut store, workspace, packages)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 1
+  assert first.records.length() == 1
+  assert first.records[0].outcome is Passed
+
+  let second = run_tests_with_database(mut store, workspace, packages)
+  assert second.stats.tests_loaded == 0
+  assert second.stats.tests_computed == 1
+  assert second.records.length() == 1
+  assert second.records[0].outcome is Passed
+
+  let _ = files.remove_all(workspace)
+}
+
+test "an edit after a failing test preserves its cached result"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "unchanged-test-site")
+  var store = frontend_database.open_memory_store()
+  let test_source = """
+    test "panics" uses Panic { Panic.crash("boom") }
+
+    """
+  let _ = run_tests_with_database(mut store, workspace, [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: "${test_source}fn other() -> Int64 { 1 }\n"),
+  ])
+  let edited = run_tests_with_database(mut store, workspace, [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: "${test_source}fn other() -> Int64 { 2 }\n"),
+  ])
+  if edited.stats.tests_loaded != 1 {
+    Panic.crash("Expected one cached panic, loaded ${edited.stats.tests_loaded}")
+  }
+  let _ = files.remove_all(workspace)
+}
+
+test "a newline replacing a space updates a cached panic at the same byte offset"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "same-offset")
+  var store = frontend_database.open_memory_store()
+  let test_source = """
+    test "panics" uses Panic { Panic.crash("boom") }
+
+    """
+  let _ = run_tests_with_database(mut store, workspace, [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: " ${test_source}"),
+  ])
+  let edited = run_tests_with_database(mut store, workspace, [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: "\n${test_source}"),
+  ])
+  let Some(message) = edited.records[0].message else { Panic.crash("Expected a panic message") }
+  if !message.contains(":2:") { Panic.crash("Expected a panic on line 2, got ${message}") }
+  let _ = files.remove_all(workspace)
+}
+
+test "blank lines inserted above a failing test update the line of its cached result"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "site-line-shift")
+  var store = frontend_database.open_memory_store()
+  let source_v1 = """
+    test "panics with location" uses Panic {
+      Panic.crash("boom")
+    }
+
+    """
+  let source_v2 = "\n\n\n${source_v1}"
+
+  let packages_v1 = [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: source_v1),
+  ]
+  let first = run_tests_with_database(mut store, workspace, packages_v1)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 1
+  assert first.records.length() == 1
+  assert first.records[0].outcome is Panicked
+  let Some(first_message) = first.records[0].message else {
+    Panic.crash("expected panic message on first run")
+  }
+  assert first_message.contains(":2:")
+
+  let packages_v2 = [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: source_v2),
+  ]
+  let second = run_tests_with_database(mut store, workspace, packages_v2)
+  assert second.stats.tests_loaded == 0
+  assert second.stats.tests_computed == 1
+  assert second.records.length() == 1
+  assert second.records[0].outcome is Panicked
+  let Some(second_message) = second.records[0].message else {
+    Panic.crash("expected panic message on second run")
+  }
+  assert second_message.contains(":5:")
+
+  let _ = files.remove_all(workspace)
+}
+
+test "editing a helper folded into a constant invalidates dependent test and sees updated value"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "folded-const")
+  var store = frontend_database.open_memory_store()
+  let source_v1 = """
+    fn compute() -> Int64 {
+      10
+    }
+
+    let limit: Int64 = compute()
+
+    test "uses folded constant" {
+      assert limit == 10
+    }
+
+    """
+  let source_v2 = """
+    fn compute() -> Int64 {
+      20
+    }
+
+    let limit: Int64 = compute()
+
+    test "uses folded constant" {
+      assert limit == 10
+    }
+
+    """
+
+  let packages_v1 = [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: source_v1),
+  ]
+  let first = run_tests_with_database(mut store, workspace, packages_v1)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 1
+  assert first.records.length() == 1
+  assert first.records[0].outcome is Passed
+
+  let second = run_tests_with_database(mut store, workspace, packages_v1)
+  assert second.stats.tests_loaded == 1
+  assert second.stats.tests_computed == 0
+  assert second.records.length() == 1
+  assert second.records[0].outcome is Passed
+
+  let packages_v2 = [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: source_v2),
+  ]
+  let third = run_tests_with_database(mut store, workspace, packages_v2)
+  assert third.stats.tests_loaded == 0
+  assert third.stats.tests_computed == 1
+  assert third.records.length() == 1
+  assert third.records[0].outcome is Failed
+
+  let _ = files.remove_all(workspace)
+}
+
+test "a changed time limit requires a fresh test result"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "time-limit")
+  var store = frontend_database.open_memory_store()
+  let packages = [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: "test \"sum\" { assert 1 + 2 == 3 }"),
+  ]
+  let _ = run_tests_with_database(mut store, workspace, packages)
+  let _, log = run_tests_with_inputs(mut store, workspace, packages, time_limit_ms: 5000, hash_seed: "1,2,3")
+  frontend_database.expect_last_step(log, activity: "running tests", expected: "1/1, 0 stored")
+  let _ = files.remove_all(workspace)
+}
+
+test "a changed hash seed requires a fresh test result"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "hash-seed")
+  var store = frontend_database.open_memory_store()
+  let packages = [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: "test \"sum\" { assert 1 + 2 == 3 }"),
+  ]
+  let _ = run_tests_with_database(mut store, workspace, packages)
+  let _, log = run_tests_with_inputs(mut store, workspace, packages, time_limit_ms: 10000, hash_seed: "3,2,1")
+  frontend_database.expect_last_step(log, activity: "running tests", expected: "1/1, 0 stored")
+  let _ = files.remove_all(workspace)
+}
+
+test "the result of a test that reads the hash seed is stored"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "seed-reader")
+  var store = frontend_database.open_memory_store()
+  let seeding_source = """
+    use standard.intrinsic
+
+    public fn read_seed() -> UInt64 {
+      intrinsic.seed_part(0)
+    }
+    """
+  let app_source = """
+    use standard.seeding
+
+    test "seed" {
+      assert seeding.read_seed() == 2
+    }
+    """
+  var standard_package = codegen_database.make_minimal_runnable_standard_package()
+  mut standard_package.files.push(codegen_database.make_standard_file(["seeding"], name: "seeding", text: seeding_source))
+  let packages = [
+    own standard_package,
+    frontend.make_source_package("app", text: app_source),
+  ]
+  let _ = run_tests_with_database(mut store, workspace, packages)
+  let repeated = run_tests_with_database(mut store, workspace, packages)
+  assert repeated.records[0].outcome is Passed
+  assert repeated.stats.tests_loaded == 1
+  assert repeated.stats.tests_computed == 0
+  let _ = files.remove_all(workspace)
+}
+
+test "only a test that uses an unfinished constant is incomplete"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "unfinished-constant")
+  var store = frontend_database.open_memory_store()
+  let source = """
+    let limit: Int64 = todo
+
+    fn increment(value: Int64) -> Int64 {
+      value + 1
+    }
+
+    fn read_limit() -> Int64 {
+      increment(limit)
+    }
+
+    test "first reader" {
+      assert read_limit() == 1
+    }
+
+    test "second reader" {
+      assert read_limit() == 2
+    }
+
+    test "counts" {
+      assert increment(1) == 2
+    }
+
+    test "third count" {
+      assert increment(2) == 3
+    }
+
+    """
+  let packages = [codegen_database.make_minimal_runnable_standard_package(), frontend.make_source_package("app", text: source)]
+  let run = run_tests_with_database(mut store, workspace, packages)
+  testing.expect_strings(
+    "outcomes",
+    expected: ["passed", "incomplete", "incomplete", "passed"],
+    actual: run.records.map(fn(record) { copy test_runs.show_outcome(record.outcome) }),
+  )
+  let _ = files.remove_all(workspace)
+}
+
+test "stored code of a reader follows its constant into and out of a todo"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "constant-into-todo")
+  var store = frontend_database.open_memory_store()
+  var outcomes: List[String] = []
+  for (limit, marker) in [("1", "Marker()"), ("todo", "todo"), ("1", "Marker()")] {
+    let source = """
+      type Marker()
+
+      let limit: Int64 = ${limit}
+
+      let marker: Marker = ${marker}
+
+      fn read_limit() -> Int64 {
+        limit
+      }
+
+      fn read_marker() -> Marker {
+        copy marker
+      }
+
+      test "limit" {
+        assert read_limit() == 1
+      }
+
+      test "marker" {
+        let _ = read_marker()
+      }
+
+      """
+    let packages = [codegen_database.make_minimal_runnable_standard_package(), frontend.make_source_package("app", text: source)]
+    let run = run_tests_with_database(mut store, workspace, packages)
+    mut outcomes.append(run.records.map(fn(record) { copy test_runs.show_outcome(record.outcome) }))
+  }
+  testing.expect_strings(
+    "outcomes",
+    expected: ["passed", "passed", "incomplete", "incomplete", "passed", "passed"],
+    actual: outcomes,
+  )
+  let _ = files.remove_all(workspace)
+}
+
+fn expect_new_call_passes(standard_files: List[project.PackageFile], call: String)
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "new-call")
+  var store = frontend_database.open_memory_store()
+  var standard_package = codegen_database.make_minimal_runnable_standard_package()
+  mut standard_package.files.append_items(standard_files)
+  let without_call = "test \"call\" { assert 1 + 1 == 2 }"
+  let with_call = "use standard.measure\n\ntest \"call\" { assert ${call} }"
+  for text in [without_call, with_call] {
+    let packages = [copy standard_package, frontend.make_source_package("app", text)]
+    let run = run_tests_with_database(mut store, workspace, packages)
+    testing.expect_strings(
+      "outcomes", expected: ["passed"], actual: run.records.map(fn(record) { copy test_runs.show_outcome(record.outcome) }),
+    )
+  }
+  let _ = files.remove_all(workspace)
+}
+
+test "a new call reaches the transitive callees of a stored body"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let measure = """
+    public fn outer() -> Int64 { inner() }
+
+    fn inner() -> Int64 { leaf() }
+
+    fn leaf() -> Int64 { 42 }
+
+    """
+  expect_new_call_passes(
+    [codegen_database.make_standard_file(modules: ["measure"], name: "measure", text: measure)],
+    call: "measure.outer() == 42",
+  )
+}
+
+test "a new call reaches a stored body that invokes a prelude method"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let floats = """
+    public fn Float64.absolute(self) -> Float64 { self }
+
+    """
+  let measure = """
+    fn read_sample() -> Float64 { 1.5 }
+
+    public fn measure_sample() -> Bool { read_sample().absolute() > 1.0 }
+
+    """
+  expect_new_call_passes(
+    [
+      codegen_database.make_standard_file(modules: ["numbers", "floats"], name: "floats", text: floats),
+      codegen_database.make_standard_file(modules: ["measure"], name: "measure", text: measure),
+    ],
+    call: "measure.measure_sample()",
+  )
+}
+
+test "a new call reaches a stored body that invokes a method on an imported type"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let scaling = """
+    public type Value(n: Int64)
+
+    public fn Value.scale(self) -> Int64 { self.n }
+
+    """
+  let measure = """
+    use standard.scaling
+
+    public fn magnitude(value: Int64) -> Int64 { scaling.Value(value).scale() }
+
+    """
+  expect_new_call_passes(
+    [
+      codegen_database.make_standard_file(modules: ["scaling"], name: "scaling", text: scaling),
+      codegen_database.make_standard_file(modules: ["measure"], name: "measure", text: measure),
+    ],
+    call: "measure.magnitude(2) == 2",
+  )
+}
+
+test "pure test provide caches test result and invalidates when provider body changes"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "test-provide-cache")
+  var store = frontend_database.open_memory_store()
+  let source_v1 = """
+    capability Value {
+      fn read() -> Int64
+    }
+
+    type FixedValue(number: Int64)
+
+    impl capability Value for FixedValue {
+      fn read(self) -> Int64 {
+        self.number
+      }
+    }
+
+    test provide Value(run) {
+      let provider = FixedValue(number: 10)
+      provide Value from provider {
+        run()
+      }
+    }
+
+    test "reads provided value" uses Value {
+      assert Value.read() == 10
+    }
+
+    """
+  let source_v2 = """
+    capability Value {
+      fn read() -> Int64
+    }
+
+    type FixedValue(number: Int64)
+
+    impl capability Value for FixedValue {
+      fn read(self) -> Int64 {
+        self.number
+      }
+    }
+
+    test provide Value(run) {
+      let provider = FixedValue(number: 99)
+      provide Value from provider {
+        run()
+      }
+    }
+
+    test "reads provided value" uses Value {
+      assert Value.read() == 10
+    }
+
+    """
+  let packages_v1 = [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: source_v1),
+  ]
+
+  let first = run_tests_with_database(mut store, workspace, packages_v1)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 1
+  assert first.records.length() == 1
+  assert first.records[0].outcome is Passed
+
+  let second = run_tests_with_database(mut store, workspace, packages_v1)
+  assert second.stats.tests_loaded == 1
+  assert second.stats.tests_computed == 0
+  assert list_as_computed(second.records) == first.records
+
+  let packages_v2 = [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: source_v2),
+  ]
+  let third = run_tests_with_database(mut store, workspace, packages_v2)
+  assert third.stats.tests_loaded == 0
+  assert third.stats.tests_computed == 1
+  assert third.records.length() == 1
+  assert third.records[0].outcome is Failed
+
+  let _ = files.remove_all(workspace)
+}
+
+test "test provide using Clock marks dependent test non-deterministic"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "test-provide-nondet")
+  var store = frontend_database.open_memory_store()
+  let app_source = """
+    use standard.capabilities
+
+    capability Ticked {
+      fn read() -> Int64
+    }
+
+    type TickedValue(number: Int64)
+
+    impl capability Ticked for TickedValue {
+      fn read(self) -> Int64 {
+        self.number
+      }
+    }
+
+    test provide Ticked(run) uses capabilities.Clock {
+      let provider = TickedValue(number: capabilities.Clock.tick())
+      provide Ticked from provider {
+        run()
+      }
+    }
+
+    test "reads clock-backed provider" uses Ticked {
+      assert Ticked.read() == 1
+    }
+
+    """
+  let packages = [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_source_package("app", text: app_source),
+  ]
+
+  let first = run_tests_with_database(mut store, workspace, packages)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 1
+  assert first.records.length() == 1
+  assert first.records[0].outcome is Passed
+
+  let second = run_tests_with_database(mut store, workspace, packages)
+  assert second.stats.tests_loaded == 0
+  assert second.stats.tests_computed == 1
+  assert second.records.length() == 1
+  assert second.records[0].outcome is Passed
+
+  let _ = files.remove_all(workspace)
+}
+
+test "tests with the same name in distinct modules both execute and cache independently"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "test-names-across-modules")
+  var store = frontend_database.open_memory_store()
+  let alpha_source = """
+    test "adds" {
+      assert 1 + 1 == 2
+    }
+
+    """
+  let beta_source = """
+    test "adds" {
+      assert 2 + 2 == 5
+    }
+
+    """
+  let packages = [
+    codegen_database.make_minimal_runnable_standard_package(),
+    frontend.make_multi_file_package(
+      "app",
+      files: [
+        frontend.mod_file("alpha", alpha_source),
+        frontend.mod_file("beta", beta_source),
+      ],
+    ),
+  ]
+
+  let first = run_tests_with_database(mut store, workspace, packages)
+  assert first.stats.tests_loaded == 0
+  assert first.stats.tests_computed == 2
+  assert first.records.length() == 2
+  assert first.records.any(fn(record) { record.outcome is Passed })
+  assert first.records.any(fn(record) { record.outcome is Failed })
+
+  let second = run_tests_with_database(mut store, workspace, packages)
+  assert second.stats.tests_loaded == 2
+  assert second.stats.tests_computed == 0
+  assert list_as_computed(second.records) == first.records
+
+  let _ = files.remove_all(workspace)
+}
