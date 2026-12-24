@@ -1,0 +1,266 @@
+use backend.meaning
+use backend.optimization.buffer_uses
+use backend.optimization.promotion
+use backend.optimization.redundancy
+use backend.optimization.statics
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.graph_walks
+use backend.ssa.value_replacement
+use backend.symbol
+use standard.numbers.integers
+
+let largest_buffer: UInt64 = 512
+
+let largest_total: UInt64 = 2048
+
+let largest_recursive_total: UInt64 = 256
+
+let max_static_rounds: UInt64 = 4
+
+fn has_small_allocation(draft: ssa.Draft) -> Bool {
+  draft.blocks.any(fn(block) {
+    block.steps.any(fn(step) {
+      step is Allocate(bytes, ..) && buffer_uses.find_constant(draft.values, bytes) is Some(size) && size <= largest_buffer
+    })
+  })
+}
+
+fn calls_itself(draft: ssa.Draft) -> Bool {
+  let called = Some(draft.header.function.symbol)
+  draft.blocks.any(fn(block) {
+    block.steps.any(fn(step) { step is Call(callee, ..) && draft.header.find_defined(callee) == called })
+  })
+}
+
+fn choose_for_frame(draft: ssa.Draft) -> List[buffer_uses.Buffer] {
+  let limit = if calls_itself(draft) { largest_recursive_total } else { largest_total }
+  var chosen: List[buffer_uses.Buffer] = []
+  var total: UInt64 = 0
+  for buffer in buffer_uses.find_private_buffers(draft, includes_slots: false)
+    invariant total <= limit
+  {
+    let Some(size) = buffer.bytes else { continue }
+    if size == 0 || size > largest_buffer || size > limit || total > limit - size { continue }
+    total += size
+    mut chosen.push(copy buffer)
+  }
+  own chosen
+}
+
+type Rewriting(values: List[ssa.Value], sources: graph_walks.Links[ssa.ValueId], blocks: List[ssa.Block])
+
+fn Rewriting.over(draft: ssa.Draft) -> Rewriting {
+  Rewriting(
+    values: copy draft.values, sources: graph_walks.Links.over(draft.values.length()),
+    blocks: List.with_capacity(draft.blocks.length()),
+  )
+}
+
+fn Rewriting.forget_writes(mut self, writes: List[ssa.Write]) {
+  for write in writes {
+    if write.output.index < self.sources.owner_count() { mut self.sources.add(write.output.index, write.input) }
+  }
+}
+
+fn Rewriting.finish(own self, shell: own checker.Shell) -> Result[checker.Function, ssa.Violation] {
+  let replacements = value_replacement.find_replacements(self.sources)
+  (own shell).close(ssa.substitute(ssa.Code(values: own self.values, blocks: own self.blocks), replacements))
+}
+
+fn list_absent_contents(draft: ssa.Draft) -> Set[ssa.ValueId] {
+  var absent: Set[ssa.ValueId] = []
+  for block in draft.blocks {
+    for step in block.steps { if step is Absent(contents) { mut absent.insert(contents) } }
+  }
+  own absent
+}
+
+type FreshBuffer(bytes: UInt64, contents: ssa.ValueId)
+
+fn find_fresh_buffer(draft: ssa.Draft, absent: Set[ssa.ValueId], step: ssa.Step) -> Option[FreshBuffer] {
+  let Call(callee, arguments, effects, ..) = step else { return None }
+  if draft.header.find_defined(callee)? != symbol.buffer_routine_symbol(symbol.BufferRoutine.Resize) { return None }
+  if buffer_uses.find_constant(draft.values, copy arguments.get(1)?)? != 0 || !effects.reads.is_empty() { return None }
+  if effects.creates.length() != 1 || !effects.consumes.all(fn(contents) { absent.contains(contents) }) { return None }
+  let capacity = buffer_uses.find_constant(draft.values, copy arguments.get(2)?)?
+  let bytes = integers.checked_multiply(capacity, buffer_uses.find_constant(draft.values, copy arguments.get(3)?)?)?
+  if bytes == 0 || !buffer_uses.writes_only_external(draft, effects.writes) { return None }
+  Some(FreshBuffer(bytes, contents: copy effects.creates.first()?))
+}
+
+fn allocate_fresh_buffers(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
+  let absent = list_absent_contents(function.draft())
+  if absent.is_empty() { return Ok(own function) }
+  var rewriting = Rewriting.over(function.draft())
+  var has_changed = false
+  for block in function.draft().blocks {
+    var steps: List[ssa.Step] = List.with_capacity(block.steps.length())
+    for step in block.steps {
+      if find_fresh_buffer(function.draft(), absent, step) is Some(fresh) && step is Call(results, effects, site, ..)
+        && results.first() is Some(address)
+      {
+        has_changed = true
+        mut rewriting.forget_writes(effects.writes)
+        for contents in effects.consumes { mut steps.push(ssa.Step.Discard(contents)) }
+        let bytes = ssa.ValueId(rewriting.values.length())
+        mut rewriting.values.push(ssa.Value.Computed(ssa.Operation.Constant(type: meaning.word, bits: fresh.bytes)))
+        mut steps.push(ssa.Step.Allocate(address, bytes, contents: fresh.contents, site))
+      } else {
+        mut steps.push(copy step)
+      }
+    }
+    mut rewriting.blocks.push(ssa.Block(parameters: copy block.parameters, own steps, terminator: copy block.terminator))
+  }
+  if !has_changed { return Ok(own function) }
+  (own rewriting).finish((own function).open().shell)
+}
+
+fn Rewriting.place_step(mut self, regions: Set[ssa.RegionId], step: ssa.Step) -> List[ssa.Step] {
+  let in_frame = fn(values: List[ssa.Value], contents: ssa.ValueId) {
+    ssa.find_region(values, contents) is Some(region) && regions.contains(region)
+  }
+  match step {
+    Allocate(contents, ..) if in_frame(self.values, contents) => [ssa.Step.Absent(contents)]
+    Free(contents, ..) if in_frame(self.values, contents) => [ssa.Step.Discard(contents)]
+    Call(effects, ..) if effects.consumes.first() is Some(freed) && in_frame(self.values, freed) => {
+      mut self.forget_writes(effects.writes)
+      var steps = [ssa.Step.Discard(freed)]
+      for contents in effects.creates { mut steps.push(ssa.Step.Absent(contents)) }
+      own steps
+    }
+    _ => [copy step]
+  }
+}
+
+fn list_regions(buffers: List[buffer_uses.Buffer]) -> Set[ssa.RegionId] {
+  var regions: Set[ssa.RegionId] = []
+  for buffer in buffers { mut regions.insert(buffer.region) }
+  own regions
+}
+
+fn Rewriting.replace_address(mut self, address: ssa.ValueId, operation: ssa.Operation) {
+  if address.index < self.values.length() { self.values[address.index] = ssa.Value.Computed(copy operation) }
+}
+
+fn place_in_slots(
+  function: own checker.Function, buffers: List[buffer_uses.Buffer], least_work: Map[symbol.Symbol, UInt64],
+) -> Result[checker.Function, ssa.Violation] {
+  let first_slot = function.draft().header.slots.length()
+  let regions = list_regions(buffers)
+  var rewriting = Rewriting.over(function.draft())
+  var placements: List[ssa.SlotPlacement] = []
+  for index, buffer in buffers.enumerate() {
+    let slot = ssa.Slot(bytes: buffer.bytes.unwrap_or(0), alignment: 16)
+    mut placements.push(ssa.SlotPlacement(region: buffer.region, slot))
+    mut rewriting.replace_address(buffer.address, ssa.Operation.SlotAddress(ssa.SlotId(first_slot + index)))
+  }
+  for block in function.draft().blocks {
+    var steps: List[ssa.Step] = List.with_capacity(block.steps.length())
+    for step in block.steps { mut steps.append(mut rewriting.place_step(regions, step)) }
+    mut rewriting.blocks.push(ssa.Block(parameters: copy block.parameters, own steps, terminator: copy block.terminator))
+  }
+  promotion.promote_slots((own rewriting).finish((own function).open().shell.place_in_slots(placements)?)?, least_work)
+}
+
+type StaticSource(address: ssa.Operation, contents: ssa.ValueId)
+
+fn has_one_state(values: List[ssa.Value], contents: ssa.ValueId) -> Bool {
+  let Some(region) = ssa.find_region(values, contents) else { return false }
+  values.count_where(fn(value) { value is Parameter(Contents(other)) | Output(Contents(other)) && other == region }) == 1
+}
+
+fn find_static_source(
+  draft: ssa.Draft, known: statics.Statics, buffer: buffer_uses.Buffer,
+) -> Option[StaticSource] {
+  let Some(Copied(target, source, contents)) = buffer.fill else { return None }
+  if !buffer.starts_at(target) { return None }
+  let Computed(operation) = draft.values.get(source.index)? else { return None }
+  let SymbolAddress(referent, ..) = operation else { return None }
+  if referent.index >= draft.header.referents.length() { return None }
+  let Defined(object) = draft.header.referents.at(referent.index) else { return None }
+  if !known.objects.contains_key(object) || !has_one_state(draft.values, contents) { return None }
+  Some(StaticSource(address: copy operation, contents))
+}
+
+fn read_through(step: ssa.Step, sources: Map[ssa.RegionId, StaticSource], values: List[ssa.Value]) -> ssa.Step {
+  let find_contents = fn(contents: ssa.ValueId) {
+    if ssa.find_region(values, contents) is Some(region) && sources.get(region) is Some(source) {
+      source.contents
+    } else {
+      contents
+    }
+  }
+  match step {
+    Load(output, address, contents) => ssa.Step.Load(output, address, contents: find_contents(contents))
+    Copy(target, source, bytes, contents, source_contents) =>
+      ssa.Step.Copy(target, source, bytes, contents, source_contents: find_contents(source_contents))
+    _ => copy step
+  }
+}
+
+fn read_static_data(
+  function: own checker.Function, sources: Map[ssa.RegionId, StaticSource], buffers: List[buffer_uses.Buffer],
+) -> Result[checker.Function, ssa.Violation] {
+  var regions: Set[ssa.RegionId] = []
+  for region in sources.keys() { mut regions.insert(region) }
+  var rewriting = Rewriting.over(function.draft())
+  for buffer in buffers {
+    if sources.get(buffer.region) is Some(source) {
+      mut rewriting.replace_address(buffer.address, source.address)
+      for address in buffer.repeated { mut rewriting.replace_address(address, source.address) }
+    }
+  }
+  for block in function.draft().blocks {
+    var steps: List[ssa.Step] = List.with_capacity(block.steps.length())
+    for step in block.steps {
+      if step is Copy(contents, ..) && ssa.find_region(function.draft().values, contents.output) is Some(region)
+        && regions.contains(region)
+      {
+        mut rewriting.forget_writes([contents])
+        continue
+      }
+      for placed in mut rewriting.place_step(regions, step) {
+        mut steps.push(read_through(placed, sources, function.draft().values))
+      }
+    }
+    mut rewriting.blocks.push(ssa.Block(parameters: copy block.parameters, own steps, terminator: copy block.terminator))
+  }
+  (own rewriting).finish((own function).open().shell)
+}
+
+fn copies_static_data(draft: ssa.Draft) -> Bool {
+  draft.blocks.any(fn(block) {
+    block.steps.any(fn(step) {
+      step is Copy(source, ..) && draft.values.get(source.index) is Some(Computed(SymbolAddress(..)))
+    })
+  })
+}
+
+fn forward_static_data(original: own checker.Function, known: statics.Statics) -> Result[checker.Function, ssa.Violation] {
+  var function = own original
+  for _ in 0..max_static_rounds {
+    if !copies_static_data(function.draft()) { return Ok(own function) }
+    let buffers = buffer_uses.find_private_buffers(function.draft(), includes_slots: true)
+    var sources: Map[ssa.RegionId, StaticSource] = [:]
+    for buffer in buffers {
+      if find_static_source(function.draft(), known, buffer) is Some(source) {
+        mut sources.insert(buffer.region, own source)
+      }
+    }
+    if sources.is_empty() { return Ok(own function) }
+    function = read_static_data(own function, sources, buffers)?
+  }
+  Ok(own function)
+}
+
+internal fn place_buffers(
+  original: own checker.Function, known: statics.Statics, least_work: Map[symbol.Symbol, UInt64],
+) -> Result[checker.Function, ssa.Violation] {
+  let allocating = allocate_fresh_buffers(own original)?
+  let reading = forward_static_data(own allocating, known)?
+  if !has_small_allocation(reading.draft()) { return Ok(own reading) }
+  let resolved = redundancy.resolve_tests(own reading)?
+  let buffers = choose_for_frame(resolved.draft())
+  if buffers.is_empty() { Ok(own resolved) } else { place_in_slots(own resolved, buffers, least_work) }
+}

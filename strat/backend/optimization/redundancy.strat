@@ -1,6 +1,7 @@
 use backend.meaning
 use backend.optimization.block_order
 use backend.optimization.facts
+use backend.optimization.steady
 use backend.rules.bounds
 use backend.scalar
 use backend.ssa
@@ -38,6 +39,8 @@ type Induction(
   repeated: List[facts.IntegerTest],
 )
 
+type Arrival = Single(argument: ssa.ValueId) | Mixed
+
 type Walk(
   known: facts.Facts,
   incoming: List[Incoming],
@@ -45,6 +48,9 @@ type Walk(
   is_reached: List[Bool],
   is_defined: List[Bool],
   inductions: Map[ssa.ValueId, Induction],
+  assumed: Map[ssa.ValueId, ssa.ValueId],
+  refuted: Set[ssa.ValueId],
+  arrivals: Map[ssa.ValueId, Arrival],
 )
 
 fn mark(flags: mut List[Bool], index: UInt64) {
@@ -359,9 +365,13 @@ fn Walk.enter(mut self, blocks: List[ssa.Block], index: UInt64) {
     }
     for parameter in block.parameters {
       if self.joined.get(parameter.index) is Some(Some(arrived)) { mut self.known.learn_bounds(parameter, arrived) }
+      if self.arrivals.get(parameter) is Some(Single(argument)) { mut self.known.learn_equal(parameter, argument) }
     }
   } else {
     mut self.learn_induction(blocks, header: index)
+    for parameter in block.parameters {
+      if self.assumed.get(parameter) is Some(value) { mut self.known.learn_equal(parameter, value) }
+    }
   }
   for parameter in block.parameters { mark(mut self.is_defined, parameter.index) }
 }
@@ -495,6 +505,28 @@ fn Walk.join_argument(mut self, parameter: ssa.ValueId, argument: ssa.ValueId) {
   })
 }
 
+fn Walk.test_assumptions(mut self, target: ssa.Block, edge: ssa.Edge) {
+  for position, parameter in target.parameters.enumerate() {
+    let Some(value) = self.assumed.get(parameter) else { continue }
+    let expected = match target.parameters.find_index(fn(other) { other == value }) {
+      Some(followed) => copy edge.arguments.get(followed)
+      None => Some(value)
+    }
+    let holds = expected is Some(passed) && edge.arguments.get(position) is Some(argument)
+      && self.known.are_equal(argument, passed, facts.query_depth)
+    if !holds { mut self.refuted.insert(parameter) }
+  }
+}
+
+fn Walk.record_arrival(mut self, parameter: ssa.ValueId, argument: ssa.ValueId) {
+  let arrival = match self.arrivals.get(parameter) {
+    None => Arrival.Single(argument)
+    Some(Single(argument: earlier)) if self.known.are_equal(earlier, argument, depth: 0) => Arrival.Single(earlier)
+    Some(_) => Arrival.Mixed
+  }
+  mut self.arrivals.insert(parameter, arrival)
+}
+
 type ReplacedArgument(edge: UInt64, position: UInt64, argument: ssa.ValueId)
 
 fn Walk.leave(
@@ -506,13 +538,19 @@ fn Walk.leave(
     let target = if edge.target.index > source { blocks.get(edge.target.index) } else { None }
     if target is Some(_) { mark(mut self.is_reached, edge.target.index) }
     let scope = self.known.open_scope()
-    if edge.arguments.any(fn(argument) { self.known.is_variable(argument) }) { mut self.assume_edge(terminator, index) }
+    if !self.assumed.is_empty() || edge.arguments.any(fn(argument) { self.known.is_variable(argument) }) {
+      mut self.assume_edge(terminator, index)
+    }
     for position, argument in edge.arguments.enumerate() {
       let simplified = mut self.known.simplify_use(argument, facts.query_depth)
       if simplified != argument { mut replaced.push(ReplacedArgument(edge: index, position, argument: simplified)) }
       if target is Some(entered) && entered.parameters.get(position) is Some(parameter) {
         mut self.join_argument(parameter, simplified)
+        if !self.assumed.is_empty() { mut self.record_arrival(parameter, argument) }
       }
+    }
+    if !self.assumed.is_empty() && edge.target.index <= source && blocks.get(edge.target.index) is Some(header) {
+      mut self.test_assumptions(header, edge)
     }
     mut self.known.close_scope(scope)
   }
@@ -587,36 +625,64 @@ fn Walk.resolve_block(mut self, blocks: List[ssa.Block], index: UInt64) -> Optio
   Some(own resolved)
 }
 
-internal fn resolve_tests(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
+fn Walk.over(function: view checker.Function, assumed: own Map[ssa.ValueId, ssa.ValueId]) -> Walk
+  views function
+{
   let draft = function.draft()
-  let dominators = function.dominators()
-  let value_count = draft.values.length()
   let count = draft.blocks.length()
-  if count == 1 && !facts.converts_unsigned_words(draft.values) { return Ok(own function) }
   var walk = Walk(
     known: facts.Facts.create(draft.values, draft.blocks), incoming: collect_incoming(draft.blocks),
-    joined: List.filled(None, count: value_count), is_reached: List.filled(false, count),
-    is_defined: List.filled(false, count: value_count), inductions: [:],
+    joined: List.filled(None, count: draft.values.length()), is_reached: List.filled(false, count),
+    is_defined: List.filled(false, count: draft.values.length()), inductions: [:], own assumed, refuted: [], arrivals: [:],
   )
   mark(mut walk.is_reached, 0)
+  own walk
+}
+
+fn Walk.resolve_blocks(mut self, function: checker.Function) -> Map[UInt64, ssa.Block] {
+  let draft = function.draft()
+  let dominators = function.dominators()
   var replaced: Map[UInt64, ssa.Block] = [:]
   var scopes: List[facts.Scope] = []
   let order = list_in_preorder(dominators)
-  mut walk.record_inductions(draft.blocks, dominators, order)
+  mut self.record_inductions(draft.blocks, dominators, order)
   for index in order {
-    if index >= count || index >= dominators.block_count() { continue }
-    if !walk.is_reached.get(index).unwrap_or(false) { continue }
+    if index >= draft.blocks.length() || index >= dominators.block_count() { continue }
+    if !self.is_reached.get(index).unwrap_or(false) { continue }
     let depth = dominators.depth(ssa.BlockId(index))
     while scopes.length() > depth
       decreases scopes.length()
     {
-      if mut scopes.try_pop() is Some(scope) { mut walk.known.close_scope(scope) }
+      if mut scopes.try_pop() is Some(scope) { mut self.known.close_scope(scope) }
     }
-    mut scopes.push(walk.known.open_scope())
-    if mut walk.resolve_block(draft.blocks, index) is Some(resolved) {
-      mut replaced.insert(index, own resolved)
-    }
+    mut scopes.push(self.known.open_scope())
+    if mut self.resolve_block(draft.blocks, index) is Some(resolved) { mut replaced.insert(index, own resolved) }
   }
+  own replaced
+}
+
+let max_assumption_rounds: UInt64 = 4
+
+fn find_equal_parameters(function: checker.Function) -> Map[ssa.ValueId, ssa.ValueId] {
+  var assumed = steady.propose_equal_parameters(function.draft())
+  for _ in 0..max_assumption_rounds {
+    if assumed.is_empty() { return assumed }
+    var walk = Walk.over(function, copy assumed)
+    let _ = mut walk.resolve_blocks(function)
+    if walk.refuted.is_empty() { return assumed }
+    for parameter in walk.refuted { mut assumed.remove(parameter) }
+  }
+  [:]
+}
+
+internal fn resolve_tests(original: own checker.Function) -> Result[checker.Function, ssa.Violation] {
+  if original.draft().blocks.length() == 1 && !facts.converts_unsigned_words(original.draft().values) {
+    return Ok(own original)
+  }
+  let equal = find_equal_parameters(original)
+  let function = if equal.is_empty() { own original } else { steady.unify_parameters(own original, equal)? }
+  var walk = Walk.over(function, assumed: [:])
+  let replaced = mut walk.resolve_blocks(function)
   let signed_conversions = walk.known.list_signed_conversions()
   if replaced.is_empty() && signed_conversions.is_empty() { return Ok(own function) }
   let added = (own walk.known).added_values()
