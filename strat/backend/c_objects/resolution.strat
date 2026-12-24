@@ -5,24 +5,39 @@ use backend.object.definitions
 use backend.object.libraries
 use backend.symbol
 
-fn find_import(shared: List[libraries.SharedLibrary], name: String) -> Option[symbol.Import] {
+type Exported(library: view symbol.LinkName, export: view libraries.Export)
+
+fn find_export(shared: List[libraries.SharedLibrary], name: String) -> Option[Exported]
+  views shared
+{
   for library in shared {
-    if library.exports.get(name) is Some(export) {
-      return Some(symbol.Import(
-        library: Some(symbol.Library.Named(copy library.name)), name: symbol.LinkName.create(name)?,
-        version: copy export.version,
-      ))
-    }
+    if library.exports.get(name) is Some(export) { return Some(Exported(library: library.name, export)) }
   }
   None
 }
 
-let module_handle: String = "__dso_handle"
+fn find_import(shared: List[libraries.SharedLibrary], name: String) -> Option[symbol.Import] {
+  let (library, export) = find_export(shared, name)?
+  Some(symbol.Import(
+    library: Some(symbol.Library.Named(copy library)), name: symbol.LinkName.create(name)?, version: copy export.version,
+  ))
+}
 
-fn render_module_handle() -> object.Fragment {
+type ZeroVariable(name: String, length: UInt64)
+
+let supplied_variables: List[ZeroVariable] = [
+  ZeroVariable(name: "__dso_handle", length: 8),
+  ZeroVariable(name: "__aarch64_have_lse_atomics", length: 1),
+]
+
+fn find_supplied(name: String) -> Option[view ZeroVariable] {
+  supplied_variables.find(fn(variable) { variable.name == name })
+}
+
+fn ZeroVariable.render(self) -> object.Fragment {
   object.Fragment(
-    symbol: symbol.c_symbol(module_handle), name: copy module_handle, section: object.Section.ReadOnlyData, alignment: 8,
-    bytes: [0, 0, 0, 0, 0, 0, 0, 0], references: [], lines: None,
+    symbol: symbol.c_symbol(self.name), name: copy self.name, section: object.Section.ReadOnlyData, alignment: 8,
+    bytes: List.filled(0, count: self.length), references: [], lines: None,
   )
 }
 
@@ -74,7 +89,7 @@ public fn list_undefined(
   for (object: compiled, ..) in objects { for name in compiled.weakly_undefined { mut weak.insert(copy name) } }
   var undefined: List[Undefined] = []
   for name in list_missing_names(objects, runtime_symbols) {
-    if name == module_handle || find_import(shared, name) is Some(_) { continue }
+    if find_supplied(name) is Some(_) || find_import(shared, name) is Some(_) { continue }
     mut undefined.push(Undefined(name: copy name, is_weak: weak.contains(name), refusal: None))
   }
   own undefined
@@ -111,7 +126,7 @@ public fn add_archive_members(
     var members: List[contents.CompiledObject] = []
     for name in compiled.object.undefined {
       if runtime_symbols.contains(symbol.c_symbol(name)) || !(mut known.insert_new(copy name)) { continue }
-      if find_import(shared, name) is Some(_) { continue }
+      if find_supplied(name) is Some(_) || find_import(shared, name) is Some(_) { continue }
       match read_member(archives, name, read_object) {
         Ok(Some(member)) => {
           for definition in member.object.definitions { mut known.insert(copy definition.name) }
@@ -149,15 +164,10 @@ fn add_object(
   defined: mut definitions.Definitions, compiled: own contents.CompiledObject, definers: Definers,
 ) -> Result[Unit, definitions.Duplicate] {
   let (file, object: read) = own compiled
-  let (fragments, definitions, aliases, ..) = own read
-  var replaced: Set[symbol.Symbol] = []
-  for (name, ..) in definitions { if !definers.selects(file, name) { mut replaced.insert(symbol.c_symbol(name)) } }
-  for fragment in own fragments {
-    if !replaced.contains(fragment.symbol) { mut defined.define(own fragment)? }
-  }
+  let (fragments, aliases, ..) = own read
+  for fragment in own fragments { mut defined.define(own fragment)? }
   for name, alias in aliases {
-    let named = symbol.c_symbol(name)
-    if !replaced.contains(named) { mut defined.define_alias(named, copy alias)? }
+    if definers.selects(file, name) { mut defined.define_alias(symbol.c_symbol(name), copy alias)? }
   }
   Ok(Unit)
 }
@@ -169,11 +179,41 @@ fn define_missing(
     if find_import(shared, name) is Some(import) {
       let alias = object.Alias(target: symbol.Referent.Imported(own import), offset: 0)
       mut defined.define_alias(symbol.c_symbol(name), own alias)?
-    } else if name == module_handle {
-      mut defined.define(render_module_handle())?
+    } else if find_supplied(name) is Some(variable) {
+      mut defined.define(variable.render())?
     }
   }
   Ok(Unit)
+}
+
+public type DirectAccess(variable: String, file: String, referrer: String)
+
+fn is_filled_by_loader(reference: object.Reference, section: object.Section) -> Bool {
+  reference.access is ThroughSlot(_) || (reference.field is Absolute64 && !(section is Code))
+}
+
+fn find_direct_access(
+  objects: List[contents.CompiledObject], missing: List[String], shared: List[libraries.SharedLibrary],
+) -> Option[DirectAccess] {
+  var variables: Map[symbol.Symbol, view String] = [:]
+  for name in missing {
+    if find_export(shared, name) is Some((export, ..)) && export.is_variable {
+      mut variables.insert(symbol.c_symbol(name), name)
+    }
+  }
+  if variables.is_empty() { return None }
+  for (file, object: compiled) in objects {
+    for fragment in compiled.fragments {
+      for reference in fragment.references {
+        if !is_filled_by_loader(reference, fragment.section) && reference.target is Defined(target)
+          && variables.get(target) is Some(variable)
+        {
+          return Some(DirectAccess(variable: copy variable, file: copy file, referrer: copy fragment.name))
+        }
+      }
+    }
+  }
+  None
 }
 
 public type Linkage(definitions: definitions.Definitions, directories: Map[String, object.SearchDirectory])
@@ -181,11 +221,13 @@ public type Linkage(definitions: definitions.Definitions, directories: Map[Strin
 public type ResolutionError =
   | DuplicateName(duplicate: DuplicateDefinition)
   | DuplicateSymbol(duplicate: definitions.Duplicate)
+  | DirectVariable(access: DirectAccess)
 
 public fn resolve(
   objects: own List[contents.CompiledObject], runtime_symbols: Set[symbol.Symbol], shared: List[libraries.SharedLibrary],
 ) -> Result[Linkage, ResolutionError] {
   let missing = list_missing_names(objects, runtime_symbols)
+  if find_direct_access(objects, missing, shared) is Some(access) { return Err(ResolutionError.DirectVariable(copy access)) }
   let definers = collect_definers(objects, runtime_symbols).map_error(fn(error) { ResolutionError.DuplicateName(own error) })?
   let contradict = fn(duplicate: own definitions.Duplicate) { ResolutionError.DuplicateSymbol(own duplicate) }
   var defined = definitions.Definitions.empty()

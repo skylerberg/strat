@@ -6,6 +6,7 @@ use backend.routines
 use backend.scalar
 use backend.ssa
 use backend.ssa.graph
+use backend.ssa.graph_walks
 use standard.collections
 use standard.numbers.integers
 
@@ -31,11 +32,13 @@ fn filter_scalar_list(scalar_map: List[Option[ssa.ValueId]], values: List[ssa.Va
   own mapped
 }
 
-fn renumber_operation(operation: ssa.Operation, scalar_map: List[Option[ssa.ValueId]]) -> Option[ssa.Operation] {
+fn renumber_operation(
+  operation: ssa.Operation, scalar_map: List[Option[ssa.ValueId]], slots: Map[ssa.SlotId, ssa.SlotId],
+) -> Option[ssa.Operation] {
   match operation {
     Constant(type, bits) => Some(ssa.Operation.Constant(type, bits))
     SymbolAddress(referent, offset) => Some(ssa.Operation.SymbolAddress(referent, offset))
-    SlotAddress(slot) => Some(ssa.Operation.SlotAddress(slot))
+    SlotAddress(slot) => Some(ssa.Operation.SlotAddress(copy slots.get(slot)?))
     Unary(operator, value) => Some(ssa.Operation.Unary(operator, value: map_scalar_value(scalar_map, value)?))
     Binary(operator, left, right) => Some(
       ssa.Operation.Binary(
@@ -94,7 +97,7 @@ fn renumber_operation(operation: ssa.Operation, scalar_map: List[Option[ssa.Valu
 fn renumber_trapping(
   operation: ssa.TrappingOperation, scalar_map: List[Option[ssa.ValueId]],
 ) -> Option[ssa.TrappingOperation] {
-  for operand in operation.operands() { let _ = map_scalar_value(scalar_map, operand)? }
+  for operand_index in 0..operation.operand_count() { let _ = map_scalar_value(scalar_map, operation.operand(operand_index))? }
   Some(ssa.rename_trapping(operation, fn(operand) { map_scalar_value(scalar_map, operand).unwrap_or(operand) }))
 }
 
@@ -106,15 +109,52 @@ fn renumber_callee(callee: ssa.Callee, scalar_map: List[Option[ssa.ValueId]]) ->
   }
 }
 
-internal type AllocationNames(renumbered: Map[UInt64, UInt64], named: Set[UInt64])
+type NamedRegions(regions: List[view ssa.Region], numbers: Map[ssa.RegionId, ssa.RegionId])
 
-fn AllocationNames.assign(mut self, place: ssa.Place, address: ssa.ValueId) {
+fn NamedRegions.name(mut self, described: view List[ssa.Region], region: ssa.RegionId) -> Option[ssa.RegionId] {
+  if self.numbers.get(region) is Some(named) { return Some(named) }
+  let named = ssa.RegionId(self.regions.length())
+  mut self.regions.push(described.get(region.index)?)
+  mut self.numbers.insert(region, named)
+  Some(named)
+}
+
+type SlotNames(slots: List[ssa.Slot], numbers: Map[ssa.SlotId, ssa.SlotId])
+
+fn SlotNames.name(mut self, described: List[ssa.Slot], slot: ssa.SlotId) -> Option[Unit] {
+  if !self.numbers.contains_key(slot) {
+    mut self.numbers.insert(slot, ssa.SlotId(self.slots.length()))
+    mut self.slots.push(described.get(slot.index)?)
+  }
+  Some(Unit)
+}
+
+fn name_slots(draft: ssa.Draft, regions: List[view ssa.Region]) -> Option[SlotNames] {
+  let described = draft.header.slots
+  var names = SlotNames(slots: [], numbers: [:])
+  for value in draft.values {
+    if value is Computed(SlotAddress(slot)) { mut names.name(described, slot)? }
+  }
+  for region in regions {
+    for place in region.places { if place.root is SlotMemory(slot) { mut names.name(described, slot)? } }
+  }
+  for pointees in list_call_pointees(draft) {
+    for place in list_pointee_places(pointees) {
+      if place.root is SlotMemory(slot) { mut names.name(described, slot)? }
+    }
+  }
+  Some(own names)
+}
+
+internal type MemoryNames(renumbered: Map[UInt64, UInt64], named: Set[UInt64], slots: Map[ssa.SlotId, ssa.SlotId])
+
+fn MemoryNames.assign(mut self, place: ssa.Place, address: ssa.ValueId) {
   if place.root is Allocated(ordinal) && !self.renumbered.contains_key(ordinal) && mut self.named.insert_new(address.index) {
     mut self.renumbered.insert(ordinal, address.index)
   }
 }
 
-fn AllocationNames.assign_unnamed(
+fn MemoryNames.assign_unnamed(
   mut self, place: ssa.Place, values: mut List[instructions.Value], proof referent_count: UInt64,
 )
   requires forall i in 0..values.length() => instructions.names_referent(values[i], count: referent_count)
@@ -126,10 +166,12 @@ fn AllocationNames.assign_unnamed(
   }
 }
 
-internal fn AllocationNames.rename(self, place: ssa.Place) -> ssa.Place {
+internal fn MemoryNames.rename(self, place: ssa.Place) -> ssa.Place {
   match place.root {
     Allocated(ordinal) if self.renumbered.get(ordinal) is Some(address) =>
       ssa.Place(root: ssa.RegionRoot.Allocated(address), path: copy place.path, extent: place.extent)
+    SlotMemory(slot) if self.slots.get(slot) is Some(named) =>
+      ssa.Place(root: ssa.RegionRoot.SlotMemory(named), path: copy place.path, extent: place.extent)
     _ => copy place
   }
 }
@@ -155,13 +197,14 @@ fn list_pointee_places(pointees: ssa.Pointees) -> List[view ssa.Place] {
   own listed
 }
 
-fn name_allocations(
-  draft: ssa.Draft, scalar_map: List[Option[ssa.ValueId]], values: mut List[instructions.Value], proof referent_count: UInt64,
-) -> AllocationNames
+fn name_memory(
+  draft: ssa.Draft, regions: List[view ssa.Region], slots: own Map[ssa.SlotId, ssa.SlotId], scalar_map: List[Option[ssa.ValueId]],
+  values: mut List[instructions.Value], proof referent_count: UInt64,
+) -> MemoryNames
   requires forall i in 0..values.length() => instructions.names_referent(values[i], count: referent_count)
   ensures forall i in 0..values.length() => instructions.names_referent(values[i], count: referent_count)
 {
-  var names = AllocationNames(renumbered: [:], named: [])
+  var names = MemoryNames(renumbered: [:], named: [], own slots)
   for block in draft.blocks {
     for step in block.steps {
       if step is Allocate(address, contents, ..)
@@ -181,7 +224,7 @@ fn name_allocations(
       }
     }
   }
-  for region in draft.regions
+  for region in regions
     invariant forall i in 0..values.length() => instructions.names_referent(values[i], count: referent_count)
   {
     for place in region.places
@@ -205,47 +248,48 @@ fn name_allocations(
 fn region_location_of(
   region_of_value: List[Option[ssa.RegionId]],
   region_locations: List[naming.Location],
-  place_count: UInt64,
+  proof counts: naming.NameCounts,
   contents: ssa.ValueId,
 ) -> Option[naming.Location]
-  requires forall i in 0..region_locations.length() => region_locations[i].is_named(place_count)
-  ensures result is Some(location) ==> location.is_named(place_count)
+  requires forall i in 0..region_locations.length() => region_locations[i].is_named(counts)
+  ensures result is Some(location) ==> location.is_named(counts)
 {
   let region = copy region_of_value.get(contents.index)??
   if region.index >= region_locations.length() {
     return None
   }
-  Some(copy region_locations[region.index])
+  Some(region_locations[region.index])
 }
 
-fn find_named(names: naming.Names, allocations: AllocationNames, listed: List[ssa.Place]) -> Option[List[naming.PlaceId]]
+fn find_named(names: naming.Names, memory: MemoryNames, listed: List[ssa.Place]) -> Option[List[naming.PlaceId]]
   ensures result is Some(named) ==> naming.are_named(named, names.places.length())
 {
   var named: List[naming.PlaceId] = List.with_capacity(listed.length())
   for place in listed
     invariant naming.are_named(named, names.places.length())
   {
-    let index = names.places.index_of(allocations.rename(place))?
+    let index = names.places.index_of(memory.rename(place))?
     if index >= names.places.length() { return None }
     mut named.push(naming.PlaceId(index))
   }
   Some(own named)
 }
 
-fn locate_named(named: own List[naming.PlaceId]) -> Option[naming.Location]
-  ensures result is Some(location) ==>
-    (forall count: UInt64 => naming.are_named(old(named), count) ==> location.is_named(count))
+fn locate_named(names: mut naming.Names, named: own List[naming.PlaceId]) -> Option[naming.Location]
+  requires naming.are_named(named, names.places.length())
+  ensures naming.names_extend(old(names), names) && identical(names.header, old(names).header)
+  ensures result is Some(location) ==> location.is_named(names.counts())
 {
   if named.is_empty() { return None }
-  Some(if named.length() == 1 { naming.Location.One(named[0]) } else { naming.Location.OneOf(own named) })
+  Some(if named.length() == 1 { naming.Location.One(named[0]) } else { mut names.add_set(own named) })
 }
 
 fn strip_argument(
-  names: naming.Names, allocations: AllocationNames, value: ssa.ValueId, is_pointer: Bool, referents: List[ssa.Referent],
+  names: naming.Names, memory: MemoryNames, value: ssa.ValueId, may_point: Bool, referents: List[ssa.Referent],
 ) -> Option[naming.Argument]
   ensures result is Some(argument) ==> argument.is_named(names.places.length())
 {
-  if !is_pointer && referents.is_empty() { return Some(naming.Argument.Plain(value)) }
+  if !may_point && referents.is_empty() { return Some(naming.Argument.Plain(value)) }
   var named: List[naming.Referent] = List.with_capacity(referents.length())
   for referent in referents
     invariant forall i in 0..named.length() => named[i].place().index < names.places.length()
@@ -253,7 +297,7 @@ fn strip_argument(
     let place = match referent {
       Start(place) | Inside(place) => place
     }
-    let index = names.places.index_of(allocations.rename(place))?
+    let index = names.places.index_of(memory.rename(place))?
     if index >= names.places.length() { return None }
     mut named.push(if referent is Start(_) { naming.Referent.Start(naming.PlaceId(index)) } else { naming.Referent.Inside(naming.PlaceId(index)) })
   }
@@ -261,8 +305,8 @@ fn strip_argument(
 }
 
 fn strip_buffer_call(
-  names: naming.Names,
-  allocations: AllocationNames,
+  names: mut naming.Names,
+  memory: MemoryNames,
   callee: ssa.Callee,
   arguments: List[ssa.ValueId],
   results: List[ssa.ValueId],
@@ -270,11 +314,13 @@ fn strip_buffer_call(
   site: Option[ssa.SiteId],
 ) -> Option[instructions.Step]
   requires names.header.knows_site(site)
+  ensures naming.names_extend(old(names), names) && identical(names.header, old(names).header)
   ensures result is Some(stripped) ==> instructions.step_is_declared(names, stripped)
 {
   let target = names.header.find_defined(callee)?
   if target == routines.allocate_buffer {
-    let location = locate_named(find_named(names, allocations, pointees.results.get(0)?)?)?
+    let produced = find_named(names, memory, pointees.results.get(0)?)?
+    let location = locate_named(mut names, own produced)?
     return Some(instructions.Step.Allocate(
       memory: naming.Access(address: copy results.get(0)?, own location), bytes: copy arguments.get(0)?, site,
     ))
@@ -285,7 +331,8 @@ fn strip_buffer_call(
         Start(place) | Inside(place) => copy place
       }
     })
-    let location = locate_named(find_named(names, allocations, freed)?)?
+    let named = find_named(names, memory, freed)?
+    let location = locate_named(mut names, own named)?
     return Some(instructions.Step.Free(
       memory: naming.Access(address: copy arguments.get(0)?, own location), bytes: copy arguments.get(1)?, site,
     ))
@@ -298,8 +345,8 @@ let no_referents: List[ssa.Referent] = []
 let no_result_places: List[ssa.Place] = []
 
 fn strip_call(
-  names: naming.Names,
-  allocations: AllocationNames,
+  names: mut naming.Names,
+  memory: MemoryNames,
   scalar_map: List[Option[ssa.ValueId]],
   callee: ssa.Callee,
   arguments: List[ssa.ValueId],
@@ -307,16 +354,15 @@ fn strip_call(
   pointees: ssa.Pointees,
   site: Option[ssa.SiteId],
 ) -> Option[instructions.Step]
+  ensures naming.names_extend(old(names), names) && identical(names.header, old(names).header)
   ensures result is Some(stripped) ==> instructions.step_is_declared(names, stripped)
 {
   let renamed_callee = renumber_callee(callee, scalar_map)?
   if !names.header.knows_site(site) || !names.header.knows(renamed_callee) { return None }
-  if own strip_buffer_call(names, allocations, renamed_callee, arguments, results, pointees, site) is Some(stripped) {
+  if own strip_buffer_call(mut names, memory, renamed_callee, arguments, results, pointees, site) is Some(stripped) {
     return Some(own stripped)
   }
   let described = names.header.signature(renamed_callee)
-  if !instructions.takes(described, arguments.length(), results.length()) { return None }
-  let scalars = described.parameters()
   var passed: List[naming.Argument] = List.with_capacity(arguments.length())
   for index in 0..arguments.length()
     invariant passed.length() == index && naming.arguments_are_named(passed, names.places.length())
@@ -325,9 +371,9 @@ fn strip_call(
       Some(listed) => listed
       None => no_referents
     }
-    let is_pointer = scalars.get(index) is Some(Pointer)
-    mut passed.push(strip_argument(names, allocations, arguments[index], is_pointer, referents)?)
+    mut passed.push(strip_argument(names, memory, arguments[index], may_point: described.may_point(index), referents)?)
   }
+  if !instructions.admits(described, passed, results.length()) { return None }
   var produced: List[naming.CallResult] = List.with_capacity(results.length())
   for index in 0..results.length()
     invariant produced.length() == index && naming.results_are_named(produced, names.places.length())
@@ -336,23 +382,24 @@ fn strip_call(
       Some(listed) => listed
       None => no_result_places
     }
-    mut produced.push(naming.CallResult(value: results[index], places: find_named(names, allocations, places)?))
+    mut produced.push(naming.CallResult(value: results[index], places: find_named(names, memory, places)?))
   }
   Some(instructions.Step.Call(callee: own renamed_callee, arguments: own passed, results: own produced, site))
 }
 
 fn strip_step(
-  names: naming.Names,
-  allocations: AllocationNames,
+  names: mut naming.Names,
+  memory: MemoryNames,
   scalar_map: List[Option[ssa.ValueId]],
   region_of_value: List[Option[ssa.RegionId]],
   region_locations: List[naming.Location],
   step: ssa.Step,
 ) -> Option[Option[instructions.Step]]
-  requires forall i in 0..region_locations.length() => region_locations[i].is_named(names.places.length())
+  requires forall i in 0..region_locations.length() => region_locations[i].is_named(names.counts())
+  ensures naming.names_extend(old(names), names) && identical(names.header, old(names).header)
   ensures result is Some(Some(stripped)) ==> instructions.step_is_declared(names, stripped)
 {
-  let place_count = names.places.length()
+  proof let counts = names.counts()
   match step {
     Absent(_) | Dead(..) => Some(None)
     Assume(value, claim) => Some(Some(instructions.Step.Assume(value: map_scalar_value(scalar_map, value)?, claim)))
@@ -364,21 +411,21 @@ fn strip_step(
     Load(output, address, contents) => {
       let renamed_output = map_scalar_value(scalar_map, output)?
       let renamed_address = map_scalar_value(scalar_map, address)?
-      let location = region_location_of(region_of_value, region_locations, place_count, contents)?
+      let location = region_location_of(region_of_value, region_locations, counts, contents)?
       Some(Some(instructions.Step.Load(output: renamed_output, source: naming.Access(address: renamed_address, own location))))
     }
     Store(address, value, contents) => {
       let renamed_address = map_scalar_value(scalar_map, address)?
       let renamed_value = map_scalar_value(scalar_map, value)?
-      let location = region_location_of(region_of_value, region_locations, place_count, contents.output)?
+      let location = region_location_of(region_of_value, region_locations, counts, contents.output)?
       Some(Some(instructions.Step.Store(target: naming.Access(address: renamed_address, own location), value: renamed_value)))
     }
     Copy(target, source, bytes, contents, source_contents) => {
       let renamed_target = map_scalar_value(scalar_map, target)?
       let renamed_source = map_scalar_value(scalar_map, source)?
       let renamed_bytes = map_scalar_value(scalar_map, bytes)?
-      let target_location = region_location_of(region_of_value, region_locations, place_count, contents.output)?
-      let source_location = region_location_of(region_of_value, region_locations, place_count, source_contents)?
+      let target_location = region_location_of(region_of_value, region_locations, counts, contents.output)?
+      let source_location = region_location_of(region_of_value, region_locations, counts, source_contents)?
       Some(
         Some(
           instructions.Step.Copy(
@@ -395,7 +442,7 @@ fn strip_step(
       }
       let renamed_address = map_scalar_value(scalar_map, address)?
       let renamed_bytes = map_scalar_value(scalar_map, bytes)?
-      let location = region_location_of(region_of_value, region_locations, place_count, contents)?
+      let location = region_location_of(region_of_value, region_locations, counts, contents)?
       Some(
         Some(
           instructions.Step.Allocate(
@@ -412,22 +459,22 @@ fn strip_step(
       }
       let renamed_address = map_scalar_value(scalar_map, address)?
       let renamed_bytes = map_scalar_value(scalar_map, bytes)?
-      let location = region_location_of(region_of_value, region_locations, place_count, contents)?
+      let location = region_location_of(region_of_value, region_locations, counts, contents)?
       Some(Some(instructions.Step.Free(memory: naming.Access(address: renamed_address, own location), bytes: renamed_bytes, site)))
     }
     Adopt(output, contents) => {
-      let moved = region_location_of(region_of_value, region_locations, place_count, contents)?
-      let owner = region_location_of(region_of_value, region_locations, place_count, output)?
+      let moved = region_location_of(region_of_value, region_locations, counts, contents)?
+      let owner = region_location_of(region_of_value, region_locations, counts, output)?
       Some(Some(instructions.Step.Adopt(memory: own moved, owner: own owner)))
     }
     Discard(contents) => {
-      let location = region_location_of(region_of_value, region_locations, place_count, contents)?
+      let location = region_location_of(region_of_value, region_locations, counts, contents)?
       Some(Some(instructions.Step.Discard(memory: own location)))
     }
     AtomicLoad(output, address, contents) => {
       let renamed_output = map_scalar_value(scalar_map, output)?
       let renamed_address = map_scalar_value(scalar_map, address)?
-      let location = region_location_of(region_of_value, region_locations, place_count, contents.output)?
+      let location = region_location_of(region_of_value, region_locations, counts, contents.output)?
       Some(
         Some(
           instructions.Step.AccessAtomically(
@@ -442,7 +489,7 @@ fn strip_step(
       let renamed_output = map_scalar_value(scalar_map, output)?
       let renamed_address = map_scalar_value(scalar_map, address)?
       let renamed_value = map_scalar_value(scalar_map, value)?
-      let location = region_location_of(region_of_value, region_locations, place_count, contents.output)?
+      let location = region_location_of(region_of_value, region_locations, counts, contents.output)?
       Some(
         Some(
           instructions.Step.AccessAtomically(
@@ -458,7 +505,7 @@ fn strip_step(
       let renamed_address = map_scalar_value(scalar_map, address)?
       let renamed_expected = map_scalar_value(scalar_map, expected)?
       let renamed_desired = map_scalar_value(scalar_map, desired)?
-      let location = region_location_of(region_of_value, region_locations, place_count, contents.output)?
+      let location = region_location_of(region_of_value, region_locations, counts, contents.output)?
       Some(
         Some(
           instructions.Step.AccessAtomically(
@@ -471,22 +518,22 @@ fn strip_step(
     }
     Call(callee, arguments, results, pointees, site, ..) =>
       Some(Some(strip_call(
-        names, allocations, scalar_map, callee, map_scalar_list(scalar_map, arguments)?, map_scalar_list(scalar_map, results)?,
+        mut names, memory, scalar_map, callee, map_scalar_list(scalar_map, arguments)?, map_scalar_list(scalar_map, results)?,
         pointees, site,
       )?))
   }
 }
 
-fn edge_needs_trampoline(edge: ssa.Edge, incoming: List[List[graph.IncomingEdge]]) -> Bool {
+fn edge_needs_trampoline(edge: ssa.Edge, incoming: graph_walks.Rows[graph.IncomingEdge]) -> Bool {
   !edge.arguments.is_empty()
-    || (incoming.get(edge.target.index) is Some(edges) && edges.length() > 1)
+    || (edge.target.index < incoming.length() && incoming[edge.target.index].length() > 1)
 }
 
-fn count_edge_trampoline(edge: ssa.Edge, incoming: List[List[graph.IncomingEdge]]) -> UInt64 {
+fn count_edge_trampoline(edge: ssa.Edge, incoming: graph_walks.Rows[graph.IncomingEdge]) -> UInt64 {
   if edge_needs_trampoline(edge, incoming) { 1 } else { 0 }
 }
 
-fn count_terminator_trampolines(terminator: ssa.Terminator, incoming: List[List[graph.IncomingEdge]]) -> Option[UInt64] {
+fn count_terminator_trampolines(terminator: ssa.Terminator, incoming: graph_walks.Rows[graph.IncomingEdge]) -> Option[UInt64] {
   match terminator {
     Branch(yes, no, ..) =>
       integers.checked_add(
@@ -507,7 +554,7 @@ fn count_terminator_trampolines(terminator: ssa.Terminator, incoming: List[List[
 fn route_edge_target(
   edge: ssa.Edge,
   scalar_map: List[Option[ssa.ValueId]],
-  incoming: List[List[graph.IncomingEdge]],
+  incoming: graph_walks.Rows[graph.IncomingEdge],
   block_map: List[UInt64],
   total_count: UInt64,
   trampoline_base: UInt64,
@@ -543,7 +590,7 @@ fn route_edge_target(
 fn strip_terminator(
   terminator: ssa.Terminator,
   scalar_map: List[Option[ssa.ValueId]],
-  incoming: List[List[graph.IncomingEdge]],
+  incoming: graph_walks.Rows[graph.IncomingEdge],
   block_map: List[UInt64],
   total_count: UInt64,
   trampoline_base: UInt64,
@@ -622,6 +669,7 @@ public fn strip_memory_ssa(draft: ssa.Draft) -> Option[function_bodies.Body] {
   }
   var scalar_map: List[Option[ssa.ValueId]] = List.with_capacity(draft.values.length())
   var region_of_value: List[Option[ssa.RegionId]] = List.with_capacity(draft.values.length())
+  var named_regions = NamedRegions(regions: [], numbers: [:])
   var scalar_count: UInt64 = 0
   for value in draft.values
     invariant scalar_count <= visited.length()
@@ -634,10 +682,12 @@ public fn strip_memory_ssa(draft: ssa.Draft) -> Option[function_bodies.Body] {
       }
       Parameter(Contents(region)) | Output(Contents(region)) => {
         mut scalar_map.push(None)
-        mut region_of_value.push(Some(region))
+        mut region_of_value.push(Some(mut named_regions.name(draft.regions, region)?))
       }
     }
   }
+  let regions = own named_regions.regions
+  let (slots: retained_slots, numbers: slots) = own name_slots(draft, regions)?
   let referent_count = draft.header.referents.length()
   var values: List[instructions.Value] = List.with_capacity(scalar_count)
   for value in draft.values
@@ -645,7 +695,7 @@ public fn strip_memory_ssa(draft: ssa.Draft) -> Option[function_bodies.Body] {
   {
     match value {
       Computed(operation) => {
-        let renamed = renumber_operation(operation, scalar_map)?
+        let renamed = renumber_operation(operation, scalar_map, slots)?
         if renamed is SymbolAddress(referent, ..) && referent.index >= referent_count {
           return None
         }
@@ -660,21 +710,24 @@ public fn strip_memory_ssa(draft: ssa.Draft) -> Option[function_bodies.Body] {
   if parameters.length() != draft.header.function.signature.parameters().length() {
     return None
   }
-  let allocations = name_allocations(draft, scalar_map, mut values, referent_count)
+  let memory = name_memory(draft, regions, own slots, scalar_map, mut values, referent_count)
   var places: collections.Interner[ssa.Place] = collections.Interner.default()
   var relations = tracing.name_relations(mut places, tracing.list_entry_relations(draft.header.function.signature))
-  var region_locations: List[naming.Location] = List.with_capacity(draft.regions.length())
-  for region in draft.regions
+  var sets = naming.PlaceSets.empty()
+  var region_locations: List[naming.Location] = List.with_capacity(regions.length())
+  for region in regions
     invariant naming.relations_are_named(relations, count: places.length())
-    invariant forall i in 0..region_locations.length() => region_locations[i].is_named(places.length())
+    invariant forall i in 0..region_locations.length() => region_locations[i].is_named(naming.NameCounts(places: places.length(), sets: sets.count()))
+    invariant sets.place_count <= places.length()
   {
     var place_ids: List[naming.PlaceId] = List.with_capacity(region.places.length())
     for place in region.places
       invariant naming.relations_are_named(relations, count: places.length())
       invariant naming.are_named(place_ids, places.length())
-      invariant forall i in 0..region_locations.length() => region_locations[i].is_named(places.length())
+      invariant forall i in 0..region_locations.length() => region_locations[i].is_named(naming.NameCounts(places: places.length(), sets: sets.count()))
+    invariant sets.place_count <= places.length()
     {
-      let named = naming.name_place(mut places, allocations.rename(place))
+      let named = naming.name_place(mut places, memory.rename(place))
       mut place_ids.push(named)
     }
     if place_ids.is_empty() {
@@ -689,21 +742,25 @@ public fn strip_memory_ssa(draft: ssa.Draft) -> Option[function_bodies.Body] {
       {
         mut relations.push(naming.Relation(first, second: place_ids[index]))
       }
-      mut region_locations.push(naming.Location.OneOf(own place_ids))
+      mut region_locations.push(naming.Location.OneOf(mut sets.add(own place_ids, place_count: places.length())))
     }
   }
   for pointees in list_call_pointees(draft)
     invariant naming.relations_are_named(relations, count: places.length())
-    invariant forall i in 0..region_locations.length() => region_locations[i].is_named(places.length())
+    invariant forall i in 0..region_locations.length() => region_locations[i].is_named(naming.NameCounts(places: places.length(), sets: sets.count()))
+    invariant sets.place_count <= places.length()
   {
     for place in list_pointee_places(pointees)
       invariant naming.relations_are_named(relations, count: places.length())
-      invariant forall i in 0..region_locations.length() => region_locations[i].is_named(places.length())
+      invariant forall i in 0..region_locations.length() => region_locations[i].is_named(naming.NameCounts(places: places.length(), sets: sets.count()))
+    invariant sets.place_count <= places.length()
     {
-      let _ = naming.name_place(mut places, allocations.rename(place))
+      let _ = naming.name_place(mut places, memory.rename(place))
     }
   }
-  let names = naming.Names(header: copy draft.header, own places)
+  var header = copy draft.header
+  header.slots = own retained_slots
+  var names = naming.Names(own header, own places, own sets)
   let base_count = draft.blocks.length()
   let incoming = graph.collect_incoming(graph.list_successors(draft.blocks))
   var block_map: List[UInt64] = List.with_capacity(base_count)
@@ -722,10 +779,15 @@ public fn strip_memory_ssa(draft: ssa.Draft) -> Option[function_bodies.Body] {
   var blocks: List[instructions.Block] = List.with_capacity(total_count)
   for block_index in 0..base_count
     invariant forall i in 0..values.length() => instructions.names_referent(values[i], count: referent_count)
+    invariant names.header.referents.length() == referent_count
+    invariant names.header.function.signature.parameters().length() == parameters.length()
+    invariant naming.relations_are_named(relations, count: names.places.length())
+    invariant forall i in 0..region_locations.length() => region_locations[i].is_named(names.counts())
     invariant forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
     invariant forall i in 0..blocks.length() => instructions.ending_targets_blocks(blocks[i].ending, total_count)
   {
     let source_block = draft.blocks[block_index]
+    proof let entered = names
     let block_parameters: List[ssa.ValueId] = if block_index == 0 {
       []
     } else {
@@ -733,11 +795,19 @@ public fn strip_memory_ssa(draft: ssa.Draft) -> Option[function_bodies.Body] {
     }
     var steps: List[instructions.Step] = List.with_capacity(source_block.steps.length())
     for step in source_block.steps
+      invariant naming.names_extend(entered, names) && identical(names.header, entered.header)
       invariant instructions.steps_are_declared(names, steps)
+      invariant forall i in 0..region_locations.length() => region_locations[i].is_named(names.counts())
     {
-      if strip_step(names, allocations, scalar_map, region_of_value, region_locations, step)? is Some(stripped) {
-        mut steps.push(own stripped)
+      proof let before = names
+      let stripped_step = strip_step(mut names, memory, scalar_map, region_of_value, region_locations, step)?
+      proof {
+        instructions.declared_steps_stay_declared(before, names, steps)
       }
+      if own stripped_step is Some(stripped) { mut steps.push(own stripped) }
+    }
+    proof {
+      instructions.declared_blocks_stay_declared(entered, names, blocks)
     }
     let trampoline_base = integers.checked_add(blocks.length(), 1)?
     var local_trampolines: List[instructions.Block] = []

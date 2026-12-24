@@ -4,6 +4,7 @@ use backend.ssa.checker
 use backend.ssa.cold_code
 use backend.ssa.defining_blocks
 use backend.ssa.dominance
+use backend.ssa.frequencies
 use backend.ssa.graph
 use backend.ssa.latencies
 use backend.ssa.loop_nests
@@ -12,6 +13,7 @@ use backend.ssa.printing
 use backend.ssa.updates
 use backend.ssa.value_numbers
 use backend.symbol
+use standard.ordering
 
 public opaque type LoweredFunction(
   header: ssa.Header,
@@ -121,48 +123,33 @@ internal fn is_cheap_cloneable_operation(operation: ssa.Operation) -> Bool {
   !(operation is Constant(..) | SlotAddress(_) | VectorConstant(..)) && latencies.cycles_of(operation) <= 1.0
 }
 
-public opaque type Profile(regions: profile.RegionTree, of_blocks: List[profile.RegionId], cold_parts: List[profile.RegionId], is_cold: List[Bool])
+public opaque type Profile(regions: profile.RegionTree, of_blocks: List[profile.Heat], is_cold: List[Bool])
   invariant is_cold.length() == of_blocks.length()
-  invariant cold_parts.length() == regions.regions.length()
-  invariant forall i in 0..of_blocks.length() => of_blocks[i].index < cold_parts.length()
-  invariant forall i in 0..cold_parts.length() => cold_parts[i].index < cold_parts.length()
+  invariant forall i in 0..of_blocks.length() => of_blocks[i].region.index < regions.regions.length()
 
-fn Profile.of(loops: loop_nests.LoopNest, is_cold: own List[Bool]) -> Profile
-  requires is_cold.length() == loops.block_count()
+fn Profile.of(loops: loop_nests.LoopNest, known: frequencies.Frequencies) -> Profile
+  requires known.block_count() == loops.block_count()
   ensures result.block_count() == loops.block_count()
 {
-  let count = is_cold.length()
+  let count = loops.block_count()
   var regions = profile.RegionTree.new()
-  let cold_whole = mut regions.add_cold(profile.whole)
-  var cold_parts = [cold_whole, cold_whole]
-  var of_blocks: List[profile.RegionId] = List.with_capacity(count)
+  var of_blocks: List[profile.Heat] = List.with_capacity(count)
+  var is_cold: List[Bool] = List.with_capacity(count)
   for index in 0..count
-    invariant of_blocks.length() == index && is_cold.length() == count
-    invariant cold_parts.length() == regions.regions.length()
-    invariant cold_parts.length() >= 2
-    invariant forall i in 0..of_blocks.length() => of_blocks[i].index < cold_parts.length()
-    invariant forall i in 0..cold_parts.length() => cold_parts[i].index < cold_parts.length()
+    invariant of_blocks.length() == index && is_cold.length() == index
+    invariant regions.regions.length() >= 2
+    invariant forall i in 0..of_blocks.length() => of_blocks[i].region.index < regions.regions.length()
   {
     let block = ssa.BlockId(index)
-    let enclosing = match loops.enclosing_header(block) {
-      Some(header) => of_blocks[header.index]
-      None => profile.whole
+    let around = match loops.enclosing_header(block) {
+      Some(header) if is_cold[header.index] || !known.is_cold(block) => of_blocks[header.index].region
+      _ => if known.is_cold(block) { profile.cold } else { profile.whole }
     }
-    if !loops.heads_loop(block) {
-      mut of_blocks.push(enclosing)
-    } else if is_cold[index] {
-      let region = mut regions.add_loop(cold_parts[enclosing.index])
-      mut cold_parts.push(region)
-      mut of_blocks.push(region)
-    } else {
-      let region = mut regions.add_loop(enclosing)
-      let cold = mut regions.add_cold(region)
-      mut cold_parts.push(cold)
-      mut cold_parts.push(cold)
-      mut of_blocks.push(region)
-    }
+    let region = if loops.heads_loop(block) { mut regions.add_loop(around) } else { around }
+    mut of_blocks.push(profile.Heat(region, frequency: known.at(block)))
+    mut is_cold.push(known.is_cold(block))
   }
-  Profile(own regions, own of_blocks, own cold_parts, own is_cold)
+  Profile(own regions, own of_blocks, own is_cold)
 }
 
 public fn Profile.block_count(self) -> UInt64
@@ -180,20 +167,26 @@ public fn Profile.regions(self) -> view profile.RegionTree
   self.regions
 }
 
-public fn Profile.region_of_block(self, block: ssa.BlockId) -> profile.RegionId
+public fn Profile.heat_of_block(self, block: ssa.BlockId) -> profile.Heat
   requires block.index < self.block_count()
-  ensures result.index < self.regions().regions.length()
+  ensures result.region.index < self.regions().regions.length()
+  cost time O(1)
 {
-  let region = self.of_blocks[block.index]
-  if self.is_cold[block.index] { self.cold_parts[region.index] } else { region }
+  self.of_blocks[block.index]
 }
 
-public fn Profile.region_of_edge(self, source: ssa.BlockId, target: ssa.BlockId) -> profile.RegionId
+public fn Profile.heat_of_edge(self, source: ssa.BlockId, target: ssa.BlockId) -> profile.Heat
   requires source.index < self.block_count() && target.index < self.block_count()
-  ensures result.index < self.regions().regions.length()
+  ensures result.region.index < self.regions().regions.length()
 {
-  let region = self.regions.find_common(self.of_blocks[source.index], second: self.of_blocks[target.index])
-  if self.is_cold[source.index] || self.is_cold[target.index] { self.cold_parts[region.index] } else { region }
+  let left = self.of_blocks[source.index]
+  let entered = self.of_blocks[target.index]
+  let common = self.regions.find_common(left.region, second: entered.region)
+  let is_cold = self.is_cold[source.index] || self.is_cold[target.index]
+  profile.Heat(
+    region: if is_cold && common == profile.whole { profile.cold } else { common },
+    frequency: ordering.min(left.frequency, entered.frequency),
+  )
 }
 
 public fn LoweredFunction.profile(self) -> view Profile
@@ -276,15 +269,17 @@ fn find_direct_uses(
     for step in block.steps
       invariant sites.length() == values.length() && lie_below(sites, block_count: blocks.length())
     {
-      for operand in step.operands()
+      for operand_index in 0..step.operand_count()
         invariant sites.length() == values.length() && lie_below(sites, block_count: blocks.length())
       {
+        let operand = step.operand(operand_index)
         record_use(mut sites, operand, entry, block_count: blocks.length())
       }
     }
-    for operand in block.terminator.operands()
+    for operand_index in 0..block.terminator.operand_count()
       invariant sites.length() == values.length() && lie_below(sites, block_count: blocks.length())
     {
+      let operand = block.terminator.operand(operand_index)
       record_use(mut sites, operand, entry, block_count: blocks.length())
     }
     for edge_position in 0..block.terminator.edge_count()
@@ -327,6 +322,13 @@ fn is_cloning_worthwhile(
       || readers.read_parameter_below(parameter_updates, flow.dominators(), value, block: origin))
 }
 
+fn reads_clone(is_cloned: List[Bool], operation: ssa.Operation) -> Bool {
+  for position in 0..operation.operand_count() {
+    if is_cloned.get(operation.operand(position).index) == Some(true) { return true }
+  }
+  false
+}
+
 fn choose_cloned_values(
   values: List[ssa.Value],
   blocks: List[lowered_forms.LoweredBlock],
@@ -357,17 +359,18 @@ fn choose_cloned_values(
     is_cloned[index] = is_confined
       && (is_cheap_cloneable_operation(operation) || (operation.operand_count() > 0 && heat.are_cold(used_in)))
       && is_cloning_worthwhile(flow, heat, parameter_updates, readers, value: index, blocks: used_in)
-    for operand in operation.operands()
+    for operand_index in 0..operation.operand_count()
       invariant sites.length() == values.length() && lie_below(sites, block_count: blocks.length())
     {
+      let operand = operation.operand(operand_index)
       if is_cloned[index] || (is_confined && used_in.length() == 1) {
         for block in used_in
           invariant sites.length() == values.length() && lie_below(sites, block_count: blocks.length())
         {
-          record_use(mut sites, operand.value, Some(block), block_count: blocks.length())
+          record_use(mut sites, operand, Some(block), block_count: blocks.length())
         }
       } else {
-        record_use(mut sites, operand.value, None, block_count: blocks.length())
+        record_use(mut sites, operand, None, block_count: blocks.length())
       }
     }
   }
@@ -379,7 +382,7 @@ fn choose_cloned_values(
     let Computed(operation) = values[index] else { continue }
     let reads_clone = sites[index].is_confined
       && sites[index].blocks.length() == 1
-      && operation.operands().any(fn(operand) { is_cloned.get(operand.value.index) == Some(true) })
+      && reads_clone(is_cloned, operation)
     if reads_clone { is_cloned[index] = true }
     if is_cloned[index] {
       for block in sites[index].blocks
@@ -509,15 +512,15 @@ fn clone_shared_operations(
 fn try_lower(function: own checker.Function) -> Result[LoweredFunction, ssa.Violation]
   ensures result is Ok(lowered) ==> identical(lowered.header(), old(function).draft().header)
 {
+  let known = frequencies.measure_blocks(function.draft().header, function.draft().blocks, function.graph())
   let numbered = value_numbers.number_by_schedule(function)
   let blocks = lower_blocks(function.draft(), numbered)
   let values = own numbered.values
   lowered_forms.require_known(function.draft().header, values, blocks, block_count: blocks.length())?
   let laid_out = cold_code.place_cold_blocks_last(
-    function.draft.header, own blocks, own function.facts.flow, values,
+    own blocks, own function.facts.flow, own known, function.draft.header, values,
   )?
-  let is_cold = cold_code.find_cold_blocks(function.draft.header, laid_out.blocks, laid_out.flow, includes_loops: true, values)
-  let heat = Profile.of(laid_out.flow.loops(), own is_cold)
+  let heat = Profile.of(laid_out.flow.loops(), laid_out.known)
   let sunk = clone_shared_operations(
     function.draft.header, own values, own laid_out.blocks, laid_out.flow, heat,
   )?
@@ -548,7 +551,7 @@ public fn LoweredFunction.find_homes(self) -> List[UInt64]
   for index, block in self.blocks().enumerate() {
     for parameter in block.parameters { mut defining.define(parameter, ssa.BlockId(index)) }
     for step in block.steps {
-      for definition in step.definitions() { mut defining.define(definition, ssa.BlockId(index)) }
+      for position in 0..step.definition_count() { mut defining.define(step.definition(position), ssa.BlockId(index)) }
     }
   }
   var homes: List[UInt64] = List.with_capacity(values.length())

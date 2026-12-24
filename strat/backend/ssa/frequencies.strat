@@ -1,0 +1,247 @@
+use backend.ssa
+use backend.ssa.graph
+use backend.ssa.graph_walks
+use backend.ssa.loop_nests
+use standard.numbers.integers
+use standard.ordering
+
+public let iterations_per_entry: UInt64 = 10
+
+let likely_entries: Float64 = 127.0
+
+let rare_entries: Float64 = 1.0
+
+let greatest_frequency: Float64 = 1.0e64
+
+public type Likelihood = Never | Rare | Likely
+
+fn Likelihood.weight(self) -> Float64
+  cost time O(1)
+  cost allocations == 0
+{
+  match self {
+    Never => 0.0
+    Rare => rare_entries
+    Likely => likely_entries
+  }
+}
+
+public opaque type Frequencies(of_blocks: List[Float64], is_cold: List[Bool])
+  invariant of_blocks.length() == is_cold.length()
+
+public fn Frequencies.block_count(self) -> UInt64
+  ensures result == self.of_blocks.length()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.of_blocks.length()
+}
+
+public fn Frequencies.at(self, block: ssa.BlockId) -> Float64
+  requires block.index < self.block_count()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.of_blocks[block.index]
+}
+
+public fn Frequencies.is_cold(self, block: ssa.BlockId) -> Bool
+  requires block.index < self.block_count()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.is_cold[block.index]
+}
+
+internal fn Frequencies.renumber(self, order: List[UInt64]) -> Frequencies
+  requires forall i in 0..order.length() => order[i] < self.block_count()
+  ensures result.block_count() == order.length()
+{
+  var of_blocks: List[Float64] = List.with_capacity(order.length())
+  var is_cold: List[Bool] = List.with_capacity(order.length())
+  for block in order
+    invariant of_blocks.length() == visited.length() && is_cold.length() == visited.length()
+  {
+    mut of_blocks.push(self.of_blocks[block])
+    mut is_cold.push(self.is_cold[block])
+  }
+  Frequencies(own of_blocks, own is_cold)
+}
+
+type Division(amount: Float64, weight: Float64)
+
+fn Division.take(mut self, weight: Float64) -> Float64
+  cost time O(1)
+  cost allocations == 0
+{
+  if weight == 0.0 { return 0.0 }
+  let share = if weight >= self.weight { self.amount } else { self.amount * (weight / self.weight) }
+  self.amount -= share
+  self.weight -= weight
+  share
+}
+
+fn spread_likelihoods(
+  successors: graph_walks.Rows[UInt64], loops: loop_nests.LoopNest, stated: own List[Likelihood],
+) -> List[Likelihood]
+  requires stated.length() == successors.length()
+  ensures result.length() == successors.length()
+{
+  var likelihoods = own stated
+  for distance in 1..successors.length() + 1
+    invariant likelihoods.length() == successors.length()
+  {
+    let index = successors.length() - distance
+    let block = ssa.BlockId(index)
+    if loops.heads_loop(block) {
+      likelihoods[index] = Likelihood.Likely
+      continue
+    }
+    let around = loops.enclosing_header(block)
+    var likeliest: Option[Likelihood] = None
+    for target in successors[index] {
+      if loops.loop_of_edge(block, ssa.BlockId(target)) != around { continue }
+      let offered = if target > index { likelihoods.get(target).unwrap_or(Likelihood.Likely) } else { Likelihood.Likely }
+      likeliest = Some(ordering.max(likeliest.unwrap_or(offered), offered))
+    }
+    if likeliest is Some(best) { likelihoods[index] = ordering.min(likelihoods[index], best) }
+  }
+  own likelihoods
+}
+
+type LoopExit(target: UInt64, weight: Float64, likelihood: Likelihood, is_cold: Bool)
+
+type OpenLoop(header: ssa.BlockId, entries: Float64, exits: List[LoopExit])
+
+fn add_exit(open: mut List[OpenLoop], exit: LoopExit)
+  ensures open.length() == old(open.length())
+{
+  if !open.is_empty() && !(exit.likelihood is Never) { mut open[open.length() - 1].exits.push(exit) }
+}
+
+type Flow(entries: List[Float64], is_entered: List[Bool])
+
+fn Flow.enter(mut self, target: UInt64, share: Float64, is_cold: Bool) {
+  if mut self.entries.get_mut(target) is Some(entries) { mut entries += share }
+  if !is_cold && mut self.is_entered.get_mut(target) is Some(is_entered) { is_entered = true }
+}
+
+fn Flow.leave_loop(
+  mut self, loops: loop_nests.LoopNest, left: own OpenLoop, open: mut List[OpenLoop],
+)
+  ensures open.length() == old(open.length())
+{
+  let (header, entries, exits) = own left
+  let around = loops.enclosing_header(header)
+  let stays = fn(exit: LoopExit) { loops.loop_of_edge(header, ssa.BlockId(exit.target)) == around }
+  var likeliest = Likelihood.Rare
+  var all: Float64 = 0.0
+  var staying: Float64 = 0.0
+  for exit in exits {
+    all += exit.weight
+    if stays(exit) {
+      staying += exit.weight
+      likeliest = ordering.max(likeliest, exit.likelihood)
+    }
+  }
+  var division = Division(amount: entries, weight: staying)
+  for exit in own exits
+    invariant open.length() == old(open.length())
+  {
+    if stays(exit) {
+      let share = mut division.take(exit.weight)
+      if exit.target > header.index {
+        mut self.enter(exit.target, share, is_cold: exit.is_cold || exit.likelihood < likeliest)
+      }
+    } else {
+      let weight = if all == 0.0 { 0.0 } else { entries * likely_entries * (exit.weight / all) }
+      add_exit(mut open, exit with (weight: weight))
+    }
+  }
+}
+
+fn Flow.leave_block(
+  mut self, loops: loop_nests.LoopNest, successors: List[UInt64], likelihoods: List[Likelihood], block: ssa.BlockId,
+  frequency: Float64, is_cold: Bool, open: mut List[OpenLoop],
+) {
+  let innermost = loops.innermost_loop(block)
+  let likelihood_of = fn(target: UInt64) { likelihoods.get(target).unwrap_or(Likelihood.Likely) }
+  var likeliest = Likelihood.Never
+  for target in successors {
+    if loops.loop_of_edge(block, ssa.BlockId(target)) == innermost { likeliest = ordering.max(likeliest, likelihood_of(target)) }
+  }
+  let weigh = fn(target: UInt64) { if likeliest is Never { 1.0 } else { likelihood_of(target).weight() } }
+  var total: Float64 = 0.0
+  for target in successors {
+    if loops.loop_of_edge(block, ssa.BlockId(target)) == innermost { total += weigh(target) }
+  }
+  var division = Division(amount: frequency, weight: total)
+  for target in successors {
+    let likelihood = likelihood_of(target)
+    if loops.loop_of_edge(block, ssa.BlockId(target)) == innermost {
+      let share = mut division.take(weigh(target))
+      if target > block.index { mut self.enter(target, share, is_cold: is_cold || likelihood < likeliest) }
+    } else {
+      add_exit(mut open, LoopExit(target, weight: frequency * likelihood.weight(), likelihood, is_cold))
+    }
+  }
+}
+
+public fn measure(
+  successors: graph_walks.Rows[UInt64], loops: loop_nests.LoopNest, stated: own List[Likelihood],
+) -> Frequencies
+  requires stated.length() == successors.length() && loops.block_count() == successors.length()
+  ensures result.block_count() == successors.length()
+{
+  let count = successors.length()
+  let likelihoods = spread_likelihoods(successors, loops, own stated)
+  var flow = Flow(entries: List.filled(0.0, count), is_entered: List.filled(false, count))
+  mut flow.enter(0, share: 1.0, is_cold: false)
+  var of_blocks: List[Float64] = List.filled(0.0, count)
+  var is_cold: List[Bool] = List.filled(true, count)
+  var open: List[OpenLoop] = []
+  for index in loops.list_loops_together()
+    invariant of_blocks.length() == count && is_cold.length() == count
+  {
+    let block = ssa.BlockId(index)
+    while open.last() is Some(innermost) && Some(innermost.header) != loops.enclosing_header(block)
+      invariant of_blocks.length() == count && is_cold.length() == count
+      decreases open.length()
+    {
+      if mut open.try_pop() is Some(left) { mut flow.leave_loop(loops, own left, mut open) }
+    }
+    let entries = flow.entries.get(index).unwrap_or(0.0)
+    let is_unlikely = flow.is_entered.get(index) != Some(true)
+    var frequency = entries
+    if loops.heads_loop(block) {
+      mut open.push(OpenLoop(header: block, entries, exits: []))
+      frequency = ordering.min(entries * integers.to_float64(iterations_per_entry), greatest_frequency)
+    }
+    of_blocks[index] = frequency
+    is_cold[index] = is_unlikely
+    mut flow.leave_block(
+      loops, successors[index], likelihoods, block, frequency, is_cold: is_unlikely, mut open,
+    )
+  }
+  Frequencies(own of_blocks, own is_cold)
+}
+
+public fn judge(ends_in_crash: Bool, calls_cold_code: Bool) -> Likelihood
+  cost time O(1)
+  cost allocations == 0
+{
+  if ends_in_crash { Likelihood.Never } else if calls_cold_code { Likelihood.Rare } else { Likelihood.Likely }
+}
+
+fn judge_block(header: ssa.Header, block: ssa.Block) -> Likelihood {
+  let calls_cold_code = (block.terminator is TailCall(callee, ..) && header.calls_cold_code(callee))
+    || block.steps.any(fn(step) { step is Call(callee, ..) && header.calls_cold_code(callee) })
+  judge(ends_in_crash: block.terminator is Unreachable(_), calls_cold_code)
+}
+
+public fn measure_blocks(header: ssa.Header, blocks: List[ssa.Block], flow: graph.Graph) -> Frequencies
+  requires blocks.length() == flow.block_count()
+  ensures result.block_count() == blocks.length()
+{
+  measure(flow.successors(), flow.loops(), stated: blocks.map(fn(block) { judge_block(header, block) }))
+}

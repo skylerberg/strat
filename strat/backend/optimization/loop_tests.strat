@@ -8,9 +8,17 @@ use backend.optimization.loop_ends
 use backend.optimization.loop_work
 use backend.ssa
 use backend.ssa.checker
+use backend.ssa.frequencies
+use backend.ssa.loop_nests
 use standard.numbers.integers
 
-type SeparatedLoop(set: UInt64, all_pass: ssa.ValueId, tests: List[innermost_loops.CrashTest])
+type Question =
+  | AtEachEntry(all_pass: ssa.ValueId)
+  | BeforeOuterLoop(always_pass: ssa.ValueId, all_pass: ssa.ValueId)
+
+type SeparatedLoop(
+  set: UInt64, entrance: ssa.BlockId, tests: List[innermost_loops.CrashTest], conditions: List[ssa.ValueId], question: Question,
+)
 
 fn count_conditions(values: List[ssa.Value], root: ssa.ValueId, first: UInt64) -> UInt64 {
   var required = Set.from_elements([root])
@@ -23,7 +31,7 @@ fn count_conditions(values: List[ssa.Value], root: ssa.ValueId, first: UInt64) -
     if !required.contains(ssa.ValueId(index)) { continue }
     if values[index] is Computed(operation) && !(operation is Constant(..)) {
       count += 1
-      for operand in operation.operands() { mut required.insert(operand.value) }
+      for operand_index in 0..operation.operand_count() { mut required.insert(operation.operand(operand_index)) }
     }
   }
   count
@@ -37,13 +45,13 @@ fn price_separation(
   let written = loop_work.measure_loop(code, set, loop_work.Decisions.none())?
   let separated = loop_work.measure_loop(code, set, decisions)?
   let saved = integers.checked_subtract(written.repeated, separated.repeated)?
-  let gain = integers.checked_subtract(integers.checked_multiply(copy_price.loop_frequency, saved)?, condition_count)?
+  let gain = integers.checked_subtract(integers.checked_multiply(frequencies.iterations_per_entry, saved)?, condition_count)?
   let growth = integers.checked_add(separated.size, condition_count)?
   let _ = copy_price.measure_surplus(gain, growth)?
   integers.checked_subtract(budget, growth)
 }
 
-type Separation(loops: List[SeparatedLoop], simplifier: expressions.Simplifier)
+type Separation(loops: List[SeparatedLoop], simplifier: expressions.Simplifier, budget: UInt64)
 
 fn list_entering_values(copies: block_copies.Copies, entrance: ssa.BlockId) -> List[ssa.ValueId] {
   let Some(entered) = copies.blocks.get(entrance.index) else { return [] }
@@ -56,10 +64,11 @@ fn list_entering_values(copies: block_copies.Copies, entrance: ssa.BlockId) -> L
   })
 }
 
-fn plan_separation(copies: block_copies.Copies, header: ssa.Header, limit: UInt64) -> Separation {
+fn plan_separation(copies: block_copies.Copies, header: ssa.Header, limit: UInt64) -> Separation
+  requires copies.blocks.length() == copies.flow.block_count()
+{
   let code = innermost_loops.read_loops(header, copies.values.values(), copies.blocks, copies.flow, copies.sets, copies.uses)
-  var planned = Separation(loops: [], simplifier: expressions.Simplifier.over(copy copies.values))
-  var budget = limit
+  var planned = Separation(loops: [], simplifier: expressions.Simplifier.over(copy copies.values), budget: limit)
   for set in 0..copies.sets.members.length() {
     let Some(counter) = loop_counters.find_counter(code, set) else { continue }
     let Some(entrance) = copies.entrance_of(set) else { continue }
@@ -71,28 +80,138 @@ fn plan_separation(copies: block_copies.Copies, header: ssa.Header, limit: UInt6
     var search = loop_ends.search_ends(own planned.simplifier, set, counter, companions, received, start)
     let tests = mut search.settle_all(code.list_crash_tests(set), code)
     let all_pass = mut search.join_conditions()
+    let conditions = copy search.conditions
     planned.simplifier = own search.simplifier
     let condition_count = count_conditions(planned.simplifier.defined(), all_pass, first: value_count)
-    if !tests.is_empty() && price_separation(code, set, tests, condition_count, budget) is Some(remaining) {
-      budget = remaining
-      mut planned.loops.push(SeparatedLoop(set, all_pass, own tests))
+    if !tests.is_empty() && price_separation(code, set, tests, condition_count, planned.budget) is Some(remaining) {
+      planned.budget = remaining
+      mut planned.loops.push(SeparatedLoop(
+        set, entrance, own tests, own conditions, question: Question.AtEachEntry(all_pass),
+      ))
     }
   }
   own planned
 }
 
+fn list_loops_around_innermost(nest: loop_nests.LoopNest, entrances: Set[ssa.BlockId]) -> List[List[UInt64]] {
+  let count = nest.block_count()
+  var encloses_a_loop: List[Bool] = List.filled(false, count)
+  var encloses_a_nest: List[Bool] = List.filled(false, count)
+  for distance in 1..count + 1
+    invariant encloses_a_loop.length() == count && encloses_a_nest.length() == count
+  {
+    let header = ssa.BlockId(count - distance)
+    if !nest.heads_loop(header) { continue }
+    if nest.enclosing_header(header) is Some(outer) && outer.index < count {
+      if encloses_a_loop[header.index] { encloses_a_nest[outer.index] = true }
+      encloses_a_loop[outer.index] = true
+    }
+  }
+  let is_around = fn(header: ssa.BlockId) {
+    encloses_a_loop.get(header.index) == Some(true) && encloses_a_nest.get(header.index) == Some(false)
+  }
+  var numbers: Map[ssa.BlockId, UInt64] = [:]
+  var members: List[List[UInt64]] = []
+  for index in 0..count {
+    if entrances.contains(ssa.BlockId(index)) && nest.innermost_loop(ssa.BlockId(index)) is Some(header)
+      && is_around(header) && !numbers.contains_key(header)
+    {
+      mut numbers.insert(header, members.length())
+      mut members.push([])
+    }
+  }
+  for index in 0..count {
+    let Some(innermost) = nest.innermost_loop(ssa.BlockId(index)) else { continue }
+    let header = if is_around(innermost) { innermost } else { nest.enclosing_header(innermost).unwrap_or(innermost) }
+    if numbers.get(header) is Some(number) && number < members.length() { mut members[number].push(index) }
+  }
+  own members
+}
+
+fn describe_conditions(separated: SeparatedLoop) -> List[innermost_loops.CrashTest] {
+  separated.conditions.map(fn(condition) {
+    innermost_loops.CrashTest(
+      block: separated.entrance, condition, passes_when: true, continuation: separated.entrance,
+    )
+  })
+}
+
+fn list_starting_values(code: innermost_loops.LoopCode, header: ssa.BlockId) -> Option[List[ssa.ValueId]] {
+  if header.index >= code.flow.block_count() { return None }
+  let entering = code.flow.forward_edges(header)
+  if entering.length() != 1 { return None }
+  let (source, position) = entering[0]
+  let terminator = code.blocks.get(source.index)?.terminator
+  if position >= terminator.edge_count() { return None }
+  Some(copy terminator.edge(position).arguments)
+}
+
+fn price_common_test(condition_count: UInt64, common_count: UInt64, budget: UInt64) -> Option[UInt64] {
+  let saved = integers.checked_multiply(frequencies.iterations_per_entry, condition_count)?
+  let _ = copy_price.measure_surplus(gain: integers.checked_subtract(saved, common_count)?, growth: common_count)?
+  integers.checked_subtract(budget, common_count)
+}
+
+fn decide_before_outer_loops(copies: block_copies.Copies, header: ssa.Header, separation: own Separation) -> Separation
+  requires copies.blocks.length() == copies.flow.block_count()
+{
+  var (loops, simplifier, budget) = own separation
+  let entrances = Set.from_elements(loops.map(fn(separated) { separated.entrance }))
+  let around = list_loops_around_innermost(copies.flow.loops(), entrances)
+  if around.is_empty() { return Separation(own loops, own simplifier, budget) }
+  let values = copy simplifier.defined()
+  let sets = exposure.BlockSets.over(own around, block_count: copies.blocks.length())
+  let uses = exposure.trace_uses(values, copies.blocks, sets)
+  let code = innermost_loops.read_loops(header, values, copies.blocks, copies.flow, sets, uses)
+  for separated in mut loops {
+    let Some(set) = sets.owner_of(separated.entrance) else { continue }
+    let AtEachEntry(all_pass) = separated.question else { continue }
+    if !uses.varies_in(all_pass, set) { continue }
+    let Some(counter) = loop_counters.find_counter(code, set) else { continue }
+    if !counter.stops_at_limit() { continue }
+    let Some(received) = list_starting_values(code, counter.header) else { continue }
+    let Some(start) = copy received.get(counter.position) else { continue }
+    let value_count = simplifier.defined().length()
+    var search = loop_ends.search_ends(
+      own simplifier, set, counter, counter.list_companions(code), received, start,
+    )
+    let are_settled = mut search.settles_all(describe_conditions(separated), code)
+    let always_pass = mut search.join_conditions()
+    simplifier = own search.simplifier
+    let common_count = count_conditions(simplifier.defined(), always_pass, first: value_count)
+    let condition_count = count_conditions(values, all_pass, first: copies.values.values().length())
+    if are_settled
+      && price_common_test(condition_count, common_count, budget) is Some(remaining)
+    {
+      budget = remaining
+      separated.question = Question.BeforeOuterLoop(always_pass, all_pass)
+    }
+  }
+  Separation(own loops, own simplifier, budget)
+}
+
 fn copy_without_tests(copies: mut block_copies.Copies, separated: SeparatedLoop) {
-  let Some(entrance) = copies.entrance_of(separated.set) else { return }
   let Some(members) = copy copies.sets.members.get(separated.set) else { return }
   let copied = mut copies.copy_blocks(separated.set, members)
   for test in separated.tests { mut copies.decide(copied.place_of(test.block), holds: test.passes_when) }
   for index in members { mut copies.retarget(copied.place_of(ssa.BlockId(index)), change: fn(target) { copied.place_of(target) }) }
+  let entrance = separated.entrance
   if entrance.index >= copies.blocks.length() { return }
   let Jump(entering) = copy copies.blocks[entrance.index].terminator else { return }
-  copies.blocks[entrance.index].terminator = ssa.Terminator.Branch(
-    condition: separated.all_pass, yes: ssa.Edge(target: copied.place_of(entering.target), arguments: copy entering.arguments),
-    no: copy entering,
-  )
+  let without_tests = ssa.Edge(target: copied.place_of(entering.target), arguments: copy entering.arguments)
+  let enter_when = fn(all_pass: ssa.ValueId) {
+    ssa.Terminator.Branch(condition: all_pass, yes: copy without_tests, no: copy entering)
+  }
+  copies.blocks[entrance.index].terminator = match separated.question {
+    AtEachEntry(all_pass) => enter_when(all_pass)
+    BeforeOuterLoop(always_pass, all_pass) => {
+      let asking = ssa.BlockId(copies.blocks.length())
+      mut copies.blocks.push(ssa.Block(parameters: [], steps: [], terminator: enter_when(all_pass)))
+      ssa.Terminator.Branch(
+        condition: always_pass, yes: copy without_tests, no: ssa.Edge(target: asking, arguments: []),
+      )
+    }
+  }
 }
 
 fn choose_loops(function: checker.Function, loops: innermost_loops.InnermostLoops) -> List[Bool] {
@@ -115,7 +234,8 @@ internal fn separate_loop_tests(function: own checker.Function) -> Result[checke
   let Some(size) = loop_work.measure_function(draft) else { return Ok(own function) }
   let limit = copy_price.limit_growth(size)
   var copies = block_copies.isolate_sets(function, chosen.members, entrances: block_copies.Entrances.OfEachSet)?
-  let (loops: separated, simplifier) = plan_separation(copies, draft.header, limit)
+  let (loops: separated, simplifier, ..) =
+    own decide_before_outer_loops(copies, draft.header, plan_separation(copies, draft.header, limit))
   if separated.is_empty() { return Ok(own function) }
   copies.values = own simplifier.values.table
   for loop in separated { copy_without_tests(mut copies, loop) }

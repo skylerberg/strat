@@ -1,5 +1,6 @@
 use backend.meaning
 use backend.optimization.addresses
+use backend.optimization.contents_origins
 use backend.optimization.expressions
 use backend.optimization.progress
 use backend.scalar
@@ -10,7 +11,6 @@ use backend.ssa.defining_blocks
 use backend.ssa.dominance
 use backend.ssa.graph
 use backend.ssa.graph_walks
-use backend.ssa.value_replacement
 use backend.ssa.value_table
 use standard.numbers.integers
 use standard.ordering
@@ -33,7 +33,7 @@ fn WriteRange.is_disjoint_from(self, access: addresses.Access) -> Bool {
 internal type Overwrites(
   sources: Map[ssa.RegionId, Map[ssa.ValueId, List[ssa.ValueId]]],
   stored: Map[ssa.ValueId, WriteRange],
-  origins: List[ssa.ValueId],
+  origins: contents_origins.ContentsOrigins,
 )
 
 type AccessedObject(root: ssa.ValueId, indices: List[addresses.ScaledIndex], origin: Option[ssa.ValueId])
@@ -42,7 +42,7 @@ type KnownObject(number: UInt64, size_classes: UInt64)
 
 type RangeKey(object: UInt64, size_class: UInt64, bucket: UInt64)
 
-type KnownRange(block: ssa.BlockId, offset: UInt64, end: UInt64)
+type KnownRange(known_at: dominance.Point, offset: UInt64, end: UInt64)
 
 internal type LoadSafety(
   slots: List[ssa.Slot], objects: Map[AccessedObject, KnownObject], ranges: Map[RangeKey, List[KnownRange]],
@@ -59,10 +59,10 @@ fn KnownRange.covers(self, offset: UInt64, end: UInt64) -> Bool {
 }
 
 fn LoadSafety.record(
-  mut self, dominators: dominance.Dominators, block: ssa.BlockId, address: addresses.Address, bytes: UInt64,
+  mut self, dominators: dominance.Dominators, known_at: dominance.Point, address: addresses.Address, bytes: UInt64,
   origin: Option[ssa.ValueId],
 )
-  requires block.index < dominators.block_count()
+  requires known_at.block.index < dominators.block_count()
 {
   let Some(end) = integers.checked_add(address.offset, bytes) else { return }
   let size_class = find_size_class(bytes)
@@ -73,8 +73,10 @@ fn LoadSafety.record(
   object.size_classes = object.size_classes | (1 << size_class)
   let key = RangeKey(object: object.number, size_class, bucket: address.offset >> size_class)
   let known = mut self.ranges.get_or_insert(key, default: [])
-  let is_known = known.any(fn(range) { range.covers(address.offset, end) && dominators.dominates(range.block, block) })
-  if !is_known { mut known.push(KnownRange(block, offset: address.offset, end)) }
+  let is_known = origin is Some(_) && known.any(fn(range) {
+    range.covers(address.offset, end) && dominators.dominates(range.known_at.block, known_at.block)
+  })
+  if !is_known { mut known.push(KnownRange(known_at, offset: address.offset, end)) }
 }
 
 internal fn find_load_safety(
@@ -83,15 +85,15 @@ internal fn find_load_safety(
   var safety = LoadSafety(slots: copy draft.header.slots, objects: [:], ranges: [:])
   for index, block in draft.blocks.enumerate() {
     if index >= dominators.block_count() { continue }
-    let home = ssa.BlockId(index)
-    for step in block.steps {
+    for step_index, step in block.steps.enumerate() {
+      let known_at = dominance.Point(block: ssa.BlockId(index), position: step_index + 1)
       match step {
         Assume(value, claim) => mut safety.record(
-          dominators, home, addresses.locate(draft.values, value), bytes: claim.readable_bytes(), origin: None,
+          dominators, known_at, addresses.locate(draft.values, value), bytes: claim.readable_bytes(), origin: None,
         )
         Load(output, address, contents) if ssa.find_scalar_type(draft.values, output) is Some(type) => mut safety.record(
-          dominators, home, addresses.locate(draft.values, address),
-          bytes: type.bytes(), origin: Some(overwrites.origin_of(contents)),
+          dominators, known_at, addresses.locate(draft.values, address),
+          bytes: type.bytes(), origin: Some(overwrites.origins.of(contents)),
         )
         _ => {}
       }
@@ -109,7 +111,8 @@ fn LoadSafety.is_within_slot(self, access: addresses.Access) -> Bool {
 }
 
 fn LoadSafety.find_highest_known_block(
-  self, dominators: dominance.Dominators, access: addresses.Access, origin: Option[ssa.ValueId], user: ssa.BlockId,
+  self, dominators: dominance.Dominators, access: addresses.Access, origin: Option[ssa.ValueId], since: dominance.Point,
+  user: ssa.BlockId,
 ) -> Option[ssa.BlockId]
   requires user.index < dominators.block_count()
 {
@@ -125,12 +128,15 @@ fn LoadSafety.find_highest_known_block(
     for distance in 0..ordering.min(bucket, 2) + 1 {
       let key = RangeKey(object: object.number, size_class, bucket: bucket - distance)
       for range in self.ranges.get(key).unwrap_or([]) {
+        let (block, ..) = range.known_at
         let is_higher = match highest {
-          Some(block) => range.block.index < block.index
+          Some(higher) => block.index < higher.index
           None => true
         }
-        if is_higher && range.covers(offset, end) && dominators.dominates(range.block, block: user) {
-          highest = Some(range.block)
+        if is_higher && range.covers(offset, end) && dominators.dominates(block, block: user)
+          && dominance.precedes(dominators, since, range.known_at)
+        {
+          highest = Some(block)
         }
       }
     }
@@ -139,14 +145,17 @@ fn LoadSafety.find_highest_known_block(
 }
 
 internal fn LoadSafety.find_highest_block(
-  self, dominators: dominance.Dominators, overwrites: Overwrites, access: addresses.Access, contents: ssa.ValueId,
+  self, function: checker.Function, overwrites: Overwrites, access: addresses.Access, contents: ssa.ValueId,
   user: ssa.BlockId,
 ) -> Option[ssa.BlockId]
-  requires user.index < dominators.block_count()
+  requires user.index < function.graph().dominators().block_count()
 {
   if self.is_within_slot(access) { return Some(ssa.BlockId(0)) }
-  let claimed = self.find_highest_known_block(dominators, access, origin: None, user)
-  let loaded = self.find_highest_known_block(dominators, access, origin: Some(overwrites.origin_of(contents)), user)
+  let dominators = function.graph().dominators()
+  let origin = overwrites.origins.of(contents)
+  let since = function.homes().get(origin.index).unwrap_or(None)?
+  let claimed = self.find_highest_known_block(dominators, access, origin: None, since, user)
+  let loaded = self.find_highest_known_block(dominators, access, origin: Some(origin), since, user)
   match claimed, loaded {
     Some(first), Some(second) => Some(if first.index < second.index { first } else { second })
     _, _ => claimed.or(loaded)
@@ -584,7 +593,7 @@ internal fn find_overwrites(function: checker.Function) -> Overwrites {
   let draft = function.draft()
   var sources: Map[ssa.RegionId, Map[ssa.ValueId, List[ssa.ValueId]]] = [:]
   var stored: Map[ssa.ValueId, WriteRange] = [:]
-  let incoming = value_replacement.link_incoming_arguments(
+  let incoming = compaction.link_incoming_arguments(
     draft.blocks, value_count: draft.values.length(),
     is_linked: fn(parameter) { ssa.find_region(draft.values, parameter) is Some(_) },
   )
@@ -631,24 +640,7 @@ internal fn find_overwrites(function: checker.Function) -> Overwrites {
       }
     }
   }
-  var overwrites = Overwrites(
-    own sources, own stored, origins: List.generate(draft.values.length(), fn(index) { ssa.ValueId(index) }),
-  )
-  for index in 0..draft.values.length() {
-    let contents = ssa.ValueId(index)
-    if ssa.find_region(draft.values, contents) is Some(region)
-      && overwrites.find_overwritten(contents, region) is Some(input)
-      && input.index < index
-      && index < overwrites.origins.length()
-    {
-      overwrites.origins[index] = overwrites.origins[input.index]
-    }
-  }
-  own overwrites
-}
-
-fn Overwrites.origin_of(self, contents: ssa.ValueId) -> ssa.ValueId {
-  self.origins.get(contents.index).unwrap_or(contents)
+  Overwrites(own sources, own stored, origins: contents_origins.find_contents_origins(draft))
 }
 
 fn Overwrites.find_overwritten(self, contents: ssa.ValueId, region: ssa.RegionId) -> Option[ssa.ValueId] {
@@ -770,7 +762,7 @@ fn place_load(
       && ((highest is Some(block) && dominators.dominates(block, block: target))
         || post_dominators.is_guaranteed_to_reach(start: target, goal: source))
   }
-  let known = safety.find_highest_block(dominators, overwrites, access, current.contents, user: current.block)
+  let known = safety.find_highest_block(function, overwrites, access, current.contents, user: current.block)
   let moved = Placement(
     block: function.graph().climb_out_of_loops(current.block, may_enter: fn(outside) {
       limit.index <= outside.index && is_safe(known, outside)
@@ -784,9 +776,7 @@ fn place_load(
   if entrance.block.index >= current.block.index || !dominators.dominates(address_home, block: entrance.block) {
     return moved
   }
-  let known_on_entry = safety.find_highest_block(
-    dominators, overwrites, access, entrance.argument, user: entrance.block,
-  )
+  let known_on_entry = safety.find_highest_block(function, overwrites, access, entrance.argument, user: entrance.block)
   if !is_safe(known_on_entry, entrance.block) { return moved }
   place_load(
     function, overwrites, safety, post_dominators, mut repeated, mut homes, access, address_home, region, source,

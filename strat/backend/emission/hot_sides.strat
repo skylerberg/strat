@@ -4,33 +4,38 @@ use backend.emission.instructions
 use backend.emission.naming
 use backend.emission.splicing
 use backend.emission.tracing
-use backend.scalar
 use backend.signature
 use backend.ssa
 use backend.symbol
 use standard.collections
 
-fn is_own_slot(places: collections.Interner[ssa.Place], location: naming.Location) -> Bool
-  requires location.is_named(places.length())
+fn is_own_slot(names: naming.Names, location: naming.Location) -> Bool
+  requires location.is_named(names.counts())
 {
   match location {
-    One(place) => naming.is_own_memory(places.at(place.index)) && places.at(place.index).root is SlotMemory(_)
+    One(place) => naming.is_own_memory(names.places.at(place.index)) && names.places.at(place.index).root is SlotMemory(_)
     OneOf(_) => false
   }
 }
 
-fn is_repeatable(places: collections.Interner[ssa.Place], step: instructions.Step) -> Bool
-  requires instructions.step_names_places(step, places.length())
+fn is_repeatable(names: naming.Names, step: instructions.Step) -> Bool
+  requires instructions.step_names_places(step, names.counts())
 {
   match step {
     Assume(..) | Trap(..) | Load(..) => true
-    Store(target, ..) | Copy(target, ..) => is_own_slot(places, target.location)
-    Discard(memory) => is_own_slot(places, memory)
+    Store(target, ..) | Copy(target, ..) => is_own_slot(names, target.location)
+    Discard(memory) => is_own_slot(names, memory)
     Allocate(..) | Adopt(..) | Free(..) | AccessAtomically(..) | Call(..) => false
   }
 }
 
 type ColdEdge(block: UInt64, is_yes: Bool)
+
+fn is_unreachable(blocks: List[instructions.Block], block: ssa.BlockId) -> Bool
+  cost allocations == 0
+{
+  block.index < blocks.length() && blocks[block.index].ending is Unreachable && blocks[block.index].steps.length() == 0
+}
 
 fn find_cold_edges(names: naming.Names, blocks: List[instructions.Block]) -> List[ColdEdge]
   requires forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
@@ -44,10 +49,12 @@ fn find_cold_edges(names: naming.Names, blocks: List[instructions.Block]) -> Lis
     decreases blocks.length() - index
   {
     for position in 0..blocks[index].steps.length() {
-      if !is_repeatable(names.places, blocks[index].steps[position]) { return own edges }
+      if !is_repeatable(names, blocks[index].steps[position]) { return own edges }
     }
     let next = match blocks[index].ending {
       Jump(target, ..) => target.index
+      Branch(yes, no, ..) if is_unreachable(blocks, yes) => no.index
+      Branch(yes, no, ..) if is_unreachable(blocks, no) => yes.index
       Branch(yes, no, ..) if hotness.get(yes.index) is Some(Cold) => {
         mut edges.push(ColdEdge(block: index, is_yes: true))
         no.index
@@ -76,18 +83,20 @@ fn redirect_cold_edge(ending: instructions.Ending, is_yes: Bool, original: ssa.B
 }
 
 fn pass_own_parameters(
-  places: mut collections.Interner[ssa.Place], parameters: List[ssa.ValueId], scalars: List[scalar.Scalar],
+  places: mut collections.Interner[ssa.Place], parameters: List[ssa.ValueId], described: signature.Signature,
 ) -> List[naming.Argument]
   ensures result.length() == parameters.length()
+  ensures instructions.point_where_named(described, result)
   ensures naming.places_extend(old(places), places) && naming.arguments_are_named(result, places.length())
 {
   var passed: List[naming.Argument] = List.with_capacity(parameters.length())
   for index in 0..parameters.length()
     invariant passed.length() == index
+    invariant instructions.point_where_named(described, passed)
     invariant naming.places_extend(old(places), places) && naming.arguments_are_named(passed, places.length())
   {
     let value = parameters[index]
-    if scalars.get(index) is Some(Pointer) {
+    if described.may_point(index) {
       proof let before = places.length()
       let root = ssa.RegionRoot.ParameterMemory(index)
       let place = naming.name_place(mut places, ssa.Place(root, path: [], extent: signature.Extent.Exact))
@@ -102,20 +111,22 @@ fn pass_own_parameters(
   own passed
 }
 
+let no_results: List[signature.ScalarResult] = []
+
 fn receive_own_results(
-  places: mut collections.Interner[ssa.Place], first_value: UInt64, scalars: List[scalar.Scalar],
+  places: mut collections.Interner[ssa.Place], first_value: UInt64, returned: List[signature.ScalarResult],
 ) -> List[naming.CallResult]
-  requires first_value + scalars.length() <= UInt64.maximum
-  ensures result.length() == scalars.length()
+  requires first_value + returned.length() <= UInt64.maximum
+  ensures result.length() == returned.length()
   ensures naming.places_extend(old(places), places) && naming.results_are_named(result, places.length())
 {
-  var produced: List[naming.CallResult] = List.with_capacity(scalars.length())
-  for index in 0..scalars.length()
+  var produced: List[naming.CallResult] = List.with_capacity(returned.length())
+  for index in 0..returned.length()
     invariant produced.length() == index
     invariant naming.places_extend(old(places), places) && naming.results_are_named(produced, places.length())
   {
     var named: List[naming.PlaceId] = []
-    if scalars[index] is Pointer {
+    if returned[index] is Pointing(..) {
       proof let before = places.length()
       let root = ssa.RegionRoot.ResultMemory(index)
       mut named.push(naming.name_place(mut places, ssa.Place(root, path: [], extent: signature.Extent.Exact)))
@@ -139,12 +150,16 @@ public fn keep(body: function_bodies.Body) -> Option[function_bodies.Body]
   var values = own values
   var blocks = own blocks
   let function = copy names.header.function
-  let arguments = pass_own_parameters(mut names.places, parameters, function.signature.parameters())
+  let arguments = pass_own_parameters(mut names.places, parameters, function.signature)
   proof let named = names.places.length()
-  let produced = function.signature.results()
-  let results = receive_own_results(mut names.places, first_value: values.length(), produced)
-  mut values.append(produced.map(fn(type) { instructions.Value.Output(type) }))
+  let returned = match function.signature.outcome() {
+    Diverges => no_results
+    Returns(produced) => produced
+  }
+  let results = receive_own_results(mut names.places, first_value: values.length(), returned)
+  mut values.append(returned.map(fn(produced) { instructions.Value.Output(produced.scalar()) }))
   proof {
+    assert instructions.admits(function.signature, arguments, results.length())
     naming.named_arguments_stay_named(arguments, named, names.places.length())
   }
   let related = tracing.relate_call(names.places, function.signature, arguments, results)
