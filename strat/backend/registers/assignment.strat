@@ -1,0 +1,692 @@
+use backend.registers
+use backend.registers.coalescing
+use backend.registers.groups
+use backend.registers.intervals
+use backend.registers.layout
+use backend.registers.ranges
+use standard.collections
+use standard.numbers.integers
+use standard.ordering
+
+type Stage = Displaced | Fresh
+
+internal type Piece(
+  bundle: UInt64,
+  first: UInt64,
+  last: UInt64,
+  benefit: Float64,
+  weight: Float64,
+  stage: Stage,
+  register: Option[registers.PhysicalRegister],
+)
+
+type Candidate(frequency: Float64, length: UInt64, piece: UInt64)
+
+type Extent(first: UInt64, last: UInt64)
+
+internal type Assignment(tree: intervals.IntervalTree, pieces: List[Piece])
+
+type ReservedCell(register: UInt64, cell: UInt64)
+
+let save_cost: Float64 = 2.0
+
+let constant_discount: Float64 = 0.5
+
+let greatest_displacement: UInt64 = 32
+
+let physical_count: UInt64 = 64
+
+internal fn first_register(mask: UInt64) -> Option[registers.PhysicalRegister] {
+  let index = integers.trailing_zeros(mask)
+  if index < 64 { Some(registers.PhysicalRegister(integers.from_integer[UInt8, UInt64](index))) } else { None }
+}
+
+internal fn number_of(register: registers.PhysicalRegister) -> UInt64
+  ensures result < 64
+{
+  integers.from_integer[UInt64, UInt8](register.index)
+}
+
+internal fn list_registers(mask: UInt64) -> List[registers.PhysicalRegister] {
+  var listed: List[registers.PhysicalRegister] = []
+  if mask == 0 {
+    return own listed
+  }
+  for index: UInt8 in 0..64 {
+    let register = registers.PhysicalRegister(index)
+    if registers.has_register(mask, register) {
+      mut listed.push(register)
+    }
+  }
+  listed
+}
+
+fn list_reserved_cells(bundles: coalescing.Bundles) -> Option[groups.Groups[UInt64]] {
+  var pinned: UInt64 = 0
+  for reservation in bundles.reservations.items {
+    pinned = pinned | registers.mask_of(reservation.physical)
+  }
+  var reserved: List[ReservedCell] = []
+  for cell, mask in bundles.reserved.enumerate() {
+    for register in list_registers(mask & pinned) {
+      mut reserved.push(ReservedCell(register: number_of(register), cell))
+    }
+  }
+  let grouped = groups.group(count: physical_count, reserved, key: fn(item) { item.register })?
+  Some(groups.Groups(starts: copy grouped.starts, items: grouped.items.map(fn(item) { item.cell })))
+}
+
+fn count_reserved(cells: List[UInt64], first: UInt64, last: UInt64) -> UInt64 {
+  let start = groups.search(cells, fn(cell) { cell < first })
+  let end = groups.search(cells, fn(cell) { cell <= last })
+  if start <= end { end - start } else { 0 }
+}
+
+fn spans_from(spans: view List[ranges.Span], first: UInt64) -> view List[ranges.Span] {
+  spans[groups.search(spans, fn(span) { span.last < first })..]
+}
+
+fn reservations_from(reservations: view List[ranges.Reservation], first: UInt64) -> view List[ranges.Reservation] {
+  reservations[groups.search(reservations, fn(reservation) { reservation.cell < first })..]
+}
+
+fn is_reserved_for_others(
+  bundles: coalescing.Bundles,
+  cells: List[UInt64],
+  bundle: UInt64,
+  first: UInt64,
+  last: UInt64,
+  register: registers.PhysicalRegister,
+) -> Option[Bool] {
+  var reserved: UInt64 = 0
+  for span in spans_from(bundles.spans.at(bundle), first) {
+    if span.first > last {
+      break
+    }
+    let count = count_reserved(cells, first: ordering.max(span.first, first), last: ordering.min(span.last, last))
+    reserved = integers.checked_add(reserved, count)?
+  }
+  var owned: UInt64 = 0
+  for reservation in reservations_from(bundles.reservations.at(bundle), first) {
+    if reservation.cell > last {
+      break
+    }
+    if reservation.physical == register {
+      owned = integers.checked_add(owned, 1)?
+    }
+  }
+  Some(reserved != owned)
+}
+
+fn find_blocked(
+  bundles: coalescing.Bundles,
+  cells: groups.Groups[UInt64],
+  tree: intervals.IntervalTree,
+  bundle: UInt64,
+  extent: Extent,
+) -> Option[intervals.Blocked] {
+  let (first, last) = extent
+  var occupied: UInt64 = 0
+  var reserved: UInt64 = 0
+  for span in spans_from(bundles.spans.at(bundle), first) {
+    if span.first > last {
+      break
+    }
+    let blocked = tree.query(ordering.max(span.first, first), last: ordering.min(span.last, last))?
+    occupied = occupied | blocked.occupied
+    reserved = reserved | blocked.reserved
+  }
+  if reserved != 0 {
+    var owned: UInt64 = 0
+    for reservation in reservations_from(bundles.reservations.at(bundle), first) {
+      if reservation.cell > last {
+        break
+      }
+      owned = owned | registers.mask_of(reservation.physical)
+    }
+    for register in list_registers(owned & reserved) {
+      if !is_reserved_for_others(bundles, cells.at(number_of(register)), bundle, first, last, register)? {
+        reserved = reserved & ~registers.mask_of(register)
+      }
+    }
+  }
+  Some(intervals.Blocked(occupied, reserved))
+}
+
+fn list_accesses(bundles: coalescing.Bundles, bundle: UInt64, extent: Extent) -> view List[ranges.Access]
+  views bundles
+{
+  let accesses = bundles.accesses.at(bundle)
+  let start = groups.search(accesses, fn(access) { access.first < extent.first })
+  let end = groups.search(accesses, fn(access) { access.last <= extent.last })
+  if start <= end { accesses[start..end] } else { accesses[..0] }
+}
+
+internal fn covers(spans: List[ranges.Span], cell: UInt64) -> Bool {
+  spans.get(groups.search(spans, fn(span) { span.last < cell })) is Some(span) && span.first <= cell
+}
+
+fn cost_of_entry(arranged: layout.Layout, spans: List[ranges.Span], extent: Extent) -> Option[Float64] {
+  let (first, last) = extent
+  var cost: Float64 = 0.0
+  let position = arranged.position_of(first)?
+  let is_block_entry = arranged.starts.get(position) == Some(first)
+  if !is_block_entry && first > 0 && covers(spans, first - 1) && covers(spans, first) {
+    cost += arranged.frequency_at(position)
+  }
+  var next = if is_block_entry { position } else { integers.checked_add(position, 1)? }
+  while next < arranged.starts.length() && arranged.starts[next] <= last {
+    let block = arranged.order.get(next)?
+    if covers(spans, arranged.starts[next]) {
+      for predecessor in arranged.predecessors.at(block) {
+        let end = arranged.lasts.get(predecessor)?
+        if !(first <= end && end <= last) && covers(spans, end) {
+          cost += arranged.frequencies.get(predecessor)?
+        }
+      }
+    }
+    next += 1
+  }
+  Some(cost)
+}
+
+fn covers_every_span(spans: List[ranges.Span], extent: Extent) -> Bool {
+  spans.first() is Some(earliest)
+    && spans.last() is Some(latest)
+    && extent.first <= earliest.first
+    && latest.last <= extent.last
+}
+
+fn measure_benefit(
+  arranged: layout.Layout,
+  bundles: coalescing.Bundles,
+  bundle: UInt64,
+  extent: Extent,
+) -> Option[Float64] {
+  let accesses = list_accesses(bundles, bundle, extent)
+  if accesses.length() == 1
+    && accesses.all(fn(access) {
+      access.needs_register && access.first == extent.first && access.last == extent.last
+    })
+  {
+    return Some(accesses.first()?.weight)
+  }
+  let spans = bundles.spans.at(bundle)
+  let is_whole = covers_every_span(spans, extent)
+  let is_left_alive = !is_whole && covers(spans, integers.checked_add(extent.last, 1)?)
+  var benefit: Float64 = 0.0
+  for access in accesses {
+    if !access.is_definition || !is_left_alive {
+      benefit += access.weight
+    }
+  }
+  if !is_whole {
+    benefit -= cost_of_entry(arranged, spans, extent)?
+  }
+  Some(if bundles.constants.get(bundle) == Some(true) { benefit * constant_discount } else { benefit })
+}
+
+fn length_of(first: UInt64, last: UInt64) -> Option[UInt64] {
+  integers.checked_add(integers.checked_subtract(last, first)?, 1)
+}
+
+fn potential_of(piece: Piece, factor: UInt64) -> Option[UInt64] {
+  let size = integers.checked_subtract(integers.checked_multiply(length_of(piece.first, piece.last)?, 2)?, 1)?
+  integers.checked_multiply(size, factor)
+}
+
+fn potential_when_queued(piece: Piece) -> Option[UInt64] {
+  potential_of(piece, factor: match piece.stage {
+    Fresh => 4
+    Displaced => 2
+  })
+}
+
+fn potential_when_placed(piece: Piece) -> Option[UInt64] {
+  potential_of(piece, factor: match piece.stage {
+    Fresh => 3
+    Displaced => 1
+  })
+}
+
+fn hull_of(accesses: List[ranges.Access]) -> Option[Extent] {
+  let first = accesses.first()?.first
+  var last = first
+  for access in accesses {
+    last = ordering.max(last, access.last)
+  }
+  Some(Extent(first, last))
+}
+
+fn find_least_frequency(
+  arranged: layout.Layout,
+  spans: List[ranges.Span],
+  extent: Extent,
+) -> Option[Float64] {
+  var least = Float64.infinity
+  for span in spans_from(spans, extent.first) {
+    if span.first > extent.last {
+      break
+    }
+    var position = arranged.position_of(ordering.max(span.first, extent.first))?
+    let end = ordering.min(span.last, extent.last)
+    while position < arranged.starts.length() && arranged.starts[position] <= end {
+      least = ordering.min(least, arranged.frequency_at(position))
+      position += 1
+    }
+  }
+  Some(least)
+}
+
+fn split_at_frequencies(
+  arranged: layout.Layout,
+  spans: List[ranges.Span],
+  accesses: List[ranges.Access],
+  extent: Extent,
+) -> Option[List[Extent]] {
+  let least = find_least_frequency(arranged, spans, extent)?
+  var parts: List[Extent] = []
+  var outer_start = extent.first
+  for access in accesses {
+    if access.weight <= least || access.last < outer_start {
+      continue
+    }
+    let position = arranged.position_of(access.last)?
+    var start = position
+    while start > 0 && arranged.frequency_at(start - 1) > least {
+      start -= 1
+    }
+    var end = integers.checked_add(position, 1)?
+    while end < arranged.starts.length() && arranged.frequency_at(end) > least {
+      end += 1
+    }
+    let first = ordering.max(arranged.starts.get(start)?, outer_start)
+    let last = ordering.min(arranged.lasts.get(arranged.order.get(integers.checked_subtract(end, 1)?)?)?, extent.last)
+    if first > outer_start {
+      mut parts.push(Extent(first: outer_start, last: first - 1))
+    }
+    mut parts.push(Extent(first, last))
+    outer_start = integers.checked_add(last, 1)?
+  }
+  if outer_start <= extent.last {
+    mut parts.push(Extent(first: outer_start, last: extent.last))
+  }
+  Some(own parts)
+}
+
+fn split_at_conflicts(
+  bundles: coalescing.Bundles,
+  cells: groups.Groups[UInt64],
+  tree: intervals.IntervalTree,
+  bundle: UInt64,
+  accesses: List[ranges.Access],
+  allowed: UInt64,
+) -> Option[List[Extent]] {
+  var runs: List[Extent] = []
+  var available: UInt64 = 0
+  for access in accesses {
+    let previous: Option[Extent] = match runs.last() {
+      Some(run) => Some(run)
+      None => None
+    }
+    if previous is Some(run) && access.last <= run.last {
+      continue
+    }
+    if available != 0 && previous is Some(run) {
+      let gap = Extent(first: integers.checked_add(run.last, 1)?, last: access.last)
+      let blocked = find_blocked(bundles, cells, tree, bundle, gap)?
+      let remaining = available & ~(blocked.occupied | blocked.reserved)
+      if remaining != 0 {
+        available = remaining
+        let _ = mut runs.try_pop()
+        mut runs.push(Extent(first: run.first, last: access.last))
+        continue
+      }
+    }
+    if previous is Some(run) && access.first <= run.last {
+      available = 0
+      continue
+    }
+    let first = access.first
+    let extent = Extent(first, last: access.last)
+    let blocked = find_blocked(bundles, cells, tree, bundle, extent)?
+    available = allowed & ~(blocked.occupied | blocked.reserved)
+    if available != 0 {
+      mut runs.push(extent)
+    }
+  }
+  Some(own runs)
+}
+
+fn split(
+  arranged: layout.Layout,
+  bundles: coalescing.Bundles,
+  cells: groups.Groups[UInt64],
+  tree: intervals.IntervalTree,
+  bundle: UInt64,
+  extent: Extent,
+  allowed: UInt64,
+) -> Option[List[Extent]] {
+  let accesses = list_accesses(bundles, bundle, extent)
+  let parts = split_at_frequencies(arranged, bundles.spans.at(bundle), accesses, extent)?
+  if parts.length() > 1 {
+    return Some(own parts)
+  }
+  let Some(hull) = hull_of(accesses) else {
+    return Some([])
+  }
+  if hull != extent {
+    return Some([hull])
+  }
+  split_at_conflicts(bundles, cells, tree, bundle, accesses, allowed)
+}
+
+fn score_registers(
+  bundles: coalescing.Bundles,
+  piece: Piece,
+  latest: List[Option[registers.PhysicalRegister]],
+  scores: mut List[Float64],
+) -> Option[Unit] {
+  mut scores.fill(0.0)
+  for reservation in reservations_from(bundles.reservations.at(piece.bundle), piece.first) {
+    if reservation.cell > piece.last {
+      break
+    }
+    let score = mut scores.get_mut(number_of(reservation.physical))?
+    score += reservation.weight
+  }
+  for attraction in bundles.attractions.at(piece.bundle) {
+    if piece.first <= attraction.cell
+      && attraction.cell <= piece.last
+      && latest.get(attraction.partner) is Some(Some(register))
+    {
+      let score = mut scores.get_mut(number_of(register))?
+      score += attraction.weight
+    }
+  }
+  if latest.get(piece.bundle) is Some(Some(register)) {
+    let score = mut scores.get_mut(number_of(register))?
+    score += 1.0
+  }
+  Some(Unit)
+}
+
+fn choose_register(available: UInt64, preferred: UInt64, scores: List[Float64]) -> Option[registers.PhysicalRegister] {
+  var best: Option[registers.PhysicalRegister] = None
+  var best_score: Float64 = -1.0
+  for candidates in [available & preferred, available & ~preferred] {
+    for register in list_registers(candidates) {
+      let score = scores.get(number_of(register))?
+      if score > best_score {
+        best = Some(register)
+        best_score = score
+      }
+    }
+  }
+  best
+}
+
+fn Assignment.occupy(
+  mut self,
+  bundles: coalescing.Bundles,
+  index: UInt64,
+  register: registers.PhysicalRegister,
+) -> Option[Unit] {
+  let piece = mut self.pieces.get_mut(index)?
+  piece.register = Some(register)
+  for span in spans_from(bundles.spans.at(piece.bundle), piece.first) {
+    if span.first > piece.last {
+      break
+    }
+    mut self.tree.insert(
+      ordering.max(span.first, piece.first),
+      last: ordering.min(span.last, piece.last),
+      mask: registers.mask_of(register),
+      piece: index,
+    )?
+  }
+  Some(Unit)
+}
+
+fn Assignment.vacate(mut self, bundles: coalescing.Bundles, index: UInt64) -> Option[Unit] {
+  let piece = mut self.pieces.get_mut(index)?
+  let register = piece.register?
+  piece.register = None
+  piece.stage = Stage.Displaced
+  for span in spans_from(bundles.spans.at(piece.bundle), piece.first) {
+    if span.first > piece.last {
+      break
+    }
+    mut self.tree.remove(
+      ordering.max(span.first, piece.first),
+      last: ordering.min(span.last, piece.last),
+      mask: registers.mask_of(register),
+      piece: index,
+    )?
+  }
+  Some(Unit)
+}
+
+type Displacement(register: registers.PhysicalRegister, occupants: List[UInt64])
+
+fn Assignment.list_occupants(self, bundles: coalescing.Bundles, piece: Piece, mask: UInt64) -> Option[List[UInt64]] {
+  var occupants: List[UInt64] = []
+  for span in spans_from(bundles.spans.at(piece.bundle), piece.first) {
+    if span.first > piece.last || occupants.length() > greatest_displacement {
+      break
+    }
+    self.tree.append_overlapping(
+      ordering.max(span.first, piece.first),
+      last: ordering.min(span.last, piece.last),
+      mask,
+      limit: greatest_displacement,
+      mut occupants,
+    )?
+  }
+  Some(own occupants)
+}
+
+fn Assignment.find_displacement(
+  self,
+  bundles: coalescing.Bundles,
+  piece: Piece,
+  candidates: UInt64,
+) -> Option[Option[Displacement]] {
+  var best: Option[Displacement] = None
+  var limit = piece.weight
+  for register in list_registers(candidates) {
+    let occupants = self.list_occupants(bundles, piece, mask: registers.mask_of(register))?
+    var highest: Float64 = 0.0
+    var is_movable = occupants.length() <= greatest_displacement
+    for occupant in occupants {
+      let occupying = self.pieces.get(occupant)?
+      if occupying.stage is Displaced || occupying.weight >= limit {
+        is_movable = false
+        break
+      }
+      highest = ordering.max(highest, occupying.weight)
+    }
+    if is_movable {
+      limit = highest
+      best = Some(Displacement(register, own occupants))
+    }
+  }
+  Some(own best)
+}
+
+internal fn class_mask(problem: registers.Problem, class: registers.RegisterClass) -> UInt64 {
+  match class {
+    General => problem.general
+    FloatingPoint => problem.floating_point
+  }
+}
+
+fn Assignment.add(
+  mut self,
+  queue: mut collections.Heap[Candidate],
+  bundles: coalescing.Bundles,
+  index: UInt64,
+) -> Option[Unit] {
+  let piece = self.pieces.get(index)?
+  var frequency: Float64 = 0.0
+  for access in list_accesses(bundles, piece.bundle, Extent(first: piece.first, last: piece.last)) {
+    frequency = ordering.max(frequency, access.weight)
+  }
+  mut queue.push(Candidate(frequency, length: length_of(piece.first, piece.last)?, piece: index))
+  Some(Unit)
+}
+
+type Decision =
+  | Place(register: registers.PhysicalRegister)
+  | Displace(displacement: Displacement)
+  | Divide(parts: List[Extent])
+
+fn divide_at_cold_blocks(arranged: layout.Layout, piece: Piece) -> Option[Extent] {
+  let boundary = arranged.cold_start
+  if piece.first < boundary && boundary <= piece.last {
+    Some(Extent(first: piece.first, last: boundary - 1))
+  } else {
+    None
+  }
+}
+
+fn decide(
+  problem: registers.Problem,
+  arranged: layout.Layout,
+  bundles: coalescing.Bundles,
+  cells: groups.Groups[UInt64],
+  assigned: Assignment,
+  piece: Piece,
+  used: UInt64,
+  latest: List[Option[registers.PhysicalRegister]],
+  scores: mut List[Float64],
+) -> Option[Decision] {
+  let extent = Extent(first: piece.first, last: piece.last)
+  let usable = class_mask(problem, bundles.classes.get(piece.bundle)?)
+  let unsaved = problem.callee_saved & ~used
+  let blocked = find_blocked(bundles, cells, assigned.tree, piece.bundle, extent)?
+  let available = usable & ~(blocked.occupied | blocked.reserved)
+  let hot_part = divide_at_cold_blocks(arranged, piece)
+  if (available & ~unsaved) == 0 && hot_part is Some(hot) {
+    let hot_blocked = find_blocked(bundles, cells, assigned.tree, piece.bundle, hot)?
+    if (usable & ~(hot_blocked.occupied | hot_blocked.reserved | unsaved)) != 0 {
+      return Some(Decision.Divide(parts: [hot, Extent(first: arranged.cold_start, last: piece.last)]))
+    }
+  }
+  let allowed = if piece.benefit >= save_cost { usable } else { usable & ~unsaved }
+  let cheap = available & ~unsaved
+  let chosen = if cheap != 0 { cheap } else { available & allowed }
+  if chosen != 0 {
+    score_registers(bundles, piece, latest, mut scores)?
+    let crosses_reservation = (blocked.reserved & usable & ~problem.callee_saved) != 0
+    let preferred = if crosses_reservation { problem.callee_saved } else { ~problem.callee_saved }
+    return Some(Decision.Place(choose_register(chosen, preferred, scores)?))
+  }
+  if piece.stage is Fresh {
+    let displacement = assigned.find_displacement(bundles, piece, candidates: allowed & ~blocked.reserved)?
+    if own displacement is Some(evicting) {
+      return Some(Decision.Displace(own evicting))
+    }
+  }
+  if hot_part is Some(hot) {
+    return Some(Decision.Divide(parts: [hot, Extent(first: arranged.cold_start, last: piece.last)]))
+  }
+  Some(Decision.Divide(parts: split(arranged, bundles, cells, assigned.tree, piece.bundle, extent, allowed)?))
+}
+
+fn make_piece(
+  arranged: layout.Layout,
+  bundles: coalescing.Bundles,
+  bundle: UInt64,
+  extent: Extent,
+  stage: Stage,
+) -> Option[Option[Piece]] {
+  let benefit = measure_benefit(arranged, bundles, bundle, extent)?
+  if benefit <= 0.0 {
+    return Some(None)
+  }
+  let (first, last) = extent
+  let weight = benefit / integers.to_float64(length_of(first, last)?)
+  Some(Some(Piece(bundle, first, last, benefit, weight, stage, register: None)))
+}
+
+internal fn assign(
+  problem: registers.Problem,
+  arranged: layout.Layout,
+  bundles: coalescing.Bundles,
+) -> Option[Assignment] {
+  let cells = list_reserved_cells(bundles)?
+  var used: UInt64 = 0
+  for mask in bundles.reserved {
+    used = used | mask
+  }
+  var assigned = Assignment(tree: intervals.IntervalTree.build(bundles.reserved)?, pieces: [])
+  var latest: List[Option[registers.PhysicalRegister]] = List.filled(None, count: bundles.classes.length())
+  var scores: List[Float64] = List.filled(0.0, count: physical_count)
+  var queue: collections.Heap[Candidate] = collections.Heap.largest_first()
+  var potential: UInt64 = 0
+  for bundle in 0..bundles.classes.length() {
+    let spans = bundles.spans.at(bundle)
+    if spans.first() is Some(earliest) && spans.last() is Some(final_span) {
+      let extent = Extent(first: earliest.first, last: final_span.last)
+      if make_piece(arranged, bundles, bundle, extent, Stage.Fresh)? is Some(piece) {
+        potential = integers.checked_add(potential, potential_when_queued(piece)?)?
+        let index = assigned.pieces.length()
+        mut assigned.pieces.push(piece)
+        mut assigned.add(mut queue, bundles, index)?
+      }
+    }
+  }
+  while mut queue.pop() is Some(candidate)
+    decreases potential
+  {
+    let index = candidate.piece
+    let piece = copy assigned.pieces.get(index)?
+    var remaining = integers.checked_subtract(potential, potential_when_queued(piece)?)?
+    let decision = decide(problem, arranged, bundles, cells, assigned, piece, used, latest, mut scores)?
+    let register: Option[registers.PhysicalRegister] = match decision {
+      Place(register) | Displace(displacement: (register, ..)) => Some(register)
+      Divide(_) => None
+    }
+    match decision {
+      Place(_) => {}
+      Displace(displacement: (occupants, ..)) => {
+        for occupant in occupants {
+          let occupying = copy assigned.pieces.get(occupant)?
+          if occupying.register is None {
+            continue
+          }
+          remaining = integers.checked_subtract(remaining, potential_when_placed(occupying)?)?
+          mut assigned.vacate(bundles, occupant)?
+          remaining = integers.checked_add(remaining, potential_when_queued(assigned.pieces.get(occupant)?)?)?
+          mut assigned.add(mut queue, bundles, index: occupant)?
+        }
+      }
+      Divide(parts) => {
+        for extent in parts {
+          if extent.first == piece.first && extent.last == piece.last {
+            continue
+          }
+          if make_piece(arranged, bundles, piece.bundle, extent, piece.stage)? is Some(part) {
+            remaining = integers.checked_add(remaining, potential_when_queued(part)?)?
+            let added = assigned.pieces.length()
+            mut assigned.pieces.push(part)
+            mut assigned.add(mut queue, bundles, index: added)?
+          }
+        }
+      }
+    }
+    if register is Some(chosen) {
+      mut assigned.occupy(bundles, index, chosen)?
+      used = used | registers.mask_of(chosen)
+      remaining = integers.checked_add(remaining, potential_when_placed(piece)?)?
+      let newest = mut latest.get_mut(piece.bundle)?
+      newest = Some(chosen)
+    }
+    if remaining >= potential {
+      return None
+    }
+    potential = remaining
+  }
+  Some(own assigned)
+}
