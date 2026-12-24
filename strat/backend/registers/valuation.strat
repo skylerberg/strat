@@ -1,0 +1,209 @@
+use backend.registers.coalescing
+use backend.registers.groups
+use backend.registers.layout
+use backend.registers.pieces
+use backend.registers.prices
+use backend.registers.ranges
+use standard.numbers.integers
+use standard.ordering
+
+internal fn select_spans(spans: view List[ranges.Span], extent: layout.Extent) -> view List[ranges.Span] {
+  groups.select(
+    spans,
+    is_before: fn(span) { span.last < extent.first },
+    is_at_most: fn(span) { span.first <= extent.last },
+  )
+}
+
+internal fn clip(span: ranges.Span, extent: layout.Extent) -> layout.Extent {
+  layout.Extent(first: ordering.max(span.first, extent.first), last: ordering.min(span.last, extent.last))
+}
+
+internal fn list_accesses(
+  bundles: coalescing.Bundles,
+  bundle: UInt64,
+  extent: layout.Extent,
+) -> view List[ranges.Access]
+  uses Panic
+  views bundles
+{
+  groups.select(
+    bundles.accesses.at(bundle),
+    is_before: fn(access) { access.first < extent.first },
+    is_at_most: fn(access) { access.last <= extent.last },
+  )
+}
+
+fn merge_overlapping(extents: List[layout.Extent]) -> List[layout.Extent]
+  uses Panic
+{
+  var merged: List[layout.Extent] = []
+  for extent in extents {
+    let count = merged.length()
+    if count > 0 && extent.first <= merged[count - 1].last {
+      merged[count - 1].last = ordering.max(merged[count - 1].last, extent.last)
+    } else if extent.first <= extent.last {
+      mut merged.push(extent)
+    }
+  }
+  merged
+}
+
+internal fn list_clusters(accesses: List[ranges.Access]) -> List[layout.Extent]
+  uses Panic
+{
+  merge_overlapping(accesses.map(fn(access) { layout.Extent(first: access.first, last: access.last) }))
+}
+
+internal fn list_operands(accesses: List[ranges.Access]) -> List[layout.Extent]
+  uses Panic
+{
+  merge_overlapping(
+    accesses.filter_map(fn(access) {
+      if access.needs_register { Some(layout.Extent(first: access.first, last: access.last)) } else { None }
+    }),
+  )
+}
+
+internal type Crossings(boundaries: List[pieces.Boundary], entry_cost: Float64, exit_cost: Float64)
+
+fn covers_every_span(spans: List[ranges.Span], extent: layout.Extent) -> Bool {
+  spans.first() is Some(earliest)
+    && spans.last() is Some(latest)
+    && extent.first <= earliest.first
+    && latest.last <= extent.last
+}
+
+internal fn list_crossings(arranged: layout.Layout, spans: List[ranges.Span], extent: layout.Extent) -> Crossings
+  uses Panic
+{
+  var crossings = Crossings(boundaries: [], entry_cost: 0.0, exit_cost: 0.0)
+  if covers_every_span(spans, extent) {
+    return crossings
+  }
+  let is_held_outside = fn(cell: UInt64) {
+    (cell < extent.first || extent.last < cell) && coalescing.covers(spans, cell)
+  }
+  for span in select_spans(spans, extent) {
+    let (first, last) = clip(span, extent)
+    var position = arranged.position_of(first)
+    while position < arranged.starts.length() && arranged.starts[position] <= last {
+      let block = arranged.order[position]
+      let frequency = arranged.frequencies[block]
+      if first <= arranged.starts[position] {
+        for predecessor in arranged.graph.predecessors.at(block) {
+          let source = arranged.lasts[predecessor]
+          if is_held_outside(source) {
+            let source_frequency = arranged.frequencies[predecessor]
+            let weight = prices.cost_at(ordering.min(source_frequency, frequency))
+            mut crossings.boundaries.push(pieces.Boundary(cell: source, weight, is_entry: true))
+            if source_frequency <= frequency {
+              crossings.entry_cost += weight
+            }
+          }
+        }
+      } else if span.first < first {
+        mut crossings.boundaries.push(
+          pieces.Boundary(cell: first - 1, weight: prices.cost_at(frequency), is_entry: true),
+        )
+        crossings.entry_cost += prices.cost_at(frequency)
+      }
+      if arranged.lasts[block] <= last {
+        for successor in arranged.graph.successors.at(block) {
+          let target = arranged.entries[successor]
+          if is_held_outside(target) {
+            let target_frequency = arranged.frequencies[successor]
+            let weight = prices.cost_at(ordering.min(target_frequency, frequency))
+            mut crossings.boundaries.push(pieces.Boundary(cell: target, weight, is_entry: false))
+            if target_frequency <= frequency {
+              crossings.exit_cost += weight + arranged.cost_of_frame_at(target, frequency)
+            }
+          }
+        }
+      } else if last < span.last {
+        mut crossings.boundaries.push(
+          pieces.Boundary(cell: last + 1, weight: prices.cost_at(frequency), is_entry: false),
+        )
+        crossings.exit_cost += prices.cost_at(frequency) + arranged.cost_of_frame_at(last, frequency)
+      }
+      position += 1
+    }
+  }
+  crossings
+}
+
+fn count_cells(spans: List[ranges.Span], extent: layout.Extent) -> UInt64
+  uses Panic
+{
+  var count: UInt64 = 0
+  for span in select_spans(spans, extent) {
+    let (first, last) = clip(span, extent)
+    count += last - first + 1
+  }
+  count
+}
+
+fn find_benefit(
+  arranged: layout.Layout,
+  accesses: List[ranges.Access],
+  entry_cost: Float64,
+  exit_cost: Float64,
+) -> Float64
+  uses Panic
+{
+  var cost_of_reads: Float64 = 0.0
+  var cost_of_definitions: Float64 = 0.0
+  for (first, frequency, saving, is_definition, ..) in accesses {
+    if is_definition {
+      cost_of_definitions += saving + arranged.cost_of_frame_at(first, frequency)
+    } else {
+      cost_of_reads += saving
+    }
+  }
+  cost_of_reads + cost_of_definitions - entry_cost - ordering.min(cost_of_definitions, exit_cost)
+}
+
+internal fn make_piece(
+  arranged: layout.Layout,
+  bundles: coalescing.Bundles,
+  bundle: UInt64,
+  extent: layout.Extent,
+  chances: UInt64,
+) -> Option[pieces.Piece]
+  uses Panic
+{
+  if extent.last < extent.first || chances > pieces.most_chances {
+    Panic.crash("bundle ${bundle} has no piece from cell ${extent.first} to cell ${extent.last}")
+  }
+  let accesses = list_accesses(bundles, bundle, extent)
+  let operands = list_operands(accesses)
+  let spans = bundles.spans.at(bundle)
+  let (boundaries, entry_cost, exit_cost) = list_crossings(arranged, spans, extent)
+  let benefit = prices.discount_constant(
+    find_benefit(arranged, accesses, entry_cost, exit_cost),
+    bundles.constants[bundle],
+  )
+  let is_access = operands.length() == 1 && operands[0] == extent
+  let height = arranged.height_of(extent)
+  if benefit <= 0.0 && height == 0 && operands.is_empty() {
+    return None
+  }
+  let weight = if is_access {
+    pieces.Weight(cells_of_access: extent.last - extent.first + 1, density: 0.0)
+  } else {
+    pieces.Weight(cells_of_access: 0, density: benefit / integers.to_float64(count_cells(spans, extent)))
+  }
+  Some(
+    pieces.Piece(
+      bundle,
+      extent,
+      height,
+      is_access,
+      chances: if is_access { 1 } else { chances },
+      benefit,
+      weight,
+      own boundaries,
+      state: pieces.State.Queued,
+    ),
+  )
+}
