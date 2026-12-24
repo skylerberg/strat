@@ -143,7 +143,14 @@ fn pull_iterations(
   Ok(Unit)
 }
 
-fn switch_integer(writer: mut emission.Writer, flow: mut Flow, subject: ssa.ValueId, choice: executable.IntegerSwitch) {
+fn switch_integer(
+  writer: mut emission.Writer,
+  flow: mut Flow,
+  index: UInt64,
+  reusable_boxes: own ReusableBoxes,
+  subject: ssa.ValueId,
+  choice: executable.IntegerSwitch,
+) -> Result[Unit, LoweringError] {
   var bits: List[UInt64] = []
   var targets: List[executable.BlockId] = []
   for tested, target in choice.cases
@@ -155,10 +162,10 @@ fn switch_integer(writer: mut emission.Writer, flow: mut Flow, subject: ssa.Valu
   let selection = mut writer.switch(subject, bits)
   for point, target in selection.cases.zip(targets) {
     mut writer.resume(point)
-    mut flow.jump(writer, target)
+    mut flow.leave_to(mut writer, index, target, reusable_boxes.duplicate())?
   }
   mut writer.resume(selection.otherwise)
-  mut flow.jump(writer, choice.default)
+  mut flow.leave_to(mut writer, index, choice.default, own reusable_boxes)
 }
 
 fn end_block[End](
@@ -169,57 +176,69 @@ fn end_block[End](
   evidence: EvidenceRecords,
   flow: mut Flow,
   index: UInt64,
+  reusable_boxes: own ReusableBoxes,
   terminator: executable.Terminator[End],
   origin: ssa.Origin,
   leave: fn(mut emission.Writer, Storage, EvidenceRecords, End, ssa.Origin) -> Result[Unit, LoweringError],
 ) -> Result[Unit, LoweringError] {
   let layouts = names.types.layouts()
+  var remaining_boxes = own reusable_boxes
   match terminator {
-    Goto(target) => mut flow.jump(writer, target)
+    Goto(target) => mut flow.leave_to(mut writer, index, target, own remaining_boxes)?
     EnterLoop(header) => {
+      mut remaining_boxes.flush(mut writer)?
       mut flow.headers.insert(header.index)
       mut flow.jump(writer, header)
     }
-    ContinueLoop(head) => return flow.repeat(mut writer, head)
+    ContinueLoop(head) => {
+      mut remaining_boxes.flush(mut writer)?
+      return flow.repeat(mut writer, head)
+    }
     Branch(condition, yes, no) => {
       let holds = read_number(names, mut writer, storage, condition.value)?
       let arms = mut writer.branch(holds)
       mut writer.resume(arms.yes)
-      mut flow.jump(writer, yes)
+      mut flow.leave_to(mut writer, index, yes, remaining_boxes.duplicate())?
       mut writer.resume(arms.no)
-      mut flow.jump(writer, no)
+      mut flow.leave_to(mut writer, index, no, own remaining_boxes)?
     }
     SwitchVariant(choice) => {
       let sum = locate_stored(names, mut writer, storage, choice.sum)?
       for arm in accept(values.switch_variant(layouts, mut writer, sum.location, sum.layout, choice.targets))? {
         mut writer.resume(arm.point)
         match arm.target {
-          Some(target) => mut flow.jump(writer, target)
+          Some(target) => mut flow.leave_to(mut writer, index, target, remaining_boxes.duplicate())?
           None => mut writer.end_unreachable()
         }
       }
     }
     SwitchInteger(choice) => {
       let subject = read_number(names, mut writer, storage, choice.subject.value)?
-      switch_integer(mut writer, mut flow, subject, choice)
+      switch_integer(mut writer, mut flow, index, own remaining_boxes, subject, choice)?
     }
-    Loop(part, iteration: Range(range), body, after) =>
+    Loop(part, iteration: Range(range), body, after) => {
+      mut remaining_boxes.flush(mut writer)?
       return count_iterations(names, mut writer, storage, mut flow, head: index, part, range, body, after)
-    Loop(part, iteration: Pull(cursor, next), body, after) => return pull_iterations(
-      names,
-      mut writer,
-      mut storage,
-      evidence,
-      mut flow,
-      head: index,
-      part,
-      cursor,
-      next,
-      body,
-      after,
-      origin,
-    )
+    }
+    Loop(part, iteration: Pull(cursor, next), body, after) => {
+      mut remaining_boxes.flush(mut writer)?
+      return pull_iterations(
+        names,
+        mut writer,
+        mut storage,
+        evidence,
+        mut flow,
+        head: index,
+        part,
+        cursor,
+        next,
+        body,
+        after,
+        origin,
+      )
+    }
     CallWithoutReturn(callee, arguments) => {
+      mut remaining_boxes.flush(mut writer)?
       let _ = call(names, mut writer, storage, evidence, callee, arguments, origin)?
     }
     Panic(message) => {
@@ -232,13 +251,17 @@ fn end_block[End](
     }
     Unreachable => mut writer.end_unreachable()
     RunGroup(id, group, after) => {
+      mut remaining_boxes.flush(mut writer)?
       run_group(names, mut writer, storage, evidence, id, group, origin)?
       match after {
         Some(target) => mut flow.jump(writer, target)
         None => mut writer.end_unreachable()
       }
     }
-    Leave(end) => return leave(mut writer, storage, evidence, end, origin)
+    Leave(end) => {
+      mut remaining_boxes.flush(mut writer)?
+      return leave(mut writer, storage, evidence, end, origin)
+    }
   }
   Ok(Unit)
 }
@@ -256,7 +279,7 @@ fn lower_region[End](
   leave: fn(mut emission.Writer, Storage, EvidenceRecords, End, ssa.Origin) -> Result[Unit, LoweringError],
 ) -> Result[Unit, LoweringError] {
   let blocks = region.blocks()
-  var flow = Flow.create()
+  var flow = Flow.create(find_single_predecessor_blocks(blocks), find_loop_headers(blocks))
   for index, block in blocks.enumerate() {
     if index > 0 {
       let Some(arrivals) = mut flow.arrivals.take(index) else {
@@ -267,7 +290,7 @@ fn lower_region[End](
     if flow.headers.contains(index) {
       mut flow.open_loop(mut writer, head: index)
     }
-    var reusable_boxes = ReusableBoxes.empty()
+    var reusable_boxes = mut flow.propagated_boxes.take(index).unwrap_or(ReusableBoxes.empty())
     var completion = Completion.Completes
     for statement in block.statements {
       let origin = mut sites.enter(statement.origin.node())
@@ -291,9 +314,20 @@ fn lower_region[End](
     if completion is Diverges {
       continue
     }
-    mut reusable_boxes.flush(mut writer)?
     let origin = mut sites.enter(block.terminator_origin.node())
-    end_block(names, mut writer, mut texts, mut storage, evidence, mut flow, index, block.terminator, origin, leave)?
+    end_block(
+      names,
+      mut writer,
+      mut texts,
+      mut storage,
+      evidence,
+      mut flow,
+      index,
+      own reusable_boxes,
+      block.terminator,
+      origin,
+      leave,
+    )?
   }
   Ok(Unit)
 }
@@ -3338,6 +3372,14 @@ fn ReusableBoxes.empty() -> ReusableBoxes {
   ReusableBoxes(boxes: [])
 }
 
+fn ReusableBoxes.is_empty(self) -> Bool {
+  self.boxes.is_empty()
+}
+
+fn ReusableBoxes.duplicate(self) -> ReusableBoxes {
+  ReusableBoxes(boxes: copy self.boxes)
+}
+
 fn ReusableBoxes.save(
   mut self,
   writer: mut emission.Writer,
@@ -3396,10 +3438,7 @@ fn write_variant_into(
       accept(values.write_value(layouts, mut writer, accept(reused.follow())?, held.value, is_move: held.is_moved))?
       own reused
     }
-    None => {
-      mut reusable_boxes.flush(mut writer)?
-      accept(expansion.allocate_box(layouts, mut writer, held, contents, origin))?
-    }
+    None => accept(expansion.allocate_box(layouts, mut writer, held, contents, origin))?
   }
   let pointer = move_value(values.Value.Scalar(held: own box, type: scalar.Scalar.Pointer))
   accept(values.write_variant(layouts, mut writer, destination, produced, variant, [own pointer]))
@@ -3632,10 +3671,84 @@ type CountedLoop(counting: expansion.Counting, counter: expansion.Counter)
 
 type OpenLoop(loop: emission.Loop, counted: Option[CountedLoop])
 
-type Flow(arrivals: Map[UInt64, List[emission.Arrival]], loops: Map[UInt64, OpenLoop], headers: Set[UInt64])
+fn find_single_predecessor_blocks[End](blocks: List[executable.Block[End]]) -> Set[UInt64] {
+  var once: Set[UInt64] = []
+  var multiple: Set[UInt64] = []
+  for block in blocks {
+    let targets = match block.terminator {
+      ContinueLoop(head) => [head]
+      _ => block.terminator.list_targets()
+    }
+    for target in targets {
+      if multiple.contains(target.index) {
+        continue
+      }
+      if once.contains(target.index) {
+        mut once.remove(target.index)
+        mut multiple.insert(target.index)
+      } else {
+        mut once.insert(target.index)
+      }
+    }
+  }
+  once
+}
 
-fn Flow.create() -> Flow {
-  Flow(arrivals: [:], loops: [:], headers: [])
+fn find_loop_headers[End](blocks: List[executable.Block[End]]) -> Set[UInt64] {
+  var headers: Set[UInt64] = []
+  for index, block in blocks.enumerate() {
+    match block.terminator {
+      EnterLoop(header) => mut headers.insert(header.index)
+      ContinueLoop(head) => mut headers.insert(head.index)
+      Loop(..) => mut headers.insert(index)
+      _ => {}
+    }
+  }
+  headers
+}
+
+type Flow(
+  arrivals: Map[UInt64, List[emission.Arrival]],
+  loops: Map[UInt64, OpenLoop],
+  headers: Set[UInt64],
+  single_predecessors: Set[UInt64],
+  loop_headers: Set[UInt64],
+  propagated_boxes: Map[UInt64, ReusableBoxes],
+)
+
+fn Flow.create(single_predecessors: own Set[UInt64], loop_headers: own Set[UInt64]) -> Flow {
+  Flow(
+    arrivals: [:],
+    loops: [:],
+    headers: [],
+    own single_predecessors,
+    own loop_headers,
+    propagated_boxes: [:],
+  )
+}
+
+fn Flow.can_propagate(self, from_index: UInt64, target: executable.BlockId) -> Bool {
+  target.index > from_index
+    && self.single_predecessors.contains(target.index)
+    && !self.loop_headers.contains(target.index)
+    && !self.headers.contains(target.index)
+}
+
+fn Flow.leave_to(
+  mut self,
+  writer: mut emission.Writer,
+  from_index: UInt64,
+  target: executable.BlockId,
+  reusable_boxes: own ReusableBoxes,
+) -> Result[Unit, LoweringError] {
+  var boxes = own reusable_boxes
+  if self.can_propagate(from_index, target) && !boxes.is_empty() {
+    mut self.propagated_boxes.insert(target.index, own boxes)
+  } else {
+    mut boxes.flush(mut writer)?
+  }
+  mut self.jump(writer, target)
+  Ok(Unit)
 }
 
 fn Flow.jump(mut self, writer: emission.Writer, target: executable.BlockId) {
@@ -5256,7 +5369,6 @@ fn lower_statement(
       return operate(names, mut writer, mut texts, mut storage, evidence, mut failures, system, target, operation, origin)
     }
     Call(target, callee, arguments) => {
-      mut reusable_boxes.flush(mut writer)?
       call_assign(names, mut writer, mut storage, evidence, target, callee, arguments, origin)?
     }
     Bind(local, source) => {
