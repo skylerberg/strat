@@ -1,0 +1,276 @@
+use kv
+use kv.page_store
+use standard.binary
+use standard.numbers.integers
+
+internal let maximum_inline_length: UInt64 = 512
+
+let header_length: UInt64 = 9
+let maximum_cell_length: UInt64 = 1027
+let leaf_tag: UInt8 = 1
+let branch_tag: UInt8 = 2
+let inline_tag: UInt8 = 0
+let overflow_tag: UInt8 = 1
+
+internal type Value =
+  | Inline(bytes: List[UInt8])
+  | Overflow(first: UInt64, length: UInt64)
+
+internal type Entry(key: List[UInt8], value: Value)
+  invariant key.length() <= kv.maximum_key_length
+  invariant match value {
+    Inline(bytes) => bytes.length() <= maximum_inline_length
+    Overflow(..) => true
+  }
+
+internal type Child(key: List[UInt8], page: UInt64)
+  invariant key.length() <= kv.maximum_key_length
+
+internal type Node =
+  | Leaf(entries: List[Entry])
+  | Branch(children: List[Child])
+
+internal type Split(separator: List[UInt8], right: Node)
+  invariant separator.length() <= kv.maximum_key_length
+
+fn Entry.cell_length(self) -> UInt64
+  ensures result <= maximum_cell_length
+{
+  match self.value {
+    Inline(bytes) => 5 + self.key.length() + bytes.length()
+    Overflow(..) => 19 + self.key.length()
+  }
+}
+
+fn Child.cell_length(self) -> UInt64
+  ensures result <= maximum_cell_length
+{
+  10 + self.key.length()
+}
+
+internal fn Node.count(self) -> UInt64 {
+  match self {
+    Leaf(entries) => entries.length()
+    Branch(children) => children.length()
+  }
+}
+
+fn Node.cell_length(self, index: UInt64) -> UInt64
+  ensures result <= maximum_cell_length
+{
+  match self {
+    Leaf(entries) => entries.get(index).map(fn(entry) { entry.cell_length() }).unwrap_or(0)
+    Branch(children) => children.get(index).map(fn(child) { child.cell_length() }).unwrap_or(0)
+  }
+}
+
+type Prefix(count: UInt64, length: UInt64)
+
+fn Node.prefix_beyond(self, limit: UInt64) -> Prefix
+  requires limit <= page_store.page_size
+  ensures result.length <= page_store.page_size + maximum_cell_length
+{
+  var length = header_length
+  let count = self.count()
+  for index in 0..count
+    invariant length <= limit || length == header_length
+  {
+    length += self.cell_length(index)
+    if length > limit {
+      return Prefix(count: index + 1, length)
+    }
+  }
+  Prefix(count, length)
+}
+
+internal fn Node.used_length(self) -> UInt64
+  ensures result <= page_store.page_size + maximum_cell_length
+{
+  self.prefix_beyond(page_store.payload_capacity).length
+}
+
+internal fn Node.split(mut self, is_append: Bool) -> Option[Split] {
+  let count = self.count()
+  if count < 2 || self.used_length() <= page_store.payload_capacity {
+    return None
+  }
+  let balanced = self.prefix_beyond(page_store.payload_capacity / 2).count
+  let position = if is_append || balanced >= count { count - 1 } else { balanced }
+  match mut self {
+    Leaf(entries) => {
+      if position >= entries.length() { return None }
+      let key = copy entries[position].key
+      Some(Split(separator: own key, right: Node.Leaf(entries: mut entries.split_off(position))))
+    }
+    Branch(children) => {
+      if position >= children.length() { return None }
+      let key = copy children[position].key
+      Some(Split(separator: own key, right: Node.Branch(children: mut children.split_off(position))))
+    }
+  }
+}
+
+internal fn Node.append(mut self, right: own Node, separator: own List[UInt8]) -> Result[Unit, kv.Error]
+  requires separator.length() <= kv.maximum_key_length
+{
+  match own right {
+    Leaf(entries: appended) => {
+      let Leaf(entries) = mut self else {
+        return Err(page_store.corrupt("adjacent nodes have different depths"))
+      }
+      mut entries.append(own appended)
+    }
+    Branch(children: appended) => {
+      let Branch(children) = mut self else {
+        return Err(page_store.corrupt("adjacent nodes have different depths"))
+      }
+      var moved = own appended
+      if mut moved.get_mut(0) is Some(first) {
+        first.key = own separator
+      }
+      mut children.append(own moved)
+    }
+  }
+  Ok(Unit)
+}
+
+fn partition_index(count: UInt64, is_before: (fn(index: UInt64) -> Bool requires index < count)) -> UInt64
+  ensures result <= count
+{
+  var low: UInt64 = 0
+  var high = count
+  while low < high
+    invariant low <= high
+    invariant high <= count
+    decreases high - low
+  {
+    let middle = low + (high - low) / 2
+    if is_before(middle) { low = middle + 1 } else { high = middle }
+  }
+  low
+}
+
+internal fn find_child(children: List[Child], key: List[UInt8]) -> UInt64
+  ensures children.length() > 0 ==> result < children.length()
+{
+  let after = partition_index(children.length(), is_before: fn(index) { children[index].key <= key })
+  if after == 0 { 0 } else { after - 1 }
+}
+
+internal fn find_entry(entries: List[Entry], key: List[UInt8]) -> Result[UInt64, UInt64]
+  ensures match result {
+    Ok(index) => index < entries.length()
+    Err(index) => index <= entries.length()
+  }
+{
+  let position = partition_index(entries.length(), is_before: fn(index) { entries[index].key < key })
+  if position < entries.length() && entries[position].key == key { Ok(position) } else { Err(position) }
+}
+
+internal fn Node.encode(self) -> List[UInt8] {
+  let order = binary.ByteOrder.LittleEndian
+  var encoder = binary.Encoder.new()
+  match self {
+    Leaf(entries) => {
+      mut encoder.uint8(leaf_tag)
+      mut encoder.uint64(entries.length(), order)
+      for entry in entries {
+        mut encoder.uint16(integers.from_integer[UInt16, UInt64](entry.key.length()), order)
+        match entry.value {
+          Inline(bytes) => {
+            mut encoder.uint8(inline_tag)
+            mut encoder.uint16(integers.from_integer[UInt16, UInt64](bytes.length()), order)
+            mut encoder.bytes(entry.key)
+            mut encoder.bytes(bytes)
+          }
+          Overflow(first, length) => {
+            mut encoder.uint8(overflow_tag)
+            mut encoder.uint64(first, order)
+            mut encoder.uint64(length, order)
+            mut encoder.bytes(entry.key)
+          }
+        }
+      }
+    }
+    Branch(children) => {
+      mut encoder.uint8(branch_tag)
+      mut encoder.uint64(children.length(), order)
+      for child in children {
+        mut encoder.uint16(integers.from_integer[UInt16, UInt64](child.key.length()), order)
+        mut encoder.uint64(child.page, order)
+        mut encoder.bytes(child.key)
+      }
+    }
+  }
+  own encoder.finish()
+}
+
+fn decode_key(decoder: mut binary.Decoder, length: UInt16) -> Result[List[UInt8], binary.DecodeError]
+  ensures !(result is Ok(key) && key.length() > kv.maximum_key_length)
+{
+  let count = integers.from_integer[UInt64, UInt16](length)
+  if count > kv.maximum_key_length {
+    return Err(binary.DecodeError.InvalidValue(message: "a key of ${count} bytes is too long"))
+  }
+  Ok(copy mut decoder.bytes(count)?)
+}
+
+fn decode_entry(decoder: mut binary.Decoder) -> Result[Entry, binary.DecodeError] {
+  let order = binary.ByteOrder.LittleEndian
+  let key_length = mut decoder.uint16(order)?
+  let tag = mut decoder.uint8()?
+  if tag == inline_tag {
+    let length = integers.from_integer[UInt64, UInt16](mut decoder.uint16(order)?)
+    if length > maximum_inline_length {
+      return Err(binary.DecodeError.InvalidValue(message: "an inline value of ${length} bytes is too long"))
+    }
+    let key = decode_key(mut decoder, length: key_length)?
+    let bytes = mut decoder.bytes(length)?
+    return Ok(Entry(own key, value: Value.Inline(copy bytes)))
+  }
+  if tag != overflow_tag {
+    return Err(binary.DecodeError.InvalidDiscriminant)
+  }
+  let first = mut decoder.uint64(order)?
+  let length = mut decoder.uint64(order)?
+  Ok(Entry(key: decode_key(mut decoder, length: key_length)?, value: Value.Overflow(first, length)))
+}
+
+fn decode_child(decoder: mut binary.Decoder) -> Result[Child, binary.DecodeError] {
+  let order = binary.ByteOrder.LittleEndian
+  let key_length = mut decoder.uint16(order)?
+  let page = mut decoder.uint64(order)?
+  Ok(Child(key: decode_key(mut decoder, length: key_length)?, page))
+}
+
+fn decode_cells(payload: List[UInt8]) -> Result[Node, binary.DecodeError] {
+  var decoder = binary.Decoder.new(payload)
+  let tag = mut decoder.uint8()?
+  let count = mut decoder.uint64(order: binary.ByteOrder.LittleEndian)?
+  if tag == leaf_tag {
+    var entries: List[Entry] = []
+    for _ in 0..count {
+      mut entries.push(decode_entry(mut decoder)?)
+    }
+    return Ok(Node.Leaf(own entries))
+  }
+  if tag == branch_tag && count > 0 {
+    var children: List[Child] = []
+    for _ in 0..count {
+      mut children.push(decode_child(mut decoder)?)
+    }
+    return Ok(Node.Branch(own children))
+  }
+  Err(binary.DecodeError.InvalidDiscriminant)
+}
+
+internal fn Node.decode(page: UInt64, payload: List[UInt8]) -> Result[Node, kv.Error] {
+  match own decode_cells(payload) {
+    Ok(node) => Ok(own node)
+    Err(error) => {
+      var message = "page ${page} is not a tree node: "
+      error.display(mut message)
+      Err(page_store.corrupt(message))
+    }
+  }
+}

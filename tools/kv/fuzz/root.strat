@@ -1,12 +1,17 @@
 use kv
-use kv.memory
+use kv_stores.backend
+use kv_stores.durability
+use standard.capabilities
+use standard.checksum
 use standard.files
 use standard.hex
 use standard.random
 
-let rounds: UInt64 = 40
-let operations_per_round: UInt64 = 25
+let rounds: UInt64 = 30
+let operations_per_round: UInt64 = 60
 let key_bytes: List[UInt8] = [0, 1, 254, 255]
+let long_run: UInt64 = 150
+let value_lengths: List[UInt64] = [0, 1, 200, 512, 513, 9000]
 
 type Operation =
   | Put(table: UInt64, key: List[UInt8], value: List[UInt8])
@@ -31,9 +36,18 @@ fn draw_key(generator: mut random.Generator) -> List[UInt8]
 {
   var key: List[UInt8] = []
   for _ in 0..mut generator.below(4) {
-    mut key.push(key_bytes[mut generator.below(key_bytes.length())])
+    let byte = key_bytes[mut generator.below(key_bytes.length())]
+    let count: UInt64 = if mut generator.below(2) == 0 { 1 } else { long_run }
+    mut key.append_items(List[UInt8].filled(byte, count))
   }
   own key
+}
+
+fn draw_value(generator: mut random.Generator) -> List[UInt8]
+  uses Panic
+{
+  let byte = key_bytes[mut generator.below(key_bytes.length())]
+  List.filled(byte, count: value_lengths[mut generator.below(value_lengths.length())])
 }
 
 fn draw_bound(generator: mut random.Generator) -> kv.Bound
@@ -51,7 +65,7 @@ fn draw_operation(generator: mut random.Generator) -> Operation
 {
   let table = mut generator.below(2)
   match mut generator.below(10) {
-    0 | 1 | 2 | 3 => Operation.Put(table, key: draw_key(mut generator), value: draw_key(mut generator))
+    0 | 1 | 2 | 3 => Operation.Put(table, key: draw_key(mut generator), value: draw_value(mut generator))
     4 | 5 => Operation.Delete(table, key: draw_key(mut generator))
     6 => Operation.Get(table, key: draw_key(mut generator))
     7 => Operation.Contains(table, key: draw_key(mut generator))
@@ -62,13 +76,17 @@ fn draw_operation(generator: mut random.Generator) -> Operation
 
 fn show_value(value: Option[List[UInt8]]) -> String {
   match value {
-    Some(bytes) => hex.encode(bytes)
+    Some(bytes) => show_bytes(bytes)
     None => "absent"
   }
 }
 
+fn show_bytes(bytes: List[UInt8]) -> String {
+  "${bytes.length()}:${checksum.crc32c(bytes)}"
+}
+
 fn show_entry(key: List[UInt8], value: List[UInt8]) -> String {
-  " ${hex.encode(key)}=${hex.encode(value)}"
+  " ${hex.encode(key)}=${show_bytes(value)}"
 }
 
 fn observe_scan(table: UInt64, start: kv.Bound, end: kv.Bound) -> Result[String, kv.Error]
@@ -146,7 +164,7 @@ fn Model.apply(mut self, operation: Operation) -> String
     }
     Delete(table, key) => "${mut self.tables[table].take(key) is Some(_)}"
     Get(table, key) => match self.tables[table].get(key) {
-      Some(value) => hex.encode(value)
+      Some(value) => show_bytes(value)
       None => "absent"
     }
     Contains(table, key) => "${self.tables[table].contains(key)}"
@@ -214,40 +232,53 @@ internal fn find_divergence(seed: UInt64) -> Result[Option[String], kv.Error]
   Ok(None)
 }
 
-fn check_memory(seed: UInt64) -> Result[Option[String], kv.Error]
-  uses Panic
+fn check_backend(selected: backend.Backend, directory: files.Path, seed: UInt64) -> Result[Option[String], kv.Error]
+  uses Clock, FileRead, FileWrite, Handles, Panic, RunForever, capabilities.System
 {
-  let schema = kv.Schema.new(1, tables: list_tables())?
-  var disk = files.MemoryFiles.new()
-  var database = memory.MemoryKv.new(own schema)
-  provide FileWrite, Handles from mut disk {
-    provide kv.Database from mut database {
-      find_divergence(seed)
+  selected.with_database(
+    directory.join("seed-${seed}.db"),
+    schema: kv.Schema.new(1, tables: list_tables())?,
+    access: kv.Access.ReadWrite,
+    durability: durability.Durability.ProcessCrash,
+    body: fn() { find_divergence(seed) },
+  )?
+}
+
+fn check_seeds(selected: backend.Backend, directory: files.Path, seeds: UInt64) -> Result[Option[String], kv.Error]
+  uses Clock, FileRead, FileWrite, Handles, Panic, RunForever, capabilities.System
+{
+  for seed in 0..seeds {
+    if check_backend(selected, directory, seed)? is Some(divergence) {
+      return Ok(Some(copy divergence))
     }
   }
+  Ok(None)
 }
 
 fn main(arguments: List[String]) -> ExitCode
-  uses Console, Panic
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Random, RunForever, capabilities.System
 {
-  let count = if arguments.length() == 2 { UInt64.parse(arguments[1]).ok() } else { None }
-  let Some(seeds) = count else {
-    Console.print_error("usage: strat-kv-fuzz <seed count>\n")
+  let selected = if arguments.length() == 3 { backend.Backend.parse(arguments[1]) } else { None }
+  let count = if arguments.length() == 3 { UInt64.parse(arguments[2]).ok() } else { None }
+  let (Some(store), Some(seeds)) = (selected, count) else {
+    Console.print_error("usage: kv_fuzz <cow | lmdb | memory | sqlite> <seed count>\n")
     return ExitCode(2)
   }
-  for seed in 0..seeds {
-    match check_memory(seed) {
-      Ok(None) => {}
-      Ok(Some(divergence)) => {
-        Console.print_line(divergence)
-        return ExitCode(1)
-      }
-      Err(error) => {
-        Console.print_line("seed ${seed}: ${error.message}")
-        return ExitCode(1)
-      }
+  let directory = files.create_temporary_directory(files.temporary_root(), prefix: "kv-fuzz-").expect("the directory is created")
+  let outcome = check_seeds(store, directory, seeds)
+  files.remove_all(directory).expect("the directory is removed")
+  match outcome {
+    Ok(None) => {
+      Console.print_line("${seeds} seeds of ${store.name()} agree with the model")
+      ExitCode.success
+    }
+    Ok(Some(divergence)) => {
+      Console.print_line(divergence)
+      ExitCode(1)
+    }
+    Err(error) => {
+      Console.print_line(error.message)
+      ExitCode(1)
     }
   }
-  Console.print_line("${seeds} seeds agree with the model")
-  ExitCode.success
 }
