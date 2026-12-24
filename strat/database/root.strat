@@ -28,12 +28,6 @@ public type PackageUpdate(
 
 public type SourceModule(module: String, file_id: identity.FileId)
 
-public type LoweredItem(
-  item_hash: List[UInt8],
-  metadata: List[UInt8],
-  payload: List[UInt8],
-)
-
 public type FileMetaRow(
   file_id: identity.FileId,
   path: String,
@@ -66,10 +60,9 @@ public type CoreWrite(
   definition_id: identity.DefinitionId,
   definition: List[UInt8],
   interface_hash: List[UInt8],
-  container: Option[identity.DefinitionId.Capability | identity.DefinitionId.Implementation],
-  signature_inputs: Set[identity.DefinitionId],
-  contract_inputs: Set[identity.DefinitionId],
-  references: Set[identity.DefinitionId],
+  capability: Option[identity.DefinitionId.Capability],
+  signature: Set[identity.DefinitionId],
+  body: Set[identity.DefinitionId],
 )
 
 public type AnalysisWrite(
@@ -94,11 +87,11 @@ public type ProofWrite(
   non_aborting_roots: List[identity.DefinitionId],
 )
 
-public type ProfileArtifactWrite(
+public type CFragmentWrite(
   definition_id: identity.DefinitionId,
-  profile: profile.Profile,
-  lowered: List[UInt8],
-  items: List[LoweredItem],
+  linker_symbol_hash: List[UInt8],
+  metadata: List[UInt8],
+  fragment: List[UInt8],
 )
 
 public type TestResultWrite(
@@ -430,16 +423,20 @@ fn Store.load(
 fn read_analysis(row: tables.DeclarationRow) -> Result[Option[tables.AnalysisRow], kv.Error]
   uses kv.Read
 {
-  if row.status.failed_ownership { return Ok(None) }
   tables.read_row[tables.AnalysisRow](tables.analysis, key: tables.definition_key(row.definition_id.stable_key()))
 }
 
-public fn Store.load_definitions(mut self, definition_ids: List[identity.DefinitionId]) -> Result[List[StageBlob], kv.Error]
+public fn Store.load_definitions(mut self, keys: List[identity.StableKey]) -> Result[List[StageBlob], kv.Error]
   uses Panic, RunForever
 {
-  mut self.load(definition_ids, read: fn(row) {
-    if row.status.invalid { return Ok(None) }
-    kv.get(tables.core, key: tables.definition_key(row.definition_id.stable_key()))
+  if keys.is_empty() { return Ok([]) }
+  mut self.database.read_snapshot[List[StageBlob]](fn() {
+    var definitions: List[StageBlob] = List.with_capacity(keys.length())
+    for key in keys {
+      let Some(definition) = read_input(key)? else { return Err(corrupt("Missing definition ${key.to_string()}")) }
+      mut definitions.push(own definition)
+    }
+    Ok(own definitions)
   })
 }
 
@@ -530,28 +527,25 @@ public fn Store.declaration_stamps(
   })
 }
 
-public fn Store.list_clean_lowered_items(
+public fn Store.list_c_fragments(
   mut self,
   reachable: List[identity.DefinitionId],
-  profile: profile.Profile,
-  target: List[UInt8],
   accepts: fn(List[UInt8]) -> Bool,
 ) -> Result[List[List[UInt8]], kv.Error]
   uses Panic, RunForever
 {
   mut self.database.read_snapshot[List[List[UInt8]]](fn() {
-    var payloads: List[List[UInt8]] = []
+    var fragments: List[List[UInt8]] = []
     for id in reachable {
       let key = id.stable_key()
       let Some(row) = tables.read_declaration(key)? else { continue }
       if row.definition_id != id || !(row.status.analysis is Current) { continue }
-      if tables.read_artifact(key, profile)?.lowered != Some(copy target) { continue }
-      for entry in tables.list_rows[tables.ItemRow](tables.items, prefix: tables.artifact_key(key, profile))? {
-        let _, item = own entry
-        if accepts(item.metadata) { mut payloads.push(own item.payload) }
+      for entry in tables.list_rows[tables.CFragmentRow](tables.c_fragments, prefix: tables.definition_key(key))? {
+        let _, stored = own entry
+        if accepts(stored.metadata) { mut fragments.push(own stored.fragment) }
       }
     }
-    Ok(own payloads)
+    Ok(own fragments)
   })
 }
 
@@ -591,11 +585,11 @@ public fn Store.write_proof(
   mut self.database.write_transaction(fn() { writes_module.write_proofs(writes, calls: call_graph_dependencies) })
 }
 
-public fn Store.write_profile_artifact(mut self, writes: List[ProfileArtifactWrite]) -> Result[Unit, kv.Error]
+public fn Store.write_c_fragments(mut self, writes: List[CFragmentWrite]) -> Result[Unit, kv.Error]
   uses Panic, RunForever
 {
   if writes.is_empty() { return Ok(Unit) }
-  mut self.database.write_transaction(fn() { writes_module.write_artifacts(writes) })
+  mut self.database.write_transaction(fn() { writes_module.write_c_fragments(writes) })
 }
 
 public fn Store.write_foreign_digests(
@@ -641,11 +635,9 @@ public fn read_operations(
   uses kv.Read
 {
   var operations: List[identity.DefinitionId.Operation] = []
-  for key in graph.list_dependents(capability.stable_key(), graph.Kind.Membership)? {
-    if tables.read_declaration(key)? is Some(row) && row.definition_id is Operation(_) {
-      mut operations.push(identity.DefinitionId.Operation(key))
-    } else {
-      return Err(corrupt("Invalid member of ${capability.stable_key().to_string()}"))
+  for dependency in graph.read_dependencies(capability.stable_key())? {
+    if dependency.kinds.intersects(graph.Kinds.of([graph.Kind.Member])) {
+      mut operations.push(identity.DefinitionId.Operation(dependency.target))
     }
   }
   mut operations.sort()
@@ -666,46 +658,10 @@ public fn read_test_providers(
   Ok(own providers)
 }
 
-public fn Store.list_body_requirements(
-  mut self, definition_ids: List[identity.DefinitionId],
-) -> Result[List[identity.DefinitionId], kv.Error]
+public fn Store.list_requirements(
+  mut self, roots: List[identity.StableKey], compiled: Set[identity.StableKey],
+) -> Result[List[identity.StableKey], kv.Error]
   uses Panic, RunForever
 {
-  if definition_ids.is_empty() { return Ok([]) }
-  mut self.database.read_snapshot[List[identity.DefinitionId]](fn() {
-    var seeds = copy definition_ids
-    for id in definition_ids {
-      for dependency in graph.read_dependencies(id.stable_key())? {
-        if graph.declaration_requirements.contains(dependency.kind) { mut seeds.push(dependency.target) }
-      }
-    }
-    graph.follow_dependencies(seeds, excluded: [], kinds: graph.signature_inputs, includes_operations: false)
-  })
-}
-
-public fn Store.extend_declaration_closure(
-  mut self,
-  reached: mut Set[identity.DefinitionId],
-  seed_ids: List[identity.DefinitionId],
-  includes_body_edges: Bool,
-) -> Result[List[identity.DefinitionId], kv.Error]
-  uses Panic, RunForever
-{
-  let fresh = seed_ids.filter(fn(id) { !reached.contains(id) })
-  if fresh.is_empty() { return Ok([]) }
-  let kinds = if includes_body_edges { graph.declaration_requirements } else { graph.signature_inputs }
-  let added = mut self.database.read_snapshot(fn() {
-    graph.follow_dependencies(fresh, excluded: reached, kinds, includes_operations: true)
-  })?
-  for id in added { mut reached.insert(id) }
-  Ok(own added)
-}
-
-public fn Store.list_declaration_closure(
-  mut self, seed_ids: List[identity.DefinitionId], includes_body_edges: Bool,
-) -> Result[List[identity.DefinitionId], kv.Error]
-  uses Panic, RunForever
-{
-  var reached: Set[identity.DefinitionId] = []
-  mut self.extend_declaration_closure(mut reached, seed_ids, includes_body_edges)
+  mut self.database.read_snapshot(fn() { graph.list_requirements(roots, compiled) })
 }

@@ -10,6 +10,7 @@ use prover.encoding
 use prover.ir
 use prover.logic
 use prover.lowering
+use prover.lowering.callees
 use prover.lowering.analysis
 use prover.lowering.comparison as comparison_module
 use prover.lowering.contracts as contracts_module
@@ -48,8 +49,7 @@ fn BodySpec.writes_for(self, task: mir.Task, statement: core.Statement) -> List[
 }
 
 internal type InheritedContract(
-  scope: analysis.TypeScope,
-  contract: quantification.Inputs,
+  contract: callees.AppliedContract,
   locals: List[core.LocalId],
   entry: store_module.Valuation,
 )
@@ -67,21 +67,21 @@ internal type ReturnTarget =
   | LambdaReturn(
     arguments: List[places_module.BoundPattern],
     transition: Option[verify_calls.BoundTransition],
-    promise: Option[contracts_module.BoundCallback],
+    promise: Option[view contracts_module.BoundCallback],
     function_type: types.FunctionType,
     modified_captures: List[verify_calls.ModifiedCapture],
   )
 
 internal fn has_amortized_bound(costs: List[core.Cost], inherited: Option[view InheritedContract]) -> Bool {
   costs.any(fn(cost) { cost.amortized })
-    || (inherited is Some(parent) && parent.contract.contract.costs.any(fn(cost) { cost.amortized }))
+    || (inherited is Some(parent) && parent.contract.declared.contract.costs.any(fn(cost) { cost.amortized }))
 }
 
 internal fn ReturnTarget.is_amortized(self) -> Bool {
   match self {
     FunctionReturn(costs, inherited, ..) => has_amortized_bound(costs, inherited)
     LambdaReturn(function_type, promise, ..) => function_type.costs.any(fn(cost) { cost.amortized })
-      || (promise is Some(contract) && contract.costs.expressions.any(fn(cost) { cost.amortized }))
+      || (promise is Some(contract) && contract.costs().expressions.any(fn(cost) { cost.amortized }))
     NoReturn => false
   }
 }
@@ -129,7 +129,7 @@ internal type BodySpec(
   scope: view analysis.TypeScope,
   entry: view store_module.Valuation,
   returns: view ReturnTarget,
-  recursion: view sizes.RecursionSpec,
+  entry_sizes: view List[sizes.SizeValue],
   tables: view BodyTables,
   providers: view List[ActiveProvider],
   weights: view List[store_module.CostWeight],
@@ -141,16 +141,16 @@ internal fn BodySpec.create(
   scope: analysis.TypeScope,
   entry: store_module.Valuation,
   returns: ReturnTarget,
-  recursion: sizes.RecursionSpec,
+  entry_sizes: List[sizes.SizeValue],
   tables: BodyTables,
 ) -> BodySpec
-  views scope, entry, returns, recursion, tables
+  views scope, entry, returns, entry_sizes, tables
 {
   BodySpec(
     scope,
     entry,
     returns,
-    recursion,
+    entry_sizes,
     tables,
     providers: no_providers,
     weights: no_weights,
@@ -240,16 +240,19 @@ internal fn spec_env(body_spec: BodySpec, current: store_module.Valuation) -> sp
   spec.SpecEnv(scope: body_spec.scope, entry: body_spec.entry, current)
 }
 
-internal fn match_pattern_on_path(symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel, body_spec: BodySpec, scrutinee: encoding.TypedTerm, pattern: core.Pattern) -> places_module.BoundPattern
+internal fn match_pattern_on_path(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
+  scope: analysis.TypeScope, entry: store_module.Valuation, scrutinee: encoding.TypedTerm, pattern: core.Pattern,
+) -> places_module.BoundPattern
   uses Panic, RunForever
 {
   let Some(valuation) = path.view_valuation() else { return places_module.BoundPattern(input: copy scrutinee, locals: [:], bindings: []) }
   var builder = formula_module.FormulaBuilder.create()
-  let (condition, bound_locals, bindings) = spec.match_pattern(mut symbols, mut builder, model, env: spec_env(body_spec, valuation), scrutinee: scrutinee, pattern: pattern)
+  let (condition, bound_locals, bindings) = spec.match_pattern(mut symbols, mut builder, model, env: spec.SpecEnv(scope, entry, current: valuation), scrutinee: scrutinee, pattern: pattern)
   let cond_term = builder.finish(condition).emit(mut symbols, mut path)
   mut path.assume_condition(symbols.arena, cond_term)
   mut path.bind_all(bound_locals)
-  bindings.note_valid(mut symbols, mut path, model, body_spec.scope, premise: logic.true_term())
+  bindings.note_valid(mut symbols, mut path, model.core_definitions, scope, premise: logic.true_term())
   bindings
 }
 
@@ -407,14 +410,6 @@ internal fn verify_spec_expr_checks(
   append_checked_commands(target: mut path, commands: scratch_path.commands)
 }
 
-fn return_mut_param_moment(model: lowering.ProgramModel, scope: analysis.TypeScope, local: core.LocalId) -> verification.InvariantMoment {
-  match places_module.describe_open_var(model, scope, local) {
-    SelfValue => verification.InvariantMoment.SelfAtReturn
-    Named(name) => verification.InvariantMoment.MutParameterAtReturn(copy name)
-    Temporary => verification.InvariantMoment.WhenBorrowEnds
-  }
-}
-
 fn verify_spec_expr_with_result(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
   model: lowering.ProgramModel, body_spec: BodySpec, return_value: Option[encoding.TypedTerm], expression: core.Expression,
@@ -428,8 +423,8 @@ fn verify_spec_expr_with_result(
   append_checked_commands(target: mut path, commands: scratch_path.commands)
 }
 
-fn definition_owner(model: lowering.ProgramModel, source: identity.DefinitionId) -> identity.DefinitionId {
-  match model.core_definitions.find(source) {
+fn definition_owner(core_definitions: core.Program, source: identity.DefinitionId) -> identity.DefinitionId {
+  match core_definitions.find(source) {
     Some(Operation(owner, ..)) => owner
     Some(ImplementationMethod(owner, ..)) => owner
     _ => source
@@ -437,14 +432,11 @@ fn definition_owner(model: lowering.ProgramModel, source: identity.DefinitionId)
 }
 
 internal fn inherited_valuation(
-  valuation: store_module.Valuation,
-  inherited_parameters: List[quantification.Input],
-  body_parameters: List[core.LocalId],
+  valuation: store_module.Valuation, contract: callees.AppliedContract, body_parameters: List[core.LocalId],
 ) -> store_module.Valuation {
-  let offset = contracts_module.contract_parameter_alignment_offset(inherited_parameters, body_parameters.length())
   var inherited = store_module.Valuation.empty()
-  for index, parameter in inherited_parameters.enumerate() {
-    if body_parameters.get(index + offset) is Some(local) && valuation.read_local(local) is Some(bound) {
+  for index, local in body_parameters.enumerate() {
+    if contract.parameter_at(index) is Some(parameter) && valuation.read_local(local) is Some(bound) {
       mut inherited.bind_local(parameter.binding.id, value_type: bound.value_type, term: bound.term)
     }
   }
@@ -460,8 +452,8 @@ fn check_postconditions(
   uses Panic, RunForever
 {
   let source = body_spec.scope.source
-  let promiser = if inherited_site is Some(_) || source != body_spec.recursion.home {
-    Some(definition_owner(model, source))
+  let promiser = if inherited_site is Some(_) || source != body_spec.scope.home {
+    Some(definition_owner(model.core_definitions, source))
   } else { None }
   for postcondition in postconditions {
     let todo_origins = contracts_module.list_expression_todo_origins(postcondition)
@@ -514,7 +506,7 @@ internal fn check_return_obligations(
     if bound_opt is Some(bound) {
       places_module.check_valid(
         mut symbols, mut path, model, scope: body_spec.scope, allowed: allowed,
-        origin: return_origin, value_type: bound.value_type, term: bound.term, moment: return_mut_param_moment(model, body_spec.scope, mut_param),
+        origin: return_origin, value_type: bound.value_type, term: bound.term, moment: verification.InvariantMoment.AtReturn(verification.Variable(definition: body_spec.scope.source, local: mut_param)),
       )
     }
   }
@@ -565,11 +557,11 @@ internal fn check_return_obligations(
       let inherited_return: Option[store_module.Valuation] = match inherited {
         None => None
         Some(parent) => {
-          var current = inherited_valuation(post_valuation, parent.contract.parameters, parent.locals)
+          var current = inherited_valuation(post_valuation, parent.contract, parent.locals)
           mut current.set_result(copy return_value)
-          let env = spec.SpecEnv(scope: parent.scope, entry: parent.entry, current)
+          let env = spec.SpecEnv(scope: parent.contract.scope, entry: parent.entry, current)
           costs_module.check_cost_clauses(
-            mut symbols, mut path, model, allowed, env, costs: store_module.cost_clauses(parent.contract.contract.costs),
+            mut symbols, mut path, model, allowed, env, costs: store_module.cost_clauses(parent.contract.declared.contract.costs),
             kind: costs_module.CostCheckKind.ReturnCost, entry_ledger, potential_before: entry_potential, potential_after,
           )
           Some(own current)
@@ -587,22 +579,21 @@ internal fn check_return_obligations(
           call_location: verification.locate(body_spec.scope.source, return_origin),
         )
       }
-      if inherited is Some(parent) && !parent.contract.contract.postconditions.is_empty() && inherited_return is Some(current) {
+      if inherited is Some(parent) && !parent.contract.declared.contract.postconditions.is_empty() && inherited_return is Some(current) {
         var callbacks: Map[core.LocalId, contracts_module.BoundCallback] = Map.with_capacity(body_spec.tables.callbacks.length())
-        let offset = contracts_module.contract_parameter_alignment_offset(parent.contract.parameters, parent.locals.length())
-        for index, parameter in parent.contract.parameters.enumerate() {
-          if parent.locals.get(index + offset) is Some(local) && body_spec.tables.callbacks.get(local) is Some(callback) {
-            mut callbacks.insert(copy parameter.binding.id, value: copy callback)
+        for index, local in parent.locals.enumerate() {
+          if parent.contract.parameter_at(index) is Some(parameter) && body_spec.tables.callbacks.get(local) is Some(callback) {
+            mut callbacks.insert(parameter.binding.id, value: copy callback)
           }
         }
         let tables = (copy body_spec.tables) with (callbacks: own callbacks)
         let inherited_spec = BodySpec.create(
-          scope: parent.scope, entry: parent.entry, returns: no_return,
-          recursion: body_spec.recursion, tables,
+          scope: parent.contract.scope, entry: parent.entry, returns: no_return,
+          entry_sizes: body_spec.entry_sizes, tables,
         )
         check_postconditions(
           mut symbols, mut path, model, allowed, inherited_spec, spec_env(inherited_spec, current),
-          parent.contract.contract.postconditions, return_value, inherited_site: Some(verification.locate(body_spec.scope.source, return_origin)),
+          parent.contract.declared.contract.postconditions, return_value, inherited_site: Some(verification.locate(body_spec.scope.source, return_origin)),
         )
       }
     }
@@ -622,7 +613,7 @@ internal fn check_return_obligations(
         if !argument.bindings.is_empty() {
           let binding = argument.bindings[0]
           let moment = if binding.path.is_empty() {
-            return_mut_param_moment(model, body_spec.scope, binding.local)
+            verification.InvariantMoment.AtReturn(verification.Variable(definition: body_spec.scope.source, local: binding.local))
           } else {
             verification.InvariantMoment.WhenBorrowEnds
           }
@@ -636,20 +627,20 @@ internal fn check_return_obligations(
       let inputs = arguments.map(fn(argument) { copy argument.input })
       let actual = contracts_module.CallTransition(inputs, outputs, returned: copy return_value)
       if promise is Some(bound) {
-        let contract = bound.post
+        let contract = bound.post()
         let cb_post_env = contract.at_return(actual).env()
         for post in contract.expressions {
           let todo_origins = contracts_module.list_expression_todo_origins(post)
           if !todo_origins.is_empty() {
             for origin in todo_origins {
-              mut path.record_hole(prover.Hole(definition_id: contract.scope.source, origin))
+              mut path.record_hole(prover.Hole(definition_id: contract.frame.scope.source, origin))
             }
             continue
           }
           let goal = spec.denote_spec_expr(mut symbols, model, env: cb_post_env, expression: post).emit(
             mut symbols, mut path,
           )
-          let clause = verification.quote(contract.scope.source, post.origin)
+          let clause = verification.quote(contract.frame.scope.source, post.origin)
           mut path.assert_check(
             allowed,
             check: ir.Check(
@@ -678,17 +669,17 @@ internal fn check_return_obligations(
           call: None, amortized: true,
         )
       } else { logic.zero_term() }
-      if promise is Some(bound) && !bound.costs.expressions.is_empty() {
-        let env = bound.costs.at_return(actual)
+      if promise is Some(bound) && !bound.costs().expressions.is_empty() {
+        let env = bound.costs().at_return(actual)
         costs_module.check_cost_clauses(
-          mut symbols, mut path, model, allowed, env.env(), store_module.cost_clauses(bound.costs.expressions),
+          mut symbols, mut path, model, allowed, env.env(), store_module.cost_clauses(bound.costs().expressions),
           kind: costs_module.CostCheckKind.CallbackCost(location: verification.locate(body_spec.scope.source, return_origin)),
           entry_ledger: store_module.CostLedger.empty(),
           potential_before: logic.zero_term(), potential_after: change,
         )
       }
       let promised_costs: view List[core.Cost] = match promise {
-        Some(bound) => bound.costs.expressions
+        Some(bound) => bound.costs().expressions
         None => quantification.no_costs
       }
       costs_module.check_function_type_costs(
@@ -734,7 +725,7 @@ internal fn open_bindings(
     match matched {
       Active(opened) => mut lexical.bindings.append_items(opened)
       Pattern(pattern, target, origin) => {
-        pattern.note_valid(mut symbols, mut path, model, scope, premise: logic.true_term())
+        pattern.note_valid(mut symbols, mut path, model.core_definitions, scope, premise: logic.true_term())
         pattern.open(mut symbols, mut path, mut lexical, model, scope, target, origin, tracked)
       }
     }
@@ -870,7 +861,7 @@ fn charge_sibling_spend(
 
 internal fn check_concurrent_tasks_allowed(
   path: mut path_module.Path,
-  model: lowering.ProgramModel,
+  core_definitions: core.Program,
   scope: analysis.TypeScope,
   allowed: analysis.AllowedCapabilities,
   origin: core.Origin,
@@ -889,7 +880,7 @@ internal fn check_concurrent_tasks_allowed(
       obligation: verification.Obligation.UsesWhereRuledOut(
         capability_value: copy tasks_cap,
         call: verification.Call(at: location, callee: None),
-        condition: verify_calls.find_caller_unless_quotes(model, scope, capability: tasks_cap),
+        condition: verify_calls.find_caller_unless_quotes(core_definitions, scope, capability: tasks_cap),
       ),
       goal: logic.false_term(),
       kind: ir.CheckKind.Unreachable,
@@ -917,7 +908,7 @@ fn verify_fork(
 )
   uses Panic, RunForever
 {
-  check_concurrent_tasks_allowed(mut path, model, scope: body_spec.scope, allowed: allowed, origin: origin)
+  check_concurrent_tasks_allowed(mut path, model.core_definitions, scope: body_spec.scope, allowed: allowed, origin: origin)
   let pre_snapshot = match path.view_store() {
     Some(store) => Some(copy store)
     None => None
@@ -1081,7 +1072,7 @@ fn verify_choose_statement(
   }
   let bound_type = types.substitute_erased(body_spec.scope.substitution, quantification.bound_type(binder))
   let (witness, witness_term) = mut path.arrive_variable(mut symbols, label: "choose", value_type: bound_type)
-  places_module.assume_valid(mut symbols, mut path, model, scope: body_spec.scope, value_type: bound_type, term: witness_term)
+  places_module.assume_valid(mut symbols, mut path, model.core_definitions, scope: body_spec.scope, value_type: bound_type, term: witness_term)
   let Some(current_valuation) = path.copy_valuation() else { return }
   var builder = formula_module.FormulaBuilder.create()
   let opened = spec.open_binder(mut symbols, mut builder, model, env: spec_env(body_spec, current: current_valuation), binder, witness.symbol)
@@ -1168,20 +1159,12 @@ fn verify_evaluated_assert(
   let eval_term = mut symbols.arena.symbol_term(eval_symbol)
   let clause = verification.quote(body_spec.scope.source, eval_origin)
   let eval_location = verification.locate(body_spec.scope.source, eval_origin)
-  let eval_obligation = match condition_expr.kind {
-    Call(call) => match analysis.resolve_call(model.core_definitions, body_spec.scope, call) {
-      Some(resolved) => {
-        if model.core_definitions.read_path(resolved.contracts.callee) is Member(name: "is_valid_template", ..) {
-          verification.Obligation.DesugaredAssertionMayFail(
-            call: verification.Call(at: eval_location, callee: Some(resolved.contracts.callee)),
-          )
-        } else {
-          verification.Obligation.AssertionMayFail(clause)
-        }
-      }
-      None => verification.Obligation.AssertionMayFail(clause)
-    }
-    _ => verification.Obligation.AssertionMayFail(clause)
+  let eval_obligation = if condition_expr.kind is Call((callee: Direct(target, ..), ..))
+    && model.core_definitions.read_path(target) is Member(name: "is_valid_template", ..)
+  {
+    verification.Obligation.DesugaredAssertionMayFail(call: verification.Call(at: eval_location, callee: Some(target)))
+  } else {
+    verification.Obligation.AssertionMayFail(clause)
   }
   match model.runs.get(evaluation) {
     Some(Evaluated(BooleanValue(false))) => {
@@ -1275,7 +1258,7 @@ fn verify_let_statement(
     mut path.assume_condition(symbols.arena, condition)
   }
   mut path.bind_all(bound_locals)
-  bound.note_valid(mut symbols, mut path, model, body_spec.scope, premise: logic.true_term())
+  bound.note_valid(mut symbols, mut path, model.core_definitions, body_spec.scope, premise: logic.true_term())
   bound.open(mut symbols, mut path, mut lexical, model, body_spec.scope, target, pattern.origin, tracked_amortized_locals(body_spec, active_loop))
 }
 
@@ -1328,7 +1311,7 @@ fn verify_statement(
       verify_calls.verify_index_assignment(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, assignment)
     CompoundAssign(target, operator, value) => {
       let Some(held) = hold_place(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, target.place) else { return }
-      let Some(accessed) = access_held(mut symbols, mut path, model, allowed, body_spec, held.place) else { return }
+      let Some(accessed) = access_held(mut symbols, mut path, model.core_definitions, allowed, body_spec, held.place) else { return }
       let Some(rhs) = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: value) else { return }
       if !path.is_live() { return }
       let result_type = copy accessed.value.value_type
@@ -1347,7 +1330,7 @@ fn verify_statement(
         let wrapper_type = copy refinement_chain[index]
         term = terms.eval_construct(mut symbols.arena, wrapper_type, None, [(types.FieldIndex(index: 0), term)])
         places_module.check_valid(mut symbols, mut path, model, body_spec.scope, allowed, statement.origin, wrapper_type, term, verification.InvariantMoment.BuiltHere)
-        places_module.assume_valid(mut symbols, mut path, model, body_spec.scope, wrapper_type, term)
+        places_module.assume_valid(mut symbols, mut path, model.core_definitions, body_spec.scope, wrapper_type, term)
       }
       let updated = encoding.TypedTerm(value_type: own result_type, term)
       let destination = match held.write {
@@ -1362,7 +1345,7 @@ fn verify_statement(
     Assign(target, value) => {
       let Some(held) = hold_place(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, target.place) else { return }
       let Some(rhs) = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: value) else { return }
-      let Some(accessed) = access_held(mut symbols, mut path, model, allowed, body_spec, held.place) else { return }
+      let Some(accessed) = access_held(mut symbols, mut path, model.core_definitions, allowed, body_spec, held.place) else { return }
       commit_assignment(mut symbols, mut path, lexical, model, allowed, body_spec, active_loop, accessed.evaluated, rhs, target.origin)
     }
     While(condition, clauses, body) => verify_loops.verify_while_loop(
@@ -1531,7 +1514,7 @@ internal fn verify_condition(
       let _ = builder.finish(logic.true_term()).emit(mut symbols, mut path)
       let matched_cond = path.simplify_pattern_condition(symbols.arena, matched_cond)
       mut path.bind_all(bound_locals)
-      bindings.note_valid(mut symbols, mut path, model, body_spec.scope, premise: matched_cond)
+      bindings.note_valid(mut symbols, mut path, model.core_definitions, body_spec.scope, premise: matched_cond)
       mut borrows.push(MatchedBindings.Pattern(pattern: own bindings, target: own target, origin: pattern.origin))
       Some(matched_cond)
     }
@@ -1651,18 +1634,14 @@ fn check_escaping_callback_expr(
     body_spec.tables.callbacks,
     operand: expr,
     evaluated_term: Some(evaluated.term),
-  ) is Some((cb_local, supplied_cb)) && !supplied_cb.pre.expressions.is_empty() {
-    let cb_name = match places_module.describe_open_var(model, body_spec.scope, cb_local) {
-      Named(name) => copy name
-      _ => copy "callback"
-    }
+  ) is Some((cb_local, supplied_cb)) && !supplied_cb.pre().expressions.is_empty() {
     contracts_module.check_callback_contract_implication(
       mut symbols, mut path, model, allowed: allowed,
       expected: verify_calls.make_empty_callback_for_type(body_spec.scope, expr_type: evaluated.value_type),
       expected_return_type: ft.result,
       supplied: contracts_module.SuppliedCallbackContract.CallbackParam(
-        callback: own supplied_cb,
-        name: own cb_name,
+        callback: supplied_cb,
+        variable: verification.Variable(definition: body_spec.scope.source, local: cb_local),
         function_type: Some(copy ft),
       ),
       use_kind: verification.FunctionUse.UsedAsValue(type_value: copy evaluated.value_type),
@@ -1715,7 +1694,7 @@ fn verify_construct_expr(
     }
   }
   places_module.check_valid(mut symbols, mut path, model, scope: body_spec.scope, allowed: allowed, origin: origin, value_type: result_type, term: constructed, moment: verification.InvariantMoment.BuiltHere)
-  places_module.assume_valid(mut symbols, mut path, model, scope: body_spec.scope, value_type: result_type, term: constructed)
+  places_module.assume_valid(mut symbols, mut path, model.core_definitions, scope: body_spec.scope, value_type: result_type, term: constructed)
   let constructed_potential = costs_module.eval_potential(
     mut symbols, mut path, model, scope: body_spec.scope, value_type: result_type, term: constructed,
   )
@@ -1727,7 +1706,7 @@ fn verify_construct_expr(
       let component = terms.select_projected_field(
         mut symbols.arena, encoding.TypedTerm(value_type: copy result_type, term: constructed), variant, field.index, value_type,
       )
-      let credit = costs_module.transferred_potential(mut symbols.arena, model, constructed_potential, component)
+      let credit = costs_module.transferred_potential(mut symbols.arena, model.core_definitions, constructed_potential, component)
       transferred = logic.add(mut symbols.arena, transferred, credit)
     }
     costs_module.charge_potential_delta(mut symbols, mut path, model, scope: body_spec.scope, before: transferred, after: constructed_potential, force_charge: false)
@@ -1786,7 +1765,7 @@ fn verify_sequence_literal_expr(
   for fact in spec.make_collection_facts(mut symbols, result_type, array_term, elem_terms) {
     mut path.assume(fact)
   }
-  places_module.assume_valid(mut symbols, mut path, model, scope: body_spec.scope, value_type: result_type, term: array_term)
+  places_module.assume_valid(mut symbols, mut path, model.core_definitions, scope: body_spec.scope, value_type: result_type, term: array_term)
   Some(encoding.TypedTerm(value_type: own result_type, term: array_term))
 }
 
@@ -1812,7 +1791,7 @@ fn verify_finite_map_literal_expr(
   for fact in spec.make_finite_literal_facts(mut symbols, result_type, map_term, literal: spec.FiniteLiteral.Entries(entries: own entry_terms)) {
     mut path.assume(fact)
   }
-  places_module.assume_valid(mut symbols, mut path, model, scope: body_spec.scope, value_type: result_type, term: map_term)
+  places_module.assume_valid(mut symbols, mut path, model.core_definitions, scope: body_spec.scope, value_type: result_type, term: map_term)
   Some(map_term)
 }
 
@@ -2207,7 +2186,7 @@ fn verify_quantifier_checks(
   let symbols_before_quant = symbols.arena.symbol_count()
   let bound_type = types.substitute_erased(body_spec.scope.substitution, quantification.bound_type(binder))
   let bound_term = mut scratch_path.arrive(mut symbols, label: "quant", value_type: bound_type)
-  places_module.assume_valid(mut symbols, mut scratch_path, model, scope: body_spec.scope, value_type: bound_type, term: bound_term)
+  places_module.assume_valid(mut symbols, mut scratch_path, model.core_definitions, scope: body_spec.scope, value_type: bound_type, term: bound_term)
   var range_count: Option[logic.Term] = None
   var range_guard = logic.true_term()
   if domain is Some(checked_domain) {
@@ -2218,7 +2197,7 @@ fn verify_quantifier_checks(
     OverType(binding: (id: local, ..), ..) | OverSubterms(binding: (id: local, ..), ..) => mut scratch_path.bind_local(local, value_type: bound_type, term: bound_term)
     OverRange(pattern, ..) => {
       let condition = match_binder_pattern(
-        mut symbols, mut scratch_path, model, scratch_spec, pattern,
+        mut symbols, mut scratch_path, model, scratch_spec.scope, scratch_spec.entry, pattern,
         encoding.TypedTerm(value_type: types.substitute_erased(body_spec.scope.substitution, pattern.type), term: bound_term),
       )
       range_guard = logic.conjoin_condition(mut symbols.arena, range_guard, condition)
@@ -2236,7 +2215,7 @@ fn verify_quantifier_checks(
         }
         if element is Some(accessed) && own element_valuation is Some(valuation) {
           mut scratch_path.set_valuation(own valuation)
-          let element_condition = match_binder_pattern(mut symbols, mut scratch_path, model, scratch_spec, pattern, accessed.value)
+          let element_condition = match_binder_pattern(mut symbols, mut scratch_path, model, scratch_spec.scope, scratch_spec.entry, pattern, accessed.value)
           range_guard = logic.conjoin_condition(mut symbols.arena, range_guard, element_condition)
         }
       }
@@ -2274,14 +2253,14 @@ fn verify_binder_domain(
 }
 
 fn match_binder_pattern(
-  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel, body_spec: BodySpec,
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel, scope: analysis.TypeScope, entry: store_module.Valuation,
   pattern: core.Pattern, scrutinee: encoding.TypedTerm,
 ) -> logic.Term
   uses Panic, RunForever
 {
   let Some(valuation) = path.view_valuation() else { return logic.false_term() }
   var builder = formula_module.FormulaBuilder.create()
-  let (condition, bound_locals, _) = spec.match_pattern(mut symbols, mut builder, model, env: spec_env(body_spec, current: valuation), scrutinee, pattern)
+  let (condition, bound_locals, _) = spec.match_pattern(mut symbols, mut builder, model, env: spec.SpecEnv(scope, entry, current: valuation), scrutinee, pattern)
   let _ = builder.finish(logic.true_term()).emit(mut symbols, mut path)
   mut path.bind_all(bound_locals)
   condition
@@ -2380,7 +2359,7 @@ fn verify_borrow_mut(
   let accessed = verify_place(mut symbols, mut path, mut lexical, model, allowed, body_spec, place, active_loop)?
   places_module.check_valid(mut symbols, mut path, model, scope: body_spec.scope, allowed: allowed, origin: origin, value_type: accessed.value.value_type, term: accessed.value.term, moment: verification.InvariantMoment.PartBorrowed)
   let final_term = places_module.arrive_valid(
-    mut symbols, mut path, model, scope: body_spec.scope, label: "mut.final", value_type: accessed.value.value_type,
+    mut symbols, mut path, model.core_definitions, scope: body_spec.scope, label: "mut.final", value_type: accessed.value.value_type,
   )
   let covered = costs_module.tracked_root(
     mut symbols, mut path, model, body_spec.scope, lexical, tracked_amortized_locals(body_spec, active_loop), accessed.evaluated,
@@ -2413,7 +2392,7 @@ fn hold_root(
     Local(local, type: value_type, ..) =>
       Some(terms.PlaceRoot.Local(local, value_type: types.substitute_erased(body_spec.scope.substitution, value_type)))
     Static(value: static_value, type: value_type, ..) => Some(terms.PlaceRoot.Value(
-      places_module.read_static(mut symbols, mut path, model, body_spec.scope, static_value, value_type),
+      places_module.read_static(mut symbols, mut path, model.core_definitions, body_spec.scope, static_value, value_type),
     ))
     Temporary(expression) => {
       let value = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expression)?
@@ -2432,7 +2411,7 @@ fn call_index_method(
 ) -> Option[places_module.HeldPlace]
   uses Panic, RunForever
 {
-  let accessed = access_held(mut symbols, mut path, model, allowed, body_spec, receiver)?
+  let accessed = access_held(mut symbols, mut path, model.core_definitions, allowed, body_spec, receiver)?
   let element = verify_calls.verify_index_method(
     mut symbols, mut path, lexical, model, allowed, body_spec, active_loop, method,
     receiver: own accessed, own key, borrows_receiver, element_type, origin,
@@ -2507,12 +2486,12 @@ fn hold_place(
 
 fn access_held(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities, body_spec: BodySpec, held: places_module.HeldPlace,
+  core_definitions: core.Program, allowed: analysis.AllowedCapabilities, body_spec: BodySpec, held: places_module.HeldPlace,
 ) -> Option[places_module.AccessedPlace]
   uses Panic, RunForever
 {
   places_module.access_place(
-    mut symbols, mut path, model, body_spec.scope, allowed, body_spec.tables.disjoint_pairs, body_spec.entry, held, body_spec.in_old,
+    mut symbols, mut path, core_definitions, body_spec.scope, allowed, body_spec.tables.disjoint_pairs, body_spec.entry, held, body_spec.in_old,
   )
 }
 
@@ -2535,7 +2514,7 @@ fn borrow_written_place(
       }
     }
   }
-  access_held(mut symbols, mut path, model, allowed, body_spec, held)
+  access_held(mut symbols, mut path, model.core_definitions, allowed, body_spec, held)
 }
 
 internal fn verify_place(
@@ -2546,7 +2525,7 @@ internal fn verify_place(
   uses Panic, RunForever
 {
   let held = hold_place(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, place)?
-  access_held(mut symbols, mut path, model, allowed, body_spec, held.place)
+  access_held(mut symbols, mut path, model.core_definitions, allowed, body_spec, held.place)
 }
 
 internal fn evaluate_operand(
@@ -2566,32 +2545,29 @@ internal fn evaluate_operand(
 }
 
 internal fn evaluate_function_value(
-  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel, body_spec: BodySpec,
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel, scope: analysis.TypeScope,
   function: identity.DefinitionId, instantiation: List[types.Argument], result_type: types.Type,
-) -> (logic.Term, analysis.CallContracts)
+) -> (logic.Term, callees.ResolvedCallee)
   uses Panic, RunForever
+  views model
 {
   let fn_term = spec.denote_function_value(
-    mut symbols, model, scope: body_spec.scope, function: function, instantiation: instantiation, result_type: result_type,
+    mut symbols, model.core_definitions, scope: scope, function: function, instantiation: instantiation, result_type: result_type,
   )
-  let substituted_inst = quantification.erase_arguments(body_spec.scope.substitution, instantiation)
-  let contracts = analysis.function_contracts(model.core_definitions, function, own substituted_inst)
-  for source, substitution in contracts.clauses() {
-    let Some(contract) = quantification.lookup(model.core_definitions, source) else { continue }
-    if contract.contract.conditions.is_empty() { continue }
-    let scope = analysis.make_clause_scope(body_spec.scope, source, substitution)
-    let guards = contracts_module.CallbackClauses(
-      scope: copy scope, base: store_module.Valuation.empty(),
-      parameters: contracts_module.specs_from_parameters(scope, contract.parameters), expressions: contract.contract.conditions,
+  let substituted_inst = quantification.erase_arguments(scope.substitution, instantiation)
+  let callee = callees.resolve_function(model.core_definitions, scope, function, own substituted_inst)
+  let value = encoding.TypedTerm(value_type: copy result_type, term: fn_term)
+  for contract in callee.contracts() {
+    let frame = contracts_module.CallbackFrame(
+      scope: copy contract.scope, base: store_module.Valuation.empty(),
+      parameters: contracts_module.specs_from_parameters(contract.scope, contract.declared.parameters),
     )
-    contracts_module.assume_callback_guards(mut symbols, mut path, model, encoding.TypedTerm(value_type: copy result_type, term: fn_term), guards)
+    let guards = contracts_module.CallbackClauses(frame, expressions: contract.declared.contract.conditions)
+    contracts_module.assume_callback_guards(mut symbols, mut path, model, value, guards)
   }
-  costs_module.assume_named_function_costs(
-    mut symbols, mut path, model, scope: body_spec.scope,
-    contracts, fn_type: result_type, fn_term: fn_term,
-  )
+  costs_module.assume_named_function_costs(mut symbols, mut path, callee, fn_type: result_type, fn_term: fn_term)
   costs_module.assume_function_type_costs(mut symbols, mut path, value_type: result_type, fn_term: fn_term)
-  (fn_term, own contracts)
+  (fn_term, own callee)
 }
 
 internal fn evaluate_lambda(
@@ -2615,7 +2591,7 @@ internal fn evaluate_lambda(
 
 fn convert_integer_value(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  allowed: analysis.AllowedCapabilities, body_spec: BodySpec, origin: core.Origin,
+  allowed: analysis.AllowedCapabilities, scope: analysis.TypeScope, origin: core.Origin,
   conversion: core.IntegerConversion, val_typed: encoding.TypedTerm, result_type: own types.Type,
 ) -> Option[encoding.TypedTerm]
   uses Panic
@@ -2623,8 +2599,8 @@ fn convert_integer_value(
   if conversion is FromInteger && encoding.find_float_format(result_type) is None {
     let in_range = encoding.make_in_range(mut symbols.arena, result_type, term: val_typed.term)
     emit_scalar_check(
-      mut path, body_spec.scope, allowed, origin: origin,
-      obligation: verification.Obligation.Panic(check: verification.PanicCheck.OutOfRange(at: verification.quote(body_spec.scope.source, origin), type_value: copy result_type)),
+      mut path, scope, allowed, origin: origin,
+      obligation: verification.Obligation.Panic(check: verification.PanicCheck.OutOfRange(at: verification.quote(scope.source, origin), type_value: copy result_type)),
       goal: in_range,
     )
   }
@@ -2634,7 +2610,7 @@ fn convert_integer_value(
 
 fn convert_value(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
-  model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities, body_spec: BodySpec, origin: core.Origin,
+  model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities, scope: analysis.TypeScope, origin: core.Origin,
   conversion: core.Conversion, val_typed: encoding.TypedTerm, result_type: own types.Type,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
@@ -2644,13 +2620,13 @@ fn convert_value(
     return Some(encoding.TypedTerm(value_type: own result_type, term))
   }
   if conversion is Widen && types.erase_views(val_typed.value_type) is Parameter(_) {
-    let term = places_module.arrive_valid(mut symbols, mut path, model, body_spec.scope, label: "base", value_type: result_type)
+    let term = places_module.arrive_valid(mut symbols, mut path, model.core_definitions, scope, label: "base", value_type: result_type)
     return Some(encoding.TypedTerm(value_type: own result_type, term))
   }
   if conversion is Refine && type_properties.refinement_base(fn(id) { type_properties.program_type_shape(model.core_definitions, id) }, result_type) is Some(_) {
     let term = terms.eval_construct(mut symbols.arena, result_type, None, [(types.FieldIndex(index: 0), val_typed.term)])
-    places_module.check_valid(mut symbols, mut path, model, body_spec.scope, allowed, origin, result_type, term, verification.InvariantMoment.BuiltHere)
-    places_module.assume_valid(mut symbols, mut path, model, body_spec.scope, result_type, term)
+    places_module.check_valid(mut symbols, mut path, model, scope, allowed, origin, result_type, term, verification.InvariantMoment.BuiltHere)
+    places_module.assume_valid(mut symbols, mut path, model.core_definitions, scope, result_type, term)
     return Some(encoding.TypedTerm(value_type: own result_type, term))
   }
   let source = types.erase_views(val_typed.value_type)
@@ -2659,10 +2635,10 @@ fn convert_value(
     None => false
   }
   if conversion is Refine {
-    let goal = invariants_module.variant_membership(mut symbols.arena, model, body_spec.scope, source, result_type, val_typed.term)
+    let goal = invariants_module.variant_membership(mut symbols.arena, model.core_definitions, scope, source, result_type, val_typed.term)
     emit_scalar_check(
-      mut path, body_spec.scope, allowed, origin,
-      verification.Obligation.VariantNotProven(at: verification.quote(body_spec.scope.source, origin), type_value: copy result_type),
+      mut path, scope, allowed, origin,
+      verification.Obligation.VariantNotProven(at: verification.quote(scope.source, origin), type_value: copy result_type),
       goal,
     )
     if is_valid { mut path.note_valid(types.erase_views(result_type), val_typed.term) }
@@ -2706,15 +2682,15 @@ internal fn verify_expr(
         body_spec.scope.bounds,
         type_value: types.substitute(body_spec.scope.substitution, operand.type),
       )
-      if costs_module.is_constant_copy_operand(model, scope: body_spec.scope, operand: operand) {
+      if costs_module.is_constant_copy_operand(model.core_definitions, scope: body_spec.scope, operand: operand) {
         costs_module.charge_atomic_operation(mut symbols, mut path)
       } else {
-        costs_module.charge_copy(mut symbols, mut path, model, scope: body_spec.scope, value_type: declared_copy_type, value: copied.term)
+        costs_module.charge_copy(mut symbols, mut path, model.core_definitions, scope: body_spec.scope, value_type: declared_copy_type, value: copied.term)
       }
       Some(own copied)
     }
     FunctionValue(target: function, substitution: instantiation) => {
-      let (fn_term, contracts) = evaluate_function_value(mut symbols, mut path, model, body_spec, function, instantiation, result_type)
+      let (fn_term, callee) = evaluate_function_value(mut symbols, mut path, model, body_spec.scope, function, instantiation, result_type)
       let expected_callback = verify_calls.make_empty_callback_for_type(body_spec.scope, expr_type: result_type)
       let fn_ret_type = match types.erase_views(result_type) {
         Function(ft) => copy ft.result
@@ -2724,9 +2700,8 @@ internal fn verify_expr(
         mut symbols, mut path, model, allowed: allowed,
         expected: expected_callback, expected_return_type: fn_ret_type,
         supplied: contracts_module.SuppliedCallbackContract.NamedFunction(
-          contracts,
-          caller_scope: copy body_spec.scope,
-          recursion: copy body_spec.recursion,
+          callee,
+          entry_sizes: copy body_spec.entry_sizes,
           origin: expr.origin,
         ),
         use_kind: verification.FunctionUse.UsedAsValue(type_value: copy result_type),
@@ -2753,7 +2728,7 @@ internal fn verify_expr(
         && closure.value_type is Function(signature)
         && signature.effects.uses.members.any(fn(item) { item.condition is UnlessValues })
       {
-        contracts_module.assume_callback_guards(mut symbols, mut path, model, closure, bound.guards)
+        contracts_module.assume_callback_guards(mut symbols, mut path, model, closure, bound.guards())
       }
       Some(own closure)
     }
@@ -2771,11 +2746,11 @@ internal fn verify_expr(
       let first = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, left)?
       let second = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, right)?
       let operation = if expr.kind is Hash(..) { language.StructuralOperation.Hash } else { language.StructuralOperation.Ordered }
-      verify_calls.verify_structural(mut symbols, mut path, model, allowed, body_spec, expr.origin, operation, subject, [own first, own second], result_type)
+      verify_calls.verify_structural(mut symbols, mut path, model, allowed, body_spec.scope, expr.origin, operation, subject, [own first, own second], result_type)
     }
     Encode(subject, value) => {
       let argument = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, value)?
-      verify_calls.verify_structural(mut symbols, mut path, model, allowed, body_spec, expr.origin, language.StructuralOperation.Encode, subject, [own argument], result_type)
+      verify_calls.verify_structural(mut symbols, mut path, model, allowed, body_spec.scope, expr.origin, language.StructuralOperation.Encode, subject, [own argument], result_type)
     }
     Compare(operator, subject, left, right) => {
       let first = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, left)?
@@ -2784,9 +2759,7 @@ internal fn verify_expr(
       if operations.comparison(resolved, operator) is Some(operation) {
         verify_calls.check_structural(mut symbols, mut path, model, allowed, body_spec.scope, expr.origin, operation, [copy first, copy second])
       }
-      var builder = formula_module.FormulaBuilder.create()
-      let term = comparison_module.predicate(mut symbols, mut builder, model, body_spec.scope, operator, resolved, first, second)?
-      let compared = builder.finish(term).emit(mut symbols, mut path)
+      let compared = comparison_module.predicate(mut symbols, model, body_spec.scope, operator, resolved, first, second)?
       Some(encoding.TypedTerm(value_type: own result_type, term: compared))
     }
     Not(value) => {
@@ -2800,7 +2773,7 @@ internal fn verify_expr(
     }
     Convert(conversion, value) => {
       let val_typed = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: value)?
-      convert_value(mut symbols, mut path, model, allowed, body_spec, expr.origin, conversion, val_typed, own result_type)
+      convert_value(mut symbols, mut path, model, allowed, body_spec.scope, expr.origin, conversion, val_typed, own result_type)
     }
     CheckedConstruct(target, initializer: ForFields(iteration, value)) => {
       let body = call_edges.Code.Value(value)
@@ -2815,7 +2788,7 @@ internal fn verify_expr(
           costs_module.charge_resource(mut symbols, mut path, store_module.Charge.Metric(metric), amount: None)
         }
       }
-      let term = places_module.arrive_valid(mut symbols, mut path, model, body_spec.scope, label: "members", value_type: result_type)
+      let term = places_module.arrive_valid(mut symbols, mut path, model.core_definitions, body_spec.scope, label: "members", value_type: result_type)
       Some(encoding.TypedTerm(value_type: own result_type, term))
     }
     VariantMatches(value, ..) => {
@@ -2830,7 +2803,7 @@ internal fn verify_expr(
           costs_module.charge_resource(mut symbols, mut path, store_module.Charge.Metric(metric), amount: None)
         }
       }
-      let term = places_module.arrive_valid(mut symbols, mut path, model, body_spec.scope, label: "construction", value_type: result_type)
+      let term = places_module.arrive_valid(mut symbols, mut path, model.core_definitions, body_spec.scope, label: "construction", value_type: result_type)
       Some(encoding.TypedTerm(value_type: own result_type, term))
     }
     CheckedConstruct(initializer: Fields(fields, ..), ..) => {
@@ -2845,7 +2818,7 @@ internal fn verify_expr(
           costs_module.charge_resource(mut symbols, mut path, store_module.Charge.Metric(metric), amount: None)
         }
       }
-      let term = places_module.arrive_valid(mut symbols, mut path, model, body_spec.scope, label: "construction", value_type: result_type)
+      let term = places_module.arrive_valid(mut symbols, mut path, model.core_definitions, body_spec.scope, label: "construction", value_type: result_type)
       Some(encoding.TypedTerm(value_type: own result_type, term))
     }
     Construct(variant, fields, ..) => {
@@ -2861,7 +2834,7 @@ internal fn verify_expr(
         mut elem_terms.push(elem_typed.term)
       }
       let tup = terms.eval_tuple(mut symbols.arena, tuple_type: result_type, elements: elem_terms)
-      places_module.assume_valid(mut symbols, mut path, model, scope: body_spec.scope, value_type: result_type, term: tup)
+      places_module.assume_valid(mut symbols, mut path, model.core_definitions, scope: body_spec.scope, value_type: result_type, term: tup)
       Some(encoding.TypedTerm(value_type: own result_type, term: tup))
     }
     SequenceLiteral(elements) =>
@@ -2885,7 +2858,7 @@ internal fn verify_expr(
         }
       }
       places_module.check_valid(mut symbols, mut path, model, scope: body_spec.scope, allowed: allowed, origin: expr.origin, value_type: result_type, term: updated, moment: verification.InvariantMoment.BuiltHere)
-      places_module.assume_valid(mut symbols, mut path, model, scope: body_spec.scope, value_type: result_type, term: updated)
+      places_module.assume_valid(mut symbols, mut path, model.core_definitions, scope: body_spec.scope, value_type: result_type, term: updated)
       Some(encoding.TypedTerm(value_type: own result_type, term: updated))
     }
     If(condition, then_branch, otherwise: else_branch) => verify_if_expr(
@@ -2967,7 +2940,7 @@ internal fn verify_expr(
       }
       IntegerConvert(conversion, value) => {
         let val_typed = verify_expr(mut symbols, mut path, mut lexical, model, allowed, body_spec, active_loop, expr: value)?
-        convert_integer_value(mut symbols, mut path, allowed, body_spec, expr.origin, conversion, val_typed, own result_type)
+        convert_integer_value(mut symbols, mut path, allowed, body_spec.scope, expr.origin, conversion, val_typed, own result_type)
       }
       Final(_) | Identical(..) | Apply(..) => {
         verify_spec_operands(mut symbols, mut path, model, allowed, body_spec, term)

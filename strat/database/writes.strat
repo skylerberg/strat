@@ -6,10 +6,6 @@ use database.tables
 use kv
 use support.profile
 
-fn depend_on(kind: graph.Kind, targets: List[identity.DefinitionId]) -> List[graph.Dependency] {
-  targets.map(fn(target) { graph.Dependency(kind, target) })
-}
-
 internal fn write_core(writes: List[database.CoreWrite]) -> Result[Unit, kv.Error]
   uses kv.Read, kv.Write, RunForever
 {
@@ -31,11 +27,14 @@ internal fn write_core(writes: List[database.CoreWrite]) -> Result[Unit, kv.Erro
     invalidation.invalidate_users(changed, invalidation.find_declaration_users(changed, removed: false)?)?
   }
   for entry in written {
-    var added = depend_on(graph.Kind.BodyReference, entry.references.map(fn(id) { id }))
-    mut added.append(depend_on(graph.Kind.ContractReference, entry.contract_inputs.map(fn(id) { id })))
-    mut added.append(depend_on(graph.Kind.Interface, entry.signature_inputs.map(fn(id) { id })))
-    if entry.container is Some(owner) { mut added.push(graph.Dependency(kind: graph.Kind.Membership, target: owner)) }
-    graph.replace_dependencies(entry.definition_id.stable_key(), roles: graph.core_inputs, added)?
+    graph.replace_dependencies(entry.definition_id.stable_key(), replaced: graph.core_inputs, added: [
+      (graph.Kind.Signature, entry.signature.map(fn(id) { id })), (graph.Kind.Body, entry.body.map(fn(id) { id })),
+    ])?
+    if entry.capability is Some(capability) {
+      graph.replace_dependencies(
+        capability.stable_key(), replaced: graph.Kinds.of([]), added: [(graph.Kind.Member, [entry.definition_id])],
+      )?
+    }
   }
   Ok(Unit)
 }
@@ -63,7 +62,7 @@ fn record_failures(failures: List[identity.DefinitionId]) -> Result[Unit, kv.Err
     tables.write_row(tables.analysis, key, analysis)?
     if tables.read_declaration(id.stable_key())? is Some(declaration) {
       var row = copy declaration
-      row.status.failed_ownership = true
+      invalidation.mark_stale(mut row.status)
       tables.write_declaration(row)?
     }
   }
@@ -102,11 +101,8 @@ fn store_analysis(writes: List[database.AnalysisWrite]) -> Result[AnalysisChange
     if entry.run_sites_hash is Some(hash) {
       if !has_same_run_sites { mut changes.run_sites.insert(key) }
       row.run_sites_hash = Some(copy hash)
-      row.status.may_change_run_sites = false
     }
-    row.status.failed_ownership = false
     row.status.analysis = if row.status.invalid { tables.AnalysisState.Stale } else { tables.AnalysisState.Current }
-    row.status.needs_proof = !kv.contains(tables.proofs, key: encoded)?
     tables.write_declaration(row)?
   }
   Ok(own changes)
@@ -115,7 +111,7 @@ fn store_analysis(writes: List[database.AnalysisWrite]) -> Result[AnalysisChange
 fn invalidate_evaluations(changed: Set[identity.StableKey], written: Set[identity.StableKey]) -> Result[Unit, kv.Error]
   uses kv.Read, kv.Write, RunForever
 {
-  for key in graph.reaching(changed, [graph.Kind.Evaluation])? {
+  for key in graph.reaching(changed, graph.Kinds.of([graph.Kind.Evaluation]))? {
     if written.contains(key) { continue }
     if tables.read_declaration(key)? is Some(stored) {
       var row = copy stored
@@ -133,16 +129,15 @@ fn invalidate_consumers(changes: AnalysisChanges, written: Set[identity.StableKe
   if changed.is_empty() { return Ok(Unit) }
   invalidate_evaluations(changes.body, written)?
   invalidation.clear_test_results(changes.body, filter: invalidation.TestFilter.All)?
-  let body_callers = graph.reaching(changes.body, [graph.Kind.Reference])?
-  let cost_callers = graph.reaching(changes.cost, [graph.Kind.Reference])?
-  var discarded = graph.dependents_of(changes.body, [graph.Kind.Body])?
-  for key in graph.dependents_of(body_callers, [graph.Kind.ReferenceClosure])? { mut discarded.insert(key) }
-  var unproved = graph.dependents_of(changes.contract, [graph.Kind.Contract])?
-  for key in graph.dependents_of(changed, [graph.Kind.Body])? { mut unproved.insert(key) }
-  for key in graph.dependents_of(cost_callers, [graph.Kind.Cost])? { mut unproved.insert(key) }
+  let body_callers = graph.reaching(changes.body, graph.Kinds.of([graph.Kind.Reference]))?
+  let cost_callers = graph.reaching(changes.cost, graph.Kinds.of([graph.Kind.Reference]))?
+  var discarded = graph.dependents_of(changes.body, graph.Kinds.of([graph.Kind.ProofBody]))?
+  for key in graph.dependents_of(body_callers, graph.Kinds.of([graph.Kind.ProofEvaluation]))? { mut discarded.insert(key) }
+  var unproved = graph.dependents_of(changes.contract, graph.Kinds.of([graph.Kind.ProofContract, graph.Kind.ProofBody]))?
+  for key in graph.dependents_of(cost_callers, graph.Kinds.of([graph.Kind.ProofCost]))? { mut unproved.insert(key) }
   invalidation.invalidate_proofs(unproved.union(discarded))?
   invalidation.discard_code(changes.body.union(discarded))?
-  for key in changed { graph.replace_dependencies(key, roles: [graph.Kind.Reference], added: [])? }
+  for key in changed { graph.replace_dependencies(key, replaced: graph.Kinds.of([graph.Kind.Reference]), added: [])? }
   Ok(Unit)
 }
 
@@ -150,9 +145,9 @@ fn invalidate_runners(changed: Set[identity.StableKey]) -> Result[Unit, kv.Error
   uses kv.Read, kv.Write, RunForever
 {
   if changed.is_empty() { return Ok(Unit) }
-  let runners = graph.reaching(changed, [graph.Kind.NonAbortingRun])?
-  invalidation.invalidate_proofs(graph.dependents_of(runners, [graph.Kind.NonAbortingClosure])?)?
-  for key in changed { graph.replace_dependencies(key, roles: [graph.Kind.NonAbortingRun], added: [])? }
+  let runners = graph.reaching(changed, graph.Kinds.of([graph.Kind.NonAbortingCall]))?
+  invalidation.invalidate_proofs(graph.dependents_of(runners, graph.Kinds.of([graph.Kind.ProofNonAbortion]))?)?
+  for key in changed { graph.replace_dependencies(key, replaced: graph.Kinds.of([graph.Kind.NonAbortingCall]), added: [])? }
   Ok(Unit)
 }
 
@@ -168,7 +163,9 @@ internal fn write_analysis(
   for entry in writes {
     let key = entry.definition_id.stable_key()
     if tables.read_declaration(key)? is Some(_) {
-      graph.replace_dependencies(key, roles: [graph.Kind.Evaluation], added: depend_on(graph.Kind.Evaluation, entry.evaluated_calls))?
+      graph.replace_dependencies(
+        key, replaced: graph.Kinds.of([graph.Kind.Evaluation]), added: [(graph.Kind.Evaluation, copy entry.evaluated_calls)],
+      )?
     }
   }
   invalidate_runners(changes.run_sites)?
@@ -187,47 +184,35 @@ internal fn write_proofs(
   for entry in calls {
     let key = entry.definition_id.stable_key()
     if tables.read_declaration(key)? is None { continue }
-    var added = depend_on(graph.Kind.Reference, entry.references)
-    mut added.append(depend_on(graph.Kind.NonAbortingRun, entry.non_aborting_calls))
-    graph.replace_dependencies(key, roles: [], added)?
+    graph.replace_dependencies(key, replaced: graph.Kinds.of([]), added: [
+      (graph.Kind.Reference, copy entry.references), (graph.Kind.NonAbortingCall, copy entry.non_aborting_calls),
+    ])?
   }
   for entry in writes {
     let key = entry.definition_id.stable_key()
-    let Some(stored) = tables.read_declaration(key)? else { continue }
+    if tables.read_declaration(key)? is None { continue }
     kv.Write.put(tables.proofs, key: tables.definition_key(key), value: entry.proof_bytes)?
-    if stored.status.needs_proof && stored.status.analysis is Current {
-      var row = copy stored
-      row.status.needs_proof = false
-      tables.write_declaration(row)?
-    }
-    var added = depend_on(graph.Kind.Contract, entry.contracts)
-    mut added.append(depend_on(graph.Kind.Body, entry.bodies))
-    mut added.append(depend_on(graph.Kind.Cost, entry.cost_roots))
-    mut added.append(depend_on(graph.Kind.ReferenceClosure, entry.evaluation_roots))
-    mut added.append(depend_on(graph.Kind.NonAbortingClosure, entry.non_aborting_roots))
-    graph.replace_dependencies(key, roles: graph.proof_inputs, added)?
+    graph.replace_dependencies(key, replaced: graph.proof_inputs, added: [
+      (graph.Kind.ProofContract, copy entry.contracts),
+      (graph.Kind.ProofBody, copy entry.bodies),
+      (graph.Kind.ProofCost, copy entry.cost_roots),
+      (graph.Kind.ProofEvaluation, copy entry.evaluation_roots),
+      (graph.Kind.ProofNonAbortion, copy entry.non_aborting_roots),
+    ])?
   }
   Ok(Unit)
 }
 
-internal fn write_artifacts(writes: List[database.ProfileArtifactWrite]) -> Result[Unit, kv.Error]
+internal fn write_c_fragments(writes: List[database.CFragmentWrite]) -> Result[Unit, kv.Error]
   uses kv.Read, kv.Write
 {
   for entry in writes {
     let key = entry.definition_id.stable_key()
     if tables.read_declaration(key)? is None { continue }
-    var artifact = tables.read_artifact(key, entry.profile)?
-    if artifact.lowered != Some(copy entry.lowered) {
-      tables.delete_prefix(tables.items, prefix: tables.artifact_key(key, entry.profile))?
-      artifact.lowered = Some(copy entry.lowered)
-      tables.write_row(tables.artifacts, key: tables.artifact_key(key, entry.profile), artifact)?
-    }
-    for item in entry.items {
-      tables.write_row(
-        tables.items, key: tables.item_key(key, entry.profile, item.item_hash),
-        row: tables.ItemRow(metadata: copy item.metadata, payload: copy item.payload),
-      )?
-    }
+    tables.write_row(
+      tables.c_fragments, key: tables.c_fragment_key(key, entry.linker_symbol_hash),
+      row: tables.CFragmentRow(metadata: copy entry.metadata, fragment: copy entry.fragment),
+    )?
   }
   Ok(Unit)
 }
