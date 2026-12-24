@@ -714,6 +714,25 @@ internal fn Body.map_memory(
   mut self.null_if_failed(mapping)
 }
 
+internal fn Body.release_pages(mut self, start: ssa.ValueId, bytes: ssa.ValueId) {
+  let page = mut self.load_static(word, routines.StaticObject.PageBytes)
+  let position = mut self.to_word(start)
+  let first = mut self.round_up(position, power_of_two: page)
+  let end = mut self.add(position, bytes)
+  let page_offsets = mut self.subtract(page, mut self.word(1))
+  let excess = mut self.binary(meaning.IntegerBinary.And, left: end, right: page_offsets)
+  let last = mut self.subtract(end, excess)
+  let ranges = mut self.branch(mut self.is_less(first, last))
+  mut self.enter(ranges.yes)
+  let pages = mut self.to_pointer(first)
+  let advice = mut self.system_constant(system_library.Constant.ReleasePages)
+  mut self.run_libc(system_library.RuntimeCall.Madvise(start: pages, size: mut self.subtract(last, first), advice))
+  let released = self.leave([])
+  mut self.enter(ranges.no)
+  let without_whole_page = self.leave([])
+  mut self.join([released, without_whole_page])
+}
+
 internal fn Body.null_if_failed(mut self, mapping: ssa.ValueId) -> ssa.ValueId {
   let failure = mut self.constant(pointer, bits: UInt64.maximum)
   let is_failed = mut self.writer.compute(
@@ -1121,6 +1140,45 @@ fn Body.locate_registers(mut self, context: ssa.ValueId) -> ssa.ValueId {
   }
 }
 
+type GuardChange = Install | Remove
+
+fn Body.change_protection(mut self, start: ssa.ValueId, bytes: ssa.ValueId, change: GuardChange) -> ssa.ValueId {
+  let protection = mut self.combine_constants(match change {
+    Install => [system_library.Constant.ProtectNone]
+    Remove => [system_library.Constant.ProtectRead, system_library.Constant.ProtectWrite]
+  })
+  mut self.call_libc(system_library.RuntimeCall.Mprotect(start, size: bytes, protection))
+}
+
+fn Body.change_marker(mut self, start: ssa.ValueId, bytes: ssa.ValueId, change: GuardChange) -> ssa.ValueId {
+  let advice = mut self.system_constant(match change {
+    Install => system_library.Constant.InstallGuard
+    Remove => system_library.Constant.RemoveGuard
+  })
+  mut self.call_libc(system_library.RuntimeCall.Madvise(start, size: bytes, advice))
+}
+
+fn Body.change_guard(mut self, start: ssa.ValueId, bytes: ssa.ValueId, change: GuardChange) -> ssa.ValueId {
+  if self.system.os is Macos { return mut self.change_protection(start, bytes, change) }
+  let has_markers = mut self.load_static(word, routines.StaticObject.HasGuardMarkers)
+  let guards = mut self.branch(mut self.is_zero(scalar.Width.Bits64, has_markers))
+  mut self.enter(guards.yes)
+  let protected = mut self.change_protection(start, bytes, change)
+  let with_protection = self.leave([protected])
+  mut self.enter(guards.no)
+  let marked = mut self.change_marker(start, bytes, change)
+  let with_marker = self.leave([marked])
+  mut self.join_value([with_protection, with_marker], int)
+}
+
+fn Body.detect_guard_markers(mut self) {
+  let start = mut self.null()
+  let status = mut self.change_marker(start, bytes: mut self.word(0), GuardChange.Install)
+  let is_supported = mut self.is_zero(scalar.Width.Bits32, status)
+  let flag = mut self.select(word, condition: is_supported, yes: mut self.word(1), no: mut self.word(0))
+  mut self.store_static(routines.StaticObject.HasGuardMarkers, value: flag)
+}
+
 type PendingFrame(is_pending: ssa.ValueId, return_address: ssa.ValueId)
 
 fn Body.find_pending_frame(mut self, registers: ssa.ValueId) -> PendingFrame {
@@ -1149,9 +1207,8 @@ fn Body.find_pending_frame(mut self, registers: ssa.ValueId) -> PendingFrame {
 }
 
 fn Body.find_interrupted_frame(mut self, context: ssa.ValueId, guard: StackGuard) -> ssa.ValueId {
-  let protection = mut self.combine_constants([system_library.Constant.ProtectRead, system_library.Constant.ProtectWrite])
   let guard_page = mut self.to_pointer(guard.start)
-  mut self.run_libc(system_library.RuntimeCall.Mprotect(start: guard_page, size: guard.bytes, protection))
+  let _ = mut self.change_guard(guard_page, guard.bytes, GuardChange.Remove)
   let registers = mut self.locate_registers(context)
   let entered = mut self.load_field(word, registers, self.offset_of(system_library.Field.InterruptedFrame))
   let pending = mut self.find_pending_frame(registers)
@@ -1770,7 +1827,7 @@ fn lower_fault_handler(body: mut Body) {
   let fault_pointer = mut body.load_field(pointer, information, body.offset_of(system_library.Field.SignalAddress))
   let fault_address = mut body.to_word(fault_pointer)
   let low = mut body.to_word(stack)
-  let guard = mut body.load_static(word, routines.StaticObject.StackGuard)
+  let guard = mut body.load_static(word, routines.StaticObject.PageBytes)
   let guard_start = mut body.binary(meaning.IntegerBinary.Subtract, left: low, right: guard)
   let distance = mut body.binary(meaning.IntegerBinary.Subtract, left: fault_address, right: guard_start)
   let is_overflow = mut body.is_less(distance, guard)
@@ -1841,7 +1898,8 @@ fn lower_stack_measurement(body: mut Body) {
   let current_offset = body.offset_of(system_library.Field.LimitCurrent)
   let page_size_name = mut body.system_constant(system_library.Constant.PageSizeName)
   let page = mut body.call_libc(system_library.RuntimeCall.Sysconf(name: page_size_name))
-  mut body.store_static(routines.StaticObject.StackGuard, value: page)
+  mut body.store_static(routines.StaticObject.PageBytes, value: page)
+  if body.system.os is Linux { mut body.detect_guard_markers() }
   let limit = mut body.slot(body.size_of(system_library.Record.ResourceLimit))
   let default_bytes = mut body.word(default_stack_bytes)
   mut body.store_field(limit, current_offset, value: default_bytes)
@@ -1894,21 +1952,27 @@ fn lower_stack_acquisition(body: mut Body) {
 
   mut body.enter(caches.yes)
   mut body.unlock_static(routines.StaticObject.StackLock)
-  let guard = mut body.load_static(word, routines.StaticObject.StackGuard)
+  let guard = mut body.load_static(word, routines.StaticObject.PageBytes)
   let bytes = mut body.load_static(word, routines.StaticObject.StackBytes)
   let mapped_bytes = mut body.binary(meaning.IntegerBinary.Add, left: guard, right: bytes)
   let mapping = mut body.map_memory(
     hint: mut body.null(),
     bytes: mapped_bytes,
-    [system_library.Constant.MapPrivate, system_library.Constant.MapAnonymous, system_library.Constant.MapNoReserve],
+    [
+      system_library.Constant.MapPrivate, system_library.Constant.MapAnonymous, system_library.Constant.MapNoReserve,
+      system_library.Constant.MapStack,
+    ],
   )
-  mut body.require_memory(mapping)
-  let no_access = mut body.system_constant(system_library.Constant.ProtectNone)
-  let status = mut body.call_libc(system_library.RuntimeCall.Mprotect(start: mapping, size: guard, protection: no_access))
+  let is_missing = mut body.is_null(mapping)
+  let mappings = mut body.branch(is_missing)
+  mut body.enter(mappings.yes)
+  mut body.panic(out_of_stacks)
+  mut body.enter(mappings.no)
+  let status = mut body.change_guard(mapping, guard, GuardChange.Install)
   let is_protected = mut body.is_zero(scalar.Width.Bits32, status)
   let protections = mut body.branch(is_protected)
   mut body.enter(protections.no)
-  mut body.panic(out_of_memory)
+  mut body.panic(out_of_stacks)
   mut body.enter(protections.yes)
   let stack = mut body.element(mapping, index: guard, stride: 1)
   mut body.return_values([stack])
@@ -1916,6 +1980,8 @@ fn lower_stack_acquisition(body: mut Body) {
 
 fn lower_stack_release(body: mut Body) {
   let stack = mut body.parameter()
+  let stack_bytes = mut body.load_static(word, routines.StaticObject.StackBytes)
+  mut body.release_pages(start: stack, bytes: mut body.subtract(stack_bytes, mut body.word(retained_stack_bytes)))
   mut body.lock_static(routines.StaticObject.StackLock)
   let cached = mut body.load_static(word, routines.StaticObject.StackCacheLength)
   let capacity = mut body.word(stack_cache_capacity)
@@ -1932,7 +1998,7 @@ fn lower_stack_release(body: mut Body) {
   mut body.return_values([])
   mut body.enter(caches.no)
   mut body.unlock_static(routines.StaticObject.StackLock)
-  let guard = mut body.load_static(word, routines.StaticObject.StackGuard)
+  let guard = mut body.load_static(word, routines.StaticObject.PageBytes)
   let bytes = mut body.load_static(word, routines.StaticObject.StackBytes)
   let zero = mut body.word(0)
   let distance = mut body.binary(meaning.IntegerBinary.Subtract, left: zero, right: guard)
@@ -1947,6 +2013,8 @@ let failure_text_capacity: UInt64 = 65536
 let trace_capacity: UInt64 = 16384
 
 let stack_cache_capacity: UInt64 = 64
+
+let retained_stack_bytes: UInt64 = 65536
 
 fn encode_words(words: List[UInt64]) -> List[UInt8] {
   var bytes: List[UInt8] = []
@@ -1981,7 +2049,8 @@ fn render_static_bytes(static_object: routines.StaticObject, system: platform.Sy
     | FailureTextLock
     | StackCacheLength
     | StackBytes
-    | StackGuard
+    | PageBytes
+    | HasGuardMarkers
     | Testing
     | HasHooks => encode_words([0])
   }
@@ -2016,6 +2085,8 @@ let line_end: String = "\n"
 
 internal let out_of_memory: String = "out of memory"
 
+let out_of_stacks: String = "out of memory: the system refuses another stack; it limits the memory maps or the address space of a process"
+
 internal let wrong_free: String = "compiler bug: a block is freed with another size than it was allocated with"
 
 let stack_overflow: String = "stack overflow"
@@ -2032,6 +2103,7 @@ public fn list_runtime_texts() -> List[String] {
     copy echo_separator,
     copy line_end,
     copy out_of_memory,
+    copy out_of_stacks,
     copy wrong_free,
     copy stack_overflow,
     copy compiler_bug,
