@@ -6416,9 +6416,18 @@ public type SpecializationTarget(bindings: List[ParameterBinding], function: sig
 
 type SlotAddressOffset(slot: ssa.SlotId, offset: UInt64)
 
+type SlotCopyEdge(target: ssa.SlotId, source: ssa.SlotId)
+
 type SlotFact[Fact] =
   | Unique(value: Fact)
   | Unknown
+
+fn constant_bits(values: List[Value], value: ssa.ValueId) -> Option[UInt64] {
+  match values.get(value.index) {
+    Some(Computed(Constant(bits, ..))) => Some(bits)
+    _ => None
+  }
+}
 
 fn extract_slot_offset(values: List[Value], address: ssa.ValueId) -> Option[SlotAddressOffset]
   decreases address.index
@@ -6433,9 +6442,7 @@ fn extract_slot_offset(values: List[Value], address: ssa.ValueId) -> Option[Slot
         return None
       }
       let base_location = extract_slot_offset(values, base)?
-      let Some(Computed(Constant(bits, ..))) = values.get(index.index) else {
-        return None
-      }
+      let bits = constant_bits(values, index)?
       let scaled = integers.wrapping_multiply(bits, stride)
       let total = integers.wrapping_add(
         integers.wrapping_add(base_location.offset, scaled),
@@ -6455,13 +6462,63 @@ fn record_slot_fact[Fact: Storable + Equal](
   states: mut Map[ssa.SlotId, SlotFact[Fact]],
   slot: ssa.SlotId,
   value: own Option[Fact],
-) {
+) -> Bool {
   match own value {
-    None => mut states.insert(slot, SlotFact.Unknown)
+    None => match states.get(slot) {
+      Some(Unknown) => false
+      _ => {
+        mut states.insert(slot, SlotFact.Unknown)
+        true
+      }
+    }
     Some(candidate) => match states.get(slot) {
-      None => mut states.insert(slot, SlotFact.Unique(own candidate))
-      Some(Unique(existing)) if existing == candidate => {}
-      Some(_) => mut states.insert(slot, SlotFact.Unknown)
+      None => {
+        mut states.insert(slot, SlotFact.Unique(own candidate))
+        true
+      }
+      Some(Unique(existing)) if existing == candidate => false
+      Some(Unknown) => false
+      Some(_) => {
+        mut states.insert(slot, SlotFact.Unknown)
+        true
+      }
+    }
+  }
+}
+
+fn propagate_slot_copies[Fact: Storable + Copyable + Equal](
+  states: mut Map[ssa.SlotId, SlotFact[Fact]],
+  copies: List[SlotCopyEdge],
+)
+  uses RunForever
+{
+  if copies.is_empty() {
+    return
+  }
+  var changed = true
+  while changed {
+    changed = false
+    for edge in copies {
+      let source_fact = match states.get(edge.source) {
+        Some(Unique(candidate)) => Some(copy candidate)
+        Some(Unknown) => None
+        None => continue
+      }
+      if record_slot_fact(mut states, edge.target, own source_fact) {
+        changed = true
+      }
+    }
+  }
+  changed = true
+  while changed {
+    changed = false
+    for edge in copies {
+      if states.get(edge.target) is Some(Unique(_))
+        && !(states.get(edge.source) is Some(Unique(_)))
+      {
+        mark_slot_unknown(mut states, edge.target)
+        changed = true
+      }
     }
   }
 }
@@ -6498,6 +6555,7 @@ fn propagate_slot_facts[Fact: Storable + Copyable + Equal](
   while changed {
     changed = false
     var states: Map[ssa.SlotId, SlotFact[Fact]] = [:]
+    var copies: List[SlotCopyEdge] = []
     for block in blocks {
       for step in block.steps {
         match step {
@@ -6505,14 +6563,34 @@ fn propagate_slot_facts[Fact: Storable + Copyable + Equal](
             if extract_slot_offset(values, value) is Some(escaped) {
               mark_slot_unknown(mut states, escaped.slot)
             }
-            if extract_slot_offset(values, target.address) is Some(location) && location.offset == 0 {
-              let value_fact = if value.index < resolved.length() { copy resolved[value.index] } else { None }
-              record_slot_fact(mut states, location.slot, own value_fact)
+            if extract_slot_offset(values, target.address) is Some(location) {
+              if location.offset == 0 {
+                let value_fact = if value.index < resolved.length() { copy resolved[value.index] } else { None }
+                let _ = record_slot_fact(mut states, location.slot, own value_fact)
+              } else if location.offset < 8 {
+                mark_slot_unknown(mut states, location.slot)
+              }
             }
           }
-          Copy(target, ..) => {
-            if extract_slot_offset(values, target.address) is Some(location) {
-              mark_slot_unknown(mut states, location.slot)
+          Copy(target, source, bytes) => {
+            if extract_slot_offset(values, target.address) is Some(target_location) {
+              let copy_bytes = constant_bits(values, bytes)
+              if target_location.offset == 0 {
+                if copy_bytes == Some(0) {
+                } else if copy_bytes is Some(count)
+                  && count >= 8
+                  && extract_slot_offset(values, source.address) is Some(source_location)
+                  && source_location.offset == 0
+                {
+                  if source_location.slot != target_location.slot {
+                    mut copies.push(SlotCopyEdge(target: target_location.slot, source: source_location.slot))
+                  }
+                } else {
+                  mark_slot_unknown(mut states, target_location.slot)
+                }
+              } else if target_location.offset < 8 && copy_bytes != Some(0) {
+                mark_slot_unknown(mut states, target_location.slot)
+              }
             }
           }
           AccessAtomically(target, ..) => {
@@ -6531,6 +6609,7 @@ fn propagate_slot_facts[Fact: Storable + Copyable + Equal](
         }
       }
     }
+    propagate_slot_copies(mut states, copies)
     for block in blocks {
       for step in block.steps {
         if step is Load(output, source)
