@@ -1,0 +1,250 @@
+use backend.arm64
+use backend.data
+use backend.emission
+use backend.image
+use backend.image_file
+use backend.linker
+use backend.object
+use backend.optimization
+use backend.routines
+use backend.runtime
+use backend.ssa
+use backend.stack_slots
+use backend.symbol
+use backend.x86_64
+use standard.files
+use support.platform
+use support.x86_64_level
+
+public type BuildError =
+  | FailedLink(error: linker.LinkError)
+  | FailedRender(error: image.RenderError)
+  | FailedWrite(error: image_file.ImageFileError)
+
+public fn link_executable(
+  executable: files.Path,
+  target: Target,
+  goal: Goal,
+  fragments: own List[object.Fragment],
+) -> Result[Unit, BuildError]
+  uses Environment, FileWrite, Handles
+{
+  let format = target.format()
+  let space = image.describe_addresses(format)
+  let (update, regions, ..) = match linker.arrange(space, own fragments, goal.entry()) {
+    Ok(linked) => own linked
+    Err(error) => return Err(BuildError.FailedLink(own error))
+  }
+  let rendered = match image.render(format, image.Contents(own regions, own update)) {
+    Ok(result) => own result
+    Err(error) => return Err(BuildError.FailedRender(own error))
+  }
+  match image_file.write_executable(executable, rendered.bytes) {
+    Ok(_) => Ok(Unit)
+    Err(error) => Err(BuildError.FailedWrite(own error))
+  }
+}
+
+public type Goal = Program | TestRunner
+
+public fn Goal.entry(self) -> symbol.Symbol {
+  routines.routine_symbol(self.start())
+}
+
+fn Goal.start(self) -> routines.Routine
+  cost time O(1)
+  cost allocations == 0
+{
+  match self {
+    Program => routines.Routine.StartProgram
+    TestRunner => routines.Routine.StartTestRunner
+  }
+}
+
+fn Goal.includes(self, routine: routines.Routine) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  match self {
+    Program => !routines.is_for_tests(routine)
+    TestRunner => !(routine is StartProgram)
+  }
+}
+
+public type RuntimeRoutine(symbol: symbol.Symbol, name: String, lowered: runtime.LoweredRoutine)
+
+public type Runtime(routines: List[RuntimeRoutine], fragments: List[object.Fragment])
+
+public fn lower_runtime(target: Target, goal: Goal) -> Runtime
+  uses Panic
+{
+  var lowered: List[RuntimeRoutine] = []
+  for routine in routines.list_routines() {
+    if !goal.includes(routine) { continue }
+    let name = "runtime.${routines.routine_name(routine)}"
+    match runtime.lower_routine(routine, target.system(), counts_blocks: goal is TestRunner) {
+      Ok(written) => mut lowered.push(RuntimeRoutine(symbol: routines.routine_symbol(routine), own name, lowered: own written))
+      Err(_) => Panic.crash("the body of ${name} is incomplete")
+    }
+  }
+  var fragments: List[object.Fragment] = []
+  for routine in [
+    symbol.MachineRoutine.SwitchStack,
+    symbol.MachineRoutine.StartStack,
+    symbol.MachineRoutine.RequireFeatures,
+    symbol.MachineRoutine.ReadFramePointer,
+  ] {
+    mut fragments.push(target.generate_machine_routine(routine))
+  }
+  for static_object in routines.list_static_objects() {
+    mut fragments.push(runtime.render_static_object(static_object, target.system()))
+  }
+  for text in runtime.list_runtime_texts() { mut fragments.push(data.render_text(text)) }
+  Runtime(routines: own lowered, own fragments)
+}
+
+public type Target =
+  | LinuxX8664(level: x86_64_level.Level)
+  | LinuxArm64
+  | MacosArm64
+
+public fn Target.from_system(system: platform.System, x86_64_level: x86_64_level.Level) -> Option[Target]
+  cost time O(1)
+  cost allocations == 0
+{
+  match system.os, system.architecture {
+    Linux, X8664 => Some(Target.LinuxX8664(level: x86_64_level))
+    Linux, Arm64 => Some(Target.LinuxArm64)
+    Macos, Arm64 => Some(Target.MacosArm64)
+    Macos, X8664 => None
+  }
+}
+
+public fn Target.system(self) -> platform.System
+  cost time O(1)
+  cost allocations == 0
+{
+  match self {
+    LinuxX8664(_) => platform.System(os: platform.Os.Linux, architecture: platform.Architecture.X8664)
+    LinuxArm64 => platform.System(os: platform.Os.Linux, architecture: platform.Architecture.Arm64)
+    MacosArm64 => platform.System(os: platform.Os.Macos, architecture: platform.Architecture.Arm64)
+  }
+}
+
+fn x86_64_level_of(level: x86_64_level.Level) -> x86_64.Level
+  cost time O(1)
+  cost allocations == 0
+{
+  match level {
+    V1 => x86_64.Level.V1
+    V2 => x86_64.Level.V2
+    V3 => x86_64.Level.V3
+    V4 => x86_64.Level.V4
+  }
+}
+
+fn Target.format(self) -> image.Format
+  cost time O(1)
+  cost allocations == 0
+{
+  match self {
+    MacosArm64 => image.Format.MachO
+    LinuxArm64 => image.Format.Elf(image.ElfMachine.Arm64)
+    LinuxX8664(_) => image.Format.Elf(image.ElfMachine.X8664)
+  }
+}
+
+public fn optimize_body(name: String, body: own emission.Body, is_release: Bool) -> ssa.Function
+  uses Panic
+{
+  let checked = match ssa.check(emission.build_memory_ssa(own body)) {
+    Ok(function) => own function
+    Err(violation) => Panic.crash("compiler bug: the code of ${name} is invalid: ${violation.print()}")
+  }
+  optimization.optimize(own checked, optimization.list_passes(is_release))
+}
+
+public type Generated(fragment: object.Fragment, clobbers: UInt64)
+
+public fn Target.generate_optimized_with_clobbers(
+  self,
+  name: String,
+  optimized: own ssa.Function,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> Generated
+  uses Panic
+{
+  let placement = stack_slots.place_slots(optimized.draft())
+  if placement is Some(placed) {
+    if stack_slots.verify_placement(optimized.draft(), placed) is Err(issue) {
+      Panic.crash("compiler bug: invalid stack slot placement in ${name}: ${issue.describe()}")
+    }
+  }
+  let lowered = ssa.lower(own optimized)
+  match self {
+    MacosArm64 => {
+      let generated = arm64.generate_with_clobbers(
+        lowered,
+        placement,
+        name,
+        arm64.System.Macos,
+        arm64.Features(has_large_system_extensions: true, has_dot_product: true),
+        callee_clobbers,
+      )
+      Generated(fragment: own generated.fragment, clobbers: generated.clobbers)
+    }
+    LinuxArm64 => {
+      let generated = arm64.generate_with_clobbers(
+        lowered,
+        placement,
+        name,
+        arm64.System.Linux,
+        arm64.Features(has_large_system_extensions: false, has_dot_product: false),
+        callee_clobbers,
+      )
+      Generated(fragment: own generated.fragment, clobbers: generated.clobbers)
+    }
+    LinuxX8664(level) => {
+      let generated = x86_64.generate_with_clobbers(
+        lowered,
+        placement,
+        name,
+        x86_64.System.Linux,
+        x86_64_level_of(level),
+        callee_clobbers,
+      )
+      Generated(fragment: own generated.fragment, clobbers: generated.clobbers)
+    }
+  }
+}
+
+public fn Target.generate_optimized(self, name: String, optimized: own ssa.Function) -> object.Fragment
+  uses Panic
+{
+  self.generate_optimized_with_clobbers(name, own optimized, callee_clobbers: [:]).fragment
+}
+
+public fn Target.generate(self, name: String, function: own ssa.Function, is_release: Bool) -> object.Fragment
+  uses Panic
+{
+  let optimized = optimization.optimize(own function, optimization.list_passes(is_release))
+  self.generate_optimized(name, own optimized)
+}
+
+fn Target.generate_machine_routine(self, routine: symbol.MachineRoutine) -> object.Fragment
+  uses Panic
+{
+  match self {
+    MacosArm64 => arm64.generate_machine_routine(
+      routine,
+      arm64.System.Macos,
+      arm64.Features(has_large_system_extensions: true, has_dot_product: true),
+    )
+    LinuxArm64 => arm64.generate_machine_routine(
+      routine,
+      arm64.System.Linux,
+      arm64.Features(has_large_system_extensions: false, has_dot_product: false),
+    )
+    LinuxX8664(level) => x86_64.generate_machine_routine(routine, x86_64.System.Linux, x86_64_level_of(level))
+  }
+}

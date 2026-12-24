@@ -3,6 +3,7 @@ use core.constant_value
 use core.identity
 use core.types
 use diagnostics.type_display
+use evaluator.vectors
 use mir.mir
 use operations
 use specialization
@@ -241,6 +242,89 @@ fn eval_mutating_buffer_intrinsic(
     }
   }
   Ok(PathUpdateResult(updated: RuntimeValue.Storage(elements: own elements, capacity: capacity), output: own result))
+}
+
+fn read_lanes(value: RuntimeValue) -> view List[RuntimeValue]
+  uses Panic
+{
+  let Array(elements) = value else { Panic.crash("Evaluator: expected a vector") }
+  elements
+}
+
+fn find_vector_range(length: UInt64, offset: UInt64, lane_count: UInt64) -> Result[UInt64, Stop] {
+  match integers.checked_add(offset, lane_count) {
+    Some(end) if end <= length => Ok(end)
+    _ => Err(Stop.Panicked(message: "index out of bounds"))
+  }
+}
+
+fn store_vector(
+  storage: own RuntimeValue, lane_count: UInt64, arguments: List[RuntimeValue],
+) -> Result[PathUpdateResult[RuntimeValue], Stop]
+  uses Panic
+{
+  let Storage(elements: held, capacity) = own storage else { Panic.crash("Evaluator: a vector is stored outside of a storage") }
+  var elements = own held
+  let offset = extract_uint64(arguments[0])
+  let _ = find_vector_range(elements.length(), offset, lane_count)?
+  for index, lane in read_lanes(arguments[1]).enumerate() { elements[offset + index] = copy lane }
+  Ok(PathUpdateResult(updated: RuntimeValue.Storage(own elements, capacity), output: RuntimeValue.Unit))
+}
+
+fn eval_float_lane(operation: intrinsic.VectorOperation, left: RuntimeValue, right: RuntimeValue) -> RuntimeValue
+  uses Panic
+{
+  let Float64(bits: left_bits) = left else { Panic.crash("Evaluator: expected a float lane") }
+  let Float64(bits: right_bits) = right else { Panic.crash("Evaluator: expected a float lane") }
+  let first = Float64.from_bits(left_bits)
+  let second = Float64.from_bits(right_bits)
+  let bits = match operation {
+    Add => (first + second).to_bits()
+    Subtract => (first - second).to_bits()
+    CompareEqual => if first == second { UInt64.maximum } else { 0 }
+    _ => Panic.crash("Evaluator: a vector of floats has no such operation")
+  }
+  RuntimeValue.Float64(bits)
+}
+
+fn eval_vector_intrinsic(
+  kind: intrinsic.VectorKind, operation: intrinsic.VectorOperation, arguments: List[view RuntimeValue],
+) -> Result[RuntimeValue, Stop]
+  uses Panic
+{
+  if operation is Splat {
+    return Ok(RuntimeValue.Array(elements: List.filled(copy arguments[0], count: kind.lane_count())))
+  }
+  if operation is Load {
+    let elements, _ = require_storage(arguments[0])
+    let offset = extract_uint64(arguments[1])
+    let end = find_vector_range(elements.length(), offset, kind.lane_count())?
+    return Ok(RuntimeValue.Array(elements: copy elements[offset..end]))
+  }
+  let lanes = read_lanes(arguments[0])
+  if kind is Float64x2 {
+    let others = read_lanes(arguments[1])
+    var combined: List[RuntimeValue] = List.with_capacity(lanes.length())
+    for left, right in lanes.zip(others) { mut combined.push(eval_float_lane(operation, left, right)) }
+    return Ok(RuntimeValue.Array(elements: own combined))
+  }
+  let lane = vectors.lane_type(kind)
+  if operation is MoveMask {
+    var mask: UInt64 = 0
+    for index, held in lanes.enumerate() { if extract_uint64(held) >= 128 { mask = mask | (1 << index) } }
+    return Ok(RuntimeValue.Integer(kind: types.uint64_bits, value: math.BigInteger.from_integer(mask)))
+  }
+  let produced = lanes.enumerate().map(fn((index, held)) {
+    let bits = extract_uint64(held)
+    match operation {
+      BitwiseNot => Some(vectors.truncate_lane(lane, bits ^ UInt64.maximum))
+      ShiftLeft | ShiftRight | RotateRight => vectors.shift_lane(operation, lane, bits, amount: extract_uint64(arguments[1]))
+      _ => vectors.combine_lanes(operation, lane, bits, extract_uint64(read_lanes(arguments[1])[index]))
+    }.expect("Evaluator: a vector of integers has no such operation")
+  })
+  Ok(RuntimeValue.Array(elements: produced.map(fn(bits) {
+    RuntimeValue.Integer(kind: lane, value: math.BigInteger.from_integer(bits))
+  })))
 }
 
 public let default_step_limit: UInt64 = 10000000
@@ -959,7 +1043,7 @@ fn Evaluator.eval_structural(
 fn Evaluator.eval_intrinsic_call(
   mut self,
   frame: mut Frame,
-  operation: intrinsic.Operation.Buffer | intrinsic.Operation.Runtime | intrinsic.Operation.IntegerProperty,
+  operation: intrinsic.Operation.Buffer | intrinsic.Operation.Vector | intrinsic.Operation.Runtime | intrinsic.Operation.IntegerProperty,
   type_arguments: List[types.Type],
   param_arguments: List[mir.Argument],
 ) -> Result[RuntimeValue, Stop]
@@ -1004,6 +1088,19 @@ fn Evaluator.eval_intrinsic_call(
         let type_args = type_arguments.map(fn(arg) { specialization.substitute_type(self.core_definitions, frame.substitution, arg) })
         eval_pure_buffer_intrinsic(pure_op, type_args, values)
       }
+    }
+    Vector(kind, operation: Store) => {
+      let storage_location = mut self.eval_mut_operand_location(mut frame, param_arguments[0].value)?
+      let values = mut self.eval_operand_values(mut frame, param_arguments[1..])?
+      mutate_location(mut self.slots, storage_location, transform: fn(current) {
+        store_vector(own current, kind.lane_count(), values)
+      })
+    }
+    Vector(kind, operation: vector_operation) => {
+      let arguments = mut self.eval_call_arguments(mut frame, param_arguments)?
+      var values: List[view RuntimeValue] = List.with_capacity(arguments.length())
+      for argument in arguments { mut values.push(argument.read(self.slots)?) }
+      eval_vector_intrinsic(kind, vector_operation, values)
     }
     Runtime(runtime_op) => {
       let values = mut self.eval_operand_values(mut frame, param_arguments)?

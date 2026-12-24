@@ -1,0 +1,157 @@
+use backend.c_objects.contents
+use backend.symbol
+
+public type Export(version: Option[symbol.LinkName])
+
+public type SharedLibrary(name: symbol.LinkName, exports: Map[String, Export])
+
+type DynamicSection(kind: UInt64, offset: UInt64, size: UInt64, link: UInt64, info: UInt64)
+
+let elf_magic: UInt64 = 0x464C_457F
+
+let mach_o_magic: UInt64 = 0xFEED_FACF
+let mach_o_header_size: UInt64 = 32
+let mach_o_symbol_size: UInt64 = 16
+let library_name_command: UInt64 = 0xD
+let symbol_table_command: UInt64 = 0x2
+let exported_mask: UInt64 = 0xEF
+let exported_symbol: UInt64 = 0x0F
+
+let header_size: UInt64 = 64
+let symbol_size: UInt64 = 24
+let dynamic_entry_size: UInt64 = 16
+let dynamic_symbols: UInt64 = 11
+let dynamic_entries: UInt64 = 6
+let version_definitions: UInt64 = 0x6FFF_FFFD
+let symbol_versions: UInt64 = 0x6FFF_FFFF
+let shared_object_name: UInt64 = 14
+let hidden_version: UInt64 = 0x8000
+let first_named_version: UInt64 = 2
+
+fn read_sections(bytes: contents.Bytes) -> Result[List[DynamicSection], contents.ObjectError] {
+  let headers = bytes.enter(bytes.read_word(0x28)?)?
+  var sections: List[DynamicSection] = []
+  for index in 0..bytes.read(0x3C, width: 2)? {
+    let header = headers.entry(index, header_size)?
+    mut sections.push(DynamicSection(
+      kind: header.read_half(4)?,
+      offset: header.read_word(0x18)?,
+      size: header.read_word(0x20)?,
+      link: header.read_half(0x28)?,
+      info: header.read_half(0x2C)?,
+    ))
+  }
+  Ok(own sections)
+}
+
+fn enter_strings(
+  bytes: contents.Bytes, sections: List[DynamicSection], section: DynamicSection,
+) -> Result[contents.Bytes, contents.ObjectError] {
+  bytes.enter(sections.get(section.link).ok_or(contents.ObjectError.Truncated)?.offset)
+}
+
+fn read_version_names(
+  bytes: contents.Bytes, sections: List[DynamicSection],
+) -> Result[Map[UInt64, String], contents.ObjectError] {
+  var names: Map[UInt64, String] = [:]
+  let Some(definitions) = sections.find(fn(section) { section.kind == version_definitions }) else {
+    return Ok(own names)
+  }
+  let strings = enter_strings(bytes, sections, definitions)?
+  var entry = bytes.enter(definitions.offset)?
+  for _ in 0..definitions.info {
+    let auxiliary = entry.enter(entry.read_half(12)?)?
+    mut names.insert(entry.read(4, width: 2)?, strings.read_name(auxiliary.read_half(0)?)?)
+    entry = entry.enter(entry.read_half(16)?)?
+  }
+  Ok(own names)
+}
+
+fn read_shared_name(
+  bytes: contents.Bytes, dynamic: DynamicSection, strings: contents.Bytes,
+) -> Result[Option[String], contents.ObjectError] {
+  let entries = bytes.enter(dynamic.offset)?
+  for index in 0..dynamic.size / dynamic_entry_size {
+    let entry = entries.entry(index, dynamic_entry_size)?
+    if entry.read_word(0)? == shared_object_name { return Ok(Some(strings.read_name(entry.read_word(8)?)?)) }
+  }
+  Ok(None)
+}
+
+public fn read_elf(contents_of_file: List[UInt8]) -> Result[SharedLibrary, contents.ObjectError] {
+  let bytes = contents.Bytes(contents_of_file)
+  if bytes.read_half(0)? != elf_magic { return Err(contents.ObjectError.UnknownFormat) }
+  let sections = read_sections(bytes)?
+  let find = fn(kind: UInt64) { sections.find(fn(section) { section.kind == kind }) }
+  let symbols = find(dynamic_symbols).ok_or(contents.ObjectError.UnknownFormat)?
+  let dynamic = find(dynamic_entries).ok_or(contents.ObjectError.UnknownFormat)?
+  let strings = enter_strings(bytes, sections, symbols)?
+  let name = read_shared_name(bytes, dynamic, strings)?.ok_or(contents.ObjectError.UnknownFormat)?
+  let version_names = read_version_names(bytes, sections)?
+  let versions = find(symbol_versions)
+  let entries = bytes.enter(symbols.offset)?
+  var exports: Map[String, Export] = [:]
+  for index in 1..symbols.size / symbol_size {
+    let entry = entries.entry(index, symbol_size)?
+    if entry.read(6, width: 2)? == 0 { continue }
+    let version = match versions {
+      Some(table) => bytes.enter(table.offset)?.entry(index, stride: 2)?.read(0, width: 2)?
+      None => 1
+    }
+    if (version & hidden_version) != 0 { continue }
+    let named: Option[symbol.LinkName] = match version_names.get(version) {
+      Some(name) if version >= first_named_version => Some(contents.name_link(name)?)
+      _ => None
+    }
+    mut exports.insert(strings.read_name(entry.read_half(0)?)?, Export(version: own named))
+  }
+  Ok(SharedLibrary(name: contents.name_link(name)?, own exports))
+}
+
+public fn read_mach_o(contents_of_file: List[UInt8]) -> Result[SharedLibrary, contents.ObjectError] {
+  let bytes = contents.Bytes(contents_of_file)
+  if bytes.read_half(0)? != mach_o_magic { return Err(contents.ObjectError.UnknownFormat) }
+  var name: Option[String] = None
+  var exports: Map[String, Export] = [:]
+  var command = bytes.enter(mach_o_header_size)?
+  for _ in 0..bytes.read_half(16)? {
+    let kind = command.read_half(0)?
+    if kind == library_name_command { name = Some(command.read_name(command.read_half(8)?)?) }
+    if kind == symbol_table_command {
+      let entries = bytes.enter(command.read_half(8)?)?
+      let names = bytes.enter(command.read_half(16)?)?
+      for index in 0..command.read_half(12)? {
+        let entry = entries.entry(index, mach_o_symbol_size)?
+        if (entry.read(4, width: 1)? & exported_mask) != exported_symbol { continue }
+        let written = names.read_name(entry.read_half(0)?)?
+        if written.strip_prefix("_") is Some(exported) { mut exports.insert(copy exported, Export(version: None)) }
+      }
+    }
+    command = command.enter(command.read_half(4)?)?
+  }
+  Ok(SharedLibrary(name: contents.name_link((own name).ok_or(contents.ObjectError.UnknownFormat)?)?, own exports))
+}
+
+fn read_install_name(stub: String) -> Option[String] {
+  for line in stub.lines() {
+    if line.trim().strip_prefix("install-name:") is Some(written) {
+      let quoted = written.trim().strip_prefix("'")?
+      return Some(copy quoted.strip_suffix("'")?)
+    }
+  }
+  None
+}
+
+public fn read_text_stub(stub: String) -> Option[SharedLibrary] {
+  let name = read_install_name(stub)?
+  var exports: Map[String, Export] = [:]
+  for word in stub.split_whitespace() {
+    let listed = word.trim_matching(fn(character) { character is Character"," | Character"[" | Character"]" | Character"'" })
+    if listed.strip_prefix("_") is Some(exported) { mut exports.insert(copy exported, Export(version: None)) }
+  }
+  Some(SharedLibrary(name: symbol.LinkName.create(name)?, own exports))
+}
+
+public fn list_script_libraries(script: String) -> List[String] {
+  script.split_whitespace().filter(fn(word) { word.starts_with("/") && word.contains(".so") }).map(fn(word) { copy word })
+}

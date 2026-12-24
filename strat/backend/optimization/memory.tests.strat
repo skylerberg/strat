@@ -1,0 +1,3210 @@
+use backend.examples
+use backend.interpreter
+use backend.meaning
+use backend.optimization.addresses
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.symbol
+
+internal fn push_items(function: ssa.Function, items: List[UInt64]) -> List[Option[UInt64]]
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  let list = mut memory.allocate(24)
+  for index: UInt64 in 0..3 {
+    mut memory.write(list + 8 * index, word: 0)
+  }
+  for item in items {
+    if run_in(function, mut memory, [list, item]) != Ok([]) {
+      Panic.crash("the push faults")
+    }
+  }
+  let buffer = memory.read(list).expect("the buffer is written")
+  var stored = [memory.read(list + 8)]
+  for index in 0..items.length() {
+    mut stored.push(memory.read(buffer + 8 * index))
+  }
+  stored
+}
+
+test "the passes preserve pushing onto a list" uses Panic, RunForever {
+  let function = accept(examples.lower_list_push())
+  let items: List[UInt64] = [10, 20, 30, 40, 50]
+  let expected = push_items(function, items)
+  assert push_items(accept_rewriting(remove_unused_steps(copy function)), items) == expected
+  assert push_items(accept_rewriting(forward_loads(copy function)), items) == expected
+  assert push_items(accept_rewriting(promote_slots(copy function)), items) == expected
+}
+
+fn list_optimized(function: ssa.Function) -> List[ssa.Function]
+  uses Panic
+{
+  [
+    accept_rewriting(forward_loads(copy function)),
+    accept_rewriting(remove_unused_steps(copy function)),
+    accept_rewriting(promote_slots(copy function)),
+  ]
+}
+
+test "the passes keep a division below the refinement of its divisor" uses Panic, RunForever {
+  for optimized in list_optimized(accept(examples.lower_guarded_division(divides_first: false))) {
+    assert run(optimized, [12, 4]) == Ok([3]) && run(optimized, [12, 0]) == Ok([12])
+  }
+}
+
+test "the passes keep a load between a lock and its unlock" uses Panic {
+  for optimized in list_optimized(accept(examples.lower_locked_read(examples.LoadPlacement.InsideLock))) {
+    assert optimized.draft().blocks[0].steps[1] is Load(..)
+  }
+}
+
+test "the passes keep a load below the join of a task group" uses Panic {
+  for optimized in list_optimized(accept(examples.lower_task_group(examples.ReadTime.AfterJoin))) {
+    assert optimized.draft().blocks[0].steps[2] is Load(..)
+  }
+}
+
+internal let word: scalar.Scalar = meaning.word
+internal let pointer: scalar.Scalar = scalar.Scalar.Pointer
+
+internal fn start(parameters: List[scalar.Scalar], results: List[scalar.Scalar]) -> ssa.Builder {
+  ssa.Builder.create(examples.define(examples.describe(parameters, results)))
+}
+
+internal fn number(builder: mut ssa.Builder, bits: UInt64) -> ssa.ValueId
+  ensures builder.block_count() == old(builder.block_count())
+{
+  mut builder.compute(ssa.Operation.Constant(type: word, bits))
+}
+
+internal fn add(builder: mut ssa.Builder, left: ssa.ValueId, right: ssa.ValueId) -> ssa.ValueId
+  ensures builder.block_count() == old(builder.block_count())
+{
+  mut builder.compute(
+    ssa.Operation.Binary(
+      operator: meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Add, width: scalar.Width.Bits64),
+      left,
+      right,
+    ),
+  )
+}
+
+internal fn is_less(builder: mut ssa.Builder, left: ssa.ValueId, right: ssa.ValueId) -> ssa.ValueId
+  ensures builder.block_count() == old(builder.block_count())
+{
+  mut builder.compute(
+    ssa.Operation.Compare(
+      comparison: meaning.Comparison.OfIntegers(
+        comparison: meaning.IntegerComparison.Less(scalar.Signedness.Unsigned),
+        width: scalar.Width.Bits64,
+      ),
+      left,
+      right,
+    ),
+  )
+}
+
+internal fn field(builder: mut ssa.Builder, base: ssa.ValueId, offset: Int64) -> ssa.ValueId
+  ensures builder.block_count() == old(builder.block_count())
+{
+  let zero = number(mut builder, bits: 0)
+  mut builder.compute(ssa.Operation.ElementAddress(base, index: zero, stride: 1, offset))
+}
+
+internal fn load(
+  builder: mut ssa.Builder,
+  block: ssa.BlockId,
+  address: ssa.ValueId,
+  contents: ssa.ValueId,
+) -> ssa.ValueId
+  requires block.index < builder.block_count()
+  ensures builder.block_count() == old(builder.block_count())
+{
+  let output = mut builder.output(ssa.ValueType.Scalar(word))
+  mut builder.add_step(block, ssa.Step.Load(output, address, contents))
+  output
+}
+
+internal fn store(
+  builder: mut ssa.Builder,
+  block: ssa.BlockId,
+  region: ssa.RegionId,
+  address: ssa.ValueId,
+  value: ssa.ValueId,
+  contents: ssa.ValueId,
+) -> ssa.ValueId
+  requires block.index < builder.block_count()
+  ensures builder.block_count() == old(builder.block_count())
+{
+  let output = mut builder.output(ssa.ValueType.Contents(region))
+  mut builder.add_step(block, ssa.Step.Store(address, value, contents: ssa.Write(input: contents, output)))
+  output
+}
+
+internal fn absent(builder: mut ssa.Builder, block: ssa.BlockId, region: ssa.RegionId) -> ssa.ValueId
+  requires block.index < builder.block_count()
+  ensures builder.block_count() == old(builder.block_count())
+{
+  let contents = mut builder.output(ssa.ValueType.Contents(region))
+  mut builder.add_step(block, ssa.Step.Absent(contents))
+  contents
+}
+
+internal fn call(builder: mut ssa.Builder, block: ssa.BlockId, name: String, effects: own ssa.MemoryEffects)
+  requires !name.bytes().contains(0)
+  requires block.index < builder.block_count()
+  ensures builder.block_count() == old(builder.block_count())
+{
+  let described = signature.Signature.create(signature.Convention.Foreign, [], signature.Outcome.Returns([]))
+  let imported = signature.Function.Imported(
+    symbol: symbol.Import(library: None, name: symbol.LinkName(copy name), version: None),
+    signature: own described,
+  )
+  let callee = mut builder.declare(own imported)
+  mut builder.add_step(block, ssa.Step.Call(callee, arguments: [], results: [], own effects, site: None))
+}
+
+internal fn add_memory(builder: mut ssa.Builder, root: ssa.RegionRoot) -> ssa.RegionId
+  ensures builder.block_count() == old(builder.block_count())
+{
+  mut builder.add_region(ssa.Region(places: [ssa.Place(root, path: [], extent: signature.Extent.Exact)]))
+}
+
+internal fn add_word_slot(builder: mut ssa.Builder) -> ssa.SlotId
+  ensures builder.block_count() == old(builder.block_count())
+{
+  mut builder.add_slot(ssa.Slot(bytes: 8, alignment: 8))
+}
+
+internal fn jump(target: ssa.BlockId, arguments: List[ssa.ValueId]) -> ssa.Terminator {
+  ssa.Terminator.Jump(ssa.Edge(target, arguments: copy arguments))
+}
+
+internal fn branch(condition: ssa.ValueId, yes: ssa.BlockId, no: ssa.BlockId) -> ssa.Terminator {
+  ssa.Terminator.Branch(condition, yes: ssa.Edge(target: yes, arguments: []), no: ssa.Edge(target: no, arguments: []))
+}
+
+internal fn accept_rewriting(rewriting: own Result[ssa.Function, ssa.Violation]) -> ssa.Function
+  uses Panic
+{
+  match own rewriting {
+    Ok(function) => own function
+    Err(violation) => {
+      let _ = echo violation
+      Panic.crash("the checker rejects the function")
+    }
+  }
+}
+
+internal fn accept(draft: own ssa.Draft) -> ssa.Function
+  uses Panic
+{
+  match ssa.check(own draft) {
+    Ok(function) => own function
+    Err(violation) => {
+      let _ = echo violation
+      Panic.crash("the checker rejects the function")
+    }
+  }
+}
+
+internal fn finish(builder: own ssa.Builder) -> ssa.Function
+  uses Panic
+{
+  match own builder.into_draft() {
+    Ok(draft) => accept(own draft)
+    Err(unfinished) => Panic.crash("block ${unfinished.block.index} has no terminator")
+  }
+}
+
+internal fn count_steps(function: ssa.Function, matches: fn(ssa.Step) -> Bool) -> UInt64
+  uses Panic
+{
+  var count: UInt64 = 0
+  for block in function.draft().blocks {
+    count += block.steps.count_where(fn(step) { matches(step) })
+  }
+  count
+}
+
+internal fn count_loads(function: ssa.Function) -> UInt64
+  uses Panic
+{
+  count_steps(function, matches: fn(step) { step is Load(..) })
+}
+
+internal fn count_stores(function: ssa.Function) -> UInt64
+  uses Panic
+{
+  count_steps(function, matches: fn(step) { step is Store(..) })
+}
+
+internal fn call_nothing(
+  imported: symbol.Import,
+  arguments: List[UInt64],
+  memory: mut interpreter.Memory,
+) -> List[UInt64]
+  uses Panic
+{
+  []
+}
+
+internal fn run_in(
+  function: ssa.Function,
+  memory: mut interpreter.Memory,
+  arguments: List[UInt64],
+) -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  interpreter.run(
+    [examples.entry_symbol: copy function.draft()],
+    call_nothing,
+    mut memory,
+    examples.entry_symbol,
+    arguments,
+  )
+}
+
+internal fn run(function: ssa.Function, arguments: List[UInt64]) -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  run_in(function, mut memory, arguments)
+}
+
+internal fn no_effects() -> ssa.MemoryEffects {
+  ssa.MemoryEffects(reads: [], writes: [], consumes: [], creates: [])
+}
+
+internal fn define_silent(symbol: symbol.Symbol, parameters: List[scalar.Scalar]) -> signature.Function {
+  signature.Function.Defined(symbol, signature: examples.describe(parameters, results: []))
+}
+
+type OtherAddress = SameField | NextField | HalfwayField | OtherPointer | NextElement
+
+fn build_overwritten_load(other: OtherAddress) -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer, pointer, word, word], results: [word])
+  let region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let other_base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let index = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let item = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let address = mut builder.compute(ssa.Operation.ElementAddress(base, index, stride: 8, offset: 0))
+  let one = number(mut builder, bits: 1)
+  let next_index = add(mut builder, index, right: one)
+  let other_address = match other {
+    SameField => address
+    NextField => field(mut builder, address, offset: 8)
+    HalfwayField => field(mut builder, address, offset: 4)
+    OtherPointer => other_base
+    NextElement => mut builder.compute(ssa.Operation.ElementAddress(base, index: next_index, stride: 8, offset: 0))
+  }
+  let before = load(mut builder, entry, address, initial)
+  let stored = store(mut builder, entry, region, address: other_address, value: item, contents: initial)
+  let after = load(mut builder, entry, address, stored)
+  let sum = add(mut builder, before, after)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [sum], contents: [stored]))
+  finish(own builder)
+}
+
+fn run_overwritten_load(function: ssa.Function) -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  let array = mut memory.allocate(24)
+  mut memory.write(array + 8, word: 30)
+  run_in(function, mut memory, [array, array + 8, 1, 4])
+}
+
+test "a load of an address just stored takes the stored value" uses Panic, RunForever {
+  let optimized = accept_rewriting(forward_loads(build_overwritten_load(OtherAddress.SameField)))
+  assert count_loads(optimized) == 1
+  assert run_overwritten_load(optimized) == Ok([34])
+}
+
+test "a load passes a store to a different field or element" uses Panic, RunForever {
+  for other in [OtherAddress.NextField, OtherAddress.NextElement] {
+    let optimized = accept_rewriting(forward_loads(build_overwritten_load(other)))
+    assert count_loads(optimized) == 1
+    assert run_overwritten_load(optimized) == Ok([60])
+  }
+}
+
+test "a load stays below a store that may alias it" uses Panic, RunForever {
+  let optimized = accept_rewriting(forward_loads(build_overwritten_load(OtherAddress.OtherPointer)))
+  assert count_loads(optimized) == 2
+  assert run_overwritten_load(optimized) == Ok([34])
+}
+
+test "a load stays below a store that overlaps half of it" uses Panic {
+  assert count_loads(accept_rewriting(forward_loads(build_overwritten_load(OtherAddress.HalfwayField)))) == 2
+}
+
+test "a load merges with an equal load that dominates it" uses Panic, RunForever {
+  let function = accept(examples.lower_row_sum(loads_row_once: false))
+  let optimized = accept_rewriting(forward_loads(copy function))
+  assert count_loads(function) == 5 && count_loads(optimized) == 4
+}
+
+fn build_loads_in_branches() -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer, word], results: [word])
+  let region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let first = mut builder.add_block()
+  let second = mut builder.add_block()
+  let address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let zero = number(mut builder, bits: 0)
+  let condition = is_less(mut builder, zero, right: limit)
+  mut builder.finish_block(entry, branch(condition, yes: first, no: second))
+  let first_value = load(mut builder, first, address, contents)
+  mut builder.finish_block(first, ssa.Terminator.Return(values: [first_value], contents: []))
+  let second_value = load(mut builder, second, address, contents)
+  mut builder.finish_block(second, ssa.Terminator.Return(values: [second_value], contents: []))
+  finish(own builder)
+}
+
+test "equal loads in two branches stay apart" uses Panic {
+  assert count_loads(accept_rewriting(forward_loads(build_loads_in_branches()))) == 2
+}
+
+fn build_adopted_load() -> ssa.Function
+  uses Panic
+{
+  var builder = start([word], results: [word])
+  let fresh_memory = add_memory(mut builder, ssa.RegionRoot.Allocated(0))
+  let owned_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let item = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let bytes = number(mut builder, bits: 8)
+  let address = mut builder.output(ssa.ValueType.Scalar(pointer))
+  let fresh = mut builder.output(ssa.ValueType.Contents(fresh_memory))
+  mut builder.add_step(entry, ssa.Step.Allocate(address, bytes, alignment: 8, contents: fresh, site: None))
+  let written = store(mut builder, entry, fresh_memory, address, value: item, contents: fresh)
+  let adopted = mut builder.output(ssa.ValueType.Contents(owned_memory))
+  mut builder.add_step(entry, ssa.Step.Adopt(output: adopted, contents: written))
+  let value = load(mut builder, entry, address, adopted)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [value], contents: [adopted]))
+  finish(own builder)
+}
+
+test "a stored value survives the adoption of its region" uses Panic, RunForever {
+  let optimized = accept_rewriting(forward_loads(build_adopted_load()))
+  assert count_loads(optimized) == 0
+  assert run(optimized, [9]) == Ok([9])
+}
+
+test "a load through a refined address merges with the load through the address" uses Panic {
+  var builder = start([pointer], results: [word])
+  let region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let refined = mut builder.output(ssa.ValueType.Scalar(pointer))
+  mut builder.add_step(entry, ssa.Step.Refine(output: refined, value: address, claim: ssa.Claim.Dereferenceable(8)))
+  let first = load(mut builder, entry, address, contents)
+  let second = load(mut builder, entry, address: refined, contents)
+  let sum = add(mut builder, first, right: second)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [sum], contents: []))
+  assert count_loads(accept_rewriting(forward_loads(finish(own builder)))) == 1
+}
+
+test "a counter in a slot becomes a block parameter" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_counting_loop(reads_slot: true)))
+  assert count_loads(promoted) == 0 && count_stores(promoted) == 0
+  assert promoted.draft().blocks[1].parameters.length() == 2
+  assert run(promoted, [4]) == Ok([12])
+}
+
+fn build_conditional_store(stores_on_both_paths: Bool) -> ssa.Function
+  uses Panic
+{
+  var builder = start([word], results: [word])
+  let slot = add_word_slot(mut builder)
+  let region = add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let entry = mut builder.add_block()
+  let small = mut builder.add_block()
+  let large = mut builder.add_block()
+  let done = mut builder.add_block()
+  let argument = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let address = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let initial = absent(mut builder, entry, region)
+  let ten = number(mut builder, bits: 10)
+  let condition = is_less(mut builder, argument, right: ten)
+  mut builder.finish_block(entry, branch(condition, yes: small, no: large))
+  let written = store(mut builder, small, region, address, value: argument, contents: initial)
+  mut builder.finish_block(small, jump(done, [written]))
+  let other = if stores_on_both_paths {
+    store(mut builder, large, region, address, value: ten, contents: initial)
+  } else {
+    initial
+  }
+  mut builder.finish_block(large, jump(done, [other]))
+  let joined = mut builder.add_parameter(done, ssa.ValueType.Contents(region))
+  let value = load(mut builder, done, address, joined)
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [value], contents: []))
+  finish(own builder)
+}
+
+test "stores on two paths join in a block parameter" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_conditional_store(stores_on_both_paths: true)))
+  assert count_loads(promoted) == 0 && count_stores(promoted) == 0
+  assert run(promoted, [3]) == Ok([3]) && run(promoted, [30]) == Ok([10])
+}
+
+test "a slot that some path leaves unwritten becomes a block parameter" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_conditional_store(stores_on_both_paths: false)))
+  assert count_loads(promoted) == 0 && count_stores(promoted) == 0
+  assert run(promoted, [3]) == Ok([3])
+}
+
+fn build_passed_slot() -> ssa.Function
+  uses Panic
+{
+  var builder = start([word], results: [word])
+  let slot = add_word_slot(mut builder)
+  let region = add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let entry = mut builder.add_block()
+  let argument = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let address = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let initial = absent(mut builder, entry, region)
+  let written = store(mut builder, entry, region, address, value: argument, contents: initial)
+  let callee = mut builder.declare(define_silent(symbol.Symbol.Item(high: 0, low: 2), [pointer]))
+  mut builder.add_step(
+    entry,
+    ssa.Step.Call(callee, arguments: [address], results: [], effects: no_effects(), site: None),
+  )
+  let value = load(mut builder, entry, address, written)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [value], contents: []))
+  finish(own builder)
+}
+
+test "a slot stays in memory when a call takes its address" uses Panic {
+  assert count_loads(accept_rewriting(promote_slots(build_passed_slot()))) == 1
+}
+
+fn build_swapping_loop() -> ssa.Function
+  uses Panic
+{
+  var builder = start([word], results: [word])
+  let slot = mut builder.add_slot(ssa.Slot(bytes: 16, alignment: 8))
+  let region = add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let first_address = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let second_address = field(mut builder, first_address, offset: 8)
+  let zero = number(mut builder, bits: 0)
+  let five = number(mut builder, bits: 5)
+  let six = number(mut builder, bits: 6)
+  let initial = absent(mut builder, entry, region)
+  let with_first = store(mut builder, entry, region, first_address, value: five, contents: initial)
+  let with_second = store(mut builder, entry, region, second_address, value: six, contents: with_first)
+  mut builder.finish_block(entry, jump(head, [zero, with_second]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let continues = is_less(mut builder, index, right: limit)
+  mut builder.finish_block(head, branch(continues, yes: body, no: done))
+  let first = load(mut builder, body, first_address, contents)
+  let second = load(mut builder, body, second_address, contents)
+  let swapped_first = store(mut builder, body, region, first_address, value: second, contents)
+  let swapped = store(mut builder, body, region, second_address, value: first, contents: swapped_first)
+  let one = number(mut builder, bits: 1)
+  let next = add(mut builder, index, right: one)
+  mut builder.finish_block(body, jump(head, [next, swapped]))
+  let result = load(mut builder, done, first_address, contents)
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [result], contents: []))
+  finish(own builder)
+}
+
+test "two fields that a loop swaps become two block parameters" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_swapping_loop()))
+  assert count_loads(promoted) == 0 && promoted.draft().blocks[1].parameters.length() == 3
+  assert run(promoted, [0]) == Ok([5]) && run(promoted, [3]) == Ok([6]) && run(promoted, [4]) == Ok([5])
+}
+
+fn build_copied_slot(copy_count: UInt64, reads_byte: Bool) -> ssa.Function
+  uses Panic
+{
+  var builder = start([word], results: [word])
+  let entry = mut builder.add_block()
+  let argument = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let slot = add_word_slot(mut builder)
+  let region = add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let initial = absent(mut builder, entry, region)
+  let eight = number(mut builder, bits: 8)
+  var address = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  var contents = store(mut builder, entry, region, address, value: argument, contents: initial)
+  for _ in 0..copy_count
+    invariant entry.index < builder.block_count()
+  {
+    let next_slot = add_word_slot(mut builder)
+    let next_region = add_memory(mut builder, ssa.RegionRoot.SlotMemory(next_slot))
+    let next_address = mut builder.compute(ssa.Operation.SlotAddress(next_slot))
+    let next_absent = absent(mut builder, entry, next_region)
+    let copied = mut builder.output(ssa.ValueType.Contents(next_region))
+    mut builder.add_step(
+      entry,
+      ssa.Step.Copy(
+        target: next_address,
+        source: address,
+        bytes: eight,
+        contents: ssa.Write(input: next_absent, output: copied),
+        source_contents: contents,
+      ),
+    )
+    address = next_address
+    contents = copied
+  }
+  let value = load(mut builder, entry, address, contents)
+  if reads_byte {
+    let output = mut builder.output(ssa.ValueType.Scalar(scalar.Scalar.Integer(scalar.Width.Bits8)))
+    mut builder.add_step(entry, ssa.Step.Load(output, address, contents))
+  }
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [value], contents: []))
+  finish(own builder)
+}
+
+test "a value copied through several slots stays in a register" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_copied_slot(copy_count: 3, reads_byte: false)))
+  let accesses = count_steps(promoted, matches: fn(step) { step is Load(..) | Store(..) | Copy(..) })
+  assert accesses == 0 && run(promoted, [9]) == Ok([9])
+}
+
+test "mixed width loads of a copy chain stay in registers" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_copied_slot(copy_count: 3, reads_byte: true)))
+  assert count_steps(promoted, matches: fn(step) { step is Copy(..) }) == 0
+  assert count_stores(promoted) == 0 && run(promoted, [257]) == Ok([257])
+}
+
+fn copy_word(
+  builder: mut ssa.Builder,
+  block: ssa.BlockId,
+  region: ssa.RegionId,
+  target: ssa.ValueId,
+  source: ssa.ValueId,
+  contents: ssa.ValueId,
+  source_contents: ssa.ValueId,
+) -> ssa.ValueId
+  requires block.index < builder.block_count()
+  ensures builder.block_count() == old(builder.block_count())
+{
+  let bytes = number(mut builder, bits: 8)
+  let output = mut builder.output(ssa.ValueType.Contents(region))
+  mut builder.add_step(
+    block,
+    ssa.Step.Copy(target, source, bytes, contents: ssa.Write(input: contents, output), source_contents),
+  )
+  output
+}
+
+fn build_copies_of_passed_slot() -> ssa.Function
+  uses Panic
+{
+  var builder = start([word], results: [word])
+  let entry = mut builder.add_block()
+  let argument = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let passed = add_word_slot(mut builder)
+  let first = add_word_slot(mut builder)
+  let second = add_word_slot(mut builder)
+  let passed_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(passed))
+  let first_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(first))
+  let second_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(second))
+  let passed_address = mut builder.compute(ssa.Operation.SlotAddress(passed))
+  let first_address = mut builder.compute(ssa.Operation.SlotAddress(first))
+  let second_address = mut builder.compute(ssa.Operation.SlotAddress(second))
+  let passed_absent = absent(mut builder, entry, passed_memory)
+  let first_absent = absent(mut builder, entry, first_memory)
+  let second_absent = absent(mut builder, entry, second_memory)
+  let written = store(mut builder, entry, passed_memory, passed_address, value: argument, contents: passed_absent)
+  let callee = mut builder.declare(define_silent(symbol.Symbol.Item(high: 0, low: 2), [pointer]))
+  mut builder.add_step(
+    entry,
+    ssa.Step.Call(callee, arguments: [passed_address], results: [], effects: no_effects(), site: None),
+  )
+  let in_first = copy_word(
+    mut builder,
+    entry,
+    first_memory,
+    target: first_address,
+    source: passed_address,
+    contents: first_absent,
+    source_contents: written,
+  )
+  let in_second = copy_word(
+    mut builder,
+    entry,
+    second_memory,
+    target: second_address,
+    source: first_address,
+    contents: second_absent,
+    source_contents: in_first,
+  )
+  let value = load(mut builder, entry, second_address, in_second)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [value], contents: []))
+  finish(own builder)
+}
+
+test "copies of a slot whose address a call takes stay copies" uses Panic {
+  let promoted = accept_rewriting(promote_slots(build_copies_of_passed_slot()))
+  assert count_steps(promoted, matches: fn(step) { step is Copy(..) }) == 2 && count_loads(promoted) == 1
+}
+
+fn build_slots_that_copy_each_other() -> ssa.Function
+  uses Panic
+{
+  var builder = start([word], results: [word])
+  let slot = mut builder.add_slot(ssa.Slot(bytes: 16, alignment: 8))
+  let other = mut builder.add_slot(ssa.Slot(bytes: 16, alignment: 8))
+  let region = add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let other_region = add_memory(mut builder, ssa.RegionRoot.SlotMemory(other))
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let low = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let high = field(mut builder, low, offset: 8)
+  let other_address = mut builder.compute(ssa.Operation.SlotAddress(other))
+  let zero = number(mut builder, bits: 0)
+  let initial = absent(mut builder, entry, region)
+  let other_initial = absent(mut builder, entry, other_region)
+  let with_low = store(mut builder, entry, region, low, value: number(mut builder, bits: 5), contents: initial)
+  let with_high = store(mut builder, entry, region, high, value: number(mut builder, bits: 6), contents: with_low)
+  mut builder.finish_block(entry, jump(head, [zero, with_high, other_initial]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let other_contents = mut builder.add_parameter(head, ssa.ValueType.Contents(other_region))
+  let continues = is_less(mut builder, index, right: limit)
+  mut builder.finish_block(head, branch(continues, yes: body, no: done))
+  let copied = copy_word(
+    mut builder,
+    body,
+    other_region,
+    target: other_address,
+    source: high,
+    contents: other_contents,
+    source_contents: contents,
+  )
+  let returned = copy_word(
+    mut builder,
+    body,
+    region,
+    target: low,
+    source: other_address,
+    contents,
+    source_contents: copied,
+  )
+  let next = add(mut builder, index, right: number(mut builder, bits: 1))
+  mut builder.finish_block(body, jump(head, [next, returned, copied]))
+  let result = load(mut builder, done, low, contents)
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [result], contents: []))
+  finish(own builder)
+}
+
+test "two slots that copy each other in a loop stay in registers" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_slots_that_copy_each_other()))
+  assert count_steps(promoted, matches: fn(step) { step is Load(..) | Store(..) | Copy(..) }) == 0
+  assert run(promoted, [0]) == Ok([5]) && run(promoted, [2]) == Ok([6])
+}
+
+fn build_copied_variant() -> ssa.Function
+  uses Panic
+{
+  var builder = start([word, word], results: [word])
+  let entry = mut builder.add_block()
+  let filled = mut builder.add_block()
+  let empty = mut builder.add_block()
+  let copied = mut builder.add_block()
+  let is_filled = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let payload = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let variant = mut builder.add_slot(ssa.Slot(bytes: 16, alignment: 8))
+  let matched = mut builder.add_slot(ssa.Slot(bytes: 16, alignment: 8))
+  let variant_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(variant))
+  let matched_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(matched))
+  let variant_address = mut builder.compute(ssa.Operation.SlotAddress(variant))
+  let matched_address = mut builder.compute(ssa.Operation.SlotAddress(matched))
+  let zero = number(mut builder, bits: 0)
+  let sixteen = number(mut builder, bits: 16)
+  let variant_absent = absent(mut builder, entry, variant_memory)
+  let matched_absent = absent(mut builder, entry, matched_memory)
+  let tagged = store(mut builder, entry, variant_memory, variant_address, value: is_filled, contents: variant_absent)
+  let condition = is_less(mut builder, zero, right: is_filled)
+  mut builder.finish_block(entry, branch(condition, yes: filled, no: empty))
+  let payload_address = field(mut builder, variant_address, offset: 8)
+  let with_payload = store(mut builder, filled, variant_memory, payload_address, value: payload, contents: tagged)
+  mut builder.finish_block(filled, jump(copied, [with_payload]))
+  mut builder.finish_block(empty, jump(copied, [tagged]))
+  let joined = mut builder.add_parameter(copied, ssa.ValueType.Contents(variant_memory))
+  let matched_contents = mut builder.output(ssa.ValueType.Contents(matched_memory))
+  mut builder.add_step(
+    copied,
+    ssa.Step.Copy(
+      target: matched_address,
+      source: variant_address,
+      bytes: sixteen,
+      contents: ssa.Write(input: matched_absent, output: matched_contents),
+      source_contents: joined,
+    ),
+  )
+  let matched_payload = field(mut builder, matched_address, offset: 8)
+  let reads = mut builder.add_block()
+  let skips = mut builder.add_block()
+  let tag = load(mut builder, copied, address: matched_address, contents: matched_contents)
+  let has_payload = is_less(mut builder, zero, right: tag)
+  mut builder.finish_block(copied, branch(has_payload, yes: reads, no: skips))
+  let value = load(mut builder, reads, address: matched_payload, contents: matched_contents)
+  mut builder.finish_block(reads, ssa.Terminator.Return(values: [value], contents: []))
+  mut builder.finish_block(skips, ssa.Terminator.Return(values: [zero], contents: []))
+  finish(own builder)
+}
+
+test "a copy of an unwritten payload promotes out of memory" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_copied_variant()))
+  let accesses = count_steps(promoted, matches: fn(step) { step is Load(..) | Store(..) | Copy(..) })
+  assert accesses == 0 && run(promoted, [0, 7]) == Ok([0]) && run(promoted, [1, 7]) == Ok([7])
+}
+
+fn build_byte_over_word(offset: Int64) -> ssa.Function
+  uses Panic
+{
+  let byte = scalar.Scalar.Integer(scalar.Width.Bits8)
+  var builder = start([word, word], results: [word, word])
+  let entry = mut builder.add_block()
+  let whole = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let part = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let slot = add_word_slot(mut builder)
+  let memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let address = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let inside = field(mut builder, address, offset)
+  let truncation = meaning.Conversion.TruncateInteger(source: scalar.Width.Bits64, target: scalar.Width.Bits8)
+  let narrow = mut builder.compute(ssa.Operation.Convert(conversion: truncation, value: part))
+  let unwritten = absent(mut builder, entry, memory)
+  let filled = store(mut builder, entry, memory, address, value: whole, contents: unwritten)
+  let patched = store(mut builder, entry, memory, inside, value: narrow, contents: filled)
+  let loaded = load(mut builder, entry, address, contents: patched)
+  let loaded_byte = mut builder.output(ssa.ValueType.Scalar(byte))
+  mut builder.add_step(entry, ssa.Step.Load(output: loaded_byte, address: inside, contents: patched))
+  let extension = meaning.Conversion.ZeroExtend(source: scalar.Width.Bits8, target: scalar.Width.Bits64)
+  let widened = mut builder.compute(ssa.Operation.Convert(conversion: extension, value: loaded_byte))
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [loaded, widened], contents: []))
+  finish(own builder)
+}
+
+test "a byte stored over a word replaces only its own bits in a register" uses Panic, RunForever {
+  for offset: Int64 in [0, 5, 7] {
+    let function = build_byte_over_word(offset)
+    let promoted = accept_rewriting(promote_slots(copy function))
+    assert count_steps(promoted, matches: fn(step) { step is Load(..) | Store(..) }) == 0
+    let arguments: List[UInt64] = [0x1122_3344_5566_7788, 0xFFAB]
+    assert run(promoted, arguments) == run(function, arguments)
+  }
+  let promoted = accept_rewriting(promote_slots(build_byte_over_word(offset: 5)))
+  assert run(promoted, [0x1122_3344_5566_7788, 0xFFAB]) == Ok([0x1122_AB44_5566_7788, 0xAB])
+}
+
+fn build_pointer_stored_as_integer() -> ssa.Function
+  uses Panic
+{
+  var builder = start([word], results: [word])
+  let entry = mut builder.add_block()
+  let payload = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let source = mut builder.add_slot(ssa.Slot(bytes: 8, alignment: 8))
+  let target = mut builder.add_slot(ssa.Slot(bytes: 8, alignment: 8))
+  let source_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(source))
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(target))
+  let source_address = mut builder.compute(ssa.Operation.SlotAddress(source))
+  let target_address = mut builder.compute(ssa.Operation.SlotAddress(target))
+  let source_absent = absent(mut builder, entry, source_memory)
+  let target_absent = absent(mut builder, entry, target_memory)
+  let written = store(mut builder, entry, source_memory, source_address, value: payload, contents: source_absent)
+  let copied = mut builder.output(ssa.ValueType.Contents(target_memory))
+  let eight = number(mut builder, bits: 8)
+  mut builder.add_step(
+    entry,
+    ssa.Step.Copy(
+      target: target_address,
+      source: source_address,
+      bytes: eight,
+      contents: ssa.Write(input: target_absent, output: copied),
+      source_contents: written,
+    ),
+  )
+  let held = mut builder.output(ssa.ValueType.Scalar(pointer))
+  mut builder.add_step(entry, ssa.Step.Load(output: held, address: target_address, contents: copied))
+  let word_of_pointer = mut builder.compute(
+    ssa.Operation.Convert(conversion: meaning.Conversion.PointerToInteger, value: held),
+  )
+  let original = load(mut builder, entry, address: source_address, contents: written)
+  let sum = add(mut builder, word_of_pointer, right: original)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [sum], contents: []))
+  finish(own builder)
+}
+
+test "a slot written as an integer and read as a pointer promotes out of memory" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_pointer_stored_as_integer()))
+  assert count_steps(promoted, matches: fn(step) { step is Load(..) | Store(..) | Copy(..) }) == 0
+  assert run(promoted, [21]) == Ok([42])
+}
+
+fn build_sum_type_result() -> ssa.Function
+  uses Panic
+{
+  var builder = start([word, word, word, word], results: [word])
+  let entry = mut builder.add_block()
+  let ok_branch = mut builder.add_block()
+  let err_branch = mut builder.add_block()
+  let join = mut builder.add_block()
+  let ok_read = mut builder.add_block()
+  let err_read = mut builder.add_block()
+  let is_ok = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let payload_first = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let payload_second = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let error_code = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let produced = mut builder.add_slot(ssa.Slot(bytes: 32, alignment: 8))
+  let matched = mut builder.add_slot(ssa.Slot(bytes: 32, alignment: 8))
+  let produced_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(produced))
+  let matched_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(matched))
+  let produced_address = mut builder.compute(ssa.Operation.SlotAddress(produced))
+  let matched_address = mut builder.compute(ssa.Operation.SlotAddress(matched))
+  let zero = number(mut builder, bits: 0)
+  let one = number(mut builder, bits: 1)
+  let thirty_two = number(mut builder, bits: 32)
+  let produced_absent = absent(mut builder, entry, produced_memory)
+  let matched_absent = absent(mut builder, entry, matched_memory)
+  let condition = is_less(mut builder, zero, right: is_ok)
+  mut builder.finish_block(entry, branch(condition, yes: ok_branch, no: err_branch))
+  let ok_tag = store(mut builder, ok_branch, produced_memory, produced_address, value: zero, contents: produced_absent)
+  let ok_first = store(
+    mut builder,
+    ok_branch,
+    produced_memory,
+    field(mut builder, produced_address, offset: 8),
+    value: payload_first,
+    contents: ok_tag,
+  )
+  let ok_second = store(
+    mut builder,
+    ok_branch,
+    produced_memory,
+    field(mut builder, produced_address, offset: 16),
+    value: payload_second,
+    contents: ok_first,
+  )
+  mut builder.finish_block(ok_branch, jump(join, [ok_second]))
+  let err_tag = store(mut builder, err_branch, produced_memory, produced_address, value: one, contents: produced_absent)
+  let err_written = store(
+    mut builder,
+    err_branch,
+    produced_memory,
+    field(mut builder, produced_address, offset: 24),
+    value: error_code,
+    contents: err_tag,
+  )
+  mut builder.finish_block(err_branch, jump(join, [err_written]))
+  let joined = mut builder.add_parameter(join, ssa.ValueType.Contents(produced_memory))
+  let matched_contents = mut builder.output(ssa.ValueType.Contents(matched_memory))
+  mut builder.add_step(
+    join,
+    ssa.Step.Copy(
+      target: matched_address,
+      source: produced_address,
+      bytes: thirty_two,
+      contents: ssa.Write(input: matched_absent, output: matched_contents),
+      source_contents: joined,
+    ),
+  )
+  let tag = load(mut builder, join, address: matched_address, contents: matched_contents)
+  let is_error = is_less(mut builder, zero, right: tag)
+  mut builder.finish_block(join, branch(is_error, yes: err_read, no: ok_read))
+  let loaded_first = load(
+    mut builder,
+    ok_read,
+    address: field(mut builder, matched_address, offset: 8),
+    contents: matched_contents,
+  )
+  let loaded_second = load(
+    mut builder,
+    ok_read,
+    address: field(mut builder, matched_address, offset: 16),
+    contents: matched_contents,
+  )
+  let sum = add(mut builder, loaded_first, right: loaded_second)
+  mut builder.finish_block(ok_read, ssa.Terminator.Return(values: [sum], contents: []))
+  let loaded_error = load(
+    mut builder,
+    err_read,
+    address: field(mut builder, matched_address, offset: 24),
+    contents: matched_contents,
+  )
+  mut builder.finish_block(err_read, ssa.Terminator.Return(values: [loaded_error], contents: []))
+  finish(own builder)
+}
+
+test "a sum type with disjoint branch payloads promotes out of memory" uses Panic, RunForever {
+  let function = build_sum_type_result()
+  let promoted = accept_rewriting(promote_slots(copy function))
+  let accesses = count_steps(promoted, matches: fn(step) { step is Load(..) | Store(..) | Copy(..) })
+  assert accesses == 0
+  assert run(promoted, [1, 10, 25, 99]) == run(function, [1, 10, 25, 99])
+  assert run(promoted, [1, 10, 25, 99]) == Ok([35])
+  assert run(promoted, [0, 10, 25, 99]) == run(function, [0, 10, 25, 99])
+  assert run(promoted, [0, 10, 25, 99]) == Ok([99])
+}
+
+fn build_forwarded_copy() -> ssa.Function
+  uses Panic
+{
+  var builder = start([word, word, word], results: [word])
+  let entry = mut builder.add_block()
+  let first = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let second = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let outside = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let source_slot = mut builder.add_slot(ssa.Slot(bytes: 24, alignment: 8))
+  let target_slot = mut builder.add_slot(ssa.Slot(bytes: 32, alignment: 8))
+  let source_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(source_slot))
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(target_slot))
+  let source_address = mut builder.compute(ssa.Operation.SlotAddress(source_slot))
+  let target_address = mut builder.compute(ssa.Operation.SlotAddress(target_slot))
+  let source_absent = absent(mut builder, entry, source_memory)
+  let target_absent = absent(mut builder, entry, target_memory)
+  let twenty_four = number(mut builder, bits: 24)
+  let with_first = store(mut builder, entry, source_memory, source_address, value: first, contents: source_absent)
+  let with_second = store(
+    mut builder,
+    entry,
+    source_memory,
+    field(mut builder, source_address, offset: 8),
+    value: second,
+    contents: with_first,
+  )
+  let with_outside = store(
+    mut builder,
+    entry,
+    target_memory,
+    field(mut builder, target_address, offset: 24),
+    value: outside,
+    contents: target_absent,
+  )
+  let copied = mut builder.output(ssa.ValueType.Contents(target_memory))
+  mut builder.add_step(
+    entry,
+    ssa.Step.Copy(
+      target: target_address,
+      source: source_address,
+      bytes: twenty_four,
+      contents: ssa.Write(input: with_outside, output: copied),
+      source_contents: with_second,
+    ),
+  )
+  let loaded_first = load(mut builder, entry, address: target_address, contents: copied)
+  let loaded_second = load(
+    mut builder,
+    entry,
+    address: field(mut builder, target_address, offset: 8),
+    contents: copied,
+  )
+  let loaded_outside = load(
+    mut builder,
+    entry,
+    address: field(mut builder, target_address, offset: 24),
+    contents: copied,
+  )
+  let partial = add(mut builder, loaded_first, right: loaded_second)
+  let total = add(mut builder, partial, right: loaded_outside)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [total], contents: []))
+  finish(own builder)
+}
+
+test "loads after a copy forward to stored values and leave the copy dead" uses Panic, RunForever {
+  let function = build_forwarded_copy()
+  let forwarded = accept_rewriting(forward_loads(copy function))
+  assert count_loads(forwarded) == 0
+  let cleaned = accept_rewriting(remove_unused_steps(copy forwarded))
+  let remaining = count_steps(cleaned, matches: fn(step) { step is Load(..) | Store(..) | Copy(..) })
+  assert remaining == 0
+  assert run(cleaned, [10, 20, 30]) == Ok([60])
+}
+
+fn build_copy_after_load() -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer], results: [word])
+  let entry = mut builder.add_block()
+  let source_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let source_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let source_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(source_memory))
+  let target_slot = mut builder.add_slot(ssa.Slot(bytes: 24, alignment: 8))
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(target_slot))
+  let target_address = mut builder.compute(ssa.Operation.SlotAddress(target_slot))
+  let target_absent = absent(mut builder, entry, target_memory)
+  let twenty_four = number(mut builder, bits: 24)
+  let before = load(
+    mut builder,
+    entry,
+    address: field(mut builder, source_address, offset: 8),
+    contents: source_contents,
+  )
+  let copied = mut builder.output(ssa.ValueType.Contents(target_memory))
+  mut builder.add_step(
+    entry,
+    ssa.Step.Copy(
+      target: target_address,
+      source: source_address,
+      bytes: twenty_four,
+      contents: ssa.Write(input: target_absent, output: copied),
+      source_contents,
+    ),
+  )
+  let after = load(
+    mut builder,
+    entry,
+    address: field(mut builder, target_address, offset: 8),
+    contents: copied,
+  )
+  let sum = add(mut builder, before, right: after)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [sum], contents: []))
+  finish(own builder)
+}
+
+test "a load after a copy reuses a dominating load from the source" uses Panic, RunForever {
+  let forwarded = accept_rewriting(forward_loads(build_copy_after_load()))
+  assert count_loads(forwarded) == 1
+  var memory = interpreter.Memory.empty()
+  let buffer = mut memory.allocate(24)
+  mut memory.write(buffer + 8, word: 17)
+  assert run_in(forwarded, mut memory, [buffer]) == Ok([34])
+}
+
+fn build_copied_result() -> ssa.Function
+  uses Panic
+{
+  var builder = start([word], results: [word])
+  let entry = mut builder.add_block()
+  let reads = mut builder.add_block()
+  let skips = mut builder.add_block()
+  let argument = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let zero = number(mut builder, bits: 0)
+  let sixteen = number(mut builder, bits: 16)
+  let passed = mut builder.add_slot(ssa.Slot(bytes: 16, alignment: 8))
+  let passed_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(passed))
+  let passed_address = mut builder.compute(ssa.Operation.SlotAddress(passed))
+  let passed_absent = absent(mut builder, entry, passed_memory)
+  var contents = store(mut builder, entry, passed_memory, passed_address, value: argument, contents: passed_absent)
+  let callee = mut builder.declare(define_silent(symbol.Symbol.Item(high: 0, low: 2), [pointer]))
+  mut builder.add_step(
+    entry,
+    ssa.Step.Call(callee, arguments: [passed_address], results: [], effects: no_effects(), site: None),
+  )
+  var address = passed_address
+  for _ in 0..2
+    invariant entry.index < builder.block_count()
+    invariant reads.index < builder.block_count() && skips.index < builder.block_count()
+  {
+    let slot = mut builder.add_slot(ssa.Slot(bytes: 16, alignment: 8))
+    let region = add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+    let target = mut builder.compute(ssa.Operation.SlotAddress(slot))
+    let initial = absent(mut builder, entry, region)
+    let output = mut builder.output(ssa.ValueType.Contents(region))
+    mut builder.add_step(
+      entry,
+      ssa.Step.Copy(
+        target,
+        source: address,
+        bytes: sixteen,
+        contents: ssa.Write(input: initial, output),
+        source_contents: contents,
+      ),
+    )
+    address = target
+    contents = output
+  }
+  let payload_address = field(mut builder, address, offset: 8)
+  let tag = load(mut builder, entry, address, contents)
+  let has_payload = is_less(mut builder, zero, right: tag)
+  mut builder.finish_block(entry, branch(has_payload, yes: reads, no: skips))
+  let payload = load(mut builder, reads, address: payload_address, contents)
+  mut builder.finish_block(reads, ssa.Terminator.Return(values: [payload], contents: []))
+  mut builder.finish_block(skips, ssa.Terminator.Return(values: [zero], contents: []))
+  finish(own builder)
+}
+
+test "an unwritten payload that two copies carry along is loaded only where it is read" uses Panic {
+  let promoted = accept_rewriting(promote_slots(build_copied_result()))
+  assert promoted.draft().blocks[0].steps.count_where(fn(step) { step is Load(..) }) == 1
+}
+
+fn build_unread_slot() -> ssa.Function
+  uses Panic
+{
+  var builder = start([word], results: [word])
+  let slot = add_word_slot(mut builder)
+  let region = add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let entry = mut builder.add_block()
+  let argument = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let initial = absent(mut builder, entry, region)
+  let address = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let stored = store(mut builder, entry, region, address, argument, initial)
+  mut builder.add_step(entry, ssa.Step.Discard(stored))
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [argument], contents: []))
+  finish(own builder)
+}
+
+test "a store that nothing reads is removed" uses Panic, RunForever {
+  let function = build_unread_slot()
+  let optimized = accept_rewriting(remove_unused_steps(copy function))
+  assert count_stores(function) == 1 && count_stores(optimized) == 0
+  assert run(optimized, [7]) == Ok([7])
+}
+
+fn build_counting_loop(reads_slot: Bool) -> ssa.Function
+  uses Panic
+{
+  var builder = start([word], results: [word])
+  let slot = add_word_slot(mut builder)
+  let region = add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let address = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let zero = number(mut builder, bits: 0)
+  let first = absent(mut builder, entry, region)
+  let initial = store(mut builder, entry, region, address, value: zero, contents: first)
+  mut builder.finish_block(entry, jump(head, [zero, initial]))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let continues = is_less(mut builder, index, right: limit)
+  mut builder.finish_block(head, branch(continues, yes: body, no: done))
+  let three = number(mut builder, bits: 3)
+  let previous = load(mut builder, body, address, contents)
+  let sum = add(mut builder, previous, right: three)
+  let next_contents = store(mut builder, body, region, address, value: sum, contents)
+  let one = number(mut builder, bits: 1)
+  let next = add(mut builder, index, right: one)
+  mut builder.finish_block(body, jump(head, [next, next_contents]))
+  let result = if reads_slot { load(mut builder, done, address, contents) } else { index }
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [result], contents: []))
+  finish(own builder)
+}
+
+test "a store that only its own loop reads is removed" uses Panic, RunForever {
+  let function = build_counting_loop(reads_slot: false)
+  let optimized = accept_rewriting(remove_unused_steps(copy function))
+  assert count_stores(optimized) == 0 && count_loads(optimized) == 0
+  assert optimized.draft().blocks[1].parameters.length() == 1
+  assert run(optimized, [4]) == Ok([4])
+}
+
+test "a store that a later load reads is retained" uses Panic, RunForever {
+  let optimized = accept_rewriting(remove_unused_steps(build_counting_loop(reads_slot: true)))
+  assert count_stores(optimized) == 2 && count_loads(optimized) == 2
+  assert run(optimized, [4]) == Ok([12])
+}
+
+test "a store in returned contents is retained" uses Panic {
+  let optimized = accept_rewriting(remove_unused_steps(accept(examples.lower_row_sum(loads_row_once: true))))
+  assert count_stores(optimized) == 1
+}
+
+test "an unused load is removed" uses Panic {
+  let optimized = accept_rewriting(remove_unused_steps(accept(examples.lower_row_sum(loads_row_once: false))))
+  assert optimized.draft().blocks[0].steps.length() == 1
+}
+
+fn build_external_loop() -> ssa.Function
+  uses Panic
+{
+  var builder = start([], results: [])
+  let region = add_memory(mut builder, ssa.RegionRoot.External)
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  mut builder.finish_block(entry, jump(head, [initial]))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let printed = mut builder.output(ssa.ValueType.Contents(region))
+  call(
+    mut builder,
+    head,
+    name: "print",
+    ssa.MemoryEffects(reads: [], writes: [ssa.Write(input: contents, output: printed)], consumes: [], creates: []),
+  )
+  mut builder.finish_block(head, jump(head, [printed]))
+  finish(own builder)
+}
+
+test "a loop that never returns retains its external writes" uses Panic {
+  let optimized = accept_rewriting(remove_unused_steps(build_external_loop()))
+  assert count_steps(optimized, matches: fn(step) { step is Call(..) }) == 1
+}
+
+test "a call that has no effect and no used result is removed" uses Panic {
+  var builder = start([], results: [])
+  let entry = mut builder.add_block()
+  call(mut builder, entry, name: "measure", no_effects())
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: []))
+  let optimized = accept_rewriting(remove_unused_steps(finish(own builder)))
+  assert optimized.draft().blocks[0].steps.is_empty()
+}
+
+test "a diverging call without effects is retained" uses Panic {
+  var builder = start([], results: [])
+  let entry = mut builder.add_block()
+  let described = signature.Signature.create(signature.Convention.Foreign, [], signature.Outcome.Diverges)
+  let imported = signature.Function.Imported(
+    symbol: symbol.Import(library: None, name: symbol.LinkName("abort"), version: None),
+    signature: own described,
+  )
+  let callee = mut builder.declare(own imported)
+  mut builder.add_step(entry, ssa.Step.Call(callee, arguments: [], results: [], effects: no_effects(), site: None))
+  mut builder.finish_block(entry, ssa.Terminator.Unreachable([]))
+  let optimized = accept_rewriting(remove_unused_steps(finish(own builder)))
+  assert count_steps(optimized, matches: fn(step) { step is Call(..) }) == 1
+}
+
+fn build_unused_division() -> ssa.Function
+  uses Panic
+{
+  let draft = examples.lower_guarded_division(divides_first: false)
+  var changed = copy draft
+  changed.blocks[1].terminator = copy draft.blocks[2].terminator
+  accept(own changed)
+}
+
+test "an unused refinement is removed with the division that it guards" uses Panic, RunForever {
+  let optimized = accept_rewriting(remove_unused_steps(build_unused_division()))
+  assert count_steps(optimized, matches: fn(step) { step is Refine(..) }) == 0
+  assert run(optimized, [12, 4]) == Ok([12])
+}
+
+fn copy_bytes(
+  builder: mut ssa.Builder,
+  block: ssa.BlockId,
+  region: ssa.RegionId,
+  target: ssa.ValueId,
+  source: ssa.ValueId,
+  byte_count: UInt64,
+  contents: ssa.ValueId,
+  source_contents: ssa.ValueId,
+) -> ssa.ValueId
+  requires block.index < builder.block_count()
+  ensures builder.block_count() == old(builder.block_count())
+{
+  let bytes = number(mut builder, bits: byte_count)
+  let output = mut builder.output(ssa.ValueType.Contents(region))
+  mut builder.add_step(
+    block,
+    ssa.Step.Copy(target, source, bytes, contents: ssa.Write(input: contents, output), source_contents),
+  )
+  output
+}
+
+fn build_copy_chain(offset: Int64, bytes: UInt64) -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer, pointer], results: [])
+  let source_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(1))
+  let middle_slot = mut builder.add_slot(ssa.Slot(bytes: 24, alignment: 8))
+  let middle_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(middle_slot))
+  let entry = mut builder.add_block()
+  let source_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let source_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(source_memory))
+  let target_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let middle_address = mut builder.compute(ssa.Operation.SlotAddress(middle_slot))
+  let middle_absent = absent(mut builder, entry, middle_memory)
+  let in_middle = copy_bytes(
+    mut builder,
+    entry,
+    middle_memory,
+    target: middle_address,
+    source: source_address,
+    byte_count: 24,
+    contents: middle_absent,
+    source_contents,
+  )
+  let start_address = if offset == 0 { middle_address } else { field(mut builder, middle_address, offset) }
+  let in_target = copy_bytes(
+    mut builder,
+    entry,
+    target_memory,
+    target: target_address,
+    source: start_address,
+    byte_count: bytes,
+    contents: target_contents,
+    source_contents: in_middle,
+  )
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [source_contents, in_target]))
+  finish(own builder)
+}
+
+test "a chain of copies collapses to the original source" uses Panic, RunForever {
+  let forwarded = accept_rewriting(forward_loads(build_copy_chain(offset: 0, bytes: 24)))
+  let cleaned = accept_rewriting(remove_unused_steps(copy forwarded))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 1
+  var memory = interpreter.Memory.empty()
+  let source = mut memory.allocate(24)
+  let target = mut memory.allocate(24)
+  mut memory.write(source, word: 11)
+  mut memory.write(source + 8, word: 22)
+  mut memory.write(source + 16, word: 33)
+  assert run_in(cleaned, mut memory, [source, target]) == Ok([])
+  assert memory.read(target) == Some(11)
+  assert memory.read(target + 8) == Some(22)
+  assert memory.read(target + 16) == Some(33)
+}
+
+test "a suffix copied from a temporary keeps its offset in the original source" uses Panic, RunForever {
+  let forwarded = accept_rewriting(forward_loads(build_copy_chain(offset: 8, bytes: 16)))
+  let cleaned = accept_rewriting(remove_unused_steps(own forwarded))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 1
+  var memory = interpreter.Memory.empty()
+  let source = mut memory.allocate(24)
+  let target = mut memory.allocate(16)
+  mut memory.write(source, word: 11)
+  mut memory.write(source + 8, word: 22)
+  mut memory.write(source + 16, word: 33)
+  assert run_in(cleaned, mut memory, [source, target]) == Ok([])
+  assert memory.read(target) == Some(22)
+  assert memory.read(target + 8) == Some(33)
+}
+
+fn build_round_trip_copy(overwrites_source: Bool) -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer, word], results: [])
+  let source_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let scratch_slot = mut builder.add_slot(ssa.Slot(bytes: 24, alignment: 8))
+  let scratch_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(scratch_slot))
+  let entry = mut builder.add_block()
+  let source_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let replacement = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let initial_source = mut builder.add_parameter(entry, ssa.ValueType.Contents(source_memory))
+  let scratch_address = mut builder.compute(ssa.Operation.SlotAddress(scratch_slot))
+  let scratch_absent = absent(mut builder, entry, scratch_memory)
+  let in_scratch = copy_bytes(
+    mut builder,
+    entry,
+    scratch_memory,
+    target: scratch_address,
+    source: source_address,
+    byte_count: 24,
+    contents: scratch_absent,
+    source_contents: initial_source,
+  )
+  let current_source = if overwrites_source {
+    store(mut builder, entry, source_memory, source_address, value: replacement, contents: initial_source)
+  } else {
+    initial_source
+  }
+  let restored = copy_bytes(
+    mut builder,
+    entry,
+    source_memory,
+    target: source_address,
+    source: scratch_address,
+    byte_count: 24,
+    contents: current_source,
+    source_contents: in_scratch,
+  )
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [restored]))
+  finish(own builder)
+}
+
+test "a round-trip copy back to an unmodified source is eliminated" uses Panic, RunForever {
+  let forwarded = accept_rewriting(forward_loads(build_round_trip_copy(overwrites_source: false)))
+  let cleaned = accept_rewriting(remove_unused_steps(copy forwarded))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 0
+  var memory = interpreter.Memory.empty()
+  let buffer = mut memory.allocate(24)
+  mut memory.write(buffer, word: 41)
+  mut memory.write(buffer + 8, word: 42)
+  mut memory.write(buffer + 16, word: 43)
+  assert run_in(cleaned, mut memory, [buffer, 99]) == Ok([])
+  assert memory.read(buffer) == Some(41)
+  assert memory.read(buffer + 8) == Some(42)
+  assert memory.read(buffer + 16) == Some(43)
+}
+
+test "a round-trip copy is retained when the source changed in between" uses Panic, RunForever {
+  let forwarded = accept_rewriting(forward_loads(build_round_trip_copy(overwrites_source: true)))
+  let cleaned = accept_rewriting(remove_unused_steps(copy forwarded))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 2
+  var memory = interpreter.Memory.empty()
+  let buffer = mut memory.allocate(24)
+  mut memory.write(buffer, word: 41)
+  mut memory.write(buffer + 8, word: 42)
+  mut memory.write(buffer + 16, word: 43)
+  assert run_in(cleaned, mut memory, [buffer, 99]) == Ok([])
+  assert memory.read(buffer) == Some(41)
+  assert memory.read(buffer + 8) == Some(42)
+  assert memory.read(buffer + 16) == Some(43)
+}
+
+fn build_slot_copied_to_parameter(fills_middle: Bool) -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer, word, word, word], results: [])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let local_slot = mut builder.add_slot(ssa.Slot(bytes: 24, alignment: 8))
+  let local_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(local_slot))
+  let entry = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let first = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let second = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let third = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let target_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let local_address = mut builder.compute(ssa.Operation.SlotAddress(local_slot))
+  let local_absent = absent(mut builder, entry, local_memory)
+  let with_first = store(mut builder, entry, local_memory, local_address, value: first, contents: local_absent)
+  let with_second = if fills_middle {
+    store(
+      mut builder,
+      entry,
+      local_memory,
+      field(mut builder, local_address, offset: 8),
+      value: second,
+      contents: with_first,
+    )
+  } else {
+    with_first
+  }
+  let with_third = store(
+    mut builder,
+    entry,
+    local_memory,
+    field(mut builder, local_address, offset: 16),
+    value: third,
+    contents: with_second,
+  )
+  let written = copy_bytes(
+    mut builder,
+    entry,
+    target_memory,
+    target: target_address,
+    source: local_address,
+    byte_count: 24,
+    contents: target_contents,
+    source_contents: with_third,
+  )
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [written]))
+  finish(own builder)
+}
+
+test "a small local slot copied to parameter memory promotes to scalar stores" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_slot_copied_to_parameter(fills_middle: true)))
+  assert count_steps(promoted, matches: fn(step) { step is Copy(..) }) == 0
+  assert count_stores(promoted) == 3
+  var memory = interpreter.Memory.empty()
+  let target = mut memory.allocate(24)
+  assert run_in(promoted, mut memory, [target, 101, 202, 303]) == Ok([])
+  assert memory.read(target) == Some(101)
+  assert memory.read(target + 8) == Some(202)
+  assert memory.read(target + 16) == Some(303)
+}
+
+test "a local slot with padding gaps copied to parameter memory promotes its live fields" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_slot_copied_to_parameter(fills_middle: false)))
+  assert count_steps(promoted, matches: fn(step) { step is Copy(..) }) == 0
+  assert count_stores(promoted) == 2
+  var memory = interpreter.Memory.empty()
+  let target = mut memory.allocate(24)
+  assert run_in(promoted, mut memory, [target, 101, 202, 303]) == Ok([])
+  assert memory.read(target) == Some(101)
+  assert memory.read(target + 16) == Some(303)
+}
+
+fn build_conditional_slot_copied_to_parameter() -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer, word, word, word], results: [])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let local_slot = mut builder.add_slot(ssa.Slot(bytes: 24, alignment: 8))
+  let local_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(local_slot))
+  let entry = mut builder.add_block()
+  let left = mut builder.add_block()
+  let right = mut builder.add_block()
+  let join = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let flag = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let first = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let second = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let target_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let local_address = mut builder.compute(ssa.Operation.SlotAddress(local_slot))
+  let local_absent = absent(mut builder, entry, local_memory)
+  let zero = number(mut builder, bits: 0)
+  let condition = is_less(mut builder, zero, right: flag)
+  mut builder.finish_block(entry, branch(condition, yes: left, no: right))
+  let left_0 = store(mut builder, left, local_memory, local_address, value: first, contents: local_absent)
+  let left_1 = store(
+    mut builder,
+    left,
+    local_memory,
+    field(mut builder, local_address, offset: 8),
+    value: second,
+    contents: left_0,
+  )
+  let left_2 = store(
+    mut builder,
+    left,
+    local_memory,
+    field(mut builder, local_address, offset: 16),
+    value: number(mut builder, bits: 7),
+    contents: left_1,
+  )
+  mut builder.finish_block(left, jump(join, [left_2]))
+  let right_0 = store(mut builder, right, local_memory, local_address, value: second, contents: local_absent)
+  let right_1 = store(
+    mut builder,
+    right,
+    local_memory,
+    field(mut builder, local_address, offset: 8),
+    value: first,
+    contents: right_0,
+  )
+  let right_2 = store(
+    mut builder,
+    right,
+    local_memory,
+    field(mut builder, local_address, offset: 16),
+    value: number(mut builder, bits: 9),
+    contents: right_1,
+  )
+  mut builder.finish_block(right, jump(join, [right_2]))
+  let joined = mut builder.add_parameter(join, ssa.ValueType.Contents(local_memory))
+  let written = copy_bytes(
+    mut builder,
+    join,
+    target_memory,
+    target: target_address,
+    source: local_address,
+    byte_count: 24,
+    contents: target_contents,
+    source_contents: joined,
+  )
+  mut builder.finish_block(join, ssa.Terminator.Return(values: [], contents: [written]))
+  finish(own builder)
+}
+
+test "a conditional local slot copied to parameter memory promotes through block parameters" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_conditional_slot_copied_to_parameter()))
+  assert count_steps(promoted, matches: fn(step) { step is Copy(..) }) == 0
+  assert count_stores(promoted) == 3
+  var memory = interpreter.Memory.empty()
+  let target = mut memory.allocate(24)
+  assert run_in(promoted, mut memory, [target, 1, 10, 20]) == Ok([])
+  assert memory.read(target) == Some(10)
+  assert memory.read(target + 8) == Some(20)
+  assert memory.read(target + 16) == Some(7)
+  assert run_in(promoted, mut memory, [target, 0, 10, 20]) == Ok([])
+  assert memory.read(target) == Some(20)
+  assert memory.read(target + 8) == Some(10)
+  assert memory.read(target + 16) == Some(9)
+}
+
+fn build_seven_word_slot_copied_to_parameter(intermediate_copies: UInt64) -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer], results: [])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let local_slot = mut builder.add_slot(ssa.Slot(bytes: 56, alignment: 8))
+  let local_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(local_slot))
+  let entry = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let target_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  var source_address = mut builder.compute(ssa.Operation.SlotAddress(local_slot))
+  var source_contents = absent(mut builder, entry, local_memory)
+  for index: UInt64 in 0..7
+    invariant entry.index < builder.block_count()
+  {
+    let offset = (index * 8).to_signed_bits()
+    let field_address = if index == 0 { source_address } else { field(mut builder, source_address, offset) }
+    source_contents = store(
+      mut builder,
+      entry,
+      local_memory,
+      address: field_address,
+      value: number(mut builder, bits: 100 + index),
+      contents: source_contents,
+    )
+  }
+  for _ in 0..intermediate_copies
+    invariant entry.index < builder.block_count()
+  {
+    let next_slot = mut builder.add_slot(ssa.Slot(bytes: 56, alignment: 8))
+    let next_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(next_slot))
+    let next_address = mut builder.compute(ssa.Operation.SlotAddress(next_slot))
+    let next_absent = absent(mut builder, entry, next_memory)
+    source_contents = copy_bytes(
+      mut builder,
+      entry,
+      next_memory,
+      target: next_address,
+      source: source_address,
+      byte_count: 56,
+      contents: next_absent,
+      source_contents,
+    )
+    source_address = next_address
+  }
+  let written = copy_bytes(
+    mut builder,
+    entry,
+    target_memory,
+    target: target_address,
+    source: source_address,
+    byte_count: 56,
+    contents: target_contents,
+    source_contents,
+  )
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [written]))
+  finish(own builder)
+}
+
+test "a 56-byte seven-field slot copied to parameter memory promotes to scalar stores" uses Panic, RunForever {
+  let promoted = accept_rewriting(promote_slots(build_seven_word_slot_copied_to_parameter(intermediate_copies: 2)))
+  assert count_steps(promoted, matches: fn(step) { step is Copy(..) }) == 0
+  assert count_stores(promoted) == 7
+  var memory = interpreter.Memory.empty()
+  let target = mut memory.allocate(56)
+  assert run_in(promoted, mut memory, [target]) == Ok([])
+  for index: UInt64 in 0..7 {
+    assert memory.read(target + 8 * index) == Some(100 + index)
+  }
+}
+
+fn build_zeroed_64_byte_slot_copy(intermediate_copies: UInt64, modifies_target_before_copy: Bool) -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer], results: [])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  var target_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let first_slot = mut builder.add_slot(ssa.Slot(bytes: 64, alignment: 8))
+  let first_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(first_slot))
+  var source_address = mut builder.compute(ssa.Operation.SlotAddress(first_slot))
+  var source_contents = absent(mut builder, entry, first_memory)
+  let zero = number(mut builder, bits: 0)
+  for index: UInt64 in 0..8
+    invariant entry.index < builder.block_count()
+  {
+    let offset = (index * 8).to_signed_bits()
+    let field_address = if index == 0 { source_address } else { field(mut builder, source_address, offset) }
+    source_contents = store(mut builder, entry, first_memory, address: field_address, value: zero, contents: source_contents)
+  }
+  if modifies_target_before_copy {
+    let sentinel = number(mut builder, bits: 77)
+    let first_word = load(mut builder, entry, address: target_address, contents: target_contents)
+    let combined = add(mut builder, first_word, right: sentinel)
+    target_contents = store(mut builder, entry, target_memory, address: target_address, value: combined, contents: target_contents)
+    source_contents = store(mut builder, entry, first_memory, address: source_address, value: combined, contents: source_contents)
+  }
+  for _ in 0..intermediate_copies
+    invariant entry.index < builder.block_count()
+  {
+    let next_slot = mut builder.add_slot(ssa.Slot(bytes: 64, alignment: 8))
+    let next_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(next_slot))
+    let next_address = mut builder.compute(ssa.Operation.SlotAddress(next_slot))
+    let next_absent = absent(mut builder, entry, next_memory)
+    source_contents = copy_bytes(
+      mut builder,
+      entry,
+      next_memory,
+      target: next_address,
+      source: source_address,
+      byte_count: 64,
+      contents: next_absent,
+      source_contents,
+    )
+    source_address = next_address
+  }
+  let written = copy_bytes(
+    mut builder,
+    entry,
+    target_memory,
+    target: target_address,
+    source: source_address,
+    byte_count: 64,
+    contents: target_contents,
+    source_contents,
+  )
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [written]))
+  finish(own builder)
+}
+
+test "a chained 64-byte slot copy eliminates all intermediate copies and writes directly to destination"
+  uses Panic, RunForever
+{
+  let forwarded = accept_rewriting(
+    forward_loads(build_zeroed_64_byte_slot_copy(intermediate_copies: 2, modifies_target_before_copy: false)),
+  )
+  let cleaned = accept_rewriting(remove_unused_steps(copy forwarded))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 0
+  assert count_stores(cleaned) == 8
+  var memory = interpreter.Memory.empty()
+  let target = mut memory.allocate(64)
+  for index: UInt64 in 0..8 {
+    mut memory.write(target + 8 * index, word: 99)
+  }
+  assert run_in(cleaned, mut memory, [target]) == Ok([])
+  for index: UInt64 in 0..8 {
+    assert memory.read(target + 8 * index) == Some(0)
+  }
+}
+
+test "a 64-byte slot copy is not forwarded when destination is accessed between slot writes and copy"
+  uses Panic, RunForever
+{
+  let forwarded = accept_rewriting(
+    forward_loads(build_zeroed_64_byte_slot_copy(intermediate_copies: 0, modifies_target_before_copy: true)),
+  )
+  let cleaned = accept_rewriting(remove_unused_steps(copy forwarded))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 1
+  var memory = interpreter.Memory.empty()
+  let target = mut memory.allocate(64)
+  mut memory.write(target, word: 5)
+  for index: UInt64 in 1..8 {
+    mut memory.write(target + 8 * index, word: 99)
+  }
+  assert run_in(cleaned, mut memory, [target]) == Ok([])
+  assert memory.read(target) == Some(82)
+  for index: UInt64 in 1..8 {
+    assert memory.read(target + 8 * index) == Some(0)
+  }
+}
+
+test "a 64-byte slot zeroed and copied to another 64-byte slot writes directly to the destination slot"
+  uses Panic, RunForever
+{
+  var builder = start([], results: [word])
+  let external = add_memory(mut builder, ssa.RegionRoot.External)
+  let entry = mut builder.add_block()
+  let external_in = mut builder.add_parameter(entry, ssa.ValueType.Contents(external))
+  let source_slot = mut builder.add_slot(ssa.Slot(bytes: 64, alignment: 8))
+  let target_slot = mut builder.add_slot(ssa.Slot(bytes: 64, alignment: 8))
+  let source_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(source_slot))
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(target_slot))
+  let source_address = mut builder.compute(ssa.Operation.SlotAddress(source_slot))
+  let target_address = mut builder.compute(ssa.Operation.SlotAddress(target_slot))
+  var source_contents = absent(mut builder, entry, source_memory)
+  let zero = number(mut builder, bits: 0)
+  for index: UInt64 in 0..8
+    invariant entry.index < builder.block_count()
+  {
+    let offset = (index * 8).to_signed_bits()
+    let field_address = if index == 0 { source_address } else { field(mut builder, source_address, offset) }
+    source_contents = store(mut builder, entry, source_memory, address: field_address, value: zero, contents: source_contents)
+  }
+  let target_absent = absent(mut builder, entry, target_memory)
+  let copied = copy_bytes(
+    mut builder,
+    entry,
+    target_memory,
+    target: target_address,
+    source: source_address,
+    byte_count: 64,
+    contents: target_absent,
+    source_contents,
+  )
+  let described = signature.Signature.create(signature.Convention.Foreign, [pointer], signature.Outcome.Returns([]))
+  let imported = signature.Function.Imported(
+    symbol: symbol.Import(library: None, name: symbol.LinkName("inspect"), version: None),
+    signature: own described,
+  )
+  let callee = mut builder.declare(own imported)
+  let external_out = mut builder.output(ssa.ValueType.Contents(external))
+  mut builder.add_step(
+    entry,
+    ssa.Step.Call(
+      callee,
+      arguments: [target_address],
+      results: [],
+      effects: ssa.MemoryEffects(
+        reads: [copied],
+        writes: [ssa.Write(input: external_in, output: external_out)],
+        consumes: [],
+        creates: [],
+      ),
+      site: None,
+    ),
+  )
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [zero], contents: [external_out]))
+  let forwarded = accept_rewriting(forward_loads(finish(own builder)))
+  let cleaned = accept_rewriting(remove_unused_steps(copy forwarded))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 0
+  assert count_stores(cleaned) == 8
+  assert run(cleaned, []) == Ok([0])
+}
+
+test "a 64-byte slot with more than twelve fields copied to parameter memory stays a copy" uses Panic {
+  var builder = start([pointer], results: [])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let local_slot = mut builder.add_slot(ssa.Slot(bytes: 64, alignment: 4))
+  let local_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(local_slot))
+  let entry = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let target_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let local_address = mut builder.compute(ssa.Operation.SlotAddress(local_slot))
+  var local_contents = absent(mut builder, entry, local_memory)
+  let small_zero = mut builder.compute(ssa.Operation.Constant(type: scalar.Scalar.Integer(scalar.Width.Bits32), bits: 0))
+  for index: UInt64 in 0..16
+    invariant entry.index < builder.block_count()
+  {
+    let offset = (index * 4).to_signed_bits()
+    let field_address = if index == 0 { local_address } else { field(mut builder, local_address, offset) }
+    local_contents = store(mut builder, entry, local_memory, address: field_address, value: small_zero, contents: local_contents)
+  }
+  let written = copy_bytes(
+    mut builder,
+    entry,
+    target_memory,
+    target: target_address,
+    source: local_address,
+    byte_count: 64,
+    contents: target_contents,
+    source_contents: local_contents,
+  )
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [written]))
+  let promoted = accept_rewriting(promote_slots(finish(own builder)))
+  assert count_steps(promoted, matches: fn(step) { step is Copy(..) }) == 1
+}
+
+fn build_load_before_and_inside_loop() -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer, word], results: [word])
+  let region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let header = mut builder.add_block()
+  let body = mut builder.add_block()
+  let exit = mut builder.add_block()
+  let address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let zero = number(mut builder, bits: 0)
+  let one = number(mut builder, bits: 1)
+  let before = load(mut builder, entry, address, contents)
+  mut builder.finish_block(entry, ssa.Terminator.Jump(ssa.Edge(target: header, arguments: [zero, before])))
+  let index = mut builder.add_parameter(header, ssa.ValueType.Scalar(word))
+  let total = mut builder.add_parameter(header, ssa.ValueType.Scalar(word))
+  let condition = is_less(mut builder, index, right: limit)
+  mut builder.finish_block(header, branch(condition, yes: body, no: exit))
+  let inside = load(mut builder, body, address, contents)
+  let next_total = add(mut builder, total, inside)
+  let next_index = add(mut builder, index, one)
+  mut builder.finish_block(body, ssa.Terminator.Jump(ssa.Edge(target: header, arguments: [next_index, next_total])))
+  mut builder.finish_block(exit, ssa.Terminator.Return(values: [total], contents: []))
+  finish(own builder)
+}
+
+fn build_load_before_and_after_loop() -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer, word], results: [word])
+  let region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let header = mut builder.add_block()
+  let body = mut builder.add_block()
+  let exit = mut builder.add_block()
+  let address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let zero = number(mut builder, bits: 0)
+  let one = number(mut builder, bits: 1)
+  let before = load(mut builder, entry, address, contents)
+  mut builder.finish_block(entry, ssa.Terminator.Jump(ssa.Edge(target: header, arguments: [zero, before])))
+  let index = mut builder.add_parameter(header, ssa.ValueType.Scalar(word))
+  let total = mut builder.add_parameter(header, ssa.ValueType.Scalar(word))
+  let condition = is_less(mut builder, index, right: limit)
+  mut builder.finish_block(header, branch(condition, yes: body, no: exit))
+  let next_total = add(mut builder, total, index)
+  let next_index = add(mut builder, index, one)
+  mut builder.finish_block(body, ssa.Terminator.Jump(ssa.Edge(target: header, arguments: [next_index, next_total])))
+  let after = load(mut builder, exit, address, contents)
+  let sum = add(mut builder, total, after)
+  mut builder.finish_block(exit, ssa.Terminator.Return(values: [sum], contents: []))
+  finish(own builder)
+}
+
+test "a load before a loop forwards into the loop body" uses Panic {
+  assert count_loads(accept_rewriting(forward_loads(build_load_before_and_inside_loop()))) == 1
+}
+
+test "a load before a loop does not forward past the loop into a post-loop exit block" uses Panic {
+  assert count_loads(accept_rewriting(forward_loads(build_load_before_and_after_loop()))) == 2
+}
+
+fn build_diamond_64_byte_slot_copy(modifies_destination_on_branch: Bool) -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer, word, word, word], results: [])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let local_slot = mut builder.add_slot(ssa.Slot(bytes: 64, alignment: 8))
+  let local_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(local_slot))
+  let entry = mut builder.add_block()
+  let left = mut builder.add_block()
+  let right = mut builder.add_block()
+  let join = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let flag = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let first = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let second = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let target_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let local_address = mut builder.compute(ssa.Operation.SlotAddress(local_slot))
+  let local_absent = absent(mut builder, entry, local_memory)
+  let zero = number(mut builder, bits: 0)
+  let condition = is_less(mut builder, zero, right: flag)
+  mut builder.finish_block(entry, branch(condition, yes: left, no: right))
+  var left_contents = local_absent
+  for index: UInt64 in 0..8
+    invariant left.index < builder.block_count()
+    invariant right.index < builder.block_count()
+    invariant join.index < builder.block_count()
+  {
+    let offset = (index * 8).to_signed_bits()
+    let field_address = if index == 0 { local_address } else { field(mut builder, local_address, offset) }
+    let value = if index == 0 { first } else { number(mut builder, bits: 100 + index) }
+    left_contents = store(mut builder, left, local_memory, address: field_address, value, contents: left_contents)
+  }
+  var left_target = target_contents
+  if modifies_destination_on_branch {
+    let loaded = load(mut builder, left, address: target_address, contents: left_target)
+    let combined = add(mut builder, loaded, right: first)
+    left_target = store(mut builder, left, target_memory, address: target_address, value: combined, contents: left_target)
+    left_contents = store(mut builder, left, local_memory, address: local_address, value: combined, contents: left_contents)
+  }
+  let left_arguments = if modifies_destination_on_branch { [left_contents, left_target] } else { [left_contents] }
+  mut builder.finish_block(left, jump(join, left_arguments))
+  var right_contents = local_absent
+  for index: UInt64 in 0..8
+    invariant right.index < builder.block_count()
+    invariant join.index < builder.block_count()
+  {
+    let offset = (index * 8).to_signed_bits()
+    let field_address = if index == 0 { local_address } else { field(mut builder, local_address, offset) }
+    let value = if index == 0 { second } else { number(mut builder, bits: 200 + index) }
+    right_contents = store(mut builder, right, local_memory, address: field_address, value, contents: right_contents)
+  }
+  let right_arguments = if modifies_destination_on_branch { [right_contents, target_contents] } else { [right_contents] }
+  mut builder.finish_block(right, jump(join, right_arguments))
+  let joined_local = mut builder.add_parameter(join, ssa.ValueType.Contents(local_memory))
+  let joined_target = if modifies_destination_on_branch {
+    mut builder.add_parameter(join, ssa.ValueType.Contents(target_memory))
+  } else {
+    target_contents
+  }
+  let written = copy_bytes(
+    mut builder,
+    join,
+    target_memory,
+    target: target_address,
+    source: local_address,
+    byte_count: 64,
+    contents: joined_target,
+    source_contents: joined_local,
+  )
+  mut builder.add_step(join, ssa.Step.Discard(joined_local))
+  mut builder.finish_block(join, ssa.Terminator.Return(values: [], contents: [written]))
+  finish(own builder)
+}
+
+test "the slot copy index records each step once per region across branches" uses Panic {
+  let function = build_diamond_64_byte_slot_copy(modifies_destination_on_branch: true)
+  let draft = function.draft()
+  let index = index_slot_copies(draft, refined: addresses.locate_refinements(draft))
+  for region, accesses in index.regions.enumerate() {
+    var expected: List[StepPosition] = []
+    for block, body in draft.blocks.enumerate() {
+      for position, step in body.steps.enumerate() {
+        if step_touches_region(draft.values, step, ssa.RegionId(region)) {
+          mut expected.push(StepPosition(block, index: position))
+        }
+      }
+    }
+    assert accesses.steps == expected
+  }
+}
+
+test "a diamond writing a 64-byte slot before copying to parameter memory writes directly in both branches"
+  uses Panic, RunForever
+{
+  let forwarded = accept_rewriting(forward_loads(build_diamond_64_byte_slot_copy(modifies_destination_on_branch: false)))
+  let cleaned = accept_rewriting(remove_unused_steps(copy forwarded))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 0
+  assert count_stores(cleaned) == 16
+  var memory = interpreter.Memory.empty()
+  let target = mut memory.allocate(64)
+  assert run_in(cleaned, mut memory, [target, 1, 42, 84]) == Ok([])
+  assert memory.read(target) == Some(42)
+  for index: UInt64 in 1..8 {
+    assert memory.read(target + 8 * index) == Some(100 + index)
+  }
+  assert run_in(cleaned, mut memory, [target, 0, 42, 84]) == Ok([])
+  assert memory.read(target) == Some(84)
+  for index: UInt64 in 1..8 {
+    assert memory.read(target + 8 * index) == Some(200 + index)
+  }
+}
+
+test "a diamond modifying destination on one branch preserves the slot copy" uses Panic, RunForever {
+  let forwarded = accept_rewriting(forward_loads(build_diamond_64_byte_slot_copy(modifies_destination_on_branch: true)))
+  let cleaned = accept_rewriting(remove_unused_steps(copy forwarded))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 1
+  var memory = interpreter.Memory.empty()
+  let target = mut memory.allocate(64)
+  mut memory.write(target, word: 5)
+  assert run_in(cleaned, mut memory, [target, 1, 42, 84]) == Ok([])
+  assert memory.read(target) == Some(47)
+  for index: UInt64 in 1..8 {
+    assert memory.read(target + 8 * index) == Some(100 + index)
+  }
+  assert run_in(cleaned, mut memory, [target, 0, 42, 84]) == Ok([])
+  assert memory.read(target) == Some(84)
+  for index: UInt64 in 1..8 {
+    assert memory.read(target + 8 * index) == Some(200 + index)
+  }
+}
+
+fn build_overwritten_private_slot_stores(reads_between: Bool) -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer, word, word], results: [word])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let local_slot = mut builder.add_slot(ssa.Slot(bytes: 64, alignment: 8))
+  let local_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(local_slot))
+  let entry = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let first = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let second = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let target_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let local_address = mut builder.compute(ssa.Operation.SlotAddress(local_slot))
+  var local_contents = absent(mut builder, entry, local_memory)
+  let zero = number(mut builder, bits: 0)
+  for index: UInt64 in 0..8
+    invariant entry.index < builder.block_count()
+  {
+    let offset = (index * 8).to_signed_bits()
+    let field_address = if index == 0 { local_address } else { field(mut builder, local_address, offset) }
+    local_contents = store(mut builder, entry, local_memory, address: field_address, value: zero, contents: local_contents)
+  }
+  let read_before = if reads_between {
+    let loaded = load(mut builder, entry, address: local_address, contents: local_contents)
+    add(mut builder, loaded, right: first)
+  } else {
+    zero
+  }
+  local_contents = store(mut builder, entry, local_memory, address: local_address, value: first, contents: local_contents)
+  local_contents = store(
+    mut builder,
+    entry,
+    local_memory,
+    address: field(mut builder, local_address, offset: 8),
+    value: second,
+    contents: local_contents,
+  )
+  let written = copy_bytes(
+    mut builder,
+    entry,
+    target_memory,
+    target: target_address,
+    source: local_address,
+    byte_count: 64,
+    contents: target_contents,
+    source_contents: local_contents,
+  )
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [read_before], contents: [written]))
+  finish(own builder)
+}
+
+test "overwritten same-block stores to a private slot are eliminated" uses Panic, RunForever {
+  let forwarded = accept_rewriting(forward_loads(build_overwritten_private_slot_stores(reads_between: false)))
+  let cleaned = accept_rewriting(remove_unused_steps(copy forwarded))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 0
+  assert count_stores(cleaned) == 8
+  var memory = interpreter.Memory.empty()
+  let target = mut memory.allocate(64)
+  assert run_in(cleaned, mut memory, [target, 11, 22]) == Ok([0])
+  assert memory.read(target) == Some(11)
+  assert memory.read(target + 8) == Some(22)
+  for index: UInt64 in 2..8 {
+    assert memory.read(target + 8 * index) == Some(0)
+  }
+}
+
+test "a private slot store read before overwrite is preserved by dead store elimination" uses Panic, RunForever {
+  let pruned = accept_rewriting(eliminate_dead_stores(build_overwritten_private_slot_stores(reads_between: true)))
+  assert count_stores(pruned) == 9
+  var memory = interpreter.Memory.empty()
+  let target = mut memory.allocate(64)
+  assert run_in(pruned, mut memory, [target, 11, 22]) == Ok([11])
+  assert memory.read(target) == Some(11)
+  assert memory.read(target + 8) == Some(22)
+  for index: UInt64 in 2..8 {
+    assert memory.read(target + 8 * index) == Some(0)
+  }
+}
+
+fn build_early_exit_loads() -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer, word], results: [word])
+  let region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let non_empty = mut builder.add_block()
+  let empty = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let length = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let first = load(mut builder, entry, address: field(mut builder, base, offset: 8), contents)
+  let second = load(mut builder, entry, address: field(mut builder, base, offset: 16), contents)
+  let sum = add(mut builder, first, right: second)
+  let zero = number(mut builder, bits: 0)
+  let has_entries = is_less(mut builder, zero, right: length)
+  mut builder.finish_block(entry, branch(has_entries, yes: non_empty, no: empty))
+  mut builder.finish_block(non_empty, ssa.Terminator.Return(values: [sum], contents: []))
+  mut builder.finish_block(empty, ssa.Terminator.Return(values: [zero], contents: []))
+  finish(own builder)
+}
+
+test "a load in the entry block used only in one branch sinks into that branch" uses Panic, RunForever {
+  let optimized = accept_rewriting(forward_loads(build_early_exit_loads()))
+  assert optimized.draft().blocks[0].steps.count_where(fn(step) { step is Load(..) }) == 0
+  assert optimized.draft().blocks[1].steps.count_where(fn(step) { step is Load(..) }) == 2
+  assert count_loads(optimized) == 2
+  var memory = interpreter.Memory.empty()
+  let record = mut memory.allocate(24)
+  mut memory.write(record + 8, word: 17)
+  mut memory.write(record + 16, word: 25)
+  assert run_in(optimized, mut memory, [record, 0]) == Ok([0])
+  assert run_in(optimized, mut memory, [record, 1]) == Ok([42])
+}
+
+fn build_load_before_store_and_branch() -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer, word, word], results: [word])
+  let region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let non_empty = mut builder.add_block()
+  let empty = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let flag = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let replacement = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let before = load(mut builder, entry, address: base, contents)
+  let written = store(mut builder, entry, region, address: base, value: replacement, contents)
+  let zero = number(mut builder, bits: 0)
+  let condition = is_less(mut builder, zero, right: flag)
+  mut builder.finish_block(entry, branch(condition, yes: non_empty, no: empty))
+  mut builder.finish_block(non_empty, ssa.Terminator.Return(values: [before], contents: [written]))
+  mut builder.finish_block(empty, ssa.Terminator.Return(values: [zero], contents: [written]))
+  finish(own builder)
+}
+
+test "a load before a store to the same region does not sink past the store" uses Panic, RunForever {
+  let optimized = accept_rewriting(forward_loads(build_load_before_store_and_branch()))
+  assert optimized.draft().blocks[0].steps.count_where(fn(step) { step is Load(..) }) == 1
+  assert optimized.draft().blocks[1].steps.count_where(fn(step) { step is Load(..) }) == 0
+  var memory = interpreter.Memory.empty()
+  let cell = mut memory.allocate(8)
+  mut memory.write(cell, word: 42)
+  assert run_in(optimized, mut memory, [cell, 1, 99]) == Ok([42])
+  assert memory.read(cell) == Some(99)
+}
+
+fn build_load_before_loop_used_in_body() -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer, word], results: [word])
+  let region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let header = mut builder.add_block()
+  let body = mut builder.add_block()
+  let exit = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let invariant_value = load(mut builder, entry, address: base, contents)
+  let zero = number(mut builder, bits: 0)
+  let one = number(mut builder, bits: 1)
+  mut builder.finish_block(entry, jump(header, [zero, zero]))
+  let index = mut builder.add_parameter(header, ssa.ValueType.Scalar(word))
+  let total = mut builder.add_parameter(header, ssa.ValueType.Scalar(word))
+  let condition = is_less(mut builder, index, right: limit)
+  mut builder.finish_block(header, branch(condition, yes: body, no: exit))
+  let next_total = add(mut builder, total, right: invariant_value)
+  let next_index = add(mut builder, index, right: one)
+  mut builder.finish_block(body, jump(header, [next_index, next_total]))
+  mut builder.finish_block(exit, ssa.Terminator.Return(values: [total], contents: []))
+  finish(own builder)
+}
+
+test "a load before a loop used only inside the loop does not sink into the loop" uses Panic, RunForever {
+  let optimized = accept_rewriting(forward_loads(build_load_before_loop_used_in_body()))
+  assert optimized.draft().blocks[0].steps.count_where(fn(step) { step is Load(..) }) == 1
+  assert count_loads(optimized) == 1
+  var memory = interpreter.Memory.empty()
+  let cell = mut memory.allocate(8)
+  mut memory.write(cell, word: 7)
+  assert run_in(optimized, mut memory, [cell, 4]) == Ok([28])
+}
+
+test "a join cannot reuse contents discarded on every incoming path" uses Panic, RunForever {
+  var builder = start([pointer, word], results: [word])
+  let region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let slot = add_word_slot(mut builder)
+  let local = add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let entry = mut builder.add_block()
+  let first = mut builder.add_block()
+  let second = mut builder.add_block()
+  let join = mut builder.add_block()
+  let source = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let target = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let initial = absent(mut builder, entry, local)
+  let saved = copy_bytes(
+    mut builder, entry, local, target, source, byte_count: 8, contents: initial, source_contents: contents,
+  )
+  let zero = number(mut builder, bits: 0)
+  let condition = is_less(mut builder, zero, right: limit)
+  mut builder.finish_block(entry, branch(condition, yes: first, no: second))
+  for arm in [first, second]
+    invariant join.index < builder.block_count()
+    invariant first.index < builder.block_count() && second.index < builder.block_count()
+  {
+    mut builder.add_step(arm, ssa.Step.Discard(contents))
+    mut builder.finish_block(arm, jump(join, []))
+  }
+  let output = add_word_slot(mut builder)
+  let returned = add_memory(mut builder, ssa.RegionRoot.SlotMemory(output))
+  let address = mut builder.compute(ssa.Operation.SlotAddress(output))
+  let empty = absent(mut builder, join, returned)
+  let copied = copy_bytes(
+    mut builder, join, returned, target: address, source: target, byte_count: 8, contents: empty, source_contents: saved,
+  )
+  let result = load(mut builder, join, address, contents: copied)
+  mut builder.finish_block(join, ssa.Terminator.Return(values: [result], contents: []))
+  let forwarded = accept_rewriting(forward_loads(finish(own builder)))
+  var memory = interpreter.Memory.empty()
+  let buffer = mut memory.allocate(8)
+  mut memory.write(buffer, word: 41)
+  assert run_in(forwarded, mut memory, [buffer, 0]) == Ok([41])
+  assert run_in(forwarded, mut memory, [buffer, 1]) == Ok([41])
+}
+
+fn declare_out_writer(builder: mut ssa.Builder, name: own symbol.LinkName) -> ssa.Callee
+  ensures builder.block_count() == old(builder.block_count())
+{
+  let described = signature.Signature.create(signature.Convention.Foreign, [pointer], signature.Outcome.Returns([]))
+  let imported = signature.Function.Imported(
+    symbol: symbol.Import(library: None, own name, version: None),
+    signature: own described,
+  )
+  mut builder.declare(own imported)
+}
+
+fn build_call_slot(passes_slot_to_cleanup: Bool) -> ssa.Function
+  uses Panic
+{
+  var builder = start([pointer], results: [])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let external = add_memory(mut builder, ssa.RegionRoot.External)
+  let temp_slot = mut builder.add_slot(ssa.Slot(bytes: 72, alignment: 8))
+  let temp_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(temp_slot))
+  let entry = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let target_in = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let external_in = mut builder.add_parameter(entry, ssa.ValueType.Contents(external))
+  let temp_address = mut builder.compute(ssa.Operation.SlotAddress(temp_slot))
+  let temp_absent = absent(mut builder, entry, temp_memory)
+  let temp_written = mut builder.output(ssa.ValueType.Contents(temp_memory))
+  let producer = declare_out_writer(mut builder, name: symbol.LinkName("produce"))
+  mut builder.add_step(
+    entry,
+    ssa.Step.Call(
+      callee: producer,
+      arguments: [temp_address],
+      results: [],
+      effects: ssa.MemoryEffects(
+        reads: [],
+        writes: [ssa.Write(input: temp_absent, output: temp_written)],
+        consumes: [],
+        creates: [],
+      ),
+      site: None,
+    ),
+  )
+  let target_out = copy_bytes(
+    mut builder,
+    entry,
+    target_memory,
+    target: target_address,
+    source: temp_address,
+    byte_count: 72,
+    contents: target_in,
+    source_contents: temp_written,
+  )
+  mut builder.add_step(entry, ssa.Step.Discard(temp_written))
+  let cleanup_sig = signature.Signature.create(
+    signature.Convention.Foreign,
+    if passes_slot_to_cleanup { [pointer] } else { [] },
+    signature.Outcome.Returns([]),
+  )
+  let cleanup = mut builder.declare(
+    signature.Function.Imported(
+      symbol: symbol.Import(library: None, name: symbol.LinkName("cleanup"), version: None),
+      signature: own cleanup_sig,
+    ),
+  )
+  let external_out = mut builder.output(ssa.ValueType.Contents(external))
+  mut builder.add_step(
+    entry,
+    ssa.Step.Call(
+      callee: cleanup,
+      arguments: if passes_slot_to_cleanup { [temp_address] } else { [] },
+      results: [],
+      effects: ssa.MemoryEffects(
+        reads: [],
+        writes: [ssa.Write(input: external_in, output: external_out)],
+        consumes: [],
+        creates: [],
+      ),
+      site: None,
+    ),
+  )
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [target_out, external_out]))
+  finish(own builder)
+}
+
+test "a call argument outside the slot region prevents redirecting the producer" uses Panic {
+  let optimized = accept_rewriting(forward_loads(build_call_slot(passes_slot_to_cleanup: true)))
+  assert count_steps(optimized, matches: fn(step) { step is Copy(..) }) == 1
+}
+
+test "a call writing a private slot copied to a return parameter writes directly to the parameter"
+  uses Panic, RunForever
+{
+  let optimized = accept_rewriting(forward_loads(build_call_slot(passes_slot_to_cleanup: false)))
+  let cleaned = accept_rewriting(remove_unused_steps(copy optimized))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 0
+  let draft = cleaned.draft()
+  let Some(Call(arguments, ..)) = draft.blocks[0].steps.find(fn(step) { step is Call(..) }) else {
+    Panic.crash("expected rewritten producer call")
+  }
+  assert arguments == [draft.blocks[0].parameters[0]]
+}
+
+test "calls in both branches writing a private slot copied to a destination write directly to the destination"
+  uses Panic, RunForever
+{
+  var builder = start([pointer, word], results: [])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let temp_slot = mut builder.add_slot(ssa.Slot(bytes: 72, alignment: 8))
+  let temp_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(temp_slot))
+  let entry = mut builder.add_block()
+  let left = mut builder.add_block()
+  let right = mut builder.add_block()
+  let join = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let flag = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let target_in = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let temp_address = mut builder.compute(ssa.Operation.SlotAddress(temp_slot))
+  let temp_absent = absent(mut builder, entry, temp_memory)
+  let zero = number(mut builder, bits: 0)
+  let condition = is_less(mut builder, flag, right: zero)
+  mut builder.finish_block(entry, branch(condition, yes: left, no: right))
+  let left_producer = declare_out_writer(mut builder, name: symbol.LinkName("produce_left"))
+  let left_out = mut builder.output(ssa.ValueType.Contents(temp_memory))
+  mut builder.add_step(
+    left,
+    ssa.Step.Call(
+      callee: left_producer,
+      arguments: [temp_address],
+      results: [],
+      effects: ssa.MemoryEffects(
+        reads: [],
+        writes: [ssa.Write(input: temp_absent, output: left_out)],
+        consumes: [],
+        creates: [],
+      ),
+      site: None,
+    ),
+  )
+  mut builder.finish_block(left, jump(join, [left_out]))
+  let right_producer = declare_out_writer(mut builder, name: symbol.LinkName("produce_right"))
+  let right_out = mut builder.output(ssa.ValueType.Contents(temp_memory))
+  mut builder.add_step(
+    right,
+    ssa.Step.Call(
+      callee: right_producer,
+      arguments: [temp_address],
+      results: [],
+      effects: ssa.MemoryEffects(
+        reads: [],
+        writes: [ssa.Write(input: temp_absent, output: right_out)],
+        consumes: [],
+        creates: [],
+      ),
+      site: None,
+    ),
+  )
+  mut builder.finish_block(right, jump(join, [right_out]))
+  let joined_temp = mut builder.add_parameter(join, ssa.ValueType.Contents(temp_memory))
+  let target_out = copy_bytes(
+    mut builder,
+    join,
+    target_memory,
+    target: target_address,
+    source: temp_address,
+    byte_count: 72,
+    contents: target_in,
+    source_contents: joined_temp,
+  )
+  mut builder.add_step(join, ssa.Step.Discard(joined_temp))
+  mut builder.finish_block(join, ssa.Terminator.Return(values: [], contents: [target_out]))
+  let optimized = accept_rewriting(forward_loads(finish(own builder)))
+  let cleaned = accept_rewriting(remove_unused_steps(copy optimized))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 0
+  assert count_steps(cleaned, matches: fn(step) { step is Call(..) }) == 2
+}
+
+test "a call that reads the destination region is not rewritten by call-slot elimination"
+  uses Panic, RunForever
+{
+  var builder = start([pointer], results: [])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let temp_slot = mut builder.add_slot(ssa.Slot(bytes: 72, alignment: 8))
+  let temp_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(temp_slot))
+  let entry = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let target_in = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let temp_address = mut builder.compute(ssa.Operation.SlotAddress(temp_slot))
+  let temp_absent = absent(mut builder, entry, temp_memory)
+  let temp_written = mut builder.output(ssa.ValueType.Contents(temp_memory))
+  let sig = signature.Signature.create(signature.Convention.Foreign, [pointer, pointer], signature.Outcome.Returns([]))
+  let producer = mut builder.declare(
+    signature.Function.Imported(
+      symbol: symbol.Import(library: None, name: symbol.LinkName("transform"), version: None),
+      signature: own sig,
+    ),
+  )
+  mut builder.add_step(
+    entry,
+    ssa.Step.Call(
+      callee: producer,
+      arguments: [temp_address, target_address],
+      results: [],
+      effects: ssa.MemoryEffects(
+        reads: [target_in],
+        writes: [ssa.Write(input: temp_absent, output: temp_written)],
+        consumes: [],
+        creates: [],
+      ),
+      site: None,
+    ),
+  )
+  let target_out = copy_bytes(
+    mut builder,
+    entry,
+    target_memory,
+    target: target_address,
+    source: temp_address,
+    byte_count: 72,
+    contents: target_in,
+    source_contents: temp_written,
+  )
+  mut builder.add_step(entry, ssa.Step.Discard(temp_written))
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [target_out]))
+  let optimized = accept_rewriting(forward_loads(finish(own builder)))
+  let cleaned = accept_rewriting(remove_unused_steps(copy optimized))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 1
+}
+
+test "a call writing a private slot that is only partially copied is not rewritten"
+  uses Panic, RunForever
+{
+  var builder = start([pointer], results: [])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let temp_slot = mut builder.add_slot(ssa.Slot(bytes: 72, alignment: 8))
+  let temp_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(temp_slot))
+  let entry = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let target_in = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let temp_address = mut builder.compute(ssa.Operation.SlotAddress(temp_slot))
+  let temp_absent = absent(mut builder, entry, temp_memory)
+  let temp_written = mut builder.output(ssa.ValueType.Contents(temp_memory))
+  let producer = declare_out_writer(mut builder, name: symbol.LinkName("produce"))
+  mut builder.add_step(
+    entry,
+    ssa.Step.Call(
+      callee: producer,
+      arguments: [temp_address],
+      results: [],
+      effects: ssa.MemoryEffects(
+        reads: [],
+        writes: [ssa.Write(input: temp_absent, output: temp_written)],
+        consumes: [],
+        creates: [],
+      ),
+      site: None,
+    ),
+  )
+  let target_out = copy_bytes(
+    mut builder,
+    entry,
+    target_memory,
+    target: target_address,
+    source: temp_address,
+    byte_count: 32,
+    contents: target_in,
+    source_contents: temp_written,
+  )
+  mut builder.add_step(entry, ssa.Step.Discard(temp_written))
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [target_out]))
+  let optimized = accept_rewriting(forward_loads(finish(own builder)))
+  let cleaned = accept_rewriting(remove_unused_steps(copy optimized))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 1
+}
+
+test "a call creating a private slot copied to a return parameter writes directly to the parameter"
+  uses Panic, RunForever
+{
+  var builder = start([pointer], results: [])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let temp_slot = mut builder.add_slot(ssa.Slot(bytes: 72, alignment: 8))
+  let temp_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(temp_slot))
+  let entry = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let target_in = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let temp_address = mut builder.compute(ssa.Operation.SlotAddress(temp_slot))
+  let temp_created = mut builder.output(ssa.ValueType.Contents(temp_memory))
+  let producer = declare_out_writer(mut builder, name: symbol.LinkName("produce_fresh"))
+  mut builder.add_step(
+    entry,
+    ssa.Step.Call(
+      callee: producer,
+      arguments: [temp_address],
+      results: [],
+      effects: ssa.MemoryEffects(
+        reads: [],
+        writes: [],
+        consumes: [],
+        creates: [temp_created],
+      ),
+      site: None,
+    ),
+  )
+  let target_out = copy_bytes(
+    mut builder,
+    entry,
+    target_memory,
+    target: target_address,
+    source: temp_address,
+    byte_count: 72,
+    contents: target_in,
+    source_contents: temp_created,
+  )
+  mut builder.add_step(entry, ssa.Step.Discard(temp_created))
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [target_out]))
+  let optimized = accept_rewriting(forward_loads(finish(own builder)))
+  let cleaned = accept_rewriting(remove_unused_steps(copy optimized))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 0
+  let draft = cleaned.draft()
+  let Some(Call(arguments, effects, ..)) = draft.blocks[0].steps.find(fn(step) { step is Call(..) }) else {
+    Panic.crash("expected rewritten producer call")
+  }
+  assert arguments == [draft.blocks[0].parameters[0]]
+  assert effects.creates.is_empty()
+  assert effects.writes.length() == 1
+}
+
+test "calls in branches with separate absent steps and byte-slice slot regions write directly to the destination"
+  uses Panic, RunForever
+{
+  var builder = start([pointer, word], results: [])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let temp_slot = mut builder.add_slot(ssa.Slot(bytes: 72, alignment: 8))
+  let temp_memory = mut builder.add_region(
+    ssa.Region([
+      ssa.Place(
+        root: ssa.RegionRoot.SlotMemory(temp_slot),
+        path: [signature.PathStep.Bytes(offset: 0, length: 72)],
+        extent: signature.Extent.Exact,
+      ),
+    ]),
+  )
+  let entry = mut builder.add_block()
+  let left = mut builder.add_block()
+  let right = mut builder.add_block()
+  let join = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let flag = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let target_in = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let temp_address = mut builder.compute(ssa.Operation.SlotAddress(temp_slot))
+  let zero = number(mut builder, bits: 0)
+  let condition = is_less(mut builder, flag, right: zero)
+  mut builder.finish_block(entry, branch(condition, yes: left, no: right))
+  let left_absent = absent(mut builder, left, temp_memory)
+  let left_producer = declare_out_writer(mut builder, name: symbol.LinkName("produce_left_branch"))
+  let left_out = mut builder.output(ssa.ValueType.Contents(temp_memory))
+  mut builder.add_step(
+    left,
+    ssa.Step.Call(
+      callee: left_producer,
+      arguments: [temp_address],
+      results: [],
+      effects: ssa.MemoryEffects(
+        reads: [],
+        writes: [ssa.Write(input: left_absent, output: left_out)],
+        consumes: [],
+        creates: [],
+      ),
+      site: None,
+    ),
+  )
+  mut builder.finish_block(left, jump(join, [left_out]))
+  let right_absent = absent(mut builder, right, temp_memory)
+  let right_producer = declare_out_writer(mut builder, name: symbol.LinkName("produce_right_branch"))
+  let right_out = mut builder.output(ssa.ValueType.Contents(temp_memory))
+  mut builder.add_step(
+    right,
+    ssa.Step.Call(
+      callee: right_producer,
+      arguments: [temp_address],
+      results: [],
+      effects: ssa.MemoryEffects(
+        reads: [],
+        writes: [ssa.Write(input: right_absent, output: right_out)],
+        consumes: [],
+        creates: [],
+      ),
+      site: None,
+    ),
+  )
+  mut builder.finish_block(right, jump(join, [right_out]))
+  let joined_temp = mut builder.add_parameter(join, ssa.ValueType.Contents(temp_memory))
+  let target_out = copy_bytes(
+    mut builder,
+    join,
+    target_memory,
+    target: target_address,
+    source: temp_address,
+    byte_count: 72,
+    contents: target_in,
+    source_contents: joined_temp,
+  )
+  mut builder.add_step(join, ssa.Step.Discard(joined_temp))
+  mut builder.finish_block(join, ssa.Terminator.Return(values: [], contents: [target_out]))
+  let optimized = accept_rewriting(forward_loads(finish(own builder)))
+  let cleaned = accept_rewriting(remove_unused_steps(copy optimized))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 0
+  assert count_steps(cleaned, matches: fn(step) { step is Call(..) }) == 2
+}
+
+test "a padded struct with UInt8 at 0 and UInt64 at 8 promotes across a boundary copy" uses Panic {
+  var builder = start([pointer, scalar.Scalar.Integer(scalar.Width.Bits8), word], results: [])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let local_slot = mut builder.add_slot(ssa.Slot(bytes: 16, alignment: 8))
+  let local_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(local_slot))
+  let entry = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let tag = mut builder.add_parameter(entry, ssa.ValueType.Scalar(scalar.Scalar.Integer(scalar.Width.Bits8)))
+  let payload = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let target_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let local_address = mut builder.compute(ssa.Operation.SlotAddress(local_slot))
+  let local_absent = absent(mut builder, entry, local_memory)
+  let with_tag = store(mut builder, entry, local_memory, local_address, value: tag, contents: local_absent)
+  let with_payload = store(
+    mut builder,
+    entry,
+    local_memory,
+    field(mut builder, local_address, offset: 8),
+    value: payload,
+    contents: with_tag,
+  )
+  let written = copy_bytes(
+    mut builder,
+    entry,
+    target_memory,
+    target: target_address,
+    source: local_address,
+    byte_count: 16,
+    contents: target_contents,
+    source_contents: with_payload,
+  )
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [written]))
+  let promoted = accept_rewriting(promote_slots(finish(own builder)))
+  assert count_steps(promoted, matches: fn(step) { step is Copy(..) }) == 0
+  assert count_stores(promoted) == 2
+}
+
+test "an unpromotable slot does not prevent promoting an unrelated slot in the same region" uses Panic, RunForever {
+  var builder = start([word, word], results: [word])
+  let dynamic_slot = mut builder.add_slot(ssa.Slot(bytes: 16, alignment: 8))
+  let scalar_slot = mut builder.add_slot(ssa.Slot(bytes: 8, alignment: 8))
+  let shared_memory = mut builder.add_region(
+    ssa.Region(places: [
+      ssa.Place(
+        root: ssa.RegionRoot.SlotMemory(dynamic_slot),
+        path: [signature.PathStep.Bytes(offset: 0, length: 16)],
+        extent: signature.Extent.Exact,
+      ),
+      ssa.Place(
+        root: ssa.RegionRoot.SlotMemory(scalar_slot),
+        path: [signature.PathStep.Bytes(offset: 0, length: 8)],
+        extent: signature.Extent.Exact,
+      ),
+    ]),
+  )
+  let entry = mut builder.add_block()
+  let index = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let value = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let dynamic_base = mut builder.compute(ssa.Operation.SlotAddress(dynamic_slot))
+  let scalar_address = mut builder.compute(ssa.Operation.SlotAddress(scalar_slot))
+  let dynamic_element = mut builder.compute(
+    ssa.Operation.ElementAddress(base: dynamic_base, index, stride: 8, offset: 0),
+  )
+  let initial = absent(mut builder, entry, shared_memory)
+  let after_dynamic_store = store(mut builder, entry, shared_memory, dynamic_element, value: index, contents: initial)
+  let after_scalar_store = store(
+    mut builder,
+    entry,
+    shared_memory,
+    scalar_address,
+    value,
+    contents: after_dynamic_store,
+  )
+  let loaded_dynamic = load(mut builder, entry, dynamic_element, contents: after_scalar_store)
+  let loaded_scalar = load(mut builder, entry, scalar_address, contents: after_scalar_store)
+  let sum = add(mut builder, left: loaded_dynamic, right: loaded_scalar)
+  mut builder.add_step(entry, ssa.Step.Discard(after_scalar_store))
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [sum], contents: []))
+  let promoted = accept_rewriting(promote_slots(finish(own builder)))
+  assert count_stores(promoted) == 1
+  assert count_loads(promoted) == 1
+  assert run(promoted, [0, 42]) == Ok([42])
+}
+
+test "a copy destination kills an overwritten prior store in dead store elimination" uses Panic {
+  var builder = start([pointer, pointer, word], results: [])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let source_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(1))
+  let entry = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let source_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let value = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let target_in = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let source_in = mut builder.add_parameter(entry, ssa.ValueType.Contents(source_memory))
+  let dead_store = store(mut builder, entry, target_memory, target_address, value, contents: target_in)
+  let copied = copy_bytes(
+    mut builder,
+    entry,
+    target_memory,
+    target: target_address,
+    source: source_address,
+    byte_count: 16,
+    contents: dead_store,
+    source_contents: source_in,
+  )
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [copied]))
+  let cleaned = accept_rewriting(eliminate_dead_stores(finish(own builder)))
+  assert count_stores(cleaned) == 0
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 1
+}
+
+test "a copy source preserves only overlapping prior stores in dead store elimination" uses Panic {
+  var builder = start([pointer, pointer, word, word], results: [])
+  let source_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(1))
+  let entry = mut builder.add_block()
+  let source_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let first = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let second = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let source_in = mut builder.add_parameter(entry, ssa.ValueType.Contents(source_memory))
+  let target_in = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let second_field = field(mut builder, source_address, offset: 8)
+  let dead_second = store(mut builder, entry, source_memory, second_field, value: first, contents: source_in)
+  let live_first = store(mut builder, entry, source_memory, source_address, value: first, contents: dead_second)
+  let copied = copy_bytes(
+    mut builder,
+    entry,
+    target_memory,
+    target: target_address,
+    source: source_address,
+    byte_count: 8,
+    contents: target_in,
+    source_contents: live_first,
+  )
+  let final_second = store(mut builder, entry, source_memory, second_field, value: second, contents: live_first)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [copied, final_second]))
+  let cleaned = accept_rewriting(eliminate_dead_stores(finish(own builder)))
+  assert count_stores(cleaned) == 2
+}
+
+test "stores to a private slot before discard or return are eliminated" uses Panic {
+  var builder = start([word], results: [word])
+  let slot = mut builder.add_slot(ssa.Slot(bytes: 8, alignment: 8))
+  let slot_memory = add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let entry = mut builder.add_block()
+  let value = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let address = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let initial = absent(mut builder, entry, slot_memory)
+  let written = store(mut builder, entry, slot_memory, address, value, contents: initial)
+  mut builder.add_step(entry, ssa.Step.Discard(written))
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [value], contents: []))
+  let cleaned = accept_rewriting(eliminate_dead_stores(finish(own builder)))
+  assert count_stores(cleaned) == 0
+}
+
+test "an overwritten store to parameter memory within a block is eliminated" uses Panic, RunForever {
+  var builder = start([pointer, word, word], results: [])
+  let memory_region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let first = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let second = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(memory_region))
+  let dead = store(mut builder, entry, memory_region, address, value: first, contents)
+  let live = store(mut builder, entry, memory_region, address, value: second, contents: dead)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [live]))
+  let cleaned = accept_rewriting(eliminate_dead_stores(finish(own builder)))
+  assert count_stores(cleaned) == 1
+  var memory = interpreter.Memory.empty()
+  let base = mut memory.allocate(8)
+  assert run_in(cleaned, mut memory, [base, 11, 22]) == Ok([])
+  assert memory.read(base) == Some(22)
+}
+
+test "a load sinks across a disjoint store in the same region" uses Panic, RunForever {
+  var builder = start([pointer, word, word], results: [word])
+  let memory_region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let used = mut builder.add_block()
+  let skipped = mut builder.add_block()
+  let address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let flag = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let written_value = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(memory_region))
+  let loaded = load(mut builder, entry, address, contents)
+  let other_field = field(mut builder, address, offset: 8)
+  let after_store = store(mut builder, entry, memory_region, other_field, value: written_value, contents)
+  let zero = number(mut builder, bits: 0)
+  let condition = is_less(mut builder, zero, right: flag)
+  mut builder.finish_block(entry, branch(condition, yes: used, no: skipped))
+  mut builder.finish_block(used, ssa.Terminator.Return(values: [loaded], contents: [after_store]))
+  mut builder.finish_block(skipped, ssa.Terminator.Return(values: [zero], contents: [after_store]))
+  let sunk = accept_rewriting(sink_loads(finish(own builder)))
+  assert sunk.draft().blocks[0].steps.all(fn(step) { !(step is Load(..)) })
+  assert sunk.draft().blocks[1].steps.any(fn(step) { step is Load(..) })
+  var memory = interpreter.Memory.empty()
+  let base = mut memory.allocate(16)
+  mut memory.write(base, word: 77)
+  mut memory.write(base + 8, word: 0)
+  assert run_in(sunk, mut memory, [base, 1, 99]) == Ok([77])
+  assert memory.read(base + 8) == Some(99)
+}
+
+test "a Float64 store forwards to a 64-bit integer load via bitcast" uses Panic {
+  var builder = start([pointer, scalar.Scalar.Float64], results: [word])
+  let memory_region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let value = mut builder.add_parameter(entry, ssa.ValueType.Scalar(scalar.Scalar.Float64))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(memory_region))
+  let written = store(mut builder, entry, memory_region, address, value, contents)
+  let loaded = load(mut builder, entry, address, contents: written)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [loaded], contents: [written]))
+  let forwarded = accept_rewriting(forward_loads(finish(own builder)))
+  assert count_loads(forwarded) == 0
+  assert forwarded.draft().values.any(fn(v) {
+    v is Computed(Convert(conversion: FloatToBits(Double), ..))
+  })
+}
+
+test "a zero store forwards zero to a narrower sub-word load" uses Panic {
+  var builder = start([pointer], results: [scalar.Scalar.Integer(scalar.Width.Bits8)])
+  let memory_region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(memory_region))
+  let zero = number(mut builder, bits: 0)
+  let written = store(mut builder, entry, memory_region, address, value: zero, contents)
+  let byte_address = field(mut builder, address, offset: 4)
+  let loaded = mut builder.output(ssa.ValueType.Scalar(scalar.Scalar.Integer(scalar.Width.Bits8)))
+  mut builder.add_step(entry, ssa.Step.Load(output: loaded, address: byte_address, contents: written))
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [loaded], contents: [written]))
+  let forwarded = accept_rewriting(forward_loads(finish(own builder)))
+  assert count_loads(forwarded) == 0
+}
+
+fn build_subword_load(load_width: scalar.Width, offset: Int64) -> ssa.Function
+  uses Panic
+{
+  let result_type = scalar.Scalar.Integer(load_width)
+  var builder = start([pointer, word], results: [result_type])
+  let memory_region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let value = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(memory_region))
+  let written = store(mut builder, entry, memory_region, address, value, contents)
+  let load_address = if offset == 0 { address } else { field(mut builder, address, offset) }
+  let loaded = mut builder.output(ssa.ValueType.Scalar(result_type))
+  mut builder.add_step(entry, ssa.Step.Load(output: loaded, address: load_address, contents: written))
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [loaded], contents: [written]))
+  finish(own builder)
+}
+
+test "a 64-bit integer store forwards little-endian sub-word loads" uses Panic, RunForever {
+  let cases: List[(scalar.Width, Int64, UInt64)] = [
+    (scalar.Width.Bits8, 0, 0x88),
+    (scalar.Width.Bits8, 1, 0x77),
+    (scalar.Width.Bits8, 7, 0x11),
+    (scalar.Width.Bits32, 4, 0x11223344),
+  ]
+  for width, offset, expected in cases {
+    let forwarded = accept_rewriting(forward_loads(build_subword_load(width, offset)))
+    assert count_loads(forwarded) == 0
+    var memory = interpreter.Memory.empty()
+    let base = mut memory.allocate(16)
+    assert run_in(forwarded, mut memory, [base, 0x1122334455667788]) == Ok([expected])
+  }
+}
+
+test "an intervening aliasing store prevents sub-word forwarding" uses Panic, RunForever {
+  let byte_type = scalar.Scalar.Integer(scalar.Width.Bits8)
+  var builder = start([pointer, pointer, word, word], results: [byte_type])
+  let memory_region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let other_base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let first = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let second = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(memory_region))
+  let after_first = store(mut builder, entry, memory_region, address: base, value: first, contents)
+  let after_second = store(mut builder, entry, memory_region, address: other_base, value: second, contents: after_first)
+  let byte_address = field(mut builder, base, offset: 1)
+  let loaded = mut builder.output(ssa.ValueType.Scalar(byte_type))
+  mut builder.add_step(entry, ssa.Step.Load(output: loaded, address: byte_address, contents: after_second))
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [loaded], contents: [after_second]))
+  let forwarded = accept_rewriting(forward_loads(finish(own builder)))
+  assert count_loads(forwarded) == 1
+  var memory = interpreter.Memory.empty()
+  let buffer = mut memory.allocate(16)
+  assert run_in(forwarded, mut memory, [buffer, buffer, 0x1122334455667788, 0x000000000000AA00]) == Ok([0xAA])
+}
+
+test "partially overlapping or out-of-bounds sub-word loads do not forward" uses Panic {
+  assert count_loads(accept_rewriting(forward_loads(build_subword_load(scalar.Width.Bits32, offset: 6)))) == 1
+  assert count_loads(accept_rewriting(forward_loads(build_subword_load(scalar.Width.Bits8, offset: 8)))) == 1
+}
+
+test "a private slot shared by two regions is not eliminated before discard" uses Panic {
+  var builder = start([word], results: [])
+  let slot = mut builder.add_slot(ssa.Slot(bytes: 16, alignment: 8))
+  let first_region = mut builder.add_region(
+    ssa.Region(
+      places: [
+        ssa.Place(
+          root: ssa.RegionRoot.SlotMemory(slot),
+          path: [signature.PathStep.Bytes(offset: 0, length: 8)],
+          extent: signature.Extent.Exact,
+        ),
+      ],
+    ),
+  )
+  let second_region = mut builder.add_region(
+    ssa.Region(
+      places: [
+        ssa.Place(
+          root: ssa.RegionRoot.SlotMemory(slot),
+          path: [signature.PathStep.Bytes(offset: 8, length: 8)],
+          extent: signature.Extent.Exact,
+        ),
+      ],
+    ),
+  )
+  let entry = mut builder.add_block()
+  let value = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let address = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let initial = absent(mut builder, entry, first_region)
+  let other_initial = absent(mut builder, entry, second_region)
+  let written = store(mut builder, entry, first_region, address, value, contents: initial)
+  mut builder.add_step(entry, ssa.Step.Discard(written))
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [other_initial]))
+  let cleaned = accept_rewriting(eliminate_dead_stores(finish(own builder)))
+  assert count_stores(cleaned) == 1
+}
+
+test "an isolated private slot store is eliminated when another isolated slot is read before return" uses Panic {
+  var builder = start([word], results: [word])
+  let dead_slot = mut builder.add_slot(ssa.Slot(bytes: 8, alignment: 8))
+  let live_slot = mut builder.add_slot(ssa.Slot(bytes: 8, alignment: 8))
+  let dead_region = add_memory(mut builder, ssa.RegionRoot.SlotMemory(dead_slot))
+  let live_region = add_memory(mut builder, ssa.RegionRoot.SlotMemory(live_slot))
+  let entry = mut builder.add_block()
+  let value = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let dead_address = mut builder.compute(ssa.Operation.SlotAddress(dead_slot))
+  let live_address = mut builder.compute(ssa.Operation.SlotAddress(live_slot))
+  let dead_initial = absent(mut builder, entry, dead_region)
+  let live_initial = absent(mut builder, entry, live_region)
+  let dead_written = store(mut builder, entry, dead_region, address: dead_address, value, contents: dead_initial)
+  let live_written = store(mut builder, entry, live_region, address: live_address, value, contents: live_initial)
+  let loaded = load(mut builder, entry, address: live_address, contents: live_written)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [loaded], contents: [dead_written, live_written]))
+  let cleaned = accept_rewriting(eliminate_dead_stores(finish(own builder)))
+  assert count_stores(cleaned) == 1
+}
+
+test "a disjoint load between overwriting stores still eliminates the first store" uses Panic, RunForever {
+  var builder = start([pointer, word, word], results: [word])
+  let memory_region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let first = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let second = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(memory_region))
+  let other_field = field(mut builder, address, offset: 8)
+  let dead = store(mut builder, entry, memory_region, address, value: first, contents)
+  let loaded = load(mut builder, entry, address: other_field, contents: dead)
+  let live = store(mut builder, entry, memory_region, address, value: second, contents: dead)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [loaded], contents: [live]))
+  let cleaned = accept_rewriting(eliminate_dead_stores(finish(own builder)))
+  assert count_stores(cleaned) == 1
+  var memory = interpreter.Memory.empty()
+  let base = mut memory.allocate(16)
+  mut memory.write(base, word: 0)
+  mut memory.write(base + 8, word: 99)
+  assert run_in(cleaned, mut memory, [base, 11, 22]) == Ok([99])
+  assert memory.read(base) == Some(22)
+}
+
+test "collect_slot_copy_positions ignores copies whose source is not a single slot region" uses Panic {
+  var builder = start([pointer, pointer], results: [])
+  let source_region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let target_region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(1))
+  let entry = mut builder.add_block()
+  let source_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let source_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(source_region))
+  let target_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_region))
+  let copied = copy_word(
+    mut builder,
+    entry,
+    target_region,
+    target: target_address,
+    source: source_address,
+    contents: target_contents,
+    source_contents,
+  )
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [source_contents, copied]))
+  let function = finish(own builder)
+  assert collect_slot_copy_positions(function.draft()).is_empty()
+}
+
+test "find_demands marks dead private stores unused and retains returned stores" uses Panic {
+  var builder = start([pointer, word, word], results: [])
+  let slot = add_word_slot(mut builder)
+  let slot_region = add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let out_region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let out_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let dead_value = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let live_value = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let out_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(out_region))
+  let slot_address = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  let slot_absent = absent(mut builder, entry, slot_region)
+  let _ = store(mut builder, entry, slot_region, slot_address, value: dead_value, contents: slot_absent)
+  let out_written = store(mut builder, entry, out_region, out_address, value: live_value, contents: out_contents)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [out_written]))
+  let function = finish(own builder)
+  let demands = find_demands(function.draft()).expect("step layout succeeds")
+  assert demands.has_unused()
+  assert !demands.has_step(block: 0, index: 0)
+  assert !demands.has_step(block: 0, index: 1)
+  assert demands.has_step(block: 0, index: 2)
+}
+
+test "a private slot with a separate pointee region still eliminates its copy to a return parameter"
+  uses Panic, RunForever
+{
+  var builder = start([pointer], results: [])
+  let target_memory = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let temp_slot = mut builder.add_slot(ssa.Slot(bytes: 24, alignment: 8))
+  let temp_memory = mut builder.add_region(
+    ssa.Region([
+      ssa.Place(
+        root: ssa.RegionRoot.SlotMemory(temp_slot),
+        path: [signature.PathStep.Bytes(offset: 0, length: 24)],
+        extent: signature.Extent.Exact,
+      ),
+    ]),
+  )
+  let pointee_memory = mut builder.add_region(
+    ssa.Region([
+      ssa.Place(
+        root: ssa.RegionRoot.SlotMemory(temp_slot),
+        path: [signature.PathStep.Bytes(offset: 0, length: 8), signature.PathStep.Pointee],
+        extent: signature.Extent.Reachable,
+      ),
+    ]),
+  )
+  let entry = mut builder.add_block()
+  let target_address = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let target_in = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let temp_address = mut builder.compute(ssa.Operation.SlotAddress(temp_slot))
+  let temp_in = absent(mut builder, entry, temp_memory)
+  let pointee_in = absent(mut builder, entry, pointee_memory)
+  let temp_out = mut builder.output(ssa.ValueType.Contents(temp_memory))
+  let producer = declare_out_writer(mut builder, name: symbol.LinkName("produce_string"))
+  mut builder.add_step(
+    entry,
+    ssa.Step.Call(
+      callee: producer,
+      arguments: [temp_address],
+      results: [],
+      effects: ssa.MemoryEffects(
+        reads: [],
+        writes: [ssa.Write(input: temp_in, output: temp_out)],
+        consumes: [],
+        creates: [],
+      ),
+      site: None,
+    ),
+  )
+  let target_out = copy_bytes(
+    mut builder,
+    entry,
+    target_memory,
+    target: target_address,
+    source: temp_address,
+    byte_count: 24,
+    contents: target_in,
+    source_contents: temp_out,
+  )
+  mut builder.add_step(entry, ssa.Step.Discard(temp_out))
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [target_out, pointee_in]))
+  let optimized = accept_rewriting(forward_loads(finish(own builder)))
+  let cleaned = accept_rewriting(remove_unused_steps(copy optimized))
+  assert count_steps(cleaned, matches: fn(step) { step is Copy(..) }) == 0
+  let draft = cleaned.draft()
+  let Some(Call(arguments, ..)) = draft.blocks[0].steps.find(fn(step) { step is Call(..) }) else {
+    Panic.crash("expected rewritten producer call")
+  }
+  assert arguments == [draft.blocks[0].parameters[0]]
+}
