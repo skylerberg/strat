@@ -287,7 +287,7 @@ kinds:
 | Row | Keyed by | Reused by |
 |---|---|---|
 | Shared | The compiler version, the package's source, the rows of its dependencies, and whether a check of the source or an import of the release's archive stored it | Every project whose package has that content |
-| Local | The compiler version, the project's root, and the package's name | Its project, which edits it in place |
+| Local | The compiler version, the project's root (or the path of a program that is one file), and the package's name | Its project, which edits it in place |
 
 A local row becomes shared when a second project checks the same content.
 When a project edits a package that it has no local row for, `strat` forks
