@@ -161,6 +161,15 @@ foreign nonblocking fn allocate_task(fiber: UInt64, group: UInt64) -> UInt64
 internal foreign nonblocking fn current_task() -> UInt64
   uses capabilities.System
 
+foreign nonblocking fn allocate_root(group: UInt64) -> UInt64
+  uses capabilities.System
+
+foreign nonblocking fn adopt_running_fiber(task: UInt64) -> Bool
+  uses capabilities.System
+
+foreign nonblocking fn release_task(task: UInt64)
+  uses capabilities.System
+
 foreign nonblocking fn resume_task(task: UInt64) -> Bool
   uses capabilities.System
 
@@ -171,14 +180,21 @@ foreign nonblocking fn install_hooks(
   finish: (fn() uses capabilities.System, RunForever),
   begin: (fn() uses capabilities.System),
   end: (fn() uses capabilities.System),
+  finish_root: (fn(UInt64, Bool) uses capabilities.System, RunForever),
 )
   uses capabilities.System
 
-foreign nonblocking fn install_threads(
+foreign nonblocking fn install_callbacks(
   worker: (fn() uses capabilities.System, RunForever),
   monitor: (fn() uses capabilities.System, RunForever),
   event_poller: (fn() uses capabilities.System, RunForever),
+  descriptor_waiter: (fn(Int32, UInt64, Bool, UInt64, Bool, UInt64) -> Int32 uses capabilities.System),
 )
+  uses capabilities.System
+
+foreign nonblocking fn call_descriptor_waiter(
+  descriptor: Int32, key: UInt64, writing: Bool, ticket: UInt64, has_limit: Bool, limit: UInt64,
+) -> Int32
   uses capabilities.System
 
 foreign nonblocking fn start_worker() -> Bool
@@ -314,7 +330,9 @@ impl capability Tasks for SystemTasks
   }
 
   fn yield_now(self) {
-    suspend_task()
+    if current_task() != 0 {
+      suspend_task()
+    }
   }
 }
 
@@ -389,7 +407,7 @@ fn interrupt_task(task: UInt64)
 fn open_group() -> UInt64
   uses capabilities.System
 {
-  let parent = load(task_group(current_task()))
+  let parent = load(task_group(enter_scheduler()))
   let group = make_group(parent)
   let mutex = group_lock(parent)
   let children = group_children(parent)
@@ -472,6 +490,9 @@ fn finish_task()
   uses capabilities.System, RunForever
 {
   let task = current_task()
+  if task == 0 {
+    return
+  }
   let group = load(task_group(task))
   if load(group_parent(group)) == 0 {
     end_root(group)
@@ -729,6 +750,33 @@ fn ensure_poller()
   release(mutex)
 }
 
+fn wait_in_task_for_descriptor(
+  descriptor: Int32, key: UInt64, writing: Bool, ticket: UInt64, has_limit: Bool, limit: UInt64,
+) -> Int32
+  uses capabilities.System
+{
+  if !register_descriptor(descriptor, key, writing) {
+    return unregistered
+  }
+  let awaited = if writing { key | 1 } else { key }
+  let timeout = if has_limit { Some(limit) } else { None }
+  wait_as(current_task(), awaited, ticket, cancellable: true, timeout: timeout)
+}
+
+internal fn await_descriptor(
+  descriptor: Int32, key: UInt64, writing: Bool, ticket: UInt64, limit: Option[UInt64],
+) -> Option[Bool]
+  uses capabilities.System
+{
+  if current_task() == 0 {
+    return None
+  }
+  let outcome = call_descriptor_waiter(
+    descriptor, key, writing, ticket, has_limit: limit is Some(_), limit: limit.unwrap_or(0),
+  )
+  if outcome == unregistered { None } else { Some(outcome == timed_out) }
+}
+
 internal fn register_descriptor(descriptor: Int32, key: UInt64, writing: Bool) -> Bool
   uses capabilities.System
 {
@@ -746,6 +794,10 @@ fn arm_timer(deadline: UInt64)
     intrinsic.crash("cannot arm the scheduler timer")
   }
 }
+
+let timed_out: Int32 = 0
+let woken: Int32 = 1
+let unregistered: Int32 = 2
 
 let running: UInt64 = 0
 let parking: UInt64 = 1
@@ -924,9 +976,14 @@ fn ready_task(task: UInt64)
 fn resume(task: UInt64)
   uses capabilities.System
 {
-  if !resume_task(task) {
-    return
+  if resume_task(task) {
+    settle(task)
   }
+}
+
+fn settle(task: UInt64)
+  uses capabilities.System
+{
   let state = task_state(task)
   if !replace(state, expected: parking, desired: parked_state) {
     enqueue(task)
@@ -952,13 +1009,34 @@ fn run_tasks(done: UInt64)
   }
 }
 
-internal fn run_scheduler(root: UInt64)
+internal fn enter_scheduler() -> UInt64
+  uses capabilities.System
+{
+  let task = current_task()
+  if task != 0 {
+    return task
+  }
+  install_hooks(finish: finish_task, begin: blocking_begin, end: blocking_end, finish_root: finish_root)
+  install_callbacks(worker, monitor, event_poller: poller, descriptor_waiter: wait_in_task_for_descriptor)
+  let root = allocate_root(make_group(parent: 0))
+  if root == 0 {
+    intrinsic.crash("cannot create a task")
+  }
+  if !adopt_running_fiber(root) {
+    intrinsic.crash("a thread that foreign code started cannot start a task or wait as one")
+  }
+  root
+}
+
+fn finish_root(root: UInt64, is_suspended: Bool)
   uses capabilities.System, RunForever
 {
-  install_hooks(finish: finish_task, begin: blocking_begin, end: blocking_end)
-  install_threads(worker, monitor, event_poller: poller)
-  let group = make_group(parent: 0)
-  resume(make_task(root, group))
+  let group = load(task_group(root))
+  if is_suspended {
+    settle(root)
+  } else {
+    release_task(root)
+  }
   run_tasks(done: group_ended(group))
   release_group(group)
 }
@@ -966,6 +1044,7 @@ internal fn run_scheduler(root: UInt64)
 internal fn install_signals(wanted: UInt64) -> UInt64
   uses capabilities.System
 {
+  let _ = enter_scheduler()
   ensure_poller()
   let mutex = signals_lock()
   let address = signals_handled()
@@ -1100,7 +1179,7 @@ fn remove_timer(timers: mut List[Timer], index: UInt64) -> Timer
   own removed
 }
 
-fn monotonic_time() -> UInt64
+internal fn monotonic_time() -> UInt64
   uses capabilities.System
 {
   let now = clock.monotonic_nanoseconds()
@@ -1243,7 +1322,12 @@ internal fn watch_key(key: UInt64) -> UInt64
 internal fn wait_on(key: UInt64, ticket: UInt64, cancellable: Bool, timeout: Option[UInt64]) -> Int32
   uses capabilities.System
 {
-  let task = current_task()
+  wait_as(enter_scheduler(), key, ticket, cancellable, timeout)
+}
+
+fn wait_as(task: UInt64, key: UInt64, ticket: UInt64, cancellable: Bool, timeout: Option[UInt64]) -> Int32
+  uses capabilities.System
+{
   let position = task_timer_position(task)
   if timeout is Some(duration) {
     begin_timer(position, key, duration)
@@ -1264,7 +1348,7 @@ internal fn wait_on(key: UInt64, ticket: UInt64, cancellable: Bool, timeout: Opt
   if cancellable {
     store(cancellation, 0)
   }
-  if timeout is Some(_) && end_timer(position) { 0 } else { 1 }
+  if timeout is Some(_) && end_timer(position) { timed_out } else { woken }
 }
 
 fn wake_key(key: UInt64, single: Bool)

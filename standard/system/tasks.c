@@ -16,15 +16,14 @@
 #include <sys/timerfd.h>
 #endif
 
-typedef void (*strat_hook)(void *context);
 uint64_t strat_runtime_fiber_owner(void);
 void strat_runtime_fiber_adopt(uint64_t fiber, uint64_t owner);
 int32_t strat_runtime_fiber_resume(uint64_t fiber);
 void strat_runtime_fiber_suspend(void);
 void strat_runtime_enter_thread(void);
 int32_t strat_runtime_is_testing(void);
-void strat_runtime_install_hooks(strat_hook finish, void *finish_context, strat_hook begin, void *begin_context,
-                                 strat_hook end, void *end_context);
+uint64_t strat_runtime_fiber_adopt_root(uint64_t owner);
+void strat_runtime_install_hooks(const void *hooks);
 
 enum { WAIT_SLOTS = 1024, EVENTS = 64, TIMER_EVENT = 1, SIGNAL_EVENT = 2, READABLE = 1, WRITABLE = 2 };
 
@@ -220,6 +219,22 @@ uint64_t allocate_task(uint64_t fiber, uint64_t group) {
   return (uint64_t)(uintptr_t)task;
 }
 
+uint64_t allocate_root(uint64_t group) {
+  struct task *task = calloc(1, sizeof *task);
+  if (task == NULL) return 0;
+  task->group = group;
+  task->thread = (uint64_t)(uintptr_t)pthread_self();
+  return (uint64_t)(uintptr_t)task;
+}
+
+bool adopt_running_fiber(uint64_t address) {
+  struct task *task = (struct task *)(uintptr_t)address;
+  task->fiber = strat_runtime_fiber_adopt_root(address);
+  return task->fiber != 0;
+}
+
+void release_task(uint64_t address) { free((struct task *)(uintptr_t)address); }
+
 uint64_t current_task(void) { return strat_runtime_fiber_owner(); }
 
 bool resume_task(uint64_t address) {
@@ -232,21 +247,34 @@ bool resume_task(uint64_t address) {
 
 void suspend_task(void) { strat_runtime_fiber_suspend(); }
 
-void install_hooks(strat_callback_nothing finish, strat_callback_nothing begin, strat_callback_nothing end) {
-  strat_runtime_install_hooks(finish.call, finish.context, begin.call, begin.context, end.call, end.context);
+void install_hooks(strat_callback_nothing finish, strat_callback_nothing begin, strat_callback_nothing end,
+                   strat_callback_uint64_bool_nothing finish_root) {
+  const struct {
+    strat_callback_nothing finish, begin, end;
+    strat_callback_uint64_bool_nothing finish_root;
+  } hooks = { finish, begin, end, finish_root };
+  strat_runtime_install_hooks(&hooks);
 }
 
 bool is_testing(void) { return strat_runtime_is_testing() != 0; }
 
 static strat_callback_nothing worker_body, monitor_body, poller_body;
-static int has_threads;
+static strat_callback_int32_uint64_bool_uint64_bool_uint64_int32 waiter;
+static int has_callbacks;
 
-void install_threads(strat_callback_nothing worker, strat_callback_nothing monitor, strat_callback_nothing event_poller) {
-  if (__atomic_load_n(&has_threads, __ATOMIC_SEQ_CST)) return;
+void install_callbacks(strat_callback_nothing worker, strat_callback_nothing monitor, strat_callback_nothing event_poller,
+                       strat_callback_int32_uint64_bool_uint64_bool_uint64_int32 descriptor_waiter) {
+  if (__atomic_load_n(&has_callbacks, __ATOMIC_SEQ_CST)) return;
   worker_body = worker;
   monitor_body = monitor;
   poller_body = event_poller;
-  __atomic_store_n(&has_threads, 1, __ATOMIC_SEQ_CST);
+  waiter = descriptor_waiter;
+  __atomic_store_n(&has_callbacks, 1, __ATOMIC_SEQ_CST);
+}
+
+int32_t call_descriptor_waiter(int32_t descriptor, uint64_t key, bool writing, uint64_t ticket, bool has_limit,
+                               uint64_t limit) {
+  return waiter.call(waiter.context, descriptor, key, writing, ticket, has_limit, limit);
 }
 
 static void *run_thread(void *argument) {
