@@ -1,0 +1,773 @@
+use prover.logic
+use prover.solver.native.bits
+use prover.solver.native.formula
+use standard.math
+use standard.numbers.integers
+
+internal type Properties(is_nan: logic.Term, order: logic.Term, is_negative: logic.Term)
+
+type Literal(is_nan: Bool, order: math.BigInteger, is_negative: Bool)
+
+internal type Magnitudes(infinity: math.BigInteger, one: math.BigInteger)
+
+let order_label: String = "float.order"
+let nan_label: String = "float.nan"
+let sign_label: String = "float.sign"
+
+fn encoding_width(format: logic.FloatFormat) -> UInt64
+  ensures result >= 32
+  cost time O(1)
+{
+  match format {
+    Float32 => 32
+    Float64 => 64
+  }
+}
+
+internal fn list_magnitudes(format: logic.FloatFormat) -> Magnitudes {
+  match format {
+    Float32 => Magnitudes(
+      infinity: math.BigInteger.from_integer(0x7F80_0000),
+      one: math.BigInteger.from_integer(0x3F80_0000),
+    )
+    Float64 => Magnitudes(
+      infinity: math.BigInteger.from_integer(0x7FF0_0000_0000_0000),
+      one: math.BigInteger.from_integer(0x3FF0_0000_0000_0000),
+    )
+  }
+}
+
+internal fn format_of(formulas: formula.Formulas, term: logic.Term) -> Option[logic.FloatFormat]
+  uses Panic, RunForever
+{
+  match formulas.read(term) {
+    Symbol(symbol) | Apply(symbol, ..) => {
+      let sort = formulas.symbol_sort(symbol)?
+      match formulas.arena.read_sort(sort) {
+        Float(format) => Some(format)
+        _ => None
+      }
+    }
+    Unary(operator: ToFp(format, ..), ..) => Some(format)
+    Unary(operator: FpNeg | FpSqrt | FpRoundToIntegral(_), operand) => format_of(formulas, operand)
+    Binary(operator: FpAdd | FpSub | FpMul | FpDiv, left, ..) => format_of(formulas, left)
+    Ternary(operator: Ite, second, ..) => format_of(formulas, second)
+    Ternary(operator: FpFma, first, ..) => format_of(formulas, first)
+    Ternary(operator: Fp, third, ..) => match formulas.read(third) {
+      Bits(width: 23, ..) => Some(logic.FloatFormat.Float32)
+      Bits(width: 52, ..) => Some(logic.FloatFormat.Float64)
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn decode(format: logic.FloatFormat, encoding: math.BigInteger) -> Literal
+  uses Panic
+{
+  let sign_position = encoding_width(format) - 1
+  let is_negative = encoding.shift_right(sign_position).is_odd()
+  let magnitude = encoding.euclidean_modulo(math.BigInteger.from_integer(1).shift_left(sign_position))
+  let is_nan = magnitude.compare(list_magnitudes(format).infinity) == Ordering.Greater
+  Literal(is_nan, order: if is_negative { magnitude.negate() } else { magnitude }, is_negative)
+}
+
+fn convert_integer(
+  format: logic.FloatFormat,
+  rounding_mode: logic.RoundingMode,
+  value: math.BigInteger,
+) -> Option[Literal]
+  uses Panic
+{
+  let (encoding, rounded) = match format {
+    Float32 => {
+      let nearest = value.to_float32()
+      (math.BigInteger.from_integer(nearest.to_bits()), math.BigInteger.from_float64(nearest.to_float64())?)
+    }
+    Float64 => {
+      let nearest = value.to_float64()
+      (math.BigInteger.from_integer(nearest.to_bits()), math.BigInteger.from_float64(nearest)?)
+    }
+  }
+  var literal = decode(format, encoding)
+  let one = math.BigInteger.from_integer(1)
+  let is_below = rounded.compare(value) == Ordering.Less
+  let is_above = rounded.compare(value) == Ordering.Greater
+  match rounding_mode {
+    NearestTiesToEven => {}
+    TowardPositive => if is_below { literal.order = literal.order.add(one) }
+    TowardNegative => if is_above { literal.order = literal.order.subtract(one) }
+    TowardZero => if is_above && value.sign() > 0 {
+      literal.order = literal.order.subtract(one)
+    } else if is_below && value.sign() < 0 {
+      literal.order = literal.order.add(one)
+    }
+  }
+  Some(own literal)
+}
+
+fn read_literal(formulas: formula.Formulas, term: logic.Term) -> Option[Literal]
+  uses Panic, RunForever
+{
+  let format = format_of(formulas, term)?
+  match formulas.read(term) {
+    Ternary(operator: Fp, first, second, third) => {
+      let Bits(value: sign, ..) = formulas.read(first) else { return None }
+      let Bits(value: exponent, ..) = formulas.read(second) else { return None }
+      let Bits(width, value: fraction) = formulas.read(third) else { return None }
+      let high = sign.shift_left(format.exponent_bits()).add(exponent)
+      Some(decode(format, high.shift_left(width).add(fraction)))
+    }
+    Unary(operator: ToFp(rounding_mode: None, ..), operand) => match formulas.read(operand) {
+      Bits(value, ..) => Some(decode(format, value))
+      _ => None
+    }
+    Unary(operator: ToFp(rounding_mode: Some(mode), ..), operand) => match formulas.read(operand) {
+      Unary(operator: ToReal, operand: integer) => match formulas.read(integer) {
+        Integer(value) => convert_integer(format, mode, value)
+        _ => None
+      }
+      _ => None
+    }
+    Unary(operator: FpNeg, operand) => {
+      let negated = read_literal(formulas, operand)?
+      Some(Literal(is_nan: negated.is_nan, order: negated.order.negate(), is_negative: !negated.is_negative))
+    }
+    _ => None
+  }
+}
+
+fn encode_literal(literal: Literal, format: logic.FloatFormat) -> math.BigInteger {
+  let magnitude = if literal.order.sign() < 0 { literal.order.negate() } else { copy literal.order }
+  if literal.is_negative {
+    magnitude.add(math.BigInteger.from_integer(1).shift_left(encoding_width(format) - 1))
+  } else {
+    magnitude
+  }
+}
+
+fn read_float64(literal: Literal) -> Option[Float64] {
+  Some(Float64.from_bits(encode_literal(literal, logic.FloatFormat.Float64).to_uint64()?))
+}
+
+fn read_float32(literal: Literal) -> Option[Float32]
+  uses Panic
+{
+  let encoding = encode_literal(literal, logic.FloatFormat.Float32).to_uint64()?
+  Some(Float32.from_bits(integers.from_integer[UInt32, UInt64](encoding)))
+}
+
+fn compute[Number: FloatingPoint](operator: logic.BinaryOperator, left: Number, right: Number) -> Option[Number] {
+  match operator {
+    FpAdd => Some(left + right)
+    FpSub => Some(left - right)
+    FpMul => Some(left * right)
+    FpDiv => Some(left / right)
+    _ => None
+  }
+}
+
+fn make_literal(formulas: mut formula.Formulas, format: logic.FloatFormat, encoding: math.BigInteger) -> logic.Term
+  uses Panic
+{
+  let literal = decode(format, encoding)
+  let canonical = if literal.is_nan {
+    list_magnitudes(format).infinity.add(math.BigInteger.from_integer(1))
+  } else {
+    copy encoding
+  }
+  let width = encoding_width(format)
+  let bits = mut formulas.arena.bits(width, own canonical)
+  mut formulas.arena.unary(logic.UnaryOperator.ToFp(format, rounding_mode: None), bits)
+}
+
+internal fn fold(
+  formulas: mut formula.Formulas,
+  operator: logic.BinaryOperator,
+  left: logic.Term,
+  right: logic.Term,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  let format = format_of(formulas, left)?
+  let first = read_literal(formulas, left)?
+  let second = read_literal(formulas, right)?
+  let encoding = match format {
+    Float32 => math.BigInteger.from_integer(compute(operator, read_float32(first)?, read_float32(second)?)?.to_bits())
+    Float64 => math.BigInteger.from_integer(compute(operator, read_float64(first)?, read_float64(second)?)?.to_bits())
+  }
+  Some(make_literal(mut formulas, format, encoding))
+}
+
+fn make_property(formulas: mut formula.Formulas, label: String, sort: logic.Sort, term: logic.Term) -> logic.Term {
+  let symbol = logic.make_variable_symbol(mut formulas.arena, label)
+  mut formulas.declare(symbol, sort)
+  mut formulas.arena.apply(symbol, arguments: [term])
+}
+
+internal fn is_property(formulas: formula.Formulas, symbol: logic.Symbol) -> Bool
+  uses Panic
+{
+  formulas.arena.read_symbol(symbol) is Variable(variable: Named(label))
+    && (label == order_label || label == nan_label || label == sign_label)
+}
+
+internal fn describe(formulas: mut formula.Formulas, term: logic.Term) -> Properties
+  uses Panic, RunForever
+{
+  if read_literal(formulas, term) is Some(literal) {
+    return Properties(
+      is_nan: logic.boolean(literal.is_nan),
+      order: mut formulas.arena.integer(copy literal.order),
+      is_negative: logic.boolean(literal.is_negative),
+    )
+  }
+  match copy formulas.read(term) {
+    Unary(operator: FpNeg, operand) => {
+      let negated = describe(mut formulas, operand)
+      Properties(
+        is_nan: negated.is_nan,
+        order: mut formulas.unary(logic.UnaryOperator.Negate, negated.order),
+        is_negative: logic.not(mut formulas.arena, negated.is_negative),
+      )
+    }
+    Ternary(operator: Ite, first, second, third) => {
+      let chosen = describe(mut formulas, second)
+      let alternative = describe(mut formulas, third)
+      Properties(
+        is_nan: mut formulas.choose(first, chosen.is_nan, alternative.is_nan),
+        order: mut formulas.choose(first, chosen.order, alternative.order),
+        is_negative: mut formulas.choose(first, chosen.is_negative, alternative.is_negative),
+      )
+    }
+    _ => Properties(
+      is_nan: make_property(mut formulas, nan_label, logic.bool_sort(), term),
+      order: make_property(mut formulas, order_label, logic.int_sort(), term),
+      is_negative: make_property(mut formulas, sign_label, logic.bool_sort(), term),
+    )
+  }
+}
+
+fn both(formulas: mut formula.Formulas, left: logic.Term, right: logic.Term) -> logic.Term
+  uses Panic
+{
+  mut formulas.binary(logic.BinaryOperator.And, left, right)
+}
+
+fn either(formulas: mut formula.Formulas, left: logic.Term, right: logic.Term) -> logic.Term
+  uses Panic
+{
+  mut formulas.binary(logic.BinaryOperator.Or, left, right)
+}
+
+fn implies(formulas: mut formula.Formulas, premise: logic.Term, conclusion: logic.Term) -> logic.Term
+  uses Panic
+{
+  mut formulas.binary(logic.BinaryOperator.Implies, premise, conclusion)
+}
+
+internal fn compare(
+  formulas: mut formula.Formulas,
+  operator: logic.BinaryOperator.FpEq | logic.BinaryOperator.FpLt | logic.BinaryOperator.FpLeq,
+  left: logic.Term,
+  right: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let first = describe(mut formulas, left)
+  let second = describe(mut formulas, right)
+  let relation = match operator {
+    FpEq => mut formulas.equal(first.order, second.order)
+    FpLt => mut formulas.below(first.order, second.order)
+    FpLeq => mut formulas.at_most(first.order, second.order)
+  }
+  let has_nan = either(mut formulas, first.is_nan, second.is_nan)
+  let is_ordered = logic.not(mut formulas.arena, has_nan)
+  both(mut formulas, is_ordered, relation)
+}
+
+internal fn identify(formulas: mut formula.Formulas, left: logic.Term, right: logic.Term) -> logic.Term
+  uses Panic, RunForever
+{
+  let first = describe(mut formulas, left)
+  let second = describe(mut formulas, right)
+  let are_nan = both(mut formulas, first.is_nan, second.is_nan)
+  let has_nan = either(mut formulas, first.is_nan, second.is_nan)
+  let is_ordered = logic.not(mut formulas.arena, has_nan)
+  let same_order = mut formulas.equal(first.order, second.order)
+  let same_sign = mut formulas.equal(first.is_negative, second.is_negative)
+  let same_number = both(mut formulas, both(mut formulas, is_ordered, same_order), same_sign)
+  either(mut formulas, are_nan, same_number)
+}
+
+internal fn rewrite_binary(
+  formulas: mut formula.Formulas,
+  operator: logic.BinaryOperator,
+  left: logic.Term,
+  right: logic.Term,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  match operator {
+    FpEq => Some(compare(mut formulas, logic.BinaryOperator.FpEq, left, right))
+    FpLt => Some(compare(mut formulas, logic.BinaryOperator.FpLt, left, right))
+    FpLeq => Some(compare(mut formulas, logic.BinaryOperator.FpLeq, left, right))
+    FpAdd | FpSub | FpMul | FpDiv => {
+      if fold(mut formulas, operator, left, right) is Some(folded) {
+        return Some(folded)
+      }
+      let addend = if operator is FpSub { rewrite_negation(mut formulas, right) } else { right }
+      let retained = if operator is FpSub { logic.BinaryOperator.FpAdd } else { operator }
+      let is_reversed = !(operator is FpDiv) && addend.index < left.index
+      let (first, second) = if is_reversed { (addend, left) } else { (left, addend) }
+      Some(mut formulas.arena.binary(retained, first, second))
+    }
+    _ => None
+  }
+}
+
+fn rewrite_negation(formulas: mut formula.Formulas, operand: logic.Term) -> logic.Term
+  uses Panic
+{
+  match formulas.read(operand) {
+    Unary(operator: FpNeg, operand: inner) => inner
+    _ => mut formulas.arena.unary(logic.UnaryOperator.FpNeg, operand)
+  }
+}
+
+fn is_integral(formulas: formula.Formulas, term: logic.Term) -> Bool
+  uses Panic, RunForever
+{
+  match formulas.read(term) {
+    Unary(operator: FpRoundToIntegral(_), ..) => true
+    Unary(operator: FpNeg, operand) => is_integral(formulas, operand)
+    Unary(operator: ToFp(..), operand) => formulas.read(operand) is Unary(operator: ToReal, ..)
+    _ => false
+  }
+}
+
+internal fn rewrite_unary(
+  formulas: mut formula.Formulas,
+  operator: logic.UnaryOperator,
+  operand: logic.Term,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  match operator {
+    FpIsNan => Some(describe(mut formulas, operand).is_nan)
+    FpNeg => Some(rewrite_negation(mut formulas, operand))
+    FpRoundToIntegral(_) => if is_integral(formulas, operand) { Some(operand) } else { None }
+    ToFp(format, rounding_mode: Some(_)) => if format_of(formulas, operand) == Some(format) { Some(operand) } else { None }
+    _ => None
+  }
+}
+
+type Axioms(stated: List[logic.Term], guard: logic.Term)
+
+fn Axioms.add(mut self, formulas: mut formula.Formulas, premise: logic.Term, conclusion: logic.Term)
+  uses Panic
+{
+  let guarded = implies(mut formulas, premise, conclusion)
+  mut self.stated.push(implies(mut formulas, self.guard, guarded))
+}
+
+fn absolute(formulas: mut formula.Formulas, value: logic.Term) -> logic.Term
+  uses Panic
+{
+  let is_natural = mut formulas.at_most(logic.zero_term(), value)
+  let opposite = mut formulas.unary(logic.UnaryOperator.Negate, value)
+  mut formulas.choose(is_natural, value, opposite)
+}
+
+type Constants(infinity: logic.Term, opposite: logic.Term, one: logic.Term)
+
+fn make_constants(formulas: mut formula.Formulas, format: logic.FloatFormat) -> Constants {
+  let magnitudes = list_magnitudes(format)
+  Constants(
+    infinity: mut formulas.arena.integer(copy magnitudes.infinity),
+    opposite: mut formulas.arena.integer(magnitudes.infinity.negate()),
+    one: mut formulas.arena.integer(copy magnitudes.one),
+  )
+}
+
+fn define_nan(
+  formulas: mut formula.Formulas,
+  outcome: Properties,
+  operands: List[logic.Term],
+  invalid: logic.Term,
+  stated: mut List[logic.Term],
+)
+  uses Panic
+{
+  var is_nan = invalid
+  for operand in operands { is_nan = either(mut formulas, operand, is_nan) }
+  mut stated.push(mut formulas.equal(outcome.is_nan, is_nan))
+}
+
+fn state_sum(
+  formulas: mut formula.Formulas,
+  constants: Constants,
+  outcome: Properties,
+  first: Properties,
+  second: Properties,
+) -> List[logic.Term]
+  uses Panic
+{
+  let zero = logic.zero_term()
+  let up = both(mut formulas, mut formulas.equal(first.order, constants.infinity), mut formulas.equal(second.order, constants.opposite))
+  let down = both(mut formulas, mut formulas.equal(first.order, constants.opposite), mut formulas.equal(second.order, constants.infinity))
+  let cancels = either(mut formulas, up, down)
+  var stated: List[logic.Term] = []
+  define_nan(mut formulas, outcome, [first.is_nan, second.is_nan], cancels, mut stated)
+  var axioms = Axioms(own stated, guard: logic.not(mut formulas.arena, outcome.is_nan))
+  for (one, other) in [(first, second), (second, first)] {
+    let grows = mut formulas.at_most(zero, other.order)
+    let shrinks = mut formulas.at_most(other.order, zero)
+    mut axioms.add(mut formulas, grows, mut formulas.at_most(one.order, outcome.order))
+    mut axioms.add(mut formulas, shrinks, mut formulas.at_most(outcome.order, one.order))
+    for limit in [constants.infinity, constants.opposite] {
+      let is_limit = mut formulas.equal(one.order, limit)
+      mut axioms.add(mut formulas, is_limit, mut formulas.equal(outcome.order, limit))
+    }
+  }
+  let vanishes = mut formulas.equal(outcome.order, zero)
+  let opposite = mut formulas.unary(logic.UnaryOperator.Negate, second.order)
+  let are_opposite = mut formulas.equal(first.order, opposite)
+  mut axioms.add(mut formulas, logic.true_term(), mut formulas.equal(vanishes, are_opposite))
+  let is_zero = mut formulas.equal(first.order, zero)
+  let adds_zeros = both(mut formulas, vanishes, is_zero)
+  let are_negative = both(mut formulas, first.is_negative, second.is_negative)
+  mut axioms.add(mut formulas, adds_zeros, mut formulas.equal(outcome.is_negative, are_negative))
+  let is_nonzero = logic.not(mut formulas.arena, is_zero)
+  let cancels_exactly = both(mut formulas, vanishes, is_nonzero)
+  mut axioms.add(mut formulas, cancels_exactly, logic.not(mut formulas.arena, outcome.is_negative))
+  own axioms.stated
+}
+
+fn state_product(
+  formulas: mut formula.Formulas,
+  constants: Constants,
+  outcome: Properties,
+  first: Properties,
+  second: Properties,
+) -> List[logic.Term]
+  uses Panic
+{
+  let zero = logic.zero_term()
+  let size = absolute(mut formulas, outcome.order)
+  let first_size = absolute(mut formulas, first.order)
+  let second_size = absolute(mut formulas, second.order)
+  let left_invalid = both(mut formulas, mut formulas.equal(first.order, zero), mut formulas.equal(second_size, constants.infinity))
+  let right_invalid = both(mut formulas, mut formulas.equal(second.order, zero), mut formulas.equal(first_size, constants.infinity))
+  let invalid = either(mut formulas, left_invalid, right_invalid)
+  var stated: List[logic.Term] = []
+  define_nan(mut formulas, outcome, [first.is_nan, second.is_nan], invalid, mut stated)
+  var axioms = Axioms(own stated, guard: logic.not(mut formulas.arena, outcome.is_nan))
+  let differs = logic.not(mut formulas.arena, mut formulas.equal(first.is_negative, second.is_negative))
+  mut axioms.add(mut formulas, logic.true_term(), mut formulas.equal(outcome.is_negative, differs))
+  for (one_size, other_size) in [(first_size, second_size), (second_size, first_size)] {
+    let is_zero = mut formulas.equal(one_size, zero)
+    mut axioms.add(mut formulas, is_zero, mut formulas.equal(outcome.order, zero))
+    let is_small = mut formulas.at_most(other_size, constants.one)
+    mut axioms.add(mut formulas, is_small, mut formulas.at_most(size, one_size))
+    let is_large = mut formulas.at_most(constants.one, other_size)
+    mut axioms.add(mut formulas, is_large, mut formulas.at_most(one_size, size))
+  }
+  own axioms.stated
+}
+
+fn state_quotient(
+  formulas: mut formula.Formulas,
+  constants: Constants,
+  outcome: Properties,
+  first: Properties,
+  second: Properties,
+) -> List[logic.Term]
+  uses Panic
+{
+  let zero = logic.zero_term()
+  let size = absolute(mut formulas, outcome.order)
+  let first_size = absolute(mut formulas, first.order)
+  let second_size = absolute(mut formulas, second.order)
+  let zeros = both(mut formulas, mut formulas.equal(first.order, zero), mut formulas.equal(second.order, zero))
+  let infinities = both(
+    mut formulas,
+    mut formulas.equal(first_size, constants.infinity),
+    mut formulas.equal(second_size, constants.infinity),
+  )
+  let invalid = either(mut formulas, zeros, infinities)
+  var stated: List[logic.Term] = []
+  define_nan(mut formulas, outcome, [first.is_nan, second.is_nan], invalid, mut stated)
+  var axioms = Axioms(own stated, guard: logic.not(mut formulas.arena, outcome.is_nan))
+  let differs = logic.not(mut formulas.arena, mut formulas.equal(first.is_negative, second.is_negative))
+  mut axioms.add(mut formulas, logic.true_term(), mut formulas.equal(outcome.is_negative, differs))
+  let divides_zero = mut formulas.equal(first.order, zero)
+  mut axioms.add(mut formulas, divides_zero, mut formulas.equal(outcome.order, zero))
+  let by_infinity = mut formulas.equal(second_size, constants.infinity)
+  mut axioms.add(mut formulas, by_infinity, mut formulas.equal(outcome.order, zero))
+  let by_zero = mut formulas.equal(second.order, zero)
+  mut axioms.add(mut formulas, by_zero, mut formulas.equal(size, constants.infinity))
+  let is_infinite = mut formulas.equal(first_size, constants.infinity)
+  mut axioms.add(mut formulas, is_infinite, mut formulas.equal(size, constants.infinity))
+  let by_large = mut formulas.at_most(constants.one, second_size)
+  mut axioms.add(mut formulas, by_large, mut formulas.at_most(size, first_size))
+  let by_small = mut formulas.at_most(second_size, constants.one)
+  mut axioms.add(mut formulas, by_small, mut formulas.at_most(first_size, size))
+  own axioms.stated
+}
+
+fn state_root(formulas: mut formula.Formulas, constants: Constants, outcome: Properties, operand: Properties) -> List[logic.Term]
+  uses Panic
+{
+  let zero = logic.zero_term()
+  var stated: List[logic.Term] = []
+  define_nan(mut formulas, outcome, [operand.is_nan], mut formulas.below(operand.order, zero), mut stated)
+  var axioms = Axioms(own stated, guard: logic.not(mut formulas.arena, outcome.is_nan))
+  mut axioms.add(mut formulas, logic.true_term(), mut formulas.equal(outcome.is_negative, operand.is_negative))
+  let is_zero = mut formulas.equal(operand.order, zero)
+  mut axioms.add(mut formulas, logic.true_term(), mut formulas.equal(mut formulas.equal(outcome.order, zero), is_zero))
+  let is_large = mut formulas.at_most(constants.one, operand.order)
+  mut axioms.add(mut formulas, is_large, mut formulas.at_most(constants.one, outcome.order))
+  mut axioms.add(mut formulas, is_large, mut formulas.at_most(outcome.order, operand.order))
+  let is_small = mut formulas.at_most(operand.order, constants.one)
+  mut axioms.add(mut formulas, is_small, mut formulas.at_most(operand.order, outcome.order))
+  mut axioms.add(mut formulas, is_small, mut formulas.at_most(outcome.order, constants.one))
+  own axioms.stated
+}
+
+fn state_rounding(
+  formulas: mut formula.Formulas,
+  rounding_mode: logic.RoundingMode,
+  constants: Constants,
+  outcome: Properties,
+  operand: Properties,
+) -> List[logic.Term]
+  uses Panic
+{
+  let zero = logic.zero_term()
+  var stated = [mut formulas.equal(outcome.is_nan, operand.is_nan)]
+  var axioms = Axioms(own stated, guard: logic.not(mut formulas.arena, outcome.is_nan))
+  mut axioms.add(mut formulas, logic.true_term(), mut formulas.equal(outcome.is_negative, operand.is_negative))
+  let opposite_one = mut formulas.unary(logic.UnaryOperator.Negate, constants.one)
+  for fixed in [constants.opposite, opposite_one, zero, constants.one, constants.infinity] {
+    mut axioms.add(mut formulas, mut formulas.at_most(fixed, operand.order), mut formulas.at_most(fixed, outcome.order))
+    mut axioms.add(mut formulas, mut formulas.at_most(operand.order, fixed), mut formulas.at_most(outcome.order, fixed))
+  }
+  let is_natural = mut formulas.at_most(zero, operand.order)
+  let is_nonpositive = mut formulas.at_most(operand.order, zero)
+  let rounds_down = mut formulas.at_most(outcome.order, operand.order)
+  let rounds_up = mut formulas.at_most(operand.order, outcome.order)
+  match rounding_mode {
+    TowardNegative => mut axioms.add(mut formulas, logic.true_term(), rounds_down)
+    TowardPositive => mut axioms.add(mut formulas, logic.true_term(), rounds_up)
+    TowardZero => {
+      mut axioms.add(mut formulas, is_natural, rounds_down)
+      mut axioms.add(mut formulas, is_nonpositive, rounds_up)
+    }
+    NearestTiesToEven => {}
+  }
+  own axioms.stated
+}
+
+let bounded_exponents: List[UInt64] = [0, 7, 8, 15, 16, 24, 31, 32, 53, 63, 64]
+
+fn state_conversion(
+  formulas: mut formula.Formulas,
+  format: logic.FloatFormat,
+  rounding_mode: logic.RoundingMode,
+  outcome: Properties,
+  integer: logic.Term,
+) -> List[logic.Term]
+  uses Panic
+{
+  let zero = logic.zero_term()
+  var stated = [logic.not(mut formulas.arena, outcome.is_nan)]
+  mut stated.push(mut formulas.equal(outcome.is_negative, mut formulas.below(integer, zero)))
+  let is_zero = mut formulas.equal(integer, zero)
+  mut stated.push(mut formulas.equal(mut formulas.equal(outcome.order, zero), is_zero))
+  for exponent in bounded_exponents {
+    let power = math.BigInteger.from_integer(1).shift_left(exponent)
+    for value in [copy power, power.negate()] {
+      let Some(converted) = convert_integer(format, rounding_mode, value) else { continue }
+      let bound = mut formulas.arena.integer(copy value)
+      let image = mut formulas.arena.integer(copy converted.order)
+      mut stated.push(implies(mut formulas, mut formulas.at_most(integer, bound), mut formulas.at_most(outcome.order, image)))
+      mut stated.push(implies(mut formulas, mut formulas.at_most(bound, integer), mut formulas.at_most(image, outcome.order)))
+    }
+  }
+  stated
+}
+
+fn state_reinterpretation(
+  formulas: mut formula.Formulas,
+  bit_store: mut bits.Bits,
+  format: logic.FloatFormat,
+  constants: Constants,
+  outcome: Properties,
+  encoding: logic.Term,
+) -> List[logic.Term]
+  uses Panic, RunForever
+{
+  let sign_position = encoding_width(format) - 1
+  let magnitude = mut bit_store.sum(mut formulas, encoding, first: 0, limit: sign_position)
+  let sign = mut bit_store.bit(mut formulas, encoding, sign_position)
+  let is_nan = mut formulas.below(constants.infinity, magnitude)
+  let opposite = mut formulas.unary(logic.UnaryOperator.Negate, magnitude)
+  let order = mut formulas.choose(sign, opposite, magnitude)
+  let is_number = logic.not(mut formulas.arena, is_nan)
+  [
+    mut formulas.equal(outcome.is_nan, is_nan),
+    implies(mut formulas, is_number, mut formulas.equal(outcome.order, order)),
+    implies(mut formulas, is_number, mut formulas.equal(outcome.is_negative, sign)),
+  ]
+}
+
+fn state_format_change(
+  formulas: mut formula.Formulas,
+  source: logic.FloatFormat,
+  target: Constants,
+  outcome: Properties,
+  operand: Properties,
+) -> List[logic.Term]
+  uses Panic
+{
+  let origin = make_constants(mut formulas, source)
+  let zero = logic.zero_term()
+  var stated = [mut formulas.equal(outcome.is_nan, operand.is_nan)]
+  var axioms = Axioms(own stated, guard: logic.not(mut formulas.arena, outcome.is_nan))
+  mut axioms.add(mut formulas, logic.true_term(), mut formulas.equal(outcome.is_negative, operand.is_negative))
+  for (fixed, image) in [
+    (origin.opposite, target.opposite),
+    (zero, zero),
+    (origin.one, target.one),
+    (origin.infinity, target.infinity),
+  ] {
+    mut axioms.add(mut formulas, mut formulas.at_most(fixed, operand.order), mut formulas.at_most(image, outcome.order))
+    mut axioms.add(mut formulas, mut formulas.at_most(operand.order, fixed), mut formulas.at_most(outcome.order, image))
+  }
+  own axioms.stated
+}
+
+fn state_operation(
+  formulas: mut formula.Formulas,
+  bit_store: mut bits.Bits,
+  format: logic.FloatFormat,
+  term: logic.Term,
+  outcome: Properties,
+) -> List[logic.Term]
+  uses Panic, RunForever
+{
+  let constants = make_constants(mut formulas, format)
+  match copy formulas.read(term) {
+    Binary(operator, left, right) if operator is FpAdd | FpMul | FpDiv => {
+      let first = describe(mut formulas, left)
+      let second = describe(mut formulas, right)
+      match operator {
+        FpAdd => state_sum(mut formulas, constants, outcome, first, second)
+        FpMul => state_product(mut formulas, constants, outcome, first, second)
+        _ => state_quotient(mut formulas, constants, outcome, first, second)
+      }
+    }
+    Unary(operator: FpSqrt, operand) => state_root(mut formulas, constants, outcome, describe(mut formulas, operand))
+    Unary(operator: FpRoundToIntegral(rounding_mode), operand) =>
+      state_rounding(mut formulas, rounding_mode, constants, outcome, describe(mut formulas, operand))
+    Unary(operator: ToFp(rounding_mode: None, ..), operand) =>
+      state_reinterpretation(mut formulas, mut bit_store, format, constants, outcome, encoding: operand)
+    Unary(operator: ToFp(rounding_mode: Some(rounding_mode), ..), operand) =>
+      if copy formulas.read(operand) is Unary(operator: ToReal, operand: integer) {
+        state_conversion(mut formulas, format, rounding_mode, outcome, integer)
+      } else if format_of(formulas, operand) is Some(source) {
+        state_format_change(mut formulas, source, constants, outcome, describe(mut formulas, operand))
+      } else {
+        []
+      }
+    _ => []
+  }
+}
+
+internal fn list_axioms(
+  formulas: mut formula.Formulas,
+  bit_store: mut bits.Bits,
+  term: logic.Term,
+) -> List[logic.Term]
+  uses Panic, RunForever
+{
+  let Some(format) = format_of(formulas, term) else { return [] }
+  let constants = make_constants(mut formulas, format)
+  let outcome = describe(mut formulas, term)
+  let is_positive = mut formulas.below(logic.zero_term(), outcome.order)
+  let is_below_zero = mut formulas.below(outcome.order, logic.zero_term())
+  var stated = [
+    mut formulas.at_most(constants.opposite, outcome.order),
+    mut formulas.at_most(outcome.order, constants.infinity),
+    implies(mut formulas, is_positive, logic.not(mut formulas.arena, outcome.is_negative)),
+    implies(mut formulas, is_below_zero, outcome.is_negative),
+  ]
+  mut stated.append(state_operation(mut formulas, mut bit_store, format, term, outcome))
+  stated
+}
+
+type Shared(varied: logic.Term, other: logic.Term, fixed: Option[logic.Term])
+
+fn list_shared(formulas: formula.Formulas, first: logic.Term, second: logic.Term) -> List[Shared]
+  uses Panic
+{
+  match formulas.read(first), formulas.read(second) {
+    Binary(operator, left: a, right: b), Binary(operator: other, left: c, right: d) if operator is FpAdd | FpMul && operator == other => {
+      var shared: List[Shared] = []
+      for (one, one_rest) in [(a, b), (b, a)] {
+        for (two, two_rest) in [(c, d), (d, c)] {
+          if one_rest == two_rest { mut shared.push(Shared(varied: one, other: two, fixed: Some(one_rest))) }
+        }
+      }
+      shared
+    }
+    Unary(operator: FpRoundToIntegral(mode), operand: a), Unary(operator: FpRoundToIntegral(other), operand: b) if mode == other =>
+      [Shared(varied: a, other: b, fixed: None)]
+    Unary(operator: FpSqrt, operand: a), Unary(operator: FpSqrt, operand: b) => [Shared(varied: a, other: b, fixed: None)]
+    _, _ => []
+  }
+}
+
+internal fn relate(formulas: mut formula.Formulas, first: logic.Term, second: logic.Term) -> List[logic.Term]
+  uses Panic, RunForever
+{
+  if copy formulas.read(first) is Unary(operator: ToFp(format, rounding_mode), operand: one)
+    && copy formulas.read(second) is Unary(operator: ToFp(format: other_format, rounding_mode: other_mode), operand: two)
+    && format == other_format && rounding_mode == other_mode
+    && copy formulas.read(one) is Unary(operator: ToReal, operand: left)
+    && copy formulas.read(two) is Unary(operator: ToReal, operand: right)
+  {
+    let lesser = describe(mut formulas, first).order
+    let greater = describe(mut formulas, second).order
+    return [
+      implies(mut formulas, mut formulas.at_most(left, right), mut formulas.at_most(lesser, greater)),
+      implies(mut formulas, mut formulas.at_most(right, left), mut formulas.at_most(greater, lesser)),
+    ]
+  }
+  let one = describe(mut formulas, first)
+  let two = describe(mut formulas, second)
+  let has_nan = either(mut formulas, one.is_nan, two.is_nan)
+  let is_ordered = logic.not(mut formulas.arena, has_nan)
+  var axioms = Axioms(stated: [], guard: is_ordered)
+  for shared in list_shared(formulas, first, second) {
+    let varied = describe(mut formulas, shared.varied).order
+    let other = describe(mut formulas, shared.other).order
+    let is_product = formulas.read(first) is Binary(operator: FpMul, ..)
+    let flips = if is_product && shared.fixed is Some(fixed) {
+      describe(mut formulas, fixed).is_negative
+    } else {
+      logic.false_term()
+    }
+    let keeps = logic.not(mut formulas.arena, flips)
+    let rises = mut formulas.at_most(varied, other)
+    let falls = mut formulas.at_most(other, varied)
+    let result_rises = mut formulas.at_most(one.order, two.order)
+    let result_falls = mut formulas.at_most(two.order, one.order)
+    mut axioms.add(mut formulas, both(mut formulas, keeps, rises), result_rises)
+    mut axioms.add(mut formulas, both(mut formulas, keeps, falls), result_falls)
+    mut axioms.add(mut formulas, both(mut formulas, flips, rises), result_falls)
+    mut axioms.add(mut formulas, both(mut formulas, flips, falls), result_rises)
+  }
+  own axioms.stated
+}
