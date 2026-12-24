@@ -212,10 +212,10 @@ static sqlite3 *configure(sqlite3 *connection, int *code, bool is_memory, bool i
   return NULL;
 }
 
-sqlite3 *open_file(strat_uint8_list path, bool is_read_only, int32_t *code) {
+sqlite3 *open_file(const char *path, bool is_read_only, int32_t *code) {
   sqlite3 *connection = NULL;
   int flags = is_read_only ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
-  *code = sqlite3_open_v2((const char *)path.data, &connection, flags | SQLITE_OPEN_FULLMUTEX, NULL);
+  *code = sqlite3_open_v2(path, &connection, flags | SQLITE_OPEN_FULLMUTEX, NULL);
   return configure(connection, code, false, is_read_only);
 }
 
@@ -310,9 +310,9 @@ int32_t bind_input(sqlite3_stmt *statement, int32_t index, query_input *input) {
   return sqlite3_bind_pointer(statement, index, input, INPUT_TYPE, NULL);
 }
 
-int32_t open_log(strat_uint8_list path) {
+int32_t open_log(const char *path) {
   int descriptor;
-  do descriptor = open((const char *)path.data, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+  do descriptor = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
   while (descriptor < 0 && errno == EINTR);
   return descriptor;
 }

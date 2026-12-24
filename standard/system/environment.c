@@ -22,9 +22,9 @@ static const char *find_entry(uint64_t index) {
   return NULL;
 }
 
-int64_t measure_variable(strat_uint8_list name) { return measure(getenv((const char *)name.data)); }
+int64_t measure_variable(const char *name) { return measure(getenv(name)); }
 
-void read_variable(strat_uint8_list name, strat_uint8_buffer *value) { copy_text(getenv((const char *)name.data), value); }
+void read_variable(const char *name, strat_uint8_buffer *value) { copy_text(getenv(name), value); }
 
 int64_t measure_entry(uint64_t index) { return measure(find_entry(index)); }
 
