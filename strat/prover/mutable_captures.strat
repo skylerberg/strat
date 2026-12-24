@@ -1,0 +1,282 @@
+use core
+use core.types
+use core.walk
+use prover.call_edges
+use prover.quantification
+use type_properties
+
+internal type MutableCaptures(
+  assigned: Set[core.LocalId],
+  captured: List[core.LocalId],
+  reached: Map[core.LocalId, List[core.LocalId]],
+  provided: List[core.LocalId],
+  converts_closures: Bool,
+)
+
+internal type ChangedCapture(local: core.LocalId, lambdas: Option[List[UInt64]])
+
+internal fn MutableCaptures.none() -> MutableCaptures {
+  MutableCaptures(assigned: [], captured: [], reached: [:], provided: [], converts_closures: false)
+}
+
+internal fn MutableCaptures.collect(
+  core_definitions: core.Program, inputs: Option[quantification.Inputs], code: call_edges.Code,
+) -> MutableCaptures
+  uses Panic
+{
+  var captured: List[core.LocalId] = []
+  code.walk(walk.Reach.Everything, fn(part) modifies captured {
+    if part is Expression((kind: Lambda(captures, ..), ..)) {
+      for capture in captures {
+        if !(capture.access is Read) { mut captured.push(copy capture.local) }
+      }
+    }
+  })
+  if captured.is_empty() { return MutableCaptures.none() }
+  let assigned = Set.from_elements(call_edges.list_written_locals(code, walk.Reach.Everything))
+  mut captured.retain(fn(local) { assigned.contains(local) })
+  mut captured.sort_unique()
+  var captures = MutableCaptures(own assigned, own captured, reached: [:], provided: [], converts_closures: false)
+  if captures.captured.is_empty() { return own captures }
+  if inputs is Some(declared) {
+    captures.converts_closures = declared.parameters.any(fn(parameter) {
+      converts_closure(core_definitions, parameter.value_type)
+    })
+    for parameter in declared.parameters {
+      if !captures.assigned.contains(parameter.binding.id) && !(parameter.mode is Mut)
+        && !holds_mut(core_definitions, parameter.value_type)
+      {
+        mut captures.reached.insert(copy parameter.binding.id, value: [])
+      }
+    }
+  }
+  code.walk(walk.Reach.Everything, fn(part) modifies captures {
+    match part {
+      Statement((kind: Let(pattern, value, ..), ..)) if captures.may_hold_closure(core_definitions, value.type) => {
+        let reached = captures.list_reached(core_definitions, value)
+        mut captures.bind_pattern(core_definitions, pattern, reached)
+      }
+      Expression((kind: Provide(providers, ..), ..)) => for provider in providers {
+        mut captures.provided.append(captures.list_reached(core_definitions, provider.value))
+      }
+      _ => {}
+    }
+  })
+  own captures
+}
+
+internal fn MutableCaptures.may_change(self, capture: core.Capture) -> Bool {
+  !(capture.access is Read) && self.assigned.contains(capture.local)
+}
+
+internal fn MutableCaptures.list_changed_by_call(
+  self, core_definitions: core.Program, call: core.Call,
+) -> List[ChangedCapture]
+  uses Panic
+{
+  if self.captured.is_empty() { return [] }
+  let callee = if call.callee is Indirect(value) { self.list_reached(core_definitions, value) } else { [] }
+  self.list_changed(core_definitions, callee, call.arguments.map(fn(argument) { argument }), call.uses)
+}
+
+internal fn MutableCaptures.list_changed_by_assignment(
+  self, core_definitions: core.Program, assignment: core.StatementKind.IndexAssign,
+) -> List[ChangedCapture]
+  uses Panic
+{
+  self.list_changed(
+    core_definitions, callee: [], [assignment.receiver, assignment.index, assignment.value], assignment.setter.uses,
+  )
+}
+
+internal fn MutableCaptures.list_changed_by_index(
+  self, core_definitions: core.Program, place: core.Place, index: core.Expression, method: core.SelectedMethod,
+) -> List[ChangedCapture]
+  uses Panic
+{
+  if self.captured.is_empty() { return [] }
+  self.list_changed(core_definitions, callee: self.list_reached_by_place(core_definitions, place), [index], method.uses)
+}
+
+fn MutableCaptures.list_changed(
+  self, core_definitions: core.Program, callee: List[core.LocalId], arguments: List[view core.Expression],
+  uses_set: types.CapabilitySet,
+) -> List[ChangedCapture]
+  uses Panic
+{
+  if self.captured.is_empty() { return [] }
+  var writers: Map[core.LocalId, Option[List[UInt64]]] = [:]
+  for local in callee { mut writers.insert(copy local, value: None) }
+  if !uses_set.members.is_empty() {
+    for local in self.provided { mut writers.insert(copy local, value: None) }
+  }
+  for position, argument in arguments.enumerate() {
+    var changed = self.list_reached(core_definitions, argument)
+    mut changed.sort_unique()
+    for local in changed {
+      if !(argument.kind is Lambda(captures, ..) && captures.any(fn(capture) { capture.local == local && self.may_change(capture) })) {
+        mut writers.insert(copy local, value: None)
+      } else if mut writers.get_or_insert(copy local, default: Some([])) is Some(lambdas) {
+        mut lambdas.push(position)
+      }
+    }
+  }
+  var changes: List[ChangedCapture] = []
+  for local, lambdas in writers { mut changes.push(ChangedCapture(local: copy local, lambdas: copy lambdas)) }
+  mut changes.sort()
+  changes
+}
+
+internal fn MutableCaptures.list_changed_by_part(self, core_definitions: core.Program, part: walk.Part) -> List[core.LocalId]
+  uses Panic
+{
+  if self.captured.is_empty() { return [] }
+  match part {
+    Expression((kind: Call(call), ..)) => list_locals(self.list_changed_by_call(core_definitions, call))
+    Statement(statement) if statement.kind is IndexAssign(..) => {
+      let assignment: view core.StatementKind.IndexAssign = statement.kind
+      list_locals(self.list_changed_by_assignment(core_definitions, assignment))
+    }
+    Place(place) => {
+      var changed: List[core.LocalId] = []
+      for projection in place.projections {
+        let Index(index, access, ..) = projection.kind else { continue }
+        match access {
+          Builtin => {}
+          Read(method) | Mut(method) =>
+            mut changed.append(list_locals(self.list_changed_by_index(core_definitions, place, index, method)))
+          Update(read, write) => for method in [read, write] {
+            mut changed.append(list_locals(self.list_changed_by_index(core_definitions, place, index, method)))
+          }
+        }
+      }
+      changed
+    }
+    _ => []
+  }
+}
+
+internal fn MutableCaptures.list_changed_by_code(
+  self, core_definitions: core.Program, code: call_edges.Code, reach: walk.Reach,
+) -> List[core.LocalId]
+  uses Panic
+{
+  if self.captured.is_empty() { return [] }
+  var changed: List[core.LocalId] = []
+  code.walk(reach, fn(part) modifies changed { mut changed.append(self.list_changed_by_part(core_definitions, part)) })
+  mut changed.sort_unique()
+  changed
+}
+
+internal fn MutableCaptures.list_written_locals(
+  self, core_definitions: core.Program, code: call_edges.Code, reach: walk.Reach,
+) -> List[core.LocalId]
+  uses Panic
+{
+  var written = call_edges.list_written_locals(code, reach)
+  mut written.append(self.list_changed_by_code(core_definitions, code, reach))
+  written
+}
+
+internal fn list_locals(changes: List[ChangedCapture]) -> List[core.LocalId] {
+  changes.map(fn(change) { copy change.local })
+}
+
+fn MutableCaptures.list_reached(self, core_definitions: core.Program, value: core.Expression) -> List[core.LocalId]
+  uses Panic
+{
+  if !self.may_hold_closure(core_definitions, value.type) { return [] }
+  match value.kind {
+    Lambda(captures, ..) => {
+      var reached: List[core.LocalId] = []
+      for capture in captures {
+        if self.may_change(capture) { mut reached.push(copy capture.local) }
+        mut reached.append(self.list_reached_by_local(core_definitions, capture.local, capture.type))
+      }
+      reached
+    }
+    Read(place) | Move(place) | BorrowMut(place) => self.list_reached_by_place(core_definitions, place)
+    Copy(operand) | Convert(value: operand, ..) | Echo(operand) => self.list_reached(core_definitions, operand)
+    FunctionValue(..) => []
+    Construct(fields, ..) => fields.flat_map(fn(field) { self.list_reached(core_definitions, field.value) })
+    Tuple(elements) | SequenceLiteral(elements) =>
+      elements.flat_map(fn(element) { self.list_reached(core_definitions, element) })
+    Call((callee, arguments, uses: requirements, ..)) if requirements.members.is_empty() => {
+      var reached = arguments.flat_map(fn(argument) { self.list_reached(core_definitions, argument) })
+      if callee is Indirect(operand) { mut reached.append(self.list_reached(core_definitions, operand)) }
+      reached
+    }
+    _ => copy self.captured
+  }
+}
+
+fn MutableCaptures.list_reached_by_place(self, core_definitions: core.Program, place: core.Place) -> List[core.LocalId]
+  uses Panic
+{
+  match place.root {
+    Local(local, type, ..) => self.list_reached_by_local(core_definitions, local, type)
+    Temporary(value) => self.list_reached(core_definitions, value)
+    Static(..) => []
+  }
+}
+
+fn MutableCaptures.list_reached_by_local(
+  self, core_definitions: core.Program, local: core.LocalId, type: types.Type,
+) -> List[core.LocalId]
+  uses Panic
+{
+  if !self.may_hold_closure(core_definitions, type) { return [] }
+  copy self.reached.get(local).unwrap_or(self.captured)
+}
+
+fn MutableCaptures.bind_pattern(
+  mut self, core_definitions: core.Program, pattern: core.Pattern, reached: List[core.LocalId],
+)
+  uses Panic
+{
+  match pattern.kind {
+    Bind(binding, mutable: false, mode: Read | Own, ..) | VariantBinding(binding, mode: Read | Own, ..) =>
+      if !holds_mut(core_definitions, pattern.type) { mut self.reached.insert(copy binding.id, value: copy reached) }
+    Variant(fields, ..) | Record(fields) => for field in fields {
+      mut self.bind_pattern(core_definitions, field.pattern, reached)
+    }
+    Tuple(elements) => for element in elements { mut self.bind_pattern(core_definitions, element, reached) }
+    Bind(..) | VariantBinding(..) | Alternatives(_) | Wildcard | Literal(_) | Range(..) | EqualTo(_) => {}
+  }
+}
+
+fn MutableCaptures.may_hold_closure(self, core_definitions: core.Program, type: types.Type) -> Bool
+  uses Panic
+{
+  list_carriers(core_definitions, type).any(fn(carrier) {
+    carrier is Function(..) || (self.converts_closures && carrier is Parameter(_))
+  })
+}
+
+fn list_carriers(core_definitions: core.Program, type: types.Type) -> List[types.Carrier]
+  uses Panic
+{
+  type_properties.carriers(fn(id) { Some(core_definitions.types.get(id)?.facts) }, type)
+}
+
+fn holds_function(core_definitions: core.Program, type: types.Type) -> Bool
+  uses Panic
+{
+  list_carriers(core_definitions, type).any(fn(carrier) { carrier is Function(..) })
+}
+
+fn holds_mut(core_definitions: core.Program, type: types.Type) -> Bool
+  uses Panic
+{
+  type_properties.holds_mut(fn(id) { Some(core_definitions.types.get(id)?.facts) }, type)
+}
+
+fn converts_closure(core_definitions: core.Program, type: types.Type) -> Bool
+  uses Panic
+{
+  match types.strip_wrappers(type) {
+    Function(signature) => type_properties.contains_parameter(signature.result)
+      && signature.parameters.any(fn(parameter) { holds_function(core_definitions, parameter.type) })
+    other => type_properties.contains_parameter(other) && holds_function(core_definitions, other)
+  }
+}
