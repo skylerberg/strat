@@ -6,6 +6,8 @@ use backend.sites
 use backend.symbol
 use standard.binary
 use standard.cryptography
+use standard.numbers.integers
+use support.platform
 
 public type LinkError =
   | Undefined(symbol: symbol.Symbol, referrer: Option[String])
@@ -31,6 +33,7 @@ public type Input(
   entry: symbol.Symbol,
   distinct: Set[symbol.Symbol],
   files: List[String],
+  aliases: Map[symbol.Symbol, object.Alias],
 )
 
 type Graph(
@@ -42,6 +45,7 @@ type Graph(
 type Resolver(
   indices: Map[symbol.Symbol, UInt64],
   import_slots: Map[symbol.Import, UInt64],
+  located_imports: Map[symbol.LinkName, symbol.Import],
   is_reached: List[Bool],
   pending: List[UInt64],
   graph: Graph,
@@ -63,6 +67,26 @@ fn render_import_slot(import: symbol.Import) -> object.Fragment {
   )
 }
 
+fn follow_aliases(fragment: object.Fragment, aliases: Map[symbol.Symbol, object.Alias]) -> object.Fragment {
+  var references: List[object.Reference] = List.with_capacity(fragment.references.length())
+  for reference in fragment.references
+    invariant references.length() == visited.length()
+    invariant forall i in 0..references.length() => references[i].offset == visited[i].offset && references[i].field == visited[i].field
+  {
+    mut references.push(
+      if reference.target is Defined(named) && aliases.get(named) is Some(alias) {
+        (copy reference) with (
+          target: symbol.Referent.Defined(copy alias.target),
+          addend: integers.wrapping_add(reference.addend, alias.offset.to_signed_bits()),
+        )
+      } else {
+        copy reference
+      },
+    )
+  }
+  (copy fragment) with (own references)
+}
+
 fn render_trace_placeholder() -> object.Fragment {
   object.Fragment(
     symbol: sites.trace_table_symbol(), name: "trace_table", section: object.Section.ReadOnlyData, alignment: 4,
@@ -79,10 +103,18 @@ fn Graph.add(mut self, fragment: own object.Fragment, targets: own List[Option[U
 
 fn Resolver.create(fragments: own List[object.Fragment]) -> Resolver {
   var indices: Map[symbol.Symbol, UInt64] = Map.with_capacity(fragments.length())
-  for index, fragment in fragments.enumerate() { mut indices.insert(fragment.symbol, index) }
+  var located_imports: Map[symbol.LinkName, symbol.Import] = [:]
+  for index, fragment in fragments.enumerate() {
+    mut indices.insert(fragment.symbol, index)
+    if fragment.section is ReadOnlyData && fragment.references.length() == 1
+      && fragment.references[0].target is Imported(import) && import.library is Some(Named(_))
+    {
+      mut located_imports.insert(copy import.name, copy import)
+    }
+  }
   let count = fragments.length()
   Resolver(
-    own indices, import_slots: [:], is_reached: List.filled(false, count), pending: [],
+    own indices, import_slots: [:], own located_imports, is_reached: List.filled(false, count), pending: [],
     graph: Graph(own fragments, targets: List.filled([], count), reached: []),
   )
 }
@@ -96,11 +128,12 @@ fn Resolver.reach(mut self, index: UInt64)
   }
 }
 
-fn Resolver.find_import_slot(mut self, import: symbol.Import) -> UInt64 {
+fn Resolver.find_import_slot(mut self, requested: symbol.Import) -> UInt64 {
+  let import = (copy self.located_imports.get(requested.name)).unwrap_or(copy requested)
   if self.import_slots.get(import) is Some(slot) { return slot }
   let slot = mut self.graph.add(render_import_slot(import), targets: [])
   mut self.is_reached.push(false)
-  mut self.import_slots.insert(copy import, slot)
+  mut self.import_slots.insert(own import, slot)
   slot
 }
 
@@ -141,7 +174,7 @@ fn resolve(fragments: own List[object.Fragment], entry: symbol.Symbol) -> Result
 }
 
 fn collect_traces(
-  graph: Graph, traces: mut sites.Traces, machine: layout.Machine,
+  graph: Graph, traces: mut sites.Traces, machine: platform.Architecture,
   locate: (fn(object.LineEntry) -> Option[sites.Position] uses Panic),
 ) -> List[Option[UInt64]]
   uses Panic
@@ -167,6 +200,7 @@ fn digest_contents(fragment: object.Fragment) -> Array[UInt8, 32] {
     mut encoder.uint64(reference.offset, binary.ByteOrder.LittleEndian)
     mut encoder.int64(reference.addend, binary.ByteOrder.LittleEndian)
     binary.write_value(reference.field, mut encoder)
+    if reference.field is Absolute64 && reference.target is Imported(import) { binary.write_value(import, mut encoder) }
   }
   cryptography.blake3(encoder.written())
 }
@@ -176,7 +210,6 @@ fn can_fold(graph: Graph, index: UInt64, distinct: Set[symbol.Symbol]) -> Bool
 {
   let fragment = graph.fragments[index]
   fragment.section is Code | ReadOnlyData && !fragment.bytes.is_empty() && !distinct.contains(fragment.symbol)
-    && graph.targets[index].all(fn(target) { target is Some(_) })
 }
 
 fn group_contents(
@@ -302,7 +335,7 @@ fn Graph.add_stubs(
   own stubs
 }
 
-fn Graph.order_code(mut self, code: List[UInt64], machine: layout.Machine) -> List[UInt64]
+fn Graph.order_code(mut self, code: List[UInt64], machine: platform.Architecture) -> List[UInt64]
   uses Panic
 {
   if machine is X8664 { return copy code }
@@ -486,20 +519,21 @@ fn list_imports(graph: Graph, representatives: List[UInt64]) -> List[symbol.Impo
 
 public fn arrange(
   input: own Input,
-  machine: layout.Machine,
+  machine: platform.Architecture,
   describe_space: (fn(List[symbol.Import]) -> layout.AddressSpace uses Panic),
   locate: (fn(object.LineEntry) -> Option[sites.Position] uses Panic),
 ) -> Result[Linked, LinkError]
   uses Panic, RunForever
 {
-  var (fragments, entry, distinct, files) = own input
+  var (fragments, entry, distinct, files, aliases) = own input
+  if !aliases.is_empty() { fragments = (own fragments).map(fn(fragment) { follow_aliases(fragment, aliases) }) }
   mut fragments.push(render_trace_placeholder())
   var graph = resolve(own fragments, entry)?
   let root = graph.reached[0]
   var traces = sites.Traces.create(own files)
   let trace_of = collect_traces(graph, mut traces, machine, locate)
   let representatives = find_representatives(graph, trace_of, distinct)
-  let aliases = list_aliases(graph, representatives)
+  let folded_names = list_aliases(graph, representatives)
   mut graph.redirect(representatives)
   let space = describe_space(list_imports(graph, representatives))
   let layouts = mut graph.lay_out(representatives, trace_of, traces, space)
@@ -510,6 +544,6 @@ public fn arrange(
   let addresses = locate_fragments(graph.fragments.length(), segments, layouts)
   let (file, imports, pointers) =
     own write_sections(graph, layouts, segments, addresses, traces, space.rebases_pointers)?
-  let functions = list_functions(graph, layouts.sections[layout.Section.Code], addresses, aliases)
+  let functions = list_functions(graph, layouts.sections[layout.Section.Code], addresses, folded_names)
   Ok(Linked(own file, own segments, own imports, own pointers, own functions, entry: addresses[representatives[root]]))
 }
