@@ -5,6 +5,7 @@ use backend.signature
 use backend.ssa
 use standard.collections
 use standard.numbers.integers
+use standard.ordering
 use standard.specification
 
 type HeldValue(value: ssa.ValueId, cell: CellId)
@@ -68,7 +69,7 @@ fn list_definitions(
     for step in block.steps {
       let written = match step {
         Copy(contents, ..) => cells.list_copied(contents.output).map(fn(copied) { copied.target })
-        Store(..) if cells.find_cell(draft, refined, step) is Some(cell) => [cell]
+        Store(..) if cells.find_cell(draft, refined, step) is Some(access) => [access.cell]
         _ => []
       }
       for cell in written {
@@ -81,19 +82,137 @@ fn list_definitions(
   definitions
 }
 
+fn CellFlow.derive(
+  mut self,
+  values: mut List[ssa.Value],
+  operation: own ssa.Operation,
+  operands: List[ssa.ValueId],
+) -> ssa.ValueId {
+  let derived = add_value(mut values, ssa.Value.Computed(own operation))
+  for operand in operands {
+    ssa.link(mut self.sources, derived, operand)
+  }
+  derived
+}
+
 fn CellFlow.reinterpret(
   mut self,
   values: mut List[ssa.Value],
   value: ssa.ValueId,
   target: scalar.Scalar,
 ) -> ssa.ValueId {
-  if ssa.find_scalar_type(values, value) is Some(source) && bitcast_conversion(source, target) is Some(conversion) {
-    let converted = add_value(mut values, ssa.Value.Computed(ssa.Operation.Convert(conversion, value)))
-    ssa.link(mut self.sources, converted, value)
-    converted
-  } else {
-    value
+  let Some(source) = ssa.find_scalar_type(values, value) else {
+    return value
   }
+  if source == target {
+    return value
+  }
+  if bitcast_conversion(source, target) is Some(conversion) {
+    return mut self.derive(mut values, ssa.Operation.Convert(conversion, value), [value])
+  }
+  let Some(width) = width_of_bytes(size_of(target)) else {
+    return value
+  }
+  let integer = scalar.Scalar.Integer(width)
+  if source == integer || target == integer {
+    return value
+  }
+  let bits = mut self.reinterpret_as_integer(mut values, value, source, integer)
+  match bitcast_conversion(integer, target) {
+    Some(conversion) => mut self.derive(mut values, ssa.Operation.Convert(conversion, value: bits), [bits])
+    None => bits
+  }
+}
+
+fn CellFlow.reinterpret_as_integer(
+  mut self,
+  values: mut List[ssa.Value],
+  value: ssa.ValueId,
+  source: scalar.Scalar,
+  integer: scalar.Scalar,
+) -> ssa.ValueId {
+  match bitcast_conversion(source, integer) {
+    Some(conversion) => mut self.derive(mut values, ssa.Operation.Convert(conversion, value), [value])
+    None => value
+  }
+}
+
+fn CellFlow.combine(
+  mut self,
+  values: mut List[ssa.Value],
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  bits: UInt64,
+) -> ssa.ValueId {
+  let constant = add_value(
+    mut values,
+    ssa.Value.Computed(ssa.Operation.Constant(type: scalar.Scalar.Integer(width), bits)),
+  )
+  let operation = ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width), left, right: constant)
+  mut self.derive(mut values, own operation, [left])
+}
+
+fn CellFlow.extract(
+  mut self,
+  values: mut List[ssa.Value],
+  held: ssa.ValueId,
+  cell: scalar.Scalar,
+  distance: UInt64,
+  type: scalar.Scalar,
+) -> ssa.ValueId {
+  if size_of(type) == size_of(cell) {
+    return mut self.reinterpret(mut values, held, target: type)
+  }
+  let (Some(wide), Some(narrow)) = (width_of_bytes(size_of(cell)), width_of_bytes(size_of(type))) else {
+    return held
+  }
+  let bits = mut self.reinterpret(mut values, held, target: scalar.Scalar.Integer(wide))
+  let shifted = if distance > 0 && distance < 8 {
+    let shift_right = meaning.IntegerBinary.ShiftRight(scalar.Signedness.Unsigned)
+    mut self.combine(mut values, shift_right, wide, left: bits, bits: distance * 8)
+  } else {
+    bits
+  }
+  let conversion = meaning.Conversion.TruncateInteger(source: wide, target: narrow)
+  let truncated = mut self.derive(mut values, ssa.Operation.Convert(conversion, value: shifted), [shifted])
+  mut self.reinterpret(mut values, truncated, target: type)
+}
+
+fn CellFlow.insert(
+  mut self,
+  values: mut List[ssa.Value],
+  held: ssa.ValueId,
+  cell: scalar.Scalar,
+  distance: UInt64,
+  value: ssa.ValueId,
+  type: scalar.Scalar,
+) -> ssa.ValueId {
+  if size_of(type) == size_of(cell) {
+    return mut self.reinterpret(mut values, value, target: cell)
+  }
+  let (Some(wide), Some(narrow)) = (width_of_bytes(size_of(cell)), width_of_bytes(size_of(type))) else {
+    return value
+  }
+  let position = if distance < 8 { distance * 8 } else { 0 }
+  let previous = mut self.reinterpret(mut values, held, target: scalar.Scalar.Integer(wide))
+  let written = mut self.reinterpret(mut values, value, target: scalar.Scalar.Integer(narrow))
+  let conversion = meaning.Conversion.ZeroExtend(source: narrow, target: wide)
+  let extended = mut self.derive(mut values, ssa.Operation.Convert(conversion, value: written), [written])
+  let placed = if position > 0 {
+    mut self.combine(mut values, meaning.IntegerBinary.ShiftLeft, wide, left: extended, bits: position)
+  } else {
+    extended
+  }
+  let cleared_bits = meaning.truncate(wide, ~(meaning.maximum_of(narrow) << position))
+  let retained = mut self.combine(mut values, meaning.IntegerBinary.And, wide, left: previous, bits: cleared_bits)
+  let operator = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Or, width: wide)
+  let merged = mut self.derive(
+    mut values,
+    ssa.Operation.Binary(operator, left: retained, right: placed),
+    [retained, placed],
+  )
+  mut self.reinterpret(mut values, merged, target: cell)
 }
 
 fn CellFlow.trace_step(
@@ -102,22 +221,27 @@ fn CellFlow.trace_step(
   zeros: mut Map[scalar.Scalar, ssa.ValueId],
   held: mut ssa.BlockStates,
   cells: SlotCells,
-  accessed: Option[CellId],
+  accessed: Option[CellAccess],
   step: ssa.Step,
 )
   ensures held.block_count() == old(held.block_count())
 {
   match step {
-    Load(output, ..) => if accessed is Some(cell) {
+    Load(output, ..) => if accessed is Some((cell, distance)) {
       mut self.loads.push(HeldValue(value: output, cell))
       if resolve_cell(mut values, mut zeros, cells, held, cell) is Some(source)
+        && cells.table.type_of(cell) is Some(cell_type)
         && ssa.find_scalar_type(values, output) is Some(type)
       {
-        ssa.link(mut self.sources, output, mut self.reinterpret(mut values, source, target: type))
+        ssa.link(mut self.sources, output, mut self.extract(mut values, source, cell_type, distance, type))
       }
     }
-    Store(value, ..) => if accessed is Some(cell) && cells.table.type_of(cell) is Some(type) {
-      mut held.set(cell.index, Some(mut self.reinterpret(mut values, value, target: type)))
+    Store(value, ..) => if accessed is Some((cell, distance))
+      && cells.table.type_of(cell) is Some(cell_type)
+      && ssa.find_scalar_type(values, value) is Some(type)
+      && resolve_cell(mut values, mut zeros, cells, held, cell) is Some(previous)
+    {
+      mut held.set(cell.index, Some(mut self.insert(mut values, previous, cell_type, distance, value, type)))
     }
     Copy(contents, ..) => {
       if cells.boundary_copies.get(contents.output) is Some(boundary)
@@ -202,10 +326,41 @@ type Place(slot: ssa.SlotId, offset: UInt64)
 
 type Cell(region: ssa.RegionId, place: Place, type: scalar.Scalar)
 
-fn Cell.shares_bits(self, other: Cell) -> Bool {
-  self.region == other.region
-    && self.place == other.place
-    && (self.type == other.type || bitcast_conversion(self.type, other.type) is Some(_))
+fn has_integer_bits(type: scalar.Scalar) -> Bool {
+  match type {
+    Integer(_) | Pointer | Float32 | Float64 => true
+    _ => false
+  }
+}
+
+fn width_of_bytes(bytes: UInt64) -> Option[scalar.Width] {
+  match bytes {
+    1 => Some(scalar.Width.Bits8)
+    2 => Some(scalar.Width.Bits16)
+    4 => Some(scalar.Width.Bits32)
+    8 => Some(scalar.Width.Bits64)
+    _ => None
+  }
+}
+
+fn size_of(type: scalar.Scalar) -> UInt64 {
+  type.bytes(scalar.PointerWidth.Bits64)
+}
+
+type CellAccess(cell: CellId, distance: UInt64)
+
+fn Cell.encloses(self, other: Cell) -> Bool {
+  if self.region != other.region || self.place.slot != other.place.slot || other.place.offset < self.place.offset {
+    return false
+  }
+  if self.type == other.type && self.place == other.place {
+    return true
+  }
+  let distance = other.place.offset - self.place.offset
+  has_integer_bits(self.type)
+    && has_integer_bits(other.type)
+    && distance <= size_of(self.type)
+    && size_of(other.type) <= size_of(self.type) - distance
 }
 
 type CellId(index: UInt64)
@@ -222,12 +377,11 @@ fn CellTable.add(mut self, cell: Cell) -> Addition
   ensures self.vacant_places == old(self.vacant_places) - (if result is Fresh { 1 } else { 0 })
 {
   let known = mut self.by_slot.get_or_insert(cell.place.slot, default: collections.SortedMap.default())
-  if known.get(cell.place.offset) is Some(existing) {
-    return if self.cells.get(existing.index) is Some(held) && held.shares_bits(cell) {
-      Addition.Known
-    } else {
-      Addition.Conflicting
-    }
+  if known.at_or_before(cell.place.offset) is Some(existing)
+    && self.cells.get(existing.value.index) is Some(held)
+    && (existing.key == cell.place.offset || cell.place.offset - existing.key < size_of(held.type))
+  {
+    return if held.encloses(cell) { Addition.Known } else { Addition.Conflicting }
   }
   if self.vacant_places == 0 {
     return Addition.Conflicting
@@ -244,6 +398,16 @@ fn CellTable.type_of(self, cell: CellId) -> Option[scalar.Scalar] {
 
 fn CellTable.find(self, place: Place) -> Option[CellId] {
   self.by_slot.get(place.slot)?.get(place.offset)
+}
+
+fn CellTable.find_access(self, accessed: Cell) -> Option[CellAccess] {
+  let entry = self.by_slot.get(accessed.place.slot)?.at_or_before(accessed.place.offset)?
+  let cell = self.cells.get(entry.value.index)?
+  if cell.encloses(accessed) {
+    Some(CellAccess(cell: entry.value, distance: accessed.place.offset - cell.place.offset))
+  } else {
+    None
+  }
 }
 
 fn CellTable.find_crossing(self, slot: ssa.SlotId, offset: UInt64) -> Option[ssa.RegionId] {
@@ -381,9 +545,9 @@ fn SlotCells.find_cell(
   draft: ssa.Draft,
   refined: Map[ssa.ValueId, addresses.Address],
   step: ssa.Step,
-) -> Option[CellId] {
-  let cell = locate_cell(draft, refined, step)?
-  if self.is_cell_promoted(cell) { self.table.find(cell.place) } else { None }
+) -> Option[CellAccess] {
+  let accessed = locate_cell(draft, refined, step)?
+  if self.is_cell_promoted(accessed) { self.table.find_access(accessed) } else { None }
 }
 
 fn describe_copy(draft: ssa.Draft, refined: Map[ssa.ValueId, addresses.Address], step: ssa.Step) -> Option[SlotCopy] {
@@ -526,14 +690,14 @@ fn SlotCells.include(
   }
 }
 
-fn SlotCells.add_copied_cells(mut self) {
+fn SlotCells.add_copied_cells(mut self, first: UInt64) {
   var copies_into: Map[ssa.RegionId, List[ssa.ValueId]] = [:]
   var copies_from: Map[ssa.RegionId, List[ssa.ValueId]] = [:]
   for contents, copied in self.copies {
     mut copies_into.get_or_insert(copied.region, default: []).push(contents)
     mut copies_from.get_or_insert(copied.source_region, default: []).push(contents)
   }
-  var pending = copy self.table.cells
+  var pending = copy self.table.cells[ordering.min(first, self.table.cells.length())..]
   while mut pending.try_pop() is Some(cell)
     decreases self.table.vacant_places, pending.length()
   {
@@ -615,6 +779,15 @@ fn SlotCells.list_split_slots(self) -> List[ssa.SlotId] {
   split
 }
 
+let access_sizes: List[UInt64] = [16, 8, 4, 2, 1]
+
+fn find_access_bytes(draft: ssa.Draft, step: ssa.Step) -> Option[UInt64] {
+  let Load(output: value, ..) | Store(value, ..) = step else {
+    return None
+  }
+  Some(size_of(ssa.find_scalar_type(draft.values, value)?))
+}
+
 fn find_slot_cells(function: ssa.Function, refined: Map[ssa.ValueId, addresses.Address]) -> Option[SlotCells] {
   let draft = function.draft()
   var vacant_places: UInt64 = 0
@@ -632,12 +805,13 @@ fn find_slot_cells(function: ssa.Function, refined: Map[ssa.ValueId, addresses.A
     own slot_stays_in_memory,
   )
   var copies: List[ssa.Step] = []
+  var accesses: List[ssa.Step] = []
   for block in draft.blocks {
     for step in block.steps {
-      if step is Copy(..) {
-        mut copies.push(copy step)
-      } else {
-        mut cells.include(function, refined, step)
+      match step {
+        Copy(..) => mut copies.push(copy step)
+        Load(..) | Store(..) => mut accesses.push(copy step)
+        _ => mut cells.include(function, refined, step)
       }
     }
     for contents in block.terminator.input_contents() {
@@ -647,7 +821,15 @@ fn find_slot_cells(function: ssa.Function, refined: Map[ssa.ValueId, addresses.A
   for step in copies {
     mut cells.include(function, refined, step)
   }
-  mut cells.add_copied_cells()
+  for bytes in access_sizes {
+    let first = cells.table.cells.length()
+    for step in accesses {
+      if find_access_bytes(draft, step) == Some(bytes) {
+        mut cells.include(function, refined, step)
+      }
+    }
+    mut cells.add_copied_cells(first)
+  }
   for slot in cells.list_split_slots() {
     mut cells.leave_slot_in_memory(slot)
   }
