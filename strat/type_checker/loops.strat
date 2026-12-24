@@ -1,0 +1,593 @@
+use core
+use core.identity
+use core.types
+use core.walk
+use standard.math
+use standard_library.intrinsic
+use standard_library.well_known
+use support.language
+use support.source
+use syntax
+use type_checker
+use type_checker.constraints
+use type_checker.contracts
+use type_checker.inference_diagnostics as inference
+use type_checker.methods
+use type_checker.patterns
+use type_checker.refinements
+use type_properties
+
+internal fn clauses(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  written: List[syntax.Node[syntax.LoopClause]],
+  body: mut type_checker.Body,
+) -> Result[List[core.LoopClause], type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let specification = scope.in_phase(is_proof: true)
+  var clauses: List[core.LoopClause] = []
+  for clause in written {
+    let origin = core.Origin.Written(node: clause.id)
+    match clause.syntax {
+      Invariant(value) => {
+        let term = type_checker.infer_expression(callees, mut cache, specification, value, Some(type_checker.bool_type()), mut body)?
+        type_checker.check_type(term.origin, term.type, type_checker.bool_type())?
+        mut clauses.push(core.LoopClause.Invariant(own term))
+      }
+      LoopDecreases(measures) => {
+        var expressions: List[core.Expression] = []
+        for measure in measures
+          invariant expressions.length() == visited.length()
+        {
+          mut expressions.push(type_checker.infer_expression(callees, mut cache, specification, measure, None, mut body)?)
+        }
+        mut clauses.push(core.LoopClause.Decreases(origin, own expressions))
+      }
+      LoopCost(cost) => mut clauses.push(core.LoopClause.Cost(contracts.cost(
+        callees, mut cache, specification, cost, origin, mut body,
+      )?))
+    }
+  }
+  Ok(own clauses)
+}
+
+internal fn range_value(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  expression: syntax.Node[syntax.Expression],
+  expected: Option[view types.Type],
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let element = match expected {
+    Some(Named(applied)) if identity.is_well_known(well_known.Item.Range, applied.definition.key) => applied.arguments.first()
+    _ => None
+  }
+  let bounds = range(callees, mut cache, scope, expression, None, element, mut body)?
+  let definition = identity.DefinitionId.Type(identity.make_well_known_key(well_known.Item.Range))
+  let type = types.Type.Named(types.AppliedType(definition, arguments: [copy bounds.start.type]))
+  callees.require_types(mut cache, type, expression.id, mut body)?
+  let inclusive = core.Expression(
+    node: mut body.fresh_node(), origin: core.Origin.Desugared(construct: expression.id, reason: core.Desugaring.Rewrite),
+    type: type_checker.bool_type(), kind: core.ExpressionKind.Boolean(bounds.inclusive),
+  )
+  let fields = [
+    core.FieldValue(index: types.FieldIndex(well_known.Field.RangeStart.index()), value: own bounds.start, is_proof: false),
+    core.FieldValue(index: types.FieldIndex(well_known.Field.RangeStop.index()), value: own bounds.stop, is_proof: false),
+    core.FieldValue(index: types.FieldIndex(well_known.Field.RangeInclusive.index()), value: own inclusive, is_proof: false),
+  ]
+  Ok(core.Expression(
+    node: mut body.fresh_node(), origin: core.Origin.Written(node: expression.id), own type,
+    kind: core.ExpressionKind.Construct(variant: None, own fields),
+  ))
+}
+
+fn range(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  expression: syntax.Node[syntax.Expression],
+  owner: Option[inference.RangeOwner],
+  expected: Option[view types.Type],
+  body: mut type_checker.Body,
+) -> Result[core.Iteration.Range, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let Range(start: Some(lower), stop: Some(upper), is_inclusive) = expression.syntax else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.OpenRangeAsValue(origin: expression.id)]))
+  }
+  let infer_stop_first = expected is None && type_checker.needs_context(lower) && !type_checker.needs_context(upper)
+  let first = if infer_stop_first { upper } else { lower }
+  let second = if infer_stop_first { lower } else { upper }
+  let inferred = type_checker.infer_expression(callees, mut cache, scope, first, expected, mut body)?
+  let inferred = if owner is Some(_) {
+    refinements.operand(callees, mut cache, scope, own inferred, mut body)?
+  } else { own inferred }
+  let other = type_checker.infer_expression(callees, mut cache, scope, second, Some(inferred.type), mut body)?
+  let start, stop = if infer_stop_first { (own other, own inferred) } else { (own inferred, own other) }
+  if expected is Some(type) { type_checker.check_type(start.origin, start.type, type)? }
+  type_checker.check_type(stop.origin, stop.type, start.type)?
+  if owner is Some(owner) && !(start.type is Integer | Primitive(Character))
+    && !constraints.is_numeric(scope.bounds, start.type, language.Bound.FixedWidthInteger)
+  {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.RangeNotInteger(
+      origin: expression.id, owner, element: own start.type,
+    )]))
+  }
+  Ok(core.Iteration.Range(own start, own stop, inclusive: is_inclusive))
+}
+
+fn indexed_iteration(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  collection: core.Place,
+  mode: language.Mode,
+  origin: core.Origin,
+  body: mut type_checker.Body,
+) -> Result[Option[core.Iteration.Elements], type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let subject = refinements.underlying(
+    callees, mut cache, types.strip_wrappers(collection.value_type()), origin.node(), mut body,
+  )?
+  let position_type = types.Type.Primitive(language.Primitive.UInt64)
+  let (count, access, result): (core.Expression, core.IndexAccess, types.Type) = match subject {
+    Array(element, length) => {
+      let count = core.Expression(
+        node: mut body.fresh_node(), origin, type: copy position_type,
+        kind: core.ExpressionKind.Integer(math.BigInteger.from_integer(length)),
+      )
+      (own count, core.IndexAccess.Builtin, copy element)
+    }
+    Named(applied) => {
+      let Some(item) = identity.find_well_known_item(applied.definition.key) else { return Ok(None) }
+      let sequence = item is Sequence
+      let name = if sequence {
+        "length"
+      } else {
+        let Some(method) = item.collection_method(well_known.CollectionOperation.Count) else { return Ok(None) }
+        own method
+      }
+      let Some((method, _, result)) = methods.select(
+        callees, mut cache, scope, subject, name, Some(language.Mode.Read), [], origin.node(), mut body,
+      )? else { return Ok(None) }
+      if !(result == position_type || (sequence && result is Integer)) { return Ok(None) }
+      let receiver = type_checker.read_place(callees.records(cache), scope.bounds, collection.value_type(), copy collection, origin.node(), mut body)
+      let call = methods.call(own method, arguments: [own receiver with (origin: origin)])
+      let count = core.Expression(node: mut body.fresh_node(), origin, type: own result, kind: core.ExpressionKind.Call(own call))
+      if item is List | Sequence {
+        let Some(element) = applied.arguments.first() else { return Err(type_checker.Failure.MissingInput) }
+        (own count, core.IndexAccess.Builtin, copy element)
+      } else {
+        let operation = if mode is Mut { well_known.CollectionOperation.ElementMut } else { well_known.CollectionOperation.Element }
+        let Some(name) = item.collection_method(operation) else { return Ok(None) }
+        let Some((method, inputs, result)) = methods.select(
+          callees, mut cache, scope, subject, name, Some(mode), [language.Mode.Read], origin.node(), mut body,
+        )? else { return Ok(None) }
+        if inputs[0] != position_type || (mode is Mut) != (result is Mut(_)) { return Ok(None) }
+        let access = if mode is Mut { core.IndexAccess.Mut(own method) } else { core.IndexAccess.Read(own method) }
+        (own count, own access, copy types.strip_wrappers(result))
+      }
+    }
+    _ => return Ok(None)
+  }
+  let id = mut body.locals.allocate("loop position", count.type, language.Mode.Read, mutable: false, is_proof: scope.phase is Proof(..))
+  let position = core.Binding(id, name: None, origin)
+  let index = core.Expression(
+    node: mut body.fresh_node(), origin, type: copy count.type,
+    kind: core.ExpressionKind.Read(core.Place(root: core.Root.Local(local: id, type: copy count.type, origin), projections: [])),
+  )
+  var element = copy collection
+  mut element.projections.push(core.Projection(
+    origin, own result, kind: core.ProjectionKind.Index(node: mut body.fresh_node(), own index, own access),
+  ))
+  Ok(Some(core.Iteration.Elements(collection: copy collection, mode, own count, own position, own element)))
+}
+
+fn bind_element(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  pattern: syntax.Node[syntax.Pattern],
+  iteration: core.Iteration.Elements,
+  is_proof: Bool,
+  annotation: core.TypeAnnotation.Inferred | core.TypeAnnotation.Explicit,
+  body: mut type_checker.Body,
+) -> Result[core.Pattern, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  patterns.bind(
+    callees, mut cache, scope, pattern, iteration.element.value_type(), mode: iteration.mode,
+    mutable: iteration.mode is Mut, is_proof, annotation, mut body,
+  )
+}
+
+fn not_iterable(origin: source.NodeId, mode: language.Mode, type: types.Type) -> type_checker.Failure {
+  type_checker.Failure.Rejected([inference.InferenceDiagnostic.NotIterableLoop(
+    origin, mode, is_view: type is View(_), type_value: copy type,
+  )])
+}
+
+fn bind_once(
+  value: own core.Expression,
+  origin: core.Origin,
+  mutable: Bool,
+  body: mut type_checker.Body,
+) -> (core.Place, core.Statement)
+  uses Panic
+{
+  let name = if mutable { "loop cursor" } else { "loop collection" }
+  let mode = if value.type is View(_) { language.Mode.Read } else { language.Mode.Own }
+  let local = mut body.locals.allocate(name, value.type, mode, mutable, is_proof: false)
+  let binding = core.Binding(id: local, name: None, origin)
+  let pattern = core.Pattern(
+    origin, type: copy value.type, annotation: core.TypeAnnotation.Inferred,
+    kind: core.PatternKind.Bind(own binding, mode, mutable, is_proof: false),
+  )
+  let place = core.Place(root: core.Root.Local(local, type: copy value.type, origin), projections: [])
+  let kind = core.StatementKind.Let(own pattern, own value, otherwise: None, is_proof: false)
+  (own place, core.Statement(node: mut body.fresh_node(), origin, own kind))
+}
+
+fn stable_place(
+  value: own core.Expression,
+  origin: core.Origin,
+  mutable: Bool,
+  body: mut type_checker.Body,
+) -> (core.Place, Option[core.Statement])
+  uses Panic
+{
+  if value.kind is Read(place) | BorrowMut(place) && !(place.root is Temporary(_))
+    && place.projections.all(fn(projection) { !(projection.kind is Index(..) | Range(..)) })
+  {
+    return (copy place, None)
+  }
+  let place, statement = bind_once(own value, origin, mutable, mut body)
+  (own place, Some(own statement))
+}
+
+fn advance(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  cursor: core.Place,
+  origin: core.Origin,
+  body: mut type_checker.Body,
+) -> Result[(core.Iteration.Cursor, types.Type), type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let type = cursor.value_type()
+  let Some(item) = type_properties.known_type(type) else { return Err(not_iterable(origin.node(), language.Mode.Read, type)) }
+  let Some(name) = item.collection_method(well_known.CollectionOperation.Next) else {
+    return Err(not_iterable(origin.node(), language.Mode.Read, type))
+  }
+  let Some((method, _, result)) = methods.select(
+    callees, mut cache, scope, type, name, Some(language.Mode.Mut), [], origin.node(), mut body,
+  )? else { return Err(not_iterable(origin.node(), language.Mode.Read, type)) }
+  let Named(applied) = result else { return Err(not_iterable(origin.node(), language.Mode.Read, type)) }
+  if !identity.is_well_known(well_known.Item.Option, applied.definition.key) || applied.arguments.length() != 1 {
+    return Err(not_iterable(origin.node(), language.Mode.Read, type))
+  }
+  let element = copy applied.arguments[0]
+  let receiver = core.Expression(
+    node: mut body.fresh_node(), origin, type: types.make_mut(type), kind: core.ExpressionKind.BorrowMut(place: copy cursor),
+  )
+  let call = core.Call(
+    callee: core.Callee.Direct(target: method.target, substitution: own method.substitution),
+    arguments: [own receiver], uses: own method.uses, proof_arguments: [],
+  )
+  let next = core.Expression(node: mut body.fresh_node(), origin, type: own result, kind: core.ExpressionKind.Call(own call))
+  Ok((core.Iteration.Cursor(own next), own element))
+}
+
+fn collection_iteration(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  written: syntax.Node[syntax.Expression],
+  body: mut type_checker.Body,
+) -> Result[(core.Iteration.Elements | core.Iteration.Cursor, types.Type, Option[core.Statement]), type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let origin = core.Origin.Desugared(construct: written.id, reason: core.Desugaring.ForLoop)
+  let input = type_checker.infer_expression(callees, mut cache, scope, written, None, mut body)?
+  let mode = match written.syntax {
+    Mode(mode, inner) if !type_checker.has_method_base(inner) => mode
+    _ => language.Mode.Read
+  }
+  let item = type_properties.known_type(types.strip_wrappers(input.type))
+  if item is Some(collection) && collection.collection_method(well_known.CollectionOperation.Cursor) is Some(name)
+    && (mode is Own || (mode is Read && !(input.kind is Read(_)) && !(input.type is View(_))))
+  {
+    if mode is Own && input.type is View(inner) { type_checker.check_type(input.origin, input.type, inner)? }
+    let Some((method, _, result)) = methods.select(
+      callees, mut cache, scope, input.type, name, Some(language.Mode.Own), [], written.id, mut body,
+    )? else { return Err(not_iterable(written.id, mode, input.type)) }
+    let call = methods.call(own method, arguments: [own input])
+    let value = core.Expression(node: mut body.fresh_node(), origin, type: own result, kind: core.ExpressionKind.Call(own call))
+    let cursor, statement = bind_once(own value, origin, mutable: true, mut body)
+    let iteration, element = advance(callees, mut cache, scope, cursor, origin, mut body)?
+    return Ok((own iteration, own element, Some(own statement)))
+  }
+  if mode is Own && !(input.type is Array(..)) { return Err(not_iterable(written.id, mode, input.type)) }
+  if item is Some(collection) && collection.collection_method(well_known.CollectionOperation.Next) is Some(_) {
+    let cursor, statement = stable_place(own input, origin, mutable: true, mut body)
+    if statement is None { mut body.locals.write(cursor, written.id, inference.Mutation.PassedMut)? }
+    let iteration, element = advance(callees, mut cache, scope, cursor, origin, mut body)?
+    return Ok((own iteration, own element, own statement))
+  }
+  let place, statement = stable_place(own input, origin, mutable: false, mut body)
+  if mode is Mut && place.value_type() is View(_) { return Err(not_iterable(written.id, mode, place.value_type())) }
+  let Some(iteration) = indexed_iteration(callees, mut cache, scope, place, mode, origin, mut body)? else {
+    return Err(not_iterable(written.id, mode, place.value_type()))
+  }
+  let element = copy iteration.element.value_type()
+  Ok((own iteration, own element, own statement))
+}
+
+fn cursor_measure(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  cursor: core.Iteration.Cursor,
+  id: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[Option[core.LoopClause], type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let Call(call) = cursor.next.kind else { return Err(type_checker.Failure.MissingInput) }
+  let BorrowMut(place) = call.arguments[0].kind else { return Err(type_checker.Failure.MissingInput) }
+  let type = place.value_type()
+  if !(type_properties.known_type(type) is Some(item) && item.has_remaining()) { return Ok(None) }
+  let Some((method, _, result)) = methods.select(
+    callees, mut cache, scope.in_phase(is_proof: true), type, "remaining", Some(language.Mode.Read), [], id, mut body,
+  )? else { return Err(not_iterable(id, language.Mode.Read, type)) }
+  if !(result is Integer) { return Err(not_iterable(id, language.Mode.Read, type)) }
+  let origin = core.Origin.Desugared(construct: id, reason: core.Desugaring.DefaultMeasure)
+  let receiver = type_checker.read_place(callees.records(cache), scope.bounds, type, copy place, id, mut body)
+  let call = methods.call(own method, arguments: [own receiver with (origin: origin)])
+  let measure = core.Expression(node: mut body.fresh_node(), origin, type: own result, kind: core.ExpressionKind.Call(own call))
+  Ok(Some(core.LoopClause.Decreases(origin, expressions: [own measure])))
+}
+
+fn loop_body(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  written: syntax.Node[syntax.Block],
+  body: mut type_checker.Body,
+) -> Result[core.Block, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let enclosing = body.locals.reflection.structural_loop
+  body.locals.reflection.structural_loop = false
+  let block = type_checker.infer_block(callees, mut cache, scope, written, Some(type_checker.unit_type()), type_checker.Tail.Inferred, mut body)
+  body.locals.reflection.structural_loop = enclosing
+  own block
+}
+
+fn leading_comparison(value: view syntax.Node[syntax.Expression]) -> Option[view syntax.Node[syntax.Expression]] {
+  match value.syntax {
+    Parenthesized(inner) | Binary(operator: Connective(And), left: inner, ..) => leading_comparison(inner)
+    Binary(operator: Comparison(Less | LessEqual | Greater | GreaterEqual), ..) => Some(value)
+    _ => None
+  }
+}
+
+fn to_integer(origin: core.Origin, value: own core.Expression, body: mut type_checker.Body) -> core.Expression
+  uses Panic
+{
+  if value.type is Integer { return own value }
+  core.Expression(
+    node: mut body.fresh_node(), origin, type: types.Type.Integer,
+    kind: core.ExpressionKind.Specification(core.Term.IntegerConvert(conversion: core.IntegerConversion.ToInteger, own value)),
+  )
+}
+
+fn distance(
+  origin: core.Origin,
+  comparison: own core.Expression,
+  body: mut type_checker.Body,
+) -> Option[core.Expression]
+  uses Panic
+{
+  let Compare(operator, subject, left, right) = own comparison.kind else { return None }
+  if !(subject is Integer | Primitive(Character)) && types.find_integer_bits(subject) is None { return None }
+  if !walk.is_pure_loop_condition(left) || !walk.is_pure_loop_condition(right) { return None }
+  let high, low = match operator {
+    Less | LessEqual => (own right, own left)
+    Greater | GreaterEqual => (own left, own right)
+    Equal | NotEqual => return None
+  }
+  let difference: intrinsic.ScalarExpression[core.Expression, types.Type] = intrinsic.ScalarExpression.Binary(
+    operation: intrinsic.Scalar.Subtract,
+    left: to_integer(origin, own high, mut body),
+    right: to_integer(origin, own low, mut body),
+  )
+  let delta = core.Expression(
+    node: mut body.fresh_node(), origin, type: types.Type.Integer, kind: core.ExpressionKind.Scalar(own difference),
+  )
+  if operator is Less | Greater { return Some(own delta) }
+  let one = core.Expression(
+    node: mut body.fresh_node(), origin, type: types.Type.Integer, kind: core.ExpressionKind.Integer(math.BigInteger.from_integer(1)),
+  )
+  let inclusive: intrinsic.ScalarExpression[core.Expression, types.Type] = intrinsic.ScalarExpression.Binary(operation: intrinsic.Scalar.Add, left: own delta, right: own one)
+  Some(core.Expression(
+    node: mut body.fresh_node(), origin, type: types.Type.Integer, kind: core.ExpressionKind.Scalar(own inclusive),
+  ))
+}
+
+internal fn while_loop(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  id: source.NodeId,
+  written: syntax.Statement.While,
+  body: mut type_checker.Body,
+) -> Result[core.StatementKind, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let condition = type_checker.infer_expression(callees, mut cache, scope, written.condition, Some(type_checker.bool_type()), mut body)?
+  type_checker.check_type(condition.origin, condition.type, type_checker.bool_type())?
+  var checked = clauses(callees, mut cache, scope, written.clauses, mut body)?
+  if !checked.any(fn(clause) { clause is Decreases(..) }) && leading_comparison(written.condition) is Some(test) {
+    let origin = core.Origin.Desugared(construct: id, reason: core.Desugaring.DefaultMeasure)
+    let comparison = type_checker.infer_expression(callees, mut cache, scope, test, Some(type_checker.bool_type()), mut body)?
+    if distance(origin, own comparison, mut body) is Some(measure) {
+      mut checked.push(core.LoopClause.Decreases(origin, expressions: [own measure]))
+    }
+  }
+  let facts = type_checker.condition_facts(callees, cache, body.locals, condition)
+  let saved = mut body.locals.narrow(facts.when_true)
+  let checked_body = loop_body(callees, mut cache, scope, written.body, mut body)
+  mut body.locals.restore(saved)
+  let block = checked_body?
+  Ok(core.StatementKind.While(own condition, clauses: own checked, body: own block))
+}
+
+internal fn for_loop(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  id: source.NodeId,
+  written: syntax.Statement.For,
+  body: mut type_checker.Body,
+) -> Result[core.StatementKind, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let declared = match written.annotation {
+    Some(annotation) => Some(type_checker.body_annotation(callees, mut cache, scope, annotation, mut body)?)
+    None => None
+  }
+  let expected: Option[view types.Type] = match declared {
+    Some(type) => Some(type)
+    None => None
+  }
+  let annotation = match written.annotation {
+    Some(annotation) => core.TypeAnnotation.Explicit(origin: core.Origin.Written(node: annotation.id))
+    None => core.TypeAnnotation.Inferred
+  }
+  let (iteration, pattern, initializer): (core.Iteration, core.Pattern, Option[core.Statement]) = if written.iterable.syntax is Range(..) {
+    let iteration = range(callees, mut cache, scope, written.iterable, Some(inference.RangeOwner.RangeOfLoop), expected, mut body)?
+    let pattern = patterns.bind(
+      callees, mut cache, scope, written.pattern, iteration.start.type, language.Mode.Own, mutable: false,
+      is_proof: false, annotation, mut body,
+    )?
+    (own iteration, own pattern, None)
+  } else {
+    let iteration, element, initializer = collection_iteration(callees, mut cache, scope, written.iterable, mut body)?
+    if expected is Some(type) {
+      type_checker.check_type(core.Origin.Written(node: written.pattern.id), element, type)?
+    }
+    let pattern = match iteration {
+      Elements(..) => bind_element(callees, mut cache, scope, written.pattern, iteration, is_proof: false, annotation, mut body)?
+      Cursor(..) => patterns.bind(
+        callees, mut cache, scope, written.pattern, element, language.Mode.Own, mutable: false,
+        is_proof: false, annotation, mut body,
+      )?
+    }
+    (own iteration, own pattern, own initializer)
+  }
+  let specification = (copy scope) with (phase: type_checker.Phase.Proof(element: Some(pattern.type), can_write: false))
+  var checked = clauses(callees, mut cache, specification, written.clauses, mut body)?
+  if iteration is Cursor(..) && !checked.any(fn(clause) { clause is Decreases(..) }) {
+    if cursor_measure(callees, mut cache, scope, iteration, id, mut body)? is Some(measure) {
+      mut checked.push(own measure)
+    }
+  }
+  let block = loop_body(callees, mut cache, scope, written.body, mut body)?
+  let kind = core.StatementKind.For(own pattern, own iteration, clauses: own checked, body: own block, mode: written.mode)
+  let Some(statement) = own initializer else { return Ok(own kind) }
+  let origin = core.Origin.Desugared(construct: id, reason: core.Desugaring.ForLoop)
+  let loop = core.Statement(node: mut body.fresh_node(), origin: core.Origin.Written(node: id), own kind)
+  let nested = core.Block(statements: [own statement, own loop], value: None)
+  Ok(core.StatementKind.Evaluate(core.Expression(
+    node: mut body.fresh_node(), origin, type: type_checker.unit_type(), kind: core.ExpressionKind.Block(own nested),
+  )))
+}
+
+internal fn binder(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  written: syntax.Binder,
+  is_proof: Bool,
+  body: mut type_checker.Body,
+) -> Result[core.Binder, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  match written {
+    BinderType(name, domain) | BinderSubterms(name, domain, ..) => {
+      let type = type_checker.body_annotation(callees, mut cache, scope, domain, mut body)?
+      let id = mut body.locals.insert(name.id, name.syntax.text, type, language.Mode.Read, mutable: false, is_proof)
+      let binding = core.Binding(id, name: Some(copy name.syntax.text), origin: core.Origin.Written(node: name.id))
+      if written is BinderSubterms(container, ..) {
+        let value = type_checker.infer_expression(callees, mut cache, scope, container, None, mut body)?
+        Ok(core.Binder.OverSubterms(own binding, own type, container: own value))
+      } else {
+        Ok(core.Binder.OverType(own binding, own type))
+      }
+    }
+    BinderIn(pattern, collection) if !(collection.syntax is Range(..)) => {
+      let iterable = type_checker.infer_expression(callees, mut cache, scope, collection, None, mut body)?
+      let place = type_checker.into_place(own iterable)
+      let origin = core.Origin.Desugared(construct: collection.id, reason: core.Desugaring.Quantifier)
+      let Some(elements) = indexed_iteration(callees, mut cache, scope, place, language.Mode.Read, origin, mut body)? else {
+        return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.NotIterableQuantifier(
+          origin: collection.id, type_value: copy place.value_type(),
+        )]))
+      }
+      let checked = bind_element(callees, mut cache, scope, pattern, elements, is_proof, core.TypeAnnotation.Inferred, mut body)?
+      Ok(core.Binder.OverElements(pattern: own checked, own elements))
+    }
+    BinderIn(pattern, collection) => {
+      let iteration = range(callees, mut cache, scope, collection, Some(inference.RangeOwner.RangeOfQuantifier), None, mut body)?
+      let checked = patterns.bind(
+        callees, mut cache, scope, pattern, iteration.start.type, language.Mode.Own, mutable: false, is_proof,
+        core.TypeAnnotation.Inferred, mut body,
+      )?
+      Ok(core.Binder.OverRange(pattern: own checked, range: own iteration))
+    }
+  }
+}
+
+fn has_break(part: walk.Part) -> Bool
+  uses RunForever
+{
+  var exits = false
+  let check = fn(child: walk.Part) modifies exits {
+    if !exits { exits = has_break(child) }
+  }
+  match part {
+    Expression((kind: Break, ..)) => return true
+    Statement((kind: While(..) | For(..) | ForFields(..) | ForVariants(..), ..)) | Expression((kind: Lambda(..), ..)) =>
+      return false
+    Statement(statement) => walk.walk_statement_children(walk.Reach.Run, check, statement)
+    Expression(value) => walk.walk_expression_children(walk.Reach.Run, check, value)
+    Place(place) => walk.walk_place_children(walk.Reach.Run, check, place)
+    _ => {}
+  }
+  exits
+}
+
+internal fn diverges(statement: core.Statement) -> Bool
+  uses RunForever
+{
+  match statement.kind {
+    Evaluate(value) | Let(value, ..) => value.type is Never
+    While(condition: (kind: Boolean(true), ..), body, ..) => {
+      var exits = false
+      walk.walk_block_children(walk.Reach.Run, fn(part) modifies exits {
+        if !exits { exits = has_break(part) }
+      }, body)
+      !exits
+    }
+    Concurrent(branches) => branches.any(fn(branch) { diverges(branch) })
+    _ => false
+  }
+}
