@@ -14,28 +14,33 @@ internal fn find_read_place(value: mir.Rvalue) -> Option[view mir.Place] {
 
 type Initialization(local: UInt64, source: view mir.Place, held: view types.Type)
 
+type Definition = Initialized | OwnParameter | Iterated | Bound | Lent
+
 type Definitions(
   counts: Map[UInt64, UInt64],
-  initialized: Map[UInt64, UInt64],
+  defined: Map[UInt64, List[Definition]],
   from_places: Set[UInt64],
   captured: Set[UInt64],
   changed: Set[UInt64],
-  borrowed: Set[UInt64],
-  iterated: Set[UInt64],
   initializations: List[Initialization],
 )
 
-fn count_once_more(counts: mut Map[UInt64, UInt64], local: UInt64)
+fn Definitions.assign(mut self, local: UInt64)
   uses Panic
 {
-  mut counts.get_or_insert(local, default: 0) += 1
+  mut self.counts.get_or_insert(local, default: 0) += 1
 }
 
-fn Definitions.define(mut self, local: UInt64)
+fn Definitions.define(mut self, local: UInt64, definition: Definition)
   uses Panic
 {
-  count_once_more(mut self.counts, local)
-  count_once_more(mut self.initialized, local)
+  mut self.assign(local)
+  mut self.defined.get_or_insert(local, default: []).push(definition)
+}
+
+fn Definitions.find_only_definition(self, local: UInt64) -> Option[Definition] {
+  let listed = self.defined.get(local)?
+  if listed.length() == 1 { copy listed.first() } else { None }
 }
 
 fn Definitions.change(mut self, place: mir.Place) {
@@ -50,8 +55,8 @@ fn Definitions.write(mut self, target: mir.Place, is_initialization: Bool)
   uses Panic
 {
   match target.whole_local() {
-    Some(local) if is_initialization => mut self.define(local)
-    Some(local) => count_once_more(mut self.counts, local)
+    Some(local) if is_initialization => mut self.define(local, Definition.Initialized)
+    Some(local) => mut self.assign(local)
     None => mut self.change(target)
   }
 }
@@ -72,7 +77,10 @@ fn Definitions.visit(mut self, basic: view mir.Basic)
         visit_operand: fn(operand, _) modifies self { if operand is Borrow(mode, ..) { mut self.lend(operand, mode) } },
         visit_capture: fn(capture) modifies self {
           if capture.place.whole_local() is Some(local) { mut self.captured.insert(local) }
-          if !(capture.access is Read) { mut self.change(capture.place) }
+          if !(capture.access is Read) {
+            mut self.change(capture.place)
+            if capture.place.root is Local(local) { mut self.assign(local) }
+          }
         },
       )
     }
@@ -81,9 +89,8 @@ fn Definitions.visit(mut self, basic: view mir.Basic)
       for argument in call.arguments { mut self.lend(argument.value, argument.mode) }
     }
     Bind(local, source, mode, ..) => {
-      mut self.define(local)
+      mut self.define(local, Definition.Bound)
       mut self.from_places.insert(local)
-      mut self.borrowed.insert(local)
       if mode is Mut { mut self.change(source) }
     }
     LoanStart(borrowed, mode, ..) => mut self.lend(borrowed, mode)
@@ -95,9 +102,12 @@ fn list_definitions(body: view mir.GraphBody) -> Definitions
   uses Panic
 {
   var definitions = Definitions(
-    counts: [:], initialized: [:], from_places: [], captured: [], changed: [], borrowed: [], iterated: [], initializations: [],
+    counts: [:], defined: [:], from_places: [], captured: [], changed: [], initializations: [],
   )
-  for local in body.parameters { mut definitions.define(local) }
+  for local in body.parameters {
+    let is_own = body.locals[local].kind is Source(mode: Own, ..)
+    mut definitions.define(local, if is_own { Definition.OwnParameter } else { Definition.Lent })
+  }
   for block in body.blocks {
     for statement in block.statements {
       match statement.kind {
@@ -111,11 +121,10 @@ fn list_definitions(body: view mir.GraphBody) -> Definitions
     }
     match block.terminator {
       For(head) => {
-        mut definitions.define(head.part)
-        mut definitions.iterated.insert(head.part)
+        mut definitions.define(head.part, Definition.Iterated)
         if head.iteration is Pull(cursor, ..) { mut definitions.change(cursor) }
       }
-      Cancel(returned: Some(sent), ..) => mut definitions.define(sent.local)
+      Cancel(returned: Some(sent), ..) => mut definitions.define(sent.local, Definition.Lent)
       _ => {}
     }
   }
@@ -131,7 +140,8 @@ fn list_view_aliases(
 {
   var aliases: Set[UInt64] = []
   for local in definitions.from_places {
-    if definitions.counts.get(local) == Some(1) && !definitions.captured.contains(local)
+    if definitions.counts.get(local) == Some(1) && definitions.find_only_definition(local) is Some(Initialized | Bound)
+      && !definitions.captured.contains(local)
       && body.locals[local].local_type is View(viewed) && !layouts.is_header(viewed)
     {
       mut aliases.insert(local)
@@ -151,8 +161,31 @@ fn add_inspected(action: mir.DropAction, inspected: mut Set[UInt64])
   }
 }
 
+fn is_stored_here(body: mir.GraphBody, local: UInt64) -> Bool
+  uses Panic
+{
+  body.locals[local].kind is Temporary | Source(storage: Binding, ..)
+}
+
 fn Definitions.is_constant(self, local: UInt64) -> Bool {
   self.counts.get(local) == Some(1) && !self.changed.contains(local)
+}
+
+fn Definitions.can_supersede(self, body: mir.GraphBody, local: UInt64) -> Bool
+  uses Panic
+{
+  is_stored_here(body, local) && self.find_only_definition(local) is Some(Initialized)
+}
+
+fn Definitions.can_hand_over(self, body: mir.GraphBody, origin: UInt64, is_plain: Bool) -> Bool
+  uses Panic
+{
+  if !is_stored_here(body, origin) || self.counts.get(origin) != Some(1) { return false }
+  match self.find_only_definition(origin) {
+    Some(Initialized | OwnParameter) => true
+    Some(Iterated) => !is_plain
+    Some(Bound | Lent) | None => false
+  }
 }
 
 fn Definitions.is_superseded(
@@ -162,12 +195,10 @@ fn Definitions.is_superseded(
 {
   let (local, source, held) = initialization
   let Local(origin) = source.root else { return false }
-  if self.initialized.get(local) != Some(1) || self.counts.get(origin) != Some(1) || self.borrowed.contains(origin) {
-    return false
-  }
-  if layouts.is_plain(held) {
-    return layouts.is_plain(body.locals[origin].local_type) && !self.iterated.contains(origin)
-      && self.is_constant(local) && self.is_constant(origin)
+  let is_plain = layouts.is_plain(held)
+  if !self.can_supersede(body, local) || !self.can_hand_over(body, origin, is_plain) { return false }
+  if is_plain {
+    return layouts.is_plain(body.locals[origin].local_type) && self.is_constant(local) && self.is_constant(origin)
   }
   source.projections.is_empty() || !(self.changed.contains(origin) || inspected.contains(origin))
 }
