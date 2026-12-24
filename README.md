@@ -109,6 +109,7 @@ blocks. It skips a change that edits only the other files of `site/`.
 | `tools/strat-doc/` | Generates documentation for a project |
 | `tools/strat-doctest/` | Writes each Strat block of Markdown documents as a package for `strat test` |
 | `tools/strat-format/` | Formats Strat source |
+| `tools/strat-kv-fuzz/` | Compares the backends of `strat/kv` with a model on random operations |
 | `tools/strat-lint/` | Reports lint findings and fixes them |
 | `tools/strat-show/` | Prints the signatures of a package, module, type, or definition |
 | `tools/release/` | Shared archive packaging and GitHub release publishing scripts |
