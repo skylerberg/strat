@@ -1183,6 +1183,7 @@ let not_equal: Condition = Condition(1)
 let unsigned_higher_or_same: Condition = Condition(2)
 let unsigned_lower: Condition = Condition(3)
 let negative: Condition = Condition(4)
+let overflow: Condition = Condition(6)
 let unsigned_higher: Condition = Condition(8)
 let unsigned_lower_or_same: Condition = Condition(9)
 let signed_greater_or_equal: Condition = Condition(10)
@@ -1341,6 +1342,75 @@ fn select_integer_comparison(
   condition
 }
 
+let compare_negated_integers: UInt32 = 0x2B00_001F
+
+fn compare_with_represented(
+  supply: mut RegisterSupply, code: mut List[Instruction], width: scalar.Width, size: OperandSize,
+  exact: registers.VirtualRegister,
+) -> Condition {
+  let represented = mut supply.add_general()
+  mut code.push(sign_extend(width, size, destination: represented, source: exact))
+  mut code.push(compare_registers(size.bits() | compare_integers, first: exact, second: represented))
+  not_equal
+}
+
+fn select_signed_overflow(
+  values: Values,
+  supply: mut RegisterSupply,
+  code: mut List[Instruction],
+  operator: meaning.CheckedOperator,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  computed: Option[ssa.ValueId],
+) -> Condition {
+  let first = use_sign_extended(values, mut supply, mut code, width, left)
+  if is_narrow(width) {
+    let second = use_sign_extended(values, mut supply, mut code, width, right)
+    let exact = mut supply.add_general()
+    let bits = match operator {
+      Add => add
+      Subtract => subtract
+      Multiply => multiply
+    }
+    mut code.push(binary(bits, destination: exact, first, second))
+    return compare_with_represented(mut supply, mut code, width, size: OperandSize.Word32, exact)
+  }
+  let size = operand_size(width)
+  if operator is Multiply {
+    let second = use_value(values, mut supply, mut code, right)
+    if width is Bits32 {
+      let exact = mut supply.add_general()
+      mut code.push(binary(multiply_long_signed, destination: exact, first, second))
+      return compare_with_represented(mut supply, mut code, width, size: OperandSize.Word64, exact)
+    }
+    let product = if computed is Some(value) {
+      use_value(values, mut supply, mut code, value)
+    } else {
+      let fresh = mut supply.add_general()
+      mut code.push(binary(multiply | size.bits(), destination: fresh, first, second))
+      fresh
+    }
+    let high = mut supply.add_general()
+    mut code.push(binary(multiply_high_signed, destination: high, first, second))
+    let last_bit: UInt32 = 63
+    mut code.push(compare_registers(
+      size.bits() | compare_integers | shifted_right_signed | (last_bit << 10), first: high, second: product,
+    ))
+    return not_equal
+  }
+  let is_subtraction = operator is Subtract
+  if values.integer_constant(right) is Some(constant) && encode_arithmetic_immediate(constant) is Some(immediate) {
+    let compared = if is_subtraction { compare_immediate } else { compare_negated_immediate }
+    mut code.push(compare_with_immediate(size.bits() | compared | immediate, register: first))
+  } else {
+    let second = use_value(values, mut supply, mut code, right)
+    let compared = if is_subtraction { compare_integers } else { compare_negated_integers }
+    mut code.push(compare_registers(size.bits() | compared, first, second))
+  }
+  overflow
+}
+
 fn is_float_zero(values: Values, value: ssa.ValueId) -> Bool {
   values.operation(value) is Some(Constant(bits, ..)) && bits == 0
 }
@@ -1352,6 +1422,7 @@ fn select_comparison(
   comparison: meaning.Comparison,
   left: ssa.ValueId,
   right: ssa.ValueId,
+  computed: Option[ssa.ValueId],
 ) -> Condition {
   match comparison {
     OfIntegers(comparison: integer_comparison, width) =>
@@ -1365,6 +1436,8 @@ fn select_comparison(
       left,
       right,
     )
+    SignedOverflow(operator, width) =>
+      select_signed_overflow(values, mut supply, mut code, operator, width, left, right, computed)
     OfFloats(comparison: float_comparison, precision) => {
       let bits = if precision is Double { compare_doubles } else { compare_singles }
       let first = use_value(values, mut supply, mut code, left)
@@ -1394,7 +1467,8 @@ fn select_condition(
   if values.has_only_conditional_users(condition)
     && values.operation(condition) is Some(Compare(comparison, left, right))
   {
-    return select_comparison(values, mut supply, mut code, comparison, left, right)
+    let computed = values.product_of(check: condition)
+    return select_comparison(values, mut supply, mut code, comparison, left, right, computed)
   }
   let register = use_value(values, mut supply, mut code, value: condition)
   mut code.push(compare_with_immediate(compare_immediate, register))
@@ -5664,7 +5738,8 @@ fn select_operation(
       )
     }
     Compare(comparison, left, right) => {
-      let condition = select_comparison(values, mut supply, mut code, comparison, left, right)
+      let computed = values.product_of(check: ssa.ValueId(destination.index))
+      let condition = select_comparison(values, mut supply, mut code, comparison, left, right, computed)
       mut code.push(encode_sequence(destination, [set_condition | (condition.inverted().code << 12)]))
     }
     Convert(conversion, value) => select_conversion(values, mut supply, mut code, conversion, destination, value)
@@ -5953,7 +6028,53 @@ fn find_homes(function: ssa.LoweredFunction) -> List[UInt64]
 
 type Scheduled(value: ssa.ValueId, position: UInt64)
 
-fn schedule_operations(function: ssa.LoweredFunction, depths: List[UInt64]) -> List[List[Scheduled]]
+fn find_checked_products(values: List[ssa.Value]) -> Map[ssa.ValueId, ssa.ValueId] {
+  var products: Map[Product, ssa.ValueId] = [:]
+  for index, value in values.enumerate() {
+    if value is Computed(Binary(operator: OnIntegers(operator: Multiply, width: Bits64), left, right)) {
+      let _ = mut products.get_or_insert(Product(first: left, second: right), default: ssa.ValueId(index))
+    }
+  }
+  var checked: Map[ssa.ValueId, ssa.ValueId] = [:]
+  for index, value in values.enumerate() {
+    if value is Computed(Compare(comparison: SignedOverflow(operator: Multiply, width: Bits64), left, right))
+      && products.get(Product(first: left, second: right)) is Some(product)
+    {
+      mut checked.insert(ssa.ValueId(index), product)
+    }
+  }
+  checked
+}
+
+fn order_users_first(count: UInt64, checked_products: Map[ssa.ValueId, ssa.ValueId]) -> List[UInt64]
+  ensures forall i in 0..result.length() => result[i] < count
+{
+  var earliest_checks: Map[ssa.ValueId, UInt64] = [:]
+  for index in 0..count {
+    if checked_products.get(ssa.ValueId(index)) is Some(product) {
+      let _ = mut earliest_checks.get_or_insert(product, default: index)
+    }
+  }
+  var order: List[UInt64] = []
+  for distance in 0..count
+    invariant forall i in 0..order.length() => order[i] < count
+  {
+    let index = count - 1 - distance
+    let waits_for_check = earliest_checks.get(ssa.ValueId(index)) is Some(check) && check < index
+    if !waits_for_check { mut order.push(index) }
+    if checked_products.get(ssa.ValueId(index)) is Some(product)
+      && index < product.index && product.index < count
+      && earliest_checks.get(product) == Some(index)
+    {
+      mut order.push(product.index)
+    }
+  }
+  order
+}
+
+fn schedule_operations(
+  function: ssa.LoweredFunction, depths: List[UInt64], checked_products: Map[ssa.ValueId, ssa.ValueId],
+) -> List[List[Scheduled]]
   requires depths.length() == function.blocks().length()
   ensures result.length() == function.blocks().length()
 {
@@ -5983,13 +6104,10 @@ fn schedule_operations(function: ssa.LoweredFunction, depths: List[UInt64]) -> L
     }
   }
   var schedule: List[List[Scheduled]] = List.filled([], count: blocks.length())
-  var index = count
-  while index > 0
-    invariant index <= count
+  for index in order_users_first(count, checked_products)
     invariant latest.sites.length() == count && latest.block_count == blocks.length()
     invariant schedule.length() == blocks.length()
   {
-    index -= 1
     if values[index] is Computed(operation) && latest.sites[index] is Some(user) {
       let site = choose_site(dominators, depths, ends, home: homes[index], latest: user)
       mut schedule[site.block].push(Scheduled(value: ssa.ValueId(index), position: site.position))
@@ -5997,6 +6115,9 @@ fn schedule_operations(function: ssa.LoweredFunction, depths: List[UInt64]) -> L
         invariant latest.sites.length() == count && latest.block_count == blocks.length()
       {
         mut latest.record(dominators, operand, user: site, ends)
+      }
+      if checked_products.get(ssa.ValueId(index)) is Some(product) && product.index < count {
+        mut latest.record(dominators, product, user: site, ends)
       }
     }
   }
@@ -6091,6 +6212,9 @@ fn count_users(values: mut Values, function: ssa.LoweredFunction, schedule: List
         } else {
           for operand in operation.operands() {
             mut values.record_user(operand.value, needs_register: true)
+          }
+          if values.product_of(check: scheduled.value) is Some(product) {
+            mut values.record_user(product, needs_register: true)
           }
         }
       }
@@ -6499,9 +6623,10 @@ fn select_program_with_clobbers(
   let loops = function.find_loops()
   let depths = loops.depths()
   let shared_targets = find_shared_targets(source_blocks)
-  var schedule = schedule_operations(function, depths)
+  let checked_products = find_checked_products(defined_values)
+  var schedule = schedule_operations(function, depths, checked_products)
   let slots = place_above(placement, start: measure_outgoing(function, system)?)?
-  var values = define_values(function, slots.offsets)
+  var values = define_values(function, slots.offsets, own checked_products)
   count_users(mut values, function, schedule)
   var supply = RegisterSupply(
     classes: defined_values.map(fn(value) {
@@ -7094,7 +7219,12 @@ type Definition =
 
 type Users(is_shared: Bool, needs_register: Bool)
 
-type Values(definitions: List[Definition], roots: List[ssa.ValueId], users: Map[ssa.ValueId, Users])
+type Values(
+  definitions: List[Definition],
+  roots: List[ssa.ValueId],
+  checked_products: Map[ssa.ValueId, ssa.ValueId],
+  users: Map[ssa.ValueId, Users],
+)
 
 fn find_alias(operation: ssa.Operation) -> Option[ssa.ValueId] {
   match operation {
@@ -7124,7 +7254,9 @@ fn find_roots(values: List[ssa.Value]) -> List[ssa.ValueId]
   roots
 }
 
-fn define_values(function: view ssa.LoweredFunction, slots: List[SlotOffset]) -> Values
+fn define_values(
+  function: view ssa.LoweredFunction, slots: List[SlotOffset], checked_products: own Map[ssa.ValueId, ssa.ValueId],
+) -> Values
   requires slots.length() == function.header().slots.length()
 {
   let header = function.header()
@@ -7139,11 +7271,15 @@ fn define_values(function: view ssa.LoweredFunction, slots: List[SlotOffset]) ->
       Computed(operation) => Definition.Pure(operation)
     })
   }
-  Values(own definitions, own roots, users: [:])
+  Values(own definitions, own roots, own checked_products, users: [:])
 }
 
 fn Values.root(self, value: ssa.ValueId) -> ssa.ValueId {
   (copy self.roots.get(value.index)).unwrap_or(value)
+}
+
+fn Values.product_of(self, check: ssa.ValueId) -> Option[ssa.ValueId] {
+  copy self.checked_products.get(self.root(check))
 }
 
 fn Values.definition(self, value: ssa.ValueId) -> Option[view Definition] {

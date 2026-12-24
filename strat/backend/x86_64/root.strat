@@ -331,11 +331,12 @@ fn emit_rematerialization(
   frame: Frame,
   definition: Rematerializable,
   target: registers.PhysicalRegister,
+  keeps_flags: Bool,
 ) -> Option[Unit] {
   let register = register_from(target)
   match definition {
     Integer(bits) => {
-      if bits == 0 {
+      if bits == 0 && !keeps_flags {
         mut code.clear(register)
       } else {
         mut code.load_immediate(register, bits)
@@ -365,6 +366,7 @@ fn emit_transfers(
   transfers: List[registers.InsertedTransfers],
   rematerializable: List[Option[Rematerializable]],
   point: registers.MovePoint,
+  flag: Option[FlagState],
   use_vex: Bool,
 ) -> Option[encoding.Code] {
   var code = encoding.Code.empty_with(use_vex)
@@ -374,7 +376,7 @@ fn emit_transfers(
         Copy(move) => emit_move(mut code, frame, move)?
         Rematerialize(register, target) => {
           let definition = (rematerializable.get(register.index)?)?
-          emit_rematerialization(mut code, frame, definition, target)?
+          emit_rematerialization(mut code, frame, definition, target, keeps_flags: flag is Some(Overflowed))?
         }
       }
     }
@@ -414,7 +416,7 @@ fn update_flag_for_transfers(
         Rematerialize(register, target) => {
           let definition = (rematerializable.get(register.index)?)?
           match definition {
-            Integer(bits: 0) => current = None
+            Integer(bits: 0) => if !(current is Some(Overflowed)) { current = None }
             Integer(_) | SlotAddress(..) | SymbolAddress(..) | ImportAddress(_) =>
               current = invalidate_flag(current, register_from(target))
             FloatZero(_) | VectorZero | VectorAllOnes => current = forget_compared_floats(current)
@@ -539,7 +541,7 @@ fn emit_blocks(
     var zero_flag: Option[FlagState] = None
     for (instruction, origins) in own steps {
       let point = registers.MovePoint(block: number, before_step: position)
-      mut pieces.push(Piece.Straight(emit_transfers(frame, transfers, rematerializable, point, use_vex)?))
+      mut pieces.push(Piece.Straight(emit_transfers(frame, transfers, rematerializable, point, zero_flag, use_vex)?))
       zero_flag = update_flag_for_transfers(zero_flag, frame, transfers, rematerializable, point)?
       let located = locate(frame, is_framed, instruction, block_locations.get(position)?).ok()?
       position = integers.checked_add(position, 1)?
@@ -560,13 +562,15 @@ fn emit_blocks(
       }
     }
     let exit_point = registers.MovePoint(block: number, before_step: step_count)
-    let final_transfers = emit_transfers(frame, transfers, rematerializable, exit_point, use_vex)?
+    let final_transfers = emit_transfers(frame, transfers, rematerializable, exit_point, zero_flag, use_vex)?
     if exit is Stop && final_transfers.length() > 0 {
       return None
     }
     mut pieces.push(Piece.Straight(own final_transfers))
     zero_flag = update_flag_for_transfers(zero_flag, frame, transfers, rematerializable, exit_point)?
-    mut pieces.push(Piece.Straight(cross_boundary(frame, copy extent.at_end.get(number)?)?))
+    let boundary = cross_boundary(frame, copy extent.at_end.get(number)?)?
+    if boundary.length() > 0 { zero_flag = None }
+    mut pieces.push(Piece.Straight(own boundary))
     match exit {
       Stop => {}
       Jump(target) => {
@@ -581,7 +585,7 @@ fn emit_blocks(
           Some(reused) => reused
           None => {
             var code = encoding.Code.empty_with(use_vex)
-            emit_check(mut code, located)
+            emit_check(mut code, located)?
             mut pieces.push(Piece.Straight(own code))
             test
           }
@@ -592,7 +596,7 @@ fn emit_blocks(
         let located = locate_check(frame, is_framed, check, block_locations.get(step_count)?).ok()?
         if !(zero_flag is Some(Compared(saved)) && flag_check_of(located) == Some(saved)) {
           var code = encoding.Code.empty_with(use_vex)
-          emit_check(mut code, located)
+          emit_check(mut code, located)?
           mut pieces.push(Piece.Straight(own code))
         }
         emit_branch_order(
@@ -1623,6 +1627,8 @@ fn check_comparison(
       }
       check_integers(definitions, mut uses, mut selected, integer_comparison, scalar.Width.Bits64, left, right)
     }
+    SignedOverflow(operator, width) =>
+      check_signed_overflow(definitions, mut uses, mut selected, operator, width, left, right, output: None)
     OfFloats(comparison: Equal, precision) => check_floats(
       definitions,
       mut uses,
@@ -1671,13 +1677,68 @@ fn check_comparison(
   }
 }
 
+fn compute_product(
+  definitions: Definitions, uses: mut Uses, selected: mut SelectedSteps, width: scalar.Width, left: ssa.ValueId,
+  right: ssa.ValueId, output: registers.VirtualRegister,
+) -> Option[SelectedCheck] {
+  let first = extend(definitions, mut uses, mut selected, scalar.Signedness.Signed, width, left)?
+  let second = extend(definitions, mut uses, mut selected, scalar.Signedness.Signed, width, right)?
+  mut selected.add(Instruction.Multiply(
+    is_wide: false, left: TiedRegisters(input: first, output), right: Operand.Located(second),
+  ))
+  let represented = general_register(mut uses)
+  mut selected.add(Instruction.Extend(
+    signedness: scalar.Signedness.Signed, width, source: Operand.Located(output), target: represented,
+  ))
+  Some(SelectedCheck(
+    check: Check.Integers(width: scalar.Width.Bits32, left: represented, right: Operand.Located(output)),
+    test: FlagTest.When(encoding.Condition.NotEqual),
+  ))
+}
+
+fn check_signed_overflow(
+  definitions: Definitions,
+  uses: mut Uses,
+  selected: mut SelectedSteps,
+  operator: meaning.CheckedOperator,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  output: Option[registers.VirtualRegister],
+) -> Option[SelectedCheck] {
+  let is_swapped = !(operator is Subtract) && definitions.constant(left) is Some(_) && definitions.constant(right) is None
+  let first_operand = if is_swapped { right } else { left }
+  let second_operand = if is_swapped { left } else { right }
+  if operator is Multiply && is_narrow(width) {
+    let target = if output is Some(register) { register } else { general_register(mut uses) }
+    return compute_product(definitions, mut uses, mut selected, width, first_operand, second_operand, output: target)
+  }
+  let first = use_value(definitions, mut uses, mut selected, first_operand)?
+  let second = use_immediate(definitions, mut uses, mut selected, width, second_operand, is_foldable: fn(bytes) {
+    bytes >= width.bytes()
+  })?
+  let test = FlagTest.When(encoding.Condition.Overflow)
+  if operator is Subtract && output is None {
+    let check: Check[registers.VirtualRegister, Operand] = match own second {
+      Immediate(value) => Check.WithImmediate(width, left: Operand.Located(first), right: value)
+      From(place) => Check.Integers(width, left: first, right: own place)
+    }
+    return Some(SelectedCheck(own check, test))
+  }
+  let target = if output is Some(register) { register } else { general_register(mut uses) }
+  mut selected.add(
+    Instruction.CheckedArithmetic(operator, width, left: TiedRegisters(input: first, output: target), right: own second),
+  )
+  Some(SelectedCheck(check: Check.Overflowed, test))
+}
+
 fn check_condition(
   definitions: Definitions,
   uses: mut Uses,
   selected: mut SelectedSteps,
   condition: ssa.ValueId,
 ) -> Option[SelectedCheck] {
-  if definitions.operation(condition) is Some(Compare(comparison, left, right)) {
+  if definitions.operation(condition) is Some(Compare(comparison, left, right)) && !(comparison is SignedOverflow(..)) {
     return check_comparison(definitions, mut uses, mut selected, comparison, left, right)
   }
   check_against_immediate(
@@ -2208,7 +2269,7 @@ fn load_float_constant(code: mut encoding.Code, precision: meaning.Precision, ta
   }
 }
 
-fn emit_check(code: mut encoding.Code, check: Check[encoding.Register, encoding.Place]) {
+fn emit_check(code: mut encoding.Code, check: Check[encoding.Register, encoding.Place]) -> Option[Unit] {
   match check {
     Integers(width, left, right) => mut code.arithmetic(encoding.Arithmetic.Compare, width, left, right)
     WithImmediate(width, left: InRegister(register), right: 0) => mut code.test(width, register, place_of(register))
@@ -2217,7 +2278,9 @@ fn emit_check(code: mut encoding.Code, check: Check[encoding.Register, encoding.
     TestImmediate(width, left, right) => mut code.test_immediate(width, left, right)
     TestBit(bits, index) => mut code.test_bit_register(bits, index)
     Floats(precision, left, right) => mut code.compare_floats(precision, left, right)
+    Overflowed => return None
   }
+  Some(Unit)
 }
 
 fn emit_set(code: mut encoding.Code, test: FlagTest, target: encoding.Register) {
@@ -2284,6 +2347,7 @@ type FlagCheck =
 type FlagState =
   | ZeroOrSign(register: encoding.Register, width: scalar.Width)
   | Compared(check: FlagCheck)
+  | Overflowed
 
 fn flag_place_of(place: encoding.Place) -> Option[FlagPlace] {
   match place {
@@ -2301,6 +2365,7 @@ fn flag_check_of(check: Check[encoding.Register, encoding.Place]) -> Option[Flag
     TestImmediate(width, left, right) => Some(FlagCheck.TestImmediate(width, left: flag_place_of(left)?, right))
     TestBit(bits, index) => Some(FlagCheck.TestBit(bits, index))
     Floats(precision, left, right) => Some(FlagCheck.Floats(precision, left, right: flag_place_of(right)?))
+    Overflowed => None
   }
 }
 
@@ -2383,8 +2448,8 @@ fn reuse_flag_condition(
         zero_or_sign_condition(condition)
       _ => None
     }
-    None => None
-    Some(Compared(_)) => None
+    Some(Overflowed) => if check is Overflowed { Some(condition) } else { None }
+    None | Some(Compared(_)) => None
   }
 }
 
@@ -2860,6 +2925,19 @@ fn emit_instruction(
       }
       next_flag = invalidate_flag(after_low, high)
     }
+    CheckedArithmetic(operator, width, left, right) => {
+      let is_wide = width is Bits64
+      match operator, right {
+        Add, Immediate(value) => mut code.arithmetic_immediate(encoding.Arithmetic.Add, width, place_of(left), value)
+        Add, From(place) => mut code.arithmetic(encoding.Arithmetic.Add, width, left, place)
+        Subtract, Immediate(value) =>
+          mut code.arithmetic_immediate(encoding.Arithmetic.Subtract, width, place_of(left), value)
+        Subtract, From(place) => mut code.arithmetic(encoding.Arithmetic.Subtract, width, left, place)
+        Multiply, Immediate(value) => mut code.multiply_immediate(is_wide, left, place_of(left), value)
+        Multiply, From(place) => mut code.multiply(is_wide, left, place)
+      }
+      next_flag = Some(FlagState.Overflowed)
+    }
     AddWithCarry(low_width, high_width, low_left, low_right, high_left, high_right) => {
       match low_right {
         Immediate(value) =>
@@ -2917,7 +2995,7 @@ fn emit_instruction(
       let (effective_test, active_flag) = match reuse_flag_test(flag, check, test) {
         Some(reused) => (reused, flag)
         None => {
-          emit_check(mut code, check)
+          emit_check(mut code, check)?
           (test, compared_flag(check))
         }
       }
@@ -2931,7 +3009,7 @@ fn emit_instruction(
       let (effective_condition, active_flag) = match reuse_move_condition(flag, check, condition) {
         Some(reused) => (reused, flag)
         None => {
-          emit_check(mut code, check)
+          emit_check(mut code, check)?
           (condition, compared_flag(check))
         }
       }
@@ -4923,6 +5001,7 @@ type Check[Register, Place] =
   | TestImmediate(width: scalar.Width, left: Place, right: Int32)
   | TestBit(bits: Register, index: Register)
   | Floats(precision: meaning.Precision, left: Register, right: Place)
+  | Overflowed
 
 type FlagTest =
   | When(condition: encoding.Condition)
@@ -5022,6 +5101,7 @@ type Instruction[Register, Place, Memory, Tied] =
   | MultiplyImmediate(is_wide: Bool, left: Place, right: Int32, target: Register)
   | MultiplyHigh(signedness: scalar.Signedness, is_wide: Bool, right: Place)
   | MultiplyWithoutFlags(is_wide: Bool, right: Place, low: Option[Register], high: Register)
+  | CheckedArithmetic(operator: meaning.CheckedOperator, width: scalar.Width, left: Tied, right: Source[Place])
   | AddWithCarry(
     low_width: scalar.Width,
     high_width: scalar.Width,
@@ -5186,6 +5266,7 @@ fn map_check[Register, Place, Error](
     )
     Floats(precision, left, right) =>
       Check.Floats(precision, left: map_register(left, Access.Read)?, right: map_place(right)?)
+    Overflowed => Check.Overflowed
   })
 }
 
@@ -5307,6 +5388,8 @@ fn map_operands[Register, Place, Memory, Tied, Error](
       Instruction.Extend(signedness, width, source: map_place(source)?, target: map_register(target, Access.Written)?)
     Arithmetic(operator, width, left, right) =>
       Instruction.Arithmetic(operator, width, left: map_tied(left)?, right: map_source(right, map_place)?)
+    CheckedArithmetic(operator, width, left, right) =>
+      Instruction.CheckedArithmetic(operator, width, left: map_tied(left)?, right: map_source(right, map_place)?)
     Add(width, left, right, target) => Instruction.Add(
       width,
       left: map_register(left, Access.Read)?,
@@ -6550,7 +6633,13 @@ fn writes_memory(step: ssa.LoweredStep) -> Bool {
   }
 }
 
-type SelectedCode(steps: Map[Point, List[MachineStep]], values: Map[Point, List[List[MachineStep]]])
+type BranchCheck(steps: List[MachineStep], selected: SelectedCheck)
+
+type SelectedCode(
+  steps: Map[Point, List[MachineStep]],
+  values: Map[Point, List[List[MachineStep]]],
+  checks: Map[UInt64, BranchCheck],
+)
 
 fn select_loads(
   definitions: Definitions,
@@ -6883,6 +6972,77 @@ fn emit_single_value(
   Some(Unit)
 }
 
+type CheckedKey(operator: meaning.CheckedOperator, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId)
+
+fn CheckedKey.over(
+  definitions: Definitions, operator: meaning.CheckedOperator, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
+) -> CheckedKey {
+  let first = definitions.root(left)
+  let second = definitions.root(right)
+  let is_swapped = !(operator is Subtract) && second.index < first.index
+  CheckedKey(operator, width, left: if is_swapped { second } else { first }, right: if is_swapped { first } else { second })
+}
+
+type CheckedBranch(condition: ssa.ValueId, computed: Option[ssa.ValueId])
+
+fn find_checked_branches(definitions: Definitions, uses: Uses) -> Map[ssa.ValueId, CheckedBranch] {
+  if uses.overflow_branches.is_empty() { return [:] }
+  var results: Map[CheckedKey, ssa.ValueId] = [:]
+  for index, value in definitions.values.enumerate() {
+    let Computed(Binary(operator: OnIntegers(operator, width), left, right)) = value else { continue }
+    let checked = match operator {
+      Add => meaning.CheckedOperator.Add
+      Subtract => meaning.CheckedOperator.Subtract
+      Multiply => meaning.CheckedOperator.Multiply
+      _ => continue
+    }
+    let _ = mut results.get_or_insert(CheckedKey.over(definitions, checked, width, left, right), default: ssa.ValueId(index))
+  }
+  var branches: Map[ssa.ValueId, CheckedBranch] = [:]
+  for condition in uses.overflow_branches.keys() {
+    let Some(Compare(comparison: SignedOverflow(operator, width), left, right)) = definitions.operation(condition) else { continue }
+    match mut results.take(CheckedKey.over(definitions, operator, width, left, right)) {
+      Some(computed) => mut branches.insert(computed, CheckedBranch(condition, computed: Some(computed)))
+      None => mut branches.insert(condition, CheckedBranch(condition, computed: None))
+    }
+  }
+  branches
+}
+
+fn Uses.can_define_at_branch(
+  self, definitions: Definitions, homes: Map[ssa.ValueId, UInt64], computed: ssa.ValueId, block: ssa.BlockId,
+) -> Bool {
+  let Some(demanded) = self.points.get(computed) else { return false }
+  let branch = Point(block, position: Position.AtTerminator)
+  join_points(definitions.dominators, demanded, branch) == Some(branch)
+    && choose_point(definitions, copy homes.get(computed), branch) == branch
+    && !self.read_by_values.contains(ReadAtTerminator(value: computed, block))
+}
+
+fn select_overflow_branches(
+  definitions: Definitions,
+  uses: mut Uses,
+  code: mut SelectedCode,
+  homes: Map[ssa.ValueId, UInt64],
+  condition: ssa.ValueId,
+  computed: Option[ssa.ValueId],
+) -> Option[Bool] {
+  let blocks = (mut uses.overflow_branches.take(condition)).unwrap_or([])
+  let Some(Compare(comparison: SignedOverflow(operator, width), left, right)) = definitions.operation(condition) else { return None }
+  var is_defined = false
+  for block in blocks {
+    var selected = SelectedSteps.start(Point(block, position: Position.AtTerminator))
+    var output: Option[registers.VirtualRegister] = None
+    if computed is Some(value) && !is_defined && uses.can_define_at_branch(definitions, homes, value, block) {
+      output = Some(mut uses.register_of(definitions, value)?)
+      is_defined = true
+    }
+    let check = check_signed_overflow(definitions, mut uses, mut selected, operator, width, left, right, output)?
+    mut code.checks.insert(block.index, BranchCheck(steps: own selected.steps, selected: own check))
+  }
+  Some(is_defined)
+}
+
 fn select_values(
   definitions: Definitions,
   uses: mut Uses,
@@ -6892,9 +7052,17 @@ fn select_values(
   homes: Map[ssa.ValueId, UInt64],
 ) -> Option[Unit] {
   let wide_products = find_wide_products(definitions)
+  let checked_branches = find_checked_branches(definitions, uses)
+  uses.is_selecting_values = true
   var selected_values: List[Bool] = List.filled(false, count: definitions.values.length())
   for distance in 0..definitions.values.length() {
     let value = ssa.ValueId(definitions.values.length() - 1 - distance)
+    if checked_branches.get(value) is Some((condition, computed)) {
+      let is_selected = selected_values.get(value.index) == Some(true)
+        || wide_products.deferred.contains_key(value) || wide_products.pairs.contains_key(value)
+      let defined: Option[ssa.ValueId] = if is_selected { None } else { computed }
+      if select_overflow_branches(definitions, mut uses, mut code, homes, condition, computed: defined)? { continue }
+    }
     if selected_values.get(value.index) == Some(true) || wide_products.deferred.contains_key(value) {
       continue
     }
@@ -7138,14 +7306,22 @@ fn arrange_blocks(
   for ending in own endings {
     let block = blocks.get(index)?
     mut steps.append(arrange_steps(definitions, uses, mut remaining, index, block))
-    mut steps.append(own ending.steps)
+    var closing = own ending
+    if mut remaining.checks.take(index) is Some(check) {
+      mut steps.append(copy check.steps)
+      if mut closing.exit is Branch(check: branch_check, test, ..) {
+        branch_check = copy check.selected.check
+        test = check.selected.test
+      }
+    }
+    mut steps.append(own closing.steps)
     renumber_steps(mut steps, numbers)?
     let parameters: List[registers.VirtualRegister] = if index == 0 {
       []
     } else {
       list_parameters(definitions, mut uses, block)?
     }
-    let exit = renumber_exit(own ending.exit, numbers)?
+    let exit = renumber_exit(own closing.exit, numbers)?
     let place = mut arranged.get_mut(numbers.get(index)?)?
     let frequency = definitions.frequencies.get(index)?
     place = Some(close_block(own parameters, own steps, own exit, frequency, splits_edge: false))
@@ -7182,7 +7358,7 @@ fn select_with_clobbers(
   let homes = find_homes(function)
   let entries = count_entries(blocks)
   var uses = Uses.empty()
-  var code = SelectedCode(steps: [:], values: [:])
+  var code = SelectedCode(steps: [:], values: [:], checks: [:])
   var extras = ExtraBlocks(first: blocks.length(), blocks: [])
   var endings: List[Ending] = []
   for index, block in blocks.enumerate() {
@@ -8175,7 +8351,12 @@ fn select_terminator(
       Some(jump_to(own steps, edge.target.index, own arguments))
     }
     Branch(condition, yes, no) => {
-      let check = check_condition(definitions, mut uses, mut steps, condition)?
+      let check = if definitions.operation(condition) is Some(Compare(comparison: SignedOverflow(..), ..)) {
+        mut uses.overflow_branches.get_or_insert(definitions.root(condition), default: []).push(steps.point.block)
+        SelectedCheck(check: Check.Overflowed, test: FlagTest.When(encoding.Condition.Overflow))
+      } else {
+        check_condition(definitions, mut uses, mut steps, condition)?
+      }
       let accepted = connect(definitions, mut uses, mut extras, entries, steps.point, yes)?
       let rejected = connect(definitions, mut uses, mut extras, entries, steps.point, no)?
       Some(
@@ -8222,12 +8403,20 @@ type Uses(
   points: Map[ssa.ValueId, Point],
   loads: Map[ssa.ValueId, PendingLoad],
   outgoing_bytes: UInt64,
+  overflow_branches: Map[ssa.ValueId, List[ssa.BlockId]],
+  read_by_values: Set[ReadAtTerminator],
+  is_selecting_values: Bool,
 )
+
+type ReadAtTerminator(value: ssa.ValueId, block: ssa.BlockId)
 
 type SelectedSteps(point: Point, steps: List[MachineStep])
 
 fn Uses.empty() -> Uses {
-  Uses(classes: [], assigned: [:], points: [:], loads: [:], outgoing_bytes: 0)
+  Uses(
+    classes: [], assigned: [:], points: [:], loads: [:], outgoing_bytes: 0, overflow_branches: [:], read_by_values: [],
+    is_selecting_values: false,
+  )
 }
 
 fn Uses.fresh(mut self, class: registers.RegisterClass) -> registers.VirtualRegister {
@@ -8277,6 +8466,9 @@ fn Uses.demand(
     None => point
   }
   mut self.points.insert(root, joined)
+  if self.is_selecting_values && point.position is AtTerminator {
+    mut self.read_by_values.insert(ReadAtTerminator(value: root, block: point.block))
+  }
   mut self.register_of(definitions, root)
 }
 
