@@ -1,5 +1,7 @@
 use backend.meaning
+use backend.optimization.addresses
 use backend.optimization.block_order
+use backend.optimization.memory
 use backend.rules
 use backend.scalar
 use backend.ssa
@@ -1650,22 +1652,33 @@ fn simplify(code: own ssa.Code) -> Result[ssa.Code, ssa.Violation] {
   }
 }
 
-fn touches_slot_region(draft: ssa.Draft, value: ssa.ValueId) -> Bool {
+fn is_slot_place(place: ssa.Place) -> Bool {
+  place.root is SlotMemory(_) && !place.path.any(fn(step) { step is Pointee | Elements })
+}
+
+fn touches_slot_region(draft: ssa.Draft, escaped: List[Bool], value: ssa.ValueId) -> Bool {
   let Some(region) = ssa.find_region(draft.values, value) else {
     return false
   }
   let Some(described) = draft.regions.get(region.index) else {
     return false
   }
+  let holds_only_slots = described.places.all(is_slot_place)
   described.places.any(fn(place) {
-    place.root is SlotMemory(_) && !place.path.any(fn(step) { step is Pointee | Elements })
+    is_slot_place(place) && place.root is SlotMemory(slot)
+      && (holds_only_slots || escaped.get(slot.index) != Some(false))
   })
 }
 
-fn effects_touch_slot(draft: ssa.Draft, effects: ssa.MemoryEffects) -> Bool {
-  effects.reads.any(fn(value) { touches_slot_region(draft, value) })
-    || effects.writes.any(fn(write) { touches_slot_region(draft, write.input) })
-    || effects.consumes.any(fn(value) { touches_slot_region(draft, value) })
+fn effects_touch_slot(draft: ssa.Draft, escaped: List[Bool], effects: ssa.MemoryEffects) -> Bool {
+  effects.reads.any(fn(value) { touches_slot_region(draft, escaped, value) })
+    || effects.writes.any(fn(write) { touches_slot_region(draft, escaped, write.input) })
+    || effects.consumes.any(fn(value) { touches_slot_region(draft, escaped, value) })
+}
+
+fn find_escaped_slots(draft: ssa.Draft) -> List[Bool] {
+  if draft.header.slots.is_empty() { return [] }
+  memory.find_escaped_slots(draft, addresses.locate_refinements(draft))
 }
 
 fn build_tail_call_contents(return_contents: List[ssa.ValueId], effects: ssa.MemoryEffects) -> List[ssa.ValueId] {
@@ -1838,9 +1851,9 @@ fn resolve_tail_return(blocks: List[ssa.Block], terminator: ssa.Terminator) -> O
   }
 }
 
-type TailCallMatch(dropped: Set[UInt64], terminator: ssa.Terminator)
+type TailCallMatch(callee: ssa.Callee, is_callable: Bool, dropped: Set[UInt64], terminator: ssa.Terminator)
 
-fn match_tail_call(function: ssa.Function, block: ssa.Block) -> Option[TailCallMatch]
+fn match_tail_call(function: ssa.Function, escaped: List[Bool], block: ssa.Block) -> Option[TailCallMatch]
   requires ssa.block_is_declared(function.draft().header, block)
 {
   let draft = function.draft()
@@ -1857,9 +1870,8 @@ fn match_tail_call(function: ssa.Function, block: ssa.Block) -> Option[TailCallM
   }
   let passes_slot = arguments.any(fn(argument) { function.reaches_slot(argument) })
   if returned == results
-    && ssa.is_tail_callable(draft.signature(), called)
     && !passes_slot
-    && !effects_touch_slot(draft, effects)
+    && !effects_touch_slot(draft, escaped, effects)
     && trailing_steps_avoid_effects(draft.values, block.steps, start: call_index + 1, effects)
   {
     let Some(refines) = find_dropped_trailing_refines(block.steps, start: call_index + 1, results, returned) else {
@@ -1873,10 +1885,19 @@ fn match_tail_call(function: ssa.Function, block: ssa.Block) -> Option[TailCallM
       pointees: copy pointees,
       contents: build_tail_call_contents(return_contents, effects),
     )
-    Some(TailCallMatch(own dropped, own terminator))
+    let is_callable = ssa.is_tail_callable(draft.signature(), called)
+    Some(TailCallMatch(callee: copy callee, is_callable, own dropped, own terminator))
   } else {
     None
   }
+}
+
+fn end_with_tail_call(block: ssa.Block, matched: TailCallMatch) -> ssa.Block {
+  var steps: List[ssa.Step] = List.with_capacity(block.steps.length())
+  for index, step in block.steps.enumerate() {
+    if !matched.dropped.contains(index) { mut steps.push(copy step) }
+  }
+  ssa.Block(parameters: copy block.parameters, own steps, terminator: copy matched.terminator)
 }
 
 fn recognize_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
@@ -1884,41 +1905,19 @@ fn recognize_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
   if !(draft.signature().convention() is Native) || !(draft.signature().outcome() is Returns(_)) {
     return None
   }
+  let escaped = find_escaped_slots(draft)
   var changed = false
   var rewritten: List[ssa.Block] = List.with_capacity(draft.blocks.length())
   for block in draft.blocks {
-    match match_tail_call(function, block) {
-      Some((dropped, terminator)) => {
+    match match_tail_call(function, escaped, block) {
+      Some(matched) if matched.is_callable => {
         changed = true
-        var steps: List[ssa.Step] = List.with_capacity(block.steps.length())
-        for index in 0..block.steps.length() {
-          if !dropped.contains(index) {
-            mut steps.push(copy block.steps[index])
-          }
-        }
-        mut rewritten.push(ssa.Block(parameters: copy block.parameters, own steps, own terminator))
+        mut rewritten.push(end_with_tail_call(block, matched))
       }
-      None => mut rewritten.push(copy block)
+      _ => mut rewritten.push(copy block)
     }
   }
   if changed { Some(ssa.Code(values: copy draft.values, blocks: own rewritten)) } else { None }
-}
-
-fn find_tail_call_region_value(
-  values: List[ssa.Value],
-  contents: List[ssa.ValueId],
-  region: ssa.RegionId,
-) -> Option[ssa.ValueId] {
-  var selected: Option[ssa.ValueId] = None
-  for value in contents {
-    if ssa.find_region(values, value) == Some(region) {
-      if selected is Some(_) {
-        return None
-      }
-      selected = Some(value)
-    }
-  }
-  selected
 }
 
 fn find_parameter_region(regions: List[ssa.Region], parameter: UInt64) -> Option[view ssa.Region]
@@ -1943,10 +1942,31 @@ fn encloses_reachable(region: ssa.Region, referent: ssa.Referent) -> Bool {
   })
 }
 
+fn mark_used_values(draft: ssa.Draft) -> List[Bool] {
+  var is_used: List[Bool] = List.filled(false, count: draft.values.length())
+  for value in draft.values {
+    if value is Computed(operation) {
+      for position in 0..operation.operand_count() { mark_outside(mut is_used, operation.operand(position)) }
+    }
+  }
+  for block in draft.blocks {
+    for used in list_block_uses(block) { mark_outside(mut is_used, used) }
+    for edge in block.terminator.edges() {
+      for argument in edge.arguments { mark_outside(mut is_used, argument) }
+    }
+  }
+  is_used
+}
+
 fn keeps_parameter_region(
-  draft: ssa.Draft, parameter: UInt64, entered: ssa.ValueId, argument: ssa.ValueId, pointees: ssa.Pointees,
+  draft: ssa.Draft,
+  is_used: List[Bool],
+  parameter: UInt64,
+  entered: ssa.ValueId,
+  argument: ssa.ValueId,
+  pointees: ssa.Pointees,
 ) -> Bool {
-  if argument == entered { return true }
+  if argument == entered || is_used.get(entered.index) == Some(false) { return true }
   let is_pointer = draft.signature().parameters().get(parameter) is Some(Pointer)
   match pointees.arguments.get(parameter) {
     Some(referents) if !referents.is_empty() =>
@@ -1958,11 +1978,12 @@ fn keeps_parameter_region(
 
 fn match_self_tail_call_arguments(
   draft: ssa.Draft,
+  is_used: List[Bool],
   entry_parameters: List[ssa.ValueId],
   callee: ssa.Callee,
   arguments: List[ssa.ValueId],
   pointees: ssa.Pointees,
-  contents: List[ssa.ValueId],
+  block_current: List[Option[ssa.ValueId]],
 ) -> Option[List[ssa.ValueId]] {
   if draft.header.find_defined(callee) != Some(draft.header.function.symbol) {
     return None
@@ -1973,7 +1994,6 @@ fn match_self_tail_call_arguments(
   var loop_arguments: List[ssa.ValueId] = List.with_capacity(entry_parameters.length())
   var entry_regions: Set[ssa.RegionId] = []
   var scalar_index: UInt64 = 0
-  var matched_contents: UInt64 = 0
   for parameter in entry_parameters {
     let Some(value) = draft.values.get(parameter.index) else {
       return None
@@ -1981,7 +2001,7 @@ fn match_self_tail_call_arguments(
     match value {
       Parameter(Scalar(_)) => {
         if scalar_index >= arguments.length()
-          || !keeps_parameter_region(draft, scalar_index, parameter, arguments[scalar_index], pointees)
+          || !keeps_parameter_region(draft, is_used, scalar_index, parameter, arguments[scalar_index], pointees)
         {
           return None
         }
@@ -1992,19 +2012,15 @@ fn match_self_tail_call_arguments(
         if !mut entry_regions.insert_new(region) {
           return None
         }
-        let Some(region_value) = find_tail_call_region_value(draft.values, contents, region) else {
+        let Some(Some(contents)) = block_current.get(region.index) else {
           return None
         }
-        if matched_contents >= contents.length() {
-          return None
-        }
-        mut loop_arguments.push(region_value)
-        matched_contents += 1
+        mut loop_arguments.push(contents)
       }
       Output(_) | Computed(_) => return None
     }
   }
-  if scalar_index != arguments.length() || matched_contents != contents.length() {
+  if scalar_index != arguments.length() {
     return None
   }
   Some(own loop_arguments)
@@ -2068,13 +2084,13 @@ fn apply_step_contents(
   }
 }
 
-fn trace_exit_contents(function: ssa.Function) -> List[List[Option[ssa.ValueId]]]
-  ensures result.length() == function.draft().blocks.length()
+fn trace_exit_contents(
+  values: List[ssa.Value], blocks: List[ssa.Block], region_count: UInt64,
+) -> List[List[Option[ssa.ValueId]]]
+  ensures result.length() == blocks.length()
 {
-  let draft = function.draft()
-  let predecessors = ssa.map_predecessors(draft.blocks)
-  let block_count = draft.blocks.length()
-  let region_count = draft.regions.length()
+  let predecessors = ssa.map_predecessors(blocks)
+  let block_count = blocks.length()
   let empty: List[Option[ssa.ValueId]] = List.filled(None, count: region_count)
   var exits: List[List[Option[ssa.ValueId]]] = List.filled(copy empty, count: block_count)
   for index in 0..block_count
@@ -2108,12 +2124,12 @@ fn trace_exit_contents(function: ssa.Function) -> List[List[Option[ssa.ValueId]]
         }
       }
     }
-    let block = draft.blocks[index]
+    let block = blocks[index]
     for parameter in block.parameters {
-      set_region_contents(draft.values, mut current, parameter, Some(parameter))
+      set_region_contents(values, mut current, parameter, Some(parameter))
     }
     for step in block.steps {
-      apply_step_contents(draft.values, mut current, step)
+      apply_step_contents(values, mut current, step)
     }
     exits[index] = own current
   }
@@ -2165,6 +2181,39 @@ fn find_non_entry_discards(
   Some(own discards)
 }
 
+fn match_self_tail_call(function: ssa.Function, escaped: List[Bool], block: ssa.Block) -> Option[TailCallMatch]
+  requires ssa.block_is_declared(function.draft().header, block)
+{
+  let header = function.draft().header
+  let matched = match block.terminator {
+    TailCall(callee, ..) => TailCallMatch(
+      callee: copy callee, is_callable: true, dropped: Set.with_capacity(0), terminator: copy block.terminator,
+    )
+    _ => match_tail_call(function, escaped, block)?
+  }
+  if header.find_defined(matched.callee) == Some(header.function.symbol) { Some(own matched) } else { None }
+}
+
+fn loop_back(
+  draft: ssa.Draft,
+  is_used: List[Bool],
+  entry_parameters: List[ssa.ValueId],
+  entry_contents: List[Option[ssa.ValueId]],
+  block: ssa.Block,
+  block_current: List[Option[ssa.ValueId]],
+) -> Option[ssa.Block] {
+  let TailCall(callee, arguments, pointees, ..) = block.terminator else {
+    return None
+  }
+  let loop_arguments = match_self_tail_call_arguments(draft, is_used, entry_parameters, callee, arguments, pointees, block_current)?
+  var steps = copy block.steps
+  for live_contents in find_non_entry_discards(draft.regions, entry_contents, block_current)? {
+    mut steps.push(ssa.Step.Discard(live_contents))
+  }
+  let terminator = ssa.Terminator.Jump(ssa.Edge(target: ssa.BlockId(1), arguments: own loop_arguments))
+  Some(ssa.Block(parameters: copy block.parameters, own steps, own terminator))
+}
+
 fn loopify_self_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
   let draft = function.draft()
   let Some(entry) = draft.blocks.first() else {
@@ -2174,10 +2223,9 @@ fn loopify_self_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
   if block_count == UInt64.maximum {
     return None
   }
-  if !draft.blocks.any(fn(block) {
-    block.terminator is TailCall(callee, ..)
-      && draft.header.find_defined(callee) == Some(draft.header.function.symbol)
-  }) {
+  let escaped = find_escaped_slots(draft)
+  let self_calls = draft.blocks.map(fn(block) { match_self_tail_call(function, escaped, block) })
+  if !self_calls.any(fn(matched) { matched is Some(_) }) {
     return None
   }
   var changed = false
@@ -2204,59 +2252,47 @@ fn loopify_self_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
     terminator: ssa.Terminator.Jump(ssa.Edge(target: ssa.BlockId(1), arguments: own preheader_arguments)),
   )
   mut rewritten.push(own preheader)
-  let exit_contents = trace_exit_contents(function)
+  var called: List[ssa.Block] = List.with_capacity(block_count)
+  for index, block in draft.blocks.enumerate()
+    invariant called.length() == visited.length()
+  {
+    mut called.push(match self_calls.get(index) {
+      Some(Some(self_call)) => end_with_tail_call(block, self_call)
+      _ => copy block
+    })
+  }
+  let is_used = mark_used_values(draft)
+  let exit_contents = trace_exit_contents(draft.values, called, region_count: draft.regions.length())
   for index in 0..block_count {
     let block = draft.blocks[index]
-    let block_current = exit_contents[index]
-    var steps = copy block.steps
-    let terminator = match block.terminator {
-      TailCall(callee, arguments, pointees, contents) => {
-        match match_self_tail_call_arguments(draft, entry.parameters, callee, arguments, pointees, contents),
-          find_non_entry_discards(draft.regions, entry_contents, block_current)
-        {
-          Some(loop_arguments), Some(discards) => {
-            changed = true
-            for live_contents in discards {
-              mut steps.push(ssa.Step.Discard(live_contents))
-            }
-            ssa.Terminator.Jump(ssa.Edge(target: ssa.BlockId(1), arguments: own loop_arguments))
-          }
-          _, _ => ssa.Terminator.TailCall(
-            callee,
-            arguments: copy arguments,
-            pointees: copy pointees,
-            contents: append_shifted_entry_contents(
-              draft.regions,
-              entry_contents,
-              block_current,
-              contents,
-              returns: true,
-            ),
-          )
-        }
+    var block_current = copy exit_contents[index]
+    if self_calls[index] is Some(matched) {
+      if own loop_back(draft, is_used, entry.parameters, entry_contents, called[index], block_current) is Some(repeated) {
+        changed = true
+        mut rewritten.push(own repeated)
+        continue
       }
+      for step_index, step in block.steps.enumerate() {
+        if matched.dropped.contains(step_index) { apply_step_contents(draft.values, mut block_current, step) }
+      }
+    }
+    let terminator = match block.terminator {
+      TailCall(callee, arguments, pointees, contents) => ssa.Terminator.TailCall(
+        callee,
+        arguments: copy arguments,
+        pointees: copy pointees,
+        contents: append_shifted_entry_contents(draft.regions, entry_contents, block_current, contents, returns: true),
+      )
       Return(values: returned, contents) => ssa.Terminator.Return(
         values: copy returned,
-        contents: append_shifted_entry_contents(
-          draft.regions,
-          entry_contents,
-          block_current,
-          contents,
-          returns: true,
-        ),
+        contents: append_shifted_entry_contents(draft.regions, entry_contents, block_current, contents, returns: true),
       )
       Unreachable(contents) => ssa.Terminator.Unreachable(
-        contents: append_shifted_entry_contents(
-          draft.regions,
-          entry_contents,
-          block_current,
-          contents,
-          returns: false,
-        ),
+        contents: append_shifted_entry_contents(draft.regions, entry_contents, block_current, contents, returns: false),
       )
       _ => shift_block_targets(block.terminator, block_count)?
     }
-    mut rewritten.push(ssa.Block(parameters: copy block.parameters, own steps, own terminator))
+    mut rewritten.push(ssa.Block(parameters: copy block.parameters, steps: copy block.steps, own terminator))
   }
   if changed { Some(ssa.Code(own values, blocks: own rewritten)) } else { None }
 }
@@ -2264,12 +2300,12 @@ fn loopify_self_tail_calls(function: ssa.Function) -> Option[ssa.Code] {
 internal fn simplify_control_flow(function: own ssa.Function) -> Result[ssa.Function, ssa.Violation] {
   let opened = (own function).open()
   let simplified = (own opened.shell).close(simplify(own opened.code)?)?
-  let tail_called = match recognize_tail_calls(simplified) {
-    Some(code) => (own simplified).rewrite(ssa.compact(own code))?
+  let repeated = match loopify_self_tail_calls(simplified) {
+    Some(code) => (own simplified).rewrite(ssa.compact(block_order.restore_order(own code)))?
     None => own simplified
   }
-  match loopify_self_tail_calls(tail_called) {
-    Some(code) => (own tail_called).rewrite(ssa.compact(block_order.restore_order(own code)))
-    None => Ok(own tail_called)
+  match recognize_tail_calls(repeated) {
+    Some(code) => (own repeated).rewrite(ssa.compact(own code))
+    None => Ok(own repeated)
   }
 }
