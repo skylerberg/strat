@@ -6361,12 +6361,68 @@ fn find_zero_store_run(
   if total_bytes >= 16 { Some((start, last.base, start_offset, total_bytes)) } else { None }
 }
 
+fn is_ignorable_step(step: ssa.LoweredStep) -> Bool {
+  step is Perform(Discard(_) | Absent(_))
+}
+
+fn is_empty_return_block(block: ssa.LoweredBlock) -> Bool {
+  block.terminator is Return(values, ..) && values.is_empty() && block.steps.all(is_ignorable_step)
+}
+
+fn is_tail_free_terminator(
+  blocks: List[ssa.LoweredBlock],
+  described: signature.Signature,
+  terminator: ssa.Terminator,
+) -> Bool {
+  if !(described.convention() is Native) || !described.results().is_empty() {
+    return false
+  }
+  match terminator {
+    Return(values, ..) => values.is_empty()
+    Jump(edge) => match blocks.get(edge.target.index) {
+      Some(target) => is_empty_return_block(target)
+      None => false
+    }
+    _ => false
+  }
+}
+
+type TailFree(step_index: UInt64, address: ssa.ValueId)
+
+fn find_tail_free(
+  values: Values,
+  blocks: List[ssa.LoweredBlock],
+  described: signature.Signature,
+  block: ssa.LoweredBlock,
+) -> Option[TailFree] {
+  if !is_tail_free_terminator(blocks, described, block.terminator) {
+    return None
+  }
+  var position = block.steps.length()
+  while position > 0
+    invariant position <= block.steps.length()
+    decreases position
+  {
+    position -= 1
+    let step = block.steps[position]
+    if is_ignorable_step(step) {
+      continue
+    }
+    if step is Perform(Free(address, ..)) && !(values.definition(address) is Some(StackAddress(_))) {
+      return Some(TailFree(step_index: position, address))
+    }
+    return None
+  }
+  None
+}
+
 fn select_steps(
   values: Values,
   supply: mut RegisterSupply,
   pieces: mut List[List[LocatedInstruction]],
   header: ssa.Header,
   steps: List[ssa.LoweredStep],
+  skip_step: Option[UInt64],
   schedule: mut List[Scheduled],
   system: System,
   features: Features,
@@ -6406,6 +6462,9 @@ fn select_steps(
       continue
     }
     position -= 1
+    if skip_step == Some(position) {
+      continue
+    }
     let step = steps[position]
     var code: List[Instruction] = []
     select_step(values, mut supply, mut code, system, features, header, step, callee_clobbers)?
@@ -6515,20 +6574,43 @@ fn select_program_with_clobbers(
     index -= 1
     let block = source_blocks[index]
     supply.copies_static_values = block.terminator is Unreachable(_)
+    let tail_free = find_tail_free(values, source_blocks, header.function.signature, block)
     var ending: List[Instruction] = []
-    let exit = select_exit(
+    let exit = if tail_free is Some(freeing) {
+      let buffer = use_value(values, mut supply, code: mut ending, value: freeing.address)
+      let operands = pass_integers(mut supply, code: mut ending, [buffer])
+      let target = symbol.Referent.Defined(symbol.buffer_routine_symbol(symbol.BufferRoutine.Free))
+      Exit.TailCall(target: TailCallTarget.Symbol(own target), own operands)
+    } else {
+      select_exit(
+        values,
+        mut supply,
+        code: mut ending,
+        mut added,
+        source: index,
+        header,
+        system,
+        block.terminator,
+        shared_targets,
+      )?
+    }
+    var pieces = [locate(own ending, origins: [])]
+    let skip_step = match tail_free {
+      Some(freeing) => Some(freeing.step_index)
+      None => None
+    }
+    select_steps(
       values,
       mut supply,
-      code: mut ending,
-      mut added,
-      source: index,
+      mut pieces,
       header,
+      block.steps,
+      skip_step,
+      mut schedule[index],
       system,
-      block.terminator,
-      shared_targets,
+      features,
+      callee_clobbers,
     )?
-    var pieces = [locate(own ending, origins: [])]
-    select_steps(values, mut supply, mut pieces, header, block.steps, mut schedule[index], system, features, callee_clobbers)?
     var parameters: List[registers.VirtualRegister] = []
     if index == 0 {
       let entry = select_parameters(mut supply, header.function.signature, block.parameters, values, system)?
@@ -6717,6 +6799,10 @@ fn select_call(
   )?
   let returned = assign_results(scalar_of, convention, results)?
   let received = receive_values(mut supply, returned, convention, base: Base.StackPointer, base_offset: 0)
+  let previous_copies = supply.copies_static_values
+  if convention is Cold {
+    supply.copies_static_values = true
+  }
   let inputs = place_values(
     values,
     mut supply,
@@ -6726,6 +6812,7 @@ fn select_call(
     base: Base.StackPointer,
     base_offset: 0,
   )
+  supply.copies_static_values = previous_copies
   let output_registers = list_fixed_registers(received.operands)
   let clobbers = match callee, convention {
     Declared(function), Native => match header.function(function) {
