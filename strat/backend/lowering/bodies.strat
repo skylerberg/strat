@@ -1,3 +1,4 @@
+use backend.convention
 use backend.emission
 use backend.expansion
 use backend.interfaces
@@ -6,6 +7,7 @@ use backend.lowering.assignments
 use backend.lowering.callees as callees_module
 use backend.lowering.calls
 use backend.lowering.capabilities as capabilities_module
+use backend.lowering.choices
 use backend.lowering.constant_arrays
 use backend.lowering.entries
 use backend.lowering.generated
@@ -25,12 +27,13 @@ use backend.symbol
 use backend.type_layouts
 use backend.values
 use core
+use core.constant_value
+use core.identity
 use core.types
 use mir.elaboration.holdings
 use mir.mir
 use mir.signature as callable
 use specialization
-use standard.math
 
 type Iterated(loop: emission.Loop, counted: Option[(expansion.Counting, expansion.Counter)])
 
@@ -51,7 +54,7 @@ type Entry(
 
 type Nested(
   dispatch: view callable.Dispatch, root: symbol.Symbol, dependencies: view mir.BodyDependencies, entry_locals: List[UInt64],
-  are_checked: Bool,
+  are_checked: Bool, constants: choices.FindConstant,
 )
 
 type Function(
@@ -116,8 +119,7 @@ fn reserve_locals(
     match info.holding {
       Place | ViewedPlace => {}
       PlaceAddress => {
-        let pointer = layout.lay_out_pointer(layout.PointerKind.Environment, scalar.PointerWidth.Bits64)
-        mut locals.bindings.insert(local, places.Binding.Through(mut locals.reserve(mut output.writer, local, pointer)))
+        mut locals.bindings.insert(local, places.Binding.Through(mut locals.reserve(mut output.writer, local, convention.environment_layout)))
       }
       Value => {
         let contents = mut layouts.find(info.local_type)
@@ -286,33 +288,11 @@ fn pull_iterations(
   mut flow.jump(output.writer, head.body.entry)
 }
 
-fn switch_integer(
-  layouts: mut type_layouts.TypeLayouts,
-  output: mut places.Output,
-  locals: places.Locals,
-  flow: mut Flow,
-  choice: mir.Choice[mir.Operand, math.BigInteger],
-)
-  uses Panic, RunForever
+fn find_reachable_rest(body: mir.Body[mir.Executable], rest: Option[UInt64]) -> Option[UInt64]
+  uses Panic
 {
-  let subject = scalars.read_number(mut layouts, mut output, locals, choice.subject)
-  let subject_type = mir.extract_operand_type(choice.subject)
-  var bits: List[UInt64] = []
-  var targets: List[UInt64] = []
-  for tested, target in choice.cases {
-    mut bits.push(scalars.encode_constant(layouts.definitions(), mir.Constant.Integer(copy tested), subject_type))
-    mut targets.push(target)
-  }
-  let selection = mut output.writer.switch(subject.value, bits)
-  for point, target in selection.cases.zip(targets) {
-    mut output.writer.resume(point)
-    mut flow.jump(output.writer, target)
-  }
-  mut output.writer.resume(selection.otherwise)
-  match choice.rest {
-    Some(target) => mut flow.jump(output.writer, target)
-    None => mut output.writer.end_unreachable()
-  }
+  let block = body.blocks[rest?]
+  if block.terminator is Unreachable && block.statements.is_empty() { None } else { rest }
 }
 
 fn switch_variant(
@@ -329,11 +309,12 @@ fn switch_variant(
   let Sum(payloads, ..) = values.read_parts(layouts.layouts(), contents) else {
     Panic.crash("a switch selects a variant of a type without variants")
   }
+  let rest = find_reachable_rest(locals.body, choice.rest)
   var targets: List[Option[UInt64]] = List.with_capacity(payloads.length())
   for index in 0..payloads.length() {
     mut targets.push(match choice.cases.get(types.VariantIndex(index)) {
       Some(target) => Some(target)
-      None => choice.rest
+      None => rest
     })
   }
   let arms = values.switch_variant(
@@ -467,7 +448,11 @@ fn end_block(
       mut flow.jump(output.writer, no)
     }
     Switch(choice) => return switch_variant(mut layouts, mut output, locals, mut flow, choice)
-    SwitchInteger(choice) => return switch_integer(mut layouts, mut output, locals, mut flow, choice)
+    SwitchValue(choice) => {
+      let rest = find_reachable_rest(locals.body, choice.rest)
+      let exits = choices.switch_value(mut layouts, mut output, locals, function.nested.constants, choice, rest)
+      for (target, arrival) in own exits { mut flow.arrivals.get_or_insert(target, default: []).push(own arrival) }
+    }
     For(head) if head.loop.schedule is Sequential => return match head.iteration {
       Range as range => count_iterations(mut layouts, mut output, locals, mut flow, head, range, index)
       Pull as pull => pull_iterations(mut layouts, mut callees, mut output, mut locals, capabilities, mut flow, head, pull, index)
@@ -585,10 +570,12 @@ public fn lower_graph(
   instance: specialization.Instance,
   checked: view mir.CheckedGraph,
   trusts_proofs: Bool,
+  find_constant: fn(identity.DefinitionId.Constant) -> Option[view constant_value.ConstantValue],
 ) -> List[places.Lowered]
   uses Panic, RunForever
 {
   let graph = checked.graph()
+  let constants = choices.FindConstant(find_constant)
   let dependencies = checked.dependencies()
   var lowered: List[places.Lowered] = []
   let name = structural_plans.instance_symbol(instance)
@@ -596,13 +583,13 @@ public fn lower_graph(
     name: copy name, signature: callable.of_instance(layouts.definitions(), instance), captures: None,
     implemented: callable.find_implemented(layouts.definitions(), instance),
   )
-  lower_body(mut layouts, mut callees, dispatch, name, entry, graph.root, dependencies.root, trusts_proofs, mut lowered)
+  lower_body(mut layouts, mut callees, dispatch, name, entry, graph.root, dependencies.root, trusts_proofs, constants, mut lowered)
   for index, lambda in graph.lambdas.enumerate() {
     let closure = Entry(
       name: places.lambda_symbol(name, index), signature: callable.of_function(lambda.function_type),
       captures: Some(lambda.captures), implemented: None,
     )
-    lower_body(mut layouts, mut callees, dispatch, name, closure, lambda.body, dependencies.lambdas[index], trusts_proofs, mut lowered)
+    lower_body(mut layouts, mut callees, dispatch, name, closure, lambda.body, dependencies.lambdas[index], trusts_proofs, constants, mut lowered)
   }
   own lowered
 }
@@ -616,6 +603,7 @@ fn lower_body(
   body: view mir.Body[mir.Executable],
   dependencies: view mir.BodyDependencies,
   trusts_proofs: Bool,
+  constants: choices.FindConstant,
   lowered: mut List[places.Lowered],
 )
   uses Panic, RunForever
@@ -661,7 +649,7 @@ fn lower_body(
     mut capabilities.bind_receiver(mut layouts, mut output, own receiver, provision)
   }
   let function = Function(
-    nested: Nested(dispatch, root: copy root, dependencies, own entry_locals, are_checked),
+    nested: Nested(dispatch, root: copy root, dependencies, own entry_locals, are_checked, constants),
     task: None,
     returned,
     result_address,

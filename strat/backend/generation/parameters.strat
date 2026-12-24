@@ -1,0 +1,236 @@
+use backend.signature
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.compaction
+use backend.symbol
+use standard.collections
+
+fn list_parameters(draft: ssa.Draft) -> List[ssa.ValueId] {
+  match draft.blocks.first() {
+    Some(entry) => entry.parameters.filter(fn(parameter) { ssa.find_scalar_type(draft.values, parameter) is Some(_) })
+    None => []
+  }
+}
+
+fn find_named_parameters(draft: ssa.Draft, count: UInt64) -> List[Bool] {
+  let described = draft.signature()
+  let is_called_from_c = !(described.convention() is Native | Cold)
+  var is_named: List[Bool] = List.filled(is_called_from_c, count)
+  for parameter in 0..count {
+    if described.names_parameter(parameter) { is_named[parameter] = true }
+  }
+  for region in draft.regions {
+    for place in region.places {
+      if place.root is ParameterMemory(parameter) && parameter < count { is_named[parameter] = true }
+    }
+  }
+  own is_named
+}
+
+internal type Member(draft: view ssa.Draft, is_retained: Bool)
+
+type Reference(member: UInt64, value: ssa.ValueId)
+
+type Passing(caller: UInt64, arguments: List[ssa.ValueId])
+
+type Component(
+  members: List[Member],
+  parameters: List[List[ssa.ValueId]],
+  passings: List[List[Passing]],
+  is_read: List[List[Bool]],
+  pending: List[Reference],
+)
+
+fn Component.create(members: own List[Member]) -> Component
+  views in members
+{
+  Component(
+    parameters: members.map(fn(member) { list_parameters(member.draft) }),
+    passings: List.filled([], count: members.length()),
+    is_read: members.map(fn(member) { List.filled(false, count: member.draft.values.length()) }),
+    pending: [],
+    own members,
+  )
+}
+
+fn Component.read_all(mut self, member: UInt64, values: List[ssa.ValueId]) {
+  for value in values { mut self.pending.push(Reference(member, value)) }
+}
+
+fn Component.start(mut self)
+  uses Panic
+{
+  var member_of: Map[symbol.Symbol, UInt64] = Map.with_capacity(self.members.length())
+  for member, (draft, is_retained) in self.members.enumerate() {
+    if !is_retained { mut member_of.insert(draft.header.function.symbol, member) }
+  }
+  for member in 0..self.members.length() {
+    let draft = self.members[member].draft
+    for block in draft.blocks {
+      for step in block.steps {
+        if step is Call(callee, arguments, ..) && draft.header.find_defined(callee) is Some(target)
+          && member_of.get(target) is Some(called)
+        {
+          mut self.passings[called].push(Passing(caller: member, arguments: copy arguments))
+        } else {
+          mut self.read_all(member, step.operands())
+        }
+      }
+      mut self.read_all(member, block.terminator.operands())
+      for edge in block.terminator.edges() { mut self.read_all(member, edge.arguments) }
+    }
+    let parameters = copy self.parameters[member]
+    for parameter, is_named in parameters.zip(find_named_parameters(draft, parameters.length())) {
+      if is_named { mut self.pending.push(Reference(member, value: parameter)) }
+    }
+  }
+}
+
+fn Component.finish(mut self)
+  uses Panic, RunForever
+{
+  while mut self.pending.try_pop() is Some((member, value)) {
+    if self.is_read[member][value.index] { continue }
+    self.is_read[member][value.index] = true
+    if self.members[member].draft.values[value.index] is Computed(operation) {
+      for operand in operation.operands() { mut self.pending.push(Reference(member, value: operand.value)) }
+    } else if self.parameters[member].index_of(value) is Some(position) {
+      for (caller, arguments) in self.passings[member] {
+        mut self.pending.push(Reference(member: caller, value: arguments[position]))
+      }
+    }
+  }
+}
+
+internal fn find_unread(members: own List[Member]) -> List[List[Bool]]
+  uses Panic, RunForever
+{
+  var component = Component.create(own members)
+  mut component.start()
+  mut component.finish()
+  var unread: List[List[Bool]] = List.with_capacity(component.members.length())
+  for parameters, is_read in component.parameters.zip(component.is_read) {
+    mut unread.push(parameters.map(fn(parameter) { !is_read[parameter.index] }))
+  }
+  own unread
+}
+
+fn drop_removed[Item: Copyable](items: List[Item], is_removed: List[Bool]) -> List[Item] {
+  var retained: List[Item] = List.with_capacity(items.length())
+  for position, item in items.enumerate() {
+    if is_removed.get(position) != Some(true) { mut retained.push(copy item) }
+  }
+  own retained
+}
+
+fn renumber_function(name: String, function: signature.Function, unread: Map[symbol.Symbol, List[Bool]]) -> signature.Function
+  uses Panic
+{
+  let Defined(symbol, signature: described) = function else { return copy function }
+  let Some(is_removed) = unread.get(symbol) else { return copy function }
+  match described.renumber(signature.ParameterNumbering.without(is_removed)) {
+    Some(renumbered) => signature.Function.Defined(symbol, signature: own renumbered)
+    None => Panic.crash("compiler bug: ${name} calls a function whose signature names an unread parameter")
+  }
+}
+
+fn rename_place(place: ssa.Place, numbering: signature.ParameterNumbering) -> Option[ssa.Place] {
+  let ParameterMemory(parameter) = place.root else { return Some(copy place) }
+  let position = numbering.position(parameter)?
+  Some(ssa.Place(root: ssa.RegionRoot.ParameterMemory(position), path: copy place.path, extent: place.extent))
+}
+
+fn rename_pointees(pointees: ssa.Pointees, numbering: signature.ParameterNumbering) -> ssa.Pointees {
+  ssa.Pointees(
+    arguments: pointees.arguments.map(fn(referents) {
+      referents.filter_map(fn(referent) {
+        Some(match referent {
+          Start(place) => ssa.Referent.Start(rename_place(place, numbering)?)
+          Inside(place) => ssa.Referent.Inside(rename_place(place, numbering)?)
+        })
+      })
+    }),
+    results: pointees.results.map(fn(places) { places.filter_map(fn(place) { rename_place(place, numbering) }) }),
+  )
+}
+
+fn renumber_step(
+  step: ssa.Step, header: ssa.Header, unread: Map[symbol.Symbol, List[Bool]], numbers: List[ssa.FunctionId],
+  numbering: signature.ParameterNumbering,
+) -> ssa.Step
+  uses Panic
+{
+  let Call(callee, arguments, results, pointees, effects, site) = step else { return copy step }
+  let is_removed = match header.find_defined(callee) {
+    Some(target) => (copy unread.get(target)).unwrap_or([])
+    None => []
+  }
+  let renamed = rename_pointees(pointees, numbering)
+  ssa.Step.Call(
+    callee: match callee {
+      Declared(function) => ssa.Callee.Declared(numbers[function.index])
+      Address(..) => copy callee
+    },
+    arguments: drop_removed(arguments, is_removed),
+    results: copy results,
+    pointees: ssa.Pointees(arguments: drop_removed(renamed.arguments, is_removed), results: copy renamed.results),
+    effects: copy effects,
+    site,
+  )
+}
+
+fn renumber(name: String, draft: ssa.Draft, unread: Map[symbol.Symbol, List[Bool]]) -> ssa.Draft
+  uses Panic
+{
+  let is_removed = (copy unread.get(draft.header.function.symbol)).unwrap_or([])
+  let parameters = list_parameters(draft)
+  let numbering = signature.ParameterNumbering.without(
+    List.generate(parameters.length(), fn(position) { is_removed.get(position) == Some(true) }),
+  )
+  var header = copy draft.header
+  if !is_removed.is_empty() {
+    let described = draft.signature().renumber(numbering)
+      .expect("compiler bug: the signature of ${name} names an unread parameter")
+    header.function = signature.Function.Defined(symbol: draft.header.function.symbol, signature: own described)
+  }
+  header.functions = collections.Interner.default()
+  var numbers: List[ssa.FunctionId] = []
+  for index in 0..draft.header.functions.length() {
+    let renumbered = renumber_function(name, draft.header.functions.at(index), unread)
+    mut numbers.push(ssa.FunctionId(mut header.functions.intern(own renumbered)))
+  }
+  var blocks = draft.blocks.map(fn(block) {
+    ssa.Block(
+      parameters: copy block.parameters,
+      steps: block.steps.map(fn(step) { renumber_step(step, draft.header, unread, numbers, numbering) }),
+      terminator: copy block.terminator,
+    )
+  })
+  blocks[0].parameters = draft.blocks[0].parameters.filter(fn(parameter) {
+    !(parameters.index_of(parameter) is Some(position) && numbering.position(position) is None)
+  })
+  let regions = draft.regions.map(fn(region) {
+    ssa.Region(places: region.places.map(fn(place) {
+      rename_place(place, numbering).expect("compiler bug: ${name} names the memory of an unread parameter")
+    }))
+  })
+  ssa.Draft(own header, own regions, values: copy draft.values, own blocks)
+}
+
+internal fn remove_unread(
+  name: String, function: own checker.Function, unread: Map[symbol.Symbol, List[Bool]],
+) -> checker.Function
+  uses Panic
+{
+  let draft = function.draft()
+  let is_changed = unread.contains_key(function.symbol()) || draft.blocks.any(fn(block) {
+    block.steps.any(fn(step) {
+      step is Call(callee, ..) && draft.header.find_defined(callee) is Some(target) && unread.contains_key(target)
+    })
+  })
+  if !is_changed { return own function }
+  match checker.check(compaction.compact_draft(renumber(name, draft, unread))) {
+    Ok(trimmed) => own trimmed
+    Err(violation) => Panic.crash("compiler bug: ${name} is invalid without its unread parameters: ${violation.print()}")
+  }
+}

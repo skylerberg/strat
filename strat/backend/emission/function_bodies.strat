@@ -2,12 +2,11 @@ use backend.emission.instructions
 use backend.emission.naming
 use backend.emission.prices
 use backend.emission.replacing
-use backend.emission.slot_facts
+use backend.emission.shapes
 use backend.signature
 use backend.ssa
 use backend.symbol
 use standard.binary
-use standard.collections
 use standard.numbers.integers
 
 public opaque type Body(
@@ -17,7 +16,7 @@ public opaque type Body(
   values: List[instructions.Value],
   blocks: List[instructions.Block],
   constant_slots: List[ssa.SlotId],
-  known_parameters: List[ParameterBinding],
+  known_parameters: List[shapes.ParameterBinding],
 )
   invariant !blocks.is_empty()
   invariant parameters.length() == names.header.function.signature.parameters().length()
@@ -25,6 +24,12 @@ public opaque type Body(
   invariant forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
   invariant forall i in 0..blocks.length() => instructions.ending_targets_blocks(blocks[i].ending, blocks.length())
   invariant forall i in 0..values.length() => instructions.names_referent(values[i], count: names.header.referents.length())
+
+public type Function(name: String, body: Body)
+
+public fn Function.symbol(self) -> symbol.Symbol {
+  self.body.names.header.function.symbol
+}
 
 public fn Body.encode(self, encoder: mut binary.Encoder) {
   binary.write_value(self, mut encoder)
@@ -77,17 +82,6 @@ public fn Body.calls_symbol(self, target: symbol.Symbol) -> Bool {
   false
 }
 
-public fn Body.has_calls(self) -> Bool {
-  for block in self.blocks {
-    for step in block.steps {
-      if step is Call(..) {
-        return true
-      }
-    }
-  }
-  false
-}
-
 public fn Body.callees(self) -> List[symbol.Symbol] {
   var callees: List[symbol.Symbol] = []
   var seen: Set[symbol.Symbol] = []
@@ -99,14 +93,19 @@ public fn Body.callees(self) -> List[symbol.Symbol] {
   own callees
 }
 
+public fn Body.list_called(self) -> List[symbol.Symbol] {
+  var called: List[symbol.Symbol] = []
+  for block in self.blocks {
+    for step in block.steps {
+      if step is Call(callee, ..) && self.names.header.find_defined(callee) is Some(target) { mut called.push(target) }
+    }
+  }
+  own called
+}
+
 public fn Body.references(self) -> List[symbol.Symbol] {
   var references: List[symbol.Symbol] = []
   var seen: Set[symbol.Symbol] = []
-  for index in 0..self.names.header.functions.length() {
-    if self.names.header.functions.at(index) is Defined(symbol, ..) && mut seen.insert_new(symbol) {
-      mut references.push(symbol)
-    }
-  }
   for value in self.values {
     if value is Computed(SymbolAddress(referent, ..))
       && referent.index < self.names.header.referents.length()
@@ -120,408 +119,11 @@ public fn Body.references(self) -> List[symbol.Symbol] {
 }
 
 public fn Body.inline_cost(self) -> Option[UInt64] {
-  var total: UInt64 = 0
-  for value in self.values {
-    let Some(next) = integers.checked_add(total, prices.value_inline_cost(value)) else {
-      return None
-    }
-    total = next
-  }
-  for block_index in 0..self.blocks.length() {
-    let block = self.blocks[block_index]
-    for step_index in 0..block.steps.length() {
-      let weight = prices.step_inline_cost(self.names.places, block.steps[step_index])
-      let Some(next) = integers.checked_add(total, weight) else {
-        return None
-      }
-      total = next
-    }
-    let Some(next) = integers.checked_add(total, prices.ending_inline_cost(block.ending)) else {
-      return None
-    }
-    total = next
+  var total = prices.measure_used_values(self.values, self.blocks)?
+  for index in 0..self.blocks.length() {
+    total = integers.checked_add(total, prices.measure_block(self.names.places, self.blocks[index])?)?
   }
   Some(total)
-}
-
-public type Shape =
-  | Static(target: symbol.Symbol)
-  | Record(words: List[Option[Shape]])
-
-public type ParameterBinding(parameter: UInt64, shape: Shape)
-
-public type SpecializationSite(callee: symbol.Symbol, bindings: List[ParameterBinding])
-
-public type ForwardedParameter(parameter: UInt64, callee: symbol.Symbol, argument: UInt64)
-
-public type ParameterUsage(calls_indirectly: List[Bool], forwards: List[ForwardedParameter])
-
-public type SpecializationTarget(bindings: List[ParameterBinding], function: signature.Function.Defined)
-
-internal let record_word_bytes: UInt64 = 8
-
-let deepest_record: UInt64 = 4
-
-internal fn index_constant_slots(body: Body) -> Map[ssa.SlotId, List[Option[ssa.ValueId]]] {
-  var stored: Map[ssa.SlotId, List[Option[ssa.ValueId]]] = [:]
-  for slot in body.constant_slots {
-    if body.names.header.slots.get(slot.index) is Some(described) {
-      mut stored.insert(slot, List.filled(None, count: described.bytes / record_word_bytes))
-    }
-  }
-  if stored.is_empty() { return own stored }
-  for block in body.blocks {
-    for step in block.steps {
-      if step is Store(target, value)
-        && instructions.extract_slot_offset(body.values, target.address) is Some(location)
-        && location.offset % record_word_bytes == 0
-        && mut stored.get_mut(location.slot) is Some(words)
-        && mut words.get_mut(location.offset / record_word_bytes) is Some(word)
-      {
-        word = Some(value)
-      }
-    }
-  }
-  own stored
-}
-
-fn find_shape(
-  values: List[instructions.Value],
-  constant_slots: Map[ssa.SlotId, List[Option[ssa.ValueId]]],
-  resolved: List[Option[Shape]],
-  value: ssa.ValueId,
-  depth: UInt64,
-) -> Option[Shape]
-  decreases depth
-{
-  if resolved.get(value.index) is Some(Some(shape)) { return Some(copy shape) }
-  if depth == 0 { return None }
-  let Some(Computed(SlotAddress(slot))) = values.get(value.index) else { return None }
-  let stored = constant_slots.get(slot)?
-  let words = stored.map(fn(word) {
-    if word is Some(held) { find_shape(values, constant_slots, resolved, held, depth: depth - 1) } else { None }
-  })
-  if words.all(fn(word) { word is None }) { None } else { Some(Shape.Record(own words)) }
-}
-
-fn shape_of(shapes: List[Option[Shape]], value: ssa.ValueId) -> Option[Shape] {
-  copy shapes.get(value.index)?
-}
-
-fn Body.resolve_shapes(self, read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol]) -> List[Option[Shape]]
-  uses RunForever
-{
-  var resolved: List[Option[Shape]] = List.filled(None, count: self.values.length())
-  for index in 0..self.values.length() {
-    if self.values[index] is Computed(SymbolAddress(referent, offset: 0))
-      && referent.index < self.names.header.referents.length()
-      && self.names.header.referent(referent) is Defined(target)
-    {
-      resolved[index] = Some(Shape.Static(target))
-    }
-  }
-  for binding in self.known_parameters {
-    if self.parameters.get(binding.parameter) is Some(parameter) && parameter.index < resolved.length() {
-      resolved[parameter.index] = Some(copy binding.shape)
-    }
-  }
-  let constant_slots = index_constant_slots(self)
-  let derive_load = fn(address: ssa.ValueId, known: List[Option[Shape]]) {
-    let (base, offset) = instructions.split_address(self.values, replacements: [:], address)
-    match find_shape(self.values, constant_slots, known, base, depth: deepest_record) {
-      Some(Static(target)) => match read_static(target, offset) {
-        Some(function) => Some(Shape.Static(function))
-        None => None
-      }
-      Some(Record(words)) if offset % record_word_bytes == 0 => match words.get(offset / record_word_bytes) {
-        Some(Some(shape)) => Some(copy shape)
-        _ => None
-      }
-      _ => None
-    }
-  }
-  slot_facts.propagate_slot_facts(self.names.places, self.values, self.blocks, mut resolved, derive_load)
-  let count = resolved.length()
-  for index in 0..count
-    invariant resolved.length() == count
-  {
-    if self.values.get(index) is Some(Computed(SlotAddress(_))) && resolved[index] is None {
-      resolved[index] = find_shape(self.values, constant_slots, resolved, ssa.ValueId(index), depth: deepest_record)
-    }
-  }
-  own resolved
-}
-
-fn resolve_value_parameters(
-  places: collections.Interner[ssa.Place],
-  parameters: List[ssa.ValueId],
-  values: List[instructions.Value],
-  blocks: List[instructions.Block],
-) -> List[Option[UInt64]]
-  uses RunForever
-{
-  var resolved: List[Option[UInt64]] = List.filled(None, count: values.length())
-  var has_parameter = false
-  for parameter_index, parameter_value in parameters.enumerate() {
-    if parameter_value.index < resolved.length() {
-      resolved[parameter_value.index] = Some(parameter_index)
-      has_parameter = true
-    }
-  }
-  if has_parameter {
-    slot_facts.propagate_slot_facts(places, values, blocks, mut resolved, derive_load: fn(address, known) {
-      copy known.get(instructions.split_address(values, replacements: [:], address).base.index)?
-    })
-  }
-  own resolved
-}
-
-fn collect_call_bindings(
-  arguments: List[naming.Argument],
-  shapes: List[Option[Shape]],
-  useful: List[Bool],
-) -> List[ParameterBinding] {
-  var bindings: List[ParameterBinding] = []
-  let limit = if arguments.length() < useful.length() { arguments.length() } else { useful.length() }
-  for argument_index in 0..limit {
-    if useful[argument_index] {
-      if shape_of(shapes, arguments[argument_index].value()) is Some(shape) {
-        mut bindings.push(ParameterBinding(parameter: argument_index, own shape))
-      }
-    }
-  }
-  own bindings
-}
-
-fn bindings_match_call(
-  bindings: List[ParameterBinding],
-  arguments: List[naming.Argument],
-  shapes: List[Option[Shape]],
-) -> Bool {
-  if bindings.is_empty() {
-    return false
-  }
-  for binding in bindings {
-    if binding.parameter >= arguments.length() {
-      return false
-    }
-    if shape_of(shapes, arguments[binding.parameter].value()) != Some(copy binding.shape) {
-      return false
-    }
-  }
-  true
-}
-
-public fn Body.parameter_usage(self) -> ParameterUsage
-  uses RunForever
-{
-  let resolved = resolve_value_parameters(self.names.places, self.parameters, self.values, self.blocks)
-  var calls_indirectly: List[Bool] = List.filled(false, count: self.parameters.length())
-  var forwards: List[ForwardedParameter] = []
-  var seen_forwards: Set[ForwardedParameter] = []
-  for block in self.blocks {
-    for step in block.steps {
-      match step {
-        Call(callee: Address(address, ..), ..) => {
-          if address.index < resolved.length()
-            && resolved[address.index] is Some(parameter_index)
-            && parameter_index < calls_indirectly.length()
-          {
-            calls_indirectly[parameter_index] = true
-          }
-        }
-        Call(callee: Declared(function), arguments, ..) => {
-          if self.names.header.functions.at(function.index) is Defined(symbol: callee_symbol, ..) {
-            for argument_index, argument in arguments.enumerate() {
-              let value = argument.value()
-              if value.index < resolved.length() && resolved[value.index] is Some(parameter_index) {
-                let edge = ForwardedParameter(parameter: parameter_index, callee: callee_symbol, argument: argument_index)
-                if mut seen_forwards.insert_new(edge) {
-                  mut forwards.push(edge)
-                }
-              }
-            }
-          }
-        }
-        _ => {}
-      }
-    }
-  }
-  ParameterUsage(own calls_indirectly, own forwards)
-}
-
-public fn Body.find_specialization_sites(
-  self,
-  useful_parameters: Map[symbol.Symbol, List[Bool]],
-  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
-) -> List[SpecializationSite]
-  uses RunForever
-{
-  let shapes = self.resolve_shapes(read_static)
-  var sites: List[SpecializationSite] = []
-  var seen: Set[SpecializationSite] = []
-  for block in self.blocks {
-    for step in block.steps {
-      if step is Call(callee: Declared(function), arguments, ..)
-        && self.names.header.functions.at(function.index) is Defined(symbol: callee_symbol, ..)
-        && useful_parameters.get(callee_symbol) is Some(useful)
-      {
-        let bindings = collect_call_bindings(arguments, shapes, useful)
-        if !bindings.is_empty() {
-          let site = SpecializationSite(callee: callee_symbol, own bindings)
-          if mut seen.insert_new(copy site) {
-            mut sites.push(own site)
-          }
-        }
-      }
-    }
-  }
-  own sites
-}
-
-fn Body.replace_call_callee(
-  mut self,
-  block_index: UInt64,
-  step_index: UInt64,
-  target_function: signature.Function.Defined,
-)
-  requires block_index < self.blocks.length()
-  requires step_index < self.blocks[block_index].steps.length()
-  requires match self.blocks[block_index].steps[step_index] {
-    Call(arguments, results, ..) => instructions.takes(target_function.signature(), arguments.length(), results.length())
-    _ => false
-  }
-  ensures self.blocks.length() == old(self.blocks.length())
-  ensures forall i in 0..self.blocks.length() => self.blocks[i].steps.length() == old(self.blocks[i].steps.length())
-{
-  let original_step = self.blocks[block_index].steps[step_index]
-  let Call(arguments, results, site, ..) = original_step else {
-    return
-  }
-  let copied_arguments = copy arguments
-  let copied_results = copy results
-  let declared_function = copy target_function
-  proof let before = self.names
-  let declared_callee = mut self.names.header.declare(copy declared_function)
-  proof {
-    assert instructions.step_is_declared(before, original_step)
-    assert before.header.knows_site(site)
-    instructions.declared_blocks_stay_declared(before, self.names, self.blocks)
-    instructions.named_referents_stay_named(self.values, before.header.referents.length(), self.names.header.referents.length())
-  }
-  let replaced = instructions.Step.Call(callee: declared_callee, arguments: own copied_arguments, results: own copied_results, site)
-  proof {
-    signature.equal_signatures_take_equally_many(
-      self.names.header.signature(declared_callee),
-      target_function.signature(),
-    )
-    assert self.names.header.knows_site(site)
-    assert self.names.header.knows(declared_callee)
-    assert instructions.takes(self.names.header.signature(declared_callee), copied_arguments.length(), copied_results.length())
-    assert instructions.step_names_calls(self.names.header, replaced)
-    assert instructions.step_names_places(replaced, self.names.places.length())
-    assert instructions.step_is_declared(self.names, replaced)
-  }
-  self.blocks[block_index].steps[step_index] = own replaced
-  proof {
-    assert forall j in 0..self.blocks[block_index].steps.length() =>
-      instructions.step_is_declared(self.names, self.blocks[block_index].steps[j])
-    assert forall i in 0..self.blocks.length() =>
-      instructions.steps_are_declared(self.names, self.blocks[i].steps)
-  }
-}
-
-public fn Body.devirtualize(
-  mut self,
-  functions: Map[symbol.Symbol, signature.Function.Defined],
-  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
-) -> Bool
-  uses RunForever
-{
-  let shapes = self.resolve_shapes(read_static)
-  let block_count = self.blocks.length()
-  var changed = false
-  for block_index in 0..block_count
-    invariant self.blocks.length() == block_count
-  {
-    let step_count = self.blocks[block_index].steps.length()
-    for step_index in 0..step_count
-      invariant self.blocks.length() == block_count
-      invariant self.blocks[block_index].steps.length() == step_count
-    {
-      let target_match = match self.blocks[block_index].steps[step_index] {
-        Call(callee: Address(address, ..), arguments, results, ..) => {
-          if shape_of(shapes, address) is Some(Static(target_symbol))
-            && functions.get(target_symbol) is Some(target_function)
-            && instructions.takes(target_function.signature(), arguments.length(), results.length())
-          {
-            Some(copy target_function)
-          } else {
-            None
-          }
-        }
-        _ => None
-      }
-      if target_match is Some(target_function) {
-        mut self.replace_call_callee(block_index, step_index, target_function)
-        changed = true
-      }
-    }
-  }
-  changed
-}
-
-public fn Body.rewrite_calls(
-  mut self,
-  specializations: Map[symbol.Symbol, List[SpecializationTarget]],
-  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
-) -> Bool
-  uses RunForever
-{
-  let shapes = self.resolve_shapes(read_static)
-  let block_count = self.blocks.length()
-  var changed = false
-  for block_index in 0..block_count
-    invariant self.blocks.length() == block_count
-  {
-    let step_count = self.blocks[block_index].steps.length()
-    for step_index in 0..step_count
-      invariant self.blocks.length() == block_count
-      invariant self.blocks[block_index].steps.length() == step_count
-    {
-      let target_match = match self.blocks[block_index].steps[step_index] {
-        Call(callee: Declared(function), arguments, results, ..) => {
-          if self.names.header.functions.at(function.index) is Defined(symbol: callee_symbol, ..)
-            && specializations.get(callee_symbol) is Some(targets)
-          {
-            var matched: Option[signature.Function.Defined] = None
-            for target in targets
-              invariant match matched {
-                Some(chosen) => instructions.takes(chosen.signature(), arguments.length(), results.length())
-                None => true
-              }
-            {
-              if bindings_match_call(target.bindings, arguments, shapes)
-                && instructions.takes(target.function.signature(), arguments.length(), results.length())
-              {
-                matched = Some(copy target.function)
-                break
-              }
-            }
-            matched
-          } else {
-            None
-          }
-        }
-        _ => None
-      }
-      if target_match is Some(target_function) {
-        mut self.replace_call_callee(block_index, step_index, target_function)
-        changed = true
-      }
-    }
-  }
-  changed
 }
 
 internal fn Body.replace_values(mut self, replacements: Map[ssa.ValueId, ssa.ValueId]) {
@@ -560,52 +162,4 @@ internal fn Body.remove_steps(mut self, is_removed: fn(instructions.Step) -> Boo
     }
     self.blocks[index].steps = own retained
   }
-}
-
-public fn Body.specialize(
-  self,
-  new_symbol: symbol.Symbol,
-  bindings: List[ParameterBinding],
-  functions: Map[symbol.Symbol, signature.Function.Defined],
-  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
-) -> Body
-  uses RunForever
-{
-  var specialized = copy self
-  specialized.names.header.function = signature.Function.Defined(
-    symbol: new_symbol,
-    signature: copy specialized.names.header.function.signature,
-  )
-  specialized.known_parameters = copy bindings
-  var replacements: Map[ssa.ValueId, ssa.ValueId] = [:]
-  for binding in bindings
-    invariant !specialized.blocks.is_empty()
-    invariant specialized.parameters.length() == specialized.names.header.function.signature.parameters().length()
-    invariant naming.relations_are_named(specialized.relations, count: specialized.names.places.length())
-    invariant forall i in 0..specialized.blocks.length() => instructions.steps_are_declared(specialized.names, specialized.blocks[i].steps)
-    invariant forall i in 0..specialized.blocks.length() => instructions.ending_targets_blocks(specialized.blocks[i].ending, specialized.blocks.length())
-    invariant forall i in 0..specialized.values.length() => instructions.names_referent(specialized.values[i], count: specialized.names.header.referents.length())
-  {
-    if binding.shape is Static(target) && binding.parameter < specialized.parameters.length() {
-      let parameter_value = specialized.parameters[binding.parameter]
-      if parameter_value.index < specialized.values.length() {
-        proof let before = specialized.names
-        let referent = mut specialized.names.header.name_referent(symbol.Referent.Defined(target))
-        let replacement = ssa.ValueId(specialized.values.length())
-        proof {
-          instructions.declared_blocks_stay_declared(before, specialized.names, specialized.blocks)
-          instructions.named_referents_stay_named(
-            specialized.values,
-            before.header.referents.length(),
-            specialized.names.header.referents.length(),
-          )
-        }
-        mut specialized.values.push(instructions.Value.Computed(ssa.Operation.SymbolAddress(referent, offset: 0)))
-        mut replacements.insert(parameter_value, replacement)
-      }
-    }
-  }
-  mut specialized.replace_values(replacements)
-  let _ = mut specialized.devirtualize(functions, read_static)
-  own specialized
 }

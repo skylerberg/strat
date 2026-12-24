@@ -1,6 +1,6 @@
 use backend.meaning
 use backend.optimization.facts
-use backend.optimization.loop_copies
+use backend.optimization.innermost_loops
 use backend.scalar
 use backend.ssa
 use standard.numbers.integers
@@ -9,24 +9,17 @@ internal type Sum(root: Option[ssa.ValueId], offset: UInt64)
 
 let max_sum_terms: UInt64 = 8
 
-internal fn constant_of(values: List[ssa.Value], value: ssa.ValueId) -> Option[UInt64] {
-  match values.get(value.index)? {
-    Computed(Constant(bits, ..)) => Some(bits)
-    _ => None
-  }
-}
-
-internal fn split_sum(values: List[ssa.Value], width: scalar.Width, value: ssa.ValueId) -> Sum {
+fn split_sum(values: List[ssa.Value], width: scalar.Width, value: ssa.ValueId) -> Sum {
   var current = value
   var offset: UInt64 = 0
   for _ in 0..max_sum_terms {
-    if constant_of(values, current) is Some(bits) {
+    if ssa.constant_of(values, current) is Some(bits) {
       return Sum(root: None, offset: meaning.truncate(width, integers.wrapping_add(offset, bits)))
     }
     let Some(Computed(Binary(operator: OnIntegers(operator, width: summed), left, right))) = values.get(current.index) else {
       break
     }
-    let Some(bits) = constant_of(values, right) else { break }
+    let Some(bits) = ssa.constant_of(values, right) else { break }
     if summed != width { break }
     match operator {
       Add => offset = meaning.truncate(width, integers.wrapping_add(offset, bits))
@@ -38,17 +31,31 @@ internal fn split_sum(values: List[ssa.Value], width: scalar.Width, value: ssa.V
   Sum(root: Some(current), offset)
 }
 
-internal type LimitTest = Below(signedness: scalar.Signedness) | AtMost(signedness: scalar.Signedness) | Differs
+internal type Direction = Up | Down
+
+internal type Stride(direction: Direction, step: UInt64)
+
+fn describe_stride(width: scalar.Width, moved: UInt64) -> Option[Stride] {
+  if moved == 0 { return None }
+  let is_upward = moved <= meaning.maximum_of(width) / 2
+  let step = if is_upward { moved } else { meaning.truncate(width, meaning.wrapping_difference(0, moved)) }
+  Some(Stride(direction: if is_upward { Direction.Up } else { Direction.Down }, step))
+}
+
+internal type Bound =
+  | Exclusive(signedness: scalar.Signedness)
+  | Inclusive(signedness: scalar.Signedness)
+  | Differs
 
 internal type LoopCounter(
+  header: ssa.BlockId,
   parameter: ssa.ValueId,
   position: UInt64,
   width: scalar.Width,
-  step: UInt64,
+  stride: Stride,
   limit: ssa.ValueId,
-  test: LimitTest,
-  body: ssa.BlockId,
-  leave: ssa.BlockId,
+  bound: Bound,
+  test: innermost_loops.HeaderTest,
 )
 
 internal fn describe_test(values: List[ssa.Value], condition: ssa.ValueId, holds: Bool) -> Option[facts.IntegerTest] {
@@ -59,86 +66,99 @@ internal fn describe_test(values: List[ssa.Value], condition: ssa.ValueId, holds
   Some(if holds { test } else { test.negate() })
 }
 
-fn describe_limit(comparison: meaning.IntegerComparison) -> Option[LimitTest] {
+fn find_stride(
+  code: innermost_loops.LoopCode, header: ssa.BlockId, width: scalar.Width, parameter: ssa.ValueId, position: UInt64,
+) -> Option[Stride] {
+  if header.index >= code.flow.block_count() { return None }
+  var distance: Option[UInt64] = None
+  for edge in code.flow.back_edges(header) {
+    let moved = split_sum(code.values, width, edge.find_argument(code.blocks, position)?)
+    if moved.root != Some(parameter) { return None }
+    if distance is Some(known) && known != moved.offset { return None }
+    distance = Some(moved.offset)
+  }
+  describe_stride(width, distance?)
+}
+
+fn describe_bound(comparison: meaning.IntegerComparison, is_upward: Bool, counts_upward: Bool) -> Option[Bound] {
   match comparison {
-    Less(signedness) => Some(LimitTest.Below(signedness))
-    LessOrEqual(signedness) => Some(LimitTest.AtMost(signedness))
-    NotEqual => Some(LimitTest.Differs)
-    Equal => None
+    Less(signedness) if is_upward == counts_upward => Some(Bound.Exclusive(signedness))
+    LessOrEqual(signedness) if is_upward == counts_upward => Some(Bound.Inclusive(signedness))
+    NotEqual => Some(Bound.Differs)
+    Less(_) | LessOrEqual(_) | Equal => None
   }
 }
 
-fn list_arguments(blocks: List[ssa.Block], sources: List[UInt64], header: ssa.BlockId, position: UInt64) -> List[Option[ssa.ValueId]] {
-  var arguments: List[Option[ssa.ValueId]] = []
-  for index in sources {
-    let Some(block) = blocks.get(index) else { continue }
-    for edge_position in 0..block.terminator.edge_count() {
-      let edge = block.terminator.edge(edge_position)
-      if edge.target == header { mut arguments.push(copy edge.arguments.get(position)) }
+internal fn find_counter(code: innermost_loops.LoopCode, number: UInt64) -> Option[LoopCounter] {
+  let header = code.header(number)?
+  let (terminator, parameters, ..) = code.blocks.get(header.index)?
+  let test = innermost_loops.find_header_test(terminator, is_inside: fn(block) { code.sets.owner_of(block) == Some(number) })?
+  let (comparison, width, left, right) = describe_test(code.values, test.condition, holds: test.stays_when)?
+  let is_on_left = code.uses.varies_in(left, number)
+  if is_on_left == code.uses.varies_in(right, number) { return None }
+  let (parameter, limit) = if is_on_left { (left, right) } else { (right, left) }
+  let position = parameters.find_index(fn(candidate) { candidate == parameter })?
+  let stride = find_stride(code, header, width, parameter, position)?
+  let bound = describe_bound(comparison, is_upward: is_on_left, counts_upward: stride.direction is Up)?
+  Some(LoopCounter(header, parameter, position, width, stride, limit, bound, test))
+}
+
+internal fn LoopCounter.stops_at_limit(self) -> Bool {
+  !(self.bound is Differs) || self.stride.step == 1
+}
+
+internal type Companion(parameter: ssa.ValueId, position: UInt64, direction: Direction)
+
+internal fn LoopCounter.list_companions(self, code: innermost_loops.LoopCode) -> List[Companion] {
+  let Some(header) = code.blocks.get(self.header.index) else { return [] }
+  var companions: List[Companion] = []
+  for position, parameter in header.parameters.enumerate() {
+    if find_stride(code, self.header, self.width, parameter, position) is Some(stride) && stride.step == self.stride.step {
+      mut companions.push(Companion(parameter, position, direction: stride.direction))
     }
   }
-  own arguments
+  own companions
 }
 
-internal fn find_step(
-  values: List[ssa.Value], blocks: List[ssa.Block], region: loop_copies.LoopRegion, width: scalar.Width,
-  parameter: ssa.ValueId, position: UInt64,
-) -> Option[UInt64] {
-  var step: Option[UInt64] = None
-  for argument in list_arguments(blocks, region.blocks, region.header, position) {
-    let moved = split_sum(values, width, argument?)
-    if moved.root != Some(parameter) { return None }
-    if step is Some(known) && known != moved.offset { return None }
-    step = Some(moved.offset)
+fn has_room_beyond(width: scalar.Width, signedness: scalar.Signedness, stride: Stride, limit: UInt64, overshoot: UInt64) -> Bool {
+  let maximum = meaning.maximum_of(width)
+  if overshoot > maximum { return false }
+  let place = if signedness is Signed { meaning.truncate(width, integers.wrapping_add(limit, maximum / 2 + 1)) } else { limit }
+  if stride.direction is Up { place <= maximum - overshoot } else { place >= overshoot }
+}
+
+fn LoopCounter.count_iterations(self, limit: Sum, start: Sum) -> Option[UInt64] {
+  if start.root != limit.root || self.stride.step == 0 { return None }
+  let traveled = meaning.truncate(self.width, match self.stride.direction {
+    Up => meaning.wrapping_difference(limit.offset, start.offset)
+    Down => meaning.wrapping_difference(start.offset, limit.offset)
+  })
+  let whole = traveled / self.stride.step
+  let remainder = traveled % self.stride.step
+  let (iterations, signedness) = match self.bound {
+    Exclusive(_) | Differs if remainder == 0 => return Some(whole)
+    Differs => return None
+    Exclusive(signedness) | Inclusive(signedness) => (integers.checked_add(whole, 1)?, signedness)
   }
-  step
-}
-
-internal fn list_starts(
-  blocks: List[ssa.Block], predecessors: Map[ssa.BlockId, List[ssa.BlockId]], region: loop_copies.LoopRegion,
-  position: UInt64,
-) -> List[Option[ssa.ValueId]] {
-  let Some(sources) = predecessors.get(region.header) else { return [] }
-  let entering = sources.filter(fn(source) { source.index < region.header.index }).map(fn(source) { source.index })
-  list_arguments(blocks, entering, region.header, position)
-}
-
-internal fn find_counter(
-  values: List[ssa.Value], blocks: List[ssa.Block], regions: loop_copies.LoopRegions, number: UInt64,
-  traced: loop_copies.LoopValues,
-) -> Option[LoopCounter] {
-  let region = regions.regions.get(number)?
-  let header = blocks.get(region.header.index)?
-  let Branch(condition, yes, no) = header.terminator else { return None }
-  let stays_on_yes = regions.owner_of(yes.target) == Some(number)
-  if stays_on_yes == (regions.owner_of(no.target) == Some(number)) { return None }
-  let test = describe_test(values, condition, holds: stays_on_yes)?
-  let is_reversed = test.comparison is NotEqual && traced.varies_in(test.right, number)
-  let (parameter, limit) = if is_reversed { (test.right, test.left) } else { (test.left, test.right) }
-  if traced.varies_in(limit, number) { return None }
-  let position = header.parameters.find_index(fn(candidate) { candidate == parameter })?
-  let step = find_step(values, blocks, region, test.width, parameter, position)?
-  if step == 0 || step > meaning.maximum_of(test.width) / 2 { return None }
-  Some(LoopCounter(
-    parameter, position, width: test.width, step, limit, test: describe_limit(test.comparison)?,
-    body: if stays_on_yes { yes.target } else { no.target }, leave: if stays_on_yes { no.target } else { yes.target },
-  ))
-}
-
-internal fn LoopCounter.find_iterations(
-  self, values: List[ssa.Value], blocks: List[ssa.Block], predecessors: Map[ssa.BlockId, List[ssa.BlockId]],
-  region: loop_copies.LoopRegion,
-) -> Option[UInt64] {
-  if self.test is AtMost(_) || self.step == 0 { return None }
-  let limit = split_sum(values, self.width, self.limit)
-  var distance: Option[UInt64] = None
-  for started in list_starts(blocks, predecessors, region, self.position) {
-    let start = split_sum(values, self.width, started?)
-    if start.root != limit.root { return None }
-    let traveled = meaning.truncate(self.width, meaning.wrapping_difference(limit.offset, start.offset))
-    if distance is Some(known) && known != traveled { return None }
-    distance = Some(traveled)
+  let overshoot = self.stride.step - remainder
+  if limit.root is None && has_room_beyond(self.width, signedness, self.stride, limit.offset, overshoot) {
+    Some(iterations)
+  } else {
+    None
   }
-  let total = distance?
-  if total % self.step == 0 { Some(total / self.step) } else { None }
+}
+
+internal type Iterations(count: UInt64, starts_at_constant: Bool)
+
+internal fn LoopCounter.find_iterations(self, code: innermost_loops.LoopCode) -> Option[Iterations] {
+  if self.header.index >= code.flow.block_count() { return None }
+  let limit = split_sum(code.values, self.width, self.limit)
+  var iterations: Option[Iterations] = None
+  for edge in code.flow.forward_edges(self.header) {
+    let start = split_sum(code.values, self.width, edge.find_argument(code.blocks, self.position)?)
+    let counted = Iterations(count: self.count_iterations(limit, start)?, starts_at_constant: start.root is None)
+    if iterations is Some(known) && known != counted { return None }
+    iterations = Some(counted)
+  }
+  iterations
 }

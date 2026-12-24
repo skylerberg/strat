@@ -1,7 +1,8 @@
 use backend.interpreter
 use backend.meaning
 use backend.optimization
-use backend.optimization.loop_copies
+use backend.optimization.exposure
+use backend.optimization.innermost_loops
 use backend.optimization.memory
 use backend.optimization.statics
 use backend.scalar
@@ -9,9 +10,18 @@ use backend.ssa
 use backend.ssa.checker
 use backend.ssa.drafting
 
-type Access = Forward | Backward | Scaled | Parallel | Guessed | Above | ProvedDifference | ProvedProduct
+type Access =
+  | Forward
+  | Backward
+  | Scaled
+  | Parallel
+  | Guessed
+  | Above
+  | ProvedDifference
+  | ProvedProduct
+  | SignedSum
 
-type LoopLimit = Below | AtMost | Differs
+type LoopLimit = Below | AtMost | Differs | SignedBelow | DownTo
 
 type Shape(access: Access, limit: LoopLimit, step: UInt64)
 
@@ -96,10 +106,19 @@ fn list_tests(
         Test(fails: compare(mut builder, less, left: length, right: place)),
       ]
     }
+    SignedSum => {
+      let overflow = meaning.Comparison.SignedOverflow(operator: meaning.CheckedOperator.Add, width: scalar.Width.Bits64)
+      let signed_less = meaning.IntegerComparison.Less(scalar.Signedness.Signed)
+      [
+        invariant_test, Test(fails: mut builder.compute(ssa.Operation.Compare(comparison: overflow, left: index, right: base))),
+        Test(fails: compare(mut builder, signed_less, left: index, right: zero)),
+      ]
+    }
     Guessed => {
       let mixed = compute(mut builder, meaning.IntegerBinary.ExclusiveOr, index, right: base)
       [
-        invariant_test, Test(fails: compare(mut builder, less, left: mixed, right: one)),
+        Test(fails: compare(mut builder, less, left: mixed, right: three)),
+        Test(fails: compare(mut builder, less, left: mixed, right: one)),
         Test(fails: compare(mut builder, at_most, left: length, right: mixed)),
       ]
     }
@@ -131,8 +150,14 @@ fn count_up(shape: Shape) -> checker.Function
     Below => meaning.IntegerComparison.Less(scalar.Signedness.Unsigned)
     AtMost => meaning.IntegerComparison.LessOrEqual(scalar.Signedness.Unsigned)
     Differs => meaning.IntegerComparison.NotEqual
+    SignedBelow => meaning.IntegerComparison.Less(scalar.Signedness.Signed)
+    DownTo => meaning.IntegerComparison.LessOrEqual(scalar.Signedness.Unsigned)
   }
-  let continues = compare(mut builder, comparison, left: index, right: limit)
+  let continues = if shape.limit is DownTo {
+    compare(mut builder, comparison, left: limit, right: index)
+  } else {
+    compare(mut builder, comparison, left: index, right: limit)
+  }
   end(mut builder, entry, memory.jump(head, [start, base, zero]))
   end(mut builder, head, memory.branch(continues, yes: first, no: done))
   let checks = list_tests(mut builder, shape.access, index, second: other, base, length)
@@ -142,8 +167,9 @@ fn count_up(shape: Shape) -> checker.Function
     end(mut builder, failed[position], ssa.Terminator.Unreachable(contents: []))
   }
   let sum = compute(mut builder, meaning.IntegerBinary.Add, total, right: index)
-  let next = compute(mut builder, meaning.IntegerBinary.Add, index, right: step)
-  let next_other = compute(mut builder, meaning.IntegerBinary.Add, other, right: step)
+  let direction = if shape.limit is DownTo { meaning.IntegerBinary.Subtract } else { meaning.IntegerBinary.Add }
+  let next = compute(mut builder, direction, index, right: step)
+  let next_other = compute(mut builder, direction, other, right: step)
   end(mut builder, latch, memory.jump(head, [next, next_other, sum]))
   end(mut builder, done, ssa.Terminator.Return(values: [total, index], contents: []))
   memory.finish(own builder)
@@ -251,6 +277,44 @@ test "a loop whose tests its limits do not decide keeps its form" uses Panic {
   assert count_branches(separated(function)) == 4
 }
 
+test "a loop that counts down gets a copy without its tests" uses Panic, RunForever {
+  for access in [Access.Forward, Access.Backward, Access.Scaled, Access.Parallel] {
+    for step: UInt64 in 1..4 {
+      let function = count_up(Shape(access, limit: LoopLimit.DownTo, step))
+      let copied = separated(function)
+      assert count_branches(copied) == 6
+      let bounds: List[List[UInt64]] = [
+        [9, 4, 2, 100], [9, 4, 2, 11], [9, 4, 2, 12], [9, 4, 6, 20], [9, 3, 9, 28], [9, 3, 9, 27], [2, 3, 0, 9], [9, 1, 0, 10],
+        [top, top - 4, 0, top],
+      ]
+      for arguments in bounds { assert agrees(function, copied, arguments) }
+    }
+  }
+}
+
+test "a signed loop from a negative start keeps its tests" uses Panic, RunForever {
+  for access in [Access.SignedSum, Access.Forward] {
+    let function = count_up(Shape(access, limit: LoopLimit.SignedBelow, step: 1))
+    let copied = separated(function)
+    assert count_branches(copied) == 6
+    let bounds: List[List[UInt64]] = [
+      [0, 5, 2, 100], [3, 9, 0, 100], [top, 3, 0, 100], [0, 5, top / 2 - 4, top], [0, 5, top / 2 - 3, top], [5, top, 0, 100],
+      [0, 5, top, top],
+    ]
+    for arguments in bounds { assert agrees(function, copied, arguments) }
+  }
+}
+
+fn has_loop_without_tests(function: checker.Function) -> Bool {
+  let draft = function.draft()
+  let loops = innermost_loops.find_innermost_loops(function)
+  let sets = exposure.BlockSets.over(copy loops.members, block_count: draft.blocks.length())
+  let uses = exposure.trace_uses(draft.values, draft.blocks, sets)
+  let code = innermost_loops.read_loops(draft.header, draft.values, draft.blocks, function.graph(), sets, uses)
+  for number in 0..loops.members.length() { if code.list_crash_tests(number).is_empty() { return true } }
+  false
+}
+
 fn sum_row() -> checker.Function
   uses Panic
 {
@@ -321,9 +385,105 @@ fn run_sum_row(function: checker.Function, arguments: List[UInt64]) -> Result[Li
 test "the passes read the rows of a grid without tests in the inner loop" uses Panic, RunForever {
   let function = sum_row()
   let optimized = optimization.optimize(copy function, optimization.list_passes(is_release: true), statics.Statics.empty(), least_work: [:])
-  let regions = loop_copies.find_regions(optimized)
-  assert regions.regions.any(fn(region) { list_crash_tests(optimized.draft().blocks, regions, region).is_empty() })
+  assert has_loop_without_tests(optimized)
   let grids: List[List[UInt64]] = [[3, 4, 4], [0, 4, 4], [3, 4, 0], [2, 5, 4], [3, 4, 1]]
   for grid in grids { assert run_sum_row(optimized, grid) == run_sum_row(function, grid) }
   assert run_sum_row(function, [3, 4, 5]) is Err(_) && run_sum_row(optimized, [3, 4, 5]) is Err(_)
+}
+
+fn fill_part() -> checker.Function
+  uses Panic
+{
+  var builder = memory.start([memory.pointer, memory.word, memory.word, memory.word, memory.word], results: [])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.External)
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let allowed = mut builder.add_block()
+  let summed = mut builder.add_block()
+  let inside = mut builder.add_block()
+  let latch = mut builder.add_block()
+  let done = mut builder.add_block()
+  let failed = [mut builder.add_block(), mut builder.add_block(), mut builder.add_block()]
+  let elements = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let length = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let allowance = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let entering = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
+  let less = meaning.IntegerComparison.Less(scalar.Signedness.Unsigned)
+  let zero = memory.number(mut builder, bits: 0)
+  end(mut builder, entry, memory.jump(head, [zero, entering]))
+  end(mut builder, head, memory.branch(compare(mut builder, less, left: index, right: limit), yes: allowed, no: done))
+  end(mut builder, allowed, memory.branch(compare(mut builder, less, left: index, right: allowance), yes: summed, no: failed[2]))
+  let place = compute(mut builder, meaning.IntegerBinary.Add, base, right: index)
+  end(mut builder, summed, memory.branch(compare(mut builder, less, left: place, right: base), yes: failed[0], no: inside))
+  end(mut builder, inside, memory.branch(compare(mut builder, less, left: place, right: length), yes: latch, no: failed[1]))
+  let address = mut builder.compute(ssa.Operation.ElementAddress(base: elements, index: place, stride: 8, offset: 0))
+  if latch.index >= builder.block_count() { Panic.crash("the latch is missing") }
+  let written = memory.store(mut builder, latch, region, address, value: index, contents)
+  let next = compute(mut builder, meaning.IntegerBinary.Add, index, right: memory.number(mut builder, bits: 1))
+  end(mut builder, latch, memory.jump(head, [next, written]))
+  end(mut builder, done, ssa.Terminator.Return(values: [], contents: [contents]))
+  for block in failed { end(mut builder, block, ssa.Terminator.Unreachable(contents: [contents])) }
+  memory.finish(own builder)
+}
+
+test "the passes fill a part of a list without tests" uses Panic {
+  let optimized = optimization.optimize(fill_part(), optimization.list_passes(is_release: true), statics.Statics.empty(), least_work: [:])
+  assert has_loop_without_tests(optimized)
+}
+
+fn search_part() -> checker.Function
+  uses Panic
+{
+  var builder = memory.start([memory.word, memory.word, memory.word, memory.word], results: [memory.word])
+  let entry = mut builder.add_block()
+  let head = mut builder.add_block()
+  let first = mut builder.add_block()
+  let second = mut builder.add_block()
+  let third = mut builder.add_block()
+  let compared = mut builder.add_block()
+  let latch = mut builder.add_block()
+  let matched = mut builder.add_block()
+  let missed = mut builder.add_block()
+  let failed = [mut builder.add_block(), mut builder.add_block(), mut builder.add_block()]
+  let sought = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let length = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
+  let last = mut builder.add_parameter(missed, ssa.ValueType.Scalar(memory.word))
+  let zero = memory.number(mut builder, bits: 0)
+  let next = compute(mut builder, meaning.IntegerBinary.Add, index, right: memory.number(mut builder, bits: 1))
+  let is_empty = compare(mut builder, meaning.IntegerComparison.Equal, left: length, right: zero)
+  let continues = compare(mut builder, meaning.IntegerComparison.Less(scalar.Signedness.Unsigned), left: index, right: limit)
+  end(mut builder, entry, ssa.Terminator.Branch(
+    condition: is_empty, yes: ssa.Edge(target: missed, arguments: [zero]), no: ssa.Edge(target: head, arguments: [zero]),
+  ))
+  end(mut builder, head, ssa.Terminator.Branch(
+    condition: continues, yes: ssa.Edge(target: first, arguments: []), no: ssa.Edge(target: missed, arguments: [next]),
+  ))
+  let checks = list_tests(mut builder, Access.Forward, index, second: index, base, length)
+  for position, block in [first, second, third].enumerate() {
+    let continuation = [second, third, compared][position]
+    end(mut builder, block, memory.branch(checks[position].fails, yes: failed[position], no: continuation))
+    end(mut builder, failed[position], ssa.Terminator.Unreachable(contents: []))
+  }
+  let place = compute(mut builder, meaning.IntegerBinary.Add, base, right: index)
+  let is_match = compare(mut builder, meaning.IntegerComparison.Equal, left: place, right: sought)
+  end(mut builder, compared, memory.branch(is_match, yes: matched, no: latch))
+  end(mut builder, latch, memory.jump(head, [next]))
+  end(mut builder, matched, ssa.Terminator.Return(values: [next], contents: []))
+  end(mut builder, missed, ssa.Terminator.Return(values: [last], contents: []))
+  memory.finish(own builder)
+}
+
+test "a search that leaves from its body gets a copy without tests" uses Panic, RunForever {
+  let function = search_part()
+  let copied = separated(function)
+  assert count_branches(copied) > count_branches(function)
+  let bounds: List[List[UInt64]] = [[4, 5, 2, 7], [9, 5, 2, 7], [9, 5, 2, 6], [2, 5, 2, 7], [2, 5, 2, 0]]
+  for arguments in bounds { assert agrees(function, copied, arguments) }
 }

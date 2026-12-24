@@ -1,0 +1,221 @@
+use backend.registers
+use backend.scalar
+use backend.selection.calls
+use backend.selection.control_flow
+use backend.ssa
+use backend.ssa.lowered_forms
+use backend.symbol
+use backend.x86_64.address_plans
+use backend.x86_64.call_selection
+use backend.x86_64.comparison_selection
+use backend.x86_64.demands
+use backend.x86_64.encoding
+use backend.x86_64.instructions
+use backend.x86_64.machine
+use backend.x86_64.value_definitions
+use standard.numbers.integers
+
+internal type Ending(steps: List[machine.Instruction], exit: machine.Exit)
+
+fn use_arguments(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  arguments: List[ssa.ValueId],
+) -> Option[List[registers.VirtualRegister]] {
+  var passed: List[registers.VirtualRegister] = []
+  for argument in arguments {
+    if definitions.type(argument) is Some(_) {
+      mut passed.push(demands.use_value(definitions, mut uses, mut selected, argument)?)
+    }
+  }
+  Some(own passed)
+}
+
+fn compare_with(
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  width: scalar.Width,
+  value: registers.VirtualRegister,
+  bits: UInt64,
+) -> machine.Check[machine.Operand] {
+  if value_definitions.fits_immediate(width, bits) is Some(immediate) {
+    return machine.Check(
+      comparison: machine.Comparison.WithImmediate(width, right: immediate), operands: [machine.Operand.Located(value)],
+    )
+  }
+  let constant = demands.load_integer(mut uses, mut selected, bits)
+  machine.Check(
+    comparison: machine.Comparison.Integers(width), operands: [machine.read(value), machine.Operand.Located(constant)],
+  )
+}
+
+fn compare_scrutinee(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  value: ssa.ValueId,
+  constant: UInt64,
+) -> Option[machine.Check[machine.Operand]] {
+  let Some(Integer(width)) = definitions.type(value) else { return None }
+  let register = demands.use_value(definitions, mut uses, mut selected, value)?
+  Some(compare_with(mut uses, mut selected, width, register, bits: constant))
+}
+
+fn is_scrutinee_itself(definitions: value_definitions.Definitions, position: control_flow.Position) -> Bool {
+  position.first == 0 && definitions.type(position.value) is Some(Integer(Bits64))
+}
+
+fn use_position(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  positions: mut Map[control_flow.Position, registers.VirtualRegister],
+  position: control_flow.Position,
+) -> Option[registers.VirtualRegister] {
+  if is_scrutinee_itself(definitions, position) {
+    return demands.use_value(definitions, mut uses, mut selected, position.value)
+  }
+  if positions.get(position) is Some(register) { return Some(register) }
+  let register = demands.general_register(mut uses)
+  mut positions.insert(position, register)
+  Some(register)
+}
+
+fn define_position(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  positions: mut Map[control_flow.Position, registers.VirtualRegister],
+  position: control_flow.Position,
+) -> Option[registers.VirtualRegister] {
+  let target = use_position(definitions, mut uses, mut selected, mut positions, position)?
+  if is_scrutinee_itself(definitions, position) { return Some(target) }
+  let Some(Integer(width)) = definitions.type(position.value) else { return None }
+  let value = demands.use_value(definitions, mut uses, mut selected, position.value)?
+  let extended = if width is Bits64 {
+    value
+  } else {
+    let widened = if position.first == 0 { target } else { demands.general_register(mut uses) }
+    mut selected.add(
+      instructions.extend(
+        signedness: scalar.Signedness.Unsigned, width, source: machine.Operand.Located(value), target: widened,
+      ),
+    )
+    widened
+  }
+  if position.first != 0 {
+    address_plans.add_constant(
+      mut uses, mut selected, extended, addend: integers.wrapping_subtract(0, position.first), output: target,
+    )
+  }
+  Some(target)
+}
+
+fn select_test(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  positions: mut Map[control_flow.Position, registers.VirtualRegister],
+  test: control_flow.Test,
+) -> Option[comparison_selection.SelectedCheck] {
+  match test {
+    Holds(condition) if definitions.operation(condition) is Some(Compare(comparison: SignedOverflow(..), ..)) => {
+      mut uses.overflow_branches.get_or_insert(definitions.root(condition), default: []).push(selected.point.block)
+      Some(
+        comparison_selection.SelectedCheck(
+          check: machine.Check(comparison: machine.Comparison.Overflowed, operands: []), test: machine.FlagTest.When(encoding.Condition.Overflow),
+        ),
+      )
+    }
+    Holds(condition) => comparison_selection.check_condition(definitions, mut uses, mut selected, condition)
+    Equals(value, constant) => Some(
+      comparison_selection.SelectedCheck(
+        check: compare_scrutinee(definitions, mut uses, mut selected, value, constant)?,
+        test: machine.FlagTest.When(encoding.Condition.Equal),
+      ),
+    )
+    Exceeds(position, greatest) => {
+      let register = define_position(definitions, mut uses, mut selected, mut positions, position)?
+      Some(
+        comparison_selection.SelectedCheck(
+          check: compare_with(mut uses, mut selected, scalar.Width.Bits64, register, bits: greatest),
+          test: machine.FlagTest.When(encoding.Condition.Above),
+        ),
+      )
+    }
+    IsMember(position, members) => {
+      let index = use_position(definitions, mut uses, mut selected, mut positions, position)?
+      let bits = demands.load_integer(mut uses, mut selected, bits: members)
+      Some(
+        comparison_selection.SelectedCheck(
+          check: machine.Check(
+            comparison: machine.Comparison.TestBit, operands: [machine.read(bits), machine.read(index)],
+          ), test: machine.FlagTest.When(encoding.Condition.Below),
+        ),
+      )
+    }
+  }
+}
+
+fn select_departure(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  layout: calls.Layout,
+  block: lowered_forms.LoweredBlock,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> Option[Unit]
+  requires lowered_forms.lowered_block_is_declared(definitions.header, block)
+{
+  match block.terminator {
+    Return(values, ..) => call_selection.select_return(definitions, mut uses, mut selected, layout, values)
+    TailCall(callee, arguments, ..) => call_selection.select_tail_call(
+      definitions, mut uses, mut selected, layout, callee, arguments, callee_clobbers,
+    )
+    Unreachable(_) => {
+      if !block.ends_with_diverging_call(definitions.header) { mut selected.add(instructions.trap()) }
+      Some(Unit)
+    }
+    Jump(_) | Branch(..) | Switch(..) => None
+  }
+}
+
+internal fn select_exit(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  positions: mut Map[control_flow.Position, registers.VirtualRegister],
+  layout: calls.Layout,
+  block: lowered_forms.LoweredBlock,
+  exit: control_flow.Exit,
+  point: demands.Point,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> Option[Ending]
+  requires lowered_forms.lowered_block_is_declared(definitions.header, block)
+{
+  var selected = demands.SelectedSteps.start(point)
+  let selected_exit = match exit {
+    Jump(target, arguments) =>
+      machine.Exit.Jump(target, arguments: use_arguments(definitions, mut uses, mut selected, arguments)?)
+    Branch(test, yes, no) => {
+      let selected_test = select_test(definitions, mut uses, mut selected, mut positions, test)?
+      machine.Exit.Branch(check: copy selected_test.check, test: selected_test.test, yes, no)
+    }
+    Order(value, constant, equal, below, above) => machine.Exit.BranchOrder(
+      check: compare_scrutinee(definitions, mut uses, mut selected, value, constant)?, equal, below, above,
+    )
+    Table(position, targets, landings) => {
+      let index = use_position(definitions, mut uses, mut selected, mut positions, position)?
+      let address = demands.general_register(mut uses)
+      mut selected.add(
+        instructions.load_table_target(targets: copy targets, position: index, target: address),
+      )
+      machine.Exit.JumpThroughTable(address, targets: copy landings)
+    }
+    Leave => {
+      select_departure(definitions, mut uses, mut selected, layout, block, callee_clobbers)?
+      machine.Exit.Stop
+    }
+  }
+  Some(Ending(steps: own selected.steps, exit: own selected_exit))
+}

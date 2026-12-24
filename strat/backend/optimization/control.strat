@@ -2,14 +2,19 @@ use backend.meaning
 use backend.optimization.addresses
 use backend.optimization.block_order
 use backend.optimization.escapes
-use backend.optimization.joins
-use backend.optimization.loop_state
+use backend.optimization.exposure
+use backend.optimization.if_conversion
 use backend.optimization.memory_walks
+use backend.optimization.recurrences
 use backend.rules
 use backend.scalar
 use backend.ssa
+use backend.ssa.block_states
 use backend.ssa.checker
+use backend.ssa.compaction
+use backend.ssa.graph
 use backend.ssa.graph_walks
+use backend.ssa.loop_nests
 use backend.ssa.memory_flow
 use backend.ssa.value_replacement
 use standard.numbers.integers
@@ -20,244 +25,6 @@ fn choose_case(cases: List[ssa.SwitchCase], bits: UInt64) -> Option[ssa.Edge] {
     Some(case) => Some(copy case.edge)
     None => None
   }
-}
-
-let max_branch_selects: UInt64 = 4
-
-fn is_constant(values: List[ssa.Value], value: ssa.ValueId) -> Bool
-  cost time O(1)
-{
-  values.get(value.index) is Some(Computed(Constant(..)))
-}
-
-fn is_step(values: List[ssa.Value], operator: meaning.Binary, left: ssa.ValueId, right: ssa.ValueId) -> Bool
-  cost time O(1)
-{
-  operator is OnIntegers(operator: Add | Subtract | And | Or | ExclusiveOr, ..)
-    && (is_constant(values, left) || is_constant(values, right))
-}
-
-fn is_trivial_branch_argument(
-  values: List[ssa.Value],
-  argument: ssa.ValueId,
-) -> Bool
-  cost time O(1)
-{
-  match values.get(argument.index) {
-    Some(Parameter(_) | Output(_)) => true
-    Some(Computed(Constant(..) | SymbolAddress(..) | SlotAddress(..))) => true
-    Some(Computed(Binary(operator, left, right))) => is_step(values, operator, left, right)
-    Some(Computed(Compare(..))) => true
-    Some(Computed(Select(yes, no, ..))) => is_constant(values, yes) && is_constant(values, no)
-    Some(Computed(Convert(conversion: ZeroExtend(..), value: extended))) =>
-      values.get(extended.index) is Some(Computed(Compare(..)))
-    Some(Computed(_)) => false
-    None => true
-  }
-}
-
-fn value_uses_selected_parameter(
-  values: List[ssa.Value],
-  value: ssa.ValueId,
-  selected: List[ssa.ValueId],
-) -> Bool {
-  if selected.contains(value) {
-    return true
-  }
-  match values.get(value.index) {
-    Some(Computed(Compare(left, right, ..))) => selected.contains(left) || selected.contains(right)
-    _ => false
-  }
-}
-
-fn target_branches_on_selection(
-  values: List[ssa.Value],
-  target_parameters: List[ssa.ValueId],
-  target_terminator: ssa.Terminator,
-  yes_arguments: List[ssa.ValueId],
-  no_arguments: List[ssa.ValueId],
-) -> Bool
-  requires yes_arguments.length() == no_arguments.length()
-{
-  let tested = match target_terminator {
-    Branch(condition, ..) => condition
-    Switch(value, ..) => value
-    Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => return false
-  }
-  var selected: List[ssa.ValueId] = []
-  var position: UInt64 = 0
-  while position < target_parameters.length() && position < yes_arguments.length()
-    decreases target_parameters.length() - position
-  {
-    let yes = yes_arguments[position]
-    let no = no_arguments[position]
-    if yes != no && is_constant(values, yes) != is_constant(values, no) {
-      mut selected.push(target_parameters[position])
-    }
-    position = position + 1
-  }
-  !selected.is_empty() && value_uses_selected_parameter(values, tested, selected)
-}
-
-fn count_use(uses: mut List[UInt64], value: ssa.ValueId)
-  ensures uses.length() == old(uses.length())
-  cost time O(1)
-  cost allocations == 0
-{
-  if value.index < uses.length() && uses[value.index] < UInt64.maximum {
-    uses[value.index] = uses[value.index] + 1
-  }
-}
-
-fn count_value_uses(code: ssa.Code) -> List[UInt64] {
-  let count = code.values.length()
-  var uses: List[UInt64] = List.filled(0, count)
-  for value in code.values {
-    if value is Computed(operation) {
-      for position in 0..operation.operand_count() { count_use(mut uses, operation.operand(position)) }
-    }
-  }
-  for block in code.blocks {
-    for step in block.steps {
-      for position in 0..step.operand_count() { count_use(mut uses, step.operand(position)) }
-    }
-    for operand in block.terminator.operands() { count_use(mut uses, operand) }
-    for position in 0..block.terminator.edge_count() {
-      for argument in block.terminator.edge(position).arguments { count_use(mut uses, argument) }
-    }
-  }
-  own uses
-}
-
-fn can_select_branch_arguments(
-  values: List[ssa.Value],
-  yes_arguments: List[ssa.ValueId],
-  no_arguments: List[ssa.ValueId],
-) -> Bool
-  requires yes_arguments.length() == no_arguments.length()
-{
-  var selections: UInt64 = 0
-  for yes_argument, no_argument in yes_arguments.zip(no_arguments) {
-    if yes_argument != no_argument {
-      let Some(yes_type) = ssa.find_scalar_type(values, yes_argument) else {
-        return false
-      }
-      let Some(no_type) = ssa.find_scalar_type(values, no_argument) else {
-        return false
-      }
-      if yes_type != no_type || selections >= max_branch_selects {
-        return false
-      }
-      selections = selections + 1
-    }
-  }
-  true
-}
-
-let max_operations_ahead: UInt64 = 4
-
-fn can_compute_ahead(values: List[ssa.Value], use_counts: List[UInt64], arguments: List[ssa.ValueId]) -> Bool {
-  var remaining = max_operations_ahead
-  var pending: List[ssa.ValueId] = []
-  for argument in arguments {
-    if !is_trivial_branch_argument(values, argument) {
-      mut pending.push(argument)
-    } else if use_counts.get(argument.index) == Some(1) && values.get(argument.index) is Some(Computed(operation)) {
-      for position in 0..operation.operand_count() { mut pending.push(operation.operand(position)) }
-    }
-  }
-  var uses_left: Map[ssa.ValueId, UInt64] = [:]
-  while mut pending.try_pop() is Some(value)
-    decreases remaining, pending.length()
-  {
-    let Some(Computed(operation)) = values.get(value.index) else { continue }
-    if operation is Constant(..) | SymbolAddress(..) | SlotAddress(..) { continue }
-    let uses = match uses_left.get(value) {
-      Some(left) => copy left
-      None => (copy use_counts.get(value.index)).unwrap_or(1)
-    }
-    if uses > 1 {
-      mut uses_left.insert(value, uses - 1)
-      continue
-    }
-    if remaining == 0 || !loop_state.takes_one_cycle(operation) { return false }
-    remaining -= 1
-    for position in 0..operation.operand_count() { mut pending.push(operation.operand(position)) }
-  }
-  true
-}
-
-fn select_branch_edge(
-  values: mut List[ssa.Value],
-  condition: ssa.ValueId,
-  yes: ssa.Edge,
-  no: ssa.Edge,
-) -> Option[ssa.Edge] {
-  if yes.target != no.target
-    || yes.arguments.length() != no.arguments.length()
-    || !can_select_branch_arguments(values, yes.arguments, no.arguments)
-  {
-    return None
-  }
-  var arguments: List[ssa.ValueId] = List.with_capacity(yes.arguments.length())
-  for yes_argument, no_argument in yes.arguments.zip(no.arguments) {
-    if yes_argument == no_argument {
-      mut arguments.push(yes_argument)
-    } else {
-      let Some(type) = ssa.find_scalar_type(values, yes_argument) else {
-        return None
-      }
-      let selected = ssa.ValueId(values.length())
-      mut values.push(ssa.Value.Computed(ssa.Operation.Select(type, condition, yes: yes_argument, no: no_argument)))
-      mut arguments.push(selected)
-    }
-  }
-  Some(ssa.Edge(target: yes.target, own arguments))
-}
-
-fn compute(values: mut List[ssa.Value], operation: own ssa.Operation) -> ssa.ValueId {
-  let computed = ssa.ValueId(values.length())
-  mut values.push(ssa.Value.Computed(own operation))
-  computed
-}
-
-fn test_case(values: mut List[ssa.Value], scrutinee: ssa.ValueId, width: scalar.Width, bits: UInt64) -> ssa.ValueId {
-  let tested = add_constant(mut values, scalar.Scalar.Integer(width), bits)
-  let comparison = meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Equal, width)
-  compute(mut values, ssa.Operation.Compare(comparison, left: scrutinee, right: tested))
-}
-
-fn select_switch_edge(
-  values: mut List[ssa.Value], scrutinee: ssa.ValueId, cases: List[ssa.SwitchCase], otherwise: ssa.Edge,
-) -> Option[ssa.Edge] {
-  let Integer(width) = ssa.find_scalar_type(values, scrutinee)? else { return None }
-  var differing: UInt64 = 0
-  for case in cases {
-    if case.edge.target != otherwise.target || case.edge.arguments.length() != otherwise.arguments.length() { return None }
-    for argument, fallback in case.edge.arguments.zip(otherwise.arguments) {
-      if argument != fallback {
-        if differing >= max_branch_selects || !is_constant(values, argument) || !is_constant(values, fallback) { return None }
-        differing += 1
-      }
-    }
-  }
-  var arguments = copy otherwise.arguments
-  for distance in 0..cases.length() {
-    let case = cases[cases.length() - 1 - distance]
-    var is_case: Option[ssa.ValueId] = None
-    for position, argument in case.edge.arguments.enumerate() {
-      if position < arguments.length() && argument != arguments[position] {
-        let type = ssa.find_scalar_type(values, argument)?
-        let condition = match is_case {
-          Some(tested) => tested
-          None => test_case(mut values, scrutinee, width, bits: case.value)
-        }
-        is_case = Some(condition)
-        arguments[position] = compute(mut values, ssa.Operation.Select(type, condition, yes: argument, no: arguments[position]))
-      }
-    }
-  }
-  Some(ssa.Edge(target: otherwise.target, own arguments))
 }
 
 let max_selected_constant_depth: UInt64 = 3
@@ -288,7 +55,6 @@ fn collect_selected_constants(
 fn branch_on_cases(values: mut List[ssa.Value], terminator: own ssa.Terminator) -> ssa.Terminator {
   let Switch(value: scrutinee, cases, otherwise) = terminator else { return own terminator }
   let Some(first) = cases.first() else { return ssa.Terminator.Jump(copy otherwise) }
-  if select_switch_edge(mut values, scrutinee, cases, otherwise) is Some(edge) { return ssa.Terminator.Jump(own edge) }
   if cases.any(fn(case) { case.edge != first.edge }) { return own terminator }
   var constants: List[UInt64] = []
   if !collect_selected_constants(values, scrutinee, depth: max_selected_constant_depth, mut constants) { return own terminator }
@@ -296,10 +62,10 @@ fn branch_on_cases(values: mut List[ssa.Value], terminator: own ssa.Terminator) 
   var condition: Option[ssa.ValueId] = None
   for case in cases {
     if !constants.contains(case.value) { continue }
-    let is_case = test_case(mut values, scrutinee, width, bits: case.value)
+    let is_case = if_conversion.test_case(mut values, scrutinee, width, bits: case.value)
     let either = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Or, width: scalar.Width.Bits8)
     condition = Some(match condition {
-      Some(earlier) => compute(mut values, ssa.Operation.Binary(operator: either, left: earlier, right: is_case))
+      Some(earlier) => ssa.add_operation(mut values, ssa.Operation.Binary(operator: either, left: earlier, right: is_case))
       None => is_case
     })
   }
@@ -328,116 +94,17 @@ fn switch_targets(cases: List[ssa.SwitchCase]) -> Map[UInt64, ssa.BlockId] {
   targets
 }
 
-type PredecessorSummary(
-  counts: List[UInt64],
-  sources: List[UInt64],
-  multiple_sources: List[Bool],
-)
-
-fn record_predecessor_edge(
-  counts: mut List[UInt64],
-  sources: mut List[UInt64],
-  multiple_sources: mut List[Bool],
-  target: ssa.BlockId,
-  source_index: UInt64,
-)
-  ensures counts.length() == old(counts.length())
-  ensures sources.length() == old(sources.length())
-  ensures multiple_sources.length() == old(multiple_sources.length())
-  cost time O(1)
-  cost allocations == 0
-{
-  if target.index >= counts.length()
-    || target.index >= sources.length()
-    || target.index >= multiple_sources.length()
-  {
-    return
-  }
-  let previous = counts[target.index]
-  if previous == 0 {
-    sources[target.index] = source_index
-  } else if sources[target.index] != source_index {
-    multiple_sources[target.index] = true
-  }
-  if previous < UInt64.maximum {
-    counts[target.index] = previous + 1
-  }
+fn find_sole_source(entering: List[graph.IncomingEdge]) -> Option[UInt64] {
+  let first = entering.first()?.source
+  if entering.all(fn(edge) { edge.source == first }) { Some(first.index) } else { None }
 }
 
-fn summarize_predecessors(blocks: List[ssa.Block]) -> PredecessorSummary
-  ensures result.counts.length() == blocks.length()
-  ensures result.sources.length() == blocks.length()
-  ensures result.multiple_sources.length() == blocks.length()
-{
-  let count = blocks.length()
-  var counts: List[UInt64] = List.filled(0, count)
-  var sources: List[UInt64] = List.filled(0, count)
-  var multiple_sources: List[Bool] = List.filled(false, count)
-  for source_index, block in blocks.enumerate()
-    invariant counts.length() == count
-    invariant sources.length() == count
-    invariant multiple_sources.length() == count
-  {
-    match block.terminator {
-      Jump(edge) => record_predecessor_edge(mut counts, mut sources, mut multiple_sources, edge.target, source_index)
-      Branch(yes, no, ..) => {
-        record_predecessor_edge(mut counts, mut sources, mut multiple_sources, yes.target, source_index)
-        record_predecessor_edge(mut counts, mut sources, mut multiple_sources, no.target, source_index)
-      }
-      Switch(cases, otherwise, ..) => {
-        for case in cases
-          invariant counts.length() == count
-          invariant sources.length() == count
-          invariant multiple_sources.length() == count
-        {
-          record_predecessor_edge(mut counts, mut sources, mut multiple_sources, case.edge.target, source_index)
-        }
-        record_predecessor_edge(mut counts, mut sources, mut multiple_sources, otherwise.target, source_index)
-      }
-      Return(..) | TailCall(..) | Unreachable(_) => {}
-    }
-  }
-  PredecessorSummary(own counts, own sources, own multiple_sources)
-}
-
-fn PredecessorSummary.unique_predecessor(self, block_index: UInt64) -> Option[UInt64]
-  cost time O(1)
-  cost allocations == 0
-{
-  if block_index < self.counts.length()
-    && block_index < self.sources.length()
-    && self.counts[block_index] == 1
-  {
-    Some(self.sources[block_index])
-  } else {
-    None
-  }
-}
-
-type SoleSource(source: UInt64, edge_count: UInt64)
-
-fn PredecessorSummary.sole_source(self, block_index: UInt64) -> Option[SoleSource]
-  cost time O(1)
-  cost allocations == 0
-{
-  if block_index < self.counts.length()
-    && block_index < self.sources.length()
-    && block_index < self.multiple_sources.length()
-    && self.counts[block_index] > 0
-    && !self.multiple_sources[block_index]
-  {
-    Some(SoleSource(source: self.sources[block_index], edge_count: self.counts[block_index]))
-  } else {
-    None
-  }
-}
-
-type IncomingEdges(
-  predecessors: PredecessorSummary,
+type SwitchTargets(
+  incoming: List[List[graph.IncomingEdge]],
   targets: List[Option[Map[UInt64, ssa.BlockId]]],
 )
 
-fn IncomingEdges.restrict_switch(
+fn SwitchTargets.restrict_switch(
   mut self,
   blocks: List[ssa.Block],
   block: ssa.BlockId,
@@ -448,11 +115,9 @@ fn IncomingEdges.restrict_switch(
   if block.index == 0 {
     return None
   }
-  let Some(sole) = self.predecessors.sole_source(block.index) else {
-    return None
-  }
-  let source = sole.source
-  let edge_count = sole.edge_count
+  let entering = self.incoming.get(block.index)?
+  let edge_count = entering.length()
+  let source = find_sole_source(entering)?
   let Switch(value: tested, cases: earlier, otherwise: fallback) = blocks.get(source)?.terminator else {
     return None
   }
@@ -480,58 +145,12 @@ fn IncomingEdges.restrict_switch(
   Some(simplify_switch(value, cases: reachable, otherwise))
 }
 
-fn add_constant(values: mut List[ssa.Value], type: scalar.Scalar, bits: UInt64) -> ssa.ValueId {
-  let identifier = ssa.ValueId(values.length())
-  mut values.push(ssa.Value.Computed(ssa.Operation.Constant(type, bits)))
-  identifier
-}
-
-fn find_constant_bits(values: List[ssa.Value], value: ssa.ValueId) -> Option[UInt64] {
-  match values.get(value.index) {
-    Some(Computed(Constant(bits, ..))) => Some(bits)
-    _ => None
-  }
-}
-
-type SelectionFacts(use_counts: List[UInt64], state: Option[graph_walks.Walk])
-
-fn can_if_convert(
-  code: ssa.Code,
-  values: List[ssa.Value],
-  facts: mut SelectionFacts,
-  yes: ssa.Edge,
-  no: ssa.Edge,
-) -> Bool {
-  if yes.target != no.target || yes.arguments.length() != no.arguments.length() {
-    return false
-  }
-  let Some(target) = code.blocks.get(yes.target.index) else { return false }
-  var arguments: List[ssa.ValueId] = []
-  var chosen: List[ssa.ValueId] = []
-  for position, parameter in target.parameters.enumerate() {
-    if yes.arguments.get(position) is Some(yes_argument)
-      && no.arguments.get(position) is Some(no_argument)
-      && yes_argument != no_argument
-    {
-      mut arguments.append([yes_argument, no_argument])
-      mut chosen.push(parameter)
-    }
-  }
-  if !can_compute_ahead(values, facts.use_counts, arguments) { return false }
-  if target_branches_on_selection(values, target.parameters, target.terminator, yes.arguments, no.arguments) {
-    return false
-  }
-  if chosen.is_empty() { return true }
-  if facts.state is None { facts.state = Some(loop_state.find_loop_state(code)) }
-  facts.state is Some(state) && !chosen.any(fn(parameter) { state.has_entered(parameter.index) })
-}
-
-fn IncomingEdges.fold_terminator(
+fn SwitchTargets.fold_terminator(
   mut self,
   code: ssa.Code,
   block: ssa.BlockId,
   values: mut List[ssa.Value],
-  facts: mut Option[SelectionFacts],
+  predictions: Option[if_conversion.Predictions],
   terminator: ssa.Terminator,
 ) -> ssa.Terminator {
   match terminator {
@@ -540,26 +159,26 @@ fn IncomingEdges.fold_terminator(
       if values.get(condition.index) is Some(Computed(Constant(bits, ..))) {
         return ssa.Terminator.Jump(if bits != 0 { copy yes } else { copy no })
       }
-      if yes.target != no.target || yes.arguments.length() != no.arguments.length() { return copy terminator }
-      if facts is None { facts = Some(SelectionFacts(use_counts: count_value_uses(code), state: None)) }
-      let Some(known) = mut facts else { unreachable }
-      if !can_if_convert(code, values, mut known, yes, no) { return copy terminator }
-      match select_branch_edge(mut values, condition, yes, no) {
-        Some(edge) => ssa.Terminator.Jump(own edge)
-        None => copy terminator
+      if predictions is Some(known) && known.convert(code, mut values, source: block, terminator) is Some(edge) {
+        return ssa.Terminator.Jump(own edge)
       }
+      copy terminator
     }
     Switch(value, cases, otherwise) => {
       if values.get(value.index) is Some(Computed(Constant(bits, ..))) {
         return ssa.Terminator.Jump(choose_case(cases, bits).unwrap_or(copy otherwise))
       }
-      match mut self.restrict_switch(code.blocks, block, value, cases, otherwise) {
-        Some(restricted) => branch_on_cases(mut values, own restricted)
-        None => {
-          let distinct = cases.distinct_by_key(fn(case) { case.value })
-          branch_on_cases(mut values, simplify_switch(value, cases: distinct, otherwise))
-        }
+      let reduced = match mut self.restrict_switch(code.blocks, block, value, cases, otherwise) {
+        Some(restricted) => own restricted
+        None => simplify_switch(value, cases: cases.distinct_by_key(fn(case) { case.value }), otherwise)
       }
+      if predictions is Some(known)
+        && recurrences.find_choice(terminator) is Some(_)
+        && known.convert(code, mut values, source: block, reduced) is Some(edge)
+      {
+        return ssa.Terminator.Jump(own edge)
+      }
+      branch_on_cases(mut values, own reduced)
     }
     Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => copy terminator
   }
@@ -601,16 +220,6 @@ fn meet_lattice(first: Lattice, second: Lattice) -> Lattice
   }
 }
 
-fn is_not_a_number(precision: meaning.Precision, bits: UInt64) -> Bool
-  cost time O(1)
-  cost allocations == 0
-{
-  match precision {
-    Single => (bits & 0x7FFF_FFFF) > 0x7F80_0000
-    Double => (bits & 0x7FFF_FFFF_FFFF_FFFF) > 0x7FF0_0000_0000_0000
-  }
-}
-
 fn operand_from_lattice(value: ssa.ValueId, state: Lattice) -> rules.Operand
   cost time O(1)
   cost allocations == 0
@@ -622,21 +231,6 @@ fn operand_from_lattice(value: ssa.ValueId, state: Lattice) -> rules.Operand
   rules.Operand(value, constant)
 }
 
-fn can_evaluate_binary(operator: meaning.Binary, left: UInt64, right: UInt64) -> Bool
-  ensures result ==> meaning.accepts_operands(operator, left, right)
-  cost time O(1)
-{
-  match operator {
-    OnIntegers(operator: Divide(signedness) | Remainder(signedness), width) => match signedness {
-      Unsigned => meaning.truncate(width, right) != 0
-      Signed => meaning.to_signed(width, right) != 0
-        && !(meaning.to_signed(width, right) == -1
-          && meaning.to_signed(width, left) == meaning.to_signed(width, meaning.maximum_of(width) / 2 + 1))
-    }
-    OnIntegers(..) | OnFloats(..) => true
-  }
-}
-
 fn evaluate_operation(operation: ssa.Operation, states: List[Lattice]) -> Lattice {
   match operation {
     Constant(type, bits) => Lattice.Constant(type, bits)
@@ -646,7 +240,7 @@ fn evaluate_operation(operation: ssa.Operation, states: List[Lattice]) -> Lattic
           Lattice.Constant(type: scalar.Scalar.Integer(width), bits: meaning.evaluate_unary(operator, bits))
         OnFloat(precision, ..) => {
           let evaluated = meaning.evaluate_unary(operator, bits)
-          if is_not_a_number(precision, evaluated) {
+          if meaning.is_not_a_number(precision, evaluated) {
             Lattice.Varying
           } else {
             Lattice.Constant(type: precision.scalar(), bits: evaluated)
@@ -661,12 +255,12 @@ fn evaluate_operation(operation: ssa.Operation, states: List[Lattice]) -> Lattic
       let right_state = states.get(right.index).unwrap_or(Lattice.Varying)
       match left_state, right_state {
         Constant(bits: left_bits, ..), Constant(bits: right_bits, ..) =>
-          if can_evaluate_binary(operator, left_bits, right_bits) {
+          if meaning.can_evaluate(operator, left_bits, right_bits) {
             let evaluated = meaning.evaluate_binary(operator, left_bits, right_bits)
             match operator {
               OnIntegers(width, ..) => Lattice.Constant(type: scalar.Scalar.Integer(width), bits: evaluated)
               OnFloats(precision, ..) =>
-                if is_not_a_number(precision, evaluated) {
+                if meaning.is_not_a_number(precision, evaluated) {
                   Lattice.Varying
                 } else {
                   Lattice.Constant(type: precision.scalar(), bits: evaluated)
@@ -704,7 +298,7 @@ fn evaluate_operation(operation: ssa.Operation, states: List[Lattice]) -> Lattic
         }
         match converted {
           Some(result_bits) => match conversion {
-            IntegerToFloat(target, ..) | FloatToFloat(target, ..) if is_not_a_number(target, result_bits) =>
+            IntegerToFloat(target, ..) | FloatToFloat(target, ..) if meaning.is_not_a_number(target, result_bits) =>
               Lattice.Varying
             _ => Lattice.Constant(type: conversion.target(), bits: result_bits)
           }
@@ -1076,21 +670,22 @@ fn fold_constants(code: own ssa.Code) -> ssa.Code
     values[index] = own value
   }
   replace_blocks(mut blocks, own decided)
-  if !dropped.is_empty() { ssa.drop_parameters(mut blocks, is_dropped: fn(value) { dropped.contains(value) }) }
+  if !dropped.is_empty() { compaction.drop_parameters(mut blocks, is_dropped: fn(value) { dropped.contains(value) }) }
   restore_blocks(ssa.Code(own values, own blocks))
 }
 
 fn may_fold(
-  values: List[ssa.Value], blocks: List[ssa.Block], predecessors: PredecessorSummary, index: UInt64, terminator: ssa.Terminator,
+  values: List[ssa.Value], blocks: List[ssa.Block], incoming: List[List[graph.IncomingEdge]], index: UInt64, terminator: ssa.Terminator,
 ) -> Bool {
   match terminator {
-    Branch(condition, yes, no) => yes.target == no.target || is_constant(values, condition)
+    Branch(condition, yes, no) => yes.target == no.target || ssa.constant_of(values, condition) is Some(_)
     Switch(value, cases, otherwise) => {
       var constants: List[UInt64] = []
-      let tests_again = predecessors.sole_source(index) is Some(sole) && blocks.get(sole.source) is Some(source)
+      let tests_again = incoming.get(index) is Some(entering) && find_sole_source(entering) is Some(sole)
+        && blocks.get(sole) is Some(source)
         && source.terminator is Switch(value: tested, ..) && tested == value
       tests_again
-        || is_constant(values, value)
+        || ssa.constant_of(values, value) is Some(_)
         || cases.any(fn(case) { case.edge == otherwise })
         || cases.all(fn(case) { case.edge.target == otherwise.target })
         || cases.distinct_by_key(fn(case) { case.value }).length() < cases.length()
@@ -1101,23 +696,24 @@ fn may_fold(
   }
 }
 
-fn may_fold_any(values: List[ssa.Value], blocks: List[ssa.Block], predecessors: PredecessorSummary) -> Bool {
+fn may_fold_any(values: List[ssa.Value], blocks: List[ssa.Block], incoming: List[List[graph.IncomingEdge]]) -> Bool {
   for index, block in blocks.enumerate() {
-    if may_fold(values, blocks, predecessors, index, block.terminator) { return true }
+    if may_fold(values, blocks, incoming, index, block.terminator) { return true }
   }
   false
 }
 
-fn fold_terminators(code: own ssa.Code) -> ssa.Code {
-  let predecessors = summarize_predecessors(code.blocks)
-  if !may_fold_any(code.values, code.blocks, predecessors) { return own code }
-  var facts: Option[SelectionFacts] = None
+fn fold_terminators(code: own ssa.Code, recursive: Option[ssa.Callee]) -> ssa.Code {
+  let incoming = graph.collect_incoming(graph.list_successors(code.blocks))
+  if !may_fold_any(code.values, code.blocks, incoming) { return own code }
+  let has_choice = code.blocks.any(fn(block) { recurrences.find_choice(block.terminator) is Some(_) })
+  let predictions = if has_choice { Some(if_conversion.Predictions.of(code, recursive)) } else { None }
   var values = copy code.values
-  var incoming = IncomingEdges(own predecessors, targets: [])
+  var switches = SwitchTargets(own incoming, targets: [])
   var folded: List[FoldedBlock] = []
   for index, block in code.blocks.enumerate() {
-    let terminator = mut incoming.fold_terminator(
-      code, block: ssa.BlockId(index), mut values, mut facts, block.terminator,
+    let terminator = mut switches.fold_terminator(
+      code, block: ssa.BlockId(index), mut values, predictions, block.terminator,
     )
     if terminator != block.terminator { mut folded.push(FoldedBlock.Decided(index, own terminator)) }
   }
@@ -1428,12 +1024,12 @@ fn find_dispatch(values: List[ssa.Value], block: ssa.Block) -> Option[Dispatch] 
       }
       if values.get(condition.index) is Some(Computed(Compare(comparison, left, right))) {
         if block.parameters.index_of(left) is Some(position)
-          && find_constant_bits(values, right) is Some(constant_bits)
+          && ssa.constant_of(values, right) is Some(constant_bits)
         {
           return Some(Dispatch.Compared(position, comparison, constant_bits, parameter_on_left: true))
         }
         if block.parameters.index_of(right) is Some(position)
-          && find_constant_bits(values, left) is Some(constant_bits)
+          && ssa.constant_of(values, left) is Some(constant_bits)
         {
           return Some(Dispatch.Compared(position, comparison, constant_bits, parameter_on_left: false))
         }
@@ -1493,44 +1089,6 @@ fn find_choices(
   if choices.is_empty() { None } else { Some(Route.Dispatch(position, own choices, selection_depth)) }
 }
 
-fn record_back_edge(targets: mut List[Bool], target: ssa.BlockId, source_index: UInt64)
-  ensures targets.length() == old(targets.length())
-  cost time O(1)
-  cost allocations == 0
-{
-  if target.index <= source_index && target.index < targets.length() {
-    targets[target.index] = true
-  }
-}
-
-fn find_back_edge_targets(blocks: List[ssa.Block]) -> List[Bool]
-  ensures result.length() == blocks.length()
-{
-  let count = blocks.length()
-  var targets: List[Bool] = List.filled(false, count)
-  for source_index, block in blocks.enumerate()
-    invariant targets.length() == count
-  {
-    match block.terminator {
-      Jump(edge) => record_back_edge(mut targets, edge.target, source_index)
-      Branch(yes, no, ..) => {
-        record_back_edge(mut targets, yes.target, source_index)
-        record_back_edge(mut targets, no.target, source_index)
-      }
-      Switch(cases, otherwise, ..) => {
-        for case in cases
-          invariant targets.length() == count
-        {
-          record_back_edge(mut targets, case.edge.target, source_index)
-        }
-        record_back_edge(mut targets, otherwise.target, source_index)
-      }
-      Return(..) | TailCall(..) | Unreachable(_) => {}
-    }
-  }
-  targets
-}
-
 fn find_decided_dispatch(
   values: List[ssa.Value], incoming: graph_walks.Links[ssa.ValueId], block: ssa.Block,
 ) -> Option[Dispatch] {
@@ -1548,20 +1106,36 @@ fn find_decided_dispatch(
 }
 
 fn list_decided_joins(values: List[ssa.Value], blocks: List[ssa.Block], incoming: graph_walks.Links[ssa.ValueId]) -> List[ssa.BlockId] {
-  let back_edge_targets = find_back_edge_targets(blocks)
+  let nest = loop_nests.find_loop_nest(graph.list_successors(blocks))
   var decided: List[ssa.BlockId] = []
   for index, block in blocks.enumerate() {
-    if index > 0 && !back_edge_targets[index] && find_decided_dispatch(values, incoming, block) is Some(_) {
+    if index > 0 && !nest.heads_loop(ssa.BlockId(index)) && find_decided_dispatch(values, incoming, block) is Some(_) {
       mut decided.push(ssa.BlockId(index))
     }
   }
   decided
 }
 
+let greatest_exposed_parameters: UInt64 = 64
+
+fn isolate_joins(code: own ssa.Code, decided: List[ssa.BlockId]) -> Result[ssa.Code, ssa.Violation] {
+  let dominated = graph.Graph.of(graph.list_successors(code.blocks))?.dominators().link_dominated()
+  var isolated: List[List[UInt64]] = []
+  for join in decided {
+    let Some(block) = code.blocks.get(join.index) else { continue }
+    if block.parameters.is_empty() || join.index >= dominated.owner_count() { continue }
+    if dominated.list(join.index).length() <= greatest_exposed_parameters / block.parameters.length() {
+      mut isolated.push([join.index])
+    }
+  }
+  let sets = exposure.BlockSets.over(own isolated, block_count: code.blocks.length())
+  Ok((own exposure.isolate(own code, sets)?).code)
+}
+
 fn thread_joins(code: own ssa.Code, decided: List[ssa.BlockId]) -> Result[ssa.Code, ssa.Violation] {
-  let exposed = joins.expose_parameters(own code, decided)?
+  let exposed = isolate_joins(own code, decided)?
   let incoming = value_replacement.link_incoming_arguments(exposed.blocks, value_count: exposed.values.length())
-  Ok(ssa.compact(thread_jumps(own exposed, incoming)))
+  Ok(compaction.compact(thread_jumps(own exposed, incoming)))
 }
 
 fn find_threading(values: List[ssa.Value], blocks: List[ssa.Block], incoming: graph_walks.Links[ssa.ValueId]) -> List[Option[Forwarding]] {
@@ -1569,7 +1143,7 @@ fn find_threading(values: List[ssa.Value], blocks: List[ssa.Block], incoming: gr
   if block_count <= 1 {
     return []
   }
-  let back_edge_targets = find_back_edge_targets(blocks)
+  let nest = loop_nests.find_loop_nest(graph.list_successors(blocks))
   var has_jump = false
   var needs_uses = false
   var has_dispatch = false
@@ -1581,7 +1155,7 @@ fn find_threading(values: List[ssa.Value], blocks: List[ssa.Block], incoming: gr
     if block.terminator is Jump(_) {
       has_jump = true
       needs_uses = needs_uses || !block.parameters.is_empty()
-    } else if !back_edge_targets[index] && find_decided_dispatch(values, incoming, block) is Some(dispatch) {
+    } else if !nest.heads_loop(ssa.BlockId(index)) && find_decided_dispatch(values, incoming, block) is Some(dispatch) {
       if !has_dispatch {
         dispatches = List.filled(None, count: block_count)
         has_dispatch = true
@@ -1691,15 +1265,13 @@ fn thread_jumps(code: own ssa.Code, incoming: graph_walks.Links[ssa.ValueId]) ->
 
 fn find_mergeable_predecessor(
   blocks: List[ssa.Block],
-  predecessors: PredecessorSummary,
+  incoming: List[List[graph.IncomingEdge]],
   index: UInt64,
   block: ssa.Block,
-) -> Option[UInt64]
-  cost time O(1)
-{
-  let Some(source) = predecessors.unique_predecessor(index) else {
-    return None
-  }
+) -> Option[UInt64] {
+  let entering = incoming.get(index)?
+  if entering.length() != 1 { return None }
+  let source = entering[0].source.index
   let can_merge = index > 0
     && source < index
     && source < blocks.length()
@@ -1713,11 +1285,11 @@ fn find_hosts(blocks: List[ssa.Block]) -> List[Option[ssa.BlockId]] {
   if block_count <= 1 {
     return []
   }
-  let predecessors = summarize_predecessors(blocks)
+  let incoming = graph.collect_incoming(graph.list_successors(blocks))
   var has_host = false
   var hosts: List[Option[ssa.BlockId]] = []
   for index, block in blocks.enumerate() {
-    if find_mergeable_predecessor(blocks, predecessors, index, block) is Some(source) {
+    if find_mergeable_predecessor(blocks, incoming, index, block) is Some(source) {
       let host = match hosts.get(source) {
         Some(Some(existing)) => existing
         _ => ssa.BlockId(source)
@@ -1758,7 +1330,7 @@ fn replace_parameters(code: own ssa.Code) -> ssa.Code {
   let replacements = value_replacement.find_replacements(
     value_replacement.link_incoming_arguments(code.blocks, value_count: code.values.length()),
   )
-  if replacements.is_empty() { own code } else { ssa.substitute(own code, replacements) }
+  if replacements.is_empty() { own code } else { compaction.substitute(own code, replacements) }
 }
 
 fn is_settled(values: List[ssa.Value], blocks: List[ssa.Block]) -> Bool
@@ -1769,17 +1341,17 @@ fn is_settled(values: List[ssa.Value], blocks: List[ssa.Block]) -> Bool
   value_replacement.find_replacements(incoming).is_empty()
     && !may_thread(values, blocks, incoming)
     && list_decided_joins(values, blocks, incoming).is_empty()
-    && !may_fold_any(values, blocks, summarize_predecessors(blocks))
-    && ssa.is_compact(values, blocks)
+    && !may_fold_any(values, blocks, graph.collect_incoming(graph.list_successors(blocks)))
+    && compaction.is_compact(values, blocks)
     && find_constants(values, blocks) is None
 }
 
-fn simplify(code: own ssa.Code) -> Result[ssa.Code, ssa.Violation] {
+fn simplify(code: own ssa.Code, recursive: Option[ssa.Callee]) -> Result[ssa.Code, ssa.Violation] {
   let threaded = thread_constants(own code)?
   let incoming = value_replacement.link_incoming_arguments(threaded.blocks, value_count: threaded.values.length())
   let decided = list_decided_joins(threaded.values, threaded.blocks, incoming)
   let settled = if decided.is_empty() { own threaded } else { thread_constants(thread_joins(own threaded, decided)?)? }
-  Ok(ssa.compact(merge_blocks(replace_parameters(fold_terminators(own settled)))))
+  Ok(compaction.compact(merge_blocks(replace_parameters(fold_terminators(own settled, recursive)))))
 }
 
 fn thread_constants(code: own ssa.Code) -> Result[ssa.Code, ssa.Violation] {
@@ -2125,7 +1697,7 @@ fn end_with_tail_call(block: ssa.Block, matched: TailCallMatch) -> ssa.Block {
   ssa.Block(parameters: copy block.parameters, own steps, terminator: copy matched.terminator)
 }
 
-fn recognize_tail_calls(function: checker.Function) -> Option[ssa.Code] {
+fn replace_tail_calls(function: checker.Function) -> Option[ssa.Code] {
   let draft = function.draft()
   if !(draft.signature().convention() is Native) || !(draft.signature().outcome() is Returns(_)) {
     return None
@@ -2217,7 +1789,7 @@ fn match_self_tail_call_arguments(
   callee: ssa.Callee,
   arguments: List[ssa.ValueId],
   pointees: ssa.Pointees,
-  live_contents: memory_flow.BlockStates,
+  live_contents: block_states.BlockStates,
 ) -> Option[List[ssa.ValueId]] {
   if draft.header.find_defined(callee) != Some(draft.header.function.symbol) {
     return None
@@ -2275,7 +1847,7 @@ type EntryContents(region: ssa.RegionId, initial: ssa.ValueId)
 fn append_entry_contents(
   regions: List[ssa.Region],
   entry_contents: List[EntryContents],
-  live_contents: memory_flow.BlockStates,
+  live_contents: block_states.BlockStates,
   listed: List[ssa.ValueId],
   returns: Bool,
 ) -> List[ssa.ValueId] {
@@ -2293,7 +1865,7 @@ fn append_entry_contents(
 }
 
 fn find_local_discards(
-  regions: List[ssa.Region], local_regions: List[ssa.RegionId], live_contents: memory_flow.BlockStates,
+  regions: List[ssa.Region], local_regions: List[ssa.RegionId], live_contents: block_states.BlockStates,
 ) -> Option[List[ssa.ValueId]] {
   var discards: List[ssa.ValueId] = []
   for local in local_regions {
@@ -2309,12 +1881,7 @@ fn match_self_tail_call(function: checker.Function, escaped: List[Bool], block: 
   requires ssa.block_is_declared(function.draft().header, block)
 {
   let header = function.draft().header
-  let matched = match block.terminator {
-    TailCall(callee, ..) => TailCallMatch(
-      callee: copy callee, is_callable: true, dropped: Set.with_capacity(0), terminator: copy block.terminator,
-    )
-    _ => match_tail_call(function, escaped, block)?
-  }
+  let matched = match_tail_call(function, escaped, block)?
   if header.find_defined(matched.callee) == Some(header.function.symbol) { Some(own matched) } else { None }
 }
 
@@ -2324,7 +1891,7 @@ fn loop_back(
   entry_parameters: List[ssa.ValueId],
   local_regions: List[ssa.RegionId],
   block: ssa.Block,
-  live_contents: memory_flow.BlockStates,
+  live_contents: block_states.BlockStates,
 ) -> Option[ssa.Block] {
   let TailCall(callee, arguments, pointees, ..) = block.terminator else {
     return None
@@ -2367,8 +1934,7 @@ fn loopify_self_tail_calls(function: checker.Function) -> Option[ssa.Code] {
       is_local_region = false
       mut entry_contents.push(EntryContents(region, initial: parameter))
     }
-    let fresh = ssa.ValueId(values.length())
-    mut values.push(ssa.Value.Parameter(copy value_type))
+    let fresh = ssa.add_value(mut values, ssa.Value.Parameter(copy value_type))
     mut preheader_parameters.push(fresh)
     mut preheader_arguments.push(fresh)
   }
@@ -2383,13 +1949,12 @@ fn loopify_self_tail_calls(function: checker.Function) -> Option[ssa.Code] {
     if is_local_region { mut local_regions.push(ssa.RegionId(index)) }
   }
   let facts = ParameterFacts(is_used: mark_used_values(draft), regions: list_parameter_regions(draft))
-  let predecessors = ssa.map_predecessors(draft.blocks)
-  var live_contents = memory_flow.BlockStates.create(draft.regions.length())
+  var live_contents = block_states.BlockStates.create(draft.regions.length())
   for index in 0..block_count
     invariant live_contents.block_count() == index
   {
     let block = draft.blocks[index]
-    memory_walks.inherit_contents(mut live_contents, predecessors, block: ssa.BlockId(index)).ok()?
+    memory_walks.inherit_contents(mut live_contents, function.graph(), block: ssa.BlockId(index))
     for parameter in block.parameters
       invariant live_contents.block_count() == index
     {
@@ -2423,13 +1988,7 @@ fn loopify_self_tail_calls(function: checker.Function) -> Option[ssa.Code] {
       }
     }
     let terminator = match block.terminator {
-      TailCall(callee, arguments, pointees, contents, site) => ssa.Terminator.TailCall(
-        callee,
-        arguments: copy arguments,
-        pointees: copy pointees,
-        contents: append_entry_contents(draft.regions, entry_contents, live_contents, contents, returns: true),
-        site,
-      )
+      TailCall(..) => return None
       Return(values: returned, contents) => ssa.Terminator.Return(
         values: copy returned,
         contents: append_entry_contents(draft.regions, entry_contents, live_contents, contents, returns: true),
@@ -2445,23 +2004,43 @@ fn loopify_self_tail_calls(function: checker.Function) -> Option[ssa.Code] {
   if changed { Some(ssa.Code(own values, blocks: own rewritten)) } else { None }
 }
 
+fn find_recursive_callee(draft: ssa.Draft) -> Option[ssa.Callee] {
+  let itself = draft.header.function.symbol
+  for block in draft.blocks {
+    for step in block.steps {
+      if step is Call(callee, ..) && draft.header.find_defined(callee) == Some(itself) { return Some(copy callee) }
+    }
+    if block.terminator is TailCall(callee, ..) && draft.header.find_defined(callee) == Some(itself) { return Some(copy callee) }
+  }
+  None
+}
+
 internal fn simplify_control_flow(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
   let simplified = if is_settled(function.draft().values, function.draft().blocks) {
     own function
   } else {
+    let recursive = find_recursive_callee(function.draft())
     let (shell, code) = (own function).open()
-    (own shell).close(simplify(own code)?)?
+    (own shell).close(simplify(own code, recursive)?)?
   }
-  let ended = match end_slots_before_calls(simplified) {
-    Some(code) => (own simplified).rewrite(own code)?
-    None => own simplified
+  let ended = end_slots_early(own simplified)?
+  match loopify_self_tail_calls(ended) {
+    Some(code) => (own ended).rewrite(compaction.compact(block_order.restore_order(own code)))
+    None => Ok(own ended)
   }
-  let repeated = match loopify_self_tail_calls(ended) {
-    Some(code) => (own ended).rewrite(ssa.compact(block_order.restore_order(own code)))?
-    None => own ended
+}
+
+fn end_slots_early(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
+  match end_slots_before_calls(function) {
+    Some(code) => (own function).rewrite(own code)
+    None => Ok(own function)
   }
-  match recognize_tail_calls(repeated) {
-    Some(code) => (own repeated).rewrite(ssa.compact(own code))
-    None => Ok(own repeated)
+}
+
+internal fn recognize_tail_calls(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
+  let ended = end_slots_early(own function)?
+  match replace_tail_calls(ended) {
+    Some(code) => (own ended).rewrite(compaction.compact(own code))
+    None => Ok(own ended)
   }
 }
