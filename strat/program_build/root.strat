@@ -1,0 +1,159 @@
+use backend.build
+use backend.c_objects.contents
+use backend.c_objects.elf
+use backend.c_objects.mach_o
+use backend.c_objects.resolution
+use backend.generation
+use backend.generation.higher_order
+use backend.object
+use backend.program
+use backend.sites
+use backend.symbol
+use diagnostics.locations
+use foreign.c_compiler
+use foreign.shared_libraries
+use foreign.units
+use program_build.preparation
+use program_build.refusals
+use program_build.test_results
+use program_build.tests
+use standard.files
+use support.format
+use support.profile
+
+public type Output(path: files.Path, entries: program.Entries, build_profile: profile.Profile)
+
+fn describe_object_error(error: contents.ObjectError) -> String {
+  match error {
+    Truncated => "it is truncated"
+    UnknownFormat => "its format is unknown"
+    UnsupportedMachine(machine) => "it is compiled for machine ${machine}"
+    UnsupportedSection(name) => "it has a section `${name}`, which a program cannot contain"
+    UnsupportedRelocation(kind, section) => "section `${section}` has a relocation of kind ${kind}"
+    UnsupportedSymbol(name) => "`${name}` shares its section with another symbol"
+  }
+}
+
+fn describe_build_error(error: build.BuildError) -> String {
+  match error {
+    FailedLink(Undefined(..)) => "compiler bug: the program refers to code that was not generated"
+    FailedLink(_) | FailedRender(_) => "the program is too large"
+    FailedWrite(FailedAccess(error)) => "cannot write the program: ${format.system_error(error)}"
+  }
+}
+
+fn read_objects(
+  target: build.Target, units: List[units.ForeignUnit],
+) -> Result[List[contents.CObject], String]
+  uses FileRead
+{
+  var objects: List[contents.CObject] = []
+  for unit in units {
+    for path in unit.objects {
+      let shown = format.path(path)
+      let bytes = FileRead.read(path).map_error(fn(error) { "cannot read ${shown}: ${format.system_error(error)}" })?
+      let parsed = if target is MacosArm64 { mach_o.read(bytes) } else { elf.read(bytes) }
+      mut objects.push((own parsed).map_error(fn(error) { "cannot link ${shown}: ${describe_object_error(error)}" })?)
+    }
+  }
+  Ok(own objects)
+}
+
+fn link_foreign(
+  target: build.Target,
+  compiler: c_compiler.Compiler,
+  units: List[units.ForeignUnit],
+  runtime: build.Runtime,
+) -> Result[List[object.Fragment], String]
+  uses FileRead, Processes
+{
+  let objects = read_objects(target, units)?
+  if objects.is_empty() { return Ok([]) }
+  var names: List[String] = units.flat_map(fn(unit) { copy unit.libraries })
+  mut names.sort_unique()
+  let libraries = shared_libraries.find(compiler, names)?
+  let machine = if target is LinuxX8664(_) { resolution.Machine.X8664 } else { resolution.Machine.Arm64 }
+  var defined: Set[symbol.Symbol] = []
+  for routine in runtime.routines { mut defined.insert(routine.symbol) }
+  var fragments = match resolution.resolve(objects, defined, libraries, machine) {
+    Ok(linkage) => own linkage
+    Err(missing) => return Err("foreign code calls undefined functions: ${format.join(missing, separator: ", ")}")
+  }
+  for compiled in own objects { mut fragments.append(own compiled.fragments) }
+  Ok(own fragments)
+}
+
+fn render_sites(
+  sources: locations.SourceMap, origins: Map[symbol.Symbol, program.Origin],
+) -> List[object.Fragment]
+  uses Panic
+{
+  var texts = sites.Texts.empty()
+  var fragments: List[object.Fragment] = []
+  for function, origin in origins {
+    let file = sources.read_file_of(origin.definition)
+    let shown = sources.show_file(file.file_path)
+    let positions = origin.nodes.map(fn(node) {
+      let place = file.file_source.compute_line_column(sources.locate(origin.definition, node).start)
+      sites.Position(file: copy shown, line: place.line, column: place.column)
+    })
+    mut fragments.append(mut texts.render_sites(function, positions))
+  }
+  if texts.render_coordinates() is Some(fragment) { mut fragments.push(own fragment) }
+  own fragments
+}
+
+fn collect_program(
+  lowered: own program.LoweredProgram, runtime: own build.Runtime, goal: build.Goal, linked: own List[object.Fragment],
+) -> generation.Program {
+  let (bodies, names, fragments: static_data, ..) = own lowered
+  var code: Map[symbol.Symbol, higher_order.NamedBody] = Map.with_capacity(bodies.length())
+  for function, body in own bodies {
+    let name = (copy names.get(function)).unwrap_or("")
+    mut code.insert(function, higher_order.NamedBody(own name, own body))
+  }
+  var assembled: Map[symbol.Symbol, generation.NamedDraft] = [:]
+  for routine in own runtime.routines {
+    let (symbol: function, name, lowered: written) = own routine
+    match own written {
+      Written(body) => mut code.insert(function, higher_order.NamedBody(own name, own body))
+      Assembled(draft) => mut assembled.insert(function, generation.NamedDraft(own name, own draft))
+    }
+  }
+  var fragments = own linked
+  mut fragments.append(own runtime.fragments)
+  for _, fragment in own static_data { mut fragments.push(own fragment) }
+  generation.Program(bodies: own code, own assembled, own fragments, roots: [goal.entry()])
+}
+
+public fn build_executable(
+  prepared: preparation.Prepared,
+  compiler: c_compiler.Compiler,
+  output: Output,
+) -> Result[Unit, String]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let target = build.Target.from_system(compiler.system, compiler.x86_64_level).ok_or("this system has no native backend")?
+  let goal = if output.entries is Tests(..) { build.Goal.TestRunner } else { build.Goal.Program }
+  let lowered = match program.lower(
+    prepared.definitions, prepared.bodies, prepared.instances, Some(copy output.entries), fn(constant) {
+      match prepared.evaluations.find_constant(constant) {
+        Some(Evaluated(value)) => Some(value)
+        _ => None
+      }
+    },
+  ) {
+    Ok(program) => own program
+    Err(_) => return Err("compiler bug: the program cannot be lowered")
+  }
+  let runtime = build.lower_runtime(target, goal)
+  let linked = link_foreign(target, compiler, prepared.foreign_units, runtime)?
+  let site_tables = render_sites(prepared.files, lowered.origins)
+  let code = collect_program(own lowered, own runtime, goal, own linked)
+  var fragments = copy code.fragments
+  let workers = Environment.platform().processor_count
+  let is_release = output.build_profile is Release
+  mut fragments.append(generation.generate(target, is_release, own code, workers))
+  mut fragments.append(own site_tables)
+  build.link_executable(output.path, target, goal, own fragments).map_error(fn(error) { describe_build_error(error) })
+}

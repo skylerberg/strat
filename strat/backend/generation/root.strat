@@ -1,0 +1,316 @@
+use backend.build
+use backend.emission
+use backend.generation.higher_order
+use backend.generation.inlining
+use backend.generation.schedule
+use backend.object
+use backend.optimization
+use backend.ssa
+use backend.symbol
+use standard.graph
+
+public type NamedDraft(name: String, draft: ssa.Draft)
+
+public type Program(
+  bodies: Map[symbol.Symbol, higher_order.NamedBody],
+  assembled: Map[symbol.Symbol, NamedDraft],
+  fragments: List[object.Fragment],
+  roots: List[symbol.Symbol],
+)
+
+type Code = Written(body: emission.Body) | Assembled(draft: ssa.Draft)
+
+type Node(function: symbol.Symbol, name: String, code: Code, is_single_caller: Bool)
+
+type Optimized(function: symbol.Symbol, name: String, optimized: ssa.Function)
+
+type Candidates(entries: Map[symbol.Symbol, inlining.Candidate])
+
+type Clobbers(entries: Map[symbol.Symbol, UInt64])
+
+fn list_draft_references(draft: ssa.Draft) -> List[symbol.Symbol] {
+  var references: List[symbol.Symbol] = []
+  for index in 0..draft.header.referents.length() {
+    if draft.header.referents.at(index) is Defined(target) { mut references.push(target) }
+  }
+  mut references.append(list_draft_callees(draft))
+  references
+}
+
+fn list_draft_callees(draft: ssa.Draft) -> List[symbol.Symbol] {
+  var callees: Set[symbol.Symbol] = []
+  for block in draft.blocks {
+    for step in block.steps {
+      if step is Call(callee, ..) && draft.header.find_defined(callee) is Some(target) { mut callees.insert(target) }
+    }
+    if block.terminator is TailCall(callee, ..) && draft.header.find_defined(callee) is Some(target) {
+      mut callees.insert(target)
+    }
+  }
+  var listed: List[symbol.Symbol] = []
+  for callee in callees { mut listed.push(callee) }
+  own listed
+}
+
+fn list_fragment_references(fragments: List[object.Fragment]) -> Map[symbol.Symbol, List[symbol.Symbol]] {
+  var references: Map[symbol.Symbol, List[symbol.Symbol]] = Map.with_capacity(fragments.length())
+  for fragment in fragments {
+    mut references.insert(fragment.symbol, fragment.references.filter_map(fn(reference) {
+      if reference.target is Defined(target) { Some(target) } else { None }
+    }))
+  }
+  own references
+}
+
+fn find_reached(
+  roots: List[symbol.Symbol], references: Map[symbol.Symbol, List[symbol.Symbol]],
+) -> Set[symbol.Symbol]
+  uses RunForever
+{
+  var reached: Set[symbol.Symbol] = []
+  var pending = copy roots
+  while mut pending.try_pop() is Some(current) {
+    if mut reached.insert_new(current) && references.get(current) is Some(targets) { mut pending.append_items(targets) }
+  }
+  own reached
+}
+
+fn find_single_callers(
+  program: Program, callees: Map[symbol.Symbol, List[symbol.Symbol]],
+) -> Set[symbol.Symbol] {
+  var counts: Map[symbol.Symbol, UInt64] = [:]
+  for _, called in callees { for callee in called { mut counts.get_or_insert(callee, default: 0) += 1 } }
+  var addressed = Set.from_elements(copy program.roots)
+  for _, named in program.bodies { for target in named.body.references() { mut addressed.insert(target) } }
+  for fragment in program.fragments {
+    for reference in fragment.references { if reference.target is Defined(target) { mut addressed.insert(target) } }
+  }
+  var single: Set[symbol.Symbol] = []
+  for callee, count in counts { if count == 1 && !addressed.contains(callee) { mut single.insert(callee) } }
+  own single
+}
+
+type Components(members: List[List[symbol.Symbol]], dependencies: List[List[UInt64]])
+
+fn group_components(
+  functions: List[symbol.Symbol], callees: Map[symbol.Symbol, List[symbol.Symbol]],
+) -> Components {
+  var calls: graph.Graph[symbol.Symbol] = graph.Graph.new()
+  let included = Set.from_elements(copy functions)
+  for function in functions {
+    mut calls.add_node(function)
+    if callees.get(function) is Some(called) {
+      for callee in called { if included.contains(callee) { mut calls.add_edge(from: function, to: callee) } }
+    }
+  }
+  let members = calls.strongly_connected_components(functions)
+  var component_of: Map[symbol.Symbol, UInt64] = Map.with_capacity(functions.length())
+  for index, component in members.enumerate() { for member in component { mut component_of.insert(member, index) } }
+  var dependencies: List[List[UInt64]] = List.with_capacity(members.length())
+  for index, component in members.enumerate() {
+    var needed: List[UInt64] = []
+    for member in component {
+      if callees.get(member) is Some(called) {
+        for callee in called {
+          if component_of.get(callee) is Some(other) && other != index { mut needed.push(other) }
+        }
+      }
+    }
+    mut needed.sort_unique()
+    mut dependencies.push(own needed)
+  }
+  Components(own members, own dependencies)
+}
+
+fn optimize_assembled(name: String, draft: own ssa.Draft, is_release: Bool) -> ssa.Function
+  uses Panic
+{
+  match ssa.check(own draft) {
+    Ok(function) => optimization.optimize(own function, optimization.list_passes(is_release))
+    Err(violation) => Panic.crash("the code of ${name} is invalid: ${violation.print()}")
+  }
+}
+
+fn optimize_component(
+  members: own List[Node], summaries: List[Candidates],
+) -> schedule.Finished[List[Optimized], Candidates]
+  uses Panic
+{
+  var candidates: Map[symbol.Symbol, inlining.Candidate] = [:]
+  for summary in summaries {
+    for function, candidate in summary.entries { mut candidates.insert(function, copy candidate) }
+  }
+  var produced: Map[symbol.Symbol, inlining.Candidate] = [:]
+  var outputs: List[Optimized] = List.with_capacity(members.length())
+  for member in own members {
+    let (function, name, code, is_single_caller) = own member
+    let optimized = match own code {
+      Assembled(draft) => optimize_assembled(name, own draft, is_release: true)
+      Written(body) => {
+        let inlined = inlining.inline_calls(own body, candidates)
+        let unoptimized = copy inlined
+        let optimized = build.optimize_body(name, own inlined, is_release: true)
+        if inlining.make_candidate(function, optimized.draft(), own unoptimized, is_single_caller) is Some(candidate) {
+          mut candidates.insert(function, copy candidate)
+          mut produced.insert(function, own candidate)
+        }
+        own optimized
+      }
+    }
+    mut outputs.push(Optimized(function, own name, own optimized))
+  }
+  schedule.Finished(output: own outputs, summary: Candidates(own produced))
+}
+
+fn generate_component(
+  target: build.Target, members: own List[Optimized], summaries: List[Clobbers],
+) -> schedule.Finished[List[object.Fragment], Clobbers]
+  uses Panic
+{
+  var known: Map[symbol.Symbol, UInt64] = [:]
+  for summary in summaries { for function, clobbers in summary.entries { mut known.insert(function, clobbers) } }
+  var produced: Map[symbol.Symbol, UInt64] = [:]
+  var fragments: List[object.Fragment] = List.with_capacity(members.length())
+  for member in own members {
+    let (function, name, optimized) = own member
+    let generated = target.generate_optimized_with_clobbers(name, own optimized, known)
+    mut known.insert(function, generated.clobbers)
+    mut produced.insert(function, generated.clobbers)
+    mut fragments.push(own generated.fragment)
+  }
+  schedule.Finished(output: own fragments, summary: Clobbers(own produced))
+}
+
+fn list_nodes(program: own Program, reached: Set[symbol.Symbol], single: Set[symbol.Symbol]) -> Map[symbol.Symbol, Node] {
+  var nodes: Map[symbol.Symbol, Node] = [:]
+  let (bodies, assembled, ..) = own program
+  for function, named in own bodies {
+    if reached.contains(function) {
+      let is_single_caller = single.contains(function)
+      mut nodes.insert(function, Node(function, name: own named.name, code: Code.Written(own named.body), is_single_caller))
+    }
+  }
+  for function, named in own assembled {
+    if reached.contains(function) {
+      let code = Code.Assembled(own named.draft)
+      mut nodes.insert(function, Node(function, name: own named.name, own code, is_single_caller: false))
+    }
+  }
+  own nodes
+}
+
+fn take_members[Member: Storable](
+  components: List[List[symbol.Symbol]], members: own Map[symbol.Symbol, Member],
+) -> List[List[Member]]
+  uses Panic
+{
+  var remaining = own members
+  var grouped: List[List[Member]] = List.with_capacity(components.length())
+  for component in components {
+    var group: List[Member] = List.with_capacity(component.length())
+    for function in component { mut group.push(mut remaining.take(function).expect("a component lists a function twice")) }
+    mut grouped.push(own group)
+  }
+  own grouped
+}
+
+fn list_references(program: Program) -> Map[symbol.Symbol, List[symbol.Symbol]] {
+  var references = list_fragment_references(program.fragments)
+  for function, named in program.bodies {
+    var targets = named.body.references()
+    mut targets.append(named.body.callees())
+    mut references.insert(function, own targets)
+  }
+  for function, named in program.assembled { mut references.insert(function, list_draft_references(named.draft)) }
+  own references
+}
+
+fn collect_fragments(groups: own List[List[object.Fragment]]) -> List[object.Fragment] {
+  var fragments: List[object.Fragment] = []
+  for group in own groups { mut fragments.append(own group) }
+  own fragments
+}
+
+fn generate_development(target: build.Target, program: own Program, worker_count: UInt64) -> List[object.Fragment]
+  uses Panic, RunForever, Tasks
+{
+  let reached = find_reached(program.roots, list_references(program))
+  let nodes = list_nodes(own program, reached, single: [])
+  var functions: List[symbol.Symbol] = []
+  for function in nodes.keys() { mut functions.push(function) }
+  let groups = take_members(functions.map(fn(function) { [function] }), own nodes)
+  let independent: List[List[UInt64]] = groups.map(fn(_) { [] })
+  let generated = schedule.run_graph(own groups, independent, worker_count, work: fn(members, _: List[Clobbers]) {
+    var fragments: List[object.Fragment] = List.with_capacity(members.length())
+    for member in own members {
+      let (name, code, ..) = own member
+      let optimized = match own code {
+        Assembled(draft) => optimize_assembled(name, own draft, is_release: false)
+        Written(body) => build.optimize_body(name, own body, is_release: false)
+      }
+      mut fragments.push(target.generate_optimized(name, own optimized))
+    }
+    schedule.Finished(output: own fragments, summary: Clobbers([:]))
+  })
+  collect_fragments(own generated)
+}
+
+fn generate_release(target: build.Target, program: own Program, worker_count: UInt64) -> List[object.Fragment]
+  uses Panic, RunForever, Tasks
+{
+  var specialized = own program
+  higher_order.specialize_calls(mut specialized.bodies)
+  let roots = copy specialized.roots
+  var references = list_fragment_references(specialized.fragments)
+  let reached = find_reached(roots, list_references(specialized))
+  var callees: Map[symbol.Symbol, List[symbol.Symbol]] = [:]
+  var functions: List[symbol.Symbol] = []
+  for function, named in specialized.bodies {
+    if reached.contains(function) {
+      mut callees.insert(function, named.body.callees())
+      mut functions.push(function)
+    }
+  }
+  for function, named in specialized.assembled {
+    if reached.contains(function) {
+      mut callees.insert(function, list_draft_callees(named.draft))
+      mut functions.push(function)
+    }
+  }
+  let single = find_single_callers(specialized, callees)
+  let (members: components, dependencies) = group_components(functions, callees)
+  let nodes = take_members(components, list_nodes(own specialized, reached, single))
+  let optimized = schedule.run_graph(own nodes, dependencies, worker_count, optimize_component)
+  var survivors: Map[symbol.Symbol, Optimized] = [:]
+  callees = [:]
+  for component in own optimized {
+    for member in own component {
+      let draft = member.optimized.draft()
+      mut references.insert(member.function, list_draft_references(draft))
+      mut callees.insert(member.function, list_draft_callees(draft))
+      mut survivors.insert(member.function, own member)
+    }
+  }
+  let live = find_reached(roots, references)
+  mut survivors.retain(fn(function, _) { live.contains(function) })
+  functions = []
+  for function in survivors.keys() { mut functions.push(function) }
+  let generation = group_components(functions, callees)
+  let groups = take_members(generation.members, own survivors)
+  let generated = schedule.run_graph(own groups, generation.dependencies, worker_count, work: fn(listed, summaries: List[Clobbers]) {
+    generate_component(target, own listed, summaries)
+  })
+  collect_fragments(own generated)
+}
+
+public fn generate(
+  target: build.Target, is_release: Bool, program: own Program, worker_count: UInt64,
+) -> List[object.Fragment]
+  uses Panic, RunForever, Tasks
+{
+  if is_release {
+    generate_release(target, own program, worker_count)
+  } else {
+    generate_development(target, own program, worker_count)
+  }
+}
