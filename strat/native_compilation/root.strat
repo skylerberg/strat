@@ -201,7 +201,8 @@ let inline_caller_growth_limit: UInt64 = 768
 let inline_loop_growth_limit: UInt64 = 1024
 let inline_single_caller_growth_limit: UInt64 = 2048
 let inline_intra_scc_rounds: UInt64 = 2
-let parallel_chunk_size: UInt64 = 16
+let parallel_chunk_size: UInt64 = 32
+let parallel_channel_depth_per_worker: UInt64 = 8
 
 type IndexRange(start: UInt64, end: UInt64)
 
@@ -285,9 +286,8 @@ fn parallel_map[Input: Storable, Output: Storable](
   let workers = ordering.min(worker_count, total)
   let chunk_size = choose_chunk_size(total, workers)
   let next_index: tasks.Cell[UInt64] = tasks.Cell.new(0)
-  let channel_depth_per_worker: UInt64 = 2
   let completed = tasks.Channel[OutputChunk[Output]].new(
-    capacity: ordering.min(workers, 1024) * channel_depth_per_worker,
+    capacity: ordering.min(workers, 1024) * parallel_channel_depth_per_worker,
   )
   var worker_slots: List[UInt64] = List.with_capacity(workers)
   for worker in 0..workers {
@@ -362,9 +362,8 @@ fn parallel_consume_map[Input: Storable, Output: Storable](
   let workers = ordering.min(worker_count, total)
   let chunk_size = choose_chunk_size(total, workers)
   let pending: tasks.Cell[List[InputChunk[Input]]] = tasks.Cell.new(split_chunks(own items, chunk_size))
-  let channel_depth_per_worker: UInt64 = 2
   let completed = tasks.Channel[OutputChunk[Output]].new(
-    capacity: ordering.min(workers, 1024) * channel_depth_per_worker,
+    capacity: ordering.min(workers, 1024) * parallel_channel_depth_per_worker,
   )
   var worker_slots: List[UInt64] = List.with_capacity(workers)
   for worker in 0..workers {
@@ -826,10 +825,12 @@ fn lower_entry_for_release(
   }
 }
 
+type ReleaseLevel(codes: List[UInt64], has_multi_node_scc: Bool)
+
 fn group_release_levels(
   code_meta: List[CodeMeta],
   live_before_opt: Set[symbol.Symbol],
-) -> List[List[UInt64]] {
+) -> List[ReleaseLevel] {
   let total = code_meta.length()
   let live_estimate = ordering.min(live_before_opt.length(), total)
   var symbol_to_index: Map[symbol.Symbol, UInt64] = Map.with_capacity(live_estimate)
@@ -873,7 +874,7 @@ fn group_release_levels(
     }
   }
   var component_level: List[UInt64] = List.filled(0, count: components.length())
-  var levels: List[List[UInt64]] = []
+  var levels: List[ReleaseLevel] = []
   for component_index in 0..components.length()
     invariant component_level.length() == components.length()
     invariant forall i in 0..component_index => component_level[i] <= i
@@ -902,10 +903,13 @@ fn group_release_levels(
     while levels.length() <= level
       decreases level - levels.length()
     {
-      mut levels.push([])
+      mut levels.push(ReleaseLevel(codes: [], has_multi_node_scc: false))
+    }
+    if components[component_index].length() > 1 {
+      levels[level].has_multi_node_scc = true
     }
     for member in components[component_index] {
-      mut levels[level].push(member)
+      mut levels[level].codes.push(member)
     }
   }
   own levels
@@ -1138,7 +1142,7 @@ fn list_intra_level_callers(
 fn optimize_release_codes(
   code_meta: mut List[CodeMeta],
   body_slots: mut List[Option[emission.Body]],
-  levels: List[List[UInt64]],
+  levels: List[ReleaseLevel],
   live_before_opt: Set[symbol.Symbol],
   address_taken: Set[symbol.Symbol],
   initial_offers: own Map[symbol.Symbol, OfferedCallee],
@@ -1150,7 +1154,7 @@ fn optimize_release_codes(
   let single_caller_symbols = find_single_caller_symbols(code_meta, live_before_opt, address_taken)
   var remaining_direct_callers: Map[symbol.Symbol, UInt64] = Map.with_capacity(total)
   for level in levels {
-    for code_index in level {
+    for code_index in level.codes {
       if code_meta.get(code_index) is Some(meta) {
         for callee in meta.callees {
           increment_count(mut remaining_direct_callers, callee)
@@ -1166,13 +1170,13 @@ fn optimize_release_codes(
   var optimized_slots: List[Option[ssa.Function]] = List.filled(None, count: total)
   var added_costs: List[UInt64] = List.filled(0, count: total)
   for level_index in 0..levels.length() {
-    let live_level = levels[level_index]
+    let level = levels[level_index]
+    let live_level = level.codes
     if live_level.is_empty() {
       continue
     }
     let has_next_level = level_index + 1 < levels.length()
-    let has_intra_level_peers = live_level.length() > 1
-    let may_offer = has_next_level || has_intra_level_peers
+    let has_intra_level_peers = level.has_multi_node_scc
     let level_results = if !has_intra_level_peers {
       var pending: List[PendingLevelBody] = List.with_capacity(live_level.length())
       for code_index in live_level {
@@ -1198,6 +1202,7 @@ fn optimize_release_codes(
       }
       parallel_consume_map(own pending, worker_count, work: fn(item) {
         let is_single_caller = single_caller_symbols.contains(item.function_symbol)
+        let may_offer = has_next_level && remaining_direct_callers.contains_key(item.function_symbol)
         let inlined = inline_body(own item.body, offers, offer_bodies, initial_added_cost: 0)
         optimize_inlined_code(
           item.index,
@@ -1223,6 +1228,7 @@ fn optimize_release_codes(
         }
         let meta = code_meta[code_index]
         let is_single_caller = single_caller_symbols.contains(meta.function_symbol)
+        let may_offer = remaining_direct_callers.contains_key(meta.function_symbol)
         let inlined = inline_body(copy body, offers, offer_bodies, initial_added_cost: 0)
         optimize_inlined_code(
           code_index,
@@ -1304,7 +1310,7 @@ fn optimize_release_codes(
                   own re_inlined.body,
                   re_inlined.added_cost,
                   is_single_caller,
-                  may_offer: keep_offers,
+                  may_offer: keep_offers && remaining_direct_callers.contains_key(meta.function_symbol),
                 ),
               )
             }
@@ -1663,7 +1669,7 @@ fn compile_release_batch(
   {
     for level in levels {
       var live_work: List[PendingCodegen] = []
-      for code_index in level {
+      for code_index in level.codes {
         if code_index < optimized_codes.length() {
           if mut optimized_codes[code_index].take() is Some(code) {
             mut live_work.push(
