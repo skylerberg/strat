@@ -1,0 +1,248 @@
+use backend.registers
+use backend.registers.groups
+use backend.registers.layout
+use standard.numbers.integers
+use standard.ordering
+
+public type Need(calls: Bool, accesses_stack: Bool, exposes_stack: Bool, leaves: Bool)
+
+public type Crossing =
+  | Enter(is_restored: Bool)
+  | Leave
+
+public type Extent(is_framed: List[Bool], at_start: List[Option[Crossing]], at_end: List[Option[Crossing]])
+
+type Graph(successors: groups.Groups[UInt64], predecessors: groups.Groups[UInt64])
+
+fn mask_of_place(location: registers.Location, stack: UInt64) -> UInt64 {
+  if location is InSpillSlot(_) { stack } else { registers.mask_of_location(location) }
+}
+
+fn list_accessed(
+  problem: registers.Problem,
+  proposal: registers.Proposal,
+  needs: List[Need],
+  saved: UInt64,
+  stack: UInt64,
+) -> Option[List[UInt64]] {
+  var accessed: List[UInt64] = needs.map(fn(need) { if need.accesses_stack || need.exposes_stack { stack } else { 0 } })
+  for index, block in problem.blocks.enumerate() {
+    let mask = mut accessed.get_mut(index)?
+    for step in block.steps {
+      mask = mask | step.clobbers
+      for fixed in step.fixed {
+        mask = mask | registers.mask_of(fixed.register)
+      }
+    }
+  }
+  for index, steps in proposal.operands.enumerate() {
+    let mask = mut accessed.get_mut(index)?
+    for step in steps {
+      for register in step.registers {
+        mask = mask | registers.mask_of(register)
+      }
+      for location in step.places {
+        mask = mask | mask_of_place(location, stack)
+      }
+    }
+  }
+  for insertion in proposal.transfers {
+    let mask = mut accessed.get_mut(insertion.point.block)?
+    for transfer in insertion.transfers {
+      mask = mask | match transfer {
+        Copy(move) => mask_of_place(move.source, stack) | mask_of_place(move.target, stack)
+        Rematerialize(target, ..) => registers.mask_of(target)
+      }
+    }
+  }
+  for mask in mut accessed {
+    mask = mask & (saved | stack)
+  }
+  Some(own accessed)
+}
+
+fn spread(neighbors: groups.Groups[UInt64], seeds: List[UInt64]) -> Option[List[UInt64]] {
+  var arriving: List[UInt64] = List.filled(0, count: seeds.length())
+  var pending: List[UInt64] = []
+  for index, seed in seeds.enumerate() {
+    if seed != 0 {
+      mut pending.push(index)
+    }
+  }
+  for _ in 0..integers.checked_multiply(seeds.length(), 65)? {
+    let Some(block) = mut pending.try_pop() else {
+      break
+    }
+    let mask = seeds.get(block)? | arriving.get(block)?
+    for neighbor in neighbors.at(block) {
+      let current = mut arriving.get_mut(neighbor)?
+      if (mask & ~current) != 0 {
+        current = current | mask
+        mut pending.push(neighbor)
+      }
+    }
+  }
+  if pending.is_empty() { Some(own arriving) } else { None }
+}
+
+fn list_required(graph: Graph, needs: List[Need], accessed: List[UInt64]) -> Option[List[Bool]] {
+  let before = spread(graph.successors, accessed)?
+  let after = spread(graph.predecessors, accessed)?
+  let exposed = spread(graph.successors, needs.map(fn(need) { if need.exposes_stack { 1 } else { 0 } }))?
+  var required: List[Bool] = List.with_capacity(needs.length())
+  for index, need in needs.enumerate() {
+    let is_between = (before.get(index)? & after.get(index)?) != 0
+    mut required.push(need.calls || accessed.get(index)? != 0 || is_between || exposed.get(index)? != 0)
+  }
+  Some(own required)
+}
+
+fn fill_loops(is_framed: mut List[Bool], graph: Graph, frequencies: List[Float64]) -> Option[Unit] {
+  let entry = frequencies.first()?
+  var pending: List[UInt64] = []
+  for index, frequency in frequencies.enumerate() {
+    if frequency > entry && is_framed.get(index) == Some(true) {
+      mut pending.push(index)
+    }
+  }
+  for _ in 0..frequencies.length() {
+    let Some(block) = mut pending.try_pop() else {
+      break
+    }
+    for neighbors in [graph.successors.at(block), graph.predecessors.at(block)] {
+      for neighbor in neighbors {
+        let is_member = mut is_framed.get_mut(neighbor)?
+        if !is_member && frequencies.get(neighbor)? > entry {
+          is_member = true
+          mut pending.push(neighbor)
+        }
+      }
+    }
+  }
+  Some(Unit)
+}
+
+type Edges(graph: Graph, frequencies: List[Float64], needs: List[Need])
+
+fn Edges.cost_between(self, first: UInt64, second: UInt64) -> Option[Float64] {
+  Some(layout.cost_at(ordering.min(copy self.frequencies.get(first)?, copy self.frequencies.get(second)?)))
+}
+
+fn Edges.cost_outside(self, block: UInt64) -> Option[Float64] {
+  let cost = layout.cost_at(copy self.frequencies.get(block)?)
+  let entering = if block == 0 { cost } else { 0.0 }
+  let leaving = if self.needs.get(block)?.leaves { cost } else { 0.0 }
+  Some(entering + leaving)
+}
+
+fn Edges.grow(self, is_framed: mut List[Bool]) -> Option[Unit] {
+  var balances: List[Float64] = List.with_capacity(is_framed.length())
+  var pending: List[UInt64] = []
+  for block, is_member in is_framed.enumerate() {
+    var balance = self.cost_outside(block)?
+    for neighbors in [self.graph.successors.at(block), self.graph.predecessors.at(block)] {
+      for neighbor in neighbors {
+        balance += self.cost_between(block, neighbor)?
+      }
+    }
+    mut balances.push(balance)
+    if is_member {
+      mut pending.push(block)
+    }
+  }
+  for _ in 0..is_framed.length() {
+    let Some(block) = mut pending.try_pop() else {
+      break
+    }
+    for neighbors in [self.graph.successors.at(block), self.graph.predecessors.at(block)] {
+      for neighbor in neighbors {
+        let balance = mut balances.get_mut(neighbor)?
+        balance -= 2.0 * self.cost_between(block, neighbor)?
+        let is_member = mut is_framed.get_mut(neighbor)?
+        if !is_member && balance <= 0.0 {
+          is_member = true
+          mut pending.push(neighbor)
+        }
+      }
+    }
+  }
+  Some(Unit)
+}
+
+fn Edges.is_cheaper_everywhere(self, is_framed: List[Bool]) -> Option[Bool] {
+  var partial: Float64 = 0.0
+  var everywhere: Float64 = 0.0
+  for block, is_member in is_framed.enumerate() {
+    let outside = self.cost_outside(block)?
+    everywhere += outside
+    if is_member {
+      partial += outside
+    }
+    for successor in self.graph.successors.at(block) {
+      if is_framed.get(successor)? != is_member {
+        partial += self.cost_between(block, successor)?
+      }
+    }
+  }
+  Some(everywhere < partial)
+}
+
+fn cross_edges(graph: Graph, needs: List[Need], is_framed: own List[Bool]) -> Option[Extent] {
+  let count = is_framed.length()
+  var leaving: List[UInt64] = List.with_capacity(count)
+  for block, is_member in is_framed.enumerate() {
+    let crosses = graph.successors.at(block).any(fn(successor) { is_framed.get(successor) == Some(false) })
+    mut leaving.push(if is_member && (crosses || needs.get(block)?.leaves) { 1 } else { 0 })
+  }
+  let restored = spread(graph.predecessors, leaving)?
+  var at_start: List[Option[Crossing]] = List.filled(None, count)
+  var at_end: List[Option[Crossing]] = List.filled(None, count)
+  let enter = fn(block: UInt64) {
+    let is_restored = leaving.get(block) == Some(1) || restored.get(block) == Some(1)
+    Crossing.Enter(is_restored)
+  }
+  if is_framed.first() == Some(true) {
+    let start = mut at_start.get_mut(0)?
+    start = Some(enter(0))
+  }
+  for block, is_member in is_framed.enumerate() {
+    for successor in graph.successors.at(block) {
+      if is_framed.get(successor)? == is_member {
+        continue
+      }
+      let crossing = if is_member { Crossing.Leave } else { enter(successor) }
+      let boundary = if graph.predecessors.at(successor).length() == 1 {
+        mut at_start.get_mut(successor)?
+      } else {
+        mut at_end.get_mut(block)?
+      }
+      boundary = Some(crossing)
+    }
+  }
+  Some(Extent(own is_framed, own at_start, own at_end))
+}
+
+public fn find_extent(
+  problem: registers.Problem,
+  proposal: registers.Proposal,
+  needs: List[Need],
+  saved: UInt64,
+  stack_pointer: registers.PhysicalRegister,
+) -> Option[Extent] {
+  let predecessors = layout.find_predecessors(problem.blocks)?
+  let successors = layout.find_successors(problem.blocks)
+  let graph = Graph(own successors, own predecessors)
+  let accessed = list_accessed(problem, proposal, needs, saved, stack: registers.mask_of(stack_pointer))?
+  var is_framed = list_required(graph, needs, accessed)?
+  if is_framed.any(fn(is_member) { is_member }) {
+    let frequencies = problem.blocks.map(fn(block) { block.frequency })
+    fill_loops(mut is_framed, graph, frequencies)?
+    let edges = Edges(own graph, own frequencies, needs: copy needs)
+    edges.grow(mut is_framed)?
+    if edges.is_cheaper_everywhere(is_framed)? {
+      is_framed = List.filled(true, count: needs.length())
+    }
+    return cross_edges(edges.graph, needs, own is_framed)
+  }
+  cross_edges(graph, needs, own is_framed)
+}
