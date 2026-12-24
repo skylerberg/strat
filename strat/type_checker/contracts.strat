@@ -1,0 +1,428 @@
+use core
+use core.identity
+use core.types
+use core.walk
+use support.language
+use support.source
+use syntax
+use type_checker
+use type_checker.inference_diagnostics as inference
+use type_checker.interface_diagnostics as interface
+use type_checker.requirements
+use type_checker.resolve
+
+internal fn measure(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  value: syntax.Node[syntax.Expression],
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let term = type_checker.infer_expression(callees, mut cache, scope, value, Some(types.Type.Integer), mut body)?
+  type_checker.check_type(term.origin, term.type, types.Type.Integer)?
+  Ok(own term)
+}
+
+fn check_cost_operands(
+  resource: syntax.Resource,
+  exact: Bool,
+  value: core.Expression,
+) -> Result[Unit, type_checker.Failure] {
+  var diagnostics: List[inference.InferenceDiagnostic] = []
+  walk.walk_expression(walk.Reach.Everything, fn(part) modifies diagnostics {
+    let Expression((origin, kind: Specification(term), ..)) = part else { return }
+    let operand = match term {
+      BoundCost(metric, operation, subject) => {
+        let bound = match operation {
+          Copy => language.Bound.Copyable
+          Structural(operation) => operation.constraint()
+        }
+        inference.CostOperand(cost_function: metric, callee: Some(inference.CostCallee.Operation(bound, subject: copy subject)))
+      }
+      Apply(function: CallbackCost(metric), ..) => inference.CostOperand(cost_function: metric, callee: None)
+      _ => return
+    }
+    match resource {
+      Calls(_) => mut diagnostics.push(inference.InferenceDiagnostic.CostOfCalls(origin: origin.node(), own operand))
+      Metric(metric) if operand.cost_function != metric =>
+        mut diagnostics.push(inference.InferenceDiagnostic.CostOfOtherMetric(origin: origin.node(), own operand, bounded: metric))
+      Metric(_) if exact =>
+        mut diagnostics.push(inference.InferenceDiagnostic.UpperBoundInExactBound(origin: origin.node(), own operand))
+      Metric(_) => {}
+    }
+  }, value)
+  if !diagnostics.is_empty() { return Err(type_checker.Failure.Rejected(own diagnostics)) }
+  Ok(Unit)
+}
+
+fn invocation_weight(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  callback_local: core.LocalId,
+  callback_type: types.Type,
+  value: syntax.Node[syntax.Expression],
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let Function(signature) = callback_type else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.InvalidInvocationWeight(origin: value.id)]))
+  }
+  let Lambda(parameters, body: lambda_body, ..) = value.syntax else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.InvalidInvocationWeight(origin: value.id)]))
+  }
+  if parameters.length() != 1 || parameters[0].annotation is Some(_) || lambda_body.syntax.statements.length() != 1 {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.InvalidInvocationWeight(origin: value.id)]))
+  }
+  let Expression(weight_expr) = lambda_body.syntax.statements[0].syntax else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.InvalidInvocationWeight(origin: value.id)]))
+  }
+  let Binding(name: call_binding, ..) = parameters[0].pattern.syntax else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.InvalidInvocationWeight(origin: value.id)]))
+  }
+  var bindings: Map[String, (core.LocalId, types.Type)] = [:]
+  if body.callbacks.get(callback_local) is Some(callback_params) {
+    for param in callback_params {
+      if param.name is Some(param_name) && body.locals.declarations.get(param.id.index) is Some(decl) {
+        mut bindings.insert(copy param_name, (param.id, copy decl.type))
+      }
+    }
+  }
+  let previous = own body.invocation
+  body.invocation = Some(type_checker.Invocation(
+    call_name: copy call_binding.syntax.text,
+    result: copy signature.result,
+    parameters: own bindings,
+  ))
+  let checked = measure(callees, mut cache, scope, weight_expr, mut body)
+  body.invocation = own previous
+  checked
+}
+
+internal fn cost(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  written: syntax.CostClause,
+  origin: core.Origin,
+  body: mut type_checker.Body,
+) -> Result[core.Cost, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let resource = match written.resource {
+    Metric(metric) if written.delegates.is_empty() => core.Resource.Metric(metric)
+    Metric(_) => {
+      var delegates: List[core.LocalId] = []
+      for name in written.delegates {
+        let Some(Local(node_id)) = scope.resolved.find_target(name) else {
+          return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.InvalidDelegate(origin: name.id)]))
+        }
+        let id = body.locals.lookup(node_id)?
+        let Some(local) = body.locals.declarations.get(id.index) else { return Err(type_checker.Failure.MissingInput) }
+        if !(local.type is Function(_)) || delegates.contains(id) {
+          return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.InvalidDelegate(origin: name.id)]))
+        }
+        mut delegates.push(id)
+      }
+      core.Resource.LocalTime(own delegates)
+    }
+    Calls(CallParameter(name, weight)) => {
+      let Some(Local(node_id)) = scope.resolved.find_target(name) else {
+        return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.NotAFunctionOrType(
+          origin: name.id, name: copy name.syntax.text,
+        )]))
+      }
+      let local = body.locals.lookup(node_id)?
+      let Some(parameter) = body.locals.declarations.get(local.index) else { return Err(type_checker.Failure.MissingInput) }
+      if !(parameter.type is Function(_)) {
+        return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.CountedNotAFunction(
+          origin: name.id, name: copy name.syntax.text, type_value: copy parameter.type,
+        )]))
+      }
+      let callback_type = copy parameter.type
+      let weight = match weight {
+        Some(value) => Some(invocation_weight(callees, mut cache, scope, local, callback_type, value, mut body)?)
+        None => None
+      }
+      core.Resource.Calls(core.CallsTarget.Parameter(local, own weight))
+    }
+    Calls(CallCapability(path)) => core.Resource.Calls(core.CallsTarget.Capability(requirements.capability_id(scope.resolved, path)?))
+    Calls(CallMethod(path, name)) => {
+      let owner = requirements.capability_id(scope.resolved, path)?
+      let operation = identity.DefinitionId.Operation(identity.member_key(owner.stable_key(), name.syntax.text))
+      if !callees.pending.contains(operation) && !cache.program.operations.contains(operation) {
+        if (mut cache.load(operation.stable_key())) is Err(_) { return Err(type_checker.Failure.MissingInput) }
+      }
+      if !callees.pending.contains(operation) && !cache.program.operations.contains(operation) {
+        return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.NoOperation(
+          origin: name.id, definition: owner, name: copy name.syntax.text,
+        )]))
+      }
+      mut body.select(operation)
+      core.Resource.Calls(core.CallsTarget.Operation(operation))
+    }
+  }
+  let expression = match written.bound { BigO(value) | AtMost(value) | Exactly(value) => value }
+  let value = measure(callees, mut cache, scope, expression, mut body)?
+  check_cost_operands(written.resource, written.bound is Exactly(_), value)?
+  let bound = match written.bound {
+    BigO(_) => core.CostBound.OrderOf(own value)
+    AtMost(_) => core.CostBound.AtMost(own value)
+    Exactly(_) => core.CostBound.Exactly(own value)
+  }
+  Ok(core.Cost(origin, amortized: written.is_amortized, expected: written.is_expected, own resource, own bound))
+}
+
+fn final_borrow(value: own core.Expression) -> Option[core.Expression]
+  uses Panic
+{
+  if value.type is Mut(_) { return Some(own value) }
+  let Read(source) = own value.kind else { return None }
+  var place = own source
+  if place.projections.is_empty() || !((mut place.projections.pop()).kind is Deref) { return None }
+  if place.projections.is_empty() && place.root is Temporary(_) {
+    let Temporary(borrow) = own place.root else { return None }
+    return Some(own borrow)
+  }
+  Some(core.Expression(
+    node: value.node, origin: value.origin, type: copy place.value_type(), kind: core.ExpressionKind.Read(own place),
+  ))
+}
+
+internal fn call(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  target: resolve.Target.Old | resolve.Target.Identical | resolve.Target.Final | resolve.Target.SpecificationFunction,
+  arguments: List[syntax.Argument],
+  origin: source.NodeId,
+  expected: Option[view types.Type],
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let supplied = arguments.length()
+  if !(scope.phase is Proof(..)) {
+    let name = match target {
+      Old => "old"
+      Identical => "identical"
+      Final => "final"
+      SpecificationFunction(Log) => "log"
+      SpecificationFunction(Power) => "power"
+      SpecificationFunction(Potential) => "potential"
+      SpecificationFunction(Calls) => "calls"
+      SpecificationFunction(CallCost(metric)) => copy metric.show()
+    }
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.ProofOnlyValueInCode(
+      origin, kind: inference.ProofOnlyValue.ProofOperation(own name),
+    )]))
+  }
+  let (type, term) = match target {
+    Identical => {
+      if supplied != 2 { return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.IdenticalArity(origin, supplied)])) }
+      let left = type_checker.infer_expression(callees, mut cache, scope, arguments[0].value, None, mut body)?
+      let right = type_checker.infer_expression(callees, mut cache, scope, arguments[1].value, Some(types.strip_view(left.type)), mut body)?
+      let available = callees.records(cache)
+      type_checker.check_type(
+        right.origin, type_checker.read_type(available, scope.bounds, right.type), type_checker.read_type(available, scope.bounds, left.type),
+      )?
+      (type_checker.bool_type(), core.Term.Identical(own left, own right))
+    }
+    Old => {
+      if supplied != 1 {
+        return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.OldArity(origin, supplied)]))
+      }
+      let value = type_checker.infer_expression(callees, mut cache, scope, arguments[0].value, expected, mut body)?
+      (copy value.type, core.Term.Old(own value))
+    }
+    Final => {
+      if supplied != 1 { return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.FinalMisused(origin)])) }
+      let value = type_checker.infer_expression(callees, mut cache, scope, arguments[0].value, None, mut body)?
+      let Some(borrow) = final_borrow(own value) else {
+        return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.FinalMisused(origin)]))
+      }
+      (copy types.strip_mut(borrow.type), core.Term.Final(own borrow))
+    }
+    SpecificationFunction(operation) => {
+      if operation is Potential && supplied != 1 {
+        return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.PotentialArity(origin, supplied)]))
+      }
+      let function = match operation {
+        Log => core.SpecificationFunction.Log
+        Power => core.SpecificationFunction.Power
+        Potential => core.SpecificationFunction.Potential
+        CallCost(metric) => core.SpecificationFunction.CallbackCost(metric)
+        Calls => core.SpecificationFunction.Calls
+      }
+      var inputs: List[core.Expression] = []
+      for index, argument in arguments.enumerate() {
+        let value = if operation is Log | Power {
+          measure(callees, mut cache, scope, argument.value, mut body)?
+        } else if operation is CallCost(metric) && index == 0 {
+          match argument.value.syntax {
+            ValueName(name) => match scope.resolved.find_target(name) {
+              Some(Local(node_id)) => {
+                let id = body.locals.lookup(node_id)?
+                let Some(local) = body.locals.declarations.get(id.index) else { return Err(type_checker.Failure.MissingInput) }
+                let Function(signature) = types.strip_wrappers(local.type) else {
+                  return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.CostOperandNotCallee(
+                    origin: name.id, metric, operand: inference.NotCallee.LocalOfType(name: copy name.syntax.text, type_value: copy local.type),
+                  )]))
+                }
+                if metric is Time && signature.effects.uses.members.any(fn(entry) { entry.capability is Builtin(RunForever) }) {
+                  return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.TimeOfRunForever(origin: name.id)))
+                }
+              }
+              _ => return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.CostOperandNotCallee(
+                origin: name.id, metric, operand: inference.NotCallee.NameIsNeither(name: copy name.syntax.text),
+              )]))
+            }
+            _ => return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.CostOperandNotCallee(
+              origin: argument.value.id, metric, operand: inference.NotCallee.OperandIsNeither,
+            )]))
+          }
+          type_checker.infer_expression(callees, mut cache, scope, argument.value, None, mut body)?
+        } else {
+          type_checker.infer_expression(callees, mut cache, scope, argument.value, None, mut body)?
+        }
+        mut inputs.push(own value)
+      }
+      (types.Type.Integer, core.Term.Apply(function, arguments: own inputs))
+    }
+  }
+  Ok(core.Expression(
+    node: mut body.fresh_node(), origin: core.Origin.Written(node: origin), own type,
+    kind: core.ExpressionKind.Specification(own term),
+  ))
+}
+
+fn strip_views(type: types.Type) -> types.Type {
+  match type {
+    View(inner) => strip_views(inner)
+    Named(applied) => types.Type.Named(types.AppliedType(
+      definition: applied.definition,
+      arguments: applied.arguments.map(fn(argument) { strip_views(argument) }),
+    ))
+    Variants(applied, indices) => types.Type.Variants(
+      applied: types.AppliedType(
+        definition: applied.definition,
+        arguments: applied.arguments.map(fn(argument) { strip_views(argument) }),
+      ),
+      indices: copy indices,
+    )
+    other => copy other
+  }
+}
+
+internal fn callback_ensures(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  base: syntax.Node[syntax.Expression],
+  arguments: List[syntax.Argument],
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let name = match base.syntax {
+    ValueName(name) | Member(name, ..) => name.syntax.text
+    _ => "callback"
+  }
+  if !(scope.phase is Proof(..)) {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.CallbackEnsuresInCode(origin, name: copy name)]))
+  }
+  let callback = type_checker.infer_expression(callees, mut cache, scope, base, None, mut body)?
+  let Function(signature) = types.strip_view(callback.type) else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.EnsuresWithoutFunction(origin, base: copy callback.type)]))
+  }
+  var expected: List[types.Type] = []
+  for parameter in signature.parameters {
+    mut expected.push(copy parameter.type)
+    if parameter.mode is Mut { mut expected.push(copy parameter.type) }
+  }
+  let has_result = !(signature.result is Primitive(Unit))
+  if has_result { mut expected.push(copy signature.result) }
+  if arguments.length() != expected.length() {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.CallbackEnsuresArity(
+      origin, name: copy name, inputs: signature.parameters.map(fn(parameter) { parameter.mode }), has_result, supplied: arguments.length(),
+    )]))
+  }
+  var values = [own callback]
+  for argument, type in arguments.zip(expected) {
+    if argument.label is Some(label) {
+      return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.CallbackEnsuresLabel(origin: label.id, name: copy name)]))
+    }
+    let target = type_checker.read_type(callees.records(cache), scope.bounds, type)
+    let value = type_checker.infer_expression(callees, mut cache, scope, argument.value, Some(target), mut body)?
+    type_checker.check_type(value.origin, strip_views(value.type), strip_views(type))?
+    mut values.push(own value)
+  }
+  let term = core.Term.Apply(function: core.SpecificationFunction.CallbackEnsures, arguments: own values)
+  Ok(core.Expression(
+    node: mut body.fresh_node(), origin: core.Origin.Written(node: origin), type: type_checker.bool_type(),
+    kind: core.ExpressionKind.Specification(own term),
+  ))
+}
+
+internal fn check_amortized(
+  clauses: List[syntax.Node[syntax.Clause]],
+  has_potential_parameter: Bool,
+) -> Result[Unit, type_checker.Failure] {
+  for clause in clauses {
+    if clause.syntax is Cost(cost) && cost.is_amortized && !has_potential_parameter {
+      return Err(type_checker.Failure.InvalidDeclaration(
+        interface.InterfaceDiagnostic.AmortizedWithoutPotential(origin: clause.id),
+      ))
+    }
+  }
+  Ok(Unit)
+}
+
+internal fn callback(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  annotation: syntax.Node[syntax.TypeExpression],
+  type: types.Type,
+  body: mut type_checker.Body,
+) -> Result[Option[core.CallbackContract], type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let FunctionType(written) = annotation.syntax else { return Ok(None) }
+  if !written.clauses.any(fn(clause) {
+    clause.syntax is Requires(_) | Ensures(_) | Cost(_) ||
+      (clause.syntax is Uses(entries) && entries.any(fn(entry) { !entry.unless_values.is_empty() }))
+  }) && !written.parameters.any(fn(parameter) { parameter.name is Some(_) }) { return Ok(None) }
+  let Function(signature) = type else { return Err(type_checker.Failure.MissingInput) }
+  if written.parameters.length() != signature.parameters.length() { return Err(type_checker.Failure.MissingInput) }
+  var parameters: List[core.Binding] = []
+  for parameter, formal in written.parameters.zip(signature.parameters) {
+    let mutable = formal.mode is Mut
+    let binding = match parameter.name {
+      Some(name) => {
+        let id = mut body.locals.insert(name.id, name.syntax.text, formal.type, formal.mode, mutable, formal.is_proof)
+        core.Binding(id, name: Some(copy name.syntax.text), origin: core.Origin.Written(node: name.id))
+      }
+      None => {
+        let id = mut body.locals.allocate("input", formal.type, formal.mode, mutable, formal.is_proof)
+        core.Binding(id, name: None, origin: core.Origin.Written(node: parameter.type.id))
+      }
+    }
+    mut parameters.push(own binding)
+  }
+  let has_potential_parameter = signature.parameters.any(fn(formal) {
+    !formal.is_proof && formal.mode is Mut | Own && callees.records(cache).has_potential(formal.type)
+  })
+  check_amortized(written.clauses, has_potential_parameter)?
+  let contract = type_checker.infer_contract(
+    callees, mut cache, scope with (result: signature.result), written.clauses, mut body,
+  )?
+  Ok(Some(core.CallbackContract(
+    own parameters, conditions: own contract.conditions, preconditions: own contract.preconditions,
+    postconditions: own contract.postconditions, costs: own contract.costs,
+  )))
+}

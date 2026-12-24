@@ -1,7 +1,6 @@
 use core
 use core.constant_value
 use core.identity
-use core.program
 use core.types
 use diagnostics.type_display
 use mir.mir
@@ -118,7 +117,7 @@ fn eval_pure_buffer_intrinsic(
       _ => Panic.crash("Evaluator: StorageFromArray requires Array argument")
     }
     ArrayFilled => {
-      let Some(Array(count, ..)) = type_arguments.get(0) else {
+      let Some(Array(length: count, ..)) = type_arguments.get(0) else {
         Panic.crash("Evaluator: ArrayFilled missing array type argument")
       }
       var elements: List[RuntimeValue] = List.with_capacity(count)
@@ -246,13 +245,18 @@ fn eval_mutating_buffer_intrinsic(
 
 public let default_step_limit: UInt64 = 10000000
 
-type CachedConstant(outcome: Evaluation, dependencies: Set[identity.DefinitionId])
+type ConstantResult(outcome: Evaluation, dependencies: Set[identity.DefinitionId])
 
 type ProvidedCapability(
-  capability: identity.DefinitionId,
-  impl_definition: identity.DefinitionId,
-  substitution: types.Substitution,
+  capability: identity.DefinitionId.Capability,
+  implementation: identity.DefinitionId.Implementation,
+  substitution: List[types.Argument],
   receiver: PassedValue,
+)
+
+type CapabilityStack(
+  methods: Map[(identity.DefinitionId.Implementation, identity.DefinitionId.Operation), identity.DefinitionId.ImplementationMethod],
+  scopes: List[List[ProvidedCapability]],
 )
 
 type LoopIterationState =
@@ -271,7 +275,7 @@ type LoopIterationState =
 
 type Frame(
   source: GraphSource,
-  substitution: types.Substitution,
+  substitution: List[types.Argument],
   slot_base: UInt64,
   aliases: Map[UInt64, Location],
   for_loops: Map[mir.RegionId, LoopIterationState],
@@ -282,41 +286,39 @@ type TerminatorStep =
   | Returned(value: RuntimeValue)
 
 public opaque type Evaluator(
-  core_definitions: view program.Program,
+  core_definitions: view core.Program,
   mir_table: view mir.MirTable,
   step_limit: UInt64,
   steps_remaining: UInt64,
-  constant_results: Map[identity.DefinitionId, CachedConstant],
+  constant_results: Map[identity.DefinitionId.Constant, ConstantResult],
   dependencies: Set[identity.DefinitionId],
-  visiting: List[identity.DefinitionId],
+  visiting: List[identity.DefinitionId.Constant],
   slots: List[RuntimeValue],
-  capability_stack: List[List[ProvidedCapability]],
+  capabilities: CapabilityStack,
 )
 
 public fn Evaluator.create(
-  core_definitions: view program.Program,
+  core_definitions: view core.Program,
   mir_table: view mir.MirTable,
   step_limit: UInt64,
+  values: own Map[identity.DefinitionId.Constant, constant_value.ConstantValue],
 ) -> Evaluator
-  cost time O(1)
 {
+  var constant_results: Map[identity.DefinitionId.Constant, ConstantResult] = Map.with_capacity(values.length())
+  for id, value in own values {
+    mut constant_results.insert(id, ConstantResult(outcome: Evaluation.Evaluated(own value), dependencies: [id]))
+  }
   Evaluator(
     core_definitions,
     mir_table,
     step_limit,
     steps_remaining: step_limit,
-    constant_results: Map.with_capacity(64),
+    own constant_results,
     dependencies: Set.with_capacity(0),
     visiting: [],
     slots: List.with_capacity(256),
-    capability_stack: [],
+    capabilities: CapabilityStack(methods: core_definitions.implementation_index(), scopes: []),
   )
-}
-
-public fn Evaluator.preload_constant(mut self, constant: identity.DefinitionId, value: own constant_value.ConstantValue)
-  cost time O(1)
-{
-  mut self.constant_results.insert(constant, CachedConstant(outcome: Evaluation.Evaluated(own value), dependencies: Set.with_capacity(0)))
 }
 
 public fn Evaluator.dependencies(self) -> view Set[identity.DefinitionId]
@@ -333,24 +335,9 @@ fn Evaluator.call_instantiated(
 ) -> Result[RuntimeValue, Stop]
   uses Panic, RunForever
 {
-  let substitution = match self.core_definitions.find_type(definition) {
-    Some(declared) => {
-      let type_arguments = instantiation.map(fn(argument) {
-        match argument {
-          Type(value) => copy value
-          Capability(_) => Panic.crash("Evaluator: expected a type argument")
-        }
-      })
-      types.make_type_substitution(declared.generics, type_arguments)
-    }
-    None => self.core_definitions.read_signature(definition).make_substitution(instantiation)
-  }
-  if self.core_definitions.find_definition(definition) is Some(Function(kind: Foreign(_), ..)) {
-    return Err(Stop.Panicked(message: "`${self.core_definitions.show(definition)}` is a foreign function, which constant evaluation cannot call"))
-  }
   let source = GraphSource.Function(specialization.Instance(definition, arguments: copy instantiation))
   let graph = self.find_source_graph(source)
-  mut self.eval_body(source, own substitution, graph.root, own arguments, capture_locals: [], captures: [])
+  mut self.eval_body(source, copy instantiation, graph.root, own arguments, capture_locals: [], captures: [])
 }
 
 fn Evaluator.consume_step(mut self) -> Result[Unit, Stop]
@@ -377,11 +364,11 @@ fn Evaluator.make_literal_value(self, type_value: types.Type, literal: language.
       let capacity = elements.length()
       RuntimeValue.Storage(elements: own elements, capacity: capacity)
     }
-    Declared(definition, arguments) | VariantUnion(definition, arguments, ..) => {
-      let type_interface = self.core_definitions.read_type(definition)
+    Named(applied) | Variants(applied, ..) => {
+      let type_interface = self.core_definitions.types[applied.definition]
       match type_interface.shape {
         Record(fields, ..) if fields.length() == 1 => {
-          let subst = types.make_type_substitution(type_interface.generics, arguments: arguments)
+          let subst = applied.substitution()
           let field_type = specialization.substitute_type(self.core_definitions, subst, fields[0].type)
           RuntimeValue.Construct(
             variant: None,
@@ -389,20 +376,35 @@ fn Evaluator.make_literal_value(self, type_value: types.Type, literal: language.
           )
         }
         Refinement(base) => {
-          let subst = types.make_type_substitution(type_interface.generics, arguments: arguments)
+          let subst = applied.substitution()
           let base_type = specialization.substitute_type(self.core_definitions, subst, base)
           self.make_literal_value(base_type, literal)
         }
-        _ => Panic.crash("Evaluator: literal of non-sequence type ${type_display.show(fn(id) { self.core_definitions.find_declaration(id) }, type_value)}")
+        _ => Panic.crash("Evaluator: literal of non-sequence type ${type_display.show_unnamed(type_value)}")
       }
     }
-    _ => Panic.crash("Evaluator: literal of unsupported type ${type_display.show(fn(id) { self.core_definitions.find_declaration(id) }, type_value)}")
+    _ => Panic.crash("Evaluator: literal of unsupported type ${type_display.show_unnamed(type_value)}")
   }
+}
+
+fn Evaluator.resolve_primitive_type(
+  self,
+  substitution: List[types.Argument],
+  value_type: types.Type,
+) -> types.Type
+  uses Panic, RunForever
+{
+  let substituted = specialization.substitute_type(self.core_definitions, substitution, value_type)
+  let unwrapped = type_properties.unwrap_to_non_refinement(
+    fn(id) { type_properties.program_type_shape(self.core_definitions, id) },
+    substituted,
+  )
+  copy types.strip_view(unwrapped)
 }
 
 fn Evaluator.eval_immediate(
   mut self,
-  substitution: types.Substitution,
+  substitution: List[types.Argument],
   constant: mir.Constant,
   operand_type: types.Type,
 ) -> Result[RuntimeValue, Stop]
@@ -412,20 +414,20 @@ fn Evaluator.eval_immediate(
     Abstract => Panic.crash("Unexpanded reflection in executable MIR")
     Unit => Ok(RuntimeValue.Unit)
     Boolean(truth) => Ok(RuntimeValue.Bool(value: truth))
-    Integer(number) => match types.strip_view(specialization.substitute_type(self.core_definitions, substitution, operand_type)) {
+    Integer(number) => match self.resolve_primitive_type(substitution, operand_type) {
       Primitive(Character) => match number.to_uint64() {
         Some(code) => Ok(RuntimeValue.Character(code_point: integers.from_integer[UInt32, UInt64](code & 4294967295)))
         None => Panic.crash("Evaluator: character literal out of range")
       }
       Primitive(Float32) => Ok(RuntimeValue.Float32(bits: number.to_float32().to_bits()))
       Primitive(Float64) => Ok(RuntimeValue.Float64(bits: number.to_float64().to_bits()))
-      Primitive(primitive) => match types.find_primitive_integer_bits(primitive) {
+      Primitive(primitive) => match types.find_integer_bits(types.Type.Primitive(primitive)) {
         Some(kind) => Ok(RuntimeValue.Integer(kind, value: copy number))
         None => Panic.crash("Evaluator: integer immediate of non-numeric type")
       }
       _ => Panic.crash("Evaluator: integer immediate of non-primitive type")
     }
-    Float(number) => match types.strip_view(specialization.substitute_type(self.core_definitions, substitution, operand_type)) {
+    Float(number) => match self.resolve_primitive_type(substitution, operand_type) {
       Primitive(Float32) => Ok(RuntimeValue.Float32(bits: number.to_float32().to_bits()))
       _ => Ok(RuntimeValue.Float64(bits: number.to_bits()))
     }
@@ -455,7 +457,8 @@ fn Evaluator.eval_root(mut self, frame: Frame, root: mir.Root) -> Result[Runtime
   match root {
     Local(local) => Ok(copy read_location(self.slots, frame.resolve_local_location(local))?)
     Constant(constant) => {
-      match mut self.evaluate_constant_internal(constant) {
+      mut self.dependencies.insert(constant)
+      match (mut self.evaluate_constant_internal(constant)).outcome {
         Evaluated(value) => Ok(from_constant_value(value))
         Unfinished(stop) | Stopped(stop) => Err(copy stop)
       }
@@ -561,7 +564,7 @@ fn Evaluator.eval_operand(mut self, frame: mut Frame, operand: mir.Operand) -> R
     Immediate(value, operand_type) => mut self.eval_immediate(frame.substitution, value, operand_type)
     Use(place, ..) => mut self.eval_place(mut frame, place)
     Borrow(place, mode, operand_type, ..) => {
-      if mode is Mut && types.is_mut(operand_type) {
+      if mode is Mut && operand_type is Mut(_) {
         Ok(RuntimeValue.Reference(location: mut self.resolve_location(mut frame, place, is_read: false)?))
       } else {
         mut self.eval_place(mut frame, place)
@@ -605,7 +608,7 @@ fn Evaluator.eval_read_argument(mut self, frame: mut Frame, operand: mir.Operand
     Storage(..) | Array(_) => true
     Construct(..) => {
       let operand_type = specialization.substitute_type(self.core_definitions, frame.substitution, mir.extract_operand_type(operand))
-      !type_properties.is_plain(fn(id) { self.core_definitions.find_type_facts(id) }, type_properties.Bounds.none(), operand_type)
+      !type_properties.is_plain(fn(id) { Some(self.core_definitions.types.get(id)?.facts) }, type_properties.Bounds.none(), operand_type)
     }
     _ => false
   }
@@ -713,7 +716,7 @@ fn Evaluator.eval_scalar(
     }
     Fits(operand, target) => {
       let value = mut self.eval_operand(mut frame, operand)?
-      let Some(kind) = types.find_integer_bits(types.strip_view(specialization.substitute_type(self.core_definitions, frame.substitution, target))) else {
+      let Some(kind) = types.find_integer_bits(self.resolve_primitive_type(frame.substitution, target)) else {
         Panic.crash("Evaluator: invalid target type for scalar Fits")
       }
       eval_fits_scalar(value, kind)
@@ -737,7 +740,7 @@ fn Evaluator.eval_rvalue(
 {
   match rvalue {
     Operand(operand) | Copy(operand) => match mut self.eval_operand(mut frame, operand)? {
-      Reference(location) if !types.is_mut(target_type) => Ok(copy read_location(self.slots, location)?)
+      Reference(location) if !(target_type is Mut(_)) => Ok(copy read_location(self.slots, location)?)
       other => Ok(own other)
     }
     Operation(scalar) => mut self.eval_scalar(mut frame, scalar, target_type)
@@ -786,7 +789,7 @@ fn Evaluator.eval_rvalue(
     Lambda(body, captures) => {
       var captured: List[PassedValue] = List.with_capacity(captures.length())
       for capture in captures {
-        if capture.access.is_mutable() {
+        if !(capture.access is Read) {
           mut captured.push(PassedValue.ByLocation(location: mut self.resolve_location(mut frame, capture.place, is_read: false)?))
         } else {
           mut captured.push(PassedValue.ByValue(value: mut self.eval_place(mut frame, capture.place)?))
@@ -808,10 +811,10 @@ fn Evaluator.component_types(self, subject: types.Type, variant: Option[types.Va
   uses Panic
 {
   match subject {
-    AnonymousTuple(elements) => copy elements
-    Declared(definition, arguments) => {
-      let declared = self.core_definitions.read_type(definition)
-      let substitution = types.make_type_substitution(declared.generics, arguments)
+    Tuple(elements) => copy elements
+    Named(applied) => {
+      let declared = self.core_definitions.types[applied.definition]
+      let substitution = applied.substitution()
       match declared.shape, variant {
         Record(fields, ..), None => fields.map(fn(field) { types.substitute(substitution, field.type) })
         Sum(variants), Some(active) => match variants[active.index].fields {
@@ -857,7 +860,7 @@ fn Evaluator.eval_structural(
       if subject is Primitive(Unit) { return Ok(copy arguments[1].read(self.slots)?) }
       let word = canonical_word(arguments[0].read(self.slots)?)
       return mut self.call_instantiated(
-        identity.make_well_known_method_id(well_known.Method.HasherWrite), [],
+        identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.HasherWrite)), [],
         [copy arguments[1], PassedValue.ByValue(make_uint64_value(word))],
       )
     }
@@ -868,17 +871,17 @@ fn Evaluator.eval_structural(
       Equal => well_known.Variant.OrderingEqual
       Greater => well_known.Variant.OrderingGreater
     }
-    return Ok(RuntimeValue.Construct(variant: Some(types.well_known_variant_index(variant)), fields: []))
+    return Ok(RuntimeValue.Construct(variant: Some(types.VariantIndex(variant.index())), fields: []))
   }
   if operation is Hash && operations.is_byte_storage(subject) {
     return mut self.call_instantiated(
-      identity.make_well_known_method_id(well_known.Method.HasherWriteStorage), [], [copy arguments[1], copy arguments[0]],
+      identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.HasherWriteStorage)), [], [copy arguments[1], copy arguments[0]],
     )
   }
   if subject is Array(element, ..) | Storage(element) {
     let Array(first) | Storage(elements: first, ..) = copy arguments[0].read(self.slots)? else { Panic.crash("Expected a sequence") }
     let second = copy arguments[1].read(self.slots)?
-    let length = types.make_primitive(language.Primitive.UInt64)
+    let length = types.Type.Primitive(language.Primitive.UInt64)
     let count = make_uint64_value(first.length())
     if operation is Hash {
       var accumulator = own second
@@ -891,7 +894,7 @@ fn Evaluator.eval_structural(
       return Ok(own accumulator)
     }
     let Array(other) | Storage(elements: other, ..) = own second else { Panic.crash("Expected a sequence") }
-    let equal = types.well_known_variant_index(well_known.Variant.OrderingEqual)
+    let equal = types.VariantIndex(well_known.Variant.OrderingEqual.index())
     for i in 0..ordering.min(first.length(), other.length()) {
       let comparison = mut self.eval_structural(operation, element, [PassedValue.ByValue(copy first[i]), PassedValue.ByValue(copy other[i])])?
       if comparison is Bool(false) || (comparison is Construct(variant: Some(order), ..) && order != equal) {
@@ -900,10 +903,10 @@ fn Evaluator.eval_structural(
     }
     return mut self.eval_structural(operation, length, [PassedValue.ByValue(own count), PassedValue.ByValue(make_uint64_value(other.length()))])
   }
-  if operation is Equal && subject.collection() is Some(Map(key, value)) {
+  if operation is Equal && subject is Named(applied) && type_properties.known_type(subject) is Some(Map) {
     return mut self.call_instantiated(
-      identity.make_well_known_method_id(well_known.Method.MapHasEqualEntries),
-      [types.Argument.Type(copy key), types.Argument.Type(copy value)],
+      identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.MapHasEqualEntries)),
+      applied.substitution(),
       copy arguments,
     )
   }
@@ -911,7 +914,7 @@ fn Evaluator.eval_structural(
     Panic.crash("Evaluator: expected a constructed value")
   }
   let second_argument = arguments[1].read(self.slots)?
-  let equal = types.well_known_variant_index(well_known.Variant.OrderingEqual)
+  let equal = types.VariantIndex(well_known.Variant.OrderingEqual.index())
   var result = match operation {
     Hash => copy second_argument
     Ordered => RuntimeValue.Construct(variant: Some(equal), fields: [])
@@ -927,7 +930,7 @@ fn Evaluator.eval_structural(
       let Construct(variant: Some(other), ..) = second_argument else { Panic.crash("Evaluator: expected a sum") }
       make_uint64_value(other.index)
     }
-    mut components.push((types.make_primitive(language.Primitive.UInt64), own tag, own other))
+    mut components.push((types.Type.Primitive(language.Primitive.UInt64), own tag, own other))
   }
   for field in fields {
     let other = if operation is Hash {
@@ -1015,13 +1018,13 @@ fn Evaluator.eval_intrinsic_call(
   }
 }
 
-fn Evaluator.find_provided_capability(self, capability: identity.DefinitionId) -> Option[ProvidedCapability] {
-  var index = self.capability_stack.length()
+fn CapabilityStack.find(self, capability: identity.DefinitionId.Capability) -> Option[ProvidedCapability] {
+  var index = self.scopes.length()
   while index > 0
-    invariant index <= self.capability_stack.length()
+    invariant index <= self.scopes.length()
   {
     index -= 1
-    for entry in self.capability_stack[index] {
+    for entry in self.scopes[index] {
       if entry.capability == capability {
         return Some(copy entry)
       }
@@ -1049,8 +1052,9 @@ fn Evaluator.eval_call(mut self, frame: mut Frame, call: mir.Call) -> Result[Run
       let subject = specialization.substitute_type(self.core_definitions, frame.substitution, call.subject)
       mut self.eval_structural(call.operation, subject.widen(), call_args)
     }
-    CapabilityMethod(capability, slot, instantiation) => {
-      let Some(provided) = self.find_provided_capability(capability) else {
+    CapabilityMethod(operation, instantiation) => {
+      let capability = self.core_definitions.operations[operation].owner
+      let Some(provided) = self.capabilities.find(capability) else {
         return Err(
           Stop.Panicked(
             message: "capability `${self.core_definitions.show(capability)}` is not available during constant evaluation",
@@ -1059,14 +1063,11 @@ fn Evaluator.eval_call(mut self, frame: mut Frame, call: mir.Call) -> Result[Run
       }
       var call_args: List[PassedValue] = [own provided.receiver]
       mut call_args.append(mut self.eval_call_arguments(mut frame, param_arguments)?)
-      let provider = self.core_definitions.read_provider(provided.impl_definition)
-      var arguments = types.list_bound_types(provider.generics, provided.substitution).map(fn(argument) {
-        types.Argument.Type(value: specialization.substitute_type(self.core_definitions, types.Substitution.default(), argument))
-      })
+      let definition = self.capabilities.methods[(provided.implementation, operation)]
+      var arguments = own provided.substitution
       for argument in instantiation {
         mut arguments.push(specialization.substitute_argument(self.core_definitions, frame.substitution, argument))
       }
-      let definition = provider.slots[slot]
       mut self.call_instantiated(definition, arguments, own call_args)
     }
     Indirect(target_operand) => {
@@ -1134,8 +1135,8 @@ fn Evaluator.eval_pull_next(
     specialization.substitute_argument(self.core_definitions, frame.substitution, argument)
   })
   let result = mut self.call_instantiated(next.callee, arguments, own cursor_arg)?
-  let some_variant = types.well_known_variant_index(well_known.Variant.OptionSome)
-  let some_field = types.well_known_field_index(well_known.Field.OptionSomeValue)
+  let some_variant = types.VariantIndex(well_known.Variant.OptionSome.index())
+  let some_field = types.FieldIndex(well_known.Field.OptionSomeValue.index())
   match result {
     Construct(variant: Some(active), fields) if active == some_variant =>
       Ok(Some(copy read_field_value(fields, some_field)))
@@ -1220,7 +1221,7 @@ fn Evaluator.exec_statement(
       let target_type = match target.root {
         Local(local) if target.projections.is_empty() && local < body.locals.length() =>
           copy body.locals[local].local_type
-        _ => types.unit_type()
+        _ => types.Type.Primitive(language.Primitive.Unit)
       }
       let evaluated = mut self.eval_rvalue(mut frame, value, target_type)?
       let destination = mut self.resolve_location(mut frame, target, is_read: false)?
@@ -1254,19 +1255,19 @@ fn Evaluator.exec_statement(
           mut entries.push(
             ProvidedCapability(
               capability: entry.capability,
-              impl_definition: entry.impl,
-              substitution: types.substitute_substitution(frame.substitution, inner: entry.arguments),
+              implementation: entry.implementation,
+              substitution: entry.substitution.map(fn(argument) { specialization.substitute_argument(self.core_definitions, frame.substitution, argument) }),
               receiver: copy receiver,
             ),
           )
         }
       }
-      mut self.capability_stack.push(own entries)
+      mut self.capabilities.scopes.push(own entries)
       Ok(Unit)
     }
     ProofWrite(..) => Ok(Unit)
     ProvideEnd => {
-      let _ = mut self.capability_stack.try_pop()
+      let _ = mut self.capabilities.scopes.try_pop()
       Ok(Unit)
     }
   }
@@ -1432,7 +1433,8 @@ fn GraphSource.definition(self) -> identity.DefinitionId
 {
   match self {
     Function(instance) => instance.definition
-    Initializer(definition) | EvaluatedAssert(definition, ..) => definition
+    Initializer(constant) => constant
+    EvaluatedAssert(definition, ..) => definition
   }
 }
 
@@ -1461,7 +1463,7 @@ fn Frame.bind_arguments(
 fn Evaluator.eval_body(
   mut self,
   source: GraphSource,
-  substitution: own types.Substitution,
+  substitution: own List[types.Argument],
   body: mir.GraphBody,
   arguments: own List[PassedValue],
   capture_locals: List[UInt64],
@@ -1486,9 +1488,9 @@ fn Evaluator.eval_body(
   )
   mut frame.bind_arguments(mut self.slots, body.parameters, own arguments)
   mut frame.bind_arguments(mut self.slots, capture_locals, own captures)
-  let cap_depth = self.capability_stack.length()
+  let cap_depth = self.capabilities.scopes.length()
   let result = mut self.run_frame_blocks(mut frame, body)
-  mut self.capability_stack.truncate(cap_depth)
+  mut self.capabilities.scopes.truncate(cap_depth)
   mut self.slots.truncate(slot_base)
   result
 }
@@ -1548,7 +1550,7 @@ fn finish_evaluation(execution: own Result[RuntimeValue, Stop]) -> Evaluation
   }
 }
 
-fn Evaluator.eval_initializer(mut self, constant: identity.DefinitionId) -> Result[RuntimeValue, Stop]
+fn Evaluator.eval_initializer(mut self, constant: identity.DefinitionId.Constant) -> Result[RuntimeValue, Stop]
   uses Panic, RunForever
 {
   if self.visiting.contains(constant) {
@@ -1557,22 +1559,16 @@ fn Evaluator.eval_initializer(mut self, constant: identity.DefinitionId) -> Resu
   let source = GraphSource.Initializer(constant)
   let graph = self.find_source_graph(source)
   mut self.visiting.push(constant)
-  let outcome = mut self.eval_body(source, types.Substitution.default(), graph.root, arguments: [], capture_locals: [], captures: [])
+  let outcome = mut self.eval_body(source, [], graph.root, arguments: [], capture_locals: [], captures: [])
   let _ = mut self.visiting.try_pop()
   own outcome
 }
 
-fn Evaluator.evaluate_constant_internal(mut self, constant: identity.DefinitionId) -> view Evaluation
+fn Evaluator.evaluate_constant_internal(mut self, constant: identity.DefinitionId.Constant) -> view ConstantResult
   views self
   uses Panic, RunForever
 {
-  if self.constant_results.get(constant) is Some(cached) {
-    mut self.dependencies.insert(constant)
-    for dependency in cached.dependencies {
-      mut self.dependencies.insert(dependency)
-    }
-    return cached.outcome
-  }
+  if self.constant_results.get(constant) is Some(cached) { return cached }
   let caller = own self.dependencies
   self.dependencies = Set.with_capacity(0)
   let remaining = self.steps_remaining
@@ -1581,18 +1577,16 @@ fn Evaluator.evaluate_constant_internal(mut self, constant: identity.DefinitionI
   self.steps_remaining = remaining
   let dependencies = own self.dependencies
   self.dependencies = own caller
-  for dependency in dependencies {
-    mut self.dependencies.insert(dependency)
-  }
-  mut self.constant_results.insert(constant, CachedConstant(own outcome, own dependencies))
-  self.constant_results[constant].outcome
+  mut self.constant_results.insert(constant, ConstantResult(own outcome, own dependencies))
+  self.constant_results[constant]
 }
 
-public fn Evaluator.evaluate_constant(mut self, constant: identity.DefinitionId) -> Evaluation
+public fn Evaluator.evaluate_constant(mut self, constant: identity.DefinitionId.Constant) -> Evaluation
   uses Panic, RunForever
 {
-  mut self.dependencies.clear()
-  copy (mut self.evaluate_constant_internal(constant))
+  let result = copy (mut self.evaluate_constant_internal(constant))
+  self.dependencies = own result.dependencies
+  own result.outcome
 }
 
 public fn Evaluator.evaluate_assertion(
@@ -1606,7 +1600,7 @@ public fn Evaluator.evaluate_assertion(
   mut self.dependencies.clear()
   let source = GraphSource.EvaluatedAssert(definition, condition)
   let graph = self.find_source_graph(source)
-  finish_evaluation(mut self.eval_body(source, types.Substitution.default(), graph.root, arguments: [], capture_locals: [], captures: []))
+  finish_evaluation(mut self.eval_body(source, [], graph.root, arguments: [], capture_locals: [], captures: []))
 }
 
 fn take_slot(slots: mut List[RuntimeValue], slot: UInt64) -> RuntimeValue
@@ -1891,7 +1885,7 @@ fn classify_scalar_type(type_value: types.Type) -> Option[ScalarTarget] {
       Character => Some(ScalarTarget.Character)
       Float32 => Some(ScalarTarget.Float32)
       Float64 => Some(ScalarTarget.Float64)
-      other => types.find_primitive_integer_bits(other).map(fn(kind) { ScalarTarget.Integer(kind) })
+      other => types.find_integer_bits(types.Type.Primitive(other)).map(fn(kind) { ScalarTarget.Integer(kind) })
     }
     _ => None
   }
@@ -2330,7 +2324,7 @@ fn eval_fused_multiply_add(value: RuntimeValue, multiplier: RuntimeValue, addend
 public type EvaluationSite(definition: identity.DefinitionId, node: source.NodeId)
 
 public type Stop =
-  | DependsOnItself(constant: identity.DefinitionId)
+  | DependsOnItself(constant: identity.DefinitionId.Constant)
   | DependsOnSeed
   | TodoReached(message: String, site: Option[EvaluationSite])
   | Arithmetic(reason: types.ArithmeticError, site: Option[EvaluationSite])
@@ -2346,7 +2340,7 @@ public type Evaluation =
 
 type GraphSource =
   | Function(instance: specialization.Instance)
-  | Initializer(constant: identity.DefinitionId)
+  | Initializer(constant: identity.DefinitionId.Constant)
   | EvaluatedAssert(definition: identity.DefinitionId, condition: source.NodeId)
 
 type PathStep =
@@ -2373,10 +2367,10 @@ type RuntimeValue =
   | Construct(variant: Option[types.VariantIndex], fields: List[RuntimeField])
   | Array(elements: List[RuntimeValue])
   | Storage(elements: List[RuntimeValue], capacity: UInt64)
-  | Function(definition: identity.DefinitionId, instantiation: List[types.Argument])
+  | Function(definition: core.ValueFunctionId, instantiation: List[types.Argument])
   | Lambda(
     source: GraphSource,
-    substitution: types.Substitution,
+    substitution: List[types.Argument],
     body_index: UInt64,
     captures: List[PassedValue],
   )
@@ -2454,7 +2448,7 @@ fn from_constant_value(value: constant_value.ConstantValue) -> RuntimeValue {
   }
 }
 
-public fn describe_stop(declaration_table: program.Program, stop: Stop) -> String {
+public fn describe_stop(declaration_table: core.Program, stop: Stop) -> String {
   match stop {
     DependsOnItself(constant) =>
       "cyclic dependency on constant `${declaration_table.show(constant)}`"
