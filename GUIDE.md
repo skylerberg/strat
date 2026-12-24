@@ -1131,6 +1131,12 @@ commas. Only the selected implementations determine the required access and
 the capabilities the enclosing scope must supply through their `uses` clauses.
 Implementing `Tasks` on the same type does not grant a method access to `Tasks`.
 
+An operation can declare `uses` as well. The caller of the operation supplies
+that capability. The scope of the `provide` supplies a capability that the
+`impl` declares, also where the operation declares it too. An implementation
+with a `mut self` method cannot provide an operation that uses a capability of
+its caller, because that capability could reach the implementation again.
+
 A `provide` block holds each implementation for the entire block. A named
 implementation is borrowed for reading, `mut` borrows it exclusively, and
 `own` transfers the value into the block. A temporary implementation also
@@ -1966,6 +1972,8 @@ Executable code resolves these names as ordinary values.
 | `old(expr)` | Entry value of `expr` in `ensures` and `cost` |
 | `identical(a, b)` | Value identity for any type |
 | `xs.model()` | Mathematical `Sequence`, `FiniteSet`, or `FiniteMap` view of a collection |
+
+A quantifier in code evaluates its collection once, before the first element.
 
 Collection equality agrees with equality of the models. A `Sequence` compares
 elements in order. A `FiniteSet` compares elements regardless of order. A

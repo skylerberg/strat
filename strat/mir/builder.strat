@@ -663,13 +663,6 @@ fn borrows_plain(
     && !(call.arguments[index + 1..].any(fn(later) { writes(typing, later, written) }))
 }
 
-fn find_parameter_type(typing: typing_module.Typing, substitution: List[types.Argument], declared: types.Type) -> types.Type
-  uses Panic
-{
-  if substitution.is_empty() { return typing.normalize(declared) }
-  typing.normalize(types.substitute(substitution, declared))
-}
-
 fn lower_argument(
   typing: typing_module.Typing,
   emitter: mut emitter_module.Emitter,
@@ -735,9 +728,9 @@ fn lower_call(
   let target = lower_callee(typing, mut emitter, mut lambdas, call.callee)?
   let contract = find_signature(typing, call.callee, target)
   let substitution = list_substitution(call.callee)
-  let output = if typing.hides_views { find_parameter_type(typing, substitution, contract.result_type()) } else { copy expected }
+  let output = if typing.hides_views { typing.instantiate(substitution, contract.result_type()) } else { copy expected }
   let parameter_types = call.arguments.enumerate().map(fn((index, _)) {
-    find_parameter_type(typing, substitution, contract.parameter_type(index))
+    typing.instantiate(substitution, contract.parameter_type(index))
   })
   let result_sources = if typing.carries_views(output) {
     let carried_types = call.arguments.enumerate().map(fn((index, argument)) {
@@ -957,14 +950,11 @@ fn call_index(
 {
   let definition = typing.definitions.functions[method.target]
   let Method(receiver: parameter, ..) = definition.kind else { Panic.crash("expected an index method") }
-  let result = type_properties.normalize(
-    fn(id) { Some(typing.definitions.types.get(id)?.facts) }, typing.bounds,
-    types.substitute(method.substitution, definition.result),
-  )
+  let result = typing.instantiate(method.substitution, definition.result)
   let local = mut emitter.allocate_temporary(result, origin)
   let borrowed = mir.Operand.Borrow(place: copy receiver, operand_type: copy receiver_type, mode: parameter.mode, origin)
   let key_parameter = definition.parameters[0].type
-  let key_type = find_parameter_type(typing, method.substitution, key_parameter.type)
+  let key_type = typing.instantiate(method.substitution, key_parameter.type)
   let passed_key = pass_as(typing, mut emitter, own key, key_parameter.mode, key_type, origin)
   let arguments = [make_call_argument(parameter.mode, own borrowed), make_call_argument(key_parameter.mode, own passed_key)]
   let sources = if typing.carries_views(result) {
@@ -2226,19 +2216,21 @@ fn lower_expression(
     Provide(providers: implementations, body) => {
       let body_scope = extension_scope.or(emitter.scopes.top())
       let provided_list = evaluate_in_order[core.Provider, mir.Provided](mut emitter, mut lambdas, implementations, evaluate: fn(inner, inner_lambdas, loans, _, implementation) {
-        let value = if implementation.value.kind is BorrowMut(place) {
-          borrow_mutably(lower_place(typing, mut inner, mut inner_lambdas, place, None)?, place.value_type(), implementation.origin)
-        } else { enter_operand(lower_expression(typing, mut inner, mut inner_lambdas, implementation.value, None)?) }
-        let storage = if implementation.mode is Own && value is Use(..) && inner.cfg.temporary_of_operand(value) is None {
+        let provides = list_provisions(typing.definitions, implementation)
+        let mode = implementation.mode
+        let lowered = lower_argument(typing, mut inner, mut inner_lambdas, implementation.value, mode, can_borrow: false, None)?
+        let wanted = typing.find_implementing_type(provides[0])
+        let value = pass_as(typing, mut inner, own lowered, mode, wanted, implementation.origin)
+        let storage = if mode is Own && value is Use(..) && inner.cfg.temporary_of_operand(value) is None {
           mut inner.hold_rvalue(implementation.value.type, implementation.origin,
             mir.Rvalue.Operand(value: own value))?
         } else { own value }
         Some(
           mir.Provided(
             receiver: copy implementation.receiver,
-            mode: implementation.mode,
+            mode,
             value: mut loans.step(mut inner, own storage, implementation.origin),
-            provides: list_provisions(typing.definitions, implementation),
+            own provides,
             origin: implementation.origin,
           ),
         )
@@ -2776,7 +2768,7 @@ fn lower_statement(
       let arguments = evaluate_in_order[view core.Expression, mir.Argument](mut emitter, mut lambdas, operands, fn(inner, closures, loans, position, operand) {
         let mode, parameter_type = callee_module.parameter(definition, position)
         let argument = lower_argument(typing, mut inner, mut closures, operand, mode, can_borrow: false, None)?
-        let wanted = find_parameter_type(typing, setter.substitution, parameter_type)
+        let wanted = typing.instantiate(setter.substitution, parameter_type)
         let passed = pass_as(typing, mut inner, own argument, mode, wanted, operand.origin)
         let held = mut loans.step(mut inner, own passed, operand.origin)
         Some(make_call_argument(mode, own held))
@@ -2849,12 +2841,12 @@ fn lower_loop_element(
   typing: typing_module.Typing,
   emitter: mut emitter_module.Emitter,
   lambdas: mut List[mir.LambdaBody[mir.Written]],
-  collection: core.Place,
-  element: core.Place,
-  mode: language.Mode,
+  elements: core.Iteration.Elements,
+  element_type: types.Type,
 ) -> Option[(mir.Place, mir.LoopElements)]
   uses Panic, RunForever
 {
+  let (collection, element, mode, ..) = elements
   let Some((kind: Index(node, index, access), origin, ..)) = element.projections.last() else {
     Panic.crash("expected an indexed loop element")
   }
@@ -2878,7 +2870,8 @@ fn lower_loop_element(
   let _ = mut emitter.start_loan(make_borrow(collection, sequence, mode),
     mode, duration: mir.LoanDuration.LoopBody, origin,
   )
-  Some((own place, mir.LoopElements(element: own source, collection: own sequence)))
+  let (restated, _) = restate_place(typing, mut emitter, own place, expected: element_type, origin)
+  Some((own restated, mir.LoopElements(element: own source, collection: own sequence)))
 }
 
 fn lower_range_bounds(
@@ -2992,16 +2985,13 @@ fn lower_statement_for(
     )
     Elements as elements => {
       mut emitter.scopes.add_source(elements.position.id, part)
-      if lower_loop_element(typing, mut emitter, mut lambdas, elements.collection, elements.element, elements.mode)
-        is Some((element_place, loop_elements))
-      {
+      if lower_loop_element(typing, mut emitter, mut lambdas, elements, pattern.type) is Some((element_place, loop_elements)) {
         iterated_elements = Some(own loop_elements)
-        let (matched, _) = restate_place(typing, mut emitter, own element_place, expected: pattern.type, origin)
         match_patterns(
           typing,
           mut emitter,
           [copy pattern],
-          [scrutinee_of_pattern(matched, pattern)],
+          [scrutinee_of_pattern(element_place, pattern)],
           decisions.Refutation.Irrefutable,
           origin,
           binding: PatternBinding.AsWritten,
@@ -3148,7 +3138,7 @@ fn lower_quantifier_loop(
     )
     OverElements(pattern, elements) => {
       mut emitter.scopes.add_source(elements.position.id, part)
-      match lower_loop_element(typing, mut emitter, mut lambdas, elements.collection, elements.element, elements.mode) {
+      match lower_loop_element(typing, mut emitter, mut lambdas, elements, pattern.type) {
         Some((element_place, loop_elements)) => {
           iterated_elements = Some(own loop_elements)
           match_patterns_value(
@@ -3322,10 +3312,8 @@ fn lower_lambda(
       mir.Capture(own place, own borrowed_places, access: capture.access),
     )
   }
-  let lambda = mir.LambdaBody.from_fields(
-    body: own lambda_body,
-    captures: own capture_locals,
-    function_type: copy function_type,
+  let lambda = typing.make_lambda(
+    own lambda_body, captures: own capture_locals, function_type: copy function_type,
   ).unwrap_or_else(fn(message) { Panic.crash("compiler bug in MIR: ${message}") })
   let index = lambdas.length()
   mut lambdas.push(own lambda)
