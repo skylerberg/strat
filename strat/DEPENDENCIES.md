@@ -95,27 +95,36 @@ and repeat resolution. A failure invalidates its previous success.
 Lookup facts can invalidate a previous rejection when the missing
 declaration appears.
 
-The database stores Core bodies,
-typed contracts and ownership facts even when a check skips proofs. It compares
-the body and ownership facts independently of the contract. The contract
-includes the defining equation of a transparent proof function. Proofs
-that rely on a specification wait for its typed contract. A contract edit
-invalidates those proofs without scheduling inference in callers. Proofs
-that rely on a whole definition depend on both its contract and its body.
+The database keeps the previous Core of a pending definition. `write_core`
+compares it with the new Core, and discards results in the transaction that
+stores the new Core:
 
-The reverse reference closure carries body and cost changes separately. A function with a declared
-allocation bound can return a different integer without affecting the cost
-of a call. A changed contract or changed run sites can affect that cost.
-The prover can infer allocations from implementations of `Default`,
-`Equal`, `Hash` and `Ordered`. A changed implementation body therefore
-affects those costs even when the signature stays equal. Missing run
-information requires conservative invalidation. Evaluation still depends
-on the executable body in all these cases.
+- A definition whose Core is identical keeps its results, such as after an edit
+  that only changes the layout of its source.
+- A definition whose Core changed starts one walk over the stored edges. The
+  walk follows a changed interface through signatures, and a changed body
+  through calls, evaluations and proofs. A definition that the walk reaches
+  loses its ownership facts, evaluations, proof and C fragments.
 
-A change can affect several paths through a recursive group. The traversal
-visits each definition at most once per change kind (body or cost).
-Only body changes invalidate lowered code, including when a proof
-also depends on a changed contract.
+| Change | Edges that the walk follows |
+|---|---|
+| Interface | `Signature` transitively, then `Signature`, `Body` and `ProofContract`, then `Evaluation` transitively |
+| Core | `ProofBody` |
+| Core | `Evaluation` transitively |
+| Core | `Reference` transitively, then `ProofEvaluation` and `ProofCost` |
+| Core | `NonAbortingCall` transitively, then `ProofNonAbortion` |
+| Core | `Signature`, `Body` and `Evaluation` transitively, for the results of tests |
+
+The interface of a function includes its contract, and the interface of a
+transparent proof function includes its body. The deletion of a definition
+starts the same walk before its edges are deleted.
+
+A result that exists is current, unless its definition waits for a new Core.
+Later passes compute the results that are missing and invalidate nothing. The
+exception is the C code of a foreign declaration, which is not part of Core.
+
+A stored edge describes the inputs of the stored result. The walk therefore
+follows the edges from before the change.
 
 ## Boundaries
 
