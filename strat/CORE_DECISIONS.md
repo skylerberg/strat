@@ -132,7 +132,7 @@ A break must allow a second loop to resume from the advanced cursor.
 | `Widen`, `Refine` | The checked change of type and any refinement obligation |
 | `ToView` | A view of an existing place or a materialized value |
 | `ToOwned` | Acquisition of the computed value into owned storage |
-| `RequireCopy` | A branch must leave its source available even if a move would otherwise be possible |
+| `RequireCopy` | An owned position reads a place without `own`. The source must stay available, so the type must be plain |
 
 Keep the last two separate until [MIR consumption](mir/builder.strat)
 can express both directly. Apply the shared type property rules for
@@ -158,6 +158,18 @@ only while selecting an element. A short-circuit connective checks its
 right operand only on the appropriate edge. Bindings introduced by a
 successful pattern test follow that edge. Preserve the evaluation order
 of scrutinees, guards and arm bodies. A failed guard continues matching.
+
+A read position gives its demand to the forms that select or build its
+value: branches, blocks, literals and constructors. A call computes a
+value of the plain parameter type. The elements of a list literal in a
+read position are views when a view of the element type is stored inline.
+A constructor of such a type builds the view itself from views of its
+fields, and allocates nothing.
+
+A contract records the variants that a Boolean result implies for a read
+input. The checker derives them once from the `ensures` clause when it
+prepares the signature. A caller narrows the argument of a condition the
+same way for a pending callee and a stored one.
 
 Keep one sequence literal with ordered elements and an applied result
 type. MIR chooses storage for arrays, empty lists and nonempty lists.
