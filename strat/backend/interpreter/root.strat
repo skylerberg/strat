@@ -3,7 +3,6 @@ use backend.object
 use backend.routines
 use backend.scalar
 use backend.signature
-use backend.sites
 use backend.ssa
 use backend.stack_slots
 use backend.symbol
@@ -550,7 +549,7 @@ public type Fault =
   | DoubleFree(address: UInt64)
   | InvalidFree(address: UInt64)
   | UnresolvedAddress(referent: symbol.Referent)
-  | UnknownFunction(symbol: symbol.Symbol, arguments: List[UInt64])
+  | UnknownFunction(symbol: symbol.Symbol, arguments: List[UInt64], origin: Option[ssa.Origin])
   | UnknownCode(address: UInt64)
   | UnknownStack(pointer: UInt64)
   | ReturnedFromStack
@@ -580,7 +579,7 @@ type Suspension =
   | Unstarted(entry: UInt64, argument: UInt64)
 
 type Progress =
-  | Called(callee: symbol.Referent, arguments: List[UInt64])
+  | Called(callee: symbol.Referent, arguments: List[UInt64], origin: Option[ssa.Origin])
   | TailCalled(callee: symbol.Referent, arguments: List[UInt64])
   | Returned(values: List[UInt64])
 
@@ -589,12 +588,13 @@ fn activate(
   memory: mut Memory,
   symbol: symbol.Symbol,
   arguments: List[UInt64],
+  origin: Option[ssa.Origin],
   checking: EffectChecking,
 ) -> Result[Activation, Fault]
   uses Panic
 {
   let Some(function) = functions.get(symbol) else {
-    return Err(Fault.UnknownFunction(symbol, arguments: copy arguments))
+    return Err(Fault.UnknownFunction(symbol, arguments: copy arguments, origin))
   }
   for value in function.values {
     if value is Computed(SymbolAddress(referent, ..)) {
@@ -751,13 +751,17 @@ fn run_step(
       }
       return Ok(StepOutcome.Continued([output]))
     }
-    Call(callee, arguments, effects, ..) => {
+    Call(callee, arguments, effects, site, ..) => {
       for contents in effects.reads {
         let _ = frame.require_current(function, contents)?
       }
       mut frame.consume_contents(function, effects.consumes)?
       let referent = resolve_callee(frame, function, memory, callee)?
-      return Ok(StepOutcome.Suspended(Progress.Called(callee: own referent, arguments: frame.words(arguments)?)))
+      let origin = match site {
+        Some(named) => Some(function.header.sites.site(named).origin)
+        None => None
+      }
+      return Ok(StepOutcome.Suspended(Progress.Called(callee: own referent, arguments: frame.words(arguments)?, origin)))
     }
   }
   Ok(StepOutcome.Continued([]))
@@ -928,7 +932,7 @@ fn switch_stack(
       let Some(Defined(symbol)) = copy memory.referents.get(entry) else {
         return Err(Fault.UnknownCode(entry))
       }
-      let first = activate(functions, mut memory, symbol, [argument], checking)?
+      let first = activate(functions, mut memory, symbol, [argument], origin: None, checking)?
       Ok(Stack(activations: [own first], belongs_to_host: false))
     }
   }
@@ -968,7 +972,7 @@ fn run_with(
 ) -> Result[List[UInt64], Fault]
   uses Panic, RunForever
 {
-  let first = activate(functions, mut memory, entry, arguments, checking)?
+  let first = activate(functions, mut memory, entry, arguments, origin: None, checking)?
   var stack = Stack(activations: [own first], belongs_to_host: true)
   while true {
     let top = stack.activations.length() - 1
@@ -1012,12 +1016,12 @@ fn run_with(
             }
           }
           Defined(symbol) => {
-            let called = activate(functions, mut memory, symbol, passed, checking)?
+            let called = activate(functions, mut memory, symbol, passed, origin: None, checking)?
             mut stack.activations.push(own called)
           }
         }
       }
-      Called(callee, arguments: passed) => match callee {
+      Called(callee, arguments: passed, origin) => match callee {
         Imported(imported) => {
           let returned = call_foreign(imported, passed, mut memory)
           mut stack.finish_call(functions, memory, returned)?
@@ -1031,7 +1035,7 @@ fn run_with(
         }
         Defined(Machine(RequireFeatures)) => mut stack.finish_call(functions, memory, returned: [])?
         Defined(symbol) => {
-          let called = activate(functions, mut memory, symbol, passed, checking)?
+          let called = activate(functions, mut memory, symbol, passed, origin, checking)?
           mut stack.activations.push(own called)
         }
       }
@@ -1482,37 +1486,9 @@ fn Owners.include_callee(mut self, callee: Owners, memory: Memory, listed: List[
 
 public type ReportKind = Panicked | FailedAssertion | ReachedTodo
 
-public type Report(kind: ReportKind, message: String, position: String)
+public type Report(kind: ReportKind, message: String, origin: Option[ssa.Origin])
 
 let int: scalar.Scalar = scalar.Scalar.Integer(scalar.Width.Bits32)
-let negative_int_bit: UInt64 = 0x8000_0000
-let extended_sign: UInt64 = 0xFFFF_FFFF_0000_0000
-
-fn Memory.read_text(self, start: UInt64) -> Option[String] {
-  var text: List[UInt8] = []
-  for offset in 0..self.bytes.length() {
-    let byte = copy self.bytes.get(integers.wrapping_add(start, offset))?
-    if byte == sites.text_terminator {
-      return String.from_utf8(own text).ok()
-    }
-    mut text.push(byte)
-  }
-  None
-}
-
-fn Memory.follow_reference(self, location: UInt64) -> Option[UInt64] {
-  let distance = self.read_scalar(int, location)?
-  let extended = if (distance & negative_int_bit) == 0 { distance } else { distance | extended_sign }
-  Some(integers.wrapping_add(location, extended))
-}
-
-fn Memory.read_position(self, site: UInt64) -> Option[String] {
-  let file = self.follow_reference(integers.wrapping_add(site, sites.file_reference_offset))?
-  let coordinates = self.follow_reference(integers.wrapping_add(site, sites.coordinates_reference_offset))?
-  let name = self.read_text(file)?
-  let place = self.read_text(coordinates)?
-  Some("${name}${place}")
-}
 
 fn find_kind(called: symbol.Symbol) -> Option[ReportKind] {
   if called == routines.routine_symbol(routines.Routine.Panic) {
@@ -1526,19 +1502,22 @@ fn find_kind(called: symbol.Symbol) -> Option[ReportKind] {
   }
 }
 
+fn find_failure(called: symbol.Symbol) -> Option[routines.Failure] {
+  for failure in routines.list_failures() {
+    if called == routines.routine_symbol(routines.Routine.Fail(failure)) { return Some(failure) }
+  }
+  None
+}
+
 public fn Memory.read_report(self, fault: Fault) -> Option[Report] {
-  let UnknownFunction(symbol: called, arguments) = fault else {
+  let UnknownFunction(symbol: called, arguments, origin) = fault else {
     return None
+  }
+  if find_failure(called) is Some(failure) {
+    return Some(Report(kind: ReportKind.Panicked, message: failure.message(), origin))
   }
   let kind = find_kind(called)?
   let start = copy arguments.get(0)?
   let length = copy arguments.get(1)?
-  let site = copy arguments.get(2)?
-  Some(
-    Report(
-      kind,
-      message: String.from_utf8(self.read_bytes(start, count: length)?).ok()?,
-      position: self.read_position(site)?,
-    ),
-  )
+  Some(Report(kind, message: String.from_utf8(self.read_bytes(start, count: length)?).ok()?, origin))
 }
