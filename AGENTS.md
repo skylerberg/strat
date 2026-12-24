@@ -267,10 +267,9 @@ export STRAT_CC="$(xcrun --find clang)"
 export STRAT_CFLAGS="-isysroot $(xcrun --show-sdk-path)"
 ```
 
-Both variables are part of the fingerprint that names a compiled object, so
-changing them never reuses a stale object. Do not set the SDK through
-`SDKROOT`: the fingerprint leaves it out, so an object compiled against
-another SDK is reused.
+Both variables are part of the fingerprint that names a compiled object, as are
+`SDKROOT` and the variables that name directories of headers, such as `CPATH`,
+so changing them never reuses a stale object.
 
 ## The code database
 
