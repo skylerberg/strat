@@ -1,3 +1,4 @@
+use backend.callables
 use backend.callables.ownership
 use backend.emission
 use backend.emission.naming
@@ -5,13 +6,23 @@ use backend.layout
 use backend.lowering.places
 use backend.type_layouts
 use backend.values
-use core.types
+use core
 use mir.mir
-use type_properties
+use standard.ordering
 
 type Part(layout: layout.Layout, position: values.Position)
 
 type Holder(referent: values.Referent, views_elements: Bool)
+
+internal type Origins(
+  dependencies: view mir.BodyDependencies, named: Map[UInt64, List[mir.Source]], effects: callables.CaptureEffects,
+)
+
+type Lenders(bound: List[mir.Source], unbound: List[mir.Source])
+
+type Loan(holders: List[Holder], lenders: Lenders)
+
+type Borrower(referent: values.Referent, path: List[mir.PathPart])
 
 fn Part.enter(
   self, layouts: layout.Layouts, writer: mut emission.Writer, step: mir.PathPart,
@@ -59,15 +70,137 @@ fn Part.list_origins(
   self.list_pointees(layouts, mut writer).map(fn(pointee) { copy pointee.referent })
 }
 
+fn describe_projection(projection: mir.Projection) -> mir.PathPart {
+  match projection {
+    Field(field) => mir.PathPart.Field(field)
+    TupleElement(index) => mir.PathPart.TupleElement(index)
+    VariantField(variant, field) => mir.PathPart.VariantField(variant, field)
+    DerefMut => mir.PathPart.DerefMut
+    DerefView => mir.PathPart.DerefView
+    Element(..) | Range(..) => mir.PathPart.Elements
+  }
+}
+
+fn describe_place(place: mir.Place) -> mir.Source {
+  let root = match place.root {
+    Local(local) => mir.SourceRoot.Storage(local)
+    Constant(_) | Literal(..) => mir.SourceRoot.Static
+  }
+  mir.Source(root, path: place.projections.map(describe_projection))
+}
+
+internal fn Origins.of_body(
+  body: mir.Body[mir.Executable], dependencies: view mir.BodyDependencies, effects: callables.CaptureEffects,
+) -> Origins
+  views in dependencies
+{
+  var places: Map[UInt64, List[mir.Source]] = [:]
+  for block in body.blocks {
+    for statement in block.statements {
+      if statement.kind is Run(Bind(local, source, ..)) {
+        mut places.get_or_insert(local, default: []).push(describe_place(source))
+      }
+    }
+  }
+  Origins(dependencies, named: own places, effects)
+}
+
+fn is_name(info: mir.LocalInfo) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  match info.holding {
+    Place | PlaceAddress => true
+    Value | ViewedPlace => false
+  }
+}
+
+fn may_meet(first: List[mir.PathPart], second: List[mir.PathPart]) -> Bool
+  cost allocations == 0
+{
+  for index in 0..ordering.min(first.length(), second.length())
+    cost allocations == 0
+  {
+    match first[index], second[index] {
+      Field(left), Field(right) => if left != right { return false }
+      TupleElement(left), TupleElement(right) => if left != right { return false }
+      VariantField(variant: left_variant, field: left), VariantField(variant: right_variant, field: right) =>
+        if left_variant != right_variant { return true } else if left != right { return false }
+      left, right => if left != right { return true }
+    }
+  }
+  true
+}
+
+fn Origins.list_sources_behind(self, source: mir.Source, body: mir.Body[mir.Executable]) -> List[mir.Source]
+  uses Panic
+{
+  match source.root {
+    Static | External => []
+    Incoming(local) => self.dependencies.locals[local].behind.map(fn(dependency) { copy dependency.source })
+    Storage(local) => {
+      let recorded = self.dependencies.locals[local]
+      var sources: List[mir.Source] = []
+      if is_name(body.locals[local]) && self.named.get(local) is Some(named) {
+        for place in named {
+          var path = copy place.path
+          mut path.append_items(source.path)
+          mut sources.push(mir.Source(root: place.root, own path))
+        }
+      }
+      for listed in [recorded.held, recorded.behind] {
+        for dependency in listed {
+          if may_meet(dependency.path, source.path) { mut sources.push(copy dependency.source) }
+        }
+      }
+      own sources
+    }
+  }
+}
+
+fn is_bound(locals: places.Locals, source: mir.Source) -> Bool
+  cost allocations == 0
+{
+  match source.root {
+    Static | External => true
+    Storage(local) | Incoming(local) => locals.bindings.get(local) is Some(At(_) | Through(_))
+  }
+}
+
+fn Origins.find_lenders(self, locals: places.Locals, source: mir.Source) -> Lenders
+  uses Panic, RunForever
+{
+  if is_bound(locals, source) { return Lenders(bound: [copy source], unbound: []) }
+  var lenders = Lenders(bound: [], unbound: [])
+  var seen: Set[mir.Source] = [copy source]
+  var pending = [copy source]
+  while mut pending.try_pop() is Some(lender) {
+    if is_bound(locals, lender) {
+      mut lenders.bound.push(own lender)
+      continue
+    }
+    for beneath in self.list_sources_behind(lender, locals.body) {
+      if mut seen.insert_new(copy beneath) { mut pending.push(copy beneath) }
+    }
+    let is_named = lender.root is Storage(local) && !(locals.body.locals[local].holding is Value)
+    if !is_named { mut lenders.unbound.push(own lender) }
+  }
+  own lenders
+}
+
 fn find_part(
   layouts: mut type_layouts.TypeLayouts, writer: mut emission.Writer, locals: places.Locals, local: UInt64,
 ) -> Option[Part]
   uses Panic, RunForever
 {
-  if !(locals.bindings.get(local) is Some(At(_))) { return None }
+  let position = match locals.bindings.get(local) {
+    Some(At(location)) => location.position()
+    Some(Through(pointer)) => pointer.position().follow(mut writer)
+    Some(Viewed(_)) | None => return None
+  }
   let held = mut layouts.find(locals.body.locals[local].local_type)
   if held.size == 0 { return None }
-  Some(Part(layout: held, position: locals.locate(mut layouts, mut writer, local).position()))
+  Some(Part(layout: held, own position))
 }
 
 fn list_origins(
@@ -93,72 +226,181 @@ fn list_origins(
   }
 }
 
-fn may_modify_captures(layouts: type_layouts.TypeLayouts, type: types.Type) -> Bool
-  uses Panic
-{
-  type_properties.may_invoke_mut(
-    type_properties.carriers(fn(id) { Some(layouts.definitions().types.get(id)?.facts) }, type),
-  )
-}
-
-fn may_hold_function(target: layout.PointerKind) -> Bool
-  cost time O(1)
-  cost allocations == 0
-{
-  match target {
-    Environment => true
-    Elements(beneath, ..) | Box(beneath, ..) | Shared(beneath, ..) | View(beneath) | Mutable(beneath) =>
-      beneath.borrowed is Mutable
-    Code | Raw => false
-  }
-}
-
-internal fn relate_shared_captures(
-  layouts: mut type_layouts.TypeLayouts, writer: mut emission.Writer, locals: places.Locals, incoming: List[UInt64],
-)
+fn list_holders(
+  layouts: mut type_layouts.TypeLayouts, writer: mut emission.Writer, part: Part, dependency: mir.Dependency,
+) -> List[Holder]
   uses Panic, RunForever
 {
-  var shared: List[naming.PlaceId] = []
-  for local in incoming {
-    if !may_modify_captures(layouts, locals.body.locals[local].local_type) { continue }
-    let Some(part) = find_part(mut layouts, mut writer, locals, local) else { continue }
-    for pointee in part.list_pointees(layouts.layouts(), mut writer) {
-      if may_hold_function(pointee.target) { mut shared.push(pointee.referent.contents(mut writer)) }
-    }
-  }
-  if shared.is_empty() { return }
-  for local in incoming {
-    let (kind, local_type, ..) = locals.body.locals[local]
-    if kind is Captured(access: Exclusive, ..) && locals.bindings.get(local) is Some(At(location)) {
-      let bytes = (mut layouts.find(local_type)).size
-      if bytes > 0 { mut shared.push(location.reach(mut writer, bytes)) }
-    }
-  }
-  values.relate_each(mut writer, shared)
+  let reached = part.descend(layouts.layouts(), mut writer, dependency.path)
+  reached.list_pointees(layouts.layouts(), mut writer).filter_map(fn((target, referent)) {
+    if !ownership.needs_provenance(target) { return None }
+    Some(Holder(referent: copy referent, views_elements: target is Elements(beneath, ..) && beneath.holds_nothing()))
+  })
 }
 
-internal fn relate_local(
+fn list_pointer_loans(
   layouts: mut type_layouts.TypeLayouts,
   writer: mut emission.Writer,
   locals: places.Locals,
-  dependencies: mir.BodyDependencies,
+  origins: Origins,
   local: UInt64,
+) -> List[Loan]
+  uses Panic, RunForever
+{
+  let Some(part) = find_part(mut layouts, mut writer, locals, local) else { return [] }
+  let recorded = origins.dependencies.locals[local]
+  var loans: List[Loan] = []
+  for listed in [recorded.held, recorded.behind] {
+    for dependency in listed {
+      let holders = list_holders(mut layouts, mut writer, part, dependency)
+      if !holders.is_empty() {
+        mut loans.push(Loan(own holders, lenders: origins.find_lenders(locals, dependency.source)))
+      }
+    }
+  }
+  own loans
+}
+
+fn list_storage_loans(
+  layouts: mut type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  locals: places.Locals,
+  origins: Origins,
+  local: UInt64,
+) -> List[Loan]
+  uses Panic, RunForever
+{
+  if !is_name(locals.body.locals[local]) { return [] }
+  let Some(part) = find_part(mut layouts, mut writer, locals, local) else { return [] }
+  let storage = values.Referent.Named(part.position.name(mut writer, part.layout.size))
+  (copy origins.named.get(local)).unwrap_or([]).map(fn(source) {
+    let holder = Holder(referent: copy storage, views_elements: false)
+    Loan(holders: [own holder], lenders: origins.find_lenders(locals, source))
+  })
+}
+
+fn relate_loans(
+  layouts: mut type_layouts.TypeLayouts, writer: mut emission.Writer, locals: places.Locals, loans: List[Loan],
 )
   uses Panic, RunForever
 {
-  let Some(part) = find_part(mut layouts, mut writer, locals, local) else { return }
-  let recorded = dependencies.locals[local]
-  for listed in [recorded.held, recorded.behind] {
-    for dependency in listed {
-      let reached = part.descend(layouts.layouts(), mut writer, dependency.path)
-      for pointee in reached.list_pointees(layouts.layouts(), mut writer) {
-        if !ownership.needs_provenance(pointee.target) { continue }
-        let views_elements = pointee.target is Elements(beneath, ..) && beneath.holds_nothing()
-        let holder = Holder(referent: copy pointee.referent, views_elements)
-        for origin in list_origins(mut layouts, mut writer, locals, dependency.source, holder) {
+  for (holders, lenders) in loans {
+    for holder in holders {
+      for lender in lenders.bound {
+        for origin in list_origins(mut layouts, mut writer, locals, lender, holder) {
           if origin != holder.referent { values.relate_reached(mut writer, holder.referent, origin) }
         }
       }
     }
   }
+}
+
+internal fn relate_bound(
+  layouts: mut type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  locals: places.Locals,
+  origins: Origins,
+  local: UInt64,
+)
+  uses Panic, RunForever
+{
+  let loans = list_pointer_loans(mut layouts, mut writer, locals, origins, local)
+  relate_loans(mut layouts, mut writer, locals, loans)
+}
+
+internal fn relate_received(
+  layouts: mut type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  locals: places.Locals,
+  origins: Origins,
+  local: UInt64,
+)
+  uses Panic, RunForever
+{
+  let stored = list_storage_loans(mut layouts, mut writer, locals, origins, local)
+  relate_loans(mut layouts, mut writer, locals, stored)
+  relate_bound(mut layouts, mut writer, locals, origins, local)
+}
+
+fn Origins.is_shared_by_callers(self, definitions: core.Program, body: mir.Body[mir.Executable], root: mir.SourceRoot) -> Bool
+  uses Panic
+{
+  match root {
+    Storage(local) => body.locals[local].kind is Captured(access: Exclusive, ..)
+    Incoming(local) => callables.may_modify_captures(definitions, body.locals[local].local_type, self.effects)
+    Static | External => false
+  }
+}
+
+fn list_shared_captures(
+  layouts: mut type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  locals: places.Locals,
+  origins: Origins,
+  captured: List[UInt64],
+) -> List[naming.PlaceId]
+  uses Panic, RunForever
+{
+  var shared: List[naming.PlaceId] = []
+  for local in captured {
+    let Some(part) = find_part(mut layouts, mut writer, locals, local) else { continue }
+    if origins.is_shared_by_callers(layouts.definitions(), locals.body, mir.SourceRoot.Incoming(local)) {
+      for pointee in part.list_pointees(layouts.layouts(), mut writer) {
+        if ownership.may_lead_to_captures(pointee.target) { mut shared.push(pointee.referent.contents(mut writer)) }
+      }
+    }
+    if origins.is_shared_by_callers(layouts.definitions(), locals.body, mir.SourceRoot.Storage(local)) {
+      let storage = part.position.name(mut writer, part.layout.size)
+      mut shared.push(mut writer.reach(storage))
+    }
+  }
+  own shared
+}
+
+internal fn relate_captures_of_closure(
+  layouts: mut type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  locals: places.Locals,
+  origins: Origins,
+  captured: List[UInt64],
+)
+  uses Panic, RunForever
+{
+  let shared = list_shared_captures(mut layouts, mut writer, locals, origins, captured)
+  values.relate_each(mut writer, shared)
+}
+
+internal fn relate_captures_of_task(
+  layouts: mut type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  locals: places.Locals,
+  origins: Origins,
+  captured: List[UInt64],
+  entry_locals: List[UInt64],
+)
+  uses Panic, RunForever
+{
+  let received = captured.filter(fn(local) { entry_locals.contains(local) })
+  var shared = list_shared_captures(mut layouts, mut writer, locals, origins, received)
+  var borrowers: Map[mir.SourceRoot, List[Borrower]] = [:]
+  for local in captured {
+    var loans = list_storage_loans(mut layouts, mut writer, locals, origins, local)
+    mut loans.append(list_pointer_loans(mut layouts, mut writer, locals, origins, local))
+    for (holders, lenders) in loans {
+      for lender in lenders.unbound {
+        let is_shared = origins.is_shared_by_callers(layouts.definitions(), locals.body, lender.root)
+        let earlier = mut borrowers.get_or_insert(lender.root, default: [])
+        for holder in holders {
+          if is_shared { mut shared.push(holder.referent.reach(mut writer)) }
+          for borrower in earlier {
+            if may_meet(borrower.path, lender.path) {
+              values.relate_reached(mut writer, borrower.referent, holder.referent)
+            }
+          }
+          mut earlier.push(Borrower(referent: copy holder.referent, path: copy lender.path))
+        }
+      }
+    }
+  }
+  values.relate_each(mut writer, shared)
 }
