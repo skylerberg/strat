@@ -2,6 +2,7 @@ use backend.block_layout
 use backend.meaning
 use backend.object
 use backend.registers
+use backend.registers.frames
 use backend.scalar
 use backend.signature
 use backend.ssa
@@ -16,7 +17,13 @@ type Base =
   | FramePointer
   | Value(register: registers.VirtualRegister)
 
-type Address(base: Base, index: Option[registers.VirtualRegister], bits: UInt32)
+type Address(base: Base, index: Option[registers.VirtualRegister], bits: UInt32, frameless_bits: Option[UInt32])
+
+type StackUse =
+  | Unused
+  | Accessed
+  | Exposed
+  | CallerArea(frameless_bits: Option[UInt32])
 
 let add_immediate: UInt32 = 0x9100_0000
 let subtract_immediate: UInt32 = 0xD100_0000
@@ -36,8 +43,12 @@ fn Base.bits(self) -> UInt32 {
   }
 }
 
-fn Base.is_on_stack(self) -> Bool {
-  self is StackPointer | FramePointer
+fn Base.exposure(self) -> StackUse {
+  match self {
+    StackPointer => StackUse.Exposed
+    FramePointer => StackUse.CallerArea(frameless_bits: None)
+    Value(_) => StackUse.Unused
+  }
 }
 
 fn Base.parts(self) -> List[Part] {
@@ -48,7 +59,19 @@ fn Base.parts(self) -> List[Part] {
 }
 
 fn encode_based(bits: UInt32, base: Base, parts: List[Part]) -> Instruction {
-  encode_parts(bits | base.bits(), parts, reference: None) with (uses_stack: base.is_on_stack())
+  encode_parts(bits | base.bits(), parts, reference: None) with (stack: base.exposure())
+}
+
+fn access(operation: UInt32, address: Address, parts: List[Part]) -> Instruction {
+  let instruction = encode_based(operation | address.bits, address.base, parts)
+  match address.base {
+    StackPointer => (own instruction) with (stack: StackUse.Accessed)
+    FramePointer => {
+      let frameless_bits = address.frameless_bits.map(fn(bits) { operation | bits | Base.StackPointer.bits() })
+      (own instruction) with (stack: StackUse.CallerArea(frameless_bits))
+    }
+    Value(_) => own instruction
+  }
 }
 
 fn add_immediate_to_base(bits: UInt32, destination: registers.VirtualRegister, base: Base) -> Instruction {
@@ -173,10 +196,15 @@ fn displace(
   requires bytes > 0
 {
   if encode_displacement(displacement, bytes) is Some(bits) {
-    Address(base, index: None, bits)
+    let frameless_bits = if base is FramePointer {
+      encode_displacement(integers.wrapping_add(displacement, -frame_record_displacement), bytes)
+    } else {
+      None
+    }
+    Address(base, index: None, bits, frameless_bits)
   } else {
     let index = load_integer(mut supply, mut code, displacement.to_unsigned_bits())
-    Address(base, index: Some(index), bits: register_offset)
+    Address(base, index: Some(index), bits: register_offset, frameless_bits: None)
   }
 }
 
@@ -226,6 +254,7 @@ fn select_address(
         base: Base.Value(use_value(values, mut supply, mut code, base)),
         index: Some(use_value(values, mut supply, mut code, index)),
         bits: register_offset | (if stride == 1 { 0 } else { scaled_index }),
+        frameless_bits: None,
       )
     }
     if values.has_one_user(place.base) {
@@ -290,18 +319,18 @@ fn Address.parts(self) -> List[Part] {
 fn load(type: scalar.Scalar, destination: registers.VirtualRegister, address: Address) -> Instruction {
   var parts = [writes(destination)]
   mut parts.append(address.parts())
-  encode_based(encode_access(type) | load_access | address.bits, address.base, parts)
+  access(encode_access(type) | load_access, address, parts)
 }
 
 fn store(type: scalar.Scalar, source: Option[registers.VirtualRegister], address: Address) -> Instruction {
-  let bits = encode_access(type) | address.bits
+  let operation = encode_access(type)
   var parts = address.parts()
   match source {
     Some(register) => {
       mut parts.push(reads(register, destination_field))
-      encode_based(bits, address.base, parts)
+      access(operation, address, parts)
     }
-    None => encode_based(bits | zero_register, address.base, parts)
+    None => access(operation | zero_register, address, parts)
   }
 }
 
@@ -379,7 +408,7 @@ public fn generate_with_clobbers(
     )
   }
   let clobbers = compute_clobbers(problem, code, proposal, frame, described, callee_clobbers)
-  let emitted = emit_program(own code, proposal, constants, frame, identity)
+  let emitted = emit_program(problem, own code, proposal, constants, frame, identity)
   let Some(assembly) = own emitted else {
     Panic.crash("the emission of arm64 code has no encoding for ${name}")
   }
@@ -485,7 +514,7 @@ fn atomic_update(
     fixed: [],
     clobbers: [],
     own words,
-    uses_stack: false,
+    stack: StackUse.Unused,
   )
 }
 
@@ -505,7 +534,7 @@ fn atomic_compare_exchange(
       ],
       fixed: [],
       clobbers: [],
-      uses_stack: false,
+      stack: StackUse.Unused,
       words: [
         Word(
           bits: compare_and_swap,
@@ -524,7 +553,7 @@ fn atomic_compare_exchange(
     operands: [early_output(output), late_input(address), late_input(expected), late_input(desired)],
     fixed: [],
     clobbers: [],
-    uses_stack: false,
+    stack: StackUse.Unused,
     words: [
       Word(
         bits: load_exclusive,
@@ -1010,6 +1039,7 @@ let branch_to_tail_register: UInt32 = 0xD61F_01E0
 let branch_with_link: UInt32 = 0x9400_0000
 let branch_with_link_to_register: UInt32 = 0xD63F_0000
 let frame_record_bytes: UInt64 = 16
+let frame_record_displacement: Int64 = 16
 
 fn fixed_input(register: registers.VirtualRegister, place: registers.PhysicalRegister) -> registers.FixedOperand {
   registers.FixedOperand(operand: registers.Operand.Input(register), register: place)
@@ -1035,7 +1065,7 @@ fn call_symbol(
     operands: [],
     own fixed,
     own clobbers,
-    uses_stack: false,
+    stack: StackUse.Unused,
     words: [
       Word(
         bits: branch_with_link,
@@ -1058,7 +1088,7 @@ fn call_address(
     operands: [reads(address, first_field).operand],
     own fixed,
     own clobbers,
-    uses_stack: false,
+    stack: StackUse.Unused,
     words: [
       Word(
         bits: branch_with_link_to_register,
@@ -1682,10 +1712,7 @@ fn compute_clobbers(
       }
     }
   }
-  if needs_frame(code, frame) {
-    let saved_mask = mask_of_registers(frame.saved) | register_mask(link_register)
-    mask = mask & ~saved_mask
-  }
+  mask = mask & ~(mask_of_registers(frame.saved) | register_mask(link_register))
   for block in code.blocks {
     if block.exit is TailCall(target, ..) {
       mask = mask | match target {
@@ -2139,7 +2166,7 @@ fn copy_inline(target: CopyPlace, source: CopyPlace, bytes: UInt64, can_overlap:
       [copy_scratch_register(3)]
     },
     words: own words,
-    uses_stack: !(source.base is Value(_) && target.base is Value(_)),
+    stack: if source.base is Value(_) && target.base is Value(_) { StackUse.Unused } else { StackUse.Accessed },
   )
 }
 
@@ -2235,7 +2262,7 @@ fn list_exit_reads(exit: Exit) -> registers.Reads {
   }
 }
 
-type CodeStep(words: List[Word], call_sites: List[ssa.Origin], uses_stack: Bool, is_call: Bool)
+type CodeStep(words: List[Word], call_sites: List[ssa.Origin], stack: StackUse, is_call: Bool)
 
 type CodeExit =
   | Goto(target: UInt64)
@@ -2256,10 +2283,10 @@ type SeparatedStep(operands: registers.Step, code: CodeStep)
 fn separate_instruction(located: own LocatedInstruction) -> SeparatedStep {
   let (instruction, call_sites) = own located
   let is_call = instruction.is_call()
-  let (operands, fixed, clobbers, words, uses_stack) = own instruction
+  let (operands, fixed, clobbers, words, stack) = own instruction
   SeparatedStep(
     operands: registers.Step(registers: own operands, places: [], own fixed, clobbers: mask_of_registers(clobbers)),
-    code: CodeStep(own words, own call_sites, uses_stack, is_call),
+    code: CodeStep(own words, own call_sites, own stack, is_call),
   )
 }
 
@@ -2271,7 +2298,9 @@ fn forget_register(test: Test[registers.VirtualRegister]) -> Test[Unit] {
   }
 }
 
-type BlockConstant(register: registers.VirtualRegister, words: List[Word], before_step: UInt64)
+type Constant(words: List[Word], stack: StackUse)
+
+type BlockConstant(register: registers.VirtualRegister, value: Constant, before_step: UInt64)
 
 type SeparatedBlock(rank: UInt64, operands: registers.Block, code: CodeBlock, constants: List[BlockConstant])
 
@@ -2306,8 +2335,9 @@ fn separate_block(
   var constants: List[BlockConstant] = []
   for instruction in own located {
     if find_constant(instruction.instruction, rematerializable) is Some(register) {
-      let words = copy instruction.instruction.words
-      mut constants.push(BlockConstant(register, own words, before_step: steps.length()))
+      let (words, stack, ..) = own instruction.instruction
+      let value = Constant(own words, own stack)
+      mut constants.push(BlockConstant(register, own value, before_step: steps.length()))
       continue
     }
     let (operands, code: step) = separate_instruction(own instruction)
@@ -2380,7 +2410,7 @@ fn rank_blocks(order: List[UInt64], count: UInt64) -> List[UInt64]
 
 type RankedBlock(rank: UInt64, operands: registers.Block)
 
-type Separation(problem: registers.Problem, code: MachineCode, constants: List[Option[List[Word]]])
+type Separation(problem: registers.Problem, code: MachineCode, constants: List[Option[Constant]])
 
 fn separate(program: own Program, callee_saved: UInt64) -> Option[Separation] {
   let ranks = rank_blocks(program.order, count: program.blocks.length())
@@ -2389,7 +2419,7 @@ fn separate(program: own Program, callee_saved: UInt64) -> Option[Separation] {
   var ranked: List[RankedBlock] = []
   var code: List[CodeBlock] = []
   var homes: List[Option[registers.MovePoint]] = List.filled(None, count: classes.length())
-  var constants: List[Option[List[Word]]] = List.filled(None, count: classes.length())
+  var constants: List[Option[Constant]] = List.filled(None, count: classes.length())
   for block in own blocks
     invariant code.length() == visited.length() && ranks.length() == count && frequencies.length() == count
   {
@@ -2401,7 +2431,7 @@ fn separate(program: own Program, callee_saved: UInt64) -> Option[Separation] {
       frequency: frequencies[index],
       rematerializable,
     )
-    for (register, words, before_step) in own defined
+    for (register, value: constant, before_step) in own defined
       invariant code.length() == index
     {
       let home = mut homes.get_mut(register.index)?
@@ -2410,7 +2440,7 @@ fn separate(program: own Program, callee_saved: UInt64) -> Option[Separation] {
       }
       home = Some(registers.MovePoint(block: rank, before_step))
       let value = mut constants.get_mut(register.index)?
-      value = Some(own words)
+      value = Some(own constant)
     }
     mut ranked.push(RankedBlock(rank, own operands))
     mut code.push(own separated)
@@ -2441,8 +2471,9 @@ fn render_steps(
   rank: UInt64,
   locations: List[registers.StepLocations],
   insertions: List[registers.InsertedTransfers],
-  rematerializable: List[Option[List[Word]]],
+  constants: List[Option[Constant]],
   spill_start: UInt64,
+  is_framed: Bool,
 ) -> Option[List[RenderedWord]]
   requires spill_start <= 3 * largest_frame
 {
@@ -2450,19 +2481,20 @@ fn render_steps(
   var index: UInt64 = 0
   for step in own steps {
     mut words.append(
-      render_transfers(insertions, rematerializable, registers.MovePoint(block: rank, before_step: index), spill_start)?,
+      render_transfers(insertions, constants, registers.MovePoint(block: rank, before_step: index), spill_start)?,
     )
     let assigned = locations.get(index)?.registers
     var call_sites = own step.call_sites
+    let frameless_bits = if !is_framed && step.stack is CallerArea(bits) { Some(bits?) } else { None }
     for word in own step.words {
-      let bits = word.encode(assigned)?
+      let bits = encode_fields(frameless_bits.unwrap_or(word.bits), word.fields, assigned)?
       mut words.push(RenderedWord(bits, reference: own word.reference, call_sites: own call_sites))
       call_sites = []
     }
     index = integers.checked_add(index, 1)?
   }
   mut words.append(
-    render_transfers(insertions, rematerializable, registers.MovePoint(block: rank, before_step: index), spill_start)?,
+    render_transfers(insertions, constants, registers.MovePoint(block: rank, before_step: index), spill_start)?,
   )
   Some(own words)
 }
@@ -2482,7 +2514,7 @@ fn render_exit_register(exit: CodeExit, locations: List[registers.StepLocations]
 
 fn render_transfers(
   insertions: List[registers.InsertedTransfers],
-  rematerializable: List[Option[List[Word]]],
+  constants: List[Option[Constant]],
   point: registers.MovePoint,
   spill_start: UInt64,
 ) -> Option[List[RenderedWord]]
@@ -2498,8 +2530,8 @@ fn render_transfers(
           }
         }
         Rematerialize(register, target) => {
-          let sequence = (rematerializable.get(register.index)?)?
-          for word in sequence {
+          let constant = (constants.get(register.index)?)?
+          for word in constant.words {
             let bits = word.encode([target])?
             mut words.push(RenderedWord(bits, reference: copy word.reference, call_sites: []))
           }
@@ -2554,7 +2586,6 @@ fn expand_block(
   rendered: List[RenderedBlock],
   destinations: List[UInt64],
   frequencies: List[Float64],
-  epilogue: List[UInt32],
   index: UInt64,
   next: Option[UInt64],
   measure: fn(UInt64) -> UInt64,
@@ -2566,7 +2597,6 @@ fn expand_block(
     block.exit,
     register: block.exit_register,
     next,
-    epilogue,
     resolve: fn(target) { (copy destinations.get(target)).unwrap_or(target) },
     is_colder: fn(first, second) { block_layout.is_colder(frequencies, first, second) },
     measure,
@@ -2578,7 +2608,6 @@ fn find_latest_starts(
   arranged: List[UInt64],
   destinations: List[UInt64],
   frequencies: List[Float64],
-  epilogue: List[UInt32],
 ) -> Option[Map[UInt64, UInt64]]
   requires forall i in 0..arranged.length() => arranged[i] < rendered.length()
 {
@@ -2586,7 +2615,7 @@ fn find_latest_starts(
   var position: UInt64 = 0
   for index in arranged {
     mut starts.insert(index, position)
-    let endings = expand_block(rendered, destinations, frequencies, epilogue, index, next: None, measure: fn(_) { UInt64.maximum })
+    let endings = expand_block(rendered, destinations, frequencies, index, next: None, measure: fn(_) { UInt64.maximum })
     position = integers.checked_add(integers.checked_add(position, rendered[index].words.length())?, endings.length())?
   }
   Some(own starts)
@@ -2606,13 +2635,12 @@ fn place_blocks(
   rendered: List[RenderedBlock],
   layout: block_layout.Layout,
   frequencies: List[Float64],
-  epilogue: List[UInt32],
 ) -> Option[List[PlacedBlock]]
   requires forall i in 0..layout.order.length() => layout.order[i] < rendered.length()
   ensures result is Some(placed) ==> (forall i in 0..placed.length() => placed[i].block < rendered.length())
 {
   let (destinations, order: arranged) = layout
-  let latest_starts = find_latest_starts(rendered, arranged, destinations, frequencies, epilogue)?
+  let latest_starts = find_latest_starts(rendered, arranged, destinations, frequencies)?
   var placed: List[PlacedBlock] = []
   var start: UInt64 = 0
   for position, block in arranged.enumerate()
@@ -2622,11 +2650,11 @@ fn place_blocks(
     let length = rendered[block].words.length()
     let source_length = integers.checked_add(
       length,
-      expand_block(rendered, destinations, frequencies, epilogue, index: block, next: None, measure: fn(_) {
+      expand_block(rendered, destinations, frequencies, index: block, next: None, measure: fn(_) {
         UInt64.maximum
       }).length(),
     )?
-    let endings = expand_block(rendered, destinations, frequencies, epilogue, index: block, next, measure: fn(target) {
+    let endings = expand_block(rendered, destinations, frequencies, index: block, next, measure: fn(target) {
       find_distance(latest_starts, source: block, target, source_length)
     })
     let end = integers.checked_add(integers.checked_add(start, length)?, endings.length())?
@@ -2695,8 +2723,59 @@ fn assemble(rendered: List[RenderedBlock], placed: List[PlacedBlock], function: 
   Some(own assembly)
 }
 
-fn needs_frame(code: MachineCode, frame: Frame) -> Bool {
-  frame.bytes > 0 || code.blocks.any(fn(block) { block.steps.any(fn(step) { step.uses_stack || step.is_call }) })
+fn describe_need(block: CodeBlock) -> frames.Need {
+  var need = frames.Need(needs_record: false, accesses_stack: false, exposes_stack: false, leaves: false)
+  need.leaves = block.exit is Leave | TailCall(..)
+  for step in block.steps {
+    match step.stack {
+      Unused | CallerArea(Some(_)) => {}
+      Accessed => need.accesses_stack = true
+      Exposed => need.exposes_stack = true
+      CallerArea(None) => need.needs_record = true
+    }
+    if step.is_call {
+      need.needs_record = true
+    }
+  }
+  need
+}
+
+fn find_extent(
+  problem: registers.Problem,
+  code: MachineCode,
+  proposal: registers.Proposal,
+  constants: List[Option[Constant]],
+  ranks: List[UInt64],
+  frame: Frame,
+) -> Option[frames.Extent] {
+  let nothing = frames.Need(needs_record: false, accesses_stack: false, exposes_stack: false, leaves: false)
+  var needs = List.filled(nothing, count: code.blocks.length())
+  for index, block in code.blocks.enumerate() {
+    let need = mut needs.get_mut(copy ranks.get(index)?)?
+    need = describe_need(block)
+  }
+  for insertion in proposal.transfers {
+    for transfer in insertion.transfers {
+      if transfer is Rematerialize(register, ..)
+        && constants.get(register.index) is Some(Some(constant))
+        && constant.stack is Exposed
+      {
+        let need = mut needs.get_mut(insertion.point.block)?
+        need.exposes_stack = true
+      }
+    }
+  }
+  let saved = mask_of_registers(frame.saved)
+  frames.find_extent(problem, proposal, needs, saved, stack_pointer: registers.PhysicalRegister(31))
+}
+
+fn render_crossing(frame: Frame, crossing: Option[frames.Crossing]) -> List[RenderedWord] {
+  let words = match crossing {
+    Some(Enter(is_restored)) => encode_prologue(frame, is_restored)
+    Some(Leave) => encode_restore_frame(frame)
+    None => []
+  }
+  words.map(fn(bits) { RenderedWord(bits, reference: None, call_sites: []) })
 }
 
 type AccessKind =
@@ -2860,16 +2939,15 @@ fn fuse_adjacent_pairs(words: List[RenderedWord]) -> List[RenderedWord] {
 }
 
 fn emit_program(
+  problem: registers.Problem,
   code: own MachineCode,
   proposal: registers.Proposal,
-  rematerializable: List[Option[List[Word]]],
+  constants: List[Option[Constant]],
   frame: Frame,
   function: symbol.Symbol,
 ) -> Option[Assembly] {
-  let has_frame = needs_frame(code, frame)
-  let prologue = if has_frame { encode_prologue(frame) } else { [] }
-  let epilogue = if has_frame { encode_epilogue(frame) } else { [return_to_caller] }
   let ranks = rank_blocks(code.order, count: code.blocks.length())
+  let extent = find_extent(problem, code, proposal, constants, ranks, frame)?
   let insertions = proposal.transfers
   let (blocks, order, frequencies) = own code
   let count = blocks.length()
@@ -2880,18 +2958,20 @@ fn emit_program(
     let rank = ranks[rendered.length()]
     let locations = proposal.operands.get(rank)?
     let exit_register = render_exit_register(exit, locations)?
-    var words: List[RenderedWord] = []
-    if rank == 0 {
-      words = prologue.map(fn(bits) { RenderedWord(bits, reference: None, call_sites: []) })
-    }
-    mut words.append(render_steps(own steps, rank, locations, insertions, rematerializable, frame.spill_start)?)
+    let is_framed = copy extent.is_framed.get(rank)?
+    var words = render_crossing(frame, copy extent.at_start.get(rank)?)
+    mut words.append(render_steps(own steps, rank, locations, insertions, constants, frame.spill_start, is_framed)?)
+    let is_left = is_framed && exit is Leave | TailCall(..)
+    mut words.append(
+      render_crossing(frame, crossing: if is_left { Some(frames.Crossing.Leave) } else { copy extent.at_end.get(rank)? }),
+    )
     let fused = fuse_adjacent_pairs(words)
     mut rendered.push(RenderedBlock(words: own fused, own exit, exit_register))
   }
-  let reaching = reach_callees(own rendered, epilogue, limit: object.longest_branching_fragment)
+  let reaching = reach_callees(own rendered, limit: object.longest_branching_fragment)
   let layout = block_layout.arrange(blocks: describe_blocks(reaching, frequencies), order)
   if !layout.places_each_block_once() { return None }
-  let placed = place_blocks(reaching, layout, frequencies, epilogue)?
+  let placed = place_blocks(reaching, layout, frequencies)?
   assemble(reaching, placed, function)
 }
 
@@ -2989,7 +3069,6 @@ fn expand_exit(
   exit: CodeExit,
   register: UInt32,
   next: Option[UInt64],
-  epilogue: List[UInt32],
   resolve: fn(UInt64) -> UInt64,
   is_colder: fn(UInt64, UInt64) -> Bool,
   measure: fn(UInt64) -> UInt64,
@@ -3037,14 +3116,9 @@ fn expand_exit(
       }
       endings
     }
-    Leave => epilogue.map(fn(bits) { Ending.Fixed(bits) })
+    Leave => [Ending.Fixed(return_to_caller)]
     TailCall(target, is_long) => {
-      let restore_count = if epilogue.last() == Some(return_to_caller) {
-        epilogue.length() - 1
-      } else {
-        epilogue.length()
-      }
-      var endings = epilogue[..restore_count].map(fn(bits) { Ending.Fixed(bits) })
+      var endings: List[Ending] = []
       match target {
         Symbol(referent) if !is_long => mut endings.push(
           Ending.Reference(
@@ -3114,14 +3188,13 @@ fn lengthen_calls(words: own List[RenderedWord]) -> List[RenderedWord] {
   lengthened
 }
 
-fn exceeds_length(rendered: List[RenderedBlock], epilogue: List[UInt32], limit: UInt64) -> Bool {
+fn exceeds_length(rendered: List[RenderedBlock], limit: UInt64) -> Bool {
   var remaining = limit
   for block in rendered {
     let endings = expand_exit(
       block.exit,
       register: block.exit_register,
       next: None,
-      epilogue,
       resolve: fn(target) { target },
       is_colder: fn(_, _) { false },
       measure: fn(_) { UInt64.maximum },
@@ -3136,10 +3209,10 @@ fn exceeds_length(rendered: List[RenderedBlock], epilogue: List[UInt32], limit: 
   false
 }
 
-fn reach_callees(rendered: own List[RenderedBlock], epilogue: List[UInt32], limit: UInt64) -> List[RenderedBlock]
+fn reach_callees(rendered: own List[RenderedBlock], limit: UInt64) -> List[RenderedBlock]
   ensures result.length() == old(rendered.length())
 {
-  if !exceeds_length(rendered, epilogue, limit) {
+  if !exceeds_length(rendered, limit) {
     return own rendered
   }
   var reaching: List[RenderedBlock] = []
@@ -3234,7 +3307,7 @@ fn insert_sign(
     ],
     fixed: [],
     clobbers: [],
-    uses_stack: false,
+    stack: StackUse.Unused,
     words: [
       Word(
         bits: insert_masked_bits,
@@ -3526,10 +3599,12 @@ fn exhaust_stack() -> List[UInt32] {
   [subtract_page, probe_stack, repeat_two_words_earlier]
 }
 
-fn encode_prologue(frame: Frame) -> List[UInt32] {
+fn encode_prologue(frame: Frame, is_restored: Bool) -> List[UInt32] {
   var words = [store_frame_record, set_frame_pointer]
   mut words.append(allocate_stack(frame.bytes))
-  mut words.append(encode_saved_slots(frame.saved, is_load: false))
+  if is_restored {
+    mut words.append(encode_saved_slots(frame.saved, is_load: false))
+  }
   words
 }
 
@@ -3539,12 +3614,6 @@ fn encode_restore_frame(frame: Frame) -> List[UInt32] {
     mut words.push(restore_stack_pointer)
   }
   mut words.push(load_frame_record)
-  words
-}
-
-fn encode_epilogue(frame: Frame) -> List[UInt32] {
-  var words = encode_restore_frame(frame)
-  mut words.push(return_to_caller)
   words
 }
 
@@ -3744,7 +3813,7 @@ type Instruction(
   fixed: List[registers.FixedOperand],
   clobbers: List[registers.PhysicalRegister],
   words: List[Word],
-  uses_stack: Bool,
+  stack: StackUse,
 )
 
 fn Instruction.is_call(self) -> Bool {
@@ -3799,7 +3868,7 @@ fn encode_parts(bits: UInt32, parts: List[Part], reference: own Option[WordRefer
     mut operands.push(part.operand)
     mut fields.push(RegisterField(operand: index, shift: part.shift))
   }
-  Instruction(own operands, fixed: [], clobbers: [], words: [Word(bits, own fields, own reference)], uses_stack: false)
+  Instruction(own operands, fixed: [], clobbers: [], words: [Word(bits, own fields, own reference)], stack: StackUse.Unused)
 }
 
 fn unary(bits: UInt32, destination: registers.VirtualRegister, source: registers.VirtualRegister) -> Instruction {
@@ -3841,17 +3910,24 @@ fn encode_sequence(destination: registers.VirtualRegister, sequence: List[UInt32
     words: sequence.map(fn(bits) {
       Word(bits, fields: [RegisterField(operand: 0, shift: destination_field)], reference: None)
     }),
-    uses_stack: false,
+    stack: StackUse.Unused,
   )
 }
 
-fn Word.encode(self, assigned: List[registers.PhysicalRegister]) -> Option[UInt32] {
-  var bits = self.bits
-  for field in self.fields {
-    let register = assigned.get(field.operand)?
-    bits = bits | (register_number(register) << field.shift)
+fn encode_fields(
+  bits: UInt32,
+  fields: List[RegisterField],
+  assigned: List[registers.PhysicalRegister],
+) -> Option[UInt32] {
+  var encoded = bits
+  for field in fields {
+    encoded = encoded | (register_number(assigned.get(field.operand)?) << field.shift)
   }
-  Some(bits)
+  Some(encoded)
+}
+
+fn Word.encode(self, assigned: List[registers.PhysicalRegister]) -> Option[UInt32] {
+  encode_fields(self.bits, self.fields, assigned)
 }
 
 fn register_number(register: registers.PhysicalRegister) -> UInt32
@@ -4980,7 +5056,7 @@ fn encode_page_pair(
     operands: [writes(destination).operand],
     fixed: [],
     clobbers: [],
-    uses_stack: false,
+    stack: StackUse.Unused,
     words: [
       Word(
         bits: page_address,
@@ -5217,7 +5293,7 @@ fn select_vector_constant(
     )
   }
   mut code.push(
-    Instruction(operands: [writes(destination).operand], fixed: [], clobbers: [], own words, uses_stack: false),
+    Instruction(operands: [writes(destination).operand], fixed: [], clobbers: [], own words, stack: StackUse.Unused),
   )
 }
 
@@ -5483,7 +5559,7 @@ fn select_choice(
         ],
         fixed: [],
         clobbers: [],
-        uses_stack: false,
+        stack: StackUse.Unused,
         words: [
           Word(
             bits: vector_bit_select,
@@ -6176,7 +6252,7 @@ fn select_parameters(
   if received.operands.is_empty() {
     return Ok(own received.after)
   }
-  var code = [Instruction(operands: [], fixed: own received.operands, clobbers: [], words: [], uses_stack: false)]
+  var code = [Instruction(operands: [], fixed: own received.operands, clobbers: [], words: [], stack: StackUse.Unused)]
   mut code.append(own received.after)
   Ok(own code)
 }
@@ -6188,7 +6264,7 @@ fn store_zero_pair(base: Base, displacement: Int64) -> Instruction
 {
   let scaled = (displacement / 8).to_unsigned_bits() % 128
   let bits = store_zero_pair_bits | (integers.from_integer[UInt32, UInt64](scaled) << 15)
-  encode_based(bits, base, base.parts())
+  access(store_zero_pair_bits, Address(base, index: None, bits, frameless_bits: None), base.parts())
 }
 
 type ZeroStore(base: ssa.ValueId, offset: Int64, bytes: UInt64)
