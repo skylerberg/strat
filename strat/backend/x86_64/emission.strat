@@ -1,0 +1,902 @@
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.scalar.pieces
+use backend.symbol
+use backend.x86_64.encoding
+use backend.x86_64.flag_states
+use backend.x86_64.machine
+use backend.x86_64.rematerializable
+use backend.x86_64.rendering
+use backend.x86_64.stack_frame
+use standard.numbers.integers
+
+fn emit_rematerialization(
+  code: mut encoding.Code,
+  frame: stack_frame.Frame,
+  definition: rematerializable.Rematerializable,
+  target: registers.PhysicalRegister,
+  keeps_flags: Bool,
+) -> Option[Unit] {
+  let register = stack_frame.register_from(target)
+  match definition {
+    Integer(bits) => {
+      if bits == 0 && !keeps_flags {
+        mut code.clear(register)
+      } else {
+        mut code.load_immediate(register, bits)
+      }
+    }
+    FloatZero(precision) => load_float_constant(mut code, precision, register, bits: 0)
+    VectorZero => mut code.combine_bits(encoding.Bitwise.ExclusiveOr, register, place_of(register))
+    VectorAllOnes => mut code.set_all_bits(register)
+    SlotAddress(slot, displacement) => {
+      let memory = frame.locate_slot(slot, index: None, displacement).ok()?
+      mut code.load_address(register, memory)
+    }
+    SymbolAddress(symbol: item, displacement) => {
+      let referent = symbol.Referent.Defined(item)
+      mut code.load_address(register, encoding.Memory.AtSymbol(own referent, offset: displacement.bytes))
+    }
+    ImportAddress(symbol: imported) => {
+      let slot = encoding.Memory.AtSymbol(referent: symbol.Referent.Imported(copy imported), offset: 0)
+      mut code.load(wide, register, slot)
+    }
+  }
+  Some(Unit)
+}
+
+internal fn emit_transfers(
+  frame: stack_frame.Frame,
+  transfers: List[registers.InsertedTransfers],
+  rematerializable: List[Option[rematerializable.Rematerializable]],
+  point: registers.MovePoint,
+  flag: Option[flag_states.FlagState],
+  options: encoding.Options,
+) -> Option[encoding.Code] {
+  var code = encoding.Code.empty_with(options)
+  if registers.find_transfers(transfers, point) is Some(insertion) {
+    for transfer in transfers[insertion].transfers {
+      match transfer {
+        Copy(move) => emit_move(mut code, frame, move)?
+        Rematerialize(register, target) => {
+          let definition = (rematerializable.get(register.index)?)?
+          emit_rematerialization(mut code, frame, definition, target, keeps_flags: flag is Some(Overflowed))?
+        }
+      }
+    }
+  }
+  Some(own code)
+}
+
+internal fn update_flag_for_transfers(
+  flag: Option[flag_states.FlagState],
+  frame: stack_frame.Frame,
+  transfers: List[registers.InsertedTransfers],
+  rematerializable: List[Option[rematerializable.Rematerializable]],
+  point: registers.MovePoint,
+) -> Option[Option[flag_states.FlagState]] {
+  var current = flag
+  if registers.find_transfers(transfers, point) is Some(insertion) {
+    for transfer in transfers[insertion].transfers {
+      match transfer {
+        Copy(move) => {
+          let source = frame.place(move.source).ok()?
+          let target = frame.place(move.target).ok()?
+          match target {
+            InRegister(register) => {
+              current = match move.class {
+                General => flag_states.invalidate_flag(current, register)
+                FloatingPoint => flag_states.forget_compared_floats(current)
+              }
+            }
+            InMemory(_) => {
+              if source is InMemory(_) {
+                current = flag_states.invalidate_flag(current, encoding.r11)
+              }
+              current = flag_states.invalidate_memory_flag(current)
+            }
+          }
+        }
+        Rematerialize(register, target) => {
+          let definition = (rematerializable.get(register.index)?)?
+          match definition {
+            Integer(bits: 0) => if !(current is Some(Overflowed)) { current = None }
+            Integer(_) | SlotAddress(..) | SymbolAddress(..) | ImportAddress(_) =>
+              current = flag_states.invalidate_flag(current, stack_frame.register_from(target))
+            FloatZero(_) | VectorZero | VectorAllOnes => current = flag_states.forget_compared_floats(current)
+          }
+        }
+      }
+    }
+  }
+  Some(current)
+}
+
+internal let wide: scalar.Width = scalar.Width.Bits64
+
+fn width_of(is_wide: Bool) -> scalar.Width
+  cost time O(1)
+{
+  if is_wide { scalar.Width.Bits64 } else { scalar.Width.Bits32 }
+}
+
+internal fn place_of(register: encoding.Register) -> encoding.Place
+  cost time O(1)
+{
+  encoding.Place.InRegister(register)
+}
+
+fn move_general(code: mut encoding.Code, target: encoding.Register, source: encoding.Place) {
+  match source {
+    InRegister(register) => {
+      if register != target {
+        mut code.move(target, register)
+      }
+    }
+    InMemory(memory) => mut code.load(wide, target, memory)
+  }
+}
+
+fn move_vector(code: mut encoding.Code, target: encoding.Register, source: encoding.Place) {
+  match source {
+    InRegister(register) => {
+      if register != target {
+        mut code.move_float(target, register)
+      }
+    }
+    InMemory(memory) => mut code.load_vector(target, memory)
+  }
+}
+
+fn offset_memory(memory: encoding.Memory, bytes: Int32) -> Option[encoding.Memory] {
+  match memory {
+    Based(base, index, displacement) =>
+      Some(encoding.Memory.Based(base, index, displacement: integers.checked_add(displacement, bytes)?))
+    AtSymbol(referent, offset) =>
+      Some(encoding.Memory.AtSymbol(referent: copy referent, offset: integers.checked_add(offset, bytes)?))
+  }
+}
+
+fn load_float_constant(code: mut encoding.Code, precision: meaning.Precision, target: encoding.Register, bits: UInt64) {
+  if bits == 0 {
+    mut code.combine_bits(encoding.Bitwise.ExclusiveOr, target, place_of(target))
+  } else {
+    mut code.load_immediate(encoding.r11, bits)
+    mut code.move_to_float(precision, target, place_of(encoding.r11))
+  }
+}
+
+internal fn emit_check(
+  code: mut encoding.Code, check: machine.Check[encoding.Register, encoding.Place],
+) -> Option[Unit] {
+  match check {
+    Integers(width, left, right) => mut code.arithmetic(encoding.Arithmetic.Compare, width, left, right)
+    WithImmediate(width, left: InRegister(register), right: 0) => mut code.test(width, register, place_of(register))
+    WithImmediate(width, left, right) => mut code.arithmetic_immediate(encoding.Arithmetic.Compare, width, left, right)
+    TestBits(width, left, right) => mut code.test(width, left, right)
+    TestImmediate(width, left, right) => mut code.test_immediate(width, left, right)
+    TestBit(bits, index) => mut code.test_bit_register(bits, index)
+    Floats(precision, left, right) => mut code.compare_floats(precision, left, right)
+    Overflowed => return None
+  }
+  Some(Unit)
+}
+
+fn emit_set(code: mut encoding.Code, test: machine.FlagTest, target: encoding.Register) {
+  match test {
+    When(condition) => mut code.set_if(condition, target)
+    WhenOrderedEqual => {
+      mut code.set_if(encoding.Condition.Equal, target)
+      mut code.set_if(encoding.Condition.NotParity, encoding.r11)
+      mut code.arithmetic(encoding.Arithmetic.And, scalar.Width.Bits32, target, place_of(encoding.r11))
+    }
+    WhenUnorderedOrNotEqual => {
+      mut code.set_if(encoding.Condition.NotEqual, target)
+      mut code.set_if(encoding.Condition.Parity, encoding.r11)
+      mut code.arithmetic(encoding.Arithmetic.Or, scalar.Width.Bits32, target, place_of(encoding.r11))
+    }
+  }
+}
+
+fn emit_conditional_move(
+  code: mut encoding.Code,
+  condition: machine.MoveCondition,
+  class: registers.RegisterClass,
+  target: encoding.Register,
+  replacement: encoding.Register,
+) -> Option[Unit] {
+  match class, condition {
+    General, When(condition) => mut code.move_if(condition, target, replacement)
+    General, WhenUnorderedOrNotEqual => {
+      mut code.move_if(encoding.Condition.NotEqual, target, replacement)
+      mut code.move_if(encoding.Condition.Parity, target, replacement)
+    }
+    FloatingPoint, When(condition) => {
+      var replacing = code.fresh()
+      mut replacing.move_float(target, replacement)
+      mut code.skip_when(condition.inverted(), replacing)?
+    }
+    FloatingPoint, WhenUnorderedOrNotEqual => {
+      var replacing = code.fresh()
+      mut replacing.move_float(target, replacement)
+      var unless_equal = code.fresh()
+      mut unless_equal.skip_when(encoding.Condition.Equal, replacing)?
+      let displacement = integers.try_from_integer[Int8, UInt64](encoding.short_jump_length).ok()?
+      mut code.jump_short(encoding.Jump.When(encoding.Condition.Parity), displacement)
+      mut code.append(unless_equal)
+    }
+  }
+  Some(Unit)
+}
+
+fn emit_sum(
+  code: mut encoding.Code,
+  width: scalar.Width,
+  left: encoding.Register,
+  right: encoding.Register,
+  target: encoding.Register,
+  flag: Option[flag_states.FlagState],
+) -> Option[flag_states.FlagState] {
+  if target != left && target != right && right != encoding.rsp {
+    let index = encoding.Index(register: right, scale: encoding.Scale.One)
+    let sum = encoding.Memory.Based(base: left, index: Some(index), displacement: 0)
+    mut code.load_address_of(width, target, sum.with_shortest_base())
+    return flag_states.invalidate_flag(flag, target)
+  }
+  if target != left && target != right {
+    mut code.move(target, left)
+  }
+  mut code.arithmetic(encoding.Arithmetic.Add, width, target, place_of(if target == right { left } else { right }))
+  Some(flag_states.FlagState.ZeroOrSign(register: target, width))
+}
+
+fn emit_immediate_sum(
+  code: mut encoding.Code,
+  width: scalar.Width,
+  left: encoding.Register,
+  right: Int32,
+  target: encoding.Register,
+  flag: Option[flag_states.FlagState],
+) -> Option[flag_states.FlagState] {
+  if target != left {
+    mut code.load_address_of(width, target, encoding.Memory.Based(base: left, index: None, displacement: right))
+    return flag_states.invalidate_flag(flag, target)
+  }
+  match right {
+    1 => mut code.increment(width, target)
+    -1 => mut code.decrement(width, target)
+    _ => mut code.arithmetic_immediate(encoding.Arithmetic.Add, width, place_of(target), right)
+  }
+  Some(flag_states.FlagState.ZeroOrSign(register: target, width))
+}
+
+internal fn emit_address(
+  code: mut encoding.Code,
+  memory: encoding.Memory,
+  target: encoding.Register,
+  flag: Option[flag_states.FlagState],
+) -> Option[flag_states.FlagState] {
+  match memory {
+    Based(base, index: None, displacement: 0) => {
+      if base != target {
+        mut code.move(target, base)
+      }
+      flag_states.invalidate_flag(flag, target)
+    }
+    Based(base, index: Some((register, scale: One)), displacement: 0) =>
+      emit_sum(mut code, wide, left: base, right: register, target, flag)
+    Based(base, index: None, displacement) =>
+      emit_immediate_sum(mut code, wide, left: base, right: displacement, target, flag)
+    _ => {
+      mut code.load_address(target, memory)
+      flag_states.invalidate_flag(flag, target)
+    }
+  }
+}
+
+fn piece_width(bytes: UInt64) -> scalar.Width {
+  match bytes {
+    1 => scalar.Width.Bits8
+    2 => scalar.Width.Bits16
+    4 => scalar.Width.Bits32
+    _ => wide
+  }
+}
+
+fn copy_part(code: mut encoding.Code, source: stack_frame.BoundedMemory, target: stack_frame.BoundedMemory, width: scalar.Width, copied: UInt64)
+  requires copied <= machine.largest_disjoint_inline_copy
+{
+  mut code.load(width, encoding.r11, machine.advance(source, copied))
+  mut code.store(width, machine.advance(target, copied), encoding.r11)
+}
+
+fn load_piece(code: mut encoding.Code, bytes: UInt64, register: encoding.Register, memory: encoding.Memory)
+  requires bytes == 4 || bytes == 8 || bytes == 16
+{
+  match bytes {
+    16 => mut code.load_vector(register, memory)
+    4 => mut code.load_float(meaning.Precision.Single, register, memory)
+    _ => mut code.load_float(meaning.Precision.Double, register, memory)
+  }
+}
+
+fn store_piece(code: mut encoding.Code, bytes: UInt64, memory: encoding.Memory, register: encoding.Register)
+  requires bytes == 4 || bytes == 8 || bytes == 16
+{
+  match bytes {
+    16 => mut code.store_vector(memory, register)
+    4 => mut code.store_float(meaning.Precision.Single, memory, register)
+    _ => mut code.store_float(meaning.Precision.Double, memory, register)
+  }
+}
+
+internal fn copy_bytes(
+  code: mut encoding.Code,
+  source: stack_frame.BoundedMemory,
+  target: stack_frame.BoundedMemory,
+  spec: machine.CopySpec[encoding.Register],
+) {
+  let count = spec.length.bytes
+  match spec.mode {
+    Disjoint(block) => {
+      if count == 0 { return }
+      for piece in pieces.cut(count, most_in_tail: 2) {
+        if piece.bytes == pieces.largest_piece {
+          mut code.load_vector(block, machine.advance(source, piece.offset))
+          mut code.store_vector(machine.advance(target, piece.offset), block)
+        } else {
+          copy_part(mut code, source, target, piece_width(piece.bytes), copied: piece.offset)
+        }
+      }
+    }
+    OverlapOne => copy_part(mut code, source, target, piece_width(count), copied: 0)
+    OverlapThree(extra) => {
+      mut code.load(scalar.Width.Bits16, encoding.r11, machine.advance(source, 0))
+      mut code.load(scalar.Width.Bits8, extra, machine.advance(source, 2))
+      mut code.store(scalar.Width.Bits16, machine.advance(target, 0), encoding.r11)
+      mut code.store(scalar.Width.Bits8, machine.advance(target, 2), extra)
+    }
+    OverlapPair(precision, first, second) => {
+      let tail = if precision is Single { count - 4 } else { count - 8 }
+      mut code.load_float(precision, first, machine.advance(source, 0))
+      mut code.load_float(precision, second, machine.advance(source, tail))
+      mut code.store_float(precision, machine.advance(target, 0), first)
+      mut code.store_float(precision, machine.advance(target, tail), second)
+    }
+    OverlapVectors(registers) => {
+      let cut = pieces.cut(count, most_in_tail: 1)
+      for register, piece in registers.zip(cut) { load_piece(mut code, piece.bytes, register, machine.advance(source, piece.offset)) }
+      for register, piece in registers.zip(cut) { store_piece(mut code, piece.bytes, machine.advance(target, piece.offset), register) }
+    }
+  }
+}
+
+fn emit_atomic_or(code: mut encoding.Code, memory: encoding.Memory, operand: encoding.Register) -> Option[Unit] {
+  mut code.load(wide, encoding.rax, memory)
+  var attempt = encoding.Code.empty()
+  mut attempt.move(encoding.r11, encoding.rax)
+  mut attempt.arithmetic(encoding.Arithmetic.Or, wide, encoding.r11, place_of(operand))
+  mut attempt.compare_exchange(memory, encoding.r11)
+  mut code.repeat_while(encoding.Condition.NotEqual, attempt)
+}
+
+fn emit_unsigned_to_float(
+  code: mut encoding.Code,
+  precision: meaning.Precision,
+  source: encoding.Register,
+  low_bit: encoding.Register,
+  target: encoding.Register,
+) -> Option[Unit] {
+  var halving = code.fresh()
+  mut halving.move(encoding.r11, source)
+  mut halving.shift_immediate(encoding.Shift.ShiftRight, wide, encoding.r11, 1)
+  mut halving.move_word(low_bit, source)
+  mut halving.arithmetic_immediate(encoding.Arithmetic.And, scalar.Width.Bits32, place_of(low_bit), 1)
+  mut halving.arithmetic(encoding.Arithmetic.Or, wide, encoding.r11, place_of(low_bit))
+  mut halving.integer_to_float(is_wide: true, precision, target, place_of(encoding.r11))
+  mut halving.float_arithmetic(encoding.FloatArithmetic.Add, precision, target, place_of(target))
+  var direct = code.fresh()
+  mut direct.integer_to_float(is_wide: true, precision, target, place_of(source))
+  mut direct.jump_short(encoding.Jump.Always, integers.try_from_integer[Int8, UInt64](halving.length()).ok()?)
+  mut code.combine_bits(encoding.Bitwise.ExclusiveOr, target, place_of(target))
+  mut code.test(wide, source, place_of(source))
+  mut code.skip_when(encoding.Condition.Sign, direct)?
+  mut code.append(halving)
+  Some(Unit)
+}
+
+fn emit_float_to_unsigned(
+  code: mut encoding.Code,
+  precision: meaning.Precision,
+  source: encoding.Register,
+  mask: encoding.Register,
+  reduced: encoding.Register,
+  target: encoding.Register,
+) {
+  let negated_half_range: UInt64 = if precision is Single { 0xDF00_0000 } else { 0xC3E0_0000_0000_0000 }
+  load_float_constant(mut code, precision, reduced, negated_half_range)
+  mut code.float_arithmetic(encoding.FloatArithmetic.Add, precision, reduced, place_of(source))
+  mut code.float_to_integer(precision, is_wide: true, encoding.r11, place_of(reduced))
+  mut code.float_to_integer(precision, is_wide: true, target, place_of(source))
+  mut code.move(mask, target)
+  mut code.shift_immediate(encoding.Shift.ShiftRightSigned, wide, mask, 63)
+  mut code.arithmetic(encoding.Arithmetic.And, wide, mask, place_of(encoding.r11))
+  mut code.arithmetic(encoding.Arithmetic.Or, wide, target, place_of(mask))
+}
+
+fn sign_position(precision: meaning.Precision) -> UInt8
+  cost time O(1)
+{
+  if precision is Single { 31 } else { 63 }
+}
+
+fn emit_call(code: mut encoding.Code, target: machine.CallTarget[encoding.Place]) {
+  match target {
+    Function(item) => mut code.call(item)
+    Import(function) => mut code.call_import(function)
+    Pointer(address) => mut code.call_indirect(address)
+  }
+}
+
+fn emit_tail_call(code: mut encoding.Code, target: machine.TailCallTarget) {
+  match target {
+    Function(item) => mut code.jump_to(item)
+    Import(function) => mut code.jump_to_import(function)
+    Indirect => mut code.jump_indirect(encoding.r10)
+  }
+}
+
+fn table_entry(position: encoding.Register) -> Option[encoding.Memory] {
+  if position.code == 4 {
+    return None
+  }
+  let index = encoding.Index(register: position, scale: encoding.Scale.Four)
+  Some(encoding.Memory.Based(base: encoding.r11, index: Some(index), displacement: 0))
+}
+
+internal fn emit_instruction(
+  pieces: mut List[rendering.Piece],
+  instruction: machine.Instruction[encoding.Register, encoding.Place, stack_frame.BoundedMemory, encoding.Register],
+  table: UInt64,
+  flag: Option[flag_states.FlagState],
+  options: encoding.Options,
+) -> Option[Option[flag_states.FlagState]] {
+  var code = encoding.Code.empty_with(options)
+  var next_flag: Option[flag_states.FlagState] = None
+  match instruction {
+    LoadInteger(..) | LoadImport(..) | ClearVector(_) | SetAllVectorBits(_) => return None
+    Receive => next_flag = flag
+    Copy(class, source, target) => match class {
+      General => {
+        move_general(mut code, target, source)
+        next_flag = flag_states.invalidate_flag(flag, target)
+      }
+      FloatingPoint => {
+        move_vector(mut code, target, source)
+        next_flag = flag_states.forget_compared_floats(flag)
+      }
+    }
+    LoadFloatConstant(precision, bits, target) => {
+      load_float_constant(mut code, precision, target, bits)
+      let retained = flag_states.forget_compared_floats(flag)
+      next_flag = if bits == 0 { retained } else { flag_states.invalidate_flag(retained, encoding.r11) }
+    }
+    LoadAddress(address, target) => {
+      next_flag = emit_address(mut code, address, target, flag)
+    }
+    LoadThreadPointer(target) => {
+      mut code.load_thread_pointer(target)
+      next_flag = flag_states.invalidate_flag(flag, target)
+    }
+    Load(width, address, target) => {
+      mut code.load(width, target, address)
+      next_flag = flag_states.invalidate_flag(flag, target)
+    }
+    LoadFloat(precision, address, target) => {
+      mut code.load_float(precision, target, address)
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    Store(width, value, address) => {
+      mut code.store(width, address, value)
+      next_flag = flag_states.invalidate_memory_flag(flag)
+    }
+    StoreImmediate(width, value, address) => {
+      mut code.store_immediate(width, address, value)
+      next_flag = flag_states.invalidate_memory_flag(flag)
+    }
+    ModifyMemory(operator, width, address, source: Immediate(value)) => {
+      mut code.arithmetic_immediate(operator, width, encoding.Place.InMemory(copy address), value)
+      next_flag = None
+    }
+    ModifyMemory(operator, width, address, source: From(register)) => {
+      mut code.arithmetic_to_memory(operator, width, address, register)
+      next_flag = None
+    }
+    StoreFloat(precision, value, address) => {
+      mut code.store_float(precision, address, value)
+      next_flag = flag_states.invalidate_memory_flag(flag)
+    }
+    LoadRepeatedVectorConstant(bits, target) => {
+      mut code.load_immediate(encoding.r11, bits)
+      mut code.move_to_float(meaning.Precision.Double, target, place_of(encoding.r11))
+      mut code.unpack_low_quadwords(target, place_of(target))
+      next_flag = flag_states.invalidate_flag(flag, encoding.r11)
+    }
+    LoadVectorConstant(bits, high, target) => {
+      if bits.low == 0 {
+        mut code.combine_bits(encoding.Bitwise.ExclusiveOr, target, place_of(target))
+      } else {
+        mut code.load_immediate(encoding.r11, bits.low)
+        mut code.move_to_float(meaning.Precision.Double, target, place_of(encoding.r11))
+      }
+      if bits.high == 0 {
+        mut code.combine_bits(encoding.Bitwise.ExclusiveOr, high, place_of(high))
+      } else {
+        mut code.load_immediate(encoding.r11, bits.high)
+        mut code.move_to_float(meaning.Precision.Double, high, place_of(encoding.r11))
+      }
+      mut code.unpack_low_quadwords(target, place_of(high))
+      next_flag = flag_states.invalidate_flag(flag, encoding.r11)
+    }
+    LoadVector(address, target) => {
+      mut code.load_vector(target, address)
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    StoreVector(value, address) => {
+      mut code.store_vector(address, value)
+      next_flag = flag_states.invalidate_memory_flag(flag)
+    }
+    SplatVectorInteger(lane, source, target) => {
+      match lane {
+        Unsigned8 => {
+          mut code.move_to_float(meaning.Precision.Single, target, place_of(source))
+          mut code.unpack_low_bytes(target, place_of(target))
+          mut code.shuffle_low_words(target, place_of(target), order: 0)
+          mut code.shuffle_double_words(target, place_of(target), order: 0)
+        }
+        Unsigned32 => {
+          mut code.move_to_float(meaning.Precision.Single, target, place_of(source))
+          mut code.shuffle_double_words(target, place_of(target), order: 0)
+        }
+        Unsigned64 => {
+          mut code.move_to_float(meaning.Precision.Double, target, place_of(source))
+          mut code.unpack_low_quadwords(target, place_of(target))
+        }
+      }
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    SplatVectorFloat(value) => {
+      mut code.unpack_low_quadwords(value, place_of(value))
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    MoveVectorMask(source, target) => {
+      mut code.move_vector_mask(target, source)
+      next_flag = flag_states.invalidate_flag(flag, target)
+    }
+    InvertVector(value, ones) => {
+      mut code.set_all_bits(ones)
+      mut code.vector_bitwise(encoding.Bitwise.ExclusiveOr, value, place_of(ones))
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    VectorAdd(lane, left, right) => {
+      mut code.vector_add(lane, left, place_of(right))
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    VectorSubtract(lane, left, right) => {
+      mut code.vector_subtract(lane, left, place_of(right))
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    VectorMultiplyFloat64(left, right) => {
+      mut code.vector_multiply_float64(left, place_of(right))
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    VectorBitwise(operator, left, right) => {
+      mut code.vector_bitwise(operator, left, place_of(right))
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    VectorCompareEqual(lane, left, right) => {
+      mut code.vector_compare_equal(lane, left, place_of(right))
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    VectorCompareEqual64(left, right, swapped) => {
+      mut code.vector_compare_equal(scalar.VectorLane.Unsigned32, left, place_of(right))
+      mut code.shuffle_double_words(swapped, place_of(left), order: 0xB1)
+      mut code.vector_bitwise(encoding.Bitwise.And, left, place_of(swapped))
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    VectorShiftImmediate(direction, precision, value, amount) => {
+      match direction {
+        Left => mut code.shift_lanes_left(precision, value, amount)
+        Right => mut code.shift_lanes_right(precision, value, amount)
+      }
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    VectorShift(direction, precision, value, amount, count) => {
+      let mask: Int32 = if precision is Single { 31 } else { 63 }
+      mut code.move_word(encoding.r11, amount)
+      mut code.arithmetic_immediate(encoding.Arithmetic.And, scalar.Width.Bits32, place_of(encoding.r11), mask)
+      mut code.move_to_float(meaning.Precision.Single, count, place_of(encoding.r11))
+      mut code.vector_shift(direction, precision, value, place_of(count))
+    }
+    VectorRotateRightImmediate(precision, value, shifted, right_amount, left_amount) => {
+      mut code.move_float(shifted, value)
+      mut code.shift_lanes_right(precision, value, right_amount)
+      mut code.shift_lanes_left(precision, shifted, left_amount)
+      mut code.vector_bitwise(encoding.Bitwise.Or, value, place_of(shifted))
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    VectorRotateRight(precision, value, amount, count, shifted) => {
+      let mask: Int32 = if precision is Single { 31 } else { 63 }
+      let lane_bits: Int32 = if precision is Single { 32 } else { 64 }
+      mut code.move_word(encoding.r11, amount)
+      mut code.arithmetic_immediate(encoding.Arithmetic.And, scalar.Width.Bits32, place_of(encoding.r11), mask)
+      mut code.move_to_float(meaning.Precision.Single, count, place_of(encoding.r11))
+      mut code.move_float(shifted, value)
+      mut code.vector_shift(encoding.VectorShiftDirection.Right, precision, value, place_of(count))
+      mut code.group(encoding.Group.Negate, scalar.Width.Bits32, place_of(encoding.r11))
+      mut code.arithmetic_immediate(encoding.Arithmetic.Add, scalar.Width.Bits32, place_of(encoding.r11), lane_bits)
+      mut code.move_to_float(meaning.Precision.Single, count, place_of(encoding.r11))
+      mut code.vector_shift(encoding.VectorShiftDirection.Left, precision, shifted, place_of(count))
+      mut code.vector_bitwise(encoding.Bitwise.Or, value, place_of(shifted))
+    }
+    Extend(signedness: Signed, width, source, target) => {
+      mut code.sign_extend(width, target, source)
+      next_flag = flag_states.invalidate_flag(flag, target)
+    }
+    Extend(signedness: Unsigned, width, source, target) => {
+      mut code.zero_extend(width, target, source)
+      next_flag = flag_states.invalidate_flag(flag, target)
+    }
+    Arithmetic(operator, width, left, right: Immediate(value)) => {
+      mut code.arithmetic_immediate(operator, width, place_of(left), value)
+      if operator is Compare {
+        next_flag = flag_states.compared_flag(
+          machine.Check.WithImmediate(width, left: place_of(left), right: value),
+        )
+      } else {
+        next_flag = Some(flag_states.FlagState.ZeroOrSign(register: left, width))
+      }
+    }
+    Arithmetic(operator, width, left, right: From(place)) => {
+      mut code.arithmetic(operator, width, left, place)
+      if operator is Compare {
+        next_flag = flag_states.compared_flag(machine.Check.Integers(width, left, right: copy place))
+      } else {
+        next_flag = Some(flag_states.FlagState.ZeroOrSign(register: left, width))
+      }
+    }
+    Add(width, left, right, target) => next_flag = emit_sum(mut code, width, left, right, target, flag)
+    AddImmediate(width, left, right, target) =>
+      next_flag = emit_immediate_sum(mut code, width, left, right, target, flag)
+    Transform(operator, width, value) => {
+      mut code.group(operator, width, place_of(value))
+      if operator is Complement {
+        next_flag = flag_states.invalidate_flag(flag, value)
+      } else if operator is Negate {
+        next_flag = Some(flag_states.FlagState.ZeroOrSign(register: value, width))
+      }
+    }
+    Multiply(is_wide, left, right) => mut code.multiply(is_wide, left, right)
+    MultiplyImmediate(is_wide, left, right, target) => mut code.multiply_immediate(is_wide, target, left, right)
+    MultiplyHigh(signedness, is_wide, right) => {
+      let operator = if signedness is Signed { encoding.Group.MultiplySigned } else { encoding.Group.Multiply }
+      mut code.group(operator, width_of(is_wide), right)
+    }
+    MultiplyWithoutFlags(is_wide, right, low, high) => {
+      let low_register = match low {
+        Some(register) => register
+        None => high
+      }
+      mut code.multiply_without_flags(is_wide, high, low: low_register, source: right)
+      let after_low = match low {
+        Some(register) => flag_states.invalidate_flag(flag, register)
+        None => flag
+      }
+      next_flag = flag_states.invalidate_flag(after_low, high)
+    }
+    CheckedArithmetic(operator, width, left, right) => {
+      let is_wide = width is Bits64
+      match operator, right {
+        Add, Immediate(value) => mut code.arithmetic_immediate(encoding.Arithmetic.Add, width, place_of(left), value)
+        Add, From(place) => mut code.arithmetic(encoding.Arithmetic.Add, width, left, place)
+        Subtract, Immediate(value) =>
+          mut code.arithmetic_immediate(encoding.Arithmetic.Subtract, width, place_of(left), value)
+        Subtract, From(place) => mut code.arithmetic(encoding.Arithmetic.Subtract, width, left, place)
+        Multiply, Immediate(value) => mut code.multiply_immediate(is_wide, left, place_of(left), value)
+        Multiply, From(place) => mut code.multiply(is_wide, left, place)
+      }
+      next_flag = Some(flag_states.FlagState.Overflowed)
+    }
+    AddWithCarry(low_width, high_width, low_left, low_right, high_left, high_right) => {
+      match low_right {
+        Immediate(value) =>
+          mut code.arithmetic_immediate(encoding.Arithmetic.Add, low_width, place_of(low_left), value)
+        From(place) => mut code.arithmetic(encoding.Arithmetic.Add, low_width, low_left, place)
+      }
+      match high_right {
+        Immediate(value) =>
+          mut code.arithmetic_immediate(encoding.Arithmetic.AddWithCarry, high_width, place_of(high_left), value)
+        From(register) =>
+          mut code.arithmetic(encoding.Arithmetic.AddWithCarry, high_width, high_left, place_of(register))
+      }
+      next_flag = Some(flag_states.FlagState.ZeroOrSign(register: high_left, width: high_width))
+    }
+    Divide(signedness: Signed, is_wide, divisor) => {
+      mut code.extend_dividend(is_wide)
+      mut code.group(encoding.Group.DivideSigned, width_of(is_wide), divisor)
+    }
+    Divide(signedness: Unsigned, is_wide, divisor) => {
+      mut code.clear(encoding.rdx)
+      mut code.group(encoding.Group.Divide, width_of(is_wide), divisor)
+    }
+    Shift(operator, width, value) => mut code.shift(operator, width, value)
+    ShiftImmediate(operator, width, value, amount) => mut code.shift_immediate(operator, width, value, amount)
+    ShiftWithoutFlags(operator, is_wide, value, amount, target) => {
+      mut code.shift_without_flags(operator, is_wide, target, value, amount)
+      next_flag = flag_states.invalidate_flag(flag, target)
+    }
+    RotateRightWithoutFlags(is_wide, value, amount, target) => {
+      mut code.rotate_right_without_flags(is_wide, target, source: value, amount)
+      next_flag = flag_states.invalidate_flag(flag, target)
+    }
+    ShiftDoubleLeftImmediate(is_wide, target, source, amount) =>
+      mut code.shift_double_left_immediate(is_wide, target, source, amount)
+    ZeroHighBits(is_wide, source, index, target) => mut code.zero_high_bits(is_wide, target, source, index)
+    AndNot(is_wide, inverted, source, target) => {
+      mut code.and_not(is_wide, target, inverted, source)
+      next_flag = Some(flag_states.FlagState.ZeroOrSign(register: target, width: width_of(is_wide)))
+    }
+    BitManipulation(operator, is_wide, source, target) => {
+      mut code.bit_manipulation(operator, is_wide, target, source)
+      next_flag = Some(flag_states.FlagState.ZeroOrSign(register: target, width: width_of(is_wide)))
+    }
+    SwapBytes(is_wide, value) => {
+      mut code.swap_bytes(is_wide, value)
+      next_flag = flag_states.invalidate_flag(flag, value)
+    }
+    CountBits(operator, is_wide, source, target) => mut code.count_bits(operator, is_wide, target, source)
+    ScanBits(operator, is_wide, when_zero, source, target) => {
+      mut code.count_bits(operator, is_wide, target, source)
+      mut code.load_immediate(encoding.r11, when_zero)
+      mut code.move_if(encoding.Condition.Equal, target, encoding.r11)
+    }
+    SetIf(check, test, target) => {
+      let (effective_test, active_flag) = match flag_states.reuse_flag_test(flag, check, test) {
+        Some(reused) => (reused, flag)
+        None => {
+          emit_check(mut code, check)?
+          (test, flag_states.compared_flag(check))
+        }
+      }
+      emit_set(mut code, effective_test, target)
+      next_flag = match effective_test {
+        When(_) => flag_states.invalidate_flag(active_flag, target)
+        WhenOrderedEqual | WhenUnorderedOrNotEqual => None
+      }
+    }
+    MoveIf(check, condition, class, initial, replacement) => {
+      let (effective_condition, active_flag) = match flag_states.reuse_move_condition(flag, check, condition) {
+        Some(reused) => (reused, flag)
+        None => {
+          emit_check(mut code, check)?
+          (condition, flag_states.compared_flag(check))
+        }
+      }
+      emit_conditional_move(mut code, effective_condition, class, initial, replacement)?
+      next_flag = if class is General {
+        flag_states.invalidate_flag(active_flag, initial)
+      } else {
+        active_flag
+      }
+    }
+    LoadTableTarget(position, target, ..) => {
+      mut pieces.push(rendering.Piece.LabelAddress(register: encoding.r11, target: table))
+      mut code.sign_extend(scalar.Width.Bits32, target, encoding.Place.InMemory(table_entry(position)?))
+      mut code.arithmetic(encoding.Arithmetic.Add, wide, target, place_of(encoding.r11))
+    }
+    Call(target) => emit_call(mut code, target)
+    CopyBytes(source, target, spec) => {
+      copy_bytes(mut code, source, target, spec)
+      next_flag = flag_states.invalidate_memory_flag(flag_states.invalidate_flag(flag, encoding.r11))
+    }
+    AtomicExchange(value, address) => mut code.exchange(address, value)
+    AtomicAdd(value, address) => mut code.exchange_add(address, value)
+    AtomicOr(value, address) => emit_atomic_or(mut code, address, value)?
+    AtomicWrite(operator, value, address) => mut code.locked_arithmetic(operator, address, value)
+    CompareExchange(desired, address) => mut code.compare_exchange(address, desired)
+    FloatArithmetic(operator, precision, left, right) => {
+      mut code.float_arithmetic(operator, precision, left, right)
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    FloatArithmeticInto(operator, precision, left, right, target) => {
+      mut code.float_arithmetic_into(operator, precision, target, left, right)
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    FusedMultiplyAdd(precision, addend, first, second) => {
+      mut code.fused_multiply_add(precision, addend, first, second)
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    SquareRoot(precision, source, target) => {
+      mut code.square_root(precision, target, source)
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    Round(rounding, precision, source, target) => {
+      mut code.round(rounding, precision, target, source)
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    NegateFloat(precision, value, sign) => {
+      mut code.set_all_bits(sign)
+      mut code.shift_lanes_left(precision, sign, sign_position(precision))
+      mut code.combine_bits(encoding.Bitwise.ExclusiveOr, value, place_of(sign))
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    CopySign(precision, magnitude, sign, sign_bit) => {
+      mut code.set_all_bits(sign_bit)
+      mut code.shift_lanes_left(precision, sign_bit, sign_position(precision))
+      mut code.combine_bits(encoding.Bitwise.And, sign_bit, place_of(sign))
+      mut code.shift_lanes_left(precision, magnitude, 1)
+      mut code.shift_lanes_right(precision, magnitude, 1)
+      mut code.combine_bits(encoding.Bitwise.Or, magnitude, place_of(sign_bit))
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    IntegerToFloat(is_wide, precision, source, target) => {
+      mut code.combine_bits(encoding.Bitwise.ExclusiveOr, target, place_of(target))
+      mut code.integer_to_float(is_wide, precision, target, source)
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    UnsignedToFloat(precision, source, low_bit, target) =>
+      emit_unsigned_to_float(mut code, precision, source, low_bit, target)?
+    FloatToInteger(precision, is_wide, source, target) => {
+      mut code.float_to_integer(precision, is_wide, target, source)
+      next_flag = flag_states.invalidate_flag(flag, target)
+    }
+    FloatToUnsigned(precision, source, mask, reduced, target) =>
+      emit_float_to_unsigned(mut code, precision, source, mask, reduced, target)
+    ConvertPrecision(source_precision, source, target) => {
+      mut code.convert_precision(source_precision, target, source)
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    MoveToFloat(precision, source, target) => {
+      mut code.move_to_float(precision, target, source)
+      next_flag = flag_states.forget_compared_floats(flag)
+    }
+    MoveFromFloat(precision, source, target) => {
+      mut code.move_from_float(precision, target, source)
+      next_flag = flag_states.invalidate_flag(flag, target)
+    }
+    Trap => mut code.trap()
+    TailCall(target) => emit_tail_call(mut code, target)
+    Return => mut code.return_to_caller()
+  }
+  mut pieces.push(rendering.Piece.Straight(own code))
+  Some(next_flag)
+}
+
+fn emit_move(code: mut encoding.Code, frame: stack_frame.Frame, move: registers.Move) -> Option[Unit] {
+  let source = frame.place(move.source).ok()?
+  let target = frame.place(move.target).ok()?
+  match target {
+    InRegister(register) => match move.class {
+      General => move_general(mut code, register, source)
+      FloatingPoint => move_vector(mut code, register, source)
+    }
+    InMemory(memory) => match source, move.class {
+      InMemory(source_memory), General => {
+        mut code.load(wide, encoding.r11, source_memory)
+        mut code.store(wide, memory, encoding.r11)
+      }
+      InMemory(source_memory), FloatingPoint => {
+        mut code.load(wide, encoding.r11, source_memory)
+        mut code.store(wide, memory, encoding.r11)
+        let next_source = offset_memory(source_memory, bytes: 8)?
+        let next_target = offset_memory(memory, bytes: 8)?
+        mut code.load(wide, encoding.r11, next_source)
+        mut code.store(wide, next_target, encoding.r11)
+      }
+      InRegister(register), General => mut code.store(wide, memory, register)
+      InRegister(register), FloatingPoint => mut code.store_vector(memory, register)
+    }
+  }
+  Some(Unit)
+}

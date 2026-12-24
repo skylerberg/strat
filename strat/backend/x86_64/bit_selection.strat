@@ -1,0 +1,662 @@
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.ssa
+use backend.x86_64.address_plans
+use backend.x86_64.conventions
+use backend.x86_64.demands
+use backend.x86_64.encoding
+use backend.x86_64.integer_selection
+use backend.x86_64.machine
+use backend.x86_64.value_definitions
+use standard.numbers.integers
+use support.x86_64_level
+
+fn count_ones_in_parallel(
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  value: registers.VirtualRegister,
+  output: registers.VirtualRegister,
+) {
+  let right = encoding.Shift.ShiftRight
+  let wide = scalar.Width.Bits64
+  let odd_bits = demands.shift_by(mut uses, mut selected, right, wide, value, amount: 1)
+  let odd_counts = demands.mask_with(mut uses, mut selected, odd_bits, mask: 0x5555_5555_5555_5555)
+  let pairs = demands.combine(mut uses, mut selected, encoding.Arithmetic.Subtract, value, odd_counts)
+  let odd_pairs = demands.shift_by(mut uses, mut selected, right, wide, pairs, amount: 2)
+  let high_pairs = demands.mask_with(mut uses, mut selected, odd_pairs, mask: 0x3333_3333_3333_3333)
+  let low_pairs = demands.mask_with(mut uses, mut selected, pairs, mask: 0x3333_3333_3333_3333)
+  let quads = demands.combine(mut uses, mut selected, encoding.Arithmetic.Add, high_pairs, low_pairs)
+  let odd_quads = demands.shift_by(mut uses, mut selected, right, wide, quads, amount: 4)
+  let overlapping = demands.combine(mut uses, mut selected, encoding.Arithmetic.Add, odd_quads, quads)
+  let bytes = demands.mask_with(mut uses, mut selected, overlapping, mask: 0x0F0F_0F0F_0F0F_0F0F)
+  let total = address_plans.multiply_by(mut uses, mut selected, bytes, factor: 0x0101_0101_0101_0101)
+  mut selected.add(
+    machine.Instruction.ShiftImmediate(
+      operator: right, width: wide, value: machine.TiedRegisters(input: total, output), amount: 56,
+    ),
+  )
+}
+
+fn select_leading_zeros(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  level: x86_64_level.Level,
+  width: scalar.Width,
+  value: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  if level.has_bit_manipulation() && !value_definitions.is_narrow(width) {
+    let source = demands.use_anywhere(definitions, mut uses, mut selected, value, is_foldable: fn(bytes) {
+      bytes >= width.bytes()
+    })?
+    mut selected.add(
+      machine.Instruction.CountBits(
+        operator: encoding.BitCount.LeadingZeros,
+        is_wide: width is Bits64,
+        own source,
+        target: output,
+      ),
+    )
+    return Some(Unit)
+  }
+  if !value_definitions.is_narrow(width) {
+    let is_wide = width is Bits64
+    let source = demands.use_anywhere(definitions, mut uses, mut selected, value, is_foldable: fn(bytes) {
+      bytes >= width.bytes()
+    })?
+    let highest = demands.general_register(mut uses)
+    mut selected.add(
+      machine.Instruction.ScanBits(
+        operator: encoding.BitCount.ScanReverse,
+        is_wide,
+        when_zero: if is_wide { 127 } else { 63 },
+        source: own source,
+        target: highest,
+      ),
+    )
+    mut selected.add(
+      machine.Instruction.Arithmetic(
+        operator: encoding.Arithmetic.ExclusiveOr,
+        width: scalar.Width.Bits32,
+        left: machine.TiedRegisters(input: highest, output),
+        right: machine.Source.Immediate(if is_wide { 63 } else { 31 }),
+      ),
+    )
+    return Some(Unit)
+  }
+  let extended = demands.extend(definitions, mut uses, mut selected, scalar.Signedness.Unsigned, width, value)?
+  let doubled = demands.general_register(mut uses)
+  let address = address_plans.indexed_by(
+    extended, extended, encoding.Scale.One, displacement: machine.Displacement(1),
+  )
+  mut selected.add(machine.Instruction.LoadAddress(own address, target: doubled))
+  let length = demands.general_register(mut uses)
+  mut selected.add(
+    machine.Instruction.CountBits(
+      operator: encoding.BitCount.ScanReverse,
+      is_wide: true,
+      source: machine.Operand.Located(doubled),
+      target: length,
+    ),
+  )
+  let negated = demands.general_register(mut uses)
+  mut selected.add(
+    machine.Instruction.Transform(
+      operator: encoding.Group.Negate,
+      width: scalar.Width.Bits64,
+      value: machine.TiedRegisters(input: length, output: negated),
+    ),
+  )
+  address_plans.add_constant(mut uses, mut selected, negated, addend: value_definitions.bit_count(width), output)
+  Some(Unit)
+}
+
+fn select_trailing_zeros(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  level: x86_64_level.Level,
+  width: scalar.Width,
+  value: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  if value_definitions.is_narrow(width) {
+    let operand = demands.use_value(definitions, mut uses, mut selected, value)?
+    let bounded = demands.general_register(mut uses)
+    mut selected.add(
+      machine.Instruction.Arithmetic(
+        operator: encoding.Arithmetic.Or,
+        width: scalar.Width.Bits32,
+        left: machine.TiedRegisters(input: operand, output: bounded),
+        right: machine.Source.Immediate(if width is Bits8 { 0x100 } else { 0x1_0000 }),
+      ),
+    )
+    mut selected.add(
+      machine.Instruction.CountBits(
+        operator: encoding.BitCount.ScanForward,
+        is_wide: false,
+        source: machine.Operand.Located(bounded),
+        target: output,
+      ),
+    )
+    return Some(Unit)
+  }
+  let is_wide = width is Bits64
+  let source = demands.use_anywhere(definitions, mut uses, mut selected, value, is_foldable: fn(bytes) {
+    bytes >= width.bytes()
+  })?
+  if level.has_bit_manipulation() {
+    mut selected.add(
+      machine.Instruction.CountBits(
+        operator: encoding.BitCount.TrailingZeros, is_wide, source: own source, target: output,
+      ),
+    )
+  } else {
+    mut selected.add(
+      machine.Instruction.ScanBits(
+        operator: encoding.BitCount.ScanForward,
+        is_wide,
+        when_zero: value_definitions.bit_count(width),
+        source: own source,
+        target: output,
+      ),
+    )
+  }
+  Some(Unit)
+}
+
+internal fn select_integer(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  level: x86_64_level.Level,
+  operator: meaning.IntegerUnary,
+  width: scalar.Width,
+  value: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  match operator {
+    Complement =>
+      integer_selection.select_transformation(
+        definitions, mut uses, mut selected, encoding.Group.Complement, width, value, output,
+      )
+    LeadingZeros => select_leading_zeros(definitions, mut uses, mut selected, level, width, value, output)
+    TrailingZeros => select_trailing_zeros(definitions, mut uses, mut selected, level, width, value, output)
+    CountOnes => {
+      if level.has_population_count() {
+        let is_wide = width is Bits64
+        let source = if value_definitions.is_narrow(width) {
+          machine.Operand.Located(
+            demands.extend(definitions, mut uses, mut selected, scalar.Signedness.Unsigned, width, value)?,
+          )
+        } else {
+          demands.use_anywhere(definitions, mut uses, mut selected, value, is_foldable: fn(bytes) {
+            bytes >= width.bytes()
+          })?
+        }
+        mut selected.add(
+          machine.Instruction.CountBits(
+            operator: encoding.BitCount.Ones, is_wide, source: own source, target: output,
+          ),
+        )
+      } else {
+        let operand = if width is Bits64 {
+          demands.use_value(definitions, mut uses, mut selected, value)?
+        } else {
+          demands.extend(definitions, mut uses, mut selected, scalar.Signedness.Unsigned, width, value)?
+        }
+        count_ones_in_parallel(mut uses, mut selected, operand, output)
+      }
+      Some(Unit)
+    }
+    SwapBytes => {
+      let operand = demands.use_value(definitions, mut uses, mut selected, value)?
+      match width {
+        Bits8 => mut selected.add(demands.copy_register(registers.RegisterClass.General, operand, output))
+        Bits16 => mut selected.add(
+          machine.Instruction.ShiftImmediate(
+            operator: encoding.Shift.RotateLeft,
+            width,
+            value: machine.TiedRegisters(input: operand, output),
+            amount: 8,
+          ),
+        )
+        Bits32 | Bits64 => mut selected.add(
+          machine.Instruction.SwapBytes(
+            is_wide: width is Bits64, value: machine.TiedRegisters(input: operand, output),
+          ),
+        )
+      }
+      Some(Unit)
+    }
+  }
+}
+
+internal fn select_shift(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  level: x86_64_level.Level,
+  operator: encoding.Shift,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let operation_width = if operator is ShiftLeft { value_definitions.register_width(width) } else { width }
+  let bits = value_definitions.bit_count(width)
+  if definitions.constant(right) is Some(constant) {
+    let amount = integers.try_from_integer[UInt8, UInt64](constant % bits).ok()?
+    if operator is RotateLeft && amount != 0 && level.has_bit_manipulation() && !value_definitions.is_narrow(width) {
+      let source = demands.use_anywhere(definitions, mut uses, mut selected, left, is_foldable: fn(bytes) {
+        bytes >= width.bytes()
+      })?
+      mut selected.add(
+        match source {
+          Located(value) if definitions.usage(left) is Once => machine.Instruction.ShiftImmediate(
+            operator,
+            width,
+            value: machine.TiedRegisters(input: value, output),
+            amount,
+          )
+          _ => machine.Instruction.RotateRightWithoutFlags(
+            is_wide: width is Bits64,
+            value: own source,
+            amount: integers.try_from_integer[UInt8, UInt64](bits - constant % bits).ok()?,
+            target: output,
+          )
+        },
+      )
+      return Some(Unit)
+    }
+    let value = demands.use_value(definitions, mut uses, mut selected, left)?
+    if amount == 0 {
+      mut selected.add(demands.copy_register(registers.RegisterClass.General, value, output))
+    } else {
+      mut selected.add(
+        machine.Instruction.ShiftImmediate(
+          operator,
+          width: operation_width,
+          value: machine.TiedRegisters(input: value, output),
+          amount,
+        ),
+      )
+    }
+    return Some(Unit)
+  }
+  if level.has_bit_manipulation() && !value_definitions.is_narrow(width) && !(operator is RotateLeft) {
+    let source = demands.use_anywhere(definitions, mut uses, mut selected, left, is_foldable: fn(bytes) {
+      bytes >= width.bytes()
+    })?
+    let amount = demands.use_value(definitions, mut uses, mut selected, right)?
+    mut selected.add(
+      machine.Instruction.ShiftWithoutFlags(
+        operator, is_wide: width is Bits64, value: own source, amount, target: output,
+      ),
+    )
+    return Some(Unit)
+  }
+  let value = demands.use_value(definitions, mut uses, mut selected, left)?
+  let amount = demands.use_value(definitions, mut uses, mut selected, right)?
+  let masked = if value_definitions.is_narrow(width) {
+    let masked = demands.general_register(mut uses)
+    mut selected.add(
+      machine.Instruction.Arithmetic(
+        operator: encoding.Arithmetic.And,
+        width: scalar.Width.Bits32,
+        left: machine.TiedRegisters(input: amount, output: masked),
+        right: machine.Source.Immediate(if width is Bits8 { 7 } else { 15 }),
+      ),
+    )
+    masked
+  } else {
+    amount
+  }
+  mut selected.add_pinned(
+    machine.Instruction.Shift(
+      operator, width: operation_width, value: machine.TiedRegisters(input: value, output),
+    ),
+    pinned: [conventions.reads_from(masked, conventions.rcx)],
+    clobbers: [],
+  )
+  Some(Unit)
+}
+
+type DoubleLeftShift(high: ssa.ValueId, low: ssa.ValueId, amount: UInt8)
+
+fn match_shift_pair(
+  definitions: value_definitions.Definitions,
+  width: scalar.Width,
+  shifted_left: ssa.ValueId,
+  shifted_right: ssa.ValueId,
+) -> Option[DoubleLeftShift] {
+  if value_definitions.is_narrow(width) || !(definitions.usage(shifted_left) is Once) || !(definitions.usage(shifted_right) is Once) {
+    return None
+  }
+  let bits = value_definitions.bit_count(width)
+  let Some(Binary(operator: OnIntegers(operator: ShiftLeft, width: left_width), left: high, right: left_amount)) =
+    definitions.operation(shifted_left)
+  else {
+    return None
+  }
+  let Some(
+    Binary(operator: OnIntegers(operator: ShiftRight(Unsigned), width: right_width), left: low, right: right_amount),
+  ) = definitions.operation(shifted_right)
+  else {
+    return None
+  }
+  if left_width != width || right_width != width {
+    return None
+  }
+  let left_count = definitions.constant(left_amount)? % bits
+  let right_count = definitions.constant(right_amount)? % bits
+  if left_count == 0 || left_count + right_count != bits {
+    return None
+  }
+  let amount = integers.try_from_integer[UInt8, UInt64](left_count).ok()?
+  Some(DoubleLeftShift(high, low, amount))
+}
+
+internal fn match_double_left_shift(
+  definitions: value_definitions.Definitions,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> Option[DoubleLeftShift] {
+  match match_shift_pair(definitions, width, shifted_left: left, shifted_right: right) {
+    Some(matched) => Some(matched)
+    None => match_shift_pair(definitions, width, shifted_left: right, shifted_right: left)
+  }
+}
+
+internal fn select_double_left_shift(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  width: scalar.Width,
+  shifted: DoubleLeftShift,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let high = demands.use_value(definitions, mut uses, mut selected, shifted.high)?
+  let low = demands.use_value(definitions, mut uses, mut selected, shifted.low)?
+  mut selected.add(
+    machine.Instruction.ShiftDoubleLeftImmediate(
+      is_wide: width is Bits64,
+      target: machine.TiedRegisters(input: high, output),
+      source: low,
+      amount: shifted.amount,
+    ),
+  )
+  Some(Unit)
+}
+
+type ZeroHighBitsPattern(source: ssa.ValueId, index: ssa.ValueId)
+
+fn match_low_bit_mask(
+  definitions: value_definitions.Definitions, width: scalar.Width, mask: ssa.ValueId,
+) -> Option[ssa.ValueId] {
+  if value_definitions.is_narrow(width) || !(definitions.usage(mask) is Once) {
+    return None
+  }
+  let shift: ssa.ValueId = match definitions.operation(mask) {
+    Some(Binary(operator: OnIntegers(operator: Subtract, width: sub_width), left, right)) if sub_width == width
+      && definitions.constant(right) is Some(bits)
+      && meaning.truncate(width, bits) == 1 => left
+    Some(Binary(operator: OnIntegers(operator: Add, width: add_width), left, right)) if add_width == width => {
+      if definitions.constant(right) is Some(bits) && meaning.truncate(width, bits) == meaning.maximum_of(width) {
+        left
+      } else if definitions.constant(left) is Some(bits) && meaning.truncate(width, bits) == meaning.maximum_of(width) {
+        right
+      } else {
+        return None
+      }
+    }
+    _ => return None
+  }
+  if !(definitions.usage(shift) is Once) {
+    return None
+  }
+  let Some(Binary(operator: OnIntegers(operator: ShiftLeft, width: shift_width), left: one, right: index)) =
+    definitions.operation(shift)
+  else {
+    return None
+  }
+  if shift_width != width || definitions.constant(index) is Some(_) {
+    return None
+  }
+  let one_bits = definitions.constant(one)?
+  if meaning.truncate(width, one_bits) != 1 {
+    return None
+  }
+  Some(index)
+}
+
+fn match_zero_high_bits(
+  definitions: value_definitions.Definitions,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> Option[ZeroHighBitsPattern] {
+  if match_low_bit_mask(definitions, width, right) is Some(index) {
+    return Some(ZeroHighBitsPattern(source: left, index))
+  }
+  if match_low_bit_mask(definitions, width, left) is Some(index) {
+    return Some(ZeroHighBitsPattern(source: right, index))
+  }
+  None
+}
+
+fn is_bounded_shift_count(definitions: value_definitions.Definitions, width: scalar.Width, index: ssa.ValueId) -> Bool {
+  let limit = value_definitions.bit_count(width)
+  match definitions.operation(index) {
+    Some(Binary(operator: OnIntegers(operator: And, width: mask_width), left, right)) if mask_width == width => {
+      let left_bounded = definitions.constant(left) is Some(bits) && meaning.truncate(width, bits) < limit
+      let right_bounded = definitions.constant(right) is Some(bits) && meaning.truncate(width, bits) < limit
+      left_bounded || right_bounded
+    }
+    _ => false
+  }
+}
+
+fn is_minus_one(definitions: value_definitions.Definitions, width: scalar.Width, value: ssa.ValueId) -> Bool {
+  definitions.constant(value) is Some(bits) && meaning.truncate(width, bits) == meaning.maximum_of(width)
+}
+
+internal fn match_decrement_of(
+  definitions: value_definitions.Definitions,
+  width: scalar.Width,
+  value: ssa.ValueId,
+  candidate: ssa.ValueId,
+) -> Bool {
+  if value_definitions.is_narrow(width) || !(definitions.usage(candidate) is Once) {
+    return false
+  }
+  match definitions.operation(candidate) {
+    Some(Binary(operator: OnIntegers(operator: Subtract, width: sub_width), left, right)) if sub_width == width =>
+      left == value && definitions.constant(right) is Some(bits) && meaning.truncate(width, bits) == 1
+    Some(Binary(operator: OnIntegers(operator: Add, width: add_width), left, right)) if add_width == width =>
+      (left == value && is_minus_one(definitions, width, right))
+        || (right == value && is_minus_one(definitions, width, left))
+    _ => false
+  }
+}
+
+fn match_negation_of(
+  definitions: value_definitions.Definitions,
+  width: scalar.Width,
+  value: ssa.ValueId,
+  candidate: ssa.ValueId,
+) -> Bool {
+  if value_definitions.is_narrow(width) || !(definitions.usage(candidate) is Once) {
+    return false
+  }
+  match definitions.operation(candidate) {
+    Some(Binary(operator: OnIntegers(operator: Subtract, width: sub_width), left, right)) if sub_width == width =>
+      right == value && definitions.constant(left) is Some(bits) && meaning.truncate(width, bits) == 0
+    _ => false
+  }
+}
+
+fn match_complement(
+  definitions: value_definitions.Definitions, width: scalar.Width, candidate: ssa.ValueId,
+) -> Option[ssa.ValueId] {
+  if value_definitions.is_narrow(width) || !(definitions.usage(candidate) is Once) {
+    return None
+  }
+  match definitions.operation(candidate) {
+    Some(Unary(operator: OnInteger(operator: Complement, width: unary_width), value)) if unary_width == width =>
+      Some(value)
+    Some(Binary(operator: OnIntegers(operator: ExclusiveOr, width: xor_width), left, right)) if xor_width == width => {
+      if is_minus_one(definitions, width, right) {
+        Some(left)
+      } else if is_minus_one(definitions, width, left) {
+        Some(right)
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+internal fn select_bit_manipulation(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  operator: encoding.BitManipulation,
+  width: scalar.Width,
+  value: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  let source = demands.use_anywhere(definitions, mut uses, mut selected, value, is_foldable: fn(bytes) {
+    bytes >= width.bytes()
+  })?
+  mut selected.add(
+    machine.Instruction.BitManipulation(operator, is_wide: width is Bits64, source: own source, target: output),
+  )
+  Some(Unit)
+}
+
+internal fn select_conjunction(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  level: x86_64_level.Level,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  output: registers.VirtualRegister,
+) -> Option[Unit] {
+  if level.has_bit_manipulation() {
+    if match_decrement_of(definitions, width, left, right) {
+      return select_bit_manipulation(
+        definitions,
+        mut uses,
+        mut selected,
+        encoding.BitManipulation.ResetLowest,
+        width,
+        left,
+        output,
+      )
+    }
+    if match_decrement_of(definitions, width, right, left) {
+      return select_bit_manipulation(
+        definitions,
+        mut uses,
+        mut selected,
+        encoding.BitManipulation.ResetLowest,
+        width,
+        right,
+        output,
+      )
+    }
+    if match_negation_of(definitions, width, left, right) {
+      return select_bit_manipulation(
+        definitions,
+        mut uses,
+        mut selected,
+        encoding.BitManipulation.IsolateLowest,
+        width,
+        left,
+        output,
+      )
+    }
+    if match_negation_of(definitions, width, right, left) {
+      return select_bit_manipulation(
+        definitions,
+        mut uses,
+        mut selected,
+        encoding.BitManipulation.IsolateLowest,
+        width,
+        right,
+        output,
+      )
+    }
+    if match_complement(definitions, width, left) is Some(inverted_value) {
+      let inverted = demands.use_value(definitions, mut uses, mut selected, inverted_value)?
+      let source = demands.use_anywhere(definitions, mut uses, mut selected, right, is_foldable: fn(bytes) {
+        bytes >= width.bytes()
+      })?
+      mut selected.add(
+        machine.Instruction.AndNot(is_wide: width is Bits64, inverted, source: own source, target: output),
+      )
+      return Some(Unit)
+    }
+    if match_complement(definitions, width, right) is Some(inverted_value) {
+      let inverted = demands.use_value(definitions, mut uses, mut selected, inverted_value)?
+      let source = demands.use_anywhere(definitions, mut uses, mut selected, left, is_foldable: fn(bytes) {
+        bytes >= width.bytes()
+      })?
+      mut selected.add(
+        machine.Instruction.AndNot(is_wide: width is Bits64, inverted, source: own source, target: output),
+      )
+      return Some(Unit)
+    }
+    if match_zero_high_bits(definitions, width, left, right) is Some(matched) {
+      let source = demands.use_anywhere(definitions, mut uses, mut selected, matched.source, is_foldable: fn(bytes) {
+        bytes >= width.bytes()
+      })?
+      let raw_index = demands.use_value(definitions, mut uses, mut selected, matched.index)?
+      let index = if is_bounded_shift_count(definitions, width, matched.index) {
+        raw_index
+      } else {
+        let masked = demands.general_register(mut uses)
+        mut selected.add(
+          machine.Instruction.Arithmetic(
+            operator: encoding.Arithmetic.And,
+            width: scalar.Width.Bits32,
+            left: machine.TiedRegisters(input: raw_index, output: masked),
+            right: machine.Source.Immediate(if width is Bits64 { 63 } else { 31 }),
+          ),
+        )
+        masked
+      }
+      mut selected.add(
+        machine.Instruction.ZeroHighBits(is_wide: width is Bits64, source: own source, index, target: output),
+      )
+      return Some(Unit)
+    }
+  }
+  let mask: Option[scalar.Width] = match definitions.constant(right) {
+    Some(0xFF) => Some(scalar.Width.Bits8)
+    Some(0xFFFF) => Some(scalar.Width.Bits16)
+    Some(0xFFFF_FFFF) => Some(scalar.Width.Bits32)
+    _ => None
+  }
+  match mask {
+    Some(source) => demands.select_extension(
+      definitions,
+      mut uses,
+      mut selected,
+      scalar.Signedness.Unsigned,
+      width: source,
+      value: left,
+      output,
+    )
+    None => integer_selection.select_arithmetic(
+      definitions, mut uses, mut selected, encoding.Arithmetic.And, width, left, right, output,
+    )
+  }
+}

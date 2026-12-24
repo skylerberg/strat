@@ -7,6 +7,12 @@ use backend.registers
 use backend.registers.frames
 use backend.scalar
 use backend.scalar.pieces
+use backend.selection.dominator_tree
+use backend.selection.register_operands
+use backend.selection.renaming
+use backend.selection.spills
+use backend.selection.tail_frees
+use backend.selection.value_table
 use backend.signature
 use backend.ssa
 use backend.stack_slots
@@ -14,6 +20,7 @@ use backend.symbol
 use standard.core
 use standard.numbers.integers
 use standard.ordering
+use support.platform
 
 type Base =
   | StackPointer
@@ -345,8 +352,6 @@ fn store(type: scalar.Scalar, source: Option[registers.VirtualRegister], address
   }
 }
 
-public type System = Linux | Macos
-
 public type Features(has_large_system_extensions: Bool, has_dot_product: Bool)
 
 let code_alignment: UInt64 = 16
@@ -371,29 +376,27 @@ fn assemble_words(words: List[UInt32]) -> Assembly {
   assembly
 }
 
-public type Generated(fragment: object.Fragment, clobbers: UInt64)
-
 public fn generate_with_clobbers(
   function: ssa.LoweredFunction,
   placement: Option[stack_slots.Placement],
   name: String,
-  system: System,
+  system: platform.Os,
   features: Features,
   callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> Generated
+) -> object.Generated
   uses Panic
   requires placement is Some(slots) ==> slots.offsets.length() == function.header().slots.length()
 {
   let identity = function.symbol()
   let Some(slots) = placement else {
-    return Generated(
+    return object.Generated(
       fragment: seal(assemble_words(exhaust_stack()), identity, name),
       clobbers: full_native_clobber_mask(),
     )
   }
   let selected = select_program_with_clobbers(function, slots, system, features, callee_clobbers)
   let Ok(program) = own selected else {
-    return Generated(
+    return object.Generated(
       fragment: seal(assemble_words(exhaust_stack()), identity, name),
       clobbers: full_native_clobber_mask(),
     )
@@ -401,7 +404,7 @@ public fn generate_with_clobbers(
   let described = function.header().function.signature
   let preserved = list_preserved_registers_of(described)
   let stack_bytes = program.stack_bytes
-  let separated = separate(own program, callee_saved: mask_of_registers(preserved))
+  let separated = separate(own program, callee_saved: registers.mask_of_registers(preserved))
   let Some((problem, code, constants)) = own separated else {
     Panic.crash("instruction selection for arm64 defines a constant of ${name} twice")
   }
@@ -411,9 +414,9 @@ public fn generate_with_clobbers(
   }
   let proposal = allocation.accepted()
   let saved = list_saved_registers(problem, proposal, preserved)
-  let planned = plan_frame(stack_bytes, proposal.spill_slots, own saved)
+  let planned = plan_frame(stack_bytes, spills.plan_spills(proposal), own saved)
   let Ok(frame) = own planned else {
-    return Generated(
+    return object.Generated(
       fragment: seal(assemble_words(exhaust_stack()), identity, name),
       clobbers: full_native_clobber_mask(),
     )
@@ -423,14 +426,14 @@ public fn generate_with_clobbers(
   let Some(assembly) = own emitted else {
     Panic.crash("the emission of arm64 code has no encoding for ${name}")
   }
-  Generated(fragment: seal(own assembly, identity, name), clobbers)
+  object.Generated(fragment: seal(own assembly, identity, name), clobbers)
 }
 
 public fn generate(
   function: ssa.LoweredFunction,
   placement: Option[stack_slots.Placement],
   name: String,
-  system: System,
+  system: platform.Os,
   features: Features,
 ) -> object.Fragment
   uses Panic
@@ -441,7 +444,7 @@ public fn generate(
 
 public fn generate_machine_routine(
   routine: symbol.AssembledRoutine,
-  system: System,
+  system: platform.Os,
   features: Features,
 ) -> object.Fragment {
   let identity = symbol.Symbol.Machine(routine)
@@ -599,7 +602,7 @@ type Exit =
   | Table(index: registers.VirtualRegister, targets: List[UInt64])
   | Leave(operands: List[registers.FixedOperand])
   | TailCall(target: TailCallTarget, operands: List[registers.FixedOperand])
-  | Stop
+  | Stop(traps: Bool)
 
 fn exit_targets_below(exit: Exit, count: UInt64) -> Bool
   ensures result
@@ -607,14 +610,14 @@ fn exit_targets_below(exit: Exit, count: UInt64) -> Bool
       Goto(target, ..) => target < count
       Conditional(yes, no, ..) => yes < count && no < count
       Table(targets, ..) => forall i in 0..targets.length() => targets[i] < count
-      Leave(_) | TailCall(..) | Stop => true
+      Leave(_) | TailCall(..) | Stop(_) => true
     })
 {
   match exit {
     Goto(target, ..) => target < count
     Conditional(yes, no, ..) => yes < count && no < count
     Table(targets, ..) => forall i in 0..targets.length() => targets[i] < count
-    Leave(_) | TailCall(..) | Stop => true
+    Leave(_) | TailCall(..) | Stop(_) => true
   }
 }
 
@@ -856,17 +859,17 @@ fn select_exit(
   added: mut AddedBlocks,
   source: UInt64,
   header: ssa.Header,
-  system: System,
-  terminator: ssa.Terminator,
+  system: platform.Os,
+  block: ssa.LoweredBlock,
   shared_targets: Set[UInt64],
 ) -> Result[Exit, FrameError]
   requires source < added.first
-  requires ssa.edges_target_below(terminator, count: added.first) && ssa.terminator_is_declared(header, terminator)
+  requires ssa.edges_target_below(block.terminator, count: added.first) && ssa.lowered_block_is_declared(header, block)
   ensures added.first == old(added.first) && added.end() >= old(added.end())
   ensures result is Ok(exit) ==> exit_targets_below(exit, count: added.end())
 {
   let convention = header.function.signature.convention()
-  match terminator {
+  match block.terminator {
     Jump(edge) => {
       let arguments = use_arguments(values, mut supply, mut code, edge.arguments)
       Ok(Exit.Goto(target: edge.target.index, own arguments))
@@ -950,7 +953,7 @@ fn select_exit(
       }
       Ok(Exit.TailCall(own target, own operands))
     }
-    Unreachable(_) => Ok(Exit.Stop)
+    Unreachable(_) => Ok(Exit.Stop(traps: !block.ends_with_diverging_call(header)))
   }
 }
 
@@ -963,7 +966,7 @@ fn select_tail_call_as_call(
   assignment: Assignment,
   called_convention: signature.Convention,
   caller_convention: signature.Convention,
-  system: System,
+  system: platform.Os,
 ) -> Result[Exit, FrameError]
   requires header.knows(callee)
   ensures result is Ok(exit) ==> exit is Leave(_)
@@ -1759,7 +1762,7 @@ fn register_class(type: scalar.Scalar) -> registers.RegisterClass {
   }
 }
 
-fn choose_packing(convention: signature.Convention, system: System) -> StackPacking {
+fn choose_packing(convention: signature.Convention, system: platform.Os) -> StackPacking {
   match convention, system {
     Foreign | Variadic(_), Macos => StackPacking.NaturalSlots
     _, _ => StackPacking.WordSlots
@@ -1820,34 +1823,19 @@ fn assign_places(
   Ok(Assignment(values: own placed, stack_bytes))
 }
 
-fn register_mask(register: registers.PhysicalRegister) -> UInt64
-  cost time O(1)
-{
-  let one: UInt64 = 1
-  one << register.index
-}
-
-fn mask_of_registers(listed: List[registers.PhysicalRegister]) -> UInt64 {
-  var mask: UInt64 = 0
-  for register in listed {
-    mask = mask | register_mask(register)
-  }
-  mask
-}
-
 let scratch_clobber_mask: UInt64 =
-  register_mask(registers.PhysicalRegister(16))
-    | register_mask(registers.PhysicalRegister(17))
-    | register_mask(registers.PhysicalRegister(63))
+  registers.mask_of(registers.PhysicalRegister(16))
+    | registers.mask_of(registers.PhysicalRegister(17))
+    | registers.mask_of(registers.PhysicalRegister(63))
 
 fn full_native_clobber_mask() -> UInt64 {
   var mask = scratch_clobber_mask
   for index: UInt8 in 0..16 {
-    mask = mask | register_mask(registers.PhysicalRegister(index))
+    mask = mask | registers.mask_of(registers.PhysicalRegister(index))
   }
   for index: UInt8 in 32..64 {
     if index < 40 || index >= 48 {
-      mask = mask | register_mask(registers.PhysicalRegister(index))
+      mask = mask | registers.mask_of(registers.PhysicalRegister(index))
     }
   }
   mask
@@ -1866,14 +1854,14 @@ fn list_narrowed_call_clobbers(
   }
   for index: UInt8 in 0..16 {
     let register = registers.PhysicalRegister(index)
-    if (mask & register_mask(register)) != 0 && !outputs.contains(register) && !clobbers.contains(register) {
+    if (mask & registers.mask_of(register)) != 0 && !outputs.contains(register) && !clobbers.contains(register) {
       mut clobbers.push(register)
     }
   }
   for index: UInt8 in 32..64 {
     if index < 40 || index >= 48 {
       let register = registers.PhysicalRegister(index)
-      if (mask & register_mask(register)) != 0 && !outputs.contains(register) && !clobbers.contains(register) {
+      if (mask & registers.mask_of(register)) != 0 && !outputs.contains(register) && !clobbers.contains(register) {
         mut clobbers.push(register)
       }
     }
@@ -1888,14 +1876,14 @@ fn list_narrowed_direct_clobbers(
   var clobbers: List[registers.PhysicalRegister] = [link_register]
   for index: UInt8 in 0..16 {
     let register = registers.PhysicalRegister(index)
-    if (mask & register_mask(register)) != 0 && !outputs.contains(register) && !clobbers.contains(register) {
+    if (mask & registers.mask_of(register)) != 0 && !outputs.contains(register) && !clobbers.contains(register) {
       mut clobbers.push(register)
     }
   }
   for index: UInt8 in 32..64 {
     if index < 40 || index >= 48 {
       let register = registers.PhysicalRegister(index)
-      if (mask & register_mask(register)) != 0 && !outputs.contains(register) && !clobbers.contains(register) {
+      if (mask & registers.mask_of(register)) != 0 && !outputs.contains(register) && !clobbers.contains(register) {
         mut clobbers.push(register)
       }
     }
@@ -1934,7 +1922,7 @@ fn compute_clobbers(
       }
     }
   }
-  mask = mask & ~(mask_of_registers(frame.saved) | register_mask(link_register))
+  mask = mask & ~(registers.mask_of_registers(frame.saved) | registers.mask_of(link_register))
   for block in code.blocks {
     if block.exit is TailCall(target, ..) {
       mask = mask | match target {
@@ -1946,7 +1934,7 @@ fn compute_clobbers(
       }
     }
   }
-  mask | mask_of_registers(list_result_registers(described.results()))
+  mask | registers.mask_of_registers(list_result_registers(described.results()))
 }
 
 fn list_call_clobbers(results: List[registers.PhysicalRegister]) -> List[registers.PhysicalRegister] {
@@ -2458,7 +2446,7 @@ fn list_exit_reads(exit: Exit) -> registers.Reads {
   match exit {
     Conditional(test: OnZero(register, ..) | OnBit(register, ..), ..) | Table(index: register, ..) =>
       registers.Reads(registers: [register], places: [])
-    Goto(..) | Leave(_) | TailCall(..) | Stop | Conditional(test: OnFlags(_), ..) =>
+    Goto(..) | Leave(_) | TailCall(..) | Stop(_) | Conditional(test: OnFlags(_), ..) =>
       registers.Reads(registers: [], places: [])
   }
 }
@@ -2471,7 +2459,7 @@ type CodeExit =
   | Table(targets: List[UInt64])
   | Leave
   | TailCall(target: TailCallTarget, is_long: Bool)
-  | Stop
+  | Stop(traps: Bool)
 
 type CodeBlock(steps: List[CodeStep], exit: CodeExit)
 
@@ -2486,7 +2474,9 @@ fn separate_instruction(located: own LocatedInstruction) -> SeparatedStep {
   let is_call = instruction.is_call()
   let (operands, fixed, clobbers, words, stack) = own instruction
   SeparatedStep(
-    operands: registers.Step(registers: own operands, places: [], own fixed, clobbers: mask_of_registers(clobbers)),
+    operands: registers.Step(
+      registers: own operands, places: [], own fixed, clobbers: registers.mask_of_registers(clobbers),
+    ),
     code: CodeStep(own words, own call_sites, own stack, is_call),
   )
 }
@@ -2570,7 +2560,7 @@ fn separate_block(
         }
       }
       if successors.is_empty() {
-        (registers.Block.leave(own parameters, own steps, frequency), CodeExit.Stop)
+        (registers.Block.leave(own parameters, own steps, frequency), CodeExit.Stop(traps: true))
       } else if successors.length() == 1 && targets.first() is Some(only) {
         (
           registers.Block.jump(own parameters, own steps, successor: copy successors[0], frequency),
@@ -2591,7 +2581,7 @@ fn separate_block(
       mut steps.push(registers.Step(registers: [], places: [], fixed: own operands, clobbers: 0))
       (registers.Block.leave(own parameters, own steps, frequency), CodeExit.TailCall(own target, is_long: false))
     }
-    Stop => (registers.Block.leave(own parameters, own steps, frequency), CodeExit.Stop)
+    Stop(traps) => (registers.Block.leave(own parameters, own steps, frequency), CodeExit.Stop(traps))
   }
   SeparatedBlock(rank, own operands, code: CodeBlock(steps: own code, exit: own code_exit), own constants)
 }
@@ -2658,8 +2648,8 @@ fn separate(program: own Program, callee_saved: UInt64) -> Option[Separation] {
         own classes,
         constants: own homes,
         blocks: own operands,
-        general: mask_of_registers(list_general_registers()),
-        floating_point: mask_of_registers(list_float_registers()),
+        general: registers.mask_of_registers(list_general_registers()),
+        floating_point: registers.mask_of_registers(list_float_registers()),
         callee_saved,
         own needs,
         loop_headers: order.map(fn(index) { (copy loop_headers.get(index)).unwrap_or(None) }),
@@ -2677,16 +2667,15 @@ fn render_steps(
   locations: List[registers.StepLocations],
   insertions: List[registers.InsertedTransfers],
   constants: List[Option[Constant]],
-  spill_start: UInt64,
+  spill_offsets: List[UInt64],
   is_framed: Bool,
 ) -> Option[List[RenderedWord]]
-  requires spill_start <= 3 * largest_frame
 {
   var words: List[RenderedWord] = []
   var index: UInt64 = 0
   for step in own steps {
     mut words.append(
-      render_transfers(insertions, constants, registers.MovePoint(block: rank, before_step: index), spill_start)?,
+      render_transfers(insertions, constants, registers.MovePoint(block: rank, before_step: index), spill_offsets)?,
     )
     let assigned = locations.get(index)?.registers
     var call_sites = own step.call_sites
@@ -2699,7 +2688,7 @@ fn render_steps(
     index = integers.checked_add(index, 1)?
   }
   mut words.append(
-    render_transfers(insertions, constants, registers.MovePoint(block: rank, before_step: index), spill_start)?,
+    render_transfers(insertions, constants, registers.MovePoint(block: rank, before_step: index), spill_offsets)?,
   )
   Some(own words)
 }
@@ -2707,7 +2696,7 @@ fn render_steps(
 fn CodeExit.reads_register(self) -> Bool {
   match self {
     Conditional(test: OnZero(..) | OnBit(..), ..) | Table(_) => true
-    Conditional(test: OnFlags(_), ..) | Goto(_) | Leave | TailCall(..) | Stop => false
+    Conditional(test: OnFlags(_), ..) | Goto(_) | Leave | TailCall(..) | Stop(_) => false
   }
 }
 
@@ -2721,16 +2710,15 @@ fn render_transfers(
   insertions: List[registers.InsertedTransfers],
   constants: List[Option[Constant]],
   point: registers.MovePoint,
-  spill_start: UInt64,
+  spill_offsets: List[UInt64],
 ) -> Option[List[RenderedWord]]
-  requires spill_start <= 3 * largest_frame
 {
   var words: List[RenderedWord] = []
   if registers.find_transfers(insertions, point) is Some(index) {
     for transfer in insertions[index].transfers {
       match transfer {
         Copy(move) => {
-          for bits in encode_move(move, spill_start)? {
+          for bits in encode_move(move, spill_offsets)? {
             mut words.push(RenderedWord(bits, reference: None, call_sites: []))
           }
         }
@@ -2764,7 +2752,7 @@ fn list_exit_targets(exit: CodeExit) -> List[UInt64] {
     Goto(target) => [target]
     Conditional(yes, no, ..) => [yes, no]
     Table(targets) => copy targets
-    Leave | TailCall(..) | Stop => []
+    Leave | TailCall(..) | Stop(_) => []
   }
 }
 
@@ -2951,20 +2939,15 @@ fn find_extent(
   constants: List[Option[Constant]],
   frame: Frame,
 ) -> Option[frames.Extent] {
-  var needs = copy problem.needs
-  for insertion in proposal.transfers {
-    for transfer in insertion.transfers {
-      if transfer is Rematerialize(register, ..)
-        && constants.get(register.index) is Some(Some(constant))
-        && constant.stack is Exposed
-      {
-        let need = mut needs.get_mut(insertion.point.block)?
-        need.exposes_stack = true
-      }
-    }
-  }
-  let saved = mask_of_registers(frame.saved)
-  frames.find_extent(problem, proposal, needs, saved, stack_pointer: registers.PhysicalRegister(31))
+  frames.find_extent(
+    problem,
+    proposal,
+    saved: registers.mask_of_registers(frame.saved),
+    stack_pointer: registers.PhysicalRegister(31),
+    is_slot_address: fn(register) {
+      constants.get(register.index) is Some(Some(constant)) && constant.stack is Exposed
+    },
+  )
 }
 
 fn render_crossing(frame: Frame, crossing: Option[frames.Crossing]) -> List[RenderedWord] {
@@ -3158,7 +3141,7 @@ fn emit_program(
     let exit_register = render_exit_register(exit, locations)?
     let is_framed = copy extent.is_framed.get(rank)?
     var words = render_crossing(frame, copy extent.at_start.get(rank)?)
-    mut words.append(render_steps(own steps, rank, locations, insertions, constants, frame.spill_start, is_framed)?)
+    mut words.append(render_steps(own steps, rank, locations, insertions, constants, frame.spill_offsets, is_framed)?)
     let is_left = is_framed && exit is Leave | TailCall(..)
     mut words.append(
       render_crossing(frame, crossing: if is_left { Some(frames.Crossing.Leave) } else { copy extent.at_end.get(rank)? }),
@@ -3346,7 +3329,7 @@ fn expand_exit(
       }
       endings
     }
-    Stop => [Ending.Fixed(break_point)]
+    Stop(traps) => if traps { [Ending.Fixed(break_point)] } else { [] }
   }
 }
 
@@ -3648,8 +3631,7 @@ let load_float_pair: UInt32 = 0xAD40_03A0
 let store_float_single: UInt32 = 0x3C80_03A0
 let load_float_single: UInt32 = 0x3CC0_03A0
 
-type Frame(saved: List[registers.PhysicalRegister], spill_start: UInt64, bytes: UInt64)
-  invariant spill_start <= 3 * largest_frame
+type Frame(saved: List[registers.PhysicalRegister], spill_offsets: List[UInt64], bytes: UInt64)
 
 type SavedSlot =
   | GeneralPair(first: UInt32, second: UInt32)
@@ -3684,21 +3666,21 @@ fn saved_slots_bytes(slots: List[SavedSlot]) -> UInt64 {
 
 fn plan_frame(
   stack_bytes: UInt64,
-  spill_slots: UInt64,
+  plan: spills.SpillPlan,
   saved: own List[registers.PhysicalRegister],
 ) -> Result[Frame, FrameError]
   requires stack_bytes <= 2 * largest_frame
 {
   let saved_bytes = saved_slots_bytes(list_saved_slots(saved))
-  if spill_slots > largest_frame || saved_bytes > 512 {
+  if plan.places.length() > largest_frame || saved_bytes > 512 {
     return Err(FrameError.LargerThanStack)
   }
-  let spill_start = round_up(stack_bytes, alignment: stack_alignment)
-  let bytes = round_up(spill_start + spill_slot_bytes * spill_slots + saved_bytes, alignment: stack_alignment)
+  let first_spill = round_up(stack_bytes, alignment: stack_alignment)
+  let bytes = round_up(first_spill + plan.bytes() + saved_bytes, alignment: stack_alignment)
   if bytes > largest_frame {
     return Err(FrameError.LargerThanStack)
   }
-  Ok(Frame(own saved, spill_start, bytes))
+  Ok(Frame(own saved, spill_offsets: plan.list_offsets(start: first_spill, end: bytes - saved_bytes), bytes))
 }
 
 fn list_general_slots(numbers: List[UInt32]) -> List[SavedSlot] {
@@ -5167,7 +5149,7 @@ let clear_processor_bits: UInt32 = 0x927D_F000
 fn read_thread_pointer(
   supply: mut RegisterSupply,
   code: mut List[Instruction],
-  system: System,
+  system: platform.Os,
   destination: registers.VirtualRegister,
 ) {
   match system {
@@ -5280,7 +5262,7 @@ fn assemble_failure(message: String) -> Assembly {
   assembly
 }
 
-fn assemble_feature_check(system: System, features: Features) -> Assembly {
+fn assemble_feature_check(system: platform.Os, features: Features) -> Assembly {
   let required = (if features.has_large_system_extensions { large_system_extensions_bit } else { 0 })
     | (if features.has_dot_product { dot_product_bit } else { 0 })
   if system is Macos || required == 0 {
@@ -5315,7 +5297,6 @@ let store_quad_unsigned: UInt32 = 0x3D80_03E0
 let store_quad_indexed: UInt32 = 0x3CB0_6BE0
 let direct_spill_bytes: UInt64 = 32768
 let direct_quad_spill_bytes: UInt64 = 65536
-let spill_slot_bytes: UInt64 = 16
 
 fn encode_register_move(source: registers.PhysicalRegister, target: registers.PhysicalRegister) -> UInt32 {
   let source_number = register_number(source)
@@ -5328,163 +5309,35 @@ fn encode_register_move(source: registers.PhysicalRegister, target: registers.Ph
   }
 }
 
-fn encode_spill(
-  register: registers.PhysicalRegister,
-  slot: UInt64,
-  spill_start: UInt64,
-  is_load: Bool,
-) -> Option[List[UInt32]]
-  requires spill_start <= 3 * largest_frame
-{
-  if slot > largest_frame {
-    return None
-  }
-  let offset = spill_start + spill_slot_bytes * slot
+fn encode_spill(register: registers.PhysicalRegister, offset: UInt64, is_load: Bool) -> List[UInt32] {
   let load_bits: UInt32 = if is_load { load_access } else { 0 }
   let target = register_number(register)
   if register.index >= first_float_register {
-    if offset < direct_quad_spill_bytes && offset % spill_slot_bytes == 0 {
-      return Some([
-        store_quad_unsigned
-          | load_bits
-          | (integers.from_integer[UInt32, UInt64](offset / spill_slot_bytes) << 10)
-          | target,
-      ])
+    if offset < direct_quad_spill_bytes && offset % 16 == 0 {
+      return [store_quad_unsigned | load_bits | (integers.from_integer[UInt32, UInt64](offset / 16) << 10) | target]
     }
     var words = materialize_integer(offset).map(fn(word) { word | address_scratch })
     mut words.push(store_quad_indexed | load_bits | target)
-    return Some(own words)
+    return own words
   }
   if offset < direct_spill_bytes && offset % 8 == 0 {
-    return Some([store_word64_unsigned | load_bits | (integers.from_integer[UInt32, UInt64](offset / 8) << 10) | target])
+    return [store_word64_unsigned | load_bits | (integers.from_integer[UInt32, UInt64](offset / 8) << 10) | target]
   }
   var words = materialize_integer(offset).map(fn(word) { word | address_scratch })
   mut words.push(store_word64_indexed | load_bits | target)
-  Some(own words)
+  words
 }
 
-fn encode_move(move: registers.Move, spill_start: UInt64) -> Option[List[UInt32]]
-  requires spill_start <= 3 * largest_frame
-{
+fn encode_move(move: registers.Move, spill_offsets: List[UInt64]) -> Option[List[UInt32]] {
   match move.source, move.target {
     InRegister(source), InRegister(target) =>
       Some(if source == target { [] } else { [encode_register_move(source, target)] })
-    InRegister(source), InSpillSlot(slot) => encode_spill(register: source, slot, spill_start, is_load: false)
-    InSpillSlot(slot), InRegister(target) => encode_spill(register: target, slot, spill_start, is_load: true)
+    InRegister(source), InSpillSlot(slot) =>
+      Some(encode_spill(register: source, offset: spill_offsets.get(slot)?, is_load: false))
+    InSpillSlot(slot), InRegister(target) =>
+      Some(encode_spill(register: target, offset: spill_offsets.get(slot)?, is_load: true))
     InSpillSlot(_), InSpillSlot(_) => None
   }
-}
-
-fn list_step_operands(step: ssa.EffectStep, count: UInt64) -> List[ssa.ValueId]
-  requires ssa.step_refers_below(step, count)
-  ensures ssa.all_below(result, count)
-{
-  match step {
-    Load(address, ..) | AtomicLoad(address, ..) => [address]
-    Store(address, value, ..) | AtomicUpdate(address, value, ..) => [address, value]
-    Copy(target, source, bytes, ..) => [target, source, bytes]
-    Allocate(bytes, ..) => [bytes]
-    Free(address, bytes, ..) => [address, bytes]
-    AtomicCompareExchange(address, expected, desired, ..) => [address, expected, desired]
-    Adopt(..) | Absent(_) | Discard(_) | Dead(..) => []
-    Call(callee, arguments, ..) => {
-      var operands = copy arguments
-      if callee is Address(address, ..) {
-        mut operands.push(address)
-      }
-      operands
-    }
-  }
-}
-
-fn list_step_outputs(step: ssa.EffectStep, count: UInt64) -> List[ssa.ValueId]
-  requires ssa.step_refers_below(step, count)
-  ensures ssa.all_below(result, count)
-{
-  match step {
-    Load(output, ..) | AtomicLoad(output, ..) | AtomicUpdate(output, ..) | AtomicCompareExchange(output, ..) => [output]
-    Allocate(address, ..) => [address]
-    Call(results, ..) => copy results
-    Store(..) | Copy(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) => []
-  }
-}
-
-fn list_operands(operation: ssa.Operation, count: UInt64) -> List[ssa.ValueId]
-  requires ssa.operation_refers_below(operation, count)
-  ensures ssa.all_below(result, count)
-{
-  match operation {
-    Constant(..) | SymbolAddress(..) | SlotAddress(_) | VectorConstant(..) => []
-    Unary(value, ..) | Convert(value, ..) | VectorUnary(value, ..) => [value]
-    Binary(left, right, ..) | Compare(left, right, ..) | VectorBinary(left, right, ..) => [left, right]
-    FusedMultiplyAdd(first, second, addend, ..) => [first, second, addend]
-    Select(condition, yes, no, ..) => [condition, yes, no]
-    ElementAddress(base, index, ..) => [base, index]
-  }
-}
-
-fn list_register_operands(step: ssa.LoweredStep, count: UInt64) -> List[ssa.ValueId]
-  requires ssa.lowered_step_refers_below(step, count)
-  ensures ssa.all_below(result, count)
-{
-  match step {
-    Perform(performed) => list_step_operands(performed, count)
-    Compute(operation, ..) => list_operands(operation, count)
-  }
-}
-
-fn list_register_outputs(step: ssa.LoweredStep, count: UInt64) -> List[ssa.ValueId]
-  requires ssa.lowered_step_refers_below(step, count)
-  ensures ssa.all_below(result, count)
-{
-  match step {
-    Perform(performed) => list_step_outputs(performed, count)
-    Compute(output, ..) => [output]
-  }
-}
-
-fn list_passed_values(terminator: ssa.Terminator, count: UInt64) -> List[ssa.ValueId]
-  requires ssa.terminator_refers_below(terminator, count)
-  ensures ssa.all_below(result, count)
-{
-  match terminator {
-    Jump(edge) => copy edge.arguments
-    Branch(yes, no, ..) => {
-      var passed = copy yes.arguments
-      mut passed.append_items(no.arguments)
-      passed
-    }
-    Switch(value, cases, otherwise) => {
-      var passed = [value]
-      mut passed.append_items(otherwise.arguments)
-      for case in cases
-        invariant ssa.all_below(passed, count)
-      {
-        mut passed.append_items(case.edge.arguments)
-      }
-      passed
-    }
-    Return(values, ..) => copy values
-    TailCall(callee, arguments, ..) => {
-      var passed = copy arguments
-      if callee is Address(address, ..) {
-        mut passed.push(address)
-      }
-      passed
-    }
-    Unreachable(_) => []
-  }
-}
-
-fn list_terminator_operands(terminator: ssa.Terminator, count: UInt64) -> List[ssa.ValueId]
-  requires ssa.terminator_refers_below(terminator, count)
-  ensures ssa.all_below(result, count)
-{
-  var operands = list_passed_values(terminator, count)
-  if terminator is Branch(condition, ..) {
-    mut operands.push(condition)
-  }
-  operands
 }
 
 let page_address: UInt32 = 0x9000_0000
@@ -6246,148 +6099,7 @@ type LatestSites(sites: List[Option[Site]], block_count: UInt64)
       None => true
     }
 
-type DominatorTree(
-  dominators: view ssa.Dominators,
-  tree_depths: List[UInt64],
-  ancestors: List[List[UInt64]],
-  shallowest: List[List[UInt64]],
-)
-  invariant tree_depths.length() == dominators.block_count()
-  invariant ancestors.length() == shallowest.length()
-  invariant dominators.block_count() > 0 ==> ancestors.length() >= 1
-  invariant forall level in 0..ancestors.length() =>
-    ancestors[level].length() == dominators.block_count()
-      && shallowest[level].length() == dominators.block_count()
-      && (forall block in 0..dominators.block_count() =>
-        ancestors[level][block] <= block && shallowest[level][block] < dominators.block_count())
-
-fn DominatorTree.build(dominators: view ssa.Dominators, loop_depths: List[UInt64]) -> DominatorTree
-  views dominators
-  requires dominators.block_count() == loop_depths.length()
-  ensures result.dominators.block_count() == dominators.block_count()
-{
-  let count = dominators.block_count()
-  if count == 0 {
-    return DominatorTree(dominators, tree_depths: [], ancestors: [], shallowest: [])
-  }
-  var tree_depths: List[UInt64] = List.filled(0, count)
-  var parents: List[UInt64] = List.filled(0, count)
-  var max_depth: UInt64 = 0
-  for block in 1..count
-    invariant tree_depths.length() == count && parents.length() == count
-    invariant max_depth < count
-    invariant forall index in 0..block => tree_depths[index] <= index
-    invariant forall index in 0..count => parents[index] <= index
-  {
-    let parent = dominators.immediate_dominator(ssa.BlockId(block)).index
-    parents[block] = parent
-    let depth = tree_depths[parent] + 1
-    tree_depths[block] = depth
-    max_depth = ordering.max(max_depth, depth)
-  }
-  var ancestors: List[List[UInt64]] = [copy parents]
-  var shallowest: List[List[UInt64]] = [own parents]
-  var span: UInt64 = 1
-  while span < max_depth && span <= max_depth - span
-    invariant span >= 1
-    invariant ancestors.length() >= 1 && ancestors.length() == shallowest.length()
-    invariant forall level in 0..ancestors.length() =>
-      ancestors[level].length() == count
-        && shallowest[level].length() == count
-        && (forall block in 0..count => ancestors[level][block] <= block && shallowest[level][block] < count)
-    decreases max_depth - span
-  {
-    let previous_level = ancestors.length() - 1
-    var next_ancestors: List[UInt64] = List.filled(0, count)
-    var next_shallowest: List[UInt64] = List.filled(0, count)
-    for block in 0..count
-      invariant next_ancestors.length() == count && next_shallowest.length() == count
-      invariant forall index in 0..count => next_ancestors[index] <= index && next_shallowest[index] < count
-    {
-      let middle = ancestors[previous_level][block]
-      next_ancestors[block] = ancestors[previous_level][middle]
-      let lower = shallowest[previous_level][block]
-      let upper = shallowest[previous_level][middle]
-      next_shallowest[block] = if loop_depths[upper] < loop_depths[lower] { upper } else { lower }
-    }
-    mut ancestors.push(own next_ancestors)
-    mut shallowest.push(own next_shallowest)
-    span += span
-  }
-  DominatorTree(dominators, own tree_depths, own ancestors, own shallowest)
-}
-
-fn DominatorTree.block_count(self) -> UInt64
-  ensures result == self.dominators.block_count()
-  cost time O(1)
-{
-  self.dominators.block_count()
-}
-
-fn DominatorTree.lift(self, block: UInt64, steps: UInt64) -> UInt64
-  requires block < self.dominators.block_count()
-  ensures result <= block
-  cost time O(1 + self.ancestors.length())
-  cost allocations == 0
-{
-  var current = block
-  var remaining = steps
-  for level in 0..self.ancestors.length()
-    invariant current <= block
-    cost time O(visited.length())
-    cost allocations == 0
-  {
-    if remaining == 0 {
-      break
-    }
-    if (remaining & 1) != 0 {
-      current = self.ancestors[level][current]
-    }
-    remaining >>= 1
-  }
-  current
-}
-
-fn DominatorTree.common_dominator(self, first: UInt64, second: UInt64) -> UInt64
-  requires first < self.dominators.block_count() && second < self.dominators.block_count()
-  ensures result <= first && result <= second
-  cost time O(1 + self.ancestors.length())
-{
-  if first == second {
-    return first
-  }
-  if first < second && self.dominators.dominates(ssa.BlockId(first), block: ssa.BlockId(second)) {
-    return first
-  }
-  if second < first && self.dominators.dominates(ssa.BlockId(second), block: ssa.BlockId(first)) {
-    return second
-  }
-  var left = first
-  var right = second
-  if self.tree_depths[left] > self.tree_depths[right] {
-    left = self.lift(left, steps: self.tree_depths[left] - self.tree_depths[right])
-  } else if self.tree_depths[right] > self.tree_depths[left] {
-    right = self.lift(right, steps: self.tree_depths[right] - self.tree_depths[left])
-  }
-  if left == right {
-    return left
-  }
-  for offset in 0..self.ancestors.length()
-    invariant left <= first && right <= second
-    cost time O(visited.length())
-  {
-    let level = self.ancestors.length() - 1 - offset
-    let next_left = self.ancestors[level][left]
-    let next_right = self.ancestors[level][right]
-    if next_left != next_right {
-      left = next_left
-      right = next_right
-    }
-  }
-  ordering.min(self.ancestors[0][left], self.ancestors[0][right])
-}
-
-fn LatestSites.record(mut self, dominators: DominatorTree, value: ssa.ValueId, user: Site, ends: List[UInt64])
+fn LatestSites.record(mut self, dominators: dominator_tree.DominatorTree, value: ssa.ValueId, user: Site, ends: List[UInt64])
   requires value.index < self.sites.length()
   requires dominators.block_count() == self.block_count && ends.length() == self.block_count
   requires user.block < self.block_count
@@ -6411,7 +6123,7 @@ fn LatestSites.record(mut self, dominators: DominatorTree, value: ssa.ValueId, u
 }
 
 fn choose_site(
-  dominators: DominatorTree,
+  dominators: dominator_tree.DominatorTree,
   depths: List[UInt64],
   ends: List[UInt64],
   home: UInt64,
@@ -6423,73 +6135,8 @@ fn choose_site(
   cost time O(1 + dominators.ancestors.length())
   cost allocations == 0
 {
-  var block = latest.block
-  var shallowest = latest.block
-  if block <= home || depths[shallowest] == 0 {
-    return latest
-  }
-  for offset in 0..dominators.ancestors.length()
-    invariant block < dominators.block_count() && shallowest < dominators.block_count()
-    cost time O(visited.length())
-    cost allocations == 0
-  {
-    if depths[shallowest] == 0 {
-      break
-    }
-    let level = dominators.ancestors.length() - 1 - offset
-    let next = dominators.ancestors[level][block]
-    if next >= home {
-      let candidate = dominators.shallowest[level][block]
-      if depths[candidate] < depths[shallowest] {
-        shallowest = candidate
-      }
-      block = next
-    }
-  }
-  if block > home && depths[shallowest] > 0 {
-    let next = dominators.ancestors[0][block]
-    if depths[next] < depths[shallowest] {
-      shallowest = next
-    }
-  }
-  if shallowest == latest.block { latest } else { Site(block: shallowest, position: ends[shallowest]) }
-}
-
-fn find_homes(function: ssa.LoweredFunction) -> List[UInt64]
-  ensures result.length() == function.values().length()
-{
-  let values = function.values()
-  var homes: List[UInt64] = List.filled(0, count: values.length())
-  for index, block in function.blocks().enumerate()
-    invariant homes.length() == values.length()
-  {
-    for parameter in block.parameters
-      invariant homes.length() == values.length()
-    {
-      homes[parameter.index] = index
-    }
-    for step in block.steps
-      invariant homes.length() == values.length()
-    {
-      for output in list_register_outputs(step, count: values.length())
-        invariant homes.length() == values.length()
-      {
-        homes[output.index] = index
-      }
-    }
-  }
-  for index, value in values.enumerate()
-    invariant homes.length() == values.length()
-  {
-    if value is Computed(operation) {
-      var home: UInt64 = 0
-      for operand in list_operands(operation, count: index) {
-        home = ordering.max(home, homes[operand.index])
-      }
-      homes[index] = home
-    }
-  }
-  homes
+  let block = dominators.find_shallowest_block(depths, latest: latest.block, earliest: home)
+  if block == latest.block { latest } else { Site(block, position: ends[block]) }
 }
 
 internal type Scheduled(value: ssa.ValueId, position: UInt64)
@@ -6546,10 +6193,10 @@ fn schedule_operations(
 {
   let values = function.values()
   let blocks = function.blocks()
-  let dominators = DominatorTree.build(function.dominators(), loop_depths: depths)
+  let dominators = dominator_tree.DominatorTree.build(function.dominators(), loop_depths: depths)
   let count = values.length()
   let ends = blocks.map(fn(block) { block.steps.length() })
-  let homes = find_homes(function)
+  let homes = dominator_tree.find_homes(function)
   var latest = LatestSites(sites: List.filled(None, count), block_count: blocks.length())
   for index, block in blocks.enumerate()
     invariant latest.sites.length() == count && latest.block_count == blocks.length()
@@ -6557,13 +6204,13 @@ fn schedule_operations(
     for position, step in block.steps.enumerate()
       invariant latest.sites.length() == count && latest.block_count == blocks.length()
     {
-      for operand in list_register_operands(step, count)
+      for operand in register_operands.list_step_operands(step, count)
         invariant latest.sites.length() == count && latest.block_count == blocks.length()
       {
         mut latest.record(dominators, operand, user: Site(block: index, position), ends)
       }
     }
-    for operand in list_terminator_operands(block.terminator, count)
+    for operand in register_operands.list_terminator_operands(block.terminator, count)
       invariant latest.sites.length() == count && latest.block_count == blocks.length()
     {
       mut latest.record(dominators, operand, user: Site(block: index, position: ends[index]), ends)
@@ -6577,7 +6224,7 @@ fn schedule_operations(
     if values[index] is Computed(operation) && latest.sites[index] is Some(user) {
       let site = choose_site(dominators, depths, ends, home: homes[index], latest: user)
       mut schedule[site.block].push(Scheduled(value: ssa.ValueId(index), position: site.position))
-      for operand in list_operands(operation, count: index)
+      for operand in register_operands.list_operation_operands(operation, count: index)
         invariant latest.sites.length() == count && latest.block_count == blocks.length()
       {
         mut latest.record(dominators, operand, user: site, ends)
@@ -6613,7 +6260,7 @@ fn scalar_of(values: List[ssa.Value], value: ssa.ValueId) -> Option[scalar.Scala
   }
 }
 
-fn measure_outgoing(function: ssa.LoweredFunction, system: System) -> Result[UInt64, FrameError]
+fn measure_outgoing(function: ssa.LoweredFunction, system: platform.Os) -> Result[UInt64, FrameError]
   ensures result is Ok(bytes) ==> bytes <= largest_frame + 8
 {
   let type_of = fn(value: ssa.ValueId) { scalar_of(function.values(), value) }
@@ -6659,14 +6306,14 @@ fn count_users(values: mut Values, function: ssa.LoweredFunction, schedule: List
   let count = function.values().length()
   for block in function.blocks() {
     for step in block.steps {
-      for operand in list_register_operands(step, count) {
+      for operand in register_operands.list_step_operands(step, count) {
         mut values.record_user(operand, needs_register: true)
       }
     }
     if block.terminator is Branch(condition, ..) {
       mut values.record_user(condition, needs_register: false)
     }
-    for operand in list_passed_values(block.terminator, count) {
+    for operand in register_operands.list_passed_values(block.terminator, count) {
       mut values.record_user(operand, needs_register: true)
     }
   }
@@ -6709,15 +6356,6 @@ fn find_shared_targets(blocks: List[ssa.LoweredBlock]) -> Set[UInt64] {
   shared
 }
 
-fn trace_step(header: ssa.Header, step: ssa.LoweredStep) -> List[ssa.Origin]
-  requires ssa.lowered_step_is_declared(header, step)
-{
-  match step {
-    Perform(Allocate(site, ..) | Free(site, ..) | Call(site, ..)) => header.trace(site)
-    _ => []
-  }
-}
-
 fn locate(code: own List[Instruction], origins: own List[ssa.Origin]) -> List[LocatedInstruction] {
   var remaining = own origins
   var located: List[LocatedInstruction] = []
@@ -6737,7 +6375,7 @@ fn select_parameters(
   described: signature.Signature,
   parameters: List[ssa.ValueId],
   values: Values,
-  system: System,
+  system: platform.Os,
 ) -> Result[List[Instruction], FrameError] {
   let assignment = assign_places(
     parameters,
@@ -6904,61 +6542,6 @@ fn find_zero_store_run(
   if total_bytes >= 16 { Some((start, last.base, start_offset, total_bytes)) } else { None }
 }
 
-fn is_ignorable_step(step: ssa.LoweredStep) -> Bool {
-  step is Perform(Discard(_) | Dead(..) | Absent(_))
-}
-
-fn is_empty_return_block(block: ssa.LoweredBlock) -> Bool {
-  block.terminator is Return(values, ..) && values.is_empty() && block.steps.all(is_ignorable_step)
-}
-
-fn is_tail_free_terminator(
-  blocks: List[ssa.LoweredBlock],
-  described: signature.Signature,
-  terminator: ssa.Terminator,
-) -> Bool {
-  if !(described.convention() is Native) || !described.results().is_empty() {
-    return false
-  }
-  match terminator {
-    Return(values, ..) => values.is_empty()
-    Jump(edge) => match blocks.get(edge.target.index) {
-      Some(target) => is_empty_return_block(target)
-      None => false
-    }
-    _ => false
-  }
-}
-
-type TailFree(step_index: UInt64, address: ssa.ValueId, bytes: ssa.ValueId)
-
-fn find_tail_free(
-  values: Values,
-  blocks: List[ssa.LoweredBlock],
-  described: signature.Signature,
-  block: ssa.LoweredBlock,
-) -> Option[TailFree] {
-  if !is_tail_free_terminator(blocks, described, block.terminator) {
-    return None
-  }
-  var position = block.steps.length()
-  while position > 0
-    invariant position <= block.steps.length()
-    decreases position
-  {
-    position -= 1
-    let step = block.steps[position]
-    if is_ignorable_step(step) {
-      continue
-    }
-    if step is Perform(Free(address, bytes, ..)) && !(values.definition(address) is Some(StackAddress(_))) {
-      return Some(TailFree(step_index: position, address, bytes))
-    }
-    return None
-  }
-  None
-}
-
 type StorePair(first_operands: List[Instruction], second_operands: List[Instruction], stores: List[Instruction])
 
 type Accessed(address: ssa.ValueId, value: ssa.ValueId)
@@ -7036,7 +6619,7 @@ fn select_steps(
   steps: List[ssa.LoweredStep],
   skip_step: Option[UInt64],
   schedule: mut List[Scheduled],
-  system: System,
+  system: platform.Os,
   features: Features,
   callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> Result[Unit, FrameError]
@@ -7107,7 +6690,7 @@ fn select_steps(
     if joined is Some(later) && later < steps.length() {
       select_step(values, mut supply, mut code, system, features, header, step: steps[later], callee_clobbers)?
     }
-    mut pieces.push(locate(own code, origins: trace_step(header, step)))
+    mut pieces.push(locate(own code, origins: step.trace(header)))
   }
   Ok(Unit)
 }
@@ -7181,7 +6764,7 @@ fn find_heats(blocks: List[MachineBlock], profile: ssa.Profile, source_count: UI
 fn select_program_with_clobbers(
   function: ssa.LoweredFunction,
   placement: stack_slots.Placement,
-  system: System,
+  system: platform.Os,
   features: Features,
   callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> Result[Program, FrameError]
@@ -7222,7 +6805,9 @@ fn select_program_with_clobbers(
     index -= 1
     let block = source_blocks[index]
     supply.copies_static_values = block.terminator is Unreachable(_)
-    let tail_free = find_tail_free(values, source_blocks, header.function.signature, block)
+    let tail_free = tail_frees.find_tail_free(source_blocks, header.function.signature, block, is_slot_address: fn(address) {
+      values.definition(address) is Some(StackAddress(_))
+    })
     var ending: List[Instruction] = []
     let exit = if tail_free is Some(freeing) {
       let buffer = use_value(values, mut supply, code: mut ending, value: freeing.address)
@@ -7239,7 +6824,7 @@ fn select_program_with_clobbers(
         source: index,
         header,
         system,
-        block.terminator,
+        block,
         shared_targets,
       )?
     }
@@ -7311,7 +6896,7 @@ fn select_program_with_clobbers(
 fn select_program(
   function: ssa.LoweredFunction,
   placement: stack_slots.Placement,
-  system: System,
+  system: platform.Os,
   features: Features,
 ) -> Result[Program, FrameError]
   requires placement.offsets.length() == function.header().slots.length()
@@ -7392,7 +6977,7 @@ fn assign_arguments(
   scalar_of: fn(ssa.ValueId) -> Option[scalar.Scalar],
   convention: signature.Convention,
   arguments: List[ssa.ValueId],
-  system: System,
+  system: platform.Os,
   indirect_result: Bool,
 ) -> Result[Assignment, FrameError] {
   let first_on_stack = match convention, system {
@@ -7434,7 +7019,7 @@ fn select_call(
   values: Values,
   supply: mut RegisterSupply,
   code: mut List[Instruction],
-  system: System,
+  system: platform.Os,
   header: ssa.Header,
   callee: ssa.Callee,
   arguments: List[ssa.ValueId],
@@ -7509,7 +7094,7 @@ fn select_effect(
   values: Values,
   supply: mut RegisterSupply,
   code: mut List[Instruction],
-  system: System,
+  system: platform.Os,
   features: Features,
   header: ssa.Header,
   step: ssa.EffectStep,
@@ -7612,7 +7197,7 @@ fn select_step(
   values: Values,
   supply: mut RegisterSupply,
   code: mut List[Instruction],
-  system: System,
+  system: platform.Os,
   features: Features,
   header: ssa.Header,
   step: ssa.LoweredStep,
@@ -7801,7 +7386,7 @@ internal type Values(
   definitions: List[Definition],
   roots: List[ssa.ValueId],
   checked_products: Map[ssa.ValueId, ssa.ValueId],
-  users: Map[ssa.ValueId, Users],
+  users: value_table.ValueTable[Users],
   flag_sources: Map[ssa.ValueId, flags.FlagSource],
 )
 
@@ -7816,23 +7401,6 @@ fn find_alias(operation: ssa.Operation) -> Option[ssa.ValueId] {
   }
 }
 
-fn find_roots(values: List[ssa.Value]) -> List[ssa.ValueId]
-  requires ssa.values_are_ordered(values)
-  ensures result.length() == values.length()
-{
-  var roots: List[ssa.ValueId] = []
-  for index in 0..values.length()
-    invariant roots.length() == index
-  {
-    let root = match values[index] {
-      Computed(operation) if find_alias(operation) is Some(source) && source.index < index => roots[source.index]
-      _ => ssa.ValueId(index)
-    }
-    mut roots.push(root)
-  }
-  roots
-}
-
 fn define_values(
   function: view ssa.LoweredFunction, slots: List[SlotOffset], checked_products: own Map[ssa.ValueId, ssa.ValueId],
 ) -> Values
@@ -7840,7 +7408,7 @@ fn define_values(
 {
   let header = function.header()
   let values = function.values()
-  let roots = find_roots(values)
+  let roots = renaming.resolve_roots(values, renamed_operand: find_alias)
   var definitions: List[Definition] = []
   for index in 0..values.length() {
     mut definitions.push(match values[index] {
@@ -7850,7 +7418,7 @@ fn define_values(
       Computed(operation) => Definition.Pure(operation)
     })
   }
-  Values(own definitions, own roots, own checked_products, users: [:], flag_sources: [:])
+  Values(own definitions, own roots, own checked_products, users: value_table.ValueTable.over(values.length()), flag_sources: [:])
 }
 
 internal fn Values.root(self, value: ssa.ValueId) -> ssa.ValueId {

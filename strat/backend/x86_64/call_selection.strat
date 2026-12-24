@@ -1,0 +1,310 @@
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.symbol
+use backend.x86_64.conventions
+use backend.x86_64.demands
+use backend.x86_64.machine
+use backend.x86_64.value_definitions
+use standard.numbers.integers
+use standard.ordering
+
+fn store_outgoing(
+  selected: mut demands.SelectedSteps,
+  value: demands.TypedRegister,
+  base: machine.AddressBase[registers.VirtualRegister],
+  offset: UInt64,
+) -> Option[Unit] {
+  let address = machine.Address(
+    base: base, displacement: machine.offset_by(machine.Displacement(0), offset)?,
+  )
+  let instruction: machine.Instruction[registers.VirtualRegister, machine.Operand, machine.Address[registers.VirtualRegister], machine.TiedRegisters] = match value.type {
+    Integer(_) | Pointer => machine.Instruction.Store(
+      width: scalar.Width.Bits64, value: value.register, own address,
+    )
+    Float32 => machine.Instruction.StoreFloat(
+      precision: meaning.Precision.Single, value: value.register, own address,
+    )
+    Float64 => machine.Instruction.StoreFloat(
+      precision: meaning.Precision.Double, value: value.register, own address,
+    )
+    Vector(..) => machine.Instruction.StoreVector(value: value.register, own address)
+  }
+  mut selected.add(own instruction)
+  Some(Unit)
+}
+
+fn load_incoming(
+  selected: mut demands.SelectedSteps,
+  value: demands.TypedRegister,
+  base: machine.AddressBase[registers.VirtualRegister],
+  offset: UInt64,
+) -> Option[Unit] {
+  let address = machine.Address(
+    base: base, displacement: machine.offset_by(machine.Displacement(0), offset)?,
+  )
+  let instruction: machine.Instruction[registers.VirtualRegister, machine.Operand, machine.Address[registers.VirtualRegister], machine.TiedRegisters] = match value.type {
+    Integer(_) | Pointer => machine.Instruction.Load(
+      width: scalar.Width.Bits64, own address, target: value.register,
+    )
+    Float32 => machine.Instruction.LoadFloat(
+      precision: meaning.Precision.Single, own address, target: value.register,
+    )
+    Float64 => machine.Instruction.LoadFloat(
+      precision: meaning.Precision.Double, own address, target: value.register,
+    )
+    Vector(..) => machine.Instruction.LoadVector(own address, target: value.register)
+  }
+  mut selected.add(own instruction)
+  Some(Unit)
+}
+
+fn pass_values(
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  values: List[demands.TypedRegister],
+  assignment: conventions.Assignment,
+  base: machine.AddressBase[registers.VirtualRegister],
+  first_offset: UInt64,
+) -> Option[List[registers.FixedOperand]]
+  requires values.length() == assignment.locations.length()
+{
+  var operands: List[registers.FixedOperand] = []
+  var passed: Set[registers.VirtualRegister] = []
+  for value, location in values.zip(assignment.locations) {
+    match location {
+      OnStack(offset) => store_outgoing(mut selected, value, base, offset: integers.checked_add(first_offset, offset)?)?
+      InRegister(physical) => {
+        if passed.contains(value.register) {
+          let class = conventions.class_of(value.type)
+          let duplicate = mut uses.fresh(class)
+          mut selected.add(demands.copy_register(class, value.register, duplicate))
+          mut operands.push(conventions.reads_from(duplicate, physical))
+        } else {
+          mut passed.insert(value.register)
+          mut operands.push(conventions.reads_from(value.register, physical))
+        }
+      }
+    }
+  }
+  Some(own operands)
+}
+
+internal fn select_call(
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  target: own machine.CallTarget[machine.Operand],
+  arguments: List[demands.TypedRegister],
+  results: List[demands.TypedRegister],
+  convention: signature.Convention,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> Option[Unit] {
+  let argument_assignment = conventions.assign_locations(
+    arguments.map(fn(argument) { argument.type }),
+    conventions.argument_registers,
+    conventions.argument_vectors,
+  )?
+  let result_assignment = conventions.assign_locations(
+    results.map(fn(output) { output.type }),
+    conventions.result_registers_of(convention),
+    conventions.result_vectors_of(convention),
+  )?
+  var pinned = pass_values(
+    mut uses,
+    mut selected,
+    arguments,
+    argument_assignment,
+    machine.AddressBase.OutgoingArguments,
+    first_offset: 0,
+  )?
+  if convention is Variadic(_) {
+    let vector_count = ordering.min(argument_assignment.vector_count, conventions.argument_vectors.length())
+    mut pinned.push(
+      conventions.reads_from(demands.load_integer(mut uses, mut selected, bits: vector_count), conventions.rax),
+    )
+  }
+  for output, location in results.zip(result_assignment.locations) {
+    if location is InRegister(physical) {
+      mut pinned.push(conventions.writes_to(output.register, physical))
+    }
+  }
+  let clobbers = match target, convention {
+    Function(callee_symbol), Native => match callee_clobbers.get(callee_symbol) {
+      Some(mask) => conventions.narrowed_call_clobbers(result_assignment.locations, mask)
+      None => conventions.call_clobbers_of(convention, result_assignment.locations)
+    }
+    _, _ => conventions.call_clobbers_of(convention, result_assignment.locations)
+  }
+  mut selected.add_pinned(machine.Instruction.Call(own target), own pinned, own clobbers)
+  let result_start = argument_assignment.stack_bytes
+  for output, location in results.zip(result_assignment.locations) {
+    if location is OnStack(offset) {
+      load_incoming(
+        mut selected,
+        output,
+        machine.AddressBase.OutgoingArguments,
+        offset: integers.checked_add(result_start, offset)?,
+      )?
+    }
+  }
+  uses.outgoing_bytes = ordering.max(
+    uses.outgoing_bytes,
+    integers.checked_add(result_start, result_assignment.stack_bytes)?,
+  )
+  Some(Unit)
+}
+
+internal fn receive_parameters(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  described: signature.Signature,
+  entry: ssa.LoweredBlock,
+) -> Option[List[machine.MachineStep]] {
+  let point = demands.Point(block: ssa.BlockId(0), position: demands.Position.BeforeStep(0))
+  var selected = demands.SelectedSteps.start(point)
+  let assignment = conventions.assign_locations(
+    described.parameters(), conventions.argument_registers, conventions.argument_vectors,
+  )?
+  var parameters: List[ssa.ValueId] = []
+  for parameter in entry.parameters {
+    if definitions.type(parameter) is Some(_) {
+      mut parameters.push(parameter)
+    }
+  }
+  if parameters.length() != assignment.locations.length() {
+    return None
+  }
+  var received: List[registers.FixedOperand] = []
+  for parameter, location in parameters.zip(assignment.locations) {
+    if definitions.usage(parameter) is Unused {
+      continue
+    }
+    let defined = demands.defined_register(definitions, mut uses, parameter)?
+    match location {
+      InRegister(physical) => mut received.push(conventions.writes_to(defined.register, physical))
+      OnStack(offset) => load_incoming(mut selected, defined, machine.AddressBase.IncomingArguments, offset)?
+    }
+  }
+  var steps = [machine.MachineStep(instruction: machine.Instruction.Receive, pinned: own received, clobbers: [], origins: [])]
+  mut steps.append(own selected.steps)
+  Some(own steps)
+}
+
+internal fn word_argument(register: registers.VirtualRegister) -> demands.TypedRegister {
+  demands.TypedRegister(register, type: scalar.Scalar.Integer(scalar.Width.Bits64))
+}
+
+internal fn select_ssa_call(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  callee: ssa.Callee,
+  arguments: List[ssa.ValueId],
+  results: List[ssa.ValueId],
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> Option[Unit]
+  requires definitions.header.knows(callee)
+{
+  if definitions.header.find_defined(callee) == Some(symbol.Symbol.Machine(symbol.MachineRoutine.ReadThreadPointer)) {
+    mut selected.add(
+      machine.Instruction.LoadThreadPointer(mut uses.register_of(definitions, results.first()?)?),
+    )
+    return Some(Unit)
+  }
+  let passed = demands.typed_registers(definitions, mut uses, mut selected, arguments)?
+  let target: machine.CallTarget[machine.Operand] = match callee {
+    Declared(function) => match definitions.header.function(function) {
+      Defined(symbol, ..) => machine.CallTarget.Function(symbol)
+      Imported(symbol, ..) => machine.CallTarget.Import(copy symbol)
+    }
+    Address(address, ..) =>
+      machine.CallTarget.Pointer(
+        machine.Operand.Located(demands.use_value(definitions, mut uses, mut selected, address)?),
+      )
+  }
+  var returned: List[demands.TypedRegister] = []
+  for result_value in results {
+    mut returned.push(demands.defined_register(definitions, mut uses, result_value)?)
+  }
+  select_call(
+    mut uses,
+    mut selected,
+    own target,
+    passed,
+    returned,
+    convention: definitions.header.signature(callee).convention(),
+    callee_clobbers,
+  )
+}
+
+internal fn select_return(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  described: signature.Signature,
+  values: List[ssa.ValueId],
+) -> Option[Unit] {
+  let returned = demands.typed_registers(definitions, mut uses, mut selected, values)?
+  let parameters = conventions.assign_locations(
+    described.parameters(), conventions.argument_registers, conventions.argument_vectors,
+  )?
+  let convention = described.convention()
+  let results = conventions.assign_locations(
+    returned.map(fn(value) { value.type }),
+    conventions.result_registers_of(convention),
+    conventions.result_vectors_of(convention),
+  )?
+  let operands = pass_values(
+    mut uses,
+    mut selected,
+    returned,
+    results,
+    machine.AddressBase.IncomingArguments,
+    first_offset: parameters.stack_bytes,
+  )?
+  mut selected.add_pinned(machine.Instruction.Return, pinned: own operands, clobbers: [])
+  Some(Unit)
+}
+
+internal fn select_tail_call(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  callee: ssa.Callee,
+  arguments: List[ssa.ValueId],
+) -> Option[Unit]
+  requires definitions.header.knows(callee)
+{
+  let passed = demands.typed_registers(definitions, mut uses, mut selected, arguments)?
+  let argument_assignment = conventions.assign_locations(
+    passed.map(fn(argument) { argument.type }),
+    conventions.argument_registers,
+    conventions.argument_vectors,
+  )?
+  if argument_assignment.stack_bytes != 0 {
+    return None
+  }
+  var pinned = pass_values(
+    mut uses,
+    mut selected,
+    passed,
+    argument_assignment,
+    machine.AddressBase.OutgoingArguments,
+    first_offset: 0,
+  )?
+  let target: machine.TailCallTarget = match callee {
+    Declared(function) => match definitions.header.function(function) {
+      Defined(symbol, ..) => machine.TailCallTarget.Function(symbol)
+      Imported(symbol, ..) => machine.TailCallTarget.Import(copy symbol)
+    }
+    Address(address, ..) => {
+      let target_register = demands.use_value(definitions, mut uses, mut selected, address)?
+      mut pinned.push(conventions.reads_from(target_register, conventions.tail_call_register))
+      machine.TailCallTarget.Indirect
+    }
+  }
+  mut selected.add_pinned(machine.Instruction.TailCall(own target), own pinned, clobbers: [])
+  Some(Unit)
+}
