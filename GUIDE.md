@@ -2369,6 +2369,46 @@ relies on that claim. A value does not keep another one alive.
 When C requires one resource to outlive a second, store both in one opaque
 type and declare the dependent field first.
 
+### Structs
+
+A C struct has no Strat layout, because its padding and its fields differ
+between systems. Keep the struct in the companion, behind a foreign type
+without `from`, and read its fields through functions. The C compiler then
+takes the layout from the system's header:
+
+```text
+foreign type FileStatus: "struct stat"
+  released by "free_status"
+
+foreign fn read_status(descriptor: Int32, error: mut Int32) -> Option[FileStatus]
+  uses capabilities.System
+
+foreign nonblocking fn read_size(status: FileStatus) -> Int64
+```
+
+```c
+#include <errno.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+
+#include "status.strat.h"
+
+struct stat *read_status(int32_t descriptor, int32_t *error) {
+  struct stat *status = malloc(sizeof *status);
+  if (status != NULL && fstat(descriptor, status) == 0) return status;
+  *error = errno;
+  free(status);
+  return NULL;
+}
+
+int64_t read_size(struct stat *status) { return status->st_size; }
+
+void free_status(struct stat *status) { free(status); }
+```
+
+When a caller needs only a few numbers, skip the foreign type: C writes each
+number to a `mut` parameter.
+
 ### Effects, manifests, and tests
 
 A foreign function that reaches outside its arguments declares
@@ -2393,6 +2433,21 @@ the one at its own root:
 [project]
 foreign = ["acme.sqlite"]
 ```
+
+Approval trusts the whole package. Its C can reach the system without
+declaring `System`, so a grant such as `"acme.sqlite" = []` does not confine
+it, and a false `ensures` in it can make a false proof anywhere in the project.
+
+A manifest names no directory, because a library's location differs between
+machines. For a library outside the C compiler's search path, name its
+directories in `STRAT_CFLAGS`, which applies to compiling and linking:
+
+```sh
+export STRAT_CFLAGS="-I/opt/homebrew/include -L/opt/homebrew/lib"
+```
+
+The flags apply to all C that `strat` compiles, so a change of them compiles
+everything again.
 
 Every command compiles the foreign code of the packages that it checks. A
 change to a header or a companion runs the tests that reach its module again.
