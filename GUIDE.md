@@ -176,21 +176,25 @@ type. An empty collection requires an expected type, as in
 
 **Integer types never convert implicitly.** Use `standard.numbers.integers`
 for conversions. `from_integer` requires a proof that the value fits or the
-`Panic` capability. `try_from_integer` returns a `Result`. The module also
-provides `to_float64`, `to_float32`, and `try_from_float64`.
+`Panic` capability. `try_from_integer` returns a `Result`. The operator
+`value fits Target` tests whether a numeric value is in range of a fixed-width
+integer type, and `sizeof(T)` gives the byte size of `T` as a `UInt64`. The
+module also provides `to_float64`, `to_float32`, and `try_from_float64`.
 
 ```strat
+use standard.core
 use standard.numbers.integers
 
 test "primitives and conversions" {
   let mask: UInt8 = 0b1010_0101
   let color: UInt32 = 0xFF8800
   let permissions: UInt16 = 0o755
-  let wide = integers.from_integer[UInt64, UInt8](mask)
+  let wide: UInt64 = integers.from_integer(mask)
   let flags: Array[Bool, 3] = [true, false, true]
+  let narrowed: Result[UInt8, core.ConversionError] = integers.try_from_integer(wide * 2)
   assert color == 16746496 && permissions == 493
   assert wide == 165 && integers.to_float64(wide) == 165.0
-  assert integers.try_from_integer[UInt8, UInt64](wide * 2).is_err()
+  assert narrowed.is_err() && !(wide * 2 fits UInt8) && sizeof(UInt32) == 4
   assert Character"é" != Character"e" && flags[2]
 }
 ```
@@ -612,7 +616,9 @@ fn Rectangle.square(size: UInt32) -> Rectangle {
 }
 
 fn Rectangle.area(self) -> UInt64 {
-  integers.from_integer[UInt64, UInt32](self.width) * integers.from_integer[UInt64, UInt32](self.height)
+  let width: UInt64 = integers.from_integer(self.width)
+  let height: UInt64 = integers.from_integer(self.height)
+  width * height
 }
 
 fn Rectangle.rotate(mut self) {
@@ -1425,9 +1431,10 @@ test "lists" {
   assert numbers.sorted() == [3, 8, 9] && numbers[1..] == [3, 8]
   assert [1, 2, 3, 4].filter(fn(n) { n % 2 == 0 }) == [2, 4]
   assert ["1", "x", "3"].filter_map(fn(t) { Int64.parse(t).ok() }) == [1, 3]
-  assert ["ab", "cde"].fold[UInt64](0, combine: fn(acc, w) {
+  let longest_word: UInt64 = ["ab", "cde"].fold(0, combine: fn(acc, w) {
     if w.length() > acc { w.length() } else { acc }
-  }) == 3
+  })
+  assert longest_word == 3
   assert longest(["Ada", "Grace", "Alan"]) == Some("Grace") && longest([]) == None
 }
 ```
@@ -1558,9 +1565,10 @@ test "maps, sets, and deque" uses Panic {
 - **Type parameters** go in brackets with optional bounds
   (`[Element: Comparable + Copyable]`) and are monomorphized per instantiation.
   A type parameter shadows a module type of the same name in its scope.
-  Calls infer type arguments from the expected result type and arguments
-  left-to-right; pass them explicitly when context is ambiguous
-  (`List[String].with_capacity(8)`).
+  Explicit type arguments are written on types
+  (`List[String].with_capacity(8)`), not on functions or methods. Calls to
+  generic functions and methods infer their type arguments from the expected
+  result type (such as a `let` type annotation) and the call arguments.
 - Methods inherit the bounds of the type's parameters by position. For
   `Map[Key: Comparable, Value]`, a method on `Map[K, V]` can hash and compare a
   `K`. A method can add bounds. For example, `Map[K, V: Comparable]` also
@@ -1738,7 +1746,10 @@ fn Cents.add(self, other: Cents) -> Cents
 
 test "JSON checks the account invariant" {
   let account = Account(owner: "Ada", balance: 10)
-  assert json.encode(account) is Ok(text) && json.decode[Account](text) == Ok(own account)
+  assert json.encode(account) is Ok(text) && {
+    let decoded: Result[Account, json.Error] = json.decode(text)
+    decoded == Ok(own account)
+  }
   let overdrawn: Result[Account, json.Error] = json.decode("""{"owner": "Ada", "balance": -5}""")
   assert overdrawn.is_err()
 }
@@ -2066,12 +2077,12 @@ clauses (any function called from a cost-bounded function must also state a
 `potential(value)`, and `time(callback)`.
 
 An operation on a type parameter can have a variable cost. In a cost bound,
-`Comparable.time[Element]` bounds the time for one structural equality,
+`Comparable[Element].time` bounds the time for one structural equality,
 ordering, or hash operation. For example, a linear search has time bound
-`O(items.length() * Comparable.time[Element])`. The caller can omit the
+`O(items.length() * Comparable[Element].time)`. The caller can omit the
 comparison factor when the element type has constant-time comparison.
 
-`Copyable.time[T]` bounds the time for one copy. Each bound also supports
+`Copyable[T].time` bounds the time for one copy. Each bound also supports
 `allocations` and `allocated_bytes` for the corresponding resource. A
 callback parameter uses `time(visit)`, `allocations(visit)`, or
 `allocated_bytes(visit)`.
