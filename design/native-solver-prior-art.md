@@ -440,3 +440,20 @@ among 2,769 others that mention an unknown atom, and the last one never.
   instead of 683 of the other saved queries.
 - Matching only terms of atoms that hold changed nothing. After thousands of
   decisions nearly every term occurs in one.
+
+## Which literal of a clause to decide
+
+A query about a program with 200 branches took 2,557 conflicts, against 270 of
+Z3, and the median learned clause had 232 literals. Each branch states
+`flag or value = previous`. The search decided the equations, so a conflict
+rested on a chain of 200 guesses and never on a flag.
+
+| Rule | 25 misses | 697 others | Effort |
+|---|---|---|---|
+| The first literal, without other evidence | 7 | 685 | 69.7M |
+| A negative literal before a positive one | 10 | 686 | 64.1M |
+| Also, first deny each literal that is false in the model | 10 | 680 | 75.3M |
+| The same, for propositions alone | 11 | 687 | 62.5M |
+
+The last rule stays. The value of an arithmetic atom in the model changes with
+each pivot, so a decision that repeats it says little.
