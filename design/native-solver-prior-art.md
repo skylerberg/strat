@@ -200,3 +200,18 @@ groups.
   matching lost both applications then.
 - The distance of a product from the goal does not separate the products that
   a proof needs: nearly all of them are at distance 0.
+
+## Conflicts
+
+- The query set decides what an experiment shows. The misses of the parser
+  and of the ownership kernel are case analyses with deep conflicts, and the
+  hard set of the standard library has shallow ones. Chronological
+  backtracking was rejected three times on the hard set alone.
+- In `e-11` of the parser, 38 conflicts undid 4,667 decisions. A belief now
+  records the level of its premises, and a conflict undoes one level. Of 49
+  parser misses 32 are proven, against 3 before, and the hard set takes 10%
+  less effort for the same number of proofs.
+- The newest learned clause that the model violates is decided first. It
+  proved 7 of the 16 misses of the ownership kernel that were left.
+- Near instances are still drawn at level 0 only. Drawing them at every level
+  loses nearly every parser proof, and never drawing them loses a few.
