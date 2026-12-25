@@ -75,7 +75,7 @@ does not cancel this run. Publication waits for all four caches.
 
 ## The site
 
-`site/build.sh` builds the site of [strat-lang.com](https://strat-lang.com)
+`site/build.sh` builds the site of [strat-lang.org](https://strat-lang.org)
 into `site/_build` with pandoc 3.14, which `PANDOC` names when it is not on
 `PATH`. The script renders `site/index.md` as the home page, GUIDE.md as
 `guide.html`, and `site/not_found.md` as `404.html`, the response to a missing
@@ -100,7 +100,8 @@ The Site workflow builds the site for each pull request that changes `site/`,
 GUIDE.md, or the workflow. A push of such a change to `main` uploads the site
 to the S3 bucket that the repository variable `S3_BUCKET` names and
 invalidates the CloudFront distribution that `CLOUDFRONT_DISTRIBUTION_ID`
-names.
+names. The distribution's `strat-lang-redirect` function redirects
+strat-lang.com and the `www` hosts to strat-lang.org.
 
 CI runs for a change to `site/*.md`, because it checks the pages' Strat
 blocks. It skips a change that edits only the other files of `site/`.
@@ -123,7 +124,7 @@ blocks. It skips a change that edits only the other files of `site/`.
 | `tools/strat-show/` | Prints the signatures of a package, module, type, or definition |
 | `tools/release/` | Shared archive packaging and GitHub release publishing scripts |
 | `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
-| `site/` | The pages of strat-lang.com and the script that builds them |
+| `site/` | The pages of strat-lang.org and the script that builds them |
 | `install.sh` | Installs a release |
 | `release.sh` | Cuts a release using a local `macos-arm64` build and CI's `linux-x86_64` build |
 | [GUIDE.md](GUIDE.md) | A guide to writing Strat |
