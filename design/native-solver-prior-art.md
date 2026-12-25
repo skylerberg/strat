@@ -603,3 +603,9 @@ search now makes one attempt that treats products as unknown numbers, with a
 quarter of the budget. The main search follows unchanged. It proves 2 more of
 the 87 past misses, 692 of the others as before, and the instructions on two
 sets of queries stay within 5%.
+
+Rejected: guessing an equality of two numbers only when two applications of one
+function agree on the values of all arguments and differ in their own. It takes
+12% fewer instructions on slow queries, and it proves 78 instead of 81 of the
+past misses and 694 instead of 692 of the others. A full comparison missed 9
+queries instead of 5.
