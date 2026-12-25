@@ -2,6 +2,7 @@ use backend.schedule
 use backend.schedule.flag_sharing
 use backend.schedule.parameter_updates
 use backend.ssa
+use backend.ssa.addressing
 use backend.ssa.copy_price
 use backend.ssa.frequencies
 use backend.ssa.graph_walks
@@ -18,7 +19,24 @@ internal fn is_machine_step(operator: ssa.Operator) -> Bool
   !(operator is Assume(_) | Begin(_) | End(_))
 }
 
-type Read(block: tables.Id[ssa.Block], updates_parameter: Bool)
+type Read(block: tables.Id[ssa.Block], updates_parameter: Bool, access: Option[addressing.Access])
+
+fn read_in(block: tables.Id[ssa.Block]) -> Read
+  ensures result.block == block
+  cost allocations == 0
+{
+  Read(block, updates_parameter: false, access: None)
+}
+
+fn Read.folds(self, machine: addressing.Addressing, address: ssa.Operator) -> Bool
+  cost allocations == 0
+{
+  match address {
+    ElementAddress(stride) => self.access is Some(access) && machine.folds(stride, access)
+    FieldAddress(_) => self.access is Some(_)
+    _ => false
+  }
+}
 
 fn record_all(reads: mut graph_walks.Links[Read], nodes: List[tables.Id[ssa.Node]], read: Read)
   requires ssa.names_nodes(nodes, count: reads.owner_count())
@@ -28,6 +46,22 @@ fn record_all(reads: mut graph_walks.Links[Read], nodes: List[tables.Id[ssa.Node
     invariant reads.owner_count() == old(reads.owner_count())
   {
     mut reads.add(nodes[position].index, read)
+  }
+}
+
+fn record_operands(reads: mut graph_walks.Links[Read], node: ssa.Node, block: tables.Id[ssa.Block], folded: Option[addressing.Access])
+  requires ssa.names_nodes(node.operands, count: reads.owner_count())
+  ensures reads.owner_count() == old(reads.owner_count())
+{
+  for position in 0..node.operands.length()
+    invariant reads.owner_count() == old(reads.owner_count())
+  {
+    let access = match node.operator {
+      Load(type, ..) | Store(type) if position == 0 => Some(addressing.Access(bytes: type.bytes(), has_offset: false))
+      FieldAddress(_) => folded.map(fn(access) { addressing.Access(bytes: access.bytes, has_offset: true) })
+      _ => None
+    }
+    mut reads.add(node.operands[position].index, read_in(block) with (access: access))
   }
 }
 
@@ -41,9 +75,9 @@ fn record_block(reads: mut graph_walks.Links[Read], function: ssa.Function, bloc
   {
     let node = function.node(effects[position])
     if !is_machine_step(node.operator) { continue }
-    record_all(mut reads, node.operands, Read(block, updates_parameter: false))
+    record_operands(mut reads, node, block, folded: None)
   }
-  let at_exit = Read(block, updates_parameter: false)
+  let at_exit = read_in(block)
   record_all(mut reads, exit.operands, at_exit)
   for index in 0..exit.edges.length()
     invariant reads.owner_count() == function.nodes().length()
@@ -227,11 +261,11 @@ fn find_lifetimes(
 
 type Movable(cost: costs.Cost, keeps_operands_alive: Bool, parameter_lives_past: Option[UInt64])
 
-type Side(block: tables.Id[ssa.Block], runs: Float64, updating_runs: Float64, is_cold: Bool)
+type Side(block: tables.Id[ssa.Block], runs: Float64, updating_runs: Float64, is_cold: Bool, computation_count: UInt64)
 
 type Fork(
   block: tables.Id[ssa.Block], first_choice: UInt64, is_read: Bool, runs: Float64, updating_runs: Float64, is_cold: Bool,
-  likely_sides: UInt64, has_exclusive_sides: Bool,
+  likely_sides: UInt64, has_exclusive_sides: Bool, computation_count: UInt64,
 )
 
 fn Fork.at(block: tables.Id[ssa.Block], first_choice: UInt64) -> Fork
@@ -240,7 +274,7 @@ fn Fork.at(block: tables.Id[ssa.Block], first_choice: UInt64) -> Fork
 {
   Fork(
     block, first_choice, is_read: false, runs: 0.0, updating_runs: 0.0, is_cold: true, likely_sides: 0,
-    has_exclusive_sides: true,
+    has_exclusive_sides: true, computation_count: 0,
   )
 }
 
@@ -257,6 +291,8 @@ fn Fork.absorb(mut self, function: ssa.Function, known: frequencies.Frequencies,
   requires known.block_count() == function.blocks().length()
   ensures self.block == old(self.block) && self.first_choice == old(self.first_choice)
 {
+  if side.computation_count == 0 { return }
+  self.computation_count = integers.wrapping_add(self.computation_count, side.computation_count)
   self.runs += side.runs
   self.updating_runs += side.updating_runs
   self.is_cold = self.is_cold && side.is_cold
@@ -275,17 +311,17 @@ fn count_entries(function: ssa.Function, known: frequencies.Frequencies, block: 
   known.at(outermost) / integers.to_float64(frequencies.iterations_per_entry)
 }
 
-fn Movable.measure_growth(self, block_count: UInt64) -> Float64
+fn Movable.measure_growth(self, computation_count: UInt64) -> Float64
   cost allocations == 0
 {
-  if block_count > 1 { self.cost.bytes * integers.to_float64(block_count - 1) } else { 0.0 }
+  if computation_count > 1 { self.cost.bytes * integers.to_float64(computation_count - 1) } else { 0.0 }
 }
 
-fn Fork.pays_apart(self, movable: Movable, runs_together: Float64, entries: Float64, block_count: UInt64, growth_limit: Float64) -> Bool
+fn Fork.pays_apart(self, movable: Movable, runs_together: Float64, entries: Float64, growth_limit: Float64) -> Bool
   cost allocations == 0
 {
   if self.is_read || (self.likely_sides > 1 && !self.has_exclusive_sides) || entries == 0.0 { return false }
-  let growth = if movable.cost.wait_cycles == 0.0 { 0.0 } else { movable.measure_growth(block_count) }
+  let growth = if movable.cost.wait_cycles == 0.0 { 0.0 } else { movable.measure_growth(self.computation_count) }
   if growth > growth_limit { return false }
   let moves = if movable.parameter_lives_past is Some(last) && last > self.block.index { self.updating_runs } else { 0.0 }
   let lengthened = if movable.keeps_operands_alive { runs_together } else { 0.0 }
@@ -303,16 +339,15 @@ fn close_fork(
 {
   let together = leave_loops(function, known, node, latest: fork.block)
   let runs_together = known.at(together)
-  let block_count = if chosen.length() > fork.first_choice { chosen.length() - fork.first_choice } else { 0 }
   let entries = count_entries(function, known, fork.block)
-  if fork.pays_apart(movable, runs_together, entries, block_count, growth_limit) {
-    return Side(block: fork.block, runs: fork.runs, updating_runs: fork.updating_runs, is_cold: fork.is_cold)
+  if fork.pays_apart(movable, runs_together, entries, growth_limit) {
+    return Side(block: fork.block, runs: fork.runs, updating_runs: fork.updating_runs, is_cold: fork.is_cold, computation_count: fork.computation_count)
   }
   mut chosen.truncate(fork.first_choice)
   mut chosen.push(fork.block)
   Side(
     block: fork.block, runs: runs_together, updating_runs: if fork.is_read { fork.updating_runs } else { 0.0 },
-    is_cold: known.is_cold(together),
+    is_cold: known.is_cold(together), computation_count: if fork.computation_count == 0 { 0 } else { 1 },
   )
 }
 
@@ -336,23 +371,18 @@ fn leave_forks(
     }
     let joined = dominators.join(top.block, block)
     let side = close_fork(function, known, node, movable, growth_limit, fork: top, mut chosen)
-    if open.last() is Some(below) && dominators.dominates(joined, below.block) {
-      let Some(enclosing) = mut open.try_pop() else { break }
-      var outer = own enclosing
-      mut outer.absorb(function, known, side)
-      mut open.push(outer)
-      continue
-    }
+    let is_enclosed = open.last() is Some(below) && dominators.dominates(joined, below.block)
     var outer = Fork.at(joined, first_choice: top.first_choice)
+    if is_enclosed && mut open.try_pop() is Some(enclosing) { outer = own enclosing }
     mut outer.absorb(function, known, side)
     mut open.push(outer)
-    break
+    if !is_enclosed { break }
   }
 }
 
 fn choose_apart_or_together(
-  function: ssa.Function, known: frequencies.Frequencies, node: tables.Id[ssa.Node], movable: Movable, growth_limit: Float64,
-  reads: List[Read],
+  function: ssa.Function, machine: addressing.Addressing, known: frequencies.Frequencies, node: tables.Id[ssa.Node], movable: Movable,
+  growth_limit: Float64, reads: List[Read],
 ) -> List[tables.Id[ssa.Block]]
   requires function.nodes().knows(node) && known.block_count() == function.blocks().length()
   requires are_read_in(reads, count: function.blocks().length())
@@ -365,13 +395,15 @@ fn choose_apart_or_together(
     invariant are_known_forks(open, count: function.blocks().length())
   {
     let (block, updates_parameter, ..) = reads[position]
+    let is_folded = reads[position].folds(machine, function.node(node).operator)
     leave_forks(function, known, node, movable, growth_limit, block, mut open, mut chosen)
     let updating_runs = if updates_parameter { known.at(block) } else { 0.0 }
     if open.last() is Some(top) && top.block == block {
       if !updates_parameter { open[open.length() - 1].updating_runs = 0.0 }
+      if !is_folded { open[open.length() - 1].computation_count = 1 }
       continue
     }
-    mut open.push(Fork.at(block, first_choice: chosen.length()) with (is_read: true, updating_runs: updating_runs))
+    mut open.push(Fork.at(block, first_choice: chosen.length()) with (is_read: true, updating_runs: updating_runs, computation_count: if is_folded { 0 } else { 1 }))
   }
   while mut open.try_pop() is Some(top)
     invariant are_known(chosen, count: function.blocks().length())
@@ -404,7 +436,7 @@ fn list_reads(function: ssa.Function, ranks: List[UInt64], reads: graph_walks.Li
 }
 
 fn choose_blocks(
-  function: ssa.Function, known: frequencies.Frequencies, node: tables.Id[ssa.Node], movable: Movable, growth_limit: Float64,
+  function: ssa.Function, machine: addressing.Addressing, known: frequencies.Frequencies, node: tables.Id[ssa.Node], movable: Movable, growth_limit: Float64,
   is_whole: Bool, reads: List[Read],
 ) -> List[tables.Id[ssa.Block]]
   requires function.nodes().knows(node) && known.block_count() == function.blocks().length()
@@ -417,7 +449,7 @@ fn choose_blocks(
       None => []
     }
   } else {
-    choose_apart_or_together(function, known, node, movable, growth_limit, reads)
+    choose_apart_or_together(function, machine, known, node, movable, growth_limit, reads)
   }
   var chosen: List[tables.Id[ssa.Block]] = List.with_capacity(latest.length())
   for position in 0..latest.length()
@@ -426,6 +458,16 @@ fn choose_blocks(
     mut chosen.push(leave_loops(function, known, node, latest[position]))
   }
   own chosen
+}
+
+fn find_folded_accesses(machine: addressing.Addressing, address: ssa.Operator, reads: List[Read]) -> Map[tables.Id[ssa.Block], addressing.Access] {
+  var folded: Map[tables.Id[ssa.Block], addressing.Access] = [:]
+  if !(address is FieldAddress(_)) { return own folded }
+  for read in reads {
+    if read.folds(machine, address) && read.access is Some(access) { mut folded.insert(read.block, access) }
+  }
+  for read in reads { if !read.folds(machine, address) { let _ = mut folded.remove(read.block) } }
+  own folded
 }
 
 fn describe_movable(function: ssa.Function, node: tables.Id[ssa.Node], lifetimes: Lifetimes) -> Movable
@@ -451,7 +493,7 @@ fn order_highest(function: ssa.Function, ranks: List[UInt64], blocks: own List[t
 }
 
 internal fn place_nodes(
-  function: ssa.Function, readers: uses.Uses, sharing: flag_sharing.FlagSharing,
+  function: ssa.Function, machine: addressing.Addressing, readers: uses.Uses, sharing: flag_sharing.FlagSharing,
   standing: tables.Table[ssa.Node, Option[tables.Id[ssa.Block]]], known: frequencies.Frequencies, ranks: List[UInt64],
 ) -> List[schedule.Computation]
   uses Panic
@@ -474,19 +516,20 @@ internal fn place_nodes(
     let listed = list_reads(function, ranks, reads, key)
     let movable = describe_movable(function, key, lifetimes)
     let is_whole = node.operands.is_empty() || sharing.is_checked(key)
-    let chosen = choose_blocks(function, known, node: key, movable, growth_limit, is_whole, listed)
+    let chosen = choose_blocks(function, machine, known, node: key, movable, growth_limit, is_whole, listed)
+    let folded = find_folded_accesses(machine, node.operator, listed)
     var blocks = order_highest(function, ranks, own chosen)
-    if blocks.length() == 1 && sharing.find_branch_above(function, readers, arithmetic: key, block: blocks[0]) is Some(branch) {
+    if blocks.length() == 1 && sharing.find_branch_above(function, readers, known, arithmetic: key, block: blocks[0]) is Some(branch) {
       blocks[0] = branch
     }
-    growth_limit -= movable.measure_growth(block_count: blocks.length())
+    growth_limit -= movable.measure_growth(computation_count: blocks.length())
     for position in 0..blocks.length()
       invariant reads.owner_count() == nodes.length()
       invariant are_computed_in(computations, function.nodes().length(), function.blocks().length())
     {
       let block = blocks[position]
       mut computations.push(schedule.Computation(node: key, block))
-      record_all(mut reads, node.operands, Read(block, updates_parameter: false))
+      record_operands(mut reads, node, block, folded: copy folded.get(block))
     }
   }
   own computations
