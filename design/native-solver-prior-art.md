@@ -246,3 +246,21 @@ against its share of the time.
 
 The first three changed. The same work costs about 14% less in all. An
 earlier price of the scan for a clause was five times its time.
+
+## The two rules of products
+
+`multiplication.strat` scales a stated bound by a factor in the simplex of
+the search. `arithmetic.strat` derives products in a relaxation of its own.
+They overlap, and four ways to drop the first were measured on 283 library
+queries with products, of which 279 are proven.
+
+| Variant | Proven |
+|---|---|
+| Both, as they are | 279 |
+| Without the scaled bounds | 275 |
+| Without them, stating the products of each refutation | 277 |
+| Without them, stating every violated product | 275 |
+| With them, stating the products of each refutation | 279 |
+
+The third variant takes 20% more effort. The scaled bounds stay: they do the
+common case on the values that the search already has.
