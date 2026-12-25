@@ -7,6 +7,8 @@ use backend.lowering.buffers
 use backend.lowering.capabilities as capabilities_module
 use backend.lowering.generated
 use backend.lowering.intrinsics
+use backend.lowering.learning
+use backend.lowering.lowered
 use backend.lowering.operands
 use backend.lowering.places
 use backend.lowering.structures
@@ -18,9 +20,7 @@ use core.identity
 use core.types
 use mir.mir
 use mir.signature as callable
-use specialization
 use standard_library.intrinsic
-use type_properties.program_types
 
 internal type Completion = Completes | Diverges
 
@@ -36,8 +36,10 @@ fn find_moved_local(layouts: type_layouts.TypeLayouts, locals: places.Locals, op
 }
 
 fn pass(
-  layouts: mut type_layouts.TypeLayouts,
-  output: mut places.Output,
+  layouts: type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  reports: mut lowered.Reports,
   locals: places.Locals,
   parameter: types.ParameterType,
   access: arrangement.Access,
@@ -45,38 +47,40 @@ fn pass(
 ) -> values.Component
   uses Panic, RunForever
 {
-  if access is Lend | Change {
-    let located = operands.locate_operand(mut layouts, mut output, locals, operand)
-    return values.Component(value: places.hold(mut layouts, own located), is_moved: false)
+  if access is Lend | ChangeElements | Change {
+    let located = operands.locate_operand(layouts, mut writer, mut requests, mut reports, locals, operand)
+    return values.Component(value: places.hold(layouts, own located), is_moved: false)
   }
-  let component = operands.read_operand(mut layouts, mut output, locals, operand)
+  let component = operands.read_operand(layouts, mut writer, mut requests, mut reports, locals, operand)
   let is_moved = parameter.mode is Own && component.is_moved && find_moved_local(layouts, locals, operand) is Some(_)
   values.Component(value: own component.value, is_moved)
 }
 
-fn is_aliased(output: places.Output, passed: List[values.Component], index: UInt64) -> Bool
+fn is_aliased(writer: emission.Writer, passed: List[values.Component], index: UInt64) -> Bool
   uses Panic
 {
   let Stored(location, layout: held) = passed[index].value else { return false }
   for other, component in passed.enumerate() {
-    if other != index && !values.is_disjoint_from(output.writer, location, target_bytes: held.size, component.value) {
+    if other != index && !values.is_disjoint_from(writer, location, target_bytes: held.size, component.value) {
       return true
     }
   }
   false
 }
 
-fn keep_aliased(output: places.Output, passed: mut List[values.Component])
+fn keep_aliased(writer: emission.Writer, passed: mut List[values.Component])
   uses Panic
 {
   for index in 0..passed.length() {
-    if passed[index].is_moved && is_aliased(output, passed, index) { passed[index].is_moved = false }
+    if passed[index].is_moved && is_aliased(writer, passed, index) { passed[index].is_moved = false }
   }
 }
 
 fn pass_each(
-  layouts: mut type_layouts.TypeLayouts,
-  output: mut places.Output,
+  layouts: type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  reports: mut lowered.Reports,
   locals: places.Locals,
   signature: callable.Signature,
   received: List[arrangement.Parameter],
@@ -92,9 +96,9 @@ fn pass_each(
   for parameter, argument in signature.parameters.zip(arguments) {
     if parameter.is_proof { continue }
     let access = received[passed.length()].access
-    mut passed.push(pass(mut layouts, mut output, locals, parameter, access, argument.value))
+    mut passed.push(pass(layouts, mut writer, mut requests, mut reports, locals, parameter, access, argument.value))
   }
-  keep_aliased(output, mut passed)
+  keep_aliased(writer, mut passed)
   own passed
 }
 
@@ -103,75 +107,77 @@ internal fn pass_record(record: own values.ScalarValue) -> values.Component {
 }
 
 internal fn finish_call(
-  layouts: mut type_layouts.TypeLayouts,
-  output: mut places.Output,
+  layouts: type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
   target: own values.CallTarget,
   called: callables.Callable,
   arguments: own List[values.Component],
   destination: Option[places.TypedLocation],
   origin: ssa.Origin,
 ) -> Completion
-  uses Panic, RunForever
+  uses Panic
 {
   let table = layouts.layouts()
   if destination is Some(located) && called.returned is Some((layout: produced, passing)) {
     let can_write_directly = match passing {
       InRegisters(_) => true
-      ByAddress => values.are_disjoint_from(output.writer, located.location, target_bytes: produced.size, arguments)
+      ByAddress => values.are_disjoint_from(writer, located.location, target_bytes: produced.size, arguments)
       Erased => false
     }
     if can_write_directly {
       values.call_into(
-        table, mut output.writer, own target, called, own arguments, origin, located.location,
+        table, mut writer, own target, called, own arguments, origin, located.location,
       )
       return Completion.Completes
     }
   }
   let returned = values.call(
-    table, mut output.writer, own target, called, own arguments, origin,
+    table, mut writer, own target, called, own arguments, origin,
   )
   if called.returned is None { return Completion.Diverges }
   if destination is Some(located) && !(returned is Nothing) {
-    values.write_value(table, mut output.writer, located.location, returned, is_move: true)
+    values.write_value(table, mut writer, located.location, returned, is_move: true)
   }
   Completion.Completes
 }
 
-fn pass_capabilities(
-  writer: mut emission.Writer, capabilities: capabilities_module.Capabilities, called: callable.Signature, callee: mir.Callee,
-) -> List[values.Component]
+fn pass_capabilities(capabilities: capabilities_module.Capabilities, uses: types.CapabilitySet) -> List[values.Component]
   uses Panic, RunForever
 {
   var passed: List[values.Component] = []
-  for capability in callables.list_capabilities(called.uses) {
-    mut passed.push(pass_record(capabilities.pass(mut writer, callee.uses, capability)))
+  for capability in callables.list_capabilities(uses) {
+    mut passed.push(pass_record(capabilities.find(capability)))
   }
   own passed
 }
 
 fn call_function(
-  layouts: mut type_layouts.TypeLayouts,
-  callees: mut callable_table.CallableTable,
-  output: mut places.Output,
+  layouts: type_layouts.TypeLayouts,
+  callees: callable_table.CallableTable,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  reports: mut lowered.Reports,
   locals: places.Locals,
   capabilities: capabilities_module.Capabilities,
-  written: specialization.Instance,
   call: mir.Call,
   destination: Option[places.TypedLocation],
   origin: ssa.Origin,
 ) -> Completion
   uses Panic, RunForever
 {
-  let (written: signature, function) = mut callees.find_function(mut layouts, written)
-  var arguments = pass_each(mut layouts, mut output, locals, signature, function.callable.parameters, call)
-  mut arguments.append(pass_capabilities(mut output.writer, capabilities, signature, call.callee))
+  let (written: signature, function) = callees.find_function(learning.find_instance(call.callee))
+  var arguments = pass_each(
+    layouts, mut writer, mut requests, mut reports, locals, signature, function.callable.parameters, call,
+  )
+  mut arguments.append(pass_capabilities(capabilities, signature.uses))
   let target = values.CallTarget.Defined(function.symbol)
-  finish_call(mut layouts, mut output, own target, function.callable, own arguments, destination, origin)
+  finish_call(layouts, mut writer, own target, function.callable, own arguments, destination, origin)
 }
 
 fn select_method(
   layouts: type_layouts.TypeLayouts,
-  output: mut places.Output,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
   dispatch: callable.Dispatch,
   record: values.ScalarValue,
   capability: identity.DefinitionId.Capability,
@@ -182,16 +188,18 @@ fn select_method(
   if dispatch.find_only_implementation(capability) is Some(provision) {
     let method = dispatch.find_method(provision.implementation, operation)
     return values.CallTarget.Defined(
-      mut output.generate(generated.Generated.MethodEntry(method, arguments: copy provision.substitution)),
+      mut requests.generate(generated.Generated.MethodEntry(method, arguments: copy provision.substitution)),
     )
   }
-  values.CallTarget.Address(load_method(layouts, mut output, dispatch, record, operation))
+  values.CallTarget.Address(load_method(layouts, mut writer, mut requests, dispatch, record, operation))
 }
 
 fn call_method(
-  layouts: mut type_layouts.TypeLayouts,
-  callees: mut callable_table.CallableTable,
-  output: mut places.Output,
+  layouts: type_layouts.TypeLayouts,
+  callees: callable_table.CallableTable,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  reports: mut lowered.Reports,
   locals: places.Locals,
   capabilities: capabilities_module.Capabilities,
   method: identity.DefinitionId.Operation,
@@ -201,62 +209,68 @@ fn call_method(
 ) -> Completion
   uses Panic, RunForever
 {
-  let owner = layouts.definitions().operations[method].owner
-  if identity.find_builtin_capability(owner.key) is Some(Panic) {
-    let message = operands.locate_operand(mut layouts, mut output, locals, call.arguments[0].value)
-    let text = places.open_storage(mut layouts, message)
-    expansion.report_text(layouts.layouts(), mut output.writer, text, origin)
+  let owner = layouts.definitions.operations[method].owner
+  if learning.is_crash(layouts.definitions, method) {
+    let message = operands.locate_operand(
+      layouts, mut writer, mut requests, mut reports, locals, call.arguments[0].value,
+    )
+    let text = places.open_storage(layouts, message)
+    expansion.report_text(layouts.layouts(), mut writer, text, origin)
     return Completion.Diverges
   }
-  let (written: signature, callable: called) = mut callees.find_method(mut layouts, method)
+  let (written: signature, callable: called) = callees.find_method(method)
   let record = capabilities.find(owner)
-  let target = select_method(layouts, mut output, capabilities.dispatch(), record, owner, method)
+  let target = select_method(layouts, mut writer, mut requests, capabilities.dispatch(), record, owner, method)
   var arguments = [pass_record(own record)]
-  mut arguments.append(pass_each(mut layouts, mut output, locals, signature, called.parameters[1..], call))
-  mut arguments.append(pass_capabilities(mut output.writer, capabilities, signature, call.callee))
-  finish_call(mut layouts, mut output, own target, called, own arguments, destination, origin)
+  mut arguments.append(
+    pass_each(layouts, mut writer, mut requests, mut reports, locals, signature, called.parameters[1..], call),
+  )
+  mut arguments.append(pass_capabilities(capabilities, signature.uses))
+  finish_call(layouts, mut writer, own target, called, own arguments, destination, origin)
 }
 
 internal fn load_method(
   layouts: type_layouts.TypeLayouts,
-  output: mut places.Output,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
   dispatch: callable.Dispatch,
   record: values.ScalarValue,
   operation: identity.DefinitionId.Operation,
 ) -> ssa.ValueId
   uses Panic
 {
-  let _ = mut output.operations.intern(copy operation)
-  let slot = dispatch.slot(layouts.definitions().operations[operation].owner, operation)
-  expansion.load_method(mut output.writer, record, slot)
+  let _ = mut requests.operations.intern(copy operation)
+  let slot = dispatch.slot(layouts.definitions.operations[operation].owner, operation)
+  expansion.load_method(mut writer, record, slot)
 }
 
 internal fn call_operation(
-  layouts: mut type_layouts.TypeLayouts,
-  callees: mut callable_table.CallableTable,
-  output: mut places.Output,
+  layouts: type_layouts.TypeLayouts,
+  callees: callable_table.CallableTable,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
   dispatch: callable.Dispatch,
   record: own values.ScalarValue,
   method: identity.StableKey,
   arguments: own List[values.Component],
   origin: ssa.Origin,
 ) -> values.Value
-  uses Panic, RunForever
+  uses Panic
 {
   let operation = identity.DefinitionId.Operation(method)
-  let capability = layouts.definitions().operations[operation].owner
-  let called = mut callees.find_method(mut layouts, operation)
-  let target = select_method(layouts, mut output, dispatch, record, capability, operation)
+  let capability = layouts.definitions.operations[operation].owner
+  let called = callees.find_method(operation)
+  let target = select_method(layouts, mut writer, mut requests, dispatch, record, capability, operation)
   var passed = [pass_record(own record)]
   mut passed.append(own arguments)
   values.call(
-    layouts.layouts(), mut output.writer, own target, called.callable, own passed, origin,
+    layouts.layouts(), mut writer, own target, called.callable, own passed, origin,
   )
 }
 
 fn call_closure(
-  layouts: mut type_layouts.TypeLayouts,
-  output: mut places.Output,
+  layouts: type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
   capabilities: capabilities_module.Capabilities,
   closure: values.Location,
   called: callable_table.PointedFunction,
@@ -267,18 +281,20 @@ fn call_closure(
   uses Panic, RunForever
 {
   let (written: signature, callable: described) = called
-  let (code, environment) = places.read_function(mut output.writer, closure)
+  let (code, environment) = places.read_function(mut writer, closure)
   var arguments = [pass_record(own environment)]
   mut arguments.append(own passed)
-  mut arguments.push(pass_record(capabilities.pass_table(mut output.writer, signature.uses)))
+  mut arguments.push(pass_record(capabilities.pass_table(mut writer, signature.uses)))
   let target = values.CallTarget.Address(code.value())
-  finish_call(mut layouts, mut output, own target, described, own arguments, destination, origin)
+  finish_call(layouts, mut writer, own target, described, own arguments, destination, origin)
 }
 
 fn call_value(
-  layouts: mut type_layouts.TypeLayouts,
-  callees: mut callable_table.CallableTable,
-  output: mut places.Output,
+  layouts: type_layouts.TypeLayouts,
+  callees: callable_table.CallableTable,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  reports: mut lowered.Reports,
   locals: places.Locals,
   capabilities: capabilities_module.Capabilities,
   function: mir.Operand,
@@ -288,17 +304,19 @@ fn call_value(
 ) -> Completion
   uses Panic, RunForever
 {
-  let closure = operands.locate_operand(mut layouts, mut output, locals, function)
-  let Function(function_type) = closure.type else { Panic.crash("a call calls a value that is no function") }
-  let called = mut callees.find_closure(mut layouts, function_type)
-  let passed = pass_each(mut layouts, mut output, locals, called.written, called.callable.parameters[1..], call)
-  call_closure(mut layouts, mut output, capabilities, closure.location, called, own passed, destination, origin)
+  let closure = operands.locate_operand(layouts, mut writer, mut requests, mut reports, locals, function)
+  let called = callees.find_closure(learning.find_function_type(function))
+  let passed = pass_each(
+    layouts, mut writer, mut requests, mut reports, locals, called.written, called.callable.parameters[1..], call,
+  )
+  call_closure(layouts, mut writer, capabilities, closure.location, called, own passed, destination, origin)
 }
 
 fn apply_operation(
-  layouts: mut type_layouts.TypeLayouts,
-  callees: mut callable_table.CallableTable,
-  output: mut places.Output,
+  layouts: type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  reports: mut lowered.Reports,
   locals: places.Locals,
   operation: mir.OperationCall,
   call: mir.Call,
@@ -309,24 +327,26 @@ fn apply_operation(
   let first = call.arguments[0].value
   let second = call.arguments[1].value
   if operation.operation is Hash {
-    let subject = operands.locate_operand(mut layouts, mut output, locals, first)
-    let hasher = operands.locate_operand(mut layouts, mut output, locals, second)
-    return structures.hash_located(mut layouts, mut callees, mut output, subject, hasher, destination)
+    let subject = operands.locate_operand(layouts, mut writer, mut requests, mut reports, locals, first)
+    let hasher = operands.locate_operand(layouts, mut writer, mut requests, mut reports, locals, second)
+    return structures.hash_located(layouts, mut writer, mut requests.routines, subject, hasher, destination)
   }
-  let left = operands.locate_operand(mut layouts, mut output, locals, first)
-  let right = operands.locate_operand(mut layouts, mut output, locals, second)
+  let left = operands.locate_operand(layouts, mut writer, mut requests, mut reports, locals, first)
+  let right = operands.locate_operand(layouts, mut writer, mut requests, mut reports, locals, second)
   if operation.operation is Ordered {
-    return structures.compare_order(mut layouts, mut callees, mut output, left, right, destination)
+    return structures.compare_order(layouts, mut writer, mut requests.routines, left, right, destination)
   }
-  let is_equal = structures.compare_equal(mut layouts, mut callees, mut output, left, right)
+  let is_equal = structures.compare_equal(layouts, mut writer, mut requests.routines, left, right)
   let equal = values.hold_number(is_equal, type: meaning.truth)
-  values.write_value(layouts.layouts(), mut output.writer, destination.location, equal, is_move: false)
+  values.write_value(layouts.layouts(), mut writer, destination.location, equal, is_move: false)
 }
 
 fn update_shared(
-  layouts: mut type_layouts.TypeLayouts,
-  callees: mut callable_table.CallableTable,
-  output: mut places.Output,
+  layouts: type_layouts.TypeLayouts,
+  callees: callable_table.CallableTable,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  reports: mut lowered.Reports,
   locals: places.Locals,
   capabilities: capabilities_module.Capabilities,
   arguments: List[mir.Argument],
@@ -335,28 +355,30 @@ fn update_shared(
 ) -> Completion
   uses Panic, RunForever
 {
-  let shared = intrinsics.load_shared(mut layouts, mut output, locals, arguments[0].value)
-  let change = operands.locate_operand(mut layouts, mut output, locals, arguments[2].value)
-  let Function(function_type) = change.type else { Panic.crash("a shared value is changed by no function") }
+  let shared = intrinsics.load_shared(layouts, mut writer, mut requests, mut reports, locals, arguments[0].value)
+  let change = operands.locate_operand(layouts, mut writer, mut requests, mut reports, locals, arguments[2].value)
+  let function_type = learning.find_function_type(arguments[2].value)
   let parameters = function_type.parameters
-  let state = mut layouts.find(parameters[0].type)
-  let guarded = expansion.lock_shared(layouts.layouts(), mut output.writer, shared, contents: state, origin)
+  let state = layouts.find(parameters[0].type)
+  let guarded = expansion.lock_shared(layouts.layouts(), mut writer, shared, contents: state, origin)
   let changed = values.Component(value: values.Value.Stored(location: own guarded, layout: state), is_moved: false)
-  let called = mut callees.find_closure(mut layouts, function_type)
-  let input = pass(mut layouts, mut output, locals, parameters[1], called.callable.parameters[2].access, arguments[1].value)
+  let called = callees.find_closure(function_type)
+  let input = pass(layouts, mut writer, mut requests, mut reports, locals, parameters[1], called.callable.parameters[2].access, arguments[1].value)
   let completion = call_closure(
-    mut layouts, mut output, capabilities, change.location, called, [own changed, own input], destination, origin,
+    layouts, mut writer, capabilities, change.location, called, [own changed, own input], destination, origin,
   )
   if completion is Completes {
-    expansion.unlock_shared(layouts.layouts(), mut output.writer, shared, origin)
+    expansion.unlock_shared(layouts.layouts(), mut writer, shared, origin)
   }
   completion
 }
 
 fn lower_intrinsic(
-  layouts: mut type_layouts.TypeLayouts,
-  callees: mut callable_table.CallableTable,
-  output: mut places.Output,
+  layouts: type_layouts.TypeLayouts,
+  callees: callable_table.CallableTable,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  reports: mut lowered.Reports,
   locals: places.Locals,
   capabilities: capabilities_module.Capabilities,
   operation: intrinsic.Operation.Buffer | intrinsic.Operation.Vector | intrinsic.Operation.Runtime
@@ -370,35 +392,41 @@ fn lower_intrinsic(
 {
   match operation {
     Buffer(buffer) => buffers.lower_buffer(
-      mut layouts, mut callees, mut output, locals, buffer, type_arguments, arguments, destination, origin,
+      layouts, mut writer, mut requests, mut reports, locals, buffer, type_arguments, arguments, destination, origin,
     )
     Vector(kind, operation: applied) =>
-      intrinsics.lower_vector(mut layouts, mut output, locals, kind, applied, arguments, destination)
+      intrinsics.lower_vector(
+        layouts, mut writer, mut requests, mut reports, locals, kind, applied, arguments, destination,
+      )
     IntegerProperty(property) =>
-      intrinsics.lower_integer_property(mut layouts, mut output, property, type_arguments[0], destination)
+      intrinsics.lower_integer_property(layouts, mut writer, property, type_arguments[0], destination)
     Runtime(applied) => match applied {
       OutOfMemory => {
-        let text = buffers.open_argument(mut layouts, mut output, locals, arguments[0].value)
-        expansion.report_text(layouts.layouts(), mut output.writer, text, origin)
+        let text = buffers.open_argument(layouts, mut writer, mut requests, mut reports, locals, arguments[0].value)
+        expansion.report_text(layouts.layouts(), mut writer, text, origin)
         return Completion.Diverges
       }
       SeedPart | SharedNew | SharedKey | SharedView | ExchangeStorage => intrinsics.lower_runtime(
-        mut layouts, mut callees, mut output, locals, applied, type_arguments, arguments, destination, origin,
+        layouts, mut writer, mut requests, mut reports, locals, applied, type_arguments, arguments, destination, origin,
       )
       SharedUpdate => return update_shared(
-        mut layouts, mut callees, mut output, locals, capabilities, arguments, destination, origin,
+        layouts, callees, mut writer, mut requests, mut reports, locals, capabilities, arguments, destination, origin,
       )
       RunTest | RunTestGroup | RunRoot | CoroutineStart | CoroutineResume | CoroutineSuspend | TasksSpawn =>
-        intrinsics.call_runtime(mut layouts, mut output, locals, applied, arguments, destination, origin)
+        intrinsics.call_runtime(
+          layouts, mut writer, mut requests, mut reports, locals, applied, arguments, destination, origin,
+        )
     }
   }
   Completion.Completes
 }
 
 internal fn pull(
-  layouts: mut type_layouts.TypeLayouts,
-  callees: mut callable_table.CallableTable,
-  output: mut places.Output,
+  layouts: type_layouts.TypeLayouts,
+  callees: callable_table.CallableTable,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  reports: mut lowered.Reports,
   locals: places.Locals,
   capabilities: capabilities_module.Capabilities,
   next: mir.Callee,
@@ -407,23 +435,23 @@ internal fn pull(
 ) -> places.TypedLocation
   uses Panic, RunForever
 {
-  let Function(callee, instantiation) = next.target else { Panic.crash("a loop pulls from no function") }
-  let written = specialization.Instance(definition: callee, arguments: copy instantiation)
-  let (written: signature, function) = mut callees.find_function(mut layouts, written)
-  let receiver = places.locate(mut layouts, mut output, locals, cursor)
-  let held = places.hold(mut layouts, own receiver)
+  let (written: signature, function) = callees.find_function(learning.find_instance(next))
+  let receiver = places.locate(layouts, mut writer, mut requests, mut reports, locals, cursor)
+  let held = places.hold(layouts, own receiver)
   var arguments = [values.Component(value: own held, is_moved: false)]
-  mut arguments.append(pass_capabilities(mut output.writer, capabilities, signature, next))
-  let pulled = places.reserve(mut layouts, mut output.writer, copy signature.output)
+  mut arguments.append(pass_capabilities(capabilities, signature.uses))
+  let pulled = places.reserve(layouts, mut writer, copy signature.output)
   let target = values.CallTarget.Defined(function.symbol)
-  let _ = finish_call(mut layouts, mut output, own target, function.callable, own arguments, Some(copy pulled), origin)
+  let _ = finish_call(layouts, mut writer, own target, function.callable, own arguments, Some(copy pulled), origin)
   own pulled
 }
 
 internal fn lower_call(
-  layouts: mut type_layouts.TypeLayouts,
-  callees: mut callable_table.CallableTable,
-  output: mut places.Output,
+  layouts: type_layouts.TypeLayouts,
+  callees: callable_table.CallableTable,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  reports: mut lowered.Reports,
   locals: places.Locals,
   capabilities: capabilities_module.Capabilities,
   call: mir.Call,
@@ -432,26 +460,26 @@ internal fn lower_call(
   uses Panic, RunForever
 {
   let destination: Option[places.TypedLocation] = match written {
-    Some(place) => Some(places.locate(mut layouts, mut output, locals, place))
+    Some(place) => Some(places.locate(layouts, mut writer, mut requests, mut reports, locals, place))
     None => None
   }
-  let origin = mut output.enter(call.origin)
+  let origin = mut reports.enter(call.origin)
   match call.callee.target {
-    Function(callee, instantiation) => {
-      let instance = specialization.Instance(definition: callee, arguments: copy instantiation)
-      call_function(mut layouts, mut callees, mut output, locals, capabilities, instance, call, destination, origin)
-    }
+    Function(..) =>
+      call_function(
+        layouts, callees, mut writer, mut requests, mut reports, locals, capabilities, call, destination, origin,
+      )
     CapabilityMethod(operation, ..) =>
-      call_method(mut layouts, mut callees, mut output, locals, capabilities, operation, call, destination, origin)
+      call_method(layouts, callees, mut writer, mut requests, mut reports, locals, capabilities, operation, call, destination, origin)
     Indirect(function) =>
-      call_value(mut layouts, mut callees, mut output, locals, capabilities, function, call, destination, origin)
+      call_value(layouts, callees, mut writer, mut requests, mut reports, locals, capabilities, function, call, destination, origin)
     Operation(operation) => {
       let target = (own destination).expect("a comparison has no destination")
-      apply_operation(mut layouts, mut callees, mut output, locals, operation, call, target)
+      apply_operation(layouts, mut writer, mut requests, mut reports, locals, operation, call, target)
       Completion.Completes
     }
     Intrinsic(operation, type_arguments) => {
-      lower_intrinsic(mut layouts, mut callees, mut output, locals, capabilities, operation, type_arguments, call.arguments, destination, origin)
+      lower_intrinsic(layouts, callees, mut writer, mut requests, mut reports, locals, capabilities, operation, type_arguments, call.arguments, destination, origin)
     }
   }
 }

@@ -26,10 +26,8 @@ use backend.selection.calls
 use backend.selection.control_flow
 use backend.selection.frame_layout
 use backend.selection.spills
-use backend.selection.tail_frees
 use backend.ssa
 use backend.ssa.frame_size
-use backend.ssa.function_lowering
 use backend.ssa.lowered_forms
 use backend.stack_slots.placed_functions
 use backend.symbol
@@ -50,23 +48,22 @@ public fn generate_with_clobbers(
   let identity = function.symbol()
   let program = select_program_with_clobbers(placed, system, features, callee_clobbers)?
   let convention = conventions.convention_of(function.header().function.signature, system)
-  let slot_area = copy program.slots
+  let slots_end = program.slots_end
   let callee_saved = convention.saved_registers(program.layout)
   let separated = rendering.separate(own program, callee_saved)
-  let Some((problem, code, constants)) = own separated else {
-    Panic.crash("instruction selection for arm64 defines a constant of ${name} twice")
+  let (problem, code, constants) = match own separated {
+    Ok(separation) => own separation
+    Err(redefinition) => Panic.crash("instruction selection for arm64: ${redefinition.describe()} in ${name}")
   }
   let allocation = match registers.allocate(problem) {
     Ok(allocation) => own allocation
     Err(refusal) => Panic.crash("${name} has no register allocation: ${refusal.describe()}")
   }
-  let proposal = allocation.accepted()
-  let saved = proposal.list_saved(callee_saved)
-  let frame = stack_frame.lay_out_frame(own slot_area, spills.plan_spills(proposal), own saved)?
-  let clobbers = frame.find_clobbers(proposal) | conventions.written_by_each_function
-  let emitted = assembly_module.emit_program(problem, own code, proposal, constants, frame, identity)
-  let Some(assembly) = own emitted else {
-    Panic.crash("the emission of arm64 code has no encoding for ${name}")
+  let frame = stack_frame.lay_out_frame(slots_end, spills.plan_spills(allocation), allocation.list_saved())?
+  let clobbers = frame.find_clobbers(allocation.occupied()) | conventions.written_by_each_function
+  let assembly = match assembly_module.emit_program(allocation, own code, constants, frame, identity) {
+    Ok(assembly) => own assembly
+    Err(excess) => Panic.crash("${name} has no machine code: ${excess.describe()}")
   }
   Ok(object.Generated(fragment: rendering.seal(own assembly, identity, name), clobbers))
 }
@@ -113,11 +110,8 @@ fn select_operation(
     }
     Binary(operator: OnIntegers(operator, width), left, right) =>
       integer_selection.select_integers(values, mut supply, mut code, operator, width, destination, first: left, second: right)
-    Binary(operator: OnFloats(operator, precision), left, right) => {
-      let first = demands.use_value(values, mut supply, mut code, left)
-      let second = demands.use_value(values, mut supply, mut code, right)
-      float_selection.select_floats(mut supply, mut code, operator, precision, destination, first, second)
-    }
+    Binary(operator: OnFloats(operator, precision), left, right) =>
+      float_selection.select_floats(values, mut supply, mut code, operator, precision, destination, left, right)
     FusedMultiplyAdd(precision, first, second, addend) => {
       let first_register = demands.use_value(values, mut supply, mut code, value: first)
       let second_register = demands.use_value(values, mut supply, mut code, value: second)
@@ -175,7 +169,6 @@ fn select_steps(
   header: ssa.Header,
   layouts: calls.CallLayouts,
   steps: List[lowered_forms.LoweredStep],
-  skip_step: Option[UInt64],
   schedule: mut List[value_definitions.Scheduled],
   system: platform.Os,
   features: machine.Features,
@@ -228,9 +221,6 @@ fn select_steps(
       continue
     }
     position -= 1
-    if skip_step == Some(position) {
-      continue
-    }
     let step = steps[position]
     if position > 0
       && memory_selection.find_zero_store_run(values, steps, end: position) is None
@@ -279,7 +269,9 @@ fn select_program_with_clobbers(
   let layouts = calls.lay_out_calls(
     header, convention_of: fn(called) { copy conventions.convention_of(called, system) },
   )?
-  let outgoing_bytes = block_drafts.measure_outgoing(function, layout, layouts, system)
+  let outgoing_bytes = calls.measure_outgoing(
+    function, layout, layouts, convention_of: fn(called) { copy conventions.convention_of(called, system) },
+  )
   let slots = frame_layout.place_slots(placed.placement(), outgoing_bytes)?
   var values = value_definitions.define_values(function, slots.offsets, own checked_products)
   block_drafts.count_users(mut values, function, schedule)
@@ -293,43 +285,32 @@ fn select_program_with_clobbers(
     copies_static_values: false,
   )
   var positions: Map[control_flow.Position, registers.VirtualRegister] = [:]
+  let regions = function.profile().regions()
+  let region_count = regions.regions.length()
   var blocks: List[machine.MachineBlock] = List.with_capacity(flow.blocks.length())
   for distance in 0..flow.blocks.length()
     invariant schedule.length() == source_blocks.length() && blocks.length() == distance
+    invariant forall i in 0..blocks.length() => blocks[i].heat.region.index < region_count
     invariant value_definitions.are_scheduled_below(schedule, count: values.count())
   {
-    let (source, is_added, exit: lowered_exit, region) = flow.blocks[flow.blocks.length() - 1 - distance]
+    let (source, is_added, exit: lowered_exit, heat) = flow.blocks[flow.blocks.length() - 1 - distance]
     let index = source.index
     let block = source_blocks[index]
     supply.copies_static_values = block.terminator is Unreachable(_)
-    let tail_free: Option[tail_frees.TailFree] = if is_added {
-      None
-    } else {
-      tail_frees.find_tail_free(source_blocks, described, block, defined_values.length(), is_slot_address: fn(address) {
-        values.definition(address) is StackAddress(_)
-      })
-    }
     var ending: List[machine.Instruction] = []
-    let exit = match tail_free {
-      Some(freeing) => {
-        let buffer = demands.use_value(values, mut supply, code: mut ending, value: freeing.address)
-        let count = demands.use_value(values, mut supply, code: mut ending, value: freeing.bytes)
-        call_selection.select_tail_free(mut supply, code: mut ending, address: buffer, bytes: count, callee_clobbers)
-      }
-      None => exit_selection.select_exit(
-        values,
-        mut supply,
-        code: mut ending,
-        mut positions,
-        system,
-        header,
-        layout,
-        layouts,
-        block,
-        lowered_exit,
-        callee_clobbers,
-      )
-    }
+    let exit = exit_selection.select_exit(
+      values,
+      mut supply,
+      code: mut ending,
+      mut positions,
+      system,
+      header,
+      layout,
+      layouts,
+      block,
+      lowered_exit,
+      callee_clobbers,
+    )
     var pieces = [stack_frame.locate(own ending, origins: [])]
     var parameters: List[registers.VirtualRegister] = []
     if !is_added {
@@ -340,7 +321,6 @@ fn select_program_with_clobbers(
         header,
         layouts,
         block.steps,
-        skip_step: tail_free.map(fn(freeing) { freeing.step_index }),
         mut schedule[index],
         system,
         features,
@@ -353,7 +333,7 @@ fn select_program_with_clobbers(
         parameters = block.parameters.map(fn(parameter) { registers.VirtualRegister(parameter.index) })
       }
     }
-    mut blocks.push(machine.MachineBlock(own parameters, code: block_drafts.join_reversed(own pieces), own exit, region))
+    mut blocks.push(machine.MachineBlock(own parameters, code: block_drafts.join_reversed(own pieces), own exit, heat))
   }
   mut blocks.reverse()
   Ok(
@@ -361,8 +341,8 @@ fn select_program_with_clobbers(
       classes: own supply.classes,
       rematerializable: own supply.rematerializable,
       blocks: flow.arrange(own blocks),
-      regions: copy function.profile().regions(),
-      own slots,
+      regions: copy regions,
+      slots_end: slots.end,
       own layout,
     ),
   )

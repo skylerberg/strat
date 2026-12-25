@@ -1,0 +1,543 @@
+use backend.meaning
+use backend.scalar
+use backend.ssa
+use backend.ssa.copy_price
+use backend.ssa.defining_blocks
+use backend.ssa.dominance
+use backend.ssa.frequencies
+use backend.ssa.graph
+use backend.ssa.graph_walks
+use backend.ssa.latencies
+use backend.ssa.lowered_forms
+use backend.ssa.updates
+use backend.ssa.value_numbers
+use standard.numbers.integers
+use standard.ordering
+
+internal fn list_homes(values: List[ssa.Value], blocks: List[lowered_forms.LoweredBlock]) -> List[UInt64]
+  ensures result.length() == values.length()
+{
+  var defining = defining_blocks.DefiningBlocks.over(values.length())
+  for index, block in blocks.enumerate() {
+    for parameter in block.parameters { mut defining.define(parameter, ssa.BlockId(index)) }
+    for step in block.steps {
+      for position in 0..step.definition_count() { mut defining.define(step.definition(position), ssa.BlockId(index)) }
+    }
+  }
+  var homes: List[UInt64] = List.with_capacity(values.length())
+  for index, value in values.enumerate()
+    invariant homes.length() == visited.length()
+  {
+    if value is Computed(operation) { mut defining.compute(ssa.ValueId(index), operation) }
+    mut homes.push(defining.block_of(ssa.ValueId(index)).unwrap_or(ssa.BlockId(0)).index)
+  }
+  own homes
+}
+
+type Read(value: ssa.ValueId, block: UInt64, updates_parameter: Bool)
+
+type Dying =
+  | Nothing
+  | One(value: ssa.ValueId)
+  | Several
+
+fn Dying.join(self, other: Dying) -> Dying
+  cost allocations == 0
+{
+  match self, other {
+    Nothing, _ => other
+    _, Nothing => self
+    One(first), One(second) if first == second => self
+    _, _ => Dying.Several
+  }
+}
+
+type Shape(
+  values: view List[ssa.Value], blocks: view List[lowered_forms.LoweredBlock], flow: view graph.Graph,
+  known: view frequencies.Frequencies, homes: List[UInt64], loop_updates: updates.Updates,
+)
+
+fn Shape.place(self, latest: UInt64, value: UInt64) -> UInt64 {
+  if latest >= self.flow.block_count() { return latest }
+  let home = ssa.BlockId(self.homes.get(value).unwrap_or(0))
+  self.flow.find_rarest_block(latest: ssa.BlockId(latest), earliest: home, runs: fn(block) { self.runs(block.index) }).index
+}
+
+fn Shape.runs(self, block: UInt64) -> Float64
+  cost allocations == 0
+{
+  if block < self.known.block_count() { self.known.at(ssa.BlockId(block)) } else { 0.0 }
+}
+
+fn Shape.entries_of_code(self, block: UInt64) -> Float64 {
+  let headers = self.flow.loops().list_headers(ssa.BlockId(block))
+  let Some(outermost) = headers.min_by(fn(first, second) { ordering.compare(first.index, second.index) }) else { return 1.0 }
+  if self.is_cold(outermost.index) { return 1.0 }
+  self.runs(outermost.index) / integers.to_float64(frequencies.iterations_per_entry)
+}
+
+fn Shape.is_cold(self, block: UInt64) -> Bool
+  cost allocations == 0
+{
+  block < self.known.block_count() && self.known.is_cold(ssa.BlockId(block))
+}
+
+fn Shape.join(self, first: UInt64, second: UInt64) -> UInt64
+  cost allocations == 0
+{
+  let count = self.flow.block_count()
+  if first >= count || second >= count { return ordering.min(first, second) }
+  self.flow.dominators().join(ssa.BlockId(first), ssa.BlockId(second)).index
+}
+
+fn Shape.dominates(self, dominator: UInt64, block: UInt64) -> Bool
+  cost allocations == 0
+{
+  block < self.flow.block_count() && self.flow.dominators().dominates(ssa.BlockId(dominator), block: ssa.BlockId(block))
+}
+
+fn Shape.list_reads(self) -> List[Read] {
+  var reads: List[Read] = []
+  for index, block in self.blocks.enumerate() {
+    for step in block.steps {
+      for position in 0..step.operand_count() { mut reads.push(Read(value: step.operand(position), block: index, updates_parameter: false)) }
+    }
+    for position in 0..block.terminator.operand_count() {
+      mut reads.push(Read(value: block.terminator.operand(position), block: index, updates_parameter: false))
+    }
+    for position in 0..block.terminator.edge_count() {
+      let edge = block.terminator.edge(position)
+      for argument in edge.arguments {
+        let updates_parameter = block.terminator is Jump(_)
+          && self.loop_updates.ends_parameter(self.flow.dominators(), value: argument, target: edge.target)
+        mut reads.push(Read(value: argument, block: index, updates_parameter))
+      }
+    }
+  }
+  own reads
+}
+
+type SinglePlaces(places: List[Option[UInt64]], last_reads: List[UInt64])
+
+fn SinglePlaces.read(mut self, shape: Shape, value: ssa.ValueId, block: UInt64)
+  cost allocations == 0
+{
+  if mut self.places.get_mut(value.index) is Some(place) {
+    place = Some(match place {
+      Some(earlier) => shape.join(earlier, block)
+      None => block
+    })
+  }
+  if mut self.last_reads.get_mut(value.index) is Some(last) { last = ordering.max(last, block) }
+}
+
+fn Shape.find_single_places(self, reads: List[Read]) -> SinglePlaces {
+  let count = self.values.length()
+  var single = SinglePlaces(places: List.filled(None, count), last_reads: List.filled(0, count))
+  for read in reads { mut single.read(self, read.value, read.block) }
+  for distance in 1..count + 1 {
+    let index = count - distance
+    let Some(Some(joined)) = copy single.places.get(index) else { continue }
+    let Some(Computed(operation)) = self.values.get(index) else { continue }
+    let place = self.place(latest: joined, value: index)
+    if mut single.places.get_mut(index) is Some(placed) { placed = Some(place) }
+    for position in 0..operation.operand_count() { mut single.read(self, operation.operand(position), place) }
+  }
+  own single
+}
+
+fn Shape.lives_past(self, single: SinglePlaces, value: ssa.ValueId, block: UInt64) -> Bool {
+  if single.last_reads.get(value.index) is Some(last) && last > block { return true }
+  match self.flow.loops().innermost_loop(ssa.BlockId(block)) {
+    Some(header) => !self.flow.loops().encloses(header, block: ssa.BlockId(self.homes.get(value.index).unwrap_or(0)))
+    None => false
+  }
+}
+
+fn Shape.find_dying_operands(self, single: SinglePlaces) -> List[Dying]
+  ensures result.length() == self.values.length()
+{
+  var dying: List[Dying] = List.with_capacity(self.values.length())
+  for index, value in self.values.enumerate()
+    invariant dying.length() == visited.length()
+  {
+    var ending = Dying.Nothing
+    if value is Computed(operation) && copy single.places.get(index) is Some(Some(place)) {
+      for position in 0..operation.operand_count() {
+        let operand = operation.operand(position)
+        if self.lives_past(single, operand, place) { continue }
+        ending = ending.join(match self.values.get(operand.index) {
+          Some(Computed(_)) => dying.get(operand.index).unwrap_or(Dying.Nothing)
+          _ => Dying.One(operand)
+        })
+      }
+    }
+    mut dying.push(ending)
+  }
+  own dying
+}
+
+type CheckedOperation(operator: meaning.CheckedOperator, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId)
+
+fn list_checked_operations(values: List[ssa.Value]) -> Set[CheckedOperation] {
+  var checked: Set[CheckedOperation] = []
+  for value in values {
+    if value is Computed(Compare(comparison: SignedOverflow(operator, width), left, right)) {
+      mut checked.insert(CheckedOperation(operator, width, left, right))
+    }
+  }
+  own checked
+}
+
+fn sets_checked_flags(checked: Set[CheckedOperation], operation: ssa.Operation) -> Bool
+  cost allocations == 0
+{
+  let Binary(operator: OnIntegers(operator, width), left, right) = operation else { return false }
+  let flagged = match operator {
+    Add => meaning.CheckedOperator.Add
+    Subtract => meaning.CheckedOperator.Subtract
+    Multiply => meaning.CheckedOperator.Multiply
+    _ => return false
+  }
+  checked.contains(CheckedOperation(operator: flagged, width, left, right))
+}
+
+type Movable(value: UInt64, cycles: Float64, keeps_operands_alive: Bool)
+
+fn Movable.size(self) -> UInt64
+  cost allocations == 0
+{
+  if self.cycles == 0.0 { 0 } else { 1 }
+}
+
+type Side(start: UInt64, block: UInt64, runs: Float64, is_cold: Bool, updating_runs: Float64)
+
+type Branching(
+  block: UInt64, start: UInt64, is_read: Bool, runs: Float64, is_cold: Bool, updating_runs: Float64,
+  likely_sides: UInt64, excludes_sides: Bool,
+)
+
+type Planner(
+  shape: view Shape, single: SinglePlaces, dying: List[Dying], children: graph_walks.Rows[UInt64],
+  is_only_entered_from_dominator: List[Bool], remaining_growth: UInt64,
+)
+
+fn list_children_in_preorder(flow: graph.Graph) -> graph_walks.Rows[UInt64] {
+  let count = flow.block_count()
+  var ordered: List[UInt64] = List.filled(0, count)
+  for block in 0..count
+    invariant ordered.length() == count
+  {
+    let position = flow.dominators().subtree(ssa.BlockId(block)).first
+    if position < count { ordered[position] = block }
+  }
+  var children: graph_walks.Links[UInt64] = graph_walks.Links.over(count)
+  for distance in 1..count + 1
+    invariant children.owner_count() == count && ordered.length() == count
+  {
+    let block = ordered[count - distance]
+    if block > 0 && block < count { mut children.add(flow.dominators().immediate_dominator(ssa.BlockId(block)).index, block) }
+  }
+  children.into_rows()
+}
+
+fn find_entered_from_dominator(flow: graph.Graph) -> List[Bool] {
+  List.generate(flow.block_count(), fn(index) {
+    let block = ssa.BlockId(index)
+    let dominator = flow.dominators().immediate_dominator(block)
+    flow.forward_edges(block).all(fn(edge) { edge.source == dominator })
+  })
+}
+
+fn find_last_before(flow: graph.Graph, ordered: List[UInt64], block: UInt64) -> Option[UInt64]
+  cost allocations == 0
+{
+  if block >= flow.block_count() { return None }
+  let position = flow.dominators().subtree(ssa.BlockId(block)).first
+  var low: UInt64 = 0
+  var high = ordered.length()
+  while low < high
+    invariant low <= high && high <= ordered.length()
+    decreases high - low
+  {
+    let middle = low + (high - low) / 2
+    let candidate = ordered[middle]
+    if candidate < flow.block_count() && flow.dominators().subtree(ssa.BlockId(candidate)).first <= position {
+      low = middle + 1
+    } else {
+      high = middle
+    }
+  }
+  if low == 0 { None } else { Some(low - 1) }
+}
+
+fn Planner.is_side_exclusive(self, dominator: UInt64, block: UInt64) -> Bool {
+  if dominator >= self.children.length() { return false }
+  let children = self.children.at(dominator)
+  let Some(position) = find_last_before(self.shape.flow, children, block) else { return false }
+  let Some(child) = children.get(position) else { return false }
+  copy self.is_only_entered_from_dominator.get(child) == Some(true)
+}
+
+fn Planner.open(self, block: UInt64, start: UInt64) -> Branching
+  cost allocations == 0
+{
+  Branching(
+    block, start, is_read: false, runs: 0.0, is_cold: true, updating_runs: 0.0, likely_sides: 0, excludes_sides: true,
+  )
+}
+
+fn Planner.absorb(self, branching: mut Branching, side: Side) {
+  branching.runs += side.runs
+  branching.is_cold = branching.is_cold && side.is_cold
+  branching.updating_runs += side.updating_runs
+  if side.is_cold && !self.shape.is_cold(branching.block) { return }
+  if branching.likely_sides < 2 { branching.likely_sides += 1 }
+  if !self.is_side_exclusive(branching.block, side.block) { branching.excludes_sides = false }
+}
+
+fn Planner.saves_moves(self, value: UInt64, block: UInt64) -> Bool {
+  self.shape.loop_updates.updated_parameter(ssa.ValueId(value)) is Some(parameter)
+    && self.single.last_reads.get(parameter.index) is Some(last) && last > block
+}
+
+fn Planner.pays_apart(self, movable: Movable, branching: Branching, together: Float64, added: UInt64) -> Bool {
+  if branching.is_read || (branching.likely_sides > 1 && !branching.excludes_sides) { return false }
+  let growth = integers.wrapping_multiply(added, movable.size())
+  if growth > self.remaining_growth { return false }
+  let moves = if self.saves_moves(movable.value, branching.block) { branching.updating_runs } else { 0.0 }
+  let lengthened = if movable.keeps_operands_alive { together } else { 0.0 }
+  let entries = self.shape.entries_of_code(branching.block)
+  if entries == 0.0 { return false }
+  let saved_steps = (movable.cycles * (together - branching.runs) + moves - lengthened) / entries
+  if growth == 0 { saved_steps >= 0.0 && branching.runs <= together } else { copy_price.measure_surplus(saved_steps, growth) is Some(_) }
+}
+
+fn Planner.close(self, movable: Movable, branching: Branching, chosen: mut List[UInt64]) -> Side {
+  let place = self.shape.place(latest: branching.block, movable.value)
+  let together = self.shape.runs(place)
+  let added = if chosen.length() > branching.start { chosen.length() - branching.start - 1 } else { 0 }
+  if self.pays_apart(movable, branching, together, added) {
+    return Side(
+      start: branching.start, block: branching.block, runs: branching.runs, is_cold: branching.is_cold,
+      updating_runs: branching.updating_runs,
+    )
+  }
+  while chosen.length() > branching.start
+    decreases chosen.length()
+  {
+    let _ = mut chosen.try_pop()
+  }
+  mut chosen.push(branching.block)
+  Side(
+    start: branching.start, block: branching.block, runs: together, is_cold: self.shape.is_cold(place),
+    updating_runs: if branching.is_read { branching.updating_runs } else { 0.0 },
+  )
+}
+
+fn Planner.close_last(self, movable: Movable, open: mut List[Branching], chosen: mut List[UInt64])
+  requires !open.is_empty()
+  ensures open.length() + 1 == old(open.length())
+{
+  let Some(last) = mut open.try_pop() else { return }
+  let side = self.close(movable, last, mut chosen)
+  if mut open.try_pop() is Some(outer) {
+    var dominating = own outer
+    self.absorb(mut dominating, side)
+    mut open.push(dominating)
+  }
+}
+
+fn Planner.choose_roots(self, movable: Movable, reads: List[Read]) -> List[UInt64] {
+  var chosen: List[UInt64] = []
+  var open: List[Branching] = []
+  for read in reads {
+    if open.last() is Some(top) && top.block == read.block {
+      if !read.updates_parameter { open[open.length() - 1].updating_runs = 0.0 }
+      continue
+    }
+    if open.last() is Some(top) {
+      let joined = self.shape.join(top.block, read.block)
+      while open.length() >= 2 && self.shape.dominates(joined, open[open.length() - 2].block)
+        decreases open.length()
+      {
+        self.close_last(movable, mut open, mut chosen)
+      }
+      if open.last() is Some(below) && below.block != joined {
+        let start = below.start
+        let Some(last) = mut open.try_pop() else { continue }
+        let side = self.close(movable, last, mut chosen)
+        var joining = self.open(joined, start)
+        self.absorb(mut joining, side)
+        mut open.push(joining)
+      }
+    }
+    var reading = self.open(read.block, start: chosen.length())
+    reading.is_read = true
+    reading.updating_runs = if read.updates_parameter { self.shape.runs(read.block) } else { 0.0 }
+    mut open.push(reading)
+  }
+  while !open.is_empty()
+    decreases open.length()
+  {
+    self.close_last(movable, mut open, mut chosen)
+  }
+  own chosen
+}
+
+fn Shape.order_reads(self, listed: own List[Read]) -> List[Read] {
+  var reads = own listed
+  let count = self.flow.block_count()
+  mut reads.sort_by_key_stable(fn(read) {
+    if read.block < count { self.flow.dominators().subtree(ssa.BlockId(read.block)).first } else { count }
+  })
+  own reads
+}
+
+fn Shape.join_all(self, reads: List[Read]) -> Option[UInt64]
+  cost allocations == 0
+{
+  var joined: Option[UInt64] = None
+  for read in reads { joined = Some(match joined {
+    Some(earlier) => self.join(earlier, read.block)
+    None => read.block
+  }) }
+  joined
+}
+
+fn Shape.choose_all_roots(self) -> graph_walks.Rows[UInt64]
+  ensures result.length() == self.values.length()
+{
+  let count = self.values.length()
+  let written = self.list_reads()
+  let single = self.find_single_places(written)
+  let checked = list_checked_operations(self.values)
+  var planner = Planner(
+    shape: self, dying: self.find_dying_operands(single), own single, children: list_children_in_preorder(self.flow),
+    is_only_entered_from_dominator: find_entered_from_dominator(self.flow), remaining_growth: copy_price.limit_growth(count),
+  )
+  var reads: graph_walks.Links[Read] = graph_walks.Links.over(count)
+  for read in written
+    invariant reads.owner_count() == count
+  {
+    if read.value.index < count { mut reads.add(read.value.index, read) }
+  }
+  var roots: graph_walks.Links[UInt64] = graph_walks.Links.over(count)
+  for distance in 1..count + 1
+    invariant reads.owner_count() == count && roots.owner_count() == count
+  {
+    let index = count - distance
+    let Computed(operation) = self.values[index] else { continue }
+    let listed = reads.list(index)
+    if listed.is_empty() { continue }
+    let is_fixed = operation.operand_count() == 0 || sets_checked_flags(checked, operation)
+    let chosen = if is_fixed || listed.length() == 1 {
+      match self.join_all(listed) {
+        Some(joined) => [joined]
+        None => []
+      }
+    } else {
+      let movable = Movable(
+        value: index, cycles: latencies.cycles_of(operation),
+        keeps_operands_alive: planner.dying.get(index) is Some(Several),
+      )
+      planner.choose_roots(movable, self.order_reads(own listed))
+    }
+    if chosen.length() > 1 {
+      planner.remaining_growth = integers.checked_subtract(planner.remaining_growth, chosen.length() - 1).unwrap_or(0)
+    }
+    for position in 0..chosen.length()
+      invariant reads.owner_count() == count && roots.owner_count() == count
+    {
+      let root = chosen[chosen.length() - 1 - position]
+      mut roots.add(index, root)
+      let place = self.place(latest: root, value: index)
+      for operand_index in 0..operation.operand_count()
+        invariant reads.owner_count() == count && roots.owner_count() == count
+      {
+        let operand = operation.operand(operand_index)
+        if operand.index < count { mut reads.add(operand.index, Read(value: operand, block: place, updates_parameter: false)) }
+      }
+    }
+  }
+  roots.into_rows()
+}
+
+type Copies(roots: graph_walks.Rows[UInt64], first_numbers: List[UInt64])
+
+fn Copies.find(self, flow: graph.Graph, value: ssa.ValueId, block: UInt64) -> ssa.ValueId {
+  let Some(first) = copy self.first_numbers.get(value.index) else { return value }
+  if value.index >= self.roots.length() { return value }
+  let roots = self.roots.at(value.index)
+  if roots.length() < 2 { return ssa.ValueId(first) }
+  ssa.ValueId(integers.wrapping_add(first, find_last_before(flow, roots, block).unwrap_or(0)))
+}
+
+internal type Placed(values: List[ssa.Value], blocks: List[lowered_forms.LoweredBlock])
+
+internal fn place_values(
+  header: ssa.Header, values: own List[ssa.Value], blocks: own List[lowered_forms.LoweredBlock], flow: graph.Graph,
+  known: frequencies.Frequencies,
+) -> Result[Placed, ssa.Violation]
+  requires blocks.length() >= 1 && blocks.length() == flow.block_count()
+  requires ssa.values_are_ordered(values) && lowered_forms.have_scalar_types(values)
+  requires ssa.slot_addresses_name_slots(values, count: header.slots.length())
+  requires ssa.symbol_addresses_name_referents(values, count: header.referents.length())
+  requires lowered_forms.are_known(header, values, blocks, block_count: blocks.length())
+  ensures result is Ok(placed) ==>
+    placed.blocks.length() == old(blocks).length()
+      && ssa.values_are_ordered(placed.values)
+      && lowered_forms.have_scalar_types(placed.values)
+      && ssa.slot_addresses_name_slots(placed.values, count: header.slots.length())
+      && ssa.symbol_addresses_name_referents(placed.values, count: header.referents.length())
+      && lowered_forms.are_known(header, placed.values, placed.blocks, block_count: placed.blocks.length())
+{
+  let count = values.length()
+  let homes = list_homes(values, blocks)
+  let shape = Shape(values, blocks, flow, known, own homes, loop_updates: updates.find_updates(values, blocks))
+  let roots = shape.choose_all_roots()
+  if !has_copies(roots) { return Ok(Placed(own values, own blocks)) }
+  var copies = Copies(own roots, first_numbers: List.with_capacity(count))
+  var numbered = value_numbers.NumberedValues.empty(count, header)
+  for index in 0..count
+    invariant numbered.numbers.length() == count && value_numbers.is_well_numbered(numbered, header)
+    invariant copies.roots.length() == count
+  {
+    mut copies.first_numbers.push(numbered.values.length())
+    let Computed(operation) = values[index] else {
+      let _ = mut numbered.add(ssa.ValueId(index), copy values[index], header)
+      continue
+    }
+    for position in 0..ordering.max(copies.roots.at(index).length(), 1)
+      invariant numbered.numbers.length() == count && value_numbers.is_well_numbered(numbered, header)
+      invariant copies.roots.length() == count
+    {
+      let block = match copies.roots.at(index).get(position) {
+        Some(root) => shape.place(latest: root, value: index)
+        None => 0
+      }
+      for operand_index in 0..operation.operand_count()
+        invariant numbered.numbers.length() == count && value_numbers.is_well_numbered(numbered, header)
+      {
+        let operand = operation.operand(operand_index)
+        mut numbered.select(operand, copies.find(flow, operand, block), header)
+      }
+      mut numbered.define_after_operands(ssa.ValueId(index), operation, header)
+    }
+  }
+  var renamed = own blocks
+  for index in 0..renamed.length()
+    invariant renamed.length() == old(blocks).length()
+  {
+    mut renamed[index].rename(fn(value) { copies.find(flow, value, index) })
+  }
+  lowered_forms.require_known(header, numbered.values, renamed, block_count: renamed.length())?
+  Ok(Placed(values: own numbered.values, blocks: own renamed))
+}
+
+fn has_copies(roots: graph_walks.Rows[UInt64]) -> Bool
+  cost allocations == 0
+{
+  for value in 0..roots.length() { if roots.at(value).length() > 1 { return true } }
+  false
+}
