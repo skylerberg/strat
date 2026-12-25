@@ -13,6 +13,8 @@ let rare_entries: Float64 = 1.0
 
 let greatest_frequency: Float64 = 1.0e64
 
+let greatest_self_calls_per_invocation: Float64 = 1.0
+
 public type Likelihood = Never | Rare | Likely
 
 fn Likelihood.weight(self) -> Float64
@@ -81,12 +83,29 @@ fn Division.take(mut self, weight: Float64) -> Float64
   share
 }
 
+fn count_forward_entries(successors: graph_walks.Rows[UInt64]) -> List[UInt64]
+  ensures result.length() == successors.length()
+{
+  var entries: List[UInt64] = List.filled(0, successors.length())
+  for index in 0..successors.length()
+    invariant entries.length() == successors.length()
+  {
+    for target in successors[index]
+      invariant entries.length() == successors.length()
+    {
+      if target > index && target < entries.length() { entries[target] = integers.wrapping_add(entries[target], 1) }
+    }
+  }
+  own entries
+}
+
 fn spread_likelihoods(
   successors: graph_walks.Rows[UInt64], loops: loop_nests.LoopNest, stated: own List[Likelihood],
 ) -> List[Likelihood]
   requires stated.length() == successors.length()
   ensures result.length() == successors.length()
 {
+  let entries = count_forward_entries(successors)
   var likelihoods = own stated
   for distance in 1..successors.length() + 1
     invariant likelihoods.length() == successors.length()
@@ -97,6 +116,10 @@ fn spread_likelihoods(
       likelihoods[index] = Likelihood.Likely
       continue
     }
+    let leads_on = successors[index].any(fn(target) {
+      target > index && entries.get(target) == Some(1) && !(likelihoods.get(target) is Some(Never))
+    })
+    if leads_on && likelihoods[index] is Rare { likelihoods[index] = Likelihood.Likely }
     let around = loops.enclosing_header(block)
     var likeliest: Option[Likelihood] = None
     for target in successors[index] {
@@ -189,14 +212,19 @@ fn Flow.leave_block(
   }
 }
 
-public fn measure(
-  successors: graph_walks.Rows[UInt64], loops: loop_nests.LoopNest, stated: own List[Likelihood],
+type Repetition(is_recursive: List[Bool], iterations: UInt64)
+
+fn Repetition.iterations_of(self, header: ssa.BlockId) -> UInt64 {
+  if self.is_recursive.get(header.index) == Some(true) { self.iterations } else { iterations_per_entry }
+}
+
+fn measure_flow(
+  successors: graph_walks.Rows[UInt64], loops: loop_nests.LoopNest, likelihoods: List[Likelihood], repetition: Repetition,
 ) -> Frequencies
-  requires stated.length() == successors.length() && loops.block_count() == successors.length()
+  requires loops.block_count() == successors.length()
   ensures result.block_count() == successors.length()
 {
   let count = successors.length()
-  let likelihoods = spread_likelihoods(successors, loops, own stated)
   var flow = Flow(entries: List.filled(0.0, count), is_entered: List.filled(false, count))
   mut flow.enter(0, share: 1.0, is_cold: false)
   var of_blocks: List[Float64] = List.filled(0.0, count)
@@ -217,7 +245,7 @@ public fn measure(
     var frequency = entries
     if loops.heads_loop(block) {
       mut open.push(OpenLoop(header: block, entries, exits: []))
-      frequency = ordering.min(entries * integers.to_float64(iterations_per_entry), greatest_frequency)
+      frequency = ordering.min(entries * integers.to_float64(repetition.iterations_of(block)), greatest_frequency)
     }
     of_blocks[index] = frequency
     is_cold[index] = is_unlikely
@@ -226,6 +254,57 @@ public fn measure(
     )
   }
   Frequencies(own of_blocks, own is_cold)
+}
+
+public fn measure(
+  successors: graph_walks.Rows[UInt64], loops: loop_nests.LoopNest, stated: own List[Likelihood],
+) -> Frequencies
+  requires stated.length() == successors.length() && loops.block_count() == successors.length()
+  ensures result.block_count() == successors.length()
+{
+  let likelihoods = spread_likelihoods(successors, loops, own stated)
+  measure_flow(successors, loops, likelihoods, Repetition(is_recursive: [], iterations: iterations_per_entry))
+}
+
+fn find_recursive_loops(loops: loop_nests.LoopNest, self_calls: List[UInt64]) -> List[Bool] {
+  var is_recursive: List[Bool] = List.filled(false, count: loops.block_count())
+  for index, count in self_calls.enumerate() {
+    if count == 0 { continue }
+    for header in loops.list_headers(ssa.BlockId(index)) {
+      if mut is_recursive.get_mut(header.index) is Some(flag) { flag = true }
+    }
+  }
+  own is_recursive
+}
+
+fn Frequencies.total_of(self, self_calls: List[UInt64]) -> Float64
+  requires self_calls.length() == self.block_count()
+  cost allocations == 0
+{
+  var total: Float64 = 0.0
+  for frequency, count in self.of_blocks.zip(self_calls) { total += frequency * integers.to_float64(count) }
+  total
+}
+
+fn measure_recursion(
+  successors: graph_walks.Rows[UInt64], loops: loop_nests.LoopNest, stated: own List[Likelihood], self_calls: List[UInt64],
+) -> Frequencies
+  requires stated.length() == successors.length() && loops.block_count() == successors.length()
+  requires self_calls.length() == successors.length()
+  ensures result.block_count() == successors.length()
+{
+  let likelihoods = spread_likelihoods(successors, loops, own stated)
+  var repetition = Repetition(is_recursive: find_recursive_loops(loops, self_calls), iterations: iterations_per_entry)
+  var known = measure_flow(successors, loops, likelihoods, repetition)
+  if !repetition.is_recursive.contains(true) { return own known }
+  while repetition.iterations > 1 && known.total_of(self_calls) > greatest_self_calls_per_invocation
+    invariant known.block_count() == successors.length()
+    decreases repetition.iterations
+  {
+    repetition.iterations -= 1
+    known = measure_flow(successors, loops, likelihoods, repetition)
+  }
+  own known
 }
 
 public fn judge(ends_in_crash: Bool, calls_cold_code: Bool) -> Likelihood
@@ -243,9 +322,20 @@ fn judge_block(header: ssa.Header, block: ssa.Block) -> Likelihood
   judge(ends_in_crash: block.terminator is Unreachable(_), calls_cold_code)
 }
 
+fn count_self_calls(header: ssa.Header, block: ssa.Block) -> UInt64 {
+  block.steps.count_where(fn(step) {
+    step is Call(callee, ..) && header.find_defined(callee) == Some(header.function.symbol)
+  })
+}
+
 public fn measure_blocks(header: ssa.Header, blocks: List[ssa.Block], flow: graph.Graph) -> Frequencies
   requires blocks.length() == flow.block_count()
   ensures result.block_count() == blocks.length()
 {
-  measure(flow.successors(), flow.loops(), stated: blocks.map(fn(block) { judge_block(header, block) }))
+  measure_recursion(
+    flow.successors(),
+    flow.loops(),
+    stated: blocks.map(fn(block) { judge_block(header, block) }),
+    self_calls: blocks.map(fn(block) { count_self_calls(header, block) }),
+  )
 }
