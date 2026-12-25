@@ -215,3 +215,15 @@ groups.
   proved 7 of the 16 misses of the ownership kernel that were left.
 - Near instances are still drawn at level 0 only. Drawing them at every level
   loses nearly every parser proof, and never drawing them loses a few.
+
+## Giving up, and replays
+
+- A search that has only satisfied instances left stops. Drawing them proved
+  no query, and it ran 783 comparisons of the prover to the end of their
+  budget: 1,444 seconds, against 54 for Z3.
+- A replay of a printed query is not the query of the compiler. The printed
+  form has no kinds of symbols, so a validity predicate becomes a function
+  that may trigger. `ownership_kernel-o-00` is proven in a replay for that
+  reason alone. In the compiler it saturates: two records equal a third one
+  element by element, both facts match only an element of the third, and the
+  query mentions none at the index that matters.
