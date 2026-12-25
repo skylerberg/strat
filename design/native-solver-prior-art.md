@@ -190,3 +190,13 @@ groups.
   recurrence of merge sort, does not need it: its core has 12 instances and 9
   products and takes 25,000 steps. The whole query has 92 instances and 15
   products and does not finish.
+
+## Matching
+
+- A term under a quantifier that mentions no bound variable is a term of the
+  world. Without it, a nested quantifier hides the trigger of a stated fact.
+- Congruent applications offer one candidate, whichever of them is known. The
+  owner of the shared signature may be known to the congruence alone, and
+  matching lost both applications then.
+- The distance of a product from the goal does not separate the products that
+  a proof needs: nearly all of them are at distance 0.
