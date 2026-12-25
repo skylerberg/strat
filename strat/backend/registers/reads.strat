@@ -1,169 +1,143 @@
 use backend.registers
+use backend.registers.bits
 use backend.registers.checking
 use backend.registers.flow
-use backend.registers.sequencing
+use backend.registers.liveness
 
-type LocationSet(words: List[UInt64])
+type Locations(homes: view checking.Homes)
 
-fn LocationSet.contains(self, location: registers.Location) -> Bool
+fn Locations.contains(self, live: List[UInt64], location: registers.Location) -> Bool
   uses Panic
 {
-  let index = sequencing.index_of(location)
-  (self.words[index / 64] >> (index % 64)) % 2 == 1
+  match location {
+    InRegister(register) => registers.has_register(live[0], register)
+    InSpillSlot(slot) => bits.contains(live, bits.word_bits + self.homes.starts[slot])
+  }
 }
 
-fn LocationSet.add(mut self, location: registers.Location)
+fn Locations.add(self, live: mut List[UInt64], location: registers.Location)
   uses Panic
 {
-  let index = sequencing.index_of(location)
-  self.words[index / 64] = self.words[index / 64] | (1 << (index % 64))
+  match location {
+    InRegister(register) => live[0] = live[0] | registers.mask_of(register)
+    InSpillSlot(slot) => for (word, mask) in self.homes.list_words(slot) { live[word + 1] = live[word + 1] | mask }
+  }
 }
 
-fn LocationSet.remove(mut self, location: registers.Location)
+fn Locations.remove(self, live: mut List[UInt64], location: registers.Location)
   uses Panic
 {
-  let index = sequencing.index_of(location)
-  self.words[index / 64] = self.words[index / 64] & ~(1 << (index % 64))
+  match location {
+    InRegister(register) => live[0] = live[0] & ~registers.mask_of(register)
+    InSpillSlot(slot) => for (word, mask) in self.homes.list_words(slot) { live[word + 1] = live[word + 1] & ~mask }
+  }
 }
 
-fn LocationSet.precede_step(mut self, step: registers.Step, locations: registers.StepLocations)
+fn Locations.precede_step(
+  self, live: mut List[UInt64], step: registers.Step, locations: registers.StepLocations,
+)
   uses Panic
 {
-  self.words[0] = self.words[0] & ~step.clobbers
+  live[0] = live[0] & ~step.clobbers
   for operand, register in step.registers.zip(locations.registers) {
-    if operand.output() is Some(_) { mut self.remove(registers.Location.InRegister(register)) }
+    if operand.output() is Some(_) { live[0] = live[0] & ~registers.mask_of(register) }
   }
   for (operand, register) in step.fixed {
-    if operand.output() is Some(_) { mut self.remove(registers.Location.InRegister(register)) }
+    if operand.output() is Some(_) { live[0] = live[0] & ~registers.mask_of(register) }
   }
   for operand, register in step.registers.zip(locations.registers) {
-    if operand.input() is Some(_) { mut self.add(registers.Location.InRegister(register)) }
+    if operand.input() is Some(_) { live[0] = live[0] | registers.mask_of(register) }
   }
   for (operand, register) in step.fixed {
-    if operand.input() is Some(_) { mut self.add(registers.Location.InRegister(register)) }
+    if operand.input() is Some(_) { live[0] = live[0] | registers.mask_of(register) }
   }
-  for location in locations.places { mut self.add(location) }
+  for location in locations.places { self.add(mut live, location) }
 }
 
-fn LocationSet.precede_transfer(mut self, transfer: registers.Transfer) -> Bool
+fn Locations.precede_transfer(self, live: mut List[UInt64], transfer: registers.Transfer) -> Bool
   uses Panic
 {
   let target = match transfer {
     Copy(move) => move.target
     Rematerialize(target, ..) => registers.Location.InRegister(target)
   }
-  if !self.contains(target) { return false }
-  mut self.remove(target)
-  if transfer is Copy(move) { mut self.add(move.source) }
+  if !self.contains(live, target) { return false }
+  self.remove(mut live, target)
+  if transfer is Copy(move) { self.add(mut live, move.source) }
   true
 }
 
-type Reads(width: UInt64, live_entries: List[UInt64], first_transfers: List[UInt64], is_read: List[Bool])
-
-fn Reads.visit_block(
-  mut self,
-  problem: registers.Problem,
-  operands: List[List[registers.StepLocations]],
-  insertions: List[registers.InsertedTransfers],
-  block: UInt64,
-  live: mut LocationSet,
-)
-  uses Panic
-  modifies self.is_read, live
-{
-  let steps = problem.blocks[block].steps
-  let first = registers.find_first_insertion(insertions, registers.MovePoint(block, before_step: 0))
-  var end = registers.find_first_insertion(insertions, registers.MovePoint(block: block + 1, before_step: 0))
-  for distance in 0..steps.length() + 1 {
-    let before_step = steps.length() - distance
-    if end > first && insertions[end - 1].point.before_step == before_step {
-      end -= 1
-      let transfers = insertions[end].transfers
-      for offset in 1..transfers.length() + 1 {
-        let index = transfers.length() - offset
-        self.is_read[self.first_transfers[end] + index] = mut live.precede_transfer(transfers[index])
-      }
-    }
-    if before_step > 0 { mut live.precede_step(steps[before_step - 1], operands[block][before_step - 1]) }
-  }
-}
+type Reads(live_entries: bits.Rows, is_read: List[Bool])
 
 fn find_reads(
   problem: registers.Problem,
   graph: flow.Graph,
   operands: List[List[registers.StepLocations]],
   insertions: List[registers.InsertedTransfers],
-  slot_count: UInt64,
+  homes: checking.Homes,
 ) -> Reads
   uses Panic
 {
-  let block_count = problem.blocks.length()
+  let locations = Locations(homes)
   var first_transfers: List[UInt64] = List.with_capacity(insertions.length())
   var transfer_count: UInt64 = 0
   for insertion in insertions {
     mut first_transfers.push(transfer_count)
     transfer_count += insertion.transfers.length()
   }
-  let width = (registers.physical_count + slot_count + 63) / 64
-  var reads = Reads(
-    width,
-    live_entries: List.filled(0, count: width * block_count),
-    own first_transfers,
-    is_read: List.filled(false, count: transfer_count),
-  )
-  var live = LocationSet(words: List.filled(0, count: width))
-  var is_stale: List[Bool] = List.filled(true, count: block_count)
-  var is_complete = false
-  while !is_complete
-    decreases flow.count_missing_bits(reads.live_entries.model()), if is_complete { 0 } else { 1 }
-  {
-    is_complete = true
-    proof let missing: Integer = flow.count_missing_bits(reads.live_entries.model())
-    for distance in 1..block_count + 1
-      invariant flow.count_missing_bits(reads.live_entries.model()) <= missing
-      invariant !is_complete ==> flow.count_missing_bits(reads.live_entries.model()) < missing
-    {
-      let block = block_count - distance
-      if !is_stale[block] { continue }
-      is_stale[block] = false
-      for word in 0..width {
-        live.words[word] = graph.successors.at(block).fold[UInt64](0, fn(united, successor) {
-          united | reads.live_entries[width * successor + word]
-        })
-      }
-      mut reads.visit_block(problem, operands, insertions, block, mut live)
-      var has_grown = false
-      proof let missing_before: Integer = flow.count_missing_bits(reads.live_entries.model())
-      for word in 0..width
-        invariant has_grown ==> flow.count_missing_bits(reads.live_entries.model()) < missing_before
-        invariant !has_grown ==> flow.count_missing_bits(reads.live_entries.model()) == missing_before
-      {
-        if flow.add_bits(mut reads.live_entries, index: width * block + word, mask: live.words[word]) { has_grown = true }
-      }
-      if has_grown {
-        for predecessor in graph.predecessors.at(block) {
-          is_stale[predecessor] = true
-          if predecessor >= block { is_complete = false }
+  var is_read: List[Bool] = List.filled(false, count: transfer_count)
+  let precede_block = fn(block: UInt64, live: mut List[UInt64]) modifies is_read {
+    let steps = problem.blocks[block].steps
+    let first = registers.find_first_insertion(insertions, registers.MovePoint(block, before_step: 0))
+    var end = registers.find_first_insertion(insertions, registers.MovePoint(block: block + 1, before_step: 0))
+    for distance in 0..steps.length() + 1 {
+      let before_step = steps.length() - distance
+      if end > first && insertions[end - 1].point.before_step == before_step {
+        end -= 1
+        let transfers = insertions[end].transfers
+        for offset in 1..transfers.length() + 1 {
+          let index = transfers.length() - offset
+          is_read[first_transfers[end] + index] = locations.precede_transfer(mut live, transfers[index])
         }
       }
+      if before_step > 0 { locations.precede_step(mut live, steps[before_step - 1], operands[block][before_step - 1]) }
     }
   }
-  reads
+  let width = bits.count_words(homes.registers.length()) + 1
+  let live_entries = flow.find_live_entries(graph, problem.blocks.length(), width, precede_block)
+  Reads(own live_entries, own is_read)
 }
 
-internal type Retained(transfers: List[registers.InsertedTransfers], entries: List[List[checking.Holding]])
+fn list_memory(problem: registers.Problem, graph: flow.Graph, homes: checking.Homes, live_entries: bits.Rows) -> bits.Rows
+  uses Panic
+{
+  let numbering = liveness.Numbering(indexes: copy homes.indexes, count: homes.registers.length())
+  var memory = liveness.find_live_entries(problem, graph, numbering)
+  for index, block in problem.blocks.enumerate() {
+    for parameter in block.parameters {
+      if homes.indexes[parameter.index] is Some(number) { mut memory.insert(row: index, number) }
+    }
+    let live = live_entries.row(index)
+    for word in 0..memory.width {
+      memory.words[memory.width * index + word] = memory.words[memory.width * index + word] & live[word + 1]
+    }
+  }
+  memory
+}
+
+internal type Retained(transfers: List[registers.InsertedTransfers], certificate: checking.Certificate)
 
 internal fn retain_read(
   problem: registers.Problem,
   graph: flow.Graph,
   operands: List[List[registers.StepLocations]],
   insertions: own List[registers.InsertedTransfers],
-  entries: own List[List[checking.Holding]],
-  slot_count: UInt64,
+  held: own List[List[checking.Holding]],
+  homes: own checking.Homes,
 ) -> Retained
   uses Panic
 {
-  let (width, live_entries, is_read, ..) = find_reads(problem, graph, operands, insertions, slot_count)
+  let (live_entries, is_read) = find_reads(problem, graph, operands, insertions, homes)
   var retained: List[registers.InsertedTransfers] = List.with_capacity(insertions.length())
   var next: UInt64 = 0
   for (point, transfers) in own insertions {
@@ -174,10 +148,11 @@ internal fn retain_read(
     }
     if !read.is_empty() { mut retained.push(registers.InsertedTransfers(point, transfers: own read)) }
   }
-  var held: List[List[checking.Holding]] = List.with_capacity(entries.length())
-  for entry in own entries {
-    let live = LocationSet(words: copy live_entries[width * held.length()..width * (held.length() + 1)])
-    mut held.push(entry.filter(fn(holding) { live.contains(holding.location) }))
+  let memory = list_memory(problem, graph, homes, live_entries)
+  var read_registers: List[List[checking.Holding]] = List.with_capacity(held.length())
+  for entry in own held {
+    let live = live_entries.row(read_registers.length())
+    mut read_registers.push(entry.filter(fn(holding) { (registers.mask_of_location(holding.location) & live[0]) != 0 }))
   }
-  Retained(transfers: own retained, entries: own held)
+  Retained(transfers: own retained, certificate: checking.Certificate(held: own read_registers, own homes, own memory))
 }
