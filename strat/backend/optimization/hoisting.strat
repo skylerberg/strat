@@ -8,6 +8,7 @@ use backend.ssa.latest_changes
 use backend.ssa.memory
 use backend.ssa.operators
 use standard.numbers.integers
+use standard.ordering
 use support.tables
 
 let greatest_witness_count: UInt64 = 64
@@ -18,26 +19,66 @@ fn may_stop(function: ssa.Function, effect: tables.Id[ssa.Node]) -> Bool
   !function.nodes().has(effect) || function.nodes().at(effect).operator is Call(..) | Allocate(_)
 }
 
-fn list_certain_effects(function: ssa.Function, loop: loops.Loop, endless: Set[tables.Id[ssa.Block]]) -> Set[tables.Id[ssa.Node]] {
-  let flow = function.flow()
-  var certain: Set[tables.Id[ssa.Node]] = []
-  var open_edge_count: UInt64 = 0
-  for block in loop.blocks {
-    if !function.blocks().has(block) { break }
-    let entering = if block == loop.header { 0 } else { flow.forward_edges(block).length() }
-    let is_certain = entering == open_edge_count
-    let (effects, exit, ..) = function.block(block)
-    for effect in effects {
-      if may_stop(function, effect) { return own certain }
-      if is_certain { mut certain.insert(effect) }
-    }
-    if block != loop.header && endless.contains(block) { break }
-    let stays_in_round = !exit.edges.is_empty() && exit.edges.all(fn(edge) { edge.target != loop.header && loop.contains(function, edge.target) })
-    if !stays_in_round { break }
-    let leading_on = exit.edges.count_where(fn(edge) { edge.target.index > block.index })
-    open_edge_count = integers.wrapping_add(integers.wrapping_subtract(open_edge_count, entering), leading_on)
+fn list_first_stops(function: ssa.Function) -> List[Option[UInt64]] {
+  function.blocks().entries().map(fn(block) { block.effects.find_index(fn(effect) { may_stop(function, effect) }) })
+}
+
+type Round(last: tables.Id[ssa.Block], may_stop: Bool, outermost_left: UInt64)
+
+fn depth_left_by(function: ssa.Function, source: tables.Id[ssa.Block], target: tables.Id[ssa.Block]) -> UInt64 {
+  let depths = function.flow().loop_depths()
+  if target.index <= source.index { return copy depths.get(target.index).unwrap_or(0) }
+  let staying: UInt64 = match function.flow().loops().enclosing_header(target) {
+    Some(header) => copy depths.get(header.index).unwrap_or(0)
+    None => 0
   }
-  own certain
+  integers.wrapping_add(staying, 1)
+}
+
+fn Round.end_at(mut self, function: ssa.Function, block: tables.Id[ssa.Block]) {
+  let flow = function.flow()
+  if self.last.index < flow.block_count() && block.index < flow.block_count() { self.last = flow.dominators().join(self.last, block) }
+}
+
+fn describe_round(
+  function: ssa.Function, loop: loops.Loop, first_stops: List[Option[UInt64]], rounds: Map[tables.Id[ssa.Block], Round],
+) -> Round {
+  let depth = copy function.flow().loop_depths().get(loop.header.index).unwrap_or(0)
+  var round = Round(last: loop.back_edges.first().map(fn(edge) { edge.source }).unwrap_or(loop.header), may_stop: false, outermost_left: depth)
+  for block in loop.blocks {
+    if !function.blocks().has(block) { continue }
+    if first_stops.get(block.index) is Some(Some(_)) {
+      round.may_stop = true
+      mut round.end_at(function, block)
+    }
+    for edge in function.block(block).exit.edges {
+      let left = depth_left_by(function, source: block, edge.target)
+      if left > depth { continue }
+      round.outermost_left = ordering.min(round.outermost_left, left)
+      mut round.end_at(function, block)
+    }
+  }
+  for header in loop.inner {
+    let Some((may_stop: stops_inside, outermost_left, ..)) = rounds.get(header) else { continue }
+    round.may_stop = round.may_stop || stops_inside
+    round.outermost_left = ordering.min(round.outermost_left, outermost_left)
+    if stops_inside || outermost_left <= depth { mut round.end_at(function, header) }
+  }
+  if loop.enclosing is Some(_) && !round.may_stop { round.may_stop = !counters.is_known_to_end(function, loop) }
+  round
+}
+
+fn describe_rounds(function: ssa.Function, listed: List[loops.Loop], first_stops: List[Option[UInt64]]) -> Map[tables.Id[ssa.Block], Round] {
+  var rounds: Map[tables.Id[ssa.Block], Round] = Map.with_capacity(listed.length())
+  for loop in listed.reversed() { mut rounds.insert(loop.header, describe_round(function, loop, first_stops, rounds)) }
+  own rounds
+}
+
+fn runs_each_round(
+  function: ssa.Function, rounds: Map[tables.Id[ssa.Block], Round], header: tables.Id[ssa.Block], block: tables.Id[ssa.Block],
+) -> Bool {
+  let flow = function.flow()
+  rounds.get(header) is Some((last, ..)) && last.index < flow.block_count() && flow.dominators().dominates(block, block: last)
 }
 
 type Changes(of_contents: latest_changes.LatestChanges, of_life: latest_changes.LatestChanges)
@@ -50,13 +91,6 @@ fn find_changes(function: ssa.Function) -> Changes
     of_contents: latest_changes.find_latest_changes(function, copy exposures, fn(kind) { !(kind is Read) }),
     of_life: latest_changes.find_latest_changes(function, copy exposures, fn(kind) { kind is Begin | End }),
   )
-}
-
-fn find_change_above(
-  function: ssa.Function, loop: loops.Loop, changes: latest_changes.LatestChanges, effect: tables.Id[ssa.Node], area: memory.Area,
-) -> Option[definitions.Point] {
-  let place = changes.before(effect, area)?.known_since(function)?
-  if loop.contains(function, tables.Id(place.block)) { None } else { Some(place) }
 }
 
 type Base(object: memory.Object, indices: List[memory.ScaledIndex])
@@ -106,69 +140,123 @@ fn is_readable_before(
   false
 }
 
-fn can_leave(
-  function: ssa.Function, loop: loops.Loop, certain: Set[tables.Id[ssa.Node]], witnesses: Map[Base, List[Witness]], changes: Changes,
-  effect: tables.Id[ssa.Node],
+type Movable(operands: definitions.Definition, reads: Option[Reading])
+
+type Reading(area: memory.Area, alive_since: definitions.Point, unchanged_since: definitions.Point, can_be_early: Bool)
+
+fn describe_reading(function: ssa.Function, changes: Changes, effect: tables.Id[ssa.Node], operator: ssa.Operator) -> Option[Reading] {
+  let area = find_known_bytes(function, effect)?
+  let alive_since = changes.of_life.before(effect, area)?.known_since(function)?
+  let is_claim = operator is Assume(_)
+  let unchanged_since = if is_claim { alive_since } else { changes.of_contents.before(effect, area)?.known_since(function)? }
+  Some(Reading(own area, alive_since, unchanged_since, can_be_early: !is_claim))
+}
+
+fn describe_movable(
+  function: ssa.Function, changes: Changes, effect: tables.Id[ssa.Node], operands: definitions.Definition,
+) -> Option[Movable]
+  requires function.nodes().knows(effect)
+{
+  if operators.may_be_undefined(function.nodes(), function.nodes().at(effect)) { return Some(Movable(operands, reads: None)) }
+  let operator = function.nodes().at(effect).operator
+  if !(operator is Load(..) | Assume(_)) { return None }
+  Some(Movable(operands, reads: Some(describe_reading(function, changes, effect, operator)?)))
+}
+
+fn Movable.is_the_same_before(self, function: ssa.Function, header: tables.Id[ssa.Block]) -> Bool {
+  let has_operands = !loops.stands_in(function, header, self.operands)
+  has_operands && match self.reads {
+    Some((alive_since, unchanged_since, ..)) => [alive_since, unchanged_since].all(fn(point) {
+      !loops.stands_in(function, header, definitions.Definition.From(point))
+    })
+    None => true
+  }
+}
+
+fn Movable.is_readable_before(
+  self, function: ssa.Function, header: tables.Id[ssa.Block], witnesses: Map[Base, List[Witness]],
 ) -> Bool {
-  if !function.nodes().has(effect) { return false }
-  let (operator, operands) = function.node(effect)
-  if operands.any(fn(operand) { loop.varies(function, operand) }) { return false }
-  if operators.may_be_undefined(function.nodes(), function.node(effect)) { return certain.contains(effect) }
-  if !(operator is Load(..) | Assume(_)) { return false }
-  let Some(area) = find_known_bytes(function, effect) else { return false }
-  let Some(alive_since) = find_change_above(function, loop, changes.of_life, effect, area) else { return false }
-  if operator is Assume(_) { return certain.contains(effect) }
-  find_change_above(function, loop, changes.of_contents, effect, area) is Some(_)
-    && (certain.contains(effect) || is_readable_before(function, loop.header, witnesses, area, alive_since))
+  self.reads is Some((area, alive_since, can_be_early: true, ..)) && is_readable_before(function, header, witnesses, area, alive_since)
 }
 
-type LeavingEffects(loop: loops.Loop, effects: List[tables.Id[ssa.Node]])
-
-fn list_endless_loops(function: ssa.Function, listed: List[loops.Loop]) -> Set[tables.Id[ssa.Block]] {
-  Set.from_elements(listed.filter(fn(loop) { !counters.is_known_to_end(function, loop) }).map(fn(loop) { loop.header }))
+fn find_outermost_left(
+  function: ssa.Function, rounds: Map[tables.Id[ssa.Block], Round], witnesses: Map[Base, List[Witness]], movable: Movable,
+  block: tables.Id[ssa.Block], stands_before_stop: Bool,
+) -> Option[tables.Id[ssa.Block]] {
+  let nest = function.flow().loops()
+  var left: Option[tables.Id[ssa.Block]] = None
+  var next = nest.innermost_loop(block)
+  var is_certain = stands_before_stop && next is Some(innermost) && runs_each_round(function, rounds, innermost, block)
+  while next is Some(header)
+    decreases if next is Some(around) { around.index + 1 } else { 0 }
+  {
+    if !movable.is_the_same_before(function, header) { break }
+    if !is_certain && !movable.is_readable_before(function, header, witnesses) { break }
+    left = next
+    next = nest.enclosing_header(header)
+    is_certain = next is Some(outer) && runs_each_round(function, rounds, outer, header)
+  }
+  left
 }
 
-fn find_leaving_effects(function: ssa.Function) -> List[LeavingEffects]
+fn find_entrance(function: ssa.Function, header: tables.Id[ssa.Block]) -> definitions.Definition {
+  let flow = function.flow()
+  if header.index >= flow.block_count() { return definitions.Definition.Nowhere }
+  let above = flow.dominators().immediate_dominator(header)
+  let effects = function.blocks().at(above).effects
+  definitions.Definition.From(definitions.Point(block: above.index, position: integers.wrapping_add(effects.length(), 1)))
+}
+
+fn find_leaving_effects(function: ssa.Function, listed: List[loops.Loop]) -> Map[tables.Id[ssa.Block], List[tables.Id[ssa.Node]]]
   uses Panic
 {
-  let listed = loops.list_loops(function)
-  if listed.is_empty() { return [] }
-  let endless = list_endless_loops(function, listed)
+  let first_stops = list_first_stops(function)
+  let rounds = describe_rounds(function, listed, first_stops)
   let witnesses = list_witnesses(function)
   let changes = find_changes(function)
-  var leaving: List[LeavingEffects] = []
-  for loop in listed {
-    let certain = list_certain_effects(function, loop, endless)
-    var effects: List[tables.Id[ssa.Node]] = []
-    for block in loop.blocks {
-      if !function.blocks().has(block) || function.flow().loops().innermost_loop(block) != Some(loop.header) { continue }
-      for effect in function.block(block).effects {
-        if can_leave(function, loop, certain, witnesses, changes, effect) { mut effects.push(effect) }
-      }
+  let nodes = function.nodes()
+  var leaving: Map[tables.Id[ssa.Block], List[tables.Id[ssa.Node]]] = [:]
+  var definitions_after: tables.Table[ssa.Node, definitions.Definition] = tables.Table.from([])
+  for position in 0..nodes.length()
+    invariant definitions_after.length() == position
+  {
+    let node = nodes.key(position)
+    let operands = definitions.define_by_operands(function.flow(), definitions_after, nodes.at(node).operands)
+    let written = function.definition(node)
+    if nodes.at(node).operator is Parameter(_) || !operators.stands_in_block(nodes, nodes.at(node)) {
+      let _ = mut definitions_after.add(if nodes.at(node).operator is Parameter(_) { written } else { operands })
+      continue
     }
-    if !effects.is_empty() { mut leaving.push(LeavingEffects(loop: copy loop, own effects)) }
+    let left = if written is From(point) && describe_movable(function, changes, node, operands) is Some(movable) {
+      let stands_before_stop = !(first_stops.get(point.block) is Some(Some(stop)) && stop + 1 < point.position)
+      find_outermost_left(function, rounds, witnesses, movable, tables.Id(point.block), stands_before_stop)
+    } else {
+      None
+    }
+    let _ = mut definitions_after.add(match left {
+      Some(header) => find_entrance(function, header)
+      None => written
+    })
+    if left is Some(header) { mut leaving.get_or_insert(header, default: []).push(node) }
   }
   own leaving
 }
 
-fn count_levels(function: ssa.Function) -> UInt64 { copy function.flow().loop_depths().maximum().unwrap_or(0) }
-
 public fn hoist_effects(function: own ssa.Function) -> Result[ssa.Function, checking.Defect]
   uses Panic
 {
-  var current = own function
-  for _ in 0..count_levels(current) {
-    let leaving = find_leaving_effects(current)
-    if leaving.is_empty() { break }
-    var draft = (own current).edit()
-    mut draft.remove_effects(Set.from_elements(leaving.flat_map(fn(left) { copy left.effects })))
-    for (loop, effects) in leaving {
-      let entrance = loop.enter_once(mut draft).block
-      if !draft.blocks.has(entrance) { continue }
-      let entered = mut draft.blocks.at_mut(entrance)
-      mut entered.effects.append_items(effects)
-    }
-    current = (own draft).finish()?
+  let listed = loops.list_loops(function)
+  if listed.is_empty() { return Ok(own function) }
+  let leaving = find_leaving_effects(function, listed)
+  if leaving.is_empty() { return Ok(own function) }
+  var draft = (own function).edit()
+  mut draft.remove_effects(Set.from_elements(listed.flat_map(fn(loop) { copy leaving.get(loop.header).unwrap_or([]) })))
+  for loop in listed {
+    let Some(effects) = leaving.get(loop.header) else { continue }
+    let entrance = loop.enter_once(mut draft).block
+    if !draft.blocks.has(entrance) { continue }
+    let entered = mut draft.blocks.at_mut(entrance)
+    mut entered.effects.append_items(effects)
   }
-  Ok(own current)
+  (own draft).finish()
 }
