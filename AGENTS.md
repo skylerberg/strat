@@ -293,8 +293,10 @@ A clone shares its blocks with its source on a file system that supports
 copy-on-write, such as APFS, so a new worktree reuses the results of its
 siblings without copying them. No two workspaces share a lock.
 
-Each command removes the workspaces that no command used for 30 days, and those
-whose root or compiler has been gone for an hour.
+No command removes or lists the other workspaces, so the time of a command does
+not depend on their number. The `workspace` file of a workspace names its root
+and its compiler. Any workspace directory can be deleted by hand while no
+command uses it.
 
 The compiler version is the path, size, and modification time of the
 `strat` executable, or `STRAT_COMPILER_VERSION` when it is set. An upgraded
