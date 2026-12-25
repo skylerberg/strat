@@ -1,0 +1,246 @@
+use core
+use core.identity
+use core.types
+use standard_library.well_known
+use support.language
+use support.source
+use syntax
+use type_checker
+use type_checker.calls
+use type_checker.generics
+use type_checker.inference_diagnostics as inference
+use type_checker.records
+use type_checker.refinements
+use type_properties
+
+internal fn shorthand(value: view syntax.Node[syntax.Expression]) -> Option[view syntax.Node[syntax.Name]] {
+  match value.syntax {
+    ValueName(name) | Mode(inner: (syntax: ValueName(name), ..), ..) => Some(name)
+    _ => None
+  }
+}
+
+internal fn require_accessible_fields(
+  record: core.Definition.Type, scope: type_checker.Scope, origin: source.NodeId,
+) -> Result[Unit, type_checker.Failure] {
+  if identity.is_well_known(well_known.Item.ListCursor, record.header.id.key) && !(scope.phase is Proof(..)) {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.CursorFieldInCode(origin)]))
+  }
+  Ok(Unit)
+}
+
+internal fn missing_label(origin: source.NodeId, type: types.Type, fields: List[core.Field]) -> type_checker.Failure {
+  type_checker.Failure.Rejected([inference.InferenceDiagnostic.BareValue(
+    argument: origin,
+    owner: copy type,
+    fields: fields.map(fn(field) { copy field.name }),
+  )])
+}
+
+fn field_index(
+  kind: core.RecordKind,
+  fields: List[core.Field],
+  type: types.Type,
+  argument: syntax.Argument,
+  position: UInt64,
+) -> Result[UInt64, type_checker.Failure]
+  requires position < fields.length()
+{
+  if kind is Tuple {
+    if argument.label is Some(label) && label.syntax.text != fields[position].name {
+      return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.ArgumentLabelMismatch(
+        label: label.id, written: copy label.syntax.text, expected: copy fields[position].name, is_field: true,
+      )]))
+    }
+    return Ok(position)
+  }
+  if argument.label is Some(label) {
+    if fields.find_index(fn(field) { field.name == label.syntax.text }) is Some(index) { return Ok(index) }
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.UnknownFieldLabel(
+      label: label.id, written: copy label.syntax.text, owner: copy type,
+    )]))
+  }
+  if fields.length() == 1 { return Ok(0) }
+  if shorthand(argument.value) is Some(name)
+    && fields.find_index(fn(field) { field.name == name.syntax.text }) is Some(index)
+  {
+    return Ok(index)
+  }
+  Err(missing_label(argument.value.id, type, fields))
+}
+
+fn omitted_field(fields: List[core.Field], arguments: List[syntax.Argument]) -> Option[String] {
+  if arguments.is_empty() || arguments.length() >= fields.length() { return None }
+  var written: Set[String] = []
+  for argument in arguments {
+    let name = match argument.label {
+      Some(label) => copy label.syntax.text
+      None => copy shorthand(argument.value)?.syntax.text
+    }
+    if !fields.any(fn(field) { field.name == name }) { return None }
+    mut written.insert(own name)
+  }
+  fields.find(fn(field) { !written.contains(field.name) }).map(fn(field) { copy field.name })
+}
+
+internal fn construct(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  definition: identity.DefinitionId.Type,
+  variant: Option[view String],
+  arguments: List[syntax.Argument],
+  origin: source.NodeId,
+  expected: Option[view types.Type],
+  explicit: Option[view List[types.Type]],
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let Some(record) = callees.records(cache).find(definition) else { return Err(type_checker.Failure.MissingInput) }
+  let type = records.self_type(definition, record.generics)?
+  if record.header.visibility is PublicOpaque && record.header.module.package != scope.module.package {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.OpaqueConstruction(origin, type_value: copy type)]))
+  }
+  let (kind, tag): (core.RecordKind, Option[types.VariantIndex]) = match record.shape, variant {
+    Record(kind, ..), None => (kind, None)
+    Sum(variants), Some(name) => {
+      let Some(index) = variants.find_index(fn(item) { item.name == name }) else {
+        return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.UnknownVariant(
+          origin, type_value: copy type, variant: copy name,
+        )]))
+      }
+      (core.RecordKind.Plain, Some(types.VariantIndex(index)))
+    }
+    _, _ => return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.NotARecordConstruction(origin, type_value: copy type)]))
+  }
+  let Some(fields) = type_properties.fields_for(record.shape, tag) else { return Err(type_checker.Failure.MissingInput) }
+  if omitted_field(fields, arguments) is Some(field) {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.MissingField(origin, field: own field)]))
+  }
+  if fields.length() != arguments.length() {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.FieldCount(
+      origin, owner: copy type, expected: fields.length(), supplied: arguments.length(),
+    )]))
+  }
+  var solutions = generics.Inference.empty()
+  mut solutions.introduce(record.generics, explicit, origin)?
+  let is_viewed = expected is Some(View(inner)) && has_inline_view(callees.records(cache), inner)
+    && !arguments.any(fn(argument) { argument.value.syntax is Mode(..) })
+  if expected is Some(result) {
+    let target = if is_viewed { copy types.strip_view(result) }
+      else if result is View(inner) { type_checker.read_type(callees.records(cache), scope.bounds, inner) }
+      else { copy result }
+    let _ = mut solutions.infer(type, target)
+  }
+  var seen: Set[UInt64] = []
+  var values: List[core.FieldValue] = []
+  for position, argument in arguments.enumerate() {
+    let Some(declaration) = callees.records(cache).find(definition) else { return Err(type_checker.Failure.MissingInput) }
+    let Some(fields) = type_properties.fields_for(declaration.shape, tag) else { return Err(type_checker.Failure.MissingInput) }
+    if position >= fields.length() { return Err(type_checker.Failure.MissingInput) }
+    let index = field_index(kind, fields, type, argument, position)?
+    let Some(field) = fields.get(index) else { return Err(type_checker.Failure.MissingInput) }
+    let is_proof = field.is_proof
+    if seen.contains(index) {
+      let duplicate = match argument.label {
+        Some(label) => label.id
+        None => argument.value.id
+      }
+      return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.RepeatedField(origin: duplicate, name: copy field.name)]))
+    }
+    mut seen.insert(index)
+    let recipient = inference.Recipient.NamedField(name: copy field.name)
+    let formal = copy field.type
+    callees.require_types(mut cache, formal, origin, mut body)?
+    let value = calls.check_argument(
+      callees, mut cache, scope.in_phase(is_proof), own recipient,
+      if is_proof || is_viewed { language.Mode.Read } else { language.Mode.Own },
+      formal, argument.value, mut solutions, mut body,
+    )?
+    let value = if is_viewed && !is_proof {
+      let field = solutions.apply(formal).unwrap_or(copy value.type)
+      let read = type_checker.read_type(callees.records(cache), scope.bounds, field)
+      refinements.convert(callees, mut cache, scope, own value, read, mut body)?
+    } else { own value }
+    mut values.push(core.FieldValue(index: types.FieldIndex(index), own value, is_proof))
+  }
+  finish_constructor(callees, mut cache, scope, type, tag, solutions, own values, is_viewed, origin, mut body)
+}
+
+internal fn variant_value(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  owner: identity.DefinitionId.Type,
+  name: String,
+  origin: source.NodeId,
+  expected: Option[view types.Type],
+  explicit: Option[view List[types.Type]],
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let Some(record) = callees.records(cache).find(owner) else { return Err(type_checker.Failure.MissingInput) }
+  let type = records.self_type(owner, record.generics)?
+  if record.header.visibility is PublicOpaque && record.header.module.package != scope.module.package {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.OpaqueConstruction(origin, type_value: copy type)]))
+  }
+  let Sum(variants) = record.shape else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.UnknownVariant(
+      origin, type_value: copy type, variant: copy name,
+    )]))
+  }
+  let Some(index) = variants.find_index(fn(variant) { variant.name == name }) else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.UnknownVariant(
+      origin, type_value: copy type, variant: copy name,
+    )]))
+  }
+  if variants[index].fields is Some(fields) {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.VariantWithFieldsAsFunction(
+      origin, variant: copy name, fields: fields.map(fn(field) { copy field.name }),
+    )]))
+  }
+  var solutions = generics.Inference.empty()
+  mut solutions.introduce(record.generics, explicit, origin)?
+  let is_viewed = expected is Some(View(inner)) && has_inline_view(callees.records(cache), inner)
+  if expected is Some(result) {
+    let target = if is_viewed { copy types.strip_view(result) }
+      else if result is View(inner) { type_checker.read_type(callees.records(cache), scope.bounds, inner) }
+      else { copy result }
+    let _ = mut solutions.infer(type, target)
+  }
+  finish_constructor(callees, mut cache, scope, type, Some(types.VariantIndex(index)), solutions, values: [], is_viewed, origin, mut body)
+}
+
+fn has_inline_view(available: view records.Records, type: types.Type) -> Bool {
+  type_properties.is_header(fn(id) { available.find_facts(id) }, type)
+}
+
+fn finish_constructor(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  type: types.Type,
+  tag: Option[types.VariantIndex],
+  solutions: generics.Inference,
+  values: own List[core.FieldValue],
+  is_viewed: Bool,
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let substitution = solutions.finish(callees, mut cache, scope.bounds, origin, mut body)?
+  let result = type_checker.normalize(callees.records(cache), scope.bounds, types.substitute(substitution, type))
+  let constructed = match tag, own result {
+    Some(index), Named(applied) => types.Type.Variants(own applied, indices: [index])
+    _, type => own type
+  }
+  Ok(core.Expression(
+    node: mut body.fresh_node(),
+    origin: core.Origin.Written(node: origin),
+    type: if is_viewed { types.make_view(constructed) } else { own constructed },
+    kind: core.ExpressionKind.Construct(variant: tag, fields: own values),
+  ))
+}
