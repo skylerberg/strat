@@ -177,3 +177,16 @@ groups.
 | Ground functions, mostly large puzzles | 15 | Mixed. Three small ones show a defect: a proposition that is an argument was never decided, which is fixed. |
 | Ground nonlinear arithmetic | 11 | High. The divisibility of `x * m * y` by `m` is now a law. |
 | Ground linear arithmetic, with and without functions | 8 | Mixed. Most are puzzles that need a fast search. |
+
+## Products and decisions
+
+- The witness of the products becomes the model, and the search decides only
+  the clauses that the witness violates. Where the products stay unsettled,
+  the search completes the assignment before it states a split of its own.
+  Several of the hardest queries became 3 to 10 times cheaper. A few queries
+  about powers and logarithms became more expensive.
+- Multiplying by every stated relation between two unknowns was rejected. It
+  proved no further query and doubled the cost of others. `h-5282`, the
+  recurrence of merge sort, does not need it: its core has 12 instances and 9
+  products and takes 25,000 steps. The whole query has 92 instances and 15
+  products and does not finish.
