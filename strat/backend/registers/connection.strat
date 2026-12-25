@@ -1,0 +1,570 @@
+use backend.profile
+use backend.registers
+use backend.registers.coalescing
+use backend.registers.groups
+use backend.registers.layout
+use backend.registers.liveness
+use backend.registers.prices
+use backend.registers.residence
+use backend.registers.sequencing
+use backend.registers.slots
+use standard.ordering
+
+type Home = Never | AtDefinition | AtDepartures
+
+type Resting(register: registers.VirtualRegister, location: residence.Location)
+
+type Change =
+  | Store(register: registers.VirtualRegister, source: registers.PhysicalRegister)
+  | Move(register: registers.VirtualRegister, source: residence.Location, target: residence.Location)
+  | Pass(argument: Resting, parameter: Resting)
+
+type Stage(point: registers.MovePoint, idle: UInt64, end: UInt64)
+
+type Changes(items: List[Change], stages: List[Stage])
+
+fn Changes.close(mut self, block: UInt64, before_step: UInt64, idle: UInt64) {
+  let start = if self.stages.last() is Some(previous) { previous.end } else { 0 }
+  let end = self.items.length()
+  if end > start { mut self.stages.push(Stage(point: registers.MovePoint(block, before_step), idle, end)) }
+}
+
+fn Changes.move(mut self, register: registers.VirtualRegister, source: residence.Segment, target: residence.Location) {
+  let is_nothing = source.location == target || target is Remade || (target is InHome && source.is_stored)
+  if !is_nothing { mut self.items.push(Change.Move(register, source: source.location, target)) }
+}
+
+fn Changes.pass(
+  mut self, resident: residence.Residence, argument: registers.VirtualRegister, source: residence.Segment,
+  parameter: registers.VirtualRegister, target: residence.Location,
+)
+  uses Panic
+{
+  let is_shared = resident.share_home(argument, parameter)
+  let is_nothing = match source.location, target {
+    InRegister(first), InRegister(second) => first == second
+    _, InHome => is_shared && source.is_stored && !(source.location is Remade)
+    _, _ => false
+  }
+  if is_nothing && !(source.location is InHome) { return }
+  mut self.items.push(
+    Change.Pass(argument: Resting(register: argument, location: source.location), parameter: Resting(register: parameter, location: target)),
+  )
+}
+
+type Output(register: registers.VirtualRegister, physical: registers.PhysicalRegister)
+
+fn list_outputs(step: registers.Step, located: List[registers.PhysicalRegister]) -> List[Output]
+  uses Panic
+{
+  var outputs: List[Output] = []
+  for index, operand in step.registers.enumerate() {
+    if operand.output() is Some(register) { mut outputs.push(Output(register, physical: located[index])) }
+  }
+  for (operand, register: physical) in step.fixed {
+    if operand.output() is Some(register) { mut outputs.push(Output(register, physical)) }
+  }
+  outputs
+}
+
+type Boundary(outputs: List[Output], previous: UInt64, next: UInt64)
+
+fn Boundary.source_of(self, problem: registers.Problem, resident: residence.Residence, register: registers.VirtualRegister) -> residence.Segment
+  uses Panic
+{
+  let before = layout.Extent(first: self.previous, last: self.previous)
+  match self.outputs.find(fn(output) { output.register == register }) {
+    Some((physical, ..)) => residence.Segment(extent: before, location: residence.Location.InRegister(physical), is_stored: false)
+    None => match resident.locate(register, self.previous) {
+      Some(segment) => segment
+      None if problem.is_constant(register) => residence.Segment(extent: before, location: residence.Location.Remade, is_stored: true)
+      None => Panic.crash("value ${register.index} is moved where it is not live")
+    }
+  }
+}
+
+fn Changes.settle_outputs(mut self, resident: residence.Residence, boundary: Boundary)
+  uses Panic
+{
+  for (register, physical) in boundary.outputs {
+    if resident.locate(register, boundary.next) is Some(next) {
+      let first = if resident.locate(register, boundary.previous) is Some(segment) { segment } else { next }
+      let defined = residence.Segment(extent: first.extent, location: residence.Location.InRegister(physical), is_stored: false)
+      mut self.move(register, source: defined, target: first.location)
+    }
+    if resident.may_need_home(register) { mut self.items.push(Change.Store(register, source: physical)) }
+  }
+}
+
+fn Changes.prepare_operands(
+  mut self, problem: registers.Problem, resident: residence.Residence, step: registers.Step, located: List[registers.PhysicalRegister],
+  boundary: Boundary,
+)
+  uses Panic
+{
+  for index, operand in step.registers.enumerate() {
+    if operand is Tied(input, ..) {
+      mut self.move(input, source: boundary.source_of(problem, resident, input), target: residence.Location.InRegister(located[index]))
+    }
+  }
+  for (operand, register: physical) in step.fixed {
+    if operand.input() is Some(input) {
+      mut self.move(input, source: boundary.source_of(problem, resident, input), target: residence.Location.InRegister(physical))
+    }
+  }
+}
+
+fn homes_before(homes: view List[liveness.Home], before_step: UInt64) -> view List[liveness.Home] {
+  groups.select(
+    homes, is_before: fn(home) { home.before_step < before_step }, is_at_most: fn(home) { home.before_step <= before_step },
+  )
+}
+
+fn Changes.cross_boundary(
+  mut self, problem: registers.Problem, resident: residence.Residence, homes: List[liveness.Home], boundary: Boundary,
+)
+  uses Panic
+{
+  mut self.settle_outputs(resident, boundary)
+  for (register, target, ..) in resident.shifts.at(boundary.next) {
+    mut self.move(register, source: boundary.source_of(problem, resident, register), target)
+  }
+  for (register, ..) in homes {
+    if resident.locate(register, boundary.next) is Some(segment) && segment.location is InRegister(_) {
+      mut self.items.push(Change.Move(register, source: residence.Location.Remade, target: segment.location))
+    }
+  }
+}
+
+fn cell_of(operand: registers.Operand, cells: layout.StepCells) -> UInt64
+  cost allocations == 0
+{
+  if operand is Output(_) { cells.late } else { cells.early }
+}
+
+fn occupant_of(operand: registers.Operand) -> registers.VirtualRegister
+  cost allocations == 0
+{
+  match operand {
+    Input(register) | LateInput(register) | Output(register) | EarlyOutput(register) | Tied(output: register, ..) => register
+  }
+}
+
+fn locate_operands(resident: residence.Residence, step: registers.Step, cells: layout.StepCells) -> List[registers.PhysicalRegister]
+  uses Panic
+{
+  step.registers.map(fn(operand) {
+    let register = occupant_of(operand)
+    let Some(InRegister(physical)) = resident.locate(register, cell: cell_of(operand, cells)).map(fn(segment) { segment.location }) else {
+      Panic.crash("the operand ${register.index} has no register")
+    }
+    physical
+  })
+}
+
+type Connector(
+  problem: view registers.Problem,
+  arranged: view layout.Layout,
+  living: view liveness.Liveness,
+  resident: view residence.Residence,
+  occupants: view residence.Occupants,
+  blocked: view List[UInt64],
+)
+
+fn Connector.connect_edge(self, changes: mut Changes, source: UInt64, target: UInt64)
+  uses Panic
+{
+  let (last, entry) = (self.arranged.lasts[source], self.arranged.entries[target])
+  var moving: List[registers.VirtualRegister] = copy self.occupants.leaving(source)
+  mut moving.append_items(self.occupants.entering(target))
+  mut moving.sort_by_key_stable(fn(register) { self.resident.home_of[register.index] })
+  mut moving.deduplicate()
+  for register in moving {
+    if !self.living.enters(target, register) { continue }
+    let from = self.resident.locate(register, cell: last).expect("a value enters a block and does not leave its predecessor")
+    let to = self.resident.locate(register, cell: entry).expect("a value enters a block where it is not live")
+    mut changes.move(register, source: from, target: to.location)
+  }
+}
+
+fn Connector.pass_arguments(self, changes: mut Changes, source: UInt64, successor: registers.Successor)
+  uses Panic
+{
+  let (last, entry) = (self.arranged.lasts[source], self.arranged.entries[successor.block])
+  for argument, parameter in successor.arguments.zip(self.problem.blocks[successor.block].parameters) {
+    let from = self.resident.locate(argument, cell: last).expect("an argument is not live where it is passed")
+    if self.resident.locate(parameter, cell: entry) is Some(to) {
+      mut changes.pass(self.resident, argument, source: from, parameter, target: to.location)
+    }
+  }
+}
+
+fn Connector.idle_across(self, boundary: Boundary) -> UInt64
+  uses Panic
+  cost allocations == 0
+{
+  ~(self.blocked[boundary.previous] | self.blocked[boundary.next])
+}
+
+fn Connector.visit_block(self, changes: mut Changes, index: UInt64) -> List[List[registers.PhysicalRegister]]
+  uses Panic
+{
+  let block = self.problem.blocks[index]
+  let entry = self.arranged.entries[index]
+  let homes = self.living.homes.at(index)
+  if self.arranged.graph.predecessors.at(index).first() is Some(predecessor) && self.problem.blocks[predecessor].successors.length() > 1 {
+    self.connect_edge(mut changes, source: predecessor, target: index)
+  }
+  mut changes.close(index, before_step: 0, idle: ~self.blocked[entry])
+  for parameter in block.parameters {
+    if self.resident.may_need_home(parameter) && self.resident.locate(parameter, cell: entry) is Some(segment)
+      && segment.location is InRegister(source)
+    {
+      mut changes.items.push(Change.Store(register: parameter, source))
+    }
+  }
+  var operands: List[List[registers.PhysicalRegister]] = List.with_capacity(block.steps.length())
+  var boundary = Boundary(outputs: [], previous: entry, next: entry)
+  for position, step in block.steps.enumerate() {
+    let cells = layout.cells_after(boundary.previous)
+    let located = locate_operands(self.resident, step, cells)
+    boundary.next = cells.early
+    mut changes.cross_boundary(self.problem, self.resident, homes_before(homes, position), boundary)
+    mut changes.prepare_operands(self.problem, self.resident, step, located, boundary)
+    mut changes.close(index, before_step: position, idle: self.idle_across(boundary))
+    for (register, source, target) in self.resident.shifts.at(cells.late) { mut changes.move(register, source, target) }
+    mut changes.close(index, before_step: position, idle: ~self.blocked[cells.early])
+    boundary = Boundary(outputs: list_outputs(step, located), previous: cells.late, next: cells.late)
+    mut operands.push(own located)
+  }
+  if block.successors.length() == 1 {
+    let step_count = block.steps.length()
+    boundary.next = self.arranged.lasts[index]
+    mut changes.cross_boundary(self.problem, self.resident, homes_before(homes, step_count), boundary)
+    mut changes.close(index, before_step: step_count, idle: self.idle_across(boundary))
+    self.connect_edge(mut changes, source: index, target: block.successors[0].block)
+    self.pass_arguments(mut changes, source: index, successor: block.successors[0])
+    mut changes.close(index, before_step: step_count, idle: ~self.blocked[boundary.next])
+  }
+  operands
+}
+
+type StorePrice(region: profile.RegionId, expected: Float64, bound: Float64)
+
+fn StorePrice.of_departure(self, regions: profile.RegionTree, origin: profile.RegionId) -> Float64
+  uses Panic
+{
+  let count = regions.regions.length()
+  if self.region.index >= count || origin.index >= count {
+    Panic.crash("region ${self.region.index} or ${origin.index} is not one of ${count} regions")
+  }
+  let may_run_in_every_iteration = regions.regions[self.region.index] is Loop(_)
+    && regions.find_common(self.region, second: origin) != self.region
+  if may_run_in_every_iteration { self.bound } else { self.expected }
+}
+
+fn price_store(site: prices.Site) -> Float64 {
+  prices.Origin.Defined.price_crossing(site.crossing(), prices.Direction.Leaves)
+}
+
+fn price_stores(problem: registers.Problem, arranged: layout.Layout) -> List[StorePrice]
+  uses Panic
+{
+  var greatest: List[Float64] = List.filled(0.0, count: problem.regions.regions.length())
+  for block in problem.blocks {
+    greatest[block.heat.region.index] = ordering.max(greatest[block.heat.region.index], block.heat.frequency)
+  }
+  List.generate(problem.blocks.length(), fn(index) {
+    let region = problem.blocks[index].heat.region
+    let site = arranged.site_of(index)
+    let hottest = site with (frequency: greatest[region.index])
+    StorePrice(region, expected: price_store(site), bound: price_store(hottest))
+  })
+}
+
+fn list_origins(problem: registers.Problem) -> List[profile.RegionId]
+  uses Panic
+{
+  var origins = List.filled(profile.whole, count: problem.classes.length())
+  for block in problem.blocks {
+    for parameter in block.parameters { origins[parameter.index] = block.heat.region }
+    for step in block.steps {
+      for operand in step.registers {
+        if operand.output() is Some(register) { origins[register.index] = block.heat.region }
+      }
+      for (operand, ..) in step.fixed {
+        if operand.output() is Some(register) { origins[register.index] = block.heat.region }
+      }
+    }
+  }
+  origins
+}
+
+fn mark_read_places(problem: registers.Problem, arranged: layout.Layout, resident: residence.Residence, is_read: mut List[Bool])
+  uses Panic
+{
+  for index, block in problem.blocks.enumerate() {
+    for position, step in block.steps.enumerate() {
+      for register in step.places {
+        let early = arranged.entries[index] + 2 * position + 1
+        if resident.locate(register, cell: early) is Some(segment) && segment.location is InHome { is_read[register.index] = true }
+      }
+    }
+  }
+}
+
+fn choose_homes(problem: registers.Problem, arranged: layout.Layout, resident: residence.Residence, changes: Changes) -> List[Home]
+  uses Panic
+{
+  let count = problem.classes.length()
+  if !resident.has_home.any(fn(is_needed) { is_needed }) { return List.filled(Home.Never, count) }
+  let origins = list_origins(problem)
+  let store_prices = price_stores(problem, arranged)
+  var is_read: List[Bool] = List.filled(false, count)
+  var at_definition: List[Float64] = List.filled(0.0, count)
+  var at_departures: List[Float64] = List.filled(0.0, count)
+  mark_read_places(problem, arranged, resident, mut is_read)
+  var next: UInt64 = 0
+  for (point, end, ..) in changes.stages {
+    let price = store_prices[point.block]
+    for change in changes.items[next..end] {
+      match change {
+        Store(register, ..) => at_definition[register.index] += price.expected
+        Move(register, source: InHome, ..) => is_read[register.index] = true
+        Move(register, target: InHome, ..) =>
+          at_departures[register.index] += price.of_departure(problem.regions, origins[register.index])
+        Move(..) => {}
+        Pass(argument, parameter) => {
+          if argument.location is InHome { is_read[argument.register.index] = true }
+          if argument.location is InRegister(_) && parameter.location is InHome && resident.share_home(argument.register, parameter.register) {
+            at_departures[argument.register.index] += price.of_departure(problem.regions, origins[argument.register.index])
+          }
+        }
+      }
+    }
+    next = end
+  }
+  List.generate(count, fn(index) {
+    if !is_read[index] {
+      Home.Never
+    } else if at_definition[index] < at_departures[index] {
+      Home.AtDefinition
+    } else {
+      Home.AtDepartures
+    }
+  })
+}
+
+fn list_partners(resident: residence.Residence, changes: Changes) -> List[slots.Partners]
+  uses Panic
+{
+  changes.items.filter_map(fn(change) {
+    match change {
+      Pass(argument, parameter) if argument.location is InHome && parameter.location is InHome
+        && !resident.share_home(argument.register, parameter.register) =>
+        Some(slots.Partners(first: resident.home_of[argument.register.index], second: resident.home_of[parameter.register.index]))
+      _ => None
+    }
+  })
+}
+
+type Colored(slots: slots.Slots, home_of: view List[UInt64])
+
+fn Colored.locate(self, register: registers.VirtualRegister, location: residence.Location) -> registers.Location
+  uses Panic
+  cost allocations == 0
+{
+  match location {
+    InRegister(physical) => registers.Location.InRegister(physical)
+    InHome | Remade => {
+      let Some(slot) = self.slots.of[self.home_of[register.index]] else { Panic.crash("value ${register.index} is in memory without a slot") }
+      registers.Location.InSpillSlot(slot)
+    }
+  }
+}
+
+type Delivery =
+  | Nothing
+  | Copied(source: registers.Location, target: registers.Location)
+  | Made(register: registers.VirtualRegister, target: registers.Location)
+
+fn Colored.deliver(self, homes: List[Home], change: Change) -> Delivery
+  uses Panic
+{
+  match change {
+    Store(register, source) =>
+      if homes[register.index] is AtDefinition {
+        Delivery.Copied(source: registers.Location.InRegister(source), target: self.locate(register, residence.Location.InHome))
+      } else {
+        Delivery.Nothing
+      }
+    Move(register, source, target) => {
+      if target is InHome && !(homes[register.index] is AtDepartures) { return Delivery.Nothing }
+      if source is Remade { return Delivery.Made(register, target: self.locate(register, target)) }
+      Delivery.Copied(source: self.locate(register, source), target: self.locate(register, target))
+    }
+    Pass(argument, parameter) => {
+      if parameter.location is InHome && homes[parameter.register.index] is Never { return Delivery.Nothing }
+      let target = self.locate(parameter.register, parameter.location)
+      if argument.location is Remade { return Delivery.Made(register: argument.register, target) }
+      let is_there = parameter.location is InHome && self.home_of[argument.register.index] == self.home_of[parameter.register.index]
+        && (argument.location is InHome || homes[argument.register.index] is AtDefinition)
+      if is_there { Delivery.Nothing } else { Delivery.Copied(source: self.locate(argument.register, argument.location), target) }
+    }
+  }
+}
+
+fn class_of(problem: registers.Problem, change: Change) -> registers.RegisterClass
+  uses Panic
+  cost allocations == 0
+{
+  match change {
+    Store(register, ..) | Move(register, ..) => problem.classes[register.index]
+    Pass(argument, ..) => problem.classes[argument.register.index]
+  }
+}
+
+fn append_insertion(
+  insertions: mut List[registers.InsertedTransfers], point: registers.MovePoint, transfers: own List[registers.Transfer],
+)
+  uses Panic
+{
+  if transfers.is_empty() { return }
+  let length = insertions.length()
+  if length > 0 && insertions[length - 1].point == point {
+    mut insertions[length - 1].transfers.append(own transfers)
+  } else {
+    mut insertions.push(registers.InsertedTransfers(point, own transfers))
+  }
+}
+
+fn Changes.sequence(
+  self, problem: registers.Problem, homes: List[Home], colored: Colored, area: mut sequencing.SpillArea,
+) -> List[registers.InsertedTransfers]
+  uses Panic
+{
+  var sequencer = sequencing.Sequencer.new(area.slots.length())
+  var insertions: List[registers.InsertedTransfers] = []
+  var moves: List[sequencing.ParallelMove] = []
+  var rematerializations: List[sequencing.Rematerialization] = []
+  var next: UInt64 = 0
+  for (point, idle, end) in self.stages {
+    mut moves.clear()
+    mut rematerializations.clear()
+    var written: UInt64 = 0
+    for change in self.items[next..end] {
+      let class = class_of(problem, change)
+      match colored.deliver(homes, change) {
+        Nothing => {}
+        Copied(source, target) => {
+          written = written | registers.mask_of_location(target)
+          mut moves.push(sequencing.ParallelMove(source, target, class))
+        }
+        Made(register, target) => {
+          let target_mask = registers.mask_of_location(target)
+          if (written & target_mask) != 0 { continue }
+          written = written | target_mask
+          mut rematerializations.push(sequencing.Rematerialization(register, target, class))
+        }
+      }
+    }
+    next = end
+    var sequenced: List[registers.Transfer] = []
+    mut sequencer.append_moves(mut sequenced, mut area, problem, moves, idle: idle & ~written)
+    for rematerialization in rematerializations {
+      sequencing.append_rematerialization(mut sequenced, mut area, problem, idle: idle & ~written, rematerialization)
+    }
+    append_insertion(mut insertions, point, own sequenced)
+  }
+  insertions
+}
+
+internal type Resident(physical: registers.PhysicalRegister, register: registers.VirtualRegister)
+
+fn Connector.list_residents(self, block: UInt64) -> List[Resident]
+  uses Panic
+{
+  let entry = self.arranged.entries[block]
+  let predecessor = self.arranged.graph.predecessors.at(block).first()
+  let forking = if predecessor is Some(source) && self.problem.blocks[source].successors.length() > 1 { predecessor } else { None }
+  let (cell, occupying) = match forking {
+    Some(source) => (self.arranged.lasts[source], self.occupants.leaving(source))
+    None => (entry, self.occupants.entering(block))
+  }
+  var residents: List[Resident] = []
+  for register in occupying {
+    if self.living.enters(block, register) && self.resident.locate(register, cell) is Some(segment) && segment.location is InRegister(physical) {
+      mut residents.push(Resident(physical, register))
+    }
+  }
+  for parameter in self.problem.blocks[block].parameters {
+    if self.resident.locate(parameter, cell: entry) is Some(segment) && segment.location is InRegister(physical) {
+      mut residents.push(Resident(physical, register: parameter))
+    }
+  }
+  residents
+}
+
+fn locate_places(
+  problem: registers.Problem, arranged: layout.Layout, resident: residence.Residence, colored: Colored,
+  located: own List[List[List[registers.PhysicalRegister]]],
+) -> List[List[registers.StepLocations]]
+  uses Panic
+{
+  var operands: List[List[registers.StepLocations]] = List.with_capacity(located.length())
+  for block in own located {
+    let index = operands.length()
+    var steps: List[registers.StepLocations] = List.with_capacity(block.length())
+    for held in own block {
+      let position = steps.length()
+      let early = arranged.entries[index] + 2 * position + 1
+      var places: List[registers.Location] = []
+      for register in problem.blocks[index].steps[position].places {
+        let segment = resident.locate(register, cell: early).expect("a place is read where it is not live")
+        mut places.push(colored.locate(register, segment.location))
+      }
+      mut steps.push(registers.StepLocations(registers: own held, own places))
+    }
+    mut operands.push(own steps)
+  }
+  operands
+}
+
+internal type Connection(
+  operands: List[List[registers.StepLocations]],
+  transfers: List[registers.InsertedTransfers],
+  spill_slots: List[registers.RegisterClass],
+  residents: List[List[Resident]],
+  homes: List[Option[UInt64]],
+)
+
+internal fn connect(
+  problem: registers.Problem, arranged: layout.Layout, living: liveness.Liveness, bundles: coalescing.Bundles,
+  resident: residence.Residence, blocked: List[UInt64], unsaved: UInt64,
+) -> Connection
+  uses Panic
+{
+  let occupants = resident.list_occupants(arranged)
+  let connector = Connector(problem, arranged, living, resident, occupants, blocked)
+  var changes = Changes(items: [], stages: [])
+  var located: List[List[List[registers.PhysicalRegister]]] = List.with_capacity(problem.blocks.length())
+  for index in 0..problem.blocks.length() { mut located.push(connector.visit_block(mut changes, index)) }
+  let homes = choose_homes(problem, arranged, resident, changes)
+  var is_spilled: List[Bool] = List.filled(false, count: bundles.classes.length())
+  for index, home in homes.enumerate() { if !(home is Never) { is_spilled[resident.home_of[index]] = true } }
+  let colored = Colored(
+    slots: slots.color(bundles.spans, bundles.classes, is_spilled, list_partners(resident, changes), arranged.cell_count),
+    home_of: resident.home_of,
+  )
+  var area = sequencing.SpillArea.new(slots: copy colored.slots.classes, unsaved)
+  let transfers = changes.sequence(problem, homes, colored, mut area)
+  let operands = locate_places(problem, arranged, resident, colored, own located)
+  Connection(
+    own operands, own transfers, spill_slots: own area.slots,
+    residents: List.generate(problem.blocks.length(), fn(block) { connector.list_residents(block) }),
+    homes: List.generate(problem.classes.length(), fn(index) {
+      let home: Option[UInt64] = if problem.constants[index] is Some(_) { None } else { copy colored.slots.of[resident.home_of[index]] }
+      home
+    }),
+  )
+}
