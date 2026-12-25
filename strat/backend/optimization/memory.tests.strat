@@ -3,6 +3,7 @@ use backend.interpreter
 use backend.meaning
 use backend.optimization
 use backend.optimization.addresses
+use backend.optimization.contents_origins
 use backend.optimization.parameter_placement
 use backend.optimization.promotion
 use backend.optimization.sinking
@@ -49,7 +50,7 @@ internal fn push_items(function: checker.Function, items: List[UInt64]) -> List[
 }
 
 test "the passes preserve pushing onto a list" uses Panic, RunForever {
-  let function = accept(examples.lower_list_push())
+  let function = accept(examples.lower_list_push(examples.AllocatorUse.Steps))
   let items: List[UInt64] = [10, 20, 30, 40, 50]
   let expected = push_items(function, items)
   assert push_items(accept_rewriting(unused_steps.remove_unused_steps(copy function)), items) == expected
@@ -373,6 +374,117 @@ fn build_overwritten_load(other: OtherAddress) -> checker.Function
   let sum = add(mut builder, before, after)
   mut builder.finish_block(entry, ssa.Terminator.Return(values: [sum], contents: [stored]))
   finish(own builder)
+}
+
+type ReadAfterExchange = OfFirst | OfSecond | BesideBoth
+
+fn build_exchange(read: ReadAfterExchange) -> checker.Function
+  uses Panic
+{
+  var builder = start_aliasing([pointer, word, word], results: [word])
+  let region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let item = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let other = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let second = field(mut builder, base, offset: 16)
+  let (first_field, second_field) = (field(mut builder, base, offset: 8), field(mut builder, base, offset: 24))
+  let beside = field(mut builder, base, offset: 32)
+  let first_stored = store(mut builder, entry, region, address: first_field, value: item, contents: initial)
+  let both_stored = store(mut builder, entry, region, address: second_field, value: other, contents: first_stored)
+  let stored = store(mut builder, entry, region, address: beside, value: item, contents: both_stored)
+  let exchanged = mut builder.output(ssa.ValueType.Contents(region))
+  mut builder.add_step(entry, ssa.Step.Exchange(
+    first: base, second, bytes: ssa.ExchangedBytes(16), contents: ssa.Write(input: stored, output: exchanged),
+  ))
+  let loaded = load(mut builder, entry, address: match read {
+    OfFirst => first_field
+    OfSecond => second_field
+    BesideBoth => beside
+  }, contents: exchanged)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [loaded], contents: [exchanged]))
+  finish(own builder)
+}
+
+fn run_exchange(function: checker.Function) -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  let block = mut memory.allocate(40)
+  run_in(function, mut memory, [block, 5, 6])
+}
+
+test "a load after an exchange takes the value that the other place held" uses Panic, RunForever {
+  let expected: List[(ReadAfterExchange, UInt64)] = [
+    (ReadAfterExchange.OfFirst, 6), (ReadAfterExchange.OfSecond, 5), (ReadAfterExchange.BesideBoth, 5),
+  ]
+  for (read, value) in expected {
+    let optimized = forward_loads(build_exchange(read))
+    assert count_loads(optimized) == 0 && run_exchange(optimized) == Ok([value])
+  }
+}
+
+fn exchange_twice(second_offset: Int64, loaded: scalar.Scalar, loaded_offset: Int64) -> checker.Function
+  uses Panic
+{
+  var builder = start_aliasing([pointer, word], results: [loaded])
+  let region = add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(pointer))
+  let item = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let second = field(mut builder, base, offset: second_offset)
+  var contents = store(mut builder, entry, region, address: field(mut builder, base, offset: 8), value: item, contents: initial)
+  for _ in 0..2
+    invariant entry.index < builder.block_count()
+  {
+    let exchanged = mut builder.output(ssa.ValueType.Contents(region))
+    mut builder.add_step(entry, ssa.Step.Exchange(
+      first: base, second, bytes: ssa.ExchangedBytes(16), contents: ssa.Write(input: contents, output: exchanged),
+    ))
+    contents = exchanged
+  }
+  let output = mut builder.output(ssa.ValueType.Scalar(loaded))
+  mut builder.add_step(entry, ssa.Step.Load(output, address: field(mut builder, base, offset: loaded_offset), contents))
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [output], contents: [contents]))
+  finish(own builder)
+}
+
+fn run_exchange_twice(function: checker.Function) -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  var memory = interpreter.Memory.empty()
+  let block = mut memory.allocate(32)
+  run_in(function, mut memory, [block, 0x0000_0007_0000_0009])
+}
+
+test "a load after two exchanges takes the value that its own place held" uses Panic, RunForever {
+  let optimized = forward_loads(exchange_twice(second_offset: 16, loaded: word, loaded_offset: 8))
+  assert count_loads(optimized) == 0 && run_exchange_twice(optimized) == Ok([0x0000_0007_0000_0009])
+}
+
+test "a load after an element was exchanged with itself takes the value that it held" uses Panic, RunForever {
+  let optimized = forward_loads(exchange_twice(second_offset: 0, loaded: word, loaded_offset: 8))
+  assert count_loads(optimized) == 0 && run_exchange_twice(optimized) == Ok([0x0000_0007_0000_0009])
+}
+
+test "a load of a part of a field follows its exchanges" uses Panic, RunForever {
+  let half = scalar.Scalar.Integer(scalar.Width.Bits32)
+  let optimized = forward_loads(exchange_twice(second_offset: 16, loaded: half, loaded_offset: 12))
+  assert count_loads(optimized) == 0 && run_exchange_twice(optimized) == Ok([7])
+}
+
+test "an exchange keeps the memory that it changes" uses Panic {
+  let draft = exchange_twice(second_offset: 16, loaded: word, loaded_offset: 8).draft()
+  let origins = contents_origins.find_contents_origins(draft)
+  let Load(contents, ..) = draft.blocks[0].steps[3] else { Panic.crash("the last step loads") }
+  assert draft.blocks[0].parameters.contains(origins.of(contents))
+}
+
+test "stores before an exchange are kept, since it reads both places" uses Panic, RunForever {
+  let cleaned = accept_rewriting(unused_steps.remove_unused_steps(build_exchange(ReadAfterExchange.OfFirst)))
+  assert count_stores(cleaned) == 3 && run_exchange(cleaned) == Ok([6])
 }
 
 fn run_overwritten_load(function: checker.Function) -> Result[List[UInt64], interpreter.Fault]
