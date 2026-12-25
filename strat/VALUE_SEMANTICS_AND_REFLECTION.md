@@ -56,7 +56,7 @@ Equality, ordering, and hashing follow from the runtime fields of a type,
 opaque or not. No type declares an algorithm of its own. A type whose fields
 do not represent its value uniquely has a named method for the comparison of
 values, such as `Decimal.is_same_number`. `Map` and `Set` do not implement
-`Equal`, `Ordered`, or `Hash`, and provide `Map.has_equal_entries` and
+`Comparable`, and provide `Map.has_equal_entries` and
 `Set.has_same_elements` instead. The guide lists these types.
 
 A storage of bytes is compared in one call and hashed in words of eight
