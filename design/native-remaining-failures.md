@@ -1,7 +1,8 @@
 # Why Z3 proves what the native solver does not
 
 Status: resolved. The first three causes are fixed. The product of two ranges is
-proven since, but not in every order of its facts.
+proven in the compiler of `e1391e367`. The query that this analysis saved from an
+earlier compiler is still proven in no order of its facts.
 
 CI with the native solver alone fails 2 proofs of the compiler and 5 integration
 tests that Z3 proves. The 7 failures have 4 causes.
