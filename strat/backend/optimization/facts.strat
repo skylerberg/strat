@@ -1,9 +1,12 @@
 use backend.meaning
+use backend.optimization.linear
 use backend.optimization.scoped_map
 use backend.optimization.values as table
 use backend.rules
 use backend.rules.bounds
+use backend.rules.intervals
 use backend.rules.orders
+use backend.rules.quotients
 use backend.scalar
 use backend.ssa
 use standard.numbers.integers
@@ -130,7 +133,7 @@ internal fn Facts.bounds_of(self, values: table.Values, value: ssa.ValueId, dept
     && self.is_refined(values, value, depth)
     && values.table.values().get(value.index) is Some(Computed(operation))
     && operation is Binary(..) | Select(..) | Convert(..)
-    && table.evaluate_bounds(operation, fn(operand) { self.bounds_of(values, operand, depth - 1) }) is Some(evaluated)
+    && table.evaluate_bounds(values.table.values(), operation, fn(operand) { self.bounds_of(values, operand, depth - 1) }) is Some(evaluated)
   {
     known = known.intersect(width, evaluated).unwrap_or(known)
   }
@@ -163,16 +166,21 @@ fn Facts.learn_operand_bounds(mut self, values: table.Values, value: ssa.ValueId
       if values.table.constant_of(right) is Some(amount) && bounds.before_right_shift(width, amount, narrowed) is Some(shifted) {
         mut self.learn_operand_bounds(values, left, shifted, depth - 1)
       }
-    Some(Binary(operator: OnIntegers(operator: Subtract, ..), left, right)) =>
-      if values.table.constant_of(right) is Some(amount) && bounds.before_subtraction(width, amount, narrowed) is Some(original) {
-        mut self.learn_operand_bounds(values, left, original, depth - 1)
+    Some(Binary(operator: OnIntegers(operator: Add | Subtract, ..), ..)) => {
+      let (term, constant) = linear.split(values.table.values(), width, value)
+      if term is Some((value: base, factor))
+        && factor == 1
+        && intervals.before_addition(width, addend: constant, sum: narrowed) is Some(original)
+      {
+        mut self.learn_operand_bounds(values, base, original, depth - 1)
       }
-    Some(Binary(operator: OnIntegers(operator: Add, ..), left, right)) =>
-      if values.table.constant_of(right) is Some(amount) && bounds.before_addition(width, amount, narrowed) is Some(original) {
-        mut self.learn_operand_bounds(values, left, original, depth - 1)
-      }
+    }
     Some(Convert(conversion: ZeroExtend(source, ..), value: extended)) =>
-      if bounds.before_extension(source, narrowed) is Some(original) {
+      if bounds.before_extension(unsigned, source, narrowed) is Some(original) {
+        mut self.learn_operand_bounds(values, extended, original, depth - 1)
+      }
+    Some(Convert(conversion: SignExtend(source, ..), value: extended)) =>
+      if bounds.before_extension(signed, source, narrowed) is Some(original) {
         mut self.learn_operand_bounds(values, extended, original, depth - 1)
       }
     _ => {}
@@ -318,6 +326,27 @@ internal fn Facts.assume_test(mut self, values: table.Values, test: IntegerTest)
   mut self.learn_order(values, left, right, describe_possible(comparison))
 }
 
+internal fn Facts.learn_trap(
+  mut self, values: mut table.Values, output: ssa.ValueId, operation: ssa.TrappingOperation,
+) {
+  let Divide(width, divisor, ..) | Remainder(width, divisor, ..) = operation else { return }
+  mut self.exclude(values, divisor, 0)
+  let evaluated = table.evaluate_bounds(
+    values.table.values(), operation.expression(), fn(operand) { self.bounds_of(values, operand, query_depth) },
+  )
+  if evaluated is Some(produced) { mut values.narrow(output, produced) }
+}
+
+fn Facts.assume_no_overflow(
+  mut self, values: table.Values, operator: meaning.CheckedOperator, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
+) {
+  let Some(first) = self.bounds_of(values, left, query_depth) else { return }
+  let Some(second) = self.bounds_of(values, right, query_depth) else { return }
+  let narrowed = bounds.assume_no_overflow(operator, width, left: first, right: second)
+  mut self.learn_bounds(values, left, narrowed.left)
+  mut self.learn_bounds(values, right, narrowed.right)
+}
+
 fn Facts.exclude(mut self, values: table.Values, value: ssa.ValueId, bits: UInt64) {
   mut self.cases.insert(Case(value, bits), Reachability.Excluded)
   if values.table.width_of(value) is Some(width)
@@ -455,6 +484,8 @@ internal fn Facts.assume(mut self, values: table.Values, condition: ssa.ValueId,
         mut self.assume(values, left, holds: (comparison is NotEqual) == holds, depth - 1)
       }
     }
+    Some(Compare(comparison: SignedOverflow(operator, width), left, right)) =>
+      if !holds { mut self.assume_no_overflow(values, operator, width, left, right) }
     Some(Compare(comparison: OfPointers(is_equal), left, right)) =>
       mut self.learn_order(values, left, right, describe_possible(
         if is_equal == holds { meaning.IntegerComparison.Equal } else { meaning.IntegerComparison.NotEqual },
@@ -573,6 +604,61 @@ internal fn Facts.decide_test(self, values: table.Values, test: IntegerTest) -> 
       None
     }
     Equal | NotEqual | Less(Signed) | LessOrEqual(Signed) => None
+  }
+}
+
+internal fn Facts.drop_sign(self, values: table.Values, operation: ssa.TrappingOperation) -> ssa.TrappingOperation {
+  let Divide(width, dividend, divisor, ..) | Remainder(width, dividend, divisor, ..) = operation else { return operation }
+  let Some(first) = self.bounds_of(values, dividend, query_depth) else { return operation }
+  let Some(second) = self.bounds_of(values, divisor, query_depth) else { return operation }
+  if !quotients.ignores_sign(width, dividend: first, divisor: second) { return operation }
+  match operation {
+    Remainder(..) => ssa.TrappingOperation.Remainder(signedness: unsigned, width, dividend, divisor)
+    _ => ssa.TrappingOperation.Divide(signedness: unsigned, width, dividend, divisor)
+  }
+}
+
+fn Facts.is_ordered(
+  self, values: table.Values, comparison: meaning.IntegerComparison, width: scalar.Width, left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> Bool {
+  self.decide_test(values, IntegerTest(comparison, width, left, right)) == Some(true)
+}
+
+fn Facts.is_sum_below_twice(
+  self, values: table.Values, width: scalar.Width, sum: ssa.ValueId, limit: ssa.ValueId,
+) -> Bool {
+  let Some(Binary(operator: OnIntegers(operator: Add, width: summed), left, right)) = values.table.operation_of(sum)
+    else { return false }
+  let at_most = meaning.IntegerComparison.LessOrEqual(unsigned)
+  let below = meaning.IntegerComparison.Less(unsigned)
+  summed == width
+    && self.is_ordered(values, at_most, width, left, right: sum)
+    && ((self.is_ordered(values, below, width, left, right: limit)
+      && self.is_ordered(values, at_most, width, left: right, right: limit))
+      || (self.is_ordered(values, at_most, width, left, right: limit)
+        && self.is_ordered(values, below, width, left: right, right: limit)))
+}
+
+internal fn Facts.find_dividend_limit(
+  self, values: table.Values, width: scalar.Width, dividend: ssa.ValueId, divisor: ssa.ValueId,
+) -> Option[quotients.DividendLimit] {
+  if self.bounds_of(values, dividend, query_depth) is Some(first)
+    && self.bounds_of(values, divisor, query_depth) is Some(second)
+    && quotients.find_dividend_limit(width, dividend: first, divisor: second) is Some(limit)
+  {
+    return Some(limit)
+  }
+  if self.is_ordered(values, meaning.IntegerComparison.Less(unsigned), width, left: dividend, right: divisor) {
+    return Some(quotients.DividendLimit.Divisor)
+  }
+  let is_at_most_divisor = self.is_ordered(
+    values, meaning.IntegerComparison.LessOrEqual(unsigned), width, left: dividend, right: divisor,
+  )
+  if is_at_most_divisor || self.is_sum_below_twice(values, width, sum: dividend, limit: divisor) {
+    Some(quotients.DividendLimit.TwiceDivisor)
+  } else {
+    None
   }
 }
 

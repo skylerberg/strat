@@ -1,9 +1,11 @@
 use backend.meaning
 use backend.optimization.linear
 use backend.rules.bounds
+use backend.rules.intervals
 use backend.scalar
 use backend.ssa
 use backend.ssa.value_table
+use standard.numbers.integers
 
 internal type Values(table: value_table.ValueTable, known: List[Option[bounds.Bounds]])
 
@@ -14,8 +16,122 @@ fn width_of_type(type: ssa.ValueType) -> Option[scalar.Width] {
   }
 }
 
+internal type IntervalTest(tested: ssa.ValueId, width: scalar.Width, interval: intervals.Interval)
+  invariant interval.fits(width)
+
+internal fn IntervalTest.negate(self) -> Option[IntervalTest]
+  ensures result is Some(negated) ==> negated.width == self.width
+{
+  Some(IntervalTest(tested: self.tested, width: self.width, interval: self.interval.complement(self.width)?))
+}
+
+internal fn IntervalTest.intersect(self, other: IntervalTest) -> Option[IntervalTest]
+  requires self.width == other.width
+{
+  let Within(interval) = self.interval.combine(self.width, other.interval, is_union: false)? else { return None }
+  Some(IntervalTest(tested: self.tested, width: self.width, interval))
+}
+
+fn IntervalTest.on_base(self, values: List[ssa.Value]) -> IntervalTest {
+  let (term, constant) = linear.split(values, self.width, self.tested)
+  match term {
+    Some((value: base, factor)) if factor == 1 =>
+      IntervalTest(tested: base, width: self.width, interval: self.interval.before_addition(self.width, addend: constant))
+    _ => self
+  }
+}
+
+internal fn test_between(tested: ssa.ValueId, width: scalar.Width, first: UInt64, last: UInt64) -> IntervalTest {
+  IntervalTest(
+    tested, width, interval: intervals.between(width, meaning.truncate(width, first), meaning.truncate(width, last)),
+  )
+}
+
+fn find_representation(values: List[ssa.Value], extended: ssa.ValueId, original: ssa.ValueId) -> Option[scalar.Width] {
+  let Some(Computed(Convert(conversion: SignExtend(source, target), value: truncated))) = values.get(extended.index)
+    else { return None }
+  let Some(Computed(Convert(conversion: TruncateInteger(source: from, ..), value))) = values.get(truncated.index)
+    else { return None }
+  if value == original && from == target { Some(source) } else { None }
+}
+
+internal fn find_interval_test(
+  values: List[ssa.Value], comparison: meaning.IntegerComparison, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
+) -> Option[IntervalTest] {
+  if ssa.constant_of(values, right) is Some(constant) && constant <= meaning.maximum_of(width) {
+    let interval = intervals.find_accepted(comparison, width, constant, is_left: false)?
+    return Some(IntervalTest(tested: left, width, interval).on_base(values))
+  }
+  if ssa.constant_of(values, left) is Some(constant) && constant <= meaning.maximum_of(width) {
+    let interval = intervals.find_accepted(comparison, width, constant, is_left: true)?
+    return Some(IntervalTest(tested: right, width, interval).on_base(values))
+  }
+  if !(comparison is Equal | NotEqual) { return None }
+  let (source, tested) = match find_representation(values, extended: left, original: right) {
+    Some(source) => (source, right)
+    None => (find_representation(values, extended: right, original: left)?, left)
+  }
+  if source.bytes() >= width.bytes() { return None }
+  let represented = IntervalTest(tested, width, interval: intervals.represented_by(source, target: width)).on_base(values)
+  if comparison is Equal { Some(represented) } else { represented.negate() }
+}
+
+let max_selection_depth: UInt64 = 2
+
+fn list_passed_tests(
+  values: List[ssa.Value], tests: List[IntervalTest], condition: ssa.ValueId, holds: Bool,
+) -> List[IntervalTest] {
+  var passed = copy tests
+  if values.get(condition.index) is Some(Computed(Compare(comparison: OfIntegers(comparison, width), left, right)))
+    && find_interval_test(values, comparison, width, left, right) is Some(test)
+    && (if holds { Some(test) } else { test.negate() }) is Some(satisfied)
+  {
+    mut passed.push(satisfied)
+  }
+  own passed
+}
+
+fn bound_where(
+  values: List[ssa.Value], tests: List[IntervalTest], value: ssa.ValueId, width: scalar.Width,
+  bounds_of: fn(ssa.ValueId) -> Option[bounds.Bounds], depth: UInt64,
+) -> Option[bounds.Bounds]
+  decreases depth
+{
+  var known = bounds_of(value)?
+  let (term, constant) = linear.split(values, width, value)
+  if term is Some((value: base, factor)) && factor == 1 {
+    let opposite = meaning.truncate(width, integers.wrapping_subtract(0, constant))
+    for test in tests {
+      if test.tested != base || test.width != width { continue }
+      let reached = test.interval.before_addition(width, addend: opposite).hull(width)
+      known = known.intersect(width, reached).unwrap_or(known)
+    }
+  }
+  if depth > 0 && values.get(value.index) is Some(Computed(Select(condition, yes, no, ..))) {
+    let chosen = bound_where(
+      values, list_passed_tests(values, tests, condition, holds: true), yes, width, bounds_of, depth - 1,
+    )?
+    let other = bound_where(
+      values, list_passed_tests(values, tests, condition, holds: false), no, width, bounds_of, depth - 1,
+    )?
+    known = known.intersect(width, chosen.join(other)).unwrap_or(known)
+  }
+  Some(known)
+}
+
+fn bound_selection(
+  values: List[ssa.Value], width: scalar.Width, condition: ssa.ValueId, yes: ssa.ValueId, no: ssa.ValueId,
+  bounds_of: fn(ssa.ValueId) -> Option[bounds.Bounds],
+) -> Option[bounds.Bounds] {
+  let when_true = list_passed_tests(values, tests: [], condition, holds: true)
+  let when_false = list_passed_tests(values, tests: [], condition, holds: false)
+  let chosen = bound_where(values, when_true, yes, width, bounds_of, depth: max_selection_depth)?
+  let other = bound_where(values, when_false, no, width, bounds_of, depth: max_selection_depth)?
+  Some(chosen.join(other))
+}
+
 internal fn evaluate_bounds(
-  operation: ssa.Operation, bounds_of: fn(ssa.ValueId) -> Option[bounds.Bounds],
+  values: List[ssa.Value], operation: ssa.Operation, bounds_of: fn(ssa.ValueId) -> Option[bounds.Bounds],
 ) -> Option[bounds.Bounds] {
   match operation {
     Constant(type: Integer(width), bits) => Some(bounds.exactly(width, bits))
@@ -27,7 +143,7 @@ internal fn evaluate_bounds(
       let Convert(conversion, ..) = operation else { return None }
       bounds_of(value)?.convert(conversion)
     }
-    Select(type: Integer(_), yes, no, ..) => Some(bounds_of(yes)?.join(bounds_of(no)?))
+    Select(type: Integer(width), condition, yes, no) => bound_selection(values, width, condition, yes, no, bounds_of)
     _ => match operation.result() {
       Integer(width) => Some(bounds.unbounded(width))
       _ => None
@@ -42,6 +158,9 @@ internal fn decide_by_bounds(
   if bounds.decide(comparison, width, left: bounds_of(left)?, right: bounds_of(right)?) is Some(outcome) {
     return Some(outcome)
   }
+  if find_interval_test(values, comparison, width, left, right) is Some(test) {
+    return test.interval.decide(test.width, bounds_of(test.tested)?)
+  }
   let first = linear.split(values, width, left)
   let (value: base, factor) = first.term?
   let second = linear.split(values, width, right)
@@ -52,7 +171,7 @@ internal fn decide_by_bounds(
 fn Values.describe_added(mut self) {
   for index in self.known.length()..self.table.values().length() {
     let described = match self.table.values()[index] {
-      Computed(operation) => evaluate_bounds(operation, fn(operand) { self.bounds_of(operand) })
+      Computed(operation) => evaluate_bounds(self.table.values(), operation, fn(operand) { self.bounds_of(operand) })
       Parameter(type) | Output(type) => width_of_type(type).map(fn(width) { bounds.unbounded(width) })
     }
     mut self.known.push(described)
