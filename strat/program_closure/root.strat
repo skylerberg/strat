@@ -2,7 +2,6 @@ use backend.callables.callee as backend_callee
 use backend.callables.table as callable_table
 use backend.data
 use backend.emission
-use backend.emission.function_bodies
 use backend.lowering.adapters
 use backend.lowering.bodies
 use backend.lowering.entries
@@ -12,11 +11,14 @@ use backend.lowering.lowered
 use backend.lowering.statics
 use backend.lowering.structural_routines
 use backend.object
+use backend.ssa
 use backend.symbol
 use backend.type_layouts
+use compilation
 use core
 use core.constant_value
 use core.identity
+use evaluator
 use mir.callee
 use mir.signature as callable
 use program_closure.checked_graphs
@@ -27,21 +29,26 @@ use schedule
 use specialization
 use specialization.entries as entry_points
 use standard_library.well_known
+use support.language
 use support.platform
 use support.source
 
 public type Failure =
   | Unevaluated(constant: identity.DefinitionId, reason: String)
   | Unrecorded(definition: identity.DefinitionId)
-  | Refused(function: String, error: emission.EmissionError)
+  | Refused(function: String, error: emission.Defect)
 
-public type Origin =
+public type Provenance =
   | Written(definition: identity.DefinitionId, nodes: List[source.NodeId])
   | Wrapper(definition: identity.DefinitionId)
   | Structural(definition: identity.DefinitionId)
   | Runtime(owner: identity.DefinitionId)
 
-public fn Origin.definition(self) -> identity.DefinitionId {
+public type Origin(name: String, provenance: Provenance)
+
+public type LoweredFunction(symbol: symbol.Symbol, origin: Origin, function: ssa.Function)
+
+public fn Provenance.definition(self) -> identity.DefinitionId {
   match self {
     Written(definition, ..) | Wrapper(definition) | Structural(definition) | Runtime(owner: definition) => definition
   }
@@ -61,10 +68,22 @@ type Item =
   | Structural(routine: backend_callee.Routine)
   | Runtime(routine: runtime_routines.RuntimeRoutine)
 
-public type ConstantOutcome =
+type ConstantOutcome =
   | Value(value: view constant_value.ConstantValue, echoes: List[instance_facts.UnfinishedSite])
   | Todo(definition: identity.DefinitionId, node: source.NodeId)
   | Failed(reason: String)
+
+fn describe_outcome(inputs: compilation.RunInputs, constant: identity.DefinitionId) -> Option[ConstantOutcome]
+  views inputs
+{
+  match inputs.evaluations.find_constant(constant)? {
+    Evaluated(value, echoes) => Some(ConstantOutcome.Value(value, echoes: echoes.map(fn(site) {
+      instance_facts.UnfinishedSite(unfinished: language.Unfinished.Echo, definition: site.definition, node: Some(site.node))
+    })))
+    Unfinished(TodoReached(site: Some(site), ..)) => Some(ConstantOutcome.Todo(definition: site.definition, node: site.node))
+    Unfinished(stop) | Stopped(stop) => Some(ConstantOutcome.Failed(evaluator.describe_stop(inputs.definitions, stop)))
+  }
+}
 
 type Contribution(
   origins: List[(symbol.Symbol, Origin)],
@@ -80,7 +99,7 @@ fn Contribution.empty() -> Contribution {
   Contribution(origins: [], fragments: [], requests: [], tables: [], operations: [], facts: None, failures: [])
 }
 
-type Draft(functions: List[(Origin, function_bodies.Function)], contribution: Contribution)
+type Draft(functions: List[LoweredFunction], contribution: Contribution)
 
 fn Draft.empty() -> Draft { Draft(functions: [], contribution: Contribution.empty()) }
 
@@ -100,26 +119,26 @@ fn Draft.request_instances(mut self, definitions: core.Program, requested: List[
   for instance in own instances { mut self.contribution.requests.push(Item.Instance(own instance)) }
 }
 
-fn Draft.add_function(mut self, origin: own Origin, function: own function_bodies.Function) {
-  mut self.functions.push((own origin, own function))
-}
-
 fn Draft.add_static(mut self, rendered: own statics.RenderedStatic) {
   let (fragments, generated: requested) = own rendered
   mut self.contribution.fragments.append(own fragments)
   mut self.request_generated(own requested)
 }
 
-fn Draft.add_lowered(mut self, origin: own Origin, shown: own String, lowered: own lowered.Lowered) {
-  let (body, texts, generated: requested, routines, operations, ..) = own lowered
+fn Draft.add_function(mut self, symbol: symbol.Symbol, origin: own Origin, function: own Result[ssa.Function, emission.Defect]) {
+  match own function {
+    Ok(accepted) => mut self.functions.push(LoweredFunction(symbol, own origin, function: own accepted))
+    Err(error) => mut self.contribution.failures.push(Failure.Refused(function: own origin.name, own error))
+  }
+}
+
+fn Draft.add_lowered(mut self, provenance: own Provenance, name: own String, lowered: own lowered.Lowered) {
+  let (symbol, function, texts, generated: requested, routines, operations, ..) = own lowered
   mut self.contribution.operations.append(own operations)
   mut self.request_generated(own requested)
   mut self.request_routines(own routines)
   for text in texts.contents() { mut self.contribution.fragments.push(data.render_text(text)) }
-  match own body {
-    Ok(accepted) => mut self.add_function(own origin, function_bodies.Function(name: own shown, body: own accepted))
-    Err(error) => mut self.contribution.failures.push(Failure.Refused(function: own shown, own error))
-  }
+  mut self.add_function(symbol, Origin(own name, own provenance), own function)
 }
 
 fn name_operation(operation: backend_callee.Operation) -> String {
@@ -177,16 +196,14 @@ fn Draft.lower_structural(
   uses Panic, RunForever
 {
   let lowered = structural_routines.lower_structural(mut layouts, definitions, routine)
-  let (body, routines) = own lowered
+  let (symbol, function, routines) = own lowered
   mut self.request_routines(own routines)
   let definition: identity.DefinitionId = match routine.find_definition() {
     Some(named) => named
     None => entries.initialize_seed
   }
-  mut self.add_function(
-    Origin.Structural(definition),
-    function_bodies.Function(name: name_operation(routine.operation), own body),
-  )
+  let origin = Origin(name: name_operation(routine.operation), provenance: Provenance.Structural(definition))
+  mut self.add_function(symbol, own origin, own function)
 }
 
 fn Draft.lower_generated(
@@ -215,7 +232,7 @@ fn Draft.lower_generated(
     UnfinishedConstant(constant) => {
       let Some(Todo(definition, node)) = evaluate(constant) else { Panic.crash("a finished constant reaches a todo") }
       let lowered = entries.lower_unfinished_constant(type_layouts.TypeLayouts(definitions, known: layouts), name)
-      mut self.add_lowered(Origin.Written(definition, nodes: [node]), own shown, own lowered)
+      mut self.add_lowered(Provenance.Written(definition, nodes: [node]), own shown, own lowered)
       return Ok(Unit)
     }
     Array(value, type) => {
@@ -268,7 +285,7 @@ fn Draft.lower_generated(
       mut layouts, mut callees, definitions, dispatch, name, operation,
     )
   }
-  mut self.add_lowered(Origin.Wrapper(definition: find_wrapped(item)), own shown, own lowered)
+  mut self.add_lowered(Provenance.Wrapper(definition: find_wrapped(item)), own shown, own lowered)
   Ok(Unit)
 }
 
@@ -283,7 +300,7 @@ fn Draft.add_entries(
   var layouts = type_layouts.KnownLayouts.none()
   var callees = callable_table.CallableTable.empty()
   let lowered = entries.lower_main(mut layouts, mut callees, definitions, main)
-  mut self.add_lowered(Origin.Wrapper(definition: main), "runtime.run_program", own lowered)
+  mut self.add_lowered(Provenance.Wrapper(definition: main), "runtime.run_program", own lowered)
   if started is Tests(tests, time_limit) {
     let rows = tests.map(fn(test) {
       statics.TestRow(test, name: definitions.show(test), providers: callable.test_providers(definitions, test))
@@ -293,14 +310,14 @@ fn Draft.add_entries(
 }
 
 fn Draft.close_seeds(mut self, definitions: core.Program, started: entry_points.Entries)
-  uses Panic
+  uses Panic, RunForever
 {
   let item = generated.Generated.SeedInitializer
   let shown = name_generated(definitions, item)
   let lowered = entries.lower_unread_seeds(
     type_layouts.TypeLayouts(definitions, known: type_layouts.KnownLayouts.none()),
   )
-  mut self.add_lowered(Origin.Wrapper(definition: find_main(started)), own shown, own lowered)
+  mut self.add_lowered(Provenance.Wrapper(definition: find_main(started)), own shown, own lowered)
 }
 
 fn find_main(started: entry_points.Entries) -> identity.DefinitionId {
@@ -374,7 +391,7 @@ fn Draft.lower_body(
   )
   let shown = definitions.show(instance.definition)
   for part in own lowered {
-    mut self.add_lowered(Origin.Written(definition: instance.definition, nodes: copy part.positions), copy shown, own part)
+    mut self.add_lowered(Provenance.Written(definition: instance.definition, nodes: copy part.positions), copy shown, own part)
   }
   Ok(Unit)
 }
@@ -392,23 +409,22 @@ fn Draft.lower_foreign(
 {
   let shown = definitions.show(instance.definition)
   let lowered = foreign_functions.lower_foreign(mut layouts, mut callees, definitions, instance, function, binding)
-  mut self.add_lowered(Origin.Wrapper(definition: instance.definition), own shown, own lowered)
+  mut self.add_lowered(Provenance.Wrapper(definition: instance.definition), own shown, own lowered)
 }
 
 type Lowered[Code: Storable](functions: List[(symbol.Symbol, Code)], contribution: Contribution)
 
 fn Draft.finish[Code: Storable](
-  own self, outcome: own Result[Unit, Failure], generate: (fn(own function_bodies.Function, identity.DefinitionId) -> Code uses Panic, RunForever),
+  own self, outcome: own Result[Unit, Failure], generate: (fn(own LoweredFunction) -> Code uses Panic, RunForever),
 ) -> Lowered[Code]
   uses Panic, RunForever
 {
-  var (functions: bodies, contribution) = own self
+  var (functions: drafted, contribution) = own self
   if own outcome is Err(failure) { mut contribution.failures.push(own failure) }
-  var functions: List[(symbol.Symbol, Code)] = List.with_capacity(bodies.length())
-  for (origin, function) in own bodies {
-    let name = function.symbol()
-    mut functions.push((name, generate(own function, origin.definition())))
-    mut contribution.origins.push((name, own origin))
+  var functions: List[(symbol.Symbol, Code)] = List.with_capacity(drafted.length())
+  for function in own drafted {
+    mut contribution.origins.push((function.symbol, copy function.origin))
+    mut functions.push((function.symbol, generate(own function)))
   }
   Lowered(own functions, own contribution)
 }
@@ -443,7 +459,7 @@ fn Worker.lower_item(mut self, draft: mut Draft, input: Input, item: Item) -> Re
   match item {
     Instance(instance) => mut self.lower_instance(mut draft, input, instance)
     Runtime(routine) => {
-      mut draft.add_function(Origin.Runtime(routine.owner()), routine.lower())
+      mut draft.functions.push(routine.lower())
       Ok(Unit)
     }
     Structural(routine) => {
@@ -489,26 +505,25 @@ fn list_unfinished_constants(
 }
 
 public fn lower[Code: Storable](
-  definitions: core.Program,
-  roots: List[specialization.Instance],
-  recorded_ownership: Map[identity.DefinitionId, List[UInt8]],
+  inputs: compilation.RunInputs,
   start: Option[Start],
-  evaluate: fn(identity.DefinitionId) -> Option[ConstantOutcome],
   implementations: own callable.Implementations,
   worker_count: UInt64,
-  generate: (fn(own function_bodies.Function, identity.DefinitionId) -> Code uses Panic, RunForever),
+  generate: (fn(own LoweredFunction) -> Code uses Panic, RunForever),
 ) -> LoweredProgram[Code]
   uses Panic, RunForever, Tasks
 {
+  let definitions = inputs.definitions
+  let evaluate = fn(constant: identity.DefinitionId) { describe_outcome(inputs, constant) }
   let dispatch = callable.Dispatch.create(definitions, own implementations)
   let implementation_methods = callee.ImplementationMethods.index(definitions)
   let unfinished_constants = list_unfinished_constants(definitions, evaluate)
   let input = Input(
-    definitions, dispatch, implementation_methods, recorded_ownership, unfinished_constants, evaluate,
+    definitions, dispatch, implementation_methods, recorded_ownership: inputs.recorded_ownership, unfinished_constants, evaluate,
   )
   var tables = method_tables_module.MethodTables.empty()
   var program = LoweredProgram[Code](functions: [:], origins: [:], fragments: [:], facts: [], failures: [])
-  var items = roots.map(fn(root) { Item.Instance(specialization.canonicalize(definitions, root)) })
+  var items = inputs.roots.map(fn(root) { Item.Instance(specialization.canonicalize(definitions, root)) })
   if start is Some(program_start) {
     var draft = Draft.empty()
     mut draft.add_entries(definitions, program_start.entries)
