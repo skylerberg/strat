@@ -533,3 +533,12 @@ cofactors are equal, or opposite. The earlier rule read the question from one
 fact that holds both products. It missed `a mod b = a mod -b` when the
 definitions had solved for the remainders, and each product was in a fact of
 its own. The earlier rule stays, because a test about parity needs it.
+
+## Prices of matching, again
+
+The fit of the prices against time gave the count of candidates and repeated
+matches almost no time. They were 5% and 2% of the charges then and were left.
+With late definitions the search draws instances in many small rounds, and the
+two reached 58% of the effort of one miss. Their prices now follow the fit. It
+proves 6 instead of 5 of 15 misses and 692 instead of 691 of the others, with
+14% less effort.
