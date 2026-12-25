@@ -331,3 +331,23 @@ on the 76 misses and on 697 other saved queries.
   so one fruitless examination could use half of the budget.
 - The other saved queries stay at 676 proven, but not the same 676: queries
   close to the limit change with every change of the order.
+
+## Instances before the search
+
+Half of the 44 misses that are left have no products. They spend 85% to 99% of
+their effort on instances. At level 0 the search drew every instance at depth
+1 and 2, whatever the model says: 9,086 instances for one query about a large
+recursive type.
+
+| Rule for depth 2 at level 0 | 44 misses | 697 others |
+|---|---|---|
+| Always | 2 | 676 |
+| Never | 9 | 673 |
+| While the effort so far is below a tenth of the budget | 3 | 679 |
+| While the effort with the whole round is below a tenth | 3 | 679 |
+| The same, with a twentieth | 3 | 676 |
+
+The fourth rule stays, because a round can hold thousands of instances. The
+second proves more of the misses and loses proofs that the search has now, so
+the choice of instances is still open. Drawing the instances that the model
+leaves open in small batches changed nothing.
