@@ -419,3 +419,24 @@ saved queries, of which 742 are proven with all of them.
 
 The products by limits are removed. Squares and new products stay: the saved
 queries do not contain what they prove, and the unit tests do.
+
+## Instances about a witness
+
+For ten misses without products the number of instances was compared.
+
+| Facts | Instances, Z3 | Instances, native |
+|---|---|---|
+| 545 | 80 | 8,580 |
+| 752 | 276 | 7,779 |
+| 1,042 | 523 | 5,517 |
+
+A proof of the first needs 10 instances. Six of them are about two witnesses,
+the elements at which a universal is assumed to fail. The search drew them
+among 2,769 others that mention an unknown atom, and the last one never.
+
+- The instances that the model refutes come first, then those that match a
+  term with a witness, then the others. An instance about a witness may be two
+  steps deeper than the others. This proves 5 more of 25 misses, and 685
+  instead of 683 of the other saved queries.
+- Matching only terms of atoms that hold changed nothing. After thousands of
+  decisions nearly every term occurs in one.
