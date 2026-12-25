@@ -1,4 +1,5 @@
 use backend.ssa
+use backend.ssa.dominance
 use backend.ssa.graph
 use backend.ssa.graph_walks
 use backend.ssa.loop_nests
@@ -149,7 +150,91 @@ fn spread_likelihoods(
   own likelihoods
 }
 
-type LoopExit(edge: UInt64, target: UInt64, weight: Float64, likelihood: Likelihood, is_cold: Bool)
+type EndCount(of_closed_ways: Float64, of_open_ways: Float64)
+
+fn EndCount.total(self) -> Float64
+  cost time O(1)
+  cost allocations == 0
+{
+  self.of_closed_ways + self.of_open_ways
+}
+
+fn add_way(counts: mut List[EndCount], block: UInt64, ends: Float64, is_closed: Bool)
+  ensures counts.length() == old(counts.length())
+{
+  if mut counts.get_mut(block) is Some(count) {
+    if is_closed {
+      count.of_closed_ways += ends
+    } else {
+      count.of_open_ways = ordering.max(count.of_open_ways, ends)
+    }
+  }
+}
+
+type Ends(behind_blocks: List[EndCount], behind_loops: List[EndCount])
+
+fn Ends.behind_edge(self, loops: loop_nests.LoopNest, source: UInt64, target: UInt64) -> Float64
+  cost allocations == 0
+{
+  if target <= source { return 1.0 }
+  let is_loop = loops.heads_loop(ssa.BlockId(target))
+  if is_loop && target < self.behind_loops.length() {
+    self.behind_loops[target].total()
+  } else if !is_loop && target < self.behind_blocks.length() {
+    self.behind_blocks[target].total()
+  } else {
+    0.0
+  }
+}
+
+fn Ends.weigh_edge(self, loops: loop_nests.LoopNest, source: UInt64, target: UInt64) -> Float64
+  cost allocations == 0
+{
+  ordering.max(self.behind_edge(loops, source, target), 1.0)
+}
+
+fn find_left_loop(loops: loop_nests.LoopNest, block: ssa.BlockId, around: Option[ssa.BlockId]) -> Option[ssa.BlockId]
+  ensures result is Some(header) ==> header.index <= block.index
+{
+  var left = loops.innermost_loop(block)?
+  while loops.enclosing_header(left) is Some(outer) && Some(outer) != around
+    invariant left.index <= block.index
+    decreases left.index
+  {
+    left = outer
+  }
+  Some(left)
+}
+
+fn count_ends(successors: graph_walks.Rows[UInt64], loops: loop_nests.LoopNest, likelihoods: List[Likelihood]) -> Ends {
+  let count = successors.length()
+  let entries = count_forward_entries(successors)
+  let is_closed = dominance.list_closed_ways(
+    dominance.list_immediate_dominators(successors), successors, may_repeat: true,
+  )
+  let nothing = EndCount(of_closed_ways: 0.0, of_open_ways: 0.0)
+  var ends = Ends(behind_blocks: List.filled(nothing, count), behind_loops: List.filled(nothing, count))
+  for distance in 1..count + 1 {
+    let index = count - distance
+    if !(likelihoods.get(index) is Some(Likely)) { continue }
+    let block = ssa.BlockId(index)
+    let innermost = loops.innermost_loop(block)
+    if successors[index].is_empty() { add_way(mut ends.behind_blocks, index, ends: 1.0, is_closed: true) }
+    for target in successors[index] {
+      let behind = ends.behind_edge(loops, source: index, target)
+      let is_alone = target > index && entries.get(target) == Some(1) && is_closed.get(target) == Some(true)
+      let around = loops.loop_of_edge(block, ssa.BlockId(target))
+      if around == innermost {
+        add_way(mut ends.behind_blocks, index, behind, is_alone)
+      } else if find_left_loop(loops, block, around) is Some(left) {
+        add_way(mut ends.behind_loops, left.index, behind, is_alone)
+      }
+    }
+  }
+  own ends
+}
+
+type LoopExit(edge: UInt64, target: UInt64, ends: Float64, weight: Float64, likelihood: Likelihood, is_cold: Bool)
 
 type OpenLoop(header: ssa.BlockId, entries: Float64, exits: List[LoopExit])
 
@@ -201,15 +286,15 @@ fn Flow.leave_loop(
         mut self.enter(exit.target, share, is_cold: exit.is_cold || exit.likelihood < likeliest)
       }
     } else {
-      let weight = if all == 0.0 { 0.0 } else { entries * likely_entries * (exit.weight / all) }
+      let weight = if all == 0.0 { 0.0 } else { entries * likely_entries * exit.ends * (exit.weight / all) }
       add_exit(mut open, exit with (weight: weight))
     }
   }
 }
 
 fn Flow.leave_block(
-  mut self, loops: loop_nests.LoopNest, successors: List[UInt64], first_edge: UInt64, likelihoods: List[Likelihood], block: ssa.BlockId,
-  frequency: Float64, is_cold: Bool, open: mut List[OpenLoop],
+  mut self, loops: loop_nests.LoopNest, successors: List[UInt64], first_edge: UInt64, likelihoods: List[Likelihood], ends: Ends,
+  block: ssa.BlockId, frequency: Float64, is_cold: Bool, open: mut List[OpenLoop],
 ) {
   let innermost = loops.innermost_loop(block)
   let likelihood_of = fn(target: UInt64) { likelihoods.get(target).unwrap_or(Likelihood.Likely) }
@@ -217,7 +302,9 @@ fn Flow.leave_block(
   for target in successors {
     if loops.loop_of_edge(block, ssa.BlockId(target)) == innermost { likeliest = ordering.max(likeliest, likelihood_of(target)) }
   }
-  let weigh = fn(target: UInt64) { if likeliest is Never { 1.0 } else { likelihood_of(target).weight() } }
+  let weigh = fn(target: UInt64) {
+    if likeliest is Never { 1.0 } else { likelihood_of(target).weight() * ends.weigh_edge(loops, source: block.index, target) }
+  }
   var total: Float64 = 0.0
   for target in successors {
     if loops.loop_of_edge(block, ssa.BlockId(target)) == innermost { total += weigh(target) }
@@ -231,7 +318,9 @@ fn Flow.leave_block(
       mut self.follow(edge, share)
       if target > block.index { mut self.enter(target, share, is_cold: is_cold || likelihood < likeliest) }
     } else {
-      add_exit(mut open, LoopExit(edge, target, weight: frequency * likelihood.weight(), likelihood, is_cold))
+      let behind = ends.weigh_edge(loops, source: block.index, target)
+      let weight = frequency * likelihood.weight() * behind
+      add_exit(mut open, LoopExit(edge, target, ends: behind, weight, likelihood, is_cold))
     }
   }
 }
@@ -282,6 +371,7 @@ fn measure_flow(
 {
   let count = successors.length()
   let first_edges = number_edges(successors)
+  let ends = count_ends(successors, loops, likelihoods)
   var flow = Flow(
     entries: List.filled(0.0, count), is_entered: List.filled(false, count),
     of_edges: List.filled(0.0, count: first_edges[count]),
@@ -310,7 +400,7 @@ fn measure_flow(
     of_blocks[index] = frequency
     is_cold[index] = is_unlikely
     mut flow.leave_block(
-      loops, successors[index], first_edges[index], likelihoods, block, frequency, is_cold: is_unlikely, mut open,
+      loops, successors[index], first_edges[index], likelihoods, ends, block, frequency, is_cold: is_unlikely, mut open,
     )
   }
   while mut open.try_pop() is Some(left)
