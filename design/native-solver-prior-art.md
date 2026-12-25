@@ -524,3 +524,12 @@ before them. Two changes belong with them:
 - A fact can match a term of a case that does not apply. When nothing else is
   left, the search states each definition that is missing. Offering this
   earlier, by its cost, proves 682 of the 697 others instead of 690.
+
+## Multiples that are close
+
+Two multiples of `b` that are less than `b` apart are the same multiple. When
+the model gives two products of `b` such values, the search asks whether their
+cofactors are equal, or opposite. The earlier rule read the question from one
+fact that holds both products. It missed `a mod b = a mod -b` when the
+definitions had solved for the remainders, and each product was in a fact of
+its own. The earlier rule stays, because a test about parity needs it.
