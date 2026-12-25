@@ -1,0 +1,431 @@
+use backend.ssa
+use backend.ssa.checking
+use backend.ssa.drafts
+use backend.ssa.graph
+use backend.ssa.graph_walks
+use backend.ssa.operators
+use standard.numbers.integers
+use support.tables
+
+public type BlockCopies(draft: drafts.Draft, originals: Map[tables.Id[ssa.Node], tables.Id[ssa.Node]])
+
+public fn BlockCopies.of(draft: own drafts.Draft) -> BlockCopies
+  ensures identical(result.draft, old(draft))
+{
+  BlockCopies(own draft, originals: [:])
+}
+
+fn BlockCopies.original_of(self, node: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] { copy self.originals.get(node).unwrap_or(node) }
+
+fn BlockCopies.define_anew(mut self, nodes: List[tables.Id[ssa.Node]]) -> List[tables.Id[ssa.Node]]
+  ensures identical(self.draft.blocks, old(self.draft.blocks))
+{
+  var fresh: List[tables.Id[ssa.Node]] = List.with_capacity(nodes.length())
+  for node in nodes
+    invariant identical(self.draft.blocks, old(self.draft.blocks))
+  {
+    if !self.draft.nodes.has(node) {
+      mut fresh.push(node)
+      continue
+    }
+    let original = self.original_of(node)
+    let defined = mut self.draft.nodes.add(copy self.draft.nodes.at(node))
+    mut self.originals.insert(defined, original)
+    mut fresh.push(defined)
+  }
+  own fresh
+}
+
+public fn BlockCopies.copy_block(mut self, block: tables.Id[ssa.Block]) -> tables.Id[ssa.Block]
+  requires self.draft.blocks.knows(block)
+  ensures result.index == old(self.draft.blocks.length()) && self.draft.blocks.length() == old(self.draft.blocks.length()) + 1
+{
+  let (parameters, effects, exit) = copy self.draft.blocks.at(block)
+  let fresh_parameters = mut self.define_anew(parameters)
+  let fresh_effects = mut self.define_anew(effects)
+  mut self.draft.blocks.add(ssa.Block(parameters: own fresh_parameters, effects: own fresh_effects, own exit))
+}
+
+type Version(position: UInt64, node: tables.Id[ssa.Node], meeting: Option[UInt64])
+
+type Meeting(position: UInt64, original: tables.Id[ssa.Node], parameter: tables.Id[ssa.Node])
+
+type Versions(of_nodes: Map[tables.Id[ssa.Node], List[Version]], meetings: List[Meeting])
+
+fn Versions.find(self, flow: graph.Graph, node: tables.Id[ssa.Node], position: UInt64) -> Option[Version] {
+  if position >= flow.block_count() { return None }
+  for version in self.of_nodes.get(node)?.reversed() {
+    if flow.dominators().dominates(tables.Id(version.position), block: tables.Id(position)) { return Some(copy version) }
+  }
+  None
+}
+
+fn number_flow(draft: drafts.Draft, order: List[tables.Id[ssa.Block]]) -> Result[graph.Graph, checking.Defect]
+  ensures result is Ok(flow) ==> flow.block_count() == order.length()
+{
+  var positions: Map[tables.Id[ssa.Block], UInt64] = Map.with_capacity(order.length())
+  for position, block in order.enumerate() { mut positions.insert(block, position) }
+  var successors: graph_walks.Rows[UInt64] = graph_walks.Rows.with_capacity(order.length())
+  for index in 0..order.length()
+    invariant successors.length() == index
+  {
+    if !draft.blocks.has(order[index]) { return Err(checking.Defect.UnknownReference(order[index])) }
+    for edge in draft.blocks.at(order[index]).exit.edges
+      invariant successors.length() == index
+    {
+      let Some(position) = positions.get(edge.target) else { return Err(checking.Defect.UnknownReference(edge.target)) }
+      mut successors.push(copy position)
+    }
+    mut successors.end_row()
+  }
+  match graph.Graph.of(own successors) {
+    Ok(flow) => Ok(own flow)
+    Err(disorder) => Err(checking.Defect.Disordered(disorder))
+  }
+}
+
+fn list_results(draft: drafts.Draft, copied: Set[tables.Id[ssa.Node]]) -> Map[tables.Id[ssa.Node], List[tables.Id[ssa.Node]]] {
+  var results: Map[tables.Id[ssa.Node], List[tables.Id[ssa.Node]]] = [:]
+  for index in 0..draft.nodes.length() {
+    let node = draft.nodes.key(index)
+    let (operator, operands) = draft.nodes.at(node)
+    if operator is Result(..) && operands.first() is Some(call) && copied.contains(call) {
+      mut results.get_or_insert(copy call, default: []).push(node)
+    }
+  }
+  own results
+}
+
+type Definitions(originals: List[tables.Id[ssa.Node]], versions: Map[tables.Id[ssa.Node], List[Version]])
+
+fn Definitions.add(mut self, original: tables.Id[ssa.Node], node: tables.Id[ssa.Node], position: UInt64) {
+  if !self.versions.contains_key(original) { mut self.originals.push(original) }
+  mut self.versions.get_or_insert(original, default: []).push(Version(position, node, meeting: None))
+}
+
+fn BlockCopies.collect_definitions(mut self, order: List[tables.Id[ssa.Block]]) -> Definitions {
+  var copied: Set[tables.Id[ssa.Node]] = []
+  for original in self.originals.values() { mut copied.insert(copy original) }
+  let results = list_results(self.draft, copied)
+  var definitions = Definitions(originals: [], versions: [:])
+  for position, block in order.enumerate() {
+    if !self.draft.blocks.has(block) { continue }
+    let (parameters, effects, ..) = copy self.draft.blocks.at(block)
+    for node in [parameters, effects].flat_map(fn(nodes) { copy nodes }) {
+      let original = self.original_of(node)
+      if !copied.contains(original) || !self.draft.nodes.has(original) { continue }
+      if operators.result_type_of(self.draft.nodes.at(original).operator) is Some(_) { mut definitions.add(original, node, position) }
+      for result in results.get(original).unwrap_or([]) {
+        if !self.draft.nodes.has(result) { continue }
+        let read = if node == original { result } else { mut self.draft.compute(copy self.draft.nodes.at(result).operator, [node]) }
+        mut definitions.add(result, read, position)
+      }
+    }
+  }
+  own definitions
+}
+
+fn mark_loops(flow: graph.Graph, is_defining: List[Bool]) -> List[Bool]
+  requires is_defining.length() == flow.block_count()
+  ensures result.length() == flow.block_count()
+{
+  var changes: List[Bool] = copy is_defining
+  for distance in 0..flow.block_count()
+    invariant changes.length() == flow.block_count()
+  {
+    let position = flow.block_count() - 1 - distance
+    if changes[position] && flow.loops().enclosing_header(tables.Id(position)) is Some(header) { changes[header.index] = true }
+  }
+  List.generate(flow.block_count(), fn(position) {
+    is_defining[position] || (changes[position] && flow.loops().heads_loop(tables.Id(position)))
+  })
+}
+
+fn find_last_changes(flow: graph.Graph, is_defining: List[Bool]) -> List[UInt64]
+  requires is_defining.length() == flow.block_count()
+  ensures result.length() == flow.block_count()
+  ensures forall i in 0..result.length() => result[i] <= i
+{
+  let begins_anew = mark_loops(flow, is_defining)
+  var last_changes: List[UInt64] = List.with_capacity(flow.block_count())
+  for position in 0..flow.block_count()
+    invariant last_changes.length() == position
+    invariant forall i in 0..position => last_changes[i] <= i
+  {
+    let entering = flow.forward_edges(tables.Id(position))
+    let common = entering.first().and_then(fn(edge) { copy last_changes.get(edge.source.index) })
+    let agrees = !begins_anew[position] && entering.all(fn(edge) { copy last_changes.get(edge.source.index) == common })
+    mut last_changes.push(if agrees && common is Some(change) && change <= position { change } else { position })
+  }
+  own last_changes
+}
+
+fn list_frontiers(flow: graph.Graph, last_changes: List[UInt64]) -> List[List[UInt64]]
+  requires last_changes.length() == flow.block_count() && forall i in 0..last_changes.length() => last_changes[i] <= i
+  ensures result.length() == flow.block_count()
+{
+  var frontiers: List[List[UInt64]] = List.filled([], count: flow.block_count())
+  for position in 1..flow.block_count()
+    invariant frontiers.length() == flow.block_count()
+  {
+    if last_changes[position] != position || flow.incoming(tables.Id(position)).length() < 2 { continue }
+    let above = last_changes[flow.dominators().immediate_dominator(tables.Id(position)).index]
+    for edge in flow.incoming(tables.Id(position))
+      invariant frontiers.length() == flow.block_count()
+    {
+      if edge.source.index >= flow.block_count() { continue }
+      var climbed = last_changes[edge.source.index]
+      while climbed > above
+        invariant climbed < flow.block_count() && frontiers.length() == flow.block_count()
+        decreases climbed
+      {
+        if frontiers[climbed].last() != Some(position) { mut frontiers[climbed].push(position) }
+        climbed = last_changes[flow.dominators().immediate_dominator(tables.Id(climbed)).index]
+      }
+    }
+  }
+  own frontiers
+}
+
+type MeetingSearch(frontiers: List[List[UInt64]], walk: graph_walks.MarkedWalk, meetings: Map[List[UInt64], List[UInt64]])
+
+fn MeetingSearch.find(mut self, positions: List[UInt64]) -> List[UInt64] {
+  if self.meetings.get(positions) is Some(known) { return copy known }
+  let round = self.meetings.length()
+  for position in positions { mut self.walk.enter(position, round) }
+  var meetings: List[UInt64] = []
+  while mut self.walk.advance(round) is Some(position)
+    decreases self.walk.remaining(round)
+  {
+    if !positions.contains(position) { mut meetings.push(position) }
+    proof let remaining = self.walk.remaining(round)
+    for meeting in self.frontiers.get(position).unwrap_or([])
+      invariant self.walk.remaining(round) == remaining
+    {
+      mut self.walk.enter(meeting, round)
+    }
+  }
+  mut self.meetings.insert(copy positions, copy meetings)
+  own meetings
+}
+
+fn BlockCopies.describe_versions(
+  mut self, flow: graph.Graph, last_changes: List[UInt64], definitions: own Definitions,
+) -> Versions
+  requires last_changes.length() == flow.block_count() && forall i in 0..last_changes.length() => last_changes[i] <= i
+{
+  var search = MeetingSearch(
+    frontiers: list_frontiers(flow, last_changes), walk: graph_walks.MarkedWalk.over(flow.block_count()), meetings: [:],
+  )
+  var (originals, versions) = own definitions
+  var meetings: List[Meeting] = []
+  for original in originals {
+    let Some(of_node) = mut versions.get_mut(original) else { continue }
+    if !self.draft.nodes.has(original) { continue }
+    let Some(type) = operators.result_type_of(self.draft.nodes.at(original).operator) else { continue }
+    for position in mut search.find(of_node.map(fn(version) { version.position })) {
+      let parameter = mut self.draft.compute(ssa.Operator.Parameter(type), [])
+      mut of_node.push(Version(position, node: parameter, meeting: Some(meetings.length())))
+      mut meetings.push(Meeting(position, original, parameter))
+    }
+    mut of_node.sort_by_key(fn(version) { version.position })
+  }
+  Versions(of_nodes: own versions, own meetings)
+}
+
+fn is_computed(node: ssa.Node) -> Bool
+  cost allocations == 0
+{
+  !(node.operator is Parameter(_)) && !node.operator.has_effect()
+}
+
+fn list_operands(draft: drafts.Draft, versions: Versions, index: UInt64) -> List[UInt64] {
+  let node: tables.Id[ssa.Node] = tables.Id(index)
+  if !draft.nodes.has(node) || versions.of_nodes.contains_key(node) || !is_computed(draft.nodes.at(node)) { return [] }
+  draft.nodes.at(node).operands.map(fn(operand) { draft.resolve(operand).index })
+}
+
+fn find_dependents(draft: drafts.Draft, versions: Versions) -> List[Bool] {
+  var is_dependent: List[Bool] = List.filled(false, count: draft.nodes.length())
+  var walk = graph_walks.SourcesFirst.over(draft.nodes.length())
+  for root in 0..draft.nodes.length() {
+    for index in mut walk.visit(root, list_sources: fn(index) { list_operands(draft, versions, index) }) {
+      let depends = versions.of_nodes.contains_key(tables.Id(index))
+        || list_operands(draft, versions, index).any(fn(operand) { is_dependent.get(operand) == Some(true) })
+      if mut is_dependent.get_mut(index) is Some(flag) { flag = depends }
+    }
+  }
+  own is_dependent
+}
+
+fn forget(walk: mut graph_walks.SourcesFirst, listed: List[UInt64]) {
+  for index in listed { if mut walk.is_entered.get_mut(index) is Some(is_entered) { is_entered = false } }
+  walk.remaining = integers.wrapping_add(walk.remaining, listed.length())
+}
+
+type Reading(node: tables.Id[ssa.Node], last_change: UInt64)
+
+type Renaming(
+  flow: graph.Graph,
+  last_changes: List[UInt64],
+  versions: Versions,
+  is_dependent: List[Bool],
+  names: Map[Reading, tables.Id[ssa.Node]],
+  computing: graph_walks.SourcesFirst,
+  passing: graph_walks.Walk,
+)
+
+fn Renaming.name_of(self, node: tables.Id[ssa.Node], last_change: UInt64) -> Result[tables.Id[ssa.Node], checking.Defect] {
+  if self.is_dependent.get(node.index) != Some(true) { return Ok(node) }
+  (copy self.names.get(Reading(node, last_change))).ok_or(checking.Defect.UnknownOperand(node))
+}
+
+fn Renaming.name_anew(
+  mut self, draft: mut drafts.Draft, node: tables.Id[ssa.Node], last_change: UInt64, block: tables.Id[ssa.Block],
+) -> Result[tables.Id[ssa.Node], checking.Defect]
+  ensures self.passing.remaining() == old(self.passing.remaining())
+  ensures identical(draft.blocks, old(draft.blocks)) && identical(self.flow, old(self.flow))
+{
+  if self.versions.of_nodes.contains_key(node) {
+    let Some((node: version, meeting, ..)) = self.versions.find(self.flow, node, last_change) else {
+      return Err(checking.Defect.ReadBeforeDefinition(node, block))
+    }
+    if meeting is Some(index) { mut self.passing.enter(index) }
+    return Ok(version)
+  }
+  if !draft.nodes.has(node) { return Err(checking.Defect.UnknownOperand(node)) }
+  let (operator, operands) = copy draft.nodes.at(node)
+  var named: List[tables.Id[ssa.Node]] = List.with_capacity(operands.length())
+  for operand in operands { mut named.push(self.name_of(draft.resolve(operand), last_change)?) }
+  Ok(mut draft.compute(own operator, own named))
+}
+
+fn Renaming.rename(
+  mut self, draft: mut drafts.Draft, requested: tables.Id[ssa.Node], position: UInt64, block: tables.Id[ssa.Block],
+) -> Result[tables.Id[ssa.Node], checking.Defect]
+  ensures self.passing.remaining() == old(self.passing.remaining())
+  ensures identical(draft.blocks, old(draft.blocks)) && identical(self.flow, old(self.flow))
+{
+  let node = draft.resolve(requested)
+  let last_change = self.last_changes.get(position).unwrap_or(position)
+  let (versions, names, is_dependent) = (self.versions, self.names, self.is_dependent)
+  let unnamed = mut self.computing.visit(node.index, list_sources: fn(index) {
+    let is_named = is_dependent.get(index) != Some(true) || names.contains_key(Reading(node: tables.Id(index), last_change))
+    if is_named { [] } else { list_operands(draft, versions, index) }
+  })
+  forget(mut self.computing, unnamed)
+  for index in unnamed
+    invariant self.passing.remaining() == old(self.passing.remaining())
+    invariant identical(draft.blocks, old(draft.blocks)) && identical(self.flow, old(self.flow))
+  {
+    let read: tables.Id[ssa.Node] = tables.Id(index)
+    if self.name_of(read, last_change) is Ok(_) { continue }
+    let name = (mut self.name_anew(mut draft, read, last_change, block))?
+    mut self.names.insert(Reading(node: read, last_change), name)
+  }
+  self.name_of(node, last_change)
+}
+
+fn Renaming.rename_all(
+  mut self, draft: mut drafts.Draft, nodes: List[tables.Id[ssa.Node]], position: UInt64, block: tables.Id[ssa.Block],
+) -> Result[List[tables.Id[ssa.Node]], checking.Defect]
+  ensures identical(draft.blocks, old(draft.blocks)) && identical(self.flow, old(self.flow))
+{
+  var renamed: List[tables.Id[ssa.Node]] = List.with_capacity(nodes.length())
+  for node in nodes
+    invariant identical(draft.blocks, old(draft.blocks)) && identical(self.flow, old(self.flow))
+  {
+    mut renamed.push((mut self.rename(mut draft, node, position, block))?)
+  }
+  Ok(own renamed)
+}
+
+fn Renaming.rename_reads(
+  mut self, draft: mut drafts.Draft, position: UInt64, block: tables.Id[ssa.Block],
+) -> Result[Unit, checking.Defect]
+  ensures identical(self.flow, old(self.flow))
+{
+  if !draft.blocks.has(block) { return Err(checking.Defect.UnknownReference(block)) }
+  let (effects, exit, ..) = copy draft.blocks.at(block)
+  for effect in effects
+    invariant identical(draft.blocks, old(draft.blocks)) && identical(self.flow, old(self.flow))
+  {
+    if !draft.nodes.has(effect) { return Err(checking.Defect.UnknownOperand(effect)) }
+    let (operator, operands) = copy draft.nodes.at(effect)
+    let renamed = (mut self.rename_all(mut draft, operands, position, block))?
+    if draft.nodes.has(effect) { mut draft.nodes.set(effect, ssa.Node(own operator, operands: own renamed)) }
+  }
+  let operands = (mut self.rename_all(mut draft, exit.operands, position, block))?
+  var edges: List[ssa.Edge] = List.with_capacity(exit.edges.length())
+  for (target, arguments) in exit.edges
+    invariant identical(draft.blocks, old(draft.blocks)) && identical(self.flow, old(self.flow))
+  {
+    mut edges.push(ssa.Edge(target, arguments: (mut self.rename_all(mut draft, arguments, position, block))?))
+  }
+  let left = mut draft.blocks.at_mut(block)
+  left.exit = ssa.Exit(kind: own exit.kind, own operands, own edges)
+  Ok(Unit)
+}
+
+fn Renaming.pass_versions(
+  mut self, draft: mut drafts.Draft, order: List[tables.Id[ssa.Block]], meeting: Meeting,
+) -> Result[Unit, checking.Defect]
+  requires self.flow.block_count() == order.length()
+  ensures identical(self.flow, old(self.flow)) && self.passing.remaining() == old(self.passing.remaining())
+{
+  if meeting.position >= order.length() { return Ok(Unit) }
+  let block = order[meeting.position]
+  if !draft.blocks.has(block) { return Err(checking.Defect.UnknownReference(block)) }
+  let entered = mut draft.blocks.at_mut(block)
+  mut entered.parameters.push(meeting.parameter)
+  for (source, position) in copy self.flow.incoming(tables.Id(meeting.position))
+    invariant self.passing.remaining() == old(self.passing.remaining())
+    invariant identical(self.flow, old(self.flow))
+  {
+    let Some(left) = copy order.get(source.index) else { continue }
+    let argument = (mut self.rename(mut draft, meeting.original, source.index, left))?
+    if !draft.blocks.has(left) { return Err(checking.Defect.UnknownReference(left)) }
+    let passing = mut draft.blocks.at_mut(left)
+    if mut passing.exit.edges.get_mut(position) is Some(edge) { mut edge.arguments.push(argument) }
+  }
+  Ok(Unit)
+}
+
+public fn BlockCopies.finish(own self) -> Result[ssa.Function, checking.Defect] {
+  var copies = own self
+  if copies.originals.is_empty() { return (own copies.draft).finish() }
+  let order = copies.draft.list_blocks()
+  let flow = number_flow(copies.draft, order)?
+  let definitions = mut copies.collect_definitions(order)
+  var is_defining: List[Bool] = List.filled(false, count: order.length())
+  for versions in definitions.versions.values()
+    invariant is_defining.length() == order.length()
+  {
+    for version in versions
+      invariant is_defining.length() == order.length()
+    {
+      if mut is_defining.get_mut(version.position) is Some(flag) { flag = true }
+    }
+  }
+  let last_changes = find_last_changes(flow, is_defining)
+  let versions = mut copies.describe_versions(flow, last_changes, own definitions)
+  let meetings = copy versions.meetings
+  let is_dependent = find_dependents(copies.draft, versions)
+  var renaming = Renaming(
+    own flow, own last_changes, own versions, own is_dependent, names: [:],
+    computing: graph_walks.SourcesFirst.over(copies.draft.nodes.length()), passing: graph_walks.Walk.over(meetings.length()),
+  )
+  var draft = own copies.draft
+  for position, block in order.enumerate()
+    invariant renaming.flow.block_count() == order.length()
+  {
+    (mut renaming.rename_reads(mut draft, position, block))?
+  }
+  while mut renaming.passing.advance() is Some(index)
+    invariant renaming.flow.block_count() == order.length()
+    decreases renaming.passing.remaining()
+  {
+    if meetings.get(index) is Some(meeting) { (mut renaming.pass_versions(mut draft, order, meeting))? }
+  }
+  (own draft).finish()
+}
