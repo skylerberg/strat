@@ -645,3 +645,10 @@ the construction of a class under a decision (77 instead of 83 past misses).
 Rejected without it: a law that relates two quotients of one dividend (82
 instead of 84 past misses), and bisection of a range that an integer split
 already bounds (no change).
+
+Rejected before it was built: a first search with only the facts nearest to the
+goal. For five missed queries, the distance of each fact from the goal was
+compared with a minimal set of facts that Z3 needs. By shared symbols, 1 to 3
+steps reach the needed facts and most of the others alike: one query has 16
+needed facts and 89 others at distance 1. By triggers, up to 21 of 24 needed
+facts are not reached at all. No limit on the distance separates them.
