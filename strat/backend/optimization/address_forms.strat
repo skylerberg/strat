@@ -150,10 +150,65 @@ fn AddressTable.split_sum(self, index: ssa.ValueId) -> Option[(ssa.ValueId, ssa.
   Some((left, right))
 }
 
+type Induction(header: ssa.BlockId, position: UInt64, step: UInt64)
+
+fn find_inductions(draft: ssa.Draft, flow: graph.Graph) -> Map[ssa.ValueId, Induction] {
+  var inductions: Map[ssa.ValueId, Induction] = [:]
+  for index, block in draft.blocks.enumerate() {
+    let header = ssa.BlockId(index)
+    if !flow.loops().heads_loop(header) { continue }
+    for position, parameter in block.parameters.enumerate() {
+      if ssa.width_of(draft.values, parameter) == Some(scalar.Width.Bits64)
+        && loop_motion.find_common_advance(
+          draft.values, draft.blocks, flow, header, scalar.Width.Bits64, parameter, position,
+        ) is Some(step)
+        && step != 0
+      {
+        mut inductions.insert(parameter, Induction(header, position, step))
+      }
+    }
+  }
+  own inductions
+}
+
+type Row(start: LocatedAddress, rest: Term)
+
+fn AddressTable.split_row(
+  mut self,
+  homes: mut defining_blocks.DefiningBlocks,
+  loop_pointers: mut LoopPointers,
+  inductions: Map[ssa.ValueId, Induction],
+  numbers: Set[ssa.ValueId],
+  header: ssa.BlockId,
+  base: LocatedAddress,
+  term: Term,
+  remaining_sums: UInt64,
+) -> Row
+  decreases remaining_sums, 0
+{
+  var row = Row(start: base, rest: term)
+  for distance in 0..remaining_sums {
+    let rest = row.rest
+    if is_memory_scale(rest.stride) && numbers.contains(rest.index) { break }
+    let Some((left, right)) = self.split_sum(rest.index) else { break }
+    let is_left_outside = loop_pointers.is_outside(mut homes.find(self.values(), left), header)
+    let is_right_outside = loop_pointers.is_outside(mut homes.find(self.values(), right), header)
+    if is_left_outside == is_right_outside { break }
+    let (outer, inner) = if is_left_outside { (left, right) } else { (right, left) }
+    let start = mut self.add_element(
+      mut homes, mut loop_pointers, inductions, numbers, base: row.start, index: outer, stride: rest.stride, offset: 0,
+      remaining_sums: remaining_sums - 1 - distance,
+    )
+    row = Row(start, rest: mut self.choose_term(numbers, inner, rest.stride, offset: rest.displacement))
+  }
+  row
+}
+
 fn AddressTable.add_element(
   mut self,
   homes: mut defining_blocks.DefiningBlocks,
   loop_pointers: mut LoopPointers,
+  inductions: Map[ssa.ValueId, Induction],
   numbers: Set[ssa.ValueId],
   base: LocatedAddress,
   index: ssa.ValueId,
@@ -161,31 +216,20 @@ fn AddressTable.add_element(
   offset: UInt64,
   remaining_sums: UInt64,
 ) -> LocatedAddress
-  decreases remaining_sums
+  decreases remaining_sums, 1
 {
   let term = mut self.choose_term(numbers, index, stride, offset)
   let home = mut homes.find(self.values(), term.index)
-  let is_free = !is_memory_scale(term.stride) || !numbers.contains(term.index)
-  if remaining_sums > 0
-    && is_free
-    && self.split_sum(term.index) is Some((left, right))
-    && loop_pointers.find_loop(home) is Some(header)
-    && loop_pointers.is_outside(base.home, header)
-  {
-    let is_left_outside = loop_pointers.is_outside(mut homes.find(self.values(), left), header)
-    let is_right_outside = loop_pointers.is_outside(mut homes.find(self.values(), right), header)
-    if is_left_outside != is_right_outside {
-      let (outer, inner) = if is_left_outside { (left, right) } else { (right, left) }
-      let row = mut self.add_element(
-        mut homes, mut loop_pointers, numbers, base, index: outer, stride: term.stride, offset: 0,
-        remaining_sums: remaining_sums - 1,
-      )
-      if mut loop_pointers.try_add(header, row.pointer) {
-        return mut self.add_element(
-          mut homes, mut loop_pointers, numbers, base: row, index: inner, stride: term.stride, offset: term.displacement,
-          remaining_sums: remaining_sums - 1,
-        )
-      }
+  if loop_pointers.find_loop(home) is Some(header) && loop_pointers.is_outside(base.home, header) {
+    let row = mut self.split_row(
+      mut homes, mut loop_pointers, inductions, numbers, header, base, term, remaining_sums,
+    )
+    if row.rest != term {
+      let element = mut self.add_term(row.start, row.rest, home: mut homes.find(self.values(), row.rest.index))
+      let moves = !is_memory_scale(row.rest.stride)
+        && inductions.get(row.rest.index) is Some(induction)
+        && induction.header == header
+      if mut loop_pointers.try_add(header, if moves { element.pointer } else { row.start.pointer }) { return element }
     }
   }
   mut self.add_term(base, term, home)
@@ -205,20 +249,56 @@ fn AddressTable.count_displacements(self, addressed: List[ssa.ValueId]) -> Map[s
   own counted
 }
 
-fn AddressTable.form(
-  mut self, located: LocatedAddress, displacements: Map[ssa.ValueId, Displacements],
-) -> ssa.ValueId {
-  if located.displacement != 0
-    && displacements.get(located.pointer) == Some(Displacements.Only(located.displacement))
-    && self.scaled.get(located.pointer) is Some(scaled)
-    && is_memory_scale(scaled.stride)
-  {
-    let start = mut self.displace(scaled.base, located.displacement)
-    return mut self.simplifier.values.compute(
-      ssa.Operation.ElementAddress(base: start, index: scaled.index, stride: scaled.stride, offset: 0),
-    )
+fn AddressTable.list_shared_across_loops(
+  self, draft: ssa.Draft, loop_pointers: LoopPointers,
+) -> Set[ssa.ValueId] {
+  var shared: Set[ssa.ValueId] = []
+  for index, block in draft.blocks.enumerate() {
+    let reading_loop = loop_pointers.flow.loops().innermost_loop(ssa.BlockId(index))
+    for step in block.steps {
+      for position in 0..step.operand_count() {
+        if self.located.get(step.operand(position)) is Some(located)
+          && loop_pointers.find_loop(located.home) != reading_loop
+        {
+          mut shared.insert(located.pointer)
+        }
+      }
+    }
   }
-  mut self.displace(located.pointer, located.displacement)
+  own shared
+}
+
+fn largest_memory_scale(stride: UInt64) -> UInt64
+  ensures result > 0
+  cost allocations == 0
+{
+  if stride % 8 == 0 { 8 } else if stride % 4 == 0 { 4 } else if stride % 2 == 0 { 2 } else { 1 }
+}
+
+fn AddressTable.scale_by_memory(mut self, scaled: ScaledPointer) -> ssa.ValueId {
+  let scale = largest_memory_scale(scaled.stride)
+  let index = mut self.scale_index(scaled.index, factor: scaled.stride / scale)
+  mut self.simplifier.values.compute(
+    ssa.Operation.ElementAddress(base: scaled.base, index, stride: scale, offset: 0),
+  )
+}
+
+fn AddressTable.form(
+  mut self, located: LocatedAddress, displacements: Map[ssa.ValueId, Displacements], shared: Set[ssa.ValueId],
+) -> ssa.ValueId {
+  let (pointer, displacement, ..) = located
+  let Some(scaled) = copy self.scaled.get(pointer) else { return mut self.displace(pointer, displacement) }
+  if !is_memory_scale(scaled.stride) {
+    let element = if shared.contains(pointer) { pointer } else { mut self.scale_by_memory(scaled) }
+    return mut self.displace(element, displacement)
+  }
+  if displacement == 0 || displacements.get(pointer) != Some(Displacements.Only(displacement)) {
+    return mut self.displace(pointer, displacement)
+  }
+  let start = mut self.displace(scaled.base, displacement)
+  mut self.simplifier.values.compute(
+    ssa.Operation.ElementAddress(base: start, index: scaled.index, stride: scaled.stride, offset: 0),
+  )
 }
 
 fn is_linear_step(values: List[ssa.Value], operation: ssa.Operation) -> Bool {
@@ -256,27 +336,6 @@ fn AddressTable.locate(
     Some(located) => located
     None => LocatedAddress(pointer, displacement: 0, home: mut homes.find(self.values(), pointer))
   }
-}
-
-type Induction(header: ssa.BlockId, position: UInt64, step: UInt64)
-
-fn find_inductions(draft: ssa.Draft, flow: graph.Graph) -> Map[ssa.ValueId, Induction] {
-  var inductions: Map[ssa.ValueId, Induction] = [:]
-  for index, block in draft.blocks.enumerate() {
-    let header = ssa.BlockId(index)
-    if !flow.loops().heads_loop(header) { continue }
-    for position, parameter in block.parameters.enumerate() {
-      if ssa.width_of(draft.values, parameter) == Some(scalar.Width.Bits64)
-        && loop_motion.find_common_advance(
-          draft.values, draft.blocks, flow, header, scalar.Width.Bits64, parameter, position,
-        ) is Some(step)
-        && step != 0
-      {
-        mut inductions.insert(parameter, Induction(header, position, step))
-      }
-    }
-  }
-  own inductions
 }
 
 fn list_loop_operands(
@@ -344,12 +403,12 @@ fn AddressTable.find_induction(
 fn AddressTable.move_pointers(
   mut self,
   draft: ssa.Draft,
+  inductions: Map[ssa.ValueId, Induction],
   addressed: List[ssa.ValueId],
   homes: mut defining_blocks.DefiningBlocks,
   loop_pointers: mut LoopPointers,
   replacements: mut ssa.Renaming,
 ) -> Map[ssa.BlockId, List[MovingPointer]] {
-  let inductions = find_inductions(draft, loop_pointers.flow)
   var headers: Set[ssa.BlockId] = []
   for address in addressed {
     if self.located.get(address) is Some(located)
@@ -438,6 +497,7 @@ internal fn form_addresses(function: own checker.Function) -> Result[checker.Fun
   let draft = function.draft()
   if !draft.values.any(fn(value) { value is Computed(ElementAddress(..)) }) { return Ok(own function) }
   let numbers = find_numbers(draft)
+  let inductions = find_inductions(draft, function.graph())
   var homes = defining_blocks.DefiningBlocks.of(draft)
   var loop_pointers = LoopPointers(flow: function.graph(), of_headers: [:])
   var forms = AddressTable(
@@ -450,18 +510,23 @@ internal fn form_addresses(function: own checker.Function) -> Result[checker.Fun
     let Computed(ElementAddress(base, index: element, stride, offset)) = value else { continue }
     let start = forms.locate(mut homes, base)
     let located = mut forms.add_element(
-      mut homes, mut loop_pointers, numbers, base: start, index: element, stride, offset: offset.to_unsigned_bits(),
+      mut homes, mut loop_pointers, inductions, numbers, base: start, index: element, stride, offset: offset.to_unsigned_bits(),
       remaining_sums: max_split_sums,
     )
     mut forms.located.insert(address, located)
     mut addressed.push(address)
   }
   let displacements = forms.count_displacements(addressed)
+  let shared = forms.list_shared_across_loops(draft, loop_pointers)
   var replacements = ssa.Renaming.empty()
-  let moving = mut forms.move_pointers(draft, addressed, mut homes, mut loop_pointers, mut replacements)
+  let moving = mut forms.move_pointers(draft, inductions, addressed, mut homes, mut loop_pointers, mut replacements)
   for address, located in copy forms.located {
     if replacements.contains(address) { continue }
-    let formed = replacements.rename(mut forms.form(located, displacements))
+    let formed = if replacements.contains(located.pointer) {
+      mut forms.displace(replacements.rename(located.pointer), located.displacement)
+    } else {
+      mut forms.form(located, displacements, shared)
+    }
     if formed != address { mut replacements.insert(address, formed) }
   }
   if replacements.is_empty() { return Ok(own function) }
