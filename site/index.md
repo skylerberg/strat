@@ -374,8 +374,8 @@ database. A build does only the work that your edit made necessary.
 ::: tree-note
 ### One code database
 
-Every checkout and worktree shares the same results. A new worktree starts
-with everything already proven.
+Proofs, compiled functions, and test results are stored together. A new worktree
+starts from a copy, with everything already proven.
 :::
 
 ::: tree-note
