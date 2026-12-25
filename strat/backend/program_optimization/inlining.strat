@@ -16,42 +16,46 @@ use support.tables
 let frame_growth_limit: UInt64 = 4096
 let frame_growth_limit_of_recursion: UInt64 = 256
 
+public fn limit_frame_growth(grows_stack: Bool) -> UInt64
+  cost allocations == 0
+{
+  if grows_stack { frame_growth_limit_of_recursion } else { frame_growth_limit }
+}
+
 public type Candidate(
-  function: ssa.Function, bill: bills.Bill, best: bills.Estimate, passes_on: List[Bool], frame_bytes: UInt64, demand: price.Demand,
-  is_recursive: Bool,
+  function: ssa.Function, bill: bills.Bill, best: bills.Estimate, passes_on: List[Bool], frame_bytes: UInt64, is_recursive: Bool,
 )
 
-fn measure_frame(function: ssa.Function) -> Option[UInt64] {
+public fn measure_frame(function: ssa.Function) -> Option[UInt64] {
   var total: UInt64 = 0
   for (bytes, ..) in function.slots().entries() { total = integers.checked_add(total, bytes)? }
   Some(total)
 }
 
+public fn can_stand_in_caller(own_symbol: symbol.Symbol, function: ssa.Function) -> Bool {
+  !(function.signature().convention() is Cold | Variadic(_)) && !direct_calls.calls_any(function, fn(target) {
+    target == own_symbol || target == symbol.Symbol.Machine(symbol.MachineRoutine.ReadFramePointer)
+  })
+}
+
 public fn make_candidate(
-  own_symbol: symbol.Symbol, function: ssa.Function, bill: bills.Bill, demand: price.Demand, is_in_cycle: Bool,
+  own_symbol: symbol.Symbol, function: ssa.Function, bill: bills.Bill, is_in_cycle: Bool,
 ) -> Option[Candidate]
   uses Panic
 {
   let called = function.signature()
-  if called.convention() is Cold | Variadic(_) || direct_calls.calls_any(function, fn(target) {
-    target == own_symbol || target == symbol.Symbol.Machine(symbol.MachineRoutine.ReadFramePointer)
-  }) { return None }
+  if !can_stand_in_caller(own_symbol, function) { return None }
   let frame_bytes = measure_frame(function)?
   let best = bill.estimate(function, List.filled(constants.Known.Constant, count: called.parameters().length()), constants.Records.empty())
   let busiest = price.Place(occurrence: price.Occurrence.InLoop, share_of_step: 1.0)
-  if price.measure_surplus(called, busiest, best.saved_steps, best.bytes, moves_body: demand.has_only_call()) is None { return None }
+  if price.measure_surplus(called, busiest, best.saved_steps, best.bytes) is None { return None }
   Some(Candidate(
-    function: copy function, bill: copy bill, best, passes_on: arguments.list_parameters_passed_on(function, bill), frame_bytes, demand,
+    function: copy function, bill: copy bill, best, passes_on: arguments.list_parameters_passed_on(function, bill), frame_bytes,
     is_recursive: is_in_cycle,
   ))
 }
 
-public fn Candidate.follow_wrapper(own self, wrapper: price.Demand) -> Candidate {
-  if wrapper.has_only_call() { return own self }
-  own self with (demand: price.Demand(call_count: wrapper.call_count, is_retained: true))
-}
-
-type Offer(call: tables.Id[ssa.Node], callee: symbol.Symbol, growth: Float64, surplus: Float64)
+type Offer(call: tables.Id[ssa.Node], callee: symbol.Symbol, bytes: Float64, surplus: Float64)
 
 type Allowance(frame_bytes: UInt64, growth: Float64)
 
@@ -63,7 +67,7 @@ fn Allowance.spend(self, frame_bytes: UInt64, growth: Float64) -> Option[Allowan
 }
 
 fn Candidate.weigh(
-  self, call: tables.Id[ssa.Node], callee: symbol.Symbol, operands: List[tables.Id[ssa.Node]], place: price.Place, is_only_call_here: Bool, known: List[constants.Known],
+  self, call: tables.Id[ssa.Node], callee: symbol.Symbol, operands: List[tables.Id[ssa.Node]], place: price.Place, known: List[constants.Known],
   slots: arguments.PassedSlots, records: constants.Records,
 ) -> Option[Offer]
   uses Panic
@@ -80,14 +84,13 @@ fn Candidate.weigh(
     })
     if !is_passed_on { steps_of_filling += slots.steps_of_filling(known[operand.index]) }
   }
-  let moves_body = self.demand.has_only_call() && is_only_call_here
   let measure_surplus = fn(estimate: bills.Estimate) {
     let saved_steps = estimate.saved_steps + steps_of_filling / place.occurrence.runs()
-    price.measure_surplus(self.function.signature(), place, saved_steps, estimate.bytes, moves_body)
+    price.measure_surplus(self.function.signature(), place, saved_steps, estimate.bytes)
   }
   let _ = measure_surplus(self.best)?
   let estimate = self.bill.estimate(self.function, passed, records)
-  Some(Offer(call, callee, growth: if moves_body { 0.0 } else { estimate.bytes }, surplus: measure_surplus(estimate)?))
+  Some(Offer(call, callee, bytes: estimate.bytes, surplus: measure_surplus(estimate)?))
 }
 
 fn list_offers(
@@ -100,8 +103,6 @@ fn list_offers(
     entry.callee != own_symbol && candidates.get(entry.callee) is Some(candidate) && (may_recur || !candidate.is_recursive)
   })
   if direct.is_empty() { return [] }
-  var call_counts: Map[symbol.Symbol, UInt64] = [:]
-  for entry in direct { mut call_counts.get_or_insert(entry.callee, default: 0) += 1 }
   let times = bill.measure_times(caller, time_of)
   var records = constants.Records.empty()
   let known = constants.evaluate(caller, arguments: [], records)
@@ -113,7 +114,7 @@ fn list_offers(
     let (operator, operands) = caller.nodes().entries()[call.index]
     if !(operator is Call(callee: named, ..) && direct_calls.takes_the_same(named.signature(), candidate.function.signature())) { continue }
     let place = price.Place(occurrence, share_of_step: times.share_of_step[block.index])
-    if candidate.weigh(call, callee, operands, place, is_only_call_here: call_counts[callee] == 1, known, slots, records) is Some(offer) { mut offers.push(offer) }
+    if candidate.weigh(call, callee, operands, place, known, slots, records) is Some(offer) { mut offers.push(offer) }
   }
   mut offers.sort_by_stable(fn(first, second) { ordering.compare(second.surplus, first.surplus) })
   own offers
@@ -129,19 +130,19 @@ public fn inline_calls(
   var current = own caller
   var bill = bills.draw_up(current, own_symbol)
   var allowance = Allowance(
-    frame_bytes: if grows_stack { frame_growth_limit_of_recursion } else { frame_growth_limit }, growth: copy_price.limit_growth(bill.bytes),
+    frame_bytes: limit_frame_growth(grows_stack), growth: copy_price.limit_growth(bill.bytes),
   )
   var may_recur = true
   while true {
     var copies: Map[tables.Id[ssa.Node], view ssa.Function] = [:]
-    for (call, callee, growth, ..) in list_offers(current, own_symbol, candidates, may_recur, bill, time_of) {
+    for (call, callee, bytes, ..) in list_offers(current, own_symbol, candidates, may_recur, bill, time_of) {
       let candidate = candidates[callee]
-      let Some(reduced) = allowance.spend(candidate.frame_bytes, growth) else { continue }
+      let Some(reduced) = allowance.spend(candidate.frame_bytes, bytes) else { continue }
       allowance = reduced
       mut copies.insert(call, candidate.function)
     }
     if copies.is_empty() { break }
-    current = optimize(malformed.at_step(malformed.Step.InlineCalls, splicing.splice(own current, copies))?)?
+    current = optimize(malformed.at_step(malformed.Step.InlineCalls, splicing.splice(own current, splicing.Bodies.OfCalls(own copies)))?)?
     bill = bills.draw_up(current, own_symbol)
     may_recur = false
   }
