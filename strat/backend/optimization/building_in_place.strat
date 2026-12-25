@@ -45,27 +45,27 @@ fn is_before(first: definitions.Point, second: definitions.Point) -> Bool
   first.block != second.block || first.position < second.position
 }
 
-fn find_first_write(function: ssa.Function, writes: List[definitions.Point], copied: definitions.Point) -> Option[definitions.Point]
+fn find_first_touch(function: ssa.Function, touches: List[definitions.Point], copied: definitions.Point) -> Option[definitions.Point]
 {
   let flow = function.flow()
   if copied.block >= flow.block_count() { return None }
   var block: tables.Id[ssa.Block] = tables.Id(copied.block)
-  for write in writes
+  for touched in touches
     invariant block.index < flow.block_count()
   {
-    if write.block >= flow.block_count() { return None }
-    block = flow.dominators().join(block, tables.Id(write.block))
+    if touched.block >= flow.block_count() { return None }
+    block = flow.dominators().join(block, tables.Id(touched.block))
   }
   let blocks = function.blocks()
   let end = blocks.at(blocks.key(block.index)).effects.length()
-  let position = writes.fold(end, fn(earliest, write) { if write.block == block.index { ordering.min(earliest, write.position) } else { earliest } })
+  let position = touches.fold(end, fn(earliest, touched) { if touched.block == block.index { ordering.min(earliest, touched.position) } else { earliest } })
   Some(definitions.Point(block: block.index, position))
 }
 
-fn is_direct_write(access: memory.Access) -> Bool
+fn is_direct(access: memory.Access) -> Bool
   cost allocations == 0
 {
-  access.kind is Write && !(access.area is Beneath(_))
+  !(access.area is Beneath(_))
 }
 
 fn SlotCopy.takes_all_of(self, function: ssa.Function, area: memory.Area) -> Bool {
@@ -97,16 +97,7 @@ fn SlotCopy.has_reserved_target(self, function: ssa.Function) -> Bool {
   }
 }
 
-fn find_stretch(function: ssa.Function, writes: List[Touch], copied: SlotCopy) -> Option[stretches.Stretch]
-{
-  let first = find_first_write(function, writes.map(fn(touch) { touch.at }), copied.at)?
-  let stretch = stretches.find_closed_stretch(function, function.flow(), first, last: copied.at)?
-  let crossed = Set.from_elements(stretches.list_effects(function, stretch))
-  if writes.all(fn(touch) { crossed.contains(touch.node) }) { Some(own stretch) } else { None }
-}
-
-fn leaves_target_alone(function: ssa.Function, touches: List[Touch], stretch: stretches.Stretch, copied: SlotCopy) -> Bool {
-  let crossed = Set.from_elements(stretches.list_effects(function, stretch))
+fn leaves_target_alone(touches: List[Touch], crossed: Set[tables.Id[ssa.Node]], copied: SlotCopy) -> Bool {
   let written = memory.Area.Bytes(address: copy copied.written, count: copied.count)
   !touches.any(fn(touch) {
     crossed.contains(touch.node) && touch.access.area.object() != memory.Object.Slot(copied.slot)
@@ -122,20 +113,35 @@ fn starts_empty(flow: graph.Graph, touches: List[Touch], stretch: stretches.Stre
     })
 }
 
-fn can_build_in_place(
-  function: ssa.Function, touches: List[Touch], copied: SlotCopy,
-) -> Bool
-{
-  let writes = touches.filter(fn(touch) {
+fn list_slot_readers(
+  function: ssa.Function, addressed: tables.Table[ssa.Node, Option[tables.Id[ssa.Slot]]], slot: tables.Id[ssa.Slot],
+) -> List[tables.Id[ssa.Node]] {
+  function.blocks().entries().flat_map(fn(block) {
+    block.effects.filter(fn(effect) {
+      function.nodes().has(effect) && function.nodes().at(effect).operands.any(fn(operand) {
+        addressed.has(operand) && copy addressed.at(operand) == Some(slot)
+      })
+    })
+  })
+}
+
+fn can_build_in_place(function: ssa.Function, touches: List[Touch], copied: SlotCopy, readers: List[tables.Id[ssa.Node]]) -> Bool {
+  let own_touches = touches.filter(fn(touch) {
     touch.node != copied.node && !(touch.access.kind is Begin | End) && touch.access.area.object() == memory.Object.Slot(copied.slot)
   })
-  if writes.is_empty() || !writes.all(fn(touch) {
-    is_direct_write(touch.access) && is_before(touch.at, copied.at) && copied.takes_all_of(function, touch.access.area)
-  }) { return false }
-  let Some(stretch) = find_stretch(function, writes, copied) else { return false }
+  let fits = own_touches.all(fn(touch) {
+    is_direct(touch.access) && is_before(touch.at, copied.at) && copied.takes_all_of(function, touch.access.area)
+  })
+  if !fits || !own_touches.any(fn(touch) { touch.access.kind is Write }) || copied.written.object == memory.Object.Slot(copied.slot) {
+    return false
+  }
   let flow = function.flow()
-  let target_known = function.nodes().has(copied.target) && function.definition(copied.target).reaches(flow, stretch.first)
-  target_known && copied.has_aligned_target(function) && leaves_target_alone(function, touches, stretch, copied)
+  let Some(first) = find_first_touch(function, own_touches.map(fn(touch) { touch.at }), copied.at) else { return false }
+  let Some(stretch) = stretches.find_closed_stretch(function, flow, first, last: copied.at) else { return false }
+  let crossed = Set.from_elements(stretches.list_effects(function, stretch))
+  let is_target_known = function.nodes().has(copied.target) && function.definition(copied.target).reaches(flow, stretch.first)
+  is_target_known && readers.all(fn(reader) { reader == copied.node || crossed.contains(reader) })
+    && copied.has_aligned_target(function) && leaves_target_alone(touches, crossed, copied)
     && starts_empty(flow, touches, stretch, copied.slot)
     && (copied.has_reserved_target(function) || stretch.always_ends(function, flow))
 }
@@ -145,14 +151,19 @@ public fn build_in_place(function: own ssa.Function) -> Result[ssa.Function, che
 {
   let touches = list_touches(function)
   let exposures = exposure.find_exposures(function, readers: uses.Uses.of(function))
+  let addressed = exposure.find_addressed_slots(function)
+  let is_claim = fn(node: tables.Id[ssa.Node]) { function.nodes().has(node) && function.nodes().at(node).operator is Assume(_) }
   let candidates = touches.filter_map(fn(touch) { describe_copy(function, touch) })
   let chosen = candidates.find(fn(copied) {
-    exposures.has(copied.slot) && !(exposures.at(copied.slot) is Known)
-      && can_build_in_place(function, touches, copied)
+    exposures.has(copied.slot) && !(exposures.at(copied.slot) is Known) && can_build_in_place(
+      function, touches, copied, readers: list_slot_readers(function, addressed, copied.slot).filter(fn(reader) { !is_claim(reader) }),
+    )
   })
   let Some((node: copy_node, slot, target, ..)) = chosen else { return Ok(own function) }
+  var removed = Set.from_elements(list_slot_readers(function, addressed, slot).filter(is_claim))
+  mut removed.insert(copy_node)
   var draft = (own function).edit()
-  mut draft.remove_effects([copy_node])
+  mut draft.remove_effects(removed)
   for position in 0..draft.nodes.length() {
     let node = draft.nodes.key(position)
     if draft.nodes.at(node).operator == ssa.Operator.SlotAddress(slot) { mut draft.replaced.insert(node, target) }
