@@ -12,6 +12,7 @@ use backend.ssa.checking
 use backend.ssa.copy_price
 use backend.symbol
 use schedule
+use standard.ordering
 use support.tables
 
 fn name_defect(
@@ -180,7 +181,9 @@ fn list_bound(
   Ok(own bound)
 }
 
-type Benefit(saved_steps: Float64, is_in_loop: Bool)
+type Benefit(saved_steps: Float64, bytes: Float64, is_in_loop: Bool)
+
+let no_benefit: Benefit = Benefit(saved_steps: 0.0, bytes: 0.0, is_in_loop: false)
 
 fn Benefit.gain(self) -> Float64
   cost allocations == 0
@@ -192,17 +195,21 @@ type Forward(source: Position, target: Position, occurrence: price.Occurrence)
 
 type Benefits(within: Map[Position, Benefit], beneath: Map[Position, Benefit])
 
-fn gain_of(benefits: Map[Position, Benefit], position: Position) -> Float64
+fn benefit_of(benefits: Map[Position, Benefit], position: Position) -> Benefit
   cost allocations == 0
 {
-  if benefits.get(position) is Some(benefit) { benefit.gain() } else { 0.0 }
+  if benefits.get(position) is Some(benefit) { benefit } else { no_benefit }
 }
 
-fn Benefits.offer(mut self, forward: Forward) -> Bool {
-  let is_beneath = gain_of(self.beneath, forward.target) > gain_of(self.within, forward.target)
-  let Some(received) = (if is_beneath { self.beneath } else { self.within }).get(forward.target) else { return false }
-  let offered = Benefit(saved_steps: received.saved_steps, is_in_loop: received.is_in_loop || forward.occurrence is InLoop)
-  if offered.gain() <= gain_of(self.beneath, forward.source) { return false }
+fn Benefits.offer(mut self, forward: Forward, bytes_of_target: Float64) -> Bool {
+  let (within, beneath) = (benefit_of(self.within, forward.target), benefit_of(self.beneath, forward.target))
+  let received = if beneath.gain() > within.gain() { beneath } else { within }
+  if received.gain() <= 0.0 { return false }
+  let bytes_of_copy = if forward.source.function == forward.target.function { 0.0 } else { bytes_of_target }
+  let offered = Benefit(
+    saved_steps: received.saved_steps, bytes: bytes_of_copy + beneath.bytes, is_in_loop: received.is_in_loop || forward.occurrence is InLoop,
+  )
+  if offered.gain() <= benefit_of(self.beneath, forward.source).gain() { return false }
   mut self.beneath.insert(forward.source, offered)
   true
 }
@@ -259,14 +266,15 @@ fn find_benefits(members: Map[symbol.Symbol, Member], records: constants.Records
     let arguments = list_received(function.signature().parameters().length(), fn(parameter) {
       if parameter == position.parameter { Some(constants.Known.Constant) } else { None }
     })
-    let saved_steps = bill.estimate(function, arguments, records).saved_steps
+    let (bytes, saved_steps) = bill.estimate(function, arguments, records)
     if saved_steps > 0.0 {
-      mut benefits.within.insert(position, Benefit(saved_steps, is_in_loop: false))
+      mut benefits.within.insert(position, Benefit(saved_steps, bytes, is_in_loop: false))
       mut pending.push(position)
     }
   }
   while mut pending.try_pop() is Some(target) {
-    for forward in by_target.get(target).unwrap_or([]) { if mut benefits.offer(forward) { mut pending.push(forward.source) } }
+    let bytes = members[target.function].bill.bytes
+    for forward in by_target.get(target).unwrap_or([]) { if mut benefits.offer(forward, bytes) { mut pending.push(forward.source) } }
   }
   own benefits
 }
@@ -285,34 +293,78 @@ type Key(original: symbol.Symbol, arguments: List[constants.Known])
 
 type Family(targets: List[Target], growth: Float64)
 
-type Wanted(estimate: bills.Estimate, gain: Float64)
+type Price(bytes: Float64, bytes_beneath: Float64, saved_steps: Float64)
 
-type Copies(benefits: Benefits, families: Map[symbol.Symbol, Family], wanted: Map[Key, Wanted], created: Set[Key])
+fn Price.pays_for(self, runs: Float64) -> Bool
+  cost allocations == 0
+{
+  copy_price.measure_surplus(saved_steps: runs * self.saved_steps, added_bytes: self.bytes + self.bytes_beneath) is Some(_)
+}
+
+fn Benefits.price(self, key: Key, original: Member, records: constants.Records) -> Price
+  uses Panic
+{
+  var (bytes, saved_steps) = original.bill.estimate(original.function, key.arguments, records)
+  var bytes_beneath: Float64 = 0.0
+  for parameter, argument in key.arguments.enumerate() {
+    if argument is Varying { continue }
+    let beneath = benefit_of(self.beneath, Position(function: key.original, parameter))
+    saved_steps += beneath.gain()
+    bytes_beneath = ordering.max(bytes_beneath, beneath.bytes)
+  }
+  Price(bytes, bytes_beneath, saved_steps)
+}
+
+fn Benefits.choose_binding(self, key: own Key, original: Member, records: constants.Records) -> Binding
+  uses Panic
+{
+  let runs = price.Occurrence.InLoop.runs()
+  var bound = own key
+  var priced = self.price(bound, original, records)
+  for parameter in 0..bound.arguments.length() {
+    if bound.arguments[parameter] is Varying { continue }
+    let arguments = list_received(bound.arguments.length(), fn(other) { if other == parameter { None } else { copy bound.arguments.get(other) } })
+    let without = Key(original: bound.original, own arguments)
+    let rest = self.price(without, original, records)
+    let part = priced with (saved_steps: priced.saved_steps - rest.saved_steps)
+    if !part.pays_for(runs) && rest.pays_for(runs) {
+      bound = own without
+      priced = rest
+    }
+  }
+  Binding(key: own bound, price: priced)
+}
+
+type Binding(key: Key, price: Price)
+
+type Copies(
+  benefits: Benefits, families: Map[symbol.Symbol, Family], bindings: Map[Key, Binding], saved_steps: Map[Key, Float64], created: Set[Key],
+)
 
 fn Copies.request(mut self, call: Call, original: Member, records: constants.Records) -> Option[Target]
   uses Panic
 {
   let occurrence = call.occurrence?
-  let position_of = fn(parameter: UInt64) { Position(function: call.callee, parameter) }
   let arguments = list_received(call.arguments.length(), fn(parameter) {
-    let has_benefit = self.benefits.within.contains(position_of(parameter)) || self.benefits.beneath.contains(position_of(parameter))
+    let position = Position(function: call.callee, parameter)
+    let has_benefit = self.benefits.within.contains(position) || self.benefits.beneath.contains(position)
     if has_benefit && call.arguments.get(parameter) is Some(Known(value)) { Some(copy value) } else { None }
   })
   if arguments.all(fn(argument) { argument is Varying }) { return None }
-  let key = Key(original: call.callee, arguments: copy arguments)
-  if self.created.contains(key) { return None }
-  if !self.wanted.contains(key) {
-    mut self.wanted.insert(copy key, Wanted(estimate: original.bill.estimate(original.function, arguments, records), gain: 0.0))
+  let passed = Key(original: call.callee, own arguments)
+  if !self.bindings.contains(passed) {
+    let chosen = self.benefits.choose_binding(copy passed, original, records)
+    mut self.bindings.insert(copy passed, own chosen)
   }
-  var saved = self.wanted[key].estimate.saved_steps
-  for parameter, argument in arguments.enumerate() { if !(argument is Varying) { saved += gain_of(self.benefits.beneath, position_of(parameter)) } }
-  let wanted = mut self.wanted[key]
-  wanted.gain += occurrence.runs() * saved
-  let (estimate, gain) = copy wanted
+  let (key, price: priced) = copy self.bindings[passed]
+  if self.created.contains(key) { return None }
+  let saved = mut self.saved_steps.get_or_insert(copy key, default: 0.0)
+  saved += occurrence.runs() * priced.saved_steps
+  let total = priced with (saved_steps: saved)
   let family = mut self.families.get_or_insert(call.callee, default: Family(targets: [], growth: 0.0))
-  let grown = family.growth + estimate.bytes
-  if grown > copy_price.limit_growth(original.bill.bytes) || copy_price.measure_surplus(saved_steps: gain, added_bytes: estimate.bytes) is None { return None }
-  let target = Target(own arguments, function: symbol.derive_symbol("specialize", call.callee, offset: family.targets.length()))
+  let grown = family.growth + priced.bytes
+  if grown > copy_price.limit_growth(original.bill.bytes) || !total.pays_for(runs: 1.0) { return None }
+  let target = Target(arguments: copy key.arguments, function: symbol.derive_symbol("specialize", call.callee, offset: family.targets.length()))
   mut family.targets.push(copy target)
   family.growth = grown
   mut self.created.insert(own key)
@@ -348,7 +400,7 @@ public fn share_copies(
   for (name, definition) in own (clean_all(own unclean, worker_count, clean)?) { mut members.insert(name, Member.read(own definition, name, mut records)) }
   let bound = list_bound(members, find_common_arguments(members, demands), records)?
   for (name, definition) in own (clean_all(own bound, worker_count, clean)?) { mut members.insert(name, Member.read(own definition, name, mut records)) }
-  var copies = Copies(benefits: find_benefits(members, records), families: [:], wanted: [:], created: [])
+  var copies = Copies(benefits: find_benefits(members, records), families: [:], bindings: [:], saved_steps: [:], created: [])
   var pending: List[symbol.Symbol] = List.with_capacity(members.length())
   for name in members.keys() { mut pending.push(name) }
   var position: UInt64 = 0
