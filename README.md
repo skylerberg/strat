@@ -122,6 +122,7 @@ blocks. It skips a change that edits only the other files of `site/`.
 | `tools/strat-lint/` | Reports lint findings and fixes them |
 | `tools/strat-recheck/` | Checks each definition by itself against the code database and compares the result with the full check |
 | `tools/strat-show/` | Prints the signatures of a package, module, type, or definition |
+| `tools/macos-sysroot/` | The headers and the stub of `libSystem` that build programs for macOS on another system |
 | `tools/release/` | Shared archive packaging and GitHub release publishing scripts |
 | `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
 | `site/` | The pages of strat-lang.org and the script that builds them |
