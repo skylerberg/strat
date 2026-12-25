@@ -3,6 +3,7 @@ use backend.emission.naming
 use backend.ssa
 use backend.ssa.graph_walks
 use standard.collections
+use standard.numbers.integers
 
 internal let word_bytes: UInt64 = 8
 
@@ -16,7 +17,80 @@ type State[Fact] =
   | Unique(fact: Fact)
   | Unknown
 
-type Node = Value(value: ssa.ValueId) | Slot(slot: ssa.SlotId)
+type SlotWord(slot: ssa.SlotId, index: UInt64)
+
+type SlotCopy(target: instructions.SlotAddressOffset, source: instructions.SlotAddressOffset, bytes: UInt64)
+
+fn find_word(location: instructions.SlotAddressOffset) -> Option[SlotWord]
+  cost allocations == 0
+{
+  if location.offset % word_bytes != 0 { return None }
+  Some(SlotWord(slot: location.slot, index: location.offset / word_bytes))
+}
+
+fn SlotCopy.find_source(self, word: SlotWord) -> Option[SlotWord]
+  cost allocations == 0
+{
+  if self.target.slot != word.slot { return None }
+  let start = integers.checked_multiply(word.index, word_bytes)?
+  let distance = integers.checked_subtract(start, self.target.offset)?
+  if integers.checked_add(distance, word_bytes)? > self.bytes { return None }
+  find_word(instructions.SlotAddressOffset(slot: self.source.slot, offset: integers.checked_add(self.source.offset, distance)?))
+}
+
+fn read_slot_copy(values: List[instructions.Value], step: instructions.Step) -> Option[SlotCopy] {
+  let Copy(target, source, bytes) = step else { return None }
+  Some(SlotCopy(
+    target: instructions.extract_slot_offset(values, target.address)?,
+    source: instructions.extract_slot_offset(values, source.address)?,
+    bytes: instructions.constant_bits(values, bytes)?,
+  ))
+}
+
+type TrackedWord(position: UInt64, word: SlotWord)
+
+type TrackedWords(words: collections.Interner[SlotWord], by_slot: Map[ssa.SlotId, List[TrackedWord]])
+
+fn TrackedWords.include(mut self, word: SlotWord) {
+  let count = self.words.length()
+  let position = mut self.words.intern(word)
+  if position == count { mut self.by_slot.get_or_insert(word.slot, default: []).push(TrackedWord(position, word)) }
+}
+
+fn TrackedWords.list_words(self, slot: ssa.SlotId) -> List[TrackedWord] {
+  match self.by_slot.get(slot) {
+    Some(words) => copy words
+    None => []
+  }
+}
+
+fn list_loaded_words(values: List[instructions.Value], blocks: List[instructions.Block]) -> TrackedWords
+  uses RunForever
+{
+  var tracked = TrackedWords(words: collections.Interner.default(), by_slot: [:])
+  var copies: Map[ssa.SlotId, List[SlotCopy]] = [:]
+  for block in blocks {
+    for step in block.steps {
+      if step is Load(source, ..) && instructions.extract_slot_offset(values, source.address) is Some(location)
+        && find_word(location) is Some(word)
+      {
+        mut tracked.include(word)
+      }
+      if read_slot_copy(values, step) is Some(copied) { mut copies.get_or_insert(copied.target.slot, default: []).push(copied) }
+    }
+  }
+  var next: UInt64 = 0
+  while next < tracked.words.length() {
+    let word = tracked.words.at(next)
+    if copies.get(word.slot) is Some(arriving) {
+      for copied in arriving { if copied.find_source(word) is Some(source) { mut tracked.include(source) } }
+    }
+    next += 1
+  }
+  own tracked
+}
+
+type Node = Value(value: ssa.ValueId) | Word(index: UInt64)
 
 type Receiver =
   | Same(node: Node)
@@ -24,10 +98,11 @@ type Receiver =
 
 type Flow[Fact](
   values: List[State[Fact]],
-  slots: List[State[Fact]],
-  filled: Set[ssa.SlotId],
+  words: List[State[Fact]],
+  tracked: TrackedWords,
+  filled: Set[UInt64],
   from_values: graph_walks.Links[Receiver],
-  from_slots: graph_walks.Links[Receiver],
+  from_words: graph_walks.Links[Receiver],
   overwritten_sets: Set[naming.SetId],
   pending: List[Node],
 )
@@ -35,7 +110,7 @@ type Flow[Fact](
 fn Flow[Fact: Storable + Copyable].state(self, node: Node) -> State[Fact] {
   let present = match node {
     Value(value) => self.values.get(value.index)
-    Slot(slot) => self.slots.get(slot.index)
+    Word(index) => self.words.get(index)
   }
   match present {
     Some(state) => copy state
@@ -46,14 +121,14 @@ fn Flow[Fact: Storable + Copyable].state(self, node: Node) -> State[Fact] {
 fn Flow[Fact: Storable].connect(mut self, source: Node, receiver: Receiver) {
   match source {
     Value(value) => if value.index < self.from_values.owner_count() { mut self.from_values.add(value.index, receiver) }
-    Slot(slot) => if slot.index < self.from_slots.owner_count() { mut self.from_slots.add(slot.index, receiver) }
+    Word(index) => if index < self.from_words.owner_count() { mut self.from_words.add(index, receiver) }
   }
 }
 
 fn Flow[Fact: Storable].list_receivers(self, source: Node) -> List[Receiver] {
   match source {
     Value(value) => if value.index < self.from_values.owner_count() { self.from_values.list(value.index) } else { [] }
-    Slot(slot) => if slot.index < self.from_slots.owner_count() { self.from_slots.list(slot.index) } else { [] }
+    Word(index) => if index < self.from_words.owner_count() { self.from_words.list(index) } else { [] }
   }
 }
 
@@ -69,7 +144,7 @@ fn State[Fact: Storable + Copyable + Equal].meet(self, incoming: State[Fact]) ->
 fn Flow[Fact: Storable + Copyable + Equal].include(mut self, node: Node, incoming: State[Fact]) {
   let state = match node {
     Value(value) => mut self.values.get_mut(value.index)
-    Slot(slot) => mut self.slots.get_mut(slot.index)
+    Word(index) => mut self.words.get_mut(index)
   }
   if state is Some(present) {
     let joined = present.meet(incoming)
@@ -81,13 +156,13 @@ fn Flow[Fact: Storable + Copyable + Equal].include(mut self, node: Node, incomin
 }
 
 fn Flow[Fact: Storable + Copyable + Equal].load(
-  mut self, output: ssa.ValueId, through: State[Fact], offset: UInt64, follow: fn(Fact, UInt64) -> Loaded[Fact],
+  mut self, output: ssa.ValueId, through: State[Fact], offset: UInt64, follow: fn(Fact, UInt64, ssa.ValueId) -> Loaded[Fact],
 ) {
   let target = Node.Value(output)
   match through {
     Unseen => {}
     Unknown => mut self.include(target, State.Unknown)
-    Unique(fact) => match follow(fact, offset) {
+    Unique(fact) => match follow(fact, offset, output) {
       Nothing => mut self.include(target, State.Unknown)
       Known(loaded) => mut self.include(target, State.Unique(own loaded))
       StoredIn(value) => {
@@ -98,7 +173,7 @@ fn Flow[Fact: Storable + Copyable + Equal].load(
   }
 }
 
-fn Flow[Fact: Storable + Copyable + Equal].run(mut self, follow: fn(Fact, UInt64) -> Loaded[Fact])
+fn Flow[Fact: Storable + Copyable + Equal].run(mut self, follow: fn(Fact, UInt64, ssa.ValueId) -> Loaded[Fact])
   uses RunForever
 {
   while mut self.pending.try_pop() is Some(node) {
@@ -119,37 +194,53 @@ internal fn find_own_slot(places: collections.Interner[ssa.Place], named: naming
   }
 }
 
-type Overwritten = Nothing | FirstWord(slot: ssa.SlotId) | Partly(slot: ssa.SlotId) | Unresolved(location: naming.Location)
-
-fn find_overwritten(values: List[instructions.Value], target: naming.Access) -> Overwritten {
-  match instructions.extract_slot_offset(values, target.address) {
-    Some((slot, offset: 0)) => Overwritten.FirstWord(slot)
-    Some((slot, offset)) if offset < word_bytes => Overwritten.Partly(slot)
-    Some(_) => Overwritten.Nothing
-    None => Overwritten.Unresolved(target.location)
-  }
+fn Flow[Fact: Storable + Copyable + Equal].forget_slot(mut self, slot: ssa.SlotId) {
+  for (position, ..) in self.tracked.list_words(slot) { mut self.include(Node.Word(position), State.Unknown) }
 }
 
 fn Flow[Fact: Storable + Copyable + Equal].forget(mut self, places: collections.Interner[ssa.Place], named: naming.PlaceId) {
-  if find_own_slot(places, named) is Some(slot) { mut self.include(Node.Slot(slot), State.Unknown) }
+  if find_own_slot(places, named) is Some(slot) { mut self.forget_slot(slot) }
+}
+
+fn Flow[Fact: Storable + Copyable + Equal].forget_location(mut self, names: naming.Names, location: naming.Location) {
+  match location {
+    One(place) => mut self.forget(names.places, place)
+    OneOf(set) => if set.index < names.sets.count() && mut self.overwritten_sets.insert_new(set) {
+      for place in names.sets.at(set) { mut self.forget(names.places, place) }
+    }
+  }
+}
+
+type Content = Unnamed | Stored(value: ssa.ValueId) | Copied(word: SlotWord)
+
+fn overlaps(index: UInt64, offset: UInt64, bytes: Option[UInt64]) -> Bool
+  cost allocations == 0
+{
+  let Some(start) = integers.checked_multiply(index, word_bytes) else { return true }
+  if start >= offset {
+    let Some(count) = bytes else { return true }
+    start - offset < count
+  } else {
+    offset - start < word_bytes
+  }
 }
 
 fn Flow[Fact: Storable + Copyable + Equal].overwrite(
-  mut self, names: naming.Names, overwritten: Overwritten, source: Option[Node],
+  mut self, location: instructions.SlotAddressOffset, bytes: Option[UInt64], find_content: fn(SlotWord) -> Content,
 ) {
-  match overwritten {
-    Nothing => {}
-    FirstWord(slot) => match source {
-      Some(node) => {
-        mut self.filled.insert(slot)
-        mut self.connect(source: node, receiver: Receiver.Same(Node.Slot(slot)))
-      }
-      None => mut self.include(Node.Slot(slot), State.Unknown)
+  for (position, word) in self.tracked.list_words(location.slot) {
+    if !overlaps(word.index, location.offset, bytes) { continue }
+    let source: Option[Node] = match find_content(word) {
+      Unnamed => None
+      Stored(value) => Some(Node.Value(value))
+      Copied(origin) => self.tracked.words.index_of(origin).map(fn(origin_position) { Node.Word(origin_position) })
     }
-    Partly(slot) => mut self.include(Node.Slot(slot), State.Unknown)
-    Unresolved(One(place)) => mut self.forget(names.places, place)
-    Unresolved(OneOf(set)) => if set.index < names.sets.count() && mut self.overwritten_sets.insert_new(set) {
-      for place in names.sets.at(set) { mut self.forget(names.places, place) }
+    match source {
+      Some(node) => {
+        mut self.filled.insert(position)
+        mut self.connect(source: node, receiver: Receiver.Same(Node.Word(position)))
+      }
+      None => mut self.include(Node.Word(position), State.Unknown)
     }
   }
 }
@@ -166,7 +257,7 @@ fn find_addressed_slot(values: List[instructions.Value], address: ssa.ValueId) -
 }
 
 fn Flow[Fact: Storable + Copyable + Equal].escape(mut self, values: List[instructions.Value], value: ssa.ValueId) {
-  if find_addressed_slot(values, value) is Some(slot) { mut self.include(Node.Slot(slot), State.Unknown) }
+  if find_addressed_slot(values, value) is Some(slot) { mut self.forget_slot(slot) }
 }
 
 fn Flow[Fact: Storable + Copyable + Equal].escape_through_values(
@@ -188,25 +279,37 @@ fn Flow[Fact: Storable + Copyable + Equal].write(
   match step {
     Store(target, value) => {
       mut self.escape(values, value)
-      mut self.overwrite(names, find_overwritten(values, target), source: Some(Node.Value(value)))
-    }
-    Copy(target, source, bytes) => {
-      let copied = instructions.constant_bits(values, bytes)
-      if copied == Some(0) { return }
-      let copied_slot: Option[Node] = match instructions.extract_slot_offset(values, source.address) {
-        Some((slot, offset: 0)) if copied is Some(count) && count >= word_bytes => Some(Node.Slot(slot))
-        _ => None
+      match instructions.extract_slot_offset(values, target.address), values.get(value.index) {
+        Some(location), Some(stored) => mut self.overwrite(
+          location, bytes: Some(stored.type().bytes()),
+          find_content: fn(word) { if find_word(location) == Some(word) { Content.Stored(value) } else { Content.Unnamed } },
+        )
+        _, _ => mut self.forget_location(names, target.location)
       }
-      mut self.overwrite(names, find_overwritten(values, target), source: copied_slot)
     }
-    Exchange(first, second, ..) => {
-      mut self.overwrite(names, find_overwritten(values, first), source: None)
-      let other = naming.Access(address: second, location: copy first.location)
-      mut self.overwrite(names, find_overwritten(values, other), source: None)
+    Copy(target, bytes, ..) => {
+      let copied = read_slot_copy(values, step)
+      match instructions.extract_slot_offset(values, target.address) {
+        Some(location) => mut self.overwrite(
+          location, bytes: instructions.constant_bits(values, bytes),
+          find_content: fn(word) {
+            if copied is Some(slot_copy) && slot_copy.find_source(word) is Some(origin) { Content.Copied(origin) } else { Content.Unnamed }
+          },
+        )
+        None => mut self.forget_location(names, target.location)
+      }
+    }
+    Exchange(first, second, bytes) => {
+      for address in [first.address, second] {
+        match instructions.extract_slot_offset(values, address) {
+          Some(location) => mut self.overwrite(location, bytes: Some(bytes.count), find_content: fn(_) { Content.Unnamed })
+          None => mut self.forget_location(names, first.location)
+        }
+      }
     }
     AccessAtomically(target, ..) => {
       for position in 0..step.operand_count() { mut self.escape(values, step.operand(position)) }
-      mut self.overwrite(names, find_overwritten(values, target), source: None)
+      mut self.forget_location(names, target.location)
     }
     Call(arguments, ..) => {
       for argument in arguments {
@@ -225,10 +328,10 @@ fn Flow[Fact: Storable + Copyable + Equal].write(
 fn Flow[Fact: Storable + Copyable].read(mut self, values: List[instructions.Value], step: instructions.Step) {
   match step {
     Load(output, source) => {
-      if instructions.extract_slot_offset(values, source.address) is Some((slot, offset: 0))
-        && !(self.state(Node.Slot(slot)) is Unknown)
+      if instructions.extract_slot_offset(values, source.address) is Some(location) && find_word(location) is Some(word)
+        && self.tracked.words.index_of(word) is Some(index) && !(self.state(Node.Word(index)) is Unknown)
       {
-        mut self.connect(source: Node.Slot(slot), receiver: Receiver.Same(Node.Value(output)))
+        mut self.connect(source: Node.Word(index), receiver: Receiver.Same(Node.Value(output)))
       } else {
         let (base, offset) = instructions.split_address(values, replacements: [:], source.address)
         mut self.connect(source: Node.Value(base), receiver: Receiver.LoadedThrough(output, offset))
@@ -259,10 +362,9 @@ fn Flow[Fact: Storable + Copyable].start(mut self) {
   for index, state in self.values.enumerate() {
     if !(state is Unseen) { mut self.pending.push(Node.Value(ssa.ValueId(index))) }
   }
-  for index in 0..self.slots.length() {
-    let slot = ssa.SlotId(index)
-    if !self.filled.contains(slot) { self.slots[index] = State.Unknown }
-    if !(self.slots[index] is Unseen) { mut self.pending.push(Node.Slot(slot)) }
+  for index in 0..self.words.length() {
+    if !self.filled.contains(index) { self.words[index] = State.Unknown }
+    if !(self.words[index] is Unseen) { mut self.pending.push(Node.Word(index)) }
   }
 }
 
@@ -270,19 +372,21 @@ internal fn propagate_slot_facts[Fact: Storable + Copyable + Equal](
   names: naming.Names,
   values: List[instructions.Value],
   blocks: List[instructions.Block],
-  slot_count: UInt64,
   known: List[Option[Fact]],
-  follow: fn(Fact, UInt64) -> Loaded[Fact],
+  follow: fn(Fact, UInt64, ssa.ValueId) -> Loaded[Fact],
 ) -> List[Option[Fact]]
   uses RunForever
 {
   if known.all(fn(fact) { fact is None }) { return copy known }
+  let tracked = list_loaded_words(values, blocks)
+  let word_count = tracked.words.length()
   var flow = Flow(
     values: describe_states(known, blocks),
-    slots: List.filled(State.Unseen, count: slot_count),
+    words: List.filled(State.Unseen, count: word_count),
+    own tracked,
     filled: [],
     from_values: graph_walks.Links.over(values.length()),
-    from_slots: graph_walks.Links.over(slot_count),
+    from_words: graph_walks.Links.over(word_count),
     overwritten_sets: [],
     pending: [],
   )
