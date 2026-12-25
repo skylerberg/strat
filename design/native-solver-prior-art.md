@@ -132,6 +132,8 @@ estimate. Z3 needs about a tenth of its limit on these queries.
 | Half of the budget without early instances, then half with them | 7.5 | Rejected. Twice the budget gives 4.0. |
 | A learned unit clause keeps the decisions | 10.25 | Rejected. A return to level 0 acts as a restart. |
 | One price in time for every unit of effort | 8.25 | Rejected |
+| Decide only the clauses that the model violates | 14.0 | Not adopted. `h-1038` and `h-4593` improve, and queries with products lose facts that nothing decided. |
+| The same, but decide every clause before an examination of products | 11.75 | Not adopted. The cause of the remaining losses is unknown. |
 
 An early instance helps only if its cost is small when it is irrelevant.
 
@@ -139,7 +141,7 @@ An early instance helps only if its cost is small when it is irrelevant.
 
 Values that differ, incremental matching and the repair of products are done.
 
-1. Decide only what the model violates, so that an irrelevant clause is free.
+1. Find why queries are lost when only violated clauses are decided.
 2. Draw instances during the search.
 
 ## Tests of prior art
