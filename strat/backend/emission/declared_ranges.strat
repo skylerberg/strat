@@ -1,0 +1,185 @@
+use backend.emission.declared_behavior
+use backend.emission.function_bodies
+use backend.emission.held_addresses
+use backend.emission.instructions
+use backend.emission.naming
+use backend.emission.slot_facts
+use backend.signature
+use backend.ssa
+use standard.numbers.integers
+
+type ParameterAddress(parameter: UInt64, offset: UInt64)
+
+type BoundedParameters(ranges: List[List[Permitted]])
+
+type Permitted(range: signature.ByteRange, access: signature.Access)
+
+fn bound_parameters(described: signature.Signature) -> BoundedParameters {
+  BoundedParameters(ranges: List.generate(described.parameters().length(), fn(parameter) {
+    var ranges: List[Permitted] = []
+    for effect in described.effects() {
+      if effect.place.addressed_parameter() != Some(parameter) { continue }
+      let Some(range) = described.addressed_range(effect) else { return [] }
+      mut ranges.push(Permitted(range, access: effect.access))
+    }
+    ranges
+  }))
+}
+
+fn BoundedParameters.bounds(self, parameter: UInt64) -> Bool {
+  self.ranges.get(parameter) is Some(permitted) && !permitted.is_empty()
+}
+
+fn holds(outer: signature.ByteRange, inner: signature.ByteRange) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  inner.offset >= outer.offset && inner.length <= outer.length && inner.offset - outer.offset <= outer.length - inner.length
+}
+
+fn BoundedParameters.permits(self, parameter: UInt64, bytes: signature.ByteRange, action: declared_behavior.Action) -> Bool {
+  let Some(permitted) = self.ranges.get(parameter) else { return true }
+  bytes.length == 0 || permitted.is_empty() || permitted.any(fn(declared) {
+    holds(outer: declared.range, inner: bytes) && (action is Read || !(declared.access is Read))
+  })
+}
+
+type AddressOrigins(of_values: List[Option[ParameterAddress]])
+
+fn AddressOrigins.find(self, value: ssa.ValueId) -> Option[ParameterAddress] { copy self.of_values.get(value.index)? }
+
+fn trace_origins(body: function_bodies.Body, loaded: Map[ssa.ValueId, ssa.ValueId]) -> AddressOrigins {
+  var parameters: Map[ssa.ValueId, UInt64] = [:]
+  for index, parameter in body.parameters.enumerate() { mut parameters.insert(parameter, index) }
+  var origins = AddressOrigins(of_values: List.with_capacity(body.values.length()))
+  for index, value in body.values.enumerate() {
+    let identifier = ssa.ValueId(index)
+    let origin = match value {
+      Parameter(_) => match parameters.get(identifier) {
+        Some(parameter) => Some(ParameterAddress(parameter, offset: 0))
+        None => None
+      }
+      Computed(ElementAddress(base, index: element, stride, offset)) => match origins.find(base) {
+        Some(address) if instructions.constant_bits(body.values, element) is Some(bits) => {
+          let distance = integers.wrapping_add(integers.wrapping_multiply(bits, stride), offset.to_unsigned_bits())
+          Some(address with (offset: integers.wrapping_add(address.offset, distance)))
+        }
+        _ => None
+      }
+      Output(_) => match loaded.get(identifier) {
+        Some(stored) => origins.find(stored)
+        None => None
+      }
+      Computed(_) => None
+    }
+    mut origins.of_values.push(origin)
+  }
+  own origins
+}
+
+fn keeps_bounded_address(body: function_bodies.Body, bounded: BoundedParameters, origins: AddressOrigins) -> Bool {
+  body.blocks.any(fn(block) {
+    block.steps.any(fn(step) {
+      step is Store(value, ..) && origins.find(value) is Some(address) && bounded.bounds(address.parameter)
+    })
+  })
+}
+
+fn trace_loaded_words(body: function_bodies.Body) -> Map[ssa.ValueId, ssa.ValueId] {
+  let words = held_addresses.index_borrowers(body)
+  var loaded: Map[ssa.ValueId, ssa.ValueId] = [:]
+  for block in body.blocks {
+    for step in block.steps {
+      let Load(output, source) = step else { continue }
+      let Some((slot, offset)) = instructions.extract_slot_offset(body.values, source.address) else { continue }
+      if offset % slot_facts.word_bytes == 0
+        && words.get(slot) is Some(held)
+        && held.get(offset / slot_facts.word_bytes) is Some(Some(stored))
+        && body.values.get(stored.index) is Some(written)
+        && body.values.get(output.index) is Some(read)
+        && written.type() == read.type()
+      {
+        mut loaded.insert(output, stored)
+      }
+    }
+  }
+  loaded
+}
+
+fn names_element(places: naming.Names, place: naming.PlaceId) -> Bool {
+  !(naming.find_place(places.places, place) is Some(named) && !named.path.contains(signature.PathStep.Elements))
+}
+
+type Reached(address: ParameterAddress, length: UInt64, action: declared_behavior.Action)
+
+fn find_reached(
+  names: naming.Names, origins: AddressOrigins, target: naming.Access, length: UInt64, action: declared_behavior.Action,
+) -> Option[Reached] {
+  let One(place) = target.location else { return None }
+  if names_element(names, place) { return None }
+  Some(Reached(address: origins.find(target.address)?, length, action))
+}
+
+fn list_reached(body: function_bodies.Body, origins: AddressOrigins, step: instructions.Step) -> List[Reached] {
+  let names = body.names
+  let measure = fn(value: ssa.ValueId) {
+    match body.values.get(value.index) {
+      Some(held) => held.type().bytes()
+      None => 0
+    }
+  }
+  let reached = fn(target: naming.Access, length: UInt64, action: declared_behavior.Action) {
+    match find_reached(names, origins, target, length, action) {
+      Some(access) => [access]
+      None => []
+    }
+  }
+  match step {
+    Load(output, source) => reached(source, measure(output), declared_behavior.Action.Read)
+    Store(target, value) => reached(target, measure(value), declared_behavior.Action.Change)
+    AccessAtomically(output, target, ..) => reached(target, measure(output), declared_behavior.Action.Change)
+    Copy(target, source, bytes) => {
+      let length = instructions.constant_bits(body.values, bytes).unwrap_or(0)
+      var accesses = reached(source, length, declared_behavior.Action.Read)
+      mut accesses.append(reached(target, length, declared_behavior.Action.Change))
+      own accesses
+    }
+    Call(callee, arguments, ..) if names.header.knows(callee) => {
+      let called = names.header.signature(callee)
+      var accesses: List[Reached] = []
+      for effect in called.effects() {
+        let Some((offset, length)) = called.addressed_range(effect) else { continue }
+        let Some(parameter) = effect.place.addressed_parameter() else { continue }
+        let Some(Pointing(value, referents)) = arguments.get(parameter) else { continue }
+        if referents.any(fn(referent) { names_element(names, referent.place()) }) { continue }
+        let Some(passed) = origins.find(value) else { continue }
+        let address = passed with (offset: integers.wrapping_add(passed.offset, offset))
+        let action = if effect.access is Read { declared_behavior.Action.Read } else { declared_behavior.Action.Change }
+        mut accesses.push(Reached(address, length, action))
+      }
+      own accesses
+    }
+    Assume(..) | Trap(..) | Allocate(..) | Adopt(..) | Free(..) | Discard(_) | Call(..) => []
+  }
+}
+
+internal fn find_access_outside(body: function_bodies.Body) -> Option[declared_behavior.Undeclared] {
+  let bounded = bound_parameters(body.names.header.function.signature)
+  if bounded.ranges.all(fn(permitted) { permitted.is_empty() }) { return None }
+  var origins = trace_origins(body, loaded: [:])
+  if keeps_bounded_address(body, bounded, origins) { origins = trace_origins(body, loaded: trace_loaded_words(body)) }
+  for block, written in body.blocks.enumerate() {
+    for step in written.steps {
+      for (address: (parameter, offset), length, action) in list_reached(body, origins, step) {
+        if !bounded.permits(parameter, signature.ByteRange(offset, length), action) {
+          let place = ssa.Place(
+            root: ssa.RegionRoot.ParameterMemory(parameter), path: [signature.PathStep.Bytes(offset, length)],
+            extent: signature.Extent.Exact,
+          )
+          return Some(declared_behavior.Undeclared.Access(place: copy place, origin: own place, action, block: ssa.BlockId(block)))
+        }
+      }
+    }
+  }
+  None
+}
