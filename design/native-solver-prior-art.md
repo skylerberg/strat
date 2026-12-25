@@ -402,3 +402,20 @@ the bounds of factors times the known signs, and then larger limits by size.
 - An equation without a unit coefficient was set aside and not simplified by
   the definitions found after it. `a * b = 2^64 * b` stayed although `a = 2^64`
   was known, and the search split on the sign of `a` without end.
+
+## Which ways to examine a product are needed
+
+Each way is one entry of a list, so each was removed alone and tried on 820
+saved queries, of which 742 are proven with all of them.
+
+| Removed | Lost | Gained | Unit tests that fail |
+|---|---|---|---|
+| Products by the limits of a factor | 0 | 4 | 0 |
+| Squares | 0 | 0 | 1 |
+| New products | 0 | 0 | 2 |
+| Cuts by signs | 4 | 5 | |
+| Factor bounds by signs | 6 | 4 | |
+| Pairs with a mentioned product | 10 | 5 | |
+
+The products by limits are removed. Squares and new products stay: the saved
+queries do not contain what they prove, and the unit tests do.
