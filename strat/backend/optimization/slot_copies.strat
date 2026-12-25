@@ -1,6 +1,5 @@
 use backend.optimization.addresses
 use backend.optimization.contents_origins
-use backend.optimization.dead_stores
 use backend.optimization.escapes
 use backend.optimization.expressions
 use backend.optimization.progress
@@ -8,6 +7,7 @@ use backend.optimization.rewriting
 use backend.optimization.slot_cells
 use backend.optimization.step_flags
 use backend.optimization.unused_steps
+use backend.signature
 use backend.ssa
 use backend.ssa.checker
 use backend.ssa.compaction
@@ -86,6 +86,87 @@ fn is_region_marked(marks: List[Bool], region: ssa.RegionId) -> Bool
   region.index < marks.length() && marks[region.index]
 }
 
+fn is_byte_offset_path(path: List[signature.PathStep]) -> Bool
+  cost time O(path.length())
+  cost allocations == 0
+{
+  for step in path {
+    if !(step is Bytes(..)) {
+      return false
+    }
+  }
+  true
+}
+
+fn is_slot_marked(marks: List[Bool], slot: ssa.SlotId) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  slot.index < marks.length() && marks[slot.index]
+}
+
+fn map_slot_owners(draft: ssa.Draft) -> List[UInt64] {
+  let region_count = draft.regions.length()
+  let slot_count = draft.header.slots.length()
+  if region_count == 0 || slot_count == 0 {
+    return []
+  }
+  let unowned = region_count + 1
+  var owners: List[UInt64] = List.filled(unowned, count: slot_count)
+  for region_index, region in draft.regions.enumerate()
+    invariant owners.length() == slot_count
+  {
+    for place in region.places
+      invariant owners.length() == slot_count
+    {
+      if place.root is SlotMemory(slot)
+        && slot.index < slot_count
+        && is_byte_offset_path(place.path)
+      {
+        let current = owners[slot.index]
+        if current == unowned {
+          owners[slot.index] = region_index
+        } else if current != region_index {
+          owners[slot.index] = region_count
+        }
+      }
+    }
+  }
+  own owners
+}
+
+fn find_isolated_single_slots(draft: ssa.Draft, owners: List[UInt64]) -> List[Option[ssa.SlotId]] {
+  let region_count = draft.regions.length()
+  var isolated: List[Option[ssa.SlotId]] = List.filled(None, count: region_count)
+  for region_index, region in draft.regions.enumerate()
+    invariant isolated.length() == region_count
+  {
+    let Some(first) = region.places.first() else {
+      continue
+    }
+    let SlotMemory(slot) = first.root else {
+      continue
+    }
+    if slot.index >= owners.length() || owners[slot.index] != region_index {
+      continue
+    }
+    var single_slot = true
+    for place in region.places {
+      match place.root {
+        SlotMemory(other) if other == slot && is_byte_offset_path(place.path) => {}
+        _ => {
+          single_slot = false
+          break
+        }
+      }
+    }
+    if single_slot {
+      isolated[region_index] = Some(slot)
+    }
+  }
+  own isolated
+}
+
 fn region_single_slot(regions: List[ssa.Region], region: ssa.RegionId) -> Option[ssa.SlotId]
   cost allocations == 0
 {
@@ -104,7 +185,7 @@ fn region_single_slot(regions: List[ssa.Region], region: ssa.RegionId) -> Option
             }
           }
         }
-        if !dead_stores.is_byte_offset_path(place.path) {
+        if !is_byte_offset_path(place.path) {
           return None
         }
       }
@@ -620,7 +701,7 @@ fn analyze_slot_copy(
     return None
   }
   let source_place = slot_cells.locate_place(draft, address: source)?
-  if source_place.offset != 0 || dead_stores.is_slot_marked(escaped, source_place.slot) {
+  if source_place.offset != 0 || is_slot_marked(escaped, source_place.slot) {
     return None
   }
   let slot_info = draft.header.slots.get(source_place.slot.index)?
@@ -913,7 +994,7 @@ fn ClaimedRegions.claim(mut self, candidate: SlotCopyCandidate) {
 internal fn find_slot_copy_candidates(function: checker.Function, positions: List[step_flags.StepPosition]) -> Option[SelectedSlotCopies] {
   let draft = function.draft()
   let escaped = escapes.find_address_holders(function).list_escaping_slots(tolerates: fn(holder) { holder is Borrower | Keeper })
-  let isolated_slots = dead_stores.find_isolated_single_slots(draft, dead_stores.map_slot_owners(draft, storage_only: true))
+  let isolated_slots = find_isolated_single_slots(draft, map_slot_owners(draft))
   var eligible: List[step_flags.StepPosition] = []
   for position in positions {
     let Some(block) = draft.blocks.get(position.block) else {
@@ -931,7 +1012,7 @@ internal fn find_slot_copy_candidates(function: checker.Function, positions: Lis
     let Some(source_place) = slot_cells.locate_place(draft, address: source) else {
       continue
     }
-    if source_place.offset != 0 || dead_stores.is_slot_marked(escaped, source_place.slot) {
+    if source_place.offset != 0 || is_slot_marked(escaped, source_place.slot) {
       continue
     }
     let Some(slot_info) = draft.header.slots.get(source_place.slot.index) else {
@@ -952,7 +1033,7 @@ internal fn find_slot_copy_candidates(function: checker.Function, positions: Lis
     return None
   }
   let layout = step_flags.build_step_layout(draft.blocks)?
-  let demands = unused_steps.find_demands(draft, own layout)
+  let demands = unused_steps.find_demands(draft, own layout, unread: [])
   let index = index_slot_copies(draft)
   let is_endless = progress.find_endless_latches(function)
   var claimed = ClaimedRegions(
@@ -1359,12 +1440,9 @@ fn apply_slot_copy_candidates(
 }
 
 internal fn optimize_private_slots(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
-  if function.draft().header.slots.is_empty() {
-    return Ok(own function)
-  }
-  var current = dead_stores.eliminate_dead_stores(own function)?
+  if collect_slot_copy_positions(function.draft()).is_empty() { return Ok(own function) }
+  var current = unused_steps.remove_unused_steps(own function)?
   var positions = collect_slot_copy_positions(current.draft())
-  var changed = false
   while !positions.is_empty()
     decreases positions.length()
   {
@@ -1372,12 +1450,11 @@ internal fn optimize_private_slots(function: own checker.Function) -> Result[che
       break
     }
     current = apply_slot_copy_candidates(own current, own selected_copies)?
-    changed = true
     let remaining = collect_slot_copy_positions(current.draft())
     if remaining.length() >= positions.length() {
       break
     }
     positions = own remaining
   }
-  if changed { dead_stores.eliminate_dead_stores(own current) } else { Ok(own current) }
+  Ok(own current)
 }
