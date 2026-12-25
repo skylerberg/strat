@@ -1,0 +1,171 @@
+use backend.optimization.outcomes
+use backend.ssa
+use backend.ssa.block_copies
+use backend.ssa.checking
+use backend.ssa.copy_price
+use backend.ssa.costs
+use backend.ssa.frequencies
+use backend.ssa.graph
+use backend.ssa.meeting_blocks
+use backend.ssa.uses
+use backend.symbol
+use support.tables
+
+let longest_stretch: UInt64 = 8
+
+type Way =
+  | Decided(position: UInt64)
+  | Selected(edge: graph.IncomingEdge)
+
+type Detour(way: Way, edges: List[graph.IncomingEdge])
+
+type DecidedJoin(block: tables.Id[ssa.Block], detours: List[Detour], is_always_passed: Bool)
+
+fn reenters_loop(function: ssa.Function, header: tables.Id[ssa.Block], target: tables.Id[ssa.Block]) -> Bool {
+  let nest = function.flow().loops()
+  nest.heads_loop(header) && nest.encloses(header, target)
+}
+
+fn find_way(function: ssa.Function, block: ssa.Block, edge: graph.IncomingEdge) -> Option[Way] {
+  let source = function.blocks().entries().get(edge.source.index)?
+  let entering = Some(outcomes.Entering(parameters: block.parameters, arguments: source.exit.edges.get(edge.position)?.arguments))
+  match outcomes.find_outcome(function.nodes(), copy block.exit.operands.first()?, entering)? {
+    Settled(bits) => Some(Way.Decided(outcomes.position_taken(block.exit.kind, bits)))
+    Between(..) => if outcomes.meets_in_one_block(block.exit) { None } else { Some(Way.Selected(edge)) }
+  }
+}
+
+fn leaves_the_loop_of(function: ssa.Function, join: tables.Id[ssa.Block], exit: ssa.Exit, way: Way) -> Bool {
+  match way {
+    Decided(position) => exit.edges.get(position) is Some(edge) && !reenters_loop(function, join, edge.target)
+    Selected(_) => !function.flow().loops().heads_loop(join)
+  }
+}
+
+fn find_decided_join(function: ssa.Function, join: tables.Id[ssa.Block]) -> Option[DecidedJoin]
+  requires function.blocks().knows(join)
+{
+  let block = function.block(join)
+  if !(block.exit.kind is Branch | Switch(..)) || block.parameters.is_empty() { return None }
+  var detours: Map[Way, List[graph.IncomingEdge]] = [:]
+  var is_always_passed = true
+  for edge in function.flow().incoming(join) {
+    if find_way(function, block, edge) is Some(way) && leaves_the_loop_of(function, join, block.exit, way) {
+      mut detours.get_or_insert(way, []).push(edge)
+    } else {
+      is_always_passed = false
+    }
+  }
+  if detours.is_empty() { return None }
+  var listed: List[Detour] = []
+  for (key: way, value: edges) in detours { mut listed.push(Detour(way, edges: copy edges)) }
+  Some(DecidedJoin(block: join, detours: own listed, is_always_passed))
+}
+
+type CopiedBytes(of_blocks: tables.Table[ssa.Block, Float64])
+
+fn measure_copied_bytes(function: ssa.Function) -> CopiedBytes
+  uses Panic
+{
+  let nodes = function.nodes()
+  let readers = uses.Uses.of(function)
+  let meeting = meeting_blocks.find_meeting_blocks(function)
+  let placed = meeting_blocks.place_effects(function)
+  var of_blocks: tables.Table[ssa.Block, Float64] = tables.Table.filled(0.0, count: function.blocks().length())
+  for position in 0..nodes.length() {
+    let node = nodes.key(position)
+    let Some(block) = (copy placed.at(node)).or(copy meeting.at(node)) else { continue }
+    let is_only_tested = placed.at(node) is None && readers.of_node(node).all(fn(user) { user is Exit(_) })
+    if of_blocks.has(block) && !is_only_tested { mut of_blocks.set(block, of_blocks.at(block) + costs.cost_of(nodes, node).bytes) }
+  }
+  CopiedBytes(own of_blocks)
+}
+
+fn DecidedJoin.measure_added_bytes(self, function: ssa.Function, copied: CopiedBytes) -> Float64 {
+  if !function.blocks().has(self.block) || !copied.of_blocks.has(self.block) { return 0.0 }
+  let exit_bytes = costs.cost_of_exit(function.block(self.block).exit).bytes
+  let block_bytes = copied.of_blocks.at(self.block)
+  var added = if self.is_always_passed { 0.0 - block_bytes - exit_bytes } else { 0.0 }
+  for detour in self.detours { added += if detour.way is Selected(_) { block_bytes + exit_bytes } else { block_bytes } }
+  added
+}
+
+fn DecidedJoin.count_runs(self, runs: frequencies.Frequencies) -> Float64 {
+  var total = 0.0
+  for detour in self.detours {
+    for edge in detour.edges {
+      if edge.source.index < runs.block_count() { total += runs.at_edges(edge.source).get(edge.position).unwrap_or(0.0) }
+    }
+  }
+  total
+}
+
+fn choose_joins(function: ssa.Function, itself: symbol.Symbol) -> List[DecidedJoin]
+  uses Panic
+{
+  let blocks = function.blocks()
+  var candidates: List[DecidedJoin] = []
+  for index in 1..blocks.length() { if find_decided_join(function, blocks.key(index)) is Some(join) { mut candidates.push(copy join) } }
+  if candidates.is_empty() { return [] }
+  let copied = measure_copied_bytes(function)
+  let runs = frequencies.measure_blocks(function, own_symbol: itself)
+  var budget = copy_price.limit_growth(costs.bytes_of(function))
+  var chosen: List[DecidedJoin] = []
+  var stretches: List[UInt64] = List.filled(0, count: blocks.length())
+  var next: UInt64 = 0
+  for index in 1..blocks.length() {
+    let above = stretches[function.flow().dominators().immediate_dominator(tables.Id(index)).index]
+    stretches[index] = above
+    if candidates.get(next) is Some(join) && join.block.index == index {
+      next += 1
+      let added = join.measure_added_bytes(function, copied)
+      let is_worth_copying = added <= 0.0 || copy_price.measure_surplus(saved_steps: join.count_runs(runs), added) is Some(_)
+      if !is_worth_copying || added > budget { continue }
+      if above == longest_stretch {
+        stretches[index] = 0
+        continue
+      }
+      stretches[index] = above + 1
+      budget -= added
+      mut chosen.push(copy join)
+    }
+  }
+  own chosen
+}
+
+type JoinCopy(join: tables.Id[ssa.Block], way: Way, block: tables.Id[ssa.Block])
+
+fn enter_copies(copies: mut block_copies.BlockCopies, joins: List[DecidedJoin]) -> List[JoinCopy] {
+  var made: List[JoinCopy] = []
+  for (block: join, detours, ..) in joins {
+    for (way, edges) in detours {
+      if !copies.draft.blocks.has(join) { continue }
+      let copied = mut copies.copy_block(join)
+      mut made.push(JoinCopy(join, way, block: copied))
+      for (source, position) in edges {
+        if !copies.draft.blocks.has(source) { continue }
+        let left = mut copies.draft.blocks.at_mut(source)
+        if mut left.exit.edges.get_mut(position) is Some(edge) { edge.target = copied }
+      }
+    }
+  }
+  own made
+}
+
+public fn thread_joins(function: own ssa.Function, itself: symbol.Symbol) -> Result[ssa.Function, checking.Defect]
+  uses Panic
+{
+  let joins = choose_joins(function, itself)
+  if joins.is_empty() { return Ok(own function) }
+  var copies = block_copies.BlockCopies.of((own function).edit())
+  for (join, way, block) in enter_copies(mut copies, joins) {
+    if !copies.draft.blocks.has(join) || !copies.draft.blocks.has(block) { continue }
+    let exit = copy copies.draft.blocks.at(join).exit
+    let left = mut copies.draft.blocks.at_mut(block)
+    left.exit = match way {
+      Selected(_) => own exit
+      Decided(position) => ssa.Exit(kind: ssa.ExitKind.Jump, operands: [], edges: [copy exit.edges[position]])
+    }
+  }
+  (own copies).finish()
+}

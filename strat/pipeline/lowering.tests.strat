@@ -1,17 +1,15 @@
-use backend.emission.assembly
-use backend.emission.function_bodies
-use backend.routines
 use backend.ssa
-use backend.ssa.graph
 use backend.ssa.loop_nests
 use backend.symbol
 use database
 use pipeline.codegen_database
 use pipeline.frontend
+use pipeline.stub_library
 use pipeline.whole_programs
 use program_closure
 use standard.binary
 use standard.ordering
+use support.tables
 
 fn encode_lowered(
   store: mut database.Store, checked: mut codegen_database.CheckedCodegenState, seed: UInt64, worker_count: UInt64,
@@ -20,9 +18,9 @@ fn encode_lowered(
 {
   let lowered = whole_programs.reach_function(mut store, mut checked, "subject", seed, worker_count).lower_development()
   var encoder = binary.Encoder.new()
-  for name, (body, ..) in lowered.functions {
+  for name, function in lowered.functions {
     binary.write_value(name, mut encoder)
-    body.encode(mut encoder)
+    binary.write_value(function, mut encoder)
   }
   own encoder.finish()
 }
@@ -270,15 +268,8 @@ test "a closure inside a closure reaches the outer captures" uses Panic, RunFore
   whole_programs.expect_returned(source, [1], [321])
 }
 
-fn calls_indirectly(lowered: program_closure.LoweredProgram[function_bodies.Function], name: String) -> Bool uses Panic {
-  for (name: shown, body, ..) in lowered.functions.values() {
-    if shown == name {
-      return assembly.build_memory_ssa(copy body).blocks.any(fn(block) {
-        block.steps.any(fn(step) { step is Call(callee: Address(..), ..) })
-      })
-    }
-  }
-  Panic.crash("no function has the name ${name}")
+fn calls_indirectly(lowered: program_closure.LoweredProgram[ssa.Function], name: String) -> Bool uses Panic {
+  whole_programs.find_functions(lowered, name).any(whole_programs.calls_address)
 }
 
 let reading_capability: String = """
@@ -505,7 +496,7 @@ test "a method table leads only to the methods that some code calls" uses Panic,
     }
     """, "subject").lower_development()
   var entries: List[String] = []
-  for (name, ..) in lowered.functions.values() {
+  for (name, ..) in lowered.origins.values() {
     if name.ends_with(" by capability") { mut entries.push(copy name) }
   }
   assert entries.length() == 1 && entries[0].contains("read")
@@ -833,15 +824,13 @@ test "C enters a callback with its own convention and reads a narrow result as 3
     fn main() { apply(fn(number) { number }) }
     """
   let lowered = whole_programs.reach(source, "main").lower_development()
-  var entry_count: UInt64 = 0
-  for (name: shown, body, ..) in lowered.functions.values() {
-    if shown != "entry of a callback of app.apply" { continue }
-    entry_count += 1
-    let signature = body.function().signature
+  let entries = whole_programs.find_functions(lowered, "entry of a callback of app.apply")
+  assert entries.length() == 2
+  for entry in entries {
+    let signature = entry.signature()
     assert signature.convention() is Foreign
     assert signature.results().length() == 1 && signature.results()[0] is Integer(Bits32)
   }
-  assert entry_count == 2
 }
 
 test "a range of a list views its elements" uses Panic, RunForever {
@@ -1153,18 +1142,17 @@ test "a view that a tuple pattern binds is passed on" uses Panic, RunForever {
   whole_programs.expect_returned(source, [9], [0])
 }
 
-fn write_subject(source: String) -> ssa.Draft
+fn lower_subject_alone(source: String) -> ssa.Function
   uses Panic, RunForever
 {
   let reached = whole_programs.reach(source, name: "subject")
-  let lowered = reached.lower_development()
-  assembly.build_memory_ssa(copy lowered.functions.get(reached.symbol()).expect("the subject has no body").body)
+  copy reached.lower_development().functions[reached.symbol()]
 }
 
 fn copies_bytes(source: String) -> Bool
   uses Panic, RunForever
 {
-  write_subject(source).blocks.any(fn(block) { block.steps.any(fn(step) { step is Copy(..) }) })
+  lower_subject_alone(source).nodes().entries().any(fn(node) { node.operator is Copy })
 }
 
 test "a plain value that fits in registers is copied by loads and stores" uses Panic, RunForever {
@@ -1414,11 +1402,7 @@ test "a lambda that copies a variable and replaces it leaves the variable to its
 fn count_calls(source: String) -> UInt64
   uses Panic, RunForever
 {
-  var calls: UInt64 = 0
-  for block in write_subject(source).blocks {
-    for step in block.steps { if step is Call(..) { calls += 1 } }
-  }
-  calls
+  lower_subject_alone(source).nodes().entries().count_where(fn(node) { node.operator is Call(..) })
 }
 
 test "a loop over elements reads each element without a check of its index" uses Panic, RunForever {
@@ -1482,20 +1466,19 @@ test "a plain variant is stored where a view of its sum points to it" uses Panic
   whole_programs.expect_returned(source, [6], [66])
 }
 
-fn optimize_release(source: String) -> Map[symbol.Symbol, ssa.Draft]
+fn optimize_release(source: String) -> whole_programs.LinkedProgram
   uses Panic, RunForever
 {
   let reached = whole_programs.reach(source, name: "subject")
-  let linked = whole_programs.link_program(reached.lower_release(), reached.symbol())
-  whole_programs.list_drafts(linked.optimize_release())
+  whole_programs.link_program(reached.lower_release(), reached.symbol()).optimize_release()
 }
 
 test "a function that cannot panic subtracts without a check in every profile" uses Panic, RunForever {
   let source = "fn subject(number: UInt64) -> UInt64 { 10 - number }\nfn main() {}\n"
   let reached = whole_programs.reach(source, name: "subject")
   let development = whole_programs.link_program(reached.lower_development(), reached.symbol()).optimize_development()
-  for functions in [own development, optimize_release(source)] {
-    assert functions.get(reached.symbol()).expect("the subject has no code").blocks.length() == 1
+  for program in [own development, optimize_release(source)] {
+    assert program.functions[reached.symbol()].blocks().length() == 1
   }
 }
 
@@ -1509,27 +1492,15 @@ test "a generic function that cannot panic has no check when its callback can" u
     }
     fn subject(number: UInt64) -> UInt64 uses Panic { change_at([1, 2], 1, change: fn(value) { value - number }) }
     """, name: "subject")
-  for (name, body) in reached.lower_development().functions.values() {
-    if name == "app.change_at" {
-      assert assembly.build_memory_ssa(copy body).blocks.length() == 1
-      return
-    }
+  for function in whole_programs.find_functions(reached.lower_development(), "app.change_at") {
+    assert function.blocks().length() == 1
   }
-  Panic.crash("the generic function has no code")
 }
 
 fn has_self_call(source: String) -> Bool
   uses Panic, RunForever
 {
-  let functions = optimize_release(source)
-  for name, draft in functions {
-    let is_self = fn(callee: ssa.Callee) { draft.header.find_defined(callee) == Some(name) }
-    let calls_itself = draft.blocks.any(fn(block) {
-      (block.terminator is TailCall(callee, ..) && is_self(callee))
-        || block.steps.any(fn(step) { step is Call(callee, ..) && is_self(callee) })
-    })
-    if calls_itself { return true }
-  }
+  for name, function in optimize_release(source).functions { if whole_programs.calls(function, name) { return true } }
   false
 }
 
@@ -1597,15 +1568,8 @@ test "a call that compares two elements of a list copies neither" uses Panic, Ru
 fn allocates_in_release(source: String) -> Bool
   uses Panic, RunForever
 {
-  let functions = optimize_release("${source}\nfn main() {}\n")
-  let allocator = routines.allocate_buffer
-  for _, draft in functions {
-    let allocates = draft.blocks.any(fn(block) {
-      block.steps.any(fn(step) {
-        step is Call(callee, ..) && draft.header.find_defined(callee) == Some(allocator)
-      })
-    })
-    if allocates { return true }
+  for _, function in optimize_release("${source}\nfn main() {}\n").functions {
+    if function.nodes().entries().any(fn(node) { node.operator is Allocate(_) }) { return true }
   }
   false
 }
@@ -1824,25 +1788,21 @@ test "an array of constants holds the values that its variables had when it was 
     """, [0], [12])
 }
 
-fn optimize_subject(source: String) -> ssa.Draft
+fn optimize_subject(source: String) -> ssa.Function
   uses Panic, RunForever
 {
-  let whole_source = "${source}\nfn main() {}\n"
-  let root = whole_programs.reach(whole_source, name: "subject").symbol()
-  copy optimize_release(whole_source).get(root).expect("the subject has no code")
+  let program = optimize_release("${source}\nfn main() {}\n")
+  copy program.functions[program.entry]
 }
 
-fn count_tests_in(draft: ssa.Draft, nest: loop_nests.LoopNest, header: ssa.BlockId) -> UInt64 {
+fn count_tests_in(function: ssa.Function, nest: loop_nests.LoopNest, header: tables.Id[ssa.Block]) -> UInt64
+  uses Panic
+{
+  let blocks = function.blocks().entries()
   var count: UInt64 = 0
-  for index, block in draft.blocks.enumerate()
-    invariant count <= visited.length()
-  {
-    var tests = false
-    for position in 0..block.terminator.edge_count() {
-      let reached = block.terminator.edge(position).target
-      if draft.blocks.get(reached.index) is Some(target) && target.terminator is Unreachable(_) { tests = true }
-    }
-    if tests && nest.innermost_loop(ssa.BlockId(index)) == Some(header) { count += 1 }
+  for index, block in blocks.enumerate() {
+    let tests = block.exit.edges.any(fn(edge) { blocks[edge.target.index].exit.kind is Unreachable })
+    if tests && nest.innermost_loop(tables.Id(index)) == Some(header) { count += 1 }
   }
   count
 }
@@ -1850,15 +1810,16 @@ fn count_tests_in(draft: ssa.Draft, nest: loop_nests.LoopNest, header: ssa.Block
 fn count_fewest_tests(source: String) -> UInt64
   uses Panic, RunForever
 {
-  let draft = optimize_subject(source)
-  let nest = loop_nests.find_loop_nest(graph.list_successors(draft.blocks))
+  let function = optimize_subject(source)
+  let nest = loop_nests.find_loop_nest(function.flow().successors())
   var deepest: UInt64 = 0
   for depth in nest.depths() { deepest = ordering.max(deepest, depth) }
   var fewest: Option[UInt64] = None
-  for index in 0..draft.blocks.length() {
-    let header = ssa.BlockId(index)
-    let is_innermost = nest.innermost_loop(header) == Some(header) && nest.depths().get(index) == Some(deepest)
-    if is_innermost { fewest = Some(ordering.min(fewest.unwrap_or(UInt64.maximum), count_tests_in(draft, nest, header))) }
+  for index in 0..function.blocks().length() {
+    let header: tables.Id[ssa.Block] = tables.Id(index)
+    if nest.heads_loop(header) && nest.depths().get(index) == Some(deepest) {
+      fewest = Some(ordering.min(fewest.unwrap_or(UInt64.maximum), count_tests_in(function, nest, header)))
+    }
   }
   fewest.expect("the subject has no loop")
 }
@@ -1992,27 +1953,17 @@ test "a closure that a loop applies from a list is copied into the function that
       total
     }
     fn subject(count: UInt64) -> UInt64 { apply(count) ^ 1 }
-    fn main() {}
     """
-  let reached = whole_programs.reach(source, name: "subject")
-  let functions = optimize_release(source)
-  let subject = functions.get(reached.symbol()).expect("the subject has no code")
-  var called: List[String] = []
-  for function, (name, ..) in reached.lower_release().functions {
-    let is_called = subject.blocks.any(fn(block) {
-      block.steps.any(fn(step) { step is Call(callee, ..) && subject.header.find_defined(callee) == Some(function) })
-    })
-    if is_called { mut called.push(copy name) }
-  }
-  assert called.contains("app.mark")
+  assert whole_programs.list_release_calls(source, "subject").contains("app.mark")
 }
 
-fn passes_constant_to(draft: ssa.Draft, called: symbol.Symbol) -> Bool {
-  draft.blocks.any(fn(block) {
-    block.steps.any(fn(step) {
-      step is Call(callee, arguments, ..) && draft.header.find_defined(callee) == Some(called)
-        && arguments.any(fn(argument) { ssa.constant_of(draft.values, argument) is Some(_) })
-    })
+fn passes_constant_to(function: ssa.Function, name: symbol.Symbol) -> Bool
+  uses Panic
+{
+  let nodes = function.nodes().entries()
+  nodes.any(fn(node) {
+    node.operator is Call(callee: Named(function: Defined(symbol: called, ..)), ..) && called == name
+      && node.operands.any(fn(operand) { nodes[operand.index].operator is Constant(..) })
   })
 }
 
@@ -2031,9 +1982,9 @@ test "a wrapper that compares with a text literal calls no routine that receives
     }
     """
   let whole_source = "${source}\nfn main() {}\n"
-  let functions = optimize_release(whole_source)
-  for called, (name, ..) in whole_programs.reach(whole_source, name: "subject").lower_release().functions {
-    if name == "equal" { for _, draft in functions { assert !passes_constant_to(draft, called) } }
+  let program = optimize_release(whole_source)
+  for called, (name, ..) in program.origins {
+    if name == "equal" { for _, function in program.functions { assert !passes_constant_to(function, called) } }
   }
   whole_programs.expect_returned(source, [0], [230])
 }
@@ -2046,8 +1997,7 @@ test "a list of neighbours that a loop reads in turn leaves no list" uses Panic,
       lowest
     }
     """
-  let draft = optimize_subject(source)
-  assert !draft.blocks.any(fn(block) { block.steps.any(fn(step) { step is Load(..) | Store(..) }) })
+  assert !optimize_subject(source).nodes().entries().any(fn(node) { node.operator is Load(..) | Store(_) })
   whole_programs.expect_returned(source, [12, 5], [6])
 }
 
@@ -2139,14 +2089,14 @@ test "a box outlives a branch that returns its last owned part while a later bra
     """, [4], [47])
 }
 
-fn holds_locks(lowered: program_closure.LoweredProgram[function_bodies.Function]) -> Bool {
-  for (name, ..) in lowered.functions.values() {
+fn holds_locks(lowered: program_closure.LoweredProgram[ssa.Function]) -> Bool {
+  for (name, ..) in lowered.origins.values() {
     if name.ends_with(" under a lock") { return true }
   }
   false
 }
 
-fn lower_main_with_system_clock(uses: String) -> program_closure.LoweredProgram[function_bodies.Function]
+fn lower_main_with_system_clock(uses: String) -> program_closure.LoweredProgram[ssa.Function]
   uses Panic, RunForever
 {
   let clock = """
@@ -2174,8 +2124,8 @@ fn lower_main_with_system_clock(uses: String) -> program_closure.LoweredProgram[
     """
   var standard = whole_programs.make_standard_package()
   mut standard.files.retain(fn(file) { file.file.module_path.modules != ["system", "clock"] })
-  mut standard.files.push(codegen_database.make_standard_file(["system", "clock"], name: "clock", text: clock))
-  mut standard.files.push(codegen_database.make_standard_file(["system", "tasks"], name: "tasks", text: scheduler))
+  mut standard.files.push(stub_library.make_standard_file(["system", "clock"], name: "clock", text: clock))
+  mut standard.files.push(stub_library.make_standard_file(["system", "tasks"], name: "tasks", text: scheduler))
   let source = "fn main() uses ${uses} { let _ = Clock.tick() }"
   var store = database.Store.open_memory().expect("a store in memory")
   var checked = codegen_database.check_and_lower_for_codegen(
