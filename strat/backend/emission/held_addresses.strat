@@ -1,3 +1,4 @@
+use backend.emission.escapes
 use backend.emission.function_bodies
 use backend.emission.instructions
 use backend.emission.naming
@@ -7,6 +8,8 @@ use backend.emission.slot_facts
 use backend.scalar
 use backend.signature
 use backend.ssa
+use backend.ssa.address_holders
+use backend.ssa.address_uses
 use standard.collections
 
 type ConstantWords(by_slot: Map[ssa.SlotId, List[Option[ssa.ValueId]]], borrowers: Set[ssa.SlotId])
@@ -47,39 +50,34 @@ fn EscapingSlots.include_unresolved(mut self, body: function_bodies.Body, access
 
 fn EscapingSlots.include_step(mut self, body: function_bodies.Body, step: instructions.Step) {
   match step {
-    Store(target, value) => {
-      mut self.include_value(body, value)
-      if !holds_word(body.values, value) { mut self.include_value(body, target.address) }
-      mut self.include_unresolved(body, target)
+    Store(target: accessed, value: moved) | Load(source: accessed, output: moved) => {
+      if !holds_word(body.values, moved) { mut self.include_value(body, accessed.address) }
+      mut self.include_unresolved(body, accessed)
     }
-    Load(output, source) => {
-      if !holds_word(body.values, output) { mut self.include_value(body, source.address) }
-      mut self.include_unresolved(body, source)
+    Copy(target, source, ..) => for accessed in [target, source] {
+      mut self.include_value(body, accessed.address)
+      mut self.include_unresolved(body, accessed)
     }
-    _ => for operand_index in 0..step.operand_count() { mut self.include_value(body, step.operand(operand_index)) }
-  }
-  match step {
-    Copy(target, source, ..) => {
-      mut self.include_unresolved(body, target)
-      mut self.include_unresolved(body, source)
+    Exchange(first, second, ..) => {
+      mut self.include_value(body, first.address)
+      mut self.include_value(body, second)
+      mut self.include_unresolved(body, first)
     }
-    AccessAtomically(target, ..) | Exchange(first: target, ..) => mut self.include_unresolved(body, target)
-    Assume(..) | Trap(..) | Load(..) | Store(..) | Allocate(..) | Adopt(..) | Free(..) | Discard(_) | Call(..) => {}
+    AccessAtomically(target: accessed, ..) | Free(memory: accessed, ..) => {
+      mut self.include_value(body, accessed.address)
+      mut self.include_unresolved(body, accessed)
+    }
+    Assume(..) | Trap(..) | Allocate(..) | Adopt(..) | Discard(_) | Call(..) => {}
   }
 }
 
 internal fn find_escaping_slots(body: function_bodies.Body) -> Set[ssa.SlotId] {
   var escaping = EscapingSlots(slots: [], sets: [])
-  for value in body.values {
-    if value is Computed(operation) {
-      if operation is ElementAddress(index, ..) && instructions.constant_bits(body.values, index) is Some(_) { continue }
-      for operand_index in 0..operation.operand_count() { mut escaping.include_value(body, operation.operand(operand_index)) }
-    }
+  let known = escapes.find_address_holders(body.names, body.values, body.blocks)
+  for index, is_held in known.list_escaping_slots(tolerates: fn(_) { false }).enumerate() {
+    if is_held { mut escaping.slots.insert(ssa.SlotId(index)) }
   }
-  for block in body.blocks {
-    for step in block.steps { mut escaping.include_step(body, step) }
-    for operand_index in 0..block.ending.operand_count() { mut escaping.include_value(body, block.ending.operand(operand_index)) }
-  }
+  for block in body.blocks { for step in block.steps { mut escaping.include_step(body, step) } }
   own escaping.slots
 }
 
@@ -123,46 +121,16 @@ fn ConstantWords.find(
   held
 }
 
-fn include_merged(merged: mut Set[ssa.ValueId], sources: Map[ssa.ValueId, ssa.ValueId], value: ssa.ValueId)
-  uses RunForever
+fn has_other_name(known: address_holders.AddressHolders, value: ssa.ValueId) -> Bool
+  cost allocations == 0
 {
-  var current = value
-  while mut merged.insert_new(current) {
-    if sources.get(current) is Some(source) { current = source }
-  }
-}
-
-fn index_address_sources(body: function_bodies.Body) -> Map[ssa.ValueId, ssa.ValueId] {
-  var sources: Map[ssa.ValueId, ssa.ValueId] = [:]
-  for index, value in body.values.enumerate() {
-    if value is Computed(ElementAddress(base, ..)) { mut sources.insert(ssa.ValueId(index), base) }
-  }
-  own sources
-}
-
-fn find_merged_values(body: function_bodies.Body, sources: Map[ssa.ValueId, ssa.ValueId]) -> Set[ssa.ValueId]
-  uses RunForever
-{
-  var merged: Set[ssa.ValueId] = []
-  for value in body.values {
-    if value is Computed(Select(yes, no, ..)) {
-      include_merged(mut merged, sources, yes)
-      include_merged(mut merged, sources, no)
-    }
-  }
-  for block in body.blocks {
-    if block.ending is Jump(arguments, ..) {
-      for argument in arguments { include_merged(mut merged, sources, argument) }
-    }
-  }
-  own merged
+  value.index < known.value_count() && known.holders_of(value).name
 }
 
 fn ConstantWords.replace_loads(self, body: function_bodies.Body) -> Map[ssa.ValueId, ssa.ValueId]
   uses RunForever
 {
-  let sources = index_address_sources(body)
-  var merged = find_merged_values(body, sources)
+  var known = escapes.find_address_holders(body.names, body.values, body.blocks)
   var replacements: Map[ssa.ValueId, ssa.ValueId] = [:]
   var changed = true
   while changed {
@@ -176,14 +144,16 @@ fn ConstantWords.replace_loads(self, body: function_bodies.Body) -> Map[ssa.Valu
             && body.values.get(held.index) is Some(stored)
             && body.values.get(output.index) is Some(loaded)
             && stored.type() == loaded.type()
-            && !(merged.contains(output) && instructions.locate_in_slot(body.values, replacements, held) is Some(_)) =>
+            && !(has_other_name(known, output) && instructions.locate_in_slot(body.values, replacements, held) is Some(_)) =>
             Some((output, held))
           _ => None
         }
         if replaced is Some((output, value)) {
           let source = replacing.replace_value_id(replacements, value)
           if source.index < output.index {
-            if merged.contains(output) { include_merged(mut merged, sources, source) }
+            if has_other_name(known, output) && source.index < known.value_count() {
+              mut known.record(source, address_holders.Holder.Name)
+            }
             mut replacements.insert(output, source)
             changed = true
           }
@@ -203,8 +173,12 @@ fn ConstantWords.mark_named(self, values: List[instructions.Value], named: mut L
 fn ConstantWords.list_named_slots(self, body: function_bodies.Body) -> List[ssa.SlotId] {
   var pending: List[ssa.SlotId] = []
   for value in body.values {
-    if value is Computed(operation) && !(operation is ElementAddress(..)) {
-      for operand_index in 0..operation.operand_count() { self.mark_named(body.values, mut pending, operation.operand(operand_index)) }
+    if value is Computed(operation) {
+      for position in 0..operation.operand_count() {
+        if !(address_uses.find_address_use(operation, position) is Base) {
+          self.mark_named(body.values, mut pending, operation.operand(position))
+        }
+      }
     }
   }
   for block in body.blocks {
