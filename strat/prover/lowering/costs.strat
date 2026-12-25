@@ -1211,6 +1211,61 @@ fn charge_delegated_time(
   )
 }
 
+fn charge_direct_call_metric(
+  symbols: mut symbols_module.SymbolTable,
+  path: mut path_module.Path,
+  model: lowering.ProgramModel,
+  resolved: callees.ResolvedCallee,
+  transition: contracts_module.CallTransition,
+  metric: language.Metric,
+  delegated: List[UInt64],
+  is_recursive: Bool,
+  potential_change: logic.Term,
+)
+  uses Panic, RunForever
+{
+  let metric_resource = store_module.Charge.Metric(metric)
+  match select_and_denote_contract_cost(
+    mut symbols,
+    mut path,
+    model,
+    resolved.contracts(),
+    transition,
+    fn(_, resource) {
+      if metric is Time && !delegated.is_empty() { resource is LocalTime(_) }
+      else { resource is Metric(cost_metric) && cost_metric == metric }
+    },
+    prefer_amortized: potential_change != logic.zero_term() && metric is Time,
+  ) {
+    Some((bound, is_amortized)) => {
+      let repetition = if is_recursive {
+        Repetition.RecursiveCall(phase: recursion_phase(mut symbols.arena, model, resolved.id, amortized: is_amortized))
+      } else { Repetition.Once }
+      let credit = potential_credit(mut symbols.arena, metric, is_amortized, potential_change)
+      cost_of_bound(mut symbols.arena, model, metric_resource, bound, repetition).credited(mut symbols.arena, credit).charge(mut symbols, mut path, metric_resource)
+    }
+    None => cost_bounds.Cost.unbounded().charge(mut symbols, mut path, metric_resource)
+  }
+}
+
+internal fn charge_direct_call_allocations(
+  symbols: mut symbols_module.SymbolTable,
+  path: mut path_module.Path,
+  model: lowering.ProgramModel,
+  frame: verify.BodyFrame,
+  resolved: callees.ResolvedCallee,
+  transition: contracts_module.CallTransition,
+)
+  uses Panic, RunForever
+{
+  if !path.is_live() || !path.tracks_costs() { return }
+  if resolved.primary.declared.declaration is Function(kind: Foreign(binding: (form: Constant, ..)), ..) { return }
+  charge_direct_call_metric(
+    mut symbols, mut path, model, resolved, transition, language.Metric.Allocations, [],
+    model.recursion.cyclic_groups.same_component(frame.scope.home, resolved.id), logic.zero_term(),
+  )
+}
+
 internal fn charge_direct_call(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
@@ -1220,6 +1275,7 @@ internal fn charge_direct_call(
   transition: contracts_module.CallTransition,
   potential_change: logic.Term,
   passes_recursive_lambda: Bool,
+  allocations_charged: Bool,
 )
   uses Panic, RunForever
 {
@@ -1243,32 +1299,14 @@ internal fn charge_direct_call(
   }
   let is_recursive = model.recursion.cyclic_groups.same_component(scope.home, resolved.id)
   for metric in language.Metric.all() {
-    let metric_resource = store_module.Charge.Metric(metric)
-    if passes_recursive_lambda && metric is Time {
-      cost_bounds.Cost.unbounded().charge(mut symbols, mut path, metric_resource)
+    if allocations_charged && metric is Allocations {
       continue
     }
-    match select_and_denote_contract_cost(
-      mut symbols,
-      mut path,
-      model,
-      contracts,
-      transition,
-      fn(_, resource) {
-        if metric is Time && !delegated.is_empty() { resource is LocalTime(_) }
-        else { resource is Metric(cost_metric) && cost_metric == metric }
-      },
-      prefer_amortized: potential_change != logic.zero_term() && metric is Time,
-    ) {
-      Some((bound, is_amortized)) => {
-        let repetition = if is_recursive {
-          Repetition.RecursiveCall(phase: recursion_phase(mut symbols.arena, model, resolved.id, amortized: is_amortized))
-        } else { Repetition.Once }
-        let credit = potential_credit(mut symbols.arena, metric, is_amortized, potential_change)
-        cost_of_bound(mut symbols.arena, model, metric_resource, bound, repetition).credited(mut symbols.arena, credit).charge(mut symbols, mut path, metric_resource)
-      }
-      None => cost_bounds.Cost.unbounded().charge(mut symbols, mut path, metric_resource)
+    if passes_recursive_lambda && metric is Time {
+      cost_bounds.Cost.unbounded().charge(mut symbols, mut path, store_module.Charge.Metric(metric))
+      continue
     }
+    charge_direct_call_metric(mut symbols, mut path, model, resolved, transition, metric, delegated, is_recursive, potential_change)
   }
   let capability_repetition = if is_recursive { Repetition.RecursiveCall(phase: logic.zero_term()) } else { Repetition.Once }
   for use_item in resolved.uses.members {
@@ -2648,6 +2686,76 @@ fn convert_type_resource(resource: types.CostResource) -> store_module.Charge
     Capability(capability) => store_module.Charge.Calls(target: store_module.Counter.Capability(capability))
     Operation(method_id) =>
       store_module.Charge.Calls(target: store_module.Counter.Operation(method_id))
+  }
+}
+
+internal fn has_zero_allocation_bound(returns: verify.ReturnTarget) -> Bool {
+  match returns {
+    NoReturn => false
+    FunctionReturn(costs, inherited, ..) =>
+      costs.any(type_properties.is_zero_allocation_cost)
+        || (inherited is Some(parent) && parent.contract.declared.contract.costs.any(type_properties.is_zero_allocation_cost))
+    LambdaReturn(promise, function_type, ..) =>
+      function_type.costs.any(type_properties.is_zero_allocation_summary)
+        || (promise is Some(bound) && bound.costs().expressions.any(type_properties.is_zero_allocation_cost))
+  }
+}
+
+internal fn check_zero_allocations_at_site(
+  symbols: mut symbols_module.SymbolTable,
+  path: mut path_module.Path,
+  model: lowering.ProgramModel,
+  allowed: analysis.AllowedCapabilities,
+  frame: verify.BodyFrame,
+  returns: verify.ReturnTarget,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  if !path.is_live() || !path.tracks_costs() { return }
+  let entry_env = spec.SpecEnv.at(scope: frame.scope, valuation: frame.entry)
+  match returns {
+    NoReturn => {}
+    FunctionReturn(costs, entry_ledger, inherited, ..) => {
+      let zero_costs = store_module.cost_clauses(costs.filter(type_properties.is_zero_allocation_cost))
+      if !zero_costs.is_empty() {
+        check_cost_clauses(
+          mut symbols, mut path, model, allowed, env: entry_env, costs: zero_costs,
+          kind: CostCheckKind.ReturnCost, entry_ledger, potential_before: logic.zero_term(), potential_after: logic.zero_term(),
+        )
+      }
+      if inherited is Some(parent) {
+        let parent_zero = store_module.cost_clauses(parent.contract.declared.contract.costs.filter(type_properties.is_zero_allocation_cost))
+        if !parent_zero.is_empty() {
+          let parent_env = spec.SpecEnv.at(scope: parent.contract.scope, valuation: parent.entry)
+          check_cost_clauses(
+            mut symbols, mut path, model, allowed, env: parent_env, costs: parent_zero,
+            kind: CostCheckKind.ReturnCost, entry_ledger, potential_before: logic.zero_term(), potential_after: logic.zero_term(),
+          )
+        }
+      }
+    }
+    LambdaReturn(promise, function_type, ..) => {
+      if promise is Some(bound) {
+        let zero_costs = store_module.cost_clauses(bound.costs().expressions.filter(type_properties.is_zero_allocation_cost))
+        if !zero_costs.is_empty() {
+          check_cost_clauses(
+            mut symbols, mut path, model, allowed, env: entry_env, costs: zero_costs,
+            kind: CostCheckKind.CallbackCost(location: verification.locate(frame.scope.source, origin)),
+            entry_ledger: store_module.CostLedger.empty(), potential_before: logic.zero_term(), potential_after: logic.zero_term(),
+          )
+        }
+      }
+      let zero_summary = function_type.costs.filter(type_properties.is_zero_allocation_summary)
+      if !zero_summary.is_empty() {
+        let zero_type = (copy function_type) with (costs: own zero_summary)
+        check_function_type_costs(
+          model.core_definitions, mut symbols, mut path, allowed,
+          source: frame.scope.source, origin, function_type: zero_type,
+          promised_costs: quantification.no_costs, potential_change: logic.zero_term(),
+        )
+      }
+    }
   }
 }
 
