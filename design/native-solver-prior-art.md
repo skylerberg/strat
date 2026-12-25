@@ -593,3 +593,13 @@ misses are proven in 0.2 seconds. A sample of 204 queries of the library takes
 
 A witness whose range is covered by the literals that the facts use is examined
 value by value. That proves one more miss of the library.
+
+## An attempt without products
+
+Z3 proves several of the last misses of the compiler without a lemma about
+products. The search examined products at each step and had no budget left for
+the instances. When a query mentions a product or a division by a term, the
+search now makes one attempt that treats products as unknown numbers, with a
+quarter of the budget. The main search follows unchanged. It proves 2 more of
+the 87 past misses, 692 of the others as before, and the instructions on two
+sets of queries stay within 5%.
