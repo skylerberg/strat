@@ -728,3 +728,14 @@ delayed facts proves at most 2 of 6 orders and not the original one. The product
 of two ranges is proven in no order by any combination that was tried on it.
 Choosing the variant that proves the original order would fit the solver to one
 query.
+
+## One square for each product
+
+For a product `x * y` whose value contradicts the values of its squares, the
+product theory added `(a * x - b * y)^2 >= 0` for the simplest ratio that the
+values violate, solved, and repeated with a better ratio. The ratios can
+converge without end, and the theory did nothing else meanwhile. A query made up
+to 376 of these steps in a row, and they were 73% of the simplex work of the
+theory in the 64-bit case of the product of two ranges. A product now gets one
+square. No replayed query changes its result, and a full comparison misses 2
+queries as before.
