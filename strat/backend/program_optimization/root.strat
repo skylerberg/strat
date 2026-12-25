@@ -3,6 +3,7 @@ use backend.program_optimization.components
 use backend.program_optimization.direct_calls
 use backend.program_optimization.inlining
 use backend.program_optimization.malformed
+use backend.program_optimization.moved_bodies
 use backend.program_optimization.parameters
 use backend.program_optimization.price
 use backend.program_optimization.shared_copies
@@ -35,6 +36,28 @@ fn list_references(function: ssa.Function) -> List[symbol.Symbol] {
   mut references.append(direct_calls.list_called(function))
   if references.any(routines.is_buffer_routine) { mut references.append_items(routines.allocator_entries) }
   own references
+}
+
+let most_symbols_behind_object: UInt64 = 64
+
+fn list_code_behind(object: symbol.Symbol, program: Program, known: statics.Statics) -> List[symbol.Symbol] {
+  var code: List[symbol.Symbol] = []
+  var reached = [object]
+  for position in 0..most_symbols_behind_object {
+    let Some(name) = copy reached.get(position) else { return own code }
+    if program.functions.contains(name) { mut code.push(name) }
+    if !known.objects.contains(name) { continue }
+    for target in program.references_of_data.get(name).unwrap_or([]) {
+      if reached.length() <= most_symbols_behind_object && !reached.contains(target) { mut reached.push(target) }
+    }
+  }
+  if reached.length() > most_symbols_behind_object { [] } else { own code }
+}
+
+fn list_dependencies(function: ssa.Function, program: Program, known: statics.Statics) -> List[symbol.Symbol] {
+  var dependencies = list_references(function)
+  for object in list_addressed(function) { mut dependencies.append(list_code_behind(object, program, known)) }
+  dependencies.distinct()
 }
 
 fn retain_live(
@@ -75,25 +98,27 @@ type Passed(callees: List[Callee], beneath: List[Callee], times: Map[symbol.Symb
 
 type Optimized(members: List[components.Member[Definition]], defects: List[malformed.MalformedFunction])
 
-type Known(callees: Map[symbol.Symbol, Callee], times: Map[symbol.Symbol, Float64])
+type Known(
+  candidates: Map[symbol.Symbol, inlining.Candidate], unread: Map[symbol.Symbol, parameters.Unread], times: Map[symbol.Symbol, Float64],
+)
 
 fn gather(finished: own List[Passed]) -> Known {
-  var callees: Map[symbol.Symbol, Callee] = [:]
+  var known = Known(candidates: [:], unread: [:], times: [:])
+  var described: Set[symbol.Symbol] = []
   var lower: List[Callee] = []
-  var times: Map[symbol.Symbol, Float64] = [:]
   for (callees: named, beneath, times: measured) in own finished {
-    for callee in own named { mut callees.insert(callee.name, own callee) }
+    for (name, candidate, unread) in own named {
+      mut described.insert(name)
+      if own candidate is Some(offered) { mut known.candidates.insert(name, own offered) }
+      if own unread is Some(positions) { mut known.unread.insert(name, own positions) }
+    }
     mut lower.append(own beneath)
-    for name, time in measured { mut times.insert(name, time) }
+    for name, time in measured { mut known.times.insert(name, time) }
   }
-  for callee in own lower { if !callees.contains(callee.name) { mut callees.insert(callee.name, own callee) } }
-  Known(own callees, own times)
-}
-
-fn list_unread(known: Known) -> Map[symbol.Symbol, parameters.Unread] {
-  var unread: Map[symbol.Symbol, parameters.Unread] = [:]
-  for name, callee in known.callees { if callee.unread is Some(positions) { mut unread.insert(name, copy positions) } }
-  own unread
+  for (name, candidate, ..) in own lower {
+    if mut described.insert_new(name) && own candidate is Some(offered) { mut known.candidates.insert(name, own offered) }
+  }
+  own known
 }
 
 fn name_callees(
@@ -121,22 +146,22 @@ fn improve(
 }
 
 fn optimize_member(
-  member: own components.Member[Definition], known: Known, candidates: Map[symbol.Symbol, view inlining.Candidate], is_in_cycle: Bool, signatures: Map[symbol.Symbol, signature.Signature],
+  member: own components.Member[Definition], known: Known, is_in_cycle: Bool, signatures: Map[symbol.Symbol, signature.Signature],
   optimize: (fn(symbol.Symbol, own ssa.Function) -> Result[ssa.Function, optimization.Failure] uses Panic),
 ) -> Result[ssa.Function, malformed.Failure]
   uses Panic, RunForever
 {
   let (symbol: name, definition) = own member
-  let shortened = drop_unread(name, name_callees(own definition.function, signatures)?, list_unread(known))?
+  let shortened = drop_unread(name, own definition.function, known.unread)?
   let grows_stack = is_in_cycle || direct_calls.calls_any(shortened, fn(called) { called == name })
   inlining.inline_calls(
-    improve(name, own shortened, signatures, optimize)?, name, candidates, grows_stack, time_of: fn(called) { known.times.get(called).unwrap_or(0.0) },
+    improve(name, own shortened, signatures, optimize)?, name, known.candidates, grows_stack, time_of: fn(called) { known.times.get(called).unwrap_or(0.0) },
     optimize: fn(changed) { improve(name, own changed, signatures, optimize) },
   )
 }
 
 fn price_member(
-  member: components.Member[Definition], demand: price.Demand, is_in_cycle: Bool, times: mut Map[symbol.Symbol, Float64],
+  member: components.Member[Definition], is_in_cycle: Bool, times: mut Map[symbol.Symbol, Float64],
 ) -> Option[inlining.Candidate]
   uses Panic
 {
@@ -145,7 +170,7 @@ fn price_member(
   let time = bill.measure_times(function, time_of: fn(called) { if called == name { 0.0 } else { times.get(called).unwrap_or(0.0) } }).whole
   let is_recursive = is_in_cycle || direct_calls.calls_any(function, fn(called) { called == name })
   mut times.insert(name, if is_recursive { integers.to_float64(frequencies.iterations_per_entry) * time } else { time })
-  if routines.is_buffer_routine(name) { None } else { inlining.make_candidate(name, function, bill, demand, is_in_cycle) }
+  if routines.is_buffer_routine(name) { None } else { inlining.make_candidate(name, function, bill, is_in_cycle) }
 }
 
 fn drop_unread_parameters(
@@ -176,21 +201,21 @@ fn optimize_component(
   uses Panic, RunForever
 {
   let is_in_cycle = members.length() > 1
-  let known = gather(own finished)
+  var known = gather(own finished)
   var times = copy known.times
   var defects: List[malformed.MalformedFunction] = []
   var inlined: List[components.Member[Definition]] = List.with_capacity(members.length())
-  var partners: Map[symbol.Symbol, inlining.Candidate] = [:]
+  var partners: Set[symbol.Symbol] = []
   for member in own members {
     let name = member.symbol
     let source = copy member.definition.source
-    var candidates: Map[symbol.Symbol, view inlining.Candidate] = Map.with_capacity(known.callees.length())
-    for callee, (candidate, ..) in known.callees { if candidate is Some(offered) { mut candidates.insert(callee, offered) } }
-    for partner, candidate in partners { mut candidates.insert(partner, candidate) }
-    match own malformed.in_function(source, optimize_member(own member, known, candidates, is_in_cycle, signatures, optimize)) {
+    match own malformed.in_function(source, optimize_member(own member, known, is_in_cycle, signatures, optimize)) {
       Ok(function) => {
         let changed = components.Member(symbol: name, definition: Definition(own source, own function))
-        if is_in_cycle && price_member(changed, demands[name], is_in_cycle, mut times) is Some(candidate) { mut partners.insert(name, own candidate) }
+        if is_in_cycle && price_member(changed, is_in_cycle, mut times) is Some(candidate) {
+          mut partners.insert(name)
+          mut known.candidates.insert(name, own candidate)
+        }
         mut inlined.push(own changed)
       }
       Err(defect) => mut defects.push(own defect)
@@ -201,14 +226,13 @@ fn optimize_component(
   var beneath: Map[symbol.Symbol, Callee] = [:]
   var passed_times: Map[symbol.Symbol, Float64] = [:]
   for member in shortened {
-    let demand = demands[member.symbol]
-    let candidate = price_member(member, demand, is_in_cycle, mut times)
+    let candidate = price_member(member, is_in_cycle, mut times)
     mut passed_times.insert(member.symbol, times[member.symbol])
     if candidate is Some(_) {
       for called in direct_calls.list_targets(member.definition.function) {
         if times.get(called) is Some(time) { mut passed_times.insert(called, time) }
-        if known.callees.get(called) is Some((candidate: Some(offered), ..)) && !beneath.contains(called) {
-          mut beneath.insert(called, Callee(name: called, candidate: Some((copy offered).follow_wrapper(demand)), unread: None))
+        if known.candidates.get(called) is Some(offered) && !partners.contains(called) && !beneath.contains(called) {
+          mut beneath.insert(called, Callee(name: called, candidate: Some(copy offered), unread: None))
           for lower in direct_calls.list_targets(offered.function) { if times.get(lower) is Some(time) { mut passed_times.insert(lower, time) } }
         }
       }
@@ -230,27 +254,49 @@ fn weigh_members(members: List[components.Member[Definition]]) -> UInt64
   weight
 }
 
+fn clean_definition(
+  name: symbol.Symbol, definition: own Definition, signatures: Map[symbol.Symbol, signature.Signature], cleaning: List[optimization.Pass],
+  known: statics.Statics,
+) -> Result[Definition, malformed.MalformedFunction]
+  uses Panic
+{
+  let (source, function) = own definition
+  let cleaned = malformed.in_function(source, improve(name, own function, signatures, optimize: fn(itself, unclean) {
+    optimization.optimize(own unclean, cleaning, itself, known)
+  }))?
+  Ok(Definition(own source, function: own cleaned))
+}
+
+fn list_signatures(functions: Map[symbol.Symbol, Definition]) -> Map[symbol.Symbol, signature.Signature] {
+  var signatures: Map[symbol.Symbol, signature.Signature] = Map.with_capacity(functions.length())
+  for name, (function, ..) in functions { mut signatures.insert(name, copy function.signature()) }
+  own signatures
+}
+
 public fn optimize_program(
-  program: own Program, passes: List[optimization.Pass], known: statics.Statics, worker_count: UInt64,
+  program: own Program, cleaning: List[optimization.Pass], passes: List[optimization.Pass], known: statics.Statics, worker_count: UInt64,
 ) -> Result[Map[symbol.Symbol, Definition], List[malformed.MalformedFunction]]
   uses Panic, RunForever, Tasks
 {
   var planned = own program
   retain_live(mut planned.functions, planned.references_of_data, planned.roots)
   let demands_of_originals = measure_demands(planned)
-  planned.functions = match shared_copies.share_copies(own planned.functions, demands_of_originals) {
+  let written = list_signatures(planned.functions)
+  let clean = fn(name: symbol.Symbol, definition: own Definition) { clean_definition(name, own definition, written, cleaning, known) }
+  planned.functions = match shared_copies.share_copies(own planned.functions, demands_of_originals, worker_count, clean) {
     Ok(shared) => own shared
     Err(defect) => return Err([own defect])
   }
   retain_live(mut planned.functions, planned.references_of_data, planned.roots)
   let demands = measure_demands(planned)
-  var signatures: Map[symbol.Symbol, signature.Signature] = Map.with_capacity(planned.functions.length())
-  var references: Map[symbol.Symbol, List[symbol.Symbol]] = Map.with_capacity(planned.functions.length())
-  for name, (function, ..) in planned.functions {
-    mut signatures.insert(name, copy function.signature())
-    mut references.insert(name, list_references(function))
+  planned.functions = match moved_bodies.move_bodies(own planned.functions, demands) {
+    Ok(complete) => own complete
+    Err(defect) => return Err([own defect])
   }
-  let grouped = components.Components.of(references)
+  let signatures = list_signatures(planned.functions)
+  var dependencies: Map[symbol.Symbol, List[symbol.Symbol]] = Map.with_capacity(planned.functions.length())
+  for name, (function, ..) in planned.functions { mut dependencies.insert(name, list_dependencies(function, planned, known)) }
+  let grouped = components.Components.of(dependencies)
   let optimize = fn(name: symbol.Symbol, function: own ssa.Function) { optimization.optimize(own function, passes, name, known) }
   var outputs: schedule.Outputs[Optimized] = schedule.Outputs.with_length(grouped.members.length())
   schedule.run_graph(

@@ -11,6 +11,7 @@ use backend.ssa
 use backend.ssa.checking
 use backend.ssa.copy_price
 use backend.symbol
+use schedule
 use support.tables
 
 fn name_defect(
@@ -35,18 +36,19 @@ fn describe_passed(function: ssa.Function, node: tables.Id[ssa.Node], value: own
   if function.nodes().has(node) && function.nodes().at(node).operator is Argument(position, ..) { Passed.Received(position) } else { Passed.Computed }
 }
 
-fn Member.read(source: own program_optimization.Source, function: own ssa.Function, own_symbol: symbol.Symbol) -> Member
+fn Member.read(definition: own program_optimization.Definition, own_symbol: symbol.Symbol, records: mut constants.Records) -> Member
   uses Panic
 {
+  let (source, function) = own definition
   let bill = bills.draw_up(function, own_symbol)
-  let known = constants.evaluate(function, arguments: [])
-  let slots = argument_facts.find_slot_uses(function, bill, known)
+  let known = constants.evaluate(function, arguments: [], records)
+  let slots = argument_facts.describe_slots(function, bill, known, mut records)
   var calls: List[Call] = []
   for (call, callee, block) in direct_calls.list_calls(function) {
     let operands = function.nodes().entries()[call.index].operands
     let arguments = operands.map(fn(operand) {
-      let value = match slots.describe(known[operand.index], known) {
-        Record(words, offset, ..) if !words.is_empty() => constants.Known.Record(words: copy words, offset, is_private: false)
+      let value = match slots.describe(known[operand.index]) {
+        Record(record, offset, ..) if !records.is_empty(record) => constants.Known.Record(record, offset, is_private: false)
         Record(..) => constants.Known.Varying
         other => copy other
       }
@@ -139,21 +141,43 @@ fn find_common_arguments(members: Map[symbol.Symbol, Member], demands: Map[symbo
   own common
 }
 
-fn bind_common_arguments(members: mut Map[symbol.Symbol, Member], common: CommonArguments) -> Result[Unit, malformed.MalformedFunction]
+type Unclean(name: symbol.Symbol, definition: program_optimization.Definition)
+
+type Cleaned(name: symbol.Symbol, outcome: Result[program_optimization.Definition, malformed.MalformedFunction])
+
+fn clean_all(
+  unclean: own List[Unclean], worker_count: UInt64,
+  clean: (fn(symbol.Symbol, own program_optimization.Definition) -> Result[program_optimization.Definition, malformed.MalformedFunction] uses Panic),
+) -> Result[List[Unclean], malformed.MalformedFunction]
+  uses Panic, RunForever, Tasks
+{
+  let outcomes = schedule.run_each(
+    own unclean, worker_count, weigh: fn(waiting) { waiting.definition.function.nodes().length() },
+    work: fn(waiting) {
+      let (name, definition) = own waiting
+      Cleaned(name, outcome: clean(name, own definition))
+    },
+  )
+  var cleaned: List[Unclean] = List.with_capacity(outcomes.length())
+  for (name, outcome) in own outcomes { mut cleaned.push(Unclean(name, definition: own outcome?)) }
+  Ok(own cleaned)
+}
+
+fn list_bound(
+  members: Map[symbol.Symbol, Member], common: CommonArguments, records: constants.Records,
+) -> Result[List[Unclean], malformed.MalformedFunction]
   uses Panic
 {
-  var names: List[symbol.Symbol] = List.with_capacity(members.length())
-  for name in members.keys() { mut names.push(name) }
-  for name in names {
-    let count = members[name].function.signature().parameters().length()
-    let arguments = list_received(count, fn(parameter) {
+  var bound: List[Unclean] = []
+  for name, member in members {
+    let arguments = list_received(member.function.signature().parameters().length(), fn(parameter) {
       if common.by_position.get(Position(function: name, parameter)) is Some(Same(value)) { Some(copy value) } else { None }
     })
     if arguments.all(fn(argument) { argument is Varying }) { continue }
-    let bound = name_defect(members[name].source, binding.bind(copy members[name].function, arguments))?
-    mut members.insert(name, Member.read(copy members[name].source, own bound, name))
+    let function = name_defect(member.source, binding.bind(copy member.function, arguments, records))?
+    mut bound.push(Unclean(name, definition: program_optimization.Definition(source: copy member.source, own function)))
   }
-  Ok(Unit)
+  Ok(own bound)
 }
 
 type Benefit(saved_steps: Float64, is_in_loop: Bool)
@@ -222,7 +246,7 @@ fn list_constant_positions(members: Map[symbol.Symbol, Member], forwards: List[F
   own listed
 }
 
-fn find_benefits(members: Map[symbol.Symbol, Member]) -> Benefits
+fn find_benefits(members: Map[symbol.Symbol, Member], records: constants.Records) -> Benefits
   uses Panic, RunForever
 {
   let forwards = list_forwards(members)
@@ -235,7 +259,7 @@ fn find_benefits(members: Map[symbol.Symbol, Member]) -> Benefits
     let arguments = list_received(function.signature().parameters().length(), fn(parameter) {
       if parameter == position.parameter { Some(constants.Known.Constant) } else { None }
     })
-    let saved_steps = bill.estimate(function, arguments).saved_steps
+    let saved_steps = bill.estimate(function, arguments, records).saved_steps
     if saved_steps > 0.0 {
       mut benefits.within.insert(position, Benefit(saved_steps, is_in_loop: false))
       mut pending.push(position)
@@ -265,7 +289,7 @@ type Wanted(estimate: bills.Estimate, gain: Float64)
 
 type Copies(benefits: Benefits, families: Map[symbol.Symbol, Family], wanted: Map[Key, Wanted], created: Set[Key])
 
-fn Copies.request(mut self, call: Call, original: Member) -> Option[Target]
+fn Copies.request(mut self, call: Call, original: Member, records: constants.Records) -> Option[Target]
   uses Panic
 {
   let occurrence = call.occurrence?
@@ -278,7 +302,7 @@ fn Copies.request(mut self, call: Call, original: Member) -> Option[Target]
   let key = Key(original: call.callee, arguments: copy arguments)
   if self.created.contains(key) { return None }
   if !self.wanted.contains(key) {
-    mut self.wanted.insert(copy key, Wanted(estimate: original.bill.estimate(original.function, arguments), gain: 0.0))
+    mut self.wanted.insert(copy key, Wanted(estimate: original.bill.estimate(original.function, arguments, records), gain: 0.0))
   }
   var saved = self.wanted[key].estimate.saved_steps
   for parameter, argument in arguments.enumerate() { if !(argument is Varying) { saved += gain_of(self.benefits.beneath, position_of(parameter)) } }
@@ -312,14 +336,19 @@ fn retarget_calls(member: own Member, families: Map[symbol.Symbol, List[Target]]
 }
 
 public fn share_copies(
-  functions: own Map[symbol.Symbol, program_optimization.Definition], demands: Map[symbol.Symbol, price.Demand],
+  functions: own Map[symbol.Symbol, program_optimization.Definition], demands: Map[symbol.Symbol, price.Demand], worker_count: UInt64,
+  clean: (fn(symbol.Symbol, own program_optimization.Definition) -> Result[program_optimization.Definition, malformed.MalformedFunction] uses Panic),
 ) -> Result[Map[symbol.Symbol, program_optimization.Definition], malformed.MalformedFunction]
-  uses Panic, RunForever
+  uses Panic, RunForever, Tasks
 {
-  var members: Map[symbol.Symbol, Member] = Map.with_capacity(functions.length())
-  for (name, (source, function)) in own functions { mut members.insert(name, Member.read(own source, own function, name)) }
-  bind_common_arguments(mut members, find_common_arguments(members, demands))?
-  var copies = Copies(benefits: find_benefits(members), families: [:], wanted: [:], created: [])
+  var unclean: List[Unclean] = List.with_capacity(functions.length())
+  for (name, definition) in own functions { mut unclean.push(Unclean(name, own definition)) }
+  var records = constants.Records.empty()
+  var members: Map[symbol.Symbol, Member] = Map.with_capacity(unclean.length())
+  for (name, definition) in own (clean_all(own unclean, worker_count, clean)?) { mut members.insert(name, Member.read(own definition, name, mut records)) }
+  let bound = list_bound(members, find_common_arguments(members, demands), records)?
+  for (name, definition) in own (clean_all(own bound, worker_count, clean)?) { mut members.insert(name, Member.read(own definition, name, mut records)) }
+  var copies = Copies(benefits: find_benefits(members, records), families: [:], wanted: [:], created: [])
   var pending: List[symbol.Symbol] = List.with_capacity(members.length())
   for name in members.keys() { mut pending.push(name) }
   var position: UInt64 = 0
@@ -327,10 +356,10 @@ public fn share_copies(
     for call in copy members[pending[position]].calls {
       let Some(original) = members.get(call.callee) else { continue }
       if routines.is_buffer_routine(call.callee) { continue }
-      let Some((arguments, function: name)) = mut copies.request(call, original) else { continue }
-      let source = copy original.source
-      let copied = name_defect(source, binding.bind(copy original.function, arguments))?
-      mut members.insert(name, Member.read(own source, own copied, name))
+      let Some((arguments, function: name)) = mut copies.request(call, original, records) else { continue }
+      let function = name_defect(original.source, binding.bind(copy original.function, arguments, records))?
+      let copied = clean(name, program_optimization.Definition(source: copy original.source, own function))?
+      mut members.insert(name, Member.read(own copied, name, mut records))
       mut pending.push(name)
     }
     position += 1

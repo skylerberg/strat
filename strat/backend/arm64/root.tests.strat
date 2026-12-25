@@ -14,6 +14,7 @@ use backend.selection.calls
 use backend.selection.walk
 use backend.signature
 use backend.ssa
+use backend.ssa.addressing
 use backend.ssa.drafts
 use backend.ssa.sites
 use backend.symbol
@@ -969,6 +970,26 @@ test "an index whose stride is the access size folds into the load" uses Panic {
   expect_words(select_words((own sample).finish([loaded])), [0xF860_7800])
 }
 
+fn takes_one_instruction(stride: UInt64, access: addressing.Access) -> Bool
+  uses Panic
+{
+  var sample = Sample.native([pointer, word], [word])
+  let (base, index) = (mut sample.parameter(), mut sample.parameter())
+  let item = mut sample.element(base, index, stride)
+  let loaded = mut sample.load(word, if access.has_offset { mut sample.field(item, offset: 24) } else { item })
+  select_words((own sample).finish([loaded])).length() == 1
+}
+
+test "an access holds exactly the strides that the addressing of the machine folds" uses Panic {
+  let strides: List[UInt64] = [1, 2, 3, 4, 8, 16, 24]
+  for stride in strides {
+    for has_offset in [false, true] {
+      let access = addressing.Access(bytes: 8, has_offset)
+      assert takes_one_instruction(stride, access) == foldable_strides.folds(stride, access)
+    }
+  }
+}
+
 test "a shift of an index joins the shift of its stride" uses Panic {
   var sample = Sample.native([pointer, word], [word, pointer])
   let (base, index) = (mut sample.parameter(), mut sample.parameter())
@@ -1566,9 +1587,8 @@ test "a load stays above a store although its widening follows a load of the adj
 }
 
 test "an insertion keeps the word that it changes if the word is read afterwards" uses Panic {
-  let selected = select_scheduled(replace_byte(wide, source: byte, position: 1, reads_target: true))
-  let ties = selected.blocks[0].code.flat_map(fn(instruction) { instruction.operands.filter(fn(operand) { operand is Tied(..) }) })
-  assert ties.length() == 1 && ties[0] is Tied(input, output) && input != output
+  let scheduled = replace_byte(wide, source: byte, position: 1, reads_target: true)
+  expect_words(generate_words(scheduled), [0xAA01_03E2, 0xAA00_03E1, 0xB378_1C40, 0xD65F_03C0])
 }
 
 test "a vector is rotated by two immediate shifts for a constant and by two shifts through a register otherwise" uses Panic {
@@ -1621,4 +1641,107 @@ test "a path beside a cold call returns before the frame is built" uses Panic {
   let words = generate_words((own sample).schedule())
   let returned = words.find_index(fn(bits) { bits == stack_frame.return_to_caller }).expect("a path returns")
   assert words.find_index(fn(bits) { bits == stack_frame.store_frame_record }) is Some(entered) && returned < entered
+}
+
+fn check_narrow_sum(width: scalar.Width, addend: Option[UInt64], reads_between: Bool) -> Selection
+  uses Panic
+{
+  let type = scalar.Scalar.Integer(width)
+  var sample = Sample.native([type, type, pointer], [word])
+  let (left, second, address) = (mut sample.parameter(), mut sample.parameter(), mut sample.parameter())
+  let right = if addend is Some(bits) { mut sample.integer(type, bits) } else { second }
+  let sum = mut sample.combine(meaning.IntegerBinary.Add, width, left, right)
+  if reads_between { mut sample.store(type, address, sum) }
+  let order = meaning.Comparison.OfIntegers(comparison: below, width)
+  let fails = mut sample.compute(ssa.Operator.Compare(order), [sum, left])
+  let widened = mut sample.convert(meaning.Conversion.ZeroExtend(source: width, target: wide), sum)
+  (own sample).return_unless(fails, value: widened)
+}
+
+test "a checked sum of bytes or of two bytes tests the bit above it" uses Panic {
+  let bytes = check_narrow_sum(scalar.Width.Bits8, addend: None, reads_between: false).blocks[0]
+  expect_words(list_words(bytes), [0x2B00_0000, 0x5300_1C00])
+  assert bytes.exit is Conditional(test: OnBit(bit: 8, is_set: true, ..), ..)
+  let constant = check_narrow_sum(scalar.Width.Bits8, addend: Some(255), reads_between: false).blocks[0]
+  expect_words(list_words(constant), [0x3103_FC00, 0x5300_1C00])
+  assert check_narrow_sum(scalar.Width.Bits16, addend: None, reads_between: false).blocks[0].exit
+    is Conditional(test: OnBit(bit: 16, is_set: true, ..), ..)
+}
+
+test "a checked sum of bytes that is read before its branch is computed once" uses Panic {
+  let bytes = check_narrow_sum(scalar.Width.Bits8, addend: None, reads_between: true).blocks[0]
+  assert list_words(bytes).count_where(fn(bits) { (bits & 0x7F20_0000) == 0x0B00_0000 || (bits & 0xFF20_0000) == 0x2B00_0000 }) == 1
+  assert bytes.exit is Conditional(test: OnFlags(_), ..)
+}
+
+test "a checked sum of bytes stands above a choice that tests its carry before the branch" uses Panic {
+  var sample = Sample.native([byte, byte, word, word, pointer], [word])
+  let (left, right) = (mut sample.parameter(), mut sample.parameter())
+  let (yes, no, address) = (mut sample.parameter(), mut sample.parameter(), mut sample.parameter())
+  let sum = mut sample.combine(meaning.IntegerBinary.Add, scalar.Width.Bits8, left, right)
+  let order = meaning.Comparison.OfIntegers(comparison: below, width: scalar.Width.Bits8)
+  let fails = mut sample.compute(ssa.Operator.Compare(order), [sum, left])
+  let chosen = mut sample.choose(fails, yes, no)
+  mut sample.store(word, address, chosen)
+  let widened = mut sample.extend(sum)
+  let words = list_words((own sample).return_unless(fails, value: widened).blocks[0])
+  let is_sum = fn(bits: UInt32) { (bits & 0x5F20_0000) == 0x0B00_0000 }
+  let is_choice = fn(bits: UInt32) { (bits & 0xFFE0_0C00) == 0x9A80_0000 }
+  let first_sum = words.find_index(is_sum).expect("the sum is computed")
+  assert first_sum < words.find_index(is_choice).expect("the choice is computed") && words.count_where(is_sum) == 1
+}
+
+fn compare_widened(sum_width: scalar.Width, compared_width: scalar.Width) -> selection.ScheduledFunction
+  uses Panic
+{
+  let type = scalar.Scalar.Integer(sum_width)
+  var sample = Sample.native([type, type], [])
+  let (first, second) = (mut sample.parameter(), mut sample.parameter())
+  let sum = mut sample.combine(meaning.IntegerBinary.Add, sum_width, first, second)
+  let widening = meaning.Conversion.ZeroExtend(source: sum_width, target: compared_width)
+  let compared = [mut sample.convert(widening, sum), mut sample.convert(widening, first)]
+  let is_less = mut sample.compute(ssa.Operator.Compare(meaning.Comparison.OfIntegers(comparison: below, width: compared_width)), compared)
+  (own sample).branch(is_less)
+}
+
+test "a widened sum and its widened addend are compared, since the sum of the wider words carries nothing" uses Panic {
+  let widenings: List[(scalar.Width, scalar.Width)] = [
+    (scalar.Width.Bits8, wide), (scalar.Width.Bits8, scalar.Width.Bits16), (scalar.Width.Bits16, scalar.Width.Bits32), (scalar.Width.Bits32, wide),
+  ]
+  for (sum_width, compared_width) in widenings {
+    let block = select_scheduled(compare_widened(sum_width, compared_width)).blocks[0]
+    let compares = fn(bits: UInt32) { (bits & 0x7F20_001F) == 0x6B00_001F }
+    assert list_words(block).any(compares) && !list_words(block).any(fn(bits) { (bits & 0x7F20_0000) == 0x2B00_0000 })
+    expect_condition(block.exit, machine.unsigned_lower)
+  }
+}
+
+fn compare_narrow(comparison: meaning.IntegerComparison) -> ssa.Operator {
+  ssa.Operator.Compare(meaning.Comparison.OfIntegers(comparison, width: scalar.Width.Bits8))
+}
+
+test "a test of a difference of bytes that needs flags of its own stands before no test that reads the flags of the difference" uses Panic {
+  let signed_order = compare_narrow(meaning.IntegerComparison.Less(scalar.Signedness.Signed))
+  let overflow = ssa.Operator.Compare(meaning.Comparison.SignedOverflow(operator: meaning.CheckedOperator.Subtract, width: scalar.Width.Bits8))
+  for first_test in [signed_order, overflow] {
+    var sample = Sample.native([byte, byte, pointer], [byte, byte])
+    let (left, right, address) = (mut sample.parameter(), mut sample.parameter(), mut sample.parameter())
+    let difference = mut sample.combine(meaning.IntegerBinary.Subtract, scalar.Width.Bits8, left, right)
+    mut sample.store(byte, address, difference)
+    let tested = mut sample.compute(copy first_test, [left, right])
+    let is_equal = mut sample.compute(compare_narrow(meaning.IntegerComparison.Equal), [left, right])
+    let words = select_words((own sample).finish([tested, is_equal]))
+    assert words.count_where(fn(bits) { machine.word_sets_flags(bits) }) == 2
+  }
+}
+
+test "the sign of a number does not read the flags of its negation" uses Panic {
+  var sample = Sample.native([word], [word, byte, byte])
+  let value = mut sample.parameter()
+  let zero = mut sample.integer(word, bits: 0)
+  let negated = mut sample.combine(meaning.IntegerBinary.Subtract, wide, zero, value)
+  let is_negative = mut sample.compare(meaning.IntegerComparison.Less(scalar.Signedness.Signed), value, zero)
+  let is_lost = mut sample.overflows(meaning.CheckedOperator.Subtract, wide, zero, value)
+  let words = select_words((own sample).finish([negated, is_negative, is_lost]))
+  assert words.count_where(fn(bits) { machine.word_sets_flags(bits) }) == 2
 }

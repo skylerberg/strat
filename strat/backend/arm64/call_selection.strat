@@ -11,7 +11,6 @@ use backend.selection.computations
 use backend.selection.demand
 use backend.selection.passing
 use backend.selection.thread_epochs
-use backend.signature
 use backend.ssa
 use backend.ssa.frame_size
 use backend.ssa.sites
@@ -107,36 +106,9 @@ fn read_thread_pointer(
   }
 }
 
-fn refer_to(function: signature.Function) -> symbol.Referent {
-  match function {
-    Defined(symbol: defined, ..) => symbol.Referent.Defined(defined)
-    Imported(symbol: imported, ..) => symbol.Referent.Imported(copy imported)
-  }
-}
-
-fn pass_values(
-  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], values: List[tables.Id[ssa.Node]],
-  assignment: calls.Assignment, is_cold: Bool,
-) -> List[calls.PassedValue]
-  uses Panic
-  requires values.length() == assignment.places.length()
-  ensures result.length() == values.length()
-{
-  passing.pass_values(point, values, assignment, use_value: fn(node) modifies demand, code {
-    operands_module.use_beside_cold_code(point, mut demand, mut code, node, is_cold)
-  })
-}
-
-fn add_call(
-  demand: mut demand.Demand, code: mut List[machine.Instruction], callee: calls.Callee, convention: calls.Convention, layout: calls.Layout,
-  arguments: List[calls.PassedValue], results: List[Option[registers.VirtualRegister]], callee_clobbers: Map[symbol.Symbol, UInt64],
-  call_sites: own List[sites.Origin],
-)
-  requires arguments.length() == layout.arguments.places.length() && results.length() == layout.results.places.length()
-{
-  let described = convention.call(
-    callee, layout, arguments, results, callee_clobbers, add_register: fn(class) modifies demand { mut demand.add_register(class) },
-  )
+fn push_call(
+  demand: mut demand.Demand, code: mut List[machine.Instruction], callee: calls.Callee, described: calls.Call, call_sites: own List[sites.Origin],
+) {
   select_moves(mut demand, mut code, described.before)
   mut code.push(call(callee, fixed: copy described.operands, described.clobbers) with (own call_sites))
   select_moves(mut demand, mut code, described.after)
@@ -158,7 +130,9 @@ internal fn call_library(
   let passed = arguments.map(fn(register) { calls.PassedValue.Held(register) })
   let returned = results.map(fn(register) { Some(register) })
   let target = calls.Callee.Known(symbol.Referent.Imported(own function))
-  add_call(mut demand, mut code, target, conventions.foreign_on_linux, layout, passed, returned, callee_clobbers: [:], call_sites: [])
+  let call = passing.PassedCall(callee: own target, convention: copy conventions.foreign_on_linux, own layout, arguments: own passed)
+  let described = call.call(mut demand, returned, callee_clobbers: [:])
+  push_call(mut demand, mut code, call.callee, described, call_sites: [])
 }
 
 internal fn receive_arguments(
@@ -167,38 +141,24 @@ internal fn receive_arguments(
   uses Panic
   requires layout.arguments.places.length() == computations.function().signature().parameters().length()
 {
-  let targets = passing.define_arguments(computations, mut demand)
-  let received = conventions.convention_of(computations.function().signature(), system).receive_parameters(
-    layout, targets, add_register: fn(class) modifies demand { mut demand.add_register(class) },
-  )
+  let convention = conventions.convention_of(computations.function().signature(), system)
+  let received = passing.receive_arguments(computations, mut demand, convention, layout)
   var code: List[machine.Instruction] = []
   if !received.operands.is_empty() { mut code.push(machine.describe([], []) with (fixed: copy received.operands)) }
   select_moves(mut demand, mut code, received.moves)
   own code
 }
 
-type PassedCall(callee: calls.Callee, layout: calls.Layout, arguments: List[calls.PassedValue])
-  invariant arguments.length() == layout.arguments.places.length()
-
 fn pass_operands(
   point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], system: platform.Os, callee: ssa.Callee,
   passed: List[tables.Id[ssa.Node]],
-) -> PassedCall
+) -> passing.PassedCall
   uses Panic
 {
   let described = callee.signature()
-  let layout = match conventions.convention_of(described, system).lay_out(described) {
-    Ok(assigned) => own assigned
-    Err(refusal) => Panic.crash("a measured call needs ${refusal.bytes} bytes of stack")
-  }
-  let count = layout.arguments.places.length()
-  if passed.length() < count { Panic.crash("a call passes too few values") }
-  let arguments = pass_values(point, mut demand, mut code, passed[..count], layout.arguments, is_cold: described.convention() is Cold)
-  let target = match callee {
-    Named(function) => calls.Callee.Known(refer_to(function))
-    Pointed(_) => calls.Callee.Pointer(operands_module.use_value(point, mut demand, mut code, passed[passed.length() - 1]))
-  }
-  PassedCall(callee: own target, own layout, own arguments)
+  passing.pass_operands(point, callee, conventions.convention_of(described, system), passed, use_value: fn(node) modifies demand, code {
+    operands_module.use_beside_cold_code(point, mut demand, mut code, node, is_cold: described.convention() is Cold)
+  })
 }
 
 internal fn select_call(
@@ -214,21 +174,11 @@ internal fn select_call(
   }
   let passed = pass_operands(point, mut demand, mut code, system, callee, point.node(node).operands)
   let results = passing.define_results(point, mut demand, node, count: passed.layout.results.places.length())
-  let traces = point.computations.function().sites()
-  let call_sites = if site is Some(called) && called.index < traces.length() { traces.trace(called) } else { [] }
-  let convention = conventions.convention_of(callee.signature(), system)
-  add_call(mut demand, mut code, passed.callee, convention, passed.layout, passed.arguments, results, callee_clobbers, own call_sites)
+  let described = passed.call(mut demand, results, callee_clobbers)
+  push_call(mut demand, mut code, passed.callee, described, call_sites: passing.list_call_sites(point.computations.function(), site))
 }
 
-fn return_values(
-  demand: mut demand.Demand, code: mut List[machine.Instruction], convention: calls.Convention, layout: calls.Layout,
-  passed: List[calls.PassedValue],
-) -> machine.Exit
-  requires passed.length() == layout.results.places.length()
-{
-  let returned = convention.pass_results(
-    layout, passed, add_register: fn(class) modifies demand { mut demand.add_register(class) },
-  )
+fn leave_with(demand: mut demand.Demand, code: mut List[machine.Instruction], returned: calls.Transfer) -> machine.Exit {
   select_moves(mut demand, mut code, returned.moves)
   machine.Exit.Leave(copy returned.operands)
 }
@@ -240,8 +190,12 @@ internal fn select_return(
   uses Panic
 {
   if values.length() != layout.results.places.length() { Panic.crash("the layout does not describe the results") }
-  let passed = pass_values(point, mut demand, mut code, values, layout.results, is_cold: false)
-  return_values(mut demand, mut code, conventions.convention_of(point.computations.function().signature(), system), layout, passed)
+  let passed = passing.pass_values(point, values, layout.results, use_value: fn(node) modifies demand, code {
+    operands_module.use_value(point, mut demand, mut code, node)
+  })
+  let convention = conventions.convention_of(point.computations.function().signature(), system)
+  let returned = passing.return_values(mut demand, convention, layout, passed)
+  leave_with(mut demand, mut code, returned)
 }
 
 internal fn select_tail_call(
@@ -250,35 +204,28 @@ internal fn select_tail_call(
 ) -> machine.Exit
   uses Panic
 {
-  let own_convention = conventions.convention_of(point.computations.function().signature(), system)
-  let convention = conventions.convention_of(callee.signature(), system)
+  let convention = conventions.convention_of(point.computations.function().signature(), system)
   let passed = pass_operands(point, mut demand, mut code, system, callee, values)
-  if own_convention.can_jump_to(layout, convention, passed.layout) {
-    let transfer = convention.tail_call(
-      passed.callee, passed.layout, passed.arguments, callee_clobbers,
-      add_register: fn(class) modifies demand { mut demand.add_register(class) },
-    )
-    select_moves(mut demand, mut code, transfer.before)
-    var fixed = copy transfer.operands
-    let target = match passed.callee {
-      Known(callee: referent) => machine.TailCallTarget.Symbol(copy referent)
-      Pointer(register) => {
-        mut fixed.push(machine.fixed_input(register, conventions.tail_call_register))
-        machine.TailCallTarget.Indirect
+  let returns = !(callee.signature().outcome() is Diverges)
+  match passed.depart(mut demand, convention, layout, returns, callee_clobbers) {
+    Jumps(transfer) => {
+      select_moves(mut demand, mut code, transfer.before)
+      var fixed = copy transfer.operands
+      let target = match passed.callee {
+        Known(callee: referent) => machine.TailCallTarget.Symbol(copy referent)
+        Pointer(register) => {
+          mut fixed.push(machine.fixed_input(register, conventions.tail_call_register))
+          machine.TailCallTarget.Indirect
+        }
+      }
+      machine.Exit.TailCall(own target, operands: own fixed, clobbers: transfer.clobbers)
+    }
+    Returns(call: described, returned) => {
+      push_call(mut demand, mut code, passed.callee, described, call_sites: [])
+      match returned {
+        Some(results) => leave_with(mut demand, mut code, results)
+        None => machine.Exit.Stop(traps: false)
       }
     }
-    return machine.Exit.TailCall(own target, operands: own fixed, clobbers: transfer.clobbers)
   }
-  var results: List[registers.VirtualRegister] = []
-  for place in passed.layout.results.places
-    invariant results.length() == visited.length()
-  {
-    mut results.push(mut demand.add_register(calls.class_of(place.type)))
-  }
-  let returned = results.map(fn(register) { Some(register) })
-  add_call(mut demand, mut code, passed.callee, convention, passed.layout, passed.arguments, returned, callee_clobbers, call_sites: [])
-  if callee.signature().outcome() is Diverges { return machine.Exit.Stop(traps: false) }
-  let values_returned = results.map(fn(register) { calls.PassedValue.Held(register) })
-  if values_returned.length() != layout.results.places.length() { Panic.crash("a tail call returns other results than its caller") }
-  return_values(mut demand, mut code, own_convention, layout, values_returned)
 }

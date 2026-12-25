@@ -3,6 +3,7 @@ use backend.claims
 use backend.scalar
 use backend.signature
 use backend.ssa.checking
+use backend.ssa.computed_nodes
 use backend.ssa.definitions
 use backend.ssa.drafts
 use backend.ssa.graph
@@ -126,6 +127,10 @@ public transparent proof fn has_arity(node: Node) -> Bool {
   }
 }
 
+public transparent proof fn is_well_formed(node: Node) -> Bool {
+  has_arity(node) && (node.operator is Exchange(bytes) ==> 1 <= bytes && bytes <= greatest_exchange)
+}
+
 public transparent proof fn has_shape(exit: Exit, returned_count: UInt64) -> Bool {
   match exit.kind {
     Jump => exit.operands.length() == 0 && exit.edges.length() == 1
@@ -146,16 +151,17 @@ public opaque type Function(
   flow: graph.Graph,
   definitions: tables.Table[Node, definitions.Definition],
   paths: memory.Paths,
+  computed: computed_nodes.ComputedNodes,
 )
   invariant flow.block_count() == blocks.length() && definitions.length() == nodes.length() && paths.length() == nodes.length()
-  invariant forall key: tables.Id[Node] => nodes.knows(key) ==> names_nodes(nodes.at(key).operands, count: key.index) && has_arity(nodes.at(key))
+  invariant forall key: tables.Id[Node] => nodes.knows(key) ==> names_nodes(nodes.at(key).operands, count: key.index) && is_well_formed(nodes.at(key))
   invariant forall key: tables.Id[Block] => blocks.knows(key) ==>
     is_known(blocks.at(key), nodes.length(), blocks.length()) && has_shape(blocks.at(key).exit, returned_count: signature.result_count())
 
 public fn Function.nodes(self) -> view tables.Table[Node, Node]
   views self
   ensures identical(result, self.nodes)
-  ensures forall key: tables.Id[Node] => result.knows(key) ==> names_nodes(result.at(key).operands, count: key.index)
+  ensures forall key: tables.Id[Node] => result.knows(key) ==> names_nodes(result.at(key).operands, count: key.index) && is_well_formed(result.at(key))
   cost time O(1)
   cost allocations == 0
 {
@@ -209,6 +215,13 @@ fn takes_its_operands(node: Node) -> Bool
   }
 }
 
+fn exchanges_few_bytes(operator: Operator) -> Bool
+  ensures result == (operator is Exchange(bytes) ==> 1 <= bytes && bytes <= greatest_exchange)
+  cost allocations == 0
+{
+  if operator is Exchange(bytes) { 1 <= bytes && bytes <= greatest_exchange } else { true }
+}
+
 fn ends_right(exit: Exit, returned_count: UInt64) -> Bool
   ensures result == has_shape(exit, returned_count)
   cost allocations == 0
@@ -247,13 +260,23 @@ public fn Function.create(
   signature: own signature.Signature, slots: own tables.Table[Slot, Slot], sites: own sites.Sites,
   nodes: own tables.Table[Node, Node], blocks: own tables.Table[Block, Block],
 ) -> Result[Function, checking.Defect] {
+  let computed = computed_nodes.ComputedNodes.of(nodes)
+  Function.build(own signature, own slots, own sites, own nodes, own blocks, own computed, earlier_flow: None)
+}
+
+internal fn Function.build(
+  signature: own signature.Signature, slots: own tables.Table[Slot, Slot], sites: own sites.Sites,
+  nodes: own tables.Table[Node, Node], blocks: own tables.Table[Block, Block], computed: own computed_nodes.ComputedNodes,
+  earlier_flow: own Option[graph.Graph],
+) -> Result[Function, checking.Defect] {
   for position in 0..nodes.length()
     invariant forall key: tables.Id[Node] => key.index < position && nodes.knows(key) ==>
-      names_nodes(nodes.at(key).operands, count: key.index) && has_arity(nodes.at(key))
+      names_nodes(nodes.at(key).operands, count: key.index) && is_well_formed(nodes.at(key))
   {
     let node = nodes.key(position)
     if !are_below(nodes.at(node).operands, count: position) { return Err(checking.Defect.UnknownOperand(node)) }
     if !takes_its_operands(nodes.at(node)) { return Err(checking.Defect.WrongOperands(node)) }
+    if !exchanges_few_bytes(nodes.at(node).operator) { return Err(checking.Defect.WrongOperator(node)) }
   }
   for position in 0..blocks.length()
     invariant forall key: tables.Id[Block] => key.index < position && blocks.knows(key) ==>
@@ -263,9 +286,12 @@ public fn Function.create(
     if !has_known_parts(blocks.at(block), nodes.length(), blocks.length()) { return Err(checking.Defect.UnknownReference(block)) }
     if !ends_right(blocks.at(block).exit, returned_count: signature.result_count()) { return Err(checking.Defect.WrongExit(block)) }
   }
-  let flow = match graph.Graph.of(graph.list_successors(blocks.entries())) {
-    Ok(described) => own described
-    Err(disorder) => return Err(checking.Defect.Disordered(disorder))
+  let flow = match own earlier_flow {
+    Some(described) if described.describes(blocks) => own described
+    _ => match graph.Graph.of(graph.list_successors(blocks.entries())) {
+      Ok(described) => own described
+      Err(disorder) => return Err(checking.Defect.Disordered(disorder))
+    }
   }
   let defined = checking.find_definitions(nodes, blocks, flow)?
   var paths = memory.Paths.empty()
@@ -274,7 +300,7 @@ public fn Function.create(
   {
     mut paths.add(nodes.at(nodes.key(position)))
   }
-  let function = Function(own signature, own slots, own sites, own nodes, own blocks, own flow, definitions: own defined, own paths)
+  let function = Function(own signature, own slots, own sites, own nodes, own blocks, own flow, definitions: own defined, own paths, own computed)
   checking.check(function)?
   Ok(own function)
 }
@@ -282,7 +308,7 @@ public fn Function.create(
 public fn Function.node(self, node: tables.Id[Node]) -> view Node
   views self
   requires self.nodes().knows(node)
-  ensures identical(result, self.nodes().at(node)) && names_nodes(result.operands, count: node.index) && has_arity(result)
+  ensures identical(result, self.nodes().at(node)) && names_nodes(result.operands, count: node.index) && is_well_formed(result)
   cost time O(1)
   cost allocations == 0
 {
@@ -342,10 +368,9 @@ public fn Function.sites(self) -> view sites.Sites
 public fn Function.edit(own self) -> drafts.Draft
   ensures identical(result.nodes, old(self).nodes()) && identical(result.blocks, old(self).blocks()) && result.replaced.is_empty()
 {
-  let computed = drafts.number_nodes(self.nodes)
   drafts.Draft(
     signature: own self.signature, slots: own self.slots, sites: own self.sites, nodes: own self.nodes, blocks: own self.blocks,
-    replaced: [:], own computed,
+    replaced: [:], computed: own self.computed, flow: Some(own self.flow),
   )
 }
 
