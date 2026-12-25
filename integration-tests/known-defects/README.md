@@ -9,10 +9,13 @@ A test here has the format of every other integration test, and its path here
 is its path in the suite. Once a fix makes a test pass, move it to the same
 path under `integration-tests/`.
 
-Run one test, or a directory of them, with `known-defects` as the root:
+Install the runner beside the checkout's standard library. Then run one test,
+or a directory of them, with `known-defects` as the root:
 
 ```sh
-strat run --skip-proofs -C integration-tests/runner -- \
+tools/make-toolchain-prefix.sh _build/toolchain
+strat install --skip-proofs --root _build/toolchain integration-tests/runner
+_build/toolchain/bin/integration-tests \
   --root integration-tests/known-defects \
   integration-tests/known-defects/prover/<test>.strat
 ```
