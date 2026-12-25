@@ -1,6 +1,9 @@
 # A proof checker for the native solver
 
-Status: step 1 exists as a prototype outside the repository. The rest is proposed.
+Status: step 1 exists as a prototype outside the repository. Of step 2,
+`strat/prover/solver/checker.strat` verifies derived clauses by unit
+propagation. It imports nothing from the solver. The solver does not record a
+proof yet, and a given clause is trusted without a certificate.
 
 ## Purpose
 
