@@ -1,6 +1,6 @@
 # A proof checker for the native solver
 
-Status: proposed. Nothing is built.
+Status: step 1 exists as a prototype outside the repository. The rest is proposed.
 
 ## Purpose
 
@@ -29,7 +29,10 @@ verifies on its own, against the clauses before it. The last clause is empty.
 The solver has most of this. `Knowledge.accept` receives every inference with
 its premises and its rule. The simplex computes the weights as a list of
 `Multiple`, and `list_reasons` discards them. The clauses learned from a
-conflict need no certificate beyond their place in the list.
+conflict need no certificate beyond their place in the list, provided that the
+list also holds the clause of every propagation by a theory. That includes a
+literal that the congruence implies without any decision, which the solver
+never explains, because a conflict without decisions ends the search.
 
 ## What stays trusted
 
@@ -56,6 +59,28 @@ trusted base. They are about 7,000 lines.
 After each step the checker reports the share of the proofs that it confirms
 in full. A proof that it cannot confirm goes to Z3, so each step is useful
 before the next one.
+
+## Results of the audit
+
+The audit found an unsound inference that agreement with Z3 on about 22,000
+queries did not expose. A negation registered after its operand had a value
+entered the congruence with the opposite value, so a function of a negated
+condition could contradict consistent facts. Of 114 orders of four consistent
+sets of facts, the solver refuted 23. The fix is in `Assignment.equate_truth`.
+
+After the fix, Z3 confirmed 119,049 of 119,060 sampled inferences and left 11
+undecided. The audit covers neither floats nor the choice of fresh symbols.
+
+Asking Z3 whether a learned clause follows from the clauses before it is too
+weak: it did not detect a planted defect that drops a literal from learned
+clauses. Unit propagation alone detects it, because it accepts only what the
+resolution steps justify. The checker must use unit propagation.
+
+Unit propagation confirmed all 21,982 clauses learned in 695 saved queries, and
+the final contradiction of each of the 675 that the solver proved. Z3 confirmed
+all 13,357 explanations by the congruence in a sample of these queries. The
+clauses that theories supply count as given here; the audit of inferences
+covers those.
 
 ## Open questions
 
