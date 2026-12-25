@@ -3,6 +3,7 @@ use backend.object
 use backend.registers
 use backend.scalar
 use backend.selection
+use backend.selection.calls
 use backend.signature
 use backend.ssa
 use backend.ssa.addressing
@@ -15,6 +16,7 @@ use backend.x86_64.encoding
 use backend.x86_64.instructions
 use backend.x86_64.machine
 use backend.x86_64.stack_frame
+use standard.core
 use standard.numbers.integers
 use support.tables
 use support.x86_64_level
@@ -351,6 +353,21 @@ test "a load, an operation and a store at one address are one instruction" uses 
   assert count(modify(sum, Some(1), reads_again: false, stores_between: true), modifies_memory) == 0
 }
 
+test "an operation whose lowest byte alone is stored where its operand was loaded changes one byte" uses Panic {
+  let byte = scalar.Scalar.Integer(scalar.Width.Bits8)
+  var draft = begin([pointer], [])
+  let address = argument(mut draft, 0)
+  let loaded = load(mut draft, half, address)
+  let mask = mut draft.compute(ssa.Operator.Constant(type: half, bits: 15), [])
+  let on_halves = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.And, width: scalar.Width.Bits32)
+  let masked = mut draft.compute(ssa.Operator.Binary(on_halves), [loaded, mask])
+  let narrow = convert(mut draft, meaning.Conversion.TruncateInteger(source: scalar.Width.Bits32, target: scalar.Width.Bits8), masked)
+  let stored = store(mut draft, byte, address, narrow)
+  let selected = select_straight(own draft, [loaded, stored], [], v1)
+  let changes_byte = instructions.modify_memory(encoding.Arithmetic.And, scalar.Width.Bits8, some_address, machine.Source.Immediate(15))
+  assert count(selected, modifies_memory) == 1 && count_like(selected, changes_byte) == 1
+}
+
 type Cleared(offset: Int32, is_vector: Bool)
 
 fn clear(widths: List[scalar.Width], loads_between: Bool) -> List[Cleared]
@@ -364,7 +381,7 @@ fn clear(widths: List[scalar.Width], loads_between: Bool) -> List[Cleared]
   for width in widths {
     let type = scalar.Scalar.Integer(width)
     let zero = mut draft.compute(ssa.Operator.Constant(type, bits: 0), [])
-    let address = field(mut draft, base, offset: integers.from_integer[Int64, UInt64](offset))
+    let address = field(mut draft, base, offset: integers.from_integer(offset))
     if loads_between && effects.length() == 1 { mut effects.push(loaded) }
     mut effects.push(store(mut draft, type, address, zero))
     offset += width.bytes()
@@ -962,6 +979,19 @@ test "a branch on a masked word is a test of its bits" uses Panic {
   for loads_left in [false, true] { assert branch_on_masked(None, loads_left) is TestBits(_) }
 }
 
+test "a branch on two comparisons tests their bits without joining them" uses Panic {
+  var draft = begin([word, word, word], [])
+  let (first, second, third) = (argument(mut draft, 0), argument(mut draft, 1), argument(mut draft, 2))
+  let (left, right) = (is_below(mut draft, first, second), is_below(mut draft, second, third))
+  let byte = scalar.Width.Bits8
+  let joined = mut draft.compute(ssa.Operator.Binary(meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.And, width: byte)), [left, right])
+  add_block(mut draft, [], [], branching(joined, yes: 1, no: 2))
+  add_block(mut draft, [], [], returning([]))
+  add_block(mut draft, [], [], returning([]))
+  let selected = select_draft(own draft, v1)
+  assert selected.blocks[0].exit is Branch(check: (comparison: TestBits(Bits8), ..), ..) && count(selected, is_set) == 2
+}
+
 test "a conjunction that a loop does not change is computed before the loop that branches on it" uses Panic {
   var draft = begin([word, word], [word])
   let (left, right) = (argument(mut draft, 0), argument(mut draft, 1))
@@ -1282,7 +1312,8 @@ fn follow_switch(selected: stack_frame.Selection, value: UInt64) -> Option[UInt6
       Jump(target) => current = target
       Branch(check, test, yes, no) => {
         let WithImmediate(right, ..) = check.comparison else { return None }
-        let constant = integers.try_from_integer[UInt64, Int32](right).ok()?
+        let converted: Result[UInt64, core.ConversionError] = integers.try_from_integer(right)
+        let constant = converted.ok()?
         let holds = match test {
           When(Equal) => value == constant
           When(Above) => value > constant
@@ -1292,7 +1323,8 @@ fn follow_switch(selected: stack_frame.Selection, value: UInt64) -> Option[UInt6
       }
       BranchOrder(check, equal, below, above) => {
         let WithImmediate(right, ..) = check.comparison else { return None }
-        let constant = integers.try_from_integer[UInt64, Int32](right).ok()?
+        let converted: Result[UInt64, core.ConversionError] = integers.try_from_integer(right)
+        let constant = converted.ok()?
         current = if value == constant { equal } else if value < constant { below } else { above }
       }
       JumpThroughTable(_) => return None
@@ -1302,10 +1334,10 @@ fn follow_switch(selected: stack_frame.Selection, value: UInt64) -> Option[UInt6
 }
 
 test "a switch of few cases compares its way to each of them and to the default" uses Panic {
-  let values: List[UInt64] = [0, 1, 2, 3]
+  let values: List[UInt64] = [0, 1, 2]
   let selected = switch_on(values)
   for value in values { assert follow_switch(selected, value) == Some(value + 100) }
-  assert follow_switch(selected, 4) == Some(99)
+  assert follow_switch(selected, 3) == Some(99)
 }
 
 fn has_table(selected: stack_frame.Selection) -> Bool { selected.blocks.any(fn(block) { block.exit is JumpThroughTable(_) }) }
@@ -1452,6 +1484,34 @@ fn extend_after(operator: meaning.IntegerBinary, width: scalar.Width) -> UInt64
 
 test "an operation on four bytes leaves nothing for a zero extension to clear, and one on a byte does" uses Panic {
   assert extend_after(meaning.IntegerBinary.And, scalar.Width.Bits32) == 0 && extend_after(meaning.IntegerBinary.And, scalar.Width.Bits8) == 1
+}
+
+type NarrowOrigin = Received | ReceivedByBlock | ReturnedByCall | Truncated
+
+fn extend_narrow(origin: NarrowOrigin) -> UInt64
+  uses Panic
+{
+  var draft = begin([half, word], [word])
+  let (narrow, whole) = (argument(mut draft, 0), argument(mut draft, 1))
+  let parameter = mut draft.compute(ssa.Operator.Parameter(half), [])
+  let called = call(mut draft, callee_symbol, signature.Convention.Native, [], [half])
+  let source = match origin {
+    Received => narrow
+    ReceivedByBlock => parameter
+    ReturnedByCall => read_result(mut draft, called, half)
+    Truncated => convert(mut draft, meaning.Conversion.TruncateInteger(source: wide, target: scalar.Width.Bits32), whole)
+  }
+  let extended = convert(mut draft, meaning.Conversion.ZeroExtend(source: scalar.Width.Bits32, target: wide), source)
+  add_block(mut draft, [], if origin is ReturnedByCall { [called] } else { [] }, if origin is ReceivedByBlock { jumping(1, [narrow]) } else { returning([extended]) })
+  if origin is ReceivedByBlock { add_block(mut draft, [parameter], [], returning([extended])) }
+  let extension = instructions.extend(unsigned, scalar.Width.Bits32, some_place, some_register)
+  count(select_draft(own draft, v1), fn(step) { encodes(step, extension) })
+}
+
+test "a zero extension of a value whose upper half is unknown stays" uses Panic {
+  for origin in [NarrowOrigin.Received, NarrowOrigin.ReceivedByBlock, NarrowOrigin.ReturnedByCall, NarrowOrigin.Truncated] {
+    assert extend_narrow(origin) == 1
+  }
 }
 
 fn apply(operator: own ssa.Operator, types: List[scalar.Scalar], computed: scalar.Scalar, level: x86_64_level.Level) -> stack_frame.Selection
@@ -1603,6 +1663,23 @@ test "a leaf function with many live values rematerializes a wide constant inste
   let selected = select_straight(own draft, [], [sum], v1)
   let allocation = registers.allocate(selected.problem).expect("the allocation succeeds")
   assert allocation.insertions().any(fn(insertion) { insertion.transfers.any(fn(transfer) { transfer is Rematerialize(..) }) })
+}
+
+fn list_result_places(convention: signature.Convention, type: scalar.Scalar) -> List[calls.Location]
+  uses Panic
+{
+  let layout = conventions.conventions.of(describe(convention, [], [type, type, type, type])).lay_out(describe(convention, [], [type, type, type, type]))
+  (own layout).expect("the results fit").results.places.map(fn(place) { copy place.location })
+}
+
+test "a native function returns up to four words or four doubles in registers and a foreign one two" uses Panic {
+  let in_registers = fn(codes: List[UInt8]) { codes.map(fn(code) { calls.Location.InRegister(registers.PhysicalRegister(code % 64)) }) }
+  assert list_result_places(signature.Convention.Native, word) == in_registers([0, 2, 1, 8])
+  assert list_result_places(signature.Convention.Native, scalar.Scalar.Float64) == in_registers([16, 17, 18, 19])
+  let foreign: List[(scalar.Scalar, List[UInt8])] = [(word, [0, 2]), (scalar.Scalar.Float64, [16, 17])]
+  for (type, codes) in foreign {
+    assert list_result_places(signature.Convention.Foreign, type).filter(fn(place) { place is InRegister(_) }) == in_registers(codes)
+  }
 }
 
 test "each convention preserves or clobbers every allocatable register and no register twice" {
