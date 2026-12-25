@@ -21,6 +21,7 @@ use backend.lowering.scalars
 use backend.lowering.shared_storage
 use backend.lowering.structures
 use backend.lowering.tasks
+use backend.lowering.vacancies as vacancies_module
 use backend.numbers
 use backend.routines
 use backend.scalar
@@ -45,6 +46,7 @@ type Flow(
   arrivals: Map[UInt64, List[emission.Arrival]],
   headers: Map[UInt64, Header],
   iterated: Map[UInt64, Iterated],
+  vacancies: vacancies_module.HeldVacancies,
 )
 
 type Program(
@@ -69,6 +71,7 @@ type Source(
   root: symbol.Symbol,
   origins: provenance.Origins,
   storage: shared_storage.SharedStorage,
+  vacancies: vacancies_module.Plan,
   entry_locals: List[UInt64],
   are_checked: Bool,
 )
@@ -82,13 +85,14 @@ type Function(
 
 type OutlinedTask(work: tasks.Work, visible: List[capabilities_module.Record])
 
-fn Flow.jump(mut self, writer: emission.Writer, target: UInt64) {
+fn Flow.jump(mut self, writer: mut emission.Writer, target: UInt64) {
+  mut self.vacancies.pass(mut writer, target)
   mut self.arrivals.get_or_insert(target, default: []).push(writer.leave([]))
 }
 
 fn Flow.leave(mut self, writer: mut emission.Writer, next: Option[UInt64]) {
   match next {
-    Some(target) => mut self.jump(writer, target)
+    Some(target) => mut self.jump(mut writer, target)
     None => mut writer.end_unreachable()
   }
 }
@@ -97,12 +101,14 @@ fn Flow.repeat(self, writer: mut emission.Writer, header: UInt64)
   uses Panic
 {
   let Some(Opened(loop)) = self.headers.get(header) else { Panic.crash("a jump repeats a loop that is not open") }
+  self.vacancies.repeat(mut writer, header)
   mut writer.repeat(loop, [])
 }
 
-fn Flow.end_iteration(self, writer: mut emission.Writer, head: UInt64)
+fn Flow.end_iteration(self, writer: mut emission.Writer, body: mir.Body[mir.Executable], head: UInt64)
   uses Panic
 {
+  self.vacancies.repeat(mut writer, target: mir.read_loop_head(body, head).body.entry)
   let open = self.iterated.get(head).expect("an iteration ends outside of its loop")
   let arguments = match open.counted {
     Some((counting, counter)) => counting.advance(mut writer, counter).arguments()
@@ -207,6 +213,7 @@ fn lower_instruction(
   reports: mut lowered.Reports,
   locals: mut places.Locals,
   capabilities: mut capabilities_module.Capabilities,
+  room: Option[vacancies_module.Room],
   instruction: mir.Instruction,
   origin: core.Origin,
 ) -> calls.Completion
@@ -220,7 +227,7 @@ fn lower_instruction(
     }
     Assign(target, value, ..) => {
       let site = mut reports.enter(origin)
-      assignments.assign(layouts, root, mut writer, mut requests, mut reports, locals, target, value, site)
+      assignments.assign(layouts, root, mut writer, mut requests, mut reports, locals, target, value, room, site)
     }
     Call(destination, call) =>
       return calls.lower_call(
@@ -254,6 +261,8 @@ fn lower_statement(
   reports: mut lowered.Reports,
   locals: mut places.Locals,
   capabilities: mut capabilities_module.Capabilities,
+  vacancies: mut vacancies_module.HeldVacancies,
+  step: shared_storage.Step,
   statement: mir.Statement[mir.Executable],
 ) -> calls.Completion
   uses Panic, RunForever
@@ -261,7 +270,8 @@ fn lower_statement(
   let layouts = program.layouts
   match statement.kind {
     Run(instruction) => return lower_instruction(
-      program, root, mut writer, mut requests, mut reports, mut locals, mut capabilities, instruction, statement.origin,
+      program, root, mut writer, mut requests, mut reports, mut locals, mut capabilities,
+      room: mut vacancies.take(step), instruction, statement.origin,
     )
     Added(EndStorage(_)) => {}
     Added(Locate(read)) => for place in read {
@@ -273,7 +283,7 @@ fn lower_statement(
     }
     Added(DropVariantStorage(place, variant)) => {
       let sum = places.locate(layouts, mut writer, mut requests, mut reports, locals, place)
-      structures.free_variant_box(layouts, mut writer, sum, variant)
+      mut vacancies.vacate(layouts, mut writer, step, sum, variant)
     }
     Added(Close(target, body, captures, environment)) => {
       let closed = places.locate(layouts, mut writer, mut requests, mut reports, locals, target)
@@ -319,11 +329,11 @@ fn count_iterations(
   let arms = mut writer.branch(counting.has_next(mut writer, counter))
   mut flow.iterated.insert(index, Iterated(loop: entry.loop, counted: Some((counting, counter))))
   mut writer.resume(arms.no)
-  mut flow.jump(writer, head.after)
+  mut flow.jump(mut writer, head.after)
   mut writer.resume(arms.yes)
   let part = locals.locate(mut writer, head.part)
   part.store(mut writer, type, values.make_number(position))
-  mut flow.jump(writer, head.body.entry)
+  mut flow.jump(mut writer, head.body.entry)
 }
 
 fn pull_iterations(
@@ -349,7 +359,7 @@ fn pull_iterations(
   )
   let arms = iterations.select_pulled(layouts, mut writer, pulled)
   mut writer.resume(arms.exhausted)
-  mut flow.jump(writer, head.after)
+  mut flow.jump(mut writer, head.after)
   mut writer.resume(arms.element)
   let element = iterations.locate_element(layouts, mut writer, pulled)
   let value = operands.read_located(layouts, mut writer, element)
@@ -357,7 +367,7 @@ fn pull_iterations(
     let part = locals.locate(mut writer, head.part)
     values.write_value(layouts.layouts(), mut writer, part, value, is_move: true)
   }
-  mut flow.jump(writer, head.body.entry)
+  mut flow.jump(mut writer, head.body.entry)
 }
 
 fn find_reachable_rest(body: mir.Body[mir.Executable], rest: Option[UInt64]) -> Option[UInt64]
@@ -397,7 +407,7 @@ fn switch_variant(
   for arm in arms {
     mut writer.resume(arm.point)
     match arm.target {
-      Some(target) => mut flow.jump(writer, target)
+      Some(target) => mut flow.jump(mut writer, target)
       None => mut writer.end_unreachable()
     }
   }
@@ -410,10 +420,12 @@ fn return_operand(
   reports: mut lowered.Reports,
   locals: places.Locals,
   function: Function,
+  vacancies: vacancies_module.HeldVacancies,
   returned: Option[mir.Operand],
 )
   uses Panic, RunForever
 {
+  vacancies.release_all(mut writer)
   let Some(contents) = function.returned else {
     mut writer.end_unreachable()
     return
@@ -427,9 +439,12 @@ fn return_operand(
   )
 }
 
-fn end_task(layouts: type_layouts.TypeLayouts, writer: mut emission.Writer, function: Function)
+fn end_task(
+  layouts: type_layouts.TypeLayouts, writer: mut emission.Writer, function: Function, vacancies: vacancies_module.HeldVacancies,
+)
   uses Panic
 {
+  vacancies.release_all(mut writer)
   let contents = function.returned.expect("a task never ends")
   values.return_value(
     layouts.layouts(), mut writer, contents, function.result_address, values.Value.Nothing,
@@ -464,7 +479,7 @@ fn run_group(
   let selection = mut writer.switch(winner, numbers)
   for point, exit in selection.cases.zip(resumed.exits) {
     mut writer.resume(point)
-    mut flow.jump(writer, exit.resume)
+    mut flow.jump(mut writer, exit.resume)
   }
   mut writer.resume(selection.otherwise)
   mut flow.leave(mut writer, next)
@@ -496,20 +511,20 @@ fn end_block(
   let basic = source.body.blocks[index]
   match basic.terminator {
     Goto(target) if target <= index => flow.repeat(mut writer, target)
-    Goto(target) => mut flow.jump(writer, target)
+    Goto(target) => mut flow.jump(mut writer, target)
     While(header, ..) => {
       mut flow.headers.insert(header.entry, Header.Announced)
-      mut flow.jump(writer, header.entry)
+      mut flow.jump(mut writer, header.entry)
     }
-    IterationEnd(head) if ends_task(function, source.body, head) => end_task(layouts, mut writer, function)
-    IterationEnd(head) => flow.end_iteration(mut writer, head)
+    IterationEnd(head) if ends_task(function, source.body, head) => end_task(layouts, mut writer, function, flow.vacancies)
+    IterationEnd(head) => flow.end_iteration(mut writer, source.body, head)
     Branch(condition, yes, no) => {
       let holds = scalars.read_number(layouts, mut writer, mut requests, mut reports, locals, condition)
       let arms = mut writer.branch(holds.value)
       mut writer.resume(arms.yes)
-      mut flow.jump(writer, yes)
+      mut flow.jump(mut writer, yes)
       mut writer.resume(arms.no)
-      mut flow.jump(writer, no)
+      mut flow.jump(mut writer, no)
     }
     Switch(choice) => switch_variant(layouts, mut writer, mut requests, mut reports, locals, mut flow, choice)
     SwitchValue(choice) => {
@@ -517,7 +532,10 @@ fn end_block(
       let exits = choices.switch_value(
         layouts, mut writer, mut requests, mut reports, locals, program.constants, choice, rest,
       )
-      for (target, arrival) in own exits { mut flow.arrivals.get_or_insert(target, default: []).push(own arrival) }
+      for (target, point) in exits {
+        mut writer.resume(point)
+        mut flow.jump(mut writer, target)
+      }
     }
     For(head) if head.loop.schedule is Sequential => match head.iteration {
       Range as range =>
@@ -546,16 +564,16 @@ fn end_block(
         join, resumption, origin,
       )
     }
-    BranchEnd(_) => end_task(layouts, mut writer, function)
+    BranchEnd(_) => end_task(layouts, mut writer, function, flow.vacancies)
     Cancel as cancellation => {
       let Some(entered) = function.task else { Panic.crash("a cancellation lies outside of a task") }
       let origin = mut reports.enter(basic.terminator_origin)
       entered.cancel(
         layouts, program.callees, mut writer, mut requests, mut reports, locals, capabilities, cancellation, origin,
       )
-      end_task(layouts, mut writer, function)
+      end_task(layouts, mut writer, function, flow.vacancies)
     }
-    Return(value) => return_operand(layouts, mut writer, mut requests, mut reports, locals, function, value)
+    Return(value) => return_operand(layouts, mut writer, mut requests, mut reports, locals, function, flow.vacancies, value)
     Unreachable => mut writer.end_unreachable()
     Todo(Some(constant)) => {
       let code = mut requests.generate(generated.Generated.UnfinishedConstant(constant))
@@ -596,7 +614,8 @@ fn lower_block(
       calls.Completion.Completes
     } else {
       lower_statement(
-        program, source.root, mut writer, mut requests, mut reports, mut locals, mut capabilities, statement,
+        program, source.root, mut writer, mut requests, mut reports, mut locals, mut capabilities, mut flow.vacancies,
+        shared_storage.Step(block: index, index: step), statement,
       )
     }
     if completion is Diverges { return }
@@ -744,7 +763,8 @@ fn lower_body(
     )
     mut capabilities.bind_receiver(layouts, mut writer, mut requests, own receiver, provision)
   }
-  let source = Source(body, contents, root, own origins, own storage, own entry_locals, are_checked: entry.are_checked)
+  let vacancies = vacancies_module.plan(layouts, body)
+  let source = Source(body, contents, root, own origins, own storage, own vacancies, own entry_locals, are_checked: entry.are_checked)
   let function = Function(name: entry.name, task: None, returned, result_address)
   lower_blocks(
     program, source, function, own writer, own requests, own reports, own locals, own capabilities, entry: 0,
@@ -803,7 +823,9 @@ fn lower_blocks(
   for local in 0..body.locals.length() {
     provenance.relate_received(program.layouts, mut writer, locals, source.origins, local)
   }
-  var flow = Flow(arrivals: [:], headers: [:], iterated: [:])
+  var flow = Flow(
+    arrivals: [:], headers: [:], iterated: [:], vacancies: vacancies_module.HeldVacancies.none(source.vacancies),
+  )
   var outlined: List[OutlinedTask] = []
   var scopes: Map[UInt64, UInt64] = [:]
   for index in entry..body.blocks.length() {
@@ -815,6 +837,7 @@ fn lower_blocks(
       let head = mut writer.start_loop([], types: [])
       mut flow.headers.insert(index, Header.Opened(head.loop))
     }
+    mut flow.vacancies.enter(index)
     if scopes.get(index) is Some(scope) { mut capabilities.enter_scope(scope) }
     lower_block(
       program, source, function, mut writer, mut requests, mut reports, mut locals, mut capabilities, mut flow,

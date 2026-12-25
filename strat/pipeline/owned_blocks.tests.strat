@@ -1,0 +1,361 @@
+use backend.emission.assembly
+use backend.routines
+use backend.ssa
+use pipeline.whole_programs
+
+type Requests(allocated: UInt64, freed: UInt64, stored: UInt64)
+
+fn is_in_frame(values: List[ssa.Value], address: ssa.ValueId) -> Bool
+  uses Panic, RunForever
+{
+  match values[address.index] {
+    Computed(SlotAddress(_)) => true
+    Computed(ElementAddress(base, ..)) => is_in_frame(values, base)
+    _ => false
+  }
+}
+
+fn count_requests(source: String, function: String) -> Requests
+  uses Panic, RunForever
+{
+  let lowered = whole_programs.reach("${source}\nfn main() {}\n", name: "subject").lower_development()
+  var requests = Requests(allocated: 0, freed: 0, stored: 0)
+  for _, (name, body) in lowered.functions {
+    if name != "app.${function}" { continue }
+    let draft = assembly.build_memory_ssa(copy body)
+    for block in draft.blocks {
+      for step in block.steps {
+        match step {
+          Allocate(..) => requests.allocated += 1
+          Free(..) => requests.freed += 1
+          Store(address, ..) => if !is_in_frame(draft.values, address) { requests.stored += 1 }
+          Call(callee, ..) => {
+            let called = draft.header.find_defined(callee)
+            if called == Some(routines.allocate_buffer) { requests.allocated += 1 }
+            if called == Some(routines.free_buffer) { requests.freed += 1 }
+          }
+          _ => {}
+        }
+      }
+    }
+  }
+  requests
+}
+
+let chain: String = """
+  type Chain = End | indirect Link(value: UInt64, next: Chain)
+  fn build(count: UInt64) -> Chain { if count == 0 { Chain.End } else { Chain.Link(value: count, next: build(count - 1)) } }
+  fn digest(chain: Chain) -> UInt64 {
+    match chain {
+      End => 0
+      Link(value, next) => digest(next) * 10 + value
+    }
+  }
+  """
+
+let tree: String = """
+  type Tree = Leaf | indirect Node(left: Tree, key: UInt64, right: Tree)
+  fn insert(tree: own Tree, key: UInt64) -> Tree {
+    match own tree {
+      Leaf => Tree.Node(left: Tree.Leaf, key, right: Tree.Leaf)
+      Node(left, key: held, right) => {
+        if key < held {
+          Tree.Node(left: insert(own left, key), key: held, own right)
+        } else if key > held {
+          Tree.Node(own left, key: held, right: insert(own right, key))
+        } else {
+          Tree.Node(own left, key: held, own right)
+        }
+      }
+    }
+  }
+  fn digest(tree: Tree, before: UInt64) -> UInt64 {
+    match tree {
+      Leaf => before
+      Node(left, key, right) => digest(right, digest(left, before) * 10 + key)
+    }
+  }
+  """
+
+test "each arm of a branch builds its node in the block of the opened node" uses Panic, RunForever {
+  let source = """
+    ${tree}
+    fn subject(last: UInt64) -> UInt64 {
+      var tree = Tree.Leaf
+      for key in [last, 5, 2, 8, 2] { tree = insert(own tree, key) }
+      digest(tree, 0)
+    }
+    """
+  whole_programs.expect_returned(source, [9], [2589])
+  assert count_requests(source, function: "insert") == Requests(allocated: 1, freed: 0, stored: 5)
+}
+
+test "a node takes the exchanged children of the node whose block it fills" uses Panic, RunForever {
+  let source = """
+    ${tree}
+    fn mirror(tree: own Tree) -> Tree {
+      match own tree {
+        Leaf => Tree.Leaf
+        Node(left, key, right) => Tree.Node(left: mirror(own right), key, right: mirror(own left))
+      }
+    }
+    fn subject(first: UInt64) -> UInt64 {
+      var tree = Tree.Leaf
+      for key in [first, 2, 8, 1, 9] { tree = insert(own tree, key) }
+      digest(mirror(own tree), 0)
+    }
+    """
+  whole_programs.expect_returned(source, [5], [98521])
+  assert count_requests(source, function: "mirror") == Requests(allocated: 0, freed: 0, stored: 2)
+}
+
+test "a path that builds no node frees the block after the call that precedes the choice" uses Panic, RunForever {
+  let source = """
+    ${chain}
+    fn retain_even(chain: own Chain) -> Chain {
+      match own chain {
+        End => Chain.End
+        Link(value, next) => {
+          let rest = retain_even(own next)
+          if value % 2 == 0 { Chain.Link(value, next: own rest) } else { own rest }
+        }
+      }
+    }
+    fn subject(count: UInt64) -> UInt64 { digest(retain_even(build(count))) }
+    """
+  whole_programs.expect_returned(source, [7], [246])
+  assert count_requests(source, function: "retain_even") == Requests(allocated: 0, freed: 1, stored: 1)
+}
+
+test "a node of another type takes a block of its size and leaves a block of another size" uses Panic, RunForever {
+  let source = """
+    ${chain}
+    type Same = Empty | indirect Counted(rest: Chain, count: UInt64)
+    type Wider = Nothing | indirect Wide(rest: Chain, count: UInt64, limit: UInt64)
+    fn to_same(chain: own Chain) -> Same {
+      match own chain {
+        End => Same.Empty
+        Link(value, next) => Same.Counted(rest: own next, count: value)
+      }
+    }
+    fn to_wider(chain: own Chain) -> Wider {
+      match own chain {
+        End => Wider.Nothing
+        Link(value, next) => Wider.Wide(rest: own next, count: value, limit: 7)
+      }
+    }
+    fn subject(count: UInt64) -> UInt64 {
+      let same: UInt64 = match to_same(build(count)) {
+        Empty => 0
+        Counted(rest, count) => digest(rest) + count
+      }
+      match to_wider(build(count)) {
+        Nothing => same
+        Wide(rest, count, limit) => same * 100 + digest(rest) + count + limit
+      }
+    }
+    """
+  whole_programs.expect_returned(source, [3], [1522])
+  assert count_requests(source, function: "to_same") == Requests(allocated: 0, freed: 0, stored: 2)
+  assert count_requests(source, function: "to_wider") == Requests(allocated: 1, freed: 1, stored: 3)
+}
+
+test "a rotation fills both blocks that it opened" uses Panic, RunForever {
+  let source = """
+    ${tree}
+    fn rotate(tree: own Tree) -> Tree {
+      match own tree {
+        Node(left: Node(left: first, key: low, right: middle), key: high, right: last) =>
+          Tree.Node(left: own first, key: low, right: Tree.Node(left: own middle, key: high, right: own last))
+        other => own other
+      }
+    }
+    fn subject(top: UInt64) -> UInt64 {
+      var tree = Tree.Leaf
+      for key in [top, 4, 6, 2, 9] { tree = insert(own tree, key) }
+      let rotated = rotate(own tree)
+      let root = match rotated {
+        Node(key, ..) => key
+        Leaf => 0
+      }
+      digest(rotated, root)
+    }
+    """
+  whole_programs.expect_returned(source, [8], [424689])
+  assert count_requests(source, function: "rotate") == Requests(allocated: 0, freed: 0, stored: 2)
+}
+
+test "each iteration fills the block that it opened" uses Panic, RunForever {
+  let source = """
+    ${chain}
+    fn reverse(chain: own Chain) -> Chain uses RunForever {
+      var remaining = own chain
+      var reversed = Chain.End
+      while true {
+        match own remaining {
+          End => return own reversed
+          Link(value, next) => {
+            reversed = Chain.Link(value, next: own reversed)
+            remaining = own next
+          }
+        }
+      }
+    }
+    fn subject(count: UInt64) -> UInt64 uses RunForever { digest(reverse(build(count))) }
+    """
+  whole_programs.expect_returned(source, [4], [4321])
+  assert count_requests(source, function: "reverse") == Requests(allocated: 0, freed: 0, stored: 1)
+}
+
+test "an iteration that builds no node frees its block before the next one" uses Panic, RunForever {
+  whole_programs.expect_returned("""
+    ${chain}
+    fn reverse_even(chain: own Chain) -> Chain uses RunForever {
+      var remaining = own chain
+      var reversed = Chain.End
+      while true {
+        match own remaining {
+          End => return own reversed
+          Link(value, next) => {
+            remaining = own next
+            if value == 5 { continue }
+            if value % 2 == 0 { reversed = Chain.Link(value, next: own reversed) }
+          }
+        }
+      }
+    }
+    fn subject(count: UInt64) -> UInt64 uses RunForever { digest(reverse_even(build(count))) }
+    """, [6], [642])
+}
+
+test "a loop between the opened node and the new one keeps the block and allocates its own" uses Panic, RunForever {
+  let source = """
+    ${chain}
+    fn extend(chain: own Chain, count: UInt64) -> Chain {
+      match own chain {
+        End => Chain.End
+        Link(value, next) => {
+          var rest = own next
+          for added in 0..count {
+            if added == 7 { return own rest }
+            rest = Chain.Link(value: added, next: own rest)
+          }
+          Chain.Link(value, next: own rest)
+        }
+      }
+    }
+    fn subject(count: UInt64) -> UInt64 { digest(extend(build(2), count)) }
+    """
+  whole_programs.expect_returned(source, [3], [10122])
+  whole_programs.expect_returned(source, [9], [10123456])
+  assert count_requests(source, function: "extend") == Requests(allocated: 1, freed: 1, stored: 3)
+}
+
+test "a node that takes a block holds a view of another parameter" uses Panic, RunForever {
+  whole_programs.expect_returned("""
+    type Names = End | indirect Named(name: view List[UInt64], next: Names)
+    fn rename(names: own Names, name: view List[UInt64]) -> Names {
+      match own names {
+        End => Names.End
+        Named(next, ..) => Names.Named(name: name, next: rename(own next, name))
+      }
+    }
+    fn measure(names: Names) -> UInt64 {
+      match names {
+        End => 0
+        Named(name, next) => name.length() + measure(next) * 10
+      }
+    }
+    fn subject(value: UInt64) -> UInt64 {
+      let short = [value]
+      let long = [value, value, value]
+      let names = Names.Named(name: short, next: Names.Named(name: short, next: Names.End))
+      measure(rename(own names, long))
+    }
+    """, [5], [33])
+}
+
+test "a crash between the opened node and the new one reports its message" uses Panic, RunForever {
+  whole_programs.expect_panic("""
+    ${chain}
+    fn halve(chain: own Chain) -> Chain uses Panic {
+      match own chain {
+        End => Chain.End
+        Link(value, next) => {
+          let rest = halve(own next)
+          if value == 1 { Panic.crash("one has no half") }
+          Chain.Link(value: value / 2, next: own rest)
+        }
+      }
+    }
+    fn subject(count: UInt64) -> UInt64 uses Panic { digest(halve(build(count))) }
+    """, [2], "one has no half")
+}
+
+test "branches of a task group leave the block of the enclosing function to it" uses Panic, RunForever {
+  whole_programs.expect_returned("""
+    use standard.tasks
+    ${chain}
+    fn change(chain: own Chain) -> Chain uses RunForever, Tasks {
+      match own chain {
+        End => Chain.End
+        Link(value, next) => {
+          var first = Chain.End
+          var second: UInt64 = 0
+          concurrent {
+            { first = Chain.Link(value: 1, next: own next) }
+            { second = value + 1 }
+          }
+          Chain.Link(value: second, next: own first)
+        }
+      }
+    }
+    fn subject(count: UInt64) -> UInt64 uses RunForever {
+      provide Tasks from tasks.Eager.create() { digest(change(build(count))) }
+    }
+    """, [2], [113])
+}
+
+test "a field is written if its opened node is not the one whose block is filled" uses Panic, RunForever {
+  whole_programs.expect_returned("""
+    ${chain}
+    fn join(first: own Chain, second: own Chain) -> Chain {
+      var opened = own first
+      match own opened {
+        End => Chain.End
+        Link(value, next) => {
+          opened = own second
+          match own opened {
+            End => Chain.Link(value, next: own next)
+            Link(value: other, next: last) => Chain.Link(value, next: Chain.Link(value: other + digest(last), next: own next))
+          }
+        }
+      }
+    }
+    fn subject(value: UInt64) -> UInt64 {
+      digest(join(build(value), Chain.Link(value: 7, next: Chain.Link(value: 1, next: Chain.End))))
+    }
+    """, [3], [1283])
+}
+
+test "a box whose fields leave gaps is written whole" uses Panic, RunForever {
+  whole_programs.expect_returned("""
+    type Small = None | indirect Held(tag: UInt8, count: UInt32)
+    type Pair = Neither | indirect Both(small: Small, flag: UInt8)
+    fn raise(pair: own Pair) -> Pair {
+      match own pair {
+        Neither => Pair.Neither
+        Both(small, flag) => {
+          let kept = own small
+          Pair.Both(small: own kept, flag: flag ^ 1)
+        }
+      }
+    }
+    fn subject(value: UInt64) -> UInt64 {
+      match raise(Pair.Both(small: Small.Held(tag: 3, count: 40), flag: 6)) {
+        Both(small: Held(tag, count), flag) => if tag == 3 && count == 40 && flag == 7 { value } else { 0 }
+        _ => 1
+      }
+    }
+    """, [9], [9])
+}
