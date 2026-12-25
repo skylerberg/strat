@@ -1,9 +1,12 @@
 use prover.congruence
 use prover.logic
+use prover.solver.native.assignment
 use prover.solver.native.budget
 use prover.solver.native.formula
 use prover.solver.native.matching
 use prover.solver.native.quantifiers
+use prover.solver.native.satisfiability
+use prover.solver.native.universe
 use prover.solver.native.world
 use prover.term_table
 
@@ -236,13 +239,17 @@ internal type Match(
   mentions_witness: Bool,
 )
 
-type Reading(level: UInt64, scope: UInt64, change_count: UInt64, active_count: UInt64, matches: List[Match])
+type Position(changes: UInt64, literals: UInt64, used: UInt64, active: UInt64)
+
+type Reading(level: UInt64, scope: UInt64, start: Position, matches: List[Match])
 
 internal type Matcher(
   index: Index,
   indexed: Set[logic.Term],
   active: List[logic.Term],
-  change_count: UInt64,
+  used: Set[logic.Term],
+  used_in_order: List[logic.Term],
+  position: Position,
   readings: List[Reading],
 )
 
@@ -251,21 +258,55 @@ internal fn Matcher.create() -> Matcher {
     index: Index.create(),
     indexed: [],
     active: [],
-    change_count: 0,
+    used: [],
+    used_in_order: [],
+    position: Position(changes: 0, literals: 0, used: 0, active: 0),
     readings: [],
   )
 }
 
-fn Matcher.withdraw(mut self, world: world.World)
+fn Matcher.withdraw(mut self, truths: satisfiability.Truths)
   uses Panic, RunForever
 {
-  let truths = world.assignment.truths
   while self.readings.last() is Some(latest) && !truths.contains_scope(latest.level, latest.scope) {
-    self.change_count = latest.change_count
-    let active_count = latest.active_count
-    mut self.active.truncate(active_count)
+    self.position = copy latest.start
     let _ = mut self.readings.pop()
   }
+  for term in self.used_in_order[self.position.used..] { mut self.used.remove(term) }
+  let used_count = self.position.used
+  mut self.used_in_order.truncate(used_count)
+  let active_count = self.position.active
+  mut self.active.truncate(active_count)
+}
+
+fn Matcher.use_term(mut self, arena: logic.Arena, universe: universe.Universe, term: logic.Term)
+  uses Panic, RunForever
+{
+  if !mut self.used.insert_new(term) {
+    return
+  }
+  mut self.used_in_order.push(term)
+  for operand in logic.list_operands(arena, term) { mut self.use_term(arena, universe, operand) }
+  if universe.selections.get(term) is Some(selections) {
+    for selection in selections { mut self.use_term(arena, universe, selection) }
+  }
+}
+
+fn Matcher.use_literals(mut self, world: world.World, arena: logic.Arena)
+  uses Panic, RunForever
+{
+  let assignment = world.assignment
+  for literal in assignment.truths.trail[self.position.literals..] {
+    mut self.use_term(arena, world.universe, assignment.atoms.term_of(literal))
+  }
+}
+
+fn Index.list_roots(self, arena: logic.Arena, term: logic.Term) -> List[(Site, logic.Term)]
+  uses Panic
+{
+  let Some(head) = matching.head_of(arena, term) else { return [] }
+  let Some(role) = self.roles.get(head) else { return [] }
+  role.roots.map(fn(site) { (site, term) })
 }
 
 fn Index.list_places(
@@ -277,11 +318,7 @@ fn Index.list_places(
   uses Panic, RunForever
 {
   match growth {
-    Entered(term) => {
-      let Some(head) = matching.head_of(arena, term) else { return [] }
-      let Some(role) = self.roles.get(head) else { return [] }
-      role.roots.map(fn(site) { (site, term) })
-    }
+    Entered(term) => self.list_roots(arena, term)
     Joined(retained, member_count, use_count) => {
       let members = classes.members_when_retained(retained)
       let uses = classes.uses_when_retained(retained)
@@ -344,6 +381,7 @@ fn Index.list_above_earlier(
 fn find_matches(
   world: world.World,
   formulas: mut formula.Formulas,
+  used: Set[logic.Term],
   site: Site,
   places: List[logic.Term],
 ) -> List[Match]
@@ -357,7 +395,7 @@ fn find_matches(
   let arity = quantifier.variables.length()
   let start = matching.Start(pattern: site.pattern, terms: places)
   var matches: List[Match] = []
-  for found in applications.match_trigger(mut formulas, classes, trigger, start, arity, world.universe.depths) {
+  for found in applications.match_trigger(mut formulas, classes, trigger, start, used, arity, world.universe.depths) {
     let arguments: List[logic.Term] = found.substitution.filter_map(fn(value) { copy value })
     if arguments.length() == arity {
       mut matches.push(Match(
@@ -373,45 +411,67 @@ fn find_matches(
   matches
 }
 
+internal type Reach = Used | Every
+
 internal fn Matcher.read(
   mut self,
   world: world.World,
   formulas: mut formula.Formulas,
   budget: mut budget.Budget,
+  reach: Reach,
 ) -> List[Match]
   uses Panic, RunForever
 {
-  mut self.withdraw(world)
   let truths = world.assignment.truths
   let classes = world.assignment.classes
-  let growth = classes.list_growth_since(self.change_count)
+  mut self.withdraw(truths)
+  let growth = classes.list_growth_since(self.position.changes)
+  mut self.use_literals(world, formulas.arena)
+  if reach is Every {
+    for term in world.universe.terms { mut self.use_term(formulas.arena, world.universe, term) }
+  }
   var activated: List[logic.Term] = []
   for term, quantifier in world.quantifiers.by_term {
     if truths.value(quantifier.literal) == Some(true) && !self.active.contains(term) { mut activated.push(term) }
   }
-  if growth.is_empty() && activated.is_empty() {
+  let end = Position(
+    changes: classes.change_count(),
+    literals: truths.trail.length(),
+    used: self.used_in_order.length(),
+    active: self.active.length() + activated.length(),
+  )
+  if end == self.position {
     return []
   }
-  mut budget.charge(growth.length() / changes_per_effort)
+  let newly_used = self.used_in_order[self.position.used..]
+  mut budget.charge((growth.length() + newly_used.length()) / changes_per_effort)
   var places: Map[Site, List[logic.Term]] = [:]
   for change in growth {
     for (site, term) in self.index.list_places(formulas.arena, classes, change) {
-      if self.active.contains(site.quantifier) { mut places.get_or_insert(site, default: []).push(term) }
+      if self.used.contains(term) { mut places.get_or_insert(site, default: []).push(term) }
+    }
+  }
+  for used in newly_used {
+    for (site, term) in self.index.list_roots(formulas.arena, used) {
+      mut places.get_or_insert(site, default: []).push(term)
     }
   }
   var matches: List[Match] = []
   for site, terms in places {
-    mut budget.charge(terms.length() / places_per_effort)
-    mut matches.append(find_matches(world, mut formulas, site, terms.distinct()))
+    if self.active.contains(site.quantifier) {
+      mut budget.charge(terms.length() / places_per_effort)
+      mut matches.append(find_matches(world, mut formulas, self.used, site, terms.distinct()))
+    }
   }
   for term in activated {
     let quantifier = world.quantifiers.by_term[term]
     if mut self.indexed.insert_new(term) { mut self.index.add_quantifier(formulas.arena, term, quantifier) }
     for position, trigger in quantifier.triggers.enumerate() {
-      let terms = copy world.universe.applications.list_candidates(formulas.arena, trigger[0])
+      let candidates = world.universe.applications.list_candidates(formulas.arena, trigger[0])
+      let terms = candidates.filter(fn(candidate) { self.used.contains(candidate) })
       mut budget.charge(terms.length() / places_per_effort)
       let site = Site(quantifier: term, trigger: position, pattern: 0)
-      mut matches.append(find_matches(world, mut formulas, site, terms))
+      mut matches.append(find_matches(world, mut formulas, self.used, site, terms))
     }
   }
   mut budget.charge(matches.length() / matches_per_effort)
@@ -419,11 +479,10 @@ internal fn Matcher.read(
   mut self.readings.push(Reading(
     level: truths.level(),
     scope: truths.current_scope(),
-    change_count: self.change_count,
-    active_count: self.active.length(),
+    start: copy self.position,
     matches: copy matches,
   ))
-  self.change_count = classes.change_count()
+  self.position = own end
   mut self.active.append(own activated)
   matches
 }
