@@ -62,6 +62,10 @@ done
 [ -d standard ] || fail "run package.sh from the repository root (standard/ not found)"
 [ -d smoketest ] || fail "run package.sh from the repository root (smoketest/ not found)"
 
+case "$target" in
+  linux-*) "$(dirname "$0")/check_glibc.sh" "$compiler" ;;
+esac
+
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/strat-package.XXXXXX")
 trap 'rm -rf "$work_dir"' EXIT
 trap 'exit 1' INT TERM
