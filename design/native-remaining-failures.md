@@ -1,6 +1,6 @@
 # Why Z3 proves what the native solver does not
 
-Status: analysis with prototypes. Nothing here is implemented in the solver.
+Status: the first two causes are fixed. The other two are analyzed with prototypes.
 
 CI with the native solver alone fails 2 proofs of the compiler and 5 integration
 tests that Z3 proves. The 7 failures have 4 causes.
