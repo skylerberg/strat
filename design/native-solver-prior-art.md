@@ -542,3 +542,20 @@ With late definitions the search draws instances in many small rounds, and the
 two reached 58% of the effort of one miss. Their prices now follow the fit. It
 proves 6 instead of 5 of 15 misses and 692 instead of 691 of the others, with
 14% less effort.
+
+## When to scale a bound
+
+Each of six parts of the search was removed alone. Without the scaled bounds of
+`multiplication.strat` the search proves 5 of 11 misses, and it loses 14 other
+queries and gains 15. The rule ran before every examination of a model.
+
+- It is now the last but one of the options that the schedule ranks by cost.
+  All 5 are proven, and 691 instead of 692 of the 697 others.
+- For a product `d * q` the search now asks for the quotient that the value of
+  the product gives. It guessed the divisor before: at most 2, 3, 4, and on.
+- With that question, the cofactors of one stated fact are needed no more, and
+  the code that lists them is removed.
+- The scaled bounds are needed by one test alone, about the parity of a
+  square. A check that `4 * a - 2 * b = 1` has no solution does not replace
+  them, because the search does not see that a remainder is fixed when that
+  follows from several facts.
