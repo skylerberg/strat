@@ -1,0 +1,181 @@
+use backend.meaning
+use backend.optimization.integer_tests
+use backend.optimization.loops
+use backend.optimization.linear
+use backend.scalar
+use backend.ssa
+use standard.numbers.integers
+use support.tables
+
+public type Direction = Up | Down
+
+public type Stride(direction: Direction, step: UInt64)
+
+public type Counter(parameter: tables.Id[ssa.Node], position: UInt64, advance: UInt64, width: scalar.Width)
+
+public fn Counter.stride(self) -> Stride
+  cost allocations == 0
+{
+  if self.advance <= meaning.maximum_of(self.width) / 2 {
+    Stride(direction: Direction.Up, step: self.advance)
+  } else {
+    Stride(direction: Direction.Down, step: meaning.truncate(self.width, meaning.wrapping_difference(0, self.advance)))
+  }
+}
+
+public fn find_counter(
+  function: ssa.Function, loop: loops.Loop, width: scalar.Width, parameter: tables.Id[ssa.Node],
+) -> Option[Counter] {
+  if !function.blocks().has(loop.header) { return None }
+  let position = function.block(loop.header).parameters.index_of(parameter)?
+  var common: Option[UInt64] = None
+  for edge in loop.back_edges {
+    let moved = linear.split(function.nodes(), width, edge.find_argument(function.blocks().entries(), position)?)
+    if moved.term != Some(linear.Term(node: parameter, factor: 1)) || (common is Some(advance) && advance != moved.constant) { return None }
+    common = Some(moved.constant)
+  }
+  let advance = common?
+  if advance == 0 { None } else { Some(Counter(parameter, position, advance, width)) }
+}
+
+public type Bound =
+  | Exclusive(signedness: scalar.Signedness)
+  | Inclusive(signedness: scalar.Signedness)
+  | Differs
+
+public type CountedTest(test: loops.LoopTest, counter: Counter, compared: tables.Id[ssa.Node], limit: tables.Id[ssa.Node], bound: Bound)
+
+fn describe_bound(comparison: meaning.IntegerComparison, is_upward: Bool, counts_upward: Bool) -> Option[Bound]
+  cost allocations == 0
+{
+  match comparison {
+    Less(signedness) if is_upward == counts_upward => Some(Bound.Exclusive(signedness))
+    LessOrEqual(signedness) if is_upward == counts_upward => Some(Bound.Inclusive(signedness))
+    NotEqual => Some(Bound.Differs)
+    Less(_) | LessOrEqual(_) | Equal => None
+  }
+}
+
+let max_offsets: UInt64 = 4
+
+fn trace_counter(
+  function: ssa.Function, loop: loops.Loop, width: scalar.Width, compared: tables.Id[ssa.Node],
+) -> Option[Counter] {
+  var current = compared
+  for _ in 0..max_offsets + 1 {
+    if find_counter(function, loop, width, parameter: current) is Some(counter) { return Some(counter) }
+    if !function.nodes().has(current) { return None }
+    let (operator, operands) = function.node(current)
+    let Binary(OnIntegers(operator: combination, width: computed)) = operator else { return None }
+    if computed != width || operands.length() != 2 || !(combination is Add | Subtract) { return None }
+    if !loop.varies(function, operands[1]) {
+      current = operands[0]
+    } else if combination is Add && !loop.varies(function, operands[0]) {
+      current = operands[1]
+    } else {
+      return None
+    }
+  }
+  None
+}
+
+public fn describe_counted_test(function: ssa.Function, loop: loops.Loop, block: tables.Id[ssa.Block]) -> Option[CountedTest] {
+  let test = loop.find_test(function, block)?
+  if !function.nodes().has(test.condition) { return None }
+  let (comparison, width, left, right) = integer_tests.describe_test(function.node(test.condition), holds: test.stays_when)?
+  let is_on_left = loop.varies(function, left)
+  if is_on_left == loop.varies(function, right) { return None }
+  let (compared, limit) = if is_on_left { (left, right) } else { (right, left) }
+  let counter = trace_counter(function, loop, width, compared)?
+  let bound = describe_bound(comparison, is_upward: is_on_left, counts_upward: counter.stride().direction is Up)?
+  Some(CountedTest(test, counter, compared, limit, bound))
+}
+
+public fn CountedTest.stops_at_limit(self) -> Bool
+  cost allocations == 0
+{
+  !(self.bound is Differs) || self.counter.stride().step == 1
+}
+
+fn rank_in_order(width: scalar.Width, signedness: scalar.Signedness, bits: UInt64) -> UInt64
+  cost allocations == 0
+{
+  match signedness {
+    Signed => meaning.truncate(width, integers.wrapping_add(bits, meaning.maximum_of(width) / 2 + 1))
+    Unsigned => bits
+  }
+}
+
+fn has_room_beyond(counter: Counter, signedness: scalar.Signedness, limit: UInt64, overshoot: UInt64) -> Bool
+  cost allocations == 0
+{
+  let maximum = meaning.maximum_of(counter.width)
+  if overshoot > maximum { return false }
+  let rank = rank_in_order(counter.width, signedness, limit)
+  if counter.stride().direction is Up { rank <= maximum - overshoot } else { rank >= overshoot }
+}
+
+fn CountedTest.count_once_entered(self, start: linear.LinearSum, limit: linear.LinearSum) -> Option[UInt64]
+  cost allocations == 0
+{
+  let (direction, step) = self.counter.stride()
+  if start.term != limit.term || step == 0 { return None }
+  let width = self.counter.width
+  let traveled = meaning.truncate(width, match direction {
+    Up => meaning.wrapping_difference(limit.constant, start.constant)
+    Down => meaning.wrapping_difference(start.constant, limit.constant)
+  })
+  let (whole, remainder) = (traveled / step, traveled % step)
+  let signedness = match self.bound {
+    Differs => return if remainder == 0 { Some(whole) } else { None }
+    Exclusive(signedness) | Inclusive(signedness) => signedness
+  }
+  if remainder == 0 && self.bound is Exclusive(_) { return Some(whole) }
+  if limit.term is None && has_room_beyond(self.counter, signedness, limit.constant, overshoot: step - remainder) { integers.checked_add(whole, 1) } else { None }
+}
+
+public type Iterations(count: UInt64, starts_at_constant: Bool)
+
+public fn CountedTest.find_iterations(self, function: ssa.Function, loop: loops.Loop) -> Option[Iterations] {
+  let width = self.counter.width
+  let limit = linear.split(function.nodes(), width, self.limit)
+  let compared = linear.split(function.nodes(), width, self.compared)
+  if compared.term != Some(linear.Term(node: self.counter.parameter, factor: 1)) { return None }
+  var iterations: Option[Iterations] = None
+  for edge in loop.entries {
+    let entering = linear.split(function.nodes(), width, edge.find_argument(function.blocks().entries(), self.counter.position)?)
+    let start = entering with (constant: meaning.truncate(width, integers.wrapping_add(entering.constant, compared.constant)))
+    let counted = Iterations(count: self.count_once_entered(start, limit)?, starts_at_constant: start.term is None)
+    if iterations is Some(known) && known != counted { return None }
+    iterations = Some(counted)
+  }
+  iterations
+}
+
+fn CountedTest.fails_eventually(self, function: ssa.Function) -> Bool {
+  let advance = self.counter.advance
+  if advance == 0 { return false }
+  let largest_gap: UInt64 = integers.wrapping_subtract(integers.wrapping_shift_left(1, integers.trailing_zeros(advance)), 1)
+  let signedness = match self.bound {
+    Differs => return largest_gap == 0
+    Exclusive(signedness) | Inclusive(signedness) => signedness
+  }
+  let needed = if self.bound is Inclusive(_) { integers.wrapping_add(largest_gap, 1) } else { largest_gap }
+  match linear.constant_of(function.nodes(), self.limit) {
+    Some(bits) => has_room_beyond(self.counter, signedness, bits, overshoot: needed)
+    None => needed == 0
+  }
+}
+
+fn runs_each_round(function: ssa.Function, loop: loops.Loop, block: tables.Id[ssa.Block]) -> Bool {
+  let flow = function.flow()
+  flow.loops().innermost_loop(block) == Some(loop.header)
+    && loop.back_edges.all(fn(edge) { edge.source.index < flow.block_count() && flow.dominators().dominates(block, block: edge.source) })
+}
+
+public fn is_known_to_end(function: ssa.Function, loop: loops.Loop) -> Bool {
+  loop.blocks.any(fn(block) {
+    runs_each_round(function, loop, block) && describe_counted_test(function, loop, block) is Some(counted)
+      && counted.fails_eventually(function)
+  })
+}

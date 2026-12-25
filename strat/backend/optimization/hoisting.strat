@@ -1,0 +1,203 @@
+use backend.optimization.counters
+use backend.optimization.loops
+use backend.ssa
+use backend.ssa.checking
+use backend.ssa.definitions
+use backend.ssa.graph
+use backend.ssa.memory
+use backend.ssa.operators
+use standard.numbers.integers
+use support.tables
+
+let greatest_change_count: UInt64 = 256
+let greatest_witness_count: UInt64 = 64
+
+fn may_stop(function: ssa.Function, effect: tables.Id[ssa.Node]) -> Bool
+  cost allocations == 0
+{
+  !function.nodes().has(effect) || function.nodes().at(effect).operator is Call(..)
+}
+
+fn list_certain_effects(function: ssa.Function, loop: loops.Loop, endless: Set[tables.Id[ssa.Block]]) -> Set[tables.Id[ssa.Node]] {
+  let flow = function.flow()
+  var certain: Set[tables.Id[ssa.Node]] = []
+  var open_edge_count: UInt64 = 0
+  for block in loop.blocks {
+    if !function.blocks().has(block) { break }
+    let entering = if block == loop.header { 0 } else { flow.forward_edges(block).length() }
+    let is_certain = entering == open_edge_count
+    let (effects, exit, ..) = function.block(block)
+    for effect in effects {
+      if may_stop(function, effect) { return own certain }
+      if is_certain { mut certain.insert(effect) }
+    }
+    if block != loop.header && endless.contains(block) { break }
+    let stays_in_round = !exit.edges.is_empty() && exit.edges.all(fn(edge) { edge.target != loop.header && loop.contains(function, edge.target) })
+    if !stays_in_round { break }
+    let leading_on = exit.edges.count_where(fn(edge) { edge.target.index > block.index })
+    open_edge_count = integers.wrapping_add(integers.wrapping_subtract(open_edge_count, entering), leading_on)
+  }
+  own certain
+}
+
+type Change(kind: memory.AccessKind, area: memory.Area)
+
+fn list_changes(function: ssa.Function, loop: loops.Loop) -> Option[List[Change]] {
+  var changes: List[Change] = []
+  for block in loop.blocks {
+    if !function.blocks().has(block) { return None }
+    for effect in function.block(block).effects {
+      if !function.nodes().has(effect) { return None }
+      for (kind, area) in memory.list_accesses(function, effect) {
+        if kind is Read { continue }
+        if changes.length() == greatest_change_count { return None }
+        mut changes.push(Change(kind, area: copy area))
+      }
+    }
+  }
+  Some(own changes)
+}
+
+type Base(object: memory.Object, indices: List[memory.ScaledIndex])
+
+type Witness(at: definitions.Point, offset: UInt64, end: UInt64)
+
+type Ending(at: definitions.Point, area: memory.Area)
+
+type Readability(witnesses: Map[Base, List[Witness]], endings: List[Ending])
+
+fn describe_known_bytes(function: ssa.Function, effect: tables.Id[ssa.Node], access: Option[memory.Access]) -> Option[memory.Area] {
+  if !function.nodes().has(effect) { return None }
+  let (operator, operands) = function.node(effect)
+  if operator is Assume(claim) && operands.length() == 1 {
+    return Some(memory.Area.Bytes(address: memory.locate(function.nodes(), operands[0]), count: claim.readable_bytes()))
+  }
+  if operator is Load(..) | Store(_) && access is Some((area, ..)) { Some(copy area) } else { None }
+}
+
+fn find_readability(function: ssa.Function) -> Readability {
+  var readability = Readability(witnesses: [:], endings: [])
+  for index in 0..function.blocks().length() {
+    for position, effect in function.blocks().at(function.blocks().key(index)).effects.enumerate() {
+      if !function.nodes().has(effect) { continue }
+      let at = definitions.Point(block: index, position)
+      let accesses = memory.list_accesses(function, effect)
+      if describe_known_bytes(function, effect, copy accesses.first()) is Some(Bytes(address: (object, indices, offset), count))
+        && integers.checked_add(offset, count) is Some(end)
+      {
+        mut readability.witnesses.get_or_insert(Base(own object, own indices), default: []).push(Witness(at, offset, end))
+      }
+      for (kind, area) in accesses { if kind is End { mut readability.endings.push(Ending(at, area: copy area)) } }
+    }
+  }
+  own readability
+}
+
+fn lies_between(flow: graph.Graph, witness: definitions.Point, ending: definitions.Point, header: tables.Id[ssa.Block]) -> Bool {
+  if ending.block == witness.block { return ending.position > witness.position }
+  if ending.block < witness.block { return false }
+  if ending.block < header.index { return true }
+  match flow.loops().common_loop(tables.Id(ending.block), header) {
+    Some(around) => !flow.loops().encloses(around, tables.Id(witness.block))
+    None => false
+  }
+}
+
+fn is_within_storage(function: ssa.Function, address: memory.Address, count: UInt64) -> Bool {
+  if !address.indices.is_empty() { return false }
+  match address.object {
+    ResultMemory => true
+    Slot(slot) => function.slots().has(slot) && integers.checked_add(address.offset, count) is Some(end) && end <= function.slots().at(slot).bytes
+    _ => false
+  }
+}
+
+fn Readability.is_readable_before(self, function: ssa.Function, header: tables.Id[ssa.Block], area: memory.Area) -> Bool {
+  let Bytes(address, count) = area else { return false }
+  if is_within_storage(function, address, count) { return true }
+  let flow = function.flow()
+  if header.index >= flow.block_count() || self.endings.length() > greatest_change_count { return false }
+  let Some(end) = integers.checked_add(address.offset, count) else { return false }
+  let endings = self.endings.filter(fn(ending) { memory.may_meet(ending.area, area) })
+  let known = self.witnesses.get(Base(object: copy address.object, indices: copy address.indices)).unwrap_or([])
+  for position, (at, offset: first, end: last) in known.enumerate() {
+    if position == greatest_witness_count { return false }
+    if first <= address.offset && end <= last && at.block != header.index
+      && flow.dominators().dominates(tables.Id(at.block), block: header)
+      && !endings.any(fn(ending) { lies_between(flow, at, ending.at, header) })
+    {
+      return true
+    }
+  }
+  false
+}
+
+fn stays_unchanged(changes: Option[List[Change]], area: memory.Area, only_its_life: Bool) -> Bool {
+  match changes {
+    Some(listed) => !listed.any(fn((kind, area: changed)) { !(only_its_life && kind is Write) && memory.may_meet(changed, area) })
+    None => false
+  }
+}
+
+fn can_leave(
+  function: ssa.Function, loop: loops.Loop, changes: Option[List[Change]], certain: Set[tables.Id[ssa.Node]], readability: Readability,
+  effect: tables.Id[ssa.Node],
+) -> Bool {
+  if !function.nodes().has(effect) { return false }
+  let (operator, operands) = function.node(effect)
+  let is_division = operators.may_be_undefined(function.nodes(), function.nodes().at(effect))
+  if !(operator is Load(..) | Assume(_)) && !is_division { return false }
+  if operands.any(fn(operand) { loop.varies(function, operand) }) { return false }
+  if is_division { return certain.contains(effect) }
+  let accesses = memory.list_accesses(function, effect)
+  let Some(area) = describe_known_bytes(function, effect, copy accesses.first()) else { return false }
+  if !stays_unchanged(changes, area, only_its_life: operator is Assume(_)) { return false }
+  certain.contains(effect) || (operator is Load(..) && readability.is_readable_before(function, loop.header, area))
+}
+
+type LeavingEffects(loop: loops.Loop, effects: List[tables.Id[ssa.Node]])
+
+fn list_endless_loops(function: ssa.Function, listed: List[loops.Loop]) -> Set[tables.Id[ssa.Block]] {
+  Set.from_elements(listed.filter(fn(loop) { !counters.is_known_to_end(function, loop) }).map(fn(loop) { loop.header }))
+}
+
+fn find_leaving_effects(function: ssa.Function) -> List[LeavingEffects] {
+  let listed = loops.list_loops(function)
+  if listed.is_empty() { return [] }
+  let endless = list_endless_loops(function, listed)
+  let readability = find_readability(function)
+  var leaving: List[LeavingEffects] = []
+  for loop in listed {
+    let changes = list_changes(function, loop)
+    let certain = list_certain_effects(function, loop, endless)
+    var effects: List[tables.Id[ssa.Node]] = []
+    for block in loop.blocks {
+      if !function.blocks().has(block) || function.flow().loops().innermost_loop(block) != Some(loop.header) { continue }
+      for effect in function.block(block).effects {
+        if can_leave(function, loop, changes, certain, readability, effect) { mut effects.push(effect) }
+      }
+    }
+    if !effects.is_empty() { mut leaving.push(LeavingEffects(loop: copy loop, own effects)) }
+  }
+  own leaving
+}
+
+fn count_levels(function: ssa.Function) -> UInt64 { copy function.flow().loop_depths().maximum().unwrap_or(0) }
+
+public fn hoist_effects(function: own ssa.Function) -> Result[ssa.Function, checking.Defect] {
+  var current = own function
+  for _ in 0..count_levels(current) {
+    let leaving = find_leaving_effects(current)
+    if leaving.is_empty() { break }
+    var draft = (own current).edit()
+    mut draft.remove_effects(Set.from_elements(leaving.flat_map(fn(left) { copy left.effects })))
+    for (loop, effects) in leaving {
+      let entrance = loop.enter_once(mut draft).block
+      if !draft.blocks.has(entrance) { continue }
+      let entered = mut draft.blocks.at_mut(entrance)
+      mut entered.effects.append_items(effects)
+    }
+    current = (own draft).finish()?
+  }
+  Ok(own current)
+}
