@@ -1,0 +1,456 @@
+use backend.meaning
+use backend.scalar
+use backend.schedule
+use backend.selection
+use backend.selection.arithmetic
+use backend.selection.frame_layout
+use backend.selection.thread_epochs
+use backend.ssa
+use backend.ssa.exposure
+use backend.ssa.memory
+use backend.ssa.operators
+use support.tables
+
+type Count = None | One | Several
+
+type Readers(count: Count, are_tests: Bool)
+
+type Standing(position: UInt64, writes_before: UInt64)
+
+public opaque type Computations(
+  scheduled: view selection.ScheduledFunction,
+  slot_offsets: view List[frame_layout.Offset],
+  sources: tables.Table[ssa.Node, tables.Id[ssa.Node]],
+  arguments: List[Option[tables.Id[ssa.Node]]],
+  readers: tables.Table[schedule.Computation, Readers],
+  standings: tables.Table[schedule.Computation, Standing],
+  write_counts: tables.Table[ssa.Block, UInt64],
+  epochs: thread_epochs.ThreadEpochs,
+  exposures: exposure.Exposures,
+  upper_bits: arithmetic.UpperBits,
+)
+  invariant sources.length() == scheduled.function().nodes().length()
+  invariant readers.length() == scheduled.schedule().computation_count() && standings.length() == readers.length()
+  invariant write_counts.length() == scheduled.function().blocks().length()
+  invariant arguments.length() == scheduled.function().signature().parameters().length()
+
+fn argument_position(operator: ssa.Operator) -> Option[UInt64]
+  cost allocations == 0
+{
+  match operator {
+    Argument(position, ..) => Some(position)
+    ResultAddress => Some(0)
+    _ => None
+  }
+}
+
+fn list_arguments(function: ssa.Function) -> List[Option[tables.Id[ssa.Node]]]
+  ensures result.length() == function.signature().parameters().length()
+{
+  var arguments: List[Option[tables.Id[ssa.Node]]] = List.filled(None, count: function.signature().parameters().length())
+  for position in 0..function.nodes().length()
+    invariant arguments.length() == function.signature().parameters().length()
+  {
+    let node = function.nodes().key(position)
+    if argument_position(function.nodes().at(node).operator) is Some(argument) && argument < arguments.length() && arguments[argument] is None {
+      arguments[argument] = Some(node)
+    }
+  }
+  own arguments
+}
+
+fn renames(operator: ssa.Operator, upper_bits: arithmetic.UpperBits) -> Bool
+  cost allocations == 0
+{
+  match operator {
+    Convert(conversion: PointerToInteger | IntegerToPointer) => true
+    Convert(conversion: ZeroExtend(..)) => upper_bits is Zero
+    Convert(conversion: TruncateInteger(..)) => upper_bits is Undefined
+    Convert(conversion: FloatToFloat(source, target)) => source == target
+    _ => false
+  }
+}
+
+fn find_sources(
+  function: ssa.Function, arguments: List[Option[tables.Id[ssa.Node]]], upper_bits: arithmetic.UpperBits,
+) -> tables.Table[ssa.Node, tables.Id[ssa.Node]]
+  ensures result.length() == function.nodes().length()
+{
+  let nodes = function.nodes()
+  var sources: tables.Table[ssa.Node, tables.Id[ssa.Node]] = tables.Table.from([])
+  for position in 0..nodes.length()
+    invariant sources.length() == position
+  {
+    let key = nodes.key(position)
+    let (operator, operands) = nodes.at(key)
+    let source = match argument_position(operator) {
+      Some(argument) => (copy arguments.get(argument)).and_then(fn(first) { first }).unwrap_or(key)
+      None => if renames(operator, upper_bits) && operands.first() is Some(renamed) && sources.has(renamed) { copy sources.at(renamed) } else { key }
+    }
+    let _ = mut sources.add(source)
+  }
+  own sources
+}
+
+fn writes_memory(node: ssa.Node) -> Bool
+  cost allocations == 0
+{
+  match node.operator {
+    Store(_) | Copy | Exchange(_) | Atomic(_) => true
+    Call(..) => !thread_epochs.reads_thread_pointer(node)
+    _ => false
+  }
+}
+
+fn Computations.count_reader(mut self, node: tables.Id[ssa.Node], block: tables.Id[ssa.Block], is_test: Bool)
+  uses Panic
+  ensures identical(self.scheduled, old(self.scheduled))
+{
+  let read = self.find(node, block)
+  let (count: counted, are_tests) = self.readers.at(read)
+  mut self.readers.set(read, Readers(count: if counted is None { Count.One } else { Count.Several }, are_tests: are_tests && is_test))
+}
+
+fn Computations.count_readers(mut self, nodes: List[tables.Id[ssa.Node]], block: tables.Id[ssa.Block])
+  uses Panic
+  ensures identical(self.scheduled, old(self.scheduled))
+{
+  for node in nodes
+    invariant identical(self.scheduled, old(self.scheduled))
+  {
+    mut self.count_reader(node, block, is_test: false)
+  }
+}
+
+fn Computations.stand(mut self, node: tables.Id[ssa.Node], block: tables.Id[ssa.Block], standing: Standing)
+  uses Panic
+  ensures identical(self.scheduled, old(self.scheduled))
+{
+  let computation = self.find(node, block)
+  mut self.standings.set(computation, standing)
+}
+
+fn Computations.count_reads_of(mut self, node: tables.Id[ssa.Node], block: tables.Id[ssa.Block])
+  uses Panic
+  ensures identical(self.scheduled, old(self.scheduled))
+{
+  if self.source(node) != node { return }
+  let nodes = self.scheduled.function().nodes()
+  if !nodes.has(node) { Panic.crash("node ${node.index} is unknown") }
+  let (operator, operands) = nodes.at(node)
+  match operator {
+    Result(..) => {}
+    Select(_) => {
+      mut self.count_reader(operands[0], block, is_test: true)
+      mut self.count_readers(operands[1..], block)
+    }
+    _ => mut self.count_readers(operands, block)
+  }
+  if self.schedule().find_flag_source(node) is Some(arithmetic) && self.find_here(arithmetic, block) is Some(_) {
+    mut self.count_reader(arithmetic, block, is_test: false)
+  }
+}
+
+fn Computations.order_block(mut self, block: tables.Id[ssa.Block])
+  uses Panic
+  requires self.function().blocks().knows(block)
+  ensures identical(self.scheduled, old(self.scheduled))
+{
+  let scheduled = self.scheduled
+  var writes_before: UInt64 = 0
+  for position, node in scheduled.schedule().order(block).enumerate()
+    invariant identical(self.scheduled, old(self.scheduled))
+  {
+    if !self.is_renamed(node) {
+      mut self.stand(node, block, Standing(position, writes_before))
+      if writes_memory(self.node(node)) { writes_before += 1 }
+    }
+    mut self.count_reads_of(node, block)
+  }
+  mut self.write_counts.set(block, writes_before)
+  let (kind, operands, edges) = scheduled.function().blocks().at(block).exit
+  if kind is Branch { mut self.count_reader(operands[0], block, is_test: true) } else { mut self.count_readers(operands, block) }
+  for edge in edges
+    invariant identical(self.scheduled, old(self.scheduled))
+  {
+    mut self.count_readers(edge.arguments, block)
+  }
+}
+
+public fn Computations.of(
+  scheduled: view selection.ScheduledFunction, slot_offsets: view List[frame_layout.Offset], upper_bits: arithmetic.UpperBits,
+) -> Computations
+  uses Panic
+  ensures identical(result.schedule(), scheduled.schedule()) && identical(result.function(), scheduled.function())
+  ensures identical(result.scheduled(), scheduled)
+{
+  let function = scheduled.function()
+  let arguments = list_arguments(function)
+  let count = scheduled.schedule().computation_count()
+  var computations = Computations(
+    scheduled, slot_offsets, sources: find_sources(function, arguments, upper_bits), own arguments,
+    readers: tables.Table.filled(Readers(count: Count.None, are_tests: true), count), standings: tables.Table.filled(Standing(position: 0, writes_before: 0), count),
+    write_counts: tables.Table.filled(0, count: function.blocks().length()), epochs: thread_epochs.ThreadEpochs.of(function, scheduled.schedule()),
+    exposures: exposure.Exposures.of(function), upper_bits,
+  )
+  for block in 0..function.blocks().length()
+    invariant identical(computations.scheduled, scheduled)
+  {
+    mut computations.order_block(tables.Id(block))
+  }
+  own computations
+}
+
+public fn Computations.upper_bits(self) -> arithmetic.UpperBits
+  cost time O(1)
+  cost allocations == 0
+{
+  self.upper_bits
+}
+
+public fn Computations.scheduled(self) -> view selection.ScheduledFunction
+  views self
+  ensures identical(result, self.scheduled)
+  cost time O(1)
+  cost allocations == 0
+{
+  self.scheduled
+}
+
+public fn Computations.function(self) -> view ssa.Function
+  views self
+  ensures identical(result, self.scheduled.function())
+  cost time O(1)
+  cost allocations == 0
+{
+  self.scheduled.function()
+}
+
+public fn Computations.schedule(self) -> view schedule.Schedule
+  views self
+  ensures identical(result, self.scheduled.schedule())
+  cost time O(1)
+  cost allocations == 0
+{
+  self.scheduled.schedule()
+}
+
+public fn Computations.arguments(self) -> view List[Option[tables.Id[ssa.Node]]]
+  views self
+  ensures result.length() == self.function().signature().parameters().length()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.arguments
+}
+
+public fn Computations.source(self, node: tables.Id[ssa.Node]) -> tables.Id[ssa.Node]
+  uses Panic
+  cost time O(1)
+{
+  if !self.sources.has(node) { Panic.crash("node ${node.index} is unknown") }
+  self.sources.at(node)
+}
+
+public fn Computations.is_renamed(self, node: tables.Id[ssa.Node]) -> Bool
+  uses Panic
+  cost time O(1)
+{
+  self.source(node) != node
+}
+
+public fn Computations.node(self, node: tables.Id[ssa.Node]) -> view ssa.Node
+  views self
+  uses Panic
+  ensures ssa.is_well_formed(result)
+  cost time O(1)
+{
+  let source = self.source(node)
+  if !self.function().nodes().has(source) { Panic.crash("node ${source.index} is unknown") }
+  self.function().nodes().at(source)
+}
+
+fn Computations.find_visible(self, node: tables.Id[ssa.Node], block: tables.Id[ssa.Block]) -> Option[tables.Id[schedule.Computation]]
+  uses Panic
+  ensures result is Some(computation) ==> self.knows(computation)
+{
+  let schedule = self.schedule()
+  let source = self.source(node)
+  let flow = self.function().flow()
+  if source.index >= schedule.node_count() || block.index >= schedule.block_count() { return None }
+  let computation = schedule.find_computation(source, reader: block)?
+  if block.index >= flow.block_count() { return None }
+  if flow.dominators().dominates(schedule.block_of(computation), block) { Some(computation) } else { None }
+}
+
+fn Computations.find_here(self, node: tables.Id[ssa.Node], block: tables.Id[ssa.Block]) -> Option[tables.Id[schedule.Computation]]
+  uses Panic
+  ensures result is Some(computation) ==> self.knows(computation)
+{
+  let computation = self.find_visible(node, block)?
+  if self.schedule().block_of(computation) == block { Some(computation) } else { None }
+}
+
+fn Computations.find(self, node: tables.Id[ssa.Node], block: tables.Id[ssa.Block]) -> tables.Id[schedule.Computation]
+  uses Panic
+  ensures self.knows(result)
+{
+  let Some(computation) = self.find_visible(node, block) else {
+    Panic.crash("block ${block.index} reads node ${node.index}, which no block above it computes")
+  }
+  computation
+}
+
+public transparent proof fn Computations.knows(self, computation: tables.Id[schedule.Computation]) -> Bool {
+  computation.index < self.schedule().computation_count()
+}
+
+public type Point(computations: view Computations, block: tables.Id[ssa.Block], position: UInt64, writes_before: UInt64)
+  invariant block.index < computations.schedule().block_count() && computations.function().blocks().knows(block)
+
+public fn Computations.at(self, block: tables.Id[ssa.Block], position: UInt64) -> Point
+  uses Panic
+  ensures result.block == block && identical(result.computations, self)
+{
+  if !self.function().blocks().has(block) { Panic.crash("block ${block.index} is unknown") }
+  let order = self.schedule().order(block)
+  let writes_before = if position < order.length() {
+    self.standings.at(self.find(order[position], block)).writes_before
+  } else {
+    self.write_counts.at(block)
+  }
+  Point(computations: self, block, position, writes_before)
+}
+
+public fn Point.node(self, node: tables.Id[ssa.Node]) -> view ssa.Node
+  views self
+  uses Panic
+  ensures ssa.is_well_formed(result)
+{
+  self.computations.node(node)
+}
+
+public fn Point.constant(self, node: tables.Id[ssa.Node]) -> Option[UInt64]
+  uses Panic
+{
+  if self.node(node).operator is Constant(type: Integer(_) | Pointer, bits) { Some(bits) } else { None }
+}
+
+public fn Point.type_of(self, node: tables.Id[ssa.Node]) -> scalar.Scalar
+  uses Panic
+{
+  let Some(type) = operators.result_type_of(self.node(node).operator) else { Panic.crash("node ${node.index} has no value") }
+  type
+}
+
+public fn Point.see(self, node: tables.Id[ssa.Node]) -> tables.Id[schedule.Computation]
+  uses Panic
+  ensures self.computations.knows(result)
+{
+  self.computations.find(node, self.block)
+}
+
+public fn Point.is_read_once(self, node: tables.Id[ssa.Node]) -> Bool
+  uses Panic
+{
+  self.computations.readers.at(self.see(node)).count is One
+}
+
+public fn Point.is_read_again(self, node: tables.Id[ssa.Node]) -> Bool
+  uses Panic
+{
+  self.computations.readers.at(self.see(node)).count is Several
+}
+
+public fn Point.is_only_tested(self, node: tables.Id[ssa.Node]) -> Bool
+  uses Panic
+{
+  self.computations.readers.at(self.see(node)).are_tests
+}
+
+public fn Point.folds(self, node: tables.Id[ssa.Node]) -> Bool
+  uses Panic
+{
+  self.is_read_once(node) && self.computations.find_here(node, self.block) is Some(_)
+}
+
+public fn Point.folds_read(self, node: tables.Id[ssa.Node]) -> Bool
+  uses Panic
+{
+  self.folds(node) && self.computations.standings.at(self.see(node)).writes_before == self.writes_before
+}
+
+public fn Point.find_above(self, node: tables.Id[ssa.Node]) -> Option[tables.Id[schedule.Computation]]
+  uses Panic
+{
+  let computation = self.computations.find_visible(node, self.block)?
+  let is_here = self.computations.schedule().block_of(computation) == self.block
+  if is_here && self.computations.standings.at(computation).position >= self.position { None } else { Some(computation) }
+}
+
+public fn Point.find_position(self, node: tables.Id[ssa.Node]) -> Option[UInt64]
+  uses Panic
+{
+  Some(self.computations.standings.at(self.computations.find_here(node, self.block)?).position)
+}
+
+public fn Point.list_between(self, first: UInt64) -> view List[tables.Id[ssa.Node]]
+  views self
+  uses Panic
+{
+  self.computations.schedule().order(self.block)[first + 1..self.position]
+}
+
+public fn Point.names_current_thread(self, node: tables.Id[ssa.Node]) -> Bool
+  uses Panic
+{
+  self.computations.epochs.names_current_thread(self.computations.source(node), self.block, self.position)
+}
+
+public fn Point.slot_offset(self, slot: tables.Id[ssa.Slot]) -> frame_layout.Offset
+  uses Panic
+{
+  self.computations.slot_offsets[slot.index]
+}
+
+public fn Point.is_same(self, first: tables.Id[ssa.Node], second: tables.Id[ssa.Node]) -> Bool
+  uses Panic
+{
+  self.computations.source(first) == self.computations.source(second)
+}
+
+public type IntegerOperation(
+  operator: meaning.IntegerBinary, width: scalar.Width, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node],
+)
+
+public fn Point.integer_operation(self, node: tables.Id[ssa.Node]) -> Option[IntegerOperation]
+  uses Panic
+{
+  let (operator, operands) = self.node(node)
+  let Binary(operator: OnIntegers(operator: integer_operator, width)) = operator else { return None }
+  Some(IntegerOperation(operator: integer_operator, width, left: operands[0], right: operands[1]))
+}
+
+public fn Point.fold_operation(self, node: tables.Id[ssa.Node], width: scalar.Width) -> Option[IntegerOperation]
+  uses Panic
+{
+  let operation = self.integer_operation(node)?
+  if operation.width == width && self.folds(node) { Some(operation) } else { None }
+}
+
+public fn Computations.copies_in_place(self, copied: tables.Id[ssa.Node]) -> Bool
+  uses Panic
+{
+  if !self.function().nodes().has(copied) { Panic.crash("node ${copied.index} is unknown") }
+  self.scheduled.placement().copies_in_place(self.function(), copied)
+}
+
+public fn Computations.copies_apart(self, copied: tables.Id[ssa.Node]) -> Bool
+  uses Panic
+{
+  if !self.function().nodes().has(copied) { Panic.crash("node ${copied.index} is unknown") }
+  let accesses = memory.list_accesses(self.function(), copied)
+  !accesses.any(fn(written) {
+    written.kind is Write && accesses.any(fn(read) { read.kind is Read && self.exposures.may_meet(written.area, read.area) })
+  })
+}

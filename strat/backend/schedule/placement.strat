@@ -1,0 +1,547 @@
+use backend.schedule
+use backend.schedule.flag_sharing
+use backend.schedule.parameter_updates
+use backend.schedule.shallower_dominators
+use backend.ssa
+use backend.ssa.addressing
+use backend.ssa.copy_price
+use backend.ssa.frequencies
+use backend.ssa.graph_walks
+use backend.ssa.costs
+use backend.ssa.meeting_blocks
+use backend.ssa.uses
+use standard.numbers.integers
+use standard.ordering
+use support.tables
+
+internal fn is_machine_step(operator: ssa.Operator) -> Bool
+  cost allocations == 0
+{
+  !(operator is Assume(_) | Begin(_) | End(_))
+}
+
+type Read(block: tables.Id[ssa.Block], updates_parameter: Bool, access: Option[addressing.Access])
+
+fn read_in(block: tables.Id[ssa.Block]) -> Read
+  ensures result.block == block
+  cost allocations == 0
+{
+  Read(block, updates_parameter: false, access: None)
+}
+
+fn Read.folds(self, machine: addressing.Addressing, address: ssa.Operator) -> Bool
+  cost allocations == 0
+{
+  match address {
+    ElementAddress(stride) => self.access is Some(access) && machine.folds(stride, access)
+    FieldAddress(_) => self.access is Some(_)
+    _ => false
+  }
+}
+
+fn record_all(reads: mut graph_walks.Links[Read], nodes: List[tables.Id[ssa.Node]], read: Read)
+  requires ssa.names_nodes(nodes, count: reads.owner_count())
+  ensures reads.owner_count() == old(reads.owner_count())
+{
+  for position in 0..nodes.length()
+    invariant reads.owner_count() == old(reads.owner_count())
+  {
+    mut reads.add(nodes[position].index, read)
+  }
+}
+
+fn record_operands(reads: mut graph_walks.Links[Read], node: ssa.Node, block: tables.Id[ssa.Block], folded: Option[addressing.Access])
+  requires ssa.names_nodes(node.operands, count: reads.owner_count())
+  ensures reads.owner_count() == old(reads.owner_count())
+{
+  for position in 0..node.operands.length()
+    invariant reads.owner_count() == old(reads.owner_count())
+  {
+    let access = match node.operator {
+      Load(loaded) if position == 0 => Some(addressing.Access(bytes: loaded.scalar().bytes(), has_offset: false))
+      Store(type) if position == 0 => Some(addressing.Access(bytes: type.bytes(), has_offset: false))
+      FieldAddress(_) => folded.map(fn(access) { addressing.Access(bytes: access.bytes, has_offset: true) })
+      _ => None
+    }
+    mut reads.add(node.operands[position].index, read_in(block) with (access: access))
+  }
+}
+
+fn record_block(reads: mut graph_walks.Links[Read], function: ssa.Function, block: tables.Id[ssa.Block])
+  requires function.blocks().knows(block) && reads.owner_count() == function.nodes().length()
+  ensures reads.owner_count() == old(reads.owner_count())
+{
+  let (effects, exit, ..) = function.block(block)
+  for position in 0..effects.length()
+    invariant reads.owner_count() == function.nodes().length()
+  {
+    let node = function.node(effects[position])
+    if !is_machine_step(node.operator) { continue }
+    record_operands(mut reads, node, block, folded: None)
+  }
+  let at_exit = read_in(block)
+  record_all(mut reads, exit.operands, at_exit)
+  for index in 0..exit.edges.length()
+    invariant reads.owner_count() == function.nodes().length()
+  {
+    let (target, arguments) = exit.edges[index]
+    for position in 0..arguments.length()
+      invariant reads.owner_count() == function.nodes().length()
+    {
+      let updates_parameter = exit.kind is Jump && parameter_updates.ends_parameter(function, value: arguments[position], target)
+      mut reads.add(arguments[position].index, at_exit with (updates_parameter: updates_parameter))
+    }
+  }
+}
+
+fn record_effects(function: ssa.Function) -> graph_walks.Links[Read]
+  ensures result.owner_count() == function.nodes().length()
+{
+  var reads: graph_walks.Links[Read] = graph_walks.Links.over(function.nodes().length())
+  for position in 0..function.blocks().length()
+    invariant reads.owner_count() == function.nodes().length()
+  {
+    record_block(mut reads, function, function.blocks().key(position))
+  }
+  own reads
+}
+
+transparent proof fn are_known(blocks: List[tables.Id[ssa.Block]], count: UInt64) -> Bool {
+  forall i in 0..blocks.length() => blocks[i].index < count
+}
+
+transparent proof fn are_read_in(reads: List[Read], count: UInt64) -> Bool {
+  forall i in 0..reads.length() => reads[i].block.index < count
+}
+
+transparent proof fn are_known_forks(forks: List[Fork], count: UInt64) -> Bool {
+  forall i in 0..forks.length() => forks[i].block.index < count
+}
+
+internal transparent proof fn are_computed_in(computations: List[schedule.Computation], node_count: UInt64, block_count: UInt64) -> Bool {
+  forall i in 0..computations.length() => computations[i].node.index < node_count && computations[i].block.index < block_count
+}
+
+fn find_home(function: ssa.Function, node: tables.Id[ssa.Node]) -> tables.Id[ssa.Block]
+  requires function.nodes().knows(node)
+  cost allocations == 0
+{
+  if function.definition(node) is From((block, ..)) { tables.Id(block) } else { tables.Id(0) }
+}
+
+fn leave_loops(
+  function: ssa.Function, known: frequencies.Frequencies, shallower: shallower_dominators.ShallowerDominators, node: tables.Id[ssa.Node], latest: tables.Id[ssa.Block],
+) -> tables.Id[ssa.Block]
+  requires function.nodes().knows(node) && function.blocks().knows(latest) && known.block_count() == function.blocks().length() && shallower.block_count() == function.blocks().length()
+  ensures function.blocks().knows(result)
+  cost allocations == 0
+{
+  shallower.find_rarest_block(
+    function.flow().dominators(), latest, earliest: find_home(function, node), runs: fn(block) { known.at(block) },
+  )
+}
+
+fn retain_highest(function: ssa.Function, ordered: List[tables.Id[ssa.Block]]) -> List[tables.Id[ssa.Block]]
+  requires are_known(ordered, count: function.blocks().length())
+  ensures are_known(result, count: function.blocks().length())
+{
+  var highest: List[tables.Id[ssa.Block]] = []
+  for position in 0..ordered.length()
+    invariant are_known(highest, count: function.blocks().length())
+  {
+    let block = ordered[position]
+    let is_beneath = highest.last() is Some(above) && function.flow().dominators().dominates(above, block)
+    if !is_beneath { mut highest.push(block) }
+  }
+  own highest
+}
+
+fn join_all(function: ssa.Function, blocks: List[tables.Id[ssa.Block]]) -> Option[tables.Id[ssa.Block]]
+  requires are_known(blocks, count: function.blocks().length())
+  ensures result is Some(joined) ==> function.blocks().knows(joined)
+  cost allocations == 0
+{
+  var joined: Option[tables.Id[ssa.Block]] = None
+  for position in 0..blocks.length()
+    invariant joined is Some(block) ==> function.blocks().knows(block)
+  {
+    joined = Some(match joined {
+      Some(earlier) => function.flow().dominators().join(earlier, blocks[position])
+      None => blocks[position]
+    })
+  }
+  joined
+}
+
+type Dying =
+  | Nothing
+  | One(value: tables.Id[ssa.Node])
+  | Several
+
+fn Dying.join(self, other: Dying) -> Dying
+  cost allocations == 0
+{
+  match self, other {
+    Nothing, _ => other
+    _, Nothing => self
+    One(first), One(second) if first == second => self
+    _, _ => Dying.Several
+  }
+}
+
+type Lifetimes(last_reads: List[UInt64], dying: List[Dying])
+
+fn find_last_reads(
+  function: ssa.Function, readers: uses.Uses, meeting: tables.Table[ssa.Node, Option[tables.Id[ssa.Block]]],
+) -> List[UInt64] {
+  let nodes = function.nodes()
+  List.generate(nodes.length(), fn(position) {
+    if position >= readers.node_count() { return 0 }
+    readers.of_node(tables.Id(position)).fold(0, fn(last, user) {
+      let block = match user {
+        Operand(reader) => if meeting.has(reader) && copy meeting.at(reader) is Some(block) { block.index } else { 0 }
+        Exit(block) | Edge(source: block, ..) => block.index
+      }
+      ordering.max(last, block)
+    })
+  })
+}
+
+fn lives_past(
+  function: ssa.Function, last_reads: List[UInt64], value: tables.Id[ssa.Node], block: tables.Id[ssa.Block],
+) -> Bool
+  requires function.nodes().knows(value)
+{
+  if last_reads.get(value.index) is Some(last) && last > block.index { return true }
+  let loops = function.flow().loops()
+  match loops.innermost_loop(block) {
+    Some(header) => !loops.encloses(header, block: find_home(function, value))
+    None => false
+  }
+}
+
+internal fn is_received(operator: ssa.Operator) -> Bool
+  cost allocations == 0
+{
+  operator is Parameter(_) | Argument(..) | ResultAddress | Result(..)
+}
+
+fn find_lifetimes(
+  function: ssa.Function, readers: uses.Uses, standing: tables.Table[ssa.Node, Option[tables.Id[ssa.Block]]], known: frequencies.Frequencies, shallower: shallower_dominators.ShallowerDominators,
+) -> Lifetimes
+  uses Panic
+  requires known.block_count() == function.blocks().length() && shallower.block_count() == function.blocks().length() && standing.length() == function.nodes().length()
+  ensures result.dying.length() == function.nodes().length()
+{
+  let nodes = function.nodes()
+  let meeting = meeting_blocks.find_meeting_blocks(function)
+  let last_reads = find_last_reads(function, readers, meeting)
+  var dying: List[Dying] = List.with_capacity(nodes.length())
+  for position in 0..nodes.length()
+    invariant dying.length() == position && meeting.length() == nodes.length()
+  {
+    let key = nodes.key(position)
+    let node = function.node(key)
+    var ending = Dying.Nothing
+    if standing.at(key) is None && copy meeting.at(key) is Some(latest) && function.blocks().has(latest) {
+      let block = leave_loops(function, known, shallower, node: key, latest)
+      for index in 0..node.operands.length()
+        invariant dying.length() == position
+      {
+        let operand = node.operands[index]
+        if lives_past(function, last_reads, operand, block) { continue }
+        let operator = function.nodes().at(operand).operator
+        ending = ending.join(if standing.at(operand) is Some(_) || is_received(operator) {
+          Dying.One(operand)
+        } else {
+          dying[operand.index]
+        })
+      }
+    }
+    mut dying.push(ending)
+  }
+  Lifetimes(own last_reads, own dying)
+}
+
+type Movable(cost: costs.Cost, keeps_operands_alive: Bool, parameter_lives_past: Option[UInt64])
+
+type Side(block: tables.Id[ssa.Block], runs: Float64, updating_runs: Float64, is_cold: Bool, computation_count: UInt64)
+
+type Fork(
+  block: tables.Id[ssa.Block], first_choice: UInt64, is_read: Bool, runs: Float64, updating_runs: Float64, is_cold: Bool,
+  likely_sides: UInt64, has_exclusive_sides: Bool, computation_count: UInt64,
+)
+
+fn Fork.at(block: tables.Id[ssa.Block], first_choice: UInt64) -> Fork
+  ensures result.block == block
+  cost allocations == 0
+{
+  Fork(
+    block, first_choice, is_read: false, runs: 0.0, updating_runs: 0.0, is_cold: true, likely_sides: 0,
+    has_exclusive_sides: true, computation_count: 0,
+  )
+}
+
+fn is_entered_only_through(function: ssa.Function, side: tables.Id[ssa.Block], fork: tables.Id[ssa.Block]) -> Bool
+  requires function.blocks().knows(side) && function.blocks().knows(fork)
+{
+  let flow = function.flow()
+  let first = flow.dominators().find_child_above(side, dominator: fork)
+  flow.forward_edges(first).all(fn(edge) { edge.source == fork })
+}
+
+fn Fork.absorbing(own self, function: ssa.Function, known: frequencies.Frequencies, side: Side) -> Fork
+  requires function.blocks().knows(self.block) && function.blocks().knows(side.block)
+  requires known.block_count() == function.blocks().length()
+  ensures result.block == self.block && result.first_choice == self.first_choice
+{
+  if side.computation_count == 0 { return own self }
+  let hides_side = side.is_cold && !known.is_cold(self.block)
+  let is_exclusive = hides_side || is_entered_only_through(function, side.block, fork: self.block)
+  let likely_sides = if !hides_side && self.likely_sides < 2 { self.likely_sides + 1 } else { self.likely_sides }
+  own self with (
+    computation_count: integers.wrapping_add(self.computation_count, side.computation_count), runs: self.runs + side.runs,
+    updating_runs: self.updating_runs + side.updating_runs, is_cold: self.is_cold && side.is_cold, likely_sides: likely_sides,
+    has_exclusive_sides: self.has_exclusive_sides && is_exclusive,
+  )
+}
+
+fn count_entries(function: ssa.Function, known: frequencies.Frequencies, block: tables.Id[ssa.Block]) -> Float64
+  requires function.blocks().knows(block) && known.block_count() == function.blocks().length()
+{
+  let headers = function.flow().loops().list_headers(block)
+  if headers.is_empty() { return 1.0 }
+  let outermost = headers[headers.length() - 1]
+  if known.is_cold(outermost) { return 1.0 }
+  known.at(outermost) / integers.to_float64(frequencies.iterations_per_entry)
+}
+
+fn Movable.measure_growth(self, computation_count: UInt64) -> Float64
+  cost allocations == 0
+{
+  if computation_count > 1 { self.cost.bytes * integers.to_float64(computation_count - 1) } else { 0.0 }
+}
+
+fn Fork.pays_apart(self, movable: Movable, runs_together: Float64, entries: Float64, growth_limit: Float64) -> Bool
+  cost allocations == 0
+{
+  if self.is_read || (self.likely_sides > 1 && !self.has_exclusive_sides) || entries == 0.0 { return false }
+  let growth = if movable.cost.wait_cycles == 0.0 { 0.0 } else { movable.measure_growth(self.computation_count) }
+  if growth > growth_limit { return false }
+  let moves = if movable.parameter_lives_past is Some(last) && last > self.block.index { self.updating_runs } else { 0.0 }
+  let lengthened = if movable.keeps_operands_alive { runs_together } else { 0.0 }
+  let saved_steps = (movable.cost.wait_cycles * (runs_together - self.runs) + moves - lengthened) / entries
+  if growth == 0.0 { saved_steps >= 0.0 && self.runs <= runs_together } else { copy_price.measure_surplus(saved_steps, added_bytes: growth) is Some(_) }
+}
+
+fn close_fork(
+  function: ssa.Function, known: frequencies.Frequencies, shallower: shallower_dominators.ShallowerDominators, node: tables.Id[ssa.Node], movable: Movable, growth_limit: Float64,
+  fork: Fork, chosen: mut List[tables.Id[ssa.Block]],
+) -> Side
+  requires function.nodes().knows(node) && function.blocks().knows(fork.block)
+  requires known.block_count() == function.blocks().length() && shallower.block_count() == function.blocks().length() && are_known(chosen, count: function.blocks().length())
+  ensures are_known(chosen, count: function.blocks().length()) && result.block == fork.block
+{
+  let together = leave_loops(function, known, shallower, node, latest: fork.block)
+  let runs_together = known.at(together)
+  let entries = count_entries(function, known, fork.block)
+  if fork.pays_apart(movable, runs_together, entries, growth_limit) {
+    return Side(block: fork.block, runs: fork.runs, updating_runs: fork.updating_runs, is_cold: fork.is_cold, computation_count: fork.computation_count)
+  }
+  mut chosen.truncate(fork.first_choice)
+  mut chosen.push(fork.block)
+  Side(
+    block: fork.block, runs: runs_together, updating_runs: if fork.is_read { fork.updating_runs } else { 0.0 },
+    is_cold: known.is_cold(together), computation_count: if fork.computation_count == 0 { 0 } else { 1 },
+  )
+}
+
+fn hand_side_over(
+  function: ssa.Function, known: frequencies.Frequencies, side: Side, joined: tables.Id[ssa.Block], first_choice: UInt64, open: mut List[Fork],
+) -> Bool
+  requires known.block_count() == function.blocks().length() && function.blocks().knows(joined) && function.blocks().knows(side.block)
+  requires are_known_forks(open, count: function.blocks().length())
+  ensures are_known_forks(open, count: function.blocks().length()) && (result ==> open.length() <= old(open.length()))
+{
+  if open.last() is Some(below) && function.flow().dominators().dominates(joined, below.block) && mut open.try_pop() is Some(enclosing) {
+    mut open.push((own enclosing).absorbing(function, known, side))
+    return true
+  }
+  mut open.push(Fork.at(joined, first_choice).absorbing(function, known, side))
+  false
+}
+
+fn leave_forks(
+  function: ssa.Function, known: frequencies.Frequencies, shallower: shallower_dominators.ShallowerDominators, node: tables.Id[ssa.Node], movable: Movable, growth_limit: Float64,
+  block: tables.Id[ssa.Block], open: mut List[Fork], chosen: mut List[tables.Id[ssa.Block]],
+)
+  requires function.nodes().knows(node) && known.block_count() == function.blocks().length() && shallower.block_count() == function.blocks().length() && function.blocks().knows(block)
+  requires are_known(chosen, count: function.blocks().length()) && are_known_forks(open, count: function.blocks().length())
+  ensures are_known(chosen, count: function.blocks().length()) && are_known_forks(open, count: function.blocks().length())
+{
+  let dominators = function.flow().dominators()
+  while mut open.try_pop() is Some(top)
+    invariant are_known(chosen, count: function.blocks().length())
+    invariant are_known_forks(open, count: function.blocks().length())
+    decreases open.length()
+  {
+    if dominators.dominates(top.block, block) {
+      mut open.push(top)
+      break
+    }
+    let side = close_fork(function, known, shallower, node, movable, growth_limit, fork: top, mut chosen)
+    if !hand_side_over(function, known, side, joined: dominators.join(top.block, block), top.first_choice, mut open) { break }
+  }
+}
+
+fn choose_apart_or_together(
+  function: ssa.Function, machine: addressing.Addressing, known: frequencies.Frequencies, shallower: shallower_dominators.ShallowerDominators, node: tables.Id[ssa.Node], movable: Movable,
+  growth_limit: Float64, reads: List[Read],
+) -> List[tables.Id[ssa.Block]]
+  requires function.nodes().knows(node) && known.block_count() == function.blocks().length() && shallower.block_count() == function.blocks().length()
+  requires are_read_in(reads, count: function.blocks().length())
+  ensures are_known(result, count: function.blocks().length())
+{
+  var chosen: List[tables.Id[ssa.Block]] = []
+  var open: List[Fork] = []
+  for position in 0..reads.length()
+    invariant are_known(chosen, count: function.blocks().length())
+    invariant are_known_forks(open, count: function.blocks().length())
+  {
+    let (block, updates_parameter, ..) = reads[position]
+    let is_folded = reads[position].folds(machine, function.node(node).operator)
+    leave_forks(function, known, shallower, node, movable, growth_limit, block, mut open, mut chosen)
+    let updating_runs = if updates_parameter { known.at(block) } else { 0.0 }
+    if open.last() is Some(top) && top.block == block {
+      if !updates_parameter { open[open.length() - 1].updating_runs = 0.0 }
+      if !is_folded { open[open.length() - 1].computation_count = 1 }
+      continue
+    }
+    mut open.push(Fork.at(block, first_choice: chosen.length()) with (is_read: true, updating_runs: updating_runs, computation_count: if is_folded { 0 } else { 1 }))
+  }
+  while mut open.try_pop() is Some(top)
+    invariant are_known(chosen, count: function.blocks().length())
+    invariant are_known_forks(open, count: function.blocks().length())
+    decreases open.length()
+  {
+    let side = close_fork(function, known, shallower, node, movable, growth_limit, fork: top, mut chosen)
+    if mut open.try_pop() is Some(enclosing) { mut open.push((own enclosing).absorbing(function, known, side)) }
+  }
+  own chosen
+}
+
+fn list_reads(function: ssa.Function, ranks: List[UInt64], reads: graph_walks.Links[Read], node: tables.Id[ssa.Node]) -> List[Read]
+  uses Panic
+  requires node.index < reads.owner_count() && ranks.length() == function.blocks().length()
+  ensures are_read_in(result, count: function.blocks().length())
+{
+  var ordered = reads.list(node.index)
+  mut ordered.sort_by_key_stable(fn(read) { ranks[read.block.index] })
+  for position in 0..ordered.length()
+    invariant forall i in 0..position => function.blocks().knows(ordered[i].block)
+  {
+    if !function.blocks().has(ordered[position].block) { Panic.crash("node ${node.index} is read in an unknown block") }
+  }
+  own ordered
+}
+
+fn choose_blocks(
+  function: ssa.Function, machine: addressing.Addressing, known: frequencies.Frequencies, shallower: shallower_dominators.ShallowerDominators, node: tables.Id[ssa.Node], movable: Movable, growth_limit: Float64,
+  is_whole: Bool, reads: List[Read],
+) -> List[tables.Id[ssa.Block]]
+  requires function.nodes().knows(node) && known.block_count() == function.blocks().length() && shallower.block_count() == function.blocks().length()
+  requires are_read_in(reads, count: function.blocks().length())
+  ensures are_known(result, count: function.blocks().length())
+{
+  let latest = if is_whole {
+    match join_all(function, reads.map(fn(read) { read.block })) {
+      Some(joined) => [joined]
+      None => []
+    }
+  } else {
+    choose_apart_or_together(function, machine, known, shallower, node, movable, growth_limit, reads)
+  }
+  var chosen: List[tables.Id[ssa.Block]] = List.with_capacity(latest.length())
+  for position in 0..latest.length()
+    invariant are_known(chosen, count: function.blocks().length())
+  {
+    mut chosen.push(leave_loops(function, known, shallower, node, latest[position]))
+  }
+  own chosen
+}
+
+fn find_folded_accesses(machine: addressing.Addressing, address: ssa.Operator, reads: List[Read]) -> Map[tables.Id[ssa.Block], addressing.Access] {
+  var folded: Map[tables.Id[ssa.Block], addressing.Access] = [:]
+  if !(address is FieldAddress(_)) { return own folded }
+  for read in reads {
+    if read.folds(machine, address) && read.access is Some(access) { mut folded.insert(read.block, access) }
+  }
+  for read in reads { if !read.folds(machine, address) { let _ = mut folded.remove(read.block) } }
+  own folded
+}
+
+fn describe_movable(function: ssa.Function, node: tables.Id[ssa.Node], lifetimes: Lifetimes) -> Movable
+  requires function.nodes().knows(node)
+{
+  let parameter = parameter_updates.find_updated_parameter(function, node)
+  Movable(
+    cost: costs.cost_of(function.nodes(), node), keeps_operands_alive: lifetimes.dying.get(node.index) is Some(Several),
+    parameter_lives_past: if parameter is Some(updated) { copy lifetimes.last_reads.get(updated.index) } else { None },
+  )
+}
+
+fn order_highest(function: ssa.Function, ranks: List[UInt64], blocks: own List[tables.Id[ssa.Block]]) -> List[tables.Id[ssa.Block]]
+  uses Panic
+  requires are_known(blocks, count: function.blocks().length()) && ranks.length() == function.blocks().length()
+  ensures are_known(result, count: function.blocks().length())
+{
+  if blocks.length() < 2 { return own blocks }
+  var ordered = own blocks
+  mut ordered.sort_by_key(fn(block) { ranks[block.index] })
+  if !ordered.all(fn(block) { function.blocks().has(block) }) { Panic.crash("a sorted list holds an unknown block") }
+  retain_highest(function, ordered)
+}
+
+internal fn place_nodes(
+  function: ssa.Function, machine: addressing.Addressing, readers: uses.Uses, sharing: flag_sharing.FlagSharing,
+  standing: tables.Table[ssa.Node, Option[tables.Id[ssa.Block]]], known: frequencies.Frequencies, ranks: List[UInt64],
+) -> List[schedule.Computation]
+  uses Panic
+  requires readers.node_count() == function.nodes().length() && standing.length() == function.nodes().length()
+  requires known.block_count() == function.blocks().length() && ranks.length() == function.blocks().length()
+  ensures are_computed_in(result, function.nodes().length(), function.blocks().length())
+{
+  let nodes = function.nodes()
+  let shallower = shallower_dominators.ShallowerDominators.of(function.flow())
+  let lifetimes = find_lifetimes(function, readers, standing, known, shallower)
+  var reads = record_effects(function)
+  var growth_limit = copy_price.limit_growth(costs.bytes_of(function))
+  var computations: List[schedule.Computation] = []
+  for distance in 0..nodes.length()
+    invariant reads.owner_count() == nodes.length()
+    invariant are_computed_in(computations, function.nodes().length(), function.blocks().length())
+  {
+    let key = nodes.key(nodes.length() - 1 - distance)
+    let node = function.node(key)
+    if standing.at(key) is Some(_) || is_received(node.operator) { continue }
+    let listed = list_reads(function, ranks, reads, key)
+    let movable = describe_movable(function, key, lifetimes)
+    let is_whole = node.operands.is_empty() || sharing.is_checked(key)
+    let chosen = choose_blocks(function, machine, known, shallower, node: key, movable, growth_limit, is_whole, listed)
+    let folded = find_folded_accesses(machine, node.operator, listed)
+    var blocks = order_highest(function, ranks, own chosen)
+    if blocks.length() == 1 && sharing.find_branch_above(function, readers, known, arithmetic: key, block: blocks[0]) is Some(branch) {
+      blocks[0] = branch
+    }
+    growth_limit -= movable.measure_growth(computation_count: blocks.length())
+    for position in 0..blocks.length()
+      invariant reads.owner_count() == nodes.length()
+      invariant are_computed_in(computations, function.nodes().length(), function.blocks().length())
+    {
+      let block = blocks[position]
+      mut computations.push(schedule.Computation(node: key, block))
+      record_operands(mut reads, node, block, folded: copy folded.get(block))
+    }
+  }
+  own computations
+}

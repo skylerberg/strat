@@ -1,0 +1,148 @@
+use backend.emission
+use backend.layout
+use backend.meaning
+use backend.numbers
+use backend.scalar
+use backend.shapes
+use backend.ssa
+use backend.ssa.switches
+use backend.values
+use support.tables
+
+public type SumEncoding(encoding: layout.Encoding, variant_count: UInt64)
+  invariant layout.numbers_variants(encoding, variant_count)
+
+public type Discriminated(sum: SumEncoding, stored: Option[tables.Id[ssa.Node]])
+
+public fn read_encoding(shapes: shapes.Shapes, sum: tables.Id[shapes.Shape]) -> SumEncoding
+  uses Panic
+{
+  let Sum(encoding, variants) = shapes.read(sum).form else { Panic.crash("the type has no variants") }
+  SumEncoding(encoding, variant_count: variants.length())
+}
+
+fn SumEncoding.find_discriminant(self, variant: UInt64) -> Option[layout.Discriminant]
+  uses Panic
+{
+  if variant >= self.variant_count { Panic.crash("the sum has no such variant") }
+  proof {
+    layout.numbered_variant_has_discriminant(self.encoding, self.variant_count, variant)
+  }
+  layout.discriminant_of(self.encoding, variant)
+}
+
+public fn locate_discriminant(shapes: shapes.Shapes, sum: tables.Id[shapes.Shape], variant: UInt64) -> Option[layout.Discriminant]
+  uses Panic
+{
+  read_encoding(shapes, sum).find_discriminant(variant)
+}
+
+public fn SumEncoding.load(self, builder: mut emission.Builder, sum: tables.Id[ssa.Node]) -> Discriminated
+  uses Panic
+{
+  let stored: Option[tables.Id[ssa.Node]] = match self.encoding {
+    Single => None
+    Tag(offset, width) | Niche(offset, width, ..) => Some(mut builder.load(scalar.Scalar.Integer(width), mut builder.offset(sum, offset)))
+  }
+  Discriminated(sum: self, stored)
+}
+
+public fn load_discriminant(shapes: shapes.Shapes, builder: mut emission.Builder, sum: values.Place) -> Discriminated
+  uses Panic
+{
+  read_encoding(shapes, sum.shape()).load(mut builder, sum.address(mut builder))
+}
+
+fn unsigned(width: scalar.Width) -> scalar.IntegerType {
+  scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width)
+}
+
+fn number_niche_variant(
+  builder: mut emission.Builder, stored: tables.Id[ssa.Node], width: scalar.Width, first_value: UInt64, dataful: UInt64,
+  dataless_count: UInt64,
+) -> tables.Id[ssa.Node] {
+  let below = meaning.IntegerComparison.Less(scalar.Signedness.Unsigned)
+  let first = numbers.make_integer(mut builder, width, first_value)
+  let rank = numbers.combine_integers(mut builder, meaning.IntegerBinary.Subtract, width, left: stored, right: first)
+  let count = numbers.make_integer(mut builder, width, dataless_count)
+  let is_dataless = numbers.compare_integers(mut builder, below, width, left: rank, right: count)
+  let position = numbers.resize_integer(mut builder, rank, unsigned(width), target: scalar.Width.Bits64)
+  let dataful_variant = mut builder.word(dataful)
+  let is_before = numbers.compare_words(mut builder, below, left: position, right: dataful_variant)
+  let following = numbers.add_words(mut builder, left: position, right: mut builder.word(1))
+  let dataless = numbers.select(mut builder, meaning.word, is_before, yes: position, no: following)
+  numbers.select(mut builder, meaning.word, is_dataless, yes: dataless, no: dataful_variant)
+}
+
+public fn Discriminated.number_variant(self, builder: mut emission.Builder) -> tables.Id[ssa.Node]
+  uses Panic
+{
+  let (sum, stored) = self
+  let Some(discriminant) = stored else { return mut builder.word(0) }
+  match sum.encoding {
+    Single => mut builder.word(0)
+    Tag(width, ..) => numbers.resize_integer(mut builder, discriminant, unsigned(width), target: scalar.Width.Bits64)
+    Niche(dataful, width, first_value, ..) =>
+      number_niche_variant(mut builder, discriminant, width, first_value, dataful, dataless_count: sum.variant_count - 1)
+  }
+}
+
+public type SelectedVariants[Target](point: emission.Point, target: Option[Target])
+
+fn find_commonest[Target: Copyable + Equal + Hash](targets: List[Option[Target]]) -> Option[Target]
+  uses Panic
+{
+  var counts: Map[Target, UInt64] = [:]
+  var commonest: Option[Target] = None
+  var highest: UInt64 = 0
+  for target in targets {
+    let Some(chosen) = target else { continue }
+    let count = counts.get(chosen).unwrap_or(0) + 1
+    mut counts.insert(copy chosen, count)
+    if count > highest {
+      highest = count
+      commonest = Some(copy chosen)
+    }
+  }
+  own commonest
+}
+
+type VariantCases[Target](cases: List[emission.Case[Target]], otherwise: Option[Target])
+
+fn number_cases[Target: Copyable + Equal + Hash](sum: SumEncoding, targets: List[Option[Target]]) -> VariantCases[Target]
+  uses Panic
+{
+  if targets.length() != sum.variant_count { Panic.crash("a switch has another number of targets than its sum has variants") }
+  let unnumbered = if sum.encoding is Niche(dataful, ..) { copy targets[dataful] } else { None }
+  let otherwise = (own unnumbered).or(find_commonest(targets))
+  var cases: List[emission.Case[Target]] = []
+  for variant, target in targets.enumerate() {
+    let Some(chosen) = target else { continue }
+    if otherwise is Some(default) && default == chosen { continue }
+    if sum.find_discriminant(variant) is Some(discriminant) {
+      mut cases.push(emission.Case(range: switches.only(discriminant.value), arm: copy chosen))
+    }
+  }
+  VariantCases(own cases, own otherwise)
+}
+
+public fn Discriminated.switch[Target: Copyable + Equal + Hash](
+  self, builder: mut emission.Builder, targets: List[Option[Target]],
+) -> List[SelectedVariants[Target]]
+  uses Panic
+{
+  let (sum, stored) = self
+  if sum.variant_count == 0 {
+    mut builder.end_unreachable()
+    return []
+  }
+  let (cases, otherwise) = own number_cases(sum, targets)
+  if !cases.is_empty() && sum.encoding is Tag(width, ..) | Niche(width, ..) && stored is Some(discriminant) {
+    let selection = mut builder.switch(discriminant, width, own cases)
+    var selected: List[SelectedVariants[Target]] = List.with_capacity(selection.arms.length() + 1)
+    for (point, arm) in selection.arms { mut selected.push(SelectedVariants(point, target: Some(copy arm))) }
+    mut selected.push(SelectedVariants(point: selection.otherwise, target: own otherwise))
+    return own selected
+  }
+  [SelectedVariants(point: (mut builder.leave([])).point, target: own otherwise)]
+}

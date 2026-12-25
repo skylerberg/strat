@@ -1,0 +1,216 @@
+use backend.scalar
+use backend.selection.arithmetic
+use backend.selection.computations
+use backend.selection.flag_uses
+use backend.ssa
+use support.tables
+
+type WordCarry(sum: computations.IntegerOperation, sum_node: tables.Id[ssa.Node], members: List[tables.Id[ssa.Node]])
+
+fn match_word_carry(point: computations.Point, extended: tables.Id[ssa.Node]) -> Option[WordCarry]
+  uses Panic
+{
+  if !point.folds(extended) { return None }
+  let (operator: extension, operands: converted) = point.node(extended)
+  let compared_node = if extension is Convert(conversion: ZeroExtend(source: Bits8, ..)) { converted[0] } else { extended }
+  if !point.folds(compared_node) { return None }
+  let (sum: sum_node, operation: sum, is_set, ..) = flag_uses.find_carry(point, compared_node)?
+  if !is_set || arithmetic.is_narrow(sum.width) { return None }
+  let sources = [extended, compared_node].map(fn(member) { point.computations.source(member) })
+  Some(WordCarry(sum, sum_node, members: own sources))
+}
+
+public type Carry(
+  node: tables.Id[ssa.Node], sum: tables.Id[ssa.Node], received: Option[tables.Id[ssa.Node]], members: List[tables.Id[ssa.Node]],
+)
+
+fn match_carry_of_three(point: computations.Point, node: tables.Id[ssa.Node]) -> Option[Carry]
+  uses Panic
+{
+  let joined = point.integer_operation(node)?
+  if !(joined.operator is Add) || !point.folds(node) { return None }
+  let first = match_word_carry(point, joined.left)?
+  let second = match_word_carry(point, joined.right)?
+  if first.sum.width != second.sum.width { return None }
+  let adds = fn(outer: WordCarry, inner: WordCarry) {
+    if point.is_same(outer.sum.left, inner.sum_node) {
+      Some(outer.sum.right)
+    } else if point.is_same(outer.sum.right, inner.sum_node) {
+      Some(outer.sum.left)
+    } else {
+      None
+    }
+  }
+  let (sum, received) = match (adds(second, first), adds(first, second)) {
+    (Some(added), _) => (second.sum_node, added)
+    (None, Some(added)) => (first.sum_node, added)
+    (None, None) => return None
+  }
+  var members = [point.computations.source(node)]
+  mut members.append_items(first.members)
+  mut members.append_items(second.members)
+  Some(Carry(node: point.computations.source(node), sum, received: Some(point.computations.source(received)), own members))
+}
+
+fn match_carry(point: computations.Point, node: tables.Id[ssa.Node]) -> Option[Carry]
+  uses Panic
+{
+  match match_word_carry(point, extended: node) {
+    Some(carry) => Some(Carry(node: point.computations.source(node), sum: carry.sum_node, received: None, members: copy carry.members))
+    None => match_carry_of_three(point, node)
+  }
+}
+
+public type CarryAddition(sum: tables.Id[ssa.Node], width: scalar.Width, addend: tables.Id[ssa.Node], carry: Carry)
+
+fn list_carry_additions(point: computations.Point, sum: tables.Id[ssa.Node]) -> List[CarryAddition]
+  uses Panic
+{
+  let Some((operator, width, left, right)) = point.integer_operation(sum) else { return [] }
+  if !(operator is Add) || arithmetic.is_narrow(width) { return [] }
+  var additions: List[CarryAddition] = []
+  for (addend, carried) in [(left, right), (right, left)] {
+    if match_carry(point, node: carried) is Some(carry) {
+      mut additions.push(CarryAddition(sum: point.computations.source(sum), width, addend: point.computations.source(addend), own carry))
+    }
+  }
+  own additions
+}
+
+let longest_chain: UInt64 = 64
+
+let most_nodes_across: UInt64 = 256
+
+let most_beginnings: UInt64 = 4
+
+public type CarryChain(low_sum: tables.Id[ssa.Node], defines_low_sum: Bool, additions: List[CarryAddition])
+
+fn follow_carries(point: computations.Point, last: CarryAddition) -> Option[CarryChain]
+  uses Panic
+{
+  var additions = [copy last]
+  for _ in 0..longest_chain {
+    let (sum, received, ..) = additions[additions.length() - 1].carry
+    let earlier = list_carry_additions(point, sum).filter(fn(addition) { received is None || received == Some(addition.carry.node) })
+    let Some(next) = earlier.first() else {
+      if received is Some(_) { return None }
+      break
+    }
+    mut additions.push(copy next)
+  }
+  let lowest = additions[additions.length() - 1].carry
+  if lowest.received is Some(_) { return None }
+  let low_sum = lowest.sum
+  mut additions.reverse()
+  Some(CarryChain(low_sum, defines_low_sum: true, own additions))
+}
+
+fn CarryChain.find_first_position(self, point: computations.Point) -> Option[UInt64]
+  uses Panic
+{
+  var first = point.position
+  for addition in self.additions[..self.additions.length() - 1] {
+    let position = point.find_position(addition.sum)?
+    if position < first { first = position }
+  }
+  match point.find_position(self.low_sum) {
+    Some(position) if position < first => Some(position)
+    _ => Some(first)
+  }
+}
+
+fn CarryChain.list_members(self) -> Set[tables.Id[ssa.Node]] {
+  var members = Set.from_elements([self.low_sum])
+  for addition in self.additions {
+    mut members.insert(addition.sum)
+    for member in addition.carry.members { mut members.insert(member) }
+  }
+  own members
+}
+
+fn CarryChain.list_read_before(self, point: computations.Point, first: UInt64) -> Set[tables.Id[ssa.Node]]
+  uses Panic
+{
+  let members = self.list_members()
+  var read = Set.from_elements(self.additions.map(fn(addition) { addition.addend }))
+  if first >= point.position { return own read }
+  for node in point.list_between(first) {
+    if point.computations.is_renamed(node) || members.contains(node) { continue }
+    for operand in point.node(node).operands { mut read.insert(point.computations.source(operand)) }
+  }
+  own read
+}
+
+fn CarryChain.begin_after(self, position: UInt64) -> Option[CarryChain]
+  uses Panic
+{
+  let remaining = copy self.additions[position + 1..]
+  let (sum, received, ..) = remaining[0].carry
+  if received is Some(_) { None } else { Some(CarryChain(low_sum: sum, defines_low_sum: true, additions: own remaining)) }
+}
+
+fn place_chain(point: computations.Point, followed: own CarryChain) -> Option[CarryChain]
+  uses Panic
+{
+  var chain = own followed
+  for _ in 0..most_beginnings {
+    let first = chain.find_first_position(point)?
+    if point.position - first > most_nodes_across { return None }
+    let read = chain.list_read_before(point, first)
+    var latest_read: Option[UInt64] = None
+    for position in 0..chain.additions.length() - 1 { if read.contains(chain.additions[position].sum) { latest_read = Some(position) } }
+    let Some(position) = latest_read else {
+      let is_defined = point.find_position(chain.low_sum) is Some(_) && !read.contains(chain.low_sum)
+      return Some((own chain) with (defines_low_sum: is_defined))
+    }
+    chain = chain.begin_after(position)?
+  }
+  None
+}
+
+public fn find_carry_chain(point: computations.Point, sum: tables.Id[ssa.Node]) -> Option[CarryChain]
+  uses Panic
+{
+  for last in list_carry_additions(point, sum) {
+    if follow_carries(point, last) is Some(followed) && place_chain(point, own followed) is Some(chain) { return Some(own chain) }
+  }
+  None
+}
+
+type Addends(left: tables.Id[ssa.Node], right: Option[tables.Id[ssa.Node]])
+
+fn split_sum(point: computations.Point, node: tables.Id[ssa.Node]) -> Addends
+  uses Panic
+{
+  let Some((operator: Add, left, right, ..)) = point.integer_operation(node) else { return Addends(left: node, right: None) }
+  let is_swapped = point.constant(left) is Some(_) && point.constant(right) is None
+  if is_swapped { Addends(left: right, right: Some(left)) } else { Addends(left, right: Some(right)) }
+}
+
+fn split_addend(point: computations.Point, addition: CarryAddition, next: Option[view CarryAddition]) -> Addends
+  uses Panic
+{
+  let passes_whole_carry = next is Some(following) && following.carry.received is Some(_)
+  let is_folded = point.fold_operation(addition.addend, addition.width) is Some(_) && list_carry_additions(point, addition.addend).is_empty()
+  if passes_whole_carry || is_folded { split_sum(point, addition.addend) } else { Addends(left: addition.addend, right: None) }
+}
+
+public type AddedWord(sum: Option[tables.Id[ssa.Node]], width: scalar.Width, left: tables.Id[ssa.Node], right: Option[tables.Id[ssa.Node]])
+
+public fn CarryChain.list_words(self, point: computations.Point, has_flag_reader: Bool) -> List[AddedWord]
+  uses Panic
+{
+  let Some((width: low_width, ..)) = point.integer_operation(self.low_sum) else { Panic.crash("a carry chain starts without a sum") }
+  let lowest = split_sum(point, self.low_sum)
+  var words = [AddedWord(sum: if self.defines_low_sum { Some(self.low_sum) } else { None }, width: low_width, left: lowest.left, right: lowest.right)]
+  for position, addition in self.additions.enumerate() {
+    let is_read_last = has_flag_reader && position == self.additions.length() - 1
+    let (left, right) = if is_read_last {
+      Addends(left: addition.addend, right: None)
+    } else {
+      split_addend(point, addition, next: self.additions.get(position + 1))
+    }
+    mut words.push(AddedWord(sum: Some(addition.sum), width: addition.width, left, right))
+  }
+  own words
+}

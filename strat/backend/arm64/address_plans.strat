@@ -1,67 +1,87 @@
-use backend.arm64.demands
 use backend.arm64.machine
-use backend.arm64.value_definitions
+use backend.arm64.operands
 use backend.registers
 use backend.scalar
+use backend.selection.adjacent_memory
 use backend.selection.calls
+use backend.selection.computations
+use backend.selection.demand
 use backend.ssa
 use standard.numbers.integers
+use support.tables
 
-internal fn select_address(
-  values: value_definitions.Values,
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  address: ssa.ValueId,
+internal fn add_scaled(
+  demand: mut demand.Demand, code: mut List[machine.Instruction],
+  destination: registers.VirtualRegister,
+  base: registers.VirtualRegister,
+  index: registers.VirtualRegister,
+  stride: UInt64,
+) {
+  let shift = integers.trailing_zeros(stride)
+  if shift >= 64 {
+    operands.add_displacement(mut demand, mut code, destination, base: machine.Base.Value(base), displacement: 0)
+    return
+  }
+  let odd = stride >> shift
+  let above = integers.wrapping_add(odd, UInt64.maximum)
+  let ones = integers.trailing_zeros(~odd)
+  if odd == 1 {
+    mut code.push(machine.binary(machine.add_registers | operands.encode_shift(shift), destination, first: base, second: index))
+  } else if integers.count_ones(above) == 1 && integers.trailing_zeros(above) < 64 {
+    let multiple = operands.add_general(mut demand)
+    mut code.push(
+      machine.binary(
+        machine.add_registers | operands.encode_shift(integers.trailing_zeros(above)),
+        destination: multiple,
+        first: index,
+        second: index,
+      ),
+    )
+    mut code.push(machine.binary(machine.add_registers | operands.encode_shift(shift), destination, first: base, second: multiple))
+  } else if integers.count_ones(integers.wrapping_add(odd, 1)) == 1 && ones < 64 {
+    let negated = operands.add_general(mut demand)
+    mut code.push(operands.shift_subtract(machine.OperandSize.Word64, destination: negated, source: index, shift: ones))
+    mut code.push(machine.binary(machine.subtract_registers | operands.encode_shift(shift), destination, first: base, second: negated))
+  } else {
+    let factor = operands.load_integer(mut demand, mut code, stride)
+    mut code.push(machine.ternary(machine.multiply_add, destination, first: index, second: factor, third: base))
+  }
+}
+
+internal fn encode_displacement(displacement: Int64, bytes: UInt64) -> Option[UInt32]
+  requires bytes > 0
+{
+  if displacement >= 0 {
+    let distance = displacement.to_unsigned_bits()
+    if distance % bytes == 0 && distance / bytes < 0x1000 {
+      return Some(machine.unsigned_offset | (integers.from_integer(distance / bytes) << 10))
+    }
+  }
+  if -256 <= displacement && displacement < 256 {
+    Some(integers.from_integer(displacement.to_unsigned_bits() % 512) << 12)
+  } else {
+    None
+  }
+}
+
+internal fn displace(
+  demand: mut demand.Demand, code: mut List[machine.Instruction],
+  base: machine.Base,
+  displacement: Int64,
   bytes: UInt64,
 ) -> machine.Address
   requires bytes > 0
-  requires values.knows(address)
 {
-  let place = demands.find_displacement(values, address)
-  if values.operation(place.base) is Some(ElementAddress(base, index, stride, offset)) {
-    let displacement = integers.wrapping_add(place.bytes, offset)
-    let has_one_user = values.has_one_user(place.base)
-    let scaled = demands.find_scaled_index(values, index, stride)
-    if displacement == 0 && (stride == 1 || stride == bytes) && (has_one_user || scaled.value == index) {
-      return machine.Address(
-        base: machine.Base.Value(demands.use_value(values, mut supply, mut code, base)),
-        index: Some(demands.use_value(values, mut supply, mut code, index)),
-        bits: machine.register_offset | (if stride == 1 { 0 } else { machine.scaled_index }),
-        frameless_bits: None,
-      )
+  if encode_displacement(displacement, bytes) is Some(bits) {
+    let frameless_bits = if base is FramePointer {
+      encode_displacement(integers.wrapping_add(displacement, -machine.frame_record_displacement), bytes)
+    } else {
+      None
     }
-    if has_one_user {
-      let element = mut supply.add_general()
-      let start = demands.use_value(values, mut supply, mut code, base)
-      let position = demands.use_value(values, mut supply, mut code, scaled.value)
-      demands.add_scaled(mut supply, mut code, destination: element, base: start, index: position, scaled.stride)
-      return demands.displace(mut supply, mut code, base: machine.Base.Value(element), displacement, bytes)
-    }
-  }
-  let origin = select_origin(values, mut supply, mut code, address: place.base)
-  demands.displace(
-    mut supply,
-    mut code,
-    origin.base,
-    displacement: integers.wrapping_add(place.bytes, origin.displacement),
-    bytes,
-  )
-}
-
-internal type AddressOrigin(base: machine.Base, displacement: Int64)
-
-internal fn select_origin(
-  values: value_definitions.Values,
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  address: ssa.ValueId,
-) -> AddressOrigin
-  requires values.knows(address)
-{
-  if values.definition(address) is StackAddress(offset) {
-    AddressOrigin(base: machine.Base.StackPointer, displacement: integers.from_integer(offset.bytes))
+    machine.Address(base, index: None, bits, frameless_bits)
   } else {
-    AddressOrigin(base: machine.Base.Value(demands.use_value(values, mut supply, mut code, value: address)), displacement: 0)
+    let index = operands.load_integer(mut demand, mut code, displacement.to_unsigned_bits())
+    machine.Address(base, index: Some(index), bits: machine.register_offset, frameless_bits: None)
   }
 }
 
@@ -97,49 +117,98 @@ internal fn store(type: scalar.Scalar, source: Option[registers.VirtualRegister]
   }
 }
 
-internal fn select_element_address(
-  values: value_definitions.Values,
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  destination: registers.VirtualRegister,
-  base: ssa.ValueId,
-  index: ssa.ValueId,
-  stride: UInt64,
-  offset: Int64,
-)
-  requires values.knows(base) && values.knows(index)
+internal type AddressOrigin(base: machine.Base, displacement: Int64)
+
+internal fn use_origin(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], place: adjacent_memory.Place,
+) -> AddressOrigin
+  uses Panic
 {
-  if values.integer_constant(index) is Some(position) {
-    let place = demands.find_displacement(values, base)
-    if values.definition(place.base) is StaticAddress(target, offset: start) {
-      let distance = integers.wrapping_add(integers.wrapping_multiply(position, stride), offset.to_unsigned_bits())
-      demands.select_symbol_address(
-        mut supply,
-        mut code,
-        destination,
-        target,
-        offset: integers.wrapping_add(integers.wrapping_add(start, place.bytes.to_unsigned_bits()), distance),
-      )
-      return
-    }
-    let scaled = integers.wrapping_multiply(position, stride).to_signed_bits()
-    let displacement = integers.wrapping_add(integers.wrapping_add(scaled, offset), place.bytes)
-    let origin = select_origin(values, mut supply, mut code, address: place.base)
-    demands.add_displacement(
-      mut supply,
-      mut code,
-      destination,
-      origin.base,
-      displacement: integers.wrapping_add(displacement, origin.displacement),
-    )
-    return
+  if point.node(place.base).operator is SlotAddress(slot) {
+    let start: Int64 = integers.from_integer(point.slot_offset(slot).bytes)
+    return AddressOrigin(base: machine.Base.StackPointer, displacement: integers.wrapping_add(place.offset, start))
   }
-  let start = demands.use_value(values, mut supply, mut code, value: base)
-  let scaled = demands.find_scaled_index(values, index, stride)
-  let position = demands.use_value(values, mut supply, mut code, value: scaled.value)
-  let element = if offset == 0 { destination } else { mut supply.add_general() }
-  demands.add_scaled(mut supply, mut code, destination: element, base: start, index: position, scaled.stride)
-  if offset != 0 {
-    demands.add_displacement(mut supply, mut code, destination, base: machine.Base.Value(element), displacement: offset)
+  AddressOrigin(base: machine.Base.Value(operands.use_value(point, mut demand, mut code, place.base)), displacement: place.offset)
+}
+
+type ScaledIndex(node: tables.Id[ssa.Node], stride: UInt64)
+
+fn find_scaled_index(point: computations.Point, index: tables.Id[ssa.Node], stride: UInt64) -> ScaledIndex
+  uses Panic
+{
+  let unscaled = ScaledIndex(node: index, stride)
+  let Some((operator, width: Bits64, left, right)) = point.integer_operation(index) else { return unscaled }
+  let Some(constant) = point.constant(right) else { return unscaled }
+  match operator {
+    ShiftLeft => ScaledIndex(node: left, stride: integers.wrapping_shift_left(stride, constant % 64))
+    Multiply if point.folds(index) => ScaledIndex(node: left, stride: integers.wrapping_multiply(stride, constant))
+    _ => unscaled
+  }
+}
+
+fn add_element(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], element: tables.Id[ssa.Node], stride: UInt64,
+  destination: registers.VirtualRegister,
+)
+  uses Panic
+{
+  let parts = point.node(element).operands
+  let start = operands.use_value(point, mut demand, mut code, parts[0])
+  let scaled = find_scaled_index(point, index: parts[1], stride)
+  let index = operands.use_value(point, mut demand, mut code, scaled.node)
+  add_scaled(mut demand, mut code, destination, base: start, index, scaled.stride)
+}
+
+internal fn select_address(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], address: tables.Id[ssa.Node], bytes: UInt64,
+) -> machine.Address
+  uses Panic
+  requires bytes > 0
+{
+  let place = adjacent_memory.place_of(point, address)
+  let (operator, operands: parts) = point.node(place.base)
+  if operator is ElementAddress(stride) {
+    let is_folded = point.folds(place.base)
+    let is_unscaled = find_scaled_index(point, index: parts[1], stride).node == parts[1]
+    if place.offset == 0 && (stride == 1 || stride == bytes) && (is_folded || is_unscaled) {
+      return machine.Address(
+        base: machine.Base.Value(operands.use_value(point, mut demand, mut code, parts[0])),
+        index: Some(operands.use_value(point, mut demand, mut code, parts[1])),
+        bits: machine.register_offset | (if stride == 1 { 0 } else { machine.scaled_index }), frameless_bits: None,
+      )
+    }
+    if is_folded {
+      let element = operands.add_general(mut demand)
+      add_element(point, mut demand, mut code, element: place.base, stride, destination: element)
+      return displace(mut demand, mut code, base: machine.Base.Value(element), displacement: place.offset, bytes)
+    }
+  }
+  let origin = use_origin(point, mut demand, mut code, place)
+  displace(mut demand, mut code, origin.base, origin.displacement, bytes)
+}
+
+internal fn select_address_of(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], node: tables.Id[ssa.Node],
+  destination: registers.VirtualRegister,
+)
+  uses Panic
+{
+  let place = adjacent_memory.place_of(point, node)
+  let is_itself = place.base == point.computations.source(node)
+  match point.node(place.base).operator {
+    SymbolAddress(referent, offset: start) => {
+      let offset = integers.wrapping_add(start, place.offset.to_unsigned_bits())
+      operands.load_symbol_address(mut demand, mut code, destination, target: referent, offset)
+    }
+    ElementAddress(stride) if is_itself => add_element(point, mut demand, mut code, element: place.base, stride, destination)
+    ElementAddress(stride) if point.folds(place.base) => {
+      let element = operands.add_general(mut demand)
+      add_element(point, mut demand, mut code, element: place.base, stride, destination: element)
+      operands.add_displacement(mut demand, mut code, destination, base: machine.Base.Value(element), displacement: place.offset)
+    }
+    _ => {
+      let origin = use_origin(point, mut demand, mut code, place)
+      operands.add_displacement(mut demand, mut code, destination, origin.base, origin.displacement)
+    }
   }
 }

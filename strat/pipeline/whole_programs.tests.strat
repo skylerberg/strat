@@ -1,28 +1,37 @@
-use backend.build
 use backend.callables
-use backend.emission.assembly
-use backend.emission.function_bodies
-use backend.generation
-use backend.generation.compiling
+use backend.data
 use backend.interpreter
-use backend.layout
+use backend.interpreter.faults
+use backend.interpreter.objects
+use backend.interpreter.values as machine
 use backend.object
-use backend.object.definitions
+use backend.optimization
+use backend.optimization.expressions
+use backend.optimization.node_rules
+use backend.optimization.simplification
+use backend.optimization.statics
+use backend.program_optimization
+use backend.program_optimization.malformed
+use backend.program_optimization.scheduling
 use backend.routines
 use backend.routines.block_classes
 use backend.runtime
+use backend.selection
 use backend.sites
 use backend.ssa
+use backend.ssa.addressing
+use backend.ssa.operators
+use backend.stack_slots
 use backend.symbol
-use backend.values
 use compilation
 use core.identity
 use database
 use mir.signature as callable
 use packages.project
+use pipeline.checked_schedules
 use pipeline.codegen_database
 use pipeline.frontend
-use pipeline.runtime_behavior
+use pipeline.stub_library
 use program_closure
 use program_closure.implementations as implementations_module
 use specialization
@@ -31,22 +40,25 @@ use standard.json
 use standard.ordering
 use standard.tasks
 use support.path
+use support.platform
 use support.source
-use support.x86_64_level
+use support.tables
 
-let target: build.Target = build.Target.LinuxX8664(level: x86_64_level.default)
+let system: platform.System = platform.System(os: platform.Os.Linux, architecture: platform.Architecture.X8664)
 
 internal type Position(definition: identity.DefinitionId, node: Option[source.NodeId])
 
-internal type Word = Number(bits: UInt64) | Address
+internal type Word = Number(bits: UInt64) | Address | Undefined
+
+internal type FailureKind = Panicked | FailedAssertion | ReachedTodo
 
 internal type Ending =
   | Returned(words: List[Word])
-  | Failed(kind: interpreter.ReportKind, message: String, position: Position)
+  | Failed(kind: FailureKind, message: String, trace: List[Position])
   | CalledForeign(function: symbol.Symbol, arguments: List[Word])
   | StillRunning
 
-internal type Behavior(ending: Ending, echoed: List[String], live_block_sizes: List[UInt64])
+internal type Behavior(ending: Ending, echoed: List[String], printed: String, live_block_sizes: List[UInt64])
 
 internal fn name_function(name: String) -> identity.DefinitionId {
   let module = path.ModulePath(package: path.Package(parts: ["app"]), modules: [])
@@ -54,7 +66,7 @@ internal fn name_function(name: String) -> identity.DefinitionId {
 }
 
 internal fn make_standard_package() -> project.Package {
-  let package = runtime_behavior.make_runtime_standard_package()
+  let package = stub_library.make_runtime_standard_package()
   let tasks = """
 
     public capability Tasks {
@@ -128,8 +140,8 @@ internal fn make_standard_package() -> project.Package {
     (copy file) with (own bytes)
   })
   var extended = own files
-  mut extended.push(codegen_database.make_standard_file(["tasks"], name: "tasks", text: scheduler))
-  mut extended.push(codegen_database.make_standard_file(["map"], name: "map", text: map))
+  mut extended.push(stub_library.make_standard_file(["tasks"], name: "tasks", text: scheduler))
+  mut extended.push(stub_library.make_standard_file(["map"], name: "map", text: map))
   (copy package) with (files: own extended)
 }
 
@@ -172,325 +184,583 @@ internal fn Reached.symbol(self) -> symbol.Symbol {
 }
 
 fn Reached.lower(
-  self, implementations: own callable.Implementations, start: Option[program_closure.Start],
-) -> program_closure.LoweredProgram[function_bodies.Function]
+  self, inputs: compilation.RunInputs, implementations: own callable.Implementations, start: Option[program_closure.Start],
+) -> program_closure.LoweredProgram[ssa.Function]
   uses Panic, RunForever
 {
-  let evaluate = fn(constant: identity.DefinitionId) {
-    match self.inputs.evaluations.find_constant(constant) {
-      Some(Evaluated(value, ..)) => Some(program_closure.ConstantOutcome.Value(value, echoes: []))
-      _ => None
-    }
-  }
   let lowered = provide Tasks from tasks.SeededTasks.new(self.seed) {
-    program_closure.lower(
-      self.inputs.definitions, [specialization.root(self.entry)], self.inputs.recorded_ownership, start, evaluate,
-      own implementations, self.worker_count, generate: fn(function, _) { own function },
-    )
+    program_closure.lower(inputs, start, own implementations, self.worker_count, generate: fn(lowered) { own lowered.function })
   }
   match lowered.failures.first() {
     None => own lowered
     Some(Unevaluated(reason, ..)) => Panic.crash("a constant has no value: ${reason}")
-    Some(Unrecorded(definition)) => Panic.crash("${self.inputs.definitions.show(definition)} has no ownership facts")
-    Some(Refused(function, error)) => Panic.crash("the body of ${function} is invalid: ${error.print()}")
+    Some(Unrecorded(definition)) => Panic.crash("${inputs.definitions.show(definition)} has no ownership facts")
+    Some(Refused(function, error)) => Panic.crash("the body of ${function} is refused: ${json.encode(error).unwrap_or("")}")
   }
 }
 
-internal fn Reached.lower_development(self) -> program_closure.LoweredProgram[function_bodies.Function]
+fn Reached.lower_entry(self, implementations: own callable.Implementations) -> program_closure.LoweredProgram[ssa.Function]
   uses Panic, RunForever
 {
-  self.lower(callable.Implementations.empty(), start: None)
+  self.lower((copy self.inputs) with (roots: [specialization.root(self.entry)]), own implementations, start: None)
 }
 
-internal fn Reached.lower_release(self) -> program_closure.LoweredProgram[function_bodies.Function]
+internal fn Reached.lower_development(self) -> program_closure.LoweredProgram[ssa.Function]
   uses Panic, RunForever
 {
-  let implementations = implementations_module.find_implementations(self.inputs.definitions, self.inputs.reached, self.entry)
-  self.lower(own implementations, start: None)
+  self.lower_entry(callable.Implementations.empty())
 }
 
-internal fn Reached.lower_as_main(self) -> program_closure.LoweredProgram[function_bodies.Function]
+internal fn Reached.lower_release(self) -> program_closure.LoweredProgram[ssa.Function]
+  uses Panic, RunForever
+{
+  self.lower_entry(implementations_module.find_implementations(self.inputs.definitions, self.inputs.reached, self.entry))
+}
+
+internal fn Reached.lower_as_main(self) -> program_closure.LoweredProgram[ssa.Function]
   uses Panic, RunForever
 {
   let implementations = implementations_module.find_implementations(self.inputs.definitions, self.inputs.reached, self.entry)
   self.lower(
-    own implementations,
-    start: Some(program_closure.Start(entries: entries.Entries.Program(self.entry), system: target.system())),
+    self.inputs, own implementations, start: Some(program_closure.Start(entries: entries.Entries.Program(self.entry), system)),
   )
 }
+
+fn is_simulated(routine: routines.Routine) -> Bool {
+  routine is Panic | FailAssertion | ReachTodo | Fail(_) | Echo | AllocateBuffer | AllocateBlock | ResizeBuffer | FreeBuffer | FreeBlock
+}
+
+fn find_routine(name: symbol.Symbol) -> Option[routines.Routine]
+  uses Panic
+{
+  routines.list_routines().find(fn(routine) { routines.routine_symbol(routine) == name })
+}
+
+fn lower_routine(routine: routines.Routine) -> ssa.Function
+  uses Panic, RunForever
+{
+  match runtime.lower_routine(routine, system, counts_blocks: false) {
+    Ok(function) => own function
+    Err(error) => Panic.crash("${routines.routine_name(routine)} is refused: ${json.encode(error).unwrap_or("")}")
+  }
+}
+
+fn list_called(function: ssa.Function) -> List[symbol.Symbol] {
+  function.blocks().entries().flat_map(fn(block) {
+    var callees = function.list_called(block)
+    if block.exit.kind is TailCall(callee, ..) { mut callees.push(callee) }
+    callees.filter_map(fn(callee) { if callee is Named(function: Defined(symbol: called, ..)) { Some(called) } else { None } })
+  })
+}
+
+fn list_referents(function: ssa.Function) -> List[symbol.Referent] {
+  function.nodes().entries().filter_map(fn(node) { if node.operator is SymbolAddress(referent, ..) { Some(copy referent) } else { None } })
+}
+
+internal type LinkedProgram(
+  functions: Map[symbol.Symbol, ssa.Function], fragments: List[object.Fragment], origins: Map[symbol.Symbol, program_closure.Origin],
+  entry: symbol.Symbol,
+)
+
+fn list_static_data(lowered: program_closure.LoweredProgram[ssa.Function]) -> List[object.Fragment]
+  uses Panic
+{
+  var fragments: List[object.Fragment] = []
+  for fragment in lowered.fragments.values() { mut fragments.push(copy fragment) }
+  for static_object in routines.list_static_objects() { mut fragments.push(runtime.render_static_object(static_object, system)) }
+  for text in runtime.list_runtime_texts() { mut fragments.push(data.render_text(text)) }
+  own fragments
+}
+
+internal fn link_program(lowered: program_closure.LoweredProgram[ssa.Function], entry: symbol.Symbol) -> LinkedProgram
+  uses Panic, RunForever
+{
+  let fragments = list_static_data(lowered)
+  var functions = copy lowered.functions
+  var pending: List[symbol.Symbol] = []
+  for _, function in lowered.functions { mut pending.append(list_called(function)) }
+  while !pending.is_empty() {
+    let called = mut pending.pop()
+    if functions.contains(called) { continue }
+    let Some(routine) = find_routine(called) else { continue }
+    if is_simulated(routine) { continue }
+    let function = lower_routine(routine)
+    mut pending.append(list_called(function))
+    mut functions.insert(called, own function)
+  }
+  LinkedProgram(own functions, own fragments, origins: copy lowered.origins, entry)
+}
+
+fn name_symbol(name: symbol.Symbol, origins: Map[symbol.Symbol, program_closure.Origin]) -> String
+  uses Panic
+{
+  if origins.get(name) is Some(origin) { return copy origin.name }
+  if find_routine(name) is Some(routine) { "runtime.${routines.routine_name(routine)}" } else { "an unknown function" }
+}
+
+fn place_code(memory: mut objects.Memory, referent: symbol.Referent)
+  uses Panic
+{
+  if memory.find_symbol(referent) is None { let _ = mut memory.define_code(referent) }
+}
+
+fn LinkedProgram.load(self) -> objects.Memory
+  uses Panic
+{
+  var memory = objects.Memory.empty()
+  for fragment in self.fragments {
+    let is_writable = fragment.section is WritableData | ZeroedData(_)
+    let start = mut memory.define_zeroed(symbol.Referent.Defined(fragment.symbol), count: fragment.length(), is_writable)
+    mut memory.initialize(start, fragment.bytes)
+  }
+  for name, function in self.functions {
+    place_code(mut memory, symbol.Referent.Defined(name))
+    for referent in list_referents(function) {
+      if referent is Imported(_) { place_code(mut memory, referent) }
+    }
+  }
+  for fragment in self.fragments {
+    for (offset, field, access, target, addend) in fragment.references {
+      if !(field is Absolute64) || !(access is Direct) { Panic.crash("static data refers to an object by a distance") }
+      place_code(mut memory, target)
+      let referred = memory.find_symbol(target).expect("the program defines no such object").address
+      let start = memory.find_symbol(symbol.Referent.Defined(fragment.symbol)).expect("the fragment is loaded")
+      let holder = start with (address: start.address + offset)
+      mut memory.initialize(holder, (referred + addend.to_unsigned_bits()).to_little_endian_bytes().to_list())
+    }
+  }
+  own memory
+}
+
+fn list_references(fragments: List[object.Fragment]) -> Map[symbol.Symbol, List[symbol.Symbol]] {
+  var references: Map[symbol.Symbol, List[symbol.Symbol]] = [:]
+  for fragment in fragments {
+    mut references.insert(fragment.symbol, fragment.references.filter_map(fn(reference) {
+      if reference.target is Defined(target) { Some(target) } else { None }
+    }))
+  }
+  own references
+}
+
+fn LinkedProgram.define(self, function: symbol.Symbol) -> program_optimization.Definition
+  uses Panic
+{
+  let source = program_optimization.Source(symbol: function, name: name_symbol(function, self.origins))
+  program_optimization.Definition(own source, function: copy self.functions[function])
+}
+
+internal fn LinkedProgram.whole(self) -> program_optimization.Program
+  uses Panic
+{
+  var functions: Map[symbol.Symbol, program_optimization.Definition] = Map.with_capacity(self.functions.length())
+  for name in self.functions.keys() { mut functions.insert(name, self.define(name)) }
+  program_optimization.Program(own functions, references_of_data: list_references(self.fragments), roots: [self.entry])
+}
+
+fn describe_malformed(defect: malformed.MalformedFunction) -> String {
+  "the optimizer breaks ${defect.source.name}: ${json.encode(defect.failure).unwrap_or("")}"
+}
+
+fn require_scheduled(outcome: own Result[selection.ScheduledFunction, scheduling.Refusal]) -> ssa.Function
+  uses Panic
+{
+  match own outcome {
+    Ok(scheduled) => {
+      checked_schedules.require_ordered(scheduled)
+      let with_scaled_accesses = selection.ScheduledFunction.of(scheduled.symbol(), copy scheduled.function(), addressing.Addressing.ScaleOfAccess)
+        .expect("the function is scheduled for both forms of addressing")
+      checked_schedules.require_ordered(with_scaled_accesses)
+      copy scheduled.function()
+    }
+    Err(Malformed(defect)) => Panic.crash(describe_malformed(defect))
+    Err(OversizedFrame(source, bytes)) => Panic.crash("the frame of ${source.name} has ${bytes} bytes")
+  }
+}
+
+internal fn LinkedProgram.optimize_development(self) -> LinkedProgram
+  uses Panic
+{
+  let known = statics.Statics.index(self.fragments)
+  for name, function in self.functions { require_nothing_left_to_simplify(name_symbol(name, self.origins), name, function, known) }
+  var functions: Map[symbol.Symbol, ssa.Function] = [:]
+  for name in self.functions.keys() { mut functions.insert(name, require_scheduled(scheduling.schedule_alone(name, self.define(name), addressing.Addressing.AnyScale))) }
+  (copy self) with (own functions)
+}
+
+fn is_simplified(function: ssa.Function, known: statics.Statics) -> Bool
+  uses Panic
+{
+  let simplified = simplification.simplify(copy function, known).expect("the function stays well formed").into_function()
+  simplified.nodes() == function.nodes() && simplified.blocks() == function.blocks()
+}
+
+fn require_nothing_left_to_simplify(name: String, symbol: symbol.Symbol, function: ssa.Function, known: statics.Statics)
+  uses Panic
+{
+  var current = copy function
+  var was_simplified = false
+  for list in [optimization.release.canonical, optimization.release.finishing] {
+    for pass in list.passes {
+      let alone = optimization.PassList(passes: [copy pass], begins_simplified: false)
+      current = match optimization.optimize(own current, alone, symbol, may_recur: true, known) {
+        Ok(optimized) => own optimized
+        Err(_) => Panic.crash("a pass gives back a malformed function")
+      }
+      if was_simplified && pass.leaves_nothing_to_simplify() {
+        if !is_simplified(current, known) {
+          Panic.crash("${if pass is SinkLoads { "SinkLoads" } else { "JoinTests" }} leaves something to simplify in ${name}")
+        }
+      } else {
+        was_simplified = pass is Simplify && is_simplified(current, known)
+      }
+    }
+  }
+}
+
+fn require_settled(name: String, function: ssa.Function)
+  uses Panic
+{
+  var known = expressions.Expressions.over((copy function).edit())
+  for node in function.nodes().entries() {
+    if node.operator is Parameter(_) || operators.stands_in_block(function.nodes(), node) { continue }
+    let written = mut known.compute(copy node)
+    if known.find(written) is Some(settled) && node_rules.simplify(known, settled) is Some(formula) {
+      let _ = echo settled
+      let _ = echo formula
+      Panic.crash("the rewriting of a node of ${name} does not end")
+    }
+  }
+}
+
+internal fn LinkedProgram.optimize_release(self) -> LinkedProgram
+  uses Panic, RunForever
+{
+  let known = statics.Statics.index(self.fragments)
+  let outcome = provide Tasks from tasks.SeededTasks.new(1) {
+    program_optimization.optimize_program(self.whole(), optimization.cleaning, optimization.release.canonical, known, worker_count: 1)
+  }
+  let optimized = match own outcome {
+    Ok(definitions) => own definitions
+    Err(defects) => Panic.crash(describe_malformed(defects[0]))
+  }
+  var functions: Map[symbol.Symbol, ssa.Function] = Map.with_capacity(optimized.length())
+  for (name, definition) in own optimized {
+    let scheduled = scheduling.schedule_function(name, own definition, optimization.release.finishing, known, addressing.Addressing.AnyScale)
+    let finished = require_scheduled(own scheduled)
+    require_settled(name_symbol(name, self.origins), finished)
+    mut functions.insert(name, own finished)
+  }
+  (copy self) with (own functions)
+}
+
+fn place_slots_in_one_frame(function: ssa.Function) -> ssa.Function
+  uses Panic
+{
+  let placement = stack_slots.place_slots(function).expect("the frame fits")
+  if placement.bytes == 0 { return copy function }
+  var draft = (copy function).edit()
+  let frame = mut draft.add_slot(ssa.Slot(bytes: placement.bytes, alignment: 16))
+  let start = mut draft.compute(ssa.Operator.SlotAddress(frame), [])
+  var removed: Set[tables.Id[ssa.Node]] = []
+  for index in 0..function.nodes().length() {
+    let node = function.nodes().key(index)
+    match function.nodes().at(node).operator {
+      SlotAddress(slot) => {
+        let distance = placement.offsets[slot.index].to_signed_bits()
+        let address = if distance == 0 { start } else { mut draft.compute(ssa.Operator.FieldAddress(distance), [start]) }
+        mut draft.replace(node, address)
+      }
+      Begin(_) | End(_) => { mut removed.insert(node) }
+      Copy if placement.copies_in_place(function, node) => { mut removed.insert(node) }
+      _ => {}
+    }
+  }
+  mut draft.remove_effects(removed)
+  let begin = mut draft.compute(ssa.Operator.Begin(frame), [])
+  let entry: tables.Id[ssa.Block] = tables.Id(0)
+  if !draft.blocks().has(entry) { Panic.crash("the function has no block") }
+  mut draft.begin_block_with(entry, [begin])
+  (own draft).finish().expect("a function whose slots lie in one frame is well formed").into_function()
+}
+
+fn LinkedProgram.place_slots(self) -> LinkedProgram
+  uses Panic
+{
+  var functions: Map[symbol.Symbol, ssa.Function] = Map.with_capacity(self.functions.length())
+  for name, function in self.functions { mut functions.insert(name, place_slots_in_one_frame(function)) }
+  (copy self) with (own functions)
+}
+
+internal type NamedFunction(name: String, symbol: symbol.Symbol, function: ssa.Function)
+
+internal fn list_functions(
+  functions: Map[symbol.Symbol, ssa.Function], origins: Map[symbol.Symbol, program_closure.Origin],
+) -> List[NamedFunction]
+  uses Panic
+{
+  var named: List[NamedFunction] = []
+  for name, function in functions { mut named.push(NamedFunction(name: name_symbol(name, origins), symbol: name, function: copy function)) }
+  own named
+}
+
+internal fn find_functions(lowered: program_closure.LoweredProgram[ssa.Function], name: String) -> List[ssa.Function]
+  uses Panic
+{
+  let functions: List[ssa.Function] = list_functions(lowered.functions, lowered.origins).filter_map(fn(named) {
+    if named.name == name { Some(copy named.function) } else { None }
+  })
+  if functions.is_empty() { Panic.crash("no function has the name ${name}") }
+  own functions
+}
+
+internal fn calls_address(function: ssa.Function) -> Bool {
+  function.nodes().entries().any(fn(node) { node.operator is Call(callee: Pointed(_), ..) })
+}
+
+internal fn calls(function: ssa.Function, called: symbol.Symbol) -> Bool { list_called(function).contains(called) }
 
 internal fn can_crash(source: String) -> Bool
   uses Panic, RunForever
 {
   let crash = routines.routine_symbol(routines.Routine.Panic)
   let lowered = reach("${source}\nfn main() {}\n", name: "subject").lower_development()
-  for _, function in lowered.functions { if function.body.list_called().contains(crash) { return true } }
+  for _, function in lowered.functions { if calls(function, crash) { return true } }
   false
 }
 
-let host_routines: List[routines.Routine] = [
-  routines.Routine.ResizeBuffer, routines.Routine.Echo,
-]
-
-fn forward_to_host(routine: routines.Routine) -> function_bodies.Function
-  uses Panic
-{
-  let name = routines.routine_name(routine)
-  let imported_name = symbol.LinkName.create(name).expect("the name has no null byte")
-  let layouts = layout.Layouts.create()
-  let (symbol: called, signature) = routines.define_routine(routine)
-  let callable = callables.Callable.of_scalars(own signature)
-  let imported = values.CallTarget.Imported(symbol.Import(library: None, name: own imported_name, version: None))
-  let (writer: opened, parameters, returned, result_address) = values.open_function(called, callable)
-  var writer = own opened
-  let passed = parameters.map(fn(value) { values.Component(value: copy value, is_moved: false) })
-  let origin = ssa.Origin(sites: called, index: 0)
-  let produced = values.call(layouts, mut writer, own imported, callable, own passed, origin)
-  if returned is Some(contents) { values.return_value(layouts, mut writer, contents, result_address, produced) }
-  function_bodies.Function(own name, body: (own writer).finish().expect("the routine is finished"))
-}
-
-fn lower_routine(routine: routines.Routine) -> function_bodies.Function
-  uses Panic
-{
-  if host_routines.contains(routine) { return forward_to_host(routine) }
-  let name = "runtime.${routines.routine_name(routine)}"
-  match runtime.lower_routine(routine, target.system(), counts_blocks: false) {
-    Ok(body) => function_bodies.Function(own name, own body)
-    Err(_) => Panic.crash("the body of ${name} is incomplete")
-  }
-}
-
-internal type LinkedProgram(
-  functions: Map[symbol.Symbol, function_bodies.Function], linked: definitions.Definitions, entry: symbol.Symbol,
-)
-
-internal fn link_program(lowered: program_closure.LoweredProgram[function_bodies.Function], entry: symbol.Symbol) -> LinkedProgram
+internal fn list_release_calls(source: String, name: String) -> List[String]
   uses Panic, RunForever
 {
-  var functions = copy lowered.functions
-  for routine in routines.list_routines() {
-    if routine is Panic | FailAssertion | ReachTodo | Fail(_) || routines.is_for_tests(routine) { continue }
-    let function = routines.routine_symbol(routine)
-    if !routines.allocator_entries.contains(function) { mut functions.insert(function, lower_routine(routine)) }
-  }
-  var linked = definitions.Definitions.empty()
-  let objects = target.render_runtime().filter(fn(fragment) { !(fragment.section is Code) })
-  mut linked.define_all(own objects).ok().expect("each object of the runtime has one symbol")
-  for fragment in lowered.fragments.values() {
-    mut linked.define(copy fragment).ok().expect("each static object of the program has one symbol")
-  }
-  var live = LinkedProgram(own functions, own linked, entry).whole()
-  let _ = generation.retain_live(mut live)
-  LinkedProgram(functions: copy live.functions, linked: copy live.linked, entry)
+  let reached = reach("${source}\nfn main() {}\n", name)
+  let whole = link_program(reached.lower_release(), reached.symbol()).optimize_release()
+  list_called(whole.functions[reached.symbol()]).map(fn(called) { name_symbol(called, whole.origins) })
 }
 
-internal fn LinkedProgram.whole(self) -> generation.Program
-  views self
-{
-  generation.Program(functions: copy self.functions, linked: self.linked, roots: [self.entry])
-}
-
-fn LinkedProgram.write(self) -> Map[symbol.Symbol, ssa.Draft] {
-  var drafts: Map[symbol.Symbol, ssa.Draft] = [:]
-  for function, (body, ..) in self.functions { mut drafts.insert(function, assembly.build_memory_ssa(copy body)) }
-  own drafts
-}
-
-internal fn LinkedProgram.optimize_development(self) -> Map[symbol.Symbol, ssa.Draft]
+internal fn count_release_calls_of_addresses(source: String, name: String) -> UInt64
   uses Panic, RunForever
 {
-  var drafts: Map[symbol.Symbol, ssa.Draft] = [:]
-  for function, written in self.functions {
-    mut drafts.insert(function, copy compiling.optimize_alone(copy written).draft())
+  let reached = reach("${source}\nfn main() {}\n", name)
+  let whole = link_program(reached.lower_release(), reached.symbol()).optimize_release()
+  var count: UInt64 = 0
+  for _, function in whole.functions {
+    count += function.nodes().entries().count_where(fn(node) { node.operator is Call(callee: Pointed(_), ..) })
   }
-  own drafts
+  count
 }
 
-internal fn LinkedProgram.optimize_release(self) -> generation.OptimizedProgram
-  uses Panic, RunForever
-{
-  provide Tasks from tasks.SeededTasks.new(1) { generation.optimize_program(self.whole(), worker_count: 1) }
-}
+type Stop =
+  | Failure(kind: FailureKind, message: String)
+  | Foreign(function: symbol.Symbol, arguments: List[Word])
 
-internal fn list_drafts(optimized: generation.OptimizedProgram) -> Map[symbol.Symbol, ssa.Draft]
+type System(echoed: List[String], printed: String, stop: Option[Stop])
+
+fn read_text(memory: objects.Memory, start: objects.Pointer, length: UInt64) -> Result[String, faults.Fault]
   uses Panic
 {
-  var drafts: Map[symbol.Symbol, ssa.Draft] = [:]
-  for function, finished in optimized.finish_each() { mut drafts.insert(function, copy finished.draft()) }
-  own drafts
+  Ok(String.from_utf8(memory.read(start, count: length)?).expect("the text is not UTF-8"))
 }
 
-fn select_instructions(optimized: generation.OptimizedProgram)
-  uses Panic, RunForever
-{
-  for machine in [target, build.Target.LinuxArm64] {
-    let _ = provide Tasks from tasks.SeededTasks.new(1) {
-      generation.generate_program(machine, copy optimized, worker_count: 1)
-    }.expect("the frames fit")
-  }
-}
-
-fn read_text(memory: interpreter.Memory, start: UInt64, length: UInt64) -> String
+fn read_word(arguments: List[machine.Value], position: UInt64) -> objects.Pointer
   uses Panic
 {
-  String.from_utf8(memory.read_bytes(start, count: length).expect("the text is unwritten")).expect("the text is not UTF-8")
+  if arguments[position] is Word(pointer) { pointer } else { Panic.crash("the host reads argument ${position}, which is no defined word") }
 }
 
-fn call_host(imported: symbol.Import, arguments: List[UInt64], memory: mut interpreter.Memory) -> List[UInt64]
+fn System.stop(mut self, reason: own Stop) -> Result[interpreter.Answer, faults.Fault] {
+  self.stop = Some(own reason)
+  Ok(interpreter.Answer.Stopped)
+}
+
+fn System.fail(
+  mut self, kind: FailureKind, passed: List[machine.Value], memory: objects.Memory,
+) -> Result[interpreter.Answer, faults.Fault]
   uses Panic
 {
-  match imported.name.text {
-    "resize_buffer" => {
-      let (old_bytes, bytes) = (arguments[1] * arguments[3], arguments[2] * arguments[3])
-      let resized = mut memory.allocate(bytes)
-      for offset in 0..ordering.min(old_bytes, bytes) {
-        if memory.read_bytes(arguments[0] + offset, count: 1) is Some(byte) {
-          mut memory.write_bytes(resized + offset, byte)
-        }
-      }
-      if arguments[1] > 0 { release_block(mut memory, arguments[0], old_bytes) }
-      [resized]
-    }
-    "memcmp" => {
-      let left = memory.read_bytes(arguments[0], count: arguments[2]).expect("the first block is unwritten")
-      let right = memory.read_bytes(arguments[1], count: arguments[2]).expect("the second block is unwritten")
-      match ordering.compare(left, right) {
-        Less => [0xFFFF_FFFF]
-        Equal => [0]
-        Greater => [1]
-      }
-    }
-    "pthread_mutex_init" | "pthread_mutex_lock" | "pthread_mutex_unlock" | "pthread_mutex_destroy" => [0]
-    _ => Panic.crash("the program calls ${imported.name.text}")
-  }
+  mut self.stop(Stop.Failure(kind, message: read_text(memory, read_word(passed, 0), length: read_word(passed, 1).address)?))
 }
 
-fn release_block(memory: mut interpreter.Memory, block: UInt64, bytes: UInt64)
-  uses Panic
-{
-  if mut memory.free_buffer(block, bytes) is Err(_) { Panic.crash("the program frees no live block of ${bytes} bytes") }
+fn give(words: List[objects.Pointer]) -> Result[interpreter.Answer, faults.Fault] {
+  Ok(interpreter.Answer.Returned(words.map(fn(pointer) { machine.Value.Word(pointer) })))
 }
 
-fn measure_block(bytes: UInt64) -> UInt64 {
+fn find_class_bytes(bytes: UInt64) -> UInt64 {
   match block_classes.find_block_class(bytes) {
-    Some(class) => block_classes.block_sizes[class].bytes
+    Some(class) => class.bytes()
     None => bytes
   }
 }
 
-fn locate_origin(origins: Map[symbol.Symbol, program_closure.Origin], origin: ssa.Origin) -> Option[Position] {
-  for function, described in origins {
-    if sites.sites_symbol(function) == origin.sites {
-      return Some(match described {
-        Written(definition, nodes) => Position(definition, node: copy nodes.get(origin.index))
-        Wrapper(..) | Structural(..) | Runtime(..) => Position(definition: described.definition(), node: None)
+fn free_block(start: objects.Pointer, class_bytes: UInt64, memory: mut objects.Memory) -> Result[interpreter.Answer, faults.Fault]
+  uses Panic
+{
+  let count = match memory.find_place(start) {
+    Some((object, ..)) if find_class_bytes(memory.object(object).length()) == class_bytes => memory.object(object).length()
+    _ => class_bytes
+  }
+  mut memory.free(start, count)?
+  give([])
+}
+
+fn resize_buffer(passed: List[machine.Value], memory: mut objects.Memory) -> Result[interpreter.Answer, faults.Fault]
+  uses Panic
+{
+  let (old_bytes, bytes) = (read_word(passed, 1).address * read_word(passed, 3).address, read_word(passed, 2).address * read_word(passed, 3).address)
+  let resized = mut memory.allocate(bytes)?
+  if read_word(passed, 1).address > 0 {
+    mut memory.move_bytes(target: resized, source: read_word(passed, 0), count: ordering.min(old_bytes, bytes))?
+    let _ = free_block(read_word(passed, 0), class_bytes: find_class_bytes(old_bytes), mut memory)?
+  }
+  give([resized])
+}
+
+fn System.answer_routine(
+  mut self, routine: routines.Routine, passed: List[machine.Value], memory: mut objects.Memory,
+) -> Result[interpreter.Answer, faults.Fault]
+  uses Panic
+{
+  match routine {
+    Panic => mut self.fail(FailureKind.Panicked, passed, memory)
+    FailAssertion => mut self.fail(FailureKind.FailedAssertion, passed, memory)
+    ReachTodo => mut self.fail(FailureKind.ReachedTodo, passed, memory)
+    Fail(failure) => mut self.stop(Stop.Failure(kind: FailureKind.Panicked, message: failure.message()))
+    Echo => {
+      mut self.echoed.push(read_text(memory, read_word(passed, 0), length: read_word(passed, 1).address)?)
+      give([])
+    }
+    AllocateBuffer => give([mut memory.allocate(read_word(passed, 0).address)?])
+    AllocateBlock => give([mut memory.allocate(block_classes.block_sizes[read_word(passed, 0).address].bytes)?])
+    FreeBuffer => free_block(read_word(passed, 0), class_bytes: find_class_bytes(read_word(passed, 1).address), mut memory)
+    FreeBlock => free_block(read_word(passed, 0), class_bytes: block_classes.block_sizes[read_word(passed, 1).address].bytes, mut memory)
+    ResizeBuffer => resize_buffer(passed, mut memory)
+    _ => Panic.crash("${routines.routine_name(routine)} is not simulated")
+  }
+}
+
+fn compare_bytes(passed: List[machine.Value], memory: objects.Memory) -> Result[interpreter.Answer, faults.Fault]
+  uses Panic
+{
+  let left = memory.read(read_word(passed, 0), count: read_word(passed, 2).address)?
+  let right = memory.read(read_word(passed, 1), count: read_word(passed, 2).address)?
+  give([objects.at_address(match ordering.compare(left, right) {
+    Less => 0xFFFF_FFFF
+    Equal => 0
+    Greater => 1
+  })])
+}
+
+fn System.answer_import(
+  mut self, name: String, passed: List[machine.Value], memory: mut objects.Memory,
+) -> Result[interpreter.Answer, faults.Fault]
+  uses Panic
+{
+  match name {
+    "write" => {
+      mut self.printed.push(read_text(memory, read_word(passed, 1), length: read_word(passed, 2).address)?)
+      give([read_word(passed, 2)])
+    }
+    "memcmp" => compare_bytes(passed, memory)
+    "memcpy" | "memmove" => {
+      mut memory.move_bytes(target: read_word(passed, 0), source: read_word(passed, 1), count: read_word(passed, 2).address)?
+      give([read_word(passed, 0)])
+    }
+    "pthread_mutex_init" | "pthread_mutex_lock" | "pthread_mutex_unlock" | "pthread_mutex_destroy" => give([objects.at_address(0)])
+    _ => Panic.crash("the program calls ${name}")
+  }
+}
+
+fn describe_word(memory: objects.Memory, value: machine.Value) -> Word
+  uses Panic
+{
+  match value {
+    Word(pointer) => if memory.find_place(pointer) is Some(_) { Word.Address } else { Word.Number(pointer.address) }
+    Undefined(..) => Word.Undefined
+    Vector(_) => Panic.crash("a word is a vector")
+  }
+}
+
+fn System.answer(
+  mut self, callee: symbol.Referent, arguments: List[machine.Value], memory: mut objects.Memory,
+) -> Result[interpreter.Answer, faults.Fault]
+  uses Panic
+{
+  match callee {
+    Imported(imported) => mut self.answer_import(imported.name.text, arguments, mut memory)
+    Defined(name) => match find_routine(name) {
+      Some(routine) => mut self.answer_routine(routine, arguments, mut memory)
+      None => mut self.stop(Stop.Foreign(function: name, arguments: arguments.map(fn(argument) { describe_word(memory, argument) })))
+    }
+  }
+}
+
+fn locate_origin(origins: Map[symbol.Symbol, program_closure.Origin], table: symbol.Symbol, index: UInt64) -> Option[Position] {
+  for function, (provenance, ..) in origins {
+    if sites.sites_symbol(function) == table {
+      return Some(match provenance {
+        Written(definition, nodes) => Position(definition, node: copy nodes.get(index))
+        Wrapper(..) | Structural(..) | Runtime(..) => Position(definition: provenance.definition(), node: None)
       })
     }
   }
   None
 }
 
-fn find_faulting_function(fault: interpreter.Fault) -> Option[symbol.Symbol] {
-  match fault {
-    UndeclaredEffect(symbol: function, ..) | UndeclaredAlias(symbol: function, ..) | UndeclaredCreation(symbol: function, ..) =>
-      Some(function)
-    UnknownFunction(symbol: function, ..) | FrameTooLarge(symbol: function) | UndeclaredReference(symbol: function) =>
-      Some(function)
-    _ => None
-  }
-}
-
-let greatest_edge_count: UInt64 = 4_000
-
-fn LinkedProgram.require_declared_signatures(self, stage: String, functions: Map[symbol.Symbol, ssa.Draft])
+fn LinkedProgram.trace(self, stack: List[interpreter.Position]) -> List[Position]
   uses Panic
 {
-  for caller, draft in functions {
-    for block in draft.blocks {
-      for step in block.steps {
-        if step is Call(callee, ..)
-          && draft.header.find_defined(callee) is Some(called)
-          && called != routines.resize_buffer
-          && functions.get(called) is Some(definition)
-          && draft.header.signature(callee) != definition.signature()
-        {
-          Panic.crash("${stage} calls ${self.functions[called].name} in ${self.functions[caller].name} by another signature")
-        }
-      }
-    }
-  }
+  let innermost_first: List[interpreter.Position] = stack.reversed().map(fn(position) { copy position })
+  innermost_first.flat_map(fn((symbol: name, block, position)) {
+    let function = self.functions[name]
+    let call = function.nodes().entries()[function.blocks().entries()[block.index].effects[position].index]
+    let site = if call.operator is Call(site: Some(known), ..) { known } else { return [] }
+    if site.index >= function.sites().length() { Panic.crash("a call names an unknown site") }
+    function.sites().trace(site).filter_map(fn((sites: table, index)) { locate_origin(self.origins, table, index) })
+  })
 }
 
-type Execution(memory: interpreter.Memory, echoed: List[String], outcome: Result[List[UInt64], interpreter.Fault])
+let step_limit: UInt64 = 1_000_000
 
-fn LinkedProgram.execute(
-  self, functions: Map[symbol.Symbol, ssa.Draft], arguments: List[UInt64],
-) -> Execution
+fn LinkedProgram.observe(self, stage: String, arguments: List[UInt64]) -> Behavior
   uses Panic, RunForever
 {
-  var memory = interpreter.Memory.empty()
-  mut memory.limit_edges(greatest_edge_count)
-  mut memory.load_fragments(self.linked.list_fragments())
-  var echoed: List[String] = []
-  let call_foreign = fn(imported: symbol.Import, passed: List[UInt64], reached: mut interpreter.Memory) modifies echoed {
-    if imported.name.text == "echo" {
-      mut echoed.push(read_text(reached, start: passed[0], length: passed[1]))
-      []
-    } else {
-      call_host(imported, passed, mut reached)
-    }
-  }
-  let outcome = interpreter.run(functions, call_foreign, mut memory, self.entry, arguments)
-  Execution(own memory, own echoed, own outcome)
-}
-
-fn describe_word(memory: interpreter.Memory, word: UInt64) -> Word {
-  if memory.points_to_object(word) { Word.Address } else { Word.Number(word) }
-}
-
-fn LinkedProgram.observe(
-  self,
-  stage: String,
-  functions: Map[symbol.Symbol, ssa.Draft],
-  origins: Map[symbol.Symbol, program_closure.Origin],
-  arguments: List[UInt64],
-) -> Behavior
-  uses Panic, RunForever
-{
-  self.require_declared_signatures(stage, functions)
-  let (memory, echoed, outcome) = self.execute(functions, arguments)
-  let ending = match outcome {
-    Ok(returned) => {
+  var program = interpreter.Program.empty()
+  for name, function in self.functions { mut program.add(name, copy function) }
+  var system = System(echoed: [], printed: "", stop: None)
+  let run = interpreter.run(
+    program, fn(callee, passed, memory) modifies system { mut system.answer(callee, passed, mut memory) }, self.load(), self.entry,
+    arguments.map(machine.word), step_limit,
+  )
+  let ending = match run.ending {
+    Returned(results) => {
       var words: List[Word] = []
-      for bits, type in returned.zip(functions[self.entry].signature().results()) {
-        mut words.push(if type is Pointer { Word.Address } else { Word.Number(bits) })
+      for result, type in results.zip(self.functions[self.entry].signature().results()) {
+        mut words.push(match result {
+          Word(pointer) => if type is Pointer { Word.Address } else { Word.Number(pointer.address) }
+          Undefined(..) => Word.Undefined
+          Vector(_) => Panic.crash("a result is a vector")
+        })
       }
       Ending.Returned(own words)
     }
-    Err(fault) => match fault, memory.read_report(fault) {
-      _, Some((kind, message, origin)) => {
-        let position = origin.and_then(fn(origin) { locate_origin(origins, origin) })
-        Ending.Failed(kind, message: copy message, position: position.expect("${stage} fails at an unknown place: ${message}"))
-      }
-      UnknownFunction(symbol: function, arguments: passed, ..), None =>
-        Ending.CalledForeign(function, arguments: passed.map(fn(word) { describe_word(memory, word) }))
-      StillRunning(_), None => Ending.StillRunning
-      _, None => {
-        let name = match find_faulting_function(fault).and_then(fn(function) { self.functions.get(function) }) {
-          Some(named) => copy named.name
-          None => "a function"
-        }
-        Panic.crash("${stage} faults in ${name}: ${json.encode(fault).unwrap_or("")}")
-      }
+    Stopped => match system.stop {
+      Some(Failure(kind, message)) => Ending.Failed(kind, message: copy message, trace: self.trace(run.stack))
+      Some(Foreign(function, arguments: passed)) => Ending.CalledForeign(function, arguments: copy passed)
+      None => Panic.crash("${stage} stops without a reason")
+    }
+    Unfinished => Ending.StillRunning
+    Faulted(fault) => {
+      let (symbol: name, block, position) = run.stack.last().expect("a fault happens in a function")
+      Panic.crash("${stage} faults in ${name_symbol(name, self.origins)}, block ${block.index}, effect ${position}: ${json.encode(fault).unwrap_or("")}")
     }
   }
   var live_block_sizes: List[UInt64] = []
   if ending is Returned(_) {
-    for block in memory.live_blocks() { mut live_block_sizes.push(measure_block(memory.block_size(block).unwrap_or(0))) }
+    for index in run.initial_object_count..run.memory.object_count() {
+      let block = run.memory.object(tables.Id(index))
+      if block.is_heap() && block.is_live() { mut live_block_sizes.push(find_class_bytes(block.length())) }
+    }
     mut live_block_sizes.sort()
   }
-  Behavior(own ending, echoed: copy echoed, own live_block_sizes)
+  Behavior(own ending, echoed: own system.echoed, printed: own system.printed, own live_block_sizes)
 }
 
 fn require_same(stage: String, written: Behavior, compiled: Behavior)
@@ -506,47 +776,16 @@ internal fn observe(source: String, name: String, arguments: List[UInt64]) -> Be
 {
   let reached = reach(source, name)
   let entry = reached.symbol()
-  let development = reached.lower_development()
-  let linked = link_program(development, entry)
-  let written = linked.observe("the program as written", linked.write(), development.origins, arguments)
-  let unlinked = linked.observe(
-    "the development profile", linked.optimize_development(), development.origins, arguments,
-  )
-  require_same("the development profile", written, unlinked)
-  let release = reached.lower_release()
-  let whole = link_program(release, entry)
-  let optimized = whole.optimize_release()
-  let compiled = whole.observe("the release profile", list_drafts(optimized), release.origins, arguments)
-  require_same("the release profile", written, compiled)
-  select_instructions(optimized)
+  let development = link_program(reached.lower_development(), entry)
+  let release = link_program(reached.lower_release(), entry)
+  let written = development.observe("the development profile", arguments)
+  require_same("the release profile", written, release.observe("the release profile", arguments))
+  let improved = development.optimize_development().observe("the optimized development profile", arguments)
+  require_same("the optimizer", written, improved)
+  let optimized = release.optimize_release()
+  require_same("the inliner", written, optimized.observe("the optimized release profile", arguments))
+  require_same("the placement of the slots", written, optimized.place_slots().observe("the placed release profile", arguments))
   own written
-}
-
-internal fn list_release_calls(source: String, name: String) -> List[String]
-  uses Panic, RunForever
-{
-  let reached = reach("${source}\nfn main() {}\n", name)
-  let whole = link_program(reached.lower_release(), reached.symbol())
-  let draft = copy list_drafts(whole.optimize_release())[reached.symbol()]
-  draft.blocks.flat_map(fn(block) {
-    block.steps.filter_map(fn(step) {
-      let Call(callee, ..) = step else { return None }
-      let target = draft.header.find_defined(callee)?
-      Some(copy whole.functions.get(target)?.name)
-    })
-  })
-}
-
-internal fn count_release_calls_of_addresses(source: String, name: String) -> UInt64
-  uses Panic, RunForever
-{
-  let reached = reach("${source}\nfn main() {}\n", name)
-  let whole = link_program(reached.lower_release(), reached.symbol())
-  var count: UInt64 = 0
-  for _, draft in list_drafts(whole.optimize_release()) {
-    for block in draft.blocks { count += block.steps.count_where(fn(step) { step is Call(callee: Address(..), ..) }) }
-  }
-  count
 }
 
 internal fn observe_subject(source: String, arguments: List[UInt64]) -> Behavior
@@ -563,22 +802,19 @@ internal fn expect_behavior(observed: Behavior, expected: Behavior)
   }
 }
 
+fn end_with(ending: own Ending) -> Behavior { Behavior(own ending, echoed: [], printed: "", live_block_sizes: []) }
+
 internal fn expect_returned(source: String, arguments: List[UInt64], returned: List[UInt64])
   uses Panic, RunForever
 {
   let words = returned.map(fn(bits) { Word.Number(bits) })
-  expect_behavior(
-    observe_subject(source, arguments), Behavior(ending: Ending.Returned(own words), echoed: [], live_block_sizes: []),
-  )
+  expect_behavior(observe_subject(source, arguments), end_with(Ending.Returned(own words)))
 }
 
 internal fn expect_exit(source: String, code: UInt64)
   uses Panic, RunForever
 {
-  expect_behavior(
-    observe(source, name: "main", arguments: []),
-    Behavior(ending: Ending.Returned([Word.Number(code)]), echoed: [], live_block_sizes: []),
-  )
+  expect_behavior(observe(source, name: "main", arguments: []), end_with(Ending.Returned([Word.Number(code)])))
 }
 
 internal fn expect_panic(source: String, arguments: List[UInt64], message: String)
@@ -593,7 +829,9 @@ internal fn expect_panic(source: String, arguments: List[UInt64], message: Strin
 internal fn expect_running(source: String, arguments: List[UInt64])
   uses Panic, RunForever
 {
-  expect_behavior(
-    observe_subject(source, arguments), Behavior(ending: Ending.StillRunning, echoed: [], live_block_sizes: []),
-  )
+  expect_behavior(observe_subject(source, arguments), end_with(Ending.StillRunning))
+}
+
+test "a program runs from its lowered functions" uses Panic, RunForever {
+  expect_returned("fn subject(n: UInt64) -> UInt64 { n + 1 }", [4], [5])
 }

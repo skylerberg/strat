@@ -1,23 +1,27 @@
 use backend.arm64.conventions
 use backend.arm64.emission
 use backend.arm64.machine
-use backend.arm64.rematerializable as rematerializable_module
 use backend.arm64.stack_frame
 use backend.block_layout
 use backend.object
+use backend.profile
 use backend.registers
+use backend.registers.constraints
 use backend.selection.constants as constants_module
 use backend.selection.frame_layout
-use backend.ssa
+use backend.selection.walk
+use backend.ssa.sites
 use backend.symbol
 use standard.numbers.integers
 
-internal fn seal(assembly: own Assembly, function: symbol.Symbol, name: String) -> object.Fragment {
+internal fn seal(assembly: own Assembly, function: symbol.Symbol, name: String, alignment: UInt64) -> object.Fragment
+  requires alignment >= 1
+{
   object.Fragment(
     symbol: function,
     name: copy name,
     section: object.Section.Code,
-    alignment: machine.code_alignment,
+    alignment,
     bytes: own assembly.bytes,
     references: own assembly.references,
     lines: Some(own assembly.lines),
@@ -32,7 +36,7 @@ internal fn assemble_words(words: List[UInt32]) -> Assembly {
   assembly
 }
 
-internal type RenderedWord(bits: UInt32, reference: Option[machine.WordReference], call_sites: List[ssa.Origin])
+internal type RenderedWord(bits: UInt32, reference: Option[machine.WordReference], call_sites: List[sites.Origin])
 
 internal type PlacedExit =
   | Goto(target: UInt64)
@@ -54,6 +58,40 @@ internal transparent proof fn targets_below(exit: PlacedExit, count: UInt64) -> 
 }
 
 internal type RenderedBlock(words: List[RenderedWord], exit: PlacedExit)
+
+internal fn PlacedExit.redirect(self, numbers: List[UInt64], proof count: UInt64) -> PlacedExit
+  requires targets_below(self, count: numbers.length()) && (forall i in 0..numbers.length() => numbers[i] < count)
+  ensures targets_below(result, count)
+{
+  match self {
+    Goto(target) => PlacedExit.Goto(numbers[target])
+    Conditional(test, yes, no) => PlacedExit.Conditional(test, yes: numbers[yes], no: numbers[no])
+    Order(equal, below, above) => PlacedExit.Order(equal: numbers[equal], below: numbers[below], above: numbers[above])
+    Table(index: register, targets) => {
+      var redirected: List[UInt64] = List.with_capacity(targets.length())
+      for index in 0..targets.length()
+        invariant forall i in 0..redirected.length() => redirected[i] < count
+      {
+        mut redirected.push(numbers[targets[index]])
+      }
+      PlacedExit.Table(index: register, targets: own redirected)
+    }
+    Leave => PlacedExit.Leave
+    TailCall(target, is_long) => PlacedExit.TailCall(target: copy target, is_long)
+    Stop(traps) => PlacedExit.Stop(traps)
+  }
+}
+
+internal fn RenderedBlock.count_words(self) -> UInt64
+  cost allocations == 0
+{
+  integers.saturating_add(self.words.length(), match self.exit {
+    Stop(false) => 0
+    Goto(_) | Conditional(..) | Leave | TailCall(..) | Stop(true) => 1
+    Order(..) => 2
+    Table(targets, ..) => integers.saturating_add(targets.length(), 4)
+  })
+}
 
 internal type PlacedBlock(endings: List[Ending], start: UInt64)
 
@@ -107,13 +145,12 @@ fn list_exit_reads(exit: machine.Exit) -> registers.Reads
 
 type SeparatedStep(operands: registers.Step, code: machine.CodeStep)
 
-fn separate_instruction(located: own machine.LocatedInstruction) -> SeparatedStep
+fn separate_instruction(instruction: own machine.Instruction) -> SeparatedStep
   ensures machine.fit(result.code.words, operand_count: result.operands.registers.length())
   cost allocations == 0
 {
-  let (instruction, call_sites) = own located
   let is_call = instruction.is_call()
-  let (operands, fixed, clobbers, words, stack) = own instruction
+  let (operands, fixed, clobbers, words, stack, call_sites, ..) = own instruction
   SeparatedStep(
     operands: registers.Step(
       registers: own operands, places: [], own fixed, clobbers,
@@ -174,29 +211,22 @@ internal type SeparatedBlock(
 )
   invariant describes(operands, need, code)
 
-fn successor_of(block: UInt64) -> registers.Successor
-  ensures result.block == block
-  cost allocations == 0
-{
-  registers.Successor(block, arguments: [])
-}
-
 internal fn separate_block(
-  block: own machine.MachineBlock, rematerializable: Map[registers.VirtualRegister, List[machine.Word]],
+  block: own walk.SelectedBlock[machine.Instruction, machine.Exit],
 ) -> SeparatedBlock
   ensures result.operands.heat == old(block.heat)
 {
   let reads = list_exit_reads(block.exit)
-  let (parameters, code: located, exit, heat) = own block
+  let (parameters, code: selected, exit, heat) = own block
   var steps: List[registers.Step] = []
   var code: List[machine.CodeStep] = []
   var constants: List[constants_module.BlockConstant[machine.Constant]] = []
-  for instruction in own located
+  for instruction in own selected
     invariant code.length() == steps.length()
     invariant forall i in 0..code.length() => machine.fit(code[i].words, operand_count: steps[i].registers.length())
   {
-    if rematerializable_module.find_constant(instruction.instruction, rematerializable) is Some(register) {
-      let (words, stack, ..) = own instruction.instruction
+    if instruction.is_rematerializable && instruction.operands[0].output() is Some(register) {
+      let (words, stack, ..) = own instruction
       let value = machine.Constant(own words, own stack)
       mut constants.push(constants_module.BlockConstant(register, own value, before_step: steps.length()))
       continue
@@ -211,23 +241,22 @@ internal fn separate_block(
       (registers.Block.jump(own parameters, own steps, own successor, heat), machine.CodeExit.Goto(target))
     }
     Conditional(test, yes, no) => {
-      let successors = [successor_of(yes), successor_of(no)]
+      let targets = [yes, no]
       (
-        registers.Block.branch(own parameters, own steps, reads, own successors, heat),
+        registers.Block.branch(own parameters, own steps, reads, targets, heat),
         machine.CodeExit.Conditional(test: forget_register(test), yes, no),
       )
     }
     Order(equal, below, above) => {
-      let successors = [successor_of(equal), successor_of(below), successor_of(above)]
+      let targets = [equal, below, above]
       (
-        registers.Block.branch(own parameters, own steps, reads, own successors, heat),
+        registers.Block.branch(own parameters, own steps, reads, targets, heat),
         machine.CodeExit.Order(equal, below, above),
       )
     }
     Table(entries, landings, ..) => {
-      let successors = landings.map(successor_of)
       (
-        registers.Block.branch(own parameters, own steps, reads, own successors, heat),
+        registers.Block.branch(own parameters, own steps, reads, targets: landings, heat),
         machine.CodeExit.Table(own entries),
       )
     }
@@ -287,9 +316,11 @@ internal transparent proof fn is_materialized(
 }
 
 internal fn separate(
-  program: own machine.Program, callee_saved: UInt64,
-) -> Result[Separation, constants_module.Redefinition] {
-  let (classes, rematerializable, blocks, regions, ..) = own program
+  blocks: own List[walk.SelectedBlock[machine.Instruction, machine.Exit]], classes: own List[registers.RegisterClass],
+  regions: own profile.RegionTree, callee_saved: UInt64,
+) -> Result[Separation, constraints.Defect]
+  requires walk.lie_in_regions(blocks, regions.regions.length())
+{
   let class_count = classes.length()
   var operands: List[registers.Block] = []
   var code: List[machine.CodeBlock] = []
@@ -301,7 +332,7 @@ internal fn separate(
     invariant forall i in 0..code.length() => describes(operands[i], needs[i], code[i])
     invariant forall i in 0..operands.length() => operands[i].heat.region.index < regions.regions.length()
   {
-    let (operands: described, need, code: separated, constants: defined) = separate_block(own block, rematerializable)
+    let (operands: described, need, code: separated, constants: defined) = separate_block(own block)
     for constant in own defined
       invariant constants.homes.length() == class_count
     {
@@ -323,22 +354,11 @@ internal fn separate(
       block_regions_stay_bounded(before_operands, operands, regions.regions.length())
     }
   }
-  Ok(
-    Separation(
-      problem: registers.Problem(
-        own classes,
-        constants: own constants.homes,
-        blocks: own operands,
-        general: conventions.general_registers,
-        floating_point: conventions.float_registers,
-        callee_saved,
-        own needs,
-        own regions,
-      ),
-      own code,
-      constants: own constants.values,
-    ),
-  )
+  let problem = registers.Problem.create(
+    own classes, constants: own constants.homes, blocks: own operands, own needs, own regions,
+    general: conventions.general_registers, floating_point: conventions.float_registers, callee_saved,
+  )?
+  Ok(Separation(own problem, own code, constants: own constants.values))
 }
 
 internal transparent proof fn is_allocated(
@@ -437,30 +457,28 @@ fn place_exit(
   exit: own machine.CodeExit,
   allocation: registers.Allocation,
   point: registers.MovePoint,
-  positions: List[UInt64],
-  proof label_count: UInt64,
+  proof count: UInt64,
 ) -> PlacedExit
   requires point.block < allocation.problem().blocks.length()
-  requires positions.length() == allocation.problem().blocks.length()
-  requires forall i in 0..positions.length() => positions[i] < label_count
+  requires allocation.problem().blocks.length() <= count
   requires is_left(allocation.problem().blocks[point.block], step_count: point.before_step, exit)
-  ensures targets_below(result, count: label_count)
+  ensures targets_below(result, count)
 {
   let successors = allocation.problem().blocks[point.block].successors
-  proof { assert registers.continues_below(allocation.problem().blocks[point.block], count: positions.length()) }
+  proof { assert registers.continues_below(allocation.problem().blocks[point.block], count: allocation.problem().blocks.length()) }
   match own exit {
-    Goto(target) => PlacedExit.Goto(positions[target])
+    Goto(target) => PlacedExit.Goto(target)
     Conditional(test, yes, no) => PlacedExit.Conditional(
-      test: place_test(test, allocation.locate(point).registers), yes: positions[yes], no: positions[no],
+      test: place_test(test, allocation.locate(point).registers), yes, no,
     )
     Order(equal, below, above) =>
-      PlacedExit.Order(equal: positions[equal], below: positions[below], above: positions[above])
+      PlacedExit.Order(equal, below, above)
     Table(entries) => {
       var targets: List[UInt64] = List.with_capacity(entries.length())
       for index in 0..entries.length()
-        invariant forall i in 0..targets.length() => targets[i] < label_count
+        invariant forall i in 0..targets.length() => targets[i] < count
       {
-        mut targets.push(positions[successors[entries[index]].block])
+        mut targets.push(successors[entries[index]].block)
       }
       PlacedExit.Table(index: allocation.locate(point).registers[0], own targets)
     }
@@ -476,24 +494,33 @@ internal fn render_block(
   constants: List[Option[machine.Constant]],
   frame: frame_layout.Frame,
   block: UInt64,
-  positions: List[UInt64],
-  proof label_count: UInt64,
+  leaving: Option[UInt64],
+  proof count: UInt64,
 ) -> RenderedBlock
   requires is_allocated(allocation, constants, frame) && block < allocation.problem().blocks.length()
   requires describes(allocation.problem().blocks[block], allocation.problem().needs[block], code)
-  requires positions.length() == allocation.problem().blocks.length()
-  requires forall i in 0..positions.length() => positions[i] < label_count
-  ensures targets_below(result.exit, count: label_count)
+  requires allocation.problem().blocks.length() <= count
+  requires leaving is Some(added) ==> added < count
+  ensures targets_below(result.exit, count)
 {
   let (is_framed, at_start, at_end, ..) = allocation.frame_of(block)
   let (steps, exit) = own code
-  let is_left = is_framed && exit is Leave | TailCall(_)
+  let is_left = is_framed && exit is TailCall(_)
   let exit_point = registers.MovePoint(block, before_step: steps.length())
-  let placed_exit = place_exit(own exit, allocation, exit_point, positions, label_count)
+  let placed_exit = match leaving {
+    Some(added) => PlacedExit.Goto(added)
+    None => place_exit(own exit, allocation, exit_point, count)
+  }
   var words = render_crossing(frame, at_start)
   render_steps(mut words, own steps, allocation, constants, frame, block)
   mut words.append(render_crossing(frame, crossing: if is_left { Some(registers.Crossing.Leave) } else { at_end }))
   RenderedBlock(words: fuse_adjacent_pairs(words), exit: own placed_exit)
+}
+
+internal fn render_epilogue(frame: frame_layout.Frame) -> RenderedBlock
+  ensures result.exit is Leave
+{
+  RenderedBlock(words: fuse_adjacent_pairs(render_crossing(frame, Some(registers.Crossing.Leave))), exit: PlacedExit.Leave)
 }
 
 let greatest_word_count: UInt64 = object.greatest_fragment_bytes / 4
@@ -568,7 +595,7 @@ internal fn place_blocks(
       count,
       exit,
       next: Some(position + 1),
-      is_colder: fn(first, second) { layout.is_colder(described, first, second) },
+      is_colder: fn(first, second) { layout.is_colder(described[layout.order[position]], first, second) },
       measure: fn(target) { find_distance(latest_starts[position], latest_starts[target]) + source_length },
     )
     let end = advance(start, words.length(), endings.length())?
@@ -1005,7 +1032,7 @@ internal fn expand_exit(
   }
 }
 
-fn lengthen_call(reference: own machine.WordReference, call_sites: own List[ssa.Origin]) -> List[RenderedWord] {
+fn lengthen_call(reference: own machine.WordReference, call_sites: own List[sites.Origin]) -> List[RenderedWord] {
   let (target, addend, ..) = own reference
   let is_defined = target is Defined(_)
   let low_bits = if is_defined { machine.add_immediate } else { machine.load_word64 }
@@ -1041,11 +1068,12 @@ internal fn lengthen_calls(words: own List[RenderedWord]) -> List[RenderedWord] 
   lengthened
 }
 
-fn exceeds_length(rendered: List[RenderedBlock], limit: UInt64, proof label_count: UInt64) -> Bool
+fn exceeds_length(rendered: List[RenderedBlock], order: List[UInt64], limit: UInt64, proof label_count: UInt64) -> Bool
   requires forall i in 0..rendered.length() => targets_below(rendered[i].exit, count: label_count)
 {
   var remaining = limit
-  for index in 0..rendered.length() {
+  for index in order {
+    if index >= rendered.length() { continue }
     let block = rendered[index]
     let endings = expand_farthest(block.exit, label_count)
     for length in [block.words.length(), endings.length()] {
@@ -1059,13 +1087,13 @@ fn exceeds_length(rendered: List[RenderedBlock], limit: UInt64, proof label_coun
 }
 
 internal fn reach_callees(
-  rendered: own List[RenderedBlock], limit: UInt64, proof label_count: UInt64,
+  rendered: own List[RenderedBlock], order: List[UInt64], limit: UInt64, proof label_count: UInt64,
 ) -> List[RenderedBlock]
   requires forall i in 0..rendered.length() => targets_below(rendered[i].exit, count: label_count)
   ensures result.length() == old(rendered.length())
   ensures forall i in 0..result.length() => targets_below(result[i].exit, count: label_count)
 {
-  if !exceeds_length(rendered, limit, label_count) {
+  if !exceeds_length(rendered, order, limit, label_count) {
     return own rendered
   }
   var reaching: List[RenderedBlock] = []

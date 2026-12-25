@@ -1,0 +1,219 @@
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.selection.frame_layout
+use backend.x86_64.conventions
+use backend.x86_64.encoding
+use backend.x86_64.flag_states
+use backend.x86_64.instructions
+use backend.x86_64.machine
+use backend.x86_64.rendering
+use backend.x86_64.stack_frame
+
+let plain_options: encoding.Options = encoding.Options(use_vex: false, has_fixed_addresses: false)
+
+let some_register: registers.VirtualRegister = registers.VirtualRegister(0)
+
+let some_tie: machine.TiedRegisters = machine.TiedRegisters(input: some_register, output: some_register)
+
+let some_place: machine.Operand = machine.Operand.Located(some_register)
+
+let no_storage: frame_layout.Frame = frame_layout.Frame(
+  spills: [], saved: [], saved_bytes: 0, bytes: 0,
+)
+
+fn flag_after_loading(
+  bits: UInt64, target: UInt8, flag: Option[flag_states.FlagState], reader: Option[flag_states.FlagReader],
+) -> Emitted
+  uses Panic
+  requires target < 16
+{
+  let constant = instructions.load_constant(instructions.Constant.Integer(bits), some_register)
+  var code = encoding.Code.empty()
+  let state = rematerialize(mut code, no_storage, constant, registers.PhysicalRegister(target), copy flag, reader)
+  Emitted(own code, flag: (own state).expect("the constant is loaded"))
+}
+
+test "rematerializing zero clears the tracked zero flag while non-zero preserves unrelated flags" uses Panic {
+  let tracked = Some(flag_states.FlagState.ZeroOrSign(register: encoding.rax, width: wide))
+  assert flag_after_loading(bits: 0, target: 1, tracked, reader: None).flag == None
+  assert flag_after_loading(bits: 42, target: 1, tracked, reader: None).flag == tracked
+  assert flag_after_loading(bits: 42, target: 0, tracked, reader: None).flag == None
+}
+
+test "a zero keeps the flags that the next test reads and no others" uses Panic {
+  let compare_with = fn(right: Int32) {
+    machine.Check(comparison: machine.Comparison.WithImmediate(width: wide, right), operands: [encoding.Place.InRegister(encoding.rax)])
+  }
+  let compared = flag_states.compared_flag(compare_with(7))
+  let read = fn(right: Int32) {
+    Some(flag_states.FlagReader(check: compare_with(right), test: machine.FlagTest.When(encoding.Condition.Below)))
+  }
+  assert flag_after_loading(bits: 0, target: 1, compared, read(7)).flag == compared
+  assert flag_after_loading(bits: 0, target: 1, compared, read(8)).flag == None
+}
+
+test "flag tracking reuses SF for signed zero checks and Compared flags for consecutive checks" uses Panic {
+  let zero_sign = Some(flag_states.FlagState.ZeroOrSign(register: encoding.rax, width: scalar.Width.Bits64))
+  let check_zero: machine.Check[encoding.Place] = machine.Check(
+    comparison: machine.Comparison.WithImmediate(width: scalar.Width.Bits64, right: 0), operands: [encoding.Place.InRegister(encoding.rax)],
+  )
+  assert flag_states.reuse_flag_test(zero_sign, check_zero, machine.FlagTest.When(encoding.Condition.Less))
+    == Some(machine.FlagTest.When(encoding.Condition.Sign))
+  assert flag_states.reuse_flag_test(
+    zero_sign, check_zero, machine.FlagTest.When(encoding.Condition.GreaterOrEqual),
+  )
+    == Some(machine.FlagTest.When(encoding.Condition.NotSign))
+  assert flag_states.reuse_flag_test(
+    zero_sign, check_zero, machine.FlagTest.When(encoding.Condition.Greater),
+  ) == None
+
+  let cmp_check: machine.Check[encoding.Place] = machine.Check(
+    comparison: machine.Comparison.Integers(wide),
+    operands: [encoding.Place.InRegister(encoding.rax), encoding.Place.InRegister(encoding.rbx)],
+  )
+  let compared = flag_states.compared_flag(copy cmp_check)
+  assert flag_states.reuse_flag_test(compared, cmp_check, machine.FlagTest.When(encoding.Condition.Less))
+    == Some(machine.FlagTest.When(encoding.Condition.Less))
+  assert flag_states.invalidate_flag(copy compared, encoding.rbx) == None
+  assert flag_states.invalidate_flag(copy compared, encoding.rcx) == compared
+
+  let mem_check: machine.Check[encoding.Place] = machine.Check(
+    comparison: machine.Comparison.WithImmediate(width: scalar.Width.Bits64, right: 0), operands: [encoding.Place.InMemory(encoding.Memory.Based(base: encoding.rdi, index: None, displacement: 0))],
+  )
+  let mem_flag = flag_states.compared_flag(own mem_check)
+  assert flag_states.invalidate_memory_flag(copy mem_flag) == None
+  assert flag_states.invalidate_memory_flag(copy zero_sign) == zero_sign
+}
+
+fn emit_alone(
+  step: machine.Instruction, assigned: List[registers.PhysicalRegister], flag: Option[flag_states.FlagState],
+) -> Result[Option[flag_states.FlagState], stack_frame.Fault]
+  uses Panic
+{
+  let (registers: allocated, places) = machine.list_allocated(step.operands)
+  let count = allocated.length()
+  if assigned.length() != count + places.length() { Panic.crash("the step has ${count + places.length()} operands") }
+  let locations = registers.StepLocations(
+    registers: copy assigned[..count],
+    places: assigned[count..].map(fn(register) { registers.Location.InRegister(register) }),
+  )
+  let located = stack_frame.locate(no_storage, is_framed: true, step.operands, locations)?
+  var draft = rendering.Draft.of_body()
+  emit_instruction(mut draft, step, located, copy flag, plain_options)
+}
+
+fn flag_after(
+  step: machine.Instruction, assigned: List[registers.PhysicalRegister], flag: Option[flag_states.FlagState],
+) -> Option[flag_states.FlagState]
+  uses Panic
+{
+  emit_alone(step, assigned, flag).expect("the step is encoded")
+}
+
+test "SetIf and MoveIf reusing ZeroOrSign do not promote flags to Compared" uses Panic {
+  let rax = registers.PhysicalRegister(0)
+  let rcx = registers.PhysicalRegister(1)
+  let rdx = registers.PhysicalRegister(2)
+  let rbx = registers.PhysicalRegister(3)
+  let check = machine.Check(
+    comparison: machine.Comparison.WithImmediate(width: wide, right: 0), operands: [some_place],
+  )
+  let zero_sign = Some(flag_states.FlagState.ZeroOrSign(register: encoding.rax, width: wide))
+  let is_less = machine.FlagTest.When(encoding.Condition.Less)
+  let addition = instructions.add(wide, some_register, some_register, some_register)
+  assert flag_after(addition, [rax, rbx, rax], flag: None) == zero_sign
+  assert flag_after(instructions.set_if(copy check, is_less, parity: None, some_register), [rcx, rax], zero_sign) == zero_sign
+  let move = instructions.move_if(
+    copy check, is_less, registers.RegisterClass.General, some_tie, replacement: some_register, ends_initial: false,
+  )
+  assert flag_after(move, [rcx, rdx, rax], zero_sign) == zero_sign
+  let compared = machine.Check(comparison: check.comparison, operands: [encoding.Place.InRegister(encoding.rax)])
+  for condition in [encoding.Condition.Greater, encoding.Condition.LessOrEqual] {
+    assert flag_states.reuse_flag_test(zero_sign, compared, machine.FlagTest.When(condition)) == None
+  }
+}
+
+fn compare_doubles(left: encoding.Register, right: encoding.Register) -> Option[flag_states.FlagState] {
+  flag_states.compared_flag(machine.Check(
+    comparison: machine.Comparison.Floats(meaning.Precision.Double),
+    operands: [encoding.Place.InRegister(left), encoding.Place.InRegister(right)],
+  ))
+}
+
+test "writing a compared float register forgets the comparison" uses Panic {
+  let comparison = compare_doubles(encoding.rax, encoding.rcx)
+  let addition = instructions.combine_float(
+    instructions.FloatOperator.Add, meaning.Precision.Double, some_tie, some_place,
+  )
+  assert comparison is Some(_)
+  assert flag_after(addition, [conventions.vector(0), conventions.vector(2)], comparison) == None
+}
+
+test "a conditional move of a float keeps a comparison unless it writes one of its operands" uses Panic {
+  let check = machine.Check(
+    comparison: machine.Comparison.Floats(meaning.Precision.Double), operands: [machine.read(some_register), some_place],
+  )
+  let condition = machine.FlagTest.When(encoding.Condition.Above)
+  let move = instructions.move_if(
+    own check, condition, registers.RegisterClass.FloatingPoint, some_tie, replacement: some_register, ends_initial: false,
+  )
+  let comparison = compare_doubles(encoding.rax, encoding.rcx)
+  let left = conventions.vector(0)
+  let right = conventions.vector(1)
+  let other = conventions.vector(2)
+  assert flag_after(move, [left, other, right, right], flag: None) == comparison
+  assert flag_after(move, [left, left, right, right], flag: None) == None
+}
+
+fn encode_sum(sum: encoding.Memory, target: encoding.Register) -> List[UInt8]
+  requires !sum.is_of_thread()
+{
+  var code = encoding.Code.empty()
+  let _ = emit_sum(mut code, wide, target, sum)
+  copy code.bytes
+}
+
+fn emit_sum_into(target: encoding.Register, addend: Int32) -> List[UInt8] {
+  encode_sum(encoding.Memory.Based(base: encoding.rbx, index: None, displacement: addend), target)
+}
+
+test "an address that replaces its base is an addition" {
+  assert emit_sum_into(encoding.rbx, addend: 24) == [0x48, 0x83, 0xC3, 0x18]
+  assert emit_sum_into(encoding.rbx, addend: 1) == [0x48, 0xFF, 0xC3]
+}
+
+test "an address without a displacement is a move" {
+  assert emit_sum_into(encoding.rax, addend: 0) == [0x48, 0x89, 0xD8]
+}
+
+test "an address that is an addition reports the flags of its sum" uses Panic {
+  let index = Some(encoding.Index(register: encoding.rcx, scale: encoding.Scale.One))
+  let sum = encoding.Memory.Based(base: encoding.rbx, index, displacement: 0)
+  assert encode_sum(sum, encoding.rcx) == [0x48, 0x01, 0xD9]
+  let rcx = registers.PhysicalRegister(1)
+  let addition = instructions.add(wide, some_register, some_register, some_register)
+  assert flag_after(addition, [registers.PhysicalRegister(3), rcx, rcx], flag: None)
+    == Some(flag_states.FlagState.ZeroOrSign(register: encoding.rcx, width: wide))
+}
+
+test "a check of the flags of an operation has no code when no instruction left its flags" {
+  var code = encoding.Code.empty()
+  assert emit_check(
+    mut code, machine.Check(comparison: machine.Comparison.ByArithmetic, operands: []),
+  ) == Err(stack_frame.Fault.OverwrittenFlag)
+}
+
+test "a zero that is loaded between an operation and the reader of its flags keeps the flags" uses Panic {
+  assert flag_after_loading(bits: 0, target: 1, flag: None, reader: None).code.bytes.contains(0x31)
+  let flag = Some(flag_states.FlagState.ReadLater)
+  let loaded = flag_after_loading(bits: 0, target: 1, flag, reader: None)
+  assert loaded.flag == flag && !loaded.code.bytes.contains(0x31)
+}
+
+test "an addition with carry has no code when no addition left its carry" uses Panic {
+  let addition = instructions.add_with_carry(wide, some_tie, machine.Source.Immediate(0))
+  let carried = Some(flag_states.FlagState.ReadLater)
+  assert emit_alone(addition, [conventions.rax], flag: None) == Err(stack_frame.Fault.OverwrittenFlag)
+  assert emit_alone(addition, [conventions.rax], carried) == Ok(carried)
+}
