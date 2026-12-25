@@ -2,11 +2,15 @@ use backend.meaning
 use backend.claims
 use backend.scalar
 use backend.signature
+use backend.ssa.checking
+use backend.ssa.definitions
+use backend.ssa.graph
 use backend.ssa.sites
 use backend.symbol
 use support.tables
 
 public type Slot(bytes: UInt64, alignment: UInt64)
+  invariant alignment == 1 || alignment == 2 || alignment == 4 || alignment == 8 || alignment == 16
 
 public type Callee =
   | Named(function: signature.Function)
@@ -39,9 +43,6 @@ public type Operator =
   | Select(type: scalar.Scalar)
   | VectorUnary(operator: meaning.VectorUnary, lane: scalar.VectorLane, width: scalar.VectorWidth)
   | VectorBinary(operator: meaning.VectorBinary, lane: scalar.VectorLane, width: scalar.VectorWidth)
-  | Divide(signedness: scalar.Signedness, width: scalar.Width)
-  | Remainder(signedness: scalar.Signedness, width: scalar.Width)
-  | FloatToInteger(signedness: scalar.Signedness, source: meaning.Precision, target: scalar.Width)
   | Load(type: scalar.Scalar)
   | Store(type: scalar.Scalar)
   | Copy
@@ -53,7 +54,7 @@ public type Operator =
   | End(slot: tables.Id[Slot])
   | Atomic(operator: AtomicOperator)
   | Call(callee: Callee, site: Option[tables.Id[sites.Site]])
-  | Result(position: UInt64)
+  | Result(position: UInt64, type: scalar.Scalar)
 
 public fn Operator.has_effect(self) -> Bool
   cost allocations == 0
@@ -68,7 +69,7 @@ public type Edge(target: tables.Id[Block], arguments: List[tables.Id[Node]])
 public type ExitKind =
   | Jump
   | Branch
-  | Switch(values: List[UInt64])
+  | Switch(values: List[UInt64], width: scalar.Width)
   | Return
   | TailCall(callee: Callee, site: Option[tables.Id[sites.Site]])
   | Unreachable
@@ -100,7 +101,10 @@ public opaque type Function(
   slots: tables.Table[Slot, Slot],
   nodes: tables.Table[Node, Node],
   blocks: tables.Table[Block, Block],
+  flow: graph.Graph,
+  definitions: tables.Table[Node, definitions.Definition],
 )
+  invariant flow.block_count() == blocks.length() && definitions.length() == nodes.length()
   invariant forall key: tables.Id[Node] => nodes.knows(key) ==> names_nodes(nodes.at(key).operands, count: key.index)
   invariant forall key: tables.Id[Block] => blocks.knows(key) ==> is_known(blocks.at(key), nodes.length(), blocks.length())
 
@@ -153,22 +157,64 @@ fn has_known_parts(block: Block, node_count: UInt64, block_count: UInt64) -> Boo
 public fn Function.create(
   signature: own signature.Signature, slots: own tables.Table[Slot, Slot], nodes: own tables.Table[Node, Node],
   blocks: own tables.Table[Block, Block],
-) -> Option[Function] {
+) -> Result[Function, checking.Defect] {
   for position in 0..nodes.length()
     invariant forall key: tables.Id[Node] => key.index < position && nodes.knows(key) ==> names_nodes(nodes.at(key).operands, count: key.index)
   {
-    if !are_below(nodes.at(nodes.key(position)).operands, count: position) { return None }
+    let node = nodes.key(position)
+    if !are_below(nodes.at(node).operands, count: position) { return Err(checking.Defect.UnknownOperand(node)) }
   }
   for position in 0..blocks.length()
     invariant forall key: tables.Id[Block] => key.index < position && blocks.knows(key) ==> is_known(blocks.at(key), nodes.length(), blocks.length())
   {
-    if !has_known_parts(blocks.at(blocks.key(position)), nodes.length(), blocks.length()) { return None }
+    let block = blocks.key(position)
+    if !has_known_parts(blocks.at(block), nodes.length(), blocks.length()) { return Err(checking.Defect.UnknownReference(block)) }
   }
-  Some(Function(own signature, own slots, own nodes, own blocks))
+  let flow = match graph.Graph.of(graph.list_successors(blocks.entries())) {
+    Ok(described) => own described
+    Err(disorder) => return Err(checking.Defect.Disordered(disorder))
+  }
+  let defined = checking.find_definitions(nodes, blocks, flow)?
+  let function = Function(own signature, own slots, own nodes, own blocks, own flow, definitions: own defined)
+  checking.check(function)?
+  Ok(own function)
 }
 
-public fn Function.with_blocks(own self, blocks: own tables.Table[Block, Block]) -> Option[Function] {
-  Function.create(own self.signature, own self.slots, own self.nodes, own blocks)
+public fn Function.node(self, node: tables.Id[Node]) -> view Node
+  views self
+  requires self.nodes().knows(node)
+  ensures identical(result, self.nodes().at(node)) && names_nodes(result.operands, count: node.index)
+  cost time O(1)
+  cost allocations == 0
+{
+  self.nodes.at(node)
+}
+
+public fn Function.block(self, block: tables.Id[Block]) -> view Block
+  views self
+  requires self.blocks().knows(block)
+  ensures identical(result, self.blocks().at(block)) && is_known(result, self.nodes().length(), self.blocks().length())
+  cost time O(1)
+  cost allocations == 0
+{
+  self.blocks.at(block)
+}
+
+public fn Function.flow(self) -> view graph.Graph
+  views self
+  ensures result.block_count() == self.blocks().length()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.flow
+}
+
+public fn Function.definition(self, node: tables.Id[Node]) -> definitions.Definition
+  requires self.nodes().knows(node)
+  cost time O(1)
+  cost allocations == 0
+{
+  self.definitions.at(node)
 }
 
 public fn Function.slots(self) -> view tables.Table[Slot, Slot]
@@ -189,7 +235,16 @@ public fn Function.add(mut self, node: own Node) -> tables.Id[Node]
   ensures result.index == old(self.nodes().length()) && self.nodes().length() == old(self.nodes().length()) + 1
   ensures self.blocks().length() == old(self.blocks().length())
 {
-  mut self.nodes.add(own node)
+  let definition = definitions.define_by_operands(self.flow, self.definitions, node.operands)
+  var nodes = own self.nodes
+  var defined = own self.definitions
+  let name = mut nodes.add(own node)
+  let _ = mut defined.add(definition)
+  self = Function(
+    signature: own self.signature, slots: own self.slots, own nodes, blocks: own self.blocks, flow: own self.flow,
+    definitions: own defined,
+  )
+  name
 }
 
 public fn Function.list_called(self, block: Block) -> List[Callee] {

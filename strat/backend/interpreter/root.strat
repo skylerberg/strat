@@ -1,0 +1,274 @@
+use backend.interpreter.faults
+use backend.interpreter.frames
+use backend.interpreter.objects
+use backend.interpreter.values
+use backend.meaning
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.ssa.printing
+use backend.symbol
+use standard.numbers.integers
+use support.tables
+
+public opaque type Program(functions: Map[symbol.Symbol, ssa.Function])
+
+public fn Program.empty() -> Program { Program(functions: [:]) }
+
+public fn Program.add(mut self, symbol: symbol.Symbol, function: own ssa.Function)
+{
+  mut self.functions.insert(symbol, own function)
+}
+
+public type Answer =
+  | Returned(results: List[values.Value])
+  | Stopped
+
+public type Argument =
+  | Observed(value: values.Value)
+  | Address
+
+public type OutsideCall(callee: symbol.Referent, arguments: List[Argument])
+
+public type Position(symbol: symbol.Symbol, block: tables.Id[ssa.Block])
+
+public type Ending =
+  | Returned(results: List[values.Value])
+  | Stopped
+  | Faulted(fault: faults.Fault, at: Position)
+  | Unfinished
+
+public type Run(ending: Ending, calls: List[OutsideCall], memory: objects.Memory, initial_object_count: UInt64)
+
+type Execution(frames: List[frames.Frame], memory: objects.Memory, calls: List[OutsideCall])
+
+type Request(callee: symbol.Referent, signature: signature.Signature, arguments: List[values.Value])
+
+type Effect =
+  | Finished(value: Option[values.Value])
+  | Requested(request: Request)
+
+fn conform_all(types: List[scalar.Scalar], passed: List[values.Value]) -> Option[List[values.Value]] {
+  if types.length() != passed.length() { return None }
+  var conformed: List[values.Value] = List.with_capacity(types.length())
+  for type, value in types.zip(passed) { mut conformed.push(values.conform(type, value)?) }
+  Some(own conformed)
+}
+
+fn request_call(
+  frame: mut frames.Frame, function: ssa.Function, memory: objects.Memory, callee: ssa.Callee, operands: List[tables.Id[ssa.Node]],
+) -> Result[Request, faults.Fault]
+  uses Panic
+  requires ssa.names_nodes(operands, count: function.nodes().length())
+{
+  let (referent, signature) = match callee {
+    Named(function: Defined(symbol: defined, signature: described)) => (symbol.Referent.Defined(defined), copy described)
+    Named(function: Imported(symbol: imported, signature: described)) => (symbol.Referent.Imported(copy imported), copy described)
+    Pointed(signature: described) => {
+      let address = (mut frame.read_word(function, memory, operands[described.parameters().length()]))?
+      (memory.find_code(address)?, copy described)
+    }
+  }
+  let passed = (mut frame.read_all(function, memory, operands[..signature.parameters().length()]))?
+  let Some(arguments) = conform_all(signature.parameters(), passed) else { return Err(faults.Fault.WrongSignature(own referent)) }
+  Ok(Request(callee: own referent, own signature, own arguments))
+}
+
+fn run_atomic(operator: ssa.AtomicOperator, operands: values.Operands, memory: mut objects.Memory) -> Result[values.Value, faults.Fault]
+  uses Panic
+{
+  let count = meaning.word.bytes()
+  let pointer = operands.pointer(0)?
+  if pointer.address % count != 0 { return Err(faults.Fault.Misaligned(pointer.address)) }
+  let previous = values.decode_bits(memory.read(pointer, count)?)
+  let written: Option[UInt64] = match operator {
+    Load => None
+    Exchange => Some(operands.bits(1)?)
+    Add => Some(integers.wrapping_add(previous, operands.bits(1)?))
+    Or => Some(previous | operands.bits(1)?)
+    CompareExchange => {
+      let (expected, desired) = (operands.bits(1)?, operands.bits(2)?)
+      if previous == expected { Some(desired) } else { None }
+    }
+  }
+  if written is Some(bits) { mut memory.write(pointer, bits.to_little_endian_bytes().to_list())? }
+  Ok(values.word(previous))
+}
+
+fn run_effect(
+  frame: mut frames.Frame, function: ssa.Function, memory: mut objects.Memory, node: tables.Id[ssa.Node],
+) -> Result[Effect, faults.Fault]
+  uses Panic
+  requires function.nodes().knows(node)
+{
+  let (operator, operands: nodes) = function.node(node)
+  if operator is Call(callee, ..) { return Ok(Effect.Requested(request_call(mut frame, function, memory, callee, nodes)?)) }
+  let operands = (mut frame.read_operands(function, memory, node))?
+  let value = match operator {
+    Load(type) => Some(values.decode(type, memory.read(operands.pointer(0)?, type.bytes())?))
+    Store(type) => {
+      mut memory.write(operands.pointer(0)?, operands.encoded(1, type)?)?
+      None
+    }
+    Copy => {
+      mut memory.move_bytes(target: operands.pointer(0)?, source: operands.pointer(1)?, count: operands.bits(2)?)?
+      None
+    }
+    Exchange(bytes) => {
+      mut memory.exchange_bytes(operands.pointer(0)?, operands.pointer(1)?, count: bytes)?
+      None
+    }
+    Allocate(_) => Some(values.Value.Word(mut memory.allocate(operands.bits(0)?)?))
+    Free(_) => {
+      mut memory.free(operands.pointer(0)?, count: operands.bits(1)?)?
+      None
+    }
+    Begin(slot) => {
+      mut memory.begin(frame.slots[slot.index])
+      None
+    }
+    End(slot) => {
+      mut memory.end(frame.slots[slot.index])
+      None
+    }
+    Atomic(operator: atomic) => Some(run_atomic(atomic, operands, mut memory)?)
+    Assume(claim) => {
+      memory.require_readable(operands.pointer(0)?, count: claim.readable_bytes())?
+      None
+    }
+    _ => return Err(faults.Fault.WithoutBlock(node))
+  }
+  Ok(Effect.Finished(value))
+}
+
+fn choose_edge(
+  frame: mut frames.Frame, function: ssa.Function, memory: objects.Memory, exit: ssa.Exit,
+) -> Result[UInt64, faults.Fault]
+  uses Panic
+  requires ssa.names_nodes(exit.operands, count: function.nodes().length())
+{
+  if exit.operands.is_empty() { return Ok(0) }
+  let chosen = (mut frame.read_word(function, memory, exit.operands[0]))?.address
+  match exit.kind {
+    Switch(values: cases, ..) => Ok(cases.index_of(chosen).unwrap_or(cases.length()))
+    _ => Ok(if chosen != 0 { 0 } else { 1 })
+  }
+}
+
+fn Execution.enter(
+  mut self, program: Program, answer: (fn(symbol.Referent, List[values.Value], mut objects.Memory) -> Result[Answer, faults.Fault] uses Panic modifies captures),
+  request: Request,
+) -> Result[Option[Ending], faults.Fault]
+  uses Panic
+{
+  let (callee, signature: described, arguments) = request
+  if callee is Defined(symbol) && program.functions.get(symbol) is Some(function) {
+    let own_signature = function.signature()
+    if own_signature.parameters() != described.parameters() || own_signature.results() != described.results() {
+      return Err(faults.Fault.WrongSignature(copy callee))
+    }
+    mut self.frames.push(frames.Frame.create(symbol, function, mut self.memory, arguments))
+    return Ok(None)
+  }
+  var observed: List[Argument] = List.with_capacity(arguments.length())
+  for type, value in described.parameters().zip(arguments) {
+    mut observed.push(if type is Pointer { Argument.Address } else { Argument.Observed(value) })
+  }
+  mut self.calls.push(OutsideCall(callee: copy callee, arguments: own observed))
+  match answer(callee, arguments, mut self.memory)? {
+    Stopped => Ok(Some(Ending.Stopped))
+    Returned(results) => {
+      if described.outcome() is Diverges { return Err(faults.Fault.ReturnedFromDiverging(copy callee)) }
+      let Some(conformed) = conform_all(described.results(), results) else { return Err(faults.Fault.WrongSignature(copy callee)) }
+      Ok(mut self.return_to_caller(program, own conformed))
+    }
+  }
+}
+
+fn Execution.return_to_caller(mut self, program: Program, results: own List[values.Value]) -> Option[Ending]
+  uses Panic
+{
+  if self.frames.is_empty() { return Some(Ending.Returned(own results)) }
+  let caller = mut self.frames[self.frames.length() - 1]
+  let blocks = program.functions[caller.symbol].blocks().entries()
+  mut caller.finish_call(blocks[caller.block.index].effects[caller.position], results)
+  None
+}
+
+fn Execution.leave(mut self)
+  uses Panic
+{
+  let finished = mut self.frames.pop()
+  (own finished).leave(mut self.memory)
+}
+
+fn Execution.advance(
+  mut self, program: Program, answer: (fn(symbol.Referent, List[values.Value], mut objects.Memory) -> Result[Answer, faults.Fault] uses Panic modifies captures),
+) -> Result[Option[Ending], faults.Fault]
+  uses Panic
+{
+  let frame = mut self.frames[self.frames.length() - 1]
+  let function = program.functions[frame.symbol]
+  if !function.blocks().has(frame.block) { Panic.crash("the frame stands in no block of ${printing.print_symbol(frame.symbol)}") }
+  let (effects, exit, ..) = function.block(frame.block)
+  if frame.position < effects.length() {
+    let node = effects[frame.position]
+    match run_effect(mut frame, function, mut self.memory, node)? {
+      Requested(request) => return mut self.enter(program, answer, request)
+      Finished(value) => mut frame.finish(node, value)
+    }
+    return Ok(None)
+  }
+  match exit.kind {
+    Jump | Branch | Switch(..) => {
+      let edge = exit.edges[choose_edge(mut frame, function, self.memory, exit)?]
+      let arguments = (mut frame.read_all(function, self.memory, edge.arguments))?
+      mut frame.enter(function, edge.target, arguments)
+      Ok(None)
+    }
+    Return => {
+      if function.signature().outcome() is Diverges { return Err(faults.Fault.ReturnedFromDiverging(symbol.Referent.Defined(frame.symbol))) }
+      let read = (mut frame.read_all(function, self.memory, exit.operands))?
+      let Some(results) = conform_all(function.signature().results(), read) else {
+        return Err(faults.Fault.WrongSignature(symbol.Referent.Defined(frame.symbol)))
+      }
+      mut self.leave()
+      Ok(mut self.return_to_caller(program, own results))
+    }
+    TailCall(callee, ..) => {
+      let request = request_call(mut frame, function, self.memory, callee, exit.operands)?
+      mut self.leave()
+      mut self.enter(program, answer, request)
+    }
+    Unreachable => Err(faults.Fault.ReachedUnreachable)
+  }
+}
+
+public fn run(
+  program: Program,
+  answer: (fn(symbol.Referent, List[values.Value], mut objects.Memory) -> Result[Answer, faults.Fault] uses Panic modifies captures),
+  memory: own objects.Memory,
+  entry: symbol.Symbol,
+  arguments: List[values.Value],
+  step_limit: UInt64,
+) -> Run
+  uses Panic
+{
+  let initial_object_count = memory.object_count()
+  let function = program.functions.get(entry).expect("the program holds no function of this name")
+  let passed = conform_all(function.signature().parameters(), arguments).expect("the arguments do not fit the signature")
+  var execution = Execution(frames: [], own memory, calls: [])
+  mut execution.frames.push(frames.Frame.create(entry, function, mut execution.memory, passed))
+  var ending = Ending.Unfinished
+  for _ in 0..step_limit {
+    let top = execution.frames[execution.frames.length() - 1]
+    let at = Position(symbol: top.symbol, block: top.block)
+    match mut execution.advance(program, answer) {
+      Ok(None) => continue
+      Ok(Some(reached)) => ending = own reached
+      Err(fault) => ending = Ending.Faulted(own fault, at)
+    }
+    break
+  }
+  Run(own ending, calls: own execution.calls, memory: own execution.memory, initial_object_count)
+}

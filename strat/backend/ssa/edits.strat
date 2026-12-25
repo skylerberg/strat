@@ -1,4 +1,6 @@
 use backend.ssa
+use backend.ssa.checking
+use backend.ssa.graph_walks
 use support.tables
 
 public type Edit(
@@ -10,101 +12,138 @@ public type Edit(
 
 public fn Edit.nothing() -> Edit { Edit(replaced: [:], removed: [], entering: [:], exits: [:]) }
 
+fn Edit.resolve(self, node: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] { copy self.replaced.get(node).unwrap_or(node) }
+
+fn Edit.list_effects(self, block: tables.Id[ssa.Block], effects: List[tables.Id[ssa.Node]]) -> List[tables.Id[ssa.Node]] {
+  var listed = copy self.entering.get(block).unwrap_or([])
+  let entering = Set.from_elements(copy listed)
+  mut listed.append(effects.filter(fn(node) { !self.removed.contains(node) && !entering.contains(node) }))
+  own listed
+}
+
 type Rebuilding(nodes: tables.Table[ssa.Node, ssa.Node], names: tables.Table[ssa.Node, Option[tables.Id[ssa.Node]]])
 
-fn resolve(edit: Edit, node: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
-  copy edit.replaced.get(node).unwrap_or(node)
+fn Rebuilding.find_name(self, node: tables.Id[ssa.Node]) -> Option[tables.Id[ssa.Node]] {
+  if self.names.has(node) { copy self.names.at(node) } else { None }
 }
 
-fn Rebuilding.name_of(self, edit: Edit, node: tables.Id[ssa.Node]) -> Option[tables.Id[ssa.Node]] {
-  let resolved = resolve(edit, node)
-  if self.names.has(resolved) { copy self.names.at(resolved) } else { None }
-}
-
-fn Rebuilding.name_all(self, edit: Edit, nodes: List[tables.Id[ssa.Node]]) -> Option[List[tables.Id[ssa.Node]]] {
-  var named: List[tables.Id[ssa.Node]] = List.with_capacity(nodes.length())
-  for node in nodes { mut named.push(self.name_of(edit, node)?) }
-  Some(own named)
-}
-
-fn Rebuilding.write(mut self, function: ssa.Function, edit: Edit, node: tables.Id[ssa.Node]) -> Option[tables.Id[ssa.Node]] {
-  if !function.nodes().has(node) { return None }
-  let (operator, operands) = function.nodes().at(node)
-  let named = self.name_all(edit, operands)?
-  let name = mut self.nodes.add(ssa.Node(operator: copy operator, operands: own named))
+fn Rebuilding.write(mut self, edit: Edit, node: tables.Id[ssa.Node], written: ssa.Node) -> Result[Unit, checking.Defect] {
+  var operands: List[tables.Id[ssa.Node]] = List.with_capacity(written.operands.length())
+  for operand in written.operands {
+    mut operands.push(self.find_name(edit.resolve(operand)).ok_or(checking.Defect.UnknownOperand(node))?)
+  }
+  let name = mut self.nodes.add(ssa.Node(operator: copy written.operator, own operands))
   if self.names.has(node) { mut self.names.set(node, Some(name)) }
-  Some(name)
+  Ok(Unit)
 }
 
-type Pending = Enter(node: tables.Id[ssa.Node]) | Leave(node: tables.Id[ssa.Node])
+type Visit(node: tables.Id[ssa.Node], has_operands: Bool)
 
-fn Rebuilding.compute(mut self, function: ssa.Function, edit: Edit, root: tables.Id[ssa.Node]) -> Option[tables.Id[ssa.Node]]
+fn Rebuilding.compute(
+  mut self, function: ssa.Function, edit: Edit, requested: tables.Id[ssa.Node],
+) -> Result[tables.Id[ssa.Node], checking.Defect]
   uses RunForever
 {
+  let root = edit.resolve(requested)
   var entered: Set[tables.Id[ssa.Node]] = []
-  var pending = [Pending.Enter(resolve(edit, root))]
-  while mut pending.try_pop() is Some(step) {
-    match step {
-      Leave(node) => { let _ = (mut self.write(function, edit, node))? }
-      Enter(node) => {
-        if self.name_of(edit, node) is Some(_) { continue }
-        if !mut entered.insert_new(node) || !function.nodes().has(node) { return None }
-        let (operator, operands) = function.nodes().at(node)
-        if node != resolve(edit, root) && operator.has_effect() { return None }
-        mut pending.push(Pending.Leave(node))
-        for operand in operands { mut pending.push(Pending.Enter(resolve(edit, operand))) }
-      }
+  var pending = [Visit(node: root, has_operands: false)]
+  while mut pending.try_pop() is Some((node, has_operands)) {
+    if self.find_name(node) is Some(_) { continue }
+    if !function.nodes().has(node) { return Err(checking.Defect.UnknownOperand(node)) }
+    let written = function.nodes().at(node)
+    if has_operands {
+      mut self.write(edit, node, written)?
+      continue
     }
+    let is_early = node != root && written.operator.has_effect()
+    if is_early || !mut entered.insert_new(node) { return Err(checking.Defect.WrongPlace(node)) }
+    mut pending.push(Visit(node, has_operands: true))
+    for operand in written.operands { mut pending.push(Visit(node: edit.resolve(operand), has_operands: false)) }
   }
-  self.name_of(edit, root)
+  self.find_name(root).ok_or(checking.Defect.UnknownOperand(root))
 }
 
-fn Rebuilding.compute_all(mut self, function: ssa.Function, edit: Edit, roots: List[tables.Id[ssa.Node]]) -> Option[List[tables.Id[ssa.Node]]]
+fn Rebuilding.compute_all(
+  mut self, function: ssa.Function, edit: Edit, roots: List[tables.Id[ssa.Node]],
+) -> Result[List[tables.Id[ssa.Node]], checking.Defect]
   uses RunForever
 {
   var named: List[tables.Id[ssa.Node]] = List.with_capacity(roots.length())
   for root in roots { mut named.push((mut self.compute(function, edit, root))?) }
-  Some(own named)
+  Ok(own named)
 }
 
-type Entered(parameters: List[tables.Id[ssa.Node]], effects: List[tables.Id[ssa.Node]])
-
-fn list_effects(edit: Edit, block: tables.Id[ssa.Block], effects: List[tables.Id[ssa.Node]]) -> List[tables.Id[ssa.Node]] {
-  var listed = copy edit.entering.get(block).unwrap_or([])
-  let entering = Set.from_elements(copy listed)
-  mut listed.append(effects.filter(fn(node) { !edit.removed.contains(node) && !entering.contains(node) }))
-  own listed
+fn Rebuilding.compute_block(
+  mut self, function: ssa.Function, edit: Edit, key: tables.Id[ssa.Block], block: ssa.Block,
+) -> Result[ssa.Block, checking.Defect]
+  uses RunForever
+{
+  let (parameters, effects, exit: written) = block
+  let exit = edit.exits.get(key).unwrap_or(written)
+  let entered = (mut self.compute_all(function, edit, parameters))?
+  let listed = (mut self.compute_all(function, edit, edit.list_effects(key, effects)))?
+  let operands = (mut self.compute_all(function, edit, exit.operands))?
+  var edges: List[ssa.Edge] = List.with_capacity(exit.edges.length())
+  for (target, arguments) in exit.edges {
+    mut edges.push(ssa.Edge(target, arguments: (mut self.compute_all(function, edit, arguments))?))
+  }
+  Ok(ssa.Block(parameters: own entered, effects: own listed, exit: ssa.Exit(kind: copy exit.kind, own operands, own edges)))
 }
 
-public fn apply(function: ssa.Function, edit: Edit) -> Option[ssa.Function]
+fn number_reachable(function: ssa.Function, edit: Edit) -> tables.Table[ssa.Block, Option[tables.Id[ssa.Block]]]
+  ensures result.length() == function.blocks().length()
+{
+  let blocks = function.blocks()
+  var walk = graph_walks.Walk.over(blocks.length())
+  mut walk.enter(0)
+  var is_reached: tables.Table[ssa.Block, Bool] = tables.Table.filled(false, count: blocks.length())
+  while mut walk.advance() is Some(position)
+    invariant walk.count() == blocks.length() && is_reached.length() == blocks.length()
+    decreases walk.remaining()
+  {
+    let block = blocks.key(position)
+    mut is_reached.set(block, true)
+    proof let remaining = walk.remaining()
+    for edge in edit.exits.get(block).unwrap_or(blocks.at(block).exit).edges
+      invariant walk.count() == blocks.length() && walk.remaining() == remaining
+    {
+      mut walk.enter(edge.target.index)
+    }
+  }
+  var numbers: List[Option[tables.Id[ssa.Block]]] = List.with_capacity(blocks.length())
+  var next: UInt64 = 0
+  for position in 0..blocks.length()
+    invariant numbers.length() == position && next <= position && is_reached.length() == blocks.length()
+  {
+    let is_kept = copy is_reached.at(is_reached.key(position))
+    mut numbers.push(if is_kept { Some(tables.Id(next)) } else { None })
+    if is_kept { next += 1 }
+  }
+  tables.Table.from(own numbers)
+}
+
+fn rename_targets(exit: mut ssa.Exit, numbers: tables.Table[ssa.Block, Option[tables.Id[ssa.Block]]]) {
+  exit.edges = exit.edges.filter_map(fn((target, arguments)) {
+    if !numbers.has(target) { return None }
+    Some(ssa.Edge(target: (copy numbers.at(target))?, arguments: copy arguments))
+  })
+}
+
+public fn apply(function: ssa.Function, edit: Edit) -> Result[ssa.Function, checking.Defect]
   uses RunForever
 {
   let blocks = function.blocks()
+  let numbers = number_reachable(function, edit)
   var rebuilding = Rebuilding(nodes: tables.Table.from([]), names: tables.Table.filled(None, count: function.nodes().length()))
-  var entered: List[Entered] = []
-  var exits: List[ssa.Exit] = []
-  for position in 0..blocks.length()
-    invariant entered.length() == position && exits.length() == position
-  {
+  var rebuilt: List[ssa.Block] = List.with_capacity(blocks.length())
+  for position in 0..blocks.length() {
     let key = blocks.key(position)
-    let (parameters, effects, exit: written) = blocks.at(key)
-    let exit = edit.exits.get(key).unwrap_or(written)
-    let named = mut rebuilding.compute_all(function, edit, parameters)?
-    let kept = mut rebuilding.compute_all(function, edit, list_effects(edit, key, effects))?
-    let operands = mut rebuilding.compute_all(function, edit, exit.operands)?
-    mut entered.push(Entered(parameters: own named, effects: own kept))
-    mut exits.push(ssa.Exit(kind: copy exit.kind, own operands, edges: copy exit.edges))
+    if numbers.at(key) is None { continue }
+    var block = (mut rebuilding.compute_block(function, edit, key, blocks.at(key)))?
+    rename_targets(mut block.exit, numbers)
+    mut rebuilt.push(own block)
   }
-  var rebuilt: List[ssa.Block] = []
-  for (parameters, effects), exit in entered.zip(exits) {
-    var edges: List[ssa.Edge] = []
-    for (target, arguments) in exit.edges {
-      mut edges.push(ssa.Edge(target, arguments: mut rebuilding.compute_all(function, edit, arguments)?))
-    }
-    mut rebuilt.push(ssa.Block(
-      parameters: copy parameters, effects: copy effects,
-      exit: ssa.Exit(kind: copy exit.kind, operands: copy exit.operands, own edges),
-    ))
-  }
-  ssa.Function.create(copy function.signature(), slots: copy function.slots(), nodes: own rebuilding.nodes, blocks: tables.Table.from(own rebuilt))
+  ssa.Function.create(
+    copy function.signature(), slots: copy function.slots(), nodes: own rebuilding.nodes, blocks: tables.Table.from(own rebuilt),
+  )
 }
