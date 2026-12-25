@@ -1,6 +1,7 @@
 use backend.program_optimization.direct_calls
 use backend.program_optimization.parameters as unread_parameters
 use backend.program_optimization.reentrancy
+use backend.program_optimization.returned_arguments
 use backend.program_optimization.shared_copies
 use backend.program_optimization.splicing
 use backend.program_optimization.times as time_measures
@@ -748,6 +749,12 @@ test "a tail call passes only the parameters that its callee reads" uses Panic, 
   assert optimized[helper(2)].blocks().entries()[0].exit.operands.length() == 1
 }
 
+fn keep_results(name: symbol.Symbol, function: ssa.Function) -> unread_parameters.Body
+  views function
+{
+  unread_parameters.Body(name, function, returned: List.filled(None, count: function.signature().result_count()), is_retained: false)
+}
+
 test "a parameter that a tail call only passes around a cycle is unread" uses Panic, RunForever {
   let binary = describe([word, word], signature.Outcome.Returns([signature.ScalarResult.Plain(word)]))
   let forward_to = fn(called: symbol.Symbol) {
@@ -758,14 +765,14 @@ test "a parameter that a tail call only passes around a cycle is unread" uses Pa
   }
   let (first, second) = (forward_to(helper(2)), forward_to(helper(1)))
   assert unread_parameters.find_unread([
-    unread_parameters.NamedFunction(name: helper(1), function: first), unread_parameters.NamedFunction(name: helper(2), function: second),
+    keep_results(helper(1), first), keep_results(helper(2), second),
   ]) == [[false, true], [false, true]]
 }
 
 test "a parameter that a declared effect names stays although no body reads it" uses Panic, RunForever {
   let described = declare(describe([pointer, word], signature.Outcome.Returns([])), signature.Access.Read)
   let function = define(described, slots: [], [], [returning([], [])])
-  assert unread_parameters.find_unread([unread_parameters.NamedFunction(name: helper(1), function)]) == [[false, true]]
+  assert unread_parameters.find_unread([keep_results(helper(1), function)]) == [[false, true]]
 }
 
 test "a function that C calls receives what C passes, whether it reads it or not" uses Panic, RunForever {
@@ -774,7 +781,7 @@ test "a function that C calls receives what C passes, whether it reads it or not
     if !signature.admits(convention, parameters.length()) { Panic.crash("the convention does not take two words") }
     let described = signature.Signature.create(convention, parameters, signature.Outcome.Returns([]))
     let function = define(described, slots: [], [], [returning([], [])])
-    unread_parameters.find_unread([unread_parameters.NamedFunction(name: helper(1), function)])
+    unread_parameters.find_unread([keep_results(helper(1), function)])
   }
   assert find(signature.Convention.Native) == [[true, true]]
   assert find(signature.Convention.Foreign) == [[false, false]]
@@ -1399,5 +1406,139 @@ test "an object that only an entry of the allocator writes varies in a program t
   for routine in routines.allocator_entries {
     let writes = Named(name: routine, function: use_cell([node(ssa.Operator.Store(word), [1, 0])], effects: [4]))
     assert read_cell([allocates, writes], addressed: []) is None
+  }
+}
+
+fn plain_pair() -> signature.Signature {
+  describe([word, word], signature.Outcome.Returns([signature.ScalarResult.Plain(word), signature.ScalarResult.Plain(word)]))
+}
+
+fn result_at(call: UInt64, position: UInt64) -> ssa.Node { node(ssa.Operator.Result(position, type: word), [call]) }
+
+fn mix_and_give_back(given_back: List[UInt64], length: UInt64) -> ssa.Function
+  uses Panic
+{
+  var nodes = [argument(0), argument(1), low_byte(0)]
+  mut nodes.append(mix(argument: 0, first: 3, length))
+  let computed = 2 + length
+  define(plain_pair(), slots: [], nodes, [
+    block([], [], ssa.ExitKind.Branch, [2], [Way(target: 1, arguments: []), Way(target: 2, arguments: [])]),
+    returning([], [computed, given_back[0]]), returning([], [0, given_back[1]]),
+  ])
+}
+
+fn use_pair(called: symbol.Symbol) -> ssa.Function
+  uses Panic
+{
+  var nodes = [argument(0), constant(77), combine(meaning.IntegerBinary.Multiply, 0, 1)]
+  mut nodes.append([
+    call(called, plain_pair(), [0, 2]), result_at(3, position: 0), result_at(3, position: 1), combine(meaning.IntegerBinary.ExclusiveOr, 5, 2),
+    call(called, plain_pair(), [4, 2]), result_at(7, position: 0), result_at(7, position: 1), combine(meaning.IntegerBinary.Add, 8, 9),
+    combine(meaning.IntegerBinary.Add, 10, 6),
+  ])
+  define(unary(), slots: [], nodes, [returning([3, 7], [11])])
+}
+
+fn count_results(function: ssa.Function) -> UInt64 { signature.result_count(function.signature().outcome()) }
+
+test "a result that is the same argument at each return is gone from the function and from its calls" uses Panic, RunForever, Tasks {
+  let optimized = optimize([Named(name: entry, function: use_pair(helper(1))), Named(name: helper(1), function: mix_and_give_back([1, 1], length: 200))])
+  assert count_results(optimized[helper(1)]) == 1
+  assert optimized[helper(1)].signature().parameters().length() == 1
+  assert !optimized[entry].nodes().entries().any(fn(entry) { entry.operator is Result(position: 1, ..) })
+}
+
+test "a result that is another argument at one return stays" uses Panic, RunForever, Tasks {
+  let optimized = optimize([Named(name: entry, function: use_pair(helper(1))), Named(name: helper(1), function: mix_and_give_back([1, 0], length: 200))])
+  assert count_results(optimized[helper(1)]) == 2
+}
+
+test "a function whose address is taken keeps a result, and its direct calls read the argument" uses Panic, RunForever, Tasks {
+  let optimized = optimize_with([
+    Named(name: entry, function: use_pair(helper(1))), Named(name: helper(1), function: mix_and_give_back([1, 1], length: 200)),
+  ], addressed: [helper(1)])
+  assert count_results(optimized[helper(1)]) == 2 && optimized[helper(1)].signature().parameters().length() == 2
+  assert !optimized[entry].nodes().entries().any(fn(entry) { entry.operator is Result(position: 1, ..) })
+}
+
+fn descend(next: symbol.Symbol, passed: UInt64, ends_in_tail_call: Bool) -> ssa.Function
+  uses Panic
+{
+  var nodes = [argument(0), argument(1), low_byte(0), constant(1), combine(meaning.IntegerBinary.Subtract, 0, 3)]
+  mut nodes.append(mix(argument: 4, first: 5, length: 200))
+  let calling = nodes.length()
+  let ending = if ends_in_tail_call {
+    block([], [], ssa.ExitKind.TailCall(callee: name(next, plain_pair()), site: None), [4, passed], [])
+  } else {
+    mut nodes.append([
+      call(next, plain_pair(), [4, passed]), result_at(calling, position: 0), result_at(calling, position: 1),
+      combine(meaning.IntegerBinary.ExclusiveOr, calling + 1, calling - 1),
+    ])
+    returning([calling], [calling + 3, calling + 2])
+  }
+  define(plain_pair(), slots: [], nodes, [
+    block([], [], ssa.ExitKind.Branch, [2], [Way(target: 1, arguments: []), Way(target: 2, arguments: [])]), own ending, returning([], [0, 1]),
+  ])
+}
+
+test "an argument that goes around a cycle of calls and comes back is no result" uses Panic, RunForever, Tasks {
+  for ends_in_tail_call in [false, true] {
+    let optimized = optimize([
+      Named(name: entry, function: use_pair(helper(1))), Named(name: helper(1), function: descend(helper(2), passed: 1, ends_in_tail_call)),
+      Named(name: helper(2), function: descend(helper(1), passed: 1, ends_in_tail_call)),
+    ])
+    assert count_results(optimized[helper(1)]) == 1 && optimized[helper(1)].signature().parameters().length() == 1
+    let changed = optimize([
+      Named(name: entry, function: use_pair(helper(1))), Named(name: helper(1), function: descend(helper(2), passed: 1, ends_in_tail_call)),
+      Named(name: helper(2), function: descend(helper(1), passed: 4, ends_in_tail_call)),
+    ])
+    assert count_results(changed[helper(1)]) == 2
+  }
+}
+
+test "a tail call whose callee loses a result that the caller keeps becomes a call and a return" uses Panic, RunForever, Tasks {
+  let forwards = define(plain_pair(), slots: [], [argument(0), argument(1)], [
+    block([], [], ssa.ExitKind.TailCall(callee: name(helper(1), plain_pair()), site: None), [0, 1], []),
+  ])
+  let optimized = optimize_with([
+    Named(name: entry, function: use_pair(helper(2))), Named(name: helper(2), function: own forwards),
+    Named(name: helper(1), function: mix_and_give_back([1, 1], length: 200)),
+  ], addressed: [helper(2)])
+  assert count_results(optimized[helper(1)]) == 1 && count_results(optimized[helper(2)]) == 2
+  assert optimized[helper(2)].blocks().entries().all(fn(entered) { !(entered.exit.kind is TailCall(..)) })
+}
+
+test "a result that only the calls of a cycle give back is an argument if one return names it" uses Panic, RunForever {
+  let find = fn(last: UInt64) {
+    let (first, second) = (descend(helper(2), passed: 1, ends_in_tail_call: true), descend(helper(1), passed: last, ends_in_tail_call: false))
+    returned_arguments.find_returned_arguments([
+      unread_parameters.NamedFunction(name: helper(1), function: first), unread_parameters.NamedFunction(name: helper(2), function: second),
+    ])
+  }
+  assert find(1) == [[None, Some(1)], [None, Some(1)]]
+  assert find(4) == [[None, None], [None, None]]
+}
+
+fn call_and_return_second(ends_in_tail_call: Bool) -> ssa.Function
+  uses Panic
+{
+  if ends_in_tail_call {
+    return define(plain_pair(), slots: [], [argument(0), argument(1)], [
+      block([], [], ssa.ExitKind.TailCall(callee: name(helper(2), plain_pair()), site: None), [0, 1], []),
+    ])
+  }
+  define(plain_pair(), slots: [], [argument(0), argument(1), call(helper(2), plain_pair(), [0, 1]), result_at(2, position: 1)], [returning([2], [0, 3])])
+}
+
+test "an argument that stands for a result is read, and one that only its own result reads is not" uses Panic, RunForever {
+  let gives_back = mix_and_give_back([1, 1], length: 5)
+  let returned: List[Option[UInt64]] = [None, Some(1)]
+  for ends_in_tail_call in [false, true] {
+    let calls = call_and_return_second(ends_in_tail_call)
+    for is_retained in [false, true] {
+      assert unread_parameters.find_unread([
+        keep_results(helper(1), calls), unread_parameters.Body(name: helper(2), function: gives_back, returned: copy returned, is_retained),
+      ]) == [[false, false], [false, !is_retained]]
+    }
   }
 }
