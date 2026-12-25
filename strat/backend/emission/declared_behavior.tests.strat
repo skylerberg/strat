@@ -6,6 +6,7 @@ use backend.examples
 use backend.meaning
 use backend.scalar
 use backend.signature
+use backend.signature.scalar_functions
 use backend.ssa
 
 let pointer: scalar.Scalar = scalar.Scalar.Pointer
@@ -91,6 +92,40 @@ test "a load through a parameter needs a declared read" uses Panic {
   assert check(takes([pointer], [examples.effect_on(parameter: 0, [], signature.Access.Read)]), load) is None
 }
 
+test "memory of a parameter is external memory only if the two are declared to alias" uses Panic {
+  let load = fn(writer: mut emission.Writer, parameters: List[ssa.ValueId]) {
+    let _ = mut writer.load(word, mut writer.enter_memory(ssa.RegionRoot.External, parameters[0]))
+    mut writer.return_values([])
+  }
+  let receive = fn(is_retained: Bool) {
+    let object = scalar_functions.PointedMemory.Object(signature.Access.Read)
+    scalar_functions.describe(
+      signature.Convention.Native, [scalar_functions.Passed.Pointer(memory: object, is_retained)],
+      scalar_functions.Returned.Nothing, signature.ExternalAccess.Written,
+    )
+  }
+  assert check(receive(false), load) is Some(Alias(..))
+  assert check(receive(true), load) is None
+}
+
+test "memory that a function consumes becomes external memory" uses Panic {
+  let release = fn(writer: mut emission.Writer, parameters: List[ssa.ValueId]) {
+    mut writer.discard(mut writer.name_root(ssa.RegionRoot.ParameterMemory(0)))
+    store_word(mut writer, mut writer.enter_memory(ssa.RegionRoot.External, parameters[0]))
+    mut writer.return_values([])
+  }
+  let consumed = examples.effect_on(parameter: 0, [], signature.Access.Consume)
+  assert check(takes([pointer], [own consumed, copy external]), release) is None
+}
+
+test "a function returns the address of a parameter only if its result is declared to point there" uses Panic {
+  let give_back = fn(writer: mut emission.Writer, parameters: List[ssa.ValueId]) {
+    mut writer.return_values([parameters[0]])
+  }
+  assert check(returns_pointer([pointer], signature.Source.Fresh), give_back) is Some(Alias(..))
+  assert check(returns_pointer([pointer], signature.Source.Within(reach(signature.Root.Parameter(0)))), give_back) is None
+}
+
 test "a declared change of one field does not declare a change of another" uses Panic {
   let field = [signature.PathStep.Bytes(offset: 0, length: 8)]
   let store = fn(writer: mut emission.Writer, parameters: List[ssa.ValueId]) {
@@ -116,11 +151,13 @@ test "a free of a parameter's memory needs a declared consumption" uses Panic {
 
 test "a store to external memory needs a declared external write" uses Panic {
   let store = fn(writer: mut emission.Writer, parameters: List[ssa.ValueId]) {
-    store_word(mut writer, mut writer.enter_memory(ssa.RegionRoot.External, parameters[0]))
+    let conversion = meaning.Conversion.IntegerToPointer
+    let address = mut writer.compute(ssa.Operation.Convert(conversion, value: parameters[0]))
+    store_word(mut writer, mut writer.enter_memory(ssa.RegionRoot.External, address))
     mut writer.return_values([])
   }
-  assert check(takes([pointer], []), store) is Some(Access(action: Change, ..))
-  assert check(takes([pointer], [copy external]), store) is None
+  assert check(takes([word], []), store) is Some(Access(action: Change, ..))
+  assert check(takes([word], [copy external]), store) is None
 }
 
 test "a store through a pointer that a slot holds is a change of the memory that it was taken from" uses Panic {
@@ -132,6 +169,125 @@ test "a store through a pointer that a slot holds is a change of the memory that
   let written = examples.effect_on(parameter: 0, [], signature.Access.Write)
   assert check(takes([pointer], [own read]), store) is Some(Access(action: Change, origin: (root: ParameterMemory(0), ..), ..))
   assert check(takes([pointer], [own written]), store) is None
+}
+
+let viewed_by_first_element: List[signature.PathStep] = [
+  signature.PathStep.Elements, signature.PathStep.Bytes(offset: 0, length: 8), signature.PathStep.Pointee,
+]
+
+type Ended = Buffer | Viewed
+
+fn end_buffer_of_views(ended: Ended, is_partly_owned: Bool) -> Option[declared_behavior.Undeclared]
+  uses Panic
+{
+  let read = examples.effect_on(parameter: 0, [], signature.Access.Read)
+  check(takes([pointer], [own read]), fn(writer, parameters) {
+    let list = mut writer.reserve(ssa.Slot(bytes: 24, alignment: 8))
+    let buffer = mut writer.load_pointee(list, offset: 0, held)
+    let contents = mut writer.extend_reach(buffer.place(), [signature.PathStep.Elements, signature.PathStep.Pointee])
+    mut writer.relate(contents, mut writer.reach(enter(mut writer, parameters, 0).place()))
+    if is_partly_owned { mut writer.mark_partly_owned(contents) }
+    let memory = match ended {
+      Buffer => buffer
+      Viewed => mut writer.load_pointee(buffer, offset: 0, viewed_by_first_element)
+    }
+    mut writer.free(memory, mut writer.compute(ssa.Operation.Constant(type: word, bits: 8)), origin: None)
+    mut writer.return_values([])
+  })
+}
+
+test "a list of views into a parameter ends its own buffer and not the viewed memory" uses Panic {
+  assert end_buffer_of_views(Ended.Buffer, is_partly_owned: false) is None
+  assert end_buffer_of_views(Ended.Viewed, is_partly_owned: false)
+    is Some(Access(action: End, origin: (root: ParameterMemory(0), ..), ..))
+}
+
+fn call_with_slot_of_parameter(callee: signature.Signature, is_copied: Bool) -> Option[declared_behavior.Undeclared]
+  uses Panic
+{
+  let read = examples.effect_on(parameter: 0, [], signature.Access.Read)
+  check(takes([pointer], [own read]), fn(writer, parameters) {
+    let first = mut writer.reserve(ssa.Slot(bytes: 8, alignment: 8))
+    let second = mut writer.reserve(ssa.Slot(bytes: 8, alignment: 8))
+    let entered = enter(mut writer, parameters, 0)
+    mut writer.relate(mut writer.extend_reach(first.place(), held), mut writer.reach(entered.place()))
+    mut writer.relate(mut writer.extend_reach(second.place(), held), mut writer.extend_reach(first.place(), held))
+    let (address, place) = if is_copied { (second.address(), second.place()) } else { (first.address(), first.place()) }
+    let arguments = [naming.Argument.Pointing(value: address, referents: [naming.Referent.Start(place)])]
+    let called = instructions.Callee.Declared(examples.import_function("replace", copy callee))
+    if !instructions.accepts(called, arguments, result_count: 0) { Panic.crash("the callee takes other arguments") }
+    let _ = mut writer.call(own called, own arguments, results: [], origin: None)
+    mut writer.return_values([])
+  })
+}
+
+test "a callee that replaces the memory of a slot does not own a parameter's memory that the slot points to" uses Panic {
+  let replaced = examples.effect_on(parameter: 0, held, signature.Access.FreePart)
+  let replaces = takes([pointer], [own replaced])
+  assert call_with_slot_of_parameter(replaces, is_copied: false) is Some(Access(action: End, ..))
+  assert call_with_slot_of_parameter(replaces, is_copied: true) is Some(Access(action: End, ..))
+}
+
+fn end_replaced_buffer_of_views(callee: signature.Signature) -> Option[declared_behavior.Undeclared]
+  uses Panic
+{
+  let read = examples.effect_on(parameter: 0, [], signature.Access.Read)
+  check(takes([pointer], [own read]), fn(writer, parameters) {
+    let list = mut writer.reserve(ssa.Slot(bytes: 24, alignment: 8))
+    let buffer = mut writer.load_pointee(list, offset: 0, held)
+    let contents = mut writer.extend_reach(buffer.place(), [signature.PathStep.Elements, signature.PathStep.Pointee])
+    mut writer.relate(contents, mut writer.reach(enter(mut writer, parameters, 0).place()))
+    let other = mut writer.reserve(ssa.Slot(bytes: 24, alignment: 8))
+    mut writer.relate(mut writer.extend_reach(other.place(), held), mut writer.reach(buffer.place()))
+    let arguments = [naming.Argument.Pointing(value: list.address(), referents: [naming.Referent.Start(list.place())])]
+    let called = instructions.Callee.Declared(examples.import_function("push", copy callee))
+    if !instructions.accepts(called, arguments, result_count: 0) { Panic.crash("the callee takes other arguments") }
+    let _ = mut writer.call(own called, own arguments, results: [], origin: None)
+    mut writer.free(buffer, mut writer.compute(ssa.Operation.Constant(type: word, bits: 8)), origin: None)
+    mut writer.return_values([])
+  })
+}
+
+test "a buffer that a callee may have allocated is ended although another local points to all that it reaches" uses Panic {
+  let replaces = takes([pointer], [examples.effect_on(parameter: 0, held, signature.Access.FreePart)])
+  let reads = takes([pointer], [examples.effect_on(parameter: 0, held, signature.Access.Read)])
+  assert end_replaced_buffer_of_views(replaces) is None
+  assert end_replaced_buffer_of_views(reads) is Some(Access(action: End, ..))
+}
+
+fn call_through_words(
+  effect: signature.Access, callee: signature.Signature, reserve: fn(mut emission.Writer, ssa.Slot) -> emission.Memory, is_lent: Bool,
+) -> Option[declared_behavior.Undeclared]
+  uses Panic
+{
+  check(takes([pointer], [examples.effect_on(parameter: 0, [], effect)]), fn(writer, parameters) {
+    let entered = enter(mut writer, parameters, 0)
+    let words = reserve(mut writer, ssa.Slot(bytes: 8, alignment: 8))
+    mut writer.store(words, entered.address())
+    mut writer.relate(mut writer.extend_reach(words.place(), held), mut writer.reach(entered.place()))
+    if is_lent { mut writer.lend_mutably(entered.place()) }
+    let arguments = [naming.Argument.Pointing(value: words.address(), referents: [naming.Referent.Start(words.place())])]
+    let called = instructions.Callee.Declared(examples.import_function("operate", copy callee))
+    if !instructions.accepts(called, arguments, result_count: 0) { Panic.crash("the callee takes other arguments") }
+    let _ = mut writer.call(own called, own arguments, results: [], origin: None)
+    mut writer.return_values([])
+  })
+}
+
+test "a callee changes what a constant record holds only as far as the record's writer lends it" uses Panic {
+  let read = signature.Access.Read
+  let write = signature.Access.Write
+  let changes = takes([pointer], [examples.effect_on(parameter: 0, held, signature.Access.FreePart)])
+  let constant = fn(writer: mut emission.Writer, slot: ssa.Slot) { mut writer.reserve_constant(slot) }
+  let variable = fn(writer: mut emission.Writer, slot: ssa.Slot) { mut writer.reserve(slot) }
+  assert call_through_words(read, changes, constant, is_lent: false) is None
+  assert call_through_words(read, changes, constant, is_lent: true) is Some(Access(action: Change, ..))
+  assert call_through_words(write, changes, constant, is_lent: true) is None
+  assert call_through_words(read, changes, variable, is_lent: false) is Some(Access(action: End, ..))
+}
+
+test "elements that own memory beside their views end what they own" uses Panic {
+  assert end_buffer_of_views(Ended.Viewed, is_partly_owned: true) is None
 }
 
 test "a slot that holds one of two pointers is changed through the one that may be changed" uses Panic {

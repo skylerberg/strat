@@ -675,7 +675,7 @@ test "sum types and Option" {
 | `name` | Anything, binds `name` (bare names *always* bind variables, never constants) |
 | `200`, `true`, `"text"` | That literal |
 | `400..=499` | Inclusive integer or character range |
-| `301 \| 302` | Either pattern (both branches must bind the same names, with the same types and modes) |
+| `301 \| 302` | Either pattern (both branches must bind the same names, with the same types, and with the same modes unless the type is `Plain`) |
 | `Some(v)`, `Move(x, y)` | Variant, binding fields by name (`Move(x: col, ..)` renames / skips) |
 | `(x, y)` / `low, high` | Record fields by name, or tuple type fields by position (`(low: a, ..)` by name) |
 | `http.ok`, `Config.quiet` | Constant, qualified by its module or type |
@@ -1132,6 +1132,12 @@ evaluates the implementation once and borrows it once. Separate groups with
 commas. Only the selected implementations determine the required access and
 the capabilities the enclosing scope must supply through their `uses` clauses.
 Implementing `Tasks` on the same type does not grant a method access to `Tasks`.
+
+An operation can declare `uses` as well. The caller of the operation supplies
+that capability. The scope of the `provide` supplies a capability that the
+`impl` declares, also where the operation declares it too. An implementation
+with a `mut self` method cannot provide an operation that uses a capability of
+its caller, because that capability could reach the implementation again.
 
 A `provide` block holds each implementation for the entire block. A named
 implementation is borrowed for reading, `mut` borrows it exclusively, and
@@ -1968,6 +1974,8 @@ Executable code resolves these names as ordinary values.
 | `old(expr)` | Entry value of `expr` in `ensures` and `cost` |
 | `identical(a, b)` | Value identity for any type |
 | `xs.model()` | Mathematical `Sequence`, `FiniteSet`, or `FiniteMap` view of a collection |
+
+A quantifier in code evaluates its collection once, before the first element.
 
 Collection equality agrees with equality of the models. A `Sequence` compares
 elements in order. A `FiniteSet` compares elements regardless of order. A
