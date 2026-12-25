@@ -370,11 +370,13 @@ place passed:
 | `item: own String` | `keep(own item)` | Takes ownership from caller |
 
 A read-only `List` parameter accepts a `List`, literal, `Array`, or slice
-(`numbers[1..]`). A `mut` parameter accepts a slice (`mut numbers[1..]`) when
-the function's `modifies numbers[..]` contract guarantees its length does not
-change ([Chapter 4](#preconditions-postconditions-and-modifies)). A mode
-keyword applies to the longest leading place: `mut config.servers.sort()` passes
-`config.servers` as `mut`.
+(`numbers[1..]`). An `Array` also converts wherever a `view List` is required,
+such as a result, a field, or a branch of a conditional. A `mut` parameter
+accepts a slice (`mut numbers[1..]`) when the function's `modifies numbers[..]`
+contract guarantees its length does not change ([Chapter
+4](#preconditions-postconditions-and-modifies)). A mode keyword applies to the
+longest leading place: `mut config.servers.sort()` passes `config.servers` as
+`mut`.
 
 ```strat
 fn has_negative(numbers: List[Int64]) -> Bool {
