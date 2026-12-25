@@ -1,0 +1,162 @@
+use backend.callables
+use backend.emission.function_bodies
+use backend.emission.shapes
+use backend.emission.specialization as body_specialization
+use backend.generation
+use backend.lowering.generated
+use backend.routines
+use backend.scalar
+use backend.ssa
+use backend.symbol
+use core.identity
+use database
+use pipeline.codegen_database
+use pipeline.frontend
+use pipeline.whole_programs
+use specialization
+use standard.tasks
+use support.path
+
+let scheduler_of_atomics: String = """
+  use standard.capabilities
+  use standard.intrinsic
+  type SystemTasks()
+  impl capability Tasks for SystemTasks uses capabilities.System {
+    fn open(self) -> UInt64 { 1 }
+    fn spawn(self, task_group: UInt64, work: own fn(UInt64), item: UInt64) -> Bool { false }
+    fn join(self, task_group: UInt64) { let _ = intrinsic.atomic_load(task_group) }
+    fn cancel(self, task_group: UInt64) -> Bool { false }
+    fn cancelled(self) -> Bool { false }
+    fn lock(self, mutex: UInt64) { let _ = intrinsic.atomic_exchange(mutex, desired: 1) }
+    fn unlock(self, mutex: UInt64) { let _ = intrinsic.atomic_exchange(mutex, desired: 0) }
+  }
+  """
+
+let cells: String = """
+  use standard.intrinsic
+  public opaque type Cell(state: intrinsic.Shared[UInt32])
+  public fn Cell.new(state: UInt32) -> Cell { Cell(state: intrinsic.shared_new(state)) }
+  public fn Cell.read(self) -> UInt32 uses Tasks {
+    intrinsic.shared_update(self.state, input: 0, change: fn(state, _) { state })
+  }
+  """
+
+fn find_method_table(reached: whole_programs.Reached, capability: identity.DefinitionId.Capability) -> symbol.Symbol
+  uses Panic
+{
+  for implementation, declared in reached.inputs.definitions.implementations {
+    if declared.capability == capability {
+      return generated.Generated.MethodTable(implementation, arguments: []).symbol()
+    }
+  }
+  Panic.crash("the program implements the capability")
+}
+
+fn reach_main(source: String) -> whole_programs.Reached
+  uses Panic, RunForever
+{
+  var standard = whole_programs.make_standard_package()
+  mut standard.files.push(codegen_database.make_standard_file(["system", "tasks"], name: "tasks", text: scheduler_of_atomics))
+  mut standard.files.push(codegen_database.make_standard_file(["cells"], name: "cells", text: cells))
+  var store = database.Store.open_memory().expect("a store in memory")
+  var checked = codegen_database.check_and_lower_for_codegen(
+    mut store, [own standard, frontend.make_source_package("app", text: source)],
+  )
+  whole_programs.reach_function(mut store, mut checked, "main", seed: 1, worker_count: 2)
+}
+
+fn optimize(reached: whole_programs.Reached, name: String, bindings: List[shapes.ParameterBinding]) -> ssa.Draft
+  uses Panic, RunForever
+{
+  let function = callables.instance_symbol(specialization.root(whole_programs.name_function(name)))
+  let whole = whole_programs.link_program(reached.lower_as_main(), reached.symbol())
+  var functions = copy whole.functions
+  var (name: shown, body) = copy functions[function]
+  body_specialization.bind(mut body, bindings)
+  mut functions.insert(function, function_bodies.Function(name: own shown, own body))
+  let roots = [reached.symbol(), function, routines.allocate_buffer, routines.free_buffer]
+  let program = generation.Program(own functions, linked: whole.linked, own roots)
+  let optimized = provide Tasks from tasks.SeededTasks.new(1) { generation.optimize_program(own program, worker_count: 1) }
+  copy whole_programs.list_drafts(optimized)[function]
+}
+
+fn describe_locked_provider(reached: whole_programs.Reached, name: String) -> shapes.Shape
+  uses Panic
+{
+  let module = path.ModulePath(package: path.Package(parts: ["app"]), modules: [])
+  let capability = identity.DefinitionId.Capability(
+    identity.make_definition_key(path.ItemPath.Top(module_path: own module, name: copy name)),
+  )
+  let provider = shapes.Shape.Record([None, Some(shapes.Shape.Static(find_method_table(reached, capability)))])
+  let table = generated.Generated.LockedTable(capability).symbol()
+  shapes.Shape.Record([None, Some(shapes.Shape.Static(table)), Some(own provider), None])
+}
+
+fn loads_state(draft: ssa.Draft, step: ssa.Step) -> Bool {
+  step is Load(output, ..)
+    && ssa.find_scalar_type(draft.values, output) == Some(scalar.Scalar.Integer(scalar.Width.Bits32))
+}
+
+fn expect_loads(draft: ssa.Draft, expected: UInt64)
+  uses Panic
+{
+  var count: UInt64 = 0
+  for block in draft.blocks { count += block.steps.count_where(fn(step) { loads_state(draft, step) }) }
+  if count != expected { Panic.crash("expected ${expected} loads of the state, got ${count}:\n${draft.print()}") }
+}
+
+test "two calls of an inlined method under a lock each load the guarded state" uses Panic, RunForever {
+  let reached = reach_main("""
+    capability Switch {
+      fn flip()
+      fn state() -> UInt32
+    }
+    type Lamp(state: UInt32)
+    impl capability Switch for Lamp {
+      fn flip(mut self) { self.state = self.state ^ 1 }
+      fn state(self) -> UInt32 { self.state }
+    }
+    fn compare() -> UInt32 uses Switch { Switch.state() ^ Switch.state() }
+    fn main() uses Tasks {
+      var lamp = Lamp(state: 0)
+      provide Switch from mut lamp {
+        concurrent {
+          Switch.flip()
+          { let _ = compare() }
+        }
+      }
+    }
+    """)
+  let locked = shapes.ParameterBinding(parameter: 0, shape: describe_locked_provider(reached, "Switch"))
+  expect_loads(optimize(reached, "compare", [own locked]), 2)
+}
+
+test "two reads of a shared value under its lock each load it" uses Panic, RunForever {
+  let reached = reach_main("""
+    use standard.cells
+    fn compare(cell: cells.Cell) -> UInt32 uses Tasks { cell.read() ^ cell.read() }
+    fn main() uses Tasks { let _ = compare(cells.Cell.new(1)) }
+    """)
+  expect_loads(optimize(reached, "compare", []), 2)
+}
+
+test "a variable that a task may write is loaded after the task group is joined" uses Panic, RunForever {
+  let reached = reach_main("""
+    fn compute(value: UInt32) -> UInt32 uses Tasks {
+      var changed = value
+      concurrent {
+        changed = value ^ 1
+        {}
+      }
+      changed
+    }
+    fn main() uses Tasks { let _ = compute(1) }
+    """)
+  let draft = optimize(reached, "compute", [])
+  expect_loads(draft, 1)
+  let steps = draft.blocks.flat_map(fn(block) { copy block.steps })
+  let loaded = steps.find_index(fn(step) { loads_state(draft, step) }).expect("the function loads the variable")
+  let joined = steps.find_index(fn(step) { step is Call(..) | AtomicLoad(..) }).expect("the function calls the scheduler")
+  let is_loaded_last = !steps[loaded..].any(fn(step) { step is Call(..) | AtomicLoad(..) })
+  if joined > loaded || !is_loaded_last { Panic.crash("the variable is loaded before the join:\n${draft.print()}") }
+}
