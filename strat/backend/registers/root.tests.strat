@@ -221,6 +221,17 @@ fn before(block: UInt64, step: UInt64, moves: List[Move]) -> InsertedTransfers {
   )
 }
 
+fn insert(listed: List[InsertedTransfers]) -> Insertions
+  uses Panic
+{
+  var insertions = Insertions(items: [])
+  for (point, transfers) in listed {
+    if !insertions.ends_by(point) { Panic.crash("the transfers before step ${point.before_step} of block ${point.block} come too late") }
+    mut insertions.append(point, copy transfers)
+  }
+  insertions
+}
+
 fn split_locations(step: Step, locations: List[Location]) -> StepLocations {
   var registers: List[PhysicalRegister] = []
   var places: List[Location] = []
@@ -273,30 +284,40 @@ fn violation_from(
 
 type Holding(location: Location, register: VirtualRegister)
 
-fn claim_block(listed: mut List[claims.Claim], register: VirtualRegister, block: UInt64) {
-  let count = listed.length()
-  if count > 0 && listed[count - 1].register == register && listed[count - 1].last < block && block - listed[count - 1].last == 1 {
-    listed[count - 1].last = block
-  } else {
-    mut listed.push(claims.Claim(register, first: block, last: block))
-  }
+fn claim_block(claimed: mut List[claims.Claims], index: UInt64, register: VirtualRegister, block: UInt64)
+  uses Panic
+  requires block < UInt64.maximum && (forall i in 0..claimed.length() => claimed[i].precede(block + 1))
+  ensures claimed.length() == old(claimed.length()) && (forall i in 0..claimed.length() => claimed[i].precede(block + 1))
+{
+  if !claimed[index].precede(block) { Panic.crash("a location holds two values at the entry of block ${block}") }
+  mut claimed[index].hold(register, first: block, last: block)
 }
 
 fn certify(entries: List[List[Holding]]) -> claims.Certificate
   uses Panic
+  ensures result.numbering.of.length() == entries.length()
 {
-  var certificate = claims.Certificate(
-    registers: List.filled([], count: physical_count), slots: [[], []], numbering: List.generate(entries.length(), fn(block) { block }),
-  )
-  for block, listed in entries.enumerate() {
-    for (location, register) in listed {
+  let unclaimed = claims.Claims(items: [])
+  var in_registers = List.filled(unclaimed, count: physical_count)
+  var in_slots = [copy unclaimed, copy unclaimed]
+  for block, listed in entries.enumerate()
+    invariant forall i in 0..in_registers.length() => in_registers[i].precede(visited.length())
+    invariant forall i in 0..in_slots.length() => in_slots[i].precede(visited.length())
+  {
+    for (location, register) in listed
+      invariant forall i in 0..in_registers.length() => in_registers[i].precede(block + 1)
+      invariant forall i in 0..in_slots.length() => in_slots[i].precede(block + 1)
+    {
       match location {
-        InRegister(physical) => claim_block(mut certificate.registers[masks.number_of(physical)], register, block)
-        InSpillSlot(slot) => claim_block(mut certificate.slots[slot], register, block)
+        InRegister(physical) => claim_block(mut in_registers, masks.number_of(physical), register, block)
+        InSpillSlot(slot) => claim_block(mut in_slots, slot, register, block)
       }
     }
   }
-  certificate
+  claims.Certificate(
+    registers: own in_registers, slots: own in_slots,
+    numbering: claims.BlockNumbers(of: List.generate(entries.length(), fn(block) { block })),
+  )
 }
 
 fn violation_in(
@@ -344,12 +365,14 @@ fn violation_in_frames(
     ) })
   let proposal = Proposal(
     operands: own located,
-    transfers: copy transfers,
+    transfers: insert(transfers),
     spill_slots: [RegisterClass.General, RegisterClass.General],
     occupied: problem.general | problem.floating_point,
     own frames,
   )
   let accepted = problem.accept()
+  if certificate.numbering.of.length() != accepted.blocks.length() { Panic.crash("the certificate describes other blocks") }
+  if certificate.slots.length() != proposal.spill_slots.length() { Panic.crash("the certificate describes other slots") }
   match checking.check(accepted, checking.Proposed(
       own proposal, own certificate, own states,
     )) {
@@ -450,6 +473,31 @@ test "an operand in a fixed register shares it with no other output" uses Panic 
     == Some(checking.Violation.BrokenConstraint(point: MovePoint(block: 0, before_step: 0), operand: position))
 }
 
+fn broken_fixed(step: UInt64) -> Option[checking.Violation] {
+  Some(checking.Violation.BrokenConstraint(point: MovePoint(block: 0, before_step: step), operand: checking.OperandPosition.Fixed(0)))
+}
+
+test "a fixed register written early holds no operand that the step reads, wherever it is" uses Panic {
+  let violation_reading = fn(constraint: Constraint, location: Location) {
+    let blocks = [returning([], steps: [define(0), step([writes_early(1, fixed(1)), reads(0, constraint)])])]
+    let moves = [before(block: 0, step: 1, moves: [copying(at(0), target: at(1))])]
+    violation_of(blocks, operands: [[[at(0)], [location]]], moves)
+  }
+  assert violation_reading(any, at(1)) == broken_fixed(step: 1) && violation_reading(any, at(0)) is None
+  assert violation_reading(Constraint.AnyLocation, at(1)) == broken_fixed(step: 1)
+  assert violation_reading(Constraint.AnyLocation, at(0)) is None
+}
+
+test "a fixed operand in a preserved register needs a frame" uses Panic {
+  let problem = general_problem(count: 1, blocks: [returning([], steps: [step([writes(0, fixed(3))])])])
+    with (callee_saved: mask_of(physical(3)))
+  let violation_with = fn(frame: BlockFrame) {
+    violation_in_frames(problem, operands: [[[]]], transfers: [], certificate: certify([[]]), frames: [frame])
+  }
+  assert violation_with(no_frame) == broken_fixed(step: 0)
+  assert violation_with(no_frame with (is_framed: true, at_start: Some(Crossing.Enter(is_restored: true)))) is None
+}
+
 test "a value reaches the fixed register that its reader names" uses Panic {
   let blocks = [returning([], steps: [define(0), step([reads(0, fixed(1))])])]
   let operands = [[[at(0)], []]]
@@ -493,17 +541,6 @@ test "an operand and a move use only allocatable registers and existing slots" u
   let to_missing_slot = [before(block: 0, step: 0, moves: [copying(at(0), target: slot(2))])]
   let third_operands = [[[at(0)]]]
   assert violation_of(blocks, operands: third_operands, moves: to_missing_slot) == Some(checking.Violation.WrongShape)
-}
-
-test "moves are ordered by their point" uses Panic {
-  let move = copying(at(0), target: at(1))
-  let moves = [before(block: 0, step: 1, moves: [move]), before(block: 0, step: 0, moves: [move])]
-  let operands = [[[at(0)], [at(1)]]]
-  assert violation_of(
-    [returning([], steps: [define(0), define(1)])],
-    operands,
-    moves,
-  ) == Some(checking.Violation.WrongShape)
 }
 
 test "no move follows the last step of a block with two successors" uses Panic {
@@ -562,17 +599,60 @@ fn pass_to_next_block(entries: List[List[Holding]]) -> Option[checking.Violation
   violation_from(blocks, operands: [[[at(0)]], [[at(0)]]], moves: [], entries)
 }
 
+test "a copy from one iteration does not hold the value that the next iteration defines" uses Panic {
+  let blocks = [
+    leading([], steps: [], successor: to(1, []), loop_depth: 0),
+    leading([], steps: [define(0), consume(0)], successor: to(1, []), loop_depth: 1),
+  ]
+  let operands: List[List[List[Location]]] = [[], [[at(0)], [at(1)]]]
+  let copy_at = fn(step: UInt64) { [before(block: 1, step, moves: [copying(at(0), target: at(1))])] }
+  assert violation_of(blocks, operands, moves: copy_at(1)) is None
+  assert violation_of(blocks, operands, moves: copy_at(2)) == wrong(block: 1, step: 1, operand: 0, expected: 0)
+  assert violation_from(blocks, operands, moves: copy_at(2), entries: [[], [holding(at(1), value: 0)]])
+    == Some(checking.Violation.WrongClaim(register(0)))
+}
+
 test "a stated location is supported by every predecessor" uses Panic {
   assert pass_to_next_block([[], [holding(at(0), value: 0)]]) is None
   assert pass_to_next_block([[], [holding(at(0), value: 0), holding(at(1), value: 0)]])
     == unsupported(block: 1, predecessor: 0, holding(at(1), value: 0))
 }
 
-test "a copy of a value does not hold the value that is defined after it" uses Panic {
-  let blocks = [returning([], steps: [define(0), define(0), consume(0)])]
-  let moves = [before(block: 0, step: 1, moves: [copying(at(0), target: at(1))])]
-  assert violation_of(blocks, operands: [[[at(0)], [at(0)], [at(1)]]], moves) == wrong(block: 0, step: 2, operand: 0, expected: 0)
-  assert violation_of(blocks, operands: [[[at(0)], [at(0)], [at(0)]]], moves) is None
+test "a value with two definitions makes no problem" uses Panic {
+  let second: Result[Problem, constraints.Defect] = Err(constraints.Defect.SecondDefinition(MovePoint(block: 1, before_step: 0)))
+  let define_again = fn(parameters: List[UInt64], again: Step) {
+    let arguments: List[UInt64] = if parameters.is_empty() { [] } else { [0] }
+    let entry = leading([], steps: [define(0)], successor: to(1, arguments), loop_depth: 0)
+    general_problem(count: 2, blocks: [entry, returning(parameters, steps: [again])]).create()
+  }
+  assert define_again([], define(0)) == second
+  assert define_again([], step([writes(0, fixed(1))])) == second
+  assert define_again([1], define(1)) == second
+  assert define_again([0], consume(0)) == Err(constraints.Defect.WrongParameter(block: 1))
+}
+
+test "a step that reads a register without a class makes no problem" uses Panic {
+  let unknown: Result[Problem, constraints.Defect] = Err(constraints.Defect.UnknownValue(MovePoint(block: 0, before_step: 0)))
+  let read_in = fn(constraint: Constraint) {
+    general_problem(count: 1, blocks: [returning([], steps: [step([reads(1, constraint)])])]).create()
+  }
+  assert read_in(any) == unknown
+  assert read_in(Constraint.AnyLocation) == unknown
+}
+
+test "a fixed operand names a register of its class that its step leaves to it" uses Panic {
+  let create_with = fn(operands: List[FlatOperand], clobbers: List[PhysicalRegister]) { with_operands(operands, clobbers).create() }
+  let refuse = fn(index: UInt64) {
+    let refused: Result[Problem, constraints.Defect] =
+      Err(constraints.Defect.WrongFixedOperand(point: MovePoint(block: 0, before_step: 4), index))
+    refused
+  }
+  assert create_with([reads(0, fixed(32))], []) == refuse(0)
+  assert create_with([writes(4, fixed(32))], []) == refuse(0)
+  assert create_with([reads_late(0, fixed(1))], [physical(1)]) == refuse(0)
+  assert create_with([reads(0, fixed(1)), writes(4, fixed(1))], [physical(1)]) is Ok(_)
+  assert create_with([writes(4, fixed(1)), writes(5, fixed(1))], []) == refuse(0)
+  assert create_with([reads(0, fixed(1)), writes_early(4, fixed(1))], []) == refuse(1)
 }
 
 test "a value whose location is not stated is not delivered" uses Panic {
@@ -600,7 +680,7 @@ fn count_transfers(proposal: Proposal, block: UInt64) -> UInt64
   uses Panic
 {
   var count: UInt64 = 0
-  for insertion in proposal.transfers {
+  for insertion in proposal.transfers.items {
     if insertion.point.block == block {
       count += insertion.transfers.length()
     }
@@ -629,14 +709,14 @@ fn count_transfers_above(problem: Sketch, proposal: Proposal, frequency: Float64
 fn has_store(problem: Sketch, proposal: Proposal, is_selected: fn(Float64) -> Bool) -> Bool
   uses Panic
 {
-  proposal.transfers.any(fn(insertion) {
+  proposal.transfers.items.any(fn(insertion) {
     is_selected(problem.accept().frequency_of(insertion.point.block))
       && insertion.transfers.any(fn(transfer) { transfer is Copy(move) && move.target is InSpillSlot(_) })
   })
 }
 
 fn has_rematerialization(proposal: Proposal, expected: VirtualRegister) -> Bool {
-  proposal.transfers.any(fn(insertion) {
+  proposal.transfers.items.any(fn(insertion) {
     insertion.transfers.any(fn(transfer) { transfer is Rematerialize(register, ..) && register == expected })
   })
 }
@@ -1055,7 +1135,7 @@ test "the allocator keeps a value that crosses a call in a preserved register" u
     blocks: [returning([], steps: [define(0), clobbering([], clobbers: [physical(0), physical(1)]), consume(0)])],
   )
   let proposal = expect_accepted(problem)
-  assert proposal.transfers.is_empty() && proposal.spill_slots.is_empty()
+  assert proposal.transfers.items.is_empty() && proposal.spill_slots.is_empty()
 }
 
 test "a loop value stays in a register while outer values spill first under pressure" uses Panic {
@@ -1176,7 +1256,7 @@ fn list_storing_blocks(count: UInt64, blocks: List[Block]) -> List[UInt64]
   uses Panic
 {
   let proposal = expect_accepted(general_problem(count, blocks))
-  proposal.transfers.filter(fn(insertion) {
+  proposal.transfers.items.filter(fn(insertion) {
     insertion.transfers.any(fn(transfer) { transfer is Copy((target: InSpillSlot(_), ..)) })
   }).map(fn(insertion) { insertion.point.block })
 }
@@ -1195,7 +1275,7 @@ test "a value of a scan is stored on the edges to its rare calling path, not whe
     leading([], steps: [], successor: to(1, []), loop_depth: 0),
     branching([], steps: [define(0), define(1)], reads: [1], successors: [to(2, []), to(3, []), to(6, [])], loop_depth: 1),
     in_scan(
-      branching([], steps: [define(1)], reads: [1], successors: [to(4, []), to(5, [])], loop_depth: 1), frequency: 4.5,
+      branching([], steps: [define(2)], reads: [2], successors: [to(4, []), to(5, [])], loop_depth: 1), frequency: 4.5,
     ),
     in_scan(edge_to_call, frequency: 4.5),
     in_scan(repeat_scan([consume(0)]), frequency: 2.25),
@@ -1203,7 +1283,7 @@ test "a value of a scan is stored on the edges to its rare calling path, not whe
     returning([], steps: []),
     in_scan(repeat_scan([call([]), consume(0)]), frequency: 6.75),
   ]
-  assert list_storing_blocks(count: 2, blocks) == [3, 5]
+  assert list_storing_blocks(count: 3, blocks) == [3, 5]
 }
 
 test "a value is stored behind a check that is not expected to fail" uses Panic {
@@ -1474,7 +1554,7 @@ test "a constant that nothing reads is never materialized" uses Panic {
     value: 0,
     home: MovePoint(block: 0, before_step: 0),
   )
-  assert expect_accepted(problem).transfers.is_empty()
+  assert expect_accepted(problem).transfers.items.is_empty()
 }
 
 test "a value that a call returns and the next call receives crosses no saved register" uses Panic {
@@ -1490,7 +1570,7 @@ test "a value that a call returns and the next call receives crosses no saved re
   ]
   let problem = general_problem(count: 2, blocks) with (callee_saved: mask_of(physical(3)))
   let proposal = expect_accepted(problem)
-  assert proposal.transfers
+  assert proposal.transfers.items
     == [
       before(
         block: 0,
@@ -1525,18 +1605,18 @@ test "a constant with one reader is made at its home while a register is free" u
   let steps = [step([]), step([]), consume(0)]
   let home = MovePoint(block: 0, before_step: 1)
   let proposal = expect_accepted(with_constant(general_problem(count: 1, blocks: [returning([], steps)]), value: 0, home))
-  assert proposal.transfers.map(fn(insertion) { insertion.point }) == [home]
+  assert proposal.transfers.items.map(fn(insertion) { insertion.point }) == [home]
 }
 
 test "a constant of two instructions that cold calls read is made in their argument register" uses Panic {
-  let calling = returning(
-    [], steps: [step([writes(1, fixed(1))]), step([reads(1, any)]), call([reads(0, fixed(1))])],
-  ) with (heat: cold)
+  let calling = fn(flag: UInt64) {
+    returning([], steps: [step([writes(flag, fixed(1))]), consume(flag), call([reads(0, fixed(1))])]) with (heat: cold)
+  }
   let entry = branching([], steps: [define(2)], reads: [2], successors: [to(1, []), to(2, [])], loop_depth: 0)
-  let problem = general_problem(count: 3, blocks: [entry, copy calling, copy calling])
+  let problem = general_problem(count: 4, blocks: [entry, calling(1), calling(3)])
   let home = MovePoint(block: 0, before_step: 0)
   let proposal = expect_accepted(with_costly_constant(problem, value: 0, home, instruction_count: 2))
-  assert proposal.transfers.map(fn(insertion) { insertion.point })
+  assert proposal.transfers.items.map(fn(insertion) { insertion.point })
     == [MovePoint(block: 1, before_step: 2), MovePoint(block: 2, before_step: 2)]
 }
 
@@ -1567,7 +1647,7 @@ test "a constant is made once for its reads at the head of a loop that contains 
   ])
   let home = MovePoint(block: 0, before_step: 0)
   let proposal = expect_accepted(with_constant(general_problem(count: 10, blocks), value: 0, home))
-  let making = proposal.transfers.filter(fn(insertion) {
+  let making = proposal.transfers.items.filter(fn(insertion) {
     insertion.transfers.any(fn(transfer) { !(transfer is Copy(_)) })
   })
   assert making.map(fn(insertion) { insertion.point.block }) == [0, 8]
@@ -1611,7 +1691,7 @@ fn count_constants_made(between: List[Step], last: Step) -> UInt64
   let problem = with_constant(general_problem(count: 1, blocks), value: 0, home: MovePoint(block: 0, before_step: 0))
   let proposal = expect_accepted(problem)
   if !proposal.spill_slots.is_empty() { Panic.crash("a constant has a spill slot") }
-  proposal.transfers.fold[UInt64](0, fn(count, insertion) {
+  proposal.transfers.items.fold(0, fn(count, insertion) {
     count + insertion.transfers.count_where(fn(transfer) { transfer is Rematerialize(..) })
   })
 }
@@ -1808,15 +1888,20 @@ test "a claim begins where its value enters as a parameter or after the block th
   assert early([], [step([writes(1, fixed(0))])], [[]]) == refused
 }
 
-test "every block has a number among the blocks" uses Panic {
-  let blocks = [leading([], steps: [], successor: to(1, []), loop_depth: 0), returning([], steps: [])]
-  let refuse = fn(numbering: List[UInt64]) {
+test "a claim names a block by its number" uses Panic {
+  let blocks = [
+    branching([], steps: [define(0)], reads: [], successors: [to(1, []), to(2, [])], loop_depth: 0),
+    returning([], steps: [consume(0)]), returning([], steps: []),
+  ]
+  let violation_with = fn(numbers: List[UInt64]) {
+    if numbers.length() != 3 || !numbers.all(fn(number) { number < numbers.length() }) { Panic.crash("the blocks have no such numbers") }
     violation_of_certificate(
-      general_problem(count: 0, blocks), operands: [[], []], transfers: [], certificate: certify([[], []]) with (numbering: copy numbering),
+      general_problem(count: 1, blocks), operands: [[[at(0)], []], [[at(0)]], []], transfers: [],
+      certificate: certify([[], [], [holding(at(0), value: 0)]]) with (numbering: claims.BlockNumbers(of: copy numbers)),
     )
   }
-  assert refuse([1, 0]) is None
-  assert refuse([0, 2]) == Some(checking.Violation.WrongShape) && refuse([0]) == Some(checking.Violation.WrongShape)
+  assert violation_with([0, 2, 1]) is None
+  assert violation_with([0, 1, 2]) == wrong(block: 1, step: 0, operand: 0, expected: 0)
 }
 
 test "a claim of a slot spans neither an entry nor an exit of the frame" uses Panic {
@@ -1898,7 +1983,7 @@ test "a value that crosses a partial clobber stays in a surviving register that 
 test "a value that a call receives is defined in the register of the argument" uses Panic {
   let steps = [define(0), define(1), call([reads(0, fixed(1)), reads(1, fixed(0))])]
   let proposal = expect_accepted(general_problem(count: 2, blocks: [returning([], steps)]))
-  assert proposal.transfers.is_empty()
+  assert proposal.transfers.items.is_empty()
 }
 
 test "a value defined right before a jump is defined in the register of the next call" uses Panic {
@@ -1906,7 +1991,7 @@ test "a value defined right before a jump is defined in the register of the next
     leading([], steps: [define(0)], successor: to(1, []), loop_depth: 0),
     returning([], steps: [call([reads(0, fixed(1))])]),
   ]
-  assert expect_accepted(general_problem(count: 1, blocks)).transfers.is_empty()
+  assert expect_accepted(general_problem(count: 1, blocks)).transfers.items.is_empty()
 }
 
 test "a value that its reader accepts in memory spills before one that needs a register" uses Panic {
@@ -2092,23 +2177,25 @@ test "a value takes no register behind the loop that it left for one read that m
   assert proposal.operands[point.block][point.before_step].places == [slot(0)]
 }
 
-fn without_transfer(proposal: Proposal, insertion: UInt64, index: UInt64) -> Proposal {
+fn without_transfer(proposal: Proposal, insertion: UInt64, index: UInt64) -> Proposal
+  uses Panic
+{
   var transfers: List[InsertedTransfers] = []
-  for position, (point, transfers: inserted) in proposal.transfers.enumerate() {
+  for position, (point, transfers: inserted) in proposal.transfers.items.enumerate() {
     var retained: List[Transfer] = []
     for offset, transfer in inserted.enumerate() {
       if position != insertion || offset != index { mut retained.push(copy transfer) }
     }
     mut transfers.push(InsertedTransfers(point, transfers: own retained))
   }
-  (copy proposal) with (transfers: own transfers)
+  (copy proposal) with (transfers: insert(transfers))
 }
 
 test "the checker rejects a value that leaves a loop without one of its transfers" uses Panic {
   let problem = read_in_one_loop(last: consume(0))
   let proposal = expect_accepted(problem)
-  assert !proposal.transfers.is_empty()
-  for insertion, inserted in proposal.transfers.enumerate() {
+  assert !proposal.transfers.items.is_empty()
+  for insertion, inserted in proposal.transfers.items.enumerate() {
     for index in 0..inserted.transfers.length() {
       assert check_with(problem, change: fn(accepted) { without_transfer(accepted, insertion, index) })
         is Some(WrongValue(..) | WrongEntry(..))
@@ -2304,7 +2391,7 @@ fn count_slot_transfers_above(problem: Sketch, proposal: Proposal, frequency: Fl
   uses Panic
 {
   var count: UInt64 = 0
-  for (point, transfers) in proposal.transfers {
+  for (point, transfers) in proposal.transfers.items {
     if problem.accept().frequency_of(point.block) > frequency {
       count += transfers.count_where(fn(transfer) {
         transfer is Copy(move) && (move.source is InSpillSlot(_) || move.target is InSpillSlot(_))
@@ -2477,12 +2564,14 @@ test "the checker rejects a move that names another class than its slot" uses Pa
   assert violation_in(problem, [[[at(0)], [at(0)]]], transfers, entries: [[]]) == Some(checking.Violation.WrongShape)
 }
 
-fn check_with(problem: Sketch, change: fn(Proposal) -> Proposal) -> Option[checking.Violation]
+fn check_with(problem: Sketch, change: (fn(Proposal) -> Proposal uses Panic)) -> Option[checking.Violation]
   uses Panic
 {
   let accepted = problem.accept()
   let (proposal, certificate, states) = allocation.propose(accepted).expect("every operand has a register")
-  match checking.check(accepted, checking.Proposed(proposal: change(proposal), own certificate, own states)) {
+  let changed = change(proposal)
+  if certificate.slots.length() != changed.spill_slots.length() { Panic.crash("the certificate describes other slots") }
+  match checking.check(accepted, checking.Proposed(proposal: own changed, own certificate, own states)) {
     Ok(_) => None
     Err(violation) => Some(violation)
   }
@@ -2575,7 +2664,7 @@ test "an allocation does not depend on the numbers of the registers" uses Panic 
   let ascending = expect_accepted(number_registers([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]))
   let descending = expect_accepted(number_registers([9, 8, 7, 6, 5, 4, 3, 2, 1, 0]))
   let list_targets = fn(proposal: Proposal) {
-    proposal.transfers.map(fn(insertion) {
+    proposal.transfers.items.map(fn(insertion) {
       insertion.transfers.map(fn(transfer) {
         match transfer {
           Copy(move) => move.target
