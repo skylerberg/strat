@@ -1,0 +1,152 @@
+use backend.optimization.addresses
+use backend.optimization.step_flags
+use backend.signature
+use backend.ssa
+
+internal fn find_slot(values: List[ssa.Value], address: addresses.Address) -> Option[ssa.SlotId] {
+  match values.get(address.root.index) {
+    Some(Computed(SlotAddress(slot))) => Some(slot)
+    _ => None
+  }
+}
+
+fn mark_slot_if_address(
+  values: List[ssa.Value],
+  escaped: mut List[Bool],
+  address: ssa.ValueId,
+) {
+  if find_slot(values, addresses.locate(values, address)) is Some(slot) {
+    let _ = step_flags.mark_flag(mut escaped, slot.index)
+  }
+}
+
+fn mark_slots_if_addresses(
+  values: List[ssa.Value],
+  escaped: mut List[Bool],
+  listed: List[ssa.ValueId],
+) {
+  for address in listed {
+    mark_slot_if_address(values, mut escaped, address)
+  }
+}
+
+internal type EscapingArguments = Every | Unborrowed | Ignored
+
+fn names_parameter(place: signature.Place, index: UInt64) -> Bool
+  cost allocations == 0
+{
+  place.root == signature.Root.Parameter(index) && !ssa.dereferences(place.path, depth: 0)
+}
+
+fn retains_argument(header: ssa.Header, callee: ssa.Callee, index: UInt64) -> Bool {
+  if !header.knows(callee) { return true }
+  let described = header.signature(callee)
+  let is_returned = match described.outcome() {
+    Diverges => false
+    Returns(results) => results.any(fn(produced) {
+      produced is Pointing(sources, ..)
+        && sources.any(fn(source) { source is Within(place) && names_parameter(place, index) })
+    })
+  }
+  is_returned
+    || [described.entry_aliases(), described.return_aliases()].any(fn(aliases) {
+      aliases.any(fn(alias) { names_parameter(alias.first, index) || names_parameter(alias.second, index) })
+    })
+}
+
+fn borrows_slot(
+  draft: ssa.Draft,
+  callee: ssa.Callee,
+  index: UInt64,
+  argument: ssa.ValueId,
+  effects: ssa.MemoryEffects,
+) -> Bool {
+  let Some(slot) = find_slot(draft.values, addresses.locate(draft.values, address: argument)) else { return false }
+  let holds_slot = fn(contents: ssa.ValueId) {
+    ssa.find_region(draft.values, contents) is Some(region)
+      && draft.regions.get(region.index) is Some(described)
+      && described.places.any(fn(place) { place.slot() == Some(slot) })
+  }
+  !retains_argument(draft.header, callee, index)
+    && effects.writes.any(fn(write) { holds_slot(write.input) })
+    && ![effects.reads, effects.consumes, effects.creates].any(fn(listed) { listed.any(holds_slot) })
+}
+
+internal fn find_escaped_slots_dense(
+  draft: ssa.Draft,
+  calls: EscapingArguments,
+) -> List[Bool] {
+  let slot_count = draft.header.slots.length()
+  var escaped: List[Bool] = List.filled(false, count: slot_count)
+  if slot_count == 0 {
+    return own escaped
+  }
+  for value in draft.values {
+    if value is Computed(operation) {
+      match operation {
+        Constant(..) | SymbolAddress(..) | SlotAddress(_) | VectorConstant(..) => {}
+        Unary(value: operand, ..)
+        | Convert(value: operand, ..)
+        | VectorUnary(value: operand, ..)
+        | ElementAddress(index: operand, ..) =>
+          mark_slot_if_address(draft.values, mut escaped, operand)
+        Binary(left, right, ..) | Compare(left, right, ..) | VectorBinary(left, right, ..) => {
+          mark_slot_if_address(draft.values, mut escaped, left)
+          mark_slot_if_address(draft.values, mut escaped, right)
+        }
+        FusedMultiplyAdd(first, second, addend, ..) => {
+          mark_slot_if_address(draft.values, mut escaped, first)
+          mark_slot_if_address(draft.values, mut escaped, second)
+          mark_slot_if_address(draft.values, mut escaped, addend)
+        }
+        Select(condition, yes, no, ..) => {
+          mark_slot_if_address(draft.values, mut escaped, condition)
+          mark_slot_if_address(draft.values, mut escaped, yes)
+          mark_slot_if_address(draft.values, mut escaped, no)
+        }
+      }
+    }
+  }
+  for block in draft.blocks {
+    for step in block.steps {
+      match step {
+        Store(value, ..) | AtomicUpdate(value, ..) =>
+          mark_slot_if_address(draft.values, mut escaped, value)
+        AtomicCompareExchange(expected, desired, ..) => {
+          mark_slot_if_address(draft.values, mut escaped, expected)
+          mark_slot_if_address(draft.values, mut escaped, desired)
+        }
+        Call(callee, arguments, effects, ..) => for index, argument in arguments.enumerate() {
+          let is_escaping = match calls {
+            Every => true
+            Unborrowed => !borrows_slot(draft, callee, index, argument, effects)
+            Ignored => false
+          }
+          if is_escaping { mark_slot_if_address(draft.values, mut escaped, argument) }
+        }
+        Assume(..) | Trap(..) | Load(..) | Copy(..) | Allocate(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) | AtomicLoad(..) => {}
+      }
+    }
+    match block.terminator {
+      Jump(edge) => mark_slots_if_addresses(draft.values, mut escaped, edge.arguments)
+      Branch(yes, no, ..) => {
+        mark_slots_if_addresses(draft.values, mut escaped, yes.arguments)
+        mark_slots_if_addresses(draft.values, mut escaped, no.arguments)
+      }
+      Switch(cases, otherwise, ..) => {
+        for item in cases {
+          mark_slots_if_addresses(draft.values, mut escaped, item.edge.arguments)
+        }
+        mark_slots_if_addresses(draft.values, mut escaped, otherwise.arguments)
+      }
+      Return(values: returned, ..) => mark_slots_if_addresses(draft.values, mut escaped, returned)
+      TailCall(arguments, ..) => mark_slots_if_addresses(draft.values, mut escaped, arguments)
+      Unreachable(_) => {}
+    }
+  }
+  own escaped
+}
+
+internal fn find_escaped_slots(draft: ssa.Draft) -> List[Bool] {
+  find_escaped_slots_dense(draft, calls: EscapingArguments.Every)
+}

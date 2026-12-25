@@ -11,8 +11,10 @@ use prover.lowering.callees
 use prover.lowering.analysis
 use prover.lowering.comparison
 use prover.lowering.contracts as contracts_module
+use prover.lowering.cost_bounds
 use prover.lowering.costs as costs_module
 use prover.lowering.formula as formula_module
+use prover.lowering.loops
 use prover.lowering.path as path_module
 use prover.lowering.places as places_module
 use prover.lowering.sizes
@@ -22,12 +24,14 @@ use prover.lowering.symbols as symbols_module
 use prover.lowering.terms as terms_module
 use prover.lowering.uniform_costs
 use prover.lowering.verify as verify_module
+use prover.mutable_captures
 use prover.quantification
 use prover.verification
 use standard.math
 use standard_library.intrinsic
 use support.big_integers
 use support.language
+use type_properties
 
 internal type MutableArgument(place: terms_module.EvaluatedPlace, origin: core.Origin)
 
@@ -36,6 +40,7 @@ internal type EvaluatedArguments(
   values: List[encoding.TypedTerm],
   borrows: List[Option[MutableArgument]],
   tracked: List[core.LocalId],
+  changed: List[mutable_captures.ChangedCapture],
 )
   invariant self.expressions.length() <= self.values.length()
   invariant self.borrows.length() == self.values.length()
@@ -317,26 +322,6 @@ internal fn bind_lambda_transition(
   bound
 }
 
-internal fn collect_lambda_written_locals(lambda: core.ExpressionKind.Lambda, written: mut Set[core.LocalId])
-{
-  for capture in lambda.captures {
-    if capture.access is Written {
-      mut written.insert(copy capture.local)
-    }
-  }
-}
-
-fn list_call_written_captures(arguments: List[view core.Expression]) -> Set[core.LocalId] {
-  var written: Set[core.LocalId] = Set.with_capacity(0)
-  for argument in arguments {
-    if argument.kind is Lambda(..) {
-      let lambda: view core.ExpressionKind.Lambda = argument.kind
-      collect_lambda_written_locals(lambda, mut written)
-    }
-  }
-  written
-}
-
 fn lambda_scope(enclosing: analysis.TypeScope, expected: Option[contracts_module.BoundCallback]) -> analysis.TypeScope {
   let Some(callback) = expected else { return copy enclosing }
   var substitution = copy enclosing.substitution
@@ -362,7 +347,6 @@ internal fn verify_lambda_body(
   lambda_origin: core.Origin,
   lambda: core.ExpressionKind.Lambda,
   expected: Option[contracts_module.BoundCallback],
-  written_captures: Set[core.LocalId],
 ) -> Option[CaptureEffect]
   uses Panic, RunForever
 {
@@ -381,7 +365,7 @@ internal fn verify_lambda_body(
   let lambda_allowed = analysis.AllowedCapabilities.from_uses(function_type.effects.uses)
   var modified_captures: List[ModifiedCapture] = []
   for capture in lambda_captures {
-    if !(capture.access is Read) && written_captures.contains(capture.local) {
+    if frame.effects.captures.may_change(capture) {
       let capture_type = types.substitute_erased(frame.scope.substitution, capture.type)
       let sort = encoding.sort_of(mut symbols.arena, capture_type)
       let symbol = mut symbols.make_fresh_symbol("lambda.capture.post")
@@ -431,8 +415,9 @@ internal fn verify_lambda_body(
   }
   var weights: List[store_module.CostWeight] = []
   if promise is Some(_) && expected is Some(bound) { for cost in bound.costs().expressions { store_module.append_weight(mut weights, cost) } }
-  branch_path.tracks_costs = branch_path.tracks_costs || (promise is Some(contract) && !contract.costs().expressions.is_empty())
+  let has_costs = branch_path.tracks_costs() || (promise is Some(contract) && !contract.costs().expressions.is_empty())
     || !function_type.costs.is_empty() || analysis.block_features(lambda_body).loop_costs
+  branch_path.tracking = if has_costs { path_module.CostTracking.Tracked } else { path_module.CostTracking.Untracked }
   let inner_scope = lambda_scope(frame.scope, expected)
   let conditional_uses = function_type.effects.uses.members.filter(fn(item) { item.condition is UnlessValues })
   let transition = bind_lambda_transition(mut symbols, mut path, function_type, closure.term, param_typed, param_variables, branch_path.commands)
@@ -454,7 +439,7 @@ internal fn verify_lambda_body(
     var lexical = store_module.LexicalScope.empty()
     let _ = verify_module.verify_block(
       mut symbols, mut guarded, mut lexical, model, allowed: lambda_allowed.without(item.capability),
-      frame: inner_frame, returns: inner_returns, execution: inner_execution, active_loop: None, block: lambda_body, borrows: [],
+      frame: inner_frame, returns: inner_returns, execution: inner_execution, active_loop: None, block: lambda_body, borrows: [], end_point: None,
     )
     verify_module.append_checked_commands(target: mut path, commands: guarded.commands)
   }
@@ -463,7 +448,7 @@ internal fn verify_lambda_body(
   let result_value = verify_module.verify_block(
     mut symbols, mut branch_path, mut inner_lexical,
     model, allowed: lambda_allowed, frame: inner_frame, returns: inner_returns, execution: inner_execution, active_loop: None, block: lambda_body,
-    borrows: [],
+    borrows: [], end_point: None,
   )
   if branch_path.is_live() {
     verify_module.check_return_obligations(
@@ -476,14 +461,14 @@ internal fn verify_lambda_body(
   verify_module.append_checked_commands(target: mut path, commands: branch_path.commands)
   if commands_before_body > branch_path.commands.length() { return None }
   let commands = copy branch_path.commands[commands_before_body..]
-  if path.tracks_costs && branch_path.exits.returns is Some(ledger) {
+  if path.tracks_costs() && branch_path.exits.returns is Some(ledger) {
     let recursive = costs_module.has_recursive_call(model, frame.scope, call_edges.Code.Block(lambda_body))
     let costs = uniform_costs.uniform_costs(
       mut symbols.arena, ledger, store_module.CostLedger.empty(), symbols_before_lambda,
       bound: if call_edges.may_exit(call_edges.Code.Block(lambda_body), includes_loop_exits: false) { uniform_costs.UniformBound.Unbounded } else { uniform_costs.UniformBound.LambdaBody(commands: copy commands) },
     )
     if mut path.state is Live(store) {
-      var calls: Map[core.LocalId, costs_module.UniformCost] = [:]
+      var calls: Map[core.LocalId, cost_bounds.Cost] = [:]
       for resource, cost in costs {
         if resource is Calls(Parameter(local, weight: None)) && store.valuation.read_local(local) is Some(_) {
           mut calls.insert(copy local, value: cost)
@@ -493,8 +478,8 @@ internal fn verify_lambda_body(
     }
     for metric in language.Metric.all() {
       if recursive { break }
-      let cost = costs.get(store_module.Charge.Metric(metric)).unwrap_or(costs_module.UniformCost.exactly(logic.zero_term()))
-      let Some(upper) = (if metric is Time { cost.units } else { cost.upper }) else { continue }
+      let cost = costs.get(store_module.Charge.Metric(metric)).unwrap_or(cost_bounds.Cost.exactly(logic.zero_term()))
+      let Some(upper) = (if metric is Time { cost.units } else { cost.actual.limit() }) else { continue }
       var seen_literals: Set[logic.Symbol] = Set.with_capacity(4)
       var literal_symbols: List[logic.Symbol] = []
       collect_literal_symbols(symbols.arena, upper, mut seen_literals, mut literal_symbols)
@@ -525,7 +510,7 @@ internal fn verify_lambda_body(
 fn verify_call_argument(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path,
   lexical: mut store_module.LexicalScope, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
-  frame: verify_module.BodyFrame, returns: verify_module.ReturnTarget, execution: verify_module.Execution, active_loop: Option[verify_module.ActiveLoop], expr: core.Expression,
+  frame: verify_module.BodyFrame, returns: verify_module.ReturnTarget, execution: verify_module.Execution, active_loop: Option[loops.ActiveLoop], expr: core.Expression,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
@@ -547,8 +532,8 @@ fn verify_call_argument(
 fn evaluate_call_arguments(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path, lexical: mut store_module.LexicalScope, model: lowering.ProgramModel,
-  allowed: analysis.AllowedCapabilities, frame: verify_module.BodyFrame, returns: verify_module.ReturnTarget, execution: verify_module.Execution, active_loop: Option[verify_module.ActiveLoop],
-  arguments: own List[view core.Expression], proof_arguments: Set[UInt64],
+  allowed: analysis.AllowedCapabilities, frame: verify_module.BodyFrame, returns: verify_module.ReturnTarget, execution: verify_module.Execution, active_loop: Option[loops.ActiveLoop],
+  arguments: own List[view core.Expression], proof_arguments: Set[UInt64], changed: own List[mutable_captures.ChangedCapture],
 ) -> Option[EvaluatedArguments]
   uses Panic, RunForever
   views in arguments
@@ -560,18 +545,27 @@ fn evaluate_call_arguments(
     invariant values.length() == visited.length()
     invariant borrows.length() == visited.length()
   {
-    let (value, place): (encoding.TypedTerm, Option[terms_module.EvaluatedPlace]) = if proof_arguments.contains(position) {
-      verify_module.verify_erased(mut path, execution, verify: fn(inner_path, erased) modifies symbols, lexical {
-        verify_module.evaluate_operand(mut symbols, mut inner_path, mut lexical, model, analysis.AllowedCapabilities.none(), frame, returns, erased, None, argument)
+    let (value, source): (encoding.TypedTerm, places_module.OperandSource) = if proof_arguments.contains(position) {
+      verify_module.verify_erased(mut path, verify: fn(inner_path) modifies symbols, lexical {
+        verify_module.evaluate_operand(mut symbols, mut inner_path, mut lexical, model, analysis.AllowedCapabilities.none(), frame, returns, verify_module.Execution.Proof, None, argument)
       })?
     } else if call_edges.find_operand_place(argument) is Some(_) {
       verify_module.evaluate_operand(mut symbols, mut path, mut lexical, model, allowed, frame, returns, execution, active_loop, argument)?
     } else {
       let computed = verify_call_argument(mut symbols, mut path, mut lexical, model, allowed, frame, returns, execution, active_loop, expr: argument)?
       if !path.is_live() { return None }
-      (own computed, None)
+      if computed.value_type is Mut(_) {
+        let borrowed = places_module.HeldPlace(
+          root: terms_module.PlaceRoot.Borrow(value: own computed, origin: argument.origin), steps: [places_module.HeldStep.Deref],
+        )
+        let accessed = verify_module.access_held(mut symbols, mut path, model.core_definitions, allowed, frame, borrowed)?
+        (own accessed.value, places_module.OperandSource.Place(own accessed.evaluated))
+      } else {
+        (own computed, verify_module.classify_value(frame.scope, argument))
+      }
     }
-    let borrow = if argument.kind is BorrowMut(_) && own place is Some(target) {
+    let is_borrowed = argument.kind is BorrowMut(_) || (argument.type is Mut(_) && call_edges.find_operand_place(argument) is None)
+    let borrow = if is_borrowed && own source is Place(target) {
       Some(MutableArgument(place: own target, origin: argument.origin))
     } else { None }
     mut values.push(own value)
@@ -588,7 +582,7 @@ fn evaluate_call_arguments(
   }
   Some(EvaluatedArguments(
     expressions: own arguments, own values, own borrows,
-    tracked: verify_module.tracked_amortized_locals(returns, active_loop),
+    tracked: verify_module.tracked_amortized_locals(returns, active_loop), own changed,
   ))
 }
 
@@ -862,16 +856,34 @@ internal fn check_callback_uses(
   }
 }
 
+fn check_changed_captures_valid(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
+  scope: analysis.TypeScope, allowed: analysis.AllowedCapabilities, call_origin: core.Origin,
+  changes: List[mutable_captures.ChangedCapture], call_location: verification.Location,
+)
+  uses Panic, RunForever
+{
+  for change in changes {
+    let Some(valuation) = path.view_valuation() else { return }
+    let Some(bound) = valuation.read_local(change.local) else { continue }
+    let current = copy bound
+    places_module.check_valid(
+      mut symbols, mut path, model, scope, allowed, call_origin, current.value_type, current.term,
+      moment: verification.InvariantMoment.WhenPassed(call: verification.Call(at: call_location, callee: None)),
+    )
+  }
+}
+
 fn check_call_function_arguments(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path, model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities,
   frame: verify_module.BodyFrame, contracts: List[view callees.AppliedContract],
   indirect: Option[view types.FunctionType], call_origin: core.Origin, evaluated: EvaluatedArguments, call_location: verification.Location,
   call_uses: types.CapabilitySet,
-) -> (Map[UInt64, CaptureEffect], Set[core.LocalId])
+) -> Map[UInt64, CaptureEffect]
   uses Panic, RunForever
 {
-  let written_captures = list_call_written_captures(evaluated.expressions)
+  check_changed_captures_valid(mut symbols, mut path, model, frame.scope, allowed, call_origin, evaluated.changed, call_location)
   var effects: Map[UInt64, CaptureEffect] = Map.with_capacity(0)
   for position, argument in evaluated.expressions.enumerate() {
     let value = evaluated.values[position]
@@ -900,28 +912,12 @@ fn check_call_function_arguments(
     }
     match argument.kind {
       Lambda as lambda => {
-        if path.view_store() is Some(current_store) {
-          let saved_valuation = copy current_store.valuation
-          for capture in lambda.captures {
-            if !(capture.access is Read) {
-              if saved_valuation.read_local(capture.local) is Some(bound) {
-                let capture_type = types.substitute_erased(frame.scope.substitution, capture.type)
-                places_module.check_valid(
-                  mut symbols, mut path, model, scope: frame.scope, allowed: allowed,
-                  origin: call_origin, value_type: capture_type, term: bound.term,
-                  moment: verification.InvariantMoment.WhenPassed(call: verification.Call(at: call_location, callee: None)),
-                )
-              }
-            }
-          }
-        }
         let resolved_lambda_type = types.substitute_erased(frame.scope.substitution, argument.type)
         let closure = encoding.TypedTerm(value_type: own resolved_lambda_type, term: value.term)
         if verify_lambda_body(
           mut symbols, mut path, model, frame, closure,
           lambda_origin: argument.origin, lambda,
           expected: expected,
-          written_captures,
         ) is Some(effect) {
           mut effects.insert(position, value: own effect)
         }
@@ -982,7 +978,7 @@ fn check_call_function_arguments(
       }
     }
   }
-  (own effects, own written_captures)
+  own effects
 }
 
 fn prepare_call_mut_outputs(
@@ -1006,7 +1002,6 @@ fn commit_call_mut_outputs(
   model: lowering.ProgramModel, scope: analysis.TypeScope, allowed: analysis.AllowedCapabilities,
   evaluated: EvaluatedArguments, transition: contracts_module.CallTransition,
   effects: Map[UInt64, CaptureEffect],
-  written_captures: Set[core.LocalId],
 )
   uses Panic, RunForever
   requires evaluated.values.length() == transition.inputs.length()
@@ -1022,21 +1017,12 @@ fn commit_call_mut_outputs(
       )
     }
   }
-  for index, argument in evaluated.expressions.enumerate() {
-    for local in call_edges.modified_captures(argument) {
-      let place = places_module.ChangedPlace(local, steps: [], is_elements: false)
-      if !written_captures.contains(place.local) {
-        continue
-      }
-      if mut writers.get_mut(place.local) is Some(writer) {
-        mut writer.positions.push(index)
-        continue
-      }
-      if path.view_store() is Some(store) && store.valuation.read_local(place.local) is Some(before) {
-        mut writers.insert(copy place.local, value: CaptureWriters(before: before.term, positions: [index]))
-      }
-      places_module.apply_region_write(mut symbols, mut path, model, scope, allowed, place, source: places_module.RegionSource.Havoc(assumes_root_valid: true))
+  for changed in evaluated.changed {
+    if changed.lambdas is Some(positions) && path.view_store() is Some(store) && store.valuation.read_local(changed.local) is Some(before) {
+      mut writers.insert(copy changed.local, value: CaptureWriters(before: before.term, positions: copy positions))
     }
+    let place = places_module.ChangedPlace(local: copy changed.local, steps: [], is_elements: false)
+    places_module.apply_region_write(mut symbols, mut path, model, scope, allowed, place, source: places_module.RegionSource.Havoc(assumes_root_valid: true))
   }
   if !effects.is_empty() {
     assume_capture_effects(mut symbols.arena, mut path, writers, effects)
@@ -1120,11 +1106,11 @@ fn verify_direct_call(
     entry_sizes: frame.entry_sizes,
     origin: call_origin, resolved, parameter_terms: evaluated.values,
   )
-  let effects, written_captures = check_call_function_arguments(mut symbols, mut path, model, allowed, frame, contracts, indirect: None, call_origin: call_origin, evaluated: evaluated, call_location: call_location, call_uses: resolved.uses)
+  let effects = check_call_function_arguments(mut symbols, mut path, model, allowed, frame, contracts, indirect: None, call_origin: call_origin, evaluated: evaluated, call_location: call_location, call_uses: resolved.uses)
   let declared = resolved.primary.declared
   let post_param_typed = prepare_call_mut_outputs(mut symbols, mut path, model.core_definitions, scope: frame.scope, evaluated: evaluated, modifies_opt: Some(declared.modifications()))
   let callee_modes = declared.parameters.map(fn(parameter) { parameter.mode })
-  let is_pure = !analysis.call_writes(callee_modes, evaluated.values) && !analysis.has_effectful_capability(resolved.uses)
+  let is_pure = evaluated.changed.is_empty() && !analysis.call_writes(model.core_definitions, callee_modes, evaluated.values) && !analysis.has_effectful_capability(resolved.uses)
   let is_theorem_or_unit = types.erase_views(resolved_result_type) == types.Type.Primitive(language.Primitive.Unit)
     || resolved.id is Theorem(..)
   for contract in contracts {
@@ -1160,14 +1146,17 @@ fn verify_direct_call(
     }
   }
   let transition = contracts_module.CallTransition(inputs: evaluated.values, outputs: post_param_typed, returned: Some(own returned))
-  let skip_aborting_postconditions = execution is Proof(..)
-    && analysis.is_definition_aborting(model.recursion, definition_id: resolved.id)
-  let should_assume_postconditions = (!has_callee_axiom || (returns is LambdaReturn(..) && path.tracks_costs))
-    && !skip_aborting_postconditions
-  if should_assume_postconditions {
+  let early_allocations = execution is Runtime(..)
+    && costs_module.has_zero_allocation_bound(returns)
+    && analysis.definition_may_allocate(model.core_definitions, definition_id: resolved.id)
+  if early_allocations {
+    costs_module.charge_direct_call_allocations(mut symbols, mut path, model, frame, resolved: resolved, transition: transition)
+    costs_module.check_zero_allocations_at_site(mut symbols, mut path, model, allowed, frame, returns, origin: call_origin)
+  }
+  if !has_callee_axiom || (returns is LambdaReturn(..) && path.tracks_costs()) {
     assume_call_postconditions(mut symbols, mut path, model, resolved, transition)
   }
-  let change = if path.tracks_costs && (returns.is_amortized() || !evaluated.tracked.is_empty())
+  let change = if path.tracks_costs() && (returns.is_amortized() || !evaluated.tracked.is_empty())
   {
     transition.potential_change(
       mut symbols, mut path, model, frame.scope, declared.parameters.map(fn(parameter) {
@@ -1177,7 +1166,7 @@ fn verify_direct_call(
     )
   } else { logic.zero_term() }
   commit_call_mut_outputs(
-    mut symbols, mut path, model, frame.scope, allowed, evaluated, transition, effects, written_captures,
+    mut symbols, mut path, model, frame.scope, allowed, evaluated, transition, effects,
   )
   let passes_recursive_lambda = call_passes_recursive_lambda(model, frame.scope, evaluated.expressions)
   costs_module.charge_direct_call(
@@ -1185,6 +1174,7 @@ fn verify_direct_call(
     transition: transition,
     potential_change: change,
     passes_recursive_lambda: passes_recursive_lambda,
+    allocations_charged: early_allocations,
   )
   finish_call_result(mut path, resolved_result_type, result_term)
 }
@@ -1192,7 +1182,7 @@ fn verify_direct_call(
 fn verify_indirect_call(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path, lexical: mut store_module.LexicalScope, model: lowering.ProgramModel,
-  allowed: analysis.AllowedCapabilities, frame: verify_module.BodyFrame, returns: verify_module.ReturnTarget, execution: verify_module.Execution, active_loop: Option[verify_module.ActiveLoop],
+  allowed: analysis.AllowedCapabilities, frame: verify_module.BodyFrame, returns: verify_module.ReturnTarget, execution: verify_module.Execution, active_loop: Option[loops.ActiveLoop],
   call_origin: core.Origin, evaluated: EvaluatedArguments, callee_operand: core.Expression, capabilities: types.CapabilitySet, resolved_result_type: types.Type,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
@@ -1209,7 +1199,7 @@ fn verify_indirect_call(
     Function(function_type) => Some(own function_type)
     _ => None
   }
-  let effects, written_captures = check_call_function_arguments(mut symbols, mut path, model, allowed, frame, contracts: [], indirect: fn_type_opt, call_origin: call_origin, evaluated: evaluated, call_location: call_location, call_uses: substituted_uses)
+  let effects = check_call_function_arguments(mut symbols, mut path, model, allowed, frame, contracts: [], indirect: fn_type_opt, call_origin: call_origin, evaluated: evaluated, call_location: call_location, call_uses: substituted_uses)
   let cb_opt = find_callback_for_operand(path, frame.callbacks, operand: callee_operand, evaluated_term: Some(callee_typed.term))
   if cb_opt is Some((_, cb)) {
     let pre_env = cb.pre().at_entry(evaluated.values).env()
@@ -1234,7 +1224,7 @@ fn verify_indirect_call(
   let post_param_typed = prepare_call_mut_outputs(mut symbols, mut path, model.core_definitions, scope: frame.scope, evaluated: evaluated, modifies_opt: modifies_opt)
   let result_term = if fn_type_opt is Some(ft)
     && analysis.is_pure_function_value(ft)
-    && !analysis.call_writes(ft.parameters.map(fn(param) { param.mode }), evaluated.values)
+    && evaluated.changed.is_empty() && !analysis.call_writes(model.core_definitions, ft.parameters.map(fn(param) { param.mode }), evaluated.values)
     && evaluated.values.length() == ft.parameters.length()
   {
     let applied = terms_module.apply_function_value(mut symbols.arena, function_type: ft, callee: callee_typed.term, arguments: evaluated.values.map(fn(value) { value.term }))
@@ -1244,19 +1234,23 @@ fn verify_indirect_call(
   } else {
     places_module.arrive_valid(mut symbols, mut path, model.core_definitions, scope: frame.scope, label: "indirect.result", value_type: resolved_result_type)
   }
-  let skip_aborting_callback = execution is Proof(..)
-    && match fn_type_opt {
-      Some(ft) => call_edges.may_allocate(ft)
-      None => true
-    }
   let returned = encoding.TypedTerm(value_type: copy resolved_result_type, term: result_term)
   let transition = contracts_module.CallTransition(inputs: evaluated.values, outputs: post_param_typed, returned: Some(own returned))
-  if !skip_aborting_callback && fn_type_opt is Some(ft) {
+  if execution is Runtime(..) && costs_module.has_zero_allocation_bound(returns)
+    && match fn_type_opt {
+      Some(ft) => type_properties.function_type_may_allocate(ft)
+      None => true
+    }
+  {
+    cost_bounds.Cost.unbounded().charge(mut symbols, mut path, store_module.Charge.Metric(metric: language.Metric.Allocations))
+    costs_module.check_zero_allocations_at_site(mut symbols, mut path, model, allowed, frame, returns, origin: call_origin)
+  }
+  if fn_type_opt is Some(ft) {
     if transition.callback_relation(mut symbols.arena, ft, callee_typed.term) is Some(ensures_atom) {
       mut path.assume(ensures_atom)
     }
   }
-  if !skip_aborting_callback && cb_opt is Some((_, cb)) {
+  if cb_opt is Some((_, cb)) {
     let post_env = cb.post().at_return(transition).env()
     contracts_module.assume_closed_clauses(mut path, spec.denote_spec_clauses(mut symbols, model, post_env, cb.post().expressions))
   }
@@ -1267,7 +1261,7 @@ fn verify_indirect_call(
     )
     None => logic.zero_term()
   }
-  commit_call_mut_outputs(mut symbols, mut path, model, scope: frame.scope, allowed: allowed, evaluated: evaluated, transition: transition, effects: effects, written_captures)
+  commit_call_mut_outputs(mut symbols, mut path, model, scope: frame.scope, allowed: allowed, evaluated: evaluated, transition: transition, effects: effects)
   if fn_type_opt is Some(function_type) {
     let passes_recursive_lambda = call_passes_recursive_lambda(model, frame.scope, evaluated.expressions)
     costs_module.charge_indirect_call(
@@ -1308,14 +1302,23 @@ fn try_verify_contracted_intrinsic(
   let result_term = places_module.arrive_valid(mut symbols, mut path, model.core_definitions, scope: frame.scope, label: "intrinsic.result", value_type: resolved_result_type)
   let returned = encoding.TypedTerm(value_type: copy resolved_result_type, term: result_term)
   let transition = contracts_module.CallTransition(inputs: evaluated.values, outputs: post_param_typed, returned: Some(own returned))
+  let early_allocations = charge_cost
+    && execution is Runtime(..)
+    && costs_module.has_zero_allocation_bound(returns)
+    && analysis.definition_may_allocate(model.core_definitions, definition_id: resolved.id)
+  if early_allocations {
+    costs_module.charge_direct_call_allocations(mut symbols, mut path, model, frame, resolved: resolved, transition: transition)
+    costs_module.check_zero_allocations_at_site(mut symbols, mut path, model, allowed, frame, returns, origin: call_origin)
+  }
   assume_call_postconditions(mut symbols, mut path, model, resolved, transition)
-  commit_call_mut_outputs(mut symbols, mut path, model, scope: frame.scope, allowed: allowed, evaluated: evaluated, transition: transition, effects: [:], written_captures: Set.with_capacity(0))
+  commit_call_mut_outputs(mut symbols, mut path, model, scope: frame.scope, allowed: allowed, evaluated: evaluated, transition: transition, effects: [:])
   if charge_cost {
     costs_module.charge_direct_call(
       mut symbols, mut path, model, frame, returns, execution, resolved: resolved,
       transition: transition,
       potential_change: logic.zero_term(),
       passes_recursive_lambda: false,
+      allocations_charged: early_allocations,
     )
   }
   finish_call_result(mut path, resolved_result_type, result_term)
@@ -1474,6 +1477,7 @@ internal fn verify_buffer_intrinsic(
         logic.zero_term()
       }
       costs_module.charge_buffer_allocation(mut symbols, mut path, element_type: elem_type, count: count_term)
+      costs_module.check_zero_allocations_at_site(mut symbols, mut path, model, allowed, frame, returns, origin: call_origin)
       if try_verify_contracted_intrinsic(mut symbols, mut path, model, allowed, frame, returns, execution, call_origin, evaluated, operation, type_arguments, resolved_result_type, charge_cost: false) is Some(contracted) {
         return Some(own contracted)
       }
@@ -1518,8 +1522,8 @@ internal fn verify_buffer_intrinsic(
         mut path.stop()
         return None
       }
-      let time_amount = if intrinsic.classify_cost(operation).time is ConstantTime { Some(logic.one_term()) } else { None }
-      costs_module.charge_resource(mut symbols, mut path, resource: store_module.Charge.Metric(metric: language.Metric.Time), amount: time_amount)
+      let call_time = if intrinsic.classify_cost(operation).time is ConstantTime { cost_bounds.Cost.exactly(logic.one_term()) } else { cost_bounds.Cost.unbounded() }
+      call_time.charge(mut symbols, mut path, store_module.Charge.Metric(metric: language.Metric.Time))
       let term = places_module.arrive_valid(mut symbols, mut path, model.core_definitions, scope, label: "buffer.result", value_type: resolved_result_type)
       finish_call_result(mut path, resolved_result_type, term)
     }
@@ -1537,7 +1541,9 @@ fn verify_runtime_intrinsic(
   let operation = intrinsic.Operation.Runtime(runtime: runtime_op)
   let intrinsic_cost = intrinsic.classify_cost(operation)
   match runtime_op {
-    Crash => {
+    OutOfMemory => {
+      cost_bounds.Cost.unbounded().charge(mut symbols, mut path, store_module.Charge.Metric(metric: language.Metric.Allocations))
+      costs_module.check_zero_allocations_at_site(mut symbols, mut path, model, allowed, frame, returns, origin: call_origin)
       mut path.stop()
       None
     }
@@ -1546,12 +1552,13 @@ fn verify_runtime_intrinsic(
         return Some(own contracted)
       }
       let post_params = prepare_call_mut_outputs(mut symbols, mut path, model.core_definitions, scope: frame.scope, evaluated: evaluated, modifies_opt: None)
-      commit_call_mut_outputs(mut symbols, mut path, model, scope: frame.scope, allowed: allowed, evaluated: evaluated, transition: contracts_module.CallTransition(inputs: evaluated.values, outputs: post_params, returned: None), effects: [:], written_captures: Set.with_capacity(0))
-      let time_amount = if intrinsic_cost.time is ConstantTime { Some(logic.one_term()) } else { None }
-      costs_module.charge_resource(mut symbols, mut path, resource: store_module.Charge.Metric(metric: language.Metric.Time), amount: time_amount)
+      commit_call_mut_outputs(mut symbols, mut path, model, scope: frame.scope, allowed: allowed, evaluated: evaluated, transition: contracts_module.CallTransition(inputs: evaluated.values, outputs: post_params, returned: None), effects: [:])
+      let call_time = if intrinsic_cost.time is ConstantTime { cost_bounds.Cost.exactly(logic.one_term()) } else { cost_bounds.Cost.unbounded() }
+      call_time.charge(mut symbols, mut path, store_module.Charge.Metric(metric: language.Metric.Time))
       if !(intrinsic_cost.allocations is NoAllocations) {
-        costs_module.charge_resource(mut symbols, mut path, resource: store_module.Charge.Metric(metric: language.Metric.Allocations), amount: None)
-        costs_module.charge_resource(mut symbols, mut path, resource: store_module.Charge.Metric(metric: language.Metric.AllocatedBytes), amount: None)
+        cost_bounds.Cost.unbounded().charge(mut symbols, mut path, store_module.Charge.Metric(metric: language.Metric.Allocations))
+        cost_bounds.Cost.unbounded().charge(mut symbols, mut path, store_module.Charge.Metric(metric: language.Metric.AllocatedBytes))
+        costs_module.check_zero_allocations_at_site(mut symbols, mut path, model, allowed, frame, returns, origin: call_origin)
       }
       let arrived = places_module.arrive_valid(mut symbols, mut path, model.core_definitions, scope: frame.scope, label: "runtime.result", value_type: resolved_result_type)
       finish_call_result(mut path, resolved_result_type, arrived)
@@ -1562,7 +1569,7 @@ fn verify_runtime_intrinsic(
 internal fn verify_call(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path, lexical: mut store_module.LexicalScope, model: lowering.ProgramModel,
-  allowed: analysis.AllowedCapabilities, frame: verify_module.BodyFrame, returns: verify_module.ReturnTarget, execution: verify_module.Execution, active_loop: Option[verify_module.ActiveLoop],
+  allowed: analysis.AllowedCapabilities, frame: verify_module.BodyFrame, returns: verify_module.ReturnTarget, execution: verify_module.Execution, active_loop: Option[loops.ActiveLoop],
   call_origin: core.Origin, call: core.Call, result_type: types.Type,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
@@ -1573,6 +1580,7 @@ internal fn verify_call(
   let Some(evaluated) = evaluate_call_arguments(
     mut symbols, mut path, mut lexical,
     model, allowed, frame, returns, execution, active_loop, call.arguments.map(fn(argument) { argument }), call.proof_arguments,
+    changed: frame.effects.captures.list_changed_by_call(model.core_definitions, call),
   ) else {
     return None
   }
@@ -1610,6 +1618,18 @@ internal fn verify_call(
           finish_call_result(mut path, resolved_result_type, term)
         }
         Buffer(buf_op) => verify_buffer_intrinsic(mut symbols, mut path, model, allowed, frame, returns, execution, call_origin, evaluated, buf_op, type_arguments, resolved_result_type)
+        Vector(..) => {
+          if try_verify_contracted_intrinsic(
+            mut symbols, mut path, model, allowed, frame, returns, execution, call_origin, evaluated,
+            operation, type_arguments, resolved_result_type, charge_cost: true,
+          ) is Some(typed_result) {
+            Some(own typed_result)
+          } else {
+            costs_module.charge_atomic_operation(mut symbols, mut path)
+            let term = places_module.arrive_valid(mut symbols, mut path, model.core_definitions, frame.scope, label: "vector.result", value_type: resolved_result_type)
+            finish_call_result(mut path, resolved_result_type, term)
+          }
+        }
         Runtime(runtime_op) => verify_runtime_intrinsic(mut symbols, mut path, model, allowed, frame, returns, execution, call_origin, evaluated, runtime_op, type_arguments, resolved_result_type)
       }
     }
@@ -1623,13 +1643,14 @@ internal fn verify_call(
 internal fn verify_index_assignment(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, lexical: mut store_module.LexicalScope,
   model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities, frame: verify_module.BodyFrame, returns: verify_module.ReturnTarget, execution: verify_module.Execution,
-  active_loop: Option[verify_module.ActiveLoop], assignment: core.StatementKind.IndexAssign,
+  active_loop: Option[loops.ActiveLoop], assignment: core.StatementKind.IndexAssign,
 )
   uses Panic, RunForever
 {
   let Some(evaluated) = evaluate_call_arguments(
     mut symbols, mut path, mut lexical, model, allowed, frame, returns, execution, active_loop,
     [assignment.receiver, assignment.index, assignment.value], proof_arguments: [],
+    changed: frame.effects.captures.list_changed_by_assignment(model.core_definitions, assignment),
   ) else { return }
   let resolved = callees.resolve_method(model.core_definitions, frame.scope, assignment.setter)
   let _ = verify_direct_call(
@@ -1641,8 +1662,8 @@ internal fn verify_index_assignment(
 internal fn verify_index_method(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, lexical: store_module.LexicalScope,
   model: lowering.ProgramModel, allowed: analysis.AllowedCapabilities, frame: verify_module.BodyFrame, returns: verify_module.ReturnTarget, execution: verify_module.Execution,
-  active_loop: Option[verify_module.ActiveLoop], method: core.SelectedMethod, receiver: own places_module.AccessedPlace,
-  key: own encoding.TypedTerm, borrows_receiver: Bool, element_type: types.Type, origin: core.Origin,
+  active_loop: Option[loops.ActiveLoop], method: core.SelectedMethod, receiver: own places_module.AccessedPlace,
+  key: own encoding.TypedTerm, changed: List[mutable_captures.ChangedCapture], borrows_receiver: Bool, element_type: types.Type, origin: core.Origin,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
@@ -1653,7 +1674,7 @@ internal fn verify_index_method(
   let borrow = if borrows_receiver { Some(MutableArgument(place: own receiver.evaluated, origin)) } else { None }
   let evaluated = EvaluatedArguments(
     expressions: [], own values, borrows: [own borrow, None],
-    tracked: verify_module.tracked_amortized_locals(returns, active_loop),
+    tracked: verify_module.tracked_amortized_locals(returns, active_loop), changed: copy changed,
   )
   let resolved = callees.resolve_method(model.core_definitions, frame.scope, method)
   verify_direct_call(
@@ -1671,9 +1692,9 @@ internal fn check_structural(
 {
   let call_site = verification.Call(at: verification.locate(scope.source, call_origin), callee: None)
   check_call_arguments_valid(mut symbols, mut path, model, scope, allowed, call_origin, operands, call_site)
-  if path.tracks_costs {
+  if path.tracks_costs() {
     let amount = costs_module.operation_time(mut symbols, model, scope, operation, operands)
-    costs_module.charge_bounded_resource(mut symbols, mut path, store_module.Charge.Metric(language.Metric.Time), upper_bound: amount)
+    cost_bounds.Cost.up_to(Some(amount)).charge(mut symbols, mut path, store_module.Charge.Metric(language.Metric.Time))
   }
 }
 

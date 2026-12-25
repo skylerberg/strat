@@ -1,5 +1,7 @@
 #include "tasks.strat.h"
 
+#include "descriptors.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -16,15 +18,14 @@
 #include <sys/timerfd.h>
 #endif
 
-typedef void (*strat_hook)(void *context);
 uint64_t strat_runtime_fiber_owner(void);
 void strat_runtime_fiber_adopt(uint64_t fiber, uint64_t owner);
 int32_t strat_runtime_fiber_resume(uint64_t fiber);
 void strat_runtime_fiber_suspend(void);
 void strat_runtime_enter_thread(void);
 int32_t strat_runtime_is_testing(void);
-void strat_runtime_install_hooks(strat_hook finish, void *finish_context, strat_hook begin, void *begin_context,
-                                 strat_hook end, void *end_context);
+uint64_t strat_runtime_fiber_adopt_root(uint64_t owner);
+void strat_runtime_install_hooks(const void *hooks);
 
 enum { WAIT_SLOTS = 1024, EVENTS = 64, TIMER_EVENT = 1, SIGNAL_EVENT = 2, READABLE = 1, WRITABLE = 2 };
 
@@ -33,13 +34,19 @@ struct storage {
   uint64_t length, capacity;
 };
 
+struct links {
+  uint64_t next, incoming;
+};
+
 struct task {
-  uint64_t fiber, group, next, cancellable, sibling, thread, blocking, timer_position, state;
+  uint64_t fiber, group, next, cancellable, thread, blocking_depth, timer_position, state, parked_slot, awaited_key;
+  struct links siblings, waiters;
 };
 
 struct group {
   pthread_mutex_t lock;
-  uint64_t cancelled, ended, parent, tasks, children, next, joiner, interrupted, stopped;
+  uint64_t cancelled, ended, parent, tasks, children, joiner, stopped;
+  struct links siblings, interrupted;
 };
 
 struct caller {
@@ -48,8 +55,7 @@ struct caller {
 
 struct wait_slot {
   pthread_mutex_t lock;
-  uint64_t wakes;
-  struct storage parked;
+  uint64_t wakes, first, last, prepared;
 };
 
 static pthread_mutex_t pool_mutex = PTHREAD_MUTEX_INITIALIZER, monitor_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -61,8 +67,10 @@ static uint64_t started_monitor, asleep = 1, callers, clock_tick = 1;
 static uint64_t interrupted_groups, pending_interrupt, started_poller, started_signals, handled_signals;
 static uint64_t pending_signals;
 static struct storage timer_heap;
-static struct wait_slot wait_slots[WAIT_SLOTS] = { [0 ... WAIT_SLOTS - 1] = { .lock = PTHREAD_MUTEX_INITIALIZER } };
-static _Thread_local struct caller this_caller;
+static pthread_mutex_t wait_slots_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct wait_slot wait_slots[WAIT_SLOTS];
+static pthread_once_t caller_once = PTHREAD_ONCE_INIT;
+static pthread_key_t caller_key;
 static sigset_t signal_set;
 static struct event {
   uint64_t key, readiness;
@@ -108,33 +116,61 @@ GLOBAL(signals_pending, pending_signals)
 FIELD(task_group, task, group)
 FIELD(task_next, task, next)
 FIELD(task_cancellable, task, cancellable)
-FIELD(task_sibling, task, sibling)
 FIELD(task_thread, task, thread)
-FIELD(task_blocking, task, blocking)
+FIELD(task_blocking_depth, task, blocking_depth)
 FIELD(task_timer_position, task, timer_position)
 FIELD(task_state, task, state)
+FIELD(task_parked_slot, task, parked_slot)
+FIELD(task_awaited_key, task, awaited_key)
+FIELD(task_siblings, task, siblings)
+FIELD(task_waiters, task, waiters)
 FIELD(group_lock, group, lock)
 FIELD(group_cancelled, group, cancelled)
 FIELD(group_ended, group, ended)
 FIELD(group_parent, group, parent)
 FIELD(group_tasks, group, tasks)
 FIELD(group_children, group, children)
-FIELD(group_next, group, next)
 FIELD(group_joiner, group, joiner)
-FIELD(group_interrupted, group, interrupted)
 FIELD(group_stopped, group, stopped)
+FIELD(group_siblings, group, siblings)
+FIELD(group_interrupted, group, interrupted)
+FIELD(link_next, links, next)
+FIELD(link_incoming, links, incoming)
 FIELD(caller_since, caller, since)
 FIELD(caller_next, caller, next)
 FIELD(caller_listed, caller, listed)
 FIELD(wait_slot_lock, wait_slot, lock)
 FIELD(wait_slot_wakes, wait_slot, wakes)
-FIELD(wait_slot_parked, wait_slot, parked)
+FIELD(wait_slot_first, wait_slot, first)
+FIELD(wait_slot_last, wait_slot, last)
 
-uint64_t select_wait_slot(uint64_t hash) { return (uint64_t)(uintptr_t)&wait_slots[hash % WAIT_SLOTS]; }
+static void prepare_wait_slot(struct wait_slot *slot) {
+  if (pthread_mutex_lock(&wait_slots_mutex) != 0) abort();
+  if (!slot->prepared) {
+    if (pthread_mutex_init(&slot->lock, NULL) != 0) abort();
+    __atomic_store_n(&slot->prepared, 1, __ATOMIC_RELEASE);
+  }
+  if (pthread_mutex_unlock(&wait_slots_mutex) != 0) abort();
+}
 
-__attribute__((noinline)) uint64_t current_caller(void) {
-  __asm__ __volatile__("");
-  return (uint64_t)(uintptr_t)&this_caller;
+uint64_t select_wait_slot(uint64_t hash) {
+  struct wait_slot *slot = &wait_slots[hash % WAIT_SLOTS];
+  if (!__atomic_load_n(&slot->prepared, __ATOMIC_ACQUIRE)) prepare_wait_slot(slot);
+  return (uint64_t)(uintptr_t)slot;
+}
+
+static void create_caller_key(void) {
+  if (pthread_key_create(&caller_key, NULL) != 0) abort();
+}
+
+uint64_t current_caller(void) {
+  if (pthread_once(&caller_once, create_caller_key) != 0) abort();
+  struct caller *caller = pthread_getspecific(caller_key);
+  if (caller == NULL) {
+    caller = calloc(1, sizeof *caller);
+    if (caller == NULL || pthread_setspecific(caller_key, caller) != 0) abort();
+  }
+  return (uint64_t)(uintptr_t)caller;
 }
 
 uint64_t load(uint64_t address) { return __atomic_load_n((uint64_t *)(uintptr_t)address, __ATOMIC_SEQ_CST); }
@@ -185,6 +221,22 @@ uint64_t allocate_task(uint64_t fiber, uint64_t group) {
   return (uint64_t)(uintptr_t)task;
 }
 
+uint64_t allocate_root(uint64_t group) {
+  struct task *task = calloc(1, sizeof *task);
+  if (task == NULL) return 0;
+  task->group = group;
+  task->thread = (uint64_t)(uintptr_t)pthread_self();
+  return (uint64_t)(uintptr_t)task;
+}
+
+bool adopt_running_fiber(uint64_t address) {
+  struct task *task = (struct task *)(uintptr_t)address;
+  task->fiber = strat_runtime_fiber_adopt_root(address);
+  return task->fiber != 0;
+}
+
+void release_task(uint64_t address) { free((struct task *)(uintptr_t)address); }
+
 uint64_t current_task(void) { return strat_runtime_fiber_owner(); }
 
 bool resume_task(uint64_t address) {
@@ -197,21 +249,38 @@ bool resume_task(uint64_t address) {
 
 void suspend_task(void) { strat_runtime_fiber_suspend(); }
 
-void install_hooks(strat_callback_nothing finish, strat_callback_nothing begin, strat_callback_nothing end) {
-  strat_runtime_install_hooks(finish.call, finish.context, begin.call, begin.context, end.call, end.context);
+void install_hooks(strat_callback_nothing finish, strat_callback_nothing begin, strat_callback_nothing end,
+                   strat_callback_uint64_bool_nothing finish_root) {
+  const struct {
+    strat_callback_nothing finish, begin, end;
+    strat_callback_uint64_bool_nothing finish_root;
+  } hooks = { finish, begin, end, finish_root };
+  strat_runtime_install_hooks(&hooks);
 }
 
 bool is_testing(void) { return strat_runtime_is_testing() != 0; }
 
 static strat_callback_nothing worker_body, monitor_body, poller_body;
-static int has_threads;
+static strat_callback_int32_uint64_bool_uint64_bool_uint64_int32 waiter;
+static int has_callbacks;
+static pthread_mutex_t callbacks_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-void install_threads(strat_callback_nothing worker, strat_callback_nothing monitor, strat_callback_nothing event_poller) {
-  if (__atomic_load_n(&has_threads, __ATOMIC_SEQ_CST)) return;
-  worker_body = worker;
-  monitor_body = monitor;
-  poller_body = event_poller;
-  __atomic_store_n(&has_threads, 1, __ATOMIC_SEQ_CST);
+void install_callbacks(strat_callback_nothing worker, strat_callback_nothing monitor, strat_callback_nothing event_poller,
+                       strat_callback_int32_uint64_bool_uint64_bool_uint64_int32 descriptor_waiter) {
+  if (pthread_mutex_lock(&callbacks_mutex) != 0) abort();
+  if (!has_callbacks) {
+    worker_body = worker;
+    monitor_body = monitor;
+    poller_body = event_poller;
+    waiter = descriptor_waiter;
+    has_callbacks = 1;
+  }
+  if (pthread_mutex_unlock(&callbacks_mutex) != 0) abort();
+}
+
+int32_t call_descriptor_waiter(int32_t descriptor, uint64_t key, bool writing, uint64_t ticket, bool has_limit,
+                               uint64_t limit) {
+  return waiter.call(waiter.context, descriptor, key, writing, ticket, has_limit, limit);
 }
 
 static void *run_thread(void *argument) {
@@ -382,11 +451,11 @@ static void record_signal(int number) {
 
 bool open_signal_pipe(void) {
   int ends[2];
-  if (pipe(ends) != 0) return false;
+  if (open_private_pipe(ends) != 0) return false;
   sigemptyset(&signal_set);
   for (int index = 0; index < 2; index++) {
     int flags = fcntl(ends[index], F_GETFL);
-    if (flags < 0 || fcntl(ends[index], F_SETFL, flags | O_NONBLOCK) != 0 || fcntl(ends[index], F_SETFD, FD_CLOEXEC) != 0) {
+    if (flags < 0 || fcntl(ends[index], F_SETFL, flags | O_NONBLOCK) != 0) {
       close(ends[0]);
       close(ends[1]);
       return false;

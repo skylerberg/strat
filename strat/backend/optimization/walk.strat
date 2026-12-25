@@ -1,0 +1,449 @@
+use backend.meaning
+use backend.optimization.arrivals
+use backend.optimization.control
+use backend.optimization.expressions
+use backend.optimization.facts
+use backend.optimization.loop_headers
+use backend.optimization.memory_state
+use backend.optimization.names
+use backend.optimization.scoped_map
+use backend.optimization.splitting
+use backend.optimization.statements
+use backend.optimization.statics
+use backend.optimization.substitution
+use backend.optimization.values as table
+use backend.rules.bounds
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.dominance
+use backend.ssa.value_table
+
+fn name_in_scope(
+  names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts, value: ssa.ValueId,
+) -> ssa.ValueId {
+  let name = mut names.name(mut simplifier, value)
+  mut known.simplify_use(mut simplifier.values, name, depth: facts.query_depth)
+}
+
+fn rename_effects(
+  names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts, step: ssa.Step,
+) -> ssa.Step {
+  var scoped: Map[ssa.ValueId, ssa.ValueId] = [:]
+  for operand_index in 0..step.operand_count() {
+    let operand = step.operand(operand_index)
+    mut scoped.insert(operand, name_in_scope(mut names, mut simplifier, mut known, operand))
+  }
+  for replaced_index in 0..step.replaced_contents_count() {
+    let contents = step.replaced_contents(replaced_index)
+    mut scoped.insert(contents, names.name_of(contents))
+  }
+  for read_index in 0..step.read_contents_count() {
+    let contents = step.read_contents(read_index)
+    mut scoped.insert(contents, names.name_of(contents))
+  }
+  for scalar_index in 0..step.defined_scalar_count() { let _ = mut names.define_output(mut simplifier, step.defined_scalar(scalar_index)) }
+  for contents_index in 0..step.defined_contents_count() { let _ = mut names.define_output(mut simplifier, step.defined_contents(contents_index)) }
+  var renamed: ssa.Step = copy step
+  ssa.rename_step(
+    mut renamed, rename_use: fn(value) { scoped.get(value).unwrap_or(value) }, rename_definition: fn(value) { names.name_of(value) },
+  )
+  own renamed
+}
+
+fn simplify_load(
+  names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts, memory: mut memory_state.Memory,
+  user: ssa.BlockId, step_index: UInt64, output: ssa.ValueId, address: ssa.ValueId, contents: ssa.ValueId,
+) -> Option[ssa.Step]
+  uses Panic
+{
+  let type = ssa.find_scalar_type(names.values, output)?
+  let located = name_in_scope(mut names, mut simplifier, mut known, address)
+  let last_contents = memory.find_last_contents(address, user, step_index).map(fn(written) { names.name_of(written) })
+  match mut memory.load(mut simplifier, user, type, address: located, contents: names.name_of(contents), last_contents) {
+    Value(value) => {
+      mut names.define(output, value)
+      None
+    }
+    Read(load) => {
+      if load is Load(output: name, ..) { mut names.define(output, name) }
+      Some(own load)
+    }
+  }
+}
+
+fn simplify_copy(
+  names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts, memory: mut memory_state.Memory,
+  target: ssa.ValueId, source: ssa.ValueId, bytes: ssa.ValueId, contents: ssa.Write, source_contents: ssa.ValueId,
+) -> Option[ssa.Step]
+  uses Panic
+{
+  let written = name_in_scope(mut names, mut simplifier, mut known, target)
+  let read = name_in_scope(mut names, mut simplifier, mut known, source)
+  let count = name_in_scope(mut names, mut simplifier, mut known, bytes)
+  let input = names.name_of(contents.input)
+  let outcome = mut memory.copy(
+    mut simplifier, target: written, source: read, bytes: count, overwritten: input,
+    contents: names.name_of(source_contents),
+  )
+  match outcome {
+    Redundant => {
+      mut names.define(contents.output, input)
+      None
+    }
+    Constant(value) => {
+      let output = mut names.define_output(mut simplifier, contents.output)
+      Some(ssa.Step.Store(address: written, value, contents: ssa.Write(input, output)))
+    }
+    From(address, contents: held) => {
+      let output = mut names.define_output(mut simplifier, contents.output)
+      Some(ssa.Step.Copy(
+        target: written, source: address, bytes: count, contents: ssa.Write(input, output), source_contents: held,
+      ))
+    }
+  }
+}
+
+fn learn_from_trap(
+  values: mut table.Values, known: mut facts.Facts, output: ssa.ValueId, operation: ssa.TrappingOperation,
+) {
+  let Divide(width, divisor, ..) | Remainder(width, divisor, ..) = operation else { return }
+  mut known.learn_bounds(values, divisor, bounds.between(width, low: 1, high: meaning.maximum_of(width)))
+  let evaluated = table.evaluate_bounds(operation.expression(), fn(operand) { known.bounds_of(values, operand, facts.query_depth) })
+  if evaluated is Some(produced) { mut values.narrow(output, produced) }
+}
+
+fn simplify_trap(
+  names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts, stated: mut statements.Statements,
+  output: ssa.ValueId, operation: ssa.TrappingOperation,
+) -> Option[ssa.Step] {
+  var scoped: Map[ssa.ValueId, ssa.ValueId] = [:]
+  for operand_index in 0..operation.operand_count() {
+    let operand = operation.operand(operand_index)
+    mut scoped.insert(operand, name_in_scope(mut names, mut simplifier, mut known, operand))
+  }
+  let renamed = ssa.rename_trapping(operation, fn(value) { scoped.get(value).unwrap_or(value) })
+  match mut simplifier.evaluate(renamed) {
+    Pure(value) => {
+      mut names.define(output, value)
+      None
+    }
+    Trapping(expression) => {
+      if stated.traps.get(expression) is Some(earlier) {
+        mut names.define(output, copy earlier)
+        return None
+      }
+      let name = mut names.define_output(mut simplifier, output)
+      mut stated.traps.insert(expression, name)
+      learn_from_trap(mut simplifier.values, mut known, output: name, renamed)
+      Some(ssa.Step.Trap(output: name, operation: renamed))
+    }
+  }
+}
+
+fn simplify_step(
+  names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts, stated: mut statements.Statements,
+  memory: mut memory_state.Memory, user: ssa.BlockId, step_index: UInt64, step: ssa.Step,
+) -> Option[ssa.Step]
+  uses Panic
+{
+  let simplified = match step {
+    Assume(value, claim) => {
+      let address = name_in_scope(mut names, mut simplifier, mut known, value)
+      let is_new = mut stated.learn_readable(address, claim.readable_bytes())
+      return if is_new { Some(ssa.Step.Assume(value: address, claim)) } else { None }
+    }
+    Trap(output, operation) => return simplify_trap(mut names, mut simplifier, mut known, mut stated, output, operation)
+    Load(output, address, contents) =>
+      return simplify_load(mut names, mut simplifier, mut known, mut memory, user, step_index, output, address, contents)
+    Copy(target, source, bytes, contents, source_contents) => simplify_copy(
+      mut names, mut simplifier, mut known, mut memory, target, source, bytes, contents, source_contents,
+    )?
+    _ => rename_effects(mut names, mut simplifier, mut known, step)
+  }
+  mut memory.record(simplifier.defined(), original: step, step: simplified)
+  Some(own simplified)
+}
+
+fn assume_entrance(
+  values: table.Values, known: mut facts.Facts, blocks: List[ssa.Block], entrance: arrivals.Entrance,
+) {
+  match entrance {
+    Through(source, position) =>
+      if blocks.get(source) is Some(block) { mut known.assume_edge(values, block.terminator, position) }
+    Dispatched(source, positions) =>
+      if blocks.get(source) is Some(block) && block.terminator is Switch(value, cases, ..) {
+        mut known.assume_dispatch(values, value, cases, positions)
+      }
+    Unreached | Several(_) => {}
+  }
+}
+
+fn join_parameters(
+  names: mut names.Names, simplifier: mut expressions.Simplifier, passed: arrivals.Arrivals, parameters: List[ssa.ValueId],
+) -> Set[ssa.ValueId] {
+  var retained: Set[ssa.ValueId] = []
+  for parameter in parameters {
+    if passed.only_value(parameter) is Some(value) {
+      mut names.define(parameter, value)
+      continue
+    }
+    let name = mut names.define_output(mut simplifier, parameter)
+    if passed.bounds_of(parameter) is Some(joined) { mut simplifier.values.narrow(name, joined) }
+    mut retained.insert(parameter)
+  }
+  own retained
+}
+
+type Received(parameter: ssa.ValueId, placeholder: ssa.ValueId)
+
+fn list_received(
+  names: names.Names, simplifier: mut expressions.Simplifier, parameters: List[ssa.ValueId], retained: Set[ssa.ValueId],
+) -> List[Received] {
+  var received: List[Received] = []
+  for parameter in parameters {
+    let placeholder = if retained.contains(parameter) {
+      names.name_of(parameter)
+    } else if names.values.get(parameter.index) is Some(described) {
+      mut simplifier.values.add(copy described)
+    } else {
+      continue
+    }
+    mut received.push(Received(parameter, placeholder))
+  }
+  own received
+}
+
+fn simplify_switch(
+  values: table.Values, known: facts.Facts, value: ssa.ValueId, cases: List[ssa.SwitchCase], otherwise: ssa.Edge,
+) -> ssa.Terminator {
+  var possible = known.list_possible_cases(values, value, cases)
+  let fallback = if known.are_exhaustive(values, value, possible) && mut possible.try_pop() is Some(last) {
+    copy last.edge
+  } else {
+    copy otherwise
+  }
+  if possible.is_empty() { return ssa.Terminator.Jump(own fallback) }
+  ssa.Terminator.Switch(value, cases: own possible, otherwise: own fallback)
+}
+
+fn is_scrutinee_on_edge(
+  values: table.Values, known: mut facts.Facts, terminator: ssa.Terminator, position: UInt64, argument: ssa.ValueId,
+) -> Bool {
+  let Switch(value, ..) = terminator else { return false }
+  if argument == value { return true }
+  if values.table.constant_of(argument) is None || values.table.width_of(value) != values.table.width_of(argument) {
+    return false
+  }
+  let scope = known.open_scope()
+  mut known.assume_edge(values, terminator, position)
+  let is_equal = known.are_equal(values, value, argument, depth: 0)
+  mut known.close_scope(scope)
+  is_equal
+}
+
+fn find_shared_argument(
+  names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts, terminator: ssa.Terminator,
+  position: UInt64,
+) -> Option[ssa.ValueId] {
+  var shared: Option[ssa.ValueId] = None
+  var is_same = true
+  var is_scrutinee = true
+  for index in 0..terminator.edge_count() {
+    let argument = mut names.name(mut simplifier, copy terminator.edge(index).arguments.get(position)?)
+    is_same = is_same && shared.unwrap_or(argument) == argument
+    is_scrutinee = is_scrutinee && is_scrutinee_on_edge(simplifier.values, mut known, terminator, index, argument)
+    if !is_same && !is_scrutinee { return None }
+    shared = Some(argument)
+  }
+  if is_same { return shared }
+  if terminator is Switch(value, ..) { Some(value) } else { None }
+}
+
+type JoinedEdges(target: ssa.BlockId, arguments: List[ssa.ValueId])
+
+fn join_edges(
+  names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts, terminator: ssa.Terminator,
+) -> Option[JoinedEdges] {
+  if terminator.edge_count() < 2 { return None }
+  let target = terminator.edge(0).target
+  for index in 0..terminator.edge_count() { if terminator.edge(index).target != target { return None } }
+  var arguments: List[ssa.ValueId] = []
+  for position in 0..terminator.edge(0).arguments.length() {
+    mut arguments.push(find_shared_argument(mut names, mut simplifier, mut known, terminator, position)?)
+  }
+  Some(JoinedEdges(target, own arguments))
+}
+
+fn decide_terminator(
+  names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts, terminator: ssa.Terminator,
+) -> ssa.Terminator {
+  match terminator {
+    Branch(condition, yes, no) => {
+      let tested = name_in_scope(mut names, mut simplifier, mut known, condition)
+      match known.decide(simplifier.values, tested, facts.query_depth) {
+        Some(holds) => ssa.Terminator.Jump(if holds { copy yes } else { copy no })
+        None => ssa.Terminator.Branch(condition: tested, yes: copy yes, no: copy no)
+      }
+    }
+    Switch(value, cases, otherwise) => {
+      let scrutinee = mut names.name(mut simplifier, value)
+      simplify_switch(simplifier.values, known, scrutinee, cases, otherwise)
+    }
+    Jump(_) => copy terminator
+    Return(..) | TailCall(..) | Unreachable(_) => {
+      var scoped: Map[ssa.ValueId, ssa.ValueId] = [:]
+      for operand_index in 0..terminator.operand_count() {
+        let operand = terminator.operand(operand_index)
+        mut scoped.insert(operand, name_in_scope(mut names, mut simplifier, mut known, operand))
+      }
+      for contents in terminator.contents() { mut scoped.insert(contents, names.name_of(contents)) }
+      var renamed: ssa.Terminator = copy terminator
+      ssa.rename_terminator(mut renamed, rename: fn(value) { scoped.get(value).unwrap_or(value) })
+      own renamed
+    }
+  }
+}
+
+fn pass_arguments(
+  names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts, passed: mut arrivals.Arrivals,
+  function: checker.Function, source: ssa.BlockId, terminator: ssa.Terminator,
+) -> ssa.Terminator
+  requires source.index < function.graph().dominators().block_count() && passed.covers(function.draft().blocks)
+  ensures passed.covers(function.draft().blocks)
+{
+  let original = function.draft().blocks
+  let dominators = function.graph().dominators()
+  if join_edges(mut names, mut simplifier, mut known, terminator) is Some((target, arguments)) {
+    if original.get(target.index) is Some(entered) {
+      mut passed.reach(target, source.index, position: 0)
+      for index, argument in arguments.enumerate()
+        invariant passed.covers(original)
+      {
+        let Some(parameter) = entered.parameters.get(index) else { continue }
+        mut passed.pass(
+          simplifier.values, known, dominators, source, parameter, own_name: names.find(parameter),
+          arrivals.Argument(named: argument, simplified: argument, home: Some(dominance.Point(block: source, position: 0))),
+        )
+      }
+    }
+    return ssa.Terminator.Jump(ssa.Edge(target, arguments: copy arguments))
+  }
+  var edges: List[ssa.Edge] = List.with_capacity(terminator.edge_count())
+  for position in 0..terminator.edge_count()
+    invariant passed.covers(original)
+  {
+    let (target, arguments) = terminator.edge(position)
+    let Some(entered) = original.get(target.index) else {
+      mut edges.push(copy terminator.edge(position))
+      continue
+    }
+    mut passed.reach(target, source.index, position)
+    let scope = known.open_scope()
+    mut known.assume_edge(simplifier.values, terminator, position)
+    var renamed: List[ssa.ValueId] = List.with_capacity(arguments.length())
+    for index, argument in arguments.enumerate()
+      invariant passed.covers(original)
+    {
+      let named = mut names.name(mut simplifier, argument)
+      let simplified = mut known.simplify_use(mut simplifier.values, named, depth: facts.query_depth)
+      if entered.parameters.get(index) is Some(parameter) {
+        mut passed.pass(
+          simplifier.values, known, dominators, source, parameter, own_name: names.find(parameter),
+          arrivals.Argument(named, simplified, home: function.homes().get(argument.index).unwrap_or(None)),
+        )
+      }
+      mut renamed.push(simplified)
+    }
+    mut known.close_scope(scope)
+    mut edges.push(ssa.Edge(target, arguments: own renamed))
+  }
+  splitting.replace_edges(terminator, edges)
+}
+
+type Scope(known: facts.Scope, stated: statements.Scope, loaded: scoped_map.Scope)
+
+fn enter_scope(
+  scopes: mut List[Scope], known: mut facts.Facts, stated: mut statements.Statements, memory: mut memory_state.Memory, depth: UInt64,
+) {
+  while scopes.length() > depth && mut scopes.try_pop() is Some(closed)
+    decreases scopes.length()
+  {
+    mut known.close_scope(closed.known)
+    mut stated.close_scope(closed.stated)
+    mut memory.loaded.close_scope(closed.loaded)
+  }
+  mut scopes.push(Scope(
+    known: known.open_scope(), stated: stated.open_scope(), loaded: memory.loaded.open_scope(),
+  ))
+}
+
+fn find_replacements(names: names.Names, passed: arrivals.Arrivals, received: List[Received]) -> ssa.Renaming {
+  var replacements = ssa.Renaming.empty()
+  for (parameter, placeholder) in received {
+    let name = names.name_of(parameter)
+    let value = if name == placeholder { passed.only_value(parameter).unwrap_or(placeholder) } else { name }
+    if value != placeholder { mut replacements.insert(placeholder, replacements.rename(value)) }
+  }
+  own replacements
+}
+
+internal fn simplify(function: own checker.Function, constants: statics.Statics) -> Result[checker.Function, ssa.Violation]
+  uses Panic
+{
+  let draft = function.draft()
+  let flow = function.graph()
+  let loops = loop_headers.Loops.survey(draft, flow)
+  var names = names.Names.over(draft.values)
+  var simplifier = expressions.Simplifier.over(value_table.ValueTable.after(copy draft.values))
+  var known = facts.Facts.empty()
+  var stated = statements.Statements.empty()
+  var passed = arrivals.Arrivals.over(block_count: draft.blocks.length(), value_count: draft.values.length())
+  var memory = memory_state.Memory.over(function, constants)
+  var blocks: List[ssa.Block] = List.filled(
+    ssa.Block(parameters: [], steps: [], terminator: ssa.Terminator.Unreachable([])), count: draft.blocks.length(),
+  )
+  var received: List[Received] = []
+  var scopes: List[Scope] = []
+  for block in flow.dominators().list_in_preorder()
+    invariant blocks.length() == draft.blocks.length() && passed.covers(draft.blocks)
+  {
+    let entrance = passed.entrance_of(block.index)
+    match entrance {
+      Unreached => if block.index > 0 { continue }
+      Through(source, ..) | Dispatched(source, ..) | Several(source) => mut memory.enter_from(source)
+    }
+    enter_scope(mut scopes, mut known, mut stated, mut memory, depth: flow.dominators().depth(block))
+    assume_entrance(simplifier.values, mut known, blocks, entrance)
+    let original = draft.blocks[block.index]
+    let retained = if flow.back_edges(block).is_empty() {
+      join_parameters(mut names, mut simplifier, passed, original.parameters)
+    } else {
+      loops.define_parameters(mut names, mut simplifier, mut known, passed, draft.values, header: block)
+    }
+    let entered = list_received(names, mut simplifier, original.parameters, retained)
+    for parameter in original.parameters { mut memory.hold(simplifier.defined(), names.name_of(parameter)) }
+    var steps: List[ssa.Step] = List.with_capacity(original.steps.length())
+    for step_index, step in original.steps.enumerate() {
+      let outcome = simplify_step(
+        mut names, mut simplifier, mut known, mut stated, mut memory, user: block, step_index, step,
+      )
+      if own outcome is Some(simplified) { mut steps.push(own simplified) }
+    }
+    let decided = decide_terminator(mut names, mut simplifier, mut known, original.terminator)
+    let terminator = pass_arguments(
+      mut names, mut simplifier, mut known, mut passed, function, source: block, decided,
+    )
+    mut memory.leave(block.index)
+    blocks[block.index] = ssa.Block(
+      parameters: entered.map(fn(entry) { entry.placeholder }), own steps, own terminator,
+    )
+    mut received.append(own entered)
+  }
+  let replacements = find_replacements(names, passed, received)
+  let added = (own memory).added_referents()
+  let values = (own simplifier).into_values()
+  var (shell, ..) = (own function).open()
+  for referent in own added { let _ = mut shell.name_referent(own referent) }
+  let direct = mut shell.call_known_functions(ssa.Code(own values, own blocks))
+  (own shell).close(control.merge_blocks(substitution.substitute(own direct, replacements)))
+}

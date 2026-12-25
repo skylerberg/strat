@@ -36,13 +36,11 @@ The last column is the kind of the stored edge, if the database stores one.
 | Inference | References | The typed definition and its evidence refer to these declarations. | `Signature`, `Body` |
 | Inference | Body lookups | A `provide` expression depends on each selected implementation. Monitor checks depend on the capability and its methods. | `Body` |
 | Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. | `Evaluation` |
-| Proof analysis | References and non-aborting calls | These direct graph edges support recursion, evaluation, cost and abort analysis. | `Reference`, `NonAbortingCall` |
+| Proof analysis | References | These direct graph edges support recursion, evaluation and cost analysis. | `Reference` |
 | Proof | Contracts | The proof relies on these specifications. | `ProofContract` |
 | Proof | Bodies | The proof needs bodies such as constants, recursive peers and method bodies. | `ProofBody` |
 | Proof | Evaluation roots | A change to a reachable executable body can change an evaluated result. | `ProofEvaluation` |
 | Proof | Cost roots | A change to a reachable cost input can change the bound. | `ProofCost` |
-| Proof | Non-aborting roots | A change to reachable run sites can invalidate a non-abortion assumption. | `ProofNonAbortion` |
-| Code generation | Fragment metadata | A fragment depends on its layouts, instantiations, links, source sites, the types of its owner and the definitions that its expansion read. | |
 
 The pipeline computes bindings from resolved targets and source positions.
 The database stores the binding edges. Resolved names, brackets and holes
@@ -52,7 +50,11 @@ ordinary type arguments. The body walk follows calls, evidence,
 substitutions, patterns and places. The frontend publishes the resulting
 references with the checked definitions.
 The evaluator receives the pattern constants from the same walk.
-Code generation supplies the inputs of each emitted fragment separately.
+Code generation publishes no dependency. A development build stores the
+machine code of each function beside the digest of its lowered body, and a
+later build uses the code only if it lowers the function to the same digest.
+A routine of the runtime belongs to the standard function that initializes the
+hash seed or, in a test program, to the one that runs the tests.
 
 The C files of a package are part of its source hash. After the check, the
 foreign pass compiles the C of each module and records a digest of the
@@ -104,19 +106,21 @@ stores the new Core:
 - A definition whose Core changed starts one walk over the stored edges. The
   walk follows a changed interface through signatures, and a changed body
   through calls, evaluations and proofs. A definition that the walk reaches
-  loses its ownership facts, evaluations, proof and C fragments.
+  loses its ownership facts, evaluations and proof.
 
 | Change | Edges that the walk follows |
 |---|---|
 | Interface | `Signature` transitively, then `Signature`, `Body` and `ProofContract`, then `Evaluation` transitively |
+| Interface | `Reference` transitively, then `ProofCost` |
 | Core | `ProofBody` |
 | Core | `Evaluation` transitively |
-| Core | `Reference` transitively, then `ProofEvaluation` and `ProofCost` |
-| Core | `NonAbortingCall` transitively, then `ProofNonAbortion` |
+| Core | `Reference` transitively, then `ProofEvaluation` |
 | Core | `Signature`, `Body` and `Evaluation` transitively, for the results of tests |
 
-The interface of a function includes its contract, and the interface of a
-transparent proof function includes its body. The deletion of a definition
+The interface of a function includes its contract. The interface of every other
+definition is its whole Core, so the interface of a transparent proof function
+includes its body. The cost of a call depends on the callee's contract, so a
+changed body keeps the cost proofs of its callers. The deletion of a definition
 starts the same walk before its edges are deleted.
 
 A result that exists is current, unless its definition waits for a new Core.
@@ -135,7 +139,6 @@ A new call requires its current callee even when the previous definition
 had no such edge.
 
 The compiler lowers Core to MIR for ownership, evaluation, proofs and code
-generation. Run sites approximate changes to call topology.
-Proof preparation and executable body loading still expand
+generation. Proof preparation and executable body loading still expand
 frontiers with database access. Each pass publishes its results in one
 transaction.

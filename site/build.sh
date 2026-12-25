@@ -5,7 +5,7 @@ site=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$site")
 output="$site/_build"
 pandoc=${PANDOC:-pandoc}
-origin="https://strat-lang.com"
+origin="https://strat-lang.org"
 
 render() {
   source=$1

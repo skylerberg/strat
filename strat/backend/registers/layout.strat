@@ -1,0 +1,332 @@
+use backend.profile
+use backend.registers
+use backend.registers.flow
+use backend.registers.frames
+use backend.registers.groups
+use backend.registers.prices
+use standard.ordering
+
+internal type Extent(first: UInt64, last: UInt64)
+
+internal fn Extent.contains(self, cell: UInt64) -> Bool {
+  self.first <= cell && cell <= self.last
+}
+
+internal fn Extent.intersect(self, other: Extent) -> Extent {
+  Extent(first: ordering.max(self.first, other.first), last: ordering.min(self.last, other.last))
+}
+
+internal type StepCells(early: UInt64, late: UInt64)
+
+internal type Section(enclosing: Option[UInt64], first: UInt64, first_nested: UInt64, end: UInt64, height: UInt64)
+
+fn Section.extent(self) -> Extent
+  uses Panic
+{
+  Extent(first: self.first, last: self.end - 1)
+}
+
+transparent proof fn is_nested_outside_in(sections: List[Section]) -> Bool {
+  forall i in 0..sections.length() => sections[i].enclosing is Some(outer) ==> outer < i
+}
+
+internal type SectionBoundaries(entering: List[Float64], leaving: List[Float64])
+
+internal type Layout(
+  graph: flow.Graph,
+  surroundings: List[profile.Surroundings],
+  order: List[UInt64],
+  starts: List[UInt64],
+  entries: List[UInt64],
+  lasts: List[UInt64],
+  frequencies: List[Float64],
+  sections: List[Section],
+  section_of: List[UInt64],
+  nested: groups.Groups[UInt64],
+  boundaries: SectionBoundaries,
+  entry_cost: Float64,
+  whole_cost: Float64,
+  cell_count: UInt64,
+)
+  invariant is_nested_outside_in(sections)
+
+let whole_section: UInt64 = 0
+let framed_section: UInt64 = 1
+let cold_section: UInt64 = 2
+let first_loop_section: UInt64 = 3
+
+type Nesting(inner: UInt64, outer: UInt64)
+
+type Assignment(section_of: List[UInt64], enclosing: List[Option[UInt64]])
+  invariant forall i in 0..enclosing.length() => enclosing[i] is Some(outer) ==> outer < i
+
+fn assign_sections(
+  problem: registers.Problem,
+  surroundings: List[profile.Surroundings],
+  is_framed: List[Bool],
+) -> Assignment
+  uses Panic
+{
+  let regions = problem.regions.regions
+  var is_framed_region: List[Bool] = List.filled(false, count: regions.length())
+  for index, block in problem.blocks.enumerate() {
+    if is_framed[index] {
+      is_framed_region[block.region.index] = true
+    }
+  }
+  var enclosing: List[Option[UInt64]] = [None, Some(whole_section), Some(whole_section)]
+  var section_of_region: List[UInt64] = List.with_capacity(regions.length())
+  for index, region in regions.enumerate()
+    invariant enclosing.length() > cold_section
+    invariant forall i in 0..enclosing.length() => enclosing[i] is Some(outer) ==> outer < i
+    invariant forall i in 0..section_of_region.length() => section_of_region[i] < enclosing.length()
+  {
+    let section = match region.kind {
+      Whole => whole_section
+      Cold => cold_section
+      Loop => {
+        let outer = section_of_region[region.enclosing.expect("a loop is part of the function").index]
+        let is_framed_outermost = outer == whole_section && is_framed_region[index]
+        mut enclosing.push(Some(if is_framed_outermost { framed_section } else { outer }))
+        enclosing.length() - 1
+      }
+    }
+    mut section_of_region.push(section)
+  }
+  let section_of = List.generate(problem.blocks.length(), fn(index) {
+    let region = problem.blocks[index].region.index
+    let section = section_of_region[region]
+    if section == whole_section && is_framed[index] { framed_section } else { section }
+  })
+  Assignment(own section_of, own enclosing)
+}
+
+fn list_nested(enclosing: List[Option[UInt64]]) -> groups.Groups[UInt64]
+  uses Panic
+{
+  var nestings: List[Nesting] = []
+  for inner in first_loop_section..enclosing.length() {
+    if enclosing[inner] is Some(outer) {
+      mut nestings.push(Nesting(inner, outer))
+    }
+  }
+  mut nestings.push(Nesting(inner: framed_section, outer: whole_section))
+  mut nestings.push(Nesting(inner: cold_section, outer: whole_section))
+  groups.group_values(
+    count: enclosing.length(),
+    nestings,
+    key: fn(nesting) { nesting.outer },
+    value: fn(nesting) { nesting.inner },
+  )
+}
+
+fn list_in_preorder(nested: groups.Groups[UInt64], count: UInt64) -> List[UInt64]
+  uses Panic
+{
+  var preorder: List[UInt64] = List.with_capacity(count)
+  var pending = [whole_section]
+  while mut pending.try_pop() is Some(section)
+    decreases count - preorder.length()
+  {
+    if preorder.length() >= count {
+      Panic.crash("a section is nested in two others")
+    }
+    mut preorder.push(section)
+    for inner in nested.at(section).reversed() {
+      mut pending.push(inner)
+    }
+  }
+  preorder
+}
+
+fn charge_boundaries(costs: mut List[Float64], sections: List[Section], innermost: UInt64, outside: UInt64, cost: Float64)
+  uses Panic
+  requires is_nested_outside_in(sections)
+{
+  var section = innermost
+  while !sections[section].extent().contains(outside)
+    decreases section
+  {
+    costs[section] += cost
+    section = sections[section].enclosing.expect("the whole function has no boundary")
+  }
+}
+
+fn price_boundaries(
+  graph: flow.Graph,
+  sections: List[Section],
+  section_of: List[UInt64],
+  entries: List[UInt64],
+  frequencies: List[Float64],
+) -> SectionBoundaries
+  uses Panic
+  requires is_nested_outside_in(sections)
+{
+  var entering: List[Float64] = List.filled(0.0, count: sections.length())
+  var leaving: List[Float64] = List.filled(0.0, count: sections.length())
+  let first_framed = sections[framed_section].first
+  for target, frequency in frequencies.enumerate() {
+    for source in graph.predecessors.at(target) {
+      let crossings = ordering.min(frequencies[source], frequency)
+      let cost_of_store = crossings + price_frame(entries[source], first_framed, crossings)
+      charge_boundaries(mut entering, sections, section_of[target], outside: entries[source], cost_of_store)
+      charge_boundaries(mut leaving, sections, section_of[source], outside: entries[target], cost: crossings)
+    }
+  }
+  SectionBoundaries(own entering, own leaving)
+}
+
+fn price_frame(cell: UInt64, first_framed: UInt64, frequency: Float64) -> Float64 {
+  if cell < first_framed { prices.cost_of_frame(prices.cost_at(frequency)) } else { 0.0 }
+}
+
+internal fn arrange(problem: registers.Problem) -> Result[Layout, registers.Refusal]
+  uses Panic
+{
+  let blocks = problem.blocks
+  let graph = flow.Graph.of(blocks)
+  if graph.find_critical_edge(blocks) is Some(refusal) {
+    return Err(refusal)
+  }
+  let surroundings = problem.regions.find_surroundings()
+  let (is_framed, entry_cost) = frames.find_demanded_frame(problem, graph, surroundings)
+  let (section_of, enclosing) = assign_sections(problem, surroundings, is_framed)
+  let nested = list_nested(enclosing)
+  let preorder = list_in_preorder(nested, count: enclosing.length())
+  let indexes = List.generate(blocks.length(), fn(index) { index })
+  let members = groups.group(count: enclosing.length(), indexes, key: fn(index) { section_of[index] })
+  var order: List[UInt64] = List.with_capacity(blocks.length())
+  var starts: List[UInt64] = List.with_capacity(blocks.length())
+  var entries: List[UInt64] = List.filled(0, count: blocks.length())
+  var lasts: List[UInt64] = List.filled(0, count: blocks.length())
+  var sections = enclosing.map(fn(outer) { Section(enclosing: outer, first: 0, first_nested: 0, end: 0, height: 0) })
+  var next: UInt64 = 0
+  for number in preorder
+    invariant is_nested_outside_in(sections)
+  {
+    sections[number].first = next
+    for index in members.at(number)
+      invariant is_nested_outside_in(sections)
+    {
+      let end_of_steps = next + 2 * blocks[index].steps.length()
+      let last = if blocks[index].successors.length() > 1 { end_of_steps } else { end_of_steps + 1 }
+      mut order.push(index)
+      mut starts.push(next)
+      entries[index] = next
+      lasts[index] = last
+      next = last + 1
+    }
+    sections[number].first_nested = next
+    sections[number].end = next
+  }
+  for number in preorder.reversed()
+    invariant is_nested_outside_in(sections)
+  {
+    let (enclosing: outer, first, end, height, ..) = sections[number]
+    if outer is Some(around) && first < end {
+      sections[around].end = ordering.max(sections[around].end, end)
+      sections[around].height = ordering.max(sections[around].height, height + 1)
+    }
+  }
+  let frequencies = List.generate(blocks.length(), fn(index) { problem.frequency_of(index) })
+  let boundaries = price_boundaries(graph, sections, section_of, entries, frequencies)
+  Ok(
+    Layout(
+      own graph,
+      own surroundings,
+      own order,
+      own starts,
+      own entries,
+      own lasts,
+      own frequencies,
+      own sections,
+      own section_of,
+      own nested,
+      own boundaries,
+      entry_cost,
+      whole_cost: prices.cost_at(problem.frequency_of(0)),
+      cell_count: next,
+    ),
+  )
+}
+
+internal fn Layout.position_of(self, cell: UInt64) -> UInt64
+  uses Panic
+{
+  groups.search(self.starts, fn(start) { start <= cell }) - 1
+}
+
+internal fn Layout.block_at(self, cell: UInt64) -> UInt64
+  uses Panic
+{
+  self.order[self.position_of(cell)]
+}
+
+internal fn Layout.enclosing_section(self, section: UInt64) -> Option[UInt64]
+  uses Panic
+  ensures result is Some(outer) ==> outer < section
+{
+  self.sections[section].enclosing
+}
+
+internal fn Layout.extent_of(self, section: UInt64) -> Extent
+  uses Panic
+{
+  self.sections[section].extent()
+}
+
+internal fn Layout.section_around(self, extent: Extent) -> UInt64
+  uses Panic
+{
+  var section = self.section_of[self.block_at(extent.first)]
+  while self.sections[section].end <= extent.last
+    decreases section
+  {
+    section = self.enclosing_section(section).expect("the whole function covers every extent")
+  }
+  section
+}
+
+internal fn Layout.height_of(self, extent: Extent) -> UInt64
+  uses Panic
+{
+  let section = self.sections[self.section_around(extent)]
+  if extent.last < section.first_nested { 0 } else { section.height }
+}
+
+internal fn Layout.start_of_framed(self) -> UInt64
+  uses Panic
+{
+  self.sections[framed_section].first
+}
+
+internal fn Layout.start_of_cold(self) -> UInt64
+  uses Panic
+{
+  self.sections[cold_section].first
+}
+
+internal fn Layout.is_frameless(self, cell: UInt64) -> Bool
+  uses Panic
+{
+  cell < self.start_of_framed()
+}
+
+internal fn Layout.cost_of_frame_at(self, cell: UInt64, frequency: Float64) -> Float64
+  uses Panic
+{
+  price_frame(cell, self.start_of_framed(), frequency)
+}
+
+internal fn Layout.cost_of_store(self, block: UInt64) -> Float64
+  uses Panic
+{
+  let frequency = self.frequencies[block]
+  prices.cost_at(frequency) + self.cost_of_frame_at(self.entries[block], frequency)
+}
+
+internal fn cells_after(previous: UInt64) -> StepCells
+  uses Panic
+{
+  StepCells(early: previous + 1, late: previous + 2)
+}

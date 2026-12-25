@@ -8,6 +8,7 @@ use mir.mir
 use mir.moves
 use prover.encoding
 use prover.call_edges
+use prover.mutable_captures
 use prover.ir
 use prover.logic
 use prover.lowering
@@ -38,17 +39,34 @@ internal type HeldStep =
 
 internal type HeldPlace(root: terms.PlaceRoot, steps: List[HeldStep])
 
+internal type OperandSource =
+  | Place(place: terms.EvaluatedPlace)
+  | Owned(stored_type: types.Type)
+  | Viewed
+
+internal fn OperandSource.place(self) -> Option[view terms.EvaluatedPlace]
+  cost allocations == 0
+{
+  match self {
+    Place(place) => Some(place)
+    Owned(_) | Viewed => None
+  }
+}
+
+internal type PatternTaking = Borrow | Reborrow | Move
+
 internal type PatternBinding(
   local: core.LocalId,
   value_type: types.Type,
   path: List[terms.Step.Field],
   guard: logic.Term,
   is_proof: Bool,
+  taking: PatternTaking,
 )
 
 internal type PatternLocal =
   | ReadProjection
-  | Variable(origin: core.Origin)
+  | Variable(origin: core.Origin, stored_type: types.Type)
 
 internal type BoundPattern(
   input: encoding.TypedTerm,
@@ -1097,7 +1115,7 @@ fn update_base_projections(
 {
   var checks: List[BorrowCheck] = []
   let updated = update_steps(mut symbols, mut path, model.core_definitions, scope, mut checks, base, steps, position: 0, new_value)
-  if tracked is Some(covered) && (path.tracks_costs || write is ProofAssignment) {
+  if tracked is Some(covered) && (path.tracks_costs() || write is ProofAssignment) {
     costs.charge_projection_changes(mut symbols, mut path, model, scope, base, updated, steps, covered, write)
   }
   (updated, own checks)
@@ -1361,7 +1379,7 @@ fn source_write(
 {
   let Local(index) = change.place.root else { return None }
   let info = locals[index]
-  let Source(local: Some((id: local, ..)), ..) = info.kind else { return None }
+  let Some((id: local, ..)) = info.binding else { return None }
   var steps: List[WriteStep] = []
   var current = types.substitute_erased(scope.substitution, info.local_type)
   for projection in change.place.projections {
@@ -1388,7 +1406,7 @@ fn source_write(
       }
       TupleElement(index: position) => (None, types.FieldIndex(position))
       Field(field) => (None, field)
-      FixedField(variant, field) | SelectedField(variant, field) => (Some(variant), field)
+      VariantField(variant, field) => (Some(variant), field)
     }
     if !terms.unwrap_steps(core_definitions, current).is_empty() {
       return Some(WriteFootprint(local: copy local, own steps, is_elements: false))
@@ -1403,15 +1421,16 @@ fn source_write(
 }
 
 internal type BodyEffects(
+  captures: mutable_captures.MutableCaptures,
   writes: Map[mir.Task, List[WriteFootprint]],
-  resolutions: Map[mir.ProgramPoint, Map[core.LocalId, List[List[moves.PlaceProjection]]]],
+  resolutions: Map[mir.ProgramPoint, Map[core.LocalId, List[List[mir.PathPart]]]],
 )
 
-internal fn BodyEffects.default() -> BodyEffects {
-  BodyEffects(writes: Map.default(), resolutions: Map.default())
+internal fn BodyEffects.of_captures(captures: own mutable_captures.MutableCaptures) -> BodyEffects {
+  BodyEffects(own captures, writes: [:], resolutions: [:])
 }
 
-fn list_body_regions(body: mir.GraphBody) -> List[(mir.Task, mir.RegionId)] {
+fn list_body_regions(body: mir.Body[mir.Written]) -> List[(mir.Task, mir.RegionId)] {
   var regions: List[(mir.Task, mir.RegionId)] = []
   for block in body.blocks {
     match block.terminator {
@@ -1428,7 +1447,7 @@ fn list_body_regions(body: mir.GraphBody) -> List[(mir.Task, mir.RegionId)] {
 
 fn collect_body_region_writes(
   core_definitions: core.Program, scope: analysis.TypeScope,
-  body: mir.GraphBody, regions: List[(mir.Task, mir.RegionId)],
+  body: mir.Body[mir.Written], regions: List[(mir.Task, mir.RegionId)],
   collector: mut RegionWriteCollector, writes: mut Map[mir.Task, List[WriteFootprint]],
 )
   uses Panic, RunForever
@@ -1450,14 +1469,16 @@ fn collect_body_region_writes(
 }
 
 internal fn collect_body_effects(
-  core_definitions: core.Program, scope: analysis.TypeScope, executable: Option[view mir.Graph],
+  core_definitions: core.Program, scope: analysis.TypeScope, executable: Option[view mir.Graph[mir.Written]],
   borrow_resolutions: List[mir.BorrowResolution],
+  inputs: Option[quantification.Inputs],
   source_body: call_edges.Code,
 ) -> BodyEffects
   uses Panic, RunForever
 {
-  let Some(graph) = executable else { return BodyEffects.default() }
-  var resolutions: Map[mir.ProgramPoint, Map[core.LocalId, List[List[moves.PlaceProjection]]]] = [:]
+  let captures = mutable_captures.MutableCaptures.collect(core_definitions, inputs, source_body)
+  let Some(graph) = executable else { return BodyEffects.of_captures(own captures) }
+  var resolutions: Map[mir.ProgramPoint, Map[core.LocalId, List[List[mir.PathPart]]]] = [:]
   for resolution in borrow_resolutions {
     let endings = mut resolutions.get_or_insert(resolution.point, default: [:])
     mut endings.get_or_insert(copy resolution.local, default: []).append_items(resolution.transferred)
@@ -1465,7 +1486,7 @@ internal fn collect_body_effects(
   let root_regions = list_body_regions(graph.root)
   let lambda_regions = graph.lambdas.map(fn(lambda) { list_body_regions(lambda.body) })
   if root_regions.is_empty() && !lambda_regions.any(fn(regions) { !regions.is_empty() }) {
-    return BodyEffects(writes: [:], resolutions: own resolutions)
+    return BodyEffects(own captures, writes: [:], resolutions: own resolutions)
   }
   var collector = RegionWriteCollector(
     regions: [],
@@ -1473,9 +1494,9 @@ internal fn collect_body_effects(
   )
   match source_body {
     Block(block) => walk.walk_block_children(walk.Reach.Executed, fn(node) modifies collector {
-      mut collector.visit(core_definitions, scope, node)
+      mut collector.visit(core_definitions, scope, captures, node)
     }, block)
-    Value(expression) => mut collector.visit(core_definitions, scope, walk.Part.Expression(expression))
+    Value(expression) => mut collector.visit(core_definitions, scope, captures, walk.Part.Expression(expression))
     Definition(..) | Statement(..) => Panic.crash("Expected a body")
   }
   var writes: Map[mir.Task, List[WriteFootprint]] = [:]
@@ -1483,7 +1504,7 @@ internal fn collect_body_effects(
   for lambda, regions in graph.lambdas.zip(lambda_regions) {
     collect_body_region_writes(core_definitions, scope, lambda.body, regions, mut collector, mut writes)
   }
-  BodyEffects(writes: own writes, resolutions: own resolutions)
+  BodyEffects(own captures, writes: own writes, resolutions: own resolutions)
 }
 
 internal fn written_footprint(core_definitions: core.Program, scope: analysis.TypeScope, place: core.Place) -> Option[WriteFootprint]
@@ -1506,10 +1527,16 @@ internal fn written_footprint(core_definitions: core.Program, scope: analysis.Ty
   Some(WriteFootprint(local, own steps, is_elements: false))
 }
 
-internal fn list_written_footprints(core_definitions: core.Program, scope: analysis.TypeScope, code: call_edges.Code) -> List[WriteFootprint]
+internal fn whole_footprint(local: core.LocalId) -> WriteFootprint {
+  WriteFootprint(local: copy local, steps: [], is_elements: false)
+}
+
+internal fn list_written_footprints(
+  core_definitions: core.Program, scope: analysis.TypeScope, captures: mutable_captures.MutableCaptures, code: call_edges.Code,
+) -> List[WriteFootprint]
   uses Panic, RunForever
 {
-  var footprints: List[WriteFootprint] = []
+  var footprints = captures.list_changed_by_code(core_definitions, code, walk.Reach.Everything).map(whole_footprint)
   call_edges.visit_writes(code, walk.Reach.Everything, fn(place) modifies footprints {
     if written_footprint(core_definitions, scope, place) is Some(footprint) { mut footprints.push(own footprint) }
   })
@@ -1643,12 +1670,17 @@ fn RegionWriteCollector.record_changes(mut self, changes: List[WriteFootprint]) 
   }
 }
 
-fn RegionWriteCollector.visit(mut self, core_definitions: core.Program, scope: analysis.TypeScope, node: walk.Part)
+fn RegionWriteCollector.visit(
+  mut self, core_definitions: core.Program, scope: analysis.TypeScope, captures: mutable_captures.MutableCaptures, node: walk.Part,
+)
   uses Panic, RunForever
 {
+  if !self.regions.is_empty() {
+    mut self.record_changes(captures.list_changed_by_part(core_definitions, node).map(whole_footprint))
+  }
   match node {
     Place(place) => {
-      walk.walk_place_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, node) }, place)
+      walk.walk_place_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, captures, node) }, place)
       for step in place.projections {
         if step.kind is Index(node: (index: id), index, ..) && index.kind is Read(source)
           && source.root is Local(local, ..) && source.projections.is_empty()
@@ -1661,19 +1693,19 @@ fn RegionWriteCollector.visit(mut self, core_definitions: core.Program, scope: a
       match statement.kind {
         While(..) | For(..) | ForFields(..) | ForVariants(..) => {
           mut self.regions.push(mir.Task.Iteration(loop_node: statement.node.index))
-          walk.walk_statement_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, node) }, statement)
+          walk.walk_statement_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, captures, node) }, statement)
           let _ = mut self.regions.try_pop()
         }
         Concurrent(branches) => for index, branch in branches.enumerate() {
           mut self.regions.push(mir.Task.Branch(branch: mir.BranchId(fork: statement.node.index, index)))
-          mut self.visit(core_definitions, scope, walk.Part.Statement(branch))
+          mut self.visit(core_definitions, scope, captures, walk.Part.Statement(branch))
           let _ = mut self.regions.try_pop()
         }
         Proof(block) if !self.regions.is_empty() => {
-          let changes = list_written_footprints(core_definitions, scope, call_edges.Code.Block(block))
+          let changes = list_written_footprints(core_definitions, scope, captures, call_edges.Code.Block(block))
           mut self.record_changes(changes)
         }
-        _ => walk.walk_statement_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, node) }, statement)
+        _ => walk.walk_statement_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, captures, node) }, statement)
       }
     }
     Expression(expression) => {
@@ -1681,7 +1713,7 @@ fn RegionWriteCollector.visit(mut self, core_definitions: core.Program, scope: a
         match expression.kind {
           Match(scrutinees, arms) => {
             for scrutinee in scrutinees {
-              mut self.visit(core_definitions, scope, walk.Part.Expression(scrutinee))
+              mut self.visit(core_definitions, scope, captures, walk.Part.Expression(scrutinee))
             }
             let region_depth = self.regions.length()
             for arm in arms {
@@ -1694,21 +1726,17 @@ fn RegionWriteCollector.visit(mut self, core_definitions: core.Program, scope: a
                 }
               }
               if arm.guard is Some(guard) {
-                mut self.visit(core_definitions, scope, walk.Part.Expression(guard))
+                mut self.visit(core_definitions, scope, captures, walk.Part.Expression(guard))
               }
-              walk.walk_block_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, node) }, arm.body)
+              walk.walk_block_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, captures, node) }, arm.body)
               self.pattern_bindings = own saved_bindings
             }
             return
           }
-          Lambda(captures, ..) => {
-            let changes = captures.filter_map(fn(capture) {
+          Lambda(captures: lambda_captures, ..) => {
+            let changes = lambda_captures.filter_map(fn(capture) {
               if capture.is_proof && !(capture.access is Read) {
-                Some(WriteFootprint(
-                  local: copy capture.local,
-                  steps: [],
-                  is_elements: false,
-                ))
+                Some(whole_footprint(capture.local))
               } else {
                 None
               }
@@ -1718,7 +1746,7 @@ fn RegionWriteCollector.visit(mut self, core_definitions: core.Program, scope: a
             let saved_bindings = copy self.pattern_bindings
             self.regions = []
             self.pattern_bindings = [:]
-            walk.walk_expression_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, node) }, expression)
+            walk.walk_expression_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, captures, node) }, expression)
             self.regions = own saved_regions
             self.pattern_bindings = own saved_bindings
             return
@@ -1737,7 +1765,7 @@ fn RegionWriteCollector.visit(mut self, core_definitions: core.Program, scope: a
           _ => {}
         }
       }
-      walk.walk_expression_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, node) }, expression)
+      walk.walk_expression_children(walk.Reach.Executed, fn(node) modifies self { mut self.visit(core_definitions, scope, captures, node) }, expression)
     }
     _ => {}
   }
@@ -1754,7 +1782,7 @@ fn resolve_mut_value(
   value_type: types.Type,
   term: logic.Term,
   visited: mut Set[types.Type],
-  transferred: List[List[moves.PlaceProjection]],
+  transferred: List[List[mir.PathPart]],
 )
   uses Panic, RunForever
 {
@@ -1762,15 +1790,16 @@ fn resolve_mut_value(
   if guard == logic.false_term() || !path.is_live() || !mut visited.insert_new(copy value_type) {
     return
   }
+  let encoded_type = types.erase_views(value_type)
   if (value_type is Mut(_)) {
-    let inner = copy types.strip_mut(value_type)
+    let inner = copy types.strip_mut(encoded_type)
     let current = encoding.select_field(
       mut symbols.arena,
-      value_type, variant: None, field: encoding.mut_current_field, term: term,
+      encoded_type, variant: None, field: encoding.mut_current_field, term: term,
     )
     let final_value = encoding.select_field(
       mut symbols.arena,
-      value_type, variant: None, field: encoding.mut_final_field, term: term,
+      encoded_type, variant: None, field: encoding.mut_final_field, term: term,
     )
     if invariants_module.has_type_invariants(model.core_definitions, scope, value_type: inner) {
       var check_visited: Set[types.Type] = Set.with_capacity(4)
@@ -1784,7 +1813,7 @@ fn resolve_mut_value(
     let resolved_eq = logic.equal(mut symbols.arena, left: final_value, right: current)
     mut path.assume(logic.implies(mut symbols.arena, premise: guard, conclusion: resolved_eq))
   } else if type_properties.holds_mut(fn(id) { Some(model.core_definitions.types.get(id)?.facts) }, value_type) {
-    if encoding.find_constructors(scope.source, model.core_definitions, value_type) is Some(shapes) {
+    if encoding.find_stored_constructors(scope.source, model.core_definitions, value_type) is Some(shapes) {
       for shape in shapes {
         if !shape.fields.any(fn(entry) { type_properties.holds_mut(fn(id) { Some(model.core_definitions.types.get(id)?.facts) }, entry.field_type) }) {
           continue
@@ -1794,10 +1823,10 @@ fn resolve_mut_value(
           Some(variant) => {
             let test = encoding.test_variant(
               mut symbols.arena,
-              value_type, variant, term,
+              encoded_type, variant, term,
               is_hidden: false,
             )
-            logic.and(mut symbols.arena, left: guard, right: test)
+            logic.conjoin_condition(mut symbols.arena, guard, test)
           }
         }
         if next_guard == logic.false_term() {
@@ -1807,11 +1836,11 @@ fn resolve_mut_value(
           if type_properties.holds_mut(fn(id) { Some(model.core_definitions.types.get(id)?.facts) }, entry.field_type) {
             let field_term = encoding.select_field(
               mut symbols.arena,
-              value_type, variant: shape.variant, field: entry.field, term: term,
+              encoded_type, variant: shape.variant, field: entry.field, term: term,
             )
-            let projection = if shape.variant is Some(variant) { moves.PlaceProjection.VariantField(variant, field: entry.field) }
-              else if value_type is Tuple(_) { moves.PlaceProjection.TupleElement(entry.field.index) }
-              else { moves.PlaceProjection.Field(entry.field) }
+            let projection = if shape.variant is Some(variant) { mir.PathPart.VariantField(variant, field: entry.field) }
+              else if value_type is Tuple(_) { mir.PathPart.TupleElement(entry.field.index) }
+              else { mir.PathPart.Field(entry.field) }
             let children = transferred.filter_map(fn(component) {
               if component.first() == Some(projection) { Some(copy component[1..]) } else { None }
             })
@@ -1831,16 +1860,19 @@ fn resolve_mut_value(
 fn close_binding(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
   scope: analysis.TypeScope, allowed: analysis.AllowedCapabilities,
-  local: core.LocalId, origin: core.Origin, binding: store_module.OpenBinding, transferred: List[List[moves.PlaceProjection]],
+  local: core.LocalId, origin: core.Origin, stored_type: types.Type, binding: store_module.OpenBinding, ending: Option[view List[List[mir.PathPart]]],
 )
   uses Panic, RunForever
 {
   let Some(store) = path.view_store() else { return }
   if binding is Resolved { return }
   let Some(bound) = store.valuation.read_local(local) else { return }
-  let observes_result = store.valuation.bindings.contains(store_module.LocalKey.ResultSlot)
   let value_type = bound.value_type
-  if transferred.is_empty() && !(value_type is Mut(_)) && !(binding is MutParam) {
+  let is_whole = match ending {
+    Some(transferred) => transferred.is_empty()
+    None => true
+  }
+  if is_whole && !(value_type is Mut(_)) && !(binding is MutParam) {
     check_valid(
       mut symbols, mut path, model, scope, allowed,
       origin: origin, value_type: value_type, term: bound.term,
@@ -1854,20 +1886,18 @@ fn close_binding(
     }
     return
   }
-  if observes_result && binding is LocalVar {
-    return
-  }
+  if ending is None && binding is LocalVar { return }
   var visited: Set[types.Type] = Set.with_capacity(4)
   resolve_mut_value(
     mut symbols, mut path, model, scope, allowed,
-    origin: origin, guard: logic.true_term(), value_type: value_type, term: bound.term, visited: mut visited, transferred,
+    origin: origin, guard: logic.true_term(), value_type: stored_type, term: bound.term, visited: mut visited, transferred: ending.unwrap_or([]),
   )
 }
 
 internal fn resolve_bindings(
   symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, lexical: mut store_module.LexicalScope,
   model: lowering.ProgramModel, scope: analysis.TypeScope, allowed: analysis.AllowedCapabilities, depth: store_module.ScopeDepth,
-  ending: Option[view Map[core.LocalId, List[List[moves.PlaceProjection]]]],
+  ending: Option[view Map[core.LocalId, List[List[mir.PathPart]]]],
 )
   uses Panic, RunForever
 {
@@ -1877,9 +1907,12 @@ internal fn resolve_bindings(
   {
     index -= 1
     match mut lexical.bindings[index] {
-      Variable(local, origin, binding) => if ending is None || (ending is Some(locals) && locals.contains(local)) {
-        let transferred = if ending is Some(locals) { locals[local] } else { [] }
-        close_binding(mut symbols, mut path, model, scope, allowed, local, origin, binding, transferred)
+      Variable(local, origin, stored_type, binding) => if ending is None || (ending is Some(locals) && locals.contains(local)) {
+        let transferred: Option[view List[List[mir.PathPart]]] = match ending {
+          Some(locals) => locals.get(local)
+          None => None
+        }
+        close_binding(mut symbols, mut path, model, scope, allowed, local, origin, stored_type, binding, transferred)
         binding = store_module.OpenBinding.Resolved
       }
       PatternBorrow(bindings, checks, ..) => if !bindings.is_empty() && path.is_live() {
@@ -1905,50 +1938,118 @@ internal fn exit_scope(
   mut lexical.truncate(to_depth)
 }
 
+fn find_projections(path: List[terms.Step.Field]) -> List[mir.PathPart] {
+  path.map(fn(step) {
+    match step.variant {
+      Some(variant) => mir.PathPart.VariantField(variant, field: step.field)
+      None => if step.owner is Tuple(_) { mir.PathPart.TupleElement(step.field.index) } else { mir.PathPart.Field(step.field) }
+    }
+  })
+}
+
+internal fn end_unmatched_value(
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel, scope: analysis.TypeScope,
+  allowed: analysis.AllowedCapabilities, value: encoding.TypedTerm, source: OperandSource, unmatched: logic.Term, origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  let Owned(stored_type) = source else { return }
+  var visited: Set[types.Type] = Set.with_capacity(4)
+  resolve_mut_value(
+    mut symbols, mut path, model, scope, allowed, origin, guard: unmatched, stored_type, value.term, mut visited, transferred: [],
+  )
+}
+
+fn BoundPattern.reborrow(
+  self, symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
+  scope: analysis.TypeScope, allowed: analysis.AllowedCapabilities, source: OperandSource, origin: core.Origin,
+) -> BoundPattern
+  uses Panic, RunForever
+{
+  let (input, locals, bindings) = self
+  let moved = BoundPattern(input: copy input, locals: [:], bindings: bindings.filter(fn(binding) { binding.taking is Reborrow }))
+  let transferred = bindings.filter_map(fn(binding) { if binding.taking is Move { Some(find_projections(binding.path)) } else { None } })
+  let leaves_owned_value = source is Owned(_) && bindings.is_empty()
+  if (moved.bindings.is_empty() && transferred.is_empty() && !leaves_owned_value) || !path.is_live() { return copy self }
+  var finals = store_module.Valuation.empty()
+  for binding in moved.bindings {
+    if finals.read_local(binding.local) is Some(_) { continue }
+    let Some(borrowed) = path.view_valuation().expect("a live path").read_local(binding.local) else {
+      Panic.crash("Prover: a moved borrow is not bound")
+    }
+    let (value_type, term) = own borrowed
+    let inner = copy types.strip_mut(value_type)
+    let current = encoding.select_field(
+      mut symbols.arena, value_type, variant: None, field: encoding.mut_current_field, term,
+    )
+    let final_value = arrive_valid(mut symbols, mut path, model.core_definitions, scope, label: "mut.final", value_type: inner)
+    let constructor = encoding.make_constructor_symbol(mut symbols.arena, value_type: copy value_type, variant: None)
+    mut path.bind_local(binding.local, value_type, mut symbols.arena.apply(symbol: constructor, arguments: [current, final_value]))
+    mut finals.bind_local(binding.local, inner, term: final_value)
+  }
+  let output = moved.output(mut symbols.arena, model.core_definitions, finals)
+  match source {
+    Place(place) => {
+      let checks = update_evaluated_place(mut symbols, mut path, model, scope, place, output.term, None, write: PlaceWrite.Update)
+      discharge_borrow_checks(mut symbols, mut path, model, scope, allowed, checks)
+    }
+    Owned(stored_type) => {
+      var visited: Set[types.Type] = Set.with_capacity(4)
+      resolve_mut_value(
+        mut symbols, mut path, model, scope, allowed, origin, guard: logic.true_term(), stored_type, output.term, mut visited,
+        transferred,
+      )
+    }
+    Viewed => {}
+  }
+  BoundPattern(input: own output, locals: copy locals, bindings: bindings.filter(fn(binding) { binding.taking is Borrow }))
+}
+
 internal fn BoundPattern.open(
   self, symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, lexical: mut store_module.LexicalScope,
-  model: lowering.ProgramModel, scope: analysis.TypeScope, target: Option[terms.EvaluatedPlace], origin: core.Origin,
+  model: lowering.ProgramModel, scope: analysis.TypeScope, allowed: analysis.AllowedCapabilities, source: OperandSource, origin: core.Origin,
   tracked: List[core.LocalId],
 )
   uses Panic, RunForever
 {
   if !path.is_live() { return }
+  let opened = self.reborrow(mut symbols, mut path, model, scope, allowed, source, origin)
   var finals = store_module.Valuation.empty()
-  if !self.bindings.is_empty() {
-    for projection in self.bindings {
+  if !opened.bindings.is_empty() {
+    for projection in opened.bindings {
       if finals.read_local(projection.local) is Some(_) { continue }
       let final_value = mut path.arrive(mut symbols, label: "mut.final", value_type: projection.value_type)
       mut finals.bind_local(projection.local, projection.value_type, term: final_value)
     }
-    let output = self.output(mut symbols.arena, model.core_definitions, finals)
-    let checks = match target {
+    let output = opened.output(mut symbols.arena, model.core_definitions, finals)
+    let checks = match source.place() {
       Some(place) => {
         let covered = costs.tracked_root(mut symbols, mut path, model, scope, lexical, tracked, place)
-        if path.tracks_costs || self.bindings.any(fn(projection) { projection.is_proof }) {
+        if path.tracks_costs() || opened.bindings.any(fn(projection) { projection.is_proof }) {
           let included = costs.tracked_place(mut symbols, mut path, model, scope, tracked, resolve_borrowed_place(lexical, place))
-          for projection in self.bindings {
-            if !path.tracks_costs && !projection.is_proof { continue }
+          for projection in opened.bindings {
+            if !path.tracks_costs() && !projection.is_proof { continue }
             let steps = terms.widen_fields(projection.path)
             let exempt = logic.or(mut symbols.arena, included, logic.not(mut symbols.arena, projection.guard))
             let write = if projection.is_proof { PlaceWrite.ProofAssignment } else { PlaceWrite.Update }
-            costs.charge_projection_changes(mut symbols, mut path, model, scope, self.input, output.term, steps, exempt, write)
+            costs.charge_projection_changes(mut symbols, mut path, model, scope, opened.input, output.term, steps, exempt, write)
           }
         }
         var checks = update_evaluated_place(mut symbols, mut path, model, scope, place, output.term, Some(covered), write: PlaceWrite.Update)
         mut checks.push(BorrowCheck.Owner(origin, place: copy place))
         own checks
       }
-      None => self.temporary_borrows(mut symbols.arena, output.term, origin)
+      None => opened.temporary_borrows(mut symbols.arena, output.term, origin)
     }
-    mut lexical.bindings.push(store_module.ScopedBinding.PatternBorrow(target: copy target, bindings: copy self.bindings, checks: own checks))
+    mut lexical.bindings.push(store_module.ScopedBinding.PatternBorrow(target: source.place().map(fn(place) { copy place }), bindings: copy opened.bindings, checks: own checks))
   }
-  for local, entry in self.locals {
-    let Variable(location) = entry else { continue }
+  for local, entry in opened.locals {
+    let Variable(origin: location, stored_type) = entry else { continue }
     let kind = match finals.read_local(local) {
       Some(value) => store_module.OpenBinding.Projected(value.term)
       None => store_module.OpenBinding.LocalVar
     }
-    mut lexical.bindings.push(store_module.ScopedBinding.Variable(local: copy local, origin: location, binding: own kind))
+    mut lexical.bindings.push(store_module.ScopedBinding.Variable(local: copy local, origin: location, stored_type: copy stored_type, binding: own kind))
   }
 }
 

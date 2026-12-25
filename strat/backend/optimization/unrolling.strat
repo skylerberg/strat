@@ -1,0 +1,126 @@
+use backend.optimization.block_copies
+use backend.optimization.control
+use backend.optimization.copy_price
+use backend.optimization.exposure
+use backend.optimization.innermost_loops
+use backend.optimization.iteration_facts
+use backend.optimization.loop_counters
+use backend.optimization.loop_work
+use backend.optimization.settled_memory
+use backend.optimization.sinking
+use backend.optimization.slot_copies
+use backend.optimization.statics
+use backend.optimization.walk
+use backend.ssa
+use backend.ssa.checker
+use standard.numbers.integers
+
+let max_iterations: UInt64 = 8
+let max_rounds: UInt64 = 3
+
+type Unrolling(iterations: UInt64, stays_when: Bool)
+
+type Plan(unrollings: List[Unrolling], is_chosen: List[Bool], budget: UInt64)
+
+fn price_unrolling(
+  code: innermost_loops.LoopCode, number: UInt64, decisions: loop_work.Decisions, iterations: UInt64, is_nested: Bool,
+) -> Option[UInt64] {
+  let written = loop_work.measure_loop(code, number, loop_work.Decisions.none())?
+  let straight = loop_work.measure_loop(code, number, decisions)?
+  let saved = integers.checked_multiply(integers.checked_subtract(written.repeated, straight.repeated)?, iterations)?
+  let gain = if is_nested { integers.checked_multiply(copy_price.loop_frequency, saved)? } else { saved }
+  let copied = integers.checked_multiply(straight.size, iterations)?
+  let growth = if copied > written.size { copied - written.size } else { 0 }
+  let _ = copy_price.measure_surplus(gain, growth)?
+  Some(growth)
+}
+
+type PricedUnrolling(unrolling: Unrolling, growth: UInt64)
+
+fn plan_unrolling(
+  code: innermost_loops.LoopCode, number: UInt64, is_nested: Bool, allocations: settled_memory.Allocations,
+) -> Option[PricedUnrolling] {
+  let counter = loop_counters.find_counter(code, number)?
+  let (count: iterations, starts_at_constant) = counter.find_iterations(code)?
+  if iterations == 0 || iterations > max_iterations { return None }
+  let decisions = iteration_facts.decide_iterations(code, number, counter, starts_at_constant, allocations)
+  let growth = price_unrolling(code, number, decisions, iterations, is_nested)?
+  Some(PricedUnrolling(unrolling: Unrolling(iterations, stays_when: counter.test.stays_when), growth))
+}
+
+fn plan_all(function: checker.Function, loops: innermost_loops.InnermostLoops, budget: UInt64) -> Plan {
+  let draft = function.draft()
+  let sets = exposure.BlockSets.over(copy loops.members, block_count: draft.blocks.length())
+  let uses = exposure.trace_uses(draft.values, draft.blocks, sets)
+  let code = innermost_loops.read_loops(draft.header, draft.values, draft.blocks, function.graph(), sets, uses)
+  let allocations = settled_memory.find_allocations(draft)
+  var plan = Plan(unrollings: [], is_chosen: [], budget)
+  for number, is_nested in loops.is_nested.enumerate() {
+    let planned = plan_unrolling(code, number, is_nested, allocations)
+    if planned is Some((unrolling, growth)) && growth <= plan.budget {
+      plan.budget -= growth
+      mut plan.unrollings.push(unrolling)
+      mut plan.is_chosen.push(true)
+    } else {
+      mut plan.is_chosen.push(false)
+    }
+  }
+  own plan
+}
+
+fn unroll(copies: mut block_copies.Copies, set: UInt64, unrolling: Unrolling) {
+  let Some(members) = copy copies.sets.members.get(set) else { return }
+  let Some(first) = copy members.first() else { return }
+  let header = ssa.BlockId(first)
+  var iterations: List[block_copies.BlockCopy] = []
+  for _ in 1..unrolling.iterations { mut iterations.push(mut copies.copy_blocks(set, members)) }
+  let last = mut copies.copy_blocks(set, [first])
+  mut copies.decide(last.place_of(header), holds: !unrolling.stays_when)
+  var here = block_copies.BlockCopy.original()
+  for next in iterations {
+    mut copies.decide(next.place_of(header), holds: unrolling.stays_when)
+    enter_next(mut copies, members, header, here, next)
+    here = copy next
+  }
+  enter_next(mut copies, members, header, here, last)
+}
+
+fn enter_next(
+  copies: mut block_copies.Copies, members: List[UInt64], header: ssa.BlockId, here: block_copies.BlockCopy,
+  next: block_copies.BlockCopy,
+) {
+  for index in members {
+    mut copies.retarget(here.place_of(ssa.BlockId(index)), change: fn(target) {
+      if target == header { next.place_of(target) } else { here.place_of(target) }
+    })
+  }
+}
+
+type Round(function: checker.Function, budget: UInt64, has_unrolled: Bool)
+
+fn unroll_innermost(function: own checker.Function, budget: UInt64) -> Result[Round, ssa.Violation] {
+  let loops = innermost_loops.find_innermost_loops(function)
+  if loops.members.is_empty() { return Ok(Round(own function, budget, has_unrolled: false)) }
+  let plan = plan_all(function, loops, budget)
+  if plan.unrollings.is_empty() { return Ok(Round(own function, budget, has_unrolled: false)) }
+  let chosen = loops.retain(plan.is_chosen).members
+  var copies = block_copies.isolate_sets(function, chosen, entrances: block_copies.Entrances.OfAdjacentSets)?
+  for set, unrolling in plan.unrollings.enumerate() { unroll(mut copies, set, unrolling) }
+  Ok(Round(function: (own copies).finish(own function)?, budget: plan.budget, has_unrolled: true))
+}
+
+internal fn unroll_loops(function: own checker.Function, known: statics.Statics) -> Result[checker.Function, ssa.Violation]
+  uses Panic
+{
+  var current = own function
+  let Some(size) = loop_work.measure_function(current.draft()) else { return Ok(own current) }
+  var budget = copy_price.limit_growth(size)
+  for _ in 0..max_rounds {
+    let (function: unrolled, budget: remaining, has_unrolled) = unroll_innermost(own current, budget)?
+    if !has_unrolled { return Ok(own unrolled) }
+    budget = remaining
+    let forwarded = slot_copies.optimize_private_slots(walk.simplify(own unrolled, known)?)?
+    current = control.simplify_control_flow(sinking.sink_loads(own forwarded)?)?
+  }
+  Ok(own current)
+}

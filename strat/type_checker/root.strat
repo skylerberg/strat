@@ -14,6 +14,7 @@ use support.source
 use syntax
 use type_checker.assertions
 use type_checker.constraints
+use type_checker.contract_types
 use type_checker.contracts
 use type_checker.fields
 use type_checker.generics
@@ -25,6 +26,7 @@ use type_checker.invariants
 use type_checker.literals
 use type_checker.locals
 use type_checker.loops
+use type_checker.monitors
 use type_checker.narrowing
 use type_checker.operators
 use type_checker.parsed
@@ -277,6 +279,9 @@ public fn check_batch(
       return CheckedBatch(program: Err([CheckFailure(id, reason: Failure.MissingInput)]), selections: [:])
     }
     mut selections.insert(id, copy resolution.selections)
+  }
+  if contract_types.load(ids, resolutions, mut inputs) is Err(failure) {
+    return CheckedBatch(program: Err([copy failure]), selections: [:])
   }
   let counts = match integers.evaluate(ids, files, resolutions, mut inputs, mut selections) {
     Ok(outcomes) => own outcomes
@@ -1099,7 +1104,7 @@ fn Callees.has_receiver(self, cache: Inputs, target: identity.DefinitionId) -> B
   cache.program.find(target) is Some(Function(kind: Method(..), ..) | ImplementationMethod(..) | Helper(receiver: Some(_), ..))
 }
 
-fn Callees.provider(
+internal fn Callees.provider(
   self,
   cache: Inputs,
   id: identity.DefinitionId.Implementation,
@@ -2058,7 +2063,11 @@ internal fn infer_value(
       Err(reflection.invalid(value.id, "structural iteration does not support break or continue"))
     If(..) => infer_if(callees, mut cache, scope, value.syntax, value.id, expected, mut body)
     Quantified(quantifier, binder, body: predicate) => {
-      let binding = loops.binder(callees, mut cache, scope, binder, is_proof: false, mut body)?
+      let (binding, initializer): (core.Binder, Option[core.Statement]) = if scope.phase is Proof(..) {
+        (loops.binder(callees, mut cache, scope, binder, is_proof: false, mut body)?, None)
+      } else {
+        loops.executed_binder(callees, mut cache, scope, binder, mut body)?
+      }
       if binding is OverType(..) | OverSubterms(..) && !(scope.phase is Proof(..)) {
         return Err(Failure.Rejected([inference.InferenceDiagnostic.QuantifierOverTypeInCode(origin: value.id, quantifier)]))
       }
@@ -2095,9 +2104,14 @@ internal fn infer_value(
       }, condition)
       if own forbidden is Some(diagnostic) { return Err(Failure.Rejected([own diagnostic])) }
       let term = core.Term.Quantified(quantifier, binder: own binding, body: own condition)
-      Ok(core.Expression(
+      let quantified = core.Expression(
         node: mut body.fresh_node(), origin: core.Origin.Written(node: value.id), type: bool_type(),
         kind: core.ExpressionKind.Specification(own term),
+      )
+      let Some(statement) = own initializer else { return Ok(own quantified) }
+      Ok(core.Expression(
+        node: mut body.fresh_node(), origin: core.Origin.Desugared(construct: value.id, reason: core.Desugaring.Quantifier),
+        type: bool_type(), kind: core.ExpressionKind.Block(core.Block(statements: [own statement], value: Some(own quantified))),
       ))
     }
     Provide(..) => infer_provide(callees, mut cache, scope, value.syntax, value.id, expected, mut body)
@@ -3266,12 +3280,10 @@ internal fn check_argument(
     sequences.slice(callees, mut cache, scope, into_place(own input), None, None, origin, mut body)?
   } else if types.strip_wrappers(formal) is Array(length, ..)
     && input.kind is SequenceLiteral(elements) && elements.length() == length
-    && type_properties.known_type(input.type) is Some(List)
-    && input.type is Named(applied) && applied.arguments.first() is Some(element)
+    && sequences.list_literal_element(input) is Some(element)
   {
-    let array_type = types.Type.Array(element: copy element, length)
-    callees.require_types(mut cache, array_type, origin, mut body)?
-    (own input) with (type: own array_type)
+    let element_type = copy element
+    sequences.as_array(callees, mut cache, own input, own element_type, mut body)?
   } else { own input }
   if input.type is Never { return Ok(own input) }
   if mode is Mut && !(input.type is Mut(_)) {
@@ -4172,6 +4184,7 @@ fn infer_lambda(
   let required = requirements.lambda(
     callees, cache, origin, signature, scope.enclosing_uses, checked, is_proof: scope.phase is Proof(..),
   )?
+  monitors.check_lambda(callees, mut cache, scope, used: required, checked, mut body)?
   let result = match own returned {
     Some(type) => {
       check_type(core.Origin.Written(node: block.id), block_type(checked), type)?
@@ -4304,7 +4317,10 @@ fn function_value(
   let Some(effects) = effects else { return Err(Failure.MissingInput) }
   let costs: List[types.CostSummary] = match callees.pending.get(target) {
     Some(Ok(pending)) => records.summarize_cost_clauses(pending.resolved, pending.clauses, allow_parameters: true)?
-    _ => []
+    _ => match cache.program.find(target) {
+      Some(Function(contract, ..)) => records.summarize_costs(contract.costs)
+      _ => []
+    }
   }
   let type = types.Type.Function(types.FunctionType(
     parameters: own inputs,
@@ -4382,10 +4398,15 @@ fn check_item(
       let Some(positions) = files.sources.find_positions(id) else { return Err(Failure.MissingInput) }
       let phase = Phase.Test(file: file.file_source, positions)
       let required = requirements.requirements(resolved, uses)?
-      let scope = Scope(bounds, module: header.module, resolved, owner: None, receiver: None, result: unit, enclosing_uses: required, phase)
       if id is TestProvider(_) && definition.syntax is TestProvide(provided: paths, runner: name, ..) {
         let provided, granted, runner = providers.runner_parameter(id, resolved, paths, name)?
         if provided.is_empty() || !(runner.type.type is Function(_)) { return Err(Failure.MissingInput) }
+        var available = copy required.members
+        mut available.push(types.Requirement(capability: types.Capability.Parameter(granted), condition: types.Condition.Always))
+        let scope = Scope(
+          bounds, module: header.module, resolved, owner: None, receiver: None, result: unit,
+          enclosing_uses: types.capability_set(available), phase,
+        )
         mut body.locals.declare(runner.binding, runner.type.type, runner.type.mode, runner.type.is_proof)?
         let checked = infer_block(callees, mut cache, scope, block, Some(unit), Tail.Inferred, mut body)?
         return Ok(core.Definition.TestProvider(
@@ -4393,6 +4414,7 @@ fn check_item(
         ))
       }
       if !(id is Test(_)) { return Err(Failure.MissingInput) }
+      let scope = Scope(bounds, module: header.module, resolved, owner: None, receiver: None, result: unit, enclosing_uses: required, phase)
       let checked = infer_block(callees, mut cache, scope, block, Some(unit), Tail.Inferred, mut body)?
       Ok(core.Definition.Test(
         header: records.typed_header(id, header), uses: own required, providers: [], body: own checked,
@@ -4475,59 +4497,6 @@ internal fn infer_contract(
   Ok(own contract)
 }
 
-fn Callees.list_operations(
-  self,
-  cache: mut Inputs,
-  capability: identity.DefinitionId.Capability,
-) -> Result[List[identity.DefinitionId.Operation], Failure]
-  uses RunForever, CoreInput
-{
-  var operations: List[identity.DefinitionId.Operation] = []
-  for id, entry in self.pending {
-    if id is Operation(_) && entry is Ok(pending) && pending.declaration.container is Some(container) && container == capability {
-      mut operations.push(id)
-    }
-  }
-  let Ok(stored) = CoreInput.list_operations(capability) else { return Err(Failure.MissingInput) }
-  for id in stored {
-    if self.pending.contains(id) { continue }
-    if !cache.program.operations.contains(id) && (mut cache.load(id.stable_key())) is Err(_) { return Err(Failure.MissingInput) }
-    mut operations.push(id)
-  }
-  mut operations.sort()
-  Ok(own operations)
-}
-
-fn reject_effectful_callbacks(
-  callees: Callees,
-  cache: mut Inputs,
-  from: path.ModulePath,
-  capability: identity.DefinitionId.Capability,
-  implementation: source.NodeId,
-) -> Result[Unit, Failure]
-  uses RunForever, CoreInput
-{
-  for operation in callees.list_operations(mut cache, capability)? {
-    let declaration = callees.lookup(cache, operation, from, implementation)
-    if declaration is Err(reason) { return Err(copy reason) }
-    let _, _, _, parameters, _, _, _ = declaration.value
-    for parameter in parameters {
-      if parameter.type.type is Function(signature)
-        && signature.effects.uses.members.any(fn(entry) { !(entry.capability is Builtin(_)) })
-      {
-        return Err(Failure.Rejected([inference.InferenceDiagnostic.CallbackMayDeadlock(
-          implementation, operation,
-          parameter: match parameter.binding.name {
-            Some(name) => copy name
-            None => ""
-          },
-        )]))
-      }
-    }
-  }
-  Ok(Unit)
-}
-
 fn infer_provide(
   callees: Callees,
   cache: mut Inputs,
@@ -4599,22 +4568,10 @@ fn infer_provide(
       origin: core.Origin.Written(node: site), mode, own value, own receiver, own provides,
     ))
   }
-  var has_own_tasks = false
-  for provider in entries {
-    for provision in provider.provides {
-      if callees.provider(cache, provision.implementation) is Some(implementation)
-        && identity.is_well_known(well_known.Item.Tasks, implementation.capability.stable_key())
-      {
-        has_own_tasks = true
-      }
-    }
-  }
   var inner_members = copy scope.enclosing_uses.members
-  if has_own_tasks {
+  if monitors.provides_tasks(callees, cache, entries) {
     let tasks = types.Capability.Named(identity.DefinitionId.Capability(identity.make_well_known_key(well_known.Item.Tasks)))
-    if !inner_members.any(fn(entry) { entry.capability == tasks }) {
-      mut inner_members.push(types.Requirement(capability: tasks, condition: types.Condition.Always))
-    }
+    mut inner_members.push(types.Requirement(capability: tasks, condition: types.Condition.Always))
   }
   let inner_uses = types.capability_set(inner_members)
   let inner_scope = Scope(
@@ -4622,22 +4579,7 @@ fn infer_provide(
     receiver: scope.receiver, result: scope.result, enclosing_uses: inner_uses, phase: copy scope.phase,
   )
   let checked = infer_block(callees, mut cache, inner_scope, expression.body, expected, Tail.Inferred, mut body)?
-  if providers.uses_tasks_in_block(checked) {
-    let has_tasks = has_own_tasks || scope.enclosing_uses.members.any(fn(entry) { providers.is_tasks_capability(entry.capability) })
-    for provider in entries {
-      if !(provider.mode is Mut) { continue }
-      for provision in provider.provides {
-        let Some(implementation) = callees.provider(cache, provision.implementation) else { return Err(Failure.MissingInput) }
-        reject_effectful_callbacks(callees, mut cache, scope.module, implementation.capability, provider.origin.node())?
-      }
-      if !has_tasks {
-        return Err(Failure.Rejected([inference.InferenceDiagnostic.MonitorNeedsTasks(
-          implementation: provider.origin.node(),
-          type_value: copy provider.value.type,
-        )]))
-      }
-    }
-  }
+  monitors.check(callees, mut cache, scope.module, inner_uses, entries, checked, mut body)?
   Ok(core.Expression(
     node: mut body.fresh_node(), origin: core.Origin.Written(node: origin), type: block_type(checked),
     kind: core.ExpressionKind.Provide(providers: own entries, body: own checked),

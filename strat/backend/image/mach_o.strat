@@ -1,0 +1,436 @@
+use backend.image.hashing
+use backend.image.strings
+use backend.linker
+use backend.linker.layout
+use backend.object.libraries as object_libraries
+use backend.object.mach_o as mach_o_format
+use backend.symbol
+use standard.binary
+use standard.cryptography
+use standard.numbers.integers
+use support.rounding
+
+let little: binary.ByteOrder = binary.ByteOrder.LittleEndian
+
+let big: binary.ByteOrder = binary.ByteOrder.BigEndian
+
+let base_address: UInt64 = 0x1_0000_0000
+
+let address_limit: UInt64 = 0x7F00_0000
+
+let stamp_offset: UInt64 = 40
+
+fn list_libraries(system_library: symbol.LinkName, imports: List[object_libraries.BoundImport]) -> List[String] {
+  var libraries = [copy system_library.text]
+  for import in imports {
+    if !libraries.contains(import.library.text) { mut libraries.push(copy import.library.text) }
+  }
+  own libraries
+}
+
+fn plan_space(header_length: UInt64) -> layout.AddressSpace {
+  layout.AddressSpace(
+    base: base_address,
+    page: mach_o_format.page_length,
+    limit: address_limit,
+    shares_pages: false,
+    segments: [
+      layout.SegmentPlan(header_length, sections: [layout.Section.Code, layout.Section.ReadOnly]),
+      layout.SegmentPlan(header_length: 0, sections: [layout.Section.Relocated]),
+      layout.SegmentPlan(header_length: 0, sections: [layout.Section.Writable, layout.Section.Zeroed]),
+    ],
+  )
+}
+
+let unplaced_links: LinkEdit = LinkEdit(fixups_offset: 0, fixups_length: 0, symbols_offset: 0, names_offset: 0, end: 0)
+
+fn measure_header(
+  sections: Map[layout.Section, layout.SectionLayout], libraries: List[String], searched: List[String],
+) -> UInt64
+  uses Panic
+{
+  let unplaced = layout.place_segments(plan_space(header_length: 0), sections).map(fn(segment) {
+    layout.Segment(
+      address: 0, offset: 0, file_length: 0, memory_length: 0,
+      sections: segment.sections.map(fn(placed) {
+        layout.PlacedSection(section: placed.section, address: 0, offset: 0, length: 0)
+      }),
+    )
+  })
+  encode_header(unplaced, libraries, searched, unplaced_links, function_count: 0, entry: base_address).length()
+}
+
+public fn describe_space(
+  imports: linker.Imports, sections: Map[layout.Section, layout.SectionLayout], searched: List[String],
+) -> layout.AddressSpace
+  uses Panic
+{
+  plan_space(header_length: measure_header(sections, list_libraries(imports.system_library, imports.bound), searched))
+}
+
+type Fixup =
+  | Bind(ordinal: UInt64, offset: UInt64)
+  | Rebase
+
+type FixupSlot(address: UInt64, fixup: Fixup)
+
+fn list_fixups(imports: List[linker.ImportSlot], pointers: List[UInt64]) -> List[FixupSlot] {
+  var slots: List[FixupSlot] = List.with_capacity(imports.length() + pointers.length())
+  for ordinal, import in imports.enumerate() {
+    mut slots.push(FixupSlot(address: import.address, fixup: Fixup.Bind(ordinal, offset: import.offset.to_unsigned_bits())))
+  }
+  for address in pointers { mut slots.push(FixupSlot(address, fixup: Fixup.Rebase)) }
+  mut slots.sort_by_key(fn(slot) { slot.address })
+  own slots
+}
+
+fn read_uint64(file: List[UInt8], offset: UInt64) -> UInt64
+  uses Panic
+{
+  var word: UInt64 = 0
+  for index: UInt64 in 0..8 { word = word | (integers.from_integer[UInt64, UInt8](file[offset + index]) << (8 * index)) }
+  word
+}
+
+let no_fixup: UInt16 = 0xFFFF
+
+fn chain_segment(file: mut List[UInt8], segment: layout.Segment, slots: List[FixupSlot]) -> List[UInt16]
+  uses Panic
+{
+  var page_starts: List[UInt16] = []
+  let limit = segment.address + segment.file_length
+  let held = slots.filter(fn(slot) { segment.address <= slot.address && slot.address < limit })
+  for index, slot in held.enumerate() {
+    let distance = slot.address - segment.address
+    let page = distance / mach_o_format.page_length
+    if page_starts.length() <= page {
+      mut page_starts.append(List.filled(no_fixup, count: page - page_starts.length()))
+      mut page_starts.push(integers.from_integer[UInt16, UInt64](distance % mach_o_format.page_length))
+    }
+    let is_chained = index + 1 < held.length() && (held[index + 1].address - segment.address) / mach_o_format.page_length == page
+    let stride = if is_chained { (held[index + 1].address - slot.address) / 4 } else { 0 }
+    let offset = segment.offset + distance
+    let word = match slot.fixup {
+      Bind(ordinal, offset) => ordinal | (offset << 24) | 0x8000_0000_0000_0000
+      Rebase => read_uint64(file, offset) - base_address
+    }
+    strings.write_at(mut file, offset, (word | (stride << 51)).to_little_endian_bytes())
+  }
+  own page_starts
+}
+
+fn encode_page_starts(segment: layout.Segment, page_starts: List[UInt16]) -> List[UInt8]
+  uses Panic
+{
+  var encoder = binary.Encoder.new()
+  mut encoder.uint32(strings.narrow(22 + 2 * page_starts.length()), order: little)
+  mut encoder.uint16(integers.from_integer[UInt16, UInt64](mach_o_format.page_length), order: little)
+  mut encoder.uint16(6, order: little)
+  mut encoder.uint64(segment.address - base_address, order: little)
+  mut encoder.uint32(0, order: little)
+  mut encoder.uint16(integers.from_integer[UInt16, UInt64](page_starts.length()), order: little)
+  for page_start in page_starts { mut encoder.uint16(page_start, order: little) }
+  var bytes = own encoder.finish()
+  strings.pad_to_multiple(mut bytes, 4)
+  own bytes
+}
+
+let fixups_header_length: UInt64 = 32
+
+fn encode_imports(
+  imports: List[linker.ImportSlot], libraries: List[String], names: mut strings.StringTable,
+) -> List[UInt8]
+  uses Panic
+{
+  var encoder = binary.Encoder.new()
+  for (symbol: import, ..) in imports {
+    let library = libraries.index_of(import.library.text).expect("an import has no library")
+    let name = mut names.insert("_${import.name.text}")
+    mut encoder.uint32(strings.narrow(library + 1) | (name << 9), order: little)
+  }
+  own encoder.finish()
+}
+
+fn encode_fixups(
+  segments: List[layout.Segment], starts_by_segment: List[List[UInt16]], imports: List[linker.ImportSlot],
+  libraries: List[String],
+) -> List[UInt8]
+  uses Panic
+{
+  let segment_count = segments.length() + 2
+  var starts: List[UInt8] = []
+  var offsets = [strings.narrow(segment_count), 0]
+  for segment, page_starts in segments.zip(starts_by_segment) {
+    if page_starts.is_empty() {
+      mut offsets.push(0)
+    } else {
+      mut offsets.push(strings.narrow(4 * (segment_count + 1) + starts.length()))
+      mut starts.append(encode_page_starts(segment, page_starts))
+    }
+  }
+  mut offsets.push(0)
+  var names = strings.StringTable.create()
+  let entries = encode_imports(imports, libraries, mut names)
+  let imports_offset = fixups_header_length + 4 * offsets.length() + starts.length()
+  var encoder = binary.Encoder.new()
+  strings.append_uint32s(
+    mut encoder,
+    [
+      0, strings.narrow(fixups_header_length), strings.narrow(imports_offset),
+      strings.narrow(imports_offset + entries.length()), strings.narrow(imports.length()), 1, 0, 0,
+    ],
+  )
+  strings.append_uint32s(mut encoder, offsets)
+  mut encoder.bytes(starts)
+  mut encoder.bytes(entries)
+  mut encoder.bytes(names.bytes)
+  own encoder.finish()
+}
+
+type Commands(encoder: binary.Encoder, count: UInt32)
+
+fn Commands.push(mut self, kind: UInt64, body: List[UInt8])
+  uses Panic
+{
+  let length = rounding.round_up(body.length() + 8, 8)
+  strings.append_uint32s(mut self.encoder, [strings.narrow(kind), strings.narrow(length)])
+  mut self.encoder.bytes(body)
+  mut self.encoder.bytes(List.filled(0, count: length - body.length() - 8))
+  self.count += 1
+}
+
+fn Commands.push_uint32s(mut self, kind: UInt64, values: List[UInt32])
+  uses Panic
+{
+  var encoder = binary.Encoder.new()
+  strings.append_uint32s(mut encoder, values)
+  mut self.push(kind, encoder.written())
+}
+
+fn Commands.push_text(mut self, kind: UInt64, values: List[UInt32], text: String)
+  uses Panic
+{
+  var encoder = binary.Encoder.new()
+  strings.append_uint32s(mut encoder, values)
+  mut encoder.bytes(text.bytes())
+  mut encoder.uint8(0)
+  mut self.push(kind, encoder.written())
+}
+
+fn append_name(encoder: mut binary.Encoder, name: String) {
+  mut encoder.bytes(name.bytes())
+  for _ in name.length()..mach_o_format.name_width { mut encoder.uint8(0) }
+}
+
+type SegmentStyle(name: String, protection: UInt32, flags: UInt32)
+
+fn style_segment(segment: layout.Segment) -> SegmentStyle {
+  if segment.sections.any(fn(placed) { placed.section is Code }) {
+    SegmentStyle(name: "__TEXT", protection: 5, flags: 0)
+  } else if segment.sections.any(fn(placed) { placed.section is Relocated }) {
+    SegmentStyle(name: "__DATA_CONST", protection: 3, flags: 0x10)
+  } else {
+    SegmentStyle(name: "__DATA", protection: 3, flags: 0)
+  }
+}
+
+fn append_section(encoder: mut binary.Encoder, segment_name: String, placed: layout.PlacedSection)
+  uses Panic
+{
+  let (name, flags): (String, UInt64) = match placed.section {
+    Code => ("__text", mach_o_format.instructions)
+    ReadOnly | Relocated => ("__const", 0)
+    Writable => ("__data", 0)
+    Zeroed => ("__bss", mach_o_format.zero_filled)
+  }
+  append_name(mut encoder, name)
+  append_name(mut encoder, segment_name)
+  strings.append_uint64s(mut encoder, [placed.address, placed.length])
+  let offset = if placed.section is Zeroed { 0 } else { strings.narrow(placed.offset) }
+  strings.append_uint32s(mut encoder, [offset, 4, 0, 0, strings.narrow(flags), 0, 0, 0])
+}
+
+fn encode_segment(style: SegmentStyle, segment: layout.Segment) -> List[UInt8]
+  uses Panic
+{
+  var encoder = binary.Encoder.new()
+  append_name(mut encoder, style.name)
+  strings.append_uint64s(
+    mut encoder,
+    [
+      segment.address, rounding.round_up(segment.memory_length, mach_o_format.page_length), segment.offset, segment.file_length,
+    ],
+  )
+  strings.append_uint32s(
+    mut encoder,
+    [style.protection, style.protection, strings.narrow(segment.sections.length()), style.flags],
+  )
+  for placed in segment.sections { append_section(mut encoder, style.name, placed) }
+  own encoder.finish()
+}
+
+let signature_header_length: UInt64 = 20
+
+let directory_header_length: UInt64 = 88
+
+let signing_identifier: Array[UInt8, 6] = [115, 116, 114, 97, 116, 0]
+
+fn count_hash_pages(length: UInt64) -> UInt64 {
+  length / mach_o_format.page_length + (if length % mach_o_format.page_length == 0 { 0 } else { 1 })
+}
+
+fn measure_signature(signed_length: UInt64) -> UInt64
+  uses Panic
+{
+  signature_header_length + directory_header_length + 6 + count_hash_pages(signed_length) * hashing.hash_length
+}
+
+fn encode_signature(hashes: List[UInt8], signed_length: UInt64, text_length: UInt64) -> List[UInt8]
+  uses Panic
+{
+  let length = measure_signature(signed_length)
+  var encoder = binary.Encoder.new()
+  let directory: List[UInt32] = [
+    0xFADE_0CC0,
+    strings.narrow(length),
+    1,
+    0,
+    strings.narrow(signature_header_length),
+    0xFADE_0C02,
+    strings.narrow(length - signature_header_length),
+    0x2_0400,
+    0x2_0002,
+    strings.narrow(directory_header_length + 6),
+    strings.narrow(directory_header_length),
+    0,
+    strings.narrow(count_hash_pages(signed_length)),
+    strings.narrow(signed_length),
+    0x2002_0000 | strings.narrow(mach_o_format.page_exponent),
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+  ]
+  for word in directory { mut encoder.uint32(word, order: big) }
+  let executable_segment: List[UInt64] = [0, text_length, 1]
+  for word in executable_segment { mut encoder.uint64(word, order: big) }
+  mut encoder.bytes(signing_identifier)
+  mut encoder.bytes(hashes)
+  own encoder.finish()
+}
+
+fn encode_symbols(
+  functions: List[linker.Function], names: mut strings.StringTable,
+) -> List[UInt8]
+  uses Panic
+{
+  var encoder = binary.Encoder.onto(List.with_capacity(functions.length() * mach_o_format.symbol_length))
+  for function in functions {
+    mut encoder.uint32(mut names.insert(function.name), order: little)
+    mut encoder.uint32(0x010E, order: little)
+    mut encoder.uint64(function.address, order: little)
+  }
+  own encoder.finish()
+}
+
+type LinkEdit(fixups_offset: UInt64, fixups_length: UInt64, symbols_offset: UInt64, names_offset: UInt64, end: UInt64)
+
+fn encode_header(
+  segments: List[layout.Segment], libraries: List[String], searched: List[String], linking: LinkEdit, function_count: UInt64, entry: UInt64,
+) -> List[UInt8]
+  uses Panic
+{
+  var commands = Commands(encoder: binary.Encoder.new(), count: 0)
+  mut commands.push(mach_o_format.identifier_command, List.filled(0, count: 16))
+  let nothing = layout.Segment(address: 0, offset: 0, file_length: 0, memory_length: base_address, sections: [])
+  mut commands.push(mach_o_format.segment_command, encode_segment(SegmentStyle(name: "__PAGEZERO", protection: 0, flags: 0), nothing))
+  var end = base_address
+  for segment in segments {
+    mut commands.push(mach_o_format.segment_command, encode_segment(style_segment(segment), segment))
+    end = rounding.round_up(segment.address + segment.memory_length, mach_o_format.page_length)
+  }
+  let signature_length = measure_signature(linking.end)
+  let link_length = linking.end + signature_length - linking.fixups_offset
+  let link_segment = layout.Segment(
+    address: end, offset: linking.fixups_offset, file_length: link_length, memory_length: link_length, sections: [],
+  )
+  mut commands.push(mach_o_format.segment_command, encode_segment(SegmentStyle(name: "__LINKEDIT", protection: 1, flags: 0), link_segment))
+  mut commands.push_uint32s(
+    mach_o_format.fixups_command, [strings.narrow(linking.fixups_offset), strings.narrow(linking.fixups_length)],
+  )
+  let count = strings.narrow(function_count)
+  mut commands.push_uint32s(
+    mach_o_format.symbol_table_command,
+    [
+      strings.narrow(linking.symbols_offset), count, strings.narrow(linking.names_offset),
+      strings.narrow(linking.end - linking.names_offset),
+    ],
+  )
+  var local_symbols: List[UInt32] = [0, count, count, 0, count]
+  mut local_symbols.append(List.filled(0, count: 13))
+  mut commands.push_uint32s(mach_o_format.dynamic_symbol_table_command, local_symbols)
+  mut commands.push_text(mach_o_format.loader_command, [12], "/usr/lib/dyld")
+  mut commands.push_uint32s(mach_o_format.platform_command, [1, 0xC_0000, 0xC_0000, 0])
+  mut commands.push_uint32s(mach_o_format.entry_command, [strings.narrow(entry - base_address), 0, 0, 0])
+  for library in libraries { mut commands.push_text(mach_o_format.load_library_command, [24, 2, 0, 0], library) }
+  for directory in searched { mut commands.push_text(mach_o_format.run_path_command, [12], directory) }
+  mut commands.push_uint32s(mach_o_format.signature_command, [strings.narrow(linking.end), strings.narrow(signature_length)])
+  var encoder = binary.Encoder.new()
+  strings.append_uint32s(
+    mut encoder,
+    [
+      strings.narrow(mach_o_format.magic), strings.narrow(mach_o_format.arm64_machine), 0,
+      strings.narrow(mach_o_format.executable_file), commands.count,
+      strings.narrow(commands.encoder.length()), 0x20_0085, 0,
+    ],
+  )
+  mut encoder.bytes(commands.encoder.written())
+  own encoder.finish()
+}
+
+fn pad_segments(segments: List[layout.Segment]) -> List[layout.Segment]
+  uses Panic
+{
+  segments.map(fn(segment) {
+    (copy segment) with (file_length: rounding.round_up(segment.file_length, mach_o_format.page_length))
+  })
+}
+
+public fn render(linked: own linker.Linked, searched: List[String], worker_count: UInt64) -> List[UInt8]
+  uses Panic, RunForever, Tasks
+{
+  let (file: laid, segments: unpadded, system_library, imports, pointers, functions, entry) = own linked
+  var file = own laid
+  strings.pad_to_multiple(mut file, mach_o_format.page_length)
+  let segments = pad_segments(unpadded)
+  let libraries = list_libraries(system_library, imports.map(fn(slot) { copy slot.symbol }))
+  let slots = list_fixups(imports, pointers)
+  var page_starts: List[List[UInt16]] = []
+  for segment in segments { mut page_starts.push(chain_segment(mut file, segment, slots)) }
+  let fixups_offset = file.length()
+  mut file.append(encode_fixups(segments, page_starts, imports, libraries))
+  strings.pad_to_multiple(mut file, 8)
+  let symbols_offset = file.length()
+  var names = strings.StringTable.create()
+  mut file.append(encode_symbols(functions, mut names))
+  let names_offset = file.length()
+  mut file.append_items(names.bytes)
+  strings.pad_to_multiple(mut file, 16)
+  let signed_length = file.length()
+  let linking = LinkEdit(
+    fixups_offset, fixups_length: symbols_offset - fixups_offset, symbols_offset, names_offset, end: signed_length,
+  )
+  let header = encode_header(segments, libraries, searched, linking, functions.length(), entry)
+  let code = segments[0].sections.first().expect("the text segment holds the code")
+  if header.length() > code.offset {
+    Panic.crash("compiler bug: the Mach-O header takes ${header.length()} bytes, but the code starts at byte ${code.offset}")
+  }
+  strings.write_at(mut file, 0, header)
+  var hashes = hashing.hash_pages(file, worker_count)
+  strings.write_at(mut file, stamp_offset, hashing.identify(hashes)[0..16])
+  strings.write_at(mut hashes, 0, cryptography.sha256(file[0..mach_o_format.page_length]))
+  mut file.append(encode_signature(hashes, signed_length, text_length: segments[0].file_length))
+  own file
+}

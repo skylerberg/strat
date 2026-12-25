@@ -1,0 +1,1780 @@
+use backend.callables
+use backend.callables.arrangement
+use backend.callables.ownership
+use backend.emission
+use backend.emission.function_bodies
+use backend.emission.instructions
+use backend.emission.naming
+use backend.layout
+use backend.meaning
+use backend.numbers
+use backend.scalar
+use backend.signature
+use backend.ssa
+use standard.numbers.integers
+use standard.ordering
+
+fn list_pointees(
+  writer: mut emission.Writer,
+  memory: emission.Memory,
+  pointers: List[layout.Leaf.Pointer],
+) -> List[naming.PlaceId] {
+  var pointees: List[naming.PlaceId] = []
+  for pointer in pointers {
+    mut pointees.push(pointee_of(mut writer, memory, pointer))
+  }
+  own pointees
+}
+
+fn pass_address(memory: emission.Memory) -> naming.Argument {
+  naming.Argument.Pointing(value: memory.address(), referents: [naming.Referent.Start(memory.place())])
+}
+
+fn pass_part(writer: mut emission.Writer, part: layout.RegisterPart, memory: emission.Memory) -> naming.Argument {
+  let value = load_at(mut writer, part.scalar, memory, part.offset)
+  if part.pointers.is_empty() {
+    return naming.Argument.Plain(value)
+  }
+  var referents: List[naming.Referent] = []
+  for pointee in list_pointees(mut writer, memory, part.pointers) {
+    mut referents.push(naming.Referent.Start(pointee))
+  }
+  naming.Argument.Pointing(value, own referents)
+}
+
+fn pass(writer: mut emission.Writer, passing: arrangement.Passing, memory: emission.Memory) -> List[naming.Argument] {
+  match passing {
+    Erased => []
+    ByAddress => [pass_address(memory)]
+    InRegisters(parts) => {
+      var arguments: List[naming.Argument] = []
+      for part in parts {
+        mut arguments.push(pass_part(mut writer, part, memory))
+      }
+      arguments
+    }
+  }
+}
+
+fn call_declared(
+  writer: mut emission.Writer,
+  callee: callables.Function,
+  arguments: own List[naming.Argument],
+  results: own List[List[naming.PlaceId]],
+) -> List[ssa.ValueId]
+  ensures result.length() == old(results).length()
+  uses Panic
+{
+  let declared = instructions.Callee.Declared(callee.declare())
+  if !instructions.accepts(declared, arguments, result_count: results.length()) {
+    Panic.crash("a structural routine is called with other values than it declares")
+  }
+  mut writer.call(own declared, own arguments, own results, origin: None)
+}
+
+fn call_for_scalar(
+  writer: mut emission.Writer,
+  callee: callables.Function,
+  arguments: own List[naming.Argument],
+) -> ssa.ValueId uses Panic {
+  let values = call_declared(mut writer, callee, own arguments, results: [[]])
+  values[0]
+}
+
+let no_parts: List[layout.RegisterPart] = []
+
+fn find_returned(function: callables.Function) -> view arrangement.Passing
+  views function
+  uses Panic
+{
+  match function.callable.returned {
+    Some(result) => result.passing
+    None => Panic.crash("a structural routine is called with other values than it declares")
+  }
+}
+
+fn call_copy[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  callee: Callee,
+  source: emission.Memory,
+  target: emission.Memory,
+) uses Panic {
+  let declared = find(callee)
+  let returned = find_returned(declared)
+  var arguments: List[naming.Argument] = []
+  let parts = match returned {
+    InRegisters(parts) => parts
+    Erased | ByAddress => no_parts
+  }
+  if returned is ByAddress {
+    mut arguments.push(pass_address(target))
+  }
+  mut arguments.append(pass(mut writer, declared.callable.parameters[0].passing, source))
+  var results: List[List[naming.PlaceId]] = []
+  for part in parts
+    invariant results.length() == visited.length()
+  {
+    mut results.push(list_pointees(mut writer, target, part.pointers))
+  }
+  let values = call_declared(mut writer, declared, own arguments, own results)
+  for part, held in parts.zip(values) {
+    store_at(mut writer, target, part.offset, held)
+  }
+}
+
+fn copy_range(
+  writer: mut emission.Writer,
+  source: emission.Memory,
+  target: emission.Memory,
+  start: UInt64,
+  end: UInt64,
+) {
+  if start < end {
+    let from = mut writer.skip(source, start)
+    let to = mut writer.skip(target, start)
+    let length = word_constant(mut writer, end - start)
+    mut writer.copy_bytes(target: to, source: from, length)
+  }
+}
+
+fn copy_except(
+  writer: mut emission.Writer,
+  source: emission.Memory,
+  target: emission.Memory,
+  excluded: own List[ByteRange],
+  size: UInt64,
+) {
+  var position: UInt64 = 0
+  var ordered = own excluded
+  mut ordered.sort_by_key(fn(range) { range.start })
+  for range in ordered {
+    copy_range(mut writer, source, target, start: position, end: range.start)
+    position = ordering.max(position, range.end)
+  }
+  copy_range(mut writer, source, target, start: position, end: size)
+}
+
+fn copy_parts[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  parts: List[Part[CopyLeaf[Callee]]],
+  size: UInt64,
+  source: emission.Memory,
+  target: emission.Memory,
+) uses Panic {
+  copy_except(mut writer, source, target, excluded: parts.map(fn(part) { part.bytes }), size)
+  for part in parts {
+    let from = member_of(mut writer, source, part.bytes)
+    let to = member_of(mut writer, target, part.bytes)
+    write_copy(mut writer, find, part.component, part.bytes.length(), from, to)
+  }
+}
+
+public fn write_copy[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  component: Component[CopyLeaf[Callee]],
+  size: UInt64,
+  source: emission.Memory,
+  target: emission.Memory,
+) uses Panic {
+  match component {
+    Whole(Calls(callee)) => call_copy(mut writer, find, callee, source, target)
+    Whole(Retains(retain)) => {
+      copy_range(mut writer, source, target, start: 0, end: size)
+      retain_shared(mut writer, find, retain, target)
+    }
+    Fields(parts) => copy_parts(mut writer, find, parts, size, source, target)
+    Elements(element, stride, count) => {
+      let limit = word_constant(mut writer, count)
+      let counted = count_to(mut writer, limit)
+      let from = mut writer.step(inline_elements(mut writer, source, size), counted.index, stride)
+      let to = mut writer.step(inline_elements(mut writer, target, size), counted.index, stride)
+      write_copy(mut writer, find, element, size: stride, from, to)
+      continue_counting(mut writer, counted)
+    }
+    Variants(encoding, variants) => {
+      let arms = switch_variant(
+        mut writer,
+        encoding,
+        variants.length(),
+        discriminant: None,
+        source,
+        group_of: group_variants(variants),
+      )
+      var arrivals: List[emission.Arrival] = []
+      for arm in arms {
+        mut writer.resume(arm.point)
+        copy_parts(mut writer, find, variants[arm.variant], size, source, target)
+        mut arrivals.push(writer.leave([]))
+      }
+      let _ = mut writer.join(arrivals, types: [])
+    }
+  }
+}
+
+type DecodedVariant(index: ssa.ValueId, stored: Option[ssa.ValueId])
+
+fn variant_index(
+  writer: mut emission.Writer,
+  encoding: layout.Encoding,
+  variant_count: UInt64,
+  sum: emission.Memory,
+) -> DecodedVariant
+  requires layout.numbers_variants(encoding, variant_count)
+{
+  match encoding {
+    Single => DecodedVariant(index: word_constant(mut writer, 0), stored: None)
+    Tag(offset, width) => {
+      let tag = load_at(mut writer, scalar.Scalar.Integer(width), sum, offset)
+      DecodedVariant(index: extend(mut writer, scalar.Signedness.Unsigned, width, tag), stored: Some(tag))
+    }
+    Niche(dataful, offset, width, first_value) => {
+      let type = scalar.Scalar.Integer(width)
+      let stored = load_at(mut writer, type, sum, offset)
+      let first = scalar_constant(mut writer, type, bits: meaning.truncate(width, first_value))
+      let distance = combine(mut writer, meaning.IntegerBinary.Subtract, width, stored, right: first)
+      let position = extend(mut writer, scalar.Signedness.Unsigned, width, distance)
+      let niche_count = word_constant(mut writer, variant_count - 1)
+      let is_niche = is_less(mut writer, position, right: niche_count)
+      let dataful_index = word_constant(mut writer, dataful)
+      let precedes_dataful = is_less(mut writer, position, right: dataful_index)
+      let one = word_constant(mut writer, 1)
+      let after = combine_words(mut writer, meaning.IntegerBinary.Add, position, right: one)
+      let niche_index = choose(mut writer, meaning.word, precedes_dataful, yes: position, no: after)
+      DecodedVariant(
+        index: choose(mut writer, meaning.word, is_niche, yes: niche_index, no: dataful_index),
+        stored: Some(stored),
+      )
+    }
+  }
+}
+
+type VariantArm(point: emission.Point, variant: UInt64)
+
+fn choose_default_group(encoding: layout.Encoding, variant_count: UInt64, group_of: List[UInt64]) -> UInt64
+  requires layout.numbers_variants(encoding, variant_count)
+  requires group_of.length() == variant_count
+  requires forall i in 0..group_of.length() => group_of[i] <= i
+  requires variant_count >= 2
+  ensures result < variant_count
+  ensures encoding is Niche(dataful, ..) ==> result == group_of[dataful]
+{
+  match encoding {
+    Niche(dataful, ..) => group_of[dataful]
+    Tag(..) => {
+      var counts: List[UInt64] = List.filled(0, count: variant_count)
+      for variant in 0..variant_count
+        invariant counts.length() == variant_count
+        invariant forall i in 0..counts.length() => counts[i] <= variant
+      {
+        let group = group_of[variant]
+        counts[group] += 1
+      }
+      var best_group = group_of[0]
+      var best_count = counts[best_group]
+      for group in 1..variant_count
+        invariant best_group < variant_count
+      {
+        if counts[group] > best_count {
+          best_group = group
+          best_count = counts[group]
+        }
+      }
+      best_group
+    }
+    Single => unreachable
+  }
+}
+
+fn switch_variant(
+  writer: mut emission.Writer,
+  encoding: layout.Encoding,
+  variant_count: UInt64,
+  discriminant: Option[ssa.ValueId],
+  sum: emission.Memory,
+  group_of: List[UInt64],
+) -> List[VariantArm]
+  requires layout.numbers_variants(encoding, variant_count)
+  requires group_of.length() == variant_count
+  requires forall i in 0..group_of.length() => group_of[i] <= i
+  ensures forall i in 0..result.length() => result[i].variant < variant_count
+{
+  if variant_count == 0 {
+    mut writer.end_unreachable()
+    return []
+  }
+  if variant_count == 1 {
+    return [VariantArm(point: copy writer.leave([]).point, variant: 0)]
+  }
+  let (offset, width) = match encoding {
+    Tag(offset, width) | Niche(offset, width, ..) => (offset, width)
+    Single => unreachable
+  }
+  let default_group = choose_default_group(encoding, variant_count, group_of)
+  var values: List[UInt64] = []
+  var case_groups: List[UInt64] = []
+  for variant in 0..variant_count
+    invariant values.length() == case_groups.length()
+    invariant forall i in 0..case_groups.length() => case_groups[i] < variant_count
+  {
+    let group = group_of[variant]
+    if group != default_group {
+      proof {
+        layout.numbered_variant_has_discriminant(encoding, variant_count, variant)
+      }
+      match layout.discriminant_of(encoding, variant) {
+        Some(found_discriminant) => {
+          mut values.push(found_discriminant.value)
+          mut case_groups.push(group)
+        }
+        None => unreachable
+      }
+    }
+  }
+  if values.is_empty() {
+    return [VariantArm(point: copy writer.leave([]).point, variant: default_group)]
+  }
+  let stored = match discriminant {
+    Some(already) => already
+    None => load_at(mut writer, scalar.Scalar.Integer(width), sum, offset)
+  }
+  let selection = mut writer.switch(stored, values)
+  var emitted_groups: List[Bool] = List.filled(false, count: variant_count)
+  var arms: List[VariantArm] = []
+  for index in 0..case_groups.length()
+    invariant emitted_groups.length() == variant_count
+    invariant forall i in 0..arms.length() => arms[i].variant < variant_count
+  {
+    let group = case_groups[index]
+    if emitted_groups[group] {
+      continue
+    }
+    emitted_groups[group] = true
+    var group_arrivals: List[emission.Arrival] = []
+    for member in index..case_groups.length() {
+      if case_groups[member] == group {
+        mut writer.resume(selection.cases[member])
+        mut group_arrivals.push(writer.leave([]))
+      }
+    }
+    let _ = mut writer.join(group_arrivals, types: [])
+    mut arms.push(VariantArm(point: copy writer.leave([]).point, variant: group))
+  }
+  mut arms.push(VariantArm(point: copy selection.otherwise, variant: default_group))
+  own arms
+}
+
+fn call_drop[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  callee: Callee,
+  subject: emission.Memory,
+) uses Panic {
+  let declared = find(callee)
+  let arguments = pass(mut writer, declared.callable.parameters[0].passing, subject)
+  let _ = call_declared(mut writer, declared, own arguments, results: [])
+}
+
+fn drop_parts[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  parts: List[Part[DropLeaf[Callee]]],
+  subject: emission.Memory,
+) uses Panic {
+  for part in parts {
+    let member = member_of(mut writer, subject, part.bytes)
+    write_drop(mut writer, find, part.component, part.bytes.length(), member)
+  }
+}
+
+public fn write_drop[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  component: Component[DropLeaf[Callee]],
+  size: UInt64,
+  subject: emission.Memory,
+) uses Panic {
+  match component {
+    Whole(Calls(callee)) => call_drop(mut writer, find, callee, subject)
+    Whole(Releases(release, last)) => release_shared(mut writer, find, release, last, subject)
+    Fields(parts) => drop_parts(mut writer, find, parts, subject)
+    Elements(element, stride, count) => {
+      let elements = inline_elements(mut writer, subject, size)
+      let limit = word_constant(mut writer, count)
+      let counted = count_to(mut writer, limit)
+      let item = mut writer.step(elements, counted.index, stride)
+      write_drop(mut writer, find, element, size: stride, item)
+      continue_counting(mut writer, counted)
+    }
+    Variants(encoding, variants) => {
+      let arms = switch_variant(
+        mut writer,
+        encoding,
+        variants.length(),
+        discriminant: None,
+        subject,
+        group_of: group_variants(variants),
+      )
+      var arrivals: List[emission.Arrival] = []
+      for arm in arms {
+        mut writer.resume(arm.point)
+        drop_parts(mut writer, find, variants[arm.variant], subject)
+        mut arrivals.push(writer.leave([]))
+      }
+      let _ = mut writer.join(arrivals, types: [])
+    }
+  }
+}
+
+fn write_word[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  word_writer: Callee,
+  state: ssa.ValueId,
+  word: ssa.ValueId,
+) -> ssa.ValueId uses Panic {
+  let arguments = [naming.Argument.Plain(state), naming.Argument.Plain(word)]
+  call_for_scalar(mut writer, find(word_writer), own arguments)
+}
+
+fn hash_through_callee[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  callee: Callee,
+  subject: emission.Memory,
+  state: ssa.ValueId,
+) -> ssa.ValueId uses Panic {
+  let declared = find(callee)
+  var arguments = pass(mut writer, declared.callable.parameters[0].passing, subject)
+  mut arguments.push(naming.Argument.Plain(state))
+  call_for_scalar(mut writer, declared, own arguments)
+}
+
+fn hash_parts[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  word_writer: Callee,
+  parts: List[Part[RelatedLeaf[Callee]]],
+  subject: emission.Memory,
+  initial: ssa.ValueId,
+) -> ssa.ValueId uses Panic {
+  var state = initial
+  for part in parts {
+    let member = member_of(mut writer, subject, part.bytes)
+    state = write_hash(mut writer, find, word_writer, part.component, part.bytes.length(), member, state)
+  }
+  state
+}
+
+public fn write_hash[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  word_writer: Callee,
+  component: Component[RelatedLeaf[Callee]],
+  size: UInt64,
+  subject: emission.Memory,
+  state: ssa.ValueId,
+) -> ssa.ValueId uses Panic {
+  match component {
+    Whole(Scalar(numeric)) => {
+      let loaded = mut writer.load(numeric.scalar(), subject)
+      write_word(mut writer, find, word_writer, state, canonical_word(mut writer, numeric, loaded))
+    }
+    Whole(Calls(callee)) => hash_through_callee(mut writer, find, callee, subject, state)
+    Fields(parts) => hash_parts(mut writer, find, word_writer, parts, subject, state)
+    Elements(element, stride, count) => {
+      let limit = word_constant(mut writer, count)
+      let accumulated = accumulate_to(mut writer, limit, initial: state)
+      let (counted, accumulator) = accumulated
+      let item = mut writer.step(inline_elements(mut writer, subject, size), counted.index, stride)
+      let extended = write_hash(mut writer, find, word_writer, element, size: stride, item, accumulator)
+      continue_accumulating(mut writer, accumulated, extended)
+      accumulator
+    }
+    Variants(encoding, variants) => {
+      let decoded = variant_index(mut writer, encoding, variants.length(), subject)
+      let with_index = write_word(mut writer, find, word_writer, state, decoded.index)
+      let arms = switch_variant(
+        mut writer,
+        encoding,
+        variants.length(),
+        discriminant: decoded.stored,
+        subject,
+        group_of: group_variants(variants),
+      )
+      var arrivals: List[emission.Arrival] = []
+      for arm in arms {
+        mut writer.resume(arm.point)
+        let extended = hash_parts(mut writer, find, word_writer, variants[arm.variant], subject, with_index)
+        mut arrivals.push(writer.leave([extended]))
+      }
+      let joined = mut writer.join(arrivals, types: [meaning.word])
+      joined[0]
+    }
+  }
+}
+
+fn scalar_constant(writer: mut emission.Writer, type: scalar.Scalar, bits: UInt64) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Constant(type, bits))
+}
+
+fn word_constant(writer: mut emission.Writer, bits: UInt64) -> ssa.ValueId {
+  scalar_constant(mut writer, meaning.word, bits)
+}
+
+fn combine(
+  writer: mut emission.Writer,
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width), left, right))
+}
+
+fn combine_words(
+  writer: mut emission.Writer,
+  operator: meaning.IntegerBinary,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  combine(mut writer, operator, scalar.Width.Bits64, left, right)
+}
+
+fn compare_integers(
+  writer: mut emission.Writer,
+  comparison: meaning.IntegerComparison,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Compare(comparison: meaning.Comparison.OfIntegers(comparison, width), left, right))
+}
+
+fn is_less(writer: mut emission.Writer, left: ssa.ValueId, right: ssa.ValueId) -> ssa.ValueId
+{
+  compare_integers(
+    mut writer,
+    meaning.IntegerComparison.Less(scalar.Signedness.Unsigned),
+    scalar.Width.Bits64,
+    left,
+    right,
+  )
+}
+
+fn choose(
+  writer: mut emission.Writer,
+  type: scalar.Scalar,
+  condition: ssa.ValueId,
+  yes: ssa.ValueId,
+  no: ssa.ValueId,
+) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Select(type, condition, yes, no))
+}
+
+fn extend(
+  writer: mut emission.Writer,
+  signedness: scalar.Signedness,
+  width: scalar.Width,
+  value: ssa.ValueId,
+) -> ssa.ValueId {
+  if width is Bits64 {
+    return value
+  }
+  let conversion = match signedness {
+    Signed => meaning.Conversion.SignExtend(source: width, target: scalar.Width.Bits64)
+    Unsigned => meaning.Conversion.ZeroExtend(source: width, target: scalar.Width.Bits64)
+  }
+  mut writer.compute(ssa.Operation.Convert(conversion, value))
+}
+
+type Counted(loop: emission.Loop, index: ssa.ValueId, done: emission.Point)
+
+type Accumulated(counted: Counted, accumulator: ssa.ValueId)
+
+fn start_counting(writer: mut emission.Writer, limit: ssa.ValueId, entry: emission.LoopEntry) -> Counted
+  requires entry.parameters.length() >= 1
+{
+  let index = entry.parameters[0]
+  let arms = mut writer.branch(is_less(mut writer, index, right: limit))
+  mut writer.resume(arms.yes)
+  Counted(loop: entry.loop, index, done: arms.no)
+}
+
+fn count_to(writer: mut emission.Writer, limit: ssa.ValueId) -> Counted {
+  let zero = word_constant(mut writer, 0)
+  let entry = mut writer.start_loop([zero], types: [meaning.word])
+  start_counting(mut writer, limit, entry)
+}
+
+fn accumulate_to(writer: mut emission.Writer, limit: ssa.ValueId, initial: ssa.ValueId) -> Accumulated {
+  let zero = word_constant(mut writer, 0)
+  let entry = mut writer.start_loop([zero, initial], types: [meaning.word, meaning.word])
+  Accumulated(counted: start_counting(mut writer, limit, entry), accumulator: entry.parameters[1])
+}
+
+fn step_index(writer: mut emission.Writer, counted: Counted) -> ssa.ValueId {
+  let one = word_constant(mut writer, 1)
+  combine_words(mut writer, meaning.IntegerBinary.Add, counted.index, right: one)
+}
+
+fn continue_counting(writer: mut emission.Writer, counted: Counted) {
+  let next = step_index(mut writer, counted)
+  mut writer.repeat(counted.loop, [next])
+  mut writer.resume(counted.done)
+}
+
+fn continue_accumulating(writer: mut emission.Writer, accumulated: Accumulated, extended: ssa.ValueId) {
+  let next = step_index(mut writer, accumulated.counted)
+  mut writer.repeat(accumulated.counted.loop, [next, extended])
+  mut writer.resume(accumulated.counted.done)
+}
+
+public type ByteRange(start: UInt64, end: UInt64)
+  invariant start <= end
+
+public fn ByteRange.length(self) -> UInt64
+  ensures result == self.end - self.start
+  cost allocations == 0
+{
+  self.end - self.start
+}
+
+fn bytes_step(bytes: ByteRange) -> signature.PathStep {
+  signature.PathStep.Bytes(offset: bytes.start, length: bytes.length())
+}
+
+fn member_of(writer: mut emission.Writer, memory: emission.Memory, bytes: ByteRange) -> emission.Memory {
+  let start = mut writer.skip(memory, bytes.start)
+  mut writer.narrow(start, [bytes_step(bytes)])
+}
+
+fn inline_elements(writer: mut emission.Writer, memory: emission.Memory, size: UInt64) -> emission.Memory {
+  let whole = ByteRange(start: 0, end: size)
+  mut writer.narrow(memory, [bytes_step(whole), signature.PathStep.Elements])
+}
+
+fn pointee_of(writer: mut emission.Writer, memory: emission.Memory, pointer: layout.Leaf.Pointer) -> naming.PlaceId {
+  mut writer.extend(memory.place(), ownership.path_in_value(pointer.position))
+}
+
+fn load_at(writer: mut emission.Writer, type: scalar.Scalar, memory: emission.Memory, offset: UInt64) -> ssa.ValueId {
+  let source = mut writer.skip(memory, offset)
+  mut writer.load(type, source)
+}
+
+fn store_at(writer: mut emission.Writer, memory: emission.Memory, offset: UInt64, value: ssa.ValueId) {
+  let target = mut writer.skip(memory, offset)
+  mut writer.store(target, value)
+}
+
+type Pair(left: emission.Memory, right: emission.Memory)
+
+fn Pair.member(self, writer: mut emission.Writer, bytes: ByteRange) -> Pair {
+  let left = member_of(mut writer, self.left, bytes)
+  Pair(own left, right: member_of(mut writer, self.right, bytes))
+}
+
+fn Pair.element(self, writer: mut emission.Writer, index: ssa.ValueId, stride: UInt64) -> Pair
+{
+  let left = mut writer.step(self.left, index, stride)
+  Pair(own left, right: mut writer.step(self.right, index, stride))
+}
+
+type EarlyReturns(arrivals: List[emission.Arrival])
+
+fn EarlyReturns.leave_unless_same(mut self, writer: mut emission.Writer, verdict: Verdict) {
+  let arms = mut writer.branch(verdict.is_same)
+  mut writer.resume(arms.no)
+  mut self.arrivals.push(writer.leave([verdict.unequal]))
+  mut writer.resume(arms.yes)
+}
+
+fn EarlyReturns.join(mut self, writer: mut emission.Writer, relation: Relation) -> ssa.ValueId uses Panic {
+  let same = truth_constant(mut writer, match relation {
+    Equality => 1
+    Order => equal_index
+  })
+  mut self.arrivals.push(writer.leave([same]))
+  let joined = mut writer.join(self.arrivals, types: [meaning.truth])
+  joined[0]
+}
+
+fn compare_words(
+  writer: mut emission.Writer,
+  relation: Relation,
+  exits: mut EarlyReturns,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) {
+  let verdict = relate_scalars(mut writer, relation, unsigned_word, left, right)
+  mut exits.leave_unless_same(mut writer, verdict)
+}
+
+fn compare_through_callee[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  relation: Relation,
+  callee: Callee,
+  exits: mut EarlyReturns,
+  operands: Pair,
+) uses Panic {
+  let declared = find(callee)
+  var arguments = pass(mut writer, declared.callable.parameters[0].passing, operands.left)
+  mut arguments.append(pass(mut writer, declared.callable.parameters[1].passing, operands.right))
+  let value = call_for_scalar(mut writer, declared, own arguments)
+  let is_same = match relation {
+    Equality => value
+    Order => {
+      let equal = truth_constant(mut writer, equal_index)
+      compare_integers(mut writer, meaning.IntegerComparison.Equal, scalar.Width.Bits8, value, right: equal)
+    }
+  }
+  let unequal = if relation is Equality { truth_constant(mut writer, 0) } else { value }
+  mut exits.leave_unless_same(mut writer, Verdict(unequal, is_same))
+}
+
+fn compare_parts[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  relation: Relation,
+  parts: List[Part[RelatedLeaf[Callee]]],
+  exits: mut EarlyReturns,
+  operands: Pair,
+) uses Panic {
+  for part in parts {
+    let members = operands.member(mut writer, part.bytes)
+    compare(mut writer, find, relation, part.component, part.bytes.length(), mut exits, members)
+  }
+}
+
+fn is_byte_comparable[Callee: Copyable + Equal](relation: Relation, component: Component[RelatedLeaf[Callee]]) -> Bool {
+  match component {
+    Whole(Scalar(Integer(type))) => type.width is Bits8 && (relation is Equality || type.signedness is Unsigned)
+    _ => false
+  }
+}
+
+fn is_padding_free_integers[Callee: Copyable + Equal](component: Component[RelatedLeaf[Callee]], size: UInt64) -> Bool {
+  match component {
+    Whole(Scalar(Integer(_))) => true
+    Fields(parts) => {
+      var cursor: UInt64 = 0
+      for part in parts {
+        if part.bytes.start != cursor || !is_padding_free_integers(part.component, part.bytes.length()) {
+          return false
+        }
+        cursor = part.bytes.end
+      }
+      cursor == size
+    }
+    _ => false
+  }
+}
+
+fn compare_words_equal(
+  writer: mut emission.Writer,
+  exits: mut EarlyReturns,
+  operands: Pair,
+  size: UInt64,
+) {
+  var offset: UInt64 = 0
+  while offset < size
+    decreases size - offset
+  {
+    let remaining = size - offset
+    let width = if remaining >= 8 {
+      scalar.Width.Bits64
+    } else if remaining >= 4 {
+      scalar.Width.Bits32
+    } else if remaining >= 2 {
+      scalar.Width.Bits16
+    } else {
+      scalar.Width.Bits8
+    }
+    let type = scalar.Scalar.Integer(width)
+    let first = load_at(mut writer, type, operands.left, offset)
+    let second = load_at(mut writer, type, operands.right, offset)
+    let verdict = relate_scalars(mut writer, Relation.Equality, unsigned_integer(width), first, second)
+    mut exits.leave_unless_same(mut writer, verdict)
+    offset += width.bytes()
+  }
+}
+
+fn order_words(writer: mut emission.Writer, words: Pair) -> Verdict {
+  let type = scalar.Scalar.Integer(scalar.Width.Bits64)
+  let first = mut writer.load(type, words.left)
+  let second = mut writer.load(type, words.right)
+  let swap = meaning.Unary.OnInteger(operator: meaning.IntegerUnary.SwapBytes, width: scalar.Width.Bits64)
+  let first_swapped = mut writer.compute(ssa.Operation.Unary(operator: swap, value: first))
+  let second_swapped = mut writer.compute(ssa.Operation.Unary(operator: swap, value: second))
+  let equality = relate_scalars(mut writer, Relation.Equality, unsigned_word, first, second)
+  let order = relate_scalars(mut writer, Relation.Order, unsigned_word, first_swapped, second_swapped)
+  Verdict(unequal: order.unequal, is_same: equality.is_same)
+}
+
+fn find_word_difference(writer: mut emission.Writer, words: Pair, offset: UInt64) -> ssa.ValueId {
+  let type = scalar.Scalar.Integer(scalar.Width.Bits64)
+  let first = load_at(mut writer, type, words.left, offset)
+  let second = load_at(mut writer, type, words.right, offset)
+  combine_words(mut writer, meaning.IntegerBinary.ExclusiveOr, first, second)
+}
+
+fn relate_two_words(writer: mut emission.Writer, words: Pair) -> Verdict {
+  let low = find_word_difference(mut writer, words, offset: 0)
+  let high = find_word_difference(mut writer, words, offset: 8)
+  let difference = combine_words(mut writer, meaning.IntegerBinary.Or, low, high)
+  let zero = word_constant(mut writer, 0)
+  relate_scalars(mut writer, Relation.Equality, unsigned_word, difference, zero)
+}
+
+type Chunk = TwoWords | Single(width: scalar.Width)
+
+fn Chunk.bytes(self) -> UInt64
+  ensures 1 <= result && result <= 16
+  cost allocations == 0
+{
+  match self {
+    TwoWords => 16
+    Single(width) => width.bytes()
+  }
+}
+
+fn compare_chunk(
+  writer: mut emission.Writer, exits: mut EarlyReturns, operands: Pair, chunk: Chunk, offset: ssa.ValueId,
+) {
+  let pair = operands.element(mut writer, offset, stride: 1)
+  let verdict = match chunk {
+    TwoWords => relate_two_words(mut writer, pair)
+    Single(width) => {
+      let type = scalar.Scalar.Integer(width)
+      let first = mut writer.load(type, pair.left)
+      let second = mut writer.load(type, pair.right)
+      relate_scalars(mut writer, Relation.Equality, unsigned_integer(width), first, second)
+    }
+  }
+  mut exits.leave_unless_same(mut writer, verdict)
+}
+
+fn repeat_after(writer: mut emission.Writer, counted: Counted, bytes: UInt64) {
+  let step = word_constant(mut writer, bytes)
+  mut writer.repeat(counted.loop, [combine_words(mut writer, meaning.IntegerBinary.Add, counted.index, right: step)])
+  mut writer.resume(counted.done)
+}
+
+fn compare_equal_bytes(
+  writer: mut emission.Writer, exits: mut EarlyReturns, operands: Pair, common: ssa.ValueId,
+) {
+  let chunks = [
+    Chunk.TwoWords,
+    Chunk.Single(scalar.Width.Bits64),
+    Chunk.Single(scalar.Width.Bits32),
+    Chunk.Single(scalar.Width.Bits16),
+    Chunk.Single(scalar.Width.Bits8),
+  ]
+  var arrivals: List[emission.Arrival] = []
+  for chunk in chunks {
+    let size = word_constant(mut writer, chunk.bytes())
+    let is_shorter = is_less(mut writer, common, right: size)
+    let arms = mut writer.branch(is_shorter)
+    mut writer.resume(arms.no)
+    let last = combine_words(mut writer, meaning.IntegerBinary.Subtract, common, right: size)
+    if chunk is TwoWords {
+      let counted = count_to(mut writer, limit: last)
+      compare_chunk(mut writer, mut exits, operands, chunk, offset: counted.index)
+      repeat_after(mut writer, counted, chunk.bytes())
+    } else if chunk.bytes() > 1 {
+      let start = word_constant(mut writer, 0)
+      compare_chunk(mut writer, mut exits, operands, chunk, offset: start)
+    }
+    compare_chunk(mut writer, mut exits, operands, chunk, offset: last)
+    mut arrivals.push(writer.leave([]))
+    mut writer.resume(arms.yes)
+  }
+  mut arrivals.push(writer.leave([]))
+  let _ = mut writer.join(arrivals, types: [])
+}
+
+fn compare_ordered_bytes(
+  writer: mut emission.Writer, exits: mut EarlyReturns, operands: Pair, common: ssa.ValueId,
+) {
+  let eight = word_constant(mut writer, 8)
+  let is_shorter = is_less(mut writer, common, right: eight)
+  let arms = mut writer.branch(is_shorter)
+  mut writer.resume(arms.no)
+  let last = combine_words(mut writer, meaning.IntegerBinary.Subtract, common, right: eight)
+  let counted_words = count_to(mut writer, limit: last)
+  let words = operands.element(mut writer, counted_words.index, stride: 1)
+  mut exits.leave_unless_same(mut writer, order_words(mut writer, words))
+  repeat_after(mut writer, counted_words, bytes: 8)
+  let last_words = operands.element(mut writer, last, stride: 1)
+  mut exits.leave_unless_same(mut writer, order_words(mut writer, last_words))
+  let compared_words = writer.leave([])
+  mut writer.resume(arms.yes)
+  let counted_bytes = count_to(mut writer, limit: common)
+  let bytes = operands.element(mut writer, counted_bytes.index, stride: 1)
+  let type = scalar.Scalar.Integer(scalar.Width.Bits8)
+  let first = mut writer.load(type, bytes.left)
+  let second = mut writer.load(type, bytes.right)
+  mut exits.leave_unless_same(
+    mut writer, relate_scalars(mut writer, Relation.Order, unsigned_integer(scalar.Width.Bits8), first, second),
+  )
+  repeat_after(mut writer, counted_bytes, bytes: 1)
+  let _ = mut writer.join([own compared_words, writer.leave([])], types: [])
+}
+
+fn compare_bytes(
+  writer: mut emission.Writer, relation: Relation, exits: mut EarlyReturns, operands: Pair, common: ssa.ValueId,
+) {
+  match relation {
+    Equality => compare_equal_bytes(mut writer, mut exits, operands, common)
+    Order => compare_ordered_bytes(mut writer, mut exits, operands, common)
+  }
+}
+
+let unrolled_comparison_bytes: UInt64 = 64
+
+fn compare_block_equal(writer: mut emission.Writer, exits: mut EarlyReturns, operands: Pair, size: UInt64) {
+  if size <= unrolled_comparison_bytes {
+    compare_words_equal(mut writer, mut exits, operands, size)
+    return
+  }
+  let blocks = Pair(
+    left: inline_elements(mut writer, operands.left, size), right: inline_elements(mut writer, operands.right, size),
+  )
+  compare_bytes(mut writer, Relation.Equality, mut exits, blocks, common: word_constant(mut writer, size))
+}
+
+fn compare[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  relation: Relation,
+  component: Component[RelatedLeaf[Callee]],
+  size: UInt64,
+  exits: mut EarlyReturns,
+  operands: Pair,
+) uses Panic {
+  if relation is Equality && is_padding_free_integers(component, size) && size > 0 {
+    compare_block_equal(mut writer, mut exits, operands, size)
+    return
+  }
+  match component {
+    Whole(Scalar(numeric)) => {
+      let first = mut writer.load(numeric.scalar(), operands.left)
+      let second = mut writer.load(numeric.scalar(), operands.right)
+      let verdict = relate_scalars(mut writer, relation, numeric, first, second)
+      mut exits.leave_unless_same(mut writer, verdict)
+    }
+    Whole(Calls(callee)) => compare_through_callee(mut writer, find, relation, callee, mut exits, operands)
+    Fields(parts) => compare_parts(mut writer, find, relation, parts, mut exits, operands)
+    Elements(element, stride, count) => {
+      if relation is Equality && is_byte_comparable(relation, element) {
+        compare_block_equal(mut writer, mut exits, operands, size)
+        return
+      }
+      let arrays = Pair(
+        left: inline_elements(mut writer, operands.left, size),
+        right: inline_elements(mut writer, operands.right, size),
+      )
+      let limit = word_constant(mut writer, count)
+      if is_byte_comparable(relation, element) {
+        compare_bytes(mut writer, relation, mut exits, arrays, limit)
+        return
+      }
+      let counted = count_to(mut writer, limit)
+      let items = arrays.element(mut writer, counted.index, stride)
+      compare(mut writer, find, relation, element, size: stride, mut exits, items)
+      continue_counting(mut writer, counted)
+    }
+    Variants(encoding, variants) => {
+      let left_decoded = variant_index(mut writer, encoding, variants.length(), operands.left)
+      let right_decoded = variant_index(mut writer, encoding, variants.length(), operands.right)
+      compare_words(mut writer, relation, mut exits, left_decoded.index, right_decoded.index)
+      let arms = switch_variant(
+        mut writer,
+        encoding,
+        variants.length(),
+        discriminant: left_decoded.stored,
+        operands.left,
+        group_of: group_variants(variants),
+      )
+      var arrivals: List[emission.Arrival] = []
+      for arm in arms {
+        mut writer.resume(arm.point)
+        compare_parts(mut writer, find, relation, variants[arm.variant], mut exits, operands)
+        mut arrivals.push(writer.leave([]))
+      }
+      let _ = mut writer.join(arrivals, types: [])
+    }
+  }
+}
+
+public fn write_relation[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  relation: Relation,
+  component: Component[RelatedLeaf[Callee]],
+  size: UInt64,
+  left: own emission.Memory,
+  right: own emission.Memory,
+) -> ssa.ValueId uses Panic {
+  var exits = EarlyReturns(arrivals: [])
+  compare(mut writer, find, relation, component, size, mut exits, Pair(own left, own right))
+  mut exits.join(mut writer, relation)
+}
+
+public type HeapPart = Buffer | Box | Value
+
+public type Algorithm[Callee] =
+  | Drop(component: Component[DropLeaf[Callee]])
+  | Copy(component: Component[CopyLeaf[Callee]])
+  | Equal(component: Component[RelatedLeaf[Callee]])
+  | Compare(component: Component[RelatedLeaf[Callee]])
+  | Hash(component: Component[RelatedLeaf[Callee]], word_writer: Callee)
+
+public type Routine[Callee](
+  function: view callables.Function,
+  algorithm: Algorithm[Callee],
+  part: HeapPart,
+  contents: layout.Layout,
+)
+
+type OpenBuffer(block: emission.Memory, elements: emission.Memory, length: ssa.ValueId, capacity: ssa.ValueId)
+
+fn OpenBuffer.with_address(self, address: ssa.ValueId) -> layout.Header[ssa.ValueId] {
+  layout.Header(address, length: self.length, capacity: self.capacity)
+}
+
+fn store_header(writer: mut emission.Writer, target: emission.Memory, words: layout.Header[ssa.ValueId]) {
+  store_at(mut writer, target, layout.header_offsets.address, words.address)
+  store_at(mut writer, target, layout.header_offsets.length, words.length)
+  store_at(mut writer, target, layout.header_offsets.capacity, words.capacity)
+}
+
+fn address_range() -> ByteRange {
+  let start = layout.header_offsets.address
+  ByteRange(start, end: start + scalar.pointer_bytes)
+}
+
+fn elements_of(writer: mut emission.Writer, block: emission.Memory) -> emission.Memory {
+  mut writer.narrow(block, [signature.PathStep.Elements])
+}
+
+fn enter_pointee(
+  writer: mut emission.Writer,
+  parameter: UInt64,
+  address: ssa.ValueId,
+  path: List[signature.PathStep],
+) -> emission.Memory {
+  let whole = mut writer.enter_memory(ssa.RegionRoot.ParameterMemory(parameter), address)
+  mut writer.narrow(whole, path)
+}
+
+type Received(scalars: List[ssa.ValueId], arranged: view List[arrangement.Parameter])
+
+fn Received.last_scalar(self) -> ssa.ValueId uses Panic {
+  (copy self.scalars.last()).expect("a structural routine is called with other values than it declares")
+}
+
+let header_path: List[signature.PathStep] = [signature.PathStep.Bytes(offset: 0, length: layout.header_bytes)]
+
+fn receive_pointee(
+  writer: mut emission.Writer,
+  received: Received,
+  index: UInt64,
+  path: List[signature.PathStep],
+) -> emission.Memory uses Panic {
+  let first = received.arranged[index].first
+  match received.scalars.get(first) {
+    Some(address) => enter_pointee(mut writer, first, address, path)
+    None => Panic.crash("a structural routine is called with other values than it declares")
+  }
+}
+
+fn open_buffer(
+  writer: mut emission.Writer,
+  header: own emission.Memory,
+) -> OpenBuffer {
+  let held = [bytes_step(address_range()), signature.PathStep.Pointee]
+  let block = mut writer.load_pointee(header, layout.header_offsets.address, held)
+  let length = load_at(mut writer, meaning.word, header, layout.header_offsets.length)
+  let capacity = load_at(mut writer, meaning.word, header, layout.header_offsets.capacity)
+  let elements = elements_of(mut writer, block)
+  OpenBuffer(own block, own elements, length, capacity)
+}
+
+fn receive_buffer(
+  writer: mut emission.Writer,
+  received: Received,
+  index: UInt64,
+) -> OpenBuffer uses Panic {
+  let parameter = received.arranged[index]
+  match parameter.passing {
+    ByAddress => {
+      let header = receive_pointee(mut writer, received, index, path: header_path)
+      open_buffer(mut writer, own header)
+    }
+    InRegisters(_) => {
+      let address_index = parameter.first + layout.header_registers.address
+      let address = received.scalars[address_index]
+      let length = received.scalars[parameter.first + layout.header_registers.length]
+      let capacity = received.scalars[parameter.first + layout.header_registers.capacity]
+      let block = mut writer.enter_memory(ssa.RegionRoot.ParameterMemory(address_index), address)
+      let elements = elements_of(mut writer, block)
+      OpenBuffer(own block, own elements, length, capacity)
+    }
+    Erased => Panic.crash("a structural routine is called with other values than it declares")
+  }
+}
+
+fn receive_part(writer: mut emission.Writer, part: layout.RegisterPart, slot: emission.Memory, parameter: UInt64) {
+  let passed = mut writer.reach(mut writer.name_root(ssa.RegionRoot.ParameterMemory(parameter)))
+  for pointer in part.pointers {
+    mut writer.relate(mut writer.reach(pointee_of(mut writer, slot, pointer)), passed)
+  }
+}
+
+fn load_result(
+  writer: mut emission.Writer, part: layout.RegisterPart, source: emission.Memory, index: UInt64,
+) -> ssa.ValueId {
+  let returned = mut writer.reach(mut writer.name_root(ssa.RegionRoot.ResultMemory(index)))
+  for pointer in part.pointers {
+    mut writer.relate(returned, mut writer.reach(pointee_of(mut writer, source, pointer)))
+  }
+  load_at(mut writer, part.scalar, source, part.offset)
+}
+
+fn receive_value(
+  writer: mut emission.Writer,
+  received: Received,
+  index: UInt64,
+  value: layout.Layout,
+) -> emission.Memory uses Panic {
+  let parameter = received.arranged[index]
+  match parameter.passing {
+    Erased => mut writer.reserve(ssa.Slot(bytes: 0, alignment: 1))
+    ByAddress => receive_pointee(
+      mut writer,
+      received,
+      index,
+      path: [signature.PathStep.Bytes(offset: 0, length: value.size)],
+    )
+    InRegisters(parts) => {
+      let slot = mut writer.reserve(ssa.Slot(bytes: value.size, alignment: value.alignment))
+      for offset, part in parts.enumerate() {
+        let scalar_index = parameter.first + offset
+        let held = received.scalars[scalar_index]
+        receive_part(mut writer, part, slot, scalar_index)
+        store_at(mut writer, slot, part.offset, held)
+      }
+      slot
+    }
+  }
+}
+
+fn measure_elements(writer: mut emission.Writer, count: ssa.ValueId, stride: UInt64) -> ssa.ValueId {
+  let bytes = word_constant(mut writer, stride)
+  combine_words(mut writer, meaning.IntegerBinary.Multiply, left: count, right: bytes)
+}
+
+fn branch_if_allocated(writer: mut emission.Writer, capacity: ssa.ValueId) -> emission.Arms {
+  let zero = word_constant(mut writer, 0)
+  let different = meaning.IntegerComparison.NotEqual
+  let has_buffer = compare_integers(mut writer, different, scalar.Width.Bits64, capacity, right: zero)
+  mut writer.branch(has_buffer)
+}
+
+fn return_dropped(writer: mut emission.Writer, consumed: List[naming.PlaceId]) {
+  for place in consumed {
+    mut writer.discard(place)
+  }
+  mut writer.return_values([])
+}
+
+public fn drop_elements[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  element: Component[DropLeaf[Callee]],
+  stride: UInt64,
+  elements: emission.Memory,
+  count: ssa.ValueId,
+) uses Panic {
+  if element.is_nothing() {
+    return
+  }
+  let counted = count_to(mut writer, limit: count)
+  let item = mut writer.step(elements, counted.index, stride)
+  write_drop(mut writer, find, element, size: stride, item)
+  continue_counting(mut writer, counted)
+}
+
+type DroppedBox(memory: emission.Memory, bytes: UInt64, consumed: List[naming.PlaceId])
+
+fn DroppedBox.free(self, writer: mut emission.Writer) {
+  mut writer.free(self.memory, bytes: word_constant(mut writer, self.bytes), origin: None)
+}
+
+fn drop_parts_of_box[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  parts: List[Part[DropLeaf[Callee]]],
+  subject: emission.Memory,
+  box: DroppedBox,
+) -> List[emission.Arrival] uses Panic {
+  let count = parts.length()
+  if count == 0 { return [writer.leave([])] }
+  drop_parts(mut writer, find, parts[..count - 1], subject)
+  let last = parts[count - 1]
+  drop_contents_of_box(
+    mut writer, find, last.component, last.bytes.length(), member_of(mut writer, subject, last.bytes), box,
+  )
+}
+
+fn drop_contents_of_box[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  component: Component[DropLeaf[Callee]],
+  size: UInt64,
+  subject: emission.Memory,
+  box: DroppedBox,
+) -> List[emission.Arrival] uses Panic {
+  match component {
+    Whole(Calls(callee)) if find(callee).callable.parameters[0].passing is InRegisters(_) => {
+      let declared = find(callee)
+      let arguments = pass(mut writer, declared.callable.parameters[0].passing, subject)
+      box.free(mut writer)
+      let _ = call_declared(mut writer, declared, own arguments, results: [])
+      return_dropped(mut writer, box.consumed)
+      []
+    }
+    Fields(parts) => drop_parts_of_box(mut writer, find, parts, subject, box)
+    Variants(encoding, variants) => {
+      let arms = switch_variant(
+        mut writer,
+        encoding,
+        variants.length(),
+        discriminant: None,
+        subject,
+        group_of: group_variants(variants),
+      )
+      var arrivals: List[emission.Arrival] = []
+      for arm in arms {
+        mut writer.resume(arm.point)
+        mut arrivals.append(drop_parts_of_box(mut writer, find, variants[arm.variant], subject, box))
+      }
+      own arrivals
+    }
+    Whole(_) | Elements(..) => {
+      write_drop(mut writer, find, component, size, subject)
+      [writer.leave([])]
+    }
+  }
+}
+
+fn write_drop_of_part[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  component: Component[DropLeaf[Callee]],
+  part: HeapPart,
+  contents: layout.Layout,
+  received: Received,
+  consumed: List[naming.PlaceId],
+) uses Panic {
+  match part {
+    Box => {
+      let memory = receive_pointee(mut writer, received, index: 0, path: [])
+      let box = DroppedBox(memory: copy memory, bytes: contents.size, consumed: copy consumed)
+      let arrivals = drop_contents_of_box(mut writer, find, component, contents.size, memory, box)
+      if arrivals.is_empty() { return }
+      let _ = mut writer.join(arrivals, types: [])
+      box.free(mut writer)
+      return_dropped(mut writer, consumed)
+    }
+    Value => {
+      let memory = receive_value(mut writer, received, index: 0, contents)
+      write_drop(mut writer, find, component, contents.size, memory)
+      return_dropped(mut writer, consumed)
+    }
+    Buffer => {
+      let buffer = receive_buffer(mut writer, received, index: 0)
+      drop_elements(mut writer, find, element: component, contents.size, buffer.elements, count: buffer.length)
+      let arms = branch_if_allocated(mut writer, buffer.capacity)
+      mut writer.resume(arms.yes)
+      mut writer.free(buffer.block, bytes: measure_elements(mut writer, buffer.capacity, contents.size), origin: None)
+      return_dropped(mut writer, consumed)
+      mut writer.resume(arms.no)
+      return_dropped(mut writer, consumed)
+    }
+  }
+}
+
+public fn copy_elements[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  element: Component[CopyLeaf[Callee]],
+  stride: UInt64,
+  source: emission.Memory,
+  target: emission.Memory,
+  count: ssa.ValueId,
+) uses Panic {
+  if element.is_nothing() {
+    mut writer.copy_bytes(target, source, measure_elements(mut writer, count, stride))
+    return
+  }
+  let counted = count_to(mut writer, limit: count)
+  let from = mut writer.step(source, counted.index, stride)
+  let to = mut writer.step(target, counted.index, stride)
+  write_copy(mut writer, find, element, size: stride, from, to)
+  continue_counting(mut writer, counted)
+}
+
+fn write_copy_of_buffer[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  element: Component[CopyLeaf[Callee]],
+  contents: layout.Layout,
+  source: own OpenBuffer,
+  target: Option[emission.Memory],
+) uses Panic {
+  let arms = branch_if_allocated(mut writer, source.capacity)
+  mut writer.resume(arms.no)
+  let empty = source.with_address(scalar_constant(mut writer, scalar.Scalar.Pointer, bits: contents.alignment))
+  match target {
+    Some(memory) => {
+      store_header(mut writer, memory, empty)
+      mut writer.return_values([])
+    }
+    None => mut writer.return_values((own empty).in_registers())
+  }
+  mut writer.resume(arms.yes)
+  let bytes = measure_elements(mut writer, source.capacity, contents.size)
+  let block = mut writer.allocate(bytes, origin: None)
+  let fresh = elements_of(mut writer, block)
+  copy_elements(mut writer, find, element, stride: contents.size, source.elements, fresh, count: source.length)
+  let copied = source.with_address(block.address())
+  match target {
+    Some(memory) => {
+      let owner = mut writer.extend(memory.place(), [bytes_step(address_range()), signature.PathStep.Pointee])
+      store_header(mut writer, memory, copied)
+      mut writer.adopt(block.place(), owner)
+      mut writer.return_values([])
+    }
+    None => {
+      let returned = ssa.RegionRoot.ResultMemory(layout.header_registers.address)
+      mut writer.adopt(block.place(), owner: mut writer.name_root(returned))
+      mut writer.return_values((own copied).in_registers())
+    }
+  }
+}
+
+fn write_copy_of_box[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  component: Component[CopyLeaf[Callee]],
+  size: UInt64,
+  subject: emission.Memory,
+) uses Panic {
+  let bytes = word_constant(mut writer, size)
+  let fresh = mut writer.allocate(bytes, origin: None)
+  write_copy(mut writer, find, component, size, subject, fresh)
+  mut writer.adopt(fresh.place(), owner: mut writer.name_root(ssa.RegionRoot.ResultMemory(0)))
+  mut writer.return_values([fresh.address()])
+}
+
+fn write_copy_of_value[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  component: Component[CopyLeaf[Callee]],
+  contents: layout.Layout,
+  returned: arrangement.Passing,
+  parameters: List[ssa.ValueId],
+  source: emission.Memory,
+) uses Panic {
+  match returned {
+    Erased => {
+      mut writer.return_values([])
+    }
+    ByAddress => {
+      let Some(address) = parameters.first() else {
+        Panic.crash("a structural routine is called with other values than it declares")
+      }
+      let target = enter_pointee(
+        mut writer,
+        parameter: 0,
+        address,
+        path: [signature.PathStep.Bytes(offset: 0, length: contents.size)],
+      )
+      write_copy(mut writer, find, component, contents.size, source, target)
+      mut writer.return_values([])
+    }
+    InRegisters(parts) => {
+      if component.is_nothing() {
+        var values: List[ssa.ValueId] = []
+        for index, part in parts.enumerate() { mut values.push(load_result(mut writer, part, source, index)) }
+        mut writer.return_values(values)
+        return
+      }
+      let slot = mut writer.reserve(ssa.Slot(bytes: contents.size, alignment: contents.alignment))
+      write_copy(mut writer, find, component, contents.size, source, slot)
+      var values: List[ssa.ValueId] = []
+      for index, part in parts.enumerate() { mut values.push(load_result(mut writer, part, slot, index)) }
+      mut writer.return_values(values)
+    }
+  }
+}
+
+fn write_copy_of_part[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  component: Component[CopyLeaf[Callee]],
+  part: HeapPart,
+  contents: layout.Layout,
+  returned: arrangement.Passing,
+  received: Received,
+) uses Panic {
+  match part {
+    Box => {
+      let memory = receive_pointee(mut writer, received, index: 0, path: [])
+      write_copy_of_box(mut writer, find, component, contents.size, memory)
+    }
+    Value => {
+      let memory = receive_value(mut writer, received, index: 0, contents)
+      write_copy_of_value(mut writer, find, component, contents, returned, received.scalars, memory)
+    }
+    Buffer => {
+      let buffer = receive_buffer(mut writer, received, index: 0)
+      let target: Option[emission.Memory] = if returned is ByAddress {
+        Some(enter_pointee(mut writer, parameter: 0, address: received.scalars[0], header_path))
+      } else {
+        None
+      }
+      write_copy_of_buffer(mut writer, find, element: component, contents, own buffer, target)
+    }
+  }
+}
+
+fn write_relation_of_part[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  relation: Relation,
+  component: Component[RelatedLeaf[Callee]],
+  part: HeapPart,
+  contents: layout.Layout,
+  received: Received,
+) uses Panic {
+  var exits = EarlyReturns(arrivals: [])
+  match part {
+    Box => {
+      let left = receive_pointee(mut writer, received, index: 0, path: [])
+      let right = receive_pointee(mut writer, received, index: 1, path: [])
+      compare(mut writer, find, relation, component, contents.size, mut exits, Pair(own left, own right))
+    }
+    Value => {
+      let left = receive_value(mut writer, received, index: 0, contents)
+      let right = receive_value(mut writer, received, index: 1, contents)
+      compare(mut writer, find, relation, component, contents.size, mut exits, Pair(own left, own right))
+    }
+    Buffer => {
+      let first = receive_buffer(mut writer, received, index: 0)
+      let second = receive_buffer(mut writer, received, index: 1)
+      let common = if relation is Equality {
+        compare_words(mut writer, relation, mut exits, first.length, second.length)
+        first.length
+      } else {
+        let is_shorter = is_less(mut writer, first.length, second.length)
+        choose(mut writer, meaning.word, is_shorter, yes: first.length, no: second.length)
+      }
+      let buffers = Pair(left: own first.elements, right: own second.elements)
+      if is_byte_comparable(relation, component) {
+        compare_bytes(mut writer, relation, mut exits, buffers, common)
+      } else {
+        let counted = count_to(mut writer, limit: common)
+        let items = buffers.element(mut writer, counted.index, contents.size)
+        compare(mut writer, find, relation, component, contents.size, mut exits, items)
+        continue_counting(mut writer, counted)
+      }
+      if relation is Order {
+        compare_words(mut writer, relation, mut exits, first.length, second.length)
+      }
+    }
+  }
+  let value = mut exits.join(mut writer, relation)
+  mut writer.return_values([value])
+}
+
+fn write_hash_of_part[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  word_writer: Callee,
+  component: Component[RelatedLeaf[Callee]],
+  part: HeapPart,
+  contents: layout.Layout,
+  received: Received,
+  state: ssa.ValueId,
+) uses Panic {
+  let hashed = match part {
+    Box => {
+      let memory = receive_pointee(mut writer, received, index: 0, path: [])
+      write_hash(mut writer, find, word_writer, component, contents.size, memory, state)
+    }
+    Value => {
+      let memory = receive_value(mut writer, received, index: 0, contents)
+      write_hash(mut writer, find, word_writer, component, contents.size, memory, state)
+    }
+    Buffer => {
+      let buffer = receive_buffer(mut writer, received, index: 0)
+      let with_length = write_word(mut writer, find, word_writer, state, buffer.length)
+      let accumulated = accumulate_to(mut writer, limit: buffer.length, initial: with_length)
+      let (counted, accumulator) = accumulated
+      let item = mut writer.step(buffer.elements, counted.index, contents.size)
+      let extended = write_hash(mut writer, find, word_writer, component, contents.size, item, accumulator)
+      continue_accumulating(mut writer, accumulated, extended)
+      accumulator
+    }
+  }
+  mut writer.return_values([hashed])
+}
+
+public fn lower_routine[Callee: Copyable + Equal](
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  routine: Routine[Callee],
+) -> function_bodies.Body uses Panic {
+  let (function, algorithm, part, contents) = routine
+  let entry = emission.enter(function.declare())
+  let received = Received(scalars: own entry.parameters, arranged: function.callable.parameters)
+  var writer = own entry.writer
+  let consumed = name_consumed(mut writer, function.callable.signature)
+  match algorithm {
+    Drop(component) => write_drop_of_part(mut writer, find, component, part, contents, received, consumed)
+    Copy(component) =>
+      write_copy_of_part(mut writer, find, component, part, contents, find_returned(function), received)
+    Equal(component) =>
+      write_relation_of_part(mut writer, find, Relation.Equality, component, part, contents, received)
+    Compare(component) =>
+      write_relation_of_part(mut writer, find, Relation.Order, component, part, contents, received)
+    Hash(component, word_writer) => {
+      let state = received.last_scalar()
+      write_hash_of_part(mut writer, find, word_writer, component, part, contents, received, state)
+    }
+  }
+  own writer.complete()
+}
+
+public fn lower_byte_hash[Callee: Copyable + Equal](
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  function: callables.Function,
+  bytes_writer: Callee,
+) -> function_bodies.Body uses Panic {
+  let entry = emission.enter(function.declare())
+  let received = Received(scalars: own entry.parameters, arranged: function.callable.parameters)
+  var writer = own entry.writer
+  let state = received.last_scalar()
+  let called = find(bytes_writer)
+  var arguments = [naming.Argument.Plain(state)]
+  let parameter = received.arranged[0]
+  match parameter.passing {
+    ByAddress => {
+      let subject = receive_pointee(mut writer, received, index: 0, path: header_path)
+      mut arguments.append(pass(mut writer, called.callable.parameters[1].passing, subject))
+    }
+    InRegisters(parts) => for offset, part in parts.enumerate() {
+      let scalar_index = parameter.first + offset
+      let value = received.scalars[scalar_index]
+      if part.pointers.is_empty() {
+        mut arguments.push(naming.Argument.Plain(value))
+      } else {
+        let memory = mut writer.enter_memory(ssa.RegionRoot.ParameterMemory(scalar_index), value)
+        mut arguments.push(naming.Argument.Pointing(value, referents: [naming.Referent.Start(memory.place())]))
+      }
+    }
+    Erased => Panic.crash("a structural routine is called with other values than it declares")
+  }
+  let hashed = call_for_scalar(mut writer, called, own arguments)
+  mut writer.return_values([hashed])
+  own writer.complete()
+}
+
+public type Relation = Equality | Order
+
+type Verdict(unequal: ssa.ValueId, is_same: ssa.ValueId)
+
+fn unsigned_integer(width: scalar.Width) -> numbers.Numeric {
+  numbers.Numeric.Integer(scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width))
+}
+
+let unsigned_word: numbers.Numeric = unsigned_integer(scalar.Width.Bits64)
+
+public let less_index: UInt64 = 0
+public let equal_index: UInt64 = 1
+let greater_index: UInt64 = 2
+
+fn truth_constant(writer: mut emission.Writer, bits: UInt64) -> ssa.ValueId {
+  scalar_constant(mut writer, meaning.truth, bits)
+}
+
+fn compare_floats(
+  writer: mut emission.Writer,
+  comparison: meaning.FloatComparison,
+  precision: meaning.Precision,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Compare(comparison: meaning.Comparison.OfFloats(comparison, precision), left, right))
+}
+
+fn relate_scalars(
+  writer: mut emission.Writer,
+  relation: Relation,
+  numeric: numbers.Numeric,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> Verdict {
+  let is_same = numbers.compare_in_order(mut writer, numbers.OrderComparison.Equal, numeric, left, right)
+  if relation is Equality {
+    return Verdict(unequal: truth_constant(mut writer, 0), is_same)
+  }
+  let precedes = numbers.compare_in_order(mut writer, numbers.OrderComparison.Less, numeric, left, right)
+  let less = truth_constant(mut writer, less_index)
+  let greater = truth_constant(mut writer, greater_index)
+  Verdict(unequal: choose(mut writer, meaning.truth, precedes, yes: less, no: greater), is_same)
+}
+
+fn canonical_float(writer: mut emission.Writer, precision: meaning.Precision, value: ssa.ValueId) -> ssa.ValueId {
+  let stored = mut writer.compute(ssa.Operation.Convert(conversion: meaning.Conversion.FloatToBits(precision), value))
+  let bits = extend(mut writer, scalar.Signedness.Unsigned, precision.width(), stored)
+  let zero = scalar_constant(mut writer, precision.scalar(), bits: 0)
+  let is_zero = compare_floats(mut writer, meaning.FloatComparison.Equal, precision, value, right: zero)
+  let zero_word = word_constant(mut writer, 0)
+  let unsigned_zero = choose(mut writer, meaning.word, is_zero, yes: zero_word, no: bits)
+  let is_nan = numbers.is_nan(mut writer, precision, value)
+  let nan = word_constant(mut writer, precision.not_a_number())
+  choose(mut writer, meaning.word, is_nan, yes: nan, no: unsigned_zero)
+}
+
+fn canonical_word(writer: mut emission.Writer, numeric: numbers.Numeric, value: ssa.ValueId) -> ssa.ValueId {
+  match numeric {
+    Integer(type) => extend(mut writer, type.signedness, type.width, value)
+    Float(precision) => canonical_float(mut writer, precision, value)
+  }
+}
+
+fn pass_shared(
+  writer: mut emission.Writer,
+  holder: emission.Memory,
+) -> naming.Argument {
+  let address = load_at(mut writer, scalar.Scalar.Pointer, holder, offset: 0)
+  let pointer = ByteRange(start: 0, end: scalar.pointer_bytes)
+  let owned = mut writer.extend(holder.place(), [bytes_step(pointer), signature.PathStep.Pointee])
+  naming.Argument.Pointing(value: address, referents: [naming.Referent.Start(owned)])
+}
+
+fn retain_shared[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  retain: Callee,
+  target: emission.Memory,
+) uses Panic {
+  let declared = find(retain)
+  let shared = pass_shared(mut writer, target)
+  let _ = call_declared(mut writer, declared, [own shared], results: [])
+}
+
+fn release_shared[Callee: Copyable + Equal](
+  writer: mut emission.Writer,
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  release: Callee,
+  last: Callee,
+  subject: emission.Memory,
+) uses Panic {
+  let declared = find(release)
+  let shared = pass_shared(mut writer, subject)
+  let was_last = call_for_scalar(mut writer, declared, [own shared])
+  let byte = scalar.Width.Bits8
+  let zero = scalar_constant(mut writer, scalar.Scalar.Integer(byte), bits: 0)
+  let has_no_owner = compare_integers(mut writer, meaning.IntegerComparison.NotEqual, byte, left: was_last, right: zero)
+  let arms = mut writer.branch(has_no_owner)
+  mut writer.resume(arms.yes)
+  call_drop(mut writer, find, last, subject)
+  let dropped = writer.leave([])
+  mut writer.resume(arms.no)
+  let _ = mut writer.join([own dropped, writer.leave([])], types: [])
+}
+
+public fn lower_last_drop[Callee: Copyable + Equal](
+  find: (fn(Callee) -> view callables.Function uses Panic),
+  function: callables.Function,
+  component: Component[DropLeaf[Callee]],
+  size: UInt64,
+  free: Callee,
+) -> function_bodies.Body uses Panic {
+  let entry = emission.enter(function.declare())
+  let received = Received(scalars: own entry.parameters, arranged: function.callable.parameters)
+  var writer = own entry.writer
+  let consumed = name_consumed(mut writer, function.callable.signature)
+  let subject = receive_pointee(mut writer, received, index: 0, path: [])
+  write_drop(mut writer, find, component, size, subject)
+  let released = find(free)
+  let _ = call_declared(mut writer, released, [pass_address(subject)], results: [])
+  return_dropped(mut writer, consumed)
+  own writer.complete()
+}
+
+public type CopyLeaf[Callee] =
+  | Calls(callee: Callee)
+  | Retains(retain: Callee)
+
+public type DropLeaf[Callee] =
+  | Calls(callee: Callee)
+  | Releases(release: Callee, last: Callee)
+
+public type RelatedLeaf[Callee] =
+  | Calls(callee: Callee)
+  | Scalar(numeric: numbers.Numeric)
+
+public type Part[Leaf](bytes: ByteRange, component: Component[Leaf])
+
+public type Component[Leaf] =
+  | Whole(leaf: Leaf)
+  | Fields(parts: List[Part[Leaf]])
+  | indirect Elements(element: Component[Leaf], stride: UInt64, count: UInt64)
+  | Variants(encoding: layout.Encoding, variants: List[List[Part[Leaf]]])
+  invariant self is Variants(encoding, variants) ==> layout.numbers_variants(encoding, variants.length())
+
+public fn Component[Leaf].is_nothing(self) -> Bool {
+  self is Fields(parts) && parts.is_empty()
+}
+
+fn group_variants[Leaf: Copyable + Equal](variants: List[List[Part[Leaf]]]) -> List[UInt64]
+  ensures result.length() == variants.length()
+  ensures forall i in 0..result.length() => result[i] <= i
+{
+  var group_of: List[UInt64] = List.with_capacity(variants.length())
+  for variant in 0..variants.length()
+    invariant group_of.length() == variant
+    invariant forall i in 0..group_of.length() => group_of[i] <= i
+  {
+    var representative = variant
+    for candidate in 0..variant
+      invariant representative <= variant
+    {
+      if group_of[candidate] == candidate && variants[candidate] == variants[variant] {
+        representative = candidate
+        break
+      }
+    }
+    mut group_of.push(representative)
+  }
+  own group_of
+}
+
+fn name_consumed(writer: mut emission.Writer, described: signature.Signature) -> List[naming.PlaceId] {
+  var consumed: List[naming.PlaceId] = []
+  for effect in described.effects() {
+    if effect.access is Consume {
+      mut consumed.push(mut writer.name_declared(effect.place))
+    }
+  }
+  own consumed
+}

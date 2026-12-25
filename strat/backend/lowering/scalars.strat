@@ -1,0 +1,286 @@
+use backend.expansion
+use backend.lowering.places
+use backend.meaning
+use backend.numbers
+use backend.operators
+use backend.scalar
+use backend.ssa
+use backend.type_layouts
+use backend.values
+use core
+use core.types
+use mir.mir
+use standard.numbers.integers
+use standard_library.intrinsic
+use support.language
+use type_properties.program_types
+
+internal type Number(value: ssa.ValueId, numeric: numbers.Numeric)
+
+internal fn find_numeric(definitions: core.Program, type: types.Type) -> numbers.Numeric
+  uses Panic, RunForever
+{
+  let represented = program_types.strip_refinements(definitions, type)
+  if represented is Primitive(primitive) && numbers.numeric_of(primitive) is Some(numeric) { return numeric }
+  Panic.crash("a scalar operation reads a value that is no number")
+}
+
+internal fn encode_constant(definitions: core.Program, constant: mir.Constant, type: types.Type) -> UInt64
+  uses Panic, RunForever
+{
+  let represented = program_types.strip_refinements(definitions, type)
+  match constant {
+    Integer(value) => {
+      let bits = if represented is Primitive(Character) { Some(types.uint32_bits) } else { types.find_integer_bits(represented) }
+      bits.expect("an integer has another type").unsigned_bits(value)
+    }
+    Float(value) => if represented is Primitive(Float32) {
+      integers.from_integer(value.to_float32().to_bits())
+    } else {
+      value.to_bits()
+    }
+    Boolean(holds) => if holds { 1 } else { 0 }
+    Unit | Abstract => Panic.crash("a constant without bits is read as a number")
+  }
+}
+
+internal fn read_number(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  operand: mir.Operand,
+) -> Number
+  uses Panic, RunForever
+{
+  match operand {
+    Use(place, ..) | Borrow(place, ..) => {
+      let located = places.locate(mut layouts, mut output, locals, place)
+      let numeric = find_numeric(layouts.definitions(), located.type)
+      let held = located.location.load(mut output.writer, numeric.scalar())
+      Number(value: held.value(), own numeric)
+    }
+    Immediate(value, operand_type) => {
+      let numeric = find_numeric(layouts.definitions(), operand_type)
+      let bits = encode_constant(layouts.definitions(), value, operand_type)
+      Number(value: numbers.make_constant(mut output.writer, numeric.scalar(), bits), own numeric)
+    }
+  }
+}
+
+fn expect_integer(numeric: numbers.Numeric) -> scalar.IntegerType
+  uses Panic
+{
+  let Integer(type) = numeric else { Panic.crash("an integer operation reads a float") }
+  type
+}
+
+fn expect_precision(numeric: numbers.Numeric) -> meaning.Precision
+  uses Panic
+{
+  let Float(precision) = numeric else { Panic.crash("a float operation reads an integer") }
+  precision
+}
+
+fn compute_floats(
+  output: mut places.Output, operator: meaning.FloatBinary, precision: meaning.Precision, left: Number, right: Number,
+) -> ssa.ValueId {
+  mut output.writer.compute(
+    ssa.Operation.Binary(operator: meaning.Binary.OnFloats(operator, precision), left: left.value, right: right.value),
+  )
+}
+
+fn compute_unary(
+  output: mut places.Output,
+  operation: intrinsic.Scalar.Negate | intrinsic.Scalar.Complement
+    | intrinsic.Scalar.SquareRoot | intrinsic.Scalar.Floor | intrinsic.Scalar.Ceiling
+    | intrinsic.Scalar.Truncate | intrinsic.Scalar.RoundToEven | intrinsic.Scalar.ToBits
+    | intrinsic.Scalar.IsNan | intrinsic.Scalar.LeadingZeros
+    | intrinsic.Scalar.TrailingZeros | intrinsic.Scalar.CountOnes | intrinsic.Scalar.SwapBytes,
+  operand: Number,
+  origin: ssa.Origin,
+) -> ssa.ValueId
+  uses Panic
+{
+  let value = operand.value
+  match operand.numeric {
+    Integer(type) => match operation {
+      Negate => expansion.negate_checked(mut output.writer, mut output.failures, type, value, origin)
+      Complement | LeadingZeros | TrailingZeros | CountOnes | SwapBytes => {
+        let operator = operators.find_integer_unary(operation)
+        if operator is LeadingZeros | TrailingZeros | CountOnes {
+          return numbers.count_bits(mut output.writer, operator, type.width, value)
+        }
+        let applied = meaning.Unary.OnInteger(operator, width: type.width)
+        mut output.writer.compute(ssa.Operation.Unary(operator: own applied, value))
+      }
+      SquareRoot | Floor | Ceiling | Truncate | RoundToEven | ToBits | IsNan =>
+        Panic.crash("a float operation reads an integer")
+    }
+    Float(precision) => match operation {
+      ToBits => numbers.read_float_bits(mut output.writer, precision, value)
+      IsNan => numbers.is_nan(mut output.writer, precision, value)
+      Negate | SquareRoot | Floor | Ceiling | Truncate | RoundToEven => {
+        let operator = operators.find_float_unary(operation)
+        mut output.writer.compute(ssa.Operation.Unary(operator: meaning.Unary.OnFloat(operator, precision), value))
+      }
+      Complement | LeadingZeros | TrailingZeros | CountOnes | SwapBytes =>
+        Panic.crash("an integer operation reads a float")
+    }
+  }
+}
+
+fn compute_binary(
+  output: mut places.Output,
+  operation: intrinsic.Scalar.Add | intrinsic.Scalar.Subtract | intrinsic.Scalar.Multiply | intrinsic.Scalar.Divide
+    | intrinsic.Scalar.Remainder | intrinsic.Scalar.WrappingAdd | intrinsic.Scalar.WrappingSubtract
+    | intrinsic.Scalar.WrappingMultiply | intrinsic.Scalar.AddOverflows
+    | intrinsic.Scalar.SubtractOverflows | intrinsic.Scalar.MultiplyOverflows | intrinsic.Scalar.Equal
+    | intrinsic.Scalar.Less | intrinsic.Scalar.IeeeEqual | intrinsic.Scalar.IeeeLess | intrinsic.Scalar.CopySign
+    | intrinsic.Scalar.BitAnd | intrinsic.Scalar.BitOr | intrinsic.Scalar.BitXor
+    | intrinsic.Scalar.ShiftLeft | intrinsic.Scalar.ShiftRight | intrinsic.Scalar.RotateLeft
+    | intrinsic.Scalar.RotateRight | intrinsic.Scalar.MultiplyHigh,
+  left: Number,
+  right: Number,
+  origin: ssa.Origin,
+) -> ssa.ValueId
+  uses Panic
+{
+  match operation {
+    Equal | Less => {
+      let comparison = if operation is Equal { numbers.OrderComparison.Equal } else { numbers.OrderComparison.Less }
+      return numbers.compare_in_order(mut output.writer, comparison, left.numeric, left.value, right.value)
+    }
+    IeeeEqual | IeeeLess => return numbers.compare_floats(
+      mut output.writer, operators.find_float_comparison(operation), expect_precision(left.numeric), left.value, right.value,
+    )
+    CopySign => return compute_floats(
+      mut output, operators.find_float_binary(operation), expect_precision(left.numeric), left, right,
+    )
+    Add | Subtract | Multiply | Divide | Remainder if left.numeric is Float(precision) =>
+      return compute_floats(mut output, operators.find_float_binary(operation), precision, left, right)
+    _ => {}
+  }
+  let type = expect_integer(left.numeric)
+  let first = left.value
+  let second = right.value
+  let operator = match operation {
+    Add => return compute_checked(mut output, meaning.IntegerBinary.Add, type, first, second, origin)
+    Subtract => return compute_checked(mut output, meaning.IntegerBinary.Subtract, type, first, second, origin)
+    Multiply => return compute_checked(mut output, meaning.IntegerBinary.Multiply, type, first, second, origin)
+    Divide | Remainder => {
+      let produced = if operation is Divide { numbers.DivisionResult.Quotient } else { numbers.DivisionResult.Remainder }
+      return expansion.divide_checked(
+        mut output.writer, mut output.failures, produced, type, dividend: first, divisor: second, origin,
+      )
+    }
+    ShiftLeft | ShiftRight => {
+      let direction = if operation is ShiftLeft { numbers.ShiftDirection.Left } else { numbers.ShiftDirection.Right }
+      return expansion.shift_checked(
+        mut output.writer, mut output.failures, direction, type,
+        value: first, amount: second, amount_width: expect_integer(right.numeric).width, origin,
+      )
+    }
+    RotateLeft | RotateRight => {
+      let direction = if operation is RotateLeft { numbers.ShiftDirection.Left } else { numbers.ShiftDirection.Right }
+      return numbers.rotate(
+        mut output.writer, direction, type.width, value: first, amount: second, expect_integer(right.numeric),
+      )
+    }
+    AddOverflows =>
+      return numbers.detect_overflow(mut output.writer, meaning.IntegerBinary.Add, type, first, second)
+    SubtractOverflows =>
+      return numbers.detect_overflow(mut output.writer, meaning.IntegerBinary.Subtract, type, first, second)
+    MultiplyOverflows =>
+      return numbers.detect_overflow(mut output.writer, meaning.IntegerBinary.Multiply, type, first, second)
+    WrappingAdd | WrappingSubtract | WrappingMultiply | BitAnd | BitOr | BitXor | MultiplyHigh =>
+      operators.find_integer_binary(operation, type.signedness)
+    Equal | Less | IeeeEqual | IeeeLess | CopySign => unreachable
+  }
+  numbers.combine_integers(mut output.writer, operator, type.width, first, second)
+}
+
+fn compute_checked(
+  output: mut places.Output,
+  operator: numbers.WrappingOperator,
+  type: scalar.IntegerType,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  origin: ssa.Origin,
+) -> ssa.ValueId {
+  expansion.compute_checked(mut output.writer, mut output.failures, operator, type, left, right, origin)
+}
+
+internal fn evaluate(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  expression: intrinsic.ScalarExpression[mir.Operand, types.Type],
+  produced: types.Type,
+  origin: ssa.Origin,
+) -> ssa.ValueId
+  uses Panic, RunForever
+{
+  match expression {
+    Unary(operation: Discriminant, operand) => {
+      let Use(place, ..) | Borrow(place, ..) = operand else { Panic.crash("a discriminant is read from a constant") }
+      let sum = places.locate(mut layouts, mut output, locals, place)
+      let contents = mut layouts.find(sum.type)
+      values.read_variant(layouts.layouts(), mut output.writer, sum.location, contents)
+    }
+    Unary(operation, operand) => {
+      let input = read_number(mut layouts, mut output, locals, operand)
+      match operation {
+        Convert => {
+          let target = find_numeric(layouts.definitions(), produced)
+          expansion.convert_checked(
+            mut output.writer, mut output.failures, input.value, source: input.numeric, target, origin,
+          )
+        }
+        FromBits => {
+          let precision = expect_precision(find_numeric(layouts.definitions(), produced))
+          mut output.writer.compute(
+            ssa.Operation.Convert(conversion: meaning.Conversion.BitsToFloat(precision), value: input.value),
+          )
+        }
+        Discriminant => unreachable
+        computed => compute_unary(mut output, computed, input, origin)
+      }
+    }
+    Binary(operation, left, right) => {
+      let first = read_number(mut layouts, mut output, locals, left)
+      let second = read_number(mut layouts, mut output, locals, right)
+      compute_binary(mut output, operation, first, second, origin)
+    }
+    Fits(operand, target) => {
+      let input = read_number(mut layouts, mut output, locals, operand)
+      let integer = expect_integer(find_numeric(layouts.definitions(), target))
+      expansion.test_fits(mut output.writer, input.value, source: input.numeric, integer)
+    }
+    FusedMultiplyAdd(value, multiplier, addend) => {
+      let first = read_number(mut layouts, mut output, locals, value)
+      let second = read_number(mut layouts, mut output, locals, multiplier)
+      let third = read_number(mut layouts, mut output, locals, addend)
+      mut output.writer.compute(ssa.Operation.FusedMultiplyAdd(
+        precision: expect_precision(first.numeric), first: first.value, second: second.value, addend: third.value,
+      ))
+    }
+  }
+}
+
+internal fn compare(
+  output: mut places.Output, comparison: language.Comparison, left: Number, right: Number,
+) -> ssa.ValueId {
+  let equal = numbers.OrderComparison.Equal
+  let less = numbers.OrderComparison.Less
+  let (order, is_swapped, is_negated) = match comparison {
+    Equal => (equal, false, false)
+    NotEqual => (equal, false, true)
+    Less => (less, false, false)
+    Greater => (less, true, false)
+    LessEqual => (less, true, true)
+    GreaterEqual => (less, false, true)
+  }
+  let (first, second) = if is_swapped { (right.value, left.value) } else { (left.value, right.value) }
+  let holds = numbers.compare_in_order(mut output.writer, order, left.numeric, first, second)
+  if is_negated { numbers.negate_truth(mut output.writer, holds) } else { holds }
+}

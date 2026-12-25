@@ -50,9 +50,11 @@ Appendix: [The strat Command](#appendix-the-strat-command).
 
 ### Setup and commands
 
-The `strat` binary checks, tests, builds, and runs Strat code on Linux and macOS
-(x86-64 and ARM64). It requires a C compiler (`clang` or `cc`, override with
-`STRAT_CC`) and Z3 5.3.3 (`z3`, override with `STRAT_Z3`) on `PATH`.
+The `strat` binary checks, tests, builds, and runs Strat code on Linux (x86-64
+and ARM64) and macOS (ARM64). It requires a C compiler for foreign code (`clang`
+or `cc`, override with `STRAT_CC`) and Z3 5.3.3 (`z3`, override with `STRAT_Z3`)
+on `PATH`. A program for Linux needs glibc 2.34 or later; systems with musl, such
+as Alpine, are not supported.
 `install.sh` installs the latest release into `~/.strat`:
 
 ```text
@@ -256,6 +258,9 @@ test "overflow handling" {
 - A call supplies every argument in parameter order. Arguments evaluate from
   left to right. A label on an argument is optional and must name the
   parameter at its position, as in `resize(image, width: 800, 600)`.
+- An assignment evaluates the indices of its target, then its value, and then
+  selects the element that it writes. `place += value` reads `place` before it
+  evaluates `value`.
 - Clauses (`uses`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
 - Definition order in a file does not matter. Functions cannot be overloaded.
@@ -670,7 +675,7 @@ test "sum types and Option" {
 | `name` | Anything, binds `name` (bare names *always* bind variables, never constants) |
 | `200`, `true`, `"text"` | That literal |
 | `400..=499` | Inclusive integer or character range |
-| `301 \| 302` | Either pattern (both branches must bind the same names) |
+| `301 \| 302` | Either pattern (both branches must bind the same names, with the same types, and with the same modes unless the type is `Plain`) |
 | `Some(v)`, `Move(x, y)` | Variant, binding fields by name (`Move(x: col, ..)` renames / skips) |
 | `(x, y)` / `low, high` | Record fields by name, or tuple type fields by position (`(low: a, ..)` by name) |
 | `http.ok`, `Config.quiet` | Constant, qualified by its module or type |
@@ -1028,7 +1033,8 @@ checking because `power` could be `0`.
 - **`echo expression`** prints a value of any type with its source location
   (attached to test output or stderr) and returns the value unchanged. Wrap
   `echo` in parentheses when used as an operand (`cents + (echo cents / 10)`).
-  `strat build` rejects reachable `echo` expressions.
+  `strat build` rejects reachable `echo` expressions, including one that the
+  evaluation of a reachable constant runs.
 
 ## 5. Error Handling and Capabilities
 
@@ -1088,6 +1094,9 @@ and exit with status 101 plus a stack trace.
   shifts, out-of-bounds indexing or slicing, and missing map keys panic at
   runtime instead of requiring a proof. Loop iteration and specification
   expressions remain proven.
+- A function without `uses Panic` is proved free of these failures, so every
+  build omits its checks. `--skip-proofs` assumes that each proof holds: if one
+  does not, the program's behavior is undefined.
 
 ```strat
 fn largest(items: List[Int64]) -> Int64
@@ -1121,6 +1130,12 @@ evaluates the implementation once and borrows it once. Separate groups with
 commas. Only the selected implementations determine the required access and
 the capabilities the enclosing scope must supply through their `uses` clauses.
 Implementing `Tasks` on the same type does not grant a method access to `Tasks`.
+
+An operation can declare `uses` as well. The caller of the operation supplies
+that capability. The scope of the `provide` supplies a capability that the
+`impl` declares, also where the operation declares it too. An implementation
+with a `mut self` method cannot provide an operation that uses a capability of
+its caller, because that capability could reach the implementation again.
 
 A `provide` block holds each implementation for the entire block. A named
 implementation is borrowed for reading, `mut` borrows it exclusively, and
@@ -1346,7 +1361,9 @@ fixtures = []
   reference test dependencies or declarations in `.tests.strat` files.
 - **Projects and external paths:** a parent `strat.toml` with `[project]`
   builds all child packages together and can configure `[test] time_limit = 10`
-  and `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`). Use
+  and `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`). On an
+  older CPU the loader refuses the program with
+  `CPU ISA level is lower than required`; build it with a lower level. Use
   `[paths]` in the project manifest to include packages outside the project
   directory (such as `lexer = "../toolchain/lexer"`).
 - **Dependency cycles:** packages may depend on each other (each still lists
@@ -1878,12 +1895,16 @@ immediately (`Err(SystemError.Cancelled)`, `None`, or `Unit`);
   (panicking on deadlock and looping without a measure, so tests providing it
   declare `uses Panic, RunForever`).
 - **`standard.tasks` primitives:** `Channel` (message passing; `send`/`receive`
-  use `RunForever`), `Cell` (synchronized value; terminates), `Counter`
+  use `RunForever`), `Cell` (synchronized value; terminates), `Shared` (value
+  that every copy views and none changes; copying it takes constant time), `Counter`
   (atomic-like counter; terminates), `Limiter` (concurrency cap), and `Pool`
   (resource reuse).
-- **Shared `mut` capabilities:** a capability provided `mut` to `Tasks` code
-  serializes calls with a lock and forbids effectful callbacks, preventing
-  deadlock. Read-only capabilities need no lock.
+- **Shared mutable capabilities:** where `Tasks` is in scope, or may be through
+  a capability parameter, a provider with a `mut self` method serializes its
+  calls with a lock. Its operations must take no effectful callback, alone or
+  inside another value, which prevents deadlock. If only the body of `provide`
+  provides `Tasks`, the provider is rejected. A read-only provider needs no
+  lock.
 
 ```strat
 use standard.files
@@ -1951,6 +1972,8 @@ Executable code resolves these names as ordinary values.
 | `old(expr)` | Entry value of `expr` in `ensures` and `cost` |
 | `identical(a, b)` | Value identity for any type |
 | `xs.model()` | Mathematical `Sequence`, `FiniteSet`, or `FiniteMap` view of a collection |
+
+A quantifier in code evaluates its collection once, before the first element.
 
 Collection equality agrees with equality of the models. A `Sequence` compares
 elements in order. A `FiniteSet` compares elements regardless of order. A
@@ -2202,6 +2225,14 @@ test "cost bounds" {
   from compiled code.
 - **`assert cond by bit_vector`**: proves bitwise integer and boolean assertions
   with Z3's bit-vector theory, using the assumptions from the surrounding path.
+  An assertion over bounded integers stays in bit vectors if it uses only
+  bitwise operators, shifts, comparisons, sums, differences, and products,
+  quotients and remainders by a power of two, such as `power(2, exponent)`. It
+  then uses only the assumptions of the same form. Integers do not wrap in it.
+  Bound a value in an enclosing `requires` or `if`: a bound in the premise of
+  the assertion does not count.
+  Each call counts as a value of its own there: `x == y` does not give
+  `f(x) == f(y)`. Assert that equation before.
 - **`assert cond by evaluation`**: evaluates a pure compile-time constant
   expression during `strat check` and makes the verified fact available to the
   prover (useful for compile-time lookup tables; prefer `ensures` for ordinary
@@ -2310,6 +2341,9 @@ The scheduler lets other tasks run while a foreign function blocks. Write
 `foreign nonblocking fn` for a short function that never waits, which saves
 the cost of telling the scheduler.
 
+C code that forks a running program may only call `exec` or `_exit` in the
+child. Running Strat code there is not supported.
+
 A foreign function without `from` is defined in the module's *companion*, the
 C file beside it. The companion of `sound/device.strat` is `sound/device.c`.
 It includes the declarations that Strat generates from the signatures, so the
@@ -2336,6 +2370,21 @@ Use a companion for macros, structs, variadic functions, declarations that
 only one operating system has, and `errno`, which C must read before it
 returns.
 
+The compiler refuses these features of C in foreign code:
+
+| Feature | Reason |
+|---|---|
+| A constructor or destructor function | C would run it before or after `main`, where no capability shows its effects |
+| A thread-local variable | A task can move to another thread between two calls, and would find another value |
+| A common symbol, from the attribute `common` | Several C files would share one variable by its name |
+| An `ifunc` on Linux | The system would select its code when the program starts, before `main` |
+| Code that needs an executable stack, such as the address of gcc's nested function | The stacks of a program are not executable |
+
+Two C files of a program cannot define the same function or variable. Declare
+it `static` where only its own file uses it. A definition with the attribute
+`weak` gives way to an ordinary one, and of several weak ones the first is
+linked.
+
 | Strat | In a companion | From a header |
 |---|---|---|
 | A number or `Bool` | The C type of the same width, `bool` | The same |
@@ -2346,6 +2395,9 @@ returns.
 | A function of numbers | A struct such as `strat_callback_int32_int32`, called as `f.call(f.context, x)` | |
 | Foreign type | Its C type | The same |
 | Result `Option` of a foreign type | Its C type, where `NULL` or a negative integer is `None` | The same |
+
+C converts each number that it gives to a `Bool`: every number but zero is
+`true`.
 
 Callers prove `requires`. The compiler trusts `ensures`, `modifies`, `cost`,
 and `uses`, so a wrong clause can make a false proof. C must not keep a
@@ -2465,7 +2517,18 @@ it, and a false `ensures` in it can make a false proof anywhere in the project.
 
 A manifest names no directory, because a library's location differs between
 machines. For a library outside the C compiler's search path, name its
-directories in `STRAT_CFLAGS`, which applies to compiling and linking:
+directories in `STRAT_CFLAGS`. A directory may hold a shared library or an
+archive of the name, and `strat` prefers the shared one. A program loads a shared
+library, so it holds the path of the directory where `strat` finds it. On macOS the
+library names itself: its install name must be an absolute path or start with
+`@rpath/`, else the program does not start. Foreign code cannot declare a
+thread-local variable.
+
+On macOS each label of inline assembly starts a variable of its own, which the
+linker may place anywhere. A label that marks the end of embedded bytes needs
+the directive `.alt_entry` where the section continues after it. Without the
+directive, a loop to that label does not stop at the end of the bytes, and
+`strat` cannot detect the mistake. The number of the bytes needs no label.
 
 ```sh
 export STRAT_CFLAGS="-I/opt/homebrew/include -L/opt/homebrew/lib"
@@ -2473,9 +2536,13 @@ export STRAT_CFLAGS="-I/opt/homebrew/include -L/opt/homebrew/lib"
 
 The flags apply to all C that `strat` compiles, so a change of them compiles
 everything again.
+The flags that `strat` requires come after them, so `-std=gnu11` in
+`STRAT_CFLAGS` has no effect, and a macro such as `_GNU_SOURCE` belongs in the C
+file.
 
 Every command compiles the foreign code of the packages that it checks. A
-change to a header or a companion runs the tests that reach its module again.
+change to a header, a companion, or a file that inline assembly embeds runs the
+tests that reach its module again.
 
 ## Appendix: The strat Command
 
@@ -2485,7 +2552,7 @@ change to a header or a companion runs the tests that reach its module again.
 | `strat check [FILE]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
 | `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`, `--verbose`) |
 | `strat run [--release] [FILE] [ARG...]` | Build and run (use `--` before args starting with `-` or ending in `.strat`) |
-| `strat build [-o PATH] [--dev] [FILE]` | Release build; rejects reachable `todo` or `echo` |
+| `strat build [-o PATH] [--dev] [--target TARGET] [FILE]` | Release build; rejects reachable `todo` or `echo` |
 | `strat install [DIRECTORY \| FILE]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
 
 - **Single-file mode:** passing a `.strat` file runs the command on that file
@@ -2495,9 +2562,13 @@ change to a header or a companion runs the tests that reach its module again.
 - **Common flags and exit codes:** every command accepts `-C DIRECTORY`, and
   every command except `new` accepts `--json` and `--skip-proofs`. Exit codes
   are `0` (ok), `1` (code error), and `2` (invocation/tool error).
+- **Building for another system:** `--target` names `linux-x86_64`,
+  `linux-arm64`, or `macos-arm64`. The C compiler must be `clang`, and
+  `STRAT_CFLAGS` must name the target's headers and libraries, with `-isysroot`
+  for macOS or `--sysroot` for Linux.
 - **Environment variables:** `STRAT_CC`, `STRAT_CFLAGS`, and `STRAT_Z3`
-  override the C compiler, C compiler/linker flags, and Z3 path. Release builds
-  include debug line tables and frame pointers; set the x86-64 CPU level under
+  override the C compiler, the flags of foreign code, and the Z3 path. Builds
+  keep frame pointers and the names of functions; set the x86-64 CPU level under
   `[build]` ([Chapter 6](#packages-capability-grants-and-projects)).
 - **Inspecting signatures and the standard library:** `strat-show PATH...`
   prints signatures for any module, type, or definition (for example,

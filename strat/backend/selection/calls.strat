@@ -1,0 +1,488 @@
+use backend.registers
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.ssa.frame_size
+use backend.symbol
+use standard.ordering
+use support.rounding
+
+public type ValueRegisters(
+  general: List[registers.PhysicalRegister], floating_point: List[registers.PhysicalRegister],
+)
+
+public type Packing = WordSlots | NaturalSlots
+
+public type VariadicRule =
+  | LikeFixed
+  | OnStack
+  | CountsVectors(register: registers.PhysicalRegister)
+
+public type Convention(
+  arguments: ValueRegisters,
+  results: ValueRegisters,
+  indirect_result: Option[registers.PhysicalRegister],
+  preserved: UInt64,
+  clobbered: UInt64,
+  packing: Packing,
+  variadic: VariadicRule,
+  extends_received_integers: Bool,
+)
+
+public type Location =
+  | InRegister(register: registers.PhysicalRegister)
+  | OnStack(offset: UInt64)
+  invariant self is OnStack(offset) ==> offset <= ssa.greatest_stack_bytes
+
+public type Place(type: scalar.Scalar, location: Location)
+
+public type Assignment(places: List[Place], stack_bytes: UInt64)
+  invariant stack_bytes <= ssa.greatest_stack_bytes
+
+public type Layout(arguments: Assignment, results: Assignment)
+
+public fn class_of(type: scalar.Scalar) -> registers.RegisterClass
+  ensures result == (match type {
+    Integer(_) | Pointer => registers.RegisterClass.General
+    Float32 | Float64 | Vector(..) => registers.RegisterClass.FloatingPoint
+  })
+  cost time O(1)
+  cost allocations == 0
+{
+  match type {
+    Integer(_) | Pointer => registers.RegisterClass.General
+    Float32 | Float64 | Vector(..) => registers.RegisterClass.FloatingPoint
+  }
+}
+
+fn assign(
+  types: List[scalar.Scalar],
+  available: ValueRegisters,
+  packing: Packing,
+  indirect_result: Option[registers.PhysicalRegister],
+  first_on_stack: Option[UInt64],
+) -> Result[Assignment, frame_size.FrameTooLarge]
+  ensures result is Ok(assignment) ==> assignment.places.length() == types.length()
+{
+  var places: List[Place] = List.with_capacity(types.length())
+  var general_count: UInt64 = 0
+  var float_count: UInt64 = 0
+  var stack_bytes: UInt64 = 0
+  for index, type in types.enumerate()
+    invariant places.length() == visited.length() && stack_bytes <= ssa.greatest_stack_bytes
+    invariant general_count <= visited.length() && float_count <= visited.length()
+  {
+    let is_forced_to_stack = first_on_stack is Some(first) && index >= first
+    let register: Option[registers.PhysicalRegister] = if index == 0 && indirect_result is Some(_) {
+      indirect_result
+    } else if is_forced_to_stack {
+      None
+    } else {
+      match class_of(type) {
+        General => {
+          general_count += 1
+          copy available.general.get(general_count - 1)
+        }
+        FloatingPoint => {
+          float_count += 1
+          copy available.floating_point.get(float_count - 1)
+        }
+      }
+    }
+    if register is Some(assigned) {
+      mut places.push(Place(type, location: Location.InRegister(assigned)))
+      continue
+    }
+    let natural_bytes = type.bytes()
+    let slot_bytes = if packing is WordSlots || is_forced_to_stack {
+      ordering.max(scalar.Width.Bits64.bytes(), natural_bytes)
+    } else {
+      natural_bytes
+    }
+    let offset = stack_bytes + rounding.find_padding(stack_bytes, alignment: slot_bytes)
+    let end = offset + slot_bytes
+    frame_size.require_fitting_frame(end)?
+    stack_bytes = end
+    mut places.push(Place(type, location: Location.OnStack(offset)))
+  }
+  Ok(Assignment(own places, stack_bytes))
+}
+
+public fn Convention.lay_out(self, described: signature.Signature) -> Result[Layout, frame_size.FrameTooLarge]
+  ensures result is Ok(layout) ==> passes_values_of(layout, described)
+{
+  let first_on_stack = match described.convention(), self.variadic {
+    Variadic(fixed_count), OnStack => Some(fixed_count)
+    _, _ => None
+  }
+  let indirect_result = if described.has_indirect_result() { self.indirect_result } else { None }
+  let arguments = assign(described.parameters(), self.arguments, self.packing, indirect_result, first_on_stack)?
+  let results = assign(
+    described.results(), self.results, Packing.WordSlots, indirect_result: None, first_on_stack: None,
+  )?
+  Ok(Layout(own arguments, own results))
+}
+
+public transparent proof fn passes_values_of(layout: Layout, described: signature.Signature) -> Bool {
+  layout.arguments.places.length() == described.parameters().length()
+    && layout.results.places.length() == signature.result_count(described.outcome())
+}
+
+public opaque type CallLayouts(of_functions: List[Layout], of_signatures: List[Layout])
+
+public transparent proof fn CallLayouts.describe(self, header: ssa.Header) -> Bool {
+  self.of_functions.length() == header.functions.length()
+    && self.of_signatures.length() == header.signatures.length()
+    && (forall i in 0..self.of_functions.length() =>
+      passes_values_of(self.of_functions[i], header.functions.model()[i].signature()))
+    && (forall i in 0..self.of_signatures.length() =>
+      passes_values_of(self.of_signatures[i], header.signatures.model()[i]))
+}
+
+public fn CallLayouts.of(self, callee: ssa.Callee, proof header: ssa.Header) -> view Layout
+  views self
+  requires self.describe(header) && header.knows(callee)
+  ensures passes_values_of(result, header.signature(callee))
+  cost allocations == 0
+{
+  match callee {
+    Declared(function) => self.of_functions[function.index]
+    Address(signature, ..) => self.of_signatures[signature.index]
+  }
+}
+
+public fn lay_out_calls(
+  header: ssa.Header, convention_of: fn(signature.Signature) -> Convention,
+) -> Result[CallLayouts, frame_size.FrameTooLarge]
+  ensures result is Ok(layouts) ==> layouts.describe(header)
+{
+  var of_functions: List[Layout] = List.with_capacity(header.functions.length())
+  for index in 0..header.functions.length()
+    invariant of_functions.length() == index
+    invariant forall i in 0..index => passes_values_of(of_functions[i], header.functions.model()[i].signature())
+  {
+    let described = header.functions.at(index).signature()
+    mut of_functions.push(convention_of(described).lay_out(described)?)
+  }
+  var of_signatures: List[Layout] = List.with_capacity(header.signatures.length())
+  for index in 0..header.signatures.length()
+    invariant of_signatures.length() == index
+    invariant forall i in 0..index => passes_values_of(of_signatures[i], header.signatures.model()[i])
+  {
+    let described = header.signatures.at(index)
+    mut of_signatures.push(convention_of(described).lay_out(described)?)
+  }
+  Ok(CallLayouts(own of_functions, own of_signatures))
+}
+
+public fn ValueRegisters.of(self, class: registers.RegisterClass) -> view List[registers.PhysicalRegister]
+  ensures result == (match class {
+    General => self.general
+    FloatingPoint => self.floating_point
+  })
+  cost allocations == 0
+{
+  match class {
+    General => self.general
+    FloatingPoint => self.floating_point
+  }
+}
+
+fn assign_first(type: scalar.Scalar, count: UInt64, available: ValueRegisters) -> Assignment
+  requires count <= available.of(class_of(type)).length()
+  ensures result.places.length() == count
+{
+  let candidates = available.of(class_of(type))
+  var places: List[Place] = List.with_capacity(count)
+  for index in 0..count
+    invariant places.length() == index
+  {
+    mut places.push(Place(type, location: Location.InRegister(candidates[index])))
+  }
+  Assignment(own places, stack_bytes: 0)
+}
+
+public fn Convention.lay_out_in_registers(
+  self, type: scalar.Scalar, argument_count: UInt64, result_count: UInt64,
+) -> Layout
+  requires argument_count <= self.arguments.of(class_of(type)).length()
+  requires result_count <= self.results.of(class_of(type)).length()
+  ensures result.arguments.places.length() == argument_count && result.results.places.length() == result_count
+{
+  Layout(
+    arguments: assign_first(type, count: argument_count, self.arguments),
+    results: assign_first(type, count: result_count, self.results),
+  )
+}
+
+public fn Layout.stack_bytes(self) -> UInt64
+  ensures result <= ssa.greatest_stack_bytes
+{
+  ordering.max(self.arguments.stack_bytes, self.results.stack_bytes)
+}
+
+fn Layout.fits_in_area_of(self, caller: Layout) -> Bool {
+  self.arguments.stack_bytes <= caller.stack_bytes()
+}
+
+public fn Convention.can_jump_to(
+  self, layout: Layout, callee: Convention, callee_layout: Layout,
+) -> Bool {
+  callee_layout.fits_in_area_of(layout) && (self.preserved & callee.clobbered) == 0
+}
+
+public fn Assignment.registers(self) -> UInt64 {
+  var mask: UInt64 = 0
+  for place in self.places {
+    if place.location is InRegister(register) { mask = mask | registers.mask_of(register) }
+  }
+  mask
+}
+
+fn find_saved(preserved: UInt64, returned: UInt64) -> UInt64
+  ensures result == (preserved & ~returned)
+  cost allocations == 0
+{
+  preserved & ~returned
+}
+
+fn find_lost(clobbered: UInt64, returned: UInt64, outputs: UInt64) -> UInt64
+  ensures result == ((clobbered | returned) & ~outputs)
+  cost allocations == 0
+{
+  (clobbered | returned) & ~outputs
+}
+
+theorem disjoint_from_difference_and_subtrahend(probe: UInt64, minuend: UInt64, subtrahend: UInt64)
+  requires (probe & (minuend & ~subtrahend)) == 0 && (probe & subtrahend) == 0
+  ensures (probe & minuend) == 0
+{
+  assert (probe & minuend) == 0 by bit_vector
+}
+
+theorem disjoint_from_union(probe: UInt64, first: UInt64, second: UInt64)
+  requires (probe & (first | second)) == 0
+  ensures (probe & first) == 0 && (probe & second) == 0
+{
+  assert (probe & first) == 0 by bit_vector
+  assert (probe & second) == 0 by bit_vector
+}
+
+theorem disjoint_from_subset(probe: UInt64, subset: UInt64, superset: UInt64)
+  requires (probe & superset) == 0 && (subset & ~superset) == 0
+  ensures (probe & subset) == 0
+{
+  assert (probe & subset) == 0 by bit_vector
+}
+
+theorem each_allocatable_register_is_output_saved_or_lost(
+  convention: Convention, allocatable: UInt64, returned: UInt64, outputs: UInt64, probe: UInt64,
+)
+  requires ((allocatable & ~convention.preserved) & ~convention.clobbered) == 0
+  requires (probe & outputs) == 0
+  requires (probe & find_saved(convention.preserved, returned)) == 0
+  requires (probe & find_lost(convention.clobbered, returned, outputs)) == 0
+  ensures (probe & allocatable) == 0
+{
+  let preserved = convention.preserved
+  let clobbered = convention.clobbered
+  disjoint_from_difference_and_subtrahend(probe, minuend: clobbered | returned, subtrahend: outputs)
+  disjoint_from_union(probe, first: clobbered, second: returned)
+  disjoint_from_difference_and_subtrahend(probe, minuend: preserved, subtrahend: returned)
+  disjoint_from_subset(probe, subset: allocatable & ~preserved, superset: clobbered)
+  disjoint_from_difference_and_subtrahend(probe, minuend: allocatable, subtrahend: preserved)
+}
+
+theorem no_register_is_saved_and_lost(convention: Convention, returned: UInt64, outputs: UInt64)
+  requires (convention.preserved & convention.clobbered) == 0
+  ensures (find_saved(convention.preserved, returned) & find_lost(convention.clobbered, returned, outputs)) == 0
+{
+  let preserved = convention.preserved
+  let clobbered = convention.clobbered
+  let saved = find_saved(preserved, returned)
+  let lost = find_lost(clobbered, returned, outputs)
+  assert (preserved & clobbered) == 0
+  assert ((preserved & ~returned) & ((clobbered | returned) & ~outputs)) == 0 by bit_vector
+  assert saved == (preserved & ~returned)
+  assert lost == ((clobbered | returned) & ~outputs)
+}
+
+public fn Convention.saved_registers(self, layout: Layout) -> UInt64 {
+  find_saved(self.preserved, returned: layout.results.registers())
+}
+
+public type PassedValue =
+  | IntegerZero
+  | Held(register: registers.VirtualRegister)
+
+public type Area = Incoming | Outgoing
+
+public type Move =
+  | Copy(class: registers.RegisterClass, source: registers.VirtualRegister, target: registers.VirtualRegister)
+  | LoadInteger(bits: UInt64, target: registers.VirtualRegister)
+  | ZeroExtend(width: scalar.Width, source: registers.VirtualRegister, target: registers.VirtualRegister)
+  | Store(type: scalar.Scalar, value: PassedValue, area: Area, offset: UInt64)
+  | Load(type: scalar.Scalar, area: Area, offset: UInt64, target: registers.VirtualRegister)
+  invariant match self {
+    Store(offset, ..) | Load(offset, ..) => offset <= ssa.greatest_stack_bytes
+    _ => true
+  }
+
+public type Transfer(moves: List[Move], operands: List[registers.FixedOperand])
+
+fn slot_type(type: scalar.Scalar, packing: Packing) -> scalar.Scalar {
+  match type, packing {
+    Integer(_), WordSlots => scalar.Scalar.Integer(scalar.Width.Bits64)
+    _, _ => type
+  }
+}
+
+fn pass(
+  values: List[PassedValue],
+  assignment: Assignment,
+  packing: Packing,
+  area: Area,
+  add_register: (fn(registers.RegisterClass) -> registers.VirtualRegister modifies captures),
+) -> Transfer
+  requires values.length() == assignment.places.length()
+{
+  var moves: List[Move] = []
+  var operands: List[registers.FixedOperand] = []
+  var passed: Set[registers.VirtualRegister] = []
+  for value, place in values.zip(assignment.places) {
+    match place.location {
+      OnStack(offset) => mut moves.push(Move.Store(type: slot_type(place.type, packing), value, area, offset))
+      InRegister(physical) => {
+        let register = match value {
+          Held(register) if mut passed.insert_new(register) => register
+          Held(register) => {
+            let class = class_of(place.type)
+            let duplicate = add_register(class)
+            mut moves.push(Move.Copy(class, source: register, target: duplicate))
+            duplicate
+          }
+          IntegerZero => {
+            let zero = add_register(registers.RegisterClass.General)
+            mut moves.push(Move.LoadInteger(bits: 0, target: zero))
+            zero
+          }
+        }
+        mut operands.push(registers.FixedOperand(operand: registers.Operand.Input(register), register: physical))
+      }
+    }
+  }
+  Transfer(own moves, own operands)
+}
+
+fn receive(
+  targets: List[Option[registers.VirtualRegister]],
+  assignment: Assignment,
+  area: Area,
+  extends_integers: Bool,
+  add_register: (fn(registers.RegisterClass) -> registers.VirtualRegister modifies captures),
+) -> Transfer
+  requires targets.length() == assignment.places.length()
+{
+  var moves: List[Move] = []
+  var operands: List[registers.FixedOperand] = []
+  for demanded, place in targets.zip(assignment.places) {
+    let Some(target) = demanded else { continue }
+    match place.location {
+      OnStack(offset) => mut moves.push(Move.Load(type: place.type, area, offset, target))
+      InRegister(physical) => {
+        let received = match place.type {
+          Integer(width) if extends_integers && width != scalar.Width.Bits64 => {
+            let unextended = add_register(registers.RegisterClass.General)
+            mut moves.push(Move.ZeroExtend(width, source: unextended, target))
+            unextended
+          }
+          _ => target
+        }
+        mut operands.push(registers.FixedOperand(operand: registers.Operand.Output(received), register: physical))
+      }
+    }
+  }
+  Transfer(own moves, own operands)
+}
+
+public type Callee =
+  | Known(callee: symbol.Referent)
+  | Pointer(address: registers.VirtualRegister)
+
+fn Convention.find_clobbered(self, callee: Callee, callee_clobbers: Map[symbol.Symbol, UInt64]) -> UInt64 {
+  if callee is Known(Defined(function)) && callee_clobbers.get(function) is Some(mask) {
+    self.clobbered & mask
+  } else {
+    self.clobbered
+  }
+}
+
+public type Call(before: List[Move], operands: List[registers.FixedOperand], clobbers: UInt64, after: List[Move])
+
+public fn Convention.call(
+  self,
+  callee: Callee,
+  layout: Layout,
+  arguments: List[PassedValue],
+  results: List[Option[registers.VirtualRegister]],
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+  add_register: (fn(registers.RegisterClass) -> registers.VirtualRegister modifies captures),
+) -> Call
+  requires arguments.length() == layout.arguments.places.length() && results.length() == layout.results.places.length()
+{
+  var (moves: before, operands) = pass(arguments, layout.arguments, self.packing, Area.Outgoing, add_register)
+  if self.variadic is CountsVectors(counter) {
+    let count = layout.arguments.places.filter(fn(place) {
+      place.location is InRegister(register) && self.arguments.floating_point.contains(register)
+    }).length()
+    let target = add_register(registers.RegisterClass.General)
+    mut before.push(Move.LoadInteger(bits: count, target))
+    mut operands.push(registers.FixedOperand(operand: registers.Operand.Input(target), register: counter))
+  }
+  let received = receive(results, layout.results, Area.Outgoing, self.extends_received_integers, add_register)
+  let outputs = registers.mask_of_registers(received.operands.map(fn(output) { output.register }))
+  let clobbered = self.find_clobbered(callee, callee_clobbers)
+  mut operands.append_items(received.operands)
+  let clobbers = find_lost(clobbered, returned: layout.results.registers(), outputs)
+  Call(own before, own operands, clobbers, after: own received.moves)
+}
+
+public fn Convention.receive_parameters(
+  self,
+  layout: Layout,
+  targets: List[Option[registers.VirtualRegister]],
+  add_register: (fn(registers.RegisterClass) -> registers.VirtualRegister modifies captures),
+) -> Transfer
+  requires targets.length() == layout.arguments.places.length()
+{
+  receive(targets, layout.arguments, Area.Incoming, self.extends_received_integers, add_register)
+}
+
+public fn Convention.pass_results(
+  self,
+  layout: Layout,
+  values: List[PassedValue],
+  add_register: (fn(registers.RegisterClass) -> registers.VirtualRegister modifies captures),
+) -> Transfer
+  requires values.length() == layout.results.places.length()
+{
+  pass(values, layout.results, Packing.WordSlots, Area.Incoming, add_register)
+}
+
+public type TailCall(before: List[Move], operands: List[registers.FixedOperand], clobbers: UInt64)
+
+public fn Convention.tail_call(
+  self,
+  callee: Callee,
+  layout: Layout,
+  arguments: List[PassedValue],
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+  add_register: (fn(registers.RegisterClass) -> registers.VirtualRegister modifies captures),
+) -> TailCall
+  requires arguments.length() == layout.arguments.places.length()
+{
+  let (moves: before, operands) = pass(arguments, layout.arguments, self.packing, Area.Incoming, add_register)
+  let clobbered = self.find_clobbered(callee, callee_clobbers)
+  let clobbers = find_lost(clobbered, returned: layout.results.registers(), outputs: 0)
+  TailCall(own before, own operands, clobbers)
+}

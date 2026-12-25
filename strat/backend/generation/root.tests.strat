@@ -1,0 +1,216 @@
+use backend.build
+use backend.emission
+use backend.emission.function_bodies
+use backend.emission.instructions
+use backend.emission.naming
+use backend.examples
+use backend.generation.callees as callees_module
+use backend.generation.compiling
+use backend.meaning
+use backend.object
+use backend.object.definitions
+use backend.optimization.statics
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.symbol
+use support.x86_64_level
+
+let returning: symbol.Symbol = symbol.Symbol.Item(high: 1, low: 1)
+
+let calling: symbol.Symbol = symbol.Symbol.Item(high: 1, low: 2)
+
+fn external_write() -> signature.Effect {
+  signature.Effect(
+    place: signature.Place(root: signature.Root.External, path: [], extent: signature.Extent.Exact),
+    access: signature.Access.Write,
+  )
+}
+
+fn define_empty(function: symbol.Symbol) -> signature.Function.Defined
+  uses Panic
+{
+  signature.Function.Defined(
+    symbol: function, signature: examples.with_effects(examples.describe([], results: []), [external_write()]),
+  )
+}
+
+fn finish(writer: own emission.Writer) -> function_bodies.Body
+  uses Panic
+{
+  match own writer.finish() {
+    Ok(body) => own body
+    Err(_) => Panic.crash("the body is unfinished")
+  }
+}
+
+fn write_calls(function: symbol.Symbol, call_count: UInt64) -> function_bodies.Function
+  uses Panic
+{
+  let entry = emission.enter(define_empty(function))
+  var writer = own entry.writer
+  for _ in 0..call_count { call_empty(mut writer, returning) }
+  mut writer.return_values([])
+  function_bodies.Function(name: "written", body: finish(own writer))
+}
+
+fn compile_both(
+  call_count: UInt64, stored: Map[symbol.Symbol, compiling.StoredCode],
+) -> Map[symbol.Symbol, compiling.StoredCode]
+  uses Panic, RunForever
+{
+  var fresh: Map[symbol.Symbol, compiling.StoredCode] = [:]
+  for function in [write_calls(returning, call_count: 0), write_calls(calling, call_count)] {
+    let name = function.symbol()
+    let compiled = compiling.compile_alone(build.Target.MacosArm64, copy function, stored.get(name))
+    if own compiled is Generated(code, ..) { mut fresh.insert(name, own code) }
+  }
+  own fresh
+}
+
+test "a function whose input is unchanged keeps its machine code" uses Panic, RunForever {
+  let first = compile_both(call_count: 1, stored: [:])
+  assert first.length() == 2
+  assert compile_both(call_count: 1, stored: first).is_empty()
+}
+
+test "only a function whose input changed is generated again" uses Panic, RunForever {
+  let first = compile_both(call_count: 1, stored: [:])
+  let second = compile_both(call_count: 2, stored: first)
+  assert second.length() == 1 && second.contains_key(calling)
+}
+
+fn call_empty(writer: mut emission.Writer, function: symbol.Symbol)
+  uses Panic
+{
+  let called = instructions.Callee.Declared(define_empty(function))
+  if !instructions.accepts(called, [], result_count: 0) { Panic.crash("the callee takes no arguments") }
+  let _ = mut writer.call(own called, [], results: [], origin: None)
+}
+
+test "stored machine code decodes to the fragment of its function" uses Panic, RunForever {
+  for compiled in [compiling.compile_alone(build.Target.MacosArm64, write_calls(calling, call_count: 1), stored: None)] {
+    let Generated(fragment, code) = compiled else { Panic.crash("a function without stored code is generated") }
+    let decoded = object.Fragment.decode(code.fragment).expect("the stored code is valid")
+    assert decoded.encode() == fragment.encode()
+  }
+}
+
+test "stored machine code that is truncated does not decode" uses Panic, RunForever {
+  for _, code in compile_both(call_count: 1, stored: [:]) {
+    var bytes = copy code.fragment
+    let _ = mut bytes.try_pop()
+    assert object.Fragment.decode(bytes) is None
+  }
+}
+
+fn write_forwarding(function: symbol.Symbol, callee: symbol.Symbol) -> function_bodies.Function
+  uses Panic
+{
+  let word = scalar.Scalar.Integer(scalar.Width.Bits64)
+  let describe = fn(target: symbol.Symbol) {
+    signature.Function.Defined(
+      symbol: target, signature: examples.with_effects(examples.describe([word, word], results: [word]), [external_write()]),
+    )
+  }
+  let entry = emission.enter(describe(function))
+  let arguments = entry.parameters.map(fn(parameter) { naming.Argument.Plain(parameter) })
+  var writer = own entry.writer
+  let called = instructions.Callee.Declared(describe(callee))
+  if !instructions.accepts(called, arguments, result_count: 1) { Panic.crash("the callee takes other arguments") }
+  let results = mut writer.call(own called, own arguments, results: [[]], origin: None)
+  let operator = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Add, width: scalar.Width.Bits64)
+  let sum = mut writer.compute(ssa.Operation.Binary(operator, left: results[0], right: entry.parameters[0]))
+  mut writer.return_values([sum])
+  function_bodies.Function(name: "forwarding", body: finish(own writer))
+}
+
+test "a release build generates functions that lose a parameter for every machine" uses Panic, RunForever, Tasks {
+  for target in [build.Target.MacosArm64, build.Target.LinuxArm64, build.Target.LinuxX8664(x86_64_level.Level.V3)] {
+    let functions = [
+      calling: write_forwarding(calling, callee: returning), returning: write_forwarding(returning, callee: returning),
+    ]
+    let fragments = compile_program(target, Program(own functions, linked: definitions.Definitions.empty(), roots: [calling]), worker_count: 1).expect("the frames fit")
+    let generated = fragments.map(fn(fragment) { fragment.symbol })
+    assert generated.contains(calling) && generated.contains(returning)
+  }
+}
+
+let aliasing: symbol.Symbol = symbol.Symbol.Item(high: 1, low: 3)
+
+fn define_alias() -> definitions.Definitions
+  uses Panic
+{
+  var linked = definitions.Definitions.empty()
+  let alias = object.Alias(target: symbol.Referent.Defined(returning), offset: 0)
+  mut linked.define_alias(aliasing, own alias).ok().expect("nothing else has the symbol")
+  own linked
+}
+
+fn define_beside_alias(callee: symbol.Symbol) -> Map[symbol.Symbol, function_bodies.Function]
+  uses Panic
+{
+  [calling: write_forwarding(calling, callee), returning: write_forwarding(returning, callee: returning)]
+}
+
+test "a function that is referred to only through an alias is live" uses Panic, RunForever {
+  let linked = define_alias()
+  var program = Program(functions: define_beside_alias(callee: aliasing), linked, roots: [calling])
+  let _ = retain_live(mut program)
+  assert program.functions.contains_key(returning)
+}
+
+test "an alias that nothing refers to retains no function" uses Panic, RunForever {
+  let linked = define_alias()
+  var program = Program(functions: define_beside_alias(callee: calling), linked, roots: [calling])
+  let _ = retain_live(mut program)
+  assert !program.functions.contains_key(returning)
+}
+
+test "a function that is called through an alias keeps the parameters that it does not read" uses Panic, RunForever, Tasks {
+  let linked = define_alias()
+  let functions = define_beside_alias(callee: aliasing)
+  let optimized = optimize_program(Program(own functions, linked, roots: [calling]), worker_count: 1)
+  assert optimized.functions.contains_key(returning) && !optimized.unread.contains_key(returning)
+}
+
+fn describe_words(function: symbol.Symbol) -> signature.Function.Defined
+  uses Panic
+{
+  let word = scalar.Scalar.Integer(scalar.Width.Bits64)
+  signature.Function.Defined(
+    symbol: function, signature: examples.with_effects(examples.describe([word, word], results: [word]), [external_write()]),
+  )
+}
+
+fn count_passed_products(unread: Map[symbol.Symbol, List[Bool]]) -> UInt64
+  uses Panic, RunForever
+{
+  let entry = emission.enter(describe_words(calling))
+  var writer = own entry.writer
+  let operator = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Multiply, width: scalar.Width.Bits64)
+  let product = mut writer.compute(
+    ssa.Operation.Binary(operator, left: entry.parameters[0], right: entry.parameters[1]),
+  )
+  let called = instructions.Callee.Declared(describe_words(returning))
+  let arguments = [naming.Argument.Plain(entry.parameters[0]), naming.Argument.Plain(product)]
+  if !instructions.accepts(called, arguments, result_count: 1) { Panic.crash("the callee takes other arguments") }
+  let results = mut writer.call(own called, own arguments, results: [[]], origin: None)
+  mut writer.return_values(results)
+  let function = function_bodies.Function(name: "calling", body: finish(own writer))
+  var callees = callees_module.Callees.none()
+  for function, is_unread in unread {
+    mut callees.finish(callees_module.Callee(
+      facts: callees_module.CalleeFacts(function, candidate: None, least_work: None), unread: copy is_unread,
+    ))
+  }
+  let known = statics.Statics.empty()
+  let (canonical, ..) = own compiling.optimize(own function, is_release: true, callees, known, is_recursive: false)
+  canonical.draft().values.filter(fn(value) { value is Computed(Binary(..)) }).length()
+}
+
+test "a caller computes no argument that its callee does not read" uses Panic, RunForever {
+  assert count_passed_products([:]) == 1
+  assert count_passed_products([returning: [false, true]]) == 0
+  assert count_passed_products([returning: [true, false]]) == 1
+}

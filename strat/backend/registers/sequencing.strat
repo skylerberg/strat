@@ -1,0 +1,274 @@
+use backend.registers
+use backend.registers.masks
+
+internal type Rematerialization(
+  register: registers.VirtualRegister,
+  target: registers.Location,
+  class: registers.RegisterClass,
+)
+
+internal type ParallelMove(source: registers.Location, target: registers.Location, class: registers.RegisterClass)
+
+type Purpose = SaveOfBorrowedRegister | RefugeFromCycle
+
+type ScratchSlot(purpose: Purpose, class: registers.RegisterClass, slot: UInt64)
+
+internal type SpillArea(slots: List[registers.RegisterClass], unsaved: UInt64, scratch: List[ScratchSlot])
+
+internal fn SpillArea.new(slots: own List[registers.RegisterClass], unsaved: UInt64) -> SpillArea {
+  SpillArea(own slots, unsaved, scratch: [])
+}
+
+fn SpillArea.choose_carrier(self, idle: UInt64) -> Option[registers.PhysicalRegister] {
+  let saved = idle & ~self.unsaved
+  if saved != 0 {
+    Some(masks.first_register(saved))
+  } else if idle != 0 {
+    Some(masks.first_register(idle))
+  } else {
+    None
+  }
+}
+
+fn SpillArea.find_scratch_slot(
+  mut self,
+  purpose: Purpose,
+  class: registers.RegisterClass,
+) -> registers.Location {
+  for reserved in self.scratch {
+    if reserved.purpose == purpose && reserved.class == class {
+      return registers.Location.InSpillSlot(reserved.slot)
+    }
+  }
+  let slot = self.slots.length()
+  mut self.slots.push(class)
+  mut self.scratch.push(ScratchSlot(purpose, class, slot))
+  registers.Location.InSpillSlot(slot)
+}
+
+fn choose_borrowed(usable: UInt64) -> registers.PhysicalRegister
+  uses Panic
+{
+  if usable == 0 {
+    Panic.crash("a class without registers has a value to move")
+  }
+  masks.first_register(usable)
+}
+
+internal type Sequencer(read_counts: List[UInt64], writers: List[UInt64])
+
+internal fn Sequencer.new(slot_count: UInt64) -> Sequencer
+  uses Panic
+{
+  let count = masks.physical_count + slot_count
+  Sequencer(read_counts: List.filled(0, count), writers: List.filled(0, count))
+}
+
+fn index_of(location: registers.Location) -> UInt64
+  uses Panic
+{
+  match location {
+    InRegister(register) => masks.number_of(register)
+    InSpillSlot(slot) => masks.physical_count + slot
+  }
+}
+
+fn append_move(
+  transfers: mut List[registers.Transfer],
+  area: mut SpillArea,
+  usable: UInt64,
+  idle: UInt64,
+  move: ParallelMove,
+)
+  uses Panic
+{
+  let (source, target, class) = move
+  if source is InRegister(_) || target is InRegister(_) {
+    mut transfers.push(registers.Transfer.Copy(registers.Move(source, target, class)))
+    return
+  }
+  if area.choose_carrier(usable & idle) is Some(register) {
+    let carrier = registers.Location.InRegister(register)
+    mut transfers.push(registers.Transfer.Copy(registers.Move(source, target: carrier, class)))
+    mut transfers.push(registers.Transfer.Copy(registers.Move(source: carrier, target, class)))
+    return
+  }
+  let carrier = registers.Location.InRegister(choose_borrowed(usable))
+  let slot = mut area.find_scratch_slot(Purpose.SaveOfBorrowedRegister, class)
+  mut transfers.push(registers.Transfer.Copy(registers.Move(source: carrier, target: slot, class)))
+  mut transfers.push(registers.Transfer.Copy(registers.Move(source, target: carrier, class)))
+  mut transfers.push(registers.Transfer.Copy(registers.Move(source: carrier, target, class)))
+  mut transfers.push(registers.Transfer.Copy(registers.Move(source: slot, target: carrier, class)))
+}
+
+internal fn append_rematerialization(
+  transfers: mut List[registers.Transfer],
+  area: mut SpillArea,
+  problem: registers.Problem,
+  idle: UInt64,
+  rematerialization: Rematerialization,
+)
+  uses Panic
+{
+  let (register, target, class) = rematerialization
+  if target is InRegister(physical) {
+    mut transfers.push(registers.Transfer.Rematerialize(register, target: physical))
+    return
+  }
+  let usable = problem.registers_of(class)
+  if area.choose_carrier(usable & idle) is Some(physical) {
+    let source = registers.Location.InRegister(physical)
+    mut transfers.push(registers.Transfer.Rematerialize(register, target: physical))
+    mut transfers.push(registers.Transfer.Copy(registers.Move(source, target, class)))
+    return
+  }
+  let physical = choose_borrowed(usable)
+  let carrier = registers.Location.InRegister(physical)
+  let slot = mut area.find_scratch_slot(Purpose.SaveOfBorrowedRegister, class)
+  mut transfers.push(registers.Transfer.Copy(registers.Move(source: carrier, target: slot, class)))
+  mut transfers.push(registers.Transfer.Rematerialize(register, target: physical))
+  mut transfers.push(registers.Transfer.Copy(registers.Move(source: carrier, target, class)))
+  mut transfers.push(registers.Transfer.Copy(registers.Move(source: slot, target: carrier, class)))
+}
+
+fn Sequencer.start(mut self, moves: List[ParallelMove]) -> List[ParallelMove]
+  uses Panic
+{
+  var pending: List[ParallelMove] = List.with_capacity(moves.length())
+  for move in moves {
+    if move.source == move.target {
+      continue
+    }
+    let writer = self.writers[index_of(move.target)]
+    if writer != 0 {
+      if pending[writer - 1] != move {
+        Panic.crash("two moves write one location at once")
+      }
+      continue
+    }
+    mut pending.push(move)
+    self.writers[index_of(move.target)] = pending.length()
+    self.read_counts[index_of(move.source)] += 1
+  }
+  pending
+}
+
+fn Sequencer.finish(mut self, pending: List[ParallelMove])
+  uses Panic
+{
+  for move in pending {
+    self.writers[index_of(move.target)] = 0
+    self.read_counts[index_of(move.source)] = 0
+  }
+}
+
+fn mask_moves(moves: List[ParallelMove]) -> UInt64 {
+  var mask: UInt64 = 0
+  for move in moves {
+    mask = mask | registers.mask_of_location(move.source) | registers.mask_of_location(move.target)
+  }
+  mask
+}
+
+type Refuge(original: registers.Location, location: registers.Location)
+
+fn Sequencer.break_cycle(
+  mut self,
+  transfers: mut List[registers.Transfer],
+  area: mut SpillArea,
+  problem: registers.Problem,
+  blocked: ParallelMove,
+  idle: UInt64,
+) -> Refuge
+  uses Panic
+{
+  let (target: original, class, ..) = blocked
+  let usable = problem.registers_of(class)
+  let location = match area.choose_carrier(usable & idle) {
+    Some(register) => registers.Location.InRegister(register)
+    None => mut area.find_scratch_slot(Purpose.RefugeFromCycle, class)
+  }
+  append_move(
+    mut transfers,
+    mut area,
+    usable,
+    idle: idle & ~registers.mask_of_location(location),
+    ParallelMove(source: original, target: location, class),
+  )
+  self.read_counts[index_of(original)] = 0
+  Refuge(original, location)
+}
+
+fn Sequencer.release(mut self, source: registers.Location) -> Option[UInt64]
+  uses Panic
+{
+  let index = index_of(source)
+  self.read_counts[index] -= 1
+  let writer = self.writers[index]
+  if self.read_counts[index] == 0 && writer > 0 { Some(writer - 1) } else { None }
+}
+
+internal fn Sequencer.append_moves(
+  mut self,
+  transfers: mut List[registers.Transfer],
+  area: mut SpillArea,
+  problem: registers.Problem,
+  moves: List[ParallelMove],
+  idle: UInt64,
+)
+  uses Panic
+{
+  let pending = mut self.start(moves)
+  let unused = idle & ~mask_moves(pending)
+  var is_done: List[Bool] = List.filled(false, count: pending.length())
+  var ready: List[UInt64] = []
+  for index, move in pending.enumerate() {
+    if self.read_counts[index_of(move.target)] == 0 {
+      mut ready.push(index)
+    }
+  }
+  var refuge: Option[Refuge] = None
+  var first_remaining: UInt64 = 0
+  var remaining = pending.length()
+  while remaining > 0
+    invariant first_remaining <= pending.length()
+    decreases remaining
+  {
+    let index = match mut ready.try_pop() {
+      Some(index) => index
+      None => {
+        while first_remaining < pending.length() && is_done[first_remaining]
+          decreases pending.length() - first_remaining
+        {
+          first_remaining += 1
+        }
+        refuge = Some(
+          mut self.break_cycle(mut transfers, mut area, problem, blocked: pending[first_remaining], idle: unused),
+        )
+        first_remaining
+      }
+    }
+    let move = pending[index]
+    let source = match refuge {
+      Some(saved) if saved.original == move.source => saved.location
+      _ => move.source
+    }
+    let carriers = match refuge {
+      Some(saved) => unused & ~registers.mask_of_location(saved.location)
+      None => unused
+    }
+    append_move(
+      mut transfers,
+      mut area,
+      usable: problem.registers_of(move.class),
+      idle: carriers,
+      ParallelMove(source, target: move.target, class: move.class),
+    )
+    is_done[index] = true
+    remaining -= 1
+    if source == move.source && mut self.release(move.source) is Some(writer) {
+      mut ready.push(writer)
+    }
+  }
+  mut self.finish(pending)
+}
