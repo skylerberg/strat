@@ -46,7 +46,8 @@ fn find_part(
 ) -> Option[Span]
   uses Panic, RunForever
 {
-  let part = own places.find_inline_part(layouts, whole.type, variant, index)?
+  let held = if whole.type is View(viewed) { viewed } else { whole.type }
+  let part = own places.find_inline_part(layouts, held, variant, index)?
   Some(Span(owner: whole.owner, offset: whole.offset + part.offset, type: own part.type))
 }
 
@@ -91,7 +92,7 @@ fn list_moves(
 fn is_large(layouts: type_layouts.TypeLayouts, type: types.Type) -> Bool
   uses Panic
 {
-  !(type is Primitive(_) | View(_) | Mut(_) | Function(_)) && layouts.find(type).size > layout.maximum_register_bytes
+  !(type is Primitive(_) | Mut(_) | Function(_)) && layouts.find(type).size > layout.maximum_register_bytes
 }
 
 fn list_returned_moves(
@@ -109,7 +110,7 @@ fn list_returned_moves(
 fn list_unshareable(body: mir.Body[mir.Executable]) -> Set[UInt64]
   uses Panic
 {
-  var unshareable: Set[UInt64] = Set.from_elements(copy body.parameters)
+  var unshareable: Set[UInt64] = []
   for local, info in body.locals.enumerate() {
     if !(info.kind is Temporary | Variable(_)) { mut unshareable.insert(local) }
   }
@@ -172,22 +173,28 @@ fn Homes.find_new_home(
   }
 }
 
-fn Homes.settle(
-  mut self, layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], returned: Option[types.Type], moves: List[Move],
+fn Homes.move_on(
+  mut self, layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], returned: Option[types.Type],
+  unshareable: Set[UInt64], moves: List[Move],
 )
   uses Panic, RunForever
 {
-  let unshareable = list_unshareable(body)
   for move in moves {
-    if move.source.owner is Local(moved) && is_large(layouts, body.locals[moved].local_type)
+    if move.source.owner is Local(moved) && !body.parameters.contains(moved) && is_large(layouts, body.locals[moved].local_type)
       && self.find_new_home(layouts, body, returned, move) is Some(home)
     {
       mut self.admit(unshareable, moved, home)
     }
   }
+}
+
+fn Homes.stay(mut self, body: mir.Body[mir.Executable], unshareable: Set[UInt64], moves: List[Move])
+  uses Panic, RunForever
+{
   for move in moves {
     if move.target.owner is Local(created) && move.target.type == body.locals[created].local_type
-      && move.source.owner is Local(whole) && move.source.type != body.locals[whole].local_type
+      && move.source.owner is Local(whole)
+      && (body.parameters.contains(whole) || move.source.type != body.locals[whole].local_type)
       && self.find_top(move.target.owner) is (owner: Local(named), offset: 0)
       && body.locals[named].local_type == move.target.type
     {
@@ -525,6 +532,14 @@ fn Homes.separate(mut self, tracked: Tracked, live: collections.BitSet, effect: 
   }
 }
 
+fn Homes.separate_from_parameter(mut self, tracked: Tracked, parameter: UInt64, live: collections.BitSet)
+  uses Panic, RunForever
+{
+  for index in live.ones() {
+    if self.resides_in(tracked.locals[index], owner: parameter) { mut self.residences.remove(tracked.locals[index]) }
+  }
+}
+
 fn Homes.list_ended_owners(self, tracked: Tracked, live: collections.BitSet, ended: List[UInt64]) -> List[UInt64]
   uses Panic, RunForever
 {
@@ -541,38 +556,72 @@ internal fn SharedStorage.list_ended(self, block: UInt64, index: UInt64, ended: 
   copy self.ends.get(Step(block, index)).unwrap_or(ended)
 }
 
+type Lives(tracked: Tracked, traced: List[List[Effect]], leaving: List[collections.BitSet])
+
+fn Homes.find_lives(
+  self, layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], dependencies: mir.BodyDependencies,
+  returned: Option[types.Type],
+) -> Lives
+  uses Panic, RunForever
+{
+  let tracked = self.measure(layouts, body, dependencies)
+  let traced = tracked.trace(layouts, body, returned)
+  let successors = body.dataflow_successors()
+  let entering = tracked.find_live(successors, traced)
+  let leaving = List.generate(body.blocks.length(), fn(block) { tracked.join(successors.of(block), entering) })
+  Lives(own tracked, own traced, own leaving)
+}
+
+fn Homes.separate_all(mut self, body: mir.Body[mir.Executable], lives: Lives)
+  uses Panic, RunForever
+{
+  for block, effects in lives.traced.enumerate() {
+    var live = copy lives.leaving[block]
+    for effect in effects.reversed() {
+      mut self.separate(lives.tracked, live, effect)
+      lives.tracked.step_back(mut live, effect)
+    }
+    if block == mir.entry_block {
+      for parameter in body.parameters { mut self.separate_from_parameter(lives.tracked, parameter, live) }
+    }
+  }
+}
+
+fn Homes.list_ends(self, lives: Lives) -> Map[Step, List[UInt64]]
+  uses Panic, RunForever
+{
+  var ends: Map[Step, List[UInt64]] = [:]
+  for block, effects in lives.traced.enumerate() {
+    var live = copy lives.leaving[block]
+    for effect in effects.reversed() {
+      if !effect.ended.is_empty() {
+        mut ends.insert(Step(block, index: effect.step), self.list_ended_owners(lives.tracked, live, effect.ended))
+      }
+      lives.tracked.step_back(mut live, effect)
+    }
+  }
+  own ends
+}
+
 internal fn share_storage(
   layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], dependencies: mir.BodyDependencies,
   returned: Option[types.Type],
 ) -> SharedStorage
   uses Panic, RunForever
 {
-  var homes = Homes(residences: [:])
   let moves = list_all_moves(layouts, body, returned)
-  if !moves.is_empty() { mut homes.settle(layouts, body, returned, moves) }
+  if moves.is_empty() { return SharedStorage(residences: [:], ends: [:]) }
+  let unshareable = list_unshareable(body)
+  var homes = Homes(residences: [:])
+  mut homes.move_on(layouts, body, returned, unshareable, moves)
+  mut homes.leave_result(body)
+  if !homes.residences.is_empty() { mut homes.separate_all(body, homes.find_lives(layouts, body, dependencies, returned)) }
+  mut homes.stay(body, unshareable, moves)
   mut homes.leave_result(body)
   if homes.residences.is_empty() { return SharedStorage(residences: [:], ends: [:]) }
-  let tracked = homes.measure(layouts, body, dependencies)
-  let traced = tracked.trace(layouts, body, returned)
-  let successors = body.dataflow_successors()
-  let entering = tracked.find_live(successors, traced)
-  for block, effects in traced.enumerate() {
-    var live = tracked.join(successors.of(block), entering)
-    for effect in effects.reversed() {
-      mut homes.separate(tracked, live, effect)
-      tracked.step_back(mut live, effect)
-    }
-  }
-  var ends: Map[Step, List[UInt64]] = [:]
-  for block, effects in traced.enumerate() {
-    var live = tracked.join(successors.of(block), entering)
-    for effect in effects.reversed() {
-      if !effect.ended.is_empty() {
-        mut ends.insert(Step(block, index: effect.step), homes.list_ended_owners(tracked, live, effect.ended))
-      }
-      tracked.step_back(mut live, effect)
-    }
-  }
+  let lives = homes.find_lives(layouts, body, dependencies, returned)
+  mut homes.separate_all(body, lives)
+  let ends = homes.list_ends(lives)
   var residences: Map[UInt64, Residence] = [:]
   for local in homes.residences.keys() { mut residences.insert(local, homes.find_top(Owner.Local(local))) }
   SharedStorage(own residences, own ends)
