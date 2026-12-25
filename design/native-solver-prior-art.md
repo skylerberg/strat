@@ -674,3 +674,16 @@ and a minimal set of facts for one of them is proven for the first time.
 
 Rejected: always solving a division for its dividend. It proves the same small
 cases, and a full comparison misses 4 queries, one of them in the library.
+
+Rejected: guessing no equality between operands of a nonlinear product, or of
+any nonlinear operation. A model that satisfies the products needs no such
+guess. The 64-bit case of the product of two ranges is then proven in 1 s, which
+exhausted the budget before. Both versions prove 82 instead of 85 past misses
+and 694 instead of 695 others, and neither proves a query that the solver
+misses. One of the lost queries took 1.96 of its 2.0 million steps before.
+
+The two missed queries are proven from a minimal set of facts. In the product of
+two ranges, 9 of 86 other facts exhaust the budget when one is added alone, and
+7 of the 9 state bounds. The 33 quantified facts alone do so, the 53 ground facts
+alone do so, and leaving out any quarter of the quantified facts does not help.
+The number of facts is the obstacle, not one of them.
