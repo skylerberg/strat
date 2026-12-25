@@ -63,13 +63,12 @@ The diagnostic does not name the missing type or value parameter.
 
 - `stage0/test/capabilities_tests.ml:88`
 
-### Prover diagnostic notes, cross-file clauses, and withheld callees
+### Prover diagnostic notes and cross-file clauses
 
-Three parts of a prover diagnostic are missing from what `strat/prover/diagnostics/describe.strat` renders:
+Two parts of a prover diagnostic are missing from what `strat/prover/diagnostics/describe.strat` renders:
 
 - `describe.strat` gives a prover diagnostic no note. A call with an unproved precondition has no note at the `requires` clause.
 - `describe.strat` does not receive `FileTable`, so it cannot format the file path and line number of a callee's clause in another file.
-- `lower.strat` hardcodes `withheld: [:]`, so `describe_withheld` never names a non-returning callee whose contract was withheld from a specification.
 
 - `stage0/test/prover_tests.ml:3280`, `3334`, `3578`, `3623`
 

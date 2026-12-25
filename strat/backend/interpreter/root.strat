@@ -384,6 +384,7 @@ public type Fault =
   | UndefinedValue(value: ssa.ValueId)
   | FalseClaim(value: ssa.ValueId)
   | UndefinedOperation(operand: ssa.ValueId)
+  | PartialOverlap(first: ssa.ValueId, second: ssa.ValueId)
   | AliasedRegions(address: UInt64, first: ssa.RegionId, second: ssa.RegionId)
   | AbandonedMemory(address: UInt64)
   | UnlistedRegion(address: UInt64, region: ssa.RegionId)
@@ -556,6 +557,16 @@ fn run_step(
       mut memory.move_bytes(frame.word(target)?, frame.word(source)?, count)?
       mut frame.claim(function, memory, source_contents, frame.word(source)?, count, is_written: false)?
       mut frame.claim(function, memory, contents.input, frame.word(target)?, count, is_written: true)?
+    }
+    Exchange(first, second, bytes: (count, ..), contents) => {
+      mut frame.replace_contents(function, contents)?
+      let (first_start, second_start) = (frame.word(first)?, frame.word(second)?)
+      let distance = ordering.max(first_start, second_start) - ordering.min(first_start, second_start)
+      if 0 < distance && distance < count { return Err(Fault.PartialOverlap(first, second)) }
+      mut memory.exchange_bytes(first_start, second_start, count)?
+      for start in [first_start, second_start] {
+        mut frame.claim(function, memory, contents.input, start, count, is_written: true)?
+      }
     }
     Allocate(address, bytes, contents, ..) => {
       let count = frame.word(bytes)?
@@ -810,22 +821,45 @@ fn Stack.leave(
   mut self.include_callee(functions, touched, memory)
 }
 
-fn Stack.call_foreign(
+fn Stack.include_observed(mut self, functions: Map[symbol.Symbol, ssa.Draft], memory: mut Memory) -> Result[Unit, Fault]
+  uses Panic
+{
+  let touched = (copy memory.observed).expect("a call outside the program is observed")
+  memory.observed = None
+  if self.activations.is_empty() { Ok(Unit) } else { mut self.include_callee(functions, touched, memory) }
+}
+
+fn Stack.enter(
   mut self,
   functions: Map[symbol.Symbol, ssa.Draft],
   call_foreign: (fn(symbol.Import, List[UInt64], mut Memory) -> List[UInt64] uses Panic modifies captures),
   memory: mut Memory,
-  imported: symbol.Import,
+  callee: symbol.Referent,
   arguments: List[UInt64],
-) -> Result[List[UInt64], Fault]
-  uses Panic
+  origin: Option[ssa.Origin],
+) -> Result[Option[List[UInt64]], Fault]
+  uses Panic, RunForever
 {
-  memory.observed = Some(Owners.empty())
-  let returned = call_foreign(imported, arguments, mut memory)
-  let touched = (copy memory.observed).expect("a foreign call is observed")
-  memory.observed = None
-  if !self.activations.is_empty() { mut self.include_callee(functions, touched, memory)? }
-  Ok(own returned)
+  match callee {
+    Imported(imported) => {
+      memory.observed = Some(Owners.empty())
+      let returned = call_foreign(imported, arguments, mut memory)
+      mut self.include_observed(functions, mut memory)?
+      Ok(Some(own returned))
+    }
+    Defined(routine) if (routine == routines.allocate_buffer || routine == routines.free_buffer)
+      && !functions.contains_key(routine) =>
+    {
+      memory.observed = Some(Owners.empty())
+      let returned = mut memory.serve(routine, arguments)?
+      mut self.include_observed(functions, mut memory)?
+      Ok(Some(own returned))
+    }
+    Defined(symbol) => {
+      mut self.activations.push(activate(functions, mut memory, symbol, arguments, copy origin)?)
+      Ok(None)
+    }
+  }
 }
 
 public fn run(
@@ -849,16 +883,9 @@ public fn run(
       }
       TailCalled(callee, arguments: passed) => {
         mut stack.leave(functions, mut memory, returned: None)?
-        match callee {
-          Imported(imported) => Some(mut stack.call_foreign(functions, call_foreign, mut memory, imported, passed)?)
-          Defined(symbol) => {
-            mut stack.activations.push(activate(functions, mut memory, symbol, passed, origin: None)?)
-            None
-          }
-        }
+        mut stack.enter(functions, call_foreign, mut memory, callee, passed, origin: None)?
       }
       Called(callee, arguments: passed, origin) => match callee {
-        Imported(imported) => Some(mut stack.call_foreign(functions, call_foreign, mut memory, imported, passed)?)
         Defined(Machine(SwitchStack)) => {
           stack = switch_stack(functions, mut memory, own stack, save: passed[0], restore: passed[1])?
           None
@@ -867,10 +894,7 @@ public fn run(
           let suspension = Suspension.Unstarted(entry: passed[1], argument: passed[2])
           Some([suspend(mut memory, own suspension)])
         }
-        Defined(symbol) => {
-          mut stack.activations.push(activate(functions, mut memory, symbol, passed, origin)?)
-          None
-        }
+        _ => mut stack.enter(functions, call_foreign, mut memory, callee, passed, origin)?
       }
     }
     if returned is Some(values) {
@@ -1060,6 +1084,14 @@ public fn Memory.free(mut self, address: UInt64, bytes: UInt64) -> Result[Unit, 
   Ok(Unit)
 }
 
+fn Memory.serve(mut self, routine: symbol.Symbol, arguments: List[UInt64]) -> Result[List[UInt64], Fault]
+  uses Panic
+{
+  if routine == routines.allocate_buffer { return Ok([mut self.allocate(arguments[0])]) }
+  mut self.free(arguments[0], arguments[1])?
+  Ok([])
+}
+
 fn Memory.release_slot(mut self, address: UInt64) {
   if self.find_allocation(address) is Some(index) {
     mut self.release(index)
@@ -1236,6 +1268,25 @@ fn Memory.store_value(
   }
 }
 
+fn Memory.exchange_bytes(mut self, first: UInt64, second: UInt64, count: UInt64) -> Result[Unit, Fault] {
+  self.require_access(first, length: count, AccessKind.Writing)?
+  self.require_access(second, length: count, AccessKind.Writing)?
+  for offset in 0..count {
+    let (left, right) = (integers.wrapping_add(first, offset), integers.wrapping_add(second, offset))
+    let (left_byte, right_byte) = (copy self.bytes.get(left), copy self.bytes.get(right))
+    mut self.put_byte(left, right_byte)
+    mut self.put_byte(right, left_byte)
+  }
+  Ok(Unit)
+}
+
+fn Memory.put_byte(mut self, address: UInt64, byte: Option[UInt8]) {
+  match byte {
+    Some(written) => mut self.bytes.insert(address, written)
+    None => mut self.bytes.remove(address)
+  }
+}
+
 fn Memory.move_bytes(mut self, target: UInt64, source: UInt64, count: UInt64) -> Result[Unit, Fault] {
   self.require_access(source, length: count, AccessKind.Reading)?
   self.require_access(target, length: count, AccessKind.Writing)?
@@ -1245,10 +1296,7 @@ fn Memory.move_bytes(mut self, target: UInt64, source: UInt64, count: UInt64) ->
   }
   for offset, byte in moved.enumerate() {
     let location = integers.wrapping_add(target, offset)
-    match byte {
-      Some(written) => mut self.bytes.insert(location, written)
-      None => mut self.bytes.remove(location)
-    }
+    mut self.put_byte(location, byte)
   }
   Ok(Unit)
 }
