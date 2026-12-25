@@ -2,11 +2,11 @@ use backend.meaning
 use backend.registers
 use backend.scalar
 use backend.scalar.pieces
+use backend.selection.adjacent_memory
 use backend.selection.arithmetic
 use backend.selection.computations
 use backend.selection.demand
 use backend.ssa
-use backend.ssa.memory
 use backend.symbol
 use backend.x86_64.address_plans
 use backend.x86_64.call_selection
@@ -14,7 +14,6 @@ use backend.x86_64.encoding
 use backend.x86_64.instructions
 use backend.x86_64.machine
 use backend.x86_64.operands
-use standard.numbers.integers
 use support.tables
 
 internal fn load_from(address: machine.Address, type: scalar.Scalar, target: registers.VirtualRegister) -> machine.Instruction {
@@ -37,59 +36,14 @@ fn store_to(address: machine.Address, type: scalar.Scalar, value: registers.Virt
   }
 }
 
-type ZeroRun(plan: address_plans.AddressPlan, stores: List[tables.Id[ssa.Node]], bytes: UInt64, last_bytes: UInt64)
-  invariant 1 <= last_bytes && last_bytes <= bytes && (last_bytes <= 8 || last_bytes == 16)
-  invariant plan.displacement.bytes + bytes - last_bytes <= machine.largest_displacement
-
-fn begin_zero_run(point: computations.Point, store: tables.Id[ssa.Node]) -> Option[ZeroRun]
+fn clear_run(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], run: adjacent_memory.ZeroRun,
+  plan: address_plans.AddressPlan,
+)
   uses Panic
+  requires run.bytes >= 8 && plan.displacement.bytes + run.bytes <= machine.largest_displacement
 {
-  let (operator, operands: stored) = point.node(store)
-  let Store(type) = operator else { return None }
-  let is_zero = match point.node(stored[1]).operator {
-    Constant(bits, ..) => bits == 0
-    VectorConstant(bits, ..) => bits == meaning.VectorBits.zero()
-    _ => false
-  }
-  if !is_zero { return None }
-  Some(ZeroRun(plan: address_plans.plan_address(point, stored[0]), stores: [store], bytes: type.bytes(), last_bytes: type.bytes()))
-}
-
-fn ZeroRun.starts_at_end_of(self, earlier: ZeroRun) -> Bool
-  ensures result ==> earlier.plan.displacement.bytes + earlier.bytes == self.plan.displacement.bytes
-  cost allocations == 0
-{
-  let distance = self.plan.displacement.bytes - earlier.plan.displacement.bytes
-  let starts_alike = self.plan.base == earlier.plan.base && self.plan.index == earlier.plan.index
-  starts_alike && distance > 0 && integers.from_integer[UInt64, Int32](distance) == earlier.bytes
-}
-
-let most_nodes_of_run: UInt64 = 256
-
-fn find_zero_run(point: computations.Point, store: tables.Id[ssa.Node]) -> Option[ZeroRun]
-  uses Panic
-{
-  let order = point.computations.schedule().order(point.block)
-  var run = begin_zero_run(point, store)?
-  for distance in 1..=most_nodes_of_run {
-    if distance > point.position { break }
-    let node = order[point.position - distance]
-    if point.node(node).operator is Store(_) {
-      let Some(earlier) = begin_zero_run(point, node) else { break }
-      if !run.starts_at_end_of(earlier) { break }
-      mut run.stores.push(node)
-      run = ZeroRun(plan: copy earlier.plan, stores: own run.stores, bytes: earlier.bytes + run.bytes, last_bytes: run.last_bytes)
-    } else if point.node(node).operator.has_effect() {
-      break
-    }
-  }
-  if run.bytes >= 16 || (run.bytes >= 8 && run.stores.length() >= 2) { Some(own run) } else { None }
-}
-
-fn clear_run(point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], run: ZeroRun)
-  uses Panic
-{
-  let first = address_plans.access_plan(point, mut demand, mut code, run.plan)
+  let first = address_plans.access_plan(point, mut demand, mut code, plan)
   if run.bytes < 16 {
     mut code.push(instructions.store_immediate(scalar.Width.Bits64, value: 0, address: first))
     if run.bytes > 8 { mut code.push(instructions.store_immediate(scalar.Width.Bits64, value: 0, address: first.advanced(run.bytes - 8))) }
@@ -98,11 +52,25 @@ fn clear_run(point: computations.Point, demand: mut demand.Demand, code: mut Lis
   let zero = operands.add_vector(mut demand)
   mut code.push(instructions.load_constant(instructions.Constant.VectorZero, target: zero))
   for index in 0..run.bytes / 16
-    invariant first.displacement == run.plan.displacement
+    invariant first.displacement == plan.displacement
   {
     mut code.push(instructions.store_vector(value: zero, address: first.advanced(16 * index)))
   }
   if run.bytes % 16 != 0 { mut code.push(instructions.store_vector(value: zero, address: first.advanced(run.bytes - 16))) }
+}
+
+let longest_run: UInt64 = 4096
+
+fn select_zero_run(point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], store: tables.Id[ssa.Node]) -> Bool
+  uses Panic
+{
+  let Some(run) = adjacent_memory.find_zero_run(point, store) else { return false }
+  if run.bytes < 16 && (run.bytes < 8 || run.stores.length() < 2) { return false }
+  let plan = address_plans.plan_address(point, run.first)
+  if run.bytes > longest_run || plan.displacement.bytes > machine.largest_displacement - 4096 { return false }
+  for covered in run.stores { mut demand.performed.insert(point.see(covered)) }
+  clear_run(point, mut demand, mut code, run, plan)
+  true
 }
 
 fn modifying_operator(operator: meaning.IntegerBinary) -> Option[encoding.Arithmetic]
@@ -170,10 +138,7 @@ internal fn select_store(
 )
   uses Panic
 {
-  if find_zero_run(point, store) is Some(run) {
-    for covered in run.stores { mut demand.performed.insert(point.see(covered)) }
-    return clear_run(point, mut demand, mut code, run)
-  }
+  if select_zero_run(point, mut demand, mut code, store) { return }
   let stored = point.node(store).operands
   let (address, value) = (stored[0], stored[1])
   let target = address_plans.use_address(point, mut demand, mut code, address)
@@ -233,15 +198,6 @@ fn copy_inline(
   instructions.copy_bytes(source, target, own carriers, copied, is_disjoint)
 }
 
-fn copies_apart(point: computations.Point, copied: tables.Id[ssa.Node]) -> Bool
-  uses Panic
-{
-  let function = point.computations.function()
-  if !function.nodes().has(copied) { Panic.crash("node ${copied.index} is unknown") }
-  let accesses = memory.list_accesses(function, copied)
-  !accesses.any(fn(first) { first.kind is Write && accesses.any(fn(second) { second.kind is Read && memory.may_meet(first.area, second.area) }) })
-}
-
 internal fn select_copy(
   point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], copied: tables.Id[ssa.Node],
 )
@@ -250,7 +206,7 @@ internal fn select_copy(
   if point.computations.copies_in_place(copied) { return }
   let read = point.node(copied).operands
   let (target, source, bytes) = (read[0], read[1], read[2])
-  let is_disjoint = copies_apart(point, copied)
+  let is_disjoint = point.computations.copies_apart(copied)
   let limit = if is_disjoint { machine.largest_disjoint_inline_copy } else { machine.largest_inline_copy }
   if point.constant(bytes) is Some(count) && count <= limit {
     if count == 0 { return }
