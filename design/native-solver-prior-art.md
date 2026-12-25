@@ -739,3 +739,24 @@ to 376 of these steps in a row, and they were 73% of the simplex work of the
 theory in the 64-bit case of the product of two ranges. A product now gets one
 square. No replayed query changes its result, and a full comparison misses 2
 queries as before.
+
+## Quotients of one dividend
+
+Proofs about a number that is truncated twice divide it by 65,536 and by 2^32.
+Branch and bound split one quotient and then the other, one unit at a time, and
+exhausted any budget. Two changes end this:
+
+- When one divisor divides the other, a law bounds the finer quotient by the
+  coarser one: `0 <= x / 256 - 256 * (x / 65536) < 256` for a natural `x`.
+- A split takes the fraction with the narrowest range, and not the first. The
+  difference above has a range of 256, and each quotient has a huge one.
+
+Two proofs of the backend that the solver had never seen are proven in 6 of 6
+orders, and before in none. With the compiler of `e1391e367` merged, a full
+comparison misses no query: 12,246 of the library and 18,671 of the compiler.
+
+The law has a price. The subtraction modulo a power of two is proven in 1 of 6
+orders instead of 6, although its own order still succeeds. Rejected: to state
+the law only before a split of a quotient, which proves it in none, and to
+exempt from integrality the quotients that only their own laws mention, which
+adds nothing to the law.
