@@ -283,15 +283,20 @@ The directory of a workspace holds `workspace`, which describes it, and
 each definition's path, and an edit changes it in place. The check of an edit
 invalidates only the declarations that depend on the edit.
 
-A new workspace starts from a clone of the workspace that shares the most files
-with it. Without such a workspace, it starts from a clone of `standard.db`,
-which a release installs beside the standard library, and else it starts empty.
+A new workspace starts from a clone of the latest workspace of its project. A
+project is a set of package names, so the worktrees of a repository share one.
+The directory of a project holds a copy of the `workspace` of its latest
+workspace, which each command replaces. Without a latest workspace, a new
+workspace starts from a clone of `standard.db`, which a release installs beside
+the standard library, and else it starts empty.
 A clone shares its blocks with its source on a file system that supports
 copy-on-write, such as APFS, so a new worktree reuses the results of its
 siblings without copying them. No two workspaces share a lock.
 
-Each command removes the workspaces that no command used for 30 days, and those
-whose root or compiler has been gone for an hour.
+No command removes or lists the other workspaces, so the time of a command does
+not depend on their number. The `workspace` file of a workspace names its root
+and its compiler. Any workspace directory can be deleted by hand while no
+command uses it.
 
 The compiler version is the path, size, and modification time of the
 `strat` executable, or `STRAT_COMPILER_VERSION` when it is set. An upgraded
