@@ -133,6 +133,7 @@ blocks. It skips a change that edits only the other files of `site/`.
 | `strat/` | The compiler, one package per directory |
 | `standard/` | The standard library |
 | `integration-tests/` | Whole-program compiler integration tests and their runner (`integration-tests/runner/`) |
+| `integration-tests/incremental/` | Tests that a check after an edit reports what a check from an empty database reports |
 | `smoketest/` | A program that CI tests and runs with each compiler that it builds |
 | `tools/kv/` | The fuzzer and benchmark of the stores in `strat/kv_stores` |
 | `tools/strat-diff/` | Lists the public types and signatures that differ between two revisions |
