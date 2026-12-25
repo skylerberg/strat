@@ -2,14 +2,17 @@ use backend.build
 use backend.c_objects.contents
 use backend.c_objects.resolution
 use backend.generation
-use backend.generation.compiling
+use backend.generation.machine_code
+use backend.generation.malformed
+use backend.generation.stored_code
 use backend.linker
 use backend.object
 use backend.object.definitions as definitions_module
 use backend.object.libraries
+use backend.optimization.statics
 use backend.routines
 use backend.sites
-use backend.ssa
+use backend.ssa.frame_size
 use backend.ssa.printing
 use backend.symbol
 use compilation
@@ -211,7 +214,9 @@ fn list_roots(entry: symbol.Symbol) -> List[symbol.Symbol] {
   own roots
 }
 
-fn describe_failures(definitions: core.Program, failures: List[program_closure.Failure]) -> Option[preparation.Failure] {
+fn describe_failures(definitions: core.Program, failures: List[program_closure.Failure]) -> Option[preparation.Failure]
+  uses Panic
+{
   var messages: List[String] = []
   for failure in failures {
     match failure {
@@ -219,7 +224,7 @@ fn describe_failures(definitions: core.Program, failures: List[program_closure.F
         mut messages.push("failed to evaluate constant `${definitions.show(constant)}`: ${reason}")
       Unrecorded(definition) =>
         return Some(preparation.Failure.Store(database.corrupt("No ownership facts match the body of ${definitions.show(definition)}")))
-      Refused(function, error) => mut messages.push("compiler bug: the body of `${function}` is invalid: ${json.encode(error).unwrap_or("")}")
+      Refused(function, error) => mut messages.push("compiler bug: the body of `${function}` is invalid: ${json.encode(error).expect("a defect holds only identifiers")}")
     }
   }
   if messages.is_empty() { return None }
@@ -296,15 +301,15 @@ type StoredKey(owner: identity.StableKey, function: symbol.Symbol)
 
 fn load_stored_code(
   store: mut database.Store, owners: List[identity.StableKey],
-) -> Result[Map[StoredKey, compiling.StoredCode], kv.Error]
+) -> Result[Map[StoredKey, stored_code.StoredCode], kv.Error]
   uses Panic, RunForever
 {
   let rows = mut store.list_machine_code(owners)?
-  var stored: Map[StoredKey, compiling.StoredCode] = Map.with_capacity(rows.length())
+  var stored: Map[StoredKey, stored_code.StoredCode] = Map.with_capacity(rows.length())
   for row in own rows {
     let (owner, symbol: encoded, input_digest, fragment) = own row
     let Ok(function) = binary.decode[symbol.Symbol](encoded) else { return Err(database.corrupt("Invalid symbol of machine code")) }
-    mut stored.insert(StoredKey(owner, function), compiling.StoredCode(own input_digest, own fragment))
+    mut stored.insert(StoredKey(owner, function), stored_code.StoredCode(own input_digest, own fragment))
   }
   Ok(own stored)
 }
@@ -323,13 +328,13 @@ fn decode_fragments(encoded: own List[List[UInt8]], worker_count: UInt64) -> Opt
 fn store_compiled(
   store: mut database.Store,
   origins: Map[symbol.Symbol, program_closure.Origin],
-  functions: own Map[symbol.Symbol, compiling.Compiled],
-  stored: own Map[StoredKey, compiling.StoredCode],
+  functions: own Map[symbol.Symbol, stored_code.Compiled],
+  stored: own Map[StoredKey, stored_code.StoredCode],
   worker_count: UInt64,
-) -> Result[Result[List[object.Fragment], List[build.OversizedFrame]], kv.Error]
+) -> Result[Result[List[object.Fragment], List[machine_code.Refusal]], kv.Error]
   uses Panic, RunForever, Tasks
 {
-  var refused: List[build.OversizedFrame] = []
+  var refused: List[machine_code.Refusal] = []
   var remaining = own stored
   var fragments: List[object.Fragment] = List.with_capacity(functions.length())
   var writes: List[database.MachineCode] = []
@@ -358,8 +363,27 @@ fn store_compiled(
   Ok(Ok(own fragments))
 }
 
-fn describe_oversized(frame: build.OversizedFrame) -> String {
-  "`${frame.name}` needs a stack frame of at least ${frame.bytes} bytes; a frame has at most ${ssa.greatest_stack_bytes} bytes"
+fn describe_oversized(name: String, bytes: UInt64) -> String {
+  "`${name}` needs a stack frame of at least ${bytes} bytes; a frame has at most ${frame_size.greatest_stack_bytes} bytes"
+}
+
+fn describe_step(step: malformed.Step) -> String
+  uses Panic
+{
+  match step {
+    ShareCopies => "sharing copies"
+    NameCallees => "naming callees"
+    DropParameters => "dropping parameters"
+    InlineCalls => "inlining"
+    Optimize(pass) => "the pass ${json.encode(pass).expect("a pass has a name")}"
+  }
+}
+
+fn describe_malformed(name: String, failure: malformed.Failure) -> String
+  uses Panic
+{
+  let defect = json.encode(failure.defect).expect("a defect holds only identifiers")
+  "compiler bug: ${describe_step(failure.step)} makes an invalid body of `${name}`: ${defect}"
 }
 
 fn find_origin_file(files: locations.SourceMap, origin: program_closure.Origin) -> Option[path.FilePath]
@@ -373,31 +397,39 @@ fn find_origin_file(files: locations.SourceMap, origin: program_closure.Origin) 
   }
 }
 
-fn refuse_oversized(
-  files: locations.SourceMap, origins: Map[symbol.Symbol, program_closure.Origin], refused: List[build.OversizedFrame],
+fn refuse_functions(
+  files: locations.SourceMap, origins: Map[symbol.Symbol, program_closure.Origin], refused: List[machine_code.Refusal],
 ) -> preparation.Failure
   uses Panic
 {
+  var defects: List[String] = []
+  var unlocated: List[String] = []
   var reported: List[workspace.Reported] = []
-  for frame in refused {
-    if origins.get(frame.function) is Some(origin) && find_origin_file(files, origin) is Some(file) {
-      mut reported.push(workspace.Reported(
-        pass: workspace.Pass.CodeGeneration,
-        own file,
-        diagnostic: diagnostic.Diagnostic(
-          code: diagnostic.Code.Build(diagnostic.BuildCode.FrameTooLarge),
-          message: describe_oversized(frame),
-          span: files.locate_definition(origin.provenance.definition()),
-          notes: [],
-        ),
-      ))
+  for refusal in refused {
+    match refusal {
+      Malformed(function, failure) => mut defects.push(describe_malformed(origins[function].name, failure))
+      OversizedFrame(function, bytes) => {
+        let origin = origins[function]
+        let message = describe_oversized(origin.name, bytes)
+        mut unlocated.push("error: ${message}")
+        if find_origin_file(files, origin) is Some(file) {
+          mut reported.push(workspace.Reported(
+            pass: workspace.Pass.CodeGeneration,
+            own file,
+            diagnostic: diagnostic.Diagnostic(
+              code: diagnostic.Code.Build(diagnostic.BuildCode.FrameTooLarge),
+              own message,
+              span: files.locate_definition(origin.provenance.definition()),
+              notes: [],
+            ),
+          ))
+        }
+      }
     }
   }
-  if reported.length() == refused.length() {
-    preparation.Failure.Rejected(workspace.render_errors(files, own reported))
-  } else {
-    preparation.Failure.Refused(refused.map(fn(frame) { "error: ${describe_oversized(frame)}" }))
-  }
+  if !defects.is_empty() { return preparation.Failure.FailedBuild(format.join(defects, separator: "\n")) }
+  if reported.length() < refused.length() { return preparation.Failure.Refused(own unlocated) }
+  preparation.Failure.Rejected(workspace.render_errors(files, own reported))
 }
 
 public fn build_executable(
@@ -422,9 +454,15 @@ public fn build_executable(
       )?
       report_progress(workspace.Progress.StageEnded)
       report_progress(workspace.Progress.Activity(text: "generating code"))
-      let whole = generation.Program(own functions, linked: linking.definitions, roots: list_roots(linking.entry))
-      let generated = generation.compile_program(target, own whole, worker_count)
-        .map_error(fn(refused) { refuse_oversized(files, origins, refused) })?
+      let whole = generation.Program(
+        own functions, references_of_data: linking.definitions.list_references(), roots: list_roots(linking.entry),
+      )
+      let known = statics.Statics.index(linking.definitions.list_fragments())
+      let refuse = fn(refused: own List[machine_code.Refusal]) { refuse_functions(files, origins, refused) }
+      let scheduled = machine_code.schedule_program(own whole, known, worker_count).map_error(refuse)?
+      let generated = machine_code.generate_program(
+        target, own scheduled, name_of: fn(function) { copy origins[function].name }, worker_count,
+      ).map_error(refuse)?
       (own generated, own linking, own origins, own directories, own undefined)
     }
     Development => {
@@ -435,12 +473,12 @@ public fn build_executable(
         mut store, own loaded, files, proof_graph, c_compiler, target, build_profile,
         generate: fn(lowered) {
           let key = StoredKey(owner: lowered.origin.provenance.definition().stable_key(), function: lowered.symbol)
-          compiling.compile_alone(target, own lowered, stored.get(key))
+          stored_code.compile_alone(target, lowered.symbol, lowered.origin.name, own lowered.function, stored.get(key))
         },
       )?
       let generated = store_compiled(mut store, origins, own functions, own stored, worker_count)
         .map_error(fn(error) { preparation.Failure.Store(own error) })?
-        .map_error(fn(refused) { refuse_oversized(files, origins, refused) })?
+        .map_error(fn(refused) { refuse_functions(files, origins, refused) })?
       (own generated, own linking, own origins, own directories, own undefined)
     }
   }
