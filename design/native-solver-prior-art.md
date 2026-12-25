@@ -385,3 +385,20 @@ Within one budget, no split between two strategies proves more than one
 strategy alone: drawing instances at depth 2 before the search, or never doing
 so. Matching is about 13% of the time of slow queries, so matching only what is
 new could save at most that.
+
+## Limits of a type
+
+A bound of a product by its greatest corner was proven in 20 milliseconds, and
+not at all when each number also had a range of 64 bits. The search took a
+bound of 2^63 as a multiplier as readily as a sign. It combined and multiplied
+such facts until the coefficients had 250 to 750 bits, and a pivot of 50 rows
+cost 40 to 90 times as much as one of small numbers.
+
+The order is now: products by signs, a split on a factor whose sign is open,
+the bounds of factors times the known signs, and then larger limits by size.
+
+- Multiplying all factor bounds in pairs, and not only those of a product
+  whose value is wrong, lost a family of four queries.
+- An equation without a unit coefficient was set aside and not simplified by
+  the definitions found after it. `a * b = 2^64 * b` stayed although `a = 2^64`
+  was known, and the search split on the sign of `a` without end.
