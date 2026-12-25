@@ -497,3 +497,20 @@ None of these changes is kept. The baseline proves 4 of the 19 saved misses and
 
 The next step for these queries is a smaller assignment: 1,400 instances lead
 to 62,000 assigned atoms.
+
+## The definition of a compound formula
+
+An atom of a connective was defined as soon as it was made, and so were all
+atoms below it. Each part became a term of the world, with its laws and its
+matches, in cases that never apply. A definition is now stated when its
+literal is assumed.
+
+| | At creation | When assumed |
+|---|---|---|
+| Atoms, for the miss with 752 facts | 62,000 | 11,000 |
+| Time | 5 s, not proven | 0.6 s, proven |
+| 19 saved misses | 4 | 8 |
+| 697 others | 688 | 688 |
+
+This is the relevancy that a filter on the terms of an assignment did not
+give: the terms of a case that does not apply are never made.
