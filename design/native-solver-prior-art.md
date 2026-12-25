@@ -308,3 +308,26 @@ Release v0.0.94 lacks `7968e60f2`, which fixes drops that free a value that a
 sibling task still reads, and drops of an overwritten value before its last
 read. Releases from v0.0.96 have the fix. Whether it is the cause is not
 proven. The branch now merges `main`, so v0.0.99 builds it.
+
+## After the merge of main
+
+The compiler has 23,225 provable queries after the merge, and the library
+12,244. A build by v0.0.99 missed 67 and 9 of them. These changes were measured
+on the 76 misses and on 697 other saved queries.
+
+| Change | Proven of 76 |
+|---|---|
+| Widths of bit constants, and triggers of an inner universal | 17 |
+| Products of pairs of linear facts | 21 |
+| High bits cleared by the range of a number | 24 |
+| No remainders of factors for a divisor that is not a literal | 27 |
+| No guessed equality for an operand of a linear operation | 37 |
+| A limit on each fruitless examination of products, not only on their sum | 38 |
+
+- A product with a literal, and a division by one, are linear. The simplex
+  decides them, so an equality of two operands says nothing new. The guesses
+  used most of the effort of queries that truncate to several widths.
+- An examination of products could borrow as much as the search had spent,
+  so one fruitless examination could use half of the budget.
+- The other saved queries stay at 676 proven, but not the same 676: queries
+  close to the limit change with every change of the order.
