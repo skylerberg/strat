@@ -1,0 +1,288 @@
+use backend.interpreter
+use backend.interpreter.comparison
+use backend.interpreter.faults
+use backend.interpreter.objects
+use backend.interpreter.values
+use backend.meaning
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.ssa.frequencies
+use backend.ssa.sites
+use backend.symbol
+use standard.list
+use support.tables
+
+let word: scalar.Scalar = meaning.word
+let pointer: scalar.Scalar = scalar.Scalar.Pointer
+let entry: symbol.Symbol = symbol.Symbol.Item(high: 0, low: 1)
+let outside: symbol.Symbol = symbol.Symbol.Item(high: 0, low: 2)
+
+fn ids[Of](indices: List[UInt64]) -> List[tables.Id[Of]] { indices.map(fn(index) { tables.Id(index) }) }
+
+fn node(operator: own ssa.Operator, operands: List[UInt64]) -> ssa.Node { ssa.Node(own operator, operands: ids(operands)) }
+
+fn constant(bits: UInt64) -> ssa.Node { node(ssa.Operator.Constant(type: word, bits), []) }
+
+fn parameter() -> ssa.Node { node(ssa.Operator.Parameter(word), []) }
+
+fn load() -> ssa.Node { node(ssa.Operator.Load(word), [0]) }
+
+fn store(value: UInt64) -> ssa.Node { node(ssa.Operator.Store(word), [0, value]) }
+
+fn binary(operator: meaning.IntegerBinary, left: UInt64, right: UInt64) -> ssa.Node {
+  node(ssa.Operator.Binary(meaning.Binary.OnIntegers(operator, width: scalar.Width.Bits64)), [left, right])
+}
+
+fn add(left: UInt64, right: UInt64) -> ssa.Node { binary(meaning.IntegerBinary.Add, left, right) }
+
+fn multiply(left: UInt64, right: UInt64) -> ssa.Node { binary(meaning.IntegerBinary.Multiply, left, right) }
+
+fn divide(left: UInt64, right: UInt64) -> ssa.Node { binary(meaning.IntegerBinary.Divide(scalar.Signedness.Unsigned), left, right) }
+
+fn compare(comparison: meaning.Comparison, left: UInt64, right: UInt64) -> ssa.Node {
+  node(ssa.Operator.Compare(comparison), [left, right])
+}
+
+fn is_below(left: UInt64, right: UInt64) -> ssa.Node {
+  let less = meaning.IntegerComparison.Less(scalar.Signedness.Unsigned)
+  compare(meaning.Comparison.OfIntegers(comparison: less, width: scalar.Width.Bits64), left, right)
+}
+
+fn call() -> ssa.Node {
+  let described = signature.Signature.create(signature.Convention.Native, [], signature.Outcome.Returns([]))
+  let callee = ssa.Callee.Named(signature.Function.Defined(symbol: outside, signature: own described))
+  node(ssa.Operator.Call(own callee, site: None), [])
+}
+
+type Way(target: UInt64, arguments: List[UInt64])
+
+fn way(target: UInt64) -> Way { Way(target, arguments: []) }
+
+fn block(parameters: List[UInt64], effects: List[UInt64], kind: own ssa.ExitKind, operands: List[UInt64], ways: List[Way]) -> ssa.Block {
+  let edges = ways.map(fn(way) { ssa.Edge(target: tables.Id(way.target), arguments: ids(way.arguments)) })
+  ssa.Block(parameters: ids(parameters), effects: ids(effects), exit: ssa.Exit(own kind, operands: ids(operands), own edges))
+}
+
+fn returning(effects: List[UInt64], value: UInt64) -> ssa.Block { block([], effects, ssa.ExitKind.Return, [value], []) }
+
+fn jumping(parameters: List[UInt64], effects: List[UInt64], way: own Way) -> ssa.Block {
+  block(parameters, effects, ssa.ExitKind.Jump, [], [own way])
+}
+
+fn branching(parameters: List[UInt64], effects: List[UInt64], condition: UInt64, yes: own Way, no: own Way) -> ssa.Block {
+  block(parameters, effects, ssa.ExitKind.Branch, [condition], [own yes, own no])
+}
+
+fn define(nodes: List[ssa.Node], blocks: List[ssa.Block]) -> ssa.Function
+  uses Panic
+{
+  let outcome = signature.Outcome.Returns([signature.ScalarResult.Plain(word)])
+  let described = signature.Signature.create(signature.Convention.Native, [pointer, word, word], outcome)
+  var all = [
+    node(ssa.Operator.Argument(position: 0, type: pointer), []), node(ssa.Operator.Argument(position: 1, type: word), []),
+    node(ssa.Operator.Argument(position: 2, type: word), []), is_below(1, 2),
+  ]
+  mut all.append(copy nodes)
+  match ssa.Function.create(own described, slots: tables.Table.from([]), sites: sites.Sites.empty(), nodes: tables.Table.from(own all), blocks: tables.Table.from(copy blocks)) {
+    Ok(function) => own function
+    Err(_) => Panic.crash("the function is not well formed")
+  }
+}
+
+fn schedule(function: ssa.Function) -> Schedule
+  uses Panic
+{
+  Schedule.of(function, frequencies.measure_blocks(function, entry))
+}
+
+type Registers(values: Map[Computed, values.Value], arguments: List[values.Value])
+
+type Computed(node: tables.Id[ssa.Node], position: UInt64)
+
+fn is_known(function: ssa.Function, schedule: Schedule, node: tables.Id[ssa.Node], block: tables.Id[ssa.Block]) -> Bool
+  ensures result == (function.nodes().knows(node) && node.index < schedule.node_count() && block.index < schedule.block_count())
+{
+  function.nodes().has(node) && node.index < schedule.node_count() && block.index < schedule.block_count()
+}
+
+fn Registers.read(self, function: ssa.Function, schedule: Schedule, node: tables.Id[ssa.Node], reader: tables.Id[ssa.Block]) -> values.Value
+  uses Panic
+{
+  if !is_known(function, schedule, node, reader) { Panic.crash("node ${node.index} or its reader is unknown") }
+  if function.nodes().at(node).operator is Argument(position, ..) { return self.arguments[position] }
+  let position = schedule.find_computation(node, reader).expect("the schedule computes the node above its reader")
+  copy self.values.get(Computed(node, position)).expect("the node is computed before it is read")
+}
+
+fn Registers.read_all(
+  self, function: ssa.Function, schedule: Schedule, nodes: List[tables.Id[ssa.Node]], reader: tables.Id[ssa.Block],
+) -> List[values.Value]
+  uses Panic
+{
+  nodes.map(fn(node) { self.read(function, schedule, node, reader) })
+}
+
+type Step = Continued | Called
+
+fn Registers.run_node(
+  mut self, function: ssa.Function, schedule: Schedule, memory: mut objects.Memory, node: tables.Id[ssa.Node], block: tables.Id[ssa.Block],
+) -> Result[Step, faults.Fault]
+  uses Panic
+{
+  if !is_known(function, schedule, node, block) { Panic.crash("node ${node.index} or its block is unknown") }
+  let (operator, operands: read) = function.nodes().at(node)
+  let operands = values.Operands(node, values: self.read_all(function, schedule, read, reader: block))
+  let value = match operator {
+    Load(type) => values.decode(type, memory.read(operands.pointer(0)?, type.bytes())?)
+    Store(type) => {
+      mut memory.write(operands.pointer(0)?, operands.encoded(1, type)?)?
+      return Ok(Step.Continued)
+    }
+    Call(..) => return Ok(Step.Called)
+    _ => operands.evaluate(operator, memory, slots: [])?
+  }
+  let position = schedule.blocks_of(node).index_of(block).expect("the node is computed in this block")
+  mut self.values.insert(Computed(node, position), value)
+  Ok(Step.Continued)
+}
+
+fn run_in_order(function: ssa.Function, schedule: Schedule, memory: mut objects.Memory, arguments: List[values.Value]) -> interpreter.Ending
+  uses Panic
+{
+  var registers = Registers(values: [:], arguments: copy arguments)
+  var block: tables.Id[ssa.Block] = tables.Id(0)
+  for _ in 0..100 {
+    if !function.blocks().has(block) || block.index >= schedule.block_count() { Panic.crash("block ${block.index} is unknown") }
+    for node in schedule.order(block) {
+      match mut registers.run_node(function, schedule, mut memory, node, block) {
+        Ok(Continued) => {}
+        Ok(Called) => return interpreter.Ending.Stopped
+        Err(fault) => return interpreter.Ending.Faulted(own fault, at: interpreter.Position(symbol: entry, block))
+      }
+    }
+    let exit = function.blocks().at(block).exit
+    let read = registers.read_all(function, schedule, exit.operands, reader: block)
+    if exit.kind is Return { return interpreter.Ending.Returned(own read) }
+    let is_second = exit.kind is Branch && read[0] == values.word(0)
+    let edge = exit.edges[if is_second { 1 } else { 0 }]
+    let passed = registers.read_all(function, schedule, edge.arguments, reader: block)
+    if !function.blocks().has(edge.target) { Panic.crash("block ${edge.target.index} is unknown") }
+    for parameter, value in function.blocks().at(edge.target).parameters.zip(passed) {
+      mut registers.values.insert(Computed(node: parameter, position: 0), value)
+    }
+    block = edge.target
+  }
+  interpreter.Ending.Unfinished
+}
+
+fn expect_same_run(function: ssa.Function, schedule: Schedule, first: UInt64, second: UInt64)
+  uses Panic
+{
+  var memory = objects.Memory.empty()
+  let target = (mut memory.allocate(8)).expect("the target fits")
+  (mut memory.write(target, List.filled(9, count: 8))).expect("the target is live")
+  let arguments = [target.address, first, second].map(values.word)
+  var program = interpreter.Program.empty()
+  mut program.add(entry, copy function)
+  let expected = interpreter.run(
+    program, fn(_, _, _) { Ok(interpreter.Answer.Stopped) }, copy memory, entry, arguments, step_limit: 1000,
+  )
+  if expected.ending is Faulted(..) { return }
+  let initial_object_count = memory.object_count()
+  let ending = run_in_order(function, schedule, mut memory, arguments)
+  let actual = interpreter.Run(own ending, calls: copy expected.calls, own memory, initial_object_count)
+  if comparison.find_difference(expected, actual) is Some(_) {
+    Panic.crash("the scheduled function behaves differently with ${first} and ${second}: ${describe(schedule)}")
+  }
+}
+
+fn list_order(schedule: Schedule) -> List[List[UInt64]]
+  uses Panic
+{
+  List.generate(schedule.block_count(), fn(block) { schedule.order(tables.Id(block)).map(fn(node) { node.index }) })
+}
+
+fn describe(schedule: Schedule) -> String
+  uses Panic
+{
+  list.join(list_order(schedule).map(fn(nodes) { list.join(nodes.map(fn(node) { "${node}" }), " ") }), " | ")
+}
+
+fn expect_order(nodes: List[ssa.Node], blocks: List[ssa.Block], expected: List[List[UInt64]])
+  uses Panic
+{
+  let function = define(nodes, blocks)
+  let scheduled = schedule(function)
+  let firsts: List[UInt64] = [1, 2, 7]
+  let seconds: List[UInt64] = [0, 1, 2, 9]
+  for first in firsts { for second in seconds { expect_same_run(function, scheduled, first, second) } }
+  if list_order(scheduled) != expected { Panic.crash("the schedule is ${describe(scheduled)}") }
+}
+
+test "a node that one branch reads is computed in it" uses Panic {
+  let blocks = [branching([], [], 3, yes: way(1), no: way(2)), returning([], value: 4), returning([], value: 1)]
+  expect_order([multiply(1, 2)], blocks, expected: [[3], [4], []])
+}
+
+test "a node that both branches read is computed once before them" uses Panic {
+  let blocks = [branching([], [], 3, yes: way(1), no: way(2)), returning([], value: 4), returning([5], value: 1)]
+  expect_order([multiply(1, 2), store(4)], blocks, expected: [[4, 3], [], [5]])
+}
+
+test "a node that only two cold blocks read is computed in each of them" uses Panic {
+  let stopping = fn(effect: UInt64, call: UInt64) { block([], [effect, call], ssa.ExitKind.Unreachable, [], []) }
+  let blocks = [
+    branching([], [], 3, yes: way(1), no: way(2)), stopping(5, 7), branching([], [], 9, yes: way(3), no: way(4)), stopping(6, 8),
+    returning([], value: 1),
+  ]
+  expect_order([multiply(1, 2), store(4), store(4), call(), call(), is_below(2, 1)], blocks, expected: [[3], [4, 5, 7], [9], [4, 6, 8], []])
+}
+
+test "a node whose operands a loop keeps is computed before the loop" uses Panic {
+  let nodes = [parameter(), multiply(1, 2), constant(1), add(4, 6), add(7, 5), is_below(8, 2)]
+  let blocks = [
+    jumping([], [], Way(target: 1, arguments: [1])),
+    branching([4], [], 9, yes: Way(target: 1, arguments: [8]), no: way(2)), returning([], value: 8),
+  ]
+  expect_order(nodes, blocks, expected: [[5, 6], [7, 8, 9], []])
+}
+
+test "a parameter is updated after its other readers" uses Panic {
+  let nodes = [parameter(), parameter(), constant(1), add(4, 6), add(5, 4), is_below(4, 2)]
+  let blocks = [
+    jumping([], [], Way(target: 1, arguments: [1, 1])),
+    branching([4, 5], [], 9, yes: Way(target: 1, arguments: [7, 8]), no: way(2)), returning([], value: 5),
+  ]
+  expect_order(nodes, blocks, expected: [[6], [8, 9, 7], []])
+}
+
+test "a sum and the check of its overflow stay in one block" uses Panic {
+  let check = meaning.Comparison.SignedOverflow(operator: meaning.CheckedOperator.Add, width: scalar.Width.Bits64)
+  let stopping = block([], [6, 7], ssa.ExitKind.Unreachable, [], [])
+  let blocks = [branching([], [], 5, yes: way(1), no: way(2)), own stopping, returning([], value: 4)]
+  expect_order([add(1, 2), compare(check, 1, 2), store(4), call()], blocks, expected: [[4, 5], [6, 7], []])
+}
+
+test "selects with one condition stand together" uses Panic {
+  let choose = fn(yes: UInt64, no: UInt64) { node(ssa.Operator.Select(word), [3, yes, no]) }
+  let nodes = [choose(1, 2), multiply(1, 2), choose(2, 1), add(4, 5), add(7, 6)]
+  expect_order(nodes, [returning([], value: 8)], expected: [[3, 4, 6, 5, 7, 8]])
+}
+
+test "the tallest operand is computed first" uses Panic {
+  let nodes = [add(1, 1), multiply(1, 2), add(5, 1), multiply(4, 6)]
+  expect_order(nodes, [returning([], value: 7)], expected: [[5, 6, 4, 7]])
+}
+
+test "a sum that only the block after its check reads is computed before the check" uses Panic {
+  let check = meaning.Comparison.SignedOverflow(operator: meaning.CheckedOperator.Add, width: scalar.Width.Bits64)
+  let stopping = block([], [6], ssa.ExitKind.Unreachable, [], [])
+  let blocks = [branching([], [], 4, yes: way(1), no: way(2)), own stopping, returning([], value: 5)]
+  expect_order([compare(check, 1, 2), add(1, 2), call()], blocks, expected: [[5, 4], [6], []])
+}
+
+test "a difference that one side of its comparison reads is computed with the comparison" uses Panic {
+  let blocks = [branching([], [], 3, yes: way(1), no: way(2)), returning([], value: 4), returning([], value: 1)]
+  expect_order([binary(meaning.IntegerBinary.Subtract, 2, 1)], blocks, expected: [[4, 3], [], []])
+}
