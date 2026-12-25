@@ -102,98 +102,110 @@ internal fn Copies.locate(self, original: ssa.BlockId) -> ssa.BlockId {
   ssa.BlockId(self.positions.get(original.index).unwrap_or(original.index))
 }
 
-internal type BlockCopy(names: Map[ssa.ValueId, ssa.ValueId], places: Map[ssa.BlockId, ssa.BlockId])
+internal type Decision(block: ssa.BlockId, holds: Bool)
 
-internal fn BlockCopy.original() -> BlockCopy {
-  BlockCopy(names: [:], places: [:])
-}
-
-fn BlockCopy.rename(self, value: ssa.ValueId) -> ssa.ValueId {
-  self.names.get(value).unwrap_or(value)
-}
-
-internal fn BlockCopy.place_of(self, block: ssa.BlockId) -> ssa.BlockId {
-  self.places.get(block).unwrap_or(block)
-}
-
-fn Copies.define_anew(mut self, copied: mut BlockCopy, value: ssa.ValueId) {
+fn Copies.define_anew(mut self, names: mut Map[ssa.ValueId, ssa.ValueId], value: ssa.ValueId) {
   let Some(defined) = copy self.values.values().get(value.index) else { return }
-  mut copied.names.insert(value, mut self.values.add(own defined))
+  mut names.insert(value, mut self.values.add(own defined))
 }
 
-fn Copies.name_members(mut self, copied: mut BlockCopy, set: UInt64) {
+fn Copies.name_members(mut self, names: mut Map[ssa.ValueId, ssa.ValueId], set: UInt64) {
   let Some(members) = copy self.members.get(set) else { return }
   for member in members {
     let Some(operation) = self.values.operation_of(member) else { continue }
-    let renamed = ssa.rename_operation(operation, fn(operand) { copied.rename(operand) })
-    mut copied.names.insert(member, mut self.values.compute(own renamed))
+    let renamed = ssa.rename_operation(operation, fn(operand) { names.get(operand).unwrap_or(operand) })
+    mut names.insert(member, mut self.values.compute(own renamed))
   }
 }
 
-fn rename_copied(block: own ssa.Block, copied: BlockCopy) -> ssa.Block {
+fn rename_copied(block: own ssa.Block, names: Map[ssa.ValueId, ssa.ValueId]) -> ssa.Block {
   var renamed = own block
-  ssa.rename_block(
-    mut renamed, rename_use: fn(value) { copied.rename(value) }, rename_definition: fn(value) { copied.rename(value) },
-  )
+  let rename = fn(value: ssa.ValueId) { names.get(value).unwrap_or(value) }
+  ssa.rename_block(mut renamed, rename_use: rename, rename_definition: rename)
   own renamed
 }
 
-internal fn Copies.copy_blocks(mut self, set: UInt64, indices: List[UInt64]) -> BlockCopy {
-  var copied = BlockCopy.original()
-  for index in indices {
-    let Some(block) = copy self.blocks.get(index) else { continue }
-    for parameter in block.parameters { mut self.define_anew(mut copied, parameter) }
-    for step in block.steps {
-      for scalar_index in 0..step.defined_scalar_count() { mut self.define_anew(mut copied, step.defined_scalar(scalar_index)) }
-      let footprint = footprints.trace(step)
-      for position in 0..footprint.length() {
-        if footprint.access(position).defined() is Some(contents) { mut self.define_anew(mut copied, contents) }
-      }
+fn Copies.name_definitions(mut self, names: mut Map[ssa.ValueId, ssa.ValueId], steps: List[ssa.Step]) {
+  for step in steps {
+    for scalar_index in 0..step.defined_scalar_count() { mut self.define_anew(mut names, step.defined_scalar(scalar_index)) }
+    let footprint = footprints.trace(step)
+    for position in 0..footprint.length() {
+      if footprint.access(position).defined() is Some(contents) { mut self.define_anew(mut names, contents) }
     }
   }
-  mut self.name_members(mut copied, set)
+}
+
+internal fn Copies.copy_blocks(
+  mut self, set: UInt64, indices: List[UInt64], decisions: List[Decision],
+) -> Result[List[ssa.BlockId], ssa.Violation] {
+  var names: Map[ssa.ValueId, ssa.ValueId] = [:]
+  var copied: Map[ssa.BlockId, ssa.BlockId] = [:]
+  var copies: List[ssa.BlockId] = []
+  for index in indices {
+    let Some(block) = copy self.blocks.get(index) else { return Err(ssa.Violation.UnknownReference(ssa.BlockId(index))) }
+    for parameter in block.parameters { mut self.define_anew(mut names, parameter) }
+    mut self.name_definitions(mut names, block.steps)
+    let copy_of_block = ssa.BlockId(self.blocks.length() + copies.length())
+    mut copied.insert(ssa.BlockId(index), copy_of_block)
+    mut copies.push(copy_of_block)
+  }
+  mut self.name_members(mut names, set)
+  var added: List[ssa.Block] = List.with_capacity(copies.length())
   for index in indices {
     let Some(block) = copy self.blocks.get(index) else { continue }
-    mut copied.places.insert(ssa.BlockId(index), ssa.BlockId(self.blocks.length()))
-    mut self.blocks.push(rename_copied(own block, copied))
+    let source = ssa.BlockId(index)
+    var renamed = rename_copied(own block, names)
+    if decisions.find(fn(decision) { decision.block == source }) is Some(decision) {
+      renamed.terminator = decide(renamed.terminator, decision.holds)
+    }
+    for position in 0..renamed.terminator.edge_count() {
+      let target = renamed.terminator.edge(position).target
+      if self.sets.owner_of(target) == Some(set) && !copied.contains_key(target) {
+        return Err(ssa.Violation.UncopiedTarget(source, target))
+      }
+    }
+    renamed.terminator = retarget(renamed.terminator, change: fn(target) { copied.get(target).unwrap_or(target) })
+    mut added.push(own renamed)
   }
-  own copied
+  mut self.blocks.append(own added)
+  Ok(own copies)
 }
 
 internal fn Copies.repeat_in(mut self, set: UInt64, block: ssa.BlockId, source: ssa.BlockId) {
   let Some(repeated) = copy self.blocks.get(block.index) else { return }
   if source.index >= self.blocks.length() { return }
   let Jump(entering) = copy self.blocks[source.index].terminator else { return }
-  var copied = BlockCopy.original()
+  var names: Map[ssa.ValueId, ssa.ValueId] = [:]
   for position, parameter in repeated.parameters.enumerate() {
-    if entering.arguments.get(position) is Some(argument) { mut copied.names.insert(parameter, argument) }
+    if entering.arguments.get(position) is Some(argument) { mut names.insert(parameter, argument) }
   }
-  for step in repeated.steps {
-    for scalar_index in 0..step.defined_scalar_count() { mut self.define_anew(mut copied, step.defined_scalar(scalar_index)) }
-    let footprint = footprints.trace(step)
-    for position in 0..footprint.length() {
-      if footprint.access(position).defined() is Some(contents) { mut self.define_anew(mut copied, contents) }
-    }
-  }
-  mut self.name_members(mut copied, set)
-  let (steps, terminator, ..) = rename_copied(own repeated, copied)
+  mut self.name_definitions(mut names, repeated.steps)
+  mut self.name_members(mut names, set)
+  let (steps, terminator, ..) = rename_copied(own repeated, names)
   if mut self.blocks.get_mut(source.index) is Some(latch) {
     mut latch.steps.append(own steps)
     latch.terminator = own terminator
   }
 }
 
-internal fn Copies.retarget(mut self, block: ssa.BlockId, change: fn(ssa.BlockId) -> ssa.BlockId) {
-  if block.index >= self.blocks.length() { return }
-  self.blocks[block.index].terminator = ssa.map_edges(self.blocks[block.index].terminator, change: fn(edge) {
-    ssa.Edge(target: change(edge.target), arguments: copy edge.arguments)
-  })
+fn retarget(terminator: ssa.Terminator, change: fn(ssa.BlockId) -> ssa.BlockId) -> ssa.Terminator {
+  ssa.map_edges(terminator, change: fn(edge) { ssa.Edge(target: change(edge.target), arguments: copy edge.arguments) })
 }
 
-internal fn Copies.decide(mut self, block: ssa.BlockId, holds: Bool) {
+internal fn Copies.retarget(mut self, block: ssa.BlockId, change: fn(ssa.BlockId) -> ssa.BlockId) {
   if block.index >= self.blocks.length() { return }
-  let Branch(yes, no, ..) = copy self.blocks[block.index].terminator else { return }
-  self.blocks[block.index].terminator = ssa.Terminator.Jump(if holds { yes } else { no })
+  self.blocks[block.index].terminator = retarget(self.blocks[block.index].terminator, change)
+}
+
+fn decide(terminator: ssa.Terminator, holds: Bool) -> ssa.Terminator {
+  let Branch(yes, no, ..) = terminator else { return copy terminator }
+  ssa.Terminator.Jump(if holds { copy yes } else { copy no })
+}
+
+internal fn Copies.decide(mut self, decision: Decision) {
+  let (block, holds) = decision
+  if block.index >= self.blocks.length() { return }
+  self.blocks[block.index].terminator = decide(self.blocks[block.index].terminator, holds)
 }
 
 internal fn Copies.finish(own self, function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
