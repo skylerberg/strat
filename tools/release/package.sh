@@ -8,17 +8,22 @@ fail() {
 
 usage() {
   cat <<EOF
-Usage: package.sh --tag TAG --target TARGET --compiler PATH --output ARCHIVE
+Usage: package.sh --tag TAG --target TARGET --compiler PATH [--host-compiler PATH] --output ARCHIVE
 
 Stages a Strat release archive from the current checkout, exports its prebuilt
 standard library archive, runs the smoketest suite against the staged compiler,
 and writes the compressed tarball to ARCHIVE.
+
+  --host-compiler PATH  Export the library and run the smoketest with this
+                        compiler, which was built from the same checkout, when
+                        the target's compiler does not run on this system.
 EOF
 }
 
 tag=
 target=
 compiler=
+host_compiler=
 output=
 
 while [ "$#" -gt 0 ]; do
@@ -36,6 +41,11 @@ while [ "$#" -gt 0 ]; do
     --compiler)
       [ "$#" -ge 2 ] || fail "--compiler needs a path to the built compiler"
       compiler=$2
+      shift 2
+      ;;
+    --host-compiler)
+      [ "$#" -ge 2 ] || fail "--host-compiler needs a path to a compiler that runs on this system"
+      host_compiler=$2
       shift 2
       ;;
     --output)
@@ -59,6 +69,8 @@ done
 [ -n "$compiler" ] || fail "--compiler is required"
 [ -n "$output" ] || fail "--output is required"
 [ -x "$compiler" ] || fail "compiler is not executable: $compiler"
+host_compiler=${host_compiler:-$compiler}
+[ -x "$host_compiler" ] || fail "compiler is not executable: $host_compiler"
 [ -d standard ] || fail "run package.sh from the repository root (standard/ not found)"
 [ -d smoketest ] || fail "run package.sh from the repository root (smoketest/ not found)"
 
@@ -73,7 +85,7 @@ trap 'exit 1' INT TERM
 package_name="strat-${tag}-${target}"
 stage_dir="${work_dir}/package/${package_name}"
 mkdir -p "${stage_dir}/bin" "${stage_dir}/share/strat"
-cp "$compiler" "${stage_dir}/bin/strat"
+cp "$host_compiler" "${stage_dir}/bin/strat"
 chmod +x "${stage_dir}/bin/strat"
 
 find standard -type f \( -name '*.strat' -o -name '*.c' -o -name '*.h' -o -name strat.toml \) ! -name '*.tests.strat' ! -path '*/.*' ! -path '*/_build/*' | LC_ALL=C sort | while IFS= read -r file; do
@@ -83,14 +95,14 @@ find standard -type f \( -name '*.strat' -o -name '*.c' -o -name '*.h' -o -name 
 done
 
 STRAT_DATABASE="${work_dir}/code-database" \
-  STRAT_STANDARD="${stage_dir}/share/strat/standard" \
-  "${stage_dir}/bin/strat" check --standard --skip-proofs \
+  "${stage_dir}/bin/strat" check -C "${stage_dir}/share/strat/standard" --skip-proofs \
   --export-package "${stage_dir}/share/strat/standard.db"
 
 smoketest_dir="${work_dir}/smoketest"
 cp -R smoketest "$smoketest_dir"
-env -u STRAT_STANDARD "${stage_dir}/bin/strat" test -C "$smoketest_dir"
-env -u STRAT_STANDARD "${stage_dir}/bin/strat" run -C "$smoketest_dir"
+"${stage_dir}/bin/strat" test -C "$smoketest_dir"
+"${stage_dir}/bin/strat" run -C "$smoketest_dir"
+cp "$compiler" "${stage_dir}/bin/strat"
 
 mkdir -p "$(dirname "$output")"
 tar -czf "$output" -C "${work_dir}/package" "$package_name"

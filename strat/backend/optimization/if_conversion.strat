@@ -1,9 +1,12 @@
 use backend.meaning
 use backend.optimization.expressions
 use backend.optimization.recurrences
+use backend.optimization.values as table
+use backend.rules.members
 use backend.scalar
 use backend.ssa
 use backend.ssa.latencies
+use standard.numbers.integers
 
 fn count_use(uses: mut List[UInt64], value: ssa.ValueId)
   ensures uses.length() == old(uses.length())
@@ -36,12 +39,73 @@ fn count_value_uses(code: ssa.Code) -> List[UInt64] {
   own uses
 }
 
-internal fn test_case(
+fn test_case(
   simplifier: mut expressions.Simplifier, scrutinee: ssa.ValueId, width: scalar.Width, bits: UInt64,
 ) -> ssa.ValueId {
   let tested = mut simplifier.values.constant(scalar.Scalar.Integer(width), bits)
   let comparison = meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Equal, width)
   mut simplifier.simplify(ssa.Operation.Compare(comparison, left: scrutinee, right: tested))
+}
+
+fn test_set(
+  simplifier: mut expressions.Simplifier, scrutinee: ssa.ValueId, width: scalar.Width, first: UInt64, last: UInt64,
+  set: UInt64,
+) -> ssa.ValueId {
+  let word = scalar.Width.Bits64
+  let type = scalar.Scalar.Integer(width)
+  let start = mut simplifier.values.constant(type, bits: first)
+  let subtract = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Subtract, width)
+  let offset = mut simplifier.simplify(ssa.Operation.Binary(operator: subtract, left: scrutinee, right: start))
+  let position = if width is Bits64 {
+    offset
+  } else {
+    mut simplifier.simplify(ssa.Operation.Convert(conversion: meaning.Conversion.ZeroExtend(source: width, target: word), value: offset))
+  }
+  let unsigned = scalar.Signedness.Unsigned
+  let shift = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.ShiftRight(unsigned), width: word)
+  let bits = mut simplifier.values.constant(meaning.word, bits: set)
+  let shifted = mut simplifier.simplify(ssa.Operation.Binary(operator: shift, left: bits, right: position))
+  let mask = mut simplifier.values.constant(meaning.word, bits: 1)
+  let conjoin = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.And, width: word)
+  let bit = mut simplifier.simplify(ssa.Operation.Binary(operator: conjoin, left: shifted, right: mask))
+  let zero = mut simplifier.values.constant(meaning.word, bits: 0)
+  let differs = meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.NotEqual, width: word)
+  let is_member = mut simplifier.simplify(ssa.Operation.Compare(comparison: differs, left: bit, right: zero))
+  let limit = mut simplifier.values.constant(type, bits: integers.wrapping_subtract(last, first))
+  let at_most = meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.LessOrEqual(unsigned), width)
+  let is_near = mut simplifier.simplify(ssa.Operation.Compare(comparison: at_most, left: offset, right: limit))
+  let both = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.And, width: scalar.Width.Bits8)
+  mut simplifier.simplify(ssa.Operation.Binary(operator: both, left: is_near, right: is_member))
+}
+
+fn test_group(
+  simplifier: mut expressions.Simplifier, scrutinee: ssa.ValueId, width: scalar.Width, group: members.Group,
+) -> ssa.ValueId {
+  let (first, last, shape, ..) = group
+  match shape {
+    Set(bits) => test_set(mut simplifier, scrutinee, width, first, last, set: bits)
+    Run if first == last => test_case(mut simplifier, scrutinee, width, bits: first)
+    Run => mut simplifier.test_interval(table.test_between(scrutinee, width, first, last))
+  }
+}
+
+internal fn test_members(
+  simplifier: mut expressions.Simplifier, scrutinee: ssa.ValueId, width: scalar.Width, listed: List[UInt64],
+) -> ssa.ValueId {
+  let values = listed.sorted()
+  var is_member = mut simplifier.values.constant(meaning.truth, bits: 0)
+  let either = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Or, width: scalar.Width.Bits8)
+  var start: UInt64 = 0
+  while start < values.length()
+    invariant start <= values.length()
+    decreases values.length() - start
+  {
+    let group = members.take_group(values[start..])
+    let is_in_group = test_group(mut simplifier, scrutinee, width, group)
+    is_member = mut simplifier.simplify(ssa.Operation.Binary(operator: either, left: is_member, right: is_in_group))
+    start += group.count
+  }
+  is_member
 }
 
 let max_selects: UInt64 = 4
@@ -116,7 +180,7 @@ fn measure_cycles_ahead(values: List[ssa.Value], use_counts: List[UInt64], choic
     }
     if examined == max_examined_operations { return None }
     examined += 1
-    if !reading.alternatives.all(fn(reads) { reads }) { cycles += latencies.cycles_of(operation) }
+    if !reading.alternatives.all(fn(reads) { reads }) { cycles += latencies.cycles_of(values, operation) }
     for position in 0..operation.operand_count() {
       mut pending.push(Pending(value: operation.operand(position), alternatives: copy reading.alternatives))
     }
@@ -207,19 +271,24 @@ fn select_branch_edge(
   Some(ssa.Edge(target: yes.target, own arguments))
 }
 
+fn list_values_of(cases: List[ssa.SwitchCase], edge: ssa.Edge) -> List[UInt64] {
+  cases.filter(fn(case) { case.edge == edge }).map(fn(case) { case.value })
+}
+
 fn select_switch_edge(
   simplifier: mut expressions.Simplifier, scrutinee: ssa.ValueId, cases: List[ssa.SwitchCase], otherwise: ssa.Edge,
 ) -> Option[ssa.Edge] {
   let width = simplifier.values.table.width_of(scrutinee)?
   var arguments = copy otherwise.arguments
-  for case in cases.reversed() {
+  let edges = cases.map(fn(case) { copy case.edge }).distinct()
+  for edge in edges.reversed() {
     var is_case: Option[ssa.ValueId] = None
-    for position, argument in case.edge.arguments.enumerate() {
+    for position, argument in edge.arguments.enumerate() {
       if position < arguments.length() && argument != arguments[position] {
         let type = ssa.find_scalar_type(simplifier.defined(), argument)?
         let condition = match is_case {
           Some(tested) => tested
-          None => test_case(mut simplifier, scrutinee, width, bits: case.value)
+          None => test_members(mut simplifier, scrutinee, width, listed: list_values_of(cases, edge))
         }
         is_case = Some(condition)
         arguments[position] = mut simplifier.simplify(

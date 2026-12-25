@@ -6,7 +6,9 @@ use backend.optimization.values as table
 use backend.rules
 use backend.rules.bits
 use backend.rules.division
+use backend.rules.intervals
 use backend.rules.orders
+use backend.rules.quotients
 use backend.rules.words
 use backend.scalar
 use backend.ssa
@@ -62,6 +64,73 @@ fn Simplifier.compare_integers(
   let bound = mut self.values.constant(scalar.Scalar.Integer(width), bits: test.constant)
   let equality = if test.is_equal { meaning.IntegerComparison.Equal } else { meaning.IntegerComparison.NotEqual }
   mut self.compute_comparison(equality, width, left: if test.tests_left { left } else { right }, right: bound)
+}
+
+fn Simplifier.compare_with(
+  mut self, comparison: meaning.IntegerComparison, width: scalar.Width, value: ssa.ValueId, constant: UInt64, is_left: Bool,
+) -> ssa.ValueId {
+  let bound = mut self.values.constant(scalar.Scalar.Integer(width), bits: constant)
+  let (left, right) = if is_left { (bound, value) } else { (value, bound) }
+  mut self.compare_integers(comparison, width, left, right)
+}
+
+internal fn Simplifier.test_interval(mut self, test: table.IntervalTest) -> ssa.ValueId {
+  let (tested, width, interval) = test
+  let unsigned = scalar.Signedness.Unsigned
+  match interval.choose_test(width) {
+    Always => mut self.truth(true)
+    Compares(comparison, constant, is_left) => mut self.compare_with(comparison, width, tested, constant, is_left)
+    FitsWidth(source, is_inside) => {
+      let truncated = mut self.convert(meaning.Conversion.TruncateInteger(source: width, target: source), tested)
+      let extended = mut self.convert(meaning.Conversion.SignExtend(source, target: width), truncated)
+      let comparison = if is_inside { meaning.IntegerComparison.Equal } else { meaning.IntegerComparison.NotEqual }
+      mut self.compare_integers(comparison, width, extended, tested)
+    }
+    IsNear(start, reach, is_inside) => {
+      let first = mut self.values.constant(scalar.Scalar.Integer(width), bits: start)
+      let distance = mut self.integer(meaning.IntegerBinary.Subtract, width, left: tested, right: first)
+      let comparison = if is_inside { meaning.IntegerComparison.LessOrEqual(unsigned) } else { meaning.IntegerComparison.Less(unsigned) }
+      mut self.compare_with(comparison, width, distance, constant: reach, is_left: !is_inside)
+    }
+  }
+}
+
+fn Simplifier.find_interval_test(self, truth: ssa.ValueId) -> Option[table.IntervalTest] {
+  let Compare(comparison: OfIntegers(comparison, width), left, right) = self.values.table.operation_of(truth)? else { return None }
+  table.find_interval_test(self.defined(), comparison, width, left, right)
+}
+
+type Connective: meaning.IntegerBinary.And | meaning.IntegerBinary.Or
+
+fn Simplifier.join_tests(mut self, connective: Connective, left: ssa.ValueId, right: ssa.ValueId) -> Option[ssa.ValueId] {
+  let first = self.find_interval_test(left)?
+  let second = self.find_interval_test(right)?
+  if first.tested != second.tested || first.width != second.width { return None }
+  match first.interval.combine(first.width, second.interval, is_union: connective is Or)? {
+    Nothing => Some(mut self.truth(false))
+    Within(interval) => Some(mut self.test_interval(first with (interval: interval)))
+  }
+}
+
+fn Simplifier.join_chained_tests(
+  mut self, connective: Connective, left: ssa.ValueId, right: ssa.ValueId, depth: UInt64,
+) -> Option[ssa.ValueId]
+  decreases depth
+{
+  if mut self.join_tests(connective, left, right) is Some(joined) { return Some(joined) }
+  if depth == 0 { return None }
+  for (chain, test) in [(left, right), (right, left)] {
+    let Some(Binary(operator: OnIntegers(operator, width: Bits8), left: former, right: latter)) = self.values.table.operation_of(chain)
+      else { continue }
+    if operator != connective { continue }
+    for (joining, other) in [(latter, former), (former, latter)] {
+      let Some(joined) = mut self.join_chained_tests(connective, joining, test, depth - 1) else { continue }
+      if mut self.join_chained_tests(connective, other, joined, depth - 1) is Some(whole) { return Some(whole) }
+      let operands = self.order_operands(other, joined)
+      return Some(mut self.integer(connective, scalar.Width.Bits8, operands.left, operands.right))
+    }
+  }
+  None
 }
 
 let max_truth_depth: UInt64 = 3
@@ -260,6 +329,16 @@ fn Simplifier.convert_as_signed(self, conversion: meaning.Conversion, value: ssa
   }
 }
 
+fn Simplifier.is_represented(
+  self, value: ssa.ValueId, source: scalar.Width, target: scalar.Width, signedness: scalar.Signedness,
+) -> Bool {
+  let Some(known) = self.values.bounds_of(value) else { return false }
+  match signedness {
+    Unsigned => known.high <= meaning.maximum_of(source)
+    Signed => source.bytes() < target.bytes() && intervals.represented_by(source, target).decide(target, known) == Some(true)
+  }
+}
+
 fn Simplifier.convert(mut self, conversion: meaning.Conversion, value: ssa.ValueId) -> ssa.ValueId {
   var current_conversion = self.convert_as_signed(conversion, value)
   var current_value = value
@@ -297,6 +376,10 @@ fn Simplifier.convert(mut self, conversion: meaning.Conversion, value: ssa.Value
         current_conversion = meaning.Conversion.TruncateInteger(source: inner_source, target)
         current_value = original
       }
+      ZeroExtend(source, target), TruncateInteger(source: from, ..) if from == target && self.is_represented(original, source, target, scalar.Signedness.Unsigned) =>
+        return original
+      SignExtend(source, target), TruncateInteger(source: from, ..) if from == target && self.is_represented(original, source, target, scalar.Signedness.Signed) =>
+        return original
       _, _ => {}
     }
   }
@@ -305,6 +388,7 @@ fn Simplifier.convert(mut self, conversion: meaning.Conversion, value: ssa.Value
   {
     return folded
   }
+  if current_conversion is IntegerToPointer && mut self.point_into_sum(current_value) is Some(address) { return address }
   let converted = ssa.Operation.Convert(conversion: current_conversion, value: current_value)
   match self.describe_order(converted) {
     Some(function) => mut self.compute_ordered(function, converted)
@@ -384,7 +468,7 @@ internal fn expand_divisions(function: own checker.Function) -> Result[checker.F
   (own shell).close(ssa.Code(values: (own simplifier).into_values(), own blocks))
 }
 
-type Operands(left: ssa.ValueId, right: ssa.ValueId)
+internal type Operands(left: ssa.ValueId, right: ssa.ValueId)
 
 fn Simplifier.order_operands(self, left: ssa.ValueId, right: ssa.ValueId) -> Operands {
   let is_ordered = match self.operand(left).constant, self.operand(right).constant {
@@ -539,7 +623,10 @@ fn Simplifier.simplify_integers(
   let (left, right) = operands
   let replacement = rules.simplify_binary(operator, width, left: self.operand(left), right: self.operand(right))
   if !self.expands_divisions
-    && replacement is Some(UnsignedMultiplyDivide(..) | UnsignedMultiplyRemainder(..))
+    && replacement is Some(
+      UnsignedMultiplyDivide(..) | UnsignedMultiplyRemainder(..) | SignedMultiplyDivide(..) | SignedMultiplyRemainder(..)
+        | SignedPowerOfTwoDivide(..) | SignedPowerOfTwoRemainder(..)
+    )
     && self.operand(right).constant is Some(divisor)
   {
     return mut self.integer(operator, width, left, right: mut self.values.constant(scalar.Scalar.Integer(width), bits: divisor))
@@ -741,6 +828,53 @@ fn Simplifier.reduce_amount(mut self, width: scalar.Width, amount: ssa.ValueId, 
   }
 }
 
+internal type Division: meaning.IntegerBinary.Divide | meaning.IntegerBinary.Remainder
+
+fn without_sign(operator: Division) -> Division {
+  match operator {
+    Divide(_) => meaning.IntegerBinary.Divide(scalar.Signedness.Unsigned)
+    Remainder(_) => meaning.IntegerBinary.Remainder(scalar.Signedness.Unsigned)
+  }
+}
+
+fn Simplifier.divide(mut self, operator: Division, width: scalar.Width, operands: Operands) -> ssa.ValueId {
+  let Some(dividend) = self.values.bounds_of(operands.left) else { return mut self.simplify_integers(operator, width, operands) }
+  let Some(divisor) = self.values.bounds_of(operands.right) else { return mut self.simplify_integers(operator, width, operands) }
+  let reduced = if quotients.ignores_sign(width, dividend, divisor) { without_sign(operator) } else { operator }
+  let is_mask_or_shift = self.operand(operands.right).constant is Some(bits) && integers.count_ones(bits) == 1
+  if reduced is Divide(Unsigned) | Remainder(Unsigned)
+    && quotients.find_dividend_limit(width, dividend, divisor) is Some(limit)
+    && (limit is Divisor || !is_mask_or_shift)
+  {
+    return mut self.divide_below(reduced, width, operands, limit)
+  }
+  mut self.simplify_integers(reduced, width, operands)
+}
+
+internal fn Simplifier.divide_below(
+  mut self, operator: Division, width: scalar.Width, operands: Operands, limit: quotients.DividendLimit,
+) -> ssa.ValueId {
+  let (left: dividend, right: divisor) = operands
+  let type = scalar.Scalar.Integer(width)
+  match operator, limit {
+    Remainder(_), Divisor => dividend
+    Divide(_), Divisor => mut self.values.constant(type, bits: 0)
+    Remainder(_), TwiceDivisor => {
+      let is_below = mut self.compute_comparison(
+        meaning.IntegerComparison.Less(scalar.Signedness.Unsigned), width, left: dividend, right: divisor,
+      )
+      let excess = mut self.integer(meaning.IntegerBinary.Subtract, width, left: dividend, right: divisor)
+      mut self.values.compute(ssa.Operation.Select(type, condition: is_below, yes: dividend, no: excess))
+    }
+    Divide(_), TwiceDivisor => {
+      let is_reached = mut self.compute_comparison(
+        meaning.IntegerComparison.LessOrEqual(scalar.Signedness.Unsigned), width, left: divisor, right: dividend,
+      )
+      mut self.widen_truth(width, is_reached)
+    }
+  }
+}
+
 fn Simplifier.combine_integers(
   mut self,
   operator: meaning.IntegerBinary,
@@ -756,6 +890,7 @@ fn Simplifier.combine_integers(
     let reassociated = mut self.reassociate(operator, width, Operands(left, right: amount))
     return mut self.simplify_integers(operator, width, reassociated)
   }
+  if operator is Divide(_) | Remainder(_) { return mut self.divide(operator, width, Operands(left, right)) }
   if !rules.is_commutative(operator) {
     return mut self.simplify_integers(operator, width, Operands(left, right))
   }
@@ -764,6 +899,12 @@ fn Simplifier.combine_integers(
     && mut self.combine_ordered(operator, width, left, right) is Some(expressed)
   {
     return expressed
+  }
+  if width is Bits8
+    && operator is And | Or
+    && mut self.join_chained_tests(operator, left, right, depth: max_truth_depth) is Some(joined)
+  {
+    return joined
   }
   let ordered = self.order_operands(left, right)
   if operator is And {
@@ -872,7 +1013,15 @@ fn Simplifier.describe_order(self, operation: ssa.Operation) -> Option[orders.Or
     Convert(conversion, value) if conversion is ZeroExtend(..) | SignExtend(..) | TruncateInteger(..) => {
       let (pair, outcomes) = self.order_function_of(value)?
       Some(orders.OrderFunction(
-        pair, outcomes: outcomes.map(fn(bits) { meaning.evaluate_conversion(conversion, bits) }),
+        pair,
+        outcomes: outcomes.map(fn(bits) {
+          match conversion {
+            ZeroExtend(source, target) => meaning.truncate(target, meaning.truncate(source, bits))
+            SignExtend(source, target) => meaning.truncate(target, meaning.to_signed(source, bits).to_unsigned_bits())
+            TruncateInteger(target, ..) => meaning.truncate(target, bits)
+            _ => bits
+          }
+        }),
       ))
     }
     Select(condition, yes, no, ..) => {
@@ -994,6 +1143,12 @@ fn Simplifier.truth(mut self, is_true: Bool) -> ssa.ValueId {
   mut self.values.constant(meaning.truth, bits: if is_true { 1 } else { 0 })
 }
 
+internal fn Simplifier.combine(
+  mut self, operator: meaning.IntegerBinary, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut self.simplify(ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width), left, right))
+}
+
 fn Simplifier.integer(
   mut self,
   operator: meaning.IntegerBinary,
@@ -1001,7 +1156,11 @@ fn Simplifier.integer(
   left: ssa.ValueId,
   right: ssa.ValueId,
 ) -> ssa.ValueId {
-  mut self.values.compute(ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width), left, right))
+  let computed = mut self.values.compute(ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width), left, right))
+  match self.values.bounds_of(computed).and_then(fn(known) { known.constant() }) {
+    Some(bits) => mut self.values.constant(scalar.Scalar.Integer(width), bits)
+    None => computed
+  }
 }
 
 fn Simplifier.operand(self, value: ssa.ValueId) -> rules.Operand
@@ -1066,9 +1225,34 @@ fn Simplifier.find_float_mask(self, precision: meaning.Precision, masked: ssa.Va
   }
 }
 
+type BitChange(operator: meaning.FloatBinary, mask: UInt64)
+
+fn FloatMask.settle_flip(self, precision: meaning.Precision, change: BitChange) -> BitChange
+  cost allocations == 0
+{
+  let (operator, mask) = change
+  if !(operator is ExclusiveOr) { return change }
+  if self.operator is And && (self.bits & mask) == 0 { return BitChange(operator: meaning.FloatBinary.Or, mask) }
+  if self.operator is Or && (~self.bits & mask) == 0 {
+    return BitChange(operator: meaning.FloatBinary.And, mask: meaning.truncate(precision.width(), ~mask))
+  }
+  change
+}
+
 fn Simplifier.combine_float_bits(
   mut self, operator: meaning.FloatBinary, precision: meaning.Precision, value: ssa.ValueId, mask: UInt64,
 ) -> ssa.ValueId {
+  let change = BitChange(operator, mask)
+  mut self.change_float_bits(precision, value, match self.find_float_mask(precision, masked: value) {
+    Some(earlier) => earlier.settle_flip(precision, change)
+    None => change
+  })
+}
+
+fn Simplifier.change_float_bits(
+  mut self, precision: meaning.Precision, value: ssa.ValueId, change: BitChange,
+) -> ssa.ValueId {
+  let (operator, mask) = change
   var bits = mask
   var source = value
   if self.find_float_mask(precision, masked: value) is Some(earlier) {
@@ -1186,6 +1370,34 @@ fn Simplifier.locate(mut self, base: ssa.ValueId, index: ssa.ValueId, stride: UI
   mut self.values.compute(ssa.Operation.ElementAddress(base, index: zero, stride: 1, offset: displacement))
 }
 
+fn Simplifier.find_converted_pointer(self, value: ssa.ValueId) -> Option[ssa.ValueId] {
+  match self.values.table.operation_of(value) {
+    Some(Convert(conversion: PointerToInteger, value: pointer)) => Some(pointer)
+    _ => None
+  }
+}
+
+fn Simplifier.point_into_sum(mut self, sum: ssa.ValueId) -> Option[ssa.ValueId] {
+  let (term, constant) = linear.split(self.defined(), scalar.Width.Bits64, sum)
+  let Some((value: start, factor: 1)) = term else { return None }
+  let addends: Option[(ssa.ValueId, ssa.ValueId)] = match self.values.table.operation_of(start) {
+    Some(Binary(operator: OnIntegers(operator: Add, ..), left, right)) => Some((left, right))
+    _ => None
+  }
+  let base = if self.find_converted_pointer(start) is Some(pointer) {
+    pointer
+  } else if addends is Some((left, right)) && self.find_converted_pointer(left) is Some(pointer) {
+    mut self.locate(pointer, index: right, stride: 1, offset: 0)
+  } else if addends is Some((left, right)) && self.find_converted_pointer(right) is Some(pointer) {
+    mut self.locate(pointer, index: left, stride: 1, offset: 0)
+  } else if start == sum {
+    return None
+  } else {
+    mut self.values.compute(ssa.Operation.Convert(conversion: meaning.Conversion.IntegerToPointer, value: start))
+  }
+  Some(mut self.displace(base, offset: constant))
+}
+
 internal fn Simplifier.displace(mut self, base: ssa.ValueId, offset: UInt64) -> ssa.ValueId {
   let zero = mut self.values.constant(meaning.word, bits: 0)
   mut self.locate(base, index: zero, stride: 1, offset: offset.to_signed_bits())
@@ -1291,12 +1503,24 @@ internal fn Simplifier.simplify(mut self, operation: ssa.Operation) -> ssa.Value
   simplified
 }
 
-internal type Evaluation = Pure(value: ssa.ValueId) | Trapping(expression: ssa.ValueId)
+internal type Evaluation =
+  | Pure(value: ssa.ValueId)
+  | Trapping(expression: ssa.ValueId, operation: ssa.TrappingOperation)
+
+fn describe_trap(simplified: ssa.Operation, written: ssa.TrappingOperation) -> ssa.TrappingOperation {
+  match simplified {
+    Binary(operator: OnIntegers(operator: Divide(signedness), width), left, right) =>
+      ssa.TrappingOperation.Divide(signedness, width, dividend: left, divisor: right)
+    Binary(operator: OnIntegers(operator: Remainder(signedness), width), left, right) =>
+      ssa.TrappingOperation.Remainder(signedness, width, dividend: left, divisor: right)
+    _ => written
+  }
+}
 
 internal fn Simplifier.evaluate(mut self, operation: ssa.TrappingOperation) -> Evaluation {
   let expression = mut self.simplify(operation.expression())
   if self.values.table.operation_of(expression) is Some(simplified) && ssa.may_trap(self.defined(), simplified) {
-    Evaluation.Trapping(expression)
+    Evaluation.Trapping(expression, operation: describe_trap(simplified, operation))
   } else {
     Evaluation.Pure(expression)
   }

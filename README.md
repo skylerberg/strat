@@ -44,38 +44,54 @@ checkout's root:
 strat build --skip-proofs -C strat/driver
 ```
 
-`strat` uses the standard library installed beside it, unless
-`STRAT_STANDARD` names another, so the released compiler builds with the
-standard library that it was released with. The compiler is written to
-`strat/driver/driver`, which has no standard library beside it: run it from
-the checkout's root with `STRAT_STANDARD=standard` to give it the checkout's.
+A compiler at `PREFIX/bin` uses the standard library at
+`PREFIX/share/strat/standard`, so the released compiler builds with the
+standard library that it was released with. To build a compiler that uses the
+checkout's standard library, link the library into a prefix of its own:
+
+```sh
+tools/make-toolchain-prefix.sh _build/toolchain
+strat install --skip-proofs --root _build/toolchain --name strat strat/driver
+```
+
 `--skip-proofs` skips the proofs, which `strat check -C strat/driver` runs.
 CI builds the compiler the same way, from the latest release.
 
 ## Cutting a release
 
-Pushing a `v*` tag triggers the Release workflow to build both `linux-x86_64`
-and `macos-arm64` archives and publish the GitHub release. When GitHub cannot
-supply macOS runners, run `release.sh` on an Apple Silicon Mac:
+Push a `v*` tag on a commit of `main`:
 
 ```sh
-./release.sh v0.0.49
+git tag v0.0.98 origin/main
+git push origin v0.0.98
 ```
 
-`release.sh` builds and packages `macos-arm64` locally via
-`tools/release/package.sh`, retrieves `linux-x86_64` from the Release workflow
-(dispatching it with `skip_macos=true` for a new tag or reusing and cancelling
-an existing run for an already-pushed tag), publishes the release via
-`tools/release/publish.sh`, and installs it with `install.sh`.
+The Release workflow builds the `linux-x86_64` and `macos-arm64` archives on
+Linux and publishes the release. It builds both compilers with the latest
+release, and it compiles C for macOS with the headers of `tools/macos-sysroot`.
+Both archives hold the same prebuilt standard library. A job on macOS then runs
+the smoketest with the macOS compiler. Publication does not wait for this job,
+because GitHub cannot always supply a macOS runner.
+
+If the code that the latest release generates is wrong, build with an earlier
+one:
+
+```sh
+gh workflow run release.yml -f tag=v0.0.98 -f bootstrap=v0.0.96
+```
+
+`-f publish=false` builds the archives without publishing them.
 
 `tools/release/check_glibc.sh` rejects a Linux compiler that requires a glibc
 newer than 2.34. CI runs it on each pull request, and `package.sh` runs it on
 each Linux release.
 
-Before publication, both paths run CI on `main` with the Linux archive
-and verify its checksum. CI saves the code databases for the stage1 build,
-compiler proofs, compiler tests, and integration runner. A push to `main`
-does not cancel this run. Publication waits for all four caches.
+Before publication, the workflow runs all of CI on `main` with the Linux archive
+and verify its checksum. In this run the new release builds the compiler, and
+that compiler proves the standard library and the compiler and runs the tests.
+A release that generates wrong code for the compiler is therefore not
+published. The run also saves the code databases that CI starts from. A push to
+`main` does not cancel it.
 
 ## The site
 
@@ -126,10 +142,10 @@ blocks. It skips a change that edits only the other files of `site/`.
 | `tools/strat-lint/` | Reports lint findings and fixes them |
 | `tools/strat-recheck/` | Checks each definition by itself against the code database and compares the result with the full check |
 | `tools/strat-show/` | Prints the signatures of a package, module, type, or definition |
+| `tools/make-toolchain-prefix.sh` | Links the checkout's standard library into a prefix for a compiler or a tool built from the checkout |
 | `tools/macos-sysroot/` | The headers and the stub of `libSystem` that build programs for macOS on another system |
 | `tools/release/` | Shared archive packaging and GitHub release publishing scripts |
 | `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
 | `site/` | The pages of strat-lang.org and the script that builds them |
 | `install.sh` | Installs a release |
-| `release.sh` | Cuts a release using a local `macos-arm64` build and CI's `linux-x86_64` build |
 | [GUIDE.md](GUIDE.md) | A guide to writing Strat |

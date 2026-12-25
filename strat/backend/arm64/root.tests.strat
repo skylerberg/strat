@@ -17,7 +17,6 @@ use backend.examples
 use backend.meaning
 use backend.object
 use backend.registers
-use backend.routines as runtime_routines
 use backend.scalar
 use backend.selection.calls
 use backend.selection.frame_layout
@@ -138,7 +137,7 @@ test "a new stack enters its function through a frame pointer of zero" uses Pani
 
 test "the register allocator accepts the constraints of every example" uses Panic {
   for draft in [
-    examples.lower_list_push(),
+    examples.lower_list_push(examples.AllocatorUse.Calls),
     examples.lower_row_sum(loads_row_once: false),
     examples.lower_locked_read(examples.LoadPlacement.InsideLock),
     examples.lower_task_group(examples.ReadTime.AfterJoin),
@@ -152,21 +151,51 @@ fn describe_allocated(program: own machine.Program) -> List[block_layout.Block]
   uses Panic
   ensures block_layout.are_connected(result)
 {
-  let (problem, ..) = expect_separated(own program, callee_saved: conventions.native.preserved)
+  let (problem, code, ..) = expect_separated(own program, callee_saved: conventions.native.preserved)
   let allocation = registers.allocate(problem).expect("the allocation succeeds")
-  block_layout.describe_blocks(allocation)
+  block_layout.describe_blocks(allocation, jumps_indirectly: fn(block) { code[block].exit is Table(_) })
 }
 
 test "the layout of a selected loop tests its condition once, after its body" uses Panic {
   let described = describe_allocated(select_sample(examples.lower_row_sum(loads_row_once: true), platform.Os.Macos, modern_features))
-  assert !described.any(fn(block) { block.is_empty })
+  assert !described.any(fn(block) { block.exit is Forwarding })
   assert block_layout.arrange(described).order == [0, 2, 1, 3]
+}
+
+fn branch_past_cold_call() -> ssa.Draft
+  uses Panic
+{
+  var sample = Sample.with_signature([word], [], signature.Convention.Native)
+  let value = mut sample.parameter(word)
+  let bound = mut sample.integer(word, bits: 9)
+  let condition = mut sample.compare(meaning.IntegerComparison.Less(scalar.Signedness.Unsigned), value, bound)
+  let (entry, contents) = (sample.entry, sample.contents)
+  let calling = mut sample.builder.add_block()
+  let testing = mut sample.builder.add_block()
+  let first = mut sample.builder.add_block()
+  let second = mut sample.builder.add_block()
+  let branch_to = fn(yes: ssa.BlockId, no: ssa.BlockId) {
+    ssa.Terminator.Branch(condition, yes: ssa.Edge(target: yes, arguments: []), no: ssa.Edge(target: no, arguments: []))
+  }
+  mut sample.builder.finish_block(entry, branch_to(calling, testing))
+  mut sample.builder.finish_block(testing, branch_to(first, second))
+  mut sample.builder.finish_block(first, ssa.Terminator.Return(values: [], contents: [contents]))
+  mut sample.builder.finish_block(second, ssa.Terminator.Return(values: [], contents: [contents]))
+  let described = examples.describe_as(signature.Convention.Cold, [word], [])
+  sample.entry = calling
+  mut sample.call(examples.define_function(symbol.Symbol.Item(high: 1, low: 2), own described), [value], results: [])
+  own sample.finish([])
+}
+
+test "a cold block that precedes hot blocks in the flow lies behind them" uses Panic {
+  let described = describe_allocated(select_sample(branch_past_cold_call(), platform.Os.Macos, modern_features))
+  assert block_layout.arrange(described).order == [0, 2, 3, 4, 1]
 }
 
 test "the layout sees every target of a selected switch" uses Panic {
   let described = describe_allocated(select_switch([0, 100], has_one_target: false))
   assert described[0].successors.length() == 3
-  assert described.all(fn(block) { block.successors.all(fn(target) { target < described.length() }) })
+  assert described.all(fn(block) { block.successors.all(fn(edge) { edge.target < described.length() }) })
 }
 
 fn generate_words(draft: own ssa.Draft) -> List[UInt32]
@@ -993,6 +1022,24 @@ test "a branch on a value that no comparison defines tests the register" uses Pa
   assert program.blocks[0].exit is Conditional(test: OnZero(is_zero: false, ..), ..)
 }
 
+test "the test whether a word is a sign-extended half compares it with its own extension" uses Panic {
+  var sample = Sample.with_signature([word], [byte], signature.Convention.Native)
+  let whole = mut sample.parameter(word)
+  let (narrow, wide) = (scalar.Width.Bits32, scalar.Width.Bits64)
+  let half = mut sample.builder.compute(
+    ssa.Operation.Convert(conversion: meaning.Conversion.TruncateInteger(source: wide, target: narrow), value: whole),
+  )
+  let extended = mut sample.builder.compute(
+    ssa.Operation.Convert(conversion: meaning.Conversion.SignExtend(source: narrow, target: wide), value: half),
+  )
+  let fits = mut sample.compare(meaning.IntegerComparison.Equal, extended, whole)
+  let words = select_words(own sample.finish([fits]))
+  let compare_with_extension: UInt32 = 0xEB20_C01F
+  let extend_half: UInt32 = 0x9340_7C00
+  assert words.count_where(fn(encoded) { (encoded & 0xFFE0_FC1F) == compare_with_extension }) == 1
+  assert !words.any(fn(encoded) { (encoded & 0xFFFF_FC00) == extend_half })
+}
+
 test "a branch on another comparison tests the flags" uses Panic {
   let exit = select_branch_test(meaning.IntegerComparison.Less(scalar.Signedness.Unsigned), 9, mask: None)
   assert exit is Conditional(test: OnFlags(condition), ..) && condition == machine.unsigned_lower
@@ -1027,7 +1074,7 @@ test "a division stays in the block that proves its divisor" uses Panic {
 }
 
 test "an edge that passes a register from a branch has a block of its own" uses Panic {
-  let program = select_sample(examples.lower_list_push(), platform.Os.Macos, modern_features)
+  let program = select_sample(examples.lower_list_push(examples.AllocatorUse.Calls), platform.Os.Macos, modern_features)
   assert program.blocks.length() == 4
   assert program.blocks[1].exit is Goto(target: 3, ..)
 }
@@ -1151,7 +1198,7 @@ test "a block that never returns computes its own static addresses" uses Panic {
   mut sample.builder.finish_block(failing, ssa.Terminator.Unreachable(contents: [write.output]))
   mut sample.builder.finish_block(returning, ssa.Terminator.Return(values: [], contents: [write.input]))
   let program = select_sample(finish_draft(own sample.builder), platform.Os.Macos, modern_features)
-  assert list_words(program.blocks[2])[0] == machine.page_address
+  assert list_words(program.blocks[failing.index])[0] == machine.page_address
 }
 
 fn linear_choose_site(
@@ -2545,55 +2592,6 @@ test "arm64 wires callee-saved registers into the register allocation problem" u
   assert (separation.problem.callee_saved & registers.mask_of(registers.PhysicalRegister(48))) == 0
 }
 
-test "tail-position Free before Return([]) lowers to TailCall to the routine that frees a buffer" uses Panic {
-  var sample = Sample.with_signature([scalar.Scalar.Pointer], [], signature.Convention.Native)
-  let address = mut sample.parameter(scalar.Scalar.Pointer)
-  let bytes = mut sample.builder.compute(ssa.Operation.Constant(type: scalar.Scalar.Integer(scalar.Width.Bits64), bits: 8))
-  mut sample.builder.add_step(sample.entry, ssa.Step.Free(address, bytes, contents: sample.contents, site: None))
-  var builder = own sample.builder
-  mut builder.finish_block(sample.entry, ssa.Terminator.Return(values: [], contents: []))
-  let checked = check_sample(finish_draft(own builder))
-  let program = select_program_with_clobbers(
-    place(own checked),
-    platform.Os.Macos,
-    modern_features,
-    callee_clobbers: [:],
-  ).expect("selected")
-  let free_symbol = runtime_routines.free_buffer
-  assert !program.blocks[0].code.any(fn(located) {
-    located.instruction.words.any(fn(item) { item.bits == machine.branch_with_link })
-  })
-  assert match program.blocks[0].exit {
-    TailCall(target: Symbol(Defined(target_symbol)), ..) => target_symbol == free_symbol
-    _ => false
-  }
-}
-
-test "tail-position Free before Jump to empty Return([]) block lowers to TailCall to the routine that frees a buffer" uses Panic {
-  var sample = Sample.with_signature([scalar.Scalar.Pointer], [], signature.Convention.Native)
-  let address = mut sample.parameter(scalar.Scalar.Pointer)
-  let exit_block = mut sample.builder.add_block()
-  let bytes = mut sample.builder.compute(ssa.Operation.Constant(type: scalar.Scalar.Integer(scalar.Width.Bits64), bits: 8))
-  mut sample.builder.add_step(sample.entry, ssa.Step.Free(address, bytes, contents: sample.contents, site: None))
-  mut sample.builder.finish_block(sample.entry, ssa.Terminator.Jump(ssa.Edge(target: exit_block, arguments: [])))
-  mut sample.builder.finish_block(exit_block, ssa.Terminator.Return(values: [], contents: []))
-  let checked = check_sample(finish_draft(own sample.builder))
-  let program = select_program_with_clobbers(
-    place(own checked),
-    platform.Os.Macos,
-    modern_features,
-    callee_clobbers: [:],
-  ).expect("selected")
-  let free_symbol = runtime_routines.free_buffer
-  assert !program.blocks[0].code.any(fn(located) {
-    located.instruction.words.any(fn(item) { item.bits == machine.branch_with_link })
-  })
-  assert match program.blocks[0].exit {
-    TailCall(target: Symbol(Defined(target_symbol)), ..) => target_symbol == free_symbol
-    _ => false
-  }
-}
-
 test "SymbolAddress passed to a Cold call inside a loop is materialized only in the cold block" uses Panic {
   var sample = Sample.with_signature([word], [], signature.Convention.Native)
   let limit = mut sample.parameter(word)
@@ -3380,4 +3378,16 @@ test "an absolute value and a negation are one instruction without a mask" uses 
   assert select_sign_operations(double, meaning.FloatBinary.And, mask: 0x7FFF_FFFF_FFFF_FFFF) == [0x1E60_C000]
   assert select_sign_operations(single, meaning.FloatBinary.ExclusiveOr, mask: 0x8000_0000) == [0x1E21_4000]
   assert select_sign_operations(double, meaning.FloatBinary.ExclusiveOr, mask: 0x8000_0000_0000_0000) == [0x1E61_4000]
+}
+
+test "an exchange loads both sides of a piece before it stores either" uses Panic {
+  let first = memory_selection.CopyPlace(base: machine.Base.Value(virtual(0)), displacement: 0)
+  let second = memory_selection.CopyPlace(base: machine.Base.Value(virtual(1)), displacement: 0)
+  expect_words(
+    encode_with(memory_selection.exchange_inline(first, second, bytes: 24), [0, 1]),
+    [
+      0x3CC0_001E, 0x3CC0_003F, 0x3C80_001F, 0x3C80_003E,
+      0xFC41_001E, 0xFC41_003F, 0xFC01_001F, 0xFC01_003E,
+    ],
+  )
 }

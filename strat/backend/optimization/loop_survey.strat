@@ -8,6 +8,7 @@ use backend.scalar
 use backend.ssa
 use backend.ssa.graph
 use backend.ssa.value_table
+use standard.numbers.integers
 use standard.ordering
 
 type Motion = Stays | Rises(amount: UInt64) | Falls(amount: UInt64)
@@ -15,6 +16,14 @@ type Motion = Stays | Rises(amount: UInt64) | Falls(amount: UInt64)
 fn describe_motion(width: scalar.Width, advance: UInt64) -> Motion {
   let opposite = meaning.truncate(width, meaning.wrapping_difference(0, advance))
   if advance == 0 { Motion.Stays } else if advance <= opposite { Motion.Rises(advance) } else { Motion.Falls(opposite) }
+}
+
+fn divides_signed(draft: ssa.Draft) -> Bool {
+  let divides = fn(operation: ssa.Operation) {
+    operation is Binary(operator: OnIntegers(operator: Divide(Signed) | Remainder(Signed), ..), ..)
+  }
+  draft.values.any(fn(value) { value is Computed(operation) && divides(operation) })
+    || draft.blocks.any(fn(block) { block.steps.any(fn(step) { step is Trap(operation, ..) && divides(operation.expression()) }) })
 }
 
 internal type Induction(
@@ -31,11 +40,18 @@ internal fn Induction.is_counter(self) -> Bool {
   self.advances is Some(advances) && advances.any(fn(advance) { advance != 0 })
 }
 
+type Entered(joined: bounds.Bounds, passed_count: UInt64)
+
+type SignSearch(
+  entered: Map[ssa.ValueId, Entered], assumed: Set[ssa.ValueId], refuted: Set[ssa.ValueId],
+)
+
 type Survey(
   values: table.Values,
   known: facts.Facts,
   tests: scoped_map.ScopedMap[ssa.ValueId, List[facts.IntegerTest]],
   inductions: Map[ssa.ValueId, Induction],
+  signs: Option[SignSearch],
 )
 
 let max_tests_of_value: UInt64 = 8
@@ -130,11 +146,45 @@ fn Survey.record_back_edge(mut self, header: ssa.Block, edge: ssa.Edge) {
     let Some(width) = self.values.table.width_of(parameter) else { continue }
     let Some(argument) = edge.arguments.get(position) else { continue }
     let returned = self.known.bounds_of(self.values, argument, facts.query_depth).unwrap_or(bounds.unbounded(width))
+    if returned.least < 0 && mut self.signs is Some(signs) && signs.assumed.contains(parameter) {
+      mut signs.refuted.insert(parameter)
+    }
     let earlier = match mut self.inductions.take(parameter) {
       Some(recorded) => own recorded
       None => self.start_induction(parameter, argument, returned)
     }
     mut self.inductions.insert(parameter, self.include_latch(own earlier, width, parameter, argument, returned))
+  }
+}
+
+fn Survey.pass_arguments(mut self, target: ssa.Block, edge: ssa.Edge) {
+  for position, parameter in target.parameters.enumerate() {
+    let Some(width) = self.values.table.width_of(parameter) else { continue }
+    let Some(argument) = edge.arguments.get(position) else { continue }
+    let passed = self.known.bounds_of(self.values, argument, facts.query_depth).unwrap_or(bounds.unbounded(width))
+    if mut self.signs is Some(signs) {
+      let entered = match signs.entered.get(parameter) {
+        Some((joined, passed_count)) =>
+          Entered(joined: joined.join(passed), passed_count: integers.wrapping_add(passed_count, 1))
+        None => Entered(joined: passed, passed_count: 1)
+      }
+      mut signs.entered.insert(parameter, entered)
+    }
+  }
+}
+
+fn Survey.bound_parameters(mut self, block: ssa.Block, forward_edge_count: UInt64, heads_loop: Bool) {
+  for parameter in block.parameters {
+    let Some(width) = self.values.table.width_of(parameter) else { continue }
+    let Some(signs) = mut self.signs else { return }
+    let Some((joined: entered, passed_count)) = copy signs.entered.get(parameter) else { continue }
+    if passed_count != forward_edge_count { continue }
+    if !heads_loop {
+      mut self.values.narrow(parameter, entered)
+    } else if entered.least >= 0 && !signs.refuted.contains(parameter) {
+      mut signs.assumed.insert(parameter)
+      mut self.known.learn_bounds(self.values, parameter, bounds.not_negative(width))
+    }
   }
 }
 
@@ -146,14 +196,20 @@ fn Survey.visit(mut self, blocks: List[ssa.Block], flow: graph.Graph, block: ssa
     mut self.assume_edge(source.terminator, entering[0].position)
   }
   let Some(left) = blocks.get(block.index) else { return }
+  if self.signs is Some(_) {
+    mut self.bound_parameters(left, forward_edge_count: entering.length(), heads_loop: !flow.back_edges(block).is_empty())
+    for step in left.steps {
+      if step is Trap(output, operation) { mut self.known.learn_trap(mut self.values, output, operation) }
+    }
+  }
   for position in 0..left.terminator.edge_count() {
     let edge = left.terminator.edge(position)
-    if edge.target.index > block.index { continue }
-    let Some(header) = blocks.get(edge.target.index) else { continue }
+    let Some(target) = blocks.get(edge.target.index) else { continue }
+    if edge.target.index > block.index && self.signs is None { continue }
     let known = self.known.open_scope()
     let tests = self.tests.open_scope()
     mut self.assume_edge(left.terminator, position)
-    mut self.record_back_edge(header, edge)
+    if edge.target.index > block.index { mut self.pass_arguments(target, edge) } else { mut self.record_back_edge(target, edge) }
     mut self.known.close_scope(known)
     mut self.tests.close_scope(tests)
   }
@@ -161,11 +217,10 @@ fn Survey.visit(mut self, blocks: List[ssa.Block], flow: graph.Graph, block: ssa
 
 type SurveyScope(known: facts.Scope, tests: scoped_map.Scope)
 
-internal fn survey_loops(draft: ssa.Draft, flow: graph.Graph) -> Map[ssa.ValueId, Induction] {
-  if !flow.loops().has_loops() { return [:] }
+fn walk_loops(draft: ssa.Draft, flow: graph.Graph, signs: own Option[SignSearch]) -> Survey {
   var survey = Survey(
     values: table.Values.over(value_table.ValueTable.describe(copy draft.values)), known: facts.Facts.empty(),
-    tests: scoped_map.ScopedMap.empty(), inductions: [:],
+    tests: scoped_map.ScopedMap.empty(), inductions: [:], own signs,
   )
   var scopes: List[SurveyScope] = []
   for block in flow.dominators().list_in_preorder() {
@@ -179,5 +234,18 @@ internal fn survey_loops(draft: ssa.Draft, flow: graph.Graph) -> Map[ssa.ValueId
     mut scopes.push(SurveyScope(known: survey.known.open_scope(), tests: survey.tests.open_scope()))
     mut survey.visit(draft.blocks, flow, block)
   }
-  own survey.inductions
+  own survey
+}
+
+internal fn survey_loops(draft: ssa.Draft, flow: graph.Graph) -> Map[ssa.ValueId, Induction] {
+  if !flow.loops().has_loops() { return [:] }
+  if !divides_signed(draft) { return walk_loops(draft, flow, signs: None).inductions }
+  var refuted: Set[ssa.ValueId] = []
+  for _ in draft.values {
+    let survey = walk_loops(draft, flow, signs: Some(SignSearch(entered: [:], assumed: [], refuted: copy refuted)))
+    let Some(signs) = survey.signs else { break }
+    if signs.refuted.length() == refuted.length() { return own survey.inductions }
+    refuted = copy signs.refuted
+  }
+  walk_loops(draft, flow, signs: None).inductions
 }

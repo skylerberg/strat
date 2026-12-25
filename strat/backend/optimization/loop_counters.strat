@@ -1,4 +1,5 @@
 use backend.meaning
+use backend.optimization.expressions
 use backend.optimization.facts
 use backend.optimization.innermost_loops
 use backend.optimization.linear
@@ -23,15 +24,18 @@ internal type Bound =
   | Inclusive(signedness: scalar.Signedness)
   | Differs
 
+type Offset(operator: meaning.IntegerBinary.Add | meaning.IntegerBinary.Subtract, amount: ssa.ValueId)
+
+internal type CountedValue(parameter: ssa.ValueId, position: UInt64, offsets: List[Offset], stride: Stride)
+
 internal type LoopCounter(
-  header: ssa.BlockId,
-  parameter: ssa.ValueId,
-  position: UInt64,
+  block: ssa.BlockId,
+  test: innermost_loops.LoopTest,
+  compared: ssa.ValueId,
+  counted: CountedValue,
   width: scalar.Width,
-  stride: Stride,
   limit: ssa.ValueId,
   bound: Bound,
-  test: innermost_loops.HeaderTest,
 )
 
 internal fn describe_test(values: List[ssa.Value], condition: ssa.ValueId, holds: Bool) -> Option[facts.IntegerTest] {
@@ -42,7 +46,7 @@ internal fn describe_test(values: List[ssa.Value], condition: ssa.ValueId, holds
   Some(if holds { test } else { test.negate() })
 }
 
-internal fn find_stride(
+fn find_stride(
   code: innermost_loops.LoopCode, header: ssa.BlockId, width: scalar.Width, parameter: ssa.ValueId, position: UInt64,
 ) -> Option[Stride] {
   describe_stride(
@@ -59,31 +63,74 @@ fn describe_bound(comparison: meaning.IntegerComparison, is_upward: Bool, counts
   }
 }
 
-internal fn find_counter(code: innermost_loops.LoopCode, number: UInt64) -> Option[LoopCounter] {
+let max_offsets: UInt64 = 4
+
+fn trace_counted_value(
+  code: innermost_loops.LoopCode, number: UInt64, width: scalar.Width, value: ssa.ValueId,
+) -> Option[CountedValue] {
   let header = code.header(number)?
-  let (terminator, parameters, ..) = code.blocks.get(header.index)?
-  let test = innermost_loops.find_header_test(terminator, is_inside: fn(block) { code.sets.owner_of(block) == Some(number) })?
+  let parameters = code.blocks.get(header.index)?.parameters
+  var offsets: List[Offset] = []
+  var current = value
+  for _ in 0..max_offsets + 1 {
+    if parameters.index_of(current) is Some(position) {
+      let stride = find_stride(code, header, width, parameter: current, position)?
+      mut offsets.reverse()
+      return Some(CountedValue(parameter: current, position, own offsets, stride))
+    }
+    let Computed(Binary(operator: OnIntegers(operator, width: computed_width), left, right)) = code.values.get(current.index)?
+      else { return None }
+    if computed_width != width || !(operator is Add | Subtract) { return None }
+    if !code.uses.varies_in(right, number) {
+      mut offsets.push(Offset(operator, amount: right))
+      current = left
+    } else if operator is Add && !code.uses.varies_in(left, number) {
+      mut offsets.push(Offset(operator, amount: left))
+      current = right
+    } else {
+      return None
+    }
+  }
+  None
+}
+
+internal fn describe_counter(
+  code: innermost_loops.LoopCode, number: UInt64, block: ssa.BlockId, test: innermost_loops.LoopTest,
+) -> Option[LoopCounter] {
   let (comparison, width, left, right) = describe_test(code.values, test.condition, holds: test.stays_when)?
   let is_on_left = code.uses.varies_in(left, number)
   if is_on_left == code.uses.varies_in(right, number) { return None }
-  let (parameter, limit) = if is_on_left { (left, right) } else { (right, left) }
-  let position = parameters.find_index(fn(candidate) { candidate == parameter })?
-  let stride = find_stride(code, header, width, parameter, position)?
-  let bound = describe_bound(comparison, is_upward: is_on_left, counts_upward: stride.direction is Up)?
-  Some(LoopCounter(header, parameter, position, width, stride, limit, bound, test))
+  let (compared, limit) = if is_on_left { (left, right) } else { (right, left) }
+  let counted = trace_counted_value(code, number, width, compared)?
+  let bound = describe_bound(comparison, is_upward: is_on_left, counts_upward: counted.stride.direction is Up)?
+  Some(LoopCounter(block, test, compared, own counted, width, limit, bound))
+}
+
+internal fn find_counter(code: innermost_loops.LoopCode, number: UInt64) -> Option[LoopCounter] {
+  describe_counter(code, number, block: code.header(number)?, test: code.find_header_test(number)?)
 }
 
 internal fn LoopCounter.stops_at_limit(self) -> Bool {
-  !(self.bound is Differs) || self.stride.step == 1
+  !(self.bound is Differs) || self.counted.stride.step == 1
+}
+
+internal fn LoopCounter.find_start(
+  self, simplifier: mut expressions.Simplifier, received: List[ssa.ValueId],
+) -> Option[ssa.ValueId] {
+  var value = copy received.get(self.counted.position)?
+  for (operator, amount) in self.counted.offsets {
+    value = mut simplifier.combine(operator, self.width, left: value, right: amount)
+  }
+  Some(value)
 }
 
 internal type Companion(parameter: ssa.ValueId, position: UInt64, direction: Direction)
 
 internal fn LoopCounter.list_companions(self, code: innermost_loops.LoopCode) -> List[Companion] {
-  let Some(header) = code.blocks.get(self.header.index) else { return [] }
+  let Some(header) = code.blocks.get(self.block.index) else { return [] }
   var companions: List[Companion] = []
   for position, parameter in header.parameters.enumerate() {
-    if find_stride(code, self.header, self.width, parameter, position) is Some(stride) && stride.step == self.stride.step {
+    if find_stride(code, self.block, self.width, parameter, position) is Some(stride) && stride.step == self.counted.stride.step {
       mut companions.push(Companion(parameter, position, direction: stride.direction))
     }
   }
@@ -108,21 +155,33 @@ fn has_room_beyond(width: scalar.Width, signedness: scalar.Signedness, stride: S
   if stride.direction is Up { rank <= maximum - overshoot } else { rank >= overshoot }
 }
 
+fn CountedValue.offset_sum(self, values: List[ssa.Value], width: scalar.Width, sum: linear.LinearSum) -> Option[linear.LinearSum] {
+  var constant = sum.constant
+  for (operator, amount) in self.offsets {
+    let bits = ssa.constant_of(values, amount)?
+    constant = match operator {
+      Add => integers.wrapping_add(constant, bits)
+      Subtract => meaning.wrapping_difference(constant, bits)
+    }
+  }
+  Some(sum with (constant: meaning.truncate(width, constant)))
+}
+
 fn LoopCounter.count_iterations(self, limit: linear.LinearSum, start: linear.LinearSum) -> Option[UInt64] {
-  if start.term != limit.term || self.stride.step == 0 { return None }
-  let traveled = meaning.truncate(self.width, match self.stride.direction {
+  if start.term != limit.term || self.counted.stride.step == 0 { return None }
+  let traveled = meaning.truncate(self.width, match self.counted.stride.direction {
     Up => meaning.wrapping_difference(limit.constant, start.constant)
     Down => meaning.wrapping_difference(start.constant, limit.constant)
   })
-  let whole = traveled / self.stride.step
-  let remainder = traveled % self.stride.step
+  let whole = traveled / self.counted.stride.step
+  let remainder = traveled % self.counted.stride.step
   let (iterations, signedness) = match self.bound {
     Exclusive(_) | Differs if remainder == 0 => return Some(whole)
     Differs => return None
     Exclusive(signedness) | Inclusive(signedness) => (integers.checked_add(whole, 1)?, signedness)
   }
-  let overshoot = self.stride.step - remainder
-  if limit.term is None && has_room_beyond(self.width, signedness, self.stride, limit.constant, overshoot) {
+  let overshoot = self.counted.stride.step - remainder
+  if limit.term is None && has_room_beyond(self.width, signedness, self.counted.stride, limit.constant, overshoot) {
     Some(iterations)
   } else {
     None
@@ -132,11 +191,12 @@ fn LoopCounter.count_iterations(self, limit: linear.LinearSum, start: linear.Lin
 internal type Iterations(count: UInt64, starts_at_constant: Bool)
 
 internal fn LoopCounter.find_iterations(self, code: innermost_loops.LoopCode) -> Option[Iterations] {
-  if self.header.index >= code.flow.block_count() { return None }
+  if self.block.index >= code.flow.block_count() { return None }
   let limit = linear.split(code.values, self.width, self.limit)
   var iterations: Option[Iterations] = None
-  for edge in code.flow.forward_edges(self.header) {
-    let start = linear.split(code.values, self.width, edge.find_argument(code.blocks, self.position)?)
+  for edge in code.flow.forward_edges(self.block) {
+    let entering = linear.split(code.values, self.width, edge.find_argument(code.blocks, self.counted.position)?)
+    let start = self.counted.offset_sum(code.values, self.width, entering)?
     let counted = Iterations(count: self.count_iterations(limit, start)?, starts_at_constant: start.term is None)
     if iterations is Some(known) && known != counted { return None }
     iterations = Some(counted)
