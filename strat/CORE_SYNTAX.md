@@ -342,7 +342,11 @@ loop or checked construction. Only the loop executes a block.
 A match arm binds one pattern per scrutinee. Alternatives agree on the
 bindings visible to the guard and body. A variant selected by type can
 expose its payload without a dynamic tag test. A pattern selection uses
-the successful test. Retain the binding type after narrowing.
+the successful test. Retain the binding type after narrowing. A read of a
+narrowed place has the narrowed variants as the type of the place.
+
+`Refine` checks the invariants of a named refinement. No conversion restricts
+the variants of a sum.
 
 ## Specifications
 
