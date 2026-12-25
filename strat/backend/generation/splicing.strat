@@ -1,0 +1,229 @@
+use backend.ssa
+use backend.ssa.checking
+use backend.ssa.drafts
+use backend.ssa.sites
+use support.tables
+
+type Copying(
+  arguments: List[tables.Id[ssa.Node]],
+  call_site: Option[tables.Id[sites.Site]],
+  resumed: tables.Id[ssa.Block],
+  nodes: List[tables.Id[ssa.Node]],
+  slots: List[tables.Id[ssa.Slot]],
+  sites: List[tables.Id[sites.Site]],
+  blocks: List[tables.Id[ssa.Block]],
+)
+
+type Copied(entry: tables.Id[ssa.Block], open_slots: List[tables.Id[ssa.Slot]])
+
+fn jump(target: tables.Id[ssa.Block], arguments: own List[tables.Id[ssa.Node]]) -> ssa.Exit {
+  ssa.Exit(kind: ssa.ExitKind.Jump, operands: [], edges: [ssa.Edge(target, own arguments)])
+}
+
+fn open_block(draft: mut drafts.Draft) -> tables.Id[ssa.Block] {
+  mut draft.blocks.add(ssa.Block(parameters: [], effects: [], exit: ssa.Exit(kind: ssa.ExitKind.Unreachable, operands: [], edges: [])))
+}
+
+fn copy_sites(draft: mut drafts.Draft, copied: sites.Sites, call_site: Option[tables.Id[sites.Site]]) -> List[tables.Id[sites.Site]]
+  requires call_site is Some(site) ==> site.index < draft.sites.length()
+{
+  var names: List[tables.Id[sites.Site]] = List.with_capacity(copied.length())
+  for index in 0..copied.length()
+    invariant names.length() == index && (call_site is Some(site) ==> site.index < draft.sites.length())
+    invariant forall i in 0..names.length() => names[i].index < draft.sites.length()
+  {
+    let (origin, caller) = copied.site(tables.Id(index))
+    let enclosing = match caller {
+      Some(within) => Some(names[within.index])
+      None => call_site
+    }
+    mut names.push(mut draft.sites.add(origin, caller: enclosing))
+  }
+  own names
+}
+
+fn Copying.name_all(self, nodes: List[tables.Id[ssa.Node]], reader: tables.Id[ssa.Node]) -> Result[List[tables.Id[ssa.Node]], checking.Defect] {
+  var named: List[tables.Id[ssa.Node]] = List.with_capacity(nodes.length())
+  for node in nodes { mut named.push((copy self.nodes.get(node.index)).ok_or(checking.Defect.UnknownOperand(reader))?) }
+  Ok(own named)
+}
+
+fn Copying.name_site(
+  self, site: Option[tables.Id[sites.Site]], reader: tables.Id[ssa.Node],
+) -> Result[Option[tables.Id[sites.Site]], checking.Defect] {
+  let Some(named) = site else { return Ok(self.call_site) }
+  Ok(Some((copy self.sites.get(named.index)).ok_or(checking.Defect.UnknownSite(reader))?))
+}
+
+fn Copying.name_slot(self, slot: tables.Id[ssa.Slot], reader: tables.Id[ssa.Node]) -> Result[tables.Id[ssa.Slot], checking.Defect] {
+  (copy self.slots.get(slot.index)).ok_or(checking.Defect.UnknownSlot(reader))
+}
+
+fn Copying.name_block(self, block: tables.Id[ssa.Block]) -> Result[tables.Id[ssa.Block], checking.Defect] {
+  (copy self.blocks.get(block.index)).ok_or(checking.Defect.UnknownReference(block))
+}
+
+fn Copying.name_operator(self, operator: ssa.Operator, reader: tables.Id[ssa.Node]) -> Result[ssa.Operator, checking.Defect] {
+  Ok(match operator {
+    SlotAddress(slot) => ssa.Operator.SlotAddress(self.name_slot(slot, reader)?)
+    Begin(slot) => ssa.Operator.Begin(self.name_slot(slot, reader)?)
+    End(slot) => ssa.Operator.End(self.name_slot(slot, reader)?)
+    Allocate(site) => ssa.Operator.Allocate(self.name_site(site, reader)?)
+    Free(site) => ssa.Operator.Free(self.name_site(site, reader)?)
+    Call(callee, site) => ssa.Operator.Call(callee: copy callee, site: self.name_site(site, reader)?)
+    _ => copy operator
+  })
+}
+
+fn Copying.copy_nodes(mut self, draft: mut drafts.Draft, callee: ssa.Function) -> Result[Unit, checking.Defect]
+  ensures draft.blocks.length() == old(draft.blocks.length())
+{
+  let nodes = callee.nodes()
+  let count = draft.blocks.length()
+  for position in 0..nodes.length()
+    invariant draft.blocks.length() == count
+  {
+    let node = nodes.key(position)
+    let (operator, operands) = nodes.at(node)
+    let name = match operator {
+      Argument(position: received, ..) => (copy self.arguments.get(received)).ok_or(checking.Defect.WrongArgument(node))?
+      ResultAddress => (copy self.arguments.first()).ok_or(checking.Defect.WrongArgument(node))?
+      _ => mut draft.compute(self.name_operator(operator, reader: node)?, self.name_all(operands, reader: node)?)
+    }
+    mut self.nodes.push(name)
+  }
+  Ok(Unit)
+}
+
+fn list_results(draft: mut drafts.Draft, callee: ssa.Callee, call: tables.Id[ssa.Node]) -> List[tables.Id[ssa.Node]]
+  ensures draft.blocks.length() == old(draft.blocks.length())
+{
+  let count = draft.blocks.length()
+  var results: List[tables.Id[ssa.Node]] = []
+  for position, type in callee.signature().results().enumerate()
+    invariant draft.blocks.length() == count
+  {
+    mut results.push(mut draft.compute(ssa.Operator.Result(position, type), [call]))
+  }
+  own results
+}
+
+fn Copying.copy_block(self, draft: mut drafts.Draft, block: ssa.Block) -> Result[ssa.Block, checking.Defect]
+  ensures draft.blocks.length() == old(draft.blocks.length())
+{
+  let reader = copy block.effects.last().unwrap_or(tables.Id(0))
+  let (parameters, effects, exit: (kind, operands, edges)) = block
+  let entered = self.name_all(parameters, reader)?
+  var performed = self.name_all(effects, reader)?
+  let read = self.name_all(operands, reader)?
+  let exit = match kind {
+    Return => jump(self.resumed, own read)
+    TailCall(callee, site) => {
+      let call = mut draft.compute(ssa.Operator.Call(callee: copy callee, site: self.name_site(site, reader)?), own read)
+      mut performed.push(call)
+      if callee.signature().outcome() is Diverges {
+        ssa.Exit(kind: ssa.ExitKind.Unreachable, operands: [], edges: [])
+      } else {
+        jump(self.resumed, list_results(mut draft, callee, call))
+      }
+    }
+    Jump | Branch | Switch(..) | Unreachable => {
+      var named: List[ssa.Edge] = List.with_capacity(edges.length())
+      for (target, arguments) in edges {
+        mut named.push(ssa.Edge(target: self.name_block(target)?, arguments: self.name_all(arguments, reader)?))
+      }
+      ssa.Exit(kind: copy kind, operands: own read, edges: own named)
+    }
+  }
+  Ok(ssa.Block(parameters: own entered, effects: own performed, own exit))
+}
+
+fn list_slots_left_open(function: ssa.Function) -> List[tables.Id[ssa.Slot]] {
+  var ended: Set[tables.Id[ssa.Slot]] = []
+  for node in function.nodes().entries() { if node.operator is End(slot) { mut ended.insert(slot) } }
+  var open: List[tables.Id[ssa.Slot]] = []
+  for index in 0..function.slots().length() {
+    let slot: tables.Id[ssa.Slot] = tables.Id(index)
+    if !ended.contains(slot) { mut open.push(slot) }
+  }
+  own open
+}
+
+fn copy_function(
+  draft: mut drafts.Draft, callee: ssa.Function, arguments: own List[tables.Id[ssa.Node]], call_site: Option[tables.Id[sites.Site]],
+  resumed: tables.Id[ssa.Block],
+) -> Result[Copied, checking.Defect]
+  requires call_site is Some(site) ==> site.index < draft.sites.length()
+{
+  let copied_sites = copy_sites(mut draft, callee.sites(), call_site)
+  var slots: List[tables.Id[ssa.Slot]] = List.with_capacity(callee.slots().length())
+  for slot in callee.slots().entries() { mut slots.push(mut draft.slots.add(slot)) }
+  var blocks: List[tables.Id[ssa.Block]] = List.with_capacity(callee.blocks().length())
+  for _ in callee.blocks().entries() { mut blocks.push(open_block(mut draft)) }
+  var copying = Copying(
+    own arguments, call_site, resumed, nodes: List.with_capacity(callee.nodes().length()), own slots, sites: own copied_sites, own blocks,
+  )
+  mut copying.copy_nodes(mut draft, callee)?
+  for position in 0..callee.blocks().length() {
+    let block = callee.blocks().key(position)
+    let name = copying.name_block(block)?
+    let copied = copying.copy_block(mut draft, callee.blocks().at(block))?
+    if draft.blocks.has(name) { mut draft.blocks.set(name, own copied) }
+  }
+  Ok(Copied(
+    entry: copying.name_block(tables.Id(0))?,
+    open_slots: list_slots_left_open(callee).filter_map(fn(slot) { copy copying.slots.get(slot.index) }),
+  ))
+}
+
+fn splice_block(
+  draft: mut drafts.Draft, block: tables.Id[ssa.Block], copies: Map[tables.Id[ssa.Node], view ssa.Function],
+  received: mut Map[tables.Id[ssa.Node], List[tables.Id[ssa.Node]]],
+) -> Result[Unit, checking.Defect] {
+  if !draft.blocks.has(block) || !draft.blocks.at(block).effects.any(fn(effect) { copies.contains(effect) }) { return Ok(Unit) }
+  let (parameters, effects, exit) = copy draft.blocks.at(block)
+  var current = block
+  var piece = ssa.Block(own parameters, effects: [], own exit)
+  for effect in own effects {
+    let Some(callee) = copies.get(effect) else {
+      mut piece.effects.push(effect)
+      continue
+    }
+    if !draft.nodes.has(effect) { return Err(checking.Defect.WrongPlace(effect)) }
+    let (operator, operands) = copy draft.nodes.at(effect)
+    let Call(callee: called, site) = own operator else { return Err(checking.Defect.WrongPlace(effect)) }
+    var results: List[tables.Id[ssa.Node]] = []
+    for type in called.signature().results() { mut results.push(mut draft.compute(ssa.Operator.Parameter(type), [])) }
+    let resumed = open_block(mut draft)
+    if site is Some(named) && named.index >= draft.sites.length() { return Err(checking.Defect.UnknownSite(effect)) }
+    let (entry, open_slots) = own copy_function(mut draft, callee, own operands, site, resumed)?
+    var ends: List[tables.Id[ssa.Node]] = []
+    for slot in open_slots { mut ends.push(mut draft.compute(ssa.Operator.End(slot), [])) }
+    let next = ssa.Block(parameters: copy results, effects: own ends, exit: own piece.exit)
+    if draft.blocks.has(current) { mut draft.blocks.set(current, ssa.Block(parameters: own piece.parameters, effects: own piece.effects, exit: jump(entry, []))) }
+    mut received.insert(effect, own results)
+    current = resumed
+    piece = own next
+  }
+  if draft.blocks.has(current) { mut draft.blocks.set(current, own piece) }
+  Ok(Unit)
+}
+
+public fn splice(caller: own ssa.Function, copies: Map[tables.Id[ssa.Node], view ssa.Function]) -> Result[ssa.Function, checking.Defect] {
+  if copies.is_empty() { return Ok(own caller) }
+  var draft = (own caller).edit()
+  let written = draft.nodes.length()
+  var received: Map[tables.Id[ssa.Node], List[tables.Id[ssa.Node]]] = Map.with_capacity(copies.length())
+  for index in 0..draft.blocks.length() { splice_block(mut draft, tables.Id(index), copies, mut received)? }
+  for index in 0..written {
+    let node: tables.Id[ssa.Node] = tables.Id(index)
+    if !draft.nodes.has(node) { continue }
+    let (operator, operands) = draft.nodes.at(node)
+    if operator is Result(position, ..) && operands.first() is Some(call) && received.get(call) is Some(results)
+      && results.get(position) is Some(parameter)
+    {
+      mut draft.replaced.insert(node, parameter)
+    }
+  }
+  (own draft).finish()
+}

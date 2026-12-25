@@ -1,0 +1,123 @@
+use backend.generation.bills
+use backend.generation.constants
+use backend.scalar
+use backend.ssa
+use standard.numbers.integers
+use support.tables
+
+let word_bytes: UInt64 = 8
+
+type Stored(offset: UInt64, type: scalar.Scalar, value: tables.Id[ssa.Node])
+
+type SlotUse(
+  words: Map[UInt64, Option[Stored]], has_other_writers: Bool, has_other_readers: Bool, call_count: UInt64, steps_of_copies: Float64,
+)
+
+public opaque type SlotUses(by_slot: Map[tables.Id[ssa.Slot], SlotUse])
+
+fn SlotUse.none() -> SlotUse {
+  SlotUse(words: [:], has_other_writers: false, has_other_readers: false, call_count: 0, steps_of_copies: 0.0)
+}
+
+fn SlotUse.expose(mut self) {
+  self.has_other_writers = true
+  self.has_other_readers = true
+}
+
+fn SlotUse.store(mut self, offset: UInt64, type: scalar.Scalar, value: tables.Id[ssa.Node]) {
+  let start = offset % word_bytes
+  if type.bytes() > word_bytes || start > word_bytes - type.bytes() {
+    self.has_other_writers = true
+    return
+  }
+  let word = offset / word_bytes
+  let is_first = !self.words.contains(word)
+  mut self.words.insert(word, if is_first { Some(Stored(offset, type, value)) } else { None })
+}
+
+fn SlotUse.pass(mut self, callee: ssa.Callee, position: UInt64) {
+  let described = callee.signature()
+  if position >= described.parameters().length() || described.keeps_argument(position) {
+    mut self.expose()
+    return
+  }
+  self.call_count = integers.checked_add(self.call_count, 1).unwrap_or(self.call_count)
+  if !(described.use_of_argument(position) is Untouched | Read) || (position == 0 && described.has_indirect_result()) { self.has_other_writers = true }
+}
+
+fn SlotUse.read_by(mut self, reader: ssa.Node, position: UInt64, offset: UInt64, steps: Float64) {
+  let (operator, operands) = reader
+  match operator {
+    FieldAddress(_) | Load(..) | Assume(_) | Compare(_) => {}
+    Store(type) => if position == 0 && operands.get(1) is Some(value) { mut self.store(offset, type, value) } else { mut self.expose() }
+    Copy => if position == 0 {
+      self.has_other_writers = true
+      self.steps_of_copies += steps
+    }
+    Call(callee, ..) => mut self.pass(callee, position)
+    _ => mut self.expose()
+  }
+}
+
+public fn find_slot_uses(function: ssa.Function, bill: bills.Bill, known: List[constants.Known]) -> SlotUses
+  uses Panic
+{
+  var by_slot: Map[tables.Id[ssa.Slot], SlotUse] = [:]
+  let runs = bill.list_runs_of_effects(function)
+  for index, reader in function.nodes().entries().enumerate() {
+    let is_indexed = reader.operator is ElementAddress(_) && known[index] is Slot(..)
+    for position, operand in reader.operands.enumerate() {
+      if known[operand.index] is Slot(slot, offset) && !(is_indexed && position == 0) {
+        mut by_slot.get_or_insert(slot, default: SlotUse.none()).read_by(reader, position, offset, steps: bill.of_nodes[index].steps * runs[index])
+      }
+    }
+  }
+  for (exit, ..) in function.blocks().entries() {
+    for passed in exit.edges.flat_map(fn(edge) { copy edge.arguments }) { expose_slot(mut by_slot, known[passed.index]) }
+    for passed in exit.operands { expose_slot(mut by_slot, known[passed.index]) }
+  }
+  SlotUses(own by_slot)
+}
+
+fn expose_slot(by_slot: mut Map[tables.Id[ssa.Slot], SlotUse], value: constants.Known) {
+  if value is Slot(slot, ..) { mut by_slot.get_or_insert(slot, default: SlotUse.none()).expose() }
+}
+
+fn SlotUse.is_private(self) -> Bool
+  cost allocations == 0
+{
+  !self.has_other_readers && self.call_count == 1
+}
+
+public fn SlotUses.describe(self, value: constants.Known, known: List[constants.Known]) -> constants.Known {
+  let Slot(slot, offset) = value else { return copy value }
+  let Some(usage) = self.by_slot.get(slot) else { return constants.Known.Varying }
+  var words: List[constants.Word] = []
+  if !usage.has_other_writers {
+    for _, stored in usage.words {
+      if stored is Some((offset: start, type, value: node)) && known.get(node.index) is Some(held) && held.is_constant() {
+        mut words.push(constants.Word(offset: start, type, value: copy held))
+      }
+    }
+  }
+  mut words.sort_by_key_stable(fn(word) { word.offset })
+  let is_private = usage.is_private() && usage.steps_of_copies == 0.0
+  if words.is_empty() && !is_private { constants.Known.Varying } else { constants.Known.Record(own words, offset, is_private) }
+}
+
+public fn list_parameters_passed_on(function: ssa.Function, bill: bills.Bill) -> List[Bool]
+  uses Panic
+{
+  let count = function.signature().parameters().length()
+  let own_slots = function.slots().length()
+  let parameters: List[tables.Id[ssa.Slot]] = List.generate(count, fn(position) { tables.Id(integers.wrapping_add(own_slots, position)) })
+  let known = constants.evaluate(function, parameters.map(fn(slot) { constants.Known.Slot(slot, offset: 0) }))
+  let (by_slot, ..) = find_slot_uses(function, bill, known)
+  parameters.map(fn(slot) { by_slot.get(slot) is Some(usage) && (usage.has_other_readers || usage.call_count > 0) })
+}
+
+public fn SlotUses.steps_of_filling(self, value: constants.Known) -> Float64
+  cost allocations == 0
+{
+  if value is Slot(slot, ..) && self.by_slot.get(slot) is Some(usage) && usage.is_private() { usage.steps_of_copies } else { 0.0 }
+}

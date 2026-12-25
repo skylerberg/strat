@@ -1,0 +1,267 @@
+use backend.generation.constants
+use backend.generation.price
+use backend.ssa
+use backend.ssa.costs
+use backend.ssa.frequencies
+use backend.ssa.meeting_blocks
+use backend.ssa.operators
+use backend.symbol
+use standard.numbers.integers
+use standard.ordering
+use support.tables
+
+public type Bill(
+  of_nodes: List[costs.Cost],
+  places: List[Option[tables.Id[ssa.Block]]],
+  runs: frequencies.Frequencies,
+  bytes: Float64,
+)
+
+public fn draw_up(function: ssa.Function, own_symbol: symbol.Symbol) -> Bill
+  uses Panic
+{
+  let nodes = function.nodes()
+  var of_nodes: List[costs.Cost] = List.with_capacity(nodes.length())
+  var bytes: Float64 = 0.0
+  for position in 0..nodes.length() {
+    let cost = costs.cost_of(function, nodes.key(position))
+    bytes += cost.bytes
+    mut of_nodes.push(cost)
+  }
+  for (exit, ..) in function.blocks().entries() { bytes += costs.cost_of_exit(exit).bytes }
+  Bill(
+    own of_nodes, places: copy meeting_blocks.find_meeting_blocks(function, function.flow()).entries(),
+    runs: frequencies.measure_blocks(function, own_symbol), bytes,
+  )
+}
+
+fn Bill.runs_at(self, block: UInt64) -> Float64
+  cost allocations == 0
+{
+  if block < self.runs.block_count() { self.runs.at(tables.Id(block)) } else { 0.0 }
+}
+
+public fn Bill.list_runs_of_effects(self, function: ssa.Function) -> List[Float64]
+  uses Panic
+{
+  var runs: List[Float64] = List.filled(0.0, count: function.nodes().length())
+  for index, (effects, ..) in function.blocks().entries().enumerate() {
+    for effect in effects { runs[effect.index] = self.runs_at(index) }
+  }
+  own runs
+}
+
+public type Times(whole: Float64, share_of_step: List[Float64])
+
+let greatest_time: Float64 = 1.0e128
+
+public fn Bill.measure_times(self, function: ssa.Function, time_of: fn(symbol.Symbol) -> Float64) -> Times
+  uses Panic
+{
+  let blocks = function.blocks().entries()
+  let nodes = function.nodes().entries()
+  var steps: List[Float64] = List.with_capacity(blocks.length())
+  for (effects, exit, ..) in blocks {
+    var spent = costs.cost_of_exit(exit).steps
+    for effect in effects { spent += self.of_nodes[effect.index].steps }
+    mut steps.push(spent)
+  }
+  for position, node in nodes.enumerate() {
+    if !operators.stands_in_block(function.nodes(), node) && self.places[position] is Some(block) { steps[block.index] += self.of_nodes[position].steps }
+  }
+  let loops = function.flow().loops()
+  var whole: Float64 = 0.0
+  var within: List[Float64] = List.filled(0.0, count: blocks.length())
+  for index, block in blocks.enumerate() {
+    var inside = steps[index]
+    for callee in function.list_called(block) {
+      if callee is Named(function: Defined(symbol: called, ..)) { inside += time_of(called) }
+    }
+    let spent = inside * self.runs_at(index)
+    whole += spent
+    for header in loops.list_headers(tables.Id(index)) { within[header.index] += spent }
+  }
+  var shares: List[Float64] = List.with_capacity(blocks.length())
+  for index in 0..blocks.length() {
+    let around = match loops.innermost_loop(tables.Id(index)) {
+      Some(header) => within[header.index]
+      None => whole
+    }
+    mut shares.push(if around > 0.0 { self.runs_at(index) / around } else { 0.0 })
+  }
+  Times(whole: ordering.min(whole, greatest_time), share_of_step: own shares)
+}
+
+public fn Bill.find_occurrence(self, function: ssa.Function, block: tables.Id[ssa.Block]) -> Option[price.Occurrence] {
+  if block.index >= self.runs.block_count() || self.runs.is_cold(block) { return None }
+  Some(if function.flow().loops().innermost_loop(block) is Some(_) { price.Occurrence.InLoop } else { price.Occurrence.Once })
+}
+
+public type Way = All | Only(edge: UInt64) | OneOf
+
+public fn choose_way(exit: ssa.Exit, known: List[constants.Known]) -> Way {
+  let Some(decided) = exit.operands.first() else { return Way.All }
+  let edge_of = fn(bits: UInt64) {
+    match exit.kind {
+      Branch => Way.Only(if bits != 0 { 0 } else { 1 })
+      Switch(values, ..) => Way.Only(values.index_of(bits).unwrap_or(values.length()))
+      Jump | Return | TailCall(..) | Unreachable => Way.All
+    }
+  }
+  match known.get(decided.index) {
+    Some(Number(bits)) => edge_of(bits)
+    Some(Constant) if exit.kind is Branch | Switch(..) => Way.OneOf
+    _ => Way.All
+  }
+}
+
+public type Estimate(bytes: Float64, saved_steps: Float64)
+
+type Counting(
+  bill: view Bill, known: List[constants.Known], ways: List[Option[Way]], is_needed: List[Bool], bytes: List[Float64], saved_steps: Float64,
+)
+
+fn find_ways(function: ssa.Function, known: List[constants.Known]) -> List[Option[Way]]
+  uses Panic
+{
+  let blocks = function.blocks().entries()
+  var is_reached: List[Bool] = List.filled(false, count: blocks.length())
+  is_reached[0] = true
+  var ways: List[Option[Way]] = List.with_capacity(blocks.length())
+  for index, (exit, ..) in blocks.enumerate() {
+    if !is_reached[index] {
+      mut ways.push(None)
+      continue
+    }
+    let way = choose_way(exit, known)
+    for position, (target, ..) in exit.edges.enumerate() {
+      if !(way is Only(edge) && edge != position) { is_reached[target.index] = true }
+    }
+    mut ways.push(Some(way))
+  }
+  own ways
+}
+
+fn Counting.need(mut self, nodes: List[tables.Id[ssa.Node]])
+  uses Panic
+{
+  for node in nodes { self.is_needed[node.index] = true }
+}
+
+fn Counting.save(mut self, block: UInt64, steps: Float64) { self.saved_steps += steps * self.bill.runs_at(block) }
+
+fn Counting.is_folded(self, node: tables.Id[ssa.Node], operands: List[tables.Id[ssa.Node]]) -> Bool
+  uses Panic
+{
+  !operands.is_empty() && self.known[node.index].is_constant()
+}
+
+fn Counting.is_in_register(self, address: tables.Id[ssa.Node]) -> Bool
+  uses Panic
+  cost allocations == 0
+{
+  self.known[address.index] is Record(is_private: true, ..) | Constant
+}
+
+fn Counting.count_effect(mut self, block: UInt64, node: tables.Id[ssa.Node], effect: ssa.Node)
+  uses Panic
+{
+  let (operator, operands) = effect
+  let cost = self.bill.of_nodes[node.index]
+  if self.is_folded(node, operands) || (operator is Load(..) | Store(_) && self.is_in_register(operands[0])) {
+    mut self.save(block, cost.steps)
+    if operator is Store(_) { mut self.need(operands[1..]) }
+    return
+  }
+  var remaining = cost
+  if operator is Copy {
+    match self.known[operands[2].index] {
+      Number(count) => remaining = costs.cost_of_copy(Some(count))
+      Constant => remaining = costs.nothing
+      _ => {}
+    }
+    mut self.save(block, cost.steps - remaining.steps)
+  }
+  if operator is Call(callee: Pointed(_), ..) && operands.last() is Some(address) && self.known[address.index].is_constant() {
+    mut self.save(block, cost.steps)
+  }
+  self.bytes[block] += remaining.bytes
+  mut self.need(operands)
+}
+
+fn Counting.count_exit(mut self, block: UInt64, exit: ssa.Exit, way: Way)
+  uses Panic
+{
+  let cost = costs.cost_of_exit(exit)
+  if way is All {
+    self.bytes[block] += cost.bytes
+    mut self.need(exit.operands)
+  } else {
+    mut self.save(block, cost.steps)
+  }
+  for position, (arguments, ..) in exit.edges.enumerate() { if !(way is Only(edge) && edge != position) { mut self.need(arguments) } }
+}
+
+fn Counting.count_computations(mut self, function: ssa.Function)
+  uses Panic
+{
+  let nodes = function.nodes().entries()
+  for later in 0..nodes.length() {
+    let position = nodes.length() - 1 - later
+    let (operator, operands) = nodes[position]
+    if operators.stands_in_block(function.nodes(), nodes[position]) { continue }
+    let Some(place) = self.bill.places[position] else { continue }
+    if self.ways[place.index] is None { continue }
+    let cost = self.bill.of_nodes[position]
+    if !self.is_needed[position] || self.is_folded(tables.Id(position), operands) {
+      mut self.save(place.index, cost.steps)
+    } else {
+      self.bytes[place.index] += cost.bytes
+      mut self.need(operands)
+    }
+  }
+}
+
+fn Counting.sum_smallest(self, function: ssa.Function) -> Float64
+  uses Panic
+{
+  let blocks = function.blocks().entries()
+  let flow = function.flow()
+  let is_alternative = fn(block: UInt64) { block < flow.block_count() && flow.incoming(tables.Id(block)).length() == 1 }
+  var totals = copy self.bytes
+  var smallest: List[Option[Float64]] = List.filled(None, count: blocks.length())
+  for later in 0..blocks.length() {
+    let index = blocks.length() - 1 - later
+    let has_choice = self.ways[index] is Some(OneOf)
+    if has_choice && blocks[index].exit.edges.all(fn(edge) { is_alternative(edge.target.index) }) { totals[index] += smallest[index].unwrap_or(0.0) }
+    if index == 0 { break }
+    if index >= flow.block_count() { continue }
+    let above = flow.dominators().immediate_dominator(tables.Id(index)).index
+    if self.ways[above] is Some(OneOf) && is_alternative(index) && blocks[above].exit.edges.any(fn(edge) { edge.target.index == index }) {
+      smallest[above] = Some(ordering.min(smallest[above].unwrap_or(totals[index]), totals[index]))
+    } else {
+      totals[above] += totals[index]
+    }
+  }
+  totals[0]
+}
+
+public fn Bill.estimate(self, function: ssa.Function, arguments: List[constants.Known]) -> Estimate
+  uses Panic
+{
+  if arguments.all(fn(argument) { argument is Varying }) { return Estimate(bytes: self.bytes, saved_steps: 0.0) }
+  let nodes = function.nodes()
+  let blocks = function.blocks().entries()
+  let known = constants.evaluate(function, arguments)
+  var counting = Counting(
+    bill: self, ways: find_ways(function, known), own known, is_needed: List.filled(false, count: nodes.length()),
+    bytes: List.filled(0.0, count: blocks.length()), saved_steps: 0.0,
+  )
+  for index, (effects, exit, ..) in blocks.enumerate() {
+    let Some(way) = counting.ways[index] else { continue }
+    for effect in effects { mut counting.count_effect(index, effect, nodes.entries()[effect.index]) }
+    mut counting.count_exit(index, exit, way)
+  }
+  mut counting.count_computations(function)
+  Estimate(bytes: counting.sum_smallest(function), saved_steps: counting.saved_steps)
+}
