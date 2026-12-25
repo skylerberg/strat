@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -29,46 +30,19 @@ void strat_runtime_install_hooks(const void *hooks);
 
 enum { WAIT_SLOTS = 1024, EVENTS = 64, TIMER_EVENT = 1, SIGNAL_EVENT = 2, READABLE = 1, WRITABLE = 2 };
 
-struct storage {
-  void *buffer;
-  uint64_t length, capacity;
-};
-
-struct links {
-  uint64_t next, incoming;
-};
-
-struct task {
-  uint64_t fiber, group, next, cancellable, thread, blocking_depth, timer_position, state, parked_slot, awaited_key;
-  struct links siblings, waiters;
-};
-
 struct group {
   pthread_mutex_t lock;
-  uint64_t cancelled, ended, parent, tasks, children, joiner, stopped;
-  struct links siblings, interrupted;
-};
-
-struct caller {
-  uint64_t since, next, listed;
+  uint64_t words[];
 };
 
 struct wait_slot {
   pthread_mutex_t lock;
-  uint64_t wakes, first, last, prepared;
+  uint64_t prepared;
 };
 
-static pthread_mutex_t pool_mutex = PTHREAD_MUTEX_INITIALIZER, monitor_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t interrupter_mutex = PTHREAD_MUTEX_INITIALIZER, timer_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t poller_mutex = PTHREAD_MUTEX_INITIALIZER, signals_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t pool_condition = PTHREAD_COND_INITIALIZER, monitor_condition = PTHREAD_COND_INITIALIZER;
-static uint64_t started_pool, workers = 1, threads = 1, active = 1, blocked, first, last, runnable;
-static uint64_t started_monitor, asleep = 1, callers, clock_tick = 1;
-static uint64_t interrupted_groups, pending_interrupt, started_poller, started_signals, handled_signals;
-static uint64_t pending_signals;
-static struct storage timer_heap;
 static pthread_mutex_t wait_slots_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct wait_slot wait_slots[WAIT_SLOTS];
+static uint64_t *pending_signals;
 static pthread_once_t caller_once = PTHREAD_ONCE_INIT;
 static pthread_key_t caller_key;
 static sigset_t signal_set;
@@ -80,69 +54,25 @@ static int signal_reader = -1, signal_writer = -1, poller = -1;
 static int timer = -1;
 #endif
 
-#define GLOBAL(name, variable) \
-  uint64_t name(void) { return (uint64_t)(uintptr_t)&variable; }
-#define FIELD(name, record, field) \
-  uint64_t name(uint64_t base) { return (uint64_t)(uintptr_t)&((struct record *)(uintptr_t)base)->field; }
+#define LOCK(name) \
+  static pthread_mutex_t name##_mutex = PTHREAD_MUTEX_INITIALIZER; \
+  bool lock_##name(void) { return pthread_mutex_lock(&name##_mutex) == 0; } \
+  bool unlock_##name(void) { return pthread_mutex_unlock(&name##_mutex) == 0; }
+#define CONDITION(name) \
+  static pthread_cond_t name##_condition = PTHREAD_COND_INITIALIZER; \
+  bool signal_##name(void) { return pthread_cond_signal(&name##_condition) == 0; } \
+  bool await_##name(void) { return pthread_cond_wait(&name##_condition, &name##_mutex) == 0; }
 
-GLOBAL(pool_lock, pool_mutex)
-GLOBAL(pool_wake, pool_condition)
-GLOBAL(pool_started, started_pool)
-GLOBAL(pool_workers, workers)
-GLOBAL(thread_count, threads)
-GLOBAL(active_count, active)
-GLOBAL(blocked_count, blocked)
-GLOBAL(first_ready, first)
-GLOBAL(last_ready, last)
-GLOBAL(has_ready, runnable)
-GLOBAL(monitor_lock, monitor_mutex)
-GLOBAL(monitor_wake, monitor_condition)
-GLOBAL(monitor_started, started_monitor)
-GLOBAL(monitor_asleep, asleep)
-GLOBAL(tick_count, clock_tick)
-GLOBAL(first_caller, callers)
-GLOBAL(interrupter_lock, interrupter_mutex)
-GLOBAL(interrupter_groups, interrupted_groups)
-GLOBAL(interrupt_pending, pending_interrupt)
-GLOBAL(timer_lock, timer_mutex)
-GLOBAL(timer_storage, timer_heap)
-GLOBAL(poller_lock, poller_mutex)
-GLOBAL(poller_started, started_poller)
-GLOBAL(signals_lock, signals_mutex)
-GLOBAL(signals_started, started_signals)
-GLOBAL(signals_handled, handled_signals)
-GLOBAL(signals_pending, pending_signals)
+LOCK(pool)
+LOCK(monitor)
+LOCK(interrupter)
+LOCK(timers)
+LOCK(poller)
+LOCK(signals)
+CONDITION(pool)
+CONDITION(monitor)
 
-FIELD(task_group, task, group)
-FIELD(task_next, task, next)
-FIELD(task_cancellable, task, cancellable)
-FIELD(task_thread, task, thread)
-FIELD(task_blocking_depth, task, blocking_depth)
-FIELD(task_timer_position, task, timer_position)
-FIELD(task_state, task, state)
-FIELD(task_parked_slot, task, parked_slot)
-FIELD(task_awaited_key, task, awaited_key)
-FIELD(task_siblings, task, siblings)
-FIELD(task_waiters, task, waiters)
-FIELD(group_lock, group, lock)
-FIELD(group_cancelled, group, cancelled)
-FIELD(group_ended, group, ended)
-FIELD(group_parent, group, parent)
-FIELD(group_tasks, group, tasks)
-FIELD(group_children, group, children)
-FIELD(group_joiner, group, joiner)
-FIELD(group_stopped, group, stopped)
-FIELD(group_siblings, group, siblings)
-FIELD(group_interrupted, group, interrupted)
-FIELD(link_next, links, next)
-FIELD(link_incoming, links, incoming)
-FIELD(caller_since, caller, since)
-FIELD(caller_next, caller, next)
-FIELD(caller_listed, caller, listed)
-FIELD(wait_slot_lock, wait_slot, lock)
-FIELD(wait_slot_wakes, wait_slot, wakes)
-FIELD(wait_slot_first, wait_slot, first)
-FIELD(wait_slot_last, wait_slot, last)
+bool broadcast_pool(void) { return pthread_cond_broadcast(&pool_condition) == 0; }
 
 static void prepare_wait_slot(struct wait_slot *slot) {
   if (pthread_mutex_lock(&wait_slots_mutex) != 0) abort();
@@ -153,88 +83,63 @@ static void prepare_wait_slot(struct wait_slot *slot) {
   if (pthread_mutex_unlock(&wait_slots_mutex) != 0) abort();
 }
 
-uint64_t select_wait_slot(uint64_t hash) {
-  struct wait_slot *slot = &wait_slots[hash % WAIT_SLOTS];
+bool lock_wait_slot(uint64_t index) {
+  struct wait_slot *slot = &wait_slots[index % WAIT_SLOTS];
   if (!__atomic_load_n(&slot->prepared, __ATOMIC_ACQUIRE)) prepare_wait_slot(slot);
-  return (uint64_t)(uintptr_t)slot;
+  return pthread_mutex_lock(&slot->lock) == 0;
 }
+
+bool unlock_wait_slot(uint64_t index) { return pthread_mutex_unlock(&wait_slots[index % WAIT_SLOTS].lock) == 0; }
 
 static void create_caller_key(void) {
   if (pthread_key_create(&caller_key, NULL) != 0) abort();
 }
 
-uint64_t current_caller(void) {
+uint64_t find_caller_words(uint64_t count) {
   if (pthread_once(&caller_once, create_caller_key) != 0) abort();
-  struct caller *caller = pthread_getspecific(caller_key);
-  if (caller == NULL) {
-    caller = calloc(1, sizeof *caller);
-    if (caller == NULL || pthread_setspecific(caller_key, caller) != 0) abort();
+  uint64_t *words = pthread_getspecific(caller_key);
+  if (words == NULL) {
+    words = calloc(count, sizeof *words);
+    if (words == NULL || pthread_setspecific(caller_key, words) != 0) abort();
   }
-  return (uint64_t)(uintptr_t)caller;
+  return (uint64_t)(uintptr_t)words;
 }
 
-bool lock_mutex(uint64_t mutex) { return pthread_mutex_lock((pthread_mutex_t *)(uintptr_t)mutex) == 0; }
-
-bool unlock_mutex(uint64_t mutex) { return pthread_mutex_unlock((pthread_mutex_t *)(uintptr_t)mutex) == 0; }
-
-bool signal_condition(uint64_t condition) { return pthread_cond_signal((pthread_cond_t *)(uintptr_t)condition) == 0; }
-
-bool broadcast_condition(uint64_t condition) {
-  return pthread_cond_broadcast((pthread_cond_t *)(uintptr_t)condition) == 0;
+static struct group *find_group(uint64_t words) {
+  return (struct group *)(uintptr_t)(words - offsetof(struct group, words));
 }
 
-bool wait_on_condition(uint64_t condition, uint64_t mutex) {
-  return pthread_cond_wait((pthread_cond_t *)(uintptr_t)condition, (pthread_mutex_t *)(uintptr_t)mutex) == 0;
-}
+bool lock_group(uint64_t group) { return pthread_mutex_lock(&find_group(group)->lock) == 0; }
 
-uint64_t allocate_group(void) {
-  struct group *group = calloc(1, sizeof *group);
+bool unlock_group(uint64_t group) { return pthread_mutex_unlock(&find_group(group)->lock) == 0; }
+
+uint64_t allocate_group(uint64_t word_count) {
+  struct group *group = calloc(1, sizeof *group + word_count * sizeof *group->words);
   if (group == NULL) return 0;
-  if (pthread_mutex_init(&group->lock, NULL) == 0) return (uint64_t)(uintptr_t)group;
+  if (pthread_mutex_init(&group->lock, NULL) == 0) return (uint64_t)(uintptr_t)group->words;
   free(group);
   return 0;
 }
 
 void release_group(uint64_t address) {
-  struct group *group = (struct group *)(uintptr_t)address;
+  struct group *group = find_group(address);
   pthread_mutex_destroy(&group->lock);
   free(group);
 }
 
-uint64_t allocate_task(uint64_t fiber, uint64_t group) {
-  struct task *task = calloc(1, sizeof *task);
-  if (task == NULL) return 0;
-  task->fiber = fiber;
-  task->group = group;
-  strat_runtime_fiber_adopt(fiber, (uint64_t)(uintptr_t)task);
-  return (uint64_t)(uintptr_t)task;
-}
+uint64_t allocate_words(uint64_t count) { return (uint64_t)(uintptr_t)calloc(count, sizeof(uint64_t)); }
 
-uint64_t allocate_root(uint64_t group) {
-  struct task *task = calloc(1, sizeof *task);
-  if (task == NULL) return 0;
-  task->group = group;
-  task->thread = (uint64_t)(uintptr_t)pthread_self();
-  return (uint64_t)(uintptr_t)task;
-}
+void release_words(uint64_t words) { free((void *)(uintptr_t)words); }
 
-bool adopt_running_fiber(uint64_t address) {
-  struct task *task = (struct task *)(uintptr_t)address;
-  task->fiber = strat_runtime_fiber_adopt_root(address);
-  return task->fiber != 0;
-}
+uint64_t current_thread(void) { return (uint64_t)(uintptr_t)pthread_self(); }
 
-void release_task(uint64_t address) { free((struct task *)(uintptr_t)address); }
+uint64_t find_fiber_owner(void) { return strat_runtime_fiber_owner(); }
 
-uint64_t current_task(void) { return strat_runtime_fiber_owner(); }
+void adopt_fiber(uint64_t fiber, uint64_t owner) { strat_runtime_fiber_adopt(fiber, owner); }
 
-bool resume_task(uint64_t address) {
-  struct task *task = (struct task *)(uintptr_t)address;
-  __atomic_store_n(&task->thread, (uint64_t)(uintptr_t)pthread_self(), __ATOMIC_SEQ_CST);
-  if (strat_runtime_fiber_resume(task->fiber)) return true;
-  free(task);
-  return false;
-}
+uint64_t adopt_running_fiber(uint64_t owner) { return strat_runtime_fiber_adopt_root(owner); }
+
+bool resume_fiber(uint64_t fiber) { return strat_runtime_fiber_resume(fiber) != 0; }
 
 void suspend_task(void) { strat_runtime_fiber_suspend(); }
 
@@ -432,7 +337,7 @@ uint64_t read_event_readiness(uint64_t index) { return ready_events[index].readi
 
 static void record_signal(int number) {
   int saved = errno;
-  __atomic_fetch_or(&pending_signals, UINT64_C(1) << number, __ATOMIC_SEQ_CST);
+  __atomic_fetch_or(__atomic_load_n(&pending_signals, __ATOMIC_ACQUIRE), UINT64_C(1) << number, __ATOMIC_SEQ_CST);
   ssize_t written = write(signal_writer, "", 1);
   (void)written;
   errno = saved;
@@ -460,7 +365,8 @@ bool open_signal_pipe(void) {
   return false;
 }
 
-uint64_t handle_signals(uint64_t wanted) {
+uint64_t handle_signals(uint64_t wanted, uint64_t pending) {
+  __atomic_store_n(&pending_signals, (uint64_t *)(uintptr_t)pending, __ATOMIC_RELEASE);
   struct sigaction action = { .sa_handler = record_signal, .sa_flags = SA_RESTART };
   sigfillset(&action.sa_mask);
   uint64_t installed = 0;
