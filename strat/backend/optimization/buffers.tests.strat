@@ -1,6 +1,8 @@
 use backend.examples
 use backend.meaning
+use backend.interpreter
 use backend.object
+use backend.optimization.control
 use backend.optimization.memory
 use backend.optimization.statics
 use backend.signature
@@ -131,6 +133,225 @@ test "a buffer whose address is compared needs no allocation" uses Panic, RunFor
   free(mut builder, entry, buffer, contents: buffer.contents)
   mut builder.finish_block(entry, ssa.Terminator.Return(values: [is_null], contents: []))
   assert count_allocations(place(memory.finish(own builder))) == 0
+}
+
+type Lending = Reading | Changing | Freeing | Keeping | Sharing | Crashing
+
+let borrower: symbol.Symbol = symbol.Symbol.Item(high: 7, low: 2)
+
+fn describe_borrower(lending: Lending) -> signature.Signature
+  uses Panic
+{
+  let whole = signature.Place(root: signature.Root.Parameter(0), path: [signature.PathStep.Elements], extent: signature.Extent.Exact)
+  let outcome = match lending {
+    Crashing => signature.Outcome.Diverges
+    Keeping => signature.Outcome.Returns([
+      signature.ScalarResult.Pointing(scalar: memory.pointer, sources: [signature.Source.Within(copy whole)]),
+    ])
+    Reading | Changing | Freeing | Sharing => signature.Outcome.Returns([])
+  }
+  let access: signature.Access = match lending {
+    Changing => signature.Access.Write
+    Freeing => signature.Access.FreePart
+    Reading | Keeping | Sharing | Crashing => signature.Access.Read
+  }
+  if !signature.sources_are_bounded(outcome, parameter_count: 1) { Panic.crash("the result points into no parameter") }
+  var described = signature.Signature.create(signature.Convention.Native, [memory.pointer], outcome)
+  if lending is Sharing {
+    let external = signature.Place(root: signature.Root.External, path: [], extent: signature.Extent.Exact)
+    mut described.add_entry_alias(signature.Alias(first: copy whole, second: own external))
+  }
+  mut described.add_effect(signature.Effect(place: own whole, access))
+  described
+}
+
+fn lend(builder: mut drafting.Builder, block: ssa.BlockId, buffer: Buffered, contents: ssa.ValueId, lending: Lending) -> ssa.ValueId
+  uses Panic
+  requires block.index < builder.block_count()
+  ensures builder.block_count() == old(builder.block_count())
+{
+  let callee = mut builder.declare(examples.define_function(borrower, describe_borrower(lending)))
+  let results: List[ssa.ValueId] = if lending is Keeping { [mut builder.output(pointer)] } else { [] }
+  let after = if lending is Changing | Freeing { mut builder.output(ssa.ValueType.Contents(buffer.region)) } else { contents }
+  let effects = match lending {
+    Changing => ssa.MemoryEffects(reads: [], writes: [ssa.Write(input: contents, output: after)], consumes: [], creates: [])
+    Freeing => ssa.MemoryEffects(reads: [], writes: [], consumes: [contents], creates: [after])
+    Reading | Keeping | Sharing | Crashing => ssa.MemoryEffects(reads: [contents], writes: [], consumes: [], creates: [])
+  }
+  let referent = ssa.Referent.Start(
+    ssa.Place(root: ssa.RegionRoot.Allocated(0), path: [], extent: signature.Extent.Exact),
+  )
+  mut builder.add_step(block, ssa.Step.Call(
+    callee, arguments: [buffer.address], own results, pointees: ssa.Pointees(arguments: [[own referent]], results: []),
+    own effects, site: None,
+  ))
+  after
+}
+
+fn build_lender(lending: Lending) -> checker.Function
+  uses Panic
+{
+  var builder = memory.start([memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.Allocated(0))
+  let entry = mut builder.add_block()
+  let item = mut builder.add_parameter(entry, word)
+  let buffer = allocate(mut builder, entry, region, bytes: memory.number(mut builder, bits: 16))
+  let written = memory.store(mut builder, entry, region, buffer.address, value: item, buffer.contents)
+  let after = lend(mut builder, entry, buffer, contents: written, lending)
+  if lending is Crashing {
+    mut builder.finish_block(entry, ssa.Terminator.Unreachable(contents: []))
+  } else {
+    let value = memory.load(mut builder, entry, buffer.address, after)
+    free(mut builder, entry, buffer, contents: after)
+    mut builder.finish_block(entry, ssa.Terminator.Return(values: [value], contents: []))
+  }
+  memory.finish(own builder)
+}
+
+fn build_doubling_borrower() -> checker.Function
+  uses Panic
+{
+  var builder = drafting.Builder.create(
+    signature.Function.Defined(symbol: borrower, signature: describe_borrower(Lending.Changing)),
+  )
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let address = mut builder.add_parameter(entry, pointer)
+  let contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  let value = memory.load(mut builder, entry, address, contents)
+  let doubled = memory.add(mut builder, value, right: value)
+  let written = memory.store(mut builder, entry, region, address, value: doubled, contents)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [written]))
+  memory.finish(own builder)
+}
+
+fn run_with_borrower(lender: checker.Function, argument: UInt64) -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  var held = interpreter.Memory.empty()
+  let functions = [
+    examples.entry_symbol: copy lender.draft(),
+    borrower: copy build_doubling_borrower().draft(),
+  ]
+  interpreter.run(functions, memory.call_nothing, mut held, examples.entry_symbol, [argument])
+}
+
+test "a buffer that a callee only reads needs no allocation" uses Panic {
+  assert count_allocations(place(build_lender(Lending.Reading))) == 0
+}
+
+test "a buffer that a callee changes in place needs no allocation" uses Panic, RunForever {
+  let lender = build_lender(Lending.Changing)
+  let placed = place(copy lender)
+  assert count_allocations(placed) == 0
+  assert run_with_borrower(lender, 21) == Ok([42]) && run_with_borrower(placed, 21) == Ok([42])
+}
+
+test "a buffer that a callee may free stays on the heap" uses Panic {
+  assert count_allocations(place(build_lender(Lending.Freeing))) == 2
+}
+
+test "a buffer that a callee returns a pointer into stays on the heap" uses Panic {
+  assert count_allocations(place(build_lender(Lending.Keeping))) == 2
+}
+
+test "a buffer that a callee may share with a task stays on the heap" uses Panic {
+  assert count_allocations(place(build_lender(Lending.Sharing))) == 2
+}
+
+test "a buffer that only a crashing callee reads needs no allocation" uses Panic {
+  assert count_allocations(place(build_lender(Lending.Crashing))) == 0
+}
+
+test "a lent buffer in the frame keeps its call from becoming a tail call" uses Panic {
+  var builder = memory.start([memory.word], results: [])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.Allocated(0))
+  let entry = mut builder.add_block()
+  let item = mut builder.add_parameter(entry, word)
+  let buffer = allocate(mut builder, entry, region, bytes: memory.number(mut builder, bits: 16))
+  let written = memory.store(mut builder, entry, region, buffer.address, value: item, buffer.contents)
+  let after = lend(mut builder, entry, buffer, contents: written, lending: Lending.Reading)
+  free(mut builder, entry, buffer, contents: after)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: []))
+  let finished = memory.accept_rewriting(control.recognize_tail_calls(place(memory.finish(own builder))))
+  assert count_allocations(finished) == 0
+  assert finished.draft().blocks.all(fn(block) { !(block.terminator is TailCall(..)) })
+}
+
+fn build_lending_loop(hands_over: Bool) -> checker.Function
+  uses Panic
+{
+  var builder = memory.start([memory.word], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.Allocated(0))
+  let owner = memory.add_memory(mut builder, ssa.RegionRoot.External)
+  let entry = mut builder.add_block()
+  let header = mut builder.add_block()
+  let exit = mut builder.add_block()
+  let limit = mut builder.add_parameter(entry, word)
+  let outside = mut builder.add_parameter(entry, ssa.ValueType.Contents(owner))
+  let zero = memory.number(mut builder, bits: 0)
+  mut builder.finish_block(entry, memory.jump(header, [zero, zero, outside]))
+  let count = mut builder.add_parameter(header, word)
+  let sum = mut builder.add_parameter(header, word)
+  let shared = mut builder.add_parameter(header, ssa.ValueType.Contents(owner))
+  let buffer = allocate(mut builder, header, region, bytes: memory.number(mut builder, bits: 16))
+  let written = memory.store(mut builder, header, region, buffer.address, value: count, buffer.contents)
+  let after = lend(mut builder, header, buffer, contents: written, lending: Lending.Changing)
+  let value = memory.load(mut builder, header, buffer.address, after)
+  var leaving = shared
+  if hands_over {
+    mut builder.add_step(header, ssa.Step.Discard(shared))
+    leaving = mut builder.output(ssa.ValueType.Contents(owner))
+    mut builder.add_step(header, ssa.Step.Adopt(output: leaving, contents: after))
+  } else {
+    free(mut builder, header, buffer, contents: after)
+  }
+  let next = memory.add(mut builder, count, right: memory.number(mut builder, bits: 1))
+  let total = memory.add(mut builder, sum, right: value)
+  mut builder.finish_block(header, ssa.Terminator.Branch(
+    condition: memory.is_less(mut builder, next, right: limit),
+    yes: ssa.Edge(target: header, arguments: [next, total, leaving]),
+    no: ssa.Edge(target: exit, arguments: [total, leaving]),
+  ))
+  let result = mut builder.add_parameter(exit, word)
+  let returned = mut builder.add_parameter(exit, ssa.ValueType.Contents(owner))
+  mut builder.finish_block(exit, ssa.Terminator.Return(values: [result], contents: [returned]))
+  memory.finish(own builder)
+}
+
+test "each iteration of a loop reuses the frame's room for the buffer that it lends and frees" uses Panic, RunForever {
+  let placed = place(build_lending_loop(hands_over: false))
+  assert count_allocations(placed) == 0
+  assert run_with_borrower(placed, 4) == Ok([12])
+}
+
+test "a buffer that outlives its iteration stays on the heap" uses Panic {
+  assert count_allocations(place(build_lending_loop(hands_over: true))) == 1
+}
+
+test "the memory beneath a buffer is named beneath its slot in regions and calls" uses Panic {
+  let beneath = [signature.PathStep.Elements, signature.PathStep.Pointee]
+  var builder = memory.start([memory.pointer], results: [])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.Allocated(0))
+  let below = mut builder.add_region(ssa.Region(places: [
+    ssa.Place(root: ssa.RegionRoot.Allocated(0), path: copy beneath, extent: signature.Extent.Exact),
+    ssa.Place(root: ssa.RegionRoot.ParameterMemory(0), path: [], extent: signature.Extent.Exact),
+  ]))
+  let entry = mut builder.add_block()
+  let item = mut builder.add_parameter(entry, pointer)
+  let held = mut builder.add_parameter(entry, ssa.ValueType.Contents(below))
+  let buffer = allocate(mut builder, entry, region, bytes: memory.number(mut builder, bits: 16))
+  let written = memory.store(mut builder, entry, region, buffer.address, value: item, buffer.contents)
+  let after = lend(mut builder, entry, buffer, contents: written, lending: Lending.Reading)
+  free(mut builder, entry, buffer, contents: after)
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [], contents: [held]))
+  let placed = place(memory.finish(own builder))
+  let slot = ssa.RegionRoot.SlotMemory(ssa.SlotId(0))
+  assert placed.draft().regions[below.index].places[0] == ssa.Place(root: slot, path: own beneath, extent: signature.Extent.Exact)
+  assert placed.draft().blocks[0].steps.any(fn(step) {
+    step is Call(pointees, ..)
+      && pointees.arguments == [[ssa.Referent.Start(ssa.Place(root: slot, path: [], extent: signature.Extent.Exact))]]
+  })
 }
 
 test "two allocations of one region stay on the heap" uses Panic {
