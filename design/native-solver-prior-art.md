@@ -662,3 +662,15 @@ under a decision can still mention a term that only the decision made equal.
 
 Integer splits of quotients that a proof does not need are 7% of the work of a
 query that the binding of arguments loses, and products are 43%.
+
+## Equations that define a factor of a product
+
+The product theory solves each equation for one unknown and substitutes it. For
+`A = 256 * q + a` it could choose the remainder `a`, and `a * b` then became
+four products. `(A mod 256) * (B mod 256)` with bounded factors exhausted the
+budget, and Z3 needs 0.01 s. An equation is now solved for an unknown that no
+product contains, if it has one. A full comparison misses 2 queries as before,
+and a minimal set of facts for one of them is proven for the first time.
+
+Rejected: always solving a division for its dividend. It proves the same small
+cases, and a full comparison misses 4 queries, one of them in the library.
