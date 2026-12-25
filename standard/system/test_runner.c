@@ -75,11 +75,18 @@ static bool discard_input(void) {
   return true;
 }
 
+static bool enter_own_group(void) {
+  while (getpgrp() != getpid()) {
+    if (setpgid(0, 0) != 0 && errno != EPERM) return false;
+  }
+  return true;
+}
+
 static bool lead_group(void) {
   void *followed = (void *)(intptr_t)coordinator_life[0];
   close(coordinator_life[1]);
   coordinator_life[0] = coordinator_life[1] = -1;
-  if (setpgid(0, 0) != 0 || !discard_input()) return false;
+  if (!enter_own_group() || !discard_input()) return false;
   sigset_t every_signal, previous;
   sigfillset(&every_signal);
   pthread_sigmask(SIG_SETMASK, &every_signal, &previous);

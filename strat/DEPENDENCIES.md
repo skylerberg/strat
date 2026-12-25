@@ -128,7 +128,13 @@ Later passes compute the results that are missing and invalidate nothing. The
 exception is the C code of a foreign declaration, which is not part of Core.
 
 A stored edge describes the inputs of the stored result. The walk therefore
-follows the edges from before the change.
+follows the edges from before the change. One rule also reads the
+new edges: a changed body can close a recursion through functions that did not
+change, whose proofs assumed that they do not recurse. After `write_core`
+stores the new edges, it discards the proof of each function that reaches a
+replaced definition and that the definition reaches, by `Signature`, `Body` and
+`Reference` edges. A new definition starts no such walk, because a stored proof
+can reach it only through a replaced one.
 
 ## Boundaries
 

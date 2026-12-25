@@ -174,11 +174,17 @@ the tools.
   prebuilt standard library. A rule that only code in `standard` can reach,
   such as the obligation of a call of an intrinsic, is a unit test of the pass
   that enforces it, as in `strat/prover/lowering/intrinsics.tests.strat`.
-- **A test of a stored result is a database test of `pipeline`.** Each
+- **A test of the result of an edit is an incremental test.** Each other
   integration test clears its worker's database of every package but `standard`
-  before checking, so it cannot compare two runs. A test of a result that is
-  computed again after an edit is in the database tests of `pipeline`,
-  such as `codegen_database.tests.strat`.
+  before checking, so it cannot compare two runs.
+  `integration-tests/incremental/` runs the `strat` executable on successive
+  versions of a project in one database, and requires each report to equal the
+  report from an empty database. It visits the versions forward, backward, and
+  forward again, so a dependency that one edit loses fails a later step. A new
+  kind of dependency, or a fix of a result that only a stored database gets
+  wrong, adds a scenario there. A test of which definitions an edit computes
+  again, or of a stored row, is in the database tests of `pipeline` or
+  `database`, such as `codegen_database.tests.strat`.
 - **A check of a package checks its dependencies' test files.**
   `strat check -C strat/driver` checks the tests of every
   package that the driver reaches.
@@ -231,6 +237,14 @@ beside it, unless the project is the standard library itself:
    each block as the `root.strat` of a package named after its document and
    the line of its opening fence. A diagnostic at line N of
    `guide_line_129/root.strat` is at line 129 + N of GUIDE.md.
+
+For a change to what the database stores or invalidates, also run the
+incremental tests with a compiler built from the checkout, which
+`STRAT_COMPILER` names. Without it, they test the `strat` on `PATH`:
+
+```sh
+STRAT_COMPILER="$PWD/_build/toolchain/bin/strat" strat test --skip-proofs -C integration-tests/incremental
+```
 
 If the change needs a feature that the release lacks, or a document's block
 needs a change to the standard library, build the compiler into

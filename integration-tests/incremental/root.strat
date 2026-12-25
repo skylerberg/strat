@@ -1,0 +1,240 @@
+use standard.files as files_module
+use standard.json
+use standard.processes
+use support.diagnostic
+use support.format
+
+internal type File(path: String, text: String)
+
+internal type Outcome =
+  | Accepted
+  | Rejected(codes: List[diagnostic.Code])
+  | FailedTests(names: List[String])
+  | Printed(text: String)
+
+internal type Step(command: List[String], files: List[File], outcome: Outcome)
+
+internal type Report(
+  status: processes.ExitStatus,
+  entries: List[String],
+  codes: List[String],
+  failed_tests: List[String],
+  computed_tests: List[String],
+  errors: String,
+)
+
+internal capability Compiler {
+  fn write(files: List[File])
+  fn run(command: List[String], database: String) -> Report
+}
+
+internal type Workspace(directory: files_module.Path, compiler: String)
+
+fn show_files_error(error: SystemError, path: files_module.Path) -> String {
+  "${format.path(path)}: ${format.system_error(error)}"
+}
+
+fn read_text(value: json.Value, name: String) -> String {
+  match value.get(name) {
+    Some(member) => copy member.as_text().unwrap_or("")
+    None => ""
+  }
+}
+
+fn list_items(value: json.Value, name: String) -> view List[json.Value] {
+  match value.get(name) {
+    Some(member) => member.as_items().unwrap_or([])
+    None => []
+  }
+}
+
+fn show_test(record: json.Value) -> String {
+  let texts = ["name", "outcome", "message", "output", "echoed"].map(fn(name) { read_text(record, name) })
+  format.join(texts, separator: "\n")
+}
+
+fn is_computed_again(record: json.Value) -> Bool {
+  record.get("cached") is Some(Bool(false)) && read_text(record, "outcome") != "incomplete"
+}
+
+fn read_report(output: processes.Output) -> Report {
+  let errors = String.from_utf8_lossy(output.error_output)
+  let printed = String.from_utf8_lossy(output.output)
+  let Ok(value) = json.parse(printed) else {
+    return Report(
+      status: output.status, entries: [own printed], codes: [], failed_tests: [], computed_tests: [], own errors,
+    )
+  }
+  let diagnostics = list_items(value, "diagnostics")
+  let tests = list_items(value, "tests")
+  var codes = diagnostics.map(fn(reported) { read_text(reported, "code") })
+  mut codes.sort_unique()
+  var entries = diagnostics.map(fn(reported) { reported.to_text() })
+  mut entries.append(tests.map(show_test))
+  Report(
+    status: output.status,
+    own entries,
+    own codes,
+    failed_tests: tests.filter(fn(record) { read_text(record, "outcome") != "passed" }).map(fn(record) { read_text(record, "name") }),
+    computed_tests: tests.filter(is_computed_again).map(fn(record) { read_text(record, "name") }),
+    own errors,
+  )
+}
+
+impl capability Compiler for Workspace
+  uses FileRead, FileWrite, Panic, Processes, RunForever
+{
+  fn write(self, files: List[File]) {
+    let project = self.directory.join("project")
+    if files_module.is_present(project) {
+      files_module.remove_all(project).map_error(fn(error) { show_files_error(error, project) }).expect("the previous sources are removed")
+    }
+    for file in files {
+      let path = project.join(file.path)
+      let parent = path.parent().expect("a source file has a directory")
+      files_module.create_directories(parent).expect("the directory of a source file is made")
+      FileWrite.write_text(path, contents: file.text).expect("a source file is written")
+    }
+  }
+
+  fn run(self, command: List[String], database: String) -> Report {
+    let started = processes.Command.new(self.compiler)
+      .arguments(command)
+      .variable("STRAT_DATABASE", value: format.path(self.directory.join(database)))
+      .directory(self.directory.join("project"))
+      .input(processes.Redirect.Discard)
+      .output(processes.Redirect.Capture)
+      .error_output(processes.Redirect.Capture)
+    match Processes.run(started) {
+      Ok(output) => read_report(output)
+      Err(error) => Panic.crash("the compiler ${self.compiler} does not start: ${format.system_error(error)}")
+    }
+  }
+}
+
+internal fn with_workspace[Output: Storable](body: (fn() -> Output uses Compiler, generic Granted)) -> Output
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever, generic Granted
+{
+  let compiler = Environment.variable("STRAT_COMPILER").unwrap_or("strat")
+  let outcome = files_module.with_temporary_directory(fn(directory) {
+    provide Compiler from Workspace(directory: copy directory, compiler: copy compiler) { body() }
+  })
+  (own outcome).expect("the temporary directory is made")
+}
+
+internal fn package(files: List[File]) -> List[File] {
+  var written = [File(path: "strat.toml", text: "[package]\nname = \"app\"\nstrat = \"0.1\"\n")]
+  mut written.append(copy files)
+  written
+}
+
+internal fn program(text: String) -> List[File] {
+  package([File(path: "root.strat", text: copy text)])
+}
+
+internal fn check(files: List[File], outcome: Outcome) -> Step {
+  Step(command: ["check", "--json"], files: copy files, outcome: copy outcome)
+}
+
+internal fn run_tests(files: List[File], outcome: Outcome) -> Step {
+  Step(command: ["test", "--json"], files: copy files, outcome: copy outcome)
+}
+
+internal let accepted: Outcome = Outcome.Accepted
+
+internal fn rejected(code: diagnostic.Code) -> Outcome { Outcome.Rejected([code]) }
+
+internal fn types(code: diagnostic.TypesCode) -> Outcome { rejected(diagnostic.Code.Types(code)) }
+
+internal fn resolve(code: diagnostic.ResolveCode) -> Outcome { rejected(diagnostic.Code.Resolve(code)) }
+
+internal fn ownership(code: diagnostic.OwnershipCode) -> Outcome { rejected(diagnostic.Code.Ownership(code)) }
+
+internal fn capabilities(code: diagnostic.CapabilitiesCode) -> Outcome { rejected(diagnostic.Code.Capabilities(code)) }
+
+internal fn prover(code: diagnostic.ProverCode) -> Outcome { rejected(diagnostic.Code.Prover(code)) }
+
+fn show_report(report: Report) -> String {
+  let status = match report.status {
+    Exited(code) => "status ${code}"
+    Signaled(_) => "ended by a signal"
+  }
+  let failure = if report.status is Exited(0 | 1) { "" } else { report.errors }
+  "${status}\n${format.join(report.entries, separator: "\n")}\n${failure}"
+}
+
+tuple type Expectation(description: String, is_met: Bool)
+
+fn describe_mismatch(report: Report, outcome: Outcome) -> Option[String] {
+  let (description, is_met) = match outcome {
+    Accepted => Expectation("acceptance", is_met: report.status is Exited(0) && report.codes.is_empty())
+    Rejected(codes) => {
+      var names = codes.map(fn(code) { code.name() })
+      mut names.sort_unique()
+      Expectation(format.list_strings(names), is_met: report.status is Exited(1) && report.codes == names)
+    }
+    FailedTests(names) => {
+      let shown = names.map(fn(name) { "app.test \"${name}\"" })
+      Expectation(format.list_strings(shown), is_met: report.status is Exited(1) && report.failed_tests == shown)
+    }
+    Printed(text) => Expectation(copy text, is_met: report.status is Exited(0) && report.entries == [copy text])
+  }
+  if is_met { None } else { Some("expected ${description}, got ${show_report(report)}\n${report.errors}") }
+}
+
+fn list_visits(count: UInt64) -> List[UInt64]
+  requires count > 0
+  ensures forall index in 0..result.length() => result[index] < count
+{
+  var visits: List[UInt64] = []
+  for index in 1..count
+    invariant forall earlier in 0..visits.length() => visits[earlier] < count
+  { mut visits.push(index) }
+  for index in 0..count
+    invariant forall earlier in 0..visits.length() => visits[earlier] < count
+  { mut visits.push(count - 1 - index) }
+  for index in 1..count
+    invariant forall earlier in 0..visits.length() => visits[earlier] < count
+  { mut visits.push(index) }
+  visits
+}
+
+fn run_clean(steps: List[Step]) -> List[Report]
+  uses Compiler, Panic
+{
+  var clean: List[Report] = []
+  for index, step in steps.enumerate() {
+    Compiler.write(step.files)
+    let database = if index == 0 { "edited" } else { "clean-${index}" }
+    let report = Compiler.run(step.command, database)
+    if describe_mismatch(report, step.outcome) is Some(mismatch) {
+      Panic.crash("step ${index} with an empty database: ${mismatch}")
+    }
+    mut clean.push(own report)
+  }
+  clean
+}
+
+internal fn expect_same_as_clean(steps: List[Step])
+  uses Compiler, Panic
+{
+  let clean = run_clean(steps)
+  var previous: UInt64 = 0
+  var visited: List[UInt64] = [0]
+  Compiler.write(steps[0].files)
+  for index in list_visits(steps.length()) {
+    let step = steps[index]
+    if index != previous { Compiler.write(step.files) }
+    let report = Compiler.run(step.command, database: "edited")
+    let expected = show_report(clean[index])
+    let actual = show_report(report)
+    if actual != expected {
+      Panic.crash("step ${index} after the steps ${format.list_uint64(visited)}: expected ${expected}, got ${actual}")
+    }
+    if index == previous && !report.computed_tests.is_empty() {
+      Panic.crash("step ${index} repeated ran ${format.list_strings(report.computed_tests)} again")
+    }
+    mut visited.push(index)
+    previous = index
+  }
+}
