@@ -652,3 +652,13 @@ compared with a minimal set of facts that Z3 needs. By shared symbols, 1 to 3
 steps reach the needed facts and most of the others alike: one query has 16
 needed facts and 89 others at distance 1. By triggers, up to 21 of 24 needed
 facts are not reached at all. No limit on the distance separates them.
+
+The two bindings fail on different queries. The first search therefore binds
+representatives, and the second search binds arguments. A full comparison
+misses 2 of 35,478 queries. With the bindings in the other order it would miss
+at least 3, because the second search does not prove one query that only the
+first proves with 2,000,000. The first search keeps the defect: an instance made
+under a decision can still mention a term that only the decision made equal.
+
+Integer splits of quotients that a proof does not need are 7% of the work of a
+query that the binding of arguments loses, and products are 43%.
