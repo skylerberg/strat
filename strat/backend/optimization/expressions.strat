@@ -1,4 +1,6 @@
 use backend.meaning
+use backend.optimization.addresses
+use backend.optimization.facts
 use backend.optimization.linear
 use backend.optimization.values as table
 use backend.rules
@@ -124,13 +126,24 @@ fn Simplifier.negate(mut self, condition: ssa.ValueId) -> Option[ssa.ValueId] {
     }
     Compare(comparison: OfPointers(is_equal), left, right) =>
       Some(mut self.values.compute(ssa.Operation.Compare(comparison: meaning.Comparison.OfPointers(!is_equal), left, right)))
+    Compare(comparison: OfFloats(comparison, precision), left, right) =>
+      Some(mut self.values.compute(
+        ssa.Operation.Compare(comparison: meaning.Comparison.OfFloats(comparison: comparison.negate(), precision), left, right),
+      ))
+    Binary(..) => self.find_negated(condition)
+    _ => None
+  }
+}
+
+internal fn Simplifier.find_negated(self, condition: ssa.ValueId) -> Option[ssa.ValueId] {
+  match self.values.table.operation_of(condition)? {
+    Compare(comparison: OfIntegers(comparison: Equal, width: Bits8), left: tested, right: zero) if self.operand(
+      zero,
+    ).constant
+      == Some(0) => Some(tested)
     Binary(operator: OnIntegers(operator: ExclusiveOr, width: Bits8), left, right) => {
       let ordered = self.order_operands(left, right)
-      if self.operand(ordered.right).constant == Some(1) && self.is_boolean(ordered.left) {
-        Some(ordered.left)
-      } else {
-        None
-      }
+      if self.operand(ordered.right).constant == Some(1) && self.is_boolean(ordered.left) { Some(ordered.left) } else { None }
     }
     _ => None
   }
@@ -150,6 +163,12 @@ fn Simplifier.compare_selected(
   }
   match comparison {
     OfIntegers(comparison: integer_comparison, width) => {
+      if table.decide_by_bounds(
+        self.defined(), integer_comparison, width, left, right, bounds_of: fn(value) { self.values.bounds_of(value) },
+      ) is Some(outcome)
+      {
+        return mut self.truth(outcome)
+      }
       if mut self.compare_ordered(comparison, left, right) is Some(expressed) { return expressed }
       if depth > 0 && mut self.distribute_comparison(comparison, left, right, depth) is Some(selected) {
         return selected
@@ -164,8 +183,47 @@ fn Simplifier.compare_selected(
       let ordered = if operator is Subtract { Operands(left, right) } else { self.order_operands(left, right) }
       mut self.values.compute(ssa.Operation.Compare(comparison, left: ordered.left, right: ordered.right))
     }
+    OfPointers(is_equal) if self.is_null_test_of_slot(left, right) => mut self.truth(!is_equal)
+    OfFloats(comparison: float_comparison, ..) if left == right && self.is_number(left) =>
+      mut self.truth(float_comparison.holds_for_equal_numbers())
     OfFloats(..) | OfPointers(_) => mut self.values.compute(ssa.Operation.Compare(comparison, left, right))
   }
+}
+
+fn Simplifier.is_number(self, value: ssa.ValueId) -> Bool {
+  match self.defined().get(value.index) {
+    Some(Computed(Constant(type, bits))) => meaning.find_precision(type) is Some(precision) && !meaning.is_not_a_number(precision, bits)
+    Some(Computed(Convert(conversion: IntegerToFloat(..), ..))) => true
+    _ => false
+  }
+}
+
+fn Simplifier.order_number(mut self, number_test: ssa.ValueId, unordered_test: ssa.ValueId) -> Option[ssa.ValueId] {
+  let Compare(comparison: OfFloats(comparison: Equal, ..), left: value, right: same) = self.values.table.operation_of(number_test)?
+    else { return None }
+  let Compare(comparison: OfFloats(comparison, precision), left, right) = self.values.table.operation_of(unordered_test)?
+    else { return None }
+  if value != same || !((left == value && self.is_number(right)) || (right == value && self.is_number(left))) { return None }
+  let ordered = match comparison {
+    NotLessOrEqual => meaning.FloatComparison.Less
+    NotLess => meaning.FloatComparison.LessOrEqual
+    Equal | NotEqual | Less | LessOrEqual => return None
+  }
+  Some(mut self.values.compute(
+    ssa.Operation.Compare(comparison: meaning.Comparison.OfFloats(comparison: ordered, precision), left: right, right: left),
+  ))
+}
+
+fn Simplifier.is_null_test_of_slot(self, left: ssa.ValueId, right: ssa.ValueId) -> Bool {
+  let tested = if self.operand(right).constant == Some(0) {
+    left
+  } else if self.operand(left).constant == Some(0) {
+    right
+  } else {
+    return false
+  }
+  let located = addresses.locate(self.defined(), tested)
+  located.origin is Slot(_) && located.indices.is_empty()
 }
 
 fn Simplifier.fold_float(
@@ -258,29 +316,31 @@ type FoldedValue(value: ssa.ValueId, constant: ssa.Operation)
 
 fn list_folded_values(values: List[ssa.Value]) -> List[FoldedValue] {
   var simplifier = Simplifier.over(value_table.ValueTable.empty())
-  var constants = ssa.Renaming.empty()
+  var known = ssa.Renaming.empty()
   var folded: List[FoldedValue] = []
   for index, value in values.enumerate() {
     let Computed(operation) = value else { continue }
-    if operation is Constant(..) {
-      mut constants.insert(ssa.ValueId(index), mut simplifier.values.compute(operation))
+    if operation is Constant(..) | SlotAddress(_) {
+      mut known.insert(ssa.ValueId(index), mut simplifier.values.compute(operation))
       continue
     }
-    if operation.operand_count() == 0 || !has_constant_operands(constants, operation) {
+    if operation.operand_count() == 0 || !has_known_operands(known, operation) {
       continue
     }
-    let name = mut simplifier.simplify(ssa.rename_operation(operation, fn(operand) { constants.rename(operand) }))
+    let name = mut simplifier.simplify(ssa.rename_operation(operation, fn(operand) { known.rename(operand) }))
+    mut known.insert(ssa.ValueId(index), name)
     if simplifier.values.table.operation_of(name) is Some(constant) && constant is Constant(..) {
-      mut constants.insert(ssa.ValueId(index), name)
       mut folded.push(FoldedValue(value: ssa.ValueId(index), constant))
     }
   }
   own folded
 }
 
-fn has_constant_operands(constants: ssa.Renaming, operation: ssa.Operation) -> Bool {
+fn has_known_operands(known: ssa.Renaming, operation: ssa.Operation) -> Bool
+  cost allocations == 0
+{
   for position in 0..operation.operand_count() {
-    if !constants.contains(operation.operand(position)) { return false }
+    if !known.contains(operation.operand(position)) { return false }
   }
   true
 }
@@ -706,6 +766,16 @@ fn Simplifier.combine_integers(
     return expressed
   }
   let ordered = self.order_operands(left, right)
+  if operator is And {
+    if self.operand(ordered.right).constant is Some(mask)
+      && self.values.bounds_of(ordered.left) is Some(known)
+      && known.is_kept_by(mask)
+    {
+      return ordered.left
+    }
+    if mut self.order_number(number_test: left, unordered_test: right) is Some(comparison) { return comparison }
+    if mut self.order_number(number_test: right, unordered_test: left) is Some(comparison) { return comparison }
+  }
   if operator is Add && mut self.simplify_add(width, left: ordered.left, right: ordered.right) is Some(simplified) {
     return simplified
   }
@@ -735,6 +805,7 @@ internal type Simplifier(
   by_word: Map[TypedWord, ssa.ValueId],
   depends_only_on_word: Set[ssa.ValueId],
   expands_divisions: Bool,
+  assumed: facts.Facts,
 )
 
 type TypedWord(width: scalar.Width, word: words.Word)
@@ -742,17 +813,20 @@ type TypedWord(width: scalar.Width, word: words.Word)
 internal fn Simplifier.over(defined: own value_table.ValueTable) -> Simplifier {
   Simplifier(
     values: table.Values.over(own defined), order_functions: [:], by_function: [:], words: [:], by_word: [:],
-    depends_only_on_word: [], expands_divisions: false,
+    depends_only_on_word: [], expands_divisions: false, assumed: facts.Facts.empty(),
   )
 }
 
 internal fn Simplifier.defined(self) -> view List[ssa.Value]
   views self
+  cost allocations == 0
 {
   self.values.table.values()
 }
 
-internal fn Simplifier.into_values(own self) -> List[ssa.Value] {
+internal fn Simplifier.into_values(own self) -> List[ssa.Value]
+  cost allocations == 0
+{
   (own self.values.table).into_values()
 }
 
@@ -928,6 +1002,12 @@ fn Simplifier.truth(mut self, is_true: Bool) -> ssa.ValueId {
   mut self.values.constant(meaning.truth, bits: if is_true { 1 } else { 0 })
 }
 
+internal fn Simplifier.combine(
+  mut self, operator: meaning.IntegerBinary, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut self.simplify(ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width), left, right))
+}
+
 fn Simplifier.integer(
   mut self,
   operator: meaning.IntegerBinary,
@@ -946,9 +1026,7 @@ fn Simplifier.operand(self, value: ssa.ValueId) -> rules.Operand
 
 fn Simplifier.simplify_unary(mut self, operator: meaning.Unary, value: ssa.ValueId) -> ssa.ValueId {
   match operator, self.values.table.operation_of(value) {
-    OnInteger(operator: Complement, width), Some(Unary(operator: OnInteger(operator: Complement, width: inner_width), value: original)) if inner_width == width =>
-      return original
-    OnFloat(operator: Negate, precision), Some(Unary(operator: OnFloat(operator: Negate, precision: inner_precision), value: original)) if inner_precision == precision =>
+    OnInteger(operator: Complement | SwapBytes, ..), Some(Unary(operator: inner, value: original)) if inner == operator =>
       return original
     _, _ => {}
   }
@@ -973,8 +1051,79 @@ fn Simplifier.combine_floats(
   match self.values.table.constant_of(left), self.values.table.constant_of(right) {
     Some(first), Some(second) =>
       mut self.fold_float(precision, bits: meaning.evaluate_binary(binary, first, second), own operation)
+    _, Some(sign) if operator is CopySign =>
+      if sign >= precision.sign_bit() {
+        mut self.combine_float_bits(meaning.FloatBinary.Or, precision, left, mask: precision.sign_bit())
+      } else {
+        mut self.combine_float_bits(meaning.FloatBinary.And, precision, left, mask: precision.sign_bit() - 1)
+      }
+    _, Some(mask) if operator is And | Or | ExclusiveOr => mut self.combine_float_bits(operator, precision, left, mask)
     _, _ => mut self.values.compute(operation)
   }
+}
+
+type FloatMask(operator: meaning.FloatBinary, value: ssa.ValueId, bits: UInt64)
+
+fn list_changed_bits(operator: meaning.FloatBinary, precision: meaning.Precision, mask: UInt64) -> UInt64
+  cost allocations == 0
+{
+  if operator is And { meaning.truncate(precision.width(), ~mask) } else { mask }
+}
+
+fn Simplifier.find_float_mask(self, precision: meaning.Precision, masked: ssa.ValueId) -> Option[FloatMask] {
+  let Binary(operator: OnFloats(operator, precision: masked_precision), left, right) = self.values.table.operation_of(masked)?
+    else { return None }
+  if masked_precision != precision { return None }
+  match operator {
+    And | Or | ExclusiveOr => Some(FloatMask(operator, value: left, bits: self.values.table.constant_of(right)?))
+    Add | Subtract | Multiply | Divide | Remainder | CopySign => None
+  }
+}
+
+type BitChange(operator: meaning.FloatBinary, mask: UInt64)
+
+fn FloatMask.settle_flip(self, precision: meaning.Precision, change: BitChange) -> BitChange
+  cost allocations == 0
+{
+  let (operator, mask) = change
+  if !(operator is ExclusiveOr) { return change }
+  if self.operator is And && (self.bits & mask) == 0 { return BitChange(operator: meaning.FloatBinary.Or, mask) }
+  if self.operator is Or && (~self.bits & mask) == 0 {
+    return BitChange(operator: meaning.FloatBinary.And, mask: meaning.truncate(precision.width(), ~mask))
+  }
+  change
+}
+
+fn Simplifier.combine_float_bits(
+  mut self, operator: meaning.FloatBinary, precision: meaning.Precision, value: ssa.ValueId, mask: UInt64,
+) -> ssa.ValueId {
+  let change = BitChange(operator, mask)
+  mut self.change_float_bits(precision, value, match self.find_float_mask(precision, masked: value) {
+    Some(earlier) => earlier.settle_flip(precision, change)
+    None => change
+  })
+}
+
+fn Simplifier.change_float_bits(
+  mut self, precision: meaning.Precision, value: ssa.ValueId, change: BitChange,
+) -> ssa.ValueId {
+  let (operator, mask) = change
+  var bits = mask
+  var source = value
+  if self.find_float_mask(precision, masked: value) is Some(earlier) {
+    let unchanged = ~list_changed_bits(operator, precision, mask)
+    if !(operator is ExclusiveOr) && (list_changed_bits(earlier.operator, precision, earlier.bits) & unchanged) == 0 {
+      source = earlier.value
+    } else if earlier.operator == operator {
+      source = earlier.value
+      bits = meaning.evaluate_binary(meaning.Binary.OnFloats(operator, precision), left: earlier.bits, right: mask)
+    }
+  }
+  if list_changed_bits(operator, precision, bits) == 0 { return source }
+  let constant = mut self.values.constant(precision.scalar(), bits)
+  mut self.values.compute(
+    ssa.Operation.Binary(operator: meaning.Binary.OnFloats(operator, precision), left: source, right: constant),
+  )
 }
 
 fn Simplifier.widen_truth(mut self, width: scalar.Width, truth: ssa.ValueId) -> ssa.ValueId {
@@ -987,19 +1136,30 @@ fn Simplifier.widen_truth(mut self, width: scalar.Width, truth: ssa.ValueId) -> 
 
 let max_selection_depth: UInt64 = 3
 
-fn Simplifier.choose_known(
-  mut self, value: ssa.ValueId, condition: ssa.ValueId, holds: Bool, depth: UInt64,
-) -> ssa.ValueId
+fn Simplifier.choose_known(mut self, value: ssa.ValueId, depth: UInt64) -> ssa.ValueId
   decreases depth, 0
 {
   if depth == 0 { return value }
-  let Some(Select(type, condition: tested, yes, no)) = self.values.table.operation_of(value) else { return value }
-  if tested == condition {
-    return mut self.choose_known(if holds { yes } else { no }, condition, holds, depth - 1)
+  let Some(Select(type, condition, yes, no)) = self.values.table.operation_of(value) else { return value }
+  if self.assumed.decide(self.values, condition, facts.query_depth) is Some(holds) {
+    return mut self.choose_known(if holds { yes } else { no }, depth - 1)
   }
-  let chosen = mut self.choose_known(yes, condition, holds, depth - 1)
-  let other = mut self.choose_known(no, condition, holds, depth - 1)
-  if chosen == yes && other == no { value } else { mut self.select_within(type, tested, chosen, other, depth - 1) }
+  let chosen = mut self.choose_known(yes, depth - 1)
+  let other = mut self.choose_known(no, depth - 1)
+  if chosen == yes && other == no { value } else { mut self.select_within(type, condition, chosen, other, depth - 1) }
+}
+
+fn Simplifier.choose_when(
+  mut self, condition: ssa.ValueId, holds: Bool, value: ssa.ValueId, depth: UInt64,
+) -> ssa.ValueId
+  decreases depth, 1
+{
+  if !(self.values.table.operation_of(value) is Some(Select(..))) { return value }
+  let scope = self.assumed.open_scope()
+  mut self.assumed.assume(self.values, condition, holds, depth: facts.query_depth)
+  let chosen = mut self.choose_known(value, depth)
+  mut self.assumed.close_scope(scope)
+  chosen
 }
 
 fn Simplifier.select(
@@ -1011,23 +1171,19 @@ fn Simplifier.select(
 fn Simplifier.select_within(
   mut self, type: scalar.Scalar, condition: ssa.ValueId, yes: ssa.ValueId, no: ssa.ValueId, depth: UInt64,
 ) -> ssa.ValueId
-  decreases depth, 1
+  decreases depth, 2
 {
   var current_condition = condition
   var current_yes = yes
   var current_no = no
-  if self.values.table.operation_of(
-    current_condition,
-  ) is Some(Compare(comparison: OfIntegers(comparison: Equal, width: Bits8), left: tested, right: zero))
-    && self.operand(zero).constant == Some(0)
-  {
-    current_condition = tested
+  if self.find_negated(current_condition) is Some(negated) {
+    current_condition = negated
     let swapped = current_yes
     current_yes = current_no
     current_no = swapped
   }
-  current_yes = mut self.choose_known(current_yes, current_condition, holds: true, depth)
-  current_no = mut self.choose_known(current_no, current_condition, holds: false, depth)
+  current_yes = mut self.choose_when(current_condition, holds: true, current_yes, depth)
+  current_no = mut self.choose_when(current_condition, holds: false, current_no, depth)
   if current_yes == current_no {
     return current_yes
   }
@@ -1136,7 +1292,8 @@ fn Simplifier.express_word(
   mut self, operation: ssa.Operation, word: words.Word, width: scalar.Width,
 ) -> Option[ssa.ValueId] {
   if word.parts.is_empty() { return Some(mut self.values.constant(scalar.Scalar.Integer(width), bits: 0)) }
-  if self.by_word.get(TypedWord(width, word: copy word)) is Some(existing) { return Some(existing) }
+  let sought: view TypedWord = TypedWord(width, word)
+  if self.by_word.get(sought) is Some(existing) { return Some(existing) }
   if word.parts.length() != 1 || word.parts[0].offset != 0 { return None }
   let part = word.parts[0]
   let is_whole = part.start == 0 && self.values.table.width_of(part.source) is Some(source) && part.bits == words.bit_count(source)

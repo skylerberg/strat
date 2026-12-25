@@ -1,9 +1,7 @@
-use core.identity
 use database
 use driver.codegen_pass
 use driver.shown_path
 use kv
-use kv_stores.backend
 use kv_stores.file_pages
 use packages.manifest
 use packages.project
@@ -13,85 +11,26 @@ use standard.cryptography
 use standard.environment
 use standard.files
 use standard.hex
-use standard.numbers.integers
-use standard.time
+use standard.ordering
 use support.format
 
-internal let nanoseconds_per_hour: Int64 = 3_600_000_000_000
-
-let replaced_compiler_grace_nanoseconds: Int64 = nanoseconds_per_hour
-
-let removed_workspace_grace_nanoseconds: Int64 = nanoseconds_per_hour
-
-let retention_nanoseconds: Int64 = 30 * 24 * nanoseconds_per_hour
-
-internal type CompilerBinary(executable: files.Path, length: UInt64, modified_nanoseconds: Int64)
-
-internal fn CompilerBinary.version(self) -> String {
-  "${manifest.strat_version()}:${format.path(self.executable)}:${self.length}:${self.modified_nanoseconds}"
+internal fn locate_compiler() -> Result[files.Path, String]
+  uses Environment, FileRead
+{
+  let Some(executable) = Environment.location(environment.Location.Executable) else {
+    return Err("could not determine compiler executable path")
+  }
+  Ok(shown_path.resolve_real_path(executable))
 }
 
-internal fn read_compiler_binary(version: String) -> Option[CompilerBinary] {
-  let written = version.strip_prefix("${manifest.strat_version()}:")?
-  let path_and_length = written.split_once_last(":")?
-  let executable_and_length = path_and_length.first.split_once_last(":")?
-  Some(
-    CompilerBinary(
-      executable: files.Path.new(executable_and_length.first),
-      length: UInt64.parse(executable_and_length.second).ok()?,
-      modified_nanoseconds: Int64.parse(path_and_length.second).ok()?,
-    ),
-  )
-}
-
-internal fn resolve_compiler_version() -> Result[String, String]
+internal fn resolve_compiler_version(compiler: files.Path) -> Result[String, String]
   uses Environment, FileRead
 {
   if codegen_pass.read_nonempty_variable("STRAT_COMPILER_VERSION") is Some(written) {
     return Ok(own written)
   }
-  let Some(executable) = Environment.location(environment.Location.Executable) else {
-    return Err("could not determine compiler executable path")
-  }
-  let resolved = shown_path.resolve_real_path(executable)
-  let metadata = FileRead.metadata(resolved).map_error(fn(error) { "could not inspect compiler executable ${format.path(resolved)}: ${format.system_error(error)}" })?
-  let binary = CompilerBinary(executable: own resolved, length: metadata.length, modified_nanoseconds: metadata.modified.unix_nanoseconds())
-  Ok(binary.version())
-}
-
-internal fn is_compiler_dead(version: String, now: time.Instant) -> Bool
-  uses FileRead
-{
-  let Some(binary) = read_compiler_binary(version) else {
-    return false
-  }
-  match FileRead.metadata(binary.executable) {
-    Err(NotFound) => true
-    Err(_) => false
-    Ok(metadata) => {
-      let modified = metadata.modified.unix_nanoseconds()
-      if metadata.length == binary.length && modified == binary.modified_nanoseconds {
-        return false
-      }
-      match integers.checked_subtract(now.unix_nanoseconds(), modified) {
-        Some(age) => age > replaced_compiler_grace_nanoseconds
-        None => false
-      }
-    }
-  }
-}
-
-internal fn is_workspace_dead(root: String) -> Bool
-  uses FileRead
-{
-  FileRead.metadata(files.Path.new(root)) is Err(NotFound)
-}
-
-internal type Workspace(root: String, compiler_version: String, standard: String, format_version: UInt64, backend: String)
-
-fn Workspace.directory_name(self) -> String {
-  let digest = cryptography.sha256(binary.encode(self))
-  hex.encode(digest[..16])
+  let metadata = FileRead.metadata(compiler).map_error(fn(error) { "could not inspect compiler executable ${format.path(compiler)}: ${format.system_error(error)}" })?
+  Ok("${manifest.strat_version()}:${format.path(compiler)}:${metadata.length}:${metadata.modified.unix_nanoseconds()}")
 }
 
 fn identify_standard(archive: Option[files.Path]) -> Result[String, String]
@@ -104,99 +43,82 @@ fn identify_standard(archive: Option[files.Path]) -> Result[String, String]
   Ok("${format.path(path)}:${metadata.length}:${metadata.modified.unix_nanoseconds()}")
 }
 
-internal fn resolve_database_directory(working_directory: files.Path) -> Option[files.Path]
+internal type Target(
+  project_root: files.Path,
+  workspace_root: files.Path,
+  packages: List[project.Package],
+  standard_archive: Option[files.Path],
+)
+
+internal type Directories(databases: files.Path, pointers: files.Path)
+
+internal fn resolve_directories(working_directory: files.Path, project_root: files.Path) -> Option[Directories]
   uses Environment
 {
-  if codegen_pass.read_nonempty_variable("STRAT_DATABASE") is Some(directory) {
-    return Some(shown_path.place_path(working_directory, directory).normalized())
+  if codegen_pass.read_nonempty_variable("STRAT_DATABASE") is Some(written) {
+    let directory = shown_path.place_path(working_directory, written).normalized()
+    return Some(Directories(databases: copy directory, pointers: directory.join("pointers")))
   }
-  Environment.location(environment.Location.Data).map(fn(data_root) { data_root.join("strat").join("workspaces") })
+  let data_root = Environment.location(environment.Location.Data)?
+  Some(Directories(
+    databases: project_root.join("_build").join("database"),
+    pointers: data_root.join("strat").join("pointers"),
+  ))
 }
 
-type StoredWorkspace(directory: files.Path, workspace: Workspace, last_used_nanoseconds: Int64)
-
-fn describe_path(directory: files.Path) -> files.Path {
-  directory.join("workspace")
+fn digest_name(parts: List[String]) -> String {
+  let digest = cryptography.sha256(binary.encode(parts))
+  hex.encode(digest[..16])
 }
 
 fn database_path(directory: files.Path) -> files.Path {
   directory.join("code.db")
 }
 
-fn list_workspaces(root: files.Path) -> List[StoredWorkspace]
+type Pointer(path: files.Path, modified_nanoseconds: Int64)
+
+fn list_latest_pointers(project_pointers: files.Path) -> List[Pointer]
   uses FileRead
 {
-  let Ok(entries) = FileRead.list(root) else { return [] }
-  var stored: List[StoredWorkspace] = []
-  for entry in entries {
-    let directory = root.join(entry.name)
-    if FileRead.metadata(describe_path(directory)) is Ok(metadata) && FileRead.read(describe_path(directory)) is Ok(bytes)
-      && binary.decode[Workspace](bytes) is Ok(workspace)
-    {
-      mut stored.push(StoredWorkspace(
-        directory: copy directory, workspace: copy workspace, last_used_nanoseconds: metadata.modified.unix_nanoseconds(),
-      ))
-    }
-  }
-  stored
+  let Ok(entries) = FileRead.list(project_pointers) else { return [] }
+  var pointers: List[Pointer] = entries.filter_map(fn(entry) {
+    let path = project_pointers.join(entry.name)
+    let metadata = FileRead.metadata(path).ok()?
+    Some(Pointer(own path, modified_nanoseconds: metadata.modified.unix_nanoseconds()))
+  })
+  mut pointers.sort_by(fn(left, right) { ordering.compare(right.modified_nanoseconds, left.modified_nanoseconds) })
+  pointers
 }
 
-fn has_elapsed(since: Int64, now: time.Instant, duration: Int64) -> Bool {
-  match integers.checked_subtract(now.unix_nanoseconds(), since) {
-    Some(elapsed) => elapsed > duration
-    None => false
-  }
-}
-
-internal fn remove_dead_workspaces(root: files.Path, now: time.Instant)
-  uses FileRead, FileWrite, RunForever
+fn read_pointer(pointer: files.Path) -> Option[files.Path]
+  uses FileRead
 {
-  for stored in list_workspaces(root) {
-    let is_dead = has_elapsed(stored.last_used_nanoseconds, now, retention_nanoseconds)
-      || (has_elapsed(stored.last_used_nanoseconds, now, removed_workspace_grace_nanoseconds)
-        && (is_workspace_dead(stored.workspace.root) || is_compiler_dead(stored.workspace.compiler_version, now)))
-    if is_dead { let _ = files.remove_all(stored.directory) }
-  }
+  files.Path.from_bytes(FileRead.read(pointer).ok()?)
 }
 
-internal type Target(workspace_root: files.Path, packages: List[project.Package], standard_archive: Option[files.Path])
-
-internal fn list_source_stamps(packages: List[project.Package]) -> List[database.SourceStamp] {
-  var stamps: List[database.SourceStamp] = []
-  for package in packages {
-    for file in package.files {
-      let digest = cryptography.sha256(file.bytes)
-      mut stamps.push(database.SourceStamp(
-        package: package.name.to_string(), file_id: identity.make_file_id(file.file), source_hash: copy digest[..],
-      ))
-    }
-  }
-  stamps
-}
-
-fn clone_closest(root: files.Path, workspace: Workspace, target: Target, destination: files.Path) -> Bool
-  uses Environment, FileRead, FileWrite, Handles, Panic, RunForever, capabilities.System
+fn write_pointer(project_pointers: files.Path, database: files.Path)
+  uses FileRead, FileWrite
 {
-  let stamps = list_source_stamps(target.packages)
-  var closest: Option[database.Store] = None
-  var closest_count: UInt64 = 0
-  for stored in list_workspaces(root) {
-    let others = (copy stored.workspace) with (root: copy workspace.root)
-    if others != workspace { continue }
-    let path = database_path(stored.directory)
-    if !files.is_present(path) { continue }
-    if own database.Store.open(path, access: kv.Access.ReadWrite) is Ok(opened) {
-      var candidate = own opened
-      if mut candidate.count_current_files(stamps) is Ok(count) && count > closest_count {
-        closest_count = count
-        closest = Some(own candidate)
+  let _ = files.create_directories(project_pointers)
+  let _ = FileWrite.write(project_pointers.join(digest_name([format.path(database)])), contents: database.bytes())
+}
+
+fn clone_latest(project_pointers: files.Path, destination: files.Path) -> Bool
+  uses Environment, FileRead, FileWrite, Handles, RunForever, capabilities.System
+{
+  for pointer in list_latest_pointers(project_pointers) {
+    if read_pointer(pointer.path) is Some(source) && files.is_present(source) {
+      return match own database.Store.open(source, access: kv.Access.ReadWrite) {
+        Ok(opened) => {
+          var store = own opened
+          mut store.write_clone(destination) is Ok(_)
+        }
+        Err(_) => false
       }
     }
+    let _ = FileWrite.remove(pointer.path)
   }
-  match mut closest {
-    Some(store) => mut store.write_clone(destination) is Ok(_)
-    None => false
-  }
+  false
 }
 
 fn describe_foreign_archive(archive: files.Path) -> kv.Error {
@@ -206,8 +128,8 @@ fn describe_foreign_archive(archive: files.Path) -> kv.Error {
   )
 }
 
-fn create_database(root: files.Path, directory: files.Path, workspace: Workspace, target: Target) -> Result[Unit, kv.Error]
-  uses Environment, FileRead, FileWrite, Handles, Panic, RunForever, capabilities.System
+fn create_database(directory: files.Path, project_pointers: files.Path, standard_archive: Option[files.Path]) -> Result[Unit, kv.Error]
+  uses Environment, FileRead, FileWrite, Handles, RunForever, capabilities.System
 {
   let draft_name = "draft-${Environment.platform().process_identifier}.db"
   let draft = directory.join(draft_name)
@@ -216,16 +138,14 @@ fn create_database(root: files.Path, directory: files.Path, workspace: Workspace
     let _ = FileWrite.remove(directory.join("${draft_name}-lock"))
   }
   remove_draft()
-  let is_clone = clone_closest(root, workspace, target, destination: draft)
-  if !is_clone && target.standard_archive is Some(archive) { file_pages.clone_file(archive, destination: draft)? }
+  if !clone_latest(project_pointers, destination: draft) && standard_archive is Some(archive) {
+    file_pages.clone_file(archive, destination: draft)?
+  }
   match own database.Store.open(draft, access: kv.Access.ReadWrite) {
-    Ok(opened) => if is_clone {
-      var store = own opened
-      mut store.retain_packages(target.packages.map(fn(package) { package.name.to_string() }))?
-    }
+    Ok(_) => {}
     Err(error) => {
       remove_draft()
-      return Err(match error.kind, target.standard_archive {
+      return Err(match error.kind, standard_archive {
         FormatMismatch, Some(archive) => describe_foreign_archive(archive)
         _, _ => own error
       })
@@ -239,8 +159,18 @@ fn create_database(root: files.Path, directory: files.Path, workspace: Workspace
   }
 }
 
-fn open_or_create(root: files.Path, directory: files.Path, workspace: Workspace, target: Target) -> Result[database.Store, kv.Error]
-  uses Environment, FileRead, FileWrite, Handles, Panic, RunForever, capabilities.System
+fn remove_other_versions(directory: files.Path)
+  uses FileRead, FileWrite, RunForever
+{
+  let Some(versions) = directory.parent() else { return }
+  let Ok(entries) = FileRead.list(versions) else { return }
+  for entry in entries {
+    if Some(entry.name) != directory.file_name() { let _ = files.remove_all(versions.join(entry.name)) }
+  }
+}
+
+fn open_or_create(directory: files.Path, project_pointers: files.Path, standard_archive: Option[files.Path]) -> Result[database.Store, kv.Error]
+  uses Environment, FileRead, FileWrite, Handles, RunForever, capabilities.System
 {
   let path = database_path(directory)
   if files.is_present(path) {
@@ -249,43 +179,36 @@ fn open_or_create(root: files.Path, directory: files.Path, workspace: Workspace,
       outcome => return own outcome
     }
   }
-  create_database(root, directory, workspace, target)?
+  files.create_directories(directory).map_error(fn(error) { kv.Error.from_system(error, path: directory) })?
+  create_database(directory, project_pointers, standard_archive)?
+  remove_other_versions(directory)
   database.Store.open(path, access: kv.Access.ReadWrite)
 }
 
 internal fn open_workspace(
   working_directory: files.Path,
   target: Target,
-  now: time.Instant,
 ) -> Result[database.Store, String]
-  uses Environment, FileRead, FileWrite, Handles, Panic, RunForever, capabilities.System
+  uses Environment, FileRead, FileWrite, Handles, RunForever, capabilities.System
 {
-  let Some(root) = resolve_database_directory(working_directory) else {
+  let Some(directories) = resolve_directories(working_directory, target.project_root) else {
     return Err("could not determine code database path")
   }
-  let workspace = Workspace(
-    root: format.path(target.workspace_root),
-    compiler_version: resolve_compiler_version()?,
-    standard: identify_standard(target.standard_archive)?,
-    format_version: database.format_version(),
-    backend: (codegen_pass.read_nonempty_variable(backend.backend_variable)).unwrap_or(""),
-  )
-  let directory = root.join(workspace.directory_name())
-  files.create_directories(directory).map_error(fn(error) {
-    "could not create code database directory ${format.path(directory)}: ${format.system_error(error)}"
+  let compiler = locate_compiler()?
+  let versions = digest_name([resolve_compiler_version(compiler)?, identify_standard(target.standard_archive)?])
+  let directory = directories.databases
+    .join(digest_name([format.path(compiler), format.path(target.workspace_root)]))
+    .join(versions)
+  var project_key: List[String] = target.packages.map(fn(package) { package.name.to_string() })
+  mut project_key.sort()
+  mut project_key.push(own versions)
+  let project_pointers = directories.pointers.join(digest_name(project_key))
+  let path = database_path(directory)
+  let store = open_or_create(directory, project_pointers, target.standard_archive).map_error(fn(error) {
+    "could not open code database ${format.path(path)}: ${error.message}"
   })?
-  let description = describe_path(directory)
-  let is_recent = FileRead.metadata(description) is Ok(metadata)
-    && !has_elapsed(metadata.modified.unix_nanoseconds(), now, removed_workspace_grace_nanoseconds)
-  if !is_recent {
-    FileWrite.write(description, contents: binary.encode(workspace)).map_error(fn(error) {
-      "could not write ${format.path(description)}: ${format.system_error(error)}"
-    })?
-  }
-  remove_dead_workspaces(root, now)
-  open_or_create(root, directory, workspace, target).map_error(fn(error) {
-    "could not open code database ${format.path(database_path(directory))}: ${error.message}"
-  })
+  write_pointer(project_pointers, path)
+  Ok(own store)
 }
 
 internal fn export_package(store: mut database.Store, name: String, output: files.Path) -> Result[Unit, kv.Error]

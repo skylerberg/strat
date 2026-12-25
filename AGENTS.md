@@ -174,11 +174,17 @@ the tools.
   prebuilt standard library. A rule that only code in `standard` can reach,
   such as the obligation of a call of an intrinsic, is a unit test of the pass
   that enforces it, as in `strat/prover/lowering/intrinsics.tests.strat`.
-- **A test of a stored result is a database test of `pipeline`.** Each
+- **A test of the result of an edit is an incremental test.** Each other
   integration test clears its worker's database of every package but `standard`
-  before checking, so it cannot compare two runs. A test of a result that is
-  computed again after an edit is in the database tests of `pipeline`,
-  such as `codegen_database.tests.strat`.
+  before checking, so it cannot compare two runs.
+  `integration-tests/incremental/` runs the `strat` executable on successive
+  versions of a project in one database, and requires each report to equal the
+  report from an empty database. It visits the versions forward, backward, and
+  forward again, so a dependency that one edit loses fails a later step. A new
+  kind of dependency, or a fix of a result that only a stored database gets
+  wrong, adds a scenario there. A test of which definitions an edit computes
+  again, or of a stored row, is in the database tests of `pipeline` or
+  `database`, such as `codegen_database.tests.strat`.
 - **A check of a package checks its dependencies' test files.**
   `strat check -C strat/driver` checks the tests of every
   package that the driver reaches.
@@ -232,6 +238,14 @@ beside it, unless the project is the standard library itself:
    the line of its opening fence. A diagnostic at line N of
    `guide_line_129/root.strat` is at line 129 + N of GUIDE.md.
 
+For a change to what the database stores or invalidates, also run the
+incremental tests with a compiler built from the checkout, which
+`STRAT_COMPILER` names. Without it, they test the `strat` on `PATH`:
+
+```sh
+STRAT_COMPILER="$PWD/_build/toolchain/bin/strat" strat test --skip-proofs -C integration-tests/incremental
+```
+
 If the change needs a feature that the release lacks, or a document's block
 needs a change to the standard library, build the compiler into
 `_build/toolchain` as [README.md](README.md) describes and run the tests with
@@ -272,30 +286,38 @@ so changing them never reuses a stale object.
 ## The code database
 
 `strat` keeps the results of each workspace in a database of its own. A
-workspace is a project's root, or a program that is one file, checked by one version of the compiler with one
-standard library. Its directory is under `workspaces/` in
-`~/Library/Application Support/strat/` on macOS, and in `strat/` under
-`$XDG_DATA_HOME`, else under `~/.local/share`, on Linux. `STRAT_DATABASE` names
-another directory to hold the workspaces.
+workspace is a project's root, or a program that is one file. The database is
+`code.db` in a directory under `_build/database/`, in the project's root or
+beside the file, so removing a worktree removes its databases. The directory is
+named after the workspace, the path of the compiler, and the versions of the
+compiler and the standard library. A command that creates a database removes
+those of the other versions, so a rebuilt compiler replaces its database.
 
-The directory of a workspace holds `workspace`, which describes it, and
-`code.db`. The database holds one version of each package, keyed by the hash of
-each definition's path, and an edit changes it in place. The check of an edit
+The database holds one version of each package, keyed by the hash of each
+definition's path, and an edit changes it in place. The check of an edit
 invalidates only the declarations that depend on the edit.
 
-A new workspace starts from a clone of the workspace that shares the most files
-with it. Without such a workspace, it starts from a clone of `standard.db`,
-which a release installs beside the standard library, and else it starts empty.
-A clone shares its blocks with its source on a file system that supports
-copy-on-write, such as APFS, so a new worktree reuses the results of its
-siblings without copying them. No two workspaces share a lock.
+Each database has a pointer, a file that contains the database's path. A command
+writes the pointer of the database that it opens, so the latest pointer names
+the database that was used last. The pointers of a project are in one directory
+for each pair of versions, under `~/Library/Application Support/strat/pointers/`
+on macOS, and under `strat/pointers/` in `$XDG_DATA_HOME`, else in
+`~/.local/share`, on Linux. A project is a set of package names, so the worktrees
+of a repository share one.
 
-Each command removes the workspaces that no command used for 30 days, and those
-whose root or compiler has been gone for an hour.
+A new workspace follows the pointers of its project from the latest, removes
+each one whose database is gone, and starts from a clone of the first database
+that exists. Without one, it starts from a clone of `standard.db`, which a
+release installs beside the standard library, and else it starts empty. A clone
+shares its blocks with its source on a file system that supports copy-on-write,
+such as APFS, so a new worktree reuses the results of its siblings without
+copying them. No two workspaces share a lock.
+
+`STRAT_DATABASE` names a directory to hold every database and the pointers
+instead.
 
 The compiler version is the path, size, and modification time of the
-`strat` executable, or `STRAT_COMPILER_VERSION` when it is set. An upgraded
-compiler starts every workspace from `standard.db`.
+`strat` executable, or `STRAT_COMPILER_VERSION` when it is set.
 
 `strat/database` defines the tables over the interface of `strat/kv`. A
 transaction changes every table or none. `STRAT_KV_BACKEND` selects the store:

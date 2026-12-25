@@ -1102,8 +1102,10 @@ and exit with status 101 plus a stack trace.
   runtime instead of requiring a proof. Loop iteration and specification
   expressions remain proven.
 - A function without `uses Panic` is proved free of these failures, so every
-  build omits its checks. `--skip-proofs` assumes that each proof holds: if one
-  does not, the program's behavior is undefined.
+  build omits its checks. A caller without `Panic` that proves the bound of
+  `uses Panic unless <bound>` runs the callee without its checks as well.
+  `--skip-proofs` assumes that each proof holds: if one does not, the program's
+  behavior is undefined.
 
 ```strat
 fn largest(items: List[Int64]) -> Int64

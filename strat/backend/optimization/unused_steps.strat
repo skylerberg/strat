@@ -1,122 +1,13 @@
 use backend.optimization.addresses
+use backend.optimization.allocations
+use backend.optimization.later_reads
 use backend.optimization.step_flags
 use backend.ssa
 use backend.ssa.checker
 use backend.ssa.compaction
+use backend.ssa.footprints
 use backend.ssa.graph_walks
 use backend.ssa.value_replacement
-use standard.numbers.integers
-
-transparent proof fn count_unmarked(flags: Sequence[Bool], limit: Integer) -> Integer
-  requires 0 <= limit && limit <= flags.length()
-  decreases limit
-{
-  if limit == 0 {
-    0
-  } else {
-    (if flags[limit - 1] { 0 } else { 1 }) + count_unmarked(flags, limit: limit - 1)
-  }
-}
-
-transparent proof fn queue_budget(marks: Sequence[Bool], pending_length: UInt64) -> Integer {
-  count_unmarked(marks, marks.length()) + pending_length
-}
-
-theorem count_unmarked_nonnegative(flags: Sequence[Bool], limit: Integer)
-  requires 0 <= limit && limit <= flags.length()
-  ensures count_unmarked(flags, limit) >= 0
-  decreases limit
-{
-  if limit > 0 {
-    count_unmarked_nonnegative(flags, limit: limit - 1)
-  }
-}
-
-theorem count_unmarked_after_mark(
-  before: Sequence[Bool],
-  after: Sequence[Bool],
-  index: UInt64,
-  limit: Integer,
-)
-  requires before.length() == after.length() && 0 <= limit && limit <= before.length()
-  requires index < before.length() && !before[index] && after[index]
-  requires forall i in 0..before.length() => i == index || after[i] == before[i]
-  ensures index < limit ==> count_unmarked(after, limit) + 1 == count_unmarked(before, limit)
-  ensures index >= limit ==> count_unmarked(after, limit) == count_unmarked(before, limit)
-  decreases limit
-{
-  if limit > 0 {
-    count_unmarked_after_mark(before, after, index, limit: limit - 1)
-  }
-}
-
-fn mark_value_and_queue(marks: mut List[Bool], pending: mut List[ssa.ValueId], value: ssa.ValueId)
-  ensures marks.length() == old(marks).length()
-  ensures queue_budget(marks.model(), pending.length()) == queue_budget(old(marks).model(), old(pending).length())
-{
-  proof let before = marks.model()
-  if step_flags.mark_flag(mut marks, value.index) {
-    proof {
-      count_unmarked_after_mark(before, marks.model(), index: value.index, limit: marks.length())
-    }
-    mut pending.push(value)
-  }
-}
-
-fn mark_values_and_queue(marks: mut List[Bool], pending: mut List[ssa.ValueId], values: List[ssa.ValueId])
-  ensures marks.length() == old(marks).length()
-  ensures queue_budget(marks.model(), pending.length()) == queue_budget(old(marks).model(), old(pending).length())
-{
-  proof let budget = queue_budget(marks.model(), pending.length())
-  for value in values
-    invariant marks.length() == old(marks).length()
-    invariant queue_budget(marks.model(), pending.length()) == budget
-  {
-    mark_value_and_queue(mut marks, mut pending, value)
-  }
-}
-
-fn mark_step_and_queue(marks: mut List[Bool], pending: mut List[UInt64], position: UInt64)
-  ensures marks.length() == old(marks).length()
-  ensures queue_budget(marks.model(), pending.length()) == queue_budget(old(marks).model(), old(pending).length())
-{
-  proof let before = marks.model()
-  if step_flags.mark_flag(mut marks, position) {
-    proof {
-      count_unmarked_after_mark(before, marks.model(), index: position, limit: marks.length())
-    }
-    mut pending.push(position)
-  }
-}
-
-fn mark_operation_words(marks: mut List[Bool], pending: mut List[ssa.ValueId], operation: ssa.Operation)
-  ensures marks.length() == old(marks).length()
-  ensures queue_budget(marks.model(), pending.length()) == queue_budget(old(marks).model(), old(pending).length())
-{
-  match operation {
-    Constant(..) | SymbolAddress(..) | SlotAddress(_) | VectorConstant(..) => {}
-    Unary(value, ..) | Convert(value, ..) | VectorUnary(value, ..) =>
-      mark_value_and_queue(mut marks, mut pending, value)
-    Binary(left, right, ..) | Compare(left, right, ..) | VectorBinary(left, right, ..) => {
-      mark_value_and_queue(mut marks, mut pending, left)
-      mark_value_and_queue(mut marks, mut pending, right)
-    }
-    FusedMultiplyAdd(first, second, addend, ..) => {
-      mark_value_and_queue(mut marks, mut pending, first)
-      mark_value_and_queue(mut marks, mut pending, second)
-      mark_value_and_queue(mut marks, mut pending, addend)
-    }
-    Select(condition, yes, no, ..) => {
-      mark_value_and_queue(mut marks, mut pending, condition)
-      mark_value_and_queue(mut marks, mut pending, yes)
-      mark_value_and_queue(mut marks, mut pending, no)
-    }
-    ElementAddress(base, index, ..) => {
-      mark_value_and_queue(mut marks, mut pending, base)
-      mark_value_and_queue(mut marks, mut pending, index)
-    }
-  }
-}
 
 fn writes_external_memory(draft: ssa.Draft, contents: ssa.ValueId) -> Bool
   cost allocations == 0
@@ -136,412 +27,326 @@ fn writes_external_memory(draft: ssa.Draft, contents: ssa.ValueId) -> Bool
   }
 }
 
-fn is_observable(draft: ssa.Draft, step: ssa.Step) -> Bool {
-  match step {
-    Free(..) | Adopt(..) | Discard(_) | AtomicLoad(..) | AtomicUpdate(..) | AtomicCompareExchange(..) => true
-    Call(callee, effects, ..) => {
-      if !draft.header.knows(callee) || draft.header.signature(callee).outcome() is Diverges {
-        return true
-      }
-      if !effects.consumes.is_empty() {
-        return true
-      }
-      for write in effects.writes {
-        if writes_external_memory(draft, write.input) {
-          return true
-        }
-      }
-      false
-    }
-    Assume(..) | Trap(..) | Load(..) | Store(..) | Copy(..) | Dead(..) | Allocate(..) | Absent(_) => false
-  }
-}
-
-fn mark_step_inputs(
-  word_marks: mut List[Bool],
-  pending_words: mut List[ssa.ValueId],
-  byte_marks: mut List[Bool],
-  pending_bytes: mut List[ssa.ValueId],
-  name_marks: mut List[Bool],
-  pending_names: mut List[ssa.ValueId],
-  step: ssa.Step,
-)
-  ensures word_marks.length() == old(word_marks).length()
-  ensures byte_marks.length() == old(byte_marks).length()
-  ensures name_marks.length() == old(name_marks).length()
-  ensures queue_budget(word_marks.model(), pending_words.length())
-    == queue_budget(old(word_marks).model(), old(pending_words).length())
-  ensures queue_budget(byte_marks.model(), pending_bytes.length())
-    == queue_budget(old(byte_marks).model(), old(pending_bytes).length())
-  ensures queue_budget(name_marks.model(), pending_names.length())
-    == queue_budget(old(name_marks).model(), old(pending_names).length())
-{
-  match step {
-    Assume(..) => {}
-    Trap(operation: Divide(dividend, divisor, ..) | Remainder(dividend, divisor, ..), ..) => {
-      mark_value_and_queue(mut word_marks, mut pending_words, dividend)
-      mark_value_and_queue(mut word_marks, mut pending_words, divisor)
-    }
-    Trap(operation: FloatToInteger(value, ..), ..) => mark_value_and_queue(mut word_marks, mut pending_words, value)
-    Load(address, contents, ..) => {
-      mark_value_and_queue(mut word_marks, mut pending_words, address)
-      mark_value_and_queue(mut byte_marks, mut pending_bytes, contents)
-    }
-    Store(address, value, contents) => {
-      mark_value_and_queue(mut word_marks, mut pending_words, address)
-      mark_value_and_queue(mut word_marks, mut pending_words, value)
-      mark_value_and_queue(mut byte_marks, mut pending_bytes, contents.input)
-    }
-    Copy(target, source, bytes, contents, source_contents) => {
-      mark_value_and_queue(mut word_marks, mut pending_words, target)
-      mark_value_and_queue(mut word_marks, mut pending_words, source)
-      mark_value_and_queue(mut word_marks, mut pending_words, bytes)
-      mark_value_and_queue(mut byte_marks, mut pending_bytes, contents.input)
-      mark_value_and_queue(mut byte_marks, mut pending_bytes, source_contents)
-    }
-    Allocate(bytes, ..) => mark_value_and_queue(mut word_marks, mut pending_words, bytes)
-    Free(address, bytes, contents, ..) => {
-      mark_value_and_queue(mut word_marks, mut pending_words, address)
-      mark_value_and_queue(mut word_marks, mut pending_words, bytes)
-      mark_value_and_queue(mut name_marks, mut pending_names, contents)
-    }
-    Adopt(contents, ..) | Discard(contents) => mark_value_and_queue(mut name_marks, mut pending_names, contents)
-    Absent(_) => {}
-    Dead(contents, ..) => mark_value_and_queue(mut byte_marks, mut pending_bytes, contents.input)
-    AtomicLoad(address, contents, ..) => {
-      mark_value_and_queue(mut word_marks, mut pending_words, address)
-      mark_value_and_queue(mut byte_marks, mut pending_bytes, contents.input)
-    }
-    AtomicUpdate(address, value, contents, ..) => {
-      mark_value_and_queue(mut word_marks, mut pending_words, address)
-      mark_value_and_queue(mut word_marks, mut pending_words, value)
-      mark_value_and_queue(mut byte_marks, mut pending_bytes, contents.input)
-    }
-    AtomicCompareExchange(address, expected, desired, contents, ..) => {
-      mark_value_and_queue(mut word_marks, mut pending_words, address)
-      mark_value_and_queue(mut word_marks, mut pending_words, expected)
-      mark_value_and_queue(mut word_marks, mut pending_words, desired)
-      mark_value_and_queue(mut byte_marks, mut pending_bytes, contents.input)
-    }
-    Call(callee, arguments, effects, ..) => {
-      mark_values_and_queue(mut word_marks, mut pending_words, arguments)
-      if callee is Address(address, ..) {
-        mark_value_and_queue(mut word_marks, mut pending_words, address)
-      }
-      mark_values_and_queue(mut byte_marks, mut pending_bytes, effects.reads)
-      mark_values_and_queue(mut byte_marks, mut pending_bytes, effects.consumes)
-      proof let byte_budget = queue_budget(byte_marks.model(), pending_bytes.length())
-      for write in effects.writes
-        invariant byte_marks.length() == old(byte_marks).length()
-        invariant queue_budget(byte_marks.model(), pending_bytes.length()) == byte_budget
-      {
-        mark_value_and_queue(mut byte_marks, mut pending_bytes, write.input)
-      }
-    }
-  }
-}
-
-fn record_flat_definition(definitions: mut List[Option[UInt64]], value: ssa.ValueId, step: UInt64)
-  ensures definitions.length() == old(definitions).length()
-  cost time O(1)
+fn is_observable(draft: ssa.Draft, step: ssa.Step) -> Bool
   cost allocations == 0
 {
-  if value.index < definitions.length() {
-    definitions[value.index] = Some(step)
+  if step is Call(callee, ..)
+    && (!draft.header.knows(callee) || draft.header.signature(callee).outcome() is Diverges)
+  {
+    return true
+  }
+  let footprint = footprints.trace(step)
+  for position in 0..footprint.length() {
+    match footprint.access(position) {
+      Synchronize(..) | Consume(..) | End(_) | Move(..) => return true
+      Write(contents, memory: Declared) => if writes_external_memory(draft, contents.input) { return true }
+      Read(..) | Write(..) | Create(..) | Begin(_) | EndSlot(..) => {}
+    }
+  }
+  false
+}
+
+type Demands(values: graph_walks.Walk, names: graph_walks.Walk, steps: graph_walks.Walk)
+
+transparent proof fn Demands.remaining(self) -> Integer {
+  self.values.remaining() + self.names.remaining() + self.steps.remaining()
+}
+
+transparent proof fn has_same_bounds(before: Demands, after: Demands) -> Bool {
+  after.remaining() == before.remaining() && after.values.count() == before.values.count()
+}
+
+fn Demands.use_value(mut self, value: ssa.ValueId)
+  ensures has_same_bounds(old(self), self)
+{
+  mut self.values.enter(value.index)
+}
+
+fn Demands.name(mut self, contents: ssa.ValueId)
+  ensures has_same_bounds(old(self), self)
+{
+  mut self.names.enter(contents.index)
+}
+
+fn Demands.use_step(mut self, header: ssa.Header, step: ssa.Step)
+  ensures has_same_bounds(old(self), self)
+{
+  if step is Assume(..) { return }
+  for position in 0..step.operand_count()
+    invariant has_same_bounds(old(self), self)
+  {
+    mut self.use_value(step.operand(position))
+  }
+  let ends_contents = allocations.frees_every_block(header, step)
+  let footprint = footprints.trace(step)
+  for position in 0..footprint.length()
+    invariant has_same_bounds(old(self), self)
+  {
+    match footprint.access(position) {
+      Consume(contents, memory: Declared) if !ends_contents => mut self.use_value(contents)
+      Read(contents, ..) => mut self.use_value(contents)
+      Write(contents, ..) | Synchronize(contents, ..) | EndSlot(contents, ..) => mut self.use_value(contents.input)
+      Consume(contents, ..) | End(contents) | Move(source: contents, ..) => mut self.name(contents)
+      Create(..) | Begin(_) => {}
+    }
   }
 }
 
-fn list_useful_claims(draft: ssa.Draft, is_demanded: List[Bool]) -> List[UInt64] {
-  var useful: List[UInt64] = []
-  var start: UInt64 = 0
-  for block in draft.blocks {
-    for index, step in block.steps.enumerate() {
-      if step is Assume(value, ..) && is_demanded.get(value.index) == Some(true)
-        && !(addresses.locate(draft.values, value).origin is Slot(_))
+fn Demands.use_exit(mut self, values: List[ssa.Value], terminator: ssa.Terminator)
+  ensures has_same_bounds(old(self), self)
+{
+  for position in 0..terminator.operand_count()
+    invariant has_same_bounds(old(self), self)
+  {
+    mut self.use_value(terminator.operand(position))
+  }
+  for contents in terminator.contents()
+    invariant has_same_bounds(old(self), self)
+  {
+    mut self.use_value(contents)
+  }
+  for position in 0..terminator.edge_count()
+    invariant has_same_bounds(old(self), self)
+  {
+    for argument in terminator.edge(position).arguments
+      invariant has_same_bounds(old(self), self)
+    {
+      if ssa.find_region(values, argument) is Some(_) { mut self.name(argument) }
+    }
+  }
+}
+
+type Definitions(
+  draft: view ssa.Draft,
+  unread: view Set[step_flags.StepPosition],
+  steps: List[step_flags.StepPosition],
+  step_of: List[Option[UInt64]],
+  incoming: graph_walks.Links[ssa.ValueId],
+  frees: graph_walks.Links[UInt64],
+)
+  invariant frees.owner_count() == steps.length()
+  invariant incoming.owner_count() == draft.values.length() && step_of.length() == draft.values.length()
+
+type Definition(position: UInt64, step: view ssa.Step)
+
+fn find_step(draft: ssa.Draft, steps: List[step_flags.StepPosition], position: UInt64) -> Option[view ssa.Step]
+  views draft
+{
+  let (block, index) = steps.get(position)?
+  draft.blocks.get(block)?.steps.get(index)
+}
+
+fn find_freed_allocation(
+  draft: ssa.Draft, steps: List[step_flags.StepPosition], step_of: List[Option[UInt64]], step: ssa.Step,
+) -> Option[UInt64]
+  ensures result is Some(allocation) ==> allocation < steps.length()
+{
+  let address = allocations.find_freed_address(draft.header, step)?
+  let allocation = (copy step_of.get(address.index)?)?
+  if allocation < steps.length() && find_step(draft, steps, allocation) is Some(Allocate(..)) { Some(allocation) } else { None }
+}
+
+fn link_frees(
+  draft: ssa.Draft, steps: List[step_flags.StepPosition], step_of: List[Option[UInt64]],
+) -> graph_walks.Links[UInt64]
+  ensures result.owner_count() == steps.length()
+{
+  var frees: graph_walks.Links[UInt64] = graph_walks.Links.over(steps.length())
+  for position in 0..steps.length()
+    invariant frees.owner_count() == steps.length()
+  {
+    if find_step(draft, steps, position) is Some(step)
+      && find_freed_allocation(draft, steps, step_of, step) is Some(allocation)
+    {
+      mut frees.add(allocation, position)
+    }
+  }
+  own frees
+}
+
+fn list_definitions(draft: ssa.Draft, unread: Set[step_flags.StepPosition]) -> Definitions
+  views draft, unread
+  ensures identical(result.draft, draft)
+{
+  let count = draft.values.length()
+  var steps: List[step_flags.StepPosition] = []
+  var step_of: List[Option[UInt64]] = List.filled(None, count)
+  for block_index, block in draft.blocks.enumerate()
+    invariant step_of.length() == count
+  {
+    for index, step in block.steps.enumerate()
+      invariant step_of.length() == count
+    {
+      let position = Some(steps.length())
+      mut steps.push(step_flags.StepPosition(block: block_index, index))
+      for result in 0..step.defined_scalar_count()
+        invariant step_of.length() == count
       {
-        mut useful.push(integers.wrapping_add(start, index))
+        let value = step.defined_scalar(result)
+        if value.index < count { step_of[value.index] = position }
+      }
+      let footprint = footprints.trace(step)
+      for access in 0..footprint.length()
+        invariant step_of.length() == count
+      {
+        if footprint.access(access).defined() is Some(contents) && contents.index < count {
+          step_of[contents.index] = position
+        }
       }
     }
-    start = integers.wrapping_add(start, block.steps.length())
   }
-  own useful
+  let incoming = compaction.link_incoming_arguments(draft.blocks, value_count: count, is_linked: fn(_) { true })
+  let frees = link_frees(draft, steps, step_of)
+  Definitions(draft, unread, own steps, own step_of, own incoming, own frees)
 }
 
-fn list_addressed_slots(draft: ssa.Draft, is_demanded: List[Bool]) -> Set[ssa.SlotId] {
+fn Definitions.step_at(self, position: UInt64) -> Option[view ssa.Step]
+  views self
+{
+  find_step(self.draft, self.steps, position)
+}
+
+fn Definitions.find(self, value: ssa.ValueId) -> Option[Definition]
+  views self
+{
+  let position = (copy self.step_of.get(value.index)?)?
+  Some(Definition(position, step: self.step_at(position)?))
+}
+
+fn Definitions.is_unread(self, position: UInt64) -> Bool
+{
+  self.steps.get(position) is Some(step) && self.unread.contains(step)
+}
+
+fn Definitions.frees_allocation(self, step: ssa.Step) -> Bool
+{
+  find_freed_allocation(self.draft, self.steps, self.step_of, step) is Some(_)
+}
+
+fn Demands.use_definition(mut self, definitions: Definitions, value: ssa.ValueId)
+  requires value.index < definitions.draft.values.length()
+  ensures has_same_bounds(old(self), self)
+{
+  let values = definitions.draft.values
+  let is_contents = ssa.find_region(values, value) is Some(_)
+  if is_contents { mut self.name(value) }
+  match values[value.index] {
+    Computed(operation) => for position in 0..operation.operand_count()
+      invariant has_same_bounds(old(self), self)
+    {
+      mut self.use_value(operation.operand(position))
+    }
+    Parameter(_) => for argument in definitions.incoming.list(value.index)
+      invariant has_same_bounds(old(self), self)
+    {
+      mut self.use_value(argument)
+    }
+    Output(_) => {
+      let Some((position, step)) = definitions.find(value) else { return }
+      if !is_contents {
+        mut self.steps.enter(position)
+        return
+      }
+      match footprints.trace(step).find_definition(value) {
+        Some(Write(contents, ..)) if definitions.is_unread(position) || definitions.frees_allocation(step) =>
+          mut self.use_value(contents.input)
+        Some(Write(..) | Synchronize(..)) => mut self.steps.enter(position)
+        Some(EndSlot(contents, ..)) => mut self.use_value(contents.input)
+        Some(Move(source, ..)) => mut self.use_value(source)
+        Some(Read(..) | Create(..) | Consume(..) | Begin(_) | End(_)) | None => {}
+      }
+    }
+  }
+}
+
+fn Demands.name_definition(mut self, definitions: Definitions, value: ssa.ValueId)
+  ensures has_same_bounds(old(self), self)
+{
+  let Some((position, step)) = definitions.find(value) else { return }
+  match footprints.trace(step).find_definition(value) {
+    Some(Write(contents, ..) | EndSlot(contents, ..)) => mut self.name(contents.input)
+    Some(Read(..) | Synchronize(..) | Create(..) | Consume(..) | Begin(_) | End(_) | Move(..)) | None =>
+      mut self.steps.enter(position)
+  }
+}
+
+fn Demands.settle(mut self, definitions: Definitions)
+  requires self.values.count() == definitions.draft.values.length()
+{
+  while true
+    invariant self.values.count() == definitions.draft.values.length()
+    decreases self.remaining()
+  {
+    proof {
+      graph_walks.walks_are_finite(self.values)
+      graph_walks.walks_are_finite(self.names)
+      graph_walks.walks_are_finite(self.steps)
+    }
+    if mut self.steps.advance() is Some(position) {
+      proof let before = self
+      if definitions.step_at(position) is Some(step) { mut self.use_step(definitions.draft.header, step) }
+      if position < definitions.steps.length() {
+        for free in definitions.frees.list(position)
+          invariant has_same_bounds(before, self)
+        {
+          mut self.steps.enter(free)
+        }
+      }
+    } else if mut self.values.advance() is Some(value) {
+      mut self.use_definition(definitions, ssa.ValueId(value))
+    } else if mut self.names.advance() is Some(value) {
+      mut self.name_definition(definitions, ssa.ValueId(value))
+    } else {
+      return
+    }
+  }
+}
+
+fn list_addressed_slots(draft: ssa.Draft, demanded: graph_walks.Walk) -> Set[ssa.SlotId] {
   var addressed: Set[ssa.SlotId] = []
   for index, value in draft.values.enumerate() {
-    if value is Computed(SlotAddress(slot)) && is_demanded.get(index) == Some(true) {
-      mut addressed.insert(slot)
-    }
+    if value is Computed(SlotAddress(slot)) && demanded.has_entered(index) { mut addressed.insert(slot) }
   }
   addressed
 }
 
-internal fn find_demands_with_layout(draft: ssa.Draft, layout: own step_flags.StepLayout) -> step_flags.StepFlags {
-  let value_count = draft.values.length()
-  let step_count = layout.total
-  var word_marks: List[Bool] = List.filled(false, count: value_count)
-  var byte_marks: List[Bool] = List.filled(false, count: value_count)
-  var name_marks: List[Bool] = List.filled(false, count: value_count)
-  var step_marks: List[Bool] = List.filled(false, count: step_count)
-  var pending_words: List[ssa.ValueId] = []
-  var pending_bytes: List[ssa.ValueId] = []
-  var pending_names: List[ssa.ValueId] = []
-  var pending_steps: List[UInt64] = []
-  var incoming: List[List[ssa.ValueId]] = List.filled([], count: value_count)
-  var definitions: List[Option[UInt64]] = List.filled(None, count: value_count)
-  var step_blocks: List[UInt64] = List.with_capacity(step_count)
-  var step_indices: List[UInt64] = List.with_capacity(step_count)
-  var flat_step: UInt64 = 0
-  for block_index, block in draft.blocks.enumerate()
-    invariant word_marks.length() == value_count
-    invariant byte_marks.length() == value_count
-    invariant name_marks.length() == value_count
-    invariant step_marks.length() == step_count
-    invariant incoming.length() == value_count
-    invariant definitions.length() == value_count
-  {
-    match block.terminator {
-      Jump(_) | Unreachable(_) => {}
-      Branch(condition, ..) => mark_value_and_queue(mut word_marks, mut pending_words, condition)
-      Switch(value, ..) => mark_value_and_queue(mut word_marks, mut pending_words, value)
-      Return(values: returned, ..) => mark_values_and_queue(mut word_marks, mut pending_words, returned)
-      TailCall(callee, arguments, ..) => {
-        mark_values_and_queue(mut word_marks, mut pending_words, arguments)
-        if callee is Address(address, ..) {
-          mark_value_and_queue(mut word_marks, mut pending_words, address)
-        }
-      }
-    }
-    match block.terminator {
-      Return(contents, ..) | TailCall(contents, ..) | Unreachable(contents) =>
-        mark_values_and_queue(mut byte_marks, mut pending_bytes, contents)
-      Jump(_) | Branch(..) | Switch(..) => {}
-    }
-    for edge_position in 0..block.terminator.edge_count()
-      invariant name_marks.length() == value_count
-      invariant incoming.length() == value_count
-    {
-      let edge = block.terminator.edge(edge_position)
-      if draft.blocks.get(edge.target.index) is Some(target) {
-        for position, argument in edge.arguments.enumerate()
-          invariant name_marks.length() == value_count
-          invariant incoming.length() == value_count
-        {
-          if target.parameters.get(position) is Some(parameter) && parameter.index < value_count {
-            if ssa.find_region(draft.values, parameter) is Some(_) {
-              mark_value_and_queue(mut name_marks, mut pending_names, argument)
-            }
-            mut incoming[parameter.index].push(argument)
-          }
-        }
-      }
-    }
-    for step_index, step in block.steps.enumerate()
-      invariant step_marks.length() == step_count
-      invariant definitions.length() == value_count
-    {
-      let current_step = flat_step
-      flat_step = if flat_step < step_count { flat_step + 1 } else { flat_step }
-      mut step_blocks.push(block_index)
-      mut step_indices.push(step_index)
-      if is_observable(draft, step) {
-        mark_step_and_queue(mut step_marks, mut pending_steps, current_step)
-      }
-      match step {
-        Trap(output, ..) | Load(output, ..) | Adopt(output, ..) =>
-          record_flat_definition(mut definitions, output, current_step)
-        Store(contents, ..) | Copy(contents, ..) | Dead(contents, ..) =>
-          record_flat_definition(mut definitions, contents.output, current_step)
-        Allocate(address, contents, ..) => {
-          record_flat_definition(mut definitions, address, current_step)
-          record_flat_definition(mut definitions, contents, current_step)
-        }
-        Absent(contents) => record_flat_definition(mut definitions, contents, current_step)
-        Assume(..) | Free(..) | Discard(_) => {}
-        AtomicLoad(output, contents, ..)
-        | AtomicUpdate(output, contents, ..)
-        | AtomicCompareExchange(output, contents, ..) => {
-          record_flat_definition(mut definitions, output, current_step)
-          record_flat_definition(mut definitions, contents.output, current_step)
-        }
-        Call(results, effects, ..) => {
-          for result in results
-            invariant definitions.length() == value_count
-          {
-            record_flat_definition(mut definitions, result, current_step)
-          }
-          for write in effects.writes
-            invariant definitions.length() == value_count
-          {
-            record_flat_definition(mut definitions, write.output, current_step)
-          }
-          for created in effects.creates
-            invariant definitions.length() == value_count
-          {
-            record_flat_definition(mut definitions, created, current_step)
-          }
-        }
-      }
-    }
+fn informs(draft: ssa.Draft, demanded: graph_walks.Walk, addressed: Set[ssa.SlotId], step: ssa.Step) -> Bool {
+  match step {
+    Assume(value, ..) =>
+      demanded.has_entered(value.index) && !(addresses.locate(draft.values, value).origin is Slot(_))
+    Dead(slot, contents) => demanded.has_entered(contents.output.index) && addressed.contains(slot)
+    _ => false
   }
-  var marked_steps: UInt64 = 0
-  while !pending_words.is_empty()
-    || !pending_bytes.is_empty()
-    || !pending_names.is_empty()
-    || !pending_steps.is_empty()
-    invariant word_marks.length() == value_count
-    invariant byte_marks.length() == value_count
-    invariant name_marks.length() == value_count
-    invariant step_marks.length() == step_count
-    decreases queue_budget(word_marks.model(), pending_words.length())
-      + queue_budget(byte_marks.model(), pending_bytes.length())
-      + queue_budget(name_marks.model(), pending_names.length())
-      + queue_budget(step_marks.model(), pending_steps.length())
-  {
-    proof {
-      count_unmarked_nonnegative(word_marks.model(), value_count)
-      count_unmarked_nonnegative(byte_marks.model(), value_count)
-      count_unmarked_nonnegative(name_marks.model(), value_count)
-      count_unmarked_nonnegative(step_marks.model(), step_count)
-    }
-    if mut pending_steps.try_pop() is Some(position) {
-      if marked_steps < step_count {
-        marked_steps += 1
-      }
-      if position < step_blocks.length() && position < step_indices.length() {
-        if draft.blocks.get(step_blocks[position])
-          .and_then(fn(block) { block.steps.get(step_indices[position]) })
-          is Some(step)
-        {
-          mark_step_inputs(
-            mut word_marks,
-            mut pending_words,
-            mut byte_marks,
-            mut pending_bytes,
-            mut name_marks,
-            mut pending_names,
-            step,
-          )
-        }
-      }
-      continue
-    }
-    if mut pending_words.try_pop() is Some(value) {
-      if value.index < value_count {
-        match draft.values[value.index] {
-          Computed(operation) => mark_operation_words(mut word_marks, mut pending_words, operation)
-          Parameter(_) => mark_values_and_queue(mut word_marks, mut pending_words, incoming[value.index])
-          Output(_) => if definitions[value.index] is Some(def_pos) {
-            mark_step_and_queue(mut step_marks, mut pending_steps, def_pos)
-          }
-        }
-      }
-      continue
-    }
-    if mut pending_bytes.try_pop() is Some(value) {
-      if value.index < value_count {
-        mark_value_and_queue(mut name_marks, mut pending_names, value)
-        match draft.values[value.index] {
-          Computed(_) => {}
-          Parameter(_) => mark_values_and_queue(mut byte_marks, mut pending_bytes, incoming[value.index])
-          Output(_) => if definitions[value.index] is Some(def_pos)
-            && def_pos < step_blocks.length()
-            && def_pos < step_indices.length()
-            && draft.blocks.get(step_blocks[def_pos])
-              .and_then(fn(block) { block.steps.get(step_indices[def_pos]) })
-              is Some(step)
-          {
-            let overwritten = match step {
-              Store(contents, ..) | Copy(contents, ..) => contents.output == value
-              Call(effects, ..) => {
-                var matched = false
-                for write in effects.writes {
-                  if write.output == value {
-                    matched = true
-                    break
-                  }
-                }
-                matched
-              }
-              _ => false
-            }
-            if overwritten {
-              mark_step_and_queue(mut step_marks, mut pending_steps, def_pos)
-            }
-            if step is Adopt(contents, ..) {
-              mark_value_and_queue(mut byte_marks, mut pending_bytes, contents)
-            }
-            if step is Dead(contents, ..) {
-              mark_value_and_queue(mut byte_marks, mut pending_bytes, contents.input)
-            }
-          }
-        }
-      }
-      continue
-    }
-    if mut pending_names.try_pop() is Some(value) {
-      if value.index < value_count && draft.values[value.index] is Output(_) {
-        if definitions[value.index] is Some(def_pos)
-          && def_pos < step_blocks.length()
-          && def_pos < step_indices.length()
-          && draft.blocks.get(step_blocks[def_pos])
-            .and_then(fn(block) { block.steps.get(step_indices[def_pos]) })
-            is Some(step)
-        {
-          match step {
-            Store(contents, ..) | Copy(contents, ..) | Dead(contents, ..) if contents.output == value =>
-              mark_value_and_queue(mut name_marks, mut pending_names, contents.input)
-            Call(effects, ..) => {
-              var overwritten = false
-              proof let name_budget = queue_budget(name_marks.model(), pending_names.length())
-              for write in effects.writes
-                invariant name_marks.length() == value_count
-                invariant queue_budget(name_marks.model(), pending_names.length()) == name_budget
-              {
-                if write.output == value {
-                  mark_value_and_queue(mut name_marks, mut pending_names, write.input)
-                  overwritten = true
-                }
-              }
-              if !overwritten {
-                mark_step_and_queue(mut step_marks, mut pending_steps, def_pos)
-              }
-            }
-            _ => mark_step_and_queue(mut step_marks, mut pending_steps, def_pos)
-          }
-        }
-      }
-    }
-  }
-  for position in list_useful_claims(draft, word_marks) {
-    if position < step_count && marked_steps < step_count {
-      step_marks[position] = true
-      marked_steps += 1
-    }
-  }
-  let accessed_slots = list_addressed_slots(draft, word_marks)
-  for index in 0..value_count
-    invariant step_marks.length() == step_count
-  {
-    if byte_marks[index]
-      && definitions[index] is Some(position)
-      && position < step_blocks.length() && position < step_indices.length() && position < step_count
-      && draft.blocks.get(step_blocks[position])
-        .and_then(fn(block) { block.steps.get(step_indices[position]) })
-        is Some(Dead(slot, ..))
-      && accessed_slots.contains(slot)
-      && marked_steps < step_count
-    {
-      step_marks[position] = true
-      marked_steps += 1
-    }
-  }
-  step_flags.StepFlags(own layout, marks: own step_marks, marked_count: marked_steps)
 }
 
-internal fn find_demands(draft: ssa.Draft) -> Option[step_flags.StepFlags] {
-  Some(find_demands_with_layout(draft, step_flags.build_step_layout(draft.blocks)?))
+internal fn find_demands(
+  draft: ssa.Draft, layout: own step_flags.StepLayout, unread: Set[step_flags.StepPosition],
+) -> step_flags.StepFlags {
+  let definitions = list_definitions(draft, unread)
+  var demands = Demands(
+    values: graph_walks.Walk.over(draft.values.length()), names: graph_walks.Walk.over(draft.values.length()),
+    steps: graph_walks.Walk.over(layout.total),
+  )
+  for block in draft.blocks
+    invariant demands.values.count() == draft.values.length()
+  {
+    mut demands.use_exit(draft.values, block.terminator)
+  }
+  for position in 0..definitions.steps.length()
+    invariant demands.values.count() == draft.values.length()
+  {
+    if definitions.step_at(position) is Some(step) && is_observable(draft, step)
+      && !definitions.frees_allocation(step)
+    { mut demands.steps.enter(position) }
+  }
+  mut demands.settle(definitions)
+  let addressed = list_addressed_slots(draft, demands.values)
+  for position in 0..definitions.steps.length() {
+    if definitions.step_at(position) is Some(step) && informs(draft, demands.values, addressed, step) {
+      mut demands.steps.enter(position)
+    }
+  }
+  step_flags.StepFlags(own layout, used: own demands.steps)
 }
 
 fn link_unused_writes(draft: ssa.Draft, demands: step_flags.StepFlags) -> graph_walks.Links[ssa.ValueId] {
@@ -557,11 +362,13 @@ fn link_unused_writes(draft: ssa.Draft, demands: step_flags.StepFlags) -> graph_
       invariant sources.owner_count() == count
     {
       if demands.has_step(block_index, step_index) { continue }
-      for position in 0..step.write_count()
+      let footprint = footprints.trace(step)
+      for position in 0..footprint.length()
         invariant sources.owner_count() == count
       {
-        let (input, output) = step.write(position)
-        if output.index < count { mut sources.add(output.index, input) }
+        if footprint.access(position).replaced() is Some((input, output)) && output.index < count {
+          mut sources.add(output.index, input)
+        }
       }
     }
   }
@@ -570,9 +377,8 @@ fn link_unused_writes(draft: ssa.Draft, demands: step_flags.StepFlags) -> graph_
 
 internal fn remove_unused_steps(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
   let draft = function.draft()
-  let Some(demands) = find_demands(draft) else {
-    return Ok(own function)
-  }
+  let Some(layout) = step_flags.build_step_layout(draft.blocks) else { return Ok(own function) }
+  let demands = find_demands(draft, own layout, unread: later_reads.find_unread_writes(function))
   let replacements = value_replacement.find_replacements(link_unused_writes(draft, demands))
   if !demands.has_unused() { return (own function).substitute(replacements) }
   let opened = (own function).open()
