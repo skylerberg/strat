@@ -696,3 +696,18 @@ two ranges it stays at two thirds, and above 90% for 64 bits, so there the
 derived products cost the pivots and not the facts. A full comparison misses 4
 queries instead of 2, one of them in the library, and the proof of the parity of
 a square exceeds the time limit of its test.
+
+## Rules that take part in conflicts
+
+After a search exhausts its budget, the variables of its conflicts name the
+quantifiers whose instances introduced them. Compared with a minimal set of
+facts, this selects far better than the distance from the goal: in the product
+of two ranges, conflicts involve 9 of 43 quantified facts, and 7 of the 9 are
+needed. It is not complete. 4 of 11 needed facts take part in no conflict there,
+and 22 of 26 in the subtraction modulo a power of two, so it cannot exclude a
+fact.
+
+Rejected: delaying the other quantified facts by 1 or 3 steps of depth in the
+second search. It proves neither missed query and loses one that the second
+search proves. Ground facts alone exhaust the budget too, and a delay of
+quantified facts does not address them.
