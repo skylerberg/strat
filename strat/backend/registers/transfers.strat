@@ -1,12 +1,16 @@
+use backend.profile
 use backend.registers
+use backend.registers.assignment
 use backend.registers.checking
 use backend.registers.coalescing
 use backend.registers.groups
 use backend.registers.layout
 use backend.registers.liveness
 use backend.registers.placement
+use backend.registers.prices
 use backend.registers.sequencing
 use backend.registers.slots
+use standard.ordering
 
 type Purpose =
   | Carry
@@ -25,10 +29,63 @@ type Pending(
 
 type PendingGroup(point: registers.MovePoint, idle: UInt64, end: UInt64)
 
-type Memory(is_read: Bool, definition_cost: Float64, transition_cost: Float64)
+type Memory(origin: profile.RegionId, is_read: Bool, definition_cost: Float64, transition_cost: Float64)
 
-fn Memory.is_stored_at_definition(self) -> Bool {
-  self.definition_cost <= self.transition_cost
+fn Memory.is_stored_at_definition(self) -> Bool
+  cost allocations == 0
+{
+  self.definition_cost < self.transition_cost
+}
+
+type StorePrice(region: profile.RegionId, expected: Float64, bound: Float64)
+
+fn StorePrice.of_departure(self, regions: profile.RegionTree, origin: profile.RegionId) -> Float64
+  uses Panic
+{
+  let count = regions.regions.length()
+  if self.region.index >= count || origin.index >= count {
+    Panic.crash("region ${self.region.index} or ${origin.index} is not one of ${count} regions")
+  }
+  let may_run_in_every_iteration = regions.regions[self.region.index] is Loop(_)
+    && regions.find_common(self.region, second: origin) != self.region
+  if may_run_in_every_iteration { self.bound } else { self.expected }
+}
+
+fn price_store(site: prices.Site) -> Float64 {
+  prices.Origin.Defined.price_crossing(site.crossing(), prices.Direction.Leaves)
+}
+
+fn price_stores(problem: registers.Problem, arranged: layout.Layout) -> List[StorePrice]
+  uses Panic
+{
+  var greatest: List[Float64] = List.filled(0.0, count: problem.regions.regions.length())
+  for block in problem.blocks {
+    greatest[block.heat.region.index] = ordering.max(greatest[block.heat.region.index], block.heat.frequency)
+  }
+  List.generate(problem.blocks.length(), fn(index) {
+    let region = problem.blocks[index].heat.region
+    let site = arranged.site_of(index)
+    let hottest = site with (frequency: greatest[region.index])
+    StorePrice(region, expected: price_store(site), bound: price_store(hottest))
+  })
+}
+
+fn list_origins(problem: registers.Problem) -> List[profile.RegionId]
+  uses Panic
+{
+  var origins = List.filled(profile.whole, count: problem.classes.length())
+  for block in problem.blocks {
+    for parameter in block.parameters { origins[parameter.index] = block.heat.region }
+    for step in block.steps {
+      for operand in step.registers {
+        if operand.output() is Some(register) { origins[register.index] = block.heat.region }
+      }
+      for (operand, ..) in step.fixed {
+        if operand.output() is Some(register) { origins[register.index] = block.heat.region }
+      }
+    }
+  }
+  origins
 }
 
 type Pendings(
@@ -40,6 +97,7 @@ type Pendings(
 
 fn Pendings.read(mut self, register: registers.VirtualRegister)
   uses Panic
+  cost allocations == 0
 {
   self.memories[register.index].is_read = true
 }
@@ -113,22 +171,22 @@ fn Pendings.carry(
   register: registers.VirtualRegister,
   source: Residence,
   target: registers.Location,
-  cost: Float64,
+  price: StorePrice,
 )
   uses Panic
 {
   if source.location == target {
     return
   }
-  let is_constant = problem.is_constant(register)
   if target is InSpillSlot(_) {
-    if !is_constant && !source.is_stored {
+    if !source.is_stored {
+      let cost = price.of_departure(problem.regions, self.memories[register.index].origin)
       mut self.store(register, source.location, home: target, Purpose.StoreAtTransition, cost)
     }
     return
   }
   if source.location is InSpillSlot(_) {
-    if is_constant {
+    if problem.is_constant(register) {
       mut self.transfers.push(Pending(register, source: None, target, purpose: Purpose.Carry))
       return
     }
@@ -145,7 +203,7 @@ fn Pendings.pass(
   parameter: registers.VirtualRegister,
   residence: Residence,
   target: registers.Location,
-  cost: Float64,
+  price: StorePrice,
 )
   uses Panic
 {
@@ -167,6 +225,7 @@ fn Pendings.pass(
     if residence.is_stored {
       return
     }
+    let cost = price.of_departure(problem.regions, self.memories[argument.index].origin)
     self.memories[argument.index].transition_cost += cost
     Purpose.PassInHome(parameter)
   } else {
@@ -175,12 +234,20 @@ fn Pendings.pass(
   mut self.transfers.push(Pending(register: argument, source: Some(source), target, purpose))
 }
 
-type Residents(values: List[Option[registers.VirtualRegister]])
+type Occupants(living: view liveness.Liveness, bundles: view coalescing.Bundles, assigned: view assignment.Assignment)
 
-fn Residents.set(mut self, bundles: coalescing.Bundles, register: registers.VirtualRegister)
+fn Occupants.list_in_registers(self, block: UInt64, entry: UInt64, cells: List[UInt64]) -> List[registers.VirtualRegister]
   uses Panic
 {
-  self.values[bundles.of[register.index]] = Some(register)
+  var moving: List[registers.VirtualRegister] = []
+  for cell in cells {
+    for bundle in self.assigned.bundles_at(cell) {
+      if self.bundles.value_at(bundle, entry) is Some(register) && self.living.enters(block, register) { mut moving.push(register) }
+    }
+  }
+  mut moving.sort_by_key_stable(fn(register) { register.index })
+  mut moving.deduplicate()
+  moving
 }
 
 type Output(register: registers.VirtualRegister, physical: registers.PhysicalRegister)
@@ -223,14 +290,12 @@ fn Pendings.settle_outputs(
   mut self,
   bundles: coalescing.Bundles,
   table: placement.PlacementTable,
-  residents: mut Residents,
   boundary: Boundary,
-  cost: Float64,
+  price: StorePrice,
 )
   uses Panic
 {
   for (register, physical) in boundary.outputs {
-    mut residents.set(bundles, register)
     let bundle = bundles.of[register.index]
     let source = registers.Location.InRegister(physical)
     let home = registers.Location.InSpillSlot(bundle)
@@ -239,7 +304,7 @@ fn Pendings.settle_outputs(
     let target = location_of(bundles, table, register, first_cell)
     if target is InSpillSlot(_) {
       if is_live_after {
-        mut self.store(register, source, home, Purpose.StoreAlways, cost)
+        mut self.store(register, source, home, Purpose.StoreAlways, price.expected)
       }
       continue
     }
@@ -247,7 +312,7 @@ fn Pendings.settle_outputs(
       mut self.transfers.push(Pending(register, source: Some(source), target, purpose: Purpose.Carry))
     }
     if !table.stays_in_register(bundle) {
-      mut self.store(register, source, home, Purpose.StoreAtDefinition, cost)
+      mut self.store(register, source, home, Purpose.StoreAtDefinition, price.expected)
     }
   }
 }
@@ -257,23 +322,21 @@ fn Pendings.leave_registers(
   problem: registers.Problem,
   bundles: coalescing.Bundles,
   table: placement.PlacementTable,
-  residents: Residents,
   ending: List[placement.Placement],
   cell: UInt64,
-  cost: Float64,
+  price: StorePrice,
 )
   uses Panic
 {
   for ended in ending {
-    if residents.values[ended.bundle] is Some(register) {
+    if bundles.value_at(ended.bundle, cell) is Some(register) {
       let next = cell + 1
-      if is_live_at(bundles, register, cell)
-        && is_live_at(bundles, register, next)
+      if is_live_at(bundles, register, next)
         && location_of(bundles, table, register, next) is InSpillSlot(_)
       {
         let source = Residence(location: registers.Location.InRegister(ended.register), is_stored: ended.is_loaded)
         let home = registers.Location.InSpillSlot(ended.bundle)
-        mut self.carry(problem, register, source, home, cost)
+        mut self.carry(problem, register, source, home, price)
       }
     }
   }
@@ -284,18 +347,17 @@ fn Pendings.enter_registers(
   problem: registers.Problem,
   bundles: coalescing.Bundles,
   table: placement.PlacementTable,
-  residents: Residents,
   starting: List[placement.Placement],
   boundary: Boundary,
-  cost: Float64,
+  price: StorePrice,
 )
   uses Panic
 {
   for started in starting {
-    if residents.values[started.bundle] is Some(register) {
-      if is_live_at(bundles, register, boundary.previous) && is_live_at(bundles, register, boundary.next) {
+    if bundles.value_at(started.bundle, boundary.next) is Some(register) {
+      if is_live_at(bundles, register, boundary.previous) {
         let source = boundary.source_of(bundles, table, register)
-        mut self.carry(problem, register, source, target: registers.Location.InRegister(started.register), cost)
+        mut self.carry(problem, register, source, target: registers.Location.InRegister(started.register), price)
       }
     }
   }
@@ -309,7 +371,7 @@ fn Pendings.prepare_operands(
   step: registers.Step,
   locations: registers.StepLocations,
   boundary: Boundary,
-  cost: Float64,
+  price: StorePrice,
 )
   uses Panic
 {
@@ -317,19 +379,20 @@ fn Pendings.prepare_operands(
     if operand is Tied(input, ..) {
       let source = boundary.source_of(bundles, table, input)
       let target = registers.Location.InRegister(locations.registers[index])
-      mut self.carry(problem, input, source, target, cost)
+      mut self.carry(problem, input, source, target, price)
     }
   }
   for (operand, register: physical) in step.fixed {
     if operand.input() is Some(register) {
       let source = boundary.source_of(bundles, table, register)
-      mut self.carry(problem, register, source, target: registers.Location.InRegister(physical), cost)
+      mut self.carry(problem, register, source, target: registers.Location.InRegister(physical), price)
     }
   }
 }
 
 fn find_arrival_cell(problem: registers.Problem, arranged: layout.Layout, index: UInt64) -> UInt64
   uses Panic
+  cost allocations == 0
 {
   if arranged.graph.predecessors.at(index).first() is Some(predecessor)
     && problem.blocks[predecessor].successors.length() > 1
@@ -344,27 +407,21 @@ fn Pendings.enter_block(
   mut self,
   problem: registers.Problem,
   arranged: layout.Layout,
-  live: groups.Groups[registers.VirtualRegister],
+  occupants: Occupants,
   bundles: coalescing.Bundles,
   table: placement.PlacementTable,
-  residents: mut Residents,
   index: UInt64,
+  price: StorePrice,
 )
   uses Panic
 {
   let entry = arranged.entries[index]
-  let cost = arranged.cost_of_store(index)
   let arrival = find_arrival_cell(problem, arranged, index)
-  for register in live.at(index) {
-    mut residents.set(bundles, register)
-    if arrival != entry {
-      let source = residence_of(bundles, table, register, arrival)
-      let target = location_of(bundles, table, register, entry)
-      mut self.carry(problem, register, source, target, cost)
-    }
-  }
-  for parameter in problem.blocks[index].parameters {
-    mut residents.set(bundles, parameter)
+  if arrival == entry { return }
+  for register in occupants.list_in_registers(index, entry, cells: [arrival, entry]) {
+    let source = residence_of(bundles, table, register, arrival)
+    let target = location_of(bundles, table, register, entry)
+    mut self.carry(problem, register, source, target, price)
   }
 }
 
@@ -372,26 +429,26 @@ fn Pendings.leave_block(
   mut self,
   problem: registers.Problem,
   arranged: layout.Layout,
-  live: groups.Groups[registers.VirtualRegister],
+  occupants: Occupants,
   bundles: coalescing.Bundles,
   table: placement.PlacementTable,
   index: UInt64,
   successor: registers.Successor,
+  price: StorePrice,
 )
   uses Panic
 {
   let last = arranged.lasts[index]
-  let cost = arranged.cost_of_store(index)
   let entry = arranged.entries[successor.block]
-  for register in live.at(successor.block) {
+  for register in occupants.list_in_registers(successor.block, entry, cells: [last, entry]) {
     let source = residence_of(bundles, table, register, last)
     let target = location_of(bundles, table, register, entry)
-    mut self.carry(problem, register, source, target, cost)
+    mut self.carry(problem, register, source, target, price)
   }
   for argument, parameter in successor.arguments.zip(problem.blocks[successor.block].parameters) {
     let source = residence_of(bundles, table, argument, last)
     let target = location_of(bundles, table, parameter, entry)
-    mut self.pass(problem, bundles, argument, parameter, source, target, cost)
+    mut self.pass(problem, bundles, argument, parameter, source, target, price)
   }
 }
 
@@ -400,18 +457,17 @@ fn Pendings.cross_boundary(
   problem: registers.Problem,
   bundles: coalescing.Bundles,
   table: placement.PlacementTable,
-  residents: mut Residents,
   occupancy: Occupancy,
   homes: List[liveness.Home],
   boundary: Boundary,
-  cost: Float64,
+  price: StorePrice,
 )
   uses Panic
 {
   let (previous, next, ..) = boundary
-  mut self.settle_outputs(bundles, table, mut residents, boundary, cost)
-  mut self.leave_registers(problem, bundles, table, residents, occupancy.ending.at(previous), previous, cost)
-  mut self.enter_registers(problem, bundles, table, residents, occupancy.starting.at(next), boundary, cost)
+  mut self.settle_outputs(bundles, table, boundary, price)
+  mut self.leave_registers(problem, bundles, table, occupancy.ending.at(previous), previous, price)
+  mut self.enter_registers(problem, bundles, table, occupancy.starting.at(next), boundary, price)
   for home in homes {
     let target = location_of(bundles, table, home.register, next)
     if target is InRegister(_) {
@@ -436,6 +492,7 @@ type Occupancy(
 
 fn Occupancy.idle_across(self, boundary: Boundary) -> UInt64
   uses Panic
+  cost allocations == 0
 {
   ~(self.blocked[boundary.previous] | self.blocked[boundary.next])
 }
@@ -444,28 +501,27 @@ fn Pendings.visit_block(
   mut self,
   problem: registers.Problem,
   arranged: layout.Layout,
-  live: groups.Groups[registers.VirtualRegister],
+  occupants: Occupants,
   bundles: coalescing.Bundles,
   table: placement.PlacementTable,
   operands: List[registers.StepLocations],
-  residents: mut Residents,
   occupancy: Occupancy,
   homes: List[liveness.Home],
   index: UInt64,
+  price: StorePrice,
 )
   uses Panic
 {
   let block = problem.blocks[index]
   let entry = arranged.entries[index]
-  let cost = arranged.cost_of_store(index)
-  mut self.enter_block(problem, arranged, live, bundles, table, mut residents, index)
+  mut self.enter_block(problem, arranged, occupants, bundles, table, index, price)
   mut self.close(index, before_step: 0, idle: ~occupancy.blocked[entry])
   for parameter in block.parameters {
     let bundle = bundles.of[parameter.index]
     let source = location_of(bundles, table, parameter, entry)
     if source is InRegister(_) && !table.stays_in_register(bundle) {
       let home = registers.Location.InSpillSlot(bundle)
-      mut self.store(parameter, source, home, Purpose.StoreAtDefinition, cost)
+      mut self.store(parameter, source, home, Purpose.StoreAtDefinition, price.expected)
     }
   }
   var boundary = Boundary(outputs: [], previous: entry, next: entry)
@@ -477,20 +533,19 @@ fn Pendings.visit_block(
       problem,
       bundles,
       table,
-      mut residents,
       occupancy,
       homes_before(homes, position),
       boundary,
-      cost,
+      price,
     )
-    mut self.prepare_operands(problem, bundles, table, step, locations, boundary, cost)
+    mut self.prepare_operands(problem, bundles, table, step, locations, boundary, price)
     mut self.close(index, before_step: position, idle: occupancy.idle_across(boundary))
     for register, location in step.places.zip(locations.places) {
       if location is InSpillSlot(_) {
         mut self.read(register)
       }
     }
-    mut self.leave_registers(problem, bundles, table, residents, occupancy.ending.at(early), cell: early, cost)
+    mut self.leave_registers(problem, bundles, table, occupancy.ending.at(early), cell: early, price)
     mut self.close(index, before_step: position, idle: ~occupancy.blocked[early])
     boundary = Boundary(outputs: list_outputs(step, locations), previous: late, next: late)
   }
@@ -502,20 +557,20 @@ fn Pendings.visit_block(
       problem,
       bundles,
       table,
-      mut residents,
       occupancy,
       homes_before(homes, step_count),
       boundary,
-      cost,
+      price,
     )
     mut self.close(index, before_step: step_count, idle: occupancy.idle_across(boundary))
-    mut self.leave_block(problem, arranged, live, bundles, table, index, successor: block.successors[0])
+    mut self.leave_block(problem, arranged, occupants, bundles, table, index, successor: block.successors[0], price)
     mut self.close(index, before_step: step_count, idle: ~occupancy.blocked[last])
   }
 }
 
 fn Pendings.is_needed(self, pending: Pending) -> Bool
   uses Panic
+  cost allocations == 0
 {
   let memory = self.memories[pending.register.index]
   match pending.purpose {
@@ -531,12 +586,13 @@ fn Pendings.is_needed(self, pending: Pending) -> Bool
 
 fn color_location(colors: slots.Slots, location: registers.Location) -> registers.Location
   uses Panic
+  cost allocations == 0
 {
   match location {
     InRegister(_) => location
     InSpillSlot(bundle) => {
       let Some(slot) = colors.of[bundle] else {
-        Panic.crash("bundle ${bundle} is in memory without a spill slot")
+        Panic.crash("a bundle is in memory without a spill slot")
       }
       registers.Location.InSpillSlot(slot)
     }
@@ -548,6 +604,7 @@ fn color_operands(
   operands: own List[List[registers.StepLocations]],
 ) -> List[List[registers.StepLocations]]
   uses Panic
+  cost allocations == 0
 {
   var colored = own operands
   for block in mut colored {
@@ -572,7 +629,7 @@ fn append_insertion(
   }
   let length = insertions.length()
   if length > 0 && insertions[length - 1].point == point {
-    mut insertions[length - 1].transfers.append_items(transfers)
+    mut insertions[length - 1].transfers.append(own transfers)
   } else {
     mut insertions.push(registers.InsertedTransfers(point, own transfers))
   }
@@ -625,61 +682,57 @@ fn Pendings.sequence(
   insertions
 }
 
-fn Pendings.append_holdings(
-  self,
-  entry: mut List[checking.Holding],
-  problem: registers.Problem,
-  bundles: coalescing.Bundles,
-  colors: slots.Slots,
-  register: registers.VirtualRegister,
-  residence: Residence,
-  is_parameter: Bool,
-)
-  uses Panic
-{
-  let (location, is_stored) = residence
-  if location is InRegister(_) {
-    mut entry.push(checking.Holding(location, register))
-  }
-  let memory = self.memories[register.index]
-  let is_in_memory = is_stored || (memory.is_stored_at_definition() && !is_parameter)
-  if memory.is_read && is_in_memory && !problem.is_constant(register) {
-    let home = registers.Location.InSpillSlot(bundles.of[register.index])
-    mut entry.push(checking.Holding(location: color_location(colors, home), register))
-  }
-}
-
-fn Pendings.list_holdings(
-  self,
-  problem: registers.Problem,
-  arranged: layout.Layout,
-  live: groups.Groups[registers.VirtualRegister],
-  bundles: coalescing.Bundles,
-  table: placement.PlacementTable,
-  colors: slots.Slots,
+fn list_held_registers(
+  problem: registers.Problem, arranged: layout.Layout, occupants: Occupants, table: placement.PlacementTable,
 ) -> List[List[checking.Holding]]
   uses Panic
 {
+  let bundles = occupants.bundles
   List.generate(problem.blocks.length(), fn(index) {
-    var entry: List[checking.Holding] = []
+    let entry = arranged.entries[index]
     let arrival = find_arrival_cell(problem, arranged, index)
-    for register in live.at(index) {
-      let residence = residence_of(bundles, table, register, arrival)
-      self.append_holdings(mut entry, problem, bundles, colors, register, residence, is_parameter: false)
+    var held: List[checking.Holding] = []
+    for register in occupants.list_in_registers(index, entry, cells: [arrival]) {
+      let location = location_of(bundles, table, register, arrival)
+      if location is InRegister(_) { mut held.push(checking.Holding(location, register)) }
     }
     for parameter in problem.blocks[index].parameters {
-      let residence = residence_of(bundles, table, parameter, arranged.entries[index])
-      self.append_holdings(mut entry, problem, bundles, colors, parameter, residence, is_parameter: true)
+      let location = location_of(bundles, table, parameter, entry)
+      if location is InRegister(_) { mut held.push(checking.Holding(location, register: parameter)) }
     }
-    entry
+    held
   })
+}
+
+fn list_homes(
+  problem: registers.Problem, living: liveness.Liveness, bundles: coalescing.Bundles, colors: slots.Slots, slot_count: UInt64,
+) -> checking.Homes
+  uses Panic
+{
+  var residents: List[checking.Resident] = []
+  let slot_of = fn(register: registers.VirtualRegister) {
+    let slot: Option[UInt64] = if problem.is_constant(register) { None } else { colors.of[bundles.of[register.index]] }
+    slot
+  }
+  for register in living.registers {
+    if slot_of(register) is Some(slot) { mut residents.push(checking.Resident(slot, register)) }
+  }
+  for block in problem.blocks {
+    for parameter in block.parameters {
+      if living.crossing.indexes[parameter.index] is None && slot_of(parameter) is Some(slot) {
+        mut residents.push(checking.Resident(slot, register: parameter))
+      }
+    }
+  }
+  checking.Homes.of(residents, problem.classes.length(), slot_count)
 }
 
 internal type Connection(
   operands: List[List[registers.StepLocations]],
   transfers: List[registers.InsertedTransfers],
   spill_slots: List[registers.RegisterClass],
-  entries: List[List[checking.Holding]],
+  held: List[List[checking.Holding]],
+  homes: checking.Homes,
 )
 
 internal fn connect(
@@ -687,6 +740,7 @@ internal fn connect(
   arranged: layout.Layout,
   living: liveness.Liveness,
   bundles: coalescing.Bundles,
+  assigned: assignment.Assignment,
   table: placement.PlacementTable,
   blocked: own List[UInt64],
   unsaved: UInt64,
@@ -699,35 +753,29 @@ internal fn connect(
     ending: groups.group(cell_count, table.placements.items, key: fn(item) { item.extent.last }),
     own blocked,
   )
-  let (entries: live, homes) = living
+  let occupants = Occupants(living, bundles, assigned)
   let operands = table.place_blocks(problem, arranged, bundles)
-  var residents = Residents(values: List.filled(None, count: bundles.classes.length()))
-  for index, constant in problem.constants.enumerate() {
-    if constant is Some(_) {
-      mut residents.set(bundles, registers.VirtualRegister(index))
-    }
-  }
+  let store_prices = price_stores(problem, arranged)
   var pendings = Pendings(
     transfers: [],
     groups: [],
-    memories: List.filled(
-      Memory(is_read: false, definition_cost: 0.0, transition_cost: 0.0),
-      count: problem.classes.length(),
-    ),
+    memories: list_origins(problem).map(fn(origin) {
+      Memory(origin, is_read: false, definition_cost: 0.0, transition_cost: 0.0)
+    }),
     passed: [],
   )
   for index in 0..problem.blocks.length() {
     mut pendings.visit_block(
       problem,
       arranged,
-      live,
+      occupants,
       bundles,
       table,
       operands[index],
-      mut residents,
       occupancy,
-      homes.at(index),
+      living.homes.at(index),
       index,
+      store_prices[index],
     )
   }
   var is_spilled: List[Bool] = List.filled(false, count: bundles.classes.length())
@@ -739,11 +787,12 @@ internal fn connect(
   let colors = slots.color(bundles.spans, bundles.classes, is_spilled, pendings.passed, cell_count)
   var area = sequencing.SpillArea.new(slots: copy colors.classes, unsaved)
   let sequenced = pendings.sequence(problem, colors, mut area)
-  let entries = pendings.list_holdings(problem, arranged, live, bundles, table, colors)
+  let homes = list_homes(problem, living, bundles, colors, slot_count: area.slots.length())
   Connection(
     operands: color_operands(colors, own operands),
     transfers: own sequenced,
     spill_slots: own area.slots,
-    own entries,
+    held: list_held_registers(problem, arranged, occupants, table),
+    own homes,
   )
 }

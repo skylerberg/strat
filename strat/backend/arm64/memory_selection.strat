@@ -5,7 +5,6 @@ use backend.arm64.machine
 use backend.arm64.value_definitions
 use backend.meaning
 use backend.registers
-use backend.routines
 use backend.scalar
 use backend.selection.calls
 use backend.scalar.pieces
@@ -196,6 +195,7 @@ fn copy_chunk(
   offset: UInt64,
   index: UInt64,
 ) -> machine.Word
+  ensures result.fields == fields
   requires offset < machine.largest_disjoint_inline_copy && index < 4
   requires place.displacement + integers.from_integer[Int64, UInt64](offset) <= 255
 {
@@ -210,7 +210,9 @@ fn copy_chunk(
   )
 }
 
-fn list_base_fields(base: machine.Base, operand: UInt64) -> List[machine.RegisterField] {
+fn list_base_fields(base: machine.Base, operand: UInt64) -> List[machine.RegisterField]
+  ensures forall i in 0..result.length() => base is Value(_) && result[i].operand == operand
+{
   match base {
     StackPointer | FramePointer => []
     Value(_) => [machine.RegisterField(operand, shift: machine.first_field)]
@@ -223,6 +225,7 @@ fn copy_pair_word(
   is_load: Bool,
   offset: UInt64,
 ) -> machine.Word
+  ensures result.fields == fields
   requires offset < machine.largest_disjoint_inline_copy && offset % 32 == 0 && place.displacement % 16 == 0
 {
   let total = place.displacement + integers.from_integer[Int64, UInt64](offset)
@@ -247,11 +250,12 @@ internal fn copy_inline(target: CopyPlace, source: CopyPlace, bytes: UInt64, can
   let target_parts = target.base.parts()
   let source_fields = list_base_fields(source.base, operand: 0)
   let target_fields = list_base_fields(target.base, operand: source_parts.length())
+  let operand_count = source_parts.length() + target_parts.length()
   var words: List[machine.Word] = []
   var offset: UInt64 = 0
   if !can_overlap {
     while bytes - offset >= 32
-      invariant offset <= bytes && offset % 32 == 0
+      invariant offset <= bytes && offset % 32 == 0 && machine.fit(words, operand_count)
       decreases bytes - offset
     {
       mut words.push(copy_pair_word(place: source, fields: source_fields, is_load: true, offset))
@@ -261,7 +265,9 @@ internal fn copy_inline(target: CopyPlace, source: CopyPlace, bytes: UInt64, can
   }
   let cut = pieces.cut(bytes, most_in_tail: if can_overlap { 1 } else { 2 })
   var deferred: List[machine.Word] = []
-  for index, piece in cut[offset / pieces.largest_piece..].enumerate() {
+  for index, piece in cut[offset / pieces.largest_piece..].enumerate()
+    invariant machine.fit(words, operand_count) && machine.fit(deferred, operand_count)
+  {
     let scratch = if can_overlap { index } else { 3 }
     mut words.push(copy_chunk(place: source, fields: source_fields, chunk: piece.bytes, is_load: true, offset: piece.offset, index: scratch))
     let store = copy_chunk(place: target, fields: target_fields, chunk: piece.bytes, is_load: false, offset: piece.offset, index: scratch)
@@ -289,6 +295,52 @@ internal fn copy_inline(target: CopyPlace, source: CopyPlace, bytes: UInt64, can
     words: own words,
     stack: if source.base is Value(_) && target.base is Value(_) { machine.StackUse.Unused } else { machine.StackUse.Accessed },
   )
+}
+
+internal fn exchange_inline(first: CopyPlace, second: CopyPlace, bytes: UInt64) -> machine.Instruction
+  requires 1 <= bytes && bytes <= machine.largest_disjoint_inline_copy
+  requires first.displacement <= 256 - integers.from_integer[Int64, UInt64](bytes)
+  requires second.displacement <= 256 - integers.from_integer[Int64, UInt64](bytes)
+{
+  let first_parts = first.base.parts()
+  let second_parts = second.base.parts()
+  let first_fields = list_base_fields(first.base, operand: 0)
+  let second_fields = list_base_fields(second.base, operand: first_parts.length())
+  let operand_count = first_parts.length() + second_parts.length()
+  var words: List[machine.Word] = []
+  for piece in pieces.divide(bytes)
+    invariant machine.fit(words, operand_count)
+  {
+    let (chunk, offset) = (piece.bytes, piece.offset)
+    mut words.push(copy_chunk(place: first, fields: first_fields, chunk, is_load: true, offset, index: 2))
+    mut words.push(copy_chunk(place: second, fields: second_fields, chunk, is_load: true, offset, index: 3))
+    mut words.push(copy_chunk(place: first, fields: first_fields, chunk, is_load: false, offset, index: 3))
+    mut words.push(copy_chunk(place: second, fields: second_fields, chunk, is_load: false, offset, index: 2))
+  }
+  var operands = first_parts.map(fn(part) { part.operand })
+  mut operands.append(second_parts.map(fn(part) { part.operand }))
+  machine.Instruction(
+    own operands,
+    fixed: [],
+    clobbers: registers.mask_of_registers([copy_scratch_register(2), copy_scratch_register(3)]),
+    words: own words,
+    stack: if first.base is Value(_) && second.base is Value(_) { machine.StackUse.Unused } else { machine.StackUse.Accessed },
+  )
+}
+
+fn select_exchange(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  first: ssa.ValueId,
+  second: ssa.ValueId,
+  bytes: ssa.ExchangedBytes,
+)
+  requires values.knows(first) && values.knows(second)
+{
+  let first_place = select_copy_place(values, mut supply, mut code, address: first, bytes: bytes.count, paired: false)
+  let second_place = select_copy_place(values, mut supply, mut code, address: second, bytes: bytes.count, paired: false)
+  mut code.push(exchange_inline(first: first_place, second: second_place, bytes: bytes.count))
 }
 
 fn select_copy(
@@ -440,8 +492,7 @@ internal fn find_zero_store_run(
   requires 0 < end && end <= steps.length()
   requires forall i in 0..steps.length() => lowered_forms.lowered_step_refers_below(steps[i], count: values.count())
   ensures forall value: ssa.ValueId in result => values.knows(value)
-  ensures match result
-{
+  ensures match result {
     Some((start, _, _, total_bytes)) => start < end && total_bytes >= 16
     None => true
   }
@@ -603,24 +654,7 @@ internal fn select_effect(
       bytes,
       can_overlap: !is_disjoint,
     )
-    Allocate(address, bytes, ..) => {
-      let count = demands.use_value(values, mut supply, mut code, value: bytes)
-      call_selection.call_buffer_routine(
-        mut supply,
-        mut code,
-        routines.allocate_buffer,
-        arguments: [count],
-        results: [demands.value_register(values, address)],
-        callee_clobbers,
-      )
-    }
-    Free(address, bytes, ..) => {
-      let buffer = demands.use_value(values, mut supply, mut code, value: address)
-      let count = demands.use_value(values, mut supply, mut code, value: bytes)
-      call_selection.call_buffer_routine(
-        mut supply, mut code, routines.free_buffer, arguments: [buffer, count], results: [], callee_clobbers,
-      )
-    }
+    Exchange(first, second, bytes) => select_exchange(values, mut supply, mut code, first, second, bytes)
     AtomicLoad(output, address, ..) => {
       let place = demands.use_value(values, mut supply, mut code, value: address)
       mut code.push(machine.unary(load_acquire, destination: demands.value_register(values, output), source: place))

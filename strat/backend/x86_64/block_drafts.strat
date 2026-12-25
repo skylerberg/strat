@@ -1,6 +1,7 @@
 use backend.profile
 use backend.registers
 use backend.scalar
+use backend.selection.constants as constants_module
 use backend.selection.control_flow
 use backend.ssa
 use backend.ssa.lowered_forms
@@ -10,6 +11,7 @@ use backend.x86_64.encoding
 use backend.x86_64.exit_selection
 use backend.x86_64.machine
 use backend.x86_64.memory_selection
+use backend.x86_64.stack_frame
 use backend.x86_64.value_definitions
 use standard.core
 
@@ -26,7 +28,7 @@ internal fn ZeroExtensions.simplify(self, selected: own machine.Instruction) -> 
     && form == encoding.load(width, 1, 0)
     && machine.find_result(selected) is Some(target)
   {
-    demands.copy_register(registers.RegisterClass.General, source, target) with (zero_above: Some(width))
+    demands.copy_register(source, target) with (zero_above: Some(width))
   } else {
     own selected
   }
@@ -42,52 +44,34 @@ internal fn ZeroExtensions.record(mut self, step: registers.Step, zero_extended:
   if zero_extended is Some((register, width)) { mut self.widths.insert(register, width) }
 }
 
-type BlockConstant(register: registers.VirtualRegister, value: machine.Instruction, before_step: UInt64)
-
-internal type Constants(homes: List[Option[registers.Constant]], values: List[Option[machine.Instruction]])
-  invariant homes.length() == values.length()
-
-internal fn Constants.none(count: UInt64) -> Constants {
-  Constants(homes: List.filled(None, count), values: List.filled(None, count))
-}
-
-internal fn Constants.define(mut self, constant: own BlockConstant, block: UInt64)
-  uses Panic
-{
-  let (register, value, before_step) = own constant
-  if register.index >= self.homes.length() || self.homes[register.index] is Some(_) {
-    Panic.crash("compiler bug: block ${block} defines the constant of register ${register.index} again")
-  }
-  var (homes, values) = own self
-  homes[register.index] = Some(
-    registers.Constant(home: registers.MovePoint(block, before_step), exposes_stack: value.stack is Exposed),
-  )
-  values[register.index] = Some(own value)
-  self = Constants(own homes, own values)
-}
-
 type BlockDraft(
   code: machine.CodeBlock,
   operands: registers.Block,
-  constants: List[BlockConstant],
+  constants: List[constants_module.BlockConstant[machine.Rematerializable]],
 )
+  invariant stack_frame.describes(operands, code)
 
 internal fn close_block(
   parameters: own List[registers.VirtualRegister],
   steps: own List[machine.Instruction],
   exit: own machine.Exit,
-  region: profile.RegionId,
-) -> BlockDraft {
+  heat: profile.Heat,
+) -> BlockDraft
+  ensures result.operands.heat == heat
+{
   var code: List[machine.Instruction] = []
   var described: List[registers.Step] = []
-  var constants: List[BlockConstant] = []
+  var constants: List[constants_module.BlockConstant[machine.Rematerializable]] = []
   var extensions = ZeroExtensions(widths: [:])
-  for selected in own steps {
+  for selected in own steps
+    invariant code.length() == described.length()
+    invariant forall i in 0..code.length() => stack_frame.is_described(described[i], code[i].operands)
+  {
     let step = extensions.simplify(own selected)
     let result = machine.find_result(step)
     if step.is_rematerializable && result is Some(register) {
       let _ = mut extensions.widths.remove(register)
-      mut constants.push(BlockConstant(register, value: own step, before_step: described.length()))
+      mut constants.push(constants_module.BlockConstant(register, value: own step, before_step: described.length()))
       continue
     }
     let (registers: located, places) = machine.list_allocated(step.operands)
@@ -104,16 +88,16 @@ internal fn close_block(
     mut code.push(own step)
   }
   let operands, code_exit = match own exit {
-    Stop => (registers.Block.leave(own parameters, own described, region), machine.CodeExit.Stop)
+    Stop => (registers.Block.leave(own parameters, own described, heat), machine.CodeExit.Stop)
     Jump(target, arguments) => {
       let successor = registers.Successor(block: target, own arguments)
-      (registers.Block.jump(own parameters, own described, own successor, region), machine.CodeExit.Jump(target))
+      (registers.Block.jump(own parameters, own described, own successor, heat), machine.CodeExit.Jump(target))
     }
     Branch(check, test, yes, no) => {
       let successors = [successor_of(yes), successor_of(no)]
       (
         registers.Block.branch(
-          own parameters, own described, machine.list_reads(check), own successors, region,
+          own parameters, own described, machine.list_reads(check), own successors, heat,
         ),
         machine.CodeExit.Branch(own check, test, yes, no),
       )
@@ -122,29 +106,122 @@ internal fn close_block(
       let successors = [successor_of(equal), successor_of(below), successor_of(above)]
       (
         registers.Block.branch(
-          own parameters, own described, machine.list_reads(check), own successors, region,
+          own parameters, own described, machine.list_reads(check), own successors, heat,
         ),
         machine.CodeExit.BranchOrder(own check, equal, below, above),
       )
     }
-    JumpThroughTable(address, targets) => {
+    JumpThroughTable(address, entries, landings) => {
       let reads = registers.Reads(registers: [address], places: [])
       (
-        registers.Block.branch(own parameters, own described, reads, targets.map(successor_of), region),
-        machine.CodeExit.JumpThroughTable,
+        registers.Block.branch(own parameters, own described, reads, landings.map(successor_of), heat),
+        machine.CodeExit.JumpThroughTable(own entries),
       )
     }
   }
   BlockDraft(code: machine.CodeBlock(steps: own code, exit: own code_exit), own operands, own constants)
 }
 
-fn successor_of(block: UInt64) -> registers.Successor {
+fn define_constants(
+  constants: mut constants_module.Constants[machine.Rematerializable],
+  defined: own List[constants_module.BlockConstant[machine.Rematerializable]],
+  block: UInt64,
+) -> Result[Unit, constants_module.Redefinition]
+  ensures constants.homes.length() == old(constants.homes.length())
+{
+  for constant in own defined
+    invariant constants.homes.length() == old(constants.homes.length())
+  {
+    let exposes_stack = constant.value.stack is Exposed
+    let instruction_count = constant.value.templates.length()
+    mut constants.define(own constant, block, instruction_count, exposes_stack)?
+  }
+  Ok(Unit)
+}
+
+theorem pushing_keeps_descriptions(
+  operands_before: List[registers.Block],
+  blocks_before: List[machine.CodeBlock],
+  operands: List[registers.Block],
+  blocks: List[machine.CodeBlock],
+  region_count: UInt64,
+)
+  requires operands_before.length() == blocks_before.length()
+  requires operands.length() == operands_before.length() + 1 && blocks.length() == operands.length()
+  requires forall i in 0..operands_before.length() => identical(operands[i], operands_before[i]) && identical(blocks[i], blocks_before[i])
+  requires forall i in 0..operands_before.length() => stack_frame.describes(operands_before[i], blocks_before[i])
+  requires stack_frame.describes(operands[operands_before.length()], blocks[operands_before.length()])
+  requires forall i in 0..operands_before.length() => operands_before[i].heat.region.index < region_count
+  requires operands[operands_before.length()].heat.region.index < region_count
+  ensures forall i in 0..operands.length() => stack_frame.describes(operands[i], blocks[i])
+  ensures forall i in 0..operands.length() => operands[i].heat.region.index < region_count
+{
+  assert forall i in 0..operands.length() =>
+    {
+      if i < operands_before.length() { assert identical(operands[i], operands_before[i]) }
+      operands[i].heat.region.index < region_count
+    }
+  assert forall i in 0..operands.length() =>
+    {
+      if i < operands_before.length() {
+        assert identical(operands[i], operands_before[i]) && identical(blocks[i], blocks_before[i])
+        assert stack_frame.describes(operands_before[i], blocks_before[i])
+      }
+      stack_frame.describes(operands[i], blocks[i])
+    }
+}
+
+internal type Separation(
+  blocks: List[machine.CodeBlock],
+  operands: List[registers.Block],
+  constants: constants_module.Constants[machine.Rematerializable],
+)
+  invariant operands.length() == blocks.length()
+  invariant forall i in 0..operands.length() => stack_frame.describes(operands[i], blocks[i])
+
+internal fn separate(
+  drafts: own List[BlockDraft], register_count: UInt64, proof region_count: UInt64,
+) -> Result[Separation, constants_module.Redefinition]
+  requires forall i in 0..drafts.length() => drafts[i].operands.heat.region.index < region_count
+  ensures result is Ok(separation) ==>
+    separation.constants.homes.length() == register_count
+      && (forall i in 0..separation.operands.length() => separation.operands[i].heat.region.index < region_count)
+{
+  var blocks: List[machine.CodeBlock] = List.with_capacity(drafts.length())
+  var operands: List[registers.Block] = List.with_capacity(drafts.length())
+  var constants: constants_module.Constants[machine.Rematerializable] = constants_module.Constants.none(register_count)
+  for draft in own drafts
+    invariant operands.length() == blocks.length() && constants.homes.length() == register_count
+    invariant forall i in 0..operands.length() => stack_frame.describes(operands[i], blocks[i])
+    invariant forall i in 0..operands.length() => operands[i].heat.region.index < region_count
+  {
+    proof { assert draft.operands.heat.region.index < region_count }
+    let (code, operands: described, constants: defined) = own draft
+    define_constants(mut constants, own defined, block: blocks.length())?
+    proof let blocks_before = blocks
+    proof let operands_before = operands
+    mut blocks.push(own code)
+    mut operands.push(own described)
+    proof { pushing_keeps_descriptions(operands_before, blocks_before, operands, blocks, region_count) }
+  }
+  Ok(Separation(own blocks, own operands, own constants))
+}
+
+fn successor_of(block: UInt64) -> registers.Successor
+  ensures result.block == block
+  cost allocations == 0
+{
   registers.Successor(block, arguments: [])
 }
 
 internal type BranchCheck(steps: List[machine.Instruction], selected: comparison_selection.SelectedCheck)
 
-type PieceKey(block: UInt64, position: demands.Position, order: UInt64)
+type PieceOrder =
+  | Value(rank: UInt64)
+  | ExitFlags
+  | Steps
+
+type PieceKey(block: UInt64, position: demands.Position, order: PieceOrder)
 
 type SelectedPiece(key: PieceKey, steps: List[machine.Instruction])
 
@@ -154,18 +231,22 @@ internal fn SelectedCode.empty() -> SelectedCode {
   SelectedCode(pieces: [], checks: [:])
 }
 
-fn SelectedCode.add(mut self, point: demands.Point, order: UInt64, steps: own List[machine.Instruction]) {
+fn SelectedCode.add(mut self, point: demands.Point, order: PieceOrder, steps: own List[machine.Instruction]) {
   mut self.pieces.push(
     SelectedPiece(key: PieceKey(block: point.block.index, position: point.position, order), own steps),
   )
 }
 
 internal fn SelectedCode.add_steps(mut self, point: demands.Point, steps: own List[machine.Instruction]) {
-  mut self.add(point, order: UInt64.maximum, own steps)
+  mut self.add(point, PieceOrder.Steps, own steps)
+}
+
+internal fn SelectedCode.add_exit_flags(mut self, point: demands.Point, steps: own List[machine.Instruction]) {
+  mut self.add(point, PieceOrder.ExitFlags, own steps)
 }
 
 internal fn SelectedCode.add_value(mut self, point: demands.Point, steps: own List[machine.Instruction]) {
-  mut self.add(point, order: core.maximum_length - self.pieces.length(), own steps)
+  mut self.add(point, PieceOrder.Value(rank: core.maximum_length - self.pieces.length()), own steps)
 }
 
 type ArrangedCode(remaining: List[SelectedPiece])
@@ -220,11 +301,14 @@ internal fn arrange_blocks(
   flow: control_flow.ControlFlow,
   received: own List[machine.Instruction],
   endings: own List[exit_selection.Ending],
+  proof region_count: UInt64,
 ) -> List[BlockDraft]
   requires uses.fits(definitions) && endings.length() == flow.blocks.length()
   requires forall i in 0..flow.blocks.length() => flow.blocks[i].source.index < blocks.length()
   requires lowered_forms.are_known(definitions.header, definitions.values, blocks, block_count: blocks.length())
   ensures uses.fits(definitions)
+  requires forall i in 0..flow.blocks.length() => flow.blocks[i].heat.region.index < region_count
+  ensures forall i in 0..result.length() => result[i].operands.heat.region.index < region_count
 {
   var (pieces, checks) = own code
   mut pieces.sort_by_key(fn(piece) { copy piece.key })
@@ -234,8 +318,9 @@ internal fn arrange_blocks(
   var drafts: List[BlockDraft] = List.with_capacity(endings.length())
   for (steps: closing_steps, exit) in own endings
     invariant drafts.length() == visited.length() && uses.fits(definitions)
+    invariant forall i in 0..drafts.length() => drafts[i].operands.heat.region.index < region_count
   {
-    let (source, is_added, region, ..) = flow.blocks[drafts.length()]
+    let (source, is_added, heat, ..) = flow.blocks[drafts.length()]
     var steps: List[machine.Instruction] = []
     var closing_exit = own exit
     var parameters: List[registers.VirtualRegister] = []
@@ -257,7 +342,7 @@ internal fn arrange_blocks(
       }
     }
     mut steps.append(own closing_steps)
-    mut drafts.push(close_block(own parameters, own steps, own closing_exit, region))
+    mut drafts.push(close_block(own parameters, own steps, own closing_exit, heat))
   }
   flow.arrange(own drafts)
 }

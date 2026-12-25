@@ -3,10 +3,12 @@ use backend.optimization.buffer_uses
 use backend.optimization.promotion
 use backend.optimization.statics
 use backend.optimization.substitution
+use backend.optimization.vacancies as vacancies_module
 use backend.routines
 use backend.ssa
 use backend.ssa.checker
 use backend.ssa.graph_walks
+use backend.ssa.slot_placements
 use backend.ssa.value_table
 use backend.symbol
 use standard.numbers.integers
@@ -24,11 +26,11 @@ fn calls_itself(draft: ssa.Draft) -> Bool {
   })
 }
 
-fn choose_for_frame(draft: ssa.Draft) -> List[buffer_uses.Buffer] {
-  let limit = if calls_itself(draft) { largest_recursive_total } else { largest_total }
+fn choose_for_frame(function: checker.Function) -> List[buffer_uses.Buffer] {
+  let limit = if calls_itself(function.draft()) { largest_recursive_total } else { largest_total }
   var chosen: List[buffer_uses.Buffer] = []
   var total: UInt64 = 0
-  for buffer in buffer_uses.find_private_buffers(draft, includes_slots: false)
+  for buffer in buffer_uses.find_private_buffers(function, purpose: buffer_uses.Purpose.PlaceInFrame)
     invariant total <= limit
   {
     let Some(size) = buffer.bytes else { continue }
@@ -57,15 +59,7 @@ fn Rewriting.finish(own self, shell: own checker.Shell) -> Result[checker.Functi
   (own shell).close(substitution.substitute(ssa.Code(values: (own values).into_values(), own blocks), replacements))
 }
 
-fn list_absent_contents(draft: ssa.Draft) -> Set[ssa.ValueId] {
-  var absent: Set[ssa.ValueId] = []
-  for block in draft.blocks {
-    for step in block.steps { if step is Absent(contents) { mut absent.insert(contents) } }
-  }
-  own absent
-}
-
-type FreshBuffer(address: ssa.ValueId, bytes: UInt64, contents: ssa.ValueId)
+type FreshBuffer(address: ssa.ValueId, bytes: UInt64, contents: ssa.ValueId, vacated: List[ssa.ValueId], beside: List[ssa.Write])
 
 fn measure_resized(draft: ssa.Draft, arguments: List[ssa.ValueId]) -> Option[UInt64] {
   if ssa.constant_of(draft.values, copy arguments.get(1)?)? != 0 { return None }
@@ -73,7 +67,9 @@ fn measure_resized(draft: ssa.Draft, arguments: List[ssa.ValueId]) -> Option[UIn
   integers.checked_multiply(capacity, ssa.constant_of(draft.values, copy arguments.get(3)?)?)
 }
 
-fn find_fresh_buffer(draft: ssa.Draft, absent: Set[ssa.ValueId], step: ssa.Step) -> Option[FreshBuffer] {
+fn is_external(draft: ssa.Draft, write: ssa.Write) -> Bool { buffer_uses.writes_only_external(draft, [write]) }
+
+fn find_fresh_buffer(draft: ssa.Draft, vacancies: vacancies_module.Vacancies, step: ssa.Step) -> Option[FreshBuffer] {
   let Call(callee, arguments, results, effects, ..) = step else { return None }
   let called = draft.header.find_defined(callee)?
   let bytes = if called == routines.allocate_buffer {
@@ -83,24 +79,30 @@ fn find_fresh_buffer(draft: ssa.Draft, absent: Set[ssa.ValueId], step: ssa.Step)
   } else {
     return None
   }
-  if effects.creates.length() != 1 || !effects.consumes.all(fn(contents) { absent.contains(contents) }) { return None }
-  if bytes == 0 || !buffer_uses.writes_only_external(draft, effects.writes) { return None }
-  Some(FreshBuffer(address: copy results.first()?, bytes, contents: copy effects.creates.first()?))
+  if bytes == 0 { return None }
+  let inside = effects.writes.filter(fn(write) { !is_external(draft, write) })
+  let beside = effects.writes.filter(fn(write) { is_external(draft, write) })
+  var filled = copy effects.creates
+  mut filled.append(inside.map(fn(write) { write.output }))
+  var vacated = copy effects.consumes
+  mut vacated.append(inside.map(fn(write) { write.input }))
+  if filled.length() != 1 || !vacated.all(fn(contents) { vacancies.contains(contents) }) { return None }
+  Some(FreshBuffer(address: copy results.first()?, bytes, contents: copy filled.first()?, own vacated, own beside))
 }
 
 fn allocate_fresh_buffers(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
-  let absent = list_absent_contents(function.draft())
+  let vacancies = vacancies_module.find_vacancies(function.draft())
   let allocates = function.draft().blocks.any(fn(block) {
-    block.steps.any(fn(step) { find_fresh_buffer(function.draft(), absent, step) is Some(_) })
+    block.steps.any(fn(step) { find_fresh_buffer(function.draft(), vacancies, step) is Some(_) })
   })
   if !allocates { return Ok(own function) }
   var rewriting = Rewriting.over(function.draft())
   for block in function.draft().blocks {
     var steps: List[ssa.Step] = List.with_capacity(block.steps.length())
     for step in block.steps {
-      if find_fresh_buffer(function.draft(), absent, step) is Some(fresh) && step is Call(effects, site, ..) {
-        mut rewriting.forget_writes(effects.writes)
-        for contents in effects.consumes { mut steps.push(ssa.Step.Discard(contents)) }
+      if own find_fresh_buffer(function.draft(), vacancies, step) is Some(fresh) && step is Call(site, ..) {
+        mut rewriting.forget_writes(fresh.beside)
+        for contents in fresh.vacated { mut steps.push(ssa.Step.Discard(contents)) }
         let bytes = mut rewriting.values.constant(meaning.word, bits: fresh.bytes)
         mut steps.push(ssa.Step.Allocate(address: fresh.address, bytes, contents: fresh.contents, site))
       } else {
@@ -145,18 +147,24 @@ fn place_in_slots(
   let first_slot = function.draft().header.slots.length()
   let regions = list_regions(buffers)
   var rewriting = Rewriting.over(function.draft())
-  var placements: List[ssa.SlotPlacement] = []
+  var placements: List[slot_placements.SlotPlacement] = []
   for index, buffer in buffers.enumerate() {
     let slot = ssa.Slot(bytes: buffer.bytes.unwrap_or(0), alignment: 16)
-    mut placements.push(ssa.SlotPlacement(region: buffer.region, slot))
+    mut placements.push(slot_placements.SlotPlacement(region: buffer.region, slot))
     mut rewriting.replace_address(buffer.address, ssa.Operation.SlotAddress(ssa.SlotId(first_slot + index)))
   }
+  let relocation = slot_placements.relocate(function.draft(), placements)?
   for block in function.draft().blocks {
     var steps: List[ssa.Step] = List.with_capacity(block.steps.length())
     for step in block.steps { mut steps.append(mut rewriting.place_step(regions, step)) }
-    mut rewriting.blocks.push(ssa.Block(parameters: copy block.parameters, own steps, terminator: copy block.terminator))
+    for step in mut steps {
+      if mut step is Call(pointees, ..) { pointees = relocation.move_pointees(pointees) }
+    }
+    var terminator = copy block.terminator
+    if mut terminator is TailCall(pointees, ..) { pointees = relocation.move_pointees(pointees) }
+    mut rewriting.blocks.push(ssa.Block(parameters: copy block.parameters, own steps, own terminator))
   }
-  let placed = (own rewriting).finish((own function).open().shell.place_in_slots(placements)?)?
+  let placed = (own rewriting).finish((own function).open().shell.place_in_slots(relocation)?)?
   match own promotion.promote(placed, least_work) {
     Some((code, replacements)) => (own placed).rewrite(substitution.substitute(own code, replacements))
     None => Ok(own placed)
@@ -283,7 +291,7 @@ fn copies_static_data(draft: ssa.Draft) -> Bool {
 
 fn forward_static_data(function: own checker.Function, known: statics.Statics) -> Result[checker.Function, ssa.Violation] {
   if !copies_static_data(function.draft()) { return Ok(own function) }
-  let buffers = buffer_uses.find_private_buffers(function.draft(), includes_slots: true)
+  let buffers = buffer_uses.find_private_buffers(function, purpose: buffer_uses.Purpose.ReadStaticData)
   let sources = find_static_sources(function.draft(), known, buffers)
   if sources.is_empty() { Ok(own function) } else { read_static_data(own function, sources, buffers) }
 }
@@ -293,6 +301,6 @@ internal fn place_buffers(
 ) -> Result[checker.Function, ssa.Violation] {
   let allocating = allocate_fresh_buffers(own original)?
   let reading = forward_static_data(own allocating, known)?
-  let buffers = choose_for_frame(reading.draft())
+  let buffers = choose_for_frame(reading)
   if buffers.is_empty() { Ok(own reading) } else { place_in_slots(own reading, buffers, least_work) }
 }

@@ -1,3 +1,4 @@
+use foreign.c_compiler
 use foreign.units
 use compilation
 use compilation.foreign_pass
@@ -27,6 +28,7 @@ use standard.ordering
 use standard.time
 use support.format
 use support.path
+use support.platform
 use support.profile
 use support.x86_64_level
 use workspace
@@ -42,13 +44,12 @@ internal type Share(index: UInt64, count: UInt64)
   invariant index < count
 
 type CheckedCommand =
-  | CheckCommand(is_standard: Bool, share: Option[Share], export_package: Option[String])
-  | BuildCommand(output: Option[String], build_profile: profile.Profile)
+  | CheckCommand(share: Option[Share], export_package: Option[String])
+  | BuildCommand(output: Option[String], build_profile: profile.Profile, requested_system: Option[platform.System])
   | RunCommand(build_profile: profile.Profile, program_arguments: List[String])
   | TestCommand(
       name_filter: Option[String],
       written_paths: List[String],
-      is_standard: Bool,
       share: Option[Share],
       build_profile: profile.Profile,
       output: Option[String],
@@ -98,10 +99,6 @@ fn build_cli_parser() -> arguments.Parser {
       help: "Check this .strat file as a program by itself instead of the project.",
       required: false,
     )
-    .flag(
-      name: "standard",
-      help: "Check and prove the standard library instead of a project.",
-    )
     .with_option(arguments.OptionSpec.new(name: "share", help: "Prove only definitions in share INDEX/COUNT."))
     .with_option(
       arguments.OptionSpec.new(
@@ -125,6 +122,12 @@ fn build_cli_parser() -> arguments.Parser {
       help: "Build with the development profile instead of the release profile.",
     )
     .with_option(arguments.OptionSpec.new(name: "output", help: "Write the executable to this path.").short(Character"o"))
+    .with_option(
+      arguments.OptionSpec.new(
+        name: "target",
+        help: "Build for linux-x86_64, linux-arm64, or macos-arm64 instead of this system.",
+      ),
+    )
   let run_cmd = add_shared_options(
     arguments.Parser.new(
       name: "run",
@@ -148,10 +151,6 @@ fn build_cli_parser() -> arguments.Parser {
     .flag(
       name: "release",
       help: "Build tests with the release profile before running.",
-    )
-    .flag(
-      name: "standard",
-      help: "Check and test the standard library instead of a project.",
     )
     .short_flag(name: "verbose", help: "List every test instead of only the tests that fail or echo.", short: Character"v")
     .with_option(arguments.OptionSpec.new(name: "share", help: "Run only tests in share INDEX/COUNT."))
@@ -248,6 +247,17 @@ fn parse_optional_share(parsed: arguments.Parsed) -> Result[Option[Share], ExitC
   Ok(Some(share))
 }
 
+fn parse_requested_system(parsed: arguments.Parsed) -> Result[Option[platform.System], ExitCode]
+  uses Console
+{
+  let Some(written) = parsed.value("target") else { return Ok(None) }
+  let Some(system) = platform.parse_system(written) else {
+    Console.print_error("error: unknown target `${written}`; expected linux-x86_64, linux-arm64, or macos-arm64\n")
+    return Err(exit_cannot_run)
+  }
+  Ok(Some(system))
+}
+
 fn hash_share_key(text: String) -> UInt64
   cost time O(text.length())
 {
@@ -259,7 +269,8 @@ fn hash_share_key(text: String) -> UInt64
   hash
 }
 
-fn Share.contains(self, key: String) -> Bool {
+fn Share.contains(self, key: String) -> Bool
+{
   hash_share_key(key) % self.count == self.index
 }
 
@@ -334,25 +345,19 @@ fn parse_cli(cli_arguments: List[String]) -> Result[CliOptions, ExitCode]
     )
   } else {
     let checked_command, program_file = if command_name == "check" {
-      let is_standard = sub_parsed.flag("standard")
-      let program_file = copy sub_parsed.value("file")
-      if is_standard && program_file is Some(_) {
-        Console.print_error("error: `--standard` checks the standard library, not a file\n")
-        return Err(exit_cannot_run)
-      }
       (
         CheckedCommand.CheckCommand(
-          is_standard: is_standard,
           share: parse_optional_share(sub_parsed)?,
           export_package: copy sub_parsed.value("export-package"),
         ),
-        own program_file,
+        copy sub_parsed.value("file"),
       )
     } else if command_name == "build" {
       (
         CheckedCommand.BuildCommand(
           output: copy sub_parsed.value("output"),
           build_profile: if sub_parsed.flag("dev") { profile.Profile.Development } else { profile.Profile.Release },
+          requested_system: parse_requested_system(sub_parsed)?,
         ),
         copy sub_parsed.value("file"),
       )
@@ -373,7 +378,6 @@ fn parse_cli(cli_arguments: List[String]) -> Result[CliOptions, ExitCode]
         CheckedCommand.TestCommand(
           name_filter: copy sub_parsed.value("match"),
           written_paths: copy sub_parsed.values("paths"),
-          is_standard: sub_parsed.flag("standard"),
           share: parse_optional_share(sub_parsed)?,
           build_profile: select_release_profile(sub_parsed),
           output: copy sub_parsed.value("output"),
@@ -741,17 +745,6 @@ fn CheckedTarget.name_program(self, entry: EntryPoint) -> String {
   }
 }
 
-fn resolve_standard_project_root(standard_root: files.Path) -> files.Path {
-  if standard_root.file_name() == Some("standard") {
-    if standard_root.parent() is Some(parent) {
-      return own parent
-    }
-  }
-  copy standard_root
-}
-
-let standard_test_time_limit_ms: UInt32 = 10000
-
 let maximum_repeats: UInt64 = 5
 
 fn run_command(options: CliOptions, is_colored: Bool) -> CommandOutcome
@@ -790,35 +783,6 @@ fn run_once(options: CliOptions, is_colored: Bool) -> CommandOutcome
     ProjectCommand(command, program_file) => (copy command, copy program_file)
   }
   status_line_module.StatusLine.show_activity("loading packages")
-  if command is CheckCommand(is_standard: true, ..) | TestCommand(is_standard: true, ..) {
-    let loaded_standard = if command is TestCommand(..) {
-      standard_sources.load_standard_package_with_tests()
-    } else {
-      standard_sources.load_standard_package()
-    }
-    let standard_package = match own loaded_standard {
-      Ok(loaded) => own loaded
-      Err(message) => return report_cannot_run(message)
-    }
-    let standard_root = shown_path.resolve_real_path(files.Path.new(standard_package.directory))
-    let project_root = resolve_standard_project_root(standard_root)
-    return run_checked_target(
-      options,
-      command,
-      CheckedTarget(
-        own working_directory,
-        workspace_root: copy project_root,
-        own project_root,
-        x86_64: x86_64_level.default,
-        time_limit_ms: standard_test_time_limit_ms,
-        all_packages: [own standard_package],
-        target_packages: [copy path.standard_package()],
-        standard_archive: None,
-        program_name: None,
-      ),
-      is_colored,
-    )
-  }
   let package_directory = match locate_package_directory(command, working_directory) {
     Ok(directory) => own directory
     Err(message) => return report_cannot_run(message)
@@ -847,23 +811,14 @@ fn run_once(options: CliOptions, is_colored: Bool) -> CommandOutcome
     }
   }
   let project_root = copy loaded_project.root
-  let (standard_package, standard_archive) = match standard_sources.locate_standard_archive() {
-    Ok(Some(archive_path)) => match standard_sources.load_prebuilt_standard_package() {
-      Ok(package) => (own package, Some(own archive_path))
-      Err(message) => return report_cannot_run(message)
-    }
-    Ok(None) => match standard_sources.load_standard_package() {
-      Ok(loaded) => (own loaded, None)
-      Err(message) => return report_cannot_run(message)
-    }
+  let complete = match standard_sources.add_prebuilt_standard_package(copy loaded_project.packages) {
+    Ok(added) => own added
     Err(message) => return report_cannot_run(message)
   }
   diagnostics_module.print_problems(loaded_project.problems)
   if project.has_errors(loaded_project) {
     return CommandOutcome.Exit(ExitCode.failure)
   }
-  var all_packages: List[project.Package] = [own standard_package]
-  mut all_packages.append_items(loaded_project.packages)
   let target_packages = list_target_package_names(loaded_project, project_root, package_directory: target_directory)
   run_checked_target(
     options,
@@ -874,9 +829,9 @@ fn run_once(options: CliOptions, is_colored: Bool) -> CommandOutcome
       workspace_root: copy loaded_project.workspace_root,
       x86_64: loaded_project.x86_64_level,
       time_limit_ms: loaded_project.time_limit_ms,
-      own all_packages,
+      all_packages: own complete.packages,
       own target_packages,
-      own standard_archive,
+      standard_archive: own complete.standard_archive,
       own program_name,
     ),
     is_colored,
@@ -898,11 +853,11 @@ fn run_checked_target(
   let opened = code_database.open_workspace(
     target.working_directory,
     code_database.Target(
+      project_root: copy target.project_root,
       workspace_root: copy target.workspace_root,
       packages: copy target.all_packages,
       standard_archive: copy target.standard_archive,
     ),
-    now: Clock.now(),
   )
   var store = match own opened {
     Ok(opened_store) => own opened_store
@@ -917,27 +872,21 @@ fn run_checked_target(
   )
 }
 
-type ForeignCodeFailure = Exited(code: ExitCode) | Check(failure: CheckFailure)
-
 fn compile_foreign_code(
   store: mut database.Store,
   file_table: mut locations.SourceMap,
-  target: CheckedTarget,
+  c_compiler: c_compiler.Compiler,
   build_profile: profile.Profile,
   declarations: foreign_pass.Declarations,
-) -> Result[List[units.ForeignUnit], ForeignCodeFailure]
-  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, status_line_module.StatusLine, Tasks
+) -> Result[List[units.ForeignUnit], CheckFailure]
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, status_line_module.StatusLine, Tasks
 {
-  let report_store = fn(error: own kv.Error) {
-    ForeignCodeFailure.Check(CheckFailure.Store(own error))
-  }
   if declarations.is_empty() { return Ok([]) }
-  let compiler = codegen_pass.find_c_compiler(target.project_root, target.x86_64).map_error(fn(code) { ForeignCodeFailure.Exited(code) })?
   status_line_module.StatusLine.show_activity("compiling foreign code")
-  match foreign_pass.compile(mut store, mut file_table, compiler, build_profile, declarations, earlier: []) {
+  match foreign_pass.compile(mut store, mut file_table, c_compiler, build_profile, declarations, earlier: []) {
     Ok(units) => Ok(own units)
-    Err(Store(error)) => Err(report_store(own error))
-    Err(Rejected(reported)) => Err(ForeignCodeFailure.Check(CheckFailure.Rejected(workspace.render_errors(file_table, own reported))))
+    Err(Store(error)) => Err(CheckFailure.Store(own error))
+    Err(Rejected(reported)) => Err(CheckFailure.Rejected(workspace.render_errors(file_table, own reported)))
   }
 }
 
@@ -1018,10 +967,14 @@ fn execute_checked_command(
   match command {
     CheckCommand(export_package, ..) => {
       let checked_foreign = mut foreign_declarations.take_packages(fn(package) { target_packages.contains(package) })
-      match compile_foreign_code(mut store, mut program.file_table, target, profile.Profile.Development, checked_foreign) {
-        Ok(_) => {}
-        Err(Exited(code)) => return CommandOutcome.Exit(code)
-        Err(Check(failure)) => return report_check_failure(own failure, is_colored, options.is_json)
+      if !checked_foreign.is_empty() {
+        let c_compiler = match codegen_pass.find_c_compiler(project_root, requested_system: None, x86_64) {
+          Ok(resolved) => own resolved
+          Err(code) => return CommandOutcome.Exit(code)
+        }
+        if compile_foreign_code(mut store, mut program.file_table, c_compiler, profile.Profile.Development, checked_foreign) is Err(failure) {
+          return report_check_failure(own failure, is_colored, options.is_json)
+        }
       }
       report_empty_json()
       let Some(written_path) = copy export_package else {
@@ -1041,7 +994,7 @@ fn execute_checked_command(
         Err(error) => report_cannot_run("could not export package archive `${format.path(output_path)}`: ${error.message}")
       }
     }
-    BuildCommand(output, build_profile) => {
+    BuildCommand(output, build_profile, requested_system) => {
       let entry = match find_single_entry_point(program.core_definitions, program.entries) {
         Ok(entry_point) => own entry_point
         Err(message) => return report_cannot_run(message)
@@ -1055,6 +1008,7 @@ fn execute_checked_command(
         foreign_declarations,
         is_colored,
         is_json: options.is_json,
+        requested_system,
         x86_64,
         retain_build_inputs(own program),
         mut store,
@@ -1080,6 +1034,7 @@ fn execute_checked_command(
         foreign_declarations,
         is_colored,
         is_json: options.is_json,
+        requested_system: None,
         x86_64,
         retain_build_inputs(own program),
         mut store,
@@ -1131,16 +1086,19 @@ fn execute_checked_command(
           let eager_foreign = mut foreign_declarations.take_packages(fn(package) {
             package != path.standard_package() || target_packages.contains(package)
           })
-          let foreign_units = match compile_foreign_code(mut store, mut program.file_table, target, build_profile, eager_foreign) {
+          let c_compiler = match codegen_pass.find_c_compiler(project_root, requested_system: None, x86_64) {
+            Ok(resolved) => own resolved
+            Err(code) => return CommandOutcome.Exit(code)
+          }
+          let foreign_units = match compile_foreign_code(mut store, mut program.file_table, c_compiler, build_profile, eager_foreign) {
             Ok(units) => own units
-            Err(Exited(code)) => return CommandOutcome.Exit(code)
-            Err(Check(failure)) => return report_check_failure(own failure, is_colored, options.is_json)
+            Err(failure) => return report_check_failure(own failure, is_colored, options.is_json)
           }
           codegen_pass.run_tests_command(
             project_root,
+            c_compiler,
             foreign_units,
             foreign_declarations,
-            x86_64,
             target.time_limit_ms,
             retain_build_inputs(own program),
             mut store,

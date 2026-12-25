@@ -1,6 +1,5 @@
 use backend.meaning
 use backend.registers
-use backend.routines
 use backend.scalar
 use backend.scalar.pieces
 use backend.selection.calls
@@ -22,8 +21,7 @@ fn writes_memory(step: lowered_forms.LoweredStep) -> Bool {
     Trap(..) | Load(..) => false
     Store(..)
     | Copy(..)
-    | Allocate(..)
-    | Free(..)
+    | Exchange(..)
     | AtomicLoad(..)
     | AtomicUpdate(..)
     | AtomicCompareExchange(..)
@@ -78,6 +76,7 @@ type ZeroStore(plan: address_plans.AddressPlan, bytes: UInt64)
 fn zero_store_of(definitions: value_definitions.Definitions, step: lowered_forms.LoweredStep) -> Option[ZeroStore]
   requires lowered_forms.lowered_step_refers_below(step, count: definitions.values.length())
   ensures forall value: ssa.ValueId in result => definitions.knows(value)
+  ensures forall slot: ssa.SlotId in result => slot.index < definitions.slot_offsets.length()
 {
   let Store(address, value) = step else { return None }
   if !(definitions.operation(value) is Some(Constant(bits: 0, ..))) {
@@ -93,6 +92,7 @@ fn zero_store_of(definitions: value_definitions.Definitions, step: lowered_forms
 
 fn follows_run(first: address_plans.AddressPlan, run_bytes: UInt64, next: address_plans.AddressPlan) -> Bool
   ensures result ==> first.displacement.bytes + run_bytes == next.displacement.bytes
+  cost allocations == 0
 {
   let distance = next.displacement.bytes - first.displacement.bytes
   next.base == first.base && distance > 0 && integers.from_integer[UInt64, Int32](distance) == run_bytes
@@ -110,12 +110,14 @@ fn find_zero_run(
     lowered_forms.lowered_step_refers_below(steps[i], count: definitions.values.length())
   ensures result is Some(run) ==> start + run.step_count <= steps.length()
   ensures forall value: ssa.ValueId in result => definitions.knows(value)
+  ensures forall slot: ssa.SlotId in result => slot.index < definitions.slot_offsets.length()
 {
   let (plan, bytes) = zero_store_of(definitions, steps[start])?
   var run = ZeroRun(plan, step_count: 1, bytes, last_bytes: bytes)
   while start + run.step_count < steps.length()
     invariant start + run.step_count <= steps.length()
     invariant forall value: ssa.ValueId in run => definitions.knows(value)
+    invariant forall slot: ssa.SlotId in run => slot.index < definitions.slot_offsets.length()
     decreases steps.length() - start - run.step_count
   {
     let Some(next) = zero_store_of(definitions, steps[start + run.step_count]) else { break }
@@ -342,7 +344,9 @@ fn select_inline_copy(
   var copied: List[instructions.CopiedPiece] = []
   if is_disjoint {
     carriers = [machine.write_early(demands.vector_register(mut uses)), machine.write_early(demands.general_register(mut uses))]
-    for piece in pieces.cut(count, most_in_tail: 2) {
+    for piece in pieces.cut(count, most_in_tail: 2)
+      invariant instructions.are_carried(copied, carriers)
+    {
       mut copied.push(if piece.bytes == pieces.largest_piece {
         instructions.CopiedPiece(piece, class: vector, carrier: 0)
       } else {
@@ -358,13 +362,14 @@ fn select_inline_copy(
   } else {
     let cut = pieces.cut(count, most_in_tail: 1)
     let fits_in_word = count < pieces.largest_piece && cut.length() == 1
-    for index, piece in cut.enumerate()
+    for piece in cut
+      invariant carriers.length() == visited.length() && instructions.are_carried(copied, carriers)
       invariant demands.keeps_shape(old(uses), uses)
     {
       let class = if fits_in_word { general } else { vector }
       let carrier = if fits_in_word { demands.general_register(mut uses) } else { demands.vector_register(mut uses) }
       mut carriers.push(machine.write_early(carrier))
-      mut copied.push(instructions.CopiedPiece(piece, class, carrier: index))
+      mut copied.push(instructions.CopiedPiece(piece, class, carrier: carriers.length() - 1))
     }
   }
   instructions.copy_bytes(source, target, own carriers, copied, is_disjoint)
@@ -408,28 +413,43 @@ fn select_copy(
   )
 }
 
-fn select_allocation(
+fn select_exchange(
   definitions: value_definitions.Definitions,
   uses: mut demands.Uses,
   selected: mut demands.SelectedSteps,
-  address: ssa.ValueId,
-  bytes: ssa.ValueId,
-  callee_clobbers: Map[symbol.Symbol, UInt64],
+  first: ssa.ValueId,
+  second: ssa.ValueId,
+  bytes: ssa.ExchangedBytes,
 )
   requires demands.is_selecting(definitions, uses, selected)
-  requires definitions.knows(address) && definitions.knows(bytes)
+  requires definitions.knows(first) && definitions.knows(second)
   ensures demands.is_selecting(definitions, uses, selected)
 {
-  let output = mut uses.register_of(definitions, address)
-  let count = demands.use_value(definitions, mut uses, mut selected, bytes)
-  call_selection.call_buffer_routine(
-    mut uses,
-    mut selected,
-    routines.allocate_buffer,
-    arguments: [count],
-    results: [output],
-    callee_clobbers,
-  )
+  let first_address = address_plans.use_address(definitions, mut uses, mut selected, first)
+  let second_address = address_plans.use_address(definitions, mut uses, mut selected, second)
+  let vectors = [
+    machine.write_early(demands.vector_register(mut uses)), machine.write_early(demands.vector_register(mut uses)),
+  ]
+  var carriers = own vectors
+  if bytes.count % pieces.largest_piece > 0 {
+    mut carriers.push(machine.write_early(demands.general_register(mut uses)))
+    mut carriers.push(machine.write_early(demands.general_register(mut uses)))
+  }
+  var exchanged: List[instructions.ExchangedPiece] = []
+  for piece in pieces.divide(bytes.count)
+    invariant instructions.are_exchanged(exchanged, carriers)
+  {
+    let (class, carrier): (registers.RegisterClass, UInt64) = if piece.bytes == pieces.largest_piece {
+      (registers.RegisterClass.FloatingPoint, 0)
+    } else {
+      (registers.RegisterClass.General, 2)
+    }
+    mut exchanged.push(instructions.ExchangedPiece(
+      first: instructions.CopiedPiece(piece, class, carrier),
+      second: instructions.CopiedPiece(piece, class, carrier: carrier + 1),
+    ))
+  }
+  mut selected.add(instructions.exchange_bytes(first_address, second_address, own carriers, exchanged))
 }
 
 fn select_atomic_update(
@@ -493,20 +513,7 @@ internal fn select_effect(
       bytes,
       is_disjoint,
     )
-    Allocate(address, bytes, ..) =>
-      select_allocation(definitions, mut uses, mut selected, address, bytes, callee_clobbers)
-    Free(address, bytes, ..) => {
-      let freed = demands.use_value(definitions, mut uses, mut selected, address)
-      let count = demands.use_value(definitions, mut uses, mut selected, bytes)
-      call_selection.call_buffer_routine(
-        mut uses,
-        mut selected,
-        routines.free_buffer,
-        arguments: [freed, count],
-        results: [],
-        callee_clobbers,
-      )
-    }
+    Exchange(first, second, bytes) => select_exchange(definitions, mut uses, mut selected, first, second, bytes)
     AtomicLoad(output, address, ..) => {
       let source = address_plans.use_address(definitions, mut uses, mut selected, address)
       let loaded = mut uses.register_of(definitions, output)

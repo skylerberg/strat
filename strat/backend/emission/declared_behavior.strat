@@ -76,19 +76,15 @@ fn permits(declared: signature.Access, action: Action, is_shared: Bool) -> Bool
   }
 }
 
-fn Declared.list_aliased(self, place: ssa.Place) -> List[view ssa.Place]
-  views self
-{
-  var aliased: List[view ssa.Place] = []
-  for alias in self.aliases {
-    if !regions.are_disjoint(alias.first, place) { mut aliased.push(alias.second) }
-    if !regions.are_disjoint(alias.second, place) { mut aliased.push(alias.first) }
-  }
-  own aliased
+fn Declared.has_aliased(self, place: ssa.Place, is_sought: fn(ssa.Place) -> Bool) -> Bool {
+  self.aliases.any(fn(alias) {
+    (!regions.are_disjoint(alias.first, place) && is_sought(alias.second))
+      || (!regions.are_disjoint(alias.second, place) && is_sought(alias.first))
+  })
 }
 
 fn Declared.permits_through_alias(self, place: ssa.Place, action: Action) -> Bool {
-  self.list_aliased(place).any(fn(aliased) {
+  self.has_aliased(place, is_sought: fn(aliased) {
     self.effects.any(fn(effect) {
       permits(effect.access, action, is_shared: true) && !regions.are_disjoint(effect.place, aliased)
     })
@@ -124,7 +120,7 @@ fn Declared.permits_somewhere(self, place: ssa.Place, action: Action) -> Bool {
 
 fn Declared.creates(self, holder: ssa.Place) -> Bool {
   self.effects.any(fn(effect) { !(effect.access is Read) && !regions.are_disjoint(effect.place, holder) })
-    || self.list_aliased(holder).any(fn(aliased) { aliased.root is External })
+    || self.has_aliased(holder, is_sought: fn(aliased) { aliased.root is External })
 }
 
 fn Declared.moves(self, holder: ssa.Place, origin: ssa.Place) -> Bool {
@@ -133,9 +129,9 @@ fn Declared.moves(self, holder: ssa.Place, origin: ssa.Place) -> Bool {
 
 fn Declared.relates(self, holder: ssa.Place, origin: ssa.Place) -> Bool {
   self.moves(holder, origin)
-    || self.list_aliased(holder).any(fn(aliased) {
+    || self.has_aliased(holder, is_sought: fn(aliased) {
       !regions.are_disjoint(aliased, origin)
-        || (aliased.root is External && self.list_aliased(origin).any(fn(shared) { shared.root is External }))
+        || (aliased.root is External && self.has_aliased(origin, is_sought: fn(shared) { shared.root is External }))
     })
 }
 
@@ -155,6 +151,14 @@ fn is_changed_by_caller(place: ssa.Place) -> Bool
 
 type Access(place: view ssa.Place, action: Action, block: ssa.BlockId)
 
+type TracedAccess(place: view ssa.Place, action: Action)
+
+type AccessLog(accesses: List[Access], seen: Set[TracedAccess])
+
+fn AccessLog.add(mut self, place: view ssa.Place, action: Action, block: ssa.BlockId) {
+  if mut self.seen.insert_new(TracedAccess(place, action)) { mut self.accesses.push(Access(place, action, block)) }
+}
+
 type Trace(
   accesses: List[Access],
   created: List[view ssa.Place],
@@ -162,23 +166,23 @@ type Trace(
   taken_over: List[view ssa.Place],
 )
 
-type Footprint(accessed: ssa.Footprint, block: ssa.BlockId)
+type CallEffects(effects: tracing.PlaceEffects, block: ssa.BlockId)
 
-fn list_footprints(names: naming.Names, blocks: List[instructions.Block]) -> List[Footprint]
+fn list_call_effects(names: naming.Names, blocks: List[instructions.Block]) -> List[CallEffects]
   requires forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
 {
-  var footprints: List[Footprint] = []
+  var calls: List[CallEffects] = []
   for index in 0..blocks.length() {
     let steps = blocks[index].steps
     for position in 0..steps.length() {
       let step = steps[position]
       if step is Call(callee, arguments, results, ..) {
-        let accessed = tracing.list_effects(names.places, names.header.signature(callee), arguments, results)
-        mut footprints.push(Footprint(own accessed, block: ssa.BlockId(index)))
+        let effects = tracing.list_effects(names.places, names.header.signature(callee), arguments, results)
+        mut calls.push(CallEffects(own effects, block: ssa.BlockId(index)))
       }
     }
   }
-  own footprints
+  own calls
 }
 
 internal type Lent(place: naming.PlaceId, block: ssa.BlockId)
@@ -187,22 +191,25 @@ internal transparent proof fn are_lent_places_named(lent: List[Lent], count: UIn
   forall i in 0..lent.length() => lent[i].place.index < count
 }
 
-fn is_held_by_constant(place: ssa.Place, constants: Set[ssa.SlotId]) -> Bool {
+fn is_held_by_constant(place: ssa.Place, constants: Set[ssa.SlotId]) -> Bool
+  cost allocations == 0
+{
   place.root is SlotMemory(slot) && constants.contains(slot) && ssa.dereferences(place.path, depth: 0)
 }
 
 fn trace_accesses(
   names: naming.Names,
   blocks: List[instructions.Block],
-  footprints: List[Footprint],
+  calls: List[CallEffects],
   lent: List[Lent],
   constants: Set[ssa.SlotId],
 ) -> Trace
-  views names, footprints
+  views names, calls
   requires are_lent_places_named(lent, count: names.places.length())
   requires forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
 {
-  var accesses: List[Access] = []
+  let has_result_address = names.header.function.signature.has_indirect_result()
+  var log = AccessLog(accesses: [], seen: [])
   var created: List[view ssa.Place] = []
   var replaced: List[view ssa.Place] = []
   var taken_over: List[view ssa.Place] = []
@@ -212,53 +219,51 @@ fn trace_accesses(
     for position in 0..steps.length() {
       match steps[position] {
         Assume(..) | Trap(..) | Call(..) => {}
-        Load(source, ..) => for alternative in 0..source.location.count() {
-          mut accesses.push(Access(place: names.place(source.location.at(alternative)), action: Action.Read, block))
+        Load(source, ..) => for alternative in 0..names.sets.size(source.location) {
+          mut log.add(place: names.place(names.sets.place(source.location, alternative)), action: Action.Read, block)
         }
-        Store(target, ..) | AccessAtomically(target, ..) => for alternative in 0..target.location.count() {
-          mut accesses.push(Access(place: names.place(target.location.at(alternative)), action: Action.Change, block))
+        Store(target, ..) | AccessAtomically(target, ..) | Exchange(first: target, ..) => for alternative in 0..names.sets.size(target.location) {
+          mut log.add(place: names.place(names.sets.place(target.location, alternative)), action: Action.Change, block)
         }
         Copy(target, source, ..) => {
-          for alternative in 0..source.location.count() {
-            mut accesses.push(Access(place: names.place(source.location.at(alternative)), action: Action.Read, block))
+          for alternative in 0..names.sets.size(source.location) {
+            mut log.add(place: names.place(names.sets.place(source.location, alternative)), action: Action.Read, block)
           }
-          for alternative in 0..target.location.count() {
-            mut accesses.push(Access(place: names.place(target.location.at(alternative)), action: Action.Change, block))
+          for alternative in 0..names.sets.size(target.location) {
+            mut log.add(place: names.place(names.sets.place(target.location, alternative)), action: Action.Change, block)
           }
         }
-        Free(memory: (location, ..), ..) | Discard(memory: location) => for alternative in 0..location.count() {
-          mut accesses.push(Access(place: names.place(location.at(alternative)), action: Action.End, block))
+        Free(memory: (location, ..), ..) | Discard(memory: location) => for alternative in 0..names.sets.size(location) {
+          mut log.add(place: names.place(names.sets.place(location, alternative)), action: Action.End, block)
         }
-        Allocate(memory, ..) => for alternative in 0..memory.location.count() {
-          mut created.push(names.place(memory.location.at(alternative)))
+        Allocate(memory, ..) => for alternative in 0..names.sets.size(memory.location) {
+          mut created.push(names.place(names.sets.place(memory.location, alternative)))
         }
         Adopt(memory, owner) => {
-          let is_external = names.place(memory.first()).root is External
-          for alternative in 0..owner.count() {
-            let owned = names.place(owner.at(alternative))
+          let is_external = names.place(names.sets.place(memory, 0)).root is External
+          for alternative in 0..names.sets.size(owner) {
+            let owned = names.place(names.sets.place(owner, alternative))
             if is_external { mut taken_over.push(owned) }
-            if is_of_caller(owned) {
-              mut accesses.push(Access(place: owned, action: Action.Change, block))
-            } else {
-              mut created.push(owned)
-            }
+            if is_of_caller(owned) { mut log.add(place: owned, action: Action.Change, block) }
+            if !is_of_caller(owned) || is_returned(owned, has_result_address) { mut created.push(owned) }
           }
         }
       }
     }
   }
   for index in 0..lent.length() {
-    mut accesses.push(Access(place: names.place(lent[index].place), action: Action.Change, block: lent[index].block))
+    mut log.add(place: names.place(lent[index].place), action: Action.Change, block: lent[index].block)
   }
-  for (accessed: (reads, writes, consumes, creates), block) in footprints {
+  for (effects: (reads, writes, consumes, creates), block) in calls {
     for (places, action) in [(reads, Action.Read), (writes, Action.Change), (consumes, Action.End)] {
       for place in places {
-        if !is_held_by_constant(place, constants) { mut accesses.push(Access(place, action, block)) }
+        if !is_held_by_constant(place, constants) { mut log.add(place, action, block) }
       }
     }
     for place in creates {
       if is_of_caller(place) {
-        mut accesses.push(Access(place, action: Action.Change, block))
+        mut log.add(place, action: Action.Change, block)
+        if is_returned(place, has_result_address) { mut created.push(place) }
       } else if consumes.contains(place) {
         mut replaced.push(place)
       } else {
@@ -266,7 +271,7 @@ fn trace_accesses(
       }
     }
   }
-  Trace(own accesses, own created, own replaced, own taken_over)
+  Trace(accesses: own log.accesses, own created, own replaced, own taken_over)
 }
 
 fn is_behind_pointer(place: ssa.Place) -> Bool
@@ -411,10 +416,6 @@ fn Flow.list_holders(self, is_sought: fn(ssa.Place) -> Bool) -> List[UInt64] {
   self.pointers.filter_map(fn(pointer) { if is_sought(pointer.places.origin) { Some(pointer.holder) } else { None } })
 }
 
-fn Flow.walk_to_origins(self, start: UInt64) -> graph_walks.Walk {
-  walk_from(self.link(Direction.ToOrigins), [start])
-}
-
 fn Flow.list_followed(self, reached: graph_walks.Walk) -> List[Pointing]
   views self
 {
@@ -481,6 +482,7 @@ fn Flow.find_undeclared_access(
 ) -> Option[Undeclared] {
   if suspects.is_empty() { return None }
   let to_holders = self.link(Direction.ToHolders)
+  let to_origins = self.link(Direction.ToOrigins)
   var own_cells = self.list_holders(naming.is_own_memory)
   for places in [trace.created, partly_owned] {
     for place in places { if self.find_cell(place) is Some(cell) { mut own_cells.push(cell) } }
@@ -502,7 +504,7 @@ fn Flow.find_undeclared_access(
         && self.find_cell(access.place) is Some(cell)
         && undeclared.has_entered(cell)
         && !admitted.has_entered(cell)
-        && self.list_followed(self.walk_to_origins(cell)).find(fn(followed) { refused.contains(followed.origin) }) is Some((origin, ..))
+        && self.list_followed(walk_from(to_origins, [cell])).find(fn(followed) { refused.contains(followed.origin) }) is Some((origin, ..))
       {
         return Some(Undeclared.Access(place: copy access.place, origin: copy origin, action, block: access.block))
       }
@@ -511,8 +513,10 @@ fn Flow.find_undeclared_access(
   None
 }
 
-fn Flow.find_undeclared_pointer(self, holder: ssa.Place, declared: Declared, trace: Trace) -> Option[Undeclared] {
-  let reached = self.walk_to_origins(self.find_cell(holder)?)
+fn Flow.find_undeclared_pointer(
+  self, to_origins: graph_walks.Links[UInt64], holder: ssa.Place, declared: Declared, trace: Trace,
+) -> Option[Undeclared] {
+  let reached = walk_from(to_origins, [self.find_cell(holder)?])
   let is_created = trace.created.any(fn(place) { self.find_cell(place) is Some(cell) && reached.has_entered(cell) })
   if is_created {
     return if declared.creates(holder) { None } else { Some(Undeclared.Creation(holder: copy holder)) }
@@ -548,7 +552,9 @@ fn find_parameter(values: List[instructions.Value], parameters: List[ssa.ValueId
   parameters.index_of(root)
 }
 
-fn is_outside(names: naming.Names, place: naming.PlaceId) -> Bool {
+fn is_outside(names: naming.Names, place: naming.PlaceId) -> Bool
+  cost allocations == 0
+{
   place.index < names.places.length() && names.place(place).root is External
 }
 
@@ -563,6 +569,7 @@ fn find_parameter_named_outside(
   match step {
     Load(source, ..) => find(source)
     Store(target, ..) | AccessAtomically(target, ..) => find(target)
+    Exchange(first, second, ..) => find(first).or(find(naming.Access(address: second, location: copy first.location)))
     Copy(target, source, ..) => find(target).or(find(source))
     Allocate(memory, ..) | Free(memory, ..) => find(memory)
     Call(callee, arguments, ..) => {
@@ -585,9 +592,9 @@ fn find_parameter_named_outside(
 fn Declared.may_leave_outside(self, parameter: UInt64) -> Bool {
   let root = ssa.RegionRoot.ParameterMemory(parameter)
   self.effects.any(fn(effect) { effect.access is Consume && effect.place.root == root })
-    || self.list_aliased(ssa.Place(root, path: [], extent: signature.Extent.Reachable)).any(fn(aliased) {
-      aliased.root is External
-    })
+    || self.has_aliased(
+      ssa.Place(root, path: [], extent: signature.Extent.Reachable), is_sought: fn(aliased) { aliased.root is External },
+    )
 }
 
 fn find_undeclared_sharing(
@@ -613,26 +620,141 @@ fn find_undeclared_sharing(
   None
 }
 
-fn find_undeclared_result(
+type Departure(value: ssa.ValueId, holder: ssa.Place)
+
+type Addresses(names: graph_walks.Links[UInt64], departures: List[Departure])
+
+fn Addresses.name(mut self, value: ssa.ValueId, name: ssa.ValueId)
+  ensures self.names.owner_count() == old(self.names.owner_count())
+{
+  if value.index < self.names.owner_count() { mut self.names.add(value.index, name.index) }
+}
+
+fn Addresses.leave(mut self, value: ssa.ValueId, holder: ssa.Place)
+  ensures self.names.owner_count() == old(self.names.owner_count())
+{
+  if is_changed_by_caller(holder) || holder.root is ResultMemory(_) {
+    mut self.departures.push(Departure(value, holder: tracing.as_reachable(holder)))
+  }
+}
+
+fn Addresses.include_operation(mut self, operation: ssa.Operation, output: ssa.ValueId)
+  ensures self.names.owner_count() == old(self.names.owner_count())
+{
+  match operation {
+    ElementAddress(base: value, ..) | Convert(value, ..) => mut self.name(value, output)
+    Binary(operator: OnIntegers(operator: Add | And | Or, ..), left, right) => {
+      mut self.name(left, output)
+      mut self.name(right, output)
+    }
+    Select(yes, no, ..) => {
+      mut self.name(yes, output)
+      mut self.name(no, output)
+    }
+    Constant(..) | SymbolAddress(..) | SlotAddress(_) | VectorConstant(..) | Compare(..) | Unary(..) | Binary(..)
+    | FusedMultiplyAdd(..) | VectorUnary(..) | VectorBinary(..) => {}
+  }
+}
+
+fn Addresses.include_step(mut self, names: naming.Names, step: instructions.Step)
+  requires instructions.step_is_declared(names, step)
+  ensures self.names.owner_count() == old(self.names.owner_count())
+{
+  match step {
+    Store(target, value) => for alternative in 0..names.sets.size(target.location)
+      invariant self.names.owner_count() == old(self.names.owner_count())
+    {
+      mut self.leave(value, names.place(names.sets.place(target.location, alternative)))
+    }
+    AccessAtomically(operation: Update(value, ..) | CompareExchange(desired: value, ..), ..) =>
+      mut self.leave(value, naming.external_place)
+    Call(callee, arguments, results, ..) => {
+      let called = names.header.signature(callee)
+      for index in 0..arguments.length()
+        invariant self.names.owner_count() == old(self.names.owner_count())
+      {
+        let value = arguments[index].value()
+        for keeper in tracing.list_keepers(names.places, called, parameter: index, arguments, results)
+          invariant self.names.owner_count() == old(self.names.owner_count())
+        {
+          mut self.leave(value, keeper)
+        }
+        let Returns(produced) = called.outcome() else { continue }
+        for position in 0..results.length()
+          invariant self.names.owner_count() == old(self.names.owner_count())
+        {
+          if produced.get(position) is Some(result) && result.points_into(index) { mut self.name(value, results[position].value) }
+        }
+      }
+    }
+    Assume(..) | Trap(..) | Load(..) | Copy(..) | Exchange(..) | Allocate(..) | Adopt(..) | Free(..) | Discard(_)
+    | AccessAtomically(operation: Load, ..) => {}
+  }
+}
+
+fn Addresses.include_ending(mut self, ending: instructions.Ending, blocks: List[instructions.Block])
+  ensures self.names.owner_count() == old(self.names.owner_count())
+{
+  match ending {
+    Jump(target, arguments) => if blocks.get(target.index) is Some(entered) {
+      for position, argument in arguments.enumerate()
+        invariant self.names.owner_count() == old(self.names.owner_count())
+      {
+        if entered.parameters.get(position) is Some(parameter) { mut self.name(argument, parameter) }
+      }
+    }
+    Return(values) => for index, value in values.enumerate()
+      invariant self.names.owner_count() == old(self.names.owner_count())
+    {
+      mut self.leave(value, ssa.Place(root: ssa.RegionRoot.ResultMemory(index), path: [], extent: signature.Extent.Exact))
+    }
+    Branch(..) | Switch(..) | Unreachable => {}
+  }
+}
+
+fn trace_addresses(names: naming.Names, values: List[instructions.Value], blocks: List[instructions.Block]) -> Addresses
+  requires forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
+{
+  var addresses = Addresses(names: graph_walks.Links.over(values.length()), departures: [])
+  for index, value in values.enumerate() {
+    if value is Computed(operation) { mut addresses.include_operation(operation, output: ssa.ValueId(index)) }
+  }
+  for index in 0..blocks.length() {
+    let steps = blocks[index].steps
+    for position in 0..steps.length() { mut addresses.include_step(names, steps[position]) }
+    mut addresses.include_ending(blocks[index].ending, blocks)
+  }
+  own addresses
+}
+
+fn find_undeclared_departure(
+  names: naming.Names,
   declared: Declared,
   parameters: List[ssa.ValueId],
   values: List[instructions.Value],
   blocks: List[instructions.Block],
-) -> Option[Undeclared] {
-  for block in blocks {
-    let Return(values: returned) = block.ending else { continue }
-    for index, value in returned.enumerate() {
-      let Some(parameter) = find_parameter(values, parameters, value) else { continue }
-      if !(values.get(value.index) is Some(held) && held.type() is Pointer) { continue }
-      let holder = ssa.Place(root: ssa.RegionRoot.ResultMemory(index), path: [], extent: signature.Extent.Reachable)
-      let origin = ssa.Place(root: ssa.RegionRoot.ParameterMemory(parameter), path: [], extent: signature.Extent.Reachable)
-      if !declared.relates(holder, origin) { return Some(Undeclared.Alias(own holder, own origin)) }
+) -> Option[Undeclared]
+  requires forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
+{
+  let addresses = trace_addresses(names, values, blocks)
+  if addresses.departures.is_empty() { return None }
+  for index, parameter in parameters.enumerate() {
+    if !(values.get(parameter.index) is Some(received) && received.type() is Pointer) { continue }
+    if names.header.function.signature.use_of_argument(index) is Freed { continue }
+    let named = walk_from(addresses.names, [parameter.index])
+    let origin = ssa.Place(root: ssa.RegionRoot.ParameterMemory(index), path: [], extent: signature.Extent.Exact)
+    for (value, holder) in addresses.departures {
+      if named.has_entered(value.index) && !declared.relates(holder, origin) {
+        return Some(Undeclared.Alias(holder: copy holder, own origin))
+      }
     }
   }
   None
 }
 
-fn find_undeclared_return(described: signature.Signature, blocks: List[instructions.Block]) -> Option[Undeclared] {
+fn find_undeclared_return(described: signature.Signature, blocks: List[instructions.Block]) -> Option[Undeclared]
+  cost allocations == 0
+{
   if !(described.outcome() is Diverges) { return None }
   let index = blocks.find_index(fn(block) { block.ending is Return(_) })?
   Some(Undeclared.Return(ssa.BlockId(index)))
@@ -656,11 +778,11 @@ internal fn find_undeclared(
   let function = names.header.function
   if find_undeclared_return(function.signature, blocks) is Some(returned) { return Some(own returned) }
   let declared = declare(function)
-  let footprints = list_footprints(names, blocks)
-  let trace = trace_accesses(names, blocks, footprints, lent, constants: Set.from_elements(copy constant_slots))
+  let calls = list_call_effects(names, blocks)
+  let trace = trace_accesses(names, blocks, calls, lent, constants: Set.from_elements(copy constant_slots))
   if find_direct_access(declared, trace) is Some(access) { return Some(own access) }
   if find_undeclared_sharing(names, declared, parameters, values, blocks) is Some(shared) { return Some(own shared) }
-  if find_undeclared_result(declared, parameters, values, blocks) is Some(returned) { return Some(own returned) }
+  if find_undeclared_departure(names, declared, parameters, values, blocks) is Some(departed) { return Some(own departed) }
   let pointings = list_pointings(names, relations)
   let suspects = list_suspects(pointings, declared, trace)
   let holders = list_returned(pointings, function.signature.has_indirect_result())
@@ -668,8 +790,9 @@ internal fn find_undeclared(
   let flow = divide_flow(pointings, trace)
   let shared_with_owned = partly_owned.map(fn(place) { names.place(place) })
   if flow.find_undeclared_access(suspects, trace, shared_with_owned) is Some(access) { return Some(own access) }
+  let to_origins = flow.link(Direction.ToOrigins)
   for holder in holders {
-    if flow.find_undeclared_pointer(holder, declared, trace) is Some(pointer) { return Some(own pointer) }
+    if flow.find_undeclared_pointer(to_origins, holder, declared, trace) is Some(pointer) { return Some(own pointer) }
   }
   None
 }
