@@ -1,0 +1,282 @@
+use backend.meaning
+use backend.optimization.loop_programs
+use backend.optimization.own_objects
+use backend.optimization.simplification
+use backend.optimization.statics
+use backend.scalar
+use backend.ssa
+use backend.ssa.drafts
+use backend.ssa.operators
+use support.tables
+
+let single: scalar.Scalar = scalar.Scalar.Float32
+let wide: scalar.Width = scalar.Width.Bits64
+let narrow: scalar.Width = scalar.Width.Bits32
+
+fn convert(draft: mut drafts.Draft, conversion: meaning.Conversion, value: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+  mut draft.compute(ssa.Operator.Convert(conversion), [value])
+}
+
+fn take_field(draft: mut drafts.Draft, word: tables.Id[ssa.Node], start: UInt64, width: scalar.Width) -> tables.Id[ssa.Node] {
+  let amount = loop_programs.number(mut draft, start)
+  let lowered = loop_programs.combine(mut draft, meaning.IntegerBinary.ShiftRight(scalar.Signedness.Unsigned), word, amount)
+  convert(mut draft, meaning.Conversion.TruncateInteger(source: wide, target: width), lowered)
+}
+
+fn place_field(draft: mut drafts.Draft, field: tables.Id[ssa.Node], start: UInt64, width: scalar.Width) -> tables.Id[ssa.Node] {
+  let extended = convert(mut draft, meaning.Conversion.ZeroExtend(source: width, target: wide), field)
+  loop_programs.combine(mut draft, meaning.IntegerBinary.ShiftLeft, extended, loop_programs.number(mut draft, start))
+}
+
+fn join(draft: mut drafts.Draft, low: tables.Id[ssa.Node], high: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+  loop_programs.combine(mut draft, meaning.IntegerBinary.Or, low, high)
+}
+
+fn take_float(draft: mut drafts.Draft, word: tables.Id[ssa.Node], start: UInt64) -> tables.Id[ssa.Node] {
+  convert(mut draft, meaning.Conversion.BitsToFloat(meaning.Precision.Single), take_field(mut draft, word, start, narrow))
+}
+
+fn place_float(draft: mut drafts.Draft, float: tables.Id[ssa.Node], start: UInt64) -> tables.Id[ssa.Node] {
+  place_field(mut draft, convert(mut draft, meaning.Conversion.FloatToBits(meaning.Precision.Single), float), start, narrow)
+}
+
+fn double(draft: mut drafts.Draft, float: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+  let add = meaning.Binary.OnFloats(operator: meaning.FloatBinary.Add, precision: meaning.Precision.Single)
+  mut draft.compute(ssa.Operator.Binary(add), [float, float])
+}
+
+fn split(function: ssa.Function, words: List[UInt64]) -> ssa.Function
+  uses Panic
+{
+  let changed = loop_programs.change(function, split_words)
+  own_objects.require_equal_runs(function, changed, own_objects.Lending.Reading, words)
+  own changed
+}
+
+fn types_of(function: ssa.Function, nodes: List[tables.Id[ssa.Node]]) -> List[scalar.Scalar] {
+  nodes.filter_map(fn(node) { if function.nodes().has(node) { operators.result_type_of(function.nodes().at(node).operator) } else { None } })
+}
+
+fn list_carried_types(function: ssa.Function) -> List[scalar.Scalar] {
+  types_of(function, function.blocks().entries().flat_map(fn(block) { copy block.parameters }))
+}
+
+fn list_accessed_types(function: ssa.Function) -> List[scalar.Scalar] {
+  function.blocks().entries().flat_map(fn(block) { copy block.effects }).filter_map(fn(effect) {
+    if function.nodes().has(effect) && function.nodes().at(effect).operator is Load(type, ..) | Store(type) { Some(type) } else { None }
+  })
+}
+
+let one_and_two: UInt64 = 0x4000_0000_3F80_0000
+
+type Stored = Nothing | Carried | Joined
+
+type Halves = Floats | Integers | QuartersAndFloat
+
+fn double_halves(draft: mut drafts.Draft, word: tables.Id[ssa.Node], halves: Halves) -> tables.Id[ssa.Node] {
+  match halves {
+    Floats => {
+      let low = place_float(mut draft, double(mut draft, take_float(mut draft, word, 0)), 0)
+      join(mut draft, low, place_float(mut draft, double(mut draft, take_float(mut draft, word, 32)), 32))
+    }
+    Integers => {
+      let add = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Add, width: narrow)
+      let (low, high) = (take_field(mut draft, word, 0, narrow), take_field(mut draft, word, 32, narrow))
+      let doubled_low = mut draft.compute(ssa.Operator.Binary(add), [low, low])
+      let doubled_high = mut draft.compute(ssa.Operator.Binary(add), [high, high])
+      join(mut draft, place_field(mut draft, doubled_low, 0, narrow), place_field(mut draft, doubled_high, 32, narrow))
+    }
+    QuartersAndFloat => {
+      let quarter = scalar.Width.Bits16
+      let first = place_field(mut draft, take_field(mut draft, word, 16, quarter), 0, quarter)
+      let second = place_field(mut draft, take_field(mut draft, word, 0, quarter), 16, quarter)
+      join(mut draft, join(mut draft, first, second), place_float(mut draft, double(mut draft, take_float(mut draft, word, 32)), 32))
+    }
+  }
+}
+
+fn carry_word(halves: Halves, stored: Stored, reads_whole: Bool) -> ssa.Function
+  uses Panic
+{
+  var draft = loop_programs.start(2)
+  let limit = loop_programs.argument(mut draft, 0)
+  let initial = loop_programs.argument(mut draft, 1)
+  let target = loop_programs.target(mut draft)
+  let round = loop_programs.receive(mut draft)
+  let word = loop_programs.receive(mut draft)
+  let next = loop_programs.add(mut draft, round, loop_programs.number(mut draft, 1))
+  let doubled = double_halves(mut draft, word, halves)
+  let written = loop_programs.store(mut draft, target, if stored is Joined { doubled } else { word })
+  let high = convert(mut draft, meaning.Conversion.ZeroExtend(source: narrow, target: wide), take_field(mut draft, doubled, 32, narrow))
+  let result = if reads_whole { loop_programs.add(mut draft, high, word) } else { high }
+  let continues = loop_programs.compare(mut draft, loop_programs.below, next, limit)
+  loop_programs.add_block(mut draft, [], [], loop_programs.jump(1, [loop_programs.number(mut draft, 0), initial]))
+  loop_programs.add_block(
+    mut draft, [round, word], [], loop_programs.choose(continues, loop_programs.edge(1, [next, doubled]), loop_programs.edge(2, [])),
+  )
+  loop_programs.add_block(mut draft, [], if stored is Nothing { [] } else { [written] }, loop_programs.give(result))
+  loop_programs.close(own draft)
+}
+
+fn split_carried(halves: Halves, stored: Stored, reads_whole: Bool) -> ssa.Function
+  uses Panic
+{
+  let function = carry_word(halves, stored, reads_whole)
+  let _ = split(function, [1, one_and_two])
+  split(function, [3, one_and_two])
+}
+
+test "two floats that a loop carries in one word travel apart" uses Panic {
+  assert list_carried_types(split_carried(Halves.Floats, Stored.Nothing, reads_whole: false)) == [meaning.word, single, single]
+}
+
+test "a word that an operation reads whole stays a word" uses Panic {
+  assert list_carried_types(split_carried(Halves.Floats, Stored.Nothing, reads_whole: true)) == [meaning.word, meaning.word]
+}
+
+test "a word of floats that a loop carries is stored as its floats" uses Panic {
+  let changed = split_carried(Halves.Floats, Stored.Carried, reads_whole: false)
+  assert list_accessed_types(changed) == [single, single] && list_carried_types(changed) == [meaning.word, single, single]
+}
+
+test "a word that is packed from floats is stored as its floats" uses Panic {
+  assert list_accessed_types(split_carried(Halves.Floats, Stored.Joined, reads_whole: false)) == [single, single]
+}
+
+test "a word of integers is stored whole" uses Panic {
+  assert list_accessed_types(split_carried(Halves.Integers, Stored.Carried, reads_whole: false)) == [meaning.word]
+  assert list_accessed_types(split_carried(Halves.Integers, Stored.Joined, reads_whole: false)) == [meaning.word]
+}
+
+test "a word that falls into more than two pieces is stored whole" uses Panic {
+  assert list_accessed_types(split_carried(Halves.QuartersAndFloat, Stored.Carried, reads_whole: false)) == [meaning.word]
+}
+
+type Field(start: UInt64, width: scalar.Width)
+
+let mixed_fields: List[Field] = [
+  Field(start: 0, width: scalar.Width.Bits16), Field(start: 16, width: scalar.Width.Bits8), Field(start: 24, width: scalar.Width.Bits8),
+  Field(start: 32, width: scalar.Width.Bits32),
+]
+
+fn join_fields(packed_count: UInt64) -> ssa.Function
+  uses Panic
+{
+  var draft = loop_programs.start(3)
+  let first = loop_programs.argument(mut draft, 0)
+  let source = loop_programs.argument(mut draft, 1)
+  let is_below = loop_programs.compare(mut draft, loop_programs.below, first, loop_programs.argument(mut draft, 2))
+  var packed = loop_programs.number(mut draft, 0)
+  for position, (start, width) in mixed_fields.enumerate() {
+    if position >= packed_count { continue }
+    let field = take_field(mut draft, loop_programs.add(mut draft, source, loop_programs.number(mut draft, start)), start, width)
+    packed = join(mut draft, packed, place_field(mut draft, field, start, width))
+  }
+  let word = loop_programs.receive(mut draft)
+  var sum = loop_programs.number(mut draft, 0)
+  for (start, width) in mixed_fields {
+    let field = take_field(mut draft, word, start, width)
+    let scaled = loop_programs.combine(mut draft, meaning.IntegerBinary.Multiply, sum, loop_programs.number(mut draft, 31))
+    sum = loop_programs.add(mut draft, scaled, convert(mut draft, meaning.Conversion.ZeroExtend(source: width, target: wide), field))
+  }
+  loop_programs.add_block(mut draft, [], [], loop_programs.branch(is_below, yes: 1, no: 2))
+  loop_programs.add_block(mut draft, [], [], loop_programs.jump(3, [packed]))
+  loop_programs.add_block(mut draft, [], [], loop_programs.jump(3, [first]))
+  loop_programs.add_block(mut draft, [word], [], loop_programs.give(sum))
+  loop_programs.close(own draft)
+}
+
+fn split_joined(packed_count: UInt64) -> List[scalar.Scalar]
+  uses Panic
+{
+  let function = join_fields(packed_count)
+  let _ = split(function, [5, 0x0123_4567_89AB_CDEF, 1])
+  list_carried_types(split(function, [1, 0x0123_4567_89AB_CDEF, 5]))
+}
+
+let mixed_types: List[scalar.Scalar] = mixed_fields.map(fn(field) { scalar.Scalar.Integer(field.width) })
+
+test "parts of two, one and four bytes cross a join apart" uses Panic { assert split_joined(packed_count: 4) == mixed_types }
+
+test "a part that no edge wrote is zero behind the join" uses Panic { assert split_joined(packed_count: 2) == mixed_types }
+
+fn load_word(stores_it: Bool, reads_whole: Bool) -> List[scalar.Scalar]
+  uses Panic
+{
+  var draft = loop_programs.start(1)
+  let target = loop_programs.target(mut draft)
+  let word = own_objects.load_word(mut draft, target, 8)
+  let doubled = double_halves(mut draft, word, Halves.Floats)
+  let high = convert(mut draft, meaning.Conversion.ZeroExtend(source: narrow, target: wide), take_field(mut draft, doubled, 32, narrow))
+  let low = convert(mut draft, meaning.Conversion.ZeroExtend(source: narrow, target: wide), take_field(mut draft, doubled, 0, narrow))
+  let sum = loop_programs.add(mut draft, low, high)
+  let written = own_objects.store_word(mut draft, target, 16, word)
+  let result = if reads_whole { loop_programs.add(mut draft, sum, word) } else { sum }
+  loop_programs.add_block(mut draft, [], if stores_it { [word, written] } else { [word] }, loop_programs.give(result))
+  list_accessed_types(split(loop_programs.close(own draft), [1]))
+}
+
+test "a word that is read as two floats is loaded as two floats" uses Panic { assert load_word(stores_it: false, reads_whole: false) == [single, single] }
+
+test "a word that is read as two floats and as a whole is loaded whole" uses Panic {
+  assert load_word(stores_it: false, reads_whole: true) == [meaning.word]
+}
+
+test "a word that is copied from memory is loaded and stored whole" uses Panic {
+  assert load_word(stores_it: true, reads_whole: false) == [meaning.word, meaning.word]
+}
+
+fn join_words(packs: Bool, joins_twice: Bool, field: Field, returns_word: Bool) -> List[scalar.Scalar]
+  uses Panic
+{
+  var draft = loop_programs.start(2)
+  let first = loop_programs.argument(mut draft, 0)
+  let second = loop_programs.argument(mut draft, 1)
+  let is_below = loop_programs.compare(mut draft, loop_programs.below, first, second)
+  let low = place_field(mut draft, take_field(mut draft, first, 32, narrow), 0, narrow)
+  let packed = join(mut draft, low, place_field(mut draft, take_field(mut draft, second, 0, narrow), 32, narrow))
+  let word = loop_programs.receive(mut draft)
+  let again = loop_programs.receive(mut draft)
+  let read = if joins_twice { again } else { word }
+  let part = convert(mut draft, meaning.Conversion.ZeroExtend(source: field.width, target: wide), take_field(mut draft, read, field.start, field.width))
+  let leave = if returns_word { loop_programs.give(read) } else { loop_programs.give(part) }
+  loop_programs.add_block(mut draft, [], [], loop_programs.branch(is_below, yes: 1, no: 2))
+  loop_programs.add_block(mut draft, [], [], loop_programs.jump(3, [if packs { packed } else { second }]))
+  loop_programs.add_block(mut draft, [], [], loop_programs.jump(3, [first]))
+  if joins_twice {
+    loop_programs.add_block(
+      mut draft, [word], [], loop_programs.choose(is_below, loop_programs.edge(4, [word]), loop_programs.edge(4, [first])),
+    )
+    loop_programs.add_block(mut draft, [again], [], own leave)
+  } else {
+    loop_programs.add_block(mut draft, [word], [], own leave)
+  }
+  let function = loop_programs.close(own draft)
+  let _ = split(function, [0x0123_4567_89AB_CDEF, 1])
+  let changed = split(function, [1, 0x0123_4567_89AB_CDEF])
+  list_carried_types(loop_programs.change(changed, fn(original) { simplification.simplify(own original, statics.Statics.empty()) }))
+}
+
+let half: scalar.Scalar = scalar.Scalar.Integer(narrow)
+
+let upper: Field = Field(start: 32, width: narrow)
+
+test "only the half that is read crosses a join" uses Panic {
+  assert join_words(packs: true, joins_twice: false, upper, returns_word: false) == [half]
+}
+
+test "a part that crosses two joins is a part at both" uses Panic {
+  assert join_words(packs: true, joins_twice: true, upper, returns_word: false) == [half, half]
+}
+
+test "a word that no edge puts together stays a word" uses Panic {
+  assert join_words(packs: false, joins_twice: false, upper, returns_word: false) == [meaning.word]
+}
+
+test "a word that is returned stays a word" uses Panic {
+  assert join_words(packs: true, joins_twice: false, upper, returns_word: true) == [meaning.word]
+}
+
+test "a word with a part across its halves stays a word" uses Panic {
+  assert join_words(packs: true, joins_twice: false, Field(start: 8, width: scalar.Width.Bits16), returns_word: false) == [meaning.word]
+}
