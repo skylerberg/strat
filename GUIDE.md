@@ -2552,7 +2552,7 @@ tests that reach its module again.
 | `strat check [FILE]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
 | `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`, `--verbose`) |
 | `strat run [--release] [FILE] [ARG...]` | Build and run (use `--` before args starting with `-` or ending in `.strat`) |
-| `strat build [-o PATH] [--dev] [FILE]` | Release build; rejects reachable `todo` or `echo` |
+| `strat build [-o PATH] [--dev] [--target TARGET] [FILE]` | Release build; rejects reachable `todo` or `echo` |
 | `strat install [DIRECTORY \| FILE]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
 
 - **Single-file mode:** passing a `.strat` file runs the command on that file
@@ -2562,6 +2562,10 @@ tests that reach its module again.
 - **Common flags and exit codes:** every command accepts `-C DIRECTORY`, and
   every command except `new` accepts `--json` and `--skip-proofs`. Exit codes
   are `0` (ok), `1` (code error), and `2` (invocation/tool error).
+- **Building for another system:** `--target` names `linux-x86_64`,
+  `linux-arm64`, or `macos-arm64`. The C compiler must be `clang`, and
+  `STRAT_CFLAGS` must name the target's headers and libraries, with `-isysroot`
+  for macOS or `--sysroot` for Linux.
 - **Environment variables:** `STRAT_CC`, `STRAT_CFLAGS`, and `STRAT_Z3`
   override the C compiler, the flags of foreign code, and the Z3 path. Builds
   keep frame pointers and the names of functions; set the x86-64 CPU level under
