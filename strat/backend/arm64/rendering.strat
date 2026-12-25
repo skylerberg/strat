@@ -1,0 +1,845 @@
+use backend.arm64.block_drafts
+use backend.arm64.conventions
+use backend.arm64.emission
+use backend.arm64.machine
+use backend.arm64.rematerializable as rematerializable_module
+use backend.arm64.stack_frame
+use backend.block_layout
+use backend.object
+use backend.registers
+use backend.selection.frame_layout
+use backend.ssa
+use backend.symbol
+use standard.numbers.integers
+
+internal fn seal(assembly: own Assembly, function: symbol.Symbol, name: String) -> object.Fragment {
+  object.Fragment(
+    symbol: function,
+    name: copy name,
+    section: object.Section.Code,
+    alignment: machine.code_alignment,
+    bytes: own assembly.bytes,
+    references: own assembly.references,
+    lines: Some(own assembly.lines),
+  )
+}
+
+internal fn assemble_words(words: List[UInt32]) -> Assembly {
+  var assembly = Assembly.create()
+  for word in words {
+    mut assembly.push(word)
+  }
+  assembly
+}
+
+internal type RenderedWord(bits: UInt32, reference: Option[machine.WordReference], call_sites: List[ssa.Origin])
+
+internal type RenderedBlock(words: List[RenderedWord], exit: machine.CodeExit, exit_register: UInt32)
+  invariant exit_register < 32
+
+internal type PlacedBlock(block: UInt64, endings: List[Ending], start: UInt64)
+
+internal type Assembly(bytes: List[UInt8], references: List[object.Reference], lines: List[object.LineEntry])
+  invariant forall i in 0..references.length() => references[i].offset + references[i].field.width() <= bytes.length()
+
+internal fn Assembly.create() -> Assembly {
+  Assembly(bytes: [], references: [], lines: [])
+}
+
+internal fn Assembly.push(mut self, word: UInt32)
+  ensures self.bytes.length() == old(self.bytes.length()) + 4
+{
+  for byte in word.to_little_endian_bytes()
+    invariant self.bytes.length() == old(self.bytes.length()) + visited.length()
+  {
+    mut self.bytes.push(byte)
+  }
+}
+
+fn Assembly.push_reference(mut self, word: UInt32, reference: machine.WordReference) {
+  let offset = self.bytes.length()
+  mut self.push(word)
+  mut self.references.push(
+    object.Reference(
+      offset, field: reference.field, access: reference.access(), target: copy reference.target, addend: reference.addend,
+    ),
+  )
+}
+
+internal fn Assembly.push_rendered(mut self, word: RenderedWord) {
+  match word.reference {
+    Some(reference) => mut self.push_reference(word.bits, reference)
+    None => mut self.push(word.bits)
+  }
+  for site in word.call_sites {
+    mut self.lines.push(object.LineEntry(offset: self.bytes.length(), sites: site.sites, site_index: site.index))
+  }
+}
+
+fn list_exit_reads(exit: machine.Exit) -> registers.Reads {
+  match exit {
+    Conditional(test: OnZero(register, ..) | OnBit(register, ..), ..) | Table(index: register, ..) =>
+      registers.Reads(registers: [register], places: [])
+    Goto(..) | Order(..) | Leave(_) | TailCall(..) | Stop(_) | Conditional(test: OnFlags(_), ..) =>
+      registers.Reads(registers: [], places: [])
+  }
+}
+
+type SeparatedStep(operands: registers.Step, code: machine.CodeStep)
+
+fn separate_instruction(located: own machine.LocatedInstruction) -> SeparatedStep {
+  let (instruction, call_sites) = own located
+  let is_call = instruction.is_call()
+  let (operands, fixed, clobbers, words, stack) = own instruction
+  SeparatedStep(
+    operands: registers.Step(
+      registers: own operands, places: [], own fixed, clobbers,
+    ),
+    code: machine.CodeStep(own words, own call_sites, own stack, is_call),
+  )
+}
+
+fn forget_register(test: machine.Test[registers.VirtualRegister]) -> machine.Test[Unit] {
+  match test {
+    OnFlags(condition) => machine.Test.OnFlags(condition)
+    OnZero(size, is_zero, ..) => machine.Test.OnZero(register: Unit, size, is_zero)
+    OnBit(bit, is_set, ..) => machine.Test.OnBit(register: Unit, bit, is_set)
+  }
+}
+
+internal type SeparatedBlock(operands: registers.Block, code: machine.CodeBlock, constants: List[block_drafts.BlockConstant])
+
+internal fn separate_block(
+  block: own machine.MachineBlock, rematerializable: Map[registers.VirtualRegister, List[machine.Word]],
+) -> SeparatedBlock {
+  let reads = list_exit_reads(block.exit)
+  let (parameters, code: located, exit, region) = own block
+  var steps: List[registers.Step] = []
+  var code: List[machine.CodeStep] = []
+  var constants: List[block_drafts.BlockConstant] = []
+  for instruction in own located {
+    if rematerializable_module.find_constant(instruction.instruction, rematerializable) is Some(register) {
+      let (words, stack, ..) = own instruction.instruction
+      let value = machine.Constant(own words, own stack)
+      mut constants.push(block_drafts.BlockConstant(register, own value, before_step: steps.length()))
+      continue
+    }
+    let (operands, code: step) = separate_instruction(own instruction)
+    mut steps.push(own operands)
+    mut code.push(own step)
+  }
+  let operands, code_exit = match own exit {
+    Goto(target, arguments) => {
+      let successor = registers.Successor(block: target, own arguments)
+      (registers.Block.jump(own parameters, own steps, own successor, region), machine.CodeExit.Goto(target))
+    }
+    Conditional(test, yes, no) => {
+      let successors = [
+        registers.Successor(block: yes, arguments: []),
+        registers.Successor(block: no, arguments: []),
+      ]
+      (
+        registers.Block.branch(own parameters, own steps, reads, own successors, region),
+        machine.CodeExit.Conditional(test: forget_register(test), yes, no),
+      )
+    }
+    Order(equal, below, above) => {
+      let successors = [equal, below, above].map(fn(target) { registers.Successor(block: target, arguments: []) })
+      (
+        registers.Block.branch(own parameters, own steps, reads, own successors, region),
+        machine.CodeExit.Order(equal, below, above),
+      )
+    }
+    Table(targets, landings, ..) => {
+      let successors = landings.map(fn(target) { registers.Successor(block: target, arguments: []) })
+      (
+        registers.Block.branch(own parameters, own steps, reads, own successors, region),
+        machine.CodeExit.Table(own targets),
+      )
+    }
+    Leave(operands) => {
+      mut steps.push(registers.Step(registers: [], places: [], fixed: own operands, clobbers: 0))
+      (registers.Block.leave(own parameters, own steps, region), machine.CodeExit.Leave)
+    }
+    TailCall(target, operands, clobbers) => {
+      mut steps.push(registers.Step(registers: [], places: [], fixed: own operands, clobbers))
+      (registers.Block.leave(own parameters, own steps, region), machine.CodeExit.TailCall(own target, is_long: false))
+    }
+    Stop(traps) => (registers.Block.leave(own parameters, own steps, region), machine.CodeExit.Stop(traps))
+  }
+  SeparatedBlock(own operands, code: machine.CodeBlock(steps: own code, exit: own code_exit), own constants)
+}
+
+internal type Separation(problem: registers.Problem, code: List[machine.CodeBlock], constants: List[Option[machine.Constant]])
+
+internal fn separate(program: own machine.Program, callee_saved: UInt64) -> Option[Separation] {
+  let (classes, rematerializable, blocks, regions, ..) = own program
+  var operands: List[registers.Block] = []
+  var code: List[machine.CodeBlock] = []
+  var needs: List[registers.Need] = []
+  var homes: List[Option[registers.Constant]] = List.filled(None, count: classes.length())
+  var constants: List[Option[machine.Constant]] = List.filled(None, count: classes.length())
+  for block in own blocks {
+    let (operands: described, code: separated, constants: defined) = separate_block(own block, rematerializable)
+    let index = code.length()
+    for (register, value: constant, before_step) in own defined {
+      let home = mut homes.get_mut(register.index)?
+      if home is Some(_) {
+        return None
+      }
+      home = Some(
+        registers.Constant(
+          home: registers.MovePoint(block: index, before_step),
+          exposes_stack: constant.stack is Exposed,
+        ),
+      )
+      let value = mut constants.get_mut(register.index)?
+      value = Some(own constant)
+    }
+    mut needs.push(stack_frame.describe_need(separated))
+    mut operands.push(own described)
+    mut code.push(own separated)
+  }
+  Some(
+    Separation(
+      problem: registers.Problem(
+        own classes,
+        constants: own homes,
+        blocks: own operands,
+        general: conventions.general_registers,
+        floating_point: conventions.float_registers,
+        callee_saved,
+        own needs,
+        own regions,
+      ),
+      own code,
+      own constants,
+    ),
+  )
+}
+
+internal fn render_steps(
+  steps: own List[machine.CodeStep],
+  block: UInt64,
+  locations: List[registers.StepLocations],
+  insertions: List[registers.InsertedTransfers],
+  constants: List[Option[machine.Constant]],
+  spill_offsets: List[frame_layout.Offset],
+  is_framed: Bool,
+) -> Option[List[RenderedWord]]
+{
+  var words: List[RenderedWord] = []
+  var index: UInt64 = 0
+  for step in own steps {
+    mut words.append(
+      render_transfers(insertions, constants, registers.MovePoint(block, before_step: index), spill_offsets)?,
+    )
+    let assigned = locations.get(index)?.registers
+    var call_sites = own step.call_sites
+    let frameless_bits = if !is_framed && step.stack is CallerArea(bits) { Some(bits?) } else { None }
+    for word in own step.words {
+      let bits = machine.encode_fields(frameless_bits.unwrap_or(word.bits), word.fields, assigned)?
+      mut words.push(RenderedWord(bits, reference: own word.reference, call_sites: own call_sites))
+      call_sites = []
+    }
+    index = integers.checked_add(index, 1)?
+  }
+  mut words.append(
+    render_transfers(insertions, constants, registers.MovePoint(block, before_step: index), spill_offsets)?,
+  )
+  Some(own words)
+}
+
+internal fn render_exit_register(exit: machine.CodeExit, locations: List[registers.StepLocations]) -> Option[UInt32]
+  ensures result is Some(register) ==> register < 32
+{
+  if exit.reads_register() { Some(machine.register_number(locations.last()?.registers.first()?)) } else { Some(0) }
+}
+
+fn render_transfers(
+  insertions: List[registers.InsertedTransfers],
+  constants: List[Option[machine.Constant]],
+  point: registers.MovePoint,
+  spill_offsets: List[frame_layout.Offset],
+) -> Option[List[RenderedWord]]
+{
+  var words: List[RenderedWord] = []
+  if registers.find_transfers(insertions, point) is Some(index) {
+    for transfer in insertions[index].transfers {
+      match transfer {
+        Copy(move) => {
+          for bits in emission.encode_move(move, spill_offsets)? {
+            mut words.push(RenderedWord(bits, reference: None, call_sites: []))
+          }
+        }
+        Rematerialize(register, target) => {
+          let constant = (constants.get(register.index)?)?
+          for word in constant.words {
+            let bits = word.encode([target])?
+            mut words.push(RenderedWord(bits, reference: copy word.reference, call_sites: []))
+          }
+        }
+      }
+    }
+  }
+  Some(own words)
+}
+
+fn expand_block(
+  rendered: List[RenderedBlock],
+  destinations: List[UInt64],
+  described: List[block_layout.Block],
+  index: UInt64,
+  next: Option[UInt64],
+  measure: fn(UInt64) -> UInt64,
+) -> List[Ending]
+  requires index < rendered.length()
+{
+  let block = rendered[index]
+  expand_exit(
+    block.exit,
+    register: block.exit_register,
+    next,
+    resolve: fn(target) { (copy destinations.get(target)).unwrap_or(target) },
+    is_colder: fn(first, second) { block_layout.is_colder(described, first, second) },
+    measure,
+  )
+}
+
+fn find_latest_starts(
+  rendered: List[RenderedBlock],
+  arranged: List[UInt64],
+  destinations: List[UInt64],
+  described: List[block_layout.Block],
+) -> Option[Map[UInt64, UInt64]]
+  requires forall i in 0..arranged.length() => arranged[i] < rendered.length()
+{
+  var starts: Map[UInt64, UInt64] = [:]
+  var position: UInt64 = 0
+  for index in arranged {
+    mut starts.insert(index, position)
+    let endings = expand_block(rendered, destinations, described, index, next: None, measure: fn(_) { UInt64.maximum })
+    position = integers.checked_add(integers.checked_add(position, rendered[index].words.length())?, endings.length())?
+  }
+  Some(own starts)
+}
+
+fn find_distance(starts: Map[UInt64, UInt64], source: UInt64, target: UInt64, source_length: UInt64) -> UInt64 {
+  match starts.get(source), starts.get(target) {
+    Some(first), Some(second) => {
+      let distance = if first < second { second - first } else { first - second }
+      integers.checked_add(distance, source_length).unwrap_or(UInt64.maximum)
+    }
+    _, _ => UInt64.maximum
+  }
+}
+
+internal fn place_blocks(
+  rendered: List[RenderedBlock],
+  layout: block_layout.Layout,
+  described: List[block_layout.Block],
+) -> Option[List[PlacedBlock]]
+  requires forall i in 0..layout.order.length() => layout.order[i] < rendered.length()
+  ensures result is Some(placed) ==> (forall i in 0..placed.length() => placed[i].block < rendered.length())
+{
+  let (destinations, order: arranged) = layout
+  let latest_starts = find_latest_starts(rendered, arranged, destinations, described)?
+  var placed: List[PlacedBlock] = []
+  var start: UInt64 = 0
+  for position, block in arranged.enumerate()
+    invariant forall i in 0..placed.length() => placed[i].block < rendered.length()
+  {
+    let next = copy arranged.get(position + 1)
+    let length = rendered[block].words.length()
+    let source_length = integers.checked_add(
+      length,
+      expand_block(rendered, destinations, described, index: block, next: None, measure: fn(_) {
+        UInt64.maximum
+      }).length(),
+    )?
+    let endings = expand_block(rendered, destinations, described, index: block, next, measure: fn(target) {
+      find_distance(latest_starts, source: block, target, source_length)
+    })
+    let end = integers.checked_add(integers.checked_add(start, length)?, endings.length())?
+    mut placed.push(PlacedBlock(block, own endings, start))
+    start = end
+  }
+  Some(own placed)
+}
+
+internal fn Assembly.push_ending(
+  mut self,
+  ending: Ending,
+  starts: Map[UInt64, UInt64],
+  function: symbol.Symbol,
+) -> Option[Unit] {
+  let position = self.bytes.length() / 4
+  match ending {
+    Fixed(bits) => mut self.push(bits)
+    Reference(bits, reference) => mut self.push_reference(bits, reference)
+    Branch(bits, field, target) => {
+      let distance = integers.wrapping_add(starts.get(target)?, machine.find_twos_complement(position))
+      mut self.push(bits | field.encode(distance))
+    }
+    PageHigh(target) => {
+      let addend = integers.wrapping_multiply(starts.get(target)?, 4).to_signed_bits()
+      mut self.push_reference(
+        machine.page_address | stack_frame.address_scratch,
+        machine.WordReference(field: object.Field.Arm64PageHigh21, target: symbol.Referent.Defined(function), addend),
+      )
+    }
+    PageLow(target) => {
+      let addend = integers.wrapping_multiply(starts.get(target)?, 4).to_signed_bits()
+      mut self.push_reference(
+        machine.add_immediate | (stack_frame.address_scratch << 5) | stack_frame.address_scratch,
+        machine.WordReference(field: object.Field.Arm64PageLow12(scale: 0), target: symbol.Referent.Defined(function), addend),
+      )
+    }
+    TableEntry(index, target) => {
+      let table = integers.checked_subtract(position, index)?
+      let distance = integers.wrapping_multiply(
+        integers.wrapping_add(starts.get(target)?, machine.find_twos_complement(table)),
+        4,
+      )
+      mut self.push(integers.from_integer[UInt32, UInt64](distance % 0x1_0000_0000))
+    }
+  }
+  Some(Unit)
+}
+
+internal fn render_crossing(frame: frame_layout.Frame, crossing: Option[registers.Crossing]) -> List[RenderedWord] {
+  let words = match crossing {
+    Some(Enter(is_restored)) => stack_frame.encode_prologue(frame, is_restored)
+    Some(Leave) => stack_frame.encode_restore_frame(frame)
+    None => []
+  }
+  words.map(fn(bits) { RenderedWord(bits, reference: None, call_sites: []) })
+}
+
+type AccessKind =
+  | Word32
+  | Word64
+  | Float32
+  | Float64
+  | Vector128
+
+fn AccessKind.bytes(self) -> Int64
+  ensures result == 4 || result == 8 || result == 16
+  cost time O(1)
+{
+  match self {
+    Word32 | Float32 => 4
+    Word64 | Float64 => 8
+    Vector128 => 16
+  }
+}
+
+fn AccessKind.is_float(self) -> Bool
+  cost time O(1)
+{
+  match self {
+    Word32 | Word64 => false
+    Float32 | Float64 | Vector128 => true
+  }
+}
+
+internal let load_pair_word64: UInt32 = 0xA940_0000
+let store_pair_word64: UInt32 = 0xA900_0000
+
+fn AccessKind.pair_opcode(self, is_load: Bool) -> UInt32
+  cost time O(1)
+{
+  match self, is_load {
+    Word32, false => 0x2900_0000
+    Word32, true => 0x2940_0000
+    Word64, false => store_pair_word64
+    Word64, true => load_pair_word64
+    Float32, false => 0x2D00_0000
+    Float32, true => 0x2D40_0000
+    Float64, false => 0x6D00_0000
+    Float64, true => 0x6D40_0000
+    Vector128, false => 0xAD00_0000
+    Vector128, true => 0xAD40_0000
+  }
+}
+
+type WordAccess(kind: AccessKind, is_load: Bool, register: UInt32, base: UInt32, offset: Int64)
+
+fn decode_word_access(bits: UInt32) -> Option[WordAccess]
+  ensures result is Some(access) ==>
+    access.register < 32 && access.base < 32 && -256 <= access.offset && access.offset <= 65520
+{
+  let register = bits & 0x1F
+  let base = (bits >> 5) & 0x1F
+  let unsigned_opcode = bits & 0xFFC0_0000
+  let unsigned_kind = match unsigned_opcode {
+    0xB900_0000 => Some((AccessKind.Word32, false))
+    0xB940_0000 => Some((AccessKind.Word32, true))
+    0xF900_0000 => Some((AccessKind.Word64, false))
+    0xF940_0000 => Some((AccessKind.Word64, true))
+    0xBD00_0000 => Some((AccessKind.Float32, false))
+    0xBD40_0000 => Some((AccessKind.Float32, true))
+    0xFD00_0000 => Some((AccessKind.Float64, false))
+    0xFD40_0000 => Some((AccessKind.Float64, true))
+    0x3D80_0000 => Some((AccessKind.Vector128, false))
+    0x3DC0_0000 => Some((AccessKind.Vector128, true))
+    _ => None
+  }
+  if unsigned_kind is Some((kind, is_load)) {
+    let scaled = integers.from_integer[Int64, UInt32]((bits >> 10) & 0xFFF)
+    return Some(WordAccess(kind, is_load, register, base, offset: scaled * kind.bytes()))
+  }
+  let unscaled_opcode = bits & 0xFFE0_0C00
+  let unscaled_kind = match unscaled_opcode {
+    0xB800_0000 => Some((AccessKind.Word32, false))
+    0xB840_0000 => Some((AccessKind.Word32, true))
+    0xF800_0000 => Some((AccessKind.Word64, false))
+    0xF840_0000 => Some((AccessKind.Word64, true))
+    0xBC00_0000 => Some((AccessKind.Float32, false))
+    0xBC40_0000 => Some((AccessKind.Float32, true))
+    0xFC00_0000 => Some((AccessKind.Float64, false))
+    0xFC40_0000 => Some((AccessKind.Float64, true))
+    0x3C80_0000 => Some((AccessKind.Vector128, false))
+    0x3CC0_0000 => Some((AccessKind.Vector128, true))
+    _ => None
+  }
+  if unscaled_kind is Some((kind, is_load)) {
+    let raw = integers.from_integer[Int64, UInt32]((bits >> 12) & 0x1FF)
+    let offset = if raw >= 256 { raw - 512 } else { raw }
+    return Some(WordAccess(kind, is_load, register, base, offset))
+  }
+  None
+}
+
+fn encode_word_pair(kind: AccessKind, is_load: Bool, first: UInt32, second: UInt32, base: UInt32, offset: Int64) -> UInt32
+  requires first < 32 && second < 32 && base < 32
+  requires -64 * kind.bytes() <= offset && offset <= 63 * kind.bytes() && offset % kind.bytes() == 0
+{
+  let opcode = kind.pair_opcode(is_load)
+  let scaled = (offset / kind.bytes()).to_unsigned_bits() % 128
+  opcode | (integers.from_integer[UInt32, UInt64](scaled) << 15) | (second << 10) | (base << 5) | first
+}
+
+fn fuse_pair_words(first: RenderedWord, second: RenderedWord) -> Option[UInt32] {
+  if first.reference is Some(_)
+    || !first.call_sites.is_empty()
+    || second.reference is Some(_)
+    || !second.call_sites.is_empty()
+  {
+    return None
+  }
+  let earlier = decode_word_access(first.bits)?
+  let later = decode_word_access(second.bits)?
+  if earlier.kind != later.kind || earlier.is_load != later.is_load || earlier.base != later.base {
+    return None
+  }
+  if earlier.is_load && (earlier.register == later.register || (!earlier.kind.is_float() && earlier.register == earlier.base)) {
+    return None
+  }
+  let stride = earlier.kind.bytes()
+  let (low_offset, low_register, high_register) = if later.offset == earlier.offset + stride {
+    (earlier.offset, earlier.register, later.register)
+  } else if earlier.offset == later.offset + stride {
+    (later.offset, later.register, earlier.register)
+  } else {
+    return None
+  }
+  if low_offset < -64 * stride || low_offset > 63 * stride || low_offset % stride != 0 {
+    return None
+  }
+  Some(
+    encode_word_pair(
+      earlier.kind,
+      earlier.is_load,
+      first: low_register,
+      second: high_register,
+      base: earlier.base,
+      offset: low_offset,
+    ),
+  )
+}
+
+internal fn fuse_adjacent_pairs(words: List[RenderedWord]) -> List[RenderedWord] {
+  var fused: List[RenderedWord] = []
+  var index: UInt64 = 0
+  while index < words.length()
+    decreases words.length() - index
+  {
+    if words.length() - index >= 2 && fuse_pair_words(words[index], words[index + 1]) is Some(combined) {
+      mut fused.push(RenderedWord(bits: combined, reference: None, call_sites: []))
+      index = index + 2
+    } else {
+      mut fused.push(copy words[index])
+      index = index + 1
+    }
+  }
+  fused
+}
+
+internal let branch: UInt32 = 0x1400_0000
+let branch_if_zero: UInt32 = 0x3400_0000
+internal let branch_if_nonzero: UInt32 = 0x3500_0000
+let branch_if_clear: UInt32 = 0x3600_0000
+let branch_if_set: UInt32 = 0x3700_0000
+internal let break_point: UInt32 = 0xD420_0020
+internal let find_table: UInt32 = 0x1000_0090
+internal let load_table_entry: UInt32 = 0xB8A0_7A11
+internal let add_table_entry: UInt32 = 0x8B11_0210
+internal let branch_to_scratch: UInt32 = 0xD61F_0200
+
+internal type BranchField = Wide | Medium | Short
+
+internal type Ending =
+  | Fixed(bits: UInt32)
+  | Reference(bits: UInt32, reference: machine.WordReference)
+  | Branch(bits: UInt32, field: BranchField, target: UInt64)
+  | PageHigh(target: UInt64)
+  | PageLow(target: UInt64)
+  | TableEntry(index: UInt64, target: UInt64)
+
+fn BranchField.reach(self) -> UInt64
+  cost time O(1)
+{
+  match self {
+    Wide => 0x200_0000
+    Medium => 0x4_0000
+    Short => 0x2000
+  }
+}
+
+internal fn BranchField.encode(self, distance: UInt64) -> UInt32
+  cost time O(1)
+{
+  match self {
+    Wide => integers.from_integer[UInt32, UInt64](distance % 0x400_0000)
+    Medium => integers.from_integer[UInt32, UInt64](distance % 0x8_0000) << 5
+    Short => integers.from_integer[UInt32, UInt64](distance % 0x4000) << 5
+  }
+}
+
+type EncodedTest(taken: UInt32, inverted: UInt32, field: BranchField)
+
+fn encode_test(test: machine.Test[Unit], register: UInt32) -> EncodedTest {
+  match test {
+    OnFlags(condition) => EncodedTest(
+      taken: machine.branch_on_condition | condition.code,
+      inverted: machine.branch_on_condition | condition.inverted().code,
+      field: BranchField.Medium,
+    )
+    OnZero(size, is_zero, ..) => {
+      let when_zero = size.bits() | branch_if_zero | register
+      let when_nonzero = size.bits() | branch_if_nonzero | register
+      EncodedTest(
+        taken: if is_zero { when_zero } else { when_nonzero },
+        inverted: if is_zero { when_nonzero } else { when_zero },
+        field: BranchField.Medium,
+      )
+    }
+    OnBit(bit, is_set, ..) => {
+      let position = ((bit / 32) << 31) | ((bit % 32) << 19) | register
+      EncodedTest(
+        taken: position | (if is_set { branch_if_set } else { branch_if_clear }),
+        inverted: position | (if is_set { branch_if_clear } else { branch_if_set }),
+        field: BranchField.Short,
+      )
+    }
+  }
+}
+
+internal fn jump_to(target: UInt64, distance: UInt64) -> List[Ending]
+  ensures 1 <= result.length() && result.length() <= 3
+{
+  if distance < BranchField.Wide.reach() {
+    [Ending.Branch(bits: branch, field: BranchField.Wide, target)]
+  } else {
+    [Ending.PageHigh(target), Ending.PageLow(target), Ending.Fixed(branch_to_scratch)]
+  }
+}
+
+fn branch_to(test: EncodedTest, target: UInt64, distance: UInt64) -> List[Ending] {
+  if distance < test.field.reach() {
+    return [Ending.Branch(bits: test.taken, field: test.field, target)]
+  }
+  let jump = jump_to(target, distance)
+  var endings = [Ending.Fixed(test.inverted | test.field.encode(jump.length() + 1))]
+  mut endings.append(own jump)
+  endings
+}
+
+fn EncodedTest.negate(self) -> EncodedTest {
+  EncodedTest(taken: self.inverted, inverted: self.taken, field: self.field)
+}
+
+fn branch_between(
+  test: EncodedTest,
+  taken: UInt64,
+  skipped: UInt64,
+  next: Option[UInt64],
+  is_colder: fn(UInt64, UInt64) -> Bool,
+  measure: fn(UInt64) -> UInt64,
+) -> List[Ending] {
+  match block_layout.orient_branch(yes: taken, no: skipped, next, is_colder) {
+    FallThrough => []
+    Jump(target) => jump_to(target, distance: measure(target))
+    Test(target, is_negated, otherwise) => {
+      var endings = branch_to(if is_negated { test.negate() } else { test }, target, distance: measure(target))
+      if otherwise is Some(continued) { mut endings.append(jump_to(continued, distance: measure(continued))) }
+      endings
+    }
+  }
+}
+
+internal fn expand_exit(
+  exit: machine.CodeExit,
+  register: UInt32,
+  next: Option[UInt64],
+  resolve: fn(UInt64) -> UInt64,
+  is_colder: fn(UInt64, UInt64) -> Bool,
+  measure: fn(UInt64) -> UInt64,
+) -> List[Ending] {
+  match exit {
+    Goto(target) => {
+      let destination = resolve(target)
+      if next == Some(destination) { [] } else { jump_to(destination, distance: measure(destination)) }
+    }
+    Conditional(test, yes, no) =>
+      branch_between(encode_test(test, register), taken: resolve(yes), skipped: resolve(no), next, is_colder, measure)
+    Order(equal, below, above) => {
+      let on_flags = fn(condition: machine.Condition) { encode_test(machine.Test.OnFlags(condition), register) }
+      let matching = resolve(equal)
+      let lower = resolve(below)
+      let higher = resolve(above)
+      if next == Some(matching) {
+        var endings = branch_to(on_flags(machine.unsigned_lower), target: lower, distance: measure(lower))
+        mut endings.append(branch_to(on_flags(machine.unsigned_higher), target: higher, distance: measure(higher)))
+        return endings
+      }
+      var endings = branch_to(on_flags(machine.equal), target: matching, distance: measure(matching))
+      mut endings.append(
+        branch_between(on_flags(machine.unsigned_lower), taken: lower, skipped: higher, next, is_colder, measure),
+      )
+      endings
+    }
+    Table(targets) => {
+      var endings = [
+        Ending.Fixed(find_table),
+        Ending.Fixed(load_table_entry | (register << 16)),
+        Ending.Fixed(add_table_entry),
+        Ending.Fixed(branch_to_scratch),
+      ]
+      for index, target in targets.enumerate() {
+        mut endings.push(Ending.TableEntry(index, target: resolve(target)))
+      }
+      endings
+    }
+    Leave => [Ending.Fixed(stack_frame.return_to_caller)]
+    TailCall(target, is_long) => {
+      var endings: List[Ending] = []
+      match target {
+        Symbol(referent) if !is_long => mut endings.push(
+          Ending.Reference(
+            bits: branch,
+            reference: machine.WordReference(field: object.Field.Arm64Branch26, target: copy referent, addend: 0),
+          ),
+        )
+        Symbol(referent) => {
+          let is_defined = referent is Defined(_)
+          let low_bits = if is_defined { machine.add_immediate } else { machine.load_word64 }
+          let scale: UInt8 = if is_defined { 0 } else { machine.word64_shift }
+          mut endings.push(
+            Ending.Reference(
+              bits: machine.page_address | stack_frame.address_scratch,
+              reference: machine.WordReference(field: object.Field.Arm64PageHigh21, target: copy referent, addend: 0),
+            ),
+          )
+          mut endings.push(
+            Ending.Reference(
+              bits: low_bits | (stack_frame.address_scratch << machine.first_field) | stack_frame.address_scratch,
+              reference: machine.WordReference(field: object.Field.Arm64PageLow12(scale), target: copy referent, addend: 0),
+            ),
+          )
+          mut endings.push(Ending.Fixed(branch_to_scratch))
+        }
+        Indirect => mut endings.push(Ending.Fixed(machine.branch_to_tail_register))
+      }
+      endings
+    }
+    Stop(traps) => if traps { [Ending.Fixed(break_point)] } else { [] }
+  }
+}
+
+fn lengthen_call(reference: own machine.WordReference, call_sites: own List[ssa.Origin]) -> List[RenderedWord] {
+  let (target, addend, ..) = own reference
+  let is_defined = target is Defined(_)
+  let low_bits = if is_defined { machine.add_immediate } else { machine.load_word64 }
+  let scale: UInt8 = if is_defined { 0 } else { machine.word64_shift }
+  [
+    RenderedWord(
+      bits: machine.page_address | stack_frame.address_scratch,
+      reference: Some(machine.WordReference(field: object.Field.Arm64PageHigh21, target: copy target, addend)),
+      call_sites: [],
+    ),
+    RenderedWord(
+      bits: low_bits | (stack_frame.address_scratch << machine.first_field) | stack_frame.address_scratch,
+      reference: Some(machine.WordReference(field: object.Field.Arm64PageLow12(scale), own target, addend)),
+      call_sites: [],
+    ),
+    RenderedWord(
+      bits: machine.branch_with_link_to_register | (stack_frame.address_scratch << machine.first_field),
+      reference: None,
+      own call_sites,
+    ),
+  ]
+}
+
+internal fn lengthen_calls(words: own List[RenderedWord]) -> List[RenderedWord] {
+  var lengthened: List[RenderedWord] = []
+  for (bits, reference, call_sites) in own words {
+    match own reference {
+      Some(branch_reference) if branch_reference.field is Arm64Branch26 =>
+        mut lengthened.append(lengthen_call(own branch_reference, own call_sites))
+      other => mut lengthened.push(RenderedWord(bits, reference: own other, own call_sites))
+    }
+  }
+  lengthened
+}
+
+fn exceeds_length(rendered: List[RenderedBlock], limit: UInt64) -> Bool {
+  var remaining = limit
+  for block in rendered {
+    let endings = expand_exit(
+      block.exit,
+      register: block.exit_register,
+      next: None,
+      resolve: fn(target) { target },
+      is_colder: fn(_, _) { false },
+      measure: fn(_) { UInt64.maximum },
+    )
+    for length in [block.words.length(), endings.length()] {
+      if length > remaining / 4 {
+        return true
+      }
+      remaining -= 4 * length
+    }
+  }
+  false
+}
+
+internal fn reach_callees(rendered: own List[RenderedBlock], limit: UInt64) -> List[RenderedBlock]
+  ensures result.length() == old(rendered.length())
+{
+  if !exceeds_length(rendered, limit) {
+    return own rendered
+  }
+  var reaching: List[RenderedBlock] = []
+  for (words, exit, exit_register) in own rendered
+    invariant reaching.length() == visited.length()
+  {
+    let lengthened_exit = match own exit {
+      TailCall(target, ..) => machine.CodeExit.TailCall(own target, is_long: true)
+      other => own other
+    }
+    mut reaching.push(RenderedBlock(words: lengthen_calls(own words), exit: own lengthened_exit, exit_register))
+  }
+  reaching
+}

@@ -3,329 +3,25 @@ use core.constant_value
 use core.identity
 use core.types
 use diagnostics.type_display
+use evaluator.buffers
+use evaluator.scalars
+use evaluator.values
 use evaluator.vectors
+use mir.constructors
 use mir.mir
+use mir.signature as callable
 use operations
 use specialization
 use standard.math
-use standard.numbers.float_math as floats
 use standard.numbers.integers
 use standard.ordering
-use standard.ordering as order
 use standard_library.intrinsic
 use standard_library.well_known
 use support.big_integers
 use support.language
 use support.source
 use type_properties
-
-fn extract_uint64(value: RuntimeValue) -> UInt64
-  uses Panic
-{
-  let (kind, number) = require_integer(value)
-  kind.unsigned_bits(number)
-}
-
-fn extract_uint8(value: RuntimeValue) -> UInt8
-  uses Panic
-{
-  integers.from_integer[UInt8, UInt64](extract_uint64(value) & 255)
-}
-
-fn make_uint64_value(value: UInt64) -> RuntimeValue {
-  RuntimeValue.Integer(kind: types.uint64_bits, value: math.BigInteger.from_integer(value))
-}
-
-fn require_storage(value: RuntimeValue) -> (view List[RuntimeValue], UInt64)
-  uses Panic
-  views value
-  cost time O(1)
-{
-  match value {
-    Storage(elements, capacity) => (elements, capacity)
-    _ => Panic.crash("Evaluator: expected Storage argument")
-  }
-}
-
-fn compare_byte_storages(left: List[RuntimeValue], right: List[RuntimeValue]) -> Int8
-  uses Panic
-{
-  let shared = ordering.min(left.length(), right.length())
-  for index in 0..shared {
-    let left_byte = extract_uint8(left[index])
-    let right_byte = extract_uint8(right[index])
-    if left_byte < right_byte {
-      return -1
-    } else if left_byte > right_byte {
-      return 1
-    }
-  }
-  if left.length() < right.length() {
-    -1
-  } else if left.length() > right.length() {
-    1
-  } else {
-    0
-  }
-}
-
-fn eval_pure_buffer_intrinsic(
-  operation: intrinsic.Buffer.CompareBytes
-    | intrinsic.Buffer.FindByte
-    | intrinsic.Buffer.StorageEmpty
-    | intrinsic.Buffer.StorageWithCapacity
-    | intrinsic.Buffer.StorageLength
-    | intrinsic.Buffer.StorageCapacity
-    | intrinsic.Buffer.StorageFromArray
-    | intrinsic.Buffer.ArrayFilled
-    | intrinsic.Buffer.StorageRange
-    | intrinsic.Buffer.StorageAs
-    | intrinsic.Buffer.StorageAddress
-    | intrinsic.Buffer.StorageAt,
-  type_arguments: List[types.Type],
-  arguments: List[view RuntimeValue],
-) -> Result[RuntimeValue, Stop]
-  uses Panic
-{
-  match operation {
-    CompareBytes => {
-      let (left, _) = require_storage(arguments[0])
-      let (right, _) = require_storage(arguments[1])
-      Ok(RuntimeValue.Integer(kind: types.int8_bits, value: math.BigInteger.from_integer(compare_byte_storages(left, right))))
-    }
-    FindByte => {
-      let (elements, _) = require_storage(arguments[0])
-      let needle = extract_uint8(arguments[1])
-      for index, element in elements.enumerate() {
-        if extract_uint8(element) == needle {
-          return Ok(make_uint64_value(index))
-        }
-      }
-      Ok(make_uint64_value(elements.length()))
-    }
-    StorageEmpty => Ok(RuntimeValue.Storage(elements: [], capacity: 0))
-    StorageWithCapacity => Ok(RuntimeValue.Storage(elements: [], capacity: extract_uint64(arguments[0])))
-    StorageLength => {
-      let (elements, _) = require_storage(arguments[0])
-      Ok(make_uint64_value(elements.length()))
-    }
-    StorageCapacity => {
-      let (_, capacity) = require_storage(arguments[0])
-      Ok(make_uint64_value(capacity))
-    }
-    StorageFromArray => match arguments[0] {
-      Array(elements) => Ok(RuntimeValue.Storage(elements: copy elements, capacity: elements.length()))
-      _ => Panic.crash("Evaluator: StorageFromArray requires Array argument")
-    }
-    ArrayFilled => {
-      let Some(Array(length: count, ..)) = type_arguments.get(0) else {
-        Panic.crash("Evaluator: ArrayFilled missing array type argument")
-      }
-      var elements: List[RuntimeValue] = List.with_capacity(count)
-      for _ in 0..count {
-        mut elements.push(copy arguments[0])
-      }
-      Ok(RuntimeValue.Array(own elements))
-    }
-    StorageRange => {
-      let (elements, _) = require_storage(arguments[0])
-      let start = extract_uint64(arguments[1])
-      let stop = extract_uint64(arguments[2])
-      if start > stop || stop > elements.length() {
-        return Err(Stop.Panicked(message: "range out of bounds"))
-      }
-      Ok(RuntimeValue.Storage(elements: copy elements[start..stop], capacity: stop - start))
-    }
-    StorageAs => {
-      let _ = require_storage(arguments[0])
-      Ok(
-        RuntimeValue.Construct(
-          variant: None,
-          fields: [RuntimeField(field: types.FieldIndex(index: 0), value: copy arguments[0])],
-        ),
-      )
-    }
-    StorageAt => {
-      let (elements, _) = require_storage(arguments[0])
-      let index = extract_uint64(arguments[1])
-      if index >= elements.length() {
-        return Err(Stop.Panicked(message: "index out of bounds"))
-      }
-      Ok(copy elements[index])
-    }
-    StorageAddress => Err(Stop.Panicked(message: "storage address is not available during constant evaluation"))
-  }
-}
-
-fn eval_mutating_buffer_intrinsic(
-  operation: intrinsic.Buffer.StorageSetCapacity
-    | intrinsic.Buffer.StorageLengthen
-    | intrinsic.Buffer.StorageShorten
-    | intrinsic.Buffer.StoragePush
-    | intrinsic.Buffer.StoragePop
-    | intrinsic.Buffer.StorageInsert
-    | intrinsic.Buffer.StorageRemove
-    | intrinsic.Buffer.StorageSwap,
-  storage_value: own RuntimeValue,
-  arguments: List[RuntimeValue],
-) -> Result[PathUpdateResult[RuntimeValue], Stop]
-  uses Panic
-{
-  var (elements, capacity) = match own storage_value {
-    Storage(elements, capacity) => (own elements, capacity)
-    _ => Panic.crash("Evaluator: mutating buffer intrinsic requires Storage target")
-  }
-  let result = match operation {
-    StorageSetCapacity => {
-      let new_capacity = extract_uint64(arguments[0])
-      if new_capacity < elements.length() {
-        return Err(Stop.Panicked(message: "a storage's capacity set to less than its length"))
-      }
-      capacity = new_capacity
-      RuntimeValue.Unit
-    }
-    StorageLengthen => {
-      let amount = extract_uint64(arguments[0])
-      if amount > capacity - elements.length() {
-        return Err(Stop.Panicked(message: "a storage lengthened to more than its capacity"))
-      }
-      for _ in 0..amount {
-        mut elements.push(RuntimeValue.Uninitialized)
-      }
-      RuntimeValue.Unit
-    }
-    StorageShorten => {
-      let new_length = extract_uint64(arguments[0])
-      if new_length > elements.length() {
-        return Err(Stop.Panicked(message: "a storage shortened to more than its length"))
-      }
-      mut elements.truncate(new_length)
-      RuntimeValue.Unit
-    }
-    StoragePush => {
-      if elements.length() >= capacity {
-        return Err(Stop.Panicked(message: "an element pushed to a storage that has no room"))
-      }
-      mut elements.push(copy arguments[0])
-      RuntimeValue.Unit
-    }
-    StoragePop => match mut elements.try_pop() {
-      Some(removed) => own removed
-      None => return Err(Stop.Panicked(message: "an element popped from an empty storage"))
-    }
-    StorageInsert => {
-      let index = extract_uint64(arguments[0])
-      if index > elements.length() {
-        return Err(Stop.Panicked(message: "index out of bounds"))
-      }
-      if elements.length() >= capacity {
-        return Err(Stop.Panicked(message: "an element inserted into a storage that has no room"))
-      }
-      mut elements.insert_at(index, item: copy arguments[1])
-      RuntimeValue.Unit
-    }
-    StorageRemove => {
-      let index = extract_uint64(arguments[0])
-      if index >= elements.length() {
-        return Err(Stop.Panicked(message: "index out of bounds"))
-      }
-      mut elements.remove_at(index)
-    }
-    StorageSwap => {
-      let first = extract_uint64(arguments[0])
-      let second = extract_uint64(arguments[1])
-      if first >= elements.length() || second >= elements.length() {
-        return Err(Stop.Panicked(message: "index out of bounds"))
-      }
-      mut elements.swap(first, second)
-      RuntimeValue.Unit
-    }
-  }
-  Ok(PathUpdateResult(updated: RuntimeValue.Storage(elements: own elements, capacity: capacity), output: own result))
-}
-
-fn read_lanes(value: RuntimeValue) -> view List[RuntimeValue]
-  uses Panic
-{
-  let Array(elements) = value else { Panic.crash("Evaluator: expected a vector") }
-  elements
-}
-
-fn find_vector_range(length: UInt64, offset: UInt64, lane_count: UInt64) -> Result[UInt64, Stop] {
-  match integers.checked_add(offset, lane_count) {
-    Some(end) if end <= length => Ok(end)
-    _ => Err(Stop.Panicked(message: "index out of bounds"))
-  }
-}
-
-fn store_vector(
-  storage: own RuntimeValue, lane_count: UInt64, arguments: List[RuntimeValue],
-) -> Result[PathUpdateResult[RuntimeValue], Stop]
-  uses Panic
-{
-  let Storage(elements: held, capacity) = own storage else { Panic.crash("Evaluator: a vector is stored outside of a storage") }
-  var elements = own held
-  let offset = extract_uint64(arguments[0])
-  let _ = find_vector_range(elements.length(), offset, lane_count)?
-  for index, lane in read_lanes(arguments[1]).enumerate() { elements[offset + index] = copy lane }
-  Ok(PathUpdateResult(updated: RuntimeValue.Storage(own elements, capacity), output: RuntimeValue.Unit))
-}
-
-fn eval_float_lane(operation: intrinsic.VectorOperation, left: RuntimeValue, right: RuntimeValue) -> RuntimeValue
-  uses Panic
-{
-  let Float64(bits: left_bits) = left else { Panic.crash("Evaluator: expected a float lane") }
-  let Float64(bits: right_bits) = right else { Panic.crash("Evaluator: expected a float lane") }
-  let first = Float64.from_bits(left_bits)
-  let second = Float64.from_bits(right_bits)
-  let bits = match operation {
-    Add => (first + second).to_bits()
-    Subtract => (first - second).to_bits()
-    CompareEqual => if first == second { UInt64.maximum } else { 0 }
-    _ => Panic.crash("Evaluator: a vector of floats has no such operation")
-  }
-  RuntimeValue.Float64(bits)
-}
-
-fn eval_vector_intrinsic(
-  kind: intrinsic.VectorKind, operation: intrinsic.VectorOperation, arguments: List[view RuntimeValue],
-) -> Result[RuntimeValue, Stop]
-  uses Panic
-{
-  if operation is Splat {
-    return Ok(RuntimeValue.Array(elements: List.filled(copy arguments[0], count: kind.lane_count())))
-  }
-  if operation is Load {
-    let elements, _ = require_storage(arguments[0])
-    let offset = extract_uint64(arguments[1])
-    let end = find_vector_range(elements.length(), offset, kind.lane_count())?
-    return Ok(RuntimeValue.Array(elements: copy elements[offset..end]))
-  }
-  let lanes = read_lanes(arguments[0])
-  if kind is Float64x2 {
-    let others = read_lanes(arguments[1])
-    var combined: List[RuntimeValue] = List.with_capacity(lanes.length())
-    for left, right in lanes.zip(others) { mut combined.push(eval_float_lane(operation, left, right)) }
-    return Ok(RuntimeValue.Array(elements: own combined))
-  }
-  let lane = vectors.lane_type(kind)
-  if operation is MoveMask {
-    var mask: UInt64 = 0
-    for index, held in lanes.enumerate() { if extract_uint64(held) >= 128 { mask = mask | (1 << index) } }
-    return Ok(RuntimeValue.Integer(kind: types.uint64_bits, value: math.BigInteger.from_integer(mask)))
-  }
-  let produced = lanes.enumerate().map(fn((index, held)) {
-    let bits = extract_uint64(held)
-    match operation {
-      BitwiseNot => Some(vectors.truncate_lane(lane, bits ^ UInt64.maximum))
-      ShiftLeft | ShiftRight | RotateRight => vectors.shift_lane(operation, lane, bits, amount: extract_uint64(arguments[1]))
-      _ => vectors.combine_lanes(operation, lane, bits, extract_uint64(read_lanes(arguments[1])[index]))
-    }.expect("Evaluator: a vector of integers has no such operation")
-  })
-  Ok(RuntimeValue.Array(elements: produced.map(fn(bits) {
-    RuntimeValue.Integer(kind: lane, value: math.BigInteger.from_integer(bits))
-  })))
-}
+use type_properties.program_types
 
 public let default_step_limit: UInt64 = 10000000
 
@@ -335,13 +31,62 @@ type ProvidedCapability(
   capability: identity.DefinitionId.Capability,
   implementation: identity.DefinitionId.Implementation,
   substitution: List[types.Argument],
-  receiver: PassedValue,
+  receiver: values.Location,
 )
 
-type CapabilityStack(
-  methods: Map[(identity.DefinitionId.Implementation, identity.DefinitionId.Operation), identity.DefinitionId.ImplementationMethod],
-  scopes: List[List[ProvidedCapability]],
+type BoundCapability(provided: ProvidedCapability, granted: Option[UInt64])
+
+type Scope(bound: List[BoundCapability], enclosing: Option[UInt64])
+
+type CapabilityScopes(scopes: List[Scope], current: Option[UInt64])
+
+fn CapabilityScopes.find(self, capability: identity.DefinitionId.Capability) -> Option[BoundCapability]
+  uses Panic, RunForever
+{
+  var current = self.current
+  while current is Some(index) {
+    let (bound, enclosing) = self.scopes[index]
+    if bound.find(fn(entry) { entry.provided.capability == capability }) is Some(entry) { return Some(copy entry) }
+    current = enclosing
+  }
+  None
+}
+
+fn CapabilityScopes.push(mut self, bound: own List[BoundCapability], enclosing: Option[UInt64]) {
+  self.current = Some(self.scopes.length())
+  mut self.scopes.push(Scope(own bound, enclosing))
+}
+
+fn CapabilityScopes.enter(mut self, provided: own List[ProvidedCapability]) {
+  let granted = self.current
+  var bound: List[BoundCapability] = List.with_capacity(provided.length())
+  for entry in own provided { mut bound.push(BoundCapability(provided: own entry, granted)) }
+  mut self.push(own bound, enclosing: granted)
+}
+
+fn CapabilityScopes.enter_method(
+  mut self, granted: Option[UInt64], supplied: List[identity.DefinitionId.Capability],
+  own_provision: own Option[ProvidedCapability],
 )
+  uses Panic, RunForever
+{
+  var bound = supplied.filter_map(fn(capability) { self.find(capability) })
+  if own own_provision is Some(provided) { mut bound.push(BoundCapability(own provided, granted)) }
+  mut self.push(own bound, enclosing: granted)
+}
+
+fn CapabilityScopes.leave(mut self)
+  uses Panic
+{
+  let ended = self.current.expect("Evaluator: a provision ends outside of its scope")
+  self.current = self.scopes[ended].enclosing
+  mut self.scopes.truncate(ended)
+}
+
+fn CapabilityScopes.restore(mut self, count: UInt64, current: Option[UInt64]) {
+  mut self.scopes.truncate(count)
+  self.current = current
+}
 
 type LoopIterationState =
   | IntegerRange(
@@ -355,19 +100,19 @@ type LoopIterationState =
     stop: UInt32,
     is_inclusive: Bool,
   )
-  | PullLoop(cursor: Location, next: mir.DirectTarget)
+  | PullLoop(cursor: values.Location, next: mir.DirectTarget)
 
 type Frame(
-  source: GraphSource,
+  source: values.GraphSource,
   substitution: List[types.Argument],
   slot_base: UInt64,
-  aliases: Map[UInt64, Location],
+  aliases: Map[UInt64, values.Location],
   for_loops: Map[mir.RegionId, LoopIterationState],
 )
 
 type TerminatorStep =
   | Next(block: UInt64)
-  | Returned(value: RuntimeValue)
+  | Returned(value: values.RuntimeValue)
 
 public opaque type Evaluator(
   core_definitions: view core.Program,
@@ -376,21 +121,25 @@ public opaque type Evaluator(
   steps_remaining: UInt64,
   constant_results: Map[identity.DefinitionId.Constant, ConstantResult],
   dependencies: Set[identity.DefinitionId],
+  echoes: Set[EvaluationSite],
   visiting: List[identity.DefinitionId.Constant],
-  slots: List[RuntimeValue],
-  capabilities: CapabilityStack,
+  slots: List[values.RuntimeValue],
+  implementation_methods: Map[
+    (identity.DefinitionId.Implementation, identity.DefinitionId.Operation), identity.DefinitionId.ImplementationMethod,
+  ],
+  capabilities: CapabilityScopes,
 )
 
 public fn Evaluator.create(
   core_definitions: view core.Program,
   mir_table: view mir.MirTable,
   step_limit: UInt64,
-  values: own Map[identity.DefinitionId.Constant, constant_value.ConstantValue],
+  evaluated: own Map[identity.DefinitionId.Constant, Evaluation.Evaluated],
 ) -> Evaluator
 {
-  var constant_results: Map[identity.DefinitionId.Constant, ConstantResult] = Map.with_capacity(values.length())
-  for id, value in own values {
-    mut constant_results.insert(id, ConstantResult(outcome: Evaluation.Evaluated(own value), dependencies: [id]))
+  var constant_results: Map[identity.DefinitionId.Constant, ConstantResult] = Map.with_capacity(evaluated.length())
+  for id, outcome in own evaluated {
+    mut constant_results.insert(id, ConstantResult(own outcome, dependencies: [id]))
   }
   Evaluator(
     core_definitions,
@@ -399,9 +148,11 @@ public fn Evaluator.create(
     steps_remaining: step_limit,
     own constant_results,
     dependencies: Set.with_capacity(0),
+    echoes: Set.with_capacity(0),
     visiting: [],
     slots: List.with_capacity(256),
-    capabilities: CapabilityStack(methods: core_definitions.implementation_index(), scopes: []),
+    implementation_methods: core_definitions.implementation_index(),
+    capabilities: CapabilityScopes(scopes: [], current: None),
   )
 }
 
@@ -415,14 +166,14 @@ fn Evaluator.call_instantiated(
   mut self,
   definition: identity.DefinitionId,
   instantiation: List[types.Argument],
-  arguments: own List[PassedValue],
-) -> Result[RuntimeValue, Stop]
+  arguments: own List[values.PassedValue],
+) -> Result[values.RuntimeValue, Stop]
   uses Panic, RunForever
 {
   if self.core_definitions.find(definition) is Some(Function(kind: Foreign(_), ..)) {
     return Err(Stop.Panicked(message: "`${self.core_definitions.show(definition)}` is a foreign function, which constant evaluation cannot call"))
   }
-  let source = GraphSource.Function(specialization.Instance(definition, arguments: copy instantiation))
+  let source = values.GraphSource.Function(specialization.Instance(definition, arguments: copy instantiation))
   let graph = self.find_source_graph(source)
   mut self.eval_body(source, copy instantiation, graph.root, own arguments, capture_locals: [], captures: [])
 }
@@ -437,19 +188,19 @@ fn Evaluator.consume_step(mut self) -> Result[Unit, Stop]
   Ok(Unit)
 }
 
-fn Evaluator.make_literal_value(self, type_value: types.Type, literal: language.Literal) -> RuntimeValue
+fn Evaluator.make_literal_value(self, type_value: types.Type, literal: language.Literal) -> values.RuntimeValue
   uses Panic, RunForever
 {
   match types.strip_view(type_value) {
     Storage(element) => {
-      let elements: List[RuntimeValue] = match literal {
+      let elements: List[values.RuntimeValue] = match literal {
         Text(text) => text.bytes().map(fn(byte) {
-          RuntimeValue.Integer(kind: types.uint8_bits, value: math.BigInteger.from_integer(byte))
+          values.RuntimeValue.Integer(kind: types.uint8_bits, value: math.BigInteger.from_integer(byte))
         })
         Elements(items) => items.map(fn(item) { self.make_literal_value(element, item) })
       }
       let capacity = elements.length()
-      RuntimeValue.Storage(elements: own elements, capacity: capacity)
+      values.RuntimeValue.Storage(elements: own elements, capacity: capacity)
     }
     Named(applied) | Variants(applied, ..) => {
       let type_interface = self.core_definitions.types[applied.definition]
@@ -457,10 +208,7 @@ fn Evaluator.make_literal_value(self, type_value: types.Type, literal: language.
         Record(fields, ..) if fields.length() == 1 => {
           let subst = applied.substitution()
           let field_type = specialization.substitute_type(self.core_definitions, subst, fields[0].type)
-          RuntimeValue.Construct(
-            variant: None,
-            fields: [RuntimeField(field: types.FieldIndex(index: 0), value: self.make_literal_value(field_type, literal))],
-          )
+          values.RuntimeValue.Construct(variant: None, fields: [self.make_literal_value(field_type, literal)])
         }
         Refinement(base) => {
           let subst = applied.substitution()
@@ -474,19 +222,16 @@ fn Evaluator.make_literal_value(self, type_value: types.Type, literal: language.
   }
 }
 
-fn Evaluator.resolve_primitive_type(
+fn Evaluator.resolve_scalar_type(
   self,
   substitution: List[types.Argument],
   value_type: types.Type,
-) -> types.Type
+) -> scalars.ScalarType
   uses Panic, RunForever
 {
   let substituted = specialization.substitute_type(self.core_definitions, substitution, value_type)
-  let unwrapped = type_properties.unwrap_to_non_refinement(
-    fn(id) { type_properties.program_type_shape(self.core_definitions, id) },
-    substituted,
-  )
-  copy types.strip_view(unwrapped)
+  scalars.find_scalar_type(program_types.strip_refinements(self.core_definitions, substituted))
+    .expect("Evaluator: a scalar operation has another type")
 }
 
 fn Evaluator.eval_immediate(
@@ -494,59 +239,66 @@ fn Evaluator.eval_immediate(
   substitution: List[types.Argument],
   constant: mir.Constant,
   operand_type: types.Type,
-) -> Result[RuntimeValue, Stop]
+) -> Result[values.RuntimeValue, Stop]
   uses Panic, RunForever
 {
-  match constant {
+  let (type, bits) = match constant {
     Abstract => Panic.crash("Unexpanded reflection in executable MIR")
-    Unit => Ok(RuntimeValue.Unit)
-    Boolean(truth) => Ok(RuntimeValue.Bool(value: truth))
-    Integer(number) => match self.resolve_primitive_type(substitution, operand_type) {
-      Primitive(Character) => match number.to_uint64() {
-        Some(code) => Ok(RuntimeValue.Character(code_point: integers.from_integer[UInt32, UInt64](code & 4294967295)))
-        None => Panic.crash("Evaluator: character literal out of range")
+    Unit => return Ok(values.RuntimeValue.Unit)
+    Boolean(truth) => return Ok(values.RuntimeValue.Bool(value: truth))
+    Integer(number) => {
+      let type = self.resolve_scalar_type(substitution, operand_type)
+      let bits = match type {
+        Integer(kind) => return Ok(values.RuntimeValue.Integer(kind, value: copy number))
+        Float(Single) => integers.from_integer[UInt64, UInt32](number.to_float32().to_bits())
+        Float(Double) => number.to_float64().to_bits()
+        Bool | Character => types.uint32_bits.unsigned_bits(number)
       }
-      Primitive(Float32) => Ok(RuntimeValue.Float32(bits: number.to_float32().to_bits()))
-      Primitive(Float64) => Ok(RuntimeValue.Float64(bits: number.to_float64().to_bits()))
-      Primitive(primitive) => match types.find_integer_bits(types.Type.Primitive(primitive)) {
-        Some(kind) => Ok(RuntimeValue.Integer(kind, value: copy number))
-        None => Panic.crash("Evaluator: integer immediate of non-numeric type")
-      }
-      _ => Panic.crash("Evaluator: integer immediate of non-primitive type")
+      (own type, bits)
     }
-    Float(number) => match self.resolve_primitive_type(substitution, operand_type) {
-      Primitive(Float32) => Ok(RuntimeValue.Float32(bits: number.to_float32().to_bits()))
-      _ => Ok(RuntimeValue.Float64(bits: number.to_bits()))
+    Float(number) => {
+      let type = self.resolve_scalar_type(substitution, operand_type)
+      let bits = if type is Float(Single) {
+        integers.from_integer[UInt64, UInt32](number.to_float32().to_bits())
+      } else {
+        number.to_bits()
+      }
+      (own type, bits)
     }
   }
+  Ok(scalars.make_scalar(type, bits))
 }
 
-fn Frame.resolve_local_location(self, local: UInt64) -> Location
+fn Frame.resolve_local_location(self, local: UInt64) -> values.Location
   uses Panic
 {
   match self.aliases.get(local) {
     Some(aliased) => copy aliased
-    None => Location(slot: self.slot_base + local, path: [])
+    None => values.Location.of_slot(self.slot_base + local)
   }
 }
 
-fn Evaluator.push_temp_slot(mut self, value: own RuntimeValue) -> Location
+fn Evaluator.push_temp_slot(mut self, value: own values.RuntimeValue) -> values.Location
   cost time O(1)
 {
   let slot = self.slots.length()
   mut self.slots.push(own value)
-  Location(slot, path: [])
+  values.Location.of_slot(slot)
 }
 
-fn Evaluator.eval_root(mut self, frame: Frame, root: mir.Root) -> Result[RuntimeValue, Stop]
+fn Evaluator.eval_root(mut self, frame: Frame, root: mir.Root) -> Result[values.RuntimeValue, Stop]
   uses Panic, RunForever
 {
   match root {
-    Local(local) => Ok(copy read_location(self.slots, frame.resolve_local_location(local))?)
+    Local(local) => Ok(values.read_location(self.slots, frame.resolve_local_location(local)).copy_value())
     Constant(constant) => {
       mut self.dependencies.insert(constant)
-      match (mut self.evaluate_constant_internal(constant)).outcome {
-        Evaluated(value) => Ok(from_constant_value(value))
+      let _ = mut self.evaluate_constant_internal(constant)
+      match self.constant_results[constant].outcome {
+        Evaluated(value, echoes) => {
+          for site in echoes { mut self.echoes.insert(site) }
+          Ok(values.from_constant_value(value))
+        }
         Unfinished(stop) | Stopped(stop) => Err(copy stop)
       }
     }
@@ -565,15 +317,15 @@ fn Evaluator.eval_range_bounds(
 ) -> Result[(UInt64, Option[UInt64]), Stop]
   uses Panic, RunForever
 {
-  let start_index = extract_uint64(mut self.eval_operand(mut frame, start)?)
+  let start_index = scalars.read_bits(mut self.eval_operand(mut frame, start)?)
   let stop_index = match stop {
-    Some(stop_operand) => Some(extract_uint64(mut self.eval_operand(mut frame, stop_operand)?))
+    Some(stop_operand) => Some(scalars.read_bits(mut self.eval_operand(mut frame, stop_operand)?))
     None => None
   }
   Ok((start_index, stop_index))
 }
 
-fn Evaluator.locate_root(mut self, frame: Frame, root: mir.Root) -> Result[Location, Stop]
+fn Evaluator.locate_root(mut self, frame: Frame, root: mir.Root) -> Result[values.Location, Stop]
   uses Panic, RunForever
 {
   match root {
@@ -582,56 +334,51 @@ fn Evaluator.locate_root(mut self, frame: Frame, root: mir.Root) -> Result[Locat
   }
 }
 
-fn dereference(slots: List[RuntimeValue], location: mut Location) -> Result[Unit, Stop]
-  uses Panic
-{
-  if read_location(slots, location)? is Reference(target) {
-    location = copy target
-  }
-  Ok(Unit)
-}
-
 fn Evaluator.project_location(
   mut self,
   frame: mut Frame,
-  location: mut Location,
+  location: mut values.Location,
   projection: mir.Projection,
 ) -> Result[Unit, Stop]
   uses Panic, RunForever
 {
   match projection {
-    Field(field) => mut location.path.push(PathStep.Field(field))
-    TupleElement(index) => mut location.path.push(PathStep.TupleElement(index))
-    FixedField(variant, field) | SelectedField(variant, field) => mut location.path.push(PathStep.VariantField(variant, field))
+    Field(field) => mut location.select_field(field)
+    TupleElement(index) => mut location.select_field(types.FieldIndex(index))
+    VariantField(variant, field) => mut location.select_variant_field(variant, field)
     DerefMut | DerefView => {}
     Element(index: index_operand, ..) => {
-      let index = extract_uint64(mut self.eval_operand(mut frame, index_operand)?)
-      mut location.path.push(PathStep.Element(index))
+      let index = scalars.read_bits(mut self.eval_operand(mut frame, index_operand)?)
+      if index >= values.read_location(self.slots, location).sequence().length() {
+        return Err(Stop.Panicked(message: "index out of bounds"))
+      }
+      mut location.select_element(index)
     }
     Range(start, stop, ..) => {
-      let (start_index, stop_index) = mut self.eval_range_bounds(mut frame, start, stop)?
-      let current = read_location(self.slots, location)?
-      let sliced = slice_sequence_value(current, start_index, stop_index)?
-      location = mut self.push_temp_slot(own sliced)
+      let (first, last) = mut self.eval_range_bounds(mut frame, start, stop)?
+      let length = values.read_location(self.slots, location).sequence().length()
+      let end = last.unwrap_or(length)
+      if end > length || first > end { return Err(Stop.Panicked(message: "range out of bounds")) }
+      mut location.select_range(first, end)
     }
   }
   Ok(Unit)
 }
 
-fn Evaluator.resolve_location(mut self, frame: mut Frame, place: mir.Place, is_read: Bool) -> Result[Location, Stop]
+fn Evaluator.resolve_location(mut self, frame: mut Frame, place: mir.Place, is_read: Bool) -> Result[values.Location, Stop]
   uses Panic, RunForever
 {
   var location = mut self.locate_root(frame, place.root)?
   for projection in place.projections {
     if is_read || projection is DerefMut {
-      dereference(self.slots, mut location)?
+      values.dereference(self.slots, mut location)
     }
     mut self.project_location(mut frame, mut location, projection)?
   }
   Ok(own location)
 }
 
-fn Evaluator.eval_place(mut self, frame: mut Frame, place: mir.Place) -> Result[RuntimeValue, Stop]
+fn Evaluator.eval_place(mut self, frame: mut Frame, place: mir.Place) -> Result[values.RuntimeValue, Stop]
   uses Panic, RunForever
 {
   if place.projections.is_empty() {
@@ -639,80 +386,62 @@ fn Evaluator.eval_place(mut self, frame: mut Frame, place: mir.Place) -> Result[
   }
   let slot_base = self.slots.length()
   let location = mut self.resolve_location(mut frame, place, is_read: true)?
-  let value = copy read_location(self.slots, location)?
+  let value = values.read_location(self.slots, location).copy_value()
   mut self.slots.truncate(slot_base)
   Ok(own value)
 }
 
-fn Evaluator.eval_operand(mut self, frame: mut Frame, operand: mir.Operand) -> Result[RuntimeValue, Stop]
+fn Evaluator.eval_operand(mut self, frame: mut Frame, operand: mir.Operand) -> Result[values.RuntimeValue, Stop]
   uses Panic, RunForever
 {
   match operand {
     Immediate(value, operand_type) => mut self.eval_immediate(frame.substitution, value, operand_type)
-    Use(place, ..) => mut self.eval_place(mut frame, place)
-    Borrow(place, mode, operand_type, ..) => {
-      if mode is Mut && operand_type is Mut(_) {
-        Ok(RuntimeValue.Reference(location: mut self.resolve_location(mut frame, place, is_read: false)?))
-      } else {
-        mut self.eval_place(mut frame, place)
-      }
-    }
+    Use(place, ..) | Borrow(place, ..) => mut self.eval_place(mut frame, place)
   }
 }
 
-fn Evaluator.eval_mut_operand_location(
+fn Evaluator.locate_operand(
   mut self,
   frame: mut Frame,
   operand: mir.Operand,
-) -> Result[Location, Stop]
+  is_read: Bool,
+) -> Result[values.Location, Stop]
   uses Panic, RunForever
 {
   match operand {
     Borrow(place, ..) | Use(place, ..) => {
-      let location = mut self.resolve_location(mut frame, place, is_read: false)?
-      match read_location(self.slots, location)? {
-        Reference(referenced) => Ok(copy referenced)
-        _ => Ok(own location)
-      }
+      var location = mut self.resolve_location(mut frame, place, is_read)?
+      values.dereference(self.slots, mut location)
+      Ok(own location)
     }
-    other => Ok(mut self.push_temp_slot(mut self.eval_operand(mut frame, other)?))
+    Immediate(..) => Ok(mut self.push_temp_slot(mut self.eval_operand(mut frame, operand)?))
   }
 }
 
-fn Evaluator.eval_read_argument(mut self, frame: mut Frame, operand: mir.Operand) -> Result[PassedValue, Stop]
+fn Evaluator.eval_read_argument(mut self, frame: mut Frame, operand: mir.Operand) -> Result[values.PassedValue, Stop]
   uses Panic, RunForever
 {
   let place = match operand {
-    Immediate(..) => return Ok(PassedValue.ByValue(mut self.eval_operand(mut frame, operand)?))
+    Immediate(..) => return Ok(values.PassedValue.ByValue(mut self.eval_operand(mut frame, operand)?))
     Use(place, ..) | Borrow(place, ..) => place
   }
-  if !(place.root is Local(_)) || place.projections.any(fn(projection) { projection is Range(..) }) {
-    return Ok(PassedValue.ByValue(mut self.eval_place(mut frame, place)?))
+  if !(place.root is Local(_)) {
+    return Ok(values.PassedValue.ByValue(mut self.eval_place(mut frame, place)?))
   }
   let location = mut self.resolve_location(mut frame, place, is_read: true)?
-  let value = read_location(self.slots, location)?
-  let by_location = match value {
-    Storage(..) | Array(_) => true
-    Construct(..) => {
+  let contents = values.read_location(self.slots, location)
+  let by_location = match contents {
+    Elements(..) | Whole(Storage(..) | Array(_)) => true
+    Whole(Construct(..)) => {
       let operand_type = specialization.substitute_type(self.core_definitions, frame.substitution, mir.extract_operand_type(operand))
       !type_properties.is_plain(fn(id) { Some(self.core_definitions.types.get(id)?.facts) }, type_properties.Bounds.none(), operand_type)
     }
-    _ => false
+    Whole(_) => false
   }
   if by_location {
-    Ok(PassedValue.ByLocation(own location))
+    Ok(values.PassedValue.ByLocation(own location))
   } else {
-    Ok(PassedValue.ByValue(copy value))
-  }
-}
-
-fn PassedValue.read(self, slots: List[RuntimeValue]) -> Result[view RuntimeValue, Stop]
-  uses Panic
-  views self, slots
-{
-  match self {
-    ByValue(value) => Ok(value)
-    ByLocation(location) => read_location(slots, location)
+    Ok(values.PassedValue.ByValue(contents.copy_value()))
   }
 }
 
@@ -720,19 +449,19 @@ fn Evaluator.eval_call_arguments(
   mut self,
   frame: mut Frame,
   arguments: List[mir.Argument],
-) -> Result[List[PassedValue], Stop]
+) -> Result[List[values.PassedValue], Stop]
   uses Panic, RunForever
 {
-  var evaluated: List[PassedValue] = List.with_capacity(arguments.length())
+  var evaluated: List[values.PassedValue] = List.with_capacity(arguments.length())
   for argument in arguments {
     if argument.is_proof {
-      mut evaluated.push(PassedValue.ByValue(value: RuntimeValue.Unit))
+      mut evaluated.push(values.PassedValue.ByValue(value: values.RuntimeValue.Erased))
       continue
     }
     let call_arg = match argument.mode {
-      Mut => PassedValue.ByLocation(location: mut self.eval_mut_operand_location(mut frame, argument.value)?)
+      Mut => values.PassedValue.ByLocation(location: mut self.locate_operand(mut frame, argument.value, is_read: false)?)
       Read => mut self.eval_read_argument(mut frame, argument.value)?
-      Own => PassedValue.ByValue(value: mut self.eval_operand(mut frame, argument.value)?)
+      Own => values.PassedValue.ByValue(value: mut self.eval_operand(mut frame, argument.value)?)
     }
     mut evaluated.push(own call_arg)
   }
@@ -743,14 +472,12 @@ fn Evaluator.eval_operand_values(
   mut self,
   frame: mut Frame,
   arguments: List[mir.Argument],
-) -> Result[List[RuntimeValue], Stop]
+) -> Result[List[values.RuntimeValue], Stop]
   uses Panic, RunForever
 {
-  var values: List[RuntimeValue] = List.with_capacity(arguments.length())
-  for arg in arguments {
-    mut values.push(mut self.eval_operand(mut frame, arg.value)?)
-  }
-  Ok(own values)
+  var operands: List[values.RuntimeValue] = List.with_capacity(arguments.length())
+  for argument in arguments { mut operands.push(mut self.eval_operand(mut frame, argument.value)?) }
+  Ok(own operands)
 }
 
 fn Evaluator.eval_scalar(
@@ -758,61 +485,40 @@ fn Evaluator.eval_scalar(
   frame: mut Frame,
   scalar: intrinsic.ScalarExpression[mir.Operand, types.Type],
   result_type: types.Type,
-) -> Result[RuntimeValue, Stop]
+) -> Result[values.RuntimeValue, Stop]
   uses Panic, RunForever
 {
   match scalar {
     Unary(operation, operand) => {
       let value = mut self.eval_operand(mut frame, operand)?
       match operation {
-        Negate => eval_negate(value)
-        Convert => {
-          let Some(kind) = classify_scalar_type(specialization.substitute_type(self.core_definitions, frame.substitution, result_type)) else {
-            Panic.crash("Evaluator: invalid target type for scalar Convert")
-          }
-          eval_convert_scalar(value, kind)
-        }
-        Complement | LeadingZeros | TrailingZeros | CountOnes | SwapBytes => eval_unary_bitwise_op(operation, value)
-        SquareRoot | Floor | Ceiling | Truncate | RoundToEven | ToBits | FromBits | IsNan => eval_float_op(operation, value)
+        Convert => scalars.convert(value, self.resolve_scalar_type(frame.substitution, result_type))
         Discriminant => {
           let Construct(variant: Some(active), ..) = value else {
             Panic.crash("Evaluator: Discriminant on non-variant value")
           }
-          Ok(make_uint64_value(active.index))
+          Ok(values.make_word(active.index))
         }
+        computed => scalars.compute_unary(computed, value)
       }
     }
     Binary(operation, left, right) => {
       let first = mut self.eval_operand(mut frame, left)?
       let second = mut self.eval_operand(mut frame, right)?
-      match operation {
-        Add | Subtract | Multiply | Divide | Remainder => eval_checked_arithmetic_op(operation, first, second)
-        WrappingAdd | WrappingSubtract | WrappingMultiply | AddOverflows | SubtractOverflows | MultiplyOverflows =>
-          eval_wrapping_and_overflow_op(operation, first, second)
-        Equal => eval_compare_values(language.Comparison.Equal, first, second)
-        Less => eval_compare_values(language.Comparison.Less, first, second)
-        CopySign => match first, second {
-          Float32(magnitude), Float32(sign) => Ok(RuntimeValue.Float32(bits: (magnitude & 0x7fff_ffff) | (sign & 0x8000_0000)))
-          Float64(magnitude), Float64(sign) => Ok(RuntimeValue.Float64(bits: (magnitude & 0x7fff_ffff_ffff_ffff) | (sign & 0x8000_0000_0000_0000)))
-          _, _ => Panic.crash("Expected floats of the same width for copy_sign")
-        }
-        IeeeEqual | IeeeLess => eval_ieee_comparison(operation, first, second)
-        BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight | RotateLeft | RotateRight | MultiplyHigh =>
-          eval_binary_bitwise_op(operation, first, second)
-      }
+      scalars.compute_binary(operation, first, second)
     }
     Fits(operand, target) => {
       let value = mut self.eval_operand(mut frame, operand)?
-      let Some(kind) = types.find_integer_bits(self.resolve_primitive_type(frame.substitution, target)) else {
+      let Integer(kind) = self.resolve_scalar_type(frame.substitution, target) else {
         Panic.crash("Evaluator: invalid target type for scalar Fits")
       }
-      eval_fits_scalar(value, kind)
+      Ok(values.RuntimeValue.Bool(value: scalars.fits(value, kind)))
     }
     FusedMultiplyAdd(value, multiplier, addend) => {
       let first = mut self.eval_operand(mut frame, value)?
       let second = mut self.eval_operand(mut frame, multiplier)?
       let third = mut self.eval_operand(mut frame, addend)?
-      eval_fused_multiply_add(first, second, third)
+      Ok(scalars.compute_fused_multiply_add(first, second, third))
     }
   }
 }
@@ -822,68 +528,65 @@ fn Evaluator.eval_rvalue(
   frame: mut Frame,
   rvalue: mir.Rvalue,
   target_type: types.Type,
-) -> Result[RuntimeValue, Stop]
+) -> Result[values.RuntimeValue, Stop]
   uses Panic, RunForever
 {
   match rvalue {
     Operand(operand) | Copy(operand) => match mut self.eval_operand(mut frame, operand)? {
-      Reference(location) if !(target_type is Mut(_)) => Ok(copy read_location(self.slots, location)?)
+      Reference(location) if !(target_type is Mut(_)) => Ok(values.read_location(self.slots, location).copy_value())
       other => Ok(own other)
     }
     Operation(scalar) => mut self.eval_scalar(mut frame, scalar, target_type)
     Compare(comparison, left, right) => {
       let left_value = mut self.eval_operand(mut frame, left)?
       let right_value = mut self.eval_operand(mut frame, right)?
-      eval_compare_values(comparison, left_value, right_value)
+      Ok(values.RuntimeValue.Bool(value: scalars.holds(comparison, scalars.compare(left_value, right_value))))
     }
     Not(operand) => match mut self.eval_operand(mut frame, operand)? {
-      Bool(truth) => Ok(RuntimeValue.Bool(value: !truth))
+      Bool(truth) => Ok(values.RuntimeValue.Bool(value: !truth))
       _ => Panic.crash("Evaluator: Not requires Bool operand")
     }
     Construct(variant, fields, constructed_type) => {
       if constructed_type is Primitive(Unit) {
-        return Ok(RuntimeValue.Unit)
+        return Ok(values.RuntimeValue.Unit)
       }
-      var evaluated: List[RuntimeField] = List.with_capacity(fields.length())
+      var evaluated: List[values.SelectedField] = List.with_capacity(fields.length())
       for field in fields {
-        mut evaluated.push(RuntimeField(field: field.field, value: mut self.eval_operand(mut frame, field.value)?))
+        mut evaluated.push(values.SelectedField(field: field.field, value: mut self.eval_operand(mut frame, field.value)?))
       }
-      Ok(RuntimeValue.Construct(variant, fields: own evaluated))
+      Ok(values.construct(variant, own evaluated))
     }
     Array(elements) => {
-      var evaluated: List[RuntimeValue] = List.with_capacity(elements.length())
+      var evaluated: List[values.RuntimeValue] = List.with_capacity(elements.length())
       for element in elements {
         mut evaluated.push(mut self.eval_operand(mut frame, element)?)
       }
-      Ok(RuntimeValue.Array(elements: own evaluated))
+      Ok(values.RuntimeValue.Array(elements: own evaluated))
     }
     Tuple(elements) => {
-      var fields: List[RuntimeField] = List.with_capacity(elements.length())
-      for index, element in elements.enumerate() {
-        mut fields.push(
-          RuntimeField(field: types.FieldIndex(index: index), value: mut self.eval_operand(mut frame, element)?),
-        )
-      }
-      Ok(RuntimeValue.Construct(variant: None, fields: own fields))
+      var fields: List[values.RuntimeValue] = List.with_capacity(elements.length())
+      for element in elements { mut fields.push(mut self.eval_operand(mut frame, element)?) }
+      Ok(values.RuntimeValue.Construct(variant: None, fields: own fields))
     }
-    ToView(value) => mut self.eval_operand(mut frame, value)
+    ToView(value) | ReadView(value) => mut self.eval_operand(mut frame, value)
+    Reborrow(value) => Ok(values.RuntimeValue.Reference(location: mut self.locate_operand(mut frame, value, is_read: false)?))
     FunctionValue(function, instantiation) => {
       let resolved_args = instantiation.map(fn(arg) {
         specialization.substitute_argument(self.core_definitions, frame.substitution, arg)
       })
-      Ok(RuntimeValue.Function(definition: function, instantiation: own resolved_args))
+      Ok(values.RuntimeValue.Function(definition: function, instantiation: own resolved_args))
     }
     Lambda(body, captures) => {
-      var captured: List[PassedValue] = List.with_capacity(captures.length())
+      var captured: List[values.PassedValue] = List.with_capacity(captures.length())
       for capture in captures {
         if !(capture.access is Read) {
-          mut captured.push(PassedValue.ByLocation(location: mut self.resolve_location(mut frame, capture.place, is_read: false)?))
+          mut captured.push(values.PassedValue.ByLocation(location: mut self.resolve_location(mut frame, capture.place, is_read: false)?))
         } else {
-          mut captured.push(PassedValue.ByValue(value: mut self.eval_place(mut frame, capture.place)?))
+          mut captured.push(values.PassedValue.ByValue(value: mut self.eval_place(mut frame, capture.place)?))
         }
       }
       Ok(
-        RuntimeValue.Lambda(
+        values.RuntimeValue.Lambda(
           source: copy frame.source,
           substitution: copy frame.substitution,
           body_index: body,
@@ -894,150 +597,119 @@ fn Evaluator.eval_rvalue(
   }
 }
 
-fn Evaluator.component_types(self, subject: types.Type, variant: Option[types.VariantIndex]) -> List[types.Type]
-  uses Panic
-{
-  match subject {
-    Tuple(elements) => copy elements
-    Named(applied) => {
-      let declared = self.core_definitions.types[applied.definition]
-      let substitution = applied.substitution()
-      match declared.shape, variant {
-        Record(fields, ..), None => fields.map(fn(field) { types.substitute(substitution, field.type) })
-        Sum(variants), Some(active) => match variants[active.index].fields {
-          Some(fields) => fields.map(fn(field) { types.substitute(substitution, field.type) })
-          None => []
-        }
-        _, _ => Panic.crash("Evaluator: inconsistent variant")
-      }
-    }
-    _ => Panic.crash("Evaluator: expected a product or sum")
+type Structural:
+  language.StructuralOperation.Equal | language.StructuralOperation.Ordered | language.StructuralOperation.Hash
+
+fn make_order(order: Ordering) -> values.RuntimeValue {
+  let variant = match order {
+    Less => well_known.Variant.OrderingLess
+    Equal => well_known.Variant.OrderingEqual
+    Greater => well_known.Variant.OrderingGreater
+  }
+  values.RuntimeValue.Construct(variant: Some(types.VariantIndex(variant.index())), fields: [])
+}
+
+fn is_undecided(operation: Structural, verdict: values.RuntimeValue) -> Bool {
+  match operation {
+    Hash => true
+    Equal => verdict is Bool(true)
+    Ordered => verdict is Construct(variant: Some(order), ..) && order.index == well_known.Variant.OrderingEqual.index()
   }
 }
 
-fn canonical_word(value: RuntimeValue) -> UInt64
-  uses Panic
+fn call_method(method: well_known.Method) -> identity.DefinitionId {
+  identity.DefinitionId.Function(identity.make_well_known_method_key(method))
+}
+
+fn Evaluator.relate_scalars(
+  mut self, operation: Structural, subject: values.RuntimeValue, other: values.RuntimeValue,
+) -> Result[values.RuntimeValue, Stop]
+  uses Panic, RunForever
 {
-  match value {
-    Integer(value: number, ..) => types.int64_bits.unsigned_bits(number)
-    Character(code_point) => integers.from_integer[UInt64, UInt32](code_point)
-    Bool(bit) => if bit { 1 } else { 0 }
-    Float32(bits) => {
-      let number = Float32.from_bits(bits)
-      if floats.is_nan(number) { 0x7fc00000 } else if number == 0.0 { 0 } else { integers.from_integer[UInt64, UInt32](bits) }
-    }
-    Float64(bits) => {
-      let number = Float64.from_bits(bits)
-      if floats.is_nan(number) { 0x7ff8000000000000 } else if number == 0.0 { 0 } else { bits }
-    }
-    _ => Panic.crash("Expected a scalar encoding")
+  match operation {
+    Hash => mut self.call_instantiated(
+      call_method(well_known.Method.HasherWrite), [],
+      [values.PassedValue.ByValue(copy other), values.PassedValue.ByValue(values.make_word(scalars.hashed_word(subject)))],
+    )
+    Equal => Ok(values.RuntimeValue.Bool(value: scalars.compare(subject, other) is Equal))
+    Ordered => Ok(make_order(scalars.compare(subject, other)))
   }
+}
+
+fn Evaluator.relate_elements(
+  mut self, operation: Structural, element: types.Type, subject: values.RuntimeValue, other: values.RuntimeValue,
+) -> Result[values.RuntimeValue, Stop]
+  uses Panic, RunForever
+{
+  let elements = values.list_elements(subject)
+  let count = values.make_word(elements.length())
+  if operation is Hash {
+    var state = if subject is Storage(..) { mut self.relate_scalars(operation, count, other)? } else { copy other }
+    for item in elements { state = mut self.eval_structural(operation, element, item, state)? }
+    return Ok(own state)
+  }
+  let others = values.list_elements(other)
+  for index in 0..ordering.min(elements.length(), others.length()) {
+    let result = mut self.eval_structural(operation, element, elements[index], others[index])?
+    if !is_undecided(operation, result) { return Ok(own result) }
+  }
+  mut self.relate_scalars(operation, count, values.make_word(others.length()))
+}
+
+fn Evaluator.relate_fields(
+  mut self, operation: Structural, subject_type: types.Type, subject: values.RuntimeValue, other: values.RuntimeValue,
+) -> Result[values.RuntimeValue, Stop]
+  uses Panic, RunForever
+{
+  let Construct(variant, fields) = subject else { Panic.crash("Evaluator: expected a constructed value") }
+  var result = match operation {
+    Hash => copy other
+    Equal => values.RuntimeValue.Bool(value: true)
+    Ordered => make_order(Ordering.Equal)
+  }
+  if variant is Some(active) {
+    let other_variant = match operation, other {
+      Hash, _ => copy other
+      _, Construct(variant: Some(index), ..) => values.make_word(index.index)
+      _, _ => Panic.crash("Evaluator: expected a sum")
+    }
+    result = mut self.relate_scalars(operation, values.make_word(active.index), other_variant)?
+  }
+  for index, type in program_types.list_field_types(self.core_definitions, subject_type, variant).enumerate() {
+    if !is_undecided(operation, result) { break }
+    if type is Primitive(Unit) { continue }
+    let compared: view values.RuntimeValue = match operation, other {
+      Hash, _ => result
+      _, Construct(fields: others, ..) => others[index]
+      _, _ => Panic.crash("Evaluator: expected a constructed value")
+    }
+    result = mut self.eval_structural(operation, type, fields[index], compared)?
+  }
+  Ok(own result)
 }
 
 fn Evaluator.eval_structural(
-  mut self,
-  operation: language.StructuralOperation.Equal | language.StructuralOperation.Ordered | language.StructuralOperation.Hash,
-  subject: types.Type,
-  arguments: List[PassedValue],
-) -> Result[RuntimeValue, Stop]
+  mut self, operation: Structural, subject_type: types.Type, subject: values.RuntimeValue, other: values.RuntimeValue,
+) -> Result[values.RuntimeValue, Stop]
   uses Panic, RunForever
 {
-  if subject is Primitive(_) {
-    if operation is Hash {
-      if subject is Primitive(Unit) { return Ok(copy arguments[1].read(self.slots)?) }
-      let word = canonical_word(arguments[0].read(self.slots)?)
-      return mut self.call_instantiated(
-        identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.HasherWrite)), [],
-        [copy arguments[1], PassedValue.ByValue(make_uint64_value(word))],
-      )
-    }
-    let order = compare_ordered_scalars(arguments[0].read(self.slots)?, arguments[1].read(self.slots)?)
-    if operation is Equal { return Ok(RuntimeValue.Bool(value: order is Equal)) }
-    let variant = match order {
-      Less => well_known.Variant.OrderingLess
-      Equal => well_known.Variant.OrderingEqual
-      Greater => well_known.Variant.OrderingGreater
-    }
-    return Ok(RuntimeValue.Construct(variant: Some(types.VariantIndex(variant.index())), fields: []))
-  }
-  if operation is Hash && operations.is_byte_storage(subject) {
+  let type = program_types.strip_refinements(self.core_definitions, subject_type.widen()).widen()
+  if operation is Hash && operations.is_byte_storage(type) {
     return mut self.call_instantiated(
-      identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.HasherWriteStorage)), [], [copy arguments[1], copy arguments[0]],
+      call_method(well_known.Method.HasherWriteStorage), [],
+      [values.PassedValue.ByValue(copy other), values.PassedValue.ByValue(copy subject)],
     )
   }
-  if subject is Array(element, ..) | Storage(element) {
-    let Array(first) | Storage(elements: first, ..) = copy arguments[0].read(self.slots)? else { Panic.crash("Expected a sequence") }
-    let second = copy arguments[1].read(self.slots)?
-    let length = types.Type.Primitive(language.Primitive.UInt64)
-    let count = make_uint64_value(first.length())
-    if operation is Hash {
-      var accumulator = own second
-      if subject is Storage(_) {
-        accumulator = mut self.eval_structural(operation, length, [PassedValue.ByValue(own count), PassedValue.ByValue(own accumulator)])?
-      }
-      for value in own first {
-        accumulator = mut self.eval_structural(operation, element, [PassedValue.ByValue(own value), PassedValue.ByValue(own accumulator)])?
-      }
-      return Ok(own accumulator)
-    }
-    let Array(other) | Storage(elements: other, ..) = own second else { Panic.crash("Expected a sequence") }
-    let equal = types.VariantIndex(well_known.Variant.OrderingEqual.index())
-    for i in 0..ordering.min(first.length(), other.length()) {
-      let comparison = mut self.eval_structural(operation, element, [PassedValue.ByValue(copy first[i]), PassedValue.ByValue(copy other[i])])?
-      if comparison is Bool(false) || (comparison is Construct(variant: Some(order), ..) && order != equal) {
-        return Ok(own comparison)
-      }
-    }
-    return mut self.eval_structural(operation, length, [PassedValue.ByValue(own count), PassedValue.ByValue(make_uint64_value(other.length()))])
-  }
-  if operation is Equal && subject is Named(applied) && type_properties.known_type(subject) is Some(Map) {
-    return mut self.call_instantiated(
-      identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.MapHasEqualEntries)),
-      applied.substitution(),
-      copy arguments,
+  match type {
+    Primitive(Unit) if operation is Hash => Ok(copy other)
+    Primitive(_) => mut self.relate_scalars(operation, subject, other)
+    Array(element, ..) | Storage(element) => mut self.relate_elements(operation, element, subject, other)
+    Named(applied) if operation is Equal && type_properties.known_type(type) is Some(Map) => mut self.call_instantiated(
+      call_method(well_known.Method.MapHasEqualEntries), applied.substitution(),
+      [values.PassedValue.ByValue(copy subject), values.PassedValue.ByValue(copy other)],
     )
+    _ => mut self.relate_fields(operation, type, subject, other)
   }
-  let Construct(variant, fields) = arguments[0].read(self.slots)? else {
-    Panic.crash("Evaluator: expected a constructed value")
-  }
-  let second_argument = arguments[1].read(self.slots)?
-  let equal = types.VariantIndex(well_known.Variant.OrderingEqual.index())
-  var result = match operation {
-    Hash => copy second_argument
-    Ordered => RuntimeValue.Construct(variant: Some(equal), fields: [])
-    Equal => RuntimeValue.Bool(value: true)
-  }
-  let field_types = self.component_types(subject, variant)
-  var components: List[(types.Type, RuntimeValue, RuntimeValue)] = []
-  if variant is Some(active) {
-    let tag = make_uint64_value(active.index)
-    let other = if operation is Hash {
-      copy result
-    } else {
-      let Construct(variant: Some(other), ..) = second_argument else { Panic.crash("Evaluator: expected a sum") }
-      make_uint64_value(other.index)
-    }
-    mut components.push((types.Type.Primitive(language.Primitive.UInt64), own tag, own other))
-  }
-  for field in fields {
-    let other = if operation is Hash {
-      copy result
-    } else {
-      let Construct(variant: other_variant, fields: other_fields) = second_argument else {
-        Panic.crash("Evaluator: expected a constructed value")
-      }
-      if variant != other_variant { break }
-      copy read_field_value(other_fields, field.field)
-    }
-    mut components.push((copy field_types[field.field.index], copy field.value, own other))
-  }
-  for field_type, left, right in own components {
-    let second = if operation is Hash { copy result } else { own right }
-    result = mut self.eval_structural(operation, field_type.widen(), [PassedValue.ByValue(own left), PassedValue.ByValue(own second)])?
-    if operation is Equal && result is Bool(false) { break }
-    if operation is Ordered && result is Construct(variant: Some(order), ..) && order != equal { break }
-  }
-  Ok(own result)
 }
 
 fn Evaluator.eval_intrinsic_call(
@@ -1046,7 +718,7 @@ fn Evaluator.eval_intrinsic_call(
   operation: intrinsic.Operation.Buffer | intrinsic.Operation.Vector | intrinsic.Operation.Runtime | intrinsic.Operation.IntegerProperty,
   type_arguments: List[types.Type],
   param_arguments: List[mir.Argument],
-) -> Result[RuntimeValue, Stop]
+) -> Result[values.RuntimeValue, Stop]
   uses Panic, RunForever
 {
   match operation {
@@ -1055,61 +727,70 @@ fn Evaluator.eval_intrinsic_call(
       let subject = specialization.substitute_type(self.core_definitions, frame.substitution, argument)
       let Some(bits) = types.find_integer_bits(subject) else { Panic.crash("Expected fixed-width integer") }
       let kind = if property is BitWidth { types.uint64_bits } else { bits }
-      Ok(RuntimeValue.Integer(kind, value: bits.property(property)))
+      Ok(values.RuntimeValue.Integer(kind, value: bits.property(property)))
     }
     Buffer(buffer_op) => match buffer_op {
       StorageSetCapacity
       | StorageLengthen
-      | StorageShorten
       | StoragePush
       | StoragePop
       | StorageInsert
+      | StorageInsertCopies
+      | StoragePushCopies
       | StorageRemove
-      | StorageSwap => {
-        if param_arguments.is_empty() {
-          Panic.crash("Evaluator: mutating buffer intrinsic missing storage argument")
-        }
-        let storage_location = mut self.eval_mut_operand_location(mut frame, param_arguments[0].value)?
-        let values = mut self.eval_operand_values(mut frame, param_arguments[1..])?
-        mutate_location(
-          mut self.slots,
-          storage_location,
-          transform: fn(current) {
-            eval_mutating_buffer_intrinsic(buffer_op, own current, values)
-          },
-        )
+      | StorageRemoveRange => {
+        let storage = mut self.locate_operand(mut frame, param_arguments[0].value, is_read: false)?
+        let operands = mut self.eval_operand_values(mut frame, param_arguments[1..])?
+        let changed = values.change_value(mut self.slots, storage)
+        buffers.change(buffer_op, mut changed, operands)
+      }
+      StorageSwap => {
+        let storage = mut self.locate_operand(mut frame, param_arguments[0].value, is_read: false)?
+        let operands = mut self.eval_operand_values(mut frame, param_arguments[1..])?
+        values.change_elements(mut self.slots, storage, fn(elements) { buffers.swap(mut elements, operands) })
+      }
+      StorageSet => {
+        let storage = mut self.locate_operand(mut frame, param_arguments[0].value, is_read: false)?
+        let operands = mut self.eval_operand_values(mut frame, param_arguments[1..])?
+        values.change_elements(mut self.slots, storage, fn(elements) { buffers.set(mut elements, operands) })
+      }
+      StorageAppend => {
+        let target = mut self.locate_operand(mut frame, param_arguments[0].value, is_read: false)?
+        let source = mut self.locate_operand(mut frame, param_arguments[1].value, is_read: false)?
+        let start = scalars.read_bits(mut self.eval_operand(mut frame, param_arguments[2].value)?)
+        buffers.append(mut self.slots, target, source, start)
       }
       pure_op => {
         let arguments = mut self.eval_call_arguments(mut frame, param_arguments)?
-        var values: List[view RuntimeValue] = List.with_capacity(arguments.length())
-        for argument in arguments {
-          mut values.push(argument.read(self.slots)?)
-        }
+        let operands = arguments.map(fn(argument) { argument.read(self.slots) })
         let type_args = type_arguments.map(fn(arg) { specialization.substitute_type(self.core_definitions, frame.substitution, arg) })
-        eval_pure_buffer_intrinsic(pure_op, type_args, values)
+        buffers.compute(pure_op, type_args, operands)
       }
     }
-    Vector(kind, operation: Store) => {
-      let storage_location = mut self.eval_mut_operand_location(mut frame, param_arguments[0].value)?
-      let values = mut self.eval_operand_values(mut frame, param_arguments[1..])?
-      mutate_location(mut self.slots, storage_location, transform: fn(current) {
-        store_vector(own current, kind.lane_count(), values)
-      })
-    }
-    Vector(kind, operation: vector_operation) => {
-      let arguments = mut self.eval_call_arguments(mut frame, param_arguments)?
-      var values: List[view RuntimeValue] = List.with_capacity(arguments.length())
-      for argument in arguments { mut values.push(argument.read(self.slots)?) }
-      eval_vector_intrinsic(kind, vector_operation, values)
+    Vector(kind, operation: vector_operation) => match vector_operation {
+      Store => {
+        let storage = mut self.locate_operand(mut frame, param_arguments[0].value, is_read: false)?
+        let operands = mut self.eval_operand_values(mut frame, param_arguments[1..])?
+        values.change_elements(mut self.slots, storage, fn(elements) { buffers.store_vector(mut elements, kind, operands) })
+      }
+      Load => {
+        let arguments = mut self.eval_call_arguments(mut frame, param_arguments)?
+        buffers.load_vector(kind, arguments.map(fn(argument) { argument.read(self.slots) }))
+      }
+      Splat | MoveMask | BitwiseNot => {
+        let operands = mut self.eval_operand_values(mut frame, param_arguments)?
+        Ok(vectors.compute_unary(kind, vector_operation, operands[0]))
+      }
+      Add | Subtract | Multiply | BitwiseAnd | BitwiseOr | BitwiseXor | ShiftLeft | ShiftRight | RotateRight
+      | CompareEqual => {
+        let operands = mut self.eval_operand_values(mut frame, param_arguments)?
+        Ok(vectors.compute_binary(kind, vector_operation, operands[0], operands[1]))
+      }
     }
     Runtime(runtime_op) => {
-      let values = mut self.eval_operand_values(mut frame, param_arguments)?
+      let operands = mut self.eval_operand_values(mut frame, param_arguments)?
       match runtime_op {
-        OutOfMemory => {
-          let elements = extract_sequence_elements(values[0])
-          let bytes = elements.map(extract_uint8)
-          Err(Stop.Panicked(message: String.from_utf8_lossy(bytes)))
-        }
+        OutOfMemory => Err(Stop.Panicked(message: buffers.read_text(values.Contents.Whole(operands[0]))))
         SharedNew => Err(Stop.NonData(part: "shared mutable state"))
         SeedPart => Err(Stop.DependsOnSeed)
         _ => Err(Stop.Panicked(message: "runtime intrinsic is not available during constant evaluation"))
@@ -1118,25 +799,10 @@ fn Evaluator.eval_intrinsic_call(
   }
 }
 
-fn CapabilityStack.find(self, capability: identity.DefinitionId.Capability) -> Option[ProvidedCapability] {
-  var index = self.scopes.length()
-  while index > 0
-    invariant index <= self.scopes.length()
-  {
-    index -= 1
-    for entry in self.scopes[index] {
-      if entry.capability == capability {
-        return Some(copy entry)
-      }
-    }
-  }
-  None
-}
-
-fn Evaluator.eval_call(mut self, frame: mut Frame, call: mir.Call) -> Result[RuntimeValue, Stop]
+fn Evaluator.eval_call(mut self, frame: mut Frame, call: mir.Call) -> Result[values.RuntimeValue, Stop]
   uses Panic, RunForever
 {
-  let param_arguments = mir.list_parameter_arguments(call)
+  let param_arguments = call.arguments
   match call.callee.target {
     Intrinsic(operation, type_arguments) =>
       mut self.eval_intrinsic_call(mut frame, operation, type_arguments, param_arguments)
@@ -1148,27 +814,38 @@ fn Evaluator.eval_call(mut self, frame: mut Frame, call: mir.Call) -> Result[Run
       mut self.call_instantiated(definition, resolved_args, own call_args)
     }
     Operation(call) => {
-      let call_args = mut self.eval_call_arguments(mut frame, param_arguments)?
+      let operands = mut self.eval_operand_values(mut frame, param_arguments)?
       let subject = specialization.substitute_type(self.core_definitions, frame.substitution, call.subject)
-      mut self.eval_structural(call.operation, subject.widen(), call_args)
+      mut self.eval_structural(call.operation, subject, operands[0], operands[1])
     }
     CapabilityMethod(operation, instantiation) => {
       let capability = self.core_definitions.operations[operation].owner
-      let Some(provided) = self.capabilities.find(capability) else {
+      let Some((provided, granted)) = self.capabilities.find(capability) else {
         return Err(
           Stop.Panicked(
             message: "capability `${self.core_definitions.show(capability)}` is not available during constant evaluation",
           ),
         )
       }
-      var call_args: List[PassedValue] = [own provided.receiver]
+      var call_args: List[values.PassedValue] = [values.PassedValue.ByLocation(copy provided.receiver)]
       mut call_args.append(mut self.eval_call_arguments(mut frame, param_arguments)?)
-      let definition = self.capabilities.methods[(provided.implementation, operation)]
-      var arguments = own provided.substitution
+      let definition = self.implementation_methods[(provided.implementation, operation)]
+      var arguments = copy provided.substitution
       for argument in instantiation {
         mut arguments.push(specialization.substitute_argument(self.core_definitions, frame.substitution, argument))
       }
-      mut self.call_instantiated(definition, arguments, own call_args)
+      let is_received = callable.signature(self.core_definitions, definition).uses.members.any(fn(requirement) {
+        requirement.capability == types.Capability.Named(capability)
+      })
+      let scope_count = self.capabilities.scopes.length()
+      let caller = self.capabilities.current
+      mut self.capabilities.enter_method(
+        granted, supplied: callable.list_caller_capabilities(self.core_definitions, definition),
+        own_provision: if is_received { None } else { Some(own provided) },
+      )
+      let returned = mut self.call_instantiated(definition, arguments, own call_args)
+      mut self.capabilities.restore(scope_count, caller)
+      own returned
     }
     Indirect(target_operand) => {
       let callee_value = mut self.eval_operand(mut frame, target_operand)?
@@ -1184,7 +861,7 @@ fn Evaluator.eval_call(mut self, frame: mut Frame, call: mir.Call) -> Result[Run
   }
 }
 
-fn Evaluator.find_source_graph(self, source: GraphSource) -> view mir.Graph
+fn Evaluator.find_source_graph(self, source: values.GraphSource) -> view mir.Graph[mir.Written]
   uses Panic
   views in self
 {
@@ -1205,9 +882,9 @@ fn Evaluator.find_source_graph(self, source: GraphSource) -> view mir.Graph
 
 fn Evaluator.call_lambda(
   mut self,
-  target: own RuntimeValue.Lambda,
-  arguments: own List[PassedValue],
-) -> Result[RuntimeValue, Stop]
+  target: own values.RuntimeValue.Lambda,
+  arguments: own List[values.PassedValue],
+) -> Result[values.RuntimeValue, Stop]
   uses Panic, RunForever
 {
   let graph = self.find_source_graph(target.source)
@@ -1225,21 +902,20 @@ fn Evaluator.call_lambda(
 fn Evaluator.eval_pull_next(
   mut self,
   frame: mut Frame,
-  cursor: Location,
+  cursor: values.Location,
   next: mir.DirectTarget,
-) -> Result[Option[RuntimeValue], Stop]
+) -> Result[Option[values.RuntimeValue], Stop]
   uses Panic, RunForever
 {
-  let cursor_arg = [PassedValue.ByLocation(location: copy cursor)]
+  let cursor_arg = [values.PassedValue.ByLocation(location: copy cursor)]
   let arguments = next.instantiation.map(fn(argument) {
     specialization.substitute_argument(self.core_definitions, frame.substitution, argument)
   })
   let result = mut self.call_instantiated(next.callee, arguments, own cursor_arg)?
   let some_variant = types.VariantIndex(well_known.Variant.OptionSome.index())
-  let some_field = types.FieldIndex(well_known.Field.OptionSomeValue.index())
   match result {
     Construct(variant: Some(active), fields) if active == some_variant =>
-      Ok(Some(copy read_field_value(fields, some_field)))
+      Ok(Some(copy fields[well_known.Field.OptionSomeValue.index()]))
     _ => Ok(None)
   }
 }
@@ -1286,7 +962,7 @@ fn Evaluator.continue_or_exit_loop(
   mut self,
   frame: mut Frame,
   head: mir.LoopHead,
-  item_value: own Option[RuntimeValue],
+  item_value: own Option[values.RuntimeValue],
   next_state: own LoopIterationState,
 ) -> Result[UInt64, Stop]
   uses Panic, RunForever
@@ -1294,7 +970,7 @@ fn Evaluator.continue_or_exit_loop(
   match own item_value {
     Some(value) => {
       let part_location = frame.resolve_local_location(head.part)
-      write_location(mut self.slots, part_location, own value)?
+      values.write_location(mut self.slots, part_location, own value)
       mut frame.for_loops.insert(head.body, value: own next_state)
       Ok(head.body.entry)
     }
@@ -1305,19 +981,19 @@ fn Evaluator.continue_or_exit_loop(
 fn Evaluator.exec_statement(
   mut self,
   frame: mut Frame,
-  body: mir.GraphBody,
-  statement: mir.GraphStatement,
+  body: mir.Body[mir.Written],
+  statement: mir.Statement[mir.Written],
 ) -> Result[Unit, Stop]
   uses Panic, RunForever
 {
   mut self.consume_step()?
   match statement.kind {
-    Basic(Bind(local, source: borrowed, ..)) => {
-      if body.locals[local].kind is Source(storage: Proof, ..) { return Ok(Unit) }
+    Run(Bind(local, source: borrowed, ..)) => {
+      if body.locals[local].kind is Proof(_) { return Ok(Unit) }
       mut frame.aliases.insert(local, mut self.resolve_location(mut frame, borrowed, is_read: false)?)
       Ok(Unit)
     }
-    Basic(Assign(target, value, ..)) => {
+    Run(Assign(target, value, ..)) => {
       let target_type = match target.root {
         Local(local) if target.projections.is_empty() && local < body.locals.length() =>
           copy body.locals[local].local_type
@@ -1325,32 +1001,31 @@ fn Evaluator.exec_statement(
       }
       let evaluated = mut self.eval_rvalue(mut frame, value, target_type)?
       let destination = mut self.resolve_location(mut frame, target, is_read: false)?
-      write_location(mut self.slots, destination, own evaluated)
+      values.write_location(mut self.slots, destination, own evaluated)
+      Ok(Unit)
     }
-    Basic(Call(destination, call)) => {
+    Run(Call(destination, call)) => {
       let returned = mut self.eval_call(mut frame, call)?
       if destination is Some(target_place) {
         let target_location = mut self.resolve_location(mut frame, target_place, is_read: false)?
-        write_location(mut self.slots, target_location, own returned)?
+        values.write_location(mut self.slots, target_location, own returned)
       }
       Ok(Unit)
     }
-    Basic(Assert(condition, message)) => match mut self.eval_operand(mut frame, condition)? {
+    Run(Assert(condition, message)) => match mut self.eval_operand(mut frame, condition)? {
       Bool(true) => Ok(Unit)
       Bool(false) => Err(Stop.AssertionFailed(message: copy message))
       _ => Panic.crash("Evaluator: Assert condition is not Bool")
     }
-    Basic(Live(_) | Dead(_) | LoanStart(..) | LoanEnd(_) | Echo(_))
-    | Drop(_)
-    | DropVariantStorage(..) => Ok(Unit)
-    ProvideStart(provided, ..) => {
+    Run(Echo(_)) => {
+      mut self.echoes.insert(EvaluationSite(definition: frame.source.definition(), node: statement.origin.node()))
+      Ok(Unit)
+    }
+    Added(_) => Ok(Unit)
+    Run(ProvideStart(provided, ..)) => {
       var entries: List[ProvidedCapability] = []
       for item in provided {
-        let receiver = if item.mode is Mut {
-          PassedValue.ByLocation(location: mut self.eval_mut_operand_location(mut frame, item.value)?)
-        } else {
-          PassedValue.ByValue(value: mut self.eval_operand(mut frame, item.value)?)
-        }
+        let receiver = mut self.locate_operand(mut frame, item.value, is_read: !(item.mode is Mut))?
         for entry in item.provides {
           mut entries.push(
             ProvidedCapability(
@@ -1362,13 +1037,70 @@ fn Evaluator.exec_statement(
           )
         }
       }
-      mut self.capabilities.scopes.push(own entries)
+      mut self.capabilities.enter(own entries)
       Ok(Unit)
     }
-    ProofWrite(..) => Ok(Unit)
-    ProvideEnd => {
-      let _ = mut self.capabilities.scopes.try_pop()
+    Run(ProvideEnd) => {
+      mut self.capabilities.leave()
       Ok(Unit)
+    }
+  }
+}
+
+fn read_switched_number(value: values.RuntimeValue) -> math.BigInteger
+  uses Panic
+{
+  match value {
+    Integer(value: number, ..) => copy number
+    Character(code_point) => math.BigInteger.from_integer(code_point)
+    _ => Panic.crash("Evaluator: a range tests a value that is not an integer or a character")
+  }
+}
+
+fn Evaluator.eval_endpoint(
+  mut self, frame: Frame, endpoint: core.PatternConstant.Integer | core.PatternConstant.Named,
+) -> Result[math.BigInteger, Stop]
+  uses Panic, RunForever
+{
+  match endpoint {
+    Integer(number) => Ok(copy number)
+    Named(constant) => Ok(read_switched_number(mut self.eval_root(frame, mir.Root.Constant(constant))?))
+  }
+}
+
+fn Evaluator.equals_subject(
+  mut self, subject: values.RuntimeValue, subject_type: types.Type, other: values.RuntimeValue,
+) -> Result[Bool, Stop]
+  uses Panic, RunForever
+{
+  Ok((mut self.eval_structural(language.StructuralOperation.Equal, subject_type, subject, other)?) is Bool(true))
+}
+
+fn Evaluator.holds_tested(
+  mut self, frame: Frame, subject: values.RuntimeValue, subject_type: types.Type, tested: constructors.TestedValue,
+) -> Result[Bool, Stop]
+  uses Panic, RunForever
+{
+  match tested {
+    Boolean(truth) => Ok(subject is Bool(holds) && holds == truth)
+    Interval(low, high) => {
+      let number = read_switched_number(subject)
+      Ok(big_integers.compare(low, number) != Ordering.Greater && big_integers.compare(number, high) != Ordering.Greater)
+    }
+    Text(text) => {
+      let literal = self.make_literal_value(subject_type, language.Literal.Text(copy text))
+      mut self.equals_subject(subject, subject_type, literal)
+    }
+    Constant(constant) => {
+      let value = mut self.eval_root(frame, mir.Root.Constant(constant))?
+      mut self.equals_subject(subject, subject_type, value)
+    }
+    ConstantRange(start, stop, is_inclusive) => {
+      let number = read_switched_number(subject)
+      let low = mut self.eval_endpoint(frame, start)?
+      if big_integers.compare(number, low) == Ordering.Less { return Ok(false) }
+      let order = big_integers.compare(number, mut self.eval_endpoint(frame, stop)?)
+      Ok(order == Ordering.Less || (is_inclusive && order == Ordering.Equal))
     }
   }
 }
@@ -1376,7 +1108,7 @@ fn Evaluator.exec_statement(
 fn Evaluator.step_terminator(
   mut self,
   frame: mut Frame,
-  body: mir.GraphBody,
+  body: mir.Body[mir.Written],
   terminator: mir.Terminator,
 ) -> Result[TerminatorStep, Stop]
   uses Panic, RunForever
@@ -1404,16 +1136,19 @@ fn Evaluator.step_terminator(
         None => Panic.crash("Evaluator: a switch has no case for the variant that its value holds")
       }
     }
-    SwitchInteger(choice) => {
+    SwitchValue(choice) => {
       if choice.find_only_target() is Some(target) {
         return Ok(TerminatorStep.Next(block: target))
       }
-      let value = match mut self.eval_operand(mut frame, choice.subject)? {
-        Integer(value: number, ..) => copy number
-        Character(code_point) => math.BigInteger.from_integer(code_point)
-        _ => Panic.crash("Evaluator: a switch on a value that is not an integer or a character")
+      let subject = mut self.eval_operand(mut frame, choice.subject)?
+      let operand_type = mir.extract_operand_type(choice.subject)
+      let subject_type = specialization.substitute_type(self.core_definitions, frame.substitution, operand_type)
+      for tested, target in choice.cases {
+        if mut self.holds_tested(frame, subject, subject_type, tested)? {
+          return Ok(TerminatorStep.Next(block: target))
+        }
       }
-      match (copy choice.cases.get(value)).or(choice.rest) {
+      match choice.rest {
         Some(target) => Ok(TerminatorStep.Next(block: target))
         None => Panic.crash("Evaluator: a switch has no case for its value")
       }
@@ -1422,9 +1157,9 @@ fn Evaluator.step_terminator(
       Range(start, stop, is_inclusive) => {
         let start_val = mut self.eval_operand(mut frame, start)?
         let stop_val = mut self.eval_operand(mut frame, stop)?
-        let (item_value, next_state): (Option[RuntimeValue], LoopIterationState) = match start_val {
+        let (item_value, next_state): (Option[values.RuntimeValue], LoopIterationState) = match start_val {
           Integer(kind, value: low) => {
-            let (_, high) = require_integer(stop_val)
+            let (_, high) = scalars.read_integer(stop_val)
             let range_state: LoopIterationState.IntegerRange = LoopIterationState.IntegerRange(
               current: copy low,
               stop: own high,
@@ -1432,7 +1167,7 @@ fn Evaluator.step_terminator(
               integer_kind: kind,
             )
             let first = if integer_range_has_value(range_state) {
-              Some(RuntimeValue.Integer(kind, value: copy range_state.current))
+              Some(values.RuntimeValue.Integer(kind, value: copy range_state.current))
             } else {
               None
             }
@@ -1446,7 +1181,7 @@ fn Evaluator.step_terminator(
                 is_inclusive,
               )
               let first = if character_range_has_value(range_state) {
-                Some(RuntimeValue.Character(code_point: range_state.current))
+                Some(values.RuntimeValue.Character(code_point: range_state.current))
               } else {
                 None
               }
@@ -1485,7 +1220,7 @@ fn Evaluator.step_terminator(
       let next_block = match own active_state {
         IntegerRange as range_state => match advance_integer_range(own range_state) {
           Some(next_state) => {
-            let item_value = Some(RuntimeValue.Integer(kind: next_state.integer_kind, value: copy next_state.current))
+            let item_value = Some(values.RuntimeValue.Integer(kind: next_state.integer_kind, value: copy next_state.current))
             mut self.continue_or_exit_loop(
               mut frame,
               head,
@@ -1497,7 +1232,7 @@ fn Evaluator.step_terminator(
         }
         CharacterRange as range_state => match advance_character_range(range_state) {
           Some(next_state) => {
-            let item_value = Some(RuntimeValue.Character(code_point: next_state.current))
+            let item_value = Some(values.RuntimeValue.Character(code_point: next_state.current))
             mut self.continue_or_exit_loop(
               mut frame,
               head,
@@ -1520,7 +1255,7 @@ fn Evaluator.step_terminator(
       Ok(TerminatorStep.Next(block: next_block))
     }
     Return(Some(operand)) => Ok(TerminatorStep.Returned(value: mut self.eval_operand(mut frame, operand)?))
-    Return(None) => Ok(TerminatorStep.Returned(value: RuntimeValue.Unit))
+    Return(None) => Ok(TerminatorStep.Returned(value: values.RuntimeValue.Unit))
     Todo(_) => Err(Stop.TodoReached(message: "todo reached", site: None))
     Unreachable => Err(Stop.Panicked(message: "unreachable code reached"))
     Fork(..) | BranchEnd(_) | Cancel(..) =>
@@ -1528,21 +1263,11 @@ fn Evaluator.step_terminator(
   }
 }
 
-fn GraphSource.definition(self) -> identity.DefinitionId
-  cost time O(1)
-{
-  match self {
-    Function(instance) => instance.definition
-    Initializer(constant) => constant
-    EvaluatedAssert(definition, ..) => definition
-  }
-}
-
 fn Frame.bind_arguments(
   mut self,
-  slots: mut List[RuntimeValue],
+  slots: mut List[values.RuntimeValue],
   locals: List[UInt64],
-  arguments: own List[PassedValue],
+  arguments: own List[values.PassedValue],
 )
   uses Panic
 {
@@ -1562,13 +1287,13 @@ fn Frame.bind_arguments(
 
 fn Evaluator.eval_body(
   mut self,
-  source: GraphSource,
+  source: values.GraphSource,
   substitution: own List[types.Argument],
-  body: mir.GraphBody,
-  arguments: own List[PassedValue],
+  body: mir.Body[mir.Written],
+  arguments: own List[values.PassedValue],
   capture_locals: List[UInt64],
-  captures: own List[PassedValue],
-) -> Result[RuntimeValue, Stop]
+  captures: own List[values.PassedValue],
+) -> Result[values.RuntimeValue, Stop]
   uses Panic, RunForever
 {
   mut self.dependencies.insert(source.definition())
@@ -1577,7 +1302,7 @@ fn Evaluator.eval_body(
   }
   let slot_base = self.slots.length()
   for _ in 0..body.locals.length() {
-    mut self.slots.push(RuntimeValue.Uninitialized)
+    mut self.slots.push(values.RuntimeValue.Uninitialized)
   }
   var frame = Frame(
     source: copy source,
@@ -1588,14 +1313,15 @@ fn Evaluator.eval_body(
   )
   mut frame.bind_arguments(mut self.slots, body.parameters, own arguments)
   mut frame.bind_arguments(mut self.slots, capture_locals, own captures)
-  let cap_depth = self.capabilities.scopes.length()
+  let scope_count = self.capabilities.scopes.length()
+  let caller = self.capabilities.current
   let result = mut self.run_frame_blocks(mut frame, body)
-  mut self.capabilities.scopes.truncate(cap_depth)
+  mut self.capabilities.restore(scope_count, caller)
   mut self.slots.truncate(slot_base)
   result
 }
 
-fn locate_stop(stop: own Stop, graph: GraphSource, origin: core.Origin) -> Stop
+fn locate_stop(stop: own Stop, graph: values.GraphSource, origin: core.Origin) -> Stop
   cost time O(1)
 {
   let definition = graph.definition()
@@ -1609,8 +1335,8 @@ fn locate_stop(stop: own Stop, graph: GraphSource, origin: core.Origin) -> Stop
 fn Evaluator.run_frame_blocks(
   mut self,
   frame: mut Frame,
-  body: mir.GraphBody,
-) -> Result[RuntimeValue, Stop]
+  body: mir.Body[mir.Written],
+) -> Result[values.RuntimeValue, Stop]
   uses Panic, RunForever
 {
   var block: UInt64 = 0
@@ -1633,12 +1359,12 @@ fn Evaluator.run_frame_blocks(
   }
 }
 
-fn finish_evaluation(execution: own Result[RuntimeValue, Stop]) -> Evaluation
+fn finish_evaluation(execution: own Result[values.RuntimeValue, Stop], echoes: own Set[EvaluationSite]) -> Evaluation
   uses Panic
 {
   let stop = match own execution {
-    Ok(value) => match to_constant_value(value) {
-      Ok(stored) => return Evaluation.Evaluated(value: own stored)
+    Ok(value) => match values.to_constant_value(value) {
+      Ok(stored) => return Evaluation.Evaluated(value: own stored, own echoes)
       Err(stop) => own stop
     }
     Err(stop) => own stop
@@ -1650,13 +1376,13 @@ fn finish_evaluation(execution: own Result[RuntimeValue, Stop]) -> Evaluation
   }
 }
 
-fn Evaluator.eval_initializer(mut self, constant: identity.DefinitionId.Constant) -> Result[RuntimeValue, Stop]
+fn Evaluator.eval_initializer(mut self, constant: identity.DefinitionId.Constant) -> Result[values.RuntimeValue, Stop]
   uses Panic, RunForever
 {
   if self.visiting.contains(constant) {
     return Err(Stop.DependsOnItself(constant))
   }
-  let source = GraphSource.Initializer(constant)
+  let source = values.GraphSource.Initializer(constant)
   let graph = self.find_source_graph(source)
   mut self.visiting.push(constant)
   let outcome = mut self.eval_body(source, [], graph.root, arguments: [], capture_locals: [], captures: [])
@@ -1673,7 +1399,11 @@ fn Evaluator.evaluate_constant_internal(mut self, constant: identity.DefinitionI
   self.dependencies = Set.with_capacity(0)
   let remaining = self.steps_remaining
   self.steps_remaining = self.step_limit
-  let outcome = finish_evaluation(mut self.eval_initializer(constant))
+  let reached = own self.echoes
+  self.echoes = Set.with_capacity(0)
+  let execution = mut self.eval_initializer(constant)
+  let outcome = finish_evaluation(own execution, own self.echoes)
+  self.echoes = own reached
   self.steps_remaining = remaining
   let dependencies = own self.dependencies
   self.dependencies = own caller
@@ -1698,727 +1428,13 @@ public fn Evaluator.evaluate_assertion(
 {
   self.steps_remaining = self.step_limit
   mut self.dependencies.clear()
-  let source = GraphSource.EvaluatedAssert(definition, condition)
+  self.echoes = Set.with_capacity(0)
+  let source = values.GraphSource.EvaluatedAssert(definition, condition)
   let graph = self.find_source_graph(source)
-  finish_evaluation(mut self.eval_body(source, [], graph.root, arguments: [], capture_locals: [], captures: []))
-}
-
-fn take_slot(slots: mut List[RuntimeValue], slot: UInt64) -> RuntimeValue
-  ensures slots.length() == old(slots.length())
-  uses Panic
-  cost time O(1)
-{
-  if slot >= slots.length() {
-    Panic.crash("Evaluator: slot ${slot} out of bounds")
-  }
-  mut slots.push(RuntimeValue.Uninitialized)
-  let last = slots.length() - 1
-  mut slots.swap(slot, last)
-  mut slots.pop()
-}
-
-fn find_field_index(fields: List[RuntimeField], target: types.FieldIndex) -> Option[UInt64]
-  ensures match result {
-    Some(position) => position < fields.length()
-    None => true
-  }
-  cost time O(fields.length())
-{
-  for index, field in fields.enumerate() {
-    if field.field == target {
-      return Some(index)
-    }
-  }
-  None
-}
-
-fn read_field_value(fields: List[RuntimeField], target: types.FieldIndex) -> view RuntimeValue
-  uses Panic
-  views fields
-{
-  match find_field_index(fields, target) {
-    Some(position) => fields[position].value
-    None => Panic.crash("Evaluator: missing field ${target.index}")
-  }
-}
-
-fn extract_sequence_elements(value: RuntimeValue) -> view List[RuntimeValue]
-  uses Panic
-  views value
-  cost time O(1)
-{
-  match value {
-    Array(elements) | Storage(elements, ..) => elements
-    Construct(variant: None, fields) if fields.length() == 1 => match fields[0].value {
-      Storage(elements, ..) => elements
-      _ => Panic.crash("Evaluator: expected sequence record wrapping Storage")
-    }
-    _ => Panic.crash("Evaluator: expected sequence value")
-  }
-}
-
-fn slice_sequence_value(
-  sequence: RuntimeValue,
-  start_index: UInt64,
-  stop_index: Option[UInt64],
-) -> Result[RuntimeValue, Stop]
-  uses Panic
-{
-  let elements = extract_sequence_elements(sequence)
-  let end_index = stop_index.unwrap_or(elements.length())
-  if end_index > elements.length() || start_index > end_index {
-    return Err(Stop.Panicked(message: "range out of bounds"))
-  }
-  Ok(
-    RuntimeValue.Construct(
-      variant: None,
-      fields: [
-        RuntimeField(
-          field: types.FieldIndex(index: 0),
-          value: RuntimeValue.Storage(elements: copy elements[start_index..end_index], capacity: end_index - start_index),
-        ),
-      ],
-    ),
-  )
-}
-
-fn read_single_step(root: RuntimeValue, step: PathStep) -> Result[view RuntimeValue, Stop]
-  uses Panic
-  views root
-{
-  match step {
-    Field(field) => match root {
-      Construct(fields, ..) => Ok(read_field_value(fields, field))
-      _ => Panic.crash("Evaluator: Field projection on non-record")
-    }
-    TupleElement(index) => match root {
-      Construct(variant: None, fields) => Ok(read_field_value(fields, target: types.FieldIndex(index: index)))
-      _ => Panic.crash("Evaluator: TupleElement projection on non-tuple")
-    }
-    VariantField(variant, field) => match root {
-      Construct(variant: Some(active), fields) if active == variant => Ok(read_field_value(fields, field))
-      _ => Panic.crash("Evaluator: VariantField projection mismatch")
-    }
-    Element(index) => {
-      let elements = extract_sequence_elements(root)
-      if index >= elements.length() {
-        Err(Stop.Panicked(message: "index out of bounds"))
-      } else {
-        Ok(elements[index])
-      }
-    }
-  }
-}
-
-fn read_location(slots: List[RuntimeValue], location: Location) -> Result[view RuntimeValue, Stop]
-  uses Panic
-  views slots
-{
-  var current: view RuntimeValue = slots[location.slot]
-  for step in location.path {
-    current = read_single_step(current, step)?
-  }
-  Ok(current)
-}
-
-type PathUpdateResult[Output](updated: RuntimeValue, output: Output)
-
-fn update_list_element[Output](
-  elements: own List[RuntimeValue],
-  index: UInt64,
-  path: List[PathStep],
-  depth: UInt64,
-  transform: (fn(own RuntimeValue) -> Result[PathUpdateResult[Output], Stop] uses generic Granted),
-) -> Result[(List[RuntimeValue], Output), Stop]
-  requires depth < path.length()
-  decreases path.length() - depth
-  uses Panic, generic Granted
-{
-  var updated_elements = own elements
-  if index >= updated_elements.length() {
-    return Err(Stop.Panicked(message: "index out of bounds"))
-  }
-  let current = take_slot(mut updated_elements, index)
-  let stepped = update_at_path(own current, path, depth: depth + 1, transform: transform)?
-  updated_elements[index] = own stepped.updated
-  Ok((own updated_elements, own stepped.output))
-}
-
-fn update_field_value[Output](
-  fields: own List[RuntimeField],
-  target: types.FieldIndex,
-  path: List[PathStep],
-  depth: UInt64,
-  transform: (fn(own RuntimeValue) -> Result[PathUpdateResult[Output], Stop] uses generic Granted),
-) -> Result[(List[RuntimeField], Output), Stop]
-  requires depth < path.length()
-  decreases path.length() - depth
-  uses Panic, generic Granted
-{
-  var updated_fields = own fields
-  let Some(position) = find_field_index(updated_fields, target) else {
-    Panic.crash("Evaluator: missing field ${target.index} during update")
-  }
-  mut updated_fields.push(RuntimeField(field: target, value: RuntimeValue.Uninitialized))
-  let last = updated_fields.length() - 1
-  mut updated_fields.swap(position, last)
-  let removed = mut updated_fields.pop()
-  let stepped = update_at_path(own removed.value, path, depth: depth + 1, transform: transform)?
-  updated_fields[position] = RuntimeField(field: removed.field, value: own stepped.updated)
-  Ok((own updated_fields, own stepped.output))
-}
-
-fn update_at_path[Output](
-  root: own RuntimeValue,
-  path: List[PathStep],
-  depth: UInt64,
-  transform: (fn(own RuntimeValue) -> Result[PathUpdateResult[Output], Stop] uses generic Granted),
-) -> Result[PathUpdateResult[Output], Stop]
-  requires depth <= path.length()
-  decreases path.length() - depth
-  uses Panic, generic Granted
-{
-  if depth >= path.length() {
-    return transform(own root)
-  }
-  match path[depth] {
-    Field(field) => match own root {
-      Construct(variant, fields) => {
-        let (updated_fields, output) = update_field_value(own fields, field, path, depth, transform)?
-        Ok(PathUpdateResult(updated: RuntimeValue.Construct(variant, fields: own updated_fields), output: own output))
-      }
-      _ => Panic.crash("Evaluator: Field update on non-record")
-    }
-    TupleElement(index) => match own root {
-      Construct(variant: None, fields) => {
-        let (updated_fields, output) = update_field_value(
-          own fields,
-          target: types.FieldIndex(index: index),
-          path: path,
-          depth: depth,
-          transform: transform,
-        )?
-        Ok(PathUpdateResult(updated: RuntimeValue.Construct(variant: None, fields: own updated_fields), output: own output))
-      }
-      _ => Panic.crash("Evaluator: TupleElement update on non-tuple")
-    }
-    VariantField(variant, field) => match own root {
-      Construct(variant: Some(active), fields) if active == variant => {
-        let (updated_fields, output) = update_field_value(own fields, field, path, depth, transform)?
-        Ok(PathUpdateResult(updated: RuntimeValue.Construct(variant: Some(active), fields: own updated_fields), output: own output))
-      }
-      _ => Panic.crash("Evaluator: VariantField update mismatch")
-    }
-    Element(index) => match own root {
-      Array(elements) => {
-        let (updated_elements, output) = update_list_element(own elements, index, path, depth, transform)?
-        Ok(PathUpdateResult(updated: RuntimeValue.Array(elements: own updated_elements), output: own output))
-      }
-      Storage(elements, capacity) => {
-        let (updated_elements, output) = update_list_element(own elements, index, path, depth, transform)?
-        Ok(PathUpdateResult(updated: RuntimeValue.Storage(elements: own updated_elements, capacity: capacity), output: own output))
-      }
-      Construct(variant: None, fields) if fields.length() == 1 => {
-        var updated_fields = own fields
-        let removed_field = mut updated_fields.pop()
-        match own removed_field.value {
-          Storage(elements, capacity) => {
-            let (updated_elements, output) = update_list_element(own elements, index, path, depth, transform)?
-            mut updated_fields.push(
-              RuntimeField(
-                field: removed_field.field,
-                value: RuntimeValue.Storage(elements: own updated_elements, capacity: capacity),
-              ),
-            )
-            Ok(PathUpdateResult(updated: RuntimeValue.Construct(variant: None, fields: own updated_fields), output: own output))
-          }
-          _ => Panic.crash("Evaluator: Element update on non-sequence record")
-        }
-      }
-      _ => Panic.crash("Evaluator: Element update on non-sequence value")
-    }
-  }
-}
-
-fn write_location(slots: mut List[RuntimeValue], location: Location, new_value: own RuntimeValue) -> Result[Unit, Stop]
-  uses Panic
-{
-  if location.path.is_empty() {
-    slots[location.slot] = own new_value
-    return Ok(Unit)
-  }
-  let root = take_slot(mut slots, location.slot)
-  let updated_entry = update_at_path[Unit](
-    own root,
-    location.path,
-    depth: 0,
-    transform: fn(_) { Ok(PathUpdateResult(updated: copy new_value, output: Unit)) },
-  )?
-  slots[location.slot] = own updated_entry.updated
-  Ok(Unit)
-}
-
-fn mutate_location[Output](
-  slots: mut List[RuntimeValue],
-  location: Location,
-  transform: (fn(own RuntimeValue) -> Result[PathUpdateResult[Output], Stop] uses generic Granted),
-) -> Result[Output, Stop]
-  uses Panic, generic Granted
-{
-  let root = take_slot(mut slots, location.slot)
-  let updated_entry = update_at_path(own root, location.path, depth: 0, transform: transform)?
-  slots[location.slot] = own updated_entry.updated
-  Ok(own updated_entry.output)
-}
-
-type ScalarTarget =
-  | Integer(kind: types.IntegerBits)
-  | Float32
-  | Float64
-  | Bool
-  | Character
-
-fn classify_scalar_type(type_value: types.Type) -> Option[ScalarTarget] {
-  match types.strip_view(type_value) {
-    Primitive(primitive) => match primitive {
-      Bool => Some(ScalarTarget.Bool)
-      Character => Some(ScalarTarget.Character)
-      Float32 => Some(ScalarTarget.Float32)
-      Float64 => Some(ScalarTarget.Float64)
-      other => types.find_integer_bits(types.Type.Primitive(other)).map(fn(kind) { ScalarTarget.Integer(kind) })
-    }
-    _ => None
-  }
-}
-
-fn require_integer(value: RuntimeValue) -> (types.IntegerBits, math.BigInteger)
-  uses Panic
-{
-  match value {
-    Integer(kind, value: number) => (kind, copy number)
-    _ => Panic.crash("Evaluator: expected integer operand")
-  }
-}
-
-fn require_float32(value: RuntimeValue) -> Float32
-  uses Panic
-{
-  match value {
-    Float32(bits) => Float32.from_bits(bits)
-    _ => Panic.crash("Evaluator: expected Float32 operand")
-  }
-}
-
-fn require_float64(value: RuntimeValue) -> Float64
-  uses Panic
-{
-  match value {
-    Float64(bits) => Float64.from_bits(bits)
-    _ => Panic.crash("Evaluator: expected Float64 operand")
-  }
-}
-
-fn float32_fits_integer(value: Float32, target: types.IntegerBits) -> Bool {
-  if floats.is_nan(value) {
-    return false
-  }
-  let min_bound = target.minimum()
-  let under = min_bound.subtract(math.BigInteger.from_integer(1))
-  let lower_holds = if math.BigInteger.from_float64(under.to_float32().to_float64()) == Some(copy under) {
-    floats.ieee_less(under.to_float32(), value)
-  } else {
-    floats.ieee_less_or_equal(min_bound.to_float32(), value)
-  }
-  lower_holds && floats.ieee_less(value, target.maximum().add(math.BigInteger.from_integer(1)).to_float32())
-}
-
-fn float64_fits_integer(value: Float64, target: types.IntegerBits) -> Bool {
-  if floats.is_nan(value) {
-    return false
-  }
-  let min_bound = target.minimum()
-  let under = min_bound.subtract(math.BigInteger.from_integer(1))
-  let lower_holds = if math.BigInteger.from_float64(under.to_float64()) == Some(copy under) {
-    floats.ieee_less(under.to_float64(), value)
-  } else {
-    floats.ieee_less_or_equal(min_bound.to_float64(), value)
-  }
-  lower_holds && floats.ieee_less(value, target.maximum().add(math.BigInteger.from_integer(1)).to_float64())
-}
-
-fn apply_comparison(comparison: language.Comparison, ordering: Ordering) -> Bool
-  cost time O(1)
-{
-  match comparison, ordering {
-    Equal, Equal => true
-    NotEqual, Less | Greater => true
-    Less, Less => true
-    LessEqual, Less | Equal => true
-    Greater, Greater => true
-    GreaterEqual, Greater | Equal => true
-    _, _ => false
-  }
-}
-
-fn compare_ordered_scalars(left: RuntimeValue, right: RuntimeValue) -> Ordering
-  uses Panic
-{
-  match left, right {
-    Integer(value: a, ..), Integer(value: b, ..) => big_integers.compare(a, b)
-    Bool(a), Bool(b) => order.compare(a, b)
-    Character(a), Character(b) => order.compare(a, b)
-    Float32(a), Float32(b) => order.compare(Float32.from_bits(a), Float32.from_bits(b))
-    Float64(a), Float64(b) => order.compare(Float64.from_bits(a), Float64.from_bits(b))
-    Unit, Unit => Ordering.Equal
-    _, _ => Panic.crash("Evaluator: cannot compare incompatible scalar values")
-  }
-}
-
-fn eval_compare_values(
-  comparison: language.Comparison,
-  left: RuntimeValue,
-  right: RuntimeValue,
-) -> Result[RuntimeValue, Stop]
-  uses Panic
-{
-  Ok(RuntimeValue.Bool(value: apply_comparison(comparison, compare_ordered_scalars(left, right))))
-}
-
-fn convert_integer_to_target(
-  source_kind: types.IntegerBits,
-  number: math.BigInteger,
-  target: ScalarTarget,
-) -> Result[RuntimeValue, Stop] {
-  match target {
-    Integer(target_kind) => Ok(RuntimeValue.Integer(kind: target_kind, value: target_kind.wrap(number)))
-    Float32 => Ok(RuntimeValue.Float32(bits: number.to_float32().to_bits()))
-    Float64 => Ok(RuntimeValue.Float64(bits: number.to_float64().to_bits()))
-    Bool => Ok(RuntimeValue.Bool(value: !number.is_zero()))
-    Character => Ok(RuntimeValue.Character(code_point: integers.from_integer[UInt32, UInt64](source_kind.unsigned_bits(number) & 4294967295)))
-  }
-}
-
-fn convert_float64_to_integer(
-  float_value: Float64,
-  fits: Bool,
-  target_kind: types.IntegerBits,
-) -> Result[RuntimeValue, Stop] {
-  if !fits {
-    return Err(Stop.Panicked(message: "conversion out of range"))
-  }
-  match math.BigInteger.from_float64(floats.truncate(float_value)) {
-    Some(integer_value) => Ok(RuntimeValue.Integer(kind: target_kind, value: own integer_value))
-    None => Err(Stop.Panicked(message: "conversion out of range"))
-  }
-}
-
-fn eval_convert_scalar(value: RuntimeValue, target: ScalarTarget) -> Result[RuntimeValue, Stop]
-  uses Panic
-{
-  match value, target {
-    Integer(kind, value: number), _ => convert_integer_to_target(kind, number, target)
-    Float32(bits), Integer(target_kind) => {
-      let float_value = Float32.from_bits(bits)
-      convert_float64_to_integer(
-        float_value.to_float64(),
-        fits: float32_fits_integer(float_value, target_kind),
-        target_kind: target_kind,
-      )
-    }
-    Float32(bits), Float32 => Ok(RuntimeValue.Float32(bits))
-    Float32(bits), Float64 => Ok(RuntimeValue.Float64(bits: Float32.from_bits(bits).to_float64().to_bits()))
-    Float64(bits), Integer(target_kind) => {
-      let float_value = Float64.from_bits(bits)
-      convert_float64_to_integer(
-        float_value,
-        fits: float64_fits_integer(float_value, target_kind),
-        target_kind: target_kind,
-      )
-    }
-    Float64(bits), Float32 => Ok(RuntimeValue.Float32(bits: Float64.from_bits(bits).to_float32().to_bits()))
-    Float64(bits), Float64 => Ok(RuntimeValue.Float64(bits))
-    Bool(truth), Integer(target_kind) =>
-      Ok(RuntimeValue.Integer(kind: target_kind, value: math.BigInteger.from_integer(if truth { 1 } else { 0 })))
-    Bool(truth), Bool => Ok(RuntimeValue.Bool(value: truth))
-    Character(code_point), Integer(target_kind) =>
-      Ok(RuntimeValue.Integer(kind: target_kind, value: target_kind.wrap(math.BigInteger.from_integer(code_point))))
-    Character(code_point), Character => Ok(RuntimeValue.Character(code_point))
-    _, _ => Panic.crash("Evaluator: unsupported scalar conversion")
-  }
-}
-
-fn eval_fits_scalar(value: RuntimeValue, target_kind: types.IntegerBits) -> Result[RuntimeValue, Stop]
-  uses Panic
-{
-  match value {
-    Integer(value: number, ..) => Ok(RuntimeValue.Bool(value: target_kind.can_represent(number)))
-    Float32(bits) => Ok(RuntimeValue.Bool(value: float32_fits_integer(Float32.from_bits(bits), target_kind)))
-    Float64(bits) => Ok(RuntimeValue.Bool(value: float64_fits_integer(Float64.from_bits(bits), target_kind)))
-    _ => Panic.crash("Evaluator: unsupported fits source")
-  }
-}
-
-fn integer_result(
-  kind: types.IntegerBits,
-  calculation: own Result[math.BigInteger, types.ArithmeticError],
-) -> Result[RuntimeValue, Stop] {
-  match own calculation {
-    Ok(value) => Ok(RuntimeValue.Integer(kind, own value))
-    Err(reason) => Err(Stop.Arithmetic(reason, site: None))
-  }
-}
-
-fn eval_negate(first: RuntimeValue) -> Result[RuntimeValue, Stop]
-  uses Panic
-{
-  match first {
-    Integer(kind, value: a) => integer_result(kind, kind.negate(a))
-    Float32(a) => Ok(RuntimeValue.Float32(bits: (-Float32.from_bits(a)).to_bits()))
-    Float64(a) => Ok(RuntimeValue.Float64(bits: (-Float64.from_bits(a)).to_bits()))
-    _ => Panic.crash("Evaluator: invalid operand to Negate")
-  }
-}
-
-fn eval_checked_arithmetic_op(
-  operation: intrinsic.Scalar.Add
-    | intrinsic.Scalar.Subtract
-    | intrinsic.Scalar.Multiply
-    | intrinsic.Scalar.Divide
-    | intrinsic.Scalar.Remainder,
-  first: RuntimeValue,
-  second: RuntimeValue,
-) -> Result[RuntimeValue, Stop]
-  uses Panic
-{
-  match first {
-    Integer(kind, value: a) => {
-      let (_, b) = require_integer(second)
-      integer_result(kind, kind.evaluate_binary(operation, a, b))
-    }
-    Float32(a_bits) => {
-      let a = Float32.from_bits(a_bits)
-      let b = require_float32(second)
-      let value = match operation {
-        Add => a + b
-        Subtract => a - b
-        Multiply => a * b
-        Divide => a / b
-        Remainder => a % b
-      }
-      Ok(RuntimeValue.Float32(bits: value.to_bits()))
-    }
-    Float64(a_bits) => {
-      let a = Float64.from_bits(a_bits)
-      let b = require_float64(second)
-      let value = match operation {
-        Add => a + b
-        Subtract => a - b
-        Multiply => a * b
-        Divide => a / b
-        Remainder => a % b
-      }
-      Ok(RuntimeValue.Float64(bits: value.to_bits()))
-    }
-    _ => Panic.crash("Evaluator: invalid operands to checked arithmetic")
-  }
-}
-
-fn eval_wrapping_and_overflow_op(
-  operation: intrinsic.Scalar.WrappingAdd
-    | intrinsic.Scalar.WrappingSubtract
-    | intrinsic.Scalar.WrappingMultiply
-    | intrinsic.Scalar.AddOverflows
-    | intrinsic.Scalar.SubtractOverflows
-    | intrinsic.Scalar.MultiplyOverflows,
-  first: RuntimeValue,
-  second: RuntimeValue,
-) -> Result[RuntimeValue, Stop]
-  uses Panic
-{
-  let (kind, a) = require_integer(first)
-  let (_, b) = require_integer(second)
-  match operation {
-    WrappingAdd => Ok(RuntimeValue.Integer(kind, value: kind.wrap(a.add(b))))
-    WrappingSubtract => Ok(RuntimeValue.Integer(kind, value: kind.wrap(a.subtract(b))))
-    WrappingMultiply => Ok(RuntimeValue.Integer(kind, value: kind.wrap(a.multiply(b))))
-    AddOverflows => Ok(RuntimeValue.Bool(value: !kind.can_represent(a.add(b))))
-    SubtractOverflows => Ok(RuntimeValue.Bool(value: !kind.can_represent(a.subtract(b))))
-    MultiplyOverflows => Ok(RuntimeValue.Bool(value: !kind.can_represent(a.multiply(b))))
-  }
-}
-
-fn eval_unary_bitwise_op(
-  operation: intrinsic.Scalar.Complement
-    | intrinsic.Scalar.LeadingZeros
-    | intrinsic.Scalar.TrailingZeros
-    | intrinsic.Scalar.CountOnes
-    | intrinsic.Scalar.SwapBytes,
-  first: RuntimeValue,
-) -> Result[RuntimeValue, Stop]
-  uses Panic
-{
-  let (kind, a) = require_integer(first)
-  let width = kind.bits()
-  match operation {
-    Complement => Ok(RuntimeValue.Integer(kind, value: kind.complement(a)))
-    LeadingZeros => {
-      let raw = kind.unsigned_bits(a)
-      let count = if raw == 0 { width } else { integers.leading_zeros(raw) - (64 - width) }
-      Ok(RuntimeValue.Integer(kind: types.uint64_bits, value: math.BigInteger.from_integer(count)))
-    }
-    TrailingZeros => {
-      let raw = kind.unsigned_bits(a)
-      let count = if raw == 0 { width } else { integers.trailing_zeros(raw) }
-      Ok(RuntimeValue.Integer(kind: types.uint64_bits, value: math.BigInteger.from_integer(count)))
-    }
-    CountOnes => Ok(
-      RuntimeValue.Integer(
-        kind: types.uint64_bits,
-        value: math.BigInteger.from_integer(integers.count_ones(kind.unsigned_bits(a))),
-      ),
-    )
-    SwapBytes => {
-      let raw = kind.unsigned_bits(a)
-      let swapped = match kind.width {
-        Bits8 => raw
-        Bits16 => ((raw & 255) << 8) | ((raw >> 8) & 255)
-        Bits32 => integers.from_integer[UInt64, UInt32](integers.swap_bytes(integers.from_integer[UInt32, UInt64](raw & 4294967295)))
-        Bits64 => integers.swap_bytes(raw)
-      }
-      Ok(RuntimeValue.Integer(kind, value: kind.wrap(math.BigInteger.from_integer(swapped))))
-    }
-  }
-}
-
-fn eval_binary_bitwise_op(
-  operation: intrinsic.Scalar.BitAnd
-    | intrinsic.Scalar.BitOr
-    | intrinsic.Scalar.BitXor
-    | intrinsic.Scalar.ShiftLeft
-    | intrinsic.Scalar.ShiftRight
-    | intrinsic.Scalar.RotateLeft
-    | intrinsic.Scalar.RotateRight
-    | intrinsic.Scalar.MultiplyHigh,
-  first: RuntimeValue,
-  second: RuntimeValue,
-) -> Result[RuntimeValue, Stop]
-  uses Panic
-{
-  let (kind, a) = require_integer(first)
-  let (b_kind, b) = require_integer(second)
-  let width = kind.bits()
-  match operation {
-    BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight => integer_result(kind, kind.evaluate_binary(operation, a, b))
-    RotateLeft | RotateRight => {
-      let raw = kind.unsigned_bits(a)
-      let shift = b_kind.unsigned_bits(b) % width
-      let rotated = if shift == 0 {
-        raw
-      } else if operation is RotateLeft {
-        (raw << shift) | (raw >> (width - shift))
-      } else {
-        (raw >> shift) | (raw << (width - shift))
-      }
-      Ok(RuntimeValue.Integer(kind, value: kind.wrap(math.BigInteger.from_integer(rotated))))
-    }
-    MultiplyHigh =>
-      Ok(RuntimeValue.Integer(kind, value: kind.wrap(a.multiply(b).shift_right(width))))
-  }
-}
-
-fn eval_float_op(
-  operation: intrinsic.Scalar.SquareRoot
-    | intrinsic.Scalar.Floor
-    | intrinsic.Scalar.Ceiling
-    | intrinsic.Scalar.Truncate
-    | intrinsic.Scalar.RoundToEven
-    | intrinsic.Scalar.ToBits
-    | intrinsic.Scalar.FromBits
-    | intrinsic.Scalar.IsNan,
-  first: RuntimeValue,
-) -> Result[RuntimeValue, Stop]
-  uses Panic
-{
-  if operation is FromBits {
-    let (kind, raw) = require_integer(first)
-    return match kind.width {
-      Bits32 if !kind.is_signed => Ok(RuntimeValue.Float32(bits: integers.from_integer[UInt32, UInt64](kind.unsigned_bits(raw) & 4294967295)))
-      Bits64 if !kind.is_signed => Ok(RuntimeValue.Float64(bits: kind.unsigned_bits(raw)))
-      _ => Panic.crash("Evaluator: invalid integer kind for FromBits")
-    }
-  }
-  match first {
-    Float32(a_bits) => {
-      let a = Float32.from_bits(a_bits)
-      match operation {
-        ToBits => {
-          let canonical: UInt32 = if floats.is_nan(a) { 0x7fc00000 } else { a.to_bits() }
-          Ok(RuntimeValue.Integer(kind: types.uint32_bits, value: math.BigInteger.from_integer(canonical)))
-        }
-        IsNan => Ok(RuntimeValue.Bool(value: floats.is_nan(a)))
-        SquareRoot => Ok(RuntimeValue.Float32(bits: floats.square_root(a).to_bits()))
-        Floor => Ok(RuntimeValue.Float32(bits: floats.floor(a).to_bits()))
-        Ceiling => Ok(RuntimeValue.Float32(bits: floats.ceiling(a).to_bits()))
-        Truncate => Ok(RuntimeValue.Float32(bits: floats.truncate(a).to_bits()))
-        RoundToEven => Ok(RuntimeValue.Float32(bits: floats.round_to_even(a).to_bits()))
-      }
-    }
-    Float64(a_bits) => {
-      let a = Float64.from_bits(a_bits)
-      match operation {
-        ToBits => {
-          let canonical: UInt64 = if floats.is_nan(a) { 0x7ff8000000000000 } else { a.to_bits() }
-          Ok(RuntimeValue.Integer(kind: types.uint64_bits, value: math.BigInteger.from_integer(canonical)))
-        }
-        IsNan => Ok(RuntimeValue.Bool(value: floats.is_nan(a)))
-        SquareRoot => Ok(RuntimeValue.Float64(bits: floats.square_root(a).to_bits()))
-        Floor => Ok(RuntimeValue.Float64(bits: floats.floor(a).to_bits()))
-        Ceiling => Ok(RuntimeValue.Float64(bits: floats.ceiling(a).to_bits()))
-        Truncate => Ok(RuntimeValue.Float64(bits: floats.truncate(a).to_bits()))
-        RoundToEven => Ok(RuntimeValue.Float64(bits: floats.round_to_even(a).to_bits()))
-      }
-    }
-    _ => Panic.crash("Evaluator: invalid operand to float operation")
-  }
-}
-
-fn eval_ieee_comparison(
-  operation: intrinsic.Scalar.IeeeEqual | intrinsic.Scalar.IeeeLess,
-  left: RuntimeValue,
-  right: RuntimeValue,
-) -> Result[RuntimeValue, Stop]
-  uses Panic
-{
-  let truth = match left {
-    Float32(bits) => {
-      let a = Float32.from_bits(bits)
-      let b = require_float32(right)
-      if operation is IeeeEqual { floats.ieee_equal(a, b) } else { floats.ieee_less(a, b) }
-    }
-    Float64(bits) => {
-      let a = Float64.from_bits(bits)
-      let b = require_float64(right)
-      if operation is IeeeEqual { floats.ieee_equal(a, b) } else { floats.ieee_less(a, b) }
-    }
-    _ => Panic.crash("Evaluator: expected a float for IEEE comparison")
-  }
-  Ok(RuntimeValue.Bool(value: truth))
-}
-
-fn eval_fused_multiply_add(value: RuntimeValue, multiplier: RuntimeValue, addend: RuntimeValue) -> Result[RuntimeValue, Stop]
-  uses Panic
-{
-  match value {
-    Float32(bits) => {
-      let result = floats.fused_multiply_add(Float32.from_bits(bits), require_float32(multiplier), addend: require_float32(addend))
-      Ok(RuntimeValue.Float32(bits: result.to_bits()))
-    }
-    Float64(bits) => {
-      let result = floats.fused_multiply_add(Float64.from_bits(bits), require_float64(multiplier), addend: require_float64(addend))
-      Ok(RuntimeValue.Float64(bits: result.to_bits()))
-    }
-    _ => Panic.crash("Evaluator: expected a float for fused multiply-add")
-  }
+  let execution = mut self.eval_body(source, [], graph.root, arguments: [], capture_locals: [], captures: [])
+  let echoes = own self.echoes
+  self.echoes = Set.with_capacity(0)
+  finish_evaluation(own execution, own echoes)
 }
 
 public type EvaluationSite(definition: identity.DefinitionId, node: source.NodeId)
@@ -2434,119 +1450,9 @@ public type Stop =
   | StepLimitExceeded(limit: UInt64)
 
 public type Evaluation =
-  | Evaluated(value: constant_value.ConstantValue)
+  | Evaluated(value: constant_value.ConstantValue, echoes: Set[EvaluationSite])
   | Unfinished(stop: Stop)
   | Stopped(stop: Stop)
-
-type GraphSource =
-  | Function(instance: specialization.Instance)
-  | Initializer(constant: identity.DefinitionId.Constant)
-  | EvaluatedAssert(definition: identity.DefinitionId, condition: source.NodeId)
-
-type PathStep =
-  | Field(field: types.FieldIndex)
-  | TupleElement(index: UInt64)
-  | VariantField(variant: types.VariantIndex, field: types.FieldIndex)
-  | Element(index: UInt64)
-
-type Location(slot: UInt64, path: List[PathStep])
-
-type RuntimeField(field: types.FieldIndex, value: RuntimeValue)
-
-type PassedValue =
-  | ByValue(value: RuntimeValue)
-  | ByLocation(location: Location)
-
-type RuntimeValue =
-  | Unit
-  | Bool(value: Bool)
-  | Integer(kind: types.IntegerBits, value: math.BigInteger)
-  | Float32(bits: UInt32)
-  | Float64(bits: UInt64)
-  | Character(code_point: UInt32)
-  | Construct(variant: Option[types.VariantIndex], fields: List[RuntimeField])
-  | Array(elements: List[RuntimeValue])
-  | Storage(elements: List[RuntimeValue], capacity: UInt64)
-  | Function(definition: core.ValueFunctionId, instantiation: List[types.Argument])
-  | Lambda(
-    source: GraphSource,
-    substitution: List[types.Argument],
-    body_index: UInt64,
-    captures: List[PassedValue],
-  )
-  | Reference(location: Location)
-  | Uninitialized
-
-fn to_constant_value(value: RuntimeValue) -> Result[constant_value.ConstantValue, Stop]
-  uses Panic
-{
-  Ok(match value {
-    Unit => constant_value.ConstantValue.Unit
-    Bool(truth) => constant_value.ConstantValue.Bool(value: truth)
-    Integer(kind, value: number) => constant_value.ConstantValue.Integer(kind, value: copy number)
-    Float32(bits) => constant_value.ConstantValue.Float32(bits)
-    Float64(bits) => constant_value.ConstantValue.Float64(bits)
-    Character(code_point) => constant_value.ConstantValue.Character(code_point)
-    Construct(variant, fields) => {
-      var stored: List[constant_value.FieldValue] = List.with_capacity(fields.length())
-      for entry in fields {
-        mut stored.push(constant_value.FieldValue(field: entry.field, value: to_constant_value(entry.value)?))
-      }
-      constant_value.ConstantValue.Construct(variant, fields: own stored)
-    }
-    Array(elements) => {
-      var values: List[constant_value.ConstantValue] = List.with_capacity(elements.length())
-      for element in elements {
-        mut values.push(to_constant_value(element)?)
-      }
-      constant_value.ConstantValue.Array(elements: own values)
-    }
-    Storage(elements, capacity) => {
-      var values: List[constant_value.ConstantValue] = List.with_capacity(elements.length())
-      for element in elements {
-        mut values.push(to_constant_value(element)?)
-      }
-      constant_value.ConstantValue.Storage(elements: own values, capacity: capacity)
-    }
-    Function(definition, instantiation) => constant_value.ConstantValue.Function(definition, instantiation: copy instantiation)
-    Lambda(..) => return Err(Stop.NonData(part: "a lambda"))
-    Reference(_) => return Err(Stop.NonData(part: "a reference"))
-    Uninitialized => Panic.crash("Evaluator: constant evaluated to an uninitialized value")
-  })
-}
-
-fn from_constant_value(value: constant_value.ConstantValue) -> RuntimeValue {
-  match value {
-    Unit => RuntimeValue.Unit
-    Bool(truth) => RuntimeValue.Bool(value: truth)
-    Integer(kind, value: number) => RuntimeValue.Integer(kind, value: copy number)
-    Float32(bits) => RuntimeValue.Float32(bits)
-    Float64(bits) => RuntimeValue.Float64(bits)
-    Character(code_point) => RuntimeValue.Character(code_point)
-    Construct(variant, fields) => {
-      var runtime_fields: List[RuntimeField] = List.with_capacity(fields.length())
-      for entry in fields {
-        mut runtime_fields.push(RuntimeField(field: entry.field, value: from_constant_value(entry.value)))
-      }
-      RuntimeValue.Construct(variant, fields: own runtime_fields)
-    }
-    Function(definition, instantiation) => RuntimeValue.Function(definition, instantiation: copy instantiation)
-    Array(elements) => {
-      var runtime_elements: List[RuntimeValue] = List.with_capacity(elements.length())
-      for element in elements {
-        mut runtime_elements.push(from_constant_value(element))
-      }
-      RuntimeValue.Array(elements: own runtime_elements)
-    }
-    Storage(elements, capacity) => {
-      var runtime_elements: List[RuntimeValue] = List.with_capacity(elements.length())
-      for element in elements {
-        mut runtime_elements.push(from_constant_value(element))
-      }
-      RuntimeValue.Storage(elements: own runtime_elements, capacity: capacity)
-    }
-  }
-}
 
 public fn describe_stop(declaration_table: core.Program, stop: Stop) -> String {
   match stop {

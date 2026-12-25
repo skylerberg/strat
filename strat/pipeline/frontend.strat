@@ -107,6 +107,34 @@ impl capability type_checker.CoreInput for Selection
   }
 }
 
+fn list_operations(
+  prepared: frontend_database.Prepared,
+  capabilities: Set[identity.DefinitionId.Capability],
+  pending: Set[identity.StableKey],
+) -> Result[Set[identity.DefinitionId.Operation], kv.Error]
+  uses kv.Read, Panic
+{
+  var operations: Set[identity.DefinitionId.Operation] = []
+  var pending_modules: Set[path.ModulePath] = []
+  for capability in capabilities {
+    if !pending.contains(capability.stable_key()) {
+      for operation in database.read_operations(capability)? { mut operations.insert(operation) }
+    } else if prepared.declaration_table.find_declaration(capability) is Some(declaration) {
+      mut pending_modules.insert(copy declaration.header.module)
+    }
+  }
+  for module in pending_modules {
+    for id in prepared.declaration_table.list_module_definitions(module) {
+      if id is Operation(key) && prepared.declaration_table.read_declaration(id).container is Some(Capability(owner))
+        && capabilities.contains(identity.DefinitionId.Capability(owner))
+      {
+        mut operations.insert(identity.DefinitionId.Operation(key))
+      }
+    }
+  }
+  Ok(own operations)
+}
+
 fn required_members(
   prepared: mut frontend_database.Prepared,
   resolutions: mut resolve.ResolutionTable,
@@ -131,14 +159,7 @@ fn required_members(
     if header.path is CapabilityImpl(capability, ..) {
       mut modules.insert(copy header.module)
       mut owners.insert(id)
-      let key = identity.make_definition_key(capability)
-      let target = identity.DefinitionId.Capability(key)
-      if pending.contains(key) {
-        mut owners.insert(target)
-        mut modules.insert(copy capability.module())
-      } else {
-        mut capabilities.insert(target)
-      }
+      mut capabilities.insert(identity.DefinitionId.Capability(identity.make_definition_key(capability)))
     } else {
       mut test_modules.insert(copy header.module)
     }
@@ -150,20 +171,19 @@ fn required_members(
       if !pending.contains(provider.stable_key()) { mut members.insert(provider) }
     }
   }
-  for capability in capabilities {
-    for operation in database.read_operations(capability)? {
-      if !pending.contains(operation.stable_key()) { mut members.insert(operation) }
-    }
+  let operations = list_operations(prepared, capabilities, pending)?
+  for operation in operations {
+    if !pending.contains(operation.stable_key()) { mut members.insert(operation) }
   }
   if !capabilities.is_empty() {
     mut resolutions.bind_implementation_members(
-      mut prepared.pending, mut prepared.declaration_table, mut prepared.file_table, modules, capabilities, members,
+      mut prepared.pending, mut prepared.declaration_table, mut prepared.file_table, modules, capabilities, operations,
     )
   }
   for module in modules {
     for id in prepared.declaration_table.list_module_definitions(module) {
       if pending.contains(id.stable_key()) { continue }
-      if id is Operation(_) | ImplementationMethod(_) {
+      if id is ImplementationMethod(_) {
         if prepared.declaration_table.read_declaration(id).container is Some(owner) && owners.contains(owner) {
           mut members.insert(id)
         }
@@ -243,20 +263,17 @@ fn signature_hash(definition: core.Definition, encoded: List[UInt8]) -> List[UIn
   workspace.sha256_bytes(own encoder.finish())
 }
 
-fn publish(
-  store: mut database.Store,
-  prepared: frontend_database.Prepared,
-  program: core.Program,
-  selections: Map[identity.DefinitionId, type_checker.Selections],
+internal fn publish(
+  store: mut database.Store, prepared: frontend_database.Prepared, checked: CheckedPending,
 ) -> Result[Unit, kv.Error]
   uses Panic, RunForever
 {
   var writes: List[database.CoreWrite] = List.with_capacity(prepared.pending.length())
   for id in prepared.pending {
-    let Some(definition) = program.find(id) else {
+    let Some(definition) = checked.program.find(id) else {
       return Err(database.corrupt("No checked definition for ${id.stable_key().to_string()}"))
     }
-    let selected = selections[id]
+    let selected = checked.selections[id]
     let encoded = binary.encode(definition)
     let interface_hash = signature_hash(definition, encoded)
     mut writes.push(database.CoreWrite(
@@ -279,6 +296,37 @@ public type Analysis(
   session: workspace.DatabaseSession,
 )
 
+internal type CheckedPending(program: core.Program, selections: Map[identity.DefinitionId, type_checker.Selections])
+
+internal fn check_pending(
+  store: mut database.Store,
+  prepared: mut frontend_database.Prepared,
+  resolutions: mut resolve.ResolutionTable,
+  report_progress: (fn(workspace.Progress) uses generic Granted),
+) -> Result[CheckedPending, pipeline.Failure]
+  uses Panic, RunForever, generic Granted
+{
+  if resolve.resolve_into(
+    mut resolutions, prepared.symbol_table, prepared.package_graph, prepared.file_table, prepared.declaration_table,
+    prepared.pending, fn(activity, completed, total) {
+      report_progress(workspace.Progress.Step(activity: copy activity, completed, total, stored: None))
+    },
+  ) is Err(errors) { return Err(resolution_errors(prepared, errors)) }
+  report_progress(workspace.Progress.Step(
+    activity: "checking definitions", completed: 0, total: prepared.pending.length(), stored: None,
+  ))
+  let checked = mut store.infer(fn() modifies resolutions, prepared { infer(mut prepared, mut resolutions) })
+  let (program, selections) = match own checked {
+    Err(error) => return Err(pipeline.Failure.Store(own error))
+    Ok(Err(errors)) => return Err(resolution_errors(prepared, errors))
+    Ok(Ok(batch)) => own batch
+  }
+  match own program {
+    Err(errors) => Err(check_errors(prepared, errors))
+    Ok(definitions) => Ok(CheckedPending(program: own definitions, own selections))
+  }
+}
+
 public fn analyze(
   all_packages: List[project.Package],
   target_packages: List[path.Package],
@@ -294,32 +342,13 @@ public fn analyze(
   var resolutions = resolve.ResolutionTable.empty()
   var definitions = core.Program.empty()
   if !prepared.pending.is_empty() {
-    if resolve.resolve_into(
-      mut resolutions, prepared.symbol_table, prepared.package_graph, prepared.file_table, prepared.declaration_table,
-      prepared.pending, fn(activity, completed, total) {
-        report_progress(workspace.Progress.Step(activity: copy activity, completed, total, stored: None))
-      },
-    ) is Err(errors) { return Err(resolution_errors(prepared, errors)) }
-    report_progress(workspace.Progress.Step(
-      activity: "checking definitions", completed: 0, total: prepared.pending.length(), stored: None,
-    ))
-    let checked = match mut store.infer(fn() modifies resolutions, prepared {
-      infer(mut prepared, mut resolutions)
-    }) {
-      Err(error) => return Err(pipeline.Failure.Store(own error))
-      Ok(Err(errors)) => return Err(resolution_errors(prepared, errors))
-      Ok(Ok(batch)) => own batch
-    }
-    definitions = match own checked.program {
-      Err(errors) => return Err(check_errors(prepared, errors))
-      Ok(program) => own program
-    }
+    let checked = check_pending(mut store, mut prepared, mut resolutions, report_progress)?
     report_progress(workspace.Progress.Step(
       activity: "checking definitions", completed: prepared.pending.length(), total: prepared.pending.length(), stored: None,
     ))
     report_progress(workspace.Progress.Activity(text: "storing Core"))
-    publish(mut store, prepared, definitions, checked.selections)
-      .map_error(fn(error) { pipeline.Failure.Store(own error) })?
+    publish(mut store, prepared, checked).map_error(fn(error) { pipeline.Failure.Store(own error) })?
+    definitions = own checked.program
   }
   report_progress(workspace.Progress.StageEnded)
   Ok(Analysis(

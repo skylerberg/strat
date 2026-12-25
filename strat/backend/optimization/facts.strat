@@ -1,0 +1,649 @@
+use backend.meaning
+use backend.optimization.scoped_map
+use backend.optimization.values as table
+use backend.rules
+use backend.rules.bounds
+use backend.rules.orders
+use backend.scalar
+use backend.ssa
+use standard.numbers.integers
+
+type ComparedPair(first: ssa.ValueId, second: ssa.ValueId)
+
+type PossibleOrders(unsigned: orders.Outcomes, signed: orders.Outcomes)
+
+type Change =
+  | Bounded(value: UInt64, before: Option[bounds.Bounds])
+  | Ordered(pair: ComparedPair, before: Option[PossibleOrders])
+  | Joined(joined: UInt64, representative: UInt64, size_before: UInt64)
+
+type Case(value: ssa.ValueId, bits: UInt64)
+
+type Confinement(number: UInt64, case_count: UInt64)
+
+type Reachability = Excluded | ReachedBy(confinement: UInt64)
+
+internal type Facts(
+  learned: List[Option[bounds.Bounds]],
+  orders: Map[ComparedPair, PossibleOrders],
+  representatives: List[Option[ssa.ValueId]],
+  class_sizes: List[UInt64],
+  changes: List[Change],
+  cases: scoped_map.ScopedMap[Case, Reachability],
+  confinements: scoped_map.ScopedMap[ssa.ValueId, Confinement],
+  confinement_count: UInt64,
+)
+
+let byte: scalar.Width = scalar.Width.Bits8
+let unsigned: scalar.Signedness = scalar.Signedness.Unsigned
+let signed: scalar.Signedness = scalar.Signedness.Signed
+internal let query_depth: UInt64 = 3
+
+fn find_bounds(known: List[Option[bounds.Bounds]], value: ssa.ValueId) -> Option[bounds.Bounds] {
+  copy known.get(value.index)?
+}
+
+internal fn Facts.empty() -> Facts {
+  Facts(
+    learned: [], orders: [:], representatives: [], class_sizes: [], changes: [], cases: scoped_map.ScopedMap.empty(),
+    confinements: scoped_map.ScopedMap.empty(), confinement_count: 0,
+  )
+}
+
+fn Facts.cover(mut self, value_count: UInt64) {
+  for _ in self.learned.length()..value_count {
+    mut self.learned.push(None)
+    mut self.representatives.push(None)
+    mut self.class_sizes.push(1)
+  }
+}
+
+let max_class_height: UInt64 = 64
+
+fn Facts.list_representatives(self, value: ssa.ValueId) -> List[ssa.ValueId] {
+  var current = value
+  var representatives = [current]
+  for _ in 0..max_class_height {
+    let Some(Some(next)) = self.representatives.get(current.index) else { break }
+    mut representatives.push(next)
+    current = next
+  }
+  own representatives
+}
+
+fn Facts.class_of(self, value: ssa.ValueId) -> ssa.ValueId {
+  var current = value
+  for _ in 0..max_class_height {
+    let Some(Some(next)) = self.representatives.get(current.index) else { break }
+    current = next
+  }
+  current
+}
+
+internal type Scope(change_count: UInt64, cases: scoped_map.Scope, confinements: scoped_map.Scope)
+
+internal fn Facts.open_scope(self) -> Scope {
+  Scope(change_count: self.changes.length(), cases: self.cases.open_scope(), confinements: self.confinements.open_scope())
+}
+
+internal fn Facts.close_scope(mut self, scope: Scope) {
+  mut self.cases.close_scope(scope.cases)
+  mut self.confinements.close_scope(scope.confinements)
+  while self.changes.length() > scope.change_count && mut self.changes.try_pop() is Some(change)
+    decreases self.changes.length()
+  {
+    match change {
+      Bounded(value, before) => if value < self.learned.length() { self.learned[value] = before }
+      Ordered(pair, before) => match before {
+        Some(possible) => mut self.orders.insert(pair, possible)
+        None => mut self.orders.remove(pair)
+      }
+      Joined(joined, representative, size_before) => {
+        if joined < self.representatives.length() { self.representatives[joined] = None }
+        if representative < self.class_sizes.length() { self.class_sizes[representative] = size_before }
+      }
+    }
+  }
+}
+
+fn Facts.is_refined(self, values: table.Values, value: ssa.ValueId, depth: UInt64) -> Bool
+  decreases depth
+{
+  if find_bounds(self.learned, self.class_of(value)) is Some(_) { return true }
+  if depth == 0 { return false }
+  let Some(Computed(operation)) = values.table.values().get(value.index) else { return false }
+  match operation {
+    Binary(operator: OnIntegers(..), left, right) | Select(yes: left, no: right, ..) =>
+      self.is_refined(values, left, depth - 1) || self.is_refined(values, right, depth - 1)
+    Convert(value: converted, ..) => self.is_refined(values, converted, depth - 1)
+    _ => false
+  }
+}
+
+internal fn Facts.bounds_of(self, values: table.Values, value: ssa.ValueId, depth: UInt64) -> Option[bounds.Bounds]
+  decreases depth
+{
+  let width = values.table.width_of(value)?
+  var known = values.bounds_of(value)?
+  if find_bounds(self.learned, self.class_of(value)) is Some(learned) { known = known.intersect(width, learned).unwrap_or(known) }
+  if depth > 0
+    && self.is_refined(values, value, depth)
+    && values.table.values().get(value.index) is Some(Computed(operation))
+    && operation is Binary(..) | Select(..) | Convert(..)
+    && table.evaluate_bounds(operation, fn(operand) { self.bounds_of(values, operand, depth - 1) }) is Some(evaluated)
+  {
+    known = known.intersect(width, evaluated).unwrap_or(known)
+  }
+  Some(known)
+}
+
+internal fn Facts.learn_bounds(mut self, values: table.Values, value: ssa.ValueId, learned: bounds.Bounds) {
+  mut self.learn_operand_bounds(values, value, learned, depth: query_depth)
+}
+
+fn Facts.learn_operand_bounds(mut self, values: table.Values, value: ssa.ValueId, learned: bounds.Bounds, depth: UInt64)
+  decreases depth
+{
+  mut self.cover(values.table.values().length())
+  let class = self.class_of(value)
+  if class.index >= self.learned.length() || values.table.constant_of(value) is Some(_) { return }
+  let Some(width) = values.table.width_of(value) else { return }
+  let before = self.learned[class.index]
+  let Some(known) = (match before {
+    Some(earlier) => Some(earlier)
+    None => values.bounds_of(value)
+  }) else { return }
+  let narrowed = known.intersect(width, learned).unwrap_or(known)
+  if narrowed == known { return }
+  mut self.changes.push(Change.Bounded(value: class.index, before))
+  self.learned[class.index] = Some(narrowed)
+  if depth == 0 { return }
+  match values.table.operation_of(value) {
+    Some(Binary(operator: OnIntegers(operator: ShiftRight(Unsigned), ..), left, right)) =>
+      if values.table.constant_of(right) is Some(amount) && bounds.before_right_shift(width, amount, narrowed) is Some(shifted) {
+        mut self.learn_operand_bounds(values, left, shifted, depth - 1)
+      }
+    Some(Binary(operator: OnIntegers(operator: Subtract, ..), left, right)) =>
+      if values.table.constant_of(right) is Some(amount) && bounds.before_subtraction(width, amount, narrowed) is Some(original) {
+        mut self.learn_operand_bounds(values, left, original, depth - 1)
+      }
+    Some(Convert(conversion: ZeroExtend(source, ..), value: extended)) =>
+      if bounds.before_extension(source, narrowed) is Some(original) {
+        mut self.learn_operand_bounds(values, extended, original, depth - 1)
+      }
+    _ => {}
+  }
+}
+
+let any_order: orders.Outcomes = orders.Outcomes(less: 1, equal: 1, greater: 1)
+
+fn pair_of(left: ssa.ValueId, right: ssa.ValueId) -> ComparedPair {
+  if left.index <= right.index { ComparedPair(first: left, second: right) } else { ComparedPair(first: right, second: left) }
+}
+
+fn PossibleOrders.intersect(self, other: PossibleOrders) -> PossibleOrders {
+  let both = fn(former: UInt64, latter: UInt64) { former & latter }
+  PossibleOrders(
+    unsigned: self.unsigned.combine(other.unsigned, both), signed: self.signed.combine(other.signed, both),
+  )
+}
+
+fn PossibleOrders.reverse(self) -> PossibleOrders {
+  PossibleOrders(unsigned: self.unsigned.reverse(), signed: self.signed.reverse())
+}
+
+fn PossibleOrders.are_equal(self) -> Bool {
+  self.unsigned.less == 0 && self.unsigned.greater == 0 && self.unsigned.equal != 0
+}
+
+fn Facts.possible_orders(self, left: ssa.ValueId, right: ssa.ValueId) -> Option[PossibleOrders] {
+  var possible: Option[PossibleOrders] = None
+  let seconds = self.list_representatives(right)
+  for first in self.list_representatives(left) {
+    for second in seconds {
+      let Some(recorded) = self.orders.get(pair_of(first, second)) else { continue }
+      let ordered = if first.index <= second.index { copy recorded } else { recorded.reverse() }
+      possible = Some(match possible {
+        Some(earlier) => earlier.intersect(ordered)
+        None => ordered
+      })
+    }
+  }
+  possible
+}
+
+fn Facts.join_classes(mut self, values: table.Values, first: ssa.ValueId, second: ssa.ValueId) {
+  if values.table.constant_of(first) is Some(_) || values.table.constant_of(second) is Some(_) { return }
+  mut self.cover(values.table.values().length())
+  let left = self.class_of(first)
+  let right = self.class_of(second)
+  if left == right { return }
+  let left_size = self.class_sizes.get(left.index).unwrap_or(1)
+  let right_size = self.class_sizes.get(right.index).unwrap_or(1)
+  let Some(size) = integers.checked_add(left_size, right_size) else { return }
+  let (joined, representative) = if left_size < right_size { (left, right) } else { (right, left) }
+  let known = self.bounds_of(values, joined, depth: 0)
+  if joined.index >= self.representatives.length() || representative.index >= self.class_sizes.length() { return }
+  let size_before = self.class_sizes[representative.index]
+  mut self.changes.push(Change.Joined(joined: joined.index, representative: representative.index, size_before))
+  self.representatives[joined.index] = Some(representative)
+  self.class_sizes[representative.index] = size
+  if known is Some(shared) { mut self.learn_bounds(values, representative, shared) }
+}
+
+fn Facts.find_known_constant(self, values: table.Values, value: ssa.ValueId) -> Option[UInt64] {
+  match self.bounds_of(values, value, query_depth) {
+    Some(known) => known.constant()
+    None => values.table.constant_of(value)
+  }
+}
+
+internal fn Facts.are_equal(self, values: table.Values, first: ssa.ValueId, second: ssa.ValueId, depth: UInt64) -> Bool
+  decreases depth
+{
+  if self.class_of(first) == self.class_of(second) { return true }
+  if self.find_known_constant(values, first) is Some(bits) && self.find_known_constant(values, second) == Some(bits) {
+    return values.table.width_of(first) == values.table.width_of(second)
+  }
+  if depth == 0 { return false }
+  let Some(left) = values.table.operation_of(first) else { return false }
+  let Some(right) = values.table.operation_of(second) else { return false }
+  match left, right {
+    Binary(operator, left: first_left, right: first_right), Binary(operator: other, left: second_left, right: second_right) =>
+      operator == other
+        && self.are_equal(values, first_left, second_left, depth - 1)
+        && self.are_equal(values, first_right, second_right, depth - 1)
+    _, _ => false
+  }
+}
+
+fn Facts.learn_order(mut self, values: table.Values, left: ssa.ValueId, right: ssa.ValueId, learned: PossibleOrders) {
+  let first = self.class_of(left)
+  let second = self.class_of(right)
+  if first == second { return }
+  let pair = pair_of(first, second)
+  let before = copy self.orders.get(pair)
+  let known = before.unwrap_or(PossibleOrders(unsigned: any_order, signed: any_order))
+  let ordered = if first.index <= second.index { learned } else { learned.reverse() }
+  let narrowed = known.intersect(ordered)
+  if narrowed == known { return }
+  mut self.changes.push(Change.Ordered(pair, before))
+  mut self.orders.insert(pair, narrowed)
+  if narrowed.are_equal() { mut self.join_classes(values, first, second) }
+}
+
+internal type IntegerTest(
+  comparison: meaning.IntegerComparison, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
+)
+
+internal fn IntegerTest.negate(self) -> IntegerTest {
+  let negation = rules.negate_comparison(self.comparison)
+  if negation.is_swapped {
+    IntegerTest(comparison: negation.comparison, width: self.width, left: self.right, right: self.left)
+  } else {
+    IntegerTest(comparison: negation.comparison, width: self.width, left: self.left, right: self.right)
+  }
+}
+
+fn describe_possible(comparison: meaning.IntegerComparison) -> PossibleOrders {
+  let differs = orders.Outcomes(less: 1, equal: 0, greater: 1)
+  match comparison {
+    Equal => {
+      let same = orders.Outcomes(less: 0, equal: 1, greater: 0)
+      PossibleOrders(unsigned: same, signed: same)
+    }
+    NotEqual => PossibleOrders(unsigned: differs, signed: differs)
+    Less(Unsigned) => PossibleOrders(unsigned: orders.Outcomes(less: 1, equal: 0, greater: 0), signed: differs)
+    Less(Signed) => PossibleOrders(unsigned: differs, signed: orders.Outcomes(less: 1, equal: 0, greater: 0))
+    LessOrEqual(Unsigned) =>
+      PossibleOrders(unsigned: orders.Outcomes(less: 1, equal: 1, greater: 0), signed: any_order)
+    LessOrEqual(Signed) =>
+      PossibleOrders(unsigned: any_order, signed: orders.Outcomes(less: 1, equal: 1, greater: 0))
+  }
+}
+
+internal fn Facts.assume_test(mut self, values: table.Values, test: IntegerTest) {
+  let (comparison, width, left, right) = test
+  if self.bounds_of(values, left, query_depth) is Some(first)
+    && self.bounds_of(values, right, query_depth) is Some(second)
+    && bounds.assume(comparison, width, left: first, right: second) is Some(narrowed)
+  {
+    mut self.learn_bounds(values, left, narrowed.left)
+    mut self.learn_bounds(values, right, narrowed.right)
+  }
+  mut self.learn_order(values, left, right, describe_possible(comparison))
+}
+
+fn Facts.exclude(mut self, values: table.Values, value: ssa.ValueId, bits: UInt64) {
+  mut self.cases.insert(Case(value, bits), Reachability.Excluded)
+  if values.table.width_of(value) is Some(width)
+    && self.bounds_of(values, value, query_depth) is Some(known)
+    && bounds.assume(
+      meaning.IntegerComparison.NotEqual, width, left: known, right: bounds.exactly(width, bits),
+    ) is Some(narrowed)
+  {
+    mut self.learn_bounds(values, value, narrowed.left)
+  }
+}
+
+fn Facts.confine(mut self, values: table.Values, value: ssa.ValueId, possible: List[UInt64]) {
+  let Some(width) = values.table.width_of(value) else { return }
+  self.confinement_count = integers.wrapping_add(self.confinement_count, 1)
+  let number = self.confinement_count
+  var held: Option[bounds.Bounds] = None
+  for bits in possible {
+    mut self.cases.insert(Case(value, bits), Reachability.ReachedBy(number))
+    let exact = bounds.exactly(width, bits)
+    held = Some(match held {
+      Some(earlier) => earlier.join(exact)
+      None => exact
+    })
+  }
+  mut self.confinements.insert(value, Confinement(number, case_count: possible.length()))
+  if held is Some(known) { mut self.learn_bounds(values, value, known) }
+}
+
+internal fn Facts.may_equal(self, values: table.Values, value: ssa.ValueId, bits: UInt64) -> Bool {
+  let is_in_range = match self.bounds_of(values, value, query_depth) {
+    Some(known) => known.low <= bits && bits <= known.high
+    None => true
+  }
+  is_in_range && (match self.cases.get(Case(value, bits)), self.confinements.get(value) {
+    Some(Excluded), _ => false
+    Some(ReachedBy(number)), Some(confinement) => number == confinement.number
+    None, Some(_) => false
+    _, None => true
+  })
+}
+
+internal fn Facts.list_possible_cases(
+  self, values: table.Values, value: ssa.ValueId, cases: List[ssa.SwitchCase],
+) -> List[ssa.SwitchCase] {
+  cases.distinct_by_key(fn(case) { case.value }).filter(fn(case) { self.may_equal(values, value, case.value) })
+}
+
+internal fn Facts.are_exhaustive(self, values: table.Values, value: ssa.ValueId, possible: List[ssa.SwitchCase]) -> Bool {
+  if possible.is_empty() { return false }
+  let fills_range = self.bounds_of(values, value, query_depth) is Some(known) && known.high - known.low == possible.length() - 1
+  fills_range || (self.confinements.get(value) is Some(confinement) && confinement.case_count == possible.length())
+}
+
+internal fn Facts.assume_dispatch(
+  mut self, values: table.Values, value: ssa.ValueId, cases: List[ssa.SwitchCase], positions: List[UInt64],
+) {
+  if positions.contains(cases.length()) {
+    let taken = Set.from_elements(copy positions)
+    for position, case in cases.enumerate() {
+      if !taken.contains(position) { mut self.exclude(values, value, case.value) }
+    }
+  } else {
+    mut self.confine(values, value, positions.filter_map(fn(position) { copy cases.get(position) }).map(fn(case) { case.value }))
+  }
+}
+
+internal fn Facts.assume_case(
+  mut self, values: table.Values, value: ssa.ValueId, cases: List[ssa.SwitchCase], position: UInt64,
+) {
+  match cases.get(position) {
+    Some(case) => mut self.confine(values, value, [case.value])
+    None => for case in cases { mut self.exclude(values, value, case.value) }
+  }
+}
+
+internal fn Facts.assume_edge(mut self, values: table.Values, terminator: ssa.Terminator, position: UInt64) {
+  match terminator {
+    Branch(condition, ..) => mut self.assume(values, condition, holds: position == 0, depth: query_depth)
+    Switch(value, cases, ..) => mut self.assume_case(values, value, cases, position)
+    Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => {}
+  }
+}
+
+internal fn IntegerTest.replace_operand(self, operand: ssa.ValueId, replacement: ssa.ValueId) -> Option[IntegerTest] {
+  let (comparison, width, left, right) = self
+  if left == operand {
+    Some(IntegerTest(comparison, width, left: replacement, right))
+  } else if right == operand {
+    Some(IntegerTest(comparison, width, left, right: replacement))
+  } else {
+    None
+  }
+}
+
+internal fn Facts.collect_tests(
+  self, values: table.Values, condition: ssa.ValueId, holds: Bool, depth: UInt64, tests: mut List[IntegerTest],
+)
+  decreases depth
+{
+  match values.table.operation_of(condition) {
+    Some(Compare(comparison: OfIntegers(comparison, width), left, right)) => {
+      let test = IntegerTest(comparison, width, left, right)
+      mut tests.push(if holds { test } else { test.negate() })
+      if depth > 0 && width is Bits8 && comparison is Equal | NotEqual && self.is_constant(values, right, 0) {
+        self.collect_tests(values, left, holds: (comparison is NotEqual) == holds, depth - 1, mut tests)
+      }
+    }
+    Some(Binary(operator: OnIntegers(operator: And, width: Bits8), left, right)) => if holds && depth > 0 {
+      self.collect_tests(values, left, holds, depth - 1, mut tests)
+      self.collect_tests(values, right, holds, depth - 1, mut tests)
+    }
+    Some(Binary(operator: OnIntegers(operator: Or, width: Bits8), left, right)) => if !holds && depth > 0 {
+      self.collect_tests(values, left, holds, depth - 1, mut tests)
+      self.collect_tests(values, right, holds, depth - 1, mut tests)
+    }
+    _ => {}
+  }
+}
+
+fn Facts.is_constant(self, values: table.Values, value: ssa.ValueId, bits: UInt64) -> Bool {
+  values.table.constant_of(value) == Some(bits)
+}
+
+internal fn Facts.assume(mut self, values: table.Values, condition: ssa.ValueId, holds: Bool, depth: UInt64)
+  decreases depth
+{
+  mut self.learn_bounds(values, condition, if holds { bounds.between(byte, low: 1, high: 255) } else { bounds.exactly(byte, 0) })
+  if depth == 0 { return }
+  match values.table.operation_of(condition) {
+    Some(Compare(comparison: OfIntegers(comparison, width), left, right)) => {
+      let test = IntegerTest(comparison, width, left, right)
+      mut self.assume_test(values, if holds { test } else { test.negate() })
+      if width is Bits8 && comparison is Equal | NotEqual && self.is_constant(values, right, 0) {
+        mut self.assume(values, left, holds: (comparison is NotEqual) == holds, depth - 1)
+      }
+    }
+    Some(Compare(comparison: OfPointers(is_equal), left, right)) =>
+      mut self.learn_order(values, left, right, describe_possible(
+        if is_equal == holds { meaning.IntegerComparison.Equal } else { meaning.IntegerComparison.NotEqual },
+      ))
+    Some(Binary(operator: OnIntegers(operator: And, width: Bits8), left, right)) => if holds {
+      mut self.assume(values, left, holds: true, depth - 1)
+      mut self.assume(values, right, holds: true, depth - 1)
+    }
+    Some(Binary(operator: OnIntegers(operator: Or, width: Bits8), left, right)) => if !holds {
+      mut self.assume(values, left, holds: false, depth - 1)
+      mut self.assume(values, right, holds: false, depth - 1)
+    }
+    _ => {}
+  }
+}
+
+fn decide_by_orders(asked: orders.Outcomes, possible: orders.Outcomes) -> Option[Bool] {
+  let allows_true = (asked.less & possible.less) | (asked.equal & possible.equal) | (asked.greater & possible.greater)
+  let denied = asked.map(fn(bits) { if bits == 0 { 1 } else { 0 } })
+  let allows_false = (denied.less & possible.less) | (denied.equal & possible.equal) | (denied.greater & possible.greater)
+  if allows_false == 0 && allows_true != 0 { return Some(true) }
+  if allows_true == 0 && allows_false != 0 { return Some(false) }
+  None
+}
+
+fn Facts.find_sum(self, values: table.Values, value: ssa.ValueId, width: scalar.Width, addend: ssa.ValueId) -> Option[ssa.ValueId] {
+  match values.table.operation_of(value)? {
+    Binary(operator: OnIntegers(operator: Add, width: summed), left, right) if summed == width =>
+      if self.class_of(left) == self.class_of(addend) {
+        Some(right)
+      } else if self.class_of(right) == self.class_of(addend) {
+        Some(left)
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+fn Facts.sum_fits(self, values: table.Values, width: scalar.Width, first: ssa.ValueId, second: ssa.ValueId) -> Bool {
+  match self.bounds_of(values, first, query_depth), self.bounds_of(values, second, query_depth) {
+    Some(left), Some(right) => match integers.checked_add(left.high, right.high) {
+      Some(high) => high <= meaning.maximum_of(width)
+      None => false
+    }
+    _, _ => false
+  }
+}
+
+fn Facts.find_decrement(self, values: table.Values, value: ssa.ValueId, width: scalar.Width) -> Option[ssa.ValueId] {
+  let (base, amount) = match values.table.operation_of(value)? {
+    Binary(operator: OnIntegers(operator: Subtract, width: reduced), left, right) if reduced == width =>
+      (left, values.table.constant_of(right)?)
+    Binary(operator: OnIntegers(operator: Add, width: reduced), left, right) if reduced == width =>
+      (left, meaning.truncate(width, meaning.wrapping_difference(0, values.table.constant_of(right)?)))
+    _ => return None
+  }
+  let known = self.bounds_of(values, base, query_depth)?
+  if amount >= 1 && known.low >= amount { Some(base) } else { None }
+}
+
+fn Facts.is_at_most(self, left: ssa.ValueId, right: ssa.ValueId) -> Bool {
+  if self.class_of(left) == self.class_of(right) { return true }
+  self.possible_orders(left, right) is Some(possible) && possible.unsigned.greater == 0
+}
+
+fn Facts.is_below(self, left: ssa.ValueId, right: ssa.ValueId) -> Bool {
+  self.possible_orders(left, right) is Some(possible) && possible.unsigned.greater == 0 && possible.unsigned.equal == 0
+}
+
+fn Facts.is_strictly_below(self, values: table.Values, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId) -> Bool {
+  if self.find_decrement(values, left, width) is Some(base) && self.is_at_most(base, right) { return true }
+  self.find_sum(values, right, width, addend: left) is Some(amount)
+    && self.sum_fits(values, width, left, amount)
+    && self.bounds_of(values, amount, 0) is Some(known)
+    && known.low >= 1
+}
+
+fn Facts.is_not_above(self, values: table.Values, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId) -> Bool {
+  if self.is_strictly_below(values, width, left, right) { return true }
+  if self.find_sum(values, right, width, addend: left) is Some(amount) && self.sum_fits(values, width, left, amount) { return true }
+  match values.table.operation_of(left) {
+    Some(Binary(operator: OnIntegers(operator: Add, width: summed), left: base, right: amount)) =>
+      summed == width && self.is_constant(values, amount, 1) && self.is_below(base, right)
+    _ => false
+  }
+}
+
+internal fn Facts.decide_test(self, values: table.Values, test: IntegerTest) -> Option[Bool] {
+  let (comparison, width, left, right) = test
+  if self.class_of(left) == self.class_of(right) { return Some(comparison is Equal | LessOrEqual(_)) }
+  if self.bounds_of(values, left, query_depth) is Some(first)
+    && self.bounds_of(values, right, query_depth) is Some(second)
+    && bounds.decide(comparison, width, left: first, right: second) is Some(outcome)
+  {
+    return Some(outcome)
+  }
+  if self.possible_orders(left, right) is Some(possible) {
+    let asked = orders.describe_comparison(comparison, width, left, right).outcomes
+    let related = if comparison is Less(Signed) | LessOrEqual(Signed) { possible.signed } else { possible.unsigned }
+    if decide_by_orders(asked, related) is Some(outcome) { return Some(outcome) }
+  }
+  match comparison {
+    Less(Unsigned) => if self.is_strictly_below(values, width, left, right) {
+      Some(true)
+    } else if self.is_not_above(values, width, left: right, right: left) {
+      Some(false)
+    } else {
+      None
+    }
+    LessOrEqual(Unsigned) => if self.is_not_above(values, width, left, right) {
+      Some(true)
+    } else if self.is_strictly_below(values, width, left: right, right: left) {
+      Some(false)
+    } else {
+      None
+    }
+    Equal | NotEqual | Less(Signed) | LessOrEqual(Signed) => None
+  }
+}
+
+fn Facts.cannot_overflow_signed(
+  self, values: table.Values, operator: meaning.CheckedOperator, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
+) -> Bool {
+  let Some(first) = self.bounds_of(values, left, query_depth) else { return false }
+  let Some(second) = self.bounds_of(values, right, query_depth) else { return false }
+  bounds.cannot_overflow_signed(operator, width, left: first, right: second)
+}
+
+internal fn Facts.decide(self, values: table.Values, condition: ssa.ValueId, depth: UInt64) -> Option[Bool]
+  decreases depth
+{
+  let known = self.bounds_of(values, condition, 1)?
+  if known.low > 0 { return Some(true) }
+  if known.high == 0 { return Some(false) }
+  if depth == 0 { return None }
+  match values.table.operation_of(condition)? {
+    Compare(comparison: OfIntegers(comparison, width), left, right) => {
+      if self.decide_test(values, IntegerTest(comparison, width, left, right)) is Some(outcome) { return Some(outcome) }
+      if !(width is Bits8 && comparison is Equal | NotEqual && self.is_constant(values, right, 0)) { return None }
+      let holds = self.decide(values, left, depth - 1)?
+      Some(holds == (comparison is NotEqual))
+    }
+    Compare(comparison: OfPointers(is_equal), left, right) => {
+      if self.class_of(left) == self.class_of(right) { return Some(is_equal) }
+      let possible = self.possible_orders(left, right)?
+      if possible.unsigned.equal == 0 { return Some(!is_equal) }
+      if possible.unsigned.less == 0 && possible.unsigned.greater == 0 { Some(is_equal) } else { None }
+    }
+    Compare(comparison: SignedOverflow(operator, width), left, right) =>
+      if self.cannot_overflow_signed(values, operator, width, left, right) { Some(false) } else { None }
+    Binary(operator: OnIntegers(operator: And, width: Bits8), left, right) => {
+      let first = self.decide(values, left, depth - 1)
+      let second = self.decide(values, right, depth - 1)
+      if first == Some(false) || second == Some(false) { Some(false) } else { None }
+    }
+    Binary(operator: OnIntegers(operator: Or, width: Bits8), left, right) => {
+      let first = self.decide(values, left, depth - 1)
+      let second = self.decide(values, right, depth - 1)
+      if first == Some(true) || second == Some(true) { return Some(true) }
+      if first == Some(false) && second == Some(false) { Some(false) } else { None }
+    }
+    Select(condition: chooser, yes, no, ..) =>
+      self.decide(values, if self.decide(values, chooser, depth - 1)? { yes } else { no }, depth - 1)
+    _ => None
+  }
+}
+
+internal fn Facts.simplify_use(mut self, values: mut table.Values, value: ssa.ValueId, depth: UInt64) -> ssa.ValueId
+  decreases depth
+{
+  let Some(operand) = values.table.values().get(value.index) else { return value }
+  if operand is Computed(Constant(..)) | Parameter(Contents(_)) | Output(Contents(_)) { return value }
+  if values.table.operation_of(value) is Some(Select(condition, yes, no, ..))
+    && depth > 0
+    && self.decide(values, condition, query_depth) is Some(holds)
+  {
+    return mut self.simplify_use(mut values, if holds { yes } else { no }, depth - 1)
+  }
+  let Some(width) = values.table.width_of(value) else { return value }
+  let type = scalar.Scalar.Integer(width)
+  if values.table.operation_of(value) is Some(Compare(..)) {
+    return match self.decide(values, value, query_depth) {
+      Some(holds) => mut values.constant(type, bits: if holds { 1 } else { 0 })
+      None => value
+    }
+  }
+  if !self.is_refined(values, value, 1) { return value }
+  match self.bounds_of(values, value, 1) {
+    Some(known) => match known.constant() {
+      Some(bits) => mut values.constant(type, bits)
+      None => value
+    }
+    None => value
+  }
+}

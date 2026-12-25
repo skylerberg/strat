@@ -1,0 +1,533 @@
+use backend.meaning
+use backend.registers
+use backend.routines
+use backend.scalar
+use backend.scalar.pieces
+use backend.selection.calls
+use backend.ssa
+use backend.ssa.lowered_forms
+use backend.symbol
+use backend.x86_64.address_plans
+use backend.x86_64.block_drafts
+use backend.x86_64.call_selection
+use backend.x86_64.demands
+use backend.x86_64.encoding
+use backend.x86_64.instructions
+use backend.x86_64.machine
+use backend.x86_64.value_definitions
+use standard.numbers.integers
+
+fn writes_memory(step: lowered_forms.LoweredStep) -> Bool {
+  match step {
+    Trap(..) | Load(..) => false
+    Store(..)
+    | Copy(..)
+    | Allocate(..)
+    | Free(..)
+    | AtomicLoad(..)
+    | AtomicUpdate(..)
+    | AtomicCompareExchange(..)
+    | Call(..) => true
+  }
+}
+
+internal fn select_loads(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  code: mut block_drafts.SelectedCode,
+  index: UInt64,
+  block: lowered_forms.LoweredBlock,
+)
+  requires uses.fits(definitions) && index < uses.block_count
+  requires forall i in 0..block.steps.length() =>
+    lowered_forms.lowered_step_refers_below(block.steps[i], count: definitions.values.length())
+  ensures uses.fits(definitions)
+{
+  let identifier = ssa.BlockId(index)
+  var last_position = demands.Position.AtTerminator
+  for offset in 0..block.steps.length()
+    invariant uses.fits(definitions)
+  {
+    let position = block.steps.length() - 1 - offset
+    let step = block.steps[position]
+    let point = demands.Point(block: identifier, position: demands.Position.BeforeStep(position))
+    if step is Load(output, address) && !(definitions.usage(output) is Unused) {
+      var selected = demands.SelectedSteps.start(point)
+      let source = address_plans.use_address(definitions, mut uses, mut selected, address)
+      mut uses.loads.insert(
+        output,
+        demands.PendingLoad(
+          block: identifier,
+          last_position,
+          type: definitions.type(output),
+          address: own source,
+          source: definitions.root(address),
+        ),
+      )
+      mut code.add_steps(point, own selected.steps)
+    }
+    if writes_memory(step) {
+      last_position = demands.Position.BeforeStep(position)
+    }
+  }
+}
+
+type ZeroStore(plan: address_plans.AddressPlan, bytes: UInt64)
+  invariant 1 <= bytes && (bytes <= 8 || bytes == 16)
+
+fn zero_store_of(definitions: value_definitions.Definitions, step: lowered_forms.LoweredStep) -> Option[ZeroStore]
+  requires lowered_forms.lowered_step_refers_below(step, count: definitions.values.length())
+  ensures forall value: ssa.ValueId in result => definitions.knows(value)
+{
+  let Store(address, value) = step else { return None }
+  if !(definitions.operation(value) is Some(Constant(bits: 0, ..))) {
+    return None
+  }
+  let type = definitions.type(value)
+  let bytes = type.bytes()
+  let plan = address_plans.plan_address(
+    definitions, definitions.root(address), index: None, displacement: machine.Displacement(0),
+  )
+  Some(ZeroStore(plan, bytes))
+}
+
+fn follows_run(first: address_plans.AddressPlan, run_bytes: UInt64, next: address_plans.AddressPlan) -> Bool
+  ensures result ==> first.displacement.bytes + run_bytes == next.displacement.bytes
+{
+  let distance = next.displacement.bytes - first.displacement.bytes
+  next.base == first.base && distance > 0 && integers.from_integer[UInt64, Int32](distance) == run_bytes
+}
+
+type ZeroRun(plan: address_plans.AddressPlan, step_count: UInt64, bytes: UInt64, last_bytes: UInt64)
+  invariant step_count > 0 && 1 <= last_bytes && last_bytes <= bytes && (last_bytes <= 8 || last_bytes == 16)
+  invariant plan.displacement.bytes + bytes - last_bytes <= machine.largest_displacement
+
+fn find_zero_run(
+  definitions: value_definitions.Definitions, steps: List[lowered_forms.LoweredStep], start: UInt64,
+) -> Option[ZeroRun]
+  requires start < steps.length()
+  requires forall i in 0..steps.length() =>
+    lowered_forms.lowered_step_refers_below(steps[i], count: definitions.values.length())
+  ensures result is Some(run) ==> start + run.step_count <= steps.length()
+  ensures forall value: ssa.ValueId in result => definitions.knows(value)
+{
+  let (plan, bytes) = zero_store_of(definitions, steps[start])?
+  var run = ZeroRun(plan, step_count: 1, bytes, last_bytes: bytes)
+  while start + run.step_count < steps.length()
+    invariant start + run.step_count <= steps.length()
+    invariant forall value: ssa.ValueId in run => definitions.knows(value)
+    decreases steps.length() - start - run.step_count
+  {
+    let Some(next) = zero_store_of(definitions, steps[start + run.step_count]) else { break }
+    if !follows_run(run.plan, run.bytes, next.plan) { break }
+    run = ZeroRun(
+      plan: copy run.plan, step_count: run.step_count + 1, bytes: run.bytes + next.bytes, last_bytes: next.bytes,
+    )
+  }
+  if run.bytes >= 16 || (run.bytes >= 8 && run.step_count >= 2) { Some(own run) } else { None }
+}
+
+internal fn select_zero_store_run(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  steps: List[lowered_forms.LoweredStep],
+  start: UInt64,
+) -> UInt64
+  requires demands.is_selecting(definitions, uses, selected) && start < steps.length()
+  requires forall i in 0..steps.length() =>
+    lowered_forms.lowered_step_refers_below(steps[i], count: definitions.values.length())
+  ensures demands.is_selecting(definitions, uses, selected)
+  ensures start + result <= steps.length()
+{
+  let Some(run) = find_zero_run(definitions, steps, start) else { return 0 }
+  let total_bytes = run.bytes
+  let first = address_plans.use_plan(definitions, mut uses, mut selected, run.plan)
+  proof { assert first.displacement.bytes + total_bytes - run.last_bytes <= machine.largest_displacement }
+  if total_bytes < 16 {
+    mut selected.add(instructions.store_immediate(width: scalar.Width.Bits64, value: 0, address: copy first))
+    if total_bytes > 8 {
+      let address = first.advanced(total_bytes - 8)
+      mut selected.add(instructions.store_immediate(width: scalar.Width.Bits64, value: 0, address))
+    }
+    return run.step_count
+  }
+  let zero = demands.vector_register(mut uses)
+  mut selected.add(instructions.load_constant(instructions.Constant.VectorZero, target: zero))
+  var offset: UInt64 = 0
+  while offset <= total_bytes - 16
+    invariant offset <= total_bytes && demands.is_selecting(definitions, uses, selected)
+    decreases total_bytes - offset
+  {
+    mut selected.add(instructions.store_vector(value: zero, address: first.advanced(offset)))
+    offset += 16
+  }
+  if offset < total_bytes {
+    mut selected.add(instructions.store_vector(value: zero, address: first.advanced(total_bytes - 16)))
+  }
+  run.step_count
+}
+
+internal fn finish_load(
+  definitions: value_definitions.Definitions, uses: demands.Uses, steps: mut List[machine.Instruction],
+  step: lowered_forms.LoweredStep,
+)
+  requires uses.fits(definitions)
+  requires lowered_forms.lowered_step_refers_below(step, count: definitions.values.length())
+{
+  if step is Load(output, ..)
+    && uses.loads.get(output) is Some(load)
+    && uses.assigned.get(definitions.root(output)) is Some(register)
+  {
+    mut steps.push(load_instruction(load.type, load.address, target: register))
+  }
+}
+
+fn load_instruction(
+  type: scalar.Scalar,
+  address: machine.Address,
+  target: registers.VirtualRegister,
+) -> machine.Instruction {
+  match type {
+    Integer(width) => instructions.load(width, address, target)
+    Pointer => instructions.load(width: scalar.Width.Bits64, address, target)
+    Float32 => instructions.load_float(precision: meaning.Precision.Single, address, target)
+    Float64 => instructions.load_float(precision: meaning.Precision.Double, address, target)
+    Vector(..) => instructions.load_vector(address, target)
+  }
+}
+
+fn store_immediate(
+  definitions: value_definitions.Definitions,
+  type: scalar.Scalar,
+  value: ssa.ValueId,
+  address: machine.Address,
+) -> Option[machine.Instruction]
+  requires definitions.knows(value)
+{
+  let width = match type {
+    Integer(width) => width
+    Pointer | Float64 => scalar.Width.Bits64
+    Float32 => scalar.Width.Bits32
+    Vector(..) => return None
+  }
+  match definitions.operation(value)? {
+    Constant(bits, ..) => Some(instructions.store_immediate(width, value: value_definitions.fits_immediate(width, bits)?, address))
+    _ => None
+  }
+}
+
+fn stored_integer(type: scalar.Scalar) -> Option[scalar.Width]
+  cost allocations == 0
+{
+  match type {
+    Integer(width) => Some(width)
+    Pointer => Some(scalar.Width.Bits64)
+    Float32 | Float64 | Vector(..) => None
+  }
+}
+
+fn is_rmw_load(
+  definitions: value_definitions.Definitions,
+  uses: demands.Uses,
+  point: demands.Point,
+  address: ssa.ValueId,
+  width: scalar.Width,
+  candidate: ssa.ValueId,
+) -> Bool
+  requires uses.fits(definitions)
+  requires definitions.knows(address) && definitions.knows(candidate)
+{
+  uses.fold_load(definitions, candidate, point, is_foldable: fn(bytes) { bytes >= width.bytes() }) is Some(_)
+    && uses.loads.get(definitions.root(candidate)) is Some(load)
+    && load.source == definitions.root(address)
+}
+
+fn rmw_operator(operator: meaning.IntegerBinary) -> Option[encoding.Arithmetic] {
+  match operator {
+    Add => Some(encoding.Arithmetic.Add)
+    Subtract => Some(encoding.Arithmetic.Subtract)
+    And => Some(encoding.Arithmetic.And)
+    Or => Some(encoding.Arithmetic.Or)
+    ExclusiveOr => Some(encoding.Arithmetic.ExclusiveOr)
+    _ => None
+  }
+}
+
+fn try_select_rmw(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  address: ssa.ValueId,
+  value: ssa.ValueId,
+  stored: scalar.Scalar,
+  target: machine.Address,
+) -> Option[machine.Instruction]
+  requires demands.is_selecting(definitions, uses, selected)
+  requires definitions.knows(address) && definitions.knows(value)
+  ensures demands.is_selecting(definitions, uses, selected)
+{
+  if !(definitions.usage(value) is Once) {
+    return None
+  }
+  let width = stored_integer(stored)?
+  let Some(Binary(operator: OnIntegers(operator, ..), left, right)) = definitions.operation(value) else {
+    return None
+  }
+  let arithmetic = rmw_operator(operator)?
+  let other = if is_rmw_load(definitions, uses, selected.point, address, width, left) {
+    right
+  } else if value_definitions.is_commutative(operator) && is_rmw_load(definitions, uses, selected.point, address, width, right) {
+    left
+  } else {
+    return None
+  }
+  let source: machine.Source[registers.VirtualRegister] = match definitions.constant(other) {
+    Some(bits) => match value_definitions.fits_immediate(width, bits) {
+      Some(immediate) => machine.Source.Immediate(immediate)
+      None => machine.Source.From(demands.use_value(definitions, mut uses, mut selected, other))
+    }
+    None => machine.Source.From(demands.use_value(definitions, mut uses, mut selected, other))
+  }
+  Some(instructions.modify_memory(operator: arithmetic, width, address: target, source))
+}
+
+fn select_store(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  address: ssa.ValueId,
+  value: ssa.ValueId,
+)
+  requires demands.is_selecting(definitions, uses, selected)
+  requires definitions.knows(address) && definitions.knows(value)
+  ensures demands.is_selecting(definitions, uses, selected)
+{
+  let type = definitions.type(value)
+  let target = address_plans.use_address(definitions, mut uses, mut selected, address)
+  let immediate_store = store_immediate(definitions, type, value, target)
+  if own immediate_store is Some(instruction) {
+    mut selected.add(own instruction)
+    return
+  }
+  let rmw_store = try_select_rmw(definitions, mut uses, mut selected, address, value, stored: type, target)
+  if own rmw_store is Some(instruction) {
+    mut selected.add(own instruction)
+    return
+  }
+  let source = demands.use_value(definitions, mut uses, mut selected, value)
+  mut selected.add(match type {
+    Integer(width) => instructions.store(width, value: source, address: target)
+    Pointer => instructions.store(width: scalar.Width.Bits64, value: source, address: target)
+    Float32 => instructions.store_float(
+      precision: meaning.Precision.Single, value: source, address: target,
+    )
+    Float64 => instructions.store_float(
+      precision: meaning.Precision.Double, value: source, address: target,
+    )
+    Vector(..) => instructions.store_vector(value: source, address: target)
+  })
+}
+
+fn select_inline_copy(
+  uses: mut demands.Uses, source: machine.Address, target: machine.Address, count: UInt64, is_disjoint: Bool,
+) -> machine.Instruction
+  requires 1 <= count
+  requires count <= (if is_disjoint { machine.largest_disjoint_inline_copy } else { machine.largest_inline_copy })
+  ensures demands.keeps_shape(old(uses), uses)
+{
+  let general = registers.RegisterClass.General
+  let vector = registers.RegisterClass.FloatingPoint
+  var carriers: List[machine.Operand] = []
+  var copied: List[instructions.CopiedPiece] = []
+  if is_disjoint {
+    carriers = [machine.write_early(demands.vector_register(mut uses)), machine.write_early(demands.general_register(mut uses))]
+    for piece in pieces.cut(count, most_in_tail: 2) {
+      mut copied.push(if piece.bytes == pieces.largest_piece {
+        instructions.CopiedPiece(piece, class: vector, carrier: 0)
+      } else {
+        instructions.CopiedPiece(piece, class: general, carrier: 1)
+      })
+    }
+  } else if count == 3 {
+    carriers = [machine.write_early(demands.general_register(mut uses)), machine.write_early(demands.general_register(mut uses))]
+    copied = [
+      instructions.CopiedPiece(piece: pieces.Piece(offset: 0, bytes: 2), class: general, carrier: 1),
+      instructions.CopiedPiece(piece: pieces.Piece(offset: 2, bytes: 1), class: general, carrier: 0),
+    ]
+  } else {
+    let cut = pieces.cut(count, most_in_tail: 1)
+    let fits_in_word = count < pieces.largest_piece && cut.length() == 1
+    for index, piece in cut.enumerate()
+      invariant demands.keeps_shape(old(uses), uses)
+    {
+      let class = if fits_in_word { general } else { vector }
+      let carrier = if fits_in_word { demands.general_register(mut uses) } else { demands.vector_register(mut uses) }
+      mut carriers.push(machine.write_early(carrier))
+      mut copied.push(instructions.CopiedPiece(piece, class, carrier: index))
+    }
+  }
+  instructions.copy_bytes(source, target, own carriers, copied, is_disjoint)
+}
+
+fn select_copy(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  target: ssa.ValueId,
+  source: ssa.ValueId,
+  bytes: ssa.ValueId,
+  is_disjoint: Bool,
+)
+  requires demands.is_selecting(definitions, uses, selected)
+  requires definitions.knows(target) && definitions.knows(source) && definitions.knows(bytes)
+  ensures demands.is_selecting(definitions, uses, selected)
+{
+  let limit = if is_disjoint { machine.largest_disjoint_inline_copy } else { machine.largest_inline_copy }
+  if definitions.constant(bytes) is Some(count) && count <= limit {
+    if count == 0 {
+      return
+    }
+    let source_address = address_plans.use_address(definitions, mut uses, mut selected, source)
+    let target_address = address_plans.use_address(definitions, mut uses, mut selected, target)
+    mut selected.add(select_inline_copy(mut uses, source_address, target_address, count, is_disjoint))
+    return
+  }
+  let target_register = demands.use_value(definitions, mut uses, mut selected, target)
+  let source_register = demands.use_value(definitions, mut uses, mut selected, source)
+  let count = demands.use_value(definitions, mut uses, mut selected, bytes)
+  call_selection.call_library(
+    mut uses,
+    mut selected,
+    symbol.Import(
+      library: None, name: if is_disjoint { symbol.LinkName("memcpy") } else { symbol.LinkName("memmove") }, version: None,
+    ),
+    meaning.word,
+    arguments: [target_register, source_register, count],
+    results: [],
+  )
+}
+
+fn select_allocation(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  address: ssa.ValueId,
+  bytes: ssa.ValueId,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+)
+  requires demands.is_selecting(definitions, uses, selected)
+  requires definitions.knows(address) && definitions.knows(bytes)
+  ensures demands.is_selecting(definitions, uses, selected)
+{
+  let output = mut uses.register_of(definitions, address)
+  let count = demands.use_value(definitions, mut uses, mut selected, bytes)
+  call_selection.call_buffer_routine(
+    mut uses,
+    mut selected,
+    routines.allocate_buffer,
+    arguments: [count],
+    results: [output],
+    callee_clobbers,
+  )
+}
+
+fn select_atomic_update(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  output: ssa.ValueId,
+  operator: ssa.AtomicOperator,
+  address: ssa.ValueId,
+  value: ssa.ValueId,
+)
+  requires demands.is_selecting(definitions, uses, selected)
+  requires definitions.knows(output) && definitions.knows(address) && definitions.knows(value)
+  ensures demands.is_selecting(definitions, uses, selected)
+{
+  let target = address_plans.use_address(definitions, mut uses, mut selected, address)
+  let operand = demands.use_value(definitions, mut uses, mut selected, value)
+  let is_unused = definitions.usage(output) is Unused
+  let unused_operator: Option[encoding.Arithmetic] = match operator {
+    Exchange => None
+    Add => Some(encoding.Arithmetic.Add)
+    Or => Some(encoding.Arithmetic.Or)
+  }
+  if is_unused && unused_operator is Some(arithmetic) {
+    mut selected.add(instructions.modify_atomically(operator: arithmetic, value: operand, address: target))
+    return
+  }
+  let previous = mut uses.register_of(definitions, output)
+  let tied = machine.TiedRegisters(input: operand, output: previous)
+  match operator {
+    Exchange => mut selected.add(instructions.exchange(value: tied, address: target))
+    Add => mut selected.add(instructions.exchange_add(value: tied, address: target))
+    Or => mut selected.add(instructions.exchange_or(previous, value: operand, combined: demands.general_register(mut uses), address: target))
+  }
+}
+
+internal fn select_effect(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  layouts: calls.CallLayouts,
+  step: lowered_forms.LoweredStep,
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+)
+  requires lowered_forms.lowered_step_is_declared(definitions.header, step) && layouts.describe(definitions.header)
+  requires lowered_forms.lowered_step_refers_below(step, count: definitions.values.length())
+  requires !(step is Trap(..))
+  requires demands.is_selecting(definitions, uses, selected)
+  ensures demands.is_selecting(definitions, uses, selected)
+{
+  match step {
+    Trap(..) => unreachable
+    Load(..) => {}
+    Store(address, value) => select_store(definitions, mut uses, mut selected, address, value)
+    Copy(target, source, bytes, is_disjoint) => select_copy(
+      definitions,
+      mut uses,
+      mut selected,
+      target,
+      source,
+      bytes,
+      is_disjoint,
+    )
+    Allocate(address, bytes, ..) =>
+      select_allocation(definitions, mut uses, mut selected, address, bytes, callee_clobbers)
+    Free(address, bytes, ..) => {
+      let freed = demands.use_value(definitions, mut uses, mut selected, address)
+      let count = demands.use_value(definitions, mut uses, mut selected, bytes)
+      call_selection.call_buffer_routine(
+        mut uses,
+        mut selected,
+        routines.free_buffer,
+        arguments: [freed, count],
+        results: [],
+        callee_clobbers,
+      )
+    }
+    AtomicLoad(output, address, ..) => {
+      let source = address_plans.use_address(definitions, mut uses, mut selected, address)
+      let loaded = mut uses.register_of(definitions, output)
+      mut selected.add(
+        instructions.load(width: scalar.Width.Bits64, address: source, target: loaded),
+      )
+    }
+    AtomicUpdate(output, operator, address, value, ..) =>
+      select_atomic_update(definitions, mut uses, mut selected, output, operator, address, value)
+    AtomicCompareExchange(output, address, expected, desired, ..) => {
+      let target = address_plans.use_address(definitions, mut uses, mut selected, address)
+      let expected_register = demands.use_value(definitions, mut uses, mut selected, expected)
+      let desired_register = demands.use_value(definitions, mut uses, mut selected, desired)
+      let previous = mut uses.register_of(definitions, output)
+      mut selected.add(
+        instructions.compare_exchange(
+          previous, expected: expected_register, desired: desired_register, address: target,
+        ),
+      )
+    }
+    Call(callee, arguments, results, ..) =>
+      call_selection.select_ssa_call(definitions, mut uses, mut selected, layouts, callee, arguments, results, callee_clobbers)
+  }
+}

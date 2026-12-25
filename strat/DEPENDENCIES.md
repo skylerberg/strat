@@ -53,6 +53,8 @@ The evaluator receives the pattern constants from the same walk.
 Code generation publishes no dependency. A development build stores the
 machine code of each function beside the digest of its lowered body, and a
 later build uses the code only if it lowers the function to the same digest.
+A routine of the runtime belongs to the standard function that initializes the
+hash seed or, in a test program, to the one that runs the tests.
 
 The C files of a package are part of its source hash. After the check, the
 foreign pass compiles the C of each module and records a digest of the

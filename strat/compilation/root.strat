@@ -17,14 +17,16 @@ use mir.builder
 use mir.callee
 use mir.mir
 use operations
-use ownership
 use packages.project_diagnostics
 use prover
 use prover.solver
 use schedule
 use specialization
+use specialization.entries
+use specialization.erasure
 use standard.binary
 use standard.graph
+use standard.ordering
 use standard_library.intrinsic
 use standard_library.well_known
 use support.diagnostic
@@ -64,6 +66,23 @@ fn list_prover_roots() -> List[identity.DefinitionId] {
   own roots
 }
 
+fn list_required(
+  store: mut database.Store,
+  roots: List[identity.DefinitionId],
+  compiled: Set[specialization.Instance],
+) -> Result[List[identity.StableKey], kv.Error]
+  uses Panic, RunForever
+{
+  let unspecialized = compiled.filter_map(fn(instance) {
+    if instance.arguments.is_empty() { Some(instance.definition.stable_key()) } else { None }
+  })
+  mut store.list_requirements(roots.map(fn(id) { id.stable_key() }), Set.from_elements(own unspecialized))
+}
+
+fn list_loaded(definitions: core.Program, keys: List[identity.StableKey]) -> List[identity.DefinitionId] {
+  keys.filter_map(fn(key) { definitions.find_key(key).map(fn(definition) { definition.id() }) })
+}
+
 public fn prepare_inputs(
   store: mut database.Store,
   definitions: mut core.Program,
@@ -72,118 +91,136 @@ public fn prepare_inputs(
 ) -> Result[List[identity.DefinitionId], kv.Error]
   uses Panic, RunForever
 {
-  let unspecialized = compiled.filter_map(fn(instance) {
-    if instance.arguments.is_empty() { Some(instance.definition.stable_key()) } else { None }
-  })
-  let required = mut store.list_requirements(roots.map(fn(id) { id.stable_key() }), Set.from_elements(own unspecialized))?
+  let required = list_required(mut store, roots, compiled)?
   workspace.load_required(mut store, mut definitions, required)?
-  Ok(required.filter_map(fn(key) { definitions.find_key(key).map(fn(definition) { definition.id() }) }))
+  Ok(list_loaded(definitions, required))
 }
 
-public fn expand_code(
-  core_definitions: core.Program,
-  mir_table: own mir.MirTable,
-  evaluations: mut Evaluations,
-  requests: List[specialization.Instance],
-  known: Set[specialization.Instance],
+let rows_per_job: UInt64 = 64
+
+fn decode_each[Decoded: Storable](
+  rows: List[database.StageBlob],
+  decode: (fn(database.StageBlob) -> Result[Decoded, kv.Error] uses Panic, RunForever),
+) -> Result[List[Decoded], kv.Error]
+  uses Panic, RunForever
+{
+  var decoded: List[Decoded] = List.with_capacity(rows.length())
+  for row in rows { mut decoded.push(decode(row)?) }
+  Ok(own decoded)
+}
+
+fn decode_rows[Decoded: Storable](
+  rows: List[database.StageBlob],
   worker_count: UInt64,
-) -> RunClosure
+  decode: (fn(database.StageBlob) -> Result[Decoded, kv.Error] uses Panic, RunForever),
+) -> Result[List[Decoded], kv.Error]
   uses Panic, RunForever, Tasks
 {
-  var reached_table = own mir_table
-  var requested = copy requests
-  var loaded: Set[specialization.Instance] = []
-  var definitions: List[identity.DefinitionId] = []
-  var todo_constants: Set[identity.DefinitionId] = []
-  while !requested.is_empty() {
-    let reached = reach_code(core_definitions, mut reached_table, requested, mut loaded, known, worker_count)
-    requested = evaluation_pass.evaluate_constants(
-      core_definitions, mut reached_table, mut evaluations, reached, mut todo_constants,
-    )
-    mut requested.retain(fn(instance) { !known.contains(specialization.canonicalize(core_definitions, instance)) })
-    mut definitions.append(own reached)
+  let job_count = (rows.length() + rows_per_job - 1) / rows_per_job
+  let jobs = List.generate(job_count, fn(job) { job })
+  var decoded: List[Decoded] = List.with_capacity(rows.length())
+  for listed in own schedule.run_each(own jobs, worker_count, weigh: fn(_) { 1 }, work: fn(job) {
+    let start = job * rows_per_job
+    decode_each(rows[start..ordering.min(start + rows_per_job, rows.length())], decode)
+  }) {
+    mut decoded.append(own listed?)
   }
-  mut definitions.sort_unique()
-  if !todo_constants.is_empty() {
-    reached_table = own reached_table.stop_at_constants(todo_constants)
-  }
-  RunClosure(own definitions, instances: own loaded, mir_table: own reached_table, own todo_constants)
+  Ok(own decoded)
 }
 
-public type RunClosure(
+fn decode_executable(row: database.StageBlob) -> Result[core.Definition, kv.Error]
+  uses Panic, RunForever
+{
+  Ok(erasure.erase_proofs(workspace.decode_definition(row.definition_id, row.blob)?))
+}
+
+fn load_executable_program(
+  store: mut database.Store, definitions: List[identity.StableKey], worker_count: UInt64,
+) -> Result[core.Program, kv.Error]
+  uses Panic, RunForever, Tasks
+{
+  var program = core.Program.empty()
+  let rows = workspace.read_required(mut store, mut program, definitions)?
+  let decoded = decode_rows(rows, worker_count, decode_executable)?
+  for definition in own decoded { mut program.insert(own definition) }
+  Ok(own program)
+}
+
+fn load_closure_sources(
+  store: mut database.Store,
+  file_table: mut locations.SourceMap,
+  core_definitions: core.Program,
   definitions: List[identity.DefinitionId],
-  instances: Set[specialization.Instance],
-  mir_table: mir.MirTable,
-  todo_constants: Set[identity.DefinitionId],
+  worker_count: UInt64,
+) -> Result[Unit, kv.Error]
+  uses Panic, RunForever, Tasks
+{
+  let rows = workspace.load_source_files(mut store, mut file_table, core_definitions, definitions)?
+  let decode = fn(row: database.StageBlob) {
+    workspace.decode_positions(row).map(fn(positions) { (row.definition_id, own positions) })
+  }
+  let decoded = decode_rows(rows, worker_count, decode)?
+  for (definition, positions) in own decoded { workspace.insert_positions(mut file_table, definition, own positions)? }
+  Ok(Unit)
+}
+
+public type RunInputs(
+  definitions: core.Program,
+  evaluations: Evaluations,
+  reached: List[identity.DefinitionId],
+  roots: List[specialization.Instance],
+  recorded_ownership: Map[identity.DefinitionId, List[UInt8]],
 )
 
-public fn load_run_closure(
-  core_definitions: mut core.Program,
-  file_table: mut locations.SourceMap,
-  mir_table: own mir.MirTable,
-  evaluations: mut Evaluations,
-  store: mut database.Store,
-  entries: List[identity.DefinitionId],
-  includes_tests: Bool,
-  worker_count: UInt64,
-) -> Result[RunClosure, kv.Error]
-  uses Panic, RunForever, Tasks
-{
-  var seeds = mut store.declared_ids(program_roots.list_standard_definitions(includes_tests))?
-  mut seeds.append_items(entries)
-  let definitions = prepare_inputs(mut store, mut core_definitions, seeds, compiled: [])?
-  let roots = program_roots.list_run_roots(core_definitions, entries, includes_tests)
-  mut evaluations.load_constants(mut store, core_definitions, fresh: [])?
-  workspace.load_diagnostic_sources(mut store, mut file_table, core_definitions, definitions)?
-  var closure = expand_code(core_definitions, own mir_table, mut evaluations, roots, known: [], worker_count)
-  closure.definitions = own definitions
-  Ok(own closure)
+fn is_generic(definitions: core.Program, definition: core.Definition) -> Bool {
+  let is_owner_generic = match definition {
+    Function(kind: Static(owner) | Method(owner, ..), ..) =>
+      definitions.types.get(owner) is Some((generics, ..)) && !generics.parameters.is_empty()
+    ImplementationMethod(owner, ..) | Helper(owner, ..) =>
+      definitions.implementations.get(owner) is Some((generics, ..)) && !generics.parameters.is_empty()
+    _ => false
+  }
+  is_owner_generic || match definition {
+    Type(generics, ..) | Function(generics, ..) | ImplementationMethod(generics, ..) | Helper(generics, ..) =>
+      !generics.parameters.is_empty()
+    _ => false
+  }
 }
 
-public fn RunClosure.ordinary_bodies(self, program: core.Program) -> List[identity.DefinitionId] {
-  var needed: List[identity.DefinitionId] = []
-  for instance in self.instances {
-    let id = instance.definition
-    if id is Constant(_) || self.mir_table.instances.contains(instance) { continue }
-    if id is Function(_) && program.functions.get(id) is Some((body: Intrinsic(_), ..)) { continue }
-    mut needed.push(id)
-  }
-  mut needed.sort_unique()
-  own needed
-}
-
-type Expansion(instance: specialization.Instance, expanded: mir.ExpandedBody)
-
-public fn RunClosure.check(
-  own self,
-  core_definitions: core.Program,
-  facts: own Map[identity.DefinitionId, mir.OwnershipFacts],
-  worker_count: UInt64,
-) -> Result[mir.CheckedTable, mir.UncheckedBody]
-  uses Panic, RunForever, Tasks
+fn load_recorded_ownership(
+  store: mut database.Store, core_definitions: core.Program, definitions: List[identity.DefinitionId],
+) -> Result[Map[identity.DefinitionId, List[UInt8]], kv.Error]
+  uses Panic, RunForever
 {
-  let definitions = self.ordinary_bodies(core_definitions)
-  var reached_table = own self.mir_table
-  var expansions: List[Expansion] = []
-  for instance in own self.instances {
-    if mut reached_table.instances.take(instance) is Some(expanded) {
-      mut expansions.push(Expansion(own instance, own expanded))
-    }
-  }
-  let checked_expansions = schedule.run_each(own expansions, worker_count, weigh: fn(expansion) { expansion.expanded.graph.root.blocks.length() }, work: fn(expansion) {
-    let (instance, expanded) = own expansion
-    let (graph, dependencies) = own expanded
-    let checked = ownership.check_instance(core_definitions, instance, own graph)
-    (own instance, mir.CheckedExpansion(own checked, own dependencies))
+  let concrete = definitions.filter(fn(id) {
+    !(id is Constant(_)) && core_definitions.find(id) is Some(definition) && !is_generic(core_definitions, definition)
   })
-  var instances: Map[specialization.Instance, mir.CheckedExpansion] = Map.with_capacity(checked_expansions.length())
-  for (instance, checked) in own checked_expansions { mut instances.insert(own instance, own checked) }
-  var checked_graphs: Map[identity.DefinitionId, mir.GraphOwnership] = Map.with_capacity(facts.length())
-  for entry in own facts {
-    let definition = entry.key
-    if own entry.value.graph is Some(recorded) { mut checked_graphs.insert(definition, own recorded) }
-  }
-  own reached_table.into_checked(definitions, own checked_graphs, own instances)
+  let rows = mut store.list_ownership_facts(concrete)?
+  var recorded: Map[identity.DefinitionId, List[UInt8]] = Map.with_capacity(rows.length())
+  for row in own rows { mut recorded.insert(row.definition_id, own row.blob) }
+  Ok(own recorded)
+}
+
+public fn load_run_inputs(
+  store: mut database.Store,
+  file_table: mut locations.SourceMap,
+  started: entries.Entries,
+  worker_count: UInt64,
+) -> Result[RunInputs, kv.Error]
+  uses Panic, RunForever, Tasks
+{
+  var seeds = mut store.declared_ids(program_roots.list_standard_definitions(started))?
+  mut seeds.append(started.list_definitions())
+  let required = mut store.list_run_requirements(seeds.map(fn(id) { id.stable_key() }))?
+  let definitions = load_executable_program(mut store, required, worker_count)?
+  let reached = list_loaded(definitions, required)
+  var evaluations = Evaluations.empty()
+  mut evaluations.load_constants(mut store, definitions, fresh: [])?
+  evaluation_pass.evaluate_constants(definitions, reached, mut evaluations)
+  load_closure_sources(mut store, mut file_table, definitions, reached, worker_count)?
+  let recorded_ownership = load_recorded_ownership(mut store, definitions, reached)?
+  let roots = program_roots.list_run_roots(definitions, started)
+  Ok(RunInputs(own definitions, own evaluations, own reached, own roots, own recorded_ownership))
 }
 
 public type Evaluations(outcomes: Map[prover.Evaluation, evaluator.Evaluation])
@@ -213,10 +250,10 @@ fn Evaluations.encode_by_owner(
 ) -> Map[identity.DefinitionId, List[UInt8]] {
   var by_owner: Map[identity.DefinitionId, List[evaluation_pass.StoredEvaluation]] = [:]
   for evaluation, outcome in self.outcomes {
-    if outcome is Evaluated(value) {
+    if outcome is Evaluated(..) {
       let owner = evaluation_pass.locate_evaluation(evaluation)
       mut by_owner.get_or_insert(owner, default: []).push(
-        evaluation_pass.StoredEvaluation(evaluation, value: copy value),
+        evaluation_pass.StoredEvaluation(evaluation, outcome: copy outcome),
       )
     }
   }
@@ -244,11 +281,11 @@ public fn Evaluations.load(
     for entry in own stored.entries {
       if evaluation_pass.locate_evaluation(entry.evaluation) != row.definition_id
         || restored.contains(entry.evaluation)
-        || (entry.evaluation is Assertion(..) && !(entry.value is Bool(_)))
+        || (entry.evaluation is Assertion(..) && !(entry.outcome.value is Bool(_)))
       {
         return Err(database.corrupt("Invalid evaluation entry for ${row.definition_id.stable_key().to_string()}"))
       }
-      mut restored.insert(entry.evaluation, evaluator.Evaluation.Evaluated(own entry.value))
+      mut restored.insert(entry.evaluation, own entry.outcome)
     }
   }
   for evaluation, result in own restored { mut self.outcomes.insert(evaluation, own result) }
@@ -281,7 +318,7 @@ public fn Evaluations.list_pattern_spaces(
   var spaces: Map[identity.DefinitionId, exhaustiveness.PatternSpace] = [:]
   for evaluation, outcome in self.outcomes {
     if evaluation is ConstantValue(constant)
-      && outcome is Evaluated(value)
+      && outcome is Evaluated(value, ..)
       && evaluation_pass.pattern_space(core_definitions, core_definitions.constants[constant].type, value) is Some(space)
     {
       mut spaces.insert(constant, own space)
@@ -311,58 +348,21 @@ internal type Finding(
   description: diagnostic.Description[front_diagnostics.Node],
 )
 
-public type RunTarget(entries: List[identity.DefinitionId], includes_tests: Bool)
-
-internal fn analyze(
-  core_definitions: core.Program,
-  unchecked_ids: List[identity.DefinitionId],
-  mir_table: mut mir.MirTable,
-  ownership_facts: mut Map[identity.DefinitionId, mir.OwnershipFacts],
-  evaluations: mut Evaluations,
-  report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> (Set[identity.DefinitionId], List[Finding], Map[identity.DefinitionId, Set[identity.DefinitionId]])
-  uses Panic, RunForever, generic Granted
-{
-  let lowered_parts = ownership_pass.lower_graph_checked(
-    core_definitions,
-    unchecked_ids,
-    report_progress: report_progress,
-  )
-  report_progress(workspace.Progress.StageEnded)
-  var failed, reported = ownership_pass.check_ownership(
-    core_definitions,
-    lowered_parts,
-    mut ownership_facts,
-    report_progress: report_progress,
-  )
-  for lowered in own lowered_parts {
-    mut mir_table.insert_body_part(lowered.definition, own lowered.part)
-  }
-  report_progress(workspace.Progress.StageEnded)
-  let evaluation_dependencies, evaluation_diagnostics = evaluation_pass.evaluate_and_check_patterns(
-    core_definitions, mut mir_table, unchecked_ids, mut evaluations, mut failed, report_progress,
-  )
-  mut reported.append(own evaluation_diagnostics)
-  (own failed, own reported, own evaluation_dependencies)
-}
-
 public fn lower_and_check(
   core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
   proves: Bool,
-  run: Option[RunTarget],
+  run: Option[entries.Entries],
   store: mut database.Store,
   session: workspace.DatabaseSession,
   report_progress: (fn(workspace.Progress) uses generic Granted),
-) -> Result[Lowered, kv.Error]
+) -> Result[Analyzed, kv.Error]
   uses Panic, RunForever, generic Granted
 {
   var optional = if proves { list_prover_roots() } else { [] }
-  if run is Some(target) {
-    mut optional.append(program_roots.list_standard_definitions(target.includes_tests))
-  }
+  if run is Some(started) { mut optional.append(program_roots.list_standard_definitions(started)) }
   var roots = mut store.declared_ids(optional)?
-  if run is Some(target) { mut roots.append_items(target.entries) }
+  if run is Some(started) { mut roots.append(started.list_definitions()) }
   let work = mut store.pending_analysis(session.active_package_ids, session.checked_package_ids, roots)?
   var unchecked = own work.checked
   if !work.external.is_empty() {
@@ -374,15 +374,10 @@ public fn lower_and_check(
     mut unchecked.append(own external)
   }
   let unchecked_ids = own unchecked
-  var mir_table = mir.MirTable.default()
-  var ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts] = Map.with_capacity(unchecked_ids.length())
-
   if unchecked_ids.is_empty() {
-    report_progress(workspace.Progress.Step(activity: "building MIR", completed: 0, total: 0, stored: None))
-    report_progress(workspace.Progress.StageEnded)
     report_progress(workspace.Progress.Step(activity: "checking ownership", completed: 0, total: 0, stored: None))
     report_progress(workspace.Progress.StageEnded)
-    return Ok(Lowered(own mir_table, own ownership_facts, status: Ok(Unit), evaluations: Evaluations.empty()))
+    return Ok(Analyzed(status: Ok(Unit), evaluations: Evaluations.empty()))
   }
 
   let analysis_roots = mut store.declared_ids(list_analysis_roots())?
@@ -394,19 +389,22 @@ public fn lower_and_check(
   if instantiation_pass.check_instantiation_cycles(
     mut store, core_definitions, mut file_table, unchecked_ids, report_progress,
   )? is Some(diagnostics) {
-    return Ok(Lowered(own mir_table, own ownership_facts, status: Err(own diagnostics), evaluations: Evaluations.empty()))
+    return Ok(Analyzed(status: Err(own diagnostics), evaluations: Evaluations.empty()))
   }
 
   var evaluations = Evaluations.empty()
   mut evaluations.load_constants(mut store, core_definitions, Set.from_elements(copy unchecked_ids))?
-  let failed, reported, evaluation_dependencies = analyze(
-    core_definitions, unchecked_ids, mut mir_table, mut ownership_facts, mut evaluations, report_progress,
+  var (ownership_facts, failed, reported) = own ownership_pass.check_bodies(core_definitions, unchecked_ids, report_progress)
+  report_progress(workspace.Progress.StageEnded)
+  let evaluation_dependencies, evaluation_findings = evaluation_pass.evaluate_and_check_patterns(
+    core_definitions, unchecked_ids, mut evaluations, mut failed, report_progress,
   )
+  mut reported.append(own evaluation_findings)
   mir_database.persist_analysis(
     mut store,
     core_definitions,
     definition_ids: unchecked_ids,
-    ownership_facts: ownership_facts,
+    own ownership_facts,
     failed: failed,
     evaluation_dependencies: evaluation_dependencies,
     evaluations: evaluations.encode_by_owner(unchecked_ids),
@@ -417,18 +415,7 @@ public fn lower_and_check(
   } else {
     Err(reported.map(fn(item) { workspace.render_report(file_table, item.definition, item.description, item.pass) }))
   }
-  Ok(Lowered(own mir_table, own ownership_facts, own status, own evaluations))
-}
-
-fn instantiate(
-  core_definitions: core.Program, code: mir.Code, instance: specialization.Instance,
-) -> Option[mir.ExpandedBody]
-  uses Panic, RunForever
-{
-  let is_normalized = !instance.arguments.is_empty() || !code.mentions_plain_view
-  if is_normalized && !instance.has_concrete_arguments() { return None }
-  let graph, dependencies = builder.instantiate(core_definitions, instance)
-  Some(mir.ExpandedBody(own graph, own dependencies))
+  Ok(Analyzed(own status, own evaluations))
 }
 
 public fn expand_instance(
@@ -439,91 +426,10 @@ public fn expand_instance(
   uses Panic, RunForever
 {
   if mir_table.instances.contains(instance) { return }
-  let Some(code) = mir_table.find_code(instance.definition) else { return }
-  if instantiate(core_definitions, code, instance) is Some(expanded) {
+  if mir_table.find_code(instance.definition) is None { return }
+  if instance.has_concrete_arguments() && builder.instantiate(core_definitions, instance) is Some(expanded) {
     mut mir_table.instances.insert(copy instance, own expanded)
   }
-}
-
-type ReachedCode(
-  instance: specialization.Instance,
-  expanded: Option[mir.ExpandedBody],
-  references: Set[specialization.Instance],
-)
-
-fn expand_reached(
-  core_definitions: core.Program, mir_table: mir.MirTable, instance: own specialization.Instance,
-) -> ReachedCode
-  uses Panic, RunForever
-{
-  var references: Set[specialization.Instance] = []
-  let Some(code) = mir_table.find_code(instance.definition) else {
-    return ReachedCode(own instance, expanded: None, own references)
-  }
-  let expanded = instantiate(core_definitions, code, instance)
-  let listed = match expanded {
-    Some(body) => callee.list_body_references(core_definitions, instance.arguments, body.graph)
-    None => match code.graph {
-      Some(graph) => callee.list_body_references(core_definitions, instance.arguments, graph)
-      None => []
-    }
-  }
-  for reference in listed { mut references.insert(specialization.canonicalize(core_definitions, reference)) }
-  ReachedCode(own instance, own expanded, own references)
-}
-
-fn lower_reached_bodies(
-  core_definitions: core.Program,
-  mir_table: mut mir.MirTable,
-  instances: List[specialization.Instance],
-  worker_count: UInt64,
-)
-  uses Panic, RunForever, Tasks
-{
-  var missing = instances.filter_map(fn(instance) {
-    if mir_table.find_body_part(instance.definition) is None { Some(instance.definition) } else { None }
-  })
-  mut missing.sort_unique()
-  let lowered = schedule.run_each(own missing, worker_count, weigh: fn(_) { 1 }, work: fn(id) {
-    let definition = core_definitions.find(id).expect("missing Core definition for MIR lowering")
-    (id, builder.lower_definition(core_definitions, definition))
-  })
-  for (id, part) in own lowered { mut mir_table.insert_body_part(id, own part) }
-}
-
-fn reach_code(
-  definitions: core.Program,
-  mir_table: mut mir.MirTable,
-  requests: List[specialization.Instance],
-  seen: mut Set[specialization.Instance],
-  known: Set[specialization.Instance],
-  worker_count: UInt64,
-) -> List[identity.DefinitionId]
-  uses Panic, RunForever, Tasks
-{
-  var reached: List[identity.DefinitionId] = []
-  var frontier = requests.map(fn(request) { specialization.canonicalize(definitions, request) })
-  while !frontier.is_empty() {
-    var instances: List[specialization.Instance] = []
-    for instance in own frontier {
-      if mut seen.insert_new(copy instance) {
-        mut reached.push(instance.definition)
-        if !(instance.definition is Constant(_)) { mut instances.push(own instance) }
-      }
-    }
-    lower_reached_bodies(definitions, mut mir_table, instances, worker_count)
-    let expansions = schedule.run_each(own instances, worker_count, weigh: fn(_) { 1 }, work: fn(instance) {
-      expand_reached(definitions, mir_table, own instance)
-    })
-    frontier = []
-    for code in own expansions {
-      let (instance, expanded, references) = own code
-      if own expanded is Some(body) { mut mir_table.instances.insert(own instance, own body) }
-      for reference in own references { if !known.contains(reference) { mut frontier.push(own reference) } }
-    }
-  }
-  mut reached.sort_unique()
-  own reached
 }
 
 internal fn expand_evaluated(
@@ -534,6 +440,7 @@ internal fn expand_evaluated(
 )
   uses Panic, RunForever
 {
+  let implementations = callee.ImplementationMethods.index(definitions)
   var frontier = copy seeds
   while !frontier.is_empty() {
     var instances: List[specialization.Instance] = []
@@ -548,14 +455,12 @@ internal fn expand_evaluated(
       if mir_table.find_code(instance.definition) is Some((reflects: true, ..)) {
         expand_instance(definitions, mut mir_table, instance)
       }
-      mut frontier.append(callee.list_evaluated_references(definitions, mir_table, instance))
+      mut frontier.append(callee.list_evaluated_references(definitions, implementations, mir_table, instance))
     }
   }
 }
 
-public type Lowered(
-  mir_table: mir.MirTable,
-  ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts],
+public type Analyzed(
   status: Result[Unit, List[workspace.Reported]],
   evaluations: Evaluations,
 )
@@ -576,7 +481,7 @@ internal fn proof_obligations(
 
 internal fn evaluate_proofs(
   core_definitions: core.Program,
-  mir_table: mut mir.MirTable,
+  mir_table: own mir.MirTable,
   ownership_facts: own Map[identity.DefinitionId, mir.OwnershipFacts],
   checked_evaluations: mut Evaluations,
   closure: own prover.Closure,
@@ -584,8 +489,9 @@ internal fn evaluate_proofs(
 ) -> ProofClosure
   uses Panic, RunForever
 {
+  var bodies = own mir_table
   let _ = evaluation_pass.evaluate_batch(
-    core_definitions, mut mir_table, evaluations, mut checked_evaluations, report_progress: fn(_) {},
+    core_definitions, mut bodies, evaluations, mut checked_evaluations, report_progress: fn(_) {},
   )
   var runs: Map[prover.Evaluation, prover.EvaluationRun] = Map.with_capacity(evaluations.length())
   for evaluation in evaluations {
@@ -595,6 +501,7 @@ internal fn evaluate_proofs(
   }
   ProofClosure(
     own closure,
+    mir_table: own bodies,
     own ownership_facts,
     own evaluations,
     own runs,
@@ -604,18 +511,13 @@ internal fn evaluate_proofs(
 fn prepare_proofs(
   core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
-  mir_table: mut mir.MirTable,
-  ownership_facts: own Map[identity.DefinitionId, mir.OwnershipFacts],
   checked_evaluations: mut Evaluations,
   store: mut database.Store,
-  session: workspace.DatabaseSession,
   root_ids: List[identity.DefinitionId],
   report_progress: (fn(workspace.Progress) uses generic Granted),
 ) -> Result[ProofClosure, kv.Error]
   uses Panic, RunForever, generic Granted
 {
-  var working_ownership_facts = own ownership_facts
-
   report_progress(workspace.Progress.Activity(text: "loading proof dependencies"))
   let standard = mut store.declared_ids(list_prover_roots())?
   var seeds = copy root_ids
@@ -626,8 +528,9 @@ fn prepare_proofs(
     .map_error(fn(id) { database.corrupt("Missing proof input ${id.stable_key().to_string()}") })?
   let targets = closure.proof_targets(root_ids)
   report_progress(workspace.Progress.Activity(text: "preparing proof bodies"))
+  var mir_table = mir.MirTable.default()
   lower_bodies(targets, core_definitions, mut mir_table)
-  load_ownership_facts(mut store, targets, mut working_ownership_facts)?
+  let ownership_facts = load_ownership_facts(mut store, targets)?
   report_progress(workspace.Progress.Activity(text: "loading proof sources"))
   workspace.load_diagnostic_sources(mut store, mut file_table, core_definitions, closure.nodes())?
   report_progress(workspace.Progress.Activity(text: "preparing proof evaluations"))
@@ -636,7 +539,7 @@ fn prepare_proofs(
   })
   mut checked_evaluations.load(mut store, owners)?
   Ok(evaluate_proofs(
-    core_definitions, mut mir_table, own working_ownership_facts, mut checked_evaluations, own closure, own evaluations,
+    core_definitions, own mir_table, own ownership_facts, mut checked_evaluations, own closure, own evaluations,
   ))
 }
 
@@ -647,8 +550,6 @@ public type ProofFailure =
 public fn prove(
   core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
-  mir_table: mut mir.MirTable,
-  ownership_facts: own Map[identity.DefinitionId, mir.OwnershipFacts],
   checked_evaluations: mut Evaluations,
   store: mut database.Store,
   session: workspace.DatabaseSession,
@@ -683,11 +584,8 @@ public fn prove(
   let proof_closure = match prepare_proofs(
     mut core_definitions,
     mut file_table,
-    mut mir_table,
-    own ownership_facts,
     mut checked_evaluations,
     mut store,
-    session,
     root_ids: unproved_ids,
     report_progress,
   ) {
@@ -696,7 +594,6 @@ public fn prove(
   }
   let analysis = prover_pass.prepare_prover(
     core_definitions,
-    mir_table,
     closure: proof_closure,
     definition_ids: unproved_ids,
     report_progress: report_progress,
@@ -720,30 +617,41 @@ public fn prove(
   Ok(Proved(status: own output.status, own proof_graph))
 }
 
-public fn load_ownership_facts(
-  store: mut database.Store,
-  definition_ids: List[identity.DefinitionId],
-  ownership_facts: mut Map[identity.DefinitionId, mir.OwnershipFacts],
-) -> Result[Unit, kv.Error]
-  uses Panic, RunForever
-{
-  let required = definition_ids.filter(fn(id) { !ownership_facts.contains(id) })
-  for record in mut store.list_ownership_facts(required)? {
-    let Ok(facts) = binary.decode[mir.OwnershipFacts](record.blob) else {
-      return Err(database.corrupt("Invalid stored ownership facts for ${record.definition_id.stable_key().to_string()}"))
-    }
-    mut ownership_facts.insert(record.definition_id, own facts)
+fn decode_facts(row: database.StageBlob) -> Result[(identity.DefinitionId, mir.OwnershipFacts), kv.Error] {
+  let Ok(facts) = binary.decode[mir.OwnershipFacts](row.blob) else {
+    return Err(database.corrupt("Invalid stored ownership facts for ${row.definition_id.stable_key().to_string()}"))
   }
+  Ok((row.definition_id, own facts))
+}
+
+fn require_facts(
+  definition_ids: List[identity.DefinitionId], facts: Map[identity.DefinitionId, mir.OwnershipFacts],
+) -> Result[Unit, kv.Error] {
   for definition_id in definition_ids {
-    if !ownership_facts.contains(definition_id) {
+    if !facts.contains(definition_id) {
       return Err(database.corrupt("Missing ownership facts for ${definition_id.stable_key().to_string()}"))
     }
   }
   Ok(Unit)
 }
 
+public fn load_ownership_facts(
+  store: mut database.Store, definition_ids: List[identity.DefinitionId],
+) -> Result[Map[identity.DefinitionId, mir.OwnershipFacts], kv.Error]
+  uses Panic, RunForever
+{
+  var ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts] = Map.with_capacity(definition_ids.length())
+  for row in mut store.list_ownership_facts(definition_ids)? {
+    let (definition, facts) = decode_facts(row)?
+    mut ownership_facts.insert(definition, own facts)
+  }
+  require_facts(definition_ids, ownership_facts)?
+  Ok(own ownership_facts)
+}
+
 public type ProofClosure(
   closure: prover.Closure,
+  mir_table: mir.MirTable,
   ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts],
   evaluations: List[prover.Evaluation],
   runs: Map[prover.Evaluation, prover.EvaluationRun],

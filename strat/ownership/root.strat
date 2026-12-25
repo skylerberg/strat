@@ -5,8 +5,12 @@ use diagnostics.front_diagnostics
 use diagnostics.type_display
 use mir.callee
 use mir.drops
+use mir.elaboration
+use mir.held_ranges
 use mir.mir
 use mir.moves
+use mir.signature as callable
+use mir.typing as typing_module
 use ownership_kernel.kernel
 use specialization
 use standard.collections
@@ -215,7 +219,6 @@ fn OwnershipResult.arguments(
 type Input(
   position: UInt64, origin: core.Origin, mode: language.Mode, type: view types.Type,
   access: kernel.Operation, carriers: List[types.Carrier], lends: types.Dependence,
-  borrows_as_view: Bool,
 )
   invariant !(access.action is InvokeMut) ==> lends is Independent
 
@@ -280,9 +283,6 @@ fn Sources.transfers(self, destination: List[types.Carrier]) -> List[kernel.Tran
     transfer_environment(mut transfers, operation, requested, kernel.Extent.Whole)
   }
   for input in self.arguments {
-    if input.borrows_as_view && type_properties.may_transfer(destination, types.Carrier.Reference) {
-      mut transfers.push(kernel.Transfer.Borrow(address: copy input.access.address, relation: kernel.Relation.Shared))
-    }
     if input.carriers.any(fn(source) { type_properties.may_transfer(destination, source) }) {
       input.lend(mut transfers, requested, kernel.Extent.Whole)
       mut transfers.push(input.contents(input.access.address))
@@ -343,13 +343,13 @@ fn Properties.result_transfers(
   }
 }
 
-fn invocations(properties: Properties, body: mir.GraphBody, analysis: moves.Analysis, kind: BodyKind) -> Map[(UInt64, UInt64), Invocation]
+fn invocations(properties: Properties, body: mir.Body[mir.Written], analysis: moves.Analysis, kind: BodyKind) -> Map[(UInt64, UInt64), Invocation]
   uses Panic, RunForever
 {
   var calls: Map[(UInt64, UInt64), Invocation] = [:]
   for block, basic in body.blocks.enumerate() {
     for step, statement in basic.statements.enumerate() {
-      if statement.kind is Basic(Call(call, destination)) {
+      if statement.kind is Run(Call(call, destination)) {
         let output: Option[UInt64] = match destination {
           None => None
           Some(target) => {
@@ -358,7 +358,7 @@ fn invocations(properties: Properties, body: mir.GraphBody, analysis: moves.Anal
           }
         }
         mut calls.insert((block, step), invocation(properties, body, call, output, analysis.effects_in(block).statement(step).operands, kind))
-      } else if statement.kind is ProvideStart(provided, loan, ..) {
+      } else if statement.kind is Run(ProvideStart(provided, loan, ..)) {
         mut calls.insert((block, step), acquisition(properties, body, provided, loan))
       }
     }
@@ -366,7 +366,7 @@ fn invocations(properties: Properties, body: mir.GraphBody, analysis: moves.Anal
   calls
 }
 
-fn acquisition(properties: Properties, body: mir.GraphBody, provided: List[mir.Provided], loan: UInt64) -> Invocation
+fn acquisition(properties: Properties, body: mir.Body[mir.Written], provided: List[mir.Provided], loan: UInt64) -> Invocation
   uses Panic
 {
   var arguments: List[Argument] = []
@@ -389,7 +389,7 @@ fn acquisition(properties: Properties, body: mir.GraphBody, provided: List[mir.P
 }
 
 fn invocation(
-  properties: Properties, body: mir.GraphBody, call: mir.Call, destination: Option[UInt64],
+  properties: Properties, body: mir.Body[mir.Written], call: mir.Call, destination: Option[UInt64],
   operands: List[moves.Use], kind: BodyKind,
 ) -> Invocation
   uses Panic, RunForever
@@ -400,24 +400,24 @@ fn invocation(
   for operand in operands {
     let Some(position) = operand.argument else { continue }
     let argument = call.arguments[position]
-    if argument.is_borrowed_capture { continue }
     let base = properties.address(body, operand.place)
-    let input = mir.extract_operand_type(argument.value)
+    let passed_place = mir.resolve_named_place(body.locals, operand.place)
+    let passed = mir.extract_operand_type(argument.value)
+    let input: view types.Type = if passed_place.whole_local() is Some(local) && body.locals[local].kind is Shallow(viewed)
+      && !properties.carries(passed) { viewed } else { passed }
     var carriers = properties.carriers(input)
-    var borrows_as_view = false
     if contract is Named(definition) {
       let _, formal = callee.parameter(definition, position)
       if !carriers.is_empty() && !type_properties.may_be_view(fn(id) { Some(properties.core_definitions.types.get(id)?.facts) }, type_properties.effective_bounds(properties.core_definitions, definition.id()), formal) {
         carriers = []
       }
-      borrows_as_view = argument.mode is Read && argument.value is Borrow(..) && !(input is View(_)) && types.strip_mut(formal) is View(_)
     }
     let (action, lends) = match type_properties.mutation(carriers) {
       Some(result) => (kernel.Action.InvokeMut, result)
       None => (operation(operand, kind), types.Dependence.Independent)
     }
     let access = kernel.Operation(action, address: own base)
-    mut inputs.push(Input(position, origin: operand.origin, mode: argument.mode, type: input, own access, own carriers, lends, borrows_as_view))
+    mut inputs.push(Input(position, origin: operand.origin, mode: argument.mode, type: input, own access, own carriers, lends))
   }
   let indirect = if contract is Indirect(signature, place) {
     let action = if signature.effects.modifies_captures { kernel.Action.InvokeMut } else { kernel.Action.Read }
@@ -433,15 +433,13 @@ fn invocation(
   let result = if destination is Some(local) {
     var components: List[Slot] = []
     let output = body.locals[local].local_type
-    let from_callback = inputs.any(fn(input) {
-      input.lends is Exclusive && call.result_sources.any(fn(source) { source.includes(input.position) })
+    let from_callback = call.arguments.any(fn(argument) {
+      type_properties.may_return_borrow(
+        fn(id) { Some(properties.core_definitions.types.get(id)?.facts) }, mir.extract_operand_type(argument.value),
+      )
     })
     if properties.contains_borrows(output) && contract is Named(definition) && !from_callback {
-      let result = match definition {
-        Function(result, ..) | Operation(result, ..) | ImplementationMethod(result, ..) | Helper(result, ..) => result
-        _ => Panic.crash("expected a callable definition")
-      }
-      properties.slots(Position.DeclaredResult, result, [], mut components)
+      properties.slots(Position.DeclaredResult, callee.result(definition), [], mut components)
     } else { properties.slots(Position.Supplied, output, [], mut components) }
     var slots: List[SlotTransfer] = []
     for slot in own components {
@@ -524,19 +522,17 @@ fn apply_invocation(
 
 fn execute(
   properties: Properties,
-  body: mir.GraphBody,
+  body: mir.Body[mir.Written],
   flow: mut kernel.Flow,
-  statement: mir.GraphStatement,
+  statement: mir.Statement[mir.Written],
   prepared: Option[view Invocation],
   observe: (fn(Observation) modifies captures uses generic Granted),
 )
-  uses Panic, generic Granted
+  uses Panic, RunForever, generic Granted
 {
   match statement.kind {
-    ProvideStart(..) => apply_invocation(mut flow, prepared, statement.origin, observe)
-    ProofWrite(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
-    Basic(instruction) => match instruction {
-      Assert(..) | Echo(_) => {}
+    Added(added) => match added {
+      ProofWrite(..) => {}
       Live(local) => mut flow.end(kernel.Holder.Binding(local))
       Dead(locals) => for local in locals {
         mut flow.end(kernel.Holder.Binding(local))
@@ -554,16 +550,24 @@ fn execute(
         }
         mut flow.bind(kernel.Holder.Scope(id: loan), own value)
       }
-      Bind(local, source, mode, operand_type, ..) => {
-        let value = if mode is Read && !(operand_type is View(_)) {
+    }
+    Run(instruction) => match instruction {
+      Assert(..) | Echo(_) | ProvideEnd => {}
+      ProvideStart(..) => apply_invocation(mut flow, prepared, statement.origin, observe)
+      Bind(local, source, mode, ..) => {
+        let local_type = body.locals[local].local_type
+        let value = if mode is Read && !(local_type is View(_)) {
           properties.address(body, source).borrowed(flow, kernel.Relation.Shared)
-        } else { read_value(properties, body, flow, source, mode, operand_type) }
+        } else { read_value(properties, body, flow, source, mode, local_type) }
         mut flow.bind(kernel.Holder.Binding(local), own value)
       }
       Assign(target, value, is_initialization) => {
         let contents = if target.root is Local(local) && target.projections.is_empty()
-          && !properties.carries(body.locals[local].local_type) {
+          && !properties.holds_views(body.locals[local]) {
           kernel.Value.empty()
+        } else if value is ToView(Borrow(place, operand_type: held, ..)) | ReadView(Borrow(place, operand_type: held, ..))
+          && target.whole_local() is Some(local) {
+          view_value(properties, body, flow, place, held, body.locals[local].local_type)
         } else { aggregate(properties, body, flow, value) }
         let address = properties.address(body, target)
         let targets = if is_initialization { [own address.place] } else { address.destinations(flow) }
@@ -574,9 +578,9 @@ fn execute(
   }
 }
 
-fn projection_depth(body: mir.GraphBody) -> UInt64 uses Panic {
+fn projection_depth(body: mir.Body[mir.Written]) -> UInt64 uses Panic {
   var depth: UInt64 = 0
-  mir.visit_accessed_places(body, fn(place) modifies depth {
+  mir.visit_written_places(body, fn(place) modifies depth {
     depth += place.projections.length()
   })
   depth
@@ -584,7 +588,7 @@ fn projection_depth(body: mir.GraphBody) -> UInt64 uses Panic {
 
 fn entries(
   properties: Properties,
-  body: mir.GraphBody,
+  body: mir.Body[mir.Written],
   entry: own kernel.Flow,
   calls: Map[(UInt64, UInt64), Invocation],
   edges: mir.BlockSuccessors,
@@ -594,7 +598,7 @@ fn entries(
   ensures result.length() == body.blocks.length()
   ensures result[mir.entry_block] is Some(_)
   ensures forall flow: kernel.Flow in result => flow.bounded(depth)
-  uses Panic
+  uses Panic, RunForever
 {
   solve(edges, depth, own entry, fn(block, outgoing: mut kernel.Flow) {
     let basic = body.blocks[block]
@@ -667,7 +671,7 @@ fn solve(
   incoming_states
 }
 
-fn finish_block(properties: Properties, body: mir.GraphBody, terminator: mir.Terminator, outgoing: mut kernel.Flow) uses Panic {
+fn finish_block(properties: Properties, body: mir.Body[mir.Written], terminator: mir.Terminator, outgoing: mut kernel.Flow) uses Panic {
   if terminator is Cancel(returned: Some(exit), ..) {
     let value = operand_value(properties, body, outgoing, exit.value)
     mut outgoing.bind(kernel.Holder.Binding(exit.local), own value)
@@ -729,17 +733,17 @@ fn propagate(
   }
 }
 
-fn source_path(path: List[kernel.Part]) -> List[mir.PlacePart] {
-  var parts: List[mir.PlacePart] = []
+fn source_path(path: List[kernel.Part]) -> List[mir.PathPart] {
+  var parts: List[mir.PathPart] = []
   var follows_slice = false
   for part in path {
     match part {
-      Field(index) => mut parts.push(mir.PlacePart.Field(types.FieldIndex(index)))
-      Tuple(index) => mut parts.push(mir.PlacePart.TupleElement(index))
+      Field(index) => mut parts.push(mir.PathPart.Field(types.FieldIndex(index)))
+      Tuple(index) => mut parts.push(mir.PathPart.TupleElement(index))
       Payload(variant, index) =>
-        mut parts.push(mir.PlacePart.VariantField(variant: types.VariantIndex(variant), field: types.FieldIndex(index)))
-      Element(_) | Iteration(_) | AnyElement => if !follows_slice { mut parts.push(mir.PlacePart.Elements) }
-      Slice(_) | WholeSlice => if !follows_slice { mut parts.push(mir.PlacePart.Elements) }
+        mut parts.push(mir.PathPart.VariantField(variant: types.VariantIndex(variant), field: types.FieldIndex(index)))
+      Element(_) | Iteration(_) | AnyElement => if !follows_slice { mut parts.push(mir.PathPart.Elements) }
+      Slice(_) | WholeSlice => if !follows_slice { mut parts.push(mir.PathPart.Elements) }
       Summary(_) => break
     }
     follows_slice = part is Slice(_) | WholeSlice
@@ -747,7 +751,7 @@ fn source_path(path: List[kernel.Part]) -> List[mir.PlacePart] {
   parts
 }
 
-fn held_path(path: List[kernel.Part]) -> List[mir.PlacePart] {
+fn held_path(path: List[kernel.Part]) -> List[mir.PathPart] {
   let parts = source_path(path)
   match parts.find_index(fn(part) { part is Elements }) {
     Some(first) => copy parts[..first]
@@ -757,8 +761,8 @@ fn held_path(path: List[kernel.Part]) -> List[mir.PlacePart] {
 
 fn dependency_of(edge: kernel.Dependency) -> Option[mir.Dependency] {
   let access = match edge.relation {
-    Shared | Capture | Lifetime | Inherited => mir.SourceAccess.Read
-    Exclusive | MutCapture | Forward => mir.SourceAccess.Mut
+    Shared | Capture | Lifetime | Inherited => mir.Access.Shared
+    Exclusive | MutCapture | Forward => mir.Access.Exclusive
     Frozen | Suspended => return None
   }
   let root = match edge.source.root {
@@ -795,14 +799,13 @@ fn Holders.collect(mut self, flow: kernel.Flow, holder: kernel.Root) {
   }
 }
 
-fn Properties.needs_drop(self, value: types.Type) -> Bool
-  uses Panic
+fn Properties.typing(self) -> typing_module.Typing
+  views in self
 {
-  !(value is Mut(_)) && !value.contains_proof_type()
-    && !type_properties.is_plain(fn(id) { Some(self.core_definitions.types.get(id)?.facts) }, self.bounds, value)
+  typing_module.Typing(definitions: self.core_definitions, bounds: self.bounds, reflects: false, hides_views: false)
 }
 
-fn Properties.find_part_type(self, whole: types.Type, step: moves.PlaceProjection) -> Option[types.Type]
+fn Properties.find_part_type(self, whole: types.Type, step: mir.PathPart) -> Option[types.Type]
   uses Panic, RunForever
 {
   if step is DerefMut {
@@ -815,7 +818,7 @@ fn Properties.find_part_type(self, whole: types.Type, step: moves.PlaceProjectio
     TupleElement(index), Tuple(elements) => copy elements.get(index)
     Field(field) | VariantField(field, ..), Named(applied) | Variants(applied, ..) => {
       let variant = if step is VariantField(variant, ..) { Some(variant) } else { None }
-      Some(copy type_properties.find_fields(self.find_type, applied, variant)?.get(field.index)?.type)
+      type_properties.find_field_type(self.find_type, applied, variant, field.index)
     }
     _, _ => None
   }
@@ -860,7 +863,7 @@ fn Properties.list_parts(self, value: types.Type) -> drops.Parts
   }
 }
 
-fn Properties.find_dropped_type(self, body: mir.GraphBody, path: moves.PlacePath) -> Option[types.Type]
+fn Properties.find_dropped_type(self, body: mir.Body[mir.Written], path: moves.PlacePath) -> Option[types.Type]
   uses Panic, RunForever
 {
   var part_type = copy body.locals[path.local].local_type
@@ -873,26 +876,42 @@ fn Properties.find_dropped_type(self, body: mir.GraphBody, path: moves.PlacePath
       None => Panic.crash("compiler bug in ownership: a path of local ${path.local} projects a value without that part")
     }
   }
-  if self.needs_drop(part_type) { Some(own part_type) } else { None }
+  if self.typing().needs_drop(part_type) { Some(own part_type) } else { None }
 }
 
-fn Properties.plan_drops(self, analysis: moves.Analysis, body: mir.GraphBody, live: moves.Liveness) -> mir.BodyDrops
+fn Properties.plan_drops(
+  self,
+  analysis: moves.Analysis,
+  body: mir.Body[mir.Written],
+  live: moves.Liveness,
+  borrowed_after: Map[moves.ProgramStep, Set[moves.PlacePath]],
+) -> mir.BodyDrops
   requires analysis.block_count() == body.blocks.length()
   uses Panic, RunForever
 {
+  let typing = self.typing()
   drops.plan(
     analysis,
     body,
     live,
+    borrowed_after,
     find_dropped_type: fn(path) { self.find_dropped_type(body, path) },
     list_parts: fn(value) { self.list_parts(value) },
-    needs_drop: fn(value) { self.needs_drop(value) },
+    drops_place: fn(place) {
+      let type = typing.find_place_type(body.locals, place).expect("an assignment replaces a part that its value does not have")
+      typing.needs_drop(type)
+    },
   )
 }
 
 type BodyKind = Runtime | Initializer | Method | Capability
 
-type Contract(modifies: view List[types.Modified], views: view Option[List[types.Viewed]], kind: BodyKind)
+type Contract(
+  modifies: view List[types.Modified],
+  views: view Option[List[types.Viewed]],
+  kind: BodyKind,
+  lent: List[callable.ReturnedRange],
+)
 
 fn Contract.input(self, position: UInt64) -> types.Input
   cost allocations == 0
@@ -907,12 +926,13 @@ fn Contract.input(self, position: UInt64) -> types.Input
 let no_modifications: List[types.Modified] = []
 let unrestricted_views: Option[List[types.Viewed]] = None
 
-fn body_contract(definition: view core.Definition) -> Contract
-  uses Panic
+fn body_contract(definitions: core.Program, definition: view core.Definition) -> Contract
+  views definition
+  uses Panic, RunForever
 {
   if !(definition is Function(..) | ImplementationMethod(..) | Helper(..)) {
     let kind = if definition is Constant(..) { BodyKind.Initializer } else { BodyKind.Runtime }
-    return Contract(modifies: no_modifications, views: unrestricted_views, kind)
+    return Contract(modifies: no_modifications, views: unrestricted_views, kind, lent: [])
   }
   let effects = callee.effects(definition)
   let kind = match definition {
@@ -920,10 +940,18 @@ fn body_contract(definition: view core.Definition) -> Contract
     _ if callee.receiver(definition) is Some(_) => BodyKind.Method
     _ => BodyKind.Runtime
   }
-  Contract(modifies: effects.modifies, views: effects.views, kind)
+  Contract(modifies: effects.modifies, views: effects.views, kind, lent: callable.signature(definitions, definition.id()).ranges)
 }
 
-fn OwnershipResult.changes(mut self, properties: Properties, body: mir.GraphBody, contract: Contract)
+fn OwnershipResult.promised_sequences(mut self, properties: Properties, body: mir.Body[mir.Written], contract: Contract)
+  uses Panic, RunForever
+{
+  for origin, sequence in held_ranges.list_returned_ranges(properties.core_definitions, body) {
+    if !contract.lent.any(fn(range) { range.sequence == sequence }) { mut self.reject(diagnostic.OwnershipCode.ResizedRange, origin) }
+  }
+}
+
+fn OwnershipResult.changes(mut self, properties: Properties, body: mir.Body[mir.Written], contract: Contract)
   uses Panic, RunForever
 {
   if contract.modifies.is_empty() { return }
@@ -954,7 +982,7 @@ fn Properties.permits(self, input: types.Type, part: types.Viewed, source: types
 }
 
 fn OwnershipResult.escape(
-  mut self, body: mir.GraphBody, edge: kernel.Dependency, origin: core.Origin,
+  mut self, body: mir.Body[mir.Written], edge: kernel.Dependency, origin: core.Origin,
 ) uses Panic {
   let code = if edge.relation is Exclusive { diagnostic.OwnershipCode.BorrowEscapes }
     else if edge.source.root is Local(index) && body.locals[index].kind is Temporary {
@@ -964,7 +992,7 @@ fn OwnershipResult.escape(
 }
 
 fn OwnershipResult.returned(
-  mut self, properties: Properties, body: mir.GraphBody, captures: List[UInt64], contract: Contract, value: kernel.Value, origin: core.Origin,
+  mut self, properties: Properties, body: mir.Body[mir.Written], captures: List[UInt64], contract: Contract, value: kernel.Value, origin: core.Origin,
 ) uses Panic {
   for index in 0..value.count() {
     let edge = value.at(index)
@@ -973,7 +1001,7 @@ fn OwnershipResult.returned(
     if edge.source.root is Local(local) | Carried(local) | Environment(local) && captures.contains(local) {
       if contract.views is Some(_) {
         mut self.reject(diagnostic.OwnershipCode.UndeclaredView, origin)
-      } else if edge.relation is Exclusive && !(body.locals[local].kind is Source(mode: Mut, ..)) {
+      } else if edge.relation is Exclusive && !(body.locals[local].kind is Captured(access: Exclusive, ..)) {
         mut self.escape(body, edge, origin)
       }
       continue
@@ -983,8 +1011,8 @@ fn OwnershipResult.returned(
       continue
     }
     let info = body.locals[body.parameters[position]]
-    if !edge.carried() && (info.kind is Source(mode: Own, ..)
-      || (edge.relation is Exclusive && !(info.kind is Source(mode: Mut, ..)))) {
+    if !edge.carried() && (info.kind is Variable(_)
+      || (edge.relation is Exclusive && !(info.kind is Parameter(Exclusive)))) {
       mut self.escape(body, edge, origin)
     } else if contract.kind is Capability && position == 0 {
       mut self.reject(diagnostic.OwnershipCode.ViewCrossesCapability, origin)
@@ -995,12 +1023,12 @@ fn OwnershipResult.returned(
 }
 
 fn OwnershipResult.stored(
-  mut self, body: mir.GraphBody, captures: List[UInt64], capability: Bool, destination: kernel.Place, value: kernel.Value, origin: core.Origin,
+  mut self, body: mir.Body[mir.Written], captures: List[UInt64], capability: Bool, destination: kernel.Place, value: kernel.Value, origin: core.Origin,
 ) uses Panic {
   let Local(local) | Carried(local) | Environment(local) = destination.root else { return }
   let info = body.locals[local]
-  let external = captures.contains(local) || destination.root is Carried(_) | Environment(_) || (body.parameters.contains(local) && info.kind is Source(mode: Mut, ..))
-  if value.has_exclusive() && (external || info.kind is Source(is_var: true, ..)
+  let external = captures.contains(local) || destination.root is Carried(_) | Environment(_) || info.kind is Parameter(Exclusive)
+  if value.has_exclusive() && (external || info.kind is Variable(is_assignable: true)
     || destination.path.any(fn(part) { part is Element(_) | Iteration(_) | AnyElement | Slice(_) | WholeSlice })) {
     mut self.reject(diagnostic.OwnershipCode.BorrowEscapes, origin)
   }
@@ -1023,7 +1051,7 @@ fn OwnershipResult.stored(
 }
 
 fn OwnershipResult.end_local(
-  mut self, body: mir.GraphBody, flow: kernel.Flow, loans: kernel.Active, local: UInt64,
+  mut self, body: mir.Body[mir.Written], flow: kernel.Flow, loans: kernel.Active, local: UInt64,
 ) uses Panic {
   for index in 0..flow.count() {
     let holder = flow.holder(index)
@@ -1047,31 +1075,57 @@ fn OwnershipResult.restore(
   }
 }
 
+fn find_fixed_path(place: kernel.Place) -> Option[moves.PlacePath] {
+  let Local(local) = place.root else { return None }
+  var projections: List[mir.PathPart] = []
+  for part in place.path {
+    match part {
+      Field(index) => mut projections.push(mir.PathPart.Field(types.FieldIndex(index)))
+      Tuple(index) => mut projections.push(mir.PathPart.TupleElement(index))
+      Payload(variant, index) =>
+        mut projections.push(mir.PathPart.VariantField(variant: types.VariantIndex(variant), field: types.FieldIndex(index)))
+      Element(_) | Iteration(_) | AnyElement | Slice(_) | WholeSlice | Summary(_) => break
+    }
+  }
+  Some(moves.PlacePath(local, own projections))
+}
+
+fn list_borrowed_locals(flow: kernel.Flow, holders: kernel.Active) -> Set[UInt64] {
+  Set.from_elements(list_borrowed_paths(flow, holders).map(fn(path) { path.local }))
+}
+
+fn list_borrowed_paths(flow: kernel.Flow, holders: kernel.Active) -> Set[moves.PlacePath] {
+  var borrowed: Set[moves.PlacePath] = []
+  for index in 0..flow.count() {
+    if !holders.contains(flow.holder(index)) { continue }
+    let value = flow.value(index)
+    for part in 0..value.count() {
+      let edge = value.at(part)
+      if !edge.carried() && find_fixed_path(edge.source) is Some(path) { mut borrowed.insert(own path) }
+    }
+  }
+  borrowed
+}
+
 fn OwnershipResult.resolve(
-  mut self, body: mir.GraphBody, flow: kernel.Flow, analysis: moves.Analysis, initialized: moves.State, live: moves.Liveness, boundary: Boundary, point: mut UInt64, resolved: mut Set[UInt64],
+  mut self, body: mir.Body[mir.Written], flow: kernel.Flow, analysis: moves.Analysis, initialized: moves.State, live: collections.BitSet, block: UInt64, step: UInt64, is_value_consumed: Bool, point: mut UInt64, resolved: mut Set[UInt64],
 ) uses Panic {
-  let points = body.blocks[boundary.block].points
-  while point < points.length() && points[point].step == boundary.step
+  let points = body.blocks[block].points
+  while point < points.length() && points[point].step == step
+    && (is_value_consumed || !(points[point].point is AfterValue(_)))
     decreases points.length() - point
   {
     let location = points[point]
     point += 1
-    let loans = flow.active(live.live_at(boundary.block, boundary.step), None, None)
-    var sources: Set[UInt64] = []
-    for index in 0..flow.count() {
-      if !loans.contains(flow.holder(index)) { continue }
-      let value = flow.value(index)
-      for part in 0..value.count() {
-        let edge = value.at(part)
-        if edge.source.root is Local(local) && !edge.carried() { mut sources.insert(local) }
-      }
-    }
+    let loans = flow.active(live, None, None)
+    let borrowed = list_borrowed_locals(flow, loans)
     for index in 0..flow.count() {
       let Binding(local) = flow.holder(index) else { continue }
       if resolved.contains(local) || !flow.value(index).has_exclusive() { continue }
-      let Source(local: Some(binding), ..) = body.locals[local].kind else { continue }
-      if loans.contains(kernel.Holder.Binding(local)) { continue }
-      if !sources.contains(local) {
+      let Some(binding) = body.locals[local].binding else { continue }
+      let is_dead_after_value = location.point is AfterValue(_) && !live[local]
+      if loans.contains(kernel.Holder.Binding(local)) && !is_dead_after_value { continue }
+      if is_dead_after_value || !borrowed.contains(local) {
         mut resolved.insert(local)
         mut self.facts.borrow_resolutions.push(mir.BorrowResolution(
           point: location.point, local: binding.id, transferred: analysis.transferred(initialized, local),
@@ -1110,7 +1164,7 @@ fn OwnershipResult.use_place(
 }
 
 fn OwnershipResult.operands(
-  mut self, properties: Properties, body: mir.GraphBody, analysis: moves.Analysis,
+  mut self, properties: Properties, body: mir.Body[mir.Written], analysis: moves.Analysis,
   initialized: mut moves.State, flow: kernel.Flow, loans: kernel.Active,
   operands: List[moves.Use], kind: BodyKind, accesses: mut Option[List[Access]],
 )
@@ -1132,7 +1186,7 @@ fn OwnershipResult.operands(
 
 type Partition(element: view mir.Place, loan: UInt64)
 
-fn partitions(body: mir.GraphBody) -> Map[UInt64, Partition] {
+fn partitions(body: mir.Body[mir.Written]) -> Map[UInt64, Partition] {
   var by_region: Map[UInt64, Partition] = [:]
   for block in body.blocks {
     let For(head) = block.terminator else { continue }
@@ -1140,7 +1194,7 @@ fn partitions(body: mir.GraphBody) -> Map[UInt64, Partition] {
     let SequenceElement(place, ..) = iteration.element else { continue }
     let Some(entry_block) = body.blocks.get(head.body.entry) else { continue }
     for statement in entry_block.statements {
-      if statement.kind is Basic(LoanStart(loan, duration: LoopBody, borrowed: Borrow(place: collection, ..), ..))
+      if statement.kind is Added(LoanStart(loan, duration: LoopBody, borrowed: Borrow(place: collection, ..), ..))
         && collection == iteration.collection {
         mut by_region.insert(head.body.entry, Partition(element: place, loan))
         break
@@ -1150,43 +1204,41 @@ fn partitions(body: mir.GraphBody) -> Map[UInt64, Partition] {
   own by_region
 }
 
-fn iteration_parent(partition: Option[view Partition], statement: mir.GraphStatement) -> Option[UInt64] {
-  if partition is Some(part) && statement.kind is Basic(Bind(source, ..))
+fn iteration_parent(partition: Option[view Partition], statement: mir.Statement[mir.Written]) -> Option[UInt64] {
+  if partition is Some(part) && statement.kind is Run(Bind(source, ..))
     && source.root == part.element.root && source.projections.starts_with(part.element.projections) {
     Some(part.loan)
   } else { None }
 }
 
 fn OwnershipResult.statement(
-  mut self, properties: Properties, body: mir.GraphBody,
+  mut self, properties: Properties, body: mir.Body[mir.Written],
   analysis: moves.Analysis, captures: List[UInt64], initialized: mut moves.State, flow: mut kernel.Flow,
-  boundary: Boundary, statement: mir.GraphStatement, prepared: Option[view Invocation], kind: BodyKind, element: Option[view Partition], accesses: mut Option[List[Access]], holders: mut Holders,
-) uses Panic {
+  boundary: Boundary, statement: mir.Statement[mir.Written], prepared: Option[view Invocation], kind: BodyKind, element: Option[view Partition], accesses: mut Option[List[Access]], holders: mut Holders,
+) uses Panic, RunForever {
   let effect = analysis.effects_in(boundary.block).statement(boundary.step)
   let destination = moves.destination(statement)
   let output = if destination is Some(place) && place.root is Local(local)
-    && place.projections.is_empty() && (statement.kind is Basic(Bind(..) | Call(..) | Assign(is_initialization: true, ..))
+    && place.projections.is_empty() && (statement.kind is Run(Bind(..) | Call(..) | Assign(is_initialization: true, ..))
       || properties.address(body, place).through is Direct) { Some(local) } else { None }
   let loans = flow.active(boundary.after, output, parent: iteration_parent(element, statement))
   mut self.operands(properties, body, analysis, mut initialized, flow, loans, effect.operands, kind, mut accesses)
   if analysis.assignment_conflict(initialized, effect) is Some(first_move) {
     mut self.unavailable(statement.origin, first_move)
   }
-  match statement.kind {
-    Basic(Dead(locals)) => for local in locals {
+  if statement.kind is Added(Dead(locals)) {
+    for local in locals {
       mut self.end_local(body, flow, loans, local)
       mut self.restore(analysis, initialized, local)
     }
-    Basic(Assign(..) | Bind(..) | Call(..) | Assert(..) | Echo(_) | Live(_) | LoanStart(..) | LoanEnd(_))
-    | ProvideStart(..) | ProofWrite(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
   }
   if destination is Some(target) {
-    let action = if statement.kind is Basic(Assign(is_initialization: true, ..) | Bind(..)) {
+    let action = if statement.kind is Run(Assign(is_initialization: true, ..) | Bind(..)) {
       kernel.Action.Initialize
     } else { kernel.Action.Write }
-    let address = if statement.kind is Basic(Bind(local, ..)) {
+    let address = if statement.kind is Run(Bind(local, ..)) {
       kernel.Address(place: kernel.Place.local(local), through: kernel.Route.Direct)
-    } else if action is Initialize || statement.kind is Basic(Call(..)) {
+    } else if action is Initialize || statement.kind is Run(Call(..)) {
       kernel.Address(place: resolve(body.locals, target).place, through: kernel.Route.Direct)
     } else { properties.address(body, target) }
     let request = kernel.Operation(action, own address)
@@ -1194,7 +1246,7 @@ fn OwnershipResult.statement(
     observe_access(mut accesses, flow, request, statement.origin)
   }
   mut initialized.apply_writes(effect)
-  var changed: List[kernel.Root] = if statement.kind is Basic(Bind(local, ..)) { [kernel.Root.Local(local)] } else { [] }
+  var changed: List[kernel.Root] = if statement.kind is Run(Bind(local, ..)) { [kernel.Root.Local(local)] } else { [] }
   execute(properties, body, mut flow, statement, prepared, fn(observation) modifies self, accesses, changed {
     match observation {
       Invoke(before, origin, invocation) => mut self.arguments(before, origin, invocation, loans, mut accesses)
@@ -1209,13 +1261,14 @@ fn OwnershipResult.statement(
 }
 
 fn OwnershipResult.body(
-  mut self, properties: Properties, body: mir.GraphBody,
+  mut self, properties: Properties, body: mir.Body[mir.Written],
   captures: List[UInt64], contract: Contract,
 ) -> mir.BodyOwnership
   requires forall i in 0..captures.length() => captures[i] < body.locals.length()
   uses Panic, RunForever
 {
   mut self.changes(properties, body, contract)
+  mut self.promised_sequences(properties, body, contract)
   let edges = body.dataflow_successors()
   let analysis = moves.analyse(body, captures, edges, properties.core_definitions, properties.bounds)
   let live = moves.compute_liveness(analysis, body, edges)
@@ -1231,26 +1284,42 @@ fn OwnershipResult.body(
   verify_edges(states, [mir.entry_block], initial)
   let elements = partitions(body)
   let parallel = has_tasks(body)
+  var borrowed_after: Map[moves.ProgramStep, Set[moves.PlacePath]] = [:]
   var events: List[Events] = if parallel { List.filled(Events(accesses: [], terminator: 0), body.blocks.length()) } else { [] }
-  for block in 0..body.blocks.length() {
+  let initializations = analysis.entry_states()
+  var initialized = initializations.create_state()
+  var cursor = live.start()
+  for block in 0..body.blocks.length()
+    invariant cursor.is_before(block, 0) || cursor.is_at(block, 0)
+  {
     let basic = body.blocks[block]
     let element = elements.get(basic.region.entry)
     let Some(entry) = states[block] else { continue }
     var accesses: Option[List[Access]] = if parallel { Some([]) } else { None }
     var flow = entry.duplicate()
-    var initialized = copy moves.entry_state(analysis, block)
+    mut initialized.enter(initializations, block)
     var resolved: Set[UInt64] = []
     var point: UInt64 = 0
-    for step, statement in basic.statements.enumerate() {
-      let boundary = Boundary(after: live.live_after(block, step), block, step)
-      mut self.resolve(body, flow, analysis, initialized, live, boundary, mut point, mut resolved)
+    for step, statement in basic.statements.enumerate()
+      invariant cursor.is_before(block, visited.length()) || cursor.is_at(block, visited.length())
+    {
+      mut self.resolve(body, flow, analysis, initialized, mut cursor.live_at(block, step), block, step, is_value_consumed: true, mut point, mut resolved)
+      let boundary = Boundary(after: mut cursor.live_at(block, step + 1), block, step)
       mut self.statement(properties, body, analysis, captures, mut initialized, mut flow, boundary, statement, calls.get((block, step)), contract.kind, element, mut accesses, mut holders)
+      if !drops.list_vacated_locals(analysis, analysis.effects_in(block).statement(step)).is_empty() {
+        let needed = live.include_reads_beside(boundary.after, block)
+        mut borrowed_after.insert(moves.ProgramStep(block, step), list_borrowed_paths(flow, flow.active(needed, output: None, parent: None)))
+      }
     }
-    let boundary = Boundary(after: live.live_after(block, basic.statements.length()), block, step: basic.statements.length())
-    mut self.resolve(body, flow, analysis, initialized, live, boundary, mut point, mut resolved)
+    let last_step = basic.statements.length()
+    mut self.resolve(body, flow, analysis, initialized, mut cursor.live_at(block, last_step), block, step: last_step, is_value_consumed: false, mut point, mut resolved)
     let start = if accesses is Some(records) { records.length() } else { 0 }
-    mut self.operands(properties, body, analysis, mut initialized, flow, flow.active(boundary.after, output: None, parent: None),
+    mut self.operands(properties, body, analysis, mut initialized, flow, flow.active(mut cursor.live_at(block, last_step + 1), output: None, parent: None),
       analysis.effects_in(block).terminator, contract.kind, mut accesses)
+    mut self.resolve(
+      body, flow, analysis, initialized, mut cursor.live_at(block, last_step + 1), block, step: last_step, is_value_consumed: true, mut point,
+      mut resolved,
+    )
     match basic.terminator {
       Return(value) => {
         for local in body.parameters { mut self.restore(analysis, initialized, local) }
@@ -1259,7 +1328,7 @@ fn OwnershipResult.body(
           mut self.returned(properties, body, captures, contract, operand_value(properties, body, flow, operand), basic.terminator_origin)
         }
       }
-      Cancel(..) | For(_) | Fork(..) | Branch(..) | Switch(_) | SwitchInteger(_) | BranchEnd(_) | IterationEnd(_)
+      Cancel(..) | For(_) | Fork(..) | Branch(..) | Switch(_) | SwitchValue(_) | BranchEnd(_) | IterationEnd(_)
       | While(..) | Goto(_) | Unreachable | Todo(_) => {}
     }
     if own accesses is Some(records) {
@@ -1275,12 +1344,12 @@ fn OwnershipResult.body(
     verify_edges(states, edges.of(block), flow)
   }
   if parallel { mut self.tasks(properties, body, events) }
-  let drops = if self.failure is None { properties.plan_drops(analysis, body, live) } else { mir.BodyDrops.none() }
+  let drops = if self.failure is None { properties.plan_drops(analysis, body, live, borrowed_after) } else { mir.BodyDrops.none() }
   mir.BodyOwnership(dependencies: mir.BodyDependencies(locals: own holders.locals), own drops)
 }
 
 fn OwnershipResult.graph(
-  mut self, core_definitions: core.Program, bounds: type_properties.Bounds, graph: mir.Graph, contract: Contract,
+  mut self, core_definitions: core.Program, bounds: type_properties.Bounds, graph: mir.Graph[mir.Written], contract: Contract,
 ) -> mir.GraphOwnership uses Panic, RunForever {
   let properties = Properties(core_definitions, bounds, find_type: fn(id) { type_properties.program_type_shape(core_definitions, id) })
   let root = mut self.body(properties, graph.root, [], contract)
@@ -1288,7 +1357,8 @@ fn OwnershipResult.graph(
   for lambda in graph.lambdas {
     let kind = if contract.kind is Initializer { BodyKind.Initializer } else { BodyKind.Runtime }
     mut lambdas.push(mut self.body(properties, lambda.body, lambda.captures,
-      Contract(modifies: lambda.function_type.effects.modifies, views: lambda.function_type.effects.views, kind)))
+      Contract(modifies: lambda.function_type.effects.modifies, views: lambda.function_type.effects.views, kind,
+        lent: callable.of_function(core_definitions, lambda.function_type).ranges)))
   }
   mir.GraphOwnership(own root, own lambdas)
 }
@@ -1306,14 +1376,14 @@ public fn check(
   let bounds = type_properties.effective_bounds(core_definitions, definition_id)
   if code.graph is Some(graph) {
     let definition = core_definitions.find(definition_id).expect("missing ownership input")
-    let contract = body_contract(definition)
+    let contract = body_contract(core_definitions, definition)
     let ownership = mut checked.graph(core_definitions, bounds, graph, contract)
     if body_part is Body(_) {
       checked.facts.graph = Some(own ownership)
     }
   }
   for assertion in code.evaluated_asserts {
-    let _ = mut checked.graph(core_definitions, bounds, assertion.graph, Contract(modifies: no_modifications, views: unrestricted_views, kind: BodyKind.Runtime))
+    let _ = mut checked.graph(core_definitions, bounds, assertion.graph, Contract(modifies: no_modifications, views: unrestricted_views, kind: BodyKind.Runtime, lent: []))
   }
   mut checked.select_diagnostics()
   mut checked.facts.disjoint_pairs.sort_unique()
@@ -1329,9 +1399,9 @@ fn show_name(definitions: core.Program, item: type_display.Name) -> String {
 }
 
 public fn check_instance(
-  definitions: core.Program, instance: specialization.Instance, graph: own mir.Graph,
+  definitions: core.Program, instance: specialization.Instance, graph: own mir.Graph[mir.Written],
 ) -> mir.CheckedGraph uses Panic, RunForever {
-  let contract = body_contract(definitions.find(instance.definition).expect("missing specialized definition"))
+  let contract = body_contract(definitions, definitions.find(instance.definition).expect("missing specialized definition"))
   var checked = OwnershipResult(failure: None, facts: mir.OwnershipFacts.default())
   let ownership = mut checked.graph(definitions, type_properties.Bounds.none(), graph, contract)
   if checked.failure is Some(findings) {
@@ -1341,7 +1411,7 @@ public fn check_instance(
       Panic.crash("ownership rejected a specialized body of ${name} at node ${finding.site.number()}: ${message(finding.code)}")
     }
   }
-  own graph.with_ownership(own ownership).expect("the ownership checker visits every local of an instance")
+  elaboration.elaborate(definitions, own graph, own ownership, callable.of_instance(definitions, instance).ranges)
 }
 
 public type OwnershipResult(failure: Option[Set[Finding]], facts: mir.OwnershipFacts)
@@ -1353,7 +1423,9 @@ public type Finding(code: diagnostic.OwnershipCode, site: source.NodeId, witness
 fn OwnershipResult.select_diagnostics(mut self) {
   let Some(findings) = mut self.failure else { return }
   var denied: Set[source.NodeId] = []
+  var undeclared: Set[source.NodeId] = []
   for finding in findings {
+    if finding.code is UndeclaredView { mut undeclared.insert(finding.site) }
     if finding.witness is None && finding.code is ConflictingLoan | MutatedWhileViewed {
       mut denied.insert(finding.site)
     }
@@ -1362,6 +1434,7 @@ fn OwnershipResult.select_diagnostics(mut self) {
     if finding.code is ConflictingLoan | MutatedWhileViewed && finding.witness is Some(Access(origin)) {
       return !denied.contains(finding.site) && !denied.contains(origin.node())
     }
+    if finding.code is ResizedRange { return !undeclared.contains(finding.site) }
     true
   })
 }
@@ -1410,12 +1483,12 @@ fn OwnershipResult.denied(
 }
 
 fn OwnershipResult.missing_own(
-  mut self, properties: Properties, body: mir.GraphBody, analysis: moves.Analysis, operand: moves.Use,
+  mut self, properties: Properties, body: mir.Body[mir.Written], analysis: moves.Analysis, operand: moves.Use,
 )
   ensures self.failure is Some(_)
   uses Panic
 {
-  let movable = operand.place.root is Local(local) && !(analysis.ownership_of(local) is Untracked)
+  let movable = operand.place.root is Local(local) && !(analysis.claim_of(local) is Untracked)
     && !mir.is_in_sequence(operand.place)
     && !(properties.address(body, operand.place).through is View(_))
   mut self.reject(if movable { diagnostic.OwnershipCode.NeedsOwned } else { diagnostic.OwnershipCode.NotOwned }, operand.origin)
@@ -1495,7 +1568,7 @@ public fn Finding.describe(self) -> diagnostic.Description[front_diagnostics.Nod
 type Events(accesses: List[Access], terminator: UInt64)
   invariant terminator <= accesses.length()
 
-fn has_tasks(body: mir.GraphBody) -> Bool {
+fn has_tasks(body: mir.Body[mir.Written]) -> Bool {
   body.blocks.any(fn(block) { block.terminator is Fork(..)
     || (block.terminator is For(head) && head.loop.schedule is Concurrent(..)) })
 }
@@ -1517,7 +1590,7 @@ fn observe_access(events: mut Option[List[Access]], flow: kernel.Flow, operation
   if mut events is Some(records) { record_effects(mut records, flow, operation, origin) }
 }
 
-fn OwnershipResult.tasks(mut self, properties: Properties, body: mir.GraphBody, events: List[Events]) uses Panic {
+fn OwnershipResult.tasks(mut self, properties: Properties, body: mir.Body[mir.Written], events: List[Events]) uses Panic {
   let tree = body.region_tree()
   for index, basic in body.blocks.enumerate() {
     match basic.terminator {
@@ -1605,7 +1678,7 @@ fn Properties.carriers(self, value: types.Type) -> List[types.Carrier] uses Pani
   if self.contains_views(value) { type_properties.carriers(fn(id) { Some(self.core_definitions.types.get(id)?.facts) }, value) } else { [] }
 }
 
-fn Properties.address(self, body: mir.GraphBody, operand: mir.Place) -> kernel.Address uses Panic {
+fn Properties.address(self, body: mir.Body[mir.Written], operand: mir.Place) -> kernel.Address uses Panic {
   let address = resolve(body.locals, operand)
   if address.place.root is Local(local) {
     let plain_view = body.locals[local].local_type is View(_) && !self.carries(body.locals[local].local_type)
@@ -1613,7 +1686,7 @@ fn Properties.address(self, body: mir.GraphBody, operand: mir.Place) -> kernel.A
       return kernel.Address(place: own address.place, through: kernel.Route.Direct)
     }
     if address.through is Direct {
-      let through = match body.access_mode(local) {
+      let through = match body.locals[local].access_mode() {
         Own => kernel.Route.Direct
         Mut => kernel.Route.Delegate(0)
         Read => if plain_view { kernel.Route.Direct } else { kernel.Route.View(0) }
@@ -1625,7 +1698,7 @@ fn Properties.address(self, body: mir.GraphBody, operand: mir.Place) -> kernel.A
 }
 
 fn resolve(locals: List[mir.LocalInfo], operand: mir.Place) -> kernel.Address {
-  let resolved = mir.resolve_alias_place(locals, operand)
+  let resolved = mir.resolve_named_place(locals, operand)
   let root = match resolved.root {
     Local(local) => kernel.Root.Local(index: local)
     Literal(..) | Constant(_) => kernel.Root.Static(kernel.StaticOrigin.Constant)
@@ -1638,7 +1711,7 @@ fn resolve(locals: List[mir.LocalInfo], operand: mir.Place) -> kernel.Address {
     match projection {
       Field(field) => mut path.push(kernel.Part.Field(index: field.index))
       TupleElement(index) => mut path.push(kernel.Part.Tuple(index))
-      FixedField(variant, field) | SelectedField(variant, field) => mut path.push(kernel.Part.Payload(variant: variant.index, index: field.index))
+      VariantField(variant, field) => mut path.push(kernel.Part.Payload(variant: variant.index, index: field.index))
       Element(selection, ..) => mut path.push(match selection {
         Index(node) => kernel.Part.Element(node)
         Iteration(node) => kernel.Part.Iteration(node)
@@ -1673,9 +1746,25 @@ fn Properties.project(self, input: types.Type, fields: List[types.FieldIndex]) -
   Some((own path, own current))
 }
 
-fn parameter(body: mir.GraphBody, root: kernel.Root) -> Option[UInt64] {
+fn parameter(body: mir.Body[mir.Written], root: kernel.Root) -> Option[UInt64] {
   if root is Local(index) | Carried(index) | Environment(index) { body.parameters.find_index(fn(id) { id == index }) }
   else { None }
+}
+
+fn Properties.is_viewed_by_value(self, held: types.Type, viewed: types.Type) -> Bool
+  uses Panic
+{
+  type_properties.is_viewed_by_value(fn(id) { Some(self.core_definitions.types.get(id)?.facts) }, self.bounds, held, viewed)
+}
+
+fn Properties.views_part_behind_view(self, held: types.Type, target: types.Type) -> Bool uses Panic, RunForever {
+  type_properties.views_part_behind_view(
+    fn(id) { type_properties.program_type_shape(self.core_definitions, id) }, fn(id) { Some(self.core_definitions.types.get(id)?.facts) }, held, target,
+  )
+}
+
+fn Properties.holds_views(self, local: mir.LocalInfo) -> Bool uses Panic {
+  self.carries(local.local_type) || (local.kind is Shallow(viewed) && self.carries(viewed))
 }
 
 fn Properties.carries(self, value: types.Type) -> Bool uses Panic {
@@ -1736,13 +1825,13 @@ fn Properties.slots(self, position: Position, input: types.Type, path: List[kern
   }
 }
 
-fn input_value(properties: Properties, body: mir.GraphBody, local: UInt64) -> kernel.Value
+fn input_value(properties: Properties, body: mir.Body[mir.Written], local: UInt64) -> kernel.Value
   uses Panic, RunForever
 {
   let info = body.locals[local]
-  let frozen = info.kind is Source(storage: CapturedSlot | CapturedLoan, mode: Read, ..)
+  let frozen = info.kind is Captured(access: Shared, ..)
   var slots: List[Slot] = []
-  if info.kind is Source(storage: CapturedLoan, ..) && !(info.local_type is Mut(_)) {
+  if info.kind is Captured(is_borrowed: true, ..) && !(info.local_type is Mut(_)) {
     properties.slots(Position.Supplied, types.make_mut(info.local_type), [], mut slots)
   } else {
     properties.slots(Position.Supplied, info.local_type, [], mut slots)
@@ -1768,7 +1857,7 @@ fn input_value(properties: Properties, body: mir.GraphBody, local: UInt64) -> ke
   own value
 }
 
-fn incoming(properties: Properties, body: mir.GraphBody, captures: List[UInt64]) -> kernel.Flow
+fn incoming(properties: Properties, body: mir.Body[mir.Written], captures: List[UInt64]) -> kernel.Flow
   uses Panic, RunForever
 {
   var flow = kernel.Flow.empty()
@@ -1782,7 +1871,7 @@ fn incoming(properties: Properties, body: mir.GraphBody, captures: List[UInt64])
 }
 
 fn read_value(
-  properties: Properties, body: mir.GraphBody, flow: kernel.Flow, place: mir.Place,
+  properties: Properties, body: mir.Body[mir.Written], flow: kernel.Flow, place: mir.Place,
   mode: language.Mode, value_type: types.Type,
 ) -> kernel.Value uses Panic {
   let transfer = if mode is Mut {
@@ -1797,8 +1886,29 @@ fn read_value(
   transfer.resolve(flow)
 }
 
+fn view_place(
+  properties: Properties, body: mir.Body[mir.Written], flow: kernel.Flow, place: mir.Place, held: types.Type, target: types.Type,
+) -> kernel.Value uses Panic {
+  let View(viewed) = target else { return read_value(properties, body, flow, place, language.Mode.Read, held) }
+  if !properties.is_viewed_by_value(held, viewed) {
+    return properties.address(body, place).borrowed(flow, kernel.Relation.Shared)
+  }
+  if properties.carries(held) { return value_dependencies(properties, body, flow, place, held) }
+  kernel.Value.immutable(kernel.StaticOrigin.Constant)
+}
+
+fn view_value(
+  properties: Properties, body: mir.Body[mir.Written], flow: kernel.Flow, place: mir.Place, held: types.Type, target: types.Type,
+) -> kernel.Value uses Panic, RunForever {
+  var value = view_place(properties, body, flow, place, held, target)
+  if properties.views_part_behind_view(held, target) {
+    let _ = mut value.join(properties.address(body, place).borrowed(flow, kernel.Relation.Capture))
+  }
+  own value
+}
+
 fn value_dependencies(
-  properties: Properties, body: mir.GraphBody, flow: kernel.Flow, place: mir.Place, value_type: types.Type,
+  properties: Properties, body: mir.Body[mir.Written], flow: kernel.Flow, place: mir.Place, value_type: types.Type,
 ) -> kernel.Value uses Panic {
   if !properties.carries(value_type) { return kernel.Value.empty() }
   let transfer = if place.projections.last() is Some(Range(..)) {
@@ -1811,7 +1921,7 @@ fn value_dependencies(
 }
 
 fn operand_value(
-  properties: Properties, body: mir.GraphBody, flow: kernel.Flow, operand: mir.Operand,
+  properties: Properties, body: mir.Body[mir.Written], flow: kernel.Flow, operand: mir.Operand,
 ) -> kernel.Value uses Panic {
   match operand {
     Immediate(..) => kernel.Value.empty()
@@ -1822,7 +1932,7 @@ fn operand_value(
 
 fn aggregate(
   properties: Properties,
-  body: mir.GraphBody,
+  body: mir.Body[mir.Written],
   flow: kernel.Flow,
   value: mir.Rvalue,
 ) -> kernel.Value
@@ -1830,7 +1940,7 @@ fn aggregate(
 {
   var result_value = kernel.Value.empty()
   match value {
-    Operand(operand) | ToView(operand) => return operand_value(properties, body, flow, operand)
+    Operand(operand) | ToView(operand) | ReadView(operand) | Reborrow(operand) => return operand_value(properties, body, flow, operand)
     Copy(operand) => if operand is Use(place, ..) | Borrow(place, ..) {
       if !properties.contains_views(types.strip_wrappers(mir.extract_operand_type(operand))) { return kernel.Value.empty() }
       return properties.address(body, place).carried(flow)
