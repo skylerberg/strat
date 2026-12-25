@@ -1,0 +1,381 @@
+use backend.meaning
+use backend.optimization.arrivals
+use backend.optimization.expressions
+use backend.optimization.facts
+use backend.optimization.loop_survey
+use backend.optimization.names
+use backend.optimization.values as table
+use backend.rules.bounds
+use backend.scalar
+use backend.ssa
+use backend.ssa.compaction
+use backend.ssa.graph
+
+let max_traced_edges: UInt64 = 64
+
+let max_returned: UInt64 = 4
+
+let max_guards: UInt64 = 16
+
+let max_learned_cases: UInt64 = 16
+
+type Returned(argument: ssa.ValueId, edge: graph.IncomingEdge)
+
+internal type Loops(
+  blocks: view List[ssa.Block],
+  flow: view graph.Graph,
+  homes: List[Option[compaction.ParameterHome]],
+  inductions: Map[ssa.ValueId, loop_survey.Induction],
+)
+  invariant blocks.length() == flow.block_count()
+
+internal fn Loops.survey(draft: view ssa.Draft, flow: view graph.Graph) -> Loops
+  views draft, flow
+  requires draft.blocks.length() == flow.block_count()
+  ensures result.flow.block_count() == flow.block_count()
+{
+  Loops(
+    blocks: draft.blocks, flow,
+    homes: if flow.loops().has_loops() { compaction.locate_parameters(draft.blocks, value_count: draft.values.length()) } else { [] },
+    inductions: loop_survey.survey_loops(draft, flow),
+  )
+}
+
+fn Loops.find_home_inside(self, header: ssa.BlockId, value: ssa.ValueId) -> Option[compaction.ParameterHome] {
+  let home = (copy self.homes.get(value.index)?)?
+  let is_inside = home.block.index > header.index
+    && home.block.index < self.flow.block_count()
+    && self.flow.dominators().dominates(header, block: home.block)
+  if is_inside { Some(home) } else { None }
+}
+
+type PassedEdge(edge: graph.IncomingEdge, position: UInt64)
+
+fn Loops.list_returned(self, header: ssa.BlockId, position: UInt64, parameter: ssa.ValueId) -> Option[List[Returned]]
+  requires header.index < self.flow.block_count()
+{
+  var traced: Set[ssa.ValueId] = [parameter]
+  var returned: List[Returned] = []
+  var pending = self.flow.back_edges(header).map(fn(edge) { PassedEdge(edge, position) })
+  for _ in 0..max_traced_edges {
+    let Some((edge, position: passed_at)) = mut pending.try_pop() else { return Some(own returned) }
+    let argument = edge.find_argument(self.blocks, passed_at)?
+    if traced.contains(argument) { continue }
+    if self.find_home_inside(header, argument) is Some(home) && home.block.index < self.flow.block_count() {
+      mut traced.insert(argument)
+      let entering = self.flow.incoming(home.block)
+      if entering.length() > max_traced_edges { return None }
+      for passing in entering { mut pending.push(PassedEdge(edge: passing, position: home.position)) }
+      continue
+    }
+    if returned.length() == max_returned { return None }
+    mut returned.push(Returned(argument, edge))
+  }
+  if pending.is_empty() { Some(own returned) } else { None }
+}
+
+fn Loops.list_guards(self, header: ssa.BlockId, edge: graph.IncomingEdge) -> List[graph.IncomingEdge] {
+  var guards = [edge]
+  var current = edge.source
+  for _ in 0..max_guards {
+    if current.index <= header.index || current.index >= self.flow.block_count() { break }
+    let entering = self.flow.forward_edges(current)
+    if entering.length() == 1 { mut guards.push(entering[0]) }
+    current = self.flow.dominators().immediate_dominator(current)
+  }
+  mut guards.reverse()
+  own guards
+}
+
+fn assume_guard(
+  names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts, terminator: ssa.Terminator,
+  position: UInt64,
+) -> Bool {
+  match terminator {
+    Branch(condition, ..) => {
+      let tested = mut names.name(mut simplifier, condition)
+      let holds = position == 0
+      if known.decide(simplifier.values, tested, facts.query_depth) is Some(outcome) { return outcome == holds }
+      mut known.assume(simplifier.values, tested, holds, depth: facts.query_depth)
+      true
+    }
+    Switch(value, cases, ..) => {
+      if cases.length() > max_learned_cases { return true }
+      let tested = mut names.name(mut simplifier, value)
+      let is_possible = match cases.get(position) {
+        Some(case) => known.may_equal(simplifier.values, tested, case.value)
+        None => !cases.any(fn(case) { simplifier.values.table.constant_of(tested) == Some(case.value) })
+      }
+      if is_possible { mut known.assume_case(simplifier.values, tested, cases, position) }
+      is_possible
+    }
+    Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => true
+  }
+}
+
+fn find_tested_value(terminator: ssa.Terminator) -> Option[ssa.ValueId] {
+  match terminator {
+    Branch(condition, ..) => Some(condition)
+    Switch(value, ..) => Some(value)
+    Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => None
+  }
+}
+
+type ReturningPath(argument: ssa.ValueId, guards: List[graph.IncomingEdge])
+
+type Candidate(
+  parameter: ssa.ValueId, start: ssa.ValueId, paths: List[ReturningPath], assumed: Set[ssa.ValueId],
+)
+
+fn Loops.list_assumed(self, names: names.Names, header: ssa.BlockId, value: ssa.ValueId) -> Option[Set[ssa.ValueId]]
+  requires header.index < self.flow.block_count()
+{
+  let leaves = names.list_unnamed_leaves(value)?
+  if leaves.any(fn(leaf) { !self.blocks[header.index].parameters.contains(leaf) }) { None } else { Some(own leaves) }
+}
+
+fn Loops.describe_candidate(
+  self, names: names.Names, header: ssa.BlockId, parameter: ssa.ValueId, start: ssa.ValueId, returned: List[Returned],
+) -> Option[Candidate]
+  requires header.index < self.flow.block_count()
+{
+  var candidate = Candidate(parameter, start, paths: [], assumed: [])
+  for (argument, edge) in returned {
+    var guards: List[graph.IncomingEdge] = []
+    for guard in self.list_guards(header, edge) {
+      let Some(block) = self.blocks.get(guard.source.index) else { continue }
+      let Some(tested) = find_tested_value(block.terminator) else { continue }
+      if self.list_assumed(names, header, tested) is Some(assumed) {
+        mut guards.push(guard)
+        for leaf in assumed { mut candidate.assumed.insert(leaf) }
+      }
+    }
+    for leaf in self.list_assumed(names, header, argument)? { mut candidate.assumed.insert(leaf) }
+    mut candidate.paths.push(ReturningPath(argument, own guards))
+  }
+  Some(own candidate)
+}
+
+fn Loops.returns_start(
+  self, names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts, start: ssa.ValueId,
+  path: ReturningPath,
+) -> Bool {
+  let scope = known.open_scope()
+  var is_reached = true
+  for (source, position) in path.guards {
+    if is_reached && self.blocks.get(source.index) is Some(block) {
+      is_reached = assume_guard(mut names, mut simplifier, mut known, block.terminator, position)
+    }
+  }
+  var is_start = !is_reached
+  if is_reached {
+    let argument = mut names.name(mut simplifier, path.argument)
+    is_start = known.are_equal(simplifier.values, argument, start, depth: facts.query_depth)
+  }
+  mut known.close_scope(scope)
+  is_start
+}
+
+fn Loops.keeps_start(
+  self, names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts, candidate: Candidate,
+) -> Bool {
+  for path in candidate.paths {
+    if !self.returns_start(mut names, mut simplifier, mut known, candidate.start, path) { return false }
+  }
+  true
+}
+
+fn Loops.list_candidates(self, names: names.Names, passed: arrivals.Arrivals, header: ssa.BlockId) -> List[Candidate]
+  requires header.index < self.flow.block_count()
+{
+  var candidates: List[Candidate] = []
+  for position, parameter in self.blocks[header.index].parameters.enumerate() {
+    if self.inductions.get(parameter) is Some(induction) && induction.is_counter() { continue }
+    let Some(start) = passed.only_value(parameter) else { continue }
+    let Some(returned) = self.list_returned(header, position, parameter) else { continue }
+    let Some(candidate) = self.describe_candidate(names, header, parameter, start, returned) else { continue }
+    mut candidates.push(own candidate)
+  }
+  own candidates
+}
+
+internal type SettledParameter(parameter: ssa.ValueId, start: ssa.ValueId)
+
+fn assume_starts(
+  names: mut names.Names, placeholders: List[SettledParameter], followed: Map[ssa.ValueId, ssa.ValueId],
+  candidates: List[Candidate],
+) {
+  for (parameter, start) in placeholders { mut names.define(parameter, start) }
+  for (parameter, ..) in placeholders {
+    if followed.get(parameter) is Some(leader) { mut names.define(parameter, names.name_of(leader)) }
+  }
+  for (parameter, start, ..) in candidates { mut names.define(parameter, start) }
+}
+
+fn Loops.find_settled(
+  self, names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts,
+  passed: arrivals.Arrivals, followed: Map[ssa.ValueId, ssa.ValueId], header: ssa.BlockId,
+) -> List[SettledParameter]
+  requires header.index < self.flow.block_count()
+{
+  var candidates = self.list_candidates(names, passed, header)
+  if candidates.is_empty() { return [] }
+  var placeholders: List[SettledParameter] = []
+  for parameter in self.blocks[header.index].parameters {
+    if names.values.get(parameter.index) is Some(described) {
+      mut placeholders.push(SettledParameter(parameter, start: mut simplifier.values.add(copy described)))
+    }
+  }
+  var refuted: Option[Set[ssa.ValueId]] = None
+  while !candidates.is_empty()
+    decreases candidates.length()
+  {
+    let assumption = names.begin_assumption()
+    assume_starts(mut names, placeholders, followed, candidates)
+    var retained: List[Candidate] = []
+    var dropped: Set[ssa.ValueId] = []
+    for candidate in own candidates
+      invariant retained.length() <= visited.length()
+      invariant dropped.is_empty() || retained.length() < visited.length()
+    {
+      let is_doubted = match refuted {
+        Some(parameters) => !candidate.assumed.is_disjoint_from(parameters)
+        None => true
+      }
+      if is_doubted && !self.keeps_start(mut names, mut simplifier, mut known, candidate) {
+        mut dropped.insert(candidate.parameter)
+      } else {
+        mut retained.push(own candidate)
+      }
+    }
+    mut names.end_assumption(assumption)
+    candidates = own retained
+    if dropped.is_empty() { break }
+    refuted = Some(own dropped)
+  }
+  list_settled(candidates)
+}
+
+fn list_settled(candidates: List[Candidate]) -> List[SettledParameter] {
+  candidates.map(fn(candidate) { SettledParameter(parameter: candidate.parameter, start: candidate.start) })
+}
+
+type CounterKey(start: ssa.ValueId, width: scalar.Width, advances: List[UInt64])
+
+fn Loops.find_followed(
+  self, values: List[ssa.Value], passed: arrivals.Arrivals, header: ssa.BlockId,
+) -> Map[ssa.ValueId, ssa.ValueId]
+  requires header.index < self.flow.block_count()
+{
+  var leaders: Map[CounterKey, ssa.ValueId] = [:]
+  var followed: Map[ssa.ValueId, ssa.ValueId] = [:]
+  let block = self.blocks[header.index]
+  for parameter in block.parameters {
+    if self.inductions.get(parameter) is Some(induction)
+      && induction.is_counter()
+      && induction.advances is Some(advances)
+      && ssa.width_of(values, parameter) is Some(width)
+      && passed.only_value(parameter) is Some(start)
+    {
+      let leader = mut leaders.get_or_insert(CounterKey(start, width, advances: copy advances), default: parameter)
+      if leader != parameter { mut followed.insert(parameter, leader) }
+    }
+  }
+  own followed
+}
+
+type Limit(general: facts.IntegerTest, parameter: ssa.ValueId, start: ssa.ValueId, bound: ssa.ValueId)
+
+fn Limit.compare(self, value: ssa.ValueId) -> facts.IntegerTest {
+  let (comparison, width, left, ..) = self.general
+  if left == self.parameter {
+    facts.IntegerTest(comparison, width, left: value, right: self.bound)
+  } else {
+    facts.IntegerTest(comparison, width, left: self.bound, right: value)
+  }
+}
+
+fn Loops.list_limits(
+  self, names: mut names.Names, simplifier: mut expressions.Simplifier, passed: arrivals.Arrivals, header: ssa.BlockId,
+) -> List[Limit]
+  requires header.index < self.flow.block_count()
+{
+  var limits: List[Limit] = []
+  let block = self.blocks[header.index]
+  for parameter in block.parameters {
+    let Some(induction) = self.inductions.get(parameter) else { continue }
+    let Some(start) = passed.only_value(parameter) else { continue }
+    for general in induction.repeated {
+      let limit = if general.left == parameter { general.right } else { general.left }
+      if limit != parameter && names.can_name(limit) {
+        mut limits.push(Limit(general, parameter, start, bound: mut names.name(mut simplifier, limit)))
+      }
+    }
+  }
+  own limits
+}
+
+fn learn_motion(
+  values: mut table.Values, known: mut facts.Facts, induction: loop_survey.Induction, parameter: ssa.ValueId,
+  start: Option[ssa.ValueId], initial: Option[bounds.Bounds],
+) {
+  let Some(width) = values.table.width_of(parameter) else { return }
+  let Some(limited) = known.bounds_of(values, parameter, depth: 0) else { return }
+  let only_rises = induction.largest_fall == 0
+  let only_falls = induction.largest_rise == 0
+  let maximum = meaning.maximum_of(width)
+  let rise = meaning.to_signed(width, induction.largest_rise)
+  let fall = meaning.to_signed(width, induction.largest_fall)
+  let stays_in_range = induction.never_wraps
+    || (limited.high <= maximum && maximum - limited.high >= induction.largest_rise && limited.low >= induction.largest_fall)
+  let stays_in_signed_range = induction.never_wraps_signed
+    || (rise >= 0
+      && fall >= 0
+      && bounds.can_add(width, value: limited.greatest, amount: rise)
+      && bounds.can_subtract(width, value: limited.least, amount: fall))
+  if initial is Some(entered) {
+    mut values.narrow(parameter, entered.extend(
+      width, keeps_low: stays_in_range && only_rises, keeps_high: stays_in_range && only_falls,
+      keeps_least: stays_in_signed_range && only_rises, keeps_greatest: stays_in_signed_range && only_falls,
+    ))
+  }
+  let Some(started) = start else { return }
+  for (signedness, is_bounded) in [
+    (scalar.Signedness.Unsigned, stays_in_range), (scalar.Signedness.Signed, stays_in_signed_range),
+  ] {
+    if !is_bounded { continue }
+    let comparison = meaning.IntegerComparison.LessOrEqual(signedness)
+    if only_rises { mut known.assume_test(values, facts.IntegerTest(comparison, width, left: started, right: parameter)) }
+    if only_falls { mut known.assume_test(values, facts.IntegerTest(comparison, width, left: parameter, right: started)) }
+  }
+}
+
+internal fn Loops.define_parameters(
+  self, names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts,
+  passed: arrivals.Arrivals, values: List[ssa.Value], header: ssa.BlockId,
+) -> Set[ssa.ValueId]
+  requires header.index < self.flow.block_count()
+{
+  let block = self.blocks[header.index]
+  let followed = self.find_followed(values, passed, header)
+  let settled = self.find_settled(mut names, mut simplifier, mut known, passed, followed, header)
+  for (parameter, start) in settled { mut names.define(parameter, start) }
+  let limits = self.list_limits(mut names, mut simplifier, passed, header)
+  let retained = block.parameters.filter(fn(parameter) { names.find(parameter) is None && !followed.contains_key(parameter) })
+  for parameter in retained { let _ = mut names.define_output(mut simplifier, parameter) }
+  for follower, leader in followed { mut names.define(follower, names.name_of(leader)) }
+  for limit in limits {
+    if known.decide_test(simplifier.values, limit.compare(limit.start)) == Some(true) {
+      mut known.assume_test(simplifier.values, limit.compare(names.name_of(limit.parameter)))
+    }
+  }
+  for parameter in retained {
+    if self.inductions.get(parameter) is Some(induction) {
+      learn_motion(
+        mut simplifier.values, mut known, induction, parameter: names.name_of(parameter),
+        start: passed.only_value(parameter), initial: passed.bounds_of(parameter),
+      )
+    }
+  }
+  Set.from_elements(own retained)
+}

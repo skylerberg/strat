@@ -1,13 +1,32 @@
-use backend.c_objects.libraries
+use backend.c_objects.archives
+use backend.c_objects.library_files
+use backend.c_objects.scripts
+use backend.object
+use backend.object.elf as elf_format
+use backend.object.libraries as object_libraries
+use backend.symbol
 use foreign.c_compiler
+use foreign.object_errors
 use standard.files
 use support.format
+use support.platform
 
-let linux_system_libraries: List[String] = ["libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2"]
+fn list_separate_libraries(system: platform.System) -> List[String] {
+  ["libpthread.so.0", "libdl.so.2", copy elf_format.name_loader(system.architecture)]
+}
 
-let macos_system_library: String = "System"
+fn list_file_names(os: platform.Os, name: String) -> List[String] {
+  match os {
+    Linux => ["lib${name}.so", "lib${name}.a"]
+    Macos => ["lib${name}.dylib", "lib${name}.tbd", "lib${name}.a"]
+  }
+}
 
-fn list_search_directories(flags: List[String]) -> List[files.Path] {
+let macos_system_library: symbol.LinkName = symbol.LinkName("/usr/lib/libSystem.B.dylib")
+
+let run_path_prefix: String = "@rpath/"
+
+fn list_added_directories(flags: List[String], working_directory: files.Path) -> List[files.Path] {
   var directories: List[files.Path] = []
   for index, flag in flags.enumerate() {
     match flag.strip_prefix("-L") {
@@ -16,7 +35,7 @@ fn list_search_directories(flags: List[String]) -> List[files.Path] {
       None => {}
     }
   }
-  own directories
+  directories.map(fn(directory) { if directory.is_absolute() { copy directory } else { working_directory.join_path(directory) } })
 }
 
 fn find_in_directories(directories: List[files.Path], names: List[String]) -> Option[files.Path]
@@ -31,78 +50,247 @@ fn find_in_directories(directories: List[files.Path], names: List[String]) -> Op
   None
 }
 
-fn read_file(path: files.Path) -> Result[List[UInt8], String]
-  uses FileRead
+fn can_be_run_path(directory: String) -> Bool { !directory.contains(":") && !directory.contains("$") }
+
+fn read_library(path: files.Path, system: platform.System) -> Result[library_files.LibraryFile, String]
+  uses FileRead, RunForever
 {
-  FileRead.read(path).map_error(fn(error) { "cannot read ${format.path(path)}: ${format.system_error(error)}" })
+  let shown = format.path(path)
+  let bytes = FileRead.read(path).map_error(fn(error) { "cannot read ${shown}: ${format.system_error(error)}" })?
+  let file_name = path.file_name().ok_or_else(fn() { "${shown} names no file" })?
+  library_files.read(shown, file_name, own bytes, system)
+    .map_error(fn(error) { "cannot link ${shown}: ${object_errors.describe(error)}" })
 }
 
-fn read_library(path: files.Path) -> Result[List[libraries.SharedLibrary], String]
+public type Libraries(shared: List[object_libraries.SharedLibrary], archives: List[archives.Archive])
+
+type Search(
+  system: platform.System,
+  added_directories: List[files.Path],
+  directories: List[files.Path],
+  working_directory: files.Path,
+  root: files.Path,
+)
+
+fn Search.locate_named(self, name: String) -> Result[files.Path, String]
   uses FileRead
 {
-  let bytes = read_file(path)?
-  if libraries.read_elf(bytes) is Ok(library) { return Ok([own library]) }
-  if libraries.read_mach_o(bytes) is Ok(library) { return Ok([own library]) }
-  let text = String.from_utf8_lossy(bytes)
-  if libraries.read_text_stub(text) is Some(library) { return Ok([own library]) }
-  var grouped: List[libraries.SharedLibrary] = []
-  for listed in libraries.list_script_libraries(text) {
-    if FileRead.read(files.Path.new(listed)) is Ok(contents) && libraries.read_elf(contents) is Ok(library) {
-      mut grouped.push(own library)
+  let file_names = list_file_names(self.system.os, name)
+  find_in_directories(self.directories, file_names)
+    .ok_or_else(fn() { "no library `${name}`: no library directory has ${format.join(file_names, separator: " or ")}" })
+}
+
+fn Search.locate_input(self, script: files.Path, input: scripts.Input) -> Result[files.Path, String]
+  uses FileRead
+{
+  let shown = format.path(script)
+  match input {
+    Library(name) => self.locate_named(name)
+      .map_error(fn(reason) { "${shown} names a library that is missing: ${reason}" })
+    File(name) => {
+      let path = files.Path.new(name)
+      if path.is_absolute() { return Ok(own path) }
+      var directories: List[files.Path] = []
+      if script.parent() is Some(holder) { mut directories.push(copy holder) }
+      mut directories.push(copy self.working_directory)
+      mut directories.append_items(self.directories)
+      find_in_directories(directories, [copy name])
+        .ok_or_else(fn() { "${shown} names the file ${name}, which is in no library directory" })
     }
   }
-  if grouped.is_empty() { Err("${format.path(path)} is no shared library") } else { Ok(own grouped) }
 }
 
-fn find_linux_library(compiler: c_compiler.Compiler, name: String) -> Option[files.Path]
+fn Search.locate_reexported(self, exporter: String, name: String) -> Result[files.Path, String]
+  uses FileRead
+{
+  let path = files.Path.new(name)
+  let located = if name.strip_prefix("/") is Some(inner) {
+    let stem = inner.strip_suffix(".dylib").unwrap_or(inner)
+    find_in_directories([self.root], ["${stem}.tbd", copy inner])
+      .or_else(fn() { if files.is_present(path) { Some(copy path) } else { None } })
+  } else if path.file_name() is Some(file_name) {
+    find_in_directories(self.directories, [copy file_name])
+  } else {
+    None
+  }
+  (own located).ok_or_else(fn() { "the library ${exporter} exports the symbols of ${name} too, which is not found" })
+}
+
+fn Search.add_reexports(
+  self, interface: own object_libraries.Interface,
+) -> Result[object_libraries.SharedLibrary, String]
+  uses FileRead, RunForever
+{
+  var (library, reexported: pending) = own interface
+  var visited: Set[String] = []
+  while mut pending.try_pop() is Some(name) {
+    if !(mut visited.insert_new(copy name)) { continue }
+    let path = self.locate_reexported(library.name.text, name)?
+    let Shared(inner) = read_library(path, self.system)? else {
+      return Err("the library ${library.name.text} exports the symbols of ${name} too, which is no shared library")
+    }
+    for exported, export in inner.library.exports {
+      if !library.exports.contains_key(exported) { mut library.exports.insert(copy exported, copy export) }
+    }
+    mut pending.append_items(inner.reexported)
+  }
+  Ok(own library)
+}
+
+fn Search.is_searched_at_start(self, library: object_libraries.SharedLibrary) -> Bool {
+  match self.system.os {
+    Linux => !library.name.text.contains("/")
+    Macos => library.name.text.starts_with(run_path_prefix)
+  }
+}
+
+fn Search.find_run_path(self, path: files.Path) -> Result[Option[object.SearchDirectory], String] {
+  let Some(file_name) = path.file_name() else { return Ok(None) }
+  for rank, directory in self.added_directories.enumerate() {
+    if directory.join(file_name) != path { continue }
+    if directory.text() is Some(text) && (self.system.os is Macos || can_be_run_path(text)) {
+      return Ok(Some(object.SearchDirectory(rank, path: copy text)))
+    }
+    let shown = format.path(directory)
+    return Err(
+      "a program cannot search the directory ${shown} of ${file_name}, because its path contains `:` or `$` or is no text",
+    )
+  }
+  Ok(None)
+}
+
+fn Search.read_all(self, first: files.Path) -> Result[Libraries, String]
+  uses FileRead, RunForever
+{
+  var located = Libraries(shared: [], archives: [])
+  var visited: Set[files.Path] = []
+  var paths = [copy first]
+  var index: UInt64 = 0
+  while copy paths.get(index) is Some(path) {
+    index += 1
+    if !(mut visited.insert_new(copy path)) { continue }
+    match own (read_library(path, self.system)?) {
+      Shared(interface) => {
+        var library = self.add_reexports(own interface)?
+        if self.is_searched_at_start(library) { library.directory = self.find_run_path(path)? }
+        mut located.shared.push(own library)
+      }
+      Static(archive) => mut located.archives.push(own archive)
+      Script(inputs) => for input in inputs { mut paths.push(self.locate_input(path, input)?) }
+    }
+  }
+  Ok(own located)
+}
+
+fn parse_library_directories(listing: String) -> List[files.Path] {
+  let Some(last_line) = listing.trim().lines().last() else { return [] }
+  let Some(listed) = last_line.split_once("=") else { return [] }
+  listed.second.split(":").map(fn(directory) { files.Path.new(directory) })
+}
+
+fn list_linux_directories(compiler: c_compiler.Compiler) -> Result[List[files.Path], String]
   uses Processes
 {
-  let shown = c_compiler.query(compiler, ["-print-file-name=${name}"]).ok()?
-  if shown.starts_with("/") { Some(files.Path.new(shown)) } else { None }
+  Ok(parse_library_directories(c_compiler.query(compiler, ["-print-search-dirs"])?))
 }
 
-fn find_linux_libraries(
-  compiler: c_compiler.Compiler, names: List[String], directories: List[files.Path],
-) -> Result[List[libraries.SharedLibrary], String]
-  uses FileRead, Processes
+fn read_system_library(
+  compiler: c_compiler.Compiler, directories: List[files.Path], name: String,
+) -> Result[object_libraries.SharedLibrary, String]
+  uses FileRead, RunForever
 {
-  var located: List[libraries.SharedLibrary] = []
-  for name in linux_system_libraries {
-    if find_linux_library(compiler, name) is Some(path) { mut located.append(read_library(path)?) }
+  let path = find_in_directories(directories, [copy name]).ok_or_else(fn() {
+    "${compiler.command} finds no ${name}, which gives a program for Linux the version of each function that it imports"
+  })?
+  match own (read_library(path, compiler.system)?) {
+    Shared(interface) => Ok(own interface.library)
+    Static(_) | Script(_) => Err("${format.path(path)} is no shared library")
   }
-  for name in names {
-    let file = "lib${name}.so"
-    let path = find_in_directories(directories, [copy file]).or_else(fn() { find_linux_library(compiler, file) })
-    mut located.append(read_library((own path).ok_or("no library `${name}`: ${compiler.command} finds no ${file}")?)?)
+}
+
+public fn find_system(compiler: c_compiler.Compiler) -> Result[object_libraries.SystemLibraries, String]
+  uses FileRead, Processes, RunForever
+{
+  if compiler.system.os is Macos { return Ok(object_libraries.SystemLibraries.Unversioned(copy macos_system_library)) }
+  let directories = list_linux_directories(compiler)?
+  Ok(object_libraries.SystemLibraries.Versioned(
+    c: read_system_library(compiler, directories, "libc.so.6")?,
+    math: read_system_library(compiler, directories, "libm.so.6")?,
+  ))
+}
+
+fn Search.add_named(
+  self, located: mut Libraries, name: String,
+) -> Result[Unit, String]
+  uses FileRead, RunForever
+{
+  let path = self.locate_named(name)?
+  let (shared, archives) =
+    own (self.read_all(path).map_error(fn(reason) { "cannot use the library `${name}`: ${reason}" })?)
+  mut located.shared.append(own shared)
+  mut located.archives.append(own archives)
+  Ok(Unit)
+}
+
+public fn find(
+  compiler: c_compiler.Compiler, system: object_libraries.SystemLibraries, names: List[String],
+  working_directory: files.Path,
+) -> Result[Libraries, String]
+  uses FileRead, Processes, RunForever
+{
+  let added_directories = list_added_directories(compiler.added_flags, working_directory)
+  var directories = copy added_directories
+  var located = Libraries(shared: [], archives: [])
+  match system {
+    Versioned(c, math) => {
+      let system_directories = list_linux_directories(compiler)?
+      mut directories.append_items(system_directories)
+      let search = Search(
+        system: compiler.system, own added_directories, own directories, working_directory: copy working_directory,
+        root: files.Path.new("/"),
+      )
+      mut located.shared.append([copy c, copy math])
+      for file_name in list_separate_libraries(compiler.system) {
+        if find_in_directories(system_directories, [copy file_name]) is Some(path) {
+          let (shared, ..) = own (search.read_all(path)?)
+          mut located.shared.append(own shared)
+        }
+      }
+      for name in names { search.add_named(mut located, name)? }
+    }
+    Unversioned(_) => {
+      let root = files.Path.new(c_compiler.find_software_development_kit(compiler)?)
+      mut directories.push(root.join("usr").join("lib"))
+      let search = Search(
+        system: compiler.system, own added_directories, own directories, working_directory: copy working_directory,
+        own root,
+      )
+      var listed = ["System"]
+      mut listed.append_items(names)
+      for name in listed { search.add_named(mut located, name)? }
+    }
   }
   Ok(own located)
 }
 
-fn find_macos_libraries(
-  compiler: c_compiler.Compiler, names: List[String], directories: List[files.Path],
-) -> Result[List[libraries.SharedLibrary], String]
-  uses FileRead, Processes
-{
-  let root = files.Path.new(c_compiler.find_software_development_kit(compiler)?)
-  var searched = copy directories
-  mut searched.push(root.join("usr").join("lib"))
-  var listed = [copy macos_system_library]
-  mut listed.append_items(names)
-  var located: List[libraries.SharedLibrary] = []
-  for name in listed {
-    let path = find_in_directories(searched, ["lib${name}.dylib", "lib${name}.tbd"])
-      .ok_or("no library `${name}`: neither lib${name}.dylib nor lib${name}.tbd is in a library directory")?
-    mut located.append(read_library(path)?)
+fn list_archive_queries(system: platform.System) -> List[String] {
+  match system.os {
+    Linux => ["-print-libgcc-file-name", "-print-file-name=libc_nonshared.a"]
+    Macos => ["-print-libgcc-file-name"]
   }
-  Ok(own located)
 }
 
-public fn find(compiler: c_compiler.Compiler, names: List[String]) -> Result[List[libraries.SharedLibrary], String]
-  uses FileRead, Processes
+public fn find_archives(compiler: c_compiler.Compiler) -> Result[List[archives.Archive], String]
+  uses FileRead, Processes, RunForever
 {
-  let directories = list_search_directories(compiler.added_flags)
-  match compiler.system.os {
-    Linux => find_linux_libraries(compiler, names, directories)
-    Macos => find_macos_libraries(compiler, names, directories)
+  var located: List[archives.Archive] = []
+  for query in list_archive_queries(compiler.system) {
+    let path = files.Path.new(c_compiler.query(compiler, [copy query])?.trim())
+    if !path.is_absolute() || !files.is_present(path) { continue }
+    match own (read_library(path, compiler.system)?) {
+      Static(archive) => mut located.push(own archive)
+      Shared(_) | Script(_) => return Err("${format.path(path)} is no archive of objects")
+    }
   }
+  Ok(own located)
 }

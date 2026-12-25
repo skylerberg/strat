@@ -1,5 +1,4 @@
 use test_runs
-use backend.program
 use foreign.c_compiler
 use foreign.units
 use compilation
@@ -17,6 +16,7 @@ use program_build
 use program_build.preparation
 use program_build.tests as test_program
 use prover.solver
+use specialization.entries
 use standard.binary
 use standard.capabilities
 use standard.cryptography
@@ -24,6 +24,7 @@ use standard.environment
 use standard.files
 use standard.hex
 use standard.json
+use standard.numbers.integers
 use standard.ordering
 use standard.processes
 use standard.tasks
@@ -58,9 +59,6 @@ type WorkerBatch(
 fn resolve_compiler_version() -> String
   uses Environment, FileRead
 {
-  if Environment.variable("STRAT_INTEGRATION_COMPILER_VERSION") is Some(written) && !written.is_empty() {
-    return own written
-  }
   match Environment.location(environment.Location.Executable) {
     Some(executable) => {
       let resolved = discovery.resolve_real_path(executable)
@@ -74,11 +72,8 @@ fn resolve_compiler_version() -> String
 }
 
 fn resolve_database_directory(standard_package: project.Package) -> files.Path
-  uses Environment, FileRead
+  uses FileRead
 {
-  if Environment.variable("STRAT_INTEGRATION_DATABASE") is Some(written) && !written.is_empty() {
-    return files.Path.new(written)
-  }
   let resolved_standard = discovery.resolve_real_path(files.Path.new(standard_package.directory))
   let project_root = if resolved_standard.file_name() == Some("standard") {
     resolved_standard.parent().unwrap_or(copy resolved_standard)
@@ -132,7 +127,7 @@ fn check_standard(standard_package: project.Package, store: mut database.Store) 
     session,
     report_progress: fn(_) {},
   ) {
-    Ok(lowered) => match own lowered.status {
+    Ok(analyzed) => match own analyzed.status {
       Ok(_) => Ok(Unit)
       Err(errors) => Err("standard library failed MIR checking during integration database setup: ${errors.length()} diagnostics")
     }
@@ -164,8 +159,8 @@ fn create_standard_archive(directory: files.Path, archive: files.Path, standard_
 fn prepare_standard() -> Result[PreparedStandard, String]
   uses Environment, FileRead, FileWrite, Panic, RunForever, capabilities.System
 {
-  if Environment.variable("STRAT_STANDARD_ARCHIVE") is Some(written) && !written.is_empty() {
-    return Ok(PreparedStandard(archive: files.Path.new(written), package: standard_sources.load_prebuilt_standard_package()?))
+  if standard_sources.locate_standard_archive()? is Some(archive) {
+    return Ok(PreparedStandard(archive: copy archive, package: standard_sources.load_prebuilt_standard_package()?))
   }
   let package = standard_sources.load_standard_package()?
   let directory = resolve_database_directory(package)
@@ -187,7 +182,7 @@ fn open_worker_store(standard: PreparedStandard, directory: files.Path, worker_i
     .map_error(fn(error) { "could not open integration database ${format.path(path)}: ${error.message}" })
 }
 
-fn load_test_packages(test_case: discovery.IntegrationTest) -> Result[(files.Path, List[project.Package], List[path.Package]), String]
+fn load_test_project(test_case: discovery.IntegrationTest) -> Result[project.Project, String]
   uses FileRead, RunForever
 {
   let loaded = match test_case.source {
@@ -205,8 +200,7 @@ fn load_test_packages(test_case: discovery.IntegrationTest) -> Result[(files.Pat
     let messages = format.join(loaded.problems.map(fn(problem) { project.show_problem(problem) }), separator: "\n")
     return Err("project manifest errors:\n${messages}")
   }
-  let targets: List[path.Package] = loaded.packages.map(fn(package) { copy package.name })
-  Ok((own loaded.root, own loaded.packages, own targets))
+  Ok(own loaded)
 }
 
 fn format_code_list(codes: List[String]) -> String {
@@ -229,9 +223,10 @@ fn describe_failure(failure: preparation.Failure) -> String {
   match failure {
     Store(error) => "integration database store error: ${error.message}"
     FailedBuild(message) => copy message
-    RejectedForeign(reported) => match reported.first() {
+    Refused(reasons) => format.join(reasons, separator: "\n")
+    Rejected(errors) => match errors.diagnostics.first() {
       Some(item) => copy item.diagnostic.message
-      None => "foreign code rejected"
+      None => "the program is rejected"
     }
   }
 }
@@ -245,13 +240,17 @@ fn judge_records(records: List[test_runs.TestRecord]) -> TestOutcome {
   if failures.is_empty() { TestOutcome.Passed } else { TestOutcome.Failed(message: format.join(failures, separator: "\n")) }
 }
 
-fn run_program(path: files.Path) -> TestOutcome
-  uses Processes, RunForever
+fn run_program(path: files.Path, time_limit: UInt32) -> TestOutcome
+  uses Clock, Panic, Processes, RunForever, Tasks
 {
   let command = processes.Command.new(path.text().unwrap_or(""))
     .output(processes.Redirect.Capture)
     .error_output(processes.Redirect.Capture)
-  match test_runs.start_fresh(fn() { Processes.run(command) }) {
+  let finished = tasks.with_timeout(time.Duration.milliseconds(integers.from_integer[Int64, UInt32](time_limit)), fn() {
+    test_runs.start_fresh(fn() { Processes.run(command) })
+  })
+  let Some(outcome) = own finished else { return TestOutcome.Failed(message: "program ran past the time limit") }
+  match outcome {
     Ok(output) => {
       let errors = String.from_utf8_lossy(output.error_output)
       match output.status {
@@ -264,55 +263,86 @@ fn run_program(path: files.Path) -> TestOutcome
   }
 }
 
+fn show_profile(build_profile: profile.Profile) -> view String {
+  match build_profile {
+    Development => "development"
+    Release => "release"
+  }
+}
+
+type ForeignBuild(build_profile: profile.Profile, foreign_units: List[units.ForeignUnit])
+
+fn choose_entries(declared: pipeline.EntryPoints, time_limit: UInt32) -> Option[entries.Entries] {
+  if !declared.tests.is_empty() { return Some(entries.Entries.Tests(tests: copy declared.tests, time_limit)) }
+  declared.mains.first().map(fn(main) { entries.Entries.Program(main) })
+}
+
+fn run_build(
+  store: mut database.Store,
+  prepared: own preparation.Prepared,
+  declared: pipeline.EntryPoints,
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
+  program_path: files.Path,
+  time_limit: UInt32,
+) -> TestOutcome
+  uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let outcome = if declared.tests.is_empty() {
+    let output = program_build.Output(path: copy program_path, build_profile)
+    program_build.build_executable(mut store, own prepared, compiler, output, report_progress: fn(_) {})
+      .map(fn(_) { run_program(program_path, time_limit) })
+  } else {
+    let request = test_program.Request(
+      tests: copy declared.tests, checked_package_ids: [], time_limit,
+      hash_seed: test_runs.resolve_test_seed(), build_profile, program_path: copy program_path,
+    )
+    test_program.run_pending(
+      mut store, own prepared, compiler, request, stored_count: 0, report_progress: fn(_) {},
+    ).map(fn(records) { judge_records(records) })
+  }
+  (own outcome).unwrap_or_else(fn(failure) { TestOutcome.Failed(message: describe_failure(failure)) })
+}
+
 fn execute_compiled_test(
   store: mut database.Store,
-  session: workspace.DatabaseSession,
-  sources: own preparation.Sources,
-  entries: pipeline.EntryPoints,
+  checked: own preparation.Checked,
+  declared: pipeline.EntryPoints,
   compiler: c_compiler.Compiler,
-  foreign_units: List[units.ForeignUnit],
-  time_limit: UInt64,
+  foreign_builds: own List[ForeignBuild],
+  time_limit: UInt32,
 ) -> TestOutcome
-  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks
+  uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks
 {
+  let Some(started) = choose_entries(declared, time_limit) else {
+    return TestOutcome.Failed(message: "codegen test defines neither tests nor main")
+  }
   let directory = match files.create_temporary_directory(files.temporary_root(), prefix: "strat-integration-") {
     Ok(created) => own created
     Err(error) => return TestOutcome.Failed(message: "could not create temporary directory: ${format.system_error(error)}")
   }
-  let build_profile = profile.Profile.Development
-  let remaining_foreign = foreign_pass.Declarations.empty()
-  let program_path = directory.join("program")
-  let outcome = if !entries.tests.is_empty() {
-    let request = test_program.Request(
-      tests: copy entries.tests, checked_package_ids: copy session.checked_package_ids, time_limit,
-      hash_seed: test_runs.resolve_test_seed(), build_profile, own program_path,
-    )
-    match test_program.run(
-      mut store, own sources, compiler, foreign_units, remaining_foreign, request, report_progress: fn(_) {},
-    ) {
-      Ok(records) => judge_records(records)
-      Err(failure) => TestOutcome.Failed(message: describe_failure(failure))
+  var failures: List[String] = []
+  match preparation.prepare(
+    mut store, own checked, compiler, profile.Profile.Development, own started,
+    compiled_foreign: [], remaining_foreign: foreign_pass.Declarations.empty(), report_progress: fn(_) {},
+  ) {
+    Ok(shared) => {
+      for foreign_build in own foreign_builds {
+        let (build_profile, foreign_units) = own foreign_build
+        var prepared = copy shared
+        prepared.program.foreign_units = own foreign_units
+        let program_path = directory.join(show_profile(build_profile))
+        if run_build(
+          mut store, own prepared, declared, compiler, build_profile, program_path, time_limit,
+        ) is Failed(message) {
+          mut failures.push("in the ${show_profile(build_profile)} profile: ${message}")
+        }
+      }
     }
-  } else if entries.mains.first() is Some(main) {
-    let output = program_build.Output(
-      path: copy program_path, entries: program.Entries.Program(main), build_profile,
-    )
-    let built = match preparation.prepare(
-      mut store, own sources, compiler, build_profile, entries: [main], includes_tests: false,
-      compiled_foreign: foreign_units, remaining_foreign, report_progress: fn(_) {},
-    ) {
-      Ok(prepared) => program_build.build_executable(mut store, prepared, compiler, output, report_progress: fn(_) {})
-      Err(failure) => Err(own failure)
-    }
-    match built {
-      Ok(_) => run_program(program_path)
-      Err(failure) => TestOutcome.Failed(message: describe_failure(failure))
-    }
-  } else {
-    TestOutcome.Failed(message: "codegen test defines neither tests nor main")
+    Err(failure) => mut failures.push(describe_failure(failure))
   }
   let _ = files.remove_all(directory)
-  outcome
+  if failures.is_empty() { TestOutcome.Passed } else { TestOutcome.Failed(message: format.join(failures, separator: "\n")) }
 }
 
 fn evaluate_single_test(
@@ -320,7 +350,7 @@ fn evaluate_single_test(
   store: mut database.Store,
   standard_package: project.Package,
   compiler: c_compiler.Compiler,
-  time_limit_ms: UInt64,
+  time_limit_ms: UInt32,
 ) -> TestResult
   uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks, solver.SolveProof
 {
@@ -341,21 +371,23 @@ fn run_single_test_outcome(
   test_case: discovery.IntegrationTest,
   store: mut database.Store,
   standard_package: project.Package,
-  compiler: c_compiler.Compiler,
-  time_limit_ms: UInt64,
+  default_compiler: c_compiler.Compiler,
+  time_limit_ms: UInt32,
 ) -> TestOutcome
-  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks, solver.SolveProof
+  uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks, solver.SolveProof
 {
-  let project_root, case_packages, target_packages = match load_test_packages(test_case) {
+  let (root: project_root, packages: case_packages, x86_64_level, ..) = match load_test_project(test_case) {
     Ok(loaded) => own loaded
     Err(message) => return TestOutcome.Failed(own message)
   }
+  let compiler = (copy default_compiler) with (x86_64_level: x86_64_level)
+  let target_packages: List[path.Package] = case_packages.map(fn(package) { copy package.name })
   if mut store.retain_packages([path.standard_package().to_string()]) is Err(error) {
     return TestOutcome.Failed(message: "could not clear the integration database: ${error.message}")
   }
   var all_packages: List[project.Package] = [copy standard_package]
   mut all_packages.append(own case_packages)
-  var file_table, session, entries, core_definitions = match pipeline.check_program(
+  var file_table, session, declared, core_definitions = match pipeline.check_program(
     all_packages,
     target_packages,
     mut store,
@@ -372,16 +404,8 @@ fn run_single_test_outcome(
     Err(Rejected(reported)) => return compare_reported_codes(test_case.expected_codes, reported)
     Err(Store(error)) => return TestOutcome.Failed(message: "could not load foreign declarations: ${error.message}")
   }
-  let run = if test_case.mode is Run {
-    Some(if entries.tests.is_empty() {
-      compilation.RunTarget(entries: copy entries.mains, includes_tests: false)
-    } else {
-      compilation.RunTarget(entries: copy entries.tests, includes_tests: true)
-    })
-  } else {
-    None
-  }
-  var lowered = match compilation.lower_and_check(
+  let run = if test_case.mode is Run { choose_entries(declared, time_limit_ms) } else { None }
+  let analyzed = match compilation.lower_and_check(
     mut core_definitions,
     mut file_table,
     proves: true, run,
@@ -389,19 +413,16 @@ fn run_single_test_outcome(
     session,
     report_progress: fn(_) {},
   ) {
-    Ok(lowered) => own lowered
+    Ok(analyzed) => own analyzed
     Err(error) => return TestOutcome.Failed(message: "integration database MIR store error: ${error.message}")
   }
-  if lowered.status is Err(errors) {
+  if analyzed.status is Err(errors) {
     return compare_reported_codes(test_case.expected_codes, errors)
   }
-  var mir_table = own lowered.mir_table
-  var evaluations = own lowered.evaluations
-  let proof_reported = match compilation.prove(
+  var evaluations = own analyzed.evaluations
+  let proved = match compilation.prove(
     mut core_definitions,
     mut file_table,
-    mut mir_table,
-    own lowered.ownership_facts,
     mut evaluations,
     mut store,
     session,
@@ -409,15 +430,22 @@ fn run_single_test_outcome(
     includes: fn(_, _) { true },
     report_progress: fn(_) {},
   ) {
-    Ok(proved) => (own proved.status).err().unwrap_or([])
+    Ok(finished) => own finished
     Err(Solver(message)) => return TestOutcome.Failed(message: "prover failed: ${message}")
     Err(Store(error)) => return TestOutcome.Failed(message: "integration database proof store error: ${error.message}")
   }
-  if !proof_reported.is_empty() { return compare_reported_codes(test_case.expected_codes, proof_reported) }
-  let foreign_units = match foreign_pass.compile(mut store, mut file_table, compiler, profile.Profile.Development, foreign_declarations) {
-    Ok(units) => own units
-    Err(Rejected(reported)) => return compare_reported_codes(test_case.expected_codes, reported)
-    Err(Store(error)) => return TestOutcome.Failed(message: "integration database foreign code error: ${error.message}")
+  if proved.status is Err(proof_reported) { return compare_reported_codes(test_case.expected_codes, proof_reported) }
+  let profiles = match test_case.mode {
+    Check => [profile.Profile.Development]
+    Run => [profile.Profile.Development, profile.Profile.Release]
+  }
+  var foreign_builds: List[ForeignBuild] = []
+  for build_profile in profiles {
+    match foreign_pass.compile(mut store, mut file_table, compiler, build_profile, foreign_declarations, earlier: []) {
+      Ok(foreign_units) => mut foreign_builds.push(ForeignBuild(build_profile, own foreign_units))
+      Err(Rejected(reported)) => return compare_reported_codes(test_case.expected_codes, reported)
+      Err(Store(error)) => return TestOutcome.Failed(message: "integration database foreign code error: ${error.message}")
+    }
   }
   let check_outcome = compare_reported_codes(test_case.expected_codes, [])
   if !(check_outcome is Passed) {
@@ -427,14 +455,10 @@ fn run_single_test_outcome(
     Check => TestOutcome.Passed
     Run => execute_compiled_test(
       mut store,
-      session,
-      preparation.Sources(
-        definitions: own core_definitions, files: own file_table, own mir_table, own evaluations,
-        are_proved: true,
-      ),
-      entries,
+      preparation.Checked(paths: own file_table.paths, proof_graph: own proved.proof_graph),
+      declared,
       compiler,
-      foreign_units,
+      own foreign_builds,
       time_limit_ms,
     )
   }
@@ -463,7 +487,7 @@ internal fn compare_reported_codes(
 internal fn run_all_tests(
   cases: List[discovery.IntegrationTest],
   requested_workers: Option[UInt64],
-  time_limit_ms: UInt64,
+  time_limit_ms: UInt32,
 ) -> Result[List[TestResult], String]
   uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks, capabilities.System
 {
@@ -477,7 +501,7 @@ internal fn run_all_tests(
 fn run_workers(
   cases: List[discovery.IntegrationTest],
   requested_workers: Option[UInt64],
-  time_limit_ms: UInt64,
+  time_limit_ms: UInt32,
   directory: files.Path,
 ) -> Result[List[TestResult], String]
   uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks, capabilities.System
@@ -487,7 +511,7 @@ fn run_workers(
     return Ok([])
   }
   let standard = prepare_standard()?
-  let compiler = c_compiler.find(files.temporary_root(), x86_64_level.default, touch_time: Some(Clock.now()))?
+  let compiler = c_compiler.find(files.temporary_root(), requested_system: None, x86_64_level.default, touch_time: Some(Clock.now()))?
   let available_workers = match requested_workers {
     Some(count) => ordering.max(count, 1)
     None => ordering.max(Environment.platform().processor_count, 1)

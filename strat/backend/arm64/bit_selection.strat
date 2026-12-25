@@ -1,0 +1,373 @@
+use backend.arm64.bitfields
+use backend.arm64.demands
+use backend.arm64.machine
+use backend.arm64.value_definitions
+use backend.meaning
+use backend.registers
+use backend.rules.bits
+use backend.scalar
+use backend.ssa
+use standard.numbers.integers
+
+let and: UInt32 = 0x0A00_0000
+internal let exclusive_or: UInt32 = 0x4A00_0000
+let invert_second_operand: UInt32 = 0x0020_0000
+
+fn find_complement(values: value_definitions.Values, width: scalar.Width, value: ssa.ValueId) -> Option[ssa.ValueId]
+  requires values.knows(value)
+  ensures forall value: ssa.ValueId in result => values.knows(value)
+{
+  if value_definitions.is_narrow(width) || !values.has_one_user(value) {
+    return None
+  }
+  let all_ones = meaning.maximum_of(width)
+  match values.operation(value) {
+    Some(Unary(operator: OnInteger(operator: Complement, width: complement_width), value: operand)) if complement_width == width =>
+      Some(operand)
+    Some(Binary(operator: OnIntegers(operator: ExclusiveOr, width: xor_width), left, right)) if xor_width == width => {
+      if values.integer_constant(right) == Some(all_ones) {
+        Some(left)
+      } else if values.integer_constant(left) == Some(all_ones) {
+        Some(right)
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+internal fn select_extraction(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  field: bitfields.Field,
+)
+  requires forall value: ssa.ValueId in field => values.knows(value)
+{
+  let source = demands.use_value(values, mut supply, mut code, field.source)
+  let highest = field.start + field.length - 1
+  mut code.push(
+    machine.unary(demands.encode_field(machine.unsigned_field, machine.operand_size(width), lowest: field.start, highest), destination, source),
+  )
+}
+
+fn encode_placement(bits: UInt32, width: scalar.Width, field: bitfields.Field) -> UInt32 {
+  let size = machine.operand_size(width)
+  let bit_count = 8 * machine.size_width(size).bytes()
+  demands.encode_field(bits, size, lowest: (bit_count - field.start % bit_count) % bit_count, highest: field.length - 1)
+}
+
+internal fn select_mask(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+)
+  requires values.knows(left) && values.knows(right)
+{
+  if values.integer_constant(right) is Some(mask) {
+    if bitfields.find_masked_extraction(values, width, masked: left, mask) is Some(field) {
+      select_extraction(values, mut supply, mut code, width, destination, field)
+      return
+    }
+    if bitfields.find_masked_placement(values, width, masked: left, mask) is Some(field) {
+      let source = demands.use_value(values, mut supply, mut code, field.source)
+      mut code.push(machine.unary(encode_placement(machine.unsigned_field, width, field), destination, source))
+      return
+    }
+  }
+  select_logical(values, mut supply, mut code, and, machine.and_immediate, width, destination, left, right)
+}
+
+internal fn select_union(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+)
+  requires values.knows(left) && values.knows(right)
+{
+  if bitfields.find_insertion(values, width, left, right) is Some((target, field)) {
+    let tied = registers.Operand.Tied(input: demands.use_value(values, mut supply, mut code, target), output: destination)
+    let source = demands.use_value(values, mut supply, mut code, field.source)
+    mut code.push(
+      machine.encode_parts(
+        encode_placement(machine.insert_field, width, field),
+        [machine.Part(operand: tied, shift: machine.destination_field), machine.reads(source, machine.first_field)],
+        reference: None,
+      ),
+    )
+    return
+  }
+  select_logical(values, mut supply, mut code, machine.or, machine.or_immediate, width, destination, left, right)
+}
+
+internal fn select_logical(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  register_bits: UInt32,
+  immediate_bits: UInt32,
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+)
+  requires values.knows(left) && values.knows(right)
+{
+  let size = machine.operand_size(width)
+  if values.integer_constant(right) is Some(constant) && machine.encode_logical_immediate(constant, size) is Some(immediate) {
+    let source = demands.use_value(values, mut supply, mut code, left)
+    mut code.push(machine.unary(size.bits() | immediate_bits | immediate, destination, source))
+    return
+  }
+  if find_complement(values, width, right) is Some(inverted) {
+    demands.select_registers(
+      values,
+      mut supply,
+      mut code,
+      bits: register_bits | invert_second_operand,
+      width,
+      destination,
+      left,
+      right: inverted,
+    )
+    return
+  }
+  if find_complement(values, width, left) is Some(inverted) {
+    demands.select_registers(
+      values,
+      mut supply,
+      mut code,
+      bits: register_bits | invert_second_operand,
+      width,
+      destination,
+      left: right,
+      right: inverted,
+    )
+    return
+  }
+  let is_swapped = demands.find_shifted_operand(values, width, left) is Some(_)
+  demands.select_registers(
+    values,
+    mut supply,
+    mut code,
+    bits: register_bits,
+    width,
+    destination,
+    left: if is_swapped { right } else { left },
+    right: if is_swapped { left } else { right },
+  )
+}
+
+internal type Shift = Left | RightUnsigned | RightSigned
+
+fn select_constant_shift(
+  code: mut List[machine.Instruction],
+  shift: Shift,
+  size: machine.OperandSize,
+  destination: registers.VirtualRegister,
+  source: registers.VirtualRegister,
+  amount: UInt64,
+)
+  requires amount < 8 * machine.size_width(size).bytes()
+{
+  let bit_count = 8 * machine.size_width(size).bytes()
+  let bits = match shift {
+    Left =>
+      demands.encode_field(machine.unsigned_field, size, lowest: (bit_count - amount) % bit_count, highest: bit_count - 1 - amount)
+    RightUnsigned => demands.encode_field(machine.unsigned_field, size, lowest: amount, highest: bit_count - 1)
+    RightSigned => demands.encode_field(machine.signed_field, size, lowest: amount, highest: bit_count - 1)
+  }
+  mut code.push(machine.unary(bits, destination, source))
+}
+
+fn find_unmasked(values: value_definitions.Values, width: scalar.Width, amount: ssa.ValueId) -> ssa.ValueId
+  requires values.knows(amount)
+  ensures result.index <= amount.index
+{
+  bits.find_amount(
+    width, amount, operation_of: fn(value) { copy values.operation(value) },
+    constant_of: fn(value) { values.integer_constant(value) }, is_used_once: fn(value) { values.has_one_user(value) },
+  )
+}
+
+fn use_shift_amount(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  width: scalar.Width,
+  amount: ssa.ValueId,
+) -> registers.VirtualRegister
+  requires values.knows(amount)
+{
+  let register = demands.use_value(values, mut supply, mut code, value: find_unmasked(values, width, amount))
+  if !value_definitions.is_narrow(width) {
+    return register
+  }
+  let remainder = mut supply.add_general()
+  let highest: UInt64 = if width is Bits8 { 2 } else { 3 }
+  mut code.push(
+    machine.unary(
+      demands.encode_field(machine.unsigned_field, machine.OperandSize.Word32, lowest: 0, highest),
+      destination: remainder,
+      source: register,
+    ),
+  )
+  remainder
+}
+
+internal fn select_shift(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  shift: Shift,
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+)
+  requires values.knows(left) && values.knows(right)
+{
+  let size = machine.operand_size(width)
+  let signedness = if shift is RightSigned { scalar.Signedness.Signed } else { scalar.Signedness.Unsigned }
+  let source = demands.use_extended(values, mut supply, mut code, signedness, width, value: left)
+  if values.integer_constant(right) is Some(constant) {
+    let amount = constant % (8 * width.bytes())
+    if amount < 8 * machine.size_width(size).bytes() {
+      select_constant_shift(mut code, shift, size, destination, source, amount)
+      return
+    }
+  }
+  let amount = use_shift_amount(values, mut supply, mut code, width, amount: right)
+  let bits = match shift {
+    Left => machine.shift_left
+    RightUnsigned => machine.shift_right_unsigned
+    RightSigned => machine.shift_right_signed
+  }
+  mut code.push(machine.binary(size.bits() | bits, destination, first: source, second: amount))
+}
+
+internal fn select_rotation(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+)
+  requires values.knows(left) && values.knows(right)
+{
+  let bit_count = 8 * width.bytes()
+  let source = demands.use_value(values, mut supply, mut code, left)
+  if !value_definitions.is_narrow(width) {
+    let size = machine.operand_size(width)
+    if values.integer_constant(right) is Some(constant) {
+      let amount = (bit_count - constant % bit_count) % bit_count
+      let bits = demands.encode_field(machine.extract, size, lowest: 0, highest: amount)
+      mut code.push(machine.binary(bits, destination, first: source, second: source))
+      return
+    }
+    let amount = demands.use_value(values, mut supply, mut code, find_unmasked(values, width, right))
+    let negated = mut supply.add_general()
+    mut code.push(machine.encode_parts(machine.negate, [machine.writes(negated), machine.reads(amount, machine.second_field)], reference: None))
+    mut code.push(machine.binary(size.bits() | machine.rotate_right, destination, first: source, second: negated))
+    return
+  }
+  let doubled = mut supply.add_general()
+  mut code.push(machine.binary(machine.or | demands.encode_shift(bit_count), destination: doubled, first: source, second: source))
+  if values.integer_constant(right) is Some(constant) {
+    let lowest = bit_count - constant % bit_count
+    mut code.push(
+      machine.unary(
+        demands.encode_field(machine.unsigned_field, machine.OperandSize.Word32, lowest, highest: lowest + bit_count - 1),
+        destination,
+        source: doubled,
+      ),
+    )
+    return
+  }
+  let amount = use_shift_amount(values, mut supply, mut code, width, amount: right)
+  let limit = demands.load_integer(mut supply, mut code, bits: bit_count)
+  let distance = mut supply.add_general()
+  mut code.push(machine.binary(machine.subtract, destination: distance, first: limit, second: amount))
+  mut code.push(machine.binary(machine.shift_right_unsigned, destination, first: doubled, second: distance))
+}
+
+internal fn select_integer_unary(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  operator: meaning.IntegerUnary,
+  width: scalar.Width,
+  destination: registers.VirtualRegister,
+  value: ssa.ValueId,
+)
+  requires values.knows(value)
+{
+  let source = demands.use_value(values, mut supply, mut code, value)
+  let size = machine.operand_size(width)
+  let bit_count = 8 * width.bytes()
+  match operator {
+    Complement => {
+      if machine.encode_logical_immediate(meaning.maximum_of(width), size) is Some(immediate) {
+        mut code.push(machine.unary(machine.exclusive_or_immediate | immediate, destination, source))
+      } else {
+        mut code.push(
+          machine.encode_parts(size.bits() | machine.complement, [machine.writes(destination), machine.reads(source, machine.second_field)], reference: None),
+        )
+      }
+    }
+    LeadingZeros => {
+      let result = demands.choose_result(mut supply, width, destination)
+      mut code.push(machine.unary(size.bits() | machine.count_leading_zeros, destination: result, source))
+      if bit_count < 32 {
+        let excess = integers.from_integer[UInt32, UInt64](32 - bit_count) << 10
+        mut code.push(machine.unary(machine.subtract_small_immediate | excess, destination, source: result))
+      }
+    }
+    TrailingZeros => {
+      let bounded = if value_definitions.is_narrow(width) && machine.encode_logical_immediate(1 << bit_count, size) is Some(limit) {
+        let guarded = mut supply.add_general()
+        mut code.push(machine.unary(machine.or_immediate | limit, destination: guarded, source))
+        guarded
+      } else {
+        source
+      }
+      let reversed = mut supply.add_general()
+      mut code.push(machine.unary(size.bits() | machine.reverse_bits, destination: reversed, source: bounded))
+      mut code.push(machine.unary(size.bits() | machine.count_leading_zeros, destination, source: reversed))
+    }
+    CountOnes => {
+      let vector = mut supply.add(registers.RegisterClass.FloatingPoint)
+      let counts = mut supply.add(registers.RegisterClass.FloatingPoint)
+      let total = mut supply.add(registers.RegisterClass.FloatingPoint)
+      mut code.push(machine.unary(machine.move_word_to_double, destination: vector, source))
+      mut code.push(machine.unary(machine.count_byte_ones, destination: counts, source: vector))
+      mut code.push(machine.unary(machine.sum_bytes, destination: total, source: counts))
+      mut code.push(machine.unary(machine.move_single_to_word, destination, source: total))
+    }
+    SwapBytes => {
+      let bits = match width {
+        Bits8 => {
+          mut code.push(demands.copy_register(destination, source))
+          return
+        }
+        Bits16 => machine.reverse_halfword_bytes
+        Bits32 => machine.reverse_word_bytes
+        Bits64 => machine.reverse_doubleword_bytes
+      }
+      mut code.push(machine.unary(bits, destination, source))
+    }
+  }
+}

@@ -13,13 +13,13 @@ curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | 
 `install.sh` downloads the latest release from GitHub, checks the archive
 against the release's `SHA256SUMS`, and installs the compiler as
 `~/.strat/bin/strat` and its standard library under
-`~/.strat/share/strat/standard`. Releases are built for Linux on x86-64 and
-macOS on ARM64. Put `~/.strat/bin` on `PATH`.
+`~/.strat/share/strat/standard`. Releases are built for Linux on x86-64,
+with glibc 2.34 or later, and macOS on ARM64. Put `~/.strat/bin` on `PATH`.
 
-| Option | Variable | Default |
-|---|---|---|
-| `--version TAG` | `STRAT_VERSION` | The latest release |
-| `--prefix DIRECTORY` | `STRAT_HOME` | `~/.strat` |
+| Option | Default |
+|---|---|
+| `--version TAG` | The latest release |
+| `--prefix DIRECTORY` | `STRAT_HOME`, else `~/.strat` |
 
 Pass an option to the piped script after `sh -s --`:
 
@@ -44,11 +44,16 @@ checkout's root:
 strat build --skip-proofs -C strat/driver
 ```
 
-`strat` uses the standard library installed beside it, unless
-`STRAT_STANDARD` names another, so the released compiler builds with the
-standard library that it was released with. The compiler is written to
-`strat/driver/driver`, which has no standard library beside it: run it from
-the checkout's root with `STRAT_STANDARD=standard` to give it the checkout's.
+A compiler at `PREFIX/bin` uses the standard library at
+`PREFIX/share/strat/standard`, so the released compiler builds with the
+standard library that it was released with. To build a compiler that uses the
+checkout's standard library, link the library into a prefix of its own:
+
+```sh
+tools/make-toolchain-prefix.sh _build/toolchain
+strat install --skip-proofs --root _build/toolchain --name strat strat/driver
+```
+
 `--skip-proofs` skips the proofs, which `strat check -C strat/driver` runs.
 CI builds the compiler the same way, from the latest release.
 
@@ -68,6 +73,10 @@ supply macOS runners, run `release.sh` on an Apple Silicon Mac:
 an existing run for an already-pushed tag), publishes the release via
 `tools/release/publish.sh`, and installs it with `install.sh`.
 
+`tools/release/check_glibc.sh` rejects a Linux compiler that requires a glibc
+newer than 2.34. CI runs it on each pull request, and `package.sh` runs it on
+each Linux release.
+
 Before publication, both paths run CI on `main` with the Linux archive
 and verify its checksum. CI saves the code databases for the stage1 build,
 compiler proofs, compiler tests, and integration runner. A push to `main`
@@ -75,7 +84,7 @@ does not cancel this run. Publication waits for all four caches.
 
 ## The site
 
-`site/build.sh` builds the site of [strat-lang.com](https://strat-lang.com)
+`site/build.sh` builds the site of [strat-lang.org](https://strat-lang.org)
 into `site/_build` with pandoc 3.14, which `PANDOC` names when it is not on
 `PATH`. The script renders `site/index.md` as the home page, GUIDE.md as
 `guide.html`, and `site/not_found.md` as `404.html`, the response to a missing
@@ -100,7 +109,8 @@ The Site workflow builds the site for each pull request that changes `site/`,
 GUIDE.md, or the workflow. A push of such a change to `main` uploads the site
 to the S3 bucket that the repository variable `S3_BUCKET` names and
 invalidates the CloudFront distribution that `CLOUDFRONT_DISTRIBUTION_ID`
-names.
+names. The distribution's `strat-lang-redirect` function redirects
+strat-lang.com and the `www` hosts to strat-lang.org.
 
 CI runs for a change to `site/*.md`, because it checks the pages' Strat
 blocks. It skips a change that edits only the other files of `site/`.
@@ -119,10 +129,13 @@ blocks. It skips a change that edits only the other files of `site/`.
 | `tools/strat-doctest/` | Writes each Strat block of Markdown documents as a package for `strat test` |
 | `tools/strat-format/` | Formats Strat source |
 | `tools/strat-lint/` | Reports lint findings and fixes them |
+| `tools/strat-recheck/` | Checks each definition by itself against the code database and compares the result with the full check |
 | `tools/strat-show/` | Prints the signatures of a package, module, type, or definition |
+| `tools/make-toolchain-prefix.sh` | Links the checkout's standard library into a prefix for a compiler or a tool built from the checkout |
+| `tools/macos-sysroot/` | The headers and the stub of `libSystem` that build programs for macOS on another system |
 | `tools/release/` | Shared archive packaging and GitHub release publishing scripts |
 | `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
-| `site/` | The pages of strat-lang.com and the script that builds them |
+| `site/` | The pages of strat-lang.org and the script that builds them |
 | `install.sh` | Installs a release |
 | `release.sh` | Cuts a release using a local `macos-arm64` build and CI's `linux-x86_64` build |
 | [GUIDE.md](GUIDE.md) | A guide to writing Strat |

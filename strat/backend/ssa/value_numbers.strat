@@ -1,0 +1,648 @@
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.compaction
+use backend.ssa.dominance
+use backend.ssa.graph
+use backend.ssa.graph_walks
+use backend.ssa.lowered_forms
+use standard.specification
+
+internal transparent proof fn numbers_refer_below(numbers: List[Option[ssa.ValueId]], count: UInt64) -> Bool {
+  forall i in 0..numbers.length() => numbers[i] is Some(number) ==> number.index < count
+}
+
+internal type NumberedValues(numbers: List[Option[ssa.ValueId]], values: List[ssa.Value])
+
+internal transparent proof fn is_well_numbered(numbered: NumberedValues, header: ssa.Header) -> Bool {
+  ssa.values_are_ordered(numbered.values)
+    && lowered_forms.have_scalar_types(numbered.values)
+    && ssa.slot_addresses_name_slots(numbered.values, count: header.slots.length())
+    && ssa.symbol_addresses_name_referents(numbered.values, count: header.referents.length())
+    && numbers_refer_below(numbered.numbers, count: numbered.values.length())
+}
+
+internal fn NumberedValues.empty(count: UInt64, proof header: ssa.Header) -> NumberedValues
+  ensures result.numbers.length() == count && is_well_numbered(result, header)
+{
+  NumberedValues(numbers: List.filled(None, count), values: List.with_capacity(count))
+}
+
+theorem listed_operands_are_numbered(numbers: List[Option[ssa.ValueId]], operation: ssa.Operation, count: UInt64)
+  requires forall i in 0..ssa.operation_operands_of(operation).length() =>
+    is_numbered(numbers, ssa.operation_operands_of(operation)[i], count)
+  ensures operands_are_numbered(numbers, operation, count)
+{
+  let operands = ssa.operation_operands_of(operation)
+  match operation {
+    Constant(..) | SymbolAddress(..) | SlotAddress(_) | VectorConstant(..) => {}
+    Unary(..) | Convert(..) | VectorUnary(..) => {
+      assert is_numbered(numbers, operands[0], count)
+    }
+    Binary(..) | Compare(..) | ElementAddress(..) | VectorBinary(..) => {
+      assert is_numbered(numbers, operands[0], count)
+      assert is_numbered(numbers, operands[1], count)
+    }
+    FusedMultiplyAdd(..) | Select(..) => {
+      assert is_numbered(numbers, operands[0], count)
+      assert is_numbered(numbers, operands[1], count)
+      assert is_numbered(numbers, operands[2], count)
+    }
+  }
+}
+
+internal fn NumberedValues.add(mut self, value: ssa.ValueId, definition: own ssa.Value, proof header: ssa.Header) -> ssa.ValueId
+  requires value.index < self.numbers.length() && is_well_numbered(self, header)
+  requires lowered_forms.has_scalar_type(definition)
+  requires definition is Computed(operation) ==> ssa.operation_refers_below(operation, count: self.values.length())
+  requires definition is Computed(SlotAddress(slot)) ==> slot.index < header.slots.length()
+  requires definition is Computed(SymbolAddress(referent, ..)) ==> referent.index < header.referents.length()
+  ensures is_well_numbered(self, header) && self.numbers.length() == old(self).numbers.length()
+  ensures is_numbered(self.numbers, value, count: self.values.length())
+  ensures result.index < self.values.length() && old(self).values.length() < self.values.length()
+  ensures forall other: ssa.ValueId =>
+    is_numbered(old(self).numbers, other, count: old(self).values.length()) ==>
+      is_numbered(self.numbers, other, count: self.values.length())
+{
+  let number = ssa.ValueId(self.values.length())
+  mut self.values.push(own definition)
+  self.numbers[value.index] = Some(number)
+  number
+}
+
+internal fn NumberedValues.define(
+  mut self,
+  value: ssa.ValueId,
+  operation: ssa.Operation,
+  proof header: ssa.Header,
+)
+  requires value.index < self.numbers.length() && is_well_numbered(self, header)
+  requires operands_are_numbered(self.numbers, operation, count: self.values.length())
+  requires lowered_forms.has_scalar_type(ssa.Value.Computed(operation))
+  requires operation is SlotAddress(slot) ==> slot.index < header.slots.length()
+  requires operation is SymbolAddress(referent, ..) ==> referent.index < header.referents.length()
+  ensures is_well_numbered(self, header) && self.numbers.length() == old(self).numbers.length()
+  ensures is_numbered(self.numbers, value, count: self.values.length())
+  ensures forall other: ssa.ValueId =>
+    is_numbered(old(self).numbers, other, count: old(self).values.length()) ==>
+      is_numbered(self.numbers, other, count: self.values.length())
+{
+  let renumbered = renumber_operation(self.numbers, operation, count: self.values.length())
+  let _ = mut self.add(value, ssa.Value.Computed(own renumbered), header)
+}
+
+fn join_demand_points(dominators: dominance.Dominators, block_ends: List[UInt64], first: dominance.Point, second: dominance.Point) -> dominance.Point
+  requires dominators.block_count() == block_ends.length()
+  requires first.block.index < dominators.block_count() && second.block.index < dominators.block_count()
+  ensures result.block.index < dominators.block_count()
+{
+  if first.block == second.block { return if first.position < second.position { first } else { second } }
+  let dominator = dominators.join(first.block, second.block)
+  if dominator == first.block {
+    first
+  } else if dominator == second.block {
+    second
+  } else {
+    dominance.Point(block: dominator, position: block_ends[dominator.index])
+  }
+}
+
+fn record_demand(
+  demands: mut List[Option[dominance.Point]],
+  dominators: dominance.Dominators,
+  block_ends: List[UInt64],
+  value: ssa.ValueId,
+  point: dominance.Point,
+)
+  requires dominators.block_count() == block_ends.length()
+  requires point.block.index < dominators.block_count()
+  requires forall i in 0..demands.length() => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
+  ensures demands.length() == old(demands).length()
+  ensures forall i in 0..demands.length() => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
+{
+  if value.index >= demands.length() {
+    return
+  }
+  let combined = match demands[value.index] {
+    Some(existing) => join_demand_points(dominators, block_ends, existing, point)
+    None => point
+  }
+  demands[value.index] = Some(combined)
+}
+
+fn choose_schedule_point(
+  flow: graph.Graph, block_ends: List[UInt64], home: Option[dominance.Point], demanded: dominance.Point,
+) -> dominance.Point
+  requires flow.block_count() == block_ends.length() && demanded.block.index < flow.block_count()
+  ensures result.block.index < flow.block_count()
+{
+  let Some(earliest) = home else { return demanded }
+  let block = flow.find_shallowest_block(latest: demanded.block, earliest: earliest.block)
+  if block == demanded.block { demanded } else { dominance.Point(block, position: block_ends[block.index]) }
+}
+
+fn find_demands(
+  draft: ssa.Draft,
+  homes: List[Option[dominance.Point]],
+  order: List[ssa.ValueId],
+  flow: graph.Graph,
+) -> List[Option[dominance.Point]]
+  requires homes.length() == draft.values.length()
+  requires ssa.all_below(order, count: draft.values.length()) && flow.block_count() == draft.blocks.length()
+  ensures result.length() == draft.values.length()
+{
+  let count = draft.values.length()
+  let dominators = flow.dominators()
+  var block_ends: List[UInt64] = List.with_capacity(draft.blocks.length())
+  for index in 0..draft.blocks.length()
+    invariant block_ends.length() == index
+  {
+    mut block_ends.push(draft.blocks[index].steps.length())
+  }
+  var demands: List[Option[dominance.Point]] = List.filled(None, count)
+  for block_index in 0..draft.blocks.length()
+    invariant demands.length() == count
+    invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
+  {
+    let block = draft.blocks[block_index]
+    for position in 0..block.steps.length()
+      invariant demands.length() == count
+      invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
+    {
+      let step = block.steps[position]
+      if !(step is Assume(..)) {
+        let point = dominance.Point(block: ssa.BlockId(block_index), position)
+        for operand_index in 0..step.operand_count()
+          invariant demands.length() == count
+          invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
+        {
+          let operand = step.operand(operand_index)
+          record_demand(mut demands, dominators, block_ends, operand, point)
+        }
+      }
+    }
+    let end = dominance.Point(block: ssa.BlockId(block_index), position: block_ends[block_index])
+    for operand_index in 0..block.terminator.operand_count()
+      invariant demands.length() == count
+      invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
+    {
+      let operand = block.terminator.operand(operand_index)
+      record_demand(mut demands, dominators, block_ends, operand, end)
+    }
+    for edge_position in 0..block.terminator.edge_count()
+      invariant demands.length() == count
+      invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
+    {
+      let edge = block.terminator.edge(edge_position)
+      for argument in edge.arguments
+        invariant demands.length() == count
+        invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
+      {
+        record_demand(mut demands, dominators, block_ends, argument, end)
+      }
+    }
+  }
+  for offset in 0..order.length()
+    invariant demands.length() == count
+    invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
+  {
+    let value_index = order[order.length() - 1 - offset].index
+    if draft.values[value_index] is Computed(operation) && demands[value_index] is Some(user_point) {
+      let scheduled = choose_schedule_point(flow, block_ends, homes[value_index], demanded: user_point)
+      demands[value_index] = Some(scheduled)
+      for operand_index in 0..operation.operand_count()
+        invariant demands.length() == count
+        invariant forall i in 0..count => demands[i] is Some(placed) ==> placed.block.index < dominators.block_count()
+      {
+        let operand = operation.operand(operand_index)
+        record_demand(mut demands, dominators, block_ends, operand, scheduled)
+      }
+    }
+  }
+  own demands
+}
+
+internal type UseMultiplicity =
+  | Unused
+  | Single
+  | Multiple
+
+fn UseMultiplicity.record(self) -> UseMultiplicity {
+  match self {
+    Unused => UseMultiplicity.Single
+    Single | Multiple => UseMultiplicity.Multiple
+  }
+}
+
+type ValueUses(total: List[UseMultiplicity], has_computed_use: List[Bool])
+
+fn count_uses(draft: ssa.Draft) -> ValueUses
+  ensures result.total.length() == draft.values.length()
+  ensures result.has_computed_use.length() == draft.values.length()
+{
+  let count = draft.values.length()
+  var total: List[UseMultiplicity] = List.filled(UseMultiplicity.Unused, count)
+  var has_computed_use: List[Bool] = List.filled(false, count)
+  for value in draft.values
+    invariant total.length() == count && has_computed_use.length() == count
+  {
+    if value is Computed(operation) {
+      for operand_index in 0..operation.operand_count()
+        invariant total.length() == count && has_computed_use.length() == count
+      {
+        let operand = operation.operand(operand_index)
+        if operand.index < count {
+          total[operand.index] = total[operand.index].record()
+          has_computed_use[operand.index] = true
+        }
+      }
+    }
+  }
+  for block in draft.blocks
+    invariant total.length() == count && has_computed_use.length() == count
+  {
+    for step in block.steps
+      invariant total.length() == count && has_computed_use.length() == count
+    {
+      if !(step is Assume(..)) {
+        for operand_index in 0..step.operand_count()
+          invariant total.length() == count && has_computed_use.length() == count
+        {
+          let operand = step.operand(operand_index)
+          let operand = step.operand(operand_index)
+          if operand.index < count {
+            total[operand.index] = total[operand.index].record()
+          }
+        }
+      }
+    }
+    for operand_index in 0..block.terminator.operand_count()
+      invariant total.length() == count && has_computed_use.length() == count
+    {
+      let operand = block.terminator.operand(operand_index)
+      if operand.index < count {
+        total[operand.index] = total[operand.index].record()
+      }
+    }
+    for edge_position in 0..block.terminator.edge_count()
+      invariant total.length() == count && has_computed_use.length() == count
+    {
+      let edge = block.terminator.edge(edge_position)
+      for argument in edge.arguments
+        invariant total.length() == count && has_computed_use.length() == count
+      {
+        if argument.index < count {
+          total[argument.index] = total[argument.index].record()
+        }
+      }
+    }
+  }
+  ValueUses(own total, own has_computed_use)
+}
+
+type TreeProfile(heights: List[UInt64], has_shared: List[Bool])
+
+fn compute_tree_profile(
+  values: List[ssa.Value],
+  order: List[ssa.ValueId],
+  uses: ValueUses,
+) -> TreeProfile
+  requires uses.total.length() == values.length() && uses.has_computed_use.length() == values.length()
+  requires ssa.all_below(order, count: values.length())
+  ensures result.heights.length() == values.length() && result.has_shared.length() == values.length()
+  ensures forall i in 0..result.heights.length() => result.heights[i] <= order.length()
+{
+  let count = values.length()
+  var heights: List[UInt64] = List.filled(0, count)
+  var has_shared: List[Bool] = List.filled(false, count)
+  for index in 0..order.length()
+    invariant heights.length() == count && has_shared.length() == count
+    invariant forall i in 0..count => heights[i] <= index
+  {
+    let value_index = order[index].index
+    if values[value_index] is Computed(operation)
+      && !(operation is Constant(..) | SlotAddress(_) | SymbolAddress(..))
+    {
+      var shared = uses.total[value_index] is Multiple && uses.has_computed_use[value_index]
+      var deepest: UInt64 = 0
+      for operand_index in 0..operation.operand_count()
+        invariant deepest <= index
+      {
+        let operand = operation.operand(operand_index)
+        if operand.index < count {
+          if has_shared[operand.index] {
+            shared = true
+          } else if heights[operand.index] > deepest {
+            deepest = heights[operand.index]
+          }
+        }
+      }
+      has_shared[value_index] = shared
+      heights[value_index] = deepest + 1
+    }
+  }
+  TreeProfile(own heights, own has_shared)
+}
+
+type ScheduleRank(is_unplaced: Bool, block: UInt64, position: UInt64, priority: UInt64, value: UInt64)
+
+fn order_by_schedule(demands: List[Option[dominance.Point]], profile: TreeProfile, max_height: UInt64) -> List[ScheduleRank]
+  requires demands.length() == profile.heights.length() && demands.length() == profile.has_shared.length()
+  requires forall i in 0..profile.heights.length() => profile.heights[i] <= max_height
+  ensures result.length() == demands.length()
+  ensures forall i in 0..result.length() => result[i].value < demands.length()
+{
+  let count = demands.length()
+  var ranks: List[ScheduleRank] = List.with_capacity(count)
+  for index in 0..count
+    invariant ranks.length() == index
+    invariant forall i in 0..index => ranks[i].value < count
+  {
+    let priority = if profile.has_shared[index] { max_height } else { max_height - profile.heights[index] }
+    let entry = match demands[index] {
+      Some(point) => ScheduleRank(is_unplaced: false, block: point.block.index, position: point.position, priority, value: index)
+      None => ScheduleRank(is_unplaced: true, block: 0, position: 0, priority, value: index)
+    }
+    mut ranks.push(entry)
+  }
+  proof let listed = ranks
+  mut ranks.sort()
+  proof {
+    specification.elements_of_a_permutation(listed.model(), ranks.model())
+    assert forall i in 0..ranks.length() =>
+      {
+        assert listed.model().contains(ranks.model()[i])
+        ranks[i].value < count
+      }
+  }
+  own ranks
+}
+
+fn NumberedValues.has_number(self, value: ssa.ValueId) -> Bool
+  ensures result == is_numbered(self.numbers, value, count: self.values.length())
+  cost time O(1)
+  cost allocations == 0
+{
+  value.index < self.numbers.length()
+    && self.numbers[value.index] is Some(number)
+    && number.index < self.values.length()
+}
+
+theorem operations_have_three_operands_at_most(operation: ssa.Operation)
+  ensures ssa.operation_operands_of(operation).length() <= 3
+{
+}
+
+fn list_dependencies(values: List[ssa.Value], value: ssa.ValueId) -> List[ssa.ValueId]
+  ensures result.length() <= 3
+{
+  let Some(Computed(operation)) = values.get(value.index) else { return [] }
+  proof { operations_have_three_operands_at_most(operation) }
+  List.generate(operation.operand_count(), fn(position) { operation.operand(position) })
+}
+
+type ConditionGroups(
+  selects: graph_walks.Links[ssa.ValueId],
+  is_listed: List[Bool],
+  points: List[Option[dominance.Point]],
+)
+
+fn group_by_condition(values: List[ssa.Value], points: own List[Option[dominance.Point]]) -> ConditionGroups {
+  let count = values.length()
+  var selects: graph_walks.Links[ssa.ValueId] = graph_walks.Links.over(count)
+  for distance in 0..count
+    invariant selects.owner_count() == count
+  {
+    let index = count - 1 - distance
+    if values[index] is Computed(Select(condition, ..)) && condition.index < count {
+      mut selects.add(condition.index, ssa.ValueId(index))
+    }
+  }
+  ConditionGroups(own selects, is_listed: List.filled(false, count), own points)
+}
+
+fn ConditionGroups.list_with(
+  mut self,
+  values: List[ssa.Value],
+  states: mut List[compaction.NumberingState],
+  listed: mut List[ssa.ValueId],
+  value: ssa.ValueId,
+)
+  requires ssa.all_below(listed, count: states.length())
+  ensures states.length() == old(states.length()) && ssa.all_below(listed, count: states.length())
+  ensures compaction.count_unseen(states.model()) <= old(compaction.count_unseen(states.model()))
+{
+  let Some(Computed(Select(condition, ..))) = values.get(value.index) else { return }
+  if condition.index >= self.is_listed.length() || self.is_listed[condition.index] { return }
+  if condition.index >= self.selects.owner_count() { return }
+  self.is_listed[condition.index] = true
+  for other in self.selects.list(condition.index)
+    invariant states.length() == old(states.length()) && ssa.all_below(listed, count: states.length())
+    invariant compaction.count_unseen(states.model()) <= old(compaction.count_unseen(states.model()))
+  {
+    if other.index >= states.length() || !(states[other.index] is Unseen) { continue }
+    if self.points.get(other.index) != self.points.get(value.index) { continue }
+    let Some(Computed(Select(yes, no, ..))) = values.get(other.index) else { continue }
+    if ![yes, no].all(fn(arm) { ssa.constant_of(values, arm) is Some(_) || states.get(arm.index) is Some(Numbered) }) { continue }
+    for ready in [yes, no, other]
+      invariant states.length() == old(states.length()) && ssa.all_below(listed, count: states.length())
+      invariant compaction.count_unseen(states.model()) <= old(compaction.count_unseen(states.model()))
+    {
+      if ready.index < states.length() && states[ready.index] is Unseen {
+        states[ready.index] = compaction.NumberingState.Numbered
+        mut listed.push(ready)
+      }
+    }
+  }
+}
+
+type Preferences(shape: TreeProfile, groups: ConditionGroups)
+
+fn append_after_dependencies(
+  states: mut List[compaction.NumberingState],
+  listed: mut List[ssa.ValueId],
+  root: ssa.ValueId,
+  values: List[ssa.Value],
+  preferences: mut Option[Preferences],
+)
+  requires ssa.all_below(listed, count: states.length())
+  ensures states.length() == old(states.length()) && ssa.all_below(listed, count: states.length())
+{
+  var pending = [root]
+  while mut pending.try_pop() is Some(value)
+    invariant states.length() == old(states.length()) && ssa.all_below(listed, count: states.length())
+    decreases 5 * compaction.count_unseen(states.model()) + pending.length()
+  {
+    proof {
+      specification.sum_is_at_least_zero(states.model(), measure: fn(state) { if state is Unseen { 1 } else { 0 } })
+    }
+    if value.index >= states.length() || states[value.index] is Numbered { continue }
+    if states[value.index] is Open {
+      states[value.index] = compaction.NumberingState.Numbered
+      mut listed.push(value)
+      if mut preferences is Some(preferred) { mut preferred.groups.list_with(values, mut states, mut listed, value) }
+      continue
+    }
+    states[value.index] = compaction.NumberingState.Open
+    let named = list_dependencies(values, value)
+    let dependencies = match preferences {
+      Some(preferred) => order_dependencies(own named, preferred.shape)
+      None => own named
+    }
+    proof let base = pending.length()
+    mut pending.push(value)
+    for distance in 0..dependencies.length()
+      invariant pending.length() == base + 1 + distance
+    {
+      mut pending.push(dependencies[dependencies.length() - 1 - distance])
+    }
+  }
+}
+
+fn NumberedValues.number_after_dependencies(mut self, draft: ssa.Draft, value: ssa.ValueId)
+  requires value.index < draft.values.length()
+  requires self.numbers.length() == draft.values.length() && is_well_numbered(self, draft.header)
+  requires checker.names_known_parts(draft)
+  ensures self.numbers.length() == old(self).numbers.length() && is_well_numbered(self, draft.header)
+{
+  match draft.values[value.index] {
+    Computed(operation) => {
+      for position in 0..operation.operand_count()
+        invariant forall i in 0..position =>
+          is_numbered(self.numbers, ssa.operation_operands_of(operation)[i], count: self.values.length())
+      {
+        if !self.has_number(operation.operand(position)) { return }
+      }
+      proof { listed_operands_are_numbered(self.numbers, operation, self.values.length()) }
+      mut self.define(value, operation, draft.header)
+    }
+    Parameter(Contents(_)) | Output(Contents(_)) => {}
+    definition => {
+      let _ = mut self.add(value, copy definition, draft.header)
+    }
+  }
+}
+
+fn order_dependencies(dependencies: own List[ssa.ValueId], profile: TreeProfile) -> List[ssa.ValueId]
+  ensures result.length() == old(dependencies).length()
+{
+  if dependencies.any(fn(value) { profile.has_shared.get(value.index) != Some(false) }) { return own dependencies }
+  let height_of = fn(value: ssa.ValueId) { profile.heights.get(value.index).unwrap_or(0) }
+  var ordered = own dependencies
+  for end in 1..ordered.length()
+    invariant ordered.length() == old(dependencies).length()
+  {
+    var position = end
+    while position > 0 && height_of(ordered[position - 1]) < height_of(ordered[position])
+      invariant position <= end && ordered.length() == old(dependencies).length()
+      decreases position
+    {
+      let taller = ordered[position]
+      ordered[position] = ordered[position - 1]
+      ordered[position - 1] = taller
+      position -= 1
+    }
+  }
+  own ordered
+}
+
+internal fn number_by_schedule(function: checker.Function) -> NumberedValues
+  ensures is_well_numbered(result, function.draft().header)
+{
+  let draft = function.draft()
+  let count = draft.values.length()
+  var order: List[ssa.ValueId] = List.with_capacity(count)
+  var unordered: Option[Preferences] = None
+  var reached: List[compaction.NumberingState] = List.filled(compaction.NumberingState.Unseen, count)
+  for index in 0..count
+    invariant reached.length() == count && ssa.all_below(order, count)
+  {
+    append_after_dependencies(mut reached, mut order, root: ssa.ValueId(index), draft.values, mut unordered)
+  }
+  let demands = find_demands(draft, function.homes(), order, function.graph())
+  let shape = compute_tree_profile(draft.values, order, count_uses(draft))
+  let schedule = order_by_schedule(demands, shape, max_height: order.length())
+  var preferences = Some(Preferences(own shape, groups: group_by_condition(draft.values, points: own demands)))
+  var states: List[compaction.NumberingState] = List.filled(compaction.NumberingState.Unseen, count)
+  var listed: List[ssa.ValueId] = List.with_capacity(count)
+  for scheduled in schedule
+    invariant states.length() == count && ssa.all_below(listed, count)
+  {
+    append_after_dependencies(mut states, mut listed, root: ssa.ValueId(scheduled.value), draft.values, mut preferences)
+  }
+  var numbered = NumberedValues.empty(count, draft.header)
+  for index in 0..listed.length()
+    invariant numbered.numbers.length() == count && is_well_numbered(numbered, draft.header)
+  {
+    mut numbered.number_after_dependencies(draft, listed[index])
+  }
+  own numbered
+}
+
+internal transparent proof fn is_numbered(numbers: List[Option[ssa.ValueId]], value: ssa.ValueId, count: UInt64) -> Bool {
+  value.index < numbers.length() && numbers[value.index] is Some(number) && number.index < count
+}
+
+internal transparent proof fn operands_are_numbered(
+  numbers: List[Option[ssa.ValueId]],
+  operation: ssa.Operation,
+  count: UInt64,
+) -> Bool {
+  forall operand: ssa.ValueId in operation => is_numbered(numbers, operand, count)
+}
+
+internal fn number_of(numbers: List[Option[ssa.ValueId]], value: ssa.ValueId, proof count: UInt64) -> ssa.ValueId
+  requires is_numbered(numbers, value, count)
+  ensures result.index < count
+{
+  match numbers[value.index] {
+    Some(number) => number
+    None => unreachable
+  }
+}
+
+internal fn renumber_operation(numbers: List[Option[ssa.ValueId]], operation: ssa.Operation, proof count: UInt64) -> ssa.Operation
+  requires operands_are_numbered(numbers, operation, count)
+  ensures ssa.operation_refers_below(result, count)
+  ensures operation is SlotAddress(slot) ==> result == ssa.Operation.SlotAddress(slot)
+  ensures operation is SymbolAddress(..) ==> result == operation
+  ensures result is Constant(..) ==> result == operation
+  ensures result is SlotAddress(_) ==> operation is SlotAddress(_)
+  ensures result is SymbolAddress(..) ==> operation is SymbolAddress(..)
+{
+  match operation {
+    Constant(..) | SymbolAddress(..) | SlotAddress(_) | VectorConstant(..) => copy operation
+    Unary(operator, value) => ssa.Operation.Unary(operator, value: number_of(numbers, value, count))
+    Binary(operator, left, right) =>
+      ssa.Operation.Binary(operator, left: number_of(numbers, left, count), right: number_of(numbers, right, count))
+    FusedMultiplyAdd(precision, first, second, addend) => ssa.Operation.FusedMultiplyAdd(
+      precision,
+      first: number_of(numbers, first, count),
+      second: number_of(numbers, second, count),
+      addend: number_of(numbers, addend, count),
+    )
+    Compare(comparison, left, right) =>
+      ssa.Operation.Compare(comparison, left: number_of(numbers, left, count), right: number_of(numbers, right, count))
+    Convert(conversion, value) => ssa.Operation.Convert(conversion, value: number_of(numbers, value, count))
+    Select(type, condition, yes, no) => ssa.Operation.Select(
+      type,
+      condition: number_of(numbers, condition, count),
+      yes: number_of(numbers, yes, count),
+      no: number_of(numbers, no, count),
+    )
+    ElementAddress(base, index, stride, offset) => ssa.Operation.ElementAddress(
+      base: number_of(numbers, base, count),
+      index: number_of(numbers, index, count),
+      stride,
+      offset,
+    )
+    VectorUnary(operator, lane, width, value) =>
+      ssa.Operation.VectorUnary(operator, lane, width, value: number_of(numbers, value, count))
+    VectorBinary(operator, lane, width, left, right) => ssa.Operation.VectorBinary(
+      operator,
+      lane,
+      width,
+      left: number_of(numbers, left, count),
+      right: number_of(numbers, right, count),
+    )
+  }
+}

@@ -1,11 +1,21 @@
-use backend.emission
+use backend.emission.function_bodies
+use backend.examples
+use backend.linker
+use backend.meaning
 use backend.object
+use backend.object.definitions
+use backend.object.libraries
+use backend.optimization
+use backend.optimization.statics
 use backend.routines
+use backend.runtime
+use backend.scalar
 use backend.ssa
+use backend.ssa.checker
+use backend.ssa.drafting
 use backend.symbol
 use standard.environment
 use standard.files
-use standard.random
 use support.platform
 use support.x86_64_level
 
@@ -33,36 +43,51 @@ fn write_function(target: Target, function: routines.ProgramFunction, padding: U
 }
 
 fn write_every_function(target: Target) -> List[object.Fragment] {
-  routines.list_program_functions().map(fn(function) { write_function(target, function, padding: 0) })
+  [routines.ProgramFunction.RunProgram, routines.ProgramFunction.InitializeSeeds]
+    .map(fn(function) { write_function(target, function, padding: 0) })
 }
 
-fn generate_runtime(target: Target, goal: Goal) -> List[object.Fragment]
+fn generate(target: Target, name: String, function: own checker.Function, is_release: Bool) -> object.Fragment
   uses Panic
 {
-  let runtime = lower_runtime(target, goal)
-  var fragments = copy runtime.fragments
-  for routine in own runtime.routines {
-    let (name, lowered, ..) = own routine
-    let draft = match own lowered {
-      Written(body) => emission.build_memory_ssa(own body)
-      Assembled(assembled) => own assembled
-    }
-    let Ok(function) = ssa.check(own draft) else { Panic.crash("${name} is not well formed") }
-    mut fragments.push(target.generate(name, own function, is_release: false))
+  let known = statics.Statics.empty()
+  let canonical = optimization.optimize(
+    own function, optimization.list_canonical_passes(is_release), known, least_work: [:],
+  )
+  target.generate(name, finish(own canonical, is_release, known), callee_clobbers: [:]).expect("the frame fits").fragment
+}
+
+fn generate_routine(target: Target, routine: routines.Routine, is_release: Bool) -> object.Fragment
+  uses Panic
+{
+  let name = routines.routine_name(routine)
+  let Ok(body) = runtime.lower_routine(routine, target.system(), counts_blocks: false) else {
+    Panic.crash("the body of ${name} is incomplete")
   }
-  fragments
+  let known = statics.Statics.empty()
+  let canonical = canonicalize(function_bodies.Function(name: copy name, own body), is_release, known, least_work: [:])
+  target.generate(name, finish(own canonical, is_release, known), callee_clobbers: [:]).expect("the frame fits").fragment
 }
 
 fn link_with_runtime(executable: files.Path, target: Target, written: own List[object.Fragment]) -> Result[Unit, BuildError]
-  uses Environment, FileWrite, Handles, Panic
+  uses Environment, FileWrite, Handles, Panic, RunForever, Tasks
 {
-  var fragments = generate_runtime(target, Goal.Program)
-  mut fragments.append(own written)
-  link_executable(executable, target, Goal.Program, own fragments)
+  var defined = definitions.Definitions.empty()
+  mut defined.define_all(target.render_runtime()).ok().expect("each symbol of the runtime has one fragment")
+  for routine in routines.list_routines() {
+    if !routines.is_for_tests(routine) {
+      mut defined.define(generate_routine(target, routine, is_release: false)).ok().expect("each routine has one symbol")
+    }
+  }
+  mut defined.define_all(own written).ok().expect("each written function has one symbol")
+  let entry = routines.routine_symbol(routines.Routine.StartProgram)
+  let system = libraries.SystemLibraries.Unversioned(symbol.LinkName("libc.so.6"))
+  let input = linker.Input(definitions: own defined, entry, distinct: [], own system, files: [], frames: [:])
+  link_executable(executable, target, own input, directories: [:])
 }
 
 test "a program links and is written for every target"
-  uses Environment, FileRead, FileWrite, Handles, Panic, Random, RunForever
+  uses Environment, FileRead, FileWrite, Handles, Panic, Random, RunForever, Tasks
 {
   for target in list_targets() {
     let outcome = files.with_temporary_directory(fn(directory) {
@@ -75,7 +100,7 @@ test "a program links and is written for every target"
 }
 
 test "a program without a function that the runtime calls does not link"
-  uses Environment, FileRead, FileWrite, Handles, Panic, Random, RunForever
+  uses Environment, FileRead, FileWrite, Handles, Panic, Random, RunForever, Tasks
 {
   let outcome = files.with_temporary_directory(fn(directory) {
     link_with_runtime(directory.join("app"), list_targets()[0], []) is Err(FailedLink(Undefined(..)))
@@ -83,27 +108,71 @@ test "a program without a function that the runtime calls does not link"
   assert outcome == Ok(true)
 }
 
-test "the routines of the test runner are only in a test image" uses Panic {
-  let target = list_targets()[0]
-  for routine in lower_runtime(target, Goal.Program).routines {
-    assert !routines.list_routines().any(fn(listed) {
-      routines.is_for_tests(listed) && routines.routine_symbol(listed) == routine.symbol
-    })
+fn saves_frame(target: Target, code: object.Fragment) -> Bool {
+  let frame_save: List[UInt8] = if target is LinuxX8664(_) { [0x55, 0x48, 0x89, 0xE5] } else { [0xFD, 0x7B, 0xBF, 0xA9] }
+  for start in 0..code.bytes.length() { if code.bytes[start..].starts_with(frame_save) { return true } }
+  false
+}
+
+test "allocating and freeing a block saves no frame" uses Panic {
+  for target in list_targets() {
+    for routine in [routines.Routine.AllocateBuffer, routines.Routine.FreeBuffer] {
+      assert !saves_frame(target, generate_routine(target, routine, is_release: true))
+    }
+    assert saves_frame(target, generate_routine(target, routines.Routine.AllocateSlowly, is_release: true))
   }
 }
 
-fn counts_live_blocks(target: Target, goal: Goal) -> Bool
+type Divisor = Constant(bits: UInt64) | Received
+
+fn divide_by(divisor: Divisor) -> checker.Function
   uses Panic
 {
-  let counter = symbol.Referent.Defined(routines.static_symbol(routines.StaticObject.LiveBlocks))
-  generate_runtime(target, goal).any(fn(fragment) {
-    fragment.references.any(fn(reference) { reference.target == counter })
-  })
+  let word = meaning.word
+  var builder = drafting.Builder.create(examples.define(examples.describe([word, word], results: [word])))
+  let entry = mut builder.add_block()
+  let dividend = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let received = mut builder.add_parameter(entry, ssa.ValueType.Scalar(word))
+  let operator = meaning.Binary.OnIntegers(
+    operator: meaning.IntegerBinary.Remainder(scalar.Signedness.Unsigned), width: scalar.Width.Bits64,
+  )
+  let rest = match divisor {
+    Constant(bits) => {
+      let right = mut builder.compute(ssa.Operation.Constant(type: word, bits))
+      mut builder.compute(ssa.Operation.Binary(operator, left: dividend, right))
+    }
+    Received => examples.trap(mut builder, entry, ssa.TrappingOperation.Remainder(
+      signedness: scalar.Signedness.Unsigned, width: scalar.Width.Bits64, dividend, divisor: received,
+    ))
+  }
+  mut builder.finish_block(entry, ssa.Terminator.Return(values: [rest], contents: []))
+  let Ok(function) = checker.check((own builder).into_draft().expect("the entry ends")) else {
+    Panic.crash("the function is invalid")
+  }
+  own function
 }
 
-test "only the runtime of a test runner counts its live blocks" uses Panic {
+fn divides_in_hardware(target: Target, code: object.Fragment) -> Bool
+  uses Panic
+{
+  for bytes in code.bytes.windows(4) {
+    let is_division = if target is LinuxX8664(_) {
+      (bytes[0] & 0xFC) == 0x48 && bytes[1] == 0xF7 && (bytes[2] & 0xF8) == 0xF0
+    } else {
+      (bytes[1] & 0xFC) == 0x08 && (bytes[2] & 0xE0) == 0xC0 && bytes[3] == 0x9A
+    }
+    if is_division { return true }
+  }
+  false
+}
+
+test "only a division by a variable divides in hardware" uses Panic {
   for target in list_targets() {
-    assert counts_live_blocks(target, Goal.TestRunner) && !counts_live_blocks(target, Goal.Program)
+    for is_release in [false, true] {
+      let by_variable = generate(target, "by_variable", divide_by(Divisor.Received), is_release)
+      let by_constant = generate(target, "by_constant", divide_by(Divisor.Constant(7)), is_release)
+      assert divides_in_hardware(target, by_variable) && !divides_in_hardware(target, by_constant)
+    }
   }
 }
 
