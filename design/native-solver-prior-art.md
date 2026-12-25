@@ -687,3 +687,12 @@ two ranges, 9 of 86 other facts exhaust the budget when one is added alone, and
 7 of the 9 state bounds. The 33 quantified facts alone do so, the 53 ground facts
 alone do so, and leaving out any quarter of the quantified facts does not help.
 The number of facts is the obstacle, not one of them.
+
+Rejected: starting the simplex of the product theory from the values of the main
+simplex, and a new product from the product of its factors. In the associativity
+of the bitwise operators, the simplex falls from 43% to 14% of the work, and the
+theory is consulted 106 instead of 71 times, without a proof. In the product of
+two ranges it stays at two thirds, and above 90% for 64 bits, so there the
+derived products cost the pivots and not the facts. A full comparison misses 4
+queries instead of 2, one of them in the library, and the proof of the parity of
+a square exceeds the time limit of its test.
