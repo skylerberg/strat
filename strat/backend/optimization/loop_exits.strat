@@ -1,0 +1,236 @@
+use backend.meaning
+use backend.optimization.block_copies
+use backend.optimization.exposure
+use backend.optimization.expressions
+use backend.optimization.innermost_loops
+use backend.optimization.loop_counters
+use backend.optimization.loop_work
+use backend.scalar
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.copy_price
+use backend.ssa.frequencies
+use standard.numbers.integers
+
+type Offset(operator: meaning.IntegerBinary.Add | meaning.IntegerBinary.Subtract, amount: ssa.ValueId)
+
+type CountedValue(position: UInt64, offsets: List[Offset])
+
+let max_offsets: UInt64 = 4
+
+fn trace_counted_value(
+  code: innermost_loops.LoopCode, number: UInt64, width: scalar.Width, value: ssa.ValueId,
+) -> Option[CountedValue] {
+  let header = code.header(number)?
+  let parameters = code.blocks.get(header.index)?.parameters
+  var offsets: List[Offset] = []
+  var current = value
+  for _ in 0..max_offsets + 1 {
+    if parameters.index_of(current) is Some(position) {
+      let stride = loop_counters.find_stride(code, header, width, parameter: current, position)?
+      mut offsets.reverse()
+      return if stride.direction is Up && stride.step == 1 { Some(CountedValue(position, own offsets)) } else { None }
+    }
+    let Computed(Binary(operator: OnIntegers(operator, width: computed_width), left, right)) = code.values.get(current.index)?
+      else { return None }
+    if computed_width != width || !(operator is Add | Subtract) { return None }
+    if !code.uses.varies_in(right, number) {
+      mut offsets.push(Offset(operator, amount: right))
+      current = left
+    } else if operator is Add && !code.uses.varies_in(left, number) {
+      mut offsets.push(Offset(operator, amount: left))
+      current = right
+    } else {
+      return None
+    }
+  }
+  None
+}
+
+type CountedTest(
+  block: ssa.BlockId,
+  test: innermost_loops.HeaderTest,
+  comparison: meaning.IntegerComparison.Less | meaning.IntegerComparison.NotEqual,
+  width: scalar.Width,
+  compared: ssa.ValueId,
+  counted: CountedValue,
+  limit: ssa.ValueId,
+)
+
+fn describe_counted_test(
+  code: innermost_loops.LoopCode, number: UInt64, block: ssa.BlockId, test: innermost_loops.HeaderTest,
+) -> Option[CountedTest] {
+  let (comparison, width, left, right) = loop_counters.describe_test(code.values, test.condition, holds: test.stays_when)?
+  if !(comparison is Less(_) | NotEqual) { return None }
+  let is_reversed = comparison is NotEqual && code.uses.varies_in(right, number)
+  let compared = if is_reversed { right } else { left }
+  let limit = if is_reversed { left } else { right }
+  if code.uses.varies_in(limit, number) { return None }
+  let counted = trace_counted_value(code, number, width, compared)?
+  Some(CountedTest(block, test, comparison, width, compared, own counted, limit))
+}
+
+fn find_exit(terminator: ssa.Terminator, test: innermost_loops.HeaderTest) -> Option[ssa.Edge] {
+  let Branch(yes, no, ..) = terminator else { return None }
+  Some(if test.stays_when { copy no } else { copy yes })
+}
+
+fn find_loop_test(code: innermost_loops.LoopCode, number: UInt64, block: ssa.Block) -> Option[innermost_loops.HeaderTest] {
+  innermost_loops.find_header_test(block.terminator, is_inside: fn(target) { code.sets.owner_of(target) == Some(number) })
+}
+
+fn only_reads(block: ssa.Block) -> Bool
+  cost allocations == 0
+{
+  block.steps.all(fn(step) { step is Load(..) | Assume(..) })
+}
+
+type JoinedExits(first: CountedTest, later: List[CountedTest])
+
+fn find_joined_exits(code: innermost_loops.LoopCode, number: UInt64) -> Option[JoinedExits] {
+  let header = code.header(number)?
+  if code.is_cold_at(header) { return None }
+  let entered = code.blocks.get(header.index)?
+  let test = find_loop_test(code, number, entered)?
+  let first = describe_counted_test(code, number, header, test)?
+  let exit = find_exit(entered.terminator, test)?
+  var later: List[CountedTest] = []
+  var next = test.body
+  for _ in code.members(number) {
+    if next == header || next.index >= code.flow.block_count() || code.flow.incoming(next).length() != 1 { break }
+    let Some(block) = code.blocks.get(next.index) else { break }
+    let Some(following) = find_loop_test(code, number, block) else { break }
+    if !only_reads(block) || find_exit(block.terminator, following) != Some(exit) { break }
+    if describe_counted_test(code, number, block: next, following) is Some(counted) && counted.width == first.width {
+      mut later.push(own counted)
+    }
+    next = following.body
+  }
+  if later.is_empty() { None } else { Some(JoinedExits(own first, own later)) }
+}
+
+type Entry(simplifier: expressions.Simplifier, received: List[ssa.ValueId])
+
+fn Entry.combine(
+  mut self, operator: meaning.IntegerBinary, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut self.simplifier.simplify(
+    ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width), left, right),
+  )
+}
+
+fn Entry.select_less(
+  mut self, signedness: scalar.Signedness, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId, yes: ssa.ValueId,
+  no: ssa.ValueId,
+) -> ssa.ValueId {
+  let comparison = meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Less(signedness), width)
+  let condition = mut self.simplifier.simplify(ssa.Operation.Compare(comparison, left, right))
+  mut self.simplifier.simplify(ssa.Operation.Select(type: scalar.Scalar.Integer(width), condition, yes, no))
+}
+
+fn Entry.start(mut self, width: scalar.Width, counted: CountedValue) -> Option[ssa.ValueId] {
+  var value = copy self.received.get(counted.position)?
+  for (operator, amount) in counted.offsets { value = mut self.combine(operator, width, left: value, right: amount) }
+  Some(value)
+}
+
+fn Entry.count_iterations(mut self, test: CountedTest, start: ssa.ValueId) -> ssa.ValueId {
+  let distance = mut self.combine(meaning.IntegerBinary.Subtract, test.width, left: test.limit, right: start)
+  match test.comparison {
+    NotEqual => distance
+    Less(signedness) => {
+      let none = mut self.simplifier.values.constant(scalar.Scalar.Integer(test.width), bits: 0)
+      mut self.select_less(signedness, test.width, left: start, right: test.limit, yes: distance, no: none)
+    }
+  }
+}
+
+fn Entry.find_common_limit(mut self, exits: JoinedExits) -> Option[ssa.ValueId] {
+  let width = exits.first.width
+  let start = mut self.start(width, exits.first.counted)?
+  var iterations = mut self.count_iterations(exits.first, start)
+  for test in exits.later {
+    let counted = mut self.count_iterations(test, start: mut self.start(width, test.counted)?)
+    iterations = mut self.select_less(
+      scalar.Signedness.Unsigned, width, left: counted, right: iterations, yes: counted, no: iterations,
+    )
+  }
+  Some(mut self.combine(meaning.IntegerBinary.Add, width, left: start, right: iterations))
+}
+
+fn is_worth_joining(
+  code: innermost_loops.LoopCode, number: UInt64, exits: JoinedExits, added_values: UInt64,
+) -> Bool {
+  var decisions = loop_work.Decisions.none()
+  for later in exits.later { mut decisions.continuations.insert(later.block, later.test.body) }
+  loop_work.measure_loop(code, number, loop_work.Decisions.none()) is Some(written)
+    && loop_work.measure_loop(code, number, decisions) is Some(joined)
+    && integers.checked_subtract(written.repeated, joined.repeated) is Some(saved)
+    && integers.checked_multiply(frequencies.iterations_per_entry, saved) is Some(repeated)
+    && integers.checked_subtract(repeated, added_values) is Some(gain)
+    && copy_price.measure_surplus(saved_steps: integers.to_float64(gain), growth: added_values) is Some(_)
+}
+
+type LimitedLoop(exits: JoinedExits, limit: ssa.ValueId)
+
+type Limits(loops: List[LimitedLoop], simplifier: expressions.Simplifier)
+
+fn plan_limits(copies: block_copies.Copies, header: ssa.Header) -> Limits
+  requires copies.blocks.length() == copies.flow.block_count()
+{
+  let code = innermost_loops.read_loops(header, copies.values.values(), copies.blocks, copies.flow, copies.sets, copies.uses)
+  var planned: List[LimitedLoop] = []
+  var simplifier = expressions.Simplifier.over(copy copies.values)
+  for number in 0..copies.sets.members.length() {
+    let Some(exits) = find_joined_exits(code, number) else { continue }
+    let Some(entrance) = copies.entrance_of(number) else { continue }
+    let value_count = simplifier.defined().length()
+    var entry = Entry(own simplifier, received: copies.list_entering_values(entrance))
+    let limit = mut entry.find_common_limit(exits)
+    simplifier = own entry.simplifier
+    if limit is Some(common)
+      && is_worth_joining(
+        code, number, exits, added_values: loop_work.count_added_values(simplifier.defined(), common, first: value_count),
+      )
+    {
+      mut planned.push(LimitedLoop(own exits, limit: common))
+    }
+  }
+  Limits(loops: own planned, own simplifier)
+}
+
+fn limit_loop(copies: mut block_copies.Copies, limited: LimitedLoop) {
+  let (block, test, comparison, width, compared, ..) = limited.exits.first
+  if block.index >= copies.blocks.length() { return }
+  let Branch(yes, no, ..) = copy copies.blocks[block.index].terminator else { return }
+  let condition = mut copies.values.compute(ssa.Operation.Compare(
+    comparison: meaning.Comparison.OfIntegers(comparison, width), left: compared, right: limited.limit,
+  ))
+  copies.blocks[block.index].terminator = if test.stays_when {
+    ssa.Terminator.Branch(condition, own yes, own no)
+  } else {
+    ssa.Terminator.Branch(condition, yes: own no, no: own yes)
+  }
+  for later in limited.exits.later { mut copies.decide(later.block, holds: later.test.stays_when) }
+}
+
+fn choose_loops(function: checker.Function, loops: innermost_loops.InnermostLoops) -> List[Bool] {
+  let draft = function.draft()
+  let sets = exposure.BlockSets.over(copy loops.members, block_count: draft.blocks.length())
+  let uses = exposure.trace_uses(draft.values, draft.blocks, sets)
+  let code = innermost_loops.read_loops(draft.header, draft.values, draft.blocks, function.graph(), sets, uses)
+  List.generate(loops.members.length(), fn(number) { find_joined_exits(code, number) is Some(_) })
+}
+
+internal fn join_exits(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
+  let loops = innermost_loops.find_innermost_loops(function)
+  if loops.members.is_empty() { return Ok(own function) }
+  let chosen = loops.retain(choose_loops(function, loops))
+  if chosen.members.is_empty() { return Ok(own function) }
+  var copies = block_copies.isolate_sets(function, chosen.members, entrances: block_copies.Entrances.OfEachSet)?
+  let (loops: limited_loops, simplifier) = own plan_limits(copies, function.draft().header)
+  if limited_loops.is_empty() { return Ok(own function) }
+  copies.values = own simplifier.values.table
+  for limited in limited_loops { limit_loop(mut copies, limited) }
+  (own copies).finish(own function)
+}
