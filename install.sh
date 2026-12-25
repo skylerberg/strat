@@ -4,7 +4,7 @@ set -eu
 repository=skylerberg/strat
 z3_version=5.3.3
 prefix=${STRAT_HOME:-${HOME:?set HOME or STRAT_HOME}/.strat}
-version=${STRAT_VERSION:-latest}
+version=latest
 
 fail() {
   echo "install.sh: $*" >&2
@@ -20,7 +20,6 @@ checks the archive against the release's SHA256SUMS, and installs the compiler a
 PREFIX/bin/strat and the standard library under PREFIX/share/strat/standard.
 
   --version TAG        Install this release, such as v0.1.0, instead of the latest.
-                       Default: \$STRAT_VERSION, else latest.
   --prefix DIRECTORY   Install under this directory.
                        Default: \$STRAT_HOME, else \$HOME/.strat.
 EOF
@@ -146,7 +145,7 @@ main() {
 
   if [ -z "${STRAT_CC:-}" ] && ! command -v clang >/dev/null 2>&1 && ! command -v cc >/dev/null 2>&1; then
     echo
-    echo "strat builds programs with a C compiler, and neither clang nor cc is on PATH. Install one,"
+    echo "strat compiles foreign C code with a C compiler, and neither clang nor cc is on PATH. Install one,"
     echo "or set STRAT_CC to its path."
   fi
 }

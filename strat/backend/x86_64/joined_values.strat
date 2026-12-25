@@ -1,0 +1,536 @@
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.selection.value_table
+use backend.ssa
+use backend.x86_64.block_drafts
+use backend.x86_64.carry_chains
+use backend.x86_64.comparison_selection
+use backend.x86_64.demands
+use backend.x86_64.instructions
+use backend.x86_64.machine
+use backend.x86_64.value_definitions
+use support.x86_64_level
+
+internal fn select_wide_product(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  level: x86_64_level.Level,
+  signedness: scalar.Signedness,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  low_output: registers.VirtualRegister,
+  high_output: registers.VirtualRegister,
+)
+  requires demands.is_selecting(definitions, uses, selected)
+  requires definitions.knows(left) && definitions.knows(right)
+  ensures demands.is_selecting(definitions, uses, selected)
+{
+  let first = demands.use_value(definitions, mut uses, mut selected, left)
+  let second = demands.use_value(definitions, mut uses, mut selected, right)
+  if level.has_bit_manipulation() && signedness is Unsigned {
+    mut selected.add(
+      instructions.multiply_without_flags(
+        is_wide: width is Bits64,
+        left: first,
+        right: machine.Operand.Located(second),
+        low: Some(low_output),
+        high: high_output,
+      ),
+    )
+    return
+  }
+  mut selected.add(
+    instructions.multiply_wide(
+      signedness,
+      is_wide: width is Bits64,
+      left: first,
+      right: machine.Operand.Located(second),
+      low: Some(low_output),
+      high: high_output,
+    ),
+  )
+}
+
+type WideProductKey(width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId)
+
+type WideProductPair(
+  signedness: scalar.Signedness,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  low: ssa.ValueId,
+  high: ssa.ValueId,
+)
+
+fn canonical_product_key(
+  definitions: value_definitions.Definitions,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> WideProductKey
+  requires definitions.knows(left) && definitions.knows(right)
+  ensures definitions.knows(result.left) && definitions.knows(result.right)
+{
+  let first = definitions.root(left)
+  let second = definitions.root(right)
+  if first.index <= second.index {
+    WideProductKey(width, left: first, right: second)
+  } else {
+    WideProductKey(width, left: second, right: first)
+  }
+}
+
+type WideFactor(key: WideProductKey, is_high: Bool, signedness: scalar.Signedness, value: UInt64)
+
+transparent proof fn are_known_factors(definitions: value_definitions.Definitions, factors: List[WideFactor]) -> Bool {
+  forall i in 0..factors.length() =>
+    factors[i].value < definitions.values.length()
+      && definitions.knows(factors[i].key.left)
+      && definitions.knows(factors[i].key.right)
+}
+
+transparent proof fn are_known_pairs(pairs: value_table.ValueTable[WideProductPair], count: UInt64) -> Bool {
+  forall i in 0..pairs.entries.length() =>
+    pairs.entries[i] is Some(pair) ==> (forall value: ssa.ValueId in pair => value.index < count)
+}
+
+fn list_wide_factors(definitions: value_definitions.Definitions) -> List[WideFactor]
+  ensures are_known_factors(definitions, result)
+{
+  var factors: List[WideFactor] = []
+  for index in 0..definitions.values.length()
+    invariant are_known_factors(definitions, factors)
+  {
+    let Computed(Binary(operator: OnIntegers(operator, width), left, right)) = definitions.values[index] else { continue }
+    if value_definitions.is_narrow(width) { continue }
+    let key = canonical_product_key(definitions, width, left, right)
+    match operator {
+      Multiply => mut factors.push(
+        WideFactor(key, is_high: false, signedness: scalar.Signedness.Unsigned, value: index),
+      )
+      MultiplyHigh(signedness) => mut factors.push(WideFactor(key, is_high: true, signedness, value: index))
+      _ => {}
+    }
+  }
+  mut factors.sort()
+  factors
+}
+
+fn find_wide_products(definitions: value_definitions.Definitions) -> value_table.ValueTable[WideProductPair]
+  ensures result.entries.length() == definitions.values.length()
+  ensures are_known_pairs(result, count: definitions.values.length())
+{
+  let factors = list_wide_factors(definitions)
+  var pairs: value_table.ValueTable[WideProductPair] = value_table.ValueTable.over(definitions.values.length())
+  var low: Option[ssa.ValueId] = None
+  for position in 0..factors.length()
+    invariant pairs.entries.length() == definitions.values.length()
+    invariant are_known_pairs(pairs, count: definitions.values.length())
+    invariant low is Some(value) ==> definitions.knows(value)
+  {
+    let (key, is_high, signedness, value) = factors[position]
+    let is_first = position == 0 || factors[position - 1].key != key
+    if !is_high {
+      if is_first { low = Some(ssa.ValueId(value)) }
+      continue
+    }
+    if !is_first && low is Some(product) {
+      let (width, left, right) = key
+      let pair = WideProductPair(signedness, width, left, right, low: product, high: ssa.ValueId(value))
+      mut pairs.insert(product, copy pair)
+      mut pairs.insert(ssa.ValueId(value), own pair)
+    }
+    low = None
+  }
+  pairs
+}
+
+type SelectedValue =
+  | Single(value: ssa.ValueId)
+  | Product(pair: WideProductPair)
+  | Carrying(chain: carry_chains.CarryChain)
+
+internal fn SelectedValue.joined_values(self, proof count: UInt64) -> List[ssa.ValueId]
+  requires forall value: ssa.ValueId in self => value.index < count
+  ensures ssa.all_below(result, count)
+{
+  match self {
+    Single(_) => []
+    Product(pair) => [pair.low, pair.high]
+    Carrying(chain) => chain.joined_values(count)
+  }
+}
+
+type SelectionOrder(selected: List[SelectedValue], is_placed: List[Bool])
+
+internal fn SelectionOrder.has_placed(self, value: ssa.ValueId) -> Bool
+  requires value.index < self.is_placed.length()
+{
+  self.is_placed[value.index]
+}
+
+internal fn SelectionOrder.mark(mut self, value: ssa.ValueId)
+  requires value.index < self.is_placed.length()
+  ensures self.is_placed.length() == old(self.is_placed.length()) && identical(self.selected, old(self.selected))
+  cost allocations == 0
+{
+  self.is_placed[value.index] = true
+}
+
+internal fn SelectionOrder.place(
+  mut self, products: value_table.ValueTable[WideProductPair], value: ssa.ValueId,
+)
+  requires value.index < self.is_placed.length() && products.entries.length() == self.is_placed.length()
+  requires are_known_pairs(products, count: self.is_placed.length())
+  requires forall known: ssa.ValueId in self.selected => known.index < self.is_placed.length()
+  ensures self.is_placed.length() == old(self.is_placed.length())
+  ensures forall known: ssa.ValueId in self.selected => known.index < self.is_placed.length()
+{
+  if self.has_placed(value) {
+    return
+  }
+  match products.get(value) {
+    Some(pair) => {
+      let (low, high, ..) = pair
+      mut self.mark(low)
+      mut self.mark(high)
+      mut self.selected.push(SelectedValue.Product(copy pair))
+    }
+    None => {
+      mut self.mark(value)
+      mut self.selected.push(SelectedValue.Single(value))
+    }
+  }
+}
+
+let most_hoisted_operands: UInt64 = 64
+
+let longest_carry_chain: UInt64 = 64
+
+fn SelectionOrder.list_unplaced(self, values: List[ssa.ValueId], proof count: UInt64) -> List[ssa.ValueId]
+  requires ssa.all_below(values, count) && self.is_placed.length() == count
+  ensures ssa.all_below(result, count)
+{
+  var unplaced: List[ssa.ValueId] = []
+  for index in 0..values.length()
+    invariant ssa.all_below(unplaced, count)
+  {
+    if !self.has_placed(values[index]) { mut unplaced.push(values[index]) }
+  }
+  mut unplaced.sort()
+  unplaced
+}
+
+internal fn SelectionOrder.find_hoisted_operands(
+  self,
+  definitions: value_definitions.Definitions,
+  addend: ssa.ValueId,
+  sums: List[ssa.ValueId],
+) -> Option[List[ssa.ValueId]]
+  requires definitions.knows(addend) && self.is_placed.length() == definitions.values.length()
+  requires ssa.all_below(sums, count: definitions.values.length())
+  ensures result is Some(hoisted) ==> ssa.all_below(hoisted, count: definitions.values.length())
+{
+  var reached: List[ssa.ValueId] = [addend]
+  for position in 0..most_hoisted_operands
+    invariant ssa.all_below(reached, count: definitions.values.length())
+  {
+    if position >= reached.length() { return Some(self.list_unplaced(reached, count: definitions.values.length())) }
+    let value = reached[position]
+    if sums.contains(value) {
+      return None
+    }
+    if !self.has_placed(value) && definitions.values[value.index] is Computed(operation) {
+      for operand_index in 0..operation.operand_count()
+        invariant ssa.all_below(reached, count: definitions.values.length())
+      {
+        let operand = operation.operand(operand_index)
+        if !reached.contains(operand) {
+          mut reached.push(operand)
+        }
+      }
+    }
+  }
+  None
+}
+
+type ChosenAddition(addition: carry_chains.CarryAddition, hoisted: List[ssa.ValueId])
+
+type HoistedChain(chain: carry_chains.CarryChain, hoisted: List[ssa.ValueId])
+
+fn SelectionOrder.choose_addition(
+  self,
+  definitions: value_definitions.Definitions,
+  candidates: List[carry_chains.CarryAddition],
+  received: Option[ssa.ValueId],
+  sums: List[ssa.ValueId],
+) -> Option[ChosenAddition]
+  requires self.is_placed.length() == definitions.values.length()
+  requires ssa.all_below(sums, count: definitions.values.length())
+  requires forall value: ssa.ValueId in candidates => definitions.knows(value)
+  ensures result is Some(chosen) ==>
+    (forall value: ssa.ValueId in chosen.addition => definitions.knows(value))
+      && ssa.all_below(chosen.hoisted, count: definitions.values.length())
+{
+  var chosen: Option[ChosenAddition] = None
+  for index in 0..candidates.length()
+    invariant chosen is Some(choice) ==>
+      (forall value: ssa.ValueId in choice.addition => definitions.knows(value))
+        && ssa.all_below(choice.hoisted, count: definitions.values.length())
+  {
+    let candidate = candidates[index]
+    let receives_other = candidate.carry.received is Some(_) && candidate.carry.received != received
+    let is_settled = chosen is Some(choice) && choice.addition.carry.received is Some(_)
+    if self.has_placed(candidate.sum) || receives_other || is_settled { continue }
+    if self.find_hoisted_operands(definitions, candidate.addend, sums) is Some(hoisted) {
+      chosen = Some(ChosenAddition(addition: copy candidate, own hoisted))
+    }
+  }
+  own chosen
+}
+
+internal fn SelectionOrder.extend_chain(
+  self,
+  definitions: value_definitions.Definitions,
+  additions: List[List[carry_chains.CarryAddition]],
+  low_sum: ssa.ValueId,
+  low_width: scalar.Width,
+) -> HoistedChain
+  requires self.is_placed.length() == definitions.values.length()
+  requires definitions.knows(low_sum) && additions.length() == definitions.values.length()
+  requires carry_chains.are_known_additions(definitions, additions)
+  ensures forall value: ssa.ValueId in result.chain => definitions.knows(value)
+  ensures ssa.all_below(result.hoisted, count: definitions.values.length())
+{
+  var linked: List[carry_chains.CarryAddition] = []
+  var hoisted: List[ssa.ValueId] = []
+  var sums = [low_sum]
+  var received: Option[ssa.ValueId] = None
+  for _ in 0..longest_carry_chain
+    invariant sums.length() > 0 && ssa.all_below(sums, count: definitions.values.length())
+    invariant ssa.all_below(hoisted, count: definitions.values.length())
+    invariant forall value: ssa.ValueId in linked => definitions.knows(value)
+  {
+    let candidates = additions[sums[sums.length() - 1].index]
+    let Some((addition, hoisted: operands)) = self.choose_addition(definitions, candidates, received, sums) else { break }
+    mut hoisted.append(own operands)
+    mut sums.push(addition.sum)
+    received = Some(addition.carry.value)
+    mut linked.push(own addition)
+  }
+  HoistedChain(chain: carry_chains.CarryChain(low_sum, low_width, additions: own linked), own hoisted)
+}
+
+internal fn order_selection(definitions: value_definitions.Definitions) -> List[SelectedValue]
+  ensures forall value: ssa.ValueId in result => definitions.knows(value)
+{
+  let products = find_wide_products(definitions)
+  let additions = carry_chains.find_carry_additions(definitions)
+  let count = definitions.values.length()
+  var order = SelectionOrder(selected: List.with_capacity(count), is_placed: List.filled(false, count))
+  for index in 0..count
+    invariant order.is_placed.length() == count
+    invariant forall value: ssa.ValueId in order.selected => definitions.knows(value)
+  {
+    let value = ssa.ValueId(index)
+    if !order.has_placed(value) && !additions[index].is_empty() && definitions.type(value) is Integer(width) {
+      let (chain, hoisted) = order.extend_chain(definitions, additions, low_sum: value, low_width: width)
+      if !chain.additions.is_empty() {
+        for position in 0..hoisted.length()
+          invariant order.is_placed.length() == count
+          invariant forall value: ssa.ValueId in order.selected => definitions.knows(value)
+        {
+          mut order.place(products, hoisted[position])
+        }
+        let entry = SelectedValue.Carrying(own chain)
+        let joined = entry.joined_values(count)
+        for position in 0..joined.length()
+          invariant order.is_placed.length() == count
+          invariant forall value: ssa.ValueId in order.selected => definitions.knows(value)
+        {
+          mut order.mark(joined[position])
+        }
+        mut order.selected.push(own entry)
+        continue
+      }
+    }
+    mut order.place(products, value)
+  }
+  (own order).selected
+}
+
+internal fn find_selection_point(
+  definitions: value_definitions.Definitions,
+  uses: demands.Uses,
+  value: ssa.ValueId,
+) -> Option[demands.Point]
+  requires uses.fits(definitions)
+  requires definitions.knows(value)
+  ensures result is Some(point) ==> point.block.index < uses.block_count
+{
+  let demanded = copy uses.points.get(value)?
+  Some(demands.choose_point(definitions, value, demanded))
+}
+
+internal fn find_product_point(
+  definitions: value_definitions.Definitions,
+  uses: demands.Uses,
+  pair: WideProductPair,
+) -> Option[demands.Point]
+  requires uses.fits(definitions)
+  ensures result is Some(point) ==> point.block.index < uses.block_count
+  requires forall value: ssa.ValueId in pair => definitions.knows(value)
+{
+  let low = find_selection_point(definitions, uses, pair.low)?
+  let high = find_selection_point(definitions, uses, pair.high)?
+  if low.block == high.block { Some(demands.join_points(definitions.flow.dominators(), low, high)) } else { None }
+}
+
+type ChainPlace(point: demands.Point, defines_low_sum: Bool)
+
+internal fn place_carry_chain(
+  definitions: value_definitions.Definitions,
+  uses: demands.Uses,
+  low_sum: ssa.ValueId,
+  additions: List[carry_chains.CarryAddition],
+) -> Option[ChainPlace]
+  requires uses.fits(definitions)
+  ensures result is Some(place) ==> place.point.block.index < uses.block_count
+  requires definitions.knows(low_sum)
+  requires forall value: ssa.ValueId in additions => definitions.knows(value)
+{
+  if additions.is_empty() { return None }
+  let point = find_selection_point(definitions, uses, additions[additions.length() - 1].sum)?
+  for index in 0..additions.length() {
+    if find_selection_point(definitions, uses, additions[index].sum) is Some(demanded)
+      && (demanded.block != point.block || demanded.position < point.position)
+    {
+      return None
+    }
+  }
+  match find_selection_point(definitions, uses, low_sum) {
+    Some(demanded) if demanded.block != point.block => None
+    Some(demanded) => Some(ChainPlace(point, defines_low_sum: point.position <= demanded.position))
+    None => Some(ChainPlace(point, defines_low_sum: false))
+  }
+}
+
+type CheckedKey(operator: meaning.CheckedOperator, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId)
+
+internal fn CheckedKey.over(
+  definitions: value_definitions.Definitions, operator: meaning.CheckedOperator, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
+) -> CheckedKey
+  requires definitions.knows(left) && definitions.knows(right)
+  ensures forall value: ssa.ValueId in result => definitions.knows(value)
+{
+  let first = definitions.root(left)
+  let second = definitions.root(right)
+  let is_swapped = !(operator is Subtract) && second.index < first.index
+  CheckedKey(operator, width, left: if is_swapped { second } else { first }, right: if is_swapped { first } else { second })
+}
+
+internal type CheckedBranch(branches: demands.OverflowBranches, defines_result: Bool)
+
+type CheckedValue(key: CheckedKey, is_condition: Bool, value: UInt64)
+
+fn list_checked_values(definitions: value_definitions.Definitions, uses: demands.Uses) -> List[CheckedValue]
+  requires uses.fits(definitions)
+  ensures forall i in 0..result.length() => result[i].value < definitions.values.length()
+{
+  var checked: List[CheckedValue] = []
+  for index in 0..definitions.values.length()
+    invariant forall i in 0..checked.length() => checked[i].value < definitions.values.length()
+  {
+    match definitions.values[index] {
+      Computed(Binary(operator: OnIntegers(operator, width), left, right)) => {
+        let arithmetic = match operator {
+          Add => meaning.CheckedOperator.Add
+          Subtract => meaning.CheckedOperator.Subtract
+          Multiply => meaning.CheckedOperator.Multiply
+          _ => continue
+        }
+        let key = CheckedKey.over(definitions, arithmetic, width, left, right)
+        mut checked.push(CheckedValue(key, is_condition: false, value: index))
+      }
+      Computed(Compare(comparison: SignedOverflow(operator, width), left, right)) => {
+        if uses.overflow_branches.get(ssa.ValueId(index)) is Some(_) {
+          let key = CheckedKey.over(definitions, operator, width, left, right)
+          mut checked.push(CheckedValue(key, is_condition: true, value: index))
+        }
+      }
+      _ => {}
+    }
+  }
+  mut checked.sort()
+  own checked
+}
+
+internal fn find_checked_branches(
+  definitions: value_definitions.Definitions, uses: demands.Uses,
+) -> value_table.ValueTable[CheckedBranch]
+  requires uses.fits(definitions)
+  ensures result.entries.length() == definitions.values.length()
+  ensures forall i in 0..result.entries.length() => result.entries[i] is Some(checked) ==>
+    demands.are_in_range(checked.branches, value_count: definitions.values.length(), uses.block_count)
+{
+  var checked_branches: value_table.ValueTable[CheckedBranch] = value_table.ValueTable.over(definitions.values.length())
+  if uses.overflow_branches.entries.all(fn(branches) { branches is None }) { return own checked_branches }
+  let checked = list_checked_values(definitions, uses)
+  var computed: Option[ssa.ValueId] = None
+  for position in 0..checked.length()
+    invariant checked_branches.entries.length() == definitions.values.length()
+    invariant forall i in 0..checked_branches.entries.length() => checked_branches.entries[i] is Some(checked) ==>
+      demands.are_in_range(checked.branches, value_count: definitions.values.length(), uses.block_count)
+    invariant computed is Some(value) ==> definitions.knows(value)
+  {
+    let (key, is_condition, value: index) = checked[position]
+    let value = ssa.ValueId(index)
+    let is_first = position == 0 || checked[position - 1].key != key
+    if !is_condition {
+      if is_first { computed = Some(value) }
+      continue
+    }
+    if is_first { computed = None }
+    if uses.overflow_branches.get(value) is Some(branches) {
+      let checked_branch = CheckedBranch(branches: copy branches, defines_result: computed is Some(_))
+      mut checked_branches.insert(computed.unwrap_or(value), own checked_branch)
+      computed = None
+    }
+  }
+  own checked_branches
+}
+
+internal fn select_overflow_branches(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  code: mut block_drafts.SelectedCode,
+  branches: demands.OverflowBranches,
+  computed: Option[ssa.ValueId],
+) -> Bool
+  requires uses.fits(definitions)
+  requires demands.are_in_range(branches, value_count: definitions.values.length(), uses.block_count)
+  requires computed is Some(value) ==> definitions.knows(value)
+  ensures uses.fits(definitions)
+{
+  let (operator, width, left, right, blocks) = branches
+  var is_defined = false
+  for index in 0..blocks.length()
+    invariant uses.fits(definitions)
+  {
+    let block = blocks[index]
+    var selected = demands.SelectedSteps.start(demands.Point(block, position: demands.Position.AtTerminator))
+    var output: Option[registers.VirtualRegister] = None
+    if computed is Some(value) && !is_defined && uses.can_define_at_branch(definitions, value, block) {
+      output = Some(mut uses.register_of(definitions, value))
+      is_defined = true
+    }
+    let check = comparison_selection.check_signed_overflow(
+      definitions, mut uses, mut selected, operator, width, left, right, output,
+    )
+    mut code.checks.insert(block.index, block_drafts.BranchCheck(steps: own selected.steps, selected: own check))
+  }
+  is_defined
+}

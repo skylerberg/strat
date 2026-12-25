@@ -1,0 +1,404 @@
+use backend.optimization.addresses
+use backend.optimization.allocations
+use backend.optimization.later_reads
+use backend.optimization.step_flags
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.compaction
+use backend.ssa.footprints
+use backend.ssa.graph_walks
+use backend.ssa.value_replacement
+
+fn writes_external_memory(draft: ssa.Draft, contents: ssa.ValueId) -> Bool
+  cost allocations == 0
+{
+  match ssa.find_region(draft.values, contents) {
+    Some(region) => if region.index < draft.regions.length() {
+      for place in draft.regions[region.index].places {
+        if place.root is External {
+          return true
+        }
+      }
+      false
+    } else {
+      true
+    }
+    None => true
+  }
+}
+
+fn is_observable(draft: ssa.Draft, step: ssa.Step) -> Bool
+  cost allocations == 0
+{
+  if step is Call(callee, ..)
+    && (!draft.header.knows(callee) || draft.header.signature(callee).outcome() is Diverges)
+  {
+    return true
+  }
+  let footprint = footprints.trace(step)
+  for position in 0..footprint.length() {
+    match footprint.access(position) {
+      Synchronize(..) | Consume(..) | End(_) | Move(..) => return true
+      Write(contents, memory: Declared) => if writes_external_memory(draft, contents.input) { return true }
+      Read(..) | Write(..) | Create(..) | Begin(_) | EndSlot(..) => {}
+    }
+  }
+  false
+}
+
+type Demands(values: graph_walks.Walk, names: graph_walks.Walk, steps: graph_walks.Walk)
+
+transparent proof fn Demands.remaining(self) -> Integer {
+  self.values.remaining() + self.names.remaining() + self.steps.remaining()
+}
+
+transparent proof fn has_same_bounds(before: Demands, after: Demands) -> Bool {
+  after.remaining() == before.remaining() && after.values.count() == before.values.count()
+}
+
+fn Demands.use_value(mut self, value: ssa.ValueId)
+  ensures has_same_bounds(old(self), self)
+{
+  mut self.values.enter(value.index)
+}
+
+fn Demands.name(mut self, contents: ssa.ValueId)
+  ensures has_same_bounds(old(self), self)
+{
+  mut self.names.enter(contents.index)
+}
+
+fn Demands.use_step(mut self, header: ssa.Header, step: ssa.Step)
+  ensures has_same_bounds(old(self), self)
+{
+  if step is Assume(..) { return }
+  for position in 0..step.operand_count()
+    invariant has_same_bounds(old(self), self)
+  {
+    mut self.use_value(step.operand(position))
+  }
+  let ends_contents = allocations.frees_every_block(header, step)
+  let footprint = footprints.trace(step)
+  for position in 0..footprint.length()
+    invariant has_same_bounds(old(self), self)
+  {
+    match footprint.access(position) {
+      Consume(contents, memory: Declared) if !ends_contents => mut self.use_value(contents)
+      Read(contents, ..) => mut self.use_value(contents)
+      Write(contents, ..) | Synchronize(contents, ..) | EndSlot(contents, ..) => mut self.use_value(contents.input)
+      Consume(contents, ..) | End(contents) | Move(source: contents, ..) => mut self.name(contents)
+      Create(..) | Begin(_) => {}
+    }
+  }
+}
+
+fn Demands.use_exit(mut self, values: List[ssa.Value], terminator: ssa.Terminator)
+  ensures has_same_bounds(old(self), self)
+{
+  for position in 0..terminator.operand_count()
+    invariant has_same_bounds(old(self), self)
+  {
+    mut self.use_value(terminator.operand(position))
+  }
+  for contents in terminator.contents()
+    invariant has_same_bounds(old(self), self)
+  {
+    mut self.use_value(contents)
+  }
+  for position in 0..terminator.edge_count()
+    invariant has_same_bounds(old(self), self)
+  {
+    for argument in terminator.edge(position).arguments
+      invariant has_same_bounds(old(self), self)
+    {
+      if ssa.find_region(values, argument) is Some(_) { mut self.name(argument) }
+    }
+  }
+}
+
+type Definitions(
+  draft: view ssa.Draft,
+  unread: view Set[step_flags.StepPosition],
+  steps: List[step_flags.StepPosition],
+  step_of: List[Option[UInt64]],
+  incoming: graph_walks.Links[ssa.ValueId],
+  frees: graph_walks.Links[UInt64],
+)
+  invariant frees.owner_count() == steps.length()
+  invariant incoming.owner_count() == draft.values.length() && step_of.length() == draft.values.length()
+
+type Definition(position: UInt64, step: view ssa.Step)
+
+fn find_step(draft: ssa.Draft, steps: List[step_flags.StepPosition], position: UInt64) -> Option[view ssa.Step]
+  views draft
+{
+  let (block, index) = steps.get(position)?
+  draft.blocks.get(block)?.steps.get(index)
+}
+
+fn find_freed_allocation(
+  draft: ssa.Draft, steps: List[step_flags.StepPosition], step_of: List[Option[UInt64]], step: ssa.Step,
+) -> Option[UInt64]
+  ensures result is Some(allocation) ==> allocation < steps.length()
+{
+  let address = allocations.find_freed_address(draft.header, step)?
+  let allocation = (copy step_of.get(address.index)?)?
+  if allocation < steps.length() && find_step(draft, steps, allocation) is Some(Allocate(..)) { Some(allocation) } else { None }
+}
+
+fn link_frees(
+  draft: ssa.Draft, steps: List[step_flags.StepPosition], step_of: List[Option[UInt64]],
+) -> graph_walks.Links[UInt64]
+  ensures result.owner_count() == steps.length()
+{
+  var frees: graph_walks.Links[UInt64] = graph_walks.Links.over(steps.length())
+  for position in 0..steps.length()
+    invariant frees.owner_count() == steps.length()
+  {
+    if find_step(draft, steps, position) is Some(step)
+      && find_freed_allocation(draft, steps, step_of, step) is Some(allocation)
+    {
+      mut frees.add(allocation, position)
+    }
+  }
+  own frees
+}
+
+fn list_definitions(draft: ssa.Draft, unread: Set[step_flags.StepPosition]) -> Definitions
+  views draft, unread
+  ensures identical(result.draft, draft)
+{
+  let count = draft.values.length()
+  var steps: List[step_flags.StepPosition] = []
+  var step_of: List[Option[UInt64]] = List.filled(None, count)
+  for block_index, block in draft.blocks.enumerate()
+    invariant step_of.length() == count
+  {
+    for index, step in block.steps.enumerate()
+      invariant step_of.length() == count
+    {
+      let position = Some(steps.length())
+      mut steps.push(step_flags.StepPosition(block: block_index, index))
+      for result in 0..step.defined_scalar_count()
+        invariant step_of.length() == count
+      {
+        let value = step.defined_scalar(result)
+        if value.index < count { step_of[value.index] = position }
+      }
+      let footprint = footprints.trace(step)
+      for access in 0..footprint.length()
+        invariant step_of.length() == count
+      {
+        if footprint.access(access).defined() is Some(contents) && contents.index < count {
+          step_of[contents.index] = position
+        }
+      }
+    }
+  }
+  let incoming = compaction.link_incoming_arguments(draft.blocks, value_count: count, is_linked: fn(_) { true })
+  let frees = link_frees(draft, steps, step_of)
+  Definitions(draft, unread, own steps, own step_of, own incoming, own frees)
+}
+
+fn Definitions.step_at(self, position: UInt64) -> Option[view ssa.Step]
+  views self
+{
+  find_step(self.draft, self.steps, position)
+}
+
+fn Definitions.find(self, value: ssa.ValueId) -> Option[Definition]
+  views self
+{
+  let position = (copy self.step_of.get(value.index)?)?
+  Some(Definition(position, step: self.step_at(position)?))
+}
+
+fn Definitions.is_unread(self, position: UInt64) -> Bool
+{
+  self.steps.get(position) is Some(step) && self.unread.contains(step)
+}
+
+fn Definitions.frees_allocation(self, step: ssa.Step) -> Bool
+{
+  find_freed_allocation(self.draft, self.steps, self.step_of, step) is Some(_)
+}
+
+fn Demands.use_definition(mut self, definitions: Definitions, value: ssa.ValueId)
+  requires value.index < definitions.draft.values.length()
+  ensures has_same_bounds(old(self), self)
+{
+  let values = definitions.draft.values
+  let is_contents = ssa.find_region(values, value) is Some(_)
+  if is_contents { mut self.name(value) }
+  match values[value.index] {
+    Computed(operation) => for position in 0..operation.operand_count()
+      invariant has_same_bounds(old(self), self)
+    {
+      mut self.use_value(operation.operand(position))
+    }
+    Parameter(_) => for argument in definitions.incoming.list(value.index)
+      invariant has_same_bounds(old(self), self)
+    {
+      mut self.use_value(argument)
+    }
+    Output(_) => {
+      let Some((position, step)) = definitions.find(value) else { return }
+      if !is_contents {
+        mut self.steps.enter(position)
+        return
+      }
+      match footprints.trace(step).find_definition(value) {
+        Some(Write(contents, ..)) if definitions.is_unread(position) || definitions.frees_allocation(step) =>
+          mut self.use_value(contents.input)
+        Some(Write(..) | Synchronize(..)) => mut self.steps.enter(position)
+        Some(EndSlot(contents, ..)) => mut self.use_value(contents.input)
+        Some(Move(source, ..)) => mut self.use_value(source)
+        Some(Read(..) | Create(..) | Consume(..) | Begin(_) | End(_)) | None => {}
+      }
+    }
+  }
+}
+
+fn Demands.name_definition(mut self, definitions: Definitions, value: ssa.ValueId)
+  ensures has_same_bounds(old(self), self)
+{
+  let Some((position, step)) = definitions.find(value) else { return }
+  match footprints.trace(step).find_definition(value) {
+    Some(Write(contents, ..) | EndSlot(contents, ..)) => mut self.name(contents.input)
+    Some(Read(..) | Synchronize(..) | Create(..) | Consume(..) | Begin(_) | End(_) | Move(..)) | None =>
+      mut self.steps.enter(position)
+  }
+}
+
+fn Demands.settle(mut self, definitions: Definitions)
+  requires self.values.count() == definitions.draft.values.length()
+{
+  while true
+    invariant self.values.count() == definitions.draft.values.length()
+    decreases self.remaining()
+  {
+    proof {
+      graph_walks.walks_are_finite(self.values)
+      graph_walks.walks_are_finite(self.names)
+      graph_walks.walks_are_finite(self.steps)
+    }
+    if mut self.steps.advance() is Some(position) {
+      proof let before = self
+      if definitions.step_at(position) is Some(step) { mut self.use_step(definitions.draft.header, step) }
+      if position < definitions.steps.length() {
+        for free in definitions.frees.list(position)
+          invariant has_same_bounds(before, self)
+        {
+          mut self.steps.enter(free)
+        }
+      }
+    } else if mut self.values.advance() is Some(value) {
+      mut self.use_definition(definitions, ssa.ValueId(value))
+    } else if mut self.names.advance() is Some(value) {
+      mut self.name_definition(definitions, ssa.ValueId(value))
+    } else {
+      return
+    }
+  }
+}
+
+fn list_addressed_slots(draft: ssa.Draft, demanded: graph_walks.Walk) -> Set[ssa.SlotId] {
+  var addressed: Set[ssa.SlotId] = []
+  for index, value in draft.values.enumerate() {
+    if value is Computed(SlotAddress(slot)) && demanded.has_entered(index) { mut addressed.insert(slot) }
+  }
+  addressed
+}
+
+fn informs(draft: ssa.Draft, demanded: graph_walks.Walk, addressed: Set[ssa.SlotId], step: ssa.Step) -> Bool {
+  match step {
+    Assume(value, ..) =>
+      demanded.has_entered(value.index) && !(addresses.locate(draft.values, value).origin is Slot(_))
+    Dead(slot, contents) => demanded.has_entered(contents.output.index) && addressed.contains(slot)
+    _ => false
+  }
+}
+
+internal fn find_demands(
+  draft: ssa.Draft, layout: own step_flags.StepLayout, unread: Set[step_flags.StepPosition],
+) -> step_flags.StepFlags {
+  let definitions = list_definitions(draft, unread)
+  var demands = Demands(
+    values: graph_walks.Walk.over(draft.values.length()), names: graph_walks.Walk.over(draft.values.length()),
+    steps: graph_walks.Walk.over(layout.total),
+  )
+  for block in draft.blocks
+    invariant demands.values.count() == draft.values.length()
+  {
+    mut demands.use_exit(draft.values, block.terminator)
+  }
+  for position in 0..definitions.steps.length()
+    invariant demands.values.count() == draft.values.length()
+  {
+    if definitions.step_at(position) is Some(step) && is_observable(draft, step)
+      && !definitions.frees_allocation(step)
+    { mut demands.steps.enter(position) }
+  }
+  mut demands.settle(definitions)
+  let addressed = list_addressed_slots(draft, demands.values)
+  for position in 0..definitions.steps.length() {
+    if definitions.step_at(position) is Some(step) && informs(draft, demands.values, addressed, step) {
+      mut demands.steps.enter(position)
+    }
+  }
+  step_flags.StepFlags(own layout, used: own demands.steps)
+}
+
+fn link_unused_writes(draft: ssa.Draft, demands: step_flags.StepFlags) -> graph_walks.Links[ssa.ValueId] {
+  let count = draft.values.length()
+  var sources = compaction.link_incoming_arguments(draft.blocks, value_count: count, is_linked: fn(parameter) {
+    ssa.find_region(draft.values, parameter) is Some(_)
+  })
+  if !demands.has_unused() { return own sources }
+  for block_index, block in draft.blocks.enumerate()
+    invariant sources.owner_count() == count
+  {
+    for step_index, step in block.steps.enumerate()
+      invariant sources.owner_count() == count
+    {
+      if demands.has_step(block_index, step_index) { continue }
+      let footprint = footprints.trace(step)
+      for position in 0..footprint.length()
+        invariant sources.owner_count() == count
+      {
+        if footprint.access(position).replaced() is Some((input, output)) && output.index < count {
+          mut sources.add(output.index, input)
+        }
+      }
+    }
+  }
+  own sources
+}
+
+internal fn remove_unused_steps(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
+  let draft = function.draft()
+  let Some(layout) = step_flags.build_step_layout(draft.blocks) else { return Ok(own function) }
+  let demands = find_demands(draft, own layout, unread: later_reads.find_unread_writes(function))
+  let replacements = value_replacement.find_replacements(link_unused_writes(draft, demands))
+  if !demands.has_unused() { return (own function).substitute(replacements) }
+  let opened = (own function).open()
+  let remaining = own opened.code
+  var blocks: List[ssa.Block] = List.with_capacity(remaining.blocks.length())
+  var block_index: UInt64 = 0
+  for block in own remaining.blocks
+    invariant block_index == visited.length()
+  {
+    var steps: List[ssa.Step] = []
+    var index: UInt64 = 0
+    for step in own block.steps
+      invariant index == visited.length()
+    {
+      if demands.has_step(block_index, index) { mut steps.push(own step) }
+      index += 1
+    }
+    mut blocks.push(ssa.Block(parameters: own block.parameters, own steps, terminator: own block.terminator))
+    block_index += 1
+  }
+  let code = compaction.substitute(ssa.Code(values: own remaining.values, own blocks), replacements)
+  (own opened.shell).close(own code)
+}

@@ -1,0 +1,560 @@
+use backend.callables
+use backend.callables.called_routines
+use backend.callables.table as callable_table
+use backend.emission
+use backend.expansion
+use backend.layout
+use backend.lowering.adapters
+use backend.lowering.calls
+use backend.lowering.capabilities as capabilities_module
+use backend.lowering.generated
+use backend.lowering.lowered
+use backend.lowering.places
+use backend.lowering.scalars
+use backend.lowering.structures
+use backend.meaning
+use backend.numbers
+use backend.routines
+use backend.scalar
+use backend.signature
+use backend.signature.scalar_functions
+use backend.ssa
+use backend.symbol
+use backend.type_layouts
+use backend.values
+use core
+use core.identity
+use core.types
+use mir.signature as callable
+use specialization
+use standard_library.well_known
+use type_properties.program_types
+
+type Supplied(records: List[capabilities_module.Record], providers: List[places.TypedLocation])
+
+type GroupArguments(commands: values.ScalarValue, reports: values.ScalarValue, is_served: values.ScalarValue)
+
+fn learn_providers(
+  known: mut type_layouts.KnownLayouts, callees: mut callable_table.CallableTable, definitions: core.Program,
+  uses: types.CapabilitySet,
+)
+  uses Panic, RunForever
+{
+  for capability in callables.list_capabilities(uses) {
+    let Some((implementation, constructor)) = definitions.capabilities[capability].system_provider else { continue }
+    mut known.add(definitions, types.Type.Named(copy definitions.implementations[implementation].for_type))
+    if constructor is Some(function) { mut callees.add_function(mut known, definitions, specialization.root(function)) }
+    let captured = capabilities_module.find_implementation_uses(definitions, implementation, [])
+    learn_providers(mut known, mut callees, definitions, captured)
+  }
+}
+
+fn learn_supplied_call(
+  known: mut type_layouts.KnownLayouts, callees: mut callable_table.CallableTable, definitions: core.Program,
+  called: specialization.Instance,
+)
+  uses Panic, RunForever
+{
+  mut callees.add_function(mut known, definitions, copy called)
+  let uses = copy callees.find_function(called).written.uses
+  learn_providers(mut known, mut callees, definitions, uses)
+}
+
+fn call_instance(
+  layouts: type_layouts.TypeLayouts,
+  callees: callable_table.CallableTable,
+  writer: mut emission.Writer,
+  instance: specialization.Instance,
+  passed: own List[values.Component],
+  records: List[capabilities_module.Record],
+  destination: Option[places.TypedLocation],
+  origin: ssa.Origin,
+)
+  uses Panic
+{
+  let (function, ..) = callees.find_function(instance)
+  var arguments = own passed
+  for record in records { mut arguments.push(calls.pass_record(copy record.address)) }
+  let target = values.CallTarget.Defined(function.symbol)
+  let _ = calls.finish_call(layouts, mut writer, own target, function.callable, own arguments, destination, origin)
+}
+
+fn supply_provider(
+  layouts: type_layouts.TypeLayouts,
+  callees: callable_table.CallableTable,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  capability: identity.DefinitionId.Capability,
+  scheduler: Option[capabilities_module.Record],
+  providers: mut List[places.TypedLocation],
+  origin: ssa.Origin,
+) -> capabilities_module.Record
+  uses Panic, RunForever
+{
+  let system = copy layouts.definitions.capabilities[capability].system_provider
+    .expect("a program uses a capability that the system does not provide")
+  let implementation = system.implementation
+  let type = types.Type.Named(copy layouts.definitions.implementations[implementation].for_type)
+  let provider = places.reserve(layouts, mut writer, own type)
+  if system.constructor is Some(constructor) {
+    let instance = specialization.root(constructor)
+    call_instance(layouts, callees, mut writer, instance, [], [], Some(copy provider), origin)
+  }
+  let uses = capabilities_module.find_implementation_uses(layouts.definitions, implementation, [])
+  var captured: List[values.ScalarValue] = []
+  for used in callables.list_capabilities(uses) {
+    let record = supply_provider(layouts, callees, mut writer, mut requests, used, scheduler, mut providers, origin)
+    mut captured.push(own record.address)
+  }
+  let held = expansion.address_provider(mut writer, places.hold(layouts, copy provider))
+  let table = mut requests.generate(generated.Generated.MethodTable(implementation, arguments: []))
+  let address = expansion.bind_capability(mut writer, held, table, captured)
+  mut providers.push(own provider)
+  let record = capabilities_module.Record(capability, own address, leads_to_receiver: false)
+  if scheduler is Some(tasks) && layouts.definitions.implementations[implementation].receiver is Mutable(_) {
+    return capabilities_module.lock_record(
+      mut writer, mut requests, capabilities_module.create_lock(mut writer, tasks), record,
+    )
+  }
+  own record
+}
+
+fn supply(
+  layouts: type_layouts.TypeLayouts,
+  callees: callable_table.CallableTable,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  uses: types.CapabilitySet,
+  granted: List[capabilities_module.Record],
+  origin: ssa.Origin,
+) -> Supplied
+  uses Panic, RunForever
+{
+  var records: List[capabilities_module.Record] = []
+  var providers: List[places.TypedLocation] = []
+  let supplied = callables.list_capabilities(uses)
+  var scheduler: Option[capabilities_module.Record] = None
+  if supplied.contains(capabilities_module.tasks) {
+    scheduler = capabilities_module.find_record(granted, capabilities_module.tasks)
+    if scheduler is None {
+      scheduler = Some(supply_provider(
+        layouts, callees, mut writer, mut requests, capabilities_module.tasks, None, mut providers, origin,
+      ))
+    }
+  }
+  for capability in supplied {
+    let present = if scheduler is Some(tasks) && tasks.capability == capability {
+      Some(copy tasks)
+    } else {
+      capabilities_module.find_record(granted, capability)
+    }
+    mut records.push(match own present {
+      Some(record) => own record
+      None => supply_provider(layouts, callees, mut writer, mut requests, capability, scheduler, mut providers, origin)
+    })
+  }
+  Supplied(own records, own providers)
+}
+
+fn drop_providers(
+  layouts: type_layouts.TypeLayouts, writer: mut emission.Writer, routines: mut called_routines.CalledRoutines, supplied: Supplied,
+)
+  uses Panic, RunForever
+{
+  for provider in supplied.providers { structures.drop_located(layouts, mut writer, mut routines, provider) }
+}
+
+fn find_text_copying() -> specialization.Instance {
+  specialization.root(identity.DefinitionId.Function(identity.make_well_known_key(well_known.Item.TextCopiedFrom)))
+}
+
+fn copy_argument(
+  layouts: type_layouts.TypeLayouts,
+  callees: callable_table.CallableTable,
+  writer: mut emission.Writer,
+  vector: values.ScalarValue,
+  index: ssa.ValueId,
+  target: places.TypedLocation,
+  origin: ssa.Origin,
+)
+  uses Panic
+{
+  let slot = vector.step_to(mut writer, index, stride: 8).follow(mut writer)
+  let argument = slot.load(mut writer, scalar.Scalar.Pointer)
+  let length = expansion.measure_text(layouts.layouts(), mut writer, argument, origin)
+  let copying = find_text_copying()
+  let parameter = callees.find_function(copying).written.parameters[0]
+  let header = layouts.find(parameter.type)
+  let text = values.reserve_storage(mut writer, header)
+  let count = values.make_number(length)
+  values.write_header(mut writer, text, layout.Header(address: own argument, length: copy count, capacity: count))
+  let passed = values.Component(value: values.Value.Stored(location: own text, layout: header), is_moved: false)
+  call_instance(layouts, callees, mut writer, copying, [own passed], [], Some(copy target), origin)
+}
+
+fn collect_arguments(
+  layouts: type_layouts.TypeLayouts,
+  callees: callable_table.CallableTable,
+  writer: mut emission.Writer,
+  reports: mut lowered.Reports,
+  type: types.Type,
+  count: ssa.ValueId,
+  vector: ssa.ValueId,
+  origin: ssa.Origin,
+) -> places.TypedLocation
+  uses Panic, RunForever
+{
+  let list = places.reserve(layouts, mut writer, copy type)
+  let element = program_types.find_element_type(layouts.definitions, type)
+  let held = layouts.find(element)
+  let stored = places.open_storage(layouts, list)
+  let buffer = expansion.allocate_buffer(
+    layouts.layouts(), mut writer, mut reports.failures, stored, held, count, origin,
+  )
+  let address = mut writer.compute(
+    ssa.Operation.Convert(conversion: meaning.Conversion.IntegerToPointer, value: vector),
+  )
+  let start = values.make_external_address(mut writer, address)
+  let zero = numbers.make_constant(mut writer, meaning.word, bits: 0)
+  let entry = mut writer.start_loop([zero], types: [meaning.word])
+  let index = entry.parameters[0]
+  let is_below = meaning.IntegerComparison.Less(scalar.Signedness.Unsigned)
+  let arms = mut writer.branch(numbers.compare_words(mut writer, is_below, left: index, right: count))
+  mut writer.resume(arms.yes)
+  let text = places.reserve(layouts, mut writer, own element)
+  copy_argument(layouts, callees, mut writer, start, index, text, origin)
+  let moved = values.Component(value: places.hold(layouts, own text), is_moved: true)
+  buffer.push(layouts.layouts(), mut writer, mut reports.failures, moved, origin)
+  let one = numbers.make_constant(mut writer, meaning.word, bits: 1)
+  mut writer.repeat(entry.loop, [numbers.add_words(mut writer, left: index, right: one)])
+  mut writer.resume(arms.no)
+  own list
+}
+
+fn read_status(
+  layouts: type_layouts.TypeLayouts, writer: mut emission.Writer, returned: places.TypedLocation,
+) -> ssa.ValueId
+  uses Panic, RunForever
+{
+  if returned.type is Primitive(Unit) {
+    return numbers.make_constant(mut writer, scalar.Scalar.Integer(scalar.Width.Bits32), bits: 0)
+  }
+  let field_type = program_types.find_field_type(layouts.definitions, returned.type, variant: None, index: 0)
+  let Integer(type) = scalars.find_numeric(layouts.definitions, field_type) else {
+    Panic.crash("an exit code is no integer")
+  }
+  let code = returned.location.load(mut writer, scalar.Scalar.Integer(type.width))
+  numbers.resize_integer(mut writer, code.value(), source: type, target: scalar.Width.Bits32)
+}
+
+public fn lower_main(
+  known: mut type_layouts.KnownLayouts,
+  callees: mut callable_table.CallableTable,
+  definitions: core.Program,
+  entry: identity.DefinitionId,
+) -> lowered.Lowered
+  uses Panic, RunForever
+{
+  let instance = specialization.root(entry)
+  learn_supplied_call(mut known, mut callees, definitions, instance)
+  if !callees.find_function(instance).written.parameters.is_empty() {
+    mut callees.add_function(mut known, definitions, find_text_copying())
+  }
+  let layouts = type_layouts.TypeLayouts(definitions, known)
+  let function = routines.ProgramFunction.RunProgram
+  let (symbol: name, signature: described) = routines.define_program_function(function)
+  let entered = callables.Callable.of_scalars(own described)
+  var opened = adapters.open(name, entered)
+  let origin = copy opened.origin
+  let signature = callees.find_function(instance).written
+  var arguments: List[places.TypedLocation] = []
+  var passed: List[values.Component] = []
+  for parameter in signature.parameters {
+    let count = opened.parameters[0].held().value()
+    let vector = opened.parameters[1].held().value()
+    let list = collect_arguments(
+      layouts, callees, mut opened.writer, mut opened.reports, parameter.type, count, vector, origin,
+    )
+    let is_moved = parameter.mode is Own
+    mut passed.push(values.Component(value: places.hold(layouts, copy list), is_moved))
+    if !is_moved { mut arguments.push(own list) }
+  }
+  let supplied = supply(layouts, callees, mut opened.writer, mut opened.requests, signature.uses, granted: [], origin)
+  if signature.output is Never {
+    call_instance(layouts, callees, mut opened.writer, instance, own passed, supplied.records, None, origin)
+    return (own opened).finish_diverging(layouts)
+  }
+  let returned = places.reserve(layouts, mut opened.writer, copy signature.output)
+  call_instance(
+    layouts, callees, mut opened.writer, instance, own passed, supplied.records, Some(copy returned), origin,
+  )
+  for argument in arguments {
+    structures.drop_located(layouts, mut opened.writer, mut opened.requests.routines, argument)
+  }
+  drop_providers(layouts, mut opened.writer, mut opened.requests.routines, supplied)
+  let status = read_status(layouts, mut opened.writer, returned)
+  let value = values.hold_number(status, type: scalar.Scalar.Integer(scalar.Width.Bits32))
+  (own opened).finish(layouts, entered, value)
+}
+
+public let initialize_seed: identity.DefinitionId =
+  identity.DefinitionId.Function(identity.make_well_known_key(well_known.Item.InitializeSeed))
+
+public fn lower_unread_seeds(layouts: type_layouts.TypeLayouts) -> lowered.Lowered uses Panic {
+  let (symbol: name, signature: described) =
+    routines.define_program_function(routines.ProgramFunction.InitializeSeeds)
+  let entered = callables.Callable.of_scalars(own described)
+  adapters.open(name, entered).finish(layouts, entered, values.Value.Nothing)
+}
+
+public fn lower_seed_initializer(
+  known: mut type_layouts.KnownLayouts, callees: mut callable_table.CallableTable, definitions: core.Program,
+) -> lowered.Lowered
+  uses Panic, RunForever
+{
+  let instance = specialization.root(initialize_seed)
+  learn_supplied_call(mut known, mut callees, definitions, instance)
+  let layouts = type_layouts.TypeLayouts(definitions, known)
+  let function = routines.ProgramFunction.InitializeSeeds
+  let (symbol: name, signature: described) = routines.define_program_function(function)
+  let entered = callables.Callable.of_scalars(own described)
+  var opened = adapters.open(name, entered)
+  let signature = callees.find_function(instance).written
+  var passed: List[values.Component] = []
+  for parameter, received in signature.parameters.zip(opened.parameters) {
+    let value = if parameter.mode is Mut {
+      let contents = layouts.find(parameter.type)
+      if contents.size != routines.seed_part_count * 8 {
+        Panic.crash("the standard library initializes ${contents.size} bytes of seed parts, and the runtime stores ${routines.seed_part_count} words")
+      }
+      values.Value.Stored(location: received.held().follow_object(mut opened.writer, contents), layout: contents)
+    } else {
+      copy received
+    }
+    mut passed.push(values.Component(own value, is_moved: false))
+  }
+  let origin = copy opened.origin
+  let supplied = supply(layouts, callees, mut opened.writer, mut opened.requests, signature.uses, granted: [], origin)
+  call_instance(layouts, callees, mut opened.writer, instance, own passed, supplied.records, None, origin)
+  drop_providers(layouts, mut opened.writer, mut opened.requests.routines, supplied)
+  (own opened).finish(layouts, entered, values.Value.Nothing)
+}
+
+public fn lower_test_entry(
+  known: mut type_layouts.KnownLayouts,
+  callees: mut callable_table.CallableTable,
+  definitions: core.Program,
+  name: symbol.Symbol,
+  test: identity.DefinitionId.Test,
+) -> lowered.Lowered
+  uses Panic, RunForever
+{
+  let instance = specialization.root(test)
+  learn_supplied_call(mut known, mut callees, definitions, instance)
+  let layouts = type_layouts.TypeLayouts(definitions, known)
+  let entered = callables.Callable.of_scalars(routines.describe_test_entry())
+  var opened = adapters.open(name, entered)
+  let origin = copy opened.origin
+  let signature = callees.find_function(instance).written
+  var provided: List[types.Requirement] = []
+  for id in callable.test_providers(layouts.definitions, test) {
+    for capability in layouts.definitions.test_providers[id].provided {
+      let requirement = signature.uses.members.find(fn(member) {
+        member.capability == types.Capability.Named(capability)
+      })
+      if requirement is Some(used) { mut provided.push(copy used) }
+    }
+  }
+  let granted = capabilities_module.find_records(
+    layouts.layouts(), mut opened.writer, opened.parameters[0], types.capability_set(provided), origin,
+  )
+  let supplied = supply(layouts, callees, mut opened.writer, mut opened.requests, signature.uses, granted, origin)
+  call_instance(layouts, callees, mut opened.writer, instance, [], supplied.records, None, origin)
+  drop_providers(layouts, mut opened.writer, mut opened.requests.routines, supplied)
+  (own opened).finish(layouts, entered, values.Value.Nothing)
+}
+
+fn pass_function(
+  layouts: type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  parameter: types.ParameterType,
+  code: symbol.Symbol,
+  words: List[expansion.Operand],
+) -> values.Component
+  uses Panic, RunForever
+{
+  let function = places.reserve(layouts, mut writer, copy parameter.type)
+  places.write_function(mut writer, function.location, code, words)
+  values.Component(value: places.hold(layouts, own function), is_moved: parameter.mode is Own)
+}
+
+fn find_group_step(
+  definitions: core.Program, providers: List[identity.DefinitionId.TestProvider], position: UInt64,
+) -> specialization.Instance
+  uses Panic
+{
+  let group = specialization.describe_test_group(definitions, providers)
+  if position < providers.length() { copy group.providers[position] } else { copy group.serve }
+}
+
+fn run_group_step(
+  layouts: type_layouts.TypeLayouts,
+  callees: callable_table.CallableTable,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  providers: List[identity.DefinitionId.TestProvider],
+  position: UInt64,
+  arguments: GroupArguments,
+  granted: List[capabilities_module.Record],
+  origin: ssa.Origin,
+)
+  uses Panic, RunForever
+{
+  let int = scalar.Scalar.Integer(scalar.Width.Bits32)
+  let commands: expansion.Operand = values.Value.Scalar(held: copy arguments.commands, type: int)
+  let reports: expansion.Operand = values.Value.Scalar(held: copy arguments.reports, type: int)
+  let instance = find_group_step(layouts.definitions, providers, position)
+  let signature = callees.find_function(instance).written
+  let runner = signature.parameters.last().expect("a step of a test group takes no function")
+  var passed: List[values.Component] = []
+  if position < providers.length() {
+    let code = mut requests.generate(generated.Generated.GroupStep(providers: copy providers, position: position + 1))
+    let words = [own commands, own reports, values.Value.Scalar(held: copy arguments.is_served, type: scalar.Scalar.Pointer)]
+    mut passed.push(pass_function(layouts, mut writer, runner, code, words))
+  } else {
+    let served = layouts.find(signature.parameters[2].type)
+    let flag = values.Value.Stored(location: arguments.is_served.follow_object(mut writer, served), layout: served)
+    let handed: List[values.Value] = [own commands, own reports, own flag]
+    for value in handed {
+      mut passed.push(values.Component(value: copy value, is_moved: false))
+    }
+    let code = mut requests.generate(generated.Generated.TestChoice(copy providers))
+    mut passed.push(pass_function(layouts, mut writer, runner, code, words: []))
+  }
+  let supplied = supply(layouts, callees, mut writer, mut requests, signature.uses, granted, origin)
+  call_instance(layouts, callees, mut writer, instance, own passed, supplied.records, None, origin)
+  drop_providers(layouts, mut writer, mut requests.routines, supplied)
+}
+
+fn describe_entry(parameters: List[scalar_functions.Passed]) -> callables.Callable
+  uses Panic
+{
+  callables.Callable.of_scalars(scalar_functions.describe(
+    signature.Convention.Native, parameters, scalar_functions.Returned.Nothing, signature.ExternalAccess.Written,
+  ))
+}
+
+internal fn describe_unfinished_constant() -> callables.Callable
+  uses Panic
+{
+  callables.Callable.of_scalars(scalar_functions.describe(
+    signature.Convention.Cold, [], scalar_functions.Returned.Diverges, signature.ExternalAccess.Written,
+  ))
+}
+
+public fn lower_unfinished_constant(
+  layouts: type_layouts.TypeLayouts, name: symbol.Symbol,
+) -> lowered.Lowered uses Panic {
+  var opened = adapters.open(name, describe_unfinished_constant())
+  let origin = copy opened.origin
+  let message = expansion.define_text(mut opened.writer, mut opened.reports.texts, "todo reached")
+  expansion.report(
+    layouts.layouts(), mut opened.writer, routines.Routine.ReachTodo, own message, origin,
+  )
+  (own opened).finish_diverging(layouts)
+}
+
+public fn lower_group_entry(
+  known: mut type_layouts.KnownLayouts,
+  callees: mut callable_table.CallableTable,
+  definitions: core.Program,
+  name: symbol.Symbol,
+  providers: List[identity.DefinitionId.TestProvider],
+) -> lowered.Lowered
+  uses Panic, RunForever
+{
+  learn_supplied_call(mut known, mut callees, definitions, find_group_step(definitions, providers, position: 0))
+  let layouts = type_layouts.TypeLayouts(definitions, known)
+  let int = scalar_functions.Passed.Number(scalar.Scalar.Integer(scalar.Width.Bits32))
+  let is_served = scalar_functions.Passed.Pointer(
+    memory: scalar_functions.PointedMemory.Object(signature.Access.Write), is_retained: false,
+  )
+  let entered = describe_entry([copy int, own int, own is_served])
+  var opened = adapters.open(name, entered)
+  let arguments = GroupArguments(
+    commands: copy opened.parameters[0].held(), reports: copy opened.parameters[1].held(),
+    is_served: copy opened.parameters[2].held(),
+  )
+  let origin = copy opened.origin
+  run_group_step(
+    layouts, callees, mut opened.writer, mut opened.requests, providers, position: 0, arguments, granted: [], origin,
+  )
+  (own opened).finish(layouts, entered, values.Value.Nothing)
+}
+
+fn find_runner_type(
+  definitions: core.Program, step: specialization.Instance,
+) -> types.FunctionType
+  uses Panic, RunForever
+{
+  let signature = callable.of_instance(definitions, step)
+  match signature.parameters.last() {
+    Some((type: Function(function_type), ..)) => copy function_type
+    _ => Panic.crash("a step of a test group takes no function")
+  }
+}
+
+public fn lower_group_step(
+  known: mut type_layouts.KnownLayouts,
+  callees: mut callable_table.CallableTable,
+  definitions: core.Program,
+  name: symbol.Symbol,
+  providers: List[identity.DefinitionId.TestProvider],
+  position: UInt64,
+) -> lowered.Lowered
+  uses Panic, RunForever
+{
+  let runner = find_runner_type(definitions, find_group_step(definitions, providers, position - 1))
+  mut callees.add_closure(mut known, definitions, runner)
+  learn_supplied_call(mut known, mut callees, definitions, find_group_step(definitions, providers, position))
+  let layouts = type_layouts.TypeLayouts(definitions, known)
+  let entered = callees.find_closure(runner).callable
+  var opened = adapters.open(name, entered)
+  let origin = copy opened.origin
+  let environment = copy opened.parameters[0].held()
+  let int = scalar.Scalar.Integer(scalar.Width.Bits32)
+  let pointer = scalar.Scalar.Pointer
+  let arguments = GroupArguments(
+    commands: expansion.read_word(mut opened.writer, environment, index: 0, int),
+    reports: expansion.read_word(mut opened.writer, environment, index: 1, int),
+    is_served: expansion.read_word(mut opened.writer, environment, index: 2, pointer),
+  )
+  let granted = capabilities_module.find_records(
+    layouts.layouts(), mut opened.writer, opened.parameters[1], runner.effects.uses, origin,
+  )
+  run_group_step(
+    layouts, callees, mut opened.writer, mut opened.requests, providers, position, arguments, granted, origin,
+  )
+  (own opened).finish(layouts, entered, values.Value.Nothing)
+}
+
+public fn lower_test_choice(
+  known: mut type_layouts.KnownLayouts,
+  callees: mut callable_table.CallableTable,
+  definitions: core.Program,
+  name: symbol.Symbol,
+  providers: List[identity.DefinitionId.TestProvider],
+) -> lowered.Lowered
+  uses Panic, RunForever
+{
+  let runner = find_runner_type(definitions, find_group_step(definitions, providers, position: providers.length()))
+  mut callees.add_closure(mut known, definitions, runner)
+  let layouts = type_layouts.TypeLayouts(definitions, known)
+  let entered = callees.find_closure(runner)
+  var opened = adapters.open(name, entered.callable)
+  let passed = [copy opened.parameters[1], copy opened.parameters[2]]
+  let _ = expansion.call_routine(
+    layouts.layouts(), mut opened.writer, routines.Routine.RunTest, own passed, opened.origin,
+  )
+  (own opened).finish(layouts, entered.callable, values.Value.Nothing)
+}

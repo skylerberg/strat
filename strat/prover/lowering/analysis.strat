@@ -9,6 +9,7 @@ use prover.quantification
 use prover.lowering.recursion as recursion_module
 use standard_library.well_known
 use support.language
+use support.path
 use type_properties
 
 internal type TypeScope(
@@ -18,7 +19,12 @@ internal type TypeScope(
   bounds: type_properties.Bounds,
 )
 
-internal type InheritedOperation(method: identity.DefinitionId.Operation, substitution: List[types.Argument])
+internal fn home_module(core_definitions: view core.Program, home: identity.DefinitionId) -> view path.ModulePath
+  uses Panic
+{
+  let module, _ = core_definitions.find(home).expect("Missing proof owner").source()
+  module
+}
 
 internal type AllowedCapabilities(capabilities: Set[types.Capability], excluded: Option[types.Capability])
 
@@ -39,12 +45,14 @@ internal fn AllowedCapabilities.from_uses(uses: types.CapabilitySet) -> AllowedC
 
 internal fn AllowedCapabilities.permits(self, capability: types.Capability) -> Bool
   ensures result == self.capabilities.contains(capability)
+  cost allocations == 0
 {
   self.capabilities.contains(capability)
 }
 
 internal fn AllowedCapabilities.permits_panic(self) -> Bool
   ensures result == self.permits(types.Capability.Builtin(language.BuiltinCapability.Panic))
+  cost allocations == 0
 {
   self.permits(types.Capability.Builtin(language.BuiltinCapability.Panic))
 }
@@ -65,45 +73,6 @@ internal fn AllowedCapabilities.with_added(self, capability: types.Capability) -
   AllowedCapabilities(capabilities: own expanded, excluded: copy self.excluded)
 }
 
-internal fn make_clause_scope(
-  scope: TypeScope,
-  clause_source: identity.DefinitionId,
-  clause_substitution: List[types.Argument],
-) -> TypeScope {
-  TypeScope(
-    home: scope.home,
-    source: clause_source,
-    substitution: copy clause_substitution,
-    bounds: copy scope.bounds,
-  )
-}
-
-internal type CallContracts(
-  callee: identity.DefinitionId,
-  substitution: List[types.Argument],
-  inherited: Option[InheritedOperation],
-)
-
-fn CallContracts.declaration(self) -> identity.DefinitionId {
-  match self.inherited {
-    Some(contract) => contract.method
-    None => self.callee
-  }
-}
-
-internal fn CallContracts.clauses(self) -> List[(identity.DefinitionId, view List[types.Argument])] {
-  var clauses: List[(identity.DefinitionId, view List[types.Argument])] = [(self.callee, self.substitution)]
-  if self.inherited is Some(contract) {
-    mut clauses.push((contract.method, contract.substitution))
-  }
-  clauses
-}
-
-internal type ResolvedCall(
-  contracts: CallContracts,
-  uses: types.CapabilitySet,
-)
-
 fn runs_forever_unconditionally(capabilities: types.CapabilitySet) -> Bool {
   capabilities.members.any(fn(item) {
     item.capability is Builtin(RunForever) && item.condition is Always
@@ -120,13 +89,33 @@ internal fn needs_termination_verdict(
   }
 }
 
-internal fn is_definition_aborting(
-  recursion: recursion_module.RecursionAnalysis,
+internal fn definition_may_allocate(
+  declaration_table: core.Program,
   definition_id: identity.DefinitionId,
-) -> Bool
-  cost time O(1)
-{
-  recursion.aborting.contains(definition_id)
+) -> Bool {
+  type_properties.definition_may_allocate(declaration_table, definition_id).unwrap_or(true)
+}
+
+internal fn constant_may_allocate(
+  declaration_table: core.Program,
+  constant: identity.DefinitionId.Constant,
+) -> Bool {
+  let Some(entry) = declaration_table.constants.get(constant) else { return true }
+  var allocates = false
+  walk.walk_expression(walk.Reach.Run, fn(part) modifies allocates {
+    if part is Expression(expression) && expression.kind is Call((callee, ..)) {
+      let call_allocates = match callee {
+        Direct(target, ..) => definition_may_allocate(declaration_table, definition_id: target)
+        Indirect(value) => match types.strip_wrappers(value.type) {
+          Function(signature) => type_properties.function_type_may_allocate(signature)
+          _ => true
+        }
+        Capability(..) => true
+      }
+      if call_allocates { allocates = true }
+    }
+  }, entry.value)
+  allocates
 }
 
 internal fn is_capability_method(
@@ -155,9 +144,15 @@ internal fn is_pure_function_value(function_type: types.FunctionType) -> Bool {
     && !has_effectful_capability(function_type.effects.uses)
 }
 
-internal fn call_writes(modes: List[language.Mode], operands: List[encoding.TypedTerm]) -> Bool {
+internal fn call_writes(
+  core_definitions: core.Program, modes: List[language.Mode], operands: List[encoding.TypedTerm],
+) -> Bool
+  uses Panic
+{
   modes.any(fn(mode) { mode is Mut }) || operands.any(fn(operand) {
-    types.erase_views(operand.value_type) is Function(ft) && ft.effects.modifies_captures
+    type_properties.may_invoke_mut(
+      type_properties.carriers(fn(id) { Some(core_definitions.types.get(id)?.facts) }, operand.value_type),
+    )
   })
 }
 
@@ -167,7 +162,8 @@ internal fn may_emit_callee_axiom_ignoring_recursion(
   callee: identity.DefinitionId,
   uses_set: types.CapabilitySet,
 ) -> Bool {
-  !is_definition_aborting(recursion, definition_id: callee)
+  let _ = recursion
+  !definition_may_allocate(declaration_table, definition_id: callee)
     && !uses_unconditional_abort_or_diverge(uses_set)
     && !is_capability_method(declaration_table, callee)
 }
@@ -181,49 +177,6 @@ internal fn may_emit_callee_axiom(
 ) -> Bool {
   !recursion.cyclic_groups.same_component(home, callee)
     && may_emit_callee_axiom_ignoring_recursion(declaration_table, recursion, callee, uses_set)
-}
-
-internal fn function_contracts(
-  core_definitions: core.Program,
-  callee: identity.DefinitionId,
-  substitution: own List[types.Argument],
-) -> CallContracts {
-  let inherited = if core_definitions.find(callee) is Some(ImplementationMethod(operation, inherited, ..)) {
-    Some(InheritedOperation(method: operation, substitution: quantification.specialize(substitution, inherited)))
-  } else { None }
-  CallContracts(callee, own substitution, own inherited)
-}
-
-internal fn resolve_call(
-  core_definitions: core.Program,
-  scope: TypeScope,
-  call: core.Call,
-) -> Option[ResolvedCall]
-  uses Panic
-{
-  let (target, arguments): (identity.DefinitionId, view List[types.Argument]) = match call.callee {
-    Direct(target, substitution) => (target, substitution)
-    Capability(operation, substitution) => (operation, substitution)
-    Indirect(_) => return None
-  }
-  Some(resolve_target(core_definitions, scope, target, arguments, call.uses))
-}
-
-internal fn resolve_method(core_definitions: core.Program, scope: TypeScope, method: core.SelectedMethod) -> ResolvedCall {
-  resolve_target(core_definitions, scope, method.target, method.substitution, method.uses)
-}
-
-fn resolve_target(
-  core_definitions: core.Program,
-  scope: TypeScope,
-  target: identity.DefinitionId,
-  arguments: List[types.Argument],
-  uses: types.CapabilitySet,
-) -> ResolvedCall {
-  ResolvedCall(
-    contracts: function_contracts(core_definitions, target, quantification.erase_arguments(scope.substitution, arguments)),
-    uses: types.substitute_capabilities(scope.substitution, uses),
-  )
 }
 
 internal fn is_indirect_variant(

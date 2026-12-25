@@ -1,0 +1,265 @@
+use backend.optimization.addresses
+use backend.optimization.allocations
+use backend.optimization.value_classes
+use backend.ssa
+use backend.ssa.checker
+
+internal type Holder =
+  | Comparison
+  | Name
+  | Borrower
+  | Keeper
+  | Stranger
+
+internal type Holders(comparison: Bool, name: Bool, borrower: Bool, keeper: Bool, stranger: Bool)
+
+let nobody: Holders = Holders(comparison: false, name: false, borrower: false, keeper: false, stranger: false)
+
+fn Holders.with_holder(self, holder: Holder) -> Holders
+  cost time O(1)
+  cost allocations == 0
+{
+  match holder {
+    Comparison => self with (comparison: true)
+    Name => self with (name: true)
+    Borrower => self with (borrower: true)
+    Keeper => self with (keeper: true)
+    Stranger => self with (stranger: true)
+  }
+}
+
+internal fn Holders.are_all(self, tolerates: fn(Holder) -> Bool) -> Bool
+  cost allocations <= 5 * allocations(tolerates)
+{
+  (!self.comparison || tolerates(Holder.Comparison))
+    && (!self.name || tolerates(Holder.Name))
+    && (!self.borrower || tolerates(Holder.Borrower))
+    && (!self.keeper || tolerates(Holder.Keeper))
+    && (!self.stranger || tolerates(Holder.Stranger))
+}
+
+type Naming(address: ssa.ValueId, name: ssa.ValueId)
+
+internal type AddressHolders(
+  starts: List[ssa.ValueId], holders: List[Holders], slot_starts: List[Option[ssa.ValueId]], names: List[Naming],
+)
+  invariant holders.length() == starts.length()
+  invariant forall i in 0..starts.length() => starts[i].index < holders.length()
+  invariant forall i in 0..slot_starts.length() => slot_starts[i] is Some(start) ==> start.index < holders.length()
+
+internal fn AddressHolders.value_count(self) -> UInt64
+  ensures result == self.starts.length()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.starts.length()
+}
+
+internal fn AddressHolders.start_of(self, address: ssa.ValueId) -> ssa.ValueId
+  requires address.index < self.value_count()
+  ensures result.index < self.value_count()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.starts[address.index]
+}
+
+internal fn AddressHolders.holders_of(self, address: ssa.ValueId) -> Holders
+  requires address.index < self.value_count()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.holders[self.start_of(address).index]
+}
+
+internal fn AddressHolders.list_escaping_slots(self, tolerates: fn(Holder) -> Bool) -> List[Bool] {
+  self.slot_starts.map(fn(start) { start is Some(address) && !self.holders_of(address).are_all(tolerates) })
+}
+
+internal fn AddressHolders.group_names(self) -> value_classes.ValueClasses {
+  var classes = value_classes.ValueClasses.over(self.value_count())
+  for index, start in self.starts.enumerate() { mut classes.unite(ssa.ValueId(index), start) }
+  for (address, name) in self.names { mut classes.unite(address, name) }
+  mut classes.flatten()
+  classes
+}
+
+fn AddressHolders.record(mut self, address: ssa.ValueId, holder: Holder)
+  requires address.index < self.value_count()
+  ensures self.value_count() == old(self.value_count())
+  cost time O(1)
+  cost allocations == 0
+{
+  let start = self.starts[address.index].index
+  self.holders[start] = self.holders[start].with_holder(holder)
+}
+
+fn AddressHolders.record_name(mut self, values: List[ssa.Value], address: ssa.ValueId, name: ssa.ValueId)
+  requires address.index < self.value_count()
+  ensures self.value_count() == old(self.value_count())
+{
+  if !(ssa.find_scalar_type(values, address) is Some(Pointer)) { return }
+  mut self.record(address, Holder.Name)
+  mut self.names.push(Naming(address, name))
+}
+
+fn AddressHolders.record_operation(mut self, values: List[ssa.Value], output: ssa.ValueId, operation: ssa.Operation)
+  requires ssa.operation_refers_below(operation, count: self.value_count())
+  ensures self.value_count() == old(self.value_count())
+{
+  match operation {
+    Constant(..) | SymbolAddress(..) | SlotAddress(_) | VectorConstant(..) => {}
+    ElementAddress(index, ..) => mut self.record(index, Holder.Stranger)
+    Compare(left, right, ..) => {
+      mut self.record(left, Holder.Comparison)
+      mut self.record(right, Holder.Comparison)
+    }
+    Select(condition, yes, no, ..) => {
+      mut self.record(condition, Holder.Stranger)
+      mut self.record_name(values, address: yes, name: output)
+      mut self.record_name(values, address: no, name: output)
+    }
+    Unary(..) | Binary(..) | FusedMultiplyAdd(..) | Convert(..) | VectorUnary(..) | VectorBinary(..) =>
+      for position in 0..operation.operand_count()
+        invariant self.value_count() == old(self.value_count())
+      {
+        mut self.record(operation.operand(position), Holder.Stranger)
+      }
+  }
+}
+
+fn AddressHolders.record_call(
+  mut self, header: ssa.Header, values: List[ssa.Value], callee: ssa.Callee, arguments: List[ssa.ValueId],
+)
+  requires header.knows(callee)
+  requires callee is Address(address, ..) ==> address.index < self.value_count()
+  requires forall i in 0..arguments.length() => arguments[i].index < self.value_count()
+  ensures self.value_count() == old(self.value_count())
+{
+  if callee is Address(address, ..) { mut self.record(address, Holder.Stranger) }
+  let called = header.signature(callee)
+  for index in 0..arguments.length()
+    invariant self.value_count() == old(self.value_count())
+  {
+    if ssa.find_scalar_type(values, arguments[index]) is Some(Pointer) {
+      mut self.record(arguments[index], if called.keeps_argument(index) { Holder.Keeper } else { Holder.Borrower })
+    }
+  }
+}
+
+fn AddressHolders.record_step(mut self, header: ssa.Header, values: List[ssa.Value], step: ssa.Step)
+  requires ssa.step_is_declared(header, step) && ssa.step_refers_below(step, count: self.value_count())
+  ensures self.value_count() == old(self.value_count())
+{
+  match step {
+    Store(value, ..) | AtomicUpdate(value, ..) => mut self.record(value, Holder.Stranger)
+    AtomicCompareExchange(expected, desired, ..) => {
+      mut self.record(expected, Holder.Stranger)
+      mut self.record(desired, Holder.Stranger)
+    }
+    Call(callee, arguments, ..) => if !(allocations.describe_allocation(header, step) is Some(Frees(_))) {
+      mut self.record_call(header, values, callee, arguments)
+    }
+    Assume(..)
+    | Trap(..)
+    | Load(..)
+    | Copy(..)
+    | Exchange(..)
+    | Allocate(..)
+    | Free(..)
+    | Adopt(..)
+    | Absent(_)
+    | Discard(_)
+    | Dead(..)
+    | AtomicLoad(..) => {}
+  }
+}
+
+fn AddressHolders.record_edge(mut self, draft: ssa.Draft, edge: ssa.Edge)
+  requires edge.target.index < draft.blocks.length() && ssa.edge_refers_below(edge, count: self.value_count())
+  ensures self.value_count() == old(self.value_count())
+{
+  let parameters = draft.blocks[edge.target.index].parameters
+  for position in 0..edge.arguments.length()
+    invariant self.value_count() == old(self.value_count())
+  {
+    let argument = edge.arguments[position]
+    match parameters.get(position) {
+      Some(name) => mut self.record_name(draft.values, address: argument, name)
+      None => mut self.record(argument, Holder.Stranger)
+    }
+  }
+}
+
+fn AddressHolders.record_terminator(mut self, draft: ssa.Draft, terminator: ssa.Terminator)
+  requires ssa.terminator_refers_below(terminator, count: self.value_count())
+  requires ssa.edges_target_below(terminator, count: draft.blocks.length())
+  ensures self.value_count() == old(self.value_count())
+{
+  for position in 0..terminator.operand_count()
+    invariant self.value_count() == old(self.value_count())
+  {
+    mut self.record(terminator.operand(position), Holder.Stranger)
+  }
+  for position in 0..terminator.edge_count()
+    invariant self.value_count() == old(self.value_count())
+  {
+    mut self.record_edge(draft, terminator.edge(position))
+  }
+}
+
+fn locate_starts(values: List[ssa.Value], slot_count: UInt64) -> AddressHolders
+  requires ssa.values_are_ordered(values) && ssa.slot_addresses_name_slots(values, count: slot_count)
+  ensures result.value_count() == values.length()
+{
+  var starts: List[ssa.ValueId] = List.with_capacity(values.length())
+  var slot_starts: List[Option[ssa.ValueId]] = List.filled(None, count: slot_count)
+  for index in 0..values.length()
+    invariant starts.length() == index && slot_starts.length() == slot_count
+    invariant forall i in 0..index => starts[i].index < index
+    invariant forall i in 0..slot_count => slot_starts[i] is Some(start) ==> start.index < index
+  {
+    let start = match values[index] {
+      Computed(ElementAddress(base, ..)) => starts[base.index]
+      Computed(SlotAddress(slot)) => slot_starts[slot.index].unwrap_or(ssa.ValueId(index))
+      Computed(_) | Parameter(_) | Output(_) => ssa.ValueId(index)
+    }
+    if values[index] is Computed(SlotAddress(slot)) { slot_starts[slot.index] = Some(start) }
+    mut starts.push(start)
+  }
+  AddressHolders(own starts, holders: List.filled(nobody, count: values.length()), own slot_starts, names: [])
+}
+
+internal fn find_address_holders(function: checker.Function) -> AddressHolders
+  ensures result.value_count() == function.draft().values.length()
+{
+  let draft = function.draft()
+  let count = draft.values.length()
+  var known = locate_starts(draft.values, slot_count: draft.header.slots.length())
+  for index in 0..count
+    invariant known.value_count() == count
+  {
+    if draft.values[index] is Computed(operation) {
+      mut known.record_operation(draft.values, output: ssa.ValueId(index), operation)
+    }
+  }
+  for index in 0..draft.blocks.length()
+    invariant known.value_count() == count
+  {
+    let block = draft.blocks[index]
+    for position in 0..block.steps.length()
+      invariant known.value_count() == count
+    {
+      mut known.record_step(draft.header, draft.values, block.steps[position])
+    }
+    mut known.record_terminator(draft, block.terminator)
+  }
+  own known
+}
+
+internal fn find_slot(values: List[ssa.Value], address: addresses.Address) -> Option[ssa.SlotId]
+  cost time O(1)
+  cost allocations == 0
+{
+  if address.root.index < values.length() && values[address.root.index] is Computed(SlotAddress(slot)) { Some(slot) } else { None }
+}

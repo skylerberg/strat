@@ -1,0 +1,232 @@
+use backend.meaning
+use backend.optimization.expressions
+use backend.optimization.recurrences
+use backend.scalar
+use backend.ssa
+use backend.ssa.latencies
+
+fn count_use(uses: mut List[UInt64], value: ssa.ValueId)
+  ensures uses.length() == old(uses.length())
+  cost time O(1)
+  cost allocations == 0
+{
+  if value.index < uses.length() && uses[value.index] < UInt64.maximum {
+    uses[value.index] = uses[value.index] + 1
+  }
+}
+
+fn count_value_uses(code: ssa.Code) -> List[UInt64] {
+  let count = code.values.length()
+  var uses: List[UInt64] = List.filled(0, count)
+  for value in code.values {
+    if value is Computed(operation) {
+      for position in 0..operation.operand_count() { count_use(mut uses, operation.operand(position)) }
+    }
+  }
+  for block in code.blocks {
+    for step in block.steps {
+      if step is Assume(..) { continue }
+      for position in 0..step.operand_count() { count_use(mut uses, step.operand(position)) }
+    }
+    for operand_index in 0..block.terminator.operand_count() { count_use(mut uses, block.terminator.operand(operand_index)) }
+    for position in 0..block.terminator.edge_count() {
+      for argument in block.terminator.edge(position).arguments { count_use(mut uses, argument) }
+    }
+  }
+  own uses
+}
+
+internal fn test_case(
+  simplifier: mut expressions.Simplifier, scrutinee: ssa.ValueId, width: scalar.Width, bits: UInt64,
+) -> ssa.ValueId {
+  let tested = mut simplifier.values.constant(scalar.Scalar.Integer(width), bits)
+  let comparison = meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Equal, width)
+  mut simplifier.simplify(ssa.Operation.Compare(comparison, left: scrutinee, right: tested))
+}
+
+let max_selects: UInt64 = 4
+
+fn can_represent(values: List[ssa.Value], terminator: ssa.Terminator, choice: recurrences.Choice) -> Bool {
+  var selects: UInt64 = 0
+  for position in choice.list_differing_positions()
+    invariant selects <= max_selects
+  {
+    let arguments = choice.arguments_at(position)
+    let Some(fallback) = arguments.last() else { return false }
+    let Some(type) = ssa.find_scalar_type(values, fallback) else { return false }
+    let selected = arguments.count_where(fn(argument) { argument != fallback })
+    if selected > max_selects - selects { return false }
+    if arguments.any(fn(argument) { ssa.find_scalar_type(values, argument) != Some(type) }) { return false }
+    if terminator is Switch(..) && arguments.any(fn(argument) { ssa.constant_of(values, argument) is None }) { return false }
+    selects += selected
+  }
+  true
+}
+
+fn tests_one_alternative(values: List[ssa.Value], target: ssa.Block, choice: recurrences.Choice) -> Bool {
+  let tested = match target.terminator {
+    Branch(condition, ..) => condition
+    Switch(value, ..) => value
+    Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => return false
+  }
+  for position, parameter in target.parameters.enumerate() {
+    let arguments = choice.arguments_at(position)
+    let reads_parameter = tested == parameter
+      || (values.get(tested.index) is Some(Computed(Compare(left, right, ..))) && (left == parameter || right == parameter))
+    if reads_parameter
+      && arguments.any(fn(argument) { ssa.constant_of(values, argument) is Some(_) })
+      && arguments.any(fn(argument) { ssa.constant_of(values, argument) is None })
+    {
+      return true
+    }
+  }
+  false
+}
+
+type Reading(remaining: UInt64, alternatives: List[Bool])
+
+type Pending(value: ssa.ValueId, alternatives: List[Bool])
+
+let max_examined_operations: UInt64 = 32
+
+fn measure_cycles_ahead(values: List[ssa.Value], use_counts: List[UInt64], choice: recurrences.Choice) -> Option[Float64] {
+  let count = choice.alternatives.length()
+  var pending: List[Pending] = []
+  for position in choice.list_differing_positions() {
+    for index, value in choice.arguments_at(position).enumerate() {
+      mut pending.push(Pending(value, alternatives: List.generate(count, fn(alternative) { alternative == index })))
+    }
+  }
+  var readings: Map[ssa.ValueId, Reading] = [:]
+  var cycles = 0.0
+  var examined: UInt64 = 0
+  while mut pending.try_pop() is Some((value, alternatives))
+    invariant examined <= max_examined_operations
+    decreases max_examined_operations - examined, pending.length()
+  {
+    let Some(Computed(operation)) = values.get(value.index) else { continue }
+    let uses = (copy use_counts.get(value.index)).unwrap_or(1)
+    let reading = mut readings.get_or_insert(value, Reading(remaining: uses, alternatives: List.filled(false, count)))
+    for index, reads in alternatives.enumerate() {
+      if reads && index < reading.alternatives.length() { reading.alternatives[index] = true }
+    }
+    if reading.remaining > 1 {
+      reading.remaining -= 1
+      continue
+    }
+    if examined == max_examined_operations { return None }
+    examined += 1
+    if !reading.alternatives.all(fn(reads) { reads }) { cycles += latencies.cycles_of(operation) }
+    for position in 0..operation.operand_count() {
+      mut pending.push(Pending(value: operation.operand(position), alternatives: copy reading.alternatives))
+    }
+  }
+  Some(cycles)
+}
+
+let max_condition_depth: UInt64 = 3
+
+fn compares_repeated_values(
+  values: List[ssa.Value], known: recurrences.Recurrences, tested: ssa.ValueId, parameter: ssa.ValueId, depth: UInt64,
+) -> Bool
+  decreases depth
+{
+  match values.get(tested.index) {
+    Some(Computed(Compare(left, right, ..))) => known.repeats_with(left, parameter) && known.repeats_with(right, parameter)
+    Some(Computed(operation)) if depth > 0 => {
+      for position in 0..operation.operand_count() {
+        if compares_repeated_values(values, known, operation.operand(position), parameter, depth - 1) { return true }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+let cycles_of_miss: Float64 = 20.0
+
+let cycles_of_likely_miss: Float64 = cycles_of_miss / 2.0
+
+let cycles_of_unlikely_miss: Float64 = cycles_of_miss / 4.0
+
+fn is_worth_waiting_for(
+  values: List[ssa.Value], known: recurrences.Recurrences, choice: recurrences.Choice, source: ssa.BlockId, target: ssa.Block,
+) -> Bool {
+  let is_repeated = choice.target.index <= source.index
+  for position in choice.list_differing_positions() {
+    let Some(parameter) = target.parameters.get(position) else { return false }
+    let delay = known.measure_delay(choice, parameter, position, is_repeated)
+    let is_likely_missed = compares_repeated_values(values, known, choice.tested, parameter, depth: max_condition_depth)
+    if delay > (if is_likely_missed { cycles_of_likely_miss } else { cycles_of_unlikely_miss }) { return false }
+  }
+  true
+}
+
+internal type Predictions(use_counts: List[UInt64], recurrences: recurrences.Recurrences)
+
+internal fn Predictions.of(code: ssa.Code, recursive: Option[ssa.Callee]) -> Predictions {
+  Predictions(use_counts: count_value_uses(code), recurrences: recurrences.find_recurrences(code, recursive))
+}
+
+fn Predictions.prefer_select(
+  self, code: ssa.Code, values: List[ssa.Value], source: ssa.BlockId, terminator: ssa.Terminator, choice: recurrences.Choice,
+) -> Bool {
+  code.blocks.get(choice.target.index) is Some(target)
+    && can_represent(values, terminator, choice)
+    && !tests_one_alternative(values, target, choice)
+    && measure_cycles_ahead(values, self.use_counts, choice) is Some(cycles)
+    && cycles <= cycles_of_unlikely_miss
+    && is_worth_waiting_for(values, self.recurrences, choice, source, target)
+}
+
+internal fn Predictions.convert(
+  self, code: ssa.Code, simplifier: mut expressions.Simplifier, source: ssa.BlockId, terminator: ssa.Terminator,
+) -> Option[ssa.Edge] {
+  let choice = recurrences.find_choice(terminator)?
+  if !self.prefer_select(code, simplifier.defined(), source, terminator, choice) { return None }
+  match terminator {
+    Branch(condition, yes, no) => select_branch_edge(mut simplifier, condition, yes, no)
+    Switch(value, cases, otherwise) => select_switch_edge(mut simplifier, scrutinee: value, cases, otherwise)
+    Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => None
+  }
+}
+
+fn select_branch_edge(
+  simplifier: mut expressions.Simplifier, condition: ssa.ValueId, yes: ssa.Edge, no: ssa.Edge,
+) -> Option[ssa.Edge] {
+  if yes.arguments.length() != no.arguments.length() { return None }
+  var arguments: List[ssa.ValueId] = List.with_capacity(yes.arguments.length())
+  for chosen, other in yes.arguments.zip(no.arguments) {
+    if chosen == other {
+      mut arguments.push(chosen)
+    } else {
+      let type = ssa.find_scalar_type(simplifier.defined(), chosen)?
+      mut arguments.push(mut simplifier.simplify(ssa.Operation.Select(type, condition, yes: chosen, no: other)))
+    }
+  }
+  Some(ssa.Edge(target: yes.target, own arguments))
+}
+
+fn select_switch_edge(
+  simplifier: mut expressions.Simplifier, scrutinee: ssa.ValueId, cases: List[ssa.SwitchCase], otherwise: ssa.Edge,
+) -> Option[ssa.Edge] {
+  let width = simplifier.values.table.width_of(scrutinee)?
+  var arguments = copy otherwise.arguments
+  for case in cases.reversed() {
+    var is_case: Option[ssa.ValueId] = None
+    for position, argument in case.edge.arguments.enumerate() {
+      if position < arguments.length() && argument != arguments[position] {
+        let type = ssa.find_scalar_type(simplifier.defined(), argument)?
+        let condition = match is_case {
+          Some(tested) => tested
+          None => test_case(mut simplifier, scrutinee, width, bits: case.value)
+        }
+        is_case = Some(condition)
+        arguments[position] = mut simplifier.simplify(
+          ssa.Operation.Select(type, condition, yes: argument, no: arguments[position]),
+        )
+      }
+    }
+  }
+  Some(ssa.Edge(target: otherwise.target, own arguments))
+}

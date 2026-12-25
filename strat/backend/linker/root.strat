@@ -1,0 +1,474 @@
+use backend.linker.folding
+use backend.linker.layout
+use backend.linker.relocation
+use backend.linker.resolution
+use backend.object
+use backend.object.definitions
+use backend.object.libraries
+use backend.sites
+use backend.symbol
+use standard.binary
+use standard.cryptography
+use support.platform
+
+public type LinkError =
+  | Duplicate(symbol: symbol.Symbol)
+  | Undefined(symbol: symbol.Symbol, referrer: Option[String])
+  | Unexported(symbol: symbol.Import, referrer: String)
+  | TooLarge
+  | UnlocatedTraces
+  | Unencodable(cause: relocation.Unencodable, target: symbol.Referent, referrer: String)
+  | MisplacedPointer(symbol: symbol.Symbol, offset: UInt64)
+  | DistantImport(symbol: libraries.BoundImport, offset: Int64)
+
+public type ImportSlot(symbol: libraries.BoundImport, address: UInt64, offset: Int64)
+
+public type Function(name: String, address: UInt64, length: UInt64)
+
+public type Linked(
+  file: List[UInt8],
+  segments: List[layout.Segment],
+  system_library: symbol.LinkName,
+  imports: List[ImportSlot],
+  pointers: List[UInt64],
+  functions: List[Function],
+  entry: UInt64,
+)
+
+public type Input(
+  definitions: definitions.Definitions,
+  entry: symbol.Symbol,
+  distinct: Set[symbol.Symbol],
+  system: libraries.SystemLibraries,
+  files: List[String],
+  frames: Map[symbol.Symbol, List[sites.Frame]],
+)
+
+fn hold_trace_table(bytes: own List[UInt8]) -> object.Fragment {
+  object.Fragment(
+    symbol: sites.trace_table_symbol(), name: "trace_table", section: object.Section.ReadOnlyData, alignment: 4,
+    own bytes, references: [], lines: None,
+  )
+}
+
+type TraceTable(fragment: UInt64, traces: sites.Traces, trace_of: List[Option[UInt64]])
+
+fn collect_traces(
+  graph: resolution.Graph, table: UInt64, files: own List[String], frames: Map[symbol.Symbol, List[sites.Frame]],
+  architecture: platform.Architecture,
+) -> TraceTable
+  uses Panic
+{
+  var traces = sites.Traces.create(own files)
+  var trace_of: List[Option[UInt64]] = List.filled(None, count: graph.fragments.length())
+  for index in graph.reached {
+    if frames.get(graph.fragments[index].symbol) is Some(traced) {
+      trace_of[index] = Some(mut traces.add(traced, code_unit: if architecture is Arm64 { 4 } else { 1 }))
+    }
+  }
+  TraceTable(fragment: table, own traces, own trace_of)
+}
+
+type Outline(is_code: Bool, length: UInt64, alignment: UInt64, reference_count: UInt64, trace: Option[UInt64])
+
+fn digest_contents(fragment: object.Fragment, targets: List[resolution.Target]) -> Array[UInt8, 32]
+  uses Panic
+{
+  var encoder = binary.Encoder.onto(copy fragment.bytes)
+  for position, reference in fragment.references.enumerate() {
+    mut encoder.uint64(reference.offset, binary.ByteOrder.LittleEndian)
+    mut encoder.int64(reference.addend, binary.ByteOrder.LittleEndian)
+    binary.write_value(reference.field, mut encoder)
+    if targets[position] is Import(import) { binary.write_value(import, mut encoder) }
+  }
+  cryptography.blake3(encoder.written())
+}
+
+fn can_fold(graph: resolution.Graph, index: UInt64, distinct: Set[symbol.Symbol]) -> Bool
+  uses Panic
+{
+  let fragment = graph.fragments[index]
+  fragment.section is Code | ReadOnlyData && !fragment.bytes.is_empty() && !distinct.contains(fragment.symbol)
+}
+
+fn group_contents(
+  graph: resolution.Graph, trace_of: List[Option[UInt64]], distinct: Set[symbol.Symbol],
+) -> List[List[UInt64]]
+  uses Panic
+{
+  var outlines: Map[Outline, List[UInt64]] = [:]
+  for index in graph.reached {
+    if !can_fold(graph, index, distinct) { continue }
+    let fragment = graph.fragments[index]
+    let outline = Outline(
+      is_code: fragment.section is Code, length: fragment.bytes.length(), alignment: fragment.alignment,
+      reference_count: fragment.references.length(), trace: trace_of[index],
+    )
+    mut outlines.get_or_insert(outline, default: []).push(index)
+  }
+  var groups: List[List[UInt64]] = []
+  for _, similar in outlines {
+    if similar.length() < 2 { continue }
+    var contents: Map[Array[UInt8, 32], List[UInt64]] = [:]
+    for index in similar {
+      mut contents.get_or_insert(digest_contents(graph.fragments[index], graph.targets[index]), default: []).push(index)
+    }
+    for _, group in contents { if group.length() > 1 { mut groups.push(copy group) } }
+  }
+  own groups
+}
+
+fn find_representatives(
+  graph: resolution.Graph, trace_of: List[Option[UInt64]], distinct: Set[symbol.Symbol],
+) -> List[UInt64]
+  uses Panic, RunForever
+{
+  let count = graph.fragments.length()
+  let groups = group_contents(graph, trace_of, distinct)
+  var classes: List[UInt64] = List.filled(0, count)
+  var class_count: UInt64 = groups.length()
+  var is_grouped: List[Bool] = List.filled(false, count)
+  var uses_of: List[List[folding.Use]] = List.filled([], count)
+  for class, group in groups.enumerate() {
+    for index in group {
+      classes[index] = class
+      is_grouped[index] = true
+      for position, target in graph.targets[index].enumerate() {
+        if target is Fragment(used) { mut uses_of[used].push(folding.Use(user: index, position)) }
+      }
+    }
+  }
+  for index in 0..count {
+    if !is_grouped[index] {
+      classes[index] = class_count
+      class_count += 1
+    }
+  }
+  let refined = folding.refine(own classes, uses_of)
+  var first_of: Map[UInt64, UInt64] = Map.with_capacity(count)
+  var representatives: List[UInt64] = List.generate(count, fn(index) { index })
+  for index in graph.reached {
+    if first_of.get(refined[index]) is Some(first) {
+      representatives[index] = first
+    } else {
+      mut first_of.insert(refined[index], index)
+    }
+  }
+  own representatives
+}
+
+fn redirect(graph: mut resolution.Graph, representatives: List[UInt64])
+  uses Panic
+{
+  for index in 0..graph.targets.length() {
+    if representatives[index] != index { continue }
+    for position in 0..graph.targets[index].length() {
+      if graph.targets[index][position] is Fragment(target) {
+        graph.targets[index][position] = resolution.Target.Fragment(representatives[target])
+      }
+    }
+  }
+}
+
+type Alias(representative: UInt64, name: String)
+
+fn list_aliases(graph: resolution.Graph, representatives: List[UInt64]) -> List[Alias]
+  uses Panic
+{
+  var aliases: Set[Alias] = []
+  for index in graph.reached {
+    let representative = representatives[index]
+    let fragment = graph.fragments[index]
+    if representative != index && fragment.section is Code && fragment.name != graph.fragments[representative].name {
+      mut aliases.insert(Alias(representative, name: copy fragment.name))
+    }
+  }
+  var listed: List[Alias] = List.with_capacity(aliases.length())
+  for alias in aliases { mut listed.push(copy alias) }
+  own listed
+}
+
+type LaidRow(offset: UInt64, coverage: sites.Coverage)
+
+type Layouts(sections: Map[layout.Section, layout.SectionLayout], rows: List[LaidRow])
+
+fn add_far_stubs(
+  graph: mut resolution.Graph, region: UInt64, members: List[UInt64], region_of: List[Option[UInt64]],
+) -> List[UInt64]
+  uses Panic
+{
+  var stubs: List[UInt64] = []
+  var stub_of: Map[UInt64, UInt64] = [:]
+  for index in members {
+    for position in 0..graph.targets[index].length() {
+      if !(graph.fragments[index].references[position].field is Arm64Branch26) { continue }
+      let Fragment(callee) = copy graph.targets[index][position] else { continue }
+      if region_of[callee] == Some(region) { continue }
+      let stub = match stub_of.get(callee) {
+        Some(existing) => existing
+        None => {
+          let page = resolution.Target.Fragment(callee)
+          let added = mut graph.add(resolution.render_far_stub(graph.fragments[callee], region), targets: [copy page, page])
+          mut stub_of.insert(callee, added)
+          mut stubs.push(added)
+          added
+        }
+      }
+      graph.targets[index][position] = resolution.Target.Fragment(stub)
+    }
+  }
+  own stubs
+}
+
+fn order_code(graph: mut resolution.Graph, code: List[UInt64], architecture: platform.Architecture) -> List[UInt64]
+  uses Panic
+{
+  if architecture is X8664 { return copy code }
+  let lengths = code.map(fn(index) { graph.fragments[index].bytes.length() + graph.fragments[index].alignment })
+  let ends = layout.divide_code(lengths, callee_count: graph.fragments.length())
+  var region_of: List[Option[UInt64]] = List.filled(None, count: graph.fragments.length())
+  var start: UInt64 = 0
+  for region, end in ends.enumerate() {
+    for index in code[start..end] { region_of[index] = Some(region) }
+    start = end
+  }
+  var ordered: List[UInt64] = List.with_capacity(code.length())
+  start = 0
+  for region, end in ends.enumerate() {
+    mut ordered.append_items(code[start..end])
+    mut ordered.append(add_far_stubs(mut graph, region, code[start..end], region_of))
+    start = end
+  }
+  own ordered
+}
+
+fn list_rows(code: layout.SectionLayout, trace_of: List[Option[UInt64]]) -> List[LaidRow] {
+  var rows: List[LaidRow] = []
+  for (fragment, offset) in code.slots {
+    let coverage = match (copy trace_of.get(fragment)).unwrap_or(None) {
+      Some(trace) => sites.Coverage.Traced(trace)
+      None => sites.Coverage.Untraced
+    }
+    let continues_untraced = coverage is Untraced && rows.last() is Some((coverage: Untraced, ..))
+    if !continues_untraced { mut rows.push(LaidRow(offset, coverage)) }
+  }
+  mut rows.push(LaidRow(offset: code.length, coverage: sites.Coverage.Outside))
+  own rows
+}
+
+fn lay_out_sections(
+  graph: mut resolution.Graph, representatives: List[UInt64], table: TraceTable, architecture: platform.Architecture,
+  rebases_pointers: Bool,
+) -> Layouts
+  uses Panic
+{
+  var members: Map[layout.Section, List[UInt64]] = [:]
+  for index in graph.reached {
+    if representatives[index] == index {
+      let section = layout.classify(graph.fragments[index], rebases_pointers)
+      mut members.get_or_insert(section, default: []).push(index)
+    }
+  }
+  let code = order_code(mut graph, (mut members.take(layout.Section.Code)).unwrap_or([]), architecture)
+  var code_layout = layout.SectionLayout.empty()
+  for index in code {
+    mut code_layout.place(index, graph.fragments[index].bytes.length(), graph.fragments[index].alignment)
+  }
+  let rows = list_rows(code_layout, table.trace_of)
+  graph.fragments[table.fragment] =
+    hold_trace_table(List.filled(0, count: table.traces.measure_table(rows.length())))
+  var sections: Map[layout.Section, layout.SectionLayout] = [:]
+  mut sections.insert(layout.Section.Code, own code_layout)
+  for section, listed in members {
+    var ordered = copy listed
+    mut ordered.sort_by_key_stable(fn(index) { UInt64.maximum - graph.fragments[index].alignment })
+    var laid = layout.SectionLayout.empty()
+    for index in ordered {
+      mut laid.place(index, graph.fragments[index].length(), graph.fragments[index].alignment)
+    }
+    mut sections.insert(section, own laid)
+  }
+  Layouts(own sections, own rows)
+}
+
+fn render_trace_table(table: TraceTable, layouts: Layouts, addresses: List[UInt64]) -> Result[object.Fragment, LinkError]
+  uses Panic
+{
+  let code = addresses[layouts.sections[layout.Section.Code].slots[0].fragment]
+  let rows = layouts.rows.map(fn(row) { sites.Row(code: code + row.offset, coverage: row.coverage) })
+  let bytes = table.traces.render_table(addresses[table.fragment], rows).ok_or(LinkError.UnlocatedTraces)?
+  Ok(hold_trace_table(own bytes))
+}
+
+fn locate_fragments(count: UInt64, segments: List[layout.Segment], layouts: Layouts) -> List[UInt64]
+  uses Panic
+{
+  var addresses: List[UInt64] = List.filled(0, count)
+  for segment in segments {
+    for placed in segment.sections {
+      for (fragment, offset) in layouts.sections[placed.section].slots { addresses[fragment] = placed.address + offset }
+    }
+  }
+  own addresses
+}
+
+fn pad_to(file: mut List[UInt8], offset: UInt64)
+  uses Panic
+{
+  if offset > file.length() { mut file.append(List.filled(0, count: offset - file.length())) }
+}
+
+let largest_chained_offset: Int64 = 256
+
+type Output(file: List[UInt8], imports: List[ImportSlot], pointers: List[UInt64])
+
+fn Output.write_fragment(
+  mut self, fragment: object.Fragment, targets: List[resolution.Target], addresses: List[UInt64], index: UInt64,
+  rebases_pointers: Bool,
+) -> Result[Unit, LinkError]
+  uses Panic
+{
+  let start = self.file.length()
+  mut self.file.append_items(fragment.bytes)
+  for position, reference in fragment.references.enumerate() {
+    let (offset, field, target, addend, ..) = reference
+    let address = addresses[index] + offset
+    if field is Absolute64 && rebases_pointers && (address % 8 != 0 || fragment.section is Code) {
+      return Err(LinkError.MisplacedPointer(symbol: fragment.symbol, offset))
+    }
+    let pointed = match targets[position] {
+      Fragment(pointed) => pointed
+      Import(import) => {
+        if rebases_pointers && !(0 <= addend && addend < largest_chained_offset) {
+          return Err(LinkError.DistantImport(symbol: copy import, offset: addend))
+        }
+        mut self.imports.push(ImportSlot(symbol: copy import, address, offset: addend))
+        continue
+      }
+    }
+    if field is Absolute64 && rebases_pointers { mut self.pointers.push(address) }
+    let destination = addresses[pointed]
+    let width = field.width()
+    let unlinked = relocation.read_word(self.file, start + offset, width)
+    let word = relocation.encode_field(field, unlinked, address, destination, addend).map_error(fn(cause) {
+      LinkError.Unencodable(cause, target: copy target, referrer: copy fragment.name)
+    })?
+    relocation.write_word(mut self.file, start + offset, width, word)
+  }
+  Ok(Unit)
+}
+
+fn list_functions(
+  graph: resolution.Graph, code: layout.SectionLayout, addresses: List[UInt64], aliases: List[Alias],
+) -> List[Function]
+  uses Panic
+{
+  var functions: List[Function] = List.with_capacity(code.slots.length() + aliases.length())
+  for (fragment: index, ..) in code.slots {
+    let fragment = graph.fragments[index]
+    mut functions.push(Function(name: copy fragment.name, address: addresses[index], length: fragment.bytes.length()))
+  }
+  for (representative, name) in aliases {
+    let length = graph.fragments[representative].bytes.length()
+    mut functions.push(Function(name: copy name, address: addresses[representative], length))
+  }
+  own functions
+}
+
+fn write_sections(
+  graph: resolution.Graph, layouts: Layouts, segments: List[layout.Segment], addresses: List[UInt64],
+  rebases_pointers: Bool,
+) -> Result[Output, LinkError]
+  uses Panic
+{
+  var output = Output(file: [], imports: [], pointers: [])
+  if segments.last() is Some(last) { mut output.file.reserve(last.offset + last.file_length) }
+  for segment in segments {
+    for placed in segment.sections {
+      if placed.section is Zeroed { continue }
+      for (fragment: index, offset) in layouts.sections[placed.section].slots {
+        pad_to(mut output.file, placed.offset + offset)
+        mut output.write_fragment(graph.fragments[index], graph.targets[index], addresses, index, rebases_pointers)?
+      }
+    }
+    pad_to(mut output.file, segment.offset + segment.file_length)
+  }
+  Ok(own output)
+}
+
+public opaque type Folded(
+  graph: resolution.Graph,
+  representatives: List[UInt64],
+  names: List[Alias],
+  table: TraceTable,
+  architecture: platform.Architecture,
+  system_library: symbol.LinkName,
+)
+
+public fn fold(input: own Input, architecture: platform.Architecture) -> Result[Folded, LinkError]
+  uses Panic, RunForever
+{
+  var (definitions: defined, entry, distinct, system, files, frames) = own input
+  let table_index = defined.list_fragments().length()
+  mut defined.define(hold_trace_table([])).map_error(fn(duplicate) { LinkError.Duplicate(duplicate.symbol) })?
+  let system_library = copy system.first()
+  var graph = resolution.resolve(own defined, own system, entry, architecture)?
+  let table = collect_traces(graph, table_index, own files, frames, architecture)
+  let representatives = find_representatives(graph, table.trace_of, distinct)
+  let names = list_aliases(graph, representatives)
+  redirect(mut graph, representatives)
+  Ok(Folded(own graph, own representatives, own names, own table, architecture, own system_library))
+}
+
+public opaque type LaidOut(folded: Folded, layouts: Layouts, rebases_pointers: Bool)
+
+public fn Folded.lay_out(own self, rebases_pointers: Bool) -> LaidOut
+  uses Panic
+{
+  var folded = own self
+  let layouts =
+    lay_out_sections(mut folded.graph, folded.representatives, folded.table, folded.architecture, rebases_pointers)
+  LaidOut(own folded, own layouts, rebases_pointers)
+}
+
+public fn LaidOut.sections(self) -> view Map[layout.Section, layout.SectionLayout]
+  cost allocations == 0
+{
+  self.layouts.sections
+}
+
+public type Imports(system_library: symbol.LinkName, bound: List[libraries.BoundImport])
+
+public fn LaidOut.list_imports(self) -> Imports
+  uses Panic
+{
+  let (graph, representatives, ..) = self.folded
+  var bound: List[libraries.BoundImport] = []
+  for index in graph.reached {
+    if representatives[index] != index { continue }
+    for target in graph.targets[index] { if target is Import(import) { mut bound.push(copy import) } }
+  }
+  Imports(system_library: copy self.folded.system_library, own bound)
+}
+
+public fn LaidOut.write(own self, space: layout.AddressSpace) -> Result[Linked, LinkError]
+  uses Panic
+{
+  let (folded, layouts, rebases_pointers) = own self
+  var (graph, representatives, names, table, system_library, ..) = own folded
+  let root = graph.reached[0]
+  let segments = layout.place_segments(space, layouts.sections)
+  if segments.last() is Some(last) && last.address + last.memory_length - space.base > space.limit {
+    return Err(LinkError.TooLarge)
+  }
+  let addresses = locate_fragments(graph.fragments.length(), segments, layouts)
+  if graph.reached.contains(table.fragment) {
+    graph.fragments[table.fragment] = render_trace_table(table, layouts, addresses)?
+  }
+  let (file, imports, pointers) = own write_sections(graph, layouts, segments, addresses, rebases_pointers)?
+  let functions = list_functions(graph, layouts.sections[layout.Section.Code], addresses, names)
+  Ok(Linked(
+    own file, own segments, own system_library, own imports, own pointers, own functions,
+    entry: addresses[representatives[root]],
+  ))
+}

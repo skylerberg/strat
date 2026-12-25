@@ -1,0 +1,364 @@
+use backend.emission
+use backend.emission.naming
+use backend.expansion
+use backend.layout
+use backend.lowering.generated
+use backend.lowering.lowered
+use backend.numbers
+use backend.scalar
+use backend.ssa
+use backend.symbol
+use backend.type_layouts
+use backend.values
+use core.types
+use mir.mir
+use type_properties
+use type_properties.program_types
+
+internal fn lambda_symbol(root: symbol.Symbol, index: UInt64) -> symbol.Symbol {
+  symbol.derive_symbol("lambda", root, offset: index)
+}
+
+internal type Binding =
+  | At(location: values.Location)
+  | Through(pointer: values.Location)
+  | Viewed(viewed: TypedLocation)
+
+internal type Locals(
+  body: view mir.Body[mir.Executable],
+  contents: view List[layout.Layout],
+  bindings: Map[UInt64, Binding],
+  reserved: Map[UInt64, List[naming.PlaceId]],
+)
+
+internal fn Locals.create(body: view mir.Body[mir.Executable], contents: view List[layout.Layout]) -> Locals {
+  Locals(body, contents, bindings: [:], reserved: [:])
+}
+
+internal fn Locals.reserve(
+  mut self, writer: mut emission.Writer, local: UInt64, contents: layout.Layout, is_constant: Bool,
+) -> values.Location {
+  let slot = ssa.Slot(bytes: contents.size, alignment: contents.alignment)
+  let memory = if is_constant { mut writer.reserve_constant(slot) } else { mut writer.reserve(slot) }
+  if !is_constant { mut self.reserved.get_or_insert(local, default: []).push(memory.place()) }
+  values.locate_memory(memory)
+}
+
+internal fn Locals.end_storage(self, writer: mut emission.Writer, ended: List[UInt64]) {
+  for local in ended {
+    for place in (copy self.reserved.get(local)).unwrap_or([]) {
+      mut writer.discard(place)
+    }
+  }
+}
+
+internal fn Locals.locate(self, writer: mut emission.Writer, local: UInt64) -> values.Location
+  uses Panic
+{
+  match self.bindings.get(local) {
+    Some(At(location)) => copy location
+    Some(Through(pointer)) => pointer.load(mut writer, scalar.Scalar.Pointer).follow_object(mut writer, self.contents[local])
+    Some(Viewed(_)) => Panic.crash("a place reads the storage of local ${local}, which names another place")
+    None => Panic.crash("a place reads local ${local}, which has no storage")
+  }
+}
+
+internal fn Locals.find_viewed(self, place: mir.Place) -> Option[view TypedLocation]
+  views self
+{
+  if self.bindings.get(place.whole_local()?) is Some(Viewed(viewed)) { Some(viewed) } else { None }
+}
+
+internal fn Locals.find_storage(self, local: UInt64) -> values.Location
+  uses Panic
+{
+  match self.bindings.get(local) {
+    Some(At(location) | Through(pointer: location)) => copy location
+    None | Some(Viewed(_)) => Panic.crash("a task captures local ${local}, which has no storage")
+  }
+}
+
+internal type TypedLocation(location: values.Location, type: types.Type)
+
+internal fn reserve(
+  layouts: type_layouts.TypeLayouts, writer: mut emission.Writer, type: own types.Type,
+) -> TypedLocation
+  uses Panic, RunForever
+{
+  TypedLocation(location: values.reserve_storage(mut writer, layouts.find(type)), own type)
+}
+
+internal fn reserve_for_statement(
+  layouts: type_layouts.TypeLayouts, writer: mut emission.Writer, type: own types.Type,
+) -> TypedLocation
+  uses Panic, RunForever
+{
+  TypedLocation(location: values.reserve_for_statement(mut writer, layouts.find(type)), own type)
+}
+
+internal fn store(
+  layouts: type_layouts.TypeLayouts, writer: mut emission.Writer, value: values.Value, type: types.Type,
+) -> TypedLocation
+  uses Panic, RunForever
+{
+  let stored = reserve(layouts, mut writer, copy type)
+  values.write_value(layouts.layouts(), mut writer, stored.location, value, is_move: false)
+  own stored
+}
+
+internal fn point_to(
+  layouts: type_layouts.TypeLayouts, writer: mut emission.Writer, located: TypedLocation,
+) -> values.Value
+  uses Panic, RunForever
+{
+  let contents = layouts.find(located.type)
+  values.hold_pointer(values.address_of(mut writer, located.location, bytes: contents.size))
+}
+
+internal fn hold(layouts: type_layouts.TypeLayouts, located: own TypedLocation) -> expansion.Place
+  uses Panic
+{
+  values.Value.Stored(layout: layouts.find(located.type), location: own located.location)
+}
+
+internal fn locate(
+  layouts: type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  reports: mut lowered.Reports,
+  locals: Locals,
+  place: mir.Place,
+) -> TypedLocation
+  uses Panic, RunForever
+{
+  var (reached, projections): (TypedLocation, view List[mir.Projection]) = match place.root {
+    Local(local) if locals.bindings.get(local) is Some(Viewed(viewed)) => if place.projections.first() is Some(DerefView) {
+      (copy viewed, place.projections[1..])
+    } else {
+      let pointer = point_to(layouts, mut writer, viewed)
+      (store(layouts, mut writer, pointer, types.make_view(viewed.type)), place.projections)
+    }
+    _ => (locate_root(layouts, mut writer, mut requests, locals, place.root), place.projections)
+  }
+  for projection in projections {
+    reached = match projection {
+      Field(field) => locate_field(layouts, reached, field.index)
+      TupleElement(index) => locate_field(layouts, reached, index)
+      VariantField(variant, field) =>
+        locate_variant_field(layouts, mut writer, reached, variant, field)
+      DerefMut => {
+        let Mut(borrowed) = reached.type else { Panic.crash("a place enters a borrow that it does not hold") }
+        TypedLocation(location: follow(layouts, mut writer, reached.location, pointee: borrowed), type: copy borrowed)
+      }
+      DerefView => enter_view(layouts, mut writer, reached)
+      Element(selection, index, origin, ..) => {
+        let position = read_index(layouts, mut writer, mut requests, mut reports, locals, index)
+        let element = program_types.find_element_type(layouts.definitions, reached.type)
+        let buffer = open_buffer(layouts, reached, element)
+        let location = match selection {
+          Iteration(_) => buffer.locate_element(mut writer, position)
+          Index(_) => buffer.locate(mut writer, mut reports.failures, position, mut reports.enter(origin))
+        }
+        TypedLocation(own location, type: own element)
+      }
+      Range(start, stop, origin, ..) => {
+        let first = read_index(layouts, mut writer, mut requests, mut reports, locals, start)
+        let buffer = open_buffer(layouts, reached, program_types.find_element_type(layouts.definitions, reached.type))
+        let last = match stop {
+          Some(bound) => read_index(layouts, mut writer, mut requests, mut reports, locals, bound)
+          None => buffer.sequence.length(mut writer)
+        }
+        let site = mut reports.enter(origin)
+        buffer.check_range(mut writer, mut reports.failures, first, last, site)
+        let type = type_properties.slice_type(reached.type).expect("a range selects from no sequence")
+        let sliced = reserve_for_statement(layouts, mut writer, own type)
+        let words = buffer.view_range(mut writer, first, last)
+        let stored = open_storage(layouts, sliced)
+        values.write_header(mut writer, stored.location, words)
+        own sliced
+      }
+    }
+  }
+  own reached
+}
+
+fn locate_root(
+  layouts: type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  locals: Locals,
+  root: mir.Root,
+) -> TypedLocation
+  uses Panic, RunForever
+{
+  match root {
+    Local(local) => TypedLocation(
+      location: locals.locate(mut writer, local), type: copy locals.body.locals[local].local_type,
+    )
+    Constant(constant) => {
+      let name = mut requests.generate(generated.Generated.Constant(constant))
+      let memory = values.enter_static(mut writer, name)
+      TypedLocation(location: values.locate_memory(memory), type: program_types.normalize(
+        layouts.definitions, layouts.definitions.constants[constant].type,
+      ))
+    }
+    Literal(value, literal_type) => {
+      let literal = mut requests.generate(generated.Generated.Literal(value: copy value, type: copy literal_type))
+      let memory = values.enter_static(mut writer, literal)
+      TypedLocation(location: values.locate_memory(memory), type: copy literal_type)
+    }
+  }
+}
+
+internal fn follow(
+  layouts: type_layouts.TypeLayouts, writer: mut emission.Writer, pointer: values.Location, pointee: types.Type,
+) -> values.Location
+  uses Panic
+{
+  pointer.load(mut writer, scalar.Scalar.Pointer).follow_object(mut writer, layouts.find(pointee))
+}
+
+internal fn enter_view(
+  layouts: type_layouts.TypeLayouts, writer: mut emission.Writer, reached: TypedLocation,
+) -> TypedLocation uses Panic {
+  let View(viewed) = reached.type else { Panic.crash("a place enters a view that it does not hold") }
+  let location = if layouts.is_header(viewed) { copy reached.location } else { follow(
+    layouts, mut writer, reached.location, pointee: viewed,
+  ) }
+  TypedLocation(own location, type: copy viewed)
+}
+
+internal type InlinePart(offset: UInt64, type: types.Type)
+
+internal fn holds_inline(layouts: type_layouts.TypeLayouts, sum: types.Type, variant: types.VariantIndex) -> Bool
+  uses Panic
+{
+  let contents = layouts.find(sum)
+  let Sum(payloads, ..) = values.read_parts(layouts.layouts(), contents) else {
+    Panic.crash("a place selects a variant of a type without variants")
+  }
+  payloads[variant.index] is Inline(_)
+}
+
+internal fn find_inline_part(
+  layouts: type_layouts.TypeLayouts, whole: types.Type, variant: Option[types.VariantIndex], index: UInt64,
+) -> Option[InlinePart]
+  uses Panic, RunForever
+{
+  let contents = layouts.find(whole)
+  let offset = match variant {
+    None => values.find_field_offset(layouts.layouts(), contents, index)
+    Some(selected) => {
+      if !holds_inline(layouts, whole, selected) { return None }
+      values.find_payload_offset(layouts.layouts(), contents, selected.index, index)
+    }
+  }
+  Some(InlinePart(offset, type: program_types.find_field_type(layouts.definitions, whole, variant, index)))
+}
+
+internal fn locate_field(
+  layouts: type_layouts.TypeLayouts, base: TypedLocation, index: UInt64,
+) -> TypedLocation
+  uses Panic, RunForever
+{
+  let part = find_inline_part(layouts, base.type, variant: None, index).expect("a field lies outside of its record")
+  TypedLocation(location: base.location.field(part.offset), type: own part.type)
+}
+
+internal fn locate_variant_field(
+  layouts: type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  base: TypedLocation,
+  variant: types.VariantIndex,
+  field: types.FieldIndex,
+) -> TypedLocation
+  uses Panic, RunForever
+{
+  if find_inline_part(layouts, base.type, Some(variant), field.index) is Some(part) {
+    return TypedLocation(location: base.location.field(part.offset), type: copy part.type)
+  }
+  let sum = layouts.find(base.type)
+  let pointer = base.location.field(values.find_payload_offset(layouts.layouts(), sum, variant.index, field.index))
+  let boxed = type_layouts.BoxedVariant(sum: program_types.strip_refinements(layouts.definitions, base.type), variant)
+  let contents = layouts.find_box(boxed)
+  let inside = values.find_field_offset(layouts.layouts(), contents, field.index)
+  let box = pointer.load(mut writer, scalar.Scalar.Pointer).follow_object(mut writer, contents)
+  let type = program_types.find_field_type(layouts.definitions, base.type, Some(variant), field.index)
+  TypedLocation(location: box.field(inside), own type)
+}
+
+internal fn open_storage(
+  layouts: type_layouts.TypeLayouts, sequence: TypedLocation,
+) -> expansion.Place
+  uses Panic, RunForever
+{
+  var contents = layouts.find(sequence.type)
+  while values.read_parts(layouts.layouts(), contents) is Record(fields) && fields.length() == 1 {
+    contents = fields[0].layout
+  }
+  values.Value.Stored(location: copy sequence.location, layout: contents)
+}
+
+internal fn open_buffer(
+  layouts: type_layouts.TypeLayouts, sequence: TypedLocation, element: types.Type,
+) -> expansion.Buffer
+  uses Panic, RunForever
+{
+  let stored = open_storage(layouts, sequence)
+  let held = layouts.find(element)
+  expansion.open_buffer(layouts.layouts(), stored, held)
+}
+
+fn read_index(
+  layouts: type_layouts.TypeLayouts,
+  writer: mut emission.Writer,
+  requests: mut lowered.Requests,
+  reports: mut lowered.Reports,
+  locals: Locals,
+  index: mir.Operand,
+) -> ssa.ValueId
+  uses Panic, RunForever
+{
+  match index {
+    Use(place, ..) | Borrow(place, ..) => {
+      let located = locate(layouts, mut writer, mut requests, mut reports, locals, place)
+      located.location.load(mut writer, word).value()
+    }
+    Immediate(value: Integer(number), ..) => {
+      let bits = number.to_uint64().expect("an index lies outside of UInt64")
+      numbers.make_constant(mut writer, word, bits)
+    }
+    Immediate(..) => Panic.crash("an index is no integer")
+  }
+}
+
+let word: scalar.Scalar = scalar.Scalar.Integer(scalar.Width.Bits64)
+
+internal fn write_function(
+  writer: mut emission.Writer, target: values.Location, code: symbol.Symbol, words: List[expansion.Operand],
+) uses Panic
+{
+  let environment = expansion.write_environment(mut writer, words)
+  write_function_words(mut writer, target, code, own environment)
+}
+
+internal fn write_function_words(
+  writer: mut emission.Writer, target: values.Location, code: symbol.Symbol, environment: own values.ScalarValue,
+) uses Panic
+{
+  let pointer = scalar.Scalar.Pointer
+  target.store(mut writer, pointer, values.address_static(mut writer, code))
+  let second = target.field(scalar.pointer_bytes)
+  second.store(mut writer, pointer, environment)
+}
+
+internal type FunctionWords(code: values.ScalarValue, environment: values.ScalarValue)
+
+internal fn read_function(
+  writer: mut emission.Writer, function: values.Location,
+) -> FunctionWords uses Panic {
+  let pointer = scalar.Scalar.Pointer
+  let code = function.load(mut writer, pointer)
+  let second = function.field(scalar.pointer_bytes)
+  FunctionWords(own code, environment: second.load(mut writer, pointer))
+}

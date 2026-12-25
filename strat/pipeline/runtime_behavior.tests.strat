@@ -1,18 +1,32 @@
-use codegen.backend
+use backend.routines
 use compilation
 use compilation.foreign_pass
+use core
+use core.identity
+use core.types
 use database
+use foreign.c_compiler
 use packages.manifest
 use packages.project
-use pipeline
+use packages.project_diagnostics
 use pipeline.codegen_database
 use pipeline.frontend
+use program_build
+use program_build.preparation
+use program_build.tests as test_program
+use specialization.entries
+use standard.binary
 use standard.files
 use standard.processes
+use standard_library.well_known
+use support.diagnostic
 use support.format
+use support.language
 use support.path
 use support.profile
 use support.testing
+use test_runs
+use workspace
 
 internal fn make_runtime_standard_package() -> project.Package {
   let core_source = """
@@ -80,7 +94,9 @@ internal fn make_runtime_standard_package() -> project.Package {
       List(storage: own storage)
     }
 
-    public fn List[Element].length(self) -> UInt64 {
+    public fn List[Element].length(self) -> UInt64
+      cost allocations == 0
+    {
       intrinsic.storage_length(self.storage)
     }
 
@@ -102,6 +118,22 @@ internal fn make_runtime_standard_package() -> project.Package {
       uses Panic unless key < self.length()
     {
       intrinsic.storage_at(self.storage, index: key)
+    }
+
+    public opaque type ListCursor[Element](storage: intrinsic.Storage[Element], position: UInt64)
+
+    public proof fn ListCursor[Element].remaining(self) -> Integer {
+      intrinsic.storage_length(self.storage) - self.position
+    }
+
+    public fn ListCursor[Element].next(mut self) -> Option[Element]
+      views in self
+    {
+      intrinsic.list_cursor_next(mut self)
+    }
+
+    public fn List[Element].cursor(own self) -> ListCursor[Element] {
+      ListCursor(storage: own self.storage, position: 0)
     }
 
     """
@@ -202,6 +234,12 @@ internal fn make_runtime_standard_package() -> project.Package {
     }
     """
   let integers_source = """
+    use standard.intrinsic
+
+    public fn wrapping_add(left: UInt64, right: UInt64) -> UInt64 {
+      intrinsic.wrapping_add(left, right)
+    }
+
     """
   mut files_list.push(codegen_database.make_standard_file(["core"], name: "core", text: core_source))
   mut files_list.push(codegen_database.make_standard_file(["numbers", "signed"], name: "signed", text: signed_source))
@@ -230,60 +268,184 @@ type RuntimeMainResult(
   stderr: String,
 )
 
-fn run_runtime_tests(tag: String, source: String) -> Map[String, backend.TestRecord]
+internal fn expect_runtime_exit(run: RuntimeMainResult, code: UInt8)
+  uses Panic
+{
+  if run.status != processes.ExitStatus.Exited(code) {
+    Panic.crash("expected exit ${code}, stderr:\n${run.stderr}")
+  }
+}
+
+internal fn run_runtime_tests(tag: String, source: String) -> Map[String, test_runs.TestRecord]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  run_tests_in(profile.Profile.Development, tag, source)
+}
+
+fn run_tests_in(build_profile: profile.Profile, tag: String, source: String) -> Map[String, test_runs.TestRecord]
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
 {
   let workspace = codegen_database.create_test_workspace(tag)
-  var store = match database.Store.open_memory() {
-    Ok(opened) => own opened
-    Err(error) => Panic.crash("could not open memory store: ${error.message}")
-  }
+  var store = database.Store.open_memory().expect("a store in memory")
   let packages = [make_runtime_standard_package(), frontend.make_source_package("app", text: source)]
   var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
   let tests = codegen_database.find_app_tests(checked)
-  let compiler = codegen_database.find_test_compiler(workspace)
-  let foreign_units = codegen_database.compile_foreign_units(mut store, mut checked, workspace, packages, compiler)
-  let records = match compilation.run_tests(
-    mut store,
-    checked.session,
-    mut checked.core_definitions,
-    mut checked.sources,
-    own checked.mir_table,
-    own checked.evaluations,
-    compiler,
-    foreign_units,
-    remaining_foreign: foreign_pass.Declarations.empty(),
-    build_profile: profile.Profile.Development,
-    program_path: workspace.join("tests"),
-    time_limit_ms: 10000,
-    hash_seed: "1,2,3",
-    tests: tests,
-    report_progress: fn(_) {},
-    report_building: fn(_) {},
-  ) {
-    RanTestsInDatabase(records, ..) => own records
-    TestForeignRejected(reported) => Panic.crash("foreign rejected: ${reported[0].diagnostic.message}")
-    TestBackendFailed(message) => Panic.crash("test backend failed: ${message}")
-    TestStoreError(error) => Panic.crash("test store error: ${error.message}")
-  }
-  var by_name: Map[String, backend.TestRecord] = Map.with_capacity(records.length())
-  for test_id, record in tests.zip(records) {
-    match checked.core_definitions.read_path(test_id) {
-      Test(name, ..) => mut by_name.insert(copy name, value: copy record)
+  let names = tests.map(fn(test) {
+    match checked.core_definitions.read_path(test) {
+      Test(name, ..) => copy name
       _ => Panic.crash("non-test definition id")
     }
+  })
+  let c_compiler = codegen_database.find_test_compiler(workspace)
+  let foreign_units = codegen_database.compile_foreign_units(
+    mut store, mut checked, codegen_database.project_root, packages, c_compiler,
+  )
+  let request = test_program.Request(
+    tests: copy tests, checked_package_ids: copy checked.session.checked_package_ids, time_limit: 10000,
+    hash_seed: "1,2,3", build_profile, program_path: workspace.join("tests"),
+  )
+  let records = match test_program.run(
+    mut store, codegen_database.retain_build_inputs(own checked), c_compiler, foreign_units,
+    remaining_foreign: foreign_pass.Declarations.empty(), request, report_progress: fn(_) {},
+  ) {
+    Ok(ended) => own ended
+    Err(failure) => Panic.crash(codegen_database.describe_failure(failure))
   }
+  var by_name: Map[String, test_runs.TestRecord] = Map.with_capacity(records.length())
+  for name, record in names.zip(records) { mut by_name.insert(copy name, value: copy record) }
   let _ = files.remove_all(workspace)
   by_name
 }
 
-fn require_record(records: Map[String, backend.TestRecord], name: String) -> backend.TestRecord
+fn require_record(records: Map[String, test_runs.TestRecord], name: String) -> test_runs.TestRecord
   uses Panic
 {
   match records.get(name) {
     Some(record) => copy record
     None => Panic.crash("missing test record `${name}`")
   }
+}
+
+type PreparedMain(prepared: preparation.Prepared, c_compiler: c_compiler.Compiler)
+
+fn prepare_main(
+  store: mut database.Store, workspace: files.Path, source: String, build_profile: profile.Profile,
+) -> PreparedMain
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let packages = [make_runtime_standard_package(), frontend.make_source_package("app", text: source)]
+  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
+  let main = copy checked.entries.mains.first().expect("no app.main definition")
+  let c_compiler = codegen_database.find_test_compiler(workspace)
+  let foreign_units = codegen_database.compile_foreign_units(
+    mut store, mut checked, codegen_database.project_root, packages, c_compiler,
+  )
+  match preparation.prepare(
+    mut store, codegen_database.retain_build_inputs(own checked), c_compiler, build_profile, entries.Entries.Program(main),
+    compiled_foreign: foreign_units, remaining_foreign: foreign_pass.Declarations.empty(),
+    report_progress: fn(_) {},
+  ) {
+    Ok(prepared) => PreparedMain(own prepared, own c_compiler)
+    Err(failure) => Panic.crash(codegen_database.describe_failure(failure))
+  }
+}
+
+test "a foreign function that no code calls may have a result type that is not loaded" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let workspace = codegen_database.create_test_workspace("unloaded-foreign-type")
+  var store = database.Store.open_memory().expect("a store in memory")
+  let build_profile = profile.Profile.Development
+  let (prepared: complete, c_compiler) = own prepare_main(mut store, workspace, "fn main() {}\n", build_profile)
+  var prepared = own complete
+  let app = path.ModulePath(package: path.Package(parts: ["app"]), modules: [])
+  let unloaded = identity.DefinitionId.Type(
+    identity.make_definition_key(path.ItemPath.Top(module_path: copy app, name: "Unloaded")),
+  )
+  assert prepared.program.inputs.definitions.find(unloaded) is None
+  let main = identity.DefinitionId.Function(
+    identity.make_definition_key(path.ItemPath.Top(module_path: copy app, name: "main")),
+  )
+  var uncalled = copy prepared.program.inputs.definitions.functions[main]
+  uncalled.kind = core.FunctionKind.Foreign(
+    core.ForeignBinding(c_name: "uncalled", header: None, form: language.ForeignForm.Blocking),
+  )
+  uncalled.header.id = identity.DefinitionId.Function(identity.StableKey(high: 1, low: 1))
+  uncalled.result = types.Type.Named(types.AppliedType(definition: unloaded, arguments: []))
+  mut prepared.program.inputs.definitions.insert(own uncalled)
+  let output = program_build.Output(path: workspace.join("program"), build_profile)
+  let built = program_build.build_executable(mut store, own prepared, c_compiler, output, report_progress: fn(_) {})
+  let _ = files.remove_all(workspace)
+  assert built is Ok(_)
+}
+
+test "a refused build names a theorem that the program does not run" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    theorem base(n: UInt64)
+      ensures n < 10
+    {
+      todo
+    }
+
+    fn main() {}
+    """
+  let workspace = codegen_database.create_test_workspace("named-theorem")
+  var store = database.Store.open_memory().expect("a store in memory")
+  let build_profile = profile.Profile.Release
+  let (prepared: complete, c_compiler) = own prepare_main(mut store, workspace, source, build_profile)
+  var prepared = own complete
+  let module = path.ModulePath(package: path.Package(parts: ["app"]), modules: [])
+  let key_of = fn(name: String) { identity.make_definition_key(path.ItemPath.Top(module_path: copy module, name: copy name)) }
+  let main = identity.DefinitionId.Function(key_of("main"))
+  let base = identity.DefinitionId.Theorem(key_of("base"))
+  let hole = project_diagnostics.Located(path: "main.strat", line: 4, column: 3)
+  mut prepared.proof_graph.nodes.insert(main, compilation.ProofNode(holes: [], relied_on: [base]))
+  mut prepared.proof_graph.nodes.insert(base, compilation.ProofNode(holes: [own hole], relied_on: []))
+  let output = program_build.Output(path: workspace.join("program"), build_profile)
+  let built = program_build.build_executable(mut store, own prepared, c_compiler, output, report_progress: fn(_) {})
+  let _ = files.remove_all(workspace)
+  let Err(Refused(reasons)) = built else { Panic.crash("the program with a hole is built") }
+  assert reasons.length() == 1 && reasons[0].contains("app.main") && reasons[0].contains("app.base")
+}
+
+test "a development build stores the machine code of the runtime's routines" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let workspace = codegen_database.create_test_workspace("stored-routines")
+  var store = database.Store.open_memory().expect("a store in memory")
+  let build_profile = profile.Profile.Development
+  let (prepared, c_compiler) = own prepare_main(mut store, workspace, "fn main() {}\n", build_profile)
+  let output = program_build.Output(path: workspace.join("program"), build_profile)
+  let built = program_build.build_executable(mut store, own prepared, c_compiler, output, report_progress: fn(_) {})
+  let _ = files.remove_all(workspace)
+  assert built is Ok(_)
+  let owner = identity.make_well_known_key(well_known.Item.InitializeSeed)
+  let stored = mut store.list_machine_code([owner]).expect("the code is listed")
+  for routine in [routines.Routine.StartProgram, routines.Routine.AllocateBuffer] {
+    let encoded = binary.encode(routines.routine_symbol(routine))
+    assert stored.any(fn(code) { code.symbol == encoded })
+  }
+}
+
+test "a development build reuses the machine code of a runtime routine only from the routine's owner" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let workspace = codegen_database.create_test_workspace("stored-routine-owner")
+  var store = database.Store.open_memory().expect("a store in memory")
+  let build_profile = profile.Profile.Development
+  let (prepared: first, c_compiler) = own prepare_main(mut store, workspace, "fn main() {}\n", build_profile)
+  var functions: List[identity.StableKey] = []
+  for definition in first.program.inputs.definitions.functions.keys() { mut functions.push(definition.stable_key()) }
+  let output = program_build.Output(path: workspace.join("program"), build_profile)
+  let built = program_build.build_executable(mut store, own first, c_compiler, output, report_progress: fn(_) {})
+  assert built is Ok(_)
+  let owner = identity.make_well_known_key(well_known.Item.InitializeSeed)
+  let allocation = binary.encode(routines.routine_symbol(routines.Routine.AllocateBuffer))
+  var misplaced: List[database.MachineCode] = []
+  for row in mut store.list_machine_code([owner]).expect("the code is listed") {
+    if row.symbol != allocation { continue }
+    for other in functions { if other != owner { mut misplaced.push((copy row) with (owner: other, fragment: [])) } }
+  }
+  assert !misplaced.is_empty()
+  mut store.write_machine_code(misplaced).expect("the code is written")
+  let (prepared: second, ..) = own prepare_main(mut store, workspace, "fn main() {}\n", build_profile)
+  let rebuilt = program_build.build_executable(mut store, own second, c_compiler, output, report_progress: fn(_) {})
+  let _ = files.remove_all(workspace)
+  assert rebuilt is Ok(_)
 }
 
 fn run_runtime_main_each(
@@ -295,49 +457,15 @@ fn run_runtime_main_each(
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
 {
   let workspace = codegen_database.create_test_workspace(tag)
-  var store = match database.Store.open_memory() {
-    Ok(opened) => own opened
-    Err(error) => Panic.crash("could not open memory store: ${error.message}")
-  }
-  let packages = [make_runtime_standard_package(), frontend.make_source_package("app", text: source)]
-  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
-  let Some(main_id) = checked.entries.mains.first() else {
-    let _ = files.remove_all(workspace)
-    Panic.crash("no app.main definition")
-  }
-  let closure = codegen_database.lower_checked_entries(mut store, mut checked, [main_id])
-  let compiled = codegen_database.check_uncompiled(mut store, checked.session, checked.core_definitions, own closure).expect("a checked closure")
-  let compiler = codegen_database.find_test_compiler(workspace)
-  let foreign_units = codegen_database.compile_foreign_units(mut store, mut checked, workspace, packages, compiler)
-  let constants = own checked.evaluations.into_constants(checked.core_definitions)
-  var lowerer = backend.Lowerer.create(
-    compiler.system,
-    checked.core_definitions,
-    compiled.mir_table,
-    compiled.wrappers,
-    constants: constants,
-    stored: [:],
-  )
+  var store = database.Store.open_memory().expect("a store in memory")
+  let (prepared, c_compiler) = own prepare_main(mut store, workspace, source, build_profile)
   let program_path = workspace.join("program")
-  let program = mut lowerer.link_program(main_id, fn(_) {}).expect("a linked program")
-  if backend.build_program(
-    lowerer,
-    fn(site) { Some(compilation.resolve_position(checked.sources, site)) },
-    compiler,
-    foreign_units,
-    build_profile,
-    own program,
-    output: program_path,
-    is_kept: true,
-    report_progress: fn(_) {},
-  ) is Err(message) {
+  let output = program_build.Output(path: copy program_path, build_profile)
+  if program_build.build_executable(mut store, own prepared, c_compiler, output, report_progress: fn(_) {}) is Err(failure) {
     let _ = files.remove_all(workspace)
-    Panic.crash("build_program failed: ${message}")
+    Panic.crash("the program is not built: ${codegen_database.describe_failure(failure)}")
   }
-  let program_text = match program_path.text() {
-    Some(text) => copy text
-    None => Panic.crash("program path is not text")
-  }
+  let program_text = copy program_path.text().expect("the program's path is no text")
   var runs: List[RuntimeMainResult] = []
   for arguments in argument_lists {
     let command = processes.Command.new(copy program_text)
@@ -363,14 +491,6 @@ internal fn run_runtime_main(tag: String, source: String, arguments: List[String
   copy run_runtime_main_each(tag, source, build_profile: profile.Profile.Development, argument_lists: [copy arguments])[0]
 }
 
-internal fn expect_runtime_exit(run: RuntimeMainResult, code: UInt8)
-  uses Panic
-{
-  if run.status != processes.ExitStatus.Exited(code) {
-    Panic.crash("expected exit ${code}, stderr:\n${run.stderr}")
-  }
-}
-
 fn expect_runtime_panic(run: RuntimeMainResult, snippets: List[String])
   uses Panic
 {
@@ -394,13 +514,13 @@ test "failed assert of is pattern prints full condition and location" uses Envir
     """
   let records = run_runtime_tests("assert-is-pattern", source)
   let record = require_record(records, "the key is missing")
-  assert record.outcome == backend.TestOutcome.Failed
+  assert record.outcome == test_runs.TestOutcome.Failed
   assert record.message == Some(copy "assert lookup(1) is None\n  at app/app.strat:6:10")
 }
 
 test "negating minimum Int8 panics with arithmetic overflow and location" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
   let source = """
-    fn flip(value: Int8) -> Int8 {
+    fn flip(value: Int8) -> Int8 uses Panic {
       -value
     }
 
@@ -408,49 +528,49 @@ test "negating minimum Int8 panics with arithmetic overflow and location" uses E
       -128
     }
 
-    test "negated" {
+    test "negated" uses Panic {
       assert flip(least()) == 0
     }
     """
   let records = run_runtime_tests("negate-min-int8", source)
   let record = require_record(records, "negated")
-  assert record.outcome == backend.TestOutcome.Panicked
-  assert record.message == Some(copy "arithmetic overflow\n  at app/app.strat:2:3")
+  assert record.outcome == test_runs.TestOutcome.Panicked
+  assert record.message is Some(message) && message.starts_with("arithmetic overflow\n  at app/app.strat:2:3\n")
 }
 
 test "out-of-bounds List index panics at index expression location" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
   let source = """
     type Grid(cells: List[Int64], width: UInt64)
 
-    fn Grid.cell(self, row: UInt64, column: UInt64) -> Int64 {
+    fn Grid.cell(self, row: UInt64, column: UInt64) -> Int64 uses Panic {
       self.cells[row * self.width + column]
     }
 
-    test "index in method" {
+    test "index in method" uses Panic {
       let grid = Grid(cells: [1, 2, 3, 4], width: 2)
       let _ = grid.cell(2, column: 1)
     }
     """
   let records = run_runtime_tests("oob-list-index", source)
   let record = require_record(records, "index in method")
-  assert record.outcome == backend.TestOutcome.Panicked
-  assert record.message == Some(copy "index out of bounds\n  at app/app.strat:4:3")
+  assert record.outcome == test_runs.TestOutcome.Panicked
+  assert record.message is Some(message) && message.starts_with("index out of bounds\n  at app/app.strat:4:3\n")
 }
 
 test "overflow on first line of a method reports file column" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
   let source = """
     type Square(side: Int64)
 
-    fn Square.area(self) -> Int64 { self.side * self.side }
+    fn Square.area(self) -> Int64 uses Panic { self.side * self.side }
 
-    test "overflow in method" {
+    test "overflow in method" uses Panic {
       assert Square(side: 4000000000).area() > 0
     }
     """
   let records = run_runtime_tests("indented-method-overflow", source)
   let record = require_record(records, "overflow in method")
-  assert record.outcome == backend.TestOutcome.Panicked
-  assert record.message == Some(copy "arithmetic overflow\n  at app/app.strat:3:33")
+  assert record.outcome == test_runs.TestOutcome.Panicked
+  assert record.message is Some(message) && message.starts_with("arithmetic overflow\n  at app/app.strat:3:44\n")
 }
 
 test "fallible primitive operations panic while requires is elided" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
@@ -461,28 +581,28 @@ test "fallible primitive operations panic while requires is elided" uses Environ
       top
     }
 
-    test "overflow" {
+    test "overflow" uses Panic {
       let big: Int64 = 9223372036854775807
       let _ = big + 1
     }
 
-    test "division" {
+    test "division" uses Panic {
       let zero: Int64 = 0
       let _ = 5 / zero
     }
 
-    test "index" {
+    test "index" uses Panic {
       let items: List[Int64] = [1, 2]
       let _ = items[2]
     }
 
-    test "shift" {
+    test "shift" uses Panic {
       let one: UInt64 = 1
       let amount: UInt64 = 70
       let _ = one << amount
     }
 
-    test "range" {
+    test "range" uses Panic {
       let items: List[Int64] = [1, 2]
       let _ = items[1..9]
     }
@@ -498,22 +618,22 @@ test "fallible primitive operations panic while requires is elided" uses Environ
     """
   let records = run_runtime_tests("fallible-primitives", source)
   let overflow_record = require_record(records, "overflow")
-  assert overflow_record.outcome == backend.TestOutcome.Panicked
+  assert overflow_record.outcome == test_runs.TestOutcome.Panicked
   assert overflow_record.message is Some(message) && message.contains("arithmetic overflow")
   let division_record = require_record(records, "division")
-  assert division_record.outcome == backend.TestOutcome.Panicked
+  assert division_record.outcome == test_runs.TestOutcome.Panicked
   assert division_record.message is Some(message) && message.contains("division by zero")
   let index_record = require_record(records, "index")
-  assert index_record.outcome == backend.TestOutcome.Panicked
+  assert index_record.outcome == test_runs.TestOutcome.Panicked
   assert index_record.message is Some(message) && message.contains("index out of bounds\n  at app/app.strat:19:11")
   let shift_record = require_record(records, "shift")
-  assert shift_record.outcome == backend.TestOutcome.Panicked
+  assert shift_record.outcome == test_runs.TestOutcome.Panicked
   assert shift_record.message is Some(message) && message.contains("shift amount out of range")
   let range_record = require_record(records, "range")
-  assert range_record.outcome == backend.TestOutcome.Panicked
+  assert range_record.outcome == test_runs.TestOutcome.Panicked
   assert range_record.message is Some(message) && message.contains("range out of bounds")
-  assert require_record(records, "elided requires").outcome == backend.TestOutcome.Passed
-  assert require_record(records, "fine").outcome == backend.TestOutcome.Passed
+  assert require_record(records, "elided requires").outcome == test_runs.TestOutcome.Passed
+  assert require_record(records, "fine").outcome == test_runs.TestOutcome.Passed
 }
 
 test "a use of a todo constant reaches the todo in a function that owns a value until its end"
@@ -561,7 +681,7 @@ test "a program with a todo constant reaches the todo only when it uses the cons
   )
 }
 
-test "unbounded recursion in main panics with stack overflow" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+test "unbounded recursion in main reports the recursive call" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
   let source = $$"""
     fn descend(depth: UInt64) -> UInt64
       uses Panic, RunForever
@@ -578,10 +698,10 @@ test "unbounded recursion in main panics with stack overflow" uses Environment, 
     }
     """
   let run = run_runtime_main("stack-overflow-main", source, arguments: [])
-  expect_runtime_panic(run, snippets: ["panic: stack overflow"])
+  expect_runtime_panic(run, snippets: ["panic: stack overflow\n  at app/app.strat:4:15\n  called at app/app.strat:4:15"])
 }
 
-test "unbounded recursion in test panics with stack overflow" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+test "unbounded recursion in a test reports the recursive call" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
   let source = """
     fn descend(depth: UInt64) -> UInt64
       uses Panic, RunForever
@@ -596,8 +716,8 @@ test "unbounded recursion in test panics with stack overflow" uses Environment, 
     """
   let records = run_runtime_tests("stack-overflow-test", source)
   let record = require_record(records, "descend")
-  assert record.outcome == backend.TestOutcome.Panicked
-  assert record.message is Some(message) && message.contains("stack overflow")
+  assert record.outcome == test_runs.TestOutcome.Panicked
+  assert record.message is Some(message) && message.contains("stack overflow\n  at app/app.strat:4:15")
 }
 
 test "panic backtrace prints every call site leading to panic" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
@@ -640,7 +760,7 @@ test "panic backtrace prints every call site leading to panic" uses Environment,
   )
 }
 
-test "crash in capability impl reports provide site in backtrace" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+test "a crash in the method of a provider reports the calls that reach it" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
   let source = """
     capability Counter {
       fn next() -> Int64
@@ -676,7 +796,8 @@ test "crash in capability impl reports provide site in backtrace" uses Environme
     snippets: [
       "panic: the counter has no next value",
       "  at app/app.strat:9:5",
-      "  called at app/app.strat:23:17",
+      "  called at app/app.strat:16:3",
+      "  called at app/app.strat:24:5",
     ],
   )
 }
@@ -714,6 +835,356 @@ test "panic backtrace continues through indirect function-value call" uses Envir
   )
 }
 
+test "a release backtrace lists inlined functions that end in a call" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    fn read_deep(values: List[UInt64], depth: UInt64) -> UInt64
+      uses Panic, RunForever
+    {
+      if depth == 0 { return values[values.length()] }
+      read_deep(values, depth - 1) / 2 + values[0]
+    }
+
+    fn relay(values: List[UInt64], depth: UInt64) -> UInt64
+      uses Panic, RunForever
+    {
+      read_deep(values, depth)
+    }
+
+    fn relay_twice(values: List[UInt64], depth: UInt64) -> UInt64
+      uses Panic, RunForever
+    {
+      relay(values, depth)
+    }
+
+    fn main(arguments: List[String]) -> ExitCode
+      uses Panic, RunForever
+    {
+      if relay_twice([1, 2], arguments.length()) / 3 == 0 { ExitCode.success } else { ExitCode.failure }
+    }
+    """
+  let runs = run_runtime_main_each(
+    "relayed-backtrace", source, build_profile: profile.Profile.Release, argument_lists: [[]],
+  )
+  expect_runtime_panic(
+    runs[0],
+    snippets: [
+      "panic: index out of bounds",
+      "  at app/app.strat:4:26",
+      "  called at app/app.strat:11:3",
+      "  called at app/app.strat:17:3",
+      "  called at app/app.strat:23:6",
+    ],
+  )
+}
+
+test "a release backtrace lists the arm of an inlined match that calls the failing function" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    fn read_row(values: List[UInt64], index: UInt64) -> UInt64
+      uses Panic, RunForever
+    {
+      if index > 100 { return read_row(values, index - 1) / 2 }
+      values[index] + 1
+    }
+
+    fn read_column(values: List[UInt64], index: UInt64) -> UInt64
+      uses Panic, RunForever
+    {
+      if index > 100 { return read_column(values, index - 1) / 3 }
+      values[index] + 2
+    }
+
+    fn choose(kind: UInt64, values: List[UInt64], index: UInt64) -> UInt64
+      uses Panic, RunForever
+    {
+      match kind {
+        0 => read_row(values, index)
+        1 => read_column(values, index)
+        2 => read_row(values, index + 1)
+        _ => 0
+      }
+    }
+
+    fn main(arguments: List[String]) -> ExitCode
+      uses Panic, RunForever
+    {
+      let values: List[UInt64] = [1, 2]
+      var total: UInt64 = 0
+      for kind: UInt64 in arguments.length() - 1..3 { total += choose(kind, values, 5) }
+      if total == 0 { ExitCode.success } else { ExitCode.failure }
+    }
+    """
+  let runs = run_runtime_main_each(
+    "chosen-backtrace", source, build_profile: profile.Profile.Release, argument_lists: [[], ["1"], ["1", "2"]],
+  )
+  let arms = [
+    ["  at app/app.strat:5:3", "  called at app/app.strat:19:10"],
+    ["  at app/app.strat:12:3", "  called at app/app.strat:20:10"],
+    ["  at app/app.strat:5:3", "  called at app/app.strat:21:10"],
+  ]
+  for run, arm in runs.zip(arms) {
+    expect_runtime_panic(run, snippets: arm)
+    expect_runtime_panic(run, snippets: ["  called at app/app.strat:31:60"])
+  }
+}
+
+test "a release backtrace lists the calls inside a function that is specialized for its argument" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    fn descend(depth: UInt64, visit: (fn(UInt64) -> UInt64 uses Panic)) -> UInt64
+      uses Panic
+      decreases depth
+    {
+      if depth == 0 { return 0 }
+      let below = descend(depth - 1, visit)
+      visit(below) + below
+    }
+
+    fn main(arguments: List[String]) -> ExitCode
+      uses Panic
+    {
+      let total = descend(arguments.length() + 3, fn(below) {
+        if below > 0 { Panic.crash("visited too much") }
+        below + 1
+      })
+      if total == 0 { ExitCode.success } else { ExitCode.failure }
+    }
+    """
+  let runs = run_runtime_main_each(
+    "specialized-backtrace", source, build_profile: profile.Profile.Release, argument_lists: [[]],
+  )
+  expect_runtime_panic(
+    runs[0],
+    snippets: [
+      "panic: visited too much",
+      "  at app/app.strat:14:20",
+      "  called at app/app.strat:7:3",
+      "  called at app/app.strat:6:15",
+      "  called at app/app.strat:13:15",
+    ],
+  )
+}
+
+test "a panic of a function that builds its frame only to panic reports the callers of the function" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    fn read_from_start(values: List[Int64], index: UInt64) -> Int64
+      uses Panic
+    {
+      values[index]
+    }
+
+    fn read_from_end(values: List[Int64], index: UInt64) -> Int64
+      uses Panic
+    {
+      values[values.length() - 1 - index]
+    }
+
+    fn main(arguments: List[String]) -> ExitCode
+      uses Panic
+    {
+      let values: List[Int64] = [0, 1]
+      let read = if arguments.length() == 1 { read_from_start } else { read_from_end }
+      let sum = read(values, 0) + read(values, arguments.length() + 2)
+      if sum == 0 { ExitCode.success } else { ExitCode.failure }
+    }
+    """
+  let runs = run_runtime_main_each(
+    "late-frame-backtrace", source, build_profile: profile.Profile.Release, argument_lists: [[]],
+  )
+  expect_runtime_panic(
+    runs[0],
+    snippets: ["panic: index out of bounds", "  at app/app.strat:4:3", "  called at app/app.strat:18:31"],
+  )
+}
+
+test "a function that is folded with an equal one reports its own callers" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    fn check[Element](values: List[Element], index: UInt64) -> Bool
+      uses Panic, RunForever
+    {
+      let below = if index > 100 { check(values, index - 1) } else { true }
+      let _ = values[index]
+      below
+    }
+
+    fn main(arguments: List[String]) -> ExitCode
+      uses Panic, RunForever
+    {
+      let index = arguments.length() + 1
+      if arguments.length() == 1 {
+        let signed: List[Int64] = [1]
+        if check(signed, index) { return ExitCode.success }
+      } else {
+        let unsigned: List[UInt64] = [1]
+        if check(unsigned, index) { return ExitCode.success }
+      }
+      ExitCode.failure
+    }
+    """
+  let runs = run_runtime_main_each(
+    "folded-backtrace", source, build_profile: profile.Profile.Release, argument_lists: [[], ["more"]],
+  )
+  for run, line in runs.zip(["15:8", "18:8"]) {
+    expect_runtime_panic(
+      run, snippets: ["panic: index out of bounds", "  at app/app.strat:5:11", "  called at app/app.strat:${line}"],
+    )
+  }
+}
+
+fn refuse_build(tag: String, source: String, build_profile: profile.Profile) -> workspace.Errors
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let directory = codegen_database.create_test_workspace(tag)
+  var store = database.Store.open_memory().expect("a store in memory")
+  let (prepared, c_compiler) = own prepare_main(mut store, directory, source, build_profile)
+  let output = program_build.Output(path: directory.join("app"), build_profile)
+  let built = program_build.build_executable(mut store, own prepared, c_compiler, output, report_progress: fn(_) {})
+  let _ = files.remove_all(directory)
+  match own built {
+    Err(Rejected(errors)) => own errors
+    Err(failure) => Panic.crash(codegen_database.describe_failure(failure))
+    Ok(_) => Panic.crash("the build accepts the program")
+  }
+}
+
+test "a function whose frame exceeds the limit is refused at its definition" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    fn check(value: UInt64) -> UInt64 {
+      value
+    }
+
+    fn main(arguments: List[String]) -> ExitCode
+      uses Panic
+    {
+      var cells: Array[UInt64, 268435456] = Array.filled(check(3))
+      cells[arguments.length()] = 4
+      if check(cells[arguments.length() + 1]) == 0 { ExitCode.success } else { ExitCode.failure }
+    }
+    """
+  for build_profile in [profile.Profile.Development, profile.Profile.Release] {
+    let errors = refuse_build("oversized-frame", source, build_profile)
+    let refusal = errors.diagnostics[0].diagnostic
+    assert errors.diagnostics.length() == 1
+    assert refusal.code == diagnostic.Code.Build(diagnostic.BuildCode.FrameTooLarge)
+    assert errors.sources[0].file_source.compute_line_column(refusal.span.start).line == 5
+  }
+}
+
+test "a backtrace continues through a frame of two mebibytes" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    fn spread(seed: UInt64, index: UInt64) -> UInt64
+      uses Panic
+    {
+      var cells: Array[UInt64, 262144] = Array.filled(seed)
+      cells[index] = check(cells[index + 1], index)
+      cells[index + 2] + cells[index]
+    }
+
+    fn check(value: UInt64, index: UInt64) -> UInt64
+      uses Panic
+    {
+      if index < 100 { Panic.crash("too small") }
+      value + 1
+    }
+
+    fn main(arguments: List[String]) -> ExitCode
+      uses Panic
+    {
+      if spread(3, index: arguments.length()) == 0 { ExitCode.success } else { ExitCode.failure }
+    }
+    """
+  let runs = run_runtime_main_each(
+    "large-frame-backtrace", source, build_profile: profile.Profile.Release, argument_lists: [[]],
+  )
+  expect_runtime_panic(
+    runs[0],
+    snippets: [
+      "panic: too small",
+      "  at app/app.strat:12:20",
+      "  called at app/app.strat:5:18",
+      "  called at app/app.strat:19:6",
+    ],
+  )
+}
+
+test "each check of a function reports its own site" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    fn main(arguments: List[String]) -> ExitCode
+      uses Panic
+    {
+      let values: List[UInt64] = [1, 2]
+      let count = arguments.length()
+      if count == 1 { return if values[count + 5] == 0 { ExitCode.success } else { ExitCode.failure } }
+      if values[count + 6] == 0 { ExitCode.success } else { ExitCode.failure }
+    }
+    """
+  let runs = run_runtime_main_each(
+    "check-sites", source, build_profile: profile.Profile.Release, argument_lists: [[], ["more"]],
+  )
+  for run, position in runs.zip(["6:29", "7:6"]) {
+    expect_runtime_panic(run, snippets: ["panic: index out of bounds", "  at app/app.strat:${position}"])
+  }
+}
+
+test "a check in a loop and in a lambda reports its own site" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    fn sum(values: List[UInt64], count: UInt64) -> UInt64
+      uses Panic
+    {
+      var total: UInt64 = 0
+      for index in 0..count { total = total ^ values[index] }
+      total
+    }
+
+    fn main(arguments: List[String]) -> ExitCode
+      uses Panic
+    {
+      let values: List[UInt64] = [1, 2]
+      let count = arguments.length()
+      if count == 1 { return if sum(values, count: 3) == 0 { ExitCode.success } else { ExitCode.failure } }
+      let read = fn(index: UInt64) { values[index] }
+      if read(count) == read(count + 1) { ExitCode.success } else { ExitCode.failure }
+    }
+    """
+  let runs = run_runtime_main_each(
+    "check-sites-inside", source, build_profile: profile.Profile.Release, argument_lists: [[], ["more"]],
+  )
+  for run, position in runs.zip(["5:43", "15:34"]) {
+    expect_runtime_panic(run, snippets: ["panic: index out of bounds", "  at app/app.strat:${position}"])
+  }
+}
+
+test "a failed allocation reports the line that allocates and the calls that reach it in release" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    fn reserve(capacity: UInt64) -> List[UInt64] {
+      List.with_capacity(capacity)
+    }
+
+    fn describe(depth: UInt64, capacity: UInt64) -> UInt64
+      decreases depth
+    {
+      if depth == 0 { return reserve(capacity).length() }
+      describe(depth - 1, capacity) + 1
+    }
+
+    fn main(arguments: List[String]) -> ExitCode {
+      let capacity = 9223372036854775807 - arguments.length()
+      if describe(1, capacity) == 0 { ExitCode.success } else { ExitCode.failure }
+    }
+    """
+  let runs = run_runtime_main_each(
+    "allocation-backtrace", source, build_profile: profile.Profile.Release, argument_lists: [[]],
+  )
+  expect_runtime_panic(
+    runs[0],
+    snippets: [
+      "panic: out of memory",
+      "  called at app/app.strat:2:3",
+      "  called at app/app.strat:8:26",
+      "  called at app/app.strat:9:3",
+      "  called at app/app.strat:14:6",
+    ],
+  )
+}
+
 test "failed huge allocation triggers out-of-memory panic" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
   let source = """
     fn main(arguments: List[String]) -> ExitCode
@@ -728,6 +1199,21 @@ test "failed huge allocation triggers out-of-memory panic" uses Environment, Fil
     """
   let run = run_runtime_main("oom-panic", source, arguments: [])
   expect_runtime_panic(run, snippets: ["panic: out of memory"])
+}
+
+test "a panic with a long message reports its position" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    fn main(arguments: List[String]) -> ExitCode
+      uses Panic
+    {
+      var message = "boom"
+      let count: UInt64 = 20000
+      for _ in 0..count { mut message.push("boom") }
+      Panic.crash(message)
+    }
+    """
+  let run = run_runtime_main("long-panic", source, arguments: [])
+  expect_runtime_panic(run, snippets: ["\n  at app/app.strat:7:3"])
 }
 
 test "main prints console output and returns custom exit code" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
@@ -745,19 +1231,21 @@ test "main prints console output and returns custom exit code" uses Environment,
   testing.expect_strings("stdout", expected: ["hello\n3 arguments, then one\n"], actual: [copy run.stdout])
 }
 
-test "main accepts zero parameters and Unit or ExitCode returns and arbitrary parameter names" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
-  let unit_no_args = """
+test "main without parameters runs and exits with 0" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
     fn main()
       uses Console
     {
       Console.print_line("no args unit")
     }
     """
-  let unit_no_args_run = run_runtime_main("main-unit-no-args", unit_no_args, arguments: [])
-  expect_runtime_exit(unit_no_args_run, code: 0)
-  testing.expect_strings("stdout", expected: ["no args unit\n"], actual: [copy unit_no_args_run.stdout])
+  let run = run_runtime_main("main-unit-no-args", source, arguments: [])
+  expect_runtime_exit(run, code: 0)
+  testing.expect_strings("stdout", expected: ["no args unit\n"], actual: [copy run.stdout])
+}
 
-  let exit_no_args = """
+test "main without parameters returns its exit code" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
     fn main() -> ExitCode
       uses Console
     {
@@ -765,22 +1253,26 @@ test "main accepts zero parameters and Unit or ExitCode returns and arbitrary pa
       ExitCode(7)
     }
     """
-  let exit_no_args_run = run_runtime_main("main-exit-no-args", exit_no_args, arguments: [])
-  expect_runtime_exit(exit_no_args_run, code: 7)
-  testing.expect_strings("stdout", expected: ["no args exit\n"], actual: [copy exit_no_args_run.stdout])
+  let run = run_runtime_main("main-exit-no-args", source, arguments: [])
+  expect_runtime_exit(run, code: 7)
+  testing.expect_strings("stdout", expected: ["no args exit\n"], actual: [copy run.stdout])
+}
 
-  let unit_renamed_args = $$"""
+test "main reads its arguments through a parameter of any name" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = $$"""
     fn main(args: List[String])
       uses Console
     {
       Console.print_line("${args.length()}:${args[1]}")
     }
     """
-  let unit_renamed_run = run_runtime_main("main-unit-args", unit_renamed_args, arguments: ["first"])
-  expect_runtime_exit(unit_renamed_run, code: 0)
-  testing.expect_strings("stdout", expected: ["2:first\n"], actual: [copy unit_renamed_run.stdout])
+  let run = run_runtime_main("main-unit-args", source, arguments: ["first"])
+  expect_runtime_exit(run, code: 0)
+  testing.expect_strings("stdout", expected: ["2:first\n"], actual: [copy run.stdout])
+}
 
-  let exit_renamed_args = $$"""
+test "main with a parameter returns its exit code" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = $$"""
     fn main(cli: List[String]) -> ExitCode
       uses Console
     {
@@ -788,9 +1280,9 @@ test "main accepts zero parameters and Unit or ExitCode returns and arbitrary pa
       ExitCode(5)
     }
     """
-  let exit_renamed_run = run_runtime_main("main-exit-args", exit_renamed_args, arguments: ["arg"])
-  expect_runtime_exit(exit_renamed_run, code: 5)
-  testing.expect_strings("stdout", expected: ["arg\n"], actual: [copy exit_renamed_run.stdout])
+  let run = run_runtime_main("main-exit-args", source, arguments: ["arg"])
+  expect_runtime_exit(run, code: 5)
+  testing.expect_strings("stdout", expected: ["arg\n"], actual: [copy run.stdout])
 }
 
 test "function value with uses Panic omits Panic evidence parameter" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
@@ -888,7 +1380,9 @@ test "release mode panics on failing operators, bounds, conditional Panic, and i
 
     public type Shelf(items: List[Int64])
 
-    public fn Shelf.contains_key(self, key: UInt64) -> Bool {
+    public fn Shelf.contains_key(self, key: UInt64) -> Bool
+      cost allocations == 0
+    {
       key < self.items.length()
     }
 
@@ -1002,7 +1496,7 @@ test "echo formats narrow signed integers and zero-sized sum variants" uses Envi
     """
   let records = run_runtime_tests("echo-formatting", source)
   let record = require_record(records, "echoes")
-  assert record.outcome == backend.TestOutcome.Passed
+  assert record.outcome == test_runs.TestOutcome.Passed
   assert record.echoed is Some(echoed)
     && echoed.contains(": -8\n")
     && echoed.contains(": -32\n")
@@ -1053,12 +1547,30 @@ test "test provide isolates sibling panics and serves a group only when its runn
     """
   let records = run_runtime_tests("test-provide-isolation", source)
   let panicked = require_record(records, "panics inside group")
-  assert panicked.outcome == backend.TestOutcome.Panicked
+  assert panicked.outcome == test_runs.TestOutcome.Panicked
   assert panicked.message is Some(message) && message.contains("boom inside group")
-  assert require_record(records, "passes after sibling panic").outcome == backend.TestOutcome.Passed
+  assert require_record(records, "passes after sibling panic").outcome == test_runs.TestOutcome.Passed
   let missing = require_record(records, "missing runner call")
-  assert missing.outcome == backend.TestOutcome.Panicked
+  assert missing.outcome == test_runs.TestOutcome.Panicked
   assert missing.message is Some(message) && message.contains("the group is not served")
+}
+
+test "a test of a release build reads the capability of its provider" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
+  let source = """
+    capability Counter { fn next() -> UInt64 }
+
+    type Fixed(value: UInt64)
+
+    impl capability Counter for Fixed { fn next(self) -> UInt64 { self.value } }
+
+    test provide Counter(run) {
+      provide Counter from Fixed(value: 3) { run() }
+    }
+
+    test "next" uses Counter { assert Counter.next() == 3 }
+    """
+  let records = run_tests_in(profile.Profile.Release, "test-provide-release", source)
+  assert require_record(records, "next").outcome == test_runs.TestOutcome.Passed
 }
 
 test "each call of a runner serves its group" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
@@ -1089,7 +1601,7 @@ test "each call of a runner serves its group" uses Environment, FileRead, FileWr
     """
   let records = run_runtime_tests("test-provide-twice", source)
   let record = require_record(records, "runs once")
-  assert record.outcome == backend.TestOutcome.Panicked
+  assert record.outcome == test_runs.TestOutcome.Panicked
   assert record.message is Some(message) && message.contains("the group is served twice")
 }
 
@@ -1159,8 +1671,8 @@ test "a test receives the capability of an outer provider through the inner one"
     }
     """
   let records = run_runtime_tests("test-provide-chain", source)
-  assert require_record(records, "reads all three").outcome == backend.TestOutcome.Passed
-  assert require_record(records, "reads the innermost").outcome == backend.TestOutcome.Passed
+  assert require_record(records, "reads all three").outcome == test_runs.TestOutcome.Passed
+  assert require_record(records, "reads the innermost").outcome == test_runs.TestOutcome.Passed
 }
 
 test "reflection visits the elements of a tuple and of an array" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
@@ -1211,7 +1723,7 @@ test "reflection visits the elements of a tuple and of an array" uses Environmen
     """
   let records = run_runtime_tests("reflect-tuple-array", source)
   for name in ["a tuple", "an array", "both in a record", "an array of tuples"] {
-    assert require_record(records, name).outcome == backend.TestOutcome.Passed
+    assert require_record(records, name).outcome == test_runs.TestOutcome.Passed
   }
 }
 
@@ -1235,7 +1747,7 @@ test "an element that is a mutable borrow is reflected as what it borrows" uses 
     }
     """
   let records = run_runtime_tests("reflect-mutable-element", source)
-  assert require_record(records, "a tuple").outcome == backend.TestOutcome.Passed
+  assert require_record(records, "a tuple").outcome == test_runs.TestOutcome.Passed
 }
 
 test "a generic function views the payload of an optional mutable borrow" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks {
@@ -1270,7 +1782,7 @@ test "a generic function views the payload of an optional mutable borrow" uses E
     }
     """
   let records = run_runtime_tests("view-of-mutable-payload", source)
-  assert require_record(records, "a borrowed record").outcome == backend.TestOutcome.Passed
+  assert require_record(records, "a borrowed record").outcome == test_runs.TestOutcome.Passed
 }
 
 test "zero-sized fields preserve initializer effects on both sides of a stored field"
@@ -1304,7 +1816,7 @@ test "propagation returns None at the enclosing function's result type"
     """
   let records = run_runtime_tests("option-propagation", source)
   let record = require_record(records, "propagation")
-  if record.outcome != backend.TestOutcome.Passed {
+  if record.outcome != test_runs.TestOutcome.Passed {
     let message = match record.message {
       Some(text) => copy text
       None => "no message"

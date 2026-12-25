@@ -1,0 +1,262 @@
+use backend.emission.coverage
+use backend.emission.histories
+use backend.emission.instructions
+use backend.emission.naming
+use backend.emission.tracing
+use backend.regions
+use backend.signature
+use backend.ssa
+use backend.ssa.graph_walks
+use standard.collections
+
+internal type RegionEffects(
+  read: List[ssa.RegionId],
+  written: List[ssa.RegionId],
+  consumed: List[ssa.RegionId],
+  ended: List[ssa.RegionId],
+)
+  invariant read.is_sorted() && written.is_sorted() && consumed.is_sorted() && ended.is_sorted()
+
+internal fn is_listed(sorted: List[ssa.RegionId], region: ssa.RegionId) -> Bool
+  requires sorted.is_sorted()
+{
+  sorted.binary_search(region) is Some(_)
+}
+
+fn OwnedRegions.list_written(self, effects: tracing.NamedEffects) -> List[ssa.RegionId]
+  ensures result.is_sorted()
+{
+  var changed = copy effects.writes
+  mut changed.append_items(effects.creates)
+  self.list_overlapping(changed)
+}
+
+internal fn OwnedRegions.find_effects(self, effects: tracing.NamedEffects) -> RegionEffects {
+  RegionEffects(
+    read: self.list_overlapping(effects.reads),
+    written: self.list_written(effects),
+    consumed: self.list_overlapping(effects.consumes),
+    ended: self.list_consumed(effects),
+  )
+}
+
+internal type OwnedRegions(
+  places: view collections.Interner[ssa.Place],
+  sets: view naming.PlaceSets,
+  partition: regions.Partition,
+  overlapping: graph_walks.Rows[ssa.RegionId],
+  contained: graph_walks.Rows[ssa.RegionId],
+  facts: List[histories.RegionFacts],
+  reused: List[Bool],
+)
+  invariant facts.length() == partition.region_count()
+
+let no_regions: List[ssa.RegionId] = []
+
+internal fn OwnedRegions.overlapping_regions(self, location: naming.Location) -> view List[ssa.RegionId]
+  views self
+  cost time O(1)
+  cost allocations == 0
+{
+  if location is OneOf(set) && set.index >= self.sets.count() { return no_regions }
+  let place = self.sets.place(location, 0)
+  if place.index < self.overlapping.length() { self.overlapping[place.index] } else { no_regions }
+}
+
+internal fn OwnedRegions.is_reused(self, region: ssa.RegionId) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  region.index < self.reused.length() && self.reused[region.index]
+}
+
+internal fn OwnedRegions.list_overlapping(self, locations: List[naming.Location]) -> List[ssa.RegionId]
+  ensures result.is_sorted()
+{
+  var overlapping: List[ssa.RegionId] = []
+  for location in locations {
+    mut overlapping.append_items(self.overlapping_regions(location))
+  }
+  mut overlapping.sort_unique()
+  own overlapping
+}
+
+internal fn OwnedRegions.find_region(self, location: naming.Location) -> ssa.RegionId
+  requires coverage.is_covered(self.partition, self.sets, location)
+  ensures result.index < self.partition.region_count()
+  cost time O(1)
+  cost allocations == 0
+{
+  proof {
+    coverage.first_place_is_held(self.partition, self.sets, location)
+  }
+  self.partition.find_region(self.sets.place(location, 0).index)
+}
+
+internal fn OwnedRegions.allocates_alone(self, memory: naming.Access) -> Bool
+  requires coverage.is_covered(self.partition, self.sets, memory.location)
+  cost time O(1)
+  cost allocations == 0
+{
+  let region = self.find_region(memory.location)
+  let facts = self.facts[region.index]
+  memory.location.names_one_place()
+    && !facts.is_initialized_by_caller()
+    && facts.holds_only(signature.Extent.Reachable)
+}
+
+internal fn OwnedRegions.owns_alone(self, region: ssa.RegionId, memory: naming.Location) -> Bool
+  cost allocations == 0
+{
+  memory is One(place)
+    && naming.find_place(self.places, place) is Some(object)
+    && naming.is_owned_object(object)
+    && region.index < self.facts.length()
+    && self.facts[region.index].holds_only(object.extent)
+}
+
+internal fn OwnedRegions.contained_regions(self, place: naming.PlaceId) -> view List[ssa.RegionId]
+  views self
+  cost time O(1)
+  cost allocations == 0
+{
+  if place.index < self.contained.length() { self.contained[place.index] } else { no_regions }
+}
+
+internal fn OwnedRegions.list_consumed_objects(self, consumes: List[naming.Location]) -> List[ssa.RegionId] {
+  var contained: List[ssa.RegionId] = []
+  for location in consumes {
+    if location is One(place) && naming.find_place(self.places, place) is Some(consumed) && !consumed.path.contains(signature.PathStep.Elements) {
+      mut contained.append_items(self.contained_regions(place))
+    }
+  }
+  mut contained.sort_unique()
+  own contained
+}
+
+internal fn OwnedRegions.has_ending(self, region: ssa.RegionId) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  !self.is_reused(region) && region.index < self.facts.length() && self.facts[region.index].has_single_owner()
+}
+
+internal fn OwnedRegions.ends_alone(self, memory: naming.Location) -> Bool
+  requires coverage.is_covered(self.partition, self.sets, memory)
+  cost allocations == 0
+{
+  let region = self.find_region(memory)
+  self.owns_alone(region, memory) && !self.is_reused(region)
+}
+
+internal fn OwnedRegions.list_consumed(self, effects: tracing.NamedEffects) -> List[ssa.RegionId]
+  ensures result.is_sorted()
+{
+  let written = self.list_written(effects)
+  var consumed = self.list_consumed_objects(effects.consumes).filter(fn(region) {
+    self.has_ending(region) && !is_listed(written, region)
+  })
+  mut consumed.sort_unique()
+  own consumed
+}
+
+fn describe_regions(partition: regions.Partition, outputs: Set[UInt64]) -> List[histories.RegionFacts]
+  ensures result.length() == partition.region_count()
+{
+  var facts: List[histories.RegionFacts] = List.filled(histories.facts_of_no_place, count: partition.region_count())
+  for cell in 0..partition.cell_count()
+    invariant facts.length() == partition.region_count()
+  {
+    let (region, place) = partition.describe_cell(cell)
+    mut facts[region.index].include(histories.describe_place(place, outputs))
+  }
+  own facts
+}
+
+type PlaceRegions(overlapping: graph_walks.Rows[ssa.RegionId], contained: graph_walks.Rows[ssa.RegionId])
+
+fn list_place_regions(places: collections.Interner[ssa.Place], partition: regions.Partition) -> PlaceRegions {
+  var overlapping: graph_walks.Rows[ssa.RegionId] = graph_walks.Rows.with_capacity(places.length())
+  var contained: graph_walks.Rows[ssa.RegionId] = graph_walks.Rows.with_capacity(places.length())
+  var met: List[ssa.RegionId] = []
+  var covered: List[ssa.RegionId] = []
+  for index in 0..places.length() {
+    let place = places.at(index)
+    let is_owned = naming.is_owned_object(place)
+    for position in 0..partition.overlapping_cell_count(index) {
+      let cell = partition.overlapping_cell(index, position)
+      mut met.push(cell.region)
+      if is_owned && naming.covers(place, cell.place) { mut covered.push(cell.region) }
+    }
+    end_sorted_row(mut overlapping, mut met)
+    end_sorted_row(mut contained, mut covered)
+  }
+  PlaceRegions(own overlapping, own contained)
+}
+
+fn end_sorted_row(rows: mut graph_walks.Rows[ssa.RegionId], regions: mut List[ssa.RegionId]) {
+  mut regions.sort_unique()
+  for region in regions { mut rows.push(region) }
+  mut rows.end_row()
+  mut regions.clear()
+}
+
+internal fn own_regions(
+  places: collections.Interner[ssa.Place],
+  sets: naming.PlaceSets,
+  partition: own regions.Partition,
+  outputs: Set[UInt64],
+) -> OwnedRegions
+  views places, sets
+  ensures identical(result.partition, old(partition)) && identical(result.places, places) && identical(result.sets, sets)
+{
+  let facts = describe_regions(partition, outputs)
+  let (overlapping, contained) = own list_place_regions(places, partition)
+  OwnedRegions(places, sets, own overlapping, own contained, own partition, own facts, reused: [])
+}
+
+fn renumber_rows(
+  rows: graph_walks.Rows[ssa.RegionId], renumbered: List[ssa.RegionId],
+) -> graph_walks.Rows[ssa.RegionId] {
+  var joined: graph_walks.Rows[ssa.RegionId] = graph_walks.Rows.with_capacity(rows.length())
+  var met: List[ssa.RegionId] = []
+  for index in 0..rows.length() {
+    for region in rows[index] { if renumbered.get(region.index) is Some(target) { mut met.push(target) } }
+    end_sorted_row(mut joined, mut met)
+  }
+  own joined
+}
+
+internal type JoinedRegions(owned: OwnedRegions, renumbered: List[ssa.RegionId])
+
+internal fn OwnedRegions.join(own self, classes: regions.Classes) -> JoinedRegions
+  views in self
+  requires classes.count() == self.partition.region_count()
+  ensures identical(result.owned.places, old(self).places) && identical(result.owned.sets, old(self).sets)
+  ensures forall place: UInt64 => result.owned.partition.holds(place) == old(self).partition.holds(place)
+{
+  let (partition, renumbered) = own (own self.partition).join(classes)
+  var facts: List[histories.RegionFacts] = List.filled(histories.facts_of_no_place, count: partition.region_count())
+  for index in 0..self.facts.length()
+    invariant facts.length() == partition.region_count()
+  {
+    mut facts[renumbered[index].index].include(self.facts[index])
+  }
+  let overlapping = renumber_rows(self.overlapping, renumbered)
+  let contained = renumber_rows(self.contained, renumbered)
+  let owned = OwnedRegions(
+    places: self.places, sets: self.sets, own partition, own overlapping, own contained, own facts, reused: [],
+  )
+  JoinedRegions(own owned, own renumbered)
+}
+
+internal fn list_output_parameters(described: signature.Signature) -> Set[UInt64] {
+  var outputs: Set[UInt64] = []
+  for effect in described.effects() {
+    if effect.access is Create && effect.place.root is Parameter(index) {
+      mut outputs.insert(index)
+    }
+  }
+  outputs
+}
+

@@ -1,0 +1,211 @@
+use backend.emission.block_hotness
+use backend.emission.function_bodies
+use backend.emission.instructions
+use backend.emission.naming
+use backend.emission.shapes
+use backend.emission.slot_facts
+use backend.scalar
+use backend.ssa
+use backend.symbol
+
+type Origin =
+  | Known(shape: shapes.Shape)
+  | ConstantSlot(slot: ssa.SlotId)
+  | Received(parameter: UInt64)
+  | LoadedThrough(parameter: UInt64)
+
+fn Origin.type(self, parameters: List[scalar.Scalar]) -> Option[scalar.Scalar] {
+  match self {
+    Known(Constant(type, ..)) => Some(type)
+    Known(Static(_) | Record(_)) | ConstantSlot(_) => Some(scalar.Scalar.Pointer)
+    Received(parameter) => copy parameters.get(parameter)
+    LoadedThrough(_) => None
+  }
+}
+
+public opaque type Origins(
+  by_value: List[Option[Origin]],
+  constant_slots: Map[ssa.SlotId, List[Option[ssa.ValueId]]],
+)
+
+let deepest_record: UInt64 = 4
+
+internal fn index_constant_slots(body: function_bodies.Body) -> Map[ssa.SlotId, List[Option[ssa.ValueId]]] {
+  var stored: Map[ssa.SlotId, List[Option[ssa.ValueId]]] = [:]
+  for slot in body.constant_slots {
+    if body.names.header.slots.get(slot.index) is Some(described) {
+      mut stored.insert(slot, List.filled(None, count: described.bytes / slot_facts.word_bytes))
+    }
+  }
+  if stored.is_empty() { return own stored }
+  for block in body.blocks {
+    for step in block.steps {
+      if step is Store(target, value)
+        && instructions.extract_slot_offset(body.values, target.address) is Some(location)
+        && location.offset % slot_facts.word_bytes == 0
+        && mut stored.get_mut(location.slot) is Some(words)
+        && mut words.get_mut(location.offset / slot_facts.word_bytes) is Some(word)
+      {
+        word = Some(value)
+      }
+    }
+  }
+  own stored
+}
+
+fn Origins.describe(self, value: ssa.ValueId, depth: UInt64) -> Option[shapes.Shape]
+  decreases depth
+{
+  match copy self.by_value.get(value.index)?? {
+    Known(shape) => Some(own shape)
+    ConstantSlot(slot) => {
+      if depth == 0 { return None }
+      let stored = self.constant_slots.get(slot)?
+      let words = stored.map(fn(word) {
+        if word is Some(held) && self.describe(held, depth: depth - 1) is Some(shape) && !(shape is Constant(..)) {
+          Some(copy shape)
+        } else {
+          None
+        }
+      })
+      if words.all(fn(word) { word is None }) { None } else { Some(shapes.Shape.Record(own words)) }
+    }
+    Received(_) | LoadedThrough(_) => None
+  }
+}
+
+fn follow_origin(
+  constant_slots: Map[ssa.SlotId, List[Option[ssa.ValueId]]], read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol], origin: Origin, offset: UInt64,
+) -> slot_facts.Loaded[Origin] {
+  let is_aligned = offset % slot_facts.word_bytes == 0
+  let word = offset / slot_facts.word_bytes
+  match origin {
+    Received(parameter) | LoadedThrough(parameter) => slot_facts.Loaded.Known(Origin.LoadedThrough(parameter))
+    Known(Static(target)) => match read_static(target, offset) {
+      Some(function) => slot_facts.Loaded.Known(Origin.Known(shapes.Shape.Static(function)))
+      None => slot_facts.Loaded.Nothing
+    }
+    Known(Record(words)) if is_aligned => match words.get(word) {
+      Some(Some(shape)) => slot_facts.Loaded.Known(Origin.Known(copy shape))
+      _ => slot_facts.Loaded.Nothing
+    }
+    ConstantSlot(slot) if is_aligned && constant_slots.get(slot) is Some(words) => match words.get(word) {
+      Some(Some(stored)) => slot_facts.Loaded.StoredIn(stored)
+      _ => slot_facts.Loaded.Nothing
+    }
+    Known(_) | ConstantSlot(_) => slot_facts.Loaded.Nothing
+  }
+}
+
+fn describe_value(
+  names: naming.Names, constant_slots: Map[ssa.SlotId, List[Option[ssa.ValueId]]], value: instructions.Value,
+) -> Option[Origin] {
+  match value {
+    Computed(Constant(type, bits)) => Some(Origin.Known(shapes.Shape.Constant(type, bits)))
+    Computed(SymbolAddress(referent, offset: 0)) if referent.index < names.header.referents.length() =>
+      match names.header.referent(referent) {
+        Defined(target) => Some(Origin.Known(shapes.Shape.Static(target)))
+        _ => None
+      }
+    Computed(SlotAddress(slot)) if constant_slots.contains_key(slot) => Some(Origin.ConstantSlot(slot))
+    _ => None
+  }
+}
+
+public fn trace(
+  body: function_bodies.Body, read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> Origins
+  uses RunForever
+{
+  let constant_slots = index_constant_slots(body)
+  var known = body.values.map(fn(value) { describe_value(body.names, constant_slots, value) })
+  for index, parameter in body.parameters.enumerate() {
+    if mut known.get_mut(parameter.index) is Some(origin) { origin = Some(Origin.Received(index)) }
+  }
+  for binding in body.known_parameters {
+    if body.parameters.get(binding.parameter) is Some(parameter) && mut known.get_mut(parameter.index) is Some(origin) {
+      origin = Some(Origin.Known(copy binding.shape))
+    }
+  }
+  var by_value = slot_facts.propagate_slot_facts(
+    body.names, body.values, body.blocks, slot_count: body.names.header.slots.length(), known,
+    follow: fn(origin, offset) { follow_origin(constant_slots, read_static, origin, offset) },
+  )
+  let parameters = body.function().signature.parameters()
+  for index, value in body.values.enumerate() {
+    if value is Output(type) && mut by_value.get_mut(index) is Some(origin)
+      && origin is Some(traced) && traced.type(parameters) is Some(stored) && stored != type
+    {
+      origin = None
+    }
+  }
+  Origins(own by_value, own constant_slots)
+}
+
+internal fn Origins.find_function(self, value: ssa.ValueId) -> Option[symbol.Symbol] {
+  match self.by_value.get(value.index) {
+    Some(Some(Known(Static(target)))) => Some(target)
+    _ => None
+  }
+}
+
+internal type Source = Shaped(shape: view shapes.Shape) | Parameter(parameter: UInt64)
+
+internal fn Origins.find_source(self, value: ssa.ValueId) -> Option[Source] {
+  match self.by_value.get(value.index) {
+    Some(Some(Known(shape))) => Some(Source.Shaped(shape))
+    Some(Some(Received(parameter))) => Some(Source.Parameter(parameter))
+    _ => None
+  }
+}
+
+internal fn Origins.find_parameter(self, value: ssa.ValueId) -> Option[UInt64] {
+  match self.by_value.get(value.index) {
+    Some(Some(Received(parameter))) => Some(parameter)
+    _ => None
+  }
+}
+
+internal fn Origins.find_loaded_parameter(self, value: ssa.ValueId) -> Option[UInt64] {
+  match self.by_value.get(value.index) {
+    Some(Some(Received(parameter) | LoadedThrough(parameter))) => Some(parameter)
+    _ => None
+  }
+}
+
+public type Passed =
+  | Known(shape: shapes.Shape)
+  | Received(parameter: UInt64)
+  | LoadedThrough(parameter: UInt64)
+  | Computed
+
+public type DirectCall(callee: symbol.Symbol, hotness: block_hotness.Hotness, arguments: List[Passed])
+
+internal fn Origins.find_shape(self, value: ssa.ValueId) -> Option[shapes.Shape] {
+  self.describe(value, depth: deepest_record)
+}
+
+fn Origins.describe_argument(self, value: ssa.ValueId) -> Passed {
+  if self.find_shape(value) is Some(shape) { return Passed.Known(copy shape) }
+  match self.by_value.get(value.index) {
+    Some(Some(Received(parameter))) => Passed.Received(parameter)
+    Some(Some(LoadedThrough(parameter))) => Passed.LoadedThrough(parameter)
+    _ => Passed.Computed
+  }
+}
+
+public fn Origins.list_direct_calls(self, body: function_bodies.Body) -> List[DirectCall] {
+  let hotness = block_hotness.classify_blocks(body.names, body.blocks)
+  var calls: List[DirectCall] = []
+  for block, heat in body.blocks.zip(hotness) {
+    for step in block.steps {
+      if step is Call(callee, arguments, ..) && body.names.header.find_defined(callee) is Some(called) {
+        mut calls.push(DirectCall(
+          callee: called, hotness: heat,
+          arguments: arguments.map(fn(argument) { self.describe_argument(argument.value()) }),
+        ))
+      }
+    }
+  }
+  own calls
+}

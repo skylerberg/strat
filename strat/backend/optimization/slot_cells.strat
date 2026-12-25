@@ -1,0 +1,505 @@
+use backend.meaning
+use backend.optimization.addresses
+use backend.optimization.escapes
+use backend.scalar
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.footprints
+use backend.ssa.graph_walks
+use standard.collections
+use standard.numbers.integers
+use standard.ordering
+
+internal fn SlotCells.list_copied_sources(self, contents: ssa.ValueId) -> List[CellId] {
+  var sources = self.list_copied(contents).filter_map(fn(copied) { copied.source })
+  if self.boundary_copies.get(contents) is Some(boundary) && self.partition_boundary_copy(boundary) is Some(partition) {
+    for part in partition { mut sources.push(part.cell) }
+  }
+  own sources
+}
+
+internal fn SlotCells.list_retained(self, values: List[ssa.Value], access: CellAccess, stored: ssa.ValueId) -> List[CellId] {
+  let is_overwritten = self.table.type_of(access.cell) is Some(cell_type)
+    && ssa.find_scalar_type(values, stored) is Some(type) && type.bytes() == cell_type.bytes()
+  if is_overwritten { [] } else { [access.cell] }
+}
+
+internal type Place(slot: ssa.SlotId, offset: UInt64)
+
+internal type Cell(region: ssa.RegionId, place: Place, type: scalar.Scalar)
+
+fn has_integer_bits(type: scalar.Scalar) -> Bool {
+  match type {
+    Integer(_) | Pointer | Float32 | Float64 => true
+    _ => false
+  }
+}
+
+internal type CellAccess(cell: CellId, distance: UInt64)
+
+fn Cell.encloses(self, other: Cell) -> Bool
+  ensures result ==> self.place.offset <= other.place.offset
+{
+  if self.region != other.region || self.place.slot != other.place.slot || other.place.offset < self.place.offset {
+    return false
+  }
+  if self.type == other.type && self.place == other.place {
+    return true
+  }
+  let distance = other.place.offset - self.place.offset
+  has_integer_bits(self.type)
+    && has_integer_bits(other.type)
+    && distance <= self.type.bytes()
+    && other.type.bytes() <= self.type.bytes() - distance
+}
+
+internal type CellId(index: UInt64)
+
+internal type CellTable(
+  cells: List[Cell],
+  by_slot: Map[ssa.SlotId, collections.SortedMap[UInt64, CellId]],
+  by_region: Map[ssa.RegionId, List[CellId]],
+  vacant_places: UInt64,
+)
+
+internal type Addition = Fresh | Known | Conflicting
+
+internal fn CellTable.add(mut self, cell: Cell) -> Addition
+  ensures self.vacant_places == old(self.vacant_places) - (if result is Fresh { 1 } else { 0 })
+{
+  let known = mut self.by_slot.get_or_insert(cell.place.slot, default: collections.SortedMap.default())
+  if known.at_or_before(cell.place.offset) is Some(existing)
+    && self.cells.get(existing.value.index) is Some(held)
+    && (existing.key == cell.place.offset || cell.place.offset - existing.key < held.type.bytes())
+  {
+    return if held.encloses(cell) { Addition.Known } else { Addition.Conflicting }
+  }
+  if self.vacant_places == 0 {
+    return Addition.Conflicting
+  }
+  let added = CellId(self.cells.length())
+  mut known.insert(cell.place.offset, value: added)
+  mut self.by_region.get_or_insert(cell.region, default: []).push(added)
+  mut self.cells.push(cell)
+  self.vacant_places -= 1
+  Addition.Fresh
+}
+
+internal fn CellTable.type_of(self, cell: CellId) -> Option[scalar.Scalar] {
+  Some(self.cells.get(cell.index)?.type)
+}
+
+internal fn CellTable.find(self, place: Place) -> Option[CellId]
+  cost allocations == 0
+{
+  self.by_slot.get(place.slot)?.get(place.offset)
+}
+
+fn CellTable.covers(self, start: Place, end: UInt64) -> Bool {
+  let Some(cells) = self.by_slot.get(start.slot) else { return start.offset >= end }
+  var covered = start.offset
+  for entry in cells.in_range(start.offset..end) {
+    if entry.key > covered { return false }
+    let Some(cell) = self.cells.get(entry.value.index) else { return false }
+    let Some(cell_end) = integers.checked_add(entry.key, cell.type.bytes()) else { return false }
+    covered = cell_end
+  }
+  covered >= end
+}
+
+internal fn CellTable.find_access(self, accessed: Cell) -> Option[CellAccess] {
+  let entry = self.by_slot.get(accessed.place.slot)?.at_or_before(accessed.place.offset)?
+  let cell = self.cells.get(entry.value.index)?
+  if cell.encloses(accessed) {
+    Some(CellAccess(cell: entry.value, distance: accessed.place.offset - cell.place.offset))
+  } else {
+    None
+  }
+}
+
+internal fn CellTable.find_crossing(self, slot: ssa.SlotId, offset: UInt64) -> Option[ssa.RegionId] {
+  let entry = self.by_slot.get(slot)?.before(offset)?
+  let cell = self.cells.get(entry.value.index)?
+  if offset - entry.key < cell.type.bytes() { Some(cell.region) } else { None }
+}
+
+let max_decomposed_copy_bytes: UInt64 = 128
+
+let max_decomposed_copy_fields: UInt64 = 12
+
+type SlotCopy(
+  region: ssa.RegionId,
+  target: Place,
+  end: UInt64,
+  bytes: UInt64,
+  source_region: ssa.RegionId,
+  source: Place,
+)
+
+type BoundaryCopy(target_region: ssa.RegionId, source_region: ssa.RegionId, source: Place, end: UInt64)
+
+type PartitionCell(offset: UInt64, cell: CellId)
+
+internal type SlotCells(
+  table: CellTable,
+  copies: Map[ssa.ValueId, SlotCopy],
+  boundary_copies: Map[ssa.ValueId, BoundaryCopy],
+  region_stays_in_memory: List[Bool],
+  slot_stays_in_memory: List[Bool],
+  is_borrowed: List[Bool],
+)
+
+internal fn SlotCells.list_borrowed(self, values: List[ssa.Value], write: ssa.Write) -> List[CellId] {
+  let Some(region) = ssa.find_region(values, write.output) else { return [] }
+  self.table.by_region.get(region).unwrap_or([]).filter(fn(cell) {
+    self.table.cells.get(cell.index) is Some(held) && self.is_slot_borrowed(held.place.slot) && self.is_slot_promoted(held.place.slot)
+  })
+}
+
+fn SlotCells.is_slot_borrowed(self, slot: ssa.SlotId) -> Bool {
+  self.is_borrowed.get(slot.index) == Some(true)
+}
+
+internal fn SlotCells.list_slots_with_unseen_writes(self) -> List[ssa.SlotId] {
+  var borrowed: List[ssa.SlotId] = []
+  for index, is_borrowed in self.is_borrowed.enumerate() { if is_borrowed { mut borrowed.push(ssa.SlotId(index)) } }
+  if borrowed.is_empty() { return [] }
+  var copied: Map[ssa.SlotId, List[ssa.SlotId]] = [:]
+  for _, (source, target, ..) in self.copies { graph_walks.link(mut copied, source.slot, target.slot) }
+  let written = graph_walks.reach(borrowed, copied)
+  var unseen: List[ssa.SlotId] = []
+  for _, (source, end, ..) in self.boundary_copies {
+    if written.contains(source.slot) && !self.table.covers(source, end) { mut unseen.push(source.slot) }
+  }
+  for _, (source, target, end, ..) in self.copies {
+    if written.contains(source.slot) && self.is_slot_borrowed(target.slot) && !self.table.covers(target, end) {
+      mut unseen.push(target.slot)
+    }
+  }
+  own unseen
+}
+
+internal fn SlotCells.is_slot_promoted(self, slot: ssa.SlotId) -> Bool {
+  self.slot_stays_in_memory.get(slot.index) == Some(false)
+}
+
+internal fn SlotCells.is_region_promoted(self, draft: ssa.Draft, region: ssa.RegionId) -> Bool {
+  if self.region_stays_in_memory.get(region.index) != Some(false) {
+    return false
+  }
+  match draft.regions.get(region.index) {
+    Some(described) => described.places.all(fn(place) {
+      match place.root {
+        SlotMemory(slot) => self.is_slot_promoted(slot)
+        _ => false
+      }
+    })
+    None => false
+  }
+}
+
+internal fn SlotCells.leave_region_in_memory(mut self, region: Option[ssa.RegionId])
+  ensures self.table.vacant_places == old(self.table.vacant_places)
+{
+  if region is Some(shared) && mut self.region_stays_in_memory.get_mut(shared.index) is Some(stays) {
+    stays = true
+  }
+}
+
+internal fn SlotCells.leave_slot_in_memory(mut self, slot: ssa.SlotId)
+  ensures self.table.vacant_places == old(self.table.vacant_places)
+{
+  if mut self.slot_stays_in_memory.get_mut(slot.index) is Some(stays) {
+    stays = true
+  }
+}
+
+type CopiedCell(target: CellId, source: Option[CellId])
+
+internal fn SlotCells.list_copied(self, contents: ssa.ValueId) -> List[CopiedCell] {
+  let Some(copied) = self.copies.get(contents) else {
+    return []
+  }
+  match self.table.by_slot.get(copied.target.slot) {
+    Some(cells) if self.is_slot_promoted(copied.target.slot) =>
+      cells.in_range(copied.target.offset..copied.end).map(fn(entry) {
+        let distance = meaning.wrapping_difference(entry.key, copied.target.offset)
+        CopiedCell(
+          target: entry.value,
+          source: copied.source.advance(distance).and_then(fn(place) { self.table.find(place) }),
+        )
+      })
+    _ => []
+  }
+}
+
+internal fn Place.advance(self, distance: UInt64) -> Option[Place] {
+  Some(Place(slot: self.slot, offset: integers.checked_add(self.offset, distance)?))
+}
+
+internal fn locate_place_in(
+  values: List[ssa.Value],
+  slots: List[ssa.Slot],
+  address: ssa.ValueId,
+) -> Option[Place] {
+  let located = addresses.locate(values, address)
+  let slot = escapes.find_slot(values, located)?
+  let slot_info = slots.get(slot.index)?
+  if located.indices.is_empty() && located.offset < slot_info.bytes {
+    Some(Place(slot, offset: located.offset))
+  } else {
+    None
+  }
+}
+
+internal fn locate_place(draft: ssa.Draft, address: ssa.ValueId) -> Option[Place] {
+  locate_place_in(draft.values, draft.header.slots, address)
+}
+
+internal fn locate_cell(draft: ssa.Draft, step: ssa.Step) -> Option[Cell] {
+  let Single(Read(contents, memory: Scalar(address, value))
+    | Write(contents: (input: contents, ..), memory: Scalar(address, value))) = footprints.trace(step) else { return None }
+  Some(
+    Cell(
+      region: ssa.find_region(draft.values, contents)?,
+      place: locate_place(draft, address)?,
+      type: ssa.find_scalar_type(draft.values, value)?,
+    ),
+  )
+}
+
+internal fn SlotCells.find_cell(
+  self,
+  draft: ssa.Draft,
+  step: ssa.Step,
+) -> Option[CellAccess] {
+  let accessed = locate_cell(draft, step)?
+  if self.is_slot_promoted(accessed.place.slot) { self.table.find_access(accessed) } else { None }
+}
+
+fn describe_copy(draft: ssa.Draft, step: ssa.Step) -> Option[SlotCopy] {
+  let Copy(target, source, bytes, contents, source_contents) = step else {
+    return None
+  }
+  let region = ssa.find_region(draft.values, contents.output)?
+  let source_region = ssa.find_region(draft.values, source_contents)?
+  let place = locate_place(draft, address: target)?
+  let source_place = locate_place(draft, address: source)?
+  let byte_count = ssa.constant_of(draft.values, bytes)?
+  let end = integers.checked_add(place.offset, byte_count)?
+  if place.slot == source_place.slot {
+    return None
+  }
+  Some(
+    SlotCopy(
+      region,
+      target: place,
+      end,
+      bytes: byte_count,
+      source_region,
+      source: source_place,
+    ),
+  )
+}
+
+fn describe_boundary_copy(
+  draft: ssa.Draft,
+  step: ssa.Step,
+) -> Option[BoundaryCopy] {
+  let Copy(target, source, bytes, contents, source_contents) = step else {
+    return None
+  }
+  let byte_count = ssa.constant_of(draft.values, bytes)?
+  if byte_count == 0 || byte_count > max_decomposed_copy_bytes {
+    return None
+  }
+  let target_region = ssa.find_region(draft.values, contents.output)?
+  let source_region = ssa.find_region(draft.values, source_contents)?
+  let source_place = locate_place(draft, address: source)?
+  if escapes.find_slot(draft.values, addresses.locate(draft.values, address: target)) == Some(source_place.slot) {
+    return None
+  }
+  let end = integers.checked_add(source_place.offset, byte_count)?
+  let slot_info = draft.header.slots.get(source_place.slot.index)?
+  if end > slot_info.bytes {
+    return None
+  }
+  Some(BoundaryCopy(target_region, source_region, source: source_place, end))
+}
+
+internal fn SlotCells.partition_boundary_copy(self, boundary: BoundaryCopy) -> Option[List[PartitionCell]] {
+  if !self.is_slot_promoted(boundary.source.slot) {
+    return None
+  }
+  if self.table.find_crossing(boundary.source.slot, boundary.source.offset) is Some(_) {
+    return None
+  }
+  let slot_cells = self.table.by_slot.get(boundary.source.slot)?
+  var cursor = boundary.source.offset
+  var partition: List[PartitionCell] = []
+  for entry in slot_cells.in_range(boundary.source.offset..boundary.end)
+    invariant cursor >= boundary.source.offset
+  {
+    let described = self.table.cells.get(entry.value.index)?
+    if described.region != boundary.source_region || entry.key < cursor {
+      return None
+    }
+    if partition.length() >= max_decomposed_copy_fields {
+      return None
+    }
+    let size = described.type.bytes()
+    let next = integers.checked_add(entry.key, size)?
+    if next > boundary.end {
+      return None
+    }
+    mut partition.push(PartitionCell(offset: entry.key - boundary.source.offset, cell: entry.value))
+    cursor = next
+  }
+  if !partition.is_empty() {
+    Some(own partition)
+  } else {
+    None
+  }
+}
+
+internal fn SlotCells.include(
+  mut self,
+  function: checker.Function,
+  step: ssa.Step,
+) {
+  let draft = function.draft()
+  match step {
+    Load(..) | Store(..) => {
+      let stores_slot_address = step is Store(value, ..) && function.reaches_slot(value)
+      let is_included = !stores_slot_address
+        && locate_cell(draft, step) is Some(cell)
+        && self.is_slot_promoted(cell.place.slot)
+        && !(mut self.table.add(cell) is Conflicting)
+      if !is_included { mut self.leave_accessed_in_memory(draft, step) }
+    }
+    Copy(contents, ..) if describe_copy(draft, step) is Some(copied)
+      && self.is_slot_promoted(copied.target.slot) => mut self.copies.insert(contents.output, copied)
+    Copy(target, contents, ..) if describe_boundary_copy(draft, step) is Some(boundary)
+      && self.is_slot_promoted(boundary.source.slot) =>
+    {
+      mut self.leave_addressed_slot_in_memory(draft, address: target)
+      mut self.leave_region_in_memory(Some(boundary.target_region))
+      mut self.boundary_copies.insert(contents.output, boundary)
+    }
+    _ => mut self.leave_accessed_in_memory(draft, step)
+  }
+}
+
+fn SlotCells.leave_accessed_in_memory(
+  mut self,
+  draft: ssa.Draft,
+  step: ssa.Step,
+) {
+  let footprint = footprints.trace(step)
+  for position in 0..footprint.length() {
+    let access = footprint.access(position)
+    if access is Begin(_) | End(_) | EndSlot(..) { continue }
+    for accessed in 0..access.address_count() {
+      mut self.leave_addressed_slot_in_memory(draft, address: access.address(accessed))
+    }
+    if access.used() is Some(contents) { mut self.leave_region_in_memory(ssa.find_region(draft.values, contents)) }
+    if access.defined() is Some(contents) { mut self.leave_region_in_memory(ssa.find_region(draft.values, contents)) }
+  }
+}
+
+fn SlotCells.leave_addressed_slot_in_memory(
+  mut self,
+  draft: ssa.Draft,
+  address: ssa.ValueId,
+) {
+  if escapes.find_slot(draft.values, addresses.locate(draft.values, address)) is Some(slot) {
+    mut self.leave_slot_in_memory(slot)
+  }
+}
+
+internal fn SlotCells.add_copied_cells(mut self, first: UInt64) {
+  var copies_into: Map[ssa.SlotId, List[ssa.ValueId]] = [:]
+  var copies_from: Map[ssa.SlotId, List[ssa.ValueId]] = [:]
+  for contents, copied in self.copies {
+    mut copies_into.get_or_insert(copied.target.slot, default: []).push(contents)
+    mut copies_from.get_or_insert(copied.source.slot, default: []).push(contents)
+  }
+  var pending = copy self.table.cells[ordering.min(first, self.table.cells.length())..]
+  while mut pending.try_pop() is Some(cell)
+    decreases self.table.vacant_places, pending.length()
+  {
+    proof let vacant_places = self.table.vacant_places
+    proof let remaining = pending.length()
+    for contents in copies_into.get(cell.place.slot).unwrap_or([])
+      invariant self.table.vacant_places < vacant_places
+        || (self.table.vacant_places == vacant_places && pending.length() == remaining)
+    {
+      if self.copies.get(contents) is Some((region, target, end, source_region, source, ..))
+        && cell.region == region
+        && target.offset <= cell.place.offset
+        && cell.place.offset < end
+        && self.is_slot_promoted(source.slot)
+      {
+        match source.advance(cell.place.offset - target.offset) {
+          Some(place) => {
+            let held = Cell(region: source_region, place, type: cell.type)
+            match mut self.table.add(held) {
+              Fresh => mut pending.push(held)
+              Known => {}
+              Conflicting => mut self.leave_slot_in_memory(source.slot)
+            }
+          }
+          None => mut self.leave_slot_in_memory(source.slot)
+        }
+      }
+    }
+    for contents in copies_from.get(cell.place.slot).unwrap_or([])
+      invariant self.table.vacant_places < vacant_places
+        || (self.table.vacant_places == vacant_places && pending.length() == remaining)
+    {
+      if self.copies.get(contents) is Some((region, target, bytes, source_region, source, ..))
+        && cell.region == source_region
+        && source.offset <= cell.place.offset
+        && cell.place.offset - source.offset < bytes
+        && self.is_slot_promoted(target.slot)
+      {
+        match target.advance(cell.place.offset - source.offset) {
+          Some(place) => {
+            let held = Cell(region, place, type: cell.type)
+            match mut self.table.add(held) {
+              Fresh => mut pending.push(held)
+              Known => {}
+              Conflicting => mut self.leave_slot_in_memory(target.slot)
+            }
+          }
+          None => mut self.leave_slot_in_memory(target.slot)
+        }
+      }
+    }
+  }
+}
+
+internal fn SlotCells.list_split_slots(self) -> List[ssa.SlotId] {
+  var split: List[ssa.SlotId] = []
+  for cell in self.table.cells {
+    if self.table.find_crossing(cell.place.slot, cell.place.offset) is Some(_) {
+      mut split.push(cell.place.slot)
+    }
+  }
+  for _, copied in self.copies {
+    for offset in [copied.target.offset, copied.end] {
+      if self.table.find_crossing(copied.target.slot, offset) is Some(_) {
+        mut split.push(copied.target.slot)
+      }
+    }
+    if self.table.find_crossing(copied.source.slot, copied.source.offset) is Some(_) {
+      mut split.push(copied.source.slot)
+    }
+    if integers.checked_add(copied.source.offset, copied.bytes) is Some(source_end)
+      && self.table.find_crossing(copied.source.slot, source_end) is Some(_)
+    {
+      mut split.push(copied.source.slot)
+    }
+  }
+  split
+}

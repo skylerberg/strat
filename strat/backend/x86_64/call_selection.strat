@@ -1,0 +1,334 @@
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.selection.calls
+use backend.ssa
+use backend.ssa.lowered_forms
+use backend.symbol
+use backend.x86_64.conventions
+use backend.x86_64.demands
+use backend.x86_64.instructions
+use backend.x86_64.machine
+use backend.x86_64.value_definitions
+
+fn find_area(area: calls.Area, offset: UInt64) -> machine.Address
+  requires offset <= ssa.greatest_stack_bytes
+{
+  demands.plain_address(match area {
+    Incoming => machine.AddressBase.IncomingArguments(offset)
+    Outgoing => machine.AddressBase.OutgoingArguments(offset)
+  })
+}
+
+fn render_store(
+  type: scalar.Scalar, value: calls.PassedValue, address: machine.Address,
+) -> machine.Instruction {
+  match value {
+    IntegerZero => instructions.store_immediate(width: scalar.Width.Bits64, value: 0, address)
+    Held(register) => match type {
+      Integer(_) | Pointer => instructions.store(width: scalar.Width.Bits64, value: register, address)
+      Float32 => instructions.store_float(precision: meaning.Precision.Single, value: register, address)
+      Float64 => instructions.store_float(precision: meaning.Precision.Double, value: register, address)
+      Vector(..) => instructions.store_vector(value: register, address)
+    }
+  }
+}
+
+fn render_load(
+  type: scalar.Scalar, address: machine.Address, target: registers.VirtualRegister,
+) -> machine.Instruction {
+  match type {
+    Integer(_) | Pointer => instructions.load(width: scalar.Width.Bits64, address, target)
+    Float32 => instructions.load_float(precision: meaning.Precision.Single, address, target)
+    Float64 => instructions.load_float(precision: meaning.Precision.Double, address, target)
+    Vector(..) => instructions.load_vector(address, target)
+  }
+}
+
+fn select_moves(selected: mut demands.SelectedSteps, moves: List[calls.Move])
+  ensures selected.point == old(selected.point)
+{
+  for move in moves
+    invariant selected.point == old(selected.point)
+  {
+    mut selected.add(
+      match move {
+        Copy(class, source, target) => demands.copy_register(source, target)
+        LoadInteger(bits, target) => instructions.load_constant(instructions.Constant.Integer(bits), target)
+        ZeroExtend(width, source, target) => instructions.extend(
+          signedness: scalar.Signedness.Unsigned, width, source: machine.Operand.Located(source), target,
+        )
+        Store(type, value, area, offset) => render_store(type, value, find_area(area, offset))
+        Load(type, area, offset, target) => render_load(type, find_area(area, offset), target)
+      },
+    )
+  }
+}
+
+fn pass_values(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  values: List[ssa.ValueId],
+  assignment: calls.Assignment,
+) -> List[calls.PassedValue]
+  requires values.length() == assignment.places.length()
+  requires demands.is_selecting(definitions, uses, selected)
+  requires ssa.all_below(values, count: definitions.values.length())
+  ensures demands.is_selecting(definitions, uses, selected)
+  ensures result.length() == values.length()
+{
+  var passed: List[calls.PassedValue] = []
+  for index in 0..values.length()
+    invariant passed.length() == index && demands.is_selecting(definitions, uses, selected)
+  {
+    let value = values[index]
+    mut passed.push(
+      if assignment.places[index].location is OnStack(_) && definitions.constant(value) == Some(0) {
+        calls.PassedValue.IntegerZero
+      } else {
+        calls.PassedValue.Held(demands.use_value(definitions, mut uses, mut selected, value))
+      },
+    )
+  }
+  own passed
+}
+
+internal fn select_call(
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  callee: calls.Callee,
+  convention: calls.Convention,
+  layout: calls.Layout,
+  arguments: List[calls.PassedValue],
+  results: List[registers.VirtualRegister],
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+)
+  requires arguments.length() == layout.arguments.places.length() && results.length() == layout.results.places.length()
+  ensures demands.keeps_shape(old(uses), uses)
+  ensures selected.point == old(selected.point)
+{
+  var supply = own uses.supply
+  let call = convention.call(
+    callee, layout, arguments, results: results.map(fn(register) { Some(register) }), callee_clobbers,
+    add_register: fn(class) modifies supply { mut supply.add(class) },
+  )
+  uses.supply = own supply
+  select_moves(mut selected, call.before)
+  mut selected.add(instructions.call(callee, fixed: copy call.operands, call.clobbers))
+  select_moves(mut selected, call.after)
+}
+
+internal fn call_library(
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  function: own symbol.Import,
+  type: scalar.Scalar,
+  arguments: List[registers.VirtualRegister],
+  results: List[registers.VirtualRegister],
+)
+  requires arguments.length() <= 3 && results.length() <= 1
+  ensures demands.keeps_shape(old(uses), uses)
+  ensures selected.point == old(selected.point)
+{
+  proof {
+    assert conventions.foreign.arguments.general.length() == 6 by evaluation
+    assert conventions.foreign.arguments.floating_point.length() == 8 by evaluation
+    assert conventions.foreign.results.general.length() == 2 by evaluation
+    assert conventions.foreign.results.floating_point.length() == 2 by evaluation
+  }
+  let layout = conventions.foreign.lay_out_in_registers(type, arguments.length(), results.length())
+  let passed = arguments.map(fn(register) { calls.PassedValue.Held(register) })
+  let target = calls.Callee.Known(symbol.Referent.Imported(own function))
+  select_call(mut uses, mut selected, target, conventions.foreign, layout, passed, results, callee_clobbers: [:])
+}
+
+internal fn receive_parameters(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  layout: calls.Layout,
+  parameters: List[ssa.ValueId],
+) -> List[machine.Instruction]
+  requires uses.fits(definitions) && ssa.all_below(parameters, count: definitions.values.length())
+  requires parameters.length() == layout.arguments.places.length()
+  ensures uses.fits(definitions)
+{
+  var targets: List[Option[registers.VirtualRegister]] = []
+  for index in 0..parameters.length()
+    invariant targets.length() == index && uses.fits(definitions)
+  {
+    let parameter = parameters[index]
+    mut targets.push(
+      if definitions.usage(parameter) is Unused { None } else { Some(mut uses.register_of(definitions, parameter)) },
+    )
+  }
+  let convention = conventions.convention_of(definitions.header.function.signature)
+  var supply = own uses.supply
+  let received = convention.receive_parameters(
+    layout, targets, add_register: fn(class) modifies supply { mut supply.add(class) },
+  )
+  uses.supply = own supply
+  let point = demands.Point(block: ssa.BlockId(0), position: demands.Position.BeforeStep(0))
+  var selected = demands.SelectedSteps.start(point)
+  mut selected.add(instructions.receive(copy received.operands))
+  select_moves(mut selected, received.moves)
+  own selected.steps
+}
+
+internal fn select_ssa_call(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  layouts: calls.CallLayouts,
+  callee: ssa.Callee,
+  arguments: List[ssa.ValueId],
+  results: List[ssa.ValueId],
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+)
+  requires lowered_forms.call_is_declared(
+    definitions.header, callee, argument_count: arguments.length(), result_count: results.length(),
+  )
+  requires ssa.callee_refers_below(callee, count: definitions.values.length()) && layouts.describe(definitions.header)
+  requires demands.is_selecting(definitions, uses, selected)
+  requires ssa.all_below(arguments, count: definitions.values.length())
+  requires ssa.all_below(results, count: definitions.values.length())
+  ensures demands.is_selecting(definitions, uses, selected)
+{
+  if definitions.header.find_defined(callee) == Some(symbol.Symbol.Machine(symbol.MachineRoutine.ReadThreadPointer))
+    && results.length() == 1
+  {
+    mut selected.add(instructions.load_thread_pointer(mut uses.register_of(definitions, results[0])))
+    return
+  }
+  let described = definitions.header.signature(callee)
+  let convention = conventions.convention_of(described)
+  let layout = layouts.of(callee, definitions.header)
+  let passed = pass_values(definitions, mut uses, mut selected, arguments, layout.arguments)
+  let target = use_callee(definitions, mut uses, mut selected, callee)
+  var returned: List[registers.VirtualRegister] = []
+  for index in 0..results.length()
+    invariant returned.length() == index && demands.is_selecting(definitions, uses, selected)
+  {
+    mut returned.push(mut uses.register_of(definitions, results[index]))
+  }
+  select_call(mut uses, mut selected, target, convention, layout, passed, returned, callee_clobbers)
+}
+
+fn use_callee(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  callee: ssa.Callee,
+) -> calls.Callee
+  requires definitions.header.knows(callee)
+  requires ssa.callee_refers_below(callee, count: definitions.values.length())
+  requires demands.is_selecting(definitions, uses, selected)
+  ensures demands.is_selecting(definitions, uses, selected)
+{
+  match callee {
+    Declared(function) => match definitions.header.function(function) {
+      Defined(symbol: item, ..) => calls.Callee.Known(symbol.Referent.Defined(item))
+      Imported(symbol: imported, ..) => calls.Callee.Known(symbol.Referent.Imported(copy imported))
+    }
+    Address(address, ..) =>
+      calls.Callee.Pointer(demands.use_value(definitions, mut uses, mut selected, address))
+  }
+}
+
+fn return_values(
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  convention: calls.Convention,
+  layout: calls.Layout,
+  passed: List[calls.PassedValue],
+)
+  requires passed.length() == layout.results.places.length()
+  ensures demands.keeps_shape(old(uses), uses)
+  ensures selected.point == old(selected.point)
+{
+  var supply = own uses.supply
+  let returned = convention.pass_results(
+    layout, passed, add_register: fn(class) modifies supply { mut supply.add(class) },
+  )
+  uses.supply = own supply
+  select_moves(mut selected, returned.moves)
+  mut selected.add(instructions.return_values(copy returned.operands))
+}
+
+internal fn select_return(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  layout: calls.Layout,
+  values: List[ssa.ValueId],
+)
+  requires values.length() == layout.results.places.length()
+  requires demands.is_selecting(definitions, uses, selected)
+  requires ssa.all_below(values, count: definitions.values.length())
+  ensures demands.is_selecting(definitions, uses, selected)
+{
+  let passed = pass_values(definitions, mut uses, mut selected, values, layout.results)
+  let convention = conventions.convention_of(definitions.header.function.signature)
+  return_values(mut uses, mut selected, convention, layout, passed)
+}
+
+fn jump_to(
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  callee: calls.Callee,
+  convention: calls.Convention,
+  layout: calls.Layout,
+  arguments: List[calls.PassedValue],
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+)
+  requires arguments.length() == layout.arguments.places.length()
+  ensures demands.keeps_shape(old(uses), uses)
+  ensures selected.point == old(selected.point)
+{
+  var supply = own uses.supply
+  let call = convention.tail_call(
+    callee, layout, arguments, callee_clobbers, add_register: fn(class) modifies supply { mut supply.add(class) },
+  )
+  uses.supply = own supply
+  select_moves(mut selected, call.before)
+  mut selected.add(instructions.tail_call(callee, fixed: copy call.operands, call.clobbers))
+}
+
+internal fn select_tail_call(
+  definitions: value_definitions.Definitions,
+  uses: mut demands.Uses,
+  selected: mut demands.SelectedSteps,
+  layout: calls.Layout,
+  layouts: calls.CallLayouts,
+  callee: ssa.Callee,
+  arguments: List[ssa.ValueId],
+  callee_clobbers: Map[symbol.Symbol, UInt64],
+)
+  requires lowered_forms.call_is_declared(
+    definitions.header, callee, argument_count: arguments.length(), result_count: layout.results.places.length(),
+  )
+  requires ssa.callee_refers_below(callee, count: definitions.values.length()) && layouts.describe(definitions.header)
+  requires demands.is_selecting(definitions, uses, selected)
+  requires ssa.all_below(arguments, count: definitions.values.length())
+  ensures demands.is_selecting(definitions, uses, selected)
+{
+  let described = definitions.header.signature(callee)
+  let convention = conventions.convention_of(described)
+  let callee_layout = layouts.of(callee, definitions.header)
+  let own_convention = conventions.convention_of(definitions.header.function.signature)
+  let passed = pass_values(definitions, mut uses, mut selected, arguments, callee_layout.arguments)
+  let target = use_callee(definitions, mut uses, mut selected, callee)
+  if !own_convention.can_jump_to(layout, convention, callee_layout) {
+    var results: List[registers.VirtualRegister] = []
+    for place in callee_layout.results.places
+      invariant results.length() == visited.length() && demands.is_selecting(definitions, uses, selected)
+    {
+      mut results.push(mut uses.supply.add(calls.class_of(place.type)))
+    }
+    select_call(mut uses, mut selected, target, convention, callee_layout, passed, results, callee_clobbers)
+    let returned = results.map(fn(register) { calls.PassedValue.Held(register) })
+    return_values(mut uses, mut selected, own_convention, layout, returned)
+    return
+  }
+  jump_to(mut uses, mut selected, target, convention, callee_layout, passed, callee_clobbers)
+}

@@ -1,11 +1,20 @@
-use mir.drops
+use compilation
+use core.identity
+use core.types
+use mir.elaboration
 use mir.mir
+use ownership
+use packages.project
+use pipeline.frontend
 use pipeline.matches
 use pipeline.mir_proof_database
 use pipeline.view_dependencies
+use specialization
+use support.language
+use support.path
 use support.testing
 
-fn read_ownership(checked: mir_proof_database.MirCheckResult) -> (mir.Graph, mir.GraphOwnership)
+fn read_ownership(checked: mir_proof_database.MirCheckResult) -> (mir.Graph[mir.Written], mir.GraphOwnership)
   uses Panic
 {
   let subject = mir_proof_database.find_definition_by_path(checked.frontend, shown: "app.subject")
@@ -18,13 +27,13 @@ fn read_ownership(checked: mir_proof_database.MirCheckResult) -> (mir.Graph, mir
   (copy graph, copy recorded)
 }
 
-fn list_dropped_locals(body: mir.GraphBody) -> List[String]
+fn list_dropped_locals(body: mir.Body[mir.Executable]) -> List[String]
   uses Panic
 {
   var dropped: List[String] = []
   for block in body.blocks {
     for statement in block.statements {
-      if statement.kind is Drop(place) && place.root is Local(local) {
+      if statement.kind is Added(Drop(place)) && place.root is Local(local) {
         mut dropped.push(view_dependencies.show_local(body, local))
       }
     }
@@ -36,8 +45,9 @@ fn list_dropped_locals(body: mir.GraphBody) -> List[String]
 fn list_lambda_drops(text: String) -> List[String]
   uses Panic, RunForever
 {
-  let graph, recorded = read_ownership(matches.check_functions(text))
-  list_dropped_locals(drops.write(graph.lambda_body(0).body, recorded.lambdas[0].drops, is_trivial: fn(_) { false }))
+  let checked = matches.check_functions(text)
+  let graph, recorded = read_ownership(checked)
+  list_dropped_locals(elaboration.elaborate(checked.frontend.definitions, own graph, own recorded, returned: []).graph().lambda_body(0).body)
 }
 
 let conditional_move: String = """
@@ -48,16 +58,26 @@ let conditional_move: String = """
   """
 
 test "a value of a type parameter is dropped in the generic definition" uses Panic, RunForever {
-  let graph, recorded = read_ownership(matches.check_functions(conditional_move))
-  let final_body = drops.write(graph.root, recorded.root.drops, is_trivial: fn(_) { false })
-  testing.expect_strings("dropped locals", expected: ["value"], actual: list_dropped_locals(final_body))
+  let checked = matches.check_functions(conditional_move)
+  let graph, recorded = read_ownership(checked)
+  let elaborated = elaboration.elaborate(checked.frontend.definitions, own graph, own recorded, returned: [])
+  testing.expect_strings("dropped locals", expected: ["value"], actual: list_dropped_locals(elaborated.graph().root))
 }
 
 test "an instance whose value is trivial has no drop, no flag, and no branch for it" uses Panic, RunForever {
-  let graph, recorded = read_ownership(matches.check_functions(conditional_move))
-  let final_body = drops.write(graph.root, recorded.root.drops, is_trivial: fn(_) { true })
-  assert final_body.locals == graph.root.locals
-  assert final_body.blocks.length() == graph.root.blocks.length()
+  let checked = matches.check_functions(conditional_move)
+  let subject = mir_proof_database.find_definition_by_path(checked.frontend, shown: "app.subject")
+  let number = types.Argument.Type(
+    parameter: identity.GenericParameter.TypeSlot(owner: subject, index: 0), value: types.Type.Primitive(language.Primitive.UInt64),
+  )
+  let instance = specialization.instantiate(definition: subject, arguments: [own number])
+  var mir_table = copy checked.lowered.mir_table
+  compilation.expand_instance(checked.frontend.definitions, mut mir_table, instance)
+  let expanded = copy mir_table.instances[instance].graph
+  let elaborated = ownership.check_instance(checked.frontend.definitions, instance, copy expanded)
+  let final_body = elaborated.graph().root
+  assert final_body.locals == expanded.root.locals
+  assert final_body.blocks.length() == expanded.root.blocks.length()
   assert list_dropped_locals(final_body).is_empty()
 }
 
@@ -77,19 +97,346 @@ test "a parameter that a pattern takes apart is dropped by a lambda that owns it
     """))
 }
 
-test "a part of a variable is held in a temporary while the variable is assigned" uses Panic, RunForever {
-  let graph, _ = read_ownership(matches.check_functions("""
-    type Links(first: Chain, second: Chain)
-    fn subject(start: own Links) {
-      var pair = own start
-      pair.first = own pair.second
-    }
-    """))
-  for block in graph.root.blocks {
-    for statement in block.statements {
-      if statement.kind is Basic(Assign(target, value: Operand(Use(place, ..)), ..)) {
-        assert target.root != place.root
+
+fn count_releases(checked: mir_proof_database.MirCheckResult) -> UInt64
+  uses Panic
+{
+  let _, recorded = read_ownership(checked)
+  var count: UInt64 = 0
+  for point in recorded.root.drops.points {
+    count += point.actions.count_where(fn(action) { action is VariantStorage(..) })
+  }
+  count
+}
+
+fn count_early_releases(text: String) -> UInt64
+  uses Panic, RunForever
+{
+  count_releases(matches.check_functions(text))
+}
+
+let box_with_a_plain_field: String = "type Box = Closed | indirect Open(chain: Chain, size: UInt64)\nfn weigh(chain: Chain) -> UInt64 { 1 }\n"
+
+test "a box is released once its last droppable field moves out, after the borrows of its other fields ended" uses Panic, RunForever {
+  let releases = count_early_releases("""
+    ${box_with_a_plain_field}
+    fn subject(box: own Box) -> UInt64 {
+      match own box {
+        Closed => 0
+        Open as open => {
+          let read = fn() { open.size }
+          let size = read()
+          let chain = own open.chain
+          size + weigh(chain)
+        }
       }
     }
-  }
+    """)
+  assert releases == 1
+}
+
+test "a box is not released while a lambda that captures one of its fields is live" uses Panic, RunForever {
+  let releases = count_early_releases("""
+    ${box_with_a_plain_field}
+    fn subject(box: own Box) -> UInt64 {
+      match own box {
+        Closed => 0
+        Open as open => {
+          let read = fn() { open.size }
+          let chain = own open.chain
+          read() + weigh(chain)
+        }
+      }
+    }
+    """)
+  assert releases == 0
+}
+
+fn check_beside_tasks(text: String) -> mir_proof_database.MirCheckResult
+  uses Panic, RunForever
+{
+  let file = path.FilePath(
+    module_path: path.ModulePath(package: path.Package(parts: ["standard"]), modules: ["capabilities"]),
+    name: "capabilities",
+  )
+  let capabilities = project.PackageFile(
+    own file, path: "capabilities", bytes: copy "public capability Tasks {\n  fn open() -> UInt64\n}\n".bytes(),
+  )
+  let standard_package = frontend.make_source_package("standard", "") with (files: [own capabilities])
+  let app = frontend.make_source_package("app", "type Chain = End | indirect Link(next: Chain)\n${text}")
+  let checked = frontend.check_and_lower_target([own standard_package, own app], target: "app")
+  frontend.expect_lowered(checked.lowered)
+  own checked
+}
+
+fn count_early_releases_beside_tasks(text: String) -> UInt64
+  uses Panic, RunForever
+{
+  count_releases(check_beside_tasks(text))
+}
+
+test "a box is not released in a branch while an earlier concurrent branch reads one of its fields" uses Panic, RunForever {
+  let releases = count_early_releases_beside_tasks("""
+    ${box_with_a_plain_field}
+    fn subject(box: own Box) -> UInt64 uses Tasks {
+      match own box {
+        Closed => 0
+        Open as open => {
+          concurrent {
+            let size = open.size + 1
+            let chain = own open.chain
+          }
+          size + weigh(chain)
+        }
+      }
+    }
+    """)
+  assert releases == 0
+}
+
+test "a box is not released in a branch while an earlier concurrent branch calls a lambda that captures one of its fields" uses Panic, RunForever {
+  let releases = count_early_releases_beside_tasks("""
+    ${box_with_a_plain_field}
+    fn subject(box: own Box) -> UInt64 uses Tasks {
+      match own box {
+        Closed => 0
+        Open as open => {
+          let read = fn() { open.size }
+          concurrent {
+            let size = read()
+            let chain = own open.chain
+          }
+          size + weigh(chain)
+        }
+      }
+    }
+    """)
+  assert releases == 0
+}
+
+fn count_copy_sources(planned: mir.BodyDrops) -> UInt64 {
+  planned.points.count_where(fn(point) { point.copy_source is Some(_) })
+}
+
+fn count_moved_copies(checked: mir_proof_database.MirCheckResult) -> UInt64
+  uses Panic
+{
+  let _, recorded = read_ownership(checked)
+  count_copy_sources(recorded.root.drops)
+}
+
+fn count_moved_copies_of_lambda(text: String) -> UInt64
+  uses Panic, RunForever
+{
+  let _, recorded = read_ownership(matches.check_functions("${links_of_chains}${text}"))
+  count_copy_sources(recorded.lambdas[0].drops)
+}
+
+let links_of_chains: String = """
+  type Links(first: Chain, second: Chain)
+  fn make() -> Links { Links(first: Chain.End, second: Chain.End) }
+  fn weigh(chain: Chain) -> UInt64 { 1 }
+
+  """
+
+fn expect_moved_copies(text: String, count: UInt64)
+  uses Panic, RunForever
+{
+  let moved = count_moved_copies(matches.check_functions("${links_of_chains}${text}"))
+  if moved != count { Panic.crash("expected ${count} copies to move, ${moved} do") }
+}
+
+test "copies of both parts of a matched temporary move" uses Panic, RunForever {
+  expect_moved_copies("""
+    fn subject() -> Links {
+      match (make().first, make().second) { (left, right) => Links(first: copy left, second: copy right) }
+    }
+    """, count: 2)
+}
+
+test "a copy of a name that two alternatives bind to parts of a temporary moves the name, which owns its part" uses Panic, RunForever {
+  expect_moved_copies("""
+    fn subject() -> Chain {
+      match (make().first, make().second) {
+        (End, other) | (other, End) => copy other
+        (Link(..), Link(..)) => Chain.End
+      }
+    }
+    """, count: 1)
+}
+
+test "a copy of a part of a local at its last use moves" uses Panic, RunForever {
+  expect_moved_copies("""
+    fn subject() -> Chain {
+      let links = make()
+      copy links.first
+    }
+    """, count: 1)
+}
+
+test "a copy of a part of a lent parameter does not move" uses Panic, RunForever {
+  expect_moved_copies("fn subject(links: Links) -> Chain { copy links.first }\n", count: 0)
+}
+
+test "a copy of a part of a mutable parameter does not move" uses Panic, RunForever {
+  expect_moved_copies("fn subject(links: mut Links) -> Chain { copy links.first }\n", count: 0)
+}
+
+test "a copy through a view does not move" uses Panic, RunForever {
+  expect_moved_copies("fn subject(links: view Links) -> Chain { copy links.first }\n", count: 0)
+}
+
+test "a copy in a loop of a local from outside the loop does not move" uses Panic, RunForever {
+  expect_moved_copies("""
+    fn subject(rounds: UInt64) {
+      let links = make()
+      for _ in 0..rounds { let _ = weigh(copy links.first) }
+    }
+    """, count: 0)
+}
+
+test "a copy in a loop of a local from inside the loop moves" uses Panic, RunForever {
+  expect_moved_copies("""
+    fn subject(rounds: UInt64) {
+      for _ in 0..rounds {
+        let links = make()
+        let _ = weigh(copy links.first)
+      }
+    }
+    """, count: 1)
+}
+
+test "a copy of a local does not move while a lambda that captures it is live" uses Panic, RunForever {
+  expect_moved_copies("""
+    fn subject() -> UInt64 {
+      let links = make()
+      let measure = fn() { weigh(links.first) }
+      let copied = copy links.first
+      weigh(copied) + measure()
+    }
+    """, count: 0)
+}
+
+test "a copy of a part does not move while a view of it is live" uses Panic, RunForever {
+  expect_moved_copies("""
+    fn view_first(links: Links) -> view Chain { links.first }
+    fn subject() -> UInt64 {
+      let links = make()
+      let viewed = view_first(links)
+      let copied = copy links.first
+      weigh(copied) + weigh(viewed)
+    }
+    """, count: 0)
+}
+
+test "a copy does not move when a later branch still reads its source" uses Panic, RunForever {
+  expect_moved_copies("""
+    fn subject(flag: Bool) -> UInt64 {
+      let links = make()
+      let copied = copy links.first
+      if flag { return weigh(links.first) }
+      weigh(copied)
+    }
+    """, count: 0)
+}
+
+test "a copy in a lambda of a variable that it modifies does not move" uses Panic, RunForever {
+  let moved = count_moved_copies_of_lambda("""
+    fn subject() -> UInt64 {
+      var links = make()
+      let replace = fn() modifies links {
+        let previous = copy links
+        links = make()
+        weigh(previous.first)
+      }
+      replace() + replace() + weigh(links.first)
+    }
+    """)
+  assert moved == 0
+}
+
+test "a copy in a lambda of a part of a captured value does not move" uses Panic, RunForever {
+  let moved = count_moved_copies_of_lambda("""
+    fn subject() -> UInt64 {
+      let links = make()
+      let measure = fn() {
+        let first = copy links.first
+        weigh(first)
+      }
+      measure() + measure()
+    }
+    """)
+  assert moved == 0
+}
+
+test "a copy in a lambda of a local of the lambda moves" uses Panic, RunForever {
+  let moved = count_moved_copies_of_lambda("""
+    fn subject() -> UInt64 {
+      let measure = fn() {
+        let links = make()
+        let first = copy links.first
+        weigh(first)
+      }
+      measure() + measure()
+    }
+    """)
+  assert moved == 1
+}
+
+test "a copy in a branch does not move while an earlier concurrent branch reads its source" uses Panic, RunForever {
+  let moved = count_moved_copies(check_beside_tasks("""
+    ${links_of_chains}
+    fn subject() -> UInt64 uses Tasks {
+      let links = make()
+      concurrent {
+        let read = weigh(links.first)
+        let copied = copy links.first
+      }
+      read + weigh(copied)
+    }
+    """))
+  assert moved == 0
+}
+
+test "a copy in a branch does not move while a later branch reads its source, although no path leads from one to the other" uses Panic, RunForever {
+  let moved = count_moved_copies(check_beside_tasks("""
+    ${links_of_chains}
+    fn subject() -> Chain uses Tasks {
+      let links = make()
+      concurrent {
+        return copy links.first
+        return copy links.first
+      }
+    }
+    """))
+  assert moved == 0
+}
+
+test "a copy in an iteration that leaves its loop does not move" uses Panic, RunForever {
+  let moved = count_moved_copies(check_beside_tasks("""
+    ${links_of_chains}
+    fn subject(limit: UInt64) -> Chain uses Tasks {
+      let links = make()
+      concurrent for index in 0..limit {
+        if index < 8 { return copy links.first }
+      }
+      Chain.End
+    }
+    """))
+  assert moved == 0
+}
+
+test "a copy in a task does not move while a task beside it reads a view of its source" uses Panic, RunForever {
+  let moved = count_moved_copies(check_beside_tasks("""
+    ${links_of_chains}
+    fn subject() -> Chain uses Tasks {
+      let links = make()
+      let viewed: view Chain = links.first
+      concurrent {
+        return copy links.first
+        { let _ = weigh(viewed) }
+      }
+    }
+    """))
+  assert moved == 0
 }

@@ -5,9 +5,18 @@ definition that consumes an input, the input role and the target definition.
 The database of a workspace holds one version of each package, so the key of a
 definition identifies it.
 
-The `dependencies` table of the [database](database/tables.strat) maps each
-definition to its inputs, and the `dependents` table maps each target and role
-to its consumers. `graph.replace_dependencies` writes both in one transaction.
+The [database](database/tables.strat) stores one edge for each definition and
+each definition that it uses, with the set of `Kind`s of the use:
+
+| Table | Key | Value |
+|---|---|---|
+| `dependencies` | source | each target, with the kinds of its edge |
+| `dependents` | target, source | the kinds of the edge |
+
+Loading reads the targets of a source, and invalidation reads the sources of a
+target. `graph.write_dependencies` writes both tables in one transaction. An
+edge names definitions by `StableKey`. The Core of a definition holds its
+`DefinitionId`.
 
 The write types in [the root of the database](database/root.strat) restrict
 which relations each producer can publish. The binary codec encodes values.
@@ -16,21 +25,22 @@ cannot introduce a dependency.
 
 ## Producers
 
-| Producer | Published relation | Meaning |
-|---|---|---|
-| Resolution | Header bindings | A name in the signature resolves to this target. A generic parameter refers to its owner. |
-| Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. |
-| Declaration checking | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. |
-| Inference | References | The typed definition and its evidence refer to these declarations. |
-| Inference | Body lookups | A `provide` expression depends on each selected implementation. Monitor checks depend on the capability and its methods. |
-| Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. |
-| Proof analysis | References and non-aborting calls | These direct graph edges support recursion, evaluation, cost and abort analysis. |
-| Proof | Contracts | The proof relies on these specifications. |
-| Proof | Bodies | The proof needs bodies such as constants, recursive peers and method bodies. |
-| Proof | Evaluation roots | A change to a reachable executable body can change an evaluated result. |
-| Proof | Cost roots | A change to a reachable cost input can change the bound. |
-| Proof | Non-aborting roots | A change to reachable run sites can invalidate a non-abortion assumption. |
-| Code generation | Item metadata | A fragment depends on its layouts, instantiations, links, source sites, the types of its owner and the definitions that its expansion read. |
+The last column is the kind of the stored edge, if the database stores one.
+
+| Producer | Published relation | Meaning | Kind |
+|---|---|---|---|
+| Resolution | Header bindings | A name in the signature resolves to this target. A generic parameter refers to its owner. | |
+| Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. | |
+| Declaration checking | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. | `Signature` |
+| Declaration checking | Operations | A capability has this operation. The operation's Core adds the edge to its capability. | `Member` |
+| Inference | References | The typed definition and its evidence refer to these declarations. | `Signature`, `Body` |
+| Inference | Body lookups | A `provide` expression depends on each selected implementation. Monitor checks depend on the capability and its methods. | `Body` |
+| Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. | `Evaluation` |
+| Proof analysis | References | These direct graph edges support recursion, evaluation and cost analysis. | `Reference` |
+| Proof | Contracts | The proof relies on these specifications. | `ProofContract` |
+| Proof | Bodies | The proof needs bodies such as constants, recursive peers and method bodies. | `ProofBody` |
+| Proof | Evaluation roots | A change to a reachable executable body can change an evaluated result. | `ProofEvaluation` |
+| Proof | Cost roots | A change to a reachable cost input can change the bound. | `ProofCost` |
 
 The pipeline computes bindings from resolved targets and source positions.
 The database stores the binding edges. Resolved names, brackets and holes
@@ -40,7 +50,11 @@ ordinary type arguments. The body walk follows calls, evidence,
 substitutions, patterns and places. The frontend publishes the resulting
 references with the checked definitions.
 The evaluator receives the pattern constants from the same walk.
-Code generation supplies the inputs of each emitted fragment separately.
+Code generation publishes no dependency. A development build stores the
+machine code of each function beside the digest of its lowered body, and a
+later build uses the code only if it lowers the function to the same digest.
+A routine of the runtime belongs to the standard function that initializes the
+hash seed or, in a test program, to the one that runs the tests.
 
 The C files of a package are part of its source hash. After the check, the
 foreign pass compiles the C of each module and records a digest of the
@@ -83,27 +97,44 @@ and repeat resolution. A failure invalidates its previous success.
 Lookup facts can invalidate a previous rejection when the missing
 declaration appears.
 
-The database stores Core bodies,
-typed contracts and ownership facts even when a check skips proofs. It compares
-the body and ownership facts independently of the contract. The contract
-includes the defining equation of a transparent proof function. Proofs
-that rely on a specification wait for its typed contract. A contract edit
-invalidates those proofs without scheduling inference in callers. Proofs
-that rely on a whole definition depend on both its contract and its body.
+The database keeps the previous Core of a pending definition. `write_core`
+compares it with the new Core, and discards results in the transaction that
+stores the new Core:
 
-The reverse reference closure carries body and cost changes separately. A function with a declared
-allocation bound can return a different integer without affecting the cost
-of a call. A changed contract or changed run sites can affect that cost.
-The prover can infer allocations from implementations of `Default`,
-`Equal`, `Hash` and `Ordered`. A changed implementation body therefore
-affects those costs even when the signature stays equal. Missing run
-information requires conservative invalidation. Evaluation still depends
-on the executable body in all these cases.
+- A definition whose Core is identical keeps its results, such as after an edit
+  that only changes the layout of its source.
+- A definition whose Core changed starts one walk over the stored edges. The
+  walk follows a changed interface through signatures, and a changed body
+  through calls, evaluations and proofs. A definition that the walk reaches
+  loses its ownership facts, evaluations and proof.
 
-A change can affect several paths through a recursive group. The traversal
-visits each definition at most once per change kind (body or cost).
-Only body changes invalidate lowered artifacts, including when a proof
-also depends on a changed contract.
+| Change | Edges that the walk follows |
+|---|---|
+| Interface | `Signature` transitively, then `Signature`, `Body` and `ProofContract`, then `Evaluation` transitively |
+| Interface | `Reference` transitively, then `ProofCost` |
+| Core | `ProofBody` |
+| Core | `Evaluation` transitively |
+| Core | `Reference` transitively, then `ProofEvaluation` |
+| Core | `Signature`, `Body` and `Evaluation` transitively, for the results of tests |
+
+The interface of a function includes its contract. The interface of every other
+definition is its whole Core, so the interface of a transparent proof function
+includes its body. The cost of a call depends on the callee's contract, so a
+changed body keeps the cost proofs of its callers. The deletion of a definition
+starts the same walk before its edges are deleted.
+
+A result that exists is current, unless its definition waits for a new Core.
+Later passes compute the results that are missing and invalidate nothing. The
+exception is the C code of a foreign declaration, which is not part of Core.
+
+A stored edge describes the inputs of the stored result. The walk therefore
+follows the edges from before the change. One rule also reads the
+new edges: a changed body can close a recursion through functions that did not
+change, whose proofs assumed that they do not recurse. After `write_core`
+stores the new edges, it discards the proof of each function that reaches a
+replaced definition and that the definition reaches, by `Signature`, `Body` and
+`Reference` edges. A new definition starts no such walk, because a stored proof
+can reach it only through a replaced one.
 
 ## Boundaries
 
@@ -114,7 +145,6 @@ A new call requires its current callee even when the previous definition
 had no such edge.
 
 The compiler lowers Core to MIR for ownership, evaluation, proofs and code
-generation. Run sites approximate changes to call topology.
-Proof preparation and executable body loading still expand
+generation. Proof preparation and executable body loading still expand
 frontiers with database access. Each pass publishes its results in one
 transaction.

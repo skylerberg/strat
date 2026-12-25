@@ -1,0 +1,172 @@
+use backend.meaning
+use backend.optimization.addresses
+use backend.optimization.memory_changes
+use backend.scalar
+use backend.ssa
+use backend.ssa.block_states
+use backend.ssa.footprints
+use backend.ssa.graph
+
+internal type CopyOrigin(source: addresses.Address, base: ssa.ValueId, offset: UInt64, source_contents: ssa.ValueId)
+
+fn CopyOrigin.is_live(self, values: List[ssa.Value], live_contents: block_states.BlockStates) -> Bool {
+  ssa.find_region(values, self.source_contents) is Some(region)
+    && live_contents.get(region.index) == Some(self.source_contents)
+}
+
+internal fn CopyOrigin.is_readable(self, values: List[ssa.Value], live_contents: block_states.BlockStates) -> Bool {
+  !(self.source.origin is Slot(_)) && self.is_live(values, live_contents)
+}
+
+internal let max_crossed_writes: UInt64 = 256
+
+internal fn find_copy_origin(
+  predecessors: Map[ssa.ValueId, memory_changes.Predecessor],
+  range: addresses.Range,
+  contents: ssa.ValueId,
+) -> Option[CopyOrigin] {
+  var remaining = max_crossed_writes
+  let written = memory_changes.find_earliest_equal_contents(
+    predecessors, range, contents, memory_changes.Motion.Downward, barrier: None, mut remaining,
+  )
+  let Copied(target, source, source_value, source_contents, ..) = predecessors.get(written)? else {
+    return None
+  }
+  let Within(offset) = range.relate(target) else { return None }
+  Some(CopyOrigin(source: source.displaced(offset), base: source_value, offset, source_contents))
+}
+
+internal fn inherit_contents(live_contents: mut block_states.BlockStates, flow: graph.Graph, block: ssa.BlockId)
+  requires live_contents.block_count() == block.index && block.index < flow.block_count()
+  ensures live_contents.block_count() == block.index
+{
+  if flow.forward_edges(block).first() is Some((source, ..)) && source.index < block.index {
+    mut live_contents.revisit(source.index)
+  }
+}
+
+fn end_contents(live_contents: mut block_states.BlockStates, values: List[ssa.Value], consumed: ssa.ValueId)
+  ensures live_contents.block_count() == old(live_contents.block_count())
+{
+  if ssa.find_region(values, consumed) is Some(region) { mut live_contents.set(region.index, None) }
+}
+
+internal fn record_live_contents(live_contents: mut block_states.BlockStates, values: List[ssa.Value], step: ssa.Step)
+  ensures live_contents.block_count() == old(live_contents.block_count())
+{
+  let footprint = footprints.trace(step)
+  for position in 0..footprint.length()
+    invariant live_contents.block_count() == old(live_contents.block_count())
+  {
+    let access = footprint.access(position)
+    if access is Consume(contents, ..) | End(contents) | Move(source: contents, ..) {
+      end_contents(mut live_contents, values, contents)
+    }
+    if access.defined() is Some(defined) && ssa.find_region(values, defined) is Some(region) {
+      mut live_contents.set(region.index, Some(defined))
+    }
+  }
+}
+
+internal type Read(range: addresses.Range, type: scalar.Scalar, contents: ssa.ValueId)
+
+internal type LoadedValue =
+  | Known(value: ssa.ValueId)
+  | Bitcast(value: ssa.ValueId, conversion: meaning.Conversion)
+  | Subword(value: ssa.ValueId, source_width: scalar.Width, target_width: scalar.Width, byte_offset: UInt64)
+  | Zero(type: scalar.Scalar)
+  | HeldBy(read: Read, origin: Option[CopyOrigin])
+
+internal fn bitcast_conversion(source: scalar.Scalar, target: scalar.Scalar) -> Option[meaning.Conversion]
+  cost allocations == 0
+{
+  match (source, target) {
+    (Float32, Integer(Bits32)) => Some(meaning.Conversion.FloatToBits(meaning.Precision.Single))
+    (Integer(Bits32), Float32) => Some(meaning.Conversion.BitsToFloat(meaning.Precision.Single))
+    (Float64, Integer(Bits64)) => Some(meaning.Conversion.FloatToBits(meaning.Precision.Double))
+    (Integer(Bits64), Float64) => Some(meaning.Conversion.BitsToFloat(meaning.Precision.Double))
+    (Pointer, Integer(Bits64)) => Some(meaning.Conversion.PointerToInteger)
+    (Integer(Bits64), Pointer) => Some(meaning.Conversion.IntegerToPointer)
+    _ => None
+  }
+}
+
+fn read_stored_value(
+  stored: scalar.Scalar, value: ssa.ValueId, is_zero: Bool, loaded: scalar.Scalar, offset: UInt64,
+) -> Option[LoadedValue]
+  cost allocations == 0
+{
+  if is_zero { return Some(LoadedValue.Zero(loaded)) }
+  if offset == 0 && stored.bytes() == loaded.bytes() {
+    if bitcast_conversion(stored, loaded) is Some(conversion) {
+      return Some(LoadedValue.Bitcast(value, conversion))
+    }
+  }
+  if stored is Integer(source_width)
+    && loaded is Integer(target_width)
+    && target_width.bytes() < source_width.bytes()
+    && offset <= source_width.bytes() - target_width.bytes()
+  {
+    return Some(LoadedValue.Subword(value, source_width, target_width, byte_offset: offset))
+  }
+  None
+}
+
+internal fn find_loaded_value(
+  predecessors: Map[ssa.ValueId, memory_changes.Predecessor],
+  range: own addresses.Range,
+  type: scalar.Scalar,
+  contents: ssa.ValueId,
+  remaining: mut UInt64,
+  is_readable: fn(CopyOrigin) -> Bool,
+) -> LoadedValue
+  ensures remaining <= old(remaining)
+{
+  var sought = own range
+  var position = contents
+  var readable_origin: Option[CopyOrigin] = None
+  while remaining > 0
+    invariant remaining <= old(remaining)
+    decreases remaining
+  {
+    remaining -= 1
+    let written = memory_changes.find_earliest_equal_contents(
+      predecessors, sought, contents: position, memory_changes.Motion.Downward, barrier: None, mut remaining,
+    )
+    position = written
+    let earlier = match predecessors.get(written) {
+      Some(Stored(range: stored, type: stored_type, value, is_zero, ..)) => {
+        if stored_type == type && stored == sought { return LoadedValue.Known(value) }
+        if sought.relate(stored) is Within(offset)
+          && read_stored_value(stored_type, value, is_zero, loaded: type, offset) is Some(loaded)
+        {
+          return loaded
+        }
+        break
+      }
+      Some(Copied(target, source, source_value, source_contents, ..)) => {
+        let Within(offset) = sought.relate(target) else { break }
+        if source_contents.index >= written.index { break }
+        let crossed = CopyOrigin(source: source.displaced(offset), base: source_value, offset, source_contents)
+        sought.address = source.displaced(offset)
+        if is_readable(crossed) { readable_origin = Some(own crossed) }
+        source_contents
+      }
+      Some(Exchanged(first, second, input)) => {
+        if sought.relate(first) is Within(offset) {
+          sought.address = second.address.displaced(offset)
+        } else if sought.relate(second) is Within(offset) {
+          sought.address = first.address.displaced(offset)
+        } else {
+          break
+        }
+        input
+      }
+      Some(Ended(input, ..)) => input
+      Some(Moved(_) | Unmeasured(..)) | None => break
+    }
+    if earlier.index >= written.index { break }
+    position = earlier
+  }
+  LoadedValue.HeldBy(read: Read(range: own sought, type, contents: position), origin: own readable_origin)
+}

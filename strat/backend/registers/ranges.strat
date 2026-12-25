@@ -1,0 +1,448 @@
+use backend.registers
+use backend.registers.bits
+use backend.registers.groups
+use backend.registers.layout
+use backend.registers.liveness
+use backend.registers.prices
+use standard.ordering
+
+internal type Span(register: registers.VirtualRegister, first: UInt64, last: UInt64)
+  invariant first <= last
+
+internal fn Span.extent(self) -> layout.Extent
+  ensures result.first == self.first && result.last == self.last
+  cost allocations == 0
+{
+  layout.Extent(first: self.first, last: self.last)
+}
+
+internal type Access(
+  register: registers.VirtualRegister,
+  first: UInt64,
+  occupied: Option[layout.Extent],
+  frequency: Float64,
+  saving: Float64,
+  is_definition: Bool,
+  needs_register: Bool,
+)
+
+internal fn Access.last(self) -> UInt64
+  cost allocations == 0
+{
+  match self.occupied {
+    Some(extent) => extent.last
+    None => self.first
+  }
+}
+
+internal type Reservation(
+  register: registers.VirtualRegister,
+  physical: registers.PhysicalRegister,
+  cell: UInt64,
+  hint_cell: UInt64,
+  weight: Float64,
+)
+
+internal type Affinity(
+  first: registers.VirtualRegister,
+  second: registers.VirtualRegister,
+  first_cell: UInt64,
+  second_cell: UInt64,
+  weight: Float64,
+)
+
+internal type Home(register: registers.VirtualRegister, cell: UInt64, crossing: prices.Crossing)
+
+internal type Ranges(
+  spans: groups.Groups[Span],
+  accesses: List[Access],
+  affinities: groups.Groups[Affinity],
+  reserved: List[UInt64],
+  reservations: List[Reservation],
+  homes: List[Home],
+)
+
+type OpenSpan(first: UInt64, latest_read: UInt64)
+
+type OpenSpans(spans: List[Option[OpenSpan]], opened: List[registers.VirtualRegister])
+
+fn OpenSpans.open(mut self, register: registers.VirtualRegister, first: UInt64, latest_read: UInt64)
+  uses Panic
+{
+  if self.spans[register.index] is Some(_) {
+    Panic.crash("register ${register.index} is defined while it is live")
+  }
+  self.spans[register.index] = Some(OpenSpan(first, latest_read))
+  mut self.opened.push(register)
+}
+
+fn OpenSpans.extend(mut self, register: registers.VirtualRegister, last: UInt64)
+  uses Panic
+  cost allocations == 0
+{
+  let Some(open) = self.spans[register.index] else {
+    Panic.crash("a register is read where it is not live")
+  }
+  self.spans[register.index] = Some(open with (latest_read: ordering.max(open.latest_read, last)))
+}
+
+type ClosedSpans(spans: List[Span], latest: List[Option[UInt64]])
+
+fn ClosedSpans.close(mut self, register: registers.VirtualRegister, extent: layout.Extent)
+  uses Panic
+{
+  if self.latest[register.index] is Some(index) && self.spans[index].last + 1 == extent.first {
+    self.spans[index].last = extent.last
+  } else {
+    self.latest[register.index] = Some(self.spans.length())
+    mut self.spans.push(Span(register, first: extent.first, last: extent.last))
+  }
+}
+
+fn OpenSpans.close(mut self, closed: mut ClosedSpans, register: registers.VirtualRegister, earliest_last: UInt64)
+  uses Panic
+{
+  if self.spans[register.index] is Some((first, latest_read)) {
+    let last = ordering.max(latest_read, earliest_last)
+    if layout.Extent.between(first, last) is Some(extent) { mut closed.close(register, extent) }
+    self.spans[register.index] = None
+  }
+}
+
+fn list_difference(living: liveness.Liveness, entering: List[UInt64], leaving: List[UInt64]) -> List[registers.VirtualRegister]
+  uses Panic
+{
+  var members: List[UInt64] = []
+  for word, entered in entering.enumerate() {
+    bits.append_members(mut members, word: entered & ~leaving[word], first: word * bits.word_bits)
+  }
+  members.map(fn(index) { living.registers[index] })
+}
+
+fn OpenSpans.enter_block(
+  mut self, closed: mut ClosedSpans, living: liveness.Liveness, running: List[UInt64], block: UInt64, entry: UInt64,
+)
+  uses Panic
+{
+  let entering = living.entries.row(block)
+  for register in list_difference(living, running, entering) { mut self.close(mut closed, register, earliest_last: entry - 1) }
+  for register in list_difference(living, entering, running) { mut self.open(register, first: entry, latest_read: entry) }
+}
+
+fn OpenSpans.leave_block(
+  mut self, closed: mut ClosedSpans, living: liveness.Liveness, leaving: List[UInt64], block: UInt64, entry: UInt64,
+)
+  uses Panic
+{
+  for register in list_difference(living, living.entries.row(block), leaving) {
+    mut self.close(mut closed, register, earliest_last: entry)
+  }
+  let opened = own self.opened
+  self.opened = []
+  for register in opened {
+    let continues = living.crossing.indexes[register.index] is Some(index) && bits.contains(leaving, index)
+    if !continues { mut self.close(mut closed, register, earliest_last: 0) }
+  }
+}
+
+fn find_leaving(living: liveness.Liveness, successors: List[registers.Successor]) -> List[UInt64]
+  uses Panic
+{
+  var leaving: List[UInt64] = List.filled(0, count: living.entries.width)
+  for (block, ..) in successors {
+    let entering = living.entries.row(block)
+    for word in 0..leaving.length() { leaving[word] = leaving[word] | entering[word] }
+  }
+  leaving
+}
+
+type Scan(
+  open: OpenSpans,
+  closed: ClosedSpans,
+  accesses: List[Access],
+  affinities: groups.Groups[Affinity],
+  reserved: List[UInt64],
+  reservations: List[Reservation],
+  homes: List[Home],
+)
+
+type Position(previous: layout.StepCells, cells: layout.StepCells, frequency: Float64)
+
+fn Scan.reserve(
+  mut self,
+  register: registers.VirtualRegister,
+  physical: registers.PhysicalRegister,
+  cell: UInt64,
+  hint_cell: UInt64,
+  frequency: Float64,
+)
+  uses Panic
+{
+  self.reserved[cell] = self.reserved[cell] | registers.mask_of(physical)
+  mut self.reservations.push(Reservation(register, physical, cell, hint_cell, weight: prices.cost_at(frequency)))
+}
+
+fn Scan.access(
+  mut self,
+  problem: registers.Problem,
+  position: Position,
+  register: registers.VirtualRegister,
+  first: UInt64,
+  last: UInt64,
+  is_definition: Bool,
+  needs_register: Bool,
+) {
+  mut self.accesses.push(
+    Access(
+      register,
+      first,
+      occupied: layout.Extent.between(first, last),
+      frequency: position.frequency,
+      saving: prices.Origin.of(problem, register).price_read(position.frequency, needs_register),
+      is_definition,
+      needs_register,
+    ),
+  )
+}
+
+fn Scan.read(
+  mut self,
+  problem: registers.Problem,
+  position: Position,
+  register: registers.VirtualRegister,
+  first: UInt64,
+  last: UInt64,
+  needs_register: Bool,
+)
+  uses Panic
+{
+  mut self.open.extend(register, last)
+  mut self.access(problem, position, register, first, last, is_definition: false, needs_register)
+}
+
+fn Scan.read_before(mut self, problem: registers.Problem, position: Position, register: registers.VirtualRegister)
+  uses Panic
+{
+  let (early, late) = position.previous
+  let Some(open) = self.open.spans[register.index] else {
+    Panic.crash("a register is read where it is not live")
+  }
+  mut self.read(problem, position, register, first: ordering.max(early, open.first), last: late, needs_register: false)
+}
+
+fn Scan.define(
+  mut self,
+  problem: registers.Problem,
+  position: Position,
+  register: registers.VirtualRegister,
+  first: UInt64,
+  last: UInt64,
+  needs_register: Bool,
+)
+  uses Panic
+{
+  mut self.open.open(register, first, latest_read: last)
+  mut self.access(problem, position, register, first, last, is_definition: true, needs_register)
+}
+
+fn Scan.tie(
+  mut self,
+  position: Position,
+  input: registers.VirtualRegister,
+  output: registers.VirtualRegister,
+) {
+  mut self.affinities.items.push(
+    Affinity(
+      first: input,
+      second: output,
+      first_cell: position.previous.late,
+      second_cell: position.cells.late,
+      weight: prices.cost_at(position.frequency),
+    ),
+  )
+}
+
+fn Scan.visit_step(mut self, problem: registers.Problem, step: registers.Step, position: Position)
+  uses Panic
+{
+  let (early, late) = position.cells
+  let previous = position.previous.late
+  let frequency = position.frequency
+  self.reserved[late] = self.reserved[late] | step.clobbers
+  for operand in step.registers {
+    match operand {
+      Input(register) => mut self.read(problem, position, register, first: early, last: early, needs_register: true)
+      LateInput(register) => mut self.read(problem, position, register, first: early, last: late, needs_register: true)
+      Tied(input, output) => {
+        mut self.read_before(problem, position, input)
+        mut self.tie(position, input, output)
+      }
+      Output(_) | EarlyOutput(_) => {}
+    }
+  }
+  for register in step.places {
+    mut self.read(problem, position, register, first: early, last: early, needs_register: problem.is_constant(register))
+  }
+  for (operand, register: physical) in step.fixed {
+    if operand.input() is Some(register) {
+      mut self.read_before(problem, position, register)
+      mut self.reserve(register, physical, cell: early, hint_cell: previous, frequency)
+      if operand is LateInput(_) {
+        mut self.reserve(register, physical, cell: late, hint_cell: previous, frequency)
+      }
+    }
+    if operand is Tied(input, output) {
+      mut self.tie(position, input, output)
+    }
+  }
+  for operand in step.registers {
+    match operand {
+      Output(register) => mut self.define(problem, position, register, first: late, last: late, needs_register: true)
+      EarlyOutput(register) | Tied(output: register, ..) =>
+        mut self.define(problem, position, register, first: early, last: late, needs_register: true)
+      Input(_) | LateInput(_) => {}
+    }
+  }
+  for (operand, register: physical) in step.fixed {
+    if operand.output() is Some(register) {
+      let next = late + 1
+      mut self.define(problem, position, register, first: next, last: late, needs_register: false)
+      if operand is EarlyOutput(_) {
+        mut self.reserve(register, physical, cell: early, hint_cell: next, frequency)
+      }
+      mut self.reserve(register, physical, cell: late, hint_cell: next, frequency)
+    }
+  }
+}
+
+fn Scan.receive_constants(mut self, problem: registers.Problem, arranged: layout.Layout, index: UInt64)
+  uses Panic
+{
+  let parameters = problem.blocks[index].parameters
+  if parameters.is_empty() {
+    return
+  }
+  let entry = arranged.entries[index]
+  for predecessor in arranged.graph.predecessors.at(index) {
+    let frequency = arranged.graph.frequencies[predecessor]
+    for position, argument in problem.blocks[predecessor].successors[0].arguments.enumerate() {
+      if problem.is_constant(argument) {
+        mut self.accesses.push(
+          Access(
+            register: parameters[position],
+            first: entry,
+            occupied: layout.Extent.between(first: entry, last: entry),
+            frequency,
+            saving: prices.cost_at(frequency),
+            is_definition: true,
+            needs_register: false,
+          ),
+        )
+      }
+    }
+  }
+}
+
+fn Scan.leave_block(
+  mut self,
+  problem: registers.Problem,
+  arranged: layout.Layout,
+  block: registers.Block,
+  position: Position,
+)
+  uses Panic
+{
+  let last = position.cells.late
+  for successor in block.successors {
+    for argument, parameter in successor.arguments.zip(problem.blocks[successor.block].parameters) {
+      if parameter == argument || problem.is_constant(argument) {
+        mut self.open.extend(argument, last)
+        continue
+      }
+      mut self.read(problem, position, argument, first: last, last, needs_register: false)
+      mut self.affinities.items.push(
+        Affinity(
+          first: argument,
+          second: parameter,
+          first_cell: last,
+          second_cell: arranged.entries[successor.block],
+          weight: prices.cost_at(position.frequency),
+        ),
+      )
+    }
+  }
+}
+
+fn is_ordered_before(first: Access, second: Access) -> Bool
+  cost allocations == 0
+{
+  first.first < second.first || (first.first == second.first && first.last() < second.last())
+}
+
+fn sort_accesses(accesses: mut List[Access])
+  cost allocations == 0
+{
+  for index in 1..accesses.length()
+    invariant accesses.length() == old(accesses.length())
+  {
+    var position = index
+    while position > 0 && is_ordered_before(accesses[position], accesses[position - 1])
+      invariant position < accesses.length()
+      invariant accesses.length() == old(accesses.length())
+      decreases position
+    {
+      mut accesses.swap(position, position - 1)
+      position -= 1
+    }
+  }
+}
+
+internal fn scan(problem: registers.Problem, arranged: layout.Layout, living: liveness.Liveness) -> Ranges
+  uses Panic
+{
+  let register_count = problem.classes.length()
+  var running: List[UInt64] = List.filled(0, count: living.entries.width)
+  var state = Scan(
+    open: OpenSpans(spans: List.filled(None, count: register_count), opened: []),
+    closed: ClosedSpans(spans: [], latest: List.filled(None, count: register_count)),
+    accesses: [],
+    affinities: groups.Groups.empty(),
+    reserved: List.filled(0, count: arranged.cell_count),
+    reservations: [],
+    homes: [],
+  )
+  for index in arranged.order {
+    let block = problem.blocks[index]
+    let entry = arranged.entries[index]
+    let last = arranged.lasts[index]
+    let frequency = arranged.graph.frequencies[index]
+    mut state.open.enter_block(mut state.closed, living, running, block: index, entry)
+    for parameter in block.parameters {
+      mut state.open.open(parameter, first: entry, latest_read: entry)
+    }
+    mut state.receive_constants(problem, arranged, index)
+    for home in living.homes.at(index) {
+      let first = ordering.min(entry + 2 * home.before_step + 1, last)
+      mut state.open.open(home.register, first, latest_read: first)
+      mut state.homes.push(Home(register: home.register, cell: first, crossing: arranged.site_of(index).crossing()))
+    }
+    var previous = layout.StepCells(early: entry, late: entry)
+    for step in block.steps {
+      let cells = layout.cells_after(previous.late)
+      mut state.visit_step(problem, step, Position(previous, cells, frequency))
+      previous = cells
+    }
+    let end = Position(previous, cells: layout.StepCells(early: last, late: last), frequency)
+    mut state.leave_block(problem, arranged, block, end)
+    running = find_leaving(living, block.successors)
+    mut state.open.leave_block(mut state.closed, living, running, block: index, entry)
+    mut state.affinities.close_group()
+  }
+  for register in list_difference(living, running, leaving: List.filled(0, count: running.length())) {
+    mut state.open.close(mut state.closed, register, earliest_last: arranged.cell_count - 1)
+  }
+  sort_accesses(mut state.accesses)
+  let (closed, accesses, affinities, reserved, reservations, homes: materialized, ..) = own state
+  let spans = groups.group(register_count, closed.spans, key: fn(span) { span.register.index })
+  Ranges(own spans, own accesses, own affinities, own reserved, own reservations, homes: own materialized)
+}

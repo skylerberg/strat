@@ -4,24 +4,16 @@ use database.tables
 use kv
 use support.profile
 
-internal type Effect(invalid: Bool, clears_proof: Bool)
-
 internal type TestFilter =
   | All
   | UsesPositions
   | InProfile(profile: profile.Profile)
 
-fn TestFilter.selects(self, artifact: tables.ArtifactRow, build_profile: profile.Profile) -> Bool {
+fn TestFilter.selects(self, stored: tables.TestResultRow, build_profile: profile.Profile) -> Bool {
   match self {
     All => true
-    UsesPositions => artifact.uses_positions
+    UsesPositions => stored.uses_positions
     InProfile(profile) => profile == build_profile
-  }
-}
-
-internal fn mark_stale(status: mut tables.Status) {
-  if status.analysis is Current {
-    status.analysis = tables.AnalysisState.Stale
   }
 }
 
@@ -31,110 +23,86 @@ internal fn clear_test_results(seeds: Set[identity.StableKey], filter: TestFilte
   if seeds.is_empty() { return Ok(Unit) }
   for key in graph.reaching(seeds, graph.execution_inputs)? {
     for build_profile in tables.profiles {
-      var artifact = tables.read_artifact(key, build_profile)?
-      if artifact.test_result is Some(_) && filter.selects(artifact, build_profile) {
-        artifact.test_result = None
-        tables.write_row(tables.artifacts, key: tables.artifact_key(key, build_profile), artifact)?
+      let result_key = tables.profile_key(key, build_profile)
+      if tables.read_row[tables.TestResultRow](tables.test_results, key: result_key)? is Some(stored)
+        && filter.selects(stored, build_profile)
+      {
+        let _ = kv.Write.delete(tables.test_results, key: result_key)?
       }
     }
   }
   Ok(Unit)
 }
 
-fn add_effect(effects: mut Map[identity.StableKey, Effect], key: identity.StableKey, effect: Effect) {
-  let stored = mut effects.get_or_insert(key, default: Effect(invalid: false, clears_proof: false))
-  stored.invalid = stored.invalid || effect.invalid
-  stored.clears_proof = stored.clears_proof || effect.clears_proof
-}
-
-internal fn find_declaration_users(
-  changed: Set[identity.StableKey],
-  removed: Bool,
-) -> Result[Map[identity.StableKey, Effect], kv.Error]
+internal fn list_signature_users(changed: Set[identity.StableKey]) -> Result[Set[identity.StableKey], kv.Error]
   uses kv.Read, RunForever
 {
-  var effects: Map[identity.StableKey, Effect] = [:]
-  for key in graph.dependents_of(changed, graph.signature_consumers)? {
-    add_effect(mut effects, key, Effect(invalid: removed, clears_proof: true))
-  }
-  for key in graph.dependents_of(changed, graph.proof_inputs)? {
-    add_effect(mut effects, key, Effect(invalid: removed, clears_proof: removed))
-  }
-  let callers = graph.reaching(changed, [graph.Kind.Reference])?
-  for key in graph.dependents_of(callers, [graph.Kind.ReferenceClosure, graph.Kind.Cost])? {
-    add_effect(mut effects, key, Effect(invalid: removed, clears_proof: removed))
-  }
-  let runners = graph.reaching(changed, [graph.Kind.NonAbortingRun])?
-  for key in graph.dependents_of(runners, [graph.Kind.NonAbortingClosure])? {
-    add_effect(mut effects, key, Effect(invalid: removed, clears_proof: true))
-  }
-  Ok(own effects)
+  let signatures = graph.reaching(changed, graph.Kinds.of([graph.Kind.Signature]))?
+  Ok(signatures.union(graph.dependents_of(signatures, graph.Kinds.of([graph.Kind.Body]))?))
 }
 
-internal fn find_signature_users(roots: Set[identity.StableKey]) -> Result[Map[identity.StableKey, Effect], kv.Error]
+internal fn require_check(keys: Set[identity.StableKey]) -> Result[Unit, kv.Error]
+  uses kv.Read, kv.Write
+{
+  for key in keys {
+    if tables.read_declaration(key)? is Some(stored) {
+      tables.write_declaration((copy stored) with (stage: tables.Stage.Declared))?
+    }
+  }
+  Ok(Unit)
+}
+
+fn list_affected(
+  changed: Set[identity.StableKey],
+  changed_interfaces: Set[identity.StableKey],
+) -> Result[Set[identity.StableKey], kv.Error]
   uses kv.Read, RunForever
 {
-  let signatures = graph.reaching(roots, graph.signature_inputs)?
-  var effects: Map[identity.StableKey, Effect] = [:]
-  for key in signatures { add_effect(mut effects, key, Effect(invalid: true, clears_proof: true)) }
-  for key in graph.dependents_of(signatures, [graph.Kind.BodyReference])? {
-    add_effect(mut effects, key, Effect(invalid: true, clears_proof: true))
+  let interfaces = graph.reaching(changed_interfaces, graph.Kinds.of([graph.Kind.Signature]))?
+  let users = interfaces.union(graph.dependents_of(interfaces, graph.interface_consumers)?)
+  let evaluators = graph.reaching(changed.union(users), graph.Kinds.of([graph.Kind.Evaluation]))?
+  let body_callers = graph.reaching(changed, graph.Kinds.of([graph.Kind.Reference]))?
+  let interface_callers = graph.reaching(changed_interfaces, graph.Kinds.of([graph.Kind.Reference]))?
+  Ok(evaluators
+    .union(graph.dependents_of(changed, graph.Kinds.of([graph.Kind.ProofBody]))?)
+    .union(graph.dependents_of(body_callers, graph.Kinds.of([graph.Kind.ProofEvaluation]))?)
+    .union(graph.dependents_of(interface_callers, graph.Kinds.of([graph.Kind.ProofCost]))?))
+}
+
+internal fn discard_analysis(key: identity.StableKey) -> Result[Unit, kv.Error]
+  uses kv.Read, kv.Write
+{
+  let encoded = tables.definition_key(key)
+  let _ = kv.Write.delete(tables.ownership_facts, key: encoded)?
+  let _ = kv.Write.delete(tables.evaluations, key: encoded)?
+  if tables.read_declaration(key)? is Some(stored) && stored.stage is Analyzed {
+    tables.write_declaration((copy stored) with (stage: tables.Stage.Checked))?
   }
-  Ok(own effects)
+  Ok(Unit)
 }
 
-internal fn merge_effects(effects: mut Map[identity.StableKey, Effect], others: Map[identity.StableKey, Effect]) {
-  for key, effect in others { add_effect(mut effects, key, effect) }
-}
-
-internal fn invalidate_users(
+internal fn discard_results(
   changed: Set[identity.StableKey],
-  effects: Map[identity.StableKey, Effect],
+  changed_interfaces: Set[identity.StableKey],
 ) -> Result[Unit, kv.Error]
   uses kv.Read, kv.Write, RunForever
 {
-  var seeds = copy changed
-  for key in effects.keys() { mut seeds.insert(key) }
-  clear_test_results(seeds, TestFilter.All)?
-  for key, effect in effects {
-    let Some(stored) = tables.read_declaration(key)? else { continue }
-    var row = copy stored
-    mark_stale(mut row.status)
-    row.status.may_change_run_sites = true
-    row.status.invalid = row.status.invalid || effect.invalid
-    tables.write_declaration(row)?
-    if effect.clears_proof { let _ = kv.Write.delete(tables.proofs, key: tables.definition_key(key))? }
-  }
-  Ok(Unit)
-}
-
-internal fn invalidate_proofs(keys: Set[identity.StableKey]) -> Result[Unit, kv.Error]
-  uses kv.Read, kv.Write
-{
-  for key in keys {
+  if changed.is_empty() { return Ok(Unit) }
+  clear_test_results(changed, TestFilter.All)?
+  for key in list_affected(changed, changed_interfaces)? {
+    discard_analysis(key)?
     let _ = kv.Write.delete(tables.proofs, key: tables.definition_key(key))?
-    let Some(stored) = tables.read_declaration(key)? else { continue }
-    if !stored.status.needs_proof {
-      var row = copy stored
-      row.status.needs_proof = true
-      tables.write_declaration(row)?
-    }
   }
+  for key in changed { graph.replace_dependencies(key, replaced: graph.Kinds.of([graph.Kind.Reference]), added: [])? }
   Ok(Unit)
 }
 
-internal fn discard_code(keys: Set[identity.StableKey]) -> Result[Unit, kv.Error]
-  uses kv.Read, kv.Write
+internal fn discard_recursive_proofs(replaced: Set[identity.StableKey]) -> Result[Unit, kv.Error]
+  uses kv.Read, kv.Write, RunForever
 {
-  for key in keys {
-    for build_profile in tables.profiles {
-      var artifact = tables.read_artifact(key, build_profile)?
-      if artifact.lowered is Some(_) {
-        artifact.lowered = None
-        tables.write_row(tables.artifacts, key: tables.artifact_key(key, build_profile), artifact)?
-        tables.delete_prefix(tables.items, prefix: tables.artifact_key(key, build_profile))?
-      }
-    }
+  let dependents = graph.reaching(replaced, graph.termination_inputs)?
+  for key in graph.reachable_among(replaced, graph.termination_inputs, members: dependents)? {
+    let _ = kv.Write.delete(tables.proofs, key: tables.definition_key(key))?
   }
   Ok(Unit)
 }

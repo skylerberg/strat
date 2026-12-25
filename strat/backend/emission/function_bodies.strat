@@ -1,0 +1,206 @@
+use backend.emission.block_hotness
+use backend.emission.instructions
+use backend.emission.naming
+use backend.emission.prices
+use backend.emission.replacing
+use backend.emission.shapes
+use backend.signature
+use backend.ssa
+use backend.symbol
+use standard.binary
+use standard.numbers.integers
+
+public opaque type Body(
+  names: naming.Names,
+  parameters: List[ssa.ValueId],
+  relations: List[naming.Relation],
+  values: List[instructions.Value],
+  blocks: List[instructions.Block],
+  constant_slots: List[ssa.SlotId],
+  known_parameters: List[shapes.ParameterBinding],
+)
+  invariant !blocks.is_empty()
+  invariant parameters.length() == names.header.function.signature.parameters().length()
+  invariant naming.relations_are_named(relations, count: names.places.length())
+  invariant forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
+  invariant forall i in 0..blocks.length() => instructions.ending_targets_blocks(blocks[i].ending, blocks.length())
+  invariant forall i in 0..values.length() => instructions.names_referent(values[i], count: names.header.referents.length())
+
+public type Function(name: String, body: Body)
+
+public fn Function.symbol(self) -> symbol.Symbol {
+  self.body.names.header.function.symbol
+}
+
+public fn Body.encode(self, encoder: mut binary.Encoder) {
+  binary.write_value(self, mut encoder)
+}
+
+public fn Body.function(self) -> view signature.Function.Defined
+  views self
+  ensures identical(result, self.names.header.function)
+  cost allocations == 0
+{
+  self.names.header.function
+}
+
+public fn Body.block_count(self) -> UInt64
+  ensures result == self.blocks.length()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.blocks.length()
+}
+
+public fn Body.value_count(self) -> UInt64
+  cost time O(1)
+  cost allocations == 0
+{
+  self.values.length()
+}
+
+public fn Body.step_count(self) -> Option[UInt64] {
+  var total: UInt64 = 0
+  for block in self.blocks {
+    let Some(next) = integers.checked_add(total, block.steps.length()) else {
+      return None
+    }
+    total = next
+  }
+  Some(total)
+}
+
+public fn Body.recurses(self) -> Bool {
+  block_hotness.recurses(self.names.header, self.blocks)
+}
+
+public fn Body.calls_symbol(self, target: symbol.Symbol) -> Bool {
+  for block_index in 0..self.blocks.length() {
+    let block = self.blocks[block_index]
+    for step_index in 0..block.steps.length() {
+      if block.steps[step_index] is Call(callee: Declared(function), ..)
+        && self.names.header.functions.at(function.index) is Defined(symbol, ..)
+        && symbol == target
+      {
+        return true
+      }
+    }
+  }
+  false
+}
+
+public fn Body.callees(self) -> List[symbol.Symbol] {
+  var callees: List[symbol.Symbol] = []
+  var seen: Set[symbol.Symbol] = []
+  for index in 0..self.names.header.functions.length() {
+    if self.names.header.functions.at(index) is Defined(symbol, ..) && mut seen.insert_new(symbol) {
+      mut callees.push(symbol)
+    }
+  }
+  own callees
+}
+
+public fn Body.list_called(self) -> List[symbol.Symbol] {
+  var called: List[symbol.Symbol] = []
+  for block in self.blocks {
+    for step in block.steps {
+      if step is Call(callee, ..) && self.names.header.find_defined(callee) is Some(target) { mut called.push(target) }
+    }
+  }
+  own called
+}
+
+internal fn Body.list_passed_on(self) -> List[ssa.ValueId] {
+  var passed_on: List[ssa.ValueId] = []
+  for value in self.values {
+    if value is Computed(operation) {
+      let is_field = operation is ElementAddress(index, ..) && instructions.constant_bits(self.values, index) is Some(_)
+      if !is_field { for position in 0..operation.operand_count() { mut passed_on.push(operation.operand(position)) } }
+    }
+  }
+  for block in self.blocks {
+    for step in block.steps {
+      match step {
+        Store(value, ..) => mut passed_on.push(value)
+        AccessAtomically(target, ..) => mut passed_on.push(target.address)
+        Call(callee, arguments, ..) => {
+          if callee is Address(address, ..) { mut passed_on.push(address) }
+          for argument in arguments { mut passed_on.push(argument.value()) }
+        }
+        Trap(operation, ..) => for position in 0..operation.operand_count() { mut passed_on.push(operation.operand(position)) }
+        Assume(..) | Load(..) | Copy(..) | Exchange(..) | Allocate(..) | Adopt(..) | Free(..) | Discard(_) => {}
+      }
+    }
+    for position in 0..block.ending.operand_count() { mut passed_on.push(block.ending.operand(position)) }
+  }
+  own passed_on
+}
+
+public fn Body.references(self) -> List[symbol.Symbol] {
+  var references: List[symbol.Symbol] = []
+  var seen: Set[symbol.Symbol] = []
+  for value in self.values {
+    if value is Computed(SymbolAddress(referent, ..))
+      && referent.index < self.names.header.referents.length()
+      && self.names.header.referent(referent) is Defined(symbol)
+      && mut seen.insert_new(symbol)
+    {
+      mut references.push(symbol)
+    }
+  }
+  own references
+}
+
+public fn Body.frame_bytes(self) -> Option[UInt64]
+  cost allocations == 0
+{
+  var total: UInt64 = 0
+  for slot in self.names.header.slots { total = integers.checked_add(total, slot.bytes)? }
+  Some(total)
+}
+
+public fn Body.inline_cost(self) -> Option[UInt64] {
+  var total = prices.measure_used_values(self.values, self.blocks)?
+  for index in 0..self.blocks.length() {
+    total = integers.checked_add(total, prices.measure_block(self.names, self.values, self.blocks[index])?)?
+  }
+  Some(total)
+}
+
+internal fn Body.replace_values(mut self, replacements: Map[ssa.ValueId, ssa.ValueId]) {
+  if replacements.is_empty() { return }
+  for value_index in 0..self.values.length() {
+    if self.values[value_index] is Computed(operation) {
+      let updated = replacing.replace_operation_values(replacements, operation)
+      self.values[value_index] = instructions.Value.Computed(updated)
+    }
+  }
+  for block_index in 0..self.blocks.length() {
+    for step_index in 0..self.blocks[block_index].steps.length() {
+      let original = self.blocks[block_index].steps[step_index]
+      let updated = replacing.replace_step_values(replacements, original)
+      proof {
+        assert instructions.step_is_declared(self.names, original)
+        assert instructions.step_names_places(updated, self.names.counts())
+        assert instructions.step_names_calls(self.names.header, updated)
+        assert instructions.step_is_declared(self.names, updated)
+      }
+      self.blocks[block_index].steps[step_index] = own updated
+    }
+    let updated_ending = replacing.replace_ending_values(replacements, self.blocks[block_index].ending)
+    self.blocks[block_index].ending = own updated_ending
+  }
+}
+
+internal fn Body.remove_steps(mut self, is_removed: fn(instructions.Step) -> Bool) {
+  let names = self.names
+  for index in 0..self.blocks.length() {
+    var retained: List[instructions.Step] = List.with_capacity(self.blocks[index].steps.length())
+    for step in self.blocks[index].steps
+      invariant instructions.steps_are_declared(names, retained)
+    {
+      if !is_removed(step) { mut retained.push(copy step) }
+    }
+    self.blocks[index].steps = own retained
+  }
+}

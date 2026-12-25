@@ -1,0 +1,427 @@
+use backend.profile
+use backend.registers
+use backend.scalar
+use backend.selection.frame_layout
+use backend.selection.spills
+use backend.ssa
+use backend.ssa.frame_size
+use backend.symbol
+use backend.x86_64.conventions
+use backend.x86_64.encoding
+use backend.x86_64.machine
+use standard.numbers.integers
+
+internal fn describe_problem(
+  classes: own List[registers.RegisterClass],
+  constants: own List[Option[registers.Constant]],
+  blocks: own List[registers.Block],
+  callee_saved: UInt64,
+  needs: own List[registers.Need],
+  regions: own profile.RegionTree,
+) -> registers.Problem
+  requires constants.length() == classes.length() && needs.length() == blocks.length()
+  requires forall i in 0..blocks.length() => blocks[i].heat.region.index < regions.regions.length()
+  ensures identical(result.constants, old(constants)) && identical(result.blocks, old(blocks))
+  cost allocations == 0
+{
+  registers.Problem(
+    own classes,
+    own constants,
+    own blocks,
+    general: conventions.general_registers,
+    floating_point: conventions.vector_registers,
+    callee_saved,
+    own needs,
+    own regions,
+  )
+}
+
+let saved_register_bytes: UInt64 = 8
+
+internal fn is_general(physical: registers.PhysicalRegister) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  physical.index < 16
+}
+
+internal fn register_from(physical: registers.PhysicalRegister) -> encoding.Register
+  cost time O(1)
+  cost allocations == 0
+{
+  encoding.Register(physical.index % 16)
+}
+
+internal fn describe_need(block: machine.CodeBlock) -> registers.Need {
+  var need = registers.no_need
+  for step in block.steps {
+    match step.stack {
+      Unused => {}
+      Accessed => need.accesses_stack = true
+      Exposed => need.exposes_stack = true
+      Calls => need.needs_record = true
+      TailCalls | Returns => need.leaves = true
+    }
+  }
+  if block.exit is Branch(check, ..) | BranchOrder(check, ..) && machine.reach_frame(check.operands) {
+    need.accesses_stack = true
+  }
+  need
+}
+
+internal fn arrange_frame(
+  slots_end: UInt64, allocation: registers.Allocation,
+) -> Result[frame_layout.Frame, frame_size.FrameTooLarge]
+  requires slots_end <= ssa.greatest_stack_bytes
+  ensures result is Ok(frame) ==> frame.spills.length() == allocation.spill_slots().length()
+{
+  let saved = allocation.list_saved()
+  let saved_bytes = saved.length() * saved_register_bytes
+  frame_layout.lay_out(slots_end, spills.plan_spills(allocation), own saved, saved_bytes)
+}
+
+internal fn enter_frame(frame: frame_layout.Frame, is_restored: Bool) -> encoding.Code {
+  var code = encoding.Code.empty()
+  mut code.encode(encoding.push_register(encoding.rbp))
+  mut code.encode(encoding.move(encoding.rbp, encoding.rsp))
+  let unsaved_bytes = frame.bytes - frame.saved_bytes
+  if is_restored {
+    for register in frame.saved {
+      mut code.encode(encoding.push_register(register_from(register)))
+    }
+  }
+  let bytes = if is_restored || unsaved_bytes == 0 { unsaved_bytes } else { frame.bytes }
+  if bytes > frame_layout.largest_unprobed_frame {
+    mut code.append(probe_pages(bytes, pushed_bytes: if is_restored { frame.saved_bytes } else { 0 }))
+  } else if bytes > 0 {
+    lower_stack(mut code, bytes)
+  }
+  code
+}
+
+fn lower_stack(code: mut encoding.Code, bytes: UInt64)
+  requires bytes <= ssa.greatest_stack_bytes
+  ensures code.length() <= old(code.length()) + encoding.most_bytes_beside_wide_immediates
+{
+  mut code.encode(encoding.arithmetic_immediate(
+    encoding.Arithmetic.Subtract,
+    scalar.Width.Bits64,
+    encoding.Place.InRegister(encoding.rsp),
+    integers.from_integer[Int32, UInt64](bytes),
+  ))
+}
+
+fn touch_stack(code: mut encoding.Code)
+  ensures code.length() <= old(code.length()) + encoding.most_bytes_beside_wide_immediates
+{
+  mut code.encode(encoding.arithmetic_immediate(
+    encoding.Arithmetic.Or,
+    scalar.Width.Bits32,
+    encoding.Place.InMemory(encoding.Memory.Based(base: encoding.rsp, index: None, displacement: 0)),
+    0,
+  ))
+}
+
+let counter_bytes: UInt64 = 8
+
+fn probe_pages(bytes: UInt64, pushed_bytes: UInt64) -> encoding.Code
+  requires counter_bytes <= bytes && bytes <= ssa.greatest_stack_bytes && pushed_bytes <= ssa.greatest_stack_bytes
+{
+  let pages = (bytes - counter_bytes) / frame_layout.probe_interval
+  let remainder = (bytes - counter_bytes) % frame_layout.probe_interval
+  let counter = encoding.Place.InMemory(encoding.Memory.Based(
+    base: encoding.rbp, index: None, displacement: -integers.from_integer[Int32, UInt64](pushed_bytes + counter_bytes),
+  ))
+  var code = encoding.Code.empty()
+  lower_stack(mut code, counter_bytes)
+  mut code.encode(encoding.store_immediate(
+    scalar.Width.Bits64, copy counter, integers.from_integer[Int32, UInt64](pages),
+  ))
+  if pages > 0 {
+    var page = encoding.Code.empty()
+    lower_stack(mut page, frame_layout.probe_interval)
+    touch_stack(mut page)
+    mut page.encode(encoding.arithmetic_immediate(encoding.Arithmetic.Subtract, scalar.Width.Bits64, own counter, 1))
+    mut code.repeat_while(encoding.Condition.NotEqual, page)
+  }
+  if remainder > 0 {
+    lower_stack(mut code, remainder)
+    touch_stack(mut code)
+  }
+  code
+}
+
+internal fn restore_frame(frame: frame_layout.Frame) -> encoding.Code {
+  var code = encoding.Code.empty()
+  let is_lowered = frame.bytes > frame.saved_bytes
+  if is_lowered && frame.saved.is_empty() {
+    mut code.encode(encoding.move(encoding.rsp, encoding.rbp))
+  } else if is_lowered {
+    mut code.load_address(
+      encoding.rsp,
+      encoding.Memory.Based(
+        base: encoding.rbp,
+        index: None,
+        displacement: -integers.from_integer[Int32, UInt64](frame.saved_bytes),
+      ),
+    )
+  }
+  for register in frame.saved.reversed() {
+    mut code.encode(encoding.pop_register(register_from(register)))
+  }
+  mut code.encode(encoding.pop_register(encoding.rbp))
+  code
+}
+
+internal fn cross_boundary(frame: frame_layout.Frame, crossing: Option[registers.Crossing]) -> encoding.Code {
+  match crossing {
+    Some(Enter(is_restored)) => enter_frame(frame, is_restored)
+    Some(Leave) => restore_frame(frame)
+    None => encoding.Code.empty()
+  }
+}
+
+let largest_slot_offset: Int32 = 0x6000_0000
+
+let greatest_reach: Int32 = largest_slot_offset + 16
+
+internal fn locate_in_frame(
+  frame: frame_layout.Frame, displacement: Int32, index: Option[encoding.Index],
+) -> encoding.Memory
+  requires -machine.largest_displacement <= displacement && displacement <= largest_slot_offset
+  ensures -greatest_reach <= result.displacement() && result.displacement() <= greatest_reach
+  cost allocations == 0
+{
+  let from_stack = encoding.Memory.Based(base: encoding.rsp, index, displacement)
+  let from_pointer = encoding.Memory.Based(
+    base: encoding.rbp,
+    index,
+    displacement: displacement - integers.from_integer[Int32, UInt64](frame.bytes),
+  )
+  if from_pointer.trailing_bytes() < from_stack.trailing_bytes() { from_pointer } else { from_stack }
+}
+
+internal transparent proof fn is_in_frame(frame: frame_layout.Frame, location: registers.Location) -> Bool {
+  location is InSpillSlot(slot) ==> slot < frame.spills.length()
+}
+
+internal fn place_in_frame(frame: frame_layout.Frame, location: registers.Location) -> encoding.Place
+  requires is_in_frame(frame, location)
+  ensures result is InMemory(_) ==> location is InSpillSlot(_)
+  cost allocations == 0
+{
+  match location {
+    InRegister(physical) => encoding.Place.InRegister(register_from(physical))
+    InSpillSlot(slot) => {
+      let displacement = integers.from_integer[Int32, UInt64](frame.spills[slot].bytes)
+      encoding.Place.InMemory(locate_in_frame(frame, displacement, index: None))
+    }
+  }
+}
+
+internal type Fault = OverwrittenFlag | FloatingIndex
+
+internal fn Fault.describe(self) -> String
+  cost allocations == 0
+{
+  match self {
+    OverwrittenFlag => "tests a processor flag that an instruction or a transfer before it overwrites"
+    FloatingIndex => "indexes memory by a value in a floating-point register"
+  }
+}
+
+internal fn index_by(register: encoding.Register, scale: encoding.Scale) -> Result[encoding.Index, Fault]
+  cost allocations == 0
+{
+  if register.code == 4 { return Err(Fault.FloatingIndex) }
+  Ok(encoding.Index(register, scale))
+}
+
+fn locate_index(
+  index: Option[machine.AddressIndex], registers: List[registers.PhysicalRegister], position: UInt64,
+) -> Result[Option[encoding.Index], Fault]
+  requires index is Some(_) ==> position < registers.length()
+  cost allocations == 0
+{
+  match index {
+    Some(scaled) => {
+      let physical = registers[position]
+      if !is_general(physical) { return Err(Fault.FloatingIndex) }
+      Ok(Some(index_by(register_from(physical), scaled.scale)?))
+    }
+    None => Ok(None)
+  }
+}
+
+fn locate_address(
+  frame: frame_layout.Frame,
+  is_framed: Bool,
+  address: machine.Address,
+  registers: List[registers.PhysicalRegister],
+  position: UInt64,
+) -> Result[encoding.Memory, Fault]
+  requires position + address.register_count() <= registers.length()
+  ensures result is Ok(memory) ==> -greatest_reach <= memory.displacement() && memory.displacement() <= greatest_reach
+  cost allocations == 0
+{
+  let displacement = address.displacement.bytes
+  Ok(match address.base {
+    InRegister(index, ..) => {
+      let scaled = locate_index(index, registers, position: position + 1)?
+      encoding.Memory.Based(base: register_from(registers[position]), index: scaled, displacement).with_shortest_base()
+    }
+    SlotBase(offset, index) => locate_in_frame(
+      frame, integers.from_integer[Int32, UInt64](offset.bytes) + displacement, locate_index(index, registers, position)?,
+    )
+    SymbolBase(symbol: item, index) => encoding.Memory.AtSymbol(
+      referent: symbol.Referent.Defined(item), index: locate_index(index, registers, position)?, offset: displacement,
+    )
+    IncomingArguments(offset) => {
+      let from_base = integers.from_integer[Int32, UInt64](offset) + displacement
+      if is_framed {
+        encoding.Memory.Based(base: encoding.rbp, index: None, displacement: from_base + 16)
+      } else {
+        encoding.Memory.Based(base: encoding.rsp, index: None, displacement: from_base + 8)
+      }
+    }
+    OutgoingArguments(offset) => encoding.Memory.Based(
+      base: encoding.rsp, index: None, displacement: integers.from_integer[Int32, UInt64](offset) + displacement,
+    )
+  })
+}
+
+internal type LocatedOperands(
+  places: List[encoding.Place], written: List[registers.PhysicalRegister], writes_memory: Bool,
+)
+
+internal transparent proof fn reaches_memory(place: encoding.Place) -> Bool {
+  match place {
+    InMemory(memory) => -greatest_reach <= memory.displacement() && memory.displacement() <= greatest_reach
+    InRegister(_) => false
+  }
+}
+
+transparent proof fn agrees(operand: machine.Operand, place: encoding.Place) -> Bool {
+  match operand {
+    Register(_) | Reserved(_) => place is InRegister(_)
+    Located(_) => true
+    Loaded(_) | Stored(_) => reaches_memory(place)
+  }
+}
+
+internal transparent proof fn are_located(operands: List[machine.Operand], places: List[encoding.Place]) -> Bool {
+  places.length() == operands.length() && (forall i in 0..operands.length() => agrees(operands[i], places[i]))
+}
+
+internal theorem places_hold_operands(operands: List[machine.Operand], places: List[encoding.Place])
+  requires are_located(operands, places)
+  ensures places.length() == operands.length()
+  ensures forall i: UInt64 => machine.names_register(operands, i) ==> encoding.holds_register(places, i)
+  ensures forall i: UInt64 => machine.names_address(operands, i) ==> i < places.length() && reaches_memory(places[i])
+{
+  assert forall i: UInt64 =>
+    machine.names_register(operands, i) ==>
+      {
+        assert agrees(operands[i], places[i])
+        encoding.holds_register(places, i)
+      }
+  assert forall i: UInt64 =>
+    machine.names_address(operands, i) ==>
+      {
+        assert agrees(operands[i], places[i])
+        i < places.length() && reaches_memory(places[i])
+      }
+}
+
+internal transparent proof fn is_assigned(operands: List[machine.Operand], locations: registers.StepLocations) -> Bool {
+  locations.registers.length() == machine.registers_from(operands, first: 0)
+    && locations.places.length() == machine.places_from(operands, first: 0)
+}
+
+internal fn locate(
+  frame: frame_layout.Frame, is_framed: Bool, operands: List[machine.Operand], locations: registers.StepLocations,
+) -> Result[LocatedOperands, Fault]
+  requires is_assigned(operands, locations)
+  requires forall i in 0..locations.places.length() => is_in_frame(frame, locations.places[i])
+  ensures result is Ok(located) ==> are_located(operands, located.places)
+{
+  var next_register: UInt64 = 0
+  var next_place: UInt64 = 0
+  var places: List[encoding.Place] = List.with_capacity(operands.length())
+  var written: List[registers.PhysicalRegister] = []
+  var writes_memory = false
+  for index in 0..operands.length()
+    invariant next_register + machine.registers_from(operands, first: index) == locations.registers.length()
+    invariant next_place + machine.places_from(operands, first: index) == locations.places.length()
+    invariant places.length() == index
+    invariant forall i in 0..index => agrees(operands[i], places[i])
+  {
+    let place = match operands[index] {
+      Register(allocated) => {
+        let physical = locations.registers[next_register]
+        next_register += 1
+        if allocated.output() is Some(_) { mut written.push(physical) }
+        encoding.Place.InRegister(register_from(physical))
+      }
+      Located(_) => {
+        next_place += 1
+        place_in_frame(frame, locations.places[next_place - 1])
+      }
+      Loaded(address) | Stored(address) => {
+        let memory = locate_address(frame, is_framed, address, locations.registers, position: next_register)?
+        next_register += address.count_registers()
+        if operands[index] is Stored(_) { writes_memory = true }
+        encoding.Place.InMemory(own memory)
+      }
+      Reserved(register) => {
+        mut written.push(conventions.general(register.code))
+        encoding.Place.InRegister(register)
+      }
+    }
+    mut places.push(own place)
+  }
+  Ok(LocatedOperands(own places, own written, writes_memory))
+}
+
+internal transparent proof fn is_described(step: registers.Step, operands: List[machine.Operand]) -> Bool {
+  step.registers.length() == machine.registers_from(operands, first: 0)
+    && step.places.length() == machine.places_from(operands, first: 0)
+}
+
+internal transparent proof fn describes(block: registers.Block, code: machine.CodeBlock) -> Bool {
+  let count = code.steps.length()
+  (forall i in 0..count => i < block.steps.length() && is_described(block.steps[i], code.steps[i].operands))
+    && (match code.exit {
+      Stop => block.steps.length() == count
+      Jump(target) => block.steps.length() == count && block.successors.length() == 1 && block.successors[0].block == target
+      Branch(check, yes, no, ..) =>
+        block.steps.length() == count + 1
+          && is_described(block.steps[count], check.operands)
+          && block.successors.length() == 2
+          && block.successors[0].block == yes
+          && block.successors[1].block == no
+      BranchOrder(check, equal, below, above) =>
+        block.steps.length() == count + 1
+          && is_described(block.steps[count], check.operands)
+          && block.successors.length() == 3
+          && block.successors[0].block == equal
+          && block.successors[1].block == below
+          && block.successors[2].block == above
+      JumpThroughTable(entries) =>
+        block.steps.length() == count + 1
+          && block.steps[count].registers.length() == 1
+          && (forall i in 0..entries.length() => entries[i] < block.successors.length())
+    })
+}
+
+internal type Selection(
+  problem: registers.Problem,
+  blocks: List[machine.CodeBlock],
+  constants: List[Option[machine.Rematerializable]],
+  slots_end: UInt64,
+)
+  invariant slots_end <= ssa.greatest_stack_bytes
+  invariant blocks.length() == problem.blocks.length()
+  invariant forall i in 0..blocks.length() => describes(problem.blocks[i], blocks[i])
+  invariant constants.length() == problem.constants.length()
+  invariant forall i in 0..constants.length() => problem.constants[i] is Some(_) ==> constants[i] is Some(_)

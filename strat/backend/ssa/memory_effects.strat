@@ -1,0 +1,194 @@
+use backend.meaning
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.ssa.block_states
+use backend.ssa.footprints
+use backend.ssa.typed_values
+
+fn is_declared_memory(header: ssa.Header, place: ssa.Place) -> Bool
+  cost allocations == 0
+{
+  match place.root {
+    External | StaticData | Allocated(_) => true
+    ParameterMemory(parameter) => parameter < header.function.signature.parameters().length()
+    SlotMemory(slot) => slot.index < header.slots.length()
+    ResultMemory(result) => result < signature.result_count(header.function.signature.outcome())
+  }
+}
+
+fn are_declared_referents(header: ssa.Header, referents: List[ssa.Referent]) -> Bool
+  cost allocations == 0
+{
+  referents.all(fn(referent) { is_declared_memory(header, referent.place()) })
+}
+
+fn are_declared_places(header: ssa.Header, places: List[ssa.Place]) -> Bool
+  cost allocations == 0
+{
+  places.all(fn(place) { is_declared_memory(header, place) })
+}
+
+internal fn check_pointees(
+  header: ssa.Header, pointees: ssa.Pointees, argument_count: UInt64, result_count: UInt64, user: ssa.BlockId,
+) -> Result[Unit, ssa.Violation] {
+  if !(pointees.arguments.is_empty() || pointees.arguments.length() == argument_count)
+    || !(pointees.results.is_empty() || pointees.results.length() == result_count)
+  {
+    return Err(ssa.Violation.WrongArity(user))
+  }
+  let is_declared = pointees.arguments.all(fn(referents) { are_declared_referents(header, referents) })
+    && pointees.results.all(fn(places) { are_declared_places(header, places) })
+  if is_declared { Ok(Unit) } else { Err(ssa.Violation.UnknownDeclaration(user)) }
+}
+
+internal fn check_step(header: ssa.Header, values: List[ssa.Value], contents: mut Contents, step: ssa.Step) -> Result[Unit, ssa.Violation]
+  requires ssa.step_is_declared(header, step)
+  ensures contents.states.block_count() == old(contents.states.block_count())
+{
+  let pointer = scalar.Scalar.Pointer
+  match step {
+    Assume(value, ..) => typed_values.require_type(values, value, pointer)?
+    Trap(output, operation) => {
+      let expression = operation.expression()
+      for position in 0..expression.operand_count() {
+        typed_values.require_type(values, expression.operand(position), expression.operand_type(position))?
+      }
+      typed_values.require_type(values, output, expression.result())?
+    }
+    Load(output, address, ..) => {
+      typed_values.require_type(values, address, pointer)?
+      let _ = typed_values.require_scalar(values, output)?
+    }
+    Store(address, value, ..) => {
+      typed_values.require_type(values, address, pointer)?
+      let _ = typed_values.require_scalar(values, value)?
+    }
+    Copy(target, source, bytes, ..) => {
+      typed_values.require_type(values, target, pointer)?
+      typed_values.require_type(values, source, pointer)?
+      typed_values.require_type(values, bytes, meaning.word)?
+    }
+    Exchange(first, second, ..) => {
+      typed_values.require_type(values, first, pointer)?
+      typed_values.require_type(values, second, pointer)?
+    }
+    Allocate(address, bytes, ..) | Free(address, bytes, ..) => {
+      typed_values.require_type(values, address, pointer)?
+      typed_values.require_type(values, bytes, meaning.word)?
+    }
+    Adopt(..) | Absent(_) | Discard(_) | Dead(..) => {}
+    AtomicLoad(output, address, ..) => {
+      typed_values.require_type(values, output, meaning.word)?
+      typed_values.require_type(values, address, pointer)?
+    }
+    AtomicUpdate(output, address, value, ..) => {
+      typed_values.require_type(values, output, meaning.word)?
+      typed_values.require_type(values, address, pointer)?
+      typed_values.require_type(values, value, meaning.word)?
+    }
+    AtomicCompareExchange(output, address, expected, desired, ..) => {
+      typed_values.require_type(values, output, meaning.word)?
+      typed_values.require_type(values, address, pointer)?
+      typed_values.require_type(values, expected, meaning.word)?
+      typed_values.require_type(values, desired, meaning.word)?
+    }
+    Call(callee, arguments, results, pointees, ..) => {
+      if callee is Address(address, ..) {
+        typed_values.require_type(values, address, pointer)?
+      }
+      let called = header.signature(callee)
+      if arguments.length() != called.parameters().length()
+        || results.length() != signature.result_count(called.outcome())
+      {
+        return Err(ssa.Violation.WrongArity(contents.user))
+      }
+      typed_values.require_types(values, arguments, called.parameters())?
+      typed_values.require_types(values, results, called.results())?
+      check_pointees(header, pointees, arguments.length(), results.length(), contents.user)?
+    }
+  }
+  mut contents.perform(values, footprints.trace(step))
+}
+
+internal type Contents(states: block_states.BlockStates, region_count: UInt64, user: ssa.BlockId)
+
+fn region_of(values: List[ssa.Value], contents: ssa.ValueId) -> Result[ssa.RegionId, ssa.Violation] {
+  match typed_values.type_of(values, contents)? {
+    Contents(region) => Ok(region)
+    Scalar(_) => Err(ssa.Violation.WrongType(contents))
+  }
+}
+
+internal fn Contents.require_current(self, values: List[ssa.Value], contents: ssa.ValueId) -> Result[ssa.RegionId, ssa.Violation] {
+  let region = region_of(values, contents)?
+  if region.index >= self.region_count { return Err(ssa.Violation.UnknownRegion(region)) }
+  if self.states.get(region.index) == Some(contents) {
+    Ok(region)
+  } else {
+    Err(ssa.Violation.StaleContents(value: contents, user: self.user))
+  }
+}
+
+fn Contents.replace(mut self, values: List[ssa.Value], contents: ssa.Write) -> Result[Unit, ssa.Violation]
+  ensures self.states.block_count() == old(self.states.block_count())
+{
+  let region = self.require_current(values, contents.input)?
+  if region_of(values, contents.output)? != region { return Err(ssa.Violation.WrongType(contents.output)) }
+  mut self.states.set(region.index, Some(contents.output))
+  Ok(Unit)
+}
+
+fn Contents.consume(mut self, values: List[ssa.Value], contents: ssa.ValueId) -> Result[Unit, ssa.Violation]
+  ensures self.states.block_count() == old(self.states.block_count())
+{
+  let region = self.require_current(values, contents)?
+  mut self.states.set(region.index, None)
+  Ok(Unit)
+}
+
+fn Contents.define(mut self, values: List[ssa.Value], contents: ssa.ValueId) -> Result[Unit, ssa.Violation]
+  ensures self.states.block_count() == old(self.states.block_count())
+{
+  let region = region_of(values, contents)?
+  if region.index >= self.region_count { return Err(ssa.Violation.UnknownRegion(region)) }
+  if self.states.get(region.index) is Some(replaced) {
+    return Err(ssa.Violation.ReplacedContents(value: replaced, user: self.user))
+  }
+  mut self.states.set(region.index, Some(contents))
+  Ok(Unit)
+}
+
+fn Contents.perform(mut self, values: List[ssa.Value], footprint: footprints.Footprint) -> Result[Unit, ssa.Violation]
+  ensures self.states.block_count() == old(self.states.block_count())
+{
+  for position in 0..footprint.length()
+    invariant self.states.block_count() == old(self.states.block_count())
+  {
+    match footprint.access(position) {
+      Read(contents, ..) => { let _ = self.require_current(values, contents)? }
+      Write(contents, ..) | Synchronize(contents, ..) | EndSlot(contents, ..) => mut self.replace(values, contents)?
+      Consume(contents, ..) | End(contents) => mut self.consume(values, contents)?
+      Create(contents, ..) | Begin(contents) => mut self.define(values, contents)?
+      Move(source, target) => {
+        mut self.consume(values, source)?
+        mut self.define(values, target)?
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+internal fn Contents.enter(mut self, values: List[ssa.Value], parameters: List[ssa.ValueId]) -> Result[Unit, ssa.Violation]
+  ensures self.states.block_count() == old(self.states.block_count())
+{
+  for parameter in parameters
+    invariant self.states.block_count() == old(self.states.block_count())
+  {
+    if typed_values.type_of(values, parameter)? is Contents(region) {
+      if region.index >= self.region_count { return Err(ssa.Violation.UnknownRegion(region)) }
+      mut self.states.set(region.index, Some(parameter))
+    }
+  }
+  Ok(Unit)
+}

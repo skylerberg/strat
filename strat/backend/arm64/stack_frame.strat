@@ -1,0 +1,227 @@
+use backend.arm64.machine
+use backend.registers
+use backend.selection.frame_layout
+use backend.selection.spills
+use backend.ssa
+use backend.ssa.frame_size
+use standard.numbers.integers
+
+internal fn describe_need(block: machine.CodeBlock) -> registers.Need
+  ensures forall i in 0..block.steps.length() => block.steps[i].stack is CallerArea(None) ==> result.needs_record
+  cost allocations == 0
+{
+  var need = copy registers.no_need
+  need.leaves = block.exit is Leave | TailCall(..)
+  for step in block.steps
+    invariant forall i in 0..visited.length() => block.steps[i].stack is CallerArea(None) ==> need.needs_record
+  {
+    match step.stack {
+      Unused | CallerArea(Some(_)) => {}
+      Accessed => need.accesses_stack = true
+      Exposed => need.exposes_stack = true
+      CallerArea(None) => need.needs_record = true
+    }
+    if step.is_call {
+      need.needs_record = true
+    }
+  }
+  need
+}
+
+internal let address_scratch: UInt32 = 16
+internal let stack_register: UInt32 = 31
+internal let store_frame_record: UInt32 = 0xA9BF_7BFD
+internal let load_frame_record: UInt32 = 0xA8C1_7BFD
+internal let set_frame_pointer: UInt32 = 0x9100_03FD
+let restore_stack_pointer: UInt32 = 0x9100_03BF
+internal let return_to_caller: UInt32 = 0xD65F_03C0
+let subtract_from_stack: UInt32 = 0xD100_03FF
+let find_probe_limit: UInt32 = 0xCB30_63F0
+let compare_stack_with_scratch: UInt32 = 0xEB30_63FF
+let probe_stack: UInt32 = 0xF900_03FF
+let repeat_probe: UInt32 = 0x54FF_FFA1
+let store_general_pair: UInt32 = 0xA900_03A0
+let load_general_pair: UInt32 = 0xA940_03A0
+let store_float_pair: UInt32 = 0xAD00_03A0
+let load_float_pair: UInt32 = 0xAD40_03A0
+let store_float_single: UInt32 = 0x3C80_03A0
+let load_float_single: UInt32 = 0x3CC0_03A0
+
+type SavedSlot =
+  | GeneralPair(first: UInt32, second: UInt32)
+  | FloatPair(first: UInt32, second: UInt32)
+  | FloatSingle(register: UInt32)
+  invariant match self {
+    GeneralPair(first, second) | FloatPair(first, second) => first < 32 && second < 32
+    FloatSingle(register) => register < 32
+  }
+
+fn saved_slot_bytes(slot: SavedSlot) -> UInt64
+  ensures result == 16 || result == 32
+  cost time O(1)
+  cost allocations == 0
+{
+  match slot {
+    GeneralPair(..) | FloatSingle(..) => 16
+    FloatPair(..) => 32
+  }
+}
+
+fn measure_saved_slots(slots: List[SavedSlot]) -> UInt64
+  requires slots.length() <= registers.physical_count
+  ensures result <= 32 * slots.length()
+  cost allocations == 0
+{
+  var bytes: UInt64 = 0
+  for index in 0..slots.length()
+    invariant bytes <= 32 * index
+  {
+    bytes += saved_slot_bytes(slots[index])
+  }
+  bytes
+}
+
+internal fn lay_out_frame(
+  slots_end: UInt64, plan: spills.SpillPlan, saved: own List[registers.PhysicalRegister],
+) -> Result[frame_layout.Frame, frame_size.FrameTooLarge]
+  requires slots_end <= ssa.greatest_stack_bytes && saved.length() <= registers.physical_count
+  ensures result is Ok(frame) ==> frame.spills.length() == plan.places.length()
+{
+  let saved_bytes = measure_saved_slots(list_saved_slots(saved))
+  frame_layout.lay_out(slots_end, plan, own saved, saved_bytes)
+}
+
+fn append_general_slots(slots: mut List[SavedSlot], numbers: List[UInt32])
+  ensures slots.length() <= old(slots.length()) + numbers.length()
+{
+  var index: UInt64 = 0
+  while index < numbers.length()
+    invariant slots.length() <= old(slots.length()) + index && index <= numbers.length()
+    decreases numbers.length() - index
+  {
+    let second = if index + 1 < numbers.length() { numbers[index + 1] } else { machine.zero_register }
+    mut slots.push(SavedSlot.GeneralPair(first: numbers[index] % 32, second: second % 32))
+    index = if index + 1 < numbers.length() { index + 2 } else { numbers.length() }
+  }
+}
+
+fn append_float_slots(slots: mut List[SavedSlot], numbers: List[UInt32])
+  ensures slots.length() <= old(slots.length()) + numbers.length()
+{
+  var index: UInt64 = 0
+  if numbers.length() % 2 == 1 {
+    mut slots.push(SavedSlot.FloatSingle(register: numbers[0] % 32))
+    index = 1
+  }
+  while index < numbers.length()
+    invariant slots.length() <= old(slots.length()) + index
+    invariant index <= numbers.length() && (numbers.length() - index) % 2 == 0
+    decreases numbers.length() - index
+  {
+    mut slots.push(SavedSlot.FloatPair(first: numbers[index] % 32, second: numbers[index + 1] % 32))
+    index += 2
+  }
+}
+
+fn list_saved_slots(saved: List[registers.PhysicalRegister]) -> List[SavedSlot]
+  ensures result.length() <= saved.length()
+{
+  var general: List[UInt32] = []
+  var floats: List[UInt32] = []
+  for register in saved
+    invariant general.length() + floats.length() == visited.length()
+  {
+    let number = machine.register_number(register)
+    if register.index < machine.first_float_register { mut general.push(number) } else { mut floats.push(number) }
+  }
+  var slots: List[SavedSlot] = []
+  append_float_slots(mut slots, floats)
+  append_general_slots(mut slots, general)
+  slots
+}
+
+internal fn encode_saved_slots(saved: List[registers.PhysicalRegister], is_load: Bool) -> List[UInt32] {
+  var words: List[UInt32] = []
+  var offset: UInt64 = 0
+  for slot in list_saved_slots(saved) {
+    offset = integers.wrapping_add(offset, saved_slot_bytes(slot))
+    match slot {
+      GeneralPair(first, second) => {
+        let bits = if is_load { load_general_pair } else { store_general_pair }
+        let displacement = 128 - integers.from_integer[UInt32, UInt64]((offset / 8) % 128)
+        mut words.push(bits | (displacement << 15) | (second << 10) | first)
+      }
+      FloatPair(first, second) => {
+        let bits = if is_load { load_float_pair } else { store_float_pair }
+        let displacement = 128 - integers.from_integer[UInt32, UInt64]((offset / 16) % 128)
+        mut words.push(bits | (displacement << 15) | (second << 10) | first)
+      }
+      FloatSingle(register) => {
+        let bits = if is_load { load_float_single } else { store_float_single }
+        let displacement = 512 - integers.from_integer[UInt32, UInt64](offset % 512)
+        mut words.push(bits | (displacement << 12) | register)
+      }
+    }
+  }
+  words
+}
+
+fn encode_stack_subtraction(bytes: UInt64) -> UInt32
+  requires bytes < frame_layout.probe_interval
+  cost time O(1)
+{
+  subtract_from_stack | (integers.from_integer[UInt32, UInt64](bytes) << 10)
+}
+
+internal fn allocate_stack(bytes: UInt64) -> List[UInt32] {
+  if bytes == 0 {
+    return []
+  }
+  if bytes <= frame_layout.largest_unprobed_frame {
+    return [encode_stack_subtraction(bytes)]
+  }
+  let remainder = bytes % frame_layout.probe_interval
+  let whole_pages = bytes - remainder
+  let subtract_page = subtract_from_stack | machine.shifted_immediate | (1 << 10)
+  var words: List[UInt32] = []
+  if whole_pages > 0 {
+    mut words.append(machine.materialize_integer(whole_pages).map(fn(word) { word | address_scratch }))
+    mut words.append_items([find_probe_limit, subtract_page, probe_stack, compare_stack_with_scratch, repeat_probe])
+  }
+  if remainder > 0 {
+    mut words.append_items([encode_stack_subtraction(remainder), probe_stack])
+  }
+  words
+}
+
+internal fn encode_prologue(frame: frame_layout.Frame, is_restored: Bool) -> List[UInt32] {
+  var words = [store_frame_record, set_frame_pointer]
+  mut words.append(allocate_stack(frame.bytes))
+  if is_restored {
+    mut words.append(encode_saved_slots(frame.saved, is_load: false))
+  }
+  words
+}
+
+internal fn encode_restore_frame(frame: frame_layout.Frame) -> List[UInt32] {
+  var words = encode_saved_slots(frame.saved, is_load: true)
+  if frame.bytes > 0 {
+    mut words.push(restore_stack_pointer)
+  }
+  mut words.push(load_frame_record)
+  words
+}
+
+internal fn locate(code: own List[machine.Instruction], origins: own List[ssa.Origin]) -> List[machine.LocatedInstruction] {
+  var remaining = own origins
+  var located: List[machine.LocatedInstruction] = []
+  for instruction in own code {
+    var call_sites: List[ssa.Origin] = []
+    if instruction.is_call() {
+      call_sites = own remaining
+      remaining = []
+    }
+    mut located.push(machine.LocatedInstruction(own instruction, own call_sites))
+  }
+  located
+}

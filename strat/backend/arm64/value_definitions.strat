@@ -1,0 +1,235 @@
+use backend.meaning
+use backend.scalar
+use backend.selection.frame_layout
+use backend.selection.renaming
+use backend.selection.value_table
+use backend.ssa
+use backend.ssa.function_lowering
+use backend.ssa.lowered_forms
+use backend.symbol
+
+internal fn is_narrow(width: scalar.Width) -> Bool
+  ensures result == (width is Bits8 | Bits16)
+  cost allocations == 0
+{
+  width is Bits8 | Bits16
+}
+
+internal fn is_commutative(operator: meaning.IntegerBinary) -> Bool {
+  match operator {
+    Add | Multiply | MultiplyHigh(_) | And | Or | ExclusiveOr => true
+    Subtract | Divide(_) | Remainder(_) | ShiftLeft | ShiftRight(_) | RotateLeft => false
+  }
+}
+
+internal type Site(block: UInt64, position: UInt64)
+
+internal type Scheduled(value: ssa.ValueId, position: UInt64)
+
+internal transparent proof fn are_scheduled_below(schedule: List[List[Scheduled]], count: UInt64) -> Bool {
+  forall i in 0..schedule.length() => forall j in 0..schedule[i].length() => schedule[i][j].value.index < count
+}
+
+internal type Definition =
+  | Pinned(type: scalar.Scalar)
+  | StackAddress(offset: frame_layout.Offset)
+  | StaticAddress(target: view symbol.Referent, offset: UInt64)
+  | Pure(operation: view ssa.Operation)
+  invariant match self {
+    Pure(operation) => !(operation is SlotAddress(_) | SymbolAddress(..))
+    _ => true
+  }
+
+internal type Users(is_shared: Bool, needs_register: Bool)
+
+internal transparent proof fn are_known_values(table: value_table.ValueTable[ssa.ValueId], count: UInt64) -> Bool {
+  forall i in 0..table.entries.length() => table.entries[i] is Some(value) ==> value.index < count
+}
+
+internal transparent proof fn are_known_sources(table: value_table.ValueTable[FlagSource], count: UInt64) -> Bool {
+  forall i in 0..table.entries.length() =>
+    table.entries[i] is Some(source) ==> (forall value: ssa.ValueId in source => value.index < count)
+}
+
+internal type Values(
+  definitions: List[Definition],
+  roots: List[ssa.ValueId],
+  checked_products: value_table.ValueTable[ssa.ValueId],
+  users: value_table.ValueTable[Users],
+  flag_sources: value_table.ValueTable[FlagSource],
+)
+  invariant roots.length() == definitions.length() && users.entries.length() == definitions.length()
+  invariant checked_products.entries.length() == definitions.length()
+  invariant flag_sources.entries.length() == definitions.length()
+  invariant are_known_values(checked_products, count: definitions.length())
+  invariant are_known_sources(flag_sources, count: definitions.length())
+  invariant forall i in 0..roots.length() => roots[i].index <= i
+  invariant forall i in 0..definitions.length() =>
+    definitions[i] is Pure(operation) ==> ssa.operation_refers_below(operation, count: i)
+
+internal fn Values.count(self) -> UInt64
+  ensures result == self.definitions.length()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.definitions.length()
+}
+
+internal transparent proof fn Values.knows(self, value: ssa.ValueId) -> Bool {
+  value.index < self.definitions.length()
+}
+
+internal fn find_alias(operation: ssa.Operation) -> Option[ssa.ValueId] {
+  match operation {
+    Convert(conversion: ZeroExtend(source, target) | TruncateInteger(source, target), value) if source.bytes()
+      <= target.bytes() => Some(value)
+    Convert(conversion: SignExtend(source, target), value) if source == target => Some(value)
+    Convert(conversion: FloatToFloat(source, target), value) if source == target => Some(value)
+    Convert(conversion: PointerToInteger | IntegerToPointer, value) => Some(value)
+    _ => None
+  }
+}
+
+internal fn define_values(
+  function: view function_lowering.LoweredFunction,
+  slots: List[frame_layout.Offset],
+  checked_products: own value_table.ValueTable[ssa.ValueId],
+) -> Values
+  requires slots.length() == function.header().slots.length()
+  requires checked_products.entries.length() == function.values().length()
+  requires are_known_values(checked_products, count: function.values().length())
+  ensures result.count() == function.values().length()
+{
+  let header = function.header()
+  let values = function.values()
+  let roots = renaming.resolve_roots(values, renamed_operand: find_alias)
+  var definitions: List[Definition] = []
+  for index in 0..values.length()
+    invariant definitions.length() == index
+    invariant forall i in 0..index =>
+      definitions[i] is Pure(operation) ==> ssa.operation_refers_below(operation, count: i)
+  {
+    mut definitions.push(match values[index] {
+      Parameter(_) | Output(_) => Definition.Pinned(lowered_forms.type_of(values, ssa.ValueId(index)))
+      Computed(SlotAddress(slot)) => Definition.StackAddress(offset: slots[slot.index])
+      Computed(SymbolAddress(referent, offset)) => Definition.StaticAddress(target: header.referent(referent), offset)
+      Computed(operation) => Definition.Pure(operation)
+    })
+  }
+  Values(
+    own definitions,
+    own roots,
+    own checked_products,
+    users: value_table.ValueTable.over(values.length()),
+    flag_sources: value_table.ValueTable.over(values.length()),
+  )
+}
+
+internal fn Values.root(self, value: ssa.ValueId) -> ssa.ValueId
+  requires self.knows(value)
+  ensures result.index <= value.index
+  cost allocations == 0
+{
+  self.roots[value.index]
+}
+
+internal fn Values.product_of(self, check: ssa.ValueId) -> Option[ssa.ValueId]
+  requires self.knows(check)
+  ensures result is Some(product) ==> self.knows(product)
+{
+  copy self.checked_products.get(self.root(check))
+}
+
+internal fn Values.definition(self, value: ssa.ValueId) -> view Definition
+  requires self.knows(value)
+  ensures result is Pure(operation) ==> ssa.operation_refers_below(operation, count: value.index)
+  cost allocations == 0
+{
+  self.definitions[self.root(value).index]
+}
+
+internal fn Values.operation(self, value: ssa.ValueId) -> Option[view ssa.Operation]
+  requires self.knows(value)
+  ensures result is Some(operation) ==>
+    ssa.operation_refers_below(operation, count: value.index)
+      && ssa.operation_refers_below(operation, count: self.definitions.length())
+  cost allocations == 0
+{
+  match self.definition(value) {
+    Pure(operation) => Some(operation)
+    Pinned(_) | StackAddress(_) | StaticAddress(..) => None
+  }
+}
+
+internal fn Values.integer_constant(self, value: ssa.ValueId) -> Option[UInt64]
+  requires self.knows(value)
+  cost allocations == 0
+{
+  match self.operation(value) {
+    Some(Constant(type: Integer(_) | Pointer, bits)) => Some(bits)
+    _ => None
+  }
+}
+
+internal fn Values.type_of(self, value: ssa.ValueId) -> scalar.Scalar
+  requires self.knows(value)
+  cost allocations == 0
+{
+  match self.definitions[value.index] {
+    Pinned(type) => type
+    StackAddress(_) | StaticAddress(..) => scalar.Scalar.Pointer
+    Pure(operation) => operation.result()
+  }
+}
+
+internal fn Values.record_user(mut self, value: ssa.ValueId, needs_register: Bool)
+  requires self.knows(value)
+  ensures identical(self.definitions, old(self.definitions)) && self.count() == old(self.count())
+{
+  let root = self.root(value)
+  let users = match self.users.get(root) {
+    Some(earlier) => Users(is_shared: true, needs_register: earlier.needs_register || needs_register)
+    None => Users(is_shared: false, needs_register)
+  }
+  mut self.users.insert(root, users)
+}
+
+internal fn Values.flag_source(self, condition: ssa.ValueId) -> Option[view FlagSource]
+  requires self.knows(condition)
+  ensures result is Some(source) ==> (forall value: ssa.ValueId in source => self.knows(value))
+  cost allocations == 0
+{
+  self.flag_sources.get(self.root(condition))
+}
+
+internal fn Values.has_one_user(self, value: ssa.ValueId) -> Bool
+  requires self.knows(value)
+{
+  self.users.get(self.root(value)) is Some(users) && !users.is_shared
+}
+
+internal fn Values.has_only_conditional_users(self, value: ssa.ValueId) -> Bool
+  requires self.knows(value)
+{
+  self.users.get(self.root(value)) is Some(users) && !users.needs_register
+}
+
+internal type Flag =
+  | Carry(is_set: Bool)
+  | SignedOverflow
+  | Difference(comparison: meaning.IntegerComparison, is_reversed: Bool)
+
+internal type FlagSource(
+  arithmetic: ssa.ValueId,
+  is_subtraction: Bool,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  flag: Flag,
+)
+
+internal fn FlagSource.is_carry_in(self) -> Bool
+  cost allocations == 0
+{
+  self.flag is Carry(is_set: true) && !is_narrow(self.width)
+}

@@ -1,0 +1,670 @@
+use standard.binary
+use standard.cryptography
+use standard.environment
+use standard.files
+use standard.hex
+use standard.numbers.integers
+use standard.ordering
+use standard.processes
+use support.platform
+use support.format
+use support.profile
+use support.x86_64_level
+
+public type Compiler(
+  command: String,
+  identity: String,
+  system: platform.System,
+  x86_64_level: x86_64_level.Level,
+  added_flags: List[String],
+  objects_directory: files.Path,
+  touch_time: Option[Instant],
+)
+
+let command_variable: String = "STRAT_CC"
+
+let flags_variable: String = "STRAT_CFLAGS"
+
+let compiler_variables: List[String] = [
+  "CPATH", "C_INCLUDE_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET",
+]
+
+fn environment_variable(name: String) -> Option[String]
+  uses Environment
+{
+  Environment.variable(name).filter(fn(value) { !value.is_empty() })
+}
+
+internal fn path_string(path: files.Path) -> String {
+  match path.text() {
+    Some(text) => copy text
+    None => ""
+  }
+}
+
+fn combine_process_output(output: processes.Output) -> String {
+  var combined = String.from_utf8_lossy(output.output)
+  mut combined.push(String.from_utf8_lossy(output.error_output))
+  combined
+}
+
+fn run_captured(command: own processes.Command) -> Result[processes.Output, SystemError]
+  uses Processes
+{
+  Processes.run((own command)
+    .input(processes.Redirect.Discard)
+    .output(processes.Redirect.Capture)
+    .error_output(processes.Redirect.Capture))
+}
+
+fn identify(command: String) -> Result[String, String]
+  uses Processes
+{
+  match run_captured(processes.Command.new(command).argument("--version")) {
+    Ok(output) => {
+      if output.status.is_success() {
+        let version = String.from_utf8_lossy(output.output)
+        Ok("${version.trim()}\n${command}")
+      } else {
+        Err("${command} --version failed")
+      }
+    }
+    Err(_) => Err("cannot run ${command}")
+  }
+}
+
+internal fn Compiler.query(self, arguments: List[String]) -> Result[String, String]
+  uses Processes
+{
+  match run_captured(processes.Command.new(self.command).arguments(self.added_flags).arguments(arguments)) {
+    Ok(output) if output.status.is_success() => Ok(copy String.from_utf8_lossy(output.output).trim())
+    Ok(output) => Err(combine_process_output(output))
+    Err(error) => Err("cannot run ${self.command}: ${format.system_error(error)}")
+  }
+}
+
+internal fn Compiler.find_software_development_kit(self) -> Result[String, String]
+  uses Processes
+{
+  if self.added_flags.find_index(fn(flag) { flag == "-isysroot" }) is Some(index)
+    && self.added_flags.get(index + 1) is Some(root)
+  {
+    return Ok(copy root)
+  }
+  match run_captured(processes.Command.new("xcrun").argument("--show-sdk-path")) {
+    Ok(output) if output.status.is_success() => Ok(copy String.from_utf8_lossy(output.output).trim())
+    _ => Err("xcrun finds no macOS SDK; name one with `-isysroot` in ${flags_variable}")
+  }
+}
+
+fn show_compiler_variables() -> String
+  uses Environment
+{
+  var shown = ""
+  for name in compiler_variables {
+    if environment_variable(name) is Some(value) { mut shown.push("\n${name}=${value}") }
+  }
+  own shown
+}
+
+fn split_flags(text: String) -> Result[List[String], String] {
+  match processes.split_shell_words(text) {
+    Ok(flags) => Ok(own flags)
+    Err(error) => Err("${flags_variable} has ${format.shell_words_error(error)}")
+  }
+}
+
+fn name_clang_target(system: platform.System) -> String {
+  match system.os, system.architecture {
+    Linux, X8664 => "x86_64-linux-gnu"
+    Linux, Arm64 => "aarch64-linux-gnu"
+    Macos, X8664 => "x86_64-apple-macos12"
+    Macos, Arm64 => "arm64-apple-macos12"
+  }
+}
+
+fn cross_compilation_flags(host: platform.System, system: platform.System) -> List[String] {
+  if host == system { [] } else { ["--target=${name_clang_target(system)}"] }
+}
+
+fn find_added_flags() -> Result[List[String], String]
+  uses Environment
+{
+  match environment_variable(flags_variable) {
+    Some(flags) => split_flags(flags)
+    None => Ok([])
+  }
+}
+
+fn find_with_objects(
+  requested_system: Option[platform.System],
+  x86_64_level: x86_64_level.Level,
+  objects_directory: files.Path,
+  touch_time: Option[Instant],
+) -> Result[Compiler, String]
+  uses Environment, Processes
+{
+  let host = platform.from_platform(Environment.platform())?
+  let system = requested_system.unwrap_or(host)
+  var added_flags = cross_compilation_flags(host, system)
+  mut added_flags.append(find_added_flags()?)
+  let candidates: List[String] = match environment_variable(command_variable) {
+    Some(command) => [own command]
+    None => ["clang", "cc"]
+  }
+  var errors: List[String] = []
+  for candidate in candidates {
+    match identify(candidate) {
+      Ok(identity) => {
+        return Ok(Compiler(
+          command: copy candidate,
+          identity: "${identity}${show_compiler_variables()}",
+          system: system,
+          x86_64_level: x86_64_level,
+          added_flags: own added_flags,
+          objects_directory: copy objects_directory,
+          touch_time: touch_time,
+        ))
+      }
+      Err(error) => mut errors.push(own error)
+    }
+  }
+  Err("no C compiler found: ${format.join(errors, separator: "; ")}")
+}
+
+public fn find(
+  project_root: files.Path,
+  requested_system: Option[platform.System],
+  x86_64_level: x86_64_level.Level,
+  touch_time: Option[Instant],
+) -> Result[Compiler, String]
+  uses Environment, FileRead, FileWrite, Processes, RunForever
+{
+  let objects_directory = resolve_objects_directory(project_root)
+  files.create_directories(objects_directory).map_error(fn(error) { "could not create objects directory: ${format.system_error(error)}" })?
+  if touch_time is Some(now) {
+    evict_least_recently_used(objects_directory, now, capacity_bytes: object_cache_capacity_bytes)
+  }
+  find_with_objects(requested_system, x86_64_level, objects_directory, touch_time)
+}
+
+fn required_flags() -> List[String]
+  cost time O(1)
+{
+  [
+    "-std=c11",
+    "-Werror=incompatible-pointer-types",
+    "-Werror=int-conversion",
+    "-Werror=implicit-function-declaration",
+    "-fno-strict-aliasing",
+    "-fno-finite-loops",
+    "-ffp-contract=off",
+    "-fno-fast-math",
+    "-fno-trapping-math",
+    "-fno-math-errno",
+    "-fno-common",
+    "-fvisibility=hidden",
+    "-fno-exceptions",
+    "-fno-asynchronous-unwind-tables",
+    "-fPIC",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-fno-omit-frame-pointer",
+    "-mno-omit-leaf-frame-pointer",
+    "-fno-jump-tables",
+    "-fno-lto",
+  ]
+}
+
+fn x86_64_architecture_name(level: x86_64_level.Level) -> view String
+  cost time O(1)
+{
+  match level {
+    V1 => "x86-64"
+    V2 => "x86-64-v2"
+    V3 => "x86-64-v3"
+    V4 => "x86-64-v4"
+  }
+}
+
+fn target_flags(system: platform.System, x86_64_level: x86_64_level.Level) -> List[String] {
+  var flags: List[String] = []
+  match system.architecture {
+    X8664 => mut flags.push("-march=${x86_64_architecture_name(x86_64_level)}")
+    Arm64 => {}
+  }
+  match system.os {
+    Linux => mut flags.push("-fstack-clash-protection")
+    Macos => {}
+  }
+  flags
+}
+
+fn profile_flags(build_profile: profile.Profile) -> List[String] {
+  match build_profile {
+    Development => ["-O1"]
+    Release => ["-O3"]
+  }
+}
+
+fn compile_flags(c_compiler: Compiler, build_profile: profile.Profile) -> List[String] {
+  var flags = profile_flags(build_profile)
+  mut flags.append(target_flags(c_compiler.system, x86_64_level: c_compiler.x86_64_level))
+  mut flags.append_items(c_compiler.added_flags)
+  mut flags.append(required_flags())
+  flags
+}
+
+fn write_length_prefixed_text(encoder: mut binary.Encoder, text: String) {
+  let bytes = text.bytes()
+  mut encoder.uint64(bytes.length(), order: binary.ByteOrder.LittleEndian)
+  mut encoder.bytes(bytes)
+}
+
+internal fn combine_digests(first: Array[UInt8, 32], second: Array[UInt8, 32]) -> Array[UInt8, 32] {
+  var encoder = binary.Encoder.new()
+  for index: UInt64 in 0..32 {
+    mut encoder.uint8(first[index])
+  }
+  for index: UInt64 in 0..32 {
+    mut encoder.uint8(second[index])
+  }
+  cryptography.blake3(own encoder.finish())
+}
+
+fn flags_fingerprint(
+  c_compiler: Compiler,
+  build_profile: profile.Profile,
+) -> Array[UInt8, 32] {
+  let flags = compile_flags(c_compiler, build_profile)
+  var encoder = binary.Encoder.new()
+  write_length_prefixed_text(mut encoder, "strat-c-compiler-flags-v2")
+  write_length_prefixed_text(mut encoder, c_compiler.identity)
+  mut encoder.uint64(flags.length(), order: binary.ByteOrder.LittleEndian)
+  for flag in flags {
+    write_length_prefixed_text(mut encoder, flag)
+  }
+  cryptography.blake3(own encoder.finish())
+}
+
+type Stamp(path: String, length: UInt64, modified_nanoseconds: Int64)
+
+type UnitRecord(
+  digest: String,
+  dependencies: List[Stamp],
+  included: List[String],
+  directories: List[String],
+  assembles_files: Bool,
+)
+
+internal type CUnit(name: String, text: List[UInt8], quoted_directory: Option[files.Path])
+
+internal type CompiledUnit(object: List[UInt8], included: List[String], directories: List[String])
+
+internal fn CompiledUnit.includes(self, header: String) -> Bool
+  uses FileRead
+{
+  self.directories.any(fn(directory) {
+    FileRead.resolve(files.Path.new(directory).join(header)) is Ok(path) && self.included.contains(path_string(path))
+  })
+}
+
+fn stamp(path: String) -> Result[Stamp, SystemError]
+  uses FileRead
+{
+  let metadata = FileRead.metadata(files.Path.new(path))?
+  Ok(Stamp(path: copy path, length: metadata.length, modified_nanoseconds: metadata.modified.unix_nanoseconds()))
+}
+
+fn parse_prerequisites(rule: String) -> List[String] {
+  let Some(parts) = rule.split_once(":") else { return [] }
+  let joined = parts.second.replace("\\\n", replacement: " ").replace("\\ ", replacement: "\0")
+  joined.split_whitespace().map(fn(path) {
+    path.replace("\0", replacement: " ").replace("\\#", replacement: "#").replace("$$", replacement: "$")
+  })
+}
+
+type SearchedDirectories(present: List[String], absent: List[String])
+
+let absent_directory: String = "ignoring nonexistent directory \""
+
+let search_list_end: String = "End of search list."
+
+fn parse_searched_directories(report: String) -> Option[SearchedDirectories] {
+  var searched = SearchedDirectories(present: [], absent: [])
+  var is_listing = false
+  for line in report.lines() {
+    if line == search_list_end { return Some(own searched) }
+    if line.starts_with("#include ") {
+      is_listing = true
+    } else if line.strip_prefix(absent_directory) is Some(quoted) {
+      mut searched.absent.push(copy quoted.strip_suffix("\"").unwrap_or(quoted))
+    } else if is_listing && line.strip_prefix(" ") is Some(directory) {
+      mut searched.present.push(copy directory.strip_suffix(" (framework directory)").unwrap_or(directory))
+    }
+  }
+  None
+}
+
+fn list_named_directories(text: List[UInt8]) -> Set[String] {
+  var directories: Set[String] = []
+  var opened: Option[UInt64] = None
+  var last_slash: Option[UInt64] = None
+  for index, byte in text.enumerate() {
+    match byte {
+      UInt8"/" => last_slash = Some(index)
+      UInt8"\"" | UInt8"<" | UInt8">" | UInt8"\n" => {
+        let closes = byte == UInt8"\"" || byte == UInt8">"
+        if closes && opened is Some(start) && last_slash is Some(slash) && start < slash && slash < text.length()
+          && String.from_utf8(copy text[start..slash]) is Ok(directory)
+        {
+          mut directories.insert(own directory)
+        }
+        opened = if byte == UInt8"\"" || byte == UInt8"<" { Some(index + 1) } else { None }
+        last_slash = None
+      }
+      _ => {}
+    }
+  }
+  own directories
+}
+
+fn find_nearest_present(path: files.Path) -> files.Path
+  uses FileRead, RunForever
+{
+  var nearest = copy path
+  while !files.is_present(nearest) {
+    let Some(parent) = nearest.parent() else { return own nearest }
+    nearest = own parent
+  }
+  own nearest
+}
+
+fn list_watched_paths(searched: SearchedDirectories, included: List[String], named: Set[String]) -> Set[String]
+  uses FileRead, RunForever
+{
+  var starts: Set[files.Path] = []
+  for directories in [searched.present, searched.absent] {
+    for directory in directories { mut starts.insert(files.Path.new(".").join(directory)) }
+  }
+  for path in included {
+    if files.Path.new(".").join(path).parent() is Some(directory) { mut starts.insert(own directory) }
+  }
+  var watched: Set[String] = []
+  for start in starts {
+    mut watched.insert(path_string(find_nearest_present(start)))
+    for directory in named { mut watched.insert(path_string(find_nearest_present(start.join(directory)))) }
+  }
+  own watched
+}
+
+fn list_dependencies(
+  included: List[String], searched: SearchedDirectories, unit: CUnit,
+) -> Result[List[Stamp], SystemError]
+  uses FileRead, RunForever
+{
+  var named = list_named_directories(unit.text)
+  var dependencies: List[Stamp] = []
+  for path in included {
+    for directory in list_named_directories(FileRead.read(files.Path.new(path))?) { mut named.insert(copy directory) }
+    mut dependencies.push(stamp(path)?)
+  }
+  for path in list_watched_paths(searched, included, named) { mut dependencies.push(stamp(path)?) }
+  Ok(own dependencies)
+}
+
+type Build(
+  c_compiler: view Compiler,
+  build_profile: profile.Profile,
+  unit: view CUnit,
+  directory: files.Path,
+  source: files.Path,
+)
+
+fn describe_failure(c_compiler: Compiler, error: SystemError) -> String {
+  "cannot run ${c_compiler.command}: ${format.system_error(error)}"
+}
+
+fn Build.command(self) -> processes.Command {
+  let mapped = "-ffile-prefix-map=${path_string(self.directory)}/="
+  let command = processes.Command.new(self.c_compiler.command)
+    .arguments(compile_flags(self.c_compiler, self.build_profile))
+    .argument(mapped)
+  match self.unit.quoted_directory {
+    Some(quoted) => (own command)
+      .arguments(["-iquote", path_string(quoted), "-ffile-prefix-map=${path_string(quoted)}/="])
+    None => own command
+  }
+}
+
+fn Build.run(self, action: List[String]) -> Result[List[UInt8], String]
+  uses FileWrite, Processes
+{
+  FileWrite.write(self.source, contents: self.unit.text).map_error(fn(error) {
+    "cannot write ${path_string(self.source)}: ${format.system_error(error)}"
+  })?
+  let output = run_captured(self.command().arguments(action).argument(path_string(self.source)))
+    .map_error(fn(error) { describe_failure(self.c_compiler, error) })?
+  if !output.status.is_success() {
+    return Err("${self.unit.name} does not compile:\n${combine_process_output(output)}")
+  }
+  Ok(copy output.output)
+}
+
+fn Build.find_searched_directories(self) -> Result[SearchedDirectories, String]
+  uses Processes
+{
+  let command = self.command().arguments(["-E", "-v", "-x", "c", "/dev/null"]).variable("LC_ALL", value: "C")
+  let output = run_captured(own command).map_error(fn(error) { describe_failure(self.c_compiler, error) })?
+  parse_searched_directories(String.from_utf8_lossy(output.error_output)).ok_or_else(fn() {
+    "${self.c_compiler.command} does not list the directories that it searches for headers"
+  })
+}
+
+fn relocate_line_markers(preprocessed: List[UInt8], directories: List[files.Path]) -> List[UInt8] {
+  var relocated: List[UInt8] = List.with_capacity(preprocessed.length() + 1)
+  for line in preprocessed.split(UInt8"\n") {
+    if line.starts_with("# ".bytes()) && String.from_utf8(copy line) is Ok(written) {
+      var marker = own written
+      for directory in directories { marker = marker.replace("\"${path_string(directory)}/", replacement: "\"") }
+      mut relocated.append_items(marker.bytes())
+    } else {
+      mut relocated.append_items(line)
+    }
+    mut relocated.push(UInt8"\n")
+  }
+  own relocated
+}
+
+fn names_assembled_file(preprocessed: List[UInt8]) -> Bool {
+  let text = String.from_utf8_lossy(preprocessed).to_ascii_lowercase()
+  text.contains(".incbin") || text.contains(".include")
+}
+
+fn Build.describe(self, record_path: files.Path) -> Result[UnitRecord, String]
+  uses FileRead, FileWrite, Processes, RunForever
+{
+  if FileRead.read(record_path) is Ok(bytes) && binary.decode[UnitRecord](bytes) is Ok(record)
+    && record.dependencies.all(fn(dependency) { stamp(dependency.path) == Ok(copy dependency) })
+  {
+    return Ok(own record)
+  }
+  let rule_path = self.directory.join("unit.d")
+  let preprocessed = self.run(["-E", "-MD", "-MF", path_string(rule_path)])?
+  let searched = self.find_searched_directories()?
+  let explain = fn(error: own SystemError) {
+    "cannot read the files that ${self.unit.name} includes: ${format.system_error(error)}"
+  }
+  let rule = FileRead.read_text(rule_path).map_error(explain)?
+  let source = path_string(self.source)
+  let included = parse_prerequisites(rule).filter(fn(path) { path != source })
+  let dependencies = list_dependencies(included, searched, self.unit).map_error(explain)?
+  var resolved: List[String] = []
+  for path in included { mut resolved.push(path_string(FileRead.resolve(files.Path.new(path)).map_error(explain)?)) }
+  var mapped = [copy self.directory]
+  if self.unit.quoted_directory is Some(quoted) { mut mapped.push(copy quoted) }
+  let record = UnitRecord(
+    digest: hex.encode(cryptography.blake3(relocate_line_markers(preprocessed, mapped))[..]),
+    own dependencies,
+    included: own resolved,
+    directories: copy searched.present,
+    assembles_files: names_assembled_file(preprocessed),
+  )
+  let partial_record = self.directory.join("unit.record")
+  if FileWrite.write(partial_record, contents: binary.encode(record)) is Ok(_) {
+    let _ = FileWrite.rename(partial_record, to: record_path)
+  }
+  Ok(own record)
+}
+
+fn Build.compile(self) -> Result[files.Path, String]
+  uses FileWrite, Processes
+{
+  let object = self.directory.join("unit.o")
+  let _ = self.run(["-c", "-o", path_string(object)])?
+  Ok(own object)
+}
+
+fn read_object(path: files.Path) -> Result[List[UInt8], String]
+  uses FileRead
+{
+  FileRead.read(path).map_error(fn(error) { "cannot read ${format.path(path)}: ${format.system_error(error)}" })
+}
+
+fn Build.place(self, object: files.Path) -> Result[List[UInt8], String]
+  uses FileRead, FileWrite, Processes
+{
+  if FileRead.read(object) is Ok(bytes) && !bytes.is_empty() { return Ok(own bytes) }
+  let compiled = self.compile()?
+  let bytes = read_object(compiled)?
+  FileWrite.rename(compiled, to: object).map_error(fn(error) { "cannot place ${path_string(object)}: ${format.system_error(error)}" })?
+  Ok(own bytes)
+}
+
+fn Build.finish(self, fingerprint: Array[UInt8, 32]) -> Result[CompiledUnit, String]
+  uses FileRead, FileWrite, Processes, RunForever
+{
+  let c_compiler = self.c_compiler
+  let quoted = match self.unit.quoted_directory {
+    Some(directory) => path_string(directory)
+    None => ""
+  }
+  let source_key = combine_digests(combine_digests(fingerprint, cryptography.blake3(quoted.bytes())), cryptography.blake3(self.unit.text))
+  let record_path = c_compiler.objects_directory.join("${hex.encode(source_key[..])}.unit")
+  let record = self.describe(record_path)?
+  let object_key = hex.encode(combine_digests(fingerprint, cryptography.blake3(record.digest.bytes()))[..])
+  let kept = c_compiler.objects_directory.join("${object_key}.o")
+  let object = if record.assembles_files { read_object(self.compile()?)? } else { self.place(kept)? }
+  if c_compiler.touch_time is Some(time) {
+    for used in [own kept, own record_path] { let _ = FileWrite.set_modified(used, time) }
+  }
+  Ok(CompiledUnit(own object, included: copy record.included, directories: copy record.directories))
+}
+
+internal fn Compiler.compile_unit(self, build_profile: profile.Profile, unit: CUnit) -> Result[CompiledUnit, String]
+  uses Environment, FileRead, FileWrite, Processes, RunForever
+{
+  files.create_directories(self.objects_directory).map_error(fn(error) {
+    "cannot create objects directory: ${format.system_error(error)}"
+  })?
+  let fingerprint = flags_fingerprint(self, build_profile)
+  let build_directory = claim_build_directory(self.objects_directory)?
+  let build = Build(
+    c_compiler: self, build_profile, unit, directory: copy build_directory, source: build_directory.join("unit.c"),
+  )
+  let outcome = build.finish(fingerprint)
+  let _ = files.remove_all(build_directory)
+  own outcome
+}
+
+fn claim_build_directory(objects_directory: files.Path) -> Result[files.Path, String]
+  uses Environment, FileWrite
+{
+  let process_identifier = Environment.platform().process_identifier
+  for index in 0..UInt64.maximum {
+    let directory = objects_directory.join("build.${process_identifier}.${index}")
+    match FileWrite.create_directory(directory) {
+      Ok(_) => return Ok(own directory)
+      Err(AlreadyExists) => {}
+      Err(error) => return Err("cannot create ${path_string(directory)}: ${format.system_error(error)}")
+    }
+  }
+  Err("every build directory of process ${process_identifier} exists in ${path_string(objects_directory)}")
+}
+
+let eviction_marker_name: String = "eviction"
+
+let object_cache_capacity_bytes: UInt64 = 4_294_967_296
+
+type CacheEntry(path: files.Path, is_directory: Bool, length: UInt64, modified: Instant)
+
+fn resolve_objects_directory(project_root: files.Path) -> files.Path
+  uses Environment
+{
+  match Environment.location(environment.Location.Cache) {
+    Some(cache_root) => cache_root.join("strat").join("objects")
+    None => project_root.join("_build").join("driver").join("objects")
+  }
+}
+
+fn evict_least_recently_used(
+  objects_directory: files.Path,
+  now: Instant,
+  capacity_bytes: UInt64,
+)
+  uses FileRead, FileWrite, RunForever
+{
+  let Some(hour_ago) = now.checked_subtract(Duration.hours(1)) else {
+    return
+  }
+  let marker = objects_directory.join(eviction_marker_name)
+  if FileRead.metadata(marker) is Ok(metadata) && hour_ago < metadata.modified && metadata.modified <= now {
+    return
+  }
+  if FileWrite.write_text(marker, contents: "") is Err(_) || FileWrite.set_modified(marker, time: now) is Err(_) {
+    return
+  }
+  var entries = list_cache_entries(objects_directory)
+  mut entries.sort_by(fn(first, second) { ordering.compare(second.modified, first.modified) })
+  var remaining_bytes = capacity_bytes
+  var is_full = false
+  for entry in entries {
+    if entry.is_directory {
+      remove_unless_used_since(entry, hour_ago)
+    } else if !is_full && entry.length <= remaining_bytes {
+      remaining_bytes -= entry.length
+    } else {
+      is_full = true
+      remove_unless_used_since(entry, hour_ago)
+    }
+  }
+}
+
+fn remove_unless_used_since(entry: CacheEntry, cutoff: Instant)
+  uses FileRead, FileWrite, RunForever
+{
+  if entry.modified <= cutoff {
+    let _ = files.remove_all(entry.path)
+  }
+}
+
+fn list_cache_entries(objects_directory: files.Path) -> List[CacheEntry]
+  uses FileRead
+{
+  let Ok(listing) = FileRead.list(objects_directory) else {
+    return []
+  }
+  var entries: List[CacheEntry] = []
+  for item in listing {
+    if item.name == eviction_marker_name {
+      continue
+    }
+    let path = objects_directory.join(item.name)
+    if FileRead.symlink_metadata(path) is Ok(metadata) {
+      mut entries.push(
+        CacheEntry(path: own path, is_directory: metadata.is_directory(), length: metadata.length, modified: metadata.modified),
+      )
+    }
+  }
+  entries
+}

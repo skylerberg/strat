@@ -1,0 +1,240 @@
+use backend.optimization.escapes
+use backend.optimization.value_classes
+use backend.routines
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.footprints
+
+internal type Fill = Copied(target: ssa.ValueId, source: ssa.ValueId, contents: ssa.ValueId) | Several
+
+internal type Buffer(
+  address: ssa.ValueId, repeated: List[ssa.ValueId], region: ssa.RegionId, bytes: Option[UInt64], fill: Option[Fill],
+)
+
+internal type Purpose = ReadStaticData | PlaceInFrame
+
+fn Purpose.tolerates(self, holder: escapes.Holder) -> Bool
+  cost allocations == 0
+{
+  match holder {
+    Comparison | Name => true
+    Borrower => self is PlaceInFrame
+    Keeper | Stranger => false
+  }
+}
+
+internal fn Buffer.starts_at(self, address: ssa.ValueId) -> Bool {
+  self.address == address || self.repeated.contains(address)
+}
+
+internal type Candidates(
+  purpose: Purpose,
+  values: view List[ssa.Value],
+  classes: value_classes.ValueClasses,
+  by_class: Map[UInt64, Buffer],
+  by_region: Map[ssa.RegionId, UInt64],
+  rejected: Set[UInt64],
+)
+
+fn Candidates.reject_value(mut self, value: ssa.ValueId) {
+  mut self.rejected.insert(self.classes.class_of(value))
+}
+
+fn Candidates.reject_contents(mut self, contents: ssa.ValueId) {
+  if ssa.find_region(self.values, contents) is Some(region) && self.by_region.get(region) is Some(class) {
+    mut self.rejected.insert(class)
+  }
+}
+
+fn Candidates.require_own_address(mut self, address: ssa.ValueId, contents: ssa.ValueId) {
+  let class = self.classes.class_of(address)
+  let accessed = match ssa.find_region(self.values, contents) {
+    Some(region) => copy self.by_region.get(region)
+    None => None
+  }
+  if accessed == Some(class) { return }
+  mut self.rejected.insert(class)
+  if accessed is Some(other) { mut self.rejected.insert(other) }
+}
+
+fn Candidates.add(mut self, buffer: own Buffer) {
+  let class = self.classes.class_of(buffer.address)
+  if self.by_region.get(buffer.region) is Some(other) {
+    mut self.rejected.insert(other)
+    mut self.rejected.insert(class)
+  }
+  mut self.by_region.insert(buffer.region, class)
+  if self.by_class.contains_key(class) { mut self.rejected.insert(class) }
+  mut self.by_class.insert(class, own buffer)
+}
+
+fn Candidates.record_fill(mut self, address: ssa.ValueId, fill: Fill) {
+  if self.by_class.get(self.classes.class_of(address)) is Some(_) {
+    let buffer = mut self.by_class[self.classes.class_of(address)]
+    buffer.fill = Some(if buffer.fill is None { fill } else { Fill.Several })
+  }
+}
+
+fn Candidates.require_whole(mut self, address: ssa.ValueId, contents: ssa.ValueId) {
+  mut self.require_own_address(address, contents)
+  let is_whole = self.by_class.get(self.classes.class_of(address)) is Some(buffer) && buffer.starts_at(address)
+  if !is_whole { mut self.reject_value(address) }
+}
+
+internal type Freeing(address: ssa.ValueId, contents: ssa.ValueId)
+
+internal fn find_freeing_call(draft: ssa.Draft, step: ssa.Step) -> Option[Freeing] {
+  let Call(callee, arguments, effects, ..) = step else { return None }
+  if draft.header.find_defined(callee)? != routines.free_buffer { return None }
+  if effects.consumes.length() != 1 || !effects.reads.is_empty() || !writes_only_external(draft, effects.writes) {
+    return None
+  }
+  Some(Freeing(address: copy arguments.first()?, contents: effects.consumes[0]))
+}
+
+fn Candidates.inspect_access(mut self, access: footprints.Access) {
+  match access {
+    Read(contents, memory: Scalar(address, ..) | Block(address, ..)) => mut self.require_own_address(address, contents)
+    Write(contents, memory: Scalar(address, ..) | Block(address, ..)) =>
+      mut self.require_own_address(address, contents.output)
+    Write(contents, memory: Exchanged(first, second, ..)) => {
+      mut self.require_own_address(first, contents.output)
+      mut self.require_own_address(second, contents.output)
+    }
+    Consume(contents, memory: Scalar(address, ..) | Block(address, ..)) => mut self.require_whole(address, contents)
+    Create(memory: Scalar(..) | Block(..), ..) | Begin(_) | End(_) => {}
+    Read(memory: Declared, ..) | Write(memory: Declared, ..) if self.purpose is PlaceInFrame => {}
+    Synchronize(..) | EndSlot(..) | Move(..) | Read(memory: Declared, ..) | Write(memory: Declared, ..)
+    | Create(memory: Declared, ..) | Consume(memory: Declared, ..) | Read(memory: Exchanged(..), ..)
+    | Create(memory: Exchanged(..), ..) | Consume(memory: Exchanged(..), ..) => {
+      for accessed in 0..access.address_count() { mut self.reject_value(access.address(accessed)) }
+      if access.used() is Some(contents) { mut self.reject_contents(contents) }
+      if access.defined() is Some(contents) { mut self.reject_contents(contents) }
+    }
+  }
+}
+
+fn Candidates.reject_freed(mut self, called: signature.Signature, arguments: List[ssa.ValueId]) {
+  for index, argument in arguments.enumerate() {
+    if called.use_of_argument(index) is Freed { mut self.reject_value(argument) }
+  }
+}
+
+fn Candidates.inspect_step(mut self, header: ssa.Header, step: ssa.Step)
+  requires ssa.step_is_declared(header, step)
+{
+  let footprint = footprints.trace(step)
+  for position in 0..footprint.length() { mut self.inspect_access(footprint.access(position)) }
+  match footprint {
+    Single(Write(memory: Scalar(address, ..), ..)) => mut self.record_fill(address, Fill.Several)
+    Single(Write(memory: Exchanged(first, second, ..), ..)) => {
+      mut self.record_fill(first, Fill.Several)
+      mut self.record_fill(second, Fill.Several)
+    }
+    Copying(source: (contents, memory: Block(address: source, ..)), target: (memory: Block(address: target, ..), ..)) =>
+      mut self.record_fill(target, Fill.Copied(target, source, contents))
+    Calling(_) => if step is Call(callee, arguments, ..) { mut self.reject_freed(header.signature(callee), arguments) }
+    Nothing | Single(_) | Copying(..) => {}
+  }
+}
+
+fn Candidates.reject_leaving(mut self, terminator: ssa.Terminator) {
+  for held in terminator.contents() { mut self.reject_contents(held) }
+}
+
+fn Candidates.reject_held(mut self, known: escapes.AddressHolders) {
+  for index in 0..known.value_count() {
+    if !known.holders_of(ssa.ValueId(index)).are_all(fn(holder) { self.purpose.tolerates(holder) }) {
+      mut self.reject_value(ssa.ValueId(index))
+    }
+  }
+}
+
+fn Candidates.reject_merged_slots(mut self, draft: ssa.Draft) {
+  for class, buffer in self.by_class {
+    let own_slot = match draft.values.get(buffer.address.index) {
+      Some(Computed(SlotAddress(slot))) => Some(slot)
+      _ => None
+    }
+    let holds_other_slot = draft.regions.get(buffer.region.index) is Some(shared)
+      && shared.places.any(fn(place) { place.slot() is Some(_) && place.slot() != own_slot })
+    if holds_other_slot { mut self.rejected.insert(class) }
+  }
+}
+
+internal fn writes_only_external(draft: ssa.Draft, writes: List[ssa.Write]) -> Bool {
+  writes.all(fn(write) {
+    ssa.find_region(draft.values, write.output) is Some(region) && draft.regions.get(region.index) is Some(written)
+      && written.places.all(fn(place) { place.root is External })
+  })
+}
+
+fn list_allocations(draft: ssa.Draft) -> List[Buffer] {
+  var buffers: List[Buffer] = []
+  for block in draft.blocks {
+    for step in block.steps {
+      if step is Allocate(address, bytes, contents, ..) && ssa.find_region(draft.values, contents) is Some(region) {
+        mut buffers.push(Buffer(address, repeated: [], region, bytes: ssa.constant_of(draft.values, bytes), fill: None))
+      }
+    }
+  }
+  own buffers
+}
+
+fn find_only_slot(region: ssa.Region) -> Option[ssa.SlotId]
+  cost allocations == 0
+{
+  let Some((root: SlotMemory(slot), ..)) = region.places.first() else { return None }
+  let is_whole = region.places.all(fn(place) {
+    place.root == ssa.RegionRoot.SlotMemory(slot) && !place.path.contains(signature.PathStep.Pointee)
+  })
+  if is_whole { Some(slot) } else { None }
+}
+
+fn list_slots(draft: ssa.Draft) -> List[Buffer] {
+  var regions: Map[ssa.SlotId, List[ssa.RegionId]] = [:]
+  for index, region in draft.regions.enumerate() {
+    if find_only_slot(region) is Some(slot) { mut regions.get_or_insert(slot, default: []).push(ssa.RegionId(index)) }
+  }
+  var addresses: Map[ssa.SlotId, List[ssa.ValueId]] = [:]
+  for index, value in draft.values.enumerate() {
+    if value is Computed(SlotAddress(slot)) { mut addresses.get_or_insert(slot, default: []).push(ssa.ValueId(index)) }
+  }
+  var buffers: List[Buffer] = []
+  for slot, held in regions {
+    let Some(listed) = addresses.get(slot) else { continue }
+    if held.length() != 1 || listed.is_empty() { continue }
+    mut buffers.push(Buffer(address: listed[0], repeated: copy listed[1..], region: held[0], bytes: None, fill: None))
+  }
+  own buffers
+}
+
+internal fn find_private_buffers(function: checker.Function, purpose: Purpose) -> List[Buffer] {
+  let draft = function.draft()
+  var listed = list_allocations(draft)
+  if purpose is ReadStaticData { mut listed.append(list_slots(draft)) }
+  if listed.is_empty() { return [] }
+  let known = escapes.find_address_holders(function)
+  var candidates = Candidates(purpose, values: draft.values, classes: known.group_names(), by_class: [:], by_region: [:], rejected: [])
+  for buffer in own listed { mut candidates.add(own buffer) }
+  mut candidates.reject_held(known)
+  mut candidates.reject_merged_slots(draft)
+  if draft.blocks.first() is Some(entry) { for parameter in entry.parameters { mut candidates.reject_contents(parameter) } }
+  for block in draft.blocks {
+    for step in block.steps {
+      match find_freeing_call(draft, step) {
+        Some(freeing) => mut candidates.require_whole(freeing.address, freeing.contents)
+        None => mut candidates.inspect_step(draft.header, step)
+      }
+    }
+    mut candidates.reject_leaving(block.terminator)
+  }
+  var buffers: List[Buffer] = []
+  for class, buffer in candidates.by_class {
+    if !candidates.rejected.contains(class) { mut buffers.push(copy buffer) }
+  }
+  mut buffers.sort_by_key(fn(buffer) { buffer.address.index })
+  own buffers
+}

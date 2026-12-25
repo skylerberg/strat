@@ -1,0 +1,527 @@
+use backend.claims
+use backend.emission.naming
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.ssa.graph_walks
+use standard.numbers.integers
+
+internal type Step =
+  | Assume(value: ssa.ValueId, claim: claims.Claim)
+  | indirect Trap(output: ssa.ValueId, operation: ssa.TrappingOperation)
+  | Load(output: ssa.ValueId, source: naming.Access)
+  | Store(target: naming.Access, value: ssa.ValueId)
+  | indirect Copy(target: naming.Access, source: naming.Access, bytes: ssa.ValueId)
+  | indirect Exchange(first: naming.Access, second: ssa.ValueId, bytes: ssa.ExchangedBytes)
+  | indirect Allocate(memory: naming.Access, bytes: ssa.ValueId, site: Option[ssa.SiteId])
+  | Adopt(memory: naming.Location, owner: naming.Location)
+  | indirect Free(memory: naming.Access, bytes: ssa.ValueId, site: Option[ssa.SiteId])
+  | Discard(memory: naming.Location)
+  | indirect AccessAtomically(output: ssa.ValueId, target: naming.Access, operation: AtomicOperation)
+  | indirect Call(callee: ssa.Callee, arguments: List[naming.Argument], results: List[naming.CallResult], site: Option[ssa.SiteId])
+
+internal type Ending =
+  | Jump(target: ssa.BlockId, arguments: List[ssa.ValueId])
+  | Branch(condition: ssa.ValueId, yes: ssa.BlockId, no: ssa.BlockId)
+  | Switch(value: ssa.ValueId, cases: List[SwitchTarget], otherwise: ssa.BlockId)
+  | Return(values: List[ssa.ValueId])
+  | Unreachable
+
+internal type SwitchTarget(value: UInt64, target: ssa.BlockId)
+
+internal type Value =
+  | Computed(operation: ssa.Operation)
+  | Parameter(type: scalar.Scalar)
+  | Output(type: scalar.Scalar)
+
+internal type Block(parameters: List[ssa.ValueId], steps: List[Step], ending: Ending)
+
+internal transparent proof fn ending_targets_blocks(ending: Ending, count: UInt64) -> Bool {
+  match ending {
+    Jump(target, ..) => 1 <= target.index && target.index < count
+    Branch(yes, no, ..) => 1 <= yes.index && yes.index < count && 1 <= no.index && no.index < count
+    Switch(cases, otherwise, ..) =>
+      1 <= otherwise.index
+        && otherwise.index < count
+        && (forall i in 0..cases.length() => 1 <= cases[i].target.index && cases[i].target.index < count)
+    Return(_) | Unreachable => true
+  }
+}
+
+internal fn step_names_places(step: Step, counts: naming.NameCounts) -> Bool
+  ensures result
+    == (match step {
+      Assume(..) | Trap(..) => true
+      Load(source, ..) => source.location.is_named(counts)
+      Store(target, ..) | AccessAtomically(target, ..) | Exchange(first: target, ..) => target.location.is_named(counts)
+      Copy(target, source, ..) => target.location.is_named(counts) && source.location.is_named(counts)
+      Allocate(memory, ..) | Free(memory, ..) => memory.location.is_named(counts)
+      Adopt(memory, owner) => memory.is_named(counts) && owner.is_named(counts)
+      Discard(memory) => memory.is_named(counts)
+      Call(arguments, results, ..) => naming.arguments_are_named(arguments, counts.places) && naming.results_are_named(results, counts.places)
+    })
+  cost allocations == 0
+{
+  match step {
+    Assume(..) | Trap(..) => true
+    Load(source, ..) => source.location.is_named(counts)
+    Store(target, ..) | AccessAtomically(target, ..) | Exchange(first: target, ..) => target.location.is_named(counts)
+    Copy(target, source, ..) => target.location.is_named(counts) && source.location.is_named(counts)
+    Allocate(memory, ..) | Free(memory, ..) => memory.location.is_named(counts)
+    Adopt(memory, owner) => memory.is_named(counts) && owner.is_named(counts)
+    Discard(memory) => memory.is_named(counts)
+    Call(arguments, results, ..) => naming.arguments_are_named(arguments, counts.places) && naming.results_are_named(results, counts.places)
+  }
+}
+
+internal fn step_names_calls(header: ssa.Header, step: Step) -> Bool
+  ensures result
+    == (match step {
+      Allocate(site, ..) | Free(site, ..) => header.knows_site(site)
+      Call(callee, arguments, results, site) => header.knows_site(site)
+        && header.knows(callee)
+        && takes(header.signature(callee), arguments.length(), results.length())
+      _ => true
+    })
+  cost allocations == 0
+{
+  match step {
+    Allocate(site, ..) | Free(site, ..) => header.knows_site(site)
+    Call(callee, arguments, results, site) => header.knows_site(site)
+      && header.knows(callee)
+      && takes(header.signature(callee), arguments.length(), results.length())
+    _ => true
+  }
+}
+
+internal fn step_is_declared(names: naming.Names, step: Step) -> Bool
+  ensures result == (step_names_calls(names.header, step) && step_names_places(step, names.counts()))
+  cost allocations == 0
+{
+  step_names_calls(names.header, step) && step_names_places(step, names.counts())
+}
+
+internal theorem named_steps_stay_named(step: Step, before: naming.NameCounts, after: naming.NameCounts)
+  requires before.grow_to(after) && step_names_places(step, before)
+  ensures step_names_places(step, after)
+{
+  if step is Call(arguments, results, ..) {
+    naming.named_arguments_stay_named(arguments, before.places, after.places)
+    naming.named_results_stay_named(results, before.places, after.places)
+  }
+}
+
+internal fn steps_are_declared(names: naming.Names, steps: List[Step]) -> Bool
+  ensures result == (forall i in 0..steps.length() => step_is_declared(names, steps[i]))
+  cost allocations == 0
+{
+  forall i in 0..steps.length() => step_is_declared(names, steps[i])
+}
+
+internal fn names_referent(value: Value, count: UInt64) -> Bool
+  ensures result == (value is Computed(SymbolAddress(referent, ..)) ==> referent.index < count)
+  cost allocations == 0
+{
+  match value {
+    Computed(SymbolAddress(referent, ..)) => referent.index < count
+    _ => true
+  }
+}
+
+internal theorem declared_steps_stay_declared(before: naming.Names, after: naming.Names, steps: List[Step])
+  requires naming.names_extend(before, after) && steps_are_declared(before, steps)
+  ensures steps_are_declared(after, steps)
+{
+  assert forall i in 0..steps.length() =>
+    {
+      assert step_is_declared(before, steps[i])
+      named_steps_stay_named(steps[i], before.counts(), after.counts())
+      step_is_declared(after, steps[i])
+    }
+}
+
+internal theorem named_referents_stay_named(values: List[Value], before: UInt64, after: UInt64)
+  requires before <= after
+  requires forall i in 0..values.length() => names_referent(values[i], count: before)
+  ensures forall i in 0..values.length() => names_referent(values[i], count: after)
+{
+  assert forall i in 0..values.length() =>
+    {
+      assert names_referent(values[i], count: before)
+      names_referent(values[i], count: after)
+    }
+}
+
+internal fn restore_value(value: own Value) -> ssa.Value {
+  match own value {
+    Computed(operation) => ssa.Value.Computed(own operation)
+    Parameter(type) => ssa.Value.Parameter(ssa.ValueType.Scalar(type))
+    Output(type) => ssa.Value.Output(ssa.ValueType.Scalar(type))
+  }
+}
+
+public type Callee =
+  | Declared(function: signature.Function)
+  | Address(address: ssa.ValueId, signature: signature.Signature)
+
+public fn Callee.signature(self) -> view signature.Signature
+  views self
+  ensures match self {
+    Declared(function) => identical(result, function.signature())
+    Address(signature, ..) => identical(result, signature)
+  }
+  cost allocations == 0
+{
+  match self {
+    Declared(function) => function.signature()
+    Address(signature, ..) => signature
+  }
+}
+
+internal fn point_where_named(called: signature.Signature, arguments: List[naming.Argument]) -> Bool
+  ensures result == (forall i in 0..arguments.length() => arguments[i].points_if(called.names_parameter(i)))
+  cost allocations == 0
+{
+  forall i in 0..arguments.length() => arguments[i].points_if(called.names_parameter(i))
+}
+
+internal fn takes(called: signature.Signature, argument_count: UInt64, result_count: UInt64) -> Bool
+  ensures result
+    == (argument_count == called.parameters().length() && result_count == signature.result_count(called.outcome()))
+  cost allocations == 0
+{
+  argument_count == called.parameters().length() && result_count == signature.result_count(called.outcome())
+}
+
+internal fn admits(called: signature.Signature, arguments: List[naming.Argument], result_count: UInt64) -> Bool
+  ensures result == (takes(called, arguments.length(), result_count) && point_where_named(called, arguments))
+  cost allocations == 0
+{
+  takes(called, arguments.length(), result_count) && point_where_named(called, arguments)
+}
+
+public fn accepts(callee: Callee, arguments: List[naming.Argument], result_count: UInt64) -> Bool
+  ensures result == admits(callee.signature(), arguments, result_count)
+  cost allocations == 0
+{
+  admits(callee.signature(), arguments, result_count)
+}
+
+public type AtomicOperation =
+  | Load
+  | Update(operator: ssa.AtomicOperator, value: ssa.ValueId)
+  | CompareExchange(expected: ssa.ValueId, desired: ssa.ValueId)
+
+internal fn Step.operand_count(self) -> UInt64
+  ensures result == (match self {
+      Trap(operation, ..) => operation.operand_count()
+      Load(..) | Store(..) | Free(..) | AccessAtomically(..) => 1
+      Copy(..) | Exchange(..) => 2
+      Assume(..) | Allocate(..) | Adopt(..) | Discard(_) => 0
+      Call(arguments, ..) => arguments.length()
+    })
+  cost time O(1)
+  cost allocations == 0
+{
+  match self {
+    Trap(operation, ..) => operation.operand_count()
+    Load(..) | Store(..) | Free(..) | AccessAtomically(..) => 1
+    Copy(..) | Exchange(..) => 2
+    Assume(..) | Allocate(..) | Adopt(..) | Discard(_) => 0
+    Call(arguments, ..) => arguments.length()
+  }
+}
+
+internal fn Step.operand(self, position: UInt64) -> ssa.ValueId
+  requires position < self.operand_count()
+  cost time O(1)
+  cost allocations == 0
+{
+  match self {
+    Trap(operation, ..) => operation.operand(position)
+    Store(value, ..) => value
+    Load(source: memory, ..) => memory.address
+    Free(memory, ..) => memory.address
+    AccessAtomically(target, ..) => target.address
+    Copy(target, source, ..) => if position == 0 { target.address } else { source.address }
+    Exchange(first, second, ..) => if position == 0 { first.address } else { second }
+    Assume(..) | Allocate(..) | Adopt(..) | Discard(_) => unreachable
+    Call(arguments, ..) => arguments[position].value()
+  }
+}
+
+internal fn list_successors(blocks: List[Block]) -> graph_walks.Rows[UInt64]
+  ensures result.length() == blocks.length()
+{
+  var successors: graph_walks.Rows[UInt64] = graph_walks.Rows.with_capacity(blocks.length())
+  for index in 0..blocks.length()
+    invariant successors.length() == index
+  {
+    blocks[index].ending.append_successors(mut successors)
+    mut successors.end_row()
+  }
+  own successors
+}
+
+internal fn Ending.follow(self, bits: UInt64) -> UInt64
+  cost allocations == 0
+{
+  match self {
+    Jump(target, ..) => target.index
+    Branch(yes, no, ..) => if bits != 0 { yes.index } else { no.index }
+    Switch(cases, otherwise, ..) => match cases.find(fn(case) { case.value == bits }) {
+      Some(case) => case.target.index
+      None => otherwise.index
+    }
+    Return(_) | Unreachable => 0
+  }
+}
+
+internal fn Ending.append_successors(self, successors: mut graph_walks.Rows[UInt64])
+  ensures successors.length() == old(successors).length()
+{
+  match self {
+    Jump(target, ..) => mut successors.push(target.index)
+    Branch(yes, no, ..) => {
+      mut successors.push(yes.index)
+      mut successors.push(no.index)
+    }
+    Switch(cases, otherwise, ..) => {
+      for case in cases
+        invariant successors.length() == old(successors).length()
+      {
+        mut successors.push(case.target.index)
+      }
+      mut successors.push(otherwise.index)
+    }
+    Return(_) | Unreachable => {}
+  }
+}
+
+internal type TargetMap =
+  | Written(targets: view List[ssa.BlockId], count: UInt64)
+  | Inlined(first: UInt64, callee_blocks: UInt64, count: UInt64)
+  | Compacted(renumbered: view List[UInt64], count: UInt64)
+
+internal transparent proof fn TargetMap.result_count(self) -> UInt64 {
+  match self {
+    Written(count, ..) | Inlined(count, ..) | Compacted(count, ..) => count
+  }
+}
+
+internal transparent proof fn TargetMap.knows(self, target: ssa.BlockId) -> Bool {
+  match self {
+    Written(targets, count) =>
+      target.index < targets.length() && 1 <= targets[target.index].index && targets[target.index].index < count
+    Inlined(first, callee_blocks, count) =>
+      1 <= first && 1 <= target.index && target.index < callee_blocks && first + callee_blocks <= count
+    Compacted(renumbered, count) =>
+      target.index < renumbered.length() && 1 <= renumbered[target.index] && renumbered[target.index] < count
+  }
+}
+
+transparent proof fn TargetMap.knows_ending(self, ending: Ending) -> Bool {
+  match ending {
+    Jump(target, ..) => self.knows(target)
+    Branch(yes, no, ..) => self.knows(yes) && self.knows(no)
+    Switch(cases, otherwise, ..) =>
+      self.knows(otherwise) && (forall i in 0..cases.length() => self.knows(cases[i].target))
+    Return(_) | Unreachable => true
+  }
+}
+
+internal fn TargetMap.resolve(self, target: ssa.BlockId) -> ssa.BlockId
+  requires self.knows(target)
+  ensures 1 <= result.index && result.index < self.result_count()
+{
+  match self {
+    Written(targets, ..) => targets[target.index]
+    Inlined(first, ..) => ssa.BlockId(first + target.index - 1)
+    Compacted(renumbered, ..) => ssa.BlockId(renumbered[target.index])
+  }
+}
+
+internal fn Ending.redirect(self, targets: TargetMap, rename: fn(ssa.ValueId) -> ssa.ValueId) -> Ending
+  requires targets.knows_ending(self)
+  ensures ending_targets_blocks(result, targets.result_count())
+{
+  match self {
+    Jump(target, arguments) =>
+      Ending.Jump(target: targets.resolve(target), arguments: arguments.map(fn(argument) { rename(argument) }))
+    Branch(condition, yes, no) =>
+      Ending.Branch(condition: rename(condition), yes: targets.resolve(yes), no: targets.resolve(no))
+    Switch(value, cases, otherwise) => {
+      var redirected: List[SwitchTarget] = List.with_capacity(cases.length())
+      for index in 0..cases.length()
+        invariant redirected.length() == index
+        invariant forall i in 0..redirected.length() =>
+          1 <= redirected[i].target.index && redirected[i].target.index < targets.result_count()
+      {
+        mut redirected.push(SwitchTarget(value: cases[index].value, target: targets.resolve(cases[index].target)))
+      }
+      Ending.Switch(value: rename(value), cases: own redirected, otherwise: targets.resolve(otherwise))
+    }
+    Return(values) => Ending.Return(values.map(fn(value) { rename(value) }))
+    Unreachable => Ending.Unreachable
+  }
+}
+
+internal theorem declared_blocks_stay_declared(before: naming.Names, after: naming.Names, blocks: List[Block])
+  requires naming.names_extend(before, after)
+  requires forall i in 0..blocks.length() => steps_are_declared(before, blocks[i].steps)
+  ensures forall i in 0..blocks.length() => steps_are_declared(after, blocks[i].steps)
+{
+  assert forall i in 0..blocks.length() =>
+    {
+      declared_steps_stay_declared(before, after, blocks[i].steps)
+      steps_are_declared(after, blocks[i].steps)
+    }
+}
+
+internal transparent proof fn sites_are_named(sites: List[Option[ssa.SiteId]], count: UInt64) -> Bool {
+  forall i in 0..sites.length() => sites[i] is Some(mapped) ==> mapped.index < count
+}
+
+internal theorem named_sites_stay_named(sites: List[Option[ssa.SiteId]], before: UInt64, after: UInt64)
+  requires before <= after && sites_are_named(sites, before)
+  ensures sites_are_named(sites, after)
+{}
+
+internal fn Ending.operand_count(self) -> UInt64
+  ensures result == (match self {
+      Jump(arguments, ..) => arguments.length()
+      Return(values) => values.length()
+      Branch(..) | Switch(..) => 1
+      Unreachable => 0
+    })
+  cost time O(1)
+  cost allocations == 0
+{
+  match self {
+    Jump(arguments, ..) => arguments.length()
+    Return(values) => values.length()
+    Branch(..) | Switch(..) => 1
+    Unreachable => 0
+  }
+}
+
+internal fn Ending.operand(self, position: UInt64) -> ssa.ValueId
+  requires position < self.operand_count()
+  cost time O(1)
+  cost allocations == 0
+{
+  match self {
+    Jump(arguments, ..) => arguments[position]
+    Return(values) => values[position]
+    Branch(condition: operand, ..) | Switch(value: operand, ..) => operand
+    Unreachable => unreachable
+  }
+}
+
+internal type SlotAddressOffset(slot: ssa.SlotId, offset: UInt64)
+
+internal fn constant_bits(values: List[Value], value: ssa.ValueId) -> Option[UInt64] {
+  match values.get(value.index) {
+    Some(Computed(Constant(bits, ..))) => Some(bits)
+    _ => None
+  }
+}
+
+internal type AddressParts(base: ssa.ValueId, offset: UInt64)
+
+internal fn split_address(
+  values: List[Value], replacements: Map[ssa.ValueId, ssa.ValueId], address: ssa.ValueId,
+) -> AddressParts
+  decreases address.index
+{
+  if replacements.get(address) is Some(replacement) && replacement.index < address.index {
+    return split_address(values, replacements, replacement)
+  }
+  if values.get(address.index) is Some(Computed(ElementAddress(base, index, stride, offset)))
+    && base.index < address.index
+    && constant_bits(values, index) is Some(bits)
+  {
+    let parts = split_address(values, replacements, base)
+    let distance = integers.wrapping_add(integers.wrapping_multiply(bits, stride), offset.to_unsigned_bits())
+    return AddressParts(base: parts.base, offset: integers.wrapping_add(parts.offset, distance))
+  }
+  AddressParts(base: address, offset: 0)
+}
+
+internal fn locate_in_slot(
+  values: List[Value], replacements: Map[ssa.ValueId, ssa.ValueId], address: ssa.ValueId,
+) -> Option[SlotAddressOffset] {
+  let (base, offset) = split_address(values, replacements, address)
+  match values.get(base.index) {
+    Some(Computed(SlotAddress(slot))) => Some(SlotAddressOffset(slot, offset))
+    _ => None
+  }
+}
+
+internal fn extract_slot_offset(values: List[Value], address: ssa.ValueId) -> Option[SlotAddressOffset] {
+  locate_in_slot(values, replacements: [:], address)
+}
+
+internal fn Value.type(self) -> scalar.Scalar {
+  match self {
+    Computed(operation) => operation.result()
+    Parameter(type) | Output(type) => type
+  }
+}
+
+internal fn Step.rename_places(self, renamed: List[naming.PlaceId]) -> Step
+  ensures forall header: ssa.Header => step_names_calls(header, self) ==> step_names_calls(header, result)
+  ensures forall counts: naming.NameCounts =>
+    naming.are_named(renamed, counts.places)
+      && step_names_places(self, naming.NameCounts(places: renamed.length(), sets: counts.sets)) ==>
+      step_names_places(result, counts)
+{
+  match self {
+    Assume(..) | Trap(..) => copy self
+    Load(output, source) => Step.Load(output, source: source.rename_places(renamed))
+    Store(target, value) => Step.Store(target: target.rename_places(renamed), value)
+    Copy(target, source, bytes) =>
+      Step.Copy(target: target.rename_places(renamed), source: source.rename_places(renamed), bytes)
+    Exchange(first, second, bytes) => Step.Exchange(first: first.rename_places(renamed), second, bytes)
+    Allocate(memory, bytes, site) => Step.Allocate(memory: memory.rename_places(renamed), bytes, site)
+    Adopt(memory, owner) => Step.Adopt(memory: memory.rename_places(renamed), owner: owner.rename_places(renamed))
+    Free(memory, bytes, site) => Step.Free(memory: memory.rename_places(renamed), bytes, site)
+    Discard(memory) => Step.Discard(memory: memory.rename_places(renamed))
+    AccessAtomically(output, target, operation) =>
+      Step.AccessAtomically(output, target: target.rename_places(renamed), operation: copy operation)
+    Call(callee, arguments, results, site) => Step.Call(
+      callee: copy callee,
+      arguments: arguments.map(fn(argument) { argument.rename_places(renamed) }),
+      results: results.map(fn(produced) {
+        naming.CallResult(value: produced.value, places: naming.rename_each_place(renamed, produced.places))
+      }),
+      site,
+    )
+  }
+}
+
+internal fn Step.visit_locations(self, visit: (fn(naming.Location) -> Unit modifies captures)) {
+  match self {
+    Assume(..) | Trap(..) | Call(..) => {}
+    Load(source: access, ..) | Store(target: access, ..) | Allocate(memory: access, ..) | Free(memory: access, ..)
+    | AccessAtomically(target: access, ..) | Exchange(first: access, ..) => visit(access.location)
+    Copy(target, source, ..) => {
+      visit(target.location)
+      visit(source.location)
+    }
+    Adopt(memory, owner) => {
+      visit(memory)
+      visit(owner)
+    }
+    Discard(memory) => visit(memory)
+  }
+}
+
+internal fn Step.visit_call_places(self, visit: (fn(naming.PlaceId) -> Unit modifies captures)) {
+  if self is Call(arguments, results, ..) {
+    for argument in arguments {
+      if argument is Pointing(referents, ..) { for referent in referents { visit(referent.place()) } }
+    }
+    for produced in results { for place in produced.places { visit(place) } }
+  }
+}

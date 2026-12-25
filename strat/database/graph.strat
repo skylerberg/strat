@@ -3,71 +3,77 @@ use database.tables
 use kv
 
 internal type Kind =
-  | Interface
-  | Contract
+  | Signature
   | Body
-  | Reference
-  | ContractReference
-  | Membership
-  | BodyReference
-  | NonAbortingRun
-  | ReferenceClosure
-  | NonAbortingClosure
+  | Member
   | Evaluation
-  | Cost
+  | Reference
+  | ProofContract
+  | ProofBody
+  | ProofEvaluation
+  | ProofCost
 
-internal type Dependency(kind: Kind, target: identity.DefinitionId)
-
-internal let signature_inputs: List[Kind] = [Kind.Interface, Kind.ContractReference]
-
-internal let core_inputs: List[Kind] = [Kind.Interface, Kind.ContractReference, Kind.BodyReference, Kind.Membership]
-
-internal let proof_inputs: List[Kind] = [
-  Kind.Contract, Kind.Body, Kind.ReferenceClosure, Kind.Cost, Kind.NonAbortingClosure,
-]
-
-internal let signature_consumers: List[Kind] = [
-  Kind.Interface, Kind.ContractReference, Kind.BodyReference, Kind.Contract,
-]
-
-internal let execution_inputs: List[Kind] = [
-  Kind.BodyReference, Kind.Evaluation, Kind.Interface, Kind.ContractReference,
-]
-
-internal let declaration_requirements: List[Kind] = [
-  Kind.Interface, Kind.Contract, Kind.Body, Kind.Reference, Kind.ContractReference, Kind.Membership, Kind.BodyReference,
-]
-
-internal let all_kinds: List[Kind] = [
-  Kind.Interface, Kind.Contract, Kind.Body, Kind.Reference, Kind.ContractReference, Kind.Membership, Kind.BodyReference,
-  Kind.NonAbortingRun, Kind.ReferenceClosure, Kind.NonAbortingClosure, Kind.Evaluation, Kind.Cost,
-]
-
-fn Kind.code(self) -> UInt8 {
+fn Kind.bit(self) -> UInt16 {
   match self {
-    Interface => 1
-    Contract => 2
-    Body => 3
-    Reference => 4
-    ContractReference => 5
-    Membership => 6
-    BodyReference => 7
-    NonAbortingRun => 8
-    ReferenceClosure => 9
-    NonAbortingClosure => 10
-    Evaluation => 11
-    Cost => 12
+    Signature => 1
+    Body => 2
+    Member => 4
+    Evaluation => 8
+    Reference => 16
+    ProofContract => 64
+    ProofBody => 128
+    ProofEvaluation => 256
+    ProofCost => 512
   }
 }
 
-fn dependent_prefix(target: identity.StableKey, kind: Kind) -> List[UInt8] {
-  var key = tables.definition_key(target)
-  mut key.push(kind.code())
-  key
+internal type Kinds(bits: UInt16)
+
+internal fn Kinds.of(kinds: List[Kind]) -> Kinds {
+  var bits: UInt16 = 0
+  for kind in kinds { bits = bits | kind.bit() }
+  Kinds(bits)
 }
 
-fn dependent_key(target: identity.StableKey, kind: Kind, source: identity.StableKey) -> List[UInt8] {
-  var key = dependent_prefix(target, kind)
+fn Kinds.union(self, other: Kinds) -> Kinds { Kinds(bits: self.bits | other.bits) }
+
+fn Kinds.difference(self, other: Kinds) -> Kinds { Kinds(bits: self.bits & ~other.bits) }
+
+internal fn Kinds.intersects(self, other: Kinds) -> Bool { (self.bits & other.bits) != 0 }
+
+internal let core_inputs: Kinds = Kinds.of([Kind.Signature, Kind.Body])
+
+internal let proof_inputs: Kinds = Kinds.of([
+  Kind.ProofContract, Kind.ProofBody, Kind.ProofEvaluation, Kind.ProofCost,
+])
+
+internal let interface_consumers: Kinds = Kinds.of([Kind.Signature, Kind.Body, Kind.ProofContract])
+
+internal let termination_inputs: Kinds = core_inputs.union(Kinds.of([Kind.Reference]))
+
+internal let execution_inputs: Kinds = Kinds.of([Kind.Signature, Kind.Body, Kind.Evaluation])
+
+let core_requirements: Kinds = core_inputs.union(Kinds.of([Kind.Member]))
+
+let analysis_requirements: Kinds = Kinds.of([Kind.Reference])
+
+let proof_requirements: Kinds = Kinds.of([Kind.ProofContract, Kind.ProofBody])
+
+fn list_current_kinds(source: identity.StableKey) -> Result[Kinds, kv.Error]
+  uses kv.Read
+{
+  var kinds = core_requirements
+  if tables.read_declaration(source)? is Some((stage: Analyzed, ..)) { kinds = kinds.union(analysis_requirements) }
+  if kv.contains(tables.proofs, key: tables.definition_key(source))? { kinds = kinds.union(proof_requirements) }
+  Ok(kinds)
+}
+
+internal type Dependency(target: identity.StableKey, kinds: Kinds)
+
+internal type Dependent(source: identity.StableKey, kinds: Kinds)
+
+fn dependent_key(target: identity.StableKey, source: identity.StableKey) -> List[UInt8] {
+  var key = tables.definition_key(target)
   mut key.append(tables.definition_key(source))
   key
 }
@@ -78,28 +84,40 @@ internal fn read_dependencies(source: identity.StableKey) -> Result[List[Depende
   Ok(tables.read_row[List[Dependency]](tables.dependencies, key: tables.definition_key(source))?.unwrap_or([]))
 }
 
+internal fn list_dependents(target: identity.StableKey, kinds: Kinds) -> Result[List[Dependent], kv.Error]
+  uses kv.Read
+{
+  var dependents: List[Dependent] = []
+  for entry in tables.list_rows[Kinds](tables.dependents, prefix: tables.definition_key(target))? {
+    let key, stored = own entry
+    if stored.intersects(kinds) {
+      let high, low = tables.read_pair(key, offset: 16)?
+      mut dependents.push(Dependent(source: identity.StableKey(high, low), kinds: stored))
+    }
+  }
+  Ok(own dependents)
+}
+
 fn write_dependencies(
   source: identity.StableKey,
   previous: List[Dependency],
-  current: own List[Dependency],
+  current: Map[identity.StableKey, Kinds],
 ) -> Result[Unit, kv.Error]
   uses kv.Write
 {
-  var updated = own current
-  mut updated.sort_unique()
-  if updated == previous {
-    return Ok(Unit)
-  }
-  let retained = Set.from_elements(copy updated)
-  let stored = Set.from_elements(copy previous)
+  var stored: Map[identity.StableKey, Kinds] = Map.with_capacity(previous.length())
   for dependency in previous {
-    if !retained.contains(dependency) {
-      let _ = kv.Write.delete(tables.dependents, key: dependent_key(dependency.target.stable_key(), dependency.kind, source))?
+    mut stored.insert(dependency.target, value: dependency.kinds)
+    if !current.contains(dependency.target) {
+      let _ = kv.Write.delete(tables.dependents, key: dependent_key(dependency.target, source))?
     }
   }
-  for dependency in updated {
-    if !stored.contains(dependency) {
-      kv.Write.put(tables.dependents, key: dependent_key(dependency.target.stable_key(), dependency.kind, source), value: [])?
+  if stored == current { return Ok(Unit) }
+  var updated: List[Dependency] = List.with_capacity(current.length())
+  for target, kinds in current {
+    mut updated.push(Dependency(target, kinds))
+    if stored.get(target) != Some(kinds) {
+      tables.write_row(tables.dependents, key: dependent_key(target, source), row: kinds)?
     }
   }
   let key = tables.definition_key(source)
@@ -107,126 +125,142 @@ fn write_dependencies(
     let _ = kv.Write.delete(tables.dependencies, key)?
     return Ok(Unit)
   }
+  mut updated.sort()
   tables.write_row(tables.dependencies, key, updated)
 }
 
 internal fn replace_dependencies(
   source: identity.StableKey,
-  roles: List[Kind],
-  added: List[Dependency],
+  replaced: Kinds,
+  added: List[(Kind, List[identity.DefinitionId])],
 ) -> Result[Unit, kv.Error]
   uses kv.Read, kv.Write
 {
   let previous = read_dependencies(source)?
-  var current = previous.filter(fn(dependency) { !roles.contains(dependency.kind) })
-  mut current.append_items(added)
-  write_dependencies(source, previous, own current)
+  var current: Map[identity.StableKey, Kinds] = Map.with_capacity(previous.length())
+  for dependency in previous {
+    let retained = dependency.kinds.difference(replaced)
+    if retained.bits != 0 { mut current.insert(dependency.target, value: retained) }
+  }
+  for entry in added {
+    let kind, targets = entry
+    for target in targets {
+      let kinds = mut current.get_or_insert(target.stable_key(), default: Kinds.of([]))
+      kinds = kinds.union(Kinds.of([kind]))
+    }
+  }
+  write_dependencies(source, previous, current)
 }
 
-internal fn remove_dependencies_on(target: identity.StableKey) -> Result[Unit, kv.Error]
+internal fn remove_definition(removed: identity.StableKey) -> Result[Unit, kv.Error]
   uses kv.Read, kv.Write
 {
-  for source in list_sources(tables.definition_key(target))? {
+  let prefix = tables.definition_key(removed)
+  for entry in tables.list_rows[Kinds](tables.dependents, prefix)? {
+    let key, _ = entry
+    let high, low = tables.read_pair(key, offset: 16)?
+    let source = identity.StableKey(high, low)
     let previous = read_dependencies(source)?
-    let current = previous.filter(fn(dependency) { dependency.target.stable_key() != target })
-    write_dependencies(source, previous, own current)?
-  }
-  Ok(Unit)
-}
-
-fn list_sources(prefix: List[UInt8]) -> Result[Set[identity.StableKey], kv.Error]
-  uses kv.Read
-{
-  var sources: Set[identity.StableKey] = []
-  var failure: Option[kv.Error] = None
-  kv.scan_prefix(tables.dependents, prefix, visit: fn(key, _) modifies sources, failure {
-    match tables.read_pair(key, offset: 17) {
-      Ok((high, low)) => {
-        mut sources.insert(identity.StableKey(high, low))
-        kv.Control.Continue
-      }
-      Err(error) => {
-        failure = Some(own error)
-        kv.Control.Stop
-      }
+    var current: Map[identity.StableKey, Kinds] = Map.with_capacity(previous.length())
+    for dependency in previous {
+      if dependency.target != removed { mut current.insert(dependency.target, value: dependency.kinds) }
     }
-  })?
-  match own failure {
-    Some(error) => Err(own error)
-    None => Ok(own sources)
+    write_dependencies(source, previous, current)?
   }
+  write_dependencies(removed, read_dependencies(removed)?, current: [:])
 }
 
-internal fn list_dependents(target: identity.StableKey, kind: Kind) -> Result[Set[identity.StableKey], kv.Error]
-  uses kv.Read
-{
-  list_sources(dependent_prefix(target, kind))
-}
-
-internal fn dependents_of(targets: Set[identity.StableKey], kinds: List[Kind]) -> Result[Set[identity.StableKey], kv.Error]
+internal fn dependents_of(targets: Set[identity.StableKey], kinds: Kinds) -> Result[Set[identity.StableKey], kv.Error]
   uses kv.Read
 {
   var dependents: Set[identity.StableKey] = []
   for target in targets {
-    for kind in kinds {
-      for source in list_dependents(target, kind)? { mut dependents.insert(source) }
-    }
+    for dependent in list_dependents(target, kinds)? { mut dependents.insert(dependent.source) }
   }
   Ok(own dependents)
 }
 
-internal fn reaching(seeds: Set[identity.StableKey], kinds: List[Kind]) -> Result[Set[identity.StableKey], kv.Error]
-  uses kv.Read, RunForever
-{
-  reaching_within(seeds, kinds, includes: fn(_) { Ok(true) })
-}
-
-internal fn reaching_within(
-  seeds: Set[identity.StableKey],
-  kinds: List[Kind],
-  includes: (fn(identity.StableKey) -> Result[Bool, kv.Error] uses kv.Read),
-) -> Result[Set[identity.StableKey], kv.Error]
+internal fn reaching(seeds: Set[identity.StableKey], kinds: Kinds) -> Result[Set[identity.StableKey], kv.Error]
   uses kv.Read, RunForever
 {
   var reached = copy seeds
   var unvisited: List[identity.StableKey] = seeds.map(fn(key) { key })
   while mut unvisited.try_pop() is Some(target) {
-    for kind in kinds {
-      for source in list_dependents(target, kind)? {
-        if !reached.contains(source) && includes(source)? {
-          mut reached.insert(source)
-          mut unvisited.push(source)
-        }
+    for dependent in list_dependents(target, kinds)? {
+      if mut reached.insert_new(dependent.source) { mut unvisited.push(dependent.source) }
+    }
+  }
+  Ok(own reached)
+}
+
+internal fn reachable_among(
+  seeds: Set[identity.StableKey],
+  kinds: Kinds,
+  members: Set[identity.StableKey],
+) -> Result[Set[identity.StableKey], kv.Error]
+  uses kv.Read, RunForever
+{
+  var reached: Set[identity.StableKey] = []
+  var unvisited: List[identity.StableKey] = seeds.map(fn(key) { key })
+  while mut unvisited.try_pop() is Some(source) {
+    for dependency in read_dependencies(source)? {
+      let target = dependency.target
+      if dependency.kinds.intersects(kinds) && members.contains(target) && mut reached.insert_new(target) {
+        mut unvisited.push(target)
       }
     }
   }
   Ok(own reached)
 }
 
-internal fn follow_dependencies(
-  seeds: List[identity.DefinitionId],
-  excluded: Set[identity.DefinitionId],
-  kinds: List[Kind],
-  includes_operations: Bool,
-) -> Result[List[identity.DefinitionId], kv.Error]
+fn follow_dependencies(
+  seeds: List[identity.StableKey],
+  list_kinds: (fn(identity.StableKey) -> Result[Kinds, kv.Error] uses kv.Read),
+  reached: mut Set[identity.StableKey],
+  excluded: Set[identity.StableKey],
+) -> Result[Set[identity.StableKey], kv.Error]
   uses kv.Read, RunForever
 {
-  var reached: Set[identity.DefinitionId] = Set.from_elements(copy seeds)
-  var unvisited = copy seeds
-  while mut unvisited.try_pop() is Some(id) {
-    var targets: List[identity.DefinitionId] = read_dependencies(id.stable_key())?.filter_map(fn(dependency) {
-      if kinds.contains(dependency.kind) { Some(dependency.target) } else { None }
-    })
-    if includes_operations {
-      for member in list_dependents(id.stable_key(), Kind.Membership)? {
-        if tables.read_declaration(member)? is Some(row) { mut targets.push(row.definition_id) }
+  var skipped: Set[identity.StableKey] = []
+  var unvisited: List[identity.StableKey] = []
+  for seed in seeds { if mut reached.insert_new(seed) { mut unvisited.push(seed) } }
+  while mut unvisited.try_pop() is Some(source) {
+    let kinds = list_kinds(source)?
+    for dependency in read_dependencies(source)? {
+      if !dependency.kinds.intersects(kinds) { continue }
+      if excluded.contains(dependency.target) {
+        mut skipped.insert(dependency.target)
+      } else if mut reached.insert_new(dependency.target) {
+        mut unvisited.push(dependency.target)
       }
     }
-    for target in targets {
-      if !excluded.contains(target) && mut reached.insert_new(target) { mut unvisited.push(target) }
-    }
   }
-  var ordered = reached.map(fn(id) { id })
+  Ok(own skipped)
+}
+
+internal fn list_requirements(
+  roots: List[identity.StableKey],
+  compiled: Set[identity.StableKey],
+) -> Result[List[identity.StableKey], kv.Error]
+  uses kv.Read, RunForever
+{
+  let excluded = compiled.difference(Set.from_elements(copy roots))
+  var reached: Set[identity.StableKey] = []
+  let called = follow_dependencies(roots, list_kinds: list_current_kinds, mut reached, excluded)?
+  let _ = follow_dependencies(
+    called.map(fn(key) { key }), list_kinds: fn(_) { Ok(Kinds.of([Kind.Signature])) }, mut reached, excluded: [],
+  )?
+  var ordered = reached.map(fn(key) { key })
+  mut ordered.sort()
+  Ok(own ordered)
+}
+
+internal fn list_run_requirements(roots: List[identity.StableKey]) -> Result[List[identity.StableKey], kv.Error]
+  uses kv.Read, RunForever
+{
+  var reached: Set[identity.StableKey] = []
+  let _ = follow_dependencies(roots, list_kinds: fn(_) { Ok(core_requirements) }, mut reached, excluded: [])?
+  var ordered = reached.map(fn(key) { key })
   mut ordered.sort()
   Ok(own ordered)
 }

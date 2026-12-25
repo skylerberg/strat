@@ -1,45 +1,25 @@
-use codegen.backend
-use codegen.c_compiler
-use codegen.foreign_code
-use compilation
+use test_runs
+use foreign.c_compiler
+use foreign.units
 use compilation.foreign_pass
-use core
 use core.identity
 use database
-use diagnostics.locations
 use driver as driver_module
 use driver.diagnostics as diagnostics_module
 use driver.shown_path
 use driver.status_line
 use driver.test_report
-use kv
-use mir.mir
-use packages.project_diagnostics
+use program_build
+use program_build.preparation
+use program_build.tests as test_program
+use specialization.entries
 use standard.files
 use standard.processes
 use support.format
+use support.platform
 use support.profile
 use support.x86_64_level
 use workspace
-
-fn describe_refusal(definitions: core.Program, refusal: compilation.Refusal) -> String {
-  project_diagnostics.describe(
-    project_diagnostics.Problem.Unshippable(
-      unshippable: refusal.unshippable,
-      location: copy refusal.location,
-      way: refusal.way.map(fn(definition) { definitions.show(definition) }),
-    ),
-  )
-}
-
-fn report_database_error(error: kv.Error) -> ExitCode
-  uses Console, status_line.StatusLine
-{
-  status_line.StatusLine.abandon_stage()
-  status_line.StatusLine.end_table()
-  Console.print_error("error: code database error: ${error.message}\n")
-  driver_module.exit_cannot_run
-}
 
 fn prepare_temporary_program_path(project_root: files.Path, prefix: String) -> Result[files.Path, String]
   uses Environment, FileRead, FileWrite
@@ -49,10 +29,12 @@ fn prepare_temporary_program_path(project_root: files.Path, prefix: String) -> R
   Ok(programs_dir.join("${prefix}-${Environment.platform().process_identifier}"))
 }
 
-internal fn find_c_compiler(project_root: files.Path, x86_64: x86_64_level.Level) -> Result[c_compiler.Compiler, ExitCode]
+internal fn find_c_compiler(
+  project_root: files.Path, requested_system: Option[platform.System], x86_64: x86_64_level.Level,
+) -> Result[c_compiler.Compiler, ExitCode]
   uses Clock, Console, Environment, FileRead, FileWrite, Processes, RunForever, status_line.StatusLine
 {
-  match c_compiler.find(project_root, x86_64, touch_time: Some(Clock.now())) {
+  match c_compiler.find(project_root, requested_system, x86_64, touch_time: Some(Clock.now())) {
     Ok(resolved) => Ok(own resolved)
     Err(message) => {
       status_line.StatusLine.end_table()
@@ -62,101 +44,44 @@ internal fn find_c_compiler(project_root: files.Path, x86_64: x86_64_level.Level
   }
 }
 
-fn with_prepared_lowerer[Output: Storable](
-  project_root: files.Path,
-  x86_64: x86_64_level.Level,
-  foreign_declarations: foreign_pass.Declarations,
-  is_colored: Bool,
-  is_json: Bool,
-  core_definitions: mut core.Program,
-  file_table: mut locations.SourceMap,
-  mir_table: own mir.MirTable,
-  evaluations: own compilation.Evaluations,
-  store: mut database.Store,
-  session: workspace.DatabaseSession,
-  roots: List[identity.DefinitionId],
-  includes_tests: Bool,
-  build_profile: profile.Profile,
-  build: (
-    fn(
-      lowerer: mut backend.Lowerer,
-      compiler: c_compiler.Compiler,
-      foreign_units: List[foreign_code.ForeignUnit],
-      definitions: core.Program,
-      sources: locations.SourceMap,
-    ) -> Result[Output, ExitCode]
-      uses Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, status_line.StatusLine, Tasks
-  ),
-) -> Result[Output, ExitCode]
-  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, status_line.StatusLine, Tasks
+fn report_failure(failure: own preparation.Failure, is_colored: Bool, is_json: Bool) -> driver_module.CommandOutcome
+  uses Console, Panic, status_line.StatusLine
 {
-  let compiler = find_c_compiler(project_root, x86_64)?
-  var run_evaluations = own evaluations
-  var closure = match compilation.load_run_closure(
-    mut core_definitions,
-    mut file_table,
-    own mir_table,
-    mut run_evaluations,
-    mut store,
-    roots,
-    includes_tests,
-  ) {
-    Ok(definitions) => own definitions
-    Err(error) => return Err(report_database_error(error))
-  }
-  let reached_foreign = foreign_declarations.reached(closure.definitions)
-  let foreign_units: List[foreign_code.ForeignUnit] = if reached_foreign.is_empty() {
-    []
-  } else {
-    status_line.StatusLine.show_activity("compiling foreign code")
-    match foreign_pass.compile(mut store, mut file_table, compiler, build_profile, reached_foreign) {
-      Ok(units) => own units
-      Err(Store(error)) => return Err(report_database_error(error))
-      Err(Rejected(reported)) => {
-        status_line.StatusLine.end_table()
-        let rendered = workspace.render_errors(file_table, own reported)
-        diagnostics_module.print_report(sources: rendered.sources, reported: own rendered.diagnostics, is_colored, is_json)
-        return Err(ExitCode.failure)
-      }
+  match own failure {
+    Store(error) => driver_module.CommandOutcome.StoreFailed(own error)
+    Rejected(errors) => {
+      status_line.StatusLine.end_table()
+      diagnostics_module.print_report(sources: errors.sources, reported: own errors.diagnostics, is_colored, is_json)
+      driver_module.CommandOutcome.Exit(ExitCode.failure)
+    }
+    FailedBuild(message) => driver_module.CommandOutcome.Exit(report_build_error(message))
+    Refused(reasons) => {
+      status_line.StatusLine.end_table()
+      for reason in reasons { Console.print_error("${reason}\n") }
+      driver_module.CommandOutcome.Exit(ExitCode.failure)
     }
   }
-  let stored = match compilation.load_stored_code(
-    mut store,
-    compiler.system,
-    core_definitions,
-    mut closure,
-    build_profile,
-    compiler.x86_64_level,
+}
+
+fn report_build_error(message: String) -> ExitCode
+  uses Console, status_line.StatusLine
+{
+  status_line.StatusLine.abandon_stage()
+  status_line.StatusLine.end_table()
+  Console.print_error("error: ${message}\n")
+  ExitCode.failure
+}
+
+fn build_prepared(
+  store: mut database.Store, prepared: own preparation.Prepared, c_compiler: c_compiler.Compiler,
+  output: program_build.Output,
+) -> Result[Unit, preparation.Failure]
+  uses Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, status_line.StatusLine, Tasks
+{
+  program_build.build_executable(
+    mut store, own prepared, c_compiler, output,
     report_progress: fn(progress) { status_line.show_pipeline_progress(progress) },
-  ) {
-    Ok(code) => own code
-    Err(error) => return Err(report_database_error(error))
-  }
-  let checked = match own closure.check(core_definitions, own stored.facts) {
-    Ok(result) => own result
-    Err(_) => return Err(report_database_error(database.corrupt("Mismatched ownership facts")))
-  }
-  let constants = own run_evaluations.into_constants(core_definitions)
-  var lowerer = backend.Lowerer.create(
-    compiler.system,
-    core_definitions,
-    checked.mir_table,
-    checked.wrappers,
-    constants: constants,
-    stored: own stored.fragments,
   )
-  let output = build(mut lowerer, compiler, foreign_units, core_definitions, file_table)?
-  match compilation.persist_lowered(
-    mut store,
-    core_definitions,
-    checked.mir_table,
-    lowerer,
-    stored.state,
-    report_progress: fn(progress) { status_line.show_pipeline_progress(progress) },
-  ) {
-    Ok(_) => Ok(own output)
-    Err(error) => Err(report_database_error(error))
-  }
 }
 
 internal fn build_main(
@@ -164,91 +89,40 @@ internal fn build_main(
   foreign_declarations: foreign_pass.Declarations,
   is_colored: Bool,
   is_json: Bool,
+  requested_system: Option[platform.System],
   x86_64: x86_64_level.Level,
-  core_definitions: mut core.Program,
-  file_table: mut locations.SourceMap,
-  mir_table: own mir.MirTable,
-  evaluations: own compilation.Evaluations,
+  checked: own preparation.Checked,
   store: mut database.Store,
-  session: workspace.DatabaseSession,
   main: identity.DefinitionId,
-  proof_graph: compilation.ProofGraph,
   build_profile: profile.Profile,
   output_path: Option[files.Path],
-  is_kept: Bool,
-) -> Result[files.Path, ExitCode]
+) -> Result[files.Path, driver_module.CommandOutcome]
   uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, status_line.StatusLine, Tasks
 {
-  with_prepared_lowerer(
-    project_root,
-    x86_64,
-    foreign_declarations,
-    is_colored,
-    is_json,
-    mut core_definitions,
-    mut file_table,
-    own mir_table,
-    own evaluations,
-    mut store,
-    session,
-    roots: [main],
-    includes_tests: false,
-    build_profile,
-    build: fn(lowerer, compiler, foreign_units, definitions, sources) {
-      let program = match mut lowerer.link_program(main, fn(progress) { status_line.show_backend_progress(progress) }) {
-        Ok(linked) => own linked
-        Err(message) => {
-          status_line.StatusLine.abandon_stage()
-          status_line.StatusLine.end_table()
-          Console.print_error("error: ${message}\n")
-          return Err(ExitCode.failure)
-        }
+  let c_compiler = find_c_compiler(project_root, requested_system, x86_64).map_error(fn(code) { driver_module.CommandOutcome.Exit(code) })?
+  let started = entries.Entries.Program(main)
+  let prepared = match preparation.prepare(
+    mut store, own checked, c_compiler, build_profile, own started, compiled_foreign: [],
+    remaining_foreign: foreign_declarations, report_progress: fn(progress) { status_line.show_pipeline_progress(progress) },
+  ) {
+    Ok(loaded) => own loaded
+    Err(failure) => return Err(report_failure(own failure, is_colored, is_json))
+  }
+  let program_path = match output_path {
+    Some(requested) => copy requested
+    None => match prepare_temporary_program_path(project_root, prefix: "program") {
+      Ok(temporary) => own temporary
+      Err(message) => {
+        let _ = report_build_error(message)
+        return Err(driver_module.CommandOutcome.Exit(driver_module.exit_cannot_run))
       }
-      if build_profile is Release {
-        let refusals = compilation.list_refusals(
-          lowerer.trace_program(fn(site) { compilation.resolve_position(sources, site) }, program),
-          proof_graph,
-        )
-        if !refusals.is_empty() {
-          status_line.StatusLine.end_table()
-          for refusal in refusals {
-            Console.print_error("${describe_refusal(definitions, refusal)}\n")
-          }
-          return Err(ExitCode.failure)
-        }
-      }
-      let program_path = match output_path {
-        Some(requested_path) => copy requested_path
-        None => match prepare_temporary_program_path(project_root, prefix: "program") {
-          Ok(temporary_path) => own temporary_path
-          Err(message) => {
-            status_line.StatusLine.end_table()
-            Console.print_error("error: ${message}\n")
-            return Err(driver_module.exit_cannot_run)
-          }
-        }
-      }
-      match backend.build_program(
-        lowerer,
-        fn(site) { Some(compilation.resolve_position(sources, site)) },
-        compiler,
-        foreign_units,
-        build_profile,
-        own program,
-        program_path,
-        is_kept,
-        report_progress: fn(progress) { status_line.show_backend_progress(progress) },
-      ) {
-        Ok(_) => Ok(own program_path)
-        Err(message) => {
-          status_line.StatusLine.abandon_stage()
-          status_line.StatusLine.end_table()
-          Console.print_error("error: ${message}\n")
-          Err(ExitCode.failure)
-        }
-      }
-    },
-  )
+    }
+  }
+  let output = program_build.Output(path: copy program_path, build_profile)
+  match build_prepared(mut store, own prepared, c_compiler, output) {
+    Ok(_) => Ok(own program_path)
+    Err(failure) => Err(report_failure(own failure, is_colored, is_json))
+  }
 }
 
 internal fn read_nonempty_variable(name: String) -> Option[String]
@@ -304,54 +178,35 @@ internal fn run_install_command(
   foreign_declarations: foreign_pass.Declarations,
   is_colored: Bool,
   x86_64: x86_64_level.Level,
-  core_definitions: mut core.Program,
-  file_table: mut locations.SourceMap,
-  mir_table: own mir.MirTable,
-  evaluations: own compilation.Evaluations,
+  checked: own preparation.Checked,
   store: mut database.Store,
-  session: workspace.DatabaseSession,
   main: identity.DefinitionId,
-  proof_graph: compilation.ProofGraph,
   bin_directory: files.Path,
   binary_name: String,
   is_json: Bool,
-) -> ExitCode
+) -> driver_module.CommandOutcome
   uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, status_line.StatusLine, Tasks
 {
   if files.create_directories(bin_directory) is Err(error) {
     status_line.StatusLine.end_table()
     Console.print_error("error: cannot create ${format.path(bin_directory)}: ${format.system_error(error)}\n")
-    return driver_module.exit_cannot_run
+    return driver_module.CommandOutcome.Exit(driver_module.exit_cannot_run)
   }
   let destination = bin_directory.join(binary_name)
   let staging = bin_directory.join(".${binary_name}.${Environment.platform().process_identifier}.partial")
   let built = build_main(
-    project_root,
-    foreign_declarations,
-    is_colored,
-    is_json,
-    x86_64,
-    mut core_definitions,
-    mut file_table,
-    own mir_table,
-    own evaluations,
-    mut store,
-    session,
-    main,
-    proof_graph,
-    build_profile: profile.Profile.Release,
-    output_path: Some(copy staging),
-    is_kept: false,
+    project_root, foreign_declarations, is_colored, is_json, requested_system: None, x86_64, own checked, mut store, main,
+    build_profile: profile.Profile.Release, output_path: Some(copy staging),
   )
-  if built is Err(code) {
+  if own built is Err(outcome) {
     let _ = FileWrite.remove(staging)
-    return code
+    return own outcome
   }
   if FileWrite.rename(staging, to: destination) is Err(error) {
     let _ = FileWrite.remove(staging)
     status_line.StatusLine.end_table()
     Console.print_error("error: cannot move the program to ${format.path(destination)}: ${format.system_error(error)}\n")
-    return ExitCode.failure
+    return driver_module.CommandOutcome.Exit(ExitCode.failure)
   }
   if !is_json {
     status_line.StatusLine.end_table()
@@ -360,11 +215,11 @@ internal fn run_install_command(
       Console.print_error("Note: ${format.path(bin_directory)} is not in PATH. Add it to PATH to run ${binary_name} directly.\n")
     }
   }
-  ExitCode.success
+  driver_module.CommandOutcome.Exit(ExitCode.success)
 }
 
 internal fn run_program(program_path: files.Path, program_arguments: List[String]) -> ExitCode
-  uses Console, FileWrite, Processes
+  uses Console, FileWrite, Processes, RunForever
 {
   let executable = match program_path.text() {
     Some(text) => copy text
@@ -379,7 +234,7 @@ internal fn run_program(program_path: files.Path, program_arguments: List[String
     .input(processes.Redirect.Inherit)
     .output(processes.Redirect.Inherit)
     .error_output(processes.Redirect.Inherit)
-  let run_result = Processes.run(command)
+  let run_result = test_runs.start_fresh(fn() { Processes.run(command) })
   let _ = FileWrite.remove(program_path)
   match run_result {
     Ok(output) => match output.status {
@@ -400,9 +255,9 @@ internal fn run_prebuilt_tests_command(
 ) -> ExitCode
   uses Console, Handles, Panic, Processes, RunForever, status_line.StatusLine, Tasks
 {
-  let results = match backend.run_prebuilt_tests(
+  let results = match test_runs.run_prebuilt_tests(
     binary_path,
-    report_progress: fn(progress) { status_line.show_backend_progress(progress) },
+    report_progress: fn(ended, total) { status_line.StatusLine.show_progress("running tests", ended, total, None) },
     share: share.map(fn(selected) { (selected.index, selected.count) }),
   ) {
     Ok(records) => {
@@ -425,153 +280,83 @@ internal fn build_tests_command(
   is_colored: Bool,
   is_json: Bool,
   x86_64: x86_64_level.Level,
-  time_limit_ms: UInt64,
-  core_definitions: mut core.Program,
-  file_table: mut locations.SourceMap,
-  mir_table: own mir.MirTable,
-  evaluations: own compilation.Evaluations,
+  time_limit: UInt32,
+  checked: own preparation.Checked,
   store: mut database.Store,
-  session: workspace.DatabaseSession,
-  tests: List[identity.DefinitionId],
+  tests: List[identity.DefinitionId.Test],
   output_path: files.Path,
   build_profile: profile.Profile,
-) -> ExitCode
+) -> driver_module.CommandOutcome
   uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, status_line.StatusLine, Tasks
 {
-  match with_prepared_lowerer[Unit](
-    project_root,
-    x86_64,
-    foreign_declarations,
-    is_colored,
-    is_json,
-    mut core_definitions,
-    mut file_table,
-    own mir_table,
-    own evaluations,
-    mut store,
-    session,
-    roots: tests,
-    includes_tests: true,
-    build_profile,
-    build: fn(lowerer, compiler, foreign_units, definitions, sources) {
-      if output_path.parent() is Some(parent_directory) {
-        if files.create_directories(parent_directory) is Err(error) {
-          status_line.StatusLine.end_table()
-          Console.print_error("error: cannot create ${format.path(parent_directory)}: ${format.system_error(error)}\n")
-          return Err(driver_module.exit_cannot_run)
-        }
-      }
-      match backend.build_tests_binary(
-        mut lowerer,
-        fn(site) { Some(compilation.resolve_position(sources, site)) },
-        compiler,
-        foreign_units,
-        build_profile,
-        time_limit_ms,
-        tests,
-        output: output_path,
-        report_progress: fn(progress) { status_line.show_backend_progress(progress) },
-      ) {
-        Ok(_) => Ok(Unit)
-        Err(message) => {
-          status_line.StatusLine.abandon_stage()
-          status_line.StatusLine.end_table()
-          Console.print_error("error: ${message}\n")
-          Err(ExitCode.failure)
-        }
-      }
-    },
+  let c_compiler = match find_c_compiler(project_root, requested_system: None, x86_64) {
+    Ok(resolved) => own resolved
+    Err(code) => return driver_module.CommandOutcome.Exit(code)
+  }
+  let started = entries.Entries.Tests(tests: copy tests, time_limit)
+  let prepared = match preparation.prepare(
+    mut store, own checked, c_compiler, build_profile, own started, compiled_foreign: [],
+    remaining_foreign: foreign_declarations, report_progress: fn(progress) { status_line.show_pipeline_progress(progress) },
   ) {
+    Ok(loaded) => own loaded
+    Err(failure) => return report_failure(own failure, is_colored, is_json)
+  }
+  if output_path.parent() is Some(directory) && files.create_directories(directory) is Err(error) {
+    let _ = report_build_error("cannot create ${format.path(directory)}: ${format.system_error(error)}")
+    return driver_module.CommandOutcome.Exit(driver_module.exit_cannot_run)
+  }
+  match build_prepared(mut store, own prepared, c_compiler, program_build.Output(path: copy output_path, build_profile)) {
     Ok(_) => {
       status_line.StatusLine.end_table()
-      ExitCode.success
+      driver_module.CommandOutcome.Exit(ExitCode.success)
     }
-    Err(code) => code
+    Err(failure) => report_failure(own failure, is_colored, is_json)
   }
 }
 
 internal fn run_tests_command(
   project_root: files.Path,
-  foreign_units: List[foreign_code.ForeignUnit],
+  c_compiler: c_compiler.Compiler,
+  foreign_units: List[units.ForeignUnit],
   remaining_foreign: foreign_pass.Declarations,
-  x86_64: x86_64_level.Level,
-  time_limit_ms: UInt64,
-  core_definitions: mut core.Program,
-  file_table: mut locations.SourceMap,
-  mir_table: own mir.MirTable,
-  evaluations: own compilation.Evaluations,
+  time_limit: UInt32,
+  checked: own preparation.Checked,
   store: mut database.Store,
   session: workspace.DatabaseSession,
-  tests: List[identity.DefinitionId],
+  tests: List[identity.DefinitionId.Test],
+  names: List[String],
   build_profile: profile.Profile,
   report_format: test_report.ReportFormat,
-) -> ExitCode
+) -> driver_module.CommandOutcome
   uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, status_line.StatusLine, Tasks
 {
   if tests.is_empty() {
     status_line.StatusLine.end_table()
-    return test_report.report_test_records([], report_format)
-  }
-  let compiler = match find_c_compiler(project_root, x86_64) {
-    Ok(resolved) => own resolved
-    Err(code) => return code
+    return driver_module.CommandOutcome.Exit(test_report.report_test_records([], report_format))
   }
   let program_path = match prepare_temporary_program_path(project_root, prefix: "tests") {
-    Ok(temporary_path) => own temporary_path
+    Ok(temporary) => own temporary
     Err(message) => {
-      status_line.StatusLine.end_table()
-      Console.print_error("error: ${message}\n")
-      return driver_module.exit_cannot_run
+      let _ = report_build_error(message)
+      return driver_module.CommandOutcome.Exit(driver_module.exit_cannot_run)
     }
   }
-  let records = match compilation.run_tests(
-    mut store,
-    session,
-    mut core_definitions,
-    mut file_table,
-    own mir_table,
-    own evaluations,
-    compiler,
-    foreign_units,
-    remaining_foreign,
-    build_profile,
-    program_path,
-    time_limit_ms,
-    hash_seed: backend.resolve_test_seed(),
-    tests,
+  let request = test_program.Request(
+    tests: copy tests, checked_package_ids: copy session.checked_package_ids, time_limit,
+    hash_seed: test_runs.resolve_test_seed(), build_profile, own program_path,
+  )
+  let records = match test_program.run(
+    mut store, own checked, c_compiler, foreign_units, remaining_foreign, request,
     report_progress: fn(progress) { status_line.show_pipeline_progress(progress) },
-    report_building: fn(progress) { status_line.show_backend_progress(progress) },
   ) {
-    RanTestsInDatabase(records, ..) => {
-      status_line.StatusLine.end_table()
-      own records
+    Ok(ended) => own ended
+    Err(failure) => {
+      let is_colored = report_format is Text(is_colored: true, ..)
+      return report_failure(own failure, is_colored, is_json: report_format is Json)
     }
-    TestForeignRejected(reported) => {
-      status_line.StatusLine.end_table()
-      let rendered = workspace.render_errors(file_table, own reported)
-      let is_colored = match report_format {
-        Json => false
-        Text(is_colored: colored, ..) => colored
-      }
-      diagnostics_module.print_report(
-        sources: rendered.sources,
-        reported: own rendered.diagnostics,
-        is_colored,
-        is_json: report_format is Json,
-      )
-      return ExitCode.failure
-    }
-    TestBackendFailed(message) => {
-      status_line.StatusLine.abandon_stage()
-      status_line.StatusLine.end_table()
-      Console.print_error("error: ${message}\n")
-      return ExitCode.failure
-    }
-    TestStoreError(error) => return report_database_error(error)
   }
-  var labeled: List[(String, backend.TestRecord)] = List.with_capacity(records.length())
-  for index in 0..records.length() {
-    mut labeled.push((core_definitions.show(tests[index]), copy records[index]))
-  }
-  test_report.report_test_records(labeled, report_format)
+  status_line.StatusLine.end_table()
+  var labeled: List[(String, test_runs.TestRecord)] = List.with_capacity(records.length())
+  for name, record in names.zip(records) { mut labeled.push((copy name, copy record)) }
+  driver_module.CommandOutcome.Exit(test_report.report_test_records(labeled, report_format))
 }

@@ -1,0 +1,447 @@
+use backend.emission
+use backend.meaning
+use backend.scalar
+use backend.ssa
+use standard.math
+use standard.numbers.integers
+use support.language
+
+public type Numeric =
+  | Integer(type: scalar.IntegerType)
+  | Float(precision: meaning.Precision)
+
+public fn numeric_of(primitive: language.Primitive) -> Option[Numeric]
+  cost allocations == 0
+{
+  let signed = scalar.Signedness.Signed
+  let unsigned = scalar.Signedness.Unsigned
+  match primitive {
+    Int8 => Some(Numeric.Integer(scalar.IntegerType(signedness: signed, width: scalar.Width.Bits8)))
+    Int16 => Some(Numeric.Integer(scalar.IntegerType(signedness: signed, width: scalar.Width.Bits16)))
+    Int32 => Some(Numeric.Integer(scalar.IntegerType(signedness: signed, width: scalar.Width.Bits32)))
+    Int64 => Some(Numeric.Integer(scalar.IntegerType(signedness: signed, width: scalar.Width.Bits64)))
+    UInt8 | Bool => Some(Numeric.Integer(scalar.IntegerType(signedness: unsigned, width: scalar.Width.Bits8)))
+    UInt16 => Some(Numeric.Integer(scalar.IntegerType(signedness: unsigned, width: scalar.Width.Bits16)))
+    UInt32 | Character => Some(Numeric.Integer(scalar.IntegerType(signedness: unsigned, width: scalar.Width.Bits32)))
+    UInt64 => Some(Numeric.Integer(scalar.IntegerType(signedness: unsigned, width: scalar.Width.Bits64)))
+    Float32 => Some(Numeric.Float(meaning.Precision.Single))
+    Float64 => Some(Numeric.Float(meaning.Precision.Double))
+    Unit | UInt8x16 | UInt32x4 | UInt64x2 | Float64x2 => None
+  }
+}
+
+public type OrderComparison = Equal | Less
+
+public fn Numeric.scalar(self) -> scalar.Scalar {
+  match self {
+    Integer(type) => scalar.Scalar.Integer(type.width)
+    Float(precision) => precision.scalar()
+  }
+}
+
+public fn is_nan(writer: mut emission.Writer, precision: meaning.Precision, value: ssa.ValueId) -> ssa.ValueId {
+  compare_floats(mut writer, meaning.FloatComparison.NotEqual, precision, left: value, right: value)
+}
+
+public fn read_float_bits(
+  writer: mut emission.Writer,
+  precision: meaning.Precision,
+  value: ssa.ValueId,
+) -> ssa.ValueId {
+  let stored = mut writer.compute(ssa.Operation.Convert(conversion: meaning.Conversion.FloatToBits(precision), value))
+  let type = scalar.Scalar.Integer(precision.width())
+  let canonical = make_constant(mut writer, type, bits: precision.not_a_number())
+  select(mut writer, type, is_nan(mut writer, precision, value), yes: canonical, no: stored)
+}
+
+public fn canonicalize_float(writer: mut emission.Writer, precision: meaning.Precision, value: ssa.ValueId) -> ssa.ValueId {
+  let bits = read_float_bits(mut writer, precision, value)
+  mut writer.compute(ssa.Operation.Convert(conversion: meaning.Conversion.BitsToFloat(precision), value: bits))
+}
+
+fn combine_truths(
+  writer: mut emission.Writer,
+  operator: meaning.IntegerBinary,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  combine_integers(mut writer, operator, scalar.Width.Bits8, left, right)
+}
+
+public fn conjoin(writer: mut emission.Writer, left: ssa.ValueId, right: ssa.ValueId) -> ssa.ValueId {
+  combine_truths(mut writer, meaning.IntegerBinary.And, left, right)
+}
+
+public fn compare_in_order(
+  writer: mut emission.Writer,
+  comparison: OrderComparison,
+  numeric: Numeric,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  match numeric, comparison {
+    Integer(type), Equal => compare_integers(mut writer, meaning.IntegerComparison.Equal, type.width, left, right)
+    Integer(type), Less =>
+      compare_integers(mut writer, meaning.IntegerComparison.Less(type.signedness), type.width, left, right)
+    Float(precision), Equal => {
+      let is_same = compare_floats(mut writer, meaning.FloatComparison.Equal, precision, left, right)
+      let is_left_nan = is_nan(mut writer, precision, left)
+      let is_right_nan = is_nan(mut writer, precision, right)
+      let are_nan = conjoin(mut writer, left: is_left_nan, right: is_right_nan)
+      combine_truths(mut writer, meaning.IntegerBinary.Or, left: is_same, right: are_nan)
+    }
+    Float(precision), Less => {
+      let is_left_number = compare_floats(mut writer, meaning.FloatComparison.Equal, precision, left, right: left)
+      let is_right_no_lower =
+        compare_floats(mut writer, meaning.FloatComparison.NotLessOrEqual, precision, left: right, right: left)
+      conjoin(mut writer, left: is_left_number, right: is_right_no_lower)
+    }
+  }
+}
+
+public type WrappingOperator: meaning.IntegerBinary.Add | meaning.IntegerBinary.Subtract | meaning.IntegerBinary.Multiply
+
+let is_unsigned: scalar.Signedness = scalar.Signedness.Unsigned
+let is_signed: scalar.Signedness = scalar.Signedness.Signed
+
+fn bit_count(width: scalar.Width) -> UInt64
+  ensures result >= 8 && result <= 64
+  cost time O(1)
+  cost allocations == 0
+{
+  8 * width.bytes()
+}
+
+fn largest_of(type: scalar.IntegerType) -> UInt64
+  cost time O(1)
+  cost allocations == 0
+{
+  match type.signedness {
+    Signed => meaning.maximum_of(type.width) / 2
+    Unsigned => meaning.maximum_of(type.width)
+  }
+}
+
+fn least_bits(width: scalar.Width) -> UInt64
+  cost time O(1)
+  cost allocations == 0
+{
+  meaning.maximum_of(width) / 2 + 1
+}
+
+public fn detect_overflow(
+  writer: mut emission.Writer,
+  operator: WrappingOperator,
+  type: scalar.IntegerType,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  let below = meaning.IntegerComparison.Less(is_unsigned)
+  match operator, type.signedness {
+    _, Signed => {
+      let checked = match operator {
+        Add => meaning.CheckedOperator.Add
+        Subtract => meaning.CheckedOperator.Subtract
+        Multiply => meaning.CheckedOperator.Multiply
+      }
+      mut writer.compute(
+        ssa.Operation.Compare(comparison: meaning.Comparison.SignedOverflow(operator: checked, width: type.width), left, right),
+      )
+    }
+    Add, Unsigned => {
+      let sum = combine_integers(mut writer, operator, type.width, left, right)
+      compare_integers(mut writer, below, type.width, left: sum, right: left)
+    }
+    Subtract, Unsigned => compare_integers(mut writer, below, type.width, left, right)
+    Multiply, Unsigned => {
+      let high = combine_integers(mut writer, meaning.IntegerBinary.MultiplyHigh(is_unsigned), type.width, left, right)
+      let zero = make_integer(mut writer, type.width, bits: 0)
+      compare_integers(mut writer, meaning.IntegerComparison.NotEqual, type.width, left: high, right: zero)
+    }
+  }
+}
+
+public fn is_zero(writer: mut emission.Writer, width: scalar.Width, value: ssa.ValueId) -> ssa.ValueId {
+  let zero = make_integer(mut writer, width, bits: 0)
+  compare_integers(mut writer, meaning.IntegerComparison.Equal, width, left: value, right: zero)
+}
+
+public fn detect_quotient_overflow(
+  writer: mut emission.Writer,
+  width: scalar.Width,
+  dividend: ssa.ValueId,
+  divisor: ssa.ValueId,
+) -> ssa.ValueId {
+  let equal = meaning.IntegerComparison.Equal
+  let least = make_integer(mut writer, width, bits: least_bits(width))
+  let minus_one = make_integer(mut writer, width, bits: meaning.maximum_of(width))
+  let is_least = compare_integers(mut writer, equal, width, left: dividend, right: least)
+  let negates = compare_integers(mut writer, equal, width, left: divisor, right: minus_one)
+  combine_integers(mut writer, meaning.IntegerBinary.And, scalar.Width.Bits8, left: is_least, right: negates)
+}
+
+public fn is_past_width(
+  writer: mut emission.Writer,
+  width: scalar.Width,
+  amount: ssa.ValueId,
+  amount_width: scalar.Width,
+) -> ssa.ValueId {
+  let limit = make_integer(mut writer, amount_width, bits: bit_count(width))
+  let at_most = meaning.IntegerComparison.LessOrEqual(is_unsigned)
+  compare_integers(mut writer, at_most, amount_width, left: limit, right: amount)
+}
+
+fn make_float(writer: mut emission.Writer, precision: meaning.Precision, value: Float64) -> ssa.ValueId {
+  let bits: UInt64 = match precision {
+    Single => integers.from_integer(value.to_float32().to_bits())
+    Double => value.to_bits()
+  }
+  make_constant(mut writer, precision.scalar(), bits)
+}
+
+fn represents_below_least(precision: meaning.Precision, target: scalar.IntegerType) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  target.signedness is Unsigned
+    || match precision {
+      Single => target.width is Bits8 | Bits16
+      Double => target.width is Bits8 | Bits16 | Bits32
+    }
+}
+
+public fn is_float_outside(
+  writer: mut emission.Writer,
+  value: ssa.ValueId,
+  source: meaning.Precision,
+  target: scalar.IntegerType,
+) -> ssa.ValueId {
+  let less = meaning.FloatComparison.Less
+  let limit = math.BigInteger.from_integer(largest_of(target) / 2 + 1).to_float64() * 2.0
+  let least = if target.signedness is Signed { -limit } else { 0.0 }
+  let is_above = if represents_below_least(source, target) {
+    let below = make_float(mut writer, source, least - 1.0)
+    compare_floats(mut writer, less, source, left: below, right: value)
+  } else {
+    let lowest = make_float(mut writer, source, least)
+    compare_floats(mut writer, meaning.FloatComparison.LessOrEqual, source, left: lowest, right: value)
+  }
+  let upper = make_float(mut writer, source, limit)
+  let is_below = compare_floats(mut writer, less, source, left: value, right: upper)
+  let fits = combine_integers(
+    mut writer,
+    meaning.IntegerBinary.And,
+    scalar.Width.Bits8,
+    left: is_above,
+    right: is_below,
+  )
+  negate_truth(mut writer, fits)
+}
+
+public fn is_integer_outside(
+  writer: mut emission.Writer,
+  value: ssa.ValueId,
+  source: scalar.IntegerType,
+  target: scalar.IntegerType,
+) -> ssa.ValueId {
+  let width = source.width
+  let less = meaning.IntegerComparison.Less(source.signedness)
+  var is_outside = make_constant(mut writer, meaning.truth, bits: 0)
+  if source.signedness is Signed && (target.signedness is Unsigned || target.width.bytes() < width.bytes()) {
+    let least_bits: UInt64 = if target.signedness is Unsigned {
+      0
+    } else {
+      meaning.truncate(width, UInt64.maximum - largest_of(target))
+    }
+    let least = make_integer(mut writer, width, least_bits)
+    is_outside = compare_integers(mut writer, less, width, left: value, right: least)
+  }
+  if largest_of(source) > largest_of(target) {
+    let greatest = make_integer(mut writer, width, bits: largest_of(target))
+    let is_above = compare_integers(mut writer, less, width, left: greatest, right: value)
+    is_outside = combine_integers(
+      mut writer,
+      meaning.IntegerBinary.Or,
+      scalar.Width.Bits8,
+      left: is_outside,
+      right: is_above,
+    )
+  }
+  is_outside
+}
+
+public let unsigned_word: scalar.IntegerType = scalar.IntegerType(
+  signedness: scalar.Signedness.Unsigned,
+  width: scalar.Width.Bits64,
+)
+
+public fn make_constant(writer: mut emission.Writer, type: scalar.Scalar, bits: UInt64) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Constant(type, bits))
+}
+
+public fn make_integer(writer: mut emission.Writer, width: scalar.Width, bits: UInt64) -> ssa.ValueId {
+  make_constant(mut writer, scalar.Scalar.Integer(width), bits)
+}
+
+public fn combine_integers(
+  writer: mut emission.Writer,
+  operator: meaning.IntegerBinary,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width), left, right))
+}
+
+public fn compare_integers(
+  writer: mut emission.Writer,
+  comparison: meaning.IntegerComparison,
+  width: scalar.Width,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Compare(comparison: meaning.Comparison.OfIntegers(comparison, width), left, right))
+}
+
+public fn compare_floats(
+  writer: mut emission.Writer,
+  comparison: meaning.FloatComparison,
+  precision: meaning.Precision,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Compare(comparison: meaning.Comparison.OfFloats(comparison, precision), left, right))
+}
+
+public fn negate_float(writer: mut emission.Writer, precision: meaning.Precision, value: ssa.ValueId) -> ssa.ValueId {
+  let sign = make_constant(mut writer, precision.scalar(), bits: precision.sign_bit())
+  let flip = meaning.Binary.OnFloats(operator: meaning.FloatBinary.ExclusiveOr, precision)
+  mut writer.compute(ssa.Operation.Binary(operator: flip, left: value, right: sign))
+}
+
+public fn negate_truth(writer: mut emission.Writer, condition: ssa.ValueId) -> ssa.ValueId {
+  let one = make_constant(mut writer, meaning.truth, bits: 1)
+  combine_integers(mut writer, meaning.IntegerBinary.ExclusiveOr, scalar.Width.Bits8, left: condition, right: one)
+}
+
+public fn resize_integer(
+  writer: mut emission.Writer,
+  value: ssa.ValueId,
+  source: scalar.IntegerType,
+  target: scalar.Width,
+) -> ssa.ValueId {
+  if source.width == target {
+    return value
+  }
+  let conversion = if source.width.bytes() > target.bytes() {
+    meaning.Conversion.TruncateInteger(source: source.width, target)
+  } else if source.signedness is Signed {
+    meaning.Conversion.SignExtend(source: source.width, target)
+  } else {
+    meaning.Conversion.ZeroExtend(source: source.width, target)
+  }
+  mut writer.compute(ssa.Operation.Convert(conversion, value))
+}
+
+public fn add_words(writer: mut emission.Writer, left: ssa.ValueId, right: ssa.ValueId) -> ssa.ValueId {
+  combine_integers(mut writer, meaning.IntegerBinary.Add, scalar.Width.Bits64, left, right)
+}
+
+public fn subtract_words(writer: mut emission.Writer, left: ssa.ValueId, right: ssa.ValueId) -> ssa.ValueId {
+  combine_integers(mut writer, meaning.IntegerBinary.Subtract, scalar.Width.Bits64, left, right)
+}
+
+public fn select(
+  writer: mut emission.Writer,
+  type: scalar.Scalar,
+  condition: ssa.ValueId,
+  yes: ssa.ValueId,
+  no: ssa.ValueId,
+) -> ssa.ValueId {
+  mut writer.compute(ssa.Operation.Select(type, condition, yes, no))
+}
+
+public let is_at_most: meaning.IntegerComparison = meaning.IntegerComparison.LessOrEqual(scalar.Signedness.Unsigned)
+
+public fn compare_words(
+  writer: mut emission.Writer,
+  comparison: meaning.IntegerComparison,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+) -> ssa.ValueId {
+  compare_integers(mut writer, comparison, scalar.Width.Bits64, left, right)
+}
+
+public type DivisionResult = Quotient | Remainder
+
+public type ShiftDirection = Left | Right
+
+public fn divide(
+  writer: mut emission.Writer,
+  produced: DivisionResult,
+  type: scalar.IntegerType,
+  dividend: ssa.ValueId,
+  divisor: ssa.ValueId,
+) -> ssa.ValueId {
+  let (signedness, width) = type
+  mut writer.trap(match produced {
+    Quotient => ssa.TrappingOperation.Divide(signedness, width, dividend, divisor)
+    Remainder => ssa.TrappingOperation.Remainder(signedness, width, dividend, divisor)
+  })
+}
+
+public fn shift(
+  writer: mut emission.Writer,
+  direction: ShiftDirection,
+  type: scalar.IntegerType,
+  value: ssa.ValueId,
+  amount: ssa.ValueId,
+  amount_width: scalar.Width,
+) -> ssa.ValueId {
+  let operator = match direction {
+    Left => meaning.IntegerBinary.ShiftLeft
+    Right => meaning.IntegerBinary.ShiftRight(type.signedness)
+  }
+  let source = scalar.IntegerType(signedness: is_unsigned, width: amount_width)
+  let resized = resize_integer(mut writer, amount, source, target: type.width)
+  combine_integers(mut writer, operator, type.width, left: value, right: resized)
+}
+
+public fn convert_float(
+  writer: mut emission.Writer,
+  value: ssa.ValueId,
+  source: meaning.Precision,
+  target: scalar.IntegerType,
+) -> ssa.ValueId {
+  mut writer.trap(ssa.TrappingOperation.FloatToInteger(signedness: target.signedness, source, target: target.width, value))
+}
+
+public fn rotate(
+  writer: mut emission.Writer,
+  direction: ShiftDirection,
+  width: scalar.Width,
+  value: ssa.ValueId,
+  amount: ssa.ValueId,
+  amount_type: scalar.IntegerType,
+) -> ssa.ValueId {
+  let distance = resize_integer(mut writer, amount, source: amount_type, target: width)
+  let zero = make_integer(mut writer, width, bits: 0)
+  let leftward = match direction {
+    Left => distance
+    Right => combine_integers(mut writer, meaning.IntegerBinary.Subtract, width, left: zero, right: distance)
+  }
+  combine_integers(mut writer, meaning.IntegerBinary.RotateLeft, width, left: value, right: leftward)
+}
+
+public fn count_bits(
+  writer: mut emission.Writer,
+  count: meaning.IntegerUnary.LeadingZeros | meaning.IntegerUnary.TrailingZeros | meaning.IntegerUnary.CountOnes,
+  width: scalar.Width,
+  value: ssa.ValueId,
+) -> ssa.ValueId {
+  let counted = mut writer.compute(
+    ssa.Operation.Unary(operator: meaning.Unary.OnInteger(operator: count, width), value),
+  )
+  let source = scalar.IntegerType(signedness: is_unsigned, width)
+  resize_integer(mut writer, counted, source, target: scalar.Width.Bits64)
+}

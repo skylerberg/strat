@@ -1,0 +1,1274 @@
+use backend.callables
+use backend.data
+use backend.emission
+use backend.layout
+use backend.meaning
+use backend.numbers
+use backend.records
+use backend.routines
+use backend.routines.tables
+use backend.scalar
+use backend.ssa
+use backend.symbol
+use backend.system_library
+use backend.values
+use core.identity
+
+public fn compute_checked(
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  operator: numbers.WrappingOperator,
+  type: scalar.IntegerType,
+  left: ssa.ValueId,
+  right: ssa.ValueId,
+  origin: ssa.Origin,
+) -> ssa.ValueId {
+  if failures.is_checked() {
+    let overflows = numbers.detect_overflow(mut writer, operator, type, left, right)
+    mut failures.fail_when(mut writer, overflows, routines.Failure.ArithmeticOverflow, origin)
+  }
+  numbers.combine_integers(mut writer, operator, type.width, left, right)
+}
+
+public fn divide_checked(
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  produced: numbers.DivisionResult,
+  type: scalar.IntegerType,
+  dividend: ssa.ValueId,
+  divisor: ssa.ValueId,
+  origin: ssa.Origin,
+) -> ssa.ValueId {
+  if failures.is_checked() {
+    let is_undefined = numbers.is_zero(mut writer, type.width, divisor)
+    mut failures.fail_when(mut writer, is_undefined, routines.Failure.DivisionByZero, origin)
+    if type.signedness is Signed {
+      let overflows = numbers.detect_quotient_overflow(mut writer, type.width, dividend, divisor)
+      mut failures.fail_when(mut writer, overflows, routines.Failure.ArithmeticOverflow, origin)
+    }
+  }
+  numbers.divide(mut writer, produced, type, dividend, divisor)
+}
+
+public fn shift_checked(
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  direction: numbers.ShiftDirection,
+  type: scalar.IntegerType,
+  value: ssa.ValueId,
+  amount: ssa.ValueId,
+  amount_width: scalar.Width,
+  origin: ssa.Origin,
+) -> ssa.ValueId {
+  if failures.is_checked() {
+    let is_outside = numbers.is_past_width(mut writer, type.width, amount, amount_width)
+    mut failures.fail_when(mut writer, is_outside, routines.Failure.ShiftOutOfRange, origin)
+  }
+  numbers.shift(mut writer, direction, type, value, amount, amount_width)
+}
+
+public fn negate_checked(
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  type: scalar.IntegerType,
+  value: ssa.ValueId,
+  origin: ssa.Origin,
+) -> ssa.ValueId {
+  let zero = numbers.make_integer(mut writer, type.width, bits: 0)
+  let subtract = meaning.IntegerBinary.Subtract
+  match type.signedness {
+    Unsigned => numbers.combine_integers(mut writer, subtract, type.width, left: zero, right: value)
+    Signed => compute_checked(mut writer, mut failures, subtract, type, left: zero, right: value, origin)
+  }
+}
+
+public fn test_fits(
+  writer: mut emission.Writer,
+  value: ssa.ValueId,
+  source: numbers.Numeric,
+  target: scalar.IntegerType,
+) -> ssa.ValueId {
+  let is_outside = match source {
+    Float(precision) => numbers.is_float_outside(mut writer, value, source: precision, target)
+    Integer(type) => numbers.is_integer_outside(mut writer, value, source: type, target)
+  }
+  numbers.negate_truth(mut writer, is_outside)
+}
+
+public fn convert_checked(
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  value: ssa.ValueId,
+  source: numbers.Numeric,
+  target: numbers.Numeric,
+  origin: ssa.Origin,
+) -> ssa.ValueId {
+  let conversion = match source, target {
+    Integer(type), Integer(to) => return numbers.resize_integer(mut writer, value, source: type, target: to.width)
+    Float(from), Integer(type) => {
+      if failures.is_checked() {
+        let is_outside = numbers.is_float_outside(mut writer, value, source: from, target: type)
+        mut failures.fail_when(mut writer, is_outside, routines.Failure.ConversionOutOfRange, origin)
+      }
+      return numbers.convert_float(mut writer, value, source: from, target: type)
+    }
+    Integer(type), Float(to) =>
+      meaning.Conversion.IntegerToFloat(signedness: type.signedness, source: type.width, target: to)
+    Float(from), Float(to) =>
+      if from == to { return value } else { meaning.Conversion.FloatToFloat(source: from, target: to) }
+  }
+  mut writer.compute(ssa.Operation.Convert(own conversion, value))
+}
+
+public type Buffer(sequence: values.ElementSequence, element: layout.Layout)
+
+public fn open_buffer(
+  layouts: layout.Layouts,
+  place: Place,
+  element: layout.Layout,
+) -> Buffer uses Panic {
+  Buffer(sequence: values.open_sequence(layouts, copy place.location, place.layout), element)
+}
+
+fn empty_header(writer: mut emission.Writer, element: layout.Layout, zero: ssa.ValueId) -> layout.Header[values.ScalarValue] {
+  let unallocated = values.make_number(numbers.make_constant(mut writer, pointer, bits: element.alignment))
+  let held_zero = values.make_number(zero)
+  layout.Header(address: unallocated, length: copy held_zero, capacity: held_zero)
+}
+
+public fn make_empty(
+  writer: mut emission.Writer,
+  element: layout.Layout,
+  produced: layout.Layout,
+) -> values.Value uses Panic {
+  let zero = make_word(mut writer, 0)
+  values.construct_header(empty_header(mut writer, element, zero), produced)
+}
+
+fn measure_elements(
+  writer: mut emission.Writer, failures: mut Failures, count: ssa.ValueId, size: UInt64, origin: ssa.Origin,
+) -> ssa.ValueId {
+  let stride = make_word(mut writer, size)
+  if size > 1 {
+    let limit = make_word(mut writer, UInt64.maximum / size)
+    let exceeds_memory = numbers.compare_words(mut writer, is_below, left: limit, right: count)
+    mut failures.divert(mut writer, exceeds_memory, routines.Failure.OutOfMemory, origin)
+  }
+  numbers.combine_integers(mut writer, meaning.IntegerBinary.Multiply, scalar.Width.Bits64, left: count, right: stride)
+}
+
+public fn allocate_buffer(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  target: Place,
+  element: layout.Layout,
+  capacity: ssa.ValueId,
+  origin: ssa.Origin,
+) -> Buffer uses Panic {
+  let zero = make_word(mut writer, 0)
+  values.write_header(mut writer, target.location, empty_header(mut writer, element, zero))
+  let buffer = open_buffer(layouts, target, element)
+  let is_nonzero = numbers.compare_words(mut writer, meaning.IntegerComparison.NotEqual, left: capacity, right: zero)
+  let arms = mut writer.branch(is_nonzero)
+  mut writer.resume(arms.yes)
+  let bytes = measure_elements(mut writer, mut failures, capacity, element.size, origin)
+  values.allocate_elements(mut writer, buffer.sequence, bytes, capacity, origin)
+  let allocated = writer.leave([])
+  mut writer.resume(arms.no)
+  let _ = mut writer.join([own allocated, writer.leave([])], types: [])
+  own buffer
+}
+
+public fn Buffer.locate_element(self, writer: mut emission.Writer, index: ssa.ValueId) -> values.Location
+  uses Panic
+{
+  self.sequence.element(mut writer, index, self.element)
+}
+
+public fn Buffer.set_capacity(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  capacity: ssa.ValueId,
+  origin: ssa.Origin,
+) uses Panic
+{
+  if failures.is_checked() {
+    let length = self.sequence.length(mut writer)
+    mut failures.require_ordered(mut writer, lower: length, upper: capacity, routines.Failure.CapacityBelowLength, origin)
+  }
+  values.reallocate(layouts, mut writer, self.sequence, self.element, capacity, origin)
+}
+
+fn Buffer.check_room(
+  self,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  length: ssa.ValueId,
+  added: ssa.ValueId,
+  origin: ssa.Origin,
+) uses Panic
+{
+  if failures.is_checked() {
+    let room = numbers.subtract_words(mut writer, left: self.sequence.capacity(mut writer), right: length)
+    mut failures.require_ordered(mut writer, lower: added, upper: room, routines.Failure.LengthAboveCapacity, origin)
+  }
+}
+
+public fn Buffer.push(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  pushed: values.Component,
+  origin: ssa.Origin,
+) uses Panic
+{
+  let length = self.sequence.length(mut writer)
+  if failures.is_checked() {
+    let capacity = self.sequence.capacity(mut writer)
+    mut failures.require_below(mut writer, value: length, limit: capacity, routines.Failure.NoRoomToPush, origin)
+  }
+  let target = self.locate_element(mut writer, length)
+  values.write_value(layouts, mut writer, target, pushed.value, is_move: pushed.is_moved)
+  self.sequence.set_length(mut writer, numbers.add_words(mut writer, left: length, right: make_word(mut writer, 1)))
+}
+
+public fn Buffer.lengthen(
+  self,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  added: ssa.ValueId,
+  origin: ssa.Origin,
+) -> ssa.ValueId uses Panic {
+  let length = self.sequence.length(mut writer)
+  self.check_room(mut writer, mut failures, length, added, origin)
+  self.sequence.set_length(mut writer, numbers.add_words(mut writer, left: length, right: added))
+  length
+}
+
+fn Buffer.move_tail(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  length: ssa.ValueId,
+  index: ssa.ValueId,
+  added: ssa.ValueId,
+) -> values.Location uses Panic {
+  let gap = self.locate_element(mut writer, index)
+  let following = self.locate_element(mut writer, numbers.add_words(mut writer, left: index, right: added))
+  let count = numbers.subtract_words(mut writer, left: length, right: index)
+  values.move_elements(layouts, mut writer, following, gap, self.element, count)
+  self.sequence.set_length(mut writer, numbers.add_words(mut writer, left: length, right: added))
+  own gap
+}
+
+public fn Buffer.insert(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  index: ssa.ValueId,
+  value: values.Component,
+  origin: ssa.Origin,
+) uses Panic
+{
+  let length = self.sequence.length(mut writer)
+  if failures.is_checked() {
+    let capacity = self.sequence.capacity(mut writer)
+    mut failures.require_ordered(mut writer, lower: index, upper: length, routines.Failure.IndexOutOfBounds, origin)
+    mut failures.require_below(mut writer, value: length, limit: capacity, routines.Failure.NoRoomToInsert, origin)
+  }
+  let target = self.locate_element(mut writer, index)
+  let inserted = if values.is_disjoint_from(writer, target, target_bytes: self.element.size, value.value) {
+    copy value.value
+  } else {
+    values.copy_value(layouts, mut writer, copy value.value)
+  }
+  let gap = self.move_tail(layouts, mut writer, length, index, added: make_word(mut writer, 1))
+  values.write_value(layouts, mut writer, gap, inserted, is_move: value.is_moved)
+}
+
+public fn Buffer.open_gap(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  index: ssa.ValueId,
+  added: ssa.ValueId,
+  origin: ssa.Origin,
+) -> values.Location uses Panic {
+  let length = self.sequence.length(mut writer)
+  mut failures.require_ordered(mut writer, lower: index, upper: length, routines.Failure.IndexOutOfBounds, origin)
+  self.check_room(mut writer, mut failures, length, added, origin)
+  self.move_tail(layouts, mut writer, length, index, added)
+}
+
+public fn Buffer.close_gap(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  start: ssa.ValueId,
+  stop: ssa.ValueId,
+  length: ssa.ValueId,
+) uses Panic
+{
+  let gap = self.locate_element(mut writer, start)
+  let following = self.locate_element(mut writer, stop)
+  let count = numbers.subtract_words(mut writer, left: length, right: stop)
+  values.move_elements(layouts, mut writer, gap, following, self.element, count)
+  self.sequence.set_length(mut writer, numbers.add_words(mut writer, left: start, right: count))
+}
+
+public fn Buffer.append(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  source: Buffer,
+  start: ssa.ValueId,
+  origin: ssa.Origin,
+) uses Panic
+{
+  let length = self.sequence.length(mut writer)
+  let stop = source.sequence.length(mut writer)
+  mut failures.require_ordered(mut writer, lower: start, upper: stop, routines.Failure.RangeOutOfBounds, origin)
+  let added = numbers.subtract_words(mut writer, left: stop, right: start)
+  self.check_room(mut writer, mut failures, length, added, origin)
+  let end = self.locate_element(mut writer, length)
+  let first = source.locate_element(mut writer, start)
+  values.move_elements(layouts, mut writer, end, first, self.element, count: added)
+  self.sequence.set_length(mut writer, numbers.add_words(mut writer, left: length, right: added))
+  source.sequence.set_length(mut writer, length: start)
+}
+
+public fn Buffer.pop(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  origin: ssa.Origin,
+) -> values.Value uses Panic {
+  let length = self.sequence.length(mut writer)
+  if failures.is_checked() {
+    let zero = make_word(mut writer, 0)
+    mut failures.require_below(mut writer, value: zero, limit: length, routines.Failure.PoppedFromEmpty, origin)
+  }
+  let last = numbers.subtract_words(mut writer, left: length, right: make_word(mut writer, 1))
+  let popped = values.load_value(layouts, mut writer, self.locate_element(mut writer, last), self.element)
+  self.sequence.set_length(mut writer, last)
+  own popped
+}
+
+public fn Buffer.remove(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  index: ssa.ValueId,
+  origin: ssa.Origin,
+) -> values.Value uses Panic {
+  let length = self.sequence.length(mut writer)
+  mut failures.require_below(mut writer, value: index, limit: length, routines.Failure.IndexOutOfBounds, origin)
+  let removed = values.load_value(layouts, mut writer, self.locate_element(mut writer, index), self.element)
+  let after = numbers.add_words(mut writer, left: index, right: make_word(mut writer, 1))
+  self.close_gap(layouts, mut writer, start: index, stop: after, length)
+  own removed
+}
+
+fn Buffer.check_index(
+  self,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  index: ssa.ValueId,
+  origin: ssa.Origin,
+) uses Panic
+{
+  if failures.is_checked() {
+    let length = self.sequence.length(mut writer)
+    mut failures.require_below(mut writer, value: index, limit: length, routines.Failure.IndexOutOfBounds, origin)
+  }
+}
+
+public fn Buffer.check_range(
+  self,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  start: ssa.ValueId,
+  stop: ssa.ValueId,
+  origin: ssa.Origin,
+) uses Panic
+{
+  if failures.is_checked() {
+    let length = self.sequence.length(mut writer)
+    mut failures.require_ordered(mut writer, lower: start, upper: stop, routines.Failure.RangeOutOfBounds, origin)
+    mut failures.require_ordered(mut writer, lower: stop, upper: length, routines.Failure.RangeOutOfBounds, origin)
+  }
+}
+
+public fn Buffer.locate(
+  self,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  index: ssa.ValueId,
+  origin: ssa.Origin,
+) -> values.Location uses Panic {
+  self.check_index(mut writer, mut failures, index, origin)
+  self.locate_element(mut writer, index)
+}
+
+public fn Buffer.store(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  index: ssa.ValueId,
+  stored: values.Component,
+  origin: ssa.Origin,
+) uses Panic
+{
+  let target = self.locate(mut writer, mut failures, index, origin)
+  values.write_value(layouts, mut writer, target, stored.value, is_move: stored.is_moved)
+}
+
+fn exchange_elements(writer: mut emission.Writer, first: emission.Memory, second: emission.Memory, bytes: UInt64)
+  requires bytes > 0
+{
+  let rest = (bytes - 1) % ssa.greatest_exchange + 1
+  let repeated = bytes - rest
+  if repeated > 0 {
+    let entry = mut writer.start_loop([make_word(mut writer, 0)], types: [word])
+    let offset = entry.parameters[0]
+    let first_part = mut writer.step(first, index: offset, stride: 1)
+    let second_part = mut writer.step(second, index: offset, stride: 1)
+    mut writer.exchange_bytes(first_part, second_part, ssa.ExchangedBytes(ssa.greatest_exchange))
+    let next = numbers.add_words(mut writer, left: offset, right: make_word(mut writer, ssa.greatest_exchange))
+    let is_inside = numbers.compare_words(mut writer, is_below, left: next, right: make_word(mut writer, repeated))
+    let arms = mut writer.branch(is_inside)
+    mut writer.resume(arms.yes)
+    mut writer.repeat(entry.loop, [next])
+    mut writer.resume(arms.no)
+  }
+  let last_part = mut writer.skip(second, bytes: repeated)
+  mut writer.exchange_bytes(mut writer.skip(first, bytes: repeated), last_part, ssa.ExchangedBytes(rest))
+}
+
+public fn Buffer.swap(
+  self,
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  first: ssa.ValueId,
+  second: ssa.ValueId,
+  origin: ssa.Origin,
+) uses Panic
+{
+  let left = self.locate(mut writer, mut failures, index: first, origin)
+  let right = self.locate(mut writer, mut failures, index: second, origin)
+  if self.element.size > layout.maximum_register_bytes {
+    let first_element = left.access(mut writer, self.element.size)
+    let second_element = right.access(mut writer, self.element.size)
+    return exchange_elements(mut writer, first_element, second_element, bytes: self.element.size)
+  }
+  let held = values.load_value(layouts, mut writer, left, self.element)
+  let moved = values.load_value(layouts, mut writer, right, self.element)
+  values.write_value(layouts, mut writer, left, moved, is_move: true)
+  values.write_value(layouts, mut writer, right, held, is_move: true)
+}
+
+public fn Buffer.slice(
+  self,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  start: ssa.ValueId,
+  stop: ssa.ValueId,
+  produced: layout.Layout,
+  origin: ssa.Origin,
+) -> values.Value uses Panic {
+  self.check_range(mut writer, mut failures, start, stop, origin)
+  values.construct_header(self.view_range(mut writer, start, stop), produced)
+}
+
+public fn Buffer.view_range(
+  self,
+  writer: mut emission.Writer,
+  start: ssa.ValueId,
+  stop: ssa.ValueId,
+) -> layout.Header[values.ScalarValue] uses Panic {
+  let address = self.sequence.start(mut writer).step_to(mut writer, index: start, stride: self.element.size)
+  let count = values.make_number(numbers.subtract_words(mut writer, left: stop, right: start))
+  layout.Header(address, length: copy count, capacity: count)
+}
+
+public fn Buffer.load_integer(
+  self,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  start: ssa.ValueId,
+  width: scalar.Width,
+  origin: ssa.Origin,
+) -> values.Value uses Panic {
+  let size = make_word(mut writer, width.bytes())
+  let stop = numbers.add_words(mut writer, left: start, right: size)
+  self.check_range(mut writer, mut failures, start, stop, origin)
+  let type = scalar.Scalar.Integer(width)
+  let held = self.locate_element(mut writer, start).load(mut writer, type)
+  values.Value.Scalar(own held, type)
+}
+
+public fn collect_array(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  target: Place,
+  array: Place,
+  element: layout.Layout,
+  count: UInt64,
+  origin: ssa.Origin,
+) uses Panic
+{
+  let capacity = make_word(mut writer, count)
+  let buffer = allocate_buffer(layouts, mut writer, mut failures, target, element, capacity, origin)
+  if array.layout.size == 0 {
+    return buffer.sequence.set_length(mut writer, capacity)
+  }
+  let collected = open_buffer(layouts, array, element)
+  let zero = make_word(mut writer, 0)
+  let target_start = buffer.locate_element(mut writer, zero)
+  let source_start = collected.locate_element(mut writer, zero)
+  values.move_elements(layouts, mut writer, target_start, source_start, element, count: capacity)
+  buffer.sequence.set_length(mut writer, capacity)
+}
+
+public fn exchange_header(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  buffer: Place,
+  slot: ssa.ValueId,
+) uses Panic
+{
+  let parked = at_address(mut writer, address: slot, offset: 0)
+  values.expose(layouts, mut writer, buffer)
+  let held = values.load_value(layouts, mut writer, buffer.location, buffer.layout)
+  let received = values.load_value(layouts, mut writer, parked, buffer.layout)
+  values.write_value(layouts, mut writer, parked, held, is_move: true)
+  values.write_value(layouts, mut writer, buffer.location, received, is_move: true)
+  values.take_over_external_elements(mut writer, buffer.location)
+}
+
+public fn compare_bytes(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  left: Place,
+  right: Place,
+  origin: ssa.Origin,
+) -> ssa.ValueId uses Panic {
+  let first = read_text(layouts, mut writer, left)
+  let second = read_text(layouts, mut writer, right)
+  let is_shorter = numbers.compare_words(mut writer, is_below, left: first.length, right: second.length)
+  let is_longer = numbers.compare_words(mut writer, is_below, left: second.length, right: first.length)
+  let common = numbers.select(mut writer, meaning.word, is_shorter, yes: first.length, no: second.length)
+  let operands = [values.hold_pointer(own first.start), values.hold_pointer(own second.start), values.hold_word(common)]
+  let difference = call_import(layouts, mut writer, system_library.memcmp(), own operands, origin)
+  let compared = difference.held().value()
+  let zero = numbers.make_constant(mut writer, int, bits: 0)
+  let is_less = meaning.IntegerComparison.Less(scalar.Signedness.Signed)
+  let is_same = numbers.compare_integers(
+    mut writer,
+    meaning.IntegerComparison.Equal,
+    scalar.Width.Bits32,
+    compared,
+    zero,
+  )
+  let is_before = numbers.compare_integers(mut writer, is_less, scalar.Width.Bits32, left: compared, right: zero)
+  let is_after = numbers.compare_integers(mut writer, is_less, scalar.Width.Bits32, left: zero, right: compared)
+  let precedes = numbers.select(mut writer, meaning.truth, is_same, yes: is_shorter, no: is_before)
+  let follows = numbers.select(mut writer, meaning.truth, is_same, yes: is_longer, no: is_after)
+  let minus_one = numbers.make_constant(mut writer, byte, bits: meaning.maximum_of(scalar.Width.Bits8))
+  numbers.select(mut writer, byte, precedes, yes: minus_one, no: follows)
+}
+
+public fn find_byte(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  bytes: Place,
+  sought: ssa.ValueId,
+  origin: ssa.Origin,
+) -> ssa.ValueId uses Panic {
+  let extended = numbers.resize_integer(mut writer, sought, source: unsigned_byte, target: scalar.Width.Bits32)
+  let searched = read_text(layouts, mut writer, bytes)
+  let start = searched.start.value()
+  let operands = [values.hold_pointer(own searched.start), values.hold_number(extended, int), values.hold_word(searched.length)]
+  let reached = call_import(layouts, mut writer, system_library.memchr(), own operands, origin)
+  let position = reached.held().value()
+  let to_integer = meaning.Conversion.PointerToInteger
+  let last = mut writer.compute(ssa.Operation.Convert(conversion: to_integer, value: position))
+  let first = mut writer.compute(ssa.Operation.Convert(conversion: to_integer, value: start))
+  let distance = numbers.subtract_words(mut writer, left: last, right: first)
+  let is_found = is_present(mut writer, position)
+  numbers.select(mut writer, meaning.word, is_found, yes: distance, no: searched.length)
+}
+
+public fn measure_text(
+  layouts: layout.Layouts, writer: mut emission.Writer, start: values.ScalarValue, origin: ssa.Origin,
+) -> ssa.ValueId uses Panic {
+  let measured = call_import(layouts, mut writer, system_library.strlen(), [values.hold_pointer(copy start)], origin)
+  measured.held().value()
+}
+
+fn retain_arguments(arguments: own List[values.Value]) -> List[values.Component] {
+  arguments.map(fn(value) { values.Component(value: copy value, is_moved: false) })
+}
+
+public fn call_routine(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  routine: routines.Routine,
+  arguments: own List[values.Value],
+  origin: ssa.Origin,
+) -> values.Value uses Panic {
+  let (symbol, signature) = routines.define_routine(routine)
+  values.call(
+    layouts,
+    mut writer,
+    values.CallTarget.Defined(symbol),
+    callables.Callable.of_scalars(own signature),
+    retain_arguments(own arguments),
+    origin,
+  )
+}
+
+fn call_import(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  function: system_library.Function,
+  arguments: own List[values.Value],
+  origin: ssa.Origin,
+) -> values.Value uses Panic {
+  let (symbol, signature) = system_library.define_import(function)
+  values.call(
+    layouts,
+    mut writer,
+    values.CallTarget.Imported(own symbol),
+    callables.Callable.of_scalars(own signature),
+    retain_arguments(own arguments),
+    origin,
+  )
+}
+
+fn call_pointer_routine(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  routine: routines.Routine.AllocateShared | routines.Routine.FindThread | routines.Routine.FindCapability,
+  arguments: own List[values.Value],
+  origin: ssa.Origin,
+) -> values.ScalarValue uses Panic {
+  let returned = call_routine(layouts, mut writer, routine, own arguments, origin)
+  copy returned.held()
+}
+
+fn pass_text(text: own Text) -> List[values.Value] {
+  let length = values.hold_word(text.length)
+  [values.hold_pointer(own text.start), own length]
+}
+
+public fn echo_text(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  text: Place,
+  origin: ssa.Origin,
+) uses Panic
+{
+  let passed = pass_text(read_text(layouts, mut writer, text))
+  let _ = call_routine(layouts, mut writer, routines.Routine.Echo, own passed, origin)
+}
+
+public fn report(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  routine: routines.Routine.Panic | routines.Routine.FailAssertion | routines.Routine.ReachTodo,
+  message: own Text,
+  origin: ssa.Origin,
+) uses Panic
+{
+  let passed = pass_text(own message)
+  let _ = call_routine(layouts, mut writer, routine, own passed, origin)
+}
+
+public fn report_text(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  message: Place,
+  origin: ssa.Origin,
+) uses Panic
+{
+  report(layouts, mut writer, routines.Routine.Panic, read_text(layouts, mut writer, message), origin)
+}
+
+let first_surrogate: UInt64 = 0xD800
+
+let after_surrogates: UInt64 = 0xE000
+
+public type Counting(stop: ssa.ValueId, type: scalar.IntegerType, is_inclusive: Bool, skips_surrogates: Bool)
+
+public type Counter(position: ssa.ValueId, is_finished: Option[ssa.ValueId])
+
+public fn Counter.arguments(self) -> List[ssa.ValueId] {
+  match self.is_finished {
+    Some(flag) => [self.position, flag]
+    None => [self.position]
+  }
+}
+
+public fn Counting.types(self) -> List[scalar.Scalar] {
+  let position = scalar.Scalar.Integer(self.type.width)
+  if self.is_inclusive { [position, meaning.truth] } else { [position] }
+}
+
+public fn Counting.start(self, writer: mut emission.Writer, first: ssa.ValueId) -> Counter {
+  let is_finished = if self.is_inclusive {
+    Some(numbers.make_constant(mut writer, meaning.truth, bits: 0))
+  } else {
+    None
+  }
+  Counter(position: first, is_finished)
+}
+
+public fn Counting.receive(self, parameters: List[ssa.ValueId]) -> Option[Counter] {
+  let position = (copy parameters.get(0))?
+  Some(Counter(position, is_finished: if self.is_inclusive { Some((copy parameters.get(1))?) } else { None }))
+}
+
+public fn Counting.has_next(self, writer: mut emission.Writer, counter: Counter) -> ssa.ValueId {
+  let comparison = if self.is_inclusive {
+    meaning.IntegerComparison.LessOrEqual(self.type.signedness)
+  } else {
+    meaning.IntegerComparison.Less(self.type.signedness)
+  }
+  let is_inside = numbers.compare_integers(
+    mut writer,
+    comparison,
+    self.type.width,
+    left: counter.position,
+    right: self.stop,
+  )
+  match counter.is_finished {
+    Some(flag) => {
+      let is_unfinished = numbers.negate_truth(mut writer, flag)
+      numbers.conjoin(mut writer, left: is_inside, right: is_unfinished)
+    }
+    None => is_inside
+  }
+}
+
+public fn Counting.advance(self, writer: mut emission.Writer, counter: Counter) -> Counter {
+  let width = self.type.width
+  let equal = meaning.IntegerComparison.Equal
+  let is_finished = if self.is_inclusive {
+    Some(numbers.compare_integers(mut writer, equal, width, left: counter.position, right: self.stop))
+  } else {
+    None
+  }
+  let one = numbers.make_integer(mut writer, width, bits: 1)
+  let add = meaning.IntegerBinary.Add
+  let successor = numbers.combine_integers(mut writer, add, width, left: counter.position, right: one)
+  if !self.skips_surrogates {
+    return Counter(position: successor, is_finished)
+  }
+  let surrogate = numbers.make_integer(mut writer, width, bits: first_surrogate)
+  let is_surrogate = numbers.compare_integers(mut writer, equal, width, left: successor, right: surrogate)
+  let skipped = numbers.make_integer(mut writer, width, bits: after_surrogates)
+  let type = scalar.Scalar.Integer(width)
+  Counter(position: numbers.select(mut writer, type, is_surrogate, yes: skipped, no: successor), is_finished)
+}
+
+let word_bytes: UInt64 = 8
+
+let implementation_word: UInt64 = 0
+
+let table_word: UInt64 = 1
+
+let first_captured_word: UInt64 = 2
+
+public type Lock(mutex: values.ScalarValue, tasks: values.ScalarValue)
+
+public type CapabilityEntry(capability: identity.DefinitionId.Capability, record: values.ScalarValue)
+
+fn measure_words(count: UInt64) -> UInt64 uses Panic {
+  count * word_bytes
+}
+
+fn write_words(writer: mut emission.Writer, memory: emission.Memory, words: List[Operand]) -> values.ScalarValue uses Panic {
+  let start = values.locate_memory(memory)
+  for index, word in words.enumerate() {
+    start.field(measure_words(index)).store(mut writer, word.type, word.held)
+  }
+  values.make_address(memory)
+}
+
+fn write_constant_words(writer: mut emission.Writer, words: List[Operand]) -> values.ScalarValue uses Panic {
+  let memory = mut writer.reserve_constant(ssa.Slot(bytes: measure_words(words.length()), alignment: word_bytes))
+  write_words(mut writer, memory, words)
+}
+
+public fn write_environment(
+  writer: mut emission.Writer,
+  words: List[Operand],
+) -> values.ScalarValue uses Panic {
+  if words.is_empty() { make_null(mut writer) } else { write_constant_words(mut writer, words) }
+}
+
+public fn read_word(
+  writer: mut emission.Writer,
+  record: values.ScalarValue,
+  index: UInt64,
+  type: scalar.Scalar,
+) -> values.ScalarValue uses Panic {
+  record.follow(mut writer).field(measure_words(index)).load(mut writer, type)
+}
+
+public fn bind_capability(
+  writer: mut emission.Writer,
+  provider: values.ScalarValue,
+  methods: symbol.Symbol,
+  captured: List[values.ScalarValue],
+) -> values.ScalarValue uses Panic {
+  var words: List[Operand] = [
+    values.Value.Scalar(held: copy provider, type: pointer),
+    values.Value.Scalar(held: values.address_static(mut writer, methods), type: pointer),
+  ]
+  for record in captured {
+    mut words.push(values.Value.Scalar(held: copy record, type: pointer))
+  }
+  write_constant_words(mut writer, words)
+}
+
+public fn bind_locked(
+  writer: mut emission.Writer,
+  lock: Lock,
+  methods: symbol.Symbol,
+  record: values.ScalarValue,
+) -> values.ScalarValue uses Panic {
+  bind_capability(mut writer, lock.mutex, methods, captured: [copy record, copy lock.tasks])
+}
+
+public fn create_lock(writer: mut emission.Writer, tasks: own values.ScalarValue) -> Lock uses Panic {
+  let memory = mut writer.reserve(ssa.Slot(bytes: word_bytes, alignment: word_bytes))
+  let mutex = write_words(mut writer, memory, [values.Value.Scalar(held: values.make_number(make_word(mut writer, 0)), type: word)])
+  Lock(own mutex, own tasks)
+}
+
+public fn address_provider(
+  writer: mut emission.Writer,
+  provider: values.Value,
+) -> values.ScalarValue {
+  match provider {
+    Stored(location, layout: contents) if contents.size > 0 => values.address_of(mut writer, location, contents.size)
+    _ => values.make_number(numbers.make_constant(mut writer, pointer, bits: word_bytes))
+  }
+}
+
+public fn address_word(writer: mut emission.Writer, address: values.ScalarValue) -> Operand uses Panic {
+  let exposed = values.convert(mut writer, meaning.Conversion.PointerToInteger, address)
+  values.Value.Scalar(held: values.make_number(exposed.value()), type: word)
+}
+
+public fn read_implementation(
+  writer: mut emission.Writer,
+  record: values.ScalarValue,
+) -> values.ScalarValue uses Panic {
+  read_word(mut writer, record, implementation_word, pointer)
+}
+
+public fn read_captured(
+  writer: mut emission.Writer,
+  record: values.ScalarValue,
+  position: UInt64,
+) -> values.ScalarValue uses Panic {
+  let index = position + first_captured_word
+  read_word(mut writer, record, index, pointer)
+}
+
+public fn load_method(
+  writer: mut emission.Writer,
+  record: values.ScalarValue,
+  slot: UInt64,
+) -> ssa.ValueId uses Panic {
+  let table = read_word(mut writer, record, table_word, pointer)
+  read_word(mut writer, table, slot, pointer).value()
+}
+
+fn store_field(
+  writer: mut emission.Writer, record: values.Location, field: records.Field, held: values.ScalarValue,
+) uses Panic
+{
+  record.field(field.offset()).store(mut writer, field.type(), held)
+}
+
+public fn write_capability_table(
+  writer: mut emission.Writer,
+  entries: List[CapabilityEntry],
+) -> values.ScalarValue uses Panic {
+  if entries.is_empty() {
+    return make_null(mut writer)
+  }
+  let size = tables.capability_table.entries + entries.length() * tables.capability_entry.size
+  let memory = mut writer.reserve_constant(ssa.Slot(bytes: size, alignment: word_bytes))
+  let start = values.locate_memory(memory)
+  store_field(mut writer, start, tables.capability_table.count, values.make_number(make_word(mut writer, entries.length())))
+  for index, (capability, record) in entries.enumerate() {
+    let entry = start.field(tables.capability_table.entries + index * tables.capability_entry.size)
+    store_field(mut writer, entry, tables.capability_entry.record, record)
+    store_field(mut writer, entry, tables.capability_entry.high, values.make_number(make_word(mut writer, capability.key.high)))
+    store_field(mut writer, entry, tables.capability_entry.low, values.make_number(make_word(mut writer, capability.key.low)))
+  }
+  values.make_address(memory)
+}
+
+public fn find_capability(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  table: own values.ScalarValue,
+  capability: identity.DefinitionId.Capability,
+  origin: ssa.Origin,
+) -> values.ScalarValue uses Panic {
+  let high = values.hold_number(make_word(mut writer, capability.key.high), word)
+  let low = values.hold_number(make_word(mut writer, capability.key.low), word)
+  let arguments = [values.hold_pointer(own table), own high, own low]
+  call_pointer_routine(layouts, mut writer, routines.Routine.FindCapability, own arguments, origin)
+}
+
+type Cause =
+  | Checked(failure: routines.Failure)
+  | Asserted(message: String)
+
+type FailureKey(cause: Cause, origin: ssa.Origin)
+
+type FailureBlock(cause: Cause, origin: ssa.Origin, arrivals: List[emission.Arrival])
+
+public opaque type Failures(are_checked: Bool, blocks: List[FailureBlock], indices: Map[FailureKey, UInt64])
+
+public fn Failures.create(are_checked: Bool) -> Failures
+  ensures result.is_checked() == are_checked
+{
+  Failures(are_checked, blocks: [], indices: [:])
+}
+
+fn Failures.is_checked(self) -> Bool
+  ensures result == self.are_checked
+  cost time O(1)
+  cost allocations == 0
+{
+  self.are_checked
+}
+
+fn Failures.add(mut self, cause: own Cause, origin: ssa.Origin, arrival: own emission.Arrival)
+  ensures self.is_checked() == old(self.is_checked())
+{
+  let key = FailureKey(cause: copy cause, origin)
+  if self.indices.get(key) is Some(index) && index < self.blocks.length() {
+    mut self.blocks[index].arrivals.push(own arrival)
+    return
+  }
+  mut self.indices.insert(own key, self.blocks.length())
+  mut self.blocks.push(FailureBlock(own cause, origin, arrivals: [own arrival]))
+}
+
+fn Failures.fail_when(mut self, writer: mut emission.Writer, fails: ssa.ValueId, failure: routines.Failure, origin: ssa.Origin)
+  requires self.is_checked()
+  ensures self.is_checked()
+{
+  mut self.divert(mut writer, fails, failure, origin)
+}
+
+fn Failures.divert(mut self, writer: mut emission.Writer, fails: ssa.ValueId, failure: routines.Failure, origin: ssa.Origin)
+  ensures self.is_checked() == old(self.is_checked())
+{
+  let arms = mut writer.branch(fails)
+  mut writer.resume(arms.yes)
+  mut self.add(Cause.Checked(failure), origin, writer.leave([]))
+  mut writer.resume(arms.no)
+}
+
+fn Failures.require_below(
+  mut self,
+  writer: mut emission.Writer,
+  value: ssa.ValueId,
+  limit: ssa.ValueId,
+  failure: routines.Failure,
+  origin: ssa.Origin,
+) {
+  if self.is_checked() {
+    let at_most = numbers.compare_words(mut writer, numbers.is_at_most, left: limit, right: value)
+    mut self.fail_when(mut writer, at_most, failure, origin)
+  }
+}
+
+fn Failures.require_ordered(
+  mut self,
+  writer: mut emission.Writer,
+  lower: ssa.ValueId,
+  upper: ssa.ValueId,
+  failure: routines.Failure,
+  origin: ssa.Origin,
+) {
+  if self.is_checked() {
+    let is_reversed = numbers.compare_words(mut writer, is_below, left: upper, right: lower)
+    mut self.fail_when(mut writer, is_reversed, failure, origin)
+  }
+}
+
+public fn check_assertion(
+  writer: mut emission.Writer,
+  failures: mut Failures,
+  condition: ssa.ValueId,
+  message: own String,
+  origin: ssa.Origin,
+) {
+  let arms = mut writer.branch(condition)
+  mut writer.resume(arms.no)
+  mut failures.add(Cause.Asserted(own message), origin, writer.leave([]))
+  mut writer.resume(arms.yes)
+}
+
+public fn write_failures(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  texts: mut Texts,
+  failures: own Failures,
+) uses Panic
+{
+  for block in own failures.blocks {
+    let _ = mut writer.join(block.arrivals, types: [])
+    match own block.cause {
+      Checked(failure) => {
+        let _ = call_routine(layouts, mut writer, routines.Routine.Fail(failure), arguments: [], block.origin)
+      }
+      Asserted(message) => {
+        let text = define_text(mut writer, mut texts, own message)
+        report(layouts, mut writer, routines.Routine.FailAssertion, own text, block.origin)
+      }
+    }
+  }
+}
+
+fn fit_scalar(
+  writer: mut emission.Writer,
+  value: Operand,
+  produced: layout.Layout,
+) -> values.Value uses Panic {
+  let expected = produced.scalar().expect("a scalar is read of a value that is none")
+  if value.type == expected {
+    return copy value
+  }
+  if value.type is Pointer && expected == word {
+    let exposed = values.convert(mut writer, meaning.Conversion.PointerToInteger, value.held)
+    return values.hold_word(exposed.value())
+  }
+  Panic.crash("a scalar has another type than the one that its reader expects")
+}
+
+public type Operand: values.Value.Scalar
+
+public type Place: values.Value.Stored
+
+let pointer: scalar.Scalar = scalar.Scalar.Pointer
+
+let byte: scalar.Scalar.Integer = scalar.Scalar.Integer(scalar.Width.Bits8)
+
+let int: scalar.Scalar.Integer = scalar.Scalar.Integer(scalar.Width.Bits32)
+
+let word: scalar.Scalar.Integer = scalar.Scalar.Integer(scalar.Width.Bits64)
+
+let unsigned_byte: scalar.IntegerType = scalar.IntegerType(
+  signedness: scalar.Signedness.Unsigned,
+  width: scalar.Width.Bits8,
+)
+
+let is_below: meaning.IntegerComparison = meaning.IntegerComparison.Less(scalar.Signedness.Unsigned)
+
+public opaque type Texts(contents: Set[String])
+
+public fn Texts.empty() -> Texts {
+  Texts([])
+}
+
+public fn Texts.contents(self) -> view Set[String]
+  views self
+{
+  self.contents
+}
+
+public type Text(start: values.ScalarValue, length: ssa.ValueId)
+
+fn make_word(writer: mut emission.Writer, bits: UInt64) -> ssa.ValueId {
+  numbers.make_constant(mut writer, meaning.word, bits)
+}
+
+public fn make_null(writer: mut emission.Writer) -> values.ScalarValue {
+  values.make_number(numbers.make_constant(mut writer, pointer, bits: 0))
+}
+
+fn at_address(
+  writer: mut emission.Writer,
+  address: ssa.ValueId,
+  offset: UInt64,
+) -> values.Location uses Panic {
+  let distance = make_word(mut writer, offset)
+  let start = numbers.add_words(mut writer, left: address, right: distance)
+  values.convert(mut writer, meaning.Conversion.IntegerToPointer, values.make_number(start)).follow(mut writer)
+}
+
+public fn define_text(writer: mut emission.Writer, texts: mut Texts, text: own String) -> Text {
+  let start = values.address_static(mut writer, data.text_symbol(text))
+  let length = make_word(mut writer, text.bytes().length())
+  mut texts.contents.insert(own text)
+  Text(own start, length)
+}
+
+fn read_text(layouts: layout.Layouts, writer: mut emission.Writer, text: Place) -> Text uses Panic {
+  let bytes = values.open_sequence(layouts, copy text.location, text.layout)
+  Text(start: bytes.start(mut writer), length: bytes.length(mut writer))
+}
+
+fn is_present(writer: mut emission.Writer, address: ssa.ValueId) -> ssa.ValueId {
+  let absent = numbers.make_constant(mut writer, pointer, bits: 0)
+  let comparison = meaning.Comparison.OfPointers(is_equal: false)
+  mut writer.compute(ssa.Operation.Compare(own comparison, left: address, right: absent))
+}
+
+public fn read_seed_part(
+  writer: mut emission.Writer,
+  part: ssa.ValueId,
+  produced: layout.Layout,
+) -> values.Value uses Panic {
+  let count = make_word(mut writer, routines.seed_part_count)
+  let index = numbers.divide(mut writer, numbers.DivisionResult.Remainder, numbers.unsigned_word, part, count)
+  let seed = mut writer.address_of(
+    symbol.Referent.Defined(routines.static_symbol(routines.StaticObject.SeedParts)),
+    offset: 0,
+  )
+  let held = values.make_external_address(mut writer, seed)
+  let read = held.step_to(mut writer, index, stride: word_bytes).follow(mut writer).load(mut writer, word)
+  fit_scalar(mut writer, values.Value.Scalar(held: values.make_number(read.value()), type: word), produced)
+}
+
+public fn box_element(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  element: values.Component,
+  contents: layout.Layout,
+  origin: ssa.Origin,
+) -> ssa.ValueId uses Panic {
+  if contents.size == 0 {
+    return make_word(mut writer, 0)
+  }
+  let box = allocate_box(layouts, mut writer, element, contents, origin)
+  values.convert(mut writer, meaning.Conversion.PointerToInteger, box).value()
+}
+
+public fn open_box(
+  writer: mut emission.Writer,
+  item: ssa.ValueId,
+  contents: layout.Layout,
+) -> Option[values.ScalarValue] uses Panic {
+  if contents.size == 0 {
+    return None
+  }
+  Some(values.convert(mut writer, meaning.Conversion.IntegerToPointer, values.make_number(item)))
+}
+
+public fn receive_element(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  item: ssa.ValueId,
+  contents: layout.Layout,
+) -> values.Value uses Panic {
+  let Some(box) = open_box(mut writer, item, contents) else {
+    return values.Value.Nothing
+  }
+  let received = values.load_value(layouts, mut writer, box.follow_object(mut writer, contents), contents)
+  free_box(mut writer, box, contents)
+  own received
+}
+
+public fn lock_shared(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  shared: values.ScalarValue,
+  contents: layout.Layout,
+  origin: ssa.Origin,
+) -> values.Location uses Panic {
+  let _ = call_routine(layouts, mut writer, routines.Routine.LockShared, [values.hold_pointer(copy shared)], origin)
+  shared.follow_object(mut writer, contents)
+}
+
+public fn unlock_shared(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  shared: values.ScalarValue,
+  origin: ssa.Origin,
+) uses Panic
+{
+  let _ = call_routine(layouts, mut writer, routines.Routine.UnlockShared, [values.hold_pointer(copy shared)], origin)
+}
+
+public fn share(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: values.Component,
+  contents: layout.Layout,
+  origin: ssa.Origin,
+) -> values.ScalarValue uses Panic {
+  let size = values.hold_word(make_word(mut writer, contents.size))
+  let routine = routines.Routine.AllocateShared
+  let allocated = call_pointer_routine(layouts, mut writer, routine, [own size], origin)
+  values.expose(layouts, mut writer, value.value)
+  values.write_value(layouts, mut writer, allocated.follow_object(mut writer, contents), value.value, is_move: value.is_moved)
+  let exposed = values.convert(mut writer, meaning.Conversion.PointerToInteger, allocated)
+  values.convert(mut writer, meaning.Conversion.IntegerToPointer, exposed)
+}
+
+fn allocate_box_memory(
+  writer: mut emission.Writer,
+  contents: layout.Layout,
+  origin: ssa.Origin,
+) -> emission.Memory {
+  let bytes = make_word(mut writer, contents.size)
+  mut writer.allocate(bytes, Some(origin))
+}
+
+fn allocate_box(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  value: values.Component,
+  contents: layout.Layout,
+  origin: ssa.Origin,
+) -> values.ScalarValue uses Panic {
+  let memory = allocate_box_memory(mut writer, contents, origin)
+  values.write_value(layouts, mut writer, values.locate_memory(memory), value.value, is_move: value.is_moved)
+  values.make_address(memory)
+}
+
+public fn allocate_box_record(
+  layouts: layout.Layouts,
+  writer: mut emission.Writer,
+  contents: layout.Layout,
+  components: List[values.Component],
+  origin: ssa.Origin,
+) -> values.ScalarValue uses Panic {
+  let memory = allocate_box_memory(mut writer, contents, origin)
+  values.write_record(layouts, mut writer, values.locate_memory(memory), contents, components)
+  values.make_address(memory)
+}
+
+public fn free_box(
+  writer: mut emission.Writer,
+  box: values.ScalarValue,
+  contents: layout.Layout,
+) uses Panic
+{
+  mut writer.free(box.point(mut writer), bytes: make_word(mut writer, contents.size), origin: None)
+}

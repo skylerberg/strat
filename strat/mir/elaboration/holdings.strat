@@ -1,0 +1,216 @@
+use core
+use core.types
+use mir.mir
+use mir.task_accesses
+use support.language
+use type_properties.program_types
+
+public fn enter_viewed(held: mir.Place) -> mir.Place {
+  held.project([mir.Projection.DerefView])
+}
+
+public fn find_viewed_place(value: mir.Rvalue) -> Option[mir.Place] {
+  match value {
+    ToView(Use(place, ..) | Borrow(place, ..)) => Some(copy place)
+    Operand(Use(place, ..) | Borrow(place, mode: Read, ..)) => Some(enter_viewed(place))
+    _ => None
+  }
+}
+
+fn find_read_place(value: mir.Rvalue) -> Option[view mir.Place] {
+  match value {
+    Operand(Use(place, ..) | Borrow(place, mode: Read, ..)) | ToView(Use(place, ..) | Borrow(place, ..)) => Some(place)
+    _ => None
+  }
+}
+
+internal fn find_defined(statement: mir.Statement[mir.Executable]) -> Option[UInt64] {
+  match statement.kind {
+    Run(instruction) => find_defined_local(instruction)
+    Added(Close(target, ..)) => if target.root is Local(local) { Some(local) } else { None }
+    Added(_) => None
+  }
+}
+
+internal fn find_named_place(instruction: mir.Instruction) -> Option[(UInt64, view mir.Place)] {
+  match instruction {
+    Bind(local, source, ..) => Some((local, source))
+    Assign(target, value, ..) => Some((target.whole_local()?, find_read_place(value)?))
+    _ => None
+  }
+}
+
+internal fn find_defined_local(instruction: mir.Instruction) -> Option[UInt64] {
+  match instruction {
+    Assign(target, ..) | Call(destination: Some(target), ..) => if target.root is Local(local) { Some(local) } else { None }
+    Bind(local, ..) => Some(local)
+    _ => None
+  }
+}
+
+type Definitions(defined: Set[UInt64], redefined: Set[UInt64], from_places: Set[UInt64], captured: Set[UInt64])
+
+fn Definitions.define(mut self, local: UInt64) {
+  if !(mut self.defined.insert_new(local)) { mut self.redefined.insert(local) }
+}
+
+fn Definitions.visit(mut self, instruction: mir.Instruction) {
+  if find_named_place(instruction) is Some((local, _)) { mut self.from_places.insert(local) }
+  match instruction {
+    Assign(target, ..) => if target.whole_local() is Some(local) { mut self.define(local) }
+    Call(destination: Some(target), ..) => if target.whole_local() is Some(local) { mut self.define(local) }
+    Bind(local, ..) => mut self.define(local)
+    _ => {}
+  }
+}
+
+fn list_definitions(body: mir.Body[mir.Executable]) -> Definitions {
+  var definitions = Definitions(defined: [], redefined: [], from_places: [], captured: [])
+  for local in body.parameters { mut definitions.define(local) }
+  for block in body.blocks {
+    for statement in block.statements {
+      match statement.kind {
+        Run(instruction) => mut definitions.visit(instruction)
+        Added(Close(target, captures, ..)) => {
+          if target.whole_local() is Some(local) { mut definitions.define(local) }
+          for capture in captures {
+            if capture.place.whole_local() is Some(local) { mut definitions.captured.insert(local) }
+          }
+        }
+        Added(_) => {}
+      }
+    }
+    match block.terminator {
+      For(head) => mut definitions.define(head.part)
+      Cancel(returned: Some(sent), ..) => mut definitions.define(sent.local)
+      _ => {}
+    }
+  }
+  own definitions
+}
+
+fn name_viewed_places(program: core.Program, body: mut mir.Body[mir.Executable], tasks: List[task_accesses.TaskAccesses])
+  modifies body.locals
+  uses Panic
+{
+  let definitions = list_definitions(body)
+  for local in definitions.from_places {
+    if !definitions.redefined.contains(local) && !definitions.captured.contains(local)
+      && body.locals[local].local_type is View(viewed) && !program_types.is_header(program, viewed)
+      && !tasks.any(fn(task) { task.inside.contains(local) && task.outside.contains(local) })
+    {
+      body.locals[local].holding = mir.Holding.ViewedPlace
+    }
+  }
+}
+
+fn point_across_tasks(body: mut mir.Body[mir.Executable], tasks: List[task_accesses.TaskAccesses])
+  modifies body.locals
+  uses Panic
+{
+  for task in tasks {
+    for block in task.blocks {
+      for statement in body.blocks[block].statements {
+        if find_defined(statement) is Some(local)
+          && body.locals[local].holding is Place && task.outside.contains(local)
+        {
+          body.locals[local].holding = mir.Holding.PlaceAddress
+        }
+      }
+    }
+  }
+}
+
+type Reached(type: types.Type, is_assignable: Bool, is_in_header: Bool)
+
+fn Reached.enter_header(self, program: core.Program) -> Reached {
+  match self.type {
+    View(viewed) if program_types.is_header(program, viewed) =>
+      Reached(type: copy viewed, is_assignable: self.is_assignable, is_in_header: true)
+    _ => copy self
+  }
+}
+
+fn Reached.select(self, program: core.Program, variant: Option[types.VariantIndex], index: UInt64) -> Reached
+  uses Panic, RunForever
+{
+  let type = program_types.find_field_type(program, self.type, variant, index)
+  Reached(own type, is_assignable: self.is_assignable, is_in_header: self.is_in_header)
+}
+
+fn lies_in_assignable_header(program: core.Program, body: mir.Body[mir.Executable], place: mir.Place) -> Bool
+  uses Panic, RunForever
+{
+  let Local(local) = place.root else { return false }
+  let info = body.locals[local]
+  var reached = Reached(type: copy info.local_type, is_assignable: info.is_assignable(), is_in_header: false)
+  for projection in place.projections {
+    let entered = reached.enter_header(program)
+    reached = match projection {
+      Field(field) => entered.select(program, variant: None, field.index)
+      TupleElement(index) => entered.select(program, variant: None, index)
+      VariantField(variant, field) => entered.select(program, Some(variant), field.index)
+      DerefMut => Reached(type: copy types.strip_mut(reached.type), is_assignable: !reached.is_in_header, is_in_header: false)
+      DerefView => match reached.type {
+        View(viewed) if !program_types.is_header(program, viewed) =>
+          Reached(type: copy viewed, is_assignable: false, is_in_header: false)
+        _ => own entered
+      }
+      Element(..) => Reached(
+        type: program_types.find_element_type(program, entered.type),
+        is_assignable: entered.is_assignable && !entered.is_in_header, is_in_header: false,
+      )
+      Range(..) => return false
+    }
+  }
+  let entered = reached.enter_header(program)
+  entered.is_in_header && entered.is_assignable
+}
+
+fn list_names_of_assignable_headers(program: core.Program, body: mir.Body[mir.Executable]) -> Set[UInt64]
+  uses Panic, RunForever
+{
+  var names: Set[UInt64] = []
+  for block in body.blocks {
+    for statement in block.statements {
+      if statement.kind is Run(Bind(local, source, mode: Read, ..)) && lies_in_assignable_header(program, body, source) {
+        mut names.insert(local)
+      }
+    }
+  }
+  own names
+}
+
+fn copy_named(locals: List[mir.LocalInfo], names: Set[UInt64], instruction: mir.Instruction) -> Option[mir.Instruction]
+  uses Panic
+{
+  let Bind(local, source, origin, ..) = instruction else { return None }
+  if !names.contains(local) { return None }
+  let value = mir.Operand.Borrow(place: copy source, operand_type: copy locals[local].local_type, mode: language.Mode.Read, origin)
+  Some(mir.Instruction.Assign(target: mir.Place.local(local), value: mir.Rvalue.Operand(own value), is_initialization: true))
+}
+
+internal fn hold_locals(program: core.Program, body: mut mir.Body[mir.Executable])
+  modifies body.locals
+  uses Panic
+{
+  let tasks = task_accesses.list_task_accesses(body)
+  name_viewed_places(program, mut body, tasks)
+  point_across_tasks(mut body, tasks)
+}
+
+internal fn copy_assignable_headers(program: core.Program, body: mut mir.Body[mir.Executable])
+  modifies body.locals, body.blocks
+  uses Panic, RunForever
+{
+  let names = list_names_of_assignable_headers(program, body)
+  if names.is_empty() { return }
+  for local in names { body.locals[local].holding = mir.Holding.Value }
+  for block in 0..body.blocks.length() {
+    for step in 0..body.blocks[block].statements.length() {
+      if body.blocks[block].statements[step].kind is Run(instruction) && copy_named(body.locals, names, instruction) is Some(assignment) {
+        body.blocks[block].statements[step].kind = mir.StatementKind.Run(copy assignment)
+      }
+    }
+  }
+}

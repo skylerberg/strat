@@ -1,0 +1,400 @@
+use backend.block_layout
+use backend.object
+use backend.ssa
+use backend.symbol
+use backend.x86_64.encoding
+use backend.x86_64.machine
+use standard.numbers.integers
+
+internal type Draft(pieces: List[Piece], label_count: UInt64)
+  invariant forall i in 0..pieces.length() => names_labels(pieces[i], count: label_count)
+
+internal transparent proof fn extends(after: Draft, before: Draft) -> Bool {
+  after.label_count == before.label_count && after.pieces.length() >= before.pieces.length()
+}
+
+internal fn Draft.add(mut self, piece: own Piece)
+  requires names_labels(piece, count: self.label_count)
+  ensures extends(self, old(self))
+{
+  mut self.pieces.push(own piece)
+}
+
+internal fn Draft.add_code(mut self, code: own encoding.Code)
+  ensures extends(self, old(self))
+{
+  mut self.add(Piece.Straight(own code))
+}
+
+internal fn Draft.jump(mut self, jump: encoding.Jump, target: UInt64)
+  requires target < self.label_count
+  ensures extends(self, old(self))
+{
+  mut self.add(Piece.Jump(jump, target))
+}
+
+fn Draft.branch_on(
+  mut self,
+  proof block_count: UInt64,
+  condition: encoding.Condition,
+  yes: UInt64,
+  no: UInt64,
+  next: UInt64,
+  is_colder: (fn(first: UInt64, second: UInt64) -> Bool requires first < block_count && second < block_count),
+)
+  requires yes < block_count && no < block_count && block_count <= self.label_count
+  ensures extends(self, old(self))
+{
+  match block_layout.orient_branch(block_count, yes, no, next: Some(next), is_colder) {
+    FallThrough => {}
+    Jump(target) => mut self.jump(encoding.Jump.Always, target)
+    Test(target, is_negated, otherwise) => {
+      mut self.jump(encoding.Jump.When(if is_negated { condition.inverted() } else { condition }), target)
+      if otherwise is Some(continued) { mut self.jump(encoding.Jump.Always, target: continued) }
+    }
+  }
+}
+
+fn Draft.branch_on_equal_floats(
+  mut self,
+  proof block_count: UInt64,
+  same: UInt64,
+  other: UInt64,
+  next: UInt64,
+  is_colder: (fn(first: UInt64, second: UInt64) -> Bool requires first < block_count && second < block_count),
+)
+  requires same < block_count && other < block_count && block_count <= self.label_count
+  ensures extends(self, old(self))
+{
+  mut self.jump(encoding.Jump.When(encoding.Condition.Parity), target: other)
+  mut self.branch_on(block_count, encoding.Condition.Equal, yes: same, no: other, next, is_colder)
+}
+
+internal fn Draft.branch(
+  mut self,
+  proof block_count: UInt64,
+  test: machine.FlagTest,
+  yes: UInt64,
+  no: UInt64,
+  next: UInt64,
+  is_colder: (fn(first: UInt64, second: UInt64) -> Bool requires first < block_count && second < block_count),
+)
+  requires yes < block_count && no < block_count && block_count <= self.label_count
+  ensures extends(self, old(self))
+{
+  match test {
+    When(condition) => mut self.branch_on(block_count, condition, yes, no, next, is_colder)
+    WhenOrderedEqual => mut self.branch_on_equal_floats(block_count, same: yes, other: no, next, is_colder)
+    WhenUnorderedOrNotEqual => mut self.branch_on_equal_floats(block_count, same: no, other: yes, next, is_colder)
+  }
+}
+
+internal fn Draft.branch_order(
+  mut self,
+  proof block_count: UInt64,
+  equal: UInt64,
+  below: UInt64,
+  above: UInt64,
+  next: UInt64,
+  is_colder: (fn(first: UInt64, second: UInt64) -> Bool requires first < block_count && second < block_count),
+)
+  requires equal < block_count && below < block_count && above < block_count && block_count <= self.label_count
+  ensures extends(self, old(self))
+{
+  if next == equal {
+    mut self.jump(encoding.Jump.When(encoding.Condition.Below), target: below)
+    mut self.jump(encoding.Jump.When(encoding.Condition.Above), target: above)
+    return
+  }
+  mut self.jump(encoding.Jump.When(encoding.Condition.Equal), target: equal)
+  mut self.branch_on(block_count, encoding.Condition.Below, yes: below, no: above, next, is_colder)
+}
+
+internal fn finish_fragment(item: symbol.Symbol, name: String, rendered: own Rendered) -> object.Fragment {
+  let (code, lines) = own rendered
+  object.Fragment(
+    symbol: item,
+    name: copy name,
+    section: object.Section.Code,
+    alignment: 16,
+    bytes: own code.bytes,
+    references: own code.references,
+    lines: Some(own lines),
+  )
+}
+
+internal type Piece =
+  | Straight(code: encoding.Code)
+  | Jump(jump: encoding.Jump, target: UInt64)
+  | LabelAddress(register: encoding.Register, target: UInt64)
+  | Offsets(base: UInt64, targets: List[UInt64])
+  | ReturnAddress(origins: List[ssa.Origin])
+
+internal transparent proof fn names_labels(piece: Piece, count: UInt64) -> Bool {
+  match piece {
+    Jump(target, ..) | LabelAddress(target, ..) => target < count
+    Offsets(base, targets) => base < count && (forall i in 0..targets.length() => targets[i] < count)
+    Straight(_) | ReturnAddress(_) => true
+  }
+}
+
+internal type Program(pieces: List[Piece], labels: List[UInt64])
+  invariant forall i in 0..pieces.length() => names_labels(pieces[i], count: labels.length())
+  invariant forall i in 0..labels.length() => labels[i] <= pieces.length()
+
+internal type Refusal =
+  | TooLarge(excess: object.FragmentTooLarge)
+  | DistantJump
+
+internal fn Refusal.describe(self) -> String {
+  match self {
+    TooLarge(excess) => excess.describe()
+    DistantJump => "a short jump does not reach its target"
+  }
+}
+
+type Rendered(code: encoding.Code, lines: List[object.LineEntry])
+
+fn measure(piece: Piece, is_long: Bool) -> Option[UInt64]
+  cost allocations == 0
+{
+  match piece {
+    Straight(code) => Some(code.length())
+    ReturnAddress(_) => Some(0)
+    Jump(jump, ..) => Some(if is_long { jump.long_length() } else { encoding.short_jump_length })
+    LabelAddress(..) => Some(encoding.relative_address_length)
+    Offsets(targets, ..) => integers.checked_multiply(targets.length(), 4)
+  }
+}
+
+transparent proof fn are_offsets(starts: List[UInt64]) -> Bool {
+  forall i in 0..starts.length() => starts[i] <= object.greatest_fragment_bytes
+}
+
+fn locate_pieces(pieces: List[Piece], is_long: List[Bool]) -> Result[List[UInt64], Refusal]
+  requires is_long.length() == pieces.length()
+  ensures result is Ok(starts) ==> starts.length() == pieces.length() + 1 && are_offsets(starts)
+{
+  var starts: List[UInt64] = List.with_capacity(pieces.length() + 1)
+  var offset: UInt64 = 0
+  mut starts.push(offset)
+  for index in 0..pieces.length()
+    invariant starts.length() == index + 1 && are_offsets(starts) && offset <= object.greatest_fragment_bytes
+  {
+    let Some(length) = measure(pieces[index], is_long[index]) else {
+      return Err(Refusal.TooLarge(object.FragmentTooLarge(bytes: UInt64.maximum)))
+    }
+    if length > object.greatest_fragment_bytes - offset {
+      return Err(Refusal.TooLarge(object.FragmentTooLarge(bytes: integers.saturating_add(offset, length))))
+    }
+    offset += length
+    mut starts.push(offset)
+  }
+  Ok(own starts)
+}
+
+fn distance_between(end: UInt64, target: UInt64) -> Int32
+  requires end <= object.greatest_fragment_bytes && target <= object.greatest_fragment_bytes
+  cost allocations == 0
+{
+  integers.from_integer[Int32, UInt64](target) - integers.from_integer[Int32, UInt64](end)
+}
+
+fn is_near(distance: Int32) -> Bool
+  ensures result == (-128 <= distance && distance <= 127)
+  cost allocations == 0
+{
+  -128 <= distance && distance <= 127
+}
+
+type RelaxJump(piece: UInt64, target_piece: UInt64, growth: Int32, distance: Int32, is_long: Bool)
+  invariant 0 <= growth && growth <= 4
+  invariant is_long || (-128 <= distance && distance <= 127)
+
+transparent proof fn count_short(jumps: List[RelaxJump], count: UInt64) -> UInt64
+  requires count <= jumps.length()
+  ensures result <= count
+  decreases count
+{
+  if count == 0 { 0 } else { count_short(jumps, count: count - 1) + (if jumps[count - 1].is_long { 0 } else { 1 }) }
+}
+
+theorem lengthening_decreases_short(before: List[RelaxJump], after: List[RelaxJump], target: UInt64, count: UInt64)
+  requires before.length() == after.length()
+  requires target < before.length() && count <= before.length()
+  requires forall i in 0..before.length() => i != target ==> after[i] == before[i]
+  ensures !before[target].is_long && after[target].is_long ==>
+    count_short(after, count) + (if target < count { 1 } else { 0 }) == count_short(before, count)
+  ensures before[target].is_long == after[target].is_long ==> count_short(after, count) == count_short(before, count)
+  decreases count
+{
+  if count > 0 {
+    if count - 1 != target {
+      assert after[count - 1] == before[count - 1]
+    }
+    lengthening_decreases_short(before, after, target, count: count - 1)
+  }
+}
+
+fn first_jump_from(jumps: List[RelaxJump], piece: UInt64) -> UInt64
+  ensures result <= jumps.length()
+  cost time O(log(jumps.length()))
+  cost allocations == 0
+{
+  var low: UInt64 = 0
+  var high = jumps.length()
+  while low < high
+    invariant low <= high && high <= jumps.length()
+    decreases high - low
+    cost time O(log(jumps.length()) - log(high - low))
+    cost allocations == 0
+  {
+    let middle = low + (high - low) / 2
+    if jumps[middle].piece < piece {
+      low = middle + 1
+    } else {
+      high = middle
+    }
+  }
+  low
+}
+
+fn list_jumps(program: Program, starts: List[UInt64]) -> List[RelaxJump]
+  requires starts.length() == program.pieces.length() + 1 && are_offsets(starts)
+  ensures forall i in 0..result.length() => result[i].piece < program.pieces.length()
+{
+  var jumps: List[RelaxJump] = []
+  for index in 0..program.pieces.length()
+    invariant forall i in 0..jumps.length() => jumps[i].piece < program.pieces.length()
+  {
+    if program.pieces[index] is Jump(jump, target) {
+      proof { assert names_labels(program.pieces[index], count: program.labels.length()) }
+      let target_piece = program.labels[target]
+      let distance = distance_between(end: starts[index + 1], target: starts[target_piece])
+      let growth = integers.from_integer[Int32, UInt64](jump.long_length() - encoding.short_jump_length)
+      mut jumps.push(RelaxJump(piece: index, target_piece, growth, distance, is_long: !is_near(distance)))
+    }
+  }
+  jumps
+}
+
+fn list_spanning_jumps(jumps: List[RelaxJump]) -> List[List[UInt64]]
+  ensures result.length() == jumps.length()
+  ensures forall i in 0..result.length() => forall j in 0..result[i].length() => result[i][j] < jumps.length()
+{
+  let count = jumps.length()
+  var spanning: List[List[UInt64]] = List.filled([], count)
+  for index in 0..count
+    invariant spanning.length() == count
+    invariant forall i in 0..spanning.length() => forall j in 0..spanning[i].length() => spanning[i][j] < count
+  {
+    let (piece, target_piece, is_long, ..) = jumps[index]
+    if is_long { continue }
+    let (first, end) = if target_piece > piece { (piece + 1, target_piece) } else { (target_piece, piece) }
+    var other = first_jump_from(jumps, piece: first)
+    while other < count && jumps[other].piece < end
+      invariant spanning.length() == count
+      invariant forall i in 0..spanning.length() => forall j in 0..spanning[i].length() => spanning[i][j] < count
+      decreases count - other
+    {
+      mut spanning[other].push(index)
+      other += 1
+    }
+  }
+  spanning
+}
+
+fn RelaxJump.span_growth(self, growth: Int32) -> RelaxJump
+  requires !self.is_long && 0 <= growth && growth <= 4
+  ensures result.piece == self.piece
+  cost allocations == 0
+{
+  let distance = if self.target_piece > self.piece { self.distance + growth } else { self.distance - growth }
+  self with (distance: distance, is_long: !is_near(distance))
+}
+
+fn relax(program: Program, starts: List[UInt64]) -> List[Bool]
+  requires starts.length() == program.pieces.length() + 1 && are_offsets(starts)
+  ensures result.length() == program.pieces.length()
+{
+  var jumps = list_jumps(program, starts)
+  let spanning = list_spanning_jumps(jumps)
+  let count = jumps.length()
+  var lengthened: List[UInt64] = []
+  for index in 0..count
+    invariant forall i in 0..lengthened.length() => lengthened[i] < count
+  {
+    if jumps[index].is_long { mut lengthened.push(index) }
+  }
+  while !lengthened.is_empty()
+    invariant jumps.length() == count
+    invariant forall i in 0..jumps.length() => jumps[i].piece < program.pieces.length()
+    invariant forall i in 0..lengthened.length() => lengthened[i] < count
+    decreases 2 * count_short(jumps, count) + lengthened.length()
+  {
+    proof let entry_measure = 2 * count_short(jumps, count) + lengthened.length()
+    let index = mut lengthened.pop()
+    let growth = jumps[index].growth
+    for spanned in 0..spanning[index].length()
+      invariant jumps.length() == count
+      invariant forall i in 0..jumps.length() => jumps[i].piece < program.pieces.length()
+      invariant forall i in 0..lengthened.length() => lengthened[i] < count
+      invariant 2 * count_short(jumps, count) + lengthened.length() < entry_measure
+    {
+      let watcher = spanning[index][spanned]
+      if jumps[watcher].is_long { continue }
+      proof let before = jumps
+      jumps[watcher] = jumps[watcher].span_growth(growth)
+      proof { lengthening_decreases_short(before, after: jumps, target: watcher, count) }
+      if jumps[watcher].is_long { mut lengthened.push(watcher) }
+    }
+  }
+  var is_long: List[Bool] = List.filled(false, count: program.pieces.length())
+  for index in 0..count
+    invariant is_long.length() == program.pieces.length()
+  {
+    is_long[jumps[index].piece] = jumps[index].is_long
+  }
+  is_long
+}
+
+internal fn render(program: Program) -> Result[Rendered, Refusal] {
+  let (pieces, labels) = program
+  let short_starts = locate_pieces(pieces, is_long: List.filled(false, count: pieces.length()))?
+  let is_long = relax(program, short_starts)
+  let starts = locate_pieces(pieces, is_long)?
+  var code = encoding.Code.empty()
+  var lines: List[object.LineEntry] = []
+  for index in 0..pieces.length() {
+    let end = starts[index + 1]
+    proof { assert names_labels(pieces[index], count: labels.length()) }
+    match pieces[index] {
+      Straight(code: straight) => mut code.append(straight)
+      Jump(jump, target) => {
+        let distance = distance_between(end, target: starts[labels[target]])
+        if is_long[index] {
+          mut code.jump_long(jump, distance)
+        } else {
+          if !is_near(distance) { return Err(Refusal.DistantJump) }
+          mut code.jump_short(jump, integers.from_integer[Int8, Int32](distance))
+        }
+      }
+      LabelAddress(register, target) =>
+        mut code.load_relative_address(register, distance_between(end, target: starts[labels[target]]))
+      Offsets(base, targets) => {
+        let start = starts[labels[base]]
+        for position in 0..targets.length() {
+          mut code.push_word(
+            distance_between(end: start, target: starts[labels[targets[position]]]).to_unsigned_bits(),
+          )
+        }
+      }
+      ReturnAddress(origins) => {
+        for origin in origins {
+          mut lines.push(object.LineEntry(offset: end, sites: origin.sites, site_index: origin.index))
+        }
+      }
+    }
+  }
+  Ok(Rendered(own code, own lines))
+}
