@@ -1,0 +1,239 @@
+use prover.logic
+use prover.solver.native.assignment
+use prover.solver.native.atoms
+use prover.solver.native.branching
+use prover.solver.native.budget
+use prover.solver.native.calculus
+use prover.solver.native.clauses
+use prover.solver.native.formula
+use prover.solver.native.satisfiability
+
+type Moment(assigned: UInt64, changes: UInt64, bounds: UInt64, registered: UInt64)
+
+type Progress(propagated: UInt64, asserted: UInt64, implied: UInt64, linked: UInt64)
+
+internal type Event =
+  | Contradiction(inference: calculus.Inference)
+  | Assigned(literal: satisfiability.Literal)
+  | Settled
+
+internal type Propagation(
+  clauses: clauses.Clauses,
+  branching: branching.Branching,
+  registered: List[logic.Term],
+  progress: Progress,
+  decisions: List[Moment],
+)
+
+internal fn Propagation.create() -> Propagation {
+  Propagation(
+    clauses: clauses.Clauses.create(),
+    branching: branching.Branching.create(),
+    registered: [],
+    progress: Progress(propagated: 0, asserted: 0, implied: 0, linked: 0),
+    decisions: [],
+  )
+}
+
+internal fn Propagation.choose(
+  mut self,
+  assignment: assignment.Assignment,
+  formulas: formula.Formulas,
+  need: branching.Need,
+) -> branching.Choice
+  uses Panic
+{
+  mut self.branching.choose(self.clauses, assignment.truths, need, fn(literal) { assignment.holds(formulas, literal) })
+}
+
+internal fn Propagation.revive(mut self, truths: satisfiability.Truths, clause: UInt64)
+  uses Panic
+{
+  if mut self.clauses.revive(truths, clause) { mut self.branching.restart_scan() }
+}
+
+internal fn Propagation.register(mut self, assignment: mut assignment.Assignment, formulas: mut formula.Formulas, term: logic.Term)
+  uses Panic, RunForever
+{
+  mut self.registered.push(term)
+  mut assignment.place(mut formulas, term)
+}
+
+internal fn Propagation.decide(mut self, assignment: mut assignment.Assignment, literal: satisfiability.Literal)
+  uses Panic
+{
+  mut self.decisions.push(Moment(
+    assigned: assignment.truths.trail.length(),
+    changes: assignment.classes.change_count(),
+    bounds: assignment.linear.simplex.change_count(),
+    registered: self.registered.length(),
+  ))
+  mut assignment.truths.decide(literal)
+}
+
+fn Propagation.restore(mut self, assignment: mut assignment.Assignment, formulas: mut formula.Formulas)
+  uses Panic, RunForever
+{
+  let level = assignment.truths.level()
+  if self.decisions.length() <= level {
+    return
+  }
+  let moment = copy self.decisions[level]
+  mut self.decisions.truncate(level)
+  mut assignment.classes.revert(moment.changes)
+  mut assignment.linear.simplex.revert(moment.bounds)
+  self.progress = Progress(
+    propagated: moment.assigned,
+    asserted: moment.assigned,
+    implied: moment.changes,
+    linked: moment.changes,
+  )
+  mut self.branching.restart_scan()
+  for index in moment.registered..self.registered.length() {
+    mut assignment.place(mut formulas, self.registered[index])
+  }
+}
+
+internal fn Propagation.retreat(
+  mut self,
+  assignment: mut assignment.Assignment,
+  formulas: mut formula.Formulas,
+  premises: List[satisfiability.Literal],
+)
+  uses Panic, RunForever
+{
+  let involved = mut self.clauses.resolve_conflict(mut assignment.truths, atoms.negate_all(premises), fn(literal) {
+    var reasons: Set[logic.Term] = []
+    let value = logic.boolean(literal.is_positive())
+    assignment.classes.explain(formulas.arena, assignment.atoms.term_of(literal), value, mut reasons)
+    atoms.negate_all(assignment.atoms.list_literals(formulas.arena, reasons))
+  })
+  if !involved.is_empty() { mut self.branching.reward(involved) }
+  mut self.restore(mut assignment, mut formulas)
+}
+
+fn choose_purpose(
+  assignment: assignment.Assignment,
+  premises: List[satisfiability.Literal],
+  rule: calculus.Rule,
+) -> clauses.Purpose
+  uses Panic
+{
+  let truths = assignment.truths
+  match find_guard(assignment, premises) {
+    Some(guard) => clauses.Purpose.Definition(guard)
+    None if rule.depends_on_world() => clauses.Purpose.Lemma(level: truths.level(), scope: truths.current_scope())
+    None => clauses.Purpose.Requirement
+  }
+}
+
+fn find_guard(assignment: assignment.Assignment, premises: List[satisfiability.Literal]) -> Option[satisfiability.Literal]
+  uses Panic
+{
+  let premise = copy premises.first()?
+  if premises.length() != 1 {
+    return None
+  }
+  let is_guard = match assignment.atoms.kind_of(premise) {
+    Quantified => true
+    Connective => !assignment.classes.contains(assignment.atoms.term_of(premise))
+    Bounded(..) | Uninterpreted => false
+  }
+  if is_guard { Some(premise.negate()) } else { None }
+}
+
+internal fn Propagation.add_clause(
+  mut self,
+  assignment: mut assignment.Assignment,
+  formulas: mut formula.Formulas,
+  premises: List[satisfiability.Literal],
+  disjuncts: List[satisfiability.Literal],
+  rule: calculus.Rule,
+) -> Option[UInt64]
+  uses Panic, RunForever
+{
+  var literals = atoms.negate_all(premises)
+  mut literals.append_items(disjuncts)
+  let clause = self.clauses.stored.length()
+  let purpose = choose_purpose(assignment, premises, rule)
+  let falsified = mut self.clauses.add(mut assignment.truths, literals, purpose)
+  let is_stored = self.clauses.stored.length() > clause
+  if own falsified is Some(conflict) {
+    mut self.retreat(mut assignment, mut formulas, atoms.negate_all(conflict))
+  }
+  mut self.restore(mut assignment, mut formulas)
+  if is_stored { Some(clause) } else { None }
+}
+
+fn Propagation.assert_next(mut self, assignment: mut assignment.Assignment, formulas: mut formula.Formulas) -> Event
+  uses Panic, RunForever
+{
+  let literal = assignment.truths.trail[self.progress.asserted]
+  self.progress.asserted += 1
+  if mut assignment.assert_bound(literal) is Some(premises) {
+    return Event.Contradiction(calculus.refute(premises, calculus.Rule.Linear))
+  }
+  mut assignment.entail_bounds(literal)
+  let term = assignment.atoms.term_of(literal)
+  if !(assignment.atoms.kind_of(literal) is Quantified) && assignment.classes.contains(term) {
+    mut assignment.equate_truth(mut formulas, term, literal)
+  }
+  Event.Assigned(literal)
+}
+
+fn Propagation.imply_merged(mut self, assignment: mut assignment.Assignment)
+  uses Panic
+{
+  let merged = assignment.classes.list_absorbed_since(self.progress.implied)
+  self.progress.implied = assignment.classes.change_count()
+  for term in merged {
+    let Some(variable) = assignment.atoms.terms.index_of(term) else { continue }
+    for value in [true, false] {
+      if assignment.classes.are_equal(term, logic.boolean(value)) {
+        mut assignment.truths.assume(
+          satisfiability.Literal.of(variable, is_positive: value),
+          satisfiability.Reason.Theory,
+        )
+      }
+    }
+  }
+}
+
+internal fn Propagation.advance(mut self, assignment: mut assignment.Assignment, formulas: mut formula.Formulas) -> Event
+  uses Panic, RunForever
+{
+  while !assignment.truths.is_contradictory {
+    if mut self.clauses.propagate(mut assignment.truths, mut self.progress.propagated) is Some(falsified) {
+      return Event.Contradiction(calculus.refute(atoms.negate_all(falsified), calculus.Rule.Resolution))
+    }
+    if self.progress.asserted < assignment.truths.trail.length() {
+      return mut self.assert_next(mut assignment, mut formulas)
+    }
+    if assignment.classes.explain_contradiction(formulas.arena) is Some(reasons) {
+      let premises = assignment.atoms.list_literals(formulas.arena, reasons)
+      return Event.Contradiction(calculus.refute(premises, calculus.Rule.Congruence))
+    }
+    mut self.imply_merged(mut assignment)
+    if self.progress.asserted == assignment.truths.trail.length() {
+      break
+    }
+  }
+  Event.Settled
+}
+
+internal fn Propagation.take_merged(mut self, assignment: assignment.Assignment) -> List[logic.Term]
+  uses Panic
+{
+  let absorbed = assignment.classes.list_absorbed_since(self.progress.linked)
+  self.progress.linked = assignment.classes.change_count()
+  absorbed
+}
+
+internal fn solve_bounds(assignment: mut assignment.Assignment, budget: mut budget.Budget) -> Event
+  uses Panic, RunForever
+{
+  match mut assignment.linear.check(mut budget) {
+    Infeasible(reasons) => Event.Contradiction(calculus.refute(reasons, calculus.Rule.Linear))
+    Feasible | Exhausted => Event.Settled
+  }
+}
